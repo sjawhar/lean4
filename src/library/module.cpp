@@ -419,6 +419,11 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
         return io_result_mk_error((sstream() << "failed to write '" << olean_fn << "': " << ex.what()).str());
     }
 
+#ifndef LEAN_WINDOWS
+    // Whether the name exists before the rename, as an exclusive open would find it (`lstat`: a link counts)
+    struct stat before;
+    bool existed = lstat(olean_fn, &before) == 0;
+#endif
     // Atomic rename
     while (std::rename(olean_tmp_fn.c_str(), olean_fn) != 0) {
 #ifdef LEAN_WINDOWS
@@ -440,10 +445,13 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
         return io_result_mk_error((sstream() << "failed to write '" << olean_fn << "': " << errno << " " << strerror(errno)).str());
     }
 #ifndef LEAN_WINDOWS
-    // The compile allocated the file it saved, as it allocates a file it writes through `IO.FS`: the read record
-    // (`lean --reads`) holds the create, so that a later read of the file by the same compile is of its own output.
-    struct stat st;
-    lean_io_record_observe(olean_fn, "create", stat(olean_fn, &st) == 0 ? &st : nullptr, 1, nullptr);
+    // A save that made the name allocated the file, as a write through `IO.FS` whose exclusive open made it does: the
+    // read record (`lean --reads`) holds the create, so that a later read of the file by the same compile is of its own
+    // output. A save over a name that existed observes nothing of it, as such a write does.
+    if (!existed) {
+        struct stat st;
+        lean_io_record_observe(olean_fn, "create", stat(olean_fn, &st) == 0 ? &st : nullptr, 1, nullptr);
+    }
 #endif
 
     return io_result_mk_ok(cs_obj.steal());
