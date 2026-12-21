@@ -163,10 +163,10 @@ private def evalSimpaCore (useReducible : Bool) : Tactic := fun stx => do
     return stats.diag
     | _ => throwUnsupportedSyntax
 
-@[builtin_tactic Lean.Parser.Tactic.simpa] def evalSimpa : Tactic :=
+@[builtin_tactic Lean.Parser.Tactic.simpa, noinline] def evalSimpa : Tactic :=
   evalSimpaCore (useReducible := true)
 
-@[builtin_tactic Lean.Parser.Tactic.simpaUsingBang] def evalSimpaUsingBang : Tactic := fun stx => do
+@[builtin_tactic Lean.Parser.Tactic.simpaUsingBang, noinline] def evalSimpaUsingBang : Tactic := fun stx => do
   -- The `simpa ... using! e` syntax is identical to `simpa ... using e` except for
   -- the trailing `using!` vs `using`. Rewrite to the `simpa` shape and dispatch
   -- to the shared core, opting into the permissive default-transparency close.
