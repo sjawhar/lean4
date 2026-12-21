@@ -352,6 +352,7 @@ def runFrontend
     (incrHeaderSaveFileName? : Option System.FilePath := none)
     (usageFileName? : Option System.FilePath := none)
     (usekeyFileName? : Option System.FilePath := none)
+    (usageCompactFileName? : Option System.FilePath := none)
     (codegen : Environment → IO Unit := fun _ => pure ())
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
@@ -521,7 +522,8 @@ def runFrontend
   if let some (usageFileName, nodes, own, provides, indirect) := usage? then
     let used ← ModuleUsage.usedFromInfoTrees trees (← usedNames)
     let part? : Option ModuleUsage.UsekeyPartRequest := match usekeyFileName?, oleanFileName? with
-      | some path, some olean => some { path, olean, importArts := setup?.elim {} (·.importArts) }
+      | some path, some olean =>
+        some { path, olean, importArts := setup?.elim {} (·.importArts), compact? := usageCompactFileName? }
       | _, _ => none
     profileitIO "usage data" finalOpts do
       ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)
