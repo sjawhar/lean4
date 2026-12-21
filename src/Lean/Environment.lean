@@ -3094,6 +3094,17 @@ def ImportState.markAllExported (self : ImportState) : ImportState := Id.run do
       self := { self with moduleNameMap := self.moduleNameMap.insert k { v with isExported := true } }
   return self
 
+/-- The modules in the order `importModulesCore` discovered them, which is the order of the environment's modules
+(`EnvironmentHeader.moduleNames`) and of every extension's imported entries. -/
+def ImportState.discoveryOrder (self : ImportState) : Array Name :=
+  self.moduleNames
+
+private unsafe def noRegionUnsafe : CompactedRegion := unsafeCast ()
+
+/-- The region of a module that `importModulesCore`'s `readParts?` describes, which no file backs: nothing reads it
+unless the imports are finalized into an environment, which a caller of `readParts?` does not do. -/
+@[implemented_by noRegionUnsafe] private opaque noRegion : CompactedRegion
+
 def throwAlreadyImported (s : ImportState) (prevModIdx modIdx : Nat) (cname : Name) : IO α := do
   let modName := s.moduleNames[modIdx]!
   let constModName := s.moduleNames[prevModIdx]!
@@ -3146,7 +3157,11 @@ partial def importModulesCore
     (arts : NameMap ImportArtifacts := {}) (isExported : Bool := globalLevel < .private)
     -- leanir: ensure (at least) `.ir.sig` is loaded for every module with data; also ignore `meta`
     -- on imports
-    (loadIRSig : Bool := false) :
+    (loadIRSig : Bool := false)
+    -- Reads a module's `.olean` parts in place of the files, and no IR, so that a caller can compute the discovery
+    -- order (`ImportState.discoveryOrder`) of a header graph it describes (`lake usage-imports`); such imports cannot
+    -- be finalized into an environment
+    (readParts? : Option (Import → IO (Array ModuleData)) := none) :
     ImportStateM Unit := do
   go imports (importAll := true) (isExported := isExported) (needsData := true) (needsIRTrans := false)
   if globalLevel < .private then
@@ -3266,7 +3281,9 @@ where
       }
   -- .olean + .olean.server (optional) + .olean.private (optional)
   loadData i := do
-    if let some arts := arts.find? i.module then
+    if let some readParts := readParts? then
+      return (← readParts i).map (·, noRegion)
+    else if let some arts := arts.find? i.module then
       -- Opportunistically load all available parts.
       -- Producer (e.g., Lake) should limit parts to the proper import level.
       let fnames := arts.oleanParts (inServer := globalLevel ≥ .server)
@@ -3275,7 +3292,9 @@ where
       readModuleDataPartsOfMod i.module
   -- .ir.sig + .ir (optional)
   loadIR i := do
-    if let some arts := arts.find? i.module then
+    if readParts?.isSome then
+      pure #[]
+    else if let some arts := arts.find? i.module then
       -- Opportunistically load all available parts.
       -- Producer (e.g., Lake) should limit parts to the proper import level.
       readModuleDataParts arts.irParts
