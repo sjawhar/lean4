@@ -7,14 +7,17 @@ source ../remoteExec/usage-cutoff.sh
 # so M's service request has to promote A, I and W instead of reusing their local files.
 # A compile gets none of Lake's environment (only `LEAN_PATH` and the variables `LAKE_LEAN_ENV` names, which the service's
 # compile would get too), so the modules hold the paths of the outage file, the snapshot and the fake's log:
-# A's value is 1 while the outage file exists (its local compile) and 2 once W removed it (the service's compile)
+# A's value is 1 while the outage file exists (its local compile) and 2 once W removed it (the service's compile). The
+# outage files are under /tmp, which a compile's read record leaves out (`Lake.ModuleReads`): a check of one is a signal
+# from the test, not an input of the module, as the environment variable was
+outage=$(mktemp -d /tmp/lake-promoted.XXXXXX)
 make_promotion() {
   make_pkg "$1"
   cat > "$1/T/A.lean" <<LEAN
 import Lean
 /-! A dependency with intentionally different local and service outputs. -/
 elab "promotionValue" : term => do
-  let localBuild ← System.FilePath.pathExists "$W/down"
+  let localBuild ← System.FilePath.pathExists "$outage/down"
   return Lean.mkNatLit (if localBuild then 1 else 2)
 def a : Nat := promotionValue
 LEAN
@@ -30,7 +33,7 @@ LEAN
 import T.I
 /-! Finish the outage only after \`I\` has compiled locally, then wait for a successful probe. -/
 #eval show IO Unit from do
-  let down : System.FilePath := "$W/down"
+  let down : System.FilePath := "$outage/down"
   if !(← down.pathExists) then return
   -- the package's directory, where the compile runs: the same source in every tree
   let tree := "."
@@ -65,8 +68,8 @@ tree="$W/remote"
 before="$W/before"
 make_promotion "$tree"
 mkdir "$before"
-touch "$W/down"
-PROMOTION_TREE="$tree" PROMOTION_SNAPSHOT="$before" FAKE_DOWN_FILE="$W/down" LAKE_REMOTE_EXEC_FALLBACK=local \
+touch "$outage/down"
+PROMOTION_TREE="$tree" PROMOTION_SNAPSHOT="$before" FAKE_DOWN_FILE="$outage/down" LAKE_REMOTE_EXEC_FALLBACK=local \
   remote_build promote "$tree" T.M:elabArts
 check_record_requests promote "$tree" on "${inventory[@]}"
 test_cmd_eq $'executed T.M\nlocal T.A\nlocal T.I\nlocal T.W' remote_results promote
@@ -97,7 +100,7 @@ write_recovery_a() {
 import Lean
 /-! This import can export a different constant after promotion. -/
 elab "valueAfterRecovery" : term => do
-  let localBuild ← System.FilePath.pathExists "$2/down"
+  let localBuild ← System.FilePath.pathExists "$outage/$(basename "$2")-down"
   return Lean.mkNatLit (if localBuild then 1 else 2)
 LEAN
   printf 'def a : Nat := %s\n' "$3" >> "$2/T/A.lean"
@@ -149,7 +152,7 @@ import T.B
 example : a = $expected_a := rfl
 example : a = 1 := b
 LEAN
-  export FAKE_DOWN_FILE="$tree/down" LAKE_REMOTE_EXEC_FALLBACK=local
+  export FAKE_DOWN_FILE="$outage/$(basename "$tree")-down" LAKE_REMOTE_EXEC_FALLBACK=local
   touch "$FAKE_DOWN_FILE"
   if [ "$arm" = changed ]; then
     test_cmd_fails remote_build "$arm" "$tree" afterRecovery
@@ -171,3 +174,4 @@ LEAN
 
 check_recovery_keep changed
 check_recovery_keep unchanged
+rm -rf "$outage"
