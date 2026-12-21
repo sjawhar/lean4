@@ -607,9 +607,10 @@ keys() {
 )
 
 # A service outage costs B one compile, not its cutoff. During the outage B's records, which stay with the service
-# (`doc/dev/usepack.md`), cannot be fetched, so B compiles here and gets no service record. Once the service is back,
-# the next build sends A and B, which have no service record, to it (as any module the fallback built), and the build
-# after an unused edit keeps B again, its records fetched by digest, with no request of B's action.
+# (`doc/dev/usepack.md`), cannot be fetched, so B compiles here. The cutoff keeps B again one build after the service
+# is back, not in the first build then: a fallback's outputs carry no service record, so that first build sends A and
+# B to the service (as any module the fallback built). The build after the next unused edit keeps B, its records
+# fetched by digest, with no request of B's action.
 make_chain "$W/accept-fallback"
 remote_build accept-seed "$W/accept-fallback" T.B
 unused_edit "$W/accept-fallback"

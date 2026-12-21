@@ -44,8 +44,12 @@ the header is not one line of this form within the first 256 bytes; the version 
 take it to have no usage key. A format-1 pack is refused this way, and the module compiles.
 
 A record named by `<size>@<sha256>` is fetched by that digest when a reader needs its bytes. Lake asks the build service
-in use (`materialize` of contract C5.1, into a temporary file that Lake then removes) and takes the bytes only if their
-size is `<size>` and their `Digest.ofBytes` is the first 32 hex digits of `<sha256>`. When no service is in use, the
+in use (`materialize` of contract C5.1, into a temporary file of `$TMPDIR` that Lake then removes) and takes the bytes
+only if their size is `<size>` and their `Digest.ofBytes` is the first 32 hex digits of `<sha256>`. The client writes a
+blob at any absolute path it is given: theorem-labs/agent-infra e27dcda,
+`build-service/build-remote/internal/daemon/session.go:1003-1034` (`Session.Materialize`, no check of the path) and
+`:116-156` (`fetch`: creates the path's directory, writes `<path>.build-remote-<pid>-<n>.tmp` beside it, renames it
+into place). When no service is in use, the
 service does not answer, it does not have the blob, or the bytes differ, the record is absent: the module compiles, and
 the build goes on. A reader that compares a digest before it reads (the `.usage` that a key names, the `.resolved` that a
 `.usage` names) compares the first 32 hex digits of `<sha256>` and fetches nothing when they differ.
