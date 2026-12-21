@@ -152,19 +152,47 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
 
 builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
 
+/-- `ext`'s entry for `declName`, recording `declName` alone (`findExtEntryByName?`): for a table of
+`declDigestedCompilerTables` only (`baseExt`, `monoExt`), whose entries the declaration's usage digest covers. -/
 @[noinline]
-def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
+def getDigestedDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
   findExtEntryByName? env ext declName findDeclAtSorted? (·.find?)
 
+/-- `ext`'s signature for `declName`, recording `declName` alone (`findExtEntryByName?`): for a table of
+`declDigestedCompilerTables` only (`impureSigExt`), whose entries the declaration's usage digest covers. -/
 @[noinline]
-def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option (Signature pu) :=
+def getDigestedSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option (Signature pu) :=
   findExtEntryByName? env ext declName findSigAtSorted? (·.find?)
 
+/--
+`ext`'s entry for `declName`. For a table of `declDigestedCompilerTables` it records `declName` alone
+(`getDigestedDeclCore?`); for any other, such as a workspace's own `DeclExt` (`mkDeclExt`), whose entries no declaration
+digest covers, it is `findExtEntry?`, which records the module arrays and the state it reads (LINUX-2693).
+-/
+@[noinline]
+def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
+  if declDigestedCompilerTables.contains (PersistentEnvExtension.name ext) then
+    getDigestedDeclCore? env ext declName
+  else
+    findExtEntry? env ext declName findDeclAtSorted? (·.find?)
+
+/--
+`ext`'s signature for `declName`. For a table of `declDigestedCompilerTables` it records `declName` alone
+(`getDigestedSigCore?`); for any other, such as a workspace's own `SigExt` (`mkSigDeclExt`), whose entries no
+declaration digest covers, it is `findExtEntry?`, which records the module arrays and the state it reads (LINUX-2693).
+-/
+@[noinline]
+def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option (Signature pu) :=
+  if declDigestedCompilerTables.contains (PersistentEnvExtension.name ext) then
+    getDigestedSigCore? env ext declName
+  else
+    findExtEntry? env ext declName findSigAtSorted? (·.find?)
+
 def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
-  return getDeclCore? (← getEnv) baseExt declName
+  return getDigestedDeclCore? (← getEnv) baseExt declName
 
 def getMonoDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
-  return getDeclCore? (← getEnv) monoExt declName
+  return getDigestedDeclCore? (← getEnv) monoExt declName
 
 def getLocalImpureDecl? (declName : Name) : CoreM (Option (Decl .impure)) := do
   return impureExt.getState (← getEnv) |>.find? declName
@@ -173,7 +201,7 @@ def getLocalImpureDecls : CoreM (Array Name) := do
   return impureExt.getState (← getEnv) |>.toArray |>.map (·.fst)
 
 def getImpureSignature? (declName : Name) : CoreM (Option (Signature .impure)) := do
-  return getSigCore? (← getEnv) impureSigExt declName
+  return getDigestedSigCore? (← getEnv) impureSigExt declName
 
 def saveBaseDeclCore (env : Environment) (decl : Decl .pure) : Environment :=
   baseExt.addEntry env decl

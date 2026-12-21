@@ -173,15 +173,15 @@ def allowed : List (Name × String) := [
     module's own state (addImportedFn, EnvExtension.lean:196), EnvExtension.lean:239-247"),
   (`Lean.MapDeclarationExtension.contains, "records noteUsageDecl for an imported declaration; otherwise reads the \
     module's own state (addImportedFn, EnvExtension.lean:196), EnvExtension.lean:250-255"),
-  (`Lean.Compiler.LCNF.getDeclCore?, "calls findExtEntryByName?, which records noteFound \
-    (LCNF/Basic.lean:1275-1285), PhaseExt.lean:156-157"),
-  (`Lean.Compiler.LCNF.getSigCore?, "calls findExtEntryByName?, which records noteFound (LCNF/Basic.lean:1275-1285), \
-    PhaseExt.lean:160-161"),
+  (`Lean.Compiler.LCNF.getDigestedDeclCore?, "calls findExtEntryByName?, which records noteFound \
+    (LCNF/Basic.lean:1289-1299), PhaseExt.lean:158-159"),
+  (`Lean.Compiler.LCNF.getDigestedSigCore?, "calls findExtEntryByName?, which records noteFound \
+    (LCNF/Basic.lean:1289-1299), PhaseExt.lean:164-165"),
   (`Lean.Compiler.LCNF.getSpecEntryCore?, "calls findExtEntryByName?, which records noteFound \
-    (LCNF/Basic.lean:1275-1285), SpecInfo.lean:276-277"),
+    (LCNF/Basic.lean:1289-1299), SpecInfo.lean:276-277"),
   (`Lean.Compiler.LCNF.UnreachableBranches.getFunctionSummary?, "calls findExtEntryByName?, which records noteFound \
-    (LCNF/Basic.lean:1275-1285), ElimDeadBranches.lean:313-314"),
-  (`Lean.IR.findEnvDecl, "calls findExtEntryByName?, which records noteFound (LCNF/Basic.lean:1275-1285), \
+    (LCNF/Basic.lean:1289-1299), ElimDeadBranches.lean:313-314"),
+  (`Lean.IR.findEnvDecl, "calls findExtEntryByName?, which records noteFound (LCNF/Basic.lean:1289-1299), \
     CompilerM.lean:146-147"),
   (`Lean.Compiler.LCNF.Specialize.findSpecCache?, "records recordSpecLookup of the key before it reads the cache, \
     Specialize.lean:64-66"),
@@ -229,9 +229,9 @@ def allowed : List (Name × String) := [
     CollectAxioms.lean:189-193"),
   (`Lean.storedExportedAxioms?, "the module's own stored entries, CollectAxioms.lean:199-200"),
   (`Lean.declMetaExportedEntries, "the module's own exported entries, MetaAttr.lean:93-94"),
-  (`Lean.addIndirectExtraModUses, "adds the extra module use of each imported module that gave the declaration a \
-    non-local attribute and records it for the usage data; those uses, and their module names for the caller's trace, \
-    are the read's only effect (indirectModUseIdxs, ExtraModUses.lean:41-44, 118-140)"),
+  (`Lean.indirectExtraModUses, "records the declaration as resolved (noteResolved) and returns the names of the \
+    imported modules that gave it a non-local attribute, which the provides digests hold (indirectModUseIdxs, \
+    ExtraModUses.lean:42-46, 128-129)"),
   (`Lean.Environment.forceLazyImportedViews, "forces the lazy views and returns an environment, \
     Environment.lean:1561-1574"),
   (`Lean.ModuleUsage.localDigests, "the digests of the module's own declarations (ownNodes), \
@@ -398,7 +398,7 @@ def stateExplained : List (Name × Name × String) := [
   (`Lean.Environment, `Lean.importReadMetadataRef, "each registered extension's read policy, set at registration: no \
     module's data, Environment.lean:1782-1787"),
   (`Lean.ExtraModUses, `Lean.extraModUsesByChecksRef, "the extra module uses this process recorded \
-    (ExtraModUses.lean:98-101): the compile's own records, which the usage writer writes"),
+    (ExtraModUses.lean:99-102): the compile's own records, which the usage writer writes"),
   (`Lean.Environment, `Lean.RealizationContext.realizeMapRef, "the realizations this process computed: empty when \
     made (Environment.lean:1178, 3513), filled only by realizeValue's callback (:3734-3774), whose reads of imports \
     are recorded as it runs")]

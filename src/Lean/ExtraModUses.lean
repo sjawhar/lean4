@@ -39,8 +39,9 @@ public builtin_initialize indirectModUseExt : SimplePersistentEnvExtension Indir
 public def getIndirectModUses (env : Environment) (modIdx : ModuleIdx) : Array IndirectModUse :=
   indirectModUseExt.getModuleEntries env modIdx
 
-/-- The imported modules that gave `declName` a non-local attribute (`recordIndirectModUse`), read unrecorded: the
-extra module use `addIndirectExtraModUses` records for each is the read's only effect. -/
+/-- The imported modules that gave `declName` a non-local attribute (`recordIndirectModUse`), read unrecorded: its
+only caller, `indirectExtraModUses`, records the lookup, and the extra module use recorded for each is the read's only
+effect. -/
 @[noinline] def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleIdx :=
   (PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2[declName]?.getD #[]
 
@@ -116,28 +117,16 @@ def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint :
     modifyEnv (extraModUses.addEntry · entry)
 
 /--
-Adds to `env` the extra module use of each imported module that gave `declName` a non-local attribute
-(`indirectModUseIdxs`, which reads unrecorded), and records it for the usage data, as `recordExtraModUseCore` does; it
-returns the new environment and the modules it added, for `recordExtraModUseFromDecl`'s trace. It records `declName`
-as resolved, a lookup that found no module too: Lake compiles the caller again when an imported module of its closure
-starts to give that name an indirect use. Those uses are the read's only effect on the compile. Monomorphic, not
-inlined and not specialized, so that no other code, the toolchain's or a workspace's, gets a copy of this body:
-`recordExtraModUseFromDecl` is generic, and its callers specialize it, so a copy of the unrecorded read in it would sit
-in the caller's own code, where the interpreter names the reader for the module it runs for (LINUX-2693).
+The imported modules that gave `declName` a non-local attribute (`indirectModUseIdxs`, which reads unrecorded), by name.
+It records `declName` as resolved, a lookup that found no module too (`noteResolved`): those indirect uses are in each
+module's provides digest (`ModuleUsage.ownIndirect`), so Lake compiles the caller again when a module of its closure
+starts or stops giving that name one. A recording reader: monomorphic, not inlined and not specialized, so that no other
+code, the toolchain's or a workspace's, gets a copy of the unrecorded read in it. `recordExtraModUseFromDecl` is generic
+and its callers specialize it, so a copy of that read in it would sit in the caller's own code, where the interpreter
+names the reader for the module it runs for (LINUX-2693).
 -/
-@[noinline, nospecialize] public def addIndirectExtraModUses (env : Environment) (declName : Name) :
-    IO (Environment × Array Name) := do
-  let mut env := env
-  let mut added := #[]
-  for modIdx in noteResolved declName (indirectModUseIdxs env declName) do
-    let entry : ExtraModUse :=
-      { module := env.header.modules[modIdx]!.module, isExported := env.isExporting, isMeta := false }
-    if !(extraModUses.getState (asyncMode := .local) env).contains entry then
-      if (← (usageRecordingEnabled : IO Bool)) then
-        recordUncounted (fun e => extraModUsesByChecksRef.modify (·.insert e)) entry
-      env := extraModUses.addEntry env entry
-      added := added.push entry.module
-  return (env, added)
+@[noinline, nospecialize] public def indirectExtraModUses (env : Environment) (declName : Name) : Array Name :=
+  (noteResolved declName (indirectModUseIdxs env declName)).map (env.header.modules[·]!.module)
 
 /--
 Records an additional import dependency for the current module, using `Environment.isExporting` as
@@ -161,11 +150,8 @@ public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
     recordExtraModUseCore mod.module isMeta (hint := declName)
-    let (env, added) ← (addIndirectExtraModUses (← getEnv) declName : IO _)
-    for mod in added do
-      trace[extraModUses] "recording {if env.isExporting then "public" else "private"} regular extra mod use {mod} \
-        of {declName}"
-    setEnv env
+    for indirect in indirectExtraModUses (← getEnv) declName do
+      recordExtraModUseCore indirect (isMeta := false) (hint := declName)
 
 builtin_initialize isExtraRevModUseExt : SimplePersistentEnvExtension Unit Unit ←
   registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {

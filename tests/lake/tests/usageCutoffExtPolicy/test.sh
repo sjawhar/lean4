@@ -61,10 +61,10 @@
 #                             records M's whole array of the extension, and N compiles again (its output need not
 #                             change)
 #   keyallctl        NO GAP   control: N also reads M's whole array (`getModuleEntries`)
-#   indirecthelper   NO GAP   N calls the public `addIndirectExtraModUses` on `T.foo` directly and prints the modules it
-#                             adds; at state 0 no module gave `T.foo` an indirect use (a miss); the edit makes A, which
-#                             N imports, give `T.foo` a global attribute (`attribute [simp] T.foo`), so the lookup finds
-#                             A (V5SealReview's finding on round 2)
+#   indirecthelper   NO GAP   N calls the public `indirectExtraModUses` on `T.foo` directly and prints the modules it
+#                             returns; at state 0 no module gave `T.foo` an indirect use (a miss); the edit makes A,
+#                             which N imports, give `T.foo` a global attribute (`attribute [simp] T.foo`), so the
+#                             lookup finds A (V5SealReview's finding on round 2)
 : "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper}"
 here=$(cd "$(dirname "$0")" && pwd)
 
@@ -477,7 +477,7 @@ open Lean
 EOF
 }
 
-# --- a direct call of the public addIndirectExtraModUses, from a miss to a hit
+# --- a direct call of the public indirectExtraModUses, from a miss to a hit
 mk_indirect() {
   printf 'theorem T.foo (n : Nat) : n + 0 = n := rfl\n' > "$1/T/M.lean"
   printf 'import T.M\ntheorem T.a : True := trivial\n' > "$1/T/A.lean"
@@ -486,8 +486,7 @@ import Lean
 import T.A
 open Lean
 #eval show CoreM Unit from do
-  let (_, added) ← (addIndirectExtraModUses (← getEnv) `T.foo : IO _)
-  IO.println s!"value={added};"
+  IO.println s!"value={indirectExtraModUses (← getEnv) `T.foo};"
 EOF
 }
 
