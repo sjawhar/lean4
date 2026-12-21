@@ -3,9 +3,9 @@
 The first narrow cut `lake usage-imports` proposes on machcsl-riscv, with the evidence for it and a control. INTERFACE.md gives the files; ARTIFACT.md the toolchain.
 
 - machcsl-riscv input: `a821da127635137a16be9ac01ae25998cdc8475f` (LINUX-3499's F0: the plain files, the closure of `Linux.UnitTest.Early.Audit439.ProofsP1.HubT1.T14.VectorNullA`).
-- Toolchain: `e577df7eba96714ccaecd15911e0a08947e7efa6` (INTERFACE.md Revision 13), archive `gs://theorem-build-io/in/linux/release-integration/e577df7eba96714ccaecd15911e0a08947e7efa6/toolchain-e577df7eba96-e44836a96d79.tar.zst` generation `1797868079829047`, SHA-256 `e44836a96d797bfe4b01c41f073e3206734377c492570170790e5ac0e2e840fd`. ARTIFACT.md's toolchain `4664b001e017` has the same `lake usage-imports` code and adds only a seal-census entry and `@[noinline]` on `emitCForDecls`. Its own run, Job `usage-imports-f0imports-sc27r` (result archive `gs://theorem-build-io/out/linux/release-integration/f0probe/4664b001e017a671a4dd717240e1efabcf8264b8/build/usage-imports-f0imports-sc27r-49dfb.tar.zst`), gives the same analysis (8702 analyzed, 212 findings, 212 removals, no addition) and proposes the same removal: its build exits 0 with 4 modules built, and the control's exits 1.
-- Job: `usage-imports-f0imports-m58kc` in `builds-linux`; its result archive:
-  `gs://theorem-build-io/out/linux/release-integration/f0probe/e577df7eba96714ccaecd15911e0a08947e7efa6/build/usage-imports-f0imports-m58kc-qmpl4.tar.zst`
+- Toolchain: `6c26b168cc93942be99eb889e05e8cd3df86446a` (INTERFACE.md Revision 14), ARTIFACT.md's toolchain: `gs://theorem-build-io/in/linux/release-integration/6c26b168cc93942be99eb889e05e8cd3df86446a/toolchain-6c26b168cc93-35f512303d8e.tar.zst` generation `1797880212386625`, SHA-256 `35f512303d8e536dc9e4fa0aae86502ea5608717d5d021064cada6a2f5ae0dee`. The runs on the toolchains of `e577df7eba96` (Job `usage-imports-f0imports-m58kc`) and `4664b001e017` (Job `usage-imports-f0imports-sc27r`) gave the same analysis and proposed the same removal.
+- Job: `usage-imports-f0imports-pw2mq` in `builds-linux`; its result archive:
+  `gs://theorem-build-io/out/linux/release-integration/f0probe/6c26b168cc93942be99eb889e05e8cd3df86446a/build/usage-imports-f0imports-pw2mq-7bnpl.tar.zst`
   (the files below are under `imports/` in it).
 - The analysis: status findings analyzed 8702 rows 8702 findings 212 removals 212 additions 0 keeps 42418 errors 0.
 
@@ -328,7 +328,7 @@ The analysis row that proposed it, and the read set of the module (names decoded
    "Lean.Elab.Tactic.VCGen.frameProcExt",
    "Lean.Elab.Term.Quotation.precheckAttribute"
   ],
-  "usageDigest": "e7f2f5bb02dce75649c1d48f19ba188904af8e87e3fea5f14eba87bdd584e0e6:7973",
+  "usageDigest": "bffc38ba2912824cc15de24cf626ea30f41fa27c9ffa64f403a63f73dc2f330d:7973",
   "verdict": null,
   "provides": {
    "classes": [],
