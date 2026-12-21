@@ -181,9 +181,10 @@ def LeanLib.recBuildShared (self : LeanLib) : FetchM (Job Dynlib) := do
     let jobs ← self.pkg.externLibs.foldlM
       (·.push <$> ·.dynlib.fetch) jobs
     return jobs
+  let rel? := (remoteBuildPath self.pkg self.sharedLibFile).map fun _ =>
+    remoteLibraryPath self.pkg self.libName
   buildNativeSharedLib .linkSharedLibrary s!"{self.pkg.prettyName}/{self.name}:shared"
-    (some (remoteLibraryPath self.pkg self.libName)) self.libName self.sharedLibFile objJobs libJobs self.weakLinkArgs
-    self.linkArgs self.isPlugin
+    rel? self.libName self.sharedLibFile objJobs libJobs self.weakLinkArgs self.linkArgs self.isPlugin
 
 /-- The `LibraryFacetConfig` for the builtin `sharedFacet`. -/
 public def LeanLib.sharedFacetConfig : LibraryFacetConfig sharedFacet :=

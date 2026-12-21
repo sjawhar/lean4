@@ -8,6 +8,7 @@ prelude
 public import Lake.Util.RemoteRecord
 public import Lake.Util.Log
 public import Lake.Util.Reclient
+import Lake.Util.Exit
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
 import Init.Data.String.Legacy
@@ -18,12 +19,12 @@ open System Lean
 namespace Lake.RemoteExec
 
 public inductive ErrorCode
-  | unavailable | notFound | oom | timeout | diskLimit | invalid | unauthenticated | permissionDenied | internal
+  | unavailable | notFound | timeout | invalid | unauthenticated | permissionDenied | internal
   deriving DecidableEq, Repr, Inhabited
 
 public def ErrorCode.toString : ErrorCode → String
-  | .unavailable => "UNAVAILABLE" | .notFound => "NOT_FOUND" | .oom => "OOM" | .timeout => "TIMEOUT"
-  | .diskLimit => "DISK_LIMIT" | .invalid => "INVALID" | .unauthenticated => "UNAUTHENTICATED"
+  | .unavailable => "UNAVAILABLE" | .notFound => "NOT_FOUND" | .timeout => "TIMEOUT"
+  | .invalid => "INVALID" | .unauthenticated => "UNAUTHENTICATED"
   | .permissionDenied => "PERMISSION_DENIED" | .internal => "INTERNAL"
 
 public structure Error where
@@ -31,11 +32,11 @@ public structure Error where
   codeText : String := code.toString
   message : String
   missing : Array Digest := #[]
+  /-- Verified files already published from the beginning of a failed materialization request. -/
+  materialized : Nat := 0
   action? : Option String := none
   stdoutDigest? : Option Digest := none
   stderrDigest? : Option Digest := none
-  terminationSignal? : Option String := none
-  limits? : Option JsonObject := none
   deriving Inhabited
 
 public instance : ToString Error := ⟨(·.message)⟩
@@ -46,6 +47,7 @@ public structure ClientConfig where
   platform : String
   leanGithash : String
   invocationId : String
+  clientLabel : String
   skipCache : Bool
 
 public structure OutputFile where
@@ -58,12 +60,10 @@ public structure RunResult where
   action : String := ""
   cached : Bool := false
   exitCode : Int := 0
-  terminationSignal? : Option String := none
   stdout : String := ""
   stderr : String := ""
   stdoutDigest? : Option Digest := none
   stderrDigest? : Option Digest := none
-  limits? : Option JsonObject := none
   outputs : Array OutputFile := #[]
   deriving Inhabited
 
@@ -82,18 +82,26 @@ public def MaterializeResult.ofJson? (j : Json) : Except String MaterializeResul
   }
 
 private builtin_initialize proxyRef : Std.Mutex (Option Reclient) ← Std.Mutex.new none
+private builtin_initialize proxyInterrupted : IO.Ref Bool ← IO.mkRef false
 
 private def start (cfg : ClientConfig) : IO Reclient :=
   proxyRef.atomically do
+    if ← proxyInterrupted.get then throw (IO.userError "the Lake command was interrupted")
     if let some proxy ← get then return proxy
     let proxy ← Reclient.start cfg.reclient
     set (some proxy)
     return proxy
 
-public def shutdown : BaseIO Unit := do
-  let some proxy ← proxyRef.atomically (modifyGet fun p => (p, none)) | return
+public def shutdown : BaseIO Unit := proxyRef.atomically do
+  let some proxy ← get | return
+  set (none : Option Reclient)
   if let .error err ← proxy.stop.toBaseIO then
     (IO.eprintln s!"lake: {err}").catchExceptions fun _ => pure ()
+
+/-- Stop the proxy at process termination and prevent pending jobs from opening another one. -/
+public def interrupt (code : UInt8) : IO Unit := interruptProcess code do
+  proxyInterrupted.set true
+  shutdown
 
 private def errorCode (message : String) : ErrorCode :=
   if message.contains "Unauthenticated" then .unauthenticated
@@ -104,50 +112,19 @@ private def errorCode (message : String) : ErrorCode :=
   else if message.contains "InvalidArgument" || message.contains "FailedPrecondition" then .invalid
   else .internal
 
-private structure WorkerDetails where
-  terminationSignal? : Option String := none
-  limits? : Option JsonObject := none
-  failure? : Option (ErrorCode × String) := none
-
-/-- Translate the worker fields retained by stock reproxy. Absent limits are not zero limits. -/
-private def readWorkerDetails (log : ReclientLog) : Except String WorkerDetails := do
-  let terminationSignal? := log.auxiliary.get? "terminationSignal"
-  let kills? := log.auxiliary.get? "oomKills"
-  let written? := log.auxiliary.get? "writtenBytes"
-  let diskLimit? := log.auxiliary.get? "diskLimitExceeded"
-  if kills?.isNone && written?.isNone && diskLimit?.isNone then return {terminationSignal?}
-  let field (name : String) (value : Option String) : Except String Nat :=
-    match value with
-    | none => .ok 0
-    | some value => match value.toNat? with
-      | some n => .ok n
-      | none => .error s!"invalid worker field {name}: {value}"
-  let oomKills ← field "oomKills" kills?
-  let writtenBytes ← field "writtenBytes" written?
-  let diskLimitExceeded ← match diskLimit? with
-    | none | some "false" => pure false
-    | some "true" => pure true
-    | some value => throw s!"invalid worker field diskLimitExceeded: {value}"
-  let limits := JsonObject.empty |>.insert "oomKills" oomKills
-    |>.insert "writtenBytes" writtenBytes |>.insert "diskLimitExceeded" diskLimitExceeded
-  let failure? := if oomKills > 0 then
-      some (ErrorCode.oom, "the worker ran out of memory")
-    else if diskLimitExceeded then
-      some (.diskLimit, "the action exceeded the worker's disk limit")
-    else none
-  return {terminationSignal?, limits? := some limits, failure?}
-
 private def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error RunResult) := do
   let r ← proxy.run action
   let log ← match r.actionLog with
     | .ok j => pure j
-    | .error msg => return .error {code := .invalid, message := s!"{r.output.stderr}\n{msg}"}
-  let worker ← match readWorkerDetails log with
-    | .ok worker => pure worker
-    | .error message => return .error {code := .internal, message}
+    | .error msg =>
+      -- During startup reproxy can wrap a failed dial as Unauthenticated before rewrapper logs an action.
+      let stderr := r.output.stderr
+      let noConnection := msg.startsWith "rewrapper did not write an action log:" &&
+        stderr.contains "rpc error: code = Unavailable desc =" &&
+        stderr.contains "transport: Error while dialing"
+      return .error {code := if noConnection then .unavailable else .invalid, message := s!"{stderr}\n{msg}"}
   let failure? := if log.status == "TIMEOUT" then
       some (ErrorCode.timeout, if log.message.isEmpty then "the remote action timed out" else log.message)
-    else if let some workerFailure := worker.failure? then some workerFailure
     else if log.status == "SUCCESS" || log.status == "CACHE_HIT" || log.status == "NON_ZERO_EXIT" then none
     else
       let message := if log.message.isEmpty then r.output.stderr else log.message
@@ -158,22 +135,20 @@ private def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error 
       action? := if log.action.isEmpty then none else some log.action
       stdoutDigest? := log.stdoutDigest?
       stderrDigest? := log.stderrDigest?
-      terminationSignal? := worker.terminationSignal?
-      limits? := worker.limits?
     }
-  unless (log.status == "NON_ZERO_EXIT") == (r.output.exitCode != 0) &&
-      (log.exitCode != 0) == (r.output.exitCode != 0) do
+  -- A cached compiler failure keeps its nonzero exit code with status CACHE_HIT.
+  let failed := log.exitCode != 0
+  unless failed == (r.output.exitCode != 0) &&
+      (log.status == "CACHE_HIT" || (log.status == "NON_ZERO_EXIT") == failed) do
     return .error {code := .internal, message := "rewrapper exit code and action log disagree"}
   return .ok {
     action := log.action
     cached := log.cached
     exitCode := log.exitCode
-    terminationSignal? := worker.terminationSignal?
     stdout := r.output.stdout
     stderr := r.output.stderr
     stdoutDigest? := log.stdoutDigest?
     stderrDigest? := log.stderrDigest?
-    limits? := worker.limits?
     outputs := log.outputs.map fun o => {rel := o.rel, digest := o.digest, executable := o.executable}
   }
 
@@ -193,6 +168,7 @@ public def probe (cfg : ClientConfig) : BaseIO (Except Error Json) :=
       timeoutSecs := 15
       inputs := #[], inputDirs := #[], outputs := #[]
       invocationId := cfg.invocationId
+      clientLabel := cfg.clientLabel
       target := "verify Lean toolchain"
       skipCache := true
     }
@@ -215,7 +191,7 @@ private def makeAction (cfg : ClientConfig) (data : Json) : Except String Reclie
     let body ← if let some d ← i.get? "digest" then
       pure (.digest d)
     else
-      pure (.file (FilePath.mk (← i.get "path")) (← i.get? "executable"))
+      pure (.file (FilePath.mk (← i.get "path")) (← i.get? "executable") (← i.get? "expectedDigest"))
     return {rel, body}
   let files ← (← o.getAs (Array JsonObject) "files").mapM fun i => do
     let content ← i.getAs String "contents"
@@ -228,10 +204,12 @@ private def makeAction (cfg : ClientConfig) (data : Json) : Except String Reclie
     platform := String.intercalate "," (platform.toList.map fun (k, v) => s!"{k}={v}")
     timeoutSecs := ← o.get "timeoutSecs"
     inputs := inputs ++ files
+    inputAliases := ← o.getD "inputAliases" #[]
     inputDirs
     outputs := ← o.get "outputs"
     skipCache := cfg.skipCache || (← o.getD "skipCacheLookup" false)
     invocationId := cfg.invocationId
+    clientLabel := cfg.clientLabel
     target := ← o.get "target"
   }
 
@@ -261,7 +239,7 @@ public def materialize (cfg : ClientConfig) (files : Array (Digest × FilePath �
       | .error message =>
         let code := errorCode message
         let missing := if code == .notFound then #[digest] else #[]
-        return .error {code, message, missing}
+        return .error {code, message, missing, materialized := written}
     return .ok {written, bytes}
 
 end Lake.RemoteExec

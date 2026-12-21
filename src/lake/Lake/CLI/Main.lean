@@ -38,6 +38,7 @@ import Lake.CLI.Actions
 import Lake.CLI.Translate
 import Lake.CLI.Serve
 public import Lake.CLI.BuiltinLint
+import Std.Async.Signal
 import Lake.CLI.Samply
 import Init.Data.String.Modify
 import Lean.Elab.ParseImportsFast
@@ -1716,6 +1717,33 @@ def lake : CliM PUnit := do
       else
         throw <| CliError.missingCommand
 
+private def stopRemoteOn (signal : Std.Async.Signal) : IO Std.Async.Signal.Waiter := do
+  let waiter ← Std.Async.Signal.Waiter.mk signal false
+  let wake ← waiter.wait
+  discard <| Std.Async.AsyncTask.mapIO (x := wake) (prio := .dedicated) fun n =>
+    RemoteExec.interrupt (128 + n.toNat).toUInt8
+  return waiter
+
 /-- Run a Lake command and stop its reproxy even when the command fails. -/
 public def cli (args : List String) (oneShot := false) : BaseIO ExitCode := do
-  try inline <| (lake).run args oneShot finally shutdownRemote
+  let run := inline <| (lake).run args oneShot
+  if oneShot && (← IO.getEnv "LAKE_REMOTE_EXEC").any (!·.trimAscii.isEmpty) then
+    let result ← (do
+      let term ← stopRemoteOn .sigterm
+      try
+        let intr ← stopRemoteOn .sigint
+        try run finally
+          shutdownRemote
+          -- The signal callback can exit the process, which tears down libuv's signal locks.
+          finishProcess
+          intr.stop
+      finally
+        finishProcess
+        term.stop : IO ExitCode).toBaseIO
+    match result with
+    | .ok code => return code
+    | .error err =>
+      (IO.eprintln s!"lake: could not manage the reproxy's signal handlers: {err}").catchExceptions fun _ => pure ()
+      return 1
+  else
+    try run finally shutdownRemote

@@ -27,12 +27,10 @@ func changeSourceOnExecute(c *cachePolicyCase, remotePath, localPath, replacemen
 		if err := c.fake.object(a.CommandDigest, cmd); err != nil {
 			return nil, err
 		}
-		for _, arg := range cmd.Arguments {
-			// The input blob and its Merkle path already reached the service.
-			if arg == remotePath && edited.CompareAndSwap(false, true) {
-				if err := os.WriteFile(localPath, []byte(replacement), 0644); err != nil {
-					return nil, err
-				}
+		// The input blob and its Merkle path already reached the service.
+		if moduleAction(cmd.Arguments, remotePath) && edited.CompareAndSwap(false, true) {
+			if err := os.WriteFile(localPath, []byte(replacement), 0644); err != nil {
+				return nil, err
 			}
 		}
 		return run(req)
@@ -98,6 +96,7 @@ func TestServiceSourceRace(t *testing.T) {
 	if !edited.Load() || err == nil || !strings.Contains(out, "source file was modified during the build") {
 		t.Fatalf("in-flight source edit not refused: edited=%v %v\n%s", edited.Load(), err, out)
 	}
+	nativeRouteExit(t, out, err, 1)
 	for _, ext := range []string{"olean", "trace"} {
 		if _, err := os.Stat(filepath.Join(tree, ".lake", "build", "lib", "lean", "P."+ext)); !os.IsNotExist(err) {
 			t.Fatalf("source race left a %s: %v", ext, err)
@@ -106,8 +105,16 @@ func TestServiceSourceRace(t *testing.T) {
 	if files := snapshotFiles(t, filepath.Join(c.cache, "outputs")); len(files) != 0 {
 		t.Fatalf("source race published cache mappings: %v", files)
 	}
-	if data, err := os.ReadFile(export); !os.IsNotExist(err) && (err != nil || len(bytes.Split(bytes.TrimSpace(data), []byte("\n"))) > 1) {
-		t.Fatalf("source race exported a build result: %q, %v", data, err)
+	if data, err := os.ReadFile(export); !os.IsNotExist(err) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header := bytes.TrimSpace(data); len(header) != 0 {
+			var schema string
+			if err := json.Unmarshal(header, &schema); err != nil || schema == "" {
+				t.Fatalf("source race exported more than a schema header: %q, %v", data, err)
+			}
+		}
 	}
 	rows := readRaceLog(t, log)
 	if len(rows) != 1 || rows["P"].Result != "error" || rows["P"].Code != "source-changed" {
@@ -143,6 +150,7 @@ func TestServicePromotionSourceRace(t *testing.T) {
 	if !edited.Load() || err == nil || !strings.Contains(out, "promoting P.A:") || !strings.Contains(out, "source file was modified during the build") {
 		t.Fatalf("in-flight producer edit not refused as a promotion race: edited=%v %v\n%s", edited.Load(), err, out)
 	}
+	nativeRouteExit(t, out, err, 1)
 	rows := readRaceLog(t, log)
 	if len(rows) != 2 || rows["P.A"].Result != "local-cache" || rows["P.B"].Result != "error" || rows["P.B"].Code != "request" {
 		t.Fatalf("wrong promotion-race results: %v", rows)
@@ -153,8 +161,18 @@ func TestServicePromotionSourceRace(t *testing.T) {
 	if data, err := os.ReadFile(export); err != nil || !bytes.Equal(data, expected) {
 		t.Fatalf("failed promotion modified the prior export: %v\n%s", err, data)
 	}
-	if out, err := c.run(t, tree, true, nil, "build", "+P.B"); err != nil {
+	nextLog := filepath.Join(t.TempDir(), "rebuilt.jsonl")
+	if out, err := c.run(t, tree, true, []string{"LAKE_REMOTE_EXEC_LOG=" + nextLog}, "build", "+P.B"); err != nil {
 		t.Fatalf("building after modifying the producer: %v\n%s", err, out)
+	}
+	recovered := readRaceLog(t, nextLog)
+	if len(recovered) != 2 {
+		t.Fatalf("wrong module rows after rebuilding the raced input: %v", recovered)
+	}
+	for _, name := range []string{"P.A", "P.B"} {
+		if row := recovered[name]; (row.Result != "executed" && row.Result != "cached") || row.Code != "" {
+			t.Errorf("%s did not get an updated service result after the edit: %+v", name, row)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(tree, "Reader.lean"), []byte("import P.B\nexample : b = 9386 := rfl\n"), 0644); err != nil {
 		t.Fatal(err)

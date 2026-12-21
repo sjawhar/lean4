@@ -212,6 +212,7 @@ BUILD SERVICE:          compile Lean modules and their native code on a shared s
   LAKE_REMOTE_EXEC_SKIP_CACHE        1 bypasses the service's action-cache lookup
   LAKE_REMOTE_EXEC_LAZY       1 (default): fetch files only when read; 0: fetch every output
   LAKE_REMOTE_EXEC_FALLBACK   fail (default) or wait when the service does not answer
+  LEAN_REMOTE_CLIENT_LABEL    optional caller label in service request metadata
   LAKE_REMOTE_EXEC_LOG        append one JSON line for each module, and for each C object and shared
                               library of a native action whose inputs were built (results below)
   LAKE_USAGE_CUTOFF           record usage and skip compiles when no used constant changed

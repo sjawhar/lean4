@@ -6,6 +6,8 @@ module
 
 prelude
 public import Lake.Util.ReclientLog
+public import Std.Data.HashMap.Basic
+public import Std.Sync.Mutex
 import Lake.Util.Proc
 import Lake.Util.Sha256
 import Lake.Util.IO
@@ -29,6 +31,9 @@ public structure ReclientConfig where
   credentialsHelper? : Option FilePath := none
   logDir? : Option FilePath := none
 
+private abbrev DownloadProcesses :=
+  Std.HashMap Nat (IO.Process.Child {stdin := .null, stdout := .piped, stderr := .piped})
+
 public structure Reclient where
   root : FilePath
   logDir : FilePath
@@ -40,12 +45,20 @@ public structure Reclient where
   casFlags : Array String
   logLaunches : Bool
   nextFetch : IO.Ref Nat
+  private downloads :
+    Std.Mutex (Option (Std.HashMap Nat (IO.Process.Child {stdin := .null, stdout := .piped, stderr := .piped})))
 
+-- Reclient subprocesses write to scratch paths; only Lake can publish their output in the checkout.
 private def runProgram (exe : FilePath) (args : Array String)
     (env : Array (String × Option String) := #[]) : IO IO.Process.Output :=
-  outputProc {cmd := exe.toString, args, env}
+  outputProc {cmd := exe.toString, args, env} (inheritBuildLock := false)
 
 public def Reclient.stop (r : Reclient) : IO Unit := do
+  r.downloads.atomically (m := IO) do
+    let some downloads ← get | return
+    set (none : Option DownloadProcesses)
+    for (_, child) in downloads do
+      discard <| child.kill.toBaseIO
   let out ← runProgram r.bootstrap #[
     s!"--server_address={r.socket}", s!"--output_dir={r.root}", s!"--log_dir={r.logDir}",
     "--service_no_auth", "--shutdown", "--shutdown_seconds=10"]
@@ -56,7 +69,7 @@ public def Reclient.stop (r : Reclient) : IO Unit := do
 private def proxyTempDir : IO FilePath := do
   -- Reclient derives the scanner socket by substituting `reproxy` in the whole address.
   -- Keep both sockets short and independent of the staging directory in TMPDIR.
-  let out ← outputProc {cmd := "mktemp", args := #["-d", "/tmp/lake-re.XXXXXXXXXX"]}
+  let out ← runProgram "mktemp" #["-d", "/tmp/lake-re.XXXXXXXXXX"]
   if out.exitCode != 0 then throw (IO.userError s!"creating reproxy socket directory: {out.stderr}")
   return FilePath.mk out.stdout.trimAscii.copy
 
@@ -93,6 +106,7 @@ public def Reclient.start (cfg : ReclientConfig) : IO Reclient := do
           ("RBE_service_no_security", some (toString insecure)), ("RBE_enable_deps_cache", some "false"),
           ("RBE_remote_disabled", some "false"), ("RBE_proxy_log_dir", some logDir.toString),
           ("RBE_log_dir", some logDir.toString),
+          ("GOMA_TMP_DIR", some root.toString),
           ("RBE_cfg", none), ("FLAG_cfg", none)] ++
         auth.filterMap fun flag => do
           let start ← (flag.drop 2).toString.splitOn "=" |>.head?
@@ -106,6 +120,7 @@ public def Reclient.start (cfg : ReclientConfig) : IO Reclient := do
       casFlags
       logLaunches := cfg.logDir?.isSome
       nextFetch := ← IO.mkRef 0
+      downloads := ← Std.Mutex.new (some {})
     }
   catch err =>
     IO.FS.removeDirAll root
@@ -123,10 +138,28 @@ private def writeMode (path : FilePath) (executable : Bool) : IO Unit := do
   let other : IO.AccessRight := {read := true, execution := executable}
   IO.setAccessRights path ⟨owner, other, other⟩
 
-private def fetchBlob (r : Reclient) (digest : Digest) (path : FilePath) : IO IO.Process.Output :=
-  runProgram r.remotetool (r.casFlags ++ #["--operation=download_blob", s!"--digest={digest}",
-    s!"--path={path}", "--overwrite", s!"--log_dir={r.logDir}", "--rpc_timeouts=default=30s"])
-    #[("RBE_cfg", none), ("FLAG_cfg", none)]
+private def fetchBlob (r : Reclient) (serial : Nat) (digest : Digest) (path : FilePath) :
+    IO IO.Process.Output := do
+  let child ← r.downloads.atomically (m := IO) do
+    let some downloads ← get | throw (IO.userError "the reclient session was stopped")
+    let child ← spawnProc {
+      cmd := r.remotetool.toString
+      args := r.casFlags ++ #["--operation=download_blob", s!"--digest={digest}",
+        s!"--path={path}", "--overwrite", s!"--log_dir={r.logDir}", "--rpc_timeouts=default=30s"]
+      env := #[("RBE_cfg", none), ("FLAG_cfg", none)]
+      stdin := .null, stdout := .piped, stderr := .piped
+    } (inheritBuildLock := false)
+    set (some (downloads.insert serial child))
+    return child
+  let out ← IO.asTask child.stdout.readToEnd Task.Priority.dedicated
+  let (stdout, stderr) ← try
+    let stderr ← child.stderr.readToEnd.toBaseIO
+    pure (out.get, stderr)
+  finally
+    -- Remove the child before waitpid can release its PID for reuse.
+    r.downloads.atomically (m := BaseIO) (modify (·.map (·.erase serial)))
+  let exitCode ← child.wait
+  return {stdout := ← IO.ofExcept stdout, stderr := ← IO.ofExcept stderr, exitCode}
 
 /-- Download and check a blob before replacing its destination. -/
 public def Reclient.download (r : Reclient) (digest : Digest) (file : FilePath)
@@ -138,14 +171,18 @@ public def Reclient.download (r : Reclient) (digest : Digest) (file : FilePath)
   IO.FS.createDir scratch
   let temp := scratch / "blob"
   try
-    let out ← fetchBlob r digest temp
+    let out ← fetchBlob r serial digest temp
     if out.exitCode != 0 then return .error out.stderr
     let data ← temp.metadata
     let actual ← sha256File temp
     if actual.hex != digest.hash || data.byteSize != digest.size.toUInt64 then
       return .error s!"downloaded {file} does not match {digest}"
     writeMode temp executable
-    IO.FS.rename temp file
+    let published ← r.downloads.atomically (m := IO) do
+      if (← getThe (Option DownloadProcesses)).isNone then return false
+      IO.FS.rename temp file
+      return true
+    unless published do return .error "the reclient session was stopped before publishing the download"
     if r.logLaunches then
       let line := s!"lake: fetched {file} ({digest.size} bytes, {digest})"
       IO.FS.writeFile (r.logDir / s!"fetch-{serial}.log") (line ++ "\n")
@@ -155,7 +192,7 @@ public def Reclient.download (r : Reclient) (digest : Digest) (file : FilePath)
     IO.FS.removeDirAll scratch
 
 public inductive ReclientInputBody
-  | file (path : FilePath) (executable? : Option Bool := none)
+  | file (path : FilePath) (executable? : Option Bool := none) (expected? : Option Digest := none)
   | text (bytes : ByteArray) (executable : Bool)
   | digest (digest : Digest)
 
@@ -169,10 +206,13 @@ public structure ReclientAction where
   platform : String
   timeoutSecs : Nat
   inputs : Array ReclientInput
+  /-- Additional physical names paired with their already staged source paths. -/
+  inputAliases : Array (String × String) := #[]
   inputDirs : Array String
   outputs : Array String
   skipCache : Bool := false
   invocationId : String := ""
+  clientLabel : String := ""
   target : String := ""
 
 public structure ReclientResult where
@@ -186,7 +226,8 @@ private def outputDirs (a : ReclientAction) : Array String := Id.run do
     let some parent := (FilePath.mk name).parent | continue
     let dir := parent.toString
     unless dir.isEmpty || dir == "." || dirs.contains dir ||
-        a.inputs.any (·.rel.startsWith (dir ++ "/")) do
+        a.inputs.any (·.rel.startsWith (dir ++ "/")) ||
+        a.inputAliases.any (·.1.startsWith (dir ++ "/")) do
       dirs := dirs.push dir
   return dirs
 
@@ -211,11 +252,15 @@ private def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO
     fileNames := fileNames.insert i.rel
     let rel := s!"{wdLabel}/{i.rel}"
     let dest := cwd / (← remoteName i.rel)
-    let write (data : ByteArray) (executable : Bool) := do
+    let write (data : ByteArray) (executable : Bool) (expected? : Option Digest := none) := do
+      let hash := sha256Bytes data
+      if let some expected := expected? then
+        unless data.size == expected.size && hash.hex == expected.hash do
+          throw (IO.userError s!"staged input {i.rel} does not match {expected}")
       IO.FS.createDirAll dest.parent.get!
       IO.FS.writeBinFile dest data
       writeMode dest executable
-      return s!"{sha256Bytes data} {executable}"
+      return s!"{hash} {executable}"
     let contents ← match i.body with
       | .digest d =>
         virtual.putStrLn s!"path={rel},digest={d}"
@@ -224,15 +269,31 @@ private def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO
       | .text bytes executable =>
         physical := physical.push rel
         write bytes executable
-      | .file file executable? =>
+      | .file file executable? expected? =>
         physical := physical.push rel
         let executable ← match executable? with
           | some v => pure v
           | none =>
             let mode ← Lean.ModuleUsage.fileMode file
             pure ((mode.getD 0 &&& 0x40) != 0)
-        write (← IO.FS.readBinFile file) executable
+        write (← IO.FS.readBinFile file) executable expected?
     unless contents.isEmpty do seed := seed ++ s!"file {rel} {contents}\n"
+  for (name, source) in a.inputAliases do
+    if fileNames.contains name then
+      throw (IO.userError s!"duplicate reclient input path: {name}")
+    unless fileNames.contains source do
+      throw (IO.userError s!"no staged source {source} for reclient input alias {name}")
+    let dest := cwd / (← remoteName name)
+    let staged := cwd / (← remoteName source)
+    IO.FS.createDirAll dest.parent.get!
+    -- Both names must come from the same snapshot, even if the caller edits the source.
+    if let .error _ ← (IO.FS.hardLink staged dest).toBaseIO then
+      copyFile staged dest
+      let mode ← Lean.ModuleUsage.fileMode staged
+      writeMode dest (mode.getD 0 &&& 0o100 != 0)
+    fileNames := fileNames.insert name
+    physical := physical.push s!"{wdLabel}/{name}"
+    seed := seed ++ s!"alias {name} {source}\n"
   let mut outputs := #[]
   for output in a.outputs do
     let _ ← remoteName output
@@ -262,7 +323,8 @@ private def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO
     s!"--env_var_allowlist={String.intercalate "," (a.env.map (·.1)).toList}", s!"--platform={a.platform}",
     s!"--exec_timeout={a.timeoutSecs}s", s!"--reclient_timeout={a.timeoutSecs + 30}s",
     s!"--remote_accept_cache={!a.skipCache}", "--download_outputs=false", "--download_regex=",
-    s!"--invocation_id={a.invocationId}", "--tool_name=lake", s!"--command_id={a.target}",
+    s!"--invocation_id={a.invocationId}", s!"--correlated_invocations_id={a.clientLabel}",
+    "--tool_name=lake", s!"--command_id={a.target}",
     s!"--action_log={log}", s!"--log_dir={r.logDir}", "--"] ++ a.argv
   if r.logLaunches then
     let line := s!"lake: launching {r.rewrapper} sha256:{r.wrapperDigest} for {a.target} (exec_root={root})"
@@ -271,7 +333,7 @@ private def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO
   let output ← outputProc {
     cmd := r.rewrapper.toString, args, cwd := some (root / wdLabel)
     env := (a.env.map fun (name, value) => (name, some value)) ++ #[("RBE_cfg", none), ("FLAG_cfg", none)]
-  }
+  } (inheritBuildLock := false)
   let actionLog ← match ← (IO.FS.readFile log).toBaseIO with
     | .ok contents => pure (parseReclientLog contents)
     | .error err => pure (.error s!"rewrapper did not write an action log: {err}")

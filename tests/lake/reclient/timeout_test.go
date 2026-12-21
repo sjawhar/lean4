@@ -1,6 +1,7 @@
 package fixtureloopback
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestLakeActionTimeouts(t *testing.T) {
@@ -100,7 +103,8 @@ func TestActionTimeoutJoinsTraceAndExportKeys(t *testing.T) {
 		if result != "executed" {
 			t.Fatalf("cold action was %q, want executed", result)
 		}
-		changed, result := run("1")
+		// This test checks the trace key, not whether the fixture compiler can finish in one second.
+		changed, result := run("60")
 		if changed == first || result != "executed" {
 			t.Fatalf("changing the timeout did not execute a new action: %s, %s", changed, result)
 		}
@@ -168,4 +172,60 @@ func TestActionTimeoutJoinsTraceAndExportKeys(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestServiceActionDeadlineBlocksImporter(t *testing.T) {
+	for _, withStderr := range []bool{false, true} {
+		t.Run("stderr="+strconv.FormatBool(withStderr), func(t *testing.T) {
+			c := startCachePolicyCase(t)
+			stderr := c.fake.CAS.Put([]byte("fixture compiler started before timing out\n"))
+			calls := observeNativeRoute(c, func(cmd *repb.Command) *repb.ExecuteResponse {
+				if nativeRouteProbe(cmd) {
+					return nil
+				}
+				response := &repb.ExecuteResponse{Status: status.New(codes.DeadlineExceeded, "fixture action deadline").Proto()}
+				if withStderr {
+					response.Result = &repb.ActionResult{StderrDigest: stderr.ToProto()}
+				}
+				return response
+			})
+			root := writeCacheTestTree(t, "deadline", map[string]string{
+				"P/A.lean": "def a : Nat := 1\n",
+				"P/B.lean": "import P.A\ndef b : Nat := a\n",
+			})
+			log := filepath.Join(t.TempDir(), "deadline.jsonl")
+			out, err := c.run(t, root, true, []string{"LAKE_REMOTE_EXEC_TIMEOUT=5", "LAKE_REMOTE_EXEC_LOG=" + log}, "build", "+P.B")
+			nativeRouteExit(t, out, err, 1)
+			events := calls()
+			compile := nativeRouteAction(t, events, "src/P/A.lean")
+			rows := nativeRouteLog(t, log)
+			if a := rows["P.A"]; a.Kind != "lean" || a.Result != "timeout" || a.ExitCode != nil || a.Outputs != nil ||
+				a.Action == nil || *a.Action != compile.id.String() || rows["P.B"].Result != "import-failed" ||
+				len(events) != 2 || compile.action.GetTimeout().AsDuration() != 5*time.Second {
+				t.Errorf("deadline must be one five-second action without a compiler result or importer compile: %+v\n%s", rows, out)
+			}
+			if !strings.Contains(out, "0 cached (0 from manifest), 1 executed, 0 local") ||
+				!strings.Contains(out, "lake: retries: 0") || !strings.Contains(out, "the remote action timed out") {
+				t.Errorf("deadline must count once and report a timeout:\n%s", out)
+			}
+			for line := range bytes.SplitSeq(integrityRead(t, log), []byte("\n")) {
+				if len(line) == 0 {
+					continue
+				}
+				var streams struct {
+					Target                     string
+					StdoutDigest, StderrDigest *string
+				}
+				integrityOK(t, json.Unmarshal(line, &streams))
+				if streams.Target == "P.A" && (streams.StdoutDigest != nil ||
+					(withStderr && (streams.StderrDigest == nil || *streams.StderrDigest != stderr.String())) ||
+					(!withStderr && streams.StderrDigest != nil)) {
+					t.Errorf("deadline lost or fabricated a stream digest: %s", line)
+				}
+			}
+			for _, file := range []string{"A.olean", "A.trace", "B.olean"} {
+				integrityAbsent(t, filepath.Join(root, ".lake/build/lib/lean/P", file))
+			}
+		})
+	}
 }

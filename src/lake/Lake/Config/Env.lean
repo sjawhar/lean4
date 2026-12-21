@@ -47,6 +47,8 @@ public structure RemoteExecConfig where
   caCert? : Option System.FilePath := none
   reclientLogDir? : Option System.FilePath := none
   launcher? : Option System.FilePath := none
+  clientLabel : String := ""
+  compilerReads : Bool := false
   largeModules : List String := []
   fallback : RemoteFallback := .fail
   log? : Option System.FilePath := none
@@ -437,6 +439,10 @@ where
       caCert? := (← get "LAKE_REMOTE_EXEC_CA_CERT").map FilePath.mk
       reclientLogDir? := (← get "LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR").map FilePath.mk
       launcher? := (← get "LAKE_REMOTE_EXEC_LAUNCHER").map FilePath.mk
+      clientLabel := (← IO.getEnv "LEAN_REMOTE_CLIENT_LABEL").getD ""
+      -- The paired compiler ships the recorder module with the `--reads` option. Check once,
+      -- without launching a compiler or adding an action to the worker's revision check.
+      compilerReads := ← (lean.leanLibDir / "Lean" / "Util" / "ReadRecord.olean").pathExists
       largeModules
       log? := (← get "LAKE_REMOTE_EXEC_LOG").map FilePath.mk
       instanceName := (← get "LAKE_REMOTE_EXEC_INSTANCE").getD "lean"

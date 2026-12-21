@@ -22,8 +22,10 @@ import (
 
 type recordingCAS struct {
 	*fakes.CAS
-	missing      atomic.Pointer[digest.Digest]
-	readOverride func(digest.Digest) ([]byte, bool)
+	missing            atomic.Pointer[digest.Digest]
+	readOverride       func(digest.Digest) ([]byte, bool)
+	byteStreamFault    func(digest.Digest) error
+	observeReadContext func(context.Context, digest.Digest)
 }
 
 func (cas *recordingCAS) FindMissingBlobs(ctx context.Context, req *repb.FindMissingBlobsRequest) (*repb.FindMissingBlobsResponse, error) {
@@ -58,6 +60,21 @@ func (cas *recordingCAS) BatchReadBlobs(ctx context.Context, req *repb.BatchRead
 }
 
 func (cas *recordingCAS) Read(req *bs.ReadRequest, stream bs.ByteStream_ReadServer) error {
+	if cas.byteStreamFault != nil || cas.observeReadContext != nil {
+		parts := strings.Split(req.GetResourceName(), "/")
+		if len(parts) >= 2 {
+			if d, err := digest.NewFromString(strings.Join(parts[len(parts)-2:], "/")); err == nil {
+				if cas.observeReadContext != nil {
+					cas.observeReadContext(stream.Context(), d)
+				}
+				if cas.byteStreamFault != nil {
+					if err := cas.byteStreamFault(d); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
 	if cas.readOverride != nil {
 		parts := strings.Split(req.ResourceName, "/")
 		if len(parts) >= 3 && parts[len(parts)-3] == "blobs" {
@@ -81,7 +98,7 @@ type actionRecorder struct {
 	handler      func(*repb.ExecuteRequest) (*repb.ExecuteResponse, error)
 }
 
-func startRecorder(t *testing.T, instance string) *actionRecorder {
+func startRecorder(t *testing.T, instance string, options ...grpc.ServerOption) *actionRecorder {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -92,7 +109,7 @@ func startRecorder(t *testing.T, instance string) *actionRecorder {
 		address: listener.Addr().String(),
 		cache:   fakes.NewActionCache(),
 	}
-	server := grpc.NewServer()
+	server := grpc.NewServer(options...)
 	repb.RegisterExecutionServer(server, r)
 	repb.RegisterCapabilitiesServer(server, r)
 	repb.RegisterContentAddressableStorageServer(server, r.CAS)
