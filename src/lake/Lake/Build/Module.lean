@@ -3335,6 +3335,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     unless imports.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact imports {listed imports}"
     let arts := (← hashes.arts.get).toArray.map (·.1)
     unless arts.isEmpty do logVerbose s!"usage cutoff: decision {mod.name} fact arts {listed arts}"
+    if let .compile reason := verdict then logVerbose s!"usage cutoff: verdict {mod.name}: compile: {reason}"
   unless verdict matches .upToDate do return ← lookupOrBuild (verdict, setup)
   -- Under the publication lock no compile publishes: the trace the decision read must still be there unchanged, so
   -- the outputs and records it decided on are still those of one compile, until the new trace is written. A compile
