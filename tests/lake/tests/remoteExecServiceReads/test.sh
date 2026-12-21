@@ -22,6 +22,10 @@
 #   realpath    T.Rp takes the real path of the handed `data/keyed.txt`: NO KEY, else KEPT
 #   create      T.Cr creates `data/made.txt` with `.writeNew` and removes it: NO KEY, else KEPT
 #   init        T.In imports T.Ii, whose `initialize` code searches the search path for `Zz.M`: NO KEY, else KEPT
+#   r4          T.Q, with the usage cutoff on, reads the `.olean` of its import T.Qa at compile time (seal-red R4):
+#               NO KEY, else KEPT
+#   r4-cached   (a copy of the tree, whose first build the fake answers from its action cache, so T.Q's record is
+#               restored, not compiled) T.Q is sent again at the copy's next build: NO KEY, else KEPT
 #   renamed     (a tree of its own) T.Rn lists a directory it made with `IO.FS.createTempDir` after a writer outside
 #               the compile renamed an entry into it (the runtime holds the compile between the two): NO KEY, else KEPT
 # A no-key row also requires that the second build sent the module again, that its warning names its path, that it
@@ -111,6 +115,16 @@ import T.Ii
 #eval IO.println s!"SVC-INIT: {svcSearch}"
 def svcIn : Nat := 1
 LEAN
+printf '/-! An import that T.Q reads. -/\ndef svcQa : Nat := 1\n' > "$tree/T/Qa.lean"
+cat > "$tree/T/Q.lean" <<'LEAN'
+import Lean
+import T.Qa
+/-! Reads the `.olean` of its import T.Qa at compile time. -/
+open Lean in
+#eval show CoreM Unit from do
+  IO.println s!"SVC-R4: {(← IO.FS.readBinFile (← findOLean `T.Qa)).size}"
+def svcQ : Nat := svcQa
+LEAN
 cat > "$tree/T/S.lean" <<'LEAN'
 /-! Writes and reads a file of its own. -/
 #eval show IO Unit from do
@@ -120,7 +134,7 @@ cat > "$tree/T/S.lean" <<'LEAN'
 def svcS : Nat := 1
 LEAN
 
-targets=(T.D T.Mt T.L T.F T.R T.S T.Tm T.Rp T.Cr T.In)
+targets=(T.D T.Mt T.L T.F T.R T.S T.Tm T.Rp T.Cr T.In T.Q)
 remote_build b1 "$tree" "${targets[@]}"
 printf 'two\n' > "$tree/data/input.txt"
 rc=0
@@ -163,6 +177,16 @@ nokey_row tmp T.Tm "$TMPFILE"
 nokey_row realpath T.Rp data/keyed.txt
 nokey_row create T.Cr data/made.txt
 nokey_row init T.In "Zz"
+nokey_row r4 T.Q "Qa.olean"
+# r4-cached: a copy of the tree, sharing the fake's action cache
+cp -r "$tree" "$W/svc2" && rm -rf "$W/svc2/.lake"
+remote_build c1 "$W/svc2" T.Q
+remote_build c2 "$W/svc2" T.Q
+if ! grep -q '[1-9][0-9]* cached' "$W/c1.out"; then results+=("r4-cached: INVALID (the first build compiled T.Q)")
+elif ! run_targets c2 | grep -qx T.Q; then results+=("r4-cached: KEPT")
+elif grep -q "T.Q: its compile observed '[^']*Qa.olean" "$W/c1.out" && no_key_published_nothing "$W/svc2" Q; then
+  results+=("r4-cached: NO KEY")
+else results+=("r4-cached: KEYED OR PUBLISHED"); fi
 # the undeclared read: no stale value (above), and the no-key checks
 case "${results[0]}" in
   "undeclared: NO GAP")
@@ -241,6 +265,7 @@ for r in "${results[@]}"; do
   case "$r" in
     "undeclared: NO GAP"|"metadata: NO KEY"|"listing: NO KEY"|"lookup: NO KEY"|"handed: KEPT"|"scratch: KEPT") ;;
     "hook-request: SAME"|"tmp: NO KEY"|"realpath: NO KEY"|"create: NO KEY"|"init: NO KEY"|"renamed: NO KEY") ;;
+    "r4: NO KEY"|"r4-cached: NO KEY") ;;
     *) ok=0 ;;
   esac
 done

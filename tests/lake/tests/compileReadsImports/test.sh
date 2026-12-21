@@ -13,7 +13,9 @@
 # Each case: fresh cutoff-off builds of states 0 and 1 (they must differ, but for the control), the reference (a fresh
 # cutoff-on build of state 1), then one tree: state 0 with the cutoff on, the edit, state 1 with the cutoff on. Result:
 #   GAP     state 1 kept N (no `Built T.N`) and N's replayed value differs from the reference
-#   NO GAP  state 1 recompiled N, which printed the reference's value
+#   NO GAP  state 1 recompiled N, which printed the reference's value, and (Verification v43, a read case) warned
+#           naming M's `.olean`, wrote no usage key for N and published nothing of N's outputs to the tree's own Lake
+#           cache (else KEYED OR PUBLISHED)
 #   KEPT    state 1 kept N, which printed the reference's value (the control's expected result)
 #   INVALID a build failed, or the fresh builds agree in a read case
 # The script exits 0 when the read cases are NO GAP and the control is KEPT.
@@ -56,11 +58,25 @@ mk() {
 # end it, so each is guarded)
 value() { grep -oE 'value of N: [^ ]+' "$1" | tail -n 1 || true; }
 decision() { grep -oE 'usage cutoff: decision T\.N.*' "$1" | tail -n 1 || true; }
-# build DIR OUT CUTOFF [TRACE]: `lake build -v T` in DIR, its output in OUT; prints its exit code
+# build DIR OUT CUTOFF [TRACE]: `lake build -v T` in DIR, its output in OUT; prints its exit code. The one tree of each
+# case has a Lake cache of its own with the artifact cache on (`DIR.cache`)
 build() {
-  local rc=0
-  (cd "$1" && LAKE_USAGE_CUTOFF=$3 LAKE_USAGE_CUTOFF_TRACE=${4:-false} $LAKE build -v T) > "$2" 2>&1 || rc=$?
+  local rc=0 cache=
+  case "$1" in *-f0|*-f1|*-r1) ;; *) cache="$PWD/$1.cache" ;; esac
+  (cd "$1" && LAKE_CACHE_DIR="$cache" LAKE_ARTIFACT_CACHE=$([ -n "$cache" ] && echo true || echo false) \
+    LAKE_USAGE_CUTOFF=$3 LAKE_USAGE_CUTOFF_TRACE=${4:-false} $LAKE build -v T) > "$2" 2>&1 || rc=$?
   echo "$rc"
+}
+# no_key_published_nothing DIR: N has no usage key (no `.usekey`, no part `k` in its pack), and DIR's Lake cache holds
+# no file with the bytes of its `.olean`
+no_key_published_nothing() {
+  local lib="$1/.lake/build/lib/lean/T" f
+  if [ -e "$lib/N.usekey" ]; then echo "USEKEY: $lib/N.usekey exists"; return 1; fi
+  if usepack_has "$lib/N.usepack" k; then echo "USEKEY: $lib/N.usepack holds a key"; return 1; fi
+  [ -d "$1.cache" ] || return 0
+  while IFS= read -r -d '' f; do
+    if cmp -s "$f" "$lib/N.olean"; then echo "PUBLISHED: $f has the bytes of N.olean"; return 1; fi
+  done < <(find "$1.cache" -type f -print0)
 }
 
 results=()
@@ -83,6 +99,9 @@ for c in $CASES; do
     status=INVALID
   elif [ "$rebuilt" = no ] && [ "$s1" != "$r1" ]; then
     status=GAP
+  elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ] && [ "$c" != c_plainimport ] &&
+      ! { grep -q "T.N: its compile observed '[^']*M\.olean" "$c-s1.out" && no_key_published_nothing "$c"; }; then
+    status="KEYED OR PUBLISHED"
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then
     status="NO GAP"
   elif [ "$rebuilt" = no ]; then
