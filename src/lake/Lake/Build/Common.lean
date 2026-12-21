@@ -814,8 +814,11 @@ public def Cache.saveArtifactIfMatches
     if writeHash then writeFileHash file hash
   let mtime ← cacheIO <| getMTime (if cached then cacheFile else file)
   let path := if useLocalFile || !cached then file else cacheFile
-  -- The cache entry holds the bytes its name records; `file`, those it had when read
-  let id? ← if path == cacheFile then fileId? cacheFile else pure fileId
+  -- The cache entry holds the bytes its name records; `file`, those it had when read while it is still that object.
+  -- The insert may have replaced `file` by a link to an entry with the same bytes (`linkToEntry`): then it is the entry
+  let id? ← if path == cacheFile then fileId? cacheFile
+    else if (← fileId? file) == fileId then pure fileId
+    else entryId? file cacheFile
   return .ok {descr, name := file.toString, path, mtime, cacheSkipped := !cached, id?}
 
 /--
