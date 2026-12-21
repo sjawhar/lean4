@@ -814,17 +814,17 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         if analyzed k then headerReaders := headerReaders.insert k (((headerReaders[k]?).getD #[]).push nodes[j]!.name)
   let mut frozen : Std.HashMap Nat String := headerReaders.fold (init := {}) fun m k rs =>
     m.insert k s!"its header is read by {", ".intercalate ((rs.qsort nameLt).toList.map toString)}"
-  let toImport (imp : Imp) : Import :=
+  let toImport (imp : Imp) : Lean.Import :=
     { module := imp.module, importAll := imp.all, isExported := imp.isPublic, isMeta := imp.isMeta }
   -- The order in which Lean discovers the modules that the imports of node `j` reach, given each node's imports: Lean's
   -- own import code (`importModulesCore`) over headers that `impsOf` describes, at a legacy root's level
   let discovery (impsOf : Nat → Array Imp) (j : Nat) : IO (Array Name) := do
-    let reader (i : Import) : IO (Array ModuleData) := do
+    let reader (i : Lean.Import) : IO (Array Lean.ModuleData) := do
       let some k := index[i.module]? | return #[]
-      let md : ModuleData := { (default : ModuleData) with
+      let md : Lean.ModuleData := { (default : Lean.ModuleData) with
         isModule := nodes[k]!.isModule, imports := (impsOf k).map toImport }
       return #[md, md, md]
-    let ((), s) ← (importModulesCore ((impsOf j).map toImport) (globalLevel := .private)
+    let ((), s) ← (Lean.importModulesCore ((impsOf j).map toImport) (globalLevel := .private)
       (readParts? := some reader)).run
     return s.discoveryOrder
   let mut props : Array (Option Bits) := Array.replicate n none
