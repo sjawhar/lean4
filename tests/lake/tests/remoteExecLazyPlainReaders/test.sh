@@ -7,8 +7,8 @@ source ../remoteExecLazyReaderReplay/lib.sh
 # The check that each reader (`lake serve`, `lake env`, `lake shake`, `lake pack`, `lake upload`) makes for missing held
 # files before it fetches them. Without LAKE_REMOTE_EXEC nothing can be fetched: a reader then reads no trace, and a
 # trace or directory that Lake cannot read does not stop it, as with Lake without service mode. With LAKE_REMOTE_EXEC,
-# a trace or directory that `lake serve`'s check cannot read starts no fetch, as in `lake env`. Rows without
-# LAKE_REMOTE_EXEC, on a tree that plain Lake built:
+# `lake serve`'s check skips a trace or directory that it cannot read, as `lake env` does, and the fetch takes the
+# other modules that the check found. Rows without LAKE_REMOTE_EXEC, on a tree that plain Lake built:
 #   r7-serve-control: `lake serve` starts the server (the start mark works).
 #   r7-serve-stray-dir: a directory under the build's lib/lean that Lake cannot read: `lake serve` starts the server.
 #   r7-serve-unreadable-trace: T.B's trace unreadable and its `.ilean` deleted: `lake serve` starts the server.
@@ -23,13 +23,18 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #   r7-serve-service-control: every output fetched: `lake serve` starts the server.
 #   r7-serve-service-stray-dir, r7-serve-service-unreadable-trace: every output fetched, then the fault of the row
 #     without LAKE_REMOTE_EXEC: `lake serve` starts the server and sends no `run`.
-#   r7-serve-service-fetch-reports: LAKE_REMOTE_EXEC_LAZY=1, so the `.ilean` files are held, and T.B's trace unreadable:
-#     the fetch that T.A's and T.C's `.ilean` files start reads T.B's trace and fails on it, naming it; the server does
-#     not start, and no `run` is sent.
+#   r7-serve-service-fetch-skips-trace: LAKE_REMOTE_EXEC_LAZY=1, so the `.ilean` files are held, and T.B's trace
+#     unreadable: `lake serve` fetches T.A's `.ilean` and not T.B's, starts the server and sends no `run`.
+#   r7-serve-service-fetch-skips-dir: the same with every trace readable and a directory under the build's lib/lean
+#     that Lake cannot read: `lake serve` fetches T.A's and T.B's `.ilean`, starts the server and sends no `run`.
 #   env-other-command-fetches-nothing: LAKE_REMOTE_EXEC_LAZY=1, T.B's `.olean` held and its blob lost on the service:
 #     `lake env cat T/C.lean`, a command other than Lean that names a `.lean` file, runs, exits 0 and sends no request.
 #   env-lean-path-fetches: LAKE_REMOTE_EXEC_LAZY=1, T.B's `.olean` held: `lake env <path of lean> T/Show.lean` fetches
 #     it and prints 3.
+#   env-wrapped-lean-fetches: LAKE_REMOTE_EXEC_LAZY=1, T.B's `.olean` held, each command in a copy of the tree: `lake
+#     env bash -c 'exec lean "$1"' bash T/C.lean`, which names no `lean` before the `.lean` argument, sends no request
+#     and leaves the file held; `lake env timeout 600 lean T/C.lean` (and `lake env nice lean T/C.lean` where `nice`
+#     exists), whose Lean another program runs, fetches it with no `run` and exits 0.
 
 # A toolchain whose `lean` marks the start of a server (`lean --server`) in the file $SERVE_MARK, then runs the real one
 ( with_toolchain serve-toolchain )
@@ -219,19 +224,25 @@ r_service_trace() (
 )
 row r7-serve-service-unreadable-trace r_service_trace
 
+# r_service_fetch NAME FAULT: the r7-serve-service-fetch-skips-FAULT row, FAULT `trace` or `dir`
 r_service_fetch() (
-  local tree=$W/r7-serve-service-fetch-reports label=r7-serve-service-fetch-reports-serve status=0
-  service_tree r7-serve-service-fetch-reports 1
+  local name=$1 fault=$2 tree=$W/$1 label=$1-serve
+  service_tree "$name" 1
   test_exp ! -e "$tree/$OUT/A.ilean"
   test_exp ! -e "$tree/$OUT/B.ilean"
-  unreadable "$tree/$OUT/B.trace"
-  LAKE_REMOTE_EXEC_LAZY=1 service_serve_at "$label" "$tree" || status=$?
-  test_exp "$status" != 0
-  test_exp ! -e "$W/$label.started"
-  match_pat 'T/B[.]trace: read failed' "$W/$label.stderr"
+  if [ "$fault" = trace ]; then
+    unreadable "$tree/$OUT/B.trace"
+  else
+    mkdir "$tree/.lake/build/lib/lean/stray"
+    unreadable "$tree/.lake/build/lib/lean/stray"
+  fi
+  LAKE_REMOTE_EXEC_LAZY=1 serve_starts "$label" "$tree" service
   sends_no_run "$label"
+  test_exp -f "$tree/$OUT/A.ilean"
+  if [ "$fault" = trace ]; then test_exp ! -e "$tree/$OUT/B.ilean"; else test_exp -f "$tree/$OUT/B.ilean"; fi
 )
-row r7-serve-service-fetch-reports r_service_fetch
+row r7-serve-service-fetch-skips-trace r_service_fetch r7-serve-service-fetch-skips-trace trace
+row r7-serve-service-fetch-skips-dir r_service_fetch r7-serve-service-fetch-skips-dir dir
 
 r_env_other() (
   local tree=$W/env-other-command-fetches-nothing label=env-other-command-fetches-nothing-cat b
@@ -257,5 +268,34 @@ r_env_lean_path() (
   match_pat '^materialize$' <(requests "$label")
 )
 row env-lean-path-fetches r_env_lean_path
+
+# wrapped_fetches NAME FORM WRAPPER...: in a copy of NAME's tree, `lake env WRAPPER... lean T/C.lean` fetches T.B's
+# `.olean` with no `run` and exits 0
+wrapped_fetches() {
+  local name=$1 tree=$W/$1-$2 label=$1-$2-env
+  shift 2
+  test_cmd cp -a -- "$W/$name" "$tree"
+  LAKE_REMOTE_EXEC_LAZY=1 status_is 0 service_at "$label" "$tree" env "$@" lean T/C.lean
+  test_exp -f "$tree/$OUT/B.olean"
+  match_pat '^materialize$' <(requests "$label")
+  sends_no_run "$label"
+}
+
+r_env_wrapped() (
+  local name=env-wrapped-lean-fetches tree=$W/env-wrapped-lean-fetches-bash label=env-wrapped-lean-fetches-bash-env
+  service_tree "$name" 1
+  test_exp ! -e "$W/$name/$OUT/B.olean"
+  test_cmd cp -a -- "$W/$name" "$tree"
+  LAKE_REMOTE_EXEC_LAZY=1 service_at "$label" "$tree" env bash -c 'exec lean "$1"' bash T/C.lean || true
+  test_cmd_eq '' requests "$label"
+  test_exp ! -e "$tree/$OUT/B.olean"
+  wrapped_fetches "$name" timeout timeout 600
+  if command -v nice > /dev/null; then
+    wrapped_fetches "$name" nice nice
+  else
+    echo "INFO: $name: no \`nice\` on this machine"
+  fi
+)
+row env-wrapped-lean-fetches r_env_wrapped
 
 finish_rows

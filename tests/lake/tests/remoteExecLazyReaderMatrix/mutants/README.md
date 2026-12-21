@@ -3,7 +3,7 @@
 Each control is a patch file `M<n>.patch` in this directory, applied to Lake (`src/lake/`) and built as a mutant Lake.
 The mutant must fail every cell named below; its record lists every cell that it fails. A mutant runs only the faults
 it targets, across all commands, with `MATRIX_CELLS` set to the regular expression given and `L22_TESTS` naming every
-slice of the matrix (`remoteExecLazyReaderMatrix/s1` … `remoteExecLazyReaderMatrix/s6`; a slice that holds none of the
+slice of the matrix (`remoteExecLazyReaderMatrix/s1` … `remoteExecLazyReaderMatrix/s12`; a slice that holds none of the
 cells passes without running any); a control of another test runs that test's directory (`L22_TESTS`). The required
 cells of a fault are those of the rows that reach a reader-mode
 fetch in it: `env`, `serve`, `pack`, `upload`, `shake-force`, and `shake` except under F7 and F12, where plain shake
@@ -26,6 +26,10 @@ In the table, `\|` stands for `|`.
 | M22 | the fetch's restore from the Lake cache removed: `Module.fetchRecordedOutputs?` restores no missing file from its entry (`restoreFromCacheEntry`; `if s.cfg.lazy then` becomes `if false then`), so a build whose package restores every artifact sends a run for a held file that the cache holds. `restoreRecordedOutput` fetches through the same restore, so M21's cells fail too, but `changedentry`, whose entry the restore refuses anyway | `kept_setup_restored_case` of `../remoteExecLazyLost`; in the matrix, the recovery of the lost cells whose artifact is the build-directory file and whose cache entry the package reads: F15 lac-{u,t,f}.pac-t and lac-t.pac-u (LAKE_RESTORE_ARTIFACTS=true), F16 `c1` `rst` lac-u.pac-u, of `env`, `pack`, `upload`, `shake`, `shake-force`, and F16 `c0` `rel` lac-t.pac-{u,t} of all six readers (37 cells) | `L22_TESTS=remoteExecLazyLost`; `^(env\|pack\|upload\|shake\|shake-force):F1(5:c1:lost[.](lac-[utf][.]pac-t\|lac-t[.]pac-u)\|6:c1:rst[.]lost[.]lac-u[.]pac-u)\|^(env\|serve\|pack\|upload\|shake\|shake-force):F16:c0:rel[.]lost[.]lac-t[.]pac-[ut]` |
 | M24 | the usage cutoff's decision replays a lost `.olean` again, as at bd391c64: `Module.skipOrBuildCore` and `skipOrBuild` take `replay?` back, the decision's fetch passes `(replay? := replay?.map fun replay _ => replay record)` without `(rerunLost := false)`, and `fetchRemote` passes `(replay? := some replay)`, so the kept-edit build runs T.B's recorded action where the old Lake compiles T.B | F12's `c1` cells of `env`, `serve`, `pack`, `upload`, `setup-file-nobuild` and `pack-nobuild` (their (d) build with the edit kept, setting on against off) | `^(env\|serve\|pack\|upload\|setup-file-nobuild\|pack-nobuild):F12:c1$` |
 | M25 | the decision's fetch keeps no replay but reruns the producer of a lost `.olean` (`(rerunLost := false)` dropped) | as M24 | as M24 |
+| M26 | the reader message without its cause: `Module.logReaderMessages` drops `: {why}`, and the message keeps the module, the file and the build that it names | every cell whose (a) gives a cause: the `reader` cells of F1, F2, F4, F5, F7, F8, F9, F11 `down`, F12, F13, F14, and of F15, F16 and F17 `lost`, and the F10 cells (the reader message after the integrity message) | `^(env\|serve\|pack\|upload\|shake\|shake-force):F([1-9]\|1[0-7]):` |
+| M27 | the usage cutoff's decision fetches with one request and no retry, as a promotion does (`(inPromotion := true)`), so that an outage under `wait` there leaves T.B's `.olean` missing and T.B compiles | `serve:F18:c1` (its builds with the edit kept) | `:F18:` |
 
 The inventory guard of `../remoteExecLazyReaders/commands.txt` (a `reader` row that the matrix has no cells for fails
-the matrix) is a guard, not a control.
+the matrix) is a guard, not a control. So is F9's `hello-only` check: Lake's client refuses every request after a
+refused or mismatched hello before it writes it (`RemoteExec.call`), so no change of the reader can make the fake see
+one; only a change of the client can fail it.

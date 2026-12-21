@@ -5,9 +5,10 @@ source ../remoteExec/lazy.sh
 
 # `LAKE_REMOTE_EXEC_LAZY=1` changes no action, no input hash and none of the module's files that later steps read when an
 # output file of the module is in the build directory with other bytes than its service record gives (README, "Outputs
-# the service holds"). Each row makes one state, runs the same `lake` commands on a copy of it with the setting on and on
-# another copy with the setting off, and compares what they leave. A compile on this machine gives other bytes than the
-# service's through `skew_toolchain`.
+# the service holds"), and, with the service down, neither the messages that a build prints nor its exit. Each row
+# makes one state, runs the same `lake` commands on a copy of it with the setting on and on another copy with the
+# setting off, and compares what they leave or print. A compile on this machine gives other bytes than the service's
+# through `skew_toolchain`.
 export LAKE_REMOTE_EXEC_LAZY=1
 
 # skew_toolchain: the tested Lake beside a `lean` that, while the file $SKEW_ON exists, compiles T/B.lean with one more
@@ -127,11 +128,13 @@ on_off() {
   no_match_pat 'exit [1-9]' "$W/$name-on.facts"
 }
 
-# held_seed NAME HELD: the chain in $W/NAME, with its own store and Lake cache, built up to T.B with the service; T.B's
-# output HELD (its path in the tree) is held
+# held_seed NAME HELD [FIRST]: the chain in $W/NAME, with its own store and Lake cache, built up to T.B with the
+# service; T.B's output HELD (its path in the tree) is held. FIRST, when given, is built before with the setting off, so
+# that its outputs are in the build directory.
 held_seed() {
   export FAKE_CAS="$W/$1-cas"
   new_chain "$1"
+  if [ -n "${3:-}" ]; then LAKE_REMOTE_EXEC_LAZY=0 remote_build "$1-seed-first" "$W/$1" "$3"; fi
   remote_build "$1-seed" "$W/$1" T.B
   test_exp ! -e "$W/$1/$2"
 }
@@ -161,13 +164,16 @@ for ext, out in (record or {}).get('outputs', {}).items():
 PY
 }
 
-# olean_state NAME KIND: the held chain $W/NAME with T.B's `.olean` in the build directory, with no `.hash`, as a compile
-# that stopped after `lean` wrote its outputs and before Lake wrote the trace leaves it, with the bytes of a local compile
-# (KIND other) or of the record (KIND record)
+# olean_state NAME KIND [HELD [FIRST]]: the chain of `held_seed NAME HELD FIRST` (HELD by default T.B's `.olean`) with
+# T.B's `.olean` in the build directory, with no `.hash`, as a compile that stopped after `lean` wrote its outputs and
+# before Lake wrote the trace leaves it, with the bytes of a local compile (KIND other) or of the record (KIND record)
 olean_state() {
   local tree=$W/$1 record
-  held_seed "$1" "$OUT/B.olean"
+  held_seed "$1" "${3:-$OUT/B.olean}" "${4:-}"
   record=$(remote_digest "$tree" T.B olean)
+  # With the usage cutoff the seed fetches T.B's `.olean` as a read-only link to its Lake cache entry, which keeps its
+  # bytes.
+  rm -f "$tree/$OUT/B.olean" "$tree/$OUT/B.olean.hash"
   if [ "$2" = other ]; then
     local_skew "$1"
     cp "$W/$1-local/$OUT/B.olean" "$tree/$OUT/B.olean"
@@ -181,6 +187,15 @@ olean_state() {
 present_olean() {
   olean_state "$1" "$2"
   on_off "$1" present_facts 'build T.B' 'build T.C'
+  match_pat '^[0-9a-f]{16} ' "$W/$1-on.facts"
+}
+
+# Row olean-other-cache: olean-other on the usage cutoff's cache-first path (the cutoff on, the artifact cache on,
+# LAKE_RESTORE_ARTIFACTS=false), where the seed fetches T.B's `.olean` and holds its `.c`; then `lake build T.C`
+present_olean_cache() {
+  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false
+  olean_state "$1" other .lake/build/ir/T/B.c
+  on_off "$1" present_facts 'build T.C'
   match_pat '^[0-9a-f]{16} ' "$W/$1-on.facts"
 }
 
@@ -230,6 +245,45 @@ outage() {
   on_off outage present_facts 'build T.B' 'build T.C'
 }
 
+# messages LABEL TREE STATUS: STATUS and what LABEL's `lake` command printed, without the tree's path, the job counter
+# and the times
+messages() {
+  echo "exit $3"
+  cat "$W/$1.stdout" "$W/$1.stderr" | "$PYTHON" -c '
+import os, re, sys
+text = sys.stdin.read().replace(os.path.realpath(sys.argv[1]), "<TREE>").replace(sys.argv[1], "<TREE>")
+for line in text.splitlines():
+    print(re.sub(r" \(\d+(?:\.\d+)?m?s\)$", "", re.sub(r"\[\d+/\d+\] ", "", line)))' "$2"
+}
+
+# Rows down-local and down-fail: from olean_state with a local compile's bytes and T.A built first with the setting
+# off, so that T.B alone has held outputs, among them its `.ilean`, which no Lake cache entry holds (the artifact cache
+# is off); from copies of that state, `lake build T.C` with the service down and LAKE_REMOTE_EXEC_FALLBACK=FALLBACK,
+# with the setting on and with it off. The exit and the messages printed, T.B's saved log among them, are the same, and
+# T.B's message prints MARKERS times: once, from its compile here, under `local`, and never under `fail`, whose error
+# ends T.B's job before any replay.
+present_down() {
+  local name=$1 fallback=$2 markers=$3 setting lazy status failures=0
+  olean_state "$name" other "$OUT/B.olean" T.A
+  test_exp -f "$W/$name/$OUT/A.ilean"
+  test_exp ! -e "$W/$name/$OUT/B.ilean"
+  mkdir -p "$LAKE_CACHE_DIR"
+  test_exp -z "$(find "$LAKE_CACHE_DIR" -name '*.ilean')"
+  for setting in on off; do
+    if [ "$setting" = on ]; then lazy=1; else lazy=0; fi
+    cp -a "$W/$name" "$W/$name-$setting"
+    cp -a "$LAKE_CACHE_DIR" "$W/$name-$setting-cache"
+    touch "$W/$name-$setting.down"
+    status=0
+    LAKE_REMOTE_EXEC_LAZY=$lazy LAKE_REMOTE_EXEC_FALLBACK=$fallback FAKE_DOWN_FILE="$W/$name-$setting.down" \
+      LAKE_CACHE_DIR="$W/$name-$setting-cache" service_at "$name-$setting" "$W/$name-$setting" build T.C || status=$?
+    messages "$name-$setting" "$W/$name-$setting" "$status" > "$W/$name-$setting.messages"
+  done
+  test_cmd diff -u "$W/$name-on.messages" "$W/$name-off.messages" || failures=$((failures + 1))
+  test_exp "$(grep -c B-eval-marker "$W/$name-on.messages" || true)" = "$markers" || failures=$((failures + 1))
+  test_exp "$failures" = 0
+}
+
 # row NAME COMMAND...: COMMAND in a background subshell, which keeps `set -e`, so that every row runs and reports
 failed=()
 row() {
@@ -241,6 +295,9 @@ row() {
 
 row olean-record present_olean olean-record record
 row olean-other present_olean olean-other other
+row olean-other-cache present_olean_cache olean-other-cache
+row down-local present_down down-local local 1
+row down-fail present_down down-fail fail 0
 row outage outage
 row held-ilean held_steps held-ilean 'build +T.B:ilean'
 row held-ltar held_steps held-ltar 'build +T.B:ltar'

@@ -1,8 +1,7 @@
 diff --git a/src/lake/Lake/CLI/Build.lean b/src/lake/Lake/CLI/Build.lean
-index fee7ecb232..6920147dcd 100644
 --- a/src/lake/Lake/CLI/Build.lean
 +++ b/src/lake/Lake/CLI/Build.lean
-@@ -71,7 +71,6 @@ def BuildSpec.fetchForCli (self : BuildSpec) : FetchM (Job (BuildData self.info.
+@@ -71,7 +71,6 @@
    have : OptDataKind (BuildData self.info.key) := job.kind
    let reader ← job.mapM fun data => do
      let arts ← artsJob.await

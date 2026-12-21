@@ -17,7 +17,11 @@ source ./lib.sh
 # fetches held files and checks each against its record's digest, and does nothing else: no compile, no service action
 # (no `run` at all: a lost blob is not replayed), no trace, record, `.nobuild` or marker written, no restore from a
 # cache. Every reader failure gives the reader message: `<module>: `, then the held file's absolute path under the
-# package's `.lake/build`, then `` run `lake build +<module>:<facet>` ``.
+# package's `.lake/build`, then its cause, then `` run `lake build +<module>:<facet>` ``. The cause: `the build service
+# did not answer` (F1, F2, F11 `down`), `the build service lost it, and a reader runs no action` (a lost blob), `the
+# build service could not supply it: <the service's error>` (F4), `the build service is refused` or `the build service
+# runs another Lean` (F9), and after an error of the fetch itself (F10) `the build service could not supply it (see the
+# error above)`, or `not fetched after the failure above` for a file of the same request.
 #
 # Commands: the matrix takes its readers from the `reader` rows of ../remoteExecLazyReaders/commands.txt and fails on a
 # reader row with no cells: `env` (`lake env lean T/C.lean`), `serve`, `pack`, `upload` (with a `gh` that logs and exits
@@ -26,14 +30,16 @@ source ./lib.sh
 # of their cells expects the exit, error lines and writes that the same command gave at c180a1e4 for that fault
 # (baseline.jsonl; a cell with no record prints the line to add, `BASELINE {...}`), and no run and no marker.
 # Which file a failed fetch of several names, and which fetched outputs it leaves, follow the fetch order, so the
-# records name no module of the chain in their error lines and hold no fetched output among their writes. A write's
-# content hash in a Lake cache artifact's name, input hash in a Lake cache mapping's name and target triple in the
-# package archive's name are compared as `<hash>` and `<triple>`, since another toolchain or host chooses them; the
-# number, kind and path class of the writes (a mapping's scope too), the exit and the error lines are compared exactly,
-# and a control (`matrix.py baseline-selftest`, run first) checks that one write more, one fewer or one of another path
-# class, scope or kind still differs. F14's and the `rc` cells' records are those of e572c22d, the head of the shared
-# cache's restore before this change. A record's `note` says why it is this change's result rather than the base's (a
-# base result that came from a defect the change fixes), or which run showed a name that the comparison replaces.
+# records name no module of the chain in their error lines and hold no fetched output among their writes. The content
+# hash in a Lake cache artifact's name is compared as the module output whose bytes it names (`T.A.olean`: a run's by
+# the output descriptors of its trees' traces, a record's by baseline-names.json), else as `<hash>`; the input hash in
+# a Lake cache mapping's name and the target triple in the package archive's name as `<hash>` and `<triple>`, since
+# another toolchain or host chooses them; the number, kind and path class of the writes (a mapping's scope too), the
+# exit and the error lines are compared exactly, and a control (`matrix.py baseline-selftest`, run first) checks that
+# one write more, one fewer or one of another path class, scope, kind or module still differs. F14's and the `rc`
+# cells' records are those of e572c22d, the head of the shared cache's restore before this change. A record's `note`
+# says why it is this change's result rather than the base's (a base result that came from a defect the change fixes),
+# or which run showed a name that the comparison replaces.
 # Three build rows run against their records at c180a1e4 too, requests and fetched outputs included: `build-file-off`
 # (`lake build +T.B:olean`) and `setup-file-off` (`lake setup-file T/C.lean` with LAKE_RESTORE_ARTIFACTS=true), both
 # with the setting off and under F11 `cache` only, and `build-file-nobuild` (`lake build --no-build +T.B:olean`, F16
@@ -62,10 +68,13 @@ source ./lib.sh
 #      cause "the build service runs another Lean", exit 1 under `local` and 75 under `wait` and `fail`.
 #      `unverified.<fallback>`: a hello that reports the client's toolchain unverified (FAKE_UNVERIFIED=1): the reader
 #      message with the cause "the build service is refused", exit 1. A reader takes the session's decision before it
-#      fetches, so the fake gets the hello only; no F9 reader prints "falling back to local compilation". (e): the
-#      fake's log has a hello answer that names that toolchain (the other Lean's githash, or the client's) and does
-#      not verify it. The `--no-build` rows run F9 under `local` only (`c0`, `c1`), as their records at c180a1e4.
-#   F10 the service's bytes of the own blob are not the record's: exit 1, the integrity message.
+#      fetches; no F9 reader prints "falling back to local compilation". (e): the fake's log has a hello answer that
+#      names that toolchain (the other Lean's githash, or the client's) and does not verify it, and, a guard of the
+#      client rather than of the reader (`hello-only`), no request but hello: the client refuses every request after
+#      such a hello before it writes it. The `--no-build` rows run F9 under `local` only (`c0`, `c1`), as their records
+#      at c180a1e4.
+#   F10 the service's bytes of the own blob are not the record's: exit 1, the integrity message, then T.B's reader
+#      message with the cause of an error above.
 #   F11 a tree built with the setting off, T.B's .olean and .ilean deleted from it; service up (`up`: success) and
 #      down (`down`, `local`: F2's result). (b) allows only the fetched files (and the archive of `lake pack` and
 #      `lake upload`); (d) compares with the builds of the same start without the command, setting on. `cache`
@@ -85,10 +94,14 @@ source ./lib.sh
 #      (b) compares with no change: the setting off restores from the cache, a
 #      reader must not. Plain shake's checkNoBuild runs outside reader mode: its cells expect the setting off's result,
 #      judged by (b) against the setting off's changes.
-#   F14 F13 with LAKE_REMOTE_CACHE set to a mock shared cache that holds T.A (../remoteCache/lib.sh). Only where the
-#      head has the shared cache's restore (../remoteExec/restore.sh) and the runner python 3.11 or later and curl with
-#      --aws-sigv4, which the mock shared cache needs; there every other cell also runs again with that setting
-#      (variant `rc`). Elsewhere the matrix prints `NOT RUN:` and what is missing.
+#   F14 F13 with LAKE_REMOTE_CACHE set to a mock shared cache that holds T.A (../remoteCache/lib.sh), which the cell
+#      asserts before the command: T.A's mapping of its current source's input hash, and each artifact that it names.
+#      The start puts the mapping that the plain route's push of the same source made under the cell's input hash,
+#      which a restore of the cell's T.A looks up; F14's cells take a mock shared cache of their own, apart from the
+#      `rc` cells', whose restores of a T.A of the same inputs would find it.
+#      Only where the head has the shared cache's restore (../remoteExec/restore.sh) and the runner python 3.11 or
+#      later and curl with --aws-sigv4, which the mock shared cache needs; there every other cell also runs again with
+#      that setting (variant `rc`). Elsewhere the matrix prints `NOT RUN:` and what is missing.
 #   F15 (c1) the usage cutoff keeps T.B, as in kept_case (../remoteExecLazyLost): `def unused : Nat := 0` in T/A.lean
 #      from the first build, then 1, and the build executes T.A and keeps T.B (with LAKE_ARTIFACT_CACHE=true and
 #      LAKE_RESTORE_ARTIFACTS=true when the combination turns the artifact cache on, whose cells then run with
@@ -112,6 +125,11 @@ source ./lib.sh
 #      package's `enableArtifactCache` (`pac-`) unset, true and false. Each start of F15 to F17 has a service record in
 #      T.B's trace.
 #   F17 (c1) a kept-module check's accept (`acceptKept`) under `local`, then F15's `present` and `lost`.
+#   F18 (serve; c1) F15's unused definition in T/A.lean from the first build, then 1 (reverted before (d)'s three
+#      builds), T.B's blob kept: success. (d) also runs F12's builds with the edit kept under
+#      LAKE_REMOTE_EXEC_FALLBACK=wait, where the service goes down at the first materialize of T.B's `.olean` (T.B's
+#      usage cutoff decision, since `lake serve` fetches only `.ilean` files and the Lake cache holds no entry of the
+#      `.olean`, both asserted) and comes back 5 s later: each build keeps T.B with no run of it, as the setting off.
 #
 # The recovery of F5, F15, F16 and F17 after (d): `lake build +T.B:<facet>`, as the reader message names it. Whether the
 # Lake cache holds that file's entry follows from the cell's settings and start, and the cell asserts it before the
@@ -136,14 +154,20 @@ source ./lib.sh
 # outputs, so a first build after the start builds them again); (e) the fake's log shows
 # the fault. The rows against a record at c180a1e4 take (a) and (b) from it, and a `*-off` row also (c) and no (d).
 #
-# Slices: `sN/test.sh` sets SLICE=N and SLICES and sources this file, in `sN/work`; ctest and `L22_TESTS` name them
-# `remoteExecLazyReaderMatrix/sN`. A slice takes the cells of every SLICES-th start group (`group_of`), from the
-# SLICE-th, in the order in which `all_cells` first names each group, so that a start is built in one slice only. Every
-# cell is in exactly one slice; each slice prints how many of all the cells and groups it takes, and its `CELL` lines.
+# Slices: `sN/test.sh` sets SLICE=N and SLICES (12) and sources this file, in `sN/work`; ctest and `L22_TESTS` name them
+# `remoteExecLazyReaderMatrix/sN`. A slice takes whole start groups (`group_of`), so that a start is built in one slice
+# only: every slice assigns the groups alike, by their measured seconds (slice-weights.txt; the column with the `rc`
+# cells where they run), heaviest first, each to the slice with the fewest seconds so far; a group that the file does
+# not name weighs the mean of those it names. Every cell is in exactly one slice; each slice prints how many of all the
+# cells, groups and weighed seconds it takes, and its `CELL` lines. ctest runs as many tests at once as the runner has
+# CPUs (`-j$NPROC`), so the slices can run together: each takes the cgroup's CPUs divided by SLICES (at least one) at
+# once, and there are enough slices that one slice's work on one CPU stays well under ctest's default timeout of 1500 s
+# on a runner of 4 CPUs.
 #
 # MATRIX_CELLS: a regular expression of the cell ids to run (default: all), within the slice; a slice with no cell that
-# it selects runs nothing and passes. MATRIX_JOBS: cells at once (default: the CPUs of the cgroup). MATRIX_VERBOSE=1
-# prints the log of every cell, not only of those that fail. A cell id is `<command>:<fault>:c<cutoff>[:<variant>]`.
+# it selects runs nothing and passes. MATRIX_JOBS: cells at once (default: the CPUs of the cgroup divided by SLICES, at
+# least one). MATRIX_VERBOSE=1 prints the log of every cell, not only of those that fail. A cell id is
+# `<command>:<fault>:c<cutoff>[:<variant>]`.
 
 mx baseline-selftest
 
@@ -162,25 +186,50 @@ fi
 RC_AVAILABLE=1
 [ "${#RC_MISSING[@]}" = 0 ] || RC_AVAILABLE=0
 
-declare -A GROUP_INDEX=() GROUP_OF=()
-CELLS=() slice_cells=0 slice_groups=0 all=0
+declare -A GROUP_OF=() GROUP_SEEN=() WEIGHT=() SLICE_OF=()
+GROUP_KEYS=() CELL_IDS=() CELL_GROUPS=()
 while read -r cell; do
-  all=$((all + 1))
   # `group_of` reads the command only as plain or shake (`cell_fixture`), so its key is computed once per such class
   IFS=: read -r sel_cmd sel_fault sel_cut sel_var <<< "$cell"
   case $sel_cmd in shake | shake-force) memo=shake ;; *) memo=plain ;; esac
   memo+=":$sel_fault:$sel_cut:$sel_var"
   if [ -z "${GROUP_OF[$memo]:-}" ]; then GROUP_OF[$memo]=$(group_of "$cell"); fi
   key=${GROUP_OF[$memo]}
-  if [ -z "${GROUP_INDEX[$key]:-}" ]; then
-    GROUP_INDEX[$key]=${#GROUP_INDEX[@]}
-    if [ $((GROUP_INDEX[$key] % ${SLICES:-1})) = $((${SLICE:-1} - 1)) ]; then slice_groups=$((slice_groups + 1)); fi
-  fi
-  [ $((GROUP_INDEX[$key] % ${SLICES:-1})) = $((${SLICE:-1} - 1)) ] || continue
-  slice_cells=$((slice_cells + 1))
-  if [[ $cell =~ ${MATRIX_CELLS:-.} ]]; then CELLS+=("$cell"); fi
+  CELL_IDS+=("$cell") CELL_GROUPS+=("$key")
+  if [ -z "${GROUP_SEEN[$key]:-}" ]; then GROUP_SEEN[$key]=1; GROUP_KEYS+=("$key"); fi
 done < <(all_cells)
-echo "slice ${SLICE:-1} of ${SLICES:-1}: $slice_cells of $all cells, $slice_groups of ${#GROUP_INDEX[@]} start groups"
+while read -r key w_plain w_rc; do
+  if [ "$RC_AVAILABLE" = 1 ]; then WEIGHT[$key]=$w_rc; else WEIGHT[$key]=$w_plain; fi
+done < <(grep -v '^#' slice-weights.txt)
+named=0 named_sum=0
+for key in "${GROUP_KEYS[@]}"; do
+  if [ -n "${WEIGHT[$key]:-}" ]; then named=$((named + 1)) named_sum=$((named_sum + WEIGHT[$key])); fi
+done
+mean=1
+if [ "$named" -gt 0 ]; then mean=$((named_sum / named)); fi
+loads=() total=0
+for ((s = 0; s < ${SLICES:-1}; s++)); do loads+=(0); done
+while read -r w i key; do
+  best=0
+  for ((s = 1; s < ${SLICES:-1}; s++)); do
+    if [ "${loads[s]}" -lt "${loads[best]}" ]; then best=$s; fi
+  done
+  SLICE_OF[$key]=$best
+  loads[best]=$((loads[best] + w)) total=$((total + w))
+done < <(for i in "${!GROUP_KEYS[@]}"; do echo "${WEIGHT[${GROUP_KEYS[$i]}]:-$mean} $i ${GROUP_KEYS[$i]}"; done |
+  sort -k1,1nr -k2,2n)
+mine=$((${SLICE:-1} - 1))
+CELLS=() slice_cells=0 slice_groups=0
+for key in "${GROUP_KEYS[@]}"; do
+  if [ "${SLICE_OF[$key]}" = "$mine" ]; then slice_groups=$((slice_groups + 1)); fi
+done
+for i in "${!CELL_IDS[@]}"; do
+  [ "${SLICE_OF[${CELL_GROUPS[$i]}]}" = "$mine" ] || continue
+  slice_cells=$((slice_cells + 1))
+  if [[ ${CELL_IDS[$i]} =~ ${MATRIX_CELLS:-.} ]]; then CELLS+=("${CELL_IDS[$i]}"); fi
+done
+echo "slice ${SLICE:-1} of ${SLICES:-1}: $slice_cells of ${#CELL_IDS[@]} cells, $slice_groups of ${#GROUP_KEYS[@]}" \
+  "start groups, ${loads[mine]} of $total weighed seconds"
 test_exp "$slice_cells" -gt 0
 # F16's `rel` start needs a Lake other than the tested one (`reference_lake`); where none exists, as in the repository's
 # CI, its cells are not run
@@ -209,15 +258,16 @@ if [ "$RC_AVAILABLE" = 0 ]; then
   echo "NOT RUN: F14 and the \`rc\` cells: ${missing%; }"
 fi
 
-JOBS=${MATRIX_JOBS:-}
-if [ -z "$JOBS" ] && [ -r /sys/fs/cgroup/cpu.max ]; then
-  JOBS=$(awk '$1 != "max" { print int($1 / $2) }' /sys/fs/cgroup/cpu.max)
+CPUS=''
+if [ -r /sys/fs/cgroup/cpu.max ]; then
+  CPUS=$(awk '$1 != "max" { print int($1 / $2) }' /sys/fs/cgroup/cpu.max)
 fi
-if [ -z "$JOBS" ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ]; then
-  JOBS=$(awk -v p="$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)" '$1 > 0 { print int($1 / p) }' \
+if [ -z "$CPUS" ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ]; then
+  CPUS=$(awk -v p="$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)" '$1 > 0 { print int($1 / p) }' \
     /sys/fs/cgroup/cpu/cpu.cfs_quota_us)
 fi
-JOBS=${JOBS:-$(nproc)}
+CPUS=${CPUS:-$(nproc)}
+JOBS=${MATRIX_JOBS:-$((CPUS / ${SLICES:-1}))}
 [ "$JOBS" -ge 1 ] || JOBS=1
 
 # `lake serve` runs with a `lean` that marks the start of the server (`SERVE_MARK`) and then runs the real one.
@@ -271,9 +321,16 @@ groups_of() {
   done | sort -u
 }
 
-plain=() rc=()
+# F14's cells take a mock shared cache of their own: another `rc` cell's restore would find there what F14 puts in it
+plain=() rc=() shared=()
 for cell in "${CELLS[@]}"; do
-  if needs_rc "$cell"; then rc+=("$cell"); else plain+=("$cell"); fi
+  if [[ $cell == *:F14:* ]]; then
+    shared+=("$cell")
+  elif needs_rc "$cell"; then
+    rc+=("$cell")
+  else
+    plain+=("$cell")
+  fi
 done
 echo "reader matrix: ${#CELLS[@]} cells, $JOBS at once"
 started=$SECONDS
@@ -284,21 +341,49 @@ if [ "${#plain[@]}" -gt 0 ]; then
   run_pool run_cell cells "${plain[@]}"
   echo "cells: ${#plain[@]} in $((SECONDS - started)) s"
 fi
-if [ "${#rc[@]}" -gt 0 ]; then
-  # The mock shared cache works beside the file that sources its library: a copy in the slice's `work`
-  mkdir -p "$W/rc"
-  cp rc/start.sh "$W/rc/start.sh"
-  source "$W/rc/start.sh"
+# start_mock NAME: a mock shared cache in the slice's `work/NAME`; its library works beside the file that sources it, so
+# a copy of rc/start.sh there. stop_mock: stops its servers and drops the library's EXIT trap, whose `kill` of servers
+# already reaped would fail and, under `set -e`, turn the slice's exit status to 1.
+start_mock() {
+  mkdir -p "$W/$1"
+  cp rc/start.sh "$W/$1/start.sh"
+  source "$W/$1/start.sh"
   export LAKE_ARTIFACT_CACHE=false
   unset LAKE_RESTORE_ARTIFACTS
-  for fx in chain mchain; do
-    make_fixture "$fx" "$W/rc-push-$fx" u ''
-    push_build "rc-push-$fx" "$W/rc-push-$fx" T.C
-  done
+}
+stop_mock() {
+  kill "$SERVER_PID" "$SERVER2_PID" 2> /dev/null || true
+  trap - EXIT
+}
+if [ "${#rc[@]}" -gt 0 ]; then
+  start_mock rc
   mapfile -t keys < <(groups_of rcref "${rc[@]}")
   if [ "${#keys[@]}" -gt 0 ]; then run_pool prep_rc_group rcgroups "${keys[@]}"; fi
   run_pool run_cell cells "${rc[@]}"
   echo "rc cells: ${#rc[@]} in $((SECONDS - started)) s"
+  stop_mock
+fi
+if [ "${#shared[@]}" -gt 0 ]; then
+  start_mock rc-f14
+  # The pushes of each fixture, whose T.A mappings F14 puts under its cells' input hashes (`fault_setup`); a
+  # precompiled T.A (F14 `native`) has outputs of its own
+  pushes=(chain mchain)
+  if [[ " ${shared[*]} " == *:F14:c0:native* ]]; then pushes+=(chain-native mchain-native); fi
+  for fx in "${pushes[@]}"; do
+    native='' push_lake=$LAKE
+    if [[ $fx == *-native ]]; then native=native push_lake=$NATIVE_LAKE; fi
+    make_fixture "${fx%-native}" "$W/rc-push-$fx" u "$native"
+    LAKE=$push_lake LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true push_build "rc-push-$fx" "$W/rc-push-$fx" T.C
+    if [ ! -f "$(mapping_of "$W/rc-push-$fx" T.A)" ]; then
+      echo "FAILURE: the push of $fx left no mapping of T.A in the mock shared cache"
+      exit 1
+    fi
+  done
+  mapfile -t keys < <(groups_of rcref "${shared[@]}")
+  if [ "${#keys[@]}" -gt 0 ]; then run_pool prep_rc_group rcgroups "${keys[@]}"; fi
+  run_pool run_cell cells "${shared[@]}"
+  echo "F14 cells: ${#shared[@]} in $((SECONDS - started)) s"
+  stop_mock
 fi
 
 failed=()

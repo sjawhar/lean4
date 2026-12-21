@@ -1,11 +1,10 @@
 diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
-index 57d1a4b136..0cad59583e 100644
 --- a/src/lake/Lake/Build/Module.lean
 +++ b/src/lake/Lake/Build/Module.lean
-@@ -3289,7 +3289,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
+@@ -3293,7 +3293,7 @@
    if let some record := remote? then
-     -- No replay: one of a lost blob runs today's action, which can retire the record and fail the build, where the old
-     -- Lake, which needs the outputs on disk, compiles the module
+     -- No replay: replaying a lost blob runs today's action, which can retire the record and fail the build; a module
+     -- whose `.olean` cannot be fetched compiles instead
 -    unless (← mod.fetchRecordedOutputs? record #["olean"] savedTrace.moduleOutputDescrs? (rerunLost := false)) do
 +    unless (← mod.fetchRecordedOutputs? record #["olean"] savedTrace.moduleOutputDescrs?) do
        return ← noVerdict "its outputs are missing"

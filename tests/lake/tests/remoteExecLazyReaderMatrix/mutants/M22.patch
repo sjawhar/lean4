@@ -1,8 +1,7 @@
 diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
-index 57d1a4b136..cd99ef01e9 100644
 --- a/src/lake/Lake/Build/Module.lean
 +++ b/src/lake/Lake/Build/Module.lean
-@@ -1871,7 +1871,7 @@ partial def Module.fetchRecordedOutputs? (mod : Module) (record : RemoteExec.Rec
+@@ -1873,7 +1873,7 @@
    let mut fetched := true
    unless mine.isEmpty do
      try

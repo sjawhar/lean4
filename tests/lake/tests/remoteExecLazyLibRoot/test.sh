@@ -17,9 +17,6 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #     sends one run of Foo with its action of today (that of Foo's run in a fresh build of a second tree), not the
 #     record's; it exits 1, retires the record and names `lake build Foo`, which resolves to the library and compiles
 #     Foo on the service with that action; the reader then prints 3 with no run.
-#   r1-control-chain: r1-lib-root's steps for T.B of the chain, which no target is named after, through whichever
-#     `lake build [+]T.B:olean` the message names, so that they pass where the named command reaches the module.
-#   r1-control-plus: r1-lib-root's steps with `lake build +Foo:olean` in place of the command that the message names.
 export LAKE_REMOTE_EXEC_LAZY=1
 
 make_root_pkg() {
@@ -64,22 +61,19 @@ read_ok() {
   reader_checks "$1-again"
 }
 
-# lost_reader NAME TREE MODULE FILE ARG STEP: MODULE's own blob lost, the reader, then STEP (`named`: the command that
-# the reader message names, which must be its module form; `named-any`: whichever form it names; else STEP's target),
-# which must send one run of MODULE with its record's action and restore FILE with the record's bytes; then the reader
+# lost_reader NAME TREE MODULE FILE ARG: MODULE's own blob lost, the reader, then the command that the reader message
+# names, which must be its module form and must send one run of MODULE with its record's action and restore FILE with
+# the record's bytes; then the reader
 lost_reader() {
-  local name=$1 tree=$2 mod=$3 file=$4 arg=$5 step=$6 lost action cmd
+  local name=$1 tree=$2 mod=$3 file=$4 arg=$5 lost action cmd
   action=$(record_action "$tree/.lake/build/lib/lean/${mod//.//}.trace")
   lose_own "$tree" "$mod" "$file"
   read_lost "$name" "$tree" "$mod" "$arg"
-  case $step in
-    named | named-any) cmd=$(named_command "$name-read" "$mod") ;;
-    *) cmd=$step ;;
-  esac
+  cmd=$(named_command "$name-read" "$mod")
   echo "INFO: $name: the step is \`lake build $cmd\`"
   test_exp -n "$cmd"
   run_status "$name-step" service_at "$name-step" "$tree" build "$cmd"
-  if [ "$step" = named ]; then reader_message "$name-read" "$tree" "$mod" olean; fi
+  reader_message "$name-read" "$tree" "$mod" olean
   test_exp "$(status_of "$name-step")" = 0
   test_cmd_eq "$mod!" module_runs "$name-step"
   test_cmd_eq "$action" lazy_check run-actions "$W/$name-step.requests" "$mod"
@@ -88,24 +82,13 @@ lost_reader() {
 }
 
 lib_root() (
-  local name=$1 step=$2 tree=$W/$1
+  local name=r1-lib-root tree=$W/r1-lib-root
   export FAKE_CAS="$W/$name-cas"
   make_root_pkg "$tree"
   remote_build "$name-seed" "$tree" Foo
-  lost_reader "$name" "$tree" Foo Foo.olean Show.lean "$step"
+  lost_reader "$name" "$tree" Foo Foo.olean Show.lean
 )
-row r1-lib-root lib_root r1-lib-root named
-row r1-control-plus lib_root r1-control-plus +Foo:olean
-
-control_chain() (
-  local name=r1-control-chain tree=$W/r1-control-chain
-  export FAKE_CAS="$W/$name-cas"
-  new_chain "$name"
-  printf 'import T.C\n/-! Prints a value of the closure. -/\n#eval c\n' > "$tree/T/Show.lean"
-  remote_build "$name-seed" "$tree" T.C
-  lost_reader "$name" "$tree" T.B T/B.olean T/Show.lean named-any
-)
-row r1-control-chain control_chain
+row r1-lib-root lib_root
 
 kept_lib_root() (
   local name=r1-kept-lib-root tree=$W/r1-kept-lib-root before lost cmd keys

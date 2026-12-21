@@ -17,6 +17,18 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #   serve-no-session-info: `lake serve` without LAKE_REMOTE_EXEC, in a tree whose files the service holds and in an
 #     eager tree: as Lake without a service, it fetches nothing and reads no trace, so it sends no request, writes no
 #     trace, marker or `.nobuild` file, prints no reader message and starts the server.
+# Wait rows: held outputs that the service cannot supply because a reader waits for it and finds it on another Lean or
+# refused. LAKE_REMOTE_EXEC_FALLBACK=wait, `lake env lean T/C.lean` under `timeout 600` in a copy of a chain tree that
+# the service built with every output held (wait_seed). A request of the reader answers UNAVAILABLE, so it waits for
+# the service, and the probe then finds it on another Lean or refused. The reader fails with the reader message, whose
+# cause is the probe's verdict, `the build service runs another Lean: <message>` or `the build service is refused:
+# <message>`, never `could not supply it`; exit code 75 for another Lean, 1 for a refusal. It sends the service only
+# `hello` and `materialize`, and writes no trace, marker or `.nobuild` file.
+#   wait-outage-mismatch: FAKE_HELLO_SEQUENCE=mismatch-after-outage: the first `hello` unreachable, so that the reader's
+#     `materialize` answers UNAVAILABLE without reaching the service; every later `hello` another Lean.
+#   wait-materialize-outage-mismatch: the first `hello` active, and every `materialize` answering UNAVAILABLE with no
+#     `missing` (FAKE_REPLAY_METHOD); every later `hello` another Lean (FAKE_UNVERIFIED_LATER).
+#   wait-materialize-outage-refused: the same, every later `hello` refused (FAKE_HELLO_SEQUENCE=refused-later).
 export LAKE_REMOTE_EXEC_LAZY=1 LAKE_REMOTE_EXEC_FALLBACK=local
 
 # SERVE_LAKE: a Lake whose `lean` marks the start of a server (`lean --server`) in the file $SERVE_MARK, then runs the
@@ -28,6 +40,12 @@ printf '%s\n' '#!/usr/bin/env bash' 'if [ "${1:-}" = --server ] && [ -n "${SERVE
 chmod +x "$W/serve-toolchain/bin/lean"
 export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean"
 SERVE_LAKE=$W/serve-toolchain/bin/lake
+
+# A Lake that ends after 600 s, for a reader that would wait for the service forever
+printf '#!/usr/bin/env bash\nexec timeout 600 "$REAL_LAKE" "$@"\n' > "$W/timed-lake"
+chmod +x "$W/timed-lake"
+# A `materialize` answer of a service that did not answer (no `missing`: no blob is lost)
+printf '{"code": "UNAVAILABLE", "message": "fake: the build service did not answer"}\n' > "$W/materialize-outage.json"
 
 make_env_tree() {
   make_pkg "$1"
@@ -133,5 +151,54 @@ serve_no_session() {
   serve_at ns-eager-serve "$W/ns-eager"
 }
 row serve-no-session-info serve_no_session
+
+wait_seed() {
+  export FAKE_CAS="$W/wait-seed-cas"
+  new_chain wait-seed
+  remote_build wait-seed "$W/wait-seed" T.C
+  held_only "$W/wait-seed" T.B
+}
+
+# wait_probe NAME FIRST LATER: the wait row NAME, whose first `hello` is FIRST (`unreachable` or `active`) and whose
+# probe finds LATER (`mismatch` or `refused`)
+wait_probe() (
+  local name=$1 first=$2 later=$3 tree=$W/$1 label=$1-env status=0 cause
+  export FAKE_CAS="$W/wait-seed-cas" LAKE_CACHE_DIR="$W/$name-cache"
+  test_cmd cp -a -- "$W/wait-seed" "$tree"
+  if [ "$first" = unreachable ]; then
+    export FAKE_HELLO_SEQUENCE=mismatch-after-outage FAKE_HELLO_STATE="$W/$name.hellos"
+  else
+    export FAKE_REPLAY_METHOD=materialize FAKE_REPLAY_FILE="$W/materialize-outage.json"
+    if [ "$later" = mismatch ]; then
+      export FAKE_UNVERIFIED_LATER="$W/$name.hellos"
+    else
+      export FAKE_HELLO_SEQUENCE=refused-later FAKE_HELLO_STATE="$W/$name.hellos"
+    fi
+  fi
+  REAL_LAKE=$LAKE LAKE=$W/timed-lake LAKE_REMOTE_EXEC_FALLBACK=wait reader_at "$label" "$tree" env lean T/C.lean ||
+    status=$?
+  echo "INFO: $label: exit $status; hellos: $(grep -c . "$W/$name.hellos" || true)"
+  reader_checks "$label"
+  reader_message "$label" "$tree" - olean
+  test_exp "$(grep -c . "$W/$name.hellos")" -ge 2
+  if [ "$first" = unreachable ]; then
+    no_match_pat '^materialize$' <(requests "$label")
+  else
+    match_pat '^materialize$' <(requests "$label")
+  fi
+  if [ "$later" = mismatch ]; then
+    test_exp "$status" = 75
+    cause='the build service runs another Lean: build service at [^ ]+ runs Lean 0{40}, but this Lake uses Lean'
+  else
+    test_exp "$status" = 1
+    cause='the build service is refused: build service at [^ ]+ did not verify its toolchain'
+  fi
+  match_pat "which the build service holds: $cause" <(cat "$W/$label.stdout" "$W/$label.stderr")
+  no_match_text 'could not supply it' <(cat "$W/$label.stdout" "$W/$label.stderr")
+)
+wait_seed
+row wait-outage-mismatch wait_probe wait-outage-mismatch unreachable mismatch
+row wait-materialize-outage-mismatch wait_probe wait-materialize-outage-mismatch active mismatch
+row wait-materialize-outage-refused wait_probe wait-materialize-outage-refused active refused
 
 finish_rows

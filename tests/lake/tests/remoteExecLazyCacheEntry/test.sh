@@ -11,11 +11,11 @@ source ../remoteExecLazyReaderReplay/lib.sh
 # cache written; then T.B's `.olean` blob lost on the service and the file and its `.hash` deleted from the build
 # directory, its entry kept in the cache. Rows:
 #   r2-changed-entry-outage: the entry's last byte changed, the service down, LAKE_REMOTE_EXEC_FALLBACK=local, and a
-#     local compile of T.B that gives other bytes than the record (skew_toolchain). The build either fails with the
-#     check of a local compile against the record (`local compilation changed its .olean`) or leaves no T.B `.olean`
-#     whose bytes are not the record's. Then the blob back and the service up: from copies of that state, `lake build
-#     T.C` gives the same facts with the setting on and off (on_off_builds).
-#   r2-control-no-entry: the same with the entry deleted: the build fails with that check.
+#     local compile of T.B that gives other bytes than the record (skew_toolchain). The build fails (exit not 0) with
+#     the check of a local compile against the record (`local compilation changed its .olean`). Then the blob back and
+#     the service up: from copies of that state, `lake build T.C` gives the same facts with the setting on and off
+#     (on_off_builds).
+#   r2-control-no-entry: the same with the entry deleted, and no build after it.
 #   unread-seq-1-RESTORE-BLOB: the entry mode 000 (not readable by the test's user), LAKE_RESTORE_ARTIFACTS=RESTORE
 #     (false|true), the blob BLOB (present: back on the service; lost). (1) The build drops the link to the entry
 #     after the failed read; with the blob present it fetches the file (a materialize, no run of T.B, the record's
@@ -143,15 +143,11 @@ entry_outage() (
   if grep -q 'local compilation changed its .olean' "$W/$name-step.out"; then checked=yes; fi
   echo "INFO: $name-step: results: $(remote_results "$name-step" | tr '\n' ','); skewed compiles:" \
     "$(grep -c . "$SKEW_LOG" 2> /dev/null || true); check message: $checked; T.B .olean: $got; record: $b"
+  test_exp "$(status_of "$name-step")" != 0
+  test_exp "$checked" = yes
   if [ "$how" = changed ]; then
-    if [ "$(status_of "$name-step")" = 0 ] || [ "$checked" != yes ]; then
-      test_exp "$got" = missing -o "$got" = "$b"
-    fi
     blob_back "$name"
     on_off_builds "$name" T.C
-  else
-    test_exp "$(status_of "$name-step")" != 0
-    test_exp "$checked" = yes
   fi
 )
 row r2-changed-entry-outage entry_outage r2-changed-entry-outage changed

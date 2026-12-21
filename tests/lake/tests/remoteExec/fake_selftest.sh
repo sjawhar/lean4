@@ -386,6 +386,25 @@ check("and only its first run does", not os.path.exists(downfile2) and t2r.get("
       json.dumps(t2r))
 bt.close()
 
+# --- FAKE_DOWN_AT_MATERIALIZE: the first materialize naming a path with that suffix takes the service down, once
+downfile3 = os.path.join(work, "down3")
+bdm = Bridge(FAKE_DOWN_FILE=downfile3, FAKE_DOWN_AT_MATERIALIZE="/trip/B.olean")
+result(bdm.call("hello", {"protocol": 1}))
+other3 = os.path.join(work, "trip", "A.olean")
+mo3 = bdm.call("materialize", {"files": [{"digest": want, "path": other3}]})
+check("a materialize of another path does not take the service down",
+      mo3.get("result", {}).get("written") == 1 and not os.path.exists(downfile3), json.dumps(mo3))
+tripped3 = os.path.join(work, "trip", "B.olean")
+mt3 = bdm.call("materialize", {"files": [{"digest": want, "path": tripped3}]})
+check("FAKE_DOWN_AT_MATERIALIZE's materialize creates the file and answers UNAVAILABLE, writing nothing",
+      os.path.exists(downfile3) and mt3.get("error", {}).get("code") == "UNAVAILABLE"
+      and not os.path.exists(tripped3), json.dumps(mt3))
+os.remove(downfile3)
+mt3b = bdm.call("materialize", {"files": [{"digest": want, "path": tripped3}]})
+check("and only the first such materialize does",
+      not os.path.exists(downfile3) and mt3b.get("result", {}).get("written") == 1, json.dumps(mt3b))
+bdm.close()
+
 # --- FAKE_MATERIALIZE_FAIL: a materialize naming a path with that suffix answers that code, writing nothing
 for code in ("UNAVAILABLE", "NOT_FOUND"):
     bm = Bridge(FAKE_MATERIALIZE_FAIL=f"{code}:/mat/B.olean")
