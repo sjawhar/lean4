@@ -487,6 +487,7 @@ def mkBuildContext
   fileDigests := ← Shards.new 1024 {}
   digestLog := ← mkDigestLog ws
   kernelProviders := ← Std.Mutex.new {}
+  sealReach := ← Std.Mutex.new {}
   remoteReadStatus := ← IO.mkRef {}
   usageViews := ← Shards.new 1024 {}
   usageFacts := ← Std.Mutex.new {}

@@ -153,23 +153,42 @@ public structure Facts (m : Type → Type) where
   transitively, as a non-module file imports every module its imports reach; `none` if one cannot be found or read
   (Lake: also if Lake's Lean is not the toolchain's; `Lake.toolchainKernel`). -/
   toolchainKernel : m (Option (Array (Name × Array UInt64)))
+  /-- The caller's toolchain index (`ToolchainIndex`), if it keeps one: memoization only, built by `ToolchainIndex.add`
+  from the answers of `toolchainKernel`. With it, `kernelDuplicate?` asks no `toolchainKernel` when every toolchain
+  module the headers name (`Facts.toolchainRoots`) is complete in it and no claimed constant is in it; the decision is
+  the one without it. -/
+  toolchainIndex? : Option ToolchainIndex := none
+  /-- The caller's seal reach map (`SealReach`), if it keeps one: memoization only, built by `sealReachOf`; the decision
+  is the one without it (`sealBreach?`). -/
+  sealReach? : Option SealReach := none
 
 /-- The decided module's direct imports that are workspace modules, sorted by `Name.quickLt`, each once. -/
 public def Facts.directModules (f : Facts m) : Array Name :=
   f.directImports.filter (·.workspace) |>.map (·.module) |>.qsort Name.quickLt |>.eraseReps
 
+/-- The toolchain modules that the headers of the decided module and of its closure's workspace modules name, outside
+the closure: the roots of the walk `Facts.toolchainKernel` answers for. -/
+public def Facts.toolchainRoots (f : Facts m) : Array Name :=
+  let inClosure : NameSet := f.closure.foldl (fun s c => s.insert c.name) {}
+  (f.directImports ++ f.closure.flatMap (fun c => if c.workspace then c.imports else #[]))
+    |>.filter (fun e => !e.workspace && !inClosure.contains e.module) |>.map (·.module)
+
+/-- `ix` with the modules of `reached`, an answer of `Facts.toolchainKernel` (a walk's every module with its kernel
+constants as `Name.hash`), each complete: the walk read every module each of them imports. A module the index holds
+already is skipped. -/
+public def ToolchainIndex.add (ix : ToolchainIndex) (reached : Array (Name × Array UInt64)) : ToolchainIndex :=
+  reached.foldl (init := ix) fun ix (m, hs) =>
+    if ix.complete.contains m then ix else
+    { declarers := hs.foldl (init := ix.declarers) fun d h => d.insert h (((d.find? h).getD #[]).push m)
+      complete := ix.complete.insert m }
+
 /--
-The first module, of the decided module (its header, `Facts.directImports`) and then the workspace modules of its
-closure in order (`ClosureModule.imports`), that reaches a sealed toolchain module (`Lean.sealedDataModules`) through
-`import all` alone, with that sealed module and whether every edge of the path had its flag (`Edge.importAll`): its
-header `import all`s one, or `import all`s a workspace module that reaches one. Such a module's private part can read
-imported data past the seal without a record, and so can the code it exposes to its importers; so can code of any
-module of the closure, which runs inlined in the decided module's compile however that module reaches it. The walk
-reads only the edges the caller gives, and follows an edge whose flag the caller does not know as an `import all`, so
-it fails closed. A walk deeper than the closure (an import cycle, which Lean refuses) counts as reaching the module it
-stopped at.
+The seal walk of `sealBreach?` (`sealBreach?`'s doc), from `memo`: `memo` with, for the decided module and each
+workspace module of its closure, and each module the walk visits from them, the sealed module it reaches through
+`import all` alone and whether every edge of the path had its flag. A module `memo` holds is not walked again, so a caller that keeps
+the map across decisions (`Facts.sealReach?`) walks each module once while the headers stay the same.
 -/
-public def sealBreach? (f : Facts m) : Option (Name × Name × Bool) := Id.run do
+public def sealReachOf (f : Facts m) (memo : SealReach := {}) : SealReach := Id.run do
   let headers : NameMap (Array Edge) :=
     f.closure.foldl (init := ({} : NameMap (Array Edge)).insert f.module f.directImports) fun hs cm =>
       if cm.workspace then hs.insert cm.name cm.imports else hs
@@ -192,11 +211,26 @@ public def sealBreach? (f : Facts m) : Option (Name × Name × Bool) := Id.run d
           else (none, memo)
         (r, memo.insert x r)
   let fuel := f.closure.size + 2
-  let mut memo : NameMap (Option (Name × Bool)) := {}
+  let mut memo := memo
   for x in #[f.module] ++ (f.closure.filter (·.workspace)).map (·.name) do
-    let (r, memo') := unsealedBy fuel memo x
-    memo := memo'
-    if let some (s, known) := r then return some (x, s, known)
+    memo := (unsealedBy fuel memo x).2
+  return memo
+
+/--
+The first module, of the decided module (its header, `Facts.directImports`) and then the workspace modules of its
+closure in order (`ClosureModule.imports`), that reaches a sealed toolchain module (`Lean.sealedDataModules`) through
+`import all` alone, with that sealed module and whether every edge of the path had its flag (`Edge.importAll`): its
+header `import all`s one, or `import all`s a workspace module that reaches one. Such a module's private part can read
+imported data past the seal without a record, and so can the code it exposes to its importers; so can code of any
+module of the closure, which runs inlined in the decided module's compile however that module reaches it. The walk
+reads only the edges the caller gives, and follows an edge whose flag the caller does not know as an `import all`, so
+it fails closed. A walk deeper than the closure (an import cycle, which Lean refuses) counts as reaching the module it
+stopped at.
+-/
+public def sealBreach? (f : Facts m) : Option (Name × Name × Bool) := Id.run do
+  let memo := sealReachOf f (f.sealReach?.getD {})
+  for x in #[f.module] ++ (f.closure.filter (·.workspace)).map (·.name) do
+    if let some (some (s, known)) := memo.find? x then return some (x, s, known)
   return none
 
 /-- Whether a module may be kept by the usage cutoff at all: not a module-system file, and not precompiled. -/
@@ -311,7 +345,8 @@ module a fresh compile imports (`Facts.toolchainKernel`). A module that starts t
 unless it is a toolchain module, a module-system file or the decided module, so every new duplicate has a declarer this
 checks.
 Names are compared by `Name.hash`, so a collision only compiles; a kernel fact that cannot be read refuses. Asks no fact
-when no changed module declares a constant the compile did not depend on.
+when no changed module declares a constant the compile did not depend on, and no `toolchainKernel` when the toolchain
+index (`Facts.toolchainIndex?`) shows that no toolchain module the compile imports declares a claimed constant.
 -/
 public def kernelDuplicate? (f : Facts m) (usage : UsageSidecar) (changed : Array (Name × UsageImport)) :
     m (Option Refusal) := do
@@ -356,6 +391,12 @@ public def kernelDuplicate? (f : Facts m) (usage : UsageSidecar) (changed : Arra
             s!"the kernel constants of {k}, a module-system file of its closure, cannot be read")
       if let some mm := hs.findSome? (claimer? k) then return some (duplicate mm k)
       i := i + 1
+  -- The toolchain index (`Facts.toolchainIndex?`): when every root of the walk is complete in it, the walk reaches only
+  -- modules it holds, so a claimed constant that no module of it declares has no toolchain declarer, and the walk need
+  -- not run
+  if let some ix := f.toolchainIndex? then
+    if f.toolchainRoots.all ix.complete.contains && !claims.toArray.any (fun (h, _) => ix.declarers.contains h) then
+      return none
   let some reached ← f.toolchainKernel
     | return some ({rule := "kernel-unread"}, "the kernel constants of the toolchain modules it imports cannot be read")
   for (t, hs) in reached do
@@ -689,7 +730,9 @@ def closureEdges (facts : UsageFacts) (store : BuildStore) (m : Name) : JobM (Ar
 Lake's facts for a decision of `mod` (`UsageDecide.Facts`), read from `files` in `hashes`, the module's decision
 (`ContentHashes`): its `.usekey` (read by `binding`, which later facts take), its `.usage` (as the key names it), the
 closure's records bound to their current outputs (`importUsage?`), and the build's view of which names are workspace
-modules and of their headers (the closure's cells, else `findModule?` and `Module.input`).
+modules and of their headers (the closure's cells, else `findModule?` and `Module.input`). It passes the build's
+memoization: the seal reach map (`BuildContext.sealReach`, extended with this decision's modules) and the toolchain
+index (`KernelProviders.index`, which each walk of `toolchainKernel` joins).
 -/
 def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
     (hashes : ContentHashes) (files : UsageFiles) : JobM (UsageDecide.Facts JobM) := do
@@ -709,7 +752,8 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     let workspace ← closureFindable snap m
     let imports ← if workspace then closureEdges snap store m else pure #[]
     closure := closure.push { name := m, isModuleFile := arts.oleanServer?.isSome, workspace, imports }
-  return {
+  let ctx ← getBuildContext
+  let f : UsageDecide.Facts JobM := {
     module := mod.name
     eligible := mod.usageEligible presetup
     directImports := presetup.directImports.map .ofModuleImport
@@ -755,8 +799,20 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
       | some resolvedFile => readResolvedSidecar (← getUsage) resolvedFile
       | none => return none
     modsysKernel := fun ms => modsysKernels hashes importArts ms
-    toolchainKernel := toolchainKernel presetup hashes importArts
+    -- each walk joins the build's toolchain index
+    toolchainKernel := do
+      let r ← toolchainKernel presetup hashes importArts
+      if let some reached := r then
+        ctx.kernelProviders.atomically (modify fun s => {s with index := s.index.add reached})
+      return r
   }
+  -- the build's memoization: the seal reach map with this decision's modules, and the toolchain index so far
+  let reach ← ctx.sealReach.atomically do
+    let r := UsageDecide.sealReachOf f (← get)
+    set r
+    return r
+  let index := (← ctx.kernelProviders.atomically get).index
+  return {f with sealReach? := some reach, toolchainIndex? := some index}
 
 /-- How the eager run reads (`Module.eagerFacts`, `LAKE_USAGE_DECIDE_EAGER`). -/
 inductive EagerMode where
@@ -1025,7 +1081,7 @@ def FactMemo.factsWith {n : Type → Type} [Monad n] (memo : FactMemo) (f : Usag
     | some a => pure a
     | none => do missing question; pure standIn
   { module := f.module, eligible := f.eligible, closure := f.closure
-    directImports := f.directImports
+    directImports := f.directImports, toolchainIndex? := f.toolchainIndex?, sealReach? := f.sealReach?
     binding := ask "binding" memo.binding? (.error (unread "binding"))
     modsys := ask "modsys" memo.modsys? (.error (unread "modsys"))
     closureChangedFast := ask "closureChangedFast" memo.closureChangedFast? true
@@ -1167,7 +1223,8 @@ index's lookup compiles, and the module's own decision fails the job). With `LAK
 (`decideReplay?`), logs whether `decidePure`, from the same answers, decides the same and asks no question the
 decision did not answer (`usage decide replay: M: same`), or logs an error with both decisions and those questions;
 with `LAKE_USAGE_DECIDE_EAGER` (`decideEager?`), the same for `decidePure` on facts read eagerly from the same files
-(`Module.eagerFacts`, `usage decide eager: M: same`). -/
+(`Module.eagerFacts`), with the build's memoization (`usage decide eager: M: same`) and without it (`usage decide
+eagerbare: M: same`). -/
 public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
     (entry? : Option String := none) : JobM UsageVerdict := do
@@ -1212,10 +1269,20 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
       catch _ => pure none
     match eager? with
     | some eager =>
-      let again := UsageDecide.decidePure eager
-      if again == decision then logInfo s!"usage decide eager: {mod.name}: same"
-      else logError s!"usage decide eager: {mod.name}: differs: Lake {text decision}; eager {text again}"
-    | none => logError s!"usage decide eager: {mod.name}: differs: the eager read of its facts failed"
+      -- with the build's memoization, as Lake's decision has it, and without it. The seal reach map holds for the
+      -- build's edges only: the modes that change the eager reader's edges walk them without it
+      let ctx ← getBuildContext
+      let reach? ← if mode == .dropImportAll || mode == .buck then pure none
+        else some <$> ctx.sealReach.atomically get
+      let index := (← ctx.kernelProviders.atomically get).index
+      let withMemo := UsageDecide.decidePure {eager with sealReach? := reach?, toolchainIndex? := some index}
+      let bare := UsageDecide.decidePure eager
+      for (check, again) in [("eager", withMemo), ("eagerbare", bare)] do
+        if again == decision then logInfo s!"usage decide {check}: {mod.name}: same"
+        else logError s!"usage decide {check}: {mod.name}: differs: Lake {text decision}; eager {text again}"
+    | none =>
+      for check in ["eager", "eagerbare"] do
+        logError s!"usage decide {check}: {mod.name}: differs: the eager read of its facts failed"
   let verdict := match decision with
     | .keep => UsageVerdict.upToDate
     | .compile _ reason => .compile reason

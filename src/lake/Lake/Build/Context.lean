@@ -122,6 +122,22 @@ bits. -/
   s.shards[Shards.index n h]
 
 /--
+Memoization of the usage cutoff's toolchain rule (`Lake.UsageDecide.kernelDuplicate?`) across decisions: the kernel
+constants of the toolchain modules a caller read, as name hashes, by the modules that declare each, and the modules read
+with every module they import, transitively (`complete`). Built only by `Lake.UsageDecide.ToolchainIndex.add` from the
+answers of `Facts.toolchainKernel`, so a decision with it is the decision without it. Its maps are persistent, as the
+checks of concurrent jobs share it.
+-/
+public structure UsageDecide.ToolchainIndex where
+  declarers : Lean.PHashMap UInt64 (Array Lean.Name) := {}
+  complete : Lean.NameSet := {}
+
+/-- Memoization of the usage cutoff's seal walk (`Lake.UsageDecide.sealBreach?`) across decisions: for each module a walk
+visited, the sealed module it reaches through `import all` alone and whether every edge of the path had its flag. Valid
+while the headers are, as in one build. Built only by `Lake.UsageDecide.sealReachOf`. -/
+public abbrev UsageDecide.SealReach := Lean.NameMap (Option (Lean.Name × Bool))
+
+/--
 The kernel constants, as name hashes (`Name.hash`), that usage-cutoff checks read from `.olean` files
 (`Lake.modsysKernels`, `Lake.toolchainKernel`): those of `module` files, each keyed by the digest of the state it was
 read in, so that they stay valid however the module is rebuilt, and those of toolchain modules. The checks of concurrent
@@ -134,6 +150,8 @@ public structure KernelProviders where
   /-- The kernel constants and direct imports of each toolchain module read, or `none` if its `.olean` could not be
   read. -/
   toolchain : Lean.PHashMap Lean.Name (Option (Array UInt64 × Array Lean.Name)) := {}
+  /-- The build's toolchain index (`Lake.UsageDecide.ToolchainIndex`), from every walk of the usage-cutoff checks. -/
+  index : UsageDecide.ToolchainIndex := {}
 
 /--
 What usage-cutoff checks of this build read of their closures and may take again instead of reading it again: by
@@ -350,6 +368,8 @@ public structure BuildContext extends BuildConfig, Context where
   digestLog : DigestLogState
   /-- The kernel constants usage-cutoff checks read from `.olean` files in this build. -/
   kernelProviders : Std.Mutex KernelProviders
+  /-- The build's seal reach map (`Lake.UsageDecide.SealReach`), from every seal walk of the usage-cutoff checks. -/
+  sealReach : Std.Mutex UsageDecide.SealReach
   /--
   What this build first read of each imported module's usage-cutoff sidecars, keyed by the module's `.usage`, as a
   `Lake.UsageView` (`Lake.freezeUsageView`): an entry is added once and never replaced, so a view can be older
