@@ -2057,6 +2057,24 @@ def Module.remoteUsageFiles (mod : Module) : List (String × String × FilePath)
   (remoteLibPath mod "resolved", "resolved", mod.resolvedFile),
   (remoteUsekeyPartName, remoteUsekeyPartName, mod.usekeyPartFile)]
 
+/--
+Whether the cutoff record `ext` (`usage` or `resolved`) of a module's service outputs stays with the build service when
+Lake takes the outputs: it is not materialized, and the module's pack names it by the service's digest
+(`UsagePack.PartData.remote`), which a reader fetches when it reads the record (`Lake.readSidecarBytes?`). The
+`.resolved` always: only decisions about the module itself read it. The `.usage` when the outputs hold the compile's
+part of the usage key (`hasKeyPart`, `remoteUsekeyPartName`), so that Lake makes the key without reading the `.usage`,
+and the module is not a module-system file (`isModule`), whose importers read its `.usage`.
+-/
+def lazyRemoteRecord (isModule hasKeyPart : Bool) (ext : String) : Bool :=
+  ext == "resolved" || (ext == "usage" && hasKeyPart && !isModule)
+
+/-- What Lake materializes of the outputs `found` of a module's service action, each with its extension, digest, local
+file and executable bit: all but the cutoff records that stay with the service (`lazyRemoteRecord`). -/
+def eagerRemoteOutputs (isModule : Bool) (found : Array (String × RemoteExec.Digest × FilePath × Bool)) :
+    Array (RemoteExec.Digest × FilePath × Bool) :=
+  let hasKeyPart := found.any (·.1 == remoteUsekeyPartName)
+  found.filterMap fun (ext, d, file, x) => if lazyRemoteRecord isModule hasKeyPart ext then none else some (d, file, x)
+
 /-- Each output of a module's service action: its path in the input root, its extension (its name in the service
 record) and its local file. -/
 def Module.remoteOutputFiles (mod : Module) (usage : Bool) : List (String × String × FilePath) :=
@@ -2536,14 +2554,16 @@ public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
 /--
 Packs the usage-cutoff records of the module's compile into its `.usepack` (`Lake.UsagePack`): the `.usage` and the
 `.resolved` that Lean just wrote beside the `.olean`, and `usekey?`, the `.usekey` that `Module.acceptUsekey` made of
-them (none if it made none). A service compile supplies the bytes it read in `records?`. Removes the loose records
-after packing. Writes nothing if there is no record at all.
+them (none if it made none). A service compile supplies its two records in `records?`: each as the bytes it read, or as
+the service's digest of a record it did not materialize (`lazyRemoteRecord`). Removes the loose records after packing.
+Writes nothing if there is no record at all.
 -/
 def Module.packUsageRecords (mod : Module) (usekey? : Option ByteArray)
-    (records? : Option (ByteArray × ByteArray) := none) : IO Unit := do
+    (records? : Option (UsagePack.PartData × UsagePack.PartData) := none) : IO Unit := do
   let (usage?, resolved?) ← match records? with
     | some (usage, resolved) => pure (some usage, some resolved)
-    | none => pure (← readIfExists mod.usageFile, ← readIfExists mod.resolvedFile)
+    | none => pure ((← readIfExists mod.usageFile).map UsagePack.PartData.held,
+        (← readIfExists mod.resolvedFile).map UsagePack.PartData.held)
   if usekey?.isNone && usage?.isNone && resolved?.isNone then return
   UsagePack.write mod.usepackFile usekey? usage? resolved?
   removeFileIfExists mod.usageFile
@@ -3050,7 +3070,8 @@ def Module.discardFailedUsage (mod : Module) : JobM Unit := do
       logWarning s!"{file}: could not remove stale usage hash: {e}"
 
 /-- Computes the artifacts and the trace that describes the promoted inputs. For cutoff builds, the `.usekey` is made
-from the part of it the action wrote (`Module.acceptUsekey`), whose bytes must be those the run's record names. -/
+from the part of it the action wrote (`Module.acceptUsekey`), whose bytes must be those the run's record names. A cutoff
+record that the caller did not materialize (`lazyRemoteRecord`) goes into the pack as the record's digest. -/
 def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (record : RemoteExec.Record) (usage : Bool) (inputs? : Option RemoteUsageInputs) :
     JobM (ModuleOutputArtifacts × BuildTrace) := do
@@ -3066,10 +3087,14 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
       logVerbose s!"{mod.name}: not tracing its service outputs: {why}"
       removeFileIfExists mod.traceFile
       pure (s.mixTimeout presetup.trace, false)
-  let (usageBytes, resolvedBytes) ← timedStep mod.name "fin.readRecords" do
-    let (usageBytes, _) ← ModuleUsage.readFileStamped mod.usageFile
-    let (resolvedBytes, _) ← ModuleUsage.readFileStamped mod.resolvedFile
-    return (usageBytes, resolvedBytes)
+  let hasKeyPart := record.outputs.contains remoteUsekeyPartName
+  let readRecord (ext : String) (file : FilePath) : JobM UsagePack.PartData := do
+    if lazyRemoteRecord presetup.isModule hasKeyPart ext then
+      let some o := record.outputs.get? ext | error s!"the build service's record of {mod.name} has no output {ext}"
+      return .remote o.digest
+    return .held (← ModuleUsage.readFileStamped file).1
+  let (usage, resolved) ← timedStep mod.name "fin.readRecords" do
+    return (← readRecord "usage" mod.usageFile, ← readRecord "resolved" mod.resolvedFile)
   let key? : Option ByteArray ← id do
     unless traced do return none
     let some inputs := inputs? | return none
@@ -3083,7 +3108,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
       (inputHash? := some depTrace.hash) (keep := indexed) (roots? := inputs.roots?)
       (recorded? := some fun ext => (record.outputs.get? ext).map (·.digest.hash))
   removeFileIfExists mod.usekeyPartFile
-  timedStep mod.name "fin.pack" <| mod.packUsageRecords key? (records? := some (usageBytes, resolvedBytes))
+  timedStep mod.name "fin.pack" <| mod.packUsageRecords key? (records? := some (usage, resolved))
   return ({arts with untraced := !traced || inputs?.isNone}, depTrace)
 
 mutual
@@ -3178,7 +3203,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   withUsageMemoDropped mod.name do
   if usage && inputs?.isNone then removeFileIfExists mod.traceFile
   let materializeEpoch ← remoteEpoch
-  let materialized ← materializeFiles s materializeEpoch (found.map fun (_, d, file, x) => (d, file, x))
+  let materialized ← materializeFiles s materializeEpoch (eagerRemoteOutputs presetup.isModule found)
   -- The files can hold other bytes now
   mod.clearOutputHashes
   if let .error e := materialized then
@@ -3435,7 +3460,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       error s!"the build service did not return output {rel} for {mod.name}"
   timedStep mod.name "materialize" <|
   materializeOrLeave s outcome attempt pos mod.name.toString recordRemoteModule result.cached
-    (found.map fun (_, d, p, x) => (d, p, x))
+    (eagerRemoteOutputs presetup.isModule found)
   outcome.set (run.asError "source-changed")
   timedStep mod.name "checkSource" <| mod.checkSourceUnchanged presetup
   outcome.set (run.asError "materialize")
