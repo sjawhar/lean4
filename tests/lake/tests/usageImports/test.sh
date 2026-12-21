@@ -69,6 +69,19 @@ printf 'import T.Cls\nnoncomputable section\ninstance : Coe Bool Wrap := ⟨fun 
   > T/Inst.only.lean
 printf 'import T.Cls\nimport T.«Inst.only»\nimport T.Y\ntheorem useDotInst : ((true : Bool) : Wrap).n = 1 := rfl\n' \
   > T/UseDotInst.lean
+# A genuine read of an import's deprecation entry by the compile's own code (review-usage-imports.md P1-1): the header's
+# check of the same import is suppressed, so the only read of T.Deprecated is the body's, which keeps the import
+printf 'deprecated_module "use nothing" (since := "2026-12-21")\n' > T/Deprecated.lean
+cat > T/UseDeprecated.lean <<'EOF'
+import Lean
+import T.Deprecated -- deprecated_module: ignore
+open Lean Elab Command in
+run_cmd do
+  let env ← getEnv
+  let entry := (env.getModuleIdx? `T.Deprecated).bind fun i => env.getDeprecatedModuleByIdx? i
+  unless entry.isSome do
+    throwError "the deprecation entry of T.Deprecated is required"
+EOF
 test_run build
 
 ALL="T.X T.Y T.A T.B T.Clean T.Unused T.Overlap T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down"
@@ -240,6 +253,13 @@ cp rs4.json rs4-root.json
 test_cmd $FIX rootscope rs4-root.json T.UmbMid
 test_status 1 usage-imports analyze --manifest umb.json --readsets rs4-root.json --out umb-root-report.json
 test_cmd cmp umb-report.json umb-root-report.json
+
+# The genuine body read keeps T.Deprecated, beside `import Lean`, which no other import reaches
+test_cmd $FIX chunk chunk6.json T.Deprecated T.UseDeprecated
+test_status 0 usage-imports project --manifest chunk6.json --out rs6.json
+test_cmd $FIX manifest dep.json T.UseDeprecated T.Deprecated T.UseDeprecated
+test_status 0 usage-imports analyze --manifest dep.json --readsets rs6.json --out dep-report.json
+test_cmd $FIX expect dep-report.json clean 1 'T.UseDeprecated keep=T.Deprecated/T.Deprecated/read,Lean/Lean/*'
 
 # Missing read set: chunk0 (T.Clean) is not projected
 test_status 2 usage-imports analyze --manifest all.json --readsets rs1.json --readsets rs2.json --readsets rs3.json \

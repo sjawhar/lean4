@@ -124,7 +124,7 @@ def header(mod):
     is_module, prelude, out = False, False, []
     with open(os.path.join(*comps(mod)) + '.lean') as f:
         for line in f:
-            words = line.split()
+            words = line.split('--', 1)[0].split()
             if not words:
                 continue
             if words == ['module']:
