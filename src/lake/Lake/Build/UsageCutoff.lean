@@ -444,6 +444,162 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
     resolvedDigest, resolvedAll, sealedReads, sealedReadsComplete, providesDigest, provides, indirect, specKeys, specLookups
   }
 
+/-! The readers below accept exactly what the readers above accept, without making the values: `decodeForKey?` reads
+past the lists only a module's own checks read. A string is checked by one check of all of `b`
+(`ByteArray.validateUTF8`): every byte outside a string is ASCII, so `b` is valid UTF-8 exactly when the contents of
+each of its strings are. -/
+
+/-- The position after the components of a name from `j` on, up to the `]` that ends them (`comps`). -/
+partial def skipComps (b : ByteArray) (j : Nat) : Option Nat := do
+  let k ← if byteAt b j == 34 then (· + 1) <$> strEnd b (j + 1) else (·.2) <$> nat? b j
+  match byteAt b k with
+  | 44 => skipComps b (k + 1)
+  | 93 => some (k + 1)
+  | _ => none
+
+/-- The position after a name at `i` (`name?`). -/
+def skipName (b : ByteArray) (i : Nat) : Option Nat :=
+  if byteAt b i != 91 then none
+  else if byteAt b (i + 1) == 93 then some (i + 2)
+  else skipComps b (i + 1)
+
+/-- The position after a digest at `i` (`digest?`). -/
+@[inline] def skipDigest (b : ByteArray) (i : Nat) : Option Nat := (·.2) <$> digest? b i
+
+/-- The position after the elements of an array from `j` on, each skipped by `elem`, up to the `]` that ends them
+(`elems`). -/
+@[specialize] partial def skipElems (elem : ByteArray → Nat → Option Nat) (b : ByteArray) (j : Nat) : Option Nat := do
+  let k ← elem b j
+  match byteAt b k with
+  | 44 => skipElems elem b (k + 1)
+  | 93 => some (k + 1)
+  | _ => none
+
+/-- The position after an array at `i` whose elements `elem` skips (`arr?`). -/
+@[inline] def skipArr (elem : ByteArray → Nat → Option Nat) (b : ByteArray) (i : Nat) : Option Nat :=
+  if byteAt b i != 91 then none
+  else if byteAt b (i + 1) == 93 then some (i + 2)
+  else skipElems elem b (i + 1)
+
+/-- The position after a row at `i` of `names` names and a digest (`nameDigest?`, `twoNameDigest?`,
+`threeNameDigest?`: `[`, the names, the digest, `,` between them, `]`). -/
+def skipRow (names : Nat) (b : ByteArray) (i : Nat) : Option Nat := do
+  guard (byteAt b i == 91)
+  let mut j := i + 1
+  for _ in [0:names] do
+    j ← skipName b j
+    guard (byteAt b j == 44)
+    j := j + 1
+  j ← skipDigest b j
+  guard (byteAt b j == 93)
+  return j + 1
+
+/--
+`decode? b` without the lists only the module's own checks read (`found`, `foundAll` and the `read…` lists), which it
+leaves empty: what `Module.writeUsekey` reads of a `.usage` (its importer fields, its closures and digests) and what the
+usage index's pre-filter reads (`UsageSidecar.toPrefilter`). It returns `some` exactly where `decode?` does, with the
+same value in every other field.
+-/
+def decodeForKey? (b : ByteArray) : Option (Option UsageSidecar) := do
+  guard (ByteArray.validateUTF8 b)
+  let i ← lit? b 0 "{\"closure\":".toUTF8
+  let (closure, i) ← digest? b i
+  let i ← lit? b i ",\"digested\":".toUTF8
+  let (digested, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extDecls\":".toUTF8
+  let (extDecls, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"extInsts\":".toUTF8
+  let (extInsts, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extMods\":".toUTF8
+  let (extMods, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"extScopes\":".toUTF8
+  let (extScopes, i) ← arr? twoNameDigest? b i
+  let i ← lit? b i ",\"extra\":".toUTF8
+  let (extra, i) ← arr? (pair? name? bool?) b i
+  let i ← lit? b i ",\"found\":".toUTF8
+  let i ← skipArr (skipRow 2) b i
+  let i ← lit? b i ",\"foundAll\":".toUTF8
+  let (_, i) ← nullableDigest? b i
+  let i ← lit? b i ",\"headerDigest\":".toUTF8
+  let (headerDigest, i) ← digest? b i
+  let i ← lit? b i ",\"importedClosures\":".toUTF8
+  let (importedClosures, i) ← nameMap? b i
+  let i ← lit? b i ",\"importedDigests\":".toUTF8
+  let (importedDigests, i) ← nameMap? b i
+  let i ← lit? b i ",\"indirect\":".toUTF8
+  let (indirect, i) ← arr? name? b i
+  let i ← lit? b i ",\"moduleDigest\":".toUTF8
+  let (moduleDigest, i) ← digest? b i
+  let i ← lit? b i ",\"noskip\":".toUTF8
+  let (noskip, i) ← bool? b i
+  let i ← lit? b i ",\"own\":".toUTF8
+  let (own, i) ← nameMap? b i
+  let i ← lit? b i ",\"ownTheorems\":".toUTF8
+  let (ownTheorems, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"provides\":".toUTF8
+  let (provides, i) ← pair? (arr? name?) (arr? name?) b i
+  let i ← lit? b i ",\"providesDigest\":".toUTF8
+  let (providesDigest, i) ← digest? b i
+  let i ← lit? b i ",\"readDecls\":".toUTF8
+  let i ← skipArr (skipRow 3) b i
+  let i ← lit? b i ",\"readHeaders\":".toUTF8
+  let i ← skipArr (skipRow 1) b i
+  let i ← lit? b i ",\"readInstances\":".toUTF8
+  let i ← skipArr (skipRow 1) b i
+  let i ← lit? b i ",\"readModules\":".toUTF8
+  let i ← skipArr (skipRow 2) b i
+  let i ← lit? b i ",\"readScopes\":".toUTF8
+  let i ← skipArr (skipRow 2) b i
+  let i ← lit? b i ",\"readStates\":".toUTF8
+  let i ← skipArr (skipRow 1) b i
+  let i ← lit? b i ",\"resolvedAll\":".toUTF8
+  let (resolvedAll, i) ← bool? b i
+  let i ← lit? b i ",\"resolvedDigest\":".toUTF8
+  let (resolvedDigest, i) ← digest? b i
+  let i ← lit? b i ",\"sealedReads\":".toUTF8
+  let (sealedReads, i) ← arr? name? b i
+  let i ← lit? b i ",\"sealedReadsComplete\":".toUTF8
+  let (sealedReadsComplete, i) ← bool? b i
+  let i ← lit? b i ",\"specKeys\":".toUTF8
+  let (specKeys, i) ← arr? (pair? digest? name?) b i
+  let i ← lit? b i ",\"specLookups\":".toUTF8
+  let (specLookups, i) ← arr? (pair? digest? digest?) b i
+  let i ← lit? b i ",\"used\":".toUTF8
+  let (used, i) ← arr? (pair? name? (arr? nameDigest?)) b i
+  let i ← lit? b i ",\"version\":".toUTF8
+  let (version, i) ← nat? b i
+  guard (byteAt b i == 125 && i + 1 == b.size)
+  if version != ModuleUsage.usageVersion then return none
+  return some {
+    extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest
+    found := #[], foundAll := none, readDecls := #[], readHeaders := #[], readInstances := #[], readModules := #[]
+    readScopes := #[], readStates := #[]
+    noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
+    extra := extra.map (·.1)
+    resolvedDigest, resolvedAll, sealedReads, sealedReadsComplete, providesDigest, provides, indirect, specKeys, specLookups
+  }
+
+/-- The size in bytes of each member of the object `b` (its key and value), in their order, for the step times'
+counts of what a module's `.usage` holds (`noteStepCounts`); a string with an escape makes them approximate. -/
+def memberSizes (b : ByteArray) : List Nat := Id.run do
+  let mut sizes := #[]
+  let mut depth := 0
+  let mut inStr := false
+  let mut start := 1
+  for i in [0:b.size] do
+    let c := byteAt b i
+    if inStr then
+      if c == 34 then inStr := false
+    else if c == 34 then inStr := true
+    else if c == 91 || c == 123 then depth := depth + 1
+    else if c == 93 || c == 125 then
+      depth := depth - 1
+      if depth == 0 then sizes := sizes.push (i - start)
+    else if c == 44 && depth == 1 then
+      sizes := sizes.push (i - start)
+      start := i + 1
+  return sizes.toList
+
 end UsageLayout
 
 /-- The parts of a module's `.usage` that its importers' checks read (`importUsage?`), which its `.usekey` carries
@@ -689,8 +845,14 @@ The local-input hash and the input hash (`input`, if it records one) of the comp
 public def usekeyIdentity? (path : FilePath) : JobM (Option (Hash × Option Hash)) :=
   return (← readUsageSidecar UsekeySidecar usekeyVersion path).map fun key => (key.localHash, key.input?)
 
-def parseUsageBytes (path : FilePath) (bytes : ByteArray) (digest : ModuleUsage.Digest) :
+/-- Parses the bytes of a module's own `.usage` (`UsageSidecar.parse?`). With `forKey`, for `Module.writeUsekey`
+only, the lists only the module's own checks read are left empty where the bytes are in Lean's layout
+(`UsageLayout.decodeForKey?`); the value is kept by nothing those checks read. -/
+def parseUsageBytes (path : FilePath) (bytes : ByteArray) (digest : ModuleUsage.Digest) (forKey := false) :
     JobM (Option (UsageSidecar × ModuleUsage.Digest)) := do
+  if forKey then
+    if let some r := UsageLayout.decodeForKey? bytes then
+      return r.map (·, digest)
   match UsageSidecar.parse? bytes with
   | .ok (some usage) => return some (usage, digest)
   | .ok none => return none
@@ -701,12 +863,12 @@ def parseUsageBytes (path : FilePath) (bytes : ByteArray) (digest : ModuleUsage.
 /--
 Reads a module's own `.usage` as `readUsageSidecar` does, but parses it on every read and keeps no parse: only the
 module's own checks read all of it, and its importers read its `.usekey` instead (`importUsage?`). Returns it with
-the digest of its bytes.
+the digest of its bytes. `forKey` is `parseUsageBytes`'s.
 -/
-def readOwnUsage (path : FilePath) (expected? : Option ModuleUsage.Digest := none) :
+def readOwnUsage (path : FilePath) (expected? : Option ModuleUsage.Digest := none) (forKey := false) :
     JobM (Option (UsageSidecar × ModuleUsage.Digest)) := do
   let some (bytes, digest, _) ← readSidecarBytes? path expected? | return none
-  parseUsageBytes path bytes digest
+  parseUsageBytes path bytes digest forKey
 
 /-- A run of a `JobM` action on its own: the entries it logged, and its value or the position in those entries of the
 error it threw. -/
@@ -2477,9 +2639,10 @@ def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreS
 /--
 What `Module.writeUsekey` made of a compile of this process whose outputs the usage index records next
 (`Module.indexUsage`): the hash of the key's bytes (`Hash.ofByteArray`), the name of the compile's usage-index entry
-(`usageIndexName` of those bytes: the hash of the key without its `input`), and the `.usage` it parsed, with the
-digest of its bytes (the key's `usage`). The index takes them instead of reading and parsing the key and the `.usage`
-again, once it has checked that the key in the module's pack has that hash.
+(`usageIndexName` of those bytes: the hash of the key without its `input`), and the `.usage` as it parsed it for the
+key (`parseUsageBytes` with `forKey`: what the pre-filter reads is there), with the digest of its bytes (the key's
+`usage`). The index takes them instead of reading and parsing the key and the `.usage` again, once it has checked
+that the key in the module's pack has that hash.
 -/
 structure KeptKey where
   keyHash : Hash
@@ -2509,6 +2672,38 @@ whenever it is stale, so a refusal nobody sees turns the cutoff off for it and e
 def refuseUsekey (mod : Module) (why : String) : JobM (Option ByteArray) := do
   if ← logsUsageCutoffRecords then logVerbose s!"usage cutoff: key {mod.name}: none: {why}"
   return none
+
+/-- `LAKE_USAGE_FORKEY_CHECK=1`: `Module.writeUsekey` also parses each `.usage` it was given whole
+(`UsageSidecar.parse?`) and counts, in the step times (`noteStepCounts`, step `usage.forKey`), whether what it reads of
+the key-only parse (`UsageLayout.decodeForKey?`) is the same and whether it differs, and, as the check's control, how
+many key-only parses have a row of `used` and how many of those the check tells from the same parse without its last
+row. -/
+builtin_initialize checkForKey : Bool ← return (← IO.getEnv "LAKE_USAGE_FORKEY_CHECK") == some "1"
+
+/-- Whether `b` holds the bytes of `pat` from `k` on. -/
+def bytesAt (b pat : ByteArray) (k : Nat) : Bool := go 0
+where
+  go (i : Nat) : Bool :=
+    if h : i < pat.size then UsageLayout.byteAt b (k + i) == pat[i] && go (i + 1) else true
+  termination_by pat.size - i
+
+/-- The last position in `b` from which it holds the bytes of `pat`, if there is one. -/
+def lastBytes? (b pat : ByteArray) : Option Nat :=
+  if pat.size > b.size then none else go (b.size - pat.size + 1)
+where
+  go : Nat → Option Nat
+    | 0 => none
+    | k + 1 => if bytesAt b pat k then some k else go k
+
+/-- Whether the parts of `a` and `b` that `Module.writeUsekey` and the usage index's pre-filter read are the same
+(`checkForKey`): the importer fields, the closures and digests, and what the pre-filter reads
+(`UsageSidecar.toPrefilter`). -/
+def sameForKey (a b : UsageSidecar) : Bool :=
+  a.importerJson.compress == b.importerJson.compress &&
+  a.noskip == b.noskip && a.used == b.used && a.specLookups == b.specLookups &&
+  a.digested == b.digested && a.extra == b.extra &&
+  a.importedClosures.toList == b.importedClosures.toList &&
+  a.importedDigests.toList == b.importedDigests.toList
 
 /--
 Makes the module's `.usekey` from the `.usage` Lean just wrote, and returns its bytes, which the caller packs with the
@@ -2552,10 +2747,21 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
   unless sourceStampIdentity mdata == stamp do
     return ← refuseUsekey mod "its source's identity changed while it compiled"
   let read := match usageBytes? with
-    | some bytes => parseUsageBytes mod.usageFile bytes (ModuleUsage.Digest.ofBytes bytes)
-    | none => readOwnUsage mod.usageFile
+    | some bytes => parseUsageBytes mod.usageFile bytes (ModuleUsage.Digest.ofBytes bytes) (forKey := true)
+    | none => readOwnUsage mod.usageFile (forKey := true)
+  if stepTimesOn then
+    if let some bytes := usageBytes? then
+      noteStepCounts "usage.fields" (← stepClock) (UsageLayout.memberSizes bytes)
   let some (usage, usageDigest) ← timedStep mod.name "wk.parse" read
     | refuseUsekey mod "its .usage cannot be read"
+  if checkForKey then
+    if let some bytes := usageBytes? then
+      if let .ok (some full) := UsageSidecar.parse? bytes then
+        let same := sameForKey full usage
+        -- the control: the check must see a parse that lost one row of `used`
+        let caught := !usage.used.isEmpty && !sameForKey full {usage with used := usage.used.pop}
+        noteStepCounts "usage.forKey" (← stepClock)
+          [if same then 1 else 0, if same then 0 else 1, if usage.used.isEmpty then 0 else 1, if caught then 1 else 0]
   unless usage.coversClosure importArts do
     return ← refuseUsekey mod "a workspace module of its closure had no digests when it compiled"
   let hashes ← ContentHashes.new
@@ -2592,11 +2798,21 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     ("importer", usage.importerJson)
   ]
   let key := Json.mkObj <| fields ++ (inputHash?.map fun h => ("input", toJson h.hex)).toList
-  let bytes := key.compress.toUTF8
+  let keyText := key.compress
+  let bytes := keyText.toUTF8
   if keepParsed then
     let keyHash := Hash.ofByteArray bytes
-    -- `usageIndexName` of `bytes`: the hash of the key without its `input`, which `fields` is
-    let indexName := if inputHash?.isSome then Hash.ofString (Json.mkObj fields).compress else keyHash
+    -- `usageIndexName` of `bytes`, the hash of the key without its `input`: the compressed key is its members in key
+    -- order, so it is the key's text without the member `"input":"HEX"`, which never comes first
+    let indexName := match inputHash? with
+      | none => keyHash
+      | some h =>
+        let member := s!",\"input\":\"{h.hex}\"".toUTF8
+        let without? := (lastBytes? bytes member).bind fun k =>
+          String.fromUTF8? (bytes.extract 0 k ++ bytes.extract (k + member.size) bytes.size)
+        match without? with
+        | some text => Hash.ofString text
+        | none => Hash.ofString (Json.mkObj fields).compress
     -- a few entries at most: `Module.indexUsage` takes each one after the module's build, unless the build fails or
     -- does not cache; an entry no build takes is dropped at the next insert past `maxKeptKeys`
     keptKeys.atomically <| modify fun m =>
