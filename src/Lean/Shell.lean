@@ -140,6 +140,7 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "  -o, --o=oname          create olean file"
   out.putStrLn    "  -i, --i=iname          create ilean file"
   out.putStrLn    "      --usage=file       with -o, add usage-cutoff digests to the olean and write its sidecar to file"
+  out.putStrLn    "      --usekey=file      with -o and --usage, write the compile's part of its usage key to file"
   out.putStrLn    "  -c, --c=fname          name of the C output file"
   out.putStrLn    "  -b, --bc=fname         name of the LLVM bitcode file"
   out.putStrLn    "      --stdin            take input from stdin"
@@ -231,6 +232,7 @@ structure ShellOptions where
   setupFileName? : Option System.FilePath := none
   oleanFileName? : Option System.FilePath := none
   usageFileName? : Option System.FilePath := none
+  usekeyFileName? : Option System.FilePath := none
   ileanFileName? : Option System.FilePath := none
   cFileName? : Option System.FilePath := none
   bcFileName? : Option System.FilePath := none
@@ -344,6 +346,8 @@ def ShellOptions.process (opts : ShellOptions)
     return {opts with ileanFileName? := ← checkOptArg "i" optArg?}
   | 'U' => -- `--usage=file`
     return {opts with usageFileName? := ← checkOptArg "U" optArg?}
+  | 'k' => -- `--usekey=file`
+    return {opts with usekeyFileName? := ← checkOptArg "k" optArg?}
   | 'R' => -- `-R, --root=dir`
     let arg ← checkOptArg "R" optArg?
     let forwardedArgs := opts.forwardedArgs.push s!"-R{arg}"
@@ -481,6 +485,9 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     return ← Server.Watchdog.watchdogMain opts.forwardedArgs.toList
   | .worker =>
     return ← Server.FileWorker.workerMain opts.leanOpts
+  if opts.usekeyFileName?.isSome && (opts.oleanFileName?.isNone || opts.usageFileName?.isNone) then
+    IO.eprintln "error: --usekey requires -o and --usage"
+    return 1
   if opts.onlyDeps && opts.depsJson then
     let fns ←
       if opts.useStdin then
@@ -564,6 +571,7 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     (incrLoadFileName? := opts.incrLoadFileName?)
     (incrHeaderSaveFileName? := opts.incrHeaderSaveFileName?)
     (usageFileName? := opts.usageFileName?)
+    (usekeyFileName? := opts.usekeyFileName?)
     (codegen := codegen)
   if let some env := env? then
     if opts.run then
