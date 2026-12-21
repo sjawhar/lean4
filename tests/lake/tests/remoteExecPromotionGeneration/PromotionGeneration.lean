@@ -1,7 +1,8 @@
 module
-import Lake
 import all Lake.Build.Module
+import Lake.Build.Run
 import Lake.Load.Workspace
+import Lake.Build.RemoteExec
 open System Lean Lake
 
 def buildOnce (ws : Workspace) (label : String) : IO Unit := do
@@ -39,13 +40,16 @@ public def main (args : List String) : IO UInt32 := do
   let some ws ← (loadWorkspace {lakeEnv, wsDir := tree, updateToolchain := false}).toBaseIO
     | throw <| IO.userError "could not load the generation workspace"
   IO.Process.setCurrentDir tree
-  if mode == "resident" then
-    buildOnce ws "first"
-    IO.FS.writeFile "first.done" ""
-    for _ in [:6000] do
-      if ← (FilePath.mk "second.go").pathExists then break
-      IO.sleep 10
-    unless ← (FilePath.mk "second.go").pathExists do
-      throw <| IO.userError "the generation driver did not release the second build"
-  buildOnce ws "second"
-  return 0
+  try
+    if mode == "resident" then
+      buildOnce ws "first"
+      IO.FS.writeFile "first.done" ""
+      for _ in [:6000] do
+        if ← (FilePath.mk "second.go").pathExists then break
+        IO.sleep 10
+      unless ← (FilePath.mk "second.go").pathExists do
+        throw <| IO.userError "the generation driver did not release the second build"
+    buildOnce ws "second"
+    return 0
+  finally
+    shutdownRemote

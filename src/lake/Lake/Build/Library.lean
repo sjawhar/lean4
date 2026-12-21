@@ -119,6 +119,7 @@ public def LeanLib.leanArtsFacetConfig : LibraryFacetConfig leanArtsFacet :=
   let bootstrap := self.pkg.bootstrap
   (Job.collectArray (oJobs ++ moreOJobs) "objs").mapM fun oFiles => do
     let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) do
+      fetchNativeFiles oFiles
       if bootstrap then
         -- The Lean core build is not built with the bundled `llvm-ar`,
         -- so it must be special-cased to resolve issues with the system `ar`.
@@ -181,7 +182,7 @@ def LeanLib.recBuildShared (self : LeanLib) : FetchM (Job Dynlib) := do
       (·.push <$> ·.dynlib.fetch) jobs
     return jobs
   buildNativeSharedLib .linkSharedLibrary s!"{self.pkg.prettyName}/{self.name}:shared"
-    (remoteBuildPath self.pkg self.sharedLibFile) self.libName self.sharedLibFile objJobs libJobs self.weakLinkArgs
+    (some (remoteLibraryPath self.pkg self.libName)) self.libName self.sharedLibFile objJobs libJobs self.weakLinkArgs
     self.linkArgs self.isPlugin
 
 /-- The `LibraryFacetConfig` for the builtin `sharedFacet`. -/

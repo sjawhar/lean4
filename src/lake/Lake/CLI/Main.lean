@@ -1064,12 +1064,7 @@ protected def build : CliM PUnit := do
     | none, some _ => error "`--package` requires `-o`"
     | none, none => return none
   let buildConfig := mkBuildConfig opts (out := .stdout) (showSuccess := true) outputsPackage?
-  -- Say `hello` to the build service at the build's start, so its GetCapabilities carries the
-  -- build's invocation id (contract C5.1). A no-op when service mode is off. A refused service, or a
-  -- confirmed mismatch under `wait` or `fail`, fails each module that needs a build: its message shows
-  -- here once, and the build still runs, so that each module writes its line. Lake then exits with
-  -- code 1 for a refused service and 75 for a mismatch, also when no module needed a build.
-  let failure? ← startRemoteSession ws
+  let failure? ← if buildConfig.noBuild then pure none else startRemoteSession ws
   if let some (msg, _) := failure? then logError msg
   ws.runBuild (buildSpecs specs) {buildConfig with forgetContext := opts.oneShot}
   if let some (_, code) := failure? then exit code
@@ -1500,6 +1495,18 @@ def fetchEnvImportFiles (ws : Workspace) (opts : LakeOptions) (args : Array Stri
   unless imports.isEmpty do
     fetchPathImportFiles ws opts (← externalLeanPath ws) imports (lenient := true) "fetch env imports"
 
+/-- Prepare the imports of named files for a standalone Lean invocation. -/
+protected def fetchImports : CliM PUnit := do
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  let files := (← takeArgs).toArray
+  if files.isEmpty then error "fetch-imports needs at least one Lean file"
+  let config ← mkLoadConfig opts
+  unless config.lakeEnv.remoteExec?.any (·.lazy) do return
+  unless ← configFileExists config.configFile do return
+  let ws ← loadWorkspace config
+  fetchEnvImportFiles ws opts files
+
 protected def env : CliM PUnit := do
   let opts ← getThe LakeOptions
   let config ← mkLoadConfig opts
@@ -1650,6 +1657,7 @@ def lakeCli : (cmd : String) → CliM PUnit
 | "upload"              => lake.upload
 | "cache"               => lake.cache
 | "setup-file"          => lake.setupFile
+| "fetch-imports"       => lake.fetchImports
 | "test"                => lake.test
 | "check-test"          => lake.checkTest
 | "lint"                => lake.lint
@@ -1716,19 +1724,6 @@ def lake : CliM PUnit := do
       else
         throw <| CliError.missingCommand
 
-/--
-Runs the Lake command `args`. With `oneShot`, the process exits when it returns
-(`LakeOptions.oneShot`); if the command abandoned a re-probe of the build service
-(`remoteProbeAbandoned`), `cli` ends the process itself (`exitProcess`) with the command's exit code
-once the command has ended.
--/
+/-- Run a Lake command and stop its reproxy even when the command fails. -/
 public def cli (args : List String) (oneShot := false) : BaseIO ExitCode := do
-  -- However a command ends (an exception included), stop the build service's re-probe timer and
-  -- bridge: their tasks would otherwise keep this process from exiting.
-  let rc ← try inline <| (lake).run args oneShot finally shutdownRemote
-  -- When `main` returns, the runtime waits for every task, the abandoned re-probe's too, which waits
-  -- for its bridge. On POSIX the status is the one that returning `rc` gives.
-  if oneShot && (← remoteProbeAbandoned) then
-    (exitProcess rc.toUInt8).catchExceptions fun _ => pure rc
-  else
-    return rc
+  try inline <| (lake).run args oneShot finally shutdownRemote
