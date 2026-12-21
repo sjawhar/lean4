@@ -340,7 +340,8 @@ tk_route_default=$'@[simp] theorem myK_d (x : Nat) : myK x 9 = x := rfl\n@[grind
 tk_route_z() { printf 'import Lean\nimport T.A\ndef z0 : Nat := 0\n%s\n' "$1" > T/Z.lean; }
 tk_route_files() { # CALL
   rd_package; tk_a; tk_route_z ''
-  printf 'import Lean\nimport T.A\nimport T.Z\nopen Lean Lean.Meta in\n#eval show MetaM Unit from do\n  let _ ← (%s)\n  IO.println "route ran"\n' \
+  # B uses the state it reads (its address), so the compiler cannot drop a pure read whose value is discarded
+  printf 'import Lean\nimport T.A\nimport T.Z\nopen Lean Lean.Meta in\n#eval show MetaM Unit from do\n  let r ← (%s)\n  IO.println (if (unsafe ptrAddrUnsafe r) == 0 then "route ran at 0" else "route ran")\n' \
     "$1" > T/B.lean
 }
 while IFS= read -r tk_row; do
