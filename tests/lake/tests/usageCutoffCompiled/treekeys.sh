@@ -339,7 +339,7 @@ tk_route_files() { # CALL
     "$1" > T/B.lean
 }
 tk_route_change() {
-  tk_z $'@[simp] theorem myK_d (x : Nat) : myK x 9 = x := rfl\n@[grind =] theorem myK_g (x : Nat) : myK x 8 = x := rfl'
+  tk_z $'@[simp] theorem myK_d (x : Nat) : myK x 9 = x := rfl\n@[grind =] theorem myK_g (x : Nat) : myK x 8 = x := rfl\nstructure ZR where\n  x : Nat\ninstance : Inhabited ZR := ⟨⟨0⟩⟩'
 }
 while read -r tk_name tk_kind tk_call; do
   [ -z "$tk_name" ] || [ "${tk_name:0:1}" = "#" ] && continue
@@ -348,9 +348,74 @@ while read -r tk_name tk_kind tk_call; do
   [ -n "${tk_call// /}" ] || tk_call=$tk_name
   eval "tk_route_${tk_id}_s0() { tk_route_files $(printf '%q' "$tk_call"); }"
   eval "tk_route_${tk_id}_s1() { tk_route_change; }"
-  if [ "$tk_kind" = whole ]; then
+  if [ "$tk_kind" = whole ] || [ "$tk_kind" = named ]; then
     eval "tk_route_${tk_id}_c_check() { rd_built && rd_message 'route ran'; }"
   else
     eval "tk_route_${tk_id}_c_check() { tk_keep && rd_message 'route ran'; }"
   fi
 done < "$tk_routes_file"
+
+# Instances. B prints `MyC.v` at the type `$1` names, which instance synthesis decides. A new instance its query
+# `MyC Nat` unifies with reruns B: a higher-priority one (`tk_inst_hit`), one for every type (`tk_inst_star`), a
+# priority change alone (`tk_inst_prio`), and the same with the lookup made twice, the second served from the cache
+# (`tk_inst_cache`). An instance of the same class for another type keeps B (`tk_inst_other`; the base reads the whole
+# class and compiles B again), and with the instance key off the class decides again (`tk_off_inst`). `MyC (Fin 3)` for
+# B's query `MyC (Fin n)`, `n` a variable, changes the walk only (`tk_inst_fvar`). A new default instance reruns a B
+# that elaborates a numeral: default instances stay a whole read (`tk_inst_default`). An outParam is a fresh
+# metavariable in the query, a wildcard: B's `MyO Nat ?β` conflicts with an added `MyO Nat FreshT`, `FreshT` a type its
+# queries never named (`tk_inst_outparam`).
+tk_inst_a() {
+  cat > T/A.lean <<'EOF'
+class MyC (α : Type) where
+  v : Nat
+instance : MyC Nat := ⟨1⟩
+instance (n : Nat) : MyC (Fin n) := ⟨4⟩
+class MyD (α : Type) where
+  d : α
+class MyO (α : Type) (β : outParam Type) where
+  f : α → β
+instance : MyO Nat Nat := ⟨id⟩
+EOF
+}
+tk_inst_files() {
+  rd_package; tk_inst_a; tk_z "${2:-}"
+  printf 'import T.A\nimport T.Z\n%s\ndef v : Nat := %s\n#eval v\n' "${3:-}" "$1" > T/B.lean
+}
+tk_inst_hit_s0() { tk_inst_files 'MyC.v (α := Nat)'; }
+tk_inst_hit_s1() { tk_z 'instance (priority := high) : MyC Nat := ⟨2⟩'; }
+tk_inst_hit_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
+tk_inst_star_s0() { tk_inst_files 'MyC.v (α := Nat)'; }
+tk_inst_star_s1() { tk_z 'instance (priority := high) (α : Type) : MyC α := ⟨3⟩'; }
+tk_inst_star_c_check() { rd_compiled && rd_message 1 0 && rd_message 3; }
+tk_inst_prio_s0() { tk_inst_files 'MyC.v (α := Nat)' 'instance (priority := low) zi : MyC Nat := ⟨2⟩'; }
+tk_inst_prio_s1() { tk_z 'instance (priority := high) zi : MyC Nat := ⟨2⟩'; }
+tk_inst_prio_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
+tk_inst_cache_s0() { tk_inst_files 'MyC.v (α := Nat) + MyC.v (α := Nat)'; }
+tk_inst_cache_s1() { tk_inst_hit_s1; }
+tk_inst_cache_c_check() { rd_compiled && rd_message 2 0 && rd_message 4; }
+tk_inst_other_s0() { tk_inst_files 'MyC.v (α := Nat)'; }
+tk_inst_other_s1() { tk_z 'instance : MyC String := ⟨5⟩'; }
+tk_inst_other_c_check() { tk_keep && rd_message 1; }
+tk_off_inst_s0() { tk_inst_other_s0; }
+tk_off_inst_s1() { tk_inst_other_s1; }
+tk_off_inst_env() { echo LAKE_USAGE_KEYS_OFF=inst; }
+tk_off_inst_c_check() {
+  tk_reason; rd_built && rd_message 1 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || grep -q 'usage cutoff: decision T\.B: .*(read whole: key-off)' "$(rd_log 1)"
+}
+tk_inst_fvar_s0() { tk_inst_files 'w 3' '' 'def w (n : Nat) : Nat := MyC.v (α := Fin n)'; }
+tk_inst_fvar_s1() { tk_z 'instance (priority := high) : MyC (Fin 3) := ⟨5⟩'; }
+# `MyC (Fin 3)` gives the `Fin` node a second child next to the `*` of `MyC (Fin n)`, which changes the walk: B
+# compiles again with the same result.
+tk_inst_fvar_c_check() { rd_built && rd_message 4; }
+tk_inst_default_s0() { tk_inst_files 'MyC.v (α := Nat)' '' '#eval 2 + 3'; }
+tk_inst_default_s1() { tk_z '@[default_instance] instance zd : MyD Nat := ⟨1⟩'; }
+tk_inst_default_c_check() { rd_built && rd_message 5; }
+tk_inst_outparam_s0() {
+  rd_package; tk_inst_a; tk_z ''
+  printf 'import T.A\nimport T.Z\n#eval MyO.f (3 : Nat)\n' > T/B.lean
+}
+tk_inst_outparam_s1() {
+  tk_z $'structure FreshT where\n  x : Nat\nderiving Repr\ninstance (priority := high) : MyO Nat FreshT := ⟨fun n => ⟨n⟩⟩'
+}
+tk_inst_outparam_c_check() { rd_compiled && rd_message 3 0 && rd_message 'x := 3'; }

@@ -828,29 +828,34 @@ public def decide (f : Facts m) : m Decision := do
       unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
         return .compile {rule := "read-scopes", extension? := ext, cause? := ModuleUsage.WholeCause.notKeyed.name}
           s!"the {ext} entries of namespace {ns} in its closure changed"
-    let instRows := ModuleUsage.addKeyedRows current (·.extInsts) id <|
-      usage.readInstances.foldl (fun rows (cls, _) => rows.insert cls #[]) {}
-    for (cls, recorded) in usage.readInstances do
-      let now := digest (instRows.getD cls #[])
-      unless now.vouchedEq recorded do
-        return .compile
-            {rule := "read-instances", extension? := instanceExtensionName,
-             cause? := cause instanceExtensionName}
-          s!"the instances of {cls} in its closure changed"
+    let off (k : ModuleUsage.UsageKey) : Bool :=
+      (f.keysOff ++ ModuleUsage.UsageKey.releaseDefaultOff).any (·.name == k.name)
+    -- Instance lookups read by key (`readTrees` of kind `unify`) record their classes too (`readInstances`), the
+    -- release's per-class form: with the instance key on the queries decide, with it read whole the classes do.
+    let instKeyed := usage.readTrees.any (·.kind.key.name == ModuleUsage.UsageKey.inst.name)
+    unless instKeyed && !off .inst do
+      let instRows := ModuleUsage.addKeyedRows current (·.extInsts) id <|
+        usage.readInstances.foldl (fun rows (cls, _) => rows.insert cls #[]) {}
+      for (cls, recorded) in usage.readInstances do
+        let now := digest (instRows.getD cls #[])
+        unless now.vouchedEq recorded do
+          return .compile
+              {rule := "read-instances", extension? := instanceExtensionName,
+               cause? := if instKeyed then some ModuleUsage.WholeCause.keyOff.name else cause instanceExtensionName}
+            s!"the instances of {cls} in its closure changed"
     -- Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys): a trie of an indexed extension read by key compiles
     -- the module only when the entries that its recorded queries of that trie select changed
     -- (`Lean.ModuleUsage.treeSelectionDigest`). An unchanged closure digest of the whole extension shows that at once;
     -- a key read whole (`Facts.keysOff`, with the release's default set) is decided by that digest alone, as the
-    -- release before the key decided it.
+    -- release before the key decided it, except instances, whose classes decide (above).
     unless usage.readTrees.isEmpty do
-      let off (k : ModuleUsage.UsageKey) : Bool :=
-        (f.keysOff ++ ModuleUsage.UsageKey.releaseDefaultOff).any (·.name == k.name)
       let treeRows := ModuleUsage.addKeyedRows current (·.extMods) id <|
         usage.readTrees.foldl (fun rows r => rows.insert r.ext #[]) {}
       let closure := current.map fun (mm, imp) => (mm, imp.toOwnReadDigests.toImportReadDigests)
       for r in usage.readTrees do
         if (digest (treeRows.getD r.ext #[])).vouchedEq r.whole then continue
         if off r.kind.key then
+          if r.kind.key.name == ModuleUsage.UsageKey.inst.name then continue
           return .compile
               {rule := "read-tree", extension? := r.ext, tree? := some r.trie.toNat,
                cause? := ModuleUsage.WholeCause.keyOff.name}
