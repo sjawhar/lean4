@@ -89,8 +89,10 @@ read through the runtime's file system functions (`IO.FS.Handle.mk` for reading,
 `metadata`, `symlinkMetadata`, `isSameFile`, `IO.FS.realPath`, and `CompactedRegion.read`, which reads `.olean`s) and
 the programs it ran (`IO.Process.spawn`, found through `PATH` as the spawn finds them), each made absolute against the
 working directory when it is read, with the file's state just before its first read (`read_state`: its kind, size and
-modification time, or `absent`) and whether the header's import read it, compile-time code did, or both
-(`Lean.ReadRecord.whileHeader`). Lake hashes the paths into the module's key, so that a file that compile-time code
+modification time, or `absent`), whether the header's import read it, compile-time code did, or both
+(`Lean.ReadRecord.whileHeader`), and where the read went when it happened (`resolve_read`): the real path it reached,
+and the real location of each link it traversed, or nothing if it did not resolve or a later read of the same path
+resolved otherwise. Lake leaves a read out of a module's key only by where it went when it happened. Lake hashes the paths into the module's key, so that a file that compile-time code
 reads (e.g., with `include_str`), or an import artifact the header resolves outside the inputs Lake hands it, is part
 of it, as a C compiler's dependency file (`-MD`) makes a header part of an object's, and compares each state with the
 file's after the compile, to tell whether the file changed while the compile ran. The runtime records nothing until
@@ -103,6 +105,11 @@ struct read_record_entry {
     std::string state;   // the file's state at its first read
     bool header = false; // read by the header's import
     bool code = false;   // read by compile-time code
+    // Where the read went when it happened: the real path it reached ("" if it did not resolve) and the real location
+    // of each link it traversed, in order; `varied` if a later read of the same path resolved otherwise
+    std::string real;
+    std::vector<std::string> links;
+    bool varied = false;
 };
 // Each path read
 static std::unordered_map<std::string, read_record_entry> & read_record() {
@@ -160,8 +167,62 @@ static std::string read_state(std::string const & p) {
 #endif
 }
 
-extern "C" LEAN_EXPORT void lean_io_record_read(char const * path) {
-    if (!g_read_record_on.load(std::memory_order_acquire) || g_read_record_suspended > 0) return;
+/* Resolves the absolute path `p` through the file system now, component by component, as `open` does: returns the
+   real path it reaches, or "" if it does not resolve (a missing component, a component other than the last that is not
+   a directory, a dangling link, more than 40 links, any other error), and appends to `links` the real location of each
+   link it traverses, in order. On Windows: "", so that Lake leaves no read out by where it went. */
+static std::string resolve_read(std::string const & p, std::vector<std::string> & links) {
+#ifdef LEAN_WINDOWS
+    (void)p; (void)links;
+    return "";
+#else
+    std::vector<std::string> todo;  // the components still to resolve, the next one last
+    auto push = [&](std::string const & path) {
+        std::vector<std::string> parts;
+        size_t s = 0;
+        while (s <= path.size()) {
+            size_t e = path.find('/', s);
+            if (e == std::string::npos) e = path.size();
+            if (e > s) parts.push_back(path.substr(s, e - s));
+            s = e + 1;
+        }
+        for (auto it = parts.rbegin(); it != parts.rend(); ++it) todo.push_back(*it);
+    };
+    push(p);
+    std::string done;  // the real path resolved so far; empty for `/`
+    unsigned hops = 0;
+    while (!todo.empty()) {
+        std::string c = todo.back();
+        todo.pop_back();
+        if (c == ".") continue;
+        if (c == "..") {
+            size_t k = done.rfind('/');
+            done = k == std::string::npos ? std::string() : done.substr(0, k);
+            continue;
+        }
+        std::string cand = done + "/" + c;
+        struct stat st;
+        if (lstat(cand.c_str(), &st) != 0) return "";
+        if (S_ISLNK(st.st_mode)) {
+            if (++hops > 40) return "";
+            links.push_back(cand);
+            std::vector<char> buf(PATH_MAX);
+            ssize_t n = readlink(cand.c_str(), buf.data(), buf.size());
+            if (n < 0 || static_cast<size_t>(n) >= buf.size()) return "";
+            std::string target(buf.data(), n);
+            if (!target.empty() && target[0] == '/') done.clear();
+            push(target);
+        } else {
+            if (!todo.empty() && !S_ISDIR(st.st_mode)) return "";
+            done = cand;
+        }
+    }
+    return done.empty() ? "/" : done;
+#endif
+}
+
+/* The absolute form of `path`, against the working directory. */
+static std::string record_path(char const * path) {
     std::string p(path);
 #ifndef LEAN_WINDOWS
     if (p.empty() || p[0] != '/') {
@@ -169,21 +230,57 @@ extern "C" LEAN_EXPORT void lean_io_record_read(char const * path) {
         if (getcwd(buffer, sizeof(buffer))) p = std::string(buffer) + "/" + p;
     }
 #endif
+    return p;
+}
+
+extern "C" LEAN_EXPORT void lean_io_record_read(char const * path) {
+    if (!g_read_record_on.load(std::memory_order_acquire) || g_read_record_suspended > 0) return;
+    std::string p = record_path(path);
     bool header = g_read_record_header > 0;
+    // Where this read goes: a later read of a path recorded already is compared with its first
+    std::vector<std::string> links;
+    std::string real = resolve_read(p, links);
     {
         lock_guard<mutex> lock(read_record_mutex());
         auto it = read_record().find(p);
         if (it != read_record().end()) {
             if (header) it->second.header = true; else it->second.code = true;
+            if (it->second.real != real || it->second.links != links) it->second.varied = true;
             return;
         }
     }
     read_record_entry e;
     e.state = read_state(p);
     if (header) e.header = true; else e.code = true;
+    e.real = std::move(real);
+    e.links = std::move(links);
     lock_guard<mutex> lock(read_record_mutex());
     auto r = read_record().emplace(std::move(p), e);
-    if (!r.second) { if (header) r.first->second.header = true; else r.first->second.code = true; }
+    if (!r.second) {
+        if (header) r.first->second.header = true; else r.first->second.code = true;
+        if (r.first->second.real != e.real || r.first->second.links != e.links) r.first->second.varied = true;
+    }
+}
+
+/* After `open` of `path` for reading gave `fd`: unless the opened file is the one at the real path the record found for
+   `path` (the same device and inode), the path resolved otherwise between the two (e.g., a link swapped), and its
+   record is marked so. */
+static void record_opened(char const * path, int fd) {
+#ifdef LEAN_WINDOWS
+    (void)path; (void)fd;
+#else
+    if (!g_read_record_on.load(std::memory_order_acquire) || g_read_record_suspended > 0) return;
+    std::string p = record_path(path);
+    struct stat opened;
+    if (fstat(fd, &opened) != 0) return;
+    lock_guard<mutex> lock(read_record_mutex());
+    auto it = read_record().find(p);
+    if (it == read_record().end() || it->second.varied) return;
+    struct stat at;
+    if (it->second.real.empty() || stat(it->second.real.c_str(), &at) != 0 ||
+        at.st_dev != opened.st_dev || at.st_ino != opened.st_ino)
+        it->second.varied = true;
+#endif
 }
 
 extern "C" LEAN_EXPORT void lean_io_record_spawn(char const * cmd, char const * cwd) {
@@ -223,9 +320,10 @@ extern "C" LEAN_EXPORT obj_res lean_io_start_read_record(obj_arg) {
     return io_result_mk_ok(box(0));
 }
 
-/* ReadRecord.take : IO (Array (String × String × String)): each path read so far with its state at its first read and
-   the phases that read it (`h` the header's import, `c` compile-time code, `hc` both), sorted by path; recording goes
-   on */
+/* ReadRecord.take : IO (Array (Array String)): each path read so far, sorted by path, as `#[path, state, phases, real,
+   link, …]`: its state at its first read, the phases that read it (`h` the header's import, `c` compile-time code, `hc`
+   both), the real path the read reached (empty if it did not resolve, or if a later read of the path resolved
+   otherwise), and the real location of each link it traversed; recording goes on */
 extern "C" LEAN_EXPORT obj_res lean_io_take_read_record(obj_arg) {
     std::vector<std::pair<std::string, read_record_entry>> entries;
     {
@@ -237,13 +335,13 @@ extern "C" LEAN_EXPORT obj_res lean_io_take_read_record(obj_arg) {
     object * arr = array_mk_empty();
     for (auto const & e : entries) {
         std::string kinds = std::string(e.second.header ? "h" : "") + (e.second.code ? "c" : "");
-        object * inner = alloc_cnstr(0, 2, 0);
-        cnstr_set(inner, 0, mk_string(e.second.state));
-        cnstr_set(inner, 1, mk_string(kinds));
-        object * pair = alloc_cnstr(0, 2, 0);
-        cnstr_set(pair, 0, mk_string(e.first));
-        cnstr_set(pair, 1, inner);
-        arr = lean_array_push(arr, pair);
+        object * row = array_mk_empty();
+        row = lean_array_push(row, mk_string(e.first));
+        row = lean_array_push(row, mk_string(e.second.state));
+        row = lean_array_push(row, mk_string(kinds));
+        row = lean_array_push(row, mk_string(e.second.varied ? std::string() : e.second.real));
+        for (auto const & l : e.second.links) row = lean_array_push(row, mk_string(l));
+        arr = lean_array_push(arr, row);
     }
     return io_result_mk_ok(arr);
 }
@@ -597,6 +695,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_mk(b_obj_arg filename, uint8 
     if (fd == -1) {
         return io_result_mk_error(decode_io_error(errno, filename));
     }
+    if (mode == 0 || mode == 3) record_opened(fname, fd);
     char const * fp_mode;
     switch (mode) {
     case 0: fp_mode = "r"; break;  // read

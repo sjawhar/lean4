@@ -33,8 +33,9 @@ compiles (`ModuleReads.load`): a missing record never stands for a clean one.
 
 Not in a record (`ModuleReads.ofLeanRecord`): the handed inputs but the source, the header's load of the imports Lake
 builds (and, with the usage cutoff off, any read of their artifacts), files under the toolchain (by real path), under
-the temporary directory, and under the compile's own directory, each only for a read whose spelling resolves
-completely, by real paths (a read that does not resolve is recorded, so that its later appearance changes the key). A
+the temporary directory, and under the compile's own directory, each only for a read that went there when it happened,
+through links all under those roots, as the runtime records it (a read that did not resolve, or went elsewhere, is
+recorded, so that its later appearance or change changes the key). A
 compile-time read of the module's own source stays in the record, keyed by its bytes: Lake's source hash leaves line
 endings out. A file that a `needs` declaration also puts in the key (an
 `input_file` or `input_dir`) stays in the record: keying it twice is redundant, not wrong, and a trace's caption is no
@@ -191,31 +192,6 @@ public def realPathOrSelf (p : FilePath) : BaseIO String := do
   | .error _ => return normalizePath p
 
 /--
-The real path that `path` (normalized) resolves to through the filesystem now, if it resolves completely: the real
-path of the file it names; for a name at which nothing exists, not even a link, in a directory that resolves, that
-directory's real path with the name. `none` when any other component does not resolve: a missing directory, a dangling
-or looping link, an error other than a missing name. Only a path that resolves is ever left out of a record.
--/
-def resolvedRealPath? (path : String) : BaseIO (Option String) := do
-  if let .ok r ← (IO.FS.realPath path).toBaseIO then return some (normalizePath r)
-  let fp := FilePath.mk path
-  match ← fp.symlinkMetadata.toBaseIO with
-  | .error (.noFileOrDirectory ..) => pure ()
-  | _ => return none
-  let (some parent, some name) := (fp.parent, fp.fileName) | return none
-  if name == ".." then return none
-  match ← (IO.FS.realPath parent).toBaseIO with
-  | .ok r => return some (normalizePath (r / name))
-  | .error _ => return none
-
-/-- The real paths of `paths` (`realPathOrSelf`). -/
-def realPaths (paths : Std.HashSet String) : BaseIO (Std.HashSet String) := do
-  let mut out : Std.HashSet String := {}
-  for p in paths do
-    out := out.insert (← realPathOrSelf (FilePath.mk p))
-  return out
-
-/--
 The record of a compile from the file `lean --reads` wrote (`Lean.ReadRecord`): the paths it read, less the handed
 inputs `handed` (absolute and normalized: the setup, plugins, dynlibs; not the source, whose bytes a compile-time read
 of it keys, since Lake's source hash leaves line endings out), the paths
@@ -224,21 +200,24 @@ covers them, and the package's directory `pkgDir` made the base of the paths und
 
 The record keeps each read's own spelling (only `.` and empty components dropped), and the key fingerprints what that
 spelling resolves to through the filesystem at each check (`ModuleReads.refresh`): a link pointed elsewhere, or a file
-created where none was, changes the key. A read is left out only when its spelling resolves completely
-(`resolvedRealPath?`) to a real path in a left-out set: the same spelling as a handed file or import artifact, or the
-real path of one, or a real path under the real path of a left-out directory or the toolchain. A read whose spelling
-does not resolve (a missing directory, a dangling or looping link) is never left out: it is recorded, an existence
-probe included, so that its later appearance changes the key. No path is left out by its lexical prefix, nor by
-cancelling a `..` against the component before it, since after a link `..` leads under the link's target.
+created where none was, changes the key. A read is left out only in two ways, both decided from where it went when it
+happened, as the runtime recorded it (`Lean.ReadRecord`), never from where its spelling resolves at Lake's check: its
+spelling is itself a handed file or a handed import's artifact, which Lake keys through that spelling; or it reached a
+real path under a left-out root (the compile's own directory, the temporary directory, the toolchain), through links
+each of which lies under a left-out root too. Any other read stays in the record, also one that reached a file whose
+bytes are keyed elsewhere (e.g., a workspace link to a handed file: the key covers where the link points), and one
+that did not resolve when it happened (a missing file or directory, a dangling or looping link), or whose later read
+or open went elsewhere. No read is left out by its lexical prefix, nor by cancelling a `..` against the component
+before it, since after a link `..` leads under the link's target.
 
 An import artifact the header resolves that is not one of `imports` (e.g., a prebuilt `.olean` on the search path,
 which Lake does not build) stays in the record and is keyed by its bytes. The header's load of one of `imports` is
 left out (the import is keyed as Lake keys a module it builds), and so is a compile-time read of one with the usage
 cutoff off (`cutoff`: its bytes are in the key already); with the cutoff on, the usage record stands for its bytes and
-does not see such a read, so the read stays in the record. A file is the toolchain's when its real path is under the
-real path of a directory of `toolDirs` (Lake's view of the toolchain) or of the toolchain and library directories the
-record names (those `lean` ran from): the toolchain is keyed as a whole, by its identity, also when it is a directory
-of links, while a file read through a link of the workspace that points elsewhere stays in the record. A missing or
+does not see such a read, so the read stays in the record. The toolchain's roots are the directories of `toolDirs`
+(Lake's view of the toolchain) and the toolchain and library directories the record names (those `lean` ran from), as
+spelled and by their real paths: the toolchain is keyed as a whole, by its identity, also when it is a directory of
+links, while a read through a link of the workspace that points into it stays in the record. A missing or
 unreadable file, or one of another version, is an unknown record. With it, whether every file of the record is in the
 state it was in just before the compile first read it (`readState`, after the fingerprint): whether no file of it
 changed while the compile ran.
@@ -247,31 +226,29 @@ public def ModuleReads.ofLeanRecord (file : FilePath) (handed imports : Std.Hash
     (dropDirs toolDirs : Array String) (pkgDir : String) : IO (ModuleReads × Bool) := do
   let .ok text ← (IO.FS.readFile file).toBaseIO | return (.unknown, false)
   let .ok j := Json.parse text | return (.unknown, false)
-  unless j.getObjValAs? Nat "version" matches .ok 3 do return (.unknown, false)
+  unless j.getObjValAs? Nat "version" matches .ok 4 do return (.unknown, false)
   let .ok reads := j.getObjValAs? (Array (Array String)) "reads" | return (.unknown, false)
   let .ok (sysroot : String) := j.getObjValAs? String "sysroot" | return (.unknown, false)
   let .ok (libDir : String) := j.getObjValAs? String "libDir" | return (.unknown, false)
-  let toolDirs ← (toolDirs ++ #[sysroot, libDir]).mapM fun (d : String) => realPathOrSelf (FilePath.mk d)
-  let dropDirs ← dropDirs.mapM fun (d : String) => realPathOrSelf (FilePath.mk d)
+  -- The left-out roots, as spelled and by their real paths
+  let roots := (dropDirs ++ toolDirs ++ #[sysroot, libDir]).map fun (d : String) => normalizePath (FilePath.mk d)
+  let roots := roots ++ (← roots.mapM fun (d : String) => realPathOrSelf (FilePath.mk d))
+  let underRoot (x : String) : Bool := roots.any (isUnder · x)
   let mut files : Array (String × String) := #[]
   let mut seen : Std.HashSet String := {}
   let mut unchanged := true
-  -- The handed files and import artifacts by their real paths, made once, when a read needs them
-  let mut real? : Option (Std.HashSet String × Std.HashSet String) := none
   for r in reads do
     let some (r0 : String) := r[0]? | return (.unknown, false)
     let some (state : String) := r[1]? | return (.unknown, false)
     let some (phases : String) := r[2]? | return (.unknown, false)
+    let some (real : String) := r[3]? | return (.unknown, false)
+    let links := r.extract 4 r.size
     let p := normalizePath r0
-    if let some rp ← resolvedRealPath? p then
-      if dropDirs.any (isUnder · rp) || toolDirs.any (isUnder · rp) then continue
-      let importOut := !(cutoff && phases.contains 'c')
-      -- A spelling of a handed file that resolves now resolves to that file
-      if handed.contains p || (importOut && imports.contains p) then continue
-      if real?.isNone then
-        real? := some (← realPaths handed, ← realPaths imports)
-      if let some (h, i) := real? then
-        if h.contains rp || (importOut && i.contains rp) then continue
+    let importOut := !(cutoff && phases.contains 'c')
+    -- The spelling is a handed file, or a handed import's artifact, which Lake keys through that spelling
+    if handed.contains p || (importOut && imports.contains p) then continue
+    -- The read went, when it happened, under a left-out root, through links all under left-out roots
+    if !real.isEmpty && underRoot real && links.all underRoot then continue
     -- A spelling read twice is fingerprinted once; the state of each read is checked
     if seen.contains p then
       unchanged := unchanged && (← readState p) == state
