@@ -27,6 +27,10 @@ The module `T.N` prints a value it reads at compile time from outside its declar
   dotdot     reads `link/../T/N.lean`, where `link` is a link in the workspace to `subdir` of a directory outside it:
              the read reaches that directory's `T/N.lean`, not the module's source, whose name the path spells once
              `..` is cancelled without the filesystem (state 1 changes the outside file only)
+  dotdotsetup reads `link/../.lake/build/ir/T/N.setup.json`, the same link: the read reaches the outside directory's
+             file, not the setup file Lake writes for `T.N`'s compile (a handed input, left out of the record in both
+             ways), whose name the path spells once `..` is cancelled without the filesystem (state 1 changes the
+             outside file only). Unlike `dotdot`, its lexical name stays a handed input when the source does not
   crlf       prints whether its own source, read as bytes (`IO.FS.readBinFile "T/N.lean"`), holds byte 13: state 0
              writes the source with CRLF line endings, state 1 with LF, so only its line endings change (Lake's source
              hash, which leaves line endings out on purpose, does not); after the state-1 build, one more build with
@@ -76,6 +80,7 @@ READ = {
     "changed": 'IO.FS.readFile "data/sel.txt"',
     "symlink": 'IO.FS.readFile "link/sel.txt"',
     "dotdot": 'IO.FS.readFile "link/../T/N.lean"',
+    "dotdotsetup": 'IO.FS.readFile "link/../.lake/build/ir/T/N.setup.json"',
     "crlf": 'pure (if (← IO.FS.readBinFile "T/N.lean").toList.contains 13 then "crlf" else "lf")',
 }
 
@@ -137,10 +142,11 @@ def write_state(p, case, way, state):
         put(outside / "sel.txt", v + "\n")
         if not (p / "link").is_symlink():
             (p / "link").symlink_to(outside, target_is_directory=True)
-    if case == "dotdot":
+    if case in ("dotdot", "dotdotsetup"):
         outside = p.parent / f"{p.name}-outside"
         (outside / "subdir").mkdir(parents=True, exist_ok=True)
         put(outside / "T/N.lean", v + "\n")
+        put(outside / ".lake/build/ir/T/N.setup.json", v + "\n")
         if not (p / "link").is_symlink():
             (p / "link").symlink_to(outside / "subdir", target_is_directory=True)
 
@@ -263,7 +269,7 @@ def case(case, way):
 
 names = sys.argv[1:] or [f"{c}-{w}" for c in
                          ("readfile", "includestr", "readdir", "pathexists", "spawn", "spawnpath", "declared",
-                          "caption", "dotdot", "crlf")
+                          "caption", "dotdot", "dotdotsetup", "crlf")
                          for w in ("plain", "cutoff")] + ["changed-plain", "symlink-plain", "declkeep-cutoff"]
 for n in names:
     c, w = n.rsplit("-", 1)
