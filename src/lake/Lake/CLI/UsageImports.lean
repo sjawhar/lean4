@@ -505,6 +505,8 @@ structure ReportRow where
   keep : Array (Name × Name × String × Option Name) := #[]
   /-- Each import the manifest pins, with its reason. -/
   pinned : Array (Name × String) := #[]
+  /-- Why the module's record may miss a read, if it may: the module then counts as reading its whole closure. -/
+  incomplete : Option String := none
   deriving Inhabited
 
 def ReportRow.toJson (r : ReportRow) : Json :=
@@ -515,7 +517,8 @@ def ReportRow.toJson (r : ReportRow) : Json :=
     ("keep", .arr <| r.keep.map fun (i, c, why, consumer?) => Json.mkObj [
       ("import", nameJson i), ("carries", nameJson c), ("why", .str why),
       ("consumer", consumer?.elim .null nameJson)]),
-    ("pinned", .arr <| r.pinned.map fun (i, reason) => Json.mkObj [("import", nameJson i), ("reason", .str reason)])]
+    ("pinned", .arr <| r.pinned.map fun (i, reason) => Json.mkObj [("import", nameJson i), ("reason", .str reason)]),
+    ("incomplete", r.incomplete.elim .null .str)]
 
 /-- How the removals of a module are judged against what its imports still reach. `joint` judges the set of all its
 removals together, the rule; `alone` judges each removal against the module's other original imports (only the
@@ -699,8 +702,6 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       for m in rs.reads do
         unless (index[m]?.map clo[i]!.get).getD false do
           problems := problems.push (.of nd.name s!"it reads {m}, which is not in its closure")
-      if mutable[i]! && !rs.complete then
-        problems := problems.push (.of nd.name s!"its usage record is incomplete: {rs.incomplete}")
   unless problems.isEmpty do return { problems := problems ++ unsupported }
   -- The providers of each key
   let mut provStates : Std.HashMap Name Bits := {}
@@ -718,7 +719,8 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     unless mutable[i]! && isLegacy i do continue
     let some rs := readSets[i]! | continue
     let c := clo[i]!
-    let mut r := if rs.readAll then c else Bits.zeros n
+    -- A record that may miss a read counts as a read of the whole closure (`INTERFACE.md`, Revision 10)
+    let mut r := if rs.readAll || !rs.complete then c else Bits.zeros n
     for m in rs.reads do r := r.set index[m]!
     for k in rs.states do if let some p := provStates[k]? then r := r.unionInter p c
     for k in rs.scopes do if let some p := provScopes[k]? then r := r.unionInter p c
@@ -769,9 +771,11 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       let add := antichain lost (Bits.zeros n)
       final := kept ++ add
       let recI := recs[i]!.getD (Bits.zeros n)
+      let incomplete? := readSets[i]!.bind fun rs => if rs.complete then none else some rs.incomplete
       let keep : Array (Name × Name × String × Option Name) := (kept.filter (!fixed.contains ·)).map fun a =>
         let nm := nodes[a]!.name
-        if recI.get a then (nm, nm, "read", none)
+        if incomplete?.isSome then (nm, nm, "incomplete", none)
+        else if recI.get a then (nm, nm, "read", none)
         else if nodes[i]!.exports.contains nm then (nm, nm, "exported", none)
         else if (props[i]!.map (·.get a)).getD false then
           (nm, nm, "consumer", some nodes[(origins[i]![a]?).getD i]!.name)
@@ -784,7 +788,8 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         remove := remove.map (nodes[·]!.name)
         add := addRows
         keep
-        pinned := nodes[i]!.pins }
+        pinned := nodes[i]!.pins
+        incomplete := incomplete? }
     finals := finals.set! i final
     -- Each member of `req` that is not an import is reached through one; a mutable carrier must keep it
     let carriers := final.filter (!mutable[·]!) ++ final.filter (mutable[·]!)
