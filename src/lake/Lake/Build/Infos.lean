@@ -104,12 +104,12 @@ public structure ModulePreSetup where
   dynlibs : Array Dynlib
   leanOptions : LeanOptions
   /--
-  The files the module's last compile read outside its handed inputs (`Lake.ModuleReads`), with their fingerprints when
-  this build computed the trace: the record the local trace covers.
+  Whether the module's last compile observed only what its key determines (`Lake.ModuleReads`): the record the local
+  trace covers.
   -/
   reads : ModuleReads := {}
-  /-- `trace` and `localTrace` before the read record's trace and the usage-cutoff setting (`cutoffTrace`) are mixed in:
-  what a compile whose record differs from `reads` mixes its own record into (`ModulePreSetup.tracesWith`). -/
+  /-- `trace` and `localTrace` before the read record's trace and the usage-cutoff setting (`cutoffTrace`) are mixed in
+  (`ModulePreSetup.tracesWith`). -/
   traceNoReads : BuildTrace := .nil
   localNoReads : BuildTrace := .nil
   cutoffTrace : BuildTrace := .nil
