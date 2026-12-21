@@ -116,13 +116,25 @@ public def extraModUseKinds : BaseIO (Array (Name × String × Name)) := do
   return (← extraModUseKindsRef.get).toArray.qsort fun (a, k, d) (b, l, e) =>
     Name.quickLt a b || (a == b && (k < l || (k == l && Name.quickLt d e)))
 
-/-- Records why an extra module use was made (`extraModUseKindsRef`), with usage recording on, uncounted: its own
-allocations restore the heartbeat count (`recordUncounted`), and its caller builds nothing for it. -/
-@[noinline] def noteExtraModUseKind (mod : Name) (kind : String) (hint : Name) : BaseIO Unit := do
+/-- Records why an extra module use was made (`extraModUseKindsRef`), with usage recording on, as `recordUncounted` runs
+a record: uncounted, in the recorder heap, from what a recorder may keep of its arguments (`usageKeep`). Every caller
+calls it, with recording on or off, so that the lift into the caller's monad is the same work either way. -/
+@[noinline] def noteExtraModUseKind (mod : @& Name) (kind : @& String) (hint : @& Name) : BaseIO Unit := do
   if (← usageRecordingEnabled) then
     let heartbeats ← IO.getNumHeartbeats
+    usageHeapEnter
+    let mod ← usageKeep mod
+    let kind ← usageKeep kind
+    let hint ← usageKeep hint
     extraModUseKindsRef.modify (·.insert (mod, kind, hint))
+    usageHeapLeave
     IO.setNumHeartbeats heartbeats
+
+/-- Records `entry` in `extraModUsesByChecksRef` when usage recording is on (`recordUncounted`). Every caller calls it,
+with recording on or off, so that the lift into the caller's monad is the same work either way. -/
+@[noinline] def noteExtraModUse (entry : @& ExtraModUse) : BaseIO Unit := do
+  if (← usageRecordingEnabled) then
+    recordUncounted (fun e => extraModUsesByChecksRef.modify (·.insert e)) entry
 
 def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint : Name := .anonymous)
     (kind : String := "machinery") : m Unit := do
@@ -132,9 +144,18 @@ def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint :
     trace[extraModUses] "recording {if entry.isExported then "public" else "private"} \
       {if isMeta then "meta" else "regular"} extra mod use {mod}\
       {if hint.isAnonymous then m!"" else m!" of {hint}"}"
-    if (← (usageRecordingEnabled : IO Bool)) then
-      (recordUncounted (fun e => extraModUsesByChecksRef.modify (·.insert e)) entry : IO Unit)
+    (noteExtraModUse entry : IO Unit)
     modifyEnv (extraModUses.addEntry · entry)
+
+/-- Records the extra module use of `mod` that `indirectExtraModUses` finds, as `recordUncounted` runs a record: the
+entry is built in the recorder heap, from what a recorder may keep of `mod` (`usageKeep`). -/
+@[noinline] def noteIndirectExtraModUse (mod : @& Name) (isExported : Bool) : BaseIO Unit := do
+  let heartbeats ← IO.getNumHeartbeats
+  usageHeapEnter
+  let mod ← usageKeep mod
+  extraModUsesByChecksRef.modify (·.insert { module := mod, isExported, isMeta := false })
+  usageHeapLeave
+  IO.setNumHeartbeats heartbeats
 
 /--
 The imported modules that gave `declName` a non-local attribute (`indirectModUseIdxs`, which reads unrecorded), by name.
@@ -151,8 +172,7 @@ interpreter names the reader for the module it runs for (LINUX-2693).
   let mods := (noteResolved declName (indirectModUseIdxs env declName)).map (env.header.modules[·]!.module)
   if (← usageRecordingEnabled) then
     for mod in mods do
-      recordUncounted (fun e => extraModUsesByChecksRef.modify (·.insert e))
-        { module := mod, isExported := env.isExporting, isMeta := false }
+      noteIndirectExtraModUse mod env.isExporting
       noteExtraModUseKind mod "indirect" declName
   return mods
 
