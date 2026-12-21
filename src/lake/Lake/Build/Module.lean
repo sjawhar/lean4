@@ -3715,7 +3715,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
       -- The client reads `path` only to find the module's root, from the entry with its name; it is not part of the
       -- action
       srcRels.foldl (init := setupFiles) fun files rel =>
-        let entry : List (String × Json) := [("rel", rel), ("contents", source.text)] ++
+        let entry : List (String × Json) := [("rel", toJson rel), ("contents", toJson source.text)] ++
           (if rel == clientRel then [("path", toJson presetup.srcFile.toString)] else [])
         files.push (Json.mkObj (if source.executable then entry ++ [("executable", (true : Json))] else entry))
     | none => setupFiles
