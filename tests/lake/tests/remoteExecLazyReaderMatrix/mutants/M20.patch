@@ -1,8 +1,7 @@
 diff --git a/src/lake/Lake/CLI/Serve.lean b/src/lake/Lake/CLI/Serve.lean
-index 5422253bb3..440844ccd4 100644
 --- a/src/lake/Lake/CLI/Serve.lean
 +++ b/src/lake/Lake/CLI/Serve.lean
-@@ -63,6 +63,7 @@ public def setupFile
+@@ -63,6 +63,7 @@
        Please restart the server after fixing the error above.\n"
      return 1
    else

@@ -1,8 +1,7 @@
 diff --git a/src/lake/Lake/CLI/Main.lean b/src/lake/Lake/CLI/Main.lean
-index 8ba52a3d72..963e2cc1ea 100644
 --- a/src/lake/Lake/CLI/Main.lean
 +++ b/src/lake/Lake/CLI/Main.lean
-@@ -1130,7 +1130,7 @@ def packArchive (ws : Workspace) (opts : LakeOptions) (file : FilePath) : CliSta
+@@ -1134,7 +1134,7 @@
    let pack : LogIO Unit := do
      let needsFetch ← ws.root.anyTracedModule (·.hasMissingRecordedOutputs (fun _ => true))
      if needsFetch then

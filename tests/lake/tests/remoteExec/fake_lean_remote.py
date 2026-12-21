@@ -89,6 +89,9 @@ Knobs, all through the environment:
                       bring the service back
   FAKE_DOWN_AT_TARGET a target name: its first `run` creates FAKE_DOWN_FILE (once: the marker
                       `<FAKE_DOWN_FILE>.tripped` records it), as a service that stops answering mid-build
+  FAKE_DOWN_AT_MATERIALIZE a path suffix: the first `materialize` that names a path ending with it creates
+                      FAKE_DOWN_FILE (once, as FAKE_DOWN_AT_TARGET), as a service that stops answering when
+                      a client fetches that file
   FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`: a `materialize` that names a path ending with SUFFIX answers
                       CODE (UNAVAILABLE with `missing`, NOT_FOUND, INTERNAL) and writes none of its files
   FAKE_MATERIALIZE_FAIL_ONCE `1`: fail only the first match, across connections to this CAS
@@ -206,6 +209,13 @@ def append(name, obj):
 def down():
     """Whether the service is down (FAKE_DOWN_FILE exists)."""
     return bool(DOWN_FILE) and os.path.exists(DOWN_FILE)
+
+
+def trip_down():
+    """Creates FAKE_DOWN_FILE, once across connections (the marker `<FAKE_DOWN_FILE>.tripped` records it)."""
+    with _lock:
+        if not os.path.exists(DOWN_FILE + ".tripped"):
+            open(DOWN_FILE + ".tripped", "w").close(); open(DOWN_FILE, "w").close()
 
 
 def check_down():
@@ -416,10 +426,7 @@ def run(p, skip_cache):
     global _inflight, _max_inflight
     check_gone()
     target = p.get("target")
-    if DOWN_FILE and named("FAKE_DOWN_AT_TARGET", target):
-        with _lock:
-            if not os.path.exists(DOWN_FILE + ".tripped"):
-                open(DOWN_FILE + ".tripped", "w").close(); open(DOWN_FILE, "w").close()
+    if DOWN_FILE and named("FAKE_DOWN_AT_TARGET", target): trip_down()
     check_down()
     check_module_inputs(p, target)
     p = apply_declaration(p)
@@ -575,6 +582,8 @@ def run_action(p, skip_cache):
 
 def materialize(p):
     written = present = nbytes = 0
+    trip_at = os.environ.get("FAKE_DOWN_AT_MATERIALIZE")
+    if DOWN_FILE and trip_at and any(f["path"].endswith(trip_at) for f in p["files"]): trip_down()
     check_down()
     fail = os.environ.get("FAKE_MATERIALIZE_FAIL")
     if fail:

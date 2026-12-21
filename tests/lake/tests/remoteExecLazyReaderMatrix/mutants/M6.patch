@@ -1,8 +1,7 @@
 diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
-index 57d1a4b136..96a186407b 100644
 --- a/src/lake/Lake/Build/Module.lean
 +++ b/src/lake/Lake/Build/Module.lean
-@@ -4086,7 +4086,7 @@ with the reader message of each file still missing (`Module.logReaderMessages`),
+@@ -4098,7 +4098,7 @@
  the fetch itself, such as a failed check of a fetched file, the error keeps its own text before that message. -/
  def Module.fetchHeldOutputs (mod : Module) (record : RemoteExec.Record) (descrs : ModuleOutputDescrs)
      (exts : Array String) (arts? : Option ModuleOutputArtifacts) (lost? : Option RemoteExec.Error) : JobM Unit := do

@@ -187,26 +187,6 @@ public def ModuleOutputArtifacts.find? (self : ModuleOutputArtifacts) : String â
   | "usekey" => self.usekey?
   | _ => none
 
-/-- `self` with the artifact selected by the output's extension (`find?`) at the local file `path`. -/
-public def ModuleOutputArtifacts.useLocalFile (self : ModuleOutputArtifacts) (ext : String)
-    (path : System.FilePath) : ModuleOutputArtifacts :=
-  let use (art : Artifact) := art.useLocalFile path
-  match ext with
-  | "olean" => {self with olean := use self.olean}
-  | "olean.server" => {self with oleanServer? := self.oleanServer?.map use}
-  | "olean.private" => {self with oleanPrivate? := self.oleanPrivate?.map use}
-  | "ilean" => {self with ilean := use self.ilean}
-  | "ir.sig" => {self with irSig? := self.irSig?.map use}
-  | "ir" => {self with ir? := self.ir?.map use}
-  | "c" => {self with c? := self.c?.map use}
-  | "bc" => {self with bc? := self.bc?.map use}
-  | "ltar" => {self with ltar? := self.ltar?.map use}
-  | "usepack" => {self with usepack? := self.usepack?.map use}
-  | "usage" => {self with usage? := self.usage?.map use}
-  | "resolved" => {self with resolved? := self.resolved?.map use}
-  | "usekey" => {self with usekey? := self.usekey?.map use}
-  | _ => self
-
 /--
 Whether Lake was to save any of the artifacts in its local cache but did not (see
 `Artifact.cacheSkipped`). Lake then writes no input-to-output mapping for the module.

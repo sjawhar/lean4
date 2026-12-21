@@ -148,21 +148,22 @@ public def serve (config : LoadConfig) (args : Array String) : IO UInt32 := do
     if let some ws := ws? then
       if ws.lakeEnv.remoteExec?.isSome then
         let cfg : BuildConfig := {verbosity := .quiet, out := .stderr}
-        -- As in `lake env`, a trace or directory that this check cannot read starts no fetch.
-        let preflight : LogIO Bool := ws.packages.anyM fun pkg =>
-          pkg.anyTracedModuleM (skipUnreadable := true) fun mod => do
-            if (← mod.ileanFile.pathExists) then return false
-            return (← (mod.hasMissingRecordedOutputs (· == "ilean")).run?' {}).getD false
-        let some needsFetch ← preflight.toBaseIO cfg.toLogConfig
+        -- As in `lake env`, a trace or directory that this walk cannot read starts no fetch, and the fetch takes only
+        -- the modules it found.
+        let collect : LogIO (Array Module) := do
+          let held ← IO.mkRef (#[] : Array Module)
+          for pkg in ws.packages do
+            discard <| pkg.anyTracedModuleM (skipUnreadable := true) fun mod => do
+              unless (← mod.ileanFile.pathExists) do
+                if (← (mod.hasMissingRecordedOutputs (· == "ilean")).run?' {}).getD false then
+                  held.modify (·.push mod)
+              return false
+          held.get
+        let some held ← collect.toBaseIO cfg.toLogConfig
           | throw <| IO.userError "build failed"
-        if needsFetch then
+        unless held.isEmpty do
           ws.runFetchM (cfg := cfg.asReader) (caption := "fetch server indexes") do
-            let mut mods : Array (Module × Array String × Option ModuleOutputArtifacts) := #[]
-            for pkg in ws.packages do
-              for mod in ← pkg.tracedModules do
-                unless (← mod.ileanFile.pathExists) do
-                  mods := mods.push (mod, #["ilean"], none)
-            fetchModuleOutputs mods
+            fetchModuleOutputs (held.map fun mod => (mod, #["ilean"], none))
       pure (ws.augmentedEnvVars, ws.root.moreGlobalServerArgs)
     else
       IO.eprintln "warning: package configuration has errors, falling back to plain `lean --server`"

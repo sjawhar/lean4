@@ -1511,8 +1511,9 @@ protected def env : CliM PUnit := do
   if let some cmd ← takeArg? then
     let args := (← takeArgs).toArray
     if let some ws := ws? then
-      -- Only Lean loads the imports of its `.lean` arguments.
-      if (FilePath.mk cmd).fileStem == some "lean" then
+      -- Only Lean loads the imports of its `.lean` arguments; a wrapper such as `timeout 600 lean` names it before them
+      let beforeSources := (#[cmd] ++ args).takeWhile fun a => (FilePath.mk a).extension != some "lean"
+      if beforeSources.any fun a => (FilePath.mk a).fileStem == some "lean" then
         fetchEnvImportFiles ws opts args
     let child ← spawnProc {cmd, args, env}
     exit <| ← child.wait
