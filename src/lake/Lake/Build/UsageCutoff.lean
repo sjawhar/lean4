@@ -12,6 +12,7 @@ public import Std.Data.HashSet
 import Lean.Util.ModuleUsage
 import Lake.Config.Monad
 import Lake.Build.UsagePack
+import Lake.Build.RemoteExec
 
 /-!
 # Usage cutoff
@@ -905,19 +906,46 @@ def UsekeySidecar.importedClosure? (key : UsekeySidecar) (m : Name) : Option Mod
   (key.importer.importedClosures.binSearch (m, ⟨0, 0⟩) (Name.quickLt ·.1 ·.1)).map (·.2)
 
 /--
+The bytes of the record at the sidecar path `path` that its pack does not hold (`UsagePack.Read.remote`): the build
+service's blob `d`, fetched by its digest (`fetchServiceBlob`), with their digest (`Lean.ModuleUsage.Digest.ofBytes`,
+the first 128 bits of the SHA-256 that names the blob). `none` if that digest is not `expected?` (then nothing is
+fetched), or, with a line in the log, if the blob cannot be fetched (the build uses no service, the service does not
+answer or does not have it) or the bytes fetched are not the blob's: a record that cannot be fetched is absent, so the
+module builds normally, and the build goes on.
+-/
+def fetchRecord? (path : FilePath) (d : RemoteExec.Digest) (expected? : Option ModuleUsage.Digest) :
+    JobM (Option (ByteArray × ModuleUsage.Digest)) := do
+  let named := (d.hash.take 32).copy
+  if expected?.any (·.hex != named) then return none
+  match ← fetchServiceBlob d path with
+  | .error why =>
+    logVerbose s!"{path}: not fetched from the build service ({why}); reading the record as absent"
+    return none
+  | .ok bytes =>
+    let digest := ModuleUsage.Digest.ofBytes bytes
+    unless digest.hex == named && bytes.size == d.size do
+      logVerbose s!"{path}: the build service's bytes are not those of {d}; reading the record as absent"
+      return none
+    return some (bytes, digest)
+
+/--
 The bytes of the usage-cutoff record that the sidecar path `path` names (`Lake.UsagePack.readSidecar`: from the
 module's pack, or from the file of the layout before packs) with their digest and the stamp of the file they were
 read from, if it stands for them (a `.usekey` in a pack: `UsagePack.readPrefixStamped`'s stamp of the pack's path;
 otherwise `Lean.ModuleUsage.readFileStamped`'s of the file read), or `none` if it does not exist or its bytes do not
-have the digest `expected?` (the `.usage` a `.usekey` was written from). A pack that cannot be read as one
-(`UsagePack.Read.invalid`, which a pack larger than `UsagePack.maxWhole` is too) gives `none`, with a warning, so that
-the module builds normally. Fails if a file exists but cannot be read for another reason.
+have the digest `expected?` (the `.usage` a `.usekey` was written from). A record that the pack names by the build
+service's digest instead of holding it is fetched (`fetchRecord?`), with the stamp of the pack, whose bytes name it,
+and is absent if it cannot be. A pack that cannot be read as one (`UsagePack.Read.invalid`, which a pack larger than
+`UsagePack.maxWhole` is too) gives `none`, with a warning, so that the module builds normally. Fails if a file exists
+but cannot be read for another reason.
 -/
 def readSidecarBytes? (path : FilePath) (expected? : Option ModuleUsage.Digest) :
     JobM (Option (ByteArray × ModuleUsage.Digest × Option ModuleUsage.FileStamp)) := do
   match (← UsagePack.readSidecar path |>.toBaseIO) with
   | .ok (.found bytes digest stamp?) =>
     return if expected?.any (· != digest) then none else some (bytes, digest, stamp?)
+  | .ok (.remote d stamp?) =>
+    return (← fetchRecord? path d expected?).map fun (bytes, digest) => (bytes, digest, stamp?)
   | .ok .absent =>
     return none
   | .ok (.invalid pack reason) =>
@@ -2360,15 +2388,16 @@ The module's `.resolved` record at the sidecar path `file` (Lean writes it next 
 `Lean.ModuleUsage.encodeResolved`; Lake packs it, `Lake.UsagePack`), if
 its bytes have the digest the `.usage` records (`UsageSidecar.resolvedDigest`, `Lean.ModuleUsage.Digest.ofBytes`) and
 decode (`Lean.ModuleUsage.ResolvedTable.decode?`): `none` if it is missing, has other bytes, does not decode or is in a
-pack that cannot be read as one. Fails if a file exists but cannot be read. Only a check that needs the recorded names
-reads it (`UsageDecide.resolvedChanges?`).
+pack that cannot be read as one. A record that the pack names by the build service's digest is fetched by that digest
+(`fetchRecord?`), and is missing if it cannot be. Fails if a file exists but cannot be read. Only a check that needs the
+recorded names reads it (`UsageDecide.resolvedChanges?`).
 -/
-def readResolvedSidecar (usage : UsageSidecar) (file : FilePath) : IO (Option ModuleUsage.ResolvedTable) := do
-  match (← UsagePack.readSidecar file) with
-  | .found bytes digest _ =>
-    if digest != usage.resolvedDigest then return none
-    return (ModuleUsage.ResolvedTable.decode? bytes).toOption
-  | _ => return none
+def readResolvedSidecar (usage : UsageSidecar) (file : FilePath) : JobM (Option ModuleUsage.ResolvedTable) := do
+  let bytes? ← match (← UsagePack.readSidecar file) with
+    | .found bytes digest _ => pure (if digest == usage.resolvedDigest then some bytes else none)
+    | .remote d _ => (·.map (·.1)) <$> fetchRecord? file d (some usage.resolvedDigest)
+    | _ => pure none
+  return bytes?.bind fun bytes => (ModuleUsage.ResolvedTable.decode? bytes).toOption
 
 /--
 The `.usage` files this process's compiles wrote a key for, as `Module.writeUsekey` parsed them, with the digest of
@@ -2808,14 +2837,18 @@ public def hasCompactUsage (compactFile usekeyFile : FilePath) : BaseIO Bool := 
 Reads what the usage index's pre-filter (`usagePrefilter`) reads of a cached compile's `.usage`: from the compile's
 compact record at `compactFile` (`compactUsage?`), if it decodes and was made from a `.usage` with the digest `usage`,
 the one the compile's key records (`readCompactUsage?`); else from the `.usage` at `usageFile`, without checking its
-digest. Both give the same values while the cached `.usage` has the bytes its key names; the check that decides
-(`Module.usageVerdict`) reads it by that digest. `none` if neither can be read, or the `.usage` cannot be parsed or
-has another format version.
+digest, fetched by the build service's digest if its pack names it so (`fetchRecord?`). Both give the same values while
+the cached `.usage` has the bytes its key names; the check that decides (`Module.usageVerdict`) reads it by that digest.
+`none` if neither can be read, or the `.usage` cannot be parsed or has another format version.
 -/
 def readCandidateUsage? (compactFile usageFile : FilePath) (usage : ModuleUsage.Digest) :
-    BaseIO (Option PrefilterUsage) := do
+    JobM (Option PrefilterUsage) := do
   if let some record ← readCompactUsage? compactFile usage then return some record
-  let .ok (some bytes) ← (UsagePack.readSidecarBytes? usageFile).toBaseIO | return none
+  let bytes? ← match ← (UsagePack.readSidecar usageFile).toBaseIO with
+    | .ok (.found bytes ..) => pure (some bytes)
+    | .ok (.remote d _) => (·.map (·.1)) <$> fetchRecord? usageFile d none
+    | _ => pure none
+  let some bytes := bytes? | return none
   let .ok (some u) := UsageSidecar.parse? bytes | return none
   return some u.toPrefilter
 
