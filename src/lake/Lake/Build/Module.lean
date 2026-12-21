@@ -2713,16 +2713,15 @@ def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) (from
   ]
   withBuildSlot <| proc (quiet := true) (input? := input.compress) (lend := true)
     {cmd := (← getLeantar).toString, args}
-  let service := (← getLakeEnv).remoteExec?.isSome
+  unless (← getLakeEnv).remoteExec?.isSome do
+    removeRemoteCacheMark self.traceFile
+    return
   -- Keep leantar's trace shape: readers outside Lake use the absence of `inputs` and `synthetic`.
   -- A trace that is no JSON object is left for its reader to report.
   if let .ok contents ← (IO.FS.readFile self.traceFile).toBaseIO then
-    if let .ok trace@(.obj kvs) := Json.parse contents then
-      if service then
-        let key := if fromRemoteCache then "fromRemoteCache" else "fromArchive"
-        IO.FS.writeFile self.traceFile (trace.setObjVal! key true).pretty
-      else if (trace.getObjVal? "fromRemoteCache").isOk then
-        IO.FS.writeFile self.traceFile (Json.obj (kvs.erase "fromRemoteCache")).pretty
+    if let .ok trace@(.obj _) := Json.parse contents then
+      let key := if fromRemoteCache then "fromRemoteCache" else "fromArchive"
+      IO.FS.writeFile self.traceFile (trace.setObjVal! key true).pretty
 
 /--
 The cached archives that this process could not unpack, as `<cache scope>/<input hash>`: a build

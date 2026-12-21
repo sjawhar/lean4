@@ -228,6 +228,19 @@ public def SavedTrace.fromRemoteCache : SavedTrace → Bool
 | _ => false
 
 /--
+Removes the shared-cache mark (`BuildMetadata.fromRemoteCache`) from the trace file `traceFile`, as an unpack does: no
+read of this build checked those outputs in the shared cache. Its other fields stay as they are, so a trace that leantar
+wrote keeps leantar's shape. A file that is no JSON object or has no mark stays as it is, and so does one that cannot be
+read: a build that reads it fails (`readTraceFile`). The new trace replaces the file (`writeFileAtomic`), so a read-only
+trace loses its mark too, and an error is thrown when it cannot be replaced.
+-/
+public def removeRemoteCacheMark (traceFile : FilePath) : IO Unit := do
+  let .ok contents ← (IO.FS.readFile traceFile).toBaseIO | return
+  let .ok trace@(.obj kvs) := Json.parse contents | return
+  if (trace.getObjVal? "fromRemoteCache").isOk then
+    writeFileAtomic traceFile (Json.obj (kvs.erase "fromRemoteCache")).pretty
+
+/--
 Try to read data from a trace file.
 Logs if the read failed or the contents where invalid.
 -/

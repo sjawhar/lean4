@@ -357,18 +357,24 @@ case_11() {
   restore_check unmarked "$W/unpack-$s/$OUT/A.trace"
 }
 
+# make_release_tree TREE RELEASE: make_chain's tree, at the Git tag `release`, whose package downloads its build archive
+# from the `file:` release repository RELEASE (`releases/download/release/release.tgz`).
+make_release_tree() {
+  make_chain "$1"
+  printf 'name = "cutoff"\nreleaseRepo = "file://%s"\nbuildArchive = "release.tgz"\n\n[[lean_lib]]\nname = "T"\n' \
+    "$2" > "$1/lakefile.toml"
+  git -C "$1" init -q
+  git -C "$1" add -A
+  git -C "$1" -c user.name=test -c user.email=test@example.com -c commit.gpgSign=false commit -qm release
+  git -C "$1" -c tag.gpgSign=false tag release
+}
+
 # (12) The download of a package's build archive (`<package>:release`, here from a `file:` release repository) removes
 # the shared-cache mark from each trace that it unpacks, as `lake unpack` does (case 11).
 case_12() {
   local release="$W/release-$s" tree="$W/released-$s"
   pack_marked "release-pack-$s" "$release/releases/download/release/release.tgz"
-  make_chain "$tree"
-  printf 'name = "cutoff"\nreleaseRepo = "file://%s"\nbuildArchive = "release.tgz"\n\n[[lean_lib]]\nname = "T"\n' \
-    "$release" > "$tree/lakefile.toml"
-  git -C "$tree" init -q
-  git -C "$tree" add -A
-  git -C "$tree" -c user.name=test -c user.email=test@example.com -c commit.gpgSign=false commit -qm release
-  git -C "$tree" -c tag.gpgSign=false tag release
+  make_release_tree "$tree" "$release"
   test_run -d "$tree" build -v cutoff:release
   restore_check unmarked "$tree/$OUT/A.trace"
 }
@@ -436,7 +442,68 @@ case_15() {
   restore_check shared-reads "$SERVER_LOG" "$a_hash" 1
 }
 
-restore_cases=(1 2 3 4 5 7 10 11 12 13 14 15)
+# (16) An unpack removes the shared-cache mark only from the traces that it unpacks as regular files into the build
+# directory. An archive member that names a file outside it, a symbolic link `*.trace` or a member with an absolute name
+# (tar unpacks it under the build directory), leaves that file as it is after `lake unpack` and after a download (case
+# 12), while A's unpacked trace loses the mark (case 11). The files outside are copies of A's marked trace, one set for
+# each route. GNU tar fails an unpack whose archive holds a member with a `..` component, or a member under a link that
+# the archive made, so no such member reaches the rewrite; an archive of the latter kind, made with tar, guards its file
+# outside whatever tar does.
+case_16() {
+  local pack="$W/escape-pack-$s" outside="$W/escape-$s.outside" release="$W/escape-release-$s"
+  local stage="$W/escape-dir-$s.stage" route tree
+  pack_marked "escape-pack-$s" "$pack.tgz"
+  for route in unpack release; do
+    mkdir -p "$outside/$route"
+    cp "$pack/$OUT/A.trace" "$outside/$route/linked.trace"
+    cp "$pack/$OUT/A.trace" "$outside/$route/named.trace"
+  done
+  mkdir -p "$outside/dir" "$stage/lib/lean/T"
+  cp "$pack/$OUT/A.trace" "$outside/dir/dir.trace"
+  cp -R "$outside" "$outside.orig"
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --outside "$pack.tgz" "$W/escape-$s.tgz" "$outside/unpack"
+  mkdir -p "$release/releases/download/release"
+  test_cmd "$PYTHON" "$HERE/mark_archive.py" --outside "$pack.tgz" "$release/releases/download/release/release.tgz" \
+    "$outside/release"
+  ln -s "$outside/dir" "$stage/lib/lean/T/Dir"
+  test_cmd tar -czf "$W/escape-dir-$s.tgz" -C "$stage" ./lib/lean/T/Dir ./lib/lean/T/Dir/dir.trace
+  tree="$W/escape-unpack-$s"
+  make_chain "$tree"
+  test_run -d "$tree" unpack "$W/escape-$s.tgz"
+  test_exp -L "$tree/$OUT/Linked.trace"
+  test_exp -f "$tree/.lake/build$outside/unpack/named.trace"
+  restore_check unmarked "$tree/$OUT/A.trace"
+  tree="$W/escape-released-$s"
+  make_release_tree "$tree" "$release"
+  test_run -d "$tree" build -v cutoff:release
+  test_exp -L "$tree/$OUT/Linked.trace"
+  test_exp -f "$tree/.lake/build$outside/release/named.trace"
+  restore_check unmarked "$tree/$OUT/A.trace"
+  tree="$W/escape-dir-$s"
+  make_chain "$tree"
+  test_run -d "$tree" unpack "$W/escape-dir-$s.tgz" || true
+  test_cmd diff -r "$outside.orig" "$outside"
+}
+
+# (17) An unpack removes the shared-cache mark from a read-only trace as well: `lake unpack` of an archive whose marked
+# trace of A has mode 0444 exits 0, and A's unpacked trace is the packed one without the mark.
+case_17() {
+  local pack="$W/readonly-pack-$s" tree="$W/readonly-$s"
+  pack_marked "readonly-pack-$s" "$pack.tgz"
+  chmod 444 "$pack/$OUT/A.trace"
+  test_run -d "$pack" pack "$pack-0444.tgz"
+  test_cmd "$PYTHON" -c 'import sys, tarfile
+mode = tarfile.open(sys.argv[1]).getmember("./lib/lean/T/A.trace").mode
+assert mode == 0o444, oct(mode)' "$pack-0444.tgz"
+  make_chain "$tree"
+  test_run -d "$tree" unpack "$pack-0444.tgz"
+  test_cmd "$PYTHON" -c 'import json, sys
+packed, got = (json.load(open(p)) for p in sys.argv[1:])
+del packed["fromRemoteCache"]
+assert got == packed, got' "$pack/$OUT/A.trace" "$tree/$OUT/A.trace"
+}
+
+restore_cases=(1 2 3 4 5 7 10 11 12 13 14 15 16 17)
 for n in ${RESTORE_CASES:-}; do
   if [[ " ${restore_cases[*]} " != *" $n "* ]]; then
     echo "FAILURE: RESTORE_CASES names no case $n" >&2

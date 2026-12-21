@@ -12,6 +12,7 @@ public import Lake.Build.Infos
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
 import Lake.Util.Git
+import Lake.Util.BuildSlots
 import Lake.Util.Url
 import Lake.Build.Common
 import Lake.Build.Targets
@@ -24,7 +25,7 @@ Build function definitions for a package's builtin facets.
 
 open System
 namespace Lake
-open Lean (Name Json)
+open Lean (Name)
 
 /-- Fetch the package's direct dependencies. -/
 def Package.recFetchDeps (self : Package) : FetchM (Job (Array Package)) := do
@@ -166,20 +167,23 @@ def Package.getReleaseUrl (self : Package) : JobM String := do
   return s!"{repoUrl}/releases/download/{tag}/{self.buildArchive}"
 
 /--
-Unpacks the build archive `file` of the package into its build directory, and removes the shared-cache mark
-(`BuildMetadata.fromRemoteCache`) from each trace file that the archive holds: `lake pack` keeps each trace as it is,
-and no read of this build checked those outputs in the shared cache. The other fields of each trace stay.
+Unpacks the build archive `file` of the package into its build directory, and removes the shared-cache mark from each
+trace file that the archive holds (`removeRemoteCacheMark`): `lake pack` keeps each trace as it is. A member that is no
+regular file once unpacked, or whose real path is outside the build directory (an absolute or `..` name, or a member
+under a linked directory), is left as it is, so the rewrite stays inside the build directory.
 -/
 public def Package.unpackBuildArchive (self : Package) (file : FilePath) : LogIO PUnit := do
   untar file self.buildDir
-  let names ← captureProc {cmd := "tar", args := #["-tzf", file.toString]}
+  let root ← IO.FS.realPath self.buildDir
+  -- A second pass lists the members: GNU tar and bsdtar print what they extract on other streams and in other forms
+  let names ← withBuildSlot <| captureProc {cmd := "tar", args := #["-tzf", file.toString]}
   for name in names.split '\n' |>.toStringArray do
-    unless name.endsWith ".trace" do continue
+    unless (FilePath.mk name).extension == some "trace" do continue
     let traceFile := self.buildDir / name
-    let .ok contents ← (IO.FS.readFile traceFile).toBaseIO | continue
-    if let .ok trace@(.obj kvs) := Json.parse contents then
-      if (trace.getObjVal? "fromRemoteCache").isOk then
-        IO.FS.writeFile traceFile (Json.obj (kvs.erase "fromRemoteCache")).pretty
+    let .ok {type := .file, ..} ← traceFile.symlinkMetadata.toBaseIO | continue
+    let .ok real ← (IO.FS.realPath traceFile).toBaseIO | continue
+    unless root.components.isPrefixOf real.components do continue
+    removeRemoteCacheMark traceFile
 
 /-- Tries to download and unpack a build archive for the package from a URL. -/
 def Package.fetchBuildArchive

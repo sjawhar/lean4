@@ -12,8 +12,12 @@ Either archive stands for one packed outside Lake: leantar's pack keeps only a t
 The archive's trace entry (after the trace's file name and a NUL, up to the `.olean` entry) is replaced with a JSON
 entry: a zero byte, the length of a zstd frame (little-endian u64) and the frame. The helper unpacks both archives with
 the toolchain's leantar and checks that only the trace changed, as intended; otherwise it fails with the layout.
+
+mark_archive.py --outside ARCHIVE OUT DIR: writes to OUT the build archive ARCHIVE (a gzip'd tar, as `lake pack` writes
+it) with two more members that name files in DIR, an absolute path outside the build directory: the symbolic link
+`./lib/lean/T/Linked.trace` to DIR/linked.trace, and a regular file whose member name is DIR/named.trace.
 """
-import hashlib, json, shutil, struct, subprocess, sys, tempfile
+import hashlib, io, json, shutil, struct, subprocess, sys, tarfile, tempfile
 from compression import zstd
 from pathlib import Path
 
@@ -88,11 +92,30 @@ def publish(mapping, archive, lake_hash):
     print(f'{mapping} names {new}, SHA-256 {sha}, in place of {old}')
 
 
+def outside(archive, out, d):
+    if not d.is_absolute():
+        sys.exit(f'{d}: not an absolute path')
+    with tarfile.open(archive) as src, tarfile.open(out, 'w:gz') as dst:
+        for member in src.getmembers():
+            dst.addfile(member, src.extractfile(member) if member.isfile() else None)
+        link = tarfile.TarInfo('./lib/lean/T/Linked.trace')
+        link.type, link.linkname = tarfile.SYMTYPE, str(d / 'linked.trace')
+        dst.addfile(link)
+        named = tarfile.TarInfo(str(d / 'named.trace'))
+        named.size = 2
+        dst.addfile(named, io.BytesIO(b'{}'))
+    print(f'{out} is {archive} with the members {link.name} -> {link.linkname} and {named.name}')
+
+
 def main():
     args = sys.argv[1:]
     if args[:1] == ['--publish']:
         mapping, archive, lake_hash = args[1:]
         publish(Path(mapping), Path(archive), lake_hash)
+        return
+    if args[:1] == ['--outside']:
+        archive, out, d = map(Path, args[1:])
+        outside(archive, out, d)
         return
     olean = args[:1] == ['--olean']
     mapping, out = map(Path, args[1:] if olean else args)
