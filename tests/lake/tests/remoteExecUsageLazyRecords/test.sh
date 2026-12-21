@@ -22,7 +22,13 @@ source ../remoteExec/usage-cutoff.sh
 #      succeeds.
 #   d  a fresh tree that `cached`'s Lake cache restores (packs with digests, through the cache) decides as in b; a pack
 #      of format 1 is refused, with a warning, so its module compiles.
-: "${CASES=a b c d}"
+#   e  the usage index entry that the all-cached build wrote for T.B names T.B's compact usage record by the service's
+#      digest (the line `lake-compact-ref 1 <sha256>/<size>`), the digest of its trace's service record.
+#   f  a fresh tree with the edit of b, built from a copy of `cached`'s Lake cache: T.B is restored from the usage index,
+#      whose pre-filter fetched T.B's compact record by its digest.
+#   g  the same after the service lost T.B's compact record: the lookup cannot read the record, so it is a miss (it does
+#      not read the `.usage` instead), and T.B compiles.
+: "${CASES=a b c d e f g}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 make_lazy() {
@@ -40,6 +46,13 @@ mods=(M T.A T.B T.C)
 # outputs (`eager`) and fetched it by its digest (`fetched`)
 fetches() {
   "$PYTHON" "$RECORD_CHECK" fetches "$W/$1.requests" "$2" "${mods[@]}"
+}
+
+# compact_fetches LABEL TREE MOD...: as fetches, for each module's compact usage record
+compact_fetches() {
+  local label=$1 tree=$2
+  shift 2
+  "$PYTHON" "$RECORD_CHECK" fetches --ext=usage.compact "$W/$label.requests" "$tree" "$@"
 }
 
 # recorded STEM EXT: the digest of the module's record EXT in its trace's service record
@@ -65,6 +78,8 @@ make_lazy "$W/cached"
 LAKE_CACHE_DIR="$W/cached-cache" remote_build cached "$W/cached" "${targets[@]}"
 test_cmd_eq $'cached M\ncached T.A\ncached T.B\ncached T.C' remote_results cached
 cp -r "$W/cached-cache" "$W/restored-cache"
+cp -r "$W/cached-cache" "$W/index-cache"
+cp "$W/cached/$OUT/B.trace" "$W/cached-B.trace"
 # whether the outputs hold the compile's part of the key, so that a plain module's `.usage` stays with the service
 part=$("$PYTHON" "$RECORD_CHECK" key-part "$W/cached.requests")
 if [ "$part" = yes ]; then plain='eager=0 fetched=0'; else plain='eager=1 fetched=0'; fi
@@ -78,6 +93,10 @@ T.B usage $plain
 T.B resolved eager=0 fetched=0
 T.C usage $plain
 T.C resolved eager=0 fetched=0" fetches cached "$W/cached"
+  # nor any compact usage record, which only the usage index's pre-filter reads
+  test_cmd_eq "T.A usage.compact eager=0 fetched=0
+T.B usage.compact eager=0 fetched=0
+T.C usage.compact eager=0 fetched=0" compact_fetches cached "$W/cached" T.A T.B T.C
   for mod in "${mods[@]}"; do
     if [ "$mod" = M ]; then stem="$W/cached/.lake/build/lib/lean/M"; else stem="$W/cached/$OUT/${mod#T.}"; fi
     usepack_alone "$stem"
@@ -185,6 +204,43 @@ if want d; then
     compiled old T.A T.B
     assert_no_keep old
     match_text 'B.usepack: not a usage-cutoff pack this Lake can read' "$W/old.out"
+  )
+fi
+
+if want e; then
+  lh=$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["localHash"])' "$W/cached-B.trace")
+  pres=("$W/index-cache/usage-index/cutoff/$lh/"*.pre)
+  test_exp "${#pres[@]}" = 1
+  test_exp -f "${pres[0]}"
+  test_exp "$(cat "${pres[0]}")" = "lake-compact-ref 1 $(recorded "$W/cached-B" usage.compact)"
+fi
+
+if want f; then
+  cp -r "$W/index-cache" "$W/index-f-cache"
+  make_lazy "$W/index-f"
+  unused_edit "$W/index-f"
+  LAKE_CACHE_DIR="$W/index-f-cache" remote_build index-f "$W/index-f" -v "${targets[@]}"
+  match_text 'usage index: restored' "$W/index-f.out"
+  test_cmd_eq 'kept T.B' remote_results index-f kept
+  compact_fetches index-f "$W/index-f" T.B > "$W/index-f.fetches"
+  cat "$W/index-f.fetches"
+  match_pat '^T\.B usage\.compact eager=0 fetched=[1-9][0-9]*$' "$W/index-f.fetches"
+fi
+
+if want g; then
+  (
+    export FAKE_CAS="$W/nocompact-cas"
+    cp -r "$W/cas" "$FAKE_CAS"
+    cp -r "$W/index-cache" "$W/nocompact-cache"
+    digest=$(recorded "$W/cached-B" usage.compact)
+    test_cmd rm -- "$FAKE_CAS/${digest%%/*}"
+    make_lazy "$W/nocompact"
+    unused_edit "$W/nocompact"
+    LAKE_CACHE_DIR="$W/nocompact-cache" remote_build nocompact "$W/nocompact" -v "${targets[@]}"
+    no_match_text 'usage index: restored' "$W/nocompact.out"
+    match_pat '\.pre: not fetched from the build service' "$W/nocompact.out"
+    compiled nocompact T.B
+    assert_no_keep nocompact
   )
 fi
 rm -f produced.out
