@@ -47,89 +47,9 @@ It is opt-in via `compiler.postponeCompile` and only meaningful under the module
 @[inline] def ModulePreSetup.postponeCompile (self : ModulePreSetup) : Bool :=
   Compiler.compiler.postponeCompile.get self.leanOptions.toOptions
 
-/-- The short options of `lean` that take an argument (`g_opt_str` in `src/util/shell.cpp`). -/
-def leanShortOptsWithArg : List Char :=
-  ['D', 'o', 'i', 'U', 'b', 'c', 'C', 't', 'j', 'R', 'M', 'T', 'p', 'E', 'Y', 'Z', 'H', 's']
-
-/--
-The long options of `lean` (`g_long_options` in `src/util/shell.cpp`), each with whether it requires an argument, which
-is the next argument unless `=` attaches it. The others take none, or an optional one that only `=` attaches. It holds
-`debug`, which only a debug build (`LEAN_DEBUG`) has: a release build rejects it before it elaborates.
--/
-def leanLongOpts : Array (String × Bool) := #[
-  ("version", false), ("help", false), ("githash", false), ("short-version", false), ("run", false), ("o", false),
-  ("i", false), ("usage", true), ("stdin", false), ("root", true), ("memory", true), ("trust", true),
-  ("profile", false), ("stats", false), ("quiet", false), ("deps", false), ("src-deps", false), ("deps-json", false),
-  ("timeout", false), ("c", false), ("bc", false), ("features", false), ("exitOnPanic", false), ("threads", true),
-  ("tstack", true), ("server", false), ("worker", false), ("plugin", true), ("load-dynlib", true), ("setup", true),
-  ("error", true), ("json", false), ("print-prefix", false), ("print-libdir", false), ("incr-save", true),
-  ("incr-load", true), ("incr-header-save", true), ("debug", true)]
-
-/--
-The short options grouped in one argument of `lean` (`-` and then the characters given), with `next?` the argument
-after it: the argument of the `-D` among them, if any; whether an option among them takes `next?` as its argument;
-and whether one is `-r` (`--run`), after which `lean` reads no more options.
--/
-def leanShortGroup (next? : Option String) : List Char → Option String × Bool × Bool
-  | [] => (none, false, false)
-  | 'r' :: _ => (none, false, true)
-  | c :: rest =>
-    if leanShortOptsWithArg.contains c then
-      let arg? := if rest.isEmpty then next? else some (String.ofList rest)
-      (if c == 'D' then arg? else none, rest.isEmpty, false)
-    else
-      leanShortGroup next? rest
-
-/--
-The arguments of the `-D` options in `args`, in order, as `lean` reads them with `getopt_long` (`lean_main` in
-`src/util/shell.cpp`): short options grouped in one argument (`-qDname=value`), an option's argument attached or the
-next argument, long options (`--name`, `--name=value`) and their unambiguous prefixes, the arguments that are not
-options skipped, and no options after `--` or `--run`.
--/
-def leanDefines (args : Array String) : Array String := Id.run do
-  let mut defines := #[]
-  let mut i := 0
-  while i < args.size do
-    let arg := args[i]!
-    i := i + 1
-    match arg.foldr (· :: ·) [] with
-    | ['-', '-'] => break
-    | '-' :: '-' :: body =>
-      let name := String.ofList (body.takeWhile (· != '='))
-      let prefixed := leanLongOpts.filter (·.1.startsWith name)
-      let opt? := leanLongOpts.find? (·.1 == name) <|> if prefixed.size == 1 then prefixed[0]? else none
-      if let some (long, required) := opt? then
-        if long == "run" then break
-        if required && !body.contains '=' then i := i + 1
-    | '-' :: c :: cs =>
-      let (define?, takesNext, run) := leanShortGroup args[i]? (c :: cs)
-      if let some d := define? then defines := defines.push d
-      if run then break
-      if takesNext then i := i + 1
-    | _ => pure ()
-  return defines
-
-/--
-Whether `lean` imports at the `.server` level (`Lean.Elab.processHeaderCore`), as the language server does, for a
-module whose header `isModule` says, compiled with its setup's options `opts` (`ModulePreSetup.leanOptions`) and the
-arguments `args` (`Module.weakLeanArgs`, then `Module.leanArgs`): a `module` file with `Elab.inServer` set. The setup's
-options override the arguments' `-D` (`Lean.Elab.runFrontend`), which `lean` reads in order (`leanDefines`).
--/
-def importsAtServerLevel (isModule : Bool) (opts : LeanOptions) (args : Array String) : Bool := Id.run do
-  unless isModule do return false
-  if let some v := opts.values.find? `Elab.inServer then
-    return v matches .ofBool true
-  let mut inServer := false
-  for d in leanDefines args do
-    if d == "Elab.inServer=true" then
-      inServer := true
-    else if d == "Elab.inServer=false" then
-      inServer := false
-  return inServer
-
-/-- `importsAtServerLevel` for the module `mod` with its setup `presetup`. -/
+/-- `UsagePlan.importsAtServerLevel` for the module `mod` with its setup `presetup`. -/
 @[inline] def Module.importsAtServer (mod : Module) (presetup : ModulePreSetup) : Bool :=
-  importsAtServerLevel presetup.isModule presetup.leanOptions (mod.weakLeanArgs ++ mod.leanArgs)
+  UsagePlan.importsAtServerLevel presetup.isModule presetup.leanOptions (mod.weakLeanArgs ++ mod.leanArgs)
 
 /-- The trace of what an importer loads of the imports of `info`: at the `.server` level or not. -/
 @[inline] def ModuleImportInfo.importsTrace (info : ModuleImportInfo) (atServer : Bool) : BuildTrace :=
@@ -1028,7 +948,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     let libTrace ← takeTrace
     let extra := (← getLeanOptOverrides).find? mod.pkg.baseName |>.getD {}
     let leanOptions := UsagePlan.setupOptions {module := mod.leanOptions, overrides := extra}
-    let atServer := importsAtServerLevel input.header.isModule leanOptions (mod.weakLeanArgs ++ mod.leanArgs)
+    let atServer := UsagePlan.importsAtServerLevel input.header.isModule leanOptions (mod.weakLeanArgs ++ mod.leanArgs)
     let trace := BuildTrace.nil "deps"
     let depTrace := trace.mix extraDepJob.getTrace |>.mix (info.importsTrace atServer)
     setTraceCaption s!"{mod.name.toString}"
@@ -1093,8 +1013,7 @@ public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
 
 def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (atServer := mod.importsAtServer presetup) :
     FetchM ModuleSetup := do
-  let level : UsagePlan.ImporterLevel :=
-    if atServer then .moduleAtServer else UsagePlan.importerLevel presetup.isModule
+  let level := UsagePlan.importerLevel presetup.isModule atServer
   -- The cells serve the cutoff's checks only: with the cutoff off, no check reads them
   let importArts ← if !presetup.isModule && (← usageCutoffEnabled) then
       fetchCellImportArts mod.name presetup.directImports

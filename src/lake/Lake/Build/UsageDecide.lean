@@ -9,6 +9,7 @@ public import Lake.Build.UsageCutoff
 import all Lake.Build.UsageCutoff
 public import Lean.Util.ModuleUsage
 import Lake.Config.Monad
+import Lake.Config.UsagePlan
 
 /-!
 # The usage cutoff's verdict, over facts
@@ -259,15 +260,17 @@ public def sealBreach? (f : Facts m) : Option (Name × Name × Bool) := Id.run d
     if let some (some (s, known)) := memo.find? x then return some (x, s, known)
   return none
 
-/-- Whether a module may be kept by the usage cutoff at all: not a module-system file, and not precompiled. -/
+/-- Whether a module may be kept by the usage cutoff at all (`UsagePlan.usageEligible`, the rule the build and the
+planner apply): not a module-system file, and not precompiled. A refusal names which. -/
 public def usageEligible (module : Name) (isModule shouldPrecompile : Bool) : Except Refusal Unit :=
-  if isModule then
+  if UsagePlan.usageEligible (UsagePlan.importerLevel isModule) shouldPrecompile then
+    .ok ()
+  else if isModule then
     .error ({rule := "ineligible", check? := "eligible", module? := module, artifact? := "module-system file"},
       "it is a module-system file, which the usage cutoff does not keep")
-  else if shouldPrecompile then
+  else
     .error ({rule := "ineligible", check? := "eligible", module? := module, artifact? := "precompiled"},
       "it is precompiled, which the usage cutoff does not keep")
-  else .ok ()
 
 /-- At most three of `names`, for a reason. -/
 public def sealedReadsText (names : Array Name) : String :=

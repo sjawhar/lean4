@@ -15,6 +15,10 @@ public import Init.Data.Array.QSort
 public import Std.Data.HashSet.Basic
 import Init.Data.Array.Basic
 import Init.Data.Option.Basic
+import Init.While
+import Init.Data.String.TakeDrop
+import Init.Data.String.Search
+import Init.Data.String.Legacy
 import Lean.Data.Json.Printer
 
 /-! # The rules of a module's setup (`Lake.UsagePlan`)
@@ -164,10 +168,92 @@ public inductive ImporterLevel where
   | .legacy => false
   | _ => true
 
-/-- The level of an importer whose header makes it a module-system file (`isModule`) or not. The build of this
-toolchain sets up no module at the `.server` level. -/
-@[inline] public def importerLevel (isModule : Bool) : ImporterLevel :=
-  if isModule then .module else .legacy
+/-- The short options of `lean` that take an argument (`g_opt_str` in `src/util/shell.cpp`). -/
+public def leanShortOptsWithArg : List Char :=
+  ['D', 'o', 'i', 'U', 'b', 'c', 'C', 't', 'j', 'R', 'M', 'T', 'p', 'E', 'Y', 'Z', 'H', 's']
+
+/--
+The long options of `lean` (`g_long_options` in `src/util/shell.cpp`), each with whether it requires an argument, which
+is the next argument unless `=` attaches it. The others take none, or an optional one that only `=` attaches. It holds
+`debug`, which only a debug build (`LEAN_DEBUG`) has: a release build rejects it before it elaborates.
+-/
+public def leanLongOpts : Array (String × Bool) := #[
+  ("version", false), ("help", false), ("githash", false), ("short-version", false), ("run", false), ("o", false),
+  ("i", false), ("usage", true), ("stdin", false), ("root", true), ("memory", true), ("trust", true),
+  ("profile", false), ("stats", false), ("quiet", false), ("deps", false), ("src-deps", false), ("deps-json", false),
+  ("timeout", false), ("c", false), ("bc", false), ("features", false), ("exitOnPanic", false), ("threads", true),
+  ("tstack", true), ("server", false), ("worker", false), ("plugin", true), ("load-dynlib", true), ("setup", true),
+  ("error", true), ("json", false), ("print-prefix", false), ("print-libdir", false), ("incr-save", true),
+  ("incr-load", true), ("incr-header-save", true), ("debug", true)]
+
+/--
+The short options grouped in one argument of `lean` (`-` and then the characters given), with `next?` the argument
+after it: the argument of the `-D` among them, if any; whether an option among them takes `next?` as its argument;
+and whether one is `-r` (`--run`), after which `lean` reads no more options.
+-/
+public def leanShortGroup (next? : Option String) : List Char → Option String × Bool × Bool
+  | [] => (none, false, false)
+  | 'r' :: _ => (none, false, true)
+  | c :: rest =>
+    if leanShortOptsWithArg.contains c then
+      let arg? := if rest.isEmpty then next? else some (String.ofList rest)
+      (if c == 'D' then arg? else none, rest.isEmpty, false)
+    else
+      leanShortGroup next? rest
+
+/--
+The arguments of the `-D` options in `args`, in order, as `lean` reads them with `getopt_long` (`lean_main` in
+`src/util/shell.cpp`): short options grouped in one argument (`-qDname=value`), an option's argument attached or the
+next argument, long options (`--name`, `--name=value`) and their unambiguous prefixes, the arguments that are not
+options skipped, and no options after `--` or `--run`.
+-/
+public def leanDefines (args : Array String) : Array String := Id.run do
+  let mut defines := #[]
+  let mut i := 0
+  while i < args.size do
+    let arg := args[i]!
+    i := i + 1
+    match arg.foldr (· :: ·) [] with
+    | ['-', '-'] => break
+    | '-' :: '-' :: body =>
+      let name := String.ofList (body.takeWhile (· != '='))
+      let prefixed := leanLongOpts.filter (·.1.startsWith name)
+      let opt? := leanLongOpts.find? (·.1 == name) <|> if prefixed.size == 1 then prefixed[0]? else none
+      if let some (long, required) := opt? then
+        if long == "run" then break
+        if required && !body.contains '=' then i := i + 1
+    | '-' :: c :: cs =>
+      let (define?, takesNext, run) := leanShortGroup args[i]? (c :: cs)
+      if let some d := define? then defines := defines.push d
+      if run then break
+      if takesNext then i := i + 1
+    | _ => pure ()
+  return defines
+
+/--
+Whether `lean` imports at the `.server` level (`Lean.Elab.processHeaderCore`), as the language server does, for a
+module whose header `isModule` says, compiled with its setup's options `opts` (`ModulePreSetup.leanOptions`) and the
+arguments `args` (`Module.weakLeanArgs`, then `Module.leanArgs`): a `module` file with `Elab.inServer` set. The setup's
+options override the arguments' `-D` (`Lean.Elab.runFrontend`), which `lean` reads in order (`leanDefines`).
+-/
+public def importsAtServerLevel (isModule : Bool) (opts : LeanOptions) (args : Array String) : Bool := Id.run do
+  unless isModule do return false
+  if let some v := opts.values.find? `Elab.inServer then
+    return v matches .ofBool true
+  let mut inServer := false
+  for d in leanDefines args do
+    if d == "Elab.inServer=true" then
+      inServer := true
+    else if d == "Elab.inServer=false" then
+      inServer := false
+  return inServer
+
+/--
+The level of an importer whose header makes it a module-system file (`isModule`) or not, and that `lean` runs at the
+`.server` level (`atServer`, `importsAtServerLevel`) or not. Only a module-system file imports at the `.server` level.
+-/
+@[inline] public def importerLevel (isModule : Bool) (atServer := false) : ImporterLevel :=
+  if !isModule then .legacy else if atServer then .moduleAtServer else .module
 
 /-! ## The slot of each import, and the artifacts it names
 

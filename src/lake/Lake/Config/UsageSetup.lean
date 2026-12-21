@@ -679,7 +679,8 @@ public def planModule (st : PlanState) (m : Name) : Except Refusal ModulePlan :=
   let some (pkg, lib) := st.libConfig libId
     | throw <| planRefusal "source-ownership" s!"the library of {m} is not in the config record" m
   let s ← st.summaryOf m
-  let level := importerLevel s.isModule
+  let options := setupOptions {module := lib.leanOptions, overrides := {}}
+  let level := importerLevel s.isModule (importsAtServerLevel s.isModule options (lib.weakLeanArgs ++ lib.leanArgs))
   -- the slots: the build's walk (`walkSlots`) over the summaries, from the mentions that a workspace module provides
   let target (e : SummaryEdge) : Option Name := if e.workspace then some e.module else none
   let mention (e : SummaryEdge) : Import := {module := e.module, importAll := e.importAll, isExported := e.isExported}
@@ -749,7 +750,7 @@ public def planModule (st : PlanState) (m : Name) : Except Refusal ModulePlan :=
     toolchain := st.config.toolchain, platform := st.config.platform
     module := m, source := src.path, library := libId, isModule := s.isModule
     mentions := (st.mentions[m]?).getD #[], slots, packageId? := pkg.id?
-    options := setupOptions {module := lib.leanOptions, overrides := {}}, args := lib.weakLeanArgs ++ lib.leanArgs, loads
+    options, args := lib.weakLeanArgs ++ lib.leanArgs, loads
     ineligible?
   }
 
