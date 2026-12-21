@@ -18,6 +18,7 @@ Controls, which must fail the comparison they belong to: one changed byte in the
 one in a compact segment, and the name of a join with one changed byte. The result is FAIL when a comparison fails, a
 control passes, or a check compared nothing (UNKNOWN is printed for what could not be enumerated).
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -103,7 +104,8 @@ def elements(b):
 
 
 def read_pack_key(path):
-    """The `.usekey` bytes of the pack at path, or None."""
+    """The `.usekey` bytes of the pack at path, or None: also when the pack's header does not give the bytes' digest
+    (Lake reads such a pack as no records; some tests write one on purpose)."""
     with open(path, 'rb') as f:
         head = f.read(256)
         nl = head.find(b'\n')
@@ -113,9 +115,12 @@ def read_pack_key(path):
         k = fields[0]
         if not k.startswith(b'k=') or k == b'k=-':
             return None
-        size = int(k[2:].split(b':')[0])
+        size, digest = k[2:].split(b':')
         f.seek(nl + 1)
-        return f.read(size)
+        key = f.read(int(size))
+        if hashlib.sha256(key).hexdigest()[:32].encode() != digest:
+            return None
+        return key
 
 
 def parse_part(path):
@@ -207,10 +212,18 @@ def main():
         print('UNKNOWN: no usage key found under ' + ' '.join(roots))
         fails.append('no keys')
     matched, equal, no_part = [], 0, 0
+    other = 0
     for key, where in keys.items():
-        km = members(key)
-        kd = dict(km)
-        cand = by_digests.get((json.loads(kd['usage']), json.loads(kd['olean'])), [])
+        try:
+            km = members(key)
+            kd = dict(km)
+            assert json.loads(kd['version']) == 24 and all(f in kd for f in ('closure', 'extra', 'local', 'importer'))
+            digests = (json.loads(kd['usage']), json.loads(kd['olean']))
+        except (AssertionError, ValueError, KeyError, IndexError):
+            # not a key of this format (a test's fixture of another version, or one it wrote by hand)
+            other += 1
+            continue
+        cand = by_digests.get(digests, [])
         if not cand:
             no_part += 1
             continue
@@ -223,8 +236,9 @@ def main():
         else:
             fails.append(f'{where}: no part joins to its key ({len(cand)} with its digests; {cand[0]["path"]}): '
                          + first_diff(key, join(km, cand[0])))
-    print(f'keys equal to a join {equal} of {len(keys) - no_part} with a part; {no_part} keys have no part')
-    if len(keys) - no_part == 0:
+    print(f'keys equal to a join {equal} of {len(keys) - no_part - other} with a part; {no_part} keys have no part; '
+          f'{other} are not keys of version 24')
+    if len(keys) - no_part - other == 0:
         fails.append('no key has a part: nothing compared')
     # index names: Lake.Hash.ofString of each join without input, by the toolchain's own Lake
     named = 0
