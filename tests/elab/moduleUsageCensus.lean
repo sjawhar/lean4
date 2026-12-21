@@ -583,6 +583,7 @@ def globals : List (Name × GlobalClass × String) := [
   (`Lean.compilerCodeRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever set to `true`."),
   (`Lean.compileHintsRef, .recording, "Private (src/Lean/Util/UsedByChecks.lean); only ever added to."),
   (`Lean.extraModUsesByChecksRef, .recording, "Private (src/Lean/ExtraModUses.lean)."),
+  (`Lean.extraModUseKindsRef, .recording, "Private (src/Lean/ExtraModUses.lean); only ever added to (LINUX-4034)."),
   (`Lean.Compiler.LCNF.baseTransparentDeclsExt, .moduleLocal,
     "`mkOrderedDeclSetExt` (src/Lean/Compiler/LCNF/PhaseExt.lean:26): non-persistent, initially empty."),
   (`Lean.Compiler.LCNF.monoTransparentDeclsExt, .moduleLocal,

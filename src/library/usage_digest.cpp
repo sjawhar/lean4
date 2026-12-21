@@ -1477,13 +1477,113 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_resolved(b_obj_arg n, obj_arg x) 
     return note_resolved_as(read_resolved, get_seen_resolved_cmd().get(), n, x);
 }
 
+/* The constructs whose elaboration is under way on this thread (LINUX-4034): the syntax kind of each running command
+and term elaborator, innermost last (`Lean.noteConstructEnter`, `Lean.noteConstructLeave`), so that a whole read names
+the construct that made it (`Batteries`' `open private ... from M`, machcsl's `path_inventory%`). A frame is known by
+its syntax object's address, compared and never read; a leave pops down to its own frame, so the frames an exception
+left are dropped by the next leave below them, or by `lean_usage_construct_to` in a handler, and by the next command
+(`lean_usage_construct_reset`). Each frame holds a reference to its kind, which a thread's exit leaks: no destructor
+runs on Lean objects at exit. Gated as the resolved names are, with no Lean allocation. */
+namespace {
+struct construct_frame { object * kind; object * key; };
+struct construct_stack { std::vector<construct_frame> frames; };
+MK_THREAD_LOCAL_GET_DEF(construct_stack, get_construct_stack);
+// The innermost construct of this thread, or null.
+object * current_construct() {
+    auto & fs = get_construct_stack().frames;
+    return fs.empty() ? nullptr : fs.back().kind;
+}
+void construct_pop_to(std::vector<construct_frame> & fs, b_obj_arg key, bool keep) {
+    for (size_t i = fs.size(); i-- > 0;) {
+        if (fs[i].key != key) continue;
+        size_t to = keep ? i + 1 : i;
+        while (fs.size() > to) { lean_dec(fs.back().kind); fs.pop_back(); }
+        return;
+    }
+}
+/* Pairs of names, each kept as a recorder keeps an object (`usage_keep`): the (module, construct) pairs of a compile's
+header reads, found by the pair's hash. */
+struct name_pairs {
+    std::vector<std::pair<object *, object *>> v;
+    std::unordered_multimap<uint64_t, size_t> index;
+    bool insert(b_obj_arg a, b_obj_arg b) {
+        uint64_t h = lean_name_hash(a) * 1099511628211ull ^ lean_name_hash(b);
+        auto range = index.equal_range(h);
+        for (auto it = range.first; it != range.second; ++it) {
+            auto const & p = v[it->second];
+            if (lean_name_eq(p.first, a) && lean_name_eq(p.second, b)) return false;
+        }
+        object * ka = usage_keep(a);
+        object * kb = usage_keep(b);
+        lean_mark_mt(ka);
+        lean_mark_mt(kb);
+        index.emplace(h, v.size());
+        v.push_back({ka, kb});
+        return true;
+    }
+};
+static mutex g_construct_mutex;
+static resolved_set * g_resolved_all_constructs = new resolved_set();
+static name_pairs * g_header_constructs = new name_pairs();
+}
+
+extern "C" LEAN_EXPORT obj_res lean_usage_construct_enter(b_obj_arg kind, b_obj_arg key, obj_arg x) {
+    if (!atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) return x;
+    compile_heap_keep(x);
+    // the frame's kind as a recorder keeps it: a reference to one of the compile's own names would keep it alive
+    get_construct_stack().frames.push_back({usage_keep(kind), key});
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_construct_leave(b_obj_arg key, obj_arg x) {
+    if (!atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) return x;
+    compile_heap_keep(x);
+    construct_pop_to(get_construct_stack().frames, key, false);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_construct_to(b_obj_arg key, obj_arg x) {
+    if (!atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) return x;
+    compile_heap_keep(x);
+    construct_pop_to(get_construct_stack().frames, key, true);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_construct_reset(obj_arg x) {
+    auto & fs = get_construct_stack().frames;
+    while (!fs.empty()) { lean_dec(fs.back().kind); fs.pop_back(); }
+    return x;
+}
+
 extern "C" LEAN_EXPORT obj_res lean_usage_note_all_resolved(obj_arg x) {
     if (atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) {
         g_all_resolved.store(true);
         note_flag(read_all_resolved);
         compile_heap_keep(x);
+        if (object * c = current_construct()) {
+            lock_guard<mutex> lock(g_construct_mutex);
+            if (object * k = g_resolved_all_constructs->insert_kept(c)) lean_mark_mt(k);
+        }
     }
     return x;
+}
+
+// The constructs that read the whole name map (`lean_usage_note_all_resolved`), as an array of names.
+extern "C" LEAN_EXPORT obj_res lean_usage_resolved_all_constructs() {
+    lock_guard<mutex> lock(g_construct_mutex);
+    return g_resolved_all_constructs->to_array();
+}
+
+// The (module, construct) pairs of the header reads (`lean_usage_note_headers`), as an array of pairs.
+extern "C" LEAN_EXPORT obj_res lean_usage_header_constructs() {
+    lock_guard<mutex> lock(g_construct_mutex);
+    auto const & v = g_header_constructs->v;
+    object * r = lean_alloc_array(v.size(), v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        object * p = lean_alloc_ctor(0, 2, 0);
+        lean_inc(v[i].first); lean_inc(v[i].second);
+        lean_ctor_set(p, 0, v[i].first);
+        lean_ctor_set(p, 1, v[i].second);
+        lean_array_set_core(r, i, p);
+    }
+    return r;
 }
 
 extern "C" LEAN_EXPORT obj_res lean_usage_resolved_names() {
@@ -1569,7 +1669,14 @@ struct header_reads {
     same names; empty when that array held any other. The array itself is not kept: a reference would keep one of the
     compile's own objects alive (`usage_keep`). */
     std::vector<object *> modules;
-    void clear() { names.clear(); modules.clear(); }
+    /* The construct the cached traversal was recorded under (`current_construct`): a frame's kind as the recorder keeps
+    it (`usage_keep`), held by a reference so that no other kind takes its address while it is cached. */
+    object * construct = nullptr;
+    void clear() {
+        names.clear();
+        modules.clear();
+        if (construct) { lean_dec(construct); construct = nullptr; }
+    }
 };
 MK_THREAD_LOCAL_GET_DEF(per_command<header_reads>, get_seen_headers_cmd);
 header_reads & get_seen_headers() { return get_seen_headers_cmd().get(); }
@@ -1830,7 +1937,17 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_ar
     auto & seen = get_seen_headers();
     size_t n = lean_array_size(modules);
     object ** ms = lean_array_cptr(modules);
-    if (n > 0 && seen.modules.size() == n && std::equal(ms, ms + n, seen.modules.begin())) return x;
+    object * c = current_construct();
+    if (n > 0 && seen.modules.size() == n && std::equal(ms, ms + n, seen.modules.begin()) && seen.construct == c)
+        return x;
+    if (c) {
+        lock_guard<mutex> lock(g_construct_mutex);
+        for (size_t i = 0; i < n; ++i)
+            g_header_constructs->insert(ms[i], c);
+    }
+    if (c) lean_inc(c);
+    if (seen.construct) lean_dec(seen.construct);
+    seen.construct = c;
     for (size_t i = 0; i < n; ++i)
         note_single(read_header, seen.names, *g_headers, ms[i]);
     // Cache only a traversal whose names have all reached the process-wide recorder.
