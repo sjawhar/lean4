@@ -937,6 +937,28 @@ def Module.fetchLibJobs (mod : Module) (imps : Array Module) : FetchM ModuleLibJ
     plugins := ("module plugins", ← mod.plugins.mapM (·.fetchIn mod.pkg))
   }
 
+/-- The `input_dir`s among the library's `needs`, by their declarations: a compile's listing of one is keyed by the
+names it held (`ModulePreSetup.neededListings`). -/
+def LeanLib.neededInputDirs (self : LeanLib) : FetchM (Array FilePath) := do
+  let ws ← getWorkspace
+  let mut out := #[]
+  for key in self.config.needs do
+    let target? := match key with
+      | .packageTarget p t | .facet (.packageTarget p t) _ => some (p, t)
+      | _ => none
+    let some (p, t) := target? | continue
+    let pkg := if p.isAnonymous then some self.pkg else ws.findPackageByName? p
+    let some pkg := pkg | continue
+    let some decl := pkg.findTargetDecl? t | continue
+    if let some cfg := decl.config? InputDir.configKind then out := out.push (pkg.dir / cfg.path)
+  return out
+
+/-- The sorted names of every entry of `dir`, or `none` if it does not exist, as a compile's read record lists them. -/
+def listingNames (dir : FilePath) : IO (Option (Array String)) := do
+  match ← dir.readDir.toBaseIO with
+  | .ok entries => return some ((entries.map (·.fileName)).qsort (· < ·))
+  | .error _ => return none
+
 /--
 The files among the library's `needs` that compile-time code may read, each as its path and whether Lake hashes it as
 text: each `input_file`, and each file of each `input_dir` that its filter takes (listed as the target lists them), by
@@ -1045,13 +1067,22 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
         let t : BuildTrace ← computeTrace p
         return some (t.withCaption s!"raw: {p}")
       else return none
+    -- The names of every entry of each `input_dir` the library needs, as of now, relative to the package's directory
+    let neededListings ← (← mod.lib.neededInputDirs).mapM fun d => return (d, ← listingNames d)
+    let listingTraces := neededListings.map fun (d, names?) =>
+      let rel := mkRelPathString (relPathFrom mod.pkg.dir d)
+      let names := match names? with
+        | some ns => "\n".intercalate ns.toList
+        | none => "<absent>"
+      pureTrace s!"{rel}\n{names}" s!"listing: {rel}"
     let baseInputs := libTraces ++ #[
       ← getLeanTrace, input.trace, traceOptions leanOptions "options",
       pureTrace input.header.isModule "isModule", pureTrace mod.name "Module.name",
       pureTrace mod.pkg.id? "Package.id?", pureTrace mod.leanArgs "Module.leanArgs",
       pureTrace mod.weakLeanArgs "Module.weakLeanArgs",
       pureTrace (mkRelPathString (relPathFrom mod.pkg.dir input.path)) "Module.srcPath",
-      pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv"] ++ neededRaw
+      pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv"] ++ neededRaw ++
+      listingTraces
     let cutoffTrace := usageCutoffTrace (← usageCutoffEnabled)
     addTrace depTrace
     baseInputs.forM addTrace
@@ -1067,7 +1098,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       isModule := input.header.isModule
       directImports := input.imports
       irSigTrace := info.irSigTrace
-      dynlibs, plugins, leanOptions, reads, traceNoReads, localNoReads, cutoffTrace
+      dynlibs, plugins, leanOptions, reads, traceNoReads, localNoReads, cutoffTrace, neededListings
     }
     let (trace, localTrace) := presetup.tracesWith readsTrace?
     setTrace trace
@@ -2686,9 +2717,10 @@ def Module.buildLean
       let leanSysroot? := (← real (← getLean)).bind fun l =>
         (FilePath.mk l).parent.bind (·.parent) |>.map (·.toString)
       let ranFrom := #[leanSysroot?, ← real (FilePath.mk sysroot / "lib" / "lean")].filterMap id
+      let listings := presetup.neededListings.foldl (init := {}) fun m (d, names?) => m.insert (abs d) names?
       let inputs : ReadInputs := {
         raw := rawFiles.foldl (·.insert ·) {}, imports, roots, stage := some (abs stage), stageId := some stageId,
-        cutoff := usage, ranFrom}
+        cutoff := usage, ranFrom, listings}
       -- Test hooks, which only wait, so neither hides an observation nor enters the key: with `LAKE_TEST_HOLD_DIR`, a
       -- module whose `<dir>/<module>.hold` exists has its compile held in its build slot before `lean` starts (Lake
       -- writes `<dir>/<module>.started` and waits for `<dir>/<module>.go`); `LAKE_TEST_HOLD_AFTER` goes to `lean` as

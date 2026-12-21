@@ -130,6 +130,12 @@ public structure ModulePreSetup where
   traceNoReads : BuildTrace := .nil
   localNoReads : BuildTrace := .nil
   cutoffTrace : BuildTrace := .nil
+  /--
+  Each `input_dir` that the module's library `needs`, with the sorted names of every entry it held (not only the files
+  its filter takes) when Lake took the module's trace, or `none` if it did not exist: the key holds them, so that a
+  compile's listing of exactly that directory is keyed (`Lake.ModuleReads.classify`).
+  -/
+  neededListings : Array (FilePath × Option (Array String)) := #[]
 
 /--
 The module's trace and local trace with the read-record trace `readsTrace?` (`ModuleReads.trace?`) in place of its own:

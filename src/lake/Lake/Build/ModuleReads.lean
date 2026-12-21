@@ -216,6 +216,11 @@ public structure ReadInputs where
   output's name (the input root holds other files there too, which a lookup must not observe unkeyed).
   -/
   outputDirs : Std.HashSet String := {}
+  /--
+  The `input_dir`s the library needs, each with the sorted names of every entry the key holds (`none` if it did not
+  exist): a listing of exactly that directory is keyed if its recorded names are those (a failed one if `none`).
+  -/
+  listings : Std.HashMap String (Option (Array String)) := {}
 
 /--
 The verdict on a compile's record: its record (`ModuleReads`); the first keyed file it reached as another object than
@@ -265,7 +270,9 @@ The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, version 5)
   file's, only if it reached the object at that name after the compile, whose bytes the caller compares
   (`ReadVerdict.check`). On the build service (no `identity`), a handed name is keyed as it is: the input root holds the
   bytes of the action's input digests. A spelling is compared lexically (`normalizePath`): a handed file is keyed only
-  by its own name.
+  by its own name. A `readdir` of exactly an `input_dir` the library needs is keyed if it returned the names of every
+  entry that the key holds (`ReadInputs.listings`), and a failed one if the key holds that the directory did not
+  exist; any other listing is not keyed.
   The source is never keyed here: a compile-time read of it as bytes sees line endings, which Lake's source hash leaves
   out.
 * else, it leaves the compile with no key; `first?` names the first such observation.
@@ -349,6 +356,11 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
               unless hashed == some id do changed? := changed? <|> some p
             pure true
         else pure false
+      | some p, "readdir" => pure <| match inp.listings.get? p with
+        | some (some names) => dev != "" && state.startsWith "list:" &&
+            (((state.drop 5).toString.splitOn "/").filter (!·.isEmpty) |>.toArray) == names
+        | some none => dev == ""
+        | none => false
       | _, _ => pure false
     if keyed then continue
     if first?.isNone then first? := some (spelling, op)
