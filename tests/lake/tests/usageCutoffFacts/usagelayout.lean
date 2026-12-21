@@ -219,13 +219,19 @@ def findBytes? (b : ByteArray) (pat : ByteArray) (from_ : Nat := 0) : Option Nat
     if (List.range pat.size).all fun k => b[i + k]! == pat[k]! then return some i
   return none
 
-/-- `b` changed as the module docstring lists. -/
+/-- `b` changed as the module docstring lists. A byte is cut short after or doubled with a space at every 29th position,
+and altered at every 13th, from an offset that `seed` picks; past 1,160 and 780 bytes the strides grow with the text,
+so that a text has at most about 40 and 60 such positions, spread over all of it. Each change is read by both readers,
+in time linear in the text, so changes at every 29th byte of a record cost time quadratic in its size: a `.usage` of
+this test's builds holds tens of thousands of bytes. -/
 def variants (b : ByteArray) (seed : Nat) : Array ByteArray := Id.run do
   let mut vs := #[b.push 32, b.extract 0 (b.size - 1), ByteArray.mk #[32] ++ b]
+  let cut := max 29 (b.size / 40)
+  let alter := max 13 (b.size / 60)
   for i in [0:b.size] do
-    if i % 29 == seed % 29 then
+    if i % cut == seed % cut then
       vs := vs.push (b.extract 0 i) |>.push (splice b i (ByteArray.mk #[b[i]!, 32]))
-    if i % 13 == seed % 13 then
+    if i % alter == seed % alter then
       vs := vs.push (b.set! i (b[i]! + 1)) |>.push (b.set! i (b[i]! - 1)) |>.push (b.set! i 9)
   -- an escape in the first string of a name, and another format version
   if let some i := findBytes? b "[\"".toUTF8 then
