@@ -169,6 +169,28 @@ def twoNameDigestJson (rows : Array (Name × Name × ModuleUsage.Digest)) : Json
 def nameDigestJson (rows : Array (Name × ModuleUsage.Digest)) : Json :=
   .arr <| rows.map fun (n, d) => .arr #[ModuleUsage.nameToJson n, toJson d]
 
+/--
+A kind of usage-cutoff record that `parseUsageSidecar` reads: whether a record of it holds no key but those this Lake
+reads, in its nested objects too. A record with another key is unknown, as one of another format version is, so that
+a record of a writer that added a kind of read without a new version is never read without that read.
+-/
+class UsageRecordKeys (α : Type) where
+  known : Json → Bool
+
+/-- Whether a JSON value, if it is an object, holds no key but `keys`; a record that is not one fails its parse
+instead. -/
+def onlyKeys (keys : Array String) : Json → Bool
+  | .obj kvs => kvs.all fun k _ => keys.contains k
+  | _ => true
+
+/-- The keys of a `.usage` (`Lean.ModuleUsage.writeUsage`, `UsageLayout.decode?`), each of which `FromJson UsageSidecar`
+reads, or `parseUsageSidecar` (`version`). -/
+def usageKeys : Array String := #["closure", "digested", "extDecls", "extInsts", "extMods", "extScopes", "extra",
+  "found", "foundAll", "headerDigest", "importedClosures", "importedDigests", "indirect", "moduleDigest", "noskip",
+  "own", "ownTheorems", "provides", "providesDigest", "readDecls", "readHeaders", "readInstances", "readModules",
+  "readScopes", "readStates", "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys",
+  "specLookups", "used", "version"]
+
 instance : FromJson UsageSidecar where
   fromJson? j := do
     let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
@@ -206,6 +228,8 @@ instance : FromJson UsageSidecar where
       specKeys := specKeys.map fun (d, n) => (d, n.name)
       specLookups := ← j.getObjValAs? (Array (ModuleUsage.Digest × ModuleUsage.Digest)) "specLookups"
     }
+
+instance : UsageRecordKeys UsageSidecar := ⟨onlyKeys usageKeys⟩
 
 /-!
 A reader of the bytes `Lean.ModuleUsage.writeUsage` writes: the JSON text of the fields in its order (keys sorted), with
@@ -510,6 +534,10 @@ instance : FromJson UsageImport where
       kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
     }
 
+/-- A module-system file's `.usage`, which its importers read as `UsageImport` (`readImportSidecarsStamped?`): it holds
+the keys of a `.usage`, those that `UsageImport` does not read too. -/
+instance : UsageRecordKeys UsageImport := ⟨onlyKeys usageKeys⟩
+
 /-- The `importer` object of the module's `.usekey` (`UsekeySidecar.importer`): `u`'s fields that `UsageImport`
 reads, in the form the `.usage` holds them. -/
 def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
@@ -533,6 +561,12 @@ def UsageSidecar.importerJson (u : UsageSidecar) : Json :=
     ("sealedReads", names u.sealedReads),
     ("sealedReadsComplete", toJson u.sealedReadsComplete),
     ("specKeys", Json.arr (u.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n]))]
+
+/-- The keys of the `importer` object of a `.usekey` (`UsageSidecar.importerJson`), each of which `FromJson UsageImport`
+reads. -/
+def importerKeys : Array String := #["closure", "extDecls", "extInsts", "extMods", "extScopes", "headerDigest",
+  "importedClosures", "indirect", "moduleDigest", "own", "ownTheorems", "provides", "providesDigest", "sealedReads",
+  "sealedReadsComplete", "specKeys"]
 
 /-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 25 has the fields
 of 24 (over `.usage` version 21, with `sealedReads` and `sealedReadsComplete` in the importer view,
@@ -587,6 +621,14 @@ instance : FromJson UsekeySidecar where
       log := ← j.getObjValAs? ModuleUsage.Digest "log"
     }
 
+/-- The keys of a `.usekey` (`Module.writeUsekey`), each of which `FromJson UsekeySidecar` reads, or
+`parseUsageSidecar` (`version`). -/
+def usekeyKeys : Array String :=
+  #["closure", "extra", "importer", "input", "local", "log", "modsys", "olean", "usage", "version"]
+
+instance : UsageRecordKeys UsekeySidecar where
+  known j := onlyKeys usekeyKeys j && (j.getObjVal? "importer").toOption.all (onlyKeys importerKeys)
+
 /-- The closure of direct import `m` that the key's compile imported (`UsageImport.importedClosures`, sorted by
 `Name.quickLt` as Lean writes it). -/
 def UsekeySidecar.importedClosure? (key : UsekeySidecar) (m : Name) : Option ModuleUsage.Digest :=
@@ -628,10 +670,11 @@ def stampedSidecar? (path : FilePath) :
   return if recorded == stamp then some (digest, value, stamp) else none
 
 /-- Parses the bytes of the usage-cutoff sidecar at `path`: `none` if it has another format version than `version`
-(`Lean.ModuleUsage.usageVersion` for a `.usage`, `usekeyVersion` for a `.usekey`; another toolchain wrote it), or,
-with a warning, if it is not valid, so that the module builds normally. -/
-def parseUsageSidecar (α : Type) [FromJson α] (version : Nat) (path : FilePath) (bytes : ByteArray) :
-    JobM (Option α) := do
+(`Lean.ModuleUsage.usageVersion` for a `.usage`, `usekeyVersion` for a `.usekey`; another toolchain wrote it) or a key
+this Lake does not read (`UsageRecordKeys`), or, with a warning, if it is not valid, so that the module builds
+normally. -/
+def parseUsageSidecar (α : Type) [FromJson α] [UsageRecordKeys α] (version : Nat) (path : FilePath)
+    (bytes : ByteArray) : JobM (Option α) := do
   match parse with
   | .ok value => return value
   | .error e =>
@@ -643,6 +686,7 @@ where
     let j ← Json.parse contents
     let v ← j.getObjValAs? Nat "version"
     if v != version then return none
+    unless UsageRecordKeys.known (α := α) j do return none
     some <$> fromJson? (α := α) j
 
 /-- What `parseUsageSidecar.parse` reads from the bytes of a `.usage`, read without the JSON tree where the bytes are
@@ -657,7 +701,7 @@ Reads a usage-cutoff sidecar, as `readUsageSidecar` does, with the stamp of the 
 current stamp when the build's parse is reused, else the stamp of the read if it stands for the bytes
 (`Lean.ModuleUsage.readFileStamped`). No stamp if the file does not exist or the read's stamp does not stand.
 -/
-def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
+def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] [UsageRecordKeys α] (version : Nat) (path : FilePath)
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α × Option ModuleUsage.FileStamp) := do
   if let some (digest, cached, stamp) ← stampedSidecar? path then
     if expected?.any (· != digest) then return (none, none)
@@ -676,13 +720,13 @@ def readUsageSidecarStamped (α : Type) [FromJson α] [TypeName α] (version : N
     return (some value, stamp?)
 
 /--
-Reads a usage-cutoff sidecar. Returns `none` if it does not exist, has another format version
-(`parseUsageSidecar`), or its bytes do not have the digest `expected?` (the `.usage` a `.usekey` was written
+Reads a usage-cutoff sidecar. Returns `none` if it does not exist, has another format version or a key this Lake does
+not read (`parseUsageSidecar`), or its bytes do not have the digest `expected?` (the `.usage` a `.usekey` was written
 from). If it exists but is not valid, logs a warning and returns `none`, so the module builds normally. Reuses
 the build's parse of the same contents (`BuildContext.sidecarCache`), without reading the file while its stamp is the
 one recorded with that parse.
 -/
-def readUsageSidecar (α : Type) [FromJson α] [TypeName α] (version : Nat) (path : FilePath)
+def readUsageSidecar (α : Type) [FromJson α] [TypeName α] [UsageRecordKeys α] (version : Nat) (path : FilePath)
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) :=
   return (← readUsageSidecarStamped α version path expected?).1
 
