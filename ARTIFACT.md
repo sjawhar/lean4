@@ -48,6 +48,9 @@ on), this toolchain and Revision 10's, whose Lean core is the base's, compile al
 toolchain's githash masked): Job `usage-imports-f0outputs-plh6r`, result archive
 `gs://theorem-build-io/out/linux/release-integration/f0probe/6c26b168cc93942be99eb889e05e8cd3df86446a/build/usage-imports-f0outputs-plh6r-65g2x.tar.zst`.
 Its control, Revision 10's toolchain against itself, is identical too (Job `usage-imports-f0outputs-bh48z`).
+On the same tree, each of the seven builds of F0's edit sequence rebuilds the same set of modules on this toolchain as on
+Revision 10's (cold 9313; warm after 07 2220; h07 and f07 2 each; warm after 12 405; h12 and f12 25 each): Job
+`usage-imports-regress-slice-fwsc4`, run directory `regress/runs/slice-6c26b168cc93.uVY40a`.
 
 Replaces the toolchain of `4664b001e017` (Revision 13; Job `usage-imports-main-l7bc8`, SHA-256
 `8c905ffcc4f2185d26b9b6914f196d9404862c5be2f0cb90b40ca0eedb574011`).
