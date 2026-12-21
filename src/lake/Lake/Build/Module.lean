@@ -2940,6 +2940,14 @@ def Module.buildLean
       unless keyed do
         if let some nonce ← ModuleReads.unknown.trace? then
           final.set (depTrace.mix nonce, some (presetup.localTrace.mix nonce).hash)
+      -- A keyed compile is saved, trace and usage key, as the next build computes it from the record this compile
+      -- writes (a module whose last compile observed only what its key determines), whatever the record before it said
+      -- (e.g., none, lost with the outputs of a compile that failed): else the next build compiles the module once more
+      let presetup ← if keyed && !presetup.reads.known && depTrace.hash == presetup.trace.hash then do
+          let known := presetup.withReads {} none
+          final.set (known.trace, some known.localTrace.hash)
+          pure known
+        else pure presetup
       if let some (p, op) := reads.first? then
         logWarning s!"{mod.name}: its compile observed '{p}' ({op}), which its key does not determine, so it gets \
           no key and compiles on every build; to key a file it reads, declare it in the library's `needs`"
