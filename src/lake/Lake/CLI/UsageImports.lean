@@ -451,16 +451,21 @@ structure ReadSet where
 def ReadSet.ofJson (names : Array Name) (j : Json) : Except String (Name × ReadSet) := do
   let name ← nameOfJson (← field j "name")
   let provides ← field j "provides"
-  let nm (i : Json) : Except String Name := do
+  -- `[]` is the root namespace, a name only in the namespace position of a scope (`INTERFACE.md`, Revision 9)
+  let nm (rootOk : Bool) (i : Json) : Except String Name := do
     let k ← i.getNat?
     match names[k]? with
-    | some m => pure m
-    | none => throw s!"{name}: index {k} is not in the file's names"
-  let ids (o : Json) (k : String) : Except String (Array Name) := do (← (← field o k).getArr?).mapM nm
+    | some m =>
+      if m.isAnonymous && !rootOk then
+        throw s!"its read set names the root namespace [] where it takes a module, an extension or a class"
+      pure m
+    | none => throw s!"its read set holds the index {k}, which is not in the file's names"
+  let ids (o : Json) (k : String) : Except String (Array Name) := do
+    (← (← field o k).getArr?).mapM (nm false)
   let pairs (o : Json) (k : String) : Except String (Array (Name × Name)) := do
     (← (← field o k).getArr?).mapM fun p => do
-      let #[a, b] ← p.getArr? | throw s!"{name}: expected a pair of indices, got {p.compress}"
-      return (← nm a, ← nm b)
+      let #[a, b] ← p.getArr? | throw s!"its read set holds {p.compress} where it takes a pair of indices"
+      return (← nm false a, ← nm true b)
   return (name, {
     complete := ← (← field j "complete").getBool?
     incomplete := (j.getObjValD "incomplete").getStr?.toOption.getD ""
@@ -648,7 +653,12 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       problems := problems.push ⟨(e.getObjValD "module" |> nameOfJson).toOption,
         s!"{path}: {(e.getObjValD "reason").getStr?.toOption.getD e.compress}"⟩
     for r in rows do
-      let (name, rs) ← IO.ofExcept <| ReadSet.ofJson names r
+      let name ← IO.ofExcept <| nameOfJson (← IO.ofExcept <| field r "name")
+      let decoded := ReadSet.ofJson names r
+      if let .error e := decoded then
+        problems := problems.push (.of name s!"{path}: {e}")
+        continue
+      let .ok (_, rs) := decoded | continue
       let some i := index[name]? | continue
       if nodes[i]!.toolchain then continue
       if readSets[i]!.isSome then
