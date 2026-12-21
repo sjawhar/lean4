@@ -976,6 +976,29 @@ public def saveMaterializedArtifact (cache? : Option Cache) (out : RemoteExec.Re
     else save file
   if matched && writeHash then writeFileHash file descr.hash
   return matched
+/-- Link a service output from Lake's cache only after checking the exact inode being restored. -/
+public def Cache.restoreServiceOutput (cache : Cache) (out : RemoteExec.RecordOutput)
+    (descr : ArtifactDescr) (file : FilePath) : JobM Bool := do
+  let entry := cache.artifactDir / descr.relPath
+  unless ← entry.pathExists do return false
+  createParentDirs file
+  let tmp ← uniqueTmpPath file
+  match ← (IO.FS.hardLink entry tmp).toBaseIO with
+  | .error (.noFileOrDirectory ..) => return false
+  | .error err => error s!"cannot restore shared service output {file} from {entry}: {err}"
+  | .ok _ => pure ()
+  try
+    let some (_, hash) ← serviceOutputBytes? tmp out | return false
+    let some mode ← ModuleUsage.fileMode tmp | return false
+    unless hash == descr.hash && ((mode &&& 0o111 != 0) == out.executable) do return false
+    let r : IO.AccessRight := {read := true, write := false, execution := out.executable}
+    setAccessRightsIfChanged tmp ⟨r, r, r⟩
+    IO.FS.rename tmp file
+    writeFileHash file descr.hash
+    return true
+  finally
+    removeFileIfExists tmp
+
 
 /--
 Copies `file` to the Lake cache with the file extension `ext`, and
@@ -1599,6 +1622,14 @@ If `text := true`, `file` is handled as a text file rather than a binary file.
 
 /-! ## Common Builds -/
 
+private def noteStagedFile (path : FilePath) : JobM Unit := do
+  if (← getLakeEnv).remoteExec?.isSome then
+    let mode := (← Lean.ModuleUsage.fileMode path).getD 0
+    let executable := (mode &&& 0x49) != 0
+    modifyTrace fun t =>
+      let trace := t.mix (BuildTrace.ofHash (Hash.ofHashable executable) "executable")
+      {trace with stagedInput? := some (.file path executable)}
+
 /--
 A build job for a binary file that is expected to already exist (e.g., a data blob).
 
@@ -1606,6 +1637,7 @@ Any byte difference in a binary file will trigger a rebuild of its dependents.
 -/
 public def inputBinFile (path : FilePath) : SpawnM (Job FilePath) := Job.async do
   setTrace (← computeTrace path)
+  noteStagedFile path
   return path
 
 /--
@@ -1615,6 +1647,7 @@ Text file traces have normalized line endings to avoid unnecessary rebuilds acro
 -/
 public def inputTextFile (path : FilePath) : SpawnM (Job FilePath) := Job.async do
   setTrace (← computeTrace (TextFilePath.mk path))
+  noteStagedFile path
   return path
 
 /--
@@ -1647,8 +1680,16 @@ public def inputDir
     -- Makes the order of files consistent across platforms
     let ps := ps.qsort (toString · < toString ·)
     return ps
-  job.bindM fun ps =>
-    Job.collectArray (traceCaption := path.toString) <$> ps.mapM (inputFile · text)
+  job.bindM fun ps => do
+    let filesJob := Job.collectArray (traceCaption := path.toString) (← ps.mapM (inputFile · text))
+    if (← getLakeEnv).remoteExec?.isNone then return filesJob
+    filesJob.mapM (sync := true) fun files => do
+      modifyTrace fun t =>
+        let inputs := t.stagedInputs.filterMap fun
+          | .file path mode => some (path, mode)
+          | .directory .. => none
+        {t with stagedInput? := some (.directory path inputs)}
+      return files
 
 /--
 Build an object file from a source file job using `compiler`. The invocation is:
@@ -1952,11 +1993,13 @@ public def buildLeanSharedLibSync
   (args : Array String := #[]) (plugin := false)
   (linkDeps := Platform.isWindows)
   (macosxDeploymentTarget? : Option String := none)
+  (prepare : JobM Unit := pure ())
 : JobM Dynlib := do
   Internal.addLeanSharedLibTrace
   -- Lean plugins are required to have a specific name
   -- and thus need to restored from the cache with that name
   let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) do
+    prepare
     Internal.linkLeanSharedLib libFile linkObjs linkLibs args linkDeps macosxDeploymentTarget?
   return {name := libName, path := art.path, deps := linkLibs, plugin}
 
@@ -2004,6 +2047,7 @@ public def buildLeanExeSync
   (exeFile : FilePath) (linkObjs : Array FilePath) (linkLibs : Array Dynlib)
   (args : Array String := #[]) (sharedLean : Bool := false)
   (macosxDeploymentTarget? : Option String := none)
+  (prepare : JobM Unit := pure ())
 : JobM FilePath := do
   addLeanTrace
   -- executables are platform-dependent artifacts
@@ -2013,6 +2057,7 @@ public def buildLeanExeSync
   if let some ver := macosxDeploymentTarget? then
     addPureTrace ver "MACOSX_DEPLOYMENT_TARGET"
   let art ← buildArtifactUnlessUpToDate exeFile (ext := FilePath.exeExtension) (exe := true) (restore := true) do
+    prepare
     let args ← mkLeanLinkArgs linkObjs linkLibs args (linkDeps := true) sharedLean
     compileExe exeFile args (← getLeanCc) macosxDeploymentTarget?
   return art.path

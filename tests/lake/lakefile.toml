@@ -40,3 +40,15 @@ root = "ImportRows"
 srcDir = "../../tests/lake/tests/remoteExecImportRows"
 needs = ["Lake"]
 supportInterpreter = true
+
+[[lean_exe]]
+name = "checkReclientFixture"
+root = "CheckFixture"
+srcDir = "../../tests/lake/reclient"
+needs = ["Lake"]
+
+[[lean_exe]]
+name = "checkReclientLog"
+root = "CheckReclientLog"
+srcDir = "../../tests/lake/reclient"
+needs = ["Lake"]

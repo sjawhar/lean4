@@ -599,265 +599,60 @@ Greet the entity with the given name. Otherwise, greet the whole world.
 
 ## Build-Service Mode
 
-With `LAKE_REMOTE_EXEC` set, Lake can compile Lean modules through `lean-remote bridge`. The service also compiles the C code of the modules and links their shared libraries. By default, Lake writes the outputs of each action into the build directory when the action ends. These variables configure service mode:
+Set `LAKE_REMOTE_EXEC` to send Lean module compiles to a Remote Execution API service. Lake starts
+one `reproxy` for the build, sends actions through `rewrapper` with no local fallback, and stops the
+proxy when the command ends. It verifies the worker's Lean revision before accepting its outputs.
 
 | Variable | Value |
 | --- | --- |
-| `LAKE_REMOTE_EXEC` | The service endpoint, `grpc://host:port` or `grpcs://host:port`. It turns service mode on. |
-| `LAKE_REMOTE_EXEC_TOOLCHAIN` | `sha256:<hex>` of the toolchain image. Service mode requires it. |
-| `LAKE_REMOTE_EXEC_SYSROOT` | The Lean sysroot inside the image. The default is the real path of the local Lean's sysroot. |
-| `LAKE_REMOTE_EXEC_CC` | The C compiler and linker of the native actions on the service. The default is `/usr/bin/cc`. |
-| `LAKE_REMOTE_EXEC_PATH` | The `PATH` of the native actions. The default is `/theorem/llvm-bin:/usr/local/bin:/usr/bin:/bin`. |
-| `LAKE_REMOTE_EXEC_TIMEOUT` | The longest time that one action can run on the service, in seconds, from 1 to 21600. The default is 3600. |
-| `LAKE_REMOTE_EXEC_INSTANCE` | The service instance name. The default is `lean`. |
-| `LAKE_REMOTE_EXEC_CLIENT` | The `lean-remote` executable. The default is `lean-remote`. |
-| `LAKE_REMOTE_EXEC_SOCKET` | The daemon socket that Lake passes to the bridge. |
-| `LAKE_REMOTE_EXEC_REPO` | A repository name. Lake sends it to the service as `repo` in its `hello`. Unset or empty, Lake sends none. |
-| `LAKE_REMOTE_EXEC_SKIP_CACHE` | `1`, or unset (the default). With `1`, Lake sends `skipCache` as `true` in its `hello`; with any other value, as `false`. |
-| `LAKE_REMOTE_EXEC_LAZY` | Unset (the default): keep module outputs on the service until a reader needs them, and fetch the outputs of each module that the command names as a target. `1`: fetch only what a reader needs. `0`: write every output of each service action, as Lake did before. Lake reads it only in service mode. |
-| `LAKE_REMOTE_EXEC_FALLBACK` | `local` (the default), `wait` or `fail`: what Lake does when the service does not answer. |
-| `LAKE_REMOTE_EXEC_LOG` | A file. Lake appends one JSON line to it for each module of the build, and for each C object and shared library of a native action (see [Native Code on the Service](#native-code-on-the-service)). A shared library that stays on this machine, and a C object or shared library whose input failed, write no line (see [The Log](#the-log)). |
-| `LEAN_REMOTE_CLIENT_LABEL` | The client label that Lake reports to the service. |
-
-In service mode, Lake queues nothing for `LAKE_REMOTE_CACHE`, and the fallback `local` publishes nothing.
-
-### Outputs the service holds
-
-By default (`LAKE_REMOTE_EXEC_LAZY` unset), Lake records the outputs of a service compile in the module's trace without downloading files that no local build step reads, and then fetches the outputs of each module that the command names as a target, as Bazel's `--remote_download_toplevel` does. With `LAKE_REMOTE_EXEC_LAZY=1`, it fetches only what a reader needs, as Bazel's `--remote_download_minimal` does. A library target fetches no module outputs. The setting does not change trace hashes or action keys. Lake reads it only in service mode. Outside service mode, `lake serve` walks no traces for held `.ilean` files, and each other command below that needs a held file fails naming `LAKE_REMOTE_EXEC`.
-
-When Lake has no saved hashes for a module's outputs, it asks the service to hash them with a `LakeHash` action (`<module>:hashes`). This action can need uploads even when the module's compile is cached. If it answers `UNAVAILABLE` or `TIMEOUT`, Lake fetches that module's outputs and hashes them on this machine, as with eager outputs. If fetching succeeds, the module keeps its cached or executed result without a local compile, whatever `LAKE_REMOTE_EXEC_FALLBACK` says. A failed fetch follows the usual fallback policy. Other hash-action errors still fail the build.
-
-With `LAKE_USAGE_CUTOFF` on, Lake fetches each service result's `.usage` and `.resolved`, which the cutoff reads, and holds its other outputs as well. A usage key binds the file digests of the module's `.olean` and of its closure's module-system files; Lake takes them from the same hash action, and a cutoff decision or a request's usage evidence takes them for a held file instead of fetching it. Lake keeps these digests in memory only: a later command asks the same hash action again, whose answer the service has cached, so traces and Lake cache entries are the same as with `LAKE_REMOTE_EXEC_LAZY=0`.
-
-With `LAKE_USAGE_CUTOFF` on, a result whose source went to the service by path, or whose inputs Lake could not trace again, has no saved trace, so Lake writes all of its outputs, as with `LAKE_REMOTE_EXEC_LAZY=0`.
-
-These commands fetch held files they need:
-
-* `lake build` and `lake query` fetch explicitly named module output files (`:olean`, `:olean.server`, `:olean.private`, `:ilean`, `:ir`, `:ir.sig`, `:c`, `:bc`, and `:ltar`), and, unless `LAKE_REMOTE_EXEC_LAZY=1`, every output of a module named as a target. The archive facet fetches the files it packs. A target that returns only build metadata does not fetch those files.
-* `lake setup-file` and `lake lean` fetch the file's transitive import artifacts. `lake setup-file` uses the editor's header when supplied. With `--no-build --no-cache`, it can still fetch a held file, but it cannot rebuild one the service lost.
-* `lake env` fetches the transitive import artifacts of arguments that name existing `.lean` files. It does not start a local compile if the service cannot supply a held file.
-* `lake serve` fetches held `.ilean` files before starting the language server. `lake shake` and builtin `lake lint` fetch the import artifacts they load.
-* `lake pack` and `lake upload` fetch held outputs of the package before archiving it.
-
-`lake setup-file`, `lake lean`, `lake env`, `lake shake`, builtin `lake lint`, `lake serve`, `lake pack` and `lake upload` collect the missing held files of all the modules they read before fetching them. For workspace imports whose `.olean` files are held, `lake env` and `lake shake` read the source headers to discover the closure without waiting for a fetch at each import level. The files are divided into `min(K, ceil(files / 32))` materialize requests and sent concurrently on one bridge, with further splits and waits to fit the client's `requestMiBInFlight` budget. `K` is a quarter of its `casConcurrency` (at least one); the defaults are 64 requests and 256 MiB of request metadata in flight. Lake reads these limits from `build-remote`'s `config.json` in its usual search order. Each fetched file still gets its digest and Lake hash checked and is saved to a writable artifact cache. A lost blob replays only its producer's action; the other modules' files stay batched. If an edited header left out imports of its existing `.olean`, Lake uses that file to discover and fetch those imports afterward.
-
-The builds that supply `lake check` and `lake comparator` exports use eager outputs. In their usual sandbox, the build service is unavailable and Lake rebuilds missing files locally. With `--inadvisably-no-sandbox`, the build can fetch a file recorded in a current trace instead of compiling again.
-
-Lake cannot detect arbitrary reads of build paths by programs such as scripts and test drivers. If a program reads files by path outside the commands above, set `LAKE_REMOTE_EXEC_LAZY=0` when building the targets it reads. In service mode, an eager build fetches missing outputs from current traces without running the compile action again, including under `--no-build`. Setting `LAKE_REMOTE_EXEC_LAZY=0` does not restore the old refusal for a deleted file when a current service record still holds that output.
-
-### Native Code on the Service
-
-Besides the action of each Lean module, the service runs three native actions:
-
-* `CCompile` compiles the C file of a module to an object (the facets `c.o.export` and `c.o.noexport`).
-* `LinkShared` links the shared library of a module (the facet `dynlib`, which Lean loads as a plugin).
-* `LinkSharedLibrary` links the shared library of a library (the facet `shared`).
-
-These actions run `LAKE_REMOTE_EXEC_CC` with `LAKE_REMOTE_EXEC_PATH` as `PATH`, and with the headers and libraries of `LAKE_REMOTE_EXEC_SYSROOT`: a compile searches its `include`, and a link its `lib/lean` and its `lib`, where a standalone toolchain keeps the static C and C++ libraries that Lean's link flags name (`-lc++`, `-lc++abi`, `-luv`, `-lgmp`, ...). Lake starts no C compiler or linker of this machine for them, except under the fallback `local` (below).
-
-A C object or shared library whose trace is up to date and has the service's record is used as it is. Its line has the result `local-cache`. A C object or shared library that a local build made has no record. While its trace is up to date, Lake uses it as it is under `--no-build` and while the build does not use the service (the service does not answer, is refused, or runs another Lean). Its line then has the result `local-cache`, with `action` and `outputs` `null`. Later in the same build, Lake runs its action on the service only when an action on the service takes the file as an input (see [Inputs of Service Actions](#inputs-of-service-actions)). When the build uses the service, the job of such a file sends its action to the service and writes the service's file over the local one, so that the other jobs of the build take the service's file. Its line has the result of that run.
-
-When the trace is not up to date, Lake restores a C object or shared library from the Lake cache only together with the service's record of the file. Otherwise it sends the action to the service; under `--no-build`, the job fails with the code `no-build`. When the fallback `local` applies, Lake builds the file as outside service mode: it restores the file from the Lake cache, with or without a record, or builds it with the C compiler of this machine. It reads no shared cache service for it.
-
-These targets stay on this machine, as outside service mode, and write no line to `LAKE_REMOTE_EXEC_LOG`:
-
-* executables (`lean_exe`) and static libraries
-* `extern_lib` targets, and other targets with build code of their own
-* objects of the LLVM backend (`bc.o`), and the shared libraries that link them
-* `leanir`, the separate code generation of a module with `postponeCompile`
-* the shared library of a module or a library whose link takes a file that a request cannot carry: an object that is no native artifact of the build (a library's `moreLinkObjs`, an LLVM object), or, on Windows, where the link takes its libraries as arguments, any library
-* the shared library of a library whose file has no path in the input root (see below)
-
-A file has a path in the input root of an action when it is below its package's `leanLibDir`, its package's build directory or the Lean sysroot, with no `..` component in the rest of its path below that directory: Lake does not resolve `..`, because a directory symlink can make `a/../b` another directory than `b`. No action on the service can take a file that has no path in the input root. So in a build that uses the service, a module fails with the code `request` when its compile loads such a file: for example a plugin or shared library below no package's `leanLibDir` or build directory and outside the Lean sysroot, or the shared library of a library whose `nativeLibDir` is not below the `leanLibDir` and leaves the build directory or has a `..` component, such as `nativeLibDir = "../lib"` or `nativeLibDir = "lib/../lib"`. To build such a module, turn service mode off, or give the package a `nativeLibDir` below its build directory with no `..` component, or one below its `leanLibDir`. A `.` component of a directory is dropped from the names of its files in the input root: with `nativeLibDir = "./lib"`, the shared library of a library is `native/<key>/lib/<file>` there, where `<key>` is the package's name and its index in the workspace, such as `native.0`.
-
-A request whose names in the input root would be absolute or have a `..` component fails with the code `request`. The names of a module's files there follow the module's name and its package's key, for example `lib/<key>/A/B.olean` for the module `A.B`. So this happens for a module whose name has a `..` component, such as `Dot.«..».B`, and for a package whose name makes one, such as `«p/../../../x»`. The `LEAN_PATH` of every module's request names the `lib/<key>` directory of each package of the workspace, so one package whose key makes a `..` component makes every module of the workspace that goes to the service fail this way, those of the root package too.
-
-After a promotion (see [Inputs of Service Actions](#inputs-of-service-actions)) changes the `.olean` of a module with `postponeCompile`, the next build runs the module's `leanir` step again. If that step writes other files, the modules that import it go to the service again.
+| `LAKE_REMOTE_EXEC` | Service endpoint, `grpc://host:port` or `grpcs://host:port`. An unset value leaves the build local. |
+| `LAKE_REMOTE_EXEC_TOOLCHAIN` | Required `sha256:<hex>` worker toolchain property. |
+| `LAKE_REMOTE_EXEC_SYSROOT` | Lean sysroot on the worker. Defaults to the resolved local sysroot path. |
+| `LAKE_REMOTE_EXEC_INSTANCE` | Remote service instance. Defaults to `lean`. |
+| `LAKE_REMOTE_EXEC_RECLIENT_DIR` | Directory containing `bootstrap`, `reproxy`, `rewrapper` and `remotetool`. Defaults to `/usr/local/lib/reclient`. The wrapper must support `--virtual_inputs_list_paths`. |
+| `LAKE_REMOTE_EXEC_CREDENTIALS_HELPER` | Executable that supplies the service's identity token for TLS connections. |
+| `LAKE_REMOTE_EXEC_CA_CERT` | Optional PEM file containing the service's TLS certificate authority. |
+| `LAKE_REMOTE_EXEC_LAUNCHER` | Shared `lean_messages.py` file. Defaults to that file in the reclient directory. |
+| `LAKE_REMOTE_EXEC_LARGE_MODULES` | Optional file with one module name per line. Listed modules request the large-memory worker pool. |
+| `LAKE_REMOTE_EXEC_TIMEOUT` | Action timeout in seconds, from 1 to 21600. Defaults to 3600. |
+| `LAKE_REMOTE_EXEC_SKIP_CACHE` | `1` skips the service's action-cache lookup. |
+| `LAKE_REMOTE_EXEC_FALLBACK` | `fail` (default) or `wait` for an unavailable service. Neither runs a local compile. |
+| `LAKE_REMOTE_EXEC_CC` | Worker C compiler and linker. Defaults to `/usr/bin/cc`. |
+| `LAKE_REMOTE_EXEC_PATH` | Worker search path for native actions. Defaults to `/theorem/llvm-bin:/usr/local/bin:/usr/bin:/bin`. |
+| `LAKE_REMOTE_EXEC_LOG` | File for Lake's module and native action results. |
+| `LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR` | Directory for each build's reclient logs. Lake also reports the wrapper path and SHA-256 before each action and the size of each fetched file. |
+| `LAKE_REMOTE_EXEC_LAZY` | Unset or `1` leaves outputs on the service until a reader needs them. `0` fetches every output and is useful for checking download behavior. |
 
 ### Inputs of Service Actions
 
-No file that this machine compiled is an input of an action on the service, with two exceptions: a shared library that stays on this machine and has a path in the input root (see the list above; no action can take one with no path there), and the files that `leanir` writes. The files of a module's imports hold the outputs of the service, and Lake sends each of them by the digest and the executable bit that the import's service record holds for it, not as a local file. Lake takes that record only when it describes the import's current outputs: Lake's own hashes of those files must equal the hashes in the import's trace, which is the test by which Lake decides to rebuild. A file whose output the record lacks goes by path. Other bytes copied by hand over an output whose `.hash` file stays pass that test, as they pass the rebuild test, so Lake sends the record's digest for them. Lake sends each other plugin and shared library of the workspace by the digest and the executable bit of the service's output, not as a local file.
+Each compile runs in `w` in a private action root. Source files use `src/<module>.lean`. Setup files
+use `setup/<module>.json`; outputs and imported artifacts use `lib/<package>/` and `ir/<package>/`.
+Lake sends an import built on the service by its recorded digest instead of downloading it.
+The library's `needs` can declare files and directories through `input_file` and `input_dir`. Lake
+stages the selected entries below the package root at the same relative paths.
 
-When the service answers that it lacks the blob of an input that Lake sent by digest, Lake runs the action that made it once more, past the service's cache: the native action of a plugin or shared library, or the import's recorded module action (which must give the same bytes; otherwise Lake names the module to rebuild). Then it sends the request once more.
+### Outputs the Service Holds
 
-A module, C object or shared library that this machine built has no service record. The fallback `local`, an earlier build and a build with service mode off all make such outputs. A module whose outputs came from an archive (`.ltar`) has no record either. Before an action on the service takes such an output as an input, Lake promotes it:
+Naming a module in `lake build` does not download its outputs. Naming a file facet such as `:olean`
+requests that file. Local readers, including `lake setup-file`, `lake lean`, and `lake env lean FILE.lean`,
+fetch the imports they use. A launcher for direct `lean FILE.lean` calls can run
+`lake fetch-imports FILE.lean` before it starts the real compiler.
 
-1. Lake promotes the inputs of that output first.
-2. Where the package writes the artifact cache, Lake takes the lock of the output's input and looks in the Lake cache again (see [Artifact Cache: One Build per Input](#artifact-cache-one-build-per-input)). If another Lake process promoted the output meanwhile, Lake restores that promotion from the cache, and the promotion ends here.
-3. Lake runs the output's own action on the service. The service can answer from its cache when another machine ran the same action.
-4. Lake writes the service's files over the local files.
-5. For outputs that Lake can reuse, it writes the service's record into the trace and, when the package writes the Lake cache, into the cache entry. Lake then releases the lock.
-
-When the source of a module changed after Lake hashed it, the module's promotion writes nothing after step 2, and the action that needed the module fails with the code `request` and the message `source file was modified during the build`. The next build compiles the current source.
-
-One promotion serves every job of the build that needs the output. A promotion writes no line to `LAKE_REMOTE_EXEC_LOG`, and the end-of-build line does not count it. The promoted target keeps the one line that its job wrote, for example `local` or `local-cache`. A C object or shared library with no record whose trace is up to date goes to the service in its own job instead, when the build uses the service, before the other jobs take its file (see [Native Code on the Service](#native-code-on-the-service)).
-
-A module's build request settles up to 16 of its imports at once. Shared imports still have one promotion, and another module can use each promotion as soon as it finishes; it does not wait for the rest of that request's imports. A promotion removes the module's old `.ltar` archive instead of repacking it immediately. A build with `-o` still packs its recorded outputs, and an explicit `:ltar` target or a cache push packs an archive when it needs one.
-
-Each build owns a memo of complete imported-module export summaries, beside its promotion state (`moduleBuildState`). A successful service selection seals a module only after its final cancellation check; a summary enters the memo only when every resolved workspace import is also sealed and closed. Retracing snapshots that memo before reading the build's promoted map, then uses the same promoted map throughout the calculation. A build's successful selections remain fixed, so an earlier closed summary is valid in that later map. Pending, failed and canceled selections stay outside the memo. A new build starts with an empty memo and no promotion state, as a new process does. Reuse does not replace output hashing, record validation, source checks or the fresh native-library trace. The sealed selections and the summaries share the memo's 64 MiB accounting allowance. Once it is exhausted, Lake seals no further selections and keeps no further summaries: it computes them locally without retaining them, which costs memo hits but changes no trace.
-
-`LAKE_RETRACE_VERIFY=true` compares successful retraces and reused export summaries with empty-state recursion from the same promoted snapshot, including trace structure, modification times and artifact paths. A mismatch fails the build. With `-v`, `LAKE_RETRACE_TRACE=true` records current-thread CPU time, snapshot and publication overhead, memo hits and retained-state accounting.
-
-With `LAKE_USAGE_CUTOFF` on, a module whose outputs came from a service compile keeps that compile's service record when the cutoff skips the module. Its importers can use those outputs without promotion. A module with no service record still goes to the service when the service is in use, even if its tree or cache entry is current. Whatever the cutoff setting, that rule also applies to outputs from a Lake cache archive or with the archive mark (see [The Archive Mark](#the-archive-mark)). With the cutoff on, when such a module's trace is stale, the usage index can restore a service compile of it instead (see [Local Cache in Build-Service Mode](#local-cache-in-build-service-mode)). Under `--no-build`, and while the build does not use the service, Lake can reuse those outputs as it does in a local build.
-
-Service compiles and promotions with the cutoff on pass `--usage` to Lean. Lake packs the resulting `.usage` and `.resolved` with the usage key, if Lake can verify that key, in a `.usepack` beside the `.olean`. The request sends a UTF-8 source inline, executable or not, when its contents match the hash Lake read and the client reads the source's `path` (below). Otherwise, or if the bridge refuses the inline request with `INVALID`, the source goes by path. A by-path result serves the current build only: Lake does not write a usage key, trace, cache mapping, usage-index entry or archive for it.
-
-The inline entry of a source in the request's `files` has a field `path`: the source's local path, the same string that Lake sends when the source goes by path. The client uses it only to find the module's root and the module's declarations in `lean-remote.json` there, never for the bytes it compiles. `path` is not part of the action. The entry of a source with an executable bit also has `executable: true`, which gives the source in the action's input root the executable bit that a path input takes from the file's mode. So the action has the digest of the request that sends the source by path. The client says that it reads `path` with `inlineSourcePath: true` in its `hello` answer. Lake reads this once per build, from the first `hello` answer that puts the service in use. If that answer does not hold `inlineSourcePath: true`, each source goes by path, so no service compile of the build writes a usage key. If it does and the usage cutoff is on, Lake refuses each later connection whose `hello` answer does not hold it, as it refuses a service that does not verify its toolchain (see [Another Lean on the Service](#another-lean-on-the-service)): that client would compile the module without the inputs that `lean-remote.json` declares.
-
-The usage key binds the exact `.olean` and `.usage` bytes returned by the service. Lake omits the key if those bytes do not match the service's digests, if the source's file identity changed during compilation, or, on Unix, if the source path ends in a symbolic link. The file identity can only disqualify a key; it cannot justify keeping a module.
-
-With the cutoff off, Lake uses a module with no service record and no archive mark as it is, with the result `local-cache`: it replays an up-to-date trace, or else restores the outputs from a Lake cache entry that is no archive. It promotes the module only when a service action takes it as an input. This relies on one assumption: a local compile of a module with the same toolchain writes the bytes that the service writes. If a toolchain breaks it, the modules that hashed the local outputs build once more on the service in the next build; no result is wrong. The assumption does not cover C objects and shared libraries: the service builds them with `LAKE_REMOTE_EXEC_CC`, which can write other bytes than the C compiler of this machine (see the next paragraph).
-
-When the service answers again in the middle of a build, each module, C object and shared library that the build compiled, replayed or linked on this machine while the service did not answer, and that took the hash of an output that a later request promoted, goes to the service in the next build, and `lake build --no-build` exits with code 3 until then. A module takes the hashes of the plugins and shared libraries that it loads, and a shared library takes the hashes of the objects and libraries that it links, so with the cutoff off this happens when the promoted output is a C object or a shared library.
-
-Lake promotes under every fallback when the service answers. A promotion that gets no answer from the service has the same effect as an unanswered request of the target that needs it: `local` builds that target on this machine, `wait` waits, and `fail` says `hello` again and, when the service answers, starts the target's action again, which promotes the input again; else `fail` fails the target with the code `UNAVAILABLE` (see [When the Service Does Not Answer](#when-the-service-does-not-answer)). A later request that needs the output promotes it again. Under `--no-build`, Lake sends no `run` request and promotes nothing.
-
-The actions of one commit have the same digests on two machines when these values are the same on both: `LAKE_REMOTE_EXEC_SYSROOT` (without it, the real path of the local sysroot), `LAKE_REMOTE_EXEC_TOOLCHAIN`, `LAKE_REMOTE_EXEC_CC`, `LAKE_REMOTE_EXEC_PATH` and `LAKE_REMOTE_EXEC_TIMEOUT`. An action names its files by their paths in its input root, and it does not use the local C compiler or linker. A shared library that stays on this machine and has a path in the input root (see the list in [Native Code on the Service](#native-code-on-the-service)) is an input of a Lean action by its bytes, so that action has the same digest on two machines only when both build the same bytes.
-
-### The Timeout
-
-`LAKE_REMOTE_EXEC_TIMEOUT` sets the longest time that one action can run on the service, in seconds. Lake reads it only when `LAKE_REMOTE_EXEC` is set. Lake removes white space at both ends of the value. The value must then be a whole number from 1 to 21600, written with the digits 0 to 9 only. An unset or empty value gives the default, 3600. Any other value stops Lake with an error when it reads its environment, before it builds anything.
-
-Each request carries the value, so the value is part of the digest of the action. A value other than 3600 is also part of the trace of each module, and of each C object and shared library of a native action. So a change of the value makes each of them out of date, as a change of its source does. With the default, the traces are the same as outside service mode.
-
-### When the Service Does Not Answer
-
-The service does not answer when its `hello` finds it unreachable, or when a request still answers `UNAVAILABLE` after the daemon's own retries. Then `LAKE_REMOTE_EXEC_FALLBACK` decides what happens to the module. C objects and shared libraries follow the same rules.
-
-| Fallback | What Lake does |
-| --- | --- |
-| `local` (the default) | Lake builds the module on this machine and publishes nothing. Until the service answers again, each later module also builds here, at once and with no request. |
-| `wait` | Lake builds nothing on this machine. It asks the service again after 1, 2, 4 … 30 s. When its first new try fails, and then once a minute, it prints `waiting for the build service at <endpoint> since <time>` (in UTC) on standard error. |
-| `fail` | Lake builds nothing on this machine. When a request of a module's action is not answered, Lake waits 1 s and says `hello` again on a bridge of its own, so the requests in flight go on. If the service answers, the action starts again from its first request, so a run whose outputs Lake could not materialize runs again. A module that starts after the service did not answer says that `hello` first. Modules that need a `hello` at the same time share one. Each action has two such attempts: the module fails with the code `UNAVAILABLE` when the `hello` finds the service not answering, or when a request of the second attempt is not answered, with no further `hello`. One attempt can send more than one `run`, for example when the service lost an input (see [Inputs of Service Actions](#inputs-of-service-actions)). The build exits with code 75 when each of its failures is of this kind or a toolchain mismatch (below). |
-
-Under `local`, Lake asks the service again with a `hello` on a bridge of its own: 1 s after the failure, then 2, 4, 8 and 16 s after the answer to the one before, and then every 30 s. A module that is ready to build does not wait for these `hello` requests. When the service answers:
-
-* Each module that starts after the answer goes to the service.
-* A module that the fallback built, and that one of these modules imports, is promoted first (see [Inputs of Service Actions](#inputs-of-service-actions)).
-* If the service runs another Lean, the later modules build on this machine with the result `toolchain-mismatch`, and Lake stops asking.
-* If the service refuses, nothing changes, and Lake asks again.
-
-Lake stops asking when the build ends: it waits at most 1 s for a `hello` still in flight, and then goes on, or exits, without its answer. A compile that failed on the service, and the answers `OOM`, `TIMEOUT` and `DISK_LIMIT`, are the result of the module, not a reason to fall back. A `TIMEOUT` while replaying a lost output follows `LAKE_REMOTE_EXEC_FALLBACK`, as `UNAVAILABLE` does. The hash action has its own fetch-and-hash fallback, described in [Outputs the service holds](#outputs-the-service-holds).
-
-### Another Lean on the Service
-
-When Lake and the service report different, nonempty Lean githashes, only `LAKE_REMOTE_EXEC_FALLBACK=local` permits local compilation. Lake warns once with both githashes, and each module, and each C object and shared library of a native action, that it then builds on this machine has the result `toolchain-mismatch`. Under `wait` and `fail`, each of these that needs a build fails with the code `toolchain-mismatch`. The build then exits with code 75 when each of its failures is of this kind or `UNAVAILABLE`. Lake does not retry a confirmed mismatch.
-
-Lake refuses a service that does not verify that its toolchain runs this Lake's Lean. It also refuses the service when `LAKE_REMOTE_EXEC_CLIENT` cannot run, when the daemon refuses the protocol, or when the usage cutoff is on and a later connection's `hello` answer does not hold `inlineSourcePath: true` after the answer that put the service in use held it (see [Inputs of Service Actions](#inputs-of-service-actions)). Once Lake has refused the service, each module, and each C object and shared library of a native action, that needs a build fails with the code `toolchain-unverified`, whatever the fallback, and a build with such a failure exits with code 1. Under `local`, a refusal that only the re-probe finds changes nothing (see [When the Service Does Not Answer](#when-the-service-does-not-answer)).
-
-In these cases Lake still runs the build, so that each module writes its line. A module that is up to date writes `local-cache`, and a module whose import failed writes `import-failed`. Under `--no-build`, each of these targets that needs a build fails with the code `no-build` instead, and Lake exits with code 3. Lake prints the message of the service once. When `lake build` finds the refusal at its start, or the mismatch under `wait` or `fail`, it exits with code 1 or 75 also when no module needed a build. A mismatch under `local` only warns.
+Set `LAKE_ARTIFACT_CACHE=1` and `LAKE_RESTORE_ARTIFACTS=1` and share a `LAKE_CACHE_DIR` across
+checkouts on one filesystem. Lake checks a cached output against its service digest before linking
+it into a checkout. It downloads a file only when the checkout and the shared cache cannot supply it.
 
 ### The Log
 
-With `LAKE_REMOTE_EXEC_LOG` set, Lake appends one line for each module, and for each C object and shared library of a native action. Lake also writes a line when a job fails. Jobs usually write when they end. With lazy outputs and local fallback, Lake can hold a module's line until the build ends, so it can report a later local compile without writing a second line. Each line is one JSON object with all of the fields below. A field with no value is `null`. Concurrent writes do not mix.
+Lake appends the target, action digest, output digests and result to `LAKE_REMOTE_EXEC_LOG`. The
+reclient action log records execution and download details. Service mode does not queue writes to
+`LAKE_REMOTE_CACHE`. An unavailable service or a verified compiler mismatch can exit with code 75;
+a compile rejected by the service is a build failure.
 
-| Field | Value |
-| --- | --- |
-| `kind` | `lean`, `c` or `shared` |
-| `target` | For `lean`, the module name, for example `Foo.Bar`. For `c`, `<module>:c.o.export` or `<module>:c.o.noexport`. For `shared`, `<module>:dynlib` or `<package>/<library>:shared`. |
-| `result` | One of the results below |
-| `action` | The digest of the service action that produced the outputs, which may be for an older input on a `local-cache`, `stamp` or `kept` row |
-| `outputs` | The digest of each output, by its extension: `olean`, `olean.server`, `olean.private`, `ilean`, `ir.sig`, `ir`, `c` and `bc` for `lean` (also `usage` and `resolved` for a service compile with the cutoff on), `o` for `c`, and `so` for `shared` |
-| `exitCode` | The exit code of the action, or `0` for a local build that succeeded |
-| `terminationSignal` | The signal that ended the action, as the service sends it, for example `KILL` |
-| `stdoutDigest`, `stderrDigest` | The digest of the standard output and of the standard error of the action. An empty stream has no digest. |
-| `code` | For the result `error` only: the cause (below) |
-| `limits` | The use of the sandbox's limits, as the service sends it: `oomKills`, `writtenBytes` and `diskLimitExceeded` |
-| `wallMs` | The milliseconds from the start of the job's work to the line |
-| `startMs` | The start of the job's work, in milliseconds since the Unix epoch |
+To test this route locally, run `tests/lake/reclient/run.sh COMPILE_FIXTURE RECLIENT_BIN` from
+the repository root. Use the `build-service/conformance/testdata/compile` fixture directory.
+The tests use the real reclient binaries against a local recorder and do not need service credentials.
 
-| Result | Meaning |
-| --- | --- |
-| `executed` | The service ran the action for this build. A compile that failed there has an `exitCode` other than 0. |
-| `cached` | The cache of the service gave the result of the same action. `exitCode` is as for `executed`. |
-| `oom` | The service answered `OOM`, or the `limits` of a run result say that the sandbox killed a process for its memory. |
-| `disk-limit` | The service answered `DISK_LIMIT`, or the `limits` of a run result say that the action filled its disk. |
-| `timeout` | The service answered `TIMEOUT`: the action ran longer than `LAKE_REMOTE_EXEC_TIMEOUT`. |
-| `local-cache` | Lake replayed an up-to-date trace or restored outputs by input hash, including from a local archive. Under the fallback, a mapping already in the Lake cache can download its artifacts from `LAKE_REMOTE_CACHE` (see `bucket`). This result can follow an unanswered request under `local`. `action` and `outputs` describe the service compile that made the outputs if there is a record, or are `null` for outputs such as a local compile or an archive with no record. |
-| `stamp` | The outputs stamp found the module's outputs up to date. Lake checks it before any other check of service mode (see [Local Cache in Build-Service Mode](#local-cache-in-build-service-mode)). `action` and `outputs` are as for `local-cache`, and `exitCode` is `null`. |
-| `kept` | Lake skipped the compile through a usage check, a usage-index restore, or a kept-module checker accept in the local fallback. `action` and `outputs` are as for `local-cache`, and `exitCode` is `null`. |
-| `local` | The fallback built the target on this machine. `exitCode` is `0`, or `null` when that build failed. |
-| `toolchain-mismatch` | The fallback built the target on this machine, and the service runs another Lean. `exitCode` is as for `local`. |
-| `bucket` | The fallback read the module's mapping from the `LAKE_REMOTE_CACHE` service and restored the module from it. A mapping that was already in the Lake cache gives `local-cache`, also when Lake downloads its artifacts from that service. |
-| `import-failed` | The job of a direct import of the module failed. Besides `kind`, `target` and `result`, the line sets only `wallMs` and `startMs`; every other field is `null`. |
-| `error` | The job failed for the cause in `code`. |
-
-When the `limits` of a run result say both, the result is `oom`. A run result with `limits` still succeeds or fails by its exit code: an action that exits with 0 gives its outputs. An `OOM`, `DISK_LIMIT` or `TIMEOUT` answer takes its result from its code alone, keeps the `limits` that it carries, and fails the target with `exitCode` `null`. The lines `local`, `toolchain-mismatch` and `bucket` have `null` for `action` and `outputs`. An `error` line with the code `undeclared-output`, `materialize` or `source-changed` that follows a run on the service keeps the other fields of that run, but `undeclared-output` has `null` for `outputs`.
-
-The `code` of an `error` line is the code of the service as it sent it (for example `INTERNAL`, `NOT_FOUND`, `INVALID`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, or any other text), or one of these codes:
-
-| Code | Cause |
-| --- | --- |
-| `UNAVAILABLE` | The service did not answer, and the fallback is `fail`. |
-| `toolchain-mismatch` | The service runs another Lean, and the fallback is `wait` or `fail`. |
-| `toolchain-unverified` | The service is refused. |
-| `undeclared-output` | The service gave an output that the target does not have: for `lean`, a file that is none of the module's outputs (see `outputs` above); for `c` and `shared`, any file but the action's one output. |
-| `materialize` | Lake could not write the outputs or the trace into the build directory, could not hash the outputs there, or could not replay or restore them. A successful service compile is also an error if it did not return a declared `.usage` or `.resolved` file, or if an output in the build directory did not have the service's bytes when Lake saved it and Lake could not fetch it again (an integrity error, see [Local Cache in Build-Service Mode](#local-cache-in-build-service-mode)). For `c` and `shared`, Lake could not save the service's output to the Lake cache (see the same section). |
-| `malformed-result` | Lake could not read the result of the `run` request. |
-| `request` | Lake could not make the request, for example for a plugin or shared library with no path in the input root, or for a name in the input root that would be absolute or have a `..` component, which a module's or a package's name can make (see [Native Code on the Service](#native-code-on-the-service)), or the promotion of an input failed. |
-| `setup` | The setup of the module failed for a cause other than an import: its header, its source, a `needs` target, or a native dependency. |
-| `no-build` | The target needs a build, and `--no-build` is set. |
-| `canceled` | `--fail-fast` stopped the job. |
-| `source-changed` | The source of the module changed during the build. |
-
-These write no line:
-
-* a bad `LAKE_REMOTE_EXEC_TIMEOUT` or `LAKE_USAGE_CUTOFF_KEEP`, which stops Lake before the build
-* the file that `lake lean` runs, because it is not a module of the build (its imports write their lines)
-* a C object or shared library whose input failed (the job of that input reports the cause: in its line when it writes one, else in its log)
-* the targets that stay on this machine (see [Native Code on the Service](#native-code-on-the-service))
-* the promotion of an input (the promoted target keeps its one line)
-
-At the end of a service-mode build, unless `-q` (`--quiet`) is set, Lake prints the retry count before the completion or failure report:
-
-```
-lake: retries: <r>
-```
-
-After that report, Lake prints these two lines:
-
-```
-lake: remote: <state>; <c> cached (<m> from manifest), <e> executed, <l> local; other actions: <c> cached, <e> executed, <l> local
-lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c> cached, <l> local, <k> kept
-```
-
-The first counts are for Lean modules. `<m>` is always 0: it stays only to keep the line's format. The other actions are the C objects and shared libraries of native actions. `cached` and `executed` count, once, each target whose action the service answered, from its cache or by running it for this build: a compile that failed there, an `OOM`, `TIMEOUT` or `DISK_LIMIT` answer (as `executed`), and a run whose outputs Lake could not write are included. They do not count another error answer of the service, a run whose output Lake rejected (`undeclared-output`), the run of a promotion, or a run whose outputs the service did not deliver because it stopped answering, when the fallback's build (`local`) or a later run of the same action (`wait`, and `fail` when the action starts again) replaces it: that build or run counts instead. Under `fail`, such a run counts when its undelivered outputs fail the target. `local` counts each target that the fallback built successfully on this machine. Lake does not count `local-cache` lines. `<state>` is `ok` (the service is in use), `unreachable`, `off: <reason>` (the service is refused or runs another Lean) or `idle` (no `hello` was sent).
-
-`lake: retries: <r>` counts job restarts of build-service actions after an unavailable-service attempt, for Lean modules and other actions together. One job starting its action three times counts 2. Under `local` the job restarts after a probe found the service again; under `wait` once the service answered again; and under `fail` after the new `hello` found the service (see [When the Service Does Not Answer](#when-the-service-does-not-answer)).
-
-This is not a count of individual requests sent again. Promotions and lost-input recovery (`runRetryingLost`, `rerunLostBlob`) within one attempt do not count as job restarts. A `hello` that only asks whether the service answers does not count either. An attempt after which the job fails or builds on this machine without restarting its service action adds nothing. A build with no job restart prints `lake: retries: 0`.
-
-The retry line precedes the completion or failure report, so it adds no line between that report and the `lake: remote:` line. A program that needs the count reads the `lake: retries:` line from Lake's own output; wrappers can discard it. With `-q`, Lake prints neither line, and a missing retry line leaves the count unknown, not 0.
-
-The second line repeats the Lean module counts and adds the number of `kept` module jobs. Its two flags report `LAKE_USAGE_CUTOFF` and `LAKE_USAGE_CUTOFF_KEEP`. The first line's format is unchanged.
-
-### Local Cache in Build-Service Mode
-
-With `LAKE_REMOTE_EXEC` set, Lake restores matching outputs from its local artifact cache before it sends a module to the build service. This includes read-only caches. A local restore sends no build request. Its line in `LAKE_REMOTE_EXEC_LOG` has the result `local-cache`, and the end-of-build line does not count it. In a build that uses the service, Lake restores no outputs that [Inputs of Service Actions](#inputs-of-service-actions) sends to the service instead: no archive, no outputs with the archive mark and no record, and with `LAKE_USAGE_CUTOFF` on, no outputs with no record.
-
-If the package writes the artifact cache and restores every artifact (`LAKE_ARTIFACT_CACHE`, `LAKE_RESTORE_ARTIFACTS` or the package's settings), Lake first checks the outputs stamp of a module whose trace is current and that it would send to no service: the module has the service's record, or neither the archive mark nor the usage cutoff asks for one, or the build does not use the service. If the module's outputs are those that a build found to be the Lake cache's entries, and they are unchanged since, Lake takes them as they are. The stamp is in the package's `.lake/build/outputs.stamps`. In service mode it also records each output's `.hash` file, which must hold the hash that the trace gives, so the module's importers get the hashes that a replay gives them. The module's line has the result `stamp`, which the end-of-build line does not count. Lake records the stamp after it replays an up-to-date module, and after the service builds a module or answers from its cache. Before it records the stamp in service mode, Lake makes each output that is not the cache's entry a hard link to that entry when both hold the same bytes, as a restore does.
-
-If the package writes the artifact cache, Lake also saves successful service outputs there, with the service's record of the outputs. When a service action's outputs arrive in the build directory, Lake reads each once, checks its bytes against the digest that the service's answer gives, and takes its hash from those bytes. As Lake saves each output that is in the build directory, it checks the output against that hash. It hashes and saves the file that had the output's name when the save started, so a file that another process puts under that name during the save does not reach the cache. It takes that file in one of two ways. For the outputs of the job's own service action (a module's, a C object's or a shared library's), it renames the file to a private name for the save and then links it back: the job's dependents wait for the save, so no other Lake job looks for the file then, but a reader outside Lake that polls the build directory during the build can find the path missing for a few microseconds. For outputs that another Lake job can read during the save (those of a promotion, the outputs that Lake keeps or replays for a module, a replayed C object or shared library, and in lazy mode an output that a later read fetches), it hard-links the file to a private name instead, so the path is never missing, and after the save it checks that the path still names that file or a file with the same bytes. Neither way stops a write into the saved file itself: the file in the build directory and its cache entry are the same file, so a write into it through a handle opened before the save, or through its path after Lake read it, changes both. An output that does not have the service's bytes, or that another file replaced during the save (any other file after a rename, one with other bytes after a hard link), is never saved: Lake tries to move it into the cache's `quarantine` directory, or else to remove it, and its warning says what happened, a failure included; then it fetches the output again from the service by its digest, checks it, writes it into the build directory and saves it. A cleanup that fails never lets the job succeed with the rejected bytes: a module output that the save rejected and that is still at its path fails the module at once, and any other rejected output is checked again after its fetch. If the fetch fails, or the second check or save rejects the output too, the module, or the job of the C object or shared library, fails with an integrity error, after Lake tries to take the file at that output's path out of the build directory. This cleanup acts on the output's path, so it takes for granted that no other process writes the build directory meanwhile: a file that another process put there after the check would be taken out instead. A replayed C object or shared library whose bytes no longer have the hash its trace records is discarded the same way and built again. In lazy mode, a fetched output that does not match fails the command. If artifact insertion is skipped, Lake keeps the build outputs without writing an input-to-output mapping. When Lake cannot write the service outputs of a module there, in its job or in its promotion, it warns and keeps the build outputs, unless the save reported a mismatch before it failed: Lake then fetches that output again, or fails, as for any mismatch. For a C object or shared library, that error fails its job with the code `materialize`, and in its promotion it fails the job that needed the file, with the code `request`. Kept-output checks and lineage apply to these restores just as they do to a local build.
-
-Lake keeps the service's record in the `remote` field of the trace and local cache mapping, and in the usage-index entry when indexed. The record holds the action digest and the digest and executable bit of each output. A usage keep preserves the record of the outputs it reused. In service mode the usage index considers only candidates with a service record; the local fallback also considers recordless candidates.
-
-Before Lake sends a module to the service, it reads no shared cache service: a retained cache mapping that names one does not download its artifacts. Of the jobs of modules, only the fallback `local` reads the `LAKE_REMOTE_CACHE` service, as a build outside service mode does. A module whose mapping it reads from there has the result `bucket`. Lake takes no C object or shared library of a native action from a shared cache service. The targets that stay on this machine read it as outside service mode.
-
-When the cutoff is on and replay and cache restore cannot supply a current output, Lake checks for a usage keep before sending the action, including under `--no-build` and when the service is unavailable. In service mode, a stale trace with no service record or with the archive mark never keeps its own outputs: as for a missing or unreadable trace, Lake looks in the usage index, which takes only a compile with a service record, and sends the action when none passes. The local fallback uses the local cutoff rules, and a decision to re-check a module instead of keeping it does not prevent a service compile.
-
-Set `LAKE_USAGE_CUTOFF_KEEP=false` to record usage without skipping any compile through the cutoff, the usage index, shared-cache aliases, or the kept-module checker. The switch is on by default and does not change action digests. Valid values do not change builds with the cutoff off. Lake accepts case-insensitive boolean values (`y`, `yes`, `t`, `true`, `on`, `1`, `n`, `no`, `f`, `false`, `off`, `0`) and rejects invalid values even with the cutoff off.
-
-To prime the cache in record-only mode, start with a fresh build tree and an artifact cache that keep-on builds have not populated. Lake still replays current traces and restores cache entries by input hash. Either can reuse outputs that a keep-on build kept for those inputs instead of compiling them and recording fresh usage.
-
-### The Archive Mark
-
-An `.ltar` archive does not keep the service's record. So a module that Lake restores from an archive has `null` for `action` and `outputs` in its line. With `LAKE_REMOTE_EXEC` set, whether or not the service answers, an unpack adds the one field `"fromArchive": true`, the archive mark, to the trace file that the archive holds. With `LAKE_REMOTE_EXEC` unset, an unpack writes no mark: the trace file stays as leantar wrote it.
-
-These writers copy the mark, with `LAKE_REMOTE_EXEC` set or unset: the Lake cache entry that an unpack writes, the trace file that a restore of a marked entry writes, and each Lake cache entry that Lake writes from the module's trace file. So outputs that an unpack in service mode wrote keep the mark through any number of restores and replays. A compile and a promotion write a trace with no mark, and so do a usage skip, a restore from the usage index and a kept-module check, which run only with `LAKE_USAGE_CUTOFF` on. Under `--no-build`, a usage skip writes no trace: an existing trace, and its mark, stay as they are.
-
-In a build that uses the service, a module with no service record goes to the service, whatever the cutoff, when Lake would take its outputs from an archive in the Lake cache, or from a trace or Lake cache entry with the mark. With the cutoff on, when the module's trace is stale, the usage index can restore a service compile of it instead (see [Local Cache in Build-Service Mode](#local-cache-in-build-service-mode)). Its line has the result of that run. The service's cache answers when the service ran the same action before and still keeps its entry, whatever packed the archive; when that entry is gone, the module gets `executed`. Under `--no-build`, and while the build does not use the service, Lake unpacks archives from the Lake cache and uses marked outputs as they are, with the result `local-cache`.
-
-Outputs with no mark, such as those that an unpack with `LAKE_REMOTE_EXEC` unset left, follow the rules of other outputs with no service record (see [Inputs of Service Actions](#inputs-of-service-actions)). With the cutoff off, Lake replays or restores them as `local-cache` with `null`, as it does a tree that an earlier release wrote, and promotes them when an action of an importer needs them. With the cutoff on, a build that uses the service sends them to the service, unless their trace is stale and the usage index restores a service compile of the module.
 
 ## Building and Running Lake from the Source
 

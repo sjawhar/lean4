@@ -12,6 +12,7 @@ import Lake.Config.Monad
 import Lake.Build.Facets
 import Lake.Build.Infos
 import Lake.Build.Module
+import Lake.Build.RemoteExec
 import Lake.Build.Job.Monad
 public import Lake.Build.Job.Register
 import Lake.Util.IO
@@ -47,9 +48,8 @@ public structure BuildSpec where
 @[inline] public protected def BuildSpec.fetch (self : BuildSpec) : FetchM (Job (BuildData self.info.key)) := do
   maybeRegisterJob self.info.key.toSimpleString (← self.info.fetch)
 
-/-- The outputs that a command-line target of a module names: one file for a file facet, and with `allFiles`, every
-output of the module for its default target (`irArts`); each with whether it comes from the module's IR job. -/
-def BuildInfo.moduleOutputFiles? (allFiles : Bool) : BuildInfo → Option (Module × Array String × Bool)
+/-- A file facet names one held compile output. The module target itself names no local reader. -/
+def BuildInfo.moduleOutputFiles? : BuildInfo → Option (Module × Array String × Bool)
   | .facet (.packageModule ..) Module.facetKind data facetName => do
     let (exts, fromIR) ←
       if facetName == Module.oleanFacet then some (#["olean"], false)
@@ -60,24 +60,38 @@ def BuildInfo.moduleOutputFiles? (allFiles : Bool) : BuildInfo → Option (Modul
       else if facetName == Module.irSigFacet then some (#["ir.sig"], true)
       else if facetName == Module.cFacet then some (#["c"], true)
       else if facetName == Module.bcFacet then some (#["bc"], true)
-      else if allFiles && facetName == Module.irArtsFacet then
-        some (#["olean", "olean.server", "olean.private", "ilean", "ir.sig", "ir", "c", "bc"], true)
       else none
     return (ofFamily data, exts, fromIR)
+  | _ => none
+
+private def BuildInfo.nativeOutputFile? : BuildInfo → Option FilePath
+  | .facet (.packageModule ..) Module.facetKind data facetName =>
+    let mod : Module := ofFamily data
+    if facetName == Module.dynlibFacet then some mod.dynlibFile
+    else if facetName == Module.coExportFacet || facetName == Module.oExportFacet then some mod.coExportFile
+    else if facetName == Module.coNoExportFacet || facetName == Module.oNoExportFacet then some mod.coNoExportFile
+    else none
+  | .facet _ LeanLib.facetKind data facetName =>
+    if facetName == LeanLib.sharedFacet then some (ofFamily data : LeanLib).sharedLibFile else none
   | _ => none
 
 def BuildSpec.fetchForCli (self : BuildSpec) : FetchM (Job (BuildData self.info.key)) := do
   let job ← self.info.fetch
   let some cfg := (← getLakeEnv).remoteExec? | return job
   unless cfg.lazy do return job
-  -- The archive job supplies `.ltar` itself. For service files, fetch only at the CLI boundary: a file facet's file,
-  -- and unless `LAKE_REMOTE_EXEC_LAZY=1`, every output of a module named as a target, as Bazel's top-level outputs.
-  let some (mod, exts, fromIR) := self.info.moduleOutputFiles? cfg.fetchTargets | return job
-  let artsJob ← if fromIR then mod.irArts.fetch else mod.elabArts.fetch
+  -- Naming a file facet requests a local file. Naming a module does not.
   have : OptDataKind (BuildData self.info.key) := job.kind
-  let reader ← job.mapM fun data => do
-    mod.fetchOutputs exts (arts? := some (← artsJob.await))
-    return data
+  let reader ← if let some (mod, exts, fromIR) := self.info.moduleOutputFiles? then do
+      let artsJob ← if fromIR then mod.irArts.fetch else mod.elabArts.fetch
+      job.mapM fun data => do
+        mod.fetchOutputs exts (arts? := some (← artsJob.await))
+        return data
+    else if let some file := self.info.nativeOutputFile? then
+      job.mapM fun data => do
+        fetchNativeFiles #[file]
+        return data
+    else
+      return job
   -- The source job's registration does not report failures of this continuation.
   return {reader with caption := ""}
 
