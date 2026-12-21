@@ -791,7 +791,7 @@ rd_scoped_other_s1() {
   rd_scoped_key_a 1 $'namespace Bar\nrun_cmd Lean.modifyEnv fun env => myScoped.addScopedEntry env `Bar 7\nend Bar'
 }
 # `myScoped` is a workspace registration whose `addEntry` the import runs on every imported entry: its relaxed flags
-# (the simple scoped helper's `pureImport`) do not hold (`ImportReadPolicy.toolchainCallbacks`), so the import records
+# (the simple scoped helper's `pureImport`) do not hold (`ToolchainMark`), so the import records
 # a read of its entries, and A's new entry in `Bar` compiles B again, with the same message (LINUX-2693).
 rd_scoped_other_c_check() { rd_built && rd_message opened; }
 

@@ -99,6 +99,9 @@ private unsafe def plantedRecordImpl (env : Lean.Environment) : Nat :=
   let env := Lean.noteUsageState 0 `plantedExt Lean.usageStateWrapper env
   plantedRaw (Lean.SealedData.mk env.header.moduleNames.size)
 
+/-- A planted mark producer (`markProducers`): its type ends in a toolchain mark, so the census's rule must find it. -/
+private def plantedMark : IO (Option Lean.ToolchainMark) := Lean.mintToolchainMark
+
 /-- The public reader that `plantedRecordImpl` implements. -/
 @[implemented_by plantedRecordImpl]
 opaque plantedRecordPublic : Lean.Environment → Nat
@@ -133,6 +136,12 @@ private structure PlantedBox where
   val : Lean.SealedData Nat
 
 -- census:shared:begin (the scan copies this part into each subprocess)
+/-- The reason a helper that passes its module's toolchain mark is an allowed reader: it builds every function the
+registration's relaxed flags vouch for, reads its mark only to pass it, and is not inlined (`ToolchainMark`). -/
+def markedHelper (site : String) : String :=
+  s!"passes its module's toolchain mark to a registration whose every function it builds itself, and is not \
+    inlined, {site}"
+
 /--
 The public declarations allowed to call an unsealing declaration (a member of S), each with why it passes no imported
 data past the seal without a record: the record call it makes, or that it reads nothing out of the seal (it builds a
@@ -288,7 +297,25 @@ def allowed : List (Name × String) := [
   (`Lean.ModuleUsage.writeUsage, "the usage writer: it returns `IO Unit` (ModuleUsage.lean:1566-1568), and its only \
     outputs are the files it writes, `.resolved`, `.bodyreads` and `.usage` (ModuleUsage.lean:1624, 1675-1676), after \
     it snapshots the recorded reads (ReadSnapshot.take, :1571). Reading such a file back at elaboration is outside the \
-    cutoff's guarantee, as `include_str` or reading an `.olean` directly is")]
+    cutoff's guarantee, as `include_str` or reading an `.olean` directly is"),
+  -- the toolchain mark (LINUX-2693): the mint, the mark's eliminators, and the helpers that pass their module's mark
+  (`Lean.mintToolchainMark, "builds a mark only while the process initializes and no plugin loads, which is the \
+    toolchain's own builtin_initialize; any other caller gets none, Environment.lean:1786-1787"),
+  (`Lean.ToolchainMark.casesOn, "the eliminator of a mark: it takes a mark and builds none, Environment.lean:1779"),
+  (`Lean.ToolchainMark.recOn, "the eliminator of a mark: it takes a mark and builds none, Environment.lean:1779"),
+  (`Lean.registerTagAttribute, markedHelper "Attributes.lean:193"),
+  (`Lean.registerParametricAttributeExt, markedHelper "Attributes.lean:286"),
+  (`Lean.registerEnumAttributes, markedHelper "Attributes.lean:377"),
+  (`Lean.registerEntryArrayExtension, markedHelper "EnvExtension.lean:106"),
+  (`Lean.mkTagDeclarationExtension, markedHelper "EnvExtension.lean:161"),
+  (`Lean.mkMapDeclarationExtension, markedHelper "EnvExtension.lean:217"),
+  (`Lean.Compiler.LCNF.mkDeclExt, markedHelper "LCNF/PhaseExt.lean:99"),
+  (`Lean.Compiler.LCNF.mkSigDeclExt, markedHelper "LCNF/PhaseExt.lean:147"),
+  (`Lean.mkLabelExt, markedHelper "LabelAttribute.lean:56"),
+  (`Lean.Meta.mkSimpExt, markedHelper "Meta/Tactic/Simp/SimpTheorems.lean:744"),
+  (`Lean.Meta.Grind.mkExtension, markedHelper "Meta/Tactic/Grind/Extension.lean:204"),
+  (`Lean.Meta.Sym.Simp.mkSymSimpExt, markedHelper "Meta/Sym/Simp/Theorems.lean:307"),
+  (`Lean.ParserCompiler.registerCombinatorAttribute, markedHelper "ParserCompiler/Attribute.lean:35")]
 
 def allowedNames : NameSet := allowed.foldl (fun s (n, _) => s.insert n) {}
 
@@ -469,6 +496,25 @@ where
         !((List.range n).any fun i => envB[i]! && b.hasLooseBVar (n - i))
     | _ => false
 
+/-- The type that marks the toolchain's own registrations (`Lean.ToolchainMark`). -/
+def markType : Name := `Lean.ToolchainMark
+
+/-- Whether `ty`'s conclusion, under its binders and in any of its arguments (`IO (Option ToolchainMark)`), is a
+toolchain mark. -/
+def producesMark (ty : Expr) : Bool :=
+  ty.getForallBody.getUsedConstants.contains markType
+
+/--
+The mark producers (LINUX-2693): every private declaration of a shipped module whose type's conclusion is a toolchain
+mark, the private constructor of `ToolchainMark` and each helper module's mark constant (`toolchainMark`) included.
+They join S: a compile that names one, through `import all` of its module or a built private name, could pass a mark it
+did not mint (`registerPersistentEnvExtensionWithPolicy`'s `mark?`), so its record names a reader past the seal. Their
+modules are not sealed: they are found by name, so check 1 does not ask for them.
+-/
+def markProducers (env : Environment) : NameSet :=
+  env.constants.fold (init := {}) fun acc n ci =>
+    if isPrivateName n && producesMark ci.type then acc.insert n else acc
+
 /-- S, and the private implementations of public readers that left it because they record before they read
 (`recordsBeforeRead`). -/
 def unsealingWith (env : Environment) : NameSet × NameSet := Id.run do
@@ -483,6 +529,8 @@ def unsealingWith (env : Environment) : NameSet × NameSet := Id.run do
     if ci.type.getUsedConstants.any seed || (valueOf? ci).any (·.getUsedConstants.any seed) ||
         (isNative env n && mentionsSealedType ci.type) then
       s := s.insert n
+  for n in markProducers env do
+    s := s.insert n
   -- the extern names of a private native: the symbols its calls compile to
   let externs (n : Name) : Array String := match getExternAttrData? env n with
     | some d => d.entries.foldl (init := #[]) fun acc e => match e with
@@ -527,12 +575,14 @@ def unsealingWith (env : Environment) : NameSet × NameSet := Id.run do
 /-- S: the private declarations that unseal (see the module docstring). -/
 def unsealing (env : Environment) : NameSet := (unsealingWith env).1
 
-/-- Check 1: the members of `s` that lie outside the modules of `list`, with their modules. -/
+/-- Check 1: the members of `s` that lie outside the modules of `list`, with their modules; the mark producers
+(`markProducers`), found by name, are exempt. -/
 def check1 (env : Environment) (s : NameSet) (list : Array Name) : Array (Name × Name) := Id.run do
+  let marks := markProducers env
   let mut acc := #[]
   for n in s do
     let m := modOf env n
-    unless list.contains m do acc := acc.push (n, m)
+    unless list.contains m || marks.contains n do acc := acc.push (n, m)
   return acc
 
 def isAllowed (env : Environment) (n : Name) : Bool :=
@@ -640,6 +690,9 @@ def report (env : Environment) : IO Unit := do
   for n in out do
     unless modOf env n == env.mainModule do
       IO.println s!"IMPLOUT {modOf env n} {(privateToUserName? n).getD n}"
+  for n in markProducers env do
+    unless modOf env n == env.mainModule do
+      IO.println s!"MARK {modOf env n} {(privateToUserName? n).getD n}"
   for n in s do
     if impls.contains n && modOf env n != env.mainModule then
       IO.println s!"IMPLIN {modOf env n} {(privateToUserName? n).getD n}"
@@ -765,6 +818,9 @@ run_cmd do
     plantedPrivateNative reported: {planted1n}; planted alias plantedAlias reported: {planted1a}; planted \
     implementation without a record plantedRawNat reported: {planted1i}; planted implementation that records first \
     plantedRecordImpl reported: {planted1r}; other modules: {(o.get "C1").toList}"
+  let marksHere := markProducers env
+  IO.println s!"mark producers (private, type ending in a toolchain mark): planted plantedMark found: \
+    {marksHere.toList.any (isPlanted `plantedMark ·)}; shipped: {(dedup (o.get "MARK")).toList}"
   IO.println s!"implementations of public readers that leave S (record before they read): \
     {(dedup (o.get "IMPLOUT")).toList}; that stay: {(dedup (o.get "IMPLIN")).toList}"
   IO.println s!"check 1 without Lean.Util.ModuleUsage in the list: reports Lean.Util.ModuleUsage: \

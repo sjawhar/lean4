@@ -167,7 +167,8 @@ builtin_initialize scopedEnvExtensionsRef : IO.Ref (Array (ScopedEnvExtension En
 -- Keep usage metadata out of `Descr`: stage0's native initializers also create these descriptors,
 -- and adding an object field would move the existing `trackGen` and `logWrites` scalar fields.
 unsafe def registerScopedEnvExtensionWithPolicyUnsafe (descr : Descr α β σ)
-    (usagePolicy : ImportReadPolicy := { «scoped» := true }) : IO (ScopedEnvExtension α β σ) := do
+    (usagePolicy : ImportReadPolicy := { «scoped» := true }) (mark? : Option ToolchainMark := none) :
+    IO (ScopedEnvExtension α β σ) := do
   if descr.logWrites && descr.entryDecl?.isNone then
     throw <| IO.userError s!"scoped environment extension `{descr.name}` with `logWrites` \
       must set `entryDecl?`"
@@ -177,7 +178,7 @@ unsafe def registerScopedEnvExtensionWithPolicyUnsafe (descr : Descr α β σ)
   -- rows only for a scoped policy (`ModuleUsage.ownReadDigests`), so a policy without it, `{ pureReplay := true }`
   -- say, made every scope read digest no rows (LINUX-2693).
   let ext ← registerPersistentEnvExtensionWithPolicy (usagePolicy := { usagePolicy with «scoped» := true })
-      (exportStateImports := false) {
+      (exportStateImports := false) (mark? := mark?) {
     name            := descr.name
     mkInitial       := mkInitial descr
     addImportedFn   := addImportedFn descr
@@ -198,7 +199,8 @@ unsafe def registerScopedEnvExtensionWithPolicyUnsafe (descr : Descr α β σ)
 
 @[implemented_by registerScopedEnvExtensionWithPolicyUnsafe]
 opaque registerScopedEnvExtensionWithPolicy (descr : Descr α β σ)
-  (usagePolicy : ImportReadPolicy := { «scoped» := true }) : IO (ScopedEnvExtension α β σ)
+  (usagePolicy : ImportReadPolicy := { «scoped» := true }) (mark? : Option ToolchainMark := none) :
+  IO (ScopedEnvExtension α β σ)
 
 unsafe def registerScopedEnvExtensionUnsafe (descr : Descr α β σ) : IO (ScopedEnvExtension α β σ) :=
   registerScopedEnvExtensionWithPolicyUnsafe descr
@@ -390,8 +392,9 @@ structure SimpleScopedEnvExtension.Descr (α : Type) (σ : Type) where
 and finalizes with a pure function, so the extension is pure at import (`ImportReadPolicy.pureImport`) unless
 `usagePolicy` says `pureImport := some false`, for an `addEntry` or `finalizeImport` that panics or traces, say. -/
 def registerSimpleScopedEnvExtensionWithPolicy (descr : SimpleScopedEnvExtension.Descr α σ)
-    (usagePolicy : ImportReadPolicy := { «scoped» := true }) : IO (SimpleScopedEnvExtension α σ) := do
-  registerScopedEnvExtensionWithPolicy
+    (usagePolicy : ImportReadPolicy := { «scoped» := true }) (mark? : Option ToolchainMark := none) :
+    IO (SimpleScopedEnvExtension α σ) := do
+  registerScopedEnvExtensionWithPolicy (mark? := mark?)
       (usagePolicy := { usagePolicy with pureImport := some (usagePolicy.pureImport.getD true) }) {
     name           := descr.name
     mkInitial      := return descr.initial

@@ -386,16 +386,13 @@ import all Lean.Environment'
     [ "$c" = markpriv ] &&
       reader='["_private","Lean","Meta","Tactic","Simp","SimpTheorems",0,"Lean","Meta","toolchainMark"]'
     if [ "$c" = simpimportall ]; then
-      # a module file of the module system, as Batteries' Lint.Simp is
+      # a module file of the module system, as Batteries' Lint.Simp is, whose proof reads the default simp set (a
+      # `module` imports no plain file, so N imports neither K nor M)
       cat > "$c/T/N.lean" <<'EOF'
 module
 public import Lean
 import all Lean.Meta.Tactic.Simp.SimpTheorems
-import T.M
-open Lean Meta
-#eval show MetaM Unit from do
-  let thms ← getSimpTheorems
-  IO.println s!"entries of T.M: {thms.lemmaNames.size > 0}"
+theorem T.n (a : Nat) : a + 0 = a := by simp
 EOF
     fi
     (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c.out" 2>&1 || rc=$?

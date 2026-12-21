@@ -23,7 +23,7 @@ extensions underlying {name}`ParametricAttribute` attributes, but it differs in 
 -/
 def mkExistingToIncorrect : IO (PersistentEnvExtension (Name × Array Name) (Name × Array Name) (NameMap NameSet)) :=
   registerPersistentEnvExtensionWithPolicy
-    (usagePolicy := { stateImports := false, pureImport := some true, toolchainCallbacks := true }) {
+    (usagePolicy := { stateImports := false, pureImport := some true }) {
   name := `Lean.identifierSuggestForAttr.existingToIncorrect
   mkInitial := pure {},
   addImportedFn := fun _ => pure {},
@@ -43,7 +43,7 @@ attributes.
 -/
 def mkIncorrectToExisting : IO (PersistentEnvExtension (Name × Array Name) (Name × Array Name) (NameMap NameSet)) :=
   registerPersistentEnvExtensionWithPolicy
-    (usagePolicy := { stateImports := false, pureImport := some true, toolchainCallbacks := true }) {
+    (usagePolicy := { stateImports := false, pureImport := some true }) {
   name := `Lean.identifierSuggestForAttr.incorrectToExisting
   mkInitial := pure {},
   addImportedFn := fun _ => pure {},

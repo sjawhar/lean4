@@ -84,11 +84,22 @@ private abbrev findDeclAtSorted? (decls : Array (Decl pu)) (declName : Name) : O
 instance : Inhabited (DeclExt pu) :=
   inferInstanceAs (Inhabited (PersistentEnvExtension (Decl pu) (Decl pu) (DeclExtState pu)))
 
+/-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
+sealed-data census and `Lean.sealedDataReaders` list it by a stable name (LINUX-2693). -/
+private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
+
+/-- This module's toolchain mark (`ToolchainMark`), minted while the toolchain initializes: the compiler-table helpers
+below build every function their relaxed read-policy flags vouch for, so they pass it, and a workspace's table
+registered through them keeps its precision (LINUX-2693). -/
+@[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
+
+/-- A compiler declaration table. Not inlined and not specialized: its body names this module's toolchain mark
+(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+@[noinline, nospecialize]
 def mkDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
     IO (DeclExt phase.toPurity) :=
-  registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true,
-                        toolchainCallbacks := true }) {
+  registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
+      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true }) {
     name,
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
@@ -130,11 +141,13 @@ private abbrev findSigAtSorted? (sigs : Array (Signature pu)) (declName : Name) 
   let tmpSig := { tmpSig with name := declName }
   sigs.binSearch tmpSig sigLt
 
+/-- A compiler signature table. Not inlined and not specialized: its body names this module's toolchain mark
+(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+@[noinline, nospecialize]
 def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
     IO (SigExt phase.toPurity) :=
-  registerPersistentEnvExtensionWithPolicy
-      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true,
-                        toolchainCallbacks := true }) {
+  registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
+      (usagePolicy := { stateImports := false, pureImport := some true, pureReplay := true }) {
     name,
     mkInitial := pure {},
     addImportedFn := fun _ => pure {},
