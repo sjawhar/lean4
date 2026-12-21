@@ -209,6 +209,31 @@ def check_wrong_digest(log, target, ext, materialized):
     assert result['outputs'][ext] != observed, (target, ext, result['outputs'], observed)
 
 
+def materialized_files(log):
+    return [item for row in map(json.loads, log.read_text().splitlines()) if row.get('method') == 'materialize'
+            for item in row['params']['files']]
+
+
+def record_fetches(log, tree, modules):
+    """Print, for each record (`.usage`, `.resolved`) of each module, how many files of the fake's `materialize`
+    requests in LOG had its digest (from the service record of the module's trace): `eager` those written at the
+    record's own path with the module's other outputs, `fetched` those written elsewhere (a fetch by digest when a
+    decision read it, `Lake.fetchServiceBlob`)."""
+    files = materialized_files(log)
+    for target in modules:
+        base = stem(tree, target)
+        outputs = read_json(base.with_suffix('.trace'))['remote']['outputs']
+        for ext in ('usage', 'resolved'):
+            d = outputs[ext]['digest']
+            own = os.path.realpath(base.with_suffix('.' + ext))
+            hits = [os.path.realpath(item['path']) == own for item in files if item['digest'] == d]
+            print(f'{target} {ext} eager={hits.count(True)} fetched={hits.count(False)}')
+
+
+def key_part(log):
+    """`yes` if a module's `run` in LOG declares the compile's part of the usage key (`usekey.part`) as an output."""
+    print('yes' if any('usekey.part' in req['outputs'] for req in runs(log)) else 'no')
+
 
 def main():
     command, *args = sys.argv[1:]
@@ -228,6 +253,11 @@ def main():
     elif command == 'wrong-digest':
         log, target, ext, materialized = args
         check_wrong_digest(Path(log), target, ext, Path(materialized))
+    elif command == 'fetches':
+        log, tree, *modules = args
+        record_fetches(Path(log), Path(tree), modules)
+    elif command == 'key-part':
+        key_part(Path(args[0]))
     else:
         raise ValueError(command)
 

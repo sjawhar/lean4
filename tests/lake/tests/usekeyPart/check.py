@@ -106,12 +106,13 @@ def elements(b):
 
 
 def read_pack_key(path):
-    """The `.usekey` bytes of the pack at path, or None: also when the pack's header does not give the bytes' digest
-    (Lake reads such a pack as no records; some tests write one on purpose)."""
+    """The `.usekey` bytes of the pack at path (format 2, `doc/dev/usepack.md`: the key is held, first), or None: also
+    when the pack's header does not give the bytes' digest (Lake reads such a pack as no records; some tests write one
+    on purpose)."""
     with open(path, 'rb') as f:
         head = f.read(256)
         nl = head.find(b'\n')
-        if not head.startswith(b'lake-usepack 1 ') or nl < 0:
+        if not head.startswith(b'lake-usepack 2 ') or nl < 0:
             return None
         fields = head[:nl].split(b' ')[2:]
         k = fields[0]
