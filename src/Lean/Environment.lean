@@ -3559,6 +3559,9 @@ system and imports will be restricted accordingly. If it is `server`, the data f
 `getModuleEntries (includeServer := true)` is loaded as well. If it is `private`, all data is loaded
 as if no `module` annotations were present in the imports.
 -/
+@[extern "lean_io_read_record_header_begin"] private opaque beginReadRecordHeader : IO Unit
+@[extern "lean_io_read_record_header_end"] private opaque endReadRecordHeader : IO Unit
+
 def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32 := 0)
     (plugins : Array Plugin := #[]) (leakEnv := false) (loadExts := false)
     (level := OLeanLevel.private) (arts : NameMap ImportArtifacts := {})
@@ -3568,7 +3571,12 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
       throw <| IO.userError "import failed, trying to import module with anonymous name"
   withImporting do
     plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
-    let (_, s) ← importModulesCore (globalLevel := level) imports arts |>.run
+    -- The read record's header phase (`lean --reads`, `Lean.ReadRecord`): the loader's own search and loads of the
+    -- imports, tagged as the header's, in which Lean's search-path probes go unrecorded (`withoutReadRecord`). It
+    -- happens once per process and ends here, before any imported code runs (initializers and extensions' import
+    -- functions, in `finalizeImport`), which the record observes as it does compile-time code.
+    beginReadRecordHeader
+    let (_, s) ← try importModulesCore (globalLevel := level) imports arts |>.run finally endReadRecordHeader
     finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
       s imports opts trustLevel
 

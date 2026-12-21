@@ -91,7 +91,7 @@ running in this process makes of the file system through the runtime's primitive
 operation, device, inode), with the phases that made it merged: the path as the primitive got it, made absolute against
 the working directory; the operation (`open`, `exists`, `metadata`, `lstat`, `realpath`, `samefile`, `readdir`, `exec`,
 `mmap`, `digest`, `stamp`, `statfs`, `dlopen`, `create`, `mktemp`); the phases (the header's import, `h`, compile-time
-code, `c`, `Lean.ReadRecord.whileHeader`); the object's state as the operation found it (`absent`, or its kind, size and
+code, `c`; the header phase is the import loader's own work, once, in `Lean.importModules`); the object's state as the operation found it (`absent`, or its kind, size and
 modification time; for `readdir`, the names the listing returned); the identity (device, inode) of the object it
 reached, from the descriptor where the operation opened one, empty if it failed; and whether this process allocated
 the object (`create` and `mktemp` only: the operation found the name absent and made it). Every primitive that opens,
@@ -135,10 +135,13 @@ static std::map<read_record_key, read_record_entry> & read_record() {
     return m;
 }
 // Suspensions of the record on this thread (`Lean.SearchPath.withoutReadRecord`): Lean's own search-path probes. They
-// count only during the header's import, so that compile-time code cannot hide its reads by binding the same extern
+// count only during the header phase, so that compile-time code cannot hide its reads by binding the same extern
 static thread_local unsigned g_read_record_suspended = 0;
-// The header's import runs on this thread (`Lean.ReadRecord.whileHeader`): its observations are tagged as the header's
+// The header phase on this thread: the import loader's own search and loads of the imports (`Lean.importModules`, around
+// `importModulesCore`), whose observations are tagged as the header's. It happens once per process: once it ended, a
+// begin does nothing, so that code that runs later (imported modules' initializers, compile-time code) cannot enter it
 static thread_local unsigned g_read_record_header = 0;
+static std::atomic<bool> g_read_record_header_done(false);
 
 /* SearchPath.suspendReadRecord : IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_read_record_suspend(obj_arg) {
@@ -152,15 +155,16 @@ extern "C" LEAN_EXPORT obj_res lean_io_read_record_resume(obj_arg) {
     return io_result_mk_ok(box(0));
 }
 
-/* ReadRecord.beginHeader : IO Unit */
+/* importModules' beginReadRecordHeader : IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_read_record_header_begin(obj_arg) {
-    g_read_record_header++;
+    if (!g_read_record_header_done.load(std::memory_order_acquire)) g_read_record_header++;
     return io_result_mk_ok(box(0));
 }
 
-/* ReadRecord.endHeader : IO Unit */
+/* importModules' endReadRecordHeader : IO Unit */
 extern "C" LEAN_EXPORT obj_res lean_io_read_record_header_end(obj_arg) {
-    if (g_read_record_header > 0) g_read_record_header--;
+    if (g_read_record_header > 0 && --g_read_record_header == 0)
+        g_read_record_header_done.store(true, std::memory_order_release);
     return io_result_mk_ok(box(0));
 }
 

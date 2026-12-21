@@ -24,7 +24,8 @@ rejected is a failed `exists`), `mmap` (`CompactedRegion.read`, which reads `.ol
 (`Lean.ModuleUsage.fileDigest`, `fileDigestStamped`, `readFileStamped`), `stamp` (`fileStamp`, `fileMode`), `statfs`
 (`stampsFine`), `dlopen` (`Lean.loadDynlib`, `loadPlugin`), `create` (an allocation at a fixed name: a write-mode
 open, `IO.FS.createDir`) or `mktemp` (an allocation at a random name: `IO.FS.createTempFile`, `createTempDir`); the
-phases: the header's import (`h`, `whileHeader`), compile-time code (`c`), or both; the object's state as the operation
+phases: the header's import (`h`: the import loader's own search and loads, once per process, in `Lean.importModules`,
+before any imported code runs), compile-time code (`c`), or both; the object's state as the operation
 found it (`absent`, or its kind, size and modification time; for `readdir`, `list:` and the names it returned, sorted,
 joined by `/`); the device and inode of the object it reached, from the descriptor where it opened one, empty if it
 failed; whether the operation allocated the object (`1`, for `create` and `mktemp` only: the name was absent and the
@@ -56,18 +57,6 @@ opaque take : IO (Array (Array String))
 /-- FNV-1a 64 over the first `n` bytes of `bytes`: the hash in an entry's `read` (`<count>:<hash, 16 hex digits>`). -/
 @[extern "lean_read_record_digest"]
 opaque digest (bytes : @& ByteArray) (n : USize) : UInt64
-
-@[extern "lean_io_read_record_header_begin"] private opaque beginHeader : IO Unit
-@[extern "lean_io_read_record_header_end"] private opaque endHeader : IO Unit
-
-/--
-Runs `act`, the header's import of the module's imports, with the observations on this thread tagged as the header's
-(`h`): Lake keys the header's load of a handed import by the import's key in both modes, and a compile-time read of it
-(`c`) only with the usage cutoff off, when the key holds the import's bytes.
--/
-def whileHeader (act : IO α) : IO α := do
-  beginHeader
-  try act finally endHeader
 
 /--
 Writes the read record so far to `file`: `{"version": version, "cwd": …, "sysroot": …, "libDir": …, "reads":
