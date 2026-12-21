@@ -8,6 +8,7 @@ prelude
 public import Lake.Build.Trace
 public import Std.Data.HashSet
 import Lean.Data.Json
+import Lake.Util.JsonObject
 import Init.Data.Array.QSort
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
@@ -73,9 +74,15 @@ public def ModuleReads.toJson (self : ModuleReads) : Json :=
   Json.mkObj [("version", Lean.toJson moduleReadsVersion), ("known", Lean.toJson self.known),
     ("staged", Lean.toJson self.staged), ("files", Lean.toJson (self.files.map fun (p, f) => #[p, f]))]
 
+/-- The keys of a read record (`ModuleReads.toJson`), each of which `ModuleReads.fromJson?` reads. -/
+def moduleReadsKeys : Array String := #["files", "known", "staged", "version"]
+
+/-- Reads a record of this format version that holds no key but `moduleReadsKeys`: a record with another key, which
+a writer this Lake does not know wrote, is not read without that key. -/
 public def ModuleReads.fromJson? (j : Json) : Except String ModuleReads := do
   let v ← j.getObjValAs? Nat "version"
   unless v == moduleReadsVersion do throw s!"read record of version {v}"
+  unless (← JsonObject.fromJson? j).keysIn moduleReadsKeys do throw "read record with a key this Lake does not read"
   let files ← j.getObjValAs? (Array (Array String)) "files"
   let files ← files.mapM fun e =>
     if h : e.size = 2 then pure (e[0], e[1]) else throw "malformed read record entry"

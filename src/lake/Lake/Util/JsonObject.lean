@@ -43,6 +43,10 @@ public instance : FromJson JsonObject := ⟨JsonObject.fromJson?⟩
 @[inline] public nonrec def contains (obj : JsonObject) (prop : String) : Bool :=
   obj.contains prop
 
+/-- Whether every key of `obj` is one of `keys`. -/
+public def keysIn (obj : JsonObject) (keys : Array String) : Bool :=
+  obj.all fun k _ => keys.contains k
+
 public def insertJson (obj : JsonObject) (prop : String) (val : Json) : JsonObject :=
   obj.insert prop (toJson val) -- specializes `insert`
 
