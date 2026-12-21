@@ -765,6 +765,9 @@ inductive EagerMode where
   | dropImportAll
   /-- `buck`: the gate's input as it is today, edges with module names only and every `import all` flag unknown. -/
   | buck
+  /-- The control `poison-cache`: before the lazy decision, the build's cached parse of the module's own `.usekey`
+  records another `.olean` (`poisonUsekeyParse`), the file left as it is; the eager reader reads as `plain` does. -/
+  | poisonCache
   deriving BEq
 
 /--
@@ -905,6 +908,7 @@ def decideEager? : BaseIO (Option EagerMode) := do
   | some "perturb" => return some .perturb
   | some "drop-import-all" => return some .dropImportAll
   | some "buck" => return some .buck
+  | some "poison-cache" => return some .poisonCache
   | some _ => return some .plain
 
 /-- The fact whose read threw during a decision (`Facts.noteThrows`): its name (`FactReads`' names, or `kind`,
@@ -981,11 +985,24 @@ def UsageDecide.Facts.memoize (f : UsageDecide.Facts JobM) (memo : IO.Ref FactMe
     modsysKernel := fun ms => noting (f.modsysKernel ms) fun m r => {m with modsysKernel := m.modsysKernel.push (ms, r)}
     toolchainKernel := noting f.toolchainKernel fun m r => {m with toolchainKernel? := some r} }
 
+/-- How a build replays each usage decision (`LAKE_USAGE_DECIDE_REPLAY`, `decideReplay?`). -/
+inductive ReplayMode where
+  /-- From every answer the decision's facts gave (any value of the variable but the controls'). -/
+  | plain
+  /-- The control `drop-views`: every view answers no record. -/
+  | dropViews
+  /-- The control `drop-closure-fast`: the replay loses the recorded answer of the closure shortcut
+  (`Facts.closureChangedFast`). -/
+  | dropClosureFast
+  deriving BEq
+
 /-- `Facts Id` that answer every question as `memo` noted it, with the fields of `f` that are not questions: the
 decision of `f`'s module through `decidePure`, from the same answers, held at once. A question the noted decision did
 not ask gets an answer that refuses (rule `replay-unread`) or differs, so that a replay that asks it decides otherwise.
-With `dropViews`, every view answers no record: the control that shows a disagreement is seen. -/
-def FactMemo.facts (memo : FactMemo) (f : UsageDecide.Facts JobM) (dropViews : Bool) : UsageDecide.Facts Id :=
+The controls (`ReplayMode`) change one answer. -/
+def FactMemo.facts (memo : FactMemo) (f : UsageDecide.Facts JobM) (mode : ReplayMode) : UsageDecide.Facts Id :=
+  let memo := if mode == .dropClosureFast then {memo with closureChangedFast? := none} else memo
+  let dropViews := mode == .dropViews
   let unread (fact : String) : UsageDecide.Refusal :=
     ({rule := "replay-unread", check? := fact}, s!"the decision did not read its fact {fact}")
   { module := f.module, eligible := f.eligible, closure := f.closure
@@ -1005,26 +1022,28 @@ def FactMemo.facts (memo : FactMemo) (f : UsageDecide.Facts JobM) (dropViews : B
     modsysKernel := fun ms => pure (((memo.modsysKernel.find? (·.1 == ms)).map (·.2)).getD #[])
     toolchainKernel := pure (memo.toolchainKernel?.getD none) }
 
-/-- Whether a build replays each usage decision through `decidePure` (`LAKE_USAGE_DECIDE_REPLAY`, for tests): `none`
-if not; `some dropViews` if so, where the value `drop-views` sets `dropViews` (`FactMemo.facts`). -/
-def decideReplay? : BaseIO (Option Bool) := do
+/-- Whether a build replays each usage decision through `decidePure` (`LAKE_USAGE_DECIDE_REPLAY`, for tests), and how
+(`ReplayMode`): `none` if the variable is unset or empty. -/
+def decideReplay? : BaseIO (Option ReplayMode) := do
   match ← IO.getEnv "LAKE_USAGE_DECIDE_REPLAY" with
   | none | some "" => return none
-  | some v => return some (v == "drop-views")
+  | some "drop-views" => return some .dropViews
+  | some "drop-closure-fast" => return some .dropClosureFast
+  | some _ => return some .plain
 
 /--
 Decides a stale module from its usage records (`UsageDecide.decide` over `Module.usageFacts`). The records are
 `files`: by default the module's own, in its build directory; the usage index's lookup
 (`Module.restoreFromUsageIndex?`) decides a cached compile of the module the same way. Every file is read in `hashes`,
 the module's decision (`ContentHashes`). With `reads?`, notes what the decision read (`UsageDecide.FactReads`) and the
-fact whose read threw, if one did (`Facts.noteThrows`). With `replay? := some dropViews`, also returns the decision of
+fact whose read threw, if one did (`Facts.noteThrows`). With `replay? := some mode`, also returns the decision of
 `decidePure` from the answers the decision's facts gave (`FactMemo.facts`). Counted in
 `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 def Module.usageDecision (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (files : UsageFiles := mod.usageFiles)
     (reads? : Option (IO.Ref UsageDecide.FactReads × IO.Ref (Option FailedRead)) := none)
-    (replay? : Option Bool := none) :
+    (replay? : Option ReplayMode := none) :
     JobM (UsageDecide.Decision × Option UsageDecide.Decision) := countedInFlight do
   let facts ← mod.usageFacts presetup importArts hashes files
   let memo ← IO.mkRef ({} : FactMemo)
@@ -1034,7 +1053,7 @@ def Module.usageDecision (mod : Module) (presetup : ModulePreSetup)
     | some (reads, failed) =>
       let note : (UsageDecide.FactReads → UsageDecide.FactReads) → JobM Unit := fun g => reads.modify g
       UsageDecide.decide ((asked.noteThrows note failed).recording note)
-  let replayed? ← replay?.mapM fun dropViews => return UsageDecide.decidePure ((← memo.get).facts facts dropViews)
+  let replayed? ← replay?.mapM fun mode => return UsageDecide.decidePure ((← memo.get).facts facts mode)
   return (decision, replayed?)
 
 /--
@@ -1124,6 +1143,8 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
     mod.recordDecision "attempt" [("candidate", decisionCandidateJson entry?), ("decision", toJson cls),
       ("site", site), ("reason", reason), ("facts", (← reads.get).toJson)]
   let replay? ← decideReplay?
+  let eagerMode? ← decideEager?
+  if eagerMode? == some .poisonCache then poisonUsekeyParse files.usekey
   let (decision, replayed?) ← id do
     try
       mod.usageDecision presetup importArts hashes files (reads? := if recording then some (reads, failed) else none)
@@ -1148,7 +1169,7 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
   if let some again := replayed? then
     if again == decision then logInfo s!"usage decide replay: {mod.name}: same"
     else logError s!"usage decide replay: {mod.name}: differs: Lake {text decision}; decidePure {text again}"
-  if let some mode ← decideEager? then
+  if let some mode := eagerMode? then
     let eager? ← id do
       try some <$> mod.eagerFacts presetup importArts files mode
       catch _ => pure none

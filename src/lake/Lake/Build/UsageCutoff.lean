@@ -677,6 +677,16 @@ def readUsageSidecar (α : Type) [FromJson α] [TypeName α] (version : Nat) (pa
     (expected? : Option ModuleUsage.Digest := none) : JobM (Option α) :=
   return (← readUsageSidecarStamped α version path expected?).1
 
+/-- For the eager run's control `poison-cache` (`Lake.EagerMode.poisonCache`): replaces the build's parse of the
+`.usekey` at `path` with the same key recording another `.olean` digest, leaving the file and the stamp recorded with
+the parse as they are, so that a reader that reuses the build's parse reads a key the file does not hold. -/
+def poisonUsekeyParse (path : FilePath) : JobM Unit := do
+  let some key ← readUsageSidecar UsekeySidecar usekeyVersion path | return
+  let other : ModuleUsage.Digest := if key.olean == ⟨1, 1⟩ then ⟨2, 2⟩ else ⟨1, 1⟩
+  (← getBuildContext).sidecarCache.get (hash path) |>.atomically do
+    if let some (stamp?, digest, _) := (← getThe (PHashMap FilePath SidecarEntry)).find? path then
+      modifyThe (PHashMap FilePath SidecarEntry) (·.insert path (stamp?, digest, Dynamic.mk {key with olean := other}))
+
 /--
 The input hash of the compile that wrote the `.usekey` at `path` (its `input`, which `Module.writeUsekey` records), if
 it exists, has this format version and records one. Reads it as `readUsageSidecar` does, so a key that the cutoff's
