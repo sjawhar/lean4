@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks `usekey.part` files (doc/dev/usekey-part.md) against the usage keys Lake wrote.
 
-    check.py [--known=GLOB=REASON]... PARTS_DIR LEAN ROOT...
+    check.py [--known=GLOB=REASON]... [--olean-sha-all] PARTS_DIR LEAN ROOT...
 
 PARTS_DIR holds the parts that `lean --usekey` wrote (`wrap-lean.sh` names them `<n>.part`, with `<n>.args` beside
 each). Each ROOT is searched for the keys Lake wrote today (`.usekey` parts of `*.usepack` packs, wherever a pack is:
@@ -176,7 +176,9 @@ def main():
     # --known=GLOB=REASON: a key whose pack path matches GLOB and that no part joins to is listed with REASON instead of
     # failing the check (a suite that plants a key by hand, or rewrites a module's imports while it compiles)
     known_globs = [a[len('--known='):].split('=', 1) for a in sys.argv[1:] if a.startswith('--known=')]
-    args = [a for a in sys.argv[1:] if not a.startswith('--known=')]
+    # --olean-sha-all: every matched key with an `.olean` beside its pack must confirm `oleanSha` (a tree no suite edits)
+    sha_all = '--olean-sha-all' in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if not a.startswith('--known=') and a != '--olean-sha-all']
     parts_dir, lean, roots = args[0], args[1], args[2:]
     fails, notes, known = [], [], []
     parts, bad_parts = [], 0
@@ -345,6 +347,8 @@ def main():
         print('note: oleanSha differs from', o)
     if matched and sha_same == 0:
         fails.append('no oleanSha equals the SHA-256 of the .olean beside its key: oleanSha not confirmed')
+    if sha_all and sha_differ:
+        fails.append(f'--olean-sha-all: {len(sha_differ)} keys have an oleanSha other than the .olean beside them')
     if compared == 0:
         fails.append('no compact record has a part: compact records not compared')
     for n in notes[:20]:
