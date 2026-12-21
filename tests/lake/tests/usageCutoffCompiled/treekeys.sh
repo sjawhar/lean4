@@ -326,3 +326,31 @@ tk_grind_listed_c_check() {
   tk_reason; rd_built && rd_message 2 && rd_message 'listed true' || return 1
   [ "${TREEKEYS_BASE:-}" = 1 ] || grep -q 'usage cutoff: decision T\.B: .*(read whole: public-getter)' "$(rd_log 1)"
 }
+
+# One generated case per public route to a keyed index's state (`tests/lake/tests/usageKeys.routes`, LINUX-4034): B
+# reaches the state through the route and nothing else, by the row's call (the rest of its line, a `MetaM` term; the
+# route's name when the row gives none); Z adds a simp lemma and a grind theorem under constants no query of B's could
+# reach. A `whole` route reads the index whole, so B compiles again; an `empty` route reads no index, so B is kept. Either
+# way B's outputs equal a fresh compile's (`run_case`). Each case is `tk_route_<route, dots as _>`.
+tk_routes_file="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/usageKeys.routes"
+tk_route_files() { # CALL
+  rd_package; tk_a; tk_z ''
+  printf 'import Lean\nimport T.A\nimport T.Z\nopen Lean Lean.Meta in\n#eval show MetaM Unit from do\n  let _ ← (%s)\n  IO.println "route ran"\n' \
+    "$1" > T/B.lean
+}
+tk_route_change() {
+  tk_z $'@[simp] theorem myK_d (x : Nat) : myK x 9 = x := rfl\n@[grind =] theorem myK_g (x : Nat) : myK x 8 = x := rfl'
+}
+while read -r tk_name tk_kind tk_call; do
+  [ -z "$tk_name" ] || [ "${tk_name:0:1}" = "#" ] && continue
+  tk_id=${tk_name//./_}
+  tk_call=${tk_call%%#*}
+  [ -n "${tk_call// /}" ] || tk_call=$tk_name
+  eval "tk_route_${tk_id}_s0() { tk_route_files $(printf '%q' "$tk_call"); }"
+  eval "tk_route_${tk_id}_s1() { tk_route_change; }"
+  if [ "$tk_kind" = whole ]; then
+    eval "tk_route_${tk_id}_c_check() { rd_built && rd_message 'route ran'; }"
+  else
+    eval "tk_route_${tk_id}_c_check() { tk_keep && rd_message 'route ran'; }"
+  fi
+done < "$tk_routes_file"

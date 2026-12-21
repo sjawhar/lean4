@@ -26,19 +26,19 @@ them. For the simp tactic's own context only (`Lean.Elab.Tactic.mkSimpContextByK
 fields (`lemmaNames`, `toUnfold`, `erased`, `pre`, `post`), or a listing of its trees, would go unrecorded, so other
 readers use `getTheorems`.
 -/
-@[noinline] def SimpExtension.getTheoremsByKey (ext : SimpExtension) : CoreM SimpTheorems :=
+@[noinline] private def SimpExtension.getTheoremsByKey (ext : SimpExtension) : CoreM SimpTheorems :=
   return noteTreeKeyed ext.ext.name (ext.getStateRaw (← getEnv))
 
 /-- `getSimpTheorems`, read by key (`SimpExtension.getTheoremsByKey`): for the simp tactics' own context only
 (`Lean.Elab.Tactic.mkSimpContextByKey`). A constant, like `getSimpTheorems`, so passing it allocates nothing. -/
-def getSimpTheoremsByKey : CoreM SimpTheorems :=
+private def getSimpTheoremsByKey : CoreM SimpTheorems :=
   simpExtension.getTheoremsByKey
 
 namespace Simp
 
 /-- The default simprocs, read by key (`noteTreeKeyed`), as `SimpExtension.getTheoremsByKey` reads simp theorems: for
 the simp tactic's own context only. -/
-@[noinline] def getSimprocsByKey : CoreM Simprocs :=
+@[noinline] private def getSimprocsByKey : CoreM Simprocs :=
   return noteTreeKeyed simprocExtension.ext.name (simprocExtension.getStateRaw (← getEnv))
 
 end Simp

@@ -12,6 +12,7 @@ public import Lean.Elab.BuiltinNotation
 public import Lean.Elab.Tactic.Location
 import Lean.Meta.Check
 import Lean.Elab.ConfigEval
+import all Lean.Meta.Tactic.Simp.KeyedReads  -- for the by-key readers of `mkSimpContextByKey`
 
 public section
 
@@ -590,7 +591,7 @@ it runs being the one exception the usage writer handles (`Lean.noteTreeSimproc`
 the two getters replaced, so it compiles to the same code, which allocates and counts the heartbeats `mkSimpContext`
 does; keep the two bodies equal.
 -/
-def mkSimpContextByKey (stx : Syntax) (eraseLocal : Bool) (kind := SimpKind.simp) (ignoreStarArg : Bool := false)
+private def mkSimpContextByKey (stx : Syntax) (eraseLocal : Bool) (kind := SimpKind.simp) (ignoreStarArg : Bool := false)
     (simpTheorems : CoreM SimpTheorems := getSimpTheoremsByKey) : TacticM MkSimpContextResult := do
   if !stx[2].isNone then
     if kind == SimpKind.simpAll then

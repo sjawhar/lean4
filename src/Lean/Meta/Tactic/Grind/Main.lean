@@ -28,7 +28,7 @@ import Lean.Meta.Tactic.Grind.ReflCmp
 import Lean.Meta.Tactic.Grind.PP
 import Lean.Meta.Tactic.Grind.Core
 import Lean.Meta.Tactic.Grind.EMatchDiagnostics
-import Lean.Meta.Tactic.Grind.KeyedReads
+import all Lean.Meta.Tactic.Grind.KeyedReads  -- for the by-key reader `Extension.getStateByKey`
 public import Lean.Meta.Sym.Arith.Types
 public section
 namespace Lean.Meta.Grind
@@ -64,7 +64,7 @@ def getLiaExtensions : MetaM ExtensionStateArray := do
 
 /-- `getLiaExtensions`, read by key (`Extension.getStateByKey`): for the `lia` tactic's own run only, where grind's
 code is the only reader of the states. -/
-def getLiaExtensionsByKey : MetaM ExtensionStateArray := do
+private def getLiaExtensionsByKey : MetaM ExtensionStateArray := do
   return #[onlyExtensionState (grindExt.getStateByKey (← getEnv)), liaExt.getStateByKey (← getEnv)]
 
 structure Params where
@@ -93,7 +93,7 @@ def mkOnlyParams (config : Grind.Config) : MetaM Params := do
 
 /-- `mkDefaultParams` (`only := false`) or `mkOnlyParams`, with the default `grind` attribute read by key
 (`Extension.getStateByKey`): for a `grind` run in which grind's own code is the only reader of the states. -/
-def mkParamsByKey (config : Grind.Config) (only : Bool) : MetaM Params := do
+private def mkParamsByKey (config : Grind.Config) (only : Bool) : MetaM Params := do
   let s := grindExt.getStateByKey (← getEnv)
   mkParams config #[if only then onlyExtensionState s else s]
 
