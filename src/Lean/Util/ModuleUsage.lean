@@ -1552,10 +1552,11 @@ Writes the module's part of its usage key to `req.path` (`lean --usekey`; the la
 header line of JSON, then the importer view of the `.usage` (`importerJsonOf`), then its compact record
 (`PrefilterUsage.encode`). The header holds what Lake checks or copies into the key: the `extra` modules with the
 `fileDigest` of each one's `.olean` in `req.importArts` and its `moduleDigest` as the compile imported it, the direct
-imports' closures, the closure's module-system digest (`modsysDigest`), the `fileDigest` of `req.olean`, the digest of
-the `.usage` bytes, and `refused`: `"uncovered"`, with both segments empty, when a module of `req.importArts` carried no
-digests (is not among `d.digested`). Lake joins the part with what only it has (its trace hashes and the closure of the
-imports' current keys) into the `.usekey`.
+imports' closures, the closure's module-system digest (`modsysDigest`), the `fileDigest` of `req.olean` and the
+`Digest.ofBytes` of the same bytes (`oleanSha`, which a client compares with the SHA-256 a service records for the file),
+the digest of the `.usage` bytes, and `refused`: `"uncovered"`, with both segments empty, when a module of
+`req.importArts` carried no digests (is not among `d.digested`). Lake joins the part with what only it has (its trace
+hashes and the closure of the imports' current keys) into the `.usekey`.
 -/
 def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := do
   let digested := d.digested.map (·.1)
@@ -1570,7 +1571,7 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
     oleans := oleans.insert m olean?
     extra := extra.push (m, olean?, importedDigests.find? m)
   let modsys ← modsysDigest req.importArts
-  let olean ← fileDigest req.olean
+  let oleanBytes ← IO.FS.readBinFile req.olean
   let (importer, compact) :=
     if covered then
       let p : PrefilterUsage :=
@@ -1584,7 +1585,8 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
   h := arrayJsonInto (h ++ ",\"importedClosures\":") d.importedClosures nameDigestJsonInto
   h := h ++ ",\"importer\":" ++ toString importer.size
   h := digestJsonInto (h ++ ",\"modsys\":") modsys
-  h := digestJsonInto (h ++ ",\"olean\":") olean
+  h := digestJsonInto (h ++ ",\"olean\":") (fileDigestOfBytes oleanBytes)
+  h := digestJsonInto (h ++ ",\"oleanSha\":") (Digest.ofBytes oleanBytes)
   h := h ++ ",\"refused\":" ++ (if covered then "null" else "\"uncovered\"")
   h := digestJsonInto (h ++ ",\"usage\":") d.usage
   h := (h ++ ",\"version\":" ++ toString usekeyPartVersion).push '}'

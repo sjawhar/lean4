@@ -47,7 +47,8 @@ The keys, in this order:
 | `importedClosures` | array of `[name, digest]` | The `.usage`'s `importedClosures`, as it has them (sorted by `Name.quickLt`, each name once). |
 | `importer` | number | `size I`. |
 | `modsys` | digest | `modsysHash` of `importArts` as today: `Enc` from `{}`; for each `(m, arts)` of `importArts` in its order (`NameMap`, `Name.quickCmp`) with `arts.oleanServer?.isSome`, `.name m`, `.nat arts.toArrays.flatten.size`, then `.digest (fileDigest p)` for each `p` of `arts.toArrays.flatten` in order; then `finish`. |
-| `olean` | digest | `fileDigest` of the `-o` file, read after Lean wrote it. |
+| `olean` | digest | `fileDigest` of the `-o` file, read once after Lean wrote it. |
+| `oleanSha` | digest | `Lean.ModuleUsage.Digest.ofBytes` (the first 128 bits of SHA-256) of the same bytes. A client compares its hex with the first 32 hex digits of the SHA-256 that a service's record gives for the `.olean`, and `usage` likewise with the record's `.usage`, so that a part from a run whose record names other bytes gets no key. |
 | `refused` | `null` or string | `"uncovered"` when a module of `importArts` is not among the `.usage`'s `digested` names: Lake writes no key ("a workspace module of its closure had no digests when it compiled"). When it is not `null`, `importer` and `compact` are `0`, and the other fields still hold their values. |
 | `usage` | digest | `Lean.ModuleUsage.Digest.ofBytes` of the `.usage` bytes Lean wrote. |
 | `version` | number | `1`, this format. |

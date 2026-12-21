@@ -12,7 +12,8 @@ is matched with the parts whose header names the same `.usage` and `.olean` dige
      `extra` entries whose `.olean` is known) equals the key byte for byte;
   2. the same join without `input`, whose `Lake.Hash.ofString` names the compile's usage-index entry, equals the key
      without its `input`; that name is looked up among the usage-index entries found;
-  3. for each compact record found (`<name>.pre`), the compact segment of a part with the same `.usage` digest equals it.
+  3. for each compact record found (`<name>.pre`), the compact segment of a part with the same `.usage` digest equals it;
+  4. the header's `oleanSha` is the SHA-256 (first 128 bits) of the `.olean` beside the key's pack, for at least one key.
 
 Controls, which must fail the comparison they belong to: one changed byte in the importer segment of a matched part,
 one in a compact segment, and the name of a join with one changed byte. The result is FAIL when a comparison fails, a
@@ -131,7 +132,7 @@ def parse_part(path):
     h = b[:nl]
     hdr = json.loads(h)
     rest = b[nl + 1:]
-    if hdr.get('version') != 1 or len(rest) != hdr['importer'] + hdr['compact']:
+    if hdr.get('version') != 1 or len(rest) != hdr['importer'] + hdr['compact'] or len(hdr['oleanSha']) != 32:
         raise ValueError(f'{path}: not a part of version 1 with the sizes its header gives')
     return {
         'path': path, 'raw': dict(members(h)), 'hdr': hdr,
@@ -321,6 +322,29 @@ def main():
             if c and flip(c, len(c) - 1) == b:
                 fails.append('control: a compact segment with a changed byte still equals the record')
     print(f'compact records compared {compared}, equal {same}')
+    # oleanSha: Digest.ofBytes (the first 128 bits of SHA-256) of the `.olean` the compile wrote, compared with the
+    # `.olean` beside each matched key's pack in a build directory (a later build or a suite can rewrite that file, so a
+    # difference is listed, and the check fails only when no key confirms it)
+    sha_same, sha_differ = 0, []
+    for key, km, p, where in matched:
+        if not where.endswith('.usepack') or '/artifacts' in where:
+            continue
+        olean = where[:-len('usepack')] + 'olean'
+        if not os.path.isfile(olean):
+            continue
+        with open(olean, 'rb') as f:
+            sha = hashlib.sha256(f.read()).hexdigest()[:32]
+        if sha == p['hdr']['oleanSha']:
+            sha_same += 1
+            if sha_same == 1 and flip(sha.encode(), 0).decode() == p['hdr']['oleanSha']:
+                fails.append('control: an oleanSha with a changed digit still equals the .olean\'s SHA-256')
+        else:
+            sha_differ.append(olean)
+    print(f'oleanSha equal to the SHA-256 of the .olean beside its key: {sha_same}; differ: {len(sha_differ)}')
+    for o in sha_differ[:10]:
+        print('note: oleanSha differs from', o)
+    if matched and sha_same == 0:
+        fails.append('no oleanSha equals the SHA-256 of the .olean beside its key: oleanSha not confirmed')
     if compared == 0:
         fails.append('no compact record has a part: compact records not compared')
     for n in notes[:20]:
