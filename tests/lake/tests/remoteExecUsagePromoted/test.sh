@@ -15,9 +15,11 @@ make_promotion() {
   make_pkg "$1"
   cat > "$1/T/A.lean" <<LEAN
 import Lean
-/-! A dependency with intentionally different local and service outputs. -/
+/-! A dependency with intentionally different local and service outputs: a local compile runs in the tree, a service
+compile in the action's input root. The working directory is not an observation the read record holds, so the module
+keeps its key (LINUX-2693: probing the outage's down file would leave it with no key). -/
 elab "promotionValue" : term => do
-  let localBuild ← System.FilePath.pathExists "$outage/down"
+  let localBuild := (← IO.currentDir) == System.FilePath.mk "$1"
   return Lean.mkNatLit (if localBuild then 1 else 2)
 def a : Nat := promotionValue
 LEAN
@@ -100,9 +102,10 @@ write_recovery_a() {
   # the path of the arm's outage file (`check_recovery_keep`), which a compile reads instead of Lake's environment
   cat > "$2/T/A.lean" <<LEAN
 import Lean
-/-! This import can export a different constant after promotion. -/
+/-! This import can export a different constant after promotion: a local compile runs in the tree, a service compile
+in the action's input root (the working directory is no observation the read record holds). -/
 elab "valueAfterRecovery" : term => do
-  let localBuild ← System.FilePath.pathExists "$outage/$(basename "$2")-down"
+  let localBuild := (← IO.currentDir) == System.FilePath.mk "$2"
   return Lean.mkNatLit (if localBuild then 1 else 2)
 LEAN
   printf 'def a : Nat := %s\n' "$3" >> "$2/T/A.lean"
