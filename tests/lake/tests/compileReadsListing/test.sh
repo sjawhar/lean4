@@ -23,7 +23,7 @@ name = "listing"
 [[input_dir]]
 name = "pairs"
 path = "pairs"
-filter.extension = "txt"
+filter.extension = ["txt"]
 
 [[lean_lib]]
 name = "T"
