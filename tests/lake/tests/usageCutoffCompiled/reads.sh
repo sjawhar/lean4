@@ -1241,7 +1241,9 @@ rd_dotted_snapshot_s0() {
 }
 rd_dotted_snapshot_s1() { rd_add_g; }
 rd_dotted_snapshot_c_check() {
-  test -s B.snap && grep -q "T.B: its compile observed '[^']*/B.snap' (" "$(rd_log 1)"
+  # (the first observation can be the temporary file next to the snapshot that the write renames into place)
+  test -s B.snap && grep -q "T.B: its compile observed '[^']*/B\.snap" "$(rd_log 1)" ||
+    { grep "T.B: its compile observed" "$(rd_log 1)" >&2; false; }
 }
 
 rd_pattern_backtrack_s0() {

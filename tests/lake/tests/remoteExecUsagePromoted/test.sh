@@ -3,23 +3,21 @@ source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
 
-# A and I finish locally. W brings the service back during its own local compile,
+# A and I finish locally. W brings the service back during its own local compile (the test holds it from outside),
 # so M's service request has to promote A, I and W instead of reusing their local files.
-# A compile gets none of Lake's environment (only `LEAN_PATH` and the variables `LAKE_LEAN_ENV` names, which the service's
-# compile would get too), so the modules hold the paths of the outage file, the snapshot and the fake's log:
-# A's value is 1 while the outage file exists (its local compile) and 2 once W removed it (the service's compile). The
-# outage files are under /tmp, which a compile's read record leaves out (`Lake.ModuleReads`): a check of one is a signal
-# from the test, not an input of the module, as the environment variable was
+# A's value is 1 when it compiles in the main tree, `$W/remote` (its local compile), and 2 anywhere else: on the
+# service, in its action's input root, and in the reference tree, which a local compile must match. It tells them apart
+# by its working directory, which the read record does not hold, so it keeps its key (LINUX-2693: an observation such as
+# probing the outage file would leave it with no key). The outage's down file is the fake's signal, not A's input.
 outage=$(mktemp -d /tmp/lake-promoted.XXXXXX)
 make_promotion() {
   make_pkg "$1"
   cat > "$1/T/A.lean" <<LEAN
 import Lean
-/-! A dependency with intentionally different local and service outputs: a local compile runs in the tree, a service
-compile in the action's input root. The working directory is not an observation the read record holds, so the module
-keeps its key (LINUX-2693: probing the outage's down file would leave it with no key). -/
+/-! A dependency with intentionally different local and service outputs: 1 when it compiles in the main tree, 2
+elsewhere (see the top of the test). -/
 elab "promotionValue" : term => do
-  let localBuild := (← IO.currentDir) == System.FilePath.mk "$1"
+  let localBuild := (← IO.currentDir) == System.FilePath.mk "$W/remote"
   return Lean.mkNatLit (if localBuild then 1 else 2)
 def a : Nat := promotionValue
 LEAN
