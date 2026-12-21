@@ -2833,8 +2833,10 @@ def Module.buildLean
       let cwd ← IO.currentDir
       let abs (p : FilePath) : String := normalizePath (cwd / p)
       let mut handed : Std.HashSet String := {}
-      for p in #[abs presetup.srcFile, abs mod.setupFile] ++
-          setup.dynlibs.map abs ++ setup.plugins.map (abs ·.path) do
+      -- Not the source: Lake's source hash leaves line endings out (checkouts made on different platforms share
+      -- it), so a compile-time read of the source stays in the record, keyed by its bytes. Lean loads the source
+      -- before the record starts (`Lean.shellMain`), so only compile-time code's reads of it are recorded
+      for p in #[abs mod.setupFile] ++ setup.dynlibs.map abs ++ setup.plugins.map (abs ·.path) do
         handed := handed.insert p
       -- The artifacts of the imports Lake builds: the header's load of them is keyed as Lake keys those modules, and a
       -- compile-time read of them only with the usage cutoff off, which keys their bytes; with it on, the usage record

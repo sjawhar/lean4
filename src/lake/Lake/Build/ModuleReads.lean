@@ -31,9 +31,10 @@ Every compile writes the record, a known empty one included, and the record is o
 (`ModuleOutputDescrs.reads?`): cached, restored and archived with the others. A module that has outputs and no record
 compiles (`ModuleReads.load`): a missing record never stands for a clean one.
 
-Not in a record (`ModuleReads.ofLeanRecord`): the handed inputs, the header's load of the imports Lake builds (and,
-with the usage cutoff off, any read of their artifacts), files under the toolchain (by real path), under the temporary
-directory, and under the compile's own directory. A file that a `needs` declaration also puts in the key (an
+Not in a record (`ModuleReads.ofLeanRecord`): the handed inputs but the source, the header's load of the imports Lake
+builds (and, with the usage cutoff off, any read of their artifacts), files under the toolchain (by real path), under
+the temporary directory, and under the compile's own directory. A compile-time read of the module's own source stays
+in the record, keyed by its bytes: Lake's source hash leaves line endings out. A file that a `needs` declaration also puts in the key (an
 `input_file` or `input_dir`) stays in the record: keying it twice is redundant, not wrong, and a trace's caption is no
 typed path (a custom target's trace can name a file whose content it does not hold). Not seen by the record: a raw
 system call (e.g., in a precompiled extern), and the reads of a program the compile runs, past the program's own file.
@@ -209,7 +210,8 @@ def realPaths (paths : Std.HashSet String) : BaseIO (Std.HashSet String) := do
 
 /--
 The record of a compile from the file `lean --reads` wrote (`Lean.ReadRecord`): the paths it read, less the handed
-inputs `handed` (absolute and normalized: the source, the setup, plugins, dynlibs), the paths
+inputs `handed` (absolute and normalized: the setup, plugins, dynlibs; not the source, whose bytes a compile-time read
+of it keys, since Lake's source hash leaves line endings out), the paths
 under each directory of `dropDirs`, the toolchain's files, and the handed imports' artifacts `imports` where their key
 covers them, and the package's directory `pkgDir` made the base of the paths under it; each with its fingerprint now.
 A path is compared, left out and fingerprinted as the file its spelling names; a path with `..`, as the file the read
