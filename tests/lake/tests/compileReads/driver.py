@@ -431,7 +431,7 @@ RULE = {
     "nokey-create": ('do\n    let h ← IO.FS.Handle.mk "data/made.txt" .writeNew\n    h.putStr "x"\n    h.flush\n'
                      '    IO.FS.removeFile "data/made.txt"\n    pure "made"', False),
     "nokey-rewind": ('do\n    let h ← IO.FS.Handle.mk "data/sel.txt" .read\n    discard <| h.read 1\n    h.rewind\n'
-                     '    return String.fromUTF8! (← h.read 64)', True),
+                     '    pure (String.fromUTF8! (← h.read 64))', True),
     "keyed-control": ('IO.FS.readFile "data/sel.txt"', True),
     "scratch-keep": ('IO.FS.withTempFile fun h t => do\n    h.putStr "a"\n    h.flush\n    IO.FS.readFile t', False),
     "scratchdir-keep": ('IO.FS.withTempDir fun d => do\n    IO.FS.createDir (d / "sub")\n'
