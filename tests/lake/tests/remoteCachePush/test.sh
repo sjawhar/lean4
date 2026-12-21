@@ -355,29 +355,32 @@ case_push_scale() {
   # makes a queue of n lines cost n^2 (32,000 lines about 60 s more than an empty queue). Here
   # pushes of 0, 16,000 and 32,000 lines that are not JSON (each dropped as invalid) are timed in
   # CPU (user and system, of Lake and its children): what 32,000 lines add to the empty queue's
-  # must be less than 3 times what 16,000 lines add (linear work gives 2, the copying map 4). Load
-  # on the machine stretches a push's CPU time far less than its wall time: only the claim taker,
-  # which reads the whole queue again every second (`followPollMs`), and threads that spin for a
-  # contended `IO.Ref` use CPU in step with the wall time. If 16,000 lines add under 50 ms, the
-  # ratio is noise, and 32,000 lines must instead add less than 10 s.
+  # must be less than 3 times what 16,000 lines add (linear work gives 2, the copying map 4).
+  # Other processes must not move that ratio. Each push runs on one CPU (`push_check cpu`), so its
+  # CPU time is the work it does, not the time its threads spend waiting for one another, which
+  # depends on what else the machine runs. Load can still slow the CPU from one push to the next,
+  # so each size is pushed in 3 rounds, in alternating order, and counts the least CPU it took:
+  # load only adds to it. If 16,000 lines add under 50 ms, the ratio is noise, and 32,000 lines
+  # must instead add less than 10 s.
   push_fresh
   test_cmd mkdir -p "$PUSH_CACHE"
   local n cpu="$WORK_DIR/push-cpu"
-  : > "$cpu"
-  for n in 0 16000 32000; do
+  rm -f "$cpu".*
+  for n in 0 16000 32000 32000 16000 0 0 16000 32000; do
     rm -f "$PUSH_QUEUE" "$PUSH_DROPPED"
     : > "$PUSH_QUEUE"
     [ "$n" = 0 ] || seq -f 'not json %.0f' 1 "$n" > "$PUSH_QUEUE"
-    on_a test_cmd push_check cpu "$cpu" "$LAKE" cache push
+    on_a test_cmd push_check cpu "$cpu.$n" "$LAKE" cache push
     test_cmd_eq 0 queued
     [ "$n" = 0 ] || test_cmd_eq "$n" push_check dropped "$PUSH_DROPPED" invalid
   done
   "$PYTHON" -c '
 import sys
-cpu = [float(line) for line in open(sys.argv[1])]
-assert len(cpu) == 3, cpu
-empty, half, full = cpu
-print("push CPU seconds: %.3f (empty), %.3f (16,000 lines), %.3f (32,000 lines)" % tuple(cpu))
+runs = [[float(line) for line in open(f"{sys.argv[1]}.{n}")] for n in (0, 16000, 32000)]
+assert [len(r) for r in runs] == [3, 3, 3], runs
+for n, r in zip(("empty", "16,000 lines", "32,000 lines"), runs):
+    print("push CPU seconds, %s: %s" % (n, " ".join("%.3f" % t for t in r)))
+empty, half, full = cpu = [min(r) for r in runs]
 if half - empty < 0.05:
     print("16,000 lines add under 50 ms of CPU; 32,000 lines must add under 10 s")
     assert full - empty < 10, cpu
