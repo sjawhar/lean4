@@ -1864,12 +1864,18 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
     match indexed[e]? with
     | some (some _) => some (e, .publicGetter)
     | _ => none
+  -- An extension whose readers by key also record the classes they looked up (`IndexedExtension.classReads`, the
+  -- instance table) falls back to those reads, the base's record, where its reads by key cannot stand: it is neither
+  -- keyed nor read whole.
   let (keyed₀, states₀, wholeKeyed) := reads.treeKeyed.foldl
     (init := ((#[] : Array IndexedExtension), reads.states, (#[] : Array (Name × WholeCause))))
     fun (ks, ss, ws) e =>
       if whole.contains e then (ks, ss, ws)
       else match indexed[e]? with
-        | some (some ix) => if keyedOk then (ks.push ix, ss, ws) else (ks, ss.push e, ws.push (e, keyedCause))
+        | some (some ix) =>
+          if keyedOk then (ks.push ix, ss, ws)
+          else if ix.classReads then (ks, ss, ws)
+          else (ks, ss.push e, ws.push (e, keyedCause))
         | _ => (ks, ss.push e, ws.push (e, .notKeyed))
   treeWhole := treeWhole ++ wholeKeyed
   -- The recorded queries of each trie of each extension read by key, found by the trie's id (`Lean.usageTreeId`): a
@@ -1929,7 +1935,7 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
     for m in treeUncovered (queries.indexFor ix.name) ix.name ix.kind trie imported returned do
       uncovered := uncovered.push { rule := ix.kind.key.name, module := m, ext := ix.name, trie }
   let (keyed, states) := keyed₀.foldl (init := ((#[] : Array IndexedExtension), states₀)) fun (ks, ss) ix =>
-    if uncovered.any (·.ext == ix.name) then (ks, ss.push ix.name) else (ks.push ix, ss)
+    if uncovered.any (·.ext == ix.name) then (ks, if ix.classReads then ss else ss.push ix.name) else (ks.push ix, ss)
   let stateRows := addKeyedRows imported (·.extMods) id <|
     (states ++ keyed.map (·.name)).foldl (fun rows k => rows.insert k #[]) {}
   for extName in states do
