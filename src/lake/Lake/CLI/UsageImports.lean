@@ -422,6 +422,8 @@ structure Node where
   entry? : Option Nat
   /-- The imports its manifest entry pins (`keep`), each with its reason: never proposed for removal. -/
   pins : Array (Name × String) := #[]
+  /-- The imports its manifest entry exports (`exports`): they must stay in its reach, through any kept import. -/
+  exports : Array Name := #[]
   deriving Inhabited
 
 /-- A module's read set, as `project` wrote it. -/
@@ -538,7 +540,14 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         unless imports.any (·.module == m) do
           problems := problems.push (.of name s!"its keep names {m}, which is not among its effective imports")
       index := index.insert name nodes.size
-      nodes := nodes.push { name, toolchain := false, isModule, analyze, imports, entry? := some k, pins }
+      let exports ← IO.ofExcept <| namesOfJson <| match e.getObjValD "exports" with
+        | .null => .arr #[]
+        | v => v
+      for m in exports do
+        unless imports.any (·.module == m) do
+          problems := problems.push (.of name s!"its exports name {m}, which is not among its effective imports")
+      nodes := nodes.push
+        { name, toolchain := false, isModule, analyze, imports, entry? := some k, pins, exports }
     | "toolchain" =>
       index := index.insert name nodes.size
       nodes := nodes.push
@@ -698,7 +707,9 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     for k in rs.scopes do if let some p := provScopes[k]? then r := r.unionInter p c
     for k in rs.classes do if let some p := provClasses[k]? then r := r.unionInter p c
     recs := recs.set! i (some r)
-    needs := needs.set! i (some (r.unionInter tcBits c))
+    -- What the module exports must stay in its reach as what it read does (`INTERFACE.md`, Revision 8)
+    let exported := nodes[i]!.exports.foldl (init := Bits.zeros n) fun b m => b.set index[m]!
+    needs := needs.set! i (some ((r.union exported).unionInter tcBits c))
   -- One pass, importers first
   let reachOf (xs : Array Nat) : Bits := xs.foldl (init := Bits.zeros n) fun b x => (b.union clo[x]!).set x
   let antichain (req seed : Bits) : Array Nat := Id.run do
@@ -744,6 +755,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       let keep : Array (Name × Name × String × Option Name) := (kept.filter (!fixed.contains ·)).map fun a =>
         let nm := nodes[a]!.name
         if recI.get a then (nm, nm, "read", none)
+        else if nodes[i]!.exports.contains nm then (nm, nm, "exported", none)
         else if (props[i]!.map (·.get a)).getD false then
           (nm, nm, "consumer", some nodes[(origins[i]![a]?).getD i]!.name)
         else (nm, nm, "unrecorded", none)
