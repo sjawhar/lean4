@@ -18,11 +18,12 @@ def refImport (j : Json) : Except String UsageImport := do
   let extInsts ← nameDigestRows (← j.getObjVal? "extInsts")
   let extMods ← nameDigestRows (← j.getObjVal? "extMods")
   let extScopes ← twoNameDigestRows (← j.getObjVal? "extScopes")
+  let extTrees ← treeExportsOfJson (← j.getObjVal? "extTrees")
   let ownTheorems ← nameDigestRows (← j.getObjVal? "ownTheorems")
   let headerDigest ← j.getObjValAs? Digest "headerDigest"
   let indirect ← namesOfJson (← j.getObjVal? "indirect")
   return {
-    extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest
+    extDecls, extInsts, extMods, extScopes, extTrees, ownTheorems, headerDigest
     moduleDigest := ← j.getObjValAs? Digest "moduleDigest"
     closure := ← j.getObjValAs? Digest "closure"
     importedClosures := (← j.getObjValAs? (Array (SidecarName × Digest)) "importedClosures").map
@@ -55,7 +56,8 @@ def allNames (u : UsageImport) : Array Name := Id.run do
   let top := u.provides.1 ++ u.provides.2 ++ (u.own.toList.map (·.1)).toArray ++ u.indirect ++
     u.specKeys.map (·.2) ++ u.importedClosures.map (·.1) ++
     u.extDecls.flatMap (fun (e, n, _) => #[e, n]) ++ u.extInsts.map (·.1) ++
-    u.extMods.map (·.1) ++ u.extScopes.flatMap (fun (e, n, _) => #[e, n]) ++ u.ownTheorems.map (·.1)
+    u.extMods.map (·.1) ++ u.extScopes.flatMap (fun (e, n, _) => #[e, n]) ++ u.ownTheorems.map (·.1) ++
+    u.extTrees.map (·.ext)
   let mut out := #[]
   for n in top do
     let mut m := n
@@ -141,6 +143,8 @@ def genFields (seed : Nat) : List (String × Json) := Id.run do
     ("extInsts", .arr (other.map fun n => .arr #[nameToJson n, toJson d2])),
     ("extMods", .arr (mods.map fun n => .arr #[nameToJson n, toJson d3])),
     ("extScopes", .arr (other.map fun n => .arr #[nameToJson n, nameToJson n, toJson d4])),
+    ("extTrees", .arr (mods.map fun n => .arr #[nameToJson n, toJson (0 : Nat),
+      .arr #[({ bucket := d1.hi, path := #[d1.hi, treeStar], names := #[d2.lo], digest := d3 } : TreeEntry).toJson]])),
     ("headerDigest", toJson d4),
     ("importedClosures", .arr (mods.map fun m => .arr #[nameToJson m, toJson d2])),
     ("indirect", names (other.extract 0 10)),
