@@ -1,9 +1,13 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 4, 2026-12-21.
+Revision 5, 2026-12-21.
 
 Changes:
 
+- Revision 5: a chunk row's optional `verdict` (the gate's usage verdict and its spec) lets a module whose earlier
+  records the gate kept after an upstream import cut be analyzed: its read set says `verdict: "keep"`, and `analyze`
+  then accepts a current closure that is a subset, by name, of the recorded one. Read sets carry the recorded closure
+  by name (`names`, `closure`), no longer by count and digest. Section Limits.
 - Revision 4: a manifest entry's `keep` pins imports, each with a reason; the report lists them under `pinned`.
 - Revision 3: `analyze --report-only`, which exits 0 for findings as for clean, and writes the same report.
 - Revision 2: `project` binds each module to its compile's `DIGESTS` file (`digests`, a path), or to the two digest
@@ -55,7 +59,8 @@ keep the proposed edits; enforcement runs `analyze` without it.
   {"name": ["MachCSL", "Foo"],
    "usage": "buck-out/.../MachCSL/Foo.usage",
    "resolved": "buck-out/.../MachCSL/Foo.resolved",
-   "digests": "buck-out/.../MachCSL/Foo.digests.json"}]}
+   "digests": "buck-out/.../MachCSL/Foo.digests.json",
+   "verdict": {"result": "buck-out/.../MachCSL/Foo.verdict", "spec": "buck-out/.../MachCSL/Foo.spec.json"}}]}
 ```
 
 - `usage`, `resolved`: the module's records, as Lean wrote them beside its `.olean` (`--usage`). Where a Lake pack
@@ -70,10 +75,22 @@ keep the proposed edits; enforcement runs `analyze` without it.
   `Lean.ModuleUsage.moduleDigestOf own` (src/Lean/Util/ModuleUsage.lean:263, written at :1650), the digest of the
   payload that `setLocalDigests` (:849) stores in the `.olean`, which an importer reads back as
   `State.importedModuleDigest?` (:268). Given, it must match.
+- `verdict` (optional): the usage verdict that machcsl-riscv's gate wrote for this module in this build (#5063,
+  tools/usage_cutoff/UsageVerdict.lean `usage_verdict verdict SPEC OUT`, declared by rules/lean/usage_cutoff.bzl
+  `declare_usage_decision`): `result` is its OUT, one line, `keep` or `compile: <reason>`, and `spec` its SPEC, the JSON
+  object the rule wrote for it. The line carries no digest: the gate's own inputs bind it to this build (the verdict
+  checks the records' identity against the module's identity file of this build, its header, and the current
+  projection and digests of each module of its closure, before it writes `keep`). So `project` reads the spec too, and
+  takes a `keep` only for this module and these records: the spec's `module` (Lean's string form, `«»` escapes
+  read as the gate reads them) must be the row's `name`, and its `entry` must give the `usage` and `resolved` digests
+  that bind the row's records, and, when the row names a `DIGESTS` file, that file's own digest under `digests`.
+  A `compile` line certifies nothing, as no `verdict` does.
 
 ### What `project` refuses (exit 2, with an `errors` row per module)
 
 - no `.usage` (the module was compiled with the cutoff off), no `.resolved`, or no `DIGESTS` with both entries;
+- a `verdict` whose line is neither `keep` nor `compile: <reason>`, or a `keep` whose spec names another module or
+  other records (another `usage`, `resolved` or `digests` digest in its `entry`): a verdict for other inputs;
 - a record whose bytes do not have the digest that `DIGESTS` (or the row) gives, or a `.usage` whose `moduleDigest` is
   not the given one: a stale record;
 - a `.usage` that does not parse, or whose `version` is not this toolchain's `Lean.ModuleUsage.usageVersion` (21);
@@ -88,13 +105,15 @@ the records of its compile, and the read set itself. `analyze` takes the binding
 
 ```json
 {"version": 1,
+ "names": [["Batteries", "Data", "List"], ["MachCSL", "Bar"], ["MachCSL", "Baz"]],
  "modules": [
   {"name": ["MachCSL", "Foo"],
    "usageDigest": "<sha256>:<size>", "resolvedDigest": "<sha256>:<size>",
    "moduleDigest": "0123456789abcdef0123456789abcdef",
    "complete": true, "incomplete": null,
    "imports": [["MachCSL", "Bar"]],
-   "closure": {"count": 412, "digest": "…"},
+   "closure": [0, 1, 2],
+   "verdict": null,
    "reads": [["MachCSL", "Bar"], ["Batteries", "Data", "List"]],
    "readAll": false,
    "states": [["Lean", "Parser", "parserExtension"]],
@@ -109,9 +128,10 @@ the records of its compile, and the read set itself. `analyze` takes the binding
   `sealedReadsComplete` false, or a `sealedReads` entry (reads past the seal, which no record covers).
 - `imports`: the direct imports whose `.olean` carried digests and that are not `module` files, as the compile saw
   them (the `.usage`'s `importedClosures`).
-- `closure`: the number of imported modules whose `.olean` carried digests when the module compiled (`digested`), and
-  the digest (32 hex digits, `Lean.ModuleUsage.Digest`) of their names in `Name.quickLt` order (`Enc.array`,
-  `Enc.name`).
+- `names`: every module name that a `closure` of the file lists, once each, sorted.
+- `closure`: the recorded closure, by name: the indices in `names` of the imported modules whose `.olean` carried
+  digests when the module compiled (the `.usage`'s `digested`), ascending.
+- `verdict`: `"keep"` when the row's `verdict` certified a keep of these records in this build (above), else `null`.
 - `reads`: the modules the compile read by name: `used`, `found`, `readDecls`, `readModules`, `readHeaders`, `extra`,
   and every module of the `.resolved` groups (names whose defining module the compile looked up).
 - `readAll`: the compile read every module (`foundAll`, or `resolvedAll`).
@@ -168,9 +188,14 @@ its `public import` does.
 ### What `analyze` refuses (exit 2)
 
 - a `module` entry with no read set, or two; a read-sets file with any `errors` row;
-- a read set whose `imports` are not all among the manifest's imports of that module, or, for a legacy module, whose
-  `closure` count or digest is not that of the `module` entries of the manifest's closure: the record was made against
-  another header graph;
+- a read set whose `imports` are not all among the manifest's imports of that module;
+- for a legacy module, a recorded closure (`closure`, by name) that is not the set of the `module` entries the
+  manifest's graph puts in its closure: the record was made against another header graph. With `verdict: "keep"`, the
+  current closure may be smaller than the recorded one, never larger: every module of the current closure must be in
+  the recorded closure, by name. That is the case of a module the gate kept after an upstream import cut shrank its
+  closure. The subset is checked here, by names, from the read set; the verdict is what makes a smaller closure
+  admissible at all (it certified the keep for this build's inputs), so a smaller closure without it is refused. A
+  count is never taken as evidence of a subset;
 - a read set that is not `complete`, of an analyzed module or of a module that imports one;
 - a read of a module outside the module's closure; an import that resolves nowhere; an import cycle; a `keep` that is
   not an import of its module;
@@ -236,3 +261,23 @@ without the module staying in reach. Before it reports, `analyze` checks every `
 - `keep[].carries`: one module of `Req` that the kept import carries, with `why`: `read` (the module read it),
   `consumer` (the downstream module `consumer` reads it through this import), or `unrecorded` (a toolchain module).
 - `errors[]`: `{"module": name or null, "reason": text}`.
+
+## Limits
+
+The proposals are candidates that the records support, not proofs. Each of these is a way a proposal can be wrong or
+weaker than it could be; the first is why every accepted removal must be confirmed by a real build before it lands.
+
+- Import order. Lean applies extension entries in import order (instance priority ties, notation and attribute order,
+  the last import winning where entries conflict), and removing or replacing an import changes the order of what
+  remains. The records do not say which reads depended on order. Confirm each accepted removal with a build.
+- Toolchain modules carry no usage digests (`State.hasEntries`), so no record shows what a compile read of them: every
+  toolchain module of a closure counts as read. An import that is the only path to a toolchain module is kept, or is
+  replaced by an import of that toolchain module.
+- Whole-state reads. Every compile records a read of the whole state of some extensions (the parser, macros, the
+  attribute table and others, read when imports load): every module that provides entries for one of them is needed
+  by every module that reaches it. Such modules are kept wherever they are reached.
+- Specialization-cache lookups (`specLookups`) are not needs: a removed provider makes the compiler specialize
+  locally, which changes code, not what compiles.
+- A module outside the manifest that imports an analyzed module cannot be protected: its reads are not in the
+  analysis.
+- Reach for analyzed modules is Lean's for a legacy importer (section Reach); a module-system file is not analyzed.
