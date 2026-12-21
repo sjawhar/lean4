@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks `usekey.part` files (doc/dev/usekey-part.md) against the usage keys Lake wrote.
 
-    check.py PARTS_DIR LEAN ROOT...
+    check.py [--known=GLOB=REASON]... PARTS_DIR LEAN ROOT...
 
 PARTS_DIR holds the parts that `lean --usekey` wrote (`wrap-lean.sh` names them `<n>.part`, with `<n>.args` beside
 each). Each ROOT is searched for the keys Lake wrote today (`.usekey` parts of `*.usepack` packs, wherever a pack is:
@@ -18,6 +18,7 @@ Controls, which must fail the comparison they belong to: one changed byte in the
 one in a compact segment, and the name of a join with one changed byte. The result is FAIL when a comparison fails, a
 control passes, or a check compared nothing (UNKNOWN is printed for what could not be enumerated).
 """
+import fnmatch
 import hashlib
 import json
 import os
@@ -171,8 +172,12 @@ def flip(b, at):
 
 
 def main():
-    parts_dir, lean, roots = sys.argv[1], sys.argv[2], sys.argv[3:]
-    fails, notes = [], []
+    # --known=GLOB=REASON: a key whose pack path matches GLOB and that no part joins to is listed with REASON instead of
+    # failing the check (a suite that plants a key by hand, or rewrites a module's imports while it compiles)
+    known_globs = [a[len('--known='):].split('=', 1) for a in sys.argv[1:] if a.startswith('--known=')]
+    args = [a for a in sys.argv[1:] if not a.startswith('--known=')]
+    parts_dir, lean, roots = args[0], args[1], args[2:]
+    fails, notes, known = [], [], []
     parts, bad_parts = [], 0
     for name in sorted(os.listdir(parts_dir)):
         if name.endswith('.part'):
@@ -234,8 +239,18 @@ def main():
             if not all(join(km, p) == key for p in cand):
                 notes.append(f'{where}: {len(cand) - len(good)} of {len(cand)} parts with its digests join differently')
         else:
-            fails.append(f'{where}: no part joins to its key ({len(cand)} with its digests; {cand[0]["path"]}): '
-                         + first_diff(key, join(km, cand[0])))
+            reason = next((r for g, r in known_globs if fnmatch.fnmatch(where, g)), None)
+            msg = (f'{where}: no part joins to its key ({len(cand)} with its digests; {cand[0]["path"]}): '
+                   + first_diff(key, join(km, cand[0])))
+            if reason is None:
+                fails.append(msg)
+            else:
+                known.append(f'{reason}: {msg}')
+    for g, r in known_globs:
+        if not any(k.startswith(f'{r}: ') and fnmatch.fnmatch(k[len(r) + 2:].split(':', 1)[0], g) for k in known):
+            notes.append(f'--known {g} ({r}) matched no key that differs')
+    for k in known:
+        print('known difference:', k)
     print(f'keys equal to a join {equal} of {len(keys) - no_part - other} with a part; {no_part} keys have no part; '
           f'{other} are not keys of version 24')
     if len(keys) - no_part - other == 0:
