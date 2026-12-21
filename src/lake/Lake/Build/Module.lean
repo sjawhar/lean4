@@ -2869,11 +2869,11 @@ Records the module's outputs, `arts`, which are in the cache, in the usage index
 lookup can read them: they name a `.usekey` (in their pack, or as a file before packs), the build restores artifacts
 (`restore`), as a lookup requires, and usage cutoff can apply to the module. The entry has no archive and holds
 `log` and `remote?` from the same build as its outputs. With it goes the compact record of its `.usage` that the
-pre-filter reads (`compactUsageToWrite?`), unless the index has a usable one already (`hasCompactUsage`: it has the
-current format, decodes and was made from the `.usage` the key names). The entry is named by its dependency state
-(`usageIndexName`); a record that is not usable is written again here. When this process's compile made the key
-(`KeptKey`) and the pack holds that key, the name and the compact record come from what the compile made, without
-parsing the key or reading the `.usage` again.
+pre-filter reads (`compactUsageToWrite?`): its bytes, or, for a record the build service holds, its digest, which a
+lookup fetches when it reads it (`Lake.UsagePack.compactFileBytes`, `readCompactUsage?`), unless the index has a usable
+one already (`hasCompactUsage`). The entry is named by its dependency state (`usageIndexName`); a record that is not
+usable is written again here. When this process's compile made the key (`KeptKey`) and the pack holds that key, the
+name and the compact record come from what the compile made, without parsing the key or reading the `.usage` again.
 -/
 def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleOutputArtifacts) (restore : Bool)
     (log : Log) (remote? : Option RemoteExec.Record := none) : JobM Unit := do
@@ -2898,8 +2898,6 @@ def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleO
     let some usage := arts.usagePath? | return none
     unless (arts.usepack? <|> arts.usage?).isSome do return none
     compactUsageToWrite? compact usekey usage (kept? := some (mod.name, keyHash))
-  -- a record the build service holds is not written: a lookup then reads the `.usage` (`readCandidateUsage?`)
-  let compact? := compact?.bind fun | .held bytes => some bytes | .remote _ => none
   cache.writeUsageIndex mod.pkg.cacheScope presetup.localTrace.hash name
     (toJson {arts.descrs with ltar? := none}) log compact? (remote? := remote?)
 

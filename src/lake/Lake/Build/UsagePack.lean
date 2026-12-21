@@ -144,11 +144,33 @@ through the file at `pack`, which can be a read-only link to a cache entry. -/
 public def write (pack : FilePath) (usekey? : Option ByteArray) (usage? resolved? : Option PartData) : IO Unit :=
   ModuleUsage.writeFileReplacing pack (encode usekey? usage? resolved?)
 
+/-- The first word of the usage index's file for a compact record that the build service holds (`compactFileBytes`). -/
+def compactRefMagic : String := "lake-compact-ref"
+
+/--
+The bytes of the file beside a usage-index entry for its compact usage record (`Lake.Cache.writeUsageIndex`): the
+record's own bytes, or, for a record the build service holds (`PartData.remote`), the line
+`lake-compact-ref 1 <sha256>/<size>` and a newline, which names it by the service's digest (`compactRef?`), so that a
+lookup fetches it only when it reads it. A record's own bytes start with its format's magic, never with this line.
+-/
+public def compactFileBytes : PartData → ByteArray
+  | .held bytes => bytes
+  | .remote d => s!"{compactRefMagic} 1 {d}\n".toUTF8
+
 /-- The pieces of `bytes` between the bytes `sep`, in order (empty pieces included). -/
 def splitBytes (bytes : List UInt8) (sep : UInt8) : List (List UInt8) :=
   let (cur, done) := bytes.foldl (init := ([], [])) fun (cur, done) b =>
     if b == sep then ([], cur.reverse :: done) else (b :: cur, done)
   (cur.reverse :: done).reverse
+
+/-- The build service's digest that the bytes of a compact record's file name (`compactFileBytes`), if they are such a
+line, exactly. -/
+public def compactRef? (bytes : ByteArray) : Option RemoteExec.Digest := do
+  let n := bytes.size
+  guard (n > 0 && bytes[n - 1]! == 10)
+  let [m, v, d] := splitBytes (bytes.extract 0 (n - 1)).data.toList ' '.toUInt8 | none
+  guard (m == compactRefMagic.toUTF8.data.toList && v == ['1'.toUInt8])
+  RemoteExec.Digest.ofString? (← String.fromUTF8? ⟨d.toArray⟩)
 
 /-- The number that the decimal digits `ds` write, if they are one or more decimal digits. -/
 def decimal? (ds : List UInt8) : Option Nat := do
