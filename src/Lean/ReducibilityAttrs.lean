@@ -55,9 +55,15 @@ builtin_initialize reducibilityCoreExt : PersistentEnvExtension (Name × Reducib
     mkInitial       := pure {}
     addImportedFn   := fun _ _ => pure {}
     addEntryFn      := fun (s : NameMap ReducibilityStatus) (p : Name × ReducibilityStatus) => s.insert p.1 p.2
-    exportEntriesFn := fun m =>
-      let r : Array (Name × ReducibilityStatus) := m.foldl (fun a n p => a.push (n, p)) #[]
-      r.qsort (fun a b => Name.quickLt a.1 b.1)
+    exportEntriesFnEx := fun env m =>
+      let all : Array (Name × ReducibilityStatus) := m.foldl (fun a n p => a.push (n, p)) #[]
+      let all := all.qsort (fun a b => Name.quickLt a.1 b.1)
+      -- Do not export the status of private declarations at the exported and server levels, as for
+      -- other declaration attributes: an importer at those levels cannot see them, and the private
+      -- matchers of a module's proofs (`mkMatcherAuxDefinition`) would otherwise put each proof's
+      -- matchers into the module's public `.olean`.
+      let exported := all.filter ((env.setExporting true).contains (skipRealize := false) ·.1)
+      { exported, server := exported, «private» := all }
     statsFn         := fun s => "reducibility attribute core extension" ++ Format.line ++ "number of local entries: " ++ format s.size
     -- attribute is set by `addPreDefinitions`
     asyncMode       := .async .mainEnv
