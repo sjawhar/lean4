@@ -30,6 +30,9 @@ tk_b() {
     "${3:-}" "$2" "$1" > T/B.lean
 }
 tk_files() { rd_package; tk_a; tk_z "${3:-}"; tk_b "$1" "$2"; }
+# Prints B's usage-cutoff decision of the state-1 build (`usage cutoff: decision T.B: ...`, under
+# LAKE_USAGE_CUTOFF_TRACE), so that a run shows why B compiled or was kept; never fails.
+tk_reason() { grep -E 'usage cutoff: decision T\.B: ' "$(rd_log 1)" | sed 's/^/REASON /' || echo 'REASON none for T.B'; }
 
 # The planted root-entry control (SIFT's decision on the simp key, dispatch://LINUX-2693/comment/4b4a1cd3-230f-4a58-
 # 85eb-1cab971b8cdd, item 2): a query that stops at the root of a tree still read that tree's root-level entries.
@@ -39,10 +42,10 @@ tk_files() { rd_package; tk_a; tk_z "${3:-}"; tk_b "$1" "$2"; }
 # again and now close its goal. `tk_root_hit_pre` is the same with a `↓` lemma, in the pre trie.
 tk_root_hit_s0() { tk_files simp 'myQ 3 = 3'; }
 tk_root_hit_s1() { tk_z '@[simp] theorem myQ_eq (n : Nat) : myQ n = n := rfl'; }
-tk_root_hit_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+tk_root_hit_c_check() { tk_reason; rd_compiled && rd_message 2 0 && rd_message 1; }
 tk_root_hit_pre_s0() { tk_root_hit_s0; }
 tk_root_hit_pre_s1() { tk_z '@[simp ↓] theorem myQ_eq (n : Nat) : myQ n = n := rfl'; }
-tk_root_hit_pre_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
+tk_root_hit_pre_c_check() { tk_reason; rd_compiled && rd_message 2 0 && rd_message 1; }
 #
 # The same new root-level entry in a tree that another of B's root-stopped queries ran on keeps B:
 # `tk_root_simponly`: B's `simp only [myH_eq2]` on `myQ (myG 3)` queries its own `simp only` set, whose only roots are
@@ -68,11 +71,11 @@ def w : Nat := by
 EOF
 }
 tk_root_simponly_s1() { tk_root_hit_s1; }
-tk_root_simponly_c_check() { rd_kept && rd_message 2 && rd_message 1; }
+tk_root_simponly_c_check() { tk_reason; rd_kept && rd_message 2 && rd_message 1; }
 tk_root_simproc_a() {
   tk_a
   printf '@[simp] theorem myQ_zero : myQ 0 = 0 := rfl\n@[simp] theorem myQ_one : myQ 1 = 1 := rfl\n' >> T/A.lean
 }
 tk_root_simproc_s0() { rd_package; tk_root_simproc_a; tk_z ''; tk_b simp 'myQ (myG 3) = 3'; }
 tk_root_simproc_s1() { tk_z '@[simp] theorem myQ_two : myQ 2 = 2 := rfl'; }
-tk_root_simproc_c_check() { rd_kept && rd_message 2; }
+tk_root_simproc_c_check() { tk_reason; rd_kept && rd_message 2; }
