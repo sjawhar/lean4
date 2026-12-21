@@ -4,7 +4,10 @@
 # that N never reads?
 # Prints one line `R24-RESULT: ...`. Exits 1 when N is kept (the gap), 0 when the cutoff rebuilds N.
 source ../common.sh
-rm -rf T .lake lake-manifest.json T.lean ./*.out
+# Every file the test writes is removed when it ends, a failed run included
+clean() { rm -rf T .lake lake-manifest.json T.lean lakefile.toml ./*.out; }
+clean
+trap clean EXIT
 mkdir -p T
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 cat > lakefile.toml <<'EOF'

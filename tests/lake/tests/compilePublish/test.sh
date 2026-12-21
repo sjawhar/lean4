@@ -5,6 +5,9 @@
 source ../common.sh
 
 ./clean.sh
+# the driver's work trees (`work-*`) and the scheduling library, which a failed run leaves too, are removed when the
+# test ends
+trap ./clean.sh EXIT
 if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: the race is scheduled with an LD_PRELOAD library (Linux only)"
   exit 0

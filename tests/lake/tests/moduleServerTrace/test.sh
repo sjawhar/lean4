@@ -2,6 +2,8 @@
 source ../common.sh
 
 ./clean.sh
+# `Test/A.lean` is generated (`gen_a`): it is removed when the test ends, a failed run included
+trap 'rm -f Test/A.lean produced*' EXIT
 
 # ---
 # An importer's trace holds an import's `.olean.server` and IR exactly when the importer loads them

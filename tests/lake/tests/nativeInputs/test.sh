@@ -5,6 +5,8 @@
 source ../common.sh
 
 ./clean.sh
+# the driver's work trees (`work-*`), which a failed run leaves too, are removed when the test ends
+trap ./clean.sh EXIT
 if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: native actions inherit Lake's environment on Windows, and macOS's compiler may ignore SOURCE_DATE_EPOCH"
   exit 0
