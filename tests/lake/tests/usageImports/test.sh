@@ -82,6 +82,29 @@ run_cmd do
   unless entry.isSome do
     throwError "the deprecation entry of T.Deprecated is required"
 EOF
+# An observed header (review-usage-imports.md P1-2): T.HeaderConsumer reads T.A's imports from the environment's
+# header, and keeps its own path to T.X; T.A's import of T.X, unread by T.A, must stay
+cat > T/HeaderConsumer.lean <<'EOF'
+import Lean
+import T.X
+import T.A
+open Lean Elab Command in
+run_cmd do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `T.A
+    | throwError "T.A is absent"
+  let imports := env.header.moduleData[i.toNat]!.imports
+  unless imports.any (fun imp => imp.module == `T.X) do
+    throwError "T.A must import T.X directly"
+EOF
+# Provider order (P1-3): T.PickConsumer reads Pick's instances, of equal priority, from T.PickA and T.PickB, in that
+# order; the umbrella reaches both in the other order, so dropping both direct imports would pick another instance
+printf 'class Pick where\n  val : Nat\n' > T/Pick.lean
+printf 'import T.Pick\ninstance pickA : Pick := ⟨1⟩\n' > T/PickA.lean
+printf 'import T.Pick\ninstance pickB : Pick := ⟨2⟩\n' > T/PickB.lean
+printf 'import T.PickB\nimport T.PickA\ndef pickMarker : Nat := 0\n' > T/PickUmbrella.lean
+printf 'import T.PickA\nimport T.PickB\nimport T.PickUmbrella\n' > T/PickConsumer.lean
+printf 'example : Pick.val (self := inferInstance) = 2 := rfl\nexample : pickMarker = 0 := rfl\n' >> T/PickConsumer.lean
 test_run build
 
 ALL="T.X T.Y T.A T.B T.Clean T.Unused T.Overlap T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down"
@@ -302,6 +325,20 @@ cp rs4.json rs4-root.json
 test_cmd $FIX rootscope rs4-root.json T.UmbMid
 test_status 1 usage-imports analyze --manifest umb.json --readsets rs4-root.json --out umb-root-report.json
 test_cmd cmp umb-report.json umb-root-report.json
+
+# P1-2: T.A's header is read by T.HeaderConsumer, so none of T.A's imports may change
+test_cmd $FIX chunk chunk7.json T.X T.A T.HeaderConsumer
+test_status 0 usage-imports project --manifest chunk7.json --out rs7.json
+test_cmd $FIX manifest hdr.json T.A T.X T.A T.HeaderConsumer
+test_status 0 usage-imports analyze --manifest hdr.json --readsets rs7.json --out hdr-report.json
+test_cmd $FIX expect hdr-report.json clean 1 'T.A unchanged=yes keep=T.X/T.X/unchanged'
+# P1-3: removing T.PickA and T.PickB would reverse the order of Pick's providers, so T.PickConsumer's edit is refused
+test_cmd $FIX chunk chunk8.json T.Pick T.PickA T.PickB T.PickUmbrella T.PickConsumer
+test_status 0 usage-imports project --manifest chunk8.json --out rs8.json
+test_cmd $FIX manifest pick.json T.PickConsumer T.Pick T.PickA T.PickB T.PickUmbrella T.PickConsumer
+test_status 0 usage-imports analyze --manifest pick.json --readsets rs8.json --out pick-report.json
+test_cmd $FIX expect pick-report.json clean 1 \
+  'T.PickConsumer unchanged=yes keep=T.PickA/T.PickA/unchanged,T.PickB/T.PickB/unchanged,T.PickUmbrella/T.PickUmbrella/unchanged'
 
 # The genuine body read keeps T.Deprecated, beside `import Lean`, which no other import reaches
 test_cmd $FIX chunk chunk6.json T.Deprecated T.UseDeprecated
