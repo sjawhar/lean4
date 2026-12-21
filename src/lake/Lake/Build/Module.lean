@@ -3079,8 +3079,12 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     timedStep mod.name "fin.arts.inSlot" <| mod.computeArtifacts presetup.isModule presetup.postponeCompile
   if !usage then
     return (arts, ← timedStep mod.name "fin.retrace" <| mod.retrace presetup s)
-  let matchesDigest (ext : String) (bytes : ByteArray) :=
-    (record.outputs.get? ext).any fun o => bytes.size == o.digest.size && (sha256Bytes bytes).hex == o.digest.hash
+  -- The part's bytes must be the ones the run's record names: their SHA-256 begins with `Digest.ofBytes` of them (the
+  -- first 128 bits of SHA-256, which Lean's runtime computes)
+  let partNamed (bytes : ByteArray) : IO Bool := do
+    let d ← IO.lazyPure fun _ => ModuleUsage.Digest.ofBytes bytes
+    return (record.outputs.get? remoteUsekeyPartName).any fun o =>
+      bytes.size == o.digest.size && o.digest.hash.startsWith d.hex
   let (depTrace, traced) ← match ← timedStep mod.name "fin.retrace" <| mod.retraceInputs presetup s with
     | .ok trace => pure (trace, true)
     | .error why => do
@@ -3099,7 +3103,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     unless traced do return none
     let some inputs := inputs? | return none
     let .ok part ← (IO.FS.readBinFile mod.usekeyPartFile).toBaseIO | return none
-    unless ← timedStep mod.name "fin.partDigest" (do return matchesDigest remoteUsekeyPartName part) do return none
+    unless ← timedStep mod.name "fin.partDigest" (partNamed part) do return none
     -- the compact record is kept for the usage index only where `Module.indexUsage` takes it (`cacheRemoteOutputs`)
     let indexed := !presetup.isModule && !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
       (← mod.pkg.restoreAllArtifacts)
