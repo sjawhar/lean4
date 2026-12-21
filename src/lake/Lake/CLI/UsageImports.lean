@@ -88,6 +88,9 @@ structure Problem where
 def Problem.toJson (p : Problem) : Json :=
   Json.mkObj [("module", p.module?.elim .null nameJson), ("reason", .str p.reason)]
 
+/-- The problem `reason` of module `m`. -/
+def Problem.of (m : Name) (reason : String) : Problem := { module? := some m, reason }
+
 /-- Writes `text` to `out?`, or to standard output. -/
 def emit (out? : Option FilePath) (text : String) : IO Unit :=
   match out? with
@@ -438,14 +441,13 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         return (← nameOfJson (← field p "module"), (← field p "reason").getStr?.toOption.getD "")
       for (m, _) in pins do
         unless imports.any (·.module == m) do
-          problems := problems.push { module? := some name,
-            reason := s!"its keep names {m}, which is not among its effective imports" }
+          problems := problems.push (.of name s!"its keep names {m}, which is not among its effective imports")
       index := index.insert name nodes.size
       nodes := nodes.push { name, toolchain := false, isModule, analyze, imports, entry? := some k, pins }
     | "toolchain" =>
       index := index.insert name nodes.size
-      nodes := nodes.push { name, toolchain := true, isModule := false, analyze := false, imports := #[],
-        entry? := some k }
+      nodes := nodes.push
+        { name, toolchain := true, isModule := false, analyze := false, imports := #[], entry? := some k }
     | k => throw <| IO.userError s!"{name}: unknown kind `{k}` in the manifest"
   let lib? ← toolchainLibDir?
   let headerOf (m : Name) : IO (Except String (Bool × Array Imp)) := do
@@ -463,7 +465,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       match ← headerOf nodes[i]!.name with
       | .ok (isModule, imports) => nodes := nodes.modify i fun nd => { nd with isModule, imports }
       | .error e =>
-        problems := problems.push { module? := some nodes[i]!.name, reason := s!"it is a toolchain module, and {e}" }
+        problems := problems.push (.of nodes[i]!.name s!"it is a toolchain module, and {e}")
         continue
     for imp in nodes[i]!.imports do
       unless index.contains imp.module do
@@ -471,11 +473,11 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         | .ok (isModule, imports) =>
           headed := headed.insert nodes.size
           index := index.insert imp.module nodes.size
-          nodes := nodes.push { name := imp.module, toolchain := true, isModule, analyze := false, imports,
-            entry? := none }
+          nodes := nodes.push
+            { name := imp.module, toolchain := true, isModule, analyze := false, imports, entry? := none }
         | .error e =>
-          problems := problems.push { module? := some nodes[i]!.name,
-            reason := s!"it imports {imp.module}, which is not in the manifest, and {e}" }
+          problems := problems.push
+            (.of nodes[i]!.name s!"it imports {imp.module}, which is not in the manifest, and {e}")
   unless problems.isEmpty do return { problems }
   let n := nodes.size
   -- Each node's imports, as node indices, each once, in header order
@@ -501,8 +503,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
           state := state.set! w 1
           stack := stack.push (w, 0)
         else if state[w]! == 1 then
-          return { problems := #[{ module? := some nodes[v]!.name,
-            reason := s!"its import of {nodes[w]!.name} closes an import cycle" }] }
+          return { problems := #[.of nodes[v]!.name s!"its import of {nodes[w]!.name} closes an import cycle"] }
       else
         stack := stack.pop
         state := state.set! v 2
@@ -532,8 +533,8 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   for (path, j) in sets do
     let rows ← IO.ofExcept <| modulesOf "read-sets file" path j
     for e in (j.getObjValD "errors").getArr?.toOption.getD #[] do
-      problems := problems.push { module? := (e.getObjValD "module" |> nameOfJson).toOption,
-        reason := s!"{path}: {(e.getObjValD "reason").getStr?.toOption.getD e.compress}" }
+      problems := problems.push ⟨(e.getObjValD "module" |> nameOfJson).toOption,
+        s!"{path}: {(e.getObjValD "reason").getStr?.toOption.getD e.compress}"⟩
     for r in rows do
       let (name, rs) ← IO.ofExcept <| ReadSet.ofJson r
       let some i := index[name]? | continue
@@ -546,30 +547,28 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   for i in [0:n] do
     let nd := nodes[i]!
     if nd.analyze && nd.isModule && !nd.toolchain then
-      unsupported := unsupported.push { module? := some nd.name,
-        reason := "it is a module-system file: lake usage-imports proposes edits for legacy files only" }
+      unsupported := unsupported.push
+        (.of nd.name "it is a module-system file: lake usage-imports proposes edits for legacy files only")
     if nd.toolchain then continue
     match readSets[i]! with
-    | none => problems := problems.push { module? := some nd.name, reason := "no read set" }
+    | none => problems := problems.push (.of nd.name "no read set")
     | some rs =>
       if !isLegacy i then continue
       let names := nd.imports.map (·.module)
       for m in rs.imports do
         unless names.contains m do
-          problems := problems.push { module? := some nd.name,
-            reason := s!"its record's direct import {m} is not among the manifest's imports of it" }
+          problems := problems.push
+            (.of nd.name s!"its record's direct import {m} is not among the manifest's imports of it")
       -- The modules with digests in its closure, as its compile saw them (`digested`)
       let ds := (clo[i]!.toArrayDesc.filter (!nodes[·]!.toolchain)).map (nodes[·]!.name) |>.qsort Name.quickLt
       unless ds.size == rs.closureCount && (namesDigest ds).hex == rs.closureDigest do
-        problems := problems.push { module? := some nd.name,
-          reason := s!"its record's closure ({rs.closureCount} modules with digests) is not the manifest's \
-            ({ds.size}): the record was made against another header graph" }
+        problems := problems.push (.of nd.name s!"its record's closure ({rs.closureCount} modules with digests) \
+          is not the manifest's ({ds.size}): the record was made against another header graph")
       for m in rs.reads do
         unless (index[m]?.map clo[i]!.get).getD false do
-          problems := problems.push { module? := some nd.name, reason := s!"it reads {m}, which is not in its closure" }
+          problems := problems.push (.of nd.name s!"it reads {m}, which is not in its closure")
       if mutable[i]! && !rs.complete then
-        problems := problems.push { module? := some nd.name,
-          reason := s!"its usage record is incomplete: {rs.incomplete}" }
+        problems := problems.push (.of nd.name s!"its usage record is incomplete: {rs.incomplete}")
   unless problems.isEmpty do return { problems := problems ++ unsupported }
   -- The providers of each key
   let mut provStates : Std.HashMap Name Bits := {}
@@ -659,8 +658,8 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       if final.contains r then continue
       match carriers.find? (clo[·]!.get r) with
       | none =>
-        internal := internal.push { module? := some nodes[i]!.name,
-          reason := s!"internal: no proposed import of it reaches {nodes[r]!.name}, which it needs" }
+        internal := internal.push
+          (.of nodes[i]!.name s!"internal: no proposed import of it reaches {nodes[r]!.name}, which it needs")
       | some a =>
         if mutable[a]! then
           props := props.modify a fun p? => some ((p?.getD (Bits.zeros n)).set r)
@@ -680,8 +679,8 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     let some need := needs[j]! | continue
     let lost := need.diff fclo[j]!
     if let some r := lost.toArrayDesc[0]? then
-      internal := internal.push { module? := some nodes[j]!.name,
-        reason := s!"internal: the proposed imports lose {nodes[r]!.name}, which it needs" }
+      internal := internal.push
+        (.of nodes[j]!.name s!"internal: the proposed imports lose {nodes[r]!.name}, which it needs")
   unless internal.isEmpty do return { problems := internal ++ unsupported }
   -- The rows, in manifest order
   let analyzedEntries := (Array.range n).filter (fun j => nodes[j]!.analyze && !nodes[j]!.toolchain)
