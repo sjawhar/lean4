@@ -173,13 +173,24 @@ printf '{"version":1,"modules":[%s]}\n' "$entry" > version.json
 test_status 2 usage-imports project --manifest version.json --out version-rs.json
 test_cmd $FIX errors version-rs.json T.X 'version'
 
-# An incomplete record is projected and marked; `analyze` refuses it for an analyzed module
-entry=$($FIX plain noskip T.Clean noskip)
+# An incomplete record (`noskip`: F0 has 7 such compiles in 9313) is projected and marked, and its module counts as
+# reading its whole closure: T.Unused keeps T.Y, which its complete record shows unread
+entry=$($FIX plain noskip T.Unused noskip)
 printf '{"version":1,"modules":[%s]}\n' "$entry" > noskip.json
 test_status 0 usage-imports project --manifest noskip.json --out noskip-rs.json
-test_status 2 usage-imports analyze --manifest clean.json --readsets noskip-rs.json --readsets rs1.json \
-  --readsets rs2.json --readsets rs3.json --out noskip-report.json
-test_cmd $FIX errors noskip-report.json T.Clean 'incomplete'
+test_cmd $FIX chunk chunk-xy.json T.X T.Y
+test_status 0 usage-imports project --manifest chunk-xy.json --out rs-xy.json
+test_cmd $FIX chunk chunk-unused.json T.Unused
+test_status 0 usage-imports project --manifest chunk-unused.json --out rs-unused.json
+test_cmd $FIX manifest unused.json T.Unused T.X T.Y T.Unused
+test_status 1 usage-imports analyze --manifest unused.json --readsets rs-unused.json --readsets rs-xy.json \
+  --out unused-report.json
+test_cmd $FIX expect unused-report.json findings 1 \
+  'T.Unused remove=T.Y keep=T.X/T.X/read,Std.Data.HashMap/Std.Data.HashMap/*'
+test_status 0 usage-imports analyze --manifest unused.json --readsets noskip-rs.json --readsets rs-xy.json \
+  --out noskip-report.json
+test_cmd $FIX expect noskip-report.json clean 1 \
+  'T.Unused incomplete=yes keep=T.X/T.X/incomplete,T.Y/T.Y/incomplete,Std.Data.HashMap/Std.Data.HashMap/incomplete'
 
 # A read set made against another header graph: the manifest gives T.Clean an import its compile did not have
 cp clean.json moved.json

@@ -176,7 +176,7 @@ def expect(argv):
         for k in r['keep']:
             dotted(k['import'])
             dotted(k['carries'])
-            assert k['why'] in ('read', 'consumer', 'unrecorded', 'exported'), k
+            assert k['why'] in ('read', 'consumer', 'unrecorded', 'exported', 'incomplete'), k
             assert (k['consumer'] is None) == (k['why'] != 'consumer'), k
             if k['consumer'] is not None:
                 dotted(k['consumer'])
@@ -216,7 +216,7 @@ def expect(argv):
 
 def check_row(r, spec):
     mod, *fields = spec.split(' ')
-    want = {'status': None, 'remove': '', 'add': '', 'keep': '', 'pinned': ''}
+    want = {'status': None, 'remove': '', 'add': '', 'keep': '', 'pinned': '', 'incomplete': ''}
     for f in fields:
         k, v = f.split('=', 1)
         want[k] = v
@@ -243,6 +243,9 @@ def check_row(r, spec):
     got_pinned = sorted(dotted(p['import']) for p in r['pinned'])
     exp_pinned = sorted(x for x in want['pinned'].split(',') if x)
     assert got_pinned == exp_pinned, f'{mod}: pinned {got_pinned}, expected {exp_pinned}'
+    if r.get('status') != 'unsupported':
+        assert (r['incomplete'] is not None) == (want['incomplete'] == 'yes'), \
+            f'{mod}: incomplete {r["incomplete"]!r}, expected {"a reason" if want["incomplete"] else "none"}'
     status = want['status'] or ('findings' if exp_remove or exp_add else 'clean')
     assert r['status'] == status, f'{mod}: status {r["status"]}, expected {status}'
 
