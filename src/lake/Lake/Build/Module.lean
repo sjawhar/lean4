@@ -2827,10 +2827,11 @@ Records the module's outputs, `arts`, which are in the cache, in the usage index
 lookup can read them: they name a `.usekey` (in their pack, or as a file before packs), the build restores artifacts
 (`restore`), as a lookup requires, and usage cutoff can apply to the module. The entry has no archive and holds
 `log` and `remote?` from the same build as its outputs. With it goes the compact record of its `.usage` that the
-pre-filter reads (`compactUsageToWrite?`, from this process's parse of that `.usage` when its compile made the key),
-unless the index has a usable one already (`hasCompactUsage`: it has the current format, decodes and was made from the
-`.usage` the key names). The entry is named by its dependency state
-(`usageIndexName`); a record that is not usable is written again here.
+pre-filter reads (`compactUsageToWrite?`), unless the index has a usable one already (`hasCompactUsage`: it has the
+current format, decodes and was made from the `.usage` the key names). The entry is named by its dependency state
+(`usageIndexName`); a record that is not usable is written again here. When this process's compile made the key
+(`KeptKey`) and the pack holds that key, the name and the compact record come from what the compile made, without
+parsing the key or reading the `.usage` again.
 -/
 def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleOutputArtifacts) (restore : Bool)
     (log : Log) (remote? : Option RemoteExec.Record := none) : JobM Unit := do
@@ -2846,13 +2847,15 @@ def Module.indexUsage (mod : Module) (presetup : ModulePreSetup) (arts : ModuleO
     | none, none => return
   unless (← mod.usageIndexApplies presetup) do return
   let cache ← getLakeCache
-  let name ← usageIndexName usekey keyHash
+  let name ← match ← keptIndexName? mod.name keyHash with
+    | some name => pure name
+    | none => usageIndexName usekey keyHash
   let compact := Cache.usageIndexCompactFile <|
     cache.usageIndexFile mod.pkg.cacheScope presetup.localTrace.hash name
   let compact? ← id do
     let some usage := arts.usagePath? | return none
     unless (arts.usepack? <|> arts.usage?).isSome do return none
-    compactUsageToWrite? compact usekey usage
+    compactUsageToWrite? compact usekey usage (kept? := some (mod.name, keyHash))
   cache.writeUsageIndex mod.pkg.cacheScope presetup.localTrace.hash name
     (toJson {arts.descrs with ltar? := none}) log compact? (remote? := remote?)
 

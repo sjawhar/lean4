@@ -2475,17 +2475,33 @@ def UsageSidecar.resolvedUnchanged (usage : UsageSidecar) (presetup : ModulePreS
   usage.kernelDisjoint presetup hashes importArts changed
 
 /--
-The `.usage` records this process's compiles wrote a key for, as `Module.writeUsekey` parsed them, by the digest of
-their bytes (`ModuleUsage.Digest.ofBytes`, the `usage` field of the key): the usage index's compact record of one is
-made from here (`compactUsageToWrite?`), not from a second parse. An entry is removed when it is taken, and all are
-dropped once `maxParsedUsages` wait, so that compiles whose outputs no index takes cannot keep their records for the
-whole build.
+What `Module.writeUsekey` made of a compile of this process whose outputs the usage index records next
+(`Module.indexUsage`): the hash of the key's bytes (`Hash.ofByteArray`), the name of the compile's usage-index entry
+(`usageIndexName` of those bytes: the hash of the key without its `input`), and the `.usage` it parsed, with the
+digest of its bytes (the key's `usage`). The index takes them instead of reading and parsing the key and the `.usage`
+again, once it has checked that the key in the module's pack has that hash.
 -/
-builtin_initialize parsedUsages : Std.Mutex (Std.HashMap ModuleUsage.Digest UsageSidecar) ←
-  Std.Mutex.new {}
+structure KeptKey where
+  keyHash : Hash
+  indexName : Hash
+  usageDigest : ModuleUsage.Digest
+  usage : UsageSidecar
 
-/-- How many entries `parsedUsages` holds at most. -/
-def maxParsedUsages : Nat := 64
+/--
+The keys this process's compiles made (`KeptKey`), by module: an entry is removed when the usage index takes its
+compact record (`compactUsageToWrite?`), and all are dropped once `maxKeptKeys` wait, so that compiles whose outputs no
+index takes cannot keep their records for the whole build.
+-/
+builtin_initialize keptKeys : Std.Mutex (Std.HashMap Name KeptKey) ← Std.Mutex.new {}
+
+/-- How many entries `keptKeys` holds at most. -/
+def maxKeptKeys : Nat := 64
+
+/-- The name of the usage-index entry (`usageIndexName`) of module `m`'s compile in this process, if
+`Module.writeUsekey` made its key and the key's bytes have the hash `keyHash` (`KeptKey`). -/
+public def keptIndexName? (m : Name) (keyHash : Hash) : BaseIO (Option Hash) := do
+  let k? ← keptKeys.atomically (return (← get)[m]?)
+  return k?.bind fun k => if k.keyHash == keyHash then some k.indexName else none
 
 /-- `none`, for `Module.writeUsekey`, after logging why `mod` gets no key under `LAKE_USAGE_CUTOFF_TRACE` with verbose
 output, in the form of the decision lines (`usage cutoff: key M: none: REASON`): a module without a key compiles
@@ -2516,8 +2532,8 @@ Another workspace can rebuild that dependency while this module compiles, so a m
 it can have an ordinary key by the time the compile ends; the key is made only when neither the state the compile read
 nor the state now has an untrusted closure module. The key also records `inputHash?`, the input hash of the compile,
 so that a build that later keeps these outputs for another input can name the compile that made them
-(`queueRemoteAlias`). With `keepParsed`, it keeps the `.usage` it read for the usage index when it makes the key
-(`parsedUsages`), so that the index does not parse it again (`Module.indexUsage`).
+(`queueRemoteAlias`). With `keepParsed`, it keeps what the usage index reads of the compile, the key's hash and entry
+name and the `.usage` it parsed (`KeptKey`), so that the index does not read and parse them again (`Module.indexUsage`).
 `usageBytes?` supplies the exact bytes already checked against the service's digest. The key
 requires matching source stamps from before the source was hashed and after the compile
 (`sourceKeyMetadata?`), even if the old bytes were restored.
@@ -2576,12 +2592,16 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     ("importer", usage.importerJson)
   ]
   let key := Json.mkObj <| fields ++ (inputHash?.map fun h => ("input", toJson h.hex)).toList
+  let bytes := key.compress.toUTF8
   if keepParsed then
+    let keyHash := Hash.ofByteArray bytes
+    -- `usageIndexName` of `bytes`: the hash of the key without its `input`, which `fields` is
+    let indexName := if inputHash?.isSome then Hash.ofString (Json.mkObj fields).compress else keyHash
     -- a few entries at most: `Module.indexUsage` takes each one after the module's build, unless the build fails or
-    -- does not cache; an entry no build takes is dropped at the next insert past `maxParsedUsages`
-    parsedUsages.atomically <| modify fun m =>
-      (if m.size ≥ maxParsedUsages then {} else m).insert usageDigest usage
-  return some key.compress.toUTF8
+    -- does not cache; an entry no build takes is dropped at the next insert past `maxKeptKeys`
+    keptKeys.atomically <| modify fun m =>
+      (if m.size ≥ maxKeptKeys then {} else m).insert mod.name {keyHash, indexName, usageDigest, usage}
+  return some bytes
 
 /-- What a stale module's usage records say about it (`Module.usageVerdict`). -/
 public inductive UsageVerdict
@@ -3098,16 +3118,21 @@ public def hasCompactUsage (compactFile usekeyFile : FilePath) : BaseIO Bool := 
 The compact record (`PrefilterUsage.encode`) of the `.usage` at the sidecar path `usageFile` (`Lake.UsagePack`) that
 `Module.indexUsage` writes beside its usage index entry, or `none` when the index has a usable one at `compactFile` for
 the compile whose `.usekey` is at `usekeyFile` (`hasCompactUsage`), or the `.usage` cannot be read or parsed, or has
-another format version (the record is then never read in its place). The record is made from this process's parse of
-that `.usage` (`parsedUsages`, by the digest of its bytes), which it removes, if there is one, else from a parse of its
-bytes.
+another format version (the record is then never read in its place). With `kept?`, module `m` and the hash of that
+key's bytes, the record is made from the `.usage` this process's compile of `m` parsed when it made that key
+(`KeptKey`, which it removes), without reading the `.usage` again, if the key it made has that hash.
 -/
-public def compactUsageToWrite? (compactFile usekeyFile usageFile : FilePath) : BaseIO (Option ByteArray) := do
+public def compactUsageToWrite? (compactFile usekeyFile usageFile : FilePath)
+    (kept? : Option (Name × Hash) := none) : BaseIO (Option ByteArray) := do
+  if let some (m, keyHash) := kept? then
+    if let some k ← keptKeys.atomically (modifyGet fun s => (s[m]?, s.erase m)) then
+      if k.keyHash == keyHash then
+        if (← hasCompactUsage compactFile usekeyFile) then return none
+        return k.usage.toPrefilter.encode k.usageDigest
   let .ok (some bytes) ← (UsagePack.readSidecarBytes? usageFile).toBaseIO | return none
   let usage := ModuleUsage.Digest.ofBytes bytes
-  let parsed? ← parsedUsages.atomically (modifyGet fun m => (m[usage]?, m.erase usage))
   if (← hasCompactUsage compactFile usekeyFile) then return none
-  let some parsed := parsed? <|> (UsageSidecar.parse? bytes).toOption.join | return none
+  let some parsed := (UsageSidecar.parse? bytes).toOption.join | return none
   return parsed.toPrefilter.encode usage
 
 /--
