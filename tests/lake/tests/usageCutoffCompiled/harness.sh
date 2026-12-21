@@ -4,6 +4,7 @@
 # `CASES` runs a chosen subset instead.
 source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/reads.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/treekeys.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/modules.sh"
 # With `MODULE_FIXTURES=1` every Lean file a case writes is made a `module` file (`modulize.py`) right after the case
 # writes a state's files, the cases `module-exceptions.txt` lists are skipped, and those `module-xfail.txt` lists are
