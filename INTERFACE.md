@@ -9,7 +9,11 @@ Changes:
   (`orderedClasses`), and a read set without the field keeps every class read checked. A class whose every search the
   compile's local instances answered, without trying a global candidate, cannot see a reorder of its providers
   (section The rule, step 5, which lists every code path that reaches the order). Format numbers are allocated by line
-  (section `project`). The heartbeat budget is a stated boundary (section Limits).
+  (section `project`). The heartbeat budget is a stated boundary (section Limits). A whole-state read of
+  `namespacesExt` keeps the order check, which Revision 13 had waived: `getNamespaces` enumerates the namespaces in an
+  order that the order of their providers decides (review-usage-imports-r3.md R3-1); only its scoped reads, one
+  namespace looked up, stay exempt. On F0, no compile of 9313 reads that whole state (Job
+  `usage-imports-f0imports-pw2mq`'s read sets), so the change freezes no module there.
 - Revision 15: no file or rule changes; section Limits names what a module can do with the import-bookkeeping token.
 - Revision 14: no file or rule changes. The readers that record a read as import bookkeeping moved out of Lean's core
   modules into `Lean.Compiler.ImportBookkeeping` and `Lean.Elab.ImportBookkeeping`, gated by a private token, so that
@@ -330,9 +334,14 @@ Removals are decided jointly over the whole graph, downstream before upstream, i
    closure, the order in which Lean discovers the providers of that key is computed before and after the plan with
    Lean's import discovery over the described headers (`Lean.importModulesDescribed`: `importModulesCore`'s discovery,
    beside it, with a header reader in place of the files, and `ImportState.discoveryOrder`): an added import goes after
-   the module's remaining imports, in name order. Reads of `namespacesExt` are not checked: its imported state joins its
-   providers' entries commutatively, a namespace being public when any provider makes it public
-   (src/Lean/Namespace.lean:41-46). Where an order differs, take the first two providers whose places differ; every
+   the module's remaining imports, in name order. Scoped reads of `namespacesExt` are not checked: each looks one
+   namespace up (`isNamespace`, `registerNamespace`, src/Lean/Namespace.lean:64-75), and the entry it finds joins its
+   providers' commutatively, a namespace being public when any provider makes it public (:41-46). A whole-state read of
+   it is checked: `Environment.getNamespaces` (:77-79), its one public reader that enumerates, iterates the imported
+   hash map, whose order within a bucket is the order of the providers (review-usage-imports-r3.md R3-1; the Lake test
+   `usageImports`, `T.NsEnumUse`). Every whole-state read of it that the record names is checked so; a read that no
+   recorder names is the first limit (section Limits). Where an order differs, take the first two providers whose
+   places differ; every
    analyzed module of `N`'s closure, and `N`, whose plan adds or removes an import that reaches one of them becomes
    `unchanged` (every one whose imports the plan changes, if none does), and the plan is made again from step 1.
 
