@@ -2874,7 +2874,7 @@ def Module.buildLean
       -- writes `<dir>/<module>.started` and waits for `<dir>/<module>.go`); `LAKE_TEST_HOLD_AFTER` goes to `lean` as
       -- `LEAN_TEST_HOLD_AFTER`, which holds the compile after it observes a path (`lean_io_record_observe`)
       let holdDir? := (← IO.getEnv "LAKE_TEST_HOLD_DIR").map FilePath.mk
-      let holdAfter := (← IO.getEnv "LAKE_TEST_HOLD_AFTER").map (#[("LEAN_TEST_HOLD_AFTER", ·)]) |>.getD #[]
+      let holdAfter := (← IO.getEnv "LAKE_TEST_HOLD_AFTER").map (fun v => #[("LEAN_TEST_HOLD_AFTER", v)]) |>.getD #[]
       withJobBuildSlot do
         if let some dir := holdDir? then
           if ← (dir / s!"{mod.name}.hold").pathExists then

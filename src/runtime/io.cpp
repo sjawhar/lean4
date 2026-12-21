@@ -203,11 +203,12 @@ static bool read_record_active() {
 }
 
 /* The test hook `LEAN_TEST_HOLD_AFTER=<spelling>=<gate>[;<spelling>=<gate>…]`: after the record holds an observation
-   of `<spelling>` (absolute, as the record spells it), the thread blocks until the file `<gate>` exists, with plain
-   `stat` calls the record does not see, and first writes the file `<gate>.waiting` the same way, so that a test knows
-   the compile is held. The hook only waits: it hides no observation, and the observation before it is recorded
-   already. The runtime reads the variable once, at startup, and removes it from its environment, so that no Lean code
-   reads it (Lake passes it to `lean` from its own `LAKE_TEST_HOLD_AFTER`, outside the module's key). */
+   whose spelling (absolute, as the record spells it) is `<spelling>` or ends in `/<spelling>`, the thread blocks until
+   the file `<gate>` exists, with plain `stat` calls the record does not see, and first appends its process ID and a
+   newline to the file `<gate>.waiting` the same way, so that a test knows the compile is held (and which process holds
+   it). The hook only waits: it hides no observation, and the observation before it is recorded already. The runtime
+   reads the variable once, at startup, and removes it from its environment, so that no Lean code reads it (Lake passes
+   it to `lean` from its own `LAKE_TEST_HOLD_AFTER`, outside the module's key). */
 static std::vector<std::pair<std::string, std::string>> & read_record_holds() {
     static std::vector<std::pair<std::string, std::string>> holds = [] {
         std::vector<std::pair<std::string, std::string>> r;
@@ -235,10 +236,18 @@ static std::vector<std::pair<std::string, std::string>> & read_record_holds() {
 static void read_record_hold(std::string const & spelling) {
 #ifndef LEAN_WINDOWS
     for (auto const & h : read_record_holds()) {
-        if (h.first != spelling) continue;
+        std::string const & s = h.first;
+        bool match = spelling == s || (spelling.size() > s.size() && spelling[spelling.size() - s.size() - 1] == '/' &&
+                                       spelling.compare(spelling.size() - s.size(), s.size(), s) == 0);
+        if (!match) continue;
         std::string marker = h.second + ".waiting";
-        int fd = ::open(marker.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
-        if (fd != -1) ::close(fd);
+        int fd = ::open(marker.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+        if (fd != -1) {
+            std::string line = std::to_string(static_cast<long long>(getpid())) + "\n";
+            ssize_t written = ::write(fd, line.data(), line.size());
+            (void)written;
+            ::close(fd);
+        }
         struct stat st;
         while (::stat(h.second.c_str(), &st) != 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
