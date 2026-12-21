@@ -1892,6 +1892,11 @@ structure UsekeyPartView where
   specKeys : Array (Digest × Name)
   /-- The digest of the view's compiler-table record (`TableRecord.digest`). -/
   table : Digest
+  /-- The parts of each own constant (LINUX-4034, the `.usage`'s `ownParts`), in `own`'s order; empty for a `module`
+  file's exported view, as Lake's `ImporterView` has none there. -/
+  ownParts : Array (Name × Digest) := #[]
+  /-- The module's closure parts (LINUX-4034, the `.usage`'s `closureParts`): the private view's only. -/
+  closureParts? : Option (Digest × Array Digest) := none
 
 /-- A row of the `.usage`'s `closureFlat` as the part of the key takes it (`writeUsekeyPart`): the module, whether the
 compile loaded it with data, with its IR, and with its private part (`importAll`), the digest of its header's imports
@@ -1943,6 +1948,8 @@ fields keep the `.usage`'s order. -/
 private def importerViewJsonOf (d : UsekeyPartData) (v : UsekeyPartView) (importedClosures : Array (Name × Digest)) :
     String := Id.run do
   let mut out := digestJsonInto "{\"closure\":" d.closure
+  if let some (o, ts) := v.closureParts? then
+    out := (arrayJsonInto ((digestJsonInto (out ++ ",\"closureParts\":[") o).push ',') ts digestJsonInto).push ']'
   out := arrayJsonInto (out ++ ",\"extDecls\":") v.ext.extDecls twoNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"extInsts\":") v.ext.extInsts nameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"extMods\":") v.ext.extMods nameDigestJsonInto
@@ -1953,6 +1960,7 @@ private def importerViewJsonOf (d : UsekeyPartData) (v : UsekeyPartView) (import
   out := arrayJsonInto (out ++ ",\"indirect\":") d.indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") v.moduleDigest
   out := arrayJsonInto (out ++ ",\"own\":") (nameMapRows v.own) nameDigestJsonInto
+  out := arrayJsonInto (out ++ ",\"ownParts\":") (nameMapRows v.ownParts) nameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"ownTheorems\":") v.ext.ownTheorems nameDigestJsonInto
   out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") v.provides.1 nameJsonInto).push ',') v.provides.2
     nameJsonInto |>.push ']'
@@ -2647,7 +2655,8 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
         table? := tableOf m : UsekeyPartRow }
     let privateView : UsekeyPartView := {
       ext := ownExt, moduleDigest := moduleDigestOf own, own, provides
-      providesDigest := providesDigestOf provides indirect, specKeys, table := record.digest }
+      providesDigest := providesDigestOf provides indirect, specKeys, table := record.digest
+      ownParts := own.map fun (n, _) => (n, partsOf n), closureParts? := some closureParts }
     let exportedView? : Option UsekeyPartView := exported?.map fun (rd, pr, r, ownE) => {
       ext := rd, moduleDigest := moduleDigestOf ownE, own := ownE, provides := pr
       providesDigest := providesDigestOf pr indirect, specKeys := exportedSpecKeys env, table := r.digest }

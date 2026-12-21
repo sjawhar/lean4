@@ -196,6 +196,10 @@ public structure Facts (m : Type → Type) where
   recordedClosure : m ModuleUsage.Digest
   /-- Whether the last compile's closure was checked row by row (`flatClosure`; Lake: the `.usekey`'s `flat`). -/
   recordedFlat : m Bool
+  /-- The fold of the direct imports' closure parts as the last compile imported them (`foldClosureParts`; Lake: the
+  `.usekey`'s `directClosureParts`), or `none` if its records do not give them, so that a `closure-changed` decision
+  names which part changed without reading the module's `.usage` (LINUX-4034). -/
+  recordedClosureParts : m (Option (ModuleUsage.Digest × Array ModuleUsage.Digest))
   /-- The last compile's `.usage`, the one the binding names, or the caller's refusal. -/
   usage : m (Except Refusal UsageSidecar)
   /-- The current record of a module of the closure, bound to its current outputs (Lake: `importUsage?`), or `none`
@@ -240,9 +244,9 @@ public structure Facts (m : Type → Type) where
   (results that depend on no header the facts lack); the decision is the one without it (`sealBreach?`). -/
   sealReach? : Option SealReach := none
 
-/-- The decided module's direct imports that are workspace modules, sorted by `Name.quickLt`, each once. -/
+/-- The decided module's direct imports that are workspace modules (`directModulesOf`). -/
 public def Facts.directModules (f : Facts m) : Array Name :=
-  f.directImports.filter (·.workspace) |>.map (·.module) |>.qsort Name.quickLt |>.eraseReps
+  directModulesOf f.directImports
 
 /-- The toolchain modules that the headers of the decided module and of its closure's workspace modules name, outside
 the closure: the roots of the walk `Facts.toolchainKernel` answers for. -/
@@ -474,23 +478,21 @@ changed (`Lean.ModuleUsage.tableParts`, comma-separated, in that order): `closur
 no current record (`currentClosure` is `none`: nothing shows its closure; mapped to no key), else `closure-order` if a
 direct import's module order changed and no part did, `closure-tables` if a table part did (the derived constants with
 it or not) and the order did not, `closure-derived` if the derived constants alone did, `closure-both` if the order and
-a part did (each against the parts the compile recorded, `UsageSidecar.importedClosureParts`), and `uncomputed` where
-the parts cannot tell: no usage record, a direct import whose recorded or current parts are missing, or parts that all
-agree although the closure changed (a module without digests). A harness refuses `uncomputed`; it is never read as
-`closure-both`. -/
+a part did (the fold of the direct imports' current parts against the one the compile recorded, `foldClosureParts` and
+`Facts.recordedClosureParts`), and `uncomputed` where the parts cannot tell: a direct import whose recorded or current
+parts are missing, or parts that all agree although the closure changed (a module without digests). A harness refuses
+`uncomputed`; it is never read as `closure-both`. It reads the direct imports' records and the module's key, never the
+module's `.usage`: a decision that compiles for a changed closure does not read it. -/
 public def closureCause (f : Facts m) : m (String × Option String) := do
-  for mm in f.directModules do
-    if (← f.view mm).isNone then return ("closure-unrecorded", none)
-  let .ok usage ← f.usage | return ("uncomputed", none)
-  let mut order := false
-  let mut missing := false
-  let mut changed : Array Bool := ModuleUsage.tableParts.map fun _ => false
-  for mm in f.directModules do
-    let some (ro, rt) := usage.importedClosureParts.find? mm | missing := true; continue
-    let some imp ← f.view mm | missing := true; continue
-    let some (co, ct) := imp.closureParts? | missing := true; continue
-    order := order || ro != co
-    changed := changed.mapIdx fun k c => c || rt[k]? != ct[k]?
+  let mods := f.directModules
+  let mut current : NameMap (Option (ModuleUsage.Digest × Array ModuleUsage.Digest)) := {}
+  for mm in mods do
+    let some imp ← f.view mm | return ("closure-unrecorded", none)
+    current := current.insert mm imp.closureParts?
+  let some (ro, rt) ← f.recordedClosureParts | return ("uncomputed", none)
+  let some (co, ct) := foldClosureParts mods (current.find? · |>.join) | return ("uncomputed", none)
+  let order := ro != co
+  let changed := ModuleUsage.tableParts.mapIdx fun k _ => rt[k]? != ct[k]?
   let names := (ModuleUsage.tableParts.zip changed).filterMap fun (n, c) => if c then some n.toString else none
   let tables? := if names.isEmpty then none else some (",".intercalate names.toList)
   let derivedOnly := names == #["derivedConsts"]
@@ -499,8 +501,7 @@ public def closureCause (f : Facts m) : m (String × Option String) := do
     | true, false => "closure-order"
     | false, true => if derivedOnly then "closure-derived" else "closure-tables"
     | false, false => "uncomputed"
-  -- a direct import whose parts are unknown may hold the change: the cause found among the others cannot stand alone
-  return (if missing then "uncomputed" else cause, tables?)
+  return (cause, tables?)
 
 /-- Whether every name whose defining module the compile looked up, used or referred to resolves as before: each
 workspace module of the closure provides the names it provided then (`providesDigest`), or the `.resolved` table shows
@@ -960,7 +961,8 @@ public def decidePure (f : Facts Id) : Decision := decide f
 /-- What a decision read of its facts, for the decision records: each scalar fact `ok`, `error`, `absent` or `notRead`,
 and each module whose record (`Facts.view`) or `extra` `.olean` (`Facts.extraOlean`) it asked for. Noting never forces a
 read: a fact `decide` did not ask for stays `notRead`. `kernelDisjoint` is the kernel facts (`Facts.modsysKernel` and
-`Facts.toolchainKernel`): `error` once one could not be read, else `ok` once one was. -/
+`Facts.toolchainKernel`): `error` once one could not be read, else `ok` once one was. `recordedClosure` is the recorded
+closure and its parts (`Facts.recordedClosure`, `Facts.recordedClosureParts`), which one key gives. -/
 public structure FactReads where
   scalars : Array (String × String) := #["binding", "modsys", "closureChangedFast", "recordedClosure", "recordedFlat",
     "usage", "resolved", "importOrder", "kernelDisjoint"].map (·, "notRead")
@@ -1008,6 +1010,8 @@ public def Facts.recording (f : Facts m) (note : (FactReads → FactReads) → m
     closureChangedFast := do let r ← f.closureChangedFast; note (·.set "closureChangedFast" "ok"); return r
     recordedClosure := do let r ← f.recordedClosure; note (·.set "recordedClosure" "ok"); return r
     recordedFlat := do let r ← f.recordedFlat; note (·.set "recordedFlat" "ok"); return r
+    recordedClosureParts := do
+      let r ← f.recordedClosureParts; note (·.set "recordedClosure" "ok"); return r
     usage := do let r ← f.usage; note (·.set "usage" (status r)); return r
     resolved := do
       let r ← f.resolved
@@ -1147,6 +1151,7 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
       return false
     recordedClosure := return (← getKey).closure
     recordedFlat := return (← getKey).flat
+    recordedClosureParts := return (← getKey).directClosureParts?
     usage := do
       let some (usage, _) ← readOwnUsage files.usage (expected? := (← getKey).usage)
         | return .error (usageRefusal mod.name)
@@ -1373,6 +1378,7 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     closureChangedFast := pure false
     recordedClosure := pure (key?.elim default (·.closure))
     recordedFlat := pure (key?.elim false (·.flat))
+    recordedClosureParts := pure (key?.bind (·.directClosureParts?))
     usage := pure (match key?, usage? with
       | none, _ => .error (unread "usage")
       | some _, none => .error (usageRefusal mod.name)
@@ -1426,6 +1432,7 @@ def UsageDecide.Facts.noteThrows (f : UsageDecide.Facts JobM)
     closureChangedFast := scalar "closureChangedFast" f.closureChangedFast
     recordedClosure := scalar "recordedClosure" f.recordedClosure
     recordedFlat := scalar "recordedFlat" f.recordedFlat
+    recordedClosureParts := scalar "recordedClosure" f.recordedClosureParts
     usage := scalar "usage" f.usage
     view := fun mm => guard "views" (some mm) (fun r => {r with views := r.views.insert mm false}) (f.view mm)
     viewE := fun mm => guard "viewsE" (some mm) (fun r => {r with viewsE := r.viewsE.insert mm false}) (f.viewE mm)
@@ -1447,6 +1454,7 @@ structure FactMemo where
   closureChangedFast? : Option Bool := none
   recordedClosure? : Option ModuleUsage.Digest := none
   recordedFlat? : Option Bool := none
+  recordedClosureParts? : Option (Option (ModuleUsage.Digest × Array ModuleUsage.Digest)) := none
   usage? : Option (Except UsageDecide.Refusal UsageSidecar) := none
   views : NameMap (Option UsageImport) := {}
   viewsE : NameMap (Option UsageImport) := {}
@@ -1471,6 +1479,7 @@ def UsageDecide.Facts.memoize (f : UsageDecide.Facts JobM) (memo : IO.Ref FactMe
     closureChangedFast := noting f.closureChangedFast fun m r => {m with closureChangedFast? := some r}
     recordedClosure := noting f.recordedClosure fun m r => {m with recordedClosure? := some r}
     recordedFlat := noting f.recordedFlat fun m r => {m with recordedFlat? := some r}
+    recordedClosureParts := noting f.recordedClosureParts fun m r => {m with recordedClosureParts? := some r}
     usage := noting f.usage fun m r => {m with usage? := some r}
     view := fun mm => noting (f.view mm) fun m r => {m with views := m.views.insert mm r}
     viewE := fun mm => noting (f.viewE mm) fun m r => {m with viewsE := m.viewsE.insert mm r}
@@ -1526,6 +1535,7 @@ def FactMemo.factsWith {n : Type → Type} [Monad n] (memo : FactMemo) (f : Usag
     recordedFlat := do
       let flat ← ask "recordedFlat" memo.recordedFlat? false
       pure (flat != (mode == .flipFlat))
+    recordedClosureParts := ask "recordedClosureParts" memo.recordedClosureParts? none
     usage := ask "usage" memo.usage? (.error (unread "usage"))
     view := fun mm => if mode == .dropViews then pure none else ask s!"view {mm}" (memo.views.find? mm) none
     viewE := fun mm => if mode == .dropViews then pure none else ask s!"viewE {mm}" (memo.viewsE.find? mm) none

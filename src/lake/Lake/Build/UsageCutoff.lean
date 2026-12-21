@@ -1067,8 +1067,9 @@ release integration's 25 added to 24. Its importer views have one optional field
 for a compile whose recorder heap was not reserved and read as absent otherwise; it took no new number, as 27 had not
 shipped when it was added. 28 keeps only each view's head (`ImportHead`) and names the views record (`ViewsRef`,
 `doc/dev/usekey.md`). 31 (LINUX-4034) is over `.usage` version 31 and adds `closureParts` and `ownParts` to the
-importer view. It is above every number the fork's branches and the release integration write. -/
-def usekeyVersion : Nat := 31
+importer view. 32 (LINUX-4034) adds `directClosureParts` (`UsekeySidecar.directClosureParts?`). It is above every
+number the fork's branches and the release integration write. -/
+def usekeyVersion : Nat := 32
 
 /--
 The digest of the messages of a compile's log (`Lake.Log`, in JSON): its entries at level `info` and above, the ones a
@@ -1097,6 +1098,11 @@ structure UsekeySidecar where
   flat : Bool
   /-- `closureHash` of the module's direct imports. -/
   closure : ModuleUsage.Digest
+  /-- The closure parts of the direct imports that are workspace modules (`UsageDecide.Facts.directModules`), as the
+  compile imported them (`UsageSidecar.importedClosureParts`), folded part by part (`UsageDecide.foldClosureParts`), or
+  `none` if one has none: a decision tells from the key which part of a changed closure changed
+  (`UsageDecide.closureCause`), without reading the `.usage` (LINUX-4034). -/
+  directClosureParts? : Option (ModuleUsage.Digest × Array ModuleUsage.Digest) := none
   /-- For each workspace `extra` module of the `.usage`: the `contentHash` of its `.olean` and its
   `moduleDigest`. -/
   extra : NameMap (ModuleUsage.Digest × ModuleUsage.Digest)
@@ -1129,6 +1135,8 @@ instance : FromJson UsekeySidecar where
       pins := pins.map fun (n, all) => (n.name, all)
       flat := ← j.getObjValAs? Bool "flat"
       closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
+      directClosureParts? :=
+        (j.getObjValAs? (ModuleUsage.Digest × Array ModuleUsage.Digest) "directClosureParts").toOption
       extra := ← nameDigestPairs (← j.getObjVal? "extra")
       importer := ← j.getObjValAs? ImportHead "importer"
       importerE? := (j.getObjValAs? ImportHead "importerE").toOption
@@ -1140,8 +1148,8 @@ instance : FromJson UsekeySidecar where
 
 /-- The keys of a `.usekey` (`Module.acceptUsekey`), each of which `FromJson UsekeySidecar` reads, or
 `parseUsageSidecar` (`version`). -/
-def usekeyKeys : Array String := #["closure", "extra", "flat", "importer", "importerE", "input", "local", "log",
-  "modsys", "olean", "pins", "private", "server", "usage", "version", "views"]
+def usekeyKeys : Array String := #["closure", "directClosureParts", "extra", "flat", "importer", "importerE", "input",
+  "local", "log", "modsys", "olean", "pins", "private", "server", "usage", "version", "views"]
 
 instance : UsageRecordKeys UsekeySidecar where
   known j := onlyKeys usekeyKeys j && (j.getObjVal? "importer").toOption.all (onlyKeys importHeadKeys) &&
@@ -1437,6 +1445,31 @@ public structure UsageDecide.Edge where
 /-- The edge of a header import as Lake reads it. -/
 public def UsageDecide.Edge.ofModuleImport (i : ModuleImport) : UsageDecide.Edge :=
   {module := i.module, importAll := some i.importAll, workspace := i.module?.isSome}
+
+/-- The imports of `edges` that are workspace modules, sorted by `Name.quickLt`, each once
+(`UsageDecide.Facts.directModules`). -/
+public def UsageDecide.directModulesOf (edges : Array UsageDecide.Edge) : Array Name :=
+  edges.filter (·.workspace) |>.map (·.module) |>.qsort Name.quickLt |>.eraseReps
+
+/-- The closure parts (`UsageSidecar.closureParts`: order digest, table-part digests) of the modules `mods`, folded
+part by part, each with the module's name: the order digests into one, and each table part's digests into one, so that
+two folds over the same modules differ in a part exactly when some module's digest of that part differs (LINUX-4034).
+Lake's `.usekey` records the fold over `UsageDecide.Facts.directModules` as the compile imported them
+(`UsekeySidecar.directClosureParts?`), and `UsageDecide.closureCause` compares it with the fold over their current
+records. `none` if a module has no parts, or table parts other than `ModuleUsage.tableParts`'s. -/
+public def UsageDecide.foldClosureParts (mods : Array Name)
+    (parts : Name → Option (ModuleUsage.Digest × Array ModuleUsage.Digest)) :
+    Option (ModuleUsage.Digest × Array ModuleUsage.Digest) := Id.run do
+  let n := ModuleUsage.tableParts.size
+  let mut order := ({} : ModuleUsage.Enc).nat mods.size
+  let mut tables : Array ModuleUsage.Enc := Array.replicate n (({} : ModuleUsage.Enc).nat mods.size)
+  for mm in mods do
+    let some (o, ts) := parts mm | return none
+    unless ts.size == n do return none
+    order := order.name mm |>.digest o
+    for k in [0:n] do
+      tables := tables.modify k (·.name mm |>.digest ts[k]!)
+  return some (order.finish, tables.map (·.finish))
 
 /-- What a module's import data gives its importers, constant for the build (`BuildContext.usageFacts`): its
 artifacts at the private level (`ModuleMetaExportInfo.allArts`), its imports that are workspace modules, the names of
@@ -3484,17 +3517,21 @@ def usageRowsOf? (bytes : ByteArray) (usage : ModuleUsage.Digest) : Option (Arra
     | _ => none
 
 /--
-The bytes of a `.usekey` with these fields (version 28, `doc/dev/usekey.md`), as `Json.compress` prints the key's
-object (its members in the order of their keys, no whitespace), with the views' heads `importer` (with its imported
-closures) and `importerE?`, and `views`, the views record that holds the views. Without `input`, they are the text whose
+The bytes of a `.usekey` with these fields (`doc/dev/usekey.md`), as `Json.compress` prints the key's object (its
+members in the order of their keys, no whitespace), with the views' heads `importer` (with its imported closures) and
+`importerE?`, `views`, the views record that holds the views, and `directClosureParts?`, the fold of the direct
+imports' closure parts (LINUX-4034, `UsekeySidecar.directClosureParts?`). Without `input`, they are the text whose
 `Hash.ofString` names the compile's usage-index entry (`usageIndexName`).
 -/
-def usekeyBytes (closure : ModuleUsage.Digest) (extra : Array Json) (flat : Bool) (importer : ImportHead)
-    (importerE? : Option ImportHead) (input? : Option Hash) (localHash : Hash) (log modsys olean : ModuleUsage.Digest)
-    (pins : Json) (parts? : Option (ModuleUsage.Digest × ModuleUsage.Digest)) (usage : ModuleUsage.Digest)
-    (views : ViewsRef) : ByteArray :=
+def usekeyBytes (closure : ModuleUsage.Digest)
+    (directClosureParts? : Option (ModuleUsage.Digest × Array ModuleUsage.Digest)) (extra : Array Json) (flat : Bool)
+    (importer : ImportHead) (importerE? : Option ImportHead) (input? : Option Hash) (localHash : Hash)
+    (log modsys olean : ModuleUsage.Digest) (pins : Json) (parts? : Option (ModuleUsage.Digest × ModuleUsage.Digest))
+    (usage : ModuleUsage.Digest) (views : ViewsRef) : ByteArray :=
   let member (key : String) (value : Json) := s!",\"{key}\":{value.compress}".toUTF8
-  s!"\{\"closure\":{(toJson closure).compress}".toUTF8 ++ member "extra" (.arr extra) ++ member "flat" (toJson flat) ++
+  s!"\{\"closure\":{(toJson closure).compress}".toUTF8 ++
+    (match directClosureParts? with | some p => member "directClosureParts" (toJson p) | none => .empty) ++
+    member "extra" (.arr extra) ++ member "flat" (toJson flat) ++
     member "importer" (importer.json true) ++
     (match importerE? with | some e => member "importerE" (e.json false) | none => .empty) ++
     (match input? with | some h => member "input" (toJson h.hex) | none => .empty) ++
@@ -3628,10 +3665,21 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
     match part.server?, part.private? with
     | some server, some priv => parts? := some (server, priv)
     | _, _ => return ← refuseUsekey mod "its compile wrote no hashes of its .olean.server and .olean.private"
+  -- each direct import's closure parts from its own record (LINUX-4034), the view its key binds (`BoundView.full?`):
+  -- for a composed closure, `closureHash` above accepted only records whose `closure` is the one the compile
+  -- imported, and that digest covers each module's order and table parts, so these parts are the ones of the closure
+  -- the compile imported; a checked-row closure records none
+  let directClosureParts? ← if flat then pure none else do
+    let directs := UsageDecide.directModulesOf (presetup.directImports.map UsageDecide.Edge.ofModuleImport)
+    let mut views : NameMap UsageImport := {}
+    for m in directs do
+      if let some (_, b) ← importUsage? hashes importArts m then
+        if let .ok v ← b.full? then views := views.insert m v
+    pure (UsageDecide.foldClosureParts directs fun m => (views.find? m).bind (·.closureParts?))
   let logD := logDigest (← log)
   let join (input? : Option Hash) :=
-    usekeyBytes closure extra flat part.importer part.importerE? input? presetup.localTrace.hash logD modsys
-      part.olean (pinsJson pins) parts? part.usage part.views
+    usekeyBytes closure directClosureParts? extra flat part.importer part.importerE? input? presetup.localTrace.hash
+      logD modsys part.olean (pinsJson pins) parts? part.usage part.views
   let key := join inputHash?
   if keep then
     let keyHash := Hash.ofByteArray key

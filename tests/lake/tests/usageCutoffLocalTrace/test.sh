@@ -170,7 +170,8 @@ key_set() {
 # The required fields: all that `FromJson UsekeySidecar`, `FromJson ImportHead` (the key's `importer`, the head of the
 # importer view) and `FromJson ViewsRef` (`views`, the key's name of its views record) read, and the format version
 # (`.usekey` version 28, `doc/dev/usekey.md`). The optional ones are `kept` and `input`, a `module` file's `importerE`,
-# `server` and `private`, the head's `importedClosures` and the views' `importerE`.
+# `server` and `private`, the head's `importedClosures`, the views' `importerE`, and LINUX-4034's `directClosureParts`,
+# whose absence only leaves a decision's cause `uncomputed`.
 fields=$(echo version local usage olean modsys pins flat closure extra log importer \
   importer.closure importer.imports importer.moduleDigest importer.table views views.digest views.importer)
 # Every field of the key Lake wrote is in the list, or optional
@@ -179,7 +180,7 @@ listed=$("$LAKE" env lean --run "$DROP" --list key.json)
 echo "the fields of T.B's .usekey:" $listed
 test_exp "$(echo $listed | wc -w)" -gt 0
 for f in $listed; do
-  case " $fields kept input importerE server private importer.importedClosures views.importerE " in
+  case " $fields kept input importerE server private importer.importedClosures views.importerE directClosureParts " in
     *" $f "*) ;;
     *) echo "FAILURE: T.B's .usekey has field $f, which the test does not know"; exit 1 ;;
   esac
