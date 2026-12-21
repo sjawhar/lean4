@@ -1573,8 +1573,9 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
   let olean ← fileDigest req.olean
   let (importer, compact) :=
     if covered then
-      let compact := (PrefilterUsage.encode { noskip := d.noskip, digested, used := d.used, extra := d.extra,
-        specLookups := d.specLookups } d.usage).getD .empty
+      let p : PrefilterUsage :=
+        { noskip := d.noskip, digested, used := d.used, extra := d.extra, specLookups := d.specLookups }
+      let compact := (PrefilterUsage.encode p d.usage).getD .empty
       ((importerJsonOf d).toUTF8, compact)
     else (ByteArray.empty, ByteArray.empty)
   let mut h := "{\"compact\":" ++ toString compact.size
