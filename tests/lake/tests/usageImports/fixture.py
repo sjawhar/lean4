@@ -307,8 +307,8 @@ def main(argv):
         usage, resolved = records(mod)
         for opt in argv[3:]:
             if opt.startswith('version='):
-                usage, n = re.subn(rb'"version":21}$', b'"version":' + opt[8:].encode() + b'}', usage)
-                assert n == 1, 'the .usage does not end in version 21'
+                usage, n = re.subn(rb'"version":[0-9]+}$', b'"version":' + opt[8:].encode() + b'}', usage)
+                assert n == 1, 'the .usage does not end in its version'
             elif opt == 'noskip':
                 usage, n = re.subn(rb'"noskip":false', b'"noskip":true', usage)
                 assert n == 1, 'the .usage has no "noskip":false'
