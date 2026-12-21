@@ -148,8 +148,7 @@ public def serve (config : LoadConfig) (args : Array String) : IO UInt32 := do
     if let some ws := ws? then
       if ws.lakeEnv.remoteExec?.isSome then
         let cfg : BuildConfig := {verbosity := .quiet, out := .stderr}
-        -- As in `lake env`, a trace or directory that this walk cannot read starts no fetch, and the fetch takes only
-        -- the modules it found.
+        -- As in `lake env`, a trace or directory that this walk cannot read starts no fetch
         let collect : LogIO (Array Module) := do
           let held ← IO.mkRef (#[] : Array Module)
           for pkg in ws.packages do

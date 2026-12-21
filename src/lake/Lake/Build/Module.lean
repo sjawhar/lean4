@@ -1852,9 +1852,8 @@ def Module.restoreFromCacheEntry (mod : Module) (out : RemoteExec.RecordOutput) 
 /-- The missing files of a selected record. In lazy mode, a build first restores each from its entry in the local Lake
 cache (`restoreFromCacheEntry`). The bridge installs the recorded bytes and executable bit;
 `saveFetchedOutputs` checks them. `lost?` is an answer that named lost blobs of them (`materializeHeldFiles?`). Without
-`rerunLost`, a lost blob fails the fetch and runs no producer again, as the usage cutoff's decision needs: it compiles a
-module whose `.olean` it cannot fetch. `inPromotion` makes one request with neither retry nor rerun: a promotion holds
-its input's lock, under which it may wait for no other lock.
+`rerunLost`, a lost blob fails the fetch and runs no producer again. `inPromotion` makes one request with neither retry
+nor rerun: a promotion holds its input's lock, under which it may wait for no other lock.
 
 Outside a promotion, another job's fetch of a missing file with the same digest (`claimHeldFetches`) is waited for
 rather than run again; then whatever is still missing is fetched here, so that job's failure, if any, is not this
@@ -3495,8 +3494,8 @@ def Module.discardFailedUsage (mod : Module) : JobM Unit := do
 
 /-- Computes the artifacts and the trace that describes the promoted inputs. Unless `verifyBlobs` (a lazy result whose
 outputs stay held, so they are checked as they are fetched and read), every output of `record` is in the build
-directory, and its hash is taken of bytes checked against the record's digest (`checkServiceOutputs`, whose fetch reruns
-no producer of a lost blob `inPromotion`). For cutoff builds, the bytes that give the `.olean` artifact hash and the
+directory, and its hash is taken of bytes checked against the record's digest (`checkServiceOutputs`, whose fetch is one
+request `inPromotion`). For cutoff builds, the bytes that give the `.olean` artifact hash and the
 bytes parsed for the usage key must match the same run's record. -/
 def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (record : RemoteExec.Record) (usage : Bool) (inputs? : Option RemoteUsageInputs)
@@ -3507,7 +3506,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
       (record.outputs.get? ext).map fun out => (ext, file, out)
   let checks : Std.TreeMap String Hash × Std.TreeMap String ByteArray ← if verifyBlobs then pure ({}, {}) else
     checkServiceOutputs s mod.pkg mod.name.toString files (keep := fun ext => usage && ext == "olean")
-      (rerunLost := !inPromotion)
+      (inPromotion := inPromotion)
   let (checked, kept) := checks
   if !usage then
     let arts ← withBuildSlot do
@@ -4380,41 +4379,41 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs? cacheWith? remote?
       else pure none
       if !cacheFirst || arts?.isSome then
-        let lazyArts? ← match arts?, s.cfg.lazy, remote?, savedTrace.moduleOutputDescrs? with
+        -- A present output with other bytes than its descriptor is not the record's: as with the setting off, the module
+        -- fetches the record's missing outputs before its log is replayed and takes its files with no record, so a
+        -- service action that imports it promotes it first.
+        let lazy? ← match arts?, s.cfg.lazy, remote?, savedTrace.moduleOutputDescrs? with
           | none, true, some record, some descrs => do
             let (saved, files) := mod.outputArtifacts descrs (fun _ => 0) (some record)
-            -- Absent outputs keep their saved hashes, unfetched; present ones are hashed, so `--rehash` applies.
-            let mut hashes : Std.TreeMap String Hash := {}
-            for (descr, file) in files do
-              unless (← file.pathExists) do hashes := hashes.insert descr.ext descr.hash
-            let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := some record)
-              (hashes := hashes)
-            -- A present output with other bytes than its descriptor is not the record's: as with the setting off, the
-            -- module fetches the record's missing outputs and takes its files with no record, so a service action that
-            -- imports it promotes it first.
-            let otherBytes := files.any fun (d, _) =>
-              record.outputs.contains d.ext && (arts.find? d.ext).any (·.descr.hash != d.hash)
+            let otherBytes ← files.anyM fun (d, file) => do
+              unless record.outputs.contains d.ext && (← file.pathExists) do return false
+              return (← computeArtifact file d.ext).descr.hash != d.hash
             if otherBytes then
               unless (← mod.fetchRecordedOutputs? record exts (some descrs)
                   (replay? := some fun _ => replay record)) do return none
-              some <$> computeLocalArtifacts
-            else
-              -- `computeArtifacts` omits the cutoff records, and later fetches select only outputs listed here.
-              pure <| some {arts with
-                usepack? := saved.usepack?, usage? := saved.usage?
-                resolved? := saved.resolved?, usekey? := saved.usekey?
-                keptFrom? := savedTrace.keptFrom?}
+            pure (some (record, saved, files, otherBytes))
           | _, _, _, _ => pure none
         if ← savedTrace.replayCachedIfUpToDate inputHash then
-          let arts : ModuleOutputArtifacts ← match arts?, lazyArts? with
+          let arts : ModuleOutputArtifacts ← match arts?, lazy? with
             | some arts, _ => do
               unless (← getNoBuild) || arts.cacheSkipped do
                 (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs
                   (log := savedTrace.log) (remote? := remote? <|> savedTrace.remote?)
                   (fromArchive := savedTrace.fromArchive)
               pure arts
-            | none, some arts => pure arts
-            | none, none => computeLocalArtifacts
+            | none, some (record, saved, files, false) => do
+              -- Absent outputs keep their saved hashes, unfetched; present ones are hashed, so `--rehash` applies.
+              let mut hashes : Std.TreeMap String Hash := {}
+              for (descr, file) in files do
+                unless (← file.pathExists) do hashes := hashes.insert descr.ext descr.hash
+              let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := some record)
+                (hashes := hashes)
+              -- `computeArtifacts` omits the cutoff records, and later fetches select only outputs listed here.
+              pure {arts with
+                usepack? := saved.usepack?, usage? := saved.usage?
+                resolved? := saved.resolved?, usekey? := saved.usekey?
+                keptFrom? := savedTrace.keptFrom?}
+            | none, _ => computeLocalArtifacts
           if let some record := remote? then
             mod.registerServiceReplay s record (pure presetup) (arts? := some arts)
           if let some descrs := savedTrace.moduleOutputDescrs? then stamp descrs
@@ -5839,8 +5838,7 @@ public def Module.hasMissingImportFiles (mod : Module) : LogIO Bool :=
 public def Module.fetchImportFiles (mod : Module) (arts? : Option ModuleOutputArtifacts := none) : JobM Unit :=
   mod.fetchOutputs importFileExts arts?
 
-/-- A module of `fetchModuleOutputs` with recorded outputs to fetch: its selected artifacts, record, descriptors, the
-outputs of the request that the record holds, and its missing files. -/
+/-- A module of `fetchModuleOutputs` with recorded outputs to fetch. -/
 structure HeldOutputs where
   mod : Module
   arts? : Option ModuleOutputArtifacts
