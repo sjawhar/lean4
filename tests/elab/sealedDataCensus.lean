@@ -199,6 +199,9 @@ def allowed : List (Name × String) := [
     records noteUsageImportBookkeeping while usage reads are on, ModPkgExt.lean:59-62, Environment.lean:2441-2452"),
   (`Lean.IR.EmitLLVM.emitInitFn, "reads each import's package through getModulePackageByIdxForImport?, which records \
     noteUsageImportBookkeeping while usage reads are on, ModPkgExt.lean:59-62, Environment.lean:2441-2452"),
+  (`Lean.Compiler.LCNF.emitCForDecls, "emits a module's C code, whose initializer (main, emitInitFn) reads each \
+    import's package through getModulePackageByIdxForImport?, which records noteUsageImportBookkeeping while usage \
+    reads are on, EmitC.lean:1177, ModPkgExt.lean:59-62"),
   (`Lean.Environment.getImportedKernelDuplicates, "records noteAllResolved, Environment.lean:2210-2211"),
   (`Lean.Environment.isNamespace, "records noteNamespaceRead, Namespace.lean:74-75"),
   (`Lean.Environment.registerNamespace, "records noteNamespaceRead before it reads, Namespace.lean:66-67"),

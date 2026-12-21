@@ -1173,6 +1173,7 @@ def main : EmitM Unit := do
   emitMainFnIfNeeded
   emitFileFooter
 
+@[noinline]
 public def emitCForDecls (modName : Name) (decls : Array Name) : CoreM String := do
   let (localDecls, otherModuleDecls) ← collectUsedDecls decls
   let env ← getEnv
