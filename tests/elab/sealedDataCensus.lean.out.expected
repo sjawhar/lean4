@@ -1,7 +1,7 @@
 toolchain roots: [Init, Lake, LakeMain, Lean, LeanChecker, LeanExport, LeanIR, Leanc, Std]
 every shipped module scanned: true
 import all edges scanned: true
-check 1 (the list is complete): planted plantedRaw reported: true; planted native plantedPrivateNative reported: true; other modules: []
+check 1 (the list is complete): planted plantedRaw reported: true; planted native plantedPrivateNative reported: true; planted alias plantedAlias reported: true; other modules: []
 check 1 without Lean.Util.ModuleUsage in the list: reports Lean.Util.ModuleUsage: true
 check 2 (public callers are allowed readers): planted plantedPublic reported: true; planted implemented_by plantedOpaque reported: true; others: []
 check 3 (the list is closed under import all): planted Planted.Forwarder reported: true; others: []

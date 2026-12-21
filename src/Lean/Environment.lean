@@ -2850,6 +2850,10 @@ private def mkIRData (env : Environment) : ModuleData :=
     extraConstNames := getIRExtraConstNames env .private (includeDecls := true)
   }
 
+/-- Writes the module's `.olean` files. Not inlined and not specialized (LINUX-2693): its body calls `mkIRData`, which
+reads the IR entries through a private native alias of a member of the sealed-reader set
+(`Lean.sealedDataReaders`), and a copy of it in other code would name that reader. -/
+@[noinline, nospecialize]
 def writeModule (env : Environment) (fname : System.FilePath) (writeIR := true) : IO Unit := do
   if env.header.isModule then
     let extEntries ← computeExtEntries env

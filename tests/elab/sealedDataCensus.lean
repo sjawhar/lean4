@@ -16,7 +16,7 @@ read code makes of an import): those whose type or value mentions `SealedData` (
 natives (`@[extern]` or `@[implemented_by]`) whose type mentions a sealed type (`SealedData`, `ImportedConsts`,
 `ModuleData`, `EnvironmentHeader`), and the unrecorded readers of import-derived state (`unrecordedSeeds`), closed under
 "a private declaration of any shipped module whose value mentions a member of S, or whose `implemented_by` target is
-one". Only definitions and opaques, which have code that runs, are members: a constructor builds a value and reads
+one, and a private native whose extern name is the export name of a member of S" (an alias of the member's code). Only definitions and opaques, which have code that runs, are members: a constructor builds a value and reads
 none, and a theorem, a recursor, an axiom or a type has no code, so naming one reads nothing (a projection of the
 environment's header finds the header's private constructor by name). The toolchain ships S as `Lean.sealedDataReaders` and its C symbols as `Lean.sealedDataSymbols`: a compile that
 names a member (or binds one of the symbols with `@[extern]`) writes it in its usage record (`sealedReads`), and Lake
@@ -54,7 +54,9 @@ from its `.olean` file (`readModuleData`, `CompactedRegion.read`), which is outs
 `include_str` is.
 
 Planted failures, in this file (outside every listed module), one for each rule: the private `plantedRaw` (check 1),
-the private native `plantedPrivateNative` (check 1, through the native seed), the public `plantedPublic`, which calls
+the private native `plantedPrivateNative` (check 1, through the native seed), the private native `plantedAlias`,
+whose extern name is the export name of a member of S (check 1, through the alias rule), the public `plantedPublic`,
+which calls
 `plantedRaw` (check 2), the public `plantedOpaque`, implemented by an unsealing declaration (check 2, through the
 `implemented_by` edge alone), the module `Planted.Forwarder`, an `import all` edge into the list that is added to the
 scanned edges (check 3), the public native `plantedNative` (check 4), the private reference `plantedRef` (check 5, with
@@ -76,6 +78,12 @@ def plantedPublic (s : Lean.SealedData Nat) : Nat := plantedRaw s + 1
 /-- A private native over a sealed type (check 1's planted failure through the native seed). -/
 @[extern "lean_census_planted_private_native"]
 private opaque plantedPrivateNative : Lean.ImportedConsts Unit → Nat
+
+/-- A private native alias of a member of S: its extern name is the export name of the toolchain's
+`Compiler.LCNF.Specialize.specCacheEntries`, and its type names no sealed type (check 1's planted failure through the
+alias rule). -/
+@[extern "lean_spec_cache_entries"]
+private opaque plantedAlias : Lean.Environment → Option Lean.ModuleIdx → Array (Lean.Expr × Lean.Name)
 
 /-- A private unsealing declaration whose type mentions no sealed type. -/
 private def plantedRawNat (n : Nat) : Nat := plantedRaw (Lean.SealedData.mk n)
@@ -259,6 +267,8 @@ def allowed : List (Name × String) := [
     (a direct read of an .olean is outside the cutoff's guarantee)"),
   (`Lean.saveModuleData, "writes an .olean file and returns IO Unit, Environment.lean:2727-2728"),
   (`Lean.saveModuleDataParts, "writes .olean files and returns IO Unit, Environment.lean:2700-2709"),
+  (`Lean.writeModule, "writes the module's .olean files and returns IO Unit; mkIRData, which it calls, reads the \
+    module's own IR entries (exportIREntries, a native alias of IR.exportIREntries), Environment.lean:2857"),
   -- the usage writer itself
   (`Lean.ModuleUsage.writeUsage, "the usage writer: it returns `IO Unit` (ModuleUsage.lean:1566-1568), and its only \
     outputs are the files it writes, `.resolved`, `.bodyreads` and `.usage` (ModuleUsage.lean:1624, 1675-1676), after \
@@ -305,6 +315,11 @@ the raw accessors of extension state, which the usage machinery and the precise 
 `(module, name)` with the reason, at the commit that last changed this list.
 -/
 def unrecordedSeeds : List (Name × Name × String) := [
+  (`Lean.Util.ModuleUsage.Basic, `Lean.ModuleUsage.objDigest,
+    "the digest of any value, imported data no public function hands out included (SealedData), with no record: a \
+    native over `@& α`, whose type names no sealed type, ModuleUsage/Basic.lean:67-68"),
+  (`Lean.Util.ModuleUsage.Basic, `Lean.ModuleUsage.objDigests,
+    "objDigest of each element of an array, with no record, ModuleUsage/Basic.lean:76-77"),
   (`Lean.Environment, `Lean.EnvExtension.getStateRaw,
     "an extension's state, imported data included, with no noteUsageState, Environment.lean:2093-2095"),
   (`Lean.Environment, `Lean.EnvExtension.getStateRawUnsafe, "getStateRaw's implementation, Environment.lean:2029"),
@@ -416,13 +431,25 @@ def unsealing (env : Environment) : NameSet := Id.run do
     if ci.type.getUsedConstants.any seed || (valueOf? ci).any (·.getUsedConstants.any seed) ||
         (isNative env n && mentionsSealedType ci.type) then
       s := s.insert n
+  -- the extern names of a private native: the symbols its calls compile to
+  let externs (n : Name) : Array String := match getExternAttrData? env n with
+    | some d => d.entries.foldl (init := #[]) fun acc e => match e with
+      | .standard _ f => acc.push f
+      | _ => acc
+    | none => #[]
   let mut changed := true
   while changed do
     changed := false
+    -- the export names of S's members: a private native bound to one is an alias of that member's code
+    let exports : Std.HashSet String := s.foldl (init := {}) fun acc n =>
+      match getExportNameFor? env n with
+      | some e => acc.insert e.toString
+      | none => acc
     for (n, ci) in consts do
       if s.contains n then continue
       if (valueOf? ci).any (·.getUsedConstants.any s.contains) ||
-          (Compiler.getImplementedBy? env n).any s.contains then
+          (Compiler.getImplementedBy? env n).any s.contains ||
+          (isNative env n && (externs n).any exports.contains) then
         s := s.insert n
         changed := true
   return s
@@ -650,8 +677,10 @@ run_cmd do
   let isPlanted (u : Name) (n : Name) := n == u || privateToUserName? n == some u
   let planted1 := here.any fun (n, m) => m == env.mainModule && isPlanted `plantedRaw n
   let planted1n := here.any fun (n, m) => m == env.mainModule && isPlanted `plantedPrivateNative n
+  let planted1a := here.any fun (n, m) => m == env.mainModule && isPlanted `plantedAlias n
   IO.println s!"check 1 (the list is complete): planted plantedRaw reported: {planted1}; planted native \
-    plantedPrivateNative reported: {planted1n}; other modules: {(o.get "C1").toList}"
+    plantedPrivateNative reported: {planted1n}; planted alias plantedAlias reported: {planted1a}; other modules: \
+    {(o.get "C1").toList}"
   IO.println s!"check 1 without Lean.Util.ModuleUsage in the list: reports Lean.Util.ModuleUsage: \
     {(o.get "C1W").any (·.endsWith "(Lean.Util.ModuleUsage)")}"
   let v2 := check2 env s
