@@ -1252,16 +1252,22 @@ namespace IO
 namespace FS
 
 /--
+The size of the file `h` reads, from its open descriptor: only for `readBinFile`'s allocation. A compile's read record
+(`Lean.ReadRecord`) sees it as part of the handle's open, whose key and read digest fix the bytes, so their count.
+-/
+@[extern "lean_io_prim_handle_size"]
+private opaque Handle.size (h : @& Handle) : IO UInt64
+
+/--
 Reads the entire contents of the binary file at the given path as an array of bytes.
 -/
 def readBinFile (fname : FilePath) : IO ByteArray := do
-  -- Requires metadata so defined after metadata
-  let mdata ← fname.metadata
-  let size := mdata.byteSize.toUSize
+  -- The size from the open handle, not from `fname`'s metadata, so that a compile's read record sees one `open`
   let handle ← IO.FS.Handle.mk fname .read
+  let size ← Handle.size handle
   let buf ←
     if size > 0 then
-      handle.read mdata.byteSize.toUSize
+      handle.read size.toUSize
     else
       pure <| ByteArray.emptyWithCapacity 0
   handle.readBinToEndInto buf

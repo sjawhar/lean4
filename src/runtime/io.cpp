@@ -976,6 +976,21 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_truncate(b_obj_arg h) {
     }
 }
 
+/* Handle.size : (@& Handle) → IO UInt64: the size of the file `h` reads, from its open descriptor (`fstat`), for
+   `IO.FS.readBinFile`'s allocation. Not recorded apart from the handle's open: the open's key and read digest fix the
+   bytes, so their count. */
+extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_size(b_obj_arg h) {
+    FILE * fp = io_get_handle(h);
+#ifdef LEAN_WINDOWS
+    struct _stat64 st;
+    if (_fstat64(_fileno(fp), &st) != 0) return io_result_mk_error(decode_io_error(errno, nullptr));
+#else
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0) return io_result_mk_error(decode_io_error(errno, nullptr));
+#endif
+    return io_result_mk_ok(lean_box_uint64(static_cast<uint64_t>(st.st_size)));
+}
+
 /* Handle.read : (@& Handle) → USize → IO ByteArray */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_read(b_obj_arg h, usize nbytes) {
     FILE * fp = io_get_handle(h);
