@@ -4,8 +4,11 @@ build, the caller (a) of the design (dispatch://LINUX-2693/artifact/usage-decide
 `decidePure`, the caller (c): with LAKE_USAGE_DECIDE_REPLAY, Lake replays each decision through `decidePure` on
 `Facts Id` that hold, at once, the answers its facts gave, and logs `usage decide replay: M: same` or an error with both
 decisions; with LAKE_USAGE_DECIDE_EAGER, Lake also decides through `decidePure` on facts read eagerly from the same
-files, as the gate reads them (`usage decide eager: M: same`), which catches a lazy reader that drifts from the files.
-Each expected module's decisions must replay the same, and decide the same eagerly. Five controls run a row with one
+files, as the gate reads them, twice: with the build's memoization (the toolchain index and the seal reach map, `usage
+decide eager: M: same`) and without it (`usage decide eagerbare: M: same`), which catches a lazy reader that drifts
+from the files and a memoization that changes a decision. Lake's own decision uses the memoization, so a row checks
+three ways: Lake's build with it, `decidePure` with it and `decidePure` without it. Each expected module's decisions
+must replay the same, and decide the same eagerly both ways. Five controls run a row with one
 side damaged, and its expected module must log a disagreement, which shows that one is seen: on `keep_unused_change`,
 `control_drop_views` drops every view of the replay (LAKE_USAGE_DECIDE_REPLAY=drop-views), `control_eager_perturb`
 feeds the eager reader the `.olean`'s bytes with one byte changed (LAKE_USAGE_DECIDE_EAGER=perturb), and
@@ -46,7 +49,7 @@ GATE_DAMAGES = {"pins_identity", "pins_module", "digests_entry", "closure_line",
 LAKEFILE = 'name = "fix"\ndefaultTargets = ["Fix"]\n\n[[lean_lib]]\nname = "Fix"\nglobs = ["Fix.+"]\n'
 DECISION = re.compile(r"usage cutoff: decision (\S+): (upToDate|compile: (.*))$")
 BUILT = re.compile(r"Built (\S+)")
-CHECKS = re.compile(r"usage decide (replay|eager): (\S+): (same|differs)")
+CHECKS = re.compile(r"usage decide (replay|eager|eagerbare): (\S+): (same|differs)")
 # Each control: its setting, the check that must disagree, its row, and a site the damaged side must not refuse at
 CONTROLS = {
     "control_drop_views": ("LAKE_USAGE_DECIDE_REPLAY", "drop-views", "replay", "keep_unused_change", None),
@@ -66,7 +69,7 @@ BUCK_CASES = {
     "buck_unused_change": ("keep_unused_change", "same"),
 }
 # The disagreement line of a check: `usage decide CHECK: M: differs: Lake ...; DAMAGED-SIDE ...`
-DIFFERS = re.compile(r"usage decide (replay|eager): (\S+): differs: .*; (?:decidePure|eager) (.*)$")
+DIFFERS = re.compile(r"usage decide (replay|eager|eagerbare): (\S+): differs: .*; (?:decidePure|eager) (.*)$")
 
 
 def fail_row(why):
@@ -256,7 +259,7 @@ def run_row(row, lake, root, control=None, buck=None):
             problems.append(f"{e['module']}: reason '{got[1]}' does not start with '{e['reason']}'")
         if e["class"] == "keep" and e["module"] in built:
             problems.append(f"{e['module']} was kept by its decision but built")
-        for check in ("replay", "eager"):
+        for check in ("replay", "eager", "eagerbare"):
             got = checks.get((check, e["module"]))
             if got != {"same"}:
                 problems.append(f"{e['module']}: its {check} check through decidePure logged {sorted(got or ())},"
