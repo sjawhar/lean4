@@ -13,7 +13,12 @@
 #   GAP      the second build kept T.B, or a fresh tree restored it from the Lake cache or did not compile it
 #   INVALID  T.B's request failed (e.g., a build that declares no `reads.json` output gets one)
 # The control, `known`, is the same with the service's own record: T.B is kept (KEPT, else NOT KEPT). T.B imports
-# T.A and uses `a`, and runs no `#eval` (which reads the whole imported state, so the cutoff keeps nothing).
+# T.A and uses `a`, and runs no `#eval` (which reads the whole imported state, so the cutoff keeps nothing). The keep
+# runs with the artifact cache off, the Lake cache part in a second tree with it on.
+
+source ../common.sh
+./clean.sh
+source ../remoteExec/usage-cutoff.sh
 
 # The package `cutoff`: T.A, and T.B, which imports it and uses `a`
 make_lost() {
@@ -22,28 +27,27 @@ make_lost() {
   printf 'import T.A\n/-! A user of `a`. -/\ndef b : Nat := a + 1\n' > "$1/T/B.lean"
 }
 
-source ../common.sh
-./clean.sh
-source ../remoteExec/usage-cutoff.sh
-export LAKE_ARTIFACT_CACHE=true
-
 results=()
 lost_case() {  # lost_case MODE: known, missing or v99
   local mode=$1 tree="$W/$1" status b2 bf bl
-  export LAKE_CACHE_DIR="$tree.cache" FAKE_CAS="$tree.cas"
   if [ "$mode" = known ]; then unset FAKE_READS_TARGET; else export FAKE_READS_TARGET="T.B:$mode"; fi
+  # The keep: with the artifact cache off, since with it on the cutoff keeps no service compile (remoteExecKeepDiag on
+  # v5: kept with the cache off, with or without an unchanged build before the edit; never with it on)
+  export LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$tree.cache" FAKE_CAS="$tree.cas"
   make_lost "$tree"
   remote_build "$mode-1" "$tree" T.B:elabArts || true
   unused_edit "$tree"
   remote_build "$mode-2" "$tree" T.B:elabArts || true
   b2=$({ remote_results "$mode-2" | grep ' T\.B$' || true; } | tr '\n' ' ')
-  # A fresh tree in service mode, then one outside it, each on the same Lake cache, with T.A's edit
+  # The Lake cache: a tree with the artifact cache on builds T.B; a fresh tree in service mode, then one outside it,
+  # each with the same sources on the same Lake cache
+  export LAKE_ARTIFACT_CACHE=true LAKE_CACHE_DIR="$tree-c.cache" FAKE_CAS="$tree-c.cas"
+  make_lost "$tree-c"
+  remote_build "$mode-c" "$tree-c" T.B:elabArts || true
   make_lost "$tree-fresh"
-  unused_edit "$tree-fresh"
   remote_build "$mode-fresh" "$tree-fresh" T.B:elabArts || true
   bf=$({ remote_results "$mode-fresh" | grep ' T\.B$' || true; } | tr '\n' ' ')
   make_lost "$tree-local"
-  unused_edit "$tree-local"
   build_at "$mode-local" "$tree-local" T.B:elabArts || true
   bl=$(grep -c 'Built T\.B' "$W/$mode-local.out" || true)
   if [ "$mode" = known ]; then
