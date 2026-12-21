@@ -299,9 +299,11 @@ public def sealedDataModules : Array Name := #[
   `Lean.Attributes, `Lean.Class, `Lean.Compiler.IR.CompilerM, `Lean.Compiler.InitAttr, `Lean.Compiler.LCNF.Basic,
   `Lean.Compiler.LCNF.ElimDeadBranches, `Lean.Compiler.LCNF.PhaseExt, `Lean.Compiler.LCNF.SpecInfo,
   `Lean.Compiler.LCNF.Specialize, `Lean.Compiler.MetaAttr, `Lean.Compiler.ModPkgExt, `Lean.Elab.Frontend,
+  `Lean.Elab.Tactic.Conv.Simp, `Lean.Elab.Tactic.Grind.Main, `Lean.Elab.Tactic.Simp, `Lean.Elab.Tactic.SimpTrace,
+  `Lean.Elab.Tactic.Simpa,
   `Lean.EnvExtension, `Lean.ExtraModUses, `Lean.Meta.Basic, `Lean.Meta.Instances, `Lean.Meta.Match.MatcherInfo,
-  `Lean.Meta.SynthInstance, `Lean.Meta.Tactic.Grind.KeyedReads, `Lean.Meta.Tactic.Simp.KeyedReads, `Lean.Namespace,
-  `Lean.ReducibilityAttrs,
+  `Lean.Meta.SynthInstance, `Lean.Meta.Tactic.Grind.KeyedReads, `Lean.Meta.Tactic.Grind.Main,
+  `Lean.Meta.Tactic.Simp.KeyedReads, `Lean.Namespace, `Lean.ReducibilityAttrs,
   `Lean.ScopedEnvExtension, `Lean.Structure, `Lean.Util.CollectAxioms, `Lean.Util.ModuleUsage.Compiled]
 
 -- `Thunk` fields have no `sizeOf` theorems
