@@ -52,6 +52,11 @@ printf 'def base : Nat := 1\n' > T/Base.lean
 printf 'def extra : Nat := 0\n' > T/Extra.lean
 printf 'import T.Base\nimport T.Extra\ndef mid : Nat := base\n' > T/Mid.lean
 printf 'import T.Mid\ntheorem top : mid = mid := rfl\n' > T/Top.lean
+# An umbrella that exports its imports (the manifest's `exports`) but reads none: T.UmbBase is also reached through
+# T.UmbMid, so its direct edge is redundant; T.UmbMid is reached only directly
+printf 'def ub : Nat := 3\n' > T/UmbBase.lean
+printf 'import T.UmbBase\ndef um : Nat := ub\n' > T/UmbMid.lean
+printf 'import T.UmbMid\nimport T.UmbBase\ntheorem umb : True := trivial\n' > T/Umb.lean
 test_run build
 
 ALL="T.X T.Y T.A T.B T.Clean T.Unused T.Overlap T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down"
@@ -175,6 +180,21 @@ cp all.json badpin.json
 test_cmd $FIX pin badpin.json T.Pin T.A 'not an import'
 test_status 2 usage-imports analyze --manifest badpin.json $RS --out badpin-report.json
 test_cmd $FIX errors badpin-report.json T.Pin 'keep'
+
+# Exports: an exported module must stay in reach, but its direct edge goes where another kept import reaches it
+test_cmd $FIX chunk chunk4.json T.UmbBase T.UmbMid T.Umb
+test_status 0 usage-imports project --manifest chunk4.json --out rs4.json
+test_cmd $FIX manifest umb.json T.Umb T.UmbBase T.UmbMid T.Umb
+test_status 1 usage-imports analyze --manifest umb.json --readsets rs4.json --out umb-plain-report.json
+test_cmd $FIX expect umb-plain-report.json findings 1 'T.Umb remove=T.UmbMid,T.UmbBase'
+test_cmd $FIX export umb.json T.Umb T.UmbMid T.UmbBase
+test_status 1 usage-imports analyze --manifest umb.json --readsets rs4.json --out umb-report.json
+test_cmd $FIX expect umb-report.json findings 1 'T.Umb remove=T.UmbBase keep=T.UmbMid/T.UmbMid/exported'
+# An `exports` name that is not among the module's effective imports is bad evidence
+cp umb.json badexport.json
+test_cmd $FIX export badexport.json T.Umb T.Y
+test_status 2 usage-imports analyze --manifest badexport.json --readsets rs4.json --out badexport-report.json
+test_cmd $FIX errors badexport-report.json T.Umb 'exports'
 
 # Missing read set: chunk0 (T.Clean) is not projected
 test_status 2 usage-imports analyze --manifest all.json --readsets rs1.json --readsets rs2.json --readsets rs3.json \

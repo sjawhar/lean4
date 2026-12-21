@@ -15,6 +15,8 @@
       Rewrites MODULE's entry in the analysis manifest OUT: its imports become the `Init` entries and IMPORT...
   fixture.py pin OUT MODULE IMPORT REASON
       Adds `{module: IMPORT, reason: REASON}` to the `keep` list of MODULE's entry in the analysis manifest OUT.
+  fixture.py export OUT MODULE IMPORT...
+      Adds IMPORT... to the `exports` list of MODULE's entry in the analysis manifest OUT.
   fixture.py plain DIR MODULE [version=N] [noskip]
       Writes MODULE's `.usage` and `.resolved` as plain files DIR/<last component>.usage and .resolved, the `.usage`
       with its `version` replaced by N, or its `noskip` set, and prints a chunk row of that module for them, with the
@@ -149,7 +151,7 @@ def expect(argv):
         for k in r['keep']:
             dotted(k['import'])
             dotted(k['carries'])
-            assert k['why'] in ('read', 'consumer', 'unrecorded'), k
+            assert k['why'] in ('read', 'consumer', 'unrecorded', 'exported'), k
             assert (k['consumer'] is None) == (k['why'] != 'consumer'), k
             if k['consumer'] is not None:
                 dotted(k['consumer'])
@@ -230,6 +232,12 @@ def main(argv):
             mods.append({'name': comps(m), 'kind': 'module', 'isModule': is_module, 'analyze': m in analyzed,
                          'imports': imports})
         write(argv[1], {'version': 1, 'modules': mods})
+    elif cmd == 'export':
+        d = json.load(open(argv[1]))
+        for e in d['modules']:
+            if e['name'] == comps(argv[2]):
+                e.setdefault('exports', []).extend(comps(i) for i in argv[3:])
+        write(argv[1], d)
     elif cmd == 'pin':
         d = json.load(open(argv[1]))
         for e in d['modules']:
