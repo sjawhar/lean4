@@ -439,7 +439,8 @@ def allowed : List (Name × String) := [
     module's own IR entries (exportIREntries, a native alias of IR.exportIREntries), Environment.lean:2897"),
   -- the usage writer itself
   (`Lean.ModuleUsage.writeUsage, "the usage writer: it returns `IO Unit` (ModuleUsage.lean:1566-1568), and its only \
-    outputs are the files it writes, `.resolved`, `.bodyreads` and `.usage` (ModuleUsage.lean:1624, 1675-1676), after \
+    outputs are the files it writes, `.resolved`, `.bodyreads` and `.usage` (ModuleUsage.lean:1624, 1675-1676), and \
+    with `part?` the module's part of its usage key and the compact record of its `.usage` (writeUsekeyPart), after \
     it snapshots the recorded reads (ReadSnapshot.take, :1571). Reading such a file back at elaboration is outside the \
     cutoff's guarantee, as `include_str` or reading an `.olean` directly is"),
   -- the toolchain mark (LINUX-2693): the mint, the mark's eliminators, and the helpers that pass their module's mark
