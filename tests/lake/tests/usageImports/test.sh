@@ -137,6 +137,25 @@ printf 'namespace Foo\ndef a : Nat := 1\nend Foo\n' > T/NsA.lean
 printf 'namespace Foo\ndef b : Nat := 2\nend Foo\n' > T/NsB.lean
 printf 'import T.NsB\nimport T.NsA\ndef u : Nat := 0\n' > T/NsUmb.lean
 printf 'import T.NsA\nimport T.NsUmb\nnamespace Foo\ntheorem nsUse : a + u = 1 := rfl\nend Foo\n' > T/NsUse.lean
+# Namespace enumeration is not order-free (review-usage-imports-r3.md R3-1): T.NsEnumUse lists the namespaces through
+# the public `Environment.getNamespaces`, in the imported hash map's order; the two names' scrambled hashes share their
+# low 24 bits, so they share a bucket, whose order is their providers' (T.NsEnumA, T.NsEnumB), which the umbrella reverses
+printf 'namespace R3Namespace1382\nend R3Namespace1382\n' > T/NsEnumA.lean
+printf 'namespace R3Namespace1915\nend R3Namespace1915\n' > T/NsEnumB.lean
+printf 'import T.NsEnumB\nimport T.NsEnumA\ndef nsEnumMarker : Nat := 0\n' > T/NsEnumUmb.lean
+cat > T/NsEnumUse.lean <<'EOF'
+import Lean
+import T.NsEnumA
+import T.NsEnumB
+import T.NsEnumUmb
+open Lean Elab Command in
+run_cmd do
+  let got := (Environment.getNamespaces (← getEnv)).toList.filter
+    (fun n => n.toString.startsWith "R3Namespace")
+  unless toString got == "[R3Namespace1915, R3Namespace1382]" do
+    throwError "namespace enumeration order changed: {got}"
+example : nsEnumMarker = 0 := rfl
+EOF
 test_run build
 
 ALL="T.X T.Y T.A T.B T.Clean T.Unused T.Overlap T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down"
@@ -435,6 +454,15 @@ test_cmd $FIX hasscope rs10.json T.NsUse Foo
 test_cmd $FIX manifest ns.json T.NsUse T.NsA T.NsB T.NsUmb T.NsUse
 test_status 1 usage-imports analyze --manifest ns.json --readsets rs10.json --out ns-report.json
 test_cmd $FIX expect ns-report.json findings 1 'T.NsUse remove=T.NsA keep=T.NsUmb/T.NsUmb/read'
+# Not order-free: T.NsEnumUse reads namespacesExt's whole state, which enumerates; its edit, which would reverse the
+# providers of its two namespaces, is refused (review-usage-imports-r3.md R3-1)
+test_cmd $FIX chunk chunk12.json T.NsEnumA T.NsEnumB T.NsEnumUmb T.NsEnumUse
+test_status 0 usage-imports project --manifest chunk12.json --out rs12.json
+test_cmd $FIX hasstate rs12.json T.NsEnumUse Lean.namespacesExt
+test_cmd $FIX manifest nsenum.json T.NsEnumUse T.NsEnumA T.NsEnumB T.NsEnumUmb T.NsEnumUse
+test_status 0 usage-imports analyze --manifest nsenum.json --readsets rs12.json --out nsenum-report.json
+test_cmd $FIX expect nsenum-report.json clean 1 \
+  'T.NsEnumUse unchanged=yes keep=T.NsEnumA/T.NsEnumA/unchanged,T.NsEnumB/T.NsEnumB/unchanged,T.NsEnumUmb/T.NsEnumUmb/unchanged,Lean/Lean/unchanged'
 
 # The genuine body read keeps T.Deprecated, beside `import Lean`, which no other import reaches
 test_cmd $FIX chunk chunk6.json T.Deprecated T.UseDeprecated

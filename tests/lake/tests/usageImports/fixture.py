@@ -61,6 +61,9 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
       Checks that MODULE's read set in the read-sets file RS reads the class CLASS (dotted), and that the class is among
       its `orderedClasses`, the classes whose global instances reached its compile's code in their order; with `-`,
       that it is not.
+  fixture.py hasstate RS MODULE EXT
+      Checks that MODULE's read set in the read-sets file RS reads the whole state of the extension EXT (dotted, its
+      user name: a private extension's `_private.<module>.0.` prefix is dropped).
 """
 import hashlib
 import json
@@ -308,6 +311,14 @@ def main(argv):
         assert (cls in ordered) == want, \
             f'{argv[2]}: {argv[-1]} {"not " if want else ""}among the ordered classes {[dotted(c) for c in ordered]}'
         print(f'ok {argv[2]}: {argv[-1]} {"" if want else "not "}ordered')
+    elif cmd == 'hasstate':
+        d = json.load(open(argv[1]))
+        m = next(m for m in d['modules'] if dotted(m['name']) == argv[2])
+        def user(n):
+            return n[n.index(0) + 1:] if n[:1] == ['_private'] and 0 in n else n
+        states = [user(d['names'][i]) for i in m['states']]
+        assert comps(argv[3]) in states, f'{argv[2]} reads no whole state of {argv[3]}: {[dotted(s) for s in states]}'
+        print(f'ok {argv[2]} reads the whole state of {argv[3]}')
     elif cmd == 'hasroot':
         d = json.load(open(argv[1]))
         hits = [(m['name'], d['names'][e]) for m in d['modules'] if dotted(m['name']) in argv[2:]
