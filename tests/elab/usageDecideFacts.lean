@@ -25,7 +25,7 @@ def usageOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) : UsageS
   specKeys := #[], specLookups := #[], found := #[], foundAll := none, readDecls := #[], readModules := #[],
   readScopes := #[], readStates := #[], readInstances := #[], readHeaders := #[], imports := d 14, table := d 15,
   closureFlat := #[], exported? := none, usedE := #[], foundE := #[], readDeclsE := #[], readModulesE := #[],
-  readHeadersE := #[], digestedE := #[] }
+  readHeadersE := #[], digestedE := #[], uncovered := #[], treeWhole := #[], extraUses := #[], wholeConstructs := #[] }
 
 /-- The facts of `Fix.R`, whose closure is `Fix.A` alone and unchanged, with `kindP` for what `Fix.P` is. -/
 def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP : ModuleKind) : Facts Id :=
@@ -131,9 +131,25 @@ def counting (f : Facts Id) : Facts (StateM Nat) := {
 def rec (fields : List (String × Json)) : Json :=
   Json.mkObj (fields ++ [("module", ModuleUsage.nameToJson `T.B), ("kind", toJson "terminal")])
 #guard (DecisionRecord.ofJson? (DecisionRecord.render `T.B "terminal" [("result", toJson "kept")])) matches .ok _
-#guard DecisionRecord.formatVersion == 2
+#guard DecisionRecord.formatVersion == 3
 #guard (DecisionRecord.ofJson? (rec [("version", toJson (1 : Nat))])) matches .error _
-#guard (DecisionRecord.ofJson? (rec [("version", toJson (3 : Nat))])) matches .error _
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (2 : Nat))])) matches .error _
 #guard (DecisionRecord.ofJson? (rec [])) matches .error _
-#guard (DecisionRecord.ofJson? (rec [("version", toJson (2 : Nat))])) matches .ok _
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (3 : Nat))])) matches .ok _
+
+-- a refusal site round-trips with its structured fields (LINUX-4034): the extension, the tree, the stop point and why a
+-- read is whole
+def siteW : RefusalSite :=
+  {rule := "read-states", extension? := `Lean.Meta.simpExtension, cause? := ModuleUsage.WholeCause.notKeyed.name}
+#guard (RefusalSite.ofJson? (toJson siteW)).toOption == some siteW
+def siteT : RefusalSite :=
+  {rule := "read-tree", module? := `Fix.A, extension? := `Lean.Meta.simpExtension,
+   tree? := some 1, stop? := some 0}
+#guard (RefusalSite.ofJson? (toJson siteT)).toOption == some siteT
+-- a whole read of an extension that no key covers names its extension and its cause
+#guard match decidePure {factsOf #[] .closure with
+    usage := .ok {usageOf #[] with readStates := #[(`Lean.Meta.simpExtension, d 40)]}} with
+  | .compile s _ => s.rule == "read-states" && s.cause? == some "not-keyed" &&
+      s.extension? == some `Lean.Meta.simpExtension
+  | .keep => false
 

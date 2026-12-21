@@ -3,10 +3,11 @@
 
 FILE is the JSON-lines file the build wrote; MODULES is a comma-separated list of the modules the build has jobs for:
 each must have exactly one terminal record, with a known result (a module with none, or two, fails). Every record must
-carry the format version 2 (Lake.DecisionRecord.formatVersion; a record of another version, or with none, fails),
-have exactly its kind's version-2 keys (KEYS; for an attempt also its candidate's, site's and facts' keys, and facts'
-`views`, `viewsE` and `extraOlean` sub-keys),
-name its module as a component array and have a known kind. Each EXPECT is one of:
+carry the format version 3 (Lake.DecisionRecord.formatVersion; a record of another version, or with none, fails),
+have exactly its kind's version-3 keys (KEYS; for an attempt also its candidate's, site's and facts' keys, and facts'
+`views`, `viewsE` and `extraOlean` sub-keys; an attempt's `verdictNs` a natural number; a terminal's `uncovered` an
+object from rule to a positive count), name its module as a component array and have a known kind; a site's `cause`
+must be one of CAUSES (tests/lake/tests/usageKeys.causes). Each EXPECT is one of:
 
   M:terminal=RESULT[@CANDIDATE]   M's terminal result (and its candidate: `trace` or `index`, which matches any entry);
                                   RESULT may list alternatives, as `traceReuse|inputHashRestore`
@@ -15,41 +16,48 @@ name its module as a component array and have a known kind. Each EXPECT is one o
   M:noattempt                     M has no attempt record
   M:site.rule=RULE                M's last attempt refused with that rule
   M:site.module=NAME              ... at that module
+  M:site.FIELD=VALUE              ... with that value of the site's field (`extension` and `declaration` given as
+                                  names, `/`-separated; `cause`, `useKind`, `construct`, `tree`, `stop` as written)
   M:facts.FACT=STATUS             M's last attempt read FACT with that status (`ok`, `error`, `absent`, `notRead`)
   M:keepRejected=BY               M has a keepRejected record by BY (`keepOutputs`, `sourceChanged`)
   M:noVerdict                     M has a noVerdict record
   M:order=KIND,KIND,...           M's records of these kinds appear in this order (other kinds are skipped)
   M:envelope=CANDIDATE            M has exactly one line in the merge-queue gate's envelope shape: kind `attempt`,
-                                  `version` 2 as its last key, the module as a component array, a candidate of kind
+                                  `version` 3 as its last key, the module as a component array, a candidate of kind
                                   CANDIDATE, decision `keep`, and `site` and `reason` null (the gate compiles on zero
                                   such lines or two)
 
 Prints the failures and exits 1 if any, else prints `records: ok`.
 """
-import json, sys
+import json, os, sys
 
 KINDS = {"attempt", "noVerdict", "keepRejected", "mode", "terminal"}
 # Lake.DecisionRecord.formatVersion: a record of another version, or with none, is refused
-VERSION = 2
-# The exact keys of each kind of record at version 2 (the merge-queue gate's reader refuses any other key): a change to
-# a record's fields must bump the version. Version 2 added the facts recordedFlat and viewsE
+VERSION = 3
+# The exact keys of each kind of record at version 3 (the merge-queue gate's reader refuses any other key): a change to
+# a record's fields must bump the version. Version 2 added the facts recordedFlat and viewsE; 3 (LINUX-4034) the site's
+# structured fields, an attempt's verdictNs and a terminal's uncovered
 KEYS = {
-    "attempt": {"version", "module", "kind", "candidate", "decision", "site", "reason", "facts"},
+    "attempt": {"version", "module", "kind", "candidate", "decision", "site", "reason", "facts", "verdictNs"},
     "noVerdict": {"version", "module", "kind", "reason"},
     "keepRejected": {"version", "module", "kind", "candidate", "by"},
     "mode": {"version", "module", "kind", "mode"},
-    "terminal": {"version", "module", "kind", "result", "candidate"},
+    "terminal": {"version", "module", "kind", "result", "candidate", "uncovered"},
 }
 FACT_KEYS = {"binding", "modsys", "closureChangedFast", "recordedClosure", "recordedFlat", "usage", "resolved",
              "importOrder", "kernelDisjoint", "views", "viewsE", "extraOlean"}
 VIEW_KEYS = {"ok", "absent"}
 EXTRA_KEYS = {"ok", "error"}
-SITE_KEYS = {"rule", "check", "module", "artifact"}
+SITE_KEYS = {"rule", "check", "module", "artifact", "extension", "tree", "stop", "cause", "useKind", "declaration",
+             "construct"}
 CANDIDATE_KEYS = {"trace": {"kind"}, "index": {"kind", "entry"}}
+# The whole-read causes (Lean.ModuleUsage.WholeCause.name), one per line of tests/lake/tests/usageKeys.causes
+_CAUSES_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "usageKeys.causes")
+CAUSES = {l.split("#")[0].strip() for l in open(_CAUSES_FILE)} - {""}
 
 
 def schema_errors(r):
-    """The ways record `r` departs from its kind's exact version-2 key set (KEYS and the nested sets)."""
+    """The ways record `r` departs from its kind's exact version-3 key set (KEYS and the nested sets)."""
     errs = []
     want = KEYS[r["kind"]]
     if set(r) != want:
@@ -58,10 +66,20 @@ def schema_errors(r):
     if "candidate" in want and r["kind"] != "terminal" or isinstance(c, dict):
         if not isinstance(c, dict) or c.get("kind") not in CANDIDATE_KEYS or set(c) != CANDIDATE_KEYS[c["kind"]]:
             errs.append(f"candidate {c} is not a trace or index candidate")
+    if r["kind"] == "terminal":
+        u = r.get("uncovered")
+        if not isinstance(u, dict) or not all(isinstance(n, int) and not isinstance(n, bool) and n > 0
+                                              for n in u.values()):
+            errs.append(f"uncovered {u} is not an object from rule to a positive count")
     if r["kind"] == "attempt":
+        ns = r.get("verdictNs")
+        if not isinstance(ns, int) or isinstance(ns, bool) or ns < 0:
+            errs.append(f"verdictNs {ns} is not a natural number")
         site = r.get("site")
         if site is not None and (not isinstance(site, dict) or set(site) != SITE_KEYS):
             errs.append(f"site {site} has not the keys {sorted(SITE_KEYS)}")
+        elif site is not None and site["cause"] is not None and site["cause"] not in CAUSES:
+            errs.append(f"site cause {site['cause']} is not one of {sorted(CAUSES)}")
         f = r.get("facts")
         if not isinstance(f, dict) or set(f) != FACT_KEYS:
             errs.append(f"facts keys {sorted(set(f or {}) ^ FACT_KEYS)} differ from the schema")
@@ -162,7 +180,10 @@ def main():
             key, _, want = rest[5:].partition("=")
             site = (attempts[-1].get("site") or {}) if attempts else {}
             got = site.get(key)
-            got = "/".join(str(c) for c in name_of(got) or ()) if key == "module" else got
+            if key in ("module", "extension", "declaration"):
+                got = "/".join(str(c) for c in name_of(got) or ())
+            elif key in ("tree", "stop") and got is not None:
+                got = str(got)
             ok = got == want
         elif rest.startswith("facts."):
             key, _, want = rest[6:].partition("=")

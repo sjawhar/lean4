@@ -386,4 +386,113 @@ def digestJsonInto (acc : String) (d : Digest) : String := (d.hexInto (acc.push 
   let acc := if h : 0 < xs.size then f acc xs[0] else acc
   (xs.foldl (start := 1) (init := acc) fun acc x => f (acc.push ',') x).push ']'
 
+/-- Reads a name as `nameToJson` writes it. -/
+def nameOfJson? (j : Json) : Except String Name :=
+  (do (← j.getArr?).foldlM (init := Name.anonymous) fun p c => do
+    match c with
+    | .str s => return Name.mkStr p s
+    | .num _ => return Name.mkNum p (← fromJson? c)
+    | _ => throw s!"expected a name component, got {c.compress}")
+
+/-! ## Why a read is whole (LINUX-4034)
+
+The finer usage keys record some reads by key beside the whole form the release before them recorded. A read that a
+module's record keeps whole names why, so that a decision can tell a whole read kept on purpose from a missed key. -/
+
+set_option genSizeOf false in
+/-- Why a reader's record keeps a read whole instead of keyed (`.usage` field `treeWhole`; Lake's refusal sites). -/
+inductive WholeCause where
+  /-- No finer key covers the read: the extension, the class or the scope is read as the release before the keys read
+  it. Every whole read is so until a key covers it. -/
+  | notKeyed
+  /-- A public getter read it (`getSimpTheorems`, `SimpExtension.getTheorems`, `getSimprocs`, `getEMatchTheorems`,
+  any getter but the tactics' by-key ones): a reader that lists the set or hands its state on, such as `exact?`,
+  `apply?` and `rw?` through `LazyDiscrTree`, `SpecDB`, grind's `NormSym` or lint. A whole read wins over the same
+  module's keyed reads. -/
+  | publicGetter
+  /-- Default instances, a separate map read whole. -/
+  | defaultInstances
+  /-- The recorder passed one of its bounds (queries, frames), so the record misses queries. -/
+  | bound
+  /-- A simproc that is not builtin ran in a keyed simp call, so code outside the toolchain saw the keyed state. -/
+  | librarySimproc
+  /-- A library registered a grind propagator or solver, or wrote a builtin table after the seal, so code outside the
+  toolchain can see a keyed state. -/
+  | libraryCallback
+  /-- The writer's self-check found an entry a retrieval returned that the rule does not select (`uncovered`). -/
+  | selfCheckMiss
+  /-- The keyed state was read outside a recorded retrieval: a walk of `lemmaNames`, `toUnfold` or `erased`, or a
+  `getUnify`/`getMatch` on it that names no tree (machcsl's `SymSimp`, `FrameFilter`). -/
+  | outsideRetrieval
+  /-- The module-file pin: a reader that is no module file, or that `import all`s a module-system file, reads that
+  file's entries whole. -/
+  | moduleFilePin
+  /-- The read's key is switched off (`LAKE_USAGE_KEYS_OFF` or the release's default set); a decision's cause, never a
+  record's. -/
+  | keyOff
+
+/-- The stable name of a cause, as the `.usage` and the decision records write it. -/
+def WholeCause.name : WholeCause → String
+  | .notKeyed => "not-keyed" | .publicGetter => "public-getter" | .defaultInstances => "default-instances"
+  | .bound => "recorder-bound" | .librarySimproc => "library-simproc" | .libraryCallback => "library-callback"
+  | .selfCheckMiss => "self-check-miss" | .outsideRetrieval => "outside-retrieval" | .moduleFilePin => "module-file-pin"
+  | .keyOff => "key-off"
+
+/-- Every cause, in order. -/
+def WholeCause.all : Array WholeCause :=
+  #[.notKeyed, .publicGetter, .defaultInstances, .bound, .librarySimproc, .libraryCallback, .selfCheckMiss,
+    .outsideRetrieval, .moduleFilePin, .keyOff]
+
+/-- The cause named `n`, if any. -/
+def WholeCause.ofName? (n : String) : Option WholeCause :=
+  WholeCause.all.find? (·.name == n)
+
+/-- The cause of a whole read of `ext` in a record whose `treeWhole` rows are `rows`: the row's, else `notKeyed`. -/
+def WholeCause.of (rows : Array (Name × WholeCause)) (ext : Name) : WholeCause :=
+  (rows.find? (·.1 == ext)).map (·.2) |>.getD .notKeyed
+
+/-- A `treeWhole` row as the `.usage` records it: `[extension, cause]` (`WholeCause.name`). -/
+def treeWholeJsonInto (acc : String) (r : Name × WholeCause) : String :=
+  ((nameJsonInto (acc.push '[') r.1).push ',' ++ (Json.str r.2.name).compress).push ']'
+
+/-- Reads `treeWholeJsonInto`'s output. -/
+def treeWholeOfJson? (j : Json) : Except String (Name × WholeCause) := do
+  let #[e, c] ← j.getArr? | throw s!"expected a whole read row, got {j.compress}"
+  let some cause := WholeCause.ofName? (← c.getStr?) | throw s!"unknown whole-read cause {c.compress}"
+  return (← nameOfJson? e, cause)
+
+set_option genSizeOf false in
+set_option genInjectivity false in
+/-- A miss of the usage writer's self-check (`.usage` field `uncovered`): a retrieval returned an entry of `module`, on
+trie `trie` of `ext`, that the rule of the key `rule` does not select for the recorded queries. The writer records
+`ext` whole. Empty until a key records queries. -/
+structure TreeUncovered where
+  rule : String
+  module : Name
+  ext : Name
+  trie : UInt64
+
+scoped instance : Inhabited TreeUncovered := ⟨{ rule := "", module := .anonymous, ext := .anonymous, trie := 0 }⟩
+scoped instance : BEq TreeUncovered :=
+  ⟨fun a b => a.rule == b.rule && a.module == b.module && a.ext == b.ext && a.trie == b.trie⟩
+
+/-- An `uncovered` row as the `.usage` records it: `[rule, module, extension, trie]`. -/
+def treeUncoveredJsonInto (acc : String) (u : TreeUncovered) : String :=
+  let acc := (acc.push '[' ++ (Json.str u.rule).compress).push ','
+  let acc := (nameJsonInto acc u.module).push ','
+  let acc := (nameJsonInto acc u.ext).push ','
+  (acc ++ toString u.trie).push ']'
+
+/-- Reads `treeUncoveredJsonInto`'s output. -/
+def TreeUncovered.ofJson? (j : Json) : Except String TreeUncovered := do
+  let #[r, m, e, t] ← j.getArr? | throw s!"expected an uncovered read, got {j.compress}"
+  return { rule := ← r.getStr?, module := ← nameOfJson? m, ext := ← nameOfJson? e, trie := (← t.getNat?).toUInt64 }
+
+/-- The number of self-check misses per rule, sorted by rule (the terminal decision record's `uncovered`). -/
+def uncoveredCounts (us : Array TreeUncovered) : Array (String × Nat) :=
+  (us.map (·.rule)).qsort (· < ·) |>.foldl (init := #[]) fun acc r =>
+    match acc.back? with
+    | some (r', n) => if r' == r then acc.pop.push (r, n + 1) else acc.push (r, 1)
+    | none => acc.push (r, 1)
+
 end Lean.ModuleUsage

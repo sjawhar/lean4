@@ -39,11 +39,11 @@ step cold T/A:terminal=compiled T/B:terminal=compiled T/C:terminal=compiled T/B:
 # The checker's controls: it fails on a module with two terminal records, and on one with none
 cp cold.jsonl twice.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -F '["T","B"]' >> twice.jsonl
 grep -v '"kind":"terminal"' cold.jsonl > none.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -vF '["T","B"]' >> none.jsonl
-# ... and on a record of format version 3, and on one without a version (each record's last key is `version`, as Lean
-# writes a JSON object's keys sorted)
-sed 's/"version":2}$/"version":3}/' cold.jsonl > v3.jsonl
-sed 's/,"version":2}$/}/' cold.jsonl > noversion.jsonl
-for c in twice none v3 noversion; do
+# ... and on a record of format version 2 (the module-file integration's, before LINUX-4034's fields), and on one
+# without a version (each record's last key is `version`, as Lean writes a JSON object's keys sorted)
+sed 's/"version":3}$/"version":2}/' cold.jsonl > v2.jsonl
+sed 's/,"version":3}$/}/' cold.jsonl > noversion.jsonl
+for c in twice none v2 noversion; do
   if python3 ../check.py "$c.jsonl" "$MODS" > "$c.check" 2>&1; then
     echo "CASE control_$c: FAIL (the checker accepted it)"; failed+=("control_$c")
   else
@@ -101,9 +101,13 @@ doctor unused.jsonl facts-missing.jsonl attempt T/B 'del r["facts"]["resolved"]'
 doctor unused.jsonl views-missing.jsonl attempt T/B 'del r["facts"]["views"]["absent"]'
 doctor unused.jsonl viewsE-missing.jsonl attempt T/B 'del r["facts"]["viewsE"]["absent"]'
 doctor unused.jsonl flat-missing.jsonl attempt T/B 'del r["facts"]["recordedFlat"]'
+doctor unused.jsonl ns-missing.jsonl attempt T/B 'del r["verdictNs"]'
+doctor cold.jsonl uncov-bad.jsonl terminal T/B 'r["uncovered"] = {"simp": 0}'
+doctor used.jsonl cause-bad.jsonl attempt T/B 'r["site"]["cause"] = "no-such-cause"'
+doctor used.jsonl site-missing.jsonl attempt T/B 'del r["site"]["construct"]'
 doctor unused.jsonl same.jsonl attempt T/B 'pass'
 for c in term-extra term-missing att-extra att-missing facts-extra facts-missing views-missing viewsE-missing \
-    flat-missing; do
+    flat-missing ns-missing uncov-bad cause-bad site-missing; do
   if python3 ../check.py "$c.jsonl" "$MODS" > "schema-$c.check" 2>&1; then
     echo "CASE control_schema_$c: FAIL (the checker accepted it)"; failed+=("control_schema_$c")
   else
@@ -165,6 +169,14 @@ if grep -q leantar unpack.out; then echo "CASE unpack_ran: PASS"; else echo "CAS
 printf 'import 1\n' > T/A.lean
 step badheader T/A:terminal=otherFailure T/B:terminal=blocked T/C:terminal=blocked
 seta 2 9
+
+# 10b. A whole read names its extension and why it is whole (LINUX-4034): B runs simp, which reads the simp set whole,
+# as no key covers it yet; a new simp lemma in A compiles B at `read-states`, cause `not-keyed`
+printf 'import T.A\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > T/B.lean
+"$LAKE" build > settle2.out 2>&1 || { echo "--- settle2: build failed"; cat settle2.out; }
+printf 'def a := 2\ndef unused := 9\n@[simp] theorem unused_eq : unused = 9 := rfl\n' > T/A.lean
+step wholeread T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=read-states T/B:site.cause=not-keyed \
+  T/B:site.extension=Lean/Meta/simpExtension T/B:terminal=compiled
 
 # 11. `--fail-fast` (the fixture of failFastImport): Fail's compile fails, and the cancellation token stops Importer,
 # whose import Slow waits on a target that finishes only once the build is canceled: Importer is blocked, "stopped

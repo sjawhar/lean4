@@ -2026,8 +2026,14 @@ def Module.writeDecisionTerminal (mod : Module) (job : Job ModuleOutputArtifacts
         else if p.compiling && !(p.terminal?.any (["compiled", "serviceHit"].contains ·.kind)) then
           pure {kind := "compileFailed"}
         else pure {kind := "otherFailure"}
+    -- the module's self-check misses per rule (LINUX-4034), from the `.usage` its job ends with; `{}` when none or
+    -- when it has none
+    let uncovered : Json ← do
+      let bytes? ← (some <$> IO.FS.readBinFile mod.usageFile).catchExceptions fun _ => pure none
+      let us := (bytes?.bind UsageLayout.uncovered?).getD #[]
+      pure <| Json.mkObj ((ModuleUsage.uncoveredCounts us).toList.map fun (rule, n) => (rule, toJson n))
     sink.write <| DecisionRecord.render mod.name "terminal"
-      [("result", toJson t.kind), ("candidate", toJson t.candidate?)]
+      [("result", toJson t.kind), ("candidate", toJson t.candidate?), ("uncovered", uncovered)]
     return r
 
 /--
