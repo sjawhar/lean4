@@ -83,6 +83,39 @@ def runAction (action : Name) : TermElabM Unit := do
     keep (s.isErased (.decl ``Nat.add_comm))
   -- lia's state
   | `site.lia.getStateByKey => keep (Grind.liaExt.getState (← getEnv))
+  -- simp's recorded read sites (Key 2): the queries of the simp set's post trie, the names rewriting asks about, and
+  -- the by-key read of the set; the same for the simprocs
+  | `site.simp.getMatchWithExtra =>
+    let s ← getSimpTheorems
+    keep (← s.post.getMatchWithExtraIn (mkNatAdd (mkNatLit 1) (mkNatLit 0)) (usageTreeId s.usageTree 1))
+  | `site.simp.getMatchLiberal =>
+    let s ← getSimpTheorems
+    keep (← s.post.getMatchLiberalIn (mkNatAdd (mkNatLit 1) (mkNatLit 0)) (usageTreeId s.usageTree 1))
+  | `site.simp.erased =>
+    let s ← getSimpTheorems
+    let o : Origin := .decl ``Nat.add_zero
+    keep (noteTreeName o.key (s.erased.contains o))
+  | `site.simp.toUnfold => keep ((← getSimpTheorems).isDeclToUnfold ``Nat.add)
+  | `site.simp.isLemma => keep ((← getSimpTheorems).isLemma (.decl ``Nat.add_zero))
+  -- simp's rewriting of `1 + 0` with the default simp set and simprocs: its queries, the entries they return
+  -- (`noteTreeReturned`) and the names it asks about, as the `simp` tactic makes them
+  | `site.simp.rewrite =>
+    let ctx ← Simp.mkContext {} #[← getSimpTheorems] (← getSimpCongrTheorems)
+    let (r, _) ← Simp.main (mkNatAdd (mkNatLit 1) (mkNatLit 0)) ctx (methods := ← Simp.mkDefaultMethods)
+    keep r.expr
+  -- instance synthesis's lookup of a class's instances: the unification query on the instance trie and the entries
+  -- it returns
+  | `site.inst.getInstances =>
+    keep (← SynthInstance.getInstances (mkApp (mkConst ``ToString [levelZero]) (mkConst ``Nat)))
+  -- the simp tactic's by-key reads of the simp set and the simprocs (`getSimpTheoremsByKey`, `getSimprocsByKey`,
+  -- private to the tactics, so reached through the tactic) on the goal `1 + 0 = 1`
+  | `site.simp.tactic =>
+    let goal ← mkFreshExprMVar (← mkEq (mkNatAdd (mkNatLit 1) (mkNatLit 0)) (mkNatLit 1))
+    let _ ← Lean.Elab.Tactic.run goal.mvarId! (Lean.Elab.Tactic.evalTactic (← `(tactic| simp)))
+    keep (← instantiateMVars goal)
+  | `site.simprocs.getMatchWithExtra =>
+    let s ← Simp.getSimprocs
+    keep (← s.post.getMatchWithExtraIn (mkNatAdd (mkNatLit 1) (mkNatLit 0)) (usageTreeId s.usageTree 1))
   | _ => throwError "hbprobe: no probe {action}"
 
 syntax (name := hbprobeCmd) "hbprobe " declId " runs " ident : command
@@ -129,3 +162,30 @@ hbprobe hbprobe.control.hbprobe.site.grind.namesAsked runs site.grind.namesAsked
 hbprobe_warm site.lia.getStateByKey
 hbprobe hbprobe.site.lia.getStateByKey runs site.lia.getStateByKey
 hbprobe hbprobe.control.hbprobe.site.lia.getStateByKey runs site.lia.getStateByKey
+hbprobe_warm site.simp.getMatchWithExtra
+hbprobe hbprobe.site.simp.getMatchWithExtra runs site.simp.getMatchWithExtra
+hbprobe hbprobe.control.hbprobe.site.simp.getMatchWithExtra runs site.simp.getMatchWithExtra
+hbprobe_warm site.simp.getMatchLiberal
+hbprobe hbprobe.site.simp.getMatchLiberal runs site.simp.getMatchLiberal
+hbprobe hbprobe.control.hbprobe.site.simp.getMatchLiberal runs site.simp.getMatchLiberal
+hbprobe_warm site.simp.erased
+hbprobe hbprobe.site.simp.erased runs site.simp.erased
+hbprobe hbprobe.control.hbprobe.site.simp.erased runs site.simp.erased
+hbprobe_warm site.simp.toUnfold
+hbprobe hbprobe.site.simp.toUnfold runs site.simp.toUnfold
+hbprobe hbprobe.control.hbprobe.site.simp.toUnfold runs site.simp.toUnfold
+hbprobe_warm site.simp.isLemma
+hbprobe hbprobe.site.simp.isLemma runs site.simp.isLemma
+hbprobe hbprobe.control.hbprobe.site.simp.isLemma runs site.simp.isLemma
+hbprobe_warm site.simp.rewrite
+hbprobe hbprobe.site.simp.rewrite runs site.simp.rewrite
+hbprobe hbprobe.control.hbprobe.site.simp.rewrite runs site.simp.rewrite
+hbprobe_warm site.simp.tactic
+hbprobe hbprobe.site.simp.tactic runs site.simp.tactic
+hbprobe hbprobe.control.hbprobe.site.simp.tactic runs site.simp.tactic
+hbprobe_warm site.simprocs.getMatchWithExtra
+hbprobe hbprobe.site.simprocs.getMatchWithExtra runs site.simprocs.getMatchWithExtra
+hbprobe hbprobe.control.hbprobe.site.simprocs.getMatchWithExtra runs site.simprocs.getMatchWithExtra
+hbprobe_warm site.inst.getInstances
+hbprobe hbprobe.site.inst.getInstances runs site.inst.getInstances
+hbprobe hbprobe.control.hbprobe.site.inst.getInstances runs site.inst.getInstances

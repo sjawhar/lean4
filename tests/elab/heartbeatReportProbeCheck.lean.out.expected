@@ -1,6 +1,4 @@
 commands missing a row: []
 probes whose row differs with recording on: []
-commands kept at their final check (budget 1): 15 of 15
-twins not exactly 1 above their probe with recording on: []
-twins differing from their probe with recording off: []
-hbprobe.control.base with recording on minus off: 1
+commands kept at their final check (budget 1): 33 of 33
+twins not exactly 1 higher with recording on: []
