@@ -286,12 +286,14 @@ private def mkGeneratorNodeFor? (key mvar : Expr) (handOut : Bool) : MetaM (Opti
 
 /-- A generator node for `mvar`; its `instances` hand the global candidates out in their order, so the class is recorded
 as one whose global instances reached code in their order (`noteUsageInstanceGlobal`). -/
+@[noinline]
 def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) :=
   mkGeneratorNodeFor? key mvar true
 
 /--
   Create a new generator node for `mvar` and add `waiter` as its waiter.
   `key` must be `mkTableKey mctx mvarType`. -/
+@[noinline]
 def newSubgoal (mctx : MetavarContext) (key : Expr) (mvar : Expr) (waiter : Waiter) : SynthM Unit :=
   withMCtx mctx do withTraceNode' `Meta.synthInstance do
     match (← mkGeneratorNodeFor? key mvar (!(← read).unobserved)) with
