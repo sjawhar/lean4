@@ -68,13 +68,23 @@ for ext in olean usage; do (
   usepack_has "$tree/$OUT/B.usepack" u
   usepack_has "$tree/$OUT/B.usepack" v
   test_exp -s "$tree/$OUT/B.olean"
-  if [ "$ext" = usage ]; then
-    usepack_part "$tree/$OUT/B.usepack" u > "$W/$label.usage"
-    materialized="$W/$label.usage"
+  if [ "$ext" = usage ] && ref=$(usepack_ref "$tree/$OUT/B.usepack" u); then
+    # B's `.usage` stays with the service (the outputs hold the key part; `doc/dev/usepack.md`), so no bytes were
+    # materialized to check: its pack names it by the digest the run reported, which names no blob the service holds
+    reported=$("$PYTHON" -c 'import json, sys
+row, = [r for r in map(json.loads, open(sys.argv[1])) if r["target"] == "T.B"]
+print(row["outputs"]["usage"])' "$W/$label.jsonl")
+    test_exp "$ref" = "$reported"
+    test_exp ! -e "$FAKE_CAS/${ref%%/*}"
   else
-    materialized="$tree/$OUT/B.olean"
+    if [ "$ext" = usage ]; then
+      usepack_part "$tree/$OUT/B.usepack" u > "$W/$label.usage"
+      materialized="$W/$label.usage"
+    else
+      materialized="$tree/$OUT/B.olean"
+    fi
+    test_cmd "$PYTHON" "$RECORD_CHECK" wrong-digest "$W/$label.jsonl" T.B "$ext" "$materialized"
   fi
-  test_cmd "$PYTHON" "$RECORD_CHECK" wrong-digest "$W/$label.jsonl" T.B "$ext" "$materialized"
   if usepack_has "$tree/$OUT/B.usepack" k; then
     echo "FAILURE: $label wrote a key despite the wrong digest" >&2
     exit 1
