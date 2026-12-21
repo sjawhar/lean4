@@ -7,6 +7,7 @@ module
 prelude
 public import Lean.Meta.Tactic.Grind.Proof
 import Init.Grind
+import Lean.Util.ModuleUsage.TreeRegistry
 public section
 namespace Lean.Meta.Grind
 
@@ -24,9 +25,14 @@ structure BuiltinPropagators where
 
 builtin_initialize builtinPropagatorsRef : IO.Ref BuiltinPropagators ← IO.mkRef {}
 
+-- Written after the seal only by a plugin or an imported module (`Lean.registerSealedRef`).
+builtin_initialize registerSealedRef builtinPropagatorsRef
+
 private def registerBuiltinPropagatorCore (declName : Name) (up : Bool) (proc : Propagator) : IO Unit := do
   unless (← initializing) do
     throw (IO.userError s!"invalid builtin `grind` propagator declaration, it can only be registered during initialization")
+  -- A propagator can look at grind's extension states, which plain `grind` reads by key.
+  ModuleUsage.noteLibraryObserver
   if up then
     builtinPropagatorsRef.modify fun { up, down } => { up := up.insert declName proc, down }
   else
