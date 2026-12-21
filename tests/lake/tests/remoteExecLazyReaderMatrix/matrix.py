@@ -772,6 +772,140 @@ def cmd_rc_rekey(mapping, input_hash):
     print(f'mock shared cache: {p.name} of target {data.get("target")} also as {dest.name}')
 
 
+DESCR = re.compile(r'[0-9a-f]{16}\.[A-Za-z0-9.]+')
+
+
+def descrs_in(value):
+    """Every artifact descriptor `<hash>.<ext>` among the strings of a JSON value."""
+    if isinstance(value, str):
+        return {value} if DESCR.fullmatch(value) else set()
+    if isinstance(value, dict):
+        value = list(value.values())
+    return set().union(*map(descrs_in, value)) if isinstance(value, list) else set()
+
+
+def json_data(p):
+    """The `data` of a Lake cache mapping, a shared cache mapping or a usage-index file at P, or None."""
+    try:
+        out = json.loads(Path(p).read_text())
+    except (OSError, ValueError):
+        return None
+    return out.get('data', out) if isinstance(out, dict) else None
+
+
+def cmd_drop_module(tree, cache, module, input_hash):
+    """Removes MODULE from TREE's build directory (each `<Module/Path>.*` under `lib/lean` and `ir`) and from the Lake
+    cache CACHE: its mappings of INPUT_HASH and of its saved trace's input hash, each entry that they or the trace name
+    but one that another module's trace names, and each usage-index file that names one of those entries."""
+    cache, build = Path(cache), Path(tree) / '.lake/build'
+    trace = saved_trace(tree, module) or {}
+    descrs, gone = descrs_in(trace.get('outputs')), []
+    for h in {input_hash, trace.get('depHash')} - {None, ''}:
+        for p in sorted((cache / 'outputs').glob(f'*/{h}.json')):
+            descrs |= descrs_in(json_data(p))
+            gone.append(p)
+    for other in ('T.A', 'T.B', 'T.C'):
+        if other != module:
+            descrs -= descrs_in((saved_trace(tree, other) or {}).get('outputs'))
+    gone += [cache / 'artifacts' / d for d in sorted(descrs)]
+    index = cache / 'usage-index'
+    for p in sorted(index.rglob('*.json')) if index.is_dir() else []:
+        if descrs_in(json_data(p)) & descrs:
+            gone += [p, p.with_suffix('.pre')]
+    for sub in ('lib/lean', 'ir'):
+        gone += sorted((build / sub).glob(module.replace('.', '/') + '.*'))
+    for p in gone:
+        if p.is_file() or p.is_symlink():
+            p.unlink()
+            print(f'removed {norm_text(str(p))}')
+
+
+def cmd_shared_only(tree, cache, mappings, input_hash, module):
+    """Whether only the mock shared cache can supply MODULE: TREE's build directory holds no file of it, and the Lake cache
+    CACHE no mapping of INPUT_HASH and no entry or usage-index file that names an output of the shared cache's mapping of
+    INPUT_HASH in MAPPINGS (`shared-mapping`). Prints `only` or `elsewhere`, and what it finds on stderr."""
+    cache = Path(cache)
+    found = [str(p.relative_to(tree)) for sub in ('lib/lean', 'ir')
+             for p in sorted((Path(tree) / '.lake/build' / sub).glob(module.replace('.', '/') + '.*'))]
+    found += [f'cache/{p.relative_to(cache)}' for p in sorted((cache / 'outputs').glob(f'*/{input_hash}.json'))]
+    shared = descrs_in(json_data(Path(mappings) / f'{input_hash}.json'))
+    found += [f'cache/artifacts/{d}' for d in sorted(shared) if (cache / 'artifacts' / d).exists()]
+    index = cache / 'usage-index'
+    for p in sorted(index.rglob('*.json')) if index.is_dir() else []:
+        if descrs_in(json_data(p)) & shared:
+            found.append(f'cache/{p.relative_to(cache)}')
+    print(f'{module} of input hash {input_hash} outside the mock shared cache (whose mapping names {len(shared)} '
+          f'outputs): {", ".join(found) or "nothing"}', file=sys.stderr)
+    print('elsewhere' if found or not shared else 'only')
+
+
+def cmd_shared_restore(log, module):
+    """Whether the LAKE_REMOTE_EXEC_LOG file LOG of a build has a line of MODULE or of one of its facets with the result
+    `bucket`, a restore from the shared cache. Prints those lines' results."""
+    lines = [r for r in rows(log) if str(r.get('target')).split(':')[0] == module]
+    print(f'{norm_text(log)}: ' + ('; '.join(f'{r.get("target")}={r.get("result")}' for r in lines) or 'no line'))
+    if not any(r.get('result') == 'bucket' for r in lines):
+        print(f'(a) no line of {module} has the result bucket')
+        sys.exit(1)
+
+
+def mock_mappings(mappings):
+    """Each mapping (MAPPINGS, the mock shared cache's `in/`) and alias (`kept/` beside it) of the mock: its path and
+    target."""
+    for d in (Path(mappings), Path(mappings).parent / 'kept'):
+        for p in sorted(d.glob('*.json')) if d.is_dir() else []:
+            try:
+                yield p, json.loads(p.read_text()).get('target')
+            except (OSError, ValueError, AttributeError):
+                yield p, None
+
+
+def cmd_mock_only(mappings, module):
+    """Removes each mapping and alias of the mock shared cache (`mock_mappings`) whose target is not MODULE or one of its
+    facets, and lists those it keeps."""
+    keep = re.compile(rf'(?:[^/]+/\+)?{re.escape(module)}(?::\S+)?')
+    for p, t in list(mock_mappings(mappings)):
+        if keep.fullmatch(str(t)):
+            print(f'mock shared cache: keeps {p.parent.name}/{p.name} of {t}')
+        else:
+            p.unlink()
+            print(f'mock shared cache: removes {p.parent.name}/{p.name} of {t}')
+
+
+def cmd_mapping_read(mappings, module, *pairs):
+    """Whether a window of the mock shared cache's log (the requests of one command or build, `mock_window`) has a `GET`
+    that the mock answered with 200 of MODULE's mapping under the input hash given with the window, or of a mapping of
+    one of MODULE's facets (a precompiled output's), as the target of the mock's copy in MAPPINGS (`shared-mapping`)
+    names. PAIRS: `INPUT_HASH WINDOW` pairs. Prints each window's mapping requests with their targets, then the targets
+    of the mock's mappings and aliases."""
+    def target(h):
+        try:
+            return json.loads((Path(mappings) / f'{h}.json').read_text()).get('target')
+        except (OSError, ValueError, AttributeError):
+            return None
+    found = False
+    for h, window in zip(pairs[::2], pairs[1::2]):
+        p = Path(window)
+        lines = p.read_text().splitlines() if p.exists() else []
+        reads = []
+        for line in lines:
+            m = re.match(r'GET \S*/in/([0-9a-f]+)\.json -> (\S+)', line)
+            if not m:
+                continue
+            t = target(m.group(1))
+            reads.append(f'{m.group(1)} of {t or "no mapping"}: {m.group(2)}')
+            facet = re.fullmatch(rf'(?:[^/]+/\+)?{re.escape(module)}:\S+', str(t))
+            if m.group(2) == '200' and ((m.group(1) == h and t == module) or facet):
+                found = True
+        print(f'{norm_text(window)} ({module} input hash {h or "none"}): {len(lines)} requests, mapping reads: '
+              f'{"; ".join(reads) or "none"}')
+    held = Counter(f'{p.parent.name}: {t}' for p, t in mock_mappings(mappings))
+    print('mock shared cache mappings now: ' + ', '.join(f'{k} x{n}' for k, n in sorted(held.items())))
+    if not found:
+        print(f"(a) no command of the cell or of its reference read {module}'s mapping from the mock shared cache")
+        sys.exit(1)
+
+
 def cmd_restored(entry_file):
     """(r): the build directory holds the file of the entry in ENTRY_FILE (`own-entry`): a hard link to the entry or a file
     with its bytes, a `.hash` file beside it with the entry's Lake hash, and the SHA-256 of the record's digest."""
@@ -875,6 +1009,8 @@ COMMANDS = {
     'restored': cmd_restored, 'own-files': cmd_own_files, 'runs': cmd_runs, 'change-byte': cmd_change_byte,
     'no-bytes': cmd_no_bytes, 'baseline-selftest': cmd_baseline_selftest, 'dep-hash': cmd_dep_hash,
     'cache-mapping': cmd_cache_mapping, 'shared-mapping': cmd_shared_mapping, 'rc-rekey': cmd_rc_rekey,
+    'drop-module': cmd_drop_module, 'shared-only': cmd_shared_only, 'shared-restore': cmd_shared_restore,
+    'mapping-read': cmd_mapping_read, 'mock-only': cmd_mock_only,
 }
 
 if __name__ == '__main__':

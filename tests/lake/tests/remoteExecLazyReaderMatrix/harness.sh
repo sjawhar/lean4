@@ -94,11 +94,21 @@ source ./lib.sh
 #      (b) compares with no change: the setting off restores from the cache, a
 #      reader must not. Plain shake's checkNoBuild runs outside reader mode: its cells expect the setting off's result,
 #      judged by (b) against the setting off's changes.
-#   F14 F13 with LAKE_REMOTE_CACHE set to a mock shared cache that holds T.A (../remoteCache/lib.sh), which the cell
-#      asserts before the command: T.A's mapping of its current source's input hash, and each artifact that it names.
-#      The start puts the mapping that the plain route's push of the same source made under the cell's input hash,
-#      which a restore of the cell's T.A looks up; F14's cells take a mock shared cache of their own, apart from the
-#      `rc` cells', whose restores of a T.A of the same inputs would find it.
+#   F14 F13's starts with LAKE_REMOTE_CACHE set to a mock shared cache that holds T.A alone (../remoteCache/lib.sh;
+#      after the plain route's pushes of the chain, every mapping and alias of another target is removed, so that no
+#      runner's inputs of T.B can restore T.B's lost blob from it): the start puts the mapping that the push of the same
+#      source made under the cell's input hash, which a restore of the cell's T.A looks up, and, but in `native`, then
+#      removes T.A from the build directory and from the Lake cache (its mappings, entries and usage-index files), so
+#      that only a restore from the mock could supply it.
+#      The cell asserts before the command that the mock holds T.A's mapping of its current source's input hash and
+#      each artifact that it names, and that nothing else holds T.A (`native`: F13's Lake cache check; the mock supplies
+#      its precompiled outputs, whose keys in the Lake cache do not mix in the setting); that the first build of its
+#      reference (d) restores T.A from the mock (a `bucket` result); and that a command of the cell or that reference
+#      reads T.A's mapping there, or in `native` that of a precompiled output of T.A (a `GET` of it answered 200 in the
+#      mock's log, whose requests F14's phase takes one command at a time). F5's message, and (b) as F13's: a reader
+#      restores nothing. Plain shake's checkNoBuild and `setup-file-nobuild` restore T.A from the mock with both
+#      settings, so their (d) compares with the setting off's builds after its own command. F14's cells take a mock
+#      shared cache of their own, apart from the `rc` cells', whose restores of a T.A of the same inputs would find it.
 #      Only where the head has the shared cache's restore (../remoteExec/restore.sh) and the runner python 3.11 or
 #      later and curl with --aws-sigv4, which the mock shared cache needs; there every other cell also runs again with
 #      that setting (variant `rc`). Elsewhere the matrix prints `NOT RUN:` and what is missing.
@@ -154,20 +164,20 @@ source ./lib.sh
 # outputs, so a first build after the start builds them again); (e) the fake's log shows
 # the fault. The rows against a record at c180a1e4 take (a) and (b) from it, and a `*-off` row also (c) and no (d).
 #
-# Slices: `sN/test.sh` sets SLICE=N and SLICES (12) and sources this file, in `sN/work`; ctest and `L22_TESTS` name them
+# Slices: `sN/test.sh` sets SLICE=N and SLICES (14) and sources this file, in `sN/work`; ctest and `L22_TESTS` name them
 # `remoteExecLazyReaderMatrix/sN`. A slice takes whole start groups (`group_of`), so that a start is built in one slice
-# only: every slice assigns the groups alike, by their measured seconds (slice-weights.txt; the column with the `rc`
-# cells where they run), heaviest first, each to the slice with the fewest seconds so far; a group that the file does
-# not name weighs the mean of those it names. Every cell is in exactly one slice; each slice prints how many of all the
-# cells, groups and weighed seconds it takes, and its `CELL` lines. ctest runs as many tests at once as the runner has
-# CPUs (`-j$NPROC`), so the slices can run together: each takes the cgroup's CPUs divided by SLICES (at least one) at
-# once, and there are enough slices that one slice's work on one CPU stays well under ctest's default timeout of 1500 s
-# on a runner of 4 CPUs.
+# only: every slice assigns the groups alike, by their estimated seconds on CI (slice-weights.txt, whose header says how
+# they were measured; the column with the `rc` cells where they run), heaviest first, each to the slice with the fewest
+# seconds so far; a group that the file does not name weighs the mean of those it names. Every cell is in exactly one
+# slice; each slice prints how many of all the cells, groups and weighed seconds it takes, and its `CELL` lines. ctest
+# runs as many tests at once as the runner has CPUs (`-j$NPROC`), so the slices can run together: each takes the
+# cgroup's CPUs divided by SLICES (at least one) at once, and there are enough slices that each slice's estimated time
+# on CI's runner of 4 CPUs stays under 650 s, well under ctest's default timeout of 1500 s.
 #
 # MATRIX_CELLS: a regular expression of the cell ids to run (default: all), within the slice; a slice with no cell that
 # it selects runs nothing and passes. MATRIX_JOBS: cells at once (default: the CPUs of the cgroup divided by SLICES, at
-# least one). MATRIX_VERBOSE=1 prints the log of every cell, not only of those that fail. A cell id is
-# `<command>:<fault>:c<cutoff>[:<variant>]`.
+# least one), but F14's, which run one at a time. MATRIX_VERBOSE=1 prints the log of every cell, not only of those that
+# fail. A cell id is `<command>:<fault>:c<cutoff>[:<variant>]`.
 
 mx baseline-selftest
 
@@ -379,9 +389,13 @@ if [ "${#shared[@]}" -gt 0 ]; then
       exit 1
     fi
   done
+  # Then the mock holds T.A alone: where a push's inputs of T.B equal a cell's, a mapping of T.B would restore T.B's lost
+  # blob, the cells' fault
+  mx mock-only "$MAPPINGS" T.A
+  # One at a time, so that each window of the mock's log holds the requests of one command (`mock_window`)
   mapfile -t keys < <(groups_of rcref "${shared[@]}")
-  if [ "${#keys[@]}" -gt 0 ]; then run_pool prep_rc_group rcgroups "${keys[@]}"; fi
-  run_pool run_cell cells "${shared[@]}"
+  if [ "${#keys[@]}" -gt 0 ]; then JOBS=1 run_pool prep_rc_group rcgroups "${keys[@]}"; fi
+  JOBS=1 run_pool run_cell cells "${shared[@]}"
   echo "F14 cells: ${#shared[@]} in $((SECONDS - started)) s"
   stop_mock
 fi
