@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Checks `usekey.part` files (doc/dev/usekey-part.md) against the usage keys Lake wrote.
+
+    check.py PARTS_DIR LEAN ROOT...
+
+PARTS_DIR holds the parts that `lean --usekey` wrote (`wrap-lean.sh` names them `<n>.part`, with `<n>.args` beside
+each). Each ROOT is searched for the keys Lake wrote today (`.usekey` parts of `*.usepack` packs, wherever a pack is:
+build directories and artifact caches) and for usage indexes (`usage-index/**/<name>.json` and `<name>.pre`). A key
+is matched with the parts whose header names the same `.usage` and `.olean` digests. For each matched key:
+
+  1. the key that joins the part with Lake's client fields (`closure`, `local`, `input` from the key; the header's
+     `extra` entries whose `.olean` is known) equals the key byte for byte;
+  2. the same join without `input`, whose `Lake.Hash.ofString` names the compile's usage-index entry, equals the key
+     without its `input`; that name is looked up among the usage-index entries found;
+  3. for each compact record found (`<name>.pre`), the compact segment of a part with the same `.usage` digest equals it.
+
+Controls, which must fail the comparison they belong to: one changed byte in the importer segment of a matched part,
+one in a compact segment, and the name of a join with one changed byte. The result is FAIL when a comparison fails, a
+control passes, or a check compared nothing (UNKNOWN is printed for what could not be enumerated).
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+
+def scan_string(b, i):
+    """The index after the JSON string starting at b[i] == '"'."""
+    assert b[i:i + 1] == b'"'
+    i += 1
+    while True:
+        c = b[i:i + 1]
+        if c == b'\\':
+            i += 2
+        elif c == b'"':
+            return i + 1
+        elif c == b'':
+            raise ValueError('unterminated string')
+        else:
+            i += 1
+
+
+def scan_value(b, i):
+    """The index after the JSON value starting at b[i] (compressed JSON: no whitespace)."""
+    c = b[i:i + 1]
+    if c == b'"':
+        return scan_string(b, i)
+    if c in (b'{', b'['):
+        depth = 0
+        while True:
+            c = b[i:i + 1]
+            if c == b'"':
+                i = scan_string(b, i)
+                continue
+            if c in (b'{', b'['):
+                depth += 1
+            elif c in (b'}', b']'):
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+            elif c == b'':
+                raise ValueError('unterminated value')
+            i += 1
+    j = i
+    while j < len(b) and b[j:j + 1] not in (b',', b']', b'}'):
+        j += 1
+    return j
+
+
+def members(b):
+    """The raw members of the compressed JSON object b, in order: [(key, raw value bytes)]."""
+    assert b[:1] == b'{', b[:20]
+    out, i = [], 1
+    if b[1:2] == b'}':
+        return out
+    while True:
+        j = scan_string(b, i)
+        key = json.loads(b[i:j])
+        assert b[j:j + 1] == b':'
+        k = scan_value(b, j + 1)
+        out.append((key, b[j + 1:k]))
+        if b[k:k + 1] == b'}':
+            assert k + 1 == len(b), 'bytes after the object'
+            return out
+        assert b[k:k + 1] == b','
+        i = k + 1
+
+
+def elements(b):
+    """The raw elements of the compressed JSON array b."""
+    assert b[:1] == b'['
+    out, i = [], 1
+    if b[1:2] == b']':
+        return out
+    while True:
+        k = scan_value(b, i)
+        out.append(b[i:k])
+        if b[k:k + 1] == b']':
+            return out
+        assert b[k:k + 1] == b','
+        i = k + 1
+
+
+def read_pack_key(path):
+    """The `.usekey` bytes of the pack at path, or None."""
+    with open(path, 'rb') as f:
+        head = f.read(256)
+        nl = head.find(b'\n')
+        if not head.startswith(b'lake-usepack 1 ') or nl < 0:
+            return None
+        fields = head[:nl].split(b' ')[2:]
+        k = fields[0]
+        if not k.startswith(b'k=') or k == b'k=-':
+            return None
+        size = int(k[2:].split(b':')[0])
+        f.seek(nl + 1)
+        return f.read(size)
+
+
+def parse_part(path):
+    with open(path, 'rb') as f:
+        b = f.read()
+    nl = b.index(b'\n')
+    h = b[:nl]
+    hdr = json.loads(h)
+    rest = b[nl + 1:]
+    if hdr.get('version') != 1 or len(rest) != hdr['importer'] + hdr['compact']:
+        raise ValueError(f'{path}: not a part of version 1 with the sizes its header gives')
+    return {
+        'path': path, 'raw': dict(members(h)), 'hdr': hdr,
+        'importer': rest[:hdr['importer']], 'compact': rest[hdr['importer']:],
+    }
+
+
+def join(key_members, part, with_input=True, importer=None):
+    """The key Lake writes from `part` and the client fields of the key whose raw members are `key_members`."""
+    km = dict(key_members)
+    hdr = part['hdr']
+    extra = [e for e, v in zip(elements(part['raw']['extra']), hdr['extra']) if v[1] is not None]
+    out = b'{"closure":' + km['closure'] + b',"extra":[' + b','.join(extra) + b'],"importer":'
+    out += part['importer'] if importer is None else importer
+    if with_input and 'input' in km:
+        out += b',"input":' + km['input']
+    out += b',"local":' + km['local']
+    out += b',"modsys":"' + hdr['modsys'].encode() + b'","olean":"' + hdr['olean'].encode()
+    out += b'","usage":"' + hdr['usage'].encode() + b'","version":24}'
+    return out
+
+
+def without_input(key_members):
+    return b'{' + b','.join(json.dumps(k).encode() + b':' + v for k, v in key_members if k != 'input') + b'}'
+
+
+def first_diff(a, b):
+    n = min(len(a), len(b))
+    i = next((i for i in range(n) if a[i] != b[i]), n)
+    return f'first difference at byte {i}: key {a[max(0, i - 60):i + 60]!r} / join {b[max(0, i - 60):i + 60]!r}'
+
+
+def flip(b, at):
+    """b with the hex digit or byte at `at` changed."""
+    c = b[at:at + 1]
+    r = b'1' if c == b'0' else b'0' if c.isalnum() else bytes([b[at] ^ 1])
+    return b[:at] + r + b[at + 1:]
+
+
+def main():
+    parts_dir, lean, roots = sys.argv[1], sys.argv[2], sys.argv[3:]
+    fails, notes = [], []
+    parts, bad_parts = [], 0
+    for name in sorted(os.listdir(parts_dir)):
+        if name.endswith('.part'):
+            try:
+                parts.append(parse_part(os.path.join(parts_dir, name)))
+            except (ValueError, KeyError, json.JSONDecodeError) as e:
+                bad_parts += 1
+                fails.append(f'unreadable part {name}: {e}')
+    by_digests = {}
+    by_usage = {}
+    for p in parts:
+        by_digests.setdefault((p['hdr']['usage'], p['hdr']['olean']), []).append(p)
+        if p['hdr']['refused'] is None:
+            by_usage.setdefault(p['hdr']['usage'], []).append(p)
+    keys, index_names, pres = {}, set(), []
+    for root in roots:
+        for d, dirs, files in os.walk(root):
+            in_index = os.sep + 'usage-index' + os.sep in d + os.sep
+            for f in files:
+                path = os.path.join(d, f)
+                if os.path.islink(path) or not os.path.isfile(path):
+                    continue
+                if in_index and f.endswith('.json'):
+                    index_names.add(f[:-5])
+                elif in_index and f.endswith('.pre'):
+                    pres.append(path)
+                elif f.endswith('.usepack') or '/artifacts' in d:
+                    try:
+                        key = read_pack_key(path)
+                    except (OSError, ValueError):
+                        key = None
+                    if key is not None:
+                        keys.setdefault(key, path)
+    print(f'parts {len(parts)} (unreadable {bad_parts}, refused {sum(p["hdr"]["refused"] is not None for p in parts)})')
+    print(f'keys {len(keys)}, usage-index entries {len(index_names)}, compact records {len(pres)}')
+    if not keys:
+        print('UNKNOWN: no usage key found under ' + ' '.join(roots))
+        fails.append('no keys')
+    matched, equal, no_part = [], 0, 0
+    for key, where in keys.items():
+        km = members(key)
+        kd = dict(km)
+        cand = by_digests.get((json.loads(kd['usage']), json.loads(kd['olean'])), [])
+        if not cand:
+            no_part += 1
+            continue
+        good = [p for p in cand if join(km, p) == key]
+        if good:
+            equal += 1
+            matched.append((key, km, good[0], where))
+            if not all(join(km, p) == key for p in cand):
+                notes.append(f'{where}: {len(cand) - len(good)} of {len(cand)} parts with its digests join differently')
+        else:
+            fails.append(f'{where}: no part joins to its key ({len(cand)} with its digests; {cand[0]["path"]}): '
+                         + first_diff(key, join(km, cand[0])))
+    print(f'keys equal to a join {equal} of {len(keys) - no_part} with a part; {no_part} keys have no part')
+    if len(keys) - no_part == 0:
+        fails.append('no key has a part: nothing compared')
+    # index names: Lake.Hash.ofString of each join without input, by the toolchain's own Lake
+    named = 0
+    control_name = None
+    if matched:
+        lines = []
+        for key, km, p, _ in matched:
+            nk = without_input(km)
+            nj = join(km, p, with_input=False)
+            if nk != nj:
+                fails.append(f'{p["path"]}: the join without input differs from the key without input: '
+                             + first_diff(nk, nj))
+            lines.append(nj)
+        key0, km0, p0, _ = matched[0]
+        imp = p0['importer']
+        at = imp.index(b'"closure":"') + len(b'"closure":"')
+        control_name = join(km0, p0, with_input=False, importer=flip(imp, at))
+        with tempfile.TemporaryDirectory() as t:
+            src, lst = os.path.join(t, 'hash.lean'), os.path.join(t, 'joins.txt')
+            with open(src, 'w') as f:
+                f.write('import Lake.Build.Trace\n'
+                        'def main (args : List String) : IO Unit := do\n'
+                        '  for l in (← IO.FS.lines args[0]!) do IO.println (Lake.Hash.ofString l).hex\n')
+            with open(lst, 'wb') as f:
+                f.write(b'\n'.join(lines + [control_name]) + b'\n')
+            r = subprocess.run([lean, '--run', src, lst], capture_output=True, text=True)
+            if r.returncode != 0:
+                fails.append(f'hash.lean failed: {r.stderr[-2000:]}')
+                hashes = []
+            else:
+                hashes = r.stdout.split()
+        if len(hashes) == len(lines) + 1:
+            named = sum(h in index_names for h in hashes[:-1])
+            if hashes[-1] in index_names:
+                fails.append('control: a join with a changed byte names a usage-index entry')
+        elif not any(x.startswith('hash.lean') for x in fails):
+            fails.append(f'hash.lean printed {len(hashes)} names for {len(lines) + 1} joins')
+        # control: a changed importer byte fails the join
+        if join(km0, p0, importer=flip(imp, at)) == key0:
+            fails.append('control: a part with a changed importer byte still joins to the key')
+    print(f'usage-index entries named by a join: {named}')
+    if matched and named == 0:
+        fails.append('no join names a usage-index entry: index names not compared')
+    # compact records
+    compared, same = 0, 0
+    control_done = False
+    for pre in pres:
+        with open(pre, 'rb') as f:
+            b = f.read()
+        if b[:5] != b'LKUP\x02' or len(b) < 21:
+            continue
+        hi, lo = int.from_bytes(b[5:13], 'little'), int.from_bytes(b[13:21], 'little')
+        cand = by_usage.get(f'{hi:016x}{lo:016x}', [])
+        if not cand:
+            continue
+        compared += 1
+        if any(p['compact'] == b for p in cand):
+            same += 1
+        else:
+            fails.append(f'{pre}: no part with its .usage digest has its bytes ({cand[0]["path"]}): '
+                         + first_diff(b, cand[0]['compact']))
+        if not control_done:
+            control_done = True
+            c = cand[0]['compact']
+            if c and flip(c, len(c) - 1) == b:
+                fails.append('control: a compact segment with a changed byte still equals the record')
+    print(f'compact records compared {compared}, equal {same}')
+    if compared == 0:
+        fails.append('no compact record has a part: compact records not compared')
+    for n in notes[:20]:
+        print('note:', n)
+    for x in fails[:50]:
+        print('FAIL:', x)
+    print('RESULT', 'FAIL' if fails else 'PASS')
+    sys.exit(1 if fails else 0)
+
+
+if __name__ == '__main__':
+    main()
