@@ -5,7 +5,8 @@
 # in the key, so a read of those bytes that the record does not see escaped it.
 #
 # `T.M` holds `theorem T.m1`; state 1 adds `@[simp] theorem T.m2`. `T.N` imports `T.M` and prints a value it reads at
-# compile time. Cases:
+# compile time, from M's `.olean` in the first `LEAN_PATH` entry (not through `findOLean`, whose search of the search
+# path is an observation of its own, so that the read is the case's one observation its key does not determine). Cases:
 #   r4c_readmoduledata_consts  N reads M's `.olean` with `readModuleData` and prints `constNames.size`
 #   r4b_binfile                N reads M's `.olean` with `IO.FS.readBinFile` and prints its size
 #   c_plainimport              N reads nothing of M's files; it prints a constant (control: M's edit leaves N KEPT,
@@ -38,12 +39,12 @@ mk() {
   local body
   case "$2" in
     r4c_readmoduledata_consts) body='#eval show CoreM Unit from do
-  let f ← findOLean `T.M
+  let f : System.FilePath := ((← IO.getEnv "LEAN_PATH").getD "" |>.splitOn ":")[0]! / "T" / "M.olean"
   let (md, _) ← readModuleData f
   IO.println s!"value of N: consts={md.constNames.size}"
 ' ;;
     r4b_binfile) body='#eval show CoreM Unit from do
-  let f ← findOLean `T.M
+  let f : System.FilePath := ((← IO.getEnv "LEAN_PATH").getD "" |>.splitOn ":")[0]! / "T" / "M.olean"
   let bytes ← IO.FS.readBinFile f
   IO.println s!"value of N: bytes={bytes.size}"
 ' ;;

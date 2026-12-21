@@ -122,7 +122,9 @@ import T.Qa
 /-! Reads the `.olean` of its import T.Qa at compile time. -/
 open Lean in
 #eval show CoreM Unit from do
-  IO.println s!"SVC-R4: {(← IO.FS.readBinFile (← findOLean `T.Qa)).size}"
+  -- M's `.olean` in the first `LEAN_PATH` entry, not through `findOLean`, whose search is an observation of its own
+  let f : System.FilePath := ((← IO.getEnv "LEAN_PATH").getD "" |>.splitOn ":")[0]! / "T" / "Qa.olean"
+  IO.println s!"SVC-R4: {(← IO.FS.readBinFile f).size}"
 def svcQ : Nat := svcQa
 LEAN
 cat > "$tree/T/S.lean" <<'LEAN'
