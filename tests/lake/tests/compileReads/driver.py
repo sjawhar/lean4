@@ -31,6 +31,18 @@ The module `T.N` prints a value it reads at compile time from outside its declar
              file, not the setup file Lake writes for `T.N`'s compile (a handed input, left out of the record in both
              ways), whose name the path spells once `..` is cancelled without the filesystem (state 1 changes the
              outside file only). Unlike `dotdot`, its lexical name stays a handed input when the source does not
+  relinkdotdot reads `link/../data.txt`, where `link` is a link in the workspace to `A/subdir` outside it, so the
+             read reaches `A/data.txt`; state 1 points `link` at `B/subdir` instead, whose `B/data.txt` differs, and
+             leaves `A/data.txt` as it was: the next compile would read `B/data.txt`
+  relink     the same with `link/data.txt` and `link` pointing at `A`, then at `B` (no `..`)
+  tmpdotdot  probes `/tmp/../<ext>/missing/flag`, a path outside `/tmp` whose directory `missing` does not exist in
+             state 0; state 1 creates the file (its spelling starts with `/tmp/`, a left-out root)
+  tmplinkdotdot probes `<gates>/link/../../../<ext>/missing/flag`, where `<gates>` is a directory under `/tmp` and
+             `link` a link in it to `<gates>/sub`: the same outside path, by a spelling under `/tmp`
+  tmpdel     reads `data/sel.txt`, and writes, reads and removes a file under `/tmp` (as a tactic that runs a solver on
+             a temporary file does): the removed file, in a directory under the left-out root, stays out of the record,
+             and after the state-1 build one more build with nothing changed does not compile `T.N` again (else
+             RECOMPILED)
   crlf       prints whether its own source, read as bytes (`IO.FS.readBinFile "T/N.lean"`), holds byte 13: state 0
              writes the source with CRLF line endings, state 1 with LF, so only its line endings change (Lake's source
              hash, which leaves line endings out on purpose, does not); after the state-1 build, one more build with
@@ -81,11 +93,18 @@ READ = {
     "symlink": 'IO.FS.readFile "link/sel.txt"',
     "dotdot": 'IO.FS.readFile "link/../T/N.lean"',
     "dotdotsetup": 'IO.FS.readFile "link/../.lake/build/ir/T/N.setup.json"',
+    "relinkdotdot": 'IO.FS.readFile "link/../data.txt"',
+    "relink": 'IO.FS.readFile "link/data.txt"',
+    "tmpdel": 'IO.FS.readFile "data/sel.txt"',
     "crlf": 'pure (if (← IO.FS.readBinFile "T/N.lean").toList.contains 13 then "crlf" else "lf")',
 }
 
 
-def module(case):
+def module(case, ext=None):
+    if case == "tmpdotdot":
+        return probe(f"/tmp/..{ext}/missing/flag")
+    if case == "tmplinkdotdot":
+        return probe(f"{GATES}/link/../../..{ext}/missing/flag")
     if case == "declkeep":
         return 'import T.M\ndef T.n : Nat := T.a\ndef T.s : String := include_str "../data/sel.txt"\n'
     if case == "includestr":
@@ -97,8 +116,18 @@ def module(case):
                  '  for _ in [0:1200] do\n'
                  f'    if ← System.FilePath.pathExists "{GATES}/go" then break\n'
                  '    IO.sleep 50\n')
+    if case == "tmpdel":
+        body += (f'  let t : System.FilePath := "{GATES}/tmpdel.txt"\n'
+                 '  IO.FS.writeFile t "x"\n  discard <| IO.FS.readFile t\n  IO.FS.removeFile t\n')
     return ('import T.M\n#eval show IO Unit from do\n' + body +
             '  IO.println s!"LAYER1-VALUE: {v.trimAscii.copy}"\n')
+
+
+def probe(path):
+    """A module that prints `b` if `path` exists at compile time, else `a`."""
+    return ('import T.M\n#eval show IO Unit from do\n'
+            f'  let v := if ← System.FilePath.pathExists "{path}" then "b" else "a"\n'
+            '  IO.println s!"LAYER1-VALUE: {v}"\n')
 
 
 def put(p, text, mode=None):
@@ -122,12 +151,21 @@ def write_state(p, case, way, state):
     else:
         put(p / "lakefile.toml", 'name = "layer1"\n' + libs)
     put(p / "T/M.lean", 'def T.a : Nat := 1\n' + ('def T.unrelated : Nat := 2\n' if way == "cutoff" and state else ''))
+    # The outside directory of `tmpdotdot` and `tmplinkdotdot`, one per case and way: its `missing/flag` appears in state 1
+    ext = p.parent / f"{case}-{way}-ext"
+    if case in ("tmpdotdot", "tmplinkdotdot"):
+        ext.mkdir(parents=True, exist_ok=True)
+        if state:
+            put(ext / "missing/flag", "x\n")
+        (GATES / "sub").mkdir(exist_ok=True)
+        if not (GATES / "link").is_symlink():
+            (GATES / "link").symlink_to(GATES / "sub", target_is_directory=True)
     if case == "crlf":
         (p / "T").mkdir(parents=True, exist_ok=True)
         text = module(case)
         (p / "T/N.lean").write_bytes((text.replace("\n", "\r\n") if state == 0 else text).encode())
     else:
-        put(p / "T/N.lean", module(case))
+        put(p / "T/N.lean", module(case, ext))
     shutil.rmtree(p / "data", ignore_errors=True)
     (p / "data").mkdir(parents=True)
     put(p / "data/sel.txt", ("a" if case == "declkeep" else v) + "\n")
@@ -142,6 +180,18 @@ def write_state(p, case, way, state):
         put(outside / "sel.txt", v + "\n")
         if not (p / "link").is_symlink():
             (p / "link").symlink_to(outside, target_is_directory=True)
+    if case in ("relinkdotdot", "relink"):
+        # Two directories outside the tree; state 0 links to `A`, state 1 to `B`, and `A` stays as it was
+        for side, val in (("A", "a"), ("B", "b")):
+            d = p.parent / f"{p.name}-{side}"
+            (d / "subdir").mkdir(parents=True, exist_ok=True)
+            put(d / "data.txt", val + "\n")
+        target = p.parent / f"{p.name}-{'B' if state else 'A'}"
+        if case == "relinkdotdot":
+            target = target / "subdir"
+        if (p / "link").is_symlink():
+            (p / "link").unlink()
+        (p / "link").symlink_to(target, target_is_directory=True)
     if case in ("dotdot", "dotdotsetup"):
         outside = p.parent / f"{p.name}-outside"
         (outside / "subdir").mkdir(parents=True, exist_ok=True)
@@ -233,7 +283,7 @@ def case(case, way):
             set_path_program(1)
         b1 = run(f1, name + "-f1", False, extra)
         s1 = run(inc, name + "-s1", cutoff, extra)
-        again = run(inc, name + "-again", cutoff) if case in ("declared", "crlf") else None
+        again = run(inc, name + "-again", cutoff) if case in ("declared", "crlf", "tmpdel") else None
     finally:
         if case == "spawnpath":
             (PATH_DIR / PATH_PROGRAM).unlink(missing_ok=True)
@@ -269,7 +319,8 @@ def case(case, way):
 
 names = sys.argv[1:] or [f"{c}-{w}" for c in
                          ("readfile", "includestr", "readdir", "pathexists", "spawn", "spawnpath", "declared",
-                          "caption", "dotdot", "dotdotsetup", "crlf")
+                          "caption", "dotdot", "dotdotsetup", "relinkdotdot", "relink", "tmpdotdot",
+                          "tmplinkdotdot", "tmpdel", "crlf")
                          for w in ("plain", "cutoff")] + ["changed-plain", "symlink-plain", "declkeep-cutoff"]
 for n in names:
     c, w = n.rsplit("-", 1)
