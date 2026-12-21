@@ -815,6 +815,13 @@ def runAnalyze (manifest : FilePath) (readsets : Array FilePath) (out? : Option 
     ("errors", .arr (a.problems.map (·.toJson)))]).pretty ++ "\n"
   for p in a.problems do
     IO.eprintln s!"usage-imports analyze: {p.module?.getD .anonymous}: {p.reason}"
+  -- A build that discards the report of an action that exits 1 still shows each finding
+  if status == "findings" && !reportOnly then
+    for r in a.rows do
+      for x in r.remove do
+        IO.eprintln s!"usage-imports analyze: {r.name}: remove import {x}"
+      for (x, replaces) in r.add do
+        IO.eprintln s!"usage-imports analyze: {r.name}: add import {x} (in place of {replaces.toList})"
   return match status with
     | "invalid" => 2
     | "findings" => if reportOnly then 0 else 1
