@@ -7,7 +7,9 @@
 # lbp-l22-laketests-full-20261221t112836z-d90067 against lbp-l22-laketests-full-20261221t103309z-8fa0a0); plus 4.4 s
 # for the group's start and 0.7 s for its `rc` reference, CI's own (#41 slices s6 and s11); F14's `absent` groups
 # weigh the mean of the trace states' groups that they replace. A group of `rel` cells alone weighs 1, so that the
-# groups spread over the slices where a reference Lake runs them.
+# groups spread over the slices where a reference Lake runs them. `chain.F14.c0.native.cross`, added after those runs,
+# weighs its one cell's 3 s on CI, where `setup-file-nobuild:F14:c0:native` made the same restore of other bytes at
+# 8c6f9a55 (job 156984333646), plus the start and `rc` reference above.
 mchain.F0.c0 13 21
 mchain.F0.c1 13 28
 mchain.F1.c0 11 21
@@ -180,6 +182,7 @@ chain.F14.c0.absent 1 25
 chain.F14.c1.absent 1 25
 chain.F14.c1.absent.ac 1 27
 chain.F14.c0.native 1 31
+chain.F14.c0.native.cross 1 8
 chain.F16.c0.rel.lost.lac-u.pac-u 1 1
 chain.F16.c0.rel.present.lac-u.pac-u 1 1
 chain.F16.c1.rel.lost.lac-u.pac-u 1 1

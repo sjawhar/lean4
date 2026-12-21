@@ -102,16 +102,24 @@ source ./lib.sh
 #      Lake cache (its trace, outputs, mappings, entries and usage-index files), so that only a restore from the mock
 #      could supply it; that leaves nothing of F13's trace states, which would all start alike. `native` (c0) is F13's
 #      `native`, whose precompiled outputs the mock supplies: their keys in the Lake cache do not mix in the setting.
+#      Its start and its push compile T.A's C with one compiler, NATIVE_CC (the service's and Lake's own, below), and
+#      the start asserts that its precompiled T.A has the push's bytes, which a restore from the mock gives back.
+#      `native.cross` (c0, `setup-file-nobuild` only) is `native` whose push and Lake's own compiles make other bytes
+#      (CROSS_CC, -O1 after Lean's -O3): its start asserts other bytes, and its cell that the command writes the push's
+#      bytes over the start's with each setting, so T.B goes out of date at its `.olean`. The record of either holds
+#      for the setting off too.
 #      The cell asserts before the command that the mock holds T.A's mapping of its current source's input hash and
-#      each artifact that it names, and that nothing else holds T.A (`native`: F13's Lake cache check); that the first
-#      build of its reference (d) restores T.A from the mock (a `bucket` result); and that a command of the cell or
-#      that reference reads from the mock T.A's mapping under the cell's input hash, or in `native` the mapping of
-#      T.A's `c.o.export` and `dynlib` (a `GET` of it answered 200 in the mock's log, whose requests F14's phase takes
-#      one command at a time; `matrix.py mapping-read-selftest`, run first, checks that a read of another input hash,
-#      target or facet, or one not answered 200, does not count). F5's message, and (b) as F13's: a reader restores
+#      each artifact that it names, and that nothing else holds T.A (`native`, `native.cross`: F13's Lake cache check);
+#      and that the first build of its reference (d) restores T.A from the mock (a `bucket` result), which reads T.A's
+#      mappings; no later build of the reference reads them again. F5's message, and (b) as F13's: a reader restores
 #      nothing. Plain shake's checkNoBuild and `setup-file-nobuild` restore T.A from the mock with both settings, so
-#      their (d) compares with the setting off's builds after its own command. F14's cells take a mock shared cache of
-#      their own, apart from the `rc` cells', whose restores of a T.A of the same inputs would find it.
+#      their (d) compares with the setting off's builds after its own command, and their cells assert that the command
+#      reads from the mock, with each setting, T.A's mapping under that side's input hash, or in `native` and
+#      `native.cross` the mappings of T.A's `c.o.export` and `dynlib` (a `GET` answered 200 in the mock's log, whose
+#      requests F14's phase takes one command at a time; `matrix.py mapping-read-selftest`, run first, checks that a
+#      read of another input hash, target or facet, one not answered 200, or a read by only one of the two commands
+#      does not count). F14's cells take a mock shared cache of their own, apart from the `rc` cells', whose restores
+#      of a T.A of the same inputs would find it.
 #      Only where the head has the shared cache's restore (../remoteExec/restore.sh) and the runner python 3.11 or
 #      later and curl with --aws-sigv4, which the mock shared cache needs; there every other cell also runs again with
 #      that setting (variant `rc`), against a mock of its own that holds nothing: the setting changes no result, and no
@@ -166,7 +174,8 @@ source ./lib.sh
 # the builds of the setting off from the same start without the command (made once per start, and once more with
 # LAKE_REMOTE_CACHE set for F14 and the `rc` cells, whose command and builds run with it: it changes the keys of native
 # outputs, so a first build after the start builds them again); (e) the fake's log shows
-# the fault. The rows against a record at c180a1e4 take (a) and (b) from it, and a `*-off` row also (c) and no (d).
+# the fault. The rows against a record at c180a1e4 take (a) and (b) from it, and a `*-off` row also (c) and no (d);
+# `setup-file-nobuild`'s F14 `native` and `native.cross` cells take (a) and (b) from it with the setting off too.
 #
 # Slices: `sN/test.sh` sets SLICE=N and SLICES (14) and sources this file, in `sN/work`; ctest and `L22_TESTS` name them
 # `remoteExecLazyReaderMatrix/sN`. A slice takes whole start groups (`group_of`), so that a start is built in one slice
@@ -296,6 +305,16 @@ export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean"
 # A precompiled module's build loads Lake's plugin, which must be under the sysroot that the actions see.
 ( with_toolchain native-toolchain )
 NATIVE_LAKE="$W/native-toolchain/bin/lake"
+# The C compiler of the native starts and of their pushes, for the service's actions (LAKE_REMOTE_EXEC_CC) and for
+# Lake's own compiles and plain keys (LEAN_CC) alike (`group_env`, `native_cc`): this runner's `cc`, with the
+# toolchain's library directory, where a standalone toolchain keeps the static libraries that Lean's link flags name
+# (as in ../remoteExec/cases/native.sh). Lake's own choice would be a standalone toolchain's `bin/clang`, whose bytes
+# differ from the service's `cc`, and a restore from the mock shared cache would write them over the start's. CROSS_CC
+# adds -O1 after Lean's -O3, which makes other bytes on any compiler (F14 `native.cross`).
+NATIVE_CC=$W/native-cc CROSS_CC=$W/native-cc-O1
+printf '#!/bin/sh\nexec "%s" "$@" -L "%s/lib"\n' "$(command -v cc)" "$LAKE_REMOTE_EXEC_SYSROOT" > "$NATIVE_CC"
+printf '#!/bin/sh\nexec "%s" "$@" -O1 -L "%s/lib"\n' "$(command -v cc)" "$LAKE_REMOTE_EXEC_SYSROOT" > "$CROSS_CC"
+chmod +x "$NATIVE_CC" "$CROSS_CC"
 GH_DIR="$W/gh"
 mkdir -p "$GH_DIR"
 printf '#!/bin/sh\necho "gh $*" >> "%s"\nexit 0\n' "$W/gh.log" > "$GH_DIR/gh"
@@ -381,14 +400,20 @@ fi
 if [ "${#shared[@]}" -gt 0 ]; then
   start_mock rc-f14
   # The pushes of each fixture, whose T.A mappings F14 puts under its cells' input hashes (`fault_setup`); a
-  # precompiled T.A (F14 `native`) has outputs of its own
+  # precompiled T.A (F14 `native`, `native.cross`) has outputs of its own, which the push compiles with its cells'
+  # plain C compiler (`native_cc`)
   pushes=(chain mchain)
-  if [[ " ${shared[*]} " == *:F14:c0:native* ]]; then pushes+=(chain-native mchain-native); fi
+  case " ${shared[*]} " in *':F14:c0:native '*) pushes+=(chain-native mchain-native) ;; esac
+  case " ${shared[*]} " in *':F14:c0:native.cross '*) pushes+=(chain-native-cross) ;; esac
   for fx in "${pushes[@]}"; do
-    native='' push_lake=$LAKE
-    if [[ $fx == *-native ]]; then native=native push_lake=$NATIVE_LAKE; fi
-    make_fixture "${fx%-native}" "$W/rc-push-$fx" u "$native"
-    LAKE=$push_lake LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true push_build "rc-push-$fx" "$W/rc-push-$fx" T.C
+    native='' push_lake=$LAKE push_var=''
+    case $fx in *-native) push_var=native ;; *-native-cross) push_var=native.cross ;; esac
+    if [ -n "$push_var" ]; then native=native push_lake=$NATIVE_LAKE; fi
+    make_fixture "${fx%%-*}" "$W/rc-push-$fx" u "$native"
+    (
+      if [ -n "$push_var" ]; then LEAN_CC=$(native_cc "$push_var"); export LEAN_CC; fi
+      LAKE=$push_lake LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true push_build "rc-push-$fx" "$W/rc-push-$fx" T.C
+    )
     if [ ! -f "$(mapping_of "$W/rc-push-$fx" T.A)" ]; then
       echo "FAILURE: the push of $fx left no mapping of T.A in the mock shared cache"
       exit 1
@@ -397,9 +422,9 @@ if [ "${#shared[@]}" -gt 0 ]; then
   # Then the mock holds T.A alone: where a push's inputs of T.B equal a cell's, a mapping of T.B would restore T.B's lost
   # blob, the cells' fault
   mx mock-only "$MAPPINGS" T.A
-  # One at a time, so that each window of the mock's log holds the requests of one command (`mock_window`)
   mapfile -t keys < <(groups_of rcref "${shared[@]}")
   if [ "${#keys[@]}" -gt 0 ]; then JOBS=1 run_pool prep_rc_group rcgroups "${keys[@]}"; fi
+  # One at a time, so that each window of the mock's log holds the requests of one command (`mock_window`)
   JOBS=1 run_pool run_cell cells "${shared[@]}"
   echo "F14 cells: ${#shared[@]} in $((SECONDS - started)) s"
   stop_mock

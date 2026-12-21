@@ -6,9 +6,9 @@ source ../remoteExec/lazy.sh
 # `LAKE_REMOTE_EXEC_LAZY=1` changes no action, no input hash and none of the module's files that later steps read when an
 # output file of the module is in the build directory with other bytes than its service record gives (README, "Outputs
 # the service holds"), and neither the messages that a build prints nor its exit, with the service down or when an
-# output file there cannot be read or its `.hash` is stale. Each row makes one state, runs the same `lake` commands on a
-# copy of it with the setting on and on another copy with the setting off, and compares what they leave or print. A
-# compile on this machine gives other bytes than the service's through `skew_toolchain`.
+# output file there cannot be read or hashed or its `.hash` is stale or read-only. Each row makes one state, runs the
+# same `lake` commands on a copy of it with the setting on and on another copy with the setting off, and compares what
+# they leave or print. A compile on this machine gives other bytes than the service's through `skew_toolchain`.
 export LAKE_REMOTE_EXEC_LAZY=1
 
 # skew_toolchain: the tested Lake beside a `lean` that, while the file $SKEW_ON exists, compiles T/B.lean with one more
@@ -294,26 +294,44 @@ unreadable() {
   fi
 }
 
+# unwritable FILE: FILE with mode 0444, checked unwritable (for root the mode changes nothing, and the row would have no
+# fault)
+unwritable() {
+  chmod 444 "$1"
+  if [ -w "$1" ]; then
+    echo "FIXTURE FAILURE: $1 is writable with mode 0444"
+    return 1
+  fi
+}
+
 # after_marker FILE TEXT: FILE has T.B's message, and after it a line that holds TEXT
 after_marker() {
   sed -n '/B-eval-marker/,$p' "$1" | grep -F -- "$2"
 }
 
-# Rows unhashable-record, stale-ltar-hash and unreadable-ltar: the held chain, then `lake build +T.B:ltar`, which fetches
-# T.B's outputs and writes its archive and the archive's `.hash`; from copies of that state, each with the damage of row
-# NAME, `lake build T.B` with the service up, with the setting on and with it off. The exit is EXPECTED under both
-# settings, the messages printed are the same, and a line that holds FAULT prints after T.B's saved log: a lazy replay
-# decides its fetch before the log without the outputs it cannot read, and hashes and checks its artifacts after it.
+# Rows unhashable-record, dir-record, fifo-record, readonly-hash, stale-ltar-hash and unreadable-ltar: the held chain,
+# then `lake build +T.B:ltar`, which fetches T.B's outputs and writes their `.hash` files, its archive and the archive's
+# `.hash`; from copies of that state, each with the damage of row NAME, `lake build T.B` with the service up, with the
+# setting on and with it off, each under `timeout`, so that a build that blocks on a read ends with exit 124. The exit
+# is EXPECTED under both settings, the messages printed are the same, and a line that holds TEXT prints after T.B's
+# saved log: a lazy replay decides its fetch before the log without the outputs it cannot hash, hashes and checks its
+# artifacts after it, and takes an existing `.hash` file without writing it.
 #   unhashable-record: T.B's `.ilean`, an output that its record holds, with mode 000 and no `.hash`
+#   dir-record: a directory at T.B's `.ilean`, with no `.hash`
+#   fifo-record: a FIFO at T.B's `.ilean`, whose `.hash` Lake trusts, so that no build opens it
+#   readonly-hash: T.B's `.ilean.hash` with mode 0444, which needs a user other than root
 #   stale-ltar-hash: T.B's `.ltar.hash` with another hash
 #   unreadable-ltar: T.B's `.ltar` with mode 000
 present_damaged() {
-  local name=$1 expected=$2 fault=$3 tree=$W/$1 ir=.lake/build/ir/T setting lazy copy status failures=0
+  local name=$1 expected=$2 text=$3 tree=$W/$1 ir=.lake/build/ir/T setting lazy copy status failures=0
   held_seed "$name" "$OUT/B.ilean"
   remote_build "$name-ltar" "$tree" +T.B:ltar
   test_exp -f "$tree/$OUT/B.ilean"
+  test_exp -f "$tree/$OUT/B.ilean.hash"
   test_exp -f "$tree/$ir/B.ltar"
   test_exp -f "$tree/$ir/B.ltar.hash"
+  printf '#!/usr/bin/env bash\nexec timeout -k 10 120 %q "$@"\n' "$LAKE" > "$W/$name-lake"
+  chmod +x "$W/$name-lake"
   mkdir -p "$LAKE_CACHE_DIR"
   for setting in on off; do
     if [ "$setting" = on ]; then lazy=1; else lazy=0; fi
@@ -327,17 +345,26 @@ present_damaged() {
         rm -f "$copy/$OUT/B.ilean.hash"
         unreadable "$copy/$OUT/B.ilean"
         ;;
+      dir-record)
+        rm "$copy/$OUT/B.ilean" "$copy/$OUT/B.ilean.hash"
+        mkdir "$copy/$OUT/B.ilean"
+        ;;
+      fifo-record)
+        rm "$copy/$OUT/B.ilean"
+        mkfifo "$copy/$OUT/B.ilean"
+        ;;
+      readonly-hash) unwritable "$copy/$OUT/B.ilean.hash" ;;
       stale-ltar-hash) printf '0123456789abcdef' > "$copy/$ir/B.ltar.hash" ;;
       unreadable-ltar) unreadable "$copy/$ir/B.ltar" ;;
     esac
     status=0
-    LAKE_REMOTE_EXEC_LAZY=$lazy LAKE_CACHE_DIR="$copy-cache" FAKE_CAS="$copy-cas" \
+    LAKE="$W/$name-lake" LAKE_REMOTE_EXEC_LAZY=$lazy LAKE_CACHE_DIR="$copy-cache" FAKE_CAS="$copy-cas" \
       service_at "$name-$setting" "$copy" build T.B || status=$?
     messages "$name-$setting" "$copy" "$status" > "$copy.messages"
   done
   test_cmd diff -u "$W/$name-on.messages" "$W/$name-off.messages" || failures=$((failures + 1))
   test_exp "$(sed -n 1p "$W/$name-on.messages")" = "exit $expected" || failures=$((failures + 1))
-  test_cmd after_marker "$W/$name-on.messages" "$fault" || failures=$((failures + 1))
+  test_cmd after_marker "$W/$name-on.messages" "$text" || failures=$((failures + 1))
   test_exp "$failures" = 0
 }
 
@@ -356,6 +383,9 @@ row olean-other-cache present_olean_cache olean-other-cache
 row down-local present_down down-local local 1
 row down-fail present_down down-fail fail 0
 row unhashable-record present_damaged unhashable-record 1 'permission denied (error code: 13)'
+row dir-record present_damaged dir-record 1 'inappropriate type (error code: 21, illegal operation on a directory)'
+row fifo-record present_damaged fifo-record 0 'Build completed successfully'
+row readonly-hash present_damaged readonly-hash 0 'Build completed successfully'
 row stale-ltar-hash present_damaged stale-ltar-hash 0 'T/B.ltar: does not match the hash recorded when it was packed'
 row unreadable-ltar present_damaged unreadable-ltar 1 'permission denied (error code: 13)'
 row outage outage

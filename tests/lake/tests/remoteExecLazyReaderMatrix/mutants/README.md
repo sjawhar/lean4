@@ -9,7 +9,8 @@ cells of a fault are those of the rows that reach a reader-mode
 fetch in it: `env`, `serve`, `pack`, `upload`, `shake-force`, and `shake` except under F7 and F12, where plain shake
 stops at its checkNoBuild. The `--no-build` rows (`setup-file-nobuild`, `pack-nobuild`) and the build rows
 (`build-file-off`, `setup-file-off`, `build-file-nobuild`) run without reader mode and are no control's required cells,
-but for M24 and M25, which change the builds of (d) that every row runs.
+but for M24 and M25, which change the builds of (d) that every row runs, and M29, which changes the restore of plain
+shake's checkNoBuild and `setup-file-nobuild`.
 In the table, `\|` stands for `|`.
 
 | Control | Change | Required cells | `MATRIX_CELLS` |
@@ -29,6 +30,7 @@ In the table, `\|` stands for `|`.
 | M26 | the reader message without its cause: `Module.logReaderMessages` drops `: {why}`, and the message keeps the module, the file and the build that it names | every cell whose (a) gives a cause: the `reader` cells of F1, F2, F4, F5, F7, F8, F9, F11 `down`, F12, F13, F14, and of F15, F16 and F17 `lost`, and the F10 cells (the reader message after the integrity message) | `^(env\|serve\|pack\|upload\|shake\|shake-force):F([1-9]\|1[0-7]):` |
 | M27 | the usage cutoff's decision fetches with one request and no retry, as a promotion does (`(inPromotion := true)`), so that an outage under `wait` there leaves T.B's `.olean` missing and T.B compiles | `serve:F18:c1` (its builds with the edit kept) | `:F18:` |
 | M28 | a reader restores a module from a cache: in a reader's run (`getHeldReader`), `fetchModuleOutputs` takes a module that has no service record through its build job (`elabArts`), which restores it, under F14 from the mock shared cache alone | the F14 `absent` cells of `env` and `shake-force` (6: the readers whose walk reaches T.A, which has no trace there; `pack`, `upload` and `serve` walk only traced modules) | `:F14:` |
+| M29 | a `--no-build` run reads nothing from the shared cache: `getArtifactsUsingCache?` returns before `readRemoteOutputs?` under `getNoBuild` (`unless remoteRead do return none` becomes `unless remoteRead && !(← getNoBuild) do return none`), so that under F14 plain shake's checkNoBuild and `lake setup-file --no-build` restore nothing, while a build, such as the first of each reference, still restores T.A from the mock | the F14 cells of `shake` and `setup-file-nobuild` (9, `setup-file-nobuild:F14:c0:native.cross` among them: their commands restore T.A themselves, and each cell asserts that both of its commands read T.A's mapping from the mock; the check of the reference's restore still passes) | `^(shake\|setup-file-nobuild):F14:` |
 
 The inventory guard of `../remoteExecLazyReaders/commands.txt` (a `reader` row that the matrix has no cells for fails
 the matrix) is a guard, not a control. So is F9's `hello-only` check: Lake's client refuses every request after a
