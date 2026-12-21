@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
 source ../common.sh
 
+# With the usage cutoff on (`LAKE_USAGE_CUTOFF`), a module whose trace changed goes to the cutoff, which keeps it if it
+# used nothing that changed, as every importer here (none declares anything). A rebuild check then asks for either a
+# compile or the cutoff's decision on the module, which the cutoff makes only when the module's trace changed.
+usage_cutoff=false
+case "${LAKE_USAGE_CUTOFF:-}" in [yY]|[yY][eE][sS]|[tT]|[tT][rR][uU][eE]|[oO][nN]|1) usage_cutoff=true ;; esac
+if [ "$usage_cutoff" = true ]; then export LAKE_USAGE_CUTOFF_TRACE=1; fi
+# test_rebuilt MOD: building MOD compiles it, or, with the usage cutoff on, the cutoff decides on it
+test_rebuilt() {
+  if lake_out build "$1" -v; then rc=$?; else rc=$?; fi
+  if [ "$usage_cutoff" = true ] && ! grep -qF "Built $1" produced.out; then
+    match_text "usage cutoff: decision $1: " produced.out
+  else
+    match_text "Built $1" produced.out
+  fi
+  return $rc
+}
+
 ./clean.sh
 
 # ---
@@ -95,18 +112,18 @@ test_out "Built Test.Generated.Module" build Test.Generated.Module -v
 new_hash=$(cat .lake/build/lib/lean/Test/Generated/Module.olean.hash)
 test_exp $old_hash != $new_hash
 # should trigger a rebuild on a module direct `import`
-test_out "Built Test.Module.Import" build Test.Module.Import -v
-test_out "Built Test.Module.PublicImport" build Test.Module.PublicImport -v
+test_rebuilt Test.Module.Import
+test_rebuilt Test.Module.PublicImport
 # should trigger a rebuild on a direct `import all`
-test_out "Built Test.Module.ImportAll" build Test.Module.ImportAll -v
+test_rebuilt Test.Module.ImportAll
 # should trigger a rebuild for a non-module direct import
-test_out "Built Test.NonModule.Import" build Test.NonModule.Import -v
+test_rebuilt Test.NonModule.Import
 # should not trigger a rebuild on a module transitive private `import`
 test_run build Test.Module.ImportImport --no-build
 # should trigger a rebuild on an `import all` of a transitive private `import`
-test_out "Built Test.Module.ImportAllImport" build Test.Module.ImportAllImport -v
+test_rebuilt Test.Module.ImportAllImport
 # should trigger a rebuild for a non-module transitive import
-test_out "Built Test.NonModule.ImportModuleImport" build Test.NonModule.ImportModuleImport -v
+test_rebuilt Test.NonModule.ImportModuleImport
 
 # Build all tests before making an edit
 test_run build
@@ -124,17 +141,17 @@ test_exp $old_hash != $new_hash
 # should not trigger a rebuild on a module direct `import`
 test_run build Test.Module.Import Test.Module.PublicImport --no-build
 # should trigger a rebuild on a direct `import all`
-test_out "Built Test.Module.ImportAll" build Test.Module.ImportAll -v
-test_out "Built Test.Module.PromoteImport" build Test.Module.PromoteImport -v
+test_rebuilt Test.Module.ImportAll
+test_rebuilt Test.Module.PromoteImport
 # should trigger a rebuild for a non-module direct import
-test_out "Built Test.NonModule.Import" build Test.NonModule.Import -v
+test_rebuilt Test.NonModule.Import
 # should not trigger a rebuild on an `import all` of a transitive private `import`
 test_run build Test.Module.ImportAllImport --no-build
 # should trigger a rebuild on an `import all` of a transitive private `import all`
-test_out "Built Test.Module.ImportAllImportAll" build Test.Module.ImportAllImportAll -v
-test_out "Built Test.Module.PromoteTransImport" build Test.Module.PromoteTransImport -v
+test_rebuilt Test.Module.ImportAllImportAll
+test_rebuilt Test.Module.PromoteTransImport
 # should trigger a rebuild for a non-module transitive import
-test_out "Built Test.NonModule.ImportModuleImport" build Test.NonModule.ImportModuleImport -v
+test_rebuilt Test.NonModule.ImportModuleImport
 
 # Build all tests before making an edit
 test_run build
@@ -149,11 +166,11 @@ test_exp $old_hash != $new_hash
 # should not trigger a rebuild on a direct module `import`
 test_run build Test.Module.Import Test.Module.PublicImport --no-build
 # should trigger a rebuild on a direct `import all`
-test_out "Built Test.Module.ImportAll" build Test.Module.ImportAll -v
+test_rebuilt Test.Module.ImportAll
 # should trigger a rebuild for a non-module direct import
-test_out "Built Test.NonModule.Import" build Test.NonModule.Import -v
+test_rebuilt Test.NonModule.Import
 # should trigger a rebuild for a non-module transitive import
-test_out "Built Test.NonModule.ImportModuleImport" build Test.NonModule.ImportModuleImport -v
+test_rebuilt Test.NonModule.ImportModuleImport
 
 # Build all tests before making an edit
 test_run build
@@ -171,26 +188,26 @@ test_exp $old_hash != $new_hash
 # should not trigger a rebuild on a direct module `import`
 test_run build Test.Module.Import Test.Module.PublicImport --no-build
 # should trigger a rebuild on a direct `meta import`
-test_out "Built Test.Module.MetaImport" build Test.Module.MetaImport -v
-test_out "Built Test.Module.PublicMetaImport" build Test.Module.PublicMetaImport -v
+test_rebuilt Test.Module.MetaImport
+test_rebuilt Test.Module.PublicMetaImport
 # should trigger a rebuild on a `meta import` of a transitive `public import`
-test_out "Built Test.Module.MetaImportPublicImport" build Test.Module.MetaImportPublicImport -v
+test_rebuilt Test.Module.MetaImportPublicImport
 # should trigger a rebuild on a `meta import` of a transitive private `import`
-test_out "Built Test.Module.MetaImportImport" build Test.Module.MetaImportImport -v
+test_rebuilt Test.Module.MetaImportImport
 # should trigger a rebuild on module transitive import of a `public meta import`
-test_out "Built Test.Module.ImportPublicMetaImport" build Test.Module.ImportPublicMetaImport -v
+test_rebuilt Test.Module.ImportPublicMetaImport
 # should not trigger a rebuild on module transitive import of a private `meta import`
 test_run build Test.Module.ImportMetaImport --no-build
 # should trigger a rebuild on a direct `import all`
-test_out "Built Test.Module.ImportAll" build Test.Module.ImportAll -v
+test_rebuilt Test.Module.ImportAll
 # should not trigger a rebuild on an `import all` of a transitive private `import`
 test_run build Test.Module.ImportAllImport --no-build
 # should trigger a rebuild on a `import all` of a private `meta import`
-test_out "Built Test.Module.ImportAllMetaImport" build Test.Module.ImportAllMetaImport -v
+test_rebuilt Test.Module.ImportAllMetaImport
 # should trigger a rebuild for a non-module direct import
-test_out "Built Test.NonModule.Import" build Test.NonModule.Import -v
+test_rebuilt Test.NonModule.Import
 # should trigger a rebuild for a non-module transitive import
-test_out "Built Test.NonModule.ImportModuleImport" build Test.NonModule.ImportModuleImport -v
+test_rebuilt Test.NonModule.ImportModuleImport
 
 # Cleanup
 rm -f produced*
