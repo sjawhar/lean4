@@ -70,13 +70,19 @@
 #                             returns; at state 0 no module gave `T.foo` an indirect use (a miss); the edit makes A,
 #                             which N imports, give `T.foo` a global attribute (`attribute [simp] T.foo`), so the
 #                             lookup finds A (V5SealReview's finding on round 2)
-: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper forgecopy}"
+#   entryarray       KEPT     K registers a simple extension through the toolchain helper `registerEntryArrayExtension`
+#                             (push and concatenate, the toolchain's code); M adds an entry, and the edit another; N
+#                             reads nothing of the extension: the registration keeps its precision
+#   entryarrayown    COMPILE  control: machcsl-riscv's form of the same extension, its own push and concatenation passed
+#                             to `registerSimplePersistentEnvExtension`: the strict policy, so N compiles again
+#   entryarrayused   NO GAP   control: entryarray's registration; N prints the size of the state
+: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper forgecopy entryarray entryarrayown entryarrayused}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() {
   case "$1" in
-    mapdecl*|simpunused|postsnapkey) echo KEPT ;;
-    keyall) echo COMPILE ;;
+    mapdecl*|simpunused|postsnapkey|entryarray) echo KEPT ;;
+    keyall|entryarrayown) echo COMPILE ;;
     scopedflag) echo 'VALUE value=true;' ;;
     *) echo "NO GAP" ;;
   esac
@@ -525,6 +531,35 @@ open Lean
 EOF
 }
 
+# --- the push-and-concatenate helper (LINUX-2693, the extension rule's option C)
+mk_entryarray() {
+  local reg='registerEntryArrayExtension `T.kExt'
+  if [ "$2" = entryarrayown ]; then
+    reg='registerSimplePersistentEnvExtension
+    { name := `T.kExt
+      addEntryFn := fun a e => a.push e
+      addImportedFn := fun as => as.foldl (· ++ ·) #[] }'
+  fi
+  cat > "$1/T/K.lean" <<EOF
+import Lean
+open Lean Elab Command
+
+namespace T
+
+initialize kExt : SimplePersistentEnvExtension Name (Array Name) ←
+  $reg
+
+end T
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
+EOF
+  printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean"
+  local read='IO.println "value=none;"'
+  [ "$2" = entryarrayused ] && read='IO.println s!"value={(T.kExt.getState (← getEnv)).size};"'
+  printf 'import T.K\nimport T.M\nopen Lean\n#eval show CoreM Unit from do\n  %s\n' "$read" > "$1/T/N.lean"
+}
+
 mk() {
   pkg "$1"
   case "$2" in
@@ -538,6 +573,7 @@ mk() {
     postsnapkey) mk_postsnap "$1" ;;
     keyall*) mk_keyall "$1" "$2" ;;
     indirecthelper) mk_indirect "$1" ;;
+    entryarray*) mk_entryarray "$1" "$2" ;;
   esac
   [ "$3" = 1 ] && edit "$1" "$2"
   return 0
@@ -557,6 +593,7 @@ edit() {
     postsnapkey) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
     keyall*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
     indirecthelper) printf 'attribute [simp] T.foo\n' >> "$1/T/A.lean" ;;
+    entryarray*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
   esac
 }
 
