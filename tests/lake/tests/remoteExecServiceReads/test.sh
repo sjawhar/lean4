@@ -227,10 +227,13 @@ printf 'e' > "$W/rn-entry.txt"
   done ) &
 TMPDIR="$W/rn-tmp" LAKE_LEAN_ENV=TMPDIR LAKE_TEST_HOLD_AFTER="lake-test-hold-svcrn=$W/rn-gate" \
   remote_build rn1 "$rn" T.Rn
+# the first build's compile listed the renamed entry, so it has no key (the second's lists none, and is keyed)
+rn_clean=no
+if no_key_published_nothing "$rn" Rn; then rn_clean=yes; fi
 TMPDIR="$W/rn-tmp" LAKE_LEAN_ENV=TMPDIR remote_build rn2 "$rn" T.Rn
 if ! grep -q 'SVC-RN: .*entry.txt' "$W/rn1.out"; then results+=("renamed: INVALID (no entry renamed in)")
 elif ! run_targets rn2 | grep -qx T.Rn; then results+=("renamed: KEPT")
-elif grep -q "T.Rn: its compile observed '[^']*rn-tmp" "$W/rn1.out" && no_key_published_nothing "$rn" Rn; then
+elif grep -q "T.Rn: its compile observed '[^']*rn-tmp" "$W/rn1.out" && [ $rn_clean = yes ]; then
   results+=("renamed: NO KEY")
 else results+=("renamed: KEYED OR PUBLISHED"); fi
 

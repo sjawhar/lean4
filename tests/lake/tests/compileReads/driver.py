@@ -634,13 +634,15 @@ def renamed_case(way):
     extra = {"LAKE_LEAN_ENV": "TMPDIR", "TMPDIR": str(tmpdir), "LAKE_CACHE_DIR": str(cache),
              "LAKE_ARTIFACT_CACHE": "true"}
     r0 = run_held(t, f"renamed-{way}-0", cutoff, [("renamed", rename_in)], extra)
+    # The first build's compile listed the renamed entry, so it has no key: no usage key, nothing in the cache
+    clean0 = no_usekey(t) and published_nothing(t, cache)
     r1 = run(t, f"renamed-{way}-1", cutoff, extra)
     # The first build's compile listed the renamed entry: no key, which it names; the second build compiles again
     label = f"renamed-{way}-0"
     if r0["exit"] or r1["exit"] or "entry.txt" not in (r0["value"] or ""):
         status = "INVALID"
     elif r1["built"] and names_path(label, str(tmpdir)):
-        status = "NO KEY" if no_usekey(t) and published_nothing(t, cache) else "KEYED OR PUBLISHED"
+        status = "NO KEY" if clean0 else "KEYED OR PUBLISHED"
     elif not r1["built"]:
         status = "KEPT"
     else:
