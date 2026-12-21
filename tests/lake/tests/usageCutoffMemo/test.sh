@@ -114,8 +114,9 @@ scenario() {
   # The case with this Lake. The held build decides `P.M` after the hook (`P.M` imports `P.Slow`, which holds the
   # build until the hook is done). For an ordinary `P.D` it keeps `P.M` against the `P.D` it bound before the hook:
   # the stale keep happens in that build, and the next build compiles it. For a `module` file the memo holds `P.D`'s
-  # artifact hashes, but the check of the names `P.M` looked up reads the provided names from `P.D`'s files: the held
-  # build sees the hook's `P.D` and compiles `P.M`, whose proof fails, as does the next build.
+  # artifact hashes, but Lean's part of `P.Slow`'s key hashes `P.D`'s files after its compile (`--usekey`), which the
+  # hook changed while `P.Slow` compiled: `P.Slow` gets no key, so the held build compiles `P.M`, whose proof fails
+  # against the hook's `P.D`, as does the next build.
   mkpkg t
   touch t/release
   test_run -d t build P.R
@@ -123,7 +124,8 @@ scenario() {
   if [ "$MODSYS" = 1 ]; then
     test_exp $rc = 1
     match_text "usage cutoff: memo arts P.D" held.out
-    match_text "usage cutoff: decision P.M: compile: a name it looked up" held.out
+    match_text "usage cutoff: key P.Slow: none: a module-system file of its closure changed while it compiled" held.out
+    match_text "usage cutoff: decision P.M: compile" held.out
     no_match_text "Replayed P.M" held.out
     test_cmd next_build_fails t
   else
