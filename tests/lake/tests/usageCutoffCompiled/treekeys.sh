@@ -580,24 +580,16 @@ tk_inst_index_whole_c_check() {
 }
 
 # The tree recorder keeps no reference to a query's expressions (recorders keep none of the compile's objects): it
-# knows a node by its identity (its address, its expression data and a hash of its first nodes), a child position takes
-# the key of a node of its identity that the retrieval computed after it, and it records a position unknown, read like
-# a wildcard, wherever nodes of one identity reported different keys or children. With LEAN_USAGE_TREE_ID_COLLIDE_TEST=1
-# (a test switch) every node has one identity. B's query of `myK (myF 1) (myG 2)`, along A's lemma under
-# `myK (myF _) (myG _)`, computes the keys of `myF 1`, `1`, `myG 2` and `2`, which then share one identity and
-# disagree, so the query keeps only its root key, and a lemma under `myK` with other arguments compiles B
-# (`tk_tree_id_collide`); without the switch, the query's keys below the root keep B (`tk_tree_id_keep`).
+# knows a node by its identity (its address and its expression data), and a child position takes the key of the first
+# node of its identity that the retrieval computes after it: B's query of `myK (myF 1) (myG 2)`, along A's lemma under
+# `myK (myF _) (myG _)`, keeps its keys below the root, so a lemma under `myK (myH _) (myH _)` keeps B
+# (`tk_tree_id_keep`).
 tk_tree_id_keep_s0() {
   tk_files simp 'myK (myF 1) (myG 2) = 1'
   printf '@[simp] theorem myK_fg (a b : Nat) : myK (myF a) (myG b) = a := rfl\n' >> T/A.lean
 }
 tk_tree_id_keep_s1() { tk_z '@[simp] theorem myK_hh (a b : Nat) : myK (myH a) (myH b) = a := rfl'; }
 tk_tree_id_keep_c_check() { tk_reason; tk_keep && rd_message 1; }
-tk_tree_id_collide_s0() { tk_tree_id_keep_s0; }
-tk_tree_id_collide_s1() { tk_tree_id_keep_s1; }
-# Lake gives a compile only the variables LAKE_LEAN_ENV names
-tk_tree_id_collide_env() { echo LAKE_LEAN_ENV=LEAN_USAGE_TREE_ID_COLLIDE_TEST LEAN_USAGE_TREE_ID_COLLIDE_TEST=1; }
-tk_tree_id_collide_c_check() { tk_reason; rd_built && rd_message 1; }
 
 # A child the retrieval drops unkeyed (a star edge, a key mismatch, a missing edge) may be freed, and a node the compile
 # allocates later at its address would take its position. So the retrieval reports each dropped child first

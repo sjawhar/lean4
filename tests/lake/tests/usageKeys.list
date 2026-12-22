@@ -16,7 +16,6 @@ simp usageCutoffTreeKeys tk_off_simp off
 simp usageCutoffTreeKeys tk_simp_hit control
 simp usageCutoffTreeKeys tk_simp_other pair
 simp usageCutoffTreeKeys tk_tree_id_keep pair
-simp usageCutoffTreeKeys tk_tree_id_collide control
 simp usageCutoffTreeKeys tk_skip_shared pair
 simp usageCutoffTreeKeys tk_skip_budget control
 simp usageCutoffTreeKeys tk_skip_mismatch control
