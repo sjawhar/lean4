@@ -862,16 +862,31 @@ query took leaves the query's rows as they were. A node in `fixed`, whose shape 
 (`treeCoreFixed`), is left out. Sorted by query, then by node. -/
 def treeVisitedNodes (idx : TreeQueryIndex) (ext : Name) (trie : UInt64) (modules : Array (Name × ImportReadDigests))
     (fixed : Std.HashSet UInt64) : Array (UInt8 × Array UInt64 × Array (UInt64 × UInt8 × UInt64)) := Id.run do
-  -- per query and visited node: the first followed child key seen, and whether another one was seen
-  let mut seen : Std.HashMap (UInt8 × Array UInt64) (Std.HashMap UInt64 (Option UInt64 × Bool)) := {}
+  let some t := idx.tries[trie]? | return #[]
+  -- the closure's entries of the trie under a queried root, grouped by root: a query meets only its root's entries, and
+  -- a row does not depend on the order in which they are met
+  let mut es : Array TreeEntry := #[]
   for (_, d) in modules do
     let some x := d.extTrees.find? (·.ext == ext) | continue
     for e in x.entries do
       if e.tree != trie || e.bucket == treeNoBucket || e.bucket == treeStar then continue
-      for (kind, qs) in idx.queriesFor e do
-        for q in qs do
+      if t.strictByRoot.contains e.bucket || t.unifyByRoot.contains e.bucket then es := es.push e
+  es := es.qsort (·.bucket < ·.bucket)
+  let mut rows := #[]
+  let mut i := 0
+  while h : i < es.size do
+    let b := es[i].bucket
+    let mut j := i
+    while h : j < es.size do
+      if es[j].bucket != b then break
+      j := j + 1
+    for (kind, qs) in #[((0 : UInt8), t.strictByRoot.getD b #[]), (1, t.unifyByRoot.getD b #[])] do
+      for q in (qs.qsort treeQueryLt).eraseReps do
+        -- per visited node: the first followed child key seen, and whether another one was seen
+        let mut nodes : Std.HashMap UInt64 (Option UInt64 × Bool) := {}
+        for k in [i:j] do
+          let e := es[k]!
           let n := treeVisited (kind == 1) e.path q
-          let mut nodes := seen.getD (kind, q) {}
           let mut h : UInt64 := treePrefixMix 0xcbf29ce484222325 e.tree
           for len in [1:n + 1] do
             h := treePrefixMix h e.path[len - 1]!
@@ -882,17 +897,17 @@ def treeVisitedNodes (idx : TreeQueryIndex) (ext : Name) (trie : UInt64) (module
             nodes := nodes.alter h fun
               | none => some (child, false)
               | some (c, more) => some (c, more || c != child)
-          seen := seen.insert (kind, q) nodes
-  -- A query whose visited nodes are all fixed has no row: the first project entry under a root the toolchain fills
-  -- changes nothing.
-  let rows := seen.toArray.filterMap fun ((kind, q), nodes) =>
-    if nodes.isEmpty then none else
-    let ns := nodes.toArray.map fun (h, (c, more)) =>
-      match c, more with
-      | none, _ => (h, (0 : UInt8), (0 : UInt64))
-      | some _, true => (h, 2, 0)
-      | some k, false => (h, 1, k)
-    some (kind, q, ns.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && (a.2.1 < b.2.1 || (a.2.1 == b.2.1 && a.2.2 < b.2.2))))
+        -- A query whose visited nodes are all fixed has no row: the first project entry under a root the toolchain
+        -- fills changes nothing.
+        unless nodes.isEmpty do
+          let ns := nodes.toArray.map fun (h, (c, more)) =>
+            match c, more with
+            | none, _ => (h, (0 : UInt8), (0 : UInt64))
+            | some _, true => (h, 2, 0)
+            | some k, false => (h, 1, k)
+          rows := rows.push (kind, q,
+            ns.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && (a.2.1 < b.2.1 || (a.2.1 == b.2.1 && a.2.2 < b.2.2))))
+    i := j
   return rows.qsort fun (k₁, q₁, _) (k₂, q₂, _) => k₁ < k₂ || (k₁ == k₂ && treeQueryLt q₁ q₂)
 
 /-- The nodes the reader's queries of trie `trie` visit whose shape the toolchain's own entries `entries` fix: nodes
