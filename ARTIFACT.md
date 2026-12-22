@@ -3,10 +3,10 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 20 with `--scope`, its fetch trace and `--coverage` (`.usage` version 21, the
-  base's).
-- Commit built: `76de6981c593344541f191ec583767c3d879056d` (sjawhar/lean4 `linux-2221/usage-imports`).
-- Lean core: as at the base, `59bd785f9649`: `git diff 59bd785f9649 76de6981c593 -- src/Lean src/Init src/Std
+- Implements: INTERFACE.md Revision 21: Revision 20 with `--scope`, its fetch trace and `--coverage`, and verify's
+  progress, its record at each stage and SIGTERM (`.usage` version 21, the base's).
+- Commit built: `815803776bb7a9012030c5f186e6c2e3f67a46d2` (sjawhar/lean4 `linux-2221/usage-imports`).
+- Lean core: as at the base, `59bd785f9649`: `git diff 59bd785f9649 815803776bb7 -- src/Lean src/Init src/Std
   src/library src/runtime src/include src/util src/kernel tests/elab` is empty. The toolchain differs from the base's
   in Lake alone: `Lake.UsageSidecar` and its `parse?` are public; the CLI has `lake usage-imports`;
   `Lake.compileLeanModule` writes the environment of each compile to `LAKE_COMPILE_ENV_DIR` when that variable is set
@@ -14,18 +14,18 @@ toolchain replaces this record.
   as the JSON array of its name's components, to `LAKE_FETCH_TRACE` when that variable is set
   (`src/lake/Lake/Build/Index.lean`, `traceModuleFetch`).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  `gs://theorem-build-io/out/linux/release-integration/76de6981c593344541f191ec583767c3d879056d/toolchains/usage-imports-main-v5b9h-tccp8.tar.zst`,
-  generation `1797959070471265`, 1,045,683,499 bytes, SHA-256
-  `f2f55fd725fd2b8c09fd9004c4f41ff792850d633443ccb8f39d951b870cfba1`; the same bytes under `in/`, which build Jobs
-  can read, as `toolchain-76de6981c593-f2f55fd725fd.tar.zst`, generation `1797959570681558`.
-- `lean --githash`: `76de6981c593344541f191ec583767c3d879056d`.
-- `lake --version`: `Lake version 5.0.0-src+76de698 (Lean version 4.36.0)`.
-- Job: `usage-imports-main-v5b9h` in `builds-linux`, 2026-12-22T16:55:14Z to 17:11:57Z: a clean build exit 0 (release
-  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (50
-  cases) exit 0. Memory peak 17,539,670,016 bytes; `/scratch` 7.9G used. Result archive under
-  `gs://theorem-build-io/out/linux/release-integration/76de6981c593344541f191ec583767c3d879056d/build/`.
-- Replaces the record of `afc0e85a9bba` (Job `usage-imports-main-kh5fz`, SHA-256
-  `058f10a769937901bc41858790145976298689e552fd20cddf2d536a1c17618b`), which `git log -p -- ARTIFACT.md` keeps.
+  `gs://theorem-build-io/out/linux/release-integration/815803776bb7a9012030c5f186e6c2e3f67a46d2/toolchains/usage-imports-main-msrrc-8qjxm.tar.zst`,
+  generation `1797970237763580`, 1,046,148,939 bytes, SHA-256
+  `b74d2e390ee762ae39320fe7d044e741e2083fed0d6e56261ede9054da1c0089`; the same bytes under `in/`, which build Jobs
+  can read, as `toolchain-815803776bb7-b74d2e390ee7.tar.zst`, generation `1797970836588877`.
+- `lean --githash`: `815803776bb7a9012030c5f186e6c2e3f67a46d2`.
+- `lake --version`: `Lake version 5.0.0-src+8158037 (Lean version 4.36.0)`.
+- Job: `usage-imports-main-msrrc` in `builds-linux`, 2026-12-22T20:03:39Z to 20:18:23Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (53
+  cases) exit 0. Memory peak 21,638,479,872 bytes; `/scratch` 7.9G used. Result archive
+  `gs://theorem-build-io/out/linux/release-integration/815803776bb7a9012030c5f186e6c2e3f67a46d2/build/usage-imports-main-msrrc-8qjxm.tar.zst`.
+- Replaces the record of `76de6981c593` (Job `usage-imports-main-v5b9h`, SHA-256
+  `f2f55fd725fd2b8c09fd9004c4f41ff792850d633443ccb8f39d951b870cfba1`), which `git log -p -- ARTIFACT.md` keeps.
 - Execution image:
   `us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:4b4df1a1537ae6f81b4ad664dfe7fbdbc6540f0464a93b0c0f217cc05a96f175`.
 
@@ -55,7 +55,12 @@ proposal `unverified`; the same targets in the scope are built and compared; a c
 fetches no edited module is traced and clears it, one whose build fails stays a dependent; a trace names modules such
 as `T.«altr-juart»` and `T.«2nd»` exactly; and a dependency's executable without a source does not stop `verify`.
 `--coverage` builds nothing (every file of `.lake` keeps its digest) and gives, for libraries T, U and H, the counts
-the rule and the hypothetical rule give.
+the rule and the hypothetical rule give. Revision 21 adds: `verify` stopped by SIGTERM in a round's build stops the
+build (no compile of it is left), puts the edited source back, exits 2, and leaves a record marked `incomplete` that
+names the stage (`round 1 build 1`) and the signal, sealed with its log; a compile killed by SIGKILL, as the OOM
+killer kills, gives such a record naming `baseline build 1`; and `--log` with `--progress-seconds 1` gives each stage
+line and a memory line each second, with the largest descendant's resident set, while the record and the log, in the
+workspace, are never compared. A refused run leaves a record marked `incomplete`, which `apply` refuses.
 
 Red first, each test against the toolchain before its change (fast-loop runs `/work/jobtpl-fast/runs/srv-12220753-128a66-N`):
 
@@ -82,6 +87,12 @@ Red first, each test against the toolchain before its change (fast-loop runs `/w
 - `--coverage` (runs `/work/jobtpl-fast/runs/srv-12221647-e7cb82-N`): the coverage case (`e286d3caa81d`) fails on
   `afc0e85a9bba`'s code, which has no such option (run 1), and passes on `76de6981c593` (run 2); green there:
   `usageImportsVerify` (run 3) and `usageImports` (run 4).
+- Revision 21 (runs `/work/jobtpl-fast/runs/srv-12221911-ecb5ba-N`): sigterm, killed-compile and memory-progress
+  (`cd0ab358ed2c`, folded into `9c5098cfee57`) fail on `e787756c74ba`'s code, which refuses `--log` (run 1). On
+  `9c305e6bf983`, every case of `usageImportsVerify` but duplicate-rows, outside-writer and hardlink passes (run 4):
+  those three asserted that a refused run writes no record, and now check that it is `incomplete` and that `apply`
+  refuses it; with them, the three new cases pass on `815803776bb7` (run 6), whose code is 9c305's. `usageImports`
+  passes (run 5).
 
 Each control breaks one mechanism on a scratch commit (not for merge) and must fail the cases that need it; each did:
 
@@ -109,10 +120,14 @@ Each control breaks one mechanism on a scratch commit (not for merge) and must f
 | lexical | `1eb8e6d4d946` (`68ec92bfb6db`) | paths normalized lexically, no real path | symlinked-srcdir, while cross-package passes | 3 |
 | scope | `1d826ffa0308` (`3d4247a9b99b`) | no dependent outside the scope found | scope-importer, scope-target-outside, scope-exe-outside: each exits 0 | 4 |
 | tracenone | `7beab45e2b4f` (`66464fc9283e`) | every trace ignored | scope-trace-clear: exit 1 for 0 | 12 |
+| nosig | `996448af45fa` (`9c305e6bf983`) | the SIGTERM handler does nothing | sigterm: verify ends with exit 0 | 7 |
+| noseal | `e1a33af51322` (`9c30`) | no record at the end of a run that fails | killed-compile: the record stays at "the run was in stage baseline build 1" | 8 |
+| noexclude | `66bc7f17674d` (`9c30`) | `verify`'s own record and log compared | memory-progress: verify does not exit 0 | 9 |
+| nosupterm | `6a357d75a5f8` (`9c30`) | the build's supervisor ends on SIGTERM and leaves the build | sigterm: the compile of T.Slow still runs | 10 |
 
 The runs of the first nine rows are on the fast-loop server `12220753-128a66`, those of the next ten on
-`12220932-070356`, that of lexical on `12221039-8fc1d8`, and those of the last two on `12221338-727f8a`
-(`/work/jobtpl-fast/runs/srv-<server>-<run>`). The
+`12220932-070356`, that of lexical on `12221039-8fc1d8`, those of scope and tracenone on `12221338-727f8a`, and those
+of the last four on `12221911-ecb5ba` (`/work/jobtpl-fast/runs/srv-<server>-<run>`). The
 lexical control is the test of the choice of the real path: lexical normalization verifies case 20 and fails the
 symbolically linked source directory. The read-back and the inode check overlap on the hardlink case by
 design: the inode check refuses it before any build, and the read-back sees B's edit in A's file; the combined control
