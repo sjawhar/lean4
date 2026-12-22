@@ -16,6 +16,7 @@ ALL="$ALL apply-input foreign-trace generated rewrite-before-compile cross-packa
 ALL="$ALL progress apply-temp-name apply-temp-symlink apply-mode apply-crash max-rounds"
 ALL="$ALL scope-importer scope-target-outside scope-exe-outside scope-target-inside scope-exe-inside"
 ALL="$ALL scope-trace-clear scope-trace-failed scope-trace-escaped dep-exe-missing coverage"
+ALL="$ALL sigterm killed-compile memory-progress"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do

@@ -48,6 +48,53 @@ refused() {
   if [ "$rc" != 2 ]; then echo "FAILURE: Expected Lake to exit with code 2, not $rc."; exit 1; fi
   grep -F -- "$text" "$out" > /dev/null || { echo "FAILURE: no '$text' in the output."; exit 1; }
 }
+# slowRunning: a compile of T/Slow.lean runs (the pattern does not match this grep's own command line)
+slowRunning() {
+  grep -s -l -a -E 'T/Slow\.lea[n]' /proc/[0-9]*/cmdline > /dev/null
+}
+# rexpect RECORD CHECK...: each CHECK of the JSON file RECORD holds: PATH=VALUE (VALUE a string, or null), PATH~TEXT
+# (TEXT in the string) or PATH>0; PATH's parts are separated by `.`, a number indexing an array
+rexpect() {
+  echo "\$ rexpect $*"
+  "$PY" - "$@" <<'EOF' || exit 1
+import json, re, sys
+r = json.load(open(sys.argv[1]))
+bad = 0
+for c in sys.argv[2:]:
+    path, op, want = re.match(r'([^=~>]+)([=~>])(.*)', c).groups()
+    v = r
+    for k in path.split('.'):
+        v = v[int(k)] if isinstance(v, list) and k.isdigit() else (v.get(k) if isinstance(v, dict) else None)
+    ok = (v is None if (op, want) == ('=', 'null') else v == want) if op == '=' else \
+        (isinstance(v, str) and want in v) if op == '~' else (isinstance(v, int) and v > 0)
+    print(('ok   ' if ok else 'FAILURE: ') + f'{c} (the record has {json.dumps(v)[:300]})')
+    bad += not ok
+sys.exit(1 if bad else 0)
+EOF
+}
+# sealed LOG RECORD STATUS: RECORD has STATUS and names LOG by its SHA-256 and its count of lines, LOG ends with its end
+# line for STATUS, and every line of LOG is one of verify's
+sealed() {
+  echo "\$ sealed $*"
+  "$PY" - "$@" <<'EOF' || exit 1
+import hashlib, json, sys
+log, rec, status = sys.argv[1:4]
+data = open(log, 'rb').read()
+lines = data.decode().splitlines()
+r = json.load(open(rec))
+seal = (r.get('run') or {}).get('log') or {}
+checks = [
+    (r.get('status') == status, f"the record's status is {r.get('status')!r}"),
+    (seal.get('sha256') == hashlib.sha256(data).hexdigest(), f"the record names the log by {seal}"),
+    (seal.get('lines') == len(lines), f"the record counts {seal.get('lines')} lines, the log has {len(lines)}"),
+    (bool(lines) and lines[-1].startswith(f'usage-imports verify: end: {status} '), f"the log ends {lines[-1:]}"),
+    (all(l.startswith('usage-imports verify: ') for l in lines), "a line of the log is not verify's"),
+]
+for ok, what in checks:
+    print(('ok   ' if ok else 'FAILURE: ') + what)
+sys.exit(0 if all(ok for ok, _ in checks) else 1)
+EOF
+}
 
 case "$NAME" in
 
@@ -1081,6 +1128,92 @@ bisect)
   test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
   test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped' 'T.Other remove=verified' determinism=ok
   test_cmd grep -F 'bin/app' verify.json
+  ;;
+
+# Case 85: `verify` gets SIGTERM while round 1's first build compiles T.Slow, which imports T.Edit and sleeps while
+# T.Spare is out of its closure and SLOW_BUILD is set. `verify` must stop the build (no compile of it left), put
+# T.Edit's source back, exit 2, and leave a record marked incomplete that names the stage and the signal, sealed with
+# its log
+sigterm)
+  base
+  cat > T/Slow.lean <<'EOF'
+import T.Edit
+open Lean Elab Command in
+run_cmd do
+  unless (← getEnv).allImportedModuleNames.contains `T.Spare do
+    if let some ms ← IO.getEnv "SLOW_BUILD" then IO.sleep ms.toNat!.toUInt32
+EOF
+  toml
+  prepare T -- T.Base T.Edit T.Slow T.Spare
+  cp T/Edit.lean ../sigterm-edit.orig
+  echo '$ SLOW_BUILD=60000 lake usage-imports verify ... &, then SIGTERM in round 1 build 1'
+  SLOW_BUILD=60000 $LAKE usage-imports verify --manifest manifest.json --report report.json \
+    --out ../sigterm-run.json --log ../sigterm-run.log --progress-seconds 1 T > ../sigterm-run.out 2>&1 &
+  pid=$!
+  for _ in $(seq 360); do
+    kill -0 "$pid" 2> /dev/null || break
+    grep -q '^usage-imports verify: stage round 1 build 1 ' ../sigterm-run.log 2> /dev/null && slowRunning && break
+    sleep 0.5
+  done
+  kill -TERM "$pid" 2> /dev/null
+  rc=0
+  wait "$pid" || rc=$?
+  cat ../sigterm-run.out
+  [ "$rc" = 2 ] || { echo "FAILURE: verify exited $rc after SIGTERM, not 2"; exit 1; }
+  sleep 1
+  if slowRunning; then echo "FAILURE: the build's compile of T.Slow still runs"; exit 1; fi
+  test_cmd cmp T/Edit.lean ../sigterm-edit.orig
+  rexpect ../sigterm-run.json status=incomplete 'run.stage=round 1 build 1' run.signal=SIGTERM \
+    'errors.0.reason~SIGTERM'
+  sealed ../sigterm-run.log ../sigterm-run.json incomplete
+  ;;
+
+# Case 86: the compile of T.Kill dies of SIGKILL in the first build, as when the kernel's OOM killer ends it (T.Kill
+# kills its own process while KILL_COMPILE is set). `verify` exits 2 and leaves a record marked incomplete that names
+# the stage, sealed with its log
+killed-compile)
+  base
+  cat > T/Kill.lean <<'EOF'
+#eval show IO Unit from do
+  if (← IO.getEnv "KILL_COMPILE").isSome then
+    discard <| IO.Process.output { cmd := "sh", args := #["-c", s!"kill -9 {← IO.Process.getPID}"] }
+EOF
+  toml
+  prepare T -- T.Base T.Edit T.Kill T.Spare
+  export KILL_COMPILE=1
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out ../killed-run.json \
+    --log ../killed-run.log T
+  unset KILL_COMPILE
+  rexpect ../killed-run.json status=incomplete 'run.stage=baseline build 1' run.signal=null \
+    'errors.0.reason~the build without the proposals fails'
+  sealed ../killed-run.log ../killed-run.json incomplete
+  ;;
+
+# Case 87: `verify --log L --progress-seconds 1` writes each progress line to L too, and more: each stage as it begins,
+# and the memory of the run (verify's resident set and peak, and its largest descendant's resident set) at each stage
+# and every second, here while the first build compiles T.Slow for 3 s. The record and the log are in the workspace,
+# and `verify` never compares its own files; the record names the log by its digest, and the log ends with its end line
+memory-progress)
+  base
+  printf '#eval show IO Unit from do\n  if let some ms := (← IO.getEnv "SLOW_BUILD") then IO.sleep ms.toNat!.toUInt32\n' \
+    > T/Slow.lean
+  toml
+  prepare T -- T.Base T.Edit T.Slow T.Spare
+  export SLOW_BUILD=3000
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json --log verify.log \
+    --progress-seconds 1 T
+  unset SLOW_BUILD
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  for s in 'baseline build 1' 'baseline snapshot 1' 'baseline build 2' 'baseline snapshot 2' 'round 1 build 1' \
+      'round 1 snapshot 1' 'round 1 build 2' 'round 1 snapshot 2' 'restored build' 'restored snapshot' 'final read'; do
+    test_cmd grep -E "^usage-imports verify: stage $s at [0-9]+ ms$" verify.log
+  done
+  test_cmd grep -E '^usage-imports verify: memory in baseline build 1 at [0-9]+ ms: rss [1-9][0-9]* bytes, peak [1-9][0-9]* bytes; largest child [0-9]+ [^ ]+ rss [1-9][0-9]* bytes of [1-9][0-9]* descendants$' verify.log
+  n=$(grep -c '^usage-imports verify: memory in baseline build 1 ' verify.log)
+  [ "$n" -ge 3 ] || { echo "FAILURE: $n memory lines in the 3 s build, not one each second"; exit 1; }
+  test_cmd grep -E '^usage-imports verify: restored build: exit 0 in [0-9]+ ms$' verify.log
+  rexpect verify.json status=verified 'run.stage=done' run.signal=null 'run.peakChildRssBytes>0' 'run.peakRssBytes>0'
+  sealed verify.log verify.json verified
   ;;
 
 *)
