@@ -4,30 +4,20 @@ Revision 17, 2026-12-22.
 
 Changes:
 
-- Revision 17: one rule for every keyed read (section The rule, step 5): a read is exempt from the order check only
-  where the order of its providers cannot change its value at this closure, that is when one module of the closure
-  provides its key, or when its extension is listed by name with a merge that is commutative for the key read
-  (`namespacesExt`'s scoped reads); otherwise its providers keep their order. A name read by name has providers
-  besides its declaring module when other modules give it a non-local attribute (`.usage` version 41,
-  `namedProviders`; the read sets' `named`), as `T.PA` and `T.PB` give `reclassified` two instance priorities, the last
-  provider's winning (review-usage-imports-r4.md R4-1); those providers also stay in reach. A read set without `named`
-  is refused. The instance-order marks keep Lean's public structures as they were (`SynthInstance.Context` and
-  `Instance`, review-usage-imports-r4.md R4-2: Revision 16's fields are gone): `main`'s search is recognized by its
-  context in a thread-local registry, `generate` marks the instance it tries by constant, and the writer maps each to
-  its class; every mark is a name hash in static storage, so that marking allocates nothing on Lean's heap and moves no
-  heartbeat (the toolchain of Revision 16 compiled 21 of F0's 29,900 outputs differently from Revision 10's,
-  ARTIFACT.md).
-- Revision 16: the order check of an instance read covers only the classes whose global instances reached the
-  compile's code in their order: `.usage` version 40 lists them (`instanceOrderReads`), read sets carry them
-  (`orderedClasses`), and a read set without the field keeps every class read checked. A class whose every search the
-  compile's local instances answered, without trying a global candidate, cannot see a reorder of its providers
-  (section The rule, step 5, which lists every code path that reaches the order). Format numbers are allocated by line
-  (section `project`). The heartbeat budget is a stated boundary (section Limits). A whole-state read of
-  `namespacesExt` keeps the order check, which Revision 13 had waived: `getNamespaces` enumerates the namespaces in an
-  order that the order of their providers decides (review-usage-imports-r3.md R3-1); only its scoped reads, one
-  namespace looked up, stay exempt. On F0, no compile of 9313 reads that whole state (Job
-  `usage-imports-f0imports-pw2mq`'s read sets), so the change freezes no module there. Revision 17 replaces its marks,
-  which added a field to `SynthInstance.Context` and to `Instance`.
+- Revision 17 (the order red team, usage-imports-order-redteam.md, and review-usage-imports-r4.md): the proposals'
+  soundness comes from `verify`, a new subcommand. It builds the tree with and without the proposals and compares every
+  output byte for byte; `analyze`'s rule only predicts which edits it accepts. A plain removal (`remove`) keeps every
+  module left in every closure in its discovery order (section The rule, steps 2 and 5); the per-key order check,
+  Revision 16's `orderedClasses` and its instance marks are gone, since every keyed reorder is a reorder of the
+  closure. A replacement (`replace`, which replaces Revision 16's `add`) is proposed where it shrinks the module's
+  closure, without the order rule; `verify` judges it after the plain removals. A name read by name keeps every module
+  that provides it in reach: its declaring modules and the modules that give it a non-local attribute (`.usage`
+  version 40's `namedProviders`, the read sets' `named`; review-usage-imports-r4.md R4-1). `.usage` version 40 is
+  version 22 with `namedProviders`.
+- Revision 16: the order check of an instance read covered only the classes whose global instances reached the
+  compile's code in their order (`.usage` version 40's `instanceOrderReads`, read sets' `orderedClasses`). Revision 17
+  removes them. Format numbers are allocated by line (section `project`). A whole-state read of `namespacesExt` keeps
+  the order check, which Revision 13 had waived (review-usage-imports-r3.md R3-1).
 - Revision 15: no file or rule changes; section Limits names what a module can do with the import-bookkeeping token.
 - Revision 14: no file or rule changes. The readers that record a read as import bookkeeping moved out of Lean's core
   modules into `Lean.Compiler.ImportBookkeeping` and `Lean.Elab.ImportBookkeeping`, gated by a private token, so that
@@ -80,15 +70,22 @@ Changes:
 - Revision 1: the first interface.
 
 `lake usage-imports` proposes, for each module of a given population, the imports it can drop and the imports that
-replace them, from the `.usage` and `.resolved` records that Lean writes when the usage cutoff is on. It reads no
-`.olean` of the analyzed tree and runs no build. It has two steps:
+replace them, from the `.usage` and `.resolved` records that Lean writes when the usage cutoff is on, and then checks
+each proposal by building. It has three steps:
 
 - `lake usage-imports project --manifest <chunk.json> [--out <readsets.json>]` turns the records of one chunk of modules
   into a read-sets file: per module, the compact set of what it read and the digests that bind it to its compile. Its
   output depends only on that chunk's records and manifest, so a build caches it per chunk.
 - `lake usage-imports analyze --manifest <manifest.json> --readsets <readsets.json> [--readsets <file> ...]
   [--out <report.json>] [--report-only]` runs one analysis over all read sets and the header graph, and writes the
-  report.
+  report: the proposals.
+- `lake usage-imports verify --manifest <manifest.json> --report <report.json> [--out <verify.json>]
+  [--plant <module>] [<target> ...]` builds the Lake workspace it runs in with and without the report's proposals,
+  compares every output, and writes which proposals hold, with the digests of every module it built.
+
+`project` and `analyze` read records only: they read no `.olean` of the analyzed tree and run no build. Their
+proposals are candidates; `verify` is the check that a proposal changes nothing the build produces but the edited
+modules' headers (section `verify`).
 
 Without `--out`, the output goes to standard output.
 
@@ -101,8 +98,9 @@ string. Every path is used as given (relative paths resolve against the working 
 | Command | 0 | 1 | 2 |
 |---|---|---|---|
 | `project` | every module of the chunk projected | (never) | missing, invalid or stale evidence, or a bad manifest or argument |
-| `analyze` | every analyzed module is clean | findings: some module has a removal or an addition | missing, invalid, stale or incomplete evidence, an analyzed module-system file, or a bad manifest or argument |
+| `analyze` | every analyzed module is clean | findings: some module has a removal or a replacement | missing, invalid, stale or incomplete evidence, an analyzed module-system file, or a bad manifest or argument |
 | `analyze --report-only` | clean, or findings | (never) | as `analyze` |
+| `verify` | every proposal verified | some proposal dropped: an output differed, or a build failed | a bad manifest, report or argument; a module of the report that the workspace does not build; a failed build without the proposals; a build that does not repeat (the determinism control); a planted difference not seen (`--plant`) |
 
 Any error of the command itself (an unreadable file, a malformed manifest, an unknown option) also exits 2, never 1.
 `--report-only` changes only the exit status: it is the same analysis, and it writes the same report, byte for byte,
@@ -113,8 +111,9 @@ Every error row is also printed on standard error. When strict `analyze` exits 1
 standard error, one per line, after the errors, so that a build that discards the report still shows them:
 
 ```
-usage-imports analyze: MachCSL.Foo: remove import MachCSL.Umbrella
-usage-imports analyze: MachCSL.Foo: add import MachCSL.Bar (in place of [MachCSL.Umbrella])
+usage-imports analyze: MachCSL.Foo: remove import MachCSL.Spare
+usage-imports analyze: MachCSL.Foo: replace: remove import MachCSL.Umbrella
+usage-imports analyze: MachCSL.Foo: replace: add import MachCSL.Bar (in place of [MachCSL.Umbrella])
 ```
 
 These lines name modules in Lean's string form, for a reader; the report is the machine-readable record. With
@@ -167,9 +166,8 @@ These lines name modules in Lean's string form, for a reader; the report is the 
 - a `.usage` that does not parse as Lake parses it (`Lake.UsageSidecar.parse?`), or whose `version` is not this
   toolchain's `Lean.ModuleUsage.usageVersion` (21 on round 2's base; a toolchain that moves the format moves it).
   Record format numbers are allocated by line, so that two members of the release never give one number two formats:
-  the honest-route line takes the 20s (23 now), LINUX-4034's line the 30s (31, 32), and this member the 40s (40, its
-  `instanceOrderReads`; 41, its `namedProviders`); where the release joins members, the joined format takes a number of
-  its own;
+  the honest-route line takes the 20s (23 now), LINUX-4034's line the 30s (31, 32), and this member the 40s (40:
+  version 22 with `namedProviders`); where the release joins members, the joined format takes a number of its own;
 - a `.resolved` whose bytes do not have the digest the `.usage` records (`resolvedDigest`), or that does not decode.
 
 An incomplete record is projected, marked (`complete`). `analyze` keeps its module, and every analyzed module of its
@@ -196,7 +194,6 @@ the records of its compile, and the read set itself. `analyze` takes the binding
    "states": [4],
    "scopes": [[3, 5]],
    "classes": [2],
-   "orderedClasses": [2],
    "named": [],
    "provides": {"states": [], "scopes": [[3, 0]], "classes": []}}],
  "errors": []}
@@ -234,10 +231,6 @@ the records of its compile, and the read set itself. `analyze` takes the binding
   scoped entries (`readScopes`), and of one class's instances (`readInstances`). `analyze` resolves each to the modules
   of the closure that provide entries for that key.
 - `provides`: the keys this module provides entries for (its own `extMods`, `extScopes`, `extInsts`).
-- `orderedClasses`: the classes of `classes` whose global instances reached the compile's code in their order (the
-  `.usage`'s `instanceOrderReads`): instance synthesis tried a global candidate of the class, or code received the
-  candidates (step 5 of the rule lists the paths). Absent in a read set of an older projection: `analyze` then takes
-  every class of `classes`.
 - `named`: each name the compile read by name that more than one module of its closure provides, as `[name,
   [provider, ...]]`: a name the `.usage` lists under several declaring modules (`found`, `used`), or one that modules
   of the closure give a non-local attribute (the `.usage`'s `namedProviders`), with the modules that declare it.
@@ -267,7 +260,8 @@ the records of its compile, and the read set itself. `analyze` takes the binding
   `isModule` and the effective imports exactly as `lean --deps-json` gives them, implicit `Init` entries included, each
   `{module, all, public, meta}` as Buck's `LeanModule` keeps it. A name may appear in more than one entry. `analyze:
   true` selects the repo-owned population; the other entries give the graph and the reads of downstream consumers.
-- Every module that imports an analyzed module must be in the manifest: its reads constrain the analyzed module.
+- Every module that imports an analyzed module must be in the manifest: its reads constrain the analyzed module, and
+  `verify` takes its imports from the manifest to tell which edit a difference in its outputs comes from.
 - `keep` (optional): imports the module must keep, each `{module, reason}`, as Shake's `shake: keep`: a generated
   module whose imports are the theorems CI selects, or an umbrella that gathers proofs. `analyze` never proposes
   removing or replacing a kept import, and the module's other imports are still analyzed. A kept import is reach as
@@ -316,8 +310,8 @@ its `public import` does.
   admissible at all (it certified the keep for this build's inputs), so a smaller closure without it is refused. A
   count is never taken as evidence of a subset;
 - a read, a header observation (`headers`) or a provider of a name read by name (`named`) outside the module's
-  closure; an import that resolves
-  nowhere; an import cycle; a `keep` or an `exports` name that is not an import of its module;
+  closure; an import that resolves nowhere; an import cycle; a `keep` or an `exports` name that is not an import of
+  its module;
 - an analyzed module-system file (`isModule: true`): its row has status `unsupported` (`lake shake` covers module
   files), and the report is `invalid`.
 
@@ -325,97 +319,73 @@ On any refusal but the last, `modules` is empty.
 
 ### The rule
 
+The rule predicts which edits `verify` accepts; it is not the argument that they are safe (section `verify`).
+
 For each module `N` whose reads decide anything, `Need(N)` is the set of modules that must stay in its reach:
 
 - every module it read by name (`reads`), or every module of its reach if `readAll` or if its record is incomplete
   (`complete: false`);
 - every module its manifest entry exports (`exports`);
 - for each keyed read (`states`, `scopes`, `classes`), every module of its reach that provides entries for that key;
+- for each name read by name that more than one module provides (`named`), each of those modules: its declaring
+  modules and the modules that give it a non-local attribute (the `attribute` command,
+  src/Lean/Elab/Declaration.lean:336-340), whose entries a lookup of the name, such as `Meta.getInstancePriority?`
+  (src/Lean/Meta/Instances.lean:377-380), can read (review-usage-imports-r4.md R4-1; the Lake test `usageImports`,
+  `T.PriorityUse` and `T.PriorityOne`);
 - every toolchain module of its reach: a toolchain `.olean` carries no digests, so the records cannot show what a
   compile read of it (`State.hasEntries`), and every one counts as read. Such a read is satisfied by any remaining
   import whose reach includes the module.
 
-Removals are decided jointly over the whole graph, downstream before upstream, in one pass:
+The analysis makes two plans over the whole graph. The first holds the plain removals (`remove`): each keeps every
+module that stays in every closure in the order in which Lean discovers it. The second holds the replacements
+(`replace`), made over the graph that the first leaves, without the order rule.
+
+Plain removals, decided jointly, downstream before upstream:
 
 1. Modules are visited in reverse topological order of the header graph (every importer before its imports).
-2. At an analyzed module `M`, `Req(M)` is `Need(M)` plus what its consumers, all already decided, rely on reaching
-   through `M` (`Prop(M)`, step 4). `Init` entries are kept as given and never proposed for removal or addition, and so
-   are the imports the manifest's `keep` pins. The proposed import set is those fixed imports and the unique
-   smallest-reach set covering the rest of `Req(M)`: the members of `Req(M)` that neither another member nor a fixed
-   import reaches. An import outside it is a removal; a member that is not an import is an addition, which replaces
-   the removed imports through which `M` reached it.
+2. At an analyzed module `M` that is not `unchanged`, `Req(M)` is `Need(M)` plus what its consumers, all already
+   decided, rely on reaching through `M` (`Prop(M)`, step 4). `Init` entries are kept as given and never proposed for
+   removal or addition, and so are the imports the manifest's `keep` pins and the edges the order check pinned (step
+   5). The other imports are tried from the last to the first, each against the imports still kept: one is dropped
+   when the imports left still reach every member of `Req(M)`, and when `M`'s discovery order of the modules left in
+   its closure is its order before the drop with the modules that left deleted. The discovery order is Lean's, over
+   the described headers of the graph as given (`Lean.importModulesDescribed`, `importModulesCore`'s discovery beside
+   it with a header reader in place of the files, and `ImportState.discoveryOrder`). An import kept for the order is
+   listed with `why` `order`.
 3. A module that is not analyzed keeps its imports, and so does an analyzed module that is `unchanged`: one whose
    header a module of the manifest read (its `headers`: changing its imports would change what that module read);
    one whose record is incomplete, and every analyzed module in the closure of a module whose record is incomplete
-   (such a record may miss any read, so the module's closure, its headers and its discovery order stay as they are);
-   and one whose edit the order check below refused.
+   (such a record may miss any read, so the module's closure, its headers and its discovery order stay as they are).
 4. Each member of `Req(M)` that is not itself one of `M`'s final imports is reached through one of them, `a`. When
    `a`'s reach can change (`a` is analyzed, or an analyzed module is in its closure), the member is added to `Prop(a)`,
    so that `a`, decided later, keeps it in reach (a legacy re-export). Among several such `a`, one whose reach cannot
    change is preferred (a toolchain module, or one with no analyzed module in its closure), then header order.
-5. The order check. A read is exempt from it only where the order of the providers of its key cannot change the value
-   it read at this closure: when at most one module of the closure provides the key, or when the key belongs to an
-   extension listed by name whose merge is commutative for the key read. Every other read keeps its providers in their
-   order. The keys, with their providers, are: each ordered class (`orderedClasses`, below) with the modules that
-   provide instances of it; each namespace scope (`scopes`) with the modules that provide entries scoped to it; each
-   whole state (`states`) with the modules that provide entries of the extension; and each name read by name that more
-   than one module provides (`named`): the modules that declare it and those that give it a non-local attribute. The one
-   listed extension is `namespacesExt`, for its scoped reads alone: each looks one namespace up (`isNamespace`,
-   `registerNamespace`, src/Lean/Namespace.lean:64-75), and the entry it finds joins its providers' commutatively, a
-   namespace being public when any provider makes it public (:41-46). A whole-state read of it is checked:
-   `Environment.getNamespaces` (:77-79) iterates the imported hash map, whose order within a bucket is the order of the
-   providers (review-usage-imports-r3.md R3-1; the Lake test `usageImports`, `T.NsEnumUse`).
-
-   For every module `N` of the manifest whose closure the plan changes, and every checked key of `N` with two
-   providers or more in `N`'s closure, the order in which Lean discovers its providers is computed before and after
-   the plan with Lean's import discovery over the described headers (`Lean.importModulesDescribed`:
-   `importModulesCore`'s discovery, beside it, with a header reader in place of the files, and
-   `ImportState.discoveryOrder`): an added import goes after the module's remaining imports, in name order. Where an
-   order differs, take the first two providers whose places differ; every analyzed module of `N`'s closure, and `N`,
-   whose plan adds or removes an import that reaches one of them becomes `unchanged` (every one whose imports the plan
-   changes, if none does), and the plan is made again from step 1.
-
-   A name read by name is a lookup of one declaration's entries, such as `Meta.getInstancePriority?`,
-   `Meta.isInstanceCore` and `Meta.getInstanceAttrKind?` (src/Lean/Meta/Instances.lean:369-386): its value is the last
-   provider's entry, and a module that gives an imported declaration a non-local attribute (the `attribute` command,
-   src/Lean/Elab/Declaration.lean:336-340) is one more provider (review-usage-imports-r4.md R4-1, the Lake test
-   `usageImports`, `T.PriorityUse` and `T.PriorityOne`). Each provider of a name read by name also stays in reach.
-
-   A class read that is not ordered is one whose every search the compile's local instances answered: synthesis tries
-   the candidates from the last, and the locals come after the globals (src/Lean/Meta/SynthInstance.lean:242-251), so a
-   search that ends before reaching a global candidate takes nothing from the globals' order but their number, which a
-   kept reach keeps. Every path by which the order of a class's global instances reaches code records the class as
-   ordered, or records a whole-state read that the check covers:
-   - `Lean.Meta.SynthInstance.getInstances` (SynthInstance.lean:262), the public reader of the candidates, used by
-     `Lean.Elab.ConfigEval` (src/Lean/Elab/ConfigEval/Util.lean:68) and open to any metaprogram: records the class
-     (SynthInstance.lean:221);
-   - `SynthInstance.mkGeneratorNode?` (:283), which returns a generator node holding the candidates: records the class;
-   - the search's own nodes, `newSubgoal` (:292): unrecorded only in `SynthInstance.main`'s search, whose state no
-     caller receives; `main` registers its context for the search in a thread-local registry (:725,
-     `Lean.noteSynthMainEnter`), and any other run of the search's steps records the class;
-   - `generate` (:658) records each global candidate it tries, a constant, as opposed to a local one, a free variable;
-     the usage writer maps it to its class, the head of its instance entry's first key, and counts every class read as
-     ordered if a tried candidate has no exported entry (`ModuleUsage.instanceOrderReadsOf`);
-   - the trace class `Meta.synthInstance.instances` prints the candidates in their order: with it on, the class is
-     recorded (:252-255);
-   - the whole discrimination tree and the erased set, `Meta.getGlobalInstancesIndex` and `Meta.getErasedInstances`
-     (src/Lean/Meta/Instances.lean:362-366), and `instanceExtension.getState` (the `instance` attribute's erase,
-     :353): a read of `instanceExtension`'s whole state (`states`);
-   - default instances, `Meta.getDefaultInstances` and `Meta.getDefaultInstancesPriorities` (:442-447): a read of
-     `defaultInstanceExtension`'s whole state (`states`).
-   The marks are name hashes in static storage (src/library/usage_digest.cpp, `hash_mark_set`): marking allocates
-   nothing on Lean's heap and keeps none of its objects, so that it moves no heartbeat of the compile. The Lake test
-   `usageImports` checks that a direct reader of the candidates (`T.GhostReader`) and a search that tried a global
-   (`T.PickConsumer`) are ordered, and a search answered by a local instance (`T.GhostUse`) is not.
+5. The order check. For every legacy module `N` of the manifest that the plan changes, or whose closure holds a
+   module the plan changes, `N`'s discovery order in the edited graph must be its order in the original graph with
+   the modules that left `N`'s closure deleted. Where it is not, take the first place where the two differ and the two
+   modules there: every dropped import, of `N` or of a changed module of `N`'s closure, that is one of them or reaches
+   one of them is pinned, and the plan is made again from step 1. A pinned import is listed with `why` `order` and,
+   as `consumer`, `N`.
 
 One plan visits each module once: `Prop` flows only from importers to their imports, so a module's `Req` is complete
-when it is visited, and no decision is revisited. The order check repeats the plan only after freezing at least one
-more module (an order of `N` can change only if the plan changes a module of `N`'s closure, or `N`), so the rounds
-end; every round checks every reader again, so a freeze too narrow for one round is widened by the next. Every
-module's `Need` holds in the final graph: by induction from consumers to
-imports, each member of `Req` is an import or is in the `Req` of the import that carries it. A removal is therefore
-never judged on its own: two imports that each carry a needed module are not both dropped without the module staying
-in reach. Before it reports, `analyze` checks every `Need` again in the final graph.
+when it is visited, and no decision is revisited. An order can change only through a dropped import whose reach holds
+one of the two modules that changed places, so the order check pins at least one more import before each repeat, and
+the repeats end. Every module's `Need` holds in the final graph: by induction from consumers to imports, each member
+of `Req` is an import or is in the `Req` of the import that carries it. A removal is therefore never judged on its
+own: two imports that each carry a needed module are not both dropped without the module staying in reach. Before it
+reports, `analyze` checks every `Need` again in the graph of the plain removals.
+
+Replacements, once the plain removals hold: the same visit, over the graph the plain removals leave, with the closure
+of each module taken in that graph. At an analyzed module `M` that is not `unchanged`, the candidate import set is the
+fixed imports (`Init` entries and the `keep` pins) and the smallest-reach set covering the rest of `Req(M)`: the
+members of `Req(M)` that neither another member nor a fixed import reaches. Where that set's closure is strictly
+smaller than `M`'s closure after its plain removals, it is `M`'s replacement: the imports it drops (`replace.remove`)
+and the ones it adds (`replace.add`, each with the dropped imports through which `M` reached it); `M` then takes it
+as its final imports in this plan. Otherwise `M` keeps the imports its plain removals leave. `Prop` flows as in step
+4, from each module's final imports in this plan. There is no order check: an added import goes after the module's
+remaining imports, and what that moves is for `verify` to judge. Since each carrier is chosen by its closure in the
+graph of the plain removals, a carrier whose replacement `verify` drops still reaches what its consumers rely on.
+Before it reports, `analyze` checks every `Need` again in the graph with every replacement.
 
 ### Output: the report
 
@@ -423,65 +393,169 @@ in reach. Before it reports, `analyze` checks every `Need` again in the final gr
 {"version": 1, "status": "findings", "analyzed": 2,
  "modules": [
   {"name": ["MachCSL", "Foo"], "status": "findings",
-   "remove": [["MachCSL", "Umbrella"]],
-   "add": [{"import": ["MachCSL", "Bar"], "replaces": [["MachCSL", "Umbrella"]]}],
+   "remove": [["MachCSL", "Spare"]],
+   "replace": {"remove": [["MachCSL", "Umbrella"]],
+               "add": [{"import": ["MachCSL", "Bar"], "replaces": [["MachCSL", "Umbrella"]]}]},
    "keep": [{"import": ["Std", "Data", "HashMap"], "carries": ["Std", "Data", "HashMap"],
-             "why": "unrecorded", "consumer": null}],
+             "why": "unrecorded", "consumer": null},
+            {"import": ["MachCSL", "Umbrella"], "carries": ["MachCSL", "Umbrella"],
+             "why": "order", "consumer": ["MachCSL", "Foo"]}],
    "pinned": [{"import": ["MachCSL", "Draft"], "reason": "an umbrella that gathers proofs"}], "incomplete": null,
    "unchanged": null},
-  {"name": ["MachCSL", "Baz"], "status": "clean", "remove": [], "add": [], "keep": [
+  {"name": ["MachCSL", "Baz"], "status": "clean", "remove": [], "replace": null, "keep": [
     {"import": ["MachCSL", "Foo"], "carries": ["MachCSL", "Foo"], "why": "unchanged", "consumer": null}],
    "pinned": [], "incomplete": null, "unchanged": "its header is read by MachCSL.Qux"}],
  "errors": []}
 ```
 
-- `status`: `clean` (no removal or addition anywhere), `findings`, or `invalid` (any `errors` row).
+- `status`: `clean` (no removal or replacement anywhere), `findings`, or `invalid` (any `errors` row).
 - `analyzed`: the number of analyzed modules; `modules` has one row each, in manifest order, with its own `status`
   (`clean`, `findings` or `unsupported`).
-- `remove`, `add`, `keep`, `pinned`: legacy `import` lines, by module name; `Init` is never listed.
+- `remove`: the plain removals. `replace`: `null`, or the replacement, applied on top of the plain removals:
+  `replace.remove`, the further imports it drops, and `replace.add`, each added import with the imports of
+  `replace.remove` (`replaces`) through which the module reached it. Every list holds legacy
+  `import` lines by module name; `Init` is never listed.
 - `pinned[]`: each import the manifest's `keep` pins, with its reason, apart from the imports kept for what is read
   through them (`keep`).
 - `incomplete`: why the module's record may miss a read (`noskip` set, `sealedReadsComplete` false, or reads past the
   seal), or `null`. The module is then `unchanged`.
 - `unchanged`: why none of the module's imports may change (step 3), or `null`.
-- `keep[].carries`: one module of `Req` that the kept import carries, with `why`: `read` (the module read it),
-  `exported` (the manifest's `exports` names it), `consumer` (the downstream module `consumer` reads it through this
-  import), `unrecorded` (a toolchain module), or `unchanged` (the module is `unchanged`).
+- `keep[]`: each import the plain removals keep, with `carries`, one module of `Req` that it carries, and `why`:
+  `read` (the module read it), `exported` (the manifest's `exports` names it), `consumer` (the downstream module
+  `consumer` reads it through this import), `unrecorded` (a toolchain module), `unchanged` (the module is
+  `unchanged`), or `order` (dropping it would change the discovery order of `consumer`, the module itself or a module
+  that reaches it; `carries` is then the import itself).
+- `errors[]`: `{"module": name or null, "reason": text}`.
+
+## `verify`
+
+`verify` runs in the root directory of the Lake workspace that builds the analyzed modules, after `analyze`, with the
+same manifest and the report `analyze` wrote. It decides which proposals hold, by building.
+
+### What it does
+
+1. The baseline. It runs `lake build` with the targets given (the workspace's default targets if none), with
+   `LAKE_USAGE_CUTOFF=false` and `LAKE_ARTIFACT_CACHE=false`, so that every module whose inputs changed is compiled
+   again and nothing is restored from a cache. Before each build it deletes the build outputs, the output hashes and
+   the trace of every module of the affected cone: each module that a row edits (or `--plant` names) and each module
+   of the manifest whose closure holds one of them. So every module of the cone is compiled again in every build. It
+   then records the outputs of every module of every `lean_lib` of every package of the workspace: for each output
+   file present, of the kinds `.olean`, `.olean.private`, `.olean.server`, `.ilean`, `.c`, `.ir` and `.ir.sig`, at
+   the paths Lake builds them (`Module.oleanFile` and its siblings), its digest: the SHA-256 of its bytes in 64
+   lowercase hex digits, a colon, and its size in bytes in decimal. A baseline build that fails is invalid (exit 2), and
+   so is a module of the report that the workspace does not have, or whose `.olean` the baseline did not build.
+2. The edits. In a round, each edited module's source is changed in place: each import command that names a removed
+   module is overwritten with spaces, so that every other byte of the file keeps its line and its column; each added
+   import is written after the header's last import command, on that command's line. Then the same build runs, and
+   the outputs are recorded again.
+3. The comparison. Every output file of every module must have its baseline digest, and be present in both builds or
+   in neither, except three outputs of an edited module, which carry its header and are compared with the header
+   masked: its `.olean`, both read and saved again with an empty `imports` (`Lean.readModuleData`,
+   `Lean.saveModuleData`), compared byte for byte; its `.ilean`, compared as JSON without `directImports`; and its
+   `.c`, compared without the `// Imports:` line and without the declarations of its imports' initializers and the
+   calls to them (`lean_object* initialize_…(uint8_t builtin);`, and `res = initialize_…(builtin);` with the two
+   lines that follow it). A module of the cone whose `.olean` the build did not write (the build failed at it or
+   before it) differs too.
+4. The verdict of a round. A round passes when its build exits 0 and no module differs. Otherwise, of the modules that
+   differ, those none of whose closure differs are blamed on an edit: such a module, when it is edited itself, drops
+   its own proposal of the round; else every edited module of its closure (by the manifest's imports) drops its
+   proposal of the round. A module outside the manifest that differs drops every proposal of the round. The round is
+   then run again without the dropped proposals. Each run again drops at least one proposal, so the rounds end.
+5. Plain removals first. The first rounds apply each row's `remove`. When they pass, the next rounds apply, on top of
+   the plain removals that passed, each `replace` of a row whose plain removals passed; a failing replacement is
+   dropped, its module keeps its plain removals, and only replacements are blamed in these rounds (the plain removals
+   passed without them). So a failing replacement never costs a plain removal its verification.
+6. The determinism control. The original sources are restored, the cone is deleted and built again, and every
+   output must have its baseline digest. If one does not, the build does not repeat, and the comparisons mean nothing:
+   invalid (exit 2). The sources are restored on every exit, error or not.
+7. `--plant <module>`, the planted-difference control: the module's source, in every round that edits it (it is edited
+   in the first round, with or without a plain removal of its own), also gets a declaration after its last line,
+   `theorem usageImportsPlanted : True := trivial`. Its proposal must be dropped in that round for a difference in
+   its own outputs; if it is not, the comparison could not see a difference it had to see: invalid (exit 2). The plant
+   changes what the round blames, so a run with `--plant` is a control run of its own, not a verification.
+
+The manifest gives the cone and the blame; it must list every module of the workspace that the targets build and that
+imports an edited module (as `analyze` also requires).
+
+### Output: the verification
+
+```json
+{"version": 1, "status": "dropped",
+ "githash": "<the githash of the toolchain verify ran under>",
+ "targets": [],
+ "baseline": {"build": 0, "modules": [
+   {"name": ["MachCSL", "Foo"], "outputs": {"olean": "<sha256>:<size>", "ilean": "<sha256>:<size>",
+                                            "c": "<sha256>:<size>"}}]},
+ "rounds": [
+  {"kind": "removals", "edited": [["MachCSL", "Foo"], ["MachCSL", "Qux"]], "build": 0,
+   "built": [{"name": ["MachCSL", "Foo"], "outputs": {"olean": "<sha256>:<size>", "ilean": "<sha256>:<size>",
+                                                      "c": "<sha256>:<size>"}}],
+   "differ": [{"name": ["MachCSL", "Qux"], "outputs": ["olean"], "blamed": [["MachCSL", "Qux"]]}],
+   "dropped": [["MachCSL", "Qux"]]},
+  {"kind": "removals", "edited": [["MachCSL", "Foo"]], "build": 0, "built": [], "differ": [], "dropped": []},
+  {"kind": "replacements", "edited": [["MachCSL", "Foo"]], "build": 0, "built": [], "differ": [], "dropped": []}],
+ "rows": [
+  {"name": ["MachCSL", "Foo"], "remove": "verified", "replace": "verified", "dropped": null},
+  {"name": ["MachCSL", "Qux"], "remove": "dropped", "replace": "dropped",
+   "dropped": "round 1: the outputs of MachCSL.Qux differ (olean)"}],
+ "determinism": {"build": 0, "differ": []},
+ "plant": null,
+ "errors": []}
+```
+
+- `status`: `verified` (exit 0), `dropped` (exit 1), or `invalid` (exit 2).
+- `githash`: `Lean.githash` of the toolchain `verify` runs under, which built everything it compares.
+- `baseline.modules`: every module of the workspace's libraries with at least one output, and the digest of each output
+  kind present.
+- `rounds[]`, in order: `kind` (`removals` or `replacements`), `edited` (the modules whose source the round changed),
+  `build` (the exit code of its `lake build`), `built` (every module of the cone with the digests of its outputs after
+  the round's build; these are the per-module digests a pull request of a cut cites, with the Job that ran `verify`),
+  `differ` (each module that differs, the output kinds that differ, `missing` for an `.olean` the build did not write,
+  and the modules it blamed), and `dropped`.
+- `rows[]`: one per row of the report, in its order: `remove` and `replace` are each `verified`, `dropped` or `none`
+  (no such proposal); `dropped` gives the first reason, or `null`.
+- `determinism`: the exit code of the restored build and the modules whose outputs did not repeat.
+- `plant`: `null`, or `{"module": name, "detected": bool, "outputs": [kinds]}`.
 - `errors[]`: `{"module": name or null, "reason": text}`.
 
 ## Limits
 
-The proposals are candidates that the records support, not proofs. Each of these is a way a proposal can be wrong or
-weaker than it could be; the first is why every accepted removal must be confirmed by a real build before it lands.
+`verify` is the check: an edit it accepts changed no output of any module it compared, but the edited modules'
+headers. What it does not cover:
 
-- Import order outside the recorded keys. The order check covers every instance, scoped-entry, whole-state and named
-  read the records name; a read that depends on import order and that no recorder names is not covered. Confirm each
-  accepted removal with a build.
-- The providers of a name read by name are its declaring modules and the modules that give it a non-local attribute
-  through the `attribute` command (`indirectModUseExt`, which the cutoff itself relies on to rebuild an importer when
-  such a module changes). A metaprogram that adds entries for an imported declaration another way is not seen as a
-  provider of that name, by this tool or by the cutoff.
-- Heartbeats, a boundary of the whole tool that no check covers. The analysis assumes that an edited compile does no
-  more heartbeat-counted work than its record shows. Heartbeat counts are not a function of what a compile reads:
-  LINUX-4034 (HbShifts) found that they move with heap layout, so after an edit a search close to its budget inside
-  `first` or `try` can run out and take another branch, though the record of the original compile is not `noskip` (a
-  compile that ran out records `noskip`, src/Lean/Util/ModuleUsage.lean, `writeUsage`). Confirm each accepted removal
-  with a build.
-- The order check sees the providers that read sets name (`provides`). A toolchain module has no read set, so the
-  order of toolchain providers among themselves and against the tree's is not checked; an edit can move a toolchain
-  module only by removing or adding an import through which it is reached.
+- What it does not compare: build products other than the seven output kinds (object files, shared libraries,
+  executables, LLVM bitcode), which Lake makes from them.
+- Modules that no target builds, and packages outside the workspace.
+- The edit it built is the blanked one: a pull request that deletes the import lines moves every later position in
+  the file, which its declaration ranges and `.ilean` record.
+- One toolchain, one machine, one Job. The determinism control shows the build repeats there. Elaboration close to a
+  heartbeat limit is not a function of the source alone: heartbeat counts follow heap layout (LINUX-4034), so a
+  compile near its limit inside `first` or `try` can take another branch on another machine or toolchain.
+- An edited module's `.olean` is compared by saving both again with empty imports: two files whose objects are equal
+  but shared differently would compare unequal, which drops a proposal that held and never accepts one that did not.
+
+What makes `analyze` propose less than it could, or propose what `verify` then drops:
+
+- An incomplete record keeps its module and every analyzed module of its closure `unchanged`.
 - Toolchain modules carry no usage digests (`State.hasEntries`), so no record shows what a compile read of them: every
   toolchain module of a closure counts as read. An import that is the only path to a toolchain module is kept, or is
   replaced by an import of that toolchain module.
 - Whole-state reads. Every compile records a read of the whole state of some extensions (the parser, macros, the
   attribute table and others, read when imports load): every module that provides entries for one of them is needed
   by every module that reaches it. Such modules are kept wherever they are reached.
+- The providers of a name read by name are its declaring modules and the modules that give it a non-local attribute
+  through the `attribute` command (`indirectModUseExt`, which the cutoff itself relies on to rebuild an importer when
+  such a module changes). A metaprogram that adds entries for an imported declaration another way is not seen as a
+  provider of that name, by `analyze` or by the cutoff.
+- A read that depends on the header, the import order or the module count and that no recorder names (an
+  enumeration of the imported modules, a module index, a native initializer's side effect; usage-imports-order-redteam.md)
+  is not predicted: a plain removal keeps every order, and `verify` sees what the rest changes.
 - Specialization-cache lookups (`specLookups`) are not needs: a removed provider makes the compiler specialize
-  locally, which changes code, not what compiles.
-- A module outside the manifest that imports an analyzed module cannot be protected: its reads are not in the
-  analysis.
+  locally, which changes code, and `verify` drops such a proposal.
+- A module outside the manifest that imports an analyzed module cannot be protected by the analysis: its reads are
+  not in it. `verify` drops every proposal of a round in which such a module differs.
 - Reach for analyzed modules is Lean's for a legacy importer (section Reach); a module-system file is not analyzed.
 - A workspace module that does `import all Lean.ImportBookkeepingToken` can have its own reads listed as import
-  bookkeeping, which this tool then does not count as needs (the cutoff still counts them as reads); the Lake test
+  bookkeeping, which `analyze` then does not count as needs (the cutoff still counts them as reads); the Lake test
   `importBookkeepingCensus` watches that the toolchain's own holders of the token stay its four callers, and a
   workspace's holder shows as that `import all` in its header.
