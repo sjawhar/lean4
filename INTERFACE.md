@@ -8,7 +8,10 @@ Changes:
   compares, reads back or writes in its output, and every target of `apply`, has one canonical form, its real path
   (step 3). A path dependency with `srcDir = ".."` was refused before any edit, as Lake named its source
   `dep/../D/Edit.lean` and the walk `D/Edit.lean`. `verify` reports each build on its standard error as it ends
-  (section Output), so that a long run shows its rounds, their times and their cones.
+  (section Output), so that a long run shows its rounds, their times and their cones. `apply` writes through
+  temporary files no other file has the name of, never through a link, keeps each target's mode and owner, and keeps a
+  journal from which a run after an interrupted apply puts the tree back (VerifyRedTeam's cases 74, 75, 76 and 70).
+  New section: Threat model.
 - Revision 19 (VerifyRedTeam's r18 findings: usage-imports-verify-r18-probes.json, -env.json, -hardlink.json and
   -breadth.json): `verify` runs each build under a python3 supervisor that kills whatever the build leaves running,
   and refuses the run when anything was left or when it cannot contain the build; it reads every file once more after
@@ -677,14 +680,38 @@ halves` when nothing named a candidate (step 8). The verification file is writte
 and nothing else, all or none. First, every recorded input (`inputs.files`, joined with `source.dir`) must have its
 recorded digest, and each patch must check: its file must have the patch's `before` digest, the edit, derived again
 from that source and the patch's `remove` and `add` (`verify`, step 6), must give its `after` digest, and the file must
-be writable. Then each new source is written to a temporary file beside its target; only when every one is written
-are they renamed over the targets, and a failed rename puts every original back. Last, every target is read back and
-must hold its `after` bytes; if one does not, every original is put back. It refuses (exit 2, naming the file and
-leaving the tree as it was) a verification whose `errors` is not empty, a recorded input that changed, a file that is
-not the source `verify` edited (a patch applied already, a source edited since, or another form of the cut), an edit
-that does not give the source `verify` built, a file it cannot write, a temporary file or a rename that fails, a
-target that does not read back, and two patches of one file. It prints a line per file written, then the digest of
-the recorded environment (`environment` and `compileEnvironment`) for a caller to compare with its own, and exits 0.
+be writable. Then a `python3` writer, for each target, creates a temporary file in the target's directory under a name
+no file has (`O_CREAT|O_EXCL|O_NOFOLLOW`: it neither replaces an existing file nor follows a link), writes the new
+bytes, gives it the target's mode and, where the user may, its owner, and syncs it. Before the first rename it writes
+a journal, `<verify.json>.journal` (exclusive create, synced): each target's original bytes, mode, owner and temporary
+file. Then it renames each temporary file over its target, syncs the directories and removes the journal. A failed
+rename puts every original back at once. An apply stopped between its renames (killed, a crash) leaves the journal:
+the next `apply` of that verification puts every target back to its original bytes, mode and owner, removes the
+temporary files, removes the journal, says how many files it put back, and exits 2 without applying; the run after
+applies. Last, every target is read back and must hold its `after` bytes; if one does not, every original is put
+back. It refuses (exit 2, naming the file and leaving the tree as it was) a verification whose `errors` is not empty,
+a recorded input that changed, a file that is not the source `verify` edited (a patch applied already, a source edited
+since, or another form of the cut), an edit that does not give the source `verify` built, a file it cannot write, a
+temporary file or a rename that fails, a target that does not read back, and two patches of one file (by real path).
+It prints a line per file written, then the digest of the recorded environment (`environment` and
+`compileEnvironment`) for a caller to compare with its own, and exits 0.
+
+## Threat model
+
+Trusted: the workspace's build configuration (its lakefile, its targets and facets, the environment it is built in,
+`LD_PRELOAD` and every other configured variable), the toolchain, and the user's own commands. `verify` guards against
+wrong proposals from the tool itself, against nondeterminism, and against accidental differences of environment or
+input between its builds. It does not defend against a build configuration written to defeat it: such a
+configuration can make any build give any output, and no comparison of outputs can see through it. VerifyRedTeam's
+cases of that kind are out of scope, and `verify` has no code for them:
+
+- 57: a library preloaded into the build (`LD_PRELOAD`) whose constructor starts a process with `CLONE_PARENT`, so
+  that it is no child of the supervisor and can change the workspace after `verify` reads it.
+- 64: targets that compile the original bytes of an edited source and write the edit back before the snapshot, so
+  that what `verify` reads back is the edit it wrote while the build compiled another source.
+- 60: a variable set by hand in a user's own `lake env lean`, outside any build `verify` runs.
+- 52: a nested child subreaper that outlives its parent; `verify` already refuses the build, as the process is left
+  running when the build ends.
 
 ## Limits
 
