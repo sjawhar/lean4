@@ -164,6 +164,7 @@ static struct option g_long_options[] = {
     {"i",            optional_argument, 0, 'i'},
     {"usage",        required_argument, 0, 'U'},
     {"reads",        required_argument, 0, 'K'},
+    {"reads-handed", no_argument,       0, 'X'},
     {"stdin",        no_argument,       0, 'I'},
     {"root",         required_argument, 0, 'R'},
     {"memory",       required_argument, 0, 'M'},

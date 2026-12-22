@@ -291,7 +291,11 @@ toolchain's identity (the toolchain Lake runs, and those of the record's directo
 `ReadInputs.ranFrom`), so that every observation left out is one Lake would have keyed; else the compile gets no key
 (`first?` names the directory, with the operation `toolchain`), as an observation under it would have. A wrapped
 `lean` (a toolchain of links whose `bin/lean` runs the real one) runs from a `sysroot` Lake does not run but a `libDir`
-it does, and its record keeps its key when it left observations out under the `libDir` only.
+it does, and its record keeps its key when it left observations out under the `libDir` only. On the build service the
+record also leaves out the header's loads of the import artifacts the request handed (`lean --reads-handed`,
+`Lean.ReadRecord.keyedAsHanded`; `handed` in `filtered`), which Lake keys there by their names; a local record that
+says so gets no key (`first?` is `handed` with the operation `filtered`), since Lake checks each such load against the
+object it hashed (`identity`).
 -/
 public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict := do
   let unknown : ReadVerdict := {reads := .unknown, changed? := none, rehash := #[]}
@@ -316,7 +320,11 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
   -- what the key holds, and the compile gets no key (`foreign?`)
   let filtered := (j.getObjValAs? (Array String) "filtered").toOption.getD #["sysroot", "libDir"]
   let mut foreign? : Option String := none
+  -- The header's loads of the handed import artifacts, left out on the build service (`lean --reads-handed`): Lake keys
+  -- them there by their names; locally it checks each against the object it hashed, so a record without them has no key
+  let handedLeftOut := filtered.contains "handed"
   for k in filtered do
+    if k == "handed" then continue
     let d? := (j.getObjValAs? String k).toOption
     unless (d?.bind fun d => normalizePath (FilePath.mk d)).any (fun d => roots.any (isUnder · d)) do
       foreign? := foreign? <|> some (d?.getD k)
@@ -400,6 +408,8 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
     if first?.isNone then first? := some (spelling, op)
   -- A record of another toolchain: what it left out was observed under that toolchain, which the key does not hold
   if first?.isNone then first? := foreign?.map (·, "toolchain")
+  -- A local record that left out the handed loads: Lake cannot check the objects they reached
+  if first?.isNone && handedLeftOut && inp.identity then first? := some ("handed", "filtered")
   let reads : ModuleReads := match first? with
     | some f => {known := false, first? := some f}
     | none => {}
@@ -418,16 +428,23 @@ verdict on it (`full`) with its verdict on the record the writer writes from tho
 two verdicts are equal (`ReadVerdict`: the record, the changed file and the files to compare); `bad`, how many of the
 observations the writer leaves out are not ones Lake keys by the toolchain the record names (an operation of
 `Lean.ReadRecord.toolchainKeyedOps` that allocated nothing, whose spelling, normalized, is under the record's `sysroot`
-or `libDir` and whose real path is under their real paths), with the first
-of them; and the record's entries and bytes, kept and left out. The writer's planted defect (`LEAN_READ_RECORD_PLANT`)
-applies to the record compared, as it does to the record written.
+or `libDir` and whose real path is under their real paths) nor, on the build service, a header load of an import
+artifact the request handed (`Lean.ReadRecord.keyedAsHanded`, which the writer applies there, `lean --reads-handed`),
+with the first of them; the record's entries and bytes, kept and left out, how many of those left out are handed loads
+(`droppedHanded`), and the fields the written record lists in `filtered`. The writer's planted defect
+(`LEAN_READ_RECORD_PLANT`) applies to the record compared, as it does to the record written.
 -/
 def checkRecordFilter (kind : String) (j : Json) (inp : ReadInputs) (full : ReadVerdict) : IO Unit := do
   let some out ← IO.getEnv "LAKE_READS_CHECK" | return
   let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return
   let str (k : String) : String := (j.getObjValAs? String k).toOption.getD ""
   let plant := Lean.ReadRecord.Plant.ofEnv (← IO.getEnv "LEAN_READ_RECORD_PLANT")
-  let (kept, filtered) ← Lean.ReadRecord.filterEntries (str "cwd") (str "sysroot") (str "libDir") reads plant
+  -- The import artifacts the request handed, whose header loads the writer leaves out on the build service
+  -- (`lean --reads-handed`), and locally only under the planted defect (`Lean.ReadRecord.Plant.handedLocal`)
+  let importNames : Std.HashSet String := inp.imports.fold (init := {}) fun s n _ => s.insert n
+  let service := kind == "service"
+  let handed? := if service || plant == .handedLocal then some importNames else none
+  let (kept, filtered) ← Lean.ReadRecord.filterEntries (str "cwd") (str "sysroot") (str "libDir") reads plant handed?
   let written := (j.setObjVal! "reads" (Lean.toJson kept)).setObjVal! "filtered" (Lean.toJson filtered)
   let v ← ModuleReads.classify written inp
   -- The observations left out, in order: the writer keeps the order of those it keeps
@@ -444,6 +461,7 @@ def checkRecordFilter (kind : String) (j : Json) (inp : ReadInputs) (full : Read
     return (← (IO.FS.realPath (FilePath.mk p)).toBaseIO).toOption.bind normalizePath
   let realRoots ← #[str "sysroot", str "libDir"].filterMapM real
   let bad ← dropped.filterM fun e => do
+    if service && Lean.ReadRecord.keyedAsHanded importNames e then return false
     let keyedOp := e[6]! != "1" && Lean.ReadRecord.toolchainKeyedOps.contains e[1]!
     let spelled := (normalizePath (FilePath.mk e[0]!)).any fun p => roots.any (isUnder · p)
     let inToolchain := (← real e[0]!).any fun r => realRoots.any (isUnder · r)
@@ -452,6 +470,8 @@ def checkRecordFilter (kind : String) (j : Json) (inp : ReadInputs) (full : Read
   let line := Json.compress <| Json.mkObj [("kind", Lean.toJson kind), ("same", Lean.toJson same),
     ("bad", Lean.toJson bad.size), ("firstBad", Lean.toJson (bad[0]?.map fun e => (e[0]!, e[1]!))),
     ("entries", Lean.toJson reads.size), ("dropped", Lean.toJson dropped.size),
+    ("droppedHanded", Lean.toJson (dropped.filter (Lean.ReadRecord.keyedAsHanded importNames ·)).size),
+    ("filtered", Lean.toJson filtered),
     ("bytes", Lean.toJson j.compress.utf8ByteSize), ("bytesKept", Lean.toJson written.compress.utf8ByteSize)]
   let h ← IO.FS.Handle.mk out .append
   h.putStr (line ++ "\n")
