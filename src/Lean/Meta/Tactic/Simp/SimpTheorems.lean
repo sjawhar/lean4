@@ -609,17 +609,25 @@ structure SimpTheorems where
   toUnfold     : PHashSet Name := {}
   erased       : PHashSet Origin := {}
   toUnfoldThms : PHashMap Name (Array Name) := {}
-  /-- The hash of the name of the simp extension whose state this is (`Lean.usageTreeId`), set in its initial state and
-  kept by every update; `0` for a set built here (`simp only [...]`). The usage data records each query of `pre` and
-  `post` with its tree (LINUX-4034). A scalar, so it adds no allocation. -/
+  /-- The hash of the name of the simp extension whose state this is (`Lean.usageTreeId`), set once the import has
+  folded in the imported entries (`mkSimpExt`) and kept by every update; `0` for a set built here (`simp only [...]`)
+  and during that fold. The usage data records each query of `pre` and `post` with its tree (LINUX-4034). A scalar, so
+  it adds no allocation. -/
   usageTree    : UInt64 := 0
   deriving Inhabited
 
+/-- `noteTreeName n x` when `d` holds an extension's entries (`usageTree ≠ 0`): a set built here holds only this
+module's own entries, and the import's fold of an extension's entries is no read of the module. -/
+@[inline] private def SimpTheorems.noteEntryName {α : Type} (d : SimpTheorems) (n : Name) (x : α) : α :=
+  if d.usageTree != 0 then noteTreeName n x else x
+
+/-- Erases `thmId`, and for a declaration its equation theorems: it looks up the declaration's equation list, and
+records the name it asks about. -/
 partial def SimpTheorems.eraseCore (d : SimpTheorems) (thmId : Origin) : SimpTheorems :=
   let d := { d with erased := d.erased.insert thmId, lemmaNames := d.lemmaNames.erase thmId }
   if let .decl declName .. := thmId then
     let d := { d with toUnfold := d.toUnfold.erase declName }
-    if let some thms := d.toUnfoldThms.find? declName then
+    if let some thms := d.noteEntryName declName (d.toUnfoldThms.find? declName) then
       let dummy := true
       thms.foldl (init := d) (eraseCore · <| .decl · dummy (inv := false))
     else
@@ -628,7 +636,7 @@ partial def SimpTheorems.eraseCore (d : SimpTheorems) (thmId : Origin) : SimpThe
     d
 
 private def eraseIfExists (d : SimpTheorems) (thmId : Origin) : SimpTheorems :=
-  if d.lemmaNames.contains thmId then
+  if d.noteEntryName thmId.key (d.lemmaNames.contains thmId) then
     d.eraseCore thmId
   else
     d
@@ -783,8 +791,10 @@ def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension := do
   -- precision (LINUX-2693)
   registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true }) (mark? := toolchainMark) {
     name     := name
-    -- the tag the usage data records this set's queries with, kept by every update of the state (LINUX-4034)
-    initial  := { usageTree := usageTreeTag name }
+    initial  := {}
+    -- the tag the usage data records this set's queries with, kept by every update of the state (LINUX-4034); set
+    -- after the import's fold of the imported entries, which so records no name a reader asks about (`noteEntryName`)
+    finalizeImport := fun d => { d with usageTree := usageTreeTag name }
     addEntry := fun d e => d.addSimpEntry e
     exportEntry? := fun _ e =>
       -- export only annotations on public decls
