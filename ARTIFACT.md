@@ -3,9 +3,10 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 20 with `--scope` and its fetch trace (`.usage` version 21, the base's).
-- Commit built: `afc0e85a9bba603d0d986f1e1f50cd161648485c` (sjawhar/lean4 `linux-2221/usage-imports`).
-- Lean core: as at the base, `59bd785f9649`: `git diff 59bd785f9649 afc0e85a9bba -- src/Lean src/Init src/Std
+- Implements: INTERFACE.md Revision 20 with `--scope`, its fetch trace and `--coverage` (`.usage` version 21, the
+  base's).
+- Commit built: `76de6981c593344541f191ec583767c3d879056d` (sjawhar/lean4 `linux-2221/usage-imports`).
+- Lean core: as at the base, `59bd785f9649`: `git diff 59bd785f9649 76de6981c593 -- src/Lean src/Init src/Std
   src/library src/runtime src/include src/util src/kernel tests/elab` is empty. The toolchain differs from the base's
   in Lake alone: `Lake.UsageSidecar` and its `parse?` are public; the CLI has `lake usage-imports`;
   `Lake.compileLeanModule` writes the environment of each compile to `LAKE_COMPILE_ENV_DIR` when that variable is set
@@ -13,18 +14,18 @@ toolchain replaces this record.
   as the JSON array of its name's components, to `LAKE_FETCH_TRACE` when that variable is set
   (`src/lake/Lake/Build/Index.lean`, `traceModuleFetch`).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  `gs://theorem-build-io/out/linux/release-integration/afc0e85a9bba603d0d986f1e1f50cd161648485c/toolchains/usage-imports-main-kh5fz-8ff6l.tar.zst`,
-  generation `1797953432915079`, 1,045,506,264 bytes, SHA-256
-  `058f10a769937901bc41858790145976298689e552fd20cddf2d536a1c17618b`; the same bytes under `in/`, which build Jobs
-  can read, as `toolchain-afc0e85a9bba-058f10a76993.tar.zst`, generation `1797953623614710`.
-- `lean --githash`: `afc0e85a9bba603d0d986f1e1f50cd161648485c`.
-- `lake --version`: `Lake version 5.0.0-src+afc0e85 (Lean version 4.36.0)`.
-- Job: `usage-imports-main-kh5fz` in `builds-linux`, 2026-12-22T15:19:49Z to 15:38:24Z: a clean build exit 0 (release
-  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (49
-  cases) exit 0. Memory peak 17,270,976,512 bytes; `/scratch` 7.9G used. Result archive under
-  `gs://theorem-build-io/out/linux/release-integration/afc0e85a9bba603d0d986f1e1f50cd161648485c/build/`.
-- Replaces the record of `e36fedf86efb` (Job `usage-imports-main-lxnh7`, SHA-256
-  `c7b601ec72a71449697c1e34817331882fe5669b48736f39bd90a224054bf0e5`), which `git log -p -- ARTIFACT.md` keeps.
+  `gs://theorem-build-io/out/linux/release-integration/76de6981c593344541f191ec583767c3d879056d/toolchains/usage-imports-main-v5b9h-tccp8.tar.zst`,
+  generation `1797959070471265`, 1,045,683,499 bytes, SHA-256
+  `f2f55fd725fd2b8c09fd9004c4f41ff792850d633443ccb8f39d951b870cfba1`; the same bytes under `in/`, which build Jobs
+  can read, as `toolchain-76de6981c593-f2f55fd725fd.tar.zst`, generation `1797959570681558`.
+- `lean --githash`: `76de6981c593344541f191ec583767c3d879056d`.
+- `lake --version`: `Lake version 5.0.0-src+76de698 (Lean version 4.36.0)`.
+- Job: `usage-imports-main-v5b9h` in `builds-linux`, 2026-12-22T16:55:14Z to 17:11:57Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (50
+  cases) exit 0. Memory peak 17,539,670,016 bytes; `/scratch` 7.9G used. Result archive under
+  `gs://theorem-build-io/out/linux/release-integration/76de6981c593344541f191ec583767c3d879056d/build/`.
+- Replaces the record of `afc0e85a9bba` (Job `usage-imports-main-kh5fz`, SHA-256
+  `058f10a769937901bc41858790145976298689e552fd20cddf2d536a1c17618b`), which `git log -p -- ARTIFACT.md` keeps.
 - Execution image:
   `us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:4b4df1a1537ae6f81b4ad664dfe7fbdbc6540f0464a93b0c0f217cc05a96f175`.
 
@@ -53,6 +54,8 @@ decided `unverified`. `--scope` adds: a module importer, a custom target and an 
 proposal `unverified`; the same targets in the scope are built and compared; a custom target outside the scope that
 fetches no edited module is traced and clears it, one whose build fails stays a dependent; a trace names modules such
 as `T.«altr-juart»` and `T.«2nd»` exactly; and a dependency's executable without a source does not stop `verify`.
+`--coverage` builds nothing (every file of `.lake` keeps its digest) and gives, for libraries T, U and H, the counts
+the rule and the hypothetical rule give.
 
 Red first, each test against the toolchain before its change (fast-loop runs `/work/jobtpl-fast/runs/srv-12220753-128a66-N`):
 
@@ -76,6 +79,9 @@ Red first, each test against the toolchain before its change (fast-loop runs `/w
   (`f21f78b36585`) fails on 66464's code with "1 traced, 0 of 2 unverified", both proposals falsely verified (runs 15,
   16), and passes on `81fb836e70d0` (run 18); dep-exe-missing (`e4994623eaa5`) fails on 81fb's code with "no source of
   [test]" (run 19). Green on `afc0e85a9bba`: `usageImportsVerify` (run 21) and `usageImports` (run 22).
+- `--coverage` (runs `/work/jobtpl-fast/runs/srv-12221647-e7cb82-N`): the coverage case (`e286d3caa81d`) fails on
+  `afc0e85a9bba`'s code, which has no such option (run 1), and passes on `76de6981c593` (run 2); green there:
+  `usageImportsVerify` (run 3) and `usageImports` (run 4).
 
 Each control breaks one mechanism on a scratch commit (not for merge) and must fail the cases that need it; each did:
 
@@ -157,3 +163,22 @@ one: their Lean core is the same, and F0 imports no Lake module. `git diff 64af0
 
 Replaces the toolchain of `b33f67356e97` (Revision 17; Job `usage-imports-main-kfr62`, SHA-256
 `b2f81c79ff99ffcff065cbc3fe6f54bc2936c39f1b3b02107f5f013e9c77e7b0`).
+
+## What a scoped run can verify on F0
+
+`lake usage-imports verify --coverage` on F0 (machcsl-riscv a821da12), on this toolchain, built nothing after the
+analysis (Job `usage-imports-f0imports-rw84l`, run directory `check/runs/f0imports-76de6981c593.ScmMXs`; cold build
+1,749.7 s, project 195 s, analyze 65 s, coverage 99 s at 1.0 GB). The graph of the whole workspace holds 88,017
+modules, and the report edits 998. The record: `coverage.json`,
+`gs://theorem-build-io/out/linux/release-integration/f0probe/76de6981c593344541f191ec583767c3d879056d/build/usage-imports-f0imports-rw84l-7zl59/03/imports/coverage.json`,
+generation `1797962046059923`, SHA-256 `a55e92edbca12ce784d2275ece49d4f5d9657ebdbfaf8c5d5fd688217ecb8916`, from the
+report `…/02/imports/report.json`, generation `1797961945761885`, SHA-256
+`a158f2239fa90cd2275a5b1286c037586d55ab6474ea4e71981128d2c31ee098`.
+
+The only library scope under which anything is verifiable is `@/MachCSLMeta` (221 modules): its one proposal, with
+the 8 opaque targets outside it still to trace. In every other library, and in `+ROOT` (9,053 modules, 997 proposals
+inside), each proposal inside has both a module and a library dependent outside the scope: F0's umbrella modules
+(`Draft`, with about 8,500 dependents outside the scope of each) import nearly everything. Counting a library only
+through a module of it that imports the edited one frees nothing either. F0 is verified whole, or not at all. The
+scoped run that showed this on `afc0e85a9bba`'s toolchain (Job `usage-imports-f0imports-wptgn`) left all 998
+proposals `unverified`; its first baseline build of `+ROOT`, the cutoff off, took 1,462 s, and its second 2.6 s.
