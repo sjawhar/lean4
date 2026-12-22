@@ -2060,6 +2060,11 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     let x ← act
     return (x, (← IO.monoMsNow) - t)
   let msJson (builds snaps : Array Nat) : Json := Json.mkObj [("build", toJson builds), ("snapshot", toJson snaps)]
+  -- Each build reported as it ends, on the standard error, so that a long run shows how far it is
+  let progress (msg : String) : IO Unit := do
+    let err ← IO.getStderr
+    err.putStrLn s!"usage-imports verify: {msg}"
+    err.flush
   try
     -- A source a proposal edits must be one file under one name: a checkout has a file for each name, so edits that
     -- a shared file merges would certify a tree that nobody gets
@@ -2092,6 +2097,8 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     compileEnvJson := .arr <| (counts.toArray.qsort fun a b => a.1.1 < b.1.1 || (a.1.1 == b.1.1 && a.1.2 < b.1.2)).map
       fun ((k, d), c) => Json.mkObj [("name", .str k), ("digest", .str d), ("compiles", toJson c)]
     let (base, s0) ← timed (snapshotTree rootDir owners.traces)
+    progress s!"baseline build 1: exit {rc0} in {b0} ms; snapshot of {base.size} files in {s0} ms; cone {cone.size} \
+      modules, {editedAll.size} edited"
     checkSources base originals
     IO.FS.createDirAll (tmp / "base")
     for m in editedAll do
@@ -2104,7 +2111,8 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     -- holds it can be certified
     let (rc1, b1) ← timed build
     checkEnv baseEnvs "the baseline's second build"
-    let (base2, s1) ← timed (snapshotTree ws.root.dir owners.traces)
+    let (base2, s1) ← timed (snapshotTree rootDir owners.traces)
+    progress s!"baseline build 2: exit {rc1} in {b1} ms; snapshot of {base2.size} files in {s1} ms"
     checkSources base2 originals
     let d0 ← diffSnapshots base base2 owners root #[] {} noHeader
     baseJson := Json.mkObj [("build", toJson rc0.toNat), ("repeat", toJson rc1.toNat), ("files", toJson base.size),
@@ -2168,6 +2176,8 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       let (snapR, stR) ← timed (snapshotTree rootDir owners.traces)
       checkSources snapR wrote
       let ms := (#[bt, btR], #[st, stR])
+      progress s!"round {n} ({kind}): {group.size} tried, {editedNow.size} edited, cone {coneNow.size} modules: \
+        builds exit {rc}/{rcR} in {bt}/{btR} ms; snapshots in {st}/{stR} ms"
       let dR ← diffSnapshots snap snapR owners root #[] {} noHeader
       if rc != rcR || !dR.isEmpty then
         -- The round's two builds differ: nothing it compares means anything. The group's candidates whose cone holds
@@ -2205,6 +2215,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
             replState := markAll replState #[r] "invalid" reason
         let rest := group.filter (!inv.contains ·)
         queue := if rest.isEmpty then queue.extract 1 queue.size else queue.set! 0 rest
+        progress s!"round {n}: {inv.size} invalid, as its two builds differ"
         rounds := rounds.push
           { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), repeatDiff := dR, invalid := inv,
             ms := ms }
@@ -2220,6 +2231,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         lastPass := wrote
         accepted := accepted ++ group
         queue := queue.extract 1 queue.size
+        progress s!"round {n}: passed"
         rounds := rounds.push
           { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), built := built, ms := ms }
         continue
@@ -2253,13 +2265,15 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         queue := #[group.extract 0 h, group.extract h group.size] ++ queue
       else if !rest.isEmpty then
         queue := #[rest] ++ queue
+      progress s!"round {n}: {drop.size} dropped{if split then ", the group split in halves" else ""}"
       rounds := rounds.push
         { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), built := built, differ := blamed,
           differFiles := blamedFiles, dropped := drop, split := split, ms := ms }
     -- The original sources built again: every file as in the baseline, but those already seen to differ between two
     -- builds of the same sources
     restore
-    let rc3 ← build
+    let (rc3, b3) ← timed build
+    progress s!"restored build: exit {rc3} in {b3} ms"
     checkEnv baseEnvs "the build of the restored sources"
     let snap3 ← snapshotTree rootDir owners.traces
     checkSources snap3 originals
