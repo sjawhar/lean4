@@ -2196,10 +2196,9 @@ extern "C" LEAN_EXPORT obj_res lean_usage_attributed_reads() {
 /* Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys): the queries a reader makes of discrimination trees
 (`Lean.noteTreeRoot`, `Lean.noteTreeKey`). A retrieval reports each key it computes with the node and its children. The
 recorder keeps no reference to them (recorders keep none of the compile's objects, LINUX-2693's heartbeat rule): it
-knows a node by its identity (`tree_id`: its address, its expression data and a hash of its first nodes' contents); a
-child position takes the key of the first node of its identity computed after it (`tree_slot`), and a position whose
-identity nodes with other keys or children share is unknown (`tree_node::conflict`). It
-writes the query's key tree in preorder, the children in the order the retrieval pops them (the last element of
+knows a node by its identity (`tree_id`: its address and its expression data); a child position takes the key of the
+first node of its identity computed after it, unless the retrieval dropped the child first (`tree_slot`). It writes
+the query's key tree in preorder, the children in the order the retrieval pops them (the last element of
 `args` first): a node whose key the retrieval never computed, because the walk stopped before it, is `tree_unknown`;
 after `tree_known_max` known nodes, or `tree_length_max` codes, `tree_truncated` ends the query. Each query is recorded
 with the tree it ran on (`Lean.usageTreeId`: an indexed extension's trie), so it is tested against that tree's
@@ -2232,38 +2231,42 @@ constexpr uint64_t tree_kind_strict = 0;
 constexpr uint64_t tree_kind_unify = 1;
 constexpr uint64_t tree_kind_bucket = 2;
 constexpr uint64_t tree_kind_returned = 3;
-/* A node's identity: its address, its expression data (`Expr.data`: hash, depth, flags) and `tree_shape_hash` of it.
-The recorder holds no reference to a node, so the compile may free a node during the query and allocate another at its
-address; the data and the shape hash tell such nodes apart.
+/* A node's identity: its address and its expression data (`Expr.data`: hash, depth, flags). The recorder holds no
+reference to a node, so the compile may free a node during the query and allocate another at its address; the
+retrieval's skip events (`lean_usage_tree_skip`) keep a position from taking such a node's key.
 
-A child position is a slot (`tree_slot`), made when its parent's key is computed. The first node of the slot's
-identity whose key the retrieval computes after that claims it; a slot no node claimed is `tree_unknown`, so a node's
-key never stands for a position the retrieval made before the node and never reached. Nodes of one identity that report
-different keys or children make it `conflict`: each slot it claimed is written `tree_unknown`, so no node's key is
-written for another's position. */
+A child position is a slot (`tree_slot`), made when its parent's key is computed from the parent's children `args`.
+While the retrieval holds the child, the slot is open, and the first key event of the child's identity claims it: a
+live object owns its address, so that event is the child's own. Where the retrieval drops a child unkeyed (a star
+edge, a key mismatch, a missing edge, a stop point), it sends a skip event first, while the child is alive: the slot
+becomes skipped and keeps a content hash of the child (`tree_shape_hash`). A skipped slot is claimed only by a key
+event of its identity whose content hash is equal (the same child, keyed on another branch); an impostor at a freed
+address with equal data needs both hashes to collide (32 and 64 bits). A child past the hash's node budget is skipped
+without a hash and never claimed. A key event that claims no slot makes no node: its position is another's, and its
+keys could only describe a node already written. A slot no node claimed is `tree_unknown`, so a node's key never
+stands for a position the retrieval made before the node and never reached. */
 struct tree_id {
     object * p;
     uint64_t data;
-    uint64_t shape;
-    bool operator==(tree_id const & o) const { return p == o.p && data == o.data && shape == o.shape; }
-    bool same_content(tree_id const & o) const { return data == o.data && shape == o.shape; }
+    bool operator==(tree_id const & o) const { return p == o.p && data == o.data; }
 };
 struct tree_id_hash {
     size_t operator()(tree_id const & i) const {
         uint64_t h = reinterpret_cast<uintptr_t>(i.p) * 0x9e3779b97f4a7c15ull;
         h ^= i.data + 0x7f4a7c15ull + (h << 6) + (h >> 2);
-        h ^= i.shape + 0x9e3779b9ull + (h << 6) + (h >> 2);
         return static_cast<size_t>(h);
     }
 };
 struct tree_slot {
     tree_id id;
     int32_t node = -1;  // the node that claimed it, or -1
+    bool skipped = false;  // dropped unkeyed: claimed only with the content hash `hash`
+    bool hashed = false;  // `hash` holds the child's content hash (false past the hash's budget: never claimed)
+    uint64_t hash = 0;
 };
 struct tree_node {
     uint64_t code;
     std::vector<uint32_t> children;  // slots
-    bool conflict = false;
 };
 struct tree_frame {
     // compared by address only, with the root of the query that ends (`lean_usage_tree_end`), which its caller holds
@@ -2275,8 +2278,9 @@ struct tree_frame {
     std::vector<uint32_t> children;  // the root's slots
     std::vector<tree_slot> slots;
     std::vector<tree_node> nodes;
-    std::unordered_map<tree_id, uint32_t, tree_id_hash> node_of;            // identity -> node
     std::unordered_multimap<tree_id, uint32_t, tree_id_hash> unclaimed;     // identity -> slots no node claimed
+    // under `g_tree_skip_off_test` only: the slots skip events dropped since the last key event
+    std::vector<uint32_t> dropped;
     // under `g_compile_heap_test` only: every node, child and children array the frame was told of, each with one
     // reference it owns until the query ends (`tree_hold`)
     std::vector<object *> held;
@@ -2301,79 +2305,89 @@ void tree_release(tree_frame & f) {
     for (object * o : f.held) lean_dec(o);
     f.held.clear();
 }
-// `LEAN_USAGE_TREE_ID_COLLIDE_TEST=1` (a test switch, read once at startup): every node has one identity, so a slot takes
-// the key of the first node computed after it, and every slot of nodes that disagree is unknown (tk_tree_id_collide).
-static bool const g_tree_id_collide_test = [] {
-    char const * v = std::getenv("LEAN_USAGE_TREE_ID_COLLIDE_TEST");
+// `LEAN_USAGE_TREE_SKIP_OFF_TEST=1` (a test switch, read once at startup): skip events do not skip, and the next key
+// event claims each slot they dropped, as a temporary the compile allocates at a freed child's address would if the
+// retrieval sent no skip (the `tk_skip_*` cases' removal control).
+static bool const g_tree_skip_off_test = [] {
+    char const * v = std::getenv("LEAN_USAGE_TREE_SKIP_OFF_TEST");
     return v != nullptr && v[0] == '1' && v[1] == 0;
 }();
-constexpr size_t tree_shape_nodes = 128;
 uint64_t tree_mix(uint64_t h, uint64_t w) {
     h ^= w + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
     h *= 0xbf58476d1ce4e5b9ull;
     return h ^ (h >> 31);
 }
-/* A 64-bit hash of the contents of `e`'s first `tree_shape_nodes` nodes, in preorder, beside `Expr.data`'s 32-bit hash:
-the constructor of each, the full 64-bit name hash of each constant, free and meta variable and projection, the
-literals; a node past the bound counts by its `Expr.data`. It reads fields only (no reference count changes, no
-allocation). */
-uint64_t tree_shape_hash(object * e) {
-    object * stack[2 * tree_shape_nodes + 4];
-    size_t top = 0, seen = 0;
+// The node budget of a skipped child's content hash (`tree_shape_hash`). `LEAN_USAGE_TREE_ID_BUDGET_TEST=<n>` (a test
+// switch, read once at startup) sets it (tk_skip_budget).
+static size_t const g_tree_shape_budget = [] {
+    char const * v = std::getenv("LEAN_USAGE_TREE_ID_BUDGET_TEST");
+    size_t n = v ? static_cast<size_t>(std::strtoull(v, nullptr, 10)) : 0;
+    return n > 0 ? n : static_cast<size_t>(4096);
+}();
+/* A 64-bit hash of the whole contents of `e`, in preorder, beside `Expr.data`'s 32-bit hash: the constructor of each
+node, the full 64-bit name hash of each constant, free and meta variable and projection, each bound variable's index,
+the literals, and the data of each node (which covers the levels of a sort or constant and the binder info); `none`
+when `e` has more than `g_tree_shape_budget` nodes (counting shared ones each time). It reads fields only (no reference
+count changes, no Lean allocation). */
+std::optional<uint64_t> tree_shape_hash(object * e) {
+    static thread_local std::vector<object *> stack;
+    stack.clear();
+    size_t seen = 0;
     uint64_t h = 0;
-    stack[top++] = e;
-    while (top > 0) {
-        object * o = stack[--top];
-        if (seen >= tree_shape_nodes) { h = tree_mix(h, lean_expr_data(o)); continue; }
-        seen++;
+    stack.push_back(e);
+    while (!stack.empty()) {
+        object * o = stack.back();
+        stack.pop_back();
+        if (++seen > g_tree_shape_budget) return std::nullopt;
         unsigned tag = lean_ptr_tag(o);
-        h = tree_mix(h, tag);
+        h = tree_mix(tree_mix(h, tag), lean_expr_data(o));
         switch (static_cast<expr_kind>(tag)) {
         case expr_kind::FVar: case expr_kind::MVar: case expr_kind::Const:
             h = tree_mix(h, lean_name_hash(lean_ctor_get(o, 0)));
-            h = tree_mix(h, lean_expr_data(o));
             break;
+        case expr_kind::BVar: {
+            object * i = lean_ctor_get(o, 0);
+            if (lean_is_scalar(i)) h = tree_mix(h, lean_unbox(i));
+            break;
+        }
         case expr_kind::Lit: {
             object * l = lean_ctor_get(o, 0);
             object * v = lean_ctor_get(l, 0);
-            h = tree_mix(h, lean_expr_data(o));
             if (lean_is_scalar(v)) h = tree_mix(h, lean_unbox(v));
             else if (lean_ptr_tag(l) == 1) h = tree_mix(h, lean_string_hash(v));
             break;
         }
         case expr_kind::App:
-            stack[top++] = lean_ctor_get(o, 1);
-            stack[top++] = lean_ctor_get(o, 0);
+            stack.push_back(lean_ctor_get(o, 1));
+            stack.push_back(lean_ctor_get(o, 0));
             break;
         case expr_kind::Lambda: case expr_kind::Pi:
-            h = tree_mix(h, lean_expr_data(o));
-            stack[top++] = lean_ctor_get(o, 2);
-            stack[top++] = lean_ctor_get(o, 1);
+            stack.push_back(lean_ctor_get(o, 2));
+            stack.push_back(lean_ctor_get(o, 1));
             break;
         case expr_kind::Let:
-            stack[top++] = lean_ctor_get(o, 3);
-            stack[top++] = lean_ctor_get(o, 2);
-            stack[top++] = lean_ctor_get(o, 1);
+            stack.push_back(lean_ctor_get(o, 3));
+            stack.push_back(lean_ctor_get(o, 2));
+            stack.push_back(lean_ctor_get(o, 1));
             break;
         case expr_kind::MData:
-            stack[top++] = lean_ctor_get(o, 1);
+            stack.push_back(lean_ctor_get(o, 1));
             break;
         case expr_kind::Proj: {
             object * i = lean_ctor_get(o, 1);
             h = tree_mix(h, lean_name_hash(lean_ctor_get(o, 0)));
-            h = tree_mix(h, lean_is_scalar(i) ? lean_unbox(i) : lean_expr_data(o));
-            stack[top++] = lean_ctor_get(o, 2);
+            if (lean_is_scalar(i)) h = tree_mix(h, lean_unbox(i));
+            stack.push_back(lean_ctor_get(o, 2));
             break;
         }
-        default:  // BVar, Sort: the data's hash covers the index or the level
-            h = tree_mix(h, lean_expr_data(o));
+        default:  // Sort: the data's hash covers the level
+            break;
         }
     }
     return h;
 }
 tree_id tree_id_of(object * e) {
-    if (LEAN_UNLIKELY(g_tree_id_collide_test)) return {nullptr, 0, 0};
-    return {e, lean_expr_data(e), tree_shape_hash(e)};
+    return {e, lean_expr_data(e)};
 }
 struct tree_words_hash {
     size_t operator()(std::vector<uint64_t> const & v) const {
@@ -2422,7 +2436,7 @@ struct tree_writer {
     void node(uint32_t s) {
         if (out.size() >= tree_length_max + 2) { out.push_back(tree_truncated); done = true; return; }
         int32_t n = f.slots[s].node;
-        if (n < 0 || f.nodes[n].conflict) { out.push_back(tree_unknown); return; }
+        if (n < 0) { out.push_back(tree_unknown); return; }
         if (known >= tree_known_max) { out.push_back(tree_truncated); done = true; return; }
         out.push_back(f.nodes[n].code);
         known++;
@@ -2448,18 +2462,11 @@ std::vector<uint32_t> tree_slots(tree_frame & f, b_obj_arg args) {
     for (size_t i = 0; i < n; ++i) {
         uint32_t s = static_cast<uint32_t>(f.slots.size());
         tree_id id = tree_id_of(lean_array_get_core(args, i));
-        f.slots.push_back({id, -1});
+        f.slots.push_back({id});
         f.unclaimed.emplace(id, s);
         cs[i] = s;
     }
     return cs;
-}
-// Whether the slots `cs` have the identities' contents of the elements of `args`.
-bool tree_same_children(tree_frame const & f, std::vector<uint32_t> const & cs, b_obj_arg args) {
-    if (cs.size() != lean_array_size(args)) return false;
-    for (size_t i = 0; i < cs.size(); ++i)
-        if (!f.slots[cs[i]].id.same_content(tree_id_of(lean_array_get_core(args, i)))) return false;
-    return true;
 }
 struct tree_stack {
     mutex m;
@@ -2525,27 +2532,64 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_key(b_obj_arg e, uint64_t code, b
     tree_hold(f, e, args);
     compile_heap_keep(x);
     tree_id id = tree_id_of(e);
-    int32_t n;
-    auto it = f.node_of.find(id);
-    bool fresh = it == f.node_of.end();
-    if (!fresh) {
-        n = static_cast<int32_t>(it->second);
-        // another node of this identity (the address freed and reused, or a collision) with other keys or children:
-        // every slot it claims is unknown
-        if (f.nodes[n].code != code || !tree_same_children(f, f.nodes[n].children, args)) f.nodes[n].conflict = true;
-    } else {
-        // past the bound a node claims nothing, so its slots stay unknown
-        if (f.nodes.size() >= tree_frame_nodes_max) return x;
-        n = static_cast<int32_t>(f.nodes.size());
-        f.nodes.push_back({code, {}, false});
-        f.node_of.emplace(id, static_cast<uint32_t>(n));
-    }
-    // the slots of this identity made before now, which no node claimed yet; then the node's own slots, after, so a
-    // node never claims a position below itself
+    // the open slots of this identity made before now, and the skipped ones whose child had this content; then the
+    // node's own slots, after, so a node never claims a position below itself
+    static thread_local std::vector<uint32_t> claims;
+    claims.clear();
+    std::optional<uint64_t> h;
+    bool hashed = false;
     auto range = f.unclaimed.equal_range(id);
-    for (auto s = range.first; s != range.second; ++s) f.slots[s->second].node = n;
-    f.unclaimed.erase(range.first, range.second);
-    if (fresh) f.nodes[n].children = tree_slots(f, args);
+    for (auto s = range.first; s != range.second; ++s) {
+        tree_slot const & sl = f.slots[s->second];
+        if (sl.skipped) {
+            if (!hashed) { h = tree_shape_hash(e); hashed = true; }
+            if (!sl.hashed || !h || *h != sl.hash) continue;
+        }
+        claims.push_back(s->second);
+    }
+    if (LEAN_UNLIKELY(g_tree_skip_off_test)) {
+        for (uint32_t s : f.dropped) if (f.slots[s].node < 0) claims.push_back(s);
+        f.dropped.clear();
+    }
+    // a node that claims nothing is another position's, already written; past the bound a node claims nothing, so its
+    // slots stay unknown
+    if (claims.empty() || f.nodes.size() >= tree_frame_nodes_max) return x;
+    int32_t n = static_cast<int32_t>(f.nodes.size());
+    f.nodes.push_back({code, {}});
+    for (uint32_t s : claims) {
+        f.slots[s].node = n;
+        auto r = f.unclaimed.equal_range(f.slots[s].id);
+        for (auto it = r.first; it != r.second; ++it)
+            if (it->second == s) { f.unclaimed.erase(it); break; }
+    }
+    f.nodes[n].children = tree_slots(f, args);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_skip(b_obj_arg es, uint8 flags, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    tree_stack & st = *get_tree_stack().s;
+    lock_guard<mutex> lock(st.m);
+    auto & fs = st.frames;
+    uint8 mode = (flags & tree_flag_unify) ? 1 : 0;
+    if (fs.empty() || fs.back().mode != mode || fs.back().tree == 0) return x;
+    tree_frame & f = fs.back();
+    compile_heap_keep(x);
+    for (size_t i = 0; i < lean_array_size(es); ++i) {
+        object * c = lean_array_get_core(es, i);
+        auto range = f.unclaimed.equal_range(tree_id_of(c));
+        std::optional<uint64_t> h;
+        bool hashed = false;
+        for (auto s = range.first; s != range.second; ++s) {
+            tree_slot & sl = f.slots[s->second];
+            if (sl.skipped) continue;
+            if (LEAN_UNLIKELY(g_tree_skip_off_test)) { f.dropped.push_back(s->second); continue; }
+            // while the child is alive: a later claim must show the same content
+            if (!hashed) { h = tree_shape_hash(c); hashed = true; }
+            sl.skipped = true;
+            sl.hashed = h.has_value();
+            sl.hash = h.value_or(0);
+        }
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_end(b_obj_arg e, obj_arg x) {

@@ -488,19 +488,20 @@ private partial def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Arr
       let e     := todo.back!
       let todo  := todo.pop
       let (k, args) ← getMatchKeyArgsNoted e
+      -- each child the walk drops unkeyed is reported first (`noteTreeSkip`), while the walk holds it
       if key == .star then
-        getMatchLoop todo child result
+        getMatchLoop todo child (noteTreeSkip args 0 result)
       else
         if key == k then
           getMatchLoop (todo ++ args) child result
         else
-          return result
+          return noteTreeSkip todo 0 (noteTreeSkip args 0 result)
 
   | .node vs cs =>
     if todo.isEmpty then
       return result ++ vs
     else if cs.isEmpty then
-      return result
+      return noteTreeSkip todo 0 result
     else
       let e     := todo.back!
       let todo  := todo.pop
@@ -516,16 +517,16 @@ private partial def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Arr
           return result
       let visitNonStar (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
         match findKey cs k with
-        | none   => return result
+        | none   => return noteTreeSkip todo 0 (noteTreeSkip args 0 result)
         | some c => getMatchLoop (todo ++ args) c.2 result
       let result ← visitStar result
       match k with
-      | .star  => return result
+      | .star  => return if first.1 == .star then result else noteTreeSkip todo 0 result
       | _      => visitNonStar k args result
 
 private def getMatchRoot (d : DiscrTree α) (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
   match d.root.find? k with
-  | none   => return result
+  | none   => return noteTreeSkip args 0 result
   | some c => getMatchLoop args c result
 
 /-- The retrieval of `getMatch`, which the usage recorder sees as one strict query rooted at `e` on the tree `tree`
@@ -667,7 +668,7 @@ private partial def getUnifyCore (d : DiscrTree α) (e : Expr) (tree : UInt64) :
     | _ =>
       let result := getStarResult d
       match d.root.find? k with
-      | none   => return noteTreeEnd e result
+      | none   => return noteTreeEnd e (noteTreeSkip args 2 result)
       | some c => return noteTreeEnd e (← process 0 args c result)
 where
   process (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
@@ -676,7 +677,7 @@ where
       process (skip + key.arity) todo child result
     | skip+1, .node _  cs =>
       if cs.isEmpty then
-        return result
+        return noteTreeSkip todo 2 result
       else
         cs.foldlM (init := result) fun result ⟨k, c⟩ => process (skip + k.arity) todo c result
     | 0, _ =>
@@ -684,7 +685,7 @@ where
         return result ++ c.nodeValues
       let cs := c.nodeChildren
       if cs.isEmpty then
-        return result
+        return noteTreeSkip todo 2 result
       else
         let e     := todo.back!
         let todo  := todo.pop
@@ -697,7 +698,7 @@ where
             return result
         let visitNonStar (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
           match findKey cs k with
-          | none   => return result
+          | none   => return noteTreeSkip todo 2 (noteTreeSkip args 2 result)
           | some c => process 0 (todo ++ args) c.2 result
         match k with
         | .star  => cs.foldlM (init := result) fun result ⟨k, c⟩ => process k.arity todo c result
