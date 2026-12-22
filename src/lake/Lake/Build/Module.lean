@@ -800,6 +800,15 @@ def Module.computeExportInfo (mod : Module) : FetchM (Job ModuleExportInfo) := d
   (← mod.elabArts.fetch).mapM (sync := true) fun arts => do
     let input ← (← mod.input.fetch).await
     let importInfo ← (← mod.importInfo.fetch).await
+    -- Test hook, which only waits: with `LAKE_TEST_HOLD_RECORD`, a module whose `<dir>/<module>.hold` exists is held
+    -- after its outputs are hashed and before their identities are recorded for its importers (Lake writes
+    -- `<dir>/<module>.started` and waits for `<dir>/<module>.go`)
+    if let some dir := (← IO.getEnv "LAKE_TEST_HOLD_RECORD").map FilePath.mk then
+      if ← (dir / s!"{mod.name}.hold").pathExists then
+        IO.FS.writeFile (dir / s!"{mod.name}.started") ""
+        repeat
+          if ← (dir / s!"{mod.name}.go").pathExists then break
+          IO.sleep 20
     recordImportIds #[arts.olean]
     return mkExportInfo mod.name input.trace arts.olean importInfo
 
@@ -2823,6 +2832,15 @@ def Module.buildLean
         packUsageRecords (key?.filter fun _ => keyed) (staged mod.usageFile) (staged mod.resolvedFile)
           (staged mod.usepackFile)
         if let some bind := key?.filter fun _ => !keyed then IO.FS.writeBinFile (staged mod.usebindFile) bind
+      -- Test hook, which only waits: with `LAKE_TEST_HOLD_PUBLISH`, a module whose `<dir>/<module>.hold` exists is held
+      -- after its outputs are hashed and before they are published (Lake writes the staged `.olean`'s path to
+      -- `<dir>/<module>.staged` and waits for `<dir>/<module>.go`)
+      if let some dir := (← IO.getEnv "LAKE_TEST_HOLD_PUBLISH").map FilePath.mk then
+        if ← (dir / s!"{mod.name}.hold").pathExists then
+          IO.FS.writeFile (dir / s!"{mod.name}.staged") (staged mod.oleanFile).toString
+          repeat
+            if ← (dir / s!"{mod.name}.go").pathExists then break
+            IO.sleep 20
       -- Publication, under the lock: the trace goes first, so that no outputs that are not the ones it describes are
       -- ever next to it, then the old outputs and records
       lock.set (some (← mod.lockPublication))

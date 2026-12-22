@@ -83,6 +83,12 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
   let (bytes, id?) ← withFileId f (do let b ← IO.FS.readBinFile f; IO.FS.writeFile f "changed"; pure b)
   check (id?.isNone || bytes == (← IO.FS.readBinFile f))
     "a file changed in place while hashed: no identity of other bytes"
+  -- Racily clean (git's term): a file whose status changed within a timestamp tick of the read may change again within
+  -- the same tick with no change of its state, so it has no identity yet; it has one once the tick is past
+  IO.FS.writeFile f "fresh"
+  let (_, id?) ← withFileId f (IO.FS.readBinFile f)
+  check id?.isNone "a file read within a timestamp tick of its last change has no identity (racily clean)"
+  IO.sleep 30
   let (_, id?) ← withFileId f (IO.FS.readBinFile f)
   check id?.isSome "a file read at rest has its identity"
   -- An import artifact whose inode came back as a later file's: the same device and inode, another state
