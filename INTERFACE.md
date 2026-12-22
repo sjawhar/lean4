@@ -482,6 +482,9 @@ imports an edited module (as `analyze` also requires).
 ```json
 {"version": 1, "status": "dropped",
  "githash": "<the githash of the toolchain verify ran under>",
+ "source": {"dir": "/src/machcsl-riscv", "commit": "<40 hex digits, or null>", "dirty": false},
+ "toolchain": {"githash": "<as githash>", "sysroot": "<the sysroot>",
+               "files": [{"path": "<sysroot>/bin/lean", "digest": "<sha256>:<size>"}]},
  "targets": [],
  "baseline": {"build": 0, "modules": [
    {"name": ["MachCSL", "Foo"], "outputs": {"olean": "<sha256>:<size>", "ilean": "<sha256>:<size>",
@@ -505,6 +508,11 @@ imports an edited module (as `analyze` also requires).
 
 - `status`: `verified` (exit 0), `dropped` (exit 1), or `invalid` (exit 2).
 - `githash`: `Lean.githash` of the toolchain `verify` runs under, which built everything it compares.
+- `source`: the workspace's root directory, its git `HEAD` commit (`null` outside a git repository), and whether its
+  tracked files differed from that commit when `verify` began (`git diff HEAD`). A pull request of a cut cites the
+  Job that ran `verify` with this commit and the per-module digests of `rounds[].built`.
+- `toolchain`: the githash, the sysroot, and the digest of each of its binaries that builds what `verify` compares:
+  `bin/lean`, the running `lake`, and every `libleanshared` file of `lib/lean`.
 - `baseline.modules`: every module of the workspace's libraries with at least one output, and the digest of each output
   kind present.
 - `rounds[]`, in order: `kind` (`removals` or `replacements`), `edited` (the modules whose source the round changed),

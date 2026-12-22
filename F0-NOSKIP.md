@@ -28,9 +28,13 @@ coercion that the elaborator tries and for which there is no instance:
 | Linux/Model/Draft/MapleWrCtx.lean:76 | MtWrCtx | 3 | `CoeT Bytes B PAddr` | 20,001,592 / 40,000,815 / 400,002,673 |
 | Linux/Model/Draft/MapleWrCtx.lean:369 | MtDeadAccess | 2 | `CoeT Bytes B PAddr` | 20,000,672 / 40,000,789 / 400,000,068 |
 
-The fix is in machcsl-riscv: at each site, write the conversion or the coercion target explicitly, so that the
-elaborator does not search for a coercion that does not exist. ImportCone owns that change. The recorder's rule is
-not changed: a record whose compile ran out of heartbeats may have missed a read, so it is incomplete.
+The fix is in machcsl-riscv, and it is merged: pull request #5456, "Fix seven incomplete Lean import-usage records",
+merged into `main` on 2026-12-22T03:33:06Z as `f5fc0b776e3f4b96332ec38e6cad7672011e439a` (head
+`02cc01689095b43356720333e4b51c867d398f4a`). ImportCone reports that on machcsl-riscv `main` after it, none of the
+seven records is `noskip`, so they no longer keep their closures' 6,676 analyzed modules `unchanged`; this branch has
+not measured that. F0 (`a821da12`) stays the fixed tree of this branch's gate and fixtures, with the seven records as
+above. The recorder's rule is not changed: a record whose compile ran out of heartbeats may have missed a read, so it
+is incomplete.
 
 ## How it was measured
 
