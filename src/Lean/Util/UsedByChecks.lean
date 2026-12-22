@@ -384,6 +384,16 @@ This and the recorders below are called, not inlined, as `noteTreeKey`: the call
 def noteTreeKeyed {α : Type u} (ext : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteTreeKeyedNative ext x
 
+@[never_extract, extern "lean_usage_note_tree_whole"]
+def noteTreeWholeNative {α : Type u} (tag : UInt64) (x : α) : α := x
+
+/-- Records a whole read of the indexed extension whose tag is `tag` (`usageTreeTag`), as a public getter of its state
+records one: the running simp set's accessors (`Simp.Context.simpTheorems`, LINUX-4034's seal) hand on a set that is
+that extension's state. Nothing for `tag = 0`, a set built in the module. -/
+@[noinline, never_extract]
+def noteTreeWhole {α : Type u} (tag : UInt64) (x : α) : α :=
+  if Internal.isStage0 () || tag == 0 then x else noteTreeWholeNative tag x
+
 @[never_extract, extern "lean_usage_note_tree_name"]
 def noteTreeNameNative {α : Type u} (h : UInt64) (x : α) : α := x
 
@@ -400,21 +410,12 @@ def noteTreeSymbolNative {α : Type u} (h : UInt64) (x : α) : α := x
 def noteTreeSymbol {α : Type u} (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteTreeSymbolNative n.hash x
 
-@[never_extract, extern "lean_usage_note_tree_simproc"]
-def noteTreeSimprocNative {α : Type u} (decl : @& Name) (x : α) : α := x
-
-/-- Records that the simproc `decl` ran. It runs in the simp context and may read the simp set whole; the usage writer
-makes every read by key of the module a whole-state read when such a simproc is not builtin (part of the toolchain,
-`ModuleUsage.registerToolchainSimproc`). -/
-@[noinline, never_extract]
-def noteTreeSimproc {α : Type u} (decl : @& Name) (x : α) : α :=
-  if Internal.isStage0 () then x else noteTreeSimprocNative decl x
-
-/-- Records a run of the simproc `decl` (`noteTreeSimproc`) and a read of its declaration (`noteFound`): its code decides
-the step even when it declines. One call, not inlined, so the simp loop that tries simprocs keeps its code. -/
+/-- Records a read of the declaration of the simproc `decl` (`noteFound`), which ran: its code decides the step even
+when it declines. A simproc reads the running simp set only through its recorded readers (LINUX-4034's seal), so its
+run records nothing else. One call, not inlined, so the simp loop that tries simprocs keeps its code. -/
 @[noinline, never_extract]
 def noteSimprocTried {α : Type u} (decl : @& Name) (x : α) : α :=
-  noteTreeSimproc decl (noteFound decl x)
+  noteFound decl x
 
 @[extern "lean_usage_found_names"]
 private def foundNamesNative : BaseIO (Array Name) := pure #[]
@@ -463,15 +464,15 @@ as a whole-state read). -/
 @[inline] def usageTreeComplete : BaseIO Bool :=
   if Internal.isStage0 () then pure false else usageTreeCompleteNative
 @[extern "lean_usage_tree_keyed"]
-private def usageTreeKeyedNative (_simprocs : UInt8) : BaseIO (Array Name) := pure #[]
-/-- The indexed extensions read by key (`noteTreeKeyed`), or with `simprocs := 1`, the simprocs that ran
-(`noteTreeSimproc`). -/
-@[inline] def usageTreeKeyed (simprocs : UInt8) : BaseIO (Array Name) :=
-  if Internal.isStage0 () then pure #[] else usageTreeKeyedNative simprocs
+private def usageTreeKeyedNative : BaseIO (Array Name) := pure #[]
+/-- The indexed extensions read by key (`noteTreeKeyed`). -/
+@[inline] def usageTreeKeyed : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else usageTreeKeyedNative
 @[extern "lean_usage_tree_names"]
 private def usageTreeNamesNative (_symbols : UInt8) : BaseIO (Array UInt64) := pure #[]
-/-- The hashes of the names a reader asked an index about (`noteTreeName`), or with `symbols := 1`, of the grind
-symbols it found (`noteTreeSymbol`). -/
+/-- The hashes of the names a reader asked an index about (`noteTreeName`), with `symbols := 1` those of the grind
+symbols it found (`noteTreeSymbol`), and with `symbols := 2` the tags of the extensions a running simp set's accessor
+read whole (`noteTreeWhole`). -/
 @[inline] def usageTreeNames (symbols : UInt8) : BaseIO (Array UInt64) :=
   if Internal.isStage0 () then pure #[] else usageTreeNamesNative symbols
 

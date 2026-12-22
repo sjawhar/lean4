@@ -485,9 +485,9 @@ tk_off_inst_c_check() {
   tk_reason; rd_built && rd_message 1 || return 1
   [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = key-off ]
 }
-# A simproc of the library ran in B's `simp`: the instance table stays read by key (the cause library-simproc reads the
-# simp family whole, nothing else), and where the keyed reads cannot stand (a library's grind callback, a bound) it falls
-# back to the classes B looked up, as on the base, not to a whole read. An instance of another class added in Z keeps B,
+# A simproc of the library ran in B's `simp`: the instance table stays read by key (a simproc reads only what its
+# recorded readers record), and where the keyed reads cannot stand (a library's grind callback, a bound) it falls back to
+# the classes B looked up, as on the base, not to a whole read. An instance of another class added in Z keeps B,
 # on the base and with the key alike (`tk_inst_libsimproc`; a whole read made F0's warm-12 build compile 15 modules the
 # base kept).
 tk_inst_libsimproc_z() {
@@ -631,27 +631,6 @@ tk_libsimp_inner_other_s1() {
   tk_libsimp_z "$tk_libsimp_inner_body" '@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl'
 }
 tk_libsimp_inner_other_c_check() { tk_reason; tk_keep && rd_message 2; }
-
-# A decision of the cause `library-simproc` names the simproc (LINUX-4034's architect): Z declares two library simprocs
-# on `myQ _`, `myDecl` and `aDecl`, which both run in B's `simp`, and adds a simp lemma under `myH`, which no query of B
-# reaches. B compiles, the simp set read whole (rule `read-states`, extension `Lean.Meta.simpExtension`), and the site
-# names the first simproc by `Name.cmp`, `aDecl`, and its module `T.Z`; the reason counts the two (`tk_libsimp_named`).
-tk_libsimp_named_z() { # CHANGE
-  printf 'import T.A\nimport Lean\nopen Lean Meta Simp\ndef z0 : Nat := 0\nsimproc myDecl (myQ _) := fun _ => return .continue\nsimproc aDecl (myQ _) := fun _ => return .continue\n%s\n' \
-    "$1" > T/Z.lean
-}
-tk_libsimp_named_s0() { rd_package; tk_a; tk_libsimp_named_z ''; tk_b simp 'myQ 3 = 3'; }
-tk_libsimp_named_s1() { tk_libsimp_named_z '@[simp] theorem myH_eq (n : Nat) : myH n = n := rfl'; }
-tk_libsimp_named_c_check() {
-  tk_reason; rd_built && rd_message 2 || return 1
-  [ "${TREEKEYS_BASE:-}" = 1 ] && return 0
-  local f; for f in "rule read-states" "cause library-simproc" "extension Lean.Meta.simpExtension" \
-      "declaration aDecl" "module T.Z"; do
-    [ "$(rd_site "${f%% *}")" = "${f#* }" ] || { echo "site ${f%% *}: '$(rd_site "${f%% *}")', want '${f#* }'"; return 1; }
-  done
-  grep -qE 'usage cutoff: decision T\.B: compile: .*2 simprocs of a library ran in its keyed simp calls, the first aDecl of T\.Z' \
-    "$(rd_log 1)" || { echo "the reason does not count the simprocs"; return 1; }
-}
 
 # The running simp set is sealed (LINUX-4034's seal, `Simp.Context`'s private `SealedData` field): a library's simproc
 # that runs in B's `simp` reaches it only through its recorded readers. `tk_seal_whole_ctx` (`Simp.Context.simpTheorems`)

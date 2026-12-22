@@ -1625,12 +1625,12 @@ a read changed: `closureParts` and `importedClosureParts` (a closure's order apa
 `usedBodyRecorders` (the used constants whose body a recorder saw read, and which body-read recorders were on). 32
 (Key 2) adds `extTrees`, `readTrees` and `treeQueries`: an indexed extension read by key is recorded by the queries made
 of each of its trees, beside the whole digest. 33 adds `recorderHeapFailure` (`writeUsage`): why a compile whose
-recorder heap could not be reserved recorded no reads (24 on the release line). 34 adds `librarySimprocs`: each simproc
-of a library that ran in a keyed simp call, with its module, which a decision of the cause `library-simproc` names. 35
-drops `importedClosureParts`: Lake folds each direct import's parts from that import's own record (`closureParts`),
-which the key's closure check binds to the closure the compile imported, so a compile no longer computes them once per
-direct import. -/
-def usageVersion : Nat := 35
+recorder heap could not be reserved recorded no reads (24 on the release line). 34 added `librarySimprocs` (each simproc
+of a library that ran in a keyed simp call). 35 drops `importedClosureParts`: Lake folds each direct import's parts
+from that import's own record (`closureParts`), which the key's closure check binds to the closure the compile
+imported, so a compile no longer computes them once per direct import. 36 (LINUX-4034's seal) drops `librarySimprocs`
+with the cause `library-simproc`: a simproc reads the running simp set only through its recorded readers. -/
+def usageVersion : Nat := 36
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1649,12 +1649,13 @@ private structure ReadSnapshot where
   treeQueries : Array (Array UInt64)
   /-- Whether the recorder kept every distinct query (`Lean.usageTreeComplete`). -/
   treeComplete : Bool
-  /-- The indexed extensions read by key, and the simprocs that ran (`Lean.usageTreeKeyed`). -/
+  /-- The indexed extensions read by key (`Lean.usageTreeKeyed`). -/
   treeKeyed : Array Name
-  treeSimprocs : Array Name
   /-- The hashes of the names asked about and of the grind symbols found (`Lean.usageTreeNames`). -/
   treeNames : Array UInt64
   treeSymbols : Array UInt64
+  /-- The tags of the extensions a running simp set's accessor read whole (`Lean.noteTreeWhole`, LINUX-4034's seal). -/
+  treeWholeTags : Array UInt64
 
 private def ReadSnapshot.take : BaseIO ReadSnapshot := do
   return {
@@ -1668,10 +1669,10 @@ private def ReadSnapshot.take : BaseIO ReadSnapshot := do
     headers := (← usageReadHeaders)
     treeQueries := (← usageTreeQueries)
     treeComplete := (← usageTreeComplete)
-    treeKeyed := (← usageTreeKeyed 0)
-    treeSimprocs := (← usageTreeKeyed 1)
+    treeKeyed := (← usageTreeKeyed)
     treeNames := (← usageTreeNames 0)
-    treeSymbols := (← usageTreeNames 1) }
+    treeSymbols := (← usageTreeNames 1)
+    treeWholeTags := (← usageTreeNames 2) }
 
 private structure ReadDigests where
   found : Array (Name × Name × Digest) := #[]
@@ -1689,9 +1690,6 @@ private structure ReadDigests where
   uncovered : Array TreeUncovered := #[]
   /-- Each indexed extension read whole, with why (`WholeCause`), sorted by extension. -/
   treeWhole : Array (Name × WholeCause) := #[]
-  /-- Each simproc of a library that ran in a keyed simp call (the cause `WholeCause.librarySimproc`), with its module,
-  sorted by `Name.cmp` of the simproc. -/
-  librarySimprocs : Array (Name × Name) := #[]
   complete : Bool := true
 
 private def threeNameDigestLt (a b : Name × Name × Name × Digest) : Bool :=
@@ -1856,26 +1854,22 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
     out := { out with readModules := out.readModules.push (extName, m, digest) }
   -- Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys).
   let indexed ← indexedExtensions
+  -- The running simp set's accessors (`Simp.Context.simpTheorems`, LINUX-4034's seal) hand on sets that are
+  -- extensions' states: each such extension is read whole, as a public getter reads it.
+  let reads := if reads.treeWholeTags.isEmpty then reads else
+    let tags := reads.treeWholeTags.foldl (·.insert ·) ({} : Std.HashSet UInt64)
+    let viaAccessor := indexed.fold (init := #[]) fun acc n _ =>
+      if tags.contains (usageTreeTag n) && !reads.states.contains n then acc.push n else acc
+    { reads with states := reads.states ++ viaAccessor.qsort Name.quickLt }
   let whole := reads.states.foldl (·.insert ·) ({} : NameHashSet)
   -- A read by key stands for a whole read only if no code outside the toolchain ran where it can see the keyed state and
   -- the recorder kept every query, and the extension is registered once (`indexedExtensions`); otherwise it is read
-  -- whole. A simproc that is not builtin runs in `SimpM`, inside the simp call that ran it: it can see that call's keyed
-  -- state, the simp family's (the simp sets and the simprocs, `TreeKind.key` `simp`), and reaches grind's theorems and
-  -- the instance table only through a route that records its read (tests/elab/usageKeysRoutes.lean), so it makes the
-  -- simp family whole and nothing else (LINUX-4034's architect, R1). A library's grind callback, or a builtin table
-  -- written after the seal, runs where every keyed state is: it makes every one whole.
-  let librarySimprocs ← reads.treeSimprocs.filterM fun n => return !(← isToolchainSimproc n)
-  let librarySimproc := !librarySimprocs.isEmpty
-  -- a simproc this module declares and ran is its own
-  let moduleOf (n : Name) : Name := match env.getModuleIdxFor? n with
-    | some i => env.header.moduleNames[i.toNat]?.getD env.mainModule
-    | none => env.mainModule
-  let named := (librarySimprocs.map fun n => (n, moduleOf n)).qsort fun a b => Name.cmp a.1 b.1 == .lt
-  out := { out with librarySimprocs := named }
+  -- whole. A simproc that is not builtin runs in `SimpM` and reads the running simp set only through its recorded
+  -- readers (LINUX-4034's seal: `Simp.Context`'s sealed field); a library's grind callback, or a builtin table written
+  -- after the seal, runs where every keyed state is: it makes every one whole.
   let libraryCallback ← libraryObserver
-  let keyedCause? (ix : IndexedExtension) : Option WholeCause :=
+  let keyedCause? : Option WholeCause :=
     if !reads.treeComplete then some .bound
-    else if librarySimproc && ix.kind.key matches .simp then some .librarySimproc
     else if libraryCallback then some .libraryCallback
     else none
   -- Each indexed extension read whole, with why (`WholeCause`): a public getter, or a read by key that cannot stand.
@@ -1892,7 +1886,7 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
       if whole.contains e then (ks, ss, ws)
       else match indexed[e]? with
         | some (some ix) =>
-          match keyedCause? ix with
+          match keyedCause? with
           | none => (ks.push ix, ss, ws)
           | some c => if ix.classReads then (ks, ss, ws) else (ks, ss.push e, ws.push (e, c))
         | _ => (ks, ss.push e, ws.push (e, .notKeyed))
@@ -2387,8 +2381,6 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     (imported (extraMods.map (·.module)) s.importedModuleDigest?) pair
   out := digestJsonInto (out ++ ",\"imports\":") (importsDigest env.header.isModule env.header.imports)
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
-  out := arrayJsonInto (out ++ ",\"librarySimprocs\":") reads.librarySimprocs fun acc (n, m) =>
-    (nameJsonInto ((nameJsonInto (acc.push '[') n).push ',') m).push ']'
   out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf own)
   let exhausted ← Core.heartbeatExhausted
   -- A compile in the language server's mode (`Elab.inServer`) loads its imports' server level, which no digests

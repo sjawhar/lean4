@@ -75,7 +75,6 @@ grind usageCutoffTreeKeys tk_libsimp_grind_keep pair
 inst usageCutoffTreeKeys tk_libsimp_inst_keep pair
 grind usageCutoffTreeKeys tk_libsimp_inner_hit control
 grind usageCutoffTreeKeys tk_libsimp_inner_other pair
-simp usageCutoffTreeKeys tk_libsimp_named control
 simp usageCutoffTreeKeys tk_seal_whole_ctx control
 simp usageCutoffTreeKeys tk_seal_whole_get control
 simp usageCutoffTreeKeys tk_seal_keyed_hit control

@@ -2198,17 +2198,17 @@ extern "C" LEAN_EXPORT uint8 lean_usage_tree_complete() {
 
 /* The rest of what a reader observes of an indexed extension it reads by key: the extensions it read so
 (`Lean.noteTreeKeyed`), the hashes of the names it asked an index about (`Lean.noteTreeName`), of the grind symbols it
-found (`Lean.noteTreeSymbol`), and the simprocs that ran (`Lean.noteTreeSimproc`): each in a set of its own, so no
+found (`Lean.noteTreeSymbol`): each in a set of its own, so no
 namespace or extension name can be mistaken for one of them. */
 static resolved_set * g_tree_keyed = new resolved_set();
-// the simprocs that ran (`Lean.noteTreeSimproc`): the usage writer reads keyed simp state whole if one is not builtin
-static resolved_set * g_tree_simprocs = new resolved_set();
 static std::unordered_set<uint64_t> * g_tree_names = new std::unordered_set<uint64_t>();
 static std::unordered_set<uint64_t> * g_tree_symbols = new std::unordered_set<uint64_t>();
+// the tags of the extensions a running simp set's accessor read whole (`Lean.noteTreeWhole`, LINUX-4034's seal)
+static std::unordered_set<uint64_t> * g_tree_whole = new std::unordered_set<uint64_t>();
 namespace {
 struct tree_seen_names {
-    resolved_set keyed, simprocs;
-    std::unordered_set<uint64_t> names, symbols;
+    resolved_set keyed;
+    std::unordered_set<uint64_t> names, symbols, whole;
 };
 MK_THREAD_LOCAL_GET_DEF(tree_seen_names, get_tree_seen_names);
 void tree_note_hash(std::unordered_set<uint64_t> & seen, std::unordered_set<uint64_t> & all, uint64_t h) {
@@ -2230,13 +2230,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_keyed(b_obj_arg ext, obj_arg
     }
     return x;
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_simproc(b_obj_arg decl, obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_single(get_tree_seen_names().simprocs, *g_tree_simprocs, decl);
-        compile_heap_keep(x);
-    }
-    return x;
-}
 extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_name(uint64_t h, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
         tree_note_hash(get_tree_seen_names().names, *g_tree_names, h);
@@ -2251,12 +2244,19 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_symbol(uint64_t h, obj_arg x
     }
     return x;
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_tree_keyed(uint8 simprocs) {
+extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_whole(uint64_t tag, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        tree_note_hash(get_tree_seen_names().whole, *g_tree_whole, tag);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_keyed() {
     lock_guard<mutex> lock(g_reads_mutex);
-    return (simprocs ? g_tree_simprocs : g_tree_keyed)->to_array();
+    return g_tree_keyed->to_array();
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_names(uint8 symbols) {
     lock_guard<mutex> lock(g_reads_mutex);
-    return tree_hash_array(symbols ? *g_tree_symbols : *g_tree_names);
+    return tree_hash_array(symbols == 2 ? *g_tree_whole : symbols ? *g_tree_symbols : *g_tree_names);
 }
 }

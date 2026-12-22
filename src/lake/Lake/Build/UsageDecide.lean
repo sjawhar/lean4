@@ -41,10 +41,9 @@ namespace Lake.UsageDecide
 caller's own checks refused (`binding`, `modsys`, `usage`, `extraOlean`, `eligible`), the module (the provider of what
 changed) and the artifact it concerns, when there is one; for a read of an extension, the extension, the tree of
 an indexed extension and the stop point of the query that selected what changed (its position in the query's key
-codes), and for a read the record keeps whole, why (`Lean.ModuleUsage.WholeCause.name`), and when that is a library's
-simproc (`library-simproc`), the first such simproc that ran (by `Name.cmp`; its declaration) and its module; for an
-extra module, the kind of use (`machinery`, `declaration`, `indirect`, `compiler-code`, or `declarations` for several)
-and the one declaration whose data it was used for; for a whole read of the name map or of a header, the syntax kinds of
+codes), and for a read the record keeps whole, why (`Lean.ModuleUsage.WholeCause.name`); for an extra module, the kind
+of use (`machinery`, `declaration`, `indirect`, `compiler-code`, or `declarations` for several) and the one declaration
+whose data it was used for; for a whole read of the name map or of a header, the syntax kinds of
 the constructs that made it (sorted, each a name component array, as a kind can hold a comma: machcsl's
 `path_inventory%` is `Firmware.Draft.PathInventory.«termPath_inventory%_[_,,]»`); for a used constant whose body alone
 changed with no read of it shown (`used-body`), the body-read recorders that were on (comma-separated; empty when none
@@ -836,15 +835,6 @@ public def decide (f : Facts m) : m Decision := do
     for (ext, recorded) in usage.readStates do
       let now := digest (stateRows.getD ext #[])
       unless now.vouchedEq recorded do
-        -- a read made whole by a library's simproc names it: the first of the record's `librarySimprocs` (by
-        -- `Name.cmp`) and its module, with how many ran in the reason
-        if (ModuleUsage.WholeCause.of usage.treeWhole ext) matches .librarySimproc then
-          let first? : Option (Name × Name) := usage.librarySimprocs[0]?
-          if let some (sp, m) := first? then
-            return .compile
-                {rule := "read-states", extension? := ext, cause? := cause ext, declaration? := sp, module? := m}
-              s!"the {ext} entries of its closure changed; {usage.librarySimprocs.size} simprocs of a library ran \
-                in its keyed simp calls, the first {sp} of {m}"
         return .compile {rule := "read-states", extension? := ext, cause? := cause ext}
           s!"the {ext} entries of its closure changed"
     let scopeRows := ModuleUsage.addKeyedRows current (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|

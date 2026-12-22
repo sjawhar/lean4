@@ -5,8 +5,9 @@
 #   named   a `whole` route whose result type names no keyed type (found by reading its code): the census cannot find
 #           it, and checks only that it is a declaration
 #   field   a projection or a monad accessor that hands back a state its holder already has; code reaches a keyed
-#           state through it only while a keyed tactic runs it (a simproc, a grind callback), which the causes
-#           library-simproc and library-callback read whole
+#           state through it only while a keyed tactic runs it: a grind callback, which the cause library-callback reads
+#           whole, or a simproc, which reaches the running simp set only through its recorded readers (the sealed
+#           `Simp.Context`, LINUX-4034's seal)
 #   none    it reads no imported index state: a default or an empty set, a type class instance on the entries, the
 #           module's own entries, or a builtin table of the toolchain
 #   keyed   it reads the index by a recorded query (`noteTreeKeyed`) and hands back only the entries that query returns,
