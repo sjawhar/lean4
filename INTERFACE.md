@@ -1,9 +1,17 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 20, 2026-12-22.
+Revision 21, 2026-12-22.
 
 Changes:
 
+- Revision 21 (LINUX-2221's lead, after a producer Job ended in an OOM with nothing sealed): `verify` reports each
+  stage as it begins and the run's memory (its own resident set and peak, and its largest descendant's resident set)
+  at each stage and every `--progress-seconds` (default 60), on its standard error and in `--log`; it writes its
+  record at each stage, marked `incomplete` with the stage, so that a run killed in any way leaves one (step 16). On
+  SIGTERM it stops the build that runs, puts the sources back and ends with exit 2 and a record marked `incomplete`
+  that names the stage and the signal; any other error that ends a run (a compile the OOM killer ended fails the
+  build) does the same. Each record names the log by its SHA-256 and its count of lines (`run`). `verify`'s own
+  record and log are neither inputs nor compared, and `apply` refuses an `incomplete` record.
 - Revision 20 (VerifyRedTeam's r19 replay, usage-imports-verify-r19-replay39.json, case 20): every path `verify`
   compares, reads back or writes in its output, and every target of `apply`, has one canonical form, its real path
   (step 3). A path dependency with `srcDir = ".."` was refused before any edit, as Lake named its source
@@ -120,7 +128,8 @@ each proposal by building. It has three steps:
   [--out <report.json>] [--report-only]` runs one analysis over all read sets and the header graph, and writes the
   report: the proposals.
 - `lake usage-imports verify --manifest <manifest.json> --report <report.json> --out <verify.json>
-  [--plant <module>] [--max-rounds <n>] [--scope <target> ...] [<target> ...]` builds the Lake workspace it runs in
+  [--plant <module>] [--max-rounds <n>] [--scope <target> ...] [--log <file>] [--progress-seconds <n>]
+  [<target> ...]` builds the Lake workspace it runs in
   with and without the report's proposals, compares every output, and writes which proposals hold, with the digests
   of every module it built. With `--coverage <coverage.json>` in place of `--out`, it builds nothing and writes, for
   each library of the root package taken as the scope, what a scoped run could verify (step 15).
@@ -142,8 +151,8 @@ string. Every path is used as given (relative paths resolve against the working 
 | `project` | every module of the chunk projected | (never) | missing, invalid or stale evidence, or a bad manifest or argument |
 | `analyze` | every analyzed module is clean | findings: some module has a removal or a replacement | missing, invalid, stale or incomplete evidence, an analyzed module-system file, or a bad manifest or argument |
 | `analyze --report-only` | clean, or findings | (never) | as `analyze` |
-| `verify` | every proposal verified | some proposal dropped (a file differed, or a build failed), or left `unverified` by `--max-rounds` or `--scope` | a bad manifest, report or argument; two rows of one module; a source a proposal edits with another name; a module of the report that the workspace does not build; a failed build without the proposals; a build that leaves a process running, or no process containment; an edited source that does not read back as written; a compile environment that differs from the baseline's; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a file that changed after the last snapshot; a planted difference not seen (`--plant`), or a planted module with a dependent outside the scope; a `--scope` spec that names no target or module |
-| `apply` | every verified patch written | (never) | a verification with errors; a recorded input that changed; a file that is not the source `verify` edited, or that cannot be written; a patch that does not give the source `verify` built; a target that does not read back as the source `verify` certified |
+| `verify` | every proposal verified | some proposal dropped (a file differed, or a build failed), or left `unverified` by `--max-rounds` or `--scope` | a bad manifest, report or argument; two rows of one module; a source a proposal edits with another name; a module of the report that the workspace does not build; a failed build without the proposals; a build that leaves a process running, or no process containment; an edited source that does not read back as written; a compile environment that differs from the baseline's; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a file that changed after the last snapshot; a planted difference not seen (`--plant`), or a planted module with a dependent outside the scope; a `--scope` spec that names no target or module; a run that did not end (SIGTERM, or any error: a record marked `incomplete`, step 16) |
+| `apply` | every verified patch written | (never) | a verification with errors, or `incomplete`; a recorded input that changed; a file that is not the source `verify` edited, or that cannot be written; a patch that does not give the source `verify` built; a target that does not read back as the source `verify` certified |
 
 Any error of the command itself (an unreadable file, a malformed manifest, an unknown option) also exits 2, never 1.
 `--report-only` changes only the exit status: it is the same analysis, and it writes the same report, byte for byte,
@@ -644,25 +653,56 @@ verified (exit 2, naming the module, before anything is written).
     `verifiableIfLibByImportOnly` (the same, but counting a library outside the scope only through a module of it
     that imports the edited module, not by holding it: a hypothetical rule, which `verify` does not apply). The file
     also gives `modules` (of the whole graph) and `edited`. It prints one line per row, and exits 0.
+16. Progress and the record of a run. Each stage begins with a line, `stage <name> at <ms> ms`, and a memory line;
+    a memory line also comes every `--progress-seconds <n>` (at least 1, default 60). The stages are, in order:
+    `graph`; `generated sources` (when a source is missing, step 1); `traces` (with `--scope`); `inputs`;
+    `baseline build 1`, `baseline snapshot 1`, `baseline build 2`, `baseline snapshot 2`; for each round `n`,
+    `round n build 1`, `round n snapshot 1`, `round n build 2`, `round n snapshot 2`; `restored build`, `restored
+    snapshot`, `final read`; and `done` once the verification is written. A memory line,
+    `memory in <stage> at <ms> ms: rss <bytes> bytes, peak <bytes> bytes; largest child <pid> <name> rss <bytes>
+    bytes of <k> descendants` (or `no child`), gives `verify`'s resident set and peak resident set and its largest
+    descendant's resident set, from `/proc` (Linux; elsewhere `unknown`). Every line goes to the standard error and,
+    with `--log <file>`, to that file too (created, or emptied, at the start).
+    - With `--out`, `verify` writes the record at each stage, marked `incomplete` with the reason "the run was in
+      stage <name> when this record was written": a run that is killed, even by SIGKILL, leaves the record of the
+      stage it was in. Each record is written whole to `<out>.partial` and renamed over `<out>`.
+    - SIGTERM: the build that runs is stopped (its supervisor kills its process and everything the build started,
+      step 2), the line `SIGTERM in stage <name> at <ms> ms: stopping the build, then putting the sources back` and a
+      record marked `incomplete` are written at once, and the run ends at the end of that build, or at the next stage
+      when no build runs: the sources are put back, and `verify` exits 2. A build that `verify` starts without the
+      supervisor (`generated sources`, `traces`) is stopped as `lake`; the compiles it started are not contained.
+    - Any error that ends a run, SIGTERM included, gives the end line `end: incomplete in stage <name> at <ms> ms:
+      <the error>` and a record marked `incomplete` with that error (section Output), exit 2. A compile the kernel's
+      OOM killer ends fails the build, so a run ends `incomplete` in that build's stage (the Lake test
+      `usageImportsVerify`, case killed-compile). A run that ends gives `end: <status> in stage done at <ms> ms`, then
+      its verification.
+    - The record seals the log: `run.log` names it by its SHA-256 and its count of lines when the record was written,
+      the last time after the end line. `verify`'s record, its `.partial` copy and its log are neither inputs (`apply`
+      does not check them) nor compared, wherever they are.
 
 The build graph gives the cone and the blame: an importer of an edited module that the manifest leaves out, or that
 only another library's or an executable's root reaches, is built and compared all the same (the Lake tests
 `usageImports`, `V.Use` and `T.HeaderConsumer`, and `usageImportsVerify`, one workspace per attack of
 usage-imports-verify-redteam.md).
 
-While it runs, `verify` writes one line to its standard error as each build ends, so that a long run shows how far it
-is:
+While it runs, `verify` writes one line to its standard error (and to `--log`) as each build ends, so that a long run
+shows how far it is, besides the stage and memory lines of step 16:
 
 ```
+usage-imports verify: stage baseline build 1 at 1200 ms
+usage-imports verify: memory in baseline build 1 at 1210 ms: rss 412000000 bytes, peak 412000000 bytes; no child
+usage-imports verify: memory in baseline build 1 at 61210 ms: rss 415000000 bytes, peak 415000000 bytes; largest child 4242 lean rss 2100000000 bytes of 37 descendants
 usage-imports verify: baseline build 1: exit 0 in 1650000 ms; snapshot of 30214 files in 52000 ms; cone 8702 modules, 934 edited
 usage-imports verify: baseline build 2: exit 0 in 1610000 ms; snapshot of 30214 files in 51000 ms
 usage-imports verify: round 1 (removals): 934 tried, 934 edited, cone 8702 modules: builds exit 0/0 in 1600000/1590000 ms; snapshots in 52000/51000 ms
 usage-imports verify: round 1: 12 dropped
 usage-imports verify: restored build: exit 0 in 1620000 ms
+usage-imports verify: end: dropped in stage done at 8100000 ms
 ```
 
 A round's verdict is `passed`, `<n> invalid, as its two builds differ`, or `<n> dropped`, with `, the group split in
-halves` when nothing named a candidate (step 8). The verification file is written once, at the end.
+halves` when nothing named a candidate (step 8). The verification is written at the end; before it, the record of
+step 16.
 
 ### Output: the verification
 
@@ -707,7 +747,13 @@ halves` when nothing named a candidate (step 8). The verification file is writte
 
 - `status`: `verified` (exit 0), `dropped` (exit 1: some proposal dropped), `unverified` (exit 1: none dropped, and
   some left `unverified` by `--max-rounds` or `--scope`), or `invalid` (exit 2: an error, or a row with an `invalid`
-  proposal).
+  proposal). A record of a run that has not ended, or that an error or SIGTERM ended (step 16), is `{"version": 1,
+  "status": "incomplete", "reason": <why>, "rows": [], "errors": [{"module": null, "reason": <why>}], "run": ...}`
+  (exit 2 at its end), and `apply` refuses it.
+- `run`: `elapsedMs`, `stage` (the stage it was in; `done` in a verification), `signal` (`SIGTERM`, or `null`),
+  `peakRssBytes` (`verify`'s peak resident set) and `peakChildRssBytes` and `peakChild` (the largest resident set a
+  descendant was seen with, and its name), as of the memory lines so far; and `log`: `null` without `--log`, else
+  `{"path", "sha256", "lines"}`, the log when the record was written.
 - `scope`: `null` without `--scope`; else `specs` (the specs given, the positional targets included), `modules`
   (how many modules the scope holds), `targets` (each `{"package", "target"}`, sorted), `packages` (given whole), and
   `outside`, one entry per edited module the scope leaves `unverified`: `name`, `count` (its dependents outside the
@@ -731,8 +777,8 @@ halves` when nothing named a candidate (step 8). The verification file is writte
 - `compileEnvironment`: the environment of the baseline's compiles (step 5): each variable and the digest of its value,
   with the number of compiles that had it.
 - `inputs`: the manifest and the report, each by its path as given and its digest; and `files`, every file of the
-  workspace outside `.git`, `.jj` and `.lake` directories when `verify` began (tracked or not), by its path in the
-  workspace, with its digest.
+  workspace outside `.git`, `.jj` and `.lake` directories when `verify` began (tracked or not; not `verify`'s own
+  record and log), by its path in the workspace, with its digest.
 - `targets`: the targets given; `specs`: every target spec of the builds (step 2).
 - `baseline`: the exit codes of the baseline's two builds (`build`, `repeat`), the milliseconds of each build and of
   each snapshot after it (`ms`: `{"build": [..], "snapshot": [..]}`), the number of files of its snapshot and the
