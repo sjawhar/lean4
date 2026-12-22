@@ -178,6 +178,42 @@ tk_simp_insert_hit_s0() { tk_files 'simp [myH_eq2]' 'myF (myG 3) = 3'; }
 tk_simp_insert_hit_s1() { tk_z '@[simp high] theorem myF_myG2 (n : Nat) : myF (myG n) = myQ n := rfl'; }
 tk_simp_insert_hit_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
 
+# The simp set's name readers record the name they ask about (spec v24, "The running simp set is sealed"). B's goal
+# never meets `myH`, `myK` or `myQ`, so no query or erased check names them, and Z's change refers to no name B looked
+# up (a non-local attribute on a name B resolved compiles B anyway, through Z's `indirect` names): only the reader's
+# record makes Z's entry for that name compile B again, with the same value.
+# `tk_name_erase`: `simp +autoUnfold [-myH]` erases `myH` with `eraseCore`, which looks up `myH`'s equation list; Z
+# plants an equation list for `myH` with a metaprogram. `tk_name_converse`: `open NQ` activates A's scoped
+# `simp ←` entry for `myK_q` through `addSimpTheorem`, which asks whether the forward orientation is in the set
+# (`eraseIfExists`); Z gives `myK_q` the simp attribute. An entry for a name B never asked about keeps B
+# (`tk_name_erase_other`, `tk_name_converse_other`).
+tk_name_z() { printf 'import Lean\nimport T.A\ndef z0 : Nat := 0\n%s\n' "$1" > T/Z.lean; }
+tk_name_erase_s0() {
+  rd_package; tk_a; tk_name_z ''; tk_b 'simp (config := { autoUnfold := true }) [-myH]' 'myF (myG 3) = 3'
+}
+tk_name_erase_s1() { tk_name_z 'run_meta Lean.Meta.simpExtension.add (.toUnfoldThms `myH #[`myH_eq2])'; }
+tk_name_erase_c_check() { tk_reason; rd_built && rd_message 1; }
+tk_name_erase_other_s0() { tk_name_erase_s0; }
+tk_name_erase_other_s1() { tk_name_z 'run_meta Lean.Meta.simpExtension.add (.toUnfoldThms `myQ #[])'; }
+tk_name_erase_other_c_check() { tk_reason; tk_keep && rd_message 1; }
+tk_name_converse_s0() {
+  rd_package; tk_a; tk_z ''
+  printf 'theorem myK_q (n : Nat) : myK n 0 = myQ n := rfl\nnamespace NQ\nattribute [scoped simp ←] myK_q\nend NQ\n' \
+    >> T/A.lean
+  tk_b simp 'myF (myG 3) = 3' 'open NQ'
+}
+tk_name_converse_s1() { tk_z 'attribute [simp] myK_q'; }
+tk_name_converse_c_check() { tk_reason; rd_built && rd_message 1; }
+tk_name_converse_other_s0() { tk_name_converse_s0; }
+tk_name_converse_other_s1() { tk_z 'attribute [simp] myH_eq2'; }
+tk_name_converse_other_c_check() { tk_reason; tk_keep && rd_message 1; }
+# The import itself runs `addSimpTheorem` on every imported simp theorem; that fold is no read of B and records no name:
+# Z raises the priority of its own simp lemma, which B's queries never meet, and B is kept (`tk_name_fold`). Were the
+# fold recorded, B's record would name every imported simp lemma, and B would compile again.
+tk_name_fold_s0() { tk_files simp 'myF (myG 3) = 3' '@[simp low] theorem myQ_one : myQ 1 = 1 := rfl'; }
+tk_name_fold_s1() { tk_z '@[simp high] theorem myQ_one : myQ 1 = 1 := rfl'; }
+tk_name_fold_c_check() { tk_reason; tk_keep && rd_message 1; }
+
 # The same lemma under a constant B queries at the root but not at the first argument: `myF 0` against `myF (myG 3)`.
 # The strict query sees `myG` there, not the literal, so it cannot return the lemma, and the walk does not take the
 # literal child the lemma adds to `myF`'s node: B is kept, with the outputs of a fresh compile (`tk_simp_lit`; the
