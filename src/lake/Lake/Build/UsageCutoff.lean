@@ -1586,7 +1586,7 @@ builtin_initialize usageMemoPlant : Option FilePath ←
   return ((← IO.getEnv "LAKE_USAGE_MEMO_PLANT").filter (!·.isEmpty)).map FilePath.mk
 
 /-- The files beside a module's `.olean` that a binding of it reads (`readImportSidecarsOf?`). -/
-def plantedRecordExts : Array String := #["usepack", "usekey", "usage", "resolved"]
+def plantedRecordExts : Array String := #["usepack", "usekey", "usebind", "usage", "usage.private", "resolved"]
 
 /-- Under the planted defect (`usageMemoPlant`), `importArts` with each artifact of each module of `mods` (all of
 them, with `mods` empty) that has a copy replaced by the copy. -/
@@ -1934,6 +1934,9 @@ into the build directory, the cache's copy); for any other module, `olean`, the 
 to the handed bytes: a key is taken only if the `.olean` hash it records is the handed file's (`readImportUsage?`).
 -/
 def importRecordsOlean (m : Name) (olean : FilePath) : JobM FilePath := do
+  -- the planted defect of the memo's test hands a kept copy (`plantedArts`), whose records are copied beside it
+  if let some dir := usageMemoPlant then
+    if olean.parent == some (dir / m.toString) then return olean
   return match ← findModule? m with
     | some mod => mod.oleanFile
     | none => olean
