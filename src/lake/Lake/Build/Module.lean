@@ -1080,7 +1080,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       pureTrace input.header.isModule "isModule", pureTrace mod.name "Module.name",
       pureTrace mod.pkg.id? "Package.id?", pureTrace mod.leanArgs "Module.leanArgs",
       pureTrace mod.weakLeanArgs "Module.weakLeanArgs",
-      pureTrace (mkRelPathString (relPathFrom mod.pkg.dir input.path)) "Module.srcPath",
+      pureTrace (mkRelPathString (FilePath.join "." (relPathFrom mod.pkg.dir input.path))) "Module.srcPath",
       pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv"] ++ neededRaw ++
       listingTraces
     let cutoffTrace := usageCutoffTrace (← usageCutoffEnabled)
@@ -2679,10 +2679,9 @@ def Module.buildLean
       -- The compile's dependency file (`Lean.ReadRecord`)
       let leanReads := stage / "reads.lean.json"
       let args := args.push s!"--reads={leanReads}"
-      -- `lean` gets the source by its path relative to the package's directory, where it runs: the path it is given
-      -- is `Core.Context.fileName`, which compile-time code reads, so it is part of the key
-      -- (`Module.recFetchPreSetup`'s `Module.srcPath`), and it does not change when the workspace moves
-      let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
+      -- The `./` package-relative source name is `Core.Context.fileName` and part of the key
+      -- (`Module.srcPath`). Use `FilePath.join`: Lake's scoped `/` removes a leading `.`.
+      let relSrcFile := FilePath.join "." (relPathFrom mod.pkg.dir presetup.srcFile)
       let setup ← setup?.getDM (mkModuleSetup mod presetup)
       let finals := mod.mkArtifacts presetup.srcFile presetup.isModule
       let outputPaths : ModuleArtifacts := {finals with
@@ -3535,8 +3534,8 @@ with its local path as `path` and, when it has one, its executable bit as `execu
 inline and the client reads that `path` (`remoteInlineSourcePath`); otherwise `source?` turns by-path, so that the
 compile writes no usage key. The source is in the input root under two names when they differ, by path or inline
 alike: first `src/<Module/Path>.lean` (`remoteClientSrcPath`), by which the client finds the module's root and its
-declarations, then its path relative to the package's directory (`remoteSrcPath`), which `lean` is handed, so that
-`Core.Context.fileName` is a local compile's. An inline request also saves its by-path form in the source state, using the same
+declarations, then its path relative to the package's directory (`remoteSrcPath`), which `lean` is handed with a
+leading `./`, so that `Core.Context.fileName` is a local compile's. An inline request also saves its by-path form in the source state, using the same
 promoted inputs. Returns the request and the inputs that it takes by digest, each with its local path. It fails when
 one of its names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a module's or a
 package's name can make.
@@ -3589,7 +3588,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let mut argv := #[s!"{head.sysroot}/bin/lean"]
   argv := argv ++ mod.weakLeanArgs ++ mod.leanArgs
   if usage then argv := argv.push s!"--usage={remoteLibPath mod "usage"}"
-  argv := argv.push srcRel
+  argv := argv.push (mkRelPathString (FilePath.join "." (FilePath.mk srcRel)))
   argv := argv ++ #["-o", oleanRel, "-i", ileanRel]
   unless postpone do
     argv := argv ++ #["-c", cRel]
@@ -3752,7 +3751,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     exitCode := (if result.exitCode < 0 then 255 else result.exitCode.toNat).toUInt32
     stdout := result.stdout, stderr := result.stderr}
   try
-    withLogErrorPos <| logLeanOutput out (relPathFrom mod.pkg.dir presetup.srcFile)
+    withLogErrorPos <| logLeanOutput out (FilePath.join "." (relPathFrom mod.pkg.dir presetup.srcFile))
   catch e =>
     recordRemoteModule result.cached
     outcome.set run
@@ -5074,7 +5073,7 @@ def setupEditedModule
   let extraDepJob ← mod.lib.extraDep.fetch
   let directImports ← header.imports.mapM fun imp => do
     return ⟨imp, ← findModule? imp.module⟩
-  let fileName := mod.relLeanFile.toString
+  let fileName := (FilePath.join "." mod.relLeanFile).toString
   let localImports := directImports.filterMap (·.module?)
   let impInfoJob ← fetchImportInfo fileName mod.pkg.keyName mod.name header
     (allowNonModules := mod.allowNonModules)

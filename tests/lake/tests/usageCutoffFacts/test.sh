@@ -168,7 +168,7 @@ for r in $(seq 5); do
   (cd a && "$LAKE" build -v F) > fan.log 2>&1 && rc=0 || rc=$?
   test_exp $rc != 0
   no_match_text "Replayed F.I" fan.log
-  test_exp "$(grep -o 'error: F/I[0-9]*.lean' fan.log | sort -u | wc -l)" = 48
+  test_exp "$(grep -o 'error: \./F/I[0-9]*.lean' fan.log | sort -u | wc -l)" = 48
   printf 'def fv : Nat := 1\n' > a/F/Base.lean
   (cd a && test_run build F)
 done

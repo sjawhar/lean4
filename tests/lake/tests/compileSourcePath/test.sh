@@ -31,7 +31,7 @@ EOF
 }
 
 check() {  # check LOG: the four facts in a build's output
-  match_text "SRCPATH-FILE: src/T/N.lean" "$1"
+  match_text "SRCPATH-FILE: ./src/T/N.lean" "$1"
   match_text "SRCPATH-CWD-ABSOLUTE: true" "$1"
   match_text "SRCPATH-JOIN: true" "$1"
   match_text "SRCPATH-SIB: beside" "$1"
