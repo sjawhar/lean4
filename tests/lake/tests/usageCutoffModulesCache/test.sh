@@ -41,9 +41,10 @@ case_t21_index() {
   test_cmd cmp t21f/$OUT/N.olean t21t/$OUT/N.olean
 }
 
-# T22. An `import all` importee's `.olean.private` rewritten behind Lake's back (compiled from other contents, its
-# source and records as they were): under `--rehash` the importer, compiled against the old private part, is checked
-# against the new one, not against the old records, which its key binds to the old parts; it compiles and fails.
+# T22. An `import all` importee's outputs rewritten behind Lake's back (compiled from other contents, its source and
+# records as they were), with the artifact cache off and under `--rehash`: Lake reads them, finds other bytes than the
+# importee's trace, and compiles it again (Verification v44's fourth import-state case: an output rewritten at rest is
+# compiled, not replayed), so the importer is decided against the importee's own parts and the build succeeds.
 case_t22_tamper() {
   export LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$PWD/t22.cache"
   mkdir -p t22/T
@@ -55,8 +56,9 @@ case_t22_tamper() {
   printf 'module\ndef h : Nat := 2\npublic def x : Nat := 0\n' > t22/T/M.lean
   (cd t22 && "$LAKE" env lean T/M.lean -o $OUT/M.olean)
   printf 'module\ndef h : Nat := 1\npublic def x : Nat := 0\n' > t22/T/M.lean
-  test_err "error: T/N.lean" -d t22 --rehash build -v
-  no_match_text "Replayed T.N" produced.out
+  test_out "does not hold the bytes its trace records" -d t22 --rehash build -v
+  match_text "Built T.M" produced.out
+  no_match_text "error: T/N.lean" produced.out
 }
 
 all="t21_index t22_tamper"

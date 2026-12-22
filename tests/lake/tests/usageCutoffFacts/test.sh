@@ -430,14 +430,14 @@ test_exp $rc != 0
 match_text "Replayed C.X1" extra.log
 no_match_text "Replayed C.X2" extra.log
 match_text "C/X2.lean" extra.log
-# The text goes back to `(1)`, and Lake replays `C.PM` (its input trace matches again), so it keeps the outputs that
-# `lean -o` wrote from the `(2)` text: the IR is that compile's, not the one X1's key pins. A later decision on X1 then
-# compiles it for its pins, as it must (the outputs changed behind Lake's back). The test shows both: the replay, and
-# the IR bytes that differ.
+# The text goes back to `(1)`, and `C.PM`'s input trace matches again, but its outputs are the ones `lean -o` wrote
+# from the `(2)` text: Lake reads them, finds other bytes than its trace's, and compiles `C.PM` again (Verification
+# v44's fourth import-state case: an output rewritten at rest is compiled, not replayed), so the IR is again the one
+# X1's key pins.
 printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(1)\nend\n' > c/C/PM.lean
-lake_out -d c build -v C.PM
-match_text "Replayed C.PM" produced.out
-test_cmd_fails cmp pm.ir.0 c/.lake/build/lib/lean/C/PM.ir
+test_out "does not hold the bytes its trace records" -d c build -v C.PM
+match_text "Built C.PM" produced.out
+test_cmd cmp pm.ir.0 c/.lake/build/lib/lean/C/PM.ir
 
 # The walk is skipped only when every toolchain module it starts from was walked in full, also those that closure
 # modules import: `C.Z`'s check walks only `Init` (its closure gains a constant); `C.DN2`, checked after it (it waits
@@ -462,9 +462,8 @@ no_match_text "Replayed C.DN2" seeds.log
 
 # A closure module's `.usekey` that exists but cannot be read (here its pack has no read permission) fails the check
 # that binds it, with the read's error, which names the `.usekey`, once, as before the checks shared closure records: no
-# record of it is made or taken. The importer is `C.XU`, which imports `C.OU` alone: `C.X1` also loads the IR of the
-# `module` file `C.PM`, whose outputs the test rewrote above, and its key's pins on that IR make it compile before it
-# reads `C.OU`'s key.
+# record of it is made or taken. The importer is `C.XU`, which imports `C.OU` alone, so that no other import's check
+# runs before it reads `C.OU`'s key.
 if [ "$(id -u)" != 0 ]; then
   printf 'import C.OU\ndef xu : Nat := ou\n' > c/C/XU.lean
   (cd c && test_run build C.XU)

@@ -852,8 +852,10 @@ public def storedObj? (path : FilePath) (read? : Option FileObj) : BaseIO (Optio
 public inductive AtRest where
   /-- The bytes have the hash, and this is the object read. -/
   | same (obj : FileObj)
-  /-- The bytes do not have the hash (or the file cannot be read). -/
+  /-- The bytes do not have the hash (or the file is gone). -/
   | differs
+  /-- The file is there but cannot be read (e.g., no read permission): nothing is known of its bytes. -/
+  | unreadable
   /-- The file was not at rest around any read, or is racily clean for longer than Lake waits: nothing is known. -/
   | unsettled
 
@@ -869,7 +871,8 @@ public def readAtRest (path : FilePath) (hash : Hash) (text := false) : BaseIO A
     | .ok (some (_, h)) =>
       if h != hash then return .differs
       if let some obj := obj? then return .same obj
-    | _ => return .differs
+    | .ok none => return .differs
+    | .error _ => return .unreadable
     if attempt == 1 then break
     let .ok m ← path.metadata.toBaseIO | return .differs
     let left ← racyFor m
@@ -915,10 +918,13 @@ public def storeEntryStat (entry : FilePath) (read? : Option FileObj) : BaseIO U
   if let some dir := file.parent then discard <| (IO.FS.createDirAll dir).toBaseIO
   discard <| (IO.FS.writeFile file (entryStat m)).toBaseIO
 
-/-- `entryIntact`'s answer: the entry may be linked, holds other bytes, or is not settled enough to tell. -/
+/--
+`entryIntact`'s answer: the entry may be linked, holds other bytes, cannot be read, or is not settled enough to tell.
+-/
 public inductive EntryCheck where
   | intact
   | differs
+  | unreadable
   | unsettled
 
 /--
@@ -935,6 +941,7 @@ public def entryIntact (entry : FilePath) (hash : Hash) (text := false) : BaseIO
   match ← readAtRest entry hash text with
   | .same obj => storeEntryStat entry (some obj); return .intact
   | .differs => return .differs
+  | .unreadable => return .unreadable
   | .unsettled => return .unsettled
 
 /--
@@ -1183,6 +1190,8 @@ public def resolveArtifact
     | .differs =>
       let what ← describeQuarantine ws.lakeCache path descr.relPath.toString
       error s!"{path}: cached artifact does not match its content hash; {what}"
+    | .unreadable =>
+      error s!"{path}: cached artifact cannot be read; not restoring it"
     | .unsettled =>
       error s!"{path}: cached artifact changed within its file system's timestamp tick; not restoring it"
     return {descr, path, mtime, id? := ← fileId? path}

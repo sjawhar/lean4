@@ -2986,7 +2986,14 @@ def Module.lookupUsageIndex (mod : Module) (presetup : ModulePreSetup) (importAr
       try
         return some (← descrs.resolve none none)
       catch e =>
-        dropLogFrom e
+        -- A resolve that moved an entry to the quarantine (its stat was not the one stored with it, and its bytes are
+        -- not those its name records: `resolveArtifact`) names it, as the check of a restored file does
+        -- (`checkUsageIndexEntry`); any other failure skips the candidate quietly
+        let log ← takeLogFrom e
+        let quarantined (msg : String) := (msg.splitOn "cached artifact does not match its content hash").length > 1
+        for entry in log.entries do
+          if entry.level == .error && quarantined entry.message then
+            logWarning s!"usage index: {entry.message}"
         return none
     let some arts := arts? | return (none, false)
     let (some usage, some usekey) := (arts.usagePath?, arts.usekeyPath?) | return (none, false)
@@ -4051,6 +4058,16 @@ def stampLine (name : String) (m : IO.FS.Metadata) : String :=
   s!"{name} {m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec} {m.statusChanged.sec} \
     {m.statusChanged.nsec}"
 
+/--
+`stampLine`, but for a racily clean file (`isRacy`: its status changed within its file system's tick of the stamp) the
+status-change seconds are `racy`, so that the line matches no stat and the next check reads the file (git's racily
+clean entries): a write within the same tick could leave its stat as stamped.
+-/
+def stampLineMarked (name : String) (m : IO.FS.Metadata) : BaseIO String := do
+  if ← isRacy m then
+    return s!"{name} {m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec} racy {m.statusChanged.nsec}"
+  return stampLine name m
+
 /-- The lines of an outputs stamp (`stampLine`), by the name each begins with. -/
 def stampLines (stamp? : Option String) : Std.HashMap String String :=
   (stamp?.getD "").splitOn "\n" |>.foldl (init := {}) fun m l =>
@@ -4067,18 +4084,19 @@ read. With `hashFiles`, the stamp also records each output's `.hash` file, which
 `Module.computeArtifacts` reads, with its status-change time too.
 -/
 def Module.stampOutputFiles (mod : Module) (descrs : ModuleOutputDescrs)
-    (ok : ArtifactDescr → IO.FS.Metadata → JobM Bool) (hashFiles := false) :
+    (ok : ArtifactDescr → IO.FS.Metadata → JobM Bool) (hashFiles := false) (markRacy := false) :
     JobM (Option (String × Array (ArtifactDescr × FilePath × IO.FS.Metadata))) := do
+  let line (name : String) (m : IO.FS.Metadata) : BaseIO String :=
+    if markRacy then stampLineMarked name m else pure (stampLine name m)
   let mut stamp := ""
   let mut files := #[]
   for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
     let .ok m ← path.metadata.toBaseIO | return none
     unless (← ok descr m) do return none
-    stamp := stamp ++ stampLine descr.relPath.toString m ++ "\n"
+    stamp := stamp ++ (← line descr.relPath.toString m) ++ "\n"
     if hashFiles then
       let .ok h ← (FilePath.mk (path.toString ++ ".hash")).metadata.toBaseIO | return none
-      stamp := stamp ++ s!"{descr.relPath}.hash {h.device} {h.inode} {h.byteSize} {h.modified.sec} \
-        {h.modified.nsec} {h.statusChanged.sec} {h.statusChanged.nsec}\n"
+      stamp := stamp ++ (← line s!"{descr.relPath}.hash" h) ++ "\n"
     files := files.push (descr, path, m)
   return some (stamp, files)
 
@@ -4161,7 +4179,7 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
       -- Not the object the stamp stored (a link or an unlink since, a rewrite, or no stamp), or racily clean: Lake
       -- reads its bytes again, as git's index does for a file whose stat changed
       let atRest ← readAtRest path descr.hash
-      if atRest matches .unsettled then return none
+      if atRest matches .unsettled | .unreadable then return none
       let some obj := (match atRest with | .same o => some o | _ => none) | do
         -- Other bytes than the trace's: never adopted. Where the file is the cache entry (an output restored as a
         -- link of it), the entry holds them too, so it leaves the cache and no tree restores it; the module then
@@ -4217,13 +4235,13 @@ def Module.stampOutputDescrs (mod : Module) (descrs : ModuleOutputDescrs) (hashF
   if hashFiles then
     for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
       linkCacheEntry cache descr path
-  let some (stamp, files) ← mod.stampOutputFiles descrs (fun descr m => isCacheEntry cache descr m) hashFiles
+  -- A racily clean file (`isRacy`, e.g. just restored) could change within its tick with no change of its stat: its
+  -- line matches no stat (`stampLineMarked`), and the next check reads it
+  let some (stamp, files) ←
+      mod.stampOutputFiles descrs (fun descr m => isCacheEntry cache descr m) hashFiles (markRacy := true)
     | return
   if hashFiles then
     unless (← hashFilesHold files) do return
-  -- A racily clean file (`isRacy`, e.g. just restored) could change within its tick with no change of its stat: no
-  -- stamp, and the next build reads it
-  if ← files.anyM fun (_, _, m) => isRacy m then return
   setStamp mod.outputsStampFile mod.name.toString stamp
 
 /--
@@ -4251,10 +4269,12 @@ and stamped, so that the next build reads none; other bytes are never replayed: 
 removed, and the module compiles. Each output's `.hash` file, which `Module.computeArtifacts` trusts, must give the
 trace's hash; a missing one (as a restore from a cache that the package does not write leaves) is written from the
 trace once the output's bytes are read. A stat of each output and of its `.hash` file on each replay, and a read of
-each output whose stat changed, once after the compile that wrote it too. With `--rehash`, each output is read.
+each output whose stat changed, once after the compile that wrote it too. With `--rehash`, each output is read. A
+trace that describes no outputs (an older Lake's) is taken as it is.
 -/
 def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM Bool := do
-  let some descrs := savedTrace.moduleOutputDescrs? | return false
+  -- A trace of an older Lake describes no outputs, so nothing is checked against it (as before)
+  let some descrs := savedTrace.moduleOutputDescrs? | return true
   let descrs := {descrs with ltar? := none}
   let mut files? ← mod.stampOutputFiles descrs (fun _ _ => pure true) (hashFiles := true)
   if files?.isNone then
@@ -4283,7 +4303,7 @@ def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM Bool :=
       removeFileIfExists path
       clearFileHash path
       return false
-    | .unsettled => return false
+    | .unreadable | .unsettled => return false
   unless (← hashFilesHold files) do return false
   if stamp && !(← getNoBuild) then
     setStamp mod.outputsStampFile mod.name.toString now

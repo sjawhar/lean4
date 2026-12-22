@@ -82,19 +82,19 @@ rehash() { test_run build T --rehash; test_exp -d "$ARTS"; }
 away rehash
 
 # An output whose size changed (in place, so that it keeps its inode, with its modification time
-# set back; the cache's entries are read-only) is checked against the cache again, which records it
-# again
+# set back; the cache's entries are read-only) is read again: its bytes are not its trace's, and
+# the file is the cache's entry (a link of it), so the entry leaves the cache and the module compiles
+# again, with the bytes it builds
 test_run build T
 test_cmd cp -p $OLEAN orig.olean
 stamp get > before.stamp
 test_cmd chmod u+w $OLEAN
 { cat orig.olean; echo x; } > $OLEAN
 test_cmd touch -r orig.olean $OLEAN
-test_run build T
+test_out "T/A.olean' does not hold the bytes its trace records" build T
+match_text "Built T.A" produced.out
+test_cmd cmp orig.olean $OLEAN
 test_cmd test "$(stamp get | cksum)" != "$(cksum < before.stamp)"
-cat orig.olean > $OLEAN
-test_cmd touch -r orig.olean $OLEAN
-test_cmd chmod u-w $OLEAN
 
 # A build-directory output that is another file now (a copy with the same bytes, size and
 # modification time, as `cp -p` makes, and a second link) is checked against the cache again

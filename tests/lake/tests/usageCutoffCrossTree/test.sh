@@ -166,9 +166,10 @@ case3() {
   test_cmd cmp idx-before.txt idx-after.txt
 }
 
-# 4. A damaged candidate: its `.c` (checked after the restore), then, with a cache of its own, its `.olean` (bound
-# by the check), each replaced in the cache by other bytes. The entry is quarantined, and B builds; C, which does not
-# import B, hits in the same build.
+# 4. A damaged candidate: its `.c`, then, with a cache of its own, its `.olean`, each replaced in the cache by other
+# bytes. The lookup's resolve finds the entry's stat is not the one stored with it and reads it (Verification v44's
+# restorerewrite row), so the entry is quarantined, with a warning, before the candidate is parsed, and B builds; C,
+# which does not import B, hits in the same build.
 case4() {
   local round file art
   for round in c olean; do
@@ -187,7 +188,7 @@ case4() {
     jobhas Test.C "usage index: restored"
     jobhas Test.B "warning: usage index: $LAKE_CACHE_DIR/artifacts/$art"
     test_exp -f "$LAKE_CACHE_DIR/quarantine/$art.0"
-    jobhas Test.B "usage index: no match (1 candidates, 1 parsed, 1 fully checked"
+    jobhas Test.B "usage index: no match (1 candidates, 0 parsed, 0 fully checked"
     jobhas Test.B "Built Test.B"
     if [ $round = olean ]; then
       # the compile's `.olean` takes the quarantined entry's place, with the bytes it had
@@ -441,9 +442,9 @@ case10() {
   jobhas Test.B "usage index: restored"
 }
 
-# 12. A candidate whose cached `.olean` cannot be read when the check hashes it (here it has no read permission: the
-# file is there for the resolve, but its open fails, as it does for an entry another process deletes in between) is
-# a miss: B is compiled, and the build succeeds. C, in the same build, is restored.
+# 12. A candidate whose cached `.olean` cannot be read (here it has no read permission) is a miss: the resolve reads an
+# entry whose stat Lake did not store with it (Verification v44's restorerewrite row), cannot, and skips the candidate
+# without moving the entry, so B is compiled, and the build succeeds. C, in the same build, is restored.
 case12() {
   local art
   mkpkg f
@@ -457,17 +458,15 @@ case12() {
     edx t
     lake_out -d t build -v Test.B Test.C
     jobhas Test.C "usage index: restored"
-    jobhas Test.B "usage index: no match (1 candidates, 1 parsed, 1 fully checked"
+    jobhas Test.B "usage index: no match (1 candidates, 0 parsed, 0 fully checked"
     jobhas Test.B "Built Test.B"
   fi
   test_cmd chmod 444 "$art"
 }
 
-# 13. The pre-filter reads a candidate's compact usage record (`<name>.pre`, which the index writes beside the
-# compile's file), not its `.usage`: with the cached `.usage` (in the cached pack) replaced by bytes that do not parse,
-# the candidate still passes the pre-filter, and the check, which reads the `.usage` by the digest the key records,
-# rejects it, so B builds. (Reading the `.usage`, the pre-filter rejects it unchecked: `0 fully checked`.) C is
-# restored.
+# 13. A candidate whose cached pack holds a `.usage` replaced by bytes that do not parse: the resolve reads the pack's
+# entry, whose stat is not the one stored with it (Verification v44's restorerewrite row), finds other bytes than its
+# name records, and moves it to the quarantine before the pre-filter reads anything, so B builds. C is restored.
 case13() {
   local art
   mkpkg f
@@ -481,15 +480,15 @@ case13() {
   edx t
   lake_out -d t build -v Test.B Test.C
   jobhas Test.C "usage index: restored"
-  jobhas Test.B "usage index: no match (1 candidates, 1 parsed, 1 fully checked"
+  jobhas Test.B "warning: usage index: $art"
+  jobhas Test.B "usage index: no match (1 candidates, 0 parsed, 0 fully checked"
   jobhas Test.B "Built Test.B"
 }
 
 # 14. The same, for a candidate whose used constants carry names with numeric components: a private name
 # (`_private.<module>.0.Secret`) and a macro's hygienic one (`Hid._@.Test.A.<n>._hygCtx._hyg.3`), which the record
-# encodes through the name table's number branch. With the cached `.usage` (in the cached pack) replaced, only the
-# record can carry them, so the pre-filter passes the candidate to the check (which rejects it on the `.usage`)
-# exactly when they round-trip.
+# encodes through the name table's number branch. The cached `.usage` (in the cached pack) replaced, as in case 13,
+# the resolve quarantines the pack and B builds; the record's round trip is checked on the premise's pack.
 case14() {
   local art
   mkpkg f
@@ -507,7 +506,8 @@ case14() {
   edx t
   lake_out -d t build -v Test.B Test.C
   jobhas Test.C "usage index: restored"
-  jobhas Test.B "usage index: no match (1 candidates, 1 parsed, 1 fully checked"
+  jobhas Test.B "warning: usage index: $art"
+  jobhas Test.B "usage index: no match (1 candidates, 0 parsed, 0 fully checked"
   jobhas Test.B "Built Test.B"
 }
 
@@ -590,8 +590,9 @@ case20() {
 
 # 16. A restored pack must have the bytes its entry records, as each other restored file must (with the usage-cutoff
 # records it counts as an output, `Module.outputMismatches`): one whose `.resolved` is replaced in the cache by other
-# bytes (under a header that records them, so the pack reads as a pack) is quarantined, and B builds. The edit changes
-# the value of `x`, not what `X` provides, so B's check does not read the `.resolved`.
+# bytes (under a header that records them, so the pack reads as a pack) is quarantined by the resolve, before the
+# pre-filter (Verification v44's restorerewrite row), and B builds. The edit changes the value of `x`, not what `X`
+# provides, so B's check does not read the `.resolved`.
 case16() {
   local art
   mkpkg f
@@ -605,7 +606,7 @@ case16() {
   lake_out -d t build -v Test.B
   jobhas Test.B "warning: usage index: $LAKE_CACHE_DIR/artifacts/$art"
   test_exp -f "$LAKE_CACHE_DIR/quarantine/$art.0"
-  jobhas Test.B "usage index: no match (1 candidates, 1 parsed, 1 fully checked"
+  jobhas Test.B "usage index: no match (1 candidates, 0 parsed, 0 fully checked"
   jobhas Test.B "Built Test.B"
 }
 
@@ -655,9 +656,10 @@ case18() {
 
 # 19. Records the header cannot serve, read as the second candidate, after the first one's pre-filter filled the memo:
 # one of format 1 (no header, as Lake wrote them before format 2) and one cut short inside its header. The lookup
-# takes each through the whole pre-filter and restores B; the hit writes the format 1 record again in format 2. A
-# format 1 record still decodes: with the cached `.usage` (in the cached pack) replaced by bytes that do not parse, it
-# alone passes the candidate to the check (`1 fully checked`, as in case 13). An index file cut short is skipped.
+# takes each through the whole pre-filter and restores B; the hit writes the format 1 record again in format 2. With
+# the cached `.usage` (in the cached pack) of the format 1 candidate replaced by bytes that do not parse, the resolve
+# quarantines the pack before its record is read (Verification v44's restorerewrite row, as in case 13), and the other
+# candidate is parsed and rejected. An index file cut short is skipped.
 case19() {
   local d p1u p1 p3 g
   mkpkg f
@@ -690,7 +692,8 @@ EOF
     mkpkg t2
     edx t2 2
     lake_out -d t2 build -v Test.B
-    jobhas Test.B "usage index: no match (2 candidates, 2 parsed, 1 fully checked"
+    jobhas Test.B "warning: usage index: $LAKE_CACHE_DIR/artifacts/$p1u"
+    jobhas Test.B "usage index: no match (2 candidates, 1 parsed, 0 fully checked"
     jobhas Test.B "Built Test.B"
   fi
   # cut short inside its header, which counts more used modules than the file holds

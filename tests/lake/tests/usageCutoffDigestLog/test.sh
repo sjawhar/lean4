@@ -71,11 +71,12 @@ opened() { grep -E "open(at)?\(.*[\"/]$2\", O_RDONLY" "$1" || true; }
 # before_exec TRACE SRC -- the lines of TRACE before the first `execve` whose arguments name SRC
 before_exec() { awk -v s="$2" '/execve\(/ && index($0, s) { exit } { print }' "$1"; }
 
-# 1. A record of the log is taken only for the bytes it was made from. A second process's check of `P.M` hashes
-# `P/D.olean` and records it. Then `P/D.olean` gets other bytes of the same size in place, with its modification time
-# set back: inode, size and modification time are those of the record, only the status-change time differs. A new
-# process that checks `P.M` must see `sharedValue := 3`: `P.M` is compiled, and its proof fails, as it does from
-# scratch.
+# 1. A record of the log is never taken for other bytes than it was made from. A second process's check of `P.M`
+# hashes `P/D.olean` and records it. Then `P/D.olean` gets other bytes of the same size in place (those of
+# `sharedValue := 3`), with its modification time set back: inode, size and modification time are those of the record,
+# only the status-change time differs. A new process does not replay `P.D` on its trusted hash: it reads the file, finds
+# other bytes than `P.D`'s trace, and compiles `P.D` again from its source (Verification v44's fourth import-state
+# case), so `P.M` is decided against `P.D`'s own bytes, and its proof holds.
 case1() {
   mkalt
   mkpkg t
@@ -86,16 +87,15 @@ case1() {
   log_has t "P/D.olean"
   rewrite_d t
   ede t 2
-  test_status_out 1 "P/M.lean" -d t build -v P.R
-  no_match_text "Replayed P.M" produced.out
-  # from scratch: the same failure
-  mkpkg fresh
-  cp alt/P/D.lean fresh/P/D.lean
-  test_status_out 1 "P/M.lean" -d fresh build P.R
+  test_out "P/D.olean' does not hold the bytes its trace records" -d t build -v P.R
+  match_text "Built P.D" produced.out
+  no_match_text "P/M.lean:" produced.out
+  test_cmd cmp d-old.olean t/$OUT/D.olean
 }
 
 # 1b. A log cut in the middle of a record, or with bytes appended that are no record, breaks no build, and the
-# decisions it serves stay right: an unchanged `P.D` replays `P.M`, and a `P.D` rewritten in place compiles it.
+# decisions it serves stay right: an unchanged `P.D` replays `P.M`, and a `P.D` rewritten in place is compiled again
+# (as in case 1), so `P.M` holds.
 # A record whose digest is damaged is not taken either: `P.M` is replayed, not compiled against the damaged hash.
 case1b() {
   local size
@@ -121,8 +121,10 @@ case1b() {
     replays_m $damage 2
     rewrite_d $damage
     ede $damage 3
-    test_status_out 1 "P/M.lean" -d $damage build -v P.R
-    no_match_text "Replayed P.M" produced.out
+    test_out "P/D.olean' does not hold the bytes its trace records" -d $damage build -v P.R
+    match_text "Built P.D" produced.out
+    no_match_text "P/M.lean:" produced.out
+    test_cmd cmp d-old.olean $damage/$OUT/D.olean
   done
 }
 
