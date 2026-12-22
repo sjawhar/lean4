@@ -337,7 +337,7 @@ Topologically sorts the library dependency tree by name (`UsagePlan.loadOrder`).
 Libraries come *after* their dependencies.
 -/
 def mkLoadOrder (libs : Array Dynlib) (neutral := false) : FetchM (Array Dynlib) := do
-  let byPath (a b : Dynlib) := a.path.toString < b.path.toString
+  let byPath (a b : Dynlib) : Bool := decide (a.path.toString < b.path.toString)
   let order :=
     if neutral then
       UsagePlan.loadOrder (libs.qsort byPath) (·.path.toString)
