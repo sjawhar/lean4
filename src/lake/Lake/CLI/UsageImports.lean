@@ -1546,6 +1546,8 @@ structure Round where
   dropped : Array Name := #[]
   /-- Whether nothing named a candidate for what differs, so the group was split in halves. -/
   split : Bool := false
+  /-- The milliseconds of the round's two builds, and of the two snapshots after them. -/
+  ms : Array Nat × Array Nat := (#[], #[])
 
 def outputsJson (ds : Array (String × String)) : Json := Json.mkObj (ds.toList.map fun (k, d) => (k, .str d))
 
@@ -1558,7 +1560,8 @@ def Round.json (r : Round) : Json := Json.mkObj [
   ("differ", .arr <| r.differ.map (fun (m, ks, b) =>
       Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("blamed", namesJson b)]) ++
     r.differFiles.map fun (p, b) => Json.mkObj [("path", .str p), ("blamed", namesJson b)]),
-  ("dropped", namesJson r.dropped), ("split", toJson r.split)]
+  ("dropped", namesJson r.dropped), ("split", toJson r.split),
+  ("ms", Json.mkObj [("build", toJson r.ms.1), ("snapshot", toJson r.ms.2)])]
 
 /-- `st` with each of `names` that it does not hold given the state `s` and the reason `reason`. -/
 def markAll (st : Std.HashMap Name (String × String)) (names : Array Name) (s reason : String) :
@@ -1774,11 +1777,17 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   -- The sources of the edited modules in the last round whose builds held: what the verified rows certify
   let mut lastPass : Std.HashMap Name ByteArray := {}
   let mut errors : Array Problem := #[]
+  -- An action, and the milliseconds it took: each build's and each snapshot's, which the verification records
+  let timed {α : Type} (act : IO α) : IO (α × Nat) := do
+    let t ← IO.monoMsNow
+    let x ← act
+    return (x, (← IO.monoMsNow) - t)
+  let msJson (builds snaps : Array Nat) : Json := Json.mkObj [("build", toJson builds), ("snapshot", toJson snaps)]
   try
     restore
-    let rc0 ← build
+    let (rc0, b0) ← timed build
     if rc0 != 0 then throw <| IO.userError s!"the build without the proposals fails (exit {rc0})"
-    let base ← snapshotTree ws.root.dir
+    let (base, s0) ← timed (snapshotTree ws.root.dir)
     IO.FS.createDirAll (tmp / "base")
     for m in editedAll do
       unless base.contains (normPath (fileOf m "olean")) do
@@ -1788,10 +1797,11 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         if ← p.pathExists then IO.FS.writeBinFile (tmp / "base" / s!"{m}.{k}") (← IO.FS.readBinFile p)
     -- The baseline built again: a file that differs is not a function of the sources, and no proposal whose cone
     -- holds it can be certified
-    let rc1 ← build
-    let base2 ← snapshotTree ws.root.dir
+    let (rc1, b1) ← timed build
+    let (base2, s1) ← timed (snapshotTree ws.root.dir)
     let d0 ← diffSnapshots base base2 owners root #[] {} noHeader
     baseJson := Json.mkObj [("build", toJson rc0.toNat), ("repeat", toJson rc1.toNat), ("files", toJson base.size),
+      ("ms", msJson #[b0, b1] #[s0, s1]),
       ("tree", .str (treeDigest base)), ("modules", .arr <| cone.filterMap fun m =>
         let o := outputsIn base m
         if o.isEmpty then none else some (Json.mkObj [("name", nameJson m.name), ("outputs", outputsJson o)]))]
@@ -1842,10 +1852,11 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       let editedNow := plainNow ++ replNow.filter (!plainNow.contains ·)
       let coneNow := coneOf editedNow
       let n := rounds.size + 1
-      let rc ← build
-      let snap ← snapshotTree ws.root.dir
-      let rcR ← build
-      let snapR ← snapshotTree ws.root.dir
+      let (rc, bt) ← timed build
+      let (snap, st) ← timed (snapshotTree ws.root.dir)
+      let (rcR, btR) ← timed build
+      let (snapR, stR) ← timed (snapshotTree ws.root.dir)
+      let ms := (#[bt, btR], #[st, stR])
       let dR ← diffSnapshots snap snapR owners root #[] {} noHeader
       if rc != rcR || !dR.isEmpty then
         -- The round's two builds differ: nothing it compares means anything. The group's candidates whose cone holds
@@ -1884,7 +1895,8 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         let rest := group.filter (!inv.contains ·)
         queue := if rest.isEmpty then queue.extract 1 queue.size else queue.set! 0 rest
         rounds := rounds.push
-          { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), repeatDiff := dR, invalid := inv }
+          { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), repeatDiff := dR, invalid := inv,
+            ms := ms }
         continue
       let d ← diffSnapshots base snap owners root editedNow ignore sameHeader
       let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m =>
@@ -1898,7 +1910,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         accepted := accepted ++ group
         queue := queue.extract 1 queue.size
         rounds := rounds.push
-          { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), built := built }
+          { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), built := built, ms := ms }
         continue
       -- The modules of the build graph that differ blame the group's candidates of their closure (`blame`); what no
       -- candidate is named for (a file no module owns, a module outside the graph, a failed build with nothing that
@@ -1932,7 +1944,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         queue := #[rest] ++ queue
       rounds := rounds.push
         { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), built := built, differ := blamed,
-          differFiles := blamedFiles, dropped := drop, split := split }
+          differFiles := blamedFiles, dropped := drop, split := split, ms := ms }
     -- The original sources built again: every file as in the baseline, but those already seen to differ between two
     -- builds of the same sources
     restore
