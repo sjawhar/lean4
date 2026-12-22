@@ -1339,7 +1339,9 @@ The hash of `file`'s current bytes (`Lean.ModuleUsage.fileDigest`, 128 bits), ne
 `.hash` file: an `.olean` rewritten behind Lake's back (e.g., by `lean -o`) keeps its old `.hash`,
 and a usage-cutoff decision must see the new bytes. Taken from an earlier decision of the build, or from the
 workspace's stamped digest log that earlier Lake processes wrote (`BuildContext.digestLog`), only if the file's stamp
-(`Lean.ModuleUsage.fileStamp`) is the one recorded when those bytes were read (`BuildContext.fileDigests`). A hash
+(`Lean.ModuleUsage.fileStamp`: device, inode, size, modification and status-change times, and kind, the fields the
+identity of an import compares, `ModuleReads.stateOf`) is the one recorded when those bytes were read
+(`BuildContext.fileDigests`); each reuse stats the file. A hash
 computed here under a settled stamp goes to the build's memo, and to the log only if the stamp's file system sets
 status-change times itself (`Lean.ModuleUsage.stampsFine`, with a nonzero nanosecond field): on others (NFS, FUSE such
 as sshfs, which copies the modification time) a stamp can stay while the bytes change, or look older than the server's

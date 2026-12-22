@@ -93,8 +93,8 @@ opaque fileDigest (path : @& System.FilePath) : IO Digest
 opaque fileDigestOfBytes (bytes : @& ByteArray) : Digest
 
 /-- What a file system records of a file, besides its bytes, that every write to it, truncation of it or replacement
-of its path changes: its device and inode, its size, and its modification and status-change times in seconds and
-nanoseconds. -/
+of its path changes: its device and inode, its size, its modification and status-change times in seconds and
+nanoseconds, and its kind (`st_mode & S_IFMT`), as the identity of an import holds it (Lake's `ModuleReads.stateOf`). -/
 structure FileStamp where
   dev : UInt64
   ino : UInt64
@@ -103,6 +103,7 @@ structure FileStamp where
   mtimeNsec : UInt64
   ctimeSec : UInt64
   ctimeNsec : UInt64
+  kind : UInt64
   deriving BEq, Inhabited
 
 /-- The stamp of the file at `path` now, or `none` if it cannot be read (or on Windows). -/
