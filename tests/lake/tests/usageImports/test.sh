@@ -690,16 +690,16 @@ test_cmd $FIX expect nsenum-report.json findings 1 \
 
 # A module that gives a non-local attribute to a declaration a reader reads stays in its reach
 # (review-usage-imports-r4.md R4-1): T.PA and T.PB give `reclassified`, which T.PBase declares, instance priorities,
-# and T.PriorityUse and T.PriorityOne read T.PBase, so the givers in their closures stay, as reads, though nothing else
-# of them is read
+# and both readers read T.PBase. T.PriorityOne keeps T.PA, its only path to T.PA, though nothing else of T.PA is read;
+# T.PriorityUse reaches both through the umbrella, drops its edge to T.PB, and keeps the one to T.PA for the order
 test_cmd $FIX chunk chunk13.json T.PBase T.PA T.PB T.PUmb T.PriorityUse T.PriorityOne
 test_status 0 usage-imports project --manifest chunk13.json --out rs13.json
 test_cmd $FIX attributes rs13.json T.PA T.PBase
 test_cmd $FIX attributes rs13.json T.PB T.PBase
 test_cmd $FIX manifest prio.json T.PriorityUse,T.PriorityOne T.PBase T.PA T.PB T.PUmb T.PriorityUse T.PriorityOne
-test_status 0 usage-imports analyze --manifest prio.json --readsets rs13.json --out prio-report.json
-test_cmd $FIX expect prio-report.json clean 2 \
-  'T.PriorityUse keep=Lean/Lean/*,T.PA/T.PA/read,T.PB/T.PB/read,T.PUmb/T.PUmb/read' \
+test_status 1 usage-imports analyze --manifest prio.json --readsets rs13.json --out prio-report.json
+test_cmd $FIX expect prio-report.json findings 2 \
+  'T.PriorityUse remove=T.PB keep=Lean/Lean/*,T.PA/T.PA/order/T.PriorityUse,T.PUmb/T.PUmb/read' \
   'T.PriorityOne keep=T.PA/T.PA/read,Lean/Lean/*'
 
 # A genuine read of T.Deprecated's deprecation entry by the compile's own code: the filter takes every read of that
