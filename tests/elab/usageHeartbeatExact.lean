@@ -4,9 +4,11 @@ import Lean
 Usage recording leaves each command's heartbeats as they are (LINUX-2693's heartbeat-equality case, LINUX-4034's
 c-heartbeats). Each file of `files` is compiled with `LEAN_HEARTBEAT_REPORT=1` and `-DElab.async=false`, three times
 with usage recording off and three times with it on (`--usage`). For every command whose `.hbreport` row is the same
-in each side's three compiles, the two sides' rows must be the same. Each of these files had commands that
-made more or fewer heartbeats with recording on while the recorders allocated on the compile's own heap and kept
-references to its objects.
+in each side's three compiles, the two sides' rows must be the same; a row that differs there is compiled until each
+side has twelve compiles and judged as c-heartbeats judges it (`differing`), so a command with two values in repeated
+compiles cannot fail by landing on one value in each side's first three. Each of these files had commands that made
+more or fewer heartbeats with recording on while the recorders allocated on the compile's own heap and kept references
+to its objects.
 
 The plant: with `LEAN_USAGE_HB_PLANT=1`, every recorded read allocates one counted object more. At least one command
 that is the same in the three compiles without recording must then differ, so this comparison can fail.
@@ -48,21 +50,84 @@ def stable (runs : List (Std.HashMap String Nat)) : Std.HashMap String Nat :=
   | [] => {}
   | r :: rs => r.fold (init := {}) fun m k v => if rs.all (·[k]? == some v) then m.insert k v else m
 
+/-- Twice the median of `xs`: the sum of its middle two values, or twice its middle one. -/
+def twiceMedian (xs : List Nat) : Int :=
+  let s := xs.toArray.qsort (fun a b => decide (a < b))
+  let n := s.size
+  if n % 2 == 0 then ((s[n / 2 - 1]! + s[n / 2]! : Nat) : Int) else 2 * (s[n / 2]! : Int)
+
+/-- c-heartbeats' judgement of a command from its values with recording off, `xs`, and in the other setting, `ys`, both
+non-empty: whether it fails. Where each side is constant (an exact command) it fails if the two values differ; otherwise
+(a noisy command) if `d`, the median of `ys` minus the median of `xs`, exceeds its bound either way: the larger of twice
+the range of `xs` and 1 heartbeat. -/
+def fails (xs ys : List Nat) : Bool :=
+  if xs.all (· == xs.head!) && ys.all (· == ys.head!) then xs.head! != ys.head!
+  else
+    let spread := xs.foldl max 0 - xs.foldl min xs.head!
+    (twiceMedian ys - twiceMedian xs).natAbs > 2 * max (2 * spread) 1
+
+/-- The commands that differ between two settings of one file, judged as c-heartbeats judges them, each named with its
+values and `side`, the second setting's name. `as` and `bs` are compiles of the two settings (recording off first), and
+`a i` and `b i` make the `i`th compile of each. A command that is the same in each side's compiles of `as` and `bs` but
+differs between them is compiled until each side has twelve compiles: it fails if each side stays constant through all
+twelve, and where a side varies it is judged as a noisy command (`fails`), on twenty-four compiles a side if it exceeds
+its bound at twelve. A command with two values in repeated compiles, which address-sensitive work gives
+(`simprocEval3.lean`), can land on one value in each side's first three compiles. -/
+def differing (side : String) (a b : Nat → IO (Std.HashMap String Nat)) (as bs : Array (Std.HashMap String Nat)) :
+    IO (Array String) := do
+  let (x, y) := (stable as.toList, stable bs.toList)
+  let mut ks := x.toList.filterMap fun (k, v) => if (y[k]?.map (· != v)).getD false then some k else none
+  let mut as := as
+  let mut bs := bs
+  let mut out : Array String := #[]
+  for n in [12, 24] do
+    if ks.isEmpty then break
+    while as.size < n do as := as.push (← a as.size)
+    while bs.size < n do bs := bs.push (← b bs.size)
+    let mut over : List String := []
+    for k in ks do
+      let xs := as.toList.filterMap (·[k]?)
+      let ys := bs.toList.filterMap (·[k]?)
+      let exact := xs.all (· == xs.head!) && ys.all (· == ys.head!)
+      if fails xs ys then
+        if exact || n == 24 then
+          let vals (zs : List Nat) := if zs.all (· == zs.head!) then toString zs.head! else toString zs
+          out := out.push s!"{k}: {vals xs} off, {vals ys} {side}"
+        else over := k :: over
+    ks := over
+  return out
+
+/- `differing` on made-up compiles of one command whose value with recording off is 100. It must report the command
+where the other side gives 105 in every compile (a constant shift), and where, after three compiles of 104 against three
+of 100, it gives 104 and 105 in turn against 100 and 101 (a noisy shift past its bound of 2), but not where the other
+side gives 105 in its first three compiles only (a transient). -/
+#eval show IO Unit from do
+  let one (f : Nat → Nat) (i : Nat) : IO (Std.HashMap String Nat) :=
+    pure (({} : Std.HashMap String Nat).insert "1:0 c" (f i))
+  let reported (f g : Nat → Nat) : IO Bool := do
+    let as ← (List.range 3).toArray.mapM (one f)
+    let bs ← (List.range 3).toArray.mapM (one g)
+    return !(← differing "on" (one f) (one g) as bs).isEmpty
+  let steady ← reported (fun _ => 100) (fun _ => 105)
+  let noisy ← reported (fun i => if i < 3 then 100 else 100 + i % 2) (fun i => if i < 3 then 104 else 104 + i % 2)
+  let transient ← reported (fun _ => 100) (fun i => if i < 3 then 105 else 100)
+  IO.println s!"the judgement reports a constant and a noisy shift but not a transient one: \
+    {steady && noisy && !transient}"
+
 #eval show IO Unit from do
   let mut differ : Array String := #[]
   let mut planted := 0
   let mut compared := 0
   for file in files do
-    let off ← (List.range 3).mapM fun _ => rows file false
-    let on ← (List.range 3).mapM fun _ => rows file true
+    let off ← (List.range 3).toArray.mapM fun _ => rows file false
+    let on ← (List.range 3).toArray.mapM fun _ => rows file true
     let plant ← rows file true #[("LEAN_USAGE_HB_PLANT", some "1")]
-    let off := stable off
-    let on := stable on
-    for (k, v) in off.toList do
-      if let some w := on[k]? then
-        compared := compared + 1
-        if w != v then differ := differ.push s!"{file} {k}: {v} off, {w} on"
+    let stableOn := stable on.toList
+    for (k, v) in (stable off.toList).toList do
+      if stableOn.contains k then compared := compared + 1
       if plant[k]? != some v then planted := planted + 1
+    for d in ← differing "on" (fun _ => rows file false) (fun _ => rows file true) off on do
+      differ := differ.push s!"{file} {d}"
   IO.println s!"commands compared: {decide (compared ≥ 40)}"
   IO.println s!"commands whose heartbeats differ with recording on: {differ}"
   IO.println s!"the plant changes a command's heartbeats: {decide (planted > 0)}"
@@ -80,17 +145,20 @@ def refusedFiles : List String := ["simprocEval3.lean", "heartbeatReportProbe.le
   for file in refusedFiles do
     -- recording off with the reservation refused too, which changes nothing there but the address space the
     -- compile's heap gets: both sides then have the same, and a difference can come only from the recorders
-    let off := stable (← (List.range 3).mapM fun _ => rows file false #[refuse])
-    let refused := stable (← (List.range 3).mapM fun _ => rows file true #[refuse])
+    let offRun := fun (_ : Nat) => rows file false #[refuse]
+    let refusedRun := fun (_ : Nat) => rows file true #[refuse]
     -- the fallback acts only where recording is on: with it off, the switch changes nothing
-    let offFallback := stable (← (List.range 3).mapM fun _ => rows file false #[refuse, fallbackOn])
+    let offFallbackRun := fun (_ : Nat) => rows file false #[refuse, fallbackOn]
+    let off ← (List.range 3).toArray.mapM offRun
+    let refused ← (List.range 3).toArray.mapM refusedRun
+    let offFallback ← (List.range 3).toArray.mapM offFallbackRun
     let fallback ← rows file true #[refuse, fallbackOn]
-    for (k, v) in off.toList do
-      if let some w := refused[k]? then
-        if w != v then differ := differ.push s!"{file} {k}: {v} off, {w} refused"
-      if let some w := offFallback[k]? then
-        if w != v then offDiffer := offDiffer.push s!"{file} {k}: {v} off, {w} off with the fallback"
+    for (k, v) in (stable off.toList).toList do
       if fallback[k]? != some v then moved := moved + 1
+    for d in ← differing "refused" offRun refusedRun off refused do
+      differ := differ.push s!"{file} {d}"
+    for d in ← differing "off with the fallback" offRun offFallbackRun off offFallback do
+      offDiffer := offDiffer.push s!"{file} {d}"
   IO.println s!"commands whose heartbeats differ with the reservation refused: {differ}"
   IO.println s!"commands whose heartbeats the fallback changes with recording off: {offDiffer}"
   IO.println s!"the fallback in the compile's arenas changes a command's heartbeats: {decide (moved > 0)}"
