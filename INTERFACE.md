@@ -757,6 +757,92 @@ halves` when nothing named a candidate (step 8). The verification file is writte
 - `plant`: `null`, or `{"module": name, "detected": bool, "outputs": [kinds]}`.
 - `errors[]`: `{"module": name or null, "reason": text}`.
 
+## Split verification (contract, not yet built)
+
+The split runs `verify`'s builds on remote Jobs and keeps every decision in one coordinator process. It is the same
+verification: the same rules, the same verdicts, the same output, the same `apply`. It exists because a whole build
+of a large workspace (F0: at least 10,486 s past its cold build, section Limits) does not fit one Job's deadline once
+each round needs four builds. There is never a partial scope (`--scope` is refused) and never a hand verifier: every
+verdict comes from the coordinator's comparison of evidence the workers export.
+
+### Roles
+
+- The coordinator, `lake usage-imports verify --split <dir> --manifest <manifest.json> --report <report.json> --out
+  <verify.json> [--plant <module>] [--max-rounds <n>] [<target> ...]`, runs in a checkout of the workspace at the
+  commit to verify and builds nothing. It reads the build graph (step 1), freezes the inputs, and for each round
+  writes one work order, `<dir>/orders/<n>.json`. It reads the evidence for that order from
+  `<dir>/evidence/<n>.json`, judges it, and writes the next order or the verification. When the evidence of the
+  current order is missing, it exits 3 ("waiting for the evidence of order n"), and the driver runs the worker and
+  runs the coordinator again; the coordinator then derives the same orders 1..n again from the same inputs and the
+  evidence so far, and refuses (exit 2) an order file that differs from what it derives.
+- The worker, `lake usage-imports verify-worker --order <order.json> --out <evidence dir>`, runs in a remote Job, in a
+  checkout of the same commit with the same toolchain. It never decides a verdict; it builds and exports.
+- The driver (a Buck2 action, a script, a person's shell) moves orders and evidence between them and stores evidence
+  objects in a bucket whose objects are immutable (a generation each); it decides nothing.
+
+### The work order (frozen by the coordinator)
+
+```json
+{"version": 1, "order": 1, "of": "<sha256 of the coordinator's state before this order>",
+ "source": {"commit": "<40 hex digits>", "files": [{"path": "MachCSL/Foo.lean", "digest": "<sha256>:<size>"}],
+            "config": {"path": "lakefile.lean", "digest": "<sha256>:<size>"}},
+ "toolchain": {"githash": "<githash>", "files": [{"path": "bin/lean", "digest": "<sha256>:<size>"}]},
+ "environment": {"build": [{"name": "LAKE_USAGE_CUTOFF", "value": "false"}, ...],
+                 "inherited": [{"name": "HOME", "digest": "<sha256>:<size>"}], "lake": [{"name": "LEAN_PATH", ...}]},
+ "specs": ["@/MachCSL", "+MachCSL.Top"], "facets": [{"kind": ["module"], "facet": ["..."]}],
+ "cone": [["MachCSL", "Foo"]],
+ "batch": [{"name": ["MachCSL", "Foo"], "file": "MachCSL/Foo.lean", "before": "<sha256>:<size>",
+            "after": "<sha256>:<size>", "remove": [["MachCSL", "Spare"]], "add": []}],
+ "plant": null}
+```
+
+- `source`: the commit, the digest of every input file of the workspace (as `inputs.files`, section Output) and of
+  the root package's configuration file.
+- `toolchain`: the githash and the digests of `bin/lean`, `lake` and every `libleanshared` file.
+- `environment`: the variables the builds run with (`build`, by value), the inherited environment (by digest) and
+  Lake's own (`lake`), as the verification records them.
+- `specs` and `facets`: exactly what every build builds (step 2), and `cone`: the modules whose outputs every build
+  deletes first.
+- `batch`: one removal batch, the round's group of candidates (step 7): each edited source with its digest before and
+  after and the imports blanked and added, so that the edit is derived again (step 6) and checked against `after`.
+
+### The evidence (exported by the worker)
+
+The worker first checks its checkout against the order: every `source.files` and `config` digest, every toolchain
+digest, and every `environment` value or digest. A difference refuses the order (exit 2, naming the file or the
+variable) before any build. Then, under the supervisor (step 2), it runs five builds of `specs`, the cone deleted
+first each time: the baseline twice, the candidate (the batch's edits written and read back, step 6) twice, and the
+restored sources once, then the final read (step 10). It exports, for each of the five builds:
+
+- the complete native snapshot: every file of the workspace but in `.git` and `.jj`, by real path, with its digest,
+  exactly as `verify` takes it (step 3), and the snapshot's own digest;
+- the bytes of every edited module's `.olean`, `.ilean` and `.c` (for the header masking of step 4) and their digests;
+- the compile-environment records of every compile (`LAKE_COMPILE_ENV_DIR`), the supervisor's report of processes
+  left running, the exit code, and the times;
+
+and the final read's snapshot. `evidence/<n>.json` names each exported object by its bucket path, its generation and
+its SHA-256, and repeats the order's digest.
+
+### What the coordinator checks and decides
+
+Before it judges, the coordinator downloads every object the evidence names and refuses the evidence (exit 2, naming
+the object) when an object's generation or SHA-256 is not the named one, when the evidence repeats another order's
+digest, when a compile's environment is not the frozen one, when the worker's read of the frozen inputs differs from
+the order, or when an object a rule needs is missing. Then it applies `verify`'s rules unchanged to the evidence, as
+if it had built: the repeat rules (steps 5 and 7: the two baseline and the two candidate snapshots compared, what
+differs making the candidates whose cone holds it `invalid`), the comparison with the edited headers masked (step 4),
+the verdict and the blame (step 8), the phases (step 9), the restored build and the final read (step 10), the patches
+(step 11), the plant (step 12) and the round cap (step 13). The output is the verification of section Output, with
+`split`: each order's digest and each evidence object's path, generation and SHA-256. `apply` takes it as it takes any
+verification.
+
+### Acceptance
+
+- The coordinator refuses evidence whose object digest, generation, compile environment or frozen inputs differ from
+  the order's (a Lake test, one case each).
+- On a fixture, the split gives the same rows, states and patches as `verify` in one process.
+- On F0, the split reproduces the verdicts of the whole-F0 single-Job verify.
+
 ## `apply`
 
 `lake usage-imports apply --verification <verify.json>` writes the patch of every verified row of the verification,
