@@ -8,7 +8,7 @@ module
 prelude
 public import Lean.Elab.ElabRules
 public import Lean.Elab.Tactic.Simp
-import all Lean.Elab.Tactic.Simp  -- for the by-key context `mkSimpContextByKey`
+import all Lean.Elab.Tactic.SimpByKey  -- for the by-key context `mkSimpContextByKey`
 public import Lean.Meta.Tactic.TryThis
 public import Lean.LibrarySuggestions.Basic
 

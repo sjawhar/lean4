@@ -392,9 +392,9 @@ def allowed : List (Name × String) := [
     "records noteTreeKeyed (LINUX-4034); private, Grind/KeyedReads.lean:28-29"),
   -- the tactics that read a keyed index by key (LINUX-4034): each runs its simp or grind call with a state its private
   -- by-key reader made (noteTreeKeyed) and hands no state on, so its own code is the only reader of that state
-  (`Lean.Elab.Tactic.evalSimp, "runs simp with mkSimpContextByKey's context, Elab/Tactic/Simp.lean"),
-  (`Lean.Elab.Tactic.evalSimpAll, "runs simp_all with mkSimpContextByKey's context, Elab/Tactic/Simp.lean"),
-  (`Lean.Elab.Tactic.evalDSimp, "runs dsimp with mkSimpContextByKey's context, Elab/Tactic/Simp.lean"),
+  (`Lean.Elab.Tactic.evalSimp, "runs simp with mkSimpContextByKey's context, Elab/Tactic/SimpByKey.lean"),
+  (`Lean.Elab.Tactic.evalSimpAll, "runs simp_all with mkSimpContextByKey's context, Elab/Tactic/SimpByKey.lean"),
+  (`Lean.Elab.Tactic.evalDSimp, "runs dsimp with mkSimpContextByKey's context, Elab/Tactic/SimpByKey.lean"),
   (`Lean.Elab.Tactic.evalSimpTrace, "runs simp? with mkSimpContextByKey's context, Elab/Tactic/SimpTrace.lean"),
   (`Lean.Elab.Tactic.evalSimpAllTrace, "runs simp_all? with mkSimpContextByKey's context, Elab/Tactic/SimpTrace.lean"),
   (`Lean.Elab.Tactic.Simpa.evalSimpa, "runs simpa through evalSimpaCore, Elab/Tactic/Simpa.lean"),
