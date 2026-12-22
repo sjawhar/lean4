@@ -360,6 +360,103 @@ apply-mode)
   test_cmd test "$(stat -c %a T/Edit.lean)" = 600
   ;;
 
+# `--scope T`: T.Other is imported by U.Out, of the library U, outside the scope, so its proposal is `unverified`, and
+# the reason names U.Out and the count (the module U.Out and the library U); T.Edit, every dependent of which is in
+# the scope, is verified
+scope-importer)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  mkdir -p U
+  printf 'import T.Other\ndef outVal : Nat := otherVal\n' > U/Out.lean
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf '[[lean_lib]]\nname = "U"\nglobs = ["U.+"]\n' >> lakefile.toml
+  test_run build T U
+  test_cmd $FIX chunk chunk.json T.Base T.Edit T.Other T.Spare U.Out
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other T.Base T.Edit T.Other T.Spare U.Out
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json --scope T
+  test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=verified' 'T.Other remove=unverified' determinism=ok
+  test_cmd grep -F 'the module U.Out, outside the scope, depends on it (2 dependents outside the scope)' verify.json
+  test_cmd grep -F '"specs":["T"]' verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Other.lean
+  ;;
+
+# A custom target fed by T.Edit, in the scope (`--scope T`), is outside it: Lake cannot see what a custom target's build
+# reads, so T.Edit's proposal is `unverified`, the target named
+scope-target-outside)
+  base
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target stamp pkg : Unit := do
+  let some m ← findModule? `T.Edit | error "no T.Edit"
+  (← m.olean.fetch).mapM fun _ => do
+    IO.FS.createDirAll pkg.buildDir
+    IO.FS.writeFile (pkg.buildDir / "stamp.txt") "built"
+EOF
+  prepare T stamp -- T.Base T.Edit T.Spare
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json --scope T
+  test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=unverified' determinism=ok
+  test_cmd grep -F 'the target p/stamp, outside the scope, depends on it (1 dependents outside the scope)' verify.json
+  ;;
+
+# An executable whose root imports T.Edit is outside the scope `T`: T.Edit's proposal is `unverified`, the root module
+# and the executable both counted
+scope-exe-outside)
+  base
+  printf 'import T.Edit\ndef main : IO Unit := IO.println editVal\n' > Main.lean
+  toml
+  printf '[[lean_exe]]\nname = "app"\nroot = "Main"\n' >> lakefile.toml
+  prepare T app -- Main T.Base T.Edit T.Spare
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json --scope T
+  test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=unverified' determinism=ok
+  test_cmd grep -F 'the module Main, outside the scope, depends on it (2 dependents outside the scope)' verify.json
+  test_cmd grep -F '"lean_exe":1' verify.json
+  ;;
+
+# The same custom target in the scope (`--scope T --scope @/stamp`): built and compared; it writes the same file with
+# and without the edit, so T.Edit's proposal is verified
+scope-target-inside)
+  base
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target stamp pkg : Unit := do
+  let some m ← findModule? `T.Edit | error "no T.Edit"
+  (← m.olean.fetch).mapM fun _ => do
+    IO.FS.createDirAll pkg.buildDir
+    IO.FS.writeFile (pkg.buildDir / "stamp.txt") "built"
+EOF
+  prepare T stamp -- T.Base T.Edit T.Spare
+  rm -f .lake/build/stamp.txt
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json --scope T \
+    --scope @/stamp
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  test_cmd grep -F '"specs":["T","@/stamp"' verify.json
+  test_cmd test -e .lake/build/stamp.txt
+  ;;
+
+# The same executable in the scope (`--scope T --scope @/app`): built and compared; its binary links T.Edit's object,
+# which the edit changes, so T.Edit's proposal is dropped for the binary
+scope-exe-inside)
+  base
+  printf 'import T.Edit\ndef main : IO Unit := IO.println editVal\n' > Main.lean
+  toml
+  printf '[[lean_exe]]\nname = "app"\nroot = "Main"\n' >> lakefile.toml
+  prepare T app -- Main T.Base T.Edit T.Spare
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json --scope T \
+    --scope @/app
+  test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped' determinism=ok
+  test_cmd grep -F 'bin/app' verify.json
+  ;;
+
 # `--max-rounds N` bounds a run. With T.Other planted, its proposal is dropped in round 1 and T.Edit's is verified in
 # round 2; with one round, T.Edit's proposal, which no round decided, is `unverified`, never dropped
 max-rounds)

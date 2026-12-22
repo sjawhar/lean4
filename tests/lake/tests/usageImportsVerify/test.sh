@@ -14,6 +14,7 @@ ALL="$ALL file-output environment determinism patch mtime mtime-nosha duplicate-
 ALL="$ALL apply-readonly late-watcher delayed-writer outside-writer hardlink source-rewrite dynamic-env"
 ALL="$ALL apply-input foreign-trace generated rewrite-before-compile cross-package symlinked-srcdir symlinked-root"
 ALL="$ALL progress apply-temp-name apply-temp-symlink apply-mode apply-crash max-rounds"
+ALL="$ALL scope-importer scope-target-outside scope-exe-outside scope-target-inside scope-exe-inside"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do
