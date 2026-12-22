@@ -13,13 +13,18 @@ open Lake System Lean
 def check (ok : Bool) (what : String) : IO Unit :=
   unless ok do throw <| IO.userError s!"failed: {what}"
 
-/-- The verdict on a record of the entries `reads` (`#[spelling, op, phases, state, dev, ino, created, read]`). -/
+/-- The verdict on a record of the entries `reads` (`#[spelling, op, phases, state, dev, ino, created, read]`) of a
+compile of the toolchain this `lean` runs from (by its real paths, as Lake passes them). -/
 def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := do
+  let some sysroot := (← IO.appPath).parent.bind (·.parent) | throw <| IO.userError "no sysroot"
+  let real := (← IO.FS.realPath sysroot).toString
+  let ranFrom := #[real, (← IO.FS.realPath (sysroot / "lib" / "lean")).toString]
   let file := dir / "reads.json"
   IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson Lean.ReadRecord.version),
-    ("cwd", toJson dir.toString), ("reads", toJson reads)]
+    ("cwd", toJson dir.toString), ("sysroot", toJson real), ("libDir", toJson s!"{real}/lib/lean"),
+    ("reads", toJson reads)]
   let v ← ModuleReads.ofLeanRecord file
-    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false}
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom}
   return v.reads
 
 #eval show IO Unit from do
