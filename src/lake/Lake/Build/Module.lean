@@ -773,12 +773,19 @@ artifacts: a file that two artifacts of the build give different identities, or 
 def recordImportIds (arts : Array Artifact) : JobM Unit := do
   let cwd ← IO.currentDir
   let ctx ← getBuildContext
-  let record (m : Std.HashMap String (Option (UInt64 × UInt64))) (a : Artifact) :=
-    let k := handedName cwd a.path
+  -- Each with the state of the object at its path now, where that is the object the hash was taken from
+  let ids ← arts.mapM fun a => do
+    let some id := a.id? | return (a, none)
+    match ← a.path.metadata.toBaseIO with
+    | .ok m => return (a, if (m.device, m.inode) == id then some (id, stateOf m) else none)
+    | .error _ => return (a, none)
+  let record (m : Std.HashMap String (Option ((UInt64 × UInt64) × String)))
+      (x : Artifact × Option ((UInt64 × UInt64) × String)) :=
+    let k := handedName cwd x.1.path
     match m.get? k with
-    | none => m.insert k a.id?
-    | some prev => if prev == a.id? then m else m.insert k none
-  (ctx.importIds.atomically (modify fun m => arts.foldl record m) : BaseIO Unit)
+    | none => m.insert k x.2
+    | some prev => if prev == x.2 then m else m.insert k none
+  (ctx.importIds.atomically (modify fun m => ids.foldl record m) : BaseIO Unit)
 
 /-- The export info of the module `modName` from its source's trace, its `.olean` and its import info. -/
 def mkExportInfo (modName : Name) (srcTrace : BuildTrace) (olean : Artifact) (importInfo : ModuleImportInfo) :
@@ -2706,12 +2713,12 @@ def Module.buildLean
       let hashBefore (p : String) : Option Hash := (rawBefore.find? (·.1 == p)).bind (·.2)
       -- Each with the identity of the file whose hash the key holds
       let importIds ← ((← getBuildContext).importIds.atomically get :
-        BaseIO (Std.HashMap String (Option (UInt64 × UInt64))))
-      let mut imports : Std.HashMap String (Option (String × String)) := {}
+        BaseIO (Std.HashMap String (Option ((UInt64 × UInt64) × String))))
+      let mut imports : Std.HashMap String (Option (String × String × String)) := {}
       for (_, a) in setup.importArts do
         for part in a.toArrays do
           for p in part do
-            let id? := (importIds.get? (abs p)).join.map fun (d, i) => (toString d, toString i)
+            let id? := (importIds.get? (abs p)).join.map fun ((d, i), st) => (toString d, toString i, st)
             imports := imports.insert (abs p) id?
       let sysroot := abs (← getLeanSysroot)
       let roots := #[sysroot, (← IO.FS.realPath sysroot |>.toBaseIO).toOption.map (·.toString) |>.getD sysroot]

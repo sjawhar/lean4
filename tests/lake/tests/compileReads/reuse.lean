@@ -9,12 +9,26 @@ compile's removal of its own file at the name it allocated it at, and a failed r
 So must a create at a fixed name outside the stage whose inode, once the file is gone, a scratch output got back (a
 service compile's create of `data/made.txt` was keyed that way in CacheHitPerf's main-94e9b81d0235.ZUsJg4), and an open
 of a file the compile did not create whose inode is that of a file it allocated at a random name. And the identity Lake
-takes around a hash (`withFileId`) must be none when the file changed in place while it was read.
+takes around a hash (`withFileId`) must be none when the file changed in place while it was read, and an import
+artifact's open is keyed only by the object Lake hashed, by its state as well as its device and inode.
 -/
 open Lake System Lean
 
 def check (ok : Bool) (what : String) : IO Unit :=
   unless ok do throw <| IO.userError s!"failed: {what}"
+
+/-- The read verdict on a record of `reads` whose import artifacts are `imports`. -/
+def verdictWith (dir : FilePath) (reads : Array (Array String))
+    (imports : Std.HashMap String (Option (String × String × String))) : IO ReadVerdict := do
+  let some sysroot := (← IO.appPath).parent.bind (·.parent) | throw <| IO.userError "no sysroot"
+  let real := (← IO.FS.realPath sysroot).toString
+  let ranFrom := #[real, (← IO.FS.realPath (sysroot / "lib" / "lean")).toString]
+  let file := dir / "reads.json"
+  IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson Lean.ReadRecord.version),
+    ("cwd", toJson dir.toString), ("sysroot", toJson real), ("libDir", toJson s!"{real}/lib/lean"),
+    ("reads", toJson reads)]
+  ModuleReads.ofLeanRecord file
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom, imports}
 
 /-- The verdict on a record of the entries `reads` (`#[spelling, op, phases, state, dev, ino, created, read]`) of a
 compile of the toolchain this `lean` runs from (by its real paths, as Lake passes them). -/
@@ -64,4 +78,11 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
   check id?.isNone "a file changed in place while it was hashed has no identity"
   let (_, id?) ← withFileId f (IO.FS.readBinFile f)
   check id?.isSome "a file read at rest has its identity"
+  -- An import artifact whose inode came back as a later file's: the same device and inode, another state
+  let imp := (dir / "lib" / "A.olean").toString
+  let hashed : Std.HashMap String _ := ({} : Std.HashMap String _).insert imp (some ("7", "50", "file:100:1.000000001"))
+  let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:2.000000002", "7", "50", "", ""]] hashed
+  check (v.changed? == some imp) "an import's open of another object at its device and inode: not the key's file"
+  let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:1.000000001", "7", "50", "", ""]] hashed
+  check v.changed?.isNone "an import's open of the object Lake hashed: keyed"
   IO.println "ok"

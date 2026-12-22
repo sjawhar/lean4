@@ -176,18 +176,30 @@ def identityOf (path : String) : BaseIO (String × String) := do
   | .ok m => return (toString m.device, toString m.inode)
   | .error _ => return ("", "")
 
+/-- The state of an object as the runtime's read record writes it (`read_state` in `src/runtime/io.cpp`):
+`<kind>:<size>:<sec>.<nsec>` of its modification time, with the kind `file`, `dir`, `link` or `other`. -/
+public def stateOf (m : IO.FS.Metadata) : String :=
+  let kind := match m.type with
+    | .dir => "dir"
+    | .file => "file"
+    | .symlink => "link"
+    | _ => "other"
+  let ns := toString m.modified.nsec
+  s!"{kind}:{m.byteSize}:{m.modified.sec}.{"".pushn '0' (9 - ns.length)}{ns}"
+
 /--
 What Lake handed a compile, whose observations the key determines (`ModuleReads.classify`), all absolute and normalized:
 the files whose raw bytes the key hashes (the setup file, plugins, dynlibs, the `needs` files; on the build service,
 every file of the action's input root that Lake handed it); the import artifacts Lake builds and hands it, each with the
-device and inode of the file Lake took its hash from (`none` if unknown); the toolchain's directories (as spelled and by
+device, inode and state (`stateOf`) of the file Lake took its hash from (`none` if unknown: a later file of the same
+device and inode, whose inode came back, has another state); the toolchain's directories (as spelled and by
 their real paths), which the key covers by the toolchain's identity; the compile's stage directory, which Lake creates
 new for each compile, with its device and inode (none on the build service); and whether the usage cutoff is on, with
 which the key stands for each import's usage, not its bytes.
 -/
 public structure ReadInputs where
   raw : Std.HashSet String := {}
-  imports : Std.HashMap String (Option (String × String)) := {}
+  imports : Std.HashMap String (Option (String × String × String)) := {}
   roots : Array String := #[]
   stage : Option String := none
   stageId : Option (String × String) := none
@@ -375,9 +387,10 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
         else if let some hashed := inp.imports.get? p then
           if inp.cutoff && phases.contains 'c' then pure false
           else do
-            -- The object it reached is the one whose hash the key holds
+            -- The object it reached is the one whose hash the key holds: its device and inode, and its state, since an
+            -- inode can come back as a later file's
             if inp.identity then
-              unless hashed == some id do changed? := changed? <|> some p
+              unless hashed == some (dev, ino, state) do changed? := changed? <|> some p
             pure true
         else pure false
       | some p, "readdir" => pure <| match inp.listings.get? p with
