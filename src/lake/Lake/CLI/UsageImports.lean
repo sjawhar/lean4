@@ -12,6 +12,7 @@ import Lake.Build.Module
 import Lake.Config.LeanLib
 import Lake.Config.Module
 import Lake.Util.IO
+import Lake.Util.Git
 import Lean.Parser.Module
 import Lake.Build.UsageCutoff
 import Lake.Build.UsagePack
@@ -1452,6 +1453,23 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   for m in editedAll do originals := originals.insert m (← IO.FS.readBinFile ((srcOf[m]?).getD ⟨""⟩))
   let tmp ← IO.FS.createTempDir
   let lake ← IO.appPath
+  -- What the verification is of, for a pull request of a cut to cite: the workspace's commit, whether its tracked
+  -- files differed from it when `verify` began, and the digests of the toolchain that builds what it compares
+  let repo : GitRepo := ⟨ws.root.dir⟩
+  let commit? ← repo.getHeadRevision?
+  let dirty ← if commit?.isSome then repo.hasDiff else pure false
+  let install := ws.lakeEnv.lean
+  let mut toolchainFiles : Array (String × String) := #[]
+  for p in #[install.lean, lake] do
+    if ← p.pathExists then toolchainFiles := toolchainFiles.push (p.toString, fileDigestOf (← IO.FS.readBinFile p))
+  if ← install.leanLibDir.isDir then
+    for e in ← install.leanLibDir.readDir do
+      if e.fileName.startsWith "libleanshared" then
+        toolchainFiles := toolchainFiles.push (e.path.toString, fileDigestOf (← IO.FS.readBinFile e.path))
+  let sourceJson := Json.mkObj [("dir", .str ws.root.dir.toString),
+    ("commit", commit?.elim .null .str), ("dirty", .bool dirty)]
+  let toolchainJson := Json.mkObj [("githash", .str Lean.githash), ("sysroot", .str install.sysroot.toString),
+    ("files", .arr <| toolchainFiles.map fun (p, d) => Json.mkObj [("path", .str p), ("digest", .str d)])]
   -- One build of the targets, the cone deleted first, with no usage cutoff and no artifact cache
   let build : IO UInt32 := do
     for m in cone do
@@ -1609,6 +1627,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     if !errors.isEmpty then "invalid" else if whyPlain.isEmpty && whyRepl.isEmpty then "verified" else "dropped"
   let v := Json.mkObj [
     ("version", toJson 1), ("status", .str status), ("githash", .str Lean.githash),
+    ("source", sourceJson), ("toolchain", toolchainJson),
     ("targets", .arr (a.targets.map .str)), ("baseline", baseJson),
     ("rounds", .arr (rounds.map (·.json))),
     ("rows", .arr rowsJson),
