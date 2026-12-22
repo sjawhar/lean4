@@ -168,6 +168,9 @@ public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   uncovered : Array ModuleUsage.TreeUncovered
   /-- Each indexed extension the module read whole, with why (`Lean.ModuleUsage.WholeCause`). -/
   treeWhole : Array (Name × ModuleUsage.WholeCause)
+  /-- Each simproc of a library that ran in a keyed simp call (`[simproc, module]`, sorted by `Name.cmp` of the
+  simproc), which a decision of the cause `library-simproc` names. -/
+  librarySimprocs : Array (Name × Name) := #[]
   /-- Why each extra module was used (`[module, kind, declaration]`: kind `machinery`, `declaration`, `indirect` or
   `compiler-code`; the declaration anonymous unless the use was for one declaration's data). -/
   extraUses : Array (Name × String × Name)
@@ -298,7 +301,8 @@ def onlyKeys (keys : Array String) : Json → Bool
 reads, or `parseUsageSidecar` (`version`). -/
 def usageKeys : Array String := #["closure", "closureFlat", "closureParts", "digested", "digestedE", "exported",
   "extDecls", "extInsts", "extMods", "extScopes", "extTrees", "extra", "extraUses", "found", "foundAll", "foundE",
-  "headerDigest", "importedClosureParts", "importedClosures", "importedDigests", "imports", "indirect", "moduleDigest",
+  "headerDigest", "importedClosureParts", "importedClosures", "importedDigests", "imports", "indirect",
+  "librarySimprocs", "moduleDigest",
   "noskip", "own", "ownParts", "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE", "readHeaders",
   "readHeadersE", "readInstances", "readModules", "readModulesE", "readScopes", "readStates", "readTrees",
   "recorderHeapFailure", "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys",
@@ -372,6 +376,8 @@ public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
       treeQueries := ← ModuleUsage.TreeQueries.ofJson? (← j.getObjVal? "treeQueries")
       uncovered := ← (← j.getObjValAs? (Array Json) "uncovered").mapM ModuleUsage.TreeUncovered.ofJson?
       treeWhole := ← (← j.getObjValAs? (Array Json) "treeWhole").mapM ModuleUsage.treeWholeOfJson?
+      librarySimprocs := (← j.getObjValAs? (Array (SidecarName × SidecarName)) "librarySimprocs").map
+        fun (n, m) => (n.name, m.name)
       extraUses := ← (← j.getObjValAs? (Array Json) "extraUses").mapM fun r => do
         let #[m, k, d] ← r.getArr? | throw s!"expected an extra use, got {r.compress}"
         return ((← fromJson? (α := SidecarName) m).name, ← k.getStr?, (← fromJson? (α := SidecarName) d).name)
@@ -859,6 +865,8 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (imports, i) ← digest? b i
   let i ← lit? b i ",\"indirect\":".toUTF8
   let (indirect, i) ← arr? name? b i
+  let i ← lit? b i ",\"librarySimprocs\":".toUTF8
+  let (librarySimprocs, i) ← arr? (pair? name? name?) b i
   let i ← lit? b i ",\"moduleDigest\":".toUTF8
   let (moduleDigest, i) ← digest? b i
   let i ← lit? b i ",\"noskip\":".toUTF8
@@ -939,7 +947,7 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   return some {
     extDecls, extInsts, extMods, extScopes, extTrees, ownTheorems, headerDigest, found, foundAll
     readDecls, readHeaders, readInstances, readModules, readScopes, readStates, readTrees, treeQueries, uncovered
-    treeWhole
+    treeWhole, librarySimprocs
     noskip, recorderHeapFailure, moduleDigest, closure, closureParts, importedClosureParts, digested, importedClosures
     importedDigests, own, ownParts, used, usedParts, usedBodyReads, usedBodyRecorders
     extra := extra.map (·.1), extraUses, wholeConstructs

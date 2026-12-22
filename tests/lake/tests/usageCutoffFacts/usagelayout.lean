@@ -29,7 +29,8 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     a.ownParts.toList == b.ownParts.toList && a.usedParts == b.usedParts && a.usedBodyReads == b.usedBodyReads &&
     a.usedBodyRecorders == b.usedBodyRecorders &&
     a.resolvedAll == b.resolvedAll && a.providesDigest == b.providesDigest && a.provides == b.provides &&
-    a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups &&
+    a.indirect == b.indirect && a.librarySimprocs == b.librarySimprocs && a.specKeys == b.specKeys &&
+    a.specLookups == b.specLookups &&
     a.toOwnReadDigests == b.toOwnReadDigests && a.found == b.found && a.foundAll == b.foundAll &&
     a.readDecls == b.readDecls && a.readModules == b.readModules && a.readScopes == b.readScopes &&
     a.readStates == b.readStates && a.readInstances == b.readInstances && a.readHeaders == b.readHeaders &&
@@ -209,6 +210,9 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"importedDigests\":") id pair
   out := digestJsonInto (out ++ ",\"imports\":") rd
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
+  -- the library simprocs that ran, each with its module (LINUX-4034)
+  out := arrayJsonInto (out ++ ",\"librarySimprocs\":") (extra.zip indirect) fun acc (n, m) =>
+    (nameJsonInto ((nameJsonInto (acc.push '[') n).push ',') m).push ']'
   out := digestJsonInto (out ++ ",\"moduleDigest\":") md
   out := out ++ ",\"noskip\":" ++ toString (seed % 2 == 0)
   out := arrayJsonInto (out ++ ",\"own\":") own pair
