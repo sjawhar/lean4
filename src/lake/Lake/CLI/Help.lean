@@ -505,25 +505,30 @@ USAGE:
                              [--out <report.json>] [--report-only]
   lake usage-imports verify --manifest <manifest.json> --report <report.json>
                             --out <verify.json> [--plant <module>] [<target>...]
+  lake usage-imports apply --verification <verify.json>
 
 `project` turns the `.usage` and `.resolved` records of one chunk of modules,
 each bound to the digests its compile's DIGESTS gives, into a read-sets file.
 `analyze` proposes over all read sets and the header graph which imports each
 analyzed legacy module can drop, and which imports replace them. It reads no
-`.olean` but the toolchain's, and runs no build. `verify` builds the workspace
-with and without the report's proposals, compares every output, and keeps the
-proposals that change none but the edited headers. INTERFACE.md at the root of
-the Lean repository gives the files and the rule.
+`.olean` but the toolchain's, and runs no build. `verify` builds every target
+of the root package with and without the report's proposals, twice each,
+compares every file of the workspace, and keeps the proposals that change none
+but the edited headers. `apply` writes the patch of each verified proposal,
+once it checks that the source is the one `verify` edited. INTERFACE.md at the
+root of the Lean repository gives the files and the rule.
 
 EXIT CODES:
   0  project: every module projected; analyze: every analyzed module is clean
      (with --report-only, also when there are findings); verify: every
-     proposal verified
+     proposal verified; apply: every verified patch written
   1  analyze: findings, some module has a removal or a replacement; verify:
      some proposal dropped
   2  missing, invalid, stale or incomplete evidence, a bad argument, or (verify)
-     a failed build without the proposals, a build that does not repeat, or a
-     planted difference not seen"
+     a failed build without the proposals, a proposal that a build that does not
+     repeat makes invalid, two rows of one module, or a planted difference not
+     seen; (apply) a source that is not the one `verify` edited, or a
+     verification with errors"
 
 def helpComparator :=
 "Judge a solution against a challenge

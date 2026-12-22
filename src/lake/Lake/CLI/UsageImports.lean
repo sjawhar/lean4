@@ -8,7 +8,10 @@ prelude
 public import Init.System.IO
 public import Lake.Config.Workspace
 import Init.Data.String.Legacy
+import Lake.Build.InitFacets
 import Lake.Build.Module
+import Lake.Build.ModuleTimes
+import Lake.Config.LeanExe
 import Lake.Config.LeanLib
 import Lake.Config.Module
 import Lake.Util.IO
@@ -1228,35 +1231,184 @@ def Proposal.ofJson (j : Json) : Except String Proposal := do
       pure (some (dropped, adds))
   return { name, remove, replace }
 
-/-- The outputs `verify` compares, by kind, at the paths Lake builds them. -/
-def outputsOf (m : Module) : Array (String × FilePath) := #[
-  ("olean", m.oleanFile), ("olean.private", m.oleanPrivateFile), ("olean.server", m.oleanServerFile),
-  ("ilean", m.ileanFile), ("c", m.cFile), ("ir", m.irFile), ("ir.sig", m.irSigFile)]
+/-- How `verify` compares a file that a module owns, when its digest differs between two builds: `raw`, a difference;
+`header`, for a module whose source the edit changed, a difference unless the two files are the same but for that
+header (`sameButHeader`); `derived`, built from the module's `.c`, so for a module whose source the edit changed not
+compared, as its `.c` is; `skip`, Lake's bookkeeping of the build, which follows from the files compared. -/
+inductive Rule where
+  | raw | header | derived | skip
+  deriving BEq, Inhabited
 
-/-- Each module's outputs present, by kind, with their digests (`fileDigestOf`). -/
-abbrev Snapshot := Std.HashMap Name (Array (String × String))
+/-- The files Lake writes for module `m`, by kind, each with the rule `verify` compares it by. The trace counts by the
+compile's messages, its `log` field (`snapDigest`). -/
+def moduleFiles (m : Module) : Array (String × FilePath × Rule) := #[
+  ("olean", m.oleanFile, .header), ("ilean", m.ileanFile, .header), ("c", m.cFile, .header),
+  ("olean.private", m.oleanPrivateFile, .raw), ("olean.server", m.oleanServerFile, .raw), ("ir", m.irFile, .raw),
+  ("ir.sig", m.irSigFile, .raw), ("log", m.traceFile, .raw), ("usage", m.usageFile, .raw),
+  ("resolved", m.resolvedFile, .raw), ("usekey", m.usekeyFile, .raw), ("usepack", m.usepackFile, .raw),
+  ("c.o.export", m.coExportFile, .derived), ("c.o.noexport", m.coNoExportFile, .derived), ("bc", m.bcFile, .derived),
+  ("bc.o", m.bcoFile, .derived), ("dynlib", m.dynlibFile, .derived),
+  ("ir.trace", m.irTraceFile, .skip), ("setup.json", m.setupFile, .skip), ("irsetup.json", m.irSetupFile, .skip),
+  ("ltar", m.ltarFile, .skip)]
 
-/-- The digests of a file's bytes, by path, with the size and modification time the file had when it was read. -/
-abbrev DigestCache := Std.HashMap String (UInt64 × IO.FS.SystemTime × String)
+/-- `p` as `verify` keys the files of a snapshot: its components joined by `/`, without `.` or empty components but the
+leading one of an absolute path, so that the paths Lake gives and those of a walk of the workspace agree. -/
+def normPath (p : FilePath) : String :=
+  match p.components with
+  | "" :: rest => "/" ++ "/".intercalate (rest.filter fun c => c != "" && c != ".")
+  | cs => "/".intercalate (cs.filter fun c => c != "" && c != ".")
 
-/-- The outputs of `mods`, digested; a file whose size and modification time are those of `cache` keeps its digest. -/
-def snapshot (mods : Array Module) (cache : DigestCache) : IO (Snapshot × DigestCache) := do
+/-- The normalized path `p` relative to the normalized directory `root`, when it is under it. -/
+def relTo (root p : String) : String :=
+  if root.isEmpty then p
+  else if p.startsWith (root ++ "/") then (p.drop (root.length + 1)).copy
+  else p
+
+/-- Every regular file under `dir`, but in a directory whose name `skip` gives; a symbolic link is not followed. -/
+partial def walkFiles (dir : FilePath) (skip : String → Bool) (acc : Array FilePath := #[]) :
+    IO (Array FilePath) := do
+  let mut acc := acc
+  for e in ← dir.readDir do
+    match (← e.path.symlinkMetadata).type with
+    | .dir => unless skip e.fileName do acc ← walkFiles e.path skip acc
+    | .file => acc := acc.push e.path
+    | _ => pure ()
+  return acc
+
+/-- The digest a snapshot gives the file at `p`: of its bytes, or for a trace (`.trace`) that is JSON with a `log`
+field, of that field, the messages of the build that wrote it. -/
+def snapDigest (p : FilePath) : IO String := do
+  let bytes ← IO.FS.readBinFile p
+  if p.toString.endsWith ".trace" then
+    if let some text := String.fromUTF8? bytes then
+      if let .ok j := Json.parse text then
+        if let .ok log := j.getObjVal? "log" then
+          return fileDigestOf log.compress.toUTF8
+  return fileDigestOf bytes
+
+/-- Every file of a workspace but in `.git` and `.jj` directories, by normalized path (`normPath`), with its digest
+(`snapDigest`). Each snapshot reads every file again in full. -/
+abbrev Snapshot := Std.HashMap String String
+
+def snapshotTree (root : FilePath) : IO Snapshot := do
   let mut snap : Snapshot := {}
-  let mut cache := cache
+  for p in ← walkFiles root (fun n => n == ".git" || n == ".jj") do
+    snap := snap.insert (normPath p) (← snapDigest p)
+  return snap
+
+/-- The digest of a snapshot: of its paths, sorted, each with its digest, one per line. -/
+def treeDigest (s : Snapshot) : String :=
+  fileDigestOf ((s.toArray.qsort (·.1 < ·.1)).foldl (fun acc (p, d) => acc ++ p ++ " " ++ d ++ "\n") "").toUTF8
+
+/-- The files of the workspace that a module of the build graph owns, by normalized path, with the module, the kind
+of the file and its rule (`moduleFiles`); and the files `verify` never compares, which hold times: each package's stamp
+stores (`Module.sourceStampFile`) and the workspace's module-times record (`Lake.ModuleTimes`). -/
+structure Owners where
+  files : Std.HashMap String (Name × String × Rule) := {}
+  skipped : Std.HashSet String := {}
+
+def Owners.of (ws : Workspace) (mods : Array Module) : Owners := Id.run do
+  let mut files : Std.HashMap String (Name × String × Rule) := {}
   for m in mods do
-    let mut outs := #[]
-    for (k, p) in outputsOf m do
-      let .ok md ← p.metadata.toBaseIO | continue
-      let cached? := match cache[p.toString]? with
-        | some (size, time, d) => if size == md.byteSize && time == md.modified then some d else none
-        | none => none
-      let d ← match cached? with
-        | some d => pure d
-        | none => do pure (fileDigestOf (← IO.FS.readBinFile p))
-      cache := cache.insert p.toString (md.byteSize, md.modified, d)
-      outs := outs.push (k, d)
-    unless outs.isEmpty do snap := snap.insert m.name outs
-  return (snap, cache)
+    for (k, p, r) in moduleFiles m do
+      files := files.insert (normPath p) (m.name, k, r)
+  let mut skipped : Std.HashSet String := {}
+  for pkg in ws.packages do
+    for f in #["source.stamps", "outputs.stamps"] do
+      skipped := skipped.insert (normPath (pkg.buildDir / f))
+  for f in #[moduleTimesFileName, ⟨legacyModuleTimesFileName⟩] do
+    skipped := skipped.insert (normPath (ws.lakeDir / f))
+  return { files, skipped }
+
+/-- The differences between two snapshots: each module whose files differ, with their kinds (`missing` for an
+`.olean` of the first that the second lacks), and each other file that differs, by its path in the workspace. -/
+structure Diff where
+  modules : Array (Name × Array String) := #[]
+  files : Array String := #[]
+
+def Diff.isEmpty (d : Diff) : Bool := d.modules.isEmpty && d.files.isEmpty
+
+def Diff.json (d : Diff) : Array Json :=
+  d.modules.map (fun (m, ks) => Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str))]) ++
+    d.files.map fun p => Json.mkObj [("path", .str p)]
+
+/-- The differences of snapshot `b` from snapshot `a`, over every path of either but those of `ignore`, the stamp
+stores, and the hashes Lake writes beside a module's files: a module's file by its rule, where the modules of `edited`
+are those whose source the edit changed, and `sameHeader m k` compares a `header` file of kind `k` of module `m`. -/
+def diffSnapshots (a b : Snapshot) (o : Owners) (root : String) (edited : Array Name)
+    (ignore : Std.HashSet String) (sameHeader : Name → String → IO Bool) : IO Diff := do
+  let mut paths : Array String := #[]
+  for (p, _) in a do paths := paths.push p
+  for (p, _) in b do unless a.contains p do paths := paths.push p
+  let mut mods : Std.HashMap Name (Array String) := {}
+  let mut order : Array Name := #[]
+  let mut files : Array String := #[]
+  for p in paths.qsort (· < ·) do
+    if ignore.contains p || o.skipped.contains p then continue
+    let da := a[p]?
+    let db := b[p]?
+    if da == db then continue
+    match o.files[p]? with
+    | some (m, k, rule) =>
+      let ed := edited.contains m
+      let counts ← match rule with
+        | .skip => pure false
+        | .derived => pure !ed
+        | .header => if ed && da.isSome && db.isSome then (!·) <$> sameHeader m k else pure true
+        | .raw => pure true
+      if counts then
+        unless mods.contains m do order := order.push m
+        mods := mods.insert m (((mods[m]?).getD #[]).push (if k == "olean" && db.isNone then "missing" else k))
+    | none =>
+      unless p.endsWith ".hash" && o.files.contains (p.take (p.length - 5)).copy do
+        files := files.push (relTo root p)
+  let kinds := #["missing", "olean", "ilean", "c", "olean.private", "olean.server", "ir", "ir.sig", "log", "usage",
+    "resolved", "usekey", "usepack", "c.o.export", "c.o.noexport", "bc", "bc.o", "dynlib"]
+  let rank (k : String) : Nat := (kinds.findIdx? (· == k)).getD kinds.size
+  return { modules := order.map (fun m => (m, ((mods[m]?).getD #[]).qsort fun x y => rank x < rank y)), files }
+
+/-- The files of module `m` in snapshot `s` but those its rule skips, by kind, with their digests. -/
+def outputsIn (s : Snapshot) (m : Module) : Array (String × String) :=
+  (moduleFiles m).filterMap fun (k, p, r) => if r == .skip then none else (s[normPath p]?).map (k, ·)
+
+/-- The variables of this process's environment, sorted by name, each with the bytes of its value: from
+`/proc/self/environ`, or else from `env -0`. -/
+def processEnv : IO (Array (String × ByteArray)) := do
+  let bytes ← match ← (IO.FS.readBinFile ⟨"/proc/self/environ"⟩).toBaseIO with
+    | .ok b => pure b
+    | .error _ => do
+      let out ← IO.Process.output { cmd := "env", args := #["-0"] }
+      if out.exitCode != 0 then
+        throw <| IO.userError s!"cannot list the environment: `env -0` exits {out.exitCode}"
+      pure out.stdout.toUTF8
+  let mut out : Array (String × ByteArray) := #[]
+  let mut start := 0
+  for i in [0:bytes.size] do
+    if bytes[i]! == 0 then
+      let entry := bytes.extract start i
+      let mut eq := 0
+      while eq < entry.size && entry[eq]! != 61 do eq := eq + 1
+      if let some name := String.fromUTF8? (entry.extract 0 eq) then
+        out := out.push (name, entry.extract (eq + 1) entry.size)
+      start := i + 1
+  return out.qsort (·.1 < ·.1)
+
+/-- `n` without its prefix `p`: a facet's name without its kind. -/
+def dropNamePrefix (n p : Name) : Name :=
+  (n.components.drop p.components.length).foldl (· ++ ·) .anonymous
+
+/-- The patch of a verified row: its file, relative to the workspace; the digests of its source before and after the
+edit; the edit (`editSource`), its imports blanked and those added; and each line the edit changed. -/
+def patchJson (file : String) (orig edited : ByteArray) (remove add : Array Name) : Json :=
+  let lines (b : ByteArray) : Array String := (((String.fromUTF8? b).getD "").splitOn "\n").toArray
+  let a := lines orig
+  let e := lines edited
+  let changed := (List.range (max a.size e.size)).toArray.filterMap fun i =>
+    let x := a[i]?.getD ""
+    let y := e[i]?.getD ""
+    if x == y then none else some (Json.mkObj [("line", toJson (i + 1)), ("before", .str x), ("after", .str y)])
+  Json.mkObj [("file", .str file), ("before", .str (fileDigestOf orig)), ("after", .str (fileDigestOf edited)),
+    ("remove", namesJson remove), ("add", namesJson add), ("lines", .arr changed)]
 
 /-- The import commands of a header, each with the module it names and its byte range in the source. -/
 partial def importCommands (stx : Syntax) : Array (Name × Nat × Nat) :=
@@ -1267,10 +1419,11 @@ partial def importCommands (stx : Syntax) : Array (Name × Nat × Nat) :=
   else
     stx.getArgs.foldl (fun acc a => acc ++ importCommands a) #[]
 
-/-- The local build graph of the workspace: every module its libraries list, every module of `names` it builds, and
-every local module those import, transitively, as Lake finds them (`Workspace.findModule?`); with each module's imports
-as its source's header gives them. A library builds its roots' local imports though it does not list them, so the
-graph holds every importer that a build of the workspace's modules reaches, from any library's root. -/
+/-- The local build graph of the workspace: every module its libraries list, the root of every executable, every
+module of `names` it builds, and every local module those import, transitively, as Lake finds them
+(`Workspace.findModule?`); with each module's imports as its source's header gives them. A library builds its roots'
+local imports though it does not list them, so the graph holds every importer that a build of the workspace's modules
+reaches, from any library's or executable's root. -/
 def buildGraph (ws : Workspace) (names : Array Name) :
     IO (Array Module × Std.HashMap Name (Array Name)) := do
   let mut seen : Std.HashSet Name := {}
@@ -1281,6 +1434,10 @@ def buildGraph (ws : Workspace) (names : Array Name) :
         unless seen.contains m.name do
           seen := seen.insert m.name
           todo := todo.push m
+    for exe in pkg.leanExes do
+      unless seen.contains exe.root.name do
+        seen := seen.insert exe.root.name
+        todo := todo.push exe.root
   for n in names do
     unless seen.contains n do
       if let some m := ws.findModule? n then
@@ -1369,25 +1526,39 @@ def sameButHeader (mod : Name) (k : String) (a b tmp : FilePath) : IO Bool := do
   | "c" => return maskC (← IO.FS.readFile a) == maskC (← IO.FS.readFile b)
   | _ => return false
 
-/-- A round of `verify` (`INTERFACE.md`, section `verify`). -/
+/-- A round of `verify` (`INTERFACE.md`, section `verify`): the sources with the proposals of `edited`, built twice. -/
 structure Round where
   kind : String
   edited : Array Name
-  build : UInt32
+  /-- The exit codes of the round's two builds. -/
+  builds : UInt32 × UInt32
+  /-- What differs between the round's two builds, and the proposals that made invalid; such a round compares
+  nothing with the baseline. -/
+  repeatDiff : Diff := {}
+  invalid : Array Name := #[]
   built : Array (Name × Array (String × String)) := #[]
-  /-- Each module that differs, the output kinds that differ (`missing` for an `.olean` the build did not write), and
-  the modules whose proposals it blamed. -/
+  /-- Each module that differs from the baseline, the kinds of its files that differ, and the proposals it blamed. -/
   differ : Array (Name × Array String × Array Name) := #[]
+  /-- Each other file that differs from the baseline, and the proposals it blamed. -/
+  differFiles : Array (String × Array Name) := #[]
   dropped : Array Name := #[]
 
 def outputsJson (ds : Array (String × String)) : Json := Json.mkObj (ds.toList.map fun (k, d) => (k, .str d))
 
 def Round.json (r : Round) : Json := Json.mkObj [
-  ("kind", .str r.kind), ("edited", namesJson r.edited), ("build", toJson r.build.toNat),
+  ("kind", .str r.kind), ("edited", namesJson r.edited), ("build", toJson r.builds.1.toNat),
+  ("repeat", toJson r.builds.2.toNat), ("nondeterministic", .arr r.repeatDiff.json),
+  ("invalid", namesJson r.invalid),
   ("built", .arr <| r.built.map fun (m, ds) => Json.mkObj [("name", nameJson m), ("outputs", outputsJson ds)]),
-  ("differ", .arr <| r.differ.map fun (m, ks, b) =>
-    Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("blamed", namesJson b)]),
+  ("differ", .arr <| r.differ.map (fun (m, ks, b) =>
+      Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("blamed", namesJson b)]) ++
+    r.differFiles.map fun (p, b) => Json.mkObj [("path", .str p), ("blamed", namesJson b)]),
   ("dropped", namesJson r.dropped)]
+
+/-- `st` with each of `names` that it does not hold given the state `s` and the reason `reason`. -/
+def markAll (st : Std.HashMap Name (String × String)) (names : Array Name) (s reason : String) :
+    Std.HashMap Name (String × String) :=
+  names.foldl (fun st n => if st.contains n then st else st.insert n (s, reason)) st
 
 /-- The arguments of `verify`. -/
 structure VerifyArgs where
@@ -1411,14 +1582,16 @@ def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
     else parseVerifyArgs rest { a with targets := a.targets.push arg }
 
 /-- `lake usage-imports verify` in the workspace `ws` (`INTERFACE.md`, section `verify`): exit 0 when every proposal
-holds, 1 when one was dropped, 2 on bad evidence or arguments, a build without the proposals that fails, a build that
-does not repeat, or a planted difference not seen. The sources are restored on every exit. -/
+holds, 1 when one was dropped, 2 on bad evidence or arguments, a build without the proposals that fails, a proposal
+that a build that does not repeat makes invalid, or a planted difference not seen. The sources are restored on every
+exit. -/
 def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   let a ← IO.ofExcept <| parseVerifyArgs args {}
   let some manifestPath := a.manifest? | throw <| IO.userError "`verify` needs `--manifest <manifest.json>`"
   let some reportPath := a.report? | throw <| IO.userError "`verify` needs `--report <report.json>`"
   let some outPath := a.out? | throw <| IO.userError "`verify` needs `--out <verify.json>`"
-  -- The manifest's modules, which the build graph takes besides those the libraries list
+  -- The manifest's modules, which the build graph takes besides those the libraries and executables give
+  let manifestBytes ← IO.FS.readBinFile manifestPath
   let entries ← IO.ofExcept <| modulesOf "manifest" manifestPath (← readJsonFile "manifest" manifestPath)
   let mut manifestNames : Array Name := #[]
   for e in entries do
@@ -1453,31 +1626,54 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         seen := seen.insert x
         todo := todo ++ (graph[x]?).getD #[]
     return seen
-  -- The report's proposals
+  -- The proposals of `among` whose cone holds module `m`: those that are `m` or in its closure
+  let holding (m : Name) (among : Array Name) : Array Name :=
+    let cl := closureOf m
+    among.filter fun r => r == m || cl.contains r
+  -- The report's proposals, one row per module: a second row's edit of the same source would replace the first's,
+  -- and neither would be what a build verified
+  let reportBytes ← IO.FS.readBinFile reportPath
   let rj ← readJsonFile "report" reportPath
   match (rj.getObjValD "status").getStr? with
   | .ok "clean" | .ok "findings" => pure ()
   | _ => throw <| IO.userError s!"the report {reportPath} is neither clean nor findings"
   let rows ← IO.ofExcept <| (modulesOf "report" reportPath rj).bind (·.mapM Proposal.ofJson)
+  let mut rowNames : Std.HashSet Name := {}
+  for r in rows do
+    if rowNames.contains r.name then throw <| IO.userError s!"the report has two rows for {r.name}"
+    rowNames := rowNames.insert r.name
   if let some p := a.plant? then
     unless rows.any (·.name == p) do throw <| IO.userError s!"`--plant` names {p}, which is not a row of the report"
-  -- Each module's source, and the outputs Lake builds for it
-  let srcOf : Std.HashMap Name FilePath := mods.foldl (fun m x => m.insert x.name x.leanFile) {}
-  let outsOf : Std.HashMap Name (Array (String × FilePath)) :=
-    mods.foldl (fun m x => m.insert x.name (outputsOf x)) {}
+  -- Each module of the graph, its source, and the files Lake builds for it
+  let modOf : Std.HashMap Name Module := mods.foldl (fun m x => m.insert x.name x) {}
+  let srcOf (m : Name) : FilePath := ((modOf[m]?).map (·.leanFile)).getD ⟨""⟩
+  let fileOf (m : Name) (k : String) : FilePath :=
+    (((modOf[m]?).bind fun x => (moduleFiles x).find? (·.1 == k)).map (·.2.1)).getD ⟨""⟩
   let editedAll := (rows.filter fun r => !r.remove.isEmpty || r.replace.isSome || a.plant? == some r.name).map (·.name)
   for m in editedAll do
-    unless srcOf.contains m do throw <| IO.userError s!"the workspace has no module {m}, which the report edits"
-    unless graph.contains m do throw <| IO.userError s!"the build graph has no module {m}, which the report edits"
+    unless modOf.contains m do throw <| IO.userError s!"the build graph has no module {m}, which the report edits"
   let unionCone := coneOf editedAll
   let cone := mods.filter (unionCone.contains ·.name)
-  -- The cone's modules that no other module of the cone imports: built besides the targets, so that every importer of
-  -- an edited module is built and compared, whichever library reaches it
-  let coneTops := (cone.filter fun m => !((importers[m.name]?).getD #[]).any unionCone.contains).map
-    fun m => s!"+{m.name}"
+  -- What every build builds: the targets named, every target the root package declares, each custom facet of them
+  -- and of the cone's modules, and the cone's modules that no module of the cone imports, so that every importer of
+  -- an edited module is built and compared, whichever library or executable reaches it
+  let custom : Array (Name × Name) := ws.facetConfigs.foldl (init := #[]) fun acc k cfg =>
+    if initFacetConfigs.contains k || !cfg.buildable then acc else acc.push (cfg.kind, dropNamePrefix k cfg.kind)
+  let mut specs := a.targets
+  for d in ws.root.targetDecls do specs := specs.push s!"@/{d.name.toString (escape := false)}"
+  for (kind, facet) in custom do
+    let f := facet.toString (escape := false)
+    if kind == Module.facetKind then
+      for m in cone do specs := specs.push s!"+{m.name}:{f}"
+    else if kind == Package.facetKind then
+      specs := specs.push s!"@:{f}"
+    else
+      for d in ws.root.targetDecls do
+        if d.kind == kind then specs := specs.push s!"@/{d.name.toString (escape := false)}:{f}"
+  for m in cone do
+    unless ((importers[m.name]?).getD #[]).any unionCone.contains do specs := specs.push s!"+{m.name}"
   let mut originals : Std.HashMap Name ByteArray := {}
-  for m in editedAll do originals := originals.insert m (← IO.FS.readBinFile ((srcOf[m]?).getD ⟨""⟩))
-  let tmp ← IO.FS.createTempDir
+  for m in editedAll do originals := originals.insert m (← IO.FS.readBinFile (srcOf m))
   let lake ← IO.appPath
   -- What the verification is of, for a pull request of a cut to cite: the workspace's commit, whether its tracked
   -- files differed from it when `verify` began, and the digests of the toolchain that builds what it compares
@@ -1492,61 +1688,62 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     for e in ← install.leanLibDir.readDir do
       if e.fileName.startsWith "libleanshared" then
         toolchainFiles := toolchainFiles.push (e.path.toString, fileDigestOf (← IO.FS.readBinFile e.path))
-  let sourceJson := Json.mkObj [("dir", .str ws.root.dir.toString),
+  let sourceJson := Json.mkObj [("dir", .str (← IO.FS.realPath ws.root.dir).toString),
     ("commit", commit?.elim .null .str), ("dirty", .bool dirty)]
   let toolchainJson := Json.mkObj [("githash", .str Lean.githash), ("sysroot", .str install.sysroot.toString),
     ("files", .arr <| toolchainFiles.map fun (p, d) => Json.mkObj [("path", .str p), ("digest", .str d)])]
-  -- One build of the targets, the cone deleted first, with no usage cutoff and no artifact cache
+  -- The environment the builds run in: this process's variables, each by the digest of its value; those Lake gives
+  -- the processes it starts; and those `verify` sets for its builds: no usage cutoff, no artifact cache
+  let buildEnv : Array (String × Option String) :=
+    #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false")]
+  let varsJson (vs : Array (String × Option String)) : Json :=
+    .arr <| vs.map fun (k, v) => Json.mkObj [("name", .str k), ("value", v.elim .null .str)]
+  let envJson := Json.mkObj [
+    ("inherited", .arr <| (← processEnv).map fun (k, v) =>
+      Json.mkObj [("name", .str k), ("digest", .str (fileDigestOf v))]),
+    ("lake", varsJson ws.augmentedEnvVars), ("build", varsJson buildEnv)]
+  -- The inputs: the manifest, the report, and every file of the workspace outside `.git`, `.jj` and `.lake`
+  let root := normPath ws.root.dir
+  let fileJson (p d : String) : Json := Json.mkObj [("path", .str p), ("digest", .str d)]
+  let mut inputFiles : Array (String × String) := #[]
+  for p in ← walkFiles ws.root.dir (fun n => n == ".git" || n == ".jj" || n == ".lake") do
+    inputFiles := inputFiles.push (relTo root (normPath p), fileDigestOf (← IO.FS.readBinFile p))
+  let inputsJson := Json.mkObj [
+    ("manifest", fileJson manifestPath.toString (fileDigestOf manifestBytes)),
+    ("report", fileJson reportPath.toString (fileDigestOf reportBytes)),
+    ("files", .arr <| (inputFiles.qsort (·.1 < ·.1)).map fun (p, d) => fileJson p d)]
+  let tmp ← IO.FS.createTempDir
+  -- One build of `specs`, the cone's modules deleted first, with `buildEnv`
   let build : IO UInt32 := do
     for m in cone do
       removeFileIfExists m.traceFile
       m.clearOutputArtifacts
       m.clearOutputHashes
     let child ← IO.Process.spawn {
-      cmd := lake.toString, args := #["build"] ++ a.targets ++ coneTops, cwd := some ws.root.dir
-      env := #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false")] }
+      cmd := lake.toString, args := #["build"] ++ specs, cwd := some ws.root.dir, env := buildEnv }
     child.wait
-  -- The sources with the plain removals of `plain` and, on top of them, the replacements of `repl`
-  let writeSources (plain repl : Array Name) : IO Unit := do
+  -- The sources with the plain removals of `plain` and, on top of them, the replacements of `repl`; the bytes written
+  let writeSources (plain repl : Array Name) : IO (Std.HashMap Name ByteArray) := do
+    let mut wrote : Std.HashMap Name ByteArray := {}
     for r in rows do
       let some orig := originals[r.name]? | continue
       let doPlain := plain.contains r.name
       let doRepl := repl.contains r.name
       let bytes ← if !doPlain && !doRepl then pure orig else do
         let (dropped, adds) := if doRepl then r.replace.getD (#[], #[]) else (#[], #[])
-        editSource ((srcOf[r.name]?).getD ⟨""⟩) orig (r.remove ++ dropped) adds (doPlain && a.plant? == some r.name)
-      IO.FS.writeBinFile ((srcOf[r.name]?).getD ⟨""⟩) bytes
+        editSource (srcOf r.name) orig ((if doPlain then r.remove else #[]) ++ dropped) adds
+          (doPlain && a.plant? == some r.name)
+      IO.FS.writeBinFile (srcOf r.name) bytes
+      wrote := wrote.insert r.name bytes
+    return wrote
   let restore : IO Unit := do
-    for (m, bytes) in originals do IO.FS.writeBinFile ((srcOf[m]?).getD ⟨""⟩) bytes
-  let pathOf (m : Name) (k : String) : FilePath :=
-    ((((outsOf[m]?).getD #[]).find? (·.1 == k)).map (·.2)).getD (tmp / "none")
-  -- The modules whose outputs differ from `base`, with the kinds that differ, `edited` masked to their headers
-  let differsFrom (base snap : Snapshot) (edited : Array Name) (coneNow : Std.HashSet Name) :
-      IO (Array (Name × Array String)) := do
-    let mut out := #[]
-    let mut seen : Std.HashSet Name := {}
-    for (m, _) in base.toArray ++ snap.toArray do
-      if seen.contains m then continue
-      seen := seen.insert m
-      let b := (base[m]?).getD #[]
-      let s := (snap[m]?).getD #[]
-      let mut kinds := #[]
-      for (k, d) in b do
-        match s.find? (·.1 == k) with
-        | none => kinds := kinds.push (if k == "olean" then "missing" else k)
-        | some (_, d') =>
-          if d != d' then
-            let masked ← if edited.contains m && (k == "olean" || k == "ilean" || k == "c") then
-                sameButHeader m k (tmp / "base" / s!"{m}.{k}") (pathOf m k) tmp
-              else pure false
-            unless masked do kinds := kinds.push k
-      for (k, _) in s do
-        unless b.any (·.1 == k) do kinds := kinds.push k
-      if coneNow.contains m && !s.any (·.1 == "olean") && !kinds.contains "missing" then kinds := kinds.push "missing"
-      unless kinds.isEmpty do out := out.push (m, kinds)
-    return out
+    for (m, bytes) in originals do IO.FS.writeBinFile (srcOf m) bytes
+  let owners := Owners.of ws mods
+  let ignore : Std.HashSet String := editedAll.foldl (fun s m => s.insert (normPath (srcOf m))) {}
+  let sameHeader (m : Name) (k : String) : IO Bool := sameButHeader m k (tmp / "base" / s!"{m}.{k}") (fileOf m k) tmp
+  let noHeader (_ : Name) (_ : String) : IO Bool := pure false
   -- Of the modules that differ, those none of whose closure differs: each blames itself, when it is one of the
-  -- candidates, else the candidates of its closure, or every candidate when it is outside the manifest
+  -- candidates, else the candidates of its closure, or every candidate when it is outside the build graph
   let blame (differ : Array (Name × Array String)) (candidates : Array Name) :
       Array (Name × Array String × Array Name) :=
     let differing := differ.map (·.1)
@@ -1558,29 +1755,63 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         else if candidates.contains d then (d, ks, #[d])
         else (d, ks, candidates.filter cl.contains)
   let mut rounds : Array Round := #[]
-  -- Why each module's plain removals, or its replacement, were dropped
-  let mut whyPlain : Std.HashMap Name String := {}
-  let mut whyRepl : Std.HashMap Name String := {}
+  -- The state of each proposal that is not verified, `dropped` or `invalid`, with the reason: its plain removals,
+  -- and its replacement
+  let mut plainState : Std.HashMap Name (String × String) := {}
+  let mut replState : Std.HashMap Name (String × String) := {}
+  -- What differed between two builds of the same sources, where
+  let mut nondet : Array Json := #[]
+  let mut nondetModules : Std.HashSet Name := {}
+  let mut nondetFiles : Std.HashSet String := {}
+  let mut detBuild : UInt32 := 0
   let mut baseJson := Json.null
   let mut plantSeen : Option (Array String) := none
-  let mut determinism : UInt32 × Array (Name × Array String) := (0, #[])
+  -- The sources of the edited modules in the last round whose builds held: what the verified rows certify
+  let mut lastPass : Std.HashMap Name ByteArray := {}
+  let mut errors : Array Problem := #[]
   try
     restore
     let rc0 ← build
     if rc0 != 0 then throw <| IO.userError s!"the build without the proposals fails (exit {rc0})"
-    let (base, cache0) ← snapshot mods {}
-    baseJson := Json.mkObj [("build", toJson rc0.toNat), ("modules", .arr <| mods.filterMap fun m =>
-      (base[m.name]?).map fun ds => Json.mkObj [("name", nameJson m.name), ("outputs", outputsJson ds)])]
+    let base ← snapshotTree ws.root.dir
     IO.FS.createDirAll (tmp / "base")
     for m in editedAll do
-      unless ((base[m]?).getD #[]).any (·.1 == "olean") do
+      unless base.contains (normPath (fileOf m "olean")) do
         throw <| IO.userError s!"the build did not build {m}, which the report edits: name targets that build it"
       for k in #["olean", "ilean", "c"] do
-        let p := pathOf m k
+        let p := fileOf m k
         if ← p.pathExists then IO.FS.writeBinFile (tmp / "base" / s!"{m}.{k}") (← IO.FS.readBinFile p)
-    let mut cache := cache0
+    -- The baseline built again: a file that differs is not a function of the sources, and no proposal whose cone
+    -- holds it can be certified
+    let rc1 ← build
+    let base2 ← snapshotTree ws.root.dir
+    let d0 ← diffSnapshots base base2 owners root #[] {} noHeader
+    baseJson := Json.mkObj [("build", toJson rc0.toNat), ("repeat", toJson rc1.toNat), ("files", toJson base.size),
+      ("tree", .str (treeDigest base)), ("modules", .arr <| cone.filterMap fun m =>
+        let o := outputsIn base m
+        if o.isEmpty then none else some (Json.mkObj [("name", nameJson m.name), ("outputs", outputsJson o)]))]
+    if rc1 != 0 then
+      detBuild := rc1
+      let reason := s!"the build without the proposals does not repeat: its second build exits {rc1}"
+      plainState := markAll plainState editedAll "invalid" reason
+      replState := markAll replState editedAll "invalid" reason
+    for (m, ks) in d0.modules do
+      nondet := nondet.push <| Json.mkObj
+        [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str "baseline")]
+      nondetModules := nondetModules.insert m
+      let reason := s!"the outputs of {m} differ between two builds of the same sources \
+        ({", ".intercalate ks.toList})"
+      plainState := markAll plainState (holding m editedAll) "invalid" reason
+      replState := markAll replState (holding m editedAll) "invalid" reason
+    for p in d0.files do
+      nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str "baseline")]
+      nondetFiles := nondetFiles.insert p
+      let reason := s!"the file {p} differs between two builds of the same sources"
+      plainState := markAll plainState editedAll "invalid" reason
+      replState := markAll replState editedAll "invalid" reason
     -- Rounds: the plain removals first, then the replacements on top of those that hold
-    let mut plain := (rows.filter fun r => !r.remove.isEmpty || a.plant? == some r.name).map (·.name)
+    let mut plain := (rows.filter fun r =>
+      (!r.remove.isEmpty || a.plant? == some r.name) && !plainState.contains r.name).map (·.name)
     let mut repl : Array Name := #[]
     let mut kind := "removals"
     repeat
@@ -1588,85 +1819,168 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       if candidates.isEmpty then
         if kind == "removals" then
           kind := "replacements"
-          repl := (rows.filter fun r => r.replace.isSome && !whyPlain.contains r.name).map (·.name)
+          repl := (rows.filter fun r =>
+            r.replace.isSome && !plainState.contains r.name && !replState.contains r.name).map (·.name)
           continue
         else break
-      writeSources plain repl
-      let rc ← build
-      let (snap, c) ← snapshot mods cache
-      cache := c
+      let wrote ← writeSources plain repl
       let editedNow := plain ++ repl.filter (!plain.contains ·)
       let coneNow := coneOf editedNow
-      let differ ← differsFrom base snap editedNow coneNow
-      let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m => (snap[m.name]?).map (m.name, ·)
+      let n := rounds.size + 1
+      let rc ← build
+      let snap ← snapshotTree ws.root.dir
+      let rcR ← build
+      let snapR ← snapshotTree ws.root.dir
+      let dR ← diffSnapshots snap snapR owners root #[] {} noHeader
+      if rc != rcR || !dR.isEmpty then
+        -- The round's two builds differ: nothing it compares means anything. The candidates whose cone holds what
+        -- differs are invalid (every candidate, when what differs is not a module of a candidate's cone), and the
+        -- round runs again without them
+        let mut why : Std.HashMap Name String := {}
+        if rc != rcR then
+          if detBuild == 0 then detBuild := if rcR != 0 then rcR else rc
+          for r in candidates do
+            unless why.contains r do
+              why := why.insert r s!"round {n}: its two builds exit {rc} and {rcR}"
+        for (m, ks) in dR.modules do
+          nondet := nondet.push <| Json.mkObj
+            [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str s!"round {n}")]
+          nondetModules := nondetModules.insert m
+          for r in holding m candidates do
+            unless why.contains r do
+              why := why.insert r s!"round {n}: the outputs of {m} differ between two builds of the same sources \
+                ({", ".intercalate ks.toList})"
+        for p in dR.files do
+          nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str s!"round {n}")]
+          nondetFiles := nondetFiles.insert p
+          for r in candidates do
+            unless why.contains r do
+              why := why.insert r s!"round {n}: the file {p} differs between two builds of the same sources"
+        if why.isEmpty then
+          for r in candidates do why := why.insert r s!"round {n}: its two builds differ outside its candidates' cones"
+        let inv := candidates.filter why.contains
+        for r in inv do
+          let reason := (why[r]?).getD ""
+          if kind == "removals" then
+            plainState := markAll plainState #[r] "invalid" reason
+            replState := markAll replState #[r] "invalid" reason
+            plain := plain.filter (· != r)
+          else
+            replState := markAll replState #[r] "invalid" reason
+            repl := repl.filter (· != r)
+        rounds := rounds.push
+          { kind := kind, edited := editedNow, builds := (rc, rcR), repeatDiff := dR, invalid := inv }
+        continue
+      let d ← diffSnapshots base snap owners root editedNow ignore sameHeader
+      let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m =>
+        let o := outputsIn snap m
+        if o.isEmpty then none else some (m.name, o)
       if let some p := a.plant? then
-        if rounds.isEmpty then plantSeen := some (((differ.find? (·.1 == p)).map (·.2)).getD #[])
-      if rc == 0 && differ.isEmpty then
-        rounds := rounds.push { kind, edited := editedNow, build := rc, built }
+        if plantSeen.isNone && plain.contains p then
+          plantSeen := some (((d.modules.find? (·.1 == p)).map (·.2)).getD #[])
+      if rc == 0 && d.isEmpty then
+        lastPass := wrote
+        rounds := rounds.push { kind := kind, edited := editedNow, builds := (rc, rcR), built := built }
         if kind == "removals" then
           kind := "replacements"
-          repl := (rows.filter fun r => r.replace.isSome && !whyPlain.contains r.name).map (·.name)
+          repl := (rows.filter fun r =>
+            r.replace.isSome && !plainState.contains r.name && !replState.contains r.name).map (·.name)
           continue
         else break
-      let blamed := blame differ candidates
+      let blamed := blame d.modules candidates
       let mut drop := blamed.foldl (init := #[]) fun acc (_, _, bs) => bs.foldl (init := acc) fun acc b =>
         if acc.contains b then acc else acc.push b
+      -- A file outside the graph's modules blames every candidate: nothing says which edit wrote it
+      let blamedFiles := d.files.map (·, candidates)
+      unless d.files.isEmpty do drop := candidates
       if drop.isEmpty then drop := candidates
-      let n := rounds.size + 1
-      for d in drop do
-        let reason := match blamed.find? fun (_, _, bs) => bs.contains d with
+      for x in drop do
+        let reason := match blamed.find? fun (_, _, bs) => bs.contains x with
           | some (m, ks, _) => s!"round {n}: the outputs of {m} differ ({", ".intercalate ks.toList})"
-          | none => s!"round {n}: the build failed (exit {rc}) with no output that differs"
+          | none => match d.files[0]? with
+            | some p => s!"round {n}: the file {p} differs"
+            | none => s!"round {n}: the build failed (exit {rc}) with no output that differs"
         if kind == "removals" then
-          unless whyPlain.contains d do whyPlain := whyPlain.insert d reason
+          plainState := markAll plainState #[x] "dropped" reason
+          replState := markAll replState #[x] "dropped" reason
         else
-          unless whyRepl.contains d do whyRepl := whyRepl.insert d reason
-      rounds := rounds.push { kind, edited := editedNow, build := rc, built, differ := blamed, dropped := drop }
+          replState := markAll replState #[x] "dropped" reason
+      rounds := rounds.push
+        { kind := kind, edited := editedNow, builds := (rc, rcR), built := built, differ := blamed,
+          differFiles := blamedFiles, dropped := drop }
       if kind == "removals" then plain := plain.filter (!drop.contains ·)
       else repl := repl.filter (!drop.contains ·)
-    -- The determinism control: the original sources, the cone built again, every output as in the baseline
+    -- The original sources built again: every file as in the baseline, but those already seen to differ between two
+    -- builds of the same sources
     restore
-    let rc ← build
-    let (snap, _) ← snapshot mods cache
-    determinism := (rc, ← differsFrom base snap #[] unionCone)
+    let rc3 ← build
+    let snap3 ← snapshotTree ws.root.dir
+    let d3 ← diffSnapshots base snap3 owners root #[] {} noHeader
+    if rc3 != 0 then
+      if detBuild == 0 then detBuild := rc3
+      errors := errors.push { module? := none, reason := s!"the build without the proposals fails after the rounds \
+        (exit {rc3})" }
+    let newMods := d3.modules.filter fun (m, _) => !nondetModules.contains m
+    let newFiles := d3.files.filter (!nondetFiles.contains ·)
+    for (m, ks) in newMods do
+      nondet := nondet.push <| Json.mkObj
+        [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str "restored")]
+    for p in newFiles do
+      nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str "restored")]
+    unless newMods.isEmpty && newFiles.isEmpty do
+      errors := errors.push { module? := none, reason := s!"the build without the proposals does not repeat after \
+        the rounds: {newMods.size} modules and {newFiles.size} other files differ from the first one" }
   finally
     restore
     IO.FS.removeDirAll tmp
-  let rowsJson := rows.map fun r =>
-    let remove := if r.remove.isEmpty then "none" else if whyPlain.contains r.name then "dropped" else "verified"
-    let replace := if r.replace.isNone then "none"
-      else if whyPlain.contains r.name || whyRepl.contains r.name then "dropped" else "verified"
-    Json.mkObj [("name", nameJson r.name), ("remove", .str remove), ("replace", .str replace),
-      ("dropped", ((whyPlain[r.name]?) <|> (whyRepl[r.name]?)).elim .null .str)]
-  let mut errors : Array Problem := #[]
-  if determinism.1 != 0 || !determinism.2.isEmpty then
-    errors := errors.push { module? := none, reason := s!"the build without the proposals does not repeat: its \
-      exit is {determinism.1} and {determinism.2.size} modules differ from the first one" }
+  -- Each row, its states and its patch: the edit the last round whose builds held wrote, derived again from the
+  -- original source and the row, which must give the same bytes
+  let stateOf (st : Std.HashMap Name (String × String)) (has : Bool) (n : Name) : String :=
+    if !has then "none" else ((st[n]?).map (·.1)).getD "verified"
+  let mut rowsJson : Array Json := #[]
+  let mut states : Array String := #[]
+  for r in rows do
+    let remove := stateOf plainState (!r.remove.isEmpty) r.name
+    let replace := stateOf replState r.replace.isSome r.name
+    states := states.push remove |>.push replace
+    let reason := ((plainState[r.name]?).map (·.2)) <|> ((replState[r.name]?).map (·.2))
+    let mut patch := Json.null
+    if remove == "verified" || replace == "verified" then
+      let (dropped, adds) := if replace == "verified" then r.replace.getD (#[], #[]) else (#[], #[])
+      let rm := (if remove == "verified" then r.remove else #[]) ++ dropped
+      let orig := (originals[r.name]?).getD .empty
+      match lastPass[r.name]? with
+      | none => errors := errors.push (.of r.name "no round whose builds held edited it, yet its row is verified")
+      | some built =>
+        if (← editSource (srcOf r.name) orig rm adds false) != built then
+          errors := errors.push (.of r.name "its verified edit is not the source the round whose builds held built")
+        else patch := patchJson (relTo root (normPath (srcOf r.name))) orig built rm adds
+    rowsJson := rowsJson.push <| Json.mkObj [("name", nameJson r.name), ("remove", .str remove),
+      ("replace", .str replace), ("reason", reason.elim .null .str), ("patch", patch)]
   let mut plantJson := Json.null
   if let some p := a.plant? then
     let ks := plantSeen.getD #[]
-    let detected := !ks.isEmpty && whyPlain.contains p
+    let detected := !ks.isEmpty && (plainState[p]?).any (·.1 == "dropped")
     plantJson := Json.mkObj [("module", nameJson p), ("detected", toJson detected), ("outputs", .arr (ks.map .str))]
     unless detected do
       errors := errors.push (.of p "the comparison did not see the declaration planted in it")
   let status :=
-    if !errors.isEmpty then "invalid" else if whyPlain.isEmpty && whyRepl.isEmpty then "verified" else "dropped"
+    if !errors.isEmpty || states.contains "invalid" then "invalid"
+    else if states.contains "dropped" then "dropped" else "verified"
   let v := Json.mkObj [
     ("version", toJson 1), ("status", .str status), ("githash", .str Lean.githash),
-    ("source", sourceJson), ("toolchain", toolchainJson),
-    ("targets", .arr (a.targets.map .str)), ("baseline", baseJson),
+    ("source", sourceJson), ("toolchain", toolchainJson), ("environment", envJson), ("inputs", inputsJson),
+    ("targets", .arr (a.targets.map .str)), ("specs", .arr (specs.map .str)), ("baseline", baseJson),
     ("rounds", .arr (rounds.map (·.json))),
     ("rows", .arr rowsJson),
-    ("determinism", Json.mkObj [("build", toJson determinism.1.toNat),
-      ("differ", .arr <| determinism.2.map fun (m, ks) =>
-        Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str))])]),
+    ("determinism", Json.mkObj [("build", toJson detBuild.toNat), ("differ", .arr nondet)]),
     ("plant", plantJson),
     ("errors", .arr (errors.map (·.toJson)))]
   IO.FS.writeFile outPath (v.compress ++ "\n")
   for e in errors do IO.eprintln s!"usage-imports verify: {e.module?.getD .anonymous}: {e.reason}"
   for r in rows do
-    if let some reason := (whyPlain[r.name]?) <|> (whyRepl[r.name]?) then
-      IO.eprintln s!"usage-imports verify: {r.name}: dropped: {reason}"
+    if let some (s, reason) := (plainState[r.name]?) <|> (replState[r.name]?) then
+      IO.eprintln s!"usage-imports verify: {r.name}: {s}: {reason}"
   return if status == "invalid" then 2 else if status == "dropped" then 1 else 0
 
 /-- Runs `lake usage-imports verify <args>` in the workspace `ws` and returns its exit code. Any error of the command
@@ -1676,6 +1990,44 @@ public def verify (ws : Workspace) (args : List String) : IO UInt32 := do
   catch e =>
     IO.eprintln s!"error: lake usage-imports verify: {e}"
     return 2
+
+/-- `lake usage-imports apply --verification <verify.json>` (`INTERFACE.md`, section `apply`): writes the patch of every
+verified row of the output of `verify`, and nothing else. Each is checked first: its file must be the source `verify`
+edited (its `before` digest), and the edit, derived again (`editSource`), must give the source the round whose builds
+held built (its `after` digest). Nothing is written unless every patch checks, and a verification with errors certifies
+no edit. -/
+def runApply (path : FilePath) : IO UInt32 := do
+  let v ← readJsonFile "verification" path
+  let ex {α : Type} (e : Except String α) : IO α := IO.ofExcept e
+  unless (← ex ((field v "version").bind (·.getNat?))) == 1 do
+    throw <| IO.userError s!"{path} is not a version 1 verification"
+  unless (← ex ((field v "errors").bind (·.getArr?))).isEmpty do
+    throw <| IO.userError s!"the verification {path} has errors, so it certifies no edit"
+  let dir : FilePath := ⟨← ex ((field v "source").bind (field · "dir") |>.bind (·.getStr?))⟩
+  let mut edits : Array (FilePath × ByteArray) := #[]
+  for r in ← ex <| (field v "rows").bind (·.getArr?) do
+    let p := r.getObjValD "patch"
+    if p.isNull then continue
+    let file ← ex <| (field p "file").bind (·.getStr?)
+    let before ← ex <| (field p "before").bind (·.getStr?)
+    let after ← ex <| (field p "after").bind (·.getStr?)
+    let remove ← ex <| (field p "remove").bind namesOfJson
+    let add ← ex <| (field p "add").bind namesOfJson
+    let fp := if FilePath.isAbsolute ⟨file⟩ then ⟨file⟩ else dir / file
+    if edits.any (·.1 == fp) then throw <| IO.userError s!"the verification has two patches of {fp}"
+    let src ← IO.FS.readBinFile fp
+    unless fileDigestOf src == before do
+      throw <| IO.userError s!"{fp} is not the source `verify` edited: its digest is {fileDigestOf src}, the \
+        patch's `before` is {before}"
+    let out ← editSource fp src remove add false
+    unless fileDigestOf out == after do
+      throw <| IO.userError s!"the patch of {fp} does not give the source `verify` built: {fileDigestOf out}, \
+        not {after}"
+    edits := edits.push (fp, out)
+  for (fp, out) in edits do
+    IO.FS.writeBinFile fp out
+    IO.println s!"usage-imports apply: {fp}: applied"
+  return 0
 
 /-- The options of a subcommand. -/
 structure Args where
@@ -1709,8 +2061,11 @@ public def run (args : List String) : IO UInt32 := do
       let a ← IO.ofExcept <| parseArgs true rest {}
       let some manifest := a.manifest? | throw <| IO.userError "`analyze` needs `--manifest <manifest.json>`"
       runAnalyze manifest a.readsets a.out? a.reportOnly
-    | cmd :: _ => throw <| IO.userError s!"unknown subcommand `{cmd}`; expected `project`, `analyze` or `verify`"
-    | [] => throw <| IO.userError "expected `project`, `analyze` or `verify`"
+    | ["apply", "--verification", p] => runApply ⟨p⟩
+    | "apply" :: _ => throw <| IO.userError "`apply` takes `--verification <verify.json>` and nothing else"
+    | cmd :: _ =>
+      throw <| IO.userError s!"unknown subcommand `{cmd}`; expected `project`, `analyze`, `verify` or `apply`"
+    | [] => throw <| IO.userError "expected `project`, `analyze`, `verify` or `apply`"
   catch e =>
     IO.eprintln s!"error: lake usage-imports: {e}"
     return 2
