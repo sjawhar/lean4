@@ -1286,14 +1286,60 @@ def snapDigest (p : FilePath) : IO String := do
           return fileDigestOf log.compress.toUTF8
   return fileDigestOf bytes
 
-/-- Every file of a workspace but in `.git` and `.jj` directories, by normalized path (`normPath`), with its digest
-(`snapDigest`). Each snapshot reads every file again in full. -/
+/-- The SHA-256 digests, in lowercase hex, of `paths`, from one run of `sha256sum`, or `none` when it does not run or
+its output is not one digest per path. A digest line of a path with a backslash or a newline starts with `\`. -/
+def sha256sumBatch (paths : Array FilePath) : IO (Option (Array String)) := do
+  let r ← match ← (IO.Process.output { cmd := "sha256sum", args := #["--"] ++ paths.map (·.toString) }).toBaseIO with
+    | .ok r => pure r
+    | .error _ => return none
+  if r.exitCode != 0 then return none
+  let lines := (r.stdout.splitOn "\n").filter (!·.isEmpty)
+  if lines.length != paths.size then return none
+  let mut out := #[]
+  for l in lines do
+    let l := if l.startsWith "\\" then (l.drop 1).copy else l
+    let hex := (l.take 64).copy
+    unless hex.length == 64 && hex.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) do return none
+    out := out.push hex
+  return some out
+
+/-- The digests (`fileDigestOf`) of `paths`, every file read in full by `sha256sum` processes running in parallel, one
+per hardware thread up to 32, each over its share of the paths, a few hundred at a time; or `none` when `sha256sum`
+does not run. Each size is the file's size when its digest is taken. -/
+def sha256sumFiles (paths : Array FilePath) : IO (Option (Array String)) := do
+  let k := max 1 (min (min 32 (System.Platform.Internal.getHardwareConcurrency ()).toNat) paths.size)
+  let mut tasks := #[]
+  for i in [0:k] do
+    let share := (List.range ((paths.size + k - 1 - i) / k)).toArray.map fun j => paths[i + j * k]!
+    tasks := tasks.push <| ← IO.asTask (prio := .dedicated) do
+      let mut out : Array String := #[]
+      for b in [0:(share.size + 255) / 256] do
+        let batch := share.extract (b * 256) ((b + 1) * 256)
+        let some hs ← sha256sumBatch batch | return none
+        for (p, h) in batch.zip hs do
+          out := out.push s!"{h}:{(← p.metadata).byteSize}"
+      return some out
+  let mut out := Array.replicate paths.size ""
+  for i in [0:k] do
+    let .ok (some ds) ← IO.wait tasks[i]! | return none
+    for j in [0:ds.size] do
+      out := out.set! (i + j * k) ds[j]!
+  return some out
+
+/-- Every file of a workspace but in `.git` and `.jj` directories, by normalized path (`normPath`), with its digest:
+a trace's by `snapDigest`, every other file's by `sha256sumFiles`, or by `snapDigest` when `sha256sum` does not run.
+Each snapshot reads every file again in full. -/
 abbrev Snapshot := Std.HashMap String String
 
 def snapshotTree (root : FilePath) : IO Snapshot := do
+  let (traces, others) := (← walkFiles root (fun n => n == ".git" || n == ".jj")).partition
+    (·.toString.endsWith ".trace")
   let mut snap : Snapshot := {}
-  for p in ← walkFiles root (fun n => n == ".git" || n == ".jj") do
+  for p in traces do
     snap := snap.insert (normPath p) (← snapDigest p)
+  match ← sha256sumFiles others with
+  | some ds => for (p, d) in others.zip ds do snap := snap.insert (normPath p) d
+  | none => for p in others do snap := snap.insert (normPath p) (← snapDigest p)
   return snap
 
 /-- The digest of a snapshot: of its paths, sorted, each with its digest, one per line. -/
