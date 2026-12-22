@@ -47,10 +47,11 @@ an indexed extension and the stop point of the query that selected what changed 
 codes), and for a read the record keeps whole, why (`Lean.ModuleUsage.WholeCause.name`); for an extra module, the
 kind of use (`machinery`, `declaration`, `indirect`, `compiler-code`, or `declarations` for several) and the one
 declaration whose data it was used for; for a whole read of the name map or of a header, the syntax kinds of the
-constructs that made it (comma-separated, sorted); for a used constant whose body alone changed with no read of it
-shown (`used-body`), the body-read recorders that were on (comma-separated; empty when none was); and for a changed
-closure, the table parts that changed (`Lean.ModuleUsage.tableParts`, comma-separated). A harness groups decisions by
-these fields, never by the reason's text. -/
+constructs that made it (sorted, each a name component array, as a kind can hold a comma: machcsl's `path_inventory%` is
+`Firmware.Draft.PathInventory.«termPath_inventory%_[_,,]»`); for a used constant whose body alone changed with no read
+of it shown (`used-body`), the body-read recorders that were on (comma-separated; empty when none was); and for a
+changed closure, the table parts that changed (`Lean.ModuleUsage.tableParts`, comma-separated). A harness groups
+decisions by these fields, never by the reason's text. -/
 public structure RefusalSite where
   rule : String
   check? : Option String := none
@@ -62,7 +63,7 @@ public structure RefusalSite where
   cause? : Option String := none
   useKind? : Option String := none
   declaration? : Option Name := none
-  construct? : Option String := none
+  construct? : Option (Array Name) := none
   recorders? : Option String := none
   tables? : Option String := none
   deriving Inhabited, BEq, Repr
@@ -83,7 +84,9 @@ public instance : ToJson RefusalSite where
       ("cause", toJson s.cause?),
       ("useKind", toJson s.useKind?),
       ("declaration", name s.declaration?),
-      ("construct", toJson s.construct?),
+      ("construct", match s.construct? with
+        | some ks => Json.arr (ks.map ModuleUsage.nameToJson)
+        | none => .null),
       ("recorders", toJson s.recorders?),
       ("tables", toJson s.tables?)]
 
@@ -103,7 +106,11 @@ public def RefusalSite.ofJson? (j : Json) : Except String RefusalSite := do
     cause? := ← j.getObjValAs? (Option String) "cause"
     useKind? := ← j.getObjValAs? (Option String) "useKind"
     declaration? := ← name? "declaration"
-    construct? := ← j.getObjValAs? (Option String) "construct"
+    construct? := ← match j.getObjValD "construct" with
+      | .null => pure none
+      | c => do
+        let ks ← fromJson? (α := Array SidecarName) c
+        pure (some (ks.map (·.name)))
     recorders? := ← j.getObjValAs? (Option String) "recorders"
     tables? := ← j.getObjValAs? (Option String) "tables"
   }
@@ -123,11 +130,15 @@ public def extraUseOf (uses : Array (Name × String × Name)) (mm : Name) : Opti
     else (some "declarations", none)
 
 /-- The syntax kinds of the constructs that made a whole read (`wholeConstructs`) of kind `read` (and of module `mm`
-for a header), comma-separated and sorted, or none if the record names none. -/
+for a header), sorted by their component strings in order, or none if the record names none. -/
 public def constructsOf (rows : Array (String × Option Name × Name)) (read : String) (mm? : Option Name := none) :
-    Option String :=
-  let ks := (rows.filter fun (r, m?, _) => r == read && m? == mm?).map (·.2.2.toString)
-  if ks.isEmpty then none else some (",".intercalate (ks.qsort (· < ·)).toList)
+    Option (Array Name) :=
+  let comps (n : Name) : List String := n.components.map fun
+    | .str _ s => s
+    | .num _ k => toString k
+    | .anonymous => ""
+  let ks := (rows.filter fun (r, m?, _) => r == read && m? == mm?).map (·.2.2)
+  if ks.isEmpty then none else some (ks.qsort fun a b => decide (comps a < comps b))
 
 /-- The instance table's extension (`Lean.Meta.instanceExtension`), which a refusal of a read of instances names. -/
 public def instanceExtensionName : Name := `Lean.Meta.instanceExtension
@@ -1668,7 +1679,8 @@ start to its decision) and the terminal record's `uncovered` (the module's self-
 none). 4 adds the refusal site's `recorders` (the body-read recorders that were on, for a `used-body` cause) and
 `tables` (the closure's table parts that changed), and the causes `closure-order`, `closure-tables`,
 `closure-derived`, `closure-both`, `closure-unrecorded`, `uncomputed`, `used-statement`, `used-unfolding`,
-`used-body-read` and `used-body`. -/
+`used-body-read` and `used-body`, and writes the site's `construct` as an array of kind names (name component arrays),
+as a kind can hold a comma; no released toolchain wrote 4 with `construct` as one comma-joined string. -/
 public def DecisionRecord.formatVersion : Nat := 4
 
 /-- The kinds of decision record. -/
