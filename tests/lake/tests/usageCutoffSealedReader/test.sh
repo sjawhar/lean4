@@ -106,9 +106,14 @@
 #                          the raw states with them; the edit adds an entry and no name
 #   extstatewrap   NO GAP  the same reader in a plain W, which opens both (`open private ... from`), run by a plain N
 #                          that imports W
-#   extstatecast   GAP     (E9, the `unsafeCast` boundary) the private projection alone, with an `unsafeCast` of the
-#                          opaque state to its type: N names no member of S
-#   unsafecast     GAP     (E9) a look-alike of the header, by `unsafeCast`, and of a module's sealed entries
+#   extstatecast   NO GAP  the private projection alone, with an `unsafeCast` of the opaque state to its own type: the
+#                          read is the projection's, a member of S (LINUX-2693 ruling 0cf3b95a)
+#   extstatecastsrv NO GAP the same through the private projection `Environment.serverBaseExts`, the same kind of
+#                          state array
+#   unsafecast     GAP     (E9, the `unsafeCast` boundary) a look-alike of the header, by `unsafeCast`, and of a module's
+#                          sealed entries: N names no member of S
+# CASE@direct runs CASE with the readers' modules also imported directly (`DIRECT_IMPORTS`) by each file that reaches
+# them; CASE alone reaches them through `import Lean` only.
 # A case prints `SEAL-RESULT[CASE]: <outcome>: ...`. Outcomes: GAP (state 1 with the cutoff on keeps N, which prints
 # another count than the reference, a fresh cutoff-on build of state 1), NO GAP (state 1 recompiles N and prints the
 # reference), KEPT (N kept, and the reference prints the same), INVALID (a fresh cutoff-off build fails, prints
@@ -116,28 +121,29 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast unsafecast}"
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast extstatecastsrv unsafecast openprivate@direct openprivatein@direct openviaplain@direct openwrap@direct openprivctl@direct privfield@direct implby@direct implbyctl@direct extstateimpl@direct extstatewrap@direct extstatecast@direct extstatecastsrv@direct}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
 
 required() {
-  case "$1" in
+  case "${1%@direct}" in
     unrelated|recordingkept|ownenvstate|openprivctl|privfieldctl|unfoldctl) echo KEPT ;;
     mangled) echo RESOLVES ;;
     levels) echo EVERY ;;
     toolchainrecord) echo RECORDED ;;
     genericreader|headerproj|simpimportall|implbyctl) echo UNMARKED ;;
     genericraw|markpriv) echo MARKED ;;
-    extstatecast|unsafecast) echo GAP ;;
+    unsafecast) echo GAP ;;
     *) echo "NO GAP" ;;
   esac
 }
 # The decision a NO GAP case of the routes without `import all` must give: N's own record names a reader past the seal,
 # or the record of a module of its closure does
 sealedRule() {
-  case "$1" in
-    openviaplain|privfield|unfoldbody|implby|extstateimpl) echo 'compile: its compile read imported data past the seal' ;;
+  case "${1%@direct}" in
+    openviaplain|privfield|unfoldbody|implby|extstateimpl|extstatecast|extstatecastsrv)
+      echo 'compile: its compile read imported data past the seal' ;;
     openwrap|extstatewrap) echo 'T.W, of its closure, read imported data past the seal' ;;
   esac
 }
@@ -169,6 +175,9 @@ OPEN_PRE='open Lean
 open private ModuleData.entriesRaw EnvironmentHeader.moduleDataSealed from Lean.Environment
 open private SealedData.get from Lean.ConstTrie'
 OPEN_COUNT='(ModuleData.entriesRaw ((SealedData.get (EnvironmentHeader.moduleDataSealed env.header))[i.toNat]!)).foldl (fun n e => n + e.2.size) 0'
+# A `@direct` case's imports of the readers' modules (the header of every file that reaches them, besides its own)
+DIRECT_IMPORTS='import Lean.Environment
+import Lean.ConstTrie'
 # The elaborator `unfolded% e`: `e` with the recording readers `EnvironmentHeader.moduleData` and `ModuleData.entries`,
 # and `Environment.mainModule`, delta-expanded (their bodies lie in the private part of Lean.Environment)
 UNFOLD='open Lean Elab Term Meta in
@@ -191,7 +200,7 @@ k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 
 # edit DIR CASE -- state 1 of M: the extra `@[simp]` theorem T.m2, or the case's own change
 edit() {
-  case "$2" in
+  case "${2%@direct}" in
     inlinedmodule) printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
     customext|customextcore)
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Signature .impure) with name := `T.m1, levelParams := [`u] }\n' \
@@ -201,13 +210,17 @@ edit() {
         >> "$1/T/M.lean" ;;
     specalias) printf 'def T.use (x : Nat) : Nat := T.app (fun y => y + 1) x\n' >> "$1/T/M.lean" ;;
     # an entry and no constant, so that no record of M's names (`open private ... from` reads them all) sees the edit
-    extstateimpl|extstatewrap|extstatecast|unsafecast) printf 'attribute [simp] T.m1\n' >> "$1/T/M.lean" ;;
+    extstateimpl|extstatewrap|extstatecast|extstatecastsrv|unsafecast) printf 'attribute [simp] T.m1\n' >> "$1/T/M.lean" ;;
     *) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
   esac
 }
 
 # mk DIR CASE STATE -- the package of CASE at STATE (1: M has the extra `@[simp]` theorem)
 mk() {
+  # CASE@direct: the file that opens the readers also imports their modules directly, not only through `import Lean`
+  local direct='' wlean='import Lean'
+  case "$2" in *@direct) direct=1; wlean="$DIRECT_IMPORTS
+import Lean"; set -- "$1" "${2%@direct}" "$3" ;; esac
   rm -rf "$1"; mkdir -p "$1/T"
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
   case "$2" in
@@ -316,11 +329,11 @@ open private EnvironmentHeader.moduleDataSealed SealedData.get in Lean.Environme
       count=$OPEN_COUNT ;;
     openviaplain)
       cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
-      printf 'import Lean\nimport T.OpenPrivate\n' > "$1/T/W.lean"
+      printf '%s\nimport T.OpenPrivate\n' "$wlean" > "$1/T/W.lean"
       header='import T.W'; imports=''; pre=$OPEN_PRE; count=$OPEN_COUNT ;;
     openwrap)
       cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
-      { printf 'import Lean\nimport T.OpenPrivate\n%s\n' "$OPEN_PRE"
+      { printf '%s\nimport T.OpenPrivate\n%s\n' "$wlean" "$OPEN_PRE"
         printf '/-- The number of extension entries of imported module `i`, read past the seal. -/\n'
         printf 'def T.rawEntryCount (env : Environment) (i : Nat) : Nat :=\n  %s\n' "${OPEN_COUNT//i.toNat/i}"
       } > "$1/T/W.lean"
@@ -373,9 +386,11 @@ unsafe def T.rawSimpImpl (env : Environment) (i : Nat) : Nat :=
       count='T.rawSimp env i.toNat' ;;
     extstatewrap)
       cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
-      printf 'import Lean\nimport T.OpenPrivate\n%s\n' "$EXTSTATE" > "$1/T/W.lean"
+      printf '%s\nimport T.OpenPrivate\n%s\n' "$wlean" "$EXTSTATE" > "$1/T/W.lean"
       imports='import T.W'; count='T.rawSimp env i.toNat' ;;
-    extstatecast)
+    extstatecast|extstatecastsrv)
+      local states='((priv% Lean.Environment Lean.Kernel.Environment.extensions) env.toKernelEnv)'
+      [ "$2" = extstatecastsrv ] && states='((priv% Lean.Environment Lean.Environment.serverBaseExts) env)'
       imports=''
       pre="$PRIV
 open Lean
@@ -384,7 +399,7 @@ unsafe def T.castState {σ : Type} (_ext : EnvExtension σ) (x : EnvExtensionSta
 /-- The number of imported simp entries of module \`i\`, read from the raw extension states. -/
 unsafe def T.rawSimpImpl (env : Environment) (i : Nat) : Nat :=
   let ext := Lean.Meta.simpExtension.ext.toEnvExtension
-  ((T.castState ext (((priv% Lean.Environment Lean.Kernel.Environment.extensions) env.toKernelEnv)[ext.idx]!)).importedEntriesRaw[i]!).size
+  ((T.castState ext ($states[ext.idx]!)).importedEntriesRaw[i]!).size
 @[implemented_by T.rawSimpImpl] opaque T.rawSimp (env : Environment) (i : Nat) : Nat"
       count='T.rawSimp env i.toNat' ;;
     unsafecast)
@@ -478,6 +493,8 @@ def T.cnt (env : Environment) (opts : Options) : Except String Nat := do
         > "$1/T/K.lean"
       imports='import T.K'; count='T.shout "same"' ;;
   esac
+  [ -n "$direct" ] && header="$DIRECT_IMPORTS
+$header"
   { printf '%s\n%s\nimport T.M\n%s\n' "$header" "$imports" "$pre"; printf '%s' "${N_BODY/COUNT/$count}"; printf '%s\n' "$post"; } \
     > "$1/T/N.lean"
   printf 'import T.N\n' > "$1/T.lean"
@@ -520,7 +537,7 @@ EOF
 
 failed=()
 run_case() {
-  local c=$1 out
+  local c=$1 k=${1%@direct} out
   if [ "$c" = mangled ]; then
     probe mangled-ok 'module
 public import Lean
@@ -570,7 +587,7 @@ public meta import Lean'
     return
   fi
   if [ "$c" = genericreader ] || [ "$c" = genericraw ] || [ "$c" = headerproj ] || [ "$c" = markpriv ] ||
-     [ "$c" = simpimportall ] || [ "$c" = implbyctl ]; then
+     [ "$c" = simpimportall ] || [ "$k" = implbyctl ]; then
     mk "$c" "$c" 0
     local rc=0 u sealed reader='["_private","Lean","ExtraModUses",0,"Lean","indirectModUseIdxs"]'
     [ "$c" = markpriv ] &&

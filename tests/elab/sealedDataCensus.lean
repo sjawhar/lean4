@@ -67,7 +67,9 @@ this file's module taken as listed), `plantedRawNat`, a private helper whose typ
 must reach through its value, and for check 6 the allowed readers `plantedInlineReader` (`@[inline]`),
 `plantedSmallReader` (no attribute, a small body), `plantedSpecReader` (`@[noinline]` with an instance parameter, so a
 specialization entry is stored) and the control `plantedGoodReader` (`@[noinline, nospecialize]`), which passes; the
-constructor of `PlantedBox`, a structure with a `SealedData` field, stays out of S.
+constructor of `PlantedBox`, a structure with a `SealedData` field, stays out of S. For the state-array rule,
+`PlantedStates` has a raw state array: `plantedCopy`, a `{ s with .. }` update that copies the array unchanged, stays
+out of S, and `plantedInspect`, which projects the array and inspects it, joins S.
 -/
 
 open Lean Elab Command
@@ -134,6 +136,17 @@ planted failure). -/
 /-- A private structure with a sealed field: its constructor builds sealed data and reads none, so it stays out of S. -/
 private structure PlantedBox where
   val : Lean.SealedData Nat
+
+/-- A private structure with a raw state array: its projection `exts` joins S by the state-array rule. -/
+private structure PlantedStates where
+  exts : Array Lean.EnvExtensionState
+  other : Nat
+
+/-- An update that copies the state array unchanged: a move, not a read, so it stays out of S. -/
+private def plantedCopy (s : PlantedStates) : PlantedStates := { s with other := 1 }
+
+/-- A function that projects the state array and inspects it: a read, so it joins S. -/
+private def plantedInspect (s : PlantedStates) : Nat := s.exts.size
 
 -- census:shared:begin (the scan copies this part into each subprocess)
 /-- The reason a helper that passes its module's toolchain mark is an allowed reader: it builds every function the
@@ -891,6 +904,9 @@ run_cmd do
   IO.println s!"allowed entries whose code names no member of S: {(o.get "STALE").toList}"
   IO.println s!"constructor of PlantedBox in S: \
     {s.toList.any fun n => (privateToUserName? n).getD n == `PlantedBox.mk}"
+  let inS (u : Name) := s.toList.any fun n => privateToUserName? n == some u
+  IO.println s!"state-array field copied by an update, plantedCopy, in S: {inS `plantedCopy}; projected and \
+    inspected, plantedInspect, in S: {inS `plantedInspect}"
   -- S equals the shipped readers, and its symbols the shipped symbols
   let computed := dedup (o.get "S")
   let shipped := dedup (sealedDataReaders.map fun (m, u) => s!"{m} {u}")
