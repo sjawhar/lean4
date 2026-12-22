@@ -1169,15 +1169,30 @@ extern "C" LEAN_EXPORT obj_res lean_usage_expr_consts(b_obj_arg e) {
 }
 
 namespace {
+/* `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST=1`, a test switch read once at startup (`src/runtime/mimalloc.cpp` reads it too):
+the recorders make the fault the heartbeat comparison (LINUX-2693's heartbeat-equality case, LINUX-4034's c-heartbeats)
+exists to catch, the one the recorders before LINUX-2693's heartbeat fix made. They allocate on the compile's own heap
+(`lean_usage_heap_enter` stays in it); keep the compile's own objects by reference instead of copies
+(`keepable_as_is`); and keep, for each recorded read, a cell on that heap with a reference to the object read and to
+the value the hook returns to its reader (`compile_heap_keep`). A kept reference blocks Lean's reuse of a unique cell
+(the reader of a returned value then allocates a new one) and keeps an object alive past the point a compile without
+recording frees it, so the compile allocates, and counts, differently with recording on. With recording off the switch
+changes nothing. */
+static bool const g_compile_heap_test = [] {
+    char const * v = std::getenv("LEAN_USAGE_HEAP_COMPILE_HEAP_TEST");
+    return v != nullptr && v[0] == '1' && v[1] == 0;
+}();
+
 /* What a usage recorder keeps of an object: never the compile's own object, which a reference would keep alive past
 the point where a compile without recording frees it, but `o` itself when it is a scalar, persistent (a compacted
 region's or an initializer's, whose reference count never changes) or already the recorder heap's, and else a copy in
 the recorder heap (`lean_usage_heap_enter`), uncounted. So the compile's heap hands out the same blocks in the same
 order with recording on and off, and the heartbeats that address-keyed caches and hash maps make it count are the
 same (LINUX-4034's c-heartbeats). The copy shares the persistent and recorder-heap parts of `o`, and the sharing
-within it. A closure, thunk, task, reference or external object is kept by reference: no recorder keeps one. */
+within it. A closure, thunk, task, reference or external object is kept by reference: no recorder keeps one. Under
+`g_compile_heap_test` every object is kept as it is, by reference. */
 bool keepable_as_is(object * o) {
-    return lean_is_scalar(o) || lean_is_persistent(o) || lean_usage_heap_owns(o);
+    return g_compile_heap_test || lean_is_scalar(o) || lean_is_persistent(o) || lean_usage_heap_owns(o);
 }
 object * usage_copy(object * o, std::unordered_map<object *, object *> & done) {
     if (keepable_as_is(o)) { lean_inc(o); return o; }
@@ -1252,6 +1267,22 @@ static bool const g_hb_plant = [] {
 }();
 static inline void hb_plant() {
     if (LEAN_UNLIKELY(g_hb_plant)) lean_dec_ref(lean_alloc_ctor(0, 0, sizeof(uint64_t)));
+}
+
+/* Under `g_compile_heap_test`: keeps `o`, an object a recorded read named or the value its hook returns to the reader,
+in a list cell allocated on the compile's heap, uncounted, and keeps the list. A returned value the reader would take
+apart and reuse is then shared, so the reader allocates new cells and counts them; the kept cells also give the
+compile's later objects other blocks. */
+static void compile_heap_keep(b_obj_arg o) {
+    if (LEAN_LIKELY(!g_compile_heap_test)) return;
+    static thread_local object * kept = nullptr;
+    uint64_t heartbeats = get_num_heartbeats();
+    lean_inc(o);
+    object * c = lean_alloc_ctor(1, 2, 0);
+    lean_ctor_set(c, 0, o);
+    lean_ctor_set(c, 1, kept ? kept : lean_box(0));
+    kept = c;
+    set_heartbeats(heartbeats);
 }
 
 namespace {
@@ -1377,6 +1408,8 @@ extern "C" LEAN_EXPORT obj_res lean_usage_enable_resolved() {
 extern "C" LEAN_EXPORT obj_res lean_usage_note_resolved(b_obj_arg n, obj_arg x) {
     if (!atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) return x;
     hb_plant();
+    compile_heap_keep(n);
+    compile_heap_keep(x);
     object * k = get_seen_resolved().insert_kept(n);
     if (!k) return x;
     lock_guard<mutex> lock(g_resolved_mutex);
@@ -1385,7 +1418,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_resolved(b_obj_arg n, obj_arg x) 
 }
 
 extern "C" LEAN_EXPORT obj_res lean_usage_note_all_resolved(obj_arg x) {
-    if (atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) g_all_resolved.store(true);
+    if (atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) { g_all_resolved.store(true); compile_heap_keep(x); }
     return x;
 }
 
@@ -1527,6 +1560,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_register_extension(b_obj_arg idx, b_ob
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    compile_heap_keep(x);
     lock_guard<mutex> lock(g_reads_mutex);
     g_entry_extensions->for_each([](object * n) {
         if (object * k = g_states->insert_kept(n)) lean_mark_mt(k);
@@ -1538,6 +1572,8 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
     // Neither is switched off, so a name already in this thread's found set was noted as resolved when added.
     if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return x;
     hb_plant();
+    compile_heap_keep(n);
+    compile_heap_keep(x);
     object * k = get_seen_found().insert_kept(n);
     if (!k) return x;
     lean_usage_note_resolved(k, box(0));
@@ -1548,12 +1584,14 @@ extern "C" LEAN_EXPORT void lean_usage_record_found(b_obj_arg n) {
     lean_usage_note_found(n, box(0));
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found_all(obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) g_found_all.store(true);
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { g_found_all.store(true); compile_heap_keep(x); }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     hb_plant();
+    compile_heap_keep(n);
+    compile_heap_keep(x);
     // Publish the immutable inventory to threads that predate the recording window.
     if (atomic_load_explicit(&g_digested_ready, memory_order_acquire) && is_digested(ext))
         return lean_usage_note_found(n, x);
@@ -1561,12 +1599,15 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, 
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module(b_obj_arg ext, b_obj_arg mod, obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
         note_pair(get_seen_modules(), *g_modules, ext, mod);
+        compile_heap_keep(x);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    compile_heap_keep(x);
     auto & seen = get_seen_headers();
     size_t n = lean_array_size(modules);
     object ** ms = lean_array_cptr(modules);
@@ -1580,13 +1621,17 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_ar
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_scope(b_obj_arg ext, b_obj_arg ns, obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
         note_pair(get_seen_scopes(), *g_scopes, ext, ns);
+        compile_heap_keep(x);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_state(b_obj_arg idx, b_obj_arg ext, uint8 kind, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     hb_plant();
+    compile_heap_keep(ext);
+    compile_heap_keep(x);
     size_t i = lean_unbox(idx);
     // One thread-local bit per extension and kind (1, 2 or 4): the first sighting decides it.
     if (!get_seen_states().insert(i * 8 + kind)) return x;
@@ -1596,8 +1641,11 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_state(b_obj_arg idx, b_obj_arg ex
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_instance(b_obj_arg cls, obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
         note_single(get_seen_instances(), *g_instances, cls);
+        compile_heap_keep(cls);
+        compile_heap_keep(x);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_found_names() {
@@ -1611,6 +1659,7 @@ process-wide set. */
 extern "C" LEAN_EXPORT void lean_usage_note_body_read(b_obj_arg n) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return;
     hb_plant();
+    compile_heap_keep(n);
     note_single(get_seen_body_reads(), *g_body_reads, n);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_body_reads() {

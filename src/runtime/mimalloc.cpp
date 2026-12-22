@@ -73,10 +73,12 @@ extern "C" LEAN_EXPORT LEAN_ATTR_MALLOC lean_object * lean_alloc_small_object_co
    Where the reservation fails, there is no recorder heap: `lean_usage_heap_failure` gives the error
    and `lean_usage_heap_usable` is false, and the frontend leaves usage recording off for the
    compile and marks its usage record (`Lean.ModuleUsage.writeUsage`'s `recorderHeapFailure`).
-   Two environment variables, for tests only, are read here whether recording is on or not:
+   Three environment variables, for tests only, are read here whether recording is on or not:
    `LEAN_USAGE_HEAP_RESERVE_TEST=<bytes>` reserves that many bytes instead (a size the kernel refuses
-   forces the failure), and `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST=1` puts the heap of a failed
-   reservation in the compile's arenas, with recording on as usual: the behaviour this replaces. */
+   forces the failure), `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST=1` puts the heap of a failed
+   reservation in the compile's arenas, with recording on as usual: the behaviour this replaces, and
+   `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST=1` keeps the recorders on the compile's own heap, reserved or
+   not (`lean_usage_heap_enter` does nothing), as before LINUX-2693's heartbeat fix. */
 static constexpr size_t usage_arena_size = size_t(64) << 30;
 static mi_heap_t * g_usage_heap = nullptr;
 static int g_usage_heap_failure = 0;
@@ -125,7 +127,15 @@ struct usage_heap_tls {
 };
 static thread_local usage_heap_tls g_usage_heap_tls = { 0, nullptr, nullptr, nullptr };
 
+/* `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST=1`, a test switch read once at startup (see `src/library/usage_digest.cpp`): the
+   recorders stay on the compile's own heap, as they did before LINUX-2693's heartbeat fix. */
+static bool const g_compile_heap_test = [] {
+    char const * v = std::getenv("LEAN_USAGE_HEAP_COMPILE_HEAP_TEST");
+    return v != nullptr && v[0] == '1' && v[1] == 0;
+}();
+
 extern "C" LEAN_EXPORT void lean_usage_heap_enter(void) {
+    if (g_compile_heap_test) return;
     usage_heap_tls & t = g_usage_heap_tls;
     if (t.depth++ > 0) return;
     if (t.theap == nullptr) t.theap = mi_heap_theap(usage_heap());
@@ -135,6 +145,7 @@ extern "C" LEAN_EXPORT void lean_usage_heap_enter(void) {
 }
 
 extern "C" LEAN_EXPORT void lean_usage_heap_leave(void) {
+    if (g_compile_heap_test) return;
     usage_heap_tls & t = g_usage_heap_tls;
     lean_assert(t.depth > 0);
     if (--t.depth > 0) return;
