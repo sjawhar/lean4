@@ -15,8 +15,11 @@
 # locally, with T.B `theorem b_ok : a = 1 := rfl`, which a build of a tree with `a := 2` must compile and fail on:
 #   used-*   T.A's edit changes `a`: the next build must compile T.B (else GAP: kept on the old meaning of `a`)
 #   stale-*  tree X builds with `a := 1`; tree Y, with the same Lake cache, builds T.A with `a := 2`; X then edits T.A
-#            to `a := 2`, which Lake restores from the cache (it does not compile it) while X's build directory still
-#            holds the records of `a := 1`: T.B must compile (else GAP: kept on records of another `.olean`)
+#            to `a := 2`, which Lake restores from the cache (it does not compile it): T.B must compile (else GAP). The
+#            row prints whether X's build directory still held the records of `a := 1` (the restore removes them)
+#   older-*  X builds T.A with `a := 1`, then with `a := 2`, and the records of `a := 1` are put back beside T.A's
+#            `.olean` (records older than the `.olean`, as a writer that lags or fails would leave them): T.B must
+#            compile, the records' binding to the handed `.olean` refusing them (else GAP: kept on the old records)
 #   kill-*   X edits T.A to `a := 2`, and its build is killed while it publishes T.A's compile, after the `.olean` and
 #            before the records (`StallPublish.c`); the next build must compile T.B (else GAP)
 # Each is NO GAP when the last build fails at T/B.lean, GAP when it succeeds, and INVALID when the case did not happen
@@ -121,6 +124,30 @@ stale_row() {  # stale_row WHERE
     "$(grep -m1 'usage cutoff: decision T\.B:' "$W/$name-x2.out" || true)"
   results+=("$name=$s")
 }
+older_row() {  # older_row WHERE
+  local name="older-$1" x="$W/older-$1" s
+  sound_env "$name"
+  sound_tree "$x" 1
+  build_any "$1" "$name-1" "$x" T.B || true
+  cp "$x/$OUT/A.usepack" "$W/$name.A1.usepack"
+  write_a "$x" 2
+  build_any "$1" "$name-a" "$x" T.A || true
+  local put=no
+  if ! cmp -s "$x/$OUT/A.usepack" "$W/$name.A1.usepack"; then
+    rm -f "$x/$OUT/A.usepack"
+    cp "$W/$name.A1.usepack" "$x/$OUT/A.usepack"
+    put=yes
+  fi
+  local rc=0
+  build_any "$1" "$name-2" "$x" -v T.B || rc=$?
+  if [ $put = no ]; then s="INVALID (T.A's records did not change with its compile)"
+  else s=$(verdict "$name-2" $rc); fi
+  local now=old
+  cmp -s "$x/$OUT/A.usepack" "$W/$name.A1.usepack" || now=new
+  echo "LAYER1-RESULT[$name]: $s: T.A compiled again: $(compiled_a "$name-2" && echo yes || echo no); T.A's records" \
+    "after the build: $now; $(grep -m1 'usage cutoff: decision T\.B:' "$W/$name-2.out" || true)"
+  results+=("$name=$s")
+}
 kill_row() {  # kill_row WHERE
   local name="kill-$1" x="$W/kill-$1" gate="$W/kill-$1.gate" s pid env=()
   sound_env "$name"
@@ -158,11 +185,11 @@ done
 if [ "$(uname)" = Linux ]; then
   cc -shared -fPIC -O0 -o "$W/stall-publish.so" StallPublish.c -ldl
   for where in service local; do
-    used_row "$where"; stale_row "$where"; kill_row "$where"
+    used_row "$where"; stale_row "$where"; older_row "$where"; kill_row "$where"
   done
 else
   echo "SKIPPED: the kill rows' stall is Linux only"
-  for where in service local; do used_row "$where"; stale_row "$where"; done
+  for where in service local; do used_row "$where"; stale_row "$where"; older_row "$where"; done
 fi
 echo "LAYER1-SUMMARY: [$(printf '"%s", ' "${results[@]}" | sed 's/, $//')]"
 ok=1
