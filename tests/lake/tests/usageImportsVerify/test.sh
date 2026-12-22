@@ -17,6 +17,7 @@ ALL="$ALL progress apply-temp-name apply-temp-symlink apply-mode apply-crash max
 ALL="$ALL scope-importer scope-target-outside scope-exe-outside scope-target-inside scope-exe-inside"
 ALL="$ALL scope-trace-clear scope-trace-failed scope-trace-escaped dep-exe-missing coverage"
 ALL="$ALL sigterm killed-compile memory-progress"
+ALL="$ALL roots-other-target roots-outside-importer roots-graph-gap roots-malformed"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do

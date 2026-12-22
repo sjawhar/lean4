@@ -53,7 +53,7 @@ slowRunning() {
   grep -s -l -a -E 'T/Slow\.lea[n]' /proc/[0-9]*/cmdline > /dev/null
 }
 # rexpect RECORD CHECK...: each CHECK of the JSON file RECORD holds: PATH=VALUE (VALUE a string, or null), PATH~TEXT
-# (TEXT in the string) or PATH>0; PATH's parts are separated by `.`, a number indexing an array
+# (TEXT in the string), PATH#N (the number N) or PATH>0; PATH's parts are separated by `.`, a number indexing an array
 rexpect() {
   echo "\$ rexpect $*"
   "$PY" - "$@" <<'EOF' || exit 1
@@ -61,15 +61,31 @@ import json, re, sys
 r = json.load(open(sys.argv[1]))
 bad = 0
 for c in sys.argv[2:]:
-    path, op, want = re.match(r'([^=~>]+)([=~>])(.*)', c).groups()
+    path, op, want = re.match(r'([^=~>#]+)([=~>#])(.*)', c).groups()
     v = r
     for k in path.split('.'):
-        v = v[int(k)] if isinstance(v, list) and k.isdigit() else (v.get(k) if isinstance(v, dict) else None)
+        v = (v[int(k)] if int(k) < len(v) else None) if isinstance(v, list) and k.isdigit() else \
+            (v.get(k) if isinstance(v, dict) else None)
     ok = (v is None if (op, want) == ('=', 'null') else v == want) if op == '=' else \
-        (isinstance(v, str) and want in v) if op == '~' else (isinstance(v, int) and v > 0)
+        (isinstance(v, str) and want in v) if op == '~' else \
+        (isinstance(v, int) and v == int(want)) if op == '#' else (isinstance(v, int) and v > 0)
     print(('ok   ' if ok else 'FAILURE: ') + f'{c} (the record has {json.dumps(v)[:300]})')
     bad += not ok
 sys.exit(1 if bad else 0)
+EOF
+}
+# graph FILE MOD:IMPORT,IMPORT... ...: FILE is a `lean-closure-graph/2` graph (the CI inventory's form) of the modules
+# given, each with its direct imports
+graph() {
+  local out=$1
+  shift
+  "$PY" - "$out" "$@" <<'EOF'
+import json, sys
+mods = {}
+for a in sys.argv[2:]:
+    m, imps = a.split(':', 1)
+    mods[m] = [i for i in imps.split(',') if i]
+json.dump({'schema': 'lean-closure-graph/2', 'modules': mods}, open(sys.argv[1], 'w'))
 EOF
 }
 # sealed LOG RECORD STATUS: RECORD has STATUS and names LOG by its SHA-256 and its count of lines, LOG ends with its end
@@ -1217,6 +1233,98 @@ memory-progress)
   test_cmd grep -E '^usage-imports verify: restored build: exit 0 in [0-9]+ ms$' verify.log
   rexpect verify.json status=verified 'run.stage=done' run.signal=null 'run.peakChildRssBytes>0' 'run.peakRssBytes>0'
   sealed verify.log verify.json verified
+  ;;
+
+# Case 88: `--roots FILE` builds exactly the closure of the `+module` specs in FILE, never the package's other
+# declared targets: library B, which no root reaches, fails to compile (and its compile leaves a mark outside the
+# workspace). A run with `--roots` (the root T.Top, which imports T.Edit) verifies T.Edit's removal and never compiles
+# B; a run without it compiles B, and stops in its first baseline build. The record names the roots file and the graph
+# by their digests and gives the closure's size and the builds' specs
+roots-other-target)
+  base
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
+  mkdir -p B
+  printf '#eval IO.FS.writeFile "../%s.B-compiled" ""\ntheorem bad : 1 = 2 := rfl\n' "$NAME" > B/Bad.lean
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf '[[lean_lib]]\nname = "B"\nglobs = ["B.+"]\n' >> lakefile.toml
+  prepare T -- T.Base T.Edit T.Spare T.Top
+  printf '+T.Top\n' > ../$NAME.roots
+  graph ../$NAME.graph.json T.Top:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  rexpect verify.json "roots.file=../$NAME.roots" "roots.digest~$(sha256sum < ../$NAME.roots | cut -c1-64):" \
+    'roots.specs#1' 'roots.closure#4' "roots.graphs.0.digest~$(sha256sum < ../$NAME.graph.json | cut -c1-64):" \
+    'specs.0=+T.Top'
+  test_cmd_fails grep -F '"@' verify.json
+  test_cmd_fails test -e ../$NAME.B-compiled
+  refused 'the build without the proposals fails' --manifest manifest.json --report report.json --out verify.json
+  test_cmd test -e ../$NAME.B-compiled
+  ;;
+
+# Case 89: U.Out imports T.Edit, and no root reaches it, nor does the CI graph name it: it is not built, the
+# record lists it as outside (the module U.Out and the library U), and T.Edit's removal is verified
+roots-outside-importer)
+  base
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
+  mkdir -p U
+  printf 'import T.Edit\ndef outVal : Nat := editVal\n' > U/Out.lean
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf '[[lean_lib]]\nname = "U"\nglobs = ["U.+"]\n' >> lakefile.toml
+  prepare T U -- T.Base T.Edit T.Spare T.Top U.Out
+  printf '+T.Top\n' > ../$NAME.roots
+  graph ../$NAME.graph.json T.Top:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  rexpect verify.json 'roots.outside.0.count#3' 'roots.outside.0.kinds.module#1' 'roots.outside.0.kinds.lean_lib#2' \
+    'roots.outside.0.ci#0'
+  test_cmd grep -F '"module":["U","Out"]' verify.json
+  ;;
+
+# Case 90: the CI graph names U.Ci, an importer of T.Edit, which the roots' closure lacks: the roots do not cover what
+# CI builds, so T.Edit's proposal is `unverified`, its reason naming U.Ci, never verified
+roots-graph-gap)
+  base
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
+  mkdir -p U
+  printf 'import T.Edit\ndef ciVal : Nat := editVal\n' > U/Ci.lean
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf '[[lean_lib]]\nname = "U"\nglobs = ["U.+"]\n' >> lakefile.toml
+  prepare T U -- T.Base T.Edit T.Spare T.Top U.Ci
+  printf '+T.Top\n' > ../$NAME.roots
+  graph ../$NAME.graph.json T.Top:T.Edit U.Ci:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=unverified'
+  test_cmd grep -F 'the CI importer U.Ci' verify.json
+  rexpect verify.json 'roots.outside.0.ci#1'
+  ;;
+
+# Case 91: a roots file or graph `verify` cannot take is refused (exit 2) before any build: a line without `+`, a
+# facet, a name that is no module of the workspace, an empty file, a graph of another schema, `--roots` without a
+# graph, and `--roots` with `--scope` or with targets
+roots-malformed)
+  base
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
+  toml
+  prepare T -- T.Base T.Edit T.Spare T.Top
+  graph ../$NAME.graph.json T.Top:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  V='--manifest manifest.json --report report.json --out verify.json'
+  printf 'T.Top\n' > ../$NAME.roots
+  refused 'is not a `+module` spec' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  printf '+T.Top:olean\n' > ../$NAME.roots
+  refused 'is not a `+module` spec' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  printf '+T.Nope\n' > ../$NAME.roots
+  refused 'not a module of the workspace' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  : > ../$NAME.roots
+  refused 'names no root' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  printf '+T.Top\n' > ../$NAME.roots
+  printf '{"schema": "lean-closure-graph/1", "modules": {}}\n' > ../$NAME.bad.json
+  refused 'lean-closure-graph/2' $V --roots ../$NAME.roots --roots-graph ../$NAME.bad.json
+  refused 'needs `--roots-graph <graph.json>`' $V --roots ../$NAME.roots
+  refused 'excludes' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json --scope T
+  refused 'excludes' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json T
   ;;
 
 *)
