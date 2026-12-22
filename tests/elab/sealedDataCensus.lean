@@ -407,6 +407,14 @@ def allowed : List (Name × String) := [
   (`Lean.Elab.Tactic.evalCutsat, "runs cutsat with getLiaExtensionsByKey's states, Elab/Tactic/Grind/Main.lean"),
   (`Lean.Elab.Tactic.mkGrindParams, "calls mkGrindParamsCore with byKey false: a whole read of the default grind \
     attribute (mkDefaultParams), Elab/Tactic/Grind/Main.lean"),
+  (`Lean.Elab.Tactic.BVDecide.evalBvDecide, "runs bv_decide's grind with mkParamsByKey's parameters, \
+    Elab/Tactic/BVDecide.lean"),
+  (`Lean.Elab.Tactic.BVDecide.evalBvTraceTactic, "runs bv_decide?'s grind with mkParamsByKey's parameters, \
+    Elab/Tactic/BVDecide.lean"),
+  (`Lean.Elab.Tactic.BVDecide.evalBvCheckTactic, "runs bv_check's grind with mkParamsByKey's parameters, \
+    Elab/Tactic/BVDecide.lean"),
+  (`Lean.Elab.Tactic.BVDecide.evalBVNormalize, "runs bv_normalize's grind with mkParamsByKey's parameters, \
+    Elab/Tactic/BVDecide.lean"),
   (`Lean.isClass, "records noteFound, Class.lean:80-81"),
   (`Lean.getOutParamPositions?, "records noteFound, Class.lean:85-86"),
   (`Lean.getOutLevelParamPositions?, "records noteFound, Class.lean:96-97"),
