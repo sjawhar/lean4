@@ -9,11 +9,14 @@
 #           library-simproc and library-callback read whole
 #   none    it reads no imported index state: a default or an empty set, a type class instance on the entries, the
 #           module's own entries, or a builtin table of the toolchain
+#   keyed   it reads the index by a recorded query (`noteTreeKeyed`) and hands back only the entries that query returns,
+#           which the usage writer's self-check covers: a reader through it compiles again only when an entry its query
+#           can return changes (cases tk_inst_bykey_* in usageCutoffTreeKeys)
 # A row is `NAME KIND [| CALL [| CHANGE]]`. CALL is a `MetaM` term that reaches the state through a `whole` or `named`
 # route, for its generated case in usageCutoffTreeKeys (`tk_route_<NAME, dots as _>`, B must compile again, cause
 # public-getter); without one the case calls NAME itself. CHANGE is Lean text (`\n` a line break) that adds an entry to
 # the index the route reads, in the case's state 1; without one a simp lemma, a grind theorem and an instance. `field`
-# and `none` rows have no case.
+# and `none` rows have no case, and `keyed` rows have their own.
 # tests/elab/usageKeysRoutes.lean fails on a public declaration of that shape that this list does not name, and on a
 # name here that is no such declaration. The pull request body copies this list.
 Lean.Meta.getSimpTheorems whole
@@ -38,6 +41,7 @@ Lean.Meta.SplitIf.getSimpContext none
 Lean.Meta.getGlobalInstancesIndex whole
 Lean.Meta.instanceExtension whole | return instanceExtension.getState (← getEnv)
 Lean.Meta.getErasedInstances named
+Lean.Meta.getGlobalInstancesByKey keyed
 Lean.Meta.Simp.getContext field
 Lean.Meta.Simp.getSimpTheorems field
 Lean.Meta.SimpAll.State.ctx field

@@ -2,7 +2,9 @@ import Lean
 /-!
 The public routes to a keyed index's state (LINUX-4034, R2). A finer key reads the simp set, the simprocs and grind's
 theorems by the queries a reader makes, only through readers that are not public (the simp and grind tactics' own
-context); every public declaration that hands back such a state reads it whole, which the usage data records. This
+context), and the instance table through synthesis and `Meta.getGlobalInstancesByKey`, which hand back only what a
+recorded query returns (kind `keyed`); every other public declaration that hands back such a state reads it whole,
+which the usage data records. This
 test lists every public declaration of the toolchain that returns a keyed state without taking one (its result type
 names a keyed type and none of its arguments' types does), and compares the list with
 `tests/lake/tests/usageKeys.routes`: a new public route that the list does not name fails here, and so does a listed
@@ -57,7 +59,7 @@ def listed : IO (Array (Name × String)) := do
   -- still be a declaration
   let missing := routes.filterMap fun (n, k) =>
     if (k == "named" && env.contains n) || found.contains n then none else some n
-  let badKind := routes.filter fun (_, k) => !["whole", "named", "field", "none"].contains k
+  let badKind := routes.filter fun (_, k) => !["whole", "named", "field", "none", "keyed"].contains k
   IO.println s!"planted plantedRoute reported: {found.contains `plantedRoute}"
   IO.println s!"unlisted routes: {unlisted.toList}"
   IO.println s!"listed names that are no route: {missing.toList}"
