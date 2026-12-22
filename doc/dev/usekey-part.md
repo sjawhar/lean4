@@ -1,4 +1,4 @@
-# `usekey.part`: the compile's part of a module's usage key, format 5
+# `usekey.part`: the compile's part of a module's usage key, format 6
 
 `lean --usage=U --usekey=P --usage-compact=K` writes `P`, the part of the module's usage key (`.usekey`) that is a
 function of the compile's own inputs and outputs (`Lean.ModuleUsage.writeUsekeyPart`), and `K`, the compact record of
@@ -31,34 +31,45 @@ and checks the rows against its own bindings by the two digests, reading the `.u
 4 did, only when the digests do not show every row to hold (below). Every other header field, the segments, the
 compact record and the joined key (version 27, the same bytes for the same compile) are as in format 4.
 
+Format 6 is format 5 without the importer views, which the key of version 28 no longer holds (`doc/dev/usekey.md`):
+`P` is the header alone, and the views go to a file of their own, `usekey.views` (`--usekey-views`), which a service
+action declares and Lake leaves with the service until a decision reads a view. The header gains each view's head
+(`importerHead`, `importerEHead`: the four digests the key keeps) and `views` (the digest of `usekey.views`); `importer`
+and `importerE` give the views' sizes in `usekey.views`. Every other field is format 5's.
+
 ## Invocation
 
 - `--usekey=FILE` (long option only). Without both `-o` and `--usage`, `lean` prints an error and exits with code 1
   before it elaborates.
 - `--usage-compact=FILE` (long option only). Without `--usekey`, `lean` prints an error and exits with code 1 before it
   elaborates.
-- Lean writes the compact record first, then `P`, after the `.usage` (`P` is the last output), each once, by replacing
-  it (`writeFileReplacing`).
+- `--usekey-views=FILE` (long option only): where `lean` writes the importer views. Without `--usekey`, `lean` prints an
+  error and exits with code 1 before it elaborates; with `--usekey` and without it, `lean` writes them to `P.views`
+  (`P` the `--usekey` file).
+- Lean writes the compact record first, then the views, then `P`, after the `.usage` (`P` is the last output), each
+  once, in place.
 - What it reads: `importArts` of the `--setup` file (empty without one), by name only, the `.olean` (and for a `module`
   file its `.olean.server` and `.olean.private`) it wrote at `-o`, which the runtime's save recorded as the compile's own
   creates, and the data it wrote to the `.usage`. It reads no import's artifact, and no other module's `.usage`,
   `.usekey` or pack.
-- Service action: `--usekey=usekey.part --usage-compact=usage.compact` come right after `--usage=<lib>/M.usage` in
-  argv, and both are declared outputs (fixed names in the input root). A local compile:
-  `--usekey=<lib>/M.usekey.part --usage-compact=<lib>/M.usage.compact`.
+- Service action: `--usekey=usekey.part --usage-compact=usage.compact --usekey-views=usekey.views` come right after
+  `--usage=<lib>/M.usage` in argv, and the three are declared outputs (fixed names in the input root). A local compile:
+  `--usekey=<lib>/M.usekey.part --usage-compact=<lib>/M.usage.compact --usekey-views=<lib>/M.usekey.views`.
 
 ## Bytes
 
 ```
-P = H 0x0A I E
+P = H 0x0A
+V = I E
 ```
 
 - `H`, the header: one JSON object, UTF-8, printed as `Json.compress` prints it (keys in byte order, no whitespace).
   It holds no byte `0x0A`.
-- `I`, the private importer view: `header.importer` bytes.
-- `E`, the exported importer view: `header.importerE` bytes when that is a number, none when it is `null`.
-- `size P = size H + 1 + header.importer + (header.importerE or 0)`. A reader refuses `P` (writes no key) if the size
-  differs, `H` does not parse, a field is missing or has another JSON type, or `version` is not `5`.
+- `V`, the file `usekey.views`: `I`, the private importer view, `header.importer` bytes; `E`, the exported importer
+  view, `header.importerE` bytes when that is a number, none when it is `null`. `Digest.ofBytes V` is `header.views`.
+- `size P = size H + 1` and `size V = header.importer + (header.importerE or 0)`. A reader refuses `P` (writes no key)
+  if a size differs, `H` does not parse, a field is missing or has another JSON type, or `version` is not `6`. Lake
+  does not read `V` to make the key.
 
 Value forms:
 - digest: a string of 32 lowercase hex digits (`toJson Lean.ModuleUsage.Digest`).
@@ -76,6 +87,8 @@ The keys, in this order:
 | `importedClosures` | array of `[name, digest]` | The `.usage`'s `importedClosures`, as it has them (sorted by `Name.quickLt`, each name once). |
 | `importer` | number | `size I`. |
 | `importerE` | number or `null` | `size E`; `null` when the `.usage` has no `exported` object (not a `module` file, or one without exported digests). |
+| `importerEHead` | object or `null` | The head of `E`: `{"closure":c,"imports":i,"moduleDigest":m,"table":t}`, `E`'s fields of those names (digests); `null` when `importerE` is. |
+| `importerHead` | object | The head of `I`, in the same form. |
 | `olean` | digest | `fileDigest` of the `-o` file, read once after Lean wrote it. |
 | `oleanSha` | digest | `Lean.ModuleUsage.Digest.ofBytes` (the first 128 bits of SHA-256) of the same bytes. A client compares its hex with the first 32 hex digits of the SHA-256 that a service's record gives for the `.olean`, and `usage` likewise with the record's `.usage`. |
 | `private` | digest or `null` | For a `module` file (the header's `module` keyword), `fileDigest` of `-o` with the extension `.private` added (`FILE.olean.private`); otherwise `null`. |
@@ -87,9 +100,10 @@ The keys, in this order:
 | `server` | digest or `null` | As `private`, for `FILE.olean.server`. |
 | `uncovered` | name or `null` | `UsageSidecar.uncoveredModule? importArts flat`: the first module of `importArts`, in its order, that is not among the `.usage`'s `digested` names, considering only the modules the compile loaded with data (closure rows with `hasData`) when `flat` holds and there are rows. Lake's message: "`{uncovered}`, of its closure, had no digests when it compiled". |
 | `usage` | digest | `Lean.ModuleUsage.Digest.ofBytes` of the `.usage` bytes Lean wrote. |
-| `version` | number | `5`, this format. |
+| `version` | number | `6`, this format. |
+| `views` | digest | `Digest.ofBytes V`. |
 
-## Segments `I` and `E`: the importer views
+## The importer views `I` and `E` (`usekey.views`)
 
 Each segment is the bytes `(ImporterView.importerJson v importedClosures).compress` gives for the `.usage` Lean wrote:
 a JSON object with these keys in this order: `closure`, `extDecls`, `extInsts`, `extMods`, `extScopes`, `headerDigest`,
@@ -103,8 +117,8 @@ a JSON object with these keys in this order: `closure`, `extDecls`, `extInsts`, 
   of the exported `table` record.
 
 In both, `own` and `importedClosures` follow `NameMap` order (sorted by `Name.quickCmp`, each name once, the value of
-the name's last entry); the other fields keep the `.usage`'s order. Lake puts `I` unchanged as the value of the key's
-`importer`, and `E` as `importerE`.
+the name's last entry); the other fields keep the `.usage`'s order. They are version 27's key's `importer` and
+`importerE`, byte for byte; version 28 keeps `V` as the module's views record (`doc/dev/usekey.md`).
 
 ## The compact record (`--usage-compact`)
 
@@ -124,15 +138,20 @@ prints it.
 
 ## The joined key (Lake)
 
+Version 28 (`doc/dev/usekey.md`):
+
 ```
-{"closure":C,"extra":X,"flat":F,"importer":I,["importerE":E,]["input":"<hex>",]"local":"<hex>","log":G,
- "modsys":M,"olean":O,"pins":P,["private":R,]["server":S,]"usage":U,"version":27}
+{"closure":C,"extra":X,"flat":F,"importer":H,["importerE":HE,]["input":"<hex>",]"local":"<hex>","log":G,
+ "modsys":M,"olean":O,"pins":P,["private":R,]["server":S,]"usage":U,"version":28,"views":W}
 ```
+
+`H`, `HE`: the header's `importerHead` and `importerEHead` (`importerE` absent when that is `null`). `W`:
+`{"digest":<views>,"importer":<importer>,"importerE":<importerE>}` of the header. The other values are version 27's:
 
 (one line, no whitespace). `C`: Lake's `closureHash`, with the header's `importedClosures` when `flat` is false.
 `X`: the compressed JSON array of `[name, olean, moduleDigest]` for each header `extra` entry whose module
 `findModule?` finds, with `olean` Lake's `contentHash` of the module's `.olean` in `importArts` and `moduleDigest`
-the header's. `F`: `toJson flat`. `I`, `E`: the segments. `G`: Lake's `logDigest` of the compile's log. `M`: Lake's
+the header's. `F`: `toJson flat`. `G`: Lake's `logDigest` of the compile's log. `M`: Lake's
 `pinsHash` of the pins from `rows` over `importArts` (`Enc` from `{}`: `.nat pins.size`; for each pin `(m, whole)`,
 `.name m`, `.bool whole`, then `.u8 1`, `.nat paths.size` and `.digest (contentHash p)` for each `p` of `paths`, which
 are `arts.toArrays.flatten` when `whole` and `arts.toArrays[1]` (the IR row, or none) otherwise; `.u8 0` for a pinned
@@ -144,7 +163,7 @@ Without `"input":"<hex>",` the bytes give the usage-index name (`Hash.ofString`)
 ## What Lake's `acceptUsekey` reads, in order
 
 1. The source stamps, as `writeUsekey`.
-2. `P`: its size and `version` 5, else no key.
+2. `P`: its size and `version` 6, else no key.
 3. `flat`: Lake's `flatClosure presetup importArts` must equal the header's.
 4. `refused`: with `"uncovered"`, no key, with the message that names `uncovered`.
 5. A local compile only: Lake's `modsysHash` of `importArts` now must equal `modsysBefore`, taken as the compile
@@ -166,7 +185,9 @@ Without `"input":"<hex>",` the bytes give the usage-index name (`Hash.ofString`)
    Lake's `contentHash`).
 9. Pins: the pins from `rows` (with `rowsExact` `false`, from the `.usage`'s `closureFlat` rows, by the same rule);
    Lake's `pinsHash` over `importArts`.
-10. The join, with `pins`, `olean`, `usage`, `server`, `private` and the segments.
+10. The join, with `pins`, `olean`, `usage`, `server`, `private`, the heads and `views`; `V` goes to the module's pack
+    as its views record (`w`), held for a local compile, named by the service's digest of `usekey.views` for a service
+    compile (Lake does not download it).
 11. A service compile: `oleanSha` and `usage` against the run's record (Lake checks it before step 5).
 
 ## Module `Lean.Util.ModuleUsage.Prefilter`
