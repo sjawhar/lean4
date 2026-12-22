@@ -21,7 +21,8 @@ def flatTuple (r : FlatRow) :=
   (r.module, r.isExported, r.importAll, r.hasData, r.irPhases, r.hasIR, r.imports?, r.table?)
 
 def sameUsage (a b : UsageSidecar) : Bool :=
-  a.noskip == b.noskip && a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.digested == b.digested &&
+  a.noskip == b.noskip && a.recorderHeapFailure == b.recorderHeapFailure && a.moduleDigest == b.moduleDigest &&
+    a.closure == b.closure && a.digested == b.digested &&
     a.closureParts == b.closureParts && a.importedClosureParts.toList == b.importedClosureParts.toList &&
     a.importedClosures.toList == b.importedClosures.toList && a.importedDigests.toList == b.importedDigests.toList &&
     a.own.toList == b.own.toList && a.used == b.used && a.extra == b.extra && a.resolvedDigest == b.resolvedDigest &&
@@ -227,6 +228,8 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"readScopes\":") id two
   out := arrayJsonInto (out ++ ",\"readStates\":") own pair
   out := arrayJsonInto (out ++ ",\"readTrees\":") reads treeReadJsonInto
+  out := out ++ ",\"recorderHeapFailure\":" ++
+    if seed % 7 == 0 then s!"\"recorder heap not reserved: {seed % 200}\"" else "null"
   out := out ++ ",\"resolvedAll\":" ++ toString (seed % 3 == 0)
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") rd
   out := arrayJsonInto (out ++ ",\"sealedReads\":") indirect nameJsonInto

@@ -23,6 +23,9 @@ extern "C" __thread lean_runtime_tls lean_g_tls = {};
 extern "C" LEAN_EXPORT void lean_usage_heap_enter(void) {}
 extern "C" LEAN_EXPORT void lean_usage_heap_leave(void) {}
 extern "C" LEAN_EXPORT bool lean_usage_heap_owns(void const *) { return false; }
+extern "C" LEAN_EXPORT uint32_t lean_usage_heap_failure() { return 0; }
+extern "C" LEAN_EXPORT uint8_t lean_usage_heap_usable() { return 1; }
+extern "C" LEAN_EXPORT void lean_usage_heap_init(void) {}
 #endif
 
 namespace lean {
@@ -31,8 +34,6 @@ void initialize_alloc() {
 #ifdef LEAN_MIMALLOC
     // the main thread does not go through `lean_initialize_thread`; see `runtime/alloc_tls.h`
     lean_mi_theap_cache_init();
-    // with recording on or off alike, so that the compile's heap gets the same address space either way
-    lean_usage_heap_init();
 #endif
 }
 
