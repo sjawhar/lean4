@@ -106,8 +106,10 @@ public def extraModUsesByChecks : BaseIO (Std.HashSet ExtraModUse) :=
   extraModUsesByChecksRef.get
 
 /-- Why each extra module use was made, while usage recording is on (LINUX-4034): the module, the kind of use
-(`machinery`: the module itself, by `recordExtraModUse`; `declaration`: the module of one declaration whose data was
-used, by `recordExtraModUseFromDecl`; `indirect`: a module that gave that declaration an attribute) and the
+(`machinery`: the module itself, by `recordExtraModUse`; `declaration`: the module of one declaration whose data the
+compile's results use, by `recordExtraModUseFromDecl` of a use that is not `meta`; `code`: the module of one declaration
+whose compiled code the compile ran, by a `meta` use of it, which its own digest does not cover, since its code
+also follows the module's compiler attributes; `indirect`: a module that gave that declaration an attribute) and the
 declaration (anonymous for `machinery`). Private: it only grows. -/
 builtin_initialize extraModUseKindsRef : IO.Ref (Std.HashSet (Name × String × Name)) ← IO.mkRef {}
 
@@ -196,8 +198,9 @@ public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta
   let env ← getEnv
   if let some mod := env.getModuleIdxFor? declName |>.bind (env.header.modules[·]?) then
     -- If the declaration itself is already `meta`, no need to mark the import.
+    let kind := if isMeta then "code" else "declaration"
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
-    recordExtraModUseCore mod.module isMeta (hint := declName) (kind := "declaration")
+    recordExtraModUseCore mod.module isMeta (hint := declName) (kind := kind)
     -- `m` lifts `IO` only, so the reader's `BaseIO` goes through `IO`
     let indirects ← (liftM (indirectExtraModUses (← getEnv) declName) : IO (Array Name))
     for indirect in indirects do

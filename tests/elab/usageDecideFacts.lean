@@ -43,8 +43,9 @@ def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP :
     view := fun m => if m == `Fix.A then some impA else none
     viewE := fun _ => none
     kind := fun m => if m == `Fix.A then .closure else if m == `Fix.P then kindP else .toolchain
-    extraRecorded := fun _ => none, extraOlean := fun _ => true, prefetch := fun _ => pure ()
-    importOrder := #[`Fix.A], resolved := none, modsysKernel := fun ms => ms.map fun _ => some #[]
+    extraRecorded := fun _ => none, extraDeclsRecorded := fun _ => none, extraOlean := fun _ => true
+    prefetch := fun _ => pure (), importOrder := #[`Fix.A], resolved := none
+    modsysKernel := fun ms => ms.map fun _ => some #[]
     toolchainKernel := some #[] }
   -- the recorded closure is the current one, so the closure check passes
   { f with recordedClosure := (currentClosure f).getD default }
@@ -102,8 +103,9 @@ def factsB (ix? : Option ToolchainIndex) : Facts Id := {
   usage := .ok (usageOf #[])
   view := fun m => if m == `Fix.C then some impC else none
   viewE := fun _ => none
-  kind := fun _ => .toolchain, extraRecorded := fun _ => none, extraOlean := fun _ => true, prefetch := fun _ => pure ()
-  importOrder := #[`Fix.T, `Fix.C], resolved := none, modsysKernel := fun ms => ms.map fun _ => some #[]
+  kind := fun _ => .toolchain, extraRecorded := fun _ => none, extraDeclsRecorded := fun _ => none
+  extraOlean := fun _ => true, prefetch := fun _ => pure (), importOrder := #[`Fix.T, `Fix.C], resolved := none
+  modsysKernel := fun ms => ms.map fun _ => some #[]
   toolchainKernel := some walkB
   toolchainIndex? := ix? }
 /-- The index after decision A's walk, which skipped `Fix.W`, a module of A's closure (and no workspace module). -/
@@ -131,6 +133,7 @@ def counting (f : Facts Id) : Facts (StateM Nat) := {
   recordedClosureParts := pure f.recordedClosureParts, usage := pure f.usage
   view := fun m => pure (f.view m), viewE := fun m => pure (f.viewE m)
   kind := fun m => pure (f.kind m), extraRecorded := fun m => pure (f.extraRecorded m)
+  extraDeclsRecorded := fun m => pure (f.extraDeclsRecorded m)
   extraOlean := fun m => pure (f.extraOlean m), prefetch := fun _ => pure (), importOrder := pure f.importOrder
   resolved := pure f.resolved, modsysKernel := fun ms => pure (f.modsysKernel ms)
   toolchainKernel := do modify (· + 1); pure f.toolchainKernel

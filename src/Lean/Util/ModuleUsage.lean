@@ -1618,7 +1618,8 @@ the compile named, and whether its record holds every read. 23 holds those and t
 is above every number the fork's branches and the release integration write. 30 (LINUX-4034) adds `treeWhole` (each
 indexed extension read whole, with why: `WholeCause`) and `uncovered` (the writer's self-check misses,
 `TreeUncovered`), both empty until a finer key records reads by key; `extraUses` (why each extra module was used:
-machinery, one declaration's data, an attribute given to it, or compiler code); and `wholeConstructs` (the syntax kind
+machinery, one declaration's data, a declaration's code it ran (`code`, with the extradecl key), an attribute given to
+it, or compiler code); and `wholeConstructs` (the syntax kind
 of the construct that made each whole read of the name map or of a header). 31 adds what tells a decision which part of
 a read changed: `closureParts` and `importedClosureParts` (a closure's order apart from its tables), `ownParts` and
 `usedParts` (each constant's statement and unfolding status, `constParts`), and `usedBodyReads` with

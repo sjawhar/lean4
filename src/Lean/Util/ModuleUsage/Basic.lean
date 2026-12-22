@@ -75,7 +75,8 @@ inductive UsageKey where
   | importers
   /-- A namespace's constants. -/
   | nsconsts
-  /-- An extra module used for one declaration's data. -/
+  /-- An extra module used only for the data of declarations it declares, read by those declarations' own digests
+  (`Lake.UsageDecide.extraDeclDigests`). -/
   | extradecl
   /-- Definition bodies (Key 4). -/
   | bodies
@@ -121,7 +122,7 @@ def TreeKind.key : TreeKind → UsageKey
 does not hold, so that a key named here first decides nothing until its code lands, and a key whose code lands leaves
 this list in the same change (tests/elab/usageKeysDefault.lean). Lake's decision reads whole the union of the two. -/
 def UsageKey.releaseDefaultOff : Array UsageKey :=
-  #[.modnames, .importers, .nsconsts, .extradecl, .bodies, .tables]
+  #[.modnames, .importers, .nsconsts, .bodies, .tables]
 
 /-- The read sites the finer keys record, as `<site rule>.<lookup>`: each a lookup of an indexed extension whose read a
 key records, and each with a probe command `hbprobe.site.<site>` and its twin in tests/elab/heartbeatReportProbe.lean,

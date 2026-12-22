@@ -206,11 +206,25 @@ partial def intern : Name → NameIntern Name
     modify (·.insert m m)
     return m
 
-/-- Reads a JSON array of `[name, digest, digest]` triples into a map. -/
-def nameDigestPairs (j : Json) : Except String (NameMap (ModuleUsage.Digest × ModuleUsage.Digest)) := do
-  (← j.getArr?).foldlM (init := {}) fun m e => do
-    let #[n, a, b] ← e.getArr? | throw s!"expected a triple, got {e.compress}"
-    return m.insert (← fromJson? (α := SidecarName) n).name (← fromJson? a, ← fromJson? b)
+/-- Reads a `.usekey`'s `extra` rows, `[name, olean, moduleDigest]` or `[name, olean, moduleDigest, declarations]` with
+`declarations` an array of `[declaration, digest]` pairs (`UsageDecide.extraDeclDigests`), into the two maps
+`UsekeySidecar.extra` and `UsekeySidecar.extraDecls`. -/
+def extraRowsOfJson (j : Json) :
+    Except String (NameMap (ModuleUsage.Digest × ModuleUsage.Digest) × NameMap (Array (Name × ModuleUsage.Digest))) := do
+  (← j.getArr?).foldlM (init := ({}, {})) fun (m, ds) e => do
+    let row ← e.getArr?
+    let (n, a, b) ← match row with
+      | #[n, a, b] | #[n, a, b, _] => pure (n, a, b)
+      | _ => throw s!"expected an extra row of three or four elements, got {e.compress}"
+    let n := (← fromJson? (α := SidecarName) n).name
+    let ds ← match row[3]? with
+      | none => pure ds
+      | some d => do
+        let pairs ← (← d.getArr?).mapM fun p => do
+          let #[c, dig] ← p.getArr? | throw s!"expected a declaration and its digest, got {p.compress}"
+          return ((← fromJson? (α := SidecarName) c).name, ← fromJson? dig)
+        pure (ds.insert n pairs)
+    return (m.insert n (← fromJson? a, ← fromJson? b), ds)
 
 /-- Reads a JSON array of names. -/
 def namesOfJson (j : Json) : Except String (Array Name) :=
@@ -1090,8 +1104,10 @@ release integration's 25 added to 24. 31 (LINUX-4034) is over `.usage` version 3
 `ownParts` to the importer view. 32 (LINUX-4034) adds `directClosureParts` (`UsekeySidecar.directClosureParts?`). 33
 (Key 2) is over `.usage` version 33 and adds `extTrees` to the importer view. Its importer views have one optional field,
 `recorderHeapFailure`, written only for a compile whose recorder heap was not reserved and read as absent otherwise; it
-took no new number, as 33 had not shipped when it was added. No other toolchain writes 31, 32 or 33. -/
-def usekeyVersion : Nat := 33
+took no new number, as 33 had not shipped when it was added. 34 (the extradecl key) adds to an `extra` row the own
+digests of the declarations the compile used that module for (`UsekeySidecar.extraDecls`). No other toolchain writes
+31, 32, 33 or 34. -/
+def usekeyVersion : Nat := 34
 
 /--
 The digest of the messages of a compile's log (`Lake.Log`, in JSON): its entries at level `info` and above, the ones a
@@ -1130,6 +1146,9 @@ structure UsekeySidecar where
   /-- For each workspace `extra` module of the `.usage`: the `contentHash` of its `.olean` and its
   `moduleDigest`. -/
   extra : NameMap (ModuleUsage.Digest × ModuleUsage.Digest)
+  /-- For each workspace `extra` module the compile used only for the data of declarations it declares: their own
+  digests in the module's record the compile imported (`UsageDecide.extraDeclDigests`; the extradecl key, LINUX-4034). -/
+  extraDecls : NameMap (Array (Name × ModuleUsage.Digest)) := {}
   /-- What importers that load the module's private level read of the `.usage` the key was written from
   (`ImporterView.importerJson`), so that an importer reads the key alone: `olean` (and, for a `module` file, `parts?`)
   binds these fields to the module's outputs as `usage` binds the `.usage`. -/
@@ -1149,6 +1168,7 @@ instance : FromJson UsekeySidecar where
     let server? := (j.getObjValAs? ModuleUsage.Digest "server").toOption
     let private? := (j.getObjValAs? ModuleUsage.Digest "private").toOption
     let pins ← j.getObjValAs? (Array (SidecarName × Bool)) "pins"
+    let extraRows ← extraRowsOfJson (← j.getObjVal? "extra")
     return {
       localHash := ← j.getObjValAs? Hash "local"
       usage := ← j.getObjValAs? ModuleUsage.Digest "usage"
@@ -1159,7 +1179,8 @@ instance : FromJson UsekeySidecar where
       closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
       directClosureParts? :=
         (j.getObjValAs? (ModuleUsage.Digest × Array ModuleUsage.Digest) "directClosureParts").toOption
-      extra := ← nameDigestPairs (← j.getObjVal? "extra")
+      extra := extraRows.1
+      extraDecls := extraRows.2
       importer := ← j.getObjValAs? UsageImport "importer"
       importerE? := (j.getObjValAs? UsageImport "importerE").toOption
       parts? := do return (← server?, ← private?)
@@ -1474,6 +1495,20 @@ sides, for every caller of `decide`. -/
 public def UsageDecide.directClosureParts (directs : Array Name) (view : Name → Option UsageImport) :
     Option (ModuleUsage.Digest × Array ModuleUsage.Digest) :=
   UsageDecide.foldClosureParts directs fun m => (view m).bind (·.closureParts?)
+
+/-- The own digests, in an extra module's record `own` (`UsageImport.own`), of the declarations a compile used the module
+`mm` for (the extradecl key, LINUX-4034): `some`, sorted by name, when every use of `mm` that `uses` (`extraUses`) names
+is for the data of one declaration `mm` declares (kind `declaration`) and `own` has each such declaration, so that their
+own digests, which cover each one's statement and value, cover what the compile used of `mm`; `none` otherwise (a use of
+`mm`'s machinery or compiler code, or of an attribute `mm` gave a declaration, kind `indirect`, whose data no own digest
+covers), and then the whole module decides. One function on both sides, for every caller of `decide`: a key records it
+over the record the compile imported (`Module.writeUsekey`), and `decide` computes it over the current record. -/
+public def UsageDecide.extraDeclDigests (uses : Array (Name × String × Name)) (mm : Name)
+    (own : NameMap ModuleUsage.Digest) : Option (Array (Name × ModuleUsage.Digest)) := do
+  let mine := uses.filter (·.1 == mm)
+  guard (!mine.isEmpty && mine.all (·.2.1 == "declaration"))
+  let decls := (mine.map (·.2.2)).qsort Name.quickLt |>.eraseReps
+  decls.mapM fun d => return (d, ← own.find? d)
 
 /-- What a module's import data gives its importers, constant for the build (`BuildContext.usageFacts`): its
 artifacts at the private level (`ModuleMetaExportInfo.allArts`), its imports that are workspace modules, the names of
@@ -2777,8 +2812,10 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
       | return ← refuseUsekey mod s!"{m}, a module it used beyond its closure, has no usage key"
     unless usage.importedDigests.find? m == some imp.moduleDigest do
       return ← refuseUsekey mod s!"{m}, a module it used beyond its closure, changed while it compiled"
-    extra := extra.push <|
-      Json.arr #[ModuleUsage.nameToJson m, toJson (← contentHash hashes olean), toJson imp.moduleDigest]
+    let row := #[ModuleUsage.nameToJson m, toJson (← contentHash hashes olean), toJson imp.moduleDigest]
+    extra := extra.push <| Json.arr <| match UsageDecide.extraDeclDigests usage.extraUses m imp.own with
+      | some ds => row.push (Json.arr (ds.map fun (d, dig) => Json.arr #[ModuleUsage.nameToJson d, toJson dig]))
+      | none => row
   let pins := usage.pins importArts
   let fields : List (String × Json) := [
     ("version", usekeyVersion),

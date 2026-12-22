@@ -113,8 +113,9 @@ public def RefusalSite.ofJson? (j : Json) : Except String RefusalSite := do
   }
 
 /-- The kind of use and the one declaration of the extra uses of `mm` a usage record names (`extraUses`): `machinery`
-if any use is of the module itself (or of compiler code), else the kind and the declaration when every use is for one
-declaration's data, else `declarations`. -/
+if any use is of the module itself (or of compiler code), else the kind and the declaration when every use is of one
+declaration (`declaration` when one use is for its data, `code` when one ran its code and none is for its data, else
+`indirect`), else `declarations`. -/
 public def extraUseOf (uses : Array (Name × String × Name)) (mm : Name) : Option String × Option Name :=
   let mine := uses.filter (·.1 == mm)
   if mine.isEmpty then (none, none)
@@ -123,7 +124,8 @@ public def extraUseOf (uses : Array (Name × String × Name)) (mm : Name) : Opti
   else
     let decls := (mine.map (·.2.2)).qsort Name.quickLt |>.eraseReps
     if h : decls.size = 1 then
-      (some (if mine.any (·.2.1 == "declaration") then "declaration" else "indirect"), some decls[0])
+      (some (if mine.any (·.2.1 == "declaration") then "declaration"
+        else if mine.any (·.2.1 == "code") then "code" else "indirect"), some decls[0])
     else (some "declarations", none)
 
 /-- The syntax kinds of the constructs that made a whole read (`wholeConstructs`) of kind `read` (and of module `mm`
@@ -222,6 +224,10 @@ public structure Facts (m : Type → Type) where
   /-- The `moduleDigest` of a workspace `extra` module as the last compile's records bind it (Lake: the `.usekey`'s
   `extra`), or `none` if they do not record the module. -/
   extraRecorded : Name → m (Option ModuleUsage.Digest)
+  /-- The own digests of the declarations the last compile used a workspace `extra` module for, as its records bind
+  them (`UsageDecide.extraDeclDigests` over the record it imported; Lake: the `.usekey`'s `extraDecls`), or `none` if
+  they record none for the module (the extradecl key, LINUX-4034). -/
+  extraDeclsRecorded : Name → m (Option (Array (Name × ModuleUsage.Digest)))
   /-- The caller's check that a workspace `extra` module's `.olean` has the bytes the last compile read. -/
   extraOlean : Name → m Bool
   /-- A hint that `decide` will read the views of these modules next, which the caller may read together. -/
@@ -256,6 +262,11 @@ public structure Facts (m : Type → Type) where
   (`Lean.ModuleUsage.UsageKey.releaseDefaultOff`); Lake fills this from `LAKE_USAGE_KEYS_OFF`, the gate from its own
   setting. -/
   keysOff : Array ModuleUsage.UsageKey := #[]
+
+/-- Whether the key `k` is read whole: named in `keysOff` or in the release's default set
+(`Lean.ModuleUsage.UsageKey.releaseDefaultOff`). -/
+public def Facts.keyOff (f : Facts m) (k : ModuleUsage.UsageKey) : Bool :=
+  (f.keysOff ++ ModuleUsage.UsageKey.releaseDefaultOff).any (·.name == k.name)
 
 /-- The decided module's direct imports that are workspace modules (`directModulesOf`). -/
 public def Facts.directModules (f : Facts m) : Array Name :=
@@ -740,12 +751,27 @@ public def decide (f : Facts m) : m Decision := do
     | .error d => return d
     | .ok none => continue
     | .ok (some imp) =>
+      -- The extradecl key (LINUX-4034): a module used only for the data of declarations it declares is decided by
+      -- their own digests (`extraDeclDigests`), which cover each one's statement and value, not by the whole module;
+      -- any other use, or a key read whole, by the whole module, as the release before the key decided it.
+      let recordedDecls? ← f.extraDeclsRecorded mm
+      let keyed := !f.keyOff .extradecl
+      if keyed then
+        if let some was := recordedDecls? then
+          if let some now := extraDeclDigests usage.extraUses mm imp.own then
+            if now == was then continue
+            let changed := ((now.zip was).find? fun (a, b) => a != b).map (·.1.1)
+            return .compile
+                {rule := "extra-changed", module? := mm, useKind? := some "declaration",
+                 declaration? := changed <|> decl?}
+              s!"{(changed <|> decl?).getD mm} of {mm}, whose data it used, changed"
       let olean ← f.extraOlean mm
       unless olean && imp.moduleDigest == recorded do
+        let cause? := if !keyed && recordedDecls?.isSome then some ModuleUsage.WholeCause.keyOff.name else none
         return .compile
-          (if olean then {rule := "extra-changed", module? := mm, useKind? := kind?, declaration? := decl?}
+          (if olean then {rule := "extra-changed", module? := mm, useKind? := kind?, declaration? := decl?, cause?}
            else {rule := "extra-changed", check? := "extraOlean", module? := mm, artifact? := ".olean",
-                 useKind? := kind?, declaration? := decl?})
+                 useKind? := kind?, declaration? := decl?, cause?})
           s!"{mm}, whose machinery it used, changed"
   f.prefetch (f.closure.map (·.name))
   if flat then
@@ -843,8 +869,7 @@ public def decide (f : Facts m) : m Decision := do
       unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
         return .compile {rule := "read-scopes", extension? := ext, cause? := ModuleUsage.WholeCause.notKeyed.name}
           s!"the {ext} entries of namespace {ns} in its closure changed"
-    let off (k : ModuleUsage.UsageKey) : Bool :=
-      (f.keysOff ++ ModuleUsage.UsageKey.releaseDefaultOff).any (·.name == k.name)
+    let off := f.keyOff
     -- Instance lookups read by key (`readTrees` of kind `unify`) record their classes too (`readInstances`), the
     -- release's per-class form: with the instance key on the queries decide, with it read whole the classes do.
     let instKeyed := usage.readTrees.any (·.kind.key.name == ModuleUsage.UsageKey.inst.name)
@@ -1189,6 +1214,7 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
         return if ← closureFindable snap m then .closure else .toolchain
       return if (ws.findModule? m).isSome then .otherWorkspace else .toolchain
     extraRecorded := fun m => return ((← getKey).extra.find? m).map (·.2)
+    extraDeclsRecorded := fun m => return (← getKey).extraDecls.find? m
     extraOlean := fun m => do
       let some (olean, _) ← importUsage? hashes importArts m | return false
       let some (oleanHash, _) := (← getKey).extra.find? m | return false
@@ -1393,6 +1419,7 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     viewE := fun mm => pure (if mode == .dropViewsE then none else viewsE.find? mm)
     kind := fun mm => pure ((kinds.find? mm).getD .unknown)
     extraRecorded := fun mm => pure ((key?.bind (·.extra.find? mm)).map (·.2))
+    extraDeclsRecorded := fun mm => pure (key?.bind (·.extraDecls.find? mm))
     extraOlean := fun mm => pure ((extraOleans.find? mm).getD false)
     prefetch := fun _ => pure ()
     importOrder := pure importOrder
@@ -1442,6 +1469,7 @@ def UsageDecide.Facts.noteThrows (f : UsageDecide.Facts JobM)
     viewE := fun mm => guard "viewsE" (some mm) (fun r => {r with viewsE := r.viewsE.insert mm false}) (f.viewE mm)
     kind := fun mm => guard "kind" (some mm) id (f.kind mm)
     extraRecorded := fun mm => guard "extraRecorded" (some mm) id (f.extraRecorded mm)
+    extraDeclsRecorded := fun mm => guard "extraDeclsRecorded" (some mm) id (f.extraDeclsRecorded mm)
     extraOlean := fun mm =>
       guard "extraOlean" (some mm) (fun r => {r with extraOleans := r.extraOleans.insert mm false}) (f.extraOlean mm)
     prefetch := fun ms => guard "prefetch" none id (f.prefetch ms)
@@ -1464,6 +1492,7 @@ structure FactMemo where
   viewsE : NameMap (Option UsageImport) := {}
   kinds : NameMap UsageDecide.ModuleKind := {}
   extraRecorded : NameMap (Option ModuleUsage.Digest) := {}
+  extraDeclsRecorded : NameMap (Option (Array (Name × ModuleUsage.Digest))) := {}
   extraOleans : NameMap Bool := {}
   importOrder? : Option (Array Name) := none
   resolved? : Option (Option ModuleUsage.ResolvedTable) := none
@@ -1490,6 +1519,8 @@ def UsageDecide.Facts.memoize (f : UsageDecide.Facts JobM) (memo : IO.Ref FactMe
     kind := fun mm => noting (f.kind mm) fun m r => {m with kinds := m.kinds.insert mm r}
     extraRecorded := fun mm => noting (f.extraRecorded mm) fun m r =>
       {m with extraRecorded := m.extraRecorded.insert mm r}
+    extraDeclsRecorded := fun mm => noting (f.extraDeclsRecorded mm) fun m r =>
+      {m with extraDeclsRecorded := m.extraDeclsRecorded.insert mm r}
     extraOlean := fun mm => noting (f.extraOlean mm) fun m r => {m with extraOleans := m.extraOleans.insert mm r}
     importOrder := noting f.importOrder fun m r => {m with importOrder? := some r}
     resolved := noting f.resolved fun m r => {m with resolved? := some r}
@@ -1546,6 +1577,7 @@ def FactMemo.factsWith {n : Type → Type} [Monad n] (memo : FactMemo) (f : Usag
     viewE := fun mm => if mode == .dropViews then pure none else ask s!"viewE {mm}" (memo.viewsE.find? mm) none
     kind := fun mm => ask s!"kind {mm}" (memo.kinds.find? mm) .unknown
     extraRecorded := fun mm => ask s!"extraRecorded {mm}" (memo.extraRecorded.find? mm) none
+    extraDeclsRecorded := fun mm => ask s!"extraDeclsRecorded {mm}" (memo.extraDeclsRecorded.find? mm) none
     extraOlean := fun mm => ask s!"extraOlean {mm}" (memo.extraOleans.find? mm) false
     prefetch := fun _ => pure ()
     importOrder := ask "importOrder" memo.importOrder? #[]
