@@ -1,4 +1,4 @@
-# `usekey.part`: the compile's part of a module's usage key, format 3
+# `usekey.part`: the compile's part of a module's usage key, format 4
 
 `lean --usage=U --usekey=P --usage-compact=K` writes `P`, the part of the module's usage key (`.usekey`) that is a
 function of the compile's own inputs and outputs (`Lean.ModuleUsage.writeUsekeyPart`), and `K`, the compact record of
@@ -15,6 +15,13 @@ Format 3 is format 2 (no compact segment in `P`; the compact record in its own f
 the header gains the closure rows, the pins and their hash, the closure strategy, a `module` file's `.olean.server` and
 `.olean.private` hashes, and the exported importer view as a second segment.
 
+Format 4 is format 3 without a digest of any import's artifacts: the header drops `modsys` (the pins' hash) and
+`modsysAll` (the hash of the closure's `module` files), and each `extra` entry drops the hash of the module's `.olean`.
+The compile's read record (`lean --reads`, `Lean.ReadRecord`) holds every file the compile reads, and with the usage
+cutoff on, the key holds an import's usage, not the bytes of its artifacts: a part that read those bytes at the end of
+the compile left the module with no key. Lake supplies the three from the hashes it holds of the artifacts it handed
+the compile (`contentHash`), the same `fileDigest` bytes.
+
 ## Invocation
 
 - `--usekey=FILE` (long option only). Without both `-o` and `--usage`, `lean` prints an error and exits with code 1
@@ -23,9 +30,10 @@ the header gains the closure rows, the pins and their hash, the closure strategy
   elaborates.
 - Lean writes the compact record first, then `P`, after the `.usage` (`P` is the last output), each once, by replacing
   it (`writeFileReplacing`).
-- What it reads: `importArts` of the `--setup` file (empty without one), the `.olean` (and for a `module` file its
-  `.olean.server` and `.olean.private`) it wrote at `-o`, the closure's `module` files that `importArts` names, and the
-  data it wrote to the `.usage`. It reads no other module's `.usage`, `.usekey` or pack.
+- What it reads: `importArts` of the `--setup` file (empty without one), by name only, the `.olean` (and for a `module`
+  file its `.olean.server` and `.olean.private`) it wrote at `-o`, which the runtime's save recorded as the compile's own
+  creates, and the data it wrote to the `.usage`. It reads no import's artifact, and no other module's `.usage`,
+  `.usekey` or pack.
 - Service action: `--usekey=usekey.part --usage-compact=usage.compact` come right after `--usage=<lib>/M.usage` in
   argv, and both are declared outputs (fixed names in the input root). A local compile:
   `--usekey=<lib>/M.usekey.part --usage-compact=<lib>/M.usage.compact`.
@@ -41,7 +49,7 @@ P = H 0x0A I E
 - `I`, the private importer view: `header.importer` bytes.
 - `E`, the exported importer view: `header.importerE` bytes when that is a number, none when it is `null`.
 - `size P = size H + 1 + header.importer + (header.importerE or 0)`. A reader refuses `P` (writes no key) if the size
-  differs, `H` does not parse, a field is missing or has another JSON type, or `version` is not `3`.
+  differs, `H` does not parse, a field is missing or has another JSON type, or `version` is not `4`.
 
 Value forms:
 - digest: a string of 32 lowercase hex digits (`toJson Lean.ModuleUsage.Digest`).
@@ -55,13 +63,11 @@ The keys, in this order:
 | Key | JSON type | Value |
 |---|---|---|
 | `closureFlat` | array | The `.usage`'s `closureFlat`, the same bytes: one row `[name, isExported, importAll, hasData, irPhases, hasIR, imports \| null, table \| null]` per workspace module the compile loaded, in load order, or `[]` (a closure without a `module` file). Lake reads it with `flatRowsOfJson` for `UsageSidecar.loadedWithData?`, `untrustedRead?` and `flatClosureMismatch?`. |
-| `extra` | array of `[name, digest \| null, digest \| null]` | One element per entry of the `.usage`'s `extra` list, in its order, with duplicates (the list can name a module more than once). For module `m`: the XXH3-128 (`Lean.ModuleUsage.fileDigest`) of the file `(importArts.find? m).bind (·.olean?)`, or `null` when there is none; then `m`'s entry of the `.usage`'s `importedDigests`, or `null` when it has none. |
+| `extra` | array of `[name, digest \| null]` | One element per entry of the `.usage`'s `extra` list, in its order, with duplicates (the list can name a module more than once): module `m` and `m`'s entry of the `.usage`'s `importedDigests`, or `null` when it has none. |
 | `flat` | boolean | `flatClosure` as Lean computes it from its own header and `importArts`: for a `module` file, whether a module of `importArts` is a `module` file (`ImportArtifacts.toArrays.size > 1`); otherwise, whether a direct import is one. |
 | `importedClosures` | array of `[name, digest]` | The `.usage`'s `importedClosures`, as it has them (sorted by `Name.quickLt`, each name once). |
 | `importer` | number | `size I`. |
 | `importerE` | number or `null` | `size E`; `null` when the `.usage` has no `exported` object (not a `module` file, or one without exported digests). |
-| `modsys` | digest | The key's `modsys`: `pinsHash` of `pins` over `importArts` (`Enc` from `{}`: `.nat pins.size`; for each pin `(m, whole)`, `.name m`, `.bool whole`, then `.u8 1`, `.nat paths.size` and `.digest (fileDigest p)` for each `p` of `paths`, which are `arts.toArrays.flatten` when `whole` and `arts.toArrays[1]` (the IR row, or none) otherwise). |
-| `modsysAll` | digest | `modsysHash` of `importArts`: for each `module` file in `importArts` order, `.name m`, `.nat arts.toArrays.flatten.size`, `.digest (fileDigest p)` of each path. A local compile's Lake compares it with `modsysBefore`, taken as the compile started. |
 | `olean` | digest | `fileDigest` of the `-o` file, read once after Lean wrote it. |
 | `oleanSha` | digest | `Lean.ModuleUsage.Digest.ofBytes` (the first 128 bits of SHA-256) of the same bytes. A client compares its hex with the first 32 hex digits of the SHA-256 that a service's record gives for the `.olean`, and `usage` likewise with the record's `.usage`. |
 | `pins` | array of `[name, boolean]` | The key's `pins`: `UsageSidecar.pins`. With no closure rows, each `module` file of `importArts`, in its order, pinned whole (`true`). Otherwise, in `importArts` order, each `module` file with a row: `true` when the row has no data, else `false` when the row has IR; a `module` file without a row is not pinned. Rows are taken last-wins per name. |
@@ -70,7 +76,7 @@ The keys, in this order:
 | `server` | digest or `null` | As `private`, for `FILE.olean.server`. |
 | `uncovered` | name or `null` | `UsageSidecar.uncoveredModule? importArts flat`: the first module of `importArts`, in its order, that is not among the `.usage`'s `digested` names, considering only the modules the compile loaded with data (closure rows with `hasData`) when `flat` holds and there are rows. Lake's message: "`{uncovered}`, of its closure, had no digests when it compiled". |
 | `usage` | digest | `Lean.ModuleUsage.Digest.ofBytes` of the `.usage` bytes Lean wrote. |
-| `version` | number | `3`, this format. |
+| `version` | number | `4`, this format. |
 
 ## Segments `I` and `E`: the importer views
 
@@ -105,25 +111,32 @@ component of 2^64 or more) or `refused` is not `null`, and written either way.
 
 (one line, no whitespace). `C`: Lake's `closureHash`, with the header's `importedClosures` when `flat` is false.
 `X`: the compressed JSON array of `[name, olean, moduleDigest]` for each header `extra` entry whose module
-`findModule?` finds, as in format 1. `F`: `toJson flat`. `I`, `E`: the segments. `G`: Lake's `logDigest` of the
-compile's log. `M`, `O`, `U`: `toJson` of the header values. `P`: the header's `pins` value, the same bytes. `R`, `S`:
-the header's `private` and `server`, present exactly when Lake's `presetup.isModule` holds (a `null` there refuses).
+`findModule?` finds, with `olean` Lake's `contentHash` of the module's `.olean` in `importArts` and `moduleDigest`
+the header's. `F`: `toJson flat`. `I`, `E`: the segments. `G`: Lake's `logDigest` of the compile's log. `M`: Lake's
+`pinsHash` of the header's `pins` over `importArts` (`Enc` from `{}`: `.nat pins.size`; for each pin `(m, whole)`,
+`.name m`, `.bool whole`, then `.u8 1`, `.nat paths.size` and `.digest (contentHash p)` for each `p` of `paths`, which
+are `arts.toArrays.flatten` when `whole` and `arts.toArrays[1]` (the IR row, or none) otherwise; `.u8 0` for a pinned
+module not in `importArts`). `O`, `U`: `toJson` of the header values. `P`: the header's `pins` value, the same bytes.
+`R`, `S`: the header's `private` and `server`, present exactly when Lake's `presetup.isModule` holds (a `null` there
+refuses).
 Without `"input":"<hex>",` the bytes give the usage-index name (`Hash.ofString`).
 
 ## What Lake's `acceptUsekey` reads, in order
 
 1. The source stamps, as `writeUsekey`.
-2. `P`: its size and `version` 3, else no key.
+2. `P`: its size and `version` 4, else no key.
 3. `flat`: Lake's `flatClosure presetup importArts` must equal the header's.
 4. `refused`: with `"uncovered"`, no key, with the message that names `uncovered`.
-5. A local compile only: `modsysAll` must equal `modsysBefore`.
+5. A local compile only: Lake's `modsysHash` of `importArts` now must equal `modsysBefore`, taken as the compile
+   started.
 6. `closureFlat`: `untrustedRead? flat untrustedBefore`, then `untrustedRead? flat (untrustedClosureModules …)`, each with
    `loadedWithData?` of these rows; then `flatClosureMismatch?` of these rows (`moduleFilesOnly := !flat`).
 7. `importedClosures`: `closureHash` (with them when `flat` is false).
-8. `extra`: per entry as in format 1 (`findModule?`, a `null` refuses, the binding's `moduleDigest` and the local
-   `.olean`'s `contentHash` must equal the header's).
-9. The join, with `pins`, `modsys`, `olean`, `usage`, `server`, `private` and the segments.
-10. A service compile: `oleanSha` and `usage` against the run's record.
+8. `extra`: per entry (`findModule?`; the binding's `moduleDigest` must equal the header's, and the `.olean` hash is
+   Lake's `contentHash`).
+9. `pins`: Lake's `pinsHash` over `importArts`.
+10. The join, with `pins`, `olean`, `usage`, `server`, `private` and the segments.
+11. A service compile: `oleanSha` and `usage` against the run's record (Lake checks it before step 5).
 
 ## Module `Lean.Util.ModuleUsage.Prefilter`
 
