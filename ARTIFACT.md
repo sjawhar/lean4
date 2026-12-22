@@ -3,24 +3,26 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 18 (`.usage` version 21, the base's).
-- Commit built: `97595b0dd7490f2f9d1dce740e856b7b7c816a73` (sjawhar/lean4 `linux-2221/usage-imports`).
-- Lean core: as at the base, `59bd785f9649`. `git diff 59bd785f9649 97595b0dd749 -- src/Lean src/Init src/Std
+- Implements: INTERFACE.md Revision 19 (`.usage` version 21, the base's).
+- Commit built: `15732643765f3f5c5ce42bd2d88a171e71617785` (sjawhar/lean4 `linux-2221/usage-imports`).
+- Lean core: as at the base, `59bd785f9649`. `git diff 59bd785f9649 15732643765f -- src/Lean src/Init src/Std
   src/library src/runtime src/include src/util src/kernel tests/elab` is empty. The toolchain differs from the base's
-  in Lake alone: `Lake.UsageSidecar` and its `parse?` are public, and the CLI has `lake usage-imports`.
+  in Lake alone: `Lake.UsageSidecar` and its `parse?` are public, the CLI has `lake usage-imports`, and
+  `Lake.compileLeanModule` writes the environment of each compile to `LAKE_COMPILE_ENV_DIR` when that variable is set
+  (`src/lake/Lake/Build/Actions.lean`, 8 lines).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  - `gs://theorem-build-io/out/linux/release-integration/97595b0dd7490f2f9d1dce740e856b7b7c816a73/toolchains/usage-imports-main-9kwqp-zmss6.tar.zst`,
-    generation `1797929595583124`, 1,043,339,831 bytes;
+  - `gs://theorem-build-io/out/linux/release-integration/15732643765f3f5c5ce42bd2d88a171e71617785/toolchains/usage-imports-main-hhvt8-b65jp.tar.zst`,
+    generation `1797934495156608`, 1,043,795,169 bytes;
   - the same bytes under `in/`, which build Jobs can read:
-    `gs://theorem-build-io/in/linux/release-integration/97595b0dd7490f2f9d1dce740e856b7b7c816a73/toolchain-97595b0dd749-02a4e53c98b6.tar.zst`,
-    generation `1797929713110345`.
-  - SHA-256: `02a4e53c98b6acbab86d8c9058f7b03d146f313b00a6d47e9494346c989496af`.
-- `lean --githash`: `97595b0dd7490f2f9d1dce740e856b7b7c816a73`.
-- `lake --version`: `Lake version 5.0.0-src+97595b0 (Lean version 4.36.0)`.
-- Job: `usage-imports-main-9kwqp` in `builds-linux`, 2026-12-22T08:43:15Z to 08:56:27Z: a clean build exit 0 (release
-  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` exit
-  0. Result archive:
-  `gs://theorem-build-io/out/linux/release-integration/97595b0dd7490f2f9d1dce740e856b7b7c816a73/build/usage-imports-main-9kwqp-zmss6.tar.zst`.
+    `gs://theorem-build-io/in/linux/release-integration/15732643765f3f5c5ce42bd2d88a171e71617785/toolchain-15732643765f-4bc17d2a3aea.tar.zst`,
+    generation `1797934540670260`.
+  - SHA-256: `4bc17d2a3aea92d6405172017e83e61e8dd947c464f4231866d2b9bde15555d8`.
+- `lean --githash`: `15732643765f3f5c5ce42bd2d88a171e71617785`.
+- `lake --version`: `Lake version 5.0.0-src+1573264 (Lean version 4.36.0)`.
+- Job: `usage-imports-main-hhvt8` in `builds-linux`, 2026-12-22T10:05:19Z to 10:20:08Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (25
+  cases) exit 0. Memory peak 17,259,225,088 bytes; `/scratch` 7.6G used. Result archive:
+  `gs://theorem-build-io/out/linux/release-integration/15732643765f3f5c5ce42bd2d88a171e71617785/build/usage-imports-main-hhvt8-b65jp.tar.zst`.
 - Execution image:
   `us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:4b4df1a1537ae6f81b4ad664dfe7fbdbc6540f0464a93b0c0f217cc05a96f175`.
 
@@ -34,7 +36,13 @@ and two more: an executable's root, a module the globs leave out, an importer re
 unbuilt consumer, a custom target, a module facet, a compile's messages, a file a compile writes, the environment
 record, a random number (invalid), the patch and `apply`, outputs whose modification times a target resets (with
 `sha256sum`, and with Lake's SHA-256 when `sha256sum` fails), two rows of one module (refused), and a round that an
-executable's binary fails, split so that the other proposal verifies.
+executable's binary fails, split so that the other proposal verifies. Revision 19 adds the r18 red team's cases and
+three more: `apply` with a read-only target writes nothing (32); a build that leaves a watcher (35) or a delayed
+writer running is refused; a file changed after the last snapshot refuses the run; two names of one source (38) are
+refused; a target that rewrites an edited source during the build, and one that writes the original back before
+every compile, are refused; a compile whose environment a configuration plugin changes (34) is refused; `apply`
+refuses a recorded input that changed (41); a target's own `.trace` file counts by its bytes (40); and a module whose
+source a target generates is in the build graph.
 
 Red first, each test against the toolchain before its change (fast-loop runs `/work/jobtpl-fast/runs/srv-12220753-128a66-N`):
 
@@ -42,6 +50,11 @@ Red first, each test against the toolchain before its change (fast-loop runs `/w
   `usage-imports-archivetests-6xtwv`, and the fast loop's seed run `main-425f17bf73bf`).
 - The bisection case (`0e89a80427c0`) fails on `7a7439a6d460` (run 5: T.Other dropped for `.lake/build/bin/app`).
 - The `sha256sum` fallback case (`7468a7620146`) fails on `742e5d39f630`, which never runs `sha256sum` (run 18).
+- Revision 19 (runs `/work/jobtpl-fast/runs/srv-12220932-070356-N`): the seven r18 cases (`52657d425de3`) fail on the
+  code of `97595b0dd749` (run 2); cases 40 and 41 (`e9a23a73b90c`) fail on it (run 3); the generated source case
+  (`a4a48e7dcbb3`) fails on `687b49ad4130` (run 6). Green on `6d6354797ef1`: `usageImportsVerify` (run 7) and
+  `usageImports` (run 8). The rewrite-before-compile case (`14995bdfc0fd`) passes on `15732643765f`'s code (run 17);
+  it tests a mechanism that exists already, so its red run is the readback2 control below (run 19).
 
 Each control breaks one mechanism on a scratch commit (not for merge) and must fail the cases that need it; each did:
 
@@ -56,6 +69,22 @@ Each control breaks one mechanism on a scratch commit (not for merge) and must f
 | targets | `2746933657c5` (`65cd`) | no root target, facet or executable root built | executable, custom-target, module-facet | 14 |
 | files | `013c46353441` (`65cd`) | no file outside the modules', no log compared | file-output, diagnostics | 15 |
 | alone | `3bd93db59ca0` (`65cd`) | each removal judged alone | `usageImports`, at T.Overlap | 16 |
+| contain | `e2fcb077d325` (`6d6354797ef1`) | the supervisor reports nothing left | late-watcher, delayed-writer: exit 0 | 9 |
+| final | `302643b4ee65` (`6d63`) | no final read | outside-writer: exit 0 | 10 |
+| readback | `6297a4220828` (`6d63`) | no read-back of edited sources | source-rewrite: exit 2 through Lake's own "modified during the build" and the repeat, the message lost | 11 |
+| readback2 | `4cb8b192c76e` (`6297a4220828` + `14995bdfc0fd`) | as readback | rewrite-before-compile: exit 0, a target writes the original back before every compile, so no build compiles the edit and only the read-back sees it | 19 |
+| inode | `af054ea3dbb9` (`6d63`) | no check of a source's other names | hardlink: exit 2 through the read-back | 12 |
+| combo | `d6151ea23911` (`af054ea3dbb9` + `6297a4220828` + `14995bdfc0fd`) | neither the read-back nor the inode check | hardlink and rewrite-before-compile: exit 0, both verified | 18 |
+| env | `ea4732309346` (`6d63`) | no comparison of compile environments | dynamic-env: exit 1 | 13 |
+| atomic | `5c9557bb9310` (`6d63`) | `apply` checks no target is writable | apply-readonly | 14 |
+| input | `a5aea34a2e93` (`6d63`) | `apply` checks no recorded input | apply-input | 15 |
+| trace | `0e1f78691b45` (`6d63`) | every `.trace` counts by its log | foreign-trace | 16 |
+
+The runs of the first nine rows are on the fast-loop server `12220753-128a66`, those of the rest on `12220932-070356`
+(`/work/jobtpl-fast/runs/srv-<server>-<run>`). The read-back and the inode check overlap on the hardlink case by
+design: the inode check refuses it before any build, and the read-back sees B's edit in A's file; the combined control
+shows that one of the two is needed, and rewrite-before-compile, which the read-back alone catches, shows the
+read-back is.
 
 Hashing: Lake's SHA-256 read 2 GiB in 8.2 s; `sha256sum` in 1.61 s, and in 0.41 s as four processes, on a 32-CPU node
 (scratch commit `da8501124ddb`, run 17). Revision 18 runs it in parallel.
