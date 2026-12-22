@@ -47,9 +47,6 @@ def getMaxHeartbeats (opts : Options) : Nat :=
 structure Instance where
   val : Expr
   synthOrder : Array Nat
-  /-- The class of the goal a global candidate was retrieved for (`getInstances`), which `generate` records when it
-  tries the candidate; `.anonymous` for a local one. -/
-  cls : Name := .anonymous
   deriving Inhabited
 
 structure GeneratorNode where
@@ -185,9 +182,6 @@ structure TableEntry where
 structure Context where
   maxResultSize : Nat
   maxHeartbeats : Nat
-  /-- Whether the search is `main`'s, whose state no caller receives: its generator nodes then hand their global
-  candidates to `generate` alone, which records the class when it tries one (`noteUsageInstanceGlobal`). -/
-  private unobserved : Bool := false
 
 /--
   Remark: the SynthInstance.State is not really an extension of `Meta.State`.
@@ -212,8 +206,8 @@ instance : Inhabited (SynthM α) where
   default := fun _ _ => default
 
 /-- `getInstances`, which records the class as one whose global instances reached code in their order only if `handOut`
-is set: in `main`'s search it is not (`Context.unobserved`), and `generate` records the class when it tries a global
-candidate. -/
+is set: in `main`'s search it is not (`synthMainHolds`), and `generate` records each global candidate it tries
+(`noteUsageInstanceTried`). -/
 @[noinline]
 private def getInstancesFor (type : Expr) (handOut : Bool) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
@@ -243,7 +237,6 @@ private def getInstancesFor (type : Expr) (handOut : Bool) : MetaM (Array Instan
             return some {
               val := e.val.updateConst! (← us.mapM (fun _ => mkFreshLevelMVar))
               synthOrder := e.synthOrder
-              cls := className
             }
         | _ => panic! "global instance is not a constant"
       for linst in localInstances do
@@ -269,7 +262,7 @@ their order (`noteUsageInstanceGlobal`). -/
 def getInstances (type : Expr) : MetaM (Array Instance) :=
   getInstancesFor type true
 
-/-- `mkGeneratorNode?`, which `newSubgoal` calls with `handOut` false in `main`'s search (`Context.unobserved`). -/
+/-- `mkGeneratorNode?`, which `newSubgoal` calls with `handOut` false in `main`'s search (`synthMainHolds`). -/
 private def mkGeneratorNodeFor? (key mvar : Expr) (handOut : Bool) : MetaM (Option GeneratorNode) := do
   let mvarType  ← inferType mvar
   let mvarType  ← instantiateMVars mvarType
@@ -296,7 +289,7 @@ def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) :=
 @[noinline]
 def newSubgoal (mctx : MetavarContext) (key : Expr) (mvar : Expr) (waiter : Waiter) : SynthM Unit :=
   withMCtx mctx do withTraceNode' `Meta.synthInstance do
-    match (← mkGeneratorNodeFor? key mvar (!(← read).unobserved)) with
+    match (← mkGeneratorNodeFor? key mvar (!synthMainHolds (← read))) with
     | none      => pure ((), m!"no instances for {key}")
     | some node =>
       let entry : TableEntry := { waiters := #[waiter] }
@@ -661,7 +654,9 @@ def generate : SynthM Unit := do
         (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do
       modifyTop fun gNode => { gNode with currInstanceIdx := idx }
       -- A global candidate (a constant; a local one is a free variable) reaches the search in its order
-      let inst := if inst.val.getAppFn.isConst then noteUsageInstanceGlobal inst.cls inst else inst
+      let inst := match inst.val.getAppFn with
+        | .const c _ => noteUsageInstanceTried c inst
+        | _ => inst
       if let some (mctx, subgoals) ← tryResolve mvar inst then
         consume { key, mvar, subgoals, mctx, size := 0 }
         return some ()
@@ -719,14 +714,18 @@ def main (type : Expr) (maxResultSize : Nat) : MetaM (Option AbstractMVarsResult
   withCurrHeartbeats do
      let mvar ← mkFreshExprMVar type
      let key  ← mkTableKey type
+     -- `main`'s context is registered for the search (`synthMainHolds`): its nodes hand their global candidates to
+     -- `generate` alone, as no caller receives the search's state
      let action : SynthM (Option AbstractMVarsResult) := do
        newSubgoal (← getMCtx) key mvar Waiter.root
-       synth
+       let r ← synth
+       return noteSynthMainExit r
      tryCatchRuntimeEx
        -- unrestricted: a limit, exceeding it throws
-       (action.run { maxResultSize, maxHeartbeats := getMaxHeartbeats (← getOptionsUnrestricted), unobserved := true }
+       (action.run (noteSynthMainEnter { maxResultSize, maxHeartbeats := getMaxHeartbeats (← getOptionsUnrestricted) })
          |>.run' {})
        fun ex =>
+         let ex := noteSynthMainExit ex
          if ex.isRuntime then
            throwError "failed to synthesize{indentExpr type}\n{ex.toMessageData}{useDiagnosticMsg}"
          else

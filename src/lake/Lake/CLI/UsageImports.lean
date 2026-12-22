@@ -218,8 +218,8 @@ def incompleteness? (u : UsageSidecar) : Option String :=
     some s!"its compile read imported data past the seal ({u.sealedReads.toList.take 3})"
   else none
 
-/-- A projected module: its read set's scalar fields, and its name-valued fields (`lists`, `pairs`, and those of
-`provides`), which the read-sets file writes as indices into its table of names (`INTERFACE.md`, Revision 9). -/
+/-- A projected module: its read set's scalar fields, and its name-valued fields (`lists`, `pairs`, `named`, and those
+of `provides`), which the read-sets file writes as indices into its table of names (`INTERFACE.md`, Revision 9). -/
 structure Projected where
   name : Name
   fields : List (String × Json)
@@ -227,6 +227,24 @@ structure Projected where
   pairs : List (String × Array (Name × Name))
   provLists : List (String × Array Name)
   provPairs : List (String × Array (Name × Name))
+  /-- Each name read by name that more than one module provides, with those modules (`namedOf`). -/
+  named : Array (Name × Array Name)
+
+/-- The names a record read by name that more than one module of its closure provides, each with those modules, sorted
+(`INTERFACE.md`, Revision 17): a name the record lists under several declaring modules (`found`, `used`: a kernel
+constant that several imports declare, whose copy the import order picks), and a name another module gives a non-local
+attribute (`namedProviders`), with its declaring modules. -/
+def namedOf (u : UsageSidecar) : Array (Name × Array Name) := Id.run do
+  let add (m : NameMap (Array Name)) (n mod : Name) : NameMap (Array Name) :=
+    m.alter n fun ms? => let ms := ms?.getD #[]; some (if ms.contains mod then ms else ms.push mod)
+  let mut decl : NameMap (Array Name) := {}
+  for (mod, n, _) in u.found do decl := add decl n mod
+  for (mod, cs) in u.used do
+    for (n, _) in cs do decl := add decl n mod
+  let mut out : NameMap (Array Name) := decl.foldl (init := {}) fun o n ms => if ms.size ≥ 2 then o.insert n ms else o
+  for (n, gs) in u.namedProviders do
+    out := out.insert n (gs.foldl (init := (decl.find? n).getD #[]) fun ms g => if ms.contains g then ms else ms.push g)
+  return (out.toArray.map fun (n, ms) => (n, ms.qsort Name.quickLt)).qsort (Name.quickLt ·.1 ·.1)
 
 /-- The read set of one module, checked against its bindings. -/
 def project (row : ChunkRow) : ExceptT String IO Projected := do
@@ -288,7 +306,8 @@ def project (row : ChunkRow) : ExceptT String IO Projected := do
       ("classes", u.readInstances.map (·.1)), ("orderedClasses", u.instanceOrderReads)]
     pairs := [("scopes", u.readScopes.map fun (e, ns, _) => (e, ns))]
     provLists := [("states", u.extMods.map (·.1)), ("classes", u.extInsts.map (·.1))]
-    provPairs := [("scopes", u.extScopes.map fun (e, ns, _) => (e, ns))] }
+    provPairs := [("scopes", u.extScopes.map fun (e, ns, _) => (e, ns))]
+    named := namedOf u }
 
 /-- `lake usage-imports project`: exit 0 when every row projected, 2 otherwise. -/
 def runProject (manifest : FilePath) (out? : Option FilePath) : IO UInt32 := do
@@ -308,6 +327,8 @@ def runProject (manifest : FilePath) (out? : Option FilePath) : IO UInt32 := do
       for n in ns do all := all.insert n
     for (_, ps) in p.pairs ++ p.provPairs do
       for (a, b) in ps do all := (all.insert a).insert b
+    for (n, ms) in p.named do
+      all := ms.foldl (·.insert ·) (all.insert n)
   let names := sortedNames all.toArray
   let index : Std.HashMap Name Nat := names.foldl (init := {}) fun m n => m.insert n m.size
   let ids (ns : Array Name) : Json :=
@@ -318,9 +339,12 @@ def runProject (manifest : FilePath) (out? : Option FilePath) : IO UInt32 := do
     .arr ((ps.map fun (a, b) => (index[a]!, index[b]!)).qsort (fun x y => x.1 < y.1 || (x.1 == y.1 && x.2 < y.2))
       |>.foldl (init := #[]) (fun acc p => if acc.back? == some p then acc else acc.push p)
       |>.map fun (a, b) => .arr #[toJson a, toJson b])
+  let namedIds (ns : Array (Name × Array Name)) : Json :=
+    .arr ((ns.map fun (n, ms) => (index[n]!, ms)).qsort (·.1 < ·.1) |>.map fun (k, ms) => .arr #[toJson k, ids ms])
   let sets := projected.map fun p =>
     Json.mkObj (p.fields ++ p.lists.map (fun (k, ns) => (k, ids ns)) ++ p.pairs.map (fun (k, ps) => (k, pairIds ps)) ++
-      [("provides", Json.mkObj (p.provLists.map (fun (k, ns) => (k, ids ns)) ++
+      [("named", namedIds p.named),
+       ("provides", Json.mkObj (p.provLists.map (fun (k, ns) => (k, ids ns)) ++
         p.provPairs.map (fun (k, ps) => (k, pairIds ps))))])
   emit out? <| (Json.mkObj [("version", toJson 1), ("names", namesJson names), ("modules", .arr sets),
     ("errors", .arr (problems.map (·.toJson)))]).compress ++ "\n"
@@ -484,6 +508,9 @@ structure ReadSet where
   provClasses : Array Name
   /-- The imported modules whose header the compile read (`readHeaders`): their imports must not change. -/
   headers : Array Name
+  /-- Each name read by name that more than one module provides, with those modules (`namedOf`): they stay in reach,
+  and in their order. -/
+  named : Array (Name × Array Name)
   deriving Inhabited
 
 /-- A read set of the read-sets file whose `names` table is `names`: each name-valued field holds indices into it. -/
@@ -524,6 +551,12 @@ def ReadSet.ofJson (names : Array Name) (j : Json) : Except String (Name × Read
   let orderedClasses ← match j.getObjValD "orderedClasses" with
     | .null => ids j "classes"
     | _ => ids j "orderedClasses"
+  -- Required: without it the tool cannot tell how many modules provide a name read by name, so it refuses the read set
+  let .ok namedRows := (← field j "named").getArr? | throw "its read set's `named` is not an array"
+  let named ← namedRows.mapM fun p => do
+    let .ok #[n, ms] := p.getArr? | throw s!"its read set holds {p.compress} where it takes a name and its providers"
+    let .ok ms := ms.getArr? | throw s!"its read set holds {p.compress} where it takes a name and its providers"
+    return (← nm false n, ← ms.mapM (nm false))
   return (name, {
     complete := ← bool "complete"
     incomplete
@@ -540,6 +573,7 @@ def ReadSet.ofJson (names : Array Name) (j : Json) : Except String (Name × Read
     provScopes := ← pairs provides "scopes"
     provClasses := ← ids provides "classes"
     headers := ← ids j "headers"
+    named
   })
 
 /-- The `lib/lean` directory of the toolchain this Lake runs under. -/
@@ -786,6 +820,10 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       for m in rs.headers do
         unless (index[m]?.map clo[i]!.get).getD false do
           problems := problems.push (.of nd.name s!"its record observes the header of {m}, which is not in its closure")
+      for (k, ms) in rs.named do
+        for m in ms do
+          unless (index[m]?.map clo[i]!.get).getD false do
+            problems := problems.push (.of nd.name s!"its record names {m} a provider of {k}, which is not in its closure")
   unless problems.isEmpty do return { problems := problems ++ unsupported }
   -- The providers of each key
   let mut provStates : Std.HashMap Name Bits := {}
@@ -809,6 +847,9 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     for k in rs.states do if let some p := provStates[k]? then r := r.unionInter p c
     for k in rs.scopes do if let some p := provScopes[k]? then r := r.unionInter p c
     for k in rs.classes do if let some p := provClasses[k]? then r := r.unionInter p c
+    -- Each module that provides a name read by name stays in reach
+    for (_, ms) in rs.named do
+      for m in ms do r := r.set index[m]!
     recs := recs.set! i (some r)
     -- What the module exports must stay in its reach as what it read does (`INTERFACE.md`, Revision 8)
     let exported := nodes[i]!.exports.foldl (init := Bits.zeros n) fun b m => b.set index[m]!
@@ -969,7 +1010,9 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         (rs.orderedClasses.filterMap fun k => (provClasses[k]?).map fun p => (s!"the instances of {k}", p)) ++
         (rs.scopes.filterMap fun (e, ns) => if orderFreeScope e then none else
           (provScopes[(e, ns)]?).map fun p => (s!"the entries of {e} scoped to {ns}", p)) ++
-        (rs.states.filterMap fun e => (provStates[e]?).map fun p => (s!"the state of {e}", p))
+        (rs.states.filterMap fun e => (provStates[e]?).map fun p => (s!"the state of {e}", p)) ++
+        (rs.named.map fun (k, ms) =>
+          (s!"the providers of {k}", ms.foldl (init := Bits.zeros n) fun b m => b.set index[m]!))
       let keyed := keyed.filterMap fun (what, p) =>
         let q := (Bits.zeros n).unionInter p c
         if several q then some (what, q) else none

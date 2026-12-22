@@ -1288,9 +1288,59 @@ static mutex g_reads_mutex;
 static resolved_set * g_found = new resolved_set();
 static resolved_set * g_states = new resolved_set();
 static resolved_set * g_instances = new resolved_set();
-// Classes whose global instances reached code in their order: synthesis tried a global candidate, or a caller of
-// `getInstances` received the candidate array (`lean_usage_note_instance_global`).
-static resolved_set * g_instances_global = new resolved_set();
+/* A set of 64-bit name hashes in static storage, filled with compare-and-swap (`Name.hash`, its low bit set so that 0
+marks an empty slot): the instance-order marks run inside instance synthesis, so they take no memory from any heap the
+compile uses and keep none of its objects, and move neither a heartbeat nor an address (LINUX-2221). Once half of the
+slots are taken a mark is dropped and `saturated` raised: the writer then counts every class read as ordered. */
+template <unsigned Bits> class hash_mark_set {
+    static constexpr size_t N = size_t(1) << Bits;
+    std::atomic<uint64_t> m_slots[N];
+    std::atomic<size_t> m_count;
+    std::atomic<bool> m_saturated;
+    static size_t start(uint64_t h) { return size_t((h * 0x9E3779B97F4A7C15ull) >> (64 - Bits)); }
+public:
+    void insert(uint64_t h) {
+        h |= 1;
+        size_t i = start(h);
+        for (size_t k = 0; k < N; k++, i = (i + 1) & (N - 1)) {
+            uint64_t v = m_slots[i].load(std::memory_order_relaxed);
+            if (v == h) return;
+            if (v == 0) {
+                if (m_count.load(std::memory_order_relaxed) >= N / 2) {
+                    m_saturated.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                if (m_slots[i].compare_exchange_strong(v, h, std::memory_order_relaxed)) {
+                    m_count.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                if (v == h) return;
+            }
+        }
+        m_saturated.store(true, std::memory_order_relaxed);
+    }
+    bool contains(uint64_t h) const {
+        h |= 1;
+        size_t i = start(h);
+        for (size_t k = 0; k < N; k++, i = (i + 1) & (N - 1)) {
+            uint64_t v = m_slots[i].load(std::memory_order_relaxed);
+            if (v == h) return true;
+            if (v == 0) return false;
+        }
+        return false;
+    }
+    size_t count() const { return m_count.load(std::memory_order_relaxed); }
+    bool saturated() const { return m_saturated.load(std::memory_order_relaxed); }
+};
+// Classes whose global instances a caller received in their order (`lean_usage_note_instance_global`).
+static hash_mark_set<14> g_instances_global;
+// Global instances, by constant, that instance synthesis tried (`lean_usage_note_instance_tried`).
+static hash_mark_set<18> g_instances_tried;
+// The contexts of the `SynthInstance.main` searches running on this thread, innermost last
+// (`lean_usage_synth_main_enter`); a search nested deeper than the array is not registered, so its nodes are marked.
+static constexpr unsigned g_synth_main_cap = 64;
+static thread_local lean_object * g_synth_mains[g_synth_main_cap];
+static thread_local unsigned g_synth_main_depth = 0;
 static resolved_set * g_headers = new resolved_set();
 static resolved_set * g_digested = new resolved_set();
 static atomic<bool> g_digested_ready(false);
@@ -1317,7 +1367,6 @@ struct state_bits {
 };
 MK_THREAD_LOCAL_GET_DEF(state_bits, get_seen_states);
 MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_instances);
-MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_instances_global);
 // Constants whose value the kernel unfolded (`lean_usage_note_body_read`).
 static resolved_set * g_body_reads = new resolved_set();
 MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_body_reads);
@@ -1485,8 +1534,31 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_instance(b_obj_arg cls, obj_arg x
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_instance_global(b_obj_arg cls, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
-        note_single(get_seen_instances_global(), *g_instances_global, cls);
+        g_instances_global.insert(lean_name_hash(cls));
     return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_instance_tried(b_obj_arg inst, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+        g_instances_tried.insert(lean_name_hash(inst));
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_synth_main_enter(obj_arg ctx) {
+    if (g_synth_main_depth < g_synth_main_cap)
+        g_synth_mains[g_synth_main_depth] = ctx;
+    g_synth_main_depth++;
+    return ctx;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_synth_main_exit(obj_arg x) {
+    if (g_synth_main_depth > 0)
+        g_synth_main_depth--;
+    return x;
+}
+extern "C" LEAN_EXPORT uint8 lean_usage_synth_main_holds(b_obj_arg ctx) {
+    unsigned n = g_synth_main_depth < g_synth_main_cap ? g_synth_main_depth : g_synth_main_cap;
+    for (unsigned i = 0; i < n; i++)
+        if (g_synth_mains[i] == ctx)
+            return 1;
+    return 0;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_found_names() {
     lock_guard<mutex> lock(g_reads_mutex);
@@ -1514,9 +1586,17 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_instances() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_instances->to_array();
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_read_instances_global() {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return g_instances_global->to_array();
+extern "C" LEAN_EXPORT uint8 lean_usage_instance_global_class(b_obj_arg cls) {
+    return g_instances_global.contains(lean_name_hash(cls));
+}
+extern "C" LEAN_EXPORT uint8 lean_usage_instance_tried(b_obj_arg inst) {
+    return g_instances_tried.contains(lean_name_hash(inst));
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_instance_tried_count() {
+    return lean_usize_to_nat(g_instances_tried.count());
+}
+extern "C" LEAN_EXPORT uint8 lean_usage_instance_order_saturated() {
+    return g_instances_global.saturated() || g_instances_tried.saturated();
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_read_decls() {
     lock_guard<mutex> lock(g_reads_mutex);

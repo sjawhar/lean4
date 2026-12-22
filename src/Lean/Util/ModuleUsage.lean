@@ -1226,9 +1226,10 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
 version as absent. 21 adds `sealedReads` and `sealedReadsComplete` (`writeUsage`): the readers past the seal that
 the compile named, and whether its record holds every read. 22 adds `importBookkeeping`: the per-module reads that only
 an import itself made (`Lean.Compiler.ImportBookkeeping`). 40 adds `instanceOrderReads`: the classes whose global
-instances reached code in their order (`noteUsageInstanceGlobal`). Format numbers are allocated by line, the
+instances reached code in their order (`noteUsageInstanceGlobal`). 41 computes it from the marks kept off Lean's heap
+(`instanceOrderReadsOf`), and adds `namedProviders` (`namedProvidersOf`). Format numbers are allocated by line, the
 usage-imports member taking the 40s (`INTERFACE.md` of `lake usage-imports`). -/
-def usageVersion : Nat := 40
+def usageVersion : Nat := 41
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1243,8 +1244,6 @@ private structure ReadSnapshot where
   states : Array Name
   scopes : Array (Name × Name)
   instances : Array Name
-  /-- The classes whose global instances reached code in their order (`noteUsageInstanceGlobal`). -/
-  instancesGlobal : Array Name
   headers : Array Name
 
 private def ReadSnapshot.take : BaseIO ReadSnapshot := do
@@ -1257,8 +1256,54 @@ private def ReadSnapshot.take : BaseIO ReadSnapshot := do
     states := (← usageReadStates)
     scopes := (← usageReadScopes)
     instances := (← usageReadInstances)
-    instancesGlobal := (← usageReadInstancesGlobal)
     headers := (← usageReadHeaders) }
+
+/-- The instance-order reads (`instanceOrderReads`): of the classes read (`classes`, the `readInstances` set), those
+`noteUsageInstanceGlobal` marked, and the class of each global instance that synthesis tried (`noteUsageInstanceTried`):
+the head of the instance's first discrimination-tree key, among the instance entries every imported module and the
+module itself export. The marks are name hashes, so a hash another name shares can only add a class. Every class read
+counts if a mark was dropped (`usageInstanceOrderSaturated`) or a tried hash matches no exported instance entry (an
+instance by `attribute [local instance]`, whose entry no module exports). -/
+private def instanceOrderReadsOf (env : Environment) (classes : Array Name) : BaseIO (Array Name) := do
+  if ← usageInstanceOrderSaturated then return classes
+  let mut out : NameSet := {}
+  for c in classes do
+    if ← usageInstanceGlobalClass c then out := out.insert c
+  let classOf (e : Meta.InstanceEntry) : Option (Name × Name) := do
+    let n ← e.globalName?
+    let some (Meta.DiscrTree.Key.const cls _) := e.keys[0]? | none
+    return (n, cls)
+  let mut entries : Array (Name × Name) := #[]
+  for i in [0:env.header.moduleNames.size] do
+    for e in Meta.instanceExtension.ext.getModuleEntriesRaw env i do
+      match e with
+      | .global a | .scoped _ a => if let some p := classOf a then entries := entries.push p
+  for e in (Meta.instanceExtension.ext.exportedEntriesRaw env).private do
+    match e with
+    | .global a | .scoped _ a => if let some p := classOf a then entries := entries.push p
+  let mut matched : Std.HashSet UInt64 := {}
+  for (n, cls) in entries do
+    if ← usageInstanceTried n then
+      matched := matched.insert (n.hash ||| 1)
+      out := out.insert cls
+  if matched.size < (← usageInstanceTriedCount) then return classes
+  return out.toArray.qsort Name.quickLt
+
+/-- The named providers (`namedProviders`): for each name the compile read by name (`found`, and the declarations of
+`readDecls`) that a module of the import closure gives a non-local attribute (its `indirect` list, `indirectModUseExt`),
+those modules, sorted. They provide entries for the name besides its declaring module, which `lake usage-imports` keeps in
+reach, in their order. -/
+private def namedProvidersOf (env : Environment) (names : Array Name) : Array (Name × Array Name) := Id.run do
+  let mut givers : NameMap (Array Name) := {}
+  for i in [0:env.header.moduleNames.size] do
+    for e in PersistentEnvExtension.getModuleEntriesRaw indirectModUseExt env i do
+      givers := givers.alter e.declName fun ms? =>
+        let ms := ms?.getD #[]
+        some (if ms.contains env.header.moduleNames[i]! then ms else ms.push env.header.moduleNames[i]!)
+  let mut out : Array (Name × Array Name) := #[]
+  for n in (names.qsort Name.quickLt).eraseReps do
+    if let some ms := givers.find? n then out := out.push (n, ms.qsort Name.quickLt)
+  return out
 
 private structure ReadDigests where
   found : Array (Name × Name × Digest) := #[]
@@ -1667,8 +1712,11 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"importedDigests\":")
     (imported (extraMods.map (·.module)) s.importedModuleDigest?) pair
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
-  out := arrayJsonInto (out ++ ",\"instanceOrderReads\":") (snapshot.instancesGlobal.qsort Name.quickLt) nameJsonInto
+  out := arrayJsonInto (out ++ ",\"instanceOrderReads\":") (← instanceOrderReadsOf env snapshot.instances) nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf own)
+  let named := namedProvidersOf env (snapshot.found ++ snapshot.decls.map (·.2))
+  out := arrayJsonInto (out ++ ",\"namedProviders\":") named fun acc (n, ms) =>
+    (arrayJsonInto ((nameJsonInto (acc.push '[') n).push ',') ms nameJsonInto).push ']'
   let exhausted ← Core.heartbeatExhausted
   out := out ++ ",\"noskip\":" ++ toString (incrLoaded || !reads.complete || ownExt?.isNone || exhausted)
   out := arrayJsonInto (out ++ ",\"own\":") own pair
