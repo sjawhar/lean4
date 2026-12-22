@@ -12,12 +12,24 @@ export SLICED_CASES="tk_root_hit tk_root_hit_pre tk_root_simponly tk_root_simpro
   tk_grind_bvdecide_norm tk_grind_bvnorm_norm
   tk_inst_hit tk_inst_star tk_inst_prio tk_inst_cache tk_inst_other tk_off_inst tk_inst_fvar tk_inst_default
   tk_inst_outparam tk_inst_libsimproc tk_inst_local tk_inst_local_imp tk_inst_local_use tk_inst_local_imp_use
-  tk_inst_bykey_other tk_inst_bykey_hit tk_inst_index_whole tk_tree_id_keep tk_tree_id_collide"
+  tk_inst_bykey_other tk_inst_bykey_hit tk_inst_index_whole tk_tree_id_keep tk_tree_id_collide
+  tk_libsimp_grind_keep tk_libsimp_inst_keep tk_libsimp_inner_hit tk_libsimp_inner_other
+  tk_sproute_grindExt_getState tk_sproute_grindExt_envExtension tk_sproute_grindExt_moduleEntries
+  tk_sproute_instanceExtension_envExtension tk_sproute_instanceExtension_moduleEntries"
 # one generated case per public route that reads an index (`../usageKeys.routes` rows `whole` and `named`; the cases
 # are in treekeys.sh)
 while read -r tk_name tk_kind _; do
   [ -z "$tk_name" ] || [ "${tk_name:0:1}" = "#" ] && continue
   [ "$tk_kind" = whole ] || [ "$tk_kind" = named ] || continue
   SLICED_CASES+=" tk_route_${tk_name//./_}"
+done < "$(dirname "${BASH_SOURCE[0]}")/../usageKeys.routes"
+# one generated case per route of grind and the instance table, run by a library simproc (`tk_sproute_*` in
+# treekeys.sh, which uses the same rows)
+while read -r tk_name tk_kind _; do
+  [ -z "$tk_name" ] || [ "${tk_name:0:1}" = "#" ] && continue
+  [ "$tk_kind" = whole ] || [ "$tk_kind" = named ] || continue
+  [[ $tk_name = Lean.Meta.Grind.* || $tk_name = Lean.Meta.getGlobalInstancesIndex || $tk_name = Lean.Meta.instanceExtension ||
+    $tk_name = Lean.Meta.getErasedInstances ]] || continue
+  SLICED_CASES+=" tk_sproute_${tk_name//./_}"
 done < "$(dirname "${BASH_SOURCE[0]}")/../usageKeys.routes"
 export LAKE_USAGE_CUTOFF_TRACE=1
