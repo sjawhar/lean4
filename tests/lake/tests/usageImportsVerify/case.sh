@@ -512,6 +512,27 @@ EOF
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
+# A target that T's modules need writes T.Edit's original source before they compile, in every build: no build
+# compiles the edit, and every build gives the baseline's outputs. Lake sees the source it compiles unchanged, and every
+# build repeats; only the read of the edited source after each build sees that it is not the edit `verify` wrote
+rewrite-before-compile)
+  base
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+target pre : Unit := do
+  IO.FS.writeFile "T/Edit.lean" "import Lean\nimport T.Base\nimport T.Spare\ndef editVal : Nat := base\n"
+  return .nil
+lean_lib T where
+  globs := #[.submodules `T]
+  needs := #[pre]
+EOF
+  prepare T -- T.Base T.Edit T.Spare
+  refused 'not the edit' --manifest manifest.json --report report.json --out verify.json T
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+
 # Case 34 (usage-imports-verify-r18-env.json): the configuration imports a module that loads a native library, whose
 # constructor sets R18_DYNAMIC_MODE in Lake's environment from T.Edit's source, so the compiles of the edited round
 # run in another environment than the baseline's. `verify` records each compile's environment and refuses, naming the
