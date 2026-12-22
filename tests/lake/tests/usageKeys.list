@@ -65,3 +65,6 @@ inst usageCutoffTreeKeys tk_inst_local pair
 inst usageCutoffTreeKeys tk_inst_local_imp pair
 inst usageCutoffTreeKeys tk_inst_local_use pair
 inst usageCutoffTreeKeys tk_inst_local_imp_use pair
+inst usageCutoffTreeKeys tk_inst_bykey_other pair
+inst usageCutoffTreeKeys tk_inst_bykey_hit control
+inst usageCutoffTreeKeys tk_inst_index_whole whole

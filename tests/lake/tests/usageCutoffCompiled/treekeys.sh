@@ -489,10 +489,9 @@ tk_inst_outparam_s1() {
   tk_z $'structure FreshT where\n  x : Nat\nderiving Repr\ninstance (priority := high) : MyO Nat FreshT := ⟨fun n => ⟨n⟩⟩'
 }
 tk_inst_outparam_c_check() { rd_compiled && rd_message 3 0 && rd_message '\{ x := 3 \}'; }
-# A local instance attribute (`attribute [local instance] x`, as 63 of the 71 machcsl modules on queue run 50037287061
-# that read the instance table whole) changes no read of B's: an instance of another class Z adds keeps B, whether x is
-# B's own (`tk_inst_local`) or imported from A, which does not change (`tk_inst_local_imp`), and whether B's queries
-# use it (`tk_inst_local_use`, `tk_inst_local_imp_use`).
+# A local instance attribute (`attribute [local instance] x`) changes no read of B's: an instance of another class Z
+# adds keeps B, whether x is B's own (`tk_inst_local`) or imported from A, which does not change (`tk_inst_local_imp`),
+# and whether B's queries use it (`tk_inst_local_use`, `tk_inst_local_imp_use`).
 tk_inst_local_s0() {
   tk_inst_files 'MyC.v (α := Nat)' '' $'@[reducible] def myBoolC : MyC Bool := ⟨7⟩\nattribute [local instance] myBoolC'
 }
@@ -516,3 +515,29 @@ tk_inst_local_use_s0() {
 }
 tk_inst_local_use_s1() { tk_inst_other_s1; }
 tk_inst_local_use_c_check() { tk_reason; tk_keep && rd_message 8; }
+# `Meta.getGlobalInstancesByKey`, for code that inspects the instance table without synthesis (machcsl's `FrameFilter`
+# asks which `Frame` instances may unify with a query): its unification query stands for the read, so an instance of
+# another class keeps B (`tk_inst_bykey_other`) and one its query unifies with compiles B (`tk_inst_bykey_hit`), while
+# `getGlobalInstancesIndex` hands the whole table on and stays a whole read (`tk_inst_index_whole`).
+tk_inst_bykey_b() {
+  printf 'import T.A\nimport T.Z\nimport Lean\nopen Lean Meta\n#eval show MetaM Unit from do\n  let n := (%s).size\n  logInfo m!"found {n}"\n' \
+    "$1" > T/B.lean
+}
+tk_inst_bykey_s0() {
+  rd_package; tk_inst_a; tk_z ''; tk_inst_bykey_b '← getGlobalInstancesByKey (mkApp (mkConst ``MyC) (mkConst ``Nat))'
+}
+tk_inst_bykey_other_s0() { tk_inst_bykey_s0; }
+tk_inst_bykey_other_s1() { tk_inst_other_s1; }
+tk_inst_bykey_other_c_check() { tk_reason; tk_keep && rd_message 'found 1'; }
+tk_inst_bykey_hit_s0() { tk_inst_bykey_s0; }
+tk_inst_bykey_hit_s1() { tk_inst_hit_s1; }
+tk_inst_bykey_hit_c_check() { tk_reason; rd_compiled && rd_message 'found 1' 0 && rd_message 'found 2'; }
+tk_inst_index_whole_s0() {
+  rd_package; tk_inst_a; tk_z ''
+  tk_inst_bykey_b '← (← getGlobalInstancesIndex).getUnify (mkApp (mkConst ``MyC) (mkConst ``Nat))'
+}
+tk_inst_index_whole_s1() { tk_inst_other_s1; }
+tk_inst_index_whole_c_check() {
+  tk_reason; rd_built && rd_message 'found 1' || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = public-getter ]
+}
