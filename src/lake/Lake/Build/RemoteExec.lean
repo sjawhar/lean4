@@ -927,8 +927,9 @@ What a module's `run` request hands the action, for reading its compile's read r
 each name in the input root that the request takes as an input, writes inline or declares as an output, with its local
 file; the names of the imports' artifacts among them; the names of the module's source, which Lake's key holds without
 its line endings, so that a compile-time read of it is not keyed (as locally); the action's declared outputs; the
-toolchain directory the request names (the action's key holds that toolchain by its digest); and whether the usage
-cutoff is on.
+toolchain directory the request names (the action's key holds that toolchain by its digest); whether the usage
+cutoff is on; and whether every name here is a relative path in normal form (`inputRootNameKind`), which the record's
+reader then need not normalize.
 -/
 public structure ServiceHanded where
   names : Array (String × FilePath) := #[]
@@ -937,6 +938,7 @@ public structure ServiceHanded where
   outputs : Array String := #[]
   sysroot : String := ""
   cutoff : Bool := false
+  plain : Bool := false
 
 /--
 The module's source in the action's input root: its path relative to its package's directory. The compiler gets
@@ -1239,13 +1241,44 @@ public inductive PromotionError
 public def PromotionError.ofError (e : RemoteExec.Error) (epoch : Nat) (msg : String) : PromotionError :=
   if e.code == .unavailable then .unavailable epoch msg else .failed msg
 
+/-- How a name in an action's input root names a file (`inputRootNameKind`). -/
+public inductive InputRootName where
+  /-- A relative path in normal form: not empty, with no empty, `.` or `..` component. -/
+  | plain
+  /-- Another relative path with no `..` component. -/
+  | relative
+  /-- An absolute path, or one with a `..` component, which could name a file outside the root. -/
+  | outside
+  deriving BEq
+
+/-- How the name `n` in an action's input root names a file, by one pass over its bytes (the separators of
+`FilePath.pathSeparators`). -/
+public def inputRootNameKind (n : String) : InputRootName := Id.run do
+  if (FilePath.mk n).isAbsolute then return .outside
+  let b := n.toUTF8
+  let sep (c : UInt8) : Bool := c == 47 || (System.Platform.isWindows && c == 92)
+  let mut kind : InputRootName := if b.size == 0 then .relative else .plain
+  let mut start := 0
+  for i in [0:b.size + 1] do
+    if i == b.size || sep b[i]! then
+      let len := i - start
+      if len == 2 && b[start]! == 46 && b[start + 1]! == 46 then return .outside
+      if len == 0 || (len == 1 && b[start]! == 46) then kind := .relative
+      start := i + 1
+  return kind
+
 /-- The error of `target`'s request when one of its `names` in the action's input root is absolute or has a `..`
-component, which could name a file outside the root. -/
-public def checkInputRootNames (target : String) (names : Array String) : Except PromotionError Unit :=
-  match names.find? fun n => let p := FilePath.mk n; p.isAbsolute || p.components.contains ".." with
-  | some name => .error (.failed s!"{target}: the request names {name}, which is not a path below the action's \
-      input root")
-  | none => .ok ()
+component, which could name a file outside the root (`inputRootNameKind`); otherwise whether every name is a relative
+path in normal form. -/
+public def checkInputRootNames (target : String) (names : Array String) : Except PromotionError Bool := do
+  let mut plain := true
+  for n in names do
+    match inputRootNameKind n with
+    | .outside => throw (.failed s!"{target}: the request names {n}, which is not a path below the action's \
+        input root")
+    | .relative => plain := false
+    | .plain => pure ()
+  return plain
 
 /--
 Leaves the build action of a service action, which started at the log position `pos`, because a promotion of one of

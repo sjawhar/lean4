@@ -2099,7 +2099,7 @@ def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleRea
   -- The files whose raw bytes the key holds: the request's names but its declared outputs, the source's names and the
   -- imports' artifacts (keyed as imports: with the usage cutoff on, by their usage only)
   let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile (handed.names.map (·.1)) handed.imports handed.outputs
-    handed.sysroot handed.cutoff (notRaw := handed.outputs ++ handed.sources ++ handed.imports)
+    handed.sysroot handed.cutoff (notRaw := handed.outputs ++ handed.sources ++ handed.imports) (plain := handed.plain)
   removeFileIfExists mod.serviceReadsFile
   -- As for a local compile (`Module.buildLean`): the first observation the key does not determine, by its spelling
   if let some (p, op) := reads.first? then
@@ -3737,12 +3737,15 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let inputs := if inline?.isSome then importPaths ++ head.inputFiles ++ needed else
     srcRels.map (presetup.srcFile, ·) ++ importPaths ++ head.inputFiles ++ needed
   let digestInputs := importDigests ++ head.digestInputs
-  -- `LEAN_PATH` split as the service splits it: a key with `:` makes an entry of its own
   let names := inputs.map (·.2)
   let names := if inline?.isSome then names ++ srcRels else names
-  let names := names ++ digestInputs.map (·.2.1) ++ outs ++ (head.leanPath.splitOn ":").toArray
-  if let .error e := checkInputRootNames mod.name.toString names then
-    return .error e
+  let names := names ++ digestInputs.map (·.2.1) ++ outs
+  -- whether every name the request hands is in normal form (`ServiceHanded.plain`); `LEAN_PATH` is split as the
+  -- service splits it (a key with `:` makes an entry of its own), and its entries are not handed files
+  let plain ← match checkInputRootNames mod.name.toString names,
+      checkInputRootNames mod.name.toString (head.leanPath.splitOn ":").toArray with
+    | .error e, _ | _, .error e => return .error e
+    | .ok plain, .ok _ => pure plain
   let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++
     digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
   -- What the request hands the action, by its name in the input root (`Module.serviceReads`): an inline source under
@@ -3758,6 +3761,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
       outputs := outs
       sysroot := head.sysroot
       cutoff := usage
+      plain := plain && (mod.remoteOutputFiles usage).toArray.all fun (rel, _, _) => inputRootNameKind rel == .plain
     }
   let setupFiles := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
   let files := match inline? with
