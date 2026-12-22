@@ -1,4 +1,4 @@
-# `usekey.part`: the compile's part of a module's usage key, format 4
+# `usekey.part`: the compile's part of a module's usage key, format 5
 
 `lean --usage=U --usekey=P --usage-compact=K` writes `P`, the part of the module's usage key (`.usekey`) that is a
 function of the compile's own inputs and outputs (`Lean.ModuleUsage.writeUsekeyPart`), and `K`, the compact record of
@@ -21,6 +21,15 @@ The compile's read record (`lean --reads`, `Lean.ReadRecord`) holds every file t
 cutoff on, the key holds an import's usage, not the bytes of its artifacts: a part that read those bytes at the end of
 the compile left the module with no key. Lake supplies the three from the hashes it holds of the artifacts it handed
 the compile (`contentHash`), the same `fileDigest` bytes.
+
+Format 5 is format 4 without the closure rows and the pins, whose bytes grew with the closure: about 172 bytes per
+module of the closure, 309 KB per module of F0's slice (machcsl-riscv a821da12, mean closure 1,894 modules), 2.88 GB
+that every all-cached build of the slice fetched from the build service. The header drops `closureFlat` and `pins`,
+and gains `rows` (one hex digit of flags per module of `importArts`), `rowsData` and `rowsDataModules` (digests of the
+header-imports and compiler-table digests of the rows with data) and `rowsExact`. Lake derives the pins from `rows`,
+and checks the rows against its own bindings by the two digests, reading the `.usage`'s `closureFlat` rows, as format
+4 did, only when the digests do not show every row to hold (below). Every other header field, the segments, the
+compact record and the joined key (version 27, the same bytes for the same compile) are as in format 4.
 
 ## Invocation
 
@@ -49,7 +58,7 @@ P = H 0x0A I E
 - `I`, the private importer view: `header.importer` bytes.
 - `E`, the exported importer view: `header.importerE` bytes when that is a number, none when it is `null`.
 - `size P = size H + 1 + header.importer + (header.importerE or 0)`. A reader refuses `P` (writes no key) if the size
-  differs, `H` does not parse, a field is missing or has another JSON type, or `version` is not `4`.
+  differs, `H` does not parse, a field is missing or has another JSON type, or `version` is not `5`.
 
 Value forms:
 - digest: a string of 32 lowercase hex digits (`toJson Lean.ModuleUsage.Digest`).
@@ -62,7 +71,6 @@ The keys, in this order:
 
 | Key | JSON type | Value |
 |---|---|---|
-| `closureFlat` | array | The `.usage`'s `closureFlat`, the same bytes: one row `[name, isExported, importAll, hasData, irPhases, hasIR, imports \| null, table \| null]` per workspace module the compile loaded, in load order, or `[]` (a closure without a `module` file). Lake reads it with `flatRowsOfJson` for `UsageSidecar.loadedWithData?`, `untrustedRead?` and `flatClosureMismatch?`. |
 | `extra` | array of `[name, digest \| null]` | One element per entry of the `.usage`'s `extra` list, in its order, with duplicates (the list can name a module more than once): module `m` and `m`'s entry of the `.usage`'s `importedDigests`, or `null` when it has none. |
 | `flat` | boolean | `flatClosure` as Lean computes it from its own header and `importArts`: for a `module` file, whether a module of `importArts` is a `module` file (`ImportArtifacts.toArrays.size > 1`); otherwise, whether a direct import is one. |
 | `importedClosures` | array of `[name, digest]` | The `.usage`'s `importedClosures`, as it has them (sorted by `Name.quickLt`, each name once). |
@@ -70,13 +78,16 @@ The keys, in this order:
 | `importerE` | number or `null` | `size E`; `null` when the `.usage` has no `exported` object (not a `module` file, or one without exported digests). |
 | `olean` | digest | `fileDigest` of the `-o` file, read once after Lean wrote it. |
 | `oleanSha` | digest | `Lean.ModuleUsage.Digest.ofBytes` (the first 128 bits of SHA-256) of the same bytes. A client compares its hex with the first 32 hex digits of the SHA-256 that a service's record gives for the `.olean`, and `usage` likewise with the record's `.usage`. |
-| `pins` | array of `[name, boolean]` | The key's `pins`: `UsageSidecar.pins`. With no closure rows, each `module` file of `importArts`, in its order, pinned whole (`true`). Otherwise, in `importArts` order, each `module` file with a row: `true` when the row has no data, else `false` when the row has IR; a `module` file without a row is not pinned. Rows are taken last-wins per name. |
 | `private` | digest or `null` | For a `module` file (the header's `module` keyword), `fileDigest` of `-o` with the extension `.private` added (`FILE.olean.private`); otherwise `null`. |
 | `refused` | `null` or string | `"uncovered"` when `uncovered` names a module: Lake writes no key. When it is not `null`, `importer` is `0`, `importerE` is `null` and the compact record is empty; the other fields still hold their values. |
+| `rows` | string | One lowercase hex digit per module of `importArts`, in its order (`NameMap` order, as Lake's `importArts`): the sum of `1` when a row of the `.usage`'s `closureFlat` names the module, `2` when that row has data (`hasData`), `4` when it is `importAll`, `8` when it has IR (`hasIR`); for a module with several rows, the last one's. `0` for a module of `importArts` that the compile did not load. Every digit is `0` when `closureFlat` is `[]` (a closure without a `module` file). Size: the size of `importArts`, 1.9 KB at F0's mean closure. |
+| `rowsData` | digest | `Enc` from `{}`: `.nat n`, `n` the number of modules whose `rows` digit has `2`; then for each of them, in `importArts` order, `.name m`, the row's `imports` and its `table` each as `.opt` of `.digest` (`.u8 0` for `null`, `.u8 1` then the digest). `Digest.ofBytes` of the bytes (`Enc.finish`). |
+| `rowsDataModules` | digest | `rowsData` over only those of them whose artifacts in `importArts` are a `module` file's (`ImportArtifacts.toArrays.size > 1`). |
+| `rowsExact` | boolean | Whether each row of `closureFlat` names a module of `importArts` and no module has two rows. When it is `false`, Lake checks the rows of the `.usage` itself (step 6). |
 | `server` | digest or `null` | As `private`, for `FILE.olean.server`. |
 | `uncovered` | name or `null` | `UsageSidecar.uncoveredModule? importArts flat`: the first module of `importArts`, in its order, that is not among the `.usage`'s `digested` names, considering only the modules the compile loaded with data (closure rows with `hasData`) when `flat` holds and there are rows. Lake's message: "`{uncovered}`, of its closure, had no digests when it compiled". |
 | `usage` | digest | `Lean.ModuleUsage.Digest.ofBytes` of the `.usage` bytes Lean wrote. |
-| `version` | number | `4`, this format. |
+| `version` | number | `5`, this format. |
 
 ## Segments `I` and `E`: the importer views
 
@@ -102,6 +113,15 @@ entries in order, its `used`, the names of its `extra` entries in order (duplica
 bytes Lake's `PrefilterUsage.encode` makes of the parsed `.usage` today. Empty when `encode` gives `none` (a number
 component of 2^64 or more) or `refused` is not `null`, and written either way.
 
+## Pins from `rows`
+
+Lake's `UsageSidecar.pins` of `importArts` for the rows: with every digit of `rows` `0`, each `module` file of
+`importArts`, in its order, pinned whole (`true`); otherwise, in `importArts` order, each `module` file whose digit has
+`1`: `true` when the digit does not have `2` (no data), else `false` when it has `8` (IR); a `module` file whose digit
+has `2` without `8`, or that has no row, is not pinned. These are the pins format 4's header held: the key's `pins`
+value is their JSON, `[[name, boolean], ...]` with each name as `nameToJson` gives it, printed as `Json.compress`
+prints it.
+
 ## The joined key (Lake)
 
 ```
@@ -113,28 +133,38 @@ component of 2^64 or more) or `refused` is not `null`, and written either way.
 `X`: the compressed JSON array of `[name, olean, moduleDigest]` for each header `extra` entry whose module
 `findModule?` finds, with `olean` Lake's `contentHash` of the module's `.olean` in `importArts` and `moduleDigest`
 the header's. `F`: `toJson flat`. `I`, `E`: the segments. `G`: Lake's `logDigest` of the compile's log. `M`: Lake's
-`pinsHash` of the header's `pins` over `importArts` (`Enc` from `{}`: `.nat pins.size`; for each pin `(m, whole)`,
+`pinsHash` of the pins from `rows` over `importArts` (`Enc` from `{}`: `.nat pins.size`; for each pin `(m, whole)`,
 `.name m`, `.bool whole`, then `.u8 1`, `.nat paths.size` and `.digest (contentHash p)` for each `p` of `paths`, which
 are `arts.toArrays.flatten` when `whole` and `arts.toArrays[1]` (the IR row, or none) otherwise; `.u8 0` for a pinned
-module not in `importArts`). `O`, `U`: `toJson` of the header values. `P`: the header's `pins` value, the same bytes.
-`R`, `S`: the header's `private` and `server`, present exactly when Lake's `presetup.isModule` holds (a `null` there
-refuses).
+module not in `importArts`). `O`, `U`: `toJson` of the header values. `P`: the JSON of the pins from `rows`, the bytes
+format 4's header held. `R`, `S`: the header's `private` and `server`, present exactly when Lake's
+`presetup.isModule` holds (a `null` there refuses).
 Without `"input":"<hex>",` the bytes give the usage-index name (`Hash.ofString`).
 
 ## What Lake's `acceptUsekey` reads, in order
 
 1. The source stamps, as `writeUsekey`.
-2. `P`: its size and `version` 4, else no key.
+2. `P`: its size and `version` 5, else no key.
 3. `flat`: Lake's `flatClosure presetup importArts` must equal the header's.
 4. `refused`: with `"uncovered"`, no key, with the message that names `uncovered`.
 5. A local compile only: Lake's `modsysHash` of `importArts` now must equal `modsysBefore`, taken as the compile
    started.
-6. `closureFlat`: `untrustedRead? flat untrustedBefore`, then `untrustedRead? flat (untrustedClosureModules …)`, each with
-   `loadedWithData?` of these rows; then `flatClosureMismatch?` of these rows (`moduleFilesOnly := !flat`).
+6. The closure rows. With `rowsExact` `false`, this whole step reads the `.usage`'s `closureFlat` rows, as format 4
+   did (on the build service Lake fetches the `.usage`). With `rowsExact`: the modules loaded with data are those whose
+   `rows` digit has `2`, none when every digit is `0`; `untrustedRead? flat untrustedBefore`, then
+   `untrustedRead? flat (untrustedClosureModules …)`, each with that set as `loadedWithData?`. Then the row check
+   (`flatClosureMismatch?`, `moduleFilesOnly := !flat`): for each module whose digit has `2` (only the `module` files
+   with `moduleFilesOnly`), in `importArts` order, its level must be the digit's (`importAll`, `4`, as `ImportView.of`
+   of its artifacts needs), it must be findable, and its binding (`importUsage?`) must exist; `Enc` of each binding's
+   `imports` and `table`, as `rowsData` encodes the rows', must give `rowsData` (`rowsDataModules` with
+   `moduleFilesOnly`). Then the rows hold. When every digit is `0` (no rows), they hold with `moduleFilesOnly` and fail
+   otherwise ("its record has no closure rows"), as in format 4. If one of the checks fails, Lake runs format 4's row
+   check on the `.usage`'s `closureFlat` rows, which gives the verdict and its reason. So the verdict is always format
+   4's.
 7. `importedClosures`: `closureHash` (with them when `flat` is false).
 8. `extra`: per entry (`findModule?`; the binding's `moduleDigest` must equal the header's, and the `.olean` hash is
    Lake's `contentHash`).
-9. `pins`: Lake's `pinsHash` over `importArts`.
+9. Pins: the pins from `rows`; Lake's `pinsHash` over `importArts`.
 10. The join, with `pins`, `olean`, `usage`, `server`, `private` and the segments.
 11. A service compile: `oleanSha` and `usage` against the run's record (Lake checks it before step 5).
 
