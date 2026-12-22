@@ -429,6 +429,43 @@ EOF
   test_cmd grep -F '"spec":"@p/notes"' verify.json
   ;;
 
+# A custom target outside the scope fetches T.«altr-juart» and T.«2nd», whose components need escapes (machcsl has
+# Firmware.…altr-juart…). Both are edited: the trace must name them exactly, so the target is a dependent of each and
+# both proposals are `unverified`
+scope-trace-escaped)
+  base
+  printf 'import Lean\nimport T.Base\nimport T.Spare\ndef hyph : Nat := base\n' > T/altr-juart.lean
+  printf 'import Lean\nimport T.Base\nimport T.Spare\ndef second : Nat := base\n' > T/2nd.lean
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target stamp pkg : Unit := do
+  let some a ← findModule? `T.«altr-juart» | error "no T.altr-juart"
+  let some b ← findModule? `T.«2nd» | error "no T.2nd"
+  let ja ← a.olean.fetch
+  let jb ← b.olean.fetch
+  (ja.mix jb).mapM fun _ => do
+    IO.FS.createDirAll pkg.buildDir
+    IO.FS.writeFile (pkg.buildDir / "stamp.txt") "built"
+EOF
+  test_run build T stamp
+  MODS="T.2nd T.Base T.Edit T.Spare T.altr-juart"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.altr-juart,T.2nd $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json --scope T
+  test_cmd $FIX vexpect verify.json unverified 'T.altr-juart remove=unverified' 'T.2nd remove=unverified' \
+    determinism=ok
+  test_cmd grep -F 'the target p/stamp, outside the scope, depends on it (1 dependents outside the scope)' verify.json
+  test_cmd grep -F '"first":{"kind":"target","package":["p"],"target":["stamp"]}' verify.json
+  test_cmd grep -F '"name":["T","altr-juart"]' verify.json
+  test_cmd grep -F '"name":["T","2nd"]' verify.json
+  ;;
+
 # A custom target outside the scope whose build fails cannot be traced: it stays a dependent of every edited module,
 # so T.Edit's proposal is `unverified`, the failed trace in its reason
 scope-trace-failed)
