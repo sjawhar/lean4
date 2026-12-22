@@ -618,12 +618,80 @@ public def BackgroundStop.stopped (s : BackgroundStop) (generation : Nat) : Base
 })"]
 opaque appendOnce (path : @& String) (bytes : @& ByteArray) : BaseIO UInt32
 
+/-- Appends `bytes` to `file` with one `write` where the system has one (`appendOnce`), else through a handle. -/
+def appendBytes (file : FilePath) (bytes : ByteArray) : BaseIO Unit := do
+  if (← appendOnce file.toString bytes) == ENOSYS then
+    discard <| (show IO Unit from do (← IO.FS.Handle.mk file .append).write bytes).toBaseIO
+
+/-- The log's text of `lines`: each one's compressed JSON and a newline. -/
+def watchLines (lines : Array Json) : ByteArray :=
+  (lines.foldl (fun s line => s ++ line.compress ++ "\n") "").toUTF8
+
 public def appendWatchLog (file? : Option FilePath) (lines : Array Json) : BaseIO Unit := do
   let some file := file? | return
   if lines.isEmpty then return
-  let bytes := (lines.foldl (fun s line => s ++ line.compress ++ "\n") "").toUTF8
-  if (← appendOnce file.toString bytes) == ENOSYS then
-    discard <| (show IO Unit from do (← IO.FS.Handle.mk file .append).write bytes).toBaseIO
+  appendBytes file (watchLines lines)
+
+/-- The size of the pending file's writes and of its copy's reads. -/
+def pendingChunk : Nat := 65536
+
+/--
+A keep's candidate lines (`readLinkRecords`) on their way to the watch log `log`: the read appends each line to `file`,
+beside the log and named for this process and build, and the keep's publish copies the file into the log, so that the
+keep never holds the lines.
+-/
+public structure PendingLog where
+  log : FilePath
+  file : FilePath
+  /-- The lines not yet appended to `file`, fewer than `pendingChunk` bytes. -/
+  buf : IO.Ref String
+
+/-- The pending log of the build of this process that started at `startAt`, in ms; it makes no file. -/
+public def PendingLog.new (log : FilePath) (startAt : Nat) : BaseIO PendingLog := do
+  return {log, file := ⟨s!"{log}.pending-{← selfPid}-{startAt}"⟩, buf := ← IO.mkRef ""}
+
+/-- Adds `line` to the file, in writes of at least `pendingChunk` bytes. -/
+public def PendingLog.push (p : PendingLog) (line : Json) : BaseIO Unit := do
+  let full ← p.buf.modifyGet fun buf =>
+    let buf := buf ++ line.compress ++ "\n"
+    if buf.utf8ByteSize < pendingChunk then ("", buf) else (buf, "")
+  unless full.isEmpty do appendBytes p.file full.toUTF8
+
+/-- Appends the lines that `push` holds to the file. -/
+public def PendingLog.flush (p : PendingLog) : BaseIO Unit := do
+  let rest ← p.buf.swap ""
+  unless rest.isEmpty do appendBytes p.file rest.toUTF8
+
+/-- Removes the file. -/
+public def PendingLog.remove (p : PendingLog) : BaseIO Unit :=
+  discard <| (IO.FS.removeFile p.file).toBaseIO
+
+/-- The size of `bytes` up to the end of its last line, 0 where it holds no line's end. -/
+def linesEnd (bytes : ByteArray) : Nat := Id.run do
+  let mut i := bytes.size
+  while i > 0 do
+    if bytes[i - 1]! == 10 then return i
+    i := i - 1
+  return 0
+
+/--
+Appends the file, then `lines`, to the log, and removes the file. The copy reads the file in chunks of `pendingChunk`
+bytes and appends each one up to its last line's end with one write, so that it holds at most a chunk and a line of the
+file, and a reader of the log never sees part of a line.
+-/
+public def PendingLog.publish (p : PendingLog) (lines : Array Json) : BaseIO Unit := do
+  let mut rest := ByteArray.empty
+  if let .ok h ← (IO.FS.Handle.mk p.file .read).toBaseIO then
+    repeat
+      let .ok chunk ← (h.read pendingChunk.toUSize).toBaseIO | break
+      if chunk.isEmpty then break
+      let bytes := rest ++ chunk
+      let n := linesEnd bytes
+      if n > 0 then appendBytes p.log (bytes.extract 0 n)
+      rest := bytes.extract n bytes.size
+  let bytes := rest ++ watchLines lines
+  unless bytes.isEmpty do appendBytes p.log bytes
+  p.remove
 
 public def setupFields (sw : SetupWalk) : List (String × Json) :=
   let watches := sw.wds.foldl (init := (#[] : Array (String × Bool))) fun out _ (d, source) =>

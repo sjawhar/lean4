@@ -1028,7 +1028,8 @@ public structure Build where
   includes : UInt64
   cc? : Option Hash
   ignored : Array (String × Option String) := #[]
-  watchLog? : Option FilePath := none
+  /-- The watch log, with the file of the keep's candidate lines; none where the build writes no watch log. -/
+  pending? : Option PendingLog := none
   summary : IO.Ref (Option Summary)
   context : BuildContext
   stop : BackgroundStop
@@ -1677,13 +1678,17 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   -- The glob fallback, logged at each build: a library whose glob walks a directory below which rule 2 does not watch
   -- the hidden entries (a source root, or a directory under a hidden one) has its `modules` key named at each start
   let globFallbacks := globDirsOf ws true
-  let globLines := globFallbacks.map fun (lib, d) =>
-    Json.mkObj [("kind", "globFallback"), ("library", toJson lib.name.toString), ("dir", toJson d)]
+  let logClasses (units : Array Json) : BaseIO Unit := do
+    if watchLog?.isNone then return
+    let globLines := globFallbacks.map fun (lib, d) =>
+      Json.mkObj [("kind", "globFallback"), ("library", toJson lib.name.toString), ("dir", toJson d)]
+    appendWatchLog watchLog? (globLines.push (Json.mkObj [("kind", "classes"), ("units", Json.arr units)]))
   let moduleOwners ← IO.mkRef (none : Option (Std.HashMap String Nat))
   let new (fallback? : Option String) (start keptStore : BuildStore) (prev? : Option Kept) (named : Named) :
       BaseIO Build := do
     let candidates := (← w.phase.get) != "on"
     let candidateStats ← if candidates then some <$> IO.mkRef {} else pure none
+    let startAt ← r.startAt.get
     return {
       fallback?, ws, storeRef, start, keptStore, prev?, named, recs := ← BuildRecs.new,
       reached := ← Shards.new 64 {}, walkLock := ← Std.Mutex.new (), dropped := ← IO.mkRef {},
@@ -1696,9 +1701,10 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
         | _ => pure none
       candidates, candidateStats,
       keepStopped := ← r.stoppedKeep.swap false, invocation := ← remoteInvocationId.get,
-      startAt := ← r.startAt.get, exitAt := ← IO.mkRef 0,
+      startAt, exitAt := ← IO.mkRef 0,
       stopWaitMs := ← r.stopWaitMs.get, dropMs := ← r.dropMs.get,
-      refetched := ← IO.mkRef 0, cfg, includes, cc?, ignored, watchLog?, summary := ← IO.mkRef none
+      refetched := ← IO.mkRef 0, cfg, includes, cc?, ignored, summary := ← IO.mkRef none,
+      pending? := ← watchLog?.mapM (PendingLog.new · startAt)
     }
   if fallback?.isSome then
     prev? := none
@@ -1706,7 +1712,7 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   let some k := prev? | do
     let b ← new fallback? {} {} none named
     r.build.set (some b)
-    appendWatchLog watchLog? (globLines.push (Json.mkObj [("kind", "classes"), ("units", Json.arr #[])]))
+    logClasses #[]
     setRecordHooks (some b.recs)
     storeHook.set (some (r.hookFor b))
     return
@@ -1771,6 +1777,7 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   let mut classes := Array.replicate n (0 : UInt8)
   let mut storeNow := store
   let mut lines : Array Json := #[]
+  let logOn := watchLog?.isSome
   for i in [0:n] do
     let u := k.units[i]!
     unless dirty[i]! do continue
@@ -1779,16 +1786,19 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
       (if bit i bitDropped then bitDropped else 0)
     let above : UInt8 := if bit i bitAbove || (k.down u).any (fun j => dirty[j]!) || own == 0 then bitAbove else 0
     classes := classes.set! i (own ||| above)
-    lines := lines.push (Json.mkObj [("key", toJson u.key.toString), ("classes", toJson (classNames (own ||| above)))])
+    if logOn then
+      lines := lines.push
+        (Json.mkObj [("key", toJson u.key.toString), ("classes", toJson (classNames (own ||| above)))])
     if u.isModule then
       for f in classFacets do
         storeNow := storeNow.erase (.facet u.key f)
     else
       storeNow := storeNow.erase u.key
-  for key in namedNew do
-    lines := lines.push (Json.mkObj [("key", toJson key.toString), ("classes", toJson #["named"])])
+  if logOn then
+    for key in namedNew do
+      lines := lines.push (Json.mkObj [("key", toJson key.toString), ("classes", toJson #["named"])])
   storeRef.set storeNow
-  appendWatchLog watchLog? (globLines.push (Json.mkObj [("kind", "classes"), ("units", Json.arr lines)]))
+  logClasses lines
   let b ← new none storeNow store (some k) named
   let b := {b with up, dirty, classes, namedNew}
   r.build.set (some b)
@@ -1975,8 +1985,6 @@ structure LinkReading where
   records : Nat := 0
   counted : Nat := 0
   notCounted : Nat := 0
-  /-- The candidate lines of the watch log. -/
-  lines : Array Json := #[]
 
 /-- A name's line of a candidate's file, as the read keeps it. -/
 structure NameLine where
@@ -2017,9 +2025,10 @@ that the name's own flush wrote for that directory gives that device and inode, 
 gives its present device, inode and status-change time, with that line's `k` at most the name's `f` and its own `f` at
 least it. A candidate is `linked` where its links are more than Lake's own plus that count, or where its status-change
 time is later than the latest `c` that any record gives for its device and inode. A line that does not parse, and a
-record of another `v` or that cannot be read, count nothing. With `lines`, each candidate's line of the watch log.
+record of another `v` or that cannot be read, count nothing. With `pending?`, each candidate's line of the watch log
+goes to its pending file as the read makes it.
 -/
-def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandidate) (lines : Bool)
+def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandidate) (pending? : Option PendingLog)
     (stopped : BaseIO Bool := pure false) : BaseIO LinkReading := do
   if cands.isEmpty then return {}
   let artifactPrefix ← match ← (absolutePath artifactDir).toBaseIO with
@@ -2097,7 +2106,7 @@ def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandida
         let latestS := latestStamps[(nl.record, ds)]?
         let failed := nameFailed id pathMd dirMd nl ownS latestS
         if failed.isNone then pathCounted := true
-        if lines then
+        if pending?.isSome then
           let ownJ := match ownS with
             | some s => Json.mkObj [("f", toJson s.f), ("d", toJson s.d), ("i", toJson s.i), ("c", toJson s.c)]
             | none => Json.null
@@ -2110,13 +2119,14 @@ def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandida
         counted := counted + 1
         out := {out with counted := out.counted + 1}
       else out := {out with notCounted := out.notCounted + 1}
-    if lines then
-      out := {out with lines := out.lines.push (Json.mkObj [("kind", "candidate"), ("path", toJson own),
-        ("key", toJson c.key), ("names", Json.arr nameJsons)])}
+    if let some p := pending? then
+      p.push (Json.mkObj [("kind", "candidate"), ("path", toJson own), ("key", toJson c.key),
+        ("names", Json.arr nameJsons)])
     let changed := match latestC[id]? with
       | some lc => c.ctime > lc
       | none => true
     linked := linked.push (c.links.toNat > c.lake.toNat + counted || changed)
+  if let some p := pending? then p.flush
   return {out with linked}
 
 /-! ## The keep (rule 5) -/
@@ -2820,7 +2830,7 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Option (Kept × KeepStats)) :=
   discard takeLinkFlush
   -- With the watch `on` no stop ends the keep (`keepGoing`), so none ends its read either; a candidate that the read
   -- gives no answer for counts as linked, so that no unit is kept clean without one
-  let reading ← readLinkRecords b.ws.lakeCache.dir b.ws.lakeCache.artifactDir cands b.watchLog?.isSome
+  let reading ← readLinkRecords b.ws.lakeCache.dir b.ws.lakeCache.artifactDir cands b.pending?
     (do return b.candidates && (← b.stop.stopped b.generation))
   unless ← b.keepGoing "links" do return none
   let mut linkedFill : Array Bool := fills.map fun _ => false
@@ -3008,20 +3018,22 @@ public def Reuse.endBuild (r : Reuse) : BaseIO (Option (IO.Ref BuildStore)) := d
     if publish then
       let kept ← b.candidateIdentities kept
       if ← b.keepGoing "publish" then
-        let summary := (← b.summary.get).getD {line := frame}
-        appendWatchLog b.watchLog? (stats.reading.lines.push (buildObject b summary stats carry (← b.exitAt.get)))
+        if let some p := b.pending? then
+          let summary := (← b.summary.get).getD {line := frame}
+          p.publish #[buildObject b summary stats carry (← b.exitAt.get)]
         r.kept.set (some kept)
         r.keptRef.set kept.store
         return some r.keptRef
   r.stoppedKeep.set true
-  let point := (← b.stopPoint.get).getD "publish"
-  let now ← b.stopAt.get
-  appendWatchLog b.watchLog? #[
-    Json.mkObj ([("kind", Json.str "build"), ("stopped", toJson true), ("stopPoint", toJson point),
-      ("invocation", toJson b.invocation), ("startAt", toJson b.startAt), ("exitAt", toJson (← b.exitAt.get))] ++
-      frame.toJsonFields),
-    Json.mkObj [("kind", "keepStopped"), ("point", toJson point),
-      ("requestAt", toJson (← b.stopRequestAt.get)), ("at", toJson now)]]
+  if let some p := b.pending? then
+    p.remove
+    let point := (← b.stopPoint.get).getD "publish"
+    appendWatchLog (some p.log) #[
+      Json.mkObj ([("kind", Json.str "build"), ("stopped", toJson true), ("stopPoint", toJson point),
+        ("invocation", toJson b.invocation), ("startAt", toJson b.startAt), ("exitAt", toJson (← b.exitAt.get))] ++
+        frame.toJsonFields),
+      Json.mkObj [("kind", "keepStopped"), ("point", toJson point),
+        ("requestAt", toJson (← b.stopRequestAt.get)), ("at", toJson (← b.stopAt.get))]]
   let dropStart ← IO.monoMsNow
   r.kept.set none
   r.keptRef.set {}
