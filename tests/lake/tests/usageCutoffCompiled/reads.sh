@@ -11,7 +11,7 @@ rd_package() {
 # run_case calls checks in cut/NAME or cut/NAME_cache, before its clean rebuild.
 rd_log() { printf '../%s.%s.log\n' "${PWD##*/}" "$1"; }
 rd_message() {
-  grep -qE "^info: T/${3:-B}[.]lean:[0-9]+:[0-9]+: $1$" "$(rd_log "${2:-1}")"
+  grep -qE "^info: \./T/${3:-B}[.]lean:[0-9]+:[0-9]+: $1$" "$(rd_log "${2:-1}")"
 }
 # B compiled, whether or not its messages change: for a reader whose result reaches B's own output, not a message.
 rd_built() {
@@ -24,8 +24,8 @@ rd_compiled() {
   local observer=${1:-B}
   rd_built &&
     # A successful compile must actually observe different data, not just rerun the same message.
-    ! diff -q <(grep -E "^info: T/${observer}[.]lean:[0-9]+:[0-9]+: " "$(rd_log 0)") \
-      <(grep -E "^info: T/${observer}[.]lean:[0-9]+:[0-9]+: " "$(rd_log 1)")
+    ! diff -q <(grep -E "^info: \./T/${observer}[.]lean:[0-9]+:[0-9]+: " "$(rd_log 0)") \
+      <(grep -E "^info: \./T/${observer}[.]lean:[0-9]+:[0-9]+: " "$(rd_log 1)")
 }
 rd_kept() {
   local n=${PWD##*/} status=Replayed
@@ -1372,10 +1372,10 @@ rd_deprecated_c_check() {
   grep -q '^build: ok$' "../$n.obs" &&
     grep -qE 'Built T\.B( |$)' "$log" &&
     ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.B( |$)' "$log" &&
-    grep -qE '^warning: T/B[.]lean:[0-9]+:[0-9]+: old deprecation$' "$(rd_log 0)" &&
-    grep -qE '^warning: T/B[.]lean:[0-9]+:[0-9]+: new deprecation$' "$log" &&
-    diff -u <(grep -A3 -E '^warning: T/B[.]lean:[0-9]+:[0-9]+: ' "../../fresh/$n.log") \
-      <(grep -A3 -E '^warning: T/B[.]lean:[0-9]+:[0-9]+: ' "$log")
+    grep -qE '^warning: \./T/B[.]lean:[0-9]+:[0-9]+: old deprecation$' "$(rd_log 0)" &&
+    grep -qE '^warning: \./T/B[.]lean:[0-9]+:[0-9]+: new deprecation$' "$log" &&
+    diff -u <(grep -A3 -E '^warning: \./T/B[.]lean:[0-9]+:[0-9]+: ' "../../fresh/$n.log") \
+      <(grep -A3 -E '^warning: \./T/B[.]lean:[0-9]+:[0-9]+: ' "$log")
 }
 
 rd_init_modules_s0() {

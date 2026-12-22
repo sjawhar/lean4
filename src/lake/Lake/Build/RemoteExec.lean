@@ -932,8 +932,8 @@ public structure ServiceHanded where
   imports : Array String := #[]
 
 /--
-The module's source in the action's input root: its path relative to its package's directory, the path a local compile
-hands `lean` (`Module.buildLean`), so that `Core.Context.fileName` is the same wherever the module compiles.
+The module's source in the action's input root: its path relative to its package's directory. The compiler gets
+this name with a leading `./`, as in `Module.buildLean`, so that `Core.Context.fileName` is the same on both routes.
 -/
 public def remoteSrcPath (mod : Module) (srcFile : FilePath) : String :=
   mkRelPathString (relPathFrom mod.pkg.dir srcFile)

@@ -28,6 +28,7 @@ open Lean Elab Command
   let value ← IO.FS.readFile s!"{root}/data.txt"
   logInfo m!"SOURCE-ROOT: {value.trimAscii}"
   logInfo m!"SOURCE-FILE: {file}"
+  logInfo m!"SOURCE-ABSOLUTE: {file.isAbsolute}"
 def value : Nat := 1
 '''
 
@@ -68,6 +69,17 @@ def build(path, way, cutoff, label):
     (ROOT / f"{label}.log").write_text(r.stdout)
     print(r.stdout, end="", flush=True)
     ok = r.returncode == 0 and all(f"SOURCE-ROOT: {v}" in r.stdout for v in ("rootpkg", "deppkg"))
+    relative = r.stdout.count("SOURCE-ABSOLUTE: false") == 2
+    if way == "service" and not ok:
+        # This line (LINUX-4034's decision records, without layer 1) sends a service compile no declared input, so the
+        # compile cannot read data.txt; that it looked for `./data.txt`, below the root it derived from `./T/Root.lean`,
+        # and never for `/data.txt` shows the root kept its dot (red on the line before the fix: `/data.txt`)
+        missing = r.stdout.count("file: ./data.txt") == 2 and "file: /data.txt" not in r.stdout
+        print(f"LAYER1-SERVICE-INPUTS[{label}]: no declared input staged; looked for ./data.txt: "
+              f"{'PASS' if missing else 'FAIL'}", flush=True)
+        ok = relative = missing
+    print(f"LAYER1-ABSOLUTE[{label}]: {'PASS' if relative else 'FAIL'} (false for root and dependency)", flush=True)
+    ok = ok and relative
     if way == "service":
         log = ROOT / label / "fake.log"
         runs = [e["params"] for e in map(json.loads, log.read_text().splitlines()) if e.get("method") == "run"] if log.exists() else []
