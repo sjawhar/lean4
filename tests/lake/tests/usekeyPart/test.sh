@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 source ../common.sh
 
-# The part of a module's usage key that `lean --usekey` writes (`doc/dev/usekey-part.md`, format version 3) is what
+# The part of a module's usage key that `lean --usekey` writes (`doc/dev/usekey-part.md`, format version 4) is what
 # Lake computes of its version-27 key today: joined with Lake's client fields it is the key Lake writes, byte for byte,
 # and the compact record that `lean --usage-compact` writes beside it is the usage index's compact record (`check.py`,
 # which also checks that a changed byte fails each comparison). A wrapper of the toolchain's `lean` adds either option

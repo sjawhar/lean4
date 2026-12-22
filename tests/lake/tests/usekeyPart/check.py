@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Checks `usekey.part` files (doc/dev/usekey-part.md, format 3) against the version-27 usage keys Lake wrote.
+"""Checks `usekey.part` files (doc/dev/usekey-part.md, format 4) against the version-27 usage keys Lake wrote.
 
     check.py [--known=GLOB=REASON]... [--olean-sha-all] [--require=KIND,...] PARTS_DIR LEAN ROOT...
 
-PARTS_DIR holds the parts that `lean --usekey` wrote, in format version 3 (`wrap-lean.sh` names them `<n>.part`), the
+PARTS_DIR holds the parts that `lean --usekey` wrote, in format version 4 (`wrap-lean.sh` names them `<n>.part`), the
 compact records that `lean --usage-compact` wrote beside them (`<n>.compact`), and `<n>.args`. Each ROOT is searched for
 the keys Lake wrote today (`.usekey` parts of `*.usepack` packs, wherever a pack is: build directories and artifact
 caches) and for usage indexes (`usage-index/**/<name>.json` and `<name>.pre`). A key is matched with the parts whose
 header names the same `.usage` and `.olean` digests. For each matched key:
 
-  1. the key that joins the part with Lake's client fields (`closure`, `local`, `log`, `input` from the key; the
-     header's `extra` entries whose `.olean` is known) equals the key byte for byte;
+  1. the key that joins the part with Lake's fields (`closure`, `local`, `log`, `input`, `modsys` and each `extra`
+     entry's `.olean` hash from the key; the header's `extra` entries of the modules the key's `extra` names, whose
+     names and `moduleDigest`s must be the key's, in order) equals the key byte for byte;
   2. the same join without `input`, whose `Lake.Hash.ofString` names the compile's usage-index entry, equals the key
      without its `input`; that name is looked up among the usage-index entries found;
   3. for each compact record found (`<name>.pre`, `PrefilterUsage.encode` of the `.usage` as the usage index made it),
@@ -131,7 +132,7 @@ def read_pack_key(path):
 
 
 def parse_part(path):
-    """A part of format version 3 at path, with the compact record beside it (`<n>.compact`; None if there is none)."""
+    """A part of format version 4 at path, with the compact record beside it (`<n>.compact`; None if there is none)."""
     with open(path, 'rb') as f:
         b = f.read()
     nl = b.index(b'\n')
@@ -139,9 +140,9 @@ def parse_part(path):
     hdr = json.loads(h)
     rest = b[nl + 1:]
     size_e = hdr['importerE'] or 0
-    if (hdr.get('version') != 3 or 'compact' in hdr or len(rest) != hdr['importer'] + size_e or
-            len(hdr['oleanSha']) != 32):
-        raise ValueError(f'{path}: not a part of version 3 with the sizes its header gives')
+    if (hdr.get('version') != 4 or 'compact' in hdr or 'modsys' in hdr or 'modsysAll' in hdr or
+            len(rest) != hdr['importer'] + size_e or len(hdr['oleanSha']) != 32):
+        raise ValueError(f'{path}: not a part of version 4 with the sizes its header gives')
     compact_path = path[:-len('.part')] + '.compact'
     compact = None
     if os.path.isfile(compact_path):
@@ -152,13 +153,24 @@ def parse_part(path):
 
 
 def join(key_members, part, with_input=True, importer=None):
-    """The version-27 key Lake writes from `part` and the client fields (`closure`, `local`, `log`, `input`) of the key
-    whose raw members are `key_members`: `importerE` when the part has an exported view, `server` and `private` when
-    the part has them (a `module` file)."""
+    """The version-27 key Lake writes from `part` and Lake's fields (`closure`, `local`, `log`, `input`, `modsys`, the
+    `.olean` hash of each `extra` entry) of the key whose raw members are `key_members`: `importerE` when the part has
+    an exported view, `server` and `private` when the part has them (a `module` file). The `extra` entries are the
+    part's, for the modules the key's `extra` names; each takes the key's element when its name and `moduleDigest` are
+    the part's, and a value no key holds when they are not."""
     km = dict(key_members)
     raw = part['raw']
     hdr = part['hdr']
-    extra = [e for e, v in zip(elements(raw['extra']), hdr['extra']) if v[1] is not None]
+    key_elements = elements(km['extra'])
+    key_extra = json.loads(km['extra'])
+    names = {json.dumps(v[0]) for v in key_extra}
+    extra = []
+    for e in hdr['extra']:
+        if json.dumps(e[0]) not in names:
+            continue
+        i = len(extra)
+        same = i < len(key_extra) and key_extra[i][0] == e[0] and key_extra[i][2] == e[1]
+        extra.append(key_elements[i] if same else b'"not the part\'s"')
     out = b'{"closure":' + km['closure'] + b',"extra":[' + b','.join(extra) + b'],"flat":' + raw['flat']
     out += b',"importer":' + (part['importer'] if importer is None else importer)
     if part['importerE'] is not None:
@@ -166,7 +178,7 @@ def join(key_members, part, with_input=True, importer=None):
     if with_input and 'input' in km:
         out += b',"input":' + km['input']
     out += b',"local":' + km['local'] + b',"log":' + km['log']
-    out += b',"modsys":' + raw['modsys'] + b',"olean":' + raw['olean'] + b',"pins":' + raw['pins']
+    out += b',"modsys":' + km['modsys'] + b',"olean":' + raw['olean'] + b',"pins":' + raw['pins']
     if hdr['private'] is not None:
         out += b',"private":' + raw['private']
     if hdr['server'] is not None:
