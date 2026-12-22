@@ -1583,6 +1583,8 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
       | .compile reason => s!"compile: {reason}"
       | .upToDate => "upToDate"
     logVerbose s!"usage cutoff: decision {mod.name}: {result}"
+    logVerbose s!"usage cutoff: importee views of {mod.name}: {← hashes.viewQueries.get} asked, \
+      {← hashes.viewReads.get} read, {(← hashes.viewNames.get).size} importees"
   return verdict
 
 end Lake

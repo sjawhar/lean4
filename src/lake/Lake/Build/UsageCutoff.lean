@@ -1354,6 +1354,11 @@ public structure ContentHashes where
   /-- The decision's view of its closure and its bindings of the view's modules (`ViewCache`), once made
   (`ContentHashes.closureView`, `boundKeyed`). -/
   view : IO.Ref (Option ViewCache)
+  /-- How many times the decision asked for an importee's whole view (`importView?`, `importUsageE?`), how many of
+  those read it (`BoundView.full?`), and the importees asked for: `Module.usageVerdict` reports them. -/
+  viewQueries : IO.Ref Nat
+  viewReads : IO.Ref Nat
+  viewNames : IO.Ref NameSet
   /-- The decision's start (`Lean.ModuleUsage.monoNow`): it takes a record only after each of its files was seen with
   the recorded stamp after this (`observedSince`). -/
   t0 : UInt64
@@ -1370,6 +1375,9 @@ public def ContentHashes.new : BaseIO ContentHashes :=
     closure := ← IO.mkRef none
     changedImport := ← IO.mkRef none
     view := ← IO.mkRef none
+    viewQueries := ← IO.mkRef 0
+    viewReads := ← IO.mkRef 0
+    viewNames := ← IO.mkRef {}
     t0 := ← ModuleUsage.monoNow
   }
 
@@ -2387,7 +2395,10 @@ current outputs (`importUsage?`): what a decision reads of an importee beyond th
 accepts nothing for `m`, or, with a line in the log that names the reason, if the binding has no view. -/
 def importView? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m : Name) :
     JobM (Option (FilePath × UsageImport)) := do
+  hashes.viewQueries.modify (· + 1)
+  hashes.viewNames.modify (·.insert m)
   let some (olean, b) ← importUsage? hashes importArts m | return none
+  hashes.viewReads.modify (· + 1)
   match ← b.full? with
   | .ok v => return some (olean, v)
   | .error why =>
@@ -2839,11 +2850,14 @@ per build state (`readUsageSidecar`), and the `.olean` hashed once per decision 
 -/
 def importUsageE? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m : Name) :
     JobM (Option UsageImport) := do
+  hashes.viewQueries.modify (· + 1)
+  hashes.viewNames.modify (·.insert m)
   let some arts := importArts.find? m | return none
   let some olean := arts.olean? | return none
   let some key ← readUsageSidecar UsekeySidecar usekeyVersion (olean.withExtension "usekey") | return none
   let some head := key.importerE? | return none
   unless (← contentHash hashes olean) == key.olean do return none
+  hashes.viewReads.modify (· + 1)
   match ← BoundView.full? {head, exported := true, views := key.views, records := olean} with
   | .ok v => return some v
   | .error why =>
