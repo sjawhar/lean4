@@ -922,10 +922,10 @@ compiles fill its slots and that finds the claim taken waits for the input's
 mapping instead of compiling, and takes the claim over when the claim says
 that the compile failed, when the claim says that its compile or its upload
 still runs but its holder (the build, or the push that uploads its outputs)
-is a process of this machine that no longer runs and the build has seen the
-claim unchanged for 5 seconds, or when the remote cache has not replaced it
-for `LAKE_CLAIM_TAKEOVER_SECS` seconds (600 by default) or the build has seen
-it unchanged for that long by its own clock.
+is a process of this machine that no longer runs and the build has seen that
+holder gone, with the claim unchanged, for 5 seconds, or when the remote cache
+has not replaced it for `LAKE_CLAIM_TAKEOVER_SECS` seconds (600 by default) or
+the build has seen it unchanged for that long by its own clock.
 Builds that see each other compiling share the inputs out: each gives every
 input it is about to compile to one of the builds whose live claim saying
 `building` it has read, by the input's hash, claims its own and leaves the
