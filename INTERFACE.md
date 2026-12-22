@@ -79,7 +79,7 @@ each proposal by building. It has three steps:
 - `lake usage-imports analyze --manifest <manifest.json> --readsets <readsets.json> [--readsets <file> ...]
   [--out <report.json>] [--report-only]` runs one analysis over all read sets and the header graph, and writes the
   report: the proposals.
-- `lake usage-imports verify --manifest <manifest.json> --report <report.json> [--out <verify.json>]
+- `lake usage-imports verify --manifest <manifest.json> --report <report.json> --out <verify.json>
   [--plant <module>] [<target> ...]` builds the Lake workspace it runs in with and without the report's proposals,
   compares every output, and writes which proposals hold, with the digests of every module it built.
 
@@ -87,7 +87,7 @@ each proposal by building. It has three steps:
 proposals are candidates; `verify` is the check that a proposal changes nothing the build produces but the edited
 modules' headers (section `verify`).
 
-Without `--out`, the output goes to standard output.
+Without `--out`, `project` and `analyze` write to standard output; `verify` needs it, as its builds write there.
 
 Every name in every file is a JSON array of its components, root first, each a string or a number
 (`Lean.ModuleUsage.nameToJson`, `Lake.SidecarName`): `["MachCSL", "Foo", "Bar"]`. Never a dotted or `«»`-escaped
@@ -382,10 +382,11 @@ members of `Req(M)` that neither another member nor a fixed import reaches. Wher
 smaller than `M`'s closure after its plain removals, it is `M`'s replacement: the imports it drops (`replace.remove`)
 and the ones it adds (`replace.add`, each with the dropped imports through which `M` reached it); `M` then takes it
 as its final imports in this plan. Otherwise `M` keeps the imports its plain removals leave. `Prop` flows as in step
-4, from each module's final imports in this plan. There is no order check: an added import goes after the module's
-remaining imports, and what that moves is for `verify` to judge. Since each carrier is chosen by its closure in the
-graph of the plain removals, a carrier whose replacement `verify` drops still reaches what its consumers rely on.
-Before it reports, `analyze` checks every `Need` again in the graph with every replacement.
+4, from each module's final imports in this plan. There is no order check: the added imports go after the module's
+remaining imports, in name order (as `replace.add` lists them), and what that moves is for `verify` to judge. Since
+each carrier is chosen by its closure in the graph of the plain removals, a carrier whose replacement `verify` drops
+still reaches what its consumers rely on. Before it reports, `analyze` checks every `Need` again in the graph with
+every replacement.
 
 ### Output: the report
 
@@ -459,8 +460,9 @@ same manifest and the report `analyze` wrote. It decides which proposals hold, b
 4. The verdict of a round. A round passes when its build exits 0 and no module differs. Otherwise, of the modules that
    differ, those none of whose closure differs are blamed on an edit: such a module, when it is edited itself, drops
    its own proposal of the round; else every edited module of its closure (by the manifest's imports) drops its
-   proposal of the round. A module outside the manifest that differs drops every proposal of the round. The round is
-   then run again without the dropped proposals. Each run again drops at least one proposal, so the rounds end.
+   proposal of the round. A module outside the manifest that differs drops every proposal of the round, and so does a
+   round that blames none (a failed build with no output that differs). The round is then run again without the
+   dropped proposals. Each run again drops at least one proposal, so the rounds end.
 5. Plain removals first. The first rounds apply each row's `remove`. When they pass, the next rounds apply, on top of
    the plain removals that passed, each `replace` of a row whose plain removals passed; a failing replacement is
    dropped, its module keeps its plain removals, and only replacements are blamed in these rounds (the plain removals

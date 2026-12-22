@@ -1312,10 +1312,16 @@ protected def shake : CliM PUnit := do
   if exitCode != 0 then
     exit exitCode
 
-/-- The `lake usage-imports` command: propose import edits from usage-cutoff records (`INTERFACE.md`). It parses its
-own arguments, so that every error of the command exits 2, never 1, which means findings. -/
+/-- The `lake usage-imports` command: propose import edits from usage-cutoff records, and verify them by building
+(`INTERFACE.md`). It parses its own arguments, so that every error of the command exits 2, never 1, which means
+findings; `verify` loads the workspace, and a workspace that does not load is exit 2 too. -/
 protected def usageImports : CliM PUnit := do
-  let rc ← UsageImports.run (← takeArgs)
+  let args ← takeArgs
+  let rc ← match args with
+    | "verify" :: rest => do
+      let some ws ← (loadWorkspace (← mkLoadConfig (← getThe LakeOptions))).toBaseIO | exit 2
+      UsageImports.verify ws rest
+    | _ => UsageImports.run args
   if rc != 0 then
     exit rc
 

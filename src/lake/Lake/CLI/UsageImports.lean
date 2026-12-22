@@ -6,6 +6,12 @@ module
 
 prelude
 public import Init.System.IO
+public import Lake.Config.Workspace
+import Lake.Build.Module
+import Lake.Config.LeanLib
+import Lake.Config.Module
+import Lake.Util.IO
+import Lean.Parser.Module
 import Lake.Build.UsageCutoff
 import Lake.Build.UsagePack
 import Lake.Config.InstallPath
@@ -13,7 +19,6 @@ import Lake.Util.Sha256
 import Lean.Data.Json
 import Lean.Environment
 import Lean.Util.ModuleUsage
-import Lean.PrivateName
 import Lean.Util.Path
 import Std.Data.HashMap
 import Std.Data.HashSet
@@ -22,9 +27,10 @@ import Init.Data.String.TakeDrop
 /-! # `lake usage-imports`: an import minimizer from usage-cutoff records
 
 `project` turns the `.usage` and `.resolved` records of one chunk of modules into read sets, each bound to the digests
-the compile's `DIGESTS` gives for its records; `analyze` decides, over all read sets and the header graph, which imports
-each analyzed legacy module can drop and which imports replace them. `INTERFACE.md` at the repository root is the
-contract of both: the files, the exit codes and the rule.
+the compile's `DIGESTS` gives for its records; `analyze` proposes, over all read sets and the header graph, which imports
+each analyzed legacy module can drop and which imports replace them; `verify` builds the workspace with and without the
+proposals and keeps those that change no output but the edited headers. `INTERFACE.md` at the repository root is the
+contract of the three: the files, the exit codes and the rule.
 -/
 
 open Lean System
@@ -403,6 +409,18 @@ def meets (s t : Bits) : Bool := Id.run do
     if s.data.get! k &&& t.data.get! k != 0 then return true
   return false
 
+/-- Whether `s` is empty. -/
+def isEmpty (s : Bits) : Bool := Id.run do
+  for k in [0:s.data.size] do
+    if s.data.get! k != 0 then return false
+  return true
+
+/-- Whether `s` and `t`, over the same nodes, have the same members. -/
+def equal (s t : Bits) : Bool := Id.run do
+  for k in [0:s.data.size] do
+    if s.data.get! k != t.data.get! k then return false
+  return true
+
 /-- The members of `s`, largest first. -/
 def toArrayDesc (s : Bits) : Array Nat := Id.run do
   let mut out := #[]
@@ -505,8 +523,8 @@ structure ReadSet where
   provClasses : Array Name
   /-- The imported modules whose header the compile read (`readHeaders`): their imports must not change. -/
   headers : Array Name
-  /-- Each name read by name that more than one module provides, with those modules (`namedOf`): they stay in reach,
-  and in their order. -/
+  /-- Each name read by name that more than one module provides, with those modules (`namedOf`): they stay in
+  reach. -/
   named : Array (Name × Array Name)
   deriving Inhabited
 
@@ -585,16 +603,20 @@ def toolchainHeader? (lib : FilePath) (m : Name) : IO (Option (Bool × Array Imp
 structure ReportRow where
   name : Name
   status : String
+  /-- The plain removals: each keeps the discovery order of every module that stays (`INTERFACE.md`, the rule). -/
   remove : Array Name := #[]
-  add : Array (Name × Array Name) := #[]
-  /-- Each kept import, the module it carries, why, and the consumer that reads it, for `consumer`. -/
+  /-- The replacement, on top of the plain removals: the imports it drops, and each import it adds with the dropped
+  imports through which the module reached it. -/
+  replace : Option (Array Name × Array (Name × Array Name)) := none
+  /-- Each kept import, the module it carries, why, and the module that reads it through the import (for `consumer`)
+  or whose discovery order dropping it would change (for `order`). -/
   keep : Array (Name × Name × String × Option Name) := #[]
   /-- Each import the manifest pins, with its reason. -/
   pinned : Array (Name × String) := #[]
   /-- Why the module's record may miss a read, if it may: the module then counts as reading its whole closure. -/
   incomplete : Option String := none
-  /-- Why none of the module's imports may change, if none may: its header is read, or its edit would change the
-  order of the providers of something a module reads. -/
+  /-- Why none of the module's imports may change, if none may: its header is read, or a record of its closure is
+  incomplete. -/
   unchanged : Option String := none
   deriving Inhabited
 
@@ -602,7 +624,10 @@ def ReportRow.toJson (r : ReportRow) : Json :=
   Json.mkObj [
     ("name", nameJson r.name), ("status", .str r.status),
     ("remove", namesJson r.remove),
-    ("add", .arr <| r.add.map fun (a, rs) => Json.mkObj [("import", nameJson a), ("replaces", namesJson rs)]),
+    ("replace", match r.replace with
+      | none => .null
+      | some (dropped, adds) => Json.mkObj [("remove", namesJson dropped),
+          ("add", .arr <| adds.map fun (a, rs) => Json.mkObj [("import", nameJson a), ("replaces", namesJson rs)])]),
     ("keep", .arr <| r.keep.map fun (i, c, why, consumer?) => Json.mkObj [
       ("import", nameJson i), ("carries", nameJson c), ("why", .str why),
       ("consumer", consumer?.elim .null nameJson)]),
@@ -619,15 +644,6 @@ inductive Judge | joint | alone
 structure Analysis where
   rows : Array ReportRow := #[]
   problems : Array Problem := #[]
-
-/-- The extensions whose scoped reads cannot observe the order of the modules that provide the scope: a scoped read
-of `namespacesExt` looks one namespace up (`isNamespace`, `registerNamespace`, src/Lean/Namespace.lean:64-75), and the
-entry it finds joins its providers' commutatively, a namespace being public when any provider makes it public (:41-46).
-A read of its whole state is not exempt: `getNamespaces` (:77-79) enumerates the imported hash map, whose order within
-a bucket is the providers' order. -/
-def orderFreeScopes : Array Name := #[`Lean.namespacesExt]
-
-def orderFreeScope (ext : Name) : Bool := orderFreeScopes.contains (privateToUserName ext)
 
 /-- The analysis of the manifest `mj` against the read sets `sets` (`INTERFACE.md`, section The rule). -/
 def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) (judge := Judge.joint) :
@@ -846,20 +862,22 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     -- What the module exports must stay in its reach as what it read does (`INTERFACE.md`, Revision 8)
     let exported := nodes[i]!.exports.foldl (init := Bits.zeros n) fun b m => b.set index[m]!
     needs := needs.set! i (some ((r.union exported).unionInter tcBits c))
-  -- One pass, importers first
-  let reachOf (xs : Array Nat) : Bits := xs.foldl (init := Bits.zeros n) fun b x => (b.union clo[x]!).set x
-  let antichain (req seed : Bits) : Array Nat := Id.run do
+  -- Reach through the imports `xs`, in the graph whose strict closures are `cl`, and the smallest-reach set covering
+  -- `req` beyond `seed` there: the members of `req` that neither another member nor `seed` reaches
+  let reachIn (cl : Array Bits) (xs : Array Nat) : Bits :=
+    xs.foldl (init := Bits.zeros n) fun b x => (b.union cl[x]!).set x
+  let antichainIn (cl : Array Bits) (req seed : Bits) : Array Nat := Id.run do
     let mut covered := seed
     let mut out := #[]
     for r in req.toArrayDesc do
       if covered.get r then continue
       out := out.push r
-      covered := (covered.union clo[r]!).set r
+      covered := (covered.union cl[r]!).set r
     return out
+  let reachOf := reachIn clo
   let initIdx? := index[`Init]?
-  -- The analyzed modules none of whose imports may change, with why (`INTERFACE.md`, Revision 11): one whose header
-  -- a module of the manifest read, and, as the order check below finds them, one whose edit would change the order of
-  -- the providers of something a module reads
+  -- The analyzed modules none of whose imports may change, with why (`INTERFACE.md`, the rule, step 3): one whose header
+  -- a module of the manifest read
   let mut headerReaders : Std.HashMap Nat (Array Name) := {}
   for j in [0:n] do
     let some rs := readSets[j]! | continue
@@ -894,13 +912,23 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       return (index[i.module]?.map (stubs[·]!)).getD #[]
     let ((), s) ← (Lean.importModulesDescribed (roots.map toImport) reader).run
     return s.discoveryOrder
+  -- The imports of node `k` among `ks`, as its header gives them, with their flags and in their order
+  let importsAmong (k : Nat) (ks : Array Nat) : Array Imp :=
+    nodes[k]!.imports.filter fun imp => ks.contains index[imp.module]!
+  -- Whether `after` is `before` with the modules that left deleted: every module that stays keeps its place
+  let keepsOrder (before after : Array Name) : Bool :=
+    let staying : Std.HashSet Name := after.foldl (·.insert ·) {}
+    before.filter staying.contains == after
+  -- The plain removals (`INTERFACE.md`, the rule, steps 1 to 5): one pass, importers first, made again after each round
+  -- of the order check pins more imports. `edgePins` holds, per module, each import the order check pinned and the
+  -- module whose order dropping it changed; `beforeOrders` each module's discovery order in the original graph.
+  let mut edgePins : Std.HashMap Nat (Array (Nat × Nat)) := {}
+  let mut beforeOrders : Std.HashMap Nat (Array Name) := {}
   let mut props : Array (Option Bits) := Array.replicate n none
   let mut origins : Array (Std.HashMap Nat Nat) := Array.replicate n {}
   let mut finals : Array (Array Nat) := deps
   let mut rows : Std.HashMap Nat ReportRow := {}
   let mut internal : Array Problem := #[]
-  -- Each reader's discovery order in the original graph, which no round changes
-  let mut beforeOrders : Std.HashMap Nat (Array Name) := {}
   repeat
     props := Array.replicate n none
     origins := Array.replicate n {}
@@ -919,37 +947,56 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       if analyzed i then
         let frozenWhy? := frozen[i]?
         let pinnedIdx := nodes[i]!.pins.map (index[·.1]!)
-        let mut fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x
-        let mut target := if frozenWhy?.isSome then imps else antichain req (reachOf fixed)
-        if let some init := initIdx? then
-          if frozenWhy?.isNone && target.contains init && !imps.contains init then
-            fixed := fixed ++ imps.filter fun x => clo[x]!.get init
-            target := antichain req (reachOf fixed)
-        let remove := imps.filter fun x => !fixed.contains x && !target.contains x
-        let kept := imps.filter fun x => fixed.contains x || target.contains x
-        let lost := match judge with
-          | .joint => req.diff (reachOf kept)
-          | .alone => remove.foldl (init := Bits.zeros n) fun b x =>
-              b.union (req.diff (reachOf (imps.filter (· != x))))
-        let add := antichain lost (Bits.zeros n)
-        final := kept ++ add
+        let orderPins := (edgePins[i]?).getD #[]
+        let fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x || orderPins.any (·.1 == x)
+        if frozenWhy?.isNone then
+          -- Each other import, from the last to the first, against the imports still kept (against all the original
+          -- ones for the removal control): dropped when the rest still reaches `req` and keeps `i`'s discovery order
+          let mut current? : Option (Array Name) := none
+          for x in imps.reverse do
+            if fixed.contains x then continue
+            let base := match judge with
+              | .joint => final
+              | .alone => imps
+            let cand := base.filter (· != x)
+            unless (req.diff (reachOf cand)).isEmpty do continue
+            if !beforeOrders.contains i then
+              beforeOrders := beforeOrders.insert i (← discovery origStubs nodes[i]!.imports)
+            let original := beforeOrders[i]!
+            let before := match judge with
+              | .joint => current?.getD original
+              | .alone => original
+            let after ← discovery origStubs (importsAmong i cand)
+            unless keepsOrder before after do continue
+            final := final.filter (· != x)
+            current? := some after
+        let remove := imps.filter (!final.contains ·)
         let recI := recs[i]!.getD (Bits.zeros n)
         let incomplete? := readSets[i]!.bind fun rs => if rs.complete then none else some rs.incomplete
-        let keep : Array (Name × Name × String × Option Name) := (kept.filter (!fixed.contains ·)).map fun a =>
-          let nm := nodes[a]!.name
-          if frozenWhy?.isSome then (nm, nm, "unchanged", none)
-          else if recI.get a then (nm, nm, "read", none)
-          else if nodes[i]!.exports.contains nm then (nm, nm, "exported", none)
-          else if (props[i]!.map (·.get a)).getD false then
-            (nm, nm, "consumer", some nodes[(origins[i]![a]?).getD i]!.name)
-          else (nm, nm, "unrecorded", none)
-        let addRows := (add.map fun a => (nodes[a]!.name,
-            (remove.filter fun x => clo[x]!.get a).map (nodes[·]!.name))).qsort fun x y => nameLt x.1 y.1
+        let whyOf (r : Nat) : String × Option Name :=
+          if recI.get r then ("read", none)
+          else if nodes[i]!.exports.contains nodes[r]!.name then ("exported", none)
+          else if (props[i]!.map (·.get r)).getD false then
+            ("consumer", some nodes[(origins[i]![r]?).getD i]!.name)
+          else ("unrecorded", none)
+        let keep : Array (Name × Name × String × Option Name) :=
+          (final.filter fun a => some a != initIdx? && !pinnedIdx.contains a).map fun a =>
+            let nm := nodes[a]!.name
+            if frozenWhy?.isSome then (nm, nm, "unchanged", none)
+            else if let some (_, c) := orderPins.find? (·.1 == a) then (nm, nm, "order", some nodes[c]!.name)
+            else
+              -- The member of `req` that only `a` reaches among the final imports, `a` itself first; none when `a`
+              -- stays for `i`'s own discovery order
+              let lost := req.diff (reachOf (final.filter (· != a)))
+              match (if lost.get a then some a else lost.toArrayDesc.find? (clo[a]!.get ·)) with
+              | some r =>
+                let (why, consumer?) := whyOf r
+                (nm, nodes[r]!.name, why, consumer?)
+              | none => (nm, nm, "order", some nodes[i]!.name)
         rows := rows.insert i {
           name := nodes[i]!.name
-          status := if remove.isEmpty && add.isEmpty then "clean" else "findings"
+          status := if remove.isEmpty then "clean" else "findings"
           remove := remove.map (nodes[·]!.name)
-          add := addRows
           keep
           pinned := nodes[i]!.pins
           incomplete := incomplete?
@@ -970,84 +1017,116 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
             unless nodes[r]!.toolchain || origins[a]!.contains r do
               let o := if recI.get r then i else (origins[i]![r]?).getD i
               origins := origins.modify a (·.insert r o)
-    -- The order of the providers of everything a module reads in order (instances, scoped entries, whole states) must
-    -- be the same in the edited graph as in the original one; an edit that changes one is refused, and the plan made
-    -- again without it. Each round freezes at least one more module, so the rounds end.
-    let changed : Array Bool := (Array.range n).map fun j =>
-      analyzed j && !(finals[j]!.all deps[j]!.contains && deps[j]!.all finals[j]!.contains)
+    -- The order check: each legacy module that the plan changes, or whose closure holds one, keeps the discovery order
+    -- of every module it still reaches. A dropped import that is, or reaches, one of the first two modules out of place
+    -- is pinned, and the plan made again; each round pins at least one more import, so the rounds end.
+    let changed : Array Bool := (Array.range n).map fun j => finals[j]!.size != deps[j]!.size
     unless changed.any id do break
     let changedBits := (Array.range n).foldl (init := Bits.zeros n) fun b j => if changed[j]! then b.set j else b
-    -- An added import goes after the module's remaining imports, in name order (`INTERFACE.md`, the rule)
-    let finalImps (j : Nat) : Array Imp :=
-      if !changed[j]! then nodes[j]!.imports else
-      let kept := nodes[j]!.imports.filter fun imp => finals[j]!.contains index[imp.module]!
-      let added := (finals[j]!.filter (!deps[j]!.contains ·)).map (nodes[·]!.name) |>.qsort nameLt
-      kept ++ added.map fun m => { module := m, all := false, isPublic := true, isMeta := false }
-    let finalStubs := (Array.range n).map fun k => if changed[k]! then stubOf k (finalImps k) else origStubs[k]!
-    -- Whether `s` has two members or more: an order of fewer cannot change
-    let several (s : Bits) : Bool := Id.run do
-      let mut seen := 0
-      for k in [0:s.data.size] do
-        let v := s.data.get! k
-        if v != 0 then
-          seen := seen + (if v &&& (v - 1) != 0 then 2 else 1)
-          if seen ≥ 2 then return true
-      return false
-    let mut violations : Array (Nat × String × Array Nat) := #[]
+    let finalStubs := (Array.range n).map fun k =>
+      if changed[k]! then stubOf k (importsAmong k finals[k]!) else origStubs[k]!
+    let mut pinned := false
     for j in [0:n] do
-      let some rs := readSets[j]! | continue
       unless isLegacy j && (changed[j]! || clo[j]!.meets changedBits) do continue
-      let c := clo[j]!
-      let keyed : Array (String × Bits) :=
-        (rs.classes.filterMap fun k => (provClasses[k]?).map fun p => (s!"the instances of {k}", p)) ++
-        (rs.scopes.filterMap fun (e, ns) => if orderFreeScope e then none else
-          (provScopes[(e, ns)]?).map fun p => (s!"the entries of {e} scoped to {ns}", p)) ++
-        (rs.states.filterMap fun e => (provStates[e]?).map fun p => (s!"the state of {e}", p)) ++
-        (rs.named.map fun (k, ms) =>
-          (s!"the providers of {k}", ms.foldl (init := Bits.zeros n) fun b m => b.set index[m]!))
-      let keyed := keyed.filterMap fun (what, p) =>
-        let q := (Bits.zeros n).unionInter p c
-        if several q then some (what, q) else none
-      if keyed.isEmpty then continue
       if !beforeOrders.contains j then
         beforeOrders := beforeOrders.insert j (← discovery origStubs nodes[j]!.imports)
       let before := beforeOrders[j]!
-      let after ← discovery finalStubs (finalImps j)
-      for (what, q) in keyed do
-        let inQ (m : Name) : Bool := (index[m]?.map q.get).getD false
-        let bf := before.filter inQ
-        let af := after.filter inQ
-        unless bf == af do
-          -- The first two providers whose places differ: only an edited edge that reaches one of them can move them
-          let first := ((List.range (max bf.size af.size)).find? fun k => bf[k]? != af[k]?).getD 0
-          let moved := (#[bf[first]?, af[first]?].filterMap id).filterMap (index[·]?)
-          violations := violations.push (j, what, moved)
-          break
-    if violations.isEmpty then break
-    for (j, what, moved) in violations do
+      let after ← discovery finalStubs (importsAmong j finals[j]!)
+      if keepsOrder before after then continue
+      let staying : Std.HashSet Name := after.foldl (·.insert ·) {}
+      let bf := before.filter staying.contains
+      let first := ((List.range (max bf.size after.size)).find? fun k => bf[k]? != after[k]?).getD 0
+      let moved := (#[bf[first]?, after[first]?].filterMap id).filterMap (index[·]?)
       let inClosure := (clo[j]!.set j).toArrayDesc.filter (changed[·]!)
-      let edits (k : Nat) : Array Nat :=
-        deps[k]!.filter (!finals[k]!.contains ·) ++ finals[k]!.filter (!deps[k]!.contains ·)
-      let culprits := inClosure.filter fun k =>
-        (edits k).any fun x => moved.any fun p => x == p || clo[x]!.get p
-      for k in if culprits.isEmpty then inClosure else culprits do
-        if !frozen.contains k then
-          frozen := frozen.insert k s!"its edit would change the order of {what}, which {nodes[j]!.name} reads"
-  -- Every need again, in the final graph
-  let mut fclo : Array Bits := #[]
+      let dropped (k : Nat) : Array Nat := deps[k]!.filter (!finals[k]!.contains ·)
+      let mut culprits : Array (Nat × Nat) := #[]
+      for k in inClosure do
+        for x in dropped k do
+          if moved.any fun p => x == p || clo[x]!.get p then culprits := culprits.push (k, x)
+      if culprits.isEmpty then
+        for k in inClosure do
+          for x in dropped k do culprits := culprits.push (k, x)
+      for (k, x) in culprits do
+        let ps := (edgePins[k]?).getD #[]
+        unless ps.any (·.1 == x) do
+          edgePins := edgePins.insert k (ps.push (x, j))
+          pinned := true
+    unless pinned do break
+  -- Every need again, in the graph of the plain removals, whose strict closures are `clo1`
+  let mut clo1 : Array Bits := #[]
   for j in [0:n] do
     if mutable[j]! then
       let mut c := Bits.zeros n
-      for d in finals[j]! do c := (c.union fclo[d]!).set d
-      fclo := fclo.push c
+      for d in finals[j]! do c := (c.union clo1[d]!).set d
+      clo1 := clo1.push c
     else
-      fclo := fclo.push clo[j]!
+      clo1 := clo1.push clo[j]!
   for j in [0:n] do
     let some need := needs[j]! | continue
-    let lost := need.diff fclo[j]!
-    if let some r := lost.toArrayDesc[0]? then
+    if let some r := (need.diff clo1[j]!).toArrayDesc[0]? then
       internal := internal.push
-        (.of nodes[j]!.name s!"internal: the proposed imports lose {nodes[r]!.name}, which it needs")
+        (.of nodes[j]!.name s!"internal: the proposed removals lose {nodes[r]!.name}, which it needs")
+  unless internal.isEmpty do return { problems := internal ++ unsupported }
+  -- The replacements (`INTERFACE.md`, the rule): the same visit over the graph of the plain removals, each analyzed
+  -- module taking the smallest-reach set covering what it must reach where that shrinks its closure, with no order check
+  let plain := finals
+  let mutable1 : Array Bool := (Array.range n).map fun j => analyzed j || clo1[j]!.meets analyzedBits
+  let mut props2 : Array (Option Bits) := Array.replicate n none
+  let mut finals2 : Array (Array Nat) := plain
+  let mut i := n
+  while i > 0 do
+    i := i - 1
+    let some need := needs[i]! | continue
+    let req := match props2[i]! with
+      | some p => need.union p
+      | none => need
+    let cur := plain[i]!
+    let mut final := cur
+    if analyzed i && !frozen.contains i then
+      let pinnedIdx := nodes[i]!.pins.map (index[·.1]!)
+      let mut fixed := cur.filter fun x => some x == initIdx? || pinnedIdx.contains x
+      let mut target := antichainIn clo1 req (reachIn clo1 fixed)
+      if let some init := initIdx? then
+        if target.contains init && !cur.contains init then
+          fixed := fixed ++ cur.filter fun x => !fixed.contains x && clo1[x]!.get init
+          target := antichainIn clo1 req (reachIn clo1 fixed)
+      let kept := cur.filter fun x => fixed.contains x || target.contains x
+      let adds := (target.filter (!cur.contains ·)).qsort fun x y => nameLt nodes[x]!.name nodes[y]!.name
+      let now := reachIn clo1 cur
+      let next := reachIn clo1 (kept ++ adds)
+      if (next.diff now).isEmpty && !next.equal now then
+        final := kept ++ adds
+        let dropped := cur.filter (!kept.contains ·)
+        rows := rows.modify i fun r => { r with
+          status := "findings"
+          replace := some (dropped.map (nodes[·]!.name),
+            adds.map fun a => (nodes[a]!.name, (dropped.filter (clo1[·]!.get a)).map (nodes[·]!.name))) }
+    finals2 := finals2.set! i final
+    -- As in the plain plan, from the final imports of this one, carriers chosen by their closure in the plain graph
+    let carriers := final.filter (!mutable1[·]!) ++ final.filter (mutable1[·]!)
+    for r in req.toArrayDesc do
+      if final.contains r then continue
+      match carriers.find? (clo1[·]!.get r) with
+      | none =>
+        internal := internal.push
+          (.of nodes[i]!.name s!"internal: no replacement import of it reaches {nodes[r]!.name}, which it needs")
+      | some a =>
+        if mutable1[a]! then
+          props2 := props2.modify a fun p? => some ((p?.getD (Bits.zeros n)).set r)
+  -- Every need again, in the graph of the replacements
+  let mut clo2 : Array Bits := #[]
+  for j in [0:n] do
+    if mutable1[j]! then
+      let mut c := Bits.zeros n
+      for d in finals2[j]! do c := (c.union clo2[d]!).set d
+      clo2 := clo2.push c
+    else
+      clo2 := clo2.push clo1[j]!
+  for j in [0:n] do
+    let some need := needs[j]! | continue
+    if let some r := (need.diff clo2[j]!).toArrayDesc[0]? then
+      internal := internal.push
+        (.of nodes[j]!.name s!"internal: the proposed replacements lose {nodes[r]!.name}, which it needs")
   unless internal.isEmpty do return { problems := internal ++ unsupported }
   -- The rows, in manifest order
   let analyzedEntries := (Array.range n).filter (fun j => nodes[j]!.analyze && !nodes[j]!.toolchain)
@@ -1081,12 +1160,434 @@ def runAnalyze (manifest : FilePath) (readsets : Array FilePath) (out? : Option 
     for r in a.rows do
       for x in r.remove do
         IO.eprintln s!"usage-imports analyze: {r.name}: remove import {x}"
-      for (x, replaces) in r.add do
-        IO.eprintln s!"usage-imports analyze: {r.name}: add import {x} (in place of {replaces.toList})"
+      if let some (dropped, adds) := r.replace then
+        for x in dropped do
+          IO.eprintln s!"usage-imports analyze: {r.name}: replace: remove import {x}"
+        for (x, replaces) in adds do
+          IO.eprintln s!"usage-imports analyze: {r.name}: replace: add import {x} (in place of {replaces.toList})"
   return match status with
     | "invalid" => 2
     | "findings" => if reportOnly then 0 else 1
     | _ => 0
+
+/-! ## `verify` -/
+
+/-- A row of the report, as `verify` applies it: its plain removals, and its replacement's dropped and added imports. -/
+structure Proposal where
+  name : Name
+  remove : Array Name
+  replace : Option (Array Name × Array Name)
+
+def Proposal.ofJson (j : Json) : Except String Proposal := do
+  let name ← nameOfJson (← field j "name")
+  let remove ← namesOfJson (← field j "remove")
+  let replace ← match j.getObjValD "replace" with
+    | .null => pure none
+    | r => do
+      let dropped ← namesOfJson (← field r "remove")
+      let adds ← (← (← field r "add").getArr?).mapM fun a => do nameOfJson (← field a "import")
+      pure (some (dropped, adds))
+  return { name, remove, replace }
+
+/-- The outputs `verify` compares, by kind, at the paths Lake builds them. -/
+def outputsOf (m : Module) : Array (String × FilePath) := #[
+  ("olean", m.oleanFile), ("olean.private", m.oleanPrivateFile), ("olean.server", m.oleanServerFile),
+  ("ilean", m.ileanFile), ("c", m.cFile), ("ir", m.irFile), ("ir.sig", m.irSigFile)]
+
+/-- Each module's outputs present, by kind, with their digests (`fileDigestOf`). -/
+abbrev Snapshot := Std.HashMap Name (Array (String × String))
+
+/-- The digests of a file's bytes, by path, with the size and modification time the file had when it was read. -/
+abbrev DigestCache := Std.HashMap String (UInt64 × IO.FS.SystemTime × String)
+
+/-- The outputs of `mods`, digested; a file whose size and modification time are those of `cache` keeps its digest. -/
+def snapshot (mods : Array Module) (cache : DigestCache) : IO (Snapshot × DigestCache) := do
+  let mut snap : Snapshot := {}
+  let mut cache := cache
+  for m in mods do
+    let mut outs := #[]
+    for (k, p) in outputsOf m do
+      let .ok md ← p.metadata.toBaseIO | continue
+      let cached? := match cache[p.toString]? with
+        | some (size, time, d) => if size == md.byteSize && time == md.modified then some d else none
+        | none => none
+      let d ← match cached? with
+        | some d => pure d
+        | none => do pure (fileDigestOf (← IO.FS.readBinFile p))
+      cache := cache.insert p.toString (md.byteSize, md.modified, d)
+      outs := outs.push (k, d)
+    unless outs.isEmpty do snap := snap.insert m.name outs
+  return (snap, cache)
+
+/-- Every module of every library of every package of the workspace, each name once. -/
+def workspaceModules (ws : Workspace) : IO (Array Module) := do
+  let mut seen : Std.HashSet Name := {}
+  let mut out := #[]
+  for pkg in ws.packages do
+    for lib in pkg.leanLibs do
+      for m in ← lib.getModuleArray do
+        unless seen.contains m.name do
+          seen := seen.insert m.name
+          out := out.push m
+  return out
+
+/-- The import commands of a header, each with the module it names and its byte range in the source. -/
+partial def importCommands (stx : Syntax) : Array (Name × Nat × Nat) :=
+  if stx.getKind == ``Lean.Parser.Module.import then
+    match stx.find? (·.isIdent), stx.getPos?, stx.getTailPos? with
+    | some id, some p, some t => #[(id.getId, p.byteIdx, t.byteIdx)]
+    | _, _, _ => #[]
+  else
+    stx.getArgs.foldl (fun acc a => acc ++ importCommands a) #[]
+
+/-- The declaration `--plant` appends to its module, after its last line. -/
+def plantedDecl : String := "\ntheorem usageImportsPlanted : True := trivial\n"
+
+/-- `src`, the source of a module at `path`, with an edit applied so that every position in it stays: each import
+command of a module of `remove` overwritten with spaces, newlines kept; an `import` of each module of `add` written
+after the header's last import command, on its line; and, with `plant`, `plantedDecl` after its last line. -/
+def editSource (path : FilePath) (src : ByteArray) (remove add : Array Name) (plant : Bool) : IO ByteArray := do
+  let some text := String.fromUTF8? src | throw <| IO.userError s!"{path} is not UTF-8"
+  let (header, _, msgs) ← Parser.parseHeader (Parser.mkInputContext text path.toString)
+  if msgs.hasErrors then throw <| IO.userError s!"the header of {path} does not parse"
+  let cmds := importCommands header.raw
+  for m in remove do
+    unless cmds.any (·.1 == m) do
+      throw <| IO.userError s!"{path} has no import of {m}, which the report drops"
+  let mut bytes := src
+  let mut last := 0
+  for (m, p, t) in cmds do
+    last := max last t
+    if remove.contains m then
+      for k in [p:t] do
+        if bytes[k]! != 10 then bytes := bytes.set! k 32
+  unless add.isEmpty do
+    let ins := String.join (add.toList.map fun m => s!" import {m}")
+    bytes := bytes.extract 0 last ++ ins.toUTF8 ++ bytes.extract last bytes.size
+  if plant then bytes := bytes ++ plantedDecl.toUTF8
+  return bytes
+
+/-- The lines of a module's `.c` that its header does not decide: without `// Imports:`, the declarations of its
+imports' initializers, and the calls to them with the two lines after each (`Lean.IR.EmitC.emitInitFn`). -/
+def maskC (text : String) : Array String := Id.run do
+  let lines := (text.splitOn "\n").toArray
+  let mut out := #[]
+  let mut i := 0
+  while i < lines.size do
+    let l := lines[i]!
+    if l.startsWith "// Imports:" || (l.startsWith "lean_object* initialize_" && l.endsWith "(uint8_t builtin);") then
+      i := i + 1
+    else if l.startsWith "res = initialize_" && l.endsWith "(builtin);" &&
+        lines[i + 1]? == some "if (lean_io_result_is_error(res)) return res;" &&
+        lines[i + 2]? == some "lean_dec_ref(res);" then
+      i := i + 3
+    else
+      out := out.push l
+      i := i + 1
+  return out
+
+/-- The bytes of the `.olean` at `src` of module `mod`, saved again to `dst` with no imports. Its region stays mapped:
+an object of it may still be referenced when this returns. -/
+def oleanWithoutImports (mod : Name) (src dst : FilePath) : IO ByteArray := do
+  let (md, _) ← readModuleData src
+  saveModuleData dst mod { md with imports := #[] }
+  IO.FS.readBinFile dst
+
+/-- Whether the outputs of kind `k` at `a` and `b` of module `mod`, whose header an edit changed, are the same but for
+that header: an `.olean` saved again with no imports, an `.ilean` without `directImports`, a `.c` masked (`maskC`). -/
+def sameButHeader (mod : Name) (k : String) (a b tmp : FilePath) : IO Bool := do
+  match k with
+  | "olean" => return (← oleanWithoutImports mod a (tmp / "a.olean")) == (← oleanWithoutImports mod b (tmp / "b.olean"))
+  | "ilean" =>
+    let masked (p : FilePath) : IO String := do
+      match Json.parse (← IO.FS.readFile p) with
+      | .ok v => return (v.setObjVal! "directImports" .null).compress
+      | .error e => throw <| IO.userError s!"{p} is not JSON: {e}"
+    return (← masked a) == (← masked b)
+  | "c" => return maskC (← IO.FS.readFile a) == maskC (← IO.FS.readFile b)
+  | _ => return false
+
+/-- A round of `verify` (`INTERFACE.md`, section `verify`). -/
+structure Round where
+  kind : String
+  edited : Array Name
+  build : UInt32
+  built : Array (Name × Array (String × String)) := #[]
+  /-- Each module that differs, the output kinds that differ (`missing` for an `.olean` the build did not write), and
+  the modules whose proposals it blamed. -/
+  differ : Array (Name × Array String × Array Name) := #[]
+  dropped : Array Name := #[]
+
+def outputsJson (ds : Array (String × String)) : Json := Json.mkObj (ds.toList.map fun (k, d) => (k, .str d))
+
+def Round.toJson (r : Round) : Json := Json.mkObj [
+  ("kind", .str r.kind), ("edited", namesJson r.edited), ("build", toJson r.build.toNat),
+  ("built", .arr <| r.built.map fun (m, ds) => Json.mkObj [("name", nameJson m), ("outputs", outputsJson ds)]),
+  ("differ", .arr <| r.differ.map fun (m, ks, b) =>
+    Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("blamed", namesJson b)]),
+  ("dropped", namesJson r.dropped)]
+
+/-- The arguments of `verify`. -/
+structure VerifyArgs where
+  manifest? : Option FilePath := none
+  report? : Option FilePath := none
+  out? : Option FilePath := none
+  plant? : Option Name := none
+  targets : Array String := #[]
+
+def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
+  | [], a => .ok a
+  | "--manifest" :: p :: rest, a => parseVerifyArgs rest { a with manifest? := some ⟨p⟩ }
+  | "--report" :: p :: rest, a => parseVerifyArgs rest { a with report? := some ⟨p⟩ }
+  | "--out" :: p :: rest, a => parseVerifyArgs rest { a with out? := some ⟨p⟩ }
+  | "--plant" :: m :: rest, a => do
+    let some cs := nameComponents m.toList | .error s!"`--plant` takes a module name, not `{m}`"
+    parseVerifyArgs rest { a with plant? := some (cs.foldl Name.mkStr .anonymous) }
+  | arg :: rest, a =>
+    if arg.startsWith "-" then .error s!"unexpected argument `{arg}`"
+    else parseVerifyArgs rest { a with targets := a.targets.push arg }
+
+/-- `lake usage-imports verify` in the workspace `ws` (`INTERFACE.md`, section `verify`): exit 0 when every proposal
+holds, 1 when one was dropped, 2 on bad evidence or arguments, a build without the proposals that fails, a build that
+does not repeat, or a planted difference not seen. The sources are restored on every exit. -/
+def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
+  let a ← IO.ofExcept <| parseVerifyArgs args {}
+  let some manifestPath := a.manifest? | throw <| IO.userError "`verify` needs `--manifest <manifest.json>`"
+  let some reportPath := a.report? | throw <| IO.userError "`verify` needs `--report <report.json>`"
+  let some outPath := a.out? | throw <| IO.userError "`verify` needs `--out <verify.json>`"
+  -- The manifest's graph: each module's imports
+  let entries ← IO.ofExcept <| modulesOf "manifest" manifestPath (← readJsonFile "manifest" manifestPath)
+  let mut graph : Std.HashMap Name (Array Name) := {}
+  for e in entries do
+    let name ← IO.ofExcept <| (field e "name").bind nameOfJson
+    match (e.getObjValD "kind").getStr? with
+    | .ok "module" =>
+      let imps ← IO.ofExcept do (← (← field e "imports").getArr?).mapM fun i => do nameOfJson (← field i "module")
+      graph := graph.insert name imps
+    | _ => pure ()
+  let mut importers : Std.HashMap Name (Array Name) := {}
+  for (m, imps) in graph do
+    for i in imps do importers := importers.insert i (((importers[i]?).getD #[]).push m)
+  -- The edited modules and every module of the manifest whose closure holds one
+  let coneOf (seeds : Array Name) : Std.HashSet Name := Id.run do
+    let mut seen : Std.HashSet Name := seeds.foldl (·.insert ·) {}
+    let mut todo := seeds
+    while !todo.isEmpty do
+      let m := todo.back!
+      todo := todo.pop
+      for i in (importers[m]?).getD #[] do
+        unless seen.contains i do
+          seen := seen.insert i
+          todo := todo.push i
+    return seen
+  let closureOf (m : Name) : Std.HashSet Name := Id.run do
+    let mut seen : Std.HashSet Name := {}
+    let mut todo := (graph[m]?).getD #[]
+    while !todo.isEmpty do
+      let x := todo.back!
+      todo := todo.pop
+      unless seen.contains x do
+        seen := seen.insert x
+        todo := todo ++ (graph[x]?).getD #[]
+    return seen
+  -- The report's proposals
+  let rj ← readJsonFile "report" reportPath
+  match (rj.getObjValD "status").getStr? with
+  | .ok "clean" | .ok "findings" => pure ()
+  | _ => throw <| IO.userError s!"the report {reportPath} is neither clean nor findings"
+  let rows ← IO.ofExcept <| (modulesOf "report" reportPath rj).bind (·.mapM Proposal.ofJson)
+  if let some p := a.plant? then
+    unless rows.any (·.name == p) do throw <| IO.userError s!"`--plant` names {p}, which is not a row of the report"
+  let mods ← workspaceModules ws
+  let byName : Std.HashMap Name Module := mods.foldl (fun m x => m.insert x.name x) {}
+  let editedAll := (rows.filter fun r => !r.remove.isEmpty || r.replace.isSome || a.plant? == some r.name).map (·.name)
+  for m in editedAll do
+    unless byName.contains m do throw <| IO.userError s!"the workspace has no module {m}, which the report edits"
+    unless graph.contains m do throw <| IO.userError s!"the manifest has no module {m}, which the report edits"
+  let unionCone := coneOf editedAll
+  let cone := mods.filter (unionCone.contains ·.name)
+  let mut originals : Std.HashMap Name ByteArray := {}
+  for m in editedAll do originals := originals.insert m (← IO.FS.readBinFile byName[m]!.leanFile)
+  let tmp ← IO.FS.createTempDir
+  let lake ← IO.appPath
+  -- One build of the targets, the cone deleted first, with no usage cutoff and no artifact cache
+  let build : IO UInt32 := do
+    for m in cone do
+      removeFileIfExists m.traceFile
+      m.clearOutputArtifacts
+      m.clearOutputHashes
+    let child ← IO.Process.spawn {
+      cmd := lake.toString, args := #["build"] ++ a.targets, cwd := some ws.root.dir
+      env := #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false")] }
+    child.wait
+  -- The sources with the plain removals of `plain` and, on top of them, the replacements of `repl`
+  let writeSources (plain repl : Array Name) : IO Unit := do
+    for r in rows do
+      let some orig := originals[r.name]? | continue
+      let doPlain := plain.contains r.name
+      let doRepl := repl.contains r.name
+      let bytes ← if !doPlain && !doRepl then pure orig else do
+        let (dropped, adds) := if doRepl then r.replace.getD (#[], #[]) else (#[], #[])
+        editSource byName[r.name]!.leanFile orig (r.remove ++ dropped) adds (doPlain && a.plant? == some r.name)
+      IO.FS.writeBinFile byName[r.name]!.leanFile bytes
+  let restore : IO Unit := do
+    for (m, bytes) in originals do IO.FS.writeBinFile byName[m]!.leanFile bytes
+  let pathOf (m : Name) (k : String) : FilePath :=
+    ((outputsOf byName[m]!).find? (·.1 == k)).elim (tmp / "none") (·.2)
+  -- The modules whose outputs differ from `base`, with the kinds that differ, `edited` masked to their headers
+  let differsFrom (base snap : Snapshot) (edited : Array Name) (coneNow : Std.HashSet Name) :
+      IO (Array (Name × Array String)) := do
+    let mut out := #[]
+    let mut seen : Std.HashSet Name := {}
+    for (m, _) in base.toArray ++ snap.toArray do
+      if seen.contains m then continue
+      seen := seen.insert m
+      let b := (base[m]?).getD #[]
+      let s := (snap[m]?).getD #[]
+      let mut kinds := #[]
+      for (k, d) in b do
+        match s.find? (·.1 == k) with
+        | none => kinds := kinds.push (if k == "olean" then "missing" else k)
+        | some (_, d') =>
+          if d != d' then
+            let masked ← if edited.contains m && (k == "olean" || k == "ilean" || k == "c") then
+                sameButHeader m k (tmp / "base" / s!"{m}.{k}") (pathOf m k) tmp
+              else pure false
+            unless masked do kinds := kinds.push k
+      for (k, _) in s do
+        unless b.any (·.1 == k) do kinds := kinds.push k
+      if coneNow.contains m && !s.any (·.1 == "olean") && !kinds.contains "missing" then kinds := kinds.push "missing"
+      unless kinds.isEmpty do out := out.push (m, kinds)
+    return out
+  -- Of the modules that differ, those none of whose closure differs: each blames itself, when it is one of the
+  -- candidates, else the candidates of its closure, or every candidate when it is outside the manifest
+  let blame (differ : Array (Name × Array String)) (candidates : Array Name) : Array (Name × Array String × Array Name) :=
+    let differing := differ.map (·.1)
+    differ.map fun (d, ks) =>
+      if !graph.contains d then (d, ks, candidates)
+      else
+        let cl := closureOf d
+        if differing.any fun e => e != d && cl.contains e then (d, ks, #[])
+        else if candidates.contains d then (d, ks, #[d])
+        else (d, ks, candidates.filter cl.contains)
+  let mut rounds : Array Round := #[]
+  -- Why each module's plain removals, or its replacement, were dropped
+  let mut whyPlain : Std.HashMap Name String := {}
+  let mut whyRepl : Std.HashMap Name String := {}
+  let mut baseJson := Json.null
+  let mut plantSeen : Option (Array String) := none
+  let mut determinism : UInt32 × Array (Name × Array String) := (0, #[])
+  try
+    restore
+    let rc0 ← build
+    if rc0 != 0 then throw <| IO.userError s!"the build without the proposals fails (exit {rc0})"
+    let (base, cache0) ← snapshot mods {}
+    baseJson := Json.mkObj [("build", toJson rc0.toNat), ("modules", .arr <| mods.filterMap fun m =>
+      (base[m.name]?).map fun ds => Json.mkObj [("name", nameJson m.name), ("outputs", outputsJson ds)])]
+    IO.FS.createDirAll (tmp / "base")
+    for m in editedAll do
+      unless ((base[m]?).getD #[]).any (·.1 == "olean") do
+        throw <| IO.userError s!"the build did not build {m}, which the report edits: name targets that build it"
+      for k in #["olean", "ilean", "c"] do
+        let p := pathOf m k
+        if ← p.pathExists then IO.FS.writeBinFile (tmp / "base" / s!"{m}.{k}") (← IO.FS.readBinFile p)
+    let mut cache := cache0
+    -- Rounds: the plain removals first, then the replacements on top of those that hold
+    let mut plain := (rows.filter fun r => !r.remove.isEmpty || a.plant? == some r.name).map (·.name)
+    let mut repl : Array Name := #[]
+    let mut kind := "removals"
+    repeat
+      let candidates := if kind == "removals" then plain else repl
+      if candidates.isEmpty then
+        if kind == "removals" then
+          kind := "replacements"
+          repl := (rows.filter fun r => r.replace.isSome && !whyPlain.contains r.name).map (·.name)
+          continue
+        else break
+      writeSources plain repl
+      let rc ← build
+      let (snap, c) ← snapshot mods cache
+      cache := c
+      let editedNow := plain ++ repl.filter (!plain.contains ·)
+      let coneNow := coneOf editedNow
+      let differ ← differsFrom base snap editedNow coneNow
+      let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m => (snap[m.name]?).map (m.name, ·)
+      if let some p := a.plant? then
+        if rounds.isEmpty then plantSeen := some (((differ.find? (·.1 == p)).map (·.2)).getD #[])
+      if rc == 0 && differ.isEmpty then
+        rounds := rounds.push { kind, edited := editedNow, build := rc, built }
+        if kind == "removals" then
+          kind := "replacements"
+          repl := (rows.filter fun r => r.replace.isSome && !whyPlain.contains r.name).map (·.name)
+          continue
+        else break
+      let blamed := blame differ candidates
+      let mut drop := blamed.foldl (init := #[]) fun acc (_, _, bs) => bs.foldl (init := acc) fun acc b =>
+        if acc.contains b then acc else acc.push b
+      if drop.isEmpty then drop := candidates
+      let n := rounds.size + 1
+      for d in drop do
+        let reason := match blamed.find? fun (_, _, bs) => bs.contains d with
+          | some (m, ks, _) => s!"round {n}: the outputs of {m} differ ({", ".intercalate ks.toList})"
+          | none => s!"round {n}: the build failed (exit {rc}) with no output that differs"
+        if kind == "removals" then
+          unless whyPlain.contains d do whyPlain := whyPlain.insert d reason
+        else
+          unless whyRepl.contains d do whyRepl := whyRepl.insert d reason
+      rounds := rounds.push { kind, edited := editedNow, build := rc, built, differ := blamed, dropped := drop }
+      if kind == "removals" then plain := plain.filter (!drop.contains ·)
+      else repl := repl.filter (!drop.contains ·)
+    -- The determinism control: the original sources, the cone built again, every output as in the baseline
+    restore
+    let rc ← build
+    let (snap, _) ← snapshot mods cache
+    determinism := (rc, ← differsFrom base snap #[] unionCone)
+  finally
+    restore
+    IO.FS.removeDirAll tmp
+  let rowsJson := rows.map fun r =>
+    let remove := if r.remove.isEmpty then "none" else if whyPlain.contains r.name then "dropped" else "verified"
+    let replace := if r.replace.isNone then "none"
+      else if whyPlain.contains r.name || whyRepl.contains r.name then "dropped" else "verified"
+    Json.mkObj [("name", nameJson r.name), ("remove", .str remove), ("replace", .str replace),
+      ("dropped", ((whyPlain[r.name]?) <|> (whyRepl[r.name]?)).elim .null .str)]
+  let mut errors : Array Problem := #[]
+  if determinism.1 != 0 || !determinism.2.isEmpty then
+    errors := errors.push { module? := none, reason := s!"the build without the proposals does not repeat: its \
+      exit is {determinism.1} and {determinism.2.size} modules differ from the first one" }
+  let mut plantJson := Json.null
+  if let some p := a.plant? then
+    let ks := plantSeen.getD #[]
+    let detected := !ks.isEmpty && whyPlain.contains p
+    plantJson := Json.mkObj [("module", nameJson p), ("detected", toJson detected), ("outputs", .arr (ks.map .str))]
+    unless detected do
+      errors := errors.push (.of p "the comparison did not see the declaration planted in it")
+  let status :=
+    if !errors.isEmpty then "invalid" else if whyPlain.isEmpty && whyRepl.isEmpty then "verified" else "dropped"
+  let v := Json.mkObj [
+    ("version", toJson 1), ("status", .str status), ("githash", .str Lean.githash),
+    ("targets", .arr (a.targets.map .str)), ("baseline", baseJson),
+    ("rounds", .arr (rounds.map (·.toJson))),
+    ("rows", .arr rowsJson),
+    ("determinism", Json.mkObj [("build", toJson determinism.1.toNat),
+      ("differ", .arr <| determinism.2.map fun (m, ks) =>
+        Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str))])]),
+    ("plant", plantJson),
+    ("errors", .arr (errors.map (·.toJson)))]
+  IO.FS.writeFile outPath (v.compress ++ "\n")
+  for e in errors do IO.eprintln s!"usage-imports verify: {e.module?.getD .anonymous}: {e.reason}"
+  for r in rows do
+    if let some reason := (whyPlain[r.name]?) <|> (whyRepl[r.name]?) then
+      IO.eprintln s!"usage-imports verify: {r.name}: dropped: {reason}"
+  return if status == "invalid" then 2 else if status == "dropped" then 1 else 0
+
+/-- Runs `lake usage-imports verify <args>` in the workspace `ws` and returns its exit code. Any error of the command
+itself (an argument, an unreadable or malformed file, a failed build without the proposals) is exit 2. -/
+public def verify (ws : Workspace) (args : List String) : IO UInt32 := do
+  try runVerify ws args
+  catch e =>
+    IO.eprintln s!"error: lake usage-imports verify: {e}"
+    return 2
 
 /-- The options of a subcommand. -/
 structure Args where
@@ -1120,8 +1621,8 @@ public def run (args : List String) : IO UInt32 := do
       let a ← IO.ofExcept <| parseArgs true rest {}
       let some manifest := a.manifest? | throw <| IO.userError "`analyze` needs `--manifest <manifest.json>`"
       runAnalyze manifest a.readsets a.out? a.reportOnly
-    | cmd :: _ => throw <| IO.userError s!"unknown subcommand `{cmd}`; expected `project` or `analyze`"
-    | [] => throw <| IO.userError "expected `project` or `analyze`"
+    | cmd :: _ => throw <| IO.userError s!"unknown subcommand `{cmd}`; expected `project`, `analyze` or `verify`"
+    | [] => throw <| IO.userError "expected `project`, `analyze` or `verify`"
   catch e =>
     IO.eprintln s!"error: lake usage-imports: {e}"
     return 2
