@@ -429,6 +429,47 @@ EOF
   test_cmd grep -F '"spec":"@p/notes"' verify.json
   ;;
 
+# `--coverage`: no build; one row per library of the root package taken as the scope. U.Out (library U) imports
+# T.Other, and the library H holds T.Edit. Under the rule, with the scope @/T, U.Out and U block T.Other and H blocks
+# T.Edit; with a library counted only through a module of it that imports the edited one, T.Edit is verifiable
+coverage)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  mkdir -p U
+  printf 'import T.Other\ndef outVal : Nat := otherVal\n' > U/Out.lean
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf '[[lean_lib]]\nname = "U"\nglobs = ["U.+"]\n[[lean_lib]]\nname = "H"\nroots = ["T.Edit"]\n' >> lakefile.toml
+  test_run build T U H
+  test_cmd $FIX chunk chunk.json T.Base T.Edit T.Other T.Spare U.Out
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other T.Base T.Edit T.Other T.Spare U.Out
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  find .lake -type f -print0 | sort -z | xargs -0 sha256sum > ../coverage.before
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --coverage ../coverage.json
+  find .lake -type f -print0 | sort -z | xargs -0 sha256sum > ../coverage.after
+  test_cmd cmp ../coverage.before ../coverage.after
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  test_cmd python3 - ../coverage.json <<'EOF'
+import json, sys
+c = json.load(open(sys.argv[1]))
+rows = {tuple(r['scope']): r for r in c['rows']}
+assert c['edited'] == 2, c
+want = {
+  ('@/T',): dict(modules=4, inside=2, blocked={'module': 1, 'lean_lib': 2, 'lean_exe': 0}, verifiable=0,
+                 verifiableIfLibByImportOnly=1),
+  ('@/U',): dict(modules=4, inside=1, blocked={'module': 0, 'lean_lib': 1, 'lean_exe': 0}, verifiable=0,
+                 verifiableIfLibByImportOnly=1),
+  ('@/H',): dict(modules=3, inside=1, blocked={'module': 0, 'lean_lib': 1, 'lean_exe': 0}, verifiable=0,
+                 verifiableIfLibByImportOnly=1),
+}
+for k, w in want.items():
+    r = rows[k]
+    for f, v in w.items():
+        assert r[f] == v, (k, f, r[f], v)
+    print('ok', k, r)
+EOF
+  ;;
+
 # A path dependency declares an executable whose root has no source (as F0's dependencies do: `no source of [test]`).
 # No build of the root package builds it, so `verify` leaves it out of its graph, with and without `--scope`
 dep-exe-missing)

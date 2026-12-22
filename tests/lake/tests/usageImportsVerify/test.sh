@@ -15,7 +15,7 @@ ALL="$ALL apply-readonly late-watcher delayed-writer outside-writer hardlink sou
 ALL="$ALL apply-input foreign-trace generated rewrite-before-compile cross-package symlinked-srcdir symlinked-root"
 ALL="$ALL progress apply-temp-name apply-temp-symlink apply-mode apply-crash max-rounds"
 ALL="$ALL scope-importer scope-target-outside scope-exe-outside scope-target-inside scope-exe-inside"
-ALL="$ALL scope-trace-clear scope-trace-failed scope-trace-escaped dep-exe-missing"
+ALL="$ALL scope-trace-clear scope-trace-failed scope-trace-escaped dep-exe-missing coverage"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do
