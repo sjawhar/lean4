@@ -41,8 +41,9 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
   fixture.py vexpect VERIFICATION STATUS [ROW...]
       Checks the output of `verify`: its version and status, that every digest in it is `<sha256>:<size>`, that it
       records the environment and the inputs, that its rounds of removals come before its rounds of replacements, and
-      each ROW: `MODULE remove=R replace=P` (each `verified`, `dropped`, `invalid` or `none`; absent means `none`;
-      a verified edit carries its patch, a dropped or invalid one a reason), `plant=detected`, `determinism=ok`, or
+      each ROW: `MODULE remove=R replace=P` (each `verified`, `dropped`, `invalid`, `unverified` or `none`; absent
+      means `none`; a verified edit carries its patch, a dropped, invalid or unverified one a reason), `plant=detected`,
+      `determinism=ok`, or
       `determinism=differs:OWNER,...` (a module, dotted, or a file's path).
   fixture.py vrecord VERIFICATION NAME VALUE FILE
       Checks that the output of `verify` records the inherited environment variable NAME with the digest of VALUE,
@@ -363,7 +364,7 @@ def vexpect(argv):
         assert r is not None, f'no row of {mod}'
         assert (r['remove'], r['replace']) == (want['remove'], want['replace']), \
             f'{mod}: remove {r["remove"]}, replace {r["replace"]} ({r["reason"]}), expected {want}'
-        failed = {'dropped', 'invalid'} & set(want.values())
+        failed = {'dropped', 'invalid', 'unverified'} & set(want.values())
         assert (r['reason'] is None) == (not failed), r
         print(f'ok {spec}' + (f' ({r["reason"]})' if r['reason'] else ''))
     print(f'ok verification {argv[1]}: {len(v["rounds"])} rounds')

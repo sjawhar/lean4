@@ -360,6 +360,29 @@ apply-mode)
   test_cmd test "$(stat -c %a T/Edit.lean)" = 600
   ;;
 
+# `--max-rounds N` bounds a run. With T.Other planted, its proposal is dropped in round 1 and T.Edit's is verified in
+# round 2; with one round, T.Edit's proposal, which no round decided, is `unverified`, never dropped
+max-rounds)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  toml
+  test_run build T
+  test_cmd $FIX chunk chunk.json T.Base T.Edit T.Other T.Spare
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other T.Base T.Edit T.Other T.Spare
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out full.json --plant T.Other T
+  test_cmd $FIX vexpect full.json dropped 'T.Edit remove=verified' 'T.Other remove=dropped' determinism=ok \
+    plant=detected
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out capped.json --plant T.Other \
+    --max-rounds 1 T
+  test_cmd $FIX vexpect capped.json dropped 'T.Edit remove=unverified' 'T.Other remove=dropped' determinism=ok \
+    plant=detected
+  test_cmd grep -F -- '--max-rounds 1' capped.json
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out zero.json --max-rounds 0 T
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+
 # Case 70: `apply` is killed right after its first rename (a library preloaded into it kills the process that renames a
 # temporary file over T/Edit.lean). Run again, it puts the tree back to the originals, byte for byte, and says so; run
 # once more, it applies both patches
