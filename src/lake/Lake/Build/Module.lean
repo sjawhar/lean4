@@ -2749,8 +2749,11 @@ def Module.buildLean
       let changed? ← match verdict.changed? with
         | some p => pure (some p)
         | none => verdict.check hashBefore
-      let reads := verdict.reads
-      let keyed := reads.known && changed?.isNone
+      -- A compile that read an import artifact other than the one Lake hashed, or a handed file that changed, has no key
+      -- either: its verdict says so, so that nothing publishes its outputs under the key (`cacheCompiledArtifacts`, the
+      -- cache step's mapping and usage index), and the next build compiles it again
+      let reads := if changed?.isSome then {verdict.reads with known := false} else verdict.reads
+      let keyed := reads.known
       let mut nonce? : Option BuildTrace := none
       unless keyed do
         if let some nonce ← ModuleReads.unknown.trace? then
