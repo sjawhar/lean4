@@ -152,10 +152,16 @@ private def closureCheck (name : String) : FetchM (Job Unit) := withRegisterJob 
     let before ← moduleRetraceView
     notSelected a0 before
     if before.promoted.contains a0.name then error "an unavailable action promoted A0"
+    let ordinary ← (← a0.elabArts.fetch).await
     let old ← traced root prep s before
     IO.FS.writeFile "retry-open" ""
     selectService a0 s
-    let newTrace ← traced root prep s (← moduleRetraceView)
+    let after ← moduleRetraceView
+    let some promoted := after.promoted.find? a0.name
+      | error "the retry did not publish A0's promoted artifacts"
+    if ordinary.olean.hash == promoted.olean.hash then
+      error "retry fixture produced identical ordinary and service A0 artifact hashes"
+    let newTrace ← traced root prep s after
     if sameRetrace old newTrace then error "retry did not take the newly promoted bytes"
     selectService root s
   | "failed-fetch" =>
@@ -236,7 +242,7 @@ private def ordinarySeed : IO Unit := do
   let out ← IO.Process.output {
     cmd := lake, args := #["build", "+P.A0"]
     env := #[("LAKE_REMOTE_EXEC", none), ("LAKE_ARTIFACT_CACHE", some "0"),
-      ("LAKE_RESTORE_ARTIFACTS", some "0"), ("SIBLING_ORDINARY_SEED", some "1")]}
+      ("LAKE_RESTORE_ARTIFACTS", some "0")]}
   unless out.exitCode == 0 do throw <| IO.userError s!"ordinary producer seed failed: {out.stdout}{out.stderr}"
 
 private def resident (ws : Workspace) (cfg : BuildConfig) : IO Unit := do
