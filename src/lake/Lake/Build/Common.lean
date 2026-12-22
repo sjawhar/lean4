@@ -314,6 +314,12 @@ public def checkHashUpToDate
   (oldTrace := depTrace.mtime)
 : JobM Bool := (·.isUpToDate) <$> checkHashUpToDate' info depTrace depHash oldTrace
 
+/-- A trace written by the retired external checker is not evidence of a compile for its input. -/
+public def SavedTrace.hasLegacyKeeper (self : SavedTrace) : Bool :=
+  match self with
+  | .ok data => data.outputs?.any fun out => (out.getObjVal? "kf").isOk
+  | _ => false
+
 /--
 **For internal use only.**
 Checks whether `info` is up-to-date with the trace.
@@ -324,6 +330,7 @@ If so, replays the log of the trace if available.
   (info : ι) (depTrace : BuildTrace) (savedTrace : SavedTrace)
   (oldTrace := depTrace.mtime)
 : JobM OutputStatus := do
+  if savedTrace.hasLegacyKeeper then return .outOfDate
   if let .ok data := savedTrace then
     let status ← checkHashUpToDate' info depTrace data.depHash oldTrace
     if status.isUpToDate then
@@ -348,7 +355,7 @@ If so, replays the log of the trace if available.
 
 @[inline] public def SavedTrace.hasInputHash (self : SavedTrace) (inputHash : Hash) : Bool :=
   match self with
-  | .ok data => data.depHash == inputHash
+  | .ok data => !self.hasLegacyKeeper && data.depHash == inputHash
   | _ => false
 
 /--
@@ -359,6 +366,7 @@ build action to `replay`. Otherwise, if the log is empty and trace is synthetic,
 or if the trace is not up-to-date, the build action will be set to `reuse`.
 -/
 public def SavedTrace.replayCachedIfUpToDate (inputHash : Hash) (self : SavedTrace) : JobM Bool := do
+  if self.hasLegacyKeeper then return false
   if let .ok data := self then
     if data.depHash == inputHash then
       data.replayCached
@@ -1208,6 +1216,7 @@ exists.
 @[specialize] public def getArtifactsUsingTrace?
   [ResolveOutputs α] (inputHash : Hash) (savedTrace : SavedTrace) (pkg : Package)
 : JobM (Option α) := do
+  if savedTrace.hasLegacyKeeper then return none
   if let .ok data := savedTrace then
     if data.depHash == inputHash then
       if let some out := data.outputs? then

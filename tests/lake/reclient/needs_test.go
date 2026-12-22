@@ -63,6 +63,19 @@ needs = ["tool", "parts"]
 			if !containsProperty(cmd.Platform, "memory", "large") || !containsProperty(a.Platform, "memory", "large") {
 				return nil, fmt.Errorf("missing large worker platform: %v / %v", a.Platform, cmd.Platform)
 			}
+			wire, err := archivePromotionInputs(c, a.InputRootDigest, cmd.GetWorkingDirectory())
+			if err != nil {
+				return nil, err
+			}
+			t.Logf("typed-needs wire: cwd=%q root=%s inputs=%v",
+				cmd.GetWorkingDirectory(), digest.NewFromProtoUnvalidated(a.GetInputRootDigest()), wire)
+			want := digest.NewFromBlob([]byte("selected\n"))
+			if tool, selected := wire["input/tool.txt"], wire["input/parts/part.txt"]; tool != digest.NewFromBlob([]byte("declared\n")) || selected != want {
+				return nil, fmt.Errorf("typed-needs wire omitted declared bytes: file=%s selected=%s", tool, selected)
+			}
+			if _, present := wire["input/parts/excluded.txt"]; present {
+				return nil, fmt.Errorf("typed-needs wire included an excluded file")
+			}
 			d := a.InputRootDigest
 			for _, part := range []string{"w", "input"} {
 				dir := new(repb.Directory)

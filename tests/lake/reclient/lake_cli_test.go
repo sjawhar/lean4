@@ -196,6 +196,18 @@ func TestPlainLakeFixture(t *testing.T) {
 				if data, err := compile.CombinedOutput(); err != nil {
 					t.Fatalf("compiler control %s: %v\n%s", name, err, data)
 				}
+				if speed {
+					var record struct {
+						Sysroot string
+						LibDir  string
+					}
+					integrityOK(t, json.Unmarshal(integrityRead(t, filepath.Join(oracle, "reads.json")), &record))
+					workerRoot := filepath.Dir(filepath.Dir(a.Argv[4]))
+					if record.Sysroot != workerRoot || record.LibDir != filepath.Join(workerRoot, "lib", "lean") {
+						t.Fatalf("%s fixture compiler reported sysroot=%q libDir=%q; Action names %q",
+							name, record.Sysroot, record.LibDir, workerRoot)
+					}
+				}
 				for _, path := range a.Outputs {
 					data, err := os.ReadFile(filepath.Join(oracle, path))
 					if err != nil {
@@ -301,6 +313,18 @@ def main (args : List String) : IO Unit := do
 						for k, want := range f.Digests {
 							if actual[k] != want {
 								t.Errorf("%s %s: got %s, want %s", name, k, actual[k], want)
+							}
+						}
+						if actual["input_root"] != f.Digests["input_root"] {
+							inputs, err := archivePromotionInputs(&cachePolicyCase{fake: fake}, a.GetInputRootDigest(), c.GetWorkingDirectory())
+							t.Logf("%s input-root diagnostics: inputs=%v error=%v", name, inputs, err)
+							if d, ok := inputs["setup/"+strings.ReplaceAll(name, ".", "/")+".json"]; ok {
+								data, present := fake.CAS.Get(d)
+								t.Logf("%s actual setup %s (present=%t): %s", name, d, present, data)
+							}
+							expectedPath := filepath.Join(src, "setup", strings.ReplaceAll(name, ".", "/")+".json")
+							if data, err := os.ReadFile(expectedPath); err == nil {
+								t.Logf("%s fixture setup %s: %s", name, digest.NewFromBlob(data), data)
 							}
 						}
 						builds.Add(1)
@@ -483,6 +507,7 @@ def main (args : List String) : IO Unit := do
 			if err := os.Rename(tmp.Name(), private); err != nil {
 				t.Fatal(err)
 			}
+			t.Logf("warm relink control installed a private inode at %s", private)
 			if file, err := os.Stat(private); err != nil || os.SameFile(first, file) {
 				t.Fatalf("private-copy control did not split the inode: %v", err)
 			}
@@ -490,6 +515,7 @@ def main (args : List String) : IO Unit := do
 				t.Fatal(err)
 			}
 			if file, err := os.Stat(private); err != nil || !os.SameFile(first, file) {
+				t.Logf("warm relink diagnostics: expected shared inode at %s, got %v", private, file)
 				t.Errorf("an up-to-date build left a private copy: %v", err)
 			}
 			var entry string

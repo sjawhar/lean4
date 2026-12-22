@@ -23,11 +23,7 @@ LEAN
 }
 
 # A can only compile after Lake parsed B's imports. The replacement for B
-# restores B's first source during its own elaboration, before Lake checks it. A's one-shot rewrite of B's source is
-# done from outside A's compile, which the runtime holds at a probe under the toolchain (keyed) while a watcher of this
-# script rewrites B, if `armed` exists, and releases it (LINUX-2693: a compile that wrote into the tree would have no
-# key). Lake passes `LAKE_TEST_HOLD_AFTER` to `lean`, locally and in a service request, as `LEAN_TEST_HOLD_AFTER`, which
-# every Lean process's runtime, Lake's own included, takes out of its environment at startup.
+# restores B's first source during its own elaboration, before Lake checks it.
 make_import_race() {
   local tree=$1 cp_cmd restore_args
   make_source_race "$tree"
@@ -39,19 +35,14 @@ make_import_race() {
   let out ← IO.Process.output {cmd := r#"$cp_cmd"#, args := #[$restore_args]}
   unless out.exitCode == 0 do throw (IO.userError out.stderr)
 LEAN
-  cat >> "$tree/T/A.lean" <<'LEAN'
-#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-race").pathExists
+  cat >> "$tree/T/A.lean" <<LEAN
+#eval show IO Unit from do
+  let armed : System.FilePath := r#"$tree/armed"#
+  if ← armed.pathExists then
+    IO.FS.removeFile armed
+    IO.FS.writeFile r#"$tree/T/B.lean"# (← IO.FS.readFile r#"$tree/B.rewritten"#)
 LEAN
   touch "$tree/armed"
-  export LAKE_TEST_HOLD_AFTER="lake-test-hold-race=$tree/race-gate"
-  ( for _ in $(seq 1 3000); do
-      if [ -e "$tree/race-gate.waiting" ]; then
-        if [ -e "$tree/armed" ]; then rm -f "$tree/armed"; cp "$tree/B.rewritten" "$tree/T/B.lean"; fi
-        touch "$tree/race-gate"
-        exit 0
-      fi
-      sleep 0.05
-    done ) &
 }
 
 check_preserved_source() {

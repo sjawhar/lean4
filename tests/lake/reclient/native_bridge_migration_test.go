@@ -205,6 +205,7 @@ func TestOrdinaryNativeOutputsServeEditorAndShake(t *testing.T) {
 		cmd.Stdin = strings.NewReader(`{"isModule":false,"imports":[{"module":"Nat0.Tac","isMeta":false,"isExported":true,"importAll":false}]}` + "\n")
 		cmd.Env = append(os.Environ(), "LEAN_SYSROOT="+filepath.Dir(filepath.Dir(c.lean)), "LEAN_CC="+cc.path,
 			"NATIVE_ROUTE_CC_LOG="+cc.log, "LEAN_PATH=", "LEAN_SRC_PATH=", "LAKE_CACHE_DIR="+c.cache,
+			"LAKE_CC_ENV=NATIVE_ROUTE_CC_LOG,LEAN_SYSROOT",
 			"LAKE_REMOTE_EXEC=grpc://"+c.fake.address, "LAKE_REMOTE_EXEC_INSTANCE=lean", "LAKE_REMOTE_EXEC_FALLBACK=fail",
 			"LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:"+strings.Repeat("0", 64), "LAKE_REMOTE_EXEC_RECLIENT_DIR="+c.tools,
 			"LAKE_REMOTE_EXEC_LAUNCHER="+c.launcher, "LAKE_REMOTE_EXEC_LOG="+log,
@@ -239,7 +240,7 @@ lean_lib UseExt where
   precompileImports := true
 target ext.o pkg : FilePath := do
   let src ← inputTextFile (pkg.dir / "ext.c")
-  buildO (pkg.buildDir / "c" / "ext.o") src #[] #["-fPIC"] "cc" getLeanTrace
+  buildO (pkg.buildDir / "c" / "ext.o") src #[] #["-fPIC"] (← getLeanCc) getLeanTrace
 extern_lib libleanext pkg := do
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanext") #[← ext.o.fetch]
 `,

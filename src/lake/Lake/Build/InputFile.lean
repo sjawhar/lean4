@@ -39,6 +39,11 @@ across platforms.
 def inputPathKey (path : FilePath) : Array String :=
   #[path.toString]
 
+/-- `mapM` puts the input job's trace last. Keep its staging descriptor before registration drops child traces. -/
+def addInputPathTrace (path : FilePath) : JobM PUnit := do
+  modifyTrace fun trace => {trace with stagedInput? := trace.inputs.back?.bind (·.stagedInput?)}
+  addPureTrace (inputPathKey path) "path"
+
 /-! ## Input File -/
 
 /-- The job of the input file, whose trace holds its configured path (`inputPathKey`) as well as its bytes. Its caption
@@ -46,7 +51,7 @@ is the file's path, as a stock input file's (`inputFile`), so a dependent's trac
 def InputFile.recFetch (t : InputFile) : FetchM (Job FilePath) :=
   withRegisterJob s!"{t.name}" do
   (← inputFile t.path t.text).mapM (sync := true) fun p => do
-    addPureTrace (inputPathKey t.config.path) "path"
+    addInputPathTrace t.config.path
     setTraceCaption p.toString
     return p
 
@@ -70,7 +75,7 @@ stock input directory's (`inputDir`). -/
 def InputDir.recFetch (t : InputDir) : FetchM (Job (Array FilePath)) :=
   withRegisterJob s!"{t.name}" do
   (← inputDir t.path t.text t.filter).mapM (sync := true) fun ps => do
-    addPureTrace (inputPathKey t.config.path) "path"
+    addInputPathTrace t.config.path
     setTraceCaption t.path.toString
     return ps
 

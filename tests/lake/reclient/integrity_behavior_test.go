@@ -830,32 +830,99 @@ func TestVerifiedOutputRetainedWhenCachePublishFails(t *testing.T) {
 	integrityEqual(t, c.cache, blocker)
 }
 
-func TestKeptModuleDoesNotTakeOutputStamp(t *testing.T) {
+func TestOrdinaryCutoffReplayWithoutServiceRecordDoesNotTakeOutputStamp(t *testing.T) {
 	c := startCachePolicyCase(t)
 	root := writeCacheTestTree(t, "keptstamp", map[string]string{
 		"P/A.lean": "def a : Nat := 1 - 1\n",
 		"P/B.lean": "import P.A\ntheorem b : a = 0 := rfl\n",
 	})
-	integrityStampBuild(t, c, root, "1", nil)
-	integrityOK(t, os.WriteFile(filepath.Join(root, "P", "A.lean"), []byte("def a : Nat := 2 - 2\n"), 0644))
-	stub := os.Getenv("LAKE_TEST_KEPT_CHECKER")
-	if stub == "" {
-		t.Fatal("set LAKE_TEST_KEPT_CHECKER to tests/lake/tests/keptCheck/stub.sh")
+	flags := []string{"LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=1", "LAKE_ARTIFACT_CACHE=0"}
+	if out, err := c.run(t, root, false, flags, "build", "+P.B"); err != nil {
+		t.Fatalf("ordinary stamp seed: %v\n%s", err, out)
 	}
-	out, err := c.run(t, root, false, []string{"LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=1", "LAKE_KEPT_CHECKER=" + stub,
-		"STUB_LOG=" + filepath.Join(root, "checker.log")}, "build", "-v", "+P.B")
-	if err != nil || !strings.Contains(out, "Checked P.B") {
-		t.Fatalf("did not establish a kept importer: %v\n%s", err, out)
+	stem := filepath.Join(root, integrityBuildDir, "lib/lean/P/B")
+	seed := integrityRead(t, stem+".olean")
+	nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), "def a : Nat := 1 - 1\ndef unused : Nat := 2\n", 0644)
+	out, err := c.run(t, root, false, flags, "build", "-v", "+P.B")
+	if err != nil {
+		t.Fatalf("ordinary cutoff replay: %v\n%s", err, out)
 	}
-	trace := filepath.Join(root, integrityBuildDir, "lib/lean/P/B.trace")
-	if !bytes.Contains(integrityRead(t, trace), []byte(`"kf"`)) {
-		t.Fatal("checker control left no kept-from marker")
+	requireOrdinaryCutoffReplay(t, out)
+	integrityEqual(t, stem+".olean", seed)
+	if trace := usagePortTraceAt(t, root, "P.B"); trace.Remote != nil || trace.Outputs["kf"] != nil {
+		t.Fatalf("ordinary cutoff wrote foreign provenance: %+v", trace)
 	}
-	for _, label := range []string{"first replay", "second replay"} {
-		rows := integrityStampBuild(t, c, root, "1", nil)
-		if rows["P.B"].Result == "stamp" {
-			t.Fatalf("the kept module bypassed replay on %s: %v", label, rows)
-		}
+	if c.fake.executeCount.Load() != 0 {
+		t.Fatal("ordinary cutoff contacted the service")
+	}
+	rows := integrityStampBuild(t, c, root, "1", nil)
+	if rows["P.B"].Result == "stamp" {
+		t.Fatalf("the kept importer without a service record bypassed compile admission: %v", rows)
+	}
+	if trace := usagePortTraceAt(t, root, "P.B"); trace.Remote == nil || trace.Outputs["kf"] != nil {
+		t.Fatalf("service replacement did not establish real provenance: %+v", trace)
+	}
+}
+
+func TestLegacyKeeperLineageDoesNotAuthorizeReuse(t *testing.T) {
+	for _, mode := range []string{"trace", "trace-old-mode", "loose-mapping"} {
+		t.Run(mode, func(t *testing.T) {
+			c := startCachePolicyCase(t)
+			root := writeCacheTestTree(t, "legacykf", map[string]string{"P.lean": "def p : Nat := 1\n"})
+			flags := []string{"LAKE_USAGE_CUTOFF=0", "LAKE_ARTIFACT_CACHE=0"}
+			if mode == "loose-mapping" {
+				flags = []string{"LAKE_USAGE_CUTOFF=0", "LAKE_ARTIFACT_CACHE=1", "LAKE_RESTORE_ARTIFACTS=1"}
+			}
+			archiveBridgeCommand(t, c, root, false, flags, "build", "+P")
+			stem := filepath.Join(root, ".lake/build/lib/lean/P")
+			trace := archiveBridgeObject(t, stem+".trace")
+			var outputs map[string]json.RawMessage
+			integrityOK(t, json.Unmarshal(trace["outputs"], &outputs))
+			// Prior keeper format: `kf` names another compile, while all other fields stay valid.
+			const legacyHash = `"0000000000000001"`
+			if outputs["kf"] != nil || string(trace["depHash"]) == legacyHash {
+				t.Fatal("seed was not a new compile with a distinct input key")
+			}
+			outputs["kf"] = json.RawMessage(legacyHash)
+			rawOutputs, err := json.Marshal(outputs)
+			integrityOK(t, err)
+			trace["outputs"] = rawOutputs
+			rawTrace, err := json.Marshal(trace)
+			integrityOK(t, err)
+			archivePromotionReplace(t, stem+".trace", rawTrace)
+			var mapping string
+			if mode == "loose-mapping" {
+				var hash string
+				integrityOK(t, json.Unmarshal(trace["depHash"], &hash))
+				mapping = filepath.Join(c.cache, "outputs", "legacykf", hash+".json")
+				data := archiveBridgeObject(t, mapping)
+				var packed map[string]json.RawMessage
+				integrityOK(t, json.Unmarshal(data["data"], &packed))
+				packed["kf"] = json.RawMessage(legacyHash)
+				data["data"], err = json.Marshal(packed)
+				integrityOK(t, err)
+				mapped, err := json.Marshal(data)
+				integrityOK(t, err)
+				archivePromotionReplace(t, mapping, mapped)
+			}
+			args := []string{"build", "-v", "+P"}
+			if mode == "trace-old-mode" {
+				args = append(args, "--old")
+			}
+			seed := integrityRead(t, stem+".olean")
+			out, err := c.run(t, root, false, flags, append(args, "--no-build")...)
+			nativeRouteExit(t, out, err, 3)
+			integrityEqual(t, stem+".trace", rawTrace)
+			integrityEqual(t, stem+".olean", seed)
+			out = archiveBridgeCommand(t, c, root, false, flags, args...)
+			if !strings.Contains(out, "Built P") || strings.Contains(out, "Replayed P") ||
+				bytes.Contains(integrityRead(t, stem+".trace"), []byte(`"kf"`)) {
+				t.Fatalf("ordinary work reused or republished a legacy checker result:\n%s", out)
+			}
+			if mapping != "" && bytes.Contains(integrityRead(t, mapping), []byte(`"kf"`)) {
+				t.Fatal("a successful new compile did not replace the legacy cache mapping")
+			}
+		})
 	}
 }
 
