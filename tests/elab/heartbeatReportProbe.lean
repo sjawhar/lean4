@@ -99,6 +99,12 @@ def runAction (action : Name) : TermElabM Unit := do
     keep (noteTreeName o.key (s.erased.contains o))
   | `site.simp.toUnfold => keep ((← getSimpTheorems).isDeclToUnfold ``Nat.add)
   | `site.simp.isLemma => keep ((← getSimpTheorems).isLemma (.decl ``Nat.add_zero))
+  -- the names erasing asks about: `eraseCore`'s look-up of a declaration's equation list, and `eraseIfExists`'s question
+  -- whether the converse orientation is in the set, which `addSimpTheorem` asks for a `←` theorem
+  | `site.simp.eraseCore => keep ((← getSimpTheorems).eraseCore (.decl ``Nat.add))
+  | `site.simp.eraseIfExists =>
+    keep ((← getSimpTheorems).addSimpTheorem
+      { keys := #[.const ``Nat 0], proof := mkConst ``Nat.add_zero, origin := .decl ``Nat.add_zero (inv := true), rfl := true })
   -- simp's rewriting of `1 + 0` with the default simp set and simprocs: its queries, the entries they return
   -- (`noteTreeReturned`) and the names it asks about, as the `simp` tactic makes them
   | `site.simp.rewrite =>
@@ -199,6 +205,12 @@ hbprobe hbprobe.control.hbprobe.site.simp.toUnfold runs site.simp.toUnfold
 hbprobe_warm site.simp.isLemma
 hbprobe hbprobe.site.simp.isLemma runs site.simp.isLemma
 hbprobe hbprobe.control.hbprobe.site.simp.isLemma runs site.simp.isLemma
+hbprobe_warm site.simp.eraseCore
+hbprobe hbprobe.site.simp.eraseCore runs site.simp.eraseCore
+hbprobe hbprobe.control.hbprobe.site.simp.eraseCore runs site.simp.eraseCore
+hbprobe_warm site.simp.eraseIfExists
+hbprobe hbprobe.site.simp.eraseIfExists runs site.simp.eraseIfExists
+hbprobe hbprobe.control.hbprobe.site.simp.eraseIfExists runs site.simp.eraseIfExists
 hbprobe_warm site.simp.rewrite
 hbprobe hbprobe.site.simp.rewrite runs site.simp.rewrite
 hbprobe hbprobe.control.hbprobe.site.simp.rewrite runs site.simp.rewrite
