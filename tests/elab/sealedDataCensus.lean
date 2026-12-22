@@ -566,10 +566,12 @@ def writers : List (Name × String) := [
   (`Lean.Meta.Simp.Context.setFailIfUnchanged, "Simp/Types.lean:279-280"),
   (`Lean.Meta.Simp.Context.setMemoize, "Simp/Types.lean:282-283"),
   (`Lean.Meta.Simp.Context.setZetaDeltaSet, "Simp/Types.lean:285-286"),
-  (`Lean.Meta.Simp.withIncDischargeDepth, "Simp/Types.lean:349-350"),
-  (`Lean.Meta.Simp.withInDSimp, "Simp/Types.lean:355-356"),
-  (`Lean.Meta.Simp.withUserConfig, "Simp/Types.lean:563-564"),
-  (`Lean.Meta.Simp.withParent, "Simp/Types.lean:566-567")]
+  -- the writers under simp's own combinators (`withIncDischargeDepth`, `withInDSimp`, `withUserConfig`,
+  -- `withParent`), which inline over them and so name no member of S
+  (`Lean.Meta.Simp.Context.incDischargeDepth, "Simp/Types.lean:358-359"),
+  (`Lean.Meta.Simp.Context.setInDSimp, "Simp/Types.lean:369-370"),
+  (`Lean.Meta.Simp.Context.modifyUserConfig, "Simp/Types.lean:582-583"),
+  (`Lean.Meta.Simp.Context.setParent, "Simp/Types.lean:590-591")]
 
 def allowedNames : NameSet := (allowed ++ writers).foldl (fun s (n, _) => s.insert n) {}
 
