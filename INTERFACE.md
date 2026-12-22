@@ -1,9 +1,14 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 19, 2026-12-22.
+Revision 20, 2026-12-22.
 
 Changes:
 
+- Revision 20 (VerifyRedTeam's r19 replay, usage-imports-verify-r19-replay39.json, case 20): every path `verify`
+  compares, reads back or writes in its output, and every target of `apply`, has one canonical form, its real path
+  (step 3). A path dependency with `srcDir = ".."` was refused before any edit, as Lake named its source
+  `dep/../D/Edit.lean` and the walk `D/Edit.lean`. `verify` reports each build on its standard error as it ends
+  (section Output), so that a long run shows its rounds, their times and their cones.
 - Revision 19 (VerifyRedTeam's r18 findings: usage-imports-verify-r18-probes.json, -env.json, -hardlink.json and
   -breadth.json): `verify` runs each build under a python3 supervisor that kills whatever the build leaves running,
   and refuses the run when anything was left or when it cannot contain the build; it reads every file once more after
@@ -475,7 +480,16 @@ verified (exit 2, naming the module, before anything is written).
    after `verify` reads it; so is a build that cannot be contained (no `python3`, or the `prctl` fails). Lake writes
    the environment of each compile it runs (`env -0` under the compile's settings) to `LAKE_COMPILE_ENV_DIR`, which
    `verify` sets for its builds.
-3. The snapshot. After each build, `verify` reads every file under the workspace's root directory but in `.git` and
+3. The snapshot. Every path `verify` compares, reads back or writes in its output has one canonical form: its real
+   path (`realpath(3)`: absolute, with every symbolic link, `.` and `..` resolved), or, for a path that does not exist
+   yet (an output before its first build), the real path of its parent with its last component added (`..` drops the
+   parent's last component; a component that does not exist is no link). The real path, not a lexical normalization:
+   `a/link/..` lexically is `a`, but on disk it is the parent of the link's target, and a source reached through a
+   symbolically linked directory is a file the walk (which follows no link) names by its real path only. Lake's names
+   of the sources and outputs, the workspace's root, the edited sources (which must be inside the root, or the run is
+   refused), the read-back, the patches' files and `apply`'s targets all take this form; the check for a source's
+   other names compares device and inode. After each build, `verify` reads every file under the workspace's root
+   directory but in `.git` and
    `.jj` directories, in full (no size or modification-time shortcut), and records its digest: the SHA-256 of its
    bytes in 64 lowercase hex digits, a colon, and its size in bytes in decimal. `sha256sum` processes read the files in
    parallel, one per hardware thread up to 32; when `sha256sum` does not run, Lake's own SHA-256 reads them, one at a
@@ -560,6 +574,20 @@ The build graph gives the cone and the blame: an importer of an edited module th
 only another library's or an executable's root reaches, is built and compared all the same (the Lake tests
 `usageImports`, `V.Use` and `T.HeaderConsumer`, and `usageImportsVerify`, one workspace per attack of
 usage-imports-verify-redteam.md).
+
+While it runs, `verify` writes one line to its standard error as each build ends, so that a long run shows how far it
+is:
+
+```
+usage-imports verify: baseline build 1: exit 0 in 1650000 ms; snapshot of 30214 files in 52000 ms; cone 8702 modules, 934 edited
+usage-imports verify: baseline build 2: exit 0 in 1610000 ms; snapshot of 30214 files in 51000 ms
+usage-imports verify: round 1 (removals): 934 tried, 934 edited, cone 8702 modules: builds exit 0/0 in 1600000/1590000 ms; snapshots in 52000/51000 ms
+usage-imports verify: round 1: 12 dropped
+usage-imports verify: restored build: exit 0 in 1620000 ms
+```
+
+A round's verdict is `passed`, `<n> invalid, as its two builds differ`, or `<n> dropped`, with `, the group split in
+halves` when nothing named a candidate (step 8). The verification file is written once, at the end.
 
 ### Output: the verification
 
