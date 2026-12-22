@@ -8,18 +8,22 @@ both ways, and each twin (`hbprobe.control.<the probe's full name>`, as `hbprobe
 `hbprobe.control.base`, the +1 control alone) is exactly 1 heartbeat higher with recording on than off, as the harness's
 `hbcheck` reads them. A twin is not compared with its probe: a later command's fresh names can hash into other shapes
 of the same tables, so a read as large as simp's rewriting can count a heartbeat or two apart from the same read made
-one command earlier, with recording off alike. Every kind of read (`kinds`) and every recorded read site (`sites`) has a
-probe and a twin; a site rule without a probe fails the test.
+one command earlier, with recording off alike. Every kind of read (`kinds`) and every recorded read site (`sites`: the
+finer keys' and the release's) has a probe and a twin; a site rule without a probe fails the test.
 -/
 
 /-- The kinds of read that recording records, one probe each. -/
 def kinds : List String := ["simp", "grind", "inst", "body"]
 
 /-- The recorded read sites, `<site rule>.<lookup>`, one probe each: those the finer keys record
-(`Lean.ModuleUsage.recordedReadSites`), and grind's three, probed whole before a key reads them by key. A site of the
-toolchain's list without a probe fails the test (`commands missing a row`). -/
+(`Lean.ModuleUsage.recordedReadSites`), grind's three, probed whole before a key reads them by key, and the release's,
+one for each recording hook of `Lean.Util.UsedByChecks` that a public lookup reaches (`noteResolved`, `noteAllResolved`,
+`noteFound`, `noteUsageHeaders` with `noteFoundAll`, `noteUsageDecl`, `noteUsageState`, `noteUsageScope`,
+`noteUsageInstance`). A site of the toolchain's list without a probe fails the test (`commands missing a row`). -/
 def sites : List String :=
-  (Lean.ModuleUsage.recordedReadSites.toList ++ ["grind.ematchBySymbol", "grind.namesAsked", "lia.getStateByKey"]).eraseDups
+  (Lean.ModuleUsage.recordedReadSites.toList ++ ["grind.ematchBySymbol", "grind.namesAsked", "lia.getStateByKey"] ++
+    ["resolve.moduleOf", "resolve.all", "found.outParams", "header.moduleData", "decl.paramAttr", "state.simp",
+      "scope.isNamespace", "instance.getInstances"]).eraseDups
 
 /-- The twin of probe `hbprobe.<label>`: `hbprobe.control.hbprobe.<label>`, the probe's full name under
 `hbprobe.control`. -/
