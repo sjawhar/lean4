@@ -22,18 +22,18 @@ primitive got it, made absolute against the working directory; the operation: `o
 (`isSameFile`, one entry per path), `readdir`, `exec` (the program `IO.Process.spawn` runs; each `PATH` candidate it
 rejected is a failed `exists`), `mmap` (`CompactedRegion.read`, which reads `.olean` files), `digest`
 (`Lean.ModuleUsage.fileDigest`, `fileDigestStamped`, `readFileStamped`), `stamp` (`fileStamp`, `fileMode`), `statfs`
-(`stampsFine`), `dlopen` (`Lean.loadDynlib`, `loadPlugin`), `create` (an allocation at a fixed name: a write-mode
-open, `IO.FS.createDir`), `mktemp` (an allocation at a random name: `IO.FS.createTempFile`, `createTempDir`), `remove`
+(`stampsFine`), `dlopen` (`Lean.loadDynlib`, `loadPlugin`), `create` (an allocation at a fixed name: a write-mode open,
+`IO.FS.createDir`), `mktemp` (an allocation at a random name: `IO.FS.createTempFile`, `createTempDir`), `remove`
 (`IO.FS.removeFile`), `rmdir` (`IO.FS.removeDir`), `rename` (`IO.FS.rename`: its source, and its target where it failed)
 or `link` (`IO.FS.hardLink`: the original and the link's name), each with the object it found at the name before; the
 phases: the header's import (`h`: the import loader's own search and loads, once per process, in `Lean.importModules`,
-before any imported code runs), compile-time code (`c`), or both; the object's state as the operation
-found it (`absent`, or its kind, size and modification time; for `readdir`, `list:` and the names it returned, sorted,
-joined by `/`); the device and inode of the object it reached, from the descriptor where it opened one, empty if it
-failed; whether the operation allocated the object (`1`, for `create` and `mktemp` only: the name was absent and the
-allocation succeeded); and, for an `open` or a `digest`, the bytes that reads through its handle handed back, from the
-start of the file, as `<count>:<FNV-1a 64, 16 hex digits>` (`digest`), `varied` if two handles of the same object read
-different bytes or one wrote, rewound or truncated, and empty otherwise.
+before any imported code runs), compile-time code (`c`), or both; the object's state as the operation found it
+(`absent`, or its kind, size, and modification and status-change times; for `readdir`, `list:` and the names it
+returned, sorted, joined by `/`); the device and inode of the object it reached, from the descriptor where it opened
+one, empty if it failed; whether the operation allocated the object (`1`, for `create` and `mktemp` only: the name was
+absent and the allocation succeeded); and, for an `open` or a `digest`, the bytes that reads through its handle handed
+back, from the start of the file, as `<count>:<FNV-1a 64, 16 hex digits>` (`digest`), `varied` if two handles of the
+same object read different bytes or one wrote, rewound or truncated, and empty otherwise.
 
 Not recorded: a raw system call (e.g., in a precompiled extern), which is code written to evade the record, what a
 program the compile runs does, past the program's own file, and, during the header's import only, Lean's search for a

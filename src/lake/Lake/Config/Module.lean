@@ -193,7 +193,7 @@ and status change times when Lake last read it.
 
 /--
 The stamp file (`Lake.Build.StampStore`) of the package's module outputs: for each module, under
-its name, each output's artifact, with its file's device, inode, size and modification time when a
+its name, each output's artifact, with its file's device, inode, size, and modification and status-change times when a
 build last found the file to be the artifact cache's entry.
 -/
 @[inline] public def outputsStampFile (self : Module) : FilePath :=
