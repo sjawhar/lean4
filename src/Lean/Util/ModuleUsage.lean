@@ -1267,7 +1267,10 @@ private def closureOf (order : Array Name) (tableOf : Name → Option Digest) (t
 the closure's modules alone, and, apart from the order, one digest per table part (`tableParts`), each over the
 closure's modules by name, sorted, with their digest of that part (`tablePartsOf`, `none` for a module without
 digests), and the module's own part (`table`). A reordering changes the first alone; a changed entry of one table that
-table's digest alone; a module that joins or leaves the closure all of them. -/
+table's digest alone; a module that joins or leaves the closure all of them. No decision rests on the parts: Lake
+compiles or keeps on the ordered closure digest (`closureOf`, Lake's `closureHash`), and the parts only name which part
+of a changed closure changed (`UsageDecide.closureCause`), so two closures that differ in order alone have equal table
+parts. -/
 private def closurePartsOf (order : Array Name) (tablePartsOf : Name → Option (Array Digest)) (table : Array Digest) :
     Digest × Array Digest :=
   let sorted := order.qsort Name.quickLt
@@ -1285,8 +1288,6 @@ private structure ImportClosures where
   tables : Std.HashMap Name Digest
   /-- The closure digest of each direct import that is not a `module` file and whose `.olean` carries digests. -/
   direct : Std.HashMap Name Digest
-  /-- The parts of each such closure (`closurePartsOf`, LINUX-4034). -/
-  directParts : Std.HashMap Name (Digest × Array Digest)
 
 /-- The closure digests of the current module's imports (`ImportClosures`), from the imported `.olean` files: each
 module's imports (`ModuleData.imports`) give a direct import's closure in its own import order (`closureOrder`), and
@@ -1306,7 +1307,6 @@ private def importClosures (env : Environment) (digestOf : Name → Option Diges
     | some d => d.imports.map (·.module)
     | none => #[]
   let mut direct : Std.HashMap Name Digest := {}
-  let mut directParts : Std.HashMap Name (Digest × Array Digest) := {}
   unless env.header.isModule do
     for imp in env.header.imports do
       let m := imp.module
@@ -1315,8 +1315,7 @@ private def importClosures (env : Environment) (digestOf : Name → Option Diges
       if (moduleData[i.toNat]?).any (·.isModule) || direct.contains m then continue
       let order := closureOrder (importsOf m) importsOf
       direct := direct.insert m (closureOf order (tables[·]?) table)
-      directParts := directParts.insert m (closurePartsOf order (tableParts[·]?) ((tableParts[m]?).getD #[]))
-  return { tableParts, tables, direct, directParts }
+  return { tableParts, tables, direct }
 
 /-- A digest of the module's import closure: its modules in import order (`env.header.moduleNames`, the order in which
 every compiler table applies its entries, so that the last import wins where entries conflict), each with the digest
@@ -1625,8 +1624,11 @@ a read changed: `closureParts` and `importedClosureParts` (a closure's order apa
 (Key 2) adds `extTrees`, `readTrees` and `treeQueries`: an indexed extension read by key is recorded by the queries made
 of each of its trees, beside the whole digest. 33 adds `recorderHeapFailure` (`writeUsage`): why a compile whose
 recorder heap could not be reserved recorded no reads (24 on the release line). 34 adds `librarySimprocs`: each simproc
-of a library that ran in a keyed simp call, with its module, which a decision of the cause `library-simproc` names. -/
-def usageVersion : Nat := 34
+of a library that ran in a keyed simp call, with its module, which a decision of the cause `library-simproc` names. 35
+drops `importedClosureParts`: Lake folds each direct import's parts from that import's own record (`closureParts`),
+which the key's closure check binds to the closure the compile imported, so a compile no longer computes them once per
+direct import. -/
+def usageVersion : Nat := 35
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -2376,11 +2378,6 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := reads.foundAll.elim (out ++ "null") (digestJsonInto out)
   out := arrayJsonInto (out ++ ",\"foundE\":") readsE.found twoNameDigestJsonInto
   out := digestJsonInto (out ++ ",\"headerDigest\":") ownExt.headerDigest
-  -- each direct import's closure parts as the compile computed them (LINUX-4034): `[name, order, tables]`
-  out := arrayJsonInto (out ++ ",\"importedClosureParts\":")
-    ((env.header.imports.map (·.module)).qsort Name.quickLt |>.eraseReps |>.filterMap fun m =>
-      (m, ·) <$> closures.directParts[m]?) fun acc (m, (o, t)) =>
-    (arrayJsonInto ((digestJsonInto ((nameJsonInto (acc.push '[') m).push ',') o).push ',') t digestJsonInto).push ']'
   out := arrayJsonInto (out ++ ",\"importedClosures\":")
     ((env.header.imports.map (·.module)).qsort Name.quickLt |>.eraseReps |>.filterMap fun m =>
       (m, ·) <$> closures.direct[m]?) pair

@@ -23,7 +23,7 @@ def flatTuple (r : FlatRow) :=
 def sameUsage (a b : UsageSidecar) : Bool :=
   a.noskip == b.noskip && a.recorderHeapFailure == b.recorderHeapFailure && a.moduleDigest == b.moduleDigest &&
     a.closure == b.closure && a.digested == b.digested &&
-    a.closureParts == b.closureParts && a.importedClosureParts.toList == b.importedClosureParts.toList &&
+    a.closureParts == b.closureParts &&
     a.importedClosures.toList == b.importedClosures.toList && a.importedDigests.toList == b.importedDigests.toList &&
     a.own.toList == b.own.toList && a.used == b.used && a.extra == b.extra && a.resolvedDigest == b.resolvedDigest &&
     a.ownParts.toList == b.ownParts.toList && a.usedParts == b.usedParts && a.usedBodyReads == b.usedBodyReads &&
@@ -204,8 +204,6 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := if seed % 2 == 0 then out ++ "null" else digestJsonInto out md
   out := arrayJsonInto (out ++ ",\"foundE\":") own two
   out := digestJsonInto (out ++ ",\"headerDigest\":") md
-  out := arrayJsonInto (out ++ ",\"importedClosureParts\":") ic fun acc (n, d) =>
-    (arrayJsonInto ((digestJsonInto ((nameJsonInto (acc.push '[') n).push ',') d).push ',') #[md] digestJsonInto).push ']'
   out := arrayJsonInto (out ++ ",\"importedClosures\":") ic pair
   out := arrayJsonInto (out ++ ",\"importedDigests\":") id pair
   out := digestJsonInto (out ++ ",\"imports\":") rd
