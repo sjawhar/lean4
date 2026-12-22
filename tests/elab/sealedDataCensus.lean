@@ -156,6 +156,11 @@ def allowed : List (Name × String) := [
   (`Lean.Environment.allImportedConsts, "records noteFoundAll, Environment.lean:338-339"),
   (`Lean.Environment.const2ModIdx, "records noteAllResolved, Environment.lean:1141-1144"),
   (`Lean.Environment.getKernelDeclarersIfOther?, "records noteResolved, Environment.lean:2185-2188"),
+  (`Lean.Environment.replayConsts, "runs replayConsts.replayKernel, which reads an extension's imported state (getStateImpl) \
+    only to pass it to the extension's replay, and records the read first unless the replay is declared pure or the \
+    extension has no per-module entries, Environment.lean:3710-3720"),
+  (`Lean.Environment.realizeConst, "replays the realized constants through replayConsts.replayKernel, which records as \
+    in replayConsts, Environment.lean:3879-3882"),
   (`Lean.ImportedConsts.find?, "records noteFound, ConstTrie.lean:577-578"),
   (`Lean.ImportedConsts.foldlM, "records noteFoundAll, ConstTrie.lean:776-777"),
   (`Lean.ImportedConsts.containsResolvedNative, "native (ConstTrie.lean:589-590), which records lean_usage_note_resolved before the lookup, const_cache.cpp:526-527"),
@@ -388,6 +393,10 @@ def unrecordedSeeds : List (Name × Name × String) := [
   (`Lean.Environment, `Lean.EnvExtension.getStateRaw,
     "an extension's state, imported data included, with no noteUsageState, Environment.lean:2093-2095"),
   (`Lean.Environment, `Lean.EnvExtension.getStateRawUnsafe, "getStateRaw's implementation, Environment.lean:2029"),
+  (`Lean.Environment, `Lean.EnvExtension.getStateImpl,
+    "the state of an extension, imported data included, cast from a raw state array with no record; a non-module \
+    file reaches it and the private projection `Kernel.Environment.extensions` by name (`open private`), \
+    Environment.lean:1903-1907"),
   (`Lean.Environment, `Lean.PersistentEnvExtension.getStateRaw,
     "a persistent extension's state with no recordStateRead, Environment.lean:2497-2501"),
   (`Lean.Environment, `Lean.PersistentEnvExtension.getModuleEntriesRaw,
