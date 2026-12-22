@@ -777,10 +777,10 @@ def recordImportIds (arts : Array Artifact) : JobM Unit := do
   let ids ← arts.mapM fun a => do
     let some id := a.id? | return (a, none)
     match ← a.path.metadata.toBaseIO with
-    | .ok m => return (a, if (m.device, m.inode) == id then some (id, stateOf m) else none)
+    | .ok m => return (a, if (m.device, m.inode) == id then some (id, stateOf m, a.hash) else none)
     | .error _ => return (a, none)
-  let record (m : Std.HashMap String (Option ((UInt64 × UInt64) × String)))
-      (x : Artifact × Option ((UInt64 × UInt64) × String)) :=
+  let record (m : Std.HashMap String (Option ((UInt64 × UInt64) × String × Hash)))
+      (x : Artifact × Option ((UInt64 × UInt64) × String × Hash)) :=
     let k := handedName cwd x.1.path
     match m.get? k with
     | none => m.insert k x.2
@@ -2713,13 +2713,15 @@ def Module.buildLean
       let hashBefore (p : String) : Option Hash := (rawBefore.find? (·.1 == p)).bind (·.2)
       -- Each with the identity of the file whose hash the key holds
       let importIds ← ((← getBuildContext).importIds.atomically get :
-        BaseIO (Std.HashMap String (Option ((UInt64 × UInt64) × String))))
+        BaseIO (Std.HashMap String (Option ((UInt64 × UInt64) × String × Hash))))
       let mut imports : Std.HashMap String (Option (String × String × String)) := {}
+      let mut importHashes : Std.HashMap String Hash := {}
       for (_, a) in setup.importArts do
         for part in a.toArrays do
           for p in part do
-            let id? := (importIds.get? (abs p)).join.map fun ((d, i), st) => (toString d, toString i, st)
-            imports := imports.insert (abs p) id?
+            let known? := (importIds.get? (abs p)).join
+            imports := imports.insert (abs p) (known?.map fun ((d, i), st, _) => (toString d, toString i, st))
+            if let some (_, _, h) := known? then importHashes := importHashes.insert (abs p) h
       let sysroot := abs (← getLeanSysroot)
       let roots := #[sysroot, (← IO.FS.realPath sysroot |>.toBaseIO).toOption.map (·.toString) |>.getD sysroot]
       -- The real directories of the toolchain Lake runs: its `lean`'s sysroot and library directory
@@ -2730,8 +2732,8 @@ def Module.buildLean
       let ranFrom := #[leanSysroot?, ← real (FilePath.mk sysroot / "lib" / "lean")].filterMap id
       let listings := presetup.neededListings.foldl (init := {}) fun m (d, names?) => m.insert (abs d) names?
       let inputs : ReadInputs := {
-        raw := rawFiles.foldl (·.insert ·) {}, imports, roots, stage := some (abs stage), stageId := some stageId,
-        cutoff := usage, ranFrom, listings}
+        raw := rawFiles.foldl (·.insert ·) {}, imports, importHashes, roots, stage := some (abs stage),
+        stageId := some stageId, cutoff := usage, ranFrom, listings}
       -- Test hooks, which only wait, so neither hides an observation nor enters the key: with `LAKE_TEST_HOLD_DIR`, a
       -- module whose `<dir>/<module>.hold` exists has its compile held in its build slot before `lean` starts (Lake
       -- writes `<dir>/<module>.started` and waits for `<dir>/<module>.go`); `LAKE_TEST_HOLD_AFTER` goes to `lean` as
@@ -2753,7 +2755,14 @@ def Module.buildLean
       -- a keyed file other than the one its key holds, or a keyed file whose bytes changed while it ran, gets no key:
       -- a trace no build matches, no usage key, and no cache entry (`cacheOutputs` checks the record)
       let verdict ← ModuleReads.ofLeanRecord leanReads inputs
-      let changed? ← match verdict.changed? with
+      -- An import whose status changed since Lake hashed it (a hard link or an unlink, as another tree's restore
+      -- makes), on the same device and inode with the same size and time, is hashed again: its key holds if its bytes
+      -- are those Lake hashed
+      let (importChanged?, rehashed) ← verdict.checkImports
+      for p in rehashed do
+        logVerbose s!"{mod.name}: its compile read '{p}', whose status changed after Lake hashed it; its bytes are the \
+          ones its key holds"
+      let changed? ← match verdict.changed? <|> importChanged? with
         | some p => pure (some p)
         | none => verdict.check hashBefore
       -- A compile that read an import artifact other than the one Lake hashed, or a handed file that changed, has no key

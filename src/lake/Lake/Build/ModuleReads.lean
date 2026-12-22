@@ -205,6 +205,8 @@ which the key stands for each import's usage, not its bytes.
 public structure ReadInputs where
   raw : Std.HashSet String := {}
   imports : Std.HashMap String (Option (String × String × String)) := {}
+  /-- The hash Lake holds for each import artifact of `imports` whose identity it knows. -/
+  importHashes : Std.HashMap String Hash := {}
   roots : Array String := #[]
   stage : Option String := none
   stageId : Option (String × String) := none
@@ -251,6 +253,13 @@ public structure ReadVerdict where
   reads : ModuleReads
   changed? : Option String
   rehash : Array (String × String)
+  /--
+  The import artifacts whose open reached the object Lake hashed (its device and inode, kind, size and modification
+  time) at another status-change time, each with that device and inode and the hash Lake holds for it: a hard link or
+  an unlink since (another tree restoring from the same cache, or removed) moves only that, and so does a rewrite in
+  place with its size and time put back; the caller hashes the file again (`ReadVerdict.checkImports`).
+  -/
+  restat : Array (String × String × String × Hash) := #[]
 
 /--
 The first keyed file of `v.rehash` that does not hold, after the compile, the bytes it held before (`before`, its hash
@@ -270,6 +279,36 @@ public def ReadVerdict.check (v : ReadVerdict) (before : String → Option Hash)
   return none
 
 /--
+The first import artifact of `v.restat` whose bytes are not the ones Lake hashed, by a read of the file at rest at its
+path on the same device and inode (a read during which its stat changes is made again, at most twice more: a link or an
+unlink costs one more read), and the paths whose bytes are. A file rewritten in place and put back during the compile
+is beyond this check, as beyond the open's state (an `.olean` is mapped, so the record has no digest of its bytes).
+-/
+public def ReadVerdict.checkImports (v : ReadVerdict) : BaseIO (Option String × Array String) := do
+  let stat (p : String) : BaseIO (Option (UInt64 × UInt64 × UInt64 × IO.FS.SystemTime × IO.FS.SystemTime)) := do
+    match ← (FilePath.mk p).metadata.toBaseIO with
+    | .ok m => return some (m.device, m.inode, m.byteSize, m.modified, m.statusChanged)
+    | .error _ => return none
+  let mut kept := #[]
+  for (p, dev, ino, h) in v.restat do
+    let mut ok := false
+    for _ in [0:3] do
+      let before ← stat p
+      let .ok bytes ← (IO.FS.readBinFile p).toBaseIO | break
+      let after ← stat p
+      unless before == after do continue
+      ok := (before.map fun (d, i, _) => (toString d, toString i)) == some (dev, ino) && Hash.ofByteArray bytes == h
+      break
+    unless ok do return (some p, kept)
+    kept := kept.push p
+  return (none, kept)
+
+/-- Whether the states `a` and `b` (`stateOf`) differ in the status-change time alone. -/
+def onlyStatusDiffers (a b : String) : Bool :=
+  let pre (s : String) := (s.splitOn ":").dropLast
+  a != b && pre a == pre b && (a.splitOn ":").length == 4
+
+/--
 The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, of version `Lean.ReadRecord.version`), given
 what Lake handed the compile (`ReadInputs`); one rule for a local compile and a compile on the build service. Each
 observation is, in this order:
@@ -283,8 +322,10 @@ observation is, in this order:
 * keyed, only when the key determines its result: an `exists` of a handed file or under the toolchain; an `open`,
   `mmap`, `digest`, `dlopen` or `exec` under the toolchain, of a handed raw file, or of a handed import artifact (with
   the usage cutoff on, only the header's load of one: the key holds the import's usage, not its bytes). An import
-  artifact's open keys the compile only if it reached the object Lake took the artifact's hash from (its device and
-  inode, `ReadInputs.imports`; with none recorded, it does not), whatever is at the name after the compile; a raw
+  artifact's open keys the compile only if it reached the object Lake took the artifact's hash from (its device,
+  inode and state, `ReadInputs.imports`; with none recorded, it does not), whatever is at the name after the compile;
+  at another status-change time alone, Lake hashes the file again and keys it if its bytes are the ones it hashed
+  (`ReadVerdict.restat`); a raw
   file's, only if it reached the object at that name after the compile, whose bytes the caller compares
   (`ReadVerdict.check`). On the build service (no `identity`), a handed name is keyed as it is: the input root holds the
   bytes of the action's input digests. A spelling is compared lexically (`normalizePath`): a handed file is keyed only
@@ -343,6 +384,7 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
       createdIn := createdIn.insert (parentOf p) ((createdIn.getD (parentOf p) #[]).push name)
   let mut first? : Option (String × String) := none
   let mut changed? : Option String := none
+  let mut restat : Array (String × String × String × Hash) := #[]
   let mut rehash : Array (String × String) := #[]
   for r in reads do
     let (spelling, op, phases, state, dev, ino, created, read) :=
@@ -395,7 +437,13 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
             -- The object it reached is the one whose hash the key holds: its device and inode, and its state, since an
             -- inode can come back as a later file's
             if inp.identity then
-              unless hashed == some (dev, ino, state) do changed? := changed? <|> some p
+              unless hashed == some (dev, ino, state) do
+                match hashed, inp.importHashes.get? p with
+                | some (d, i, st), some h =>
+                  if d == dev && i == ino && onlyStatusDiffers st state then
+                    unless restat.any (·.1 == p) do restat := restat.push (p, dev, ino, h)
+                  else changed? := changed? <|> some p
+                | _, _ => changed? := changed? <|> some p
             pure true
         else pure false
       | some p, "readdir" => pure <| match inp.listings.get? p with
@@ -410,7 +458,7 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
     | some f => {known := false, first? := some f}
     | none => {}
   let byFile := fun (a b : String × String) => compare a.1 b.1 == .lt || (a.1 == b.1 && compare a.2 b.2 == .lt)
-  return {reads, changed?, rehash := rehash.qsort byFile}
+  return {reads, changed?, rehash := rehash.qsort byFile, restat}
 
 /-- The record that `lean --reads` wrote at `file`, parsed, if Lake can read it. -/
 def readRecordJson? (file : FilePath) : BaseIO (Option Json) := do

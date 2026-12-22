@@ -22,7 +22,8 @@ def check (ok : Bool) (what : String) : IO Unit :=
 
 /-- The read verdict on a record of `reads` whose import artifacts are `imports`. -/
 def verdictWith (dir : FilePath) (reads : Array (Array String))
-    (imports : Std.HashMap String (Option (String × String × String))) : IO ReadVerdict := do
+    (imports : Std.HashMap String (Option (String × String × String)))
+    (importHashes : Std.HashMap String Hash := {}) : IO ReadVerdict := do
   let some sysroot := (← IO.appPath).parent.bind (·.parent) | throw <| IO.userError "no sysroot"
   let real := (← IO.FS.realPath sysroot).toString
   let ranFrom := #[real, (← IO.FS.realPath (sysroot / "lib" / "lean")).toString]
@@ -31,7 +32,8 @@ def verdictWith (dir : FilePath) (reads : Array (Array String))
     ("cwd", toJson dir.toString), ("sysroot", toJson real), ("libDir", toJson s!"{real}/lib/lean"),
     ("reads", toJson reads)]
   ModuleReads.ofLeanRecord file
-    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom, imports}
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom, imports,
+      importHashes}
 
 /-- The verdict on a record of the entries `reads` (`#[spelling, op, phases, state, dev, ino, created, read]`) of a
 compile of the toolchain this `lean` runs from (by its real paths, as Lake passes them). -/
@@ -74,11 +76,13 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
     #[other, "open", "c", "file:2:1.0", "7", "44", "", "2:0000000000000000"]]
   check (!r.known) "an open of a file the compile did not create, whose inode is that of its scratch file: no key"
   check (r.first? == some (other, "open")) "the verdict names the open"
-  -- A file changed in place while its hash was taken keeps its device and inode: the identity must be none
+  -- A file changed in place while its hash was taken keeps its device and inode: an identity is only that of the
+  -- bytes hashed (a read that saw the change has none; one at rest after it, the new bytes')
   let f := dir / "inplace.txt"
   IO.FS.writeFile f "one"
-  let (_, id?) ← withFileId f (do let b ← IO.FS.readBinFile f; IO.FS.writeFile f "changed"; pure b)
-  check id?.isNone "a file changed in place while it was hashed has no identity"
+  let (bytes, id?) ← withFileId f (do let b ← IO.FS.readBinFile f; IO.FS.writeFile f "changed"; pure b)
+  check (id?.isNone || bytes == (← IO.FS.readBinFile f))
+    "a file changed in place while hashed: no identity of other bytes"
   let (_, id?) ← withFileId f (IO.FS.readBinFile f)
   check id?.isSome "a file read at rest has its identity"
   -- An import artifact whose inode came back as a later file's: the same device and inode, another state
@@ -89,6 +93,28 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
   check (v.changed? == some imp) "an import's open of another object at its device and inode: not the key's file"
   let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:1.000000001:5.000000005", "7", "50", "", ""]] hashed
   check v.changed?.isNone "an import's open of the object Lake hashed: keyed"
+  -- The same object at another status-change time alone (a link or an unlink since): its bytes are looked at again
+  let h := Hash.ofByteArray "olean bytes".toUTF8
+  let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:1.000000001:7.000000007", "7", "50", "", ""]] hashed
+    (({} : Std.HashMap String Hash).insert imp h)
+  check (v.changed?.isNone && v.restat.map (·.1) == #[imp]) "a status-only change of an import: hashed again"
+  let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:1.000000001:7.000000007", "7", "50", "", ""]] hashed
+  check (v.changed? == some imp) "a status-only change with no hash held for the import: not the key's file"
+  let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:3.000000003:7.000000007", "7", "50", "", ""]] hashed
+    (({} : Std.HashMap String Hash).insert imp h)
+  check (v.changed? == some imp) "another modification time: not the key's file, with no second look"
+  -- The second look: the bytes at the path, at rest on that device and inode, are the ones hashed or not
+  let g0 := dir / "restat.olean"
+  IO.FS.writeFile g0 "olean bytes"
+  let m0 ← g0.metadata
+  let entry (hash : Hash) : String × String × String × Hash :=
+    (g0.toString, toString m0.device, toString m0.inode, hash)
+  let (bad?, kept) ← ReadVerdict.checkImports
+    {reads := .unknown, changed? := none, rehash := #[], restat := #[entry h]}
+  check (bad?.isNone && kept == #[g0.toString]) "the same bytes after a status-only change: kept"
+  let (bad?, _) ← ReadVerdict.checkImports
+    {reads := .unknown, changed? := none, rehash := #[], restat := #[entry (Hash.ofByteArray "other bytes".toUTF8)]}
+  check (bad? == some g0.toString) "other bytes after a status-only change: not the key's file"
   -- A file rewritten with its old size and modification time put back (`cp -p`, `touch -r`): another status-change time
   let g := dir / "putback.txt"
   IO.FS.writeFile g "one"

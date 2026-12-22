@@ -773,7 +773,10 @@ public def fileId? (path : FilePath) : BaseIO (Option (UInt64 × UInt64)) := do
 The identity of a file whose hash `take` takes (`Artifact.id?`): its device and inode before and after, if the two
 agree and so do its size and its modification and status-change times, so that the hash is of that object at rest (a
 file rewritten in place keeps its device and inode, and one put back with its old size and modification time, as
-`cp -p` does, changes its status-change time, which no system call sets); else `none`.
+`cp -p` does, changes its status-change time, which no system call sets). Where they differ, `take` runs again, up
+to twice more, from the state the last run ended at: a hard link to the file or an unlink of another link (another
+tree restoring from the same cache) moves its status-change time and costs one more read, not the identity. `none` if
+no run saw the file at rest.
 -/
 @[specialize] public def withFileId [Monad m] [MonadLiftT BaseIO m] (path : FilePath) (take : m α) :
     m (α × Option (UInt64 × UInt64)) := do
@@ -781,9 +784,14 @@ file rewritten in place keeps its device and inode, and one put back with its ol
     match ← path.metadata.toBaseIO with
     | .ok m => return some (m.device, m.inode, m.byteSize, m.modified, m.statusChanged)
     | .error _ => return none
-  let before ← stat
-  let a ← take
-  let after ← stat
+  let mut before ← stat
+  let mut a ← take
+  let mut after ← stat
+  for _ in [0:2] do
+    if before == after then break
+    before := after
+    a ← take
+    after ← stat
   return (a, if before == after then before.map fun (d, i, _) => (d, i) else none)
 
 /--

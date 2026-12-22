@@ -402,7 +402,7 @@ public structure BuildContext extends BuildConfig, Context where
   different identities. A compile's open of an import artifact is keyed only if it reached the identity and state
   recorded here (`Lake.ModuleReads.ofLeanRecord`).
   -/
-  importIds : Std.Mutex (Std.HashMap String (Option ((UInt64 × UInt64) × String)))
+  importIds : Std.Mutex (Std.HashMap String (Option ((UInt64 × UInt64) × String × Hash)))
 
 /-- A transformer to equip a monad with a `BuildContext`. -/
 public abbrev BuildT := ReaderT BuildContext
