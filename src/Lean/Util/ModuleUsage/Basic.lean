@@ -566,7 +566,9 @@ inductive WholeCause where
   | defaultInstances
   /-- The recorder passed one of its bounds (queries, frames), so the record misses queries. -/
   | bound
-  /-- A simproc that is not builtin ran in a keyed simp call, so code outside the toolchain saw the keyed state. -/
+  /-- A simproc that is not builtin ran in a keyed simp call, so code outside the toolchain saw that call's keyed state:
+  the simp family's (the simp sets and the simprocs) only, which this cause reads whole; grind's theorems and the
+  instance table it reaches only through recorded routes (LINUX-4034's architect, R1). -/
   | librarySimproc
   /-- A library registered a grind propagator or solver, or wrote a builtin table after the seal, so code outside the
   toolchain can see a keyed state. -/
