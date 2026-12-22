@@ -3,26 +3,27 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 19 (`.usage` version 21, the base's).
-- Commit built: `15732643765f3f5c5ce42bd2d88a171e71617785` (sjawhar/lean4 `linux-2221/usage-imports`).
-- Lean core: as at the base, `59bd785f9649`. `git diff 59bd785f9649 15732643765f -- src/Lean src/Init src/Std
+- Implements: INTERFACE.md Revision 20 (`.usage` version 21, the base's).
+- Commit built: `e36fedf86efb9e76d1189d09ab422c7459a26282` (sjawhar/lean4 `linux-2221/usage-imports`).
+- Lean core: as at the base, `59bd785f9649`. `git diff 59bd785f9649 e36fedf86efb -- src/Lean src/Init src/Std
   src/library src/runtime src/include src/util src/kernel tests/elab` is empty. The toolchain differs from the base's
   in Lake alone: `Lake.UsageSidecar` and its `parse?` are public, the CLI has `lake usage-imports`, and
   `Lake.compileLeanModule` writes the environment of each compile to `LAKE_COMPILE_ENV_DIR` when that variable is set
   (`src/lake/Lake/Build/Actions.lean`, 8 lines).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  - `gs://theorem-build-io/out/linux/release-integration/15732643765f3f5c5ce42bd2d88a171e71617785/toolchains/usage-imports-main-hhvt8-b65jp.tar.zst`,
-    generation `1797934495156608`, 1,043,795,169 bytes;
-  - the same bytes under `in/`, which build Jobs can read:
-    `gs://theorem-build-io/in/linux/release-integration/15732643765f3f5c5ce42bd2d88a171e71617785/toolchain-15732643765f-4bc17d2a3aea.tar.zst`,
-    generation `1797934540670260`.
-  - SHA-256: `4bc17d2a3aea92d6405172017e83e61e8dd947c464f4231866d2b9bde15555d8`.
-- `lean --githash`: `15732643765f3f5c5ce42bd2d88a171e71617785`.
-- `lake --version`: `Lake version 5.0.0-src+1573264 (Lean version 4.36.0)`.
-- Job: `usage-imports-main-hhvt8` in `builds-linux`, 2026-12-22T10:05:19Z to 10:20:08Z: a clean build exit 0 (release
-  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (25
-  cases) exit 0. Memory peak 17,259,225,088 bytes; `/scratch` 7.6G used. Result archive:
-  `gs://theorem-build-io/out/linux/release-integration/15732643765f3f5c5ce42bd2d88a171e71617785/build/usage-imports-main-hhvt8-b65jp.tar.zst`.
+  `gs://theorem-build-io/out/linux/release-integration/e36fedf86efb9e76d1189d09ab422c7459a26282/toolchains/usage-imports-main-lxnh7-p7csj.tar.zst`,
+  generation `1797940502955970`, 1,044,593,327 bytes, SHA-256
+  `c7b601ec72a71449697c1e34817331882fe5669b48736f39bd90a224054bf0e5`.
+- `lean --githash`: `e36fedf86efb9e76d1189d09ab422c7459a26282`.
+- `lake --version`: `Lake version 5.0.0-src+e36fedf (Lean version 4.36.0)`.
+- Job: `usage-imports-main-lxnh7` in `builds-linux`, 2026-12-22T11:46:31Z to 12:01:02Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (35
+  cases) exit 0. Memory peak 17,333,956,608 bytes; `/scratch` 7.6G used. Result archive under
+  `gs://theorem-build-io/out/linux/release-integration/e36fedf86efb9e76d1189d09ab422c7459a26282/build/`.
+- The toolchain of `2a8b5ad04956`, which differs from it only by `--max-rounds`, built green the same way (Job
+  `usage-imports-main-9fqn8`, 11:30:15Z to 11:45:53Z, SHA-256 `6915300b78cd73b46360f47f88497cab7386d96e1017a3367354a398a6c86c00`,
+  under `in/` as `toolchain-2a8b5ad04956-6915300b78cd.tar.zst`, generation `1797939704526688`); the second F0 run
+  uses it.
 - Execution image:
   `us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:4b4df1a1537ae6f81b4ad664dfe7fbdbc6540f0464a93b0c0f217cc05a96f175`.
 
@@ -42,7 +43,12 @@ writer running is refused; a file changed after the last snapshot refuses the ru
 refused; a target that rewrites an edited source during the build, and one that writes the original back before
 every compile, are refused; a compile whose environment a configuration plugin changes (34) is refused; `apply`
 refuses a recorded input that changed (41); a target's own `.trace` file counts by its bytes (40); and a module whose
-source a target generates is in the build graph.
+source a target generates is in the build graph. Revision 20 adds: a path dependency with `srcDir = ".."` (case 20)
+and a source directory reached through a symbolic link are verified, the workspace named through a link (`lake -d`)
+too; `verify` prints each build as it ends; `apply` leaves alone a file that has its temporary file's old name (74),
+does not write through a link of that name (75), keeps a target's mode (76), and after being killed between its
+renames puts the tree back, byte for byte, on the next run (70); and `--max-rounds 1` leaves the proposal no round
+decided `unverified`.
 
 Red first, each test against the toolchain before its change (fast-loop runs `/work/jobtpl-fast/runs/srv-12220753-128a66-N`):
 
@@ -55,6 +61,11 @@ Red first, each test against the toolchain before its change (fast-loop runs `/w
   (`a4a48e7dcbb3`) fails on `687b49ad4130` (run 6). Green on `6d6354797ef1`: `usageImportsVerify` (run 7) and
   `usageImports` (run 8). The rewrite-before-compile case (`14995bdfc0fd`) passes on `15732643765f`'s code (run 17);
   it tests a mechanism that exists already, so its red run is the readback2 control below (run 19).
+- Revision 20 (runs `/work/jobtpl-fast/runs/srv-12221039-8fc1d8-N`): cross-package and symlinked-srcdir
+  (`655da9e95475`) fail on `15732643765f`'s code (run 1); progress (`d6f16e48fa5b`) fails on `68ec92bfb6db` (run 7),
+  and symlinked-root passes there, as Lake resolves `-d` itself; the apply cases 74, 75, 76 and 70 (`82da7f033b51`)
+  fail on `819a6ff1b83e`'s code (run 10); max-rounds (`c300fe183d2b`) fails on `2a8b5ad04956`'s (run 14). Green on
+  `e36fedf86efb`: `usageImportsVerify` (run 15) and `usageImports` (run 16).
 
 Each control breaks one mechanism on a scratch commit (not for merge) and must fail the cases that need it; each did:
 
@@ -79,9 +90,12 @@ Each control breaks one mechanism on a scratch commit (not for merge) and must f
 | atomic | `5c9557bb9310` (`6d63`) | `apply` checks no target is writable | apply-readonly | 14 |
 | input | `a5aea34a2e93` (`6d63`) | `apply` checks no recorded input | apply-input | 15 |
 | trace | `0e1f78691b45` (`6d63`) | every `.trace` counts by its log | foreign-trace | 16 |
+| lexical | `1eb8e6d4d946` (`68ec92bfb6db`) | paths normalized lexically, no real path | symlinked-srcdir, while cross-package passes | 3 |
 
-The runs of the first nine rows are on the fast-loop server `12220753-128a66`, those of the rest on `12220932-070356`
-(`/work/jobtpl-fast/runs/srv-<server>-<run>`). The read-back and the inode check overlap on the hardlink case by
+The runs of the first nine rows are on the fast-loop server `12220753-128a66`, those of the next ten on
+`12220932-070356`, and that of the last on `12221039-8fc1d8` (`/work/jobtpl-fast/runs/srv-<server>-<run>`). The
+lexical control is the test of the choice of the real path: lexical normalization verifies case 20 and fails the
+symbolically linked source directory. The read-back and the inode check overlap on the hardlink case by
 design: the inode check refuses it before any build, and the read-back sees B's edit in A's file; the combined control
 shows that one of the two is needed, and rewrite-before-compile, which the read-back alone catches, shows the
 read-back is.
