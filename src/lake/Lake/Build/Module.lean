@@ -4243,6 +4243,53 @@ def Module.stampOutputs (mod : Module) (savedTrace : SavedTrace) (inputHash : Ha
   mod.stampOutputDescrs descrs
 
 /--
+With no writable artifact cache, whether the module's outputs at their files in its build directory are still the ones
+its current trace (`savedTrace`) describes, by its outputs stamp (`Module.outputsStampFile`), which keeps (stat, hash)
+pairs as git's index does: each line is the stat of an object read at rest with the trace's hash. A file whose stat is
+not its line's (or that has none, or is racily clean, `isRacy`) is read again (`readAtRest`): the trace's bytes are kept
+and stamped, so that the next build reads none; other bytes are never replayed: the file and its `.hash` file are
+removed, and the module compiles. Each output's `.hash` file, which `Module.computeArtifacts` trusts, must give the
+trace's hash; a missing one (as a restore from a cache that the package does not write leaves) is written from the
+trace once the output's bytes are read. A stat of each output and of its `.hash` file on each replay, and a read of
+each output whose stat changed, once after the compile that wrote it too. With `--rehash`, each output is read.
+-/
+def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM Bool := do
+  let some descrs := savedTrace.moduleOutputDescrs? | return false
+  let descrs := {descrs with ltar? := none}
+  let mut files? ← mod.stampOutputFiles descrs (fun _ _ => pure true) (hashFiles := true)
+  if files?.isNone then
+    -- A restore that wrote no `.hash` files (from a cache that the package does not write): each such output is read,
+    -- and its `.hash` file written from the trace where its bytes are the trace's
+    for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
+      if ← (FilePath.mk (path.toString ++ ".hash")).pathExists then continue
+      unless (← readAtRest path descr.hash) matches .same _ do return false
+      writeFileHash path descr.hash
+    files? ← mod.stampOutputFiles descrs (fun _ _ => pure true) (hashFiles := true)
+  let some (now, files) := files? | return false
+  let stamp? ← (← getStamps).find? mod.outputsStampFile mod.name.toString
+  let old := if (← getTrustHash) then stampLines stamp? else {}
+  let mut stamp := true
+  for (descr, path, m) in files do
+    if old.get? descr.relPath.toString == some (stampLine descr.relPath.toString m) && !(← isRacy m) then continue
+    match ← readAtRest path descr.hash with
+    | .same obj =>
+      -- The stamp holds the stat taken before the read: only where it is the object read
+      unless obj == ((m.device, m.inode), stateOf m) do stamp := false
+      logVerbose s!"{mod.name}: its output '{path}' has another stat than its stamp's, so Lake read it again: its \
+        bytes are the ones its trace records"
+    | .differs =>
+      logWarning s!"{mod.name}: its output '{path}' does not hold the bytes its trace records; removed it, so the \
+        module compiles"
+      removeFileIfExists path
+      clearFileHash path
+      return false
+    | .unsettled => return false
+  unless (← hashFilesHold files) do return false
+  if stamp && !(← getNoBuild) then
+    setStamp mod.outputsStampFile mod.name.toString now
+  return true
+
+/--
 Recursively build a Lean module.
 Fetch its dependencies and then elaborate the Lean source file, producing
 all possible artifacts (e.g., `.olean`, `.ilean`, `.c`, `.bc`).
@@ -4705,10 +4752,12 @@ where
       let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
       if status.isUpToDate then
         if (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) then
-          ModuleLine.noteReplay line? savedTrace.remote?
-          mod.noteTerminal "traceReuse" (keepArchive := true)
-          let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
-          return arts
+          -- Replayed on its trusted hashes only while its outputs are the trace's (else they are removed)
+          if (← mod.outputsAtRest savedTrace) then
+            ModuleLine.noteReplay line? savedTrace.remote?
+            mod.noteTerminal "traceReuse" (keepArchive := true)
+            let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
+            return arts
         -- As above: restore on a hash match and rebuild on a mtime match.
         if status == .hashUpToDate then
           unless (← unpackLocalLtar depTrace.hash) do
@@ -4723,12 +4772,12 @@ where
               return arts
           | .incomplete savedTrace ltar? =>
             if (← savedTrace.replayIfUpToDate (oldTrace := presetup.srcMTime) mod depTrace) then
-              ModuleLine.noteReplay line? savedTrace.remote?
-              mod.noteTerminal "traceReuse" (keepArchive := true)
-              let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
-              return {arts with ltar? := arts.ltar? <|> ltar?}
-            else
-              skipOrBuildLocal presetup savedTrace depTrace none line?
+              if (← mod.outputsAtRest savedTrace) then
+                ModuleLine.noteReplay line? savedTrace.remote?
+                mod.noteTerminal "traceReuse" (keepArchive := true)
+                let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
+                return {arts with ltar? := arts.ltar? <|> ltar?}
+            skipOrBuildLocal presetup savedTrace depTrace none line?
         else
           skipOrBuildLocal presetup savedTrace depTrace none line?
   /-
@@ -4760,6 +4809,8 @@ where
   -- module's outputs, their `.hash` files and its trace are removed, so that a retry cannot replay
   -- a partial result.
   unpackLocalLtar (inputHash : Hash) : JobM Bool := do
+    -- No archive (as when the outputs check removed an output that the trace still describes): the module compiles
+    unless (← mod.ltarFile.pathExists) do return false
     let expected? ← Hash.load? (mod.ltarFile.toString ++ ".hash")
     unless expected? == some (← computeFileHash mod.ltarFile) do
       logWarning s!"{mod.ltarFile}: does not match the hash recorded when it was packed; rebuilding"
