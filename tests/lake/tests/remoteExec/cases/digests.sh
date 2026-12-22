@@ -4,7 +4,7 @@
 # promotion), so no local output is an input of a service action (D5-D13); a Lean action takes each file of an import
 # by the digest and executable bit that the import's service record holds for it, and by path once the service lost
 # that blob or when the record lacks it (D14-D16), and only while the record describes the import's files (D17); a lost
-# blob of a shared library that no native job of the build made fails the build (D18). D1-D6 build the package
+# blob of a shared library that no job of the build made fails the build (D18). D1-D6 build the package
 # `native/` (see cases/native.sh), D7-D17 the package Rx, D18 the package `ext/`. Each row builds in directories of its
 # own under $WORK/digests, and each build has a fake log and a LAKE_REMOTE_EXEC_LOG of its own. D4 builds on D2's
 # service: `build_D2` builds D2's tree once, so that each of them also runs alone.
@@ -495,8 +495,9 @@ row_D14() (
 )
 
 # D15: the service lost the blob of Rx.A's `.olean` (FAKE_DROP_ONCE), so Rx.B's run, which takes it by digest, answers
-# UNAVAILABLE naming it: Lake sends Rx.B's request once more with that file by path, runs no action of Rx.A again, and
-# the run succeeds
+# UNAVAILABLE naming it: the file is on this machine, so Lake sends Rx.B's request once more with that file by path,
+# runs no action of Rx.A again, and the run succeeds. (A held file, which is not on this machine, is made again by
+# Rx.A's recorded action instead: remoteExecLazyLost.)
 row_D15() (
   local olean
   enter D15; logs D15-first
@@ -572,7 +573,7 @@ t["remote"] = {"action": hashlib.sha256(b"a link on the service").hexdigest() + 
 json.dump(t, open(lib + ".trace", "w"))' "$lib"
   printf '\n-- a change of D18\n' >> UseExt.lean
   logs D18
-  test_status_out 1 "libleanext.so: no native job of this build made it" build UseExt
+  test_status_out 1 "libleanext.so: no job of this build made its service blob" build UseExt
   test_cmd_eq "LeanModule:UseExt" run_seq
   test_cmd_eq digest sent UseExt libleanext.so
   check_lines "$DW/D18.jsonl" --modules Ext0,UseExt --expect 'UseExt:result=error,code=request'

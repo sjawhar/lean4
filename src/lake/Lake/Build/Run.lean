@@ -497,6 +497,7 @@ def mkBuildContext
   decisionSink? := ← mkDecisionSink?
   importIds := ← Std.Mutex.new {}
   remoteStats := ← IO.mkRef {}
+  deferredModuleLines := ← Std.Mutex.new none
   leanTrace := .ofHash (pureHash ws.lakeEnv.leanGithash)
     s!"Lean {Lean.versionStringCore}, commit {ws.lakeEnv.leanGithash}"
   cancelTk?
@@ -525,7 +526,10 @@ def Workspace.startBuild
 : BaseIO (Job α) := do
   -- Each caller ends the build with `writeStamps`
   startStampWrites
-  let bctx := {bctx with stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))}
+  let bctx := {bctx with
+    stamps := ← openStamps (bctx.workspace.packages.map (·.buildDir))
+    moduleBuildState? := some (← Std.Mutex.new none)
+    nativeBuildState? := some (← Std.Mutex.new none)}
   let compute := Job.async build (caption := caption)
   compute.run.run'.run bctx |>.run nilTrace
 
@@ -571,21 +575,20 @@ def runQueuedPush (ws : Workspace) (logger : MonadLog BaseIO) : BaseIO Unit := d
   | .error e => logger.logEntry (.warning s!"could not run `lake cache push`: {e}")
 
 def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO Bool := do
-  let some rcfg := bctx.workspace.lakeEnv.remoteExec?
-    | return false
-  if rcfg.fallback == .compileLocally then return false
+  unless bctx.workspace.lakeEnv.remoteExec?.isSome do return false
   return result.failures.size > 0 && result.failures.size == (← bctx.remoteStats.get).unavailableFailures
 
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
+  let logOk ← flushModuleLines bctx.deferredModuleLines mctx.logger
   let showRemote := bctx.workspace.lakeEnv.remoteExec?.isSome && cfg.verbosity != .quiet
   let stats ← if showRemote then bctx.remoteStats.get else pure default
   -- The retry line precedes the completion or failure report, so it adds no line between that report and the
   -- remote summary.
   if showRemote then
     print! mctx.out s!"lake: retries: {stats.retried}\n"
-  reportResult cfg mctx.out result
+  if logOk || (result.out matches .error _) then reportResult cfg mctx.out result
   writeStamps
   -- The stats of the cache entries the build saved, read at rest now that their tick has passed
   storePendingEntryStats
@@ -600,14 +603,13 @@ def finalizeBuild
     | .error e =>
       mctx.logger.logEntry (.warning s!"{mt.path}: failed to save module compile times: {e}")
   if showRemote then
-    -- `ok`, `unreachable` or `off: <reason>` from this process's decision; `idle` when no `hello`.
+    -- `idle` means Lake did not need to check a worker.
     let state ← remoteDecisionState
     print! mctx.out s!"{({stats with state}).line}\n"
     let env := bctx.workspace.lakeEnv
     print! mctx.out s!"{stats.usageCutoffLine env.usageCutoff env.usageCutoffKeep}\n"
     flush mctx.out
-  -- The build is done with the service; stop the re-probe timer and the bridge before Lake goes on
-  -- (e.g. `lake exe` runs).
+  -- A command such as `lake exe` can continue after the build ends.
   shutdownRemote
   let remoteStatus ← bctx.remoteReadStatus.get
   -- What a probe did after the last read of the build, which no job logged
@@ -632,6 +634,7 @@ def finalizeBuild
     bctx.saveOutputs (logger := mctx.logger) mctx.out outputsFile
   match result.out with
   | .ok a =>
+    unless logOk do throw (IO.userError "build failed")
     return a
   | .error e =>
     if cfg.noBuild && result.wantsRebuild then
@@ -673,14 +676,10 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
     buildLockHandle.set none
     h.unlock
 
-/--
-Run a build function in the Workspace's context using the provided configuration.
-Reports incremental build progress and build logs. In quiet mode, only reports
-failing build jobs (e.g., when using `-q` or non-verbose `--no-build`).
--/
-public def Workspace.runFetchM
+/-- Run a build function without acquiring the workspace lock. The caller must hold it. -/
+public def Workspace.runFetchMWithLockHeld
   (ws : Workspace) (build : FetchM α) (cfg : BuildConfig := {}) (caption := "job computation")
-: IO α := ws.withBuildLock do
+: IO α := do
   let jobs ← mkJobQueue
   let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
   let mctx ← mkMonitorContext cfg jobs cancelTk?
@@ -689,6 +688,15 @@ public def Workspace.runFetchM
   let job ← startBuild bctx build caption
   let result ← monitorJob mctx job
   finalizeBuild cfg bctx mctx result
+
+/--
+Run a build function in the Workspace's context using the provided configuration.
+Reports incremental build progress and build logs. In quiet mode, only reports
+failing build jobs (e.g., when using `-q` or non-verbose `--no-build`).
+-/
+@[inline] public def Workspace.runFetchM
+  (ws : Workspace) (build : FetchM α) (cfg : BuildConfig := {}) (caption := "job computation")
+: IO α := ws.withBuildLock (ws.runFetchMWithLockHeld build cfg caption)
 
 def monitorBuild (mctx : MonitorContext) (job : Job (Job α)) : BaseIO (BuildResult α) := do
   let result ← monitorJob mctx job
@@ -717,9 +725,11 @@ public def Workspace.checkNoBuild
   let bctx ← mkBuildContext ws cfg jobs
   let job ← startBuild bctx build
   let result ← monitorBuild mctx job
+  -- No `finalizeBuild` writes this check's deferred module lines
+  let logOk ← flushModuleLines bctx.deferredModuleLines mctx.logger
   -- Ends the stamp writes that `startBuild` started (a check sets no stamps)
   writeStamps
-  return result.isOk -- `isOk` means no failures, and thus no `--no-build` failures
+  return result.isOk && logOk -- `isOk` means no failures, and thus no `--no-build` failures
 
 /-- Run a build function in the Workspace's context and await the result. -/
 public def Workspace.runBuild
