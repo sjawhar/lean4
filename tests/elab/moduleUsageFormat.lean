@@ -34,7 +34,14 @@ def formats : List (Nat × List String) := [
     "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE",
     "readHeaders", "readHeadersE", "readInstances", "readModules", "readModulesE", "readScopes", "readStates",
     "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table",
-    "used", "usedE", "version"])]
+    "used", "usedE", "version"]),
+  -- 23's fields and `recorderHeapFailure`: why a compile whose recorder heap was not reserved recorded no reads
+  (24, ["closure", "closureFlat", "digested", "digestedE", "extDecls", "extInsts", "extMods", "extScopes", "extra",
+    "found", "foundAll", "foundE", "headerDigest", "importedClosures", "importedDigests", "imports", "indirect",
+    "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE",
+    "readHeaders", "readHeadersE", "readInstances", "readModules", "readModulesE", "readScopes", "readStates",
+    "recorderHeapFailure", "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys",
+    "specLookups", "table", "used", "usedE", "version"])]
 
 /-- Versions whose fields are an earlier version's, each with why it has a number of its own. -/
 def meaningOnly : List (Nat × String) := [

@@ -354,7 +354,15 @@ def runFrontend
     (codegen : Environment → IO Unit := fun _ => pure ())
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
-  if oleanFileName?.isSome && usageFileName?.isSome then
+  -- Without a recorder heap (`usageHeapUsable`), no recorder runs inside any command: its allocations would move the
+  -- compile's own objects and change its heartbeats. The usage record then says why it is incomplete.
+  let recording := oleanFileName?.isSome && usageFileName?.isSome
+  -- queried with recording on or off alike, so that both compiles do the same work before their commands
+  let heapFailure ← usageHeapFailure
+  let heapUsable ← usageHeapUsable
+  if recording && heapFailure != 0 then
+    IO.eprintln s!"lean: {if heapUsable then "usage recording in the compile's arenas (test fallback)" else "usage recording off for this compile"}: recorder heap not reserved: {heapFailure}"
+  if recording && heapUsable then
     enableUsageRecording
     ModuleUsage.prepareReadRecording
   let inputCtx := Parser.mkInputContext input fileName
@@ -517,12 +525,13 @@ def runFrontend
 
   -- Last of the outputs: the usage data records every name resolved in writing the others.
   if let some (usageFileName, nodes, own, provides, indirect) := usage? then
-    let used ← ModuleUsage.usedFromInfoTrees trees (← usedNames)
+    let used ← if heapUsable then ModuleUsage.usedFromInfoTrees trees (← usedNames) else pure {}
     profileitIO "usage data" finalOpts do
       -- the workspace modules: those Lake gave the artifacts of (`ModuleSetup.importArts`)
       let workspace := setup?.elim {} fun s => s.importArts.foldl (fun acc n _ => acc.insert n) ({} : NameSet)
       ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)
         (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts (workspace := workspace)
+        (recorderHeapFailure := heapFailure)
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps

@@ -2735,9 +2735,11 @@ def Module.buildLean
       -- Test hooks, which only wait, so neither hides an observation nor enters the key: with `LAKE_TEST_HOLD_DIR`, a
       -- module whose `<dir>/<module>.hold` exists has its compile held in its build slot before `lean` starts (Lake
       -- writes `<dir>/<module>.started` and waits for `<dir>/<module>.go`); `LAKE_TEST_HOLD_AFTER` goes to `lean` as
-      -- `LEAN_TEST_HOLD_AFTER`, which holds the compile after it observes a path (`lean_io_record_observe`)
+      -- `LEAN_TEST_HOLD_AFTER`, which holds the compile after it observes a path (`lean_io_record_observe`). The
+      -- recorder heap's test-only switches (`usageHeapTestEnv`) go to `lean` as they are.
       let holdDir? := (← IO.getEnv "LAKE_TEST_HOLD_DIR").map FilePath.mk
       let holdAfter := (← IO.getEnv "LAKE_TEST_HOLD_AFTER").map (fun v => #[("LEAN_TEST_HOLD_AFTER", v)]) |>.getD #[]
+      let holdAfter := holdAfter ++ (← usageHeapTestEnv)
       withJobBuildSlot do
         if let some dir := holdDir? then
           if ← (dir / s!"{mod.name}.hold").pathExists then
@@ -3675,8 +3677,9 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     -- The environment of a local compile (`compileLeanModule`): `LEAN_PATH` and the variables of `LAKE_LEAN_ENV`
     ("env", Json.mkObj <| ("LEAN_PATH", toJson head.leanPath) ::
       ((← getLakeEnv).leanEnv.toList.map fun (n, v) => (n, toJson v)) ++
-      -- The test hook that holds a compile (`Module.buildLean`), as for a local compile
-      ((← IO.getEnv "LAKE_TEST_HOLD_AFTER").toList.map fun v => ("LEAN_TEST_HOLD_AFTER", toJson v))),
+      -- The test hooks that hold a compile and that switch its recorder heap (`Module.buildLean`), as for a local compile
+      ((← IO.getEnv "LAKE_TEST_HOLD_AFTER").toList.map fun v => ("LEAN_TEST_HOLD_AFTER", toJson v)) ++
+      ((← usageHeapTestEnv).toList.map fun (n, v) => (n, toJson v))),
     ("workingDirectory", ""),
     ("inputDirs", Json.arr #[]),
     ("outputs", (toJson outs : Json)),

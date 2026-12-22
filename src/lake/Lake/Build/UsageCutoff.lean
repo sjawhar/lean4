@@ -59,10 +59,16 @@ public structure ImporterView extends ModuleUsage.OwnReadDigests where
   them names none and is incomplete, so an importer fails closed (`sealedReadsReason?`). -/
   sealedReads : Array Name := #[]
   sealedReadsComplete : Bool := false
+  /-- Why the compile's recorder heap was not reserved (`UsageSidecar.recorderHeapFailure`), a fact of the compile at
+  every level: an importer then fails closed and names it (`sealedReadsReason?`). -/
+  recorderHeapFailure : Option String := none
 
 /-- The parts of a module's `.usage` sidecar (written by Lean next to its `.olean`) that Lake checks. -/
 public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   noskip : Bool
+  /-- Why the compile's recorder heap was not reserved (`Lean.ModuleUsage.writeUsage`'s `recorderHeapFailure`):
+  `"recorder heap not reserved: <errno>"`, with `noskip` set; `none` when it was. -/
+  recorderHeapFailure : Option String := none
   moduleDigest : ModuleUsage.Digest
   /-- A digest of the module's import closure (`Lean.ModuleUsage.closureDigest`), which only the `.usage` records: no
   `.olean` carries it, so an `.olean` does not record other modules' tables. -/
@@ -241,8 +247,8 @@ def usageKeys : Array String := #["closure", "closureFlat", "digested", "digeste
   "extMods", "extScopes", "extra", "found", "foundAll", "foundE", "headerDigest", "importedClosures", "importedDigests",
   "imports", "indirect", "moduleDigest", "noskip", "own", "ownTheorems", "provides", "providesDigest", "readDecls",
   "readDeclsE", "readHeaders", "readHeadersE", "readInstances", "readModules", "readModulesE", "readScopes",
-  "readStates", "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups",
-  "table", "used", "usedE", "version"]
+  "readStates", "recorderHeapFailure", "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys",
+  "specLookups", "table", "used", "usedE", "version"]
 
 /-- The keys of a `module` file's `exported` object in its `.usage` (`Lean.ModuleUsage.writeUsage`): those
 `importerViewOfJson` reads, and `importedClosures`, which the writer leaves empty there. -/
@@ -303,6 +309,7 @@ public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
       readStates := ← nameDigestRows (← j.getObjVal? "readStates")
       readInstances := ← nameDigestRows (← j.getObjVal? "readInstances")
       noskip := ← j.getObjValAs? Bool "noskip"
+      recorderHeapFailure := ← j.getObjValAs? (Option String) "recorderHeapFailure"
       moduleDigest := ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
       closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
       digested := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "digested").map fun (n, d) => (n.name, d)
@@ -332,7 +339,8 @@ public def UsageSidecar.ofJson? (j : Json) : Except String UsageSidecar := do
           let v ← importerViewOfJson e
           let sealedReads ← namesOfJson (← j.getObjVal? "sealedReads")
           let sealedReadsComplete ← j.getObjValAs? Bool "sealedReadsComplete"
-          pure (some {v with sealedReads, sealedReadsComplete})
+          let recorderHeapFailure ← j.getObjValAs? (Option String) "recorderHeapFailure"
+          pure (some {v with sealedReads, sealedReadsComplete, recorderHeapFailure})
         | .error _ => pure none
       usedE := ← usedRowsOfJson (← j.getObjVal? "usedE")
       foundE := ← twoNameDigestRows (← j.getObjVal? "foundE")
@@ -644,6 +652,10 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (readScopes, i) ← arr? twoNameDigest? b i
   let i ← lit? b i ",\"readStates\":".toUTF8
   let (readStates, i) ← arr? nameDigest? b i
+  let i ← lit? b i ",\"recorderHeapFailure\":".toUTF8
+  let (recorderHeapFailure, i) ← match lit? b i "null".toUTF8 with
+    | some i => some (none, i)
+    | none => (fun (s, i) => (some s, i)) <$> str? b i
   let i ← lit? b i ",\"resolvedAll\":".toUTF8
   let (resolvedAll, i) ← bool? b i
   let i ← lit? b i ",\"resolvedDigest\":".toUTF8
@@ -669,10 +681,11 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   return some {
     extDecls, extInsts, extMods, extScopes, ownTheorems, headerDigest, found, foundAll
     readDecls, readHeaders, readInstances, readModules, readScopes, readStates
-    noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
+    noskip, recorderHeapFailure, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
     extra := extra.map (·.1)
     resolvedDigest, resolvedAll, sealedReads, sealedReadsComplete, providesDigest, provides, indirect, specKeys, specLookups
-    imports, table, closureFlat, exported? := exported?.map fun v => {v with sealedReads, sealedReadsComplete}
+    imports, table, closureFlat
+    exported? := exported?.map fun v => {v with sealedReads, sealedReadsComplete, recorderHeapFailure}
     usedE, foundE, readDeclsE, readModulesE, readHeadersE, digestedE
   }
 
@@ -704,6 +717,8 @@ public structure UsageImport extends ModuleUsage.OwnReadDigests where
   sealedReads : Array Name
   /-- Whether `sealedReads` lists every read (`UsageSidecar.sealedReadsComplete`). -/
   sealedReadsComplete : Bool
+  /-- Why the module's recorder heap was not reserved (`UsageSidecar.recorderHeapFailure`). -/
+  recorderHeapFailure : Option String := none
   /-- The digest of the module's header imports (`ImporterView.imports`). -/
   imports : ModuleUsage.Digest
   /-- The digest of the module's compiler-table record at this level (`ImporterView.table`). -/
@@ -724,6 +739,8 @@ public def UsageImport.ofJson? (j : Json) : Except String UsageImport := do
     let providesDigest ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
     let sealedReads ← namesOfJson (← j.getObjVal? "sealedReads")
     let sealedReadsComplete ← j.getObjValAs? Bool "sealedReadsComplete"
+    -- absent from a key written before the field: no failure, as that toolchain could not have one
+    let recorderHeapFailure ← fromJson? (α := Option String) (j.getObjValD "recorderHeapFailure")
     let imports ← j.getObjValAs? ModuleUsage.Digest "imports"
     let table ← j.getObjValAs? ModuleUsage.Digest "table"
     let interned : NameIntern _ := do
@@ -740,7 +757,7 @@ public def UsageImport.ofJson? (j : Json) : Except String UsageImport := do
     return {
       toOwnReadDigests := extensions
       moduleDigest, closure, importedClosures, own, providesDigest, provides, indirect, specKeys, sealedReads
-      sealedReadsComplete, imports, table
+      sealedReadsComplete, recorderHeapFailure, imports, table
       providedIds := .mk fun _ => ModuleUsage.providedIds provides
       indirectIds := .mk fun _ => indirect.map ModuleUsage.resolvedId
       kernelLows := .mk fun _ => provides.1.map (·.hash.toUInt32)
@@ -762,13 +779,15 @@ public def UsageSidecar.privateView (u : UsageSidecar) : ImporterView where
   table := u.table
   sealedReads := u.sealedReads
   sealedReadsComplete := u.sealedReadsComplete
+  recorderHeapFailure := u.recorderHeapFailure
 
 /-- A view of the module's `.usekey` (`UsekeySidecar.importer`, `importerE?`): `v`'s fields that `UsageImport` reads,
 with `importedClosures`, the module's direct imports' closures as its compile computed them (empty for the exported
-view). -/
+view). `recorderHeapFailure` is written only when the compile's recorder heap was not reserved, so that every other key
+has the bytes it had before the field; a reader takes its absence for none (`UsageImport.ofJson?`). -/
 public def ImporterView.importerJson (v : ImporterView) (importedClosures : NameMap ModuleUsage.Digest) : Json :=
   let names (ns : Array Name) := Json.arr (ns.map ModuleUsage.nameToJson)
-  Json.mkObj [
+  Json.mkObj <| [
     ("closure", toJson v.closure),
     ("extDecls", twoNameDigestJson v.extDecls),
     ("extInsts", nameDigestJson v.extInsts),
@@ -784,7 +803,8 @@ public def ImporterView.importerJson (v : ImporterView) (importedClosures : Name
       a.push (Json.arr #[ModuleUsage.nameToJson n, toJson d])),
     ("ownTheorems", nameDigestJson v.ownTheorems),
     ("provides", Json.arr #[names v.provides.1, names v.provides.2]),
-    ("providesDigest", toJson v.providesDigest),
+    ("providesDigest", toJson v.providesDigest)] ++
+    (v.recorderHeapFailure.map fun why => ("recorderHeapFailure", toJson why)).toList ++ [
     ("sealedReads", names v.sealedReads),
     ("sealedReadsComplete", toJson v.sealedReadsComplete),
     ("specKeys", Json.arr (v.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n])),
@@ -794,14 +814,15 @@ public def ImporterView.importerJson (v : ImporterView) (importedClosures : Name
 `importerE`), each of which `UsageImport.ofJson?` reads. -/
 def importerKeys : Array String := #["closure", "extDecls", "extInsts", "extMods", "extScopes", "headerDigest",
   "importedClosures", "imports", "indirect", "moduleDigest", "own", "ownTheorems", "provides", "providesDigest",
-  "sealedReads", "sealedReadsComplete", "specKeys", "table"]
+  "recorderHeapFailure", "sealedReads", "sealedReadsComplete", "specKeys", "table"]
 
 /-- The format version of Lake's `.usekey` sidecar; Lake reads a key of any other version as absent. 27 joins the
 module-file branch's 26 (round 2's 24, whose importer view (`ImporterView.importerJson`) carries `sealedReads` and
 `sealedReadsComplete` over `.usage` 21, with a `module` file's fields: the pins and their hash, the closure strategy
-`flat`, the importer's exported view; it reads `.usage` 23) and layer 1's `log` (`UsekeySidecar.log`), which the
-release integration's 25 added to 24. It is above every number the fork's branches and the release integration
-write. -/
+`flat`, the importer's exported view; it reads `.usage` 24) and layer 1's `log` (`UsekeySidecar.log`), which the
+release integration's 25 added to 24. Its importer views have one optional field, `recorderHeapFailure`, written only
+for a compile whose recorder heap was not reserved and read as absent otherwise; it took no new number, as 27 had not
+shipped when it was added. It is above every number the fork's branches and the release integration write. -/
 def usekeyVersion : Nat := 27
 
 /--
