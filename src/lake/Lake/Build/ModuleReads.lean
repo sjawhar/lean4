@@ -269,12 +269,12 @@ The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, of version
 what Lake handed the compile (`ReadInputs`); one rule for a local compile and a compile on the build service. Each
 observation is, in this order:
 
-* scratch, when it is of an object the compile allocated (by device and inode) that is scratch: one at a random name
-  (`mktemp`), the stage directory, a declared output, or one created at a fixed name inside a scratch directory; a
-  failed lookup of a name
-  in a scratch directory; a listing of a scratch directory only if it holds exactly the names the compile created
-  there. A fixed-name allocation in a directory that existed before is not scratch: its success observed the name's
-  absence.
+* scratch, when it is of an object the compile allocated that is scratch: one at a random name (`mktemp`), the stage
+  directory, a declared output, or one created at a fixed name inside a scratch directory, matched by its name, device
+  and inode together, or by device and inode inside a scratch directory (an inode freed by a removal can come back as a
+  later object's, so the device and inode alone do not tell); a failed lookup of a name in a scratch directory; a
+  listing of a scratch directory only if it holds exactly the names the compile created there. A fixed-name
+  allocation in a directory that existed before is not scratch: its success observed the name's absence.
 * keyed, only when the key determines its result: an `exists` of a handed file or under the toolchain; an `open`,
   `mmap`, `digest`, `dlopen` or `exec` under the toolchain, of a handed raw file, or of a handed import artifact (with
   the usage cutoff on, only the header's load of one: the key holds the import's usage, not its bytes). An import
