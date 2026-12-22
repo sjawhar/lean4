@@ -1858,55 +1858,81 @@ partial def resolveScope (ws : Workspace) (graph : Std.HashMap Name (Array Name)
     if todo.isEmpty then break
   return sc
 
-/-- The dependents outside scope `sc` whose builds Lake cannot see the reads of, each with its kind, its name and the
-spec that builds it: every custom target and external library outside the scope (an input file or directory reads no
-module's outputs, and is not one), every custom facet of a library, executable, external library or custom target
-outside the scope, and every custom package facet of a package not in the scope whole. -/
-def opaqueDependents (ws : Workspace) (sc : Scope) (custom : Array (Name × Name)) :
-    Array (String × String × String) := Id.run do
-  let mut out : Array (String × String × String) := #[]
+/-- A dependent of an edited module outside the scope: its kind (`module`, `lean_lib`, `lean_exe`, `extern_lib`,
+`target`, `facet`); how messages name it; how the verification names it (`id`: `module`, or `package` and `target`,
+with `facet` for a facet, each the JSON array of the components of the name, so that it reads back exactly); and, for
+an opaque dependent, the target spec that builds it, in `lake build`'s syntax with escaped names (`Name.toString`),
+which Lake reads back exactly (`String.toName`). -/
+structure Dependent where
+  kind : String
+  display : String
+  id : List (String × Json)
+  spec : String := ""
+
+/-- The dependents outside scope `sc` whose builds Lake cannot see the reads of: every custom target and external
+library outside the scope (an input file or directory reads no module's outputs, and is not one), every custom facet
+of a library, executable, external library or custom target outside the scope, and every custom package facet of a
+package not in the scope whole. -/
+def opaqueDependents (ws : Workspace) (sc : Scope) (custom : Array (Name × Name)) : Array Dependent := Id.run do
+  let mut out : Array Dependent := #[]
   let outside (p t : Name) : Bool := !sc.packages.contains p && !sc.targets.contains (p, t)
   for pkg in ws.packages do
     let p := pkg.baseName
     for d in pkg.targetDecls do
       if !outside p d.name then continue
-      if d.kind == ExternLib.configKind then out := out.push ("extern_lib", s!"{p}/{d.name}", s!"@{p}/{d.name}")
+      let id := [("package", nameJson p), ("target", nameJson d.name)]
+      if d.kind == ExternLib.configKind then
+        out := out.push { kind := "extern_lib", display := s!"{p}/{d.name}", id := id, spec := s!"@{p}/{d.name}" }
       else if d.kind != LeanLib.configKind && d.kind != LeanExe.configKind && d.kind != InputFile.configKind &&
           d.kind != InputDir.configKind then
-        out := out.push ("target", s!"{p}/{d.name}", s!"@{p}/{d.name}")
+        out := out.push { kind := "target", display := s!"{p}/{d.name}", id := id, spec := s!"@{p}/{d.name}" }
     for (kind, facet) in custom do
       if kind == Module.facetKind then continue
       if kind == Package.facetKind then
-        unless sc.packages.contains p do out := out.push ("facet", s!"@{p}:{facet}", s!"@{p}:{facet}")
+        unless sc.packages.contains p do
+          out := out.push
+            { kind := "facet", display := s!"@{p}:{facet}",
+              id := [("package", nameJson p), ("facet", nameJson facet)], spec := s!"@{p}:{facet}" }
       else
         for d in pkg.targetDecls do
           if d.kind == kind && outside p d.name then
-            out := out.push ("facet", s!"{p}/{d.name}:{facet}", s!"@{p}/{d.name}:{facet}")
+            out := out.push
+              { kind := "facet", display := s!"{p}/{d.name}:{facet}",
+                id := [("package", nameJson p), ("target", nameJson d.name), ("facet", nameJson facet)],
+                spec := s!"@{p}/{d.name}:{facet}" }
   return out
 
-/-- The dependents outside scope `sc` of module `e`, each with its kind: every module of the local import graph
-outside the scope that imports `e`, directly or not (`ups`, the set of `e`'s importers); every library outside the
-scope one of whose modules is `e` or imports it, and every executable whose root is; and each opaque dependent
-(`opaqueDependents`) whose trace (`traced`, by name: the modules whose outputs its build fetched, which a fetch of an
-importer's outputs includes) holds `e`, or that has no trace (its build failed). -/
+/-- The dependents outside scope `sc` of module `e`: every module of the local import graph outside the scope that
+imports `e`, directly or not (`ups`, the set of `e`'s importers); every library outside the scope one of whose
+modules is `e` or imports it, and every executable whose root is; and each opaque dependent (`opaqueDependents`)
+whose trace (`traced`, by spec: the modules whose outputs its build fetched, which a fetch of an importer's outputs
+includes) holds `e`, or that has no trace (its build failed, or its trace held a name that does not read back). -/
 def outsideDependents (ws : Workspace) (sc : Scope) (libMods : Array (Name × Name × Array Name))
-    (opaques : Array (String × String × String)) (traced : Std.HashMap String (Std.HashSet Name)) (e : Name)
-    (ups : Std.HashSet Name) : Array (String × String) := Id.run do
-  let mut out : Array (String × String) := #[]
+    (opaques : Array Dependent) (traced : Std.HashMap String (Except String (Std.HashSet Name)))
+    (e : Name) (ups : Std.HashSet Name) : Array Dependent := Id.run do
+  let mut out : Array Dependent := #[]
   for m in ups.toArray.qsort nameLt do
-    unless sc.modules.contains m do out := out.push ("module", m.toString (escape := false))
+    unless sc.modules.contains m do
+      out := out.push { kind := "module", display := toString m, id := [("module", nameJson m)] }
   let reaches (m : Name) : Bool := m == e || ups.contains m
   let outside (p t : Name) : Bool := !sc.packages.contains p && !sc.targets.contains (p, t)
   for (p, t, ms) in libMods do
-    if outside p t && ms.any reaches then out := out.push ("lean_lib", s!"{p}/{t}")
+    if outside p t && ms.any reaches then
+      out := out.push
+        { kind := "lean_lib", display := s!"{p}/{t}", id := [("package", nameJson p), ("target", nameJson t)] }
   for pkg in ws.packages do
     let p := pkg.baseName
     for exe in pkg.leanExes do
-      if outside p exe.name && reaches exe.root.name then out := out.push ("lean_exe", s!"{p}/{exe.name}")
-  for (k, n, _) in opaques do
-    match traced[n]? with
-    | some mods => if mods.contains e then out := out.push (k, n)
-    | none => out := out.push (k, s!"{n} (untraced: its build failed)")
+      if outside p exe.name && reaches exe.root.name then
+        out := out.push
+          { kind := "lean_exe", display := s!"{p}/{exe.name}",
+            id := [("package", nameJson p), ("target", nameJson exe.name)] }
+  for d in opaques do
+    match traced[d.spec]? with
+    | some (.ok mods) => if mods.contains e then out := out.push d
+    | some (.error why) =>
+      out := out.push { d with display := s!"{d.display} (untraced: {why})", id := d.id ++ [("untraced", .str why)] }
+    | none => out := out.push { d with display := s!"{d.display} (untraced)", id := d.id ++ [("untraced", .str "")] }
   return out
 
 /-- The arguments of `verify`. -/
@@ -1959,10 +1985,12 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     | _ => pure ()
   -- The workspace's build graph, from the sources as they are before any edit: every module a build reaches
   let lake ← IO.appPath
+  -- Target specs for `lake build` name modules, packages and targets escaped (`Name.toString`), which Lake reads back
+  -- exactly (`String.toName`); unescaped, a component such as `altr-juart` reads as no name at all
   let needSpec : NeedItem → String
-    | .module m => s!"+{m.toString (escape := false)}"
-    | .package p => s!"@{p.toString (escape := false)}"
-    | .target p t => s!"@{p.toString (escape := false)}/{t.toString (escape := false)}"
+    | .module m => s!"+{m}"
+    | .package p => s!"@{p}"
+    | .target p t => s!"@{p}/{t}"
   let (mods0, graph0) ← do
     let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt)
     if missing.isEmpty then
@@ -2066,26 +2094,38 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         libMods := libMods.push (pkg.baseName, lib.name, (← lib.getModuleArray).map (·.name))
     -- The trace of each opaque dependent: one build of it alone, with `LAKE_FETCH_TRACE` (`Lake.traceModuleFetch`),
     -- which records each module whose outputs it fetched. Cached by the workspace's commit and the digest of its
-    -- configuration file, in a clean checkout only; a build that fails leaves the dependent untraced
+    -- configuration file, in a clean checkout only; a build that fails, or a trace with a name that does not read
+    -- back, leaves the dependent untraced. Each name is a JSON array of its components, so that it reads back exactly
     let opaques := opaqueDependents ws sc custom
     let repo : GitRepo := ⟨ws.root.dir⟩
     let commit? ← repo.getHeadRevision?
     let clean ← if commit?.isSome then (!·) <$> repo.hasDiff else pure false
     let cfgDigest := fileDigestOf (← IO.FS.readBinFile ws.root.configFile)
     let cacheFile? : Option FilePath := if clean then
-        commit?.map fun c => ws.lakeDir / "usage-imports" / "fetch-trace" / s!"{c}-{(cfgDigest.take 16).copy}.json"
+        commit?.map fun c =>
+          ws.lakeDir / "usage-imports" / "fetch-trace" / s!"{c}-{(cfgDigest.take 16).copy}.v2.json"
       else none
+    -- The cache, version 2: `{"version": 2, "traces": {spec: {"modules": [names]} | {"error": why}}}`
     let mut cached : Std.HashMap String Json := {}
     if let some f := cacheFile? then
       if ← f.pathExists then
-        if let .ok (.obj kvs) := Json.parse (← IO.FS.readFile f) then
-          cached := kvs.foldl (init := cached) fun acc k v => acc.insert k v
+        if let .ok j := Json.parse (← IO.FS.readFile f) then
+          if j.getObjValD "version" == toJson 2 then
+            if let .ok (.obj kvs) := j.getObjVal? "traces" then
+              cached := kvs.foldl (init := cached) fun acc k v => acc.insert k v
+    let readTrace (j : Json) : Except String (Array Name) :=
+      match j.getObjVal? "modules" with
+      | .ok ms => match namesOfJson ms with
+        | .ok ns => if ns.any (·.isAnonymous) then .error "its trace held an empty name" else .ok ns
+        | .error _ => .error "its trace held a name it cannot read"
+      | .error _ => .error (((j.getObjValD "error").getStr?).toOption.getD "its trace is not a trace")
     let traceDir ← IO.FS.createTempDir
-    let mut traced : Std.HashMap String (Std.HashSet Name) := {}
+    let mut traced : Std.HashMap String (Except String (Std.HashSet Name)) := {}
     let mut traceJson : Array Json := #[]
     let mut toCache : Array (String × Json) := #[]
     for h : i in [0:opaques.size] do
-      let (k, n, spec) := opaques[i]
+      let d := opaques[i]
+      let spec := d.spec
       let (result, wasCached) ← match cached[spec]? with
         | some r => pure (r, true)
         | none => do
@@ -2097,28 +2137,43 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
             { cmd := lake.toString, args := #["build", spec], cwd := some ws.root.dir, env := env,
               stdout := .null, stderr := .null }
           let rc ← child.wait
-          if rc != 0 then pure (Json.null, false) else
-          let names := ((← IO.FS.readFile file).splitOn "\n").filter (!·.isEmpty)
-          let sorted := sortedNames (names.toArray.map String.toName)
-          pure (Json.arr (sorted.map fun m => Json.str (m.toString (escape := false))), false)
+          if rc != 0 then pure (Json.mkObj [("error", .str "its build failed")], false) else
+          let lines := ((← IO.FS.readFile file).splitOn "\n").filter (!·.isEmpty)
+          let mut names : Array Json := #[]
+          let mut bad := false
+          for l in lines do
+            match Json.parse l with
+            | .ok j => names := names.push j
+            | .error _ => bad := true
+          if bad then pure (Json.mkObj [("error", .str "its trace held a line it cannot read")], false) else
+          -- each name once, in a stable order
+          let mut seen : Std.HashSet String := {}
+          let mut uniq : Array Json := #[]
+          for j in names do
+            let key := j.compress
+            unless seen.contains key do
+              seen := seen.insert key
+              uniq := uniq.push j
+          pure (Json.mkObj [("modules", .arr (uniq.qsort fun a b => a.compress < b.compress))], false)
       toCache := toCache.push (spec, result)
-      match result with
-      | .arr ns =>
-        let mods := ns.foldl (init := ({} : Std.HashSet Name)) fun s j =>
-          match j.getStr? with | .ok str => s.insert str.toName | .error _ => s
-        traced := traced.insert n mods
-        traceJson := traceJson.push <| Json.mkObj [("name", .str n), ("kind", .str k), ("spec", .str spec),
-          ("modules", toJson mods.size), ("cached", .bool wasCached)]
-      | _ =>
-        traceJson := traceJson.push <| Json.mkObj [("name", .str n), ("kind", .str k), ("spec", .str spec),
-          ("modules", .null), ("cached", .bool wasCached)]
+      match readTrace result with
+      | .ok ns =>
+        let mods := ns.foldl (init := ({} : Std.HashSet Name)) (·.insert ·)
+        traced := traced.insert spec (.ok mods)
+        traceJson := traceJson.push <| Json.mkObj ([("kind", .str d.kind)] ++ d.id ++ [("spec", .str spec),
+          ("modules", toJson mods.size), ("error", .null), ("cached", .bool wasCached)])
+      | .error why =>
+        traced := traced.insert spec (.error why)
+        traceJson := traceJson.push <| Json.mkObj ([("kind", .str d.kind)] ++ d.id ++ [("spec", .str spec),
+          ("modules", .null), ("error", .str why), ("cached", .bool wasCached)])
     IO.FS.removeDirAll traceDir
     if let some f := cacheFile? then
       if let some d := f.parent then IO.FS.createDirAll d
-      IO.FS.writeFile f (Json.mkObj toCache.toList).compress
+      IO.FS.writeFile f (Json.mkObj [("version", toJson 2), ("traces", Json.mkObj toCache.toList)]).compress
     scopeTraceJson := .arr traceJson
     IO.eprintln s!"usage-imports verify: traces: {opaques.size} opaque dependents outside the scope, \
-      {traced.size} traced, {opaques.size - traced.size} untraced"
+      {(traced.toArray.filter fun (_, r) => r matches .ok _).size} traced, \
+      {(traced.toArray.filter fun (_, r) => r matches .error _).size} untraced"
     for e in editedReport do
       if !sc.modules.contains e then
         scopeOut := scopeOut.insert e s!"the scope does not hold {e}, so no build of the scope builds it"
@@ -2134,13 +2189,13 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
           ups := ups.insert x
           stack := stack ++ (importers0[x]?).getD #[]
       let deps := outsideDependents ws sc libMods opaques traced e ups
-      if let some (k, n) := deps[0]? then
-        scopeOut := scopeOut.insert e s!"the {k} {n}, outside the scope, depends on it ({deps.size} dependents \
-          outside the scope)"
-        let kinds := deps.foldl (init := ({} : Std.HashMap String Nat)) fun acc (k, _) =>
-          acc.insert k ((acc[k]?).getD 0 + 1)
+      if let some first := deps[0]? then
+        scopeOut := scopeOut.insert e s!"the {first.kind} {first.display}, outside the scope, depends on it \
+          ({deps.size} dependents outside the scope)"
+        let kinds := deps.foldl (init := ({} : Std.HashMap String Nat)) fun acc d =>
+          acc.insert d.kind ((acc[d.kind]?).getD 0 + 1)
         scopeOutJson := scopeOutJson.push <| Json.mkObj [("name", nameJson e), ("count", toJson deps.size),
-          ("first", Json.mkObj [("kind", .str k), ("name", .str n)]),
+          ("first", Json.mkObj (("kind", .str first.kind) :: first.id)),
           ("kinds", Json.mkObj ((kinds.toArray.qsort (·.1 < ·.1)).toList.map fun (k, c) => (k, toJson c)))]
     if let some p := a.plant? then
       if let some reason := scopeOut[p]? then
@@ -2170,7 +2225,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   -- module of the cone imports, so that every importer of an edited module the build graph holds is built and
   -- compared, whichever library or executable reaches it
   let mut specs := a.targets
-  let str (n : Name) : String := n.toString (escape := false)
+  let str (n : Name) : String := toString n
   match scope? with
   | none =>
     for d in ws.root.targetDecls do specs := specs.push s!"@/{str d.name}"
@@ -2659,8 +2714,9 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       | none => .null
       | some sc => Json.mkObj [("specs", .arr ((a.scope ++ a.targets).map .str)),
           ("modules", toJson sc.modules.size),
-          ("targets", .arr ((sc.targets.toArray.map fun (p, t) => s!"{p}/{t}").qsort (· < ·) |>.map .str)),
-          ("packages", .arr ((sc.packages.toArray.map toString).qsort (· < ·) |>.map .str)),
+          ("targets", .arr ((sc.targets.toArray.qsort fun (p, t) (q, u) => nameLt p q || (p == q && nameLt t u)).map
+            fun (p, t) => Json.mkObj [("package", nameJson p), ("target", nameJson t)])),
+          ("packages", .arr ((sc.packages.toArray.qsort nameLt).map nameJson)),
           ("outside", .arr scopeOutJson), ("traces", scopeTraceJson)]),
     ("baseline", baseJson),
     ("rounds", .arr (rounds.map (·.json))),

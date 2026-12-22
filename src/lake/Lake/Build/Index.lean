@@ -12,6 +12,7 @@ import Lake.Build.Topological
 import Lake.Build.Infos
 import Lake.Build.Facets
 import Lake.Util.StoreInsts
+import Lean.Data.Json.Printer
 
 /-!
 # The Lake Build Index
@@ -30,8 +31,10 @@ namespace Lake
 /--
 `lake usage-imports verify --scope` sets `LAKE_FETCH_TRACE` to a file when it traces what a target outside the scope
 reads: each module one of whose facets a fetch asks for, but for the facets of its source (`input`, `lean`,
-`header`, `imports`, `transImports`, `precompileImports`), is appended to it, one name per line. A fetch of a
-module's outputs fetches its imports' in turn, so the file holds every module the build reads the outputs of.
+`header`, `imports`, `transImports`, `precompileImports`), is appended to it, one per line, as a JSON array of the
+components of its name (a number component as a JSON number), which names it exactly whatever its components hold. A
+fetch of a module's outputs fetches its imports' in turn, so the file holds every module the build reads the outputs
+of.
 -/
 def traceModuleFetch (target : BuildKey) (facet : Lean.Name) : FetchM Unit := do
   let m? : Option Lean.Name := match target with
@@ -43,8 +46,12 @@ def traceModuleFetch (target : BuildKey) (facet : Lean.Name) : FetchM Unit := do
       facet == Module.importsFacet || facet == Module.transImportsFacet || facet == Module.precompileImportsFacet then
     return
   if let some path ← IO.getEnv "LAKE_FETCH_TRACE" then
+    let comps := m.components.map fun
+      | .str _ s => Lean.Json.str s
+      | .num _ k => Lean.Json.num (Lean.JsonNumber.fromNat k)
+      | .anonymous => Lean.Json.null
     let h ← IO.FS.Handle.mk path .append
-    h.putStrLn (m.toString (escape := false))
+    h.putStrLn (Lean.Json.arr comps.toArray).compress
 
 /-- Recursive build function for anything in the Lake build index. -/
 def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=

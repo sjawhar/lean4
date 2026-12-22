@@ -603,15 +603,20 @@ verified (exit 2, naming the module, before anything is written).
       package facet of a package not given whole (the opaque dependents) — each a dependent of every edited module
       that its trace holds. An `input_file` or `input_dir` reads files, not a module's outputs, and is no dependent.
     - The trace of an opaque dependent: before the baseline, `verify` builds it once, alone (`lake build <spec>`,
-      usage cutoff and artifact cache off), with `LAKE_FETCH_TRACE` naming a file, to which Lake appends every module
-      one of whose facets the build fetches, but for the facets of its source (`input`, `lean`, `header`,
-      `imports`, `transImports`, `precompileImports`). A fetch of a module's outputs fetches its imports' in turn,
-      so the trace holds every module whose outputs the build read. The dependent counts for an edited module only
-      when its trace holds it. A build that fails leaves it untraced, and fail-closed: a dependent of every edited
-      module, its reason saying "(untraced: its build failed)". Traces are cached in
-      `.lake/usage-imports/fetch-trace/<commit>-<digest>.json`, by the workspace's git commit and the first 16
-      characters of the digest of the root package's configuration file, only in a checkout whose tracked files
-      match its commit; the verification lists each trace (`scope.traces`).
+      usage cutoff and artifact cache off, the spec's names escaped as `Name.toString` writes them, so that Lake
+      reads them back exactly), with `LAKE_FETCH_TRACE` naming a file, to which Lake appends every module one of
+      whose facets the build fetches, but for the facets of its source (`input`, `lean`, `header`, `imports`,
+      `transImports`, `precompileImports`), one per line, as the JSON array of the components of its name: a name
+      with a component such as `altr-juart` or `2nd` reads back as itself. A fetch of a module's outputs fetches its
+      imports' in turn, so the trace holds every module whose outputs the build read. The dependent counts for an
+      edited module only when its trace holds it. A build that fails, or a trace with a line that is not a JSON value
+      or a name that is not a nonempty array of components, leaves it untraced, and fail-closed: a dependent of every
+      edited module, its reason saying "(untraced: <why>)". Traces are cached in
+      `.lake/usage-imports/fetch-trace/<commit>-<digest>.v2.json` (version 2, `{"version": 2, "traces": {spec:
+      {"modules": [names]} or {"error": why}}}`; a file of another version, or of the name that version 1 used, is not
+      read), by the workspace's git commit and the first 16 characters of the digest of the root package's
+      configuration file, only in a checkout whose tracked files match its commit; the verification lists each trace
+      (`scope.traces`).
     - A proposal whose module has any dependent outside the scope, or whose module is not in the scope, is
       `unverified`, never verified: it is not edited, it carries no patch, and `apply` never writes it. Its reason
       names the first dependent and the count ("the module U.Out, outside the scope, depends on it (2 dependents
@@ -687,12 +692,14 @@ halves` when nothing named a candidate (step 8). The verification file is writte
   some left `unverified` by `--max-rounds` or `--scope`), or `invalid` (exit 2: an error, or a row with an `invalid`
   proposal).
 - `scope`: `null` without `--scope`; else `specs` (the specs given, the positional targets included), `modules`
-  (how many modules the scope holds), `targets` (`<package>/<target>`, sorted), `packages` (given whole), and
+  (how many modules the scope holds), `targets` (each `{"package", "target"}`, sorted), `packages` (given whole), and
   `outside`, one entry per edited module the scope leaves `unverified`: `name`, `count` (its dependents outside the
-  scope; 0 for a module the scope does not hold), `first` (`{"kind", "name"}`, or `null`), and `kinds` (the count by
-  kind: `module`, `lean_lib`, `lean_exe`, `extern_lib`, `target`, `facet`); and `traces`, one entry per opaque
-  dependent: `name`, `kind`, `spec`, `modules` (how many modules its trace holds, or `null` when its build failed)
-  and `cached`.
+  scope; 0 for a module the scope does not hold), `first` (the first dependent: `kind`, and `module`, or `package` and
+  `target`, with `facet` for a facet, and `untraced` with why for an opaque dependent without a trace; or `null`), and
+  `kinds` (the count by kind: `module`, `lean_lib`, `lean_exe`, `extern_lib`, `target`, `facet`); and `traces`, one
+  entry per opaque dependent: `kind`, `package`, `target` and `facet` as in `first`, `spec`, `modules` (how many
+  modules its trace holds, or `null` when it has no trace), `error` (why, or `null`) and `cached`. Every name here is
+  the JSON array of its components, as everywhere in these files.
 - `githash`: `Lean.githash` of the toolchain `verify` runs under, which built everything it compares.
 - `source`: the workspace's root directory (its real path), its git `HEAD` commit (`null` outside a git repository),
   and whether its tracked files differed from that commit when `verify` began (`git diff HEAD`). A pull request of a
