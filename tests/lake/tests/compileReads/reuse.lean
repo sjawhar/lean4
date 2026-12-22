@@ -1,4 +1,5 @@
 import Lake.Build.ModuleReads
+import Lake.Build.Common
 import Lean.Util.ReadRecord
 /-!
 A removal, rename or hard link frees or moves its object, whose inode a later allocation of the same compile can get
@@ -6,7 +7,9 @@ back (LINUX-2693). Each record here holds that reuse outright: the removal of `d
 create, has the device and inode of a file the compile allocated at a random name. The removal must give no key; the
 compile's removal of its own file at the name it allocated it at, and a failed removal in the stage, stay scratch.
 So must a create at a fixed name outside the stage whose inode, once the file is gone, a scratch output got back (a
-service compile's create of `data/made.txt` was keyed that way in CacheHitPerf's main-94e9b81d0235.ZUsJg4).
+service compile's create of `data/made.txt` was keyed that way in CacheHitPerf's main-94e9b81d0235.ZUsJg4), and an open
+of a file the compile did not create whose inode is that of a file it allocated at a random name. And the identity Lake
+takes around a hash (`withFileId`) must be none when the file changed in place while it was read.
 -/
 open Lake System Lean
 
@@ -49,4 +52,16 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
   check (r.first? == some (made, "create")) "the verdict names the create"
   let r ← verdict dir #[output]
   check r.known "the scratch output alone: scratch"
+  let other := (dir / "data" / "other.txt").toString
+  let r ← verdict dir #[#[tmp, "mktemp", "c", "file", "7", "44", "1", ""],
+    #[other, "open", "c", "file:2:1.0", "7", "44", "", "2:0000000000000000"]]
+  check (!r.known) "an open of a file the compile did not create, whose inode is that of its scratch file: no key"
+  check (r.first? == some (other, "open")) "the verdict names the open"
+  -- A file changed in place while its hash was taken keeps its device and inode: the identity must be none
+  let f := dir / "inplace.txt"
+  IO.FS.writeFile f "one"
+  let (_, id?) ← withFileId f (do let b ← IO.FS.readBinFile f; IO.FS.writeFile f "changed"; pure b)
+  check id?.isNone "a file changed in place while it was hashed has no identity"
+  let (_, id?) ← withFileId f (IO.FS.readBinFile f)
+  check id?.isSome "a file read at rest has its identity"
   IO.println "ok"
