@@ -563,6 +563,18 @@ tk_tree_id_collide_s1() { tk_tree_id_keep_s1; }
 tk_tree_id_collide_env() { echo LAKE_LEAN_ENV=LEAN_USAGE_TREE_ID_COLLIDE_TEST LEAN_USAGE_TREE_ID_COLLIDE_TEST=1; }
 tk_tree_id_collide_c_check() { tk_reason; rd_built && rd_message 1; }
 
+# An identity covers a node's whole contents up to a node budget, and one past the budget stands for no position: its
+# position is unknown, read like a wildcard. With LEAN_USAGE_TREE_ID_BUDGET_TEST=2 (a test switch) the argument `myG 3`
+# of B's query `myF (myG 3)`, three nodes, passes the budget, so the query keeps only its root key, and Z's lemma under
+# `myF` with another argument compiles B (`tk_tree_id_budget`); without the switch it keeps B (`tk_simp_*` above).
+tk_tree_id_budget_s0() { tk_files simp 'myF (myG 3) = 3'; }
+tk_tree_id_budget_s1() { tk_z '@[simp] theorem myF_myH (n : Nat) : myF (myH n) = n := rfl'; }
+tk_tree_id_budget_env() { echo LAKE_LEAN_ENV=LEAN_USAGE_TREE_ID_BUDGET_TEST LEAN_USAGE_TREE_ID_BUDGET_TEST=2; }
+tk_tree_id_budget_c_check() { tk_reason; rd_built && rd_message 1; }
+tk_tree_id_unbudget_s0() { tk_tree_id_budget_s0; }
+tk_tree_id_unbudget_s1() { tk_tree_id_budget_s1; }
+tk_tree_id_unbudget_c_check() { tk_reason; tk_keep && rd_message 1; }
+
 # A library's simproc (Z's `myDecl`, on `myQ _`) that runs in B's keyed `simp` makes B read the simp family whole, the
 # simp sets and simprocs whose keyed state that simp call hands it, and nothing else (LINUX-4034's architect, R1):
 # code in `SimpM` reaches grind's theorems and the instance table only through a recorded route

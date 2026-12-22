@@ -17,6 +17,8 @@ simp usageCutoffTreeKeys tk_simp_hit control
 simp usageCutoffTreeKeys tk_simp_other pair
 simp usageCutoffTreeKeys tk_tree_id_keep pair
 simp usageCutoffTreeKeys tk_tree_id_collide control
+simp usageCutoffTreeKeys tk_tree_id_budget control
+simp usageCutoffTreeKeys tk_tree_id_unbudget pair
 simp usageCutoffTreeKeys tk_struct_other pair
 simp usageCutoffTreeKeys tk_simp_insert_other pair
 simp usageCutoffTreeKeys tk_scope_inactive pair
