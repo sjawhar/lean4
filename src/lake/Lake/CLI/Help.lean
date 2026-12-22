@@ -505,7 +505,8 @@ USAGE:
                              [--out <report.json>] [--report-only]
   lake usage-imports verify --manifest <manifest.json> --report <report.json>
                             --out <verify.json> [--plant <module>]
-                            [--max-rounds <n>] [<target>...]
+                            [--max-rounds <n>] [--scope <target>]...
+                            [<target>...]
   lake usage-imports apply --verification <verify.json>
 
 `project` turns the `.usage` and `.resolved` records of one chunk of modules,

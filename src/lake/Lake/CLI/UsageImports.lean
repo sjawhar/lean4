@@ -1754,6 +1754,144 @@ def markAll (st : Std.HashMap Name (String × String)) (names : Array Name) (s r
     Std.HashMap Name (String × String) :=
   names.foldl (fun st n => if st.contains n then st else st.insert n (s, reason)) st
 
+/-- The scope of a `verify --scope` run (`INTERFACE.md`, section `verify`, step 14): the targets in it, by package
+(`Package.baseName`) and name, the packages in it whole, and the local modules of its closure. -/
+structure Scope where
+  targets : Std.HashSet (Name × Name) := {}
+  packages : Std.HashSet Name := {}
+  modules : Std.HashSet Name := {}
+
+/-- What a build key of a `needs` list of package `pkg` names: a module, a whole package, or a target of a package. -/
+inductive NeedItem where
+  | module (m : Name)
+  | package (p : Name)
+  | target (p t : Name)
+  deriving Inhabited
+
+partial def needItems (pkg : Name) (k : BuildKey) : Array NeedItem :=
+  match k with
+  | .module m => #[.module m]
+  | .packageModule _ m => #[.module m]
+  | .package p => #[.package (if p.isAnonymous then pkg else p)]
+  | .packageTarget p t => #[.target (if p.isAnonymous then pkg else p) t]
+  | .facet t _ => needItems pkg t
+
+/-- The package of the workspace named `n`, by its name or its original name. -/
+def findPackage? (ws : Workspace) (n : Name) : Option Package :=
+  ws.packages.find? fun p => p.baseName == n || p.origName == n
+
+/-- The scope of the target specs `specs` (`lake build`'s: `+Mod`, `@pkg`, `@pkg/target`, `@/target`, `pkg/target`
+or `target`, each with an optional `:facet`), in the workspace `ws` whose local import graph is `graph`. Its targets
+are those named, and, to a fixed point, those of the `needs` of every library or executable in it and of the library
+of every module in it, which Lake builds before those modules; its packages are those named whole; its modules, the
+modules of its libraries, the roots of its executables, the modules named, and every local module they import. -/
+partial def resolveScope (ws : Workspace) (graph : Std.HashMap Name (Array Name)) (specs : Array String) :
+    IO Scope := do
+  let mut sc : Scope := {}
+  let mut todo : Array NeedItem := #[]
+  for s in specs do
+    let base := ((s.splitOn ":")[0]?).getD s
+    let nameOf (str : String) : IO Name := do
+      let chars := (str.foldl (fun (acc : Array Char) c => acc.push c) #[]).toList
+      let some cs := nameComponents chars | throw <| IO.userError s!"`--scope {s}`: `{str}` is not a name"
+      return cs.foldl Name.mkStr .anonymous
+    if base.startsWith "+" then
+      todo := todo.push (.module (← nameOf (base.drop 1).copy))
+    else if base.startsWith "@" then
+      match (base.drop 1).copy.splitOn "/" with
+      | [p] => do
+        let pn ← if p.isEmpty then pure ws.root.baseName else nameOf p
+        todo := todo.push (.package pn)
+      | [p, t] => do
+        let pn ← if p.isEmpty then pure ws.root.baseName else nameOf p
+        todo := todo.push (.target pn (← nameOf t))
+      | _ => throw <| IO.userError s!"`--scope {s}` is not a target spec"
+    else
+      match base.splitOn "/" with
+      | [t] => todo := todo.push (.target ws.root.baseName (← nameOf t))
+      | [p, t] => todo := todo.push (.target (← nameOf p) (← nameOf t))
+      | _ => throw <| IO.userError s!"`--scope {s}` is not a target spec"
+  let mut libsDone : Std.HashSet (Name × Name) := {}
+  repeat
+    let mut seeds : Array Name := #[]
+    while !todo.isEmpty do
+      let item := todo.back!
+      todo := todo.pop
+      match item with
+      | .module m =>
+        unless (ws.findModule? m).isSome do throw <| IO.userError s!"`--scope`: no module {m} in the workspace"
+        seeds := seeds.push m
+      | .package p =>
+        let some pkg := findPackage? ws p | throw <| IO.userError s!"`--scope`: no package {p} in the workspace"
+        unless sc.packages.contains pkg.baseName do
+          sc := { sc with packages := sc.packages.insert pkg.baseName }
+          for d in pkg.targetDecls do todo := todo.push (.target pkg.baseName d.name)
+      | .target p t =>
+        let some pkg := findPackage? ws p | throw <| IO.userError s!"`--scope`: no package {p} in the workspace"
+        if sc.targets.contains (pkg.baseName, t) then continue
+        unless pkg.targetDecls.any (·.name == t) do
+          throw <| IO.userError s!"`--scope`: no target {t} in the package {pkg.baseName}"
+        sc := { sc with targets := sc.targets.insert (pkg.baseName, t) }
+        if let some lib := pkg.findLeanLib? t then
+          for m in ← lib.getModuleArray do seeds := seeds.push m.name
+          for k in lib.config.needs do todo := todo ++ needItems pkg.baseName k
+        else if let some exe := pkg.findLeanExe? t then
+          seeds := seeds.push exe.root.name
+          for k in exe.config.needs do todo := todo ++ needItems pkg.baseName k
+    -- The modules: the seeds and every local module they import
+    let mut stack := seeds
+    let mut mods := sc.modules
+    while !stack.isEmpty do
+      let m := stack.back!
+      stack := stack.pop
+      if mods.contains m || !graph.contains m then continue
+      mods := mods.insert m
+      stack := stack ++ (graph[m]?).getD #[]
+    sc := { sc with modules := mods }
+    -- The `needs` of the library of each module in the scope: Lake builds them before the module
+    for m in mods do
+      if let some mod := ws.findModule? m then
+        let key := (mod.lib.pkg.baseName, mod.lib.name)
+        unless libsDone.contains key do
+          libsDone := libsDone.insert key
+          for k in mod.lib.config.needs do todo := todo ++ needItems mod.lib.pkg.baseName k
+    if todo.isEmpty then break
+  return sc
+
+/-- The dependents outside scope `sc` of module `e`, each with its kind: every module of the local import graph
+outside the scope that imports `e`, directly or not (`ups`, the set of `e`'s importers); every library outside the
+scope one of whose modules is `e` or imports it, and every executable whose root is; every custom target and external
+library outside the scope, as Lake cannot see what their builds read (an input file or directory reads no module's
+outputs, and is not one); and every custom facet of a library, executable, external library or custom target
+outside the scope, and every custom package facet of a package not in the scope whole. -/
+def outsideDependents (ws : Workspace) (sc : Scope) (libMods : Array (Name × Name × Array Name))
+    (custom : Array (Name × Name)) (e : Name) (ups : Std.HashSet Name) : Array (String × String) := Id.run do
+  let mut out : Array (String × String) := #[]
+  for m in ups.toArray.qsort nameLt do
+    unless sc.modules.contains m do out := out.push ("module", m.toString (escape := false))
+  let reaches (m : Name) : Bool := m == e || ups.contains m
+  let outside (p t : Name) : Bool := !sc.packages.contains p && !sc.targets.contains (p, t)
+  for (p, t, ms) in libMods do
+    if outside p t && ms.any reaches then out := out.push ("lean_lib", s!"{p}/{t}")
+  for pkg in ws.packages do
+    let p := pkg.baseName
+    for exe in pkg.leanExes do
+      if outside p exe.name && reaches exe.root.name then out := out.push ("lean_exe", s!"{p}/{exe.name}")
+    for d in pkg.targetDecls do
+      if !outside p d.name then continue
+      if d.kind == ExternLib.configKind then out := out.push ("extern_lib", s!"{p}/{d.name}")
+      else if d.kind != LeanLib.configKind && d.kind != LeanExe.configKind && d.kind != InputFile.configKind &&
+          d.kind != InputDir.configKind then
+        out := out.push ("target", s!"{p}/{d.name}")
+    for (kind, facet) in custom do
+      if kind == Module.facetKind then continue
+      if kind == Package.facetKind then
+        unless sc.packages.contains p do out := out.push ("facet", s!"@{p}:{facet}")
+      else
+        for d in pkg.targetDecls do
+          if d.kind == kind && outside p d.name then out := out.push ("facet", s!"{p}/{d.name}:{facet}")
+  return out
+
 /-- The arguments of `verify`. -/
 structure VerifyArgs where
   manifest? : Option FilePath := none
@@ -1763,12 +1901,15 @@ structure VerifyArgs where
   /-- The most rounds to run; the candidates no round decided by then are `unverified`. -/
   maxRounds? : Option Nat := none
   targets : Array String := #[]
+  /-- The scope (`--scope`, repeated): the target specs whose closure, with their facets, every build is. -/
+  scope : Array String := #[]
 
 def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
   | [], a => .ok a
   | "--manifest" :: p :: rest, a => parseVerifyArgs rest { a with manifest? := some ⟨p⟩ }
   | "--report" :: p :: rest, a => parseVerifyArgs rest { a with report? := some ⟨p⟩ }
   | "--out" :: p :: rest, a => parseVerifyArgs rest { a with out? := some ⟨p⟩ }
+  | "--scope" :: t :: rest, a => parseVerifyArgs rest { a with scope := a.scope.push t }
   | "--max-rounds" :: n :: rest, a => match n.toNat? with
     | some k => if k == 0 then .error "`--max-rounds` takes a number of rounds of at least 1"
       else parseVerifyArgs rest { a with maxRounds? := some k }
@@ -1801,29 +1942,50 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     | _ => pure ()
   -- The workspace's build graph, from the sources as they are before any edit: every module a build reaches
   let lake ← IO.appPath
-  let rootSpecs := a.targets ++ ws.root.targetDecls.map fun d => s!"@/{d.name.toString (escape := false)}"
-  let (mods, graph) ← do
+  let needSpec : NeedItem → String
+    | .module m => s!"+{m.toString (escape := false)}"
+    | .package p => s!"@{p.toString (escape := false)}"
+    | .target p t => s!"@{p.toString (escape := false)}/{t.toString (escape := false)}"
+  let (mods0, graph0) ← do
     let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt)
     if missing.isEmpty then
       pure (mods, graph)
     else
-      -- A source a build generates (a custom target's output) exists only after a build: the root package's
-      -- targets are built once, and the graph read again
+      -- A source a build generates (a custom target's output) exists only after a build: the targets its library
+      -- needs, which Lake builds before its modules, are built once, and the graph read again
+      let needs := missing.foldl (init := #[]) fun acc m =>
+        m.lib.config.needs.foldl (init := acc) fun acc k =>
+          (needItems m.lib.pkg.baseName k).foldl (init := acc) fun acc i =>
+            let s := needSpec i
+            if acc.contains s then acc else acc.push s
       let env := #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false")]
       let child ← IO.Process.spawn
-        { cmd := lake.toString, args := #["build"] ++ rootSpecs, cwd := some ws.root.dir, env := env }
+        { cmd := lake.toString, args := #["build"] ++ needs, cwd := some ws.root.dir, env := env }
       let rc ← child.wait
       if rc != 0 then
         throw <| IO.userError s!"the build that generates the sources of {(missing.map (·.name)).toList} fails \
           (exit {rc})"
       let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt)
       unless missing.isEmpty do
-        throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, even after a build of the root \
-          package's targets"
+        throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, even after a build of the targets \
+          their libraries need ({needs.toList})"
       pure (mods, graph)
+  -- The scope (`--scope`, with the targets given): every build and the build graph are its closure. Without it, the
+  -- whole local graph of the workspace
+  let scope? ← if a.scope.isEmpty then pure none else some <$> resolveScope ws graph0 (a.scope ++ a.targets)
+  let mods := match scope? with
+    | some sc => mods0.filter (sc.modules.contains ·.name)
+    | none => mods0
+  let graph : Std.HashMap Name (Array Name) := match scope? with
+    | some sc => graph0.fold (init := {}) fun acc k v => if sc.modules.contains k then acc.insert k v else acc
+    | none => graph0
   let mut importers : Std.HashMap Name (Array Name) := {}
   for (m, imps) in graph do
     for i in imps do importers := importers.insert i (((importers[i]?).getD #[]).push m)
+  let mut importers0 : Std.HashMap Name (Array Name) := {}
+  if scope?.isSome then
+    for (m, imps) in graph0 do
+      for i in imps do importers0 := importers0.insert i (((importers0[i]?).getD #[]).push m)
   -- The edited modules and every module of the build graph whose closure holds one
   let coneOf (seeds : Array Name) : Std.HashSet Name := Id.run do
     let mut seen : Std.HashSet Name := seeds.foldl (·.insert ·) {}
@@ -1865,13 +2027,55 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   if let some p := a.plant? then
     unless rows.any (·.name == p) do throw <| IO.userError s!"`--plant` names {p}, which is not a row of the report"
   -- Each module of the graph, its source, and the files Lake builds for it
-  let modOf : Std.HashMap Name Module := mods.foldl (fun m x => m.insert x.name x) {}
+  let modOf : Std.HashMap Name Module := mods0.foldl (fun m x => m.insert x.name x) {}
   let srcOf (m : Name) : FilePath := ((modOf[m]?).map (·.leanFile)).getD ⟨""⟩
   let fileOf (m : Name) (k : String) : FilePath :=
     (((modOf[m]?).bind fun x => (moduleFiles x).find? (·.1 == k)).map (·.2.1)).getD ⟨""⟩
-  let editedAll := (rows.filter fun r => !r.remove.isEmpty || r.replace.isSome || a.plant? == some r.name).map (·.name)
-  for m in editedAll do
+  let editedReport := (rows.filter fun r => !r.remove.isEmpty || r.replace.isSome || a.plant? == some r.name).map
+    (·.name)
+  for m in editedReport do
     unless modOf.contains m do throw <| IO.userError s!"the build graph has no module {m}, which the report edits"
+  let custom : Array (Name × Name) := ws.facetConfigs.foldl (init := #[]) fun acc k cfg =>
+    if initFacetConfigs.contains k || !cfg.buildable then acc else acc.push (cfg.kind, dropNamePrefix k cfg.kind)
+  -- In a scoped run, a proposal whose module has any dependent outside the scope is `unverified`, never verified:
+  -- the scope's builds do not build or compare that dependent
+  let mut scopeOut : Std.HashMap Name String := {}
+  let mut scopeOutJson : Array Json := #[]
+  if let some sc := scope? then
+    let mut libMods : Array (Name × Name × Array Name) := #[]
+    for pkg in ws.packages do
+      for lib in pkg.leanLibs do
+        libMods := libMods.push (pkg.baseName, lib.name, (← lib.getModuleArray).map (·.name))
+    for e in editedReport do
+      if !sc.modules.contains e then
+        scopeOut := scopeOut.insert e s!"the scope does not hold {e}, so no build of the scope builds it"
+        scopeOutJson := scopeOutJson.push <| Json.mkObj [("name", nameJson e), ("count", toJson 0),
+          ("first", .null), ("kinds", Json.mkObj [])]
+        continue
+      let mut ups : Std.HashSet Name := {}
+      let mut stack := (importers0[e]?).getD #[]
+      while !stack.isEmpty do
+        let x := stack.back!
+        stack := stack.pop
+        unless ups.contains x do
+          ups := ups.insert x
+          stack := stack ++ (importers0[x]?).getD #[]
+      let deps := outsideDependents ws sc libMods custom e ups
+      if let some (k, n) := deps[0]? then
+        scopeOut := scopeOut.insert e s!"the {k} {n}, outside the scope, depends on it ({deps.size} dependents \
+          outside the scope)"
+        let kinds := deps.foldl (init := ({} : Std.HashMap String Nat)) fun acc (k, _) =>
+          acc.insert k ((acc[k]?).getD 0 + 1)
+        scopeOutJson := scopeOutJson.push <| Json.mkObj [("name", nameJson e), ("count", toJson deps.size),
+          ("first", Json.mkObj [("kind", .str k), ("name", .str n)]),
+          ("kinds", Json.mkObj ((kinds.toArray.qsort (·.1 < ·.1)).toList.map fun (k, c) => (k, toJson c)))]
+    if let some p := a.plant? then
+      if let some reason := scopeOut[p]? then
+        throw <| IO.userError s!"`--plant` names {p}, which the scope cannot verify: {reason}"
+  let editedAll := editedReport.filter (!scopeOut.contains ·)
+  if let some sc := scope? then
+    IO.eprintln s!"usage-imports verify: scope: {sc.modules.size} modules, {sc.targets.size} targets; \
+      {scopeOut.size} of {editedReport.size} edited modules unverified, as they have dependents outside it"
   -- Every path `verify` compares, reads back or writes in its output, in one form (`canonPath`): the workspace's root,
   -- each edited source, which must be in the workspace, and every file a snapshot names
   let canonCache ← IO.mkRef ({} : Std.HashMap String String)
@@ -1887,22 +2091,35 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   let canonSrc (m : Name) : String := (srcCanon[m]?).getD ""
   let unionCone := coneOf editedAll
   let cone := mods.filter (unionCone.contains ·.name)
-  -- What every build builds: the targets named, every target the root package declares, each custom facet of them
-  -- and of the cone's modules, and the cone's modules that no module of the cone imports, so that every importer of
-  -- an edited module is built and compared, whichever library or executable reaches it
-  let custom : Array (Name × Name) := ws.facetConfigs.foldl (init := #[]) fun acc k cfg =>
-    if initFacetConfigs.contains k || !cfg.buildable then acc else acc.push (cfg.kind, dropNamePrefix k cfg.kind)
+  -- What every build builds: the targets named; without a scope, every target the root package declares and each
+  -- custom facet of them; with one, the scope's specs, each custom facet of the scope's targets of its kind and of the
+  -- packages in the scope whole; the custom module facets of the cone's modules; and the cone's modules that no
+  -- module of the cone imports, so that every importer of an edited module the build graph holds is built and
+  -- compared, whichever library or executable reaches it
   let mut specs := a.targets
-  for d in ws.root.targetDecls do specs := specs.push s!"@/{d.name.toString (escape := false)}"
+  let str (n : Name) : String := n.toString (escape := false)
+  match scope? with
+  | none =>
+    for d in ws.root.targetDecls do specs := specs.push s!"@/{str d.name}"
+  | some _ => specs := specs ++ a.scope
   for (kind, facet) in custom do
-    let f := facet.toString (escape := false)
+    let f := str facet
     if kind == Module.facetKind then
       for m in cone do specs := specs.push s!"+{m.name}:{f}"
-    else if kind == Package.facetKind then
-      specs := specs.push s!"@:{f}"
-    else
-      for d in ws.root.targetDecls do
-        if d.kind == kind then specs := specs.push s!"@/{d.name.toString (escape := false)}:{f}"
+    else match scope? with
+      | none =>
+        if kind == Package.facetKind then specs := specs.push s!"@:{f}"
+        else
+          for d in ws.root.targetDecls do
+            if d.kind == kind then specs := specs.push s!"@/{str d.name}:{f}"
+      | some sc =>
+        if kind == Package.facetKind then
+          for p in sc.packages do specs := specs.push s!"@{str p}:{f}"
+        else
+          for pkg in ws.packages do
+            for d in pkg.targetDecls do
+              if d.kind == kind && sc.targets.contains (pkg.baseName, d.name) then
+                specs := specs.push s!"@{str pkg.baseName}/{str d.name}:{f}"
   for m in cone do
     unless ((importers[m.name]?).getD #[]).any unionCone.contains do specs := specs.push s!"+{m.name}"
   let mut originals : Std.HashMap Name ByteArray := {}
@@ -2049,6 +2266,9 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   -- and its replacement
   let mut plainState : Std.HashMap Name (String × String) := {}
   let mut replState : Std.HashMap Name (String × String) := {}
+  for (e, reason) in scopeOut do
+    plainState := markAll plainState #[e] "unverified" reason
+    replState := markAll replState #[e] "unverified" reason
   -- What differed between two builds of the same sources, where
   let mut nondet : Array Json := #[]
   let mut nondetModules : Std.HashSet Name := {}
@@ -2361,7 +2581,15 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   let v := Json.mkObj [
     ("version", toJson 1), ("status", .str status), ("githash", .str Lean.githash),
     ("source", sourceJson), ("toolchain", toolchainJson), ("environment", envJson), ("inputs", inputsJson),
-    ("targets", .arr (a.targets.map .str)), ("specs", .arr (specs.map .str)), ("baseline", baseJson),
+    ("targets", .arr (a.targets.map .str)), ("specs", .arr (specs.map .str)),
+    ("scope", match scope? with
+      | none => .null
+      | some sc => Json.mkObj [("specs", .arr ((a.scope ++ a.targets).map .str)),
+          ("modules", toJson sc.modules.size),
+          ("targets", .arr ((sc.targets.toArray.map fun (p, t) => s!"{p}/{t}").qsort (· < ·) |>.map .str)),
+          ("packages", .arr ((sc.packages.toArray.map toString).qsort (· < ·) |>.map .str)),
+          ("outside", .arr scopeOutJson)]),
+    ("baseline", baseJson),
     ("rounds", .arr (rounds.map (·.json))),
     ("rows", .arr rowsJson),
     ("determinism", Json.mkObj [("build", toJson detBuild.toNat), ("differ", .arr nondet)]),
