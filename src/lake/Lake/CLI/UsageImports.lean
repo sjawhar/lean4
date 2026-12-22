@@ -443,6 +443,16 @@ def toArrayDesc (s : Bits) : Array Nat := Id.run do
         if (v >>> b.toUInt8) &&& 1 == 1 then out := out.push (8 * k + b)
   return out
 
+/-- How many members `s` has. -/
+def count (s : Bits) : Nat := Id.run do
+  let mut c := 0
+  for k in [0:s.data.size] do
+    let mut v := s.data.get! k
+    while v != 0 do
+      c := c + 1
+      v := v &&& (v - 1)
+  return c
+
 end Bits
 
 /-! ## `analyze` -/
@@ -1936,6 +1946,98 @@ def outsideDependents (ws : Workspace) (sc : Scope) (libMods : Array (Name × Na
     | none => out := out.push { d with display := s!"{d.display} (untraced)", id := d.id ++ [("untraced", .str "")] }
   return out
 
+/-- `verify --coverage` (`INTERFACE.md`, section `verify`, step 15): no build. For each library of the root package
+taken as the scope (`@/<lib>`), and for `extra` (the `--scope` specs, with the targets given) when not empty, what a
+scoped run could verify, from the build graph of the whole workspace (`graph0`) and the report's edited modules:
+the modules of the scope and of its cone, the proposals inside it, how many of those have a dependent of each kind
+outside it (`outsideDependents`: module, `lean_lib`, `lean_exe`), how many opaque dependents lie outside it (each
+needs a trace, which this mode does not build), and how many proposals are verifiable: under the rule, assuming every
+opaque dependent's trace clears them (an upper bound), and under the hypothetical rule where a library outside the
+scope is a dependent only through a module of it that imports the edited module, not by holding it. -/
+def coverage (ws : Workspace) (graph0 : Std.HashMap Name (Array Name)) (edited : Array Name)
+    (custom : Array (Name × Name)) (extra : Array String) : IO Json := do
+  let names : Array Name := (graph0.fold (init := #[]) fun acc k _ => acc.push k).qsort nameLt
+  let mut idx : Std.HashMap Name Nat := {}
+  for h : i in [0:names.size] do idx := idx.insert names[i] i
+  let mut eIdx : Std.HashMap Name Nat := {}
+  for h : j in [0:edited.size] do eIdx := eIdx.insert edited[j] j
+  let ne := edited.size
+  -- The nodes in an order where every module comes after its imports (a depth-first postorder)
+  let mut state : Array UInt8 := Array.replicate names.size 0
+  let mut order : Array Nat := #[]
+  for root in [0:names.size] do
+    if state[root]! != 0 then continue
+    state := state.set! root 1
+    let mut stack : Array (Nat × Nat) := #[(root, 0)]
+    while !stack.isEmpty do
+      let (n, k) := stack.back!
+      let imps := (graph0[names[n]!]?).getD #[]
+      if h : k < imps.size then
+        stack := stack.set! (stack.size - 1) (n, k + 1)
+        if let some c := idx[imps[k]]? then
+          if state[c]! == 0 then
+            state := state.set! c 1
+            stack := stack.push (c, 0)
+      else
+        state := state.set! n 2
+        order := order.push n
+        stack := stack.pop
+  -- For each module, the edited modules that it is or that its closure holds
+  let mut reach : Array Bits := Array.replicate names.size (Bits.zeros ne)
+  for n in order do
+    let mut b := reach[n]!
+    if let some j := eIdx[names[n]!]? then b := b.set j
+    for i in (graph0[names[n]!]?).getD #[] do
+      if let some c := idx[i]? then b := b.union reach[c]!
+    reach := reach.set! n b
+  -- The edited modules each library holds or imports, and each executable of the root package
+  let mut libReach : Array (Name × Name × Bits) := #[]
+  for pkg in ws.packages do
+    for lib in pkg.leanLibs do
+      let mut b := Bits.zeros ne
+      for m in ← lib.getModuleArray do
+        if let some n := idx[m.name]? then b := b.union reach[n]!
+      libReach := libReach.push (pkg.baseName, lib.name, b)
+  let mut exeReach : Array (Name × Bits) := #[]
+  for exe in ws.root.leanExes do
+    if let some n := idx[exe.root.name]? then exeReach := exeReach.push (exe.name, reach[n]!)
+  let row (specs : Array String) : IO Json := do
+    let sc ← resolveScope ws graph0 specs
+    let mut inside := Bits.zeros ne
+    for h : j in [0:ne] do
+      if sc.modules.contains edited[j] then inside := inside.set j
+    let mut byModule := Bits.zeros ne
+    let mut cone := 0
+    for h : n in [0:names.size] do
+      if sc.modules.contains names[n] then
+        if reach[n]!.meets inside then cone := cone + 1
+      else
+        byModule := byModule.union reach[n]!
+    let mut byLib := Bits.zeros ne
+    for (p, l, b) in libReach do
+      unless sc.packages.contains p || sc.targets.contains (p, l) do byLib := byLib.union b
+    let mut byExe := Bits.zeros ne
+    for (x, b) in exeReach do
+      unless sc.packages.contains ws.root.baseName || sc.targets.contains (ws.root.baseName, x) do
+        byExe := byExe.union b
+    let blocked := (byModule.union byLib).union byExe
+    let blockedB := byModule.union byExe
+    let opaques := (opaqueDependents ws sc custom).size
+    return Json.mkObj [("scope", .arr (specs.map .str)), ("modules", toJson sc.modules.size),
+      ("targets", toJson sc.targets.size), ("cone", toJson cone), ("inside", toJson inside.count),
+      ("blocked", Json.mkObj [("module", toJson ((Bits.zeros ne).unionInter inside byModule).count),
+        ("lean_lib", toJson ((Bits.zeros ne).unionInter inside byLib).count),
+        ("lean_exe", toJson ((Bits.zeros ne).unionInter inside byExe).count)]),
+      ("opaqueOutside", toJson opaques),
+      ("verifiable", toJson (inside.diff blocked).count),
+      ("verifiableIfLibByImportOnly", toJson (inside.diff blockedB).count)]
+  let mut rows : Array Json := #[]
+  for lib in ws.root.leanLibs do
+    rows := rows.push (← row #[s!"@/{lib.name}"])
+  unless extra.isEmpty do rows := rows.push (← row extra)
+  return Json.mkObj [("version", toJson 1), ("modules", toJson names.size), ("edited", toJson ne),
+    ("rows", .arr rows)]
+
 /-- The arguments of `verify`. -/
 structure VerifyArgs where
   manifest? : Option FilePath := none
@@ -1947,6 +2049,9 @@ structure VerifyArgs where
   targets : Array String := #[]
   /-- The scope (`--scope`, repeated): the target specs whose closure, with their facets, every build is. -/
   scope : Array String := #[]
+  /-- `--coverage <file>`: no build; for each library of the root package taken as the scope, and for `--scope` when
+  given, what such a run could verify, written to the file. -/
+  coverage? : Option FilePath := none
 
 def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
   | [], a => .ok a
@@ -1954,6 +2059,7 @@ def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
   | "--report" :: p :: rest, a => parseVerifyArgs rest { a with report? := some ⟨p⟩ }
   | "--out" :: p :: rest, a => parseVerifyArgs rest { a with out? := some ⟨p⟩ }
   | "--scope" :: t :: rest, a => parseVerifyArgs rest { a with scope := a.scope.push t }
+  | "--coverage" :: p :: rest, a => parseVerifyArgs rest { a with coverage? := some ⟨p⟩ }
   | "--max-rounds" :: n :: rest, a => match n.toNat? with
     | some k => if k == 0 then .error "`--max-rounds` takes a number of rounds of at least 1"
       else parseVerifyArgs rest { a with maxRounds? := some k }
@@ -1974,7 +2080,10 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   let a ← IO.ofExcept <| parseVerifyArgs args {}
   let some manifestPath := a.manifest? | throw <| IO.userError "`verify` needs `--manifest <manifest.json>`"
   let some reportPath := a.report? | throw <| IO.userError "`verify` needs `--report <report.json>`"
-  let some outPath := a.out? | throw <| IO.userError "`verify` needs `--out <verify.json>`"
+  let outPath : FilePath ← match a.out?, a.coverage? with
+    | some p, _ => pure p
+    | none, some _ => pure ⟨""⟩
+    | none, none => throw <| IO.userError "`verify` needs `--out <verify.json>`, or `--coverage <coverage.json>`"
   -- The manifest's modules, which the build graph takes besides those the libraries and executables give
   let manifestBytes ← IO.FS.readBinFile manifestPath
   let entries ← IO.ofExcept <| modulesOf "manifest" manifestPath (← readJsonFile "manifest" manifestPath)
@@ -2086,6 +2195,17 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     unless modOf.contains m do throw <| IO.userError s!"the build graph has no module {m}, which the report edits"
   let custom : Array (Name × Name) := ws.facetConfigs.foldl (init := #[]) fun acc k cfg =>
     if initFacetConfigs.contains k || !cfg.buildable then acc else acc.push (cfg.kind, dropNamePrefix k cfg.kind)
+  -- `--coverage`: what a run scoped to each library could verify, and nothing built
+  if let some covPath := a.coverage? then
+    let cov ← coverage ws graph0 editedReport custom (if a.scope.isEmpty then #[] else a.scope ++ a.targets)
+    IO.FS.writeFile covPath (cov.compress ++ "\n")
+    if let .ok (.arr rs) := cov.getObjVal? "rows" then
+      for r in rs do
+        let get (k : String) : String := (r.getObjValD k).compress
+        IO.println s!"usage-imports verify: coverage {get "scope"}: {get "modules"} modules, cone {get "cone"}, \
+          {get "inside"} proposals inside, blocked by {get "blocked"}, {get "opaqueOutside"} opaque outside; \
+          verifiable {get "verifiable"}, {get "verifiableIfLibByImportOnly"} if a library counted only by import"
+    return 0
   -- In a scoped run, a proposal whose module has any dependent outside the scope is `unverified`, never verified:
   -- the scope's builds do not build or compare that dependent
   let mut scopeOut : Std.HashMap Name String := {}

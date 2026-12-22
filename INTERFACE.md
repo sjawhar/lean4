@@ -122,7 +122,8 @@ each proposal by building. It has three steps:
 - `lake usage-imports verify --manifest <manifest.json> --report <report.json> --out <verify.json>
   [--plant <module>] [--max-rounds <n>] [--scope <target> ...] [<target> ...]` builds the Lake workspace it runs in
   with and without the report's proposals, compares every output, and writes which proposals hold, with the digests
-  of every module it built.
+  of every module it built. With `--coverage <coverage.json>` in place of `--out`, it builds nothing and writes, for
+  each library of the root package taken as the scope, what a scoped run could verify (step 15).
 
 `project` and `analyze` read records only: they read no `.olean` of the analyzed tree and run no build. Their
 proposals are candidates; `verify` is the check that a proposal changes nothing the build produces but the edited
@@ -631,6 +632,18 @@ verified (exit 2, naming the module, before anything is written).
       links the module's object code, which a removed import changes, so the proposal is dropped, not verified (the
       Lake test `usageImportsVerify`, case scope-exe-inside).
     - Without `--scope`, the build graph and the builds are the whole root package's, as steps 1 and 2 say.
+15. `--coverage <coverage.json>` (in place of `--out`) builds nothing but, as step 1 says, the targets that generate
+    a missing source, and edits nothing. It reads the build graph of the whole workspace and the report, and writes
+    one row per library of the root package taken as the scope (`@/<lib>`), and one more for the `--scope` specs
+    (with the targets given) when there are any: `scope` (the specs), `modules` (the scope's), `targets`, `cone` (the
+    modules of the scope whose closure holds a proposal inside it), `inside` (the proposals whose module the scope
+    holds), `blocked` (how many of those have a dependent outside the scope of each kind: `module`, `lean_lib`,
+    `lean_exe`, step 14), `opaqueOutside` (the opaque dependents outside the scope, which a scoped run traces; this mode
+    traces none), `verifiable` (the proposals inside with no module, library or executable dependent outside: what a
+    scoped run verifies at most, if every trace clears them and every build passes), and
+    `verifiableIfLibByImportOnly` (the same, but counting a library outside the scope only through a module of it
+    that imports the edited module, not by holding it: a hypothetical rule, which `verify` does not apply). The file
+    also gives `modules` (of the whole graph) and `edited`. It prints one line per row, and exits 0.
 
 The build graph gives the cone and the blame: an importer of an edited module that the manifest leaves out, or that
 only another library's or an executable's root reaches, is built and compared all the same (the Lake tests
