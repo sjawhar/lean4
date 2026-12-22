@@ -102,8 +102,12 @@ public structure Settings where
   /-- `LAKE_RESIDENT_TURN_DELAY_MS`: test setting, milliseconds a build waits once it holds the process's turn,
   before it sets the `building` phase; unset adds no wait. -/
   turnDelayMs : Nat
-  /-- `LAKE_RESIDENT_IDLE_LOG`: test setting, the file to which the process appends its idle exit's decision. -/
+  /-- `LAKE_RESIDENT_IDLE_LOG`: test setting, the file to which the process appends its exit's decision, at the idle
+  deadline or at the build cap. -/
   idleLog? : Option FilePath
+  /-- `LAKE_RESIDENT_MAX_BUILDS`: the builds that a process serves, its first included, before it exits at the end of
+  the last one's keep; at least 1. -/
+  maxBuilds : Nat
   /-- `LAKE_RESIDENT_WATCH`: `0` turns the watch and the kept results off (S12). -/
   watch : Bool
   /-- `LAKE_RESIDENT_WATCH_MAX_NAMED`: the paths named since the last build above which the watch falls back. -/
@@ -118,6 +122,8 @@ public def defaultGuardPercent : Nat := 75
 public def defaultMemoryMargin : Nat := 1073741824
 public def defaultMeminfo : FilePath := "/proc/meminfo"
 public def defaultWatchMaxNamed : Nat := 100000
+/-- The build cap: the builds that one process served in the soak, its first and the 80 after it. -/
+public def defaultMaxBuilds : Nat := 81
 
 public def Settings.read : BaseIO Settings := do
   let dir ← match ← envPath? "LAKE_RESIDENT_DIR" with
@@ -135,6 +141,7 @@ public def Settings.read : BaseIO Settings := do
     hashPieceDelayMs := (← envNat? "LAKE_RESIDENT_HASH_PIECE_DELAY_MS").getD 0
     turnDelayMs := (← envNat? "LAKE_RESIDENT_TURN_DELAY_MS").getD 0
     idleLog? := ← envPath? "LAKE_RESIDENT_IDLE_LOG"
+    maxBuilds := max 1 ((← envNat? "LAKE_RESIDENT_MAX_BUILDS").getD defaultMaxBuilds)
     watch := (← IO.getEnv "LAKE_RESIDENT_WATCH") != some "0"
     watchMaxNamed := (← envNat? "LAKE_RESIDENT_WATCH_MAX_NAMED").getD defaultWatchMaxNamed
   }
@@ -174,6 +181,7 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_DIR", (← defaultDir).toString),
     ("LAKE_RESIDENT_IDLE", toString defaultIdleSecs),
     ("LAKE_RESIDENT_POD_MAX", toString defaultPodMax),
+    ("LAKE_RESIDENT_MAX_BUILDS", toString defaultMaxBuilds),
     ("LAKE_RESIDENT_POD_DIR", (← defaultPodRoot).toString),
     ("LAKE_RESIDENT_MEMORY_SHARE", ""),
     ("LAKE_RESIDENT_GUARD_PERCENT", toString defaultGuardPercent),
@@ -207,6 +215,7 @@ public def configLines : BaseIO (Array String) := do
     let some value ← IO.getEnv name | return s!"{name}={dflt} (default)"
     let value :=
       if name == "LAKE_RESIDENT_POD_MAX" then toString settings.podMax
+      else if name == "LAKE_RESIDENT_MAX_BUILDS" then toString settings.maxBuilds
       else if name == "LAKE_RESIDENT_POD_DIR" then podDir
       else value
     return s!"{name}={value} (environment)"
@@ -308,6 +317,11 @@ public structure Record where
   idleSince : Nat
   /-- The start, by the wall clock (milliseconds). -/
   startedAt : Nat
+  /-- The builds that the process has served, the one it runs included. -/
+  builds : Nat := 0
+  /-- `LAKE_RESIDENT_MAX_BUILDS`: the process exits at the end of the keep of the build at which `builds` reaches
+  it. -/
+  buildCap : Nat := 0
   /-- The watch's last setup time in milliseconds (`watchSetupMs`), once the watch has been set up. -/
   watchSetupMs? : Option Nat := none
   deriving Inhabited
@@ -325,7 +339,8 @@ public def Record.toJson (r : Record) (sha256s : Array (Option String) := #[]) (
     ("startTime", Lean.toJson r.startTime), ("workspace", Json.str r.workspace),
     ("keyHash", Json.str r.keyHash), ("lakeBuild", lakeBuildJson r.lakeBuild sha256s),
     ("port", Lean.toJson r.port), ("state", Json.str r.state), ("idleSince", Lean.toJson r.idleSince),
-    ("startedAt", Lean.toJson r.startedAt), ("memory", memory)
+    ("startedAt", Lean.toJson r.startedAt), ("builds", Lean.toJson r.builds), ("buildCap", Lean.toJson r.buildCap),
+    ("memory", memory)
   ] ++ Json.opt "watchSetupMs" r.watchSetupMs?
 
 /-- Reads a record. A record of another format gives its `format`, `workspace` and `pid` alone. -/
@@ -346,6 +361,8 @@ public def Record.fromJson? (j : Json) : Except String Record := do
     state := ← j.getObjValAs? String "state"
     idleSince := (j.getObjValAs? Nat "idleSince").toOption.getD 0
     startedAt := (j.getObjValAs? Nat "startedAt").toOption.getD 0
+    builds := (j.getObjValAs? Nat "builds").toOption.getD 0
+    buildCap := (j.getObjValAs? Nat "buildCap").toOption.getD 0
     watchSetupMs? := (j.getObjValAs? Nat "watchSetupMs").toOption
   }
 

@@ -1707,10 +1707,12 @@ def runLake (args : List String) (oneShot : Bool)
     (resident? : Option Resident.BuildHooks := none) : BaseIO ExitCode :=
   try inline <| (lake).run args oneShot resident? finally shutdownRemote
 
-/-- Prints the reply of `lake resident status`: the counts, the watch and its named paths where not off, then the
-last finished memory read's count and timing. -/
+/-- Prints the reply of `lake resident status`: the counts with the builds served and the build cap, the watch and its
+named paths where not off, then the memory reads' count and the timing of the read that started last of those that
+have ended. -/
 def printStatus (reply : Resident.StatusReply) : BaseIO Unit := do
-  discard <| (IO.println s!"jobResults={reply.jobResults} storeEntries={reply.storeEntries}").toBaseIO
+  discard <| (IO.println s!"jobResults={reply.jobResults} storeEntries={reply.storeEntries} \
+    builds={reply.builds} buildCap={reply.buildCap}").toBaseIO
   if let some watch := reply.watch? then
     unless watch == "off" do
       discard <| (IO.println s!"watch={watch} named={reply.named}").toBaseIO

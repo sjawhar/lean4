@@ -716,7 +716,7 @@ rstatus() {
 }
 # status_counts: the first line of ST_OUT as `<jobResults> <storeEntries>`, or nothing
 status_counts() {
-  if [[ $(head -n 1 <<<"$ST_OUT") =~ ^jobResults=([0-9]+)\ storeEntries=([0-9]+)$ ]]; then
+  if [[ $(head -n 1 <<<"$ST_OUT") =~ ^jobResults=([0-9]+)\ storeEntries=([0-9]+)\ builds=[0-9]+\ buildCap=[0-9]+$ ]]; then
     echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
   fi
 }
@@ -1623,6 +1623,11 @@ retired_drain() {
   # The hold exists before the process starts: a drain checks it once, before its reads, so a hold made later leaves a
   # drain already past that check free to read the backlog
   touch "$CASE_DIR/hold"
+  # The first build reads the sources more than 2 s after their copy, so that it records their stamps
+  # (`maySourceStamp`) and no later build writes `.lake/build/source.stamps`: the reload's write there lands under the
+  # retired watches, 4 events where it records nothing and 7 where it records the stamps, as a reload 2 s after the copy
+  # does
+  sleep 2.5
   warm --
   settle
   # Distinct new files give distinct events (IN_CREATE, IN_CLOSE_WRITE, then IN_DELETE), which the kernel does not
@@ -2951,7 +2956,7 @@ case_off() {
   fi
   rstatus
   if ! resident_on; then status_off; return 0; fi
-  [ "$ST_EXIT" = 0 ] && [ "${ST_OUT%%$'\n'*}" = 'jobResults=0 storeEntries=0' ] ||
+  [ "$ST_EXIT" = 0 ] && [[ ${ST_OUT%%$'\n'*} =~ ^jobResults=0\ storeEntries=0\ builds=[0-9]+\ buildCap=[0-9]+$ ]] ||
     fail "$CASE: with the watch off, status between builds must print jobResults=0 storeEntries=0 first"
   [[ ${ST_OUT#*$'\n'} =~ ^memoryReads=[0-9]+\ memoryReadAtMs=[0-9]+\ memoryReadMs=[0-9]+$ ]] ||
     fail "$CASE: status must finish with its memory read counts and times: $ST_OUT"

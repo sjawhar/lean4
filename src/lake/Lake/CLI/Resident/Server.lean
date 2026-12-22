@@ -125,6 +125,11 @@ structure Status where
   /-- The build clients that wait for the turn, each from its first failed try (`awaitTurn`) to the step that sets
   `building` for it (`handle`). Only the hash reads it (`holdsHash`): idle, exit and `clients` do not. -/
   waiting : Nat := 0
+  /-- The builds that the process has admitted (`handle`), the one that runs included. -/
+  builds : Nat := 0
+  /-- Set under this lock, with `exiting`, once the keep of the build that reached the cap (`Server.buildCap`) has
+  ended: the process exits once no client is served (`exitAtCap`). -/
+  capped : Bool := false
 
 /-- Whether the hash waits before its next piece (`beforeHashPiece`): a build runs or frees what it held, or a build
 client waits for the turn, so that the hash reads no piece between a build and the one queued behind it. -/
@@ -148,7 +153,9 @@ structure HeldState where
   /-- The kept store of the last build, between builds, where the watch is on (`Reuse.endBuild`). -/
   keptStore? : Option (IO.Ref BuildStore) := none
 
-/-- The last finished memory read and its live status counters, published together after the read ends. -/
+/-- The finished memory read that started last and the live status counters, published together after a read ends.
+Before the first read ends, the reading is the one that the limit alone gives (`pendingReading`), with no read
+counted. -/
 structure MemoryState where
   reading : MemoryReading
   reads : Nat
@@ -159,6 +166,16 @@ def MemoryState.read (settings : MemorySettings) : BaseIO MemoryState := do
   let readAtMs ← IO.monoMsNow
   let reading ← Resident.readMemory settings
   return {reading, reads := 1, readAtMs, readMs := (← IO.monoMsNow) - readAtMs}
+
+/-- Reads the pod's memory and publishes the finished reading in `memory`, its count, start and length in one step.
+Reads overlap where one takes a second or more: one that ends after a read that started later is counted, but the later
+one's reading stays. -/
+def readMemoryInto (memory : Std.Mutex MemoryState) (settings : MemorySettings) : BaseIO MemoryReading := do
+  let sample ← MemoryState.read settings
+  memory.atomically <| modify fun prev =>
+    let reads := prev.reads + 1
+    if sample.readAtMs ≥ prev.readAtMs then {sample with reads := reads} else {prev with reads := reads}
+  return sample.reading
 
 /-- Where the hash of the Lake build's files is (`lake resident status --hash`). -/
 inductive HashState where
@@ -214,6 +231,9 @@ structure Server where
   turnDelayMs : Nat
   /-- `LAKE_RESIDENT_IDLE_LOG`. -/
   idleLog? : Option FilePath
+  /-- `LAKE_RESIDENT_MAX_BUILDS`: the builds that the process serves before it exits at the end of the last one's
+  keep. -/
+  buildCap : Nat
   hash : Std.Mutex HashProgress
   sigterm : IO.Promise Int
   status : Std.Mutex Status
@@ -234,7 +254,8 @@ structure Server where
   /-- The process's own standard error, which no client's build writes to. -/
   stderr : IO.FS.Stream
   memorySettings : MemorySettings
-  /-- The last finished memory read, with counters that only the live status reply gives. -/
+  /-- The memory read that started last of those that have ended, with counters that only the live status reply gives
+  (`MemoryState`). -/
   memory : Std.Mutex MemoryState
   /-- Kept open for the process's life: their handles hold the lock and the signal handler. -/
   lockHandle : IO.FS.Handle
@@ -242,12 +263,12 @@ structure Server where
 
 def Server.me (st : Server) : ProcId := {pid := st.pid, startTime := st.startTime}
 
-def Server.writeRecord (st : Server) (phase : Phase) (idleSince : Nat) : IO Unit := do
+def Server.writeRecord (st : Server) (phase : Phase) (idleSince builds : Nat) : IO Unit := do
   let sha256s := (← st.hash.atomically get).sha256s
   let r : Record := {
     format, id := st.id, pid := st.pid, startTime := st.startTime, workspace := st.workspace
     keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state := phase.recordState
-    idleSince, startedAt := st.startedAt, watchSetupMs? := ← st.reuse.setupMs?
+    idleSince, startedAt := st.startedAt, builds, buildCap := st.buildCap, watchSetupMs? := ← st.reuse.setupMs?
   }
   Resident.writeRecord st.pfx (r.toJson sha256s (← st.memory.atomically get).reading.toJson)
 
@@ -303,6 +324,20 @@ def Server.exitIfDue (st : Server) (checkFiles memoryOver : Bool) : IO Unit := d
     st.reuse.stopBackground
     shutdown st.pfx st.id
 
+/-- Appends an exit's decision to `LAKE_RESIDENT_IDLE_LOG`, where set: the origin and period of the idle deadline, the
+decision's time by the monotonic clock, and `reason`, `idle` (`idleLoop`) or `cap` (`endBuild`). -/
+def Server.logExit (st : Server) (reason : String) (origin now : Nat) : BaseIO Unit := do
+  if let some log := st.idleLog? then
+    appendLogLine log <| Json.mkObj [("pid", toJson st.pid), ("startTime", toJson st.startTime),
+      ("originMs", toJson origin), ("periodMs", toJson st.idleMs), ("decidedAtMs", toJson now),
+      ("reason", Json.str reason)]
+
+/-- Exits once the process has reached its cap (`Status.capped`) and no client is served: each build client that
+waited for the turn has had its `mismatch` frame. -/
+def Server.exitAtCap (st : Server) : IO Unit := do
+  let s ← st.status.atomically get
+  if s.capped && s.clients == 0 then shutdown st.pfx st.id
+
 /-- The deadline has its own worker: neither maintenance nor a completed build's cleanup may postpone it.
 Origins only advance, so sleeping to an older deadline is safe. Even another exit's background join cannot
 disarm this deadline; every wake rechecks the status. -/
@@ -316,9 +351,7 @@ partial def Server.idleLoop (st : Server) : IO Unit := do
       if delay == 0 then set {s with exiting := true}
       return (delay, s.idleSince, now))
   if delay == 0 then
-    if let some log := st.idleLog? then
-      appendLogLine log <| Json.mkObj [("pid", toJson st.pid), ("startTime", toJson st.startTime),
-        ("originMs", toJson origin), ("periodMs", toJson st.idleMs), ("decidedAtMs", toJson now)]
+    st.logExit "idle" origin now
     discard st.reuse.requestStop
     shutdown st.pfx st.id
   else
@@ -336,14 +369,23 @@ def Server.exitIfOrphaned (st : Server) : IO Unit :=
     let some alive := s.clientAlive? | return
     unless ← alive.get do shutdown st.pfx st.id
 
-/-- Reads the pod's memory and publishes the finished reading, its count, start and length in one step. -/
+/-- Reads the pod's memory (`readMemoryInto`) unless a build runs or frees what it held (`Phase`), whose jobs the read
+would compete with; whether the reading has reached the share, `false` where it does not read. No exit acts on a
+reading during a build (`exitIfDue`), and a build's end reads after the build has released the turn, unless the next
+build has been admitted (`handle`). -/
 def Server.readMemory (st : Server) : BaseIO Bool := do
-  let sample ← MemoryState.read st.memorySettings
-  st.memory.atomically (modify fun prev => {sample with reads := prev.reads + 1})
-  return sample.reading.over
+  if (← st.status.atomically get).phase != .idle then return false
+  return (← readMemoryInto st.memory st.memorySettings).over
 
-/-- Fixed 500 ms deadlines for the drain (rule 3) and exit checks; every second deadline reads the pod's memory,
-also during a build. Late work never moves the following deadlines. -/
+/-- Writes the record in the current phase, under the status lock, unless an exit is decided (`Status.exiting`): the
+end of the process's first memory read gives the record its reading so (`serve`). -/
+def Server.rewriteRecord (st : Server) : BaseIO Unit :=
+  discard <| (show IO Unit from st.status.atomically do
+    let s ← get
+    unless s.exiting do st.writeRecord s.phase s.idleSince s.builds).toBaseIO
+
+/-- Fixed 500 ms deadlines for the drain (rule 3) and exit checks; every second deadline reads the pod's memory where no
+build runs or frees what it held (`readMemory`). Late work never moves the following deadlines. -/
 partial def Server.timerLoop (st : Server) (deadline : Nat) (readNext := false) : IO Unit := do
   let now ← IO.monoMsNow
   if now < deadline then IO.sleep (deadline - now).toUInt32
@@ -1063,7 +1105,7 @@ def Server.markFreeing (st : Server) : BaseIO Unit := do
     if s.exiting then return
     set {s with phase := .freeing}
     -- The origin must be readable even if cleanup never finishes.
-    discard <| (st.writeRecord .freeing s.idleSince).toBaseIO
+    discard <| (st.writeRecord .freeing s.idleSince s.builds).toBaseIO
 
 /--
 The SHA-256 of the Lake build's file `f`, given only where the file's identity just before the open and
@@ -1102,7 +1144,7 @@ def Server.writeDigests (st : Server) (sha256s : Array (Option String)) : IO Boo
   st.status.atomically do
     let s ← get
     if s.phase != .idle || s.exiting then return false
-    st.writeRecord .idle s.idleSince
+    st.writeRecord .idle s.idleSince s.builds
     return true
 
 /--
@@ -1132,7 +1174,7 @@ def Server.markIdle (st : Server) : BaseIO Unit := do
     if s.exiting then return
     set {s with phase := .idle, clientAlive? := none}
     st.idleChanged.notifyAll
-    discard <| (st.writeRecord .idle s.idleSince).toBaseIO
+    discard <| (st.writeRecord .idle s.idleSince s.builds).toBaseIO
   st.startHash
 
 /-- The number of entries of `store`. -/
@@ -1170,7 +1212,9 @@ value that `processState` classes `reset` the value of a new process, with the p
 error in place of the client's, and gives the freed pages back to the system (`releasePoolMemory`,
 on this thread too, which ran the build's driver), unless a build that comes stopped the keep. A store that a job of
 the build filled again stays counted: the process then gives no pages back, runs no other build (`serveBuild`) and
-exits once its clients have their answers. Then moves the process back to `idle`.
+exits once its clients have their answers. Then moves the process back to `idle`. After the keep of the build that
+reached the cap (`Server.buildCap`) it does none of that: it decides the process's exit (`Status.capped`), which then
+publishes nothing more.
 -/
 def Server.endBuild (st : Server) : BaseIO Unit := do
   let held ← st.held.atomically get
@@ -1183,6 +1227,16 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
     return (keptStore?, ← held.stores.filterM fun store => do return storeSize (← store.get) > 0)
   let (keptStore?, left) ← IO.wait freeing
   st.held.atomically (set ({stores := left, keptStore?} : HeldState))
+  let cap? : Option (Nat × Nat) ← st.status.atomically do
+    let s ← get
+    unless s.builds ≥ st.buildCap && !s.exiting do return none
+    set {s with exiting := true, capped := true}
+    st.idleChanged.notifyAll
+    return some (s.idleSince, ← IO.monoMsNow)
+  if let some (origin, now) := cap? then
+    st.logExit "cap" origin now
+    discard st.reuse.requestStop
+    return
   -- The build that stopped the keep waits only for the stop and the drop (rule 10): it resets the process's state
   -- itself (`handling`), and its own end gives the pages back
   let stopped ← st.reuse.keepStopped
@@ -1195,7 +1249,7 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
     st.reuse.startBackground (resetProcessState st.stderr) releasePoolMemory do
       discard <| (show IO Unit from st.status.atomically do
         let s : Status ← get
-        if s.phase == .idle && !s.exiting then st.writeRecord .idle s.idleSince).toBaseIO
+        if s.phase == .idle && !s.exiting then st.writeRecord .idle s.idleSince s.builds).toBaseIO
 
 /--
 What `lake resident status` reports of `held`: how many jobs of its stores, of its kept store and of
@@ -1215,9 +1269,9 @@ def HeldState.counts (held : HeldState) : BaseIO (Nat × Nat) := do
   return (jobResults, storeEntries)
 
 /-- Answers a status query: reads its `status` frame, with the paths to place (`place`), and sends the
-counts of what the process holds (`HeldState.counts`), the hash's state and reads (`HashProgress`) and
-the watch's fields (`Reuse.statusFields`), with no build's turn and no change to the process but the
-watch's drain. -/
+counts of what the process holds (`HeldState.counts`), the builds it has admitted and its cap (`Status.builds`,
+`Server.buildCap`), the hash's state and reads (`HashProgress`) and the watch's fields (`Reuse.statusFields`), with no
+build's turn and no change to the process but the watch's drain. -/
 def Server.answerStatus (st : Server) (conn : Conn) : IO Unit := do
   let some (type, payload) ← conn.readFrame? (some 10000) | return
   unless type == Frame.status do return
@@ -1226,8 +1280,10 @@ def Server.answerStatus (st : Server) (conn : Conn) : IO Unit := do
   let watch ← st.reuse.statusFields place
   let memory ← st.memory.atomically get
   let hash ← st.hash.atomically get
+  let builds := (← st.status.atomically get).builds
   conn.send <| jsonFrame Frame.status <| Json.mkObj <| [
     ("jobResults", toJson jobResults), ("storeEntries", toJson storeEntries),
+    ("builds", toJson builds), ("buildCap", toJson st.buildCap),
     ("memoryReads", toJson memory.reads), ("memoryReadAtMs", toJson memory.readAtMs),
     ("memoryReadMs", toJson memory.readMs), ("hash", Json.str hash.state.name),
     ("hashPieces", toJson hash.pieces)] ++ watch
@@ -1327,14 +1383,16 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
           let s ← get
           if s.exiting then return false
           let prev ← handler.swap HandlerState.serving
-          set {s with phase := .building, waiting := if prev == HandlerState.waiting then s.waiting - 1 else s.waiting}
+          set {s with
+            phase := .building, builds := s.builds + 1
+            waiting := if prev == HandlerState.waiting then s.waiting - 1 else s.waiting}
           st.idleChanged.notifyAll
           return true
         if admitted then
           try
             st.status.atomically do
               let s ← get
-              st.writeRecord .building s.idleSince
+              st.writeRecord .building s.idleSince s.builds
             st.serveBuild conn req generation
           finally
             if (← st.status.atomically get).phase == .building then st.markFreeing
@@ -1344,12 +1402,16 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
               modify fun s => {s with completedClients := s.completedClients + 1}
               st.idleChanged.notifyAll
             st.endBuild
+        else
+          -- An exit is decided, which a welcomed client can meet only at the cap: it starts a new process
+          conn.send (st.mismatch "exiting")
       finally
         st.turn.unlock
     catch _ => pure ()
     finally
       st.leave (← handler.get)
   | _ => pure ()
+  st.exitAtCap
   -- A build that ends with `AnonPages` at the share: the process exits once its clients have their answers
   if ← st.readMemory then st.status.atomically (modify fun s => {s with exitRequested := true})
   st.exitIfDue (checkFiles := false) (memoryOver := false)
@@ -1370,7 +1432,9 @@ Runs the resident process of id `id`, which a client reserved in the pod registr
 identity in its private record, takes `<id>.lock` and checks the reservation: where it is missing,
 expired or retiring, the process exits without loading. It then listens on a port of `127.0.0.1`,
 writes the cookie and its endpoint, waits until a client admits it, and only then serves builds. It
-reads the registry and never writes it or takes `pod.lock`.
+reads the registry and never writes it or takes `pod.lock`. Its record carries from its first write the
+reading that the memory limit alone gives (`pendingReading`); its first read of `/proc/meminfo` starts once the
+endpoint is written, and its end gives the record that read (`Server.rewriteRecord`).
 -/
 public def serve (id : String) (driver : Driver) : IO UInt32 := do
   let settings ← Settings.read
@@ -1384,12 +1448,13 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   let some info ← procInfo? pid | return 1
   let me : ProcId := {pid, startTime := info.startTime}
   let memorySettings ← MemorySettings.read
-  let memory ← Std.Mutex.new (← MemoryState.read memorySettings)
+  let memory ← Std.Mutex.new ({reading := ← pendingReading memorySettings, reads := 0, readAtMs := 0, readMs := 0} :
+    MemoryState)
   let lakeBuild ← lakeBuildFiles
   let startedAt ← wallMs
   let record (port : Nat) : Record := {
     format, id, pid, startTime := me.startTime, workspace := entry.workspace, keyHash := entry.keyHash
-    lakeBuild, port, state := "starting", idleSince := 0, startedAt
+    lakeBuild, port, state := "starting", idleSince := 0, startedAt, buildCap := settings.maxBuilds
   }
   writeRecord pfx ((record 0).toJson #[] (← memory.atomically get).reading.toJson)
   let lockHandle ← IO.FS.Handle.mk (lockFile pfx) .append
@@ -1398,7 +1463,9 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     return e.phase == "reserved" && (← IO.monoMsNow) < e.deadline + grace
   let some e ← readPodRecord? pdir id | shutdown pfx id
   unless ← holds e 0 do shutdown pfx id
-  let signalHandler ← Signal.mk 15 false
+  -- Repeating: a one-shot handler gives `SIGTERM` back its default action once it fires, so a second stop of the
+  -- process, which clients send to a victim whose record still reads `idle`, would end a build that the first deferred
+  let signalHandler ← Signal.mk 15 true
   let sigterm ← signalHandler.next
   let listener ← TCP.Socket.new
   listener.bind (.v4 {addr := .ofParts 127 0 0 1, port := 0})
@@ -1412,19 +1479,23 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   IO.FS.writeFile cookieTmp cookie
   IO.FS.rename cookieTmp secretPath
   writeRecord pfx ((record port).toJson #[] (← memory.atomically get).reading.toJson)
+  let firstRead ← BaseIO.asTask (prio := .dedicated) (readMemoryInto memory memorySettings)
+  -- From 2 ms, doubled up to 20 ms: a prompt admission is seen at once, and a long wait looks 50 times a second
+  let mut pollMs := 2
   repeat
     if ← sigterm.isResolved then shutdown pfx id
     let some e ← readPodRecord? pdir id | shutdown pfx id
     if e.phase == "admitted" && e.server? == some me then break
     unless ← holds e admissionGraceMs do shutdown pfx id
-    IO.sleep 20
+    IO.sleep pollMs.toUInt32
+    pollMs := min (pollMs * 2) 20
   let now ← IO.monoMsNow
   let st : Server := {
     podRoot := pdir, secretPath, pfx, id, pid, startTime := me.startTime, port, workspace := entry.workspace
     keyHash := entry.keyHash, cookie, idleMs := settings.idleSecs * 1000, startedAt
     buildLockOff := ← isBuildLockDisabled
     lakeBuild, hashPieceDelayMs := settings.hashPieceDelayMs, hash := ← Std.Mutex.new {}, sigterm
-    turnDelayMs := settings.turnDelayMs, idleLog? := settings.idleLog?
+    turnDelayMs := settings.turnDelayMs, idleLog? := settings.idleLog?, buildCap := settings.maxBuilds
     status := ← Std.Mutex.new {idleSince := now}, idleChanged := ← Std.Condvar.new
     turn := ← Std.BaseMutex.new, held := ← Std.Mutex.new {}, kept := ← IO.mkRef none
     watched := ← IO.mkRef #[], missedHandover := ← IO.mkRef false, reuse := ← Reuse.new settings, driver
@@ -1432,7 +1503,8 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     memorySettings, memory, lockHandle, signalHandler
   }
   st.watched.set (← snapshot st.watchedFiles)
-  st.writeRecord .idle now
+  st.writeRecord .idle now 0
+  discard <| BaseIO.mapTask (t := firstRead) (prio := .dedicated) fun _ => st.rewriteRecord
   discard <| IO.mapTask (t := sigterm.result?) fun _ => st.exitIfOrphaned
   discard <| IO.asTask (prio := .dedicated) (st.timerLoop (now + 500))
   discard <| IO.asTask (prio := .dedicated) st.idleLoop

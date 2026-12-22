@@ -131,7 +131,7 @@ status_zero() {
   if ! resident_on; then
     [ "$ST_EXIT" = 1 ] && [ -z "$ST_OUT" ] || fail "$CASE: with the process off, status must exit 1 and print nothing"
   else
-    [ "$ST_EXIT" = 0 ] && [ "${ST_OUT%%$'\n'*}" = 'jobResults=0 storeEntries=0' ] ||
+    [ "$ST_EXIT" = 0 ] && [[ ${ST_OUT%%$'\n'*} =~ ^jobResults=0\ storeEntries=0\ builds=[0-9]+\ buildCap=[0-9]+$ ]] ||
       fail "$CASE: between builds, status must print jobResults=0 storeEntries=0 first"
     [[ ${ST_OUT#*$'\n'} =~ ^memoryReads=[0-9]+\ memoryReadAtMs=[0-9]+\ memoryReadMs=[0-9]+$ ]] ||
       fail "$CASE: status must finish with its memory read counts and times: $ST_OUT"
@@ -170,7 +170,8 @@ status_held() {
     [ "$ST_EXIT" = 1 ] && [ -z "$ST_OUT" ] ||
       held_fail "$1" "$CASE: with the process off, status must exit 1 and print nothing"
   else
-    [ "$ST_EXIT" = 0 ] && [[ ${ST_OUT%%$'\n'*} =~ ^jobResults=([0-9]+)\ storeEntries=([0-9]+)$ ]] ||
+    [ "$ST_EXIT" = 0 ] &&
+      [[ ${ST_OUT%%$'\n'*} =~ ^jobResults=([0-9]+)\ storeEntries=([0-9]+)\ builds=[0-9]+\ buildCap=[0-9]+$ ]] ||
       held_fail "$1" "$CASE: status did not answer while a build waited at its barrier"
     [ "${BASH_REMATCH[1]}" -gt 0 ] && [ "${BASH_REMATCH[2]}" -gt 0 ] ||
       held_fail "$1" "$CASE: the build holds a finished module, but status printed $ST_OUT"

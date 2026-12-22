@@ -34,6 +34,7 @@ explicit and default periods.
 
 `--feed-memory` supplies one FIFO read, recording a time before its contents can reach the reader.
 Together with the configured read delay, this gives an earliest completion for that actual read.
+It writes `<marker>.ready` just before its open of the FIFO, which waits for the reader.
 
 `--default-idle` reads `Settings.read` from the imported executable environment, so the config
 assertion compares the displayed default with the setting a resident process actually uses.
@@ -322,6 +323,7 @@ private def observeExit (pid startTime : Nat) (record gate decisionLog : FilePat
     IO.sleep 10
 
 private def feedMemory (fifo marker : FilePath) : IO UInt32 := do
+  IO.FS.writeFile (marker.addExtension "ready") ""
   let before ← IO.FS.withFile fifo .write fun handle => do
     let before ← IO.monoMsNow
     handle.putStr "MemTotal:        8388608 kB\nAnonPages:            0 kB\n"

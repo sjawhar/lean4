@@ -637,7 +637,9 @@ public def writeSites : Array (Name × WriteClass) := #[
   (`Lake.Resident.withPodLock, residentFile),
   (`Lake.Resident.removeLifecycleFile, residentFile),
   (`Lake.Resident.appendLogLine, residentFile),
-  (`Lake.Resident.appendWatchLog, .unstamped "the log of `LAKE_RESIDENT_WATCH_LOG`"),
+  (`Lake.Resident.appendBytes, .unstamped
+    "the log of `LAKE_RESIDENT_WATCH_LOG` and the keep's pending files beside it"),
+  (`Lake.Resident.PendingLog.remove, .unstamped "a keep's pending file beside the log of `LAKE_RESIDENT_WATCH_LOG`"),
   (`Lake.Resident.serve, residentFile)
 ]
 
@@ -677,11 +679,13 @@ public def checkOnlySites : Array (Name × CheckOnlyClass) := #[
   (`Lake.RemoteExec.call, .unreachable "callService, its only caller, refuses check-only mode before the request"),
   (`Lake.RemoteExec.sayHello, .unreachable
     "connect and probe say hello only on a bridge that spawnBridge just started; check-only mode refuses the spawn"),
+  (`Lake.Resident.PendingLog.remove, .unreachable "only the keep removes its pending file, not facet functions"),
   (`Lake.Resident.Server.reply, .unreachable
     "the server writes to a client's error stream at the end of that client's build; the check serves no client"),
+  (`Lake.Resident.appendBytes, .unreachable
+    "the watch, the check and the keep write the watch log and the keep's pending files, not facet functions"),
   (`Lake.Resident.appendLogLine, .unreachable
     "the client, the server protocol and the idle deadline write their logs, not facet functions"),
-  (`Lake.Resident.appendWatchLog, .unreachable "the watch and check drivers write their records, not facet functions"),
   (`Lake.Resident.ensurePrivateDir, .unreachable "resident admission prepares the private directory before any check"),
   (`Lake.Resident.ensureSecretRoot, .unreachable "resident admission prepares the secret directory before any check"),
   (`Lake.Resident.removeLifecycleFile, .unreachable
