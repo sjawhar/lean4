@@ -15,7 +15,9 @@ Changes:
   New section: Threat model. `verify --scope TARGET` (repeated) builds and compares only the closure of the given
   targets, and leaves `unverified` every proposal whose module has a dependent outside it (step 14); without
   `--scope`, nothing changes. A module whose source a target generates gets its source from a build of the targets
-  its library needs, no longer from a build of every target of the root package.
+  its library needs, no longer from a build of every target of the root package. Under `--scope`, each opaque target
+  outside the scope (custom target, external library, custom facet) is traced once (`LAKE_FETCH_TRACE`), and is a
+  dependent only of the edited modules its build fetched; an untraced one stays a dependent of every edited module.
 - Revision 19 (VerifyRedTeam's r18 findings: usage-imports-verify-r18-probes.json, -env.json, -hardlink.json and
   -breadth.json): `verify` runs each build under a python3 supervisor that kills whatever the build leaves running,
   and refuses the run when anything was left or when it cannot contain the build; it reads every file once more after
@@ -596,16 +598,29 @@ verified (exit 2, naming the module, before anything is written).
       their facets: any module of the workspace's whole local graph (as without a scope) that imports the edited
       module, directly or not, and is not in the scope; any `lean_lib` outside the scope one of whose modules is the
       edited module or imports it; any `lean_exe` outside the scope whose root is or imports it; and, because Lake
-      cannot see what their builds read, every custom target and every `extern_lib` outside the scope, and every
+      cannot see what their builds read, every custom target and every `extern_lib` outside the scope, every
       custom facet of a library, executable, external library or custom target outside the scope and every custom
-      package facet of a package not given whole, each counted as a dependent of every edited module. An
-      `input_file` or `input_dir` reads files, not a module's outputs, and is no dependent.
+      package facet of a package not given whole (the opaque dependents) — each a dependent of every edited module
+      that its trace holds. An `input_file` or `input_dir` reads files, not a module's outputs, and is no dependent.
+    - The trace of an opaque dependent: before the baseline, `verify` builds it once, alone (`lake build <spec>`,
+      usage cutoff and artifact cache off), with `LAKE_FETCH_TRACE` naming a file, to which Lake appends every module
+      one of whose facets the build fetches, but for the facets of its source (`input`, `lean`, `header`,
+      `imports`, `transImports`, `precompileImports`). A fetch of a module's outputs fetches its imports' in turn,
+      so the trace holds every module whose outputs the build read. The dependent counts for an edited module only
+      when its trace holds it. A build that fails leaves it untraced, and fail-closed: a dependent of every edited
+      module, its reason saying "(untraced: its build failed)". Traces are cached in
+      `.lake/usage-imports/fetch-trace/<commit>-<digest>.json`, by the workspace's git commit and the first 16
+      characters of the digest of the root package's configuration file, only in a checkout whose tracked files
+      match its commit; the verification lists each trace (`scope.traces`).
     - A proposal whose module has any dependent outside the scope, or whose module is not in the scope, is
       `unverified`, never verified: it is not edited, it carries no patch, and `apply` never writes it. Its reason
       names the first dependent and the count ("the module U.Out, outside the scope, depends on it (2 dependents
       outside the scope)"). Only a proposal every dependent of which lies inside the scope can be verified.
     - The verification names the scope (`scope`, section Output). A `--plant` module with a dependent outside the
       scope is refused (exit 2).
+    - An executable in the scope that links an edited module is built and compared like any target: its binary
+      links the module's object code, which a removed import changes, so the proposal is dropped, not verified (the
+      Lake test `usageImportsVerify`, case scope-exe-inside).
     - Without `--scope`, the build graph and the builds are the whole root package's, as steps 1 and 2 say.
 
 The build graph gives the cone and the blame: an importer of an edited module that the manifest leaves out, or that
@@ -675,7 +690,9 @@ halves` when nothing named a candidate (step 8). The verification file is writte
   (how many modules the scope holds), `targets` (`<package>/<target>`, sorted), `packages` (given whole), and
   `outside`, one entry per edited module the scope leaves `unverified`: `name`, `count` (its dependents outside the
   scope; 0 for a module the scope does not hold), `first` (`{"kind", "name"}`, or `null`), and `kinds` (the count by
-  kind: `module`, `lean_lib`, `lean_exe`, `extern_lib`, `target`, `facet`).
+  kind: `module`, `lean_lib`, `lean_exe`, `extern_lib`, `target`, `facet`); and `traces`, one entry per opaque
+  dependent: `name`, `kind`, `spec`, `modules` (how many modules its trace holds, or `null` when its build failed)
+  and `cached`.
 - `githash`: `Lean.githash` of the toolchain `verify` runs under, which built everything it compares.
 - `source`: the workspace's root directory (its real path), its git `HEAD` commit (`null` outside a git repository),
   and whether its tracked files differed from that commit when `verify` began (`git diff HEAD`). A pull request of a
