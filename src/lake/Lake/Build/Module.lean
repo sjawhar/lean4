@@ -2094,12 +2094,10 @@ Lake's terms (`ModuleReads.ofServiceRecord`), with what its request handed the a
 goes once read: the module's own record (`Module.readsFile`) is the one the outputs carry.
 -/
 def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleReads := do
-  let notRaw : Std.HashSet String := (handed.outputs ++ handed.sources ++ handed.imports).foldl (·.insert ·) {}
   -- The files whose raw bytes the key holds: the request's names but its declared outputs, the source's names and the
   -- imports' artifacts (keyed as imports: with the usage cutoff on, by their usage only)
-  let inputs := handed.names.filterMap fun (n, _) => if notRaw.contains n then none else some n
-  let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile inputs handed.imports handed.outputs handed.sysroot
-    handed.cutoff
+  let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile (handed.names.map (·.1)) handed.imports handed.outputs
+    handed.sysroot handed.cutoff (notRaw := handed.outputs ++ handed.sources ++ handed.imports)
   removeFileIfExists mod.serviceReadsFile
   -- As for a local compile (`Module.buildLean`): the first observation the key does not determine, by its spelling
   if let some (p, op) := reads.first? then
