@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+source ../common.sh
+
+# The red team's attacks on `lake usage-imports verify` (INTERFACE.md, section `verify`), one workspace each
+# (case.sh). Every case runs, whatever the others give, so that a run shows each one's verdict; any failure fails the
+# test.
+
+./clean.sh
+mkdir work
+
+CASES="executable glob-excluded omitted-root-import unbuilt-consumer custom-target module-facet diagnostics"
+CASES="$CASES file-output environment determinism patch mtime duplicate-rows"
+failed=""
+for c in $CASES; do
+  if bash ./case.sh "$c" > "work/$c.log" 2>&1; then
+    echo "case $c: ok"
+  else
+    echo "case $c: FAILED"
+    sed 's/^/  | /' "work/$c.log"
+    failed="$failed $c"
+  fi
+done
+if [ -n "$failed" ]; then
+  echo "FAILURE: the cases$failed failed"
+  exit 1
+fi
+echo "all cases ok"

@@ -801,6 +801,22 @@ test_status 2 usage-imports analyze --manifest gained.json --readsets rs-kept.js
   --readsets rs1.json --out gained-report.json
 test_cmd $FIX errors gained-report.json T.Top 'closure'
 
+# A module its library does not list (U.Mid, built as an import of U, the library's root), and an importer that only
+# a second library's root reaches and the manifest leaves out (V.Use reads `y` through U.Edge's import of T.Y): their
+# analyses, before any `verify` builds with the cutoff off
+UMODS="U.Leaf T.Y U.Mid U"
+test_cmd $FIX chunk chunkU.json $UMODS
+test_status 0 usage-imports project --manifest chunkU.json --out rsU.json
+test_cmd $FIX manifest u.json U.Mid,U $UMODS
+test_status 1 usage-imports analyze --manifest u.json --readsets rsU.json --out u-report.json
+test_cmd $FIX expect u-report.json findings 2 'U.Mid remove=T.Y keep=U.Leaf/U.Leaf/read' 'U keep=U.Mid/U.Mid/read'
+EMODS="T.Y U.Edge"
+test_cmd $FIX chunk chunkE.json $EMODS
+test_status 0 usage-imports project --manifest chunkE.json --out rsE.json
+test_cmd $FIX manifest e.json U.Edge $EMODS
+test_status 1 usage-imports analyze --manifest e.json --readsets rsE.json --out e-report.json
+test_cmd $FIX expect e-report.json findings 1 'U.Edge remove=T.Y'
+
 # A bad argument is exit 2, never 1 (findings)
 test_status 2 usage-imports analyze --manifest all.json --no-such-option
 test_status 2 usage-imports frobnicate
@@ -848,31 +864,18 @@ test_status 1 usage-imports verify --manifest unused.json --report unused-report
 test_cmd $FIX vexpect plant-verify.json dropped 'T.Unused remove=dropped' plant=detected determinism=ok
 test_cmd_fails grep -F usageImportsPlanted T/Unused.lean
 
-# The determinism control: T.Stamp's compile writes its time, so its outputs do not repeat, and nothing verifies
+# The determinism control: T.Stamp's compile writes its time, so its outputs differ between two builds of the same
+# sources, and no proposal whose cone holds it can be certified
 test_status 2 usage-imports verify --manifest stamp.json --report stamp-report.json --out stamp-verify.json \
   $(targets $STAMP)
-test_cmd $FIX vexpect stamp-verify.json invalid 'T.StampEdit remove=dropped' determinism=differs:T.Stamp
+test_cmd $FIX vexpect stamp-verify.json invalid 'T.StampEdit remove=invalid' determinism=differs:T.Stamp
 
-# A module its library does not list (U.Mid, built as an import of U, the library's root): `verify` finds it as Lake
-# does, and verifies dropping its unread import of T.Y
-UMODS="U.Leaf T.Y U.Mid U"
-test_cmd $FIX chunk chunkU.json $UMODS
-test_status 0 usage-imports project --manifest chunkU.json --out rsU.json
-test_cmd $FIX manifest u.json U.Mid,U $UMODS
-test_status 1 usage-imports analyze --manifest u.json --readsets rsU.json --out u-report.json
-test_cmd $FIX expect u-report.json findings 2 'U.Mid remove=T.Y keep=U.Leaf/U.Leaf/read' 'U keep=U.Mid/U.Mid/read'
+# U.Mid: `verify` finds it as Lake does, and verifies dropping its unread import of T.Y
 test_status 0 usage-imports verify --manifest u.json --report u-report.json --out u-verify.json +U
 test_cmd $FIX vexpect u-verify.json verified 'U.Mid remove=verified' 'U' determinism=ok
 
-# An importer that only a second library's root reaches, and that the manifest leaves out: V.Use reads `y` through
-# U.Edge's import of T.Y. The analysis, which does not see V.Use, proposes dropping it; `verify` builds V.Use, through
+# V.Use: the analysis, which does not see it, proposes dropping U.Edge's import of T.Y; `verify` builds V.Use, through
 # V's root, and drops the proposal, though its targets name U.Edge alone
-EMODS="T.Y U.Edge"
-test_cmd $FIX chunk chunkE.json $EMODS
-test_status 0 usage-imports project --manifest chunkE.json --out rsE.json
-test_cmd $FIX manifest e.json U.Edge $EMODS
-test_status 1 usage-imports analyze --manifest e.json --readsets rsE.json --out e-report.json
-test_cmd $FIX expect e-report.json findings 1 'U.Edge remove=T.Y'
 test_status 1 usage-imports verify --manifest e.json --report e-report.json --out e-verify.json +U.Edge
 test_cmd $FIX vexpect e-verify.json dropped 'U.Edge remove=dropped' determinism=ok
 test_cmd grep -F 'the outputs of V.Use differ (missing' e-verify.json

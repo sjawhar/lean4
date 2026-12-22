@@ -39,10 +39,18 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
       replace), `-C` drops C and `+X<C+D` adds X in place of C and D, and a carried C or a WHY `*` accepts any.
       Lists compare as sets.
   fixture.py vexpect VERIFICATION STATUS [ROW...]
-      Checks the output of `verify`: its version and status, that every digest in it is `<sha256>:<size>`, that its
-      rounds of removals come before its rounds of replacements, and each ROW: `MODULE remove=R replace=P` (each
-      `verified`, `dropped` or `none`; absent means `none`), `plant=detected`, `determinism=ok`, or
-      `determinism=differs:MODULE,...`.
+      Checks the output of `verify`: its version and status, that every digest in it is `<sha256>:<size>`, that it
+      records the environment and the inputs, that its rounds of removals come before its rounds of replacements, and
+      each ROW: `MODULE remove=R replace=P` (each `verified`, `dropped`, `invalid` or `none`; absent means `none`;
+      a verified edit carries its patch, a dropped or invalid one a reason), `plant=detected`, `determinism=ok`, or
+      `determinism=differs:OWNER,...` (a module, dotted, or a file's path).
+  fixture.py vrecord VERIFICATION NAME VALUE FILE
+      Checks that the output of `verify` records the inherited environment variable NAME with the digest of VALUE,
+      and the input FILE (a path relative to the workspace) with its digest.
+  fixture.py vapplied VERIFICATION
+      Checks that every patch of the output of `verify` is applied: the file it edits has its `after` digest.
+  fixture.py dup REPORT MODULE IMPORT
+      Adds to the report a second row of MODULE that removes IMPORT (dotted).
   fixture.py errors REPORT MODULE TEXT
       Checks that the read sets or the report at REPORT have an error row of MODULE (`-`: of no module) whose reason
       contains TEXT.
@@ -293,6 +301,10 @@ def check_row(r, spec):
     assert r['status'] == status, f'{mod}: status {r["status"]}, expected {status}'
 
 
+def owner(d):
+    return dotted(d['name']) if d.get('name') is not None else d['path']
+
+
 def vexpect(argv):
     v = json.load(open(argv[0]))
     assert v['version'] == 1, v['version']
@@ -304,22 +316,31 @@ def vexpect(argv):
     assert 'lean' in names and 'lake' in names, f'the toolchain digests lack lean or lake: {names}'
     for f in v['toolchain']['files']:
         assert digest_re.match(f['digest']), f
+    assert isinstance(v['environment']['lake'], list), v['environment']
+    assert isinstance(v['inputs']['files'], list), v['inputs']
+    for k in ('report', 'manifest'):
+        with open(v['inputs'][k]['path'], 'rb') as f:
+            assert digest(f.read()) == v['inputs'][k]['digest'], f'the verification binds another {k}: {v["inputs"][k]}'
     outputs = [m['outputs'] for m in v['baseline']['modules']] + \
         [m['outputs'] for r in v['rounds'] for m in r['built']]
     for o in outputs:
         for k, d in o.items():
-            assert k in ('olean', 'olean.private', 'olean.server', 'ilean', 'c', 'ir', 'ir.sig'), k
-            assert digest_re.match(d), f'not a digest: {d!r}'
+            assert digest_re.match(d), f'not a digest: {k}: {d!r}'
     kinds = [r['kind'] for r in v['rounds']]
     assert kinds == sorted(kinds, key=lambda k: k != 'removals'), f'rounds out of order: {kinds}'
     rows = {dotted(r['name']): r for r in v['rows']}
+    for r in v['rows']:
+        verified = 'verified' in (r['remove'], r['replace'])
+        assert (r['patch'] is not None) == verified, f'{dotted(r["name"])}: patch {r["patch"]}'
+        if verified:
+            assert digest_re.match(r['patch']['before']) and digest_re.match(r['patch']['after']), r['patch']
     for spec in argv[2:]:
         if spec == 'plant=detected':
             assert v['plant'] is not None and v['plant']['detected'], v['plant']
             print(f'ok plant {dotted(v["plant"]["module"])} detected in {v["plant"]["outputs"]}')
             continue
         if spec.startswith('determinism='):
-            got = sorted(dotted(d['name']) for d in v['determinism']['differ'])
+            got = sorted({owner(d) for d in v['determinism']['differ']})
             if spec == 'determinism=ok':
                 assert v['determinism']['build'] == 0 and not got, v['determinism']
             else:
@@ -334,10 +355,32 @@ def vexpect(argv):
         r = rows.get(mod)
         assert r is not None, f'no row of {mod}'
         assert (r['remove'], r['replace']) == (want['remove'], want['replace']), \
-            f'{mod}: remove {r["remove"]}, replace {r["replace"]} ({r["dropped"]}), expected {want}'
-        assert (r['dropped'] is None) == ('dropped' not in want.values()), r
-        print(f'ok {spec}' + (f' ({r["dropped"]})' if r['dropped'] else ''))
+            f'{mod}: remove {r["remove"]}, replace {r["replace"]} ({r["reason"]}), expected {want}'
+        failed = {'dropped', 'invalid'} & set(want.values())
+        assert (r['reason'] is None) == (not failed), r
+        print(f'ok {spec}' + (f' ({r["reason"]})' if r['reason'] else ''))
     print(f'ok verification {argv[1]}: {len(v["rounds"])} rounds')
+
+
+def vrecord(path, name, value, file):
+    v = json.load(open(path))
+    inherited = {e['name']: e['digest'] for e in v['environment']['inherited']}
+    assert inherited.get(name) == digest(value.encode()), f'{name}: {inherited.get(name)}'
+    files = {e['path']: e['digest'] for e in v['inputs']['files']}
+    with open(file, 'rb') as f:
+        assert files.get(file) == digest(f.read()), f'{file}: {files.get(file)}, inputs {sorted(files)}'
+    print(f'ok the verification records {name} and {file}')
+
+
+def vapplied(path):
+    v = json.load(open(path))
+    patches = [r['patch'] for r in v['rows'] if r['patch'] is not None]
+    assert patches, 'no patch'
+    for p in patches:
+        with open(os.path.join(v['source']['dir'], p['file']), 'rb') as f:
+            got = digest(f.read())
+        assert got == p['after'], f'{p["file"]}: {got}, expected {p["after"]}'
+        print(f'ok {p["file"]} is the verified edit')
 
 
 def main(argv):
@@ -474,6 +517,15 @@ def main(argv):
         expect(argv[1:])
     elif cmd == 'vexpect':
         vexpect(argv[1:])
+    elif cmd == 'vrecord':
+        vrecord(argv[1], argv[2], argv[3], argv[4])
+    elif cmd == 'vapplied':
+        vapplied(argv[1])
+    elif cmd == 'dup':
+        d = json.load(open(argv[1]))
+        row = next(r for r in d['modules'] if dotted(r['name']) == argv[2])
+        d['modules'].append(dict(row, remove=[comps(argv[3])], replace=None))
+        write(argv[1], d)
     elif cmd == 'errors':
         out = json.load(open(argv[1]))
         assert out['errors'], 'no error rows'
