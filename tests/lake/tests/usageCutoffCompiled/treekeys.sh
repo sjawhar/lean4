@@ -599,6 +599,67 @@ tk_tree_id_collide_s1() { tk_tree_id_keep_s1; }
 tk_tree_id_collide_env() { echo LAKE_LEAN_ENV=LEAN_USAGE_TREE_ID_COLLIDE_TEST LEAN_USAGE_TREE_ID_COLLIDE_TEST=1; }
 tk_tree_id_collide_c_check() { tk_reason; rd_built && rd_message 1; }
 
+# A child the retrieval drops unkeyed (a star edge, a key mismatch, a missing edge) may be freed, and a node the compile
+# allocates later at its address would take its position. So the retrieval reports each dropped child first
+# (`noteTreeSkip`), while it holds it: the recorder keeps the child's content hash, and only a later key event of the
+# same content claims the position; otherwise it stays unknown. One case per way to drop a child, each compiling B for
+# a lemma whose keys at the dropped position are the child's own:
+#   tk_skip_mismatch  the star edge under `myK`, then the key `myH` against `myG 2`, drops `2`; the `myF` edge keys
+#                     `2` later, so the position takes `2` and a lemma under `myK (myF 1) (myG 2)` compiles B;
+#   tk_skip_star      the star edge under `myK _ (myG _)` drops `3` in `myH 3`; the `myF` edge keys `3` later, so a
+#                     lemma under `myK (myF 1) (myG (myH 3))` compiles B;
+#   tk_skip_nokey     under `myK _ (myK2 _ 0)` no edge has `myG`, which drops `3` and `0`; the `myF` edge keys them
+#                     later, so a lemma under `myK (myF 1) (myK2 (myG 3) _)` compiles B;
+#   tk_skip_unify     instance synthesis's unification query of `MyC3 Nat (Array Nat) Unit`: under the star edge no
+#                     edge has `Array`, which drops its `Nat`; the `Nat` edge keys it later, so an instance of
+#                     `MyC3 Nat (Array Nat) Unit` compiles B, which then prints that instance's value.
+# In each, the dropped child is keyed later on another branch, so a key event of another node between the two would
+# take its position, with the wrong key.
+# With LEAN_USAGE_TREE_SKIP_OFF_TEST=1 (a test switch: skip events do not skip, and the next key event claims each
+# slot they dropped, as a temporary the compile allocates at a freed child's address would without them) each of these
+# keeps B wrongly: the switch is their removal control, and each fails under it. `tk_skip_shared`: in the first case's
+# query, the position of `2`, dropped on the star branch, is keyed on the `myF` branch with the same content, so a lemma
+# under `myK (myF 1) (myG 5)` keeps B; `tk_skip_budget` is the same with LEAN_USAGE_TREE_ID_BUDGET_TEST=2 (a test
+# switch), past whose node budget a dropped child keeps no hash: its position stays unknown and B compiles.
+tk_skip_shared_s0() {
+  tk_files simp 'myK (myF 1) (myG 2) = 1'
+  printf '%s\n' '@[simp] theorem myK_sh (n : Nat) : myK n (myH 3) = n := rfl' \
+    '@[simp] theorem myK_fg1 (n : Nat) : myK (myF 1) (myG n) = myF 1 := rfl' >> T/A.lean
+}
+tk_skip_shared_s1() { tk_z '@[simp] theorem myK_fg5 : myK (myF 1) (myG 5) = myF 1 := rfl'; }
+tk_skip_shared_c_check() { tk_reason; tk_keep && rd_message 2; }
+tk_skip_budget_s0() { tk_skip_shared_s0; }
+tk_skip_budget_s1() { tk_skip_shared_s1; }
+tk_skip_budget_env() { echo LAKE_LEAN_ENV=LEAN_USAGE_TREE_ID_BUDGET_TEST LEAN_USAGE_TREE_ID_BUDGET_TEST=2; }
+tk_skip_budget_c_check() { tk_reason; rd_built && rd_message 2; }
+tk_skip_mismatch_s0() { tk_skip_shared_s0; }
+tk_skip_mismatch_s1() { tk_z '@[simp] theorem myK_fg2 : myK (myF 1) (myG 2) = myF 1 := rfl'; }
+tk_skip_mismatch_c_check() { tk_reason; rd_built && rd_message 2; }
+tk_skip_star_s0() {
+  tk_files simp 'myK (myF 1) (myG (myH 3)) = 1'
+  printf '%s\n' '@[simp] theorem myK_sg (x y : Nat) : myK x (myG y) = x := rfl' \
+    '@[simp] theorem myK_fgh (n : Nat) : myK (myF 1) (myG (myH n)) = myF 1 := rfl' >> T/A.lean
+}
+tk_skip_star_s1() { tk_z '@[simp] theorem myK_fgh3 : myK (myF 1) (myG (myH 3)) = myF 1 := rfl'; }
+tk_skip_star_c_check() { tk_reason; rd_built && rd_message 2; }
+tk_skip_nokey_s0() {
+  tk_files simp 'myK (myF 1) (myK2 (myG 3) 0) = 1'
+  printf '%s\n' 'def myK2 (a _b : Nat) : Nat := a' \
+    '@[simp] theorem myK_k2f (x n : Nat) : myK x (myK2 (myF n) 0) = x := rfl' \
+    '@[simp] theorem myK_k2h (x n : Nat) : myK x (myK2 (myH n) 0) = x := rfl' \
+    '@[simp] theorem myK_fk2g (n m : Nat) : myK (myF 1) (myK2 (myG n) m) = myF 1 := rfl' >> T/A.lean
+}
+tk_skip_nokey_s1() { tk_z '@[simp] theorem myK_fk2g3 (m : Nat) : myK (myF 1) (myK2 (myG 3) m) = myF 1 := rfl'; }
+tk_skip_nokey_c_check() { tk_reason; rd_built && rd_message 2; }
+tk_skip_unify_s0() {
+  rd_package; tk_a; tk_z ''
+  printf '%s\n' 'class MyC3 (α β γ : Type) where' '  v : Nat' 'instance : MyC3 Nat (Array Nat) Bool := ⟨1⟩' \
+    'instance {α γ : Type} : MyC3 α Bool γ := ⟨2⟩' 'instance {α β : Type} : MyC3 α β Unit := ⟨4⟩' >> T/A.lean
+  printf 'import T.A\nimport T.Z\ndef v : Nat := MyC3.v (α := Nat) (β := Array Nat) (γ := Unit)\n#eval v\n' > T/B.lean
+}
+tk_skip_unify_s1() { tk_z 'instance : MyC3 Nat (Array Nat) Unit := ⟨3⟩'; }
+tk_skip_unify_c_check() { tk_reason; rd_built && rd_message 4 0 && rd_message 3; }
+
 # A library's simproc (Z's `myDecl`, on `myQ _`) that runs in B's keyed `simp` makes B read the simp family whole, the
 # simp sets and simprocs whose keyed state that simp call hands it, and nothing else (LINUX-4034's architect, R1):
 # code in `SimpM` reaches grind's theorems and the instance table only through a recorded route
