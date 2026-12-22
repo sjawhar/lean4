@@ -321,6 +321,87 @@ EOF
   test_cmd $FIX vapplied verify.json
   ;;
 
+# Case 74 (usage-imports-verify-r19-mechanisms.json): a file of the workspace has the name `apply` used for its
+# temporary file. `apply` must leave it as it is and write the patch
+apply-temp-name)
+  base
+  toml
+  printf 'unrelated data\n' > T/.Edit.lean.usage-imports-apply
+  prepare T -- T.Base T.Edit T.Spare
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd $FIX vapplied verify.json
+  test_cmd grep -Fx 'unrelated data' T/.Edit.lean.usage-imports-apply
+  ;;
+
+# Case 75: that name is a symbolic link to a file outside the workspace. `apply` must not write through it
+apply-temp-symlink)
+  base
+  toml
+  printf 'outside data\n' > ../apply-temp-symlink.outside
+  ln -s "$(cd .. && pwd)/apply-temp-symlink.outside" T/.Edit.lean.usage-imports-apply
+  prepare T -- T.Base T.Edit T.Spare
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd $FIX vapplied verify.json
+  test_cmd grep -Fx 'outside data' ../apply-temp-symlink.outside
+  test_cmd test -L T/.Edit.lean.usage-imports-apply
+  ;;
+
+# Case 76: T/Edit.lean has mode 600. `apply` must keep its mode
+apply-mode)
+  base
+  toml
+  chmod 600 T/Edit.lean
+  prepare T -- T.Base T.Edit T.Spare
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd $FIX vapplied verify.json
+  test_cmd test "$(stat -c %a T/Edit.lean)" = 600
+  ;;
+
+# Case 70: `apply` is killed right after its first rename (a library preloaded into it kills the process that renames a
+# temporary file over T/Edit.lean). Run again, it puts the tree back to the originals, byte for byte, and says so; run
+# once more, it applies both patches
+apply-crash)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  toml
+  test_run build T
+  test_cmd $FIX chunk chunk.json T.Base T.Edit T.Other T.Spare
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other T.Base T.Edit T.Other T.Spare
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' 'T.Other remove=verified' determinism=ok
+  mkdir -p ../crash
+  cat > ../crash/crash.c <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <signal.h>
+#include <string.h>
+#include <unistd.h>
+int rename(const char *old, const char *next) {
+  static int (*real_rename)(const char *, const char *);
+  if (!real_rename) real_rename = dlsym(RTLD_NEXT, "rename");
+  int r = real_rename(old, next);
+  if (r == 0 && strstr(old, "usage-imports-apply") && strstr(next, "T/Edit.lean")) kill(getpid(), SIGKILL);
+  return r;
+}
+EOF
+  test_cmd cc -shared -fPIC -o ../crash/crash.so ../crash/crash.c -ldl
+  sha256sum T/Edit.lean T/Other.lean > ../apply-crash.sums
+  ls -a T > ../apply-crash.before.ls
+  LD_PRELOAD="$(cd ../crash && pwd)/crash.so" $LAKE usage-imports apply --verification verify.json && exit 1
+  test_status_out 2 'files back to their originals' usage-imports apply --verification verify.json
+  test_cmd sha256sum -c ../apply-crash.sums
+  ls -a T > ../apply-crash.after.ls
+  test_cmd cmp ../apply-crash.before.ls ../apply-crash.after.ls
+  test_cmd_fails test -e verify.json.journal
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd $FIX vapplied verify.json
+  ;;
+
 # Case 40: a custom target writes its own data file `foreign.trace`, JSON with a `log` field and a value the edit
 # changes. Only the traces Lake writes for its own targets are read by their logs: this one differs
 foreign-trace)
