@@ -1507,13 +1507,15 @@ def siteGroups : List (SiteClass × String × List Name) := [
   (.recordsK8, "instance synthesis reads only the identified class through raw instance state", [
     `Lean.Meta.SynthInstance.getInstances]),
   (.recordsTree, "an indexed extension read by key (noteTreeKeyed, LINUX-4034 Key 2), only by toolchain code that \
-      never lists a tree or hands the state on: the discrimination-tree queries made of each of its tries (noteTreeRoot, \
+      never lists a tree or hands the state on (getGlobalInstancesByKey hands back only the entries its recorded \
+      query returns): the discrimination-tree queries made of each of its tries (noteTreeRoot, \
       noteTreeKey, noteTreeEnd, noteTreeBucket in DiscrTree/Main.lean, each with its tree), the entries they return \
       (noteTreeReturned), the names it is asked about (noteTreeName), the grind symbols found (noteTreeSymbol) and the \
       simprocs run (noteTreeSimproc) stand for the read", [
     `Lean.Meta.SimpExtension.getTheoremsByKey,
     `Lean.Meta.Simp.getSimprocsByKey,
-    `Lean.Meta.Grind.Extension.getStateByKey]),
+    `Lean.Meta.Grind.Extension.getStateByKey,
+    `Lean.Meta.getGlobalInstancesByKey]),
   (.recordsSpec, "specialization cache lookup records its expression key", [
     `Lean.Compiler.LCNF.Specialize.findSpecCache?]),
   (.usageInternal, "audited usage/output probes use raw accessors without hiding user callbacks", [

@@ -237,6 +237,8 @@ def allowed : List (Name × String) := [
   (`Lean.Meta.Match.Extension.getMatcherInfo?, "records noteFound, MatcherInfo.lean:145-150"),
   (`Lean.Meta.SynthInstance.getInstances, "records noteUsageInstance of the class before it reads, \
     SynthInstance.lean:218-219"),
+  (`Lean.Meta.getGlobalInstancesByKey, "records noteTreeKeyed and noteUsageInstance of the class before it reads, \
+    and hands on only the entries its recorded query returns (LINUX-4034), SynthInstance.lean:274-280"),
   (`Lean.Meta.isInstanceCore, "records noteFound, Instances.lean:369-371"),
   (`Lean.Meta.getInstancePriority?, "records noteFound, Instances.lean:377-379"),
   (`Lean.Meta.getInstanceAttrKind?, "records noteFound, Instances.lean:383-385"),

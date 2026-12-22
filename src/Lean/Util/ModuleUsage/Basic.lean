@@ -132,8 +132,9 @@ def recordedReadSites : Array String := #[
   "simp.tactic",
   -- simprocs: the queries of their tries (their by-key read is the simp tactic's, `simp.tactic`)
   "simprocs.getMatchWithExtra",
-  -- instances: a class's lookup, its unification query and the entries it returns
-  "inst.getInstances"]
+  -- instances: a class's lookup, its unification query and the entries it returns, by synthesis and by the reader for
+  -- code outside synthesis
+  "inst.getInstances", "inst.getGlobalInstancesByKey"]
 
 scoped instance : Inhabited TreeKind := ⟨.strict⟩
 scoped instance : BEq TreeKind := ⟨fun a b => a.toNat == b.toNat⟩
