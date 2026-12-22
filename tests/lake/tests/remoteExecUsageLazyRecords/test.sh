@@ -6,15 +6,15 @@ source ../remoteExec/usage-cutoff.sh
 # LINUX-2693: the cutoff records of a module that Lake takes from the build service stay with the service until a
 # decision reads them. Its pack (`doc/dev/usepack.md`) names them by the service's digests: always its `.resolved`, and
 # its `.usage` when the outputs hold the compile's part of the usage key (`usekey.part`), so that Lake makes the key
-# without it, unless the module is a module-system file, whose importers read its `.usage`. A record is fetched by its
+# without it (format 5: its importers' keys read their own parts, not its `.usage`). A record is fetched by its
 # digest when a decision about its own module reads it, and one that cannot be fetched makes that module compile.
 #
 # The package: T.A (no import), T.B (imports T.A, uses `a`), M (a module-system file), T.C (imports M). A seed tree
 # builds every action, so that the service's action cache holds them; the tree `cached` is then built from nothing.
 # Cases (CASES, default all):
-#   a  the all-cached build of `cached` fetched no `.resolved`, and no `.usage` of a plain module once the outputs hold
-#      the key part; M's `.usage`, which T.C's key reads, came with M's outputs. Each pack names the records it does not
-#      hold by the digests of its trace's service record, and holds the others.
+#   a  the all-cached build of `cached` fetched no `.resolved`, and no `.usage` once the outputs hold the key part, also
+#      not M's: T.C's key takes M's binding from M's key and its rows from its own part (format 5). Each pack names the
+#      records it does not hold by the digests of its trace's service record, and holds the others.
 #   b  an edit of T.A that T.B does not use: T.A compiles and T.B is kept, as when its records were in its pack; T.B's
 #      `.resolved` is fetched, since T.A's provides changed, and T.C's records are not.
 #   c  the same edit after the service lost T.B's `.resolved`, the same edit while the service is down (fallback
@@ -95,7 +95,7 @@ print("yes" if "usage.compact" in json.load(open(sys.argv[1]))["remote"]["output
 echo "the service declares usage.compact: $compact"
 
 if want a; then
-  test_cmd_eq "M usage eager=1 fetched=0
+  test_cmd_eq "M usage $plain
 M resolved eager=0 fetched=0
 T.A usage $plain
 T.A resolved eager=0 fetched=0
@@ -116,7 +116,7 @@ T.C usage.compact eager=0 fetched=0" compact_fetches cached "$W/cached" T.A T.B 
     for ext in usage resolved; do
       digest=$(recorded "$stem" "$ext")
       case $ext in usage) tag=u ;; *) tag=v ;; esac
-      if [ "$ext" = resolved ] || { [ "$mod" != M ] && [ "$plain" = 'eager=0 fetched=0' ]; }; then
+      if [ "$ext" = resolved ] || [ "$plain" = 'eager=0 fetched=0' ]; then
         test_cmd_eq "$digest" usepack_ref "$stem.usepack" "$tag"
       else
         test_cmd_fails usepack_ref "$stem.usepack" "$tag"
