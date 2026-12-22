@@ -2063,17 +2063,18 @@ which a reader fetches when it reads the record (`Lake.readSidecarBytes?`). The 
 the module itself read it. The compact record of the `.usage` (`remoteUsageCompactName`) always: only a usage index
 lookup's pre-filter reads it, and the index entry names it by its digest. The `.usage` when the outputs hold the
 compile's part of the usage key (`hasKeyPart`, `remoteUsekeyPartName`), so that Lake makes the key without reading the
-`.usage`, and the module is not a module-system file (`isModule`), whose importers read its `.usage`.
+`.usage`; a module-system file's too, since its importers' keys take its binding from its key and their closure rows
+from their own parts (format 5, `KeyRows`).
 -/
-def lazyRemoteRecord (isModule hasKeyPart : Bool) (ext : String) : Bool :=
-  ext == "resolved" || ext == remoteUsageCompactName || (ext == "usage" && hasKeyPart && !isModule)
+def lazyRemoteRecord (hasKeyPart : Bool) (ext : String) : Bool :=
+  ext == "resolved" || ext == remoteUsageCompactName || (ext == "usage" && hasKeyPart)
 
 /-- What Lake materializes of the outputs `found` of a module's service action, each with its extension, digest, local
 file and executable bit: all but the cutoff records that stay with the service (`lazyRemoteRecord`). -/
-def eagerRemoteOutputs (isModule : Bool) (found : Array (String × RemoteExec.Digest × FilePath × Bool)) :
+def eagerRemoteOutputs (found : Array (String × RemoteExec.Digest × FilePath × Bool)) :
     Array (RemoteExec.Digest × FilePath × Bool) :=
   let hasKeyPart := found.any (·.1 == remoteUsekeyPartName)
-  found.filterMap fun (ext, d, file, x) => if lazyRemoteRecord isModule hasKeyPart ext then none else some (d, file, x)
+  found.filterMap fun (ext, d, file, x) => if lazyRemoteRecord hasKeyPart ext then none else some (d, file, x)
 
 /-- Each output of a module's service action: its path in the input root, its extension (its name in the service
 record) and its local file. -/
@@ -3421,7 +3422,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
       pure (s.mixTimeout presetup.trace, false)
   let hasKeyPart := record.outputs.contains remoteUsekeyPartName
   let readRecord (ext : String) (file : FilePath) : JobM UsagePack.PartData := do
-    if lazyRemoteRecord presetup.isModule hasKeyPart ext then
+    if lazyRemoteRecord hasKeyPart ext then
       let some o := record.outputs.get? ext | error s!"the build service's record of {mod.name} has no output {ext}"
       return .remote o.digest
     return .held (← ModuleUsage.readFileStamped file).1
@@ -3565,7 +3566,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let materializeEpoch ← remoteEpoch
   -- A service record of an earlier compile never stands for this one's (`Module.serviceReads`)
   removeFileIfExists mod.serviceReadsFile
-  let materialized ← materializeFiles s materializeEpoch (eagerRemoteOutputs presetup.isModule found)
+  let materialized ← materializeFiles s materializeEpoch (eagerRemoteOutputs found)
   -- The files can hold other bytes now
   mod.clearOutputHashes
   if let .error e := materialized then
@@ -3885,7 +3886,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       error s!"the build service did not return output {rel} for {mod.name}"
   timedStep mod.name "materialize" <|
   materializeOrLeave s outcome attempt pos mod.name.toString recordRemoteModule result.cached
-    (eagerRemoteOutputs presetup.isModule found)
+    (eagerRemoteOutputs found)
   outcome.set (run.asError "source-changed")
   timedStep mod.name "checkSource" <| mod.checkSourceUnchanged presetup
   outcome.set (run.asError "materialize")
