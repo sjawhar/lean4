@@ -297,6 +297,54 @@ apply-readonly)
   test_cmd $FIX vapplied verify.json
   ;;
 
+# Case 41 (usage-imports-verify-r18-breadth.json): T.Edit reads mode.txt, a recorded input. `apply` after mode.txt
+# changed writes nothing and names it
+apply-input)
+  base
+  cat >> T/Edit.lean <<'EOF'
+open Lean Elab Command in
+run_cmd do
+  let mode ← IO.FS.readFile "mode.txt"
+  if mode == "strict" then
+    unless (← getEnv).imports.any (·.module == `T.Spare) do
+      throwError "changed recorded input requires Spare"
+EOF
+  printf relaxed > mode.txt
+  toml
+  prepare T -- T.Base T.Edit T.Spare
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  printf strict > mode.txt
+  test_status_out 2 'mode.txt' usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  printf relaxed > mode.txt
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd $FIX vapplied verify.json
+  ;;
+
+# Case 40: a custom target writes its own data file `foreign.trace`, JSON with a `log` field and a value the edit
+# changes. Only the traces Lake writes for its own targets are read by their logs: this one differs
+foreign-trace)
+  base
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lean Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target foreignTrace pkg : Unit := do
+  IO.FS.createDirAll pkg.buildDir
+  let source ← IO.FS.readFile (pkg.dir / "T/Edit.lean")
+  let n : Nat := if (source.splitOn "import T.Spare").length == 1 then 1 else 0
+  let value := Json.mkObj [("log", .arr #[]), ("value", toJson n)]
+  IO.FS.writeFile (pkg.buildDir / "foreign.trace") value.compress
+  return .nil
+EOF
+  prepare T foreignTrace -- T.Base T.Edit T.Spare
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json T foreignTrace
+  test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped' determinism=ok
+  test_cmd grep -F 'foreign.trace' verify.json
+  ;;
+
 # Case 35: a build step starts a watcher that rewrites a file right after `verify` reads it. Every process a build
 # leaves running is killed before the workspace is read, and a build that leaves one is refused
 late-watcher)
