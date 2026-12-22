@@ -1760,6 +1760,8 @@ structure VerifyArgs where
   report? : Option FilePath := none
   out? : Option FilePath := none
   plant? : Option Name := none
+  /-- The most rounds to run; the candidates no round decided by then are `unverified`. -/
+  maxRounds? : Option Nat := none
   targets : Array String := #[]
 
 def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
@@ -1767,6 +1769,10 @@ def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
   | "--manifest" :: p :: rest, a => parseVerifyArgs rest { a with manifest? := some ⟨p⟩ }
   | "--report" :: p :: rest, a => parseVerifyArgs rest { a with report? := some ⟨p⟩ }
   | "--out" :: p :: rest, a => parseVerifyArgs rest { a with out? := some ⟨p⟩ }
+  | "--max-rounds" :: n :: rest, a => match n.toNat? with
+    | some k => if k == 0 then .error "`--max-rounds` takes a number of rounds of at least 1"
+      else parseVerifyArgs rest { a with maxRounds? := some k }
+    | none => .error s!"`--max-rounds` takes a number of rounds, not `{n}`"
   | "--plant" :: m :: rest, a => do
     let chars := (m.foldl (fun (acc : Array Char) c => acc.push c) #[]).toList
     let some cs := nameComponents chars | .error s!"`--plant` takes a module name, not `{m}`"
@@ -2160,6 +2166,19 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
           unless firstRepl.isEmpty do queue := #[firstRepl]
           continue
         else break
+      -- The round cap: every candidate no round decided is `unverified`, the replacements not tried among them
+      if let some cap := a.maxRounds? then
+        if rounds.size ≥ cap then
+          let reason := s!"the round cap (--max-rounds {cap}) was reached before a round decided it"
+          let left := queue.foldl (· ++ ·) #[]
+          if kind == "removals" then
+            plainState := markAll plainState left "unverified" reason
+            let replLeft := (rows.filter fun r => r.replace.isSome).map (·.name)
+            replState := markAll replState replLeft "unverified" reason
+          else
+            replState := markAll replState left "unverified" reason
+          progress s!"round cap {cap} reached: {left.size} candidates unverified"
+          break
       let group := queue[0]!
       let (plainNow, replNow) :=
         if kind == "removals" then (accepted ++ group, #[]) else (plainAccepted, accepted ++ group)
@@ -2337,7 +2356,8 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       errors := errors.push (.of p "the comparison did not see the declaration planted in it")
   let status :=
     if !errors.isEmpty || states.contains "invalid" then "invalid"
-    else if states.contains "dropped" then "dropped" else "verified"
+    else if states.contains "dropped" then "dropped"
+    else if states.contains "unverified" then "unverified" else "verified"
   let v := Json.mkObj [
     ("version", toJson 1), ("status", .str status), ("githash", .str Lean.githash),
     ("source", sourceJson), ("toolchain", toolchainJson), ("environment", envJson), ("inputs", inputsJson),
@@ -2353,7 +2373,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   for r in rows do
     if let some (s, reason) := (plainState[r.name]?) <|> (replState[r.name]?) then
       IO.eprintln s!"usage-imports verify: {r.name}: {s}: {reason}"
-  return if status == "invalid" then 2 else if status == "dropped" then 1 else 0
+  return if status == "invalid" then 2 else if status == "verified" then 0 else 1
 
 /-- Runs `lake usage-imports verify <args>` in the workspace `ws` and returns its exit code. Any error of the command
 itself (an argument, an unreadable or malformed file, a failed build without the proposals) is exit 2. -/

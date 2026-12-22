@@ -504,7 +504,8 @@ USAGE:
   lake usage-imports analyze --manifest <manifest.json> --readsets <file>...
                              [--out <report.json>] [--report-only]
   lake usage-imports verify --manifest <manifest.json> --report <report.json>
-                            --out <verify.json> [--plant <module>] [<target>...]
+                            --out <verify.json> [--plant <module>]
+                            [--max-rounds <n>] [<target>...]
   lake usage-imports apply --verification <verify.json>
 
 `project` turns the `.usage` and `.resolved` records of one chunk of modules,
@@ -523,7 +524,7 @@ EXIT CODES:
      (with --report-only, also when there are findings); verify: every
      proposal verified; apply: every verified patch written
   1  analyze: findings, some module has a removal or a replacement; verify:
-     some proposal dropped
+     some proposal dropped, or left unverified by --max-rounds
   2  missing, invalid, stale or incomplete evidence, a bad argument, or (verify)
      a failed build without the proposals, a proposal that a build that does not
      repeat makes invalid, two rows of one module, or a planted difference not
