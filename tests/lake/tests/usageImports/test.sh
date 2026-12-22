@@ -14,11 +14,16 @@ export LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
 PY="${PYTHON:-python3}"
 FIX="$PY ../fixture.py"
 
-mkdir T R N
-# T: the test's fixtures; R: the red team's (usage-imports-order-redteam.md); N: its native initializer, precompiled
-printf 'name = "p"\ndefaultTargets = ["T", "R", "N"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+mkdir T R N U
+# T: the test's fixtures; R: the red team's (usage-imports-order-redteam.md); N: its native initializer, precompiled;
+# U: a library that lists only its root, whose imports Lake builds as its modules all the same
+printf 'name = "p"\ndefaultTargets = ["T", "R", "N", "U"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
 printf '[[lean_lib]]\nname = "R"\nglobs = ["R.+"]\n[[lean_lib]]\nname = "N"\nglobs = ["N.+"]\n' >> lakefile.toml
 printf 'precompileModules = true\n' >> lakefile.toml
+printf '[[lean_lib]]\nname = "U"\nroots = ["U.Root"]\n' >> lakefile.toml
+printf 'def uLeaf : Nat := 5\n' > U/Leaf.lean
+printf 'import U.Leaf\nimport T.Y\ndef uMid : Nat := uLeaf\n' > U/Mid.lean
+printf 'import U.Mid\ntheorem uRoot : uMid = 5 := rfl\n' > U/Root.lean
 printf 'def x : Nat := 1\n' > T/X.lean
 printf 'def y : Nat := 4\n' > T/Y.lean
 printf 'import T.X\ndef a : Nat := 2\n' > T/A.lean
@@ -841,3 +846,14 @@ test_cmd_fails grep -F usageImportsPlanted T/Unused.lean
 test_status 2 usage-imports verify --manifest stamp.json --report stamp-report.json --out stamp-verify.json \
   $(targets $STAMP)
 test_cmd $FIX vexpect stamp-verify.json invalid 'T.StampEdit remove=dropped' determinism=differs:T.Stamp
+
+# A module its library does not list (U.Mid, built as U.Root's import): `verify` finds it as Lake does, and verifies
+# dropping its unread import of T.Y
+UMODS="U.Leaf T.Y U.Mid U.Root"
+test_cmd $FIX chunk chunkU.json $UMODS
+test_status 0 usage-imports project --manifest chunkU.json --out rsU.json
+test_cmd $FIX manifest u.json U.Mid,U.Root $UMODS
+test_status 1 usage-imports analyze --manifest u.json --readsets rsU.json --out u-report.json
+test_cmd $FIX expect u-report.json findings 2 'U.Mid remove=T.Y keep=U.Leaf/U.Leaf/read' 'U.Root keep=U.Mid/U.Mid/read'
+test_status 0 usage-imports verify --manifest u.json --report u-report.json --out u-verify.json +U.Root
+test_cmd $FIX vexpect u-verify.json verified 'U.Mid remove=verified' 'U.Root' determinism=ok
