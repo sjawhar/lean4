@@ -111,6 +111,14 @@ public def compileLeanModule
   args := args ++ #["--setup", setupFile.toString]
   args := args.push "--json"
   withLogErrorPos do
+  -- `lake usage-imports verify` sets `LAKE_COMPILE_ENV_DIR`: the environment the compile runs in, as `env -0` prints
+  -- it under the same settings, is written there, after the source's path, one file per source
+  if let some dir ← IO.getEnv "LAKE_COMPILE_ENV_DIR" then
+    let out ← IO.Process.output {
+      cmd := "env", args := #["-0"], env := #[("LEAN_PATH", leanPath.toString)] }
+    if out.exitCode == 0 then
+      IO.FS.createDirAll dir
+      IO.FS.writeFile (FilePath.mk dir / s!"{hash leanFile.toString}.env") (leanFile.toString ++ "\n" ++ out.stdout)
   let run := rawProc (lend := true) {
     args
     cmd := lean.toString

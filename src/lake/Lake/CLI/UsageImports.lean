@@ -1275,11 +1275,11 @@ partial def walkFiles (dir : FilePath) (skip : String → Bool) (acc : Array Fil
     | _ => pure ()
   return acc
 
-/-- The digest a snapshot gives the file at `p`: of its bytes, or for a trace (`.trace`) that is JSON with a `log`
-field, of that field, the messages of the build that wrote it. -/
-def snapDigest (p : FilePath) : IO String := do
+/-- The digest a snapshot gives the file at `p`: of its bytes, or, for a trace Lake writes for its own targets
+(`owned`, `Owners.traces`) that is JSON with a `log` field, of that field, the messages of the build that wrote it. -/
+def snapDigest (p : FilePath) (owned := false) : IO String := do
   let bytes ← IO.FS.readBinFile p
-  if p.toString.endsWith ".trace" then
+  if owned then
     if let some text := String.fromUTF8? bytes then
       if let .ok j := Json.parse text then
         if let .ok log := j.getObjVal? "log" then
@@ -1327,16 +1327,16 @@ def sha256sumFiles (paths : Array FilePath) : IO (Option (Array String)) := do
   return some out
 
 /-- Every file of a workspace but in `.git` and `.jj` directories, by normalized path (`normPath`), with its digest:
-a trace's by `snapDigest`, every other file's by `sha256sumFiles`, or by `snapDigest` when `sha256sum` does not run.
-Each snapshot reads every file again in full. -/
+a trace of `traces` (`Owners.traces`) by its log (`snapDigest`), every other file by its bytes, read by
+`sha256sumFiles`, or by `snapDigest` when `sha256sum` does not run. Each snapshot reads every file again in full. -/
 abbrev Snapshot := Std.HashMap String String
 
-def snapshotTree (root : FilePath) : IO Snapshot := do
-  let (traces, others) := (← walkFiles root (fun n => n == ".git" || n == ".jj")).partition
-    (·.toString.endsWith ".trace")
+def snapshotTree (root : FilePath) (traces : Std.HashSet String) : IO Snapshot := do
+  let (owned, others) := (← walkFiles root (fun n => n == ".git" || n == ".jj")).partition
+    (traces.contains <| normPath ·)
   let mut snap : Snapshot := {}
-  for p in traces do
-    snap := snap.insert (normPath p) (← snapDigest p)
+  for p in owned do
+    snap := snap.insert (normPath p) (← snapDigest p (owned := true))
   match ← sha256sumFiles others with
   | some ds => for (p, d) in others.zip ds do snap := snap.insert (normPath p) d
   | none => for p in others do snap := snap.insert (normPath p) (← snapDigest p)
@@ -1347,24 +1347,35 @@ def treeDigest (s : Snapshot) : String :=
   fileDigestOf ((s.toArray.qsort (·.1 < ·.1)).foldl (fun acc (p, d) => acc ++ p ++ " " ++ d ++ "\n") "").toUTF8
 
 /-- The files of the workspace that a module of the build graph owns, by normalized path, with the module, the kind
-of the file and its rule (`moduleFiles`); and the files `verify` never compares, which hold times: each package's stamp
-stores (`Module.sourceStampFile`) and the workspace's module-times record (`Lake.ModuleTimes`). -/
+of the file and its rule (`moduleFiles`); the files `verify` never compares, which hold times: each package's stamp
+stores (`Module.sourceStampFile`) and the workspace's module-times record (`Lake.ModuleTimes`); and the traces Lake
+writes for its own targets, by path: each module's, those beside a module's files, and those beside the root
+package's executables and libraries, which a snapshot reads by their logs. -/
 structure Owners where
   files : Std.HashMap String (Name × String × Rule) := {}
   skipped : Std.HashSet String := {}
+  traces : Std.HashSet String := {}
 
 def Owners.of (ws : Workspace) (mods : Array Module) : Owners := Id.run do
   let mut files : Std.HashMap String (Name × String × Rule) := {}
+  let mut traces : Std.HashSet String := {}
   for m in mods do
+    traces := traces.insert (normPath m.traceFile)
     for (k, p, r) in moduleFiles m do
       files := files.insert (normPath p) (m.name, k, r)
+      traces := traces.insert (normPath p ++ ".trace")
+  for exe in ws.root.leanExes do
+    traces := traces.insert (normPath exe.file ++ ".trace")
+  for lib in ws.root.leanLibs do
+    for f in #[lib.staticLibFile, lib.staticExportLibFile, lib.sharedLibFile] do
+      traces := traces.insert (normPath f ++ ".trace")
   let mut skipped : Std.HashSet String := {}
   for pkg in ws.packages do
     for f in #["source.stamps", "outputs.stamps"] do
       skipped := skipped.insert (normPath (pkg.buildDir / f))
   for f in #[moduleTimesFileName, ⟨legacyModuleTimesFileName⟩] do
     skipped := skipped.insert (normPath (ws.lakeDir / f))
-  return { files, skipped }
+  return { files, skipped, traces }
 
 /-- The differences between two snapshots: each module whose files differ, with their kinds (`missing` for an
 `.olean` of the first that the second lacks), and each other file that differs, by its path in the workspace. -/
@@ -1438,6 +1449,98 @@ def processEnv : IO (Array (String × ByteArray)) := do
         out := out.push (name, entry.extract (eq + 1) entry.size)
       start := i + 1
   return out.qsort (·.1 < ·.1)
+
+/-- The supervisor each build of `verify` runs under (`python3 -c containScript LEFT CMD ARG...`). It makes itself the
+child subreaper of every process the build starts (`prctl(PR_SET_CHILD_SUBREAPER)`, Linux), runs `CMD ARG...`, and
+once that exits kills every process the build left, which the kernel re-parents to it whatever session it is in,
+until none is left. It writes each to `LEFT`, its pid and command line, one per line, and exits as `CMD` did; it writes
+`unsupported: <why>` and exits 125 when it cannot be the subreaper. -/
+def containScript : String := "import ctypes, os, signal, sys
+left = sys.argv[1]
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(36, 1, 0, 0, 0) != 0:
+    open(left, 'w').write('unsupported: prctl(PR_SET_CHILD_SUBREAPER) fails, errno %d\\n' % ctypes.get_errno())
+    sys.exit(125)
+pid = os.fork()
+if pid == 0:
+    try:
+        os.execvp(sys.argv[2], sys.argv[2:])
+    finally:
+        os._exit(127)
+rc = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+me, found = os.getpid(), []
+def reap():
+    while True:
+        try:
+            if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                return
+        except ChildProcessError:
+            return
+def kids():
+    out = []
+    for d in os.listdir('/proc'):
+        if d.isdigit():
+            try:
+                s = open('/proc/%s/stat' % d).read()
+            except OSError:
+                continue
+            f = s[s.rindex(')') + 2:].split()
+            if int(f[1]) == me and f[0] != 'Z':
+                out.append(int(d))
+    return out
+while True:
+    reap()
+    ks = kids()
+    if not ks:
+        break
+    for k in ks:
+        try:
+            cmd = open('/proc/%d/cmdline' % k, 'rb').read().replace(b'\\0', b' ').decode(errors='replace').strip()
+        except OSError:
+            cmd = '?'
+        found.append('%d %s' % (k, cmd))
+        try:
+            os.kill(k, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    while True:
+        try:
+            os.waitpid(-1, 0)
+        except ChildProcessError:
+            break
+open(left, 'w').write(''.join(x + '\\n' for x in found))
+sys.exit(rc if rc >= 0 else 128 - rc)
+"
+
+/-- The device, inode and link count of each file of `paths`, as `os.stat` gives them (`python3`), through the file
+`list` of the paths, one per line. -/
+def statFiles (paths : Array FilePath) (list : FilePath) : IO (Array (Nat × Nat × Nat)) := do
+  IO.FS.writeFile list (String.join (paths.toList.map (·.toString ++ "\n")))
+  let out ← IO.Process.output { cmd := "python3", args := #["-c",
+    "import os, sys\nfor p in open(sys.argv[1]).read().splitlines():\n    s = os.stat(p)\n    print(s.st_dev, s.st_ino, s.st_nlink)",
+    list.toString] }
+  if out.exitCode != 0 then throw <| IO.userError s!"cannot stat the sources: {out.stderr}"
+  let rows := (out.stdout.splitOn "\n").filter (!·.isEmpty)
+  unless rows.length == paths.size do throw <| IO.userError "cannot stat the sources: not one row per file"
+  rows.toArray.mapM fun r => match (r.splitOn " ").map String.toNat? with
+    | [some d, some i, some n] => pure (d, i, n)
+    | _ => throw <| IO.userError s!"cannot stat the sources: {r}"
+
+/-- The environment of each compile Lake records under `dir` (`LAKE_COMPILE_ENV_DIR`, `Lake.compileLeanModule`): by
+its source's normalized path, each variable with the digest (`fileDigestOf`) of its value, sorted by name. -/
+def compileEnvs (dir : FilePath) : IO (Std.HashMap String (Array (String × String))) := do
+  let mut out : Std.HashMap String (Array (String × String)) := {}
+  unless ← dir.isDir do return out
+  for e in ← dir.readDir do
+    let text ← IO.FS.readFile e.path
+    let path :: rest := text.splitOn "\n" | continue
+    let mut vars : Array (String × String) := #[]
+    for entry in ("\n".intercalate rest).splitOn "\x00" do
+      match entry.splitOn "=" with
+      | k :: v => unless k.isEmpty do vars := vars.push (k, fileDigestOf ("=".intercalate v).toUTF8)
+      | [] => pure ()
+    out := out.insert (normPath ⟨path⟩) (vars.qsort (·.1 < ·.1))
+  return out
 
 /-- `n` without its prefix `p`: a facet's name without its kind. -/
 def dropNamePrefix (n p : Name) : Name :=
@@ -1746,10 +1849,14 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     ("commit", commit?.elim .null .str), ("dirty", .bool dirty)]
   let toolchainJson := Json.mkObj [("githash", .str Lean.githash), ("sysroot", .str install.sysroot.toString),
     ("files", .arr <| toolchainFiles.map fun (p, d) => Json.mkObj [("path", .str p), ("digest", .str d)])]
+  let tmp ← IO.FS.createTempDir
   -- The environment the builds run in: this process's variables, each by the digest of its value; those Lake gives
-  -- the processes it starts; and those `verify` sets for its builds: no usage cutoff, no artifact cache
+  -- the processes it starts; and those `verify` sets for its builds: no usage cutoff, no artifact cache, and where
+  -- Lake records each compile's environment
+  let envDir := tmp / "compile-env"
   let buildEnv : Array (String × Option String) :=
-    #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false")]
+    #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false"),
+      ("LAKE_COMPILE_ENV_DIR", some envDir.toString)]
   let varsJson (vs : Array (String × Option String)) : Json :=
     .arr <| vs.map fun (k, v) => Json.mkObj [("name", .str k), ("value", v.elim .null .str)]
   let envJson := Json.mkObj [
@@ -1766,17 +1873,40 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     ("manifest", fileJson manifestPath.toString (fileDigestOf manifestBytes)),
     ("report", fileJson reportPath.toString (fileDigestOf reportBytes)),
     ("files", .arr <| (inputFiles.qsort (·.1 < ·.1)).map fun (p, d) => fileJson p d)]
-  let tmp ← IO.FS.createTempDir
-  -- One build of `specs`, the cone's modules deleted first, with `buildEnv`
+  -- One build of `specs`, the cone's modules deleted first, with `buildEnv`, under `containScript`: a build that leaves
+  -- a process running is refused, as that process could change the workspace after `verify` reads it
+  let leftFile := tmp / "left.txt"
   let build : IO UInt32 := do
     for m in cone do
       removeFileIfExists m.traceFile
       m.clearOutputArtifacts
       m.clearOutputHashes
-    let child ← IO.Process.spawn {
-      cmd := lake.toString, args := #["build"] ++ specs, cwd := some ws.root.dir, env := buildEnv }
-    child.wait
-  -- The sources with the plain removals of `plain` and, on top of them, the replacements of `repl`; the bytes written
+    if ← envDir.isDir then IO.FS.removeDirAll envDir
+    removeFileIfExists leftFile
+    let args := #["-c", containScript, leftFile.toString, lake.toString, "build"] ++ specs
+    let spawn := IO.Process.spawn { cmd := "python3", args := args, cwd := some ws.root.dir, env := buildEnv }
+    let child ← match ← spawn.toBaseIO with
+      | .ok c => pure c
+      | .error e => throw <| IO.userError s!"cannot run the build under python3, which contains it: {e}"
+    let rc ← child.wait
+    let left ← if ← leftFile.pathExists then IO.FS.readFile leftFile else pure ""
+    if left.startsWith "unsupported" then
+      throw <| IO.userError s!"no process containment for the build ({left.trimAscii.copy}): `verify` needs python3 \
+        on Linux, with PR_SET_CHILD_SUBREAPER"
+    if !(← leftFile.pathExists) then
+      throw <| IO.userError s!"the build's supervisor exited {rc} and reported nothing: no process containment"
+    unless left.trimAscii.isEmpty do
+      throw <| IO.userError s!"the build left processes running, which could change the workspace after `verify` \
+        reads it (they were killed): {", ".intercalate ((left.trimAscii.copy.splitOn "\n").map (·.trimAscii.copy))}"
+    return rc
+  -- The sources with the plain removals of `plain` and, on top of them, the replacements of `repl`, each read back:
+  -- what is certified is what the file holds, not what was written to it
+  let readBack (expected : Std.HashMap Name ByteArray) (when : String) : IO Unit := do
+    for (m, bytes) in expected do
+      let back ← IO.FS.readBinFile (srcOf m)
+      unless back == bytes do
+        throw <| IO.userError s!"the source {srcOf m} {when} is not the edit `verify` wrote to it: it reads \
+          {fileDigestOf back}, the edit is {fileDigestOf bytes}"
   let writeSources (plain repl : Array Name) : IO (Std.HashMap Name ByteArray) := do
     let mut wrote : Std.HashMap Name ByteArray := {}
     for r in rows do
@@ -1789,9 +1919,37 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
           (doPlain && a.plant? == some r.name)
       IO.FS.writeBinFile (srcOf r.name) bytes
       wrote := wrote.insert r.name bytes
+    readBack wrote "after `verify` wrote every source"
     return wrote
   let restore : IO Unit := do
     for (m, bytes) in originals do IO.FS.writeBinFile (srcOf m) bytes
+  -- Every edited source as the snapshot after a build reads it must be what `verify` wrote before that build
+  let checkSources (snap : Snapshot) (expected : Std.HashMap Name ByteArray) : IO Unit := do
+    for (m, bytes) in expected do
+      let d := (snap[normPath (srcOf m)]?).getD "absent"
+      unless d == fileDigestOf bytes do
+        throw <| IO.userError s!"the source {srcOf m} after the build is not the edit `verify` wrote to it: it reads \
+          {d}, the edit is {fileDigestOf bytes}"
+  -- Each compile's environment, by module, from Lake's records of the last build
+  let srcPathOf : Std.HashMap String Name := mods.foldl (fun s m => s.insert (normPath m.leanFile) m.name) {}
+  let moduleEnvs : IO (Std.HashMap Name (Array (String × String))) := do
+    return (← compileEnvs envDir).fold (init := {}) fun acc p vars =>
+      match srcPathOf[p]? with
+      | some m => acc.insert m vars
+      | none => acc
+  -- The first variable in which a compile of `now` differs from the baseline's compile of the same module
+  let envDiff (base now : Std.HashMap Name (Array (String × String))) : Option (Name × String) := Id.run do
+    for (m, vars) in now do
+      let some bvars := base[m]? | continue
+      for (k, d) in vars do
+        unless bvars.contains (k, d) do return some (m, k)
+      for (k, d) in bvars do
+        unless vars.contains (k, d) do return some (m, k)
+    return none
+  let checkEnv (base : Std.HashMap Name (Array (String × String))) (when : String) : IO Unit := do
+    if let some (m, k) := envDiff base (← moduleEnvs) then
+      throw <| IO.userError s!"the compile of {m} in {when} ran in another environment than in the baseline: \
+        the variable {k} differs"
   let owners := Owners.of ws mods
   let ignore : Std.HashSet String := editedAll.foldl (fun s m => s.insert (normPath (srcOf m))) {}
   let sameHeader (m : Name) (k : String) : IO Bool := sameButHeader m k (tmp / "base" / s!"{m}.{k}") (fileOf m k) tmp
@@ -1823,6 +1981,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   -- The sources of the edited modules in the last round whose builds held: what the verified rows certify
   let mut lastPass : Std.HashMap Name ByteArray := {}
   let mut errors : Array Problem := #[]
+  let mut compileEnvJson := Json.null
   -- An action, and the milliseconds it took: each build's and each snapshot's, which the verification records
   let timed {α : Type} (act : IO α) : IO (α × Nat) := do
     let t ← IO.monoMsNow
@@ -1830,10 +1989,38 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     return (x, (← IO.monoMsNow) - t)
   let msJson (builds snaps : Array Nat) : Json := Json.mkObj [("build", toJson builds), ("snapshot", toJson snaps)]
   try
+    -- A source a proposal edits must be one file under one name: a checkout has a file for each name, so edits that
+    -- a shared file merges would certify a tree that nobody gets
+    let srcs := mods.map (·.leanFile)
+    let stats ← statFiles srcs (tmp / "sources.txt")
+    let mut byInode : Std.HashMap (Nat × Nat) (Array FilePath) := {}
+    let mut statOf : Std.HashMap String (Nat × Nat × Nat) := {}
+    for (p, (d, i, n)) in srcs.zip stats do
+      byInode := byInode.insert (d, i) (((byInode[(d, i)]?).getD #[]).push p)
+      statOf := statOf.insert p.toString (d, i, n)
+    for m in editedAll do
+      let p := srcOf m
+      let some (d, i, n) := statOf[p.toString]? | throw <| IO.userError s!"no source of {m} to stat"
+      let others := ((byInode[(d, i)]?).getD #[]).filter (· != p)
+      if n > 1 || !others.isEmpty then
+        throw <| IO.userError s!"the source {p} of {m}, which a proposal edits, has another name ({n} links\
+          {if others.isEmpty then "" else s!", the sources {others.toList}"}): a checkout has a file for each \
+          name, so `verify` would certify a tree that nobody gets"
     restore
     let (rc0, b0) ← timed build
     if rc0 != 0 then throw <| IO.userError s!"the build without the proposals fails (exit {rc0})"
-    let (base, s0) ← timed (snapshotTree ws.root.dir)
+    let baseEnvs ← moduleEnvs
+    for m in cone do
+      unless baseEnvs.contains m.name do
+        throw <| IO.userError s!"no record of the environment of the compile of {m.name} (`env -0` in Lake's \
+          compiles, `LAKE_COMPILE_ENV_DIR`)"
+    let mut counts : Std.HashMap (String × String) Nat := {}
+    for (_, vars) in baseEnvs do
+      for kd in vars do counts := counts.insert kd ((counts[kd]?).getD 0 + 1)
+    compileEnvJson := .arr <| (counts.toArray.qsort fun a b => a.1.1 < b.1.1 || (a.1.1 == b.1.1 && a.1.2 < b.1.2)).map
+      fun ((k, d), c) => Json.mkObj [("name", .str k), ("digest", .str d), ("compiles", toJson c)]
+    let (base, s0) ← timed (snapshotTree ws.root.dir owners.traces)
+    checkSources base originals
     IO.FS.createDirAll (tmp / "base")
     for m in editedAll do
       unless base.contains (normPath (fileOf m "olean")) do
@@ -1844,7 +2031,9 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     -- The baseline built again: a file that differs is not a function of the sources, and no proposal whose cone
     -- holds it can be certified
     let (rc1, b1) ← timed build
-    let (base2, s1) ← timed (snapshotTree ws.root.dir)
+    checkEnv baseEnvs "the baseline's second build"
+    let (base2, s1) ← timed (snapshotTree ws.root.dir owners.traces)
+    checkSources base2 originals
     let d0 ← diffSnapshots base base2 owners root #[] {} noHeader
     baseJson := Json.mkObj [("build", toJson rc0.toNat), ("repeat", toJson rc1.toNat), ("files", toJson base.size),
       ("ms", msJson #[b0, b1] #[s0, s1]),
@@ -1899,9 +2088,13 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       let coneNow := coneOf editedNow
       let n := rounds.size + 1
       let (rc, bt) ← timed build
-      let (snap, st) ← timed (snapshotTree ws.root.dir)
+      checkEnv baseEnvs s!"round {n}"
+      let (snap, st) ← timed (snapshotTree ws.root.dir owners.traces)
+      checkSources snap wrote
       let (rcR, btR) ← timed build
-      let (snapR, stR) ← timed (snapshotTree ws.root.dir)
+      checkEnv baseEnvs s!"round {n}'s second build"
+      let (snapR, stR) ← timed (snapshotTree ws.root.dir owners.traces)
+      checkSources snapR wrote
       let ms := (#[bt, btR], #[st, stR])
       let dR ← diffSnapshots snap snapR owners root #[] {} noHeader
       if rc != rcR || !dR.isEmpty then
@@ -1995,7 +2188,9 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     -- builds of the same sources
     restore
     let rc3 ← build
-    let snap3 ← snapshotTree ws.root.dir
+    checkEnv baseEnvs "the build of the restored sources"
+    let snap3 ← snapshotTree ws.root.dir owners.traces
+    checkSources snap3 originals
     let d3 ← diffSnapshots base snap3 owners root #[] {} noHeader
     if rc3 != 0 then
       if detBuild == 0 then detBuild := rc3
@@ -2011,6 +2206,15 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     unless newMods.isEmpty && newFiles.isEmpty do
       errors := errors.push { module? := none, reason := s!"the build without the proposals does not repeat after \
         the rounds: {newMods.size} modules and {newFiles.size} other files differ from the first one" }
+    -- Every file read once more: one that changed since the last snapshot was changed by no build `verify` ran, and
+    -- nothing read before can be trusted. The test hook runs its command just before, as such a writer could
+    if let some cmd ← IO.getEnv "USAGE_IMPORTS_TEST_BEFORE_FINAL_READ" then
+      discard <| IO.Process.output { cmd := "sh", args := #["-c", cmd] }
+    let final ← snapshotTree ws.root.dir owners.traces
+    let dF ← diffSnapshots snap3 final owners root #[] {} noHeader
+    unless dF.isEmpty do
+      throw <| IO.userError s!"the workspace changed outside the build after `verify` last read it: the files \
+        {(dF.files ++ dF.modules.map (toString ·.1)).toList}"
   finally
     restore
     IO.FS.removeDirAll tmp
@@ -2055,6 +2259,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     ("rounds", .arr (rounds.map (·.json))),
     ("rows", .arr rowsJson),
     ("determinism", Json.mkObj [("build", toJson detBuild.toNat), ("differ", .arr nondet)]),
+    ("compileEnvironment", compileEnvJson),
     ("plant", plantJson),
     ("errors", .arr (errors.map (·.toJson)))]
   IO.FS.writeFile outPath (v.compress ++ "\n")
@@ -2073,10 +2278,12 @@ public def verify (ws : Workspace) (args : List String) : IO UInt32 := do
     return 2
 
 /-- `lake usage-imports apply --verification <verify.json>` (`INTERFACE.md`, section `apply`): writes the patch of every
-verified row of the output of `verify`, and nothing else. Each is checked first: its file must be the source `verify`
-edited (its `before` digest), and the edit, derived again (`editSource`), must give the source the round whose builds
-held built (its `after` digest). Nothing is written unless every patch checks, and a verification with errors certifies
-no edit. -/
+verified row of the output of `verify`, and nothing else, all or none. First every file the verification records as
+an input must have its recorded digest; each patch must apply to the source `verify` edited (its `before` digest) and
+give the source it built (its `after` digest); and each target must be writable. Then each new source goes to a
+temporary file beside its target; only when all exist are they renamed over the targets, and a failed rename puts
+back every original. Each target is read back after: what was certified is what the file must hold. A verification
+with errors certifies no edit. -/
 def runApply (path : FilePath) : IO UInt32 := do
   let v ← readJsonFile "verification" path
   let ex {α : Type} (e : Except String α) : IO α := IO.ofExcept e
@@ -2085,7 +2292,18 @@ def runApply (path : FilePath) : IO UInt32 := do
   unless (← ex ((field v "errors").bind (·.getArr?))).isEmpty do
     throw <| IO.userError s!"the verification {path} has errors, so it certifies no edit"
   let dir : FilePath := ⟨← ex ((field v "source").bind (field · "dir") |>.bind (·.getStr?))⟩
-  let mut edits : Array (FilePath × ByteArray) := #[]
+  let pathOf (file : String) : FilePath := if FilePath.isAbsolute ⟨file⟩ then ⟨file⟩ else dir / file
+  -- Every input `verify` read: a file that changed since is a tree no build of `verify` compared
+  for f in ← ex ((field v "inputs").bind (field · "files") |>.bind (·.getArr?)) do
+    let file ← ex <| (field f "path").bind (·.getStr?)
+    let digest ← ex <| (field f "digest").bind (·.getStr?)
+    let now ← match ← (IO.FS.readBinFile (pathOf file)).toBaseIO with
+      | .ok b => pure (fileDigestOf b)
+      | .error _ => pure "absent"
+    unless now == digest do
+      throw <| IO.userError s!"{pathOf file} is not the input `verify` read: its digest is {now}, the \
+        verification's is {digest}"
+  let mut edits : Array (FilePath × ByteArray × ByteArray) := #[]
   for r in ← ex <| (field v "rows").bind (·.getArr?) do
     let p := r.getObjValD "patch"
     if p.isNull then continue
@@ -2094,7 +2312,7 @@ def runApply (path : FilePath) : IO UInt32 := do
     let after ← ex <| (field p "after").bind (·.getStr?)
     let remove ← ex <| (field p "remove").bind namesOfJson
     let add ← ex <| (field p "add").bind namesOfJson
-    let fp := if FilePath.isAbsolute ⟨file⟩ then ⟨file⟩ else dir / file
+    let fp := pathOf file
     if edits.any (·.1 == fp) then throw <| IO.userError s!"the verification has two patches of {fp}"
     let src ← IO.FS.readBinFile fp
     unless fileDigestOf src == before do
@@ -2104,10 +2322,39 @@ def runApply (path : FilePath) : IO UInt32 := do
     unless fileDigestOf out == after do
       throw <| IO.userError s!"the patch of {fp} does not give the source `verify` built: {fileDigestOf out}, \
         not {after}"
-    edits := edits.push (fp, out)
-  for (fp, out) in edits do
-    IO.FS.writeBinFile fp out
+    match ← (IO.FS.Handle.mk fp .append).toBaseIO with
+    | .ok _ => pure ()
+    | .error e => throw <| IO.userError s!"{fp} cannot be written: {e}"
+    edits := edits.push (fp, src, out)
+  let tmpOf (fp : FilePath) : FilePath :=
+    (fp.parent.getD ⟨"."⟩) / s!".{(fp.fileName.getD "source")}.usage-imports-apply"
+  let removeTemps : IO Unit := do
+    for (fp, _, _) in edits do
+      discard <| (IO.FS.removeFile (tmpOf fp)).toBaseIO
+  for (fp, _, out) in edits do
+    match ← (IO.FS.writeBinFile (tmpOf fp) out).toBaseIO with
+    | .ok _ => pure ()
+    | .error e =>
+      removeTemps
+      throw <| IO.userError s!"cannot write the new source of {fp} beside it, so nothing was written: {e}"
+  let mut renamed : Array (FilePath × ByteArray) := #[]
+  for (fp, src, _) in edits do
+    match ← (IO.FS.rename (tmpOf fp) fp).toBaseIO with
+    | .ok _ => renamed := renamed.push (fp, src)
+    | .error e =>
+      for (done, orig) in renamed do IO.FS.writeBinFile done orig
+      removeTemps
+      throw <| IO.userError s!"cannot rename the new source of {fp} over it, so every original was put back: {e}"
+  for (fp, _, out) in edits do
+    let back ← IO.FS.readBinFile fp
+    unless back == out do
+      for (fp', src', _) in edits do IO.FS.writeBinFile fp' src'
+      throw <| IO.userError s!"{fp} reads back as {fileDigestOf back}, not the source `verify` certified \
+        {fileDigestOf out}, so every original was put back"
+  for (fp, _, _) in edits do
     IO.println s!"usage-imports apply: {fp}: applied"
+  IO.println s!"usage-imports apply: the environment `verify` recorded: \
+    {fileDigestOf ((v.getObjValD "environment").compress ++ (v.getObjValD "compileEnvironment").compress).toUTF8}"
   return 0
 
 /-- The options of a subcommand. -/
