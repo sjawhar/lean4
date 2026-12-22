@@ -624,9 +624,9 @@ object * digest_stream(FILE * f) {
 
 #if !defined(LEAN_WINDOWS)
 /* The fields of a `stat` that every write, truncation, rename over the path, link, unlink or attribute change
-through the file system changes: the file (device, inode), its size, and its modification and status-change times
-(`Lean.ModuleUsage.FileStamp`). */
-constexpr unsigned stamp_fields = 7;
+through the file system changes: the file (device, inode), its size, its modification and status-change times, and its
+kind (`st_mode & S_IFMT`) (`Lean.ModuleUsage.FileStamp`, whose fields are all `UInt64`, in this order). */
+constexpr unsigned stamp_fields = 8;
 void stamp_of(struct stat const & st, uint64_t (&s)[stamp_fields]) {
 #if defined(__APPLE__)
     struct timespec const & mt = st.st_mtimespec;
@@ -642,6 +642,7 @@ void stamp_of(struct stat const & st, uint64_t (&s)[stamp_fields]) {
     s[4] = static_cast<uint64_t>(mt.tv_nsec);
     s[5] = static_cast<uint64_t>(ct.tv_sec);
     s[6] = static_cast<uint64_t>(ct.tv_nsec);
+    s[7] = static_cast<uint64_t>(st.st_mode & S_IFMT);
 }
 
 object * mk_stamp(uint64_t const (&s)[stamp_fields]) {
