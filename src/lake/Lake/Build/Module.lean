@@ -2080,6 +2080,13 @@ def lazyRemoteRecord (hasKeyPart prior : Bool) (ext : String) : Bool :=
   ext == "resolved" || ext == remoteUsageCompactName || (ext == "usage" && hasKeyPart) ||
     (ext == remoteUsekeyViewsName && hasKeyPart && !prior)
 
+/-- MEASUREMENT ONLY (not for merging): `LAKE_MEASURE_PART_FROM_CAS=DIR`, the fake service's content store
+(`FAKE_CAS`): Lake does not materialize a service compile's `usekey.part` and reads its bytes from `DIR/<sha256>`, the
+store's blob, as it would read them from a file the service already returns (a bound on the cost of the part's own
+file). -/
+builtin_initialize measurePartFromCas : Option FilePath ← do
+  return (← IO.getEnv "LAKE_MEASURE_PART_FROM_CAS").filter (!·.isEmpty) |>.map FilePath.mk
+
 /-- What Lake materializes of the outputs `found` of a module's service action, each with its extension, digest, local
 file and executable bit: all but the cutoff records that stay with the service (`lazyRemoteRecord`; `prior`: the module
 had outputs from before in this tree). -/
@@ -2087,7 +2094,8 @@ def eagerRemoteOutputs (prior : Bool) (found : Array (String × RemoteExec.Diges
     Array (RemoteExec.Digest × FilePath × Bool) :=
   let hasKeyPart := found.any (·.1 == remoteUsekeyPartName)
   found.filterMap fun (ext, d, file, x) =>
-    if lazyRemoteRecord hasKeyPart prior ext then none else some (d, file, x)
+    if lazyRemoteRecord hasKeyPart prior ext || (measurePartFromCas.isSome && ext == remoteUsekeyPartName) then none
+    else some (d, file, x)
 
 /-- Each output of a module's service action: its path in the input root, its extension (its name in the service
 record) and its local file. -/
@@ -3456,7 +3464,10 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
   let key? : Option ByteArray ← id do
     unless traced do return none
     let some inputs := inputs? | return none
-    let .ok part ← (IO.FS.readBinFile mod.usekeyPartFile).toBaseIO | return none
+    let partFile := match measurePartFromCas, record.outputs.get? remoteUsekeyPartName with
+      | some cas, some o => cas / o.digest.hash
+      | _, _ => mod.usekeyPartFile
+    let .ok part ← (IO.FS.readBinFile partFile).toBaseIO | return none
     unless ← timedStep mod.name "fin.partDigest" (partNamed part) do return none
     -- the compact record is kept for the usage index only where `Module.indexUsage` takes it (`cacheRemoteOutputs`),
     -- by the service's digest: Lake does not materialize it (`lazyRemoteRecord`)
