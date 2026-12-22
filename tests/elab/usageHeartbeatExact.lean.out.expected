@@ -5,3 +5,7 @@ the plant changes a command's heartbeats: true
 commands whose heartbeats differ with the reservation refused: #[]
 commands whose heartbeats the fallback changes with recording off: #[]
 the fallback in the compile's arenas changes a command's heartbeats: true
+commands whose heartbeats the compile-heap switch changes with recording off: #[]
+the compile-heap switch fails ten commands with recording on: true
+commands whose heartbeats the fallback and the switch change with recording off: #[]
+the switch on the fallback fails ten commands with recording on: true
