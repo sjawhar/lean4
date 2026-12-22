@@ -1246,14 +1246,15 @@ rd_dotted_snapshot_s1() { rd_add_g; }
 rd_dotted_snapshot_c_check() {
   test -s B.snap && ! grep -q "T.B: its compile observed" "$(rd_log 0)" && rd_kept || rd_snapshot_show
 }
-# Without them, the first build creates `B.snap.deps` at a fixed name in the package's directory, whose success
-# observed that name's absence, which the key does not determine: the module gets no key, the build names that
-# file, and the next build compiles it again.
+# Without them, the first build creates `B.snap` and `B.snap.deps` at fixed names in the package's directory, whose
+# success observed those names' absence, which the key does not determine: the module gets no key, the build names
+# one of them (`B.snap` where the runtime records the snapshot's save, else `B.snap.deps`), and the next build compiles
+# it again.
 rd_dotted_snapshot_new_s0() { rd_dotted_backtrack_s0; rd_snapshot_lib; }
 rd_dotted_snapshot_new_s1() { rd_add_g; }
 rd_dotted_snapshot_new_c_check() {
-  test -s B.snap && grep -q "T.B: its compile observed '[^']*/B\.snap\.deps' (create)" "$(rd_log 0)" && rd_built ||
-    rd_snapshot_show
+  test -s B.snap && rd_built &&
+    grep -qE "T.B: its compile observed '[^']*/B\.snap(\.deps)?' \(create\)" "$(rd_log 0)" || rd_snapshot_show
 }
 
 rd_pattern_backtrack_s0() {

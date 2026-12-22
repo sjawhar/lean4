@@ -16,10 +16,11 @@ public section
 
 /-!
 The read record of a compile (`lean --reads=file`), format version 6: every observation that the compile made of the
-file system through the runtime's primitives, as a dependency file records a compile's inputs (a C compiler's `-MD`),
-less those that the toolchain's identity determines (`keyedByToolchain`). Lake decides from it whether the compile gets
-a key (`Lake.ModuleReads`): an observation the key determines is keyed, one of an object the compile itself allocated is
-scratch, and any other leaves the module with no key.
+file system through the runtime's primitives, its removals, renames and hard links included, as a dependency file
+records a compile's inputs (a C compiler's `-MD`), less those that the toolchain's identity determines
+(`keyedByToolchain`). Lake decides from it whether the compile gets a key (`Lake.ModuleReads`): an observation the key
+determines is keyed, one of an object the compile itself allocated is scratch, and any other leaves the module with no
+key.
 
 Each entry is one distinct (spelling, operation, device, inode), with the phases that made it merged: the path as the
 primitive got it, made absolute against the working directory; the operation: `open` (`IO.FS.Handle.mk` for reading),
@@ -28,7 +29,9 @@ primitive got it, made absolute against the working directory; the operation: `o
 rejected is a failed `exists`), `mmap` (`CompactedRegion.read`, which reads `.olean` files), `digest`
 (`Lean.ModuleUsage.fileDigest`, `fileDigestStamped`, `readFileStamped`), `stamp` (`fileStamp`, `fileMode`), `statfs`
 (`stampsFine`), `dlopen` (`Lean.loadDynlib`, `loadPlugin`), `create` (an allocation at a fixed name: a write-mode
-open, `IO.FS.createDir`) or `mktemp` (an allocation at a random name: `IO.FS.createTempFile`, `createTempDir`); the
+open, `IO.FS.createDir`), `mktemp` (an allocation at a random name: `IO.FS.createTempFile`, `createTempDir`), `remove`
+(`IO.FS.removeFile`), `rmdir` (`IO.FS.removeDir`), `rename` (`IO.FS.rename`: its source, and its target where it failed)
+or `link` (`IO.FS.hardLink`: the original and the link's name), each with the object it found at the name before; the
 phases: the header's import (`h`: the import loader's own search and loads, once per process, in `Lean.importModules`,
 before any imported code runs), compile-time code (`c`), or both; the object's state as the operation
 found it (`absent`, or its kind, size and modification time; for `readdir`, `list:` and the names it returned, sorted,
@@ -46,7 +49,8 @@ module on the search path (`Lean.SearchPath.withoutReadRecord`).
 namespace Lean.ReadRecord
 
 /-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 6
-leaves out the observations that the toolchain's identity determines (`keyedByToolchain`), which version 5 held. -/
+leaves out the observations that the toolchain's identity determines (`keyedByToolchain`), which version 5 held, and
+holds the removals, renames and hard links (`remove`, `rmdir`, `rename`, `link`), which version 5 did not record. -/
 def version : Nat := 6
 
 /-- Starts the read record of this process; before it, the runtime records nothing. -/

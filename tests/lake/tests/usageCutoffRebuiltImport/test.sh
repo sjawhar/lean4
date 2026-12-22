@@ -36,6 +36,9 @@ make_tree() {
   printf 'import T.A\n/-! An importer of `a`. -/\ndef b : Nat := a + 1\n#eval s!"B a={a}"\n' > "$1/T/B.lean"
 }
 
+# seen FILE PATTERN: the matches of PATTERN in FILE, on one line (none is no error under `set -euo pipefail`)
+seen() { { grep -oE "$2" "$1" || true; } | tr '\n' ' '; }
+
 results=()
 row() {  # row CUTOFF(on|off) CACHE(on|restore)
   local name="cutoff-$1-$2" tree="$W/cutoff-$1-$2" status detail
@@ -61,15 +64,15 @@ row() {  # row CUTOFF(on|off) CACHE(on|restore)
   if ! grep -q 'Built T\.A' "$W/$name-2.out" || ! grep -q 'Built T\.B' "$W/$name-2.out" ||
       ! cmp -s "$tree/$OUT/A.olean" "$W/$name.A0.olean"; then
     status=INVALID
-    detail="build 2: $(grep -o '[A-Za-z]* T\.[AB]\b' "$W/$name-2.out" | tr '\n' ' ')"
+    detail="build 2: $(seen "$W/$name-2.out" '[A-Za-z]+ T\.[AB]\b')"
     detail+="; A.olean is build 0's: $(cmp -s "$tree/$OUT/A.olean" "$W/$name.A0.olean" && echo yes || echo no)"
   elif [ -n "$bad" ] || grep -q 'Built T\.' "$W/$name-3.out" || grep -q 'Built T\.B' "$W/$name-fresh.out"; then
     status="NOT SETTLED"
-    detail="${bad:-no identity message}; fresh tree: $(grep -o '[A-Za-z]* T\.B\b' "$W/$name-fresh.out" | head -n 1)"
-    detail+="; build 3: $(grep -o 'Built T\.[A-Za-z]*' "$W/$name-3.out" | tr '\n' ' ')"
+    detail="${bad:-no identity message}; fresh tree: $(seen "$W/$name-fresh.out" '[A-Za-z]+ T\.B\b')"
+    detail+="; build 3: $(seen "$W/$name-3.out" 'Built T\.[A-Za-z]+')"
   else
     status=SETTLED
-    detail="fresh tree: $(grep -o '[A-Za-z]* T\.B\b' "$W/$name-fresh.out" | head -n 1); build 3 compiled nothing"
+    detail="fresh tree: $(seen "$W/$name-fresh.out" '[A-Za-z]+ T\.B\b'); build 3 compiled nothing"
   fi
   echo "LAYER1-RESULT[$name]: $status: $detail"
   results+=("$name=$status")
@@ -96,11 +99,11 @@ copy_row() {  # copy_row CUTOFF(on|off)
   bad=$(grep -h 'which is not the file its key holds' "$W/$name-1.out" || true)
   if ! grep -q 'copying from cache instead' "$W/$name-1.out" || ! grep -q 'Built T\.B' "$W/$name-1.out"; then
     status=INVALID
-    detail="second tree: $(grep -o '[A-Za-z]* T\.[AB]\b' "$W/$name-1.out" | tr '\n' ' '); copied: \
-$(grep -c 'copying from cache instead' "$W/$name-1.out" || true)"
+    detail="second tree: $(seen "$W/$name-1.out" '[A-Za-z]+ T\.[AB]\b'); copied: \
+$(seen "$W/$name-1.out" 'copying from cache instead')"
   elif [ -n "$bad" ] || grep -q 'Built T\.' "$W/$name-2.out"; then
     status="NOT SETTLED"
-    detail="${bad:-no identity message}; next build: $(grep -o 'Built T\.[A-Za-z]*' "$W/$name-2.out" | tr '\n' ' ')"
+    detail="${bad:-no identity message}; next build: $(seen "$W/$name-2.out" 'Built T\.[A-Za-z]+')"
   else
     status=SETTLED
     detail="A restored as a copy, B compiled, next build compiled nothing"

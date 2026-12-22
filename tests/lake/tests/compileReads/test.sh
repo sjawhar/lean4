@@ -7,6 +7,7 @@
 # the rows whose observation no key determines (metadata, real path, listing) must fail; with one that tests a
 # spelling's raw prefix only (`LEAN_READ_RECORD_PLANT=prefix`), the rows whose spelling begins under the toolchain and
 # whose path is not the toolchain's (`..`, a link) must fail.
+# `reuse.lean` checks that a removal whose inode came back as the compile's own allocation gives no key.
 source ../common.sh
 
 ./clean.sh
@@ -18,6 +19,7 @@ if [ "$UNAME" != Linux ]; then
 fi
 mkdir -p work-roots
 (cd work-roots && test_out "ok" env lean ../roots.lean)
+(cd work-roots && test_out "ok" env lean ../reuse.lean)
 python3 driver.py "$@"
 if [ $# -eq 0 ]; then
   controls=("toolchain tc-metadata-plain tc-realpath-plain tc-listing-plain" "prefix tc-dotdot-plain tc-symlink-plain")

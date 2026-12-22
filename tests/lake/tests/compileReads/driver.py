@@ -86,6 +86,14 @@ KEPT (stale); a keyed row's second build, after an edit that changes nothing it 
                   observed the name's absence) and removes it; the test makes the name before the second build
   nokey-rewind    reads one byte of `data/sel.txt`, declared, rewinds the handle (the only move a handle has besides
                   reading on) and reads it all: its reads handed back no prefix of one content, so no key; nothing changes
+  nokey-remove    removes `data/flag` (`IO.FS.removeFile`), printing whether that succeeded; the test makes the file
+                  before the second build (and again before the fresh tree, since the compile removes it)
+  nokey-rename    the same with `IO.FS.rename` of `data/flag` to `data/flag.moved`
+  nokey-link      the same with `IO.FS.hardLink` of `data/flag` to `data/flag.link`, which it then removes
+  nokey-rmdir     the same with `IO.FS.removeDir` of `data/d`, an empty directory the test makes
+  nokey-remove-reuse  nokey-remove, then 200 files written in a temporary directory: the removed file's inode may come
+                  back as one of them, an object the compile allocated, which must not make the removal scratch (whether
+                  it comes back is up to the file system; `reuse.lean` checks the rule on records that hold the reuse)
   keyed-control   reads `data/sel.txt`, declared, sequentially: KEPT (the control: the no-key rows lose their key for
                   the observation); `data/other.txt` changes
   scratch-keep    writes and reads a file of `IO.FS.withTempFile` (its own `mkstemp` file): KEPT; `data/other.txt`
@@ -477,6 +485,18 @@ RULE = {
                      '    catch _ => pure "exists"', False),
     "nokey-rewind": ('do\n    let h ← IO.FS.Handle.mk "data/sel.txt" .read\n    discard <| h.read 1\n    h.rewind\n'
                      '    pure (String.fromUTF8! (← h.read 64))', True),
+    # Whether each succeeds tells whether a file the compile did not create exists
+    "nokey-remove": ('do\n    try\n      IO.FS.removeFile "data/flag"\n      pure "had"\n'
+                     '    catch _ => pure "none"', False),
+    "nokey-rename": ('do\n    try\n      IO.FS.rename "data/flag" "data/flag.moved"\n      pure "had"\n'
+                     '    catch _ => pure "none"', False),
+    "nokey-link": ('do\n    try\n      IO.FS.hardLink "data/flag" "data/flag.link"\n'
+                   '      IO.FS.removeFile "data/flag.link"\n      pure "had"\n    catch _ => pure "none"', False),
+    "nokey-rmdir": ('do\n    try\n      IO.FS.removeDir "data/d"\n      pure "had"\n    catch _ => pure "none"', False),
+    "nokey-remove-reuse": ('do\n    let r ← tryCatch (do IO.FS.removeFile "data/flag"; pure "had")\n'
+                           '      fun _ => pure "none"\n'
+                           '    IO.FS.withTempDir fun d => do\n'
+                           '      for i in [0:200] do IO.FS.writeFile (d / s!"f{i}") "x"\n    pure r', False),
     "keyed-control": ('IO.FS.readFile "data/sel.txt"', True),
     "scratch-keep": ('IO.FS.withTempFile fun h t => do\n    h.putStr "a"\n    h.flush\n    IO.FS.readFile t', False),
     "scratchdir-keep": ('IO.FS.withTempDir fun d => do\n    IO.FS.createDir (d / "sub")\n'
@@ -519,7 +539,11 @@ KEYED_RULES = ("keyed-control", "scratch-keep", "scratchdir-keep", "tc-exists", 
 RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadata": "data/other.txt",
              "nokey-realpath": "data/link", "nokey-listing": "/data'", "nokey-create": "data/made.txt",
              "nokey-rewind": "data/sel.txt", "tc-metadata": "lib/lean/Init.olean", "tc-realpath": "/lib/lean'",
-             "tc-listing": "/lib/lean'", "tc-dotdot": "data/other.txt"}
+             "tc-listing": "/lib/lean'", "tc-dotdot": "data/other.txt", "nokey-remove": "data/flag'",
+             "nokey-rename": "data/flag'", "nokey-link": "data/flag'", "nokey-rmdir": "data/d'",
+             "nokey-remove-reuse": "data/flag'"}
+# The rows whose compile removes or moves what the change made: the change is made again before the fresh tree is copied
+DESTRUCTIVE_RULES = ("nokey-remove", "nokey-rename", "nokey-link", "nokey-rmdir", "nokey-remove-reuse")
 
 
 def record_holds(t, rel, op, lake=None):
@@ -597,6 +621,10 @@ def rule_change(name, t):
         put(t / "data/added.txt", "a\n")
     elif name == "nokey-create":
         put(t / "data/made.txt", "x")
+    elif name in ("nokey-remove", "nokey-rename", "nokey-link", "nokey-remove-reuse"):
+        put(t / "data/flag", "x")
+    elif name == "nokey-rmdir":
+        (t / "data/d").mkdir(exist_ok=True)
 
 
 WARNING = "which its key does not determine"
@@ -636,6 +664,8 @@ def rule_case(name, way):
     in_record = record_holds(t, *TC_OBS[name], lake=lake) if name in TC_OBS else None
     rule_change(name, t)
     r1 = run(t, f"{name}-{way}-1", cutoff, cached, lake=lake)
+    if name in DESTRUCTIVE_RULES:
+        rule_change(name, t)
     # The fresh value after the change: a tree of the second state built from scratch
     fresh_t = ROOT / f"{name}-{way}-fresh"
     shutil.copytree(t, fresh_t, symlinks=True, ignore=shutil.ignore_patterns(".lake"))
