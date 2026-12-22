@@ -27,14 +27,16 @@ key").
 
 | Key | Value |
 |---|---|
-| `importer` | The head of the private view: `{"closure":c,"imports":i,"moduleDigest":m,"table":t}`, the view's `closure`, `imports`, `moduleDigest` and `table` (digests). |
-| `importerE` | The head of a `module` file's exported view, in the same form; absent when the module has no exported view (version 27's `importerE` absent). |
+| `importer` | The head of the private view: `{"closure":c,"importedClosures":ic,"imports":i,"moduleDigest":m,"table":t}`, the view's `closure`, `importedClosures` (an array of `[name, digest]`, as the view has it), `imports`, `moduleDigest` and `table`. |
+| `importerE` | The head of a `module` file's exported view: `{"closure":c,"imports":i,"moduleDigest":m,"table":t}`; absent when the module has no exported view (version 27's `importerE` absent). |
 | `version` | `28`. |
 | `views` | `{"digest":d,"importer":n,"importerE":nE}`: `d` the `Lean.ModuleUsage.Digest.ofBytes` of the module's views record, `n` the size of its private view, `nE` the size of its exported view or `null`. |
 
-The head fields are the view's own fields of the same name: `closure`, the module's closure digest; `imports`, the
-digest of its header imports (`Lean.ModuleUsage.importsDigest`); `moduleDigest`, the view's module digest; `table`, the
-digest of the view's compiler-table record. The private and exported heads have the same `closure` and `imports`.
+The head fields are the view's own fields of the same name: `closure`, the module's closure digest; `importedClosures`,
+each direct import's closure as the compile imported it (the private view only: the usage index's pre-filter and the
+module's own check read the key's, `changedDirectImport?`, and `edgesCurrent` an importee's); `imports`, the digest of
+its header imports (`Lean.ModuleUsage.importsDigest`); `moduleDigest`, the view's module digest; `table`, the digest of
+the view's compiler-table record. The private and exported heads have the same `closure` and `imports`.
 
 ## The views record (`.usekeyviews`)
 
@@ -50,14 +52,17 @@ beside the part; Lake's own key path (no part) writes it from the `.usage`.
   view at the importer's level (`ImportView.of`) to the importee's outputs by `olean` (and `server`, `private` for the
   private view of a `module` file). The checks that read only a head take it there: the key's closure (`closureHash`:
   each direct import's `closure`), the closure rows (`KeyRows.digestCheck?`, `flatClosureMismatch?`: `imports` and
-  `table`), each `extra` entry (`moduleDigest`), and whether a closure module has a key that binds its records
-  (`untrustedClosureModules`).
-- A check that reads more of a view (a decision: `UsageDecide`, the usage index's pre-filter `usagePrefilter`,
-  `changedDirectImport?`, `edgesCurrent`, the spec-cache providers, the sealed-reads rule) reads the importee's view
+  `table`), each `extra` entry (`moduleDigest`), whether a closure module has a key that binds its records
+  (`untrustedClosureModules`), and the imported closures (`changedDirectImport?`, `edgesCurrent`, the pre-filter's
+  comparison of a candidate's key).
+- A check that reads more of a view (a decision about an importer: `UsageDecide`'s reads of an importee's own and
+  provided names, extension digests and sealed reads, the usage index's pre-filter `usagePrefilter`, the spec-cache
+  providers) reads the importee's view
   (`importView?`): the views record of the importee's pack, held or fetched by the service digest the pack names
   (`Lake.readSidecarBytes?`), once per build and importee. Lake takes the view only if the record's `Digest.ofBytes` is
   the key's `views.digest`, its size is `views.importer + (views.importerE or 0)`, the view at the importer's level
-  parses, and its `closure`, `imports`, `moduleDigest` and `table` are the head's. Otherwise the importee has no view
+  parses, and its `closure`, `imports`, `moduleDigest`, `table` (and for the private view `importedClosures`) are the
+  head's. Otherwise the importee has no view
   for that decision, with a line in the log that names the reason: the decision takes the importee to have no usage
   key, so the importer compiles, as for an importee without a key.
 
