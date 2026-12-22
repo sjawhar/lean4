@@ -31,26 +31,26 @@ public structure ReclientLog where
   stderrDigest? : Option Digest := none
   outputs : Array LoggedOutput := #[]
 
-private def quoted (line : String) : Except String String :=
+def quoted (line : String) : Except String String :=
   (Json.parse line) >>= Json.getStr?
 
-private def field (line : String) (label : String) : Option String := do
+def field (line : String) (label : String) : Option String := do
   guard (line.startsWith label)
   return (line.drop label.length).trimAscii.copy
 
-private def logDigest (value : String) : Except String Digest := do
+def logDigest (value : String) : Except String Digest := do
   let raw ← quoted value
   let some digest := Digest.ofString? raw | throw s!"invalid action log digest: {raw}"
   return digest
 
-private def streamDigest (value : String) : Except String (Option Digest) := do
+def streamDigest (value : String) : Except String (Option Digest) := do
   let raw ← quoted value
   if raw == "/0" then return none
   let some digest := Digest.ofString? raw | throw s!"invalid action log stream digest: {raw}"
   if digest.size == 0 then return none
   return some digest
 
-private inductive LogMap
+inductive LogMap
   | digest | executable
 
 /-- Read the fields Lake uses from `rewrapper --action_log`'s indented protobuf text. -/

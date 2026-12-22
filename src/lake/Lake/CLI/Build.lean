@@ -64,7 +64,7 @@ def BuildInfo.moduleOutputFiles? : BuildInfo → Option (Module × Array String 
     return (ofFamily data, exts, fromIR)
   | _ => none
 
-private def BuildInfo.nativeOutputFile? : BuildInfo → Option FilePath
+def BuildInfo.nativeOutputFile? : BuildInfo → Option FilePath
   | .facet (.packageModule ..) Module.facetKind data facetName =>
     let mod : Module := ofFamily data
     if facetName == Module.dynlibFacet then some mod.dynlibFile

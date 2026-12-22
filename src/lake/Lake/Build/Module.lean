@@ -2007,7 +2007,7 @@ def Module.missingRecordedOutputs (mod : Module) (record : RemoteExec.Record) (e
   mod.foldMissingRecordedOutputs record exts.contains arts? #[] fun acc output file ext =>
     .yield (acc.push (output, file, descrs?.bind (·.find? ext)))
 
-private def Module.usesSharedServiceCache (mod : Module) : JobM Bool := do
+def Module.usesSharedServiceCache (mod : Module) : JobM Bool := do
   return (← mod.pkg.isArtifactCacheWritable) && (← mod.pkg.restoreAllArtifacts)
 
 /-- Checks each fetched file of `files` against its record's digest and its descriptor's Lake hash before its bytes
@@ -4235,7 +4235,7 @@ def orderImports (imports : Array Module) : JobM (Array Module) := do
         order := order.push mod
   return order
 
-private def Module.remoteNeeds (mod : Module) (trace : BuildTrace) (stagedSource? : Option FilePath := none) :
+def Module.remoteNeeds (mod : Module) (trace : BuildTrace) (stagedSource? : Option FilePath := none) :
     Except PromotionError (Array Json × Array String) := do
   let root := mod.pkg.dir.normalize
   let mut files := #[]
