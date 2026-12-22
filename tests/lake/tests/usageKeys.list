@@ -22,6 +22,11 @@ simp usageCutoffTreeKeys tk_skip_mismatch control
 simp usageCutoffTreeKeys tk_skip_star control
 simp usageCutoffTreeKeys tk_skip_nokey control
 inst usageCutoffTreeKeys tk_skip_unify control
+extradecl usageCutoffTreeKeys tk_xd_keep pair
+extradecl usageCutoffTreeKeys tk_xd_hit control
+extradecl usageCutoffTreeKeys tk_xd_indirect control
+extradecl usageCutoffTreeKeys tk_xd_code control
+extradecl usageCutoffTreeKeys tk_xd_off off
 simp usageCutoffTreeKeys tk_struct_other pair
 simp usageCutoffTreeKeys tk_simp_insert_other pair
 simp usageCutoffTreeKeys tk_scope_inactive pair

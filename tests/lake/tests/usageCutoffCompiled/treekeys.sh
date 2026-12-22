@@ -652,6 +652,54 @@ tk_skip_unify_s0() {
 tk_skip_unify_s1() { tk_z 'instance : MyC3 Nat (Array Nat) Unit := ⟨3⟩'; }
 tk_skip_unify_c_check() { tk_reason; rd_built && rd_message 4 0 && rd_message 3; }
 
+# The extradecl key (LINUX-4034): a module B used only for the data of declarations it declares, such as the simp lemma
+# that B's `simp` rewrote with (`recordSimpUses` records Z as an extra module of kind `declaration`), is decided by those
+# declarations' own digests, which cover each one's statement and value, not by the whole module.
+#   tk_xd_keep      Z gains a definition B never uses: B is kept (the release before compiled it, `extra-changed`);
+#   tk_xd_hit       Z's lemma keeps its statement and gets another proof (`id rfl`): its own digest changes, so B
+#                   compiles again, `extra-changed` naming the lemma;
+#   tk_xd_indirect  the lemma is A's, and Z gives it the simp attribute: Z is an extra module of kind `indirect`, whose
+#                   data (the attribute) no own digest covers, so the whole of Z decides and a new definition of Z
+#                   compiles B;
+#   tk_xd_code      B runs Z's macro: a use of Z's code (kind `code` for the macro's declaration, `machinery` for its
+#                   syntax), which no own digest covers, since the code also follows Z's compiler attributes, so the
+#                   whole of Z decides and a new definition of Z compiles B (the site's kind is not `declaration`);
+#   tk_xd_off       tk_xd_keep with LAKE_USAGE_KEYS_OFF=extradecl: the whole of Z decides, the site's cause `key-off`.
+tk_xd_keep_s0() { tk_files simp 'myQ 3 = 3' '@[simp] theorem myQ_eq (n : Nat) : myQ n = n := rfl'; }
+tk_xd_keep_s1() { tk_z $'@[simp] theorem myQ_eq (n : Nat) : myQ n = n := rfl\ndef z1 : Nat := 1'; }
+tk_xd_keep_c_check() { tk_reason; tk_keep && rd_message 1; }
+tk_xd_hit_s0() { tk_xd_keep_s0; }
+tk_xd_hit_s1() { tk_z '@[simp] theorem myQ_eq (n : Nat) : myQ n = n := id rfl'; }
+tk_xd_hit_c_check() {
+  tk_reason; rd_built && rd_message 1 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site declaration)" = myQ_eq ]
+}
+tk_xd_indirect_s0() {
+  tk_files simp 'myQ 3 = 3' 'attribute [simp] myQ_eq'
+  printf 'theorem myQ_eq (n : Nat) : myQ n = n := rfl\n' >> T/A.lean
+}
+tk_xd_indirect_s1() { tk_z $'attribute [simp] myQ_eq\ndef z1 : Nat := 1'; }
+tk_xd_indirect_c_check() {
+  tk_reason; rd_built && rd_message 1 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site useKind)" = indirect ]
+}
+tk_xd_code_s0() {
+  rd_package; tk_a; tk_z 'macro "myone" : term => `(1)'
+  printf 'import T.A\nimport T.Z\ndef v : Nat := myone\n#eval v\n' > T/B.lean
+}
+tk_xd_code_s1() { tk_z $'macro "myone" : term => `(1)\ndef z1 : Nat := 1'; }
+tk_xd_code_c_check() {
+  tk_reason; echo "SITE useKind=$(rd_site useKind) declaration=$(rd_site declaration)"
+  rd_built && rd_message 1 && [ "$(rd_site useKind)" != declaration ]
+}
+tk_xd_off_s0() { tk_xd_keep_s0; }
+tk_xd_off_s1() { tk_xd_keep_s1; }
+tk_xd_off_env() { echo LAKE_USAGE_KEYS_OFF=extradecl; }
+tk_xd_off_c_check() {
+  tk_reason; rd_built && rd_message 1 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = key-off ]
+}
+
 # A library's simproc (Z's `myDecl`, on `myQ _`) that runs in B's keyed `simp` makes B read the simp family whole, the
 # simp sets and simprocs whose keyed state that simp call hands it, and nothing else (LINUX-4034's architect, R1):
 # code in `SimpM` reaches grind's theorems and the instance table only through a recorded route
