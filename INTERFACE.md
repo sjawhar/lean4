@@ -829,9 +829,14 @@ but the edited modules' sources and the parts of their files that carry their he
   its round is split in halves down to the single candidate that changes it (step 8), which costs about log2 of the
   group's size extra rounds per such candidate, two builds each.
 - Cost. The cutoff's state is part of every module's trace (`Lake/Build/Module.lean`, `usageCutoffTrace`), so the
-  first run of `verify` on a tree built with the usage cutoff on rebuilds the whole workspace in its first baseline
-  build; later builds compile the cone only. The artifact cache stays off for every build (`LAKE_ARTIFACT_CACHE=false`):
-  a build that restored the cone from a cache would compile nothing, and the repeat builds of step 5 and step 7 would
+  first run of `verify` on a tree built with the usage cutoff on rebuilds every module of its builds in its first
+  baseline build; later builds compile the cone only. On F0 (machcsl-riscv a821da12, +ROOT, 9,313 modules) that first
+  baseline build took 1,462 s, after a 1,708 s cold build, and the second took 2.6 s (Job
+  `usage-imports-f0imports-wptgn`). The records `analyze` reads exist only from a build with the cutoff on, and
+  `verify` builds with it off, as a build with the cutoff on may skip relinking an executable or re-running a target
+  over a module whose interface did not change, and compare a stale output as unchanged: one full rebuild per run is
+  the price of comparing true outputs. The artifact cache stays off for every build (`LAKE_ARTIFACT_CACHE=false`): a
+  build that restored the cone from a cache would compile nothing, and the repeat builds of step 5 and step 7 would
   compare a restore with itself.
 - An edited module's `.olean` is compared by saving both again with empty imports: two files whose objects are equal
   but shared differently would compare unequal, which drops a proposal that held and never accepts one that did not.
