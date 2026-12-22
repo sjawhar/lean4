@@ -351,16 +351,18 @@ public def sealedReadsText (names : Array Name) : String :=
 /--
 Why an importer of a workspace module may run code that read imported data past the seal, from `imp?`, the record of
 that module which the importer's decision binds: the record names a reader past the seal (`UsageImport.sealedReads`),
-does not list every read (`sealedReadsComplete` false), or there is none, so nothing shows that it read none, and the
-importer fails closed. A record marked `noskip` for a heartbeat exhaustion, or for digests it could not compute, still
-lists every name the compile read.
+does not list every read (`sealedReadsComplete` false; its compile's recorder heap was not reserved, which the record
+names, `UsageImport.recorderHeapFailure`), or there is none, so nothing shows that it read none, and the importer fails
+closed. A record marked `noskip` for a heartbeat exhaustion, or for digests it could not compute, still lists every
+name the compile read.
 -/
 public def sealedReadsReason? (imp? : Option UsageImport) : Option String :=
   let unshown := "so nothing shows that it read no imported data past the seal"
   match imp? with
   | none => some s!"has no current usage record, {unshown}"
   | some imp =>
-    if !imp.sealedReads.isEmpty then some s!"read imported data past the seal ({sealedReadsText imp.sealedReads})"
+    if let some why := imp.recorderHeapFailure then some s!"has an incomplete usage record ({why}), {unshown}"
+    else if !imp.sealedReads.isEmpty then some s!"read imported data past the seal ({sealedReadsText imp.sealedReads})"
     else if !imp.sealedReadsComplete then some s!"has a usage record that may miss a read, {unshown}"
     else none
 
@@ -699,7 +701,9 @@ public def decide (f : Facts m) : m Decision := do
     | .ok usage => pure usage
     | .error (site, why) => return .compile site why
   if usage.noskip then
-    return .compile {rule := "noskip", artifact? := ".usage"} "its usage record may be incomplete"
+    return .compile {rule := "noskip", artifact? := ".usage"} <| match usage.recorderHeapFailure with
+      | some why => s!"its usage record is incomplete: {why}"
+      | none => "its usage record may be incomplete"
   unless usage.sealedReads.isEmpty do
     return .compile {rule := "sealed-reads"} <|
       s!"its compile read imported data past the seal ({sealedReadsText usage.sealedReads})"

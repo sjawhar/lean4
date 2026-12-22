@@ -16,6 +16,7 @@ Author: Leonardo de Moura
 #include "runtime/stackinfo.h"
 #include "runtime/interrupt.h"
 #include "runtime/memory.h"
+#include "runtime/alloc.h"
 #include "runtime/thread.h"
 #include "runtime/debug.h"
 #include "runtime/sstream.h"
@@ -312,6 +313,9 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
     auto init_start = std::chrono::steady_clock::now();
     lean::initializer init;
     second_duration init_time = std::chrono::steady_clock::now() - init_start;
+    // The usage recorders' heap: reserved here, in the `lean` executable alone, with recording on or off alike, so that a
+    // compile's heap gets the same address space either way (`runtime/mimalloc.cpp`)
+    lean_usage_heap_init();
 
     try {
         // Remark: This currently runs under `IO.initializing = true`.

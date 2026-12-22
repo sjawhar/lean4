@@ -16,6 +16,8 @@ extern "C" {
 LEAN_EXPORT void lean_usage_heap_enter(void);
 LEAN_EXPORT void lean_usage_heap_leave(void);
 LEAN_EXPORT bool lean_usage_heap_owns(void const * p);
+/* Reserves the recorder heap's arena; only the `lean` executable calls it (`lean_main`), with recording on or off. */
+LEAN_EXPORT void lean_usage_heap_init(void);
 }
 
 namespace lean {

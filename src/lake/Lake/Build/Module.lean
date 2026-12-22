@@ -2853,9 +2853,11 @@ def Module.buildLean
       -- A compile that fails leaves no outputs, as before: the old ones describe sources that changed
       mod.clearOutputArtifacts
       let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
+      -- The recorder heap's test-only switches (`usageHeapTestEnv`) go to `lean` as they are, as a test hook
+      let heapTestEnv ← usageHeapTestEnv
       withJobBuildSlot <| compileLeanModule relSrcFile relSrcFile setup mod.setupFile outputPaths args
         (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir)
-        (leanEnv := (← getLakeEnv).leanEnv)
+        (leanEnv := (← getLakeEnv).leanEnv ++ heapTestEnv)
       mod.checkSourceUnchanged presetup
       -- The files the compile read besides the inputs it was handed (`Lake.ModuleReads`), and whether each is in the
       -- state it was in when the compile first read it. Its key covered the record of the module's last compile, with
@@ -3749,7 +3751,9 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     ("argv", (toJson argv : Json)),
     -- The environment of a local compile (`compileLeanModule`): `LEAN_PATH` and the variables of `LAKE_LEAN_ENV`
     ("env", Json.mkObj <| ("LEAN_PATH", toJson head.leanPath) ::
-      ((← getLakeEnv).leanEnv.toList.map fun (n, v) => (n, toJson v))),
+      ((← getLakeEnv).leanEnv.toList.map fun (n, v) => (n, toJson v)) ++
+      -- the recorder heap's test-only switches, as for a local compile (`Module.buildLean`)
+      ((← usageHeapTestEnv).toList.map fun (n, v) => (n, toJson v))),
     ("workingDirectory", ""),
     ("inputDirs", Json.arr #[]),
     ("outputs", (toJson outs : Json)),
