@@ -17,7 +17,8 @@ Legion's memory guard reads `AnonPages` of `/proc/meminfo` and the cgroup's limi
 and acts at its line, a percent of the limit (`memoryguard.go`, `Guard.sample`). The resident process
 reads the same two files and exits at its share, below that line. The reading is on only where
 `MemTotal` is at most the limit, as under gVisor, where `/proc/meminfo` is the pod's; elsewhere the
-file is the node's.
+file is the node's. Until the process's first read of `/proc/meminfo` has ended, its reading is the
+one that the limit alone gives (`pendingReading`), which is off.
 -/
 
 open System Lean
@@ -96,6 +97,32 @@ def readLimit (s : MemorySettings) : BaseIO (Except String (FilePath × String))
     | .error e => errors := errors.push s!"{file}: {e}"
   return .error s!"no readable limit: {"; ".intercalate errors.toList}"
 
+/-- The memory limit, with the guard's line and the share that it gives. -/
+structure MemoryLimit where
+  file : FilePath
+  limit : Nat
+  guardLine : Nat
+  share : Nat
+  /-- Why the share is what it is: its setting, or the default's rule. -/
+  shareWhy : String
+
+/-- Reads the limit (`readLimit`) and gives the guard's line and the share; else why the reading is off. -/
+def readMemoryLimit (s : MemorySettings) : BaseIO (Except String MemoryLimit) := do
+  let (file, limitText) ← match ← readLimit s with
+    | .ok r => pure r
+    | .error why => return .error why
+  let limitText := limitText.trimAscii.toString
+  let some limit := limitText.toNat?
+    | return .error s!"no readable limit in {file}: it reads {limitText}"
+  if limit == 0 then return .error s!"no readable limit in {file}: it reads 0"
+  if limit ≥ noLimit then return .error s!"the limit {limit} in {file} is no limit"
+  let guardLine := percentOf limit s.guardPercent
+  let (share, shareWhy) := match s.sharePercent? with
+    | some p => (percentOf limit p, s!"LAKE_RESIDENT_MEMORY_SHARE, {p}% of the limit")
+    | none => (guardLine - s.margin,
+      s!"the guard's line, {s.guardPercent}% of the limit, less {s.margin} bytes")
+  return .ok {file, limit, guardLine, share, shareWhy}
+
 /-- Reads the files for `readMemory`, including each reason the reading is off. -/
 def readMemoryFiles (s : MemorySettings) : BaseIO MemoryReading := do
   let text ← match ← (IO.FS.readFile s.meminfo).toBaseIO with
@@ -105,30 +132,35 @@ def readMemoryFiles (s : MemorySettings) : BaseIO MemoryReading := do
     | return {on := false, why := s!"no MemTotal line in {s.meminfo}"}
   let some anonPages := meminfoBytes? text "AnonPages"
     | return {on := false, why := s!"no AnonPages line in {s.meminfo}"}
-  let (file, limitText) ← match ← readLimit s with
-    | .ok r => pure r
+  let l ← match ← readMemoryLimit s with
+    | .ok l => pure l
     | .error why => return {on := false, why}
-  let limitText := limitText.trimAscii.toString
-  let some limit := limitText.toNat?
-    | return {on := false, why := s!"no readable limit in {file}: it reads {limitText}"}
-  if limit == 0 then return {on := false, why := s!"no readable limit in {file}: it reads 0"}
-  if limit ≥ noLimit then return {on := false, why := s!"the limit {limit} in {file} is no limit"}
-  let guardLine := percentOf limit s.guardPercent
-  let (share, shareWhy) := match s.sharePercent? with
-    | some p => (percentOf limit p, s!"LAKE_RESIDENT_MEMORY_SHARE, {p}% of the limit")
-    | none => (guardLine - s.margin,
-      s!"the guard's line, {s.guardPercent}% of the limit, less {s.margin} bytes")
-  if memTotal > limit then
+  if memTotal > l.limit then
     return {
-      on := false, limit? := some limit, guardLine? := some guardLine, share? := some share
-      why := s!"MemTotal of {s.meminfo}, {memTotal} bytes, is above the limit in {file}, {limit} \
+      on := false, limit? := some l.limit, guardLine? := some l.guardLine, share? := some l.share
+      why := s!"MemTotal of {s.meminfo}, {memTotal} bytes, is above the limit in {l.file}, {l.limit} \
         bytes: that file is the node's, not the pod's"
     }
   return {
-    on := true, limit? := some limit, guardLine? := some guardLine, share? := some share, anonPages
-    why := s!"MemTotal of {s.meminfo}, {memTotal} bytes, is at most the limit in {file}, {limit} \
-      bytes, so its AnonPages is the pod's; the share is {shareWhy}"
+    on := true, limit? := some l.limit, guardLine? := some l.guardLine, share? := some l.share, anonPages
+    why := s!"MemTotal of {s.meminfo}, {memTotal} bytes, is at most the limit in {l.file}, {l.limit} \
+      bytes, so its AnonPages is the pod's; the share is {l.shareWhy}"
   }
+
+/--
+The reading before the first read of `meminfo` has ended: the limit, the guard's line and the share, which the limit
+alone gives, and off, since only `MemTotal` tells whether `AnonPages` is the pod's. Being off, it never reaches the
+share (`MemoryReading.over`).
+-/
+public def pendingReading (s : MemorySettings) : BaseIO MemoryReading := do
+  let pending := s!"the first read of {s.meminfo} has not ended"
+  match ← readMemoryLimit s with
+  | .error why => return {on := false, why := s!"{pending}; {why}"}
+  | .ok l => return {
+      on := false, limit? := some l.limit, guardLine? := some l.guardLine, share? := some l.share
+      why := s!"{pending}, so whether its AnonPages is the pod's is not known yet and the reading is off; the \
+        limit in {l.file} is {l.limit} bytes, and the share is {l.shareWhy}"
+    }
 
 /-- Reads `AnonPages` and the limit, as the guard reads them, then waits for the test setting's delay, if any. -/
 public def readMemory (s : MemorySettings) : BaseIO MemoryReading := do

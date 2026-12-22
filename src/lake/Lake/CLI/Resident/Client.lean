@@ -380,10 +380,13 @@ stops the start's group, frees the slot once every process of it has exited, and
 def finishStart (ctx : Ctx) (shell : StartShell) (e : PodRecord) : IO Route := do
   let root := ctx.podRoot
   let mut ready? : Option Record := none
+  -- From 2 ms, doubled up to 20 ms: a prompt start is seen at once, and a long wait looks 50 times a second
+  let mut pollMs := 2
   repeat
     ready? ← readyRecord? e
     if ready?.isSome || (← shell.exited) || (← IO.monoMsNow) ≥ e.deadline then break
-    IO.sleep 20
+    IO.sleep pollMs.toUInt32
+    pollMs := min (pollMs * 2) 20
   if let some rec := ready? then
     if let some route ← withPodLock root (admit ctx e rec true) then return route
   let e ← withPodLock root (retire root e none)

@@ -148,7 +148,8 @@ structure HeldState where
   /-- The kept store of the last build, between builds, where the watch is on (`Reuse.endBuild`). -/
   keptStore? : Option (IO.Ref BuildStore) := none
 
-/-- The last finished memory read and its live status counters, published together after the read ends. -/
+/-- The last finished memory read and its live status counters, published together after the read ends. Before the
+first read ends, the reading is the one that the limit alone gives (`pendingReading`), with no read counted. -/
 structure MemoryState where
   reading : MemoryReading
   reads : Nat
@@ -159,6 +160,16 @@ def MemoryState.read (settings : MemorySettings) : BaseIO MemoryState := do
   let readAtMs ← IO.monoMsNow
   let reading ← Resident.readMemory settings
   return {reading, reads := 1, readAtMs, readMs := (← IO.monoMsNow) - readAtMs}
+
+/-- Reads the pod's memory and publishes the finished reading in `memory`, its count, start and length in one step.
+Reads overlap where one takes a second or more: one that ends after a read that started later is counted, but the later
+one's reading stays. -/
+def readMemoryInto (memory : Std.Mutex MemoryState) (settings : MemorySettings) : BaseIO MemoryReading := do
+  let sample ← MemoryState.read settings
+  memory.atomically <| modify fun prev =>
+    let reads := prev.reads + 1
+    if sample.readAtMs ≥ prev.readAtMs then {sample with reads := reads} else {prev with reads := reads}
+  return sample.reading
 
 /-- Where the hash of the Lake build's files is (`lake resident status --hash`). -/
 inductive HashState where
@@ -234,7 +245,7 @@ structure Server where
   /-- The process's own standard error, which no client's build writes to. -/
   stderr : IO.FS.Stream
   memorySettings : MemorySettings
-  /-- The last finished memory read, with counters that only the live status reply gives. -/
+  /-- The last finished memory read, with counters that only the live status reply gives (`MemoryState`). -/
   memory : Std.Mutex MemoryState
   /-- Kept open for the process's life: their handles hold the lock and the signal handler. -/
   lockHandle : IO.FS.Handle
@@ -336,11 +347,16 @@ def Server.exitIfOrphaned (st : Server) : IO Unit :=
     let some alive := s.clientAlive? | return
     unless ← alive.get do shutdown st.pfx st.id
 
-/-- Reads the pod's memory and publishes the finished reading, its count, start and length in one step. -/
+/-- Reads the pod's memory (`readMemoryInto`); whether the reading has reached the share. -/
 def Server.readMemory (st : Server) : BaseIO Bool := do
-  let sample ← MemoryState.read st.memorySettings
-  st.memory.atomically (modify fun prev => {sample with reads := prev.reads + 1})
-  return sample.reading.over
+  return (← readMemoryInto st.memory st.memorySettings).over
+
+/-- Writes the record in the current phase, under the status lock, unless an exit is decided (`Status.exiting`): the
+end of the process's first memory read gives the record its reading so (`serve`). -/
+def Server.rewriteRecord (st : Server) : BaseIO Unit :=
+  discard <| (show IO Unit from st.status.atomically do
+    let s ← get
+    unless s.exiting do st.writeRecord s.phase s.idleSince).toBaseIO
 
 /-- Fixed 500 ms deadlines for the drain (rule 3) and exit checks; every second deadline reads the pod's memory,
 also during a build. Late work never moves the following deadlines. -/
@@ -1370,7 +1386,9 @@ Runs the resident process of id `id`, which a client reserved in the pod registr
 identity in its private record, takes `<id>.lock` and checks the reservation: where it is missing,
 expired or retiring, the process exits without loading. It then listens on a port of `127.0.0.1`,
 writes the cookie and its endpoint, waits until a client admits it, and only then serves builds. It
-reads the registry and never writes it or takes `pod.lock`.
+reads the registry and never writes it or takes `pod.lock`. Its record carries from its first write the
+reading that the memory limit alone gives (`pendingReading`); its first read of `/proc/meminfo` starts once the
+endpoint is written, and its end gives the record that read (`Server.rewriteRecord`).
 -/
 public def serve (id : String) (driver : Driver) : IO UInt32 := do
   let settings ← Settings.read
@@ -1384,7 +1402,8 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   let some info ← procInfo? pid | return 1
   let me : ProcId := {pid, startTime := info.startTime}
   let memorySettings ← MemorySettings.read
-  let memory ← Std.Mutex.new (← MemoryState.read memorySettings)
+  let memory ← Std.Mutex.new ({reading := ← pendingReading memorySettings, reads := 0, readAtMs := 0, readMs := 0} :
+    MemoryState)
   let lakeBuild ← lakeBuildFiles
   let startedAt ← wallMs
   let record (port : Nat) : Record := {
@@ -1412,12 +1431,16 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   IO.FS.writeFile cookieTmp cookie
   IO.FS.rename cookieTmp secretPath
   writeRecord pfx ((record port).toJson #[] (← memory.atomically get).reading.toJson)
+  let firstRead ← BaseIO.asTask (prio := .dedicated) (readMemoryInto memory memorySettings)
+  -- From 2 ms, doubled up to 20 ms: a prompt admission is seen at once, and a long wait looks 50 times a second
+  let mut pollMs := 2
   repeat
     if ← sigterm.isResolved then shutdown pfx id
     let some e ← readPodRecord? pdir id | shutdown pfx id
     if e.phase == "admitted" && e.server? == some me then break
     unless ← holds e admissionGraceMs do shutdown pfx id
-    IO.sleep 20
+    IO.sleep pollMs.toUInt32
+    pollMs := min (pollMs * 2) 20
   let now ← IO.monoMsNow
   let st : Server := {
     podRoot := pdir, secretPath, pfx, id, pid, startTime := me.startTime, port, workspace := entry.workspace
@@ -1433,6 +1456,7 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   }
   st.watched.set (← snapshot st.watchedFiles)
   st.writeRecord .idle now
+  discard <| BaseIO.mapTask (t := firstRead) (prio := .dedicated) fun _ => st.rewriteRecord
   discard <| IO.mapTask (t := sigterm.result?) fun _ => st.exitIfOrphaned
   discard <| IO.asTask (prio := .dedicated) (st.timerLoop (now + 500))
   discard <| IO.asTask (prio := .dedicated) st.idleLoop
