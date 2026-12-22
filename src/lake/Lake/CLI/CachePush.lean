@@ -270,6 +270,7 @@ def quarantineUnlessReplaced (cache : Cache) (descr : ArtifactDescr) : BaseIO Ca
   -- Repaired since the first read: nothing to take
   if let some bytes ← bytesIfHash path descr.hash then
     return .good bytes
+  linkCarryCheck "quarantineUnlessReplaced"
   let took : IO (Option FilePath) := do
     IO.FS.createDirAll cache.quarantineDir
     let captured ← uniqueTmpPath (cache.quarantineDir / name)
@@ -289,8 +290,12 @@ def quarantineUnlessReplaced (cache : Cache) (descr : ArtifactDescr) : BaseIO Ca
   | .ok (some captured) =>
     if let some bytes ← bytesIfHash captured descr.hash then
       -- A replacement came between the first read and the rename: its bytes go back
-      match (← (IO.FS.hardLink captured path).toBaseIO) with
-      | .ok _ | .error (.alreadyExists ..) => discard <| (removeFileIfExists captured).toBaseIO
+      match (← (hardLinkRecorded captured path).toBaseIO) with
+      | .ok made =>
+        discard <| (removeFileIfExists captured).toBaseIO
+        -- The link record names the returned file, once its captured name is gone
+        made.record
+      | .error (.alreadyExists ..) => discard <| (removeFileIfExists captured).toBaseIO
       | .error _ => discard <| (IO.FS.rename captured path).toBaseIO
       return .good bytes
     match (← (cache.quarantine captured name).toBaseIO) with

@@ -83,11 +83,21 @@ How many jobs wait for a slot with their worker lent to the task pool at once (s
 `takeBuildSlot`): `LAKE_MAX_LENT_SLOT_WAITS` if it names a number, and otherwise as many as the
 read broker lends for reads (`Lake.ReadBroker.send`).
 -/
-builtin_initialize maxLentSlotWaits : Nat ←
+def maxLentSlotWaitsOfEnv : BaseIO Nat :=
   return ((← IO.getEnv "LAKE_MAX_LENT_SLOT_WAITS").bind (·.trimAscii.toNat?)).getD 1024
+
+/-- `maxLentSlotWaitsOfEnv` of the process's environment at its start, and again at each build's start in the
+resident process (`resetBuildSlots`), whose environment is then the client's. -/
+builtin_initialize maxLentSlotWaits : IO.Ref Nat ← do IO.mkRef (← maxLentSlotWaitsOfEnv)
 
 /-- How many jobs wait for a slot with their worker lent (see `takeBuildSlot`). -/
 builtin_initialize lentSlotWaits : IO.Ref Nat ← IO.mkRef 0
+
+/-- Forgets the build slots and the limit of lent slot waits, which a new process takes again from its environment. -/
+public def resetBuildSlots : BaseIO Unit := do
+  buildSlots.atomically (set (none : Option BuildSlotState))
+  lentSlotWaits.set 0
+  maxLentSlotWaits.set (← maxLentSlotWaitsOfEnv)
 
 /--
 Takes a slot if one is free, and otherwise queues for one, without waiting for it: the task ends
@@ -133,7 +143,8 @@ def takeBuildSlot (prio : Task.Priority) : BaseIO Nat := do
   if ← IO.hasFinished waited then
     return waited.get
   let lend ← if ← lendingWorkers.get then
-      lentSlotWaits.modifyGet fun n => if n < maxLentSlotWaits then (true, n + 1) else (false, n)
+      let max ← maxLentSlotWaits.get
+      lentSlotWaits.modifyGet fun n => if n < max then (true, n + 1) else (false, n)
     else pure false
   if lend then
     try IO.wait waited finally lentSlotWaits.modify (· - 1)

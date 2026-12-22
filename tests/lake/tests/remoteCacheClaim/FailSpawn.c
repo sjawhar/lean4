@@ -1,9 +1,10 @@
-/* Makes the first spawn of the program named by `PROBE_FAIL_SPAWN` fail (every spawn of it, with
-   `PROBE_FAIL_SPAWN_ALWAYS`), as a `fork` or `posix_spawn` that the system refuses (EAGAIN) does.
-   Lean's `IO.Process.spawn` copies the program's name with `strdup` right before it spawns, on the
-   same thread, so a `strdup` of that name marks the thread's next `fork`, `posix_spawn` or
-   `posix_spawnp` to fail. (A runtime that spawns with `posix_spawnp` falls back to `fork` only
-   where it cannot use it.) Every other spawn works.
+/* Makes the first spawn that has the argument `PROBE_FAIL_SPAWN` (its program's name or one of its
+   arguments) fail (every such spawn, with `PROBE_FAIL_SPAWN_ALWAYS`), as a `fork` or `posix_spawn`
+   that the system refuses (EAGAIN) does. Lean's `IO.Process.spawn` copies the program's name and
+   each argument with `strdup` right before it spawns, on the same thread, so a `strdup` of that
+   string marks the thread's next `fork`, `posix_spawn` or `posix_spawnp` to fail. (A runtime that
+   spawns with `posix_spawnp` falls back to `fork` only where it cannot use it.) An environment
+   string, which holds `=`, never equals an argument such as `--follow`. Every other spawn works.
 
    Build: cc -shared -fPIC -o fail-spawn.so FailSpawn.c -ldl */
 #define _GNU_SOURCE

@@ -194,6 +194,7 @@ and 10 seconds more.
 def runCurl
   (run : Array Pending) (done : Pending → Outcome → BaseIO Unit) (seen : IO.Ref (Array Bool))
 : BaseIO String := do
+  if ← getCheckOnly then return "check-only mode cannot run cache transfers"
   let some first := run[0]?
     | return ""
   let req := first.req
@@ -347,6 +348,7 @@ def sendWithToken
   (url : String) (out : FilePath) (cacheToken : Bool) (maxBytes : Nat) (limits : TransferLimits)
   (meter : IO.Ref Meter)
 : LogIO (Outcome × Bool) := do
+  if ← getCheckOnly then error "check-only mode cannot request a cache read"
   let (_, outcome, token) ← withCacheToken url cacheToken fun token? => do
     let outcome ← send {url, out, token?, maxBytes, limits}
     meter.modify fun m => {
@@ -405,6 +407,7 @@ public def download
   (limits : TransferLimits := {}) (check : FilePath → LogIO PUnit := fun _ => pure ())
   (meter : IO.Ref Meter)
 : LogIO PUnit := do
+  if ← getCheckOnly then error "check-only mode cannot download an artifact"
   createParentDirs file
   let tmp ← uniqueTmpPath file
   try

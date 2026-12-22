@@ -4,9 +4,10 @@ defaultTargets = ["Lake", "lake"]
 
 [[lean_lib]]
 name = "Lake"
-# Every module of Lake, as a toolchain's `libLake_shared` holds them, so that a test file run with `lean --run` can
-# call Lake's native code (`lake_plugin` in tests/common.sh)
-roots = ["Lake", "Lake.All"]
+# Every Lake module, as src/lakefile.toml.in and so a toolchain's `libLake_shared` have them: the shared library holds
+# modules no root imports, and `Lake.All`, whose initializer `lake_plugin` in tests/common.sh runs so that a test file
+# run with `lean --run` can call Lake's native code
+globs = ["Lake.*"]
 defaultFacets = ["shared"]
 # `Lake.Check` links the export parser, which lives beside `src/lake`
 needs = ["LeanExport"]

@@ -90,6 +90,7 @@ public def compileLeanModule
   (lean : FilePath := "lean")
   (takeSlot := true)
 : LogIO Unit := do
+  if ← getCheckOnly then error "check-only mode cannot compile a module"
   let mut args := leanArgs.push leanFile.toString
   if let some oleanFile := arts.olean? then
     createParentDirs oleanFile
@@ -125,6 +126,7 @@ public def compileO
   (oFile srcFile : FilePath)
   (moreArgs : Array String := #[]) (compiler : FilePath := "cc")
 : LogIO Unit := do
+  if ← getCheckOnly then error "check-only mode cannot compile an object"
   createParentDirs oFile
   withBuildSlot do
   proc (lend := true) {
@@ -144,6 +146,7 @@ public def rspContents (args : Array String) : String :=
     text ++ s!"\"{arg}\"\n"
 
 public def mkArgs (basePath : FilePath) (args : Array String) : LogIO (Array String) := do
+  if ← getCheckOnly then error "check-only mode cannot write a response file"
   -- Use response file to avoid potentially exceeding CLI length limits.
   -- On Windows this is always needed; on macOS/Linux this is needed for large
   -- projects like Mathlib where the number of object files exceeds ARG_MAX.
@@ -209,6 +212,7 @@ public def download
   (check : FilePath → LogIO PUnit := fun _ => pure ())
   (limits : TransferLimits := {retries := 0})
 : LogIO PUnit := do
+  if ← getCheckOnly then error "check-only mode cannot download a file"
   createParentDirs file
   let tmp ← uniqueTmpPath file
   try
@@ -243,6 +247,7 @@ public def download
 
 /-- Unpack an archive `file` using `tar` into the directory `dir`. -/
 public def untar (file : FilePath) (dir : FilePath) (gzip := true) : LogIO PUnit := do
+  if ← getCheckOnly then error "check-only mode cannot unpack an archive"
   IO.FS.createDirAll dir
   let mut opts := "-xvv"
   if gzip then

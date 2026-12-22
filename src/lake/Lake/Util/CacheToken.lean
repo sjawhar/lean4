@@ -7,7 +7,7 @@ module
 
 prelude
 public import Lake.Util.Log
-import Lake.Util.IO
+public import Lake.Util.IO
 import Lake.Util.Proc
 import Std.Sync.Mutex
 import Init.Data.String.TakeDrop
@@ -71,6 +71,10 @@ structure State where
 /-- The token or the last failure of this Lake process. -/
 builtin_initialize cached : Std.Mutex State ← Std.Mutex.new {}
 
+/-- Forgets the token and the last failure, which a new process obtains again. -/
+public def reset : BaseIO Unit :=
+  cached.atomically (set ({} : State))
+
 /--
 Whether `c` may appear in a bearer token, as RFC 6750 defines its syntax (`b64token`).
 Such a token has no quote, backslash, or whitespace, so it is safe in a `curl` configuration line.
@@ -101,11 +105,12 @@ output: the thread that reads that output then stays blocked until the process c
 -/
 def run (cmd : String) : BaseIO (Except RunError String) := do
   let act : IO (Option (String × UInt32)) := do
-    let child ← spawnProc (inheritBuildLock := false) {
+    let proc : ChildWithStderr .null .piped ← spawnProcWithStderr (inheritBuildLock := false) {
       cmd := "sh", args := #["-c", cmd]
-      stdin := .null, stdout := .piped, stderr := .inherit
+      stdin := .null, stdout := .piped
       setsid := true
     }
+    let child := proc.child
     let deadline := (← IO.monoMsNow) + timeLimitMs
     let output ← IO.asTask (prio := .dedicated) do
       let out ← child.stdout.readToEnd
@@ -218,6 +223,8 @@ once `act` is done. With no token, the arguments are empty.
   [Monad m] [MonadFinally m] [MonadLiftT IO m]
   (token? : Option String) (act : Array String → m α)
 : m α := do
+  if ← (show IO Bool from getCheckOnly) then
+    return ← (show IO α from throw <| IO.userError "check-only mode cannot prepare a cache request")
   let some token := token?
     | act #[]
   IO.FS.withTempFile fun h path => do

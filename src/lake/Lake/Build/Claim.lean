@@ -518,6 +518,12 @@ of the build, so it is persistent, as `claimWaits` is.
 builtin_initialize claimSightings : Std.Mutex (Std.TreeMap String (String × Nat)) ←
   Std.Mutex.new {}
 
+/-- Forgets the builds and claims this process has seen, as a new process starts (`Lake.Resident.processState`). -/
+public def resetClaimSightings : BaseIO Unit := do
+  claimParty.atomically (set ({} : Std.TreeSet String))
+  deferrals.atomically (set ({} : Std.TreeMap String (String × Nat)))
+  claimSightings.atomically (set ({} : Std.TreeMap String (String × Nat)))
+
 /--
 Records that this process sees the claim at `url` with `generation`, and returns for how many
 seconds, by this process's own monotonic clock, the claim has had that generation since this
@@ -836,23 +842,31 @@ is detached: the build runs the push in the foreground at its end instead (see
 def detachedPushShell (env : Env) : FilePath := env.pushShell
 
 /--
+The shell commands that close every descriptor above 2 that the shell inherited, by number, as `sh`
+cannot above 9 (Lean closes none of them when it starts a process). The detached push and the start of
+the resident Lake process (`Lake.Resident.startScript`) both begin with them.
+-/
+public def closeInheritedFdsScript : String :=
+  "for fd in /proc/$$/fd/* /dev/fd/*; do n=${fd##*/}; case $n in " ++
+  "\"\"|*[!0-9]*|0|1|2) ;; *) eval \"exec $n>&-\" ;; esac; done; "
+
+/--
 The script that starts a detached `lake cache push`: `bash -c <script> sh <log> <lake> cache push …`.
-It closes every descriptor above 2 that Lake inherited (for example the lock of a wrapper such as
-`lbq.sh`, which the push would otherwise hold until it ends; Lean closes none of them when it starts
-a process), sends its output to the log, starts the push in the background, writes a line that
-names it, and ends. So the push is no child of Lake (which reaps the shell at once) and no zombie
-stays behind.
+It closes every descriptor above 2 that Lake inherited (`closeInheritedFdsScript`; for example the lock
+of a wrapper such as `lbq.sh`, which the push would otherwise hold until it ends), sends its output to
+the log, starts the push in the background, writes a line that names it, and ends. So the push is no
+child of Lake (which reaps the shell at once) and no zombie stays behind.
 -/
 def detachedPushScript : String :=
   "log=$1; shift; " ++
-  "for fd in /proc/$$/fd/* /dev/fd/*; do n=${fd##*/}; case $n in " ++
-  "\"\"|*[!0-9]*|0|1|2) ;; *) eval \"exec $n>&-\" ;; esac; done; " ++
+  closeInheritedFdsScript ++
   "exec >>\"$log\" 2>&1 </dev/null; " ++
   "\"$@\" & " ++
   "echo \"lake cache push: started, pid $!, by pid $PPID, at $(date -u +%Y-%m-%dT%H:%M:%SZ)\""
 
 /-- Moves `Cache.pushLogFile` to `push.log.1` once it is larger than `pushLogMaxBytes`. -/
 def rotatePushLog (cache : Cache) : BaseIO Unit := do
+  if ← getCheckOnly then return
   let log := cache.pushLogFile
   if let .ok md ← log.metadata.toBaseIO then
     if md.byteSize > pushLogMaxBytes then
@@ -910,7 +924,8 @@ outlives the build and a Ctrl-C that stops it. Its output goes to `Cache.pushLog
 without the workspace build lock (`spawnProc` with `inheritBuildLock := false`), which it would hold
 until it ends, past the build.
 -/
-public def startBuildPush (env : Env) (cache : Cache) : IO Bool :=
+public def startBuildPush (env : Env) (cache : Cache) : IO Bool := do
+  if ← getCheckOnly then return false
   buildPush.atomically do
     if (← get).started then
       return false
@@ -963,6 +978,7 @@ Runs `lake cache push` of `cache`'s queue and waits for it, appending its output
 by then. Returns its exit code.
 -/
 public def runForegroundPush (env : Env) (cache : Cache) : IO UInt32 := do
+  if ← getCheckOnly then throw <| IO.userError "check-only mode cannot push cache entries"
   rotatePushLog cache
   let out ← outputProc {
     cmd := env.lake.lake.toString, args := #["cache", "push", "--wait"], env := pushEnv env cache

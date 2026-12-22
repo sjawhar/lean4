@@ -375,6 +375,7 @@ the new one. The temporary file is per process: concurrent writers (e.g. `lake s
 each rename a whole file, and the last one wins. A failed write removes its temporary file.
 -/
 public def writeModuleTimesFile (path : FilePath) (contents : String) : IO Unit := do
+  if ← getCheckOnly then return
   let tmp := path.addExtension s!"{← IO.Process.getPID}.tmp"
   createParentDirs path
   try
