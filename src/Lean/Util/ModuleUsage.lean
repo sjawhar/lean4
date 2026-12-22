@@ -1853,7 +1853,7 @@ structure UsekeyPartData where
   specLookups : Array (Digest × Digest)
 
 /-- The version of the `usekey.part` layout (`writeUsekeyPart`, `doc/dev/usekey-part.md`). -/
-def usekeyPartVersion : Nat := 3
+def usekeyPartVersion : Nat := 4
 
 /-- An importer view of the `.usage` (the `.usekey`'s `importer` or `importerE`): the bytes Lake's
 `ImporterView.importerJson` gives, compressed, for view `v` of the `.usage` that `d` describes, with `importedClosures`
@@ -1887,18 +1887,6 @@ private def importerViewJsonOf (d : UsekeyPartData) (v : UsekeyPartView) (import
 private def isModuleSystemArts (arts : ImportArtifacts) : Bool :=
   arts.toArrays.size > 1
 
-/-- Lake's `modsysHash` of the closure `importArts`: for each `module` file, in the map's order, its name, the number of
-its artifacts and the `fileDigest` of each (`ImportArtifacts.toArrays`). -/
-private def modsysDigest (importArts : NameMap ImportArtifacts) : IO Digest := do
-  let mut e : Enc := {}
-  for (m, arts) in importArts do
-    if isModuleSystemArts arts then
-      let paths := arts.toArrays.flatten
-      e := e.name m |>.nat paths.size
-      for p in paths do
-        e := e.digest (← fileDigest p)
-  return e.finish
-
 /-- Lake's `UsageSidecar.pins` of the closure `importArts` for the closure rows `rows` (module, loaded with data, IR
 loaded): with no rows, every `module` file pinned whole; otherwise each `module` file with a row, whole when the row
 has no data, for its IR when the row has IR. -/
@@ -1915,37 +1903,22 @@ private def usekeyPins (rows : Array (Name × Bool × Bool)) (importArts : NameM
       else if hasIR then pins := pins.push (m, false)
   return pins
 
-/-- Lake's `pinsHash` of `pins` over the closure `importArts`: every part of a module pinned whole, the IR row of one
-pinned for its IR, with their names. -/
-private def pinsDigest (importArts : NameMap ImportArtifacts) (pins : Array (Name × Bool)) : IO Digest := do
-  let mut e := ({} : Enc).nat pins.size
-  for (m, whole) in pins do
-    e := e.name m |>.bool whole
-    match importArts.find? m with
-    | none => e := e.u8 0
-    | some arts =>
-      let parts := arts.toArrays
-      let paths := if whole then parts.flatten else parts[1]?.getD #[]
-      e := e.u8 1 |>.nat paths.size
-      for p in paths do
-        e := e.digest (← fileDigest p)
-  return e.finish
-
 /--
 Writes the module's part of its usage key to `req.path` (`lean --usekey`; the layout is `doc/dev/usekey-part.md`,
-format 3): a header line of JSON, then the private importer view of the `.usage` (`importerViewJsonOf`) and, for a
+format 4): a header line of JSON, then the private importer view of the `.usage` (`importerViewJsonOf`) and, for a
 `module` file with an exported view, that one. The header holds what Lake checks or copies into its version-27 key: the
-closure rows as the `.usage` has them, the `extra` modules with the `fileDigest` of each one's `.olean` in
-`req.importArts` and its `moduleDigest` as the compile imported it, the closure strategy (`flat`, Lake's
-`flatClosure`), the direct imports' closures, the pins (Lake's `UsageSidecar.pins`) and their hash (`modsys`, Lake's
-`pinsHash`), the hash of every `module` file of the closure (`modsysAll`, Lake's `modsysHash`), the `fileDigest` and
-`Digest.ofBytes` of `req.olean`, for a `module` file the `fileDigest` of its `.olean.server` and `.olean.private`, the
-digest of the `.usage` bytes, and `refused`: `"uncovered"`, with the views empty, when a module of `req.importArts` that
-the compile loaded with data carried no digests (Lake's `UsageSidecar.uncoveredModule?`), which `uncovered` names. Lake
-joins the part with what only it has (its trace hashes, the compile's log and the closure of the imports' current keys)
-into the `.usekey`. With `req.compact?`, it first writes there the compact record of the `.usage` that the usage index
-keeps (`PrefilterUsage.encode`, `lean --usage-compact`): empty with `refused`, or when the record cannot encode a name,
-and written either way, since a service action's declared outputs must exist.
+closure rows as the `.usage` has them, the `extra` modules with the `moduleDigest` of each as the compile imported it,
+the closure strategy (`flat`, Lake's `flatClosure`), the direct imports' closures, the pins (Lake's
+`UsageSidecar.pins`), the `fileDigest` and `Digest.ofBytes` of `req.olean`, for a `module` file the `fileDigest` of its
+`.olean.server` and `.olean.private`, the digest of the `.usage` bytes, and `refused`: `"uncovered"`, with the views
+empty, when a module of `req.importArts` that the compile loaded with data carried no digests (Lake's
+`UsageSidecar.uncoveredModule?`), which `uncovered` names. The part reads no import's artifacts: the compile's read
+record (`lean --reads`) would hold such a read, which the key does not determine with the usage cutoff on. Lake joins
+the part with what only it has, or has hashed already (its trace hashes, the compile's log, the closure of the
+imports' current keys, the hash of the pinned files, `pinsHash`, and of each `extra` module's `.olean`), into the
+`.usekey`. With `req.compact?`, it first writes there the compact record of the `.usage` that the usage index keeps
+(`PrefilterUsage.encode`, `lean --usage-compact`): empty with `refused`, or when the record cannot encode a name, and
+written either way, since a service action's declared outputs must exist.
 -/
 def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := do
   let importArts := req.importArts
@@ -1963,17 +1936,8 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
     else some m
   let covered := uncovered.isNone
   let importedDigests : NameMap Digest := d.importedDigests.foldl (fun m (n, x) => m.insert n x) {}
-  let mut oleans : NameMap (Option Digest) := {}
-  let mut extra : Array (Name × Option Digest × Option Digest) := Array.emptyWithCapacity d.extra.size
-  for m in d.extra do
-    let olean? ← match oleans.find? m with
-      | some o => pure o
-      | none => ((importArts.find? m).bind (·.olean?)).mapM fileDigest
-    oleans := oleans.insert m olean?
-    extra := extra.push (m, olean?, importedDigests.find? m)
+  let extra := d.extra.map fun m => (m, importedDigests.find? m)
   let pins := usekeyPins d.flatRows importArts
-  let modsys ← pinsDigest importArts pins
-  let modsysAll ← modsysDigest importArts
   let oleanBytes ← IO.FS.readBinFile req.olean
   let parts? ← if d.isModule then do
       let server ← fileDigest (req.olean.addExtension "server")
@@ -1991,14 +1955,12 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
   if let some path := req.compact? then
     writeFileReplacing path compact
   let mut h := "{\"closureFlat\":" ++ d.closureFlat
-  h := arrayJsonInto (h ++ ",\"extra\":") extra fun acc (m, o, x) =>
-    (optDigestJsonInto ((optDigestJsonInto ((nameJsonInto (acc.push '[') m).push ',') o).push ',') x).push ']'
+  h := arrayJsonInto (h ++ ",\"extra\":") extra fun acc (m, x) =>
+    (optDigestJsonInto ((nameJsonInto (acc.push '[') m).push ',') x).push ']'
   h := h ++ ",\"flat\":" ++ toString flat
   h := arrayJsonInto (h ++ ",\"importedClosures\":") d.importedClosures nameDigestJsonInto
   h := h ++ ",\"importer\":" ++ toString importer.size
   h := h ++ ",\"importerE\":" ++ (importerE?.elim "null" (toString ·.size))
-  h := digestJsonInto (h ++ ",\"modsys\":") modsys
-  h := digestJsonInto (h ++ ",\"modsysAll\":") modsysAll
   h := digestJsonInto (h ++ ",\"olean\":") (fileDigestOfBytes oleanBytes)
   h := digestJsonInto (h ++ ",\"oleanSha\":") (Digest.ofBytes oleanBytes)
   h := arrayJsonInto (h ++ ",\"pins\":") pins fun acc (m, whole) =>
