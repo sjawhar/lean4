@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,22 +43,16 @@ func cacheSiblingPack(t *testing.T, olean string, allParts bool) {
 	if !allParts {
 		return
 	}
-	header, body, ok := bytes.Cut(pack, []byte("\n"))
-	fields := strings.Fields(string(header))
-	if !ok || len(fields) != 5 || fields[0] != "lake-usepack" || fields[1] != "1" {
-		t.Fatalf("%s: malformed usage pack header: %q", stem, header)
+	// This ordinary replay must hold its records locally. In v28 the
+	// decoder also verifies the views when the pack names them.
+	parts, err := decodeNativeMigrationPack(pack, nil)
+	if err != nil {
+		t.Fatalf("%s: %v", stem, err)
 	}
-	for i, part := range []string{"k", "u", "v"} {
-		n, ok := strings.CutPrefix(fields[i+2], part+"=")
-		size, _, hasDigest := strings.Cut(n, ":")
-		length, err := strconv.Atoi(size)
-		if !ok || !hasDigest || err != nil || length <= 0 || length > len(body) {
-			t.Fatalf("%s: missing or truncated pack part %s: %q", stem, part, header)
+	for _, tag := range []string{"k", "u", "v"} {
+		if len(parts[tag]) == 0 {
+			t.Fatalf("%s: missing held pack part %s", stem, tag)
 		}
-		body = body[length:]
-	}
-	if len(body) != 0 {
-		t.Fatalf("%s: %d bytes beyond the usage pack parts", stem, len(body))
 	}
 }
 

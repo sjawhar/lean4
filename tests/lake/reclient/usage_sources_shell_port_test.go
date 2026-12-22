@@ -121,7 +121,7 @@ needs = ["sourceA"]
 			t.Fatal("declaring an import source leaked checkout-specific paths or an undeclared alias")
 		}
 		nativeRouteInput(t, c, consumer, "lib/usagesources/P/A.olean", producer.output(t, "lib/usagesources/P/A.olean"))
-		if len(nativeMigrationPack(t, filepath.Join(root, ".lake/build/lib/lean/Reader.usepack"))["k"]) == 0 {
+		if len(nativeMigrationPack(t, filepath.Join(root, ".lake/build/lib/lean/Reader.usepack"), c.fake.CAS.Get)["k"]) == 0 {
 			t.Fatal("the clean, captured reader source did not yield a usage key")
 		}
 		actions = append(actions, consumer.id)
@@ -242,7 +242,7 @@ func TestServiceSourceRaceDoesNotPublishUsageKey(t *testing.T) {
 				}
 				return
 			}
-			if pack := nativeMigrationPack(t, stem+".usepack"); pack["k"] != nil {
+			if pack := nativeMigrationPack(t, stem+".usepack", c.fake.CAS.Get); pack["k"] != nil {
 				t.Fatal("the raced source acquired a reusable usage key")
 			}
 			if arm == "before-snapshot" {
@@ -308,7 +308,7 @@ func TestServiceInvalidCapturedSourceRetriesWithoutUsagePublication(t *testing.T
 	stem := filepath.Join(root, ".lake/build/lib/lean/P/B")
 	integrityAbsent(t, stem+".trace")
 	integrityAbsent(t, stem+".usekey")
-	if pack := nativeMigrationPack(t, stem+".usepack"); pack["k"] != nil {
+	if pack := nativeMigrationPack(t, stem+".usepack", c.fake.CAS.Get); pack["k"] != nil {
 		t.Fatal("the by-path retry acquired a reusable usage key")
 	}
 	if data, err := os.ReadFile(export); !os.IsNotExist(err) {
@@ -352,12 +352,12 @@ func readUsageSourceTrace(t *testing.T, stem string) usageSourceTrace {
 	return trace
 }
 
-func usageSourcePack(t *testing.T, stem string, trace usageSourceTrace) map[string][]byte {
+func usageSourcePack(t *testing.T, stem string, trace usageSourceTrace, lookup ...nativeMigrationBlobLookup) map[string][]byte {
 	t.Helper()
 	for _, ext := range []string{"usage", "resolved", "usekey"} {
 		integrityAbsent(t, stem+"."+ext)
 	}
-	parts := nativeMigrationPack(t, stem+".usepack")
+	parts := nativeMigrationPack(t, stem+".usepack", lookup...)
 	var key struct{ Input, Local string }
 	integrityOK(t, json.Unmarshal(parts["k"], &key))
 	if key.Input != trace.DepHash || key.Local != trace.LocalHash {
@@ -518,7 +518,8 @@ name = "Importer"
 		serviceStem := filepath.Join(root, ".lake/build/lib/lean", mod)
 		localStem := filepath.Join(local, ".lake/build/lib/lean", mod)
 		serviceTrace, localTrace := readUsageSourceTrace(t, serviceStem), readUsageSourceTrace(t, localStem)
-		serviceParts, localParts := usageSourcePack(t, serviceStem, serviceTrace), usageSourcePack(t, localStem, localTrace)
+		serviceParts := usageSourcePack(t, serviceStem, serviceTrace, c.fake.CAS.Get)
+		localParts := usageSourcePack(t, localStem, localTrace)
 		call := nativeRouteAction(t, actions, "src/"+mod+".lean")
 		requireUsageSourceAction(t, c, call, pkg, mod, string(integrityRead(t, filepath.Join(root, mod+".lean"))), serviceTrace)
 		for tag, ext := range map[string]string{"u": "usage", "v": "resolved"} {
@@ -602,7 +603,7 @@ def a : Nat := seedValue
 		trace := readUsageSourceTrace(t, file)
 		requireUsageSourceAction(t, c, wire, "usagesourceretrace", "P/"+mod, files["P/"+mod+".lean"], trace)
 		requireUsageSourceCache(t, c.cache, "usagesourceretrace", file, trace, true)
-		current := usageSourcePack(t, file, trace)
+		current := usageSourcePack(t, file, trace, c.fake.CAS.Get)
 		for tag, ext := range map[string]string{"u": "usage", "v": "resolved"} {
 			if digest.NewFromBlob(current[tag]).String() != trace.Remote.Outputs[ext].Digest {
 				t.Errorf("%s pack part %s does not match its service output", mod, tag)

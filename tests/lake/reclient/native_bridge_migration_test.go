@@ -3,6 +3,7 @@ package fixtureloopback
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -384,29 +385,102 @@ func nativeMigrationCheckDescr(t *testing.T, c *cachePolicyCase, file, descr str
 	}
 }
 
-func nativeMigrationPack(t *testing.T, file string) map[string][]byte {
+type nativeMigrationBlobLookup func(digest.Digest) ([]byte, bool)
+
+// nativeMigrationPack returns bytes for every part. A reference is not a
+// substitute for bytes; callers inspecting service packs must supply a lookup.
+func nativeMigrationPack(t *testing.T, file string, lookup ...nativeMigrationBlobLookup) map[string][]byte {
 	t.Helper()
-	header, data, ok := bytes.Cut(nativeRouteRead(t, file), []byte("\n"))
-	if !ok {
-		t.Fatalf("missing usage pack header: %s", file)
+	var get nativeMigrationBlobLookup
+	switch len(lookup) {
+	case 0:
+	case 1:
+		get = lookup[0]
+	default:
+		t.Fatal("nativeMigrationPack takes at most one blob lookup")
 	}
-	parts := make(map[string][]byte, 3)
-	for _, field := range strings.Fields(string(header)) {
-		tag, size, _ := strings.Cut(field, "=")
-		if (tag != "u" && tag != "v" && tag != "k") || size == "-" {
-			continue
-		}
-		size, _, _ = strings.Cut(size, ":")
-		n, err := strconv.Atoi(size)
-		if err != nil || n <= 0 || n > len(data) || parts[tag] != nil {
-			t.Fatalf("invalid usage pack part %q in %s", field, file)
-		}
-		parts[tag], data = data[:n], data[n:]
+	parts, err := decodeNativeMigrationPack(nativeRouteRead(t, file), get)
+	if err != nil {
+		t.Fatalf("%s: %v", file, err)
 	}
-	if len(data) != 0 || parts["u"] == nil || parts["v"] == nil {
+	if parts["u"] == nil || parts["v"] == nil {
 		t.Fatalf("incomplete usage pack: %s", file)
 	}
 	return parts
+}
+
+func decodeNativeMigrationPack(pack []byte, get nativeMigrationBlobLookup) (map[string][]byte, error) {
+	header, data, ok := bytes.Cut(pack, []byte("\n"))
+	if !ok || len(header) >= 512 {
+		return nil, fmt.Errorf("missing or oversized usage pack header")
+	}
+	fields := strings.Split(string(header), " ")
+	if len(fields) < 2 || fields[0] != "lake-usepack" {
+		return nil, fmt.Errorf("invalid usage pack header %q", header)
+	}
+	tags := []string{"k", "u", "v"}
+	switch fields[1] {
+	case "1", "2":
+	case "3":
+		tags = []string{"k", "w", "u", "v"}
+	default:
+		return nil, fmt.Errorf("unsupported usage pack header %q", header)
+	}
+	if len(fields) != len(tags)+2 {
+		return nil, fmt.Errorf("invalid usage pack header %q", header)
+	}
+	parts := make(map[string][]byte, len(tags))
+	for i, tag := range tags {
+		field := fields[i+2]
+		entry, ok := strings.CutPrefix(field, tag+"=")
+		if !ok {
+			return nil, fmt.Errorf("invalid part %q: want %s", field, tag)
+		}
+		if entry == "-" {
+			continue
+		}
+		size, hash, held := strings.Cut(entry, ":")
+		hashLen := 32
+		if !held {
+			size, hash, ok = strings.Cut(entry, "@")
+			if !ok || tag == "k" || fields[1] == "1" {
+				return nil, fmt.Errorf("invalid part %q", field)
+			}
+			hashLen = 64
+		}
+		n, err := strconv.ParseUint(size, 10, 63)
+		// An uncovered v28 compile writes an empty views record.
+		if err != nil || (n == 0 && tag != "w") || len(hash) != hashLen || strings.Trim(hash, "0123456789abcdef") != "" {
+			return nil, fmt.Errorf("invalid part %q", field)
+		}
+		if held {
+			if n > uint64(len(data)) {
+				return nil, fmt.Errorf("truncated part %s", tag)
+			}
+			part := data[:n:n]
+			if digest.NewFromBlob(part).Hash[:32] != hash {
+				return nil, fmt.Errorf("digest mismatch for held part %s", tag)
+			}
+			parts[tag], data = part, data[n:]
+			continue
+		}
+		key := digest.Digest{Hash: hash, Size: int64(n)}
+		if get == nil {
+			return nil, fmt.Errorf("no blob lookup for external part %s (%s)", tag, key)
+		}
+		part, found := get(key)
+		if !found {
+			return nil, fmt.Errorf("missing blob for external part %s (%s)", tag, key)
+		}
+		if digest.NewFromBlob(part) != key {
+			return nil, fmt.Errorf("digest mismatch for external part %s (%s)", tag, key)
+		}
+		parts[tag] = part
+	}
+	if len(data) != 0 {
+		return nil, fmt.Errorf("usage pack has %d trailing bytes", len(data))
+	}
+	return parts, nil
 }
 
 func TestNativePromotionExportsCurrentArtifacts(t *testing.T) {
@@ -523,7 +597,7 @@ func TestNativePromotionExportsCurrentArtifacts(t *testing.T) {
 		var pack string
 		integrityOK(t, json.Unmarshal(cached["p"], &pack))
 		nativeMigrationCheckDescr(t, c, stem+".usepack", pack)
-		parts := nativeMigrationPack(t, stem+".usepack")
+		parts := nativeMigrationPack(t, stem+".usepack", c.fake.CAS.Get)
 		for tag, key := range map[string]string{"u": "usage", "v": "resolved"} {
 			if got, want := digest.NewFromBlob(parts[tag]).String(), trace.Remote.Outputs[key].Digest; got != want {
 				t.Errorf("%s usage pack part %s = %s, want service output %s", mod, tag, got, want)

@@ -71,11 +71,11 @@ func lazyFaultHashForA(cmd *repb.Command) bool {
 		slices.Contains(args[3:], "lib/"+lazyFaultPackage+"/P/A.olean")
 }
 
-func lazyFaultHeldPack(t *testing.T, root, mod string) map[string][]byte {
+func lazyFaultHeldPack(t *testing.T, c *cachePolicyCase, root, mod string) map[string][]byte {
 	t.Helper()
 	trace := lazyFaultTrace(t, root, mod)
 	stem := filepath.Join(root, integrityBuildDir, "lib/lean", mod)
-	parts := nativeMigrationPack(t, stem+".usepack")
+	parts := nativeMigrationPack(t, stem+".usepack", c.fake.CAS.Get)
 	integrityAbsent(t, stem+".usekey")
 	integrityAbsent(t, stem+".usepack.hash")
 	for ext := range trace.Remote.Outputs {
@@ -154,8 +154,8 @@ func TestLazyCutoffKeepsImporterWithoutDownloadingItsInputs(t *testing.T) {
 			}
 			for _, mod := range []string{"P/A", "P/B", "P/C"} {
 				logOutcomeAssert(t, cached, strings.ReplaceAll(mod, "/", "."), "cached", "")
-				want := nativeMigrationPack(t, filepath.Join(eager, integrityBuildDir, "lib/lean", mod+".usepack"))
-				parts := lazyFaultHeldPack(t, root, mod)
+				want := nativeMigrationPack(t, filepath.Join(eager, integrityBuildDir, "lib/lean", mod+".usepack"), c.fake.CAS.Get)
+				parts := lazyFaultHeldPack(t, c, root, mod)
 				if len(want["k"]) == 0 || !reflect.DeepEqual(parts, want) {
 					t.Fatalf("%s lazy pack changed the eager usage key or sidecar bytes", mod)
 				}
@@ -183,7 +183,7 @@ func TestLazyCutoffKeepsImporterWithoutDownloadingItsInputs(t *testing.T) {
 			if mode == "separate-build" {
 				_, rows := lazyFaultBuild(t, c, root, lazy, "+P.A")
 				logOutcomeAssert(t, rows, "P.A", "executed", "")
-				lazyFaultHeldPack(t, root, "P/A")
+				lazyFaultHeldPack(t, c, root, "P/A")
 			}
 			// After a separate producer build, the next process must use the trace/pack, not in-memory digests.
 			before = len(calls())
@@ -233,7 +233,7 @@ func TestLazyCutoffKeepsImporterWithoutDownloadingItsInputs(t *testing.T) {
 			}
 			lazyFaultRequireReads(t, c, reads)
 			for _, mod := range []string{"P/A", "P/B", "P/C"} {
-				lazyFaultHeldPack(t, root, mod)
+				lazyFaultHeldPack(t, c, root, mod)
 			}
 		})
 	}
@@ -438,7 +438,7 @@ func TestLazyCutoffReadsModuleSystemDigestsWithoutDownloads(t *testing.T) {
 				t.Fatalf("module-system trace or importer verdict differs under lazy mode: eager=%+v lazy=%+v", wantRows, rows)
 			}
 			lazyFaultRequireReads(t, c, reads)
-			lazyFaultHeldPack(t, root, "M")
+			lazyFaultHeldPack(t, c, root, "M")
 		}
 	}
 }
@@ -467,8 +467,8 @@ func TestLazyCutoffRestoresHeldOutputsFromUsageIndex(t *testing.T) {
 	if !reflect.DeepEqual(want.Remote, got.Remote) || got.DepHash != want.DepHash {
 		t.Fatalf("the index changed the original importer action or its current input key: got %+v, want %+v", got, want)
 	}
-	lazyFaultHeldPack(t, fresh, "P/A")
-	lazyFaultHeldPack(t, fresh, "P/B")
+	lazyFaultHeldPack(t, c, fresh, "P/A")
+	lazyFaultHeldPack(t, c, fresh, "P/B")
 }
 
 func TestLazyCutoffIsOffWhenUnset(t *testing.T) {
@@ -990,7 +990,7 @@ func TestEagerCutoffOutageDoesNotPublishHeldImporterOutputs(t *testing.T) {
 	root := lazyFaultTree(t, "")
 	flags := append(slices.Clone(lazyFaultNoCache), "LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=1")
 	lazyFaultBuild(t, c, root, append(slices.Clone(flags), "LAKE_REMOTE_EXEC_LAZY=1"), "+P.B")
-	lazyFaultHeldPack(t, root, "P/B")
+	lazyFaultHeldPack(t, c, root, "P/B")
 	trace, pack := lostReaderFile(root, "B", "trace"), lostReaderFile(root, "B", "usepack")
 	savedTrace, savedPack := integrityRead(t, trace), integrityRead(t, pack)
 	reads := lazyFaultOutputReads(t, c, root, "P/B")
