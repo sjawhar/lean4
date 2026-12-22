@@ -1858,14 +1858,40 @@ partial def resolveScope (ws : Workspace) (graph : Std.HashMap Name (Array Name)
     if todo.isEmpty then break
   return sc
 
+/-- The dependents outside scope `sc` whose builds Lake cannot see the reads of, each with its kind, its name and the
+spec that builds it: every custom target and external library outside the scope (an input file or directory reads no
+module's outputs, and is not one), every custom facet of a library, executable, external library or custom target
+outside the scope, and every custom package facet of a package not in the scope whole. -/
+def opaqueDependents (ws : Workspace) (sc : Scope) (custom : Array (Name × Name)) :
+    Array (String × String × String) := Id.run do
+  let mut out : Array (String × String × String) := #[]
+  let outside (p t : Name) : Bool := !sc.packages.contains p && !sc.targets.contains (p, t)
+  for pkg in ws.packages do
+    let p := pkg.baseName
+    for d in pkg.targetDecls do
+      if !outside p d.name then continue
+      if d.kind == ExternLib.configKind then out := out.push ("extern_lib", s!"{p}/{d.name}", s!"@{p}/{d.name}")
+      else if d.kind != LeanLib.configKind && d.kind != LeanExe.configKind && d.kind != InputFile.configKind &&
+          d.kind != InputDir.configKind then
+        out := out.push ("target", s!"{p}/{d.name}", s!"@{p}/{d.name}")
+    for (kind, facet) in custom do
+      if kind == Module.facetKind then continue
+      if kind == Package.facetKind then
+        unless sc.packages.contains p do out := out.push ("facet", s!"@{p}:{facet}", s!"@{p}:{facet}")
+      else
+        for d in pkg.targetDecls do
+          if d.kind == kind && outside p d.name then
+            out := out.push ("facet", s!"{p}/{d.name}:{facet}", s!"@{p}/{d.name}:{facet}")
+  return out
+
 /-- The dependents outside scope `sc` of module `e`, each with its kind: every module of the local import graph
 outside the scope that imports `e`, directly or not (`ups`, the set of `e`'s importers); every library outside the
-scope one of whose modules is `e` or imports it, and every executable whose root is; every custom target and external
-library outside the scope, as Lake cannot see what their builds read (an input file or directory reads no module's
-outputs, and is not one); and every custom facet of a library, executable, external library or custom target
-outside the scope, and every custom package facet of a package not in the scope whole. -/
+scope one of whose modules is `e` or imports it, and every executable whose root is; and each opaque dependent
+(`opaqueDependents`) whose trace (`traced`, by name: the modules whose outputs its build fetched, which a fetch of an
+importer's outputs includes) holds `e`, or that has no trace (its build failed). -/
 def outsideDependents (ws : Workspace) (sc : Scope) (libMods : Array (Name × Name × Array Name))
-    (custom : Array (Name × Name)) (e : Name) (ups : Std.HashSet Name) : Array (String × String) := Id.run do
+    (opaques : Array (String × String × String)) (traced : Std.HashMap String (Std.HashSet Name)) (e : Name)
+    (ups : Std.HashSet Name) : Array (String × String) := Id.run do
   let mut out : Array (String × String) := #[]
   for m in ups.toArray.qsort nameLt do
     unless sc.modules.contains m do out := out.push ("module", m.toString (escape := false))
@@ -1877,19 +1903,10 @@ def outsideDependents (ws : Workspace) (sc : Scope) (libMods : Array (Name × Na
     let p := pkg.baseName
     for exe in pkg.leanExes do
       if outside p exe.name && reaches exe.root.name then out := out.push ("lean_exe", s!"{p}/{exe.name}")
-    for d in pkg.targetDecls do
-      if !outside p d.name then continue
-      if d.kind == ExternLib.configKind then out := out.push ("extern_lib", s!"{p}/{d.name}")
-      else if d.kind != LeanLib.configKind && d.kind != LeanExe.configKind && d.kind != InputFile.configKind &&
-          d.kind != InputDir.configKind then
-        out := out.push ("target", s!"{p}/{d.name}")
-    for (kind, facet) in custom do
-      if kind == Module.facetKind then continue
-      if kind == Package.facetKind then
-        unless sc.packages.contains p do out := out.push ("facet", s!"@{p}:{facet}")
-      else
-        for d in pkg.targetDecls do
-          if d.kind == kind && outside p d.name then out := out.push ("facet", s!"{p}/{d.name}:{facet}")
+  for (k, n, _) in opaques do
+    match traced[n]? with
+    | some mods => if mods.contains e then out := out.push (k, n)
+    | none => out := out.push (k, s!"{n} (untraced: its build failed)")
   return out
 
 /-- The arguments of `verify`. -/
@@ -2041,11 +2058,67 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   -- the scope's builds do not build or compare that dependent
   let mut scopeOut : Std.HashMap Name String := {}
   let mut scopeOutJson : Array Json := #[]
+  let mut scopeTraceJson : Json := .null
   if let some sc := scope? then
     let mut libMods : Array (Name × Name × Array Name) := #[]
     for pkg in ws.packages do
       for lib in pkg.leanLibs do
         libMods := libMods.push (pkg.baseName, lib.name, (← lib.getModuleArray).map (·.name))
+    -- The trace of each opaque dependent: one build of it alone, with `LAKE_FETCH_TRACE` (`Lake.traceModuleFetch`),
+    -- which records each module whose outputs it fetched. Cached by the workspace's commit and the digest of its
+    -- configuration file, in a clean checkout only; a build that fails leaves the dependent untraced
+    let opaques := opaqueDependents ws sc custom
+    let repo : GitRepo := ⟨ws.root.dir⟩
+    let commit? ← repo.getHeadRevision?
+    let clean ← if commit?.isSome then (!·) <$> repo.hasDiff else pure false
+    let cfgDigest := fileDigestOf (← IO.FS.readBinFile ws.root.configFile)
+    let cacheFile? : Option FilePath := if clean then
+        commit?.map fun c => ws.lakeDir / "usage-imports" / "fetch-trace" / s!"{c}-{(cfgDigest.take 16).copy}.json"
+      else none
+    let mut cached : Std.HashMap String Json := {}
+    if let some f := cacheFile? then
+      if ← f.pathExists then
+        if let .ok (.obj kvs) := Json.parse (← IO.FS.readFile f) then
+          cached := kvs.foldl (init := cached) fun acc k v => acc.insert k v
+    let traceDir ← IO.FS.createTempDir
+    let mut traced : Std.HashMap String (Std.HashSet Name) := {}
+    let mut traceJson : Array Json := #[]
+    let mut toCache : Array (String × Json) := #[]
+    for h : i in [0:opaques.size] do
+      let (k, n, spec) := opaques[i]
+      let (result, wasCached) ← match cached[spec]? with
+        | some r => pure (r, true)
+        | none => do
+          let file := traceDir / s!"{i}.txt"
+          IO.FS.writeFile file ""
+          let env := #[("LAKE_FETCH_TRACE", some file.toString), ("LAKE_USAGE_CUTOFF", some "false"),
+            ("LAKE_ARTIFACT_CACHE", some "false")]
+          let child ← IO.Process.spawn
+            { cmd := lake.toString, args := #["build", spec], cwd := some ws.root.dir, env := env,
+              stdout := .null, stderr := .null }
+          let rc ← child.wait
+          if rc != 0 then pure (Json.null, false) else
+          let names := ((← IO.FS.readFile file).splitOn "\n").filter (!·.isEmpty)
+          let sorted := sortedNames (names.toArray.map String.toName)
+          pure (Json.arr (sorted.map fun m => Json.str (m.toString (escape := false))), false)
+      toCache := toCache.push (spec, result)
+      match result with
+      | .arr ns =>
+        let mods := ns.foldl (init := ({} : Std.HashSet Name)) fun s j =>
+          match j.getStr? with | .ok str => s.insert str.toName | .error _ => s
+        traced := traced.insert n mods
+        traceJson := traceJson.push <| Json.mkObj [("name", .str n), ("kind", .str k), ("spec", .str spec),
+          ("modules", toJson mods.size), ("cached", .bool wasCached)]
+      | _ =>
+        traceJson := traceJson.push <| Json.mkObj [("name", .str n), ("kind", .str k), ("spec", .str spec),
+          ("modules", .null), ("cached", .bool wasCached)]
+    IO.FS.removeDirAll traceDir
+    if let some f := cacheFile? then
+      if let some d := f.parent then IO.FS.createDirAll d
+      IO.FS.writeFile f (Json.mkObj toCache.toList).compress
+    scopeTraceJson := .arr traceJson
+    IO.eprintln s!"usage-imports verify: traces: {opaques.size} opaque dependents outside the scope, \
+      {traced.size} traced, {opaques.size - traced.size} untraced"
     for e in editedReport do
       if !sc.modules.contains e then
         scopeOut := scopeOut.insert e s!"the scope does not hold {e}, so no build of the scope builds it"
@@ -2060,7 +2133,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         unless ups.contains x do
           ups := ups.insert x
           stack := stack ++ (importers0[x]?).getD #[]
-      let deps := outsideDependents ws sc libMods custom e ups
+      let deps := outsideDependents ws sc libMods opaques traced e ups
       if let some (k, n) := deps[0]? then
         scopeOut := scopeOut.insert e s!"the {k} {n}, outside the scope, depends on it ({deps.size} dependents \
           outside the scope)"
@@ -2588,7 +2661,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
           ("modules", toJson sc.modules.size),
           ("targets", .arr ((sc.targets.toArray.map fun (p, t) => s!"{p}/{t}").qsort (· < ·) |>.map .str)),
           ("packages", .arr ((sc.packages.toArray.map toString).qsort (· < ·) |>.map .str)),
-          ("outside", .arr scopeOutJson)]),
+          ("outside", .arr scopeOutJson), ("traces", scopeTraceJson)]),
     ("baseline", baseJson),
     ("rounds", .arr (rounds.map (·.json))),
     ("rows", .arr rowsJson),

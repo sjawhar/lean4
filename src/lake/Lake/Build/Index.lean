@@ -9,6 +9,8 @@ prelude
 public import Lake.Build.Fetch
 import Lake.Config.Monad
 import Lake.Build.Topological
+import Lake.Build.Infos
+import Lake.Build.Facets
 import Lake.Util.StoreInsts
 
 /-!
@@ -25,6 +27,25 @@ open System (FilePath)
 
 namespace Lake
 
+/--
+`lake usage-imports verify --scope` sets `LAKE_FETCH_TRACE` to a file when it traces what a target outside the scope
+reads: each module one of whose facets a fetch asks for, but for the facets of its source (`input`, `lean`,
+`header`, `imports`, `transImports`, `precompileImports`), is appended to it, one name per line. A fetch of a
+module's outputs fetches its imports' in turn, so the file holds every module the build reads the outputs of.
+-/
+def traceModuleFetch (target : BuildKey) (facet : Lean.Name) : FetchM Unit := do
+  let m? : Option Lean.Name := match target with
+    | .module m => some m
+    | .packageModule _ m => some m
+    | _ => none
+  let some m := m? | return
+  if facet == Module.inputFacet || facet == Module.leanFacet || facet == Module.headerFacet ||
+      facet == Module.importsFacet || facet == Module.transImportsFacet || facet == Module.precompileImportsFacet then
+    return
+  if let some path ← IO.getEnv "LAKE_FETCH_TRACE" then
+    let h ← IO.FS.Handle.mk path .append
+    h.putStrLn (m.toString (escape := false))
+
 /-- Recursive build function for anything in the Lake build index. -/
 def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
   match info with
@@ -40,6 +61,7 @@ def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
     else
       error s!"invalid target '{info}': target not found in package"
   | .facet target kind data facet => do
+    traceModuleFetch target facet
     if let some config := (← getWorkspace).findFacetConfig? facet then
       if h : config.kind = kind then
         let recFetch := config.fetchFn <| cast (by simp [h]) data
