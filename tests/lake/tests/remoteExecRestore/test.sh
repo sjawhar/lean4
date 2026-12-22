@@ -999,9 +999,11 @@ case_26() {
 # For each form of the key, one letter escaped (`"fromRemote\u0043ache"`) and every letter escaped, the archive is `lake
 # pack`'s of pack_marked's tree with A's trace so changed, so that its bytes do not hold the text `fromRemoteCache`.
 # `lake unpack` and a download (case 12) of each archive exit 0, and A's unpacked trace, read through its name, has no
-# mark.
+# mark. Lake itself reads each form as the mark: a service-mode build of T.A in pack_marked's tree with A's trace so
+# changed replays A with neither a read of its shared mapping nor a run (checked_state `unchecked`), as for the mark
+# spelled plainly (case 2), where a trace with neither mark nor record costs a shared read (case 14).
 case_27() {
-  local pack="$W/escaped-key-pack-$s" form release archive route tree status got
+  local pack="$W/escaped-key-pack-$s" form release archive route tree status got seen=
   pack_marked "escaped-key-pack-$s" "$pack.tgz"
   cp "$pack/$OUT/A.trace" "$pack.trace"
   for form in one every; do
@@ -1018,7 +1020,11 @@ open(sys.argv[2], "w").write(text.replace("\"fromRemoteCache\"", f"\"{key}\""))'
     test_cmd "$PYTHON" -c 'import sys, tarfile
 trace = tarfile.open(sys.argv[1]).extractfile("./lib/lean/T/A.trace").read()
 assert b"fromRemoteCache" not in trace, trace' "$archive"
+    : > "$SERVER_LOG"
+    restore_build "escaped-key-read-$form-$s" "escaped-key-pack-$s" "$pack" T.A
+    seen+="${seen:+; }$form: $(checked_state "escaped-key-read-$form-$s" T.A "$a_hash")"
   done
+  test_exp "$seen" = 'one: unchecked; every: unchecked'
   for route in unpack release; do
     got=
     for form in one every; do
@@ -1036,25 +1042,33 @@ assert b"fromRemoteCache" not in trace, trace' "$archive"
 # (28) The automatic download of a dependency's build archive (`preferReleaseBuild`) under a file size limit that the
 # trace without the mark exceeds removes the marked trace, so that the build checks its module. The dependency
 # (make_release_tree's, with `preferReleaseBuild = true`) downloads `lake pack`'s archive of pack_marked's tree with A's
-# trace padded (pack_padded), and a root package requires it. A service-mode build of T.A in the root, under the limit
-# (fsize_limit, with SIGXFSZ ignored), exits 0 and reads T.A's shared mapping or runs T.A, and the dependency's A.trace
-# is no longer the archive's (it has no `pad`).
+# trace padded (pack_padded). In a root package of its own that requires it, once with LAKE_REMOTE_EXEC_LAZY=0 and once
+# with 1, a service-mode build `-v` of T.A under the limit (fsize_limit, with SIGXFSZ ignored) exits 0, prints the
+# walk's warning that it removed A.trace (the optional download's log shows with `-v`), and reads T.A's shared mapping
+# or runs T.A, and the dependency's A.trace is no longer the archive's (it has no `pad`).
 case_28() {
-  local release="$W/fsize-auto-release-$s" dep="$W/fsize-auto-dep-$s" root="$W/fsize-auto-$s" archive limit status got
+  local release="$W/fsize-auto-release-$s" dep="$W/fsize-auto-dep-$s" archive limit lazy root label status got= want
   archive="$release/releases/download/release/release.tgz"
   fsize_check
   pack_padded "fsize-auto-pack-$s" "$archive"
   limit=$(fsize_limit "$archive")
   make_release_tree "$dep" "$release" 'preferReleaseBuild = true'
-  mkdir -p "$root"
-  printf 'name = "root"\n\n[[require]]\nname = "cutoff"\ngit = "%s"\nrev = "release"\n' "$dep" > "$root/lakefile.toml"
-  test_run -d "$root" update
-  : > "$SERVER_LOG"
-  status=0
-  (ulimit -f "$limit"; trap '' XFSZ; restore_build "fsize-auto-$s" "fsize-auto-$s" "$root" T.A) || status=$?
-  got="build exit $status, T.A $(checked_state "fsize-auto-$s" T.A "$a_hash");"
-  got+=" A.trace padded: $(found '"pad"' "$root/.lake/packages/cutoff/$OUT/A.trace")"
-  test_exp "$got" = 'build exit 0, T.A checked; A.trace padded: no'
+  for lazy in 0 1; do
+    label="fsize-auto-$lazy-$s"
+    root="$W/$label"
+    mkdir -p "$root"
+    printf 'name = "root"\n\n[[require]]\nname = "cutoff"\ngit = "%s"\nrev = "release"\n' "$dep" > "$root/lakefile.toml"
+    test_run -d "$root" update
+    : > "$SERVER_LOG"
+    status=0
+    (ulimit -f "$limit"; trap '' XFSZ; LAKE_REMOTE_EXEC_LAZY=$lazy restore_build "$label" "$label" "$root" -v T.A) ||
+      status=$?
+    got+="${got:+; }lazy $lazy: build exit $status, T.A $(checked_state "$label" T.A "$a_hash"), warns: $(found \
+      "$OUT/A.trace: removed the trace, as its shared-cache mark could not be removed" "$W/$label.out"),"
+    got+=" A.trace padded: $(found '"pad"' "$root/.lake/packages/cutoff/$OUT/A.trace")"
+  done
+  want='build exit 0, T.A checked, warns: yes, A.trace padded: no'
+  test_exp "$got" = "lazy 0: $want; lazy 1: $want"
 }
 
 # (29) An unpack under a file size limit that the trace without the mark exceeds removes the marked trace, so that a
@@ -1062,9 +1076,10 @@ case_28() {
 # and the limit (fsize_limit, with SIGXFSZ ignored) is above the archive and each of its members. `lake unpack` and a
 # download (case 12), each into a tree without a build directory and into one whose build directory exists, exit 0, A's
 # trace is gone and no trace has the mark; then a service-mode build of T.A exits 0 and reads T.A's shared mapping or
-# runs T.A.
+# runs T.A. That build runs with LAKE_REMOTE_EXEC_LAZY=0 after an unpack into a tree without a build directory, and with
+# 1 after the other.
 case_29() {
-  local release="$W/fsize-unpack-release-$s" archive limit route dir label tree status marked build got
+  local release="$W/fsize-unpack-release-$s" archive limit route dir lazy label tree status marked build got
   archive="$release/releases/download/release/release.tgz"
   fsize_check
   pack_padded "fsize-unpack-pack-$s" "$archive"
@@ -1074,16 +1089,16 @@ case_29() {
       label="fsize-unpack-$route-$dir-$s"
       tree="$W/$label"
       route_tree "$route" "$tree" "$release"
-      if [ "$dir" = existing ]; then mkdir -p "$tree/.lake/build"; fi
+      if [ "$dir" = existing ]; then mkdir -p "$tree/.lake/build"; lazy=1; else lazy=0; fi
       status=0
       (ulimit -f "$limit"; trap '' XFSZ; unpack_by "$route" "$tree" "$archive") || status=$?
       marked=$(marked_traces "$tree/.lake/build")
       got="exit $status; A.trace $(mark_state "$tree/$OUT/A.trace"); marked: ${marked:-none};"
       : > "$SERVER_LOG"
       build=0
-      restore_build "$label" "$label" "$tree" T.A || build=$?
-      got+=" build exit $build, T.A $(checked_state "$label" T.A "$a_hash")"
-      test_exp "$got" = 'exit 0; A.trace missing; marked: none; build exit 0, T.A checked'
+      LAKE_REMOTE_EXEC_LAZY=$lazy restore_build "$label" "$label" "$tree" T.A || build=$?
+      got+=" build (lazy $lazy) exit $build, T.A $(checked_state "$label" T.A "$a_hash")"
+      test_exp "$got" = "exit 0; A.trace missing; marked: none; build (lazy $lazy) exit 0, T.A checked"
     done
   done
 }

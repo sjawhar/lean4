@@ -166,8 +166,10 @@ def Package.getReleaseUrl (self : Package) : JobM String := do
 /--
 Unpacks the build archive `file` of the package into its build directory, and removes the shared-cache mark from each
 trace there (`removeRemoteCacheMarksUnder`): `lake pack` keeps each trace as it is. The walk runs also when the unpack
-fails, which can leave the members tar extracted before it stopped. The unpack fails when the walk could not read or
-resolve a directory or could neither replace nor remove a marked trace, and otherwise with the untar's error, if any.
+fails, which can leave the members tar extracted before it stopped. The unpack fails when the walk throws or returns
+`false`, and otherwise with the untar's error, if any. An optional fetch of a release archive
+(`mkOptBuildArchiveFacetConfig`) goes on after that failure, so a marked trace that the walk could neither replace nor
+remove keeps its mark.
 -/
 public def Package.unpackBuildArchive (self : Package) (file : FilePath) : LogIO PUnit := do
   try

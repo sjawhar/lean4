@@ -261,17 +261,17 @@ public def removeRemoteCacheMark (traceFile : FilePath) : IO Unit := do
   if let some text ← unmarkedTraceText? traceFile then replaceTraceFile traceFile text
 
 /--
-Removes the shared-cache mark from each trace under `root` (`removeRemoteCacheMark`), as an unpack does for the tree it
-unpacked: every `.trace` entry, in any letter case, that is a regular file or a link to one. The walk enters no linked
-directory, whose content an archive cannot write. A directory gets its user's read and search permission only when it
-lacks them, and its user's write permission only when it lacks it and holds a marked trace, each until its entries are
-done; then it gets its mode back. A set-group-ID directory whose group this user is not in loses that bit if the walk
-changes its mode, as `chmod` then clears it. A trace that was there before the unpack loses its mark too, which only
-makes a later build check it again. A marked trace that cannot be replaced is removed, with a warning, so that no build
-reads its mark and its module is checked or built again. An entry whose name or metadata cannot be read stays as it is,
-as a build cannot read it as a trace either. Logs each directory it cannot read or resolve and each marked trace it can
-neither replace nor remove, and returns whether there was none; such a trace keeps its mark, which an optional fetch of
-a release archive goes on with. An error is thrown when a directory cannot get its mode back.
+Removes the shared-cache mark from each trace under `root` (`unmarkedTraceText?`, `replaceTraceFile`), as an unpack does
+for the tree it unpacked: every `.trace` entry, in any letter case, that is a regular file or a link to one. The walk
+enters no linked directory, whose content an archive cannot write. A directory gets its user's read and search
+permission only when it lacks them, and its user's write permission only when it lacks it and holds a marked trace, each
+until its entries are done; then it gets its mode back. A set-group-ID directory whose group this user is not in loses
+that bit if the walk changes its mode, as `chmod` then clears it. A trace that was there before the unpack loses its
+mark too, which only makes a later build check it again. A marked trace that cannot be replaced is removed, with a
+warning, so that no build reads its mark and its module is checked or built again. An entry whose name or metadata
+cannot be read stays as it is, as a build cannot read it as a trace either. Logs each directory it cannot read or
+resolve and each marked trace it can neither replace nor remove, which keeps its mark, and returns whether there was
+none. An error is thrown when a directory cannot get its mode back.
 -/
 public partial def removeRemoteCacheMarksUnder (root : FilePath) : LogIO Bool := do
   let resolved? ← if System.Platform.isWindows then some <$> IO.FS.realPath root else pure none
@@ -319,7 +319,8 @@ where
           grant 0o200
           if let .error e ← (replaceTraceFile path text).toBaseIO then
             if let .error e' ← (IO.FS.removeFile path).toBaseIO then
-              logError s!"{path}: could not remove the shared-cache mark: {e}; nor the trace: {e'}"
+              logError <| s!"{path}: could remove neither the shared-cache mark nor the trace: {e'}\n" ++
+                s!"replacing the trace with a new file failed: {e}"
               stripped := false
             else
               logWarning s!"{path}: removed the trace, as its shared-cache mark could not be removed: {e}"
