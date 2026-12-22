@@ -92,6 +92,23 @@ KEPT (stale); a keyed row's second build, after an edit that changes nothing it 
                   changes
   scratchdir-keep makes a directory and a file in a directory of `IO.FS.withTempDir`, reads the file, lists both
                   directories: KEPT; `data/other.txt` changes
+  tc-exists, tc-open, tc-mmap, tc-dlopen, tc-exec   one observation of each operation that the key holds by the
+                  toolchain's identity, of a path under the toolchain (`lean`'s own `lib/lean/Init.olean`, its
+                  `libLake_shared.so`, its `bin/lean --version`): KEPT, and the record that `lean --reads` writes for
+                  the module leaves the observation out (`Lean.ReadRecord.keyedByToolchain`), else RECORD;
+                  `data/other.txt` changes
+  tc-metadata, tc-realpath, tc-listing   a `metadata` of `lib/lean/Init.olean`, a real path and a listing of `lib/lean`
+                  under the toolchain, which no key determines (a toolchain install's modification times, real paths
+                  and listings differ between machines with the same toolchain): NO KEY, and the record keeps the
+                  observation, else RECORD; nothing changes. With `LEAN_READ_RECORD_PLANT=toolchain` (a writer that
+                  leaves out every observation under the toolchain), each must fail
+  tc-dotdot       opens `<toolchain>/../../…/<tree>/data/other.txt`, a spelling that begins under the toolchain and leaves
+                  it by `..`: an undeclared file, NO KEY, and the record keeps the observation, else RECORD;
+                  `data/other.txt` changes
+  tc-symlink      builds with a copy of the toolchain (hard links) that holds a link `lib/lean/cachehit-ws-link.txt` to
+                  the tree's `data/sel.txt`, and opens it: keyed under the toolchain's directory (KEPT), and the record
+                  keeps the observation, whose real path is not the toolchain's, else RECORD; `data/other.txt` changes.
+                  With `LEAN_READ_RECORD_PLANT=prefix` (a writer that tests a spelling's raw prefix only), both must fail
 and two held rows, built twice with nothing changed: `renamed`, which lists a directory it made with `IO.FS.createTempDir`
 after a writer outside the compile renamed an entry into it (the runtime holds the compile between the two), must give
 no key (NO KEY), else KEPT; `restored`, which reads `data/sel.txt`, declared, while the test has rewritten it (`b`) and
@@ -335,9 +352,15 @@ def show(out):
             print(line[:400], flush=True)
 
 
-def run(p, label, cutoff, extra=None):
+def run(p, label, cutoff, extra=None, lake=None):
     env = ENV | {"LAKE_USAGE_CUTOFF": "true" if cutoff else "false", "LAKE_USAGE_CUTOFF_TRACE": "true"} | (extra or {})
-    cmd = LAKE + ["build", "-v", "T.N"]
+    # The record writer's planted defect (`LEAN_READ_RECORD_PLANT`), for the toolchain rows' control: a compile gets
+    # it only through `LAKE_LEAN_ENV`
+    plant = os.environ.get("LEAN_READ_RECORD_PLANT")
+    if plant:
+        names = [n for n in env.get("LAKE_LEAN_ENV", "").split(",") if n] + ["LEAN_READ_RECORD_PLANT"]
+        env |= {"LEAN_READ_RECORD_PLANT": plant, "LAKE_LEAN_ENV": ",".join(names)}
+    cmd = (lake or LAKE) + ["build", "-v", "T.N"]
     shown = {k: env[k] for k in ("LAKE_USAGE_CUTOFF", "LAKE_LEAN_ENV", "PATH") if k in (extra or {}) or k == "LAKE_USAGE_CUTOFF"}
     print("COMMAND:", p, " ".join(cmd), json.dumps(shown), flush=True)
     r = subprocess.run(cmd, cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -460,11 +483,71 @@ RULE = {
                         '    IO.FS.writeFile (d / "sub" / "f.txt") "a"\n    discard <| d.readDir\n'
                         '    discard <| (d / "sub").readDir\n    IO.FS.readFile (d / "sub" / "f.txt")', False),
 }
-KEYED_RULES = ("keyed-control", "scratch-keep", "scratchdir-keep")
+# The toolchain rows: the path under the toolchain each observes, and its operation in the record
+TC = 'let tc := (← IO.appPath).parent.get!.parent.get!\n    '
+RULE.update({
+    "tc-exists": ('do\n    ' + TC + 'pure (toString (← (tc / "lib" / "lean" / "Init.olean").pathExists))', False),
+    "tc-open": ('do\n    ' + TC + 'pure (toString (← IO.FS.readBinFile (tc / "lib" / "lean" / "Init.olean")).size)',
+                False),
+    "tc-mmap": ('do\n    ' + TC + 'discard <| Lean.readModuleData (tc / "lib" / "lean" / "Init" / "Prelude.olean")\n'
+                '    pure "read"', False),
+    "tc-dlopen": ('do\n    ' + TC + 'Lean.loadDynlib (tc / "lib" / "lean" / "libLake_shared.so")\n    pure "loaded"', False),
+    "tc-exec": ('do\n    ' + TC + 'let o ← IO.Process.output {cmd := (tc / "bin" / "lean").toString, args := #["--version"]}\n'
+                '    pure (o.stdout.splitOn " ").head!', False),
+    "tc-metadata": ('do\n    ' + TC + 'pure (toString (← (tc / "lib" / "lean" / "Init.olean").metadata).byteSize)', False),
+    "tc-realpath": ('do\n    ' + TC + 'pure (toString ((← IO.FS.realPath (tc / "lib" / "lean")).fileName))', False),
+    "tc-listing": ('do\n    ' + TC + 'pure (toString (← (tc / "lib" / "lean").readDir).size)', False),
+})
+RULE.update({
+    "tc-dotdot": ('do\n    ' + TC + 'let up := String.join (List.replicate (tc.components.filter (· != "")).length "../")\n'
+                  '    IO.FS.readFile (tc.toString ++ "/" ++ up ++ "@TREE_REL@/data/other.txt")', False),
+    "tc-symlink": ('do\n    ' + TC + 'IO.FS.readFile (tc / "lib" / "lean" / "cachehit-ws-link.txt")', False),
+})
+# A toolchain row's import beyond `T.M`, and its observation: the path (under the toolchain, or `ws:` under the tree) and
+# the operation
+TC_IMPORTS = {"tc-mmap": "import Lean.Environment\n", "tc-dlopen": "import Lean.LoadDynlib\n"}
+TC_OBS = {"tc-exists": ("lib/lean/Init.olean", "exists"), "tc-open": ("lib/lean/Init.olean", "open"),
+          "tc-mmap": ("lib/lean/Init/Prelude.olean", "mmap"), "tc-dlopen": ("lib/lean/libLake_shared.so", "dlopen"),
+          "tc-exec": ("bin/lean", "exec"), "tc-metadata": ("lib/lean/Init.olean", "metadata"),
+          "tc-realpath": ("lib/lean", "realpath"), "tc-listing": ("lib/lean", "readdir"),
+          "tc-dotdot": ("ws:data/other.txt", "open"), "tc-symlink": ("lib/lean/cachehit-ws-link.txt", "open")}
+# The toolchain rows whose observation the record keeps; it leaves out the others'
+TC_KEEP = ("tc-metadata", "tc-realpath", "tc-listing", "tc-dotdot", "tc-symlink")
+KEYED_RULES = ("keyed-control", "scratch-keep", "scratchdir-keep", "tc-exists", "tc-open", "tc-mmap", "tc-dlopen",
+               "tc-exec", "tc-symlink")
 # The part of the observed path that a no-key row's warning must name
 RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadata": "data/other.txt",
              "nokey-realpath": "data/link", "nokey-listing": "/data'", "nokey-create": "data/made.txt",
-             "nokey-rewind": "data/sel.txt"}
+             "nokey-rewind": "data/sel.txt", "tc-metadata": "lib/lean/Init.olean", "tc-realpath": "/lib/lean'",
+             "tc-listing": "/lib/lean'", "tc-dotdot": "data/other.txt"}
+
+
+def record_holds(t, rel, op, lake=None):
+    """Whether the record that `lean --reads` writes for `T.N` in tree `t` (`lake env lean`, as Lake runs it) holds the
+    observation `op` of `rel` under the toolchain `lean` runs from (`ws:rel`: under the tree), by its spelling with
+    `..` and empty components cancelled."""
+    lake = lake or LAKE
+    env = ENV | {k: v for k, v in os.environ.items() if k.startswith("LEAN_READ_RECORD_")}
+    prefix = subprocess.run(lake + ["env", "lean", "--print-prefix"], cwd=t, env=env, stdout=subprocess.PIPE,
+                            text=True).stdout.strip()
+    out = t / "reads-check.json"
+    subprocess.run(lake + ["env", "lean", f"--reads={out}", "T/N.lean"], cwd=t, env=env, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL)
+    base = str(t) if rel.startswith("ws:") else os.path.realpath(prefix)
+    want = os.path.normpath(os.path.join(base, rel.removeprefix("ws:")))
+    reads = json.loads(out.read_text())["reads"]
+    return any(e[1] == op and os.path.normpath(e[0]) == want for e in reads)
+
+
+def tc_copy(t):
+    """A copy of the toolchain `lean` runs from, by hard links, beside tree `t`, with a link
+    `lib/lean/cachehit-ws-link.txt` to `t`'s `data/sel.txt`: the `lake` command that runs it."""
+    prefix = subprocess.run(LAKE + ["env", "lean", "--print-prefix"], cwd=t, env=ENV, stdout=subprocess.PIPE,
+                            text=True).stdout.strip()
+    copy = t.parent / f"{t.name}-toolchain"
+    subprocess.run(["cp", "-al", os.path.realpath(prefix), str(copy)], check=True)
+    (copy / "lib/lean/cachehit-ws-link.txt").symlink_to(t / "data/sel.txt")
+    return [str(copy / "bin/lake")]
 
 
 def no_usekey(t):
@@ -503,7 +586,7 @@ def names_path(label, part):
 def rule_change(name, t):
     """The change between a rule row's two builds: only the path the row observes (`RULE`), or, for a keyed row, a
     file it does not read."""
-    if name in ("nokey-read", "nokey-metadata") or name in KEYED_RULES:
+    if name in ("nokey-read", "nokey-metadata", "tc-dotdot") or name in KEYED_RULES:
         put(t / "data/other.txt", "bb\n")
     elif name == "nokey-tmp":
         (GATES / f"tmp-{t.name}.txt").write_text("b\n")
@@ -519,14 +602,14 @@ def rule_change(name, t):
 WARNING = "which its key does not determine"
 
 
-def rule_tree(p, body, declared, extra=""):
+def rule_tree(p, body, declared, extra="", imports=""):
     libs = '[[lean_lib]]\nname = "T"\n'
     if declared:
         libs = ('[[input_file]]\nname = "sel"\npath = "data/sel.txt"\ntext = true\n'
                 '[[lean_lib]]\nname = "T"\nneeds = ["sel"]\n')
     put(p / "lakefile.toml", 'name = "layer1"\n' + libs)
     put(p / "T/M.lean", 'def T.a : Nat := 1\n' + extra)
-    put(p / "T/N.lean", 'import T.M\ndef T.n : Nat := T.a\n#eval show IO Unit from do\n'
+    put(p / "T/N.lean", 'import T.M\n' + imports + 'def T.n : Nat := T.a\n#eval show IO Unit from do\n'
         f'  let v ← {body}\n  IO.println s!"LAYER1-VALUE: {{v.trimAscii.copy}}"\n')
     put(p / "data/sel.txt", "a\n")
     put(p / "data/other.txt", "a\n")
@@ -542,22 +625,28 @@ def rule_case(name, way):
     t = ROOT / f"{name}-{way}"
     tmpfile = GATES / f"tmp-{t.name}.txt"
     tmpfile.write_text("a\n")
-    rule_tree(t, body.replace("@TMPFILE@", str(tmpfile)), declared)
+    body = body.replace("@TMPFILE@", str(tmpfile)).replace("@TREE_REL@", str(t).lstrip("/"))
+    rule_tree(t, body, declared, imports=TC_IMPORTS.get(name, ""))
     (t / "data/link").symlink_to("sel.txt")
     # A no-key row's builds use a Lake cache of their own, which must stay without the module's outputs
     cache = ROOT / f"{name}-{way}-cache"
     cached = {} if name in KEYED_RULES else {"LAKE_CACHE_DIR": str(cache), "LAKE_ARTIFACT_CACHE": "true"}
-    r0 = run(t, f"{name}-{way}-0", cutoff, cached)
+    lake = tc_copy(t) if name == "tc-symlink" else None
+    r0 = run(t, f"{name}-{way}-0", cutoff, cached, lake=lake)
+    in_record = record_holds(t, *TC_OBS[name], lake=lake) if name in TC_OBS else None
     rule_change(name, t)
-    r1 = run(t, f"{name}-{way}-1", cutoff, cached)
+    r1 = run(t, f"{name}-{way}-1", cutoff, cached, lake=lake)
     # The fresh value after the change: a tree of the second state built from scratch
     fresh_t = ROOT / f"{name}-{way}-fresh"
     shutil.copytree(t, fresh_t, symlinks=True, ignore=shutil.ignore_patterns(".lake"))
-    fresh = run(fresh_t, f"{name}-{way}-fresh", cutoff)
+    fresh = run(fresh_t, f"{name}-{way}-fresh", cutoff, lake=lake)
     keyed = name in KEYED_RULES
     label = f"{name}-{way}-1"
     if r0["exit"] or r1["exit"] or fresh["exit"] or r0["value"] is None:
         status = "INVALID"
+    elif in_record is not None and in_record != (name in TC_KEEP):
+        # A toolchain row whose record keeps an observation it must leave out, or leaves out one it must keep
+        status = "RECORD"
     elif keyed:
         status = "KEPT" if not r1["built"] and not warned(label) else "NO KEY"
     elif r1["built"] and warned(label) and r1["value"] == fresh["value"] and names_path(label, RULE_PATH[name]):
@@ -567,7 +656,7 @@ def rule_case(name, way):
     else:
         status = "INVALID"
     row = dict(name=f"{name}-{way}", second_built=r1["built"], warned=warned(label), values=[r0["value"], r1["value"]],
-               fresh=fresh["value"], status=status, expect="KEPT" if keyed else "NO KEY")
+               fresh=fresh["value"], in_record=in_record, status=status, expect="KEPT" if keyed else "NO KEY")
     row["ok"] = status == row["expect"]
     RESULTS.append(row)
     print(f"LAYER1-RESULT[{name}-{way}]: {status}: {json.dumps(row)}", flush=True)

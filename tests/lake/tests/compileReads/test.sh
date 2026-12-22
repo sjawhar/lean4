@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # A compile is keyed only when its key determines every observation it made (`IO.FS.readFile`, `include_str`, a
 # directory listing, `pathExists`, a program it runs): `driver.py` describes the cases and their results. `roots.lean`
-# checks that a record that claims another toolchain than the one Lake runs gives no key.
+# checks that a record that claims another toolchain than the one Lake runs gives no key, also when the record holds
+# nothing under that toolchain (the writer leaves out what the toolchain's identity determines). The toolchain rows'
+# controls: with a writer that leaves out every observation under the toolchain (`LEAN_READ_RECORD_PLANT=toolchain`),
+# the rows whose observation no key determines (metadata, real path, listing) must fail; with one that tests a
+# spelling's raw prefix only (`LEAN_READ_RECORD_PLANT=prefix`), the rows whose spelling begins under the toolchain and
+# whose path is not the toolchain's (`..`, a link) must fail.
 source ../common.sh
 
 ./clean.sh
@@ -14,3 +19,18 @@ fi
 mkdir -p work-roots
 (cd work-roots && test_out "ok" env lean ../roots.lean)
 python3 driver.py "$@"
+if [ $# -eq 0 ]; then
+  controls=("toolchain tc-metadata-plain tc-realpath-plain tc-listing-plain" "prefix tc-dotdot-plain tc-symlink-plain")
+  for control in "${controls[@]}"; do
+    set -- $control
+    plant=$1
+    shift
+    rc=0
+    LEAN_READ_RECORD_PLANT=$plant python3 driver.py "$@" > "plant-$plant.out" 2>&1 || rc=$?
+    grep 'LAYER1-RESULT' "plant-$plant.out" || true
+    test_exp "$rc" != 0
+    for r in "$@"; do
+      grep -q "LAYER1-RESULT\[$r\]: .*\"ok\": false" "plant-$plant.out"
+    done
+  done
+fi

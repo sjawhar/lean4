@@ -253,8 +253,9 @@ public def ReadVerdict.check (v : ReadVerdict) (before : String → Option Hash)
   return none
 
 /--
-The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, version 5), given what Lake handed the compile
-(`ReadInputs`); one rule for a local compile and a compile on the build service. Each observation is, in this order:
+The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, of version `Lean.ReadRecord.version`), given
+what Lake handed the compile (`ReadInputs`); one rule for a local compile and a compile on the build service. Each
+observation is, in this order:
 
 * scratch, when it is of an object the compile allocated (by device and inode) that is scratch: one at a random name
   (`mktemp`), the stage directory, a declared output, or one created at a fixed name inside a scratch directory; a
@@ -277,26 +278,36 @@ The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, version 5)
   out.
 * else, it leaves the compile with no key; `first?` names the first such observation.
 
-A record of another version, or an entry that is not eight strings, is an unknown record.
+A record of another version, or an entry that is not eight strings, is an unknown record. The record leaves out the
+observations that the toolchain's identity determines (`Lean.ReadRecord.keyedByToolchain`), so it keys none only if
+its `sysroot` and `libDir` are the toolchain of the compile (`ReadInputs.ranFrom`): one that names another, or names
+none, leaves the compile with no key (`first?` names the directory, with the operation `toolchain`), as an observation
+under that toolchain would have.
 -/
 public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict := do
   let unknown : ReadVerdict := {reads := .unknown, changed? := none, rehash := #[]}
-  unless j.getObjValAs? Nat "version" matches .ok 5 do return unknown
+  unless (j.getObjValAs? Nat "version").toOption == some Lean.ReadRecord.version do return unknown
   let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return unknown
   unless reads.all (·.size == 8) do return unknown
   -- The toolchain's directories also as the `lean` that ran names them (its `sysroot` and `libDir`), which differ from
   -- Lake's when Lake's toolchain is a directory of links, but only where they are the toolchain of the compile: a
-  -- record that names another toolchain keys nothing under it
+  -- record that names another toolchain keys nothing under it, and gets no key at all (`foreign?`), since the record
+  -- leaves out what the compile observed under the toolchain it names
   let mut roots := inp.roots
+  let mut foreign? : Option String := none
   for k in #["sysroot", "libDir"] do
-    let .ok (d : String) := j.getObjValAs? String k | continue
-    let some spelled := normalizePath (FilePath.mk d) | continue
-    if !inp.identity then
-      if inp.ranFrom.contains spelled then roots := roots.push spelled
-      continue
-    let .ok real ← (IO.FS.realPath (FilePath.mk d)).toBaseIO | continue
-    let some real := normalizePath real | continue
-    if inp.ranFrom.contains real then roots := roots.push spelled |>.push real
+    let accepted? : Option (Array String) ← do
+      let .ok (d : String) := j.getObjValAs? String k | pure none
+      let some spelled := normalizePath (FilePath.mk d) | pure none
+      if !inp.identity then
+        pure (if inp.ranFrom.contains spelled then some #[spelled] else none)
+      else
+        let .ok real ← (IO.FS.realPath (FilePath.mk d)).toBaseIO | pure none
+        let some real := normalizePath real | pure none
+        pure (if inp.ranFrom.contains real then some #[spelled, real] else none)
+    match accepted? with
+    | some dirs => roots := roots ++ dirs
+    | none => foreign? := foreign? <|> some ((j.getObjValAs? String k).toOption.getD k)
   let underRoot (p : String) : Bool := roots.any (isUnder · p)
   -- The scratch objects (by device and inode) and directories (by name), and the names the compile created in each
   -- directory: creates in the order of their names, so that a directory comes before what is created in it
@@ -364,6 +375,8 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
       | _, _ => pure false
     if keyed then continue
     if first?.isNone then first? := some (spelling, op)
+  -- A record of another toolchain: what it left out was observed under that toolchain, which the key does not hold
+  if first?.isNone then first? := foreign?.map (·, "toolchain")
   let reads : ModuleReads := match first? with
     | some f => {known := false, first? := some f}
     | none => {}
@@ -375,11 +388,76 @@ def readRecordJson? (file : FilePath) : BaseIO (Option Json) := do
   let .ok text ← (IO.FS.readFile file).toBaseIO | return none
   return (Json.parse text).toOption
 
+/--
+`LAKE_READS_CHECK`, for the check of the read record's writer (`Lean.ReadRecord.filterEntries`): a file that takes, for
+each record whose observations the writer kept all (`LEAN_READ_RECORD_FULL=1`), one JSON line that compares Lake's
+verdict on it (`full`) with its verdict on the record the writer writes from those observations: `same`, whether the
+two verdicts are equal (`ReadVerdict`: the record, the changed file and the files to compare); `bad`, how many of the
+observations the writer leaves out are not ones Lake keys by the toolchain the record names (an operation of
+`Lean.ReadRecord.toolchainKeyedOps` that allocated nothing, whose spelling, normalized, is under the record's `sysroot`
+or `libDir` and whose real path is under their real paths), with the first
+of them; and the record's entries and bytes, kept and left out. The writer's planted defect (`LEAN_READ_RECORD_PLANT`)
+applies to the record compared, as it does to the record written.
+-/
+def checkRecordFilter (kind : String) (j : Json) (inp : ReadInputs) (full : ReadVerdict) : IO Unit := do
+  let some out ← IO.getEnv "LAKE_READS_CHECK" | return
+  let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return
+  let str (k : String) : String := (j.getObjValAs? String k).toOption.getD ""
+  let plant := Lean.ReadRecord.Plant.ofEnv (← IO.getEnv "LEAN_READ_RECORD_PLANT")
+  let kept ← Lean.ReadRecord.filterEntries (str "cwd") (str "sysroot") (str "libDir") reads plant
+  let written := j.setObjVal! "reads" (Lean.toJson kept)
+  let v ← ModuleReads.classify written inp
+  -- The observations left out, in order: the writer keeps the order of those it keeps
+  let mut dropped : Array (Array String) := #[]
+  let mut i := 0
+  for e in reads do
+    if h : i < kept.size then
+      if kept[i] == e then
+        i := i + 1
+        continue
+    dropped := dropped.push e
+  let roots := #[str "sysroot", str "libDir"].filterMap fun d => normalizePath (FilePath.mk d)
+  let real (p : String) : IO (Option String) := do
+    return (← (IO.FS.realPath (FilePath.mk p)).toBaseIO).toOption.bind normalizePath
+  let realRoots ← #[str "sysroot", str "libDir"].filterMapM real
+  let bad ← dropped.filterM fun e => do
+    let keyedOp := e[6]! != "1" && Lean.ReadRecord.toolchainKeyedOps.contains e[1]!
+    let spelled := (normalizePath (FilePath.mk e[0]!)).any fun p => roots.any (isUnder · p)
+    let inToolchain := (← real e[0]!).any fun r => realRoots.any (isUnder · r)
+    return !(keyedOp && spelled && inToolchain)
+  let same := full.reads == v.reads && full.changed? == v.changed? && full.rehash == v.rehash
+  let line := Json.compress <| Json.mkObj [("kind", Lean.toJson kind), ("same", Lean.toJson same),
+    ("bad", Lean.toJson bad.size), ("firstBad", Lean.toJson (bad[0]?.map fun e => (e[0]!, e[1]!))),
+    ("entries", Lean.toJson reads.size), ("dropped", Lean.toJson dropped.size),
+    ("bytes", Lean.toJson j.compress.utf8ByteSize), ("bytesKept", Lean.toJson written.compress.utf8ByteSize)]
+  let h ← IO.FS.Handle.mk out .append
+  h.putStr (line ++ "\n")
+
 /-- The verdict on the record of a local compile at `file` (`ModuleReads.classify`); a missing or unreadable file is an
 unknown record. -/
 public def ModuleReads.ofLeanRecord (file : FilePath) (inp : ReadInputs) : IO ReadVerdict := do
   let some j ← readRecordJson? file | return {reads := .unknown, changed? := none, rehash := #[]}
-  ModuleReads.classify j inp
+  let v ← ModuleReads.classify j inp
+  checkRecordFilter "local" j inp v
+  return v
+
+/--
+Whether `n` is a relative path already in normal form (`normalizePath`): not empty, not absolute, and with no empty,
+`.` or `..` component, so that its normal form under a normalized directory `d` is `d ++ "/" ++ n`.
+-/
+def plainRelative (n : String) : Bool := Id.run do
+  let b := n.toUTF8
+  if b.size == 0 then return false
+  -- `/`, and past the end
+  let byte (i : Nat) : UInt8 := if i < b.size then b[i]! else 47
+  let mut start := 0
+  for i in [0:b.size + 1] do
+    if byte i == 47 then
+      let len := i - start
+      if len == 0 || (len == 1 && byte start == 46) || (len == 2 && byte start == 46 && byte (start + 1) == 46) then
+        return false
+      start := i + 1
+  return true
 
 /--
 The verdict on the record of a compile on the build service at `file` (`ModuleReads.classify`), whose names are
@@ -393,10 +471,23 @@ public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs
     (cutoff : Bool) : IO ModuleReads := do
   let some j ← readRecordJson? file | return .unknown
   let .ok (cwd : String) := j.getObjValAs? String "cwd" | return .unknown
-  let inRoot (names : Array String) : Array String :=
-    names.filterMap fun (n : String) => normalizePath (FilePath.mk cwd / FilePath.mk n)
-  let sysroot := FilePath.mk sysroot
   let root := normalizePath (FilePath.mk cwd)
+  -- Each name under the input root, normalized; a name in normal form (a request's names are) is appended to the root
+  -- without being split
+  let inRoot (names : Array String) : Array String :=
+    names.filterMap fun (n : String) =>
+      match root with
+      | some r =>
+        if !plainRelative n then normalizePath (FilePath.mk cwd / FilePath.mk n)
+        else some (if r.isEmpty then n else if r == "/" then "/" ++ n else r ++ "/" ++ n)
+      | none => normalizePath (FilePath.mk cwd / FilePath.mk n)
+  -- The check of the writer (`LAKE_READS_CHECK`) also checks each name's normal form against `normalizePath`'s
+  if (← IO.getEnv "LAKE_READS_CHECK").isSome then
+    for n in handed ++ imports ++ outputs do
+      let full := normalizePath (FilePath.mk cwd / FilePath.mk n)
+      unless (inRoot #[n])[0]? == full do
+        throw <| IO.userError s!"read record check: the name {n} under {cwd} is {inRoot #[n]}, not {full}"
+  let sysroot := FilePath.mk sysroot
   let outs := inRoot outputs
   let inp : ReadInputs := {
     raw := (inRoot handed).foldl (·.insert ·) {}
@@ -406,6 +497,8 @@ public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs
     ranFrom := #[sysroot, sysroot / "lib" / "lean"].filterMap normalizePath
     identity := false
     cutoff }
-  return (← ModuleReads.classify j inp).reads
+  let v ← ModuleReads.classify j inp
+  checkRecordFilter "service" j inp v
+  return v.reads
 
 end Lake
