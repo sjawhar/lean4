@@ -4,5 +4,9 @@
 # toolchain under test first on PATH, as a test runs (ctest's `export ${TEST_VARS}`), and each VAR set to what WHAT
 # names. A driver without one of its inputs prints a line with `UNKNOWN` and exits 1; on a pass it prints its CASE
 # line with `PASS`.
-#   base-toolchain  a toolchain of the tree without the construct markers: a directory whose `bin/lean` is its `lean`
+#   base-toolchain    a toolchain of the tree without the construct markers: a directory whose `bin/lean` is its `lean`
+#   batteries-tarball an archive of Batteries 4453b52d that `tar -xf` unpacks, one top directory (the staged
+#                     gs://theorem-build-io/in/linux/LINUX-4034/batteries/batteries-4453b52d2468f4c346a8711d728c0742e7483c9b.tar.zst)
+#   batteries-sha256  that archive's SHA-256, 0a39b4ae9e1abd37cf42998d8536beaf47834a91368f6e39b181a69e032094d2
 usageConstructHeartbeats/driver.sh BASE_TOOLCHAIN=base-toolchain
+usageCutoffBatteries/driver.sh BATTERIES_TARBALL=batteries-tarball BATTERIES_SHA256=batteries-sha256

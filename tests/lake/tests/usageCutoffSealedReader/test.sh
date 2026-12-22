@@ -83,6 +83,20 @@
 #                          `Compiler.LCNF.Specialize.specCacheEntries`, a member of S, through its export name) and
 #                          prints how many specialization-cache entries M added; M has a `@[specialize]` T.app, and
 #                          the edit adds a call that the compiler specializes
+#   simpraw        NO GAP  (LINUX-4034's seal) a plain N reads the running simp set's raw value through the raw reader
+#                          `Simp.Context.simpTheoremsUnsealed`, reached by `open private ... from
+#                          Lean.Meta.Tactic.Simp.Types` with a direct import of that module, in a simproc of its own that
+#                          runs in its `simp` (whose set is read by key) and logs the set's lemma count; the edit's simp
+#                          theorem changes the count, which no keyed read of N covers
+#   simprawlean    NO GAP  the same with only `import Lean` (through T.OpenPrivate), no direct import of the module
+#   simprawmodule  NO GAP  the same reader reached by a `module` K that `import all`s Lean.Meta.Tactic.Simp.Types and
+#                          wraps it; N's simproc calls K's wrapper
+#   simpbykey      NO GAP  a plain N calls the simp tactic's private by-key getter `getSimpTheoremsByKey`
+#                          (Lean.Meta.Tactic.Simp.KeyedReads) by `open private` and counts the set's lemmas, a read the
+#                          getter's keys do not cover
+#   simprocbykey   NO GAP  the same with `Simp.getSimprocsByKey`, counting the simprocs' names, the edit adding a simproc
+#   grindbykey     NO GAP  the same with grind's `Grind.Extension.getStateByKey` on the default grind extension, counting
+#                          its E-matching theorems, the edit adding a grind theorem
 # A case prints `SEAL-RESULT[CASE]: <outcome>: ...`. Outcomes: GAP (state 1 with the cutoff on keeps N, which prints
 # another count than the reference, a fresh cutoff-on build of state 1), NO GAP (state 1 recompiles N and prints the
 # reference), KEPT (N kept, and the reference prints the same), INVALID (a fresh cutoff-off build fails, prints
@@ -90,7 +104,7 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall batteriessimp}"
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall batteriessimp simpraw simprawlean simprawmodule simpbykey simprocbykey grindbykey}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
@@ -134,6 +148,9 @@ k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 # edit DIR CASE -- state 1 of M: the extra `@[simp]` theorem T.m2, or the case's own change
 edit() {
   case "$2" in
+    simprocbykey)
+      printf 'open Lean Meta Simp in\nsimproc T.sp2 (Nat.succ _) := fun _ => return .continue\n' >> "$1/T/M.lean" ;;
+    grindbykey) printf '@[grind =] theorem T.m2 (n : Nat) : T.g n = n := rfl\n' >> "$1/T/M.lean" ;;
     inlinedmodule) printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
     customext|customextcore)
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Signature .impure) with name := `T.m1, levelParams := [`u] }\n' \
@@ -163,6 +180,8 @@ mk() {
     specalias)
       printf 'theorem T.m1 : True := trivial\n@[specialize] def T.app (f : Nat → Nat) (x : Nat) : Nat := f (f x)\n' \
         > "$1/T/M.lean" ;;
+    simprocbykey) printf 'import Lean\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    grindbykey) printf 'def T.g (n : Nat) : Nat := n\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
     *) printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
   esac
   [ "$3" = 1 ] && edit "$1" "$2"
@@ -327,6 +346,50 @@ def T.cnt (env : Environment) (opts : Options) : Except String Nat := do
       printf 'module\npublic import Init.Data.String.Basic\nimport all Init.Data.String.Defs\npublic def T.shout (s : String) : String := s ++ "!"\n' \
         > "$1/T/K.lean"
       imports='import T.K'; count='T.shout "same"' ;;
+    simpraw|simprawlean)
+      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      imports='import T.OpenPrivate'
+      [ "$2" = simpraw ] && imports+='
+import Lean.Meta.Tactic.Simp.Types'
+      pre='open Lean Meta Simp
+open private Context.simpTheoremsUnsealed from Lean.Meta.Tactic.Simp.Types
+def T.f (n : Nat) : Nat := n
+/-- Logs the running simp set'"'"'s lemma count, read through the raw reader. -/
+simproc T.countSet (T.f _) := fun _ => do
+  let n : Nat := (Context.simpTheoremsUnsealed (← getContext)).foldl
+    (fun (n : Nat) (s : SimpTheorems) => n + s.lemmaNames.fold (fun (k : Nat) _ => k + 1) 0) 0
+  logInfo m!"entries of T.M: {n}"
+  return .continue'
+      count='0'; post='example : T.f 1 = T.f 1 := by simp [T.countSet]' ;;
+    simprawmodule)
+      printf '%s\n' 'module' 'public import Lean' 'import all Lean.Meta.Tactic.Simp.Types' \
+        '/-- The running simp set'"'"'s lemma count, read through the raw reader. -/' \
+        'public def T.rawSetCount (c : Lean.Meta.Simp.Context) : Nat :=' \
+        '  c.simpTheoremsUnsealed.foldl (fun n s => n + s.lemmaNames.fold (fun k _ => k + 1) 0) 0' > "$1/T/K.lean"
+      imports='import T.K'
+      pre='open Lean Meta Simp
+def T.f (n : Nat) : Nat := n
+simproc T.countSet (T.f _) := fun _ => do
+  logInfo m!"entries of T.M: {T.rawSetCount (← getContext)}"
+  return .continue'
+      count='0'; post='example : T.f 1 = T.f 1 := by simp [T.countSet]' ;;
+    simpbykey|simprocbykey|grindbykey)
+      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      imports='import T.OpenPrivate'
+      case "$2" in
+        simpbykey)
+          pre='open Lean Meta
+open private getSimpTheoremsByKey from Lean.Meta.Tactic.Simp.KeyedReads'
+          count='(← getSimpTheoremsByKey).lemmaNames.fold (fun n _ => n + 1) 0' ;;
+        simprocbykey)
+          pre='open Lean Meta Simp
+open private getSimprocsByKey from Lean.Meta.Tactic.Simp.KeyedReads'
+          count='(← getSimprocsByKey).simprocNames.fold (fun n _ => n + 1) 0' ;;
+        grindbykey)
+          pre='open Lean Meta Grind
+open private Extension.getStateByKey from Lean.Meta.Tactic.Grind.KeyedReads'
+          count='(Extension.getStateByKey grindExt env).ematch.getOrigins.length' ;;
+      esac ;;
     batteriessimp)
       # Batteries/Lean/Meta/Simp.lean's header and its use of the private `mkDischargeWrapper`
       printf '%s\n' 'module' 'public import Lean.Elab.Tactic.Simp' \

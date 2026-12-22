@@ -1377,6 +1377,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.ImportedConsts.foldlEntriesMRaw, `Lean.Environment.findImportedUnrecorded?,
     `Lean.PersistentEnvExtension.findModuleEntries, `Lean.EnvironmentHeader.moduleDataRaw,
     `Lean.ModuleData.entriesRaw, `Lean.SealedData.get, `Lean.exportedAxiomsState, `Lean.indirectModUseIdxs,
+    `Lean.Meta.Simp.Context.simpTheoremsUnsealed,
     `Lean.PersistentEnvExtension.getModuleEntries, `Lean.PersistentEnvExtension.getModuleIREntries,
     `Lean.PersistentEnvExtension.getModuleEntriesRaw, `Lean.PersistentEnvExtension.getModuleIREntriesRaw,
     `Lean.PersistentEnvExtensionState.importedEntries, `Lean.EnvironmentHeader.moduleData,

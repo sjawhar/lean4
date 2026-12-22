@@ -240,6 +240,23 @@ def allowed : List (Name × String) := [
   (`Lean.Meta.getGlobalInstancesByKey, "records noteTreeKeyed and noteUsageInstance of the class before it reads, \
     and hands on only the entries its recorded query returns (LINUX-4034), SynthInstance.lean:274-280"),
   (`Lean.Meta.isInstanceCore, "records noteFound, Instances.lean:369-371"),
+  -- the running simp set (LINUX-4034's seal): its recorded readers
+  (`Lean.Meta.Simp.Context.simpTheorems, "records noteTreeWhole of each set's extension tag, a whole read, \
+    Simp/Types.lean:211-213"),
+  (`Lean.Meta.Simp.Context.isErased, "records the name it asks about (SimpTheoremsArray.isErased), \
+    Simp/Types.lean:217-218"),
+  (`Lean.Meta.Simp.Context.isLetDeclToUnfold, "records the name it asks about \
+    (SimpTheoremsArray.isLetDeclToUnfold), Simp/Types.lean:235-236"),
+  (`Lean.Meta.Simp.Context.isDeclToUnfold, "records the name it asks about (SimpTheoremsArray.isDeclToUnfold), \
+    Simp/Types.lean:289-290"),
+  (`Lean.Meta.Simp.getMatchingSimpTheorems, "keys its retrievals on each set's pre and post trees \
+    (getMatchWithExtraIn with the tree's usageTreeId), records each entry they return (noteTreeReturned) and each \
+    erased check (noteTreeName), Simp/Types.lean:588-598"),
+  (`Lean.Meta.Simp.rewritePre, "keys its retrievals (rewrite?, which records them and each erased check, \
+    Rewrite.lean:232, 295, 303), Rewrite.lean:409-414"),
+  (`Lean.Meta.Simp.rewritePost, "keys its retrievals (rewrite?), Rewrite.lean:416-421"),
+  (`Lean.Meta.Simp.drewritePre, "keys its retrievals (rewrite?), Rewrite.lean:423-428"),
+  (`Lean.Meta.Simp.drewritePost, "keys its retrievals (rewrite?), Rewrite.lean:430-435"),
   (`Lean.Meta.getInstancePriority?, "records noteFound, Instances.lean:377-379"),
   (`Lean.Meta.getInstanceAttrKind?, "records noteFound, Instances.lean:383-385"),
   (mkPrivateNameCore `Lean.Meta.Tactic.Simp.KeyedReads `Lean.Meta.SimpExtension.getTheoremsByKey,
@@ -375,7 +392,34 @@ def allowed : List (Name × String) := [
   (`Lean.Meta.Sym.Simp.mkSymSimpExt, markedHelper "Meta/Sym/Simp/Theorems.lean:307"),
   (`Lean.ParserCompiler.registerCombinatorAttribute, markedHelper "ParserCompiler/Attribute.lean:35")]
 
-def allowedNames : NameSet := allowed.foldl (fun s (n, _) => s.insert n) {}
+/-- The writers (LINUX-4034's seal): public declarations that reach a sealed raw value only to write it, and hand back no
+read of it; a write reads nothing an importer's change can alter, so it records nothing. -/
+def writers : List (Name × String) := [
+  (`Lean.Meta.Simp.Context.eraseTheorem, "erases a name from the running simp set (SimpTheoremsArray.eraseTheorem, \
+    which records the names it asks about) and returns the context, Simp/Types.lean:223-224"),
+  (`Lean.Meta.Simp.Context.addTheorem, "adds a local theorem to the running simp set and returns the context, \
+    Simp/Types.lean:228-230"),
+  (`Lean.Meta.Simp.Context.addSimpEntry, "adds and unerases a simp entry in the first set, Simp/Types.lean:245-246"),
+  (`Lean.Meta.Simp.Context.addLetDeclToUnfold, "adds a local definition to unfold to the first set, \
+    Simp/Types.lean:250-251"),
+  (`Lean.Meta.Simp.Context.eraseCore, "erases a name from the first set, Simp/Types.lean:256-257"),
+  (`Lean.Meta.Simp.Context.erase, "erases a name from the first set (SimpTheorems.erase, which records the name it \
+    asks about), Simp/Types.lean:263-266"),
+  (`Lean.Meta.Simp.Context.pushSimpTheorems, "adds a set, read through its extension's own getter, \
+    Simp/Types.lean:270-271"),
+  -- the context's other writers: a structure update copies the sealed value into the new context unread
+  (`Lean.Meta.Simp.Context.setConfig, "Simp/Types.lean:191-196"),
+  (`Lean.Meta.Simp.Context.setLctxInitIndices, "Simp/Types.lean:273-274"),
+  (`Lean.Meta.Simp.Context.setAutoUnfold, "Simp/Types.lean:276-277"),
+  (`Lean.Meta.Simp.Context.setFailIfUnchanged, "Simp/Types.lean:279-280"),
+  (`Lean.Meta.Simp.Context.setMemoize, "Simp/Types.lean:282-283"),
+  (`Lean.Meta.Simp.Context.setZetaDeltaSet, "Simp/Types.lean:285-286"),
+  (`Lean.Meta.Simp.withIncDischargeDepth, "Simp/Types.lean:349-350"),
+  (`Lean.Meta.Simp.withInDSimp, "Simp/Types.lean:355-356"),
+  (`Lean.Meta.Simp.withUserConfig, "Simp/Types.lean:563-564"),
+  (`Lean.Meta.Simp.withParent, "Simp/Types.lean:566-567")]
+
+def allowedNames : NameSet := (allowed ++ writers).foldl (fun s (n, _) => s.insert n) {}
 
 /-- Public callers allowed in one module only (a name such as `main` that several shipped roots declare), with the
 module and the reason. -/
@@ -711,7 +755,7 @@ def check6 (env : Environment) (s : NameSet) (names : List Name) : Array String 
 
 /-- The allowed declarations whose code names no member of `s`: an entry no longer needed. -/
 def staleAllowed (env : Environment) (s : NameSet) : Array Name :=
-  allowed.foldl (init := #[]) fun acc (n, _) =>
+  (allowed ++ writers).foldl (init := #[]) fun acc (n, _) =>
     match env.find? n with
     | some ci =>
       let t := (Compiler.getImplementedBy? env n).getD n
@@ -725,7 +769,8 @@ def staleAllowed (env : Environment) (s : NameSet) : Array Name :=
 /-- The declarations check 6 covers in a scan: the allowed readers (those of `allowedIn` in their module) and the state
 accessors. -/
 def check6Names (env : Environment) : List Name :=
-  allowed.map (·.1) ++ (allowedIn.filter fun (n, m, _) => env.contains n && modOf env n == m).map (·.1) ++ accessors
+  (allowed ++ writers).map (·.1) ++ (allowedIn.filter fun (n, m, _) => env.contains n && modOf env n == m).map (·.1) ++
+    accessors
 
 def fmt (xs : Array (Name × Name)) : Array String := xs.map fun (n, m) => s!"{n} ({m})"
 

@@ -111,6 +111,16 @@ def runAction (action : Name) : TermElabM Unit := do
     let ctx ← Simp.mkContext {} #[← getSimpTheorems] (← getSimpCongrTheorems)
     let (r, _) ← Simp.main (mkNatAdd (mkNatLit 1) (mkNatLit 0)) ctx (methods := ← Simp.mkDefaultMethods)
     keep r.expr
+  -- the running simp set (LINUX-4034's seal): its whole read (`Simp.Context.simpTheorems`, `noteTreeWhole`) and its
+  -- keyed retrieval (`Simp.getMatchingSimpTheorems`, as machcsl's `regRead` makes it) of `1 + 0`, in a context with the
+  -- default simp set
+  | `site.simp.contextWhole =>
+    let ctx ← Simp.mkContext {} #[← getSimpTheorems] (← getSimpCongrTheorems)
+    keep ctx.simpTheorems
+  | `site.simp.getMatchingSimpTheorems =>
+    let ctx ← Simp.mkContext {} #[← getSimpTheorems] (← getSimpCongrTheorems)
+    let (r, _) ← Simp.SimpM.run ctx (k := Simp.getMatchingSimpTheorems (mkNatAdd (mkNatLit 1) (mkNatLit 0)))
+    keep r
   -- instance synthesis's lookup of a class's instances: the unification query on the instance trie and the entries
   -- it returns
   | `site.inst.getInstances =>
@@ -205,6 +215,12 @@ hbprobe hbprobe.control.hbprobe.site.simp.toUnfold runs site.simp.toUnfold
 hbprobe_warm site.simp.isLemma
 hbprobe hbprobe.site.simp.isLemma runs site.simp.isLemma
 hbprobe hbprobe.control.hbprobe.site.simp.isLemma runs site.simp.isLemma
+hbprobe_warm site.simp.contextWhole
+hbprobe hbprobe.site.simp.contextWhole runs site.simp.contextWhole
+hbprobe hbprobe.control.hbprobe.site.simp.contextWhole runs site.simp.contextWhole
+hbprobe_warm site.simp.getMatchingSimpTheorems
+hbprobe hbprobe.site.simp.getMatchingSimpTheorems runs site.simp.getMatchingSimpTheorems
+hbprobe hbprobe.control.hbprobe.site.simp.getMatchingSimpTheorems runs site.simp.getMatchingSimpTheorems
 hbprobe_warm site.simp.eraseCore
 hbprobe hbprobe.site.simp.eraseCore runs site.simp.eraseCore
 hbprobe hbprobe.control.hbprobe.site.simp.eraseCore runs site.simp.eraseCore

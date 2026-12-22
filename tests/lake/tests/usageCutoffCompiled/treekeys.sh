@@ -653,6 +653,72 @@ tk_libsimp_named_c_check() {
     "$(rd_log 1)" || { echo "the reason does not count the simprocs"; return 1; }
 }
 
+# The running simp set is sealed (LINUX-4034's seal, `Simp.Context`'s private `SealedData` field): a library's simproc
+# that runs in B's `simp` reaches it only through its recorded readers. `tk_seal_whole_ctx` (`Simp.Context.simpTheorems`)
+# and `tk_seal_whole_get` (`Simp.getSimpTheorems`) read it whole, so Z's new lemma under `myH`, which no retrieval of B
+# reaches, compiles B through the whole read (rule read-states, cause public-getter). `tk_seal_keyed_hit`: the simproc
+# looks up `myH 7` through the keyed retrieval `Simp.getMatchingSimpTheorems`, which alone meets `myH`, so the same lemma
+# compiles B; `tk_seal_keyed_miss`: a lemma under `myK`, which that retrieval does not reach either, keeps B.
+# `tk_seal_noread_keep`: a simproc that reads nothing of the set keeps B on the `myH` lemma. `tk_seal_name_unfold`: the
+# simproc asks whether `myG` is to unfold (`Simp.Context.isDeclToUnfold`) and, once it is, closes B's goal; Z adds
+# `attribute [simp] myG`, an entry of `toUnfold` alone, which no retrieval reaches: B compiles through the name it asked
+# about, and now prints 1. (The reverse, Z dropping the entry, compiles B through the simproc it ran instead: a simproc
+# that rewrote is a declaration of Z that B used, so any change to Z compiles B.) On a toolchain without
+# the seal (`TREEKEYS_BASE=1`), which lacks the keyed retrieval, its cases read the set whole instead.
+tk_seal_use() { printf '  if %s then return .done { expr := mkNatLit 0 }' "$1"; }
+tk_seal_myH='@[simp] theorem myH_eq (n : Nat) : myH n = n := rfl'
+tk_seal_s0() { rd_package; tk_a; tk_libsimp_z "$1" "${2:-}"; tk_b simp 'myQ 3 = 3'; }
+tk_seal_whole_ctx_body() { tk_seal_use '(← getContext).simpTheorems.size == 99'; }
+tk_seal_whole_ctx_s0() { tk_seal_s0 "$(tk_seal_whole_ctx_body)"; }
+tk_seal_whole_ctx_s1() { tk_libsimp_z "$(tk_seal_whole_ctx_body)" "$tk_seal_myH"; }
+tk_seal_whole_ctx_c_check() {
+  tk_reason; rd_built && rd_message 2 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = public-getter ]
+}
+tk_seal_whole_get_body() { tk_seal_use '(← Simp.getSimpTheorems).size == 99'; }
+tk_seal_whole_get_s0() { tk_seal_s0 "$(tk_seal_whole_get_body)"; }
+tk_seal_whole_get_s1() { tk_libsimp_z "$(tk_seal_whole_get_body)" "$tk_seal_myH"; }
+tk_seal_whole_get_c_check() { tk_seal_whole_ctx_c_check; }
+tk_seal_keyed_body() {
+  if [ "${TREEKEYS_BASE:-}" = 1 ]; then tk_seal_whole_ctx_body
+  else tk_seal_use '(← getMatchingSimpTheorems (mkApp (mkConst ``myH) (mkNatLit 7))).size == 99'; fi
+}
+tk_seal_keyed_hit_s0() { tk_seal_s0 "$(tk_seal_keyed_body)"; }
+tk_seal_keyed_hit_s1() { tk_libsimp_z "$(tk_seal_keyed_body)" "$tk_seal_myH"; }
+tk_seal_keyed_hit_c_check() { tk_reason; rd_built && rd_message 2; }
+tk_seal_keyed_miss_s0() { tk_seal_s0 "$(tk_seal_keyed_body)"; }
+tk_seal_keyed_miss_s1() { tk_libsimp_z "$(tk_seal_keyed_body)" '@[simp] theorem myK_eq (a b : Nat) : myK a b = a := rfl'; }
+tk_seal_keyed_miss_c_check() { tk_reason; tk_keep && rd_message 2; }
+tk_seal_noread_keep_s0() { tk_seal_s0 ''; }
+tk_seal_noread_keep_s1() { tk_libsimp_z '' "$tk_seal_myH"; }
+tk_seal_noread_keep_c_check() { tk_reason; tk_keep && rd_message 2; }
+tk_seal_name_body() { printf '  if (← getContext).isDeclToUnfold ``myG then return .done { expr := mkNatLit 3 }'; }
+tk_seal_name_unfold_s0() { tk_seal_s0 "$(tk_seal_name_body)"; }
+tk_seal_name_unfold_s1() { tk_libsimp_z "$(tk_seal_name_body)" 'attribute [simp] myG'; }
+tk_seal_name_unfold_c_check() {
+  tk_reason; echo "SITE rule=$(rd_site rule) useKind=$(rd_site useKind) declaration=$(rd_site declaration)"
+  rd_built && rd_message 2 0 && rd_message 1 && [ "$(rd_site rule)" != extra-changed ]
+}
+
+# The simp tactics' own steps read the sealed running set through its recorded readers and write it through its
+# writers, never through the public whole read, so they keep B on a lemma Z adds under `myH`, which none of B's
+# retrievals reaches: a hypothesis added to the set (`tk_seal_local`, `simp [h]`; its `fvar` entry, `Context.addTheorem`),
+# a local definition to unfold (`tk_seal_let`, `simp [x]`; `reduceFVar` asks `Context.isLetDeclToUnfold`), a hypothesis
+# simplified (`tk_seal_at_h`, `simp at h`; `simpGoal` erases it from the set, `Context.eraseTheorem`) and `simp_all`
+# (`tk_seal_simp_all`; each hypothesis added and erased in turn). A step left on the public whole read would compile B.
+tk_seal_local_s0() { tk_files 'intro h; simp [h]' 'myQ 3 = 3 → myQ 3 = 3'; }
+tk_seal_local_s1() { tk_z "$tk_seal_myH"; }
+tk_seal_local_c_check() { tk_reason; tk_keep && rd_message 1; }
+tk_seal_let_s0() { tk_files 'intro x; simp [x]' 'let x := myQ 3; x = myQ 3'; }
+tk_seal_let_s1() { tk_z "$tk_seal_myH"; }
+tk_seal_let_c_check() { tk_reason; tk_keep && rd_message 1; }
+tk_seal_at_h_s0() { tk_files 'intro h; simp at h; trivial' 'myQ 3 = myQ 3 → True'; }
+tk_seal_at_h_s1() { tk_z "$tk_seal_myH"; }
+tk_seal_at_h_c_check() { tk_reason; tk_keep && rd_message 1; }
+tk_seal_simp_all_s0() { tk_files 'intro h; simp_all' 'myQ 3 = myQ 3 → True'; }
+tk_seal_simp_all_s1() { tk_z "$tk_seal_myH"; }
+tk_seal_simp_all_c_check() { tk_reason; tk_keep && rd_message 1; }
+
 # One generated case per route to grind's theorems or the instance table in the census (`../usageKeys.routes` rows
 # `whole` and `named` of grind and the instance table, and the generic accessors of `tk_sproute_generic`), run by the
 # library simproc in B's `simp`: the route records its read, so a change of the index it reads compiles B again, with

@@ -82,7 +82,15 @@ def formats : List (Nat × List String) := [
     "readInstances", "readModules", "readModulesE", "readScopes", "readStates", "readTrees", "recorderHeapFailure",
     "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table",
     "treeQueries", "treeWhole", "uncovered", "used", "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts",
-    "version", "wholeConstructs"])]
+    "version", "wholeConstructs"]),
+  -- 35's fields without `librarySimprocs` (LINUX-4034's seal drops the cause `library-simproc`)
+  (36, ["closure", "closureFlat", "closureParts", "digested", "digestedE", "extDecls", "extInsts", "extMods",
+    "extScopes", "extTrees", "extra", "extraUses", "found", "foundAll", "foundE", "headerDigest", "importedClosures",
+    "importedDigests", "imports", "indirect", "moduleDigest", "noskip", "own", "ownParts", "ownTheorems", "provides",
+    "providesDigest", "readDecls", "readDeclsE", "readHeaders", "readHeadersE", "readInstances", "readModules",
+    "readModulesE", "readScopes", "readStates", "readTrees", "recorderHeapFailure", "resolvedAll", "resolvedDigest",
+    "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table", "treeQueries", "treeWhole", "uncovered",
+    "used", "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts", "version", "wholeConstructs"])]
 
 /-- Versions whose fields are an earlier version's, each with why it has a number of its own. -/
 def meaningOnly : List (Nat × String) := [
