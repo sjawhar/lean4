@@ -298,6 +298,12 @@ def vexpect(argv):
     assert v['version'] == 1, v['version']
     assert v['status'] == argv[1], (v['status'], v.get('errors'), v.get('rows'))
     digest_re = re.compile(r'^[0-9a-f]{64}:[0-9]+$')
+    assert set(v['source']) == {'dir', 'commit', 'dirty'}, v['source']
+    assert v['toolchain']['githash'] == v['githash'], v['toolchain']
+    names = [os.path.basename(f['path']) for f in v['toolchain']['files']]
+    assert 'lean' in names and 'lake' in names, f'the toolchain digests lack lean or lake: {names}'
+    for f in v['toolchain']['files']:
+        assert digest_re.match(f['digest']), f
     outputs = [m['outputs'] for m in v['baseline']['modules']] + \
         [m['outputs'] for r in v['rounds'] for m in r['built']]
     for o in outputs:
