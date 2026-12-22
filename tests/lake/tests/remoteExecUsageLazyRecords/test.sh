@@ -29,7 +29,10 @@ source ../remoteExec/usage-cutoff.sh
 #      whose pre-filter fetched T.B's compact record by its digest when the index names it so.
 #   g  the same after the service lost T.B's compact record: the lookup cannot read the record, so it is a miss (it does
 #      not read the `.usage` instead), and T.B compiles. It needs a `usage.compact` output, and says so when there is none.
-: "${CASES=a b c d e f g}"
+#   h  remoteExecUsageKeep's outage recovery with the artifact cache on (this test's setting): the same edit during an
+#      outage (fallback `local`) compiles T.B here; once the service is back, a build compiles nothing here, and the
+#      build after another unused edit keeps T.B again.
+: "${CASES=a b c d e f g h}"
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 make_lazy() {
@@ -259,6 +262,28 @@ elif want g; then
     match_pat '\.pre: not fetched from the build service' "$W/nocompact.out"
     compiled nocompact T.B
     assert_no_keep nocompact
+  )
+fi
+
+if want h; then
+  (
+    export FAKE_CAS="$W/recover-cas" LAKE_CACHE_DIR="$W/recover-cache"
+    cp -r "$W/cas" "$FAKE_CAS"
+    make_lazy "$W/recover"
+    remote_build recover-cached "$W/recover" "${targets[@]}"
+    unused_edit "$W/recover"
+    LAKE_REMOTE_EXEC_FALLBACK=local FAKE_UNREACHABLE=1 remote_build recover-outage "$W/recover" -v "${targets[@]}"
+    test_cmd_eq $'local T.A\nlocal T.B' remote_results recover-outage local
+    assert_no_keep recover-outage
+    match_pat 'B\.(usage|resolved): not fetched from the build service' "$W/recover-outage.out"
+    # the service is back: nothing compiles here (A and B, which the fallback built, go to the service or come from the
+    # Lake cache)
+    remote_build recover-back "$W/recover" "${targets[@]}"
+    test_cmd_eq '' remote_results recover-back local
+    printf '\ndef unusedAgain : Nat := 0\n' >> "$W/recover/T/A.lean"
+    remote_build recover-keep "$W/recover" -v "${targets[@]}"
+    test_cmd_eq 'kept T.B' remote_results recover-keep kept
+    test_cmd_eq '' remote_results recover-keep local
   )
 fi
 rm -f produced.out
