@@ -913,7 +913,7 @@ fetched), or, with a line in the log, if the blob cannot be fetched (the build u
 answer or does not have it) or the bytes fetched are not the blob's: a record that cannot be fetched is absent, so the
 module builds normally, and the build goes on.
 -/
-def fetchRecord? (path : FilePath) (d : RemoteExec.Digest) (expected? : Option ModuleUsage.Digest) :
+public def fetchRecord? (path : FilePath) (d : RemoteExec.Digest) (expected? : Option ModuleUsage.Digest) :
     JobM (Option (ByteArray × ModuleUsage.Digest)) := do
   let named := (d.hash.take 32).copy
   if expected?.any (·.hex != named) then return none
@@ -1883,20 +1883,22 @@ non-`module` file's IR is in its `.olean`, which its binding covers. The rows li
 loaded, so a `module` file without a row was not loaded at all (it is reached only through private imports) and is
 not pinned: the rows' header digests keep it unloaded (design R5.4).
 -/
-def UsageSidecar.pins (usage : UsageSidecar) (importArts : NameMap ImportArtifacts) : Array (Name × Bool) := Id.run do
-  if usage.closureFlat.isEmpty then
+def FlatRow.pins (rows : Array FlatRow) (importArts : NameMap ImportArtifacts) : Array (Name × Bool) := Id.run do
+  if rows.isEmpty then
     -- no `module` file had digests: each one of the closure is pinned whole
     return importArts.foldl (init := #[]) fun ps m arts => if arts.isModuleSystem then ps.push (m, true) else ps
-  let rows : NameMap FlatRow := usage.closureFlat.foldl (init := {}) fun rs r => rs.insert r.module r
+  let byName : NameMap FlatRow := rows.foldl (init := {}) fun rs r => rs.insert r.module r
   let mut pins := #[]
   for (m, arts) in importArts do
     unless arts.isModuleSystem do continue
-    match rows.find? m with
-    | none => if usage.closureFlat.isEmpty then pins := pins.push (m, true)
-    | some r =>
+    if let some r := byName.find? m then
       if !r.hasData then pins := pins.push (m, true)
       else if r.hasIR then pins := pins.push (m, false)
   return pins
+
+@[inherit_doc FlatRow.pins]
+def UsageSidecar.pins (usage : UsageSidecar) (importArts : NameMap ImportArtifacts) : Array (Name × Bool) :=
+  FlatRow.pins usage.closureFlat importArts
 
 /-- A hash of the pinned artifacts (`UsageSidecar.pins`) of the closure `importArts`, with their names: every part of a
 module pinned whole, the IR parts of one pinned for its IR. A pinned module no longer in the closure hashes as such. -/
@@ -2563,13 +2565,18 @@ def untrustedClosureModules (hashes : ContentHashes) (importArts : NameMap Impor
     if (← bound.usage? hashes importArts e).isNone then out := out.push e.name
   return out
 
+/-- The first module of `untrusted` (`untrustedClosureModules`) that the compile loaded with data, given the modules it
+did (`loaded?`, `FlatRow.loadedWithData?`); any with `none`. -/
+def untrustedReadIn? (loaded? : Option NameSet) (untrusted : Array Name) : Option Name :=
+  match loaded? with
+  | some loaded => untrusted.find? loaded.contains
+  | none => untrusted[0]?
+
 /-- The first module of `untrustedClosureModules` whose records the compile read: for a closure checked row by row
 (`flat`, `flatClosure`) with rows (`rows`, the `.usage`'s `closureFlat`), one it loaded with data
 (`FlatRow.loadedWithData?`); otherwise any. -/
 def FlatRow.untrustedRead? (rows : Array FlatRow) (flat : Bool) (untrusted : Array Name) : Option Name :=
-  match (if flat then FlatRow.loadedWithData? rows else none) with
-  | some loaded => untrusted.find? loaded.contains
-  | none => untrusted[0]?
+  untrustedReadIn? (if flat then FlatRow.loadedWithData? rows else none) untrusted
 
 @[inherit_doc FlatRow.untrustedRead?]
 def UsageSidecar.untrustedRead? (usage : UsageSidecar) (flat : Bool) (untrusted : Array Name) : Option Name :=
@@ -2923,19 +2930,28 @@ def flatClosure (presetup : ModulePreSetup) (importArts : NameMap ImportArtifact
   else presetup.directImports.any fun i => (importArts.find? i.module).any (·.isModuleSystem)
 
 /-- The format version of the part of a `.usekey` that Lean writes (`UsekeyPart`). -/
-def usekeyPartVersion : Nat := 4
+def usekeyPartVersion : Nat := 5
 
 /--
 The part of a module's `.usekey` that Lean writes in the module's compile (`--usekey`,
-`Lean.ModuleUsage.writeUsekeyPart`; `doc/dev/usekey-part.md`, format 4): what the key takes from the compile's own
+`Lean.ModuleUsage.writeUsekeyPart`; `doc/dev/usekey-part.md`, format 5): what the key takes from the compile's own
 inputs and outputs. Its bytes are a header, one line of JSON, then the private importer view of the key and, for a
 `module` file with an exported view, that view, each exactly as the key embeds it, whose sizes the header gives. The
 compact record of the `.usage` is a file of its own (`--usage-compact`). The part holds no digest of an import's
-artifacts: Lake supplies those from the hashes it holds (`Module.acceptUsekey`).
+artifacts: Lake supplies those from the hashes it holds (`Module.acceptUsekey`), and no closure row: one digit of flags
+per module of the compile's `importArts` and the digests of the rows with data (`KeyRows`).
 -/
 structure UsekeyPart where
-  /-- The `.usage`'s `closureFlat` rows. -/
-  closureFlat : Array FlatRow
+  /-- The header's `rows`: per module of the compile's `importArts`, in its order, the flags of its closure row (`1` a
+  row names it, `2` with data, `4` `importAll`, `8` with IR; `0` no row). -/
+  rows : Array UInt8
+  /-- `Enc` of the module, header-imports digest and compiler-table digest of each row with data, in `importArts`
+  order (`rowsData`), and of those of them that are `module` files (`rowsDataModules`). -/
+  rowsData : ModuleUsage.Digest
+  rowsDataModules : ModuleUsage.Digest
+  /-- Whether each row of the `.usage`'s `closureFlat` names a module of `importArts` and no module has two rows: if
+  not, the key reads the rows of the `.usage` (`KeyRows`). -/
+  rowsExact : Bool
   /-- Each entry of the `.usage`'s `extra` list, in its order: the module and the `moduleDigest` the compile imported,
   `none` if the compile has none. -/
   extra : Array (Name × Option ModuleUsage.Digest)
@@ -2948,9 +2964,6 @@ structure UsekeyPart where
   /-- `Lean.ModuleUsage.Digest.ofBytes` of the `.olean` the compile wrote: the first 128 bits of its SHA-256, which a
   service record's digest of the `.olean` begins with. -/
   oleanSha : ModuleUsage.Digest
-  /-- The key's `pins` (`UsageSidecar.pins`), as JSON, whose bytes the key takes, and as the list `pinsHash` hashes. -/
-  pins : Json
-  pinList : Array (Name × Bool)
   /-- For a `module` file, `fileDigest` of its `.olean.server` and `.olean.private`. -/
   server? : Option ModuleUsage.Digest
   private? : Option ModuleUsage.Digest
@@ -2988,14 +3001,20 @@ def UsekeyPart.read? (bytes : ByteArray) : Except String UsekeyPart := do
   let extra ← (← (← j.getObjVal? "extra").getArr?).mapM fun e => do
     let #[n, d] ← e.getArr? | throw s!"expected [name, moduleDigest], got {e.compress}"
     return ((← fromJson? (α := SidecarName) n).name, ← fromJson? (α := Option ModuleUsage.Digest) d)
-  let pins ← j.getObjVal? "pins"
-  let pinList := (← fromJson? (α := Array (SidecarName × Bool)) pins).map fun (n, w) => (n.name, w)
+  let rowsText ← j.getObjValAs? String "rows"
+  let mut rows : Array UInt8 := Array.mkEmpty rowsText.utf8ByteSize
+  for b in rowsText.toUTF8 do
+    if (48 ≤ b && b ≤ 57 : Bool) then rows := rows.push (b - 48)
+    else if (97 ≤ b && b ≤ 102 : Bool) then rows := rows.push (b - 87)
+    else throw s!"its rows hold the byte {b}, not a hex digit"
   let uncovered? ← match ← j.getObjVal? "uncovered" with
     | .null => pure none
     | n => some <$> (·.name) <$> fromJson? (α := SidecarName) n
   return {
-    closureFlat := ← flatRowsOfJson (← j.getObjVal? "closureFlat")
-    extra, importedClosures, pins, pinList, uncovered?
+    rows, extra, importedClosures, uncovered?
+    rowsData := ← j.getObjValAs? ModuleUsage.Digest "rowsData"
+    rowsDataModules := ← j.getObjValAs? ModuleUsage.Digest "rowsDataModules"
+    rowsExact := ← j.getObjValAs? Bool "rowsExact"
     flat := ← j.getObjValAs? Bool "flat"
     olean := ← j.getObjValAs? ModuleUsage.Digest "olean"
     oleanSha := ← j.getObjValAs? ModuleUsage.Digest "oleanSha"
@@ -3006,6 +3025,92 @@ def UsekeyPart.read? (bytes : ByteArray) : Except String UsekeyPart := do
     importer := bytes.extract start mid
     importerE? := importerESize?.map fun n => bytes.extract mid (mid + n)
   }
+
+/--
+The closure rows a key is made from (`Module.acceptUsekey`): the part's flags per module of `importArts` (`digits`,
+`UsekeyPart.rows`, when `UsekeyPart.rowsExact`), or the `.usage`'s `closureFlat` rows (`rows`), which format 4's part
+held.
+-/
+inductive KeyRows where
+  | digits (flags : Array UInt8)
+  | rows (rows : Array FlatRow)
+
+/-- `FlatRow.loadedWithData?` of the rows: the modules the compile loaded with data, `none` without rows. -/
+def KeyRows.loadedWithData? (r : KeyRows) (importArts : NameMap ImportArtifacts) : Option NameSet :=
+  match r with
+  | .rows rs => FlatRow.loadedWithData? rs
+  | .digits flags => Id.run do
+    if flags.all (· == 0) then return none
+    let mut s : NameSet := {}
+    let mut i := 0
+    for (m, _) in importArts do
+      if flags[i]?.any (· &&& 2 != 0) then s := s.insert m
+      i := i + 1
+    return some s
+
+/-- `FlatRow.pins` of the rows: the key's pinned modules. -/
+def KeyRows.pins (r : KeyRows) (importArts : NameMap ImportArtifacts) : Array (Name × Bool) :=
+  match r with
+  | .rows rs => FlatRow.pins rs importArts
+  | .digits flags => Id.run do
+    if flags.all (· == 0) then
+      return importArts.foldl (init := #[]) fun ps m arts => if arts.isModuleSystem then ps.push (m, true) else ps
+    let mut pins := #[]
+    let mut i := 0
+    for (m, arts) in importArts do
+      let f := flags[i]?.getD 0
+      i := i + 1
+      unless arts.isModuleSystem && f &&& 1 != 0 do continue
+      if f &&& 2 == 0 then pins := pins.push (m, true)
+      else if f &&& 8 != 0 then pins := pins.push (m, false)
+    return pins
+
+/-- The key's `pins` value: the pins as `[[name, boolean], ...]`, each name as `nameToJson` gives it, the bytes format
+4's part held. -/
+def pinsJson (pins : Array (Name × Bool)) : Json :=
+  .arr <| pins.map fun (m, whole) => .arr #[ModuleUsage.nameToJson m, toJson whole]
+
+/--
+The row check of a closure checked row by row (`FlatRow.closureMismatch?`) by the part's digests, without its rows:
+`some none` if every row with data (only the `module` files', with `moduleFilesOnly`) is at its level (`importAll`), is
+findable and has a binding (`importUsage?`) whose header-imports and compiler-table digests give the part's digest of
+them (`UsekeyPart.rowsData`, `rowsDataModules`), so that each row holds; `some (some why)` for a part without rows, as
+`FlatRow.closureMismatch?` decides it; `none` if one of these does not hold, and only the rows themselves can give the
+check's verdict and its reason. The modules it compares are bound together (`readImports`), as the row check binds them.
+-/
+def KeyRows.digestCheck? (flags : Array UInt8) (part : UsekeyPart) (hashes : ContentHashes)
+    (importArts : NameMap ImportArtifacts) (moduleFilesOnly : Bool) : JobM (Option (Option String)) := do
+  if flags.all (· == 0) then
+    return some (if moduleFilesOnly then none else some "its record has no closure rows")
+  let snap ← usageFactsSnapshot
+  let mut toBind := #[]
+  let mut i := 0
+  for (m, arts) in importArts do
+    let f := flags[i]?.getD 0
+    i := i + 1
+    if f &&& 2 == 0 || (moduleFilesOnly && !arts.isModuleSystem) then continue
+    let importAll := f &&& 4 != 0
+    match ImportView.of arts with
+    | .plain => pure ()
+    | .exported => if importAll then return none
+    | .private => unless importAll do return none
+    unless ← closureFindable snap m do return none
+    toBind := toBind.push m
+  readImports hashes importArts toBind
+  let mut e := ({} : ModuleUsage.Enc).nat toBind.size
+  for m in toBind do
+    let some (_, imp) ← importUsage? hashes importArts m | return none
+    e := e.name m |>.opt (some imp.imports) ModuleUsage.Enc.digest |>.opt (some imp.table) ModuleUsage.Enc.digest
+  let expected := if moduleFilesOnly then part.rowsDataModules else part.rowsData
+  return if e.finish == expected then some none else none
+
+/-- The `closureFlat` rows of the `.usage` whose bytes are `bytes`, if they have the digest `usage` (the part's
+`UsekeyPart.usage`, `Lean.ModuleUsage.Digest.ofBytes`) and parse. -/
+def usageRowsOf? (bytes : ByteArray) (usage : ModuleUsage.Digest) : Option (Array FlatRow) :=
+  if ModuleUsage.Digest.ofBytes bytes != usage then none else
+    match UsageSidecar.parse? bytes with
+    | .ok (some u) => some u.closureFlat
+    | _ => none
 
 /--
 The bytes of a `.usekey` with these fields, as `Json.compress` prints the key's object (its members in the order of
@@ -3036,16 +3141,19 @@ Makes the module's `.usekey` from `part?`, the bytes of the part of it that its 
 `.usage`. From the part: the digest of the `.usage` bytes, the hashes of the `.olean` (and, for a `module` file, of
 its `.olean.server` and `.olean.private`), the pinned modules of the closure, whether the closure is checked row by row
 (`flat`), the views of the `.usage` importers read, and for each `extra` module the `moduleDigest` the compile imported.
-Lake adds what the part does not read (`doc/dev/usekey-part.md`, format 4: a read of an import's artifacts in the
-compile would be one the key does not determine): the `pinsHash` of the pinned modules' artifacts and the hash of each
-`extra` module's `.olean`, from the hashes it holds of the artifacts it handed the compile (`contentHash`). It adds the
+Lake adds what the part does not read (`doc/dev/usekey-part.md`, format 5: a read of an import's artifacts in the
+compile would be one the key does not determine): the pins, from the part's closure rows (`KeyRows.pins`), the
+`pinsHash` of the pinned modules' artifacts and the hash of each `extra` module's `.olean`, from the hashes it holds of
+the artifacts it handed the compile (`contentHash`). It adds the
 module's local trace hash, the input hash of the compile (`inputHash?`), so that a build that later keeps these outputs
 for another input can name the compile that made them (`queueRemoteAlias`), the `closureHash` of its direct imports,
 and `logDigest` of `log`, the compile's log as its trace will record it, read last, after anything this function logs.
 
 The key must describe what the compile read, and another workspace can rebuild a shared dependency while the module
 compiles. So Lake's `flatClosure` must be the part's; every direct import's `closure` (for a closure that is composed)
-or every closure module's header and tables (`FlatRow.closureMismatch?`, for one checked row by row), and every
+or every closure module's header and tables (for one checked row by row: by the part's digests of them,
+`KeyRows.digestCheck?`, or, where those do not show every row to hold, `FlatRow.closureMismatch?` of the rows of the
+`.usage`, whose bytes `usageBytes` gives), and every
 `extra` module's `moduleDigest`, read now through `importUsage?`, must be what the compile imported, and, after a local
 compile, the closure's `module` files must have the bytes they had before it (`modsysBefore?`, Lake's `modsysHash` of
 them now). The compile's read record keys its reads of the imports' artifacts by the objects Lake hashed. A service
@@ -3068,7 +3176,8 @@ and `oleanSha`, which their SHA-256 digests begin with), or there is no key. Cou
 public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts)
     (part? : Option ByteArray) (log : JobM Log) (modsysBefore? : Option ModuleUsage.Digest) (untrustedBefore : Array Name)
     (inputHash? : Option Hash := none) (keep := false) (compact? : Option UsagePack.PartData := none)
-    (roots? : Option (Array Module) := none) (recorded? : Option (String → Option String) := none) :
+    (roots? : Option (Array Module) := none) (recorded? : Option (String → Option String) := none)
+    (usageBytes : JobM (Option ByteArray) := pure none) :
     JobM (Option ByteArray) := countedInFlight do
   let some stamp := presetup.srcStamp?
     | refuseUsekey mod "its source has no identity stamp from before it was hashed"
@@ -3093,6 +3202,18 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
     let names (ext : String) (d : ModuleUsage.Digest) := (recorded ext).any (·.startsWith d.hex)
     unless names "usage" part.usage && names "olean" part.oleanSha do
       return ← refuseUsekey mod "the run's record names other outputs than its compile wrote"
+  -- The closure rows: the part's flags and digests; the `.usage`'s rows (`usageBytes`, which must be the bytes the
+  -- part names) where the part does not hold them exactly, or where its digests do not show every row to hold
+  let usageRows : JobM (Option (Array FlatRow)) := do
+    if ← logsUsageCutoffRecords then logVerbose s!"usage cutoff: key {mod.name}: closure rows read from its .usage"
+    return (← timedStep mod.name "wk.usageRows" usageBytes).bind (usageRowsOf? · part.usage)
+  let rows ← if part.rowsExact then pure (KeyRows.digits part.rows) else
+    match ← usageRows with
+    | some rows => pure (KeyRows.rows rows)
+    | none => return ← refuseUsekey mod "its .usage's closure rows cannot be read"
+  if part.rowsExact && part.rows.size != importArts.size then
+    return ← refuseUsekey mod "its usage-key part's rows are not those of its closure"
+  let loaded? := if flat then rows.loadedWithData? importArts else none
   let hashes ← ContentHashes.new
   if let some before := modsysBefore? then
     unless (← timedStep mod.name "wk.modsys" <| modsysHash hashes importArts) == before do
@@ -3100,13 +3221,21 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
   -- No key if the compile read an untrusted closure module (without a key binding its fields to its outputs):
   -- `untrustedBefore` is that check as the compile started, rechecked here, since another workspace can give that
   -- dependency an ordinary key while this module compiles. A module the compile did not load with data is not read.
-  if let some m := FlatRow.untrustedRead? part.closureFlat flat untrustedBefore then
+  if let some m := untrustedReadIn? loaded? untrustedBefore then
     return ← refuseUsekey mod s!"{m}, of its closure, had no usage key when it started to compile"
-  if let some m := FlatRow.untrustedRead? part.closureFlat flat (← timedStep mod.name "wk.untrusted" <|
+  if let some m := untrustedReadIn? loaded? (← timedStep mod.name "wk.untrusted" <|
       untrustedClosureModules hashes importArts roots?) then
     return ← refuseUsekey mod s!"{m}, of its closure, has no usage key that binds its records to its .olean"
-  if let some why ← timedStep mod.name "wk.flat" <|
-      FlatRow.closureMismatch? part.closureFlat hashes importArts (moduleFilesOnly := !flat) then
+  let mismatch? ← timedStep mod.name "wk.flat" do
+    match rows with
+    | .rows rs => FlatRow.closureMismatch? rs hashes importArts (moduleFilesOnly := !flat)
+    | .digits flags =>
+      match ← KeyRows.digestCheck? flags part hashes importArts (!flat) with
+      | some verdict => pure verdict
+      | none => match ← usageRows with
+        | some rs => FlatRow.closureMismatch? rs hashes importArts (moduleFilesOnly := !flat)
+        | none => pure (some "its .usage's closure rows cannot be read")
+  if let some why := mismatch? then
     return ← refuseUsekey mod s!"flat closure check: {why}"
   let some closure ← timedStep mod.name "wk.closure" <| if flat then closureHash hashes presetup importArts
       else closureHash hashes presetup importArts (importedClosures? := some part.importedClosures)
@@ -3120,7 +3249,8 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
       return ← refuseUsekey mod s!"{m}, a module it used beyond its closure, changed while it compiled"
     extra := extra.push <| Json.arr #[ModuleUsage.nameToJson m, toJson (← contentHash hashes olean),
       toJson imp.moduleDigest]
-  let modsys ← timedStep mod.name "wk.pins" <| pinsHash hashes importArts part.pinList
+  let pins := rows.pins importArts
+  let modsys ← timedStep mod.name "wk.pins" <| pinsHash hashes importArts pins
   let mut parts? : Option (ModuleUsage.Digest × ModuleUsage.Digest) := none
   if presetup.isModule then
     match part.server?, part.private? with
@@ -3129,7 +3259,7 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
   let logD := logDigest (← log)
   let join (input? : Option Hash) :=
     usekeyBytes closure extra flat part.importer part.importerE? input? presetup.localTrace.hash logD modsys
-      part.olean part.pins parts? part.usage
+      part.olean (pinsJson pins) parts? part.usage
   let key := join inputHash?
   if keep then
     let keyHash := Hash.ofByteArray key
