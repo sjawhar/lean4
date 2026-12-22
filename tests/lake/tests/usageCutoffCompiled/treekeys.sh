@@ -489,3 +489,30 @@ tk_inst_outparam_s1() {
   tk_z $'structure FreshT where\n  x : Nat\nderiving Repr\ninstance (priority := high) : MyO Nat FreshT := ⟨fun n => ⟨n⟩⟩'
 }
 tk_inst_outparam_c_check() { rd_compiled && rd_message 3 0 && rd_message '\{ x := 3 \}'; }
+# A local instance attribute (`attribute [local instance] x`, as 63 of the 71 machcsl modules on queue run 50037287061
+# that read the instance table whole) changes no read of B's: an instance of another class Z adds keeps B, whether x is
+# B's own (`tk_inst_local`) or imported from A, which does not change (`tk_inst_local_imp`), and whether B's queries
+# use it (`tk_inst_local_use`, `tk_inst_local_imp_use`).
+tk_inst_local_s0() {
+  tk_inst_files 'MyC.v (α := Nat)' '' $'@[reducible] def myBoolC : MyC Bool := ⟨7⟩\nattribute [local instance] myBoolC'
+}
+tk_inst_local_s1() { tk_inst_other_s1; }
+tk_inst_local_c_check() { tk_reason; tk_keep && rd_message 1; }
+tk_inst_local_imp_s0() {
+  tk_inst_files 'MyC.v (α := Nat)' '' 'attribute [local instance] aBoolC'
+  printf '@[reducible] def aBoolC : MyC Bool := ⟨7⟩\n' >> T/A.lean
+}
+tk_inst_local_imp_s1() { tk_inst_other_s1; }
+tk_inst_local_imp_c_check() { tk_reason; tk_keep && rd_message 1; }
+tk_inst_local_imp_use_s0() {
+  tk_inst_files 'MyC.v (α := Bool) + MyC.v (α := Nat)' '' 'attribute [local instance] aBoolC'
+  printf '@[reducible] def aBoolC : MyC Bool := ⟨7⟩\n' >> T/A.lean
+}
+tk_inst_local_imp_use_s1() { tk_inst_other_s1; }
+tk_inst_local_imp_use_c_check() { tk_reason; tk_keep && rd_message 8; }
+tk_inst_local_use_s0() {
+  tk_inst_files 'MyC.v (α := Bool) + MyC.v (α := Nat)' '' \
+    $'@[reducible] def myBoolC : MyC Bool := ⟨7⟩\nattribute [local instance] myBoolC'
+}
+tk_inst_local_use_s1() { tk_inst_other_s1; }
+tk_inst_local_use_c_check() { tk_reason; tk_keep && rd_message 8; }
