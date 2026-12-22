@@ -1523,8 +1523,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.getImportedKernelDuplicatesRaw]),
   (.usageInternal, "raw metadata snapshots after output and complete cross-table export probes", [
     `Lean.ModuleUsage.readDigests, `Lean.declMetaEntriesRaw, `Lean.declMetaExportedEntries,
-    `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest, `Lean.ModuleUsage.reachedByRefs,
-    `Lean.ModuleUsage.namedProvidersOf]),
+    `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest, `Lean.ModuleUsage.reachedByRefs]),
   (.usageInternal, "Lake checks on-disk toolchain module data, not a compiling module's environment", [
     `Lake.readKernelProvides, `Lake.readKernelProvides.go]),
   (.importMachinery, "header import/setup builds the environment every module starts from; imported-read recording \
@@ -1540,14 +1539,6 @@ def siteGroups : List (SiteClass × String × List Name) := [
   (.importMachinery, "ModPkgExt.lean getModulePackageByIdxRaw? is private to that file; only the initializer \
       dispatch (runInitAttrForMod) opens it, at import, where the package only names a module's native initializer", [
     `Lean.Environment.getModulePackageByIdxRaw?]),
-  (.importMachinery, "Environment.lean importModulesDescribed discovers the closure of a header graph that its caller \
-      describes (lake usage-imports): the ModuleData whose imports it reads come from the caller's reader, not from an \
-      environment's imported data, and it builds no environment", [
-    `Lean.importModulesDescribed.go]),
-  (.recordsK5, "a per-module read that the import itself makes (Compiler/ImportBookkeeping.lean): it records the read \
-      through noteUsageImportBookkeepingNative, which the usage writer counts among the module's reads, before it reads \
-      the module's entries; the package reader passes modPkgExt to it", [
-    `Lean.PersistentEnvExtension.getModuleEntriesForImport, `Lean.Environment.getModulePackageByIdxForImport?]),
   (.noImportedData, "raw trie implementation; its outer lookup/fold records the read", [
     `Lean.ImportedConsts.findValAux, `Lean.ImportedConsts.findEntryAux,
     `Lean.ImportedConsts.findModIdxAux, `Lean.ImportedConsts.findModIdxBelowAux,

@@ -190,8 +190,6 @@ def allowed : List (Name × String) := [
     Environment.lean:2429-2432"),
   (`Lean.PersistentEnvExtension.findModuleEntries, "records noteUsageDecl or noteUsageModule while usage reads are \
     on, Environment.lean:2445-2457"),
-  (`Lean.PersistentEnvExtension.getModuleEntriesForImport, "records lean_usage_note_module_bookkeeping, which the \
-    usage writer counts among the module's reads, while usage reads are on, Compiler/ImportBookkeeping.lean:32-39"),
   (`Lean.Environment.getImportedKernelDuplicates, "records noteAllResolved, Environment.lean:2210-2211"),
   (`Lean.Environment.isNamespace, "records noteNamespaceRead, Namespace.lean:74-75"),
   (`Lean.Environment.registerNamespace, "records noteNamespaceRead before it reads, Namespace.lean:66-67"),

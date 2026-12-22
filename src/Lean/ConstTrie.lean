@@ -293,9 +293,8 @@ public def sealedDataModules : Array Name := #[
   -- the modules that read under the seal
   `Lean.ConstTrie, `Lean.Environment, `Lean.Util.ModuleUsage, `Lean.Util.ModuleUsage.Basic, `LeanIR,
   -- the modules that `import all` a listed module
-  `Lean.Attributes, `Lean.Class, `Lean.Compiler.IR.CompilerM, `Lean.Compiler.ImportBookkeeping,
-  `Lean.Compiler.InitAttr, `Lean.Compiler.LCNF.Basic, `Lean.Compiler.LCNF.ElimDeadBranches,
-  `Lean.Compiler.LCNF.PhaseExt, `Lean.Compiler.LCNF.SpecInfo,
+  `Lean.Attributes, `Lean.Class, `Lean.Compiler.IR.CompilerM, `Lean.Compiler.InitAttr, `Lean.Compiler.LCNF.Basic,
+  `Lean.Compiler.LCNF.ElimDeadBranches, `Lean.Compiler.LCNF.PhaseExt, `Lean.Compiler.LCNF.SpecInfo,
   `Lean.Compiler.LCNF.Specialize, `Lean.Compiler.MetaAttr, `Lean.Compiler.ModPkgExt, `Lean.Elab.Frontend,
   `Lean.EnvExtension, `Lean.ExtraModUses, `Lean.Meta.Basic, `Lean.Meta.Instances, `Lean.Meta.Match.MatcherInfo,
   `Lean.Meta.SynthInstance, `Lean.Namespace, `Lean.ReducibilityAttrs, `Lean.ScopedEnvExtension, `Lean.Structure,
@@ -1020,7 +1019,6 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importedTableDigest),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.localDigestsOf),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.moduleUsed),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.namedProvidersOf),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ownNodes),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ownReadDigests),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ownSpecKeys),
@@ -1243,8 +1241,6 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_localDigestsOf___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_moduleUsed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_moduleUsed___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_namedProvidersOf",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_namedProvidersOf___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownNodes",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownNodes___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownReadDigests",

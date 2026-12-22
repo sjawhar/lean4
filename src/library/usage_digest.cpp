@@ -1335,13 +1335,9 @@ using read_pairs = std::unordered_set<read_pair, read_pair_hash>;
 static read_pairs * g_decls = new read_pairs();
 static read_pairs * g_modules = new read_pairs();
 static read_pairs * g_scopes = new read_pairs();
-// Per-module reads that an import itself makes, apart from reads by the compile's own code: the header's deprecation
-// check and the C emitter's per-import initializer names (`Lean.Compiler.ImportBookkeeping`).
-static read_pairs * g_bookkeeping = new read_pairs();
 MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_decls);
 MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_modules);
 MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_scopes);
-MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_bookkeeping);
 
 void note_all(resolved_set & all, b_obj_arg n) {
     lock_guard<mutex> lock(g_reads_mutex);
@@ -1444,11 +1440,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_module(b_obj_arg ext, b_obj_arg m
         note_pair(get_seen_modules(), *g_modules, ext, mod);
     return x;
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_note_module_bookkeeping(b_obj_arg ext, b_obj_arg mod, obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
-        note_pair(get_seen_bookkeeping(), *g_bookkeeping, ext, mod);
-    return x;
-}
 extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     auto & seen = get_seen_headers();
@@ -1512,10 +1503,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_decls() {
 extern "C" LEAN_EXPORT obj_res lean_usage_read_modules() {
     lock_guard<mutex> lock(g_reads_mutex);
     return pairs_array(*g_modules);
-}
-extern "C" LEAN_EXPORT obj_res lean_usage_read_bookkeeping() {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return pairs_array(*g_bookkeeping);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_read_scopes() {
     lock_guard<mutex> lock(g_reads_mutex);

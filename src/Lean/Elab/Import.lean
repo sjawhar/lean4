@@ -11,8 +11,6 @@ meta import Lean.Parser.Module
 import Lean.Compiler.ModPkgExt
 public import Lean.DeprecatedModule
 import Init.Data.String.Modify
-import Lean.Elab.ImportBookkeeping
-import all Lean.ImportBookkeepingToken  -- the token of the reads an import itself makes
 
 public section
 
@@ -91,7 +89,7 @@ def checkDeprecatedImports
     else
     match env.getModuleIdx? imp.module with
     | some idx =>
-      match Environment.getDeprecatedModuleByIdxForImport? importBookkeepingToken env idx with
+      match env.getDeprecatedModuleByIdx? idx with
       | some entry =>
         let pos := importPositions.find? imp.module |>.getD startPos
         messages.add {

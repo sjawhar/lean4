@@ -225,8 +225,8 @@ def incompleteness? (u : UsageSidecar) : Option String :=
     some s!"its compile read imported data past the seal ({u.sealedReads.toList.take 3})"
   else none
 
-/-- A projected module: its read set's scalar fields, and its name-valued fields (`lists`, `pairs`, `named`, and those
-of `provides`), which the read-sets file writes as indices into its table of names (`INTERFACE.md`, Revision 9). -/
+/-- A projected module: its read set's scalar fields, and its name-valued fields (`lists`, `pairs`, and those of
+`provides`), which the read-sets file writes as indices into its table of names (`INTERFACE.md`, Revision 9). -/
 structure Projected where
   name : Name
   fields : List (String × Json)
@@ -234,24 +234,29 @@ structure Projected where
   pairs : List (String × Array (Name × Name))
   provLists : List (String × Array Name)
   provPairs : List (String × Array (Name × Name))
-  /-- Each name read by name that more than one module provides, with those modules (`namedOf`). -/
-  named : Array (Name × Array Name)
+  /-- Whether the module gives a non-local attribute to a declaration its record places in no module (`attributesOf`). -/
+  attributesToolchain : Bool
 
-/-- The names a record read by name that more than one module of its closure provides, each with those modules, sorted
-(`INTERFACE.md`, Revision 17): a name the record lists under several declaring modules (`found`, `used`: a kernel
-constant that several imports declare, whose copy the import order picks), and a name another module gives a non-local
-attribute (`namedProviders`), with its declaring modules. -/
-def namedOf (u : UsageSidecar) : Array (Name × Array Name) := Id.run do
-  let add (m : NameMap (Array Name)) (n mod : Name) : NameMap (Array Name) :=
-    m.alter n fun ms? => let ms := ms?.getD #[]; some (if ms.contains mod then ms else ms.push mod)
-  let mut decl : NameMap (Array Name) := {}
-  for (mod, n, _) in u.found do decl := add decl n mod
-  for (mod, cs) in u.used do
-    for (n, _) in cs do decl := add decl n mod
-  let mut out : NameMap (Array Name) := decl.foldl (init := {}) fun o n ms => if ms.size ≥ 2 then o.insert n ms else o
-  for (n, gs) in u.namedProviders do
-    out := out.insert n (gs.foldl (init := (decl.find? n).getD #[]) fun ms g => if ms.contains g then ms else ms.push g)
-  return (out.toArray.map fun (n, ms) => (n, ms.qsort Name.quickLt)).qsort (Name.quickLt ·.1 ·.1)
+/-- The modules that declare the imported declarations to which the module gives a non-local attribute (its `indirect`
+list, `Lean.ModuleUsage.ownIndirect`), as its record's `found` and `used` place them, sorted; and whether one of those
+declarations has no module there, as a declaration of a toolchain module has not (a toolchain `.olean` carries no usage
+digests). A lookup of the declaration by name, such as `Meta.getInstancePriority?`, can read what the module gives it
+(`INTERFACE.md`, the rule). -/
+def attributesOf (u : UsageSidecar) : Array Name × Bool := Id.run do
+  if u.indirect.isEmpty then return (#[], false)
+  let targets : Std.HashSet Name := u.indirect.foldl (·.insert ·) {}
+  let mut mods : Std.HashSet Name := {}
+  let mut placed : Std.HashSet Name := {}
+  for (m, n, _) in u.found do
+    if targets.contains n then
+      mods := mods.insert m
+      placed := placed.insert n
+  for (m, cs) in u.used do
+    for (n, _) in cs do
+      if targets.contains n then
+        mods := mods.insert m
+        placed := placed.insert n
+  return (sortedNames mods.toArray, u.indirect.any (!placed.contains ·))
 
 /-- The read set of one module, checked against its bindings. -/
 def project (row : ChunkRow) : ExceptT String IO Projected := do
@@ -278,16 +283,19 @@ def project (row : ChunkRow) : ExceptT String IO Projected := do
   let table ← match ModuleUsage.ResolvedTable.decode? resolvedBytes with
     | .ok t => pure t
     | .error e => throw s!"its .resolved does not decode: {e}"
-  -- A read that only an import itself made (`importBookkeeping`: the header's deprecation check, the emitters'
-  -- per-import initializer calls) goes with the import, so it is no need of the module; a read of the same pair by the
-  -- compile's own code is not listed there, and stays a read
-  let bookkeeping : Std.HashSet (Name × Name) := u.importBookkeeping.foldl (·.insert ·) {}
+  /- Two reads of each direct import that go with the import itself: the header's deprecation check reads the import's
+  deprecation entry only to warn about it (`checkDeprecatedImports`, src/Lean/Elab/Import.lean:86-101), and the C and
+  LLVM emitters read its package only to call its initializer (src/Lean/Compiler/LCNF/EmitC.lean:1014, :1059). The
+  record cannot tell them from a read of the same entry by the compile's own code, so every read of these two
+  extensions' module entries is left out: a filter's guess, which `verify` checks (`INTERFACE.md`, the rule). -/
+  let importBookkeeping : Array Name :=
+    #[`Lean.deprecatedModuleExt, .str (.str (.num `_private.Lean.Compiler.ModPkgExt 0) "Lean") "modPkgExt"]
   let mut reads : Std.HashSet Name := {}
   for (m, _) in u.used do reads := reads.insert m
   for (m, _, _) in u.found do reads := reads.insert m
   for (_, m, _, _) in u.readDecls do reads := reads.insert m
   for (e, m, _) in u.readModules do
-    unless bookkeeping.contains (e, m) do reads := reads.insert m
+    unless importBookkeeping.contains e do reads := reads.insert m
   for (m, _) in u.readHeaders do reads := reads.insert m
   for m in u.extra do reads := reads.insert m
   for m? in table.modules do
@@ -297,6 +305,7 @@ def project (row : ChunkRow) : ExceptT String IO Projected := do
   let mut imports : Array Name := #[]
   for (m, _) in u.importedClosures do imports := imports.push m
   let incomplete? := incompleteness? u
+  let (attributes, attributesToolchain) := attributesOf u
   return {
     name := row.name
     fields := [
@@ -312,9 +321,9 @@ def project (row : ChunkRow) : ExceptT String IO Projected := do
       ("headers", u.readHeaders.map (·.1)), ("states", u.readStates.map (·.1)),
       ("classes", u.readInstances.map (·.1))]
     pairs := [("scopes", u.readScopes.map fun (e, ns, _) => (e, ns))]
-    provLists := [("states", u.extMods.map (·.1)), ("classes", u.extInsts.map (·.1))]
+    provLists := [("states", u.extMods.map (·.1)), ("classes", u.extInsts.map (·.1)), ("attributes", attributes)]
     provPairs := [("scopes", u.extScopes.map fun (e, ns, _) => (e, ns))]
-    named := namedOf u }
+    attributesToolchain }
 
 /-- `lake usage-imports project`: exit 0 when every row projected, 2 otherwise. -/
 def runProject (manifest : FilePath) (out? : Option FilePath) : IO UInt32 := do
@@ -334,8 +343,6 @@ def runProject (manifest : FilePath) (out? : Option FilePath) : IO UInt32 := do
       for n in ns do all := all.insert n
     for (_, ps) in p.pairs ++ p.provPairs do
       for (a, b) in ps do all := (all.insert a).insert b
-    for (n, ms) in p.named do
-      all := ms.foldl (·.insert ·) (all.insert n)
   let names := sortedNames all.toArray
   let index : Std.HashMap Name Nat := names.foldl (init := {}) fun m n => m.insert n m.size
   let ids (ns : Array Name) : Json :=
@@ -346,13 +353,10 @@ def runProject (manifest : FilePath) (out? : Option FilePath) : IO UInt32 := do
     .arr ((ps.map fun (a, b) => (index[a]!, index[b]!)).qsort (fun x y => x.1 < y.1 || (x.1 == y.1 && x.2 < y.2))
       |>.foldl (init := #[]) (fun acc p => if acc.back? == some p then acc else acc.push p)
       |>.map fun (a, b) => .arr #[toJson a, toJson b])
-  let namedIds (ns : Array (Name × Array Name)) : Json :=
-    .arr ((ns.map fun (n, ms) => (index[n]!, ms)).qsort (·.1 < ·.1) |>.map fun (k, ms) => .arr #[toJson k, ids ms])
   let sets := projected.map fun p =>
     Json.mkObj (p.fields ++ p.lists.map (fun (k, ns) => (k, ids ns)) ++ p.pairs.map (fun (k, ps) => (k, pairIds ps)) ++
-      [("named", namedIds p.named),
-       ("provides", Json.mkObj (p.provLists.map (fun (k, ns) => (k, ids ns)) ++
-        p.provPairs.map (fun (k, ps) => (k, pairIds ps))))])
+      [("provides", Json.mkObj (p.provLists.map (fun (k, ns) => (k, ids ns)) ++
+        p.provPairs.map (fun (k, ps) => (k, pairIds ps)) ++ [("attributesToolchain", .bool p.attributesToolchain)]))])
   emit out? <| (Json.mkObj [("version", toJson 1), ("names", namesJson names), ("modules", .arr sets),
     ("errors", .arr (problems.map (·.toJson)))]).compress ++ "\n"
   for p in problems do
@@ -524,9 +528,10 @@ structure ReadSet where
   provClasses : Array Name
   /-- The imported modules whose header the compile read (`readHeaders`): their imports must not change. -/
   headers : Array Name
-  /-- Each name read by name that more than one module provides, with those modules (`namedOf`): they stay in
-  reach. -/
-  named : Array (Name × Array Name)
+  /-- The modules that declare the declarations this module gives a non-local attribute, and whether one of them is a
+  toolchain module's (`attributesOf`). -/
+  provAttributes : Array Name
+  provAttributesToolchain : Bool
   deriving Inhabited
 
 /-- A read set of the read-sets file whose `names` table is `names`: each name-valued field holds indices into it. -/
@@ -563,12 +568,8 @@ def ReadSet.ofJson (names : Array Name) (j : Json) : Except String (Name × Read
     | .null => pure false
     | .str "keep" => pure true
     | v => throw s!"its read set's `verdict` is {v.compress}, not \"keep\" or null"
-  -- Required: without it the tool cannot tell how many modules provide a name read by name, so it refuses the read set
-  let .ok namedRows := (← field j "named").getArr? | throw "its read set's `named` is not an array"
-  let named ← namedRows.mapM fun p => do
-    let .ok #[n, ms] := p.getArr? | throw s!"its read set holds {p.compress} where it takes a name and its providers"
-    let .ok ms := ms.getArr? | throw s!"its read set holds {p.compress} where it takes a name and its providers"
-    return (← nm false n, ← ms.mapM (nm false))
+  let .ok attributesToolchain := (← field provides "attributesToolchain").getBool?
+    | throw "its read set's `attributesToolchain` is not a boolean"
   return (name, {
     complete := ← bool "complete"
     incomplete
@@ -584,7 +585,8 @@ def ReadSet.ofJson (names : Array Name) (j : Json) : Except String (Name × Read
     provScopes := ← pairs provides "scopes"
     provClasses := ← ids provides "classes"
     headers := ← ids j "headers"
-    named
+    provAttributes := ← ids provides "attributes"
+    provAttributesToolchain := attributesToolchain
   })
 
 /-- The `lib/lean` directory of the toolchain this Lake runs under. -/
@@ -635,6 +637,35 @@ def ReportRow.toJson (r : ReportRow) : Json :=
     ("pinned", .arr <| r.pinned.map fun (i, reason) => Json.mkObj [("import", nameJson i), ("reason", .str reason)]),
     ("incomplete", r.incomplete.elim .null .str),
     ("unchanged", r.unchanged.elim .null .str)]
+
+/-- The order in which Lean discovers the modules that the imports `roots` reach when each module's imports are
+`importsOf`, as module indices: the order of the environment's modules after a legacy file's imports. A legacy file
+imports at the private level, which visits every import of every module whatever its flags, each module after its own
+imports, which it visits in header order, and each module once, the first time it is reached (`importModulesCore`'s
+`go`, src/Lean/Environment.lean:3202-3254). The Lake test `usageImports` checks it against `Lean.importModules`
+(`discovery.lean`). -/
+public def discoveryOrder (importsOf : Nat → Array Nat) (roots : Array Nat) : Array Nat := Id.run do
+  let mut seen : Std.HashSet Nat := {}
+  let mut out : Array Nat := #[]
+  -- Each frame is a module being visited and the position of its next import
+  let mut stack : Array (Nat × Nat) := #[]
+  for r in roots do
+    if seen.contains r then continue
+    seen := seen.insert r
+    stack := stack.push (r, 0)
+    while !stack.isEmpty do
+      let (m, k) := stack.back!
+      let imps := importsOf m
+      if k < imps.size then
+        stack := stack.set! (stack.size - 1) (m, k + 1)
+        let d := imps[k]!
+        unless seen.contains d do
+          seen := seen.insert d
+          stack := stack.push (d, 0)
+      else
+        stack := stack.pop
+        out := out.push m
+  return out
 
 /-- Carries `req`, what module `i` must reach, through its final imports `final` (`INTERFACE.md`, the rule, step 4):
 each member that is not one of them is added to the `props` of an import that reaches it in the graph of strict closures
@@ -853,10 +884,6 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       for m in rs.headers do
         unless (index[m]?.map clo[i]!.get).getD false do
           problems := problems.push (.of nd.name s!"its record observes the header of {m}, which is not in its closure")
-      for (k, ms) in rs.named do
-        for m in ms do
-          unless (index[m]?.map clo[i]!.get).getD false do
-            problems := problems.push (.of nd.name s!"its record names {m} a provider of {k}, which is not in its closure")
   unless problems.isEmpty do return { problems := problems ++ unsupported }
   -- The providers of each key
   let mut provStates : Std.HashMap Name Bits := {}
@@ -867,6 +894,19 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     for k in rs.provStates do provStates := provStates.insert k (((provStates[k]?).getD (Bits.zeros n)).set i)
     for k in rs.provScopes do provScopes := provScopes.insert k (((provScopes[k]?).getD (Bits.zeros n)).set i)
     for k in rs.provClasses do provClasses := provClasses.insert k (((provClasses[k]?).getD (Bits.zeros n)).set i)
+  -- The modules that give non-local attributes to imported declarations, with the modules that declare them; a
+  -- declaring module outside the graph counts as a toolchain module's declaration does: every reader may read it
+  let mut attributeGivers : Array Nat := #[]
+  let mut attributeTargets : Array Bits := Array.replicate n (Bits.zeros n)
+  let mut attributesToolchain : Array Bool := Array.replicate n false
+  for i in [0:n] do
+    let some rs := readSets[i]! | continue
+    let targets := rs.provAttributes.filterMap (index[·]?)
+    let outside := rs.provAttributes.any fun m => (index[m]?).isNone
+    unless targets.isEmpty && !outside && !rs.provAttributesToolchain do
+      attributeGivers := attributeGivers.push i
+      attributeTargets := attributeTargets.set! i (targets.foldl (·.set ·) (Bits.zeros n))
+      attributesToolchain := attributesToolchain.set! i (rs.provAttributesToolchain || outside)
   -- What each mutable legacy module read (`rec`), and what must stay in its reach (`need`)
   let mut recs : Array (Option Bits) := Array.replicate n none
   let mut needs : Array (Option Bits) := Array.replicate n none
@@ -880,9 +920,10 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     for k in rs.states do if let some p := provStates[k]? then r := r.unionInter p c
     for k in rs.scopes do if let some p := provScopes[k]? then r := r.unionInter p c
     for k in rs.classes do if let some p := provClasses[k]? then r := r.unionInter p c
-    -- Each module that provides a name read by name stays in reach
-    for (_, ms) in rs.named do
-      for m in ms do r := r.set index[m]!
+    -- Each module that gives a non-local attribute to a declaration of a module it read, or to a toolchain module's
+    -- declaration, stays in reach: a lookup of the declaration by name can read what it gives (`attributesOf`)
+    for g in attributeGivers do
+      if c.get g && (attributesToolchain[g]! || attributeTargets[g]!.meets r) then r := r.set g
     recs := recs.set! i (some r)
     -- What the module exports must stay in its reach as what it read does (`INTERFACE.md`, Revision 8)
     let exported := nodes[i]!.exports.foldl (init := Bits.zeros n) fun b m => b.set index[m]!
@@ -921,25 +962,10 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         frozen := frozen.insert k <|
           if k == j then s!"its record is incomplete ({rs.incomplete}), so it observes everything it reaches"
           else s!"the record of {nodes[j]!.name}, which reaches it, is incomplete ({rs.incomplete})"
-  let toImport (imp : Imp) : Lean.Import :=
-    { module := imp.module, importAll := imp.all, isExported := imp.isPublic, isMeta := imp.isMeta }
-  -- Each module's header, as `importModulesDescribed` reads it (one part per level, so a module-system file's private part
-  -- is there too), given its imports
-  let stubOf (k : Nat) (imps : Array Imp) : Array Lean.ModuleData :=
-    let md : Lean.ModuleData := { (default : Lean.ModuleData) with
-      isModule := nodes[k]!.isModule, imports := imps.map toImport }
-    #[md, md, md]
-  let origStubs := (Array.range n).map fun k => stubOf k nodes[k]!.imports
-  -- The order in which Lean discovers the modules that `roots` reach, given each module's header: Lean's import
-  -- discovery (`importModulesDescribed`, `importModulesCore`'s over a described header graph) at a legacy root's level
-  let discovery (stubs : Array (Array Lean.ModuleData)) (roots : Array Imp) : IO (Array Name) := do
-    let reader (i : Lean.Import) : IO (Array Lean.ModuleData) :=
-      return (index[i.module]?.map (stubs[·]!)).getD #[]
-    let ((), s) ← (Lean.importModulesDescribed (roots.map toImport) reader).run
-    return s.discoveryOrder
-  -- The imports of node `k` among `ks`, as its header gives them, with their flags and in their order
-  let importsAmong (k : Nat) (ks : Array Nat) : Array Imp :=
-    nodes[k]!.imports.filter fun imp => ks.contains index[imp.module]!
+  -- The order in which Lean discovers the modules that the imports `roots` reach, when each module's imports are
+  -- `importsOf` (`discoveryOrder`)
+  let discovery (importsOf : Nat → Array Nat) (roots : Array Nat) : Array Name :=
+    (discoveryOrder importsOf roots).map (nodes[·]!.name)
   let toolchainOf : Array Bool := nodes.map (·.toolchain)
   -- Whether `after` is `before` with the modules that left deleted: every module that stays keeps its place
   let keepsOrder (before after : Array Name) : Bool :=
@@ -987,12 +1013,12 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
             let cand := base.filter (· != x)
             unless (req.diff (reachOf cand)).isEmpty do continue
             if !beforeOrders.contains i then
-              beforeOrders := beforeOrders.insert i (← discovery origStubs nodes[i]!.imports)
+              beforeOrders := beforeOrders.insert i (discovery (deps[·]!) deps[i]!)
             let original := beforeOrders[i]!
             let before := match judge with
               | .joint => current?.getD original
               | .alone => original
-            let after ← discovery origStubs (importsAmong i cand)
+            let after := discovery (deps[·]!) cand
             unless keepsOrder before after do continue
             final := final.filter (· != x)
             current? := some after
@@ -1042,15 +1068,13 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     let changed : Array Bool := (Array.range n).map fun j => finals[j]!.size != deps[j]!.size
     unless changed.any id do break
     let changedBits := (Array.range n).foldl (init := Bits.zeros n) fun b j => if changed[j]! then b.set j else b
-    let finalStubs := (Array.range n).map fun k =>
-      if changed[k]! then stubOf k (importsAmong k finals[k]!) else origStubs[k]!
     let mut pinned := false
     for j in [0:n] do
       unless isLegacy j && (changed[j]! || clo[j]!.meets changedBits) do continue
       if !beforeOrders.contains j then
-        beforeOrders := beforeOrders.insert j (← discovery origStubs nodes[j]!.imports)
+        beforeOrders := beforeOrders.insert j (discovery (deps[·]!) deps[j]!)
       let before := beforeOrders[j]!
-      let after ← discovery finalStubs (importsAmong j finals[j]!)
+      let after := discovery (finals[·]!) finals[j]!
       if keepsOrder before after then continue
       let staying : Std.HashSet Name := after.foldl (·.insert ·) {}
       let bf := before.filter staying.contains

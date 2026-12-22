@@ -3082,17 +3082,6 @@ def ImportState.markAllExported (self : ImportState) : ImportState := Id.run do
       self := { self with moduleNameMap := self.moduleNameMap.insert k { v with isExported := true } }
   return self
 
-/-- The modules in the order `importModulesCore` discovered them, which is the order of the environment's modules
-(`EnvironmentHeader.moduleNames`) and of every extension's imported entries. -/
-def ImportState.discoveryOrder (self : ImportState) : Array Name :=
-  self.moduleNames
-
-private unsafe def noRegionUnsafe : CompactedRegion := unsafeCast ()
-
-/-- The region of a module that `importModulesDescribed` reads from a description, which no file backs: nothing reads
-it, as such imports are never finalized into an environment. -/
-@[implemented_by noRegionUnsafe] private opaque noRegion : CompactedRegion
-
 def throwAlreadyImported (s : ImportState) (prevModIdx modIdx : Nat) (cname : Name) : IO α := do
   let modName := s.moduleNames[modIdx]!
   let constModName := s.moduleNames[prevModIdx]!
@@ -3280,57 +3269,6 @@ where
       readModuleDataParts arts.irParts
     else
       readIRPartsOfMod i.module
-
-/--
-`importModulesCore` over a header graph that `readParts` describes in place of `.olean` files, loading no IR, so that a
-caller computes the discovery order of an edited graph (`ImportState.discoveryOrder`; `lake usage-imports`). Such
-imports are never finalized into an environment. Its `go` is `importModulesCore.go` with `loadIRSig := false` and
-these loaders, and must stay so: `tests/elab/importModulesDescribed.lean` compares its order with `importModulesCore`'s
-on the closure of `Lean`. It is a separate function so that `importModulesCore`, which every compile runs, is unchanged.
--/
-partial def importModulesDescribed
-    (imports : Array Import) (readParts : Import → IO (Array ModuleData))
-    (globalLevel : OLeanLevel := .private) (isExported : Bool := globalLevel < .private) :
-    ImportStateM Unit := do
-  go imports (importAll := true) (isExported := isExported) (needsData := true) (needsIRTrans := false)
-where
-  go (imports : Array Import) (importAll isExported needsData needsIRTrans : Bool) := do
-    for i in imports do
-      let needsData := needsData && (i.isExported || importAll)
-      let importAll := globalLevel == .private || importAll && i.importAll
-      let isExported := isExported && i.isExported
-      let needsIRTrans := needsIRTrans || (needsData && i.isMeta)
-      let needsIR := needsIRTrans || importAll || globalLevel > .exported
-      if !needsData && !needsIR then
-        continue
-      let irPhases :=
-        if importAll then .all
-        else if needsIRTrans then .comptime
-        else .runtime
-      let goRec mod := do
-        if let some mod := mod.mainModule? then
-          go (importAll := importAll) (isExported := isExported) (needsData := needsData) (needsIRTrans := needsIRTrans) mod.imports
-      if let some mod := (← get).moduleNameMap[i.module]? then
-        let importAll := importAll || mod.importAll
-        let isExported := isExported || mod.isExported
-        let needsData := needsData || mod.hasData
-        let needsIRTrans := needsIRTrans || mod.needsIRTrans
-        let irPhases := if irPhases == mod.irPhases then irPhases else .all
-        let parts ← if needsData && mod.parts.isEmpty then loadData i else pure mod.parts
-        if importAll != mod.importAll || isExported != mod.isExported ||
-            needsIRTrans != mod.needsIRTrans || needsData != mod.hasData || irPhases != mod.irPhases then
-          modify fun s => { s with moduleNameMap := s.moduleNameMap.insert i.module { mod with
-            importAll, isExported, irPhases, parts, hasData := needsData, needsIRTrans }}
-          goRec mod
-        continue
-      let parts ← if needsData then loadData i else pure #[]
-      let mod := { i with importAll, isExported, irPhases, parts, irParts := #[], needsIRTrans, hasData := needsData }
-      goRec mod
-      modify fun s => { s with
-        moduleNameMap := s.moduleNameMap.insert i.module mod
-        moduleNames := s.moduleNames.push i.module
-      }
-  loadData i := return (← readParts i).map (·, noRegion)
 
 /--
 Returns `true` if `cinfo₁` and `cinfo₂` represent the same theorem/axiom, with `cinfo₁` potentially

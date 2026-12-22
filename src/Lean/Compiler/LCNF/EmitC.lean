@@ -21,8 +21,6 @@ import Init.Omega
 import Init.While
 import Lean.Compiler.LCNF.SimpCase
 import Lean.Compiler.LCNF.PrettyPrinter
-import Lean.Compiler.ImportBookkeeping
-import all Lean.ImportBookkeepingToken  -- the token of the reads an import itself makes
 
 namespace Lean.Compiler.LCNF
 
@@ -1013,7 +1011,7 @@ def emitInitFn (phases : IRPhases) : EmitM Unit := do
       return none
     let some idx := env.getModuleIdx? imp.module
       | throwError "(internal) import without module index" -- should be unreachable
-    let pkg? := Environment.getModulePackageByIdxForImport? importBookkeepingToken env idx
+    let pkg? := env.getModulePackageByIdx? idx
     let fn := mkModuleInitializationFunctionName (phases := if phases == .all then .all else if imp.isMeta then .runtime else phases) imp.module pkg?
     emitLn s!"lean_object* {fn}(uint8_t builtin);"
     return some fn
@@ -1058,7 +1056,7 @@ def emitLegacyInitFn : EmitM Unit := do
   let impInitFns ← env.imports.filterMapM fun imp => do
     let some idx := env.getModuleIdx? imp.module
       | throwError "(internal) import without module index" -- should be unreachable
-    let pkg? := Environment.getModulePackageByIdxForImport? importBookkeepingToken env idx
+    let pkg? := env.getModulePackageByIdx? idx
     let fn := mkModuleInitializationFunctionName imp.module pkg?
     emitLn s!"lean_object* {fn}(uint8_t builtin);"
     return some fn

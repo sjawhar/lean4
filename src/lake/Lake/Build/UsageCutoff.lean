@@ -69,14 +69,6 @@ public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   /-- For each key the module looked up in the specialization cache, the digest of its providers in the closure
   (`Lean.ModuleUsage.specProviders`). -/
   specLookups : Array (ModuleUsage.Digest × ModuleUsage.Digest)
-  /-- The per-module reads, as (extension, module) pairs sorted by `Name.quickLt`, that only an import itself made (the
-  header's deprecation check, the emitters' per-import initializer calls; `Lean.Compiler.ImportBookkeeping`). Each is
-  also a `readModules` row, so the cutoff reads them as any other; `lake usage-imports` does not count them as reads of
-  the compile's own code. -/
-  importBookkeeping : Array (Name × Name)
-  /-- For each name the compile read by name that a module of its closure gives a non-local attribute, those modules
-  (`Lean.ModuleUsage.namedProvidersOf`): they provide entries for the name besides its declaring module. -/
-  namedProviders : Array (Name × Array Name)
   found : Array (Name × Name × ModuleUsage.Digest)
   foundAll : Option ModuleUsage.Digest
   readDecls : Array (Name × Name × Name × ModuleUsage.Digest)
@@ -208,10 +200,6 @@ instance : FromJson UsageSidecar where
       resolvedAll := ← j.getObjValAs? Bool "resolvedAll"
       sealedReads := ← namesOfJson (← j.getObjVal? "sealedReads")
       sealedReadsComplete := ← j.getObjValAs? Bool "sealedReadsComplete"
-      importBookkeeping := (← j.getObjValAs? (Array (SidecarName × SidecarName)) "importBookkeeping").map
-        fun (e, m) => (e.name, m.name)
-      namedProviders := (← j.getObjValAs? (Array (SidecarName × Array SidecarName)) "namedProviders").map
-        fun (n, ms) => (n.name, ms.map (·.name))
       providesDigest := ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
       provides := ← providesOfJson (← j.getObjVal? "provides")
       indirect := ← namesOfJson (← j.getObjVal? "indirect")
@@ -400,8 +388,6 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (foundAll, i) ← nullableDigest? b i
   let i ← lit? b i ",\"headerDigest\":".toUTF8
   let (headerDigest, i) ← digest? b i
-  let i ← lit? b i ",\"importBookkeeping\":".toUTF8
-  let (importBookkeeping, i) ← arr? (pair? name? name?) b i
   let i ← lit? b i ",\"importedClosures\":".toUTF8
   let (importedClosures, i) ← nameMap? b i
   let i ← lit? b i ",\"importedDigests\":".toUTF8
@@ -410,8 +396,6 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (indirect, i) ← arr? name? b i
   let i ← lit? b i ",\"moduleDigest\":".toUTF8
   let (moduleDigest, i) ← digest? b i
-  let i ← lit? b i ",\"namedProviders\":".toUTF8
-  let (namedProviders, i) ← arr? (pair? name? (arr? name?)) b i
   let i ← lit? b i ",\"noskip\":".toUTF8
   let (noskip, i) ← bool? b i
   let i ← lit? b i ",\"own\":".toUTF8
@@ -458,7 +442,6 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
     noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
     extra := extra.map (·.1)
     resolvedDigest, resolvedAll, sealedReads, sealedReadsComplete, providesDigest, provides, indirect, specKeys, specLookups
-    importBookkeeping, namedProviders
   }
 
 end UsageLayout

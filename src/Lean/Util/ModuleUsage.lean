@@ -1224,10 +1224,8 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
 
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. 21 adds `sealedReads` and `sealedReadsComplete` (`writeUsage`): the readers past the seal that
-the compile named, and whether its record holds every read. 22 adds `importBookkeeping`: the per-module reads that only
-an import itself made (`Lean.Compiler.ImportBookkeeping`). 40 adds `namedProviders` (`namedProvidersOf`). Format
-numbers are allocated by line, the usage-imports member taking the 40s (`INTERFACE.md` of `lake usage-imports`). -/
-def usageVersion : Nat := 40
+the compile named, and whether its record holds every read. -/
+def usageVersion : Nat := 21
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1237,8 +1235,6 @@ private structure ReadSnapshot where
   foundAll : Bool
   decls : Array (Name × Name)
   modules : Array (Name × Name)
-  /-- The per-module reads that an import itself made (`Lean.Compiler.ImportBookkeeping`). -/
-  bookkeeping : Array (Name × Name)
   states : Array Name
   scopes : Array (Name × Name)
   instances : Array Name
@@ -1250,27 +1246,10 @@ private def ReadSnapshot.take : BaseIO ReadSnapshot := do
     foundAll := (← Lean.foundAll)
     decls := (← usageReadDecls)
     modules := (← usageReadModules)
-    bookkeeping := (← usageReadBookkeeping)
     states := (← usageReadStates)
     scopes := (← usageReadScopes)
     instances := (← usageReadInstances)
     headers := (← usageReadHeaders) }
-
-/-- The named providers (`namedProviders`): for each name the compile read by name (`found`, and the declarations of
-`readDecls`) that a module of the import closure gives a non-local attribute (its `indirect` list, `indirectModUseExt`),
-those modules, sorted. They provide entries for the name besides its declaring module, which `lake usage-imports` keeps in
-reach. -/
-private def namedProvidersOf (env : Environment) (names : Array Name) : Array (Name × Array Name) := Id.run do
-  let mut givers : NameMap (Array Name) := {}
-  for i in [0:env.header.moduleNames.size] do
-    for e in PersistentEnvExtension.getModuleEntriesRaw indirectModUseExt env i do
-      givers := givers.alter e.declName fun ms? =>
-        let ms := ms?.getD #[]
-        some (if ms.contains env.header.moduleNames[i]! then ms else ms.push env.header.moduleNames[i]!)
-  let mut out : Array (Name × Array Name) := #[]
-  for n in (names.qsort Name.quickLt).eraseReps do
-    if let some ms := givers.find? n then out := out.push (n, ms.qsort Name.quickLt)
-  return out
 
 private structure ReadDigests where
   found : Array (Name × Name × Digest) := #[]
@@ -1428,11 +1407,7 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
   -- does not record them, as the module data `EnvironmentHeader.moduleData` records covers them. A read of one through a
   -- generic accessor (`getModuleEntries`, `EnvExtension.getState`) records the table alone, so it is unvouched.
   let ownTables := #[ext.name, providesExt.name, tableExt.name, extDigestsExt.name]
-  -- A read an import itself made is a read of the module as any other: `readModules` and the cutoff's decisions are the
-  -- same with or without the bookkeeping tag (`writeUsage` lists those reads apart, as `importBookkeeping`).
-  let moduleReads := reads.bookkeeping.foldl (init := reads.modules) fun acc r =>
-    if acc.contains r then acc else acc.push r
-  let moduleReads := declModules.foldl (init := moduleReads) fun acc r => if acc.contains r then acc else acc.push r
+  let moduleReads := declModules.foldl (init := reads.modules) fun acc r => if acc.contains r then acc else acc.push r
   for (extName, m) in moduleReads do
     let some i := env.getModuleIdx? m | continue
     unless s.hasEntries i do continue
@@ -1666,13 +1641,6 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := out ++ ",\"foundAll\":"
   out := reads.foundAll.elim (out ++ "null") (digestJsonInto out)
   out := digestJsonInto (out ++ ",\"headerDigest\":") ownExt.headerDigest
-  -- The reads that only an import itself made, of pairs with a `readModules` row: a read by the compile's own code of
-  -- the same pair is not bookkeeping
-  let bookkeeping := snapshot.bookkeeping.filter fun (e, m) =>
-    !snapshot.modules.contains (e, m) && reads.readModules.any fun (e', m', _) => e' == e && m' == m
-  let bookkeeping := bookkeeping.qsort fun (e, m) (e', m') => Name.quickLt e e' || (e == e' && Name.quickLt m m')
-  out := arrayJsonInto (out ++ ",\"importBookkeeping\":") bookkeeping fun acc (e, m) =>
-    (nameJsonInto ((nameJsonInto (acc.push '[') e).push ',') m).push ']'
   out := arrayJsonInto (out ++ ",\"importedClosures\":")
     ((env.header.imports.map (·.module)).qsort Name.quickLt |>.eraseReps |>.filterMap fun m =>
       (m, ·) <$> closures.direct[m]?) pair
@@ -1680,9 +1648,6 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     (imported (extraMods.map (·.module)) s.importedModuleDigest?) pair
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf own)
-  let named := namedProvidersOf env (snapshot.found ++ snapshot.decls.map (·.2))
-  out := arrayJsonInto (out ++ ",\"namedProviders\":") named fun acc (n, ms) =>
-    (arrayJsonInto ((nameJsonInto (acc.push '[') n).push ',') ms nameJsonInto).push ']'
   let exhausted ← Core.heartbeatExhausted
   out := out ++ ",\"noskip\":" ++ toString (incrLoaded || !reads.complete || ownExt?.isNone || exhausted)
   out := arrayJsonInto (out ++ ",\"own\":") own pair

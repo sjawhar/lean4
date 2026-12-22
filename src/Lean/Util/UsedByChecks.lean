@@ -225,10 +225,6 @@ private def usageReadDeclsNative : BaseIO (Array (Name × Name)) := pure #[]
 private def usageReadModulesNative : BaseIO (Array (Name × Name)) := pure #[]
 @[inline] def usageReadModules : BaseIO (Array (Name × Name)) :=
   if Internal.isStage0 () then pure #[] else usageReadModulesNative
-@[extern "lean_usage_read_bookkeeping"]
-private def usageReadBookkeepingNative : BaseIO (Array (Name × Name)) := pure #[]
-@[inline] def usageReadBookkeeping : BaseIO (Array (Name × Name)) :=
-  if Internal.isStage0 () then pure #[] else usageReadBookkeepingNative
 @[extern "lean_usage_read_states"]
 private def usageReadStatesNative : BaseIO (Array Name) := pure #[]
 @[inline] def usageReadStates : BaseIO (Array Name) :=
