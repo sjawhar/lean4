@@ -404,6 +404,50 @@ EOF
   test_cmd grep -F 'the target p/stamp, outside the scope, depends on it (1 dependents outside the scope)' verify.json
   ;;
 
+# The trace: `verify` builds each custom target outside the scope once with `LAKE_FETCH_TRACE`, which records every
+# module whose outputs it fetches. `notes` reads a text file and T.Base's `.olean`, not T.Edit's: it is no dependent
+# of T.Edit, whose proposal is verified; the record lists the trace
+scope-trace-clear)
+  base
+  printf 'notes\n' > notes.txt
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target notes pkg : Unit := do
+  let some m ← findModule? `T.Base | error "no T.Base"
+  (← m.olean.fetch).mapM fun _ => do
+    let text ← IO.FS.readFile (pkg.dir / "notes.txt")
+    IO.FS.createDirAll pkg.buildDir
+    IO.FS.writeFile (pkg.buildDir / "notes.out") text
+EOF
+  prepare T notes -- T.Base T.Edit T.Spare
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json --scope T
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  test_cmd grep -F '"spec":"@p/notes"' verify.json
+  ;;
+
+# A custom target outside the scope whose build fails cannot be traced: it stays a dependent of every edited module,
+# so T.Edit's proposal is `unverified`, the failed trace in its reason
+scope-trace-failed)
+  base
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target bad : Unit := do
+  error "this target always fails"
+EOF
+  prepare T -- T.Base T.Edit T.Spare
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json --scope T
+  test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=unverified' determinism=ok
+  test_cmd grep -F 'the target p/bad (untraced: its build failed), outside the scope, depends on it' verify.json
+  ;;
+
 # An executable whose root imports T.Edit is outside the scope `T`: T.Edit's proposal is `unverified`, the root module
 # and the executable both counted
 scope-exe-outside)
