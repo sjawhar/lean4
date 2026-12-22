@@ -20,6 +20,7 @@ import Lake.Config.PushQueue
 import Lake.Build.Claim
 import Lake.Build.InputLock
 import Lake.Build.RemoteExec
+import Lake.Build.Common
 
 /-! # Build Runner
 
@@ -586,6 +587,8 @@ def finalizeBuild
     print! mctx.out s!"lake: retries: {stats.retried}\n"
   reportResult cfg mctx.out result
   writeStamps
+  -- The stats of the cache entries the build saved, read at rest now that their tick has passed
+  storePendingEntryStats
   if let some mt := bctx.moduleTimes? then
     -- The record only orders compiles, so failing to save it warns instead of failing the build.
     let saved ← (mt.save (logger := mctx.logger)

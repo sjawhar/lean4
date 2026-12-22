@@ -948,17 +948,17 @@ public def entryStatFile (entry : FilePath) : FilePath :=
 /--
 Stores the stat of the cache entry `entry` (in `entryStatFile`), where the entry is the object `read` that Lake
 read the entry's bytes from (`withFileObj`) but for its status-change time and link count (the cache's link); else
-stores nothing, and the next restore reads the entry (`entryIntact`).
+stores nothing, and the next restore reads the entry (`entryIntact`). Whether it stored the stat.
 -/
-public def storeEntryStat (entry : FilePath) (read? : Option FileObj) : BaseIO Unit := do
-  let some read := read? | return
-  let .ok m ← entry.metadata.toBaseIO | return
-  unless read.sameIgnoringStatus ((m.device, m.inode), stateOf m) do return
+public def storeEntryStat (entry : FilePath) (read? : Option FileObj) : BaseIO Bool := do
+  let some read := read? | return false
+  let .ok m ← entry.metadata.toBaseIO | return false
+  unless read.sameIgnoringStatus ((m.device, m.inode), stateOf m) do return false
   -- A racily clean stat could stay the same through a rewrite within its modification time's tick (`racyForEntry`)
-  if (← racyForEntry m) > 0 then return
+  if (← racyForEntry m) > 0 then return false
   let file := entryStatFile entry
   if let some dir := file.parent then discard <| (IO.FS.createDirAll dir).toBaseIO
-  discard <| (IO.FS.writeFile file (entryStat m)).toBaseIO
+  return (← (IO.FS.writeFile file (entryStat m)).toBaseIO) matches .ok _
 
 /--
 `entryIntact`'s answer: the entry may be linked, holds other bytes, cannot be read, or is not settled enough to tell.
@@ -982,10 +982,36 @@ public def entryIntact (entry : FilePath) (hash : Hash) (text := false) : BaseIO
     if stored == entryStat m && (← racyForEntry m) ≤ 0 then return .intact
   -- Read under churn: another tree's links of the entry do not unsettle the read
   match ← readAtRest entry hash text (churn := true) with
-  | .same obj => storeEntryStat entry (some obj); return .intact
+  | .same obj => discard <| storeEntryStat entry (some obj); return .intact
   | .differs => return .differs
   | .unreadable => return .unreadable
   | .unsettled => return .unsettled
+
+/--
+The cache entries this process saved without storing their stat (`Cache.saveArtifactIfMatches`), each with its hash and
+whether it is text: an entry is saved right after its bytes are written, so its stat is racily clean (`racyForEntry`),
+and the read of the file it was saved from is not one at rest.
+-/
+builtin_initialize pendingEntryStats : IO.Ref (Array (FilePath × Hash × Bool)) ← IO.mkRef #[]
+
+/--
+Stores the stat of each cache entry this process saved without one (`pendingEntryStats`), from a read of its bytes at
+rest under churn (`readAtRest`), once its timestamp tick has passed; an entry whose bytes are not its hash's, or that is
+not settled, keeps no stat. A build calls it at its end (`finalizeBuild`), so that a tree that restores the entries
+checks each one's stat and reads none (`entryIntact`), instead of every restoring tree reading each entry once. One
+read per saved entry, in parallel. An entry of a process that ends before this keeps no stat: the first restore reads
+it.
+-/
+public def storePendingEntryStats : BaseIO Unit := do
+  let pending ← pendingEntryStats.modifyGet fun a => (a, #[])
+  if pending.isEmpty then return
+  let chunk := (pending.size + 31) / 32
+  let tasks ← (List.range ((pending.size + chunk - 1) / chunk)).toArray.mapM fun i =>
+    BaseIO.asTask do
+      for (entry, hash, text) in pending.extract (i * chunk) ((i + 1) * chunk) do
+        if let .same obj ← readAtRest entry hash text (churn := true) then
+          discard <| storeEntryStat entry (some obj)
+  for t in tasks do discard <| IO.wait t
 
 /--
 The identity of a file whose hash `take` takes (`Artifact.id?`): its device and inode before and after, if the two
@@ -1039,7 +1065,9 @@ public def Cache.saveArtifactIfMatches
   -- link) left it as it was; else none, and the first compile handed it reads its bytes. The insert may have replaced
   -- `file` by a link to an entry with the same bytes (`linkToEntry`), which is another object
   let obj? ← storedObj? path readObj?
-  if cached then storeEntryStat cacheFile readObj?
+  if cached then
+    unless (← storeEntryStat cacheFile readObj?) do
+      pendingEntryStats.modify (·.push (cacheFile, hash, text))
   let art : Artifact := {descr, name := file.toString, path, mtime, cacheSkipped := !cached}
   return .ok {art with id? := obj?.map (·.1), state? := obj?.map (·.2)}
 

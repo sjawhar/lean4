@@ -442,9 +442,9 @@ case10() {
   jobhas Test.B "usage index: restored"
 }
 
-# 12. A candidate whose cached `.olean` cannot be read (here it has no read permission) is a miss: the resolve reads an
-# entry whose stat Lake did not store with it (Verification v44's restorerewrite row), cannot, and skips the candidate
-# without moving the entry, so B is compiled, and the build succeeds. C, in the same build, is restored.
+# 12. A candidate whose cached `.olean` cannot be read when the check hashes it (here it has no read permission: the
+# resolve takes the entry by the stat its producer stored, but the open fails, as it does for an entry another
+# process deletes in between) is a miss: B is compiled, and the build succeeds. C, in the same build, is restored.
 case12() {
   local art
   mkpkg f
@@ -458,7 +458,7 @@ case12() {
     edx t
     lake_out -d t build -v Test.B Test.C
     jobhas Test.C "usage index: restored"
-    jobhas Test.B "usage index: no match (1 candidates, 0 parsed, 0 fully checked"
+    jobhas Test.B "usage index: no match (1 candidates, 1 parsed, 1 fully checked"
     jobhas Test.B "Built Test.B"
   fi
   test_cmd chmod 444 "$art"
