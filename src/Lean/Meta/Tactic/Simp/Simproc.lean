@@ -392,8 +392,18 @@ private unsafe def simprocEntryKeysUnsafe (e : EnvExtensionEntry) : Option Modul
 @[implemented_by simprocEntryKeysUnsafe]
 private opaque simprocEntryKeys (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys
 
+/-- The trie and bucket `simprocEntryKeys` gives an entry, without its key path. -/
+private unsafe def simprocEntryBucketUnsafe (e : EnvExtensionEntry) : Option (UInt64 × UInt64) :=
+  match (unsafeCast e : ScopedEnvExtension.Entry SimprocOLeanEntry) with
+  | .global s => some (if s.post then 1 else 0, (s.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket)
+  | .scoped .. => none
+
+@[implemented_by simprocEntryBucketUnsafe]
+private opaque simprocEntryBucket (e : EnvExtensionEntry) : Option (UInt64 × UInt64)
+
 def mkSimprocExt (name : Name := by exact decl_name%) (ref? : Option (IO.Ref Simprocs)) : IO SimprocExtension := do
-  ModuleUsage.registerIndexedExtension { name, kind := .strict, tries := #[0, 1], keys := simprocEntryKeys }
+  ModuleUsage.registerIndexedExtension
+    { name, kind := .strict, tries := #[0, 1], keys := simprocEntryKeys, bucketOf := simprocEntryBucket }
   registerScopedEnvExtension {
     name          := name
     -- the tag the usage data records this set's queries with, kept by every update of the state (LINUX-4034)
