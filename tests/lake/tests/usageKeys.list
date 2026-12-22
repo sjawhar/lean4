@@ -45,6 +45,10 @@ grind usageCutoffTreeKeys tk_grind_erase control
 grind usageCutoffTreeKeys tk_grind_other pair
 grind usageCutoffTreeKeys tk_grind_struct pair
 grind usageCutoffTreeKeys tk_grind_bvdecide pair
+grind usageCutoffTreeKeys tk_grind_bvdecide_meet pair
+grind usageCutoffTreeKeys tk_grind_bvnorm_meet pair
+grind usageCutoffTreeKeys tk_grind_bvdecide_norm control
+grind usageCutoffTreeKeys tk_grind_bvnorm_norm control
 grind usageCutoffTreeKeys tk_off_grind off
 grind usageCutoffTreeKeys tk_grind_listed whole
 inst usageCutoffTreeKeys tk_inst_hit control
