@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Imported-data read coverage and precision (LINUX-2693, approved plan 3.2).
 # V1 also runs on the whole r19 toolchain: rd_doc rd_range rd_tag rd_find rd_inst.
-export CASES=${CASES:-"rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range rd_tag
+# Each `sN/test.sh` runs slice N of `reads_cases` (every `SLICES`-th case from the Nth) in its own `work`
+# directory, so that ctest runs the slices as separate tests; `CASES` runs a chosen subset instead.
+# `../usageCutoffModulesReads/sN/test.sh` runs the same slices with `module` files.
+reads_cases="rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range rd_tag
   rd_param rd_dupkey_last rd_dupkey_first rd_dupscope rd_enum rd_state
   rd_write_state rd_modify_state rd_modify_env_state rd_exported_entries
   rd_auto_export rd_deferred_thunk rd_wrapper_state rd_wrapper_modify_state
@@ -20,6 +23,14 @@ export CASES=${CASES:-"rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range 
   rd_moddata rd_moddata_entries rd_moddata_other rd_trace rd_doc_other rd_range_other
   rd_tag_other rd_param_other rd_enum_other rd_find_other rd_moddoc_other rd_state_other
   rd_none_doc rd_none_range rd_none_proof rd_none_tag rd_none_use
-  rd_doc:cache rd_find:cache rd_none_doc:cache"}
+  rd_doc:cache rd_find:cache rd_none_doc:cache"
+if [ -z "${CASES:-}" ]; then
+  CASES= i=0
+  for c in $reads_cases; do
+    if [ $((i % SLICES)) = $((SLICE - 1)) ]; then CASES+=" $c"; fi
+    i=$((i + 1))
+  done
+fi
+export CASES
 export LAKE_USAGE_CUTOFF_TRACE=1
-source ../usageCutoffCompiled/harness.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../usageCutoffCompiled/harness.sh"
