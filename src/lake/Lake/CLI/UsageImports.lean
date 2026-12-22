@@ -7,6 +7,7 @@ module
 prelude
 public import Init.System.IO
 public import Lake.Config.Workspace
+import Init.Data.String.Legacy
 import Lake.Build.Module
 import Lake.Config.LeanLib
 import Lake.Config.Module
@@ -635,6 +636,30 @@ def ReportRow.toJson (r : ReportRow) : Json :=
     ("incomplete", r.incomplete.elim .null .str),
     ("unchanged", r.unchanged.elim .null .str)]
 
+/-- Carries `req`, what module `i` must reach, through its final imports `final` (`INTERFACE.md`, the rule, step 4):
+each member that is not one of them is added to the `props` of an import that reaches it in the graph of strict closures
+`cl`, one whose reach cannot change (`mutable` false) first, and `origins` records the reader each member is carried for
+(`i`, when `recI`, what `i` read, holds the member). Returns the new `props` and `origins`, and the members that no
+import reaches. -/
+def carryNeeds (n i : Nat) (req recI : Bits) (final : Array Nat) (mutable : Array Bool) (cl : Array Bits)
+    (toolchain : Array Bool) (props : Array (Option Bits)) (origins : Array (Std.HashMap Nat Nat)) :
+    Array (Option Bits) × Array (Std.HashMap Nat Nat) × Array Nat := Id.run do
+  let mut props := props
+  let mut origins := origins
+  let mut lost : Array Nat := #[]
+  let carriers := final.filter (!mutable[·]!) ++ final.filter (mutable[·]!)
+  for m in req.toArrayDesc do
+    if final.contains m then continue
+    match carriers.find? (cl[·]!.get m) with
+    | none => lost := lost.push m
+    | some a =>
+      if mutable[a]! then
+        props := props.modify a fun p? => some ((p?.getD (Bits.zeros n)).set m)
+        unless toolchain[m]! || origins[a]!.contains m do
+          let o := if recI.get m then i else (origins[i]![m]?).getD i
+          origins := origins.modify a (·.insert m o)
+  return (props, origins, lost)
+
 /-- How the removals of a module are judged against what its imports still reach. `joint` judges the set of all its
 removals together, the rule; `alone` judges each removal against the module's other original imports (only the
 removal control of the usageImports test uses it, to show that the test sees the difference). -/
@@ -915,6 +940,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   -- The imports of node `k` among `ks`, as its header gives them, with their flags and in their order
   let importsAmong (k : Nat) (ks : Array Nat) : Array Imp :=
     nodes[k]!.imports.filter fun imp => ks.contains index[imp.module]!
+  let toolchainOf : Array Bool := nodes.map (·.toolchain)
   -- Whether `after` is `before` with the modules that left deleted: every module that stays keeps its place
   let keepsOrder (before after : Array Name) : Bool :=
     let staying : Std.HashSet Name := after.foldl (·.insert ·) {}
@@ -1003,20 +1029,13 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
           unchanged := frozenWhy? }
       finals := finals.set! i final
       -- Each member of `req` that is not an import is reached through one; a mutable carrier must keep it
-      let carriers := final.filter (!mutable[·]!) ++ final.filter (mutable[·]!)
-      let recI := recs[i]!.getD (Bits.zeros n)
-      for r in req.toArrayDesc do
-        if final.contains r then continue
-        match carriers.find? (clo[·]!.get r) with
-        | none =>
-          internal := internal.push
-            (.of nodes[i]!.name s!"internal: no proposed import of it reaches {nodes[r]!.name}, which it needs")
-        | some a =>
-          if mutable[a]! then
-            props := props.modify a fun p? => some ((p?.getD (Bits.zeros n)).set r)
-            unless nodes[r]!.toolchain || origins[a]!.contains r do
-              let o := if recI.get r then i else (origins[i]![r]?).getD i
-              origins := origins.modify a (·.insert r o)
+      let (p, o, lost) :=
+        carryNeeds n i req (recs[i]!.getD (Bits.zeros n)) final mutable clo toolchainOf props origins
+      props := p
+      origins := o
+      for r in lost do
+        internal := internal.push
+          (.of nodes[i]!.name s!"internal: no proposed import of it reaches {nodes[r]!.name}, which it needs")
     -- The order check: each legacy module that the plan changes, or whose closure holds one, keeps the discovery order
     -- of every module it still reaches. A dropped import that is, or reaches, one of the first two modules out of place
     -- is pinned, and the plan made again; each round pins at least one more import, so the rounds end.
@@ -1092,9 +1111,9 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
           target := antichainIn clo1 req (reachIn clo1 fixed)
       let kept := cur.filter fun x => fixed.contains x || target.contains x
       let adds := (target.filter (!cur.contains ·)).qsort fun x y => nameLt nodes[x]!.name nodes[y]!.name
-      let now := reachIn clo1 cur
-      let next := reachIn clo1 (kept ++ adds)
-      if (next.diff now).isEmpty && !next.equal now then
+      let reachCur := reachIn clo1 cur
+      let reachNew := reachIn clo1 (kept ++ adds)
+      if (reachNew.diff reachCur).isEmpty && !reachNew.equal reachCur then
         final := kept ++ adds
         let dropped := cur.filter (!kept.contains ·)
         rows := rows.modify i fun r => { r with
@@ -1103,16 +1122,11 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
             adds.map fun a => (nodes[a]!.name, (dropped.filter (clo1[·]!.get a)).map (nodes[·]!.name))) }
     finals2 := finals2.set! i final
     -- As in the plain plan, from the final imports of this one, carriers chosen by their closure in the plain graph
-    let carriers := final.filter (!mutable1[·]!) ++ final.filter (mutable1[·]!)
-    for r in req.toArrayDesc do
-      if final.contains r then continue
-      match carriers.find? (clo1[·]!.get r) with
-      | none =>
-        internal := internal.push
-          (.of nodes[i]!.name s!"internal: no replacement import of it reaches {nodes[r]!.name}, which it needs")
-      | some a =>
-        if mutable1[a]! then
-          props2 := props2.modify a fun p? => some ((p?.getD (Bits.zeros n)).set r)
+    let (p, _, lost) := carryNeeds n i req (Bits.zeros n) final mutable1 clo1 toolchainOf props2 origins
+    props2 := p
+    for r in lost do
+      internal := internal.push
+        (.of nodes[i]!.name s!"internal: no replacement import of it reaches {nodes[r]!.name}, which it needs")
   -- Every need again, in the graph of the replacements
   let mut clo2 : Array Bits := #[]
   for j in [0:n] do
@@ -1320,7 +1334,7 @@ structure Round where
 
 def outputsJson (ds : Array (String × String)) : Json := Json.mkObj (ds.toList.map fun (k, d) => (k, .str d))
 
-def Round.toJson (r : Round) : Json := Json.mkObj [
+def Round.json (r : Round) : Json := Json.mkObj [
   ("kind", .str r.kind), ("edited", namesJson r.edited), ("build", toJson r.build.toNat),
   ("built", .arr <| r.built.map fun (m, ds) => Json.mkObj [("name", nameJson m), ("outputs", outputsJson ds)]),
   ("differ", .arr <| r.differ.map fun (m, ks, b) =>
@@ -1341,7 +1355,8 @@ def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
   | "--report" :: p :: rest, a => parseVerifyArgs rest { a with report? := some ⟨p⟩ }
   | "--out" :: p :: rest, a => parseVerifyArgs rest { a with out? := some ⟨p⟩ }
   | "--plant" :: m :: rest, a => do
-    let some cs := nameComponents m.toList | .error s!"`--plant` takes a module name, not `{m}`"
+    let chars := (m.foldl (fun (acc : Array Char) c => acc.push c) #[]).toList
+    let some cs := nameComponents chars | .error s!"`--plant` takes a module name, not `{m}`"
     parseVerifyArgs rest { a with plant? := some (cs.foldl Name.mkStr .anonymous) }
   | arg :: rest, a =>
     if arg.startsWith "-" then .error s!"unexpected argument `{arg}`"
@@ -1399,15 +1414,18 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   if let some p := a.plant? then
     unless rows.any (·.name == p) do throw <| IO.userError s!"`--plant` names {p}, which is not a row of the report"
   let mods ← workspaceModules ws
-  let byName : Std.HashMap Name Module := mods.foldl (fun m x => m.insert x.name x) {}
+  -- Each module's source, and the outputs Lake builds for it
+  let srcOf : Std.HashMap Name FilePath := mods.foldl (fun m x => m.insert x.name x.leanFile) {}
+  let outsOf : Std.HashMap Name (Array (String × FilePath)) :=
+    mods.foldl (fun m x => m.insert x.name (outputsOf x)) {}
   let editedAll := (rows.filter fun r => !r.remove.isEmpty || r.replace.isSome || a.plant? == some r.name).map (·.name)
   for m in editedAll do
-    unless byName.contains m do throw <| IO.userError s!"the workspace has no module {m}, which the report edits"
+    unless srcOf.contains m do throw <| IO.userError s!"the workspace has no module {m}, which the report edits"
     unless graph.contains m do throw <| IO.userError s!"the manifest has no module {m}, which the report edits"
   let unionCone := coneOf editedAll
   let cone := mods.filter (unionCone.contains ·.name)
   let mut originals : Std.HashMap Name ByteArray := {}
-  for m in editedAll do originals := originals.insert m (← IO.FS.readBinFile byName[m]!.leanFile)
+  for m in editedAll do originals := originals.insert m (← IO.FS.readBinFile ((srcOf[m]?).getD ⟨""⟩))
   let tmp ← IO.FS.createTempDir
   let lake ← IO.appPath
   -- One build of the targets, the cone deleted first, with no usage cutoff and no artifact cache
@@ -1428,12 +1446,12 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       let doRepl := repl.contains r.name
       let bytes ← if !doPlain && !doRepl then pure orig else do
         let (dropped, adds) := if doRepl then r.replace.getD (#[], #[]) else (#[], #[])
-        editSource byName[r.name]!.leanFile orig (r.remove ++ dropped) adds (doPlain && a.plant? == some r.name)
-      IO.FS.writeBinFile byName[r.name]!.leanFile bytes
+        editSource ((srcOf[r.name]?).getD ⟨""⟩) orig (r.remove ++ dropped) adds (doPlain && a.plant? == some r.name)
+      IO.FS.writeBinFile ((srcOf[r.name]?).getD ⟨""⟩) bytes
   let restore : IO Unit := do
-    for (m, bytes) in originals do IO.FS.writeBinFile byName[m]!.leanFile bytes
+    for (m, bytes) in originals do IO.FS.writeBinFile ((srcOf[m]?).getD ⟨""⟩) bytes
   let pathOf (m : Name) (k : String) : FilePath :=
-    ((outputsOf byName[m]!).find? (·.1 == k)).elim (tmp / "none") (·.2)
+    ((((outsOf[m]?).getD #[]).find? (·.1 == k)).map (·.2)).getD (tmp / "none")
   -- The modules whose outputs differ from `base`, with the kinds that differ, `edited` masked to their headers
   let differsFrom (base snap : Snapshot) (edited : Array Name) (coneNow : Std.HashSet Name) :
       IO (Array (Name × Array String)) := do
@@ -1461,7 +1479,8 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     return out
   -- Of the modules that differ, those none of whose closure differs: each blames itself, when it is one of the
   -- candidates, else the candidates of its closure, or every candidate when it is outside the manifest
-  let blame (differ : Array (Name × Array String)) (candidates : Array Name) : Array (Name × Array String × Array Name) :=
+  let blame (differ : Array (Name × Array String)) (candidates : Array Name) :
+      Array (Name × Array String × Array Name) :=
     let differing := differ.map (·.1)
     differ.map fun (d, ks) =>
       if !graph.contains d then (d, ks, candidates)
@@ -1567,7 +1586,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   let v := Json.mkObj [
     ("version", toJson 1), ("status", .str status), ("githash", .str Lean.githash),
     ("targets", .arr (a.targets.map .str)), ("baseline", baseJson),
-    ("rounds", .arr (rounds.map (·.toJson))),
+    ("rounds", .arr (rounds.map (·.json))),
     ("rows", .arr rowsJson),
     ("determinism", Json.mkObj [("build", toJson determinism.1.toNat),
       ("differ", .arr <| determinism.2.map fun (m, ks) =>
