@@ -310,8 +310,11 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
   let mut scratchDirs : Std.HashSet String :=
     inp.outputDirs.fold (·.insert ·) (inp.stage.map ({} : Std.HashSet _).insert |>.getD {})
   let mut createdIn : Std.HashMap String (Array String) := {}
-  -- Each scratch object by the name the compile allocated it at, with its device and inode
-  let mut createdAt : Std.HashSet (String × String × String) := {}
+  -- Each scratch object by the name the compile allocated it at, with its device and inode (the stage by its name)
+  let mut createdAt : Std.HashSet (String × String × String) :=
+    match inp.stage, inp.stageId with
+    | some st, some (d, i) => ({} : Std.HashSet _).insert ((normalizePath st).getD st, d, i)
+    | _, _ => {}
   let creates := reads.filter (fun r => r[6]! == "1") |>.qsort (fun a b => a[0]!.length < b[0]!.length)
   for r in creates do
     let some p := normalizePath r[0]! | continue
@@ -338,9 +341,13 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
       unless inScratchDir || (dev != "" && (p?.map fun p => createdAt.contains (p, dev, ino)).getD false) do
         if first?.isNone then first? := some (spelling, op)
       continue
-    -- Scratch
-    if created == "1" && scratchIds.contains id then continue
-    if created != "1" && dev != "" && scratchIds.contains id then
+    -- Scratch. An allocation only where it is one of the scratch allocations itself (by name, device and inode): a
+    -- freed object's inode can come back as one, so the device and inode alone do not tell
+    if created == "1" && dev != "" && (p?.map fun p => createdAt.contains (p, dev, ino)).getD false then continue
+    -- An observation of a scratch object by its device and inode: in a scratch directory, or at the name the compile
+    -- allocated it at, since a freed object's inode can come back as a scratch object's
+    if created != "1" && dev != "" && scratchIds.contains id &&
+        (inScratchDir || (p?.map fun p => createdAt.contains (p, dev, ino)).getD false) then
       if op == "readdir" then
         let names := ((state.drop 5).toString.splitOn "/").filter (!·.isEmpty) |>.toArray
           |>.qsort (fun a b => compare a b == .lt)
