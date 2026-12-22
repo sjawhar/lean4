@@ -12,7 +12,10 @@ Changes:
   ends (section Output), so that a long run shows its rounds, their times and their cones. `apply` writes through
   temporary files no other file has the name of, never through a link, keeps each target's mode and owner, and keeps a
   journal from which a run after an interrupted apply puts the tree back (VerifyRedTeam's cases 74, 75, 76 and 70).
-  New section: Threat model.
+  New section: Threat model. `verify --scope TARGET` (repeated) builds and compares only the closure of the given
+  targets, and leaves `unverified` every proposal whose module has a dependent outside it (step 14); without
+  `--scope`, nothing changes. A module whose source a target generates gets its source from a build of the targets
+  its library needs, no longer from a build of every target of the root package.
 - Revision 19 (VerifyRedTeam's r18 findings: usage-imports-verify-r18-probes.json, -env.json, -hardlink.json and
   -breadth.json): `verify` runs each build under a python3 supervisor that kills whatever the build leaves running,
   and refuses the run when anything was left or when it cannot contain the build; it reads every file once more after
@@ -115,9 +118,9 @@ each proposal by building. It has three steps:
   [--out <report.json>] [--report-only]` runs one analysis over all read sets and the header graph, and writes the
   report: the proposals.
 - `lake usage-imports verify --manifest <manifest.json> --report <report.json> --out <verify.json>
-  [--plant <module>] [--max-rounds <n>] [<target> ...]` builds the Lake workspace it runs in with and without the
-  report's proposals, compares every output, and writes which proposals hold, with the digests of every module it
-  built.
+  [--plant <module>] [--max-rounds <n>] [--scope <target> ...] [<target> ...]` builds the Lake workspace it runs in
+  with and without the report's proposals, compares every output, and writes which proposals hold, with the digests
+  of every module it built.
 
 `project` and `analyze` read records only: they read no `.olean` of the analyzed tree and run no build. Their
 proposals are candidates; `verify` is the check that a proposal changes nothing the build produces but the edited
@@ -136,7 +139,7 @@ string. Every path is used as given (relative paths resolve against the working 
 | `project` | every module of the chunk projected | (never) | missing, invalid or stale evidence, or a bad manifest or argument |
 | `analyze` | every analyzed module is clean | findings: some module has a removal or a replacement | missing, invalid, stale or incomplete evidence, an analyzed module-system file, or a bad manifest or argument |
 | `analyze --report-only` | clean, or findings | (never) | as `analyze` |
-| `verify` | every proposal verified | some proposal dropped (a file differed, or a build failed), or left `unverified` by `--max-rounds` | a bad manifest, report or argument; two rows of one module; a source a proposal edits with another name; a module of the report that the workspace does not build; a failed build without the proposals; a build that leaves a process running, or no process containment; an edited source that does not read back as written; a compile environment that differs from the baseline's; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a file that changed after the last snapshot; a planted difference not seen (`--plant`) |
+| `verify` | every proposal verified | some proposal dropped (a file differed, or a build failed), or left `unverified` by `--max-rounds` or `--scope` | a bad manifest, report or argument; two rows of one module; a source a proposal edits with another name; a module of the report that the workspace does not build; a failed build without the proposals; a build that leaves a process running, or no process containment; an edited source that does not read back as written; a compile environment that differs from the baseline's; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a file that changed after the last snapshot; a planted difference not seen (`--plant`), or a planted module with a dependent outside the scope; a `--scope` spec that names no target or module |
 | `apply` | every verified patch written | (never) | a verification with errors; a recorded input that changed; a file that is not the source `verify` edited, or that cannot be written; a patch that does not give the source `verify` built; a target that does not read back as the source `verify` certified |
 
 Any error of the command itself (an unreadable file, a malformed manifest, an unknown option) also exits 2, never 1.
@@ -579,6 +582,31 @@ verified (exit 2, naming the module, before anything is written).
     it", and so is every replacement not yet tried (in the plain removals' phase, every row's replacement). An
     `unverified` proposal is never dropped and carries no patch; the proposals verified so far keep their patches. The
     restored build and the final read run as without the cap. Without it, the rounds end as step 8 says.
+14. `--scope <target>` (repeated, each a `lake build` target spec: `+Mod`, `@pkg`, `@pkg/target`, `@/target`,
+    `pkg/target` or `target`, with an optional `:facet`; the positional targets join the scope) narrows a run to the
+    closure of the given targets, and never silently: what it cannot see is `unverified`.
+    - The scope's targets are those given, and, to a fixed point, the targets in the `needs` of each library or
+      executable in the scope and of the library of each module in the scope (Lake builds them before those
+      modules); a package given whole (`@pkg`) brings every target it declares. Its modules are those of its
+      libraries, the roots of its executables, the modules given, and every local module they import. The build
+      graph and every build of the run are the scope's: its specs, the custom facets of its targets and of the
+      packages given whole, the custom module facets of the cone's modules, and the cone's tops. The scope's own
+      targets and facets are all built and compared, as without a scope.
+    - A dependent of an edited module is outside the scope when it is not in the closure of the given targets plus
+      their facets: any module of the workspace's whole local graph (as without a scope) that imports the edited
+      module, directly or not, and is not in the scope; any `lean_lib` outside the scope one of whose modules is the
+      edited module or imports it; any `lean_exe` outside the scope whose root is or imports it; and, because Lake
+      cannot see what their builds read, every custom target and every `extern_lib` outside the scope, and every
+      custom facet of a library, executable, external library or custom target outside the scope and every custom
+      package facet of a package not given whole, each counted as a dependent of every edited module. An
+      `input_file` or `input_dir` reads files, not a module's outputs, and is no dependent.
+    - A proposal whose module has any dependent outside the scope, or whose module is not in the scope, is
+      `unverified`, never verified: it is not edited, it carries no patch, and `apply` never writes it. Its reason
+      names the first dependent and the count ("the module U.Out, outside the scope, depends on it (2 dependents
+      outside the scope)"). Only a proposal every dependent of which lies inside the scope can be verified.
+    - The verification names the scope (`scope`, section Output). A `--plant` module with a dependent outside the
+      scope is refused (exit 2).
+    - Without `--scope`, the build graph and the builds are the whole root package's, as steps 1 and 2 say.
 
 The build graph gives the cone and the blame: an importer of an edited module that the manifest leaves out, or that
 only another library's or an executable's root reaches, is built and compared all the same (the Lake tests
@@ -641,7 +669,13 @@ halves` when nothing named a candidate (step 8). The verification file is writte
 ```
 
 - `status`: `verified` (exit 0), `dropped` (exit 1: some proposal dropped), `unverified` (exit 1: none dropped, and
-  some left `unverified` by `--max-rounds`), or `invalid` (exit 2: an error, or a row with an `invalid` proposal).
+  some left `unverified` by `--max-rounds` or `--scope`), or `invalid` (exit 2: an error, or a row with an `invalid`
+  proposal).
+- `scope`: `null` without `--scope`; else `specs` (the specs given, the positional targets included), `modules`
+  (how many modules the scope holds), `targets` (`<package>/<target>`, sorted), `packages` (given whole), and
+  `outside`, one entry per edited module the scope leaves `unverified`: `name`, `count` (its dependents outside the
+  scope; 0 for a module the scope does not hold), `first` (`{"kind", "name"}`, or `null`), and `kinds` (the count by
+  kind: `module`, `lean_lib`, `lean_exe`, `extern_lib`, `target`, `facet`).
 - `githash`: `Lean.githash` of the toolchain `verify` runs under, which built everything it compares.
 - `source`: the workspace's root directory (its real path), its git `HEAD` commit (`null` outside a git repository),
   and whether its tracked files differed from that commit when `verify` began (`git diff HEAD`). A pull request of a
