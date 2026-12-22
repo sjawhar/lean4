@@ -1,9 +1,22 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 16, 2026-12-21.
+Revision 17, 2026-12-22.
 
 Changes:
 
+- Revision 17: one rule for every keyed read (section The rule, step 5): a read is exempt from the order check only
+  where the order of its providers cannot change its value at this closure, that is when one module of the closure
+  provides its key, or when its extension is listed by name with a merge that is commutative for the key read
+  (`namespacesExt`'s scoped reads); otherwise its providers keep their order. A name read by name has providers
+  besides its declaring module when other modules give it a non-local attribute (`.usage` version 41,
+  `namedProviders`; the read sets' `named`), as `T.PA` and `T.PB` give `reclassified` two instance priorities, the last
+  provider's winning (review-usage-imports-r4.md R4-1); those providers also stay in reach. A read set without `named`
+  is refused. The instance-order marks keep Lean's public structures as they were (`SynthInstance.Context` and
+  `Instance`, review-usage-imports-r4.md R4-2: Revision 16's fields are gone): `main`'s search is recognized by its
+  context in a thread-local registry, `generate` marks the instance it tries by constant, and the writer maps each to
+  its class; every mark is a name hash in static storage, so that marking allocates nothing on Lean's heap and moves no
+  heartbeat (the toolchain of Revision 16 compiled 21 of F0's 29,900 outputs differently from Revision 10's,
+  ARTIFACT.md).
 - Revision 16: the order check of an instance read covers only the classes whose global instances reached the
   compile's code in their order: `.usage` version 40 lists them (`instanceOrderReads`), read sets carry them
   (`orderedClasses`), and a read set without the field keeps every class read checked. A class whose every search the
@@ -13,16 +26,8 @@ Changes:
   `namespacesExt` keeps the order check, which Revision 13 had waived: `getNamespaces` enumerates the namespaces in an
   order that the order of their providers decides (review-usage-imports-r3.md R3-1); only its scoped reads, one
   namespace looked up, stay exempt. On F0, no compile of 9313 reads that whole state (Job
-  `usage-imports-f0imports-pw2mq`'s read sets), so the change freezes no module there. Two public structures of Lean
-  core change, an interface change of core API: `Lean.Meta.SynthInstance.Context` gains the private field `unobserved`
-  (default `false`; only `SynthInstance.main` sets it, src/Lean/Meta/SynthInstance.lean:727), and
-  `Lean.Meta.SynthInstance.Instance` the field `cls` (default `.anonymous`). Code that builds an `Instance` with named
-  fields still elaborates, as `getInstancesFor` does for local instances; an anonymous constructor (`⟨…⟩`) of it no
-  longer does; whether code outside that file can still build a `Context` is untested (the private field may forbid it).
-  Nothing in Lean or Lake builds either outside that file, and F0 builds neither:
-  its one user of these internals, `MachCSLMeta/IpmFast.lean:69, :89`, calls `SynthInstance.getInstances`, whose
-  signature is unchanged, and reads `Instance.val`. The check is F0's compile-output comparison on the unmodified
-  commit (ARTIFACT.md).
+  `usage-imports-f0imports-pw2mq`'s read sets), so the change freezes no module there. Revision 17 replaces its marks,
+  which added a field to `SynthInstance.Context` and to `Instance`.
 - Revision 15: no file or rule changes; section Limits names what a module can do with the import-bookkeeping token.
 - Revision 14: no file or rule changes. The readers that record a read as import bookkeeping moved out of Lean's core
   modules into `Lean.Compiler.ImportBookkeeping` and `Lean.Elab.ImportBookkeeping`, gated by a private token, so that
@@ -162,8 +167,9 @@ These lines name modules in Lean's string form, for a reader; the report is the 
 - a `.usage` that does not parse as Lake parses it (`Lake.UsageSidecar.parse?`), or whose `version` is not this
   toolchain's `Lean.ModuleUsage.usageVersion` (21 on round 2's base; a toolchain that moves the format moves it).
   Record format numbers are allocated by line, so that two members of the release never give one number two formats:
-  the honest-route line takes the 20s (23 now), LINUX-4034's line the 30s (31, 32), and this member the 40s, from 40,
-  its `instanceOrderReads`; where the release joins members, the joined format takes a number of its own;
+  the honest-route line takes the 20s (23 now), LINUX-4034's line the 30s (31, 32), and this member the 40s (40, its
+  `instanceOrderReads`; 41, its `namedProviders`); where the release joins members, the joined format takes a number of
+  its own;
 - a `.resolved` whose bytes do not have the digest the `.usage` records (`resolvedDigest`), or that does not decode.
 
 An incomplete record is projected, marked (`complete`). `analyze` keeps its module, and every analyzed module of its
@@ -191,6 +197,7 @@ the records of its compile, and the read set itself. `analyze` takes the binding
    "scopes": [[3, 5]],
    "classes": [2],
    "orderedClasses": [2],
+   "named": [],
    "provides": {"states": [], "scopes": [[3, 0]], "classes": []}}],
  "errors": []}
 ```
@@ -231,6 +238,11 @@ the records of its compile, and the read set itself. `analyze` takes the binding
   `.usage`'s `instanceOrderReads`): instance synthesis tried a global candidate of the class, or code received the
   candidates (step 5 of the rule lists the paths). Absent in a read set of an older projection: `analyze` then takes
   every class of `classes`.
+- `named`: each name the compile read by name that more than one module of its closure provides, as `[name,
+  [provider, ...]]`: a name the `.usage` lists under several declaring modules (`found`, `used`), or one that modules
+  of the closure give a non-local attribute (the `.usage`'s `namedProviders`), with the modules that declare it.
+  Required: without it the tool cannot tell how many modules provide a name read by name, and `analyze` refuses the
+  read set.
 
 ## `analyze`
 
@@ -288,9 +300,11 @@ its `public import` does.
 
 - a field present with the wrong type, in the manifest (`kind`, `isModule`, `analyze`, `imports` and each import's
   `module`, `all`, `public`, `meta`, `keep` and each pin's `module` and `reason`, `exports`) or in a read-sets file
-  (`names`, `errors`, each row's bindings, `complete`, `incomplete`, `verdict`, `readAll` and each index list); an
-  index that is not a natural number below the size of `names`, a scope that is not a pair of indices: an error row
-  of the module whose entry or row it is, or of no module where the file itself is malformed;
+  (`names`, `errors`, each row's bindings, `complete`, `incomplete`, `verdict`, `readAll`, `named` and each index
+  list); an index that is not a natural number below the size of `names`, a scope that is not a pair of indices: an
+  error row of the module whose entry or row it is, or of no module where the file itself is malformed;
+- a read set without `named` (a projection older than Revision 17): the tool cannot tell how many modules provide a
+  name it read by name;
 - a `module` entry with no read set, or two; a read set of a module the manifest does not list, or of a toolchain
   module; a read-sets file with any `errors` row;
 - a read set whose `imports` are not all among the manifest's imports of that module;
@@ -301,7 +315,8 @@ its `public import` does.
   closure. The subset is checked here, by names, from the read set; the verdict is what makes a smaller closure
   admissible at all (it certified the keep for this build's inputs), so a smaller closure without it is refused. A
   count is never taken as evidence of a subset;
-- a read, or a header observation (`headers`), of a module outside the module's closure; an import that resolves
+- a read, a header observation (`headers`) or a provider of a name read by name (`named`) outside the module's
+  closure; an import that resolves
   nowhere; an import cycle; a `keep` or an `exports` name that is not an import of its module;
 - an analyzed module-system file (`isModule: true`): its row has status `unsupported` (`lake shake` covers module
   files), and the report is `invalid`.
@@ -338,47 +353,60 @@ Removals are decided jointly over the whole graph, downstream before upstream, i
    `a`'s reach can change (`a` is analyzed, or an analyzed module is in its closure), the member is added to `Prop(a)`,
    so that `a`, decided later, keeps it in reach (a legacy re-export). Among several such `a`, one whose reach cannot
    change is preferred (a toolchain module, or one with no analyzed module in its closure), then header order.
-5. The order check. For every module `N` of the manifest whose closure the plan changes, and every ordered instance,
-   scoped-entry and whole-state read of `N` (`orderedClasses`, `scopes`, `states`) with two providers or more in `N`'s
-   closure, the order in which Lean discovers the providers of that key is computed before and after the plan with
-   Lean's import discovery over the described headers (`Lean.importModulesDescribed`: `importModulesCore`'s discovery,
-   beside it, with a header reader in place of the files, and `ImportState.discoveryOrder`): an added import goes after
-   the module's remaining imports, in name order. Scoped reads of `namespacesExt` are not checked: each looks one
-   namespace up (`isNamespace`, `registerNamespace`, src/Lean/Namespace.lean:64-75), and the entry it finds joins its
-   providers' commutatively, a namespace being public when any provider makes it public (:41-46). A whole-state read of
-   it is checked: `Environment.getNamespaces` (:77-79), its one public reader that enumerates, iterates the imported
-   hash map, whose order within a bucket is the order of the providers (review-usage-imports-r3.md R3-1; the Lake test
-   `usageImports`, `T.NsEnumUse`). Every whole-state read of it that the record names is checked so; a read that no
-   recorder names is the first limit (section Limits). Where an order differs, take the first two providers whose
-   places differ; every
-   analyzed module of `N`'s closure, and `N`, whose plan adds or removes an import that reaches one of them becomes
-   `unchanged` (every one whose imports the plan changes, if none does), and the plan is made again from step 1.
+5. The order check. A read is exempt from it only where the order of the providers of its key cannot change the value
+   it read at this closure: when at most one module of the closure provides the key, or when the key belongs to an
+   extension listed by name whose merge is commutative for the key read. Every other read keeps its providers in their
+   order. The keys, with their providers, are: each ordered class (`orderedClasses`, below) with the modules that
+   provide instances of it; each namespace scope (`scopes`) with the modules that provide entries scoped to it; each
+   whole state (`states`) with the modules that provide entries of the extension; and each name read by name that more
+   than one module provides (`named`): the modules that declare it and those that give it a non-local attribute. The one
+   listed extension is `namespacesExt`, for its scoped reads alone: each looks one namespace up (`isNamespace`,
+   `registerNamespace`, src/Lean/Namespace.lean:64-75), and the entry it finds joins its providers' commutatively, a
+   namespace being public when any provider makes it public (:41-46). A whole-state read of it is checked:
+   `Environment.getNamespaces` (:77-79) iterates the imported hash map, whose order within a bucket is the order of the
+   providers (review-usage-imports-r3.md R3-1; the Lake test `usageImports`, `T.NsEnumUse`).
+
+   For every module `N` of the manifest whose closure the plan changes, and every checked key of `N` with two
+   providers or more in `N`'s closure, the order in which Lean discovers its providers is computed before and after
+   the plan with Lean's import discovery over the described headers (`Lean.importModulesDescribed`:
+   `importModulesCore`'s discovery, beside it, with a header reader in place of the files, and
+   `ImportState.discoveryOrder`): an added import goes after the module's remaining imports, in name order. Where an
+   order differs, take the first two providers whose places differ; every analyzed module of `N`'s closure, and `N`,
+   whose plan adds or removes an import that reaches one of them becomes `unchanged` (every one whose imports the plan
+   changes, if none does), and the plan is made again from step 1.
+
+   A name read by name is a lookup of one declaration's entries, such as `Meta.getInstancePriority?`,
+   `Meta.isInstanceCore` and `Meta.getInstanceAttrKind?` (src/Lean/Meta/Instances.lean:369-386): its value is the last
+   provider's entry, and a module that gives an imported declaration a non-local attribute (the `attribute` command,
+   src/Lean/Elab/Declaration.lean:336-340) is one more provider (review-usage-imports-r4.md R4-1, the Lake test
+   `usageImports`, `T.PriorityUse` and `T.PriorityOne`). Each provider of a name read by name also stays in reach.
 
    A class read that is not ordered is one whose every search the compile's local instances answered: synthesis tries
-   the candidates from the last, and the locals come after the globals (src/Lean/Meta/SynthInstance.lean:249-258), so a
+   the candidates from the last, and the locals come after the globals (src/Lean/Meta/SynthInstance.lean:242-251), so a
    search that ends before reaching a global candidate takes nothing from the globals' order but their number, which a
    kept reach keeps. Every path by which the order of a class's global instances reaches code records the class as
-   ordered, or records a whole-state read that the check covers as before:
-   - `Lean.Meta.SynthInstance.getInstances` (SynthInstance.lean:269), the public reader of the candidates, used by
+   ordered, or records a whole-state read that the check covers:
+   - `Lean.Meta.SynthInstance.getInstances` (SynthInstance.lean:262), the public reader of the candidates, used by
      `Lean.Elab.ConfigEval` (src/Lean/Elab/ConfigEval/Util.lean:68) and open to any metaprogram: records the class
-     (SynthInstance.lean:227);
-   - `SynthInstance.mkGeneratorNode?` (:290), which returns a generator node holding the candidates: records the class;
-   - the search's own nodes, `newSubgoal` (:299): unrecorded only in `SynthInstance.main`'s search, whose state no
-     caller receives (`Context.unobserved`, a private field that `main` alone sets, :190, :727); any other run of the
-     search's steps records the class;
-   - `generate` (:664) records the class when it tries a global candidate, a constant, as opposed to a local one, a
-     free variable;
+     (SynthInstance.lean:221);
+   - `SynthInstance.mkGeneratorNode?` (:283), which returns a generator node holding the candidates: records the class;
+   - the search's own nodes, `newSubgoal` (:292): unrecorded only in `SynthInstance.main`'s search, whose state no
+     caller receives; `main` registers its context for the search in a thread-local registry (:725,
+     `Lean.noteSynthMainEnter`), and any other run of the search's steps records the class;
+   - `generate` (:658) records each global candidate it tries, a constant, as opposed to a local one, a free variable;
+     the usage writer maps it to its class, the head of its instance entry's first key, and counts every class read as
+     ordered if a tried candidate has no exported entry (`ModuleUsage.instanceOrderReadsOf`);
    - the trace class `Meta.synthInstance.instances` prints the candidates in their order: with it on, the class is
-     recorded (:259-262);
+     recorded (:252-255);
    - the whole discrimination tree and the erased set, `Meta.getGlobalInstancesIndex` and `Meta.getErasedInstances`
      (src/Lean/Meta/Instances.lean:362-366), and `instanceExtension.getState` (the `instance` attribute's erase,
-     :353): a read of `instanceExtension`'s whole state (`states`), whose providers' order the check covers as before;
+     :353): a read of `instanceExtension`'s whole state (`states`);
    - default instances, `Meta.getDefaultInstances` and `Meta.getDefaultInstancesPriorities` (:442-447): a read of
-     `defaultInstanceExtension`'s whole state (`states`);
-   - `Meta.isInstanceCore`, `getInstancePriority?` and `getInstanceAttrKind?` (:369-385) look one instance up by name,
-     which the order of providers does not change (`found`).
-   The Lake test `usageImports` checks that a direct reader of the candidates (`T.GhostReader`) and a search that tried
-   a global (`T.PickConsumer`) are ordered, and a search answered by a local instance (`T.GhostUse`) is not.
+     `defaultInstanceExtension`'s whole state (`states`).
+   The marks are name hashes in static storage (src/library/usage_digest.cpp, `hash_mark_set`): marking allocates
+   nothing on Lean's heap and keeps none of its objects, so that it moves no heartbeat of the compile. The Lake test
+   `usageImports` checks that a direct reader of the candidates (`T.GhostReader`) and a search that tried a global
+   (`T.PickConsumer`) are ordered, and a search answered by a local instance (`T.GhostUse`) is not.
 
 One plan visits each module once: `Prop` flows only from importers to their imports, so a module's `Req` is complete
 when it is visited, and no decision is revisited. The order check repeats the plan only after freezing at least one
@@ -426,9 +454,13 @@ in reach. Before it reports, `analyze` checks every `Need` again in the final gr
 The proposals are candidates that the records support, not proofs. Each of these is a way a proposal can be wrong or
 weaker than it could be; the first is why every accepted removal must be confirmed by a real build before it lands.
 
-- Import order outside the recorded keys. The order check covers every instance, scoped-entry and whole-state read
-  the records name; a read that depends on import order and that no recorder names is not covered. Confirm each
+- Import order outside the recorded keys. The order check covers every instance, scoped-entry, whole-state and named
+  read the records name; a read that depends on import order and that no recorder names is not covered. Confirm each
   accepted removal with a build.
+- The providers of a name read by name are its declaring modules and the modules that give it a non-local attribute
+  through the `attribute` command (`indirectModUseExt`, which the cutoff itself relies on to rebuild an importer when
+  such a module changes). A metaprogram that adds entries for an imported declaration another way is not seen as a
+  provider of that name, by this tool or by the cutoff.
 - Heartbeats, a boundary of the whole tool that no check covers. The analysis assumes that an edited compile does no
   more heartbeat-counted work than its record shows. Heartbeat counts are not a function of what a compile reads:
   LINUX-4034 (HbShifts) found that they move with heap layout, so after an edit a search close to its budget inside
