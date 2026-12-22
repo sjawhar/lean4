@@ -1413,6 +1413,10 @@ static resolved_set * g_entry_extensions = new resolved_set();
 // `noteUsageState` kinds each persistent extension records, by extension index, with `Lean.usageEntriesMember`;
 // set at registration.
 static std::vector<uint8_t> * g_state_policies = new std::vector<uint8_t>();
+// The name each persistent extension was registered with, by extension index (`lean_usage_register_extension`), for
+// `lean_usage_registered_name`. Registration is initialization-only; a reader loads an entry without the lock.
+static constexpr size_t g_ext_names_capacity = size_t(1) << 16;
+static std::atomic<object *> * g_ext_names = new std::atomic<object *>[g_ext_names_capacity]();
 MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_found);
 struct digested_answers {
     ptr_cache yes, no;
@@ -1523,7 +1527,23 @@ extern "C" LEAN_EXPORT obj_res lean_usage_register_extension(b_obj_arg idx, b_ob
     // bit 8 is `Lean.usageEntriesMember`, which selects the extension for the all-extension-entries accessor
     // (`Lean.ModuleData.entries`); the `noteUsageState` kinds are bits 1, 2 and 4
     if (policy & 8) { if (object * k = g_entry_extensions->insert_kept(n)) lean_mark_mt(k); }
+    if (i < g_ext_names_capacity) {
+        lean_inc(n);
+        lean_mark_mt(n);
+        g_ext_names[i].store(n, std::memory_order_release);
+    }
     return box(0);
+}
+/* Whether `n` is the name of the persistent extension registered at state index `idx`, or no persistent extension is
+registered there (a non-persistent extension's state holds no imported data). A reader that records its read refuses a
+descriptor this rejects (`Lean.EnvExtension.isRegisteredName`, LINUX-2693). It allocates nothing, so that a check made
+only while reads are recorded leaves the heartbeats as they are with recording off. */
+extern "C" LEAN_EXPORT uint8 lean_usage_registered_name(b_obj_arg idx, b_obj_arg n) {
+    if (!lean_is_scalar(idx)) return false;
+    size_t i = lean_unbox(idx);
+    if (i >= g_ext_names_capacity) return false;
+    object * r = g_ext_names[i].load(std::memory_order_acquire);
+    return r == nullptr || r == n || lean_name_eq(r, n);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;

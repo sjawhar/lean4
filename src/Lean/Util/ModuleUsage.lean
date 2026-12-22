@@ -1890,17 +1890,125 @@ private def tableRecordJsonInto (acc : String) (r : TableRecord) : String :=
     let acc := (nameJsonInto (acc.push '[') n).push ','
     (d?.elim (acc ++ "null") (digestJsonInto acc)).push ']').push '}'
 
+/-- Whether a value of type `t` holds raw extension states: `t` is `EnvExtensionState` itself or a container of them
+(`Array`, `List`, `Option`, `Task`, `Thunk`, nested), seen through type aliases (a definition at `t`'s head is unfolded,
+at most `fuel` times). An extension handle (`EnvExtension EnvExtensionState`) holds none. -/
+private partial def holdsStates (env : Environment) (t : Expr) (fuel : Nat := 32) : Bool :=
+  let t := t.consumeMData
+  let unfold (_ : Unit) : Bool :=
+    match fuel, t.getAppFn with
+    | k + 1, .const n us =>
+      match env.find? n with
+      | some (.defnInfo d) => holdsStates env ((d.value.instantiateLevelParams d.levelParams us).beta t.getAppArgs) k
+      | _ => false
+    | _, _ => false
+  match t.getAppFn, t.getAppNumArgs with
+  | .const n _, 0 => n == ``EnvExtensionState || unfold ()
+  | .const n _, 1 => ([``Array, ``List, ``Option, ``Task, ``Thunk].contains n && holdsStates env t.appArg! fuel) ||
+    unfold ()
+  | .const _ _, _ => unfold ()
+  | _, _ => false
+
+/-- Whether some field of the binder telescope `t` (its binders after the first `numParams`), or with `field? := some i`
+field `i`, holds raw extension states (`holdsStates`). -/
+private def rawStateField (env : Environment) (numParams : Nat) (field? : Option Nat) : Expr → Nat → Bool
+  | .forallE _ d b _, k =>
+    (k ≥ numParams && field?.all (· + numParams == k) && holdsStates env d) ||
+      rawStateField env numParams field? b (k + 1)
+  | _, _ => false
+
+/-- Whether the inductive `s` holds raw extension states: a field of its single constructor does (`holdsStates`; with
+`field? := some i`, field `i` does). The toolchain's are `Kernel.Environment`, `Environment`, `AsyncConst` and
+`Environment.ConstPromiseVal` (the census prints them). -/
+def holdsRawStates (env : Environment) (s : Name) (field? : Option Nat := none) : Bool := Id.run do
+  let some (.inductInfo i) := env.find? s | return false
+  let [c] := i.ctors | return false
+  let some ci := env.find? c | return false
+  return rawStateField env i.numParams field? ci.type 0
+
+/-- The suffixes of the eliminators and no-confusion principles a structure's declaration generates. -/
+private def eliminatorSuffixes : List String :=
+  ["rec", "recOn", "casesOn", "brecOn", "below", "binductionOn", "ibelow", "noConfusion", "noConfusionType"]
+
+/-- Whether `c` is an eliminator or no-confusion principle of a structure that holds raw extension states, or the
+no-confusion principle of its constructor (`S.mk.noConfusion`). -/
+private def isRawStateEliminator (env : Environment) (c : Name) : Bool :=
+  match c with
+  | .str p e => eliminatorSuffixes.contains e &&
+    holdsRawStates env (match env.find? p with | some (.ctorInfo k) => k.induct | _ => p)
+  | _ => false
+
+/--
+Whether naming `c` takes apart a structure that holds raw extension states (`holdsRawStates`), and so extracts its
+fields, the raw-state ones included, with no record (LINUX-2693): `c` is one of the structure's eliminators or no-confusion
+principles (`rec`, `recOn`, `casesOn`, `brecOn`, `below`, `binductionOn`, `ibelow`, `noConfusion`, `noConfusionType`),
+or a matcher (`match_<n>`, the compiled form of `match` and of anonymous-constructor patterns) whose value applies one.
+The fields' projection functions are members of S (`Lean.sealedDataReaders`), and a raw projection is
+`projectsRawState`: with these, every form in which Lean extracts such a field.
+-/
+def takesApartConst (env : Environment) (c : Name) : Bool :=
+  isRawStateEliminator env c ||
+  match c with
+  | .str _ e => e.startsWith "match_" &&
+    ((env.find? c).bind (·.value? (allowOpaque := true))).any (·.getUsedConstants.any (isRawStateEliminator env))
+  | _ => false
+
+/-- The structure whose raw-state field `v` projects with a raw projection (`Expr.proj s i`, field `i` holding raw
+extension states), if any. -/
+def projectsRawState (env : Environment) (v : Expr) : Option Name :=
+  match v.find? fun e => match e with | .proj s i _ => holdsRawStates env s (some i) | _ => false with
+  | some (.proj s _ _) => some s
+  | _ => none
+
+/--
+The members of `Lean.sealedDataReaders` that the test-only switch `LEAN_USAGE_SEALED_DROP_TEST` leaves out of S, for
+the seal's plants (`usageCutoffSealedReader`'s `CASE@drop-GROUPS`): a comma-separated list of groups, `getStateImpl`
+(`EnvExtension.getStateImpl`), `stateArrays` (the private projections whose value is an array of raw extension
+states) and `takeApart` (the other forms of that extraction, `takesApartConst` and `projectsRawState`, as the name
+`takeApart`). Unset in every build but those plants; it enters no key (Lake passes it on as it is, `Lake.usageTestEnv`).
+-/
+def sealedDropTest : IO NameSet := do
+  let some v ← IO.getEnv "LEAN_USAGE_SEALED_DROP_TEST" | return {}
+  let groups := v.splitOn ","
+  let getStateImpl := [(`Lean.Environment, `Lean.EnvExtension.getStateImpl)]
+  let stateArrays := [(`Lean.Environment, `Lean.Kernel.Environment.extensions),
+    (`Lean.Environment, `Lean.Kernel.Environment.irBaseExts), (`Lean.Environment, `Lean.Environment.serverBaseExts),
+    (`Lean.Environment, `Lean.Environment.serverBaseExts._default), (`Lean.Environment, `Lean.AsyncConst.exts?),
+    (`Lean.Environment, `Lean.Environment.ConstPromiseVal.exts)]
+  let dropped := (if groups.contains "getStateImpl" then getStateImpl else []) ++
+    (if groups.contains "stateArrays" then stateArrays else [])
+  let s := dropped.foldl (fun s (m, u) => s.insert (mkPrivateNameCore m u)) {}
+  return if groups.contains "takeApart" then s.insert `takeApart else s
+
 /-- The members of `Lean.sealedDataReaders` that the compile named, taken from the raw sets before any name is left out
 for want of a digest: `used` (the constants of its terms, and the declarations its IR interpreter ran, `usedNames`),
-its nodes' references (their values, types and `implemented_by` targets) and `found` (its by-name reads); and, as
-`extern.<symbol>`, each symbol of `Lean.sealedDataSymbols` that one of its own `@[extern]` declarations binds, or
-that an inline extern pattern of one contains. Sorted. A compile that names none of them reads no import data past
-the seal except through code outside its terms (FFI, `unsafeCast`). The writer writes it with `sealedReadsComplete`,
-false when the raw sets may miss reads (an `--incr-load` run, or recording off). -/
-def sealedReadsOf (env : Environment) (nodes : Array Node) (used : NameSet) (found : Array Name) : Array Name :=
-  let readers : Std.HashSet Name := sealedDataReaders.foldl (fun s (m, u) => s.insert (mkPrivateNameCore m u)) {}
-  let hit (acc : Std.HashSet Name) (n : Name) : Std.HashSet Name := if readers.contains n then acc.insert n else acc
+its nodes' references (their values, types and `implemented_by` targets) and `found` (its by-name reads); as
+`takeApart.<c>`, each constant of those sets that takes apart a structure holding raw extension states
+(`takesApartConst`), and as `takeApart.proj.<structure>`, each such structure whose raw-state field the code of one of
+its own declarations projects (`projectsRawState`); and, as `extern.<symbol>`, each symbol of `Lean.sealedDataSymbols`
+that one of its own `@[extern]` declarations binds, or that an inline extern pattern of one contains. Sorted. A compile
+that names none of them reads no import data past the seal except through code outside its terms (FFI, `unsafeCast`).
+The writer writes it with `sealedReadsComplete`, false when the raw sets may miss reads (an `--incr-load` run, or
+recording off). `drop` is `sealedDropTest`'s. -/
+def sealedReadsOf (env : Environment) (nodes : Array Node) (used : NameSet) (found : Array Name)
+    (drop : NameSet := {}) : Array Name :=
+  let readers : Std.HashSet Name := sealedDataReaders.foldl (init := {}) fun s (m, u) =>
+    let n := mkPrivateNameCore m u
+    if drop.contains n then s else s.insert n
+  let takeApart := !drop.contains `takeApart
+  let hit (acc : Std.HashSet Name) (n : Name) : Std.HashSet Name :=
+    if readers.contains n then acc.insert n
+    else if takeApart && takesApartConst env n then acc.insert (`takeApart ++ n)
+    else acc
   let acc := found.foldl hit (nodes.foldl (fun acc nd => nd.refs.foldl hit acc) (used.foldl hit {}))
+  let acc := if !takeApart then acc else nodes.foldl (init := acc) fun acc nd =>
+    let v? := match env.find? nd.name with
+      | some (.defnInfo d) => some d.value
+      | some (.opaqueInfo o) => some o.value
+      | _ => none
+    match v?.bind (projectsRawState env) with
+    | some s => acc.insert (`takeApart.proj ++ s)
+    | none => acc
   let acc := nodes.foldl (init := acc) fun acc nd =>
     match getExternAttrData? env nd.name with
     | some d => d.entries.foldl (init := acc) fun acc e => match e with
@@ -2002,7 +2110,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   -- The record holds the digests of the foreign declarations its entries name, which an entry written without a read
   -- of its declaration would leave out of `used`.
   let usedAll := record.digests.foldl (fun u (n, _) => u.insert n) used
-  let sealedReads := sealedReadsOf env nodes usedAll snapshot.found
+  let sealedReads := sealedReadsOf env nodes usedAll snapshot.found (drop := ← sealedDropTest)
   let usedMods := moduleUsed env usedAll nodes
   -- Before `resolvedNames`, as `moduleUsed`: its resolver lookups reach `.resolved`.
   let bodyReadMods := bodyReadDigests env bodyReads
