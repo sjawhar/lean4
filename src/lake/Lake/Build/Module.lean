@@ -1610,6 +1610,26 @@ public protected def Module.getMTime
 @[deprecated Module.getMTime +typeChanged (since := "2025-03-04")]
 public instance : GetMTime Module := ⟨Module.getMTime (isModule := false)⟩
 
+/--
+The artifacts with the objects `objs` stored with their hashes (`Artifact.id?`, `Artifact.state?`), each by its path:
+an importer's compile then keys an import by its object, with no read of its bytes (`recordImportIds`).
+-/
+def ModuleOutputArtifacts.withObjs (self : ModuleOutputArtifacts) (objs : Array (FilePath × FileObj)) :
+    ModuleOutputArtifacts :=
+  let set (a : Artifact) : Artifact := match objs.find? (·.1 == a.path) with
+    | some (_, obj) => {a with id? := some obj.1, state? := some obj.2}
+    | none => a
+  {self with
+    olean := set self.olean
+    oleanServer? := self.oleanServer?.map set
+    oleanPrivate? := self.oleanPrivate?.map set
+    ilean := set self.ilean
+    irSig? := self.irSig?.map set
+    ir? := self.ir?.map set
+    c? := self.c?.map set
+    bc? := self.bc?.map set
+  }
+
 def ModuleOutputArtifacts.setMTime (self : ModuleOutputArtifacts) (mtime : MTime) : ModuleOutputArtifacts :=
   {self with
     olean := {self.olean with mtime}
@@ -4139,6 +4159,31 @@ def linkCacheEntry (cache : Cache) (descr : ArtifactDescr) (file : FilePath) : J
   discard <| (removeFileIfExists tmp).toBaseIO
 
 /--
+`Module.unchangedOutputs?`'s check of the outputs alone, where it cannot take the module (a `.hash` file is missing, or
+an output has one link): each output whose stat is not its stamp's line, or that is racily clean, is read again, and
+other bytes than the trace's are never left to the full path's restore, which takes an output that is its cache entry's
+link as it is (Verification v44's betweenown row): the entry leaves the cache, and the file is removed. An output with
+no stamp line is left to that restore.
+-/
+def Module.dropRewrittenOutputs (mod : Module) (descrs : ModuleOutputDescrs) (stamp? : Option String) :
+    JobM Unit := do
+  let old := stampLines stamp?
+  if old.isEmpty then return
+  let cache ← getLakeCache
+  for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
+    let .ok m ← path.metadata.toBaseIO | continue
+    let some line := old.get? descr.relPath.toString | continue
+    if line == stampLine descr.relPath.toString m && !(← isRacy m) then continue
+    unless (← readAtRest path descr.hash) matches .differs do continue
+    if ← isCacheEntry cache descr m then
+      let what ← quarantineEntry {descr, name := path.toString, path := cache.artifactDir / descr.relPath, mtime := 0}
+      logWarning s!"{mod.name}: its output '{path}' does not hold the bytes its trace records; its cache entry, \
+        which it is a link of: {what}"
+    else
+      logWarning s!"{mod.name}: its output '{path}' does not hold the bytes its trace records"
+    removeFileIfExists path
+
+/--
 The module's outputs at their files in its build directory, found without the full path's restore
 from the artifact cache: its saved trace describes them for `inputHash`, each file has a second link,
 and each is unchanged since a build found it to be the cache's entry (it has the identity that the
@@ -4164,7 +4209,9 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
   let some descrs := savedTrace.moduleOutputDescrs? | return none
   let descrs := if hashFiles then {descrs with ltar? := none} else descrs
   let stamp? ← (← getStamps).find? mod.outputsStampFile mod.name.toString
-  let some (now, files) ← mod.stampOutputFiles descrs (fun _ m => pure (m.numLinks ≥ 2)) hashFiles | return none
+  let some (now, files) ← mod.stampOutputFiles descrs (fun _ m => pure (m.numLinks ≥ 2)) hashFiles | do
+    mod.dropRewrittenOutputs descrs stamp?
+    return none
   let cache ← getLakeCache
   unless (← (cache.outputsFile mod.pkg.cacheScope inputHash).pathExists) do return none
   let restamp := stamp? != some now
@@ -4270,11 +4317,13 @@ removed, and the module compiles. Each output's `.hash` file, which `Module.comp
 trace's hash; a missing one (as a restore from a cache that the package does not write leaves) is written from the
 trace once the output's bytes are read. A stat of each output and of its `.hash` file on each replay, and a read of
 each output whose stat changed, once after the compile that wrote it too. With `--rehash`, each output is read. A
-trace that describes no outputs (an older Lake's) is taken as it is.
+trace that describes no outputs (an older Lake's) is taken as it is. Returns `none` where the module must compile, else
+each output's object, read at rest with the trace's hash (the stamp's, or the one read again), which the replayed
+artifacts carry (`ModuleOutputArtifacts.withObjs`), so that an importer's compile reads none of them.
 -/
-def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM Bool := do
+def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM (Option (Array (FilePath × FileObj))) := do
   -- A trace of an older Lake describes no outputs, so nothing is checked against it (as before)
-  let some descrs := savedTrace.moduleOutputDescrs? | return true
+  let some descrs := savedTrace.moduleOutputDescrs? | return some #[]
   let descrs := {descrs with ltar? := none}
   let mut files? ← mod.stampOutputFiles descrs (fun _ _ => pure true) (hashFiles := true)
   if files?.isNone then
@@ -4282,17 +4331,21 @@ def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM Bool :=
     -- and its `.hash` file written from the trace where its bytes are the trace's
     for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
       if ← (FilePath.mk (path.toString ++ ".hash")).pathExists then continue
-      unless (← readAtRest path descr.hash) matches .same _ do return false
+      unless (← readAtRest path descr.hash) matches .same _ do return none
       writeFileHash path descr.hash
     files? ← mod.stampOutputFiles descrs (fun _ _ => pure true) (hashFiles := true)
-  let some (now, files) := files? | return false
+  let some (now, files) := files? | return none
   let stamp? ← (← getStamps).find? mod.outputsStampFile mod.name.toString
   let old := if (← getTrustHash) then stampLines stamp? else {}
   let mut stamp := true
+  let mut objs := #[]
   for (descr, path, m) in files do
-    if old.get? descr.relPath.toString == some (stampLine descr.relPath.toString m) && !(← isRacy m) then continue
+    if old.get? descr.relPath.toString == some (stampLine descr.relPath.toString m) && !(← isRacy m) then
+      objs := objs.push (path, ((m.device, m.inode), stateOf m))
+      continue
     match ← readAtRest path descr.hash with
     | .same obj =>
+      objs := objs.push (path, obj)
       -- The stamp holds the stat taken before the read: only where it is the object read
       unless obj == ((m.device, m.inode), stateOf m) do stamp := false
       logVerbose s!"{mod.name}: its output '{path}' has another stat than its stamp's, so Lake read it again: its \
@@ -4302,12 +4355,12 @@ def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM Bool :=
         module compiles"
       removeFileIfExists path
       clearFileHash path
-      return false
-    | .unreadable | .unsettled => return false
-  unless (← hashFilesHold files) do return false
+      return none
+    | .unreadable | .unsettled => return none
+  unless (← hashFilesHold files) do return none
   if stamp && !(← getNoBuild) then
     setStamp mod.outputsStampFile mod.name.toString now
-  return true
+  return some objs
 
 /--
 Recursively build a Lean module.
@@ -4773,11 +4826,11 @@ where
       if status.isUpToDate then
         if (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) then
           -- Replayed on its trusted hashes only while its outputs are the trace's (else they are removed)
-          if (← mod.outputsAtRest savedTrace) then
+          if let some objs ← mod.outputsAtRest savedTrace then
             ModuleLine.noteReplay line? savedTrace.remote?
             mod.noteTerminal "traceReuse" (keepArchive := true)
             let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
-            return arts
+            return arts.withObjs objs
         -- As above: restore on a hash match and rebuild on a mtime match.
         if status == .hashUpToDate then
           unless (← unpackLocalLtar depTrace.hash) do
@@ -4792,11 +4845,11 @@ where
               return arts
           | .incomplete savedTrace ltar? =>
             if (← savedTrace.replayIfUpToDate (oldTrace := presetup.srcMTime) mod depTrace) then
-              if (← mod.outputsAtRest savedTrace) then
+              if let some objs ← mod.outputsAtRest savedTrace then
                 ModuleLine.noteReplay line? savedTrace.remote?
                 mod.noteTerminal "traceReuse" (keepArchive := true)
                 let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
-                return {arts with ltar? := arts.ltar? <|> ltar?}
+                return {arts.withObjs objs with ltar? := arts.ltar? <|> ltar?}
             skipOrBuildLocal presetup savedTrace depTrace none line?
         else
           skipOrBuildLocal presetup savedTrace depTrace none line?

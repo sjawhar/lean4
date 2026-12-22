@@ -302,26 +302,31 @@ inplace() {
 # `.olean` bytes changed in place, with its size and modification time kept: the write moves its status-change time, so
 # Lake reads the file again, finds other bytes than its trace's, and never replays or adopts them (Verification v44's
 # betweenown row): the cache entry the file is a link of leaves the cache, and `T.A` comes from the service's action
-# cache, with its own bytes, whatever its `.hash` file holds; `T.B`, whose import has its hash again, replays unless
-# the `.hash` file is gone. The build after it, with no change, runs nothing: a stamp recorded with a `.hash` file that
-# does not hold the trace's hash would show there
+# cache, with its own bytes, whatever its `.hash` file holds (with none, the outputs are still checked against the
+# stamp: `Module.dropRewrittenOutputs`); `T.B`, whose import has its hash again, replays. The build after it, with no
+# change, runs nothing: a stamp recorded with a `.hash` file that does not hold the trace's hash would show there
 # repaired NAME: T.A's `.olean` in $T holds its bytes from before case NAME rewrote it
 repaired() { test_cmd cmp "$W/$1.orig.olean" "$T/$OUT/A.olean"; }
+# With neither `T.A`'s record nor its `.hash` file (`missing-entry`), the entry's stored stat is all Lake has, and a
+# rewrite through its link that keeps size and modification time passes it: Verification v50's boundary 3(ii). `T.A`'s
+# file stays as written for that build, and `T.B` runs on the service against `T.A`'s recorded digest, not the file;
+# the restore stamped `T.A`, so the next build reads the file again and repairs it
 for branch in stamp entry; do
-  inplace "inplace-intact-$branch" intact "$branch"
-  expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
-  repaired "inplace-intact-$branch"
-  inplace "inplace-missing-$branch" missing "$branch"
-  expect_runs 0 T.A,T.B
-  expect_results T.A:local-cache,T.B:cached
-  repaired "inplace-missing-$branch"
-  observe "inplace-missing-$branch-again"
-  expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
-  inplace "inplace-other-$branch" other "$branch"
-  expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
-  repaired "inplace-other-$branch"
-  observe "inplace-other-$branch-again"
-  expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
+  for how in intact missing other; do
+    inplace "inplace-$how-$branch" "$how" "$branch"
+    if [ "$how-$branch" = missing-entry ]; then
+      expect_line 'exit=0 runs=T.B results=T.A:local-cache,T.B:cached'
+      test_cmd cmp "$VARIANT_OLEAN" "$T/$OUT/A.olean"
+      observe "inplace-$how-$branch-again"
+      expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
+      repaired "inplace-$how-$branch"
+      continue
+    fi
+    expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
+    repaired "inplace-$how-$branch"
+    observe "inplace-$how-$branch-again"
+    expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
+  done
 done
 # The same with the usage cutoff on, which may keep a stale `T.B` (`kept`, no run) instead of compiling it: where the
 # importer is stale, only the exit status is checked here, and `observed.txt` keeps the observation for the comparison

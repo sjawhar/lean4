@@ -802,14 +802,23 @@ public def racyWindowNs (t : IO.FS.SystemTime) : Int :=
   else if t.sec % 2 == 0 then 2100000000
   else 1100000000
 
+/-- `racyFor` of the time `t` of a change (a status change, or for a cache entry, a modification: `racyForEntry`). -/
+public def racyForTime (t : IO.FS.SystemTime) : BaseIO Int := do
+  let .ok now ← Std.Time.Timestamp.now.toBaseIO | return racyWindowNs t
+  let changed : Int := t.sec * 1000000000 + t.nsec.toNat
+  return racyWindowNs t - (now.toNanosecondsSinceUnixEpoch.val - changed)
+
 /--
 How much longer the file `m` describes is racily clean (`racyWindowNs`), in nanoseconds: positive while its status
 changed within the window of now (or after now, by a skewed clock), else zero or less.
 -/
-public def racyFor (m : IO.FS.Metadata) : BaseIO Int := do
-  let .ok now ← Std.Time.Timestamp.now.toBaseIO | return racyWindowNs m.statusChanged
-  let changed : Int := m.statusChanged.sec * 1000000000 + m.statusChanged.nsec.toNat
-  return racyWindowNs m.statusChanged - (now.toNanosecondsSinceUnixEpoch.val - changed)
+public def racyFor (m : IO.FS.Metadata) : BaseIO Int := racyForTime m.statusChanged
+
+/--
+`racyFor` for a cache entry, whose state Lake keys by its modification time (`entryStat`: churn, the hard links and
+unlinks of trees that restore from the cache, moves its status-change time and link count): its modification time's.
+-/
+public def racyForEntry (m : IO.FS.Metadata) : BaseIO Int := racyForTime m.modified
 
 /-- Whether the file `m` describes is racily clean (`racyFor`). -/
 public def isRacy (m : IO.FS.Metadata) : BaseIO Bool := return (← racyFor m) > 0
@@ -821,20 +830,27 @@ same device, inode and state before and after, and its status not changed within
 at: a hard link to the file or an unlink of another link (another tree restoring from the same cache) moves its
 status-change time and costs one more read, not the object. `none` if no run saw the file at rest, or it is racy.
 -/
-@[specialize] public def withFileObj [Monad m] [MonadLiftT BaseIO m] (path : FilePath) (take : m α) :
-    m (α × Option FileObj) := do
+@[specialize] public def withFileObj [Monad m] [MonadLiftT BaseIO m] (path : FilePath) (take : m α)
+    (churn := false) : m (α × Option FileObj) := do
+  -- With `churn` (a cache entry), links and unlinks may land during the read: only the status-change time and link
+  -- count may move, and raciness is the modification time's (`racyForEntry`)
+  let same (x y : Option FileObj) : Bool := match x, y with
+    | some x, some y => if churn then x.sameIgnoringStatus y else x == y
+    | none, none => true
+    | _, _ => false
   let mut before ← fileObj? path
   let mut a ← take
   let mut after ← fileObj? path
   for _ in [0:2] do
-    if before == after then break
+    if same before after then break
     before := after
     a ← take
     after ← fileObj? path
   let some obj := after | return (a, none)
-  unless before == after do return (a, none)
+  unless same before after do return (a, none)
   let .ok m ← (path.metadata.toBaseIO : BaseIO _) | return (a, none)
-  if ((m.device, m.inode), stateOf m) != obj || (← (isRacy m : BaseIO Bool)) then return (a, none)
+  let racy ← (if churn then racyForEntry m else racyFor m : BaseIO Int)
+  if !same (some ((m.device, m.inode), stateOf m)) (some obj) || racy > 0 then return (a, none)
   return (a, some obj)
 
 /--
@@ -864,9 +880,9 @@ Reads `path` at rest (`withFileObj`) against the hash `hash`, as git's index loo
 changed. A file racily clean (`racyFor`) for at most 1.2 s more is read again once the window is past; one for longer
 (a file system with whole-second or coarser times, changed within its tick) is unsettled.
 -/
-public def readAtRest (path : FilePath) (hash : Hash) (text := false) : BaseIO AtRest := do
+public def readAtRest (path : FilePath) (hash : Hash) (text := false) (churn := false) : BaseIO AtRest := do
   for attempt in [0:2] do
-    let (bytes?, obj?) ← withFileObj path (readEntryBytes? path text |>.toBaseIO)
+    let (bytes?, obj?) ← withFileObj path (readEntryBytes? path text |>.toBaseIO) churn
     match bytes? with
     | .ok (some (_, h)) =>
       if h != hash then return .differs
@@ -875,7 +891,7 @@ public def readAtRest (path : FilePath) (hash : Hash) (text := false) : BaseIO A
     | .error _ => return .unreadable
     if attempt == 1 then break
     let .ok m ← path.metadata.toBaseIO | return .differs
-    let left ← racyFor m
+    let left ← if churn then racyForEntry m else racyFor m
     if left > 1200000000 then return .unsettled
     IO.sleep ((max left 0) / 1000000 + 5).toNat.toUInt32
   return .unsettled
@@ -912,8 +928,8 @@ public def storeEntryStat (entry : FilePath) (read? : Option FileObj) : BaseIO U
   let some read := read? | return
   let .ok m ← entry.metadata.toBaseIO | return
   unless read.sameIgnoringStatus ((m.device, m.inode), stateOf m) do return
-  -- A racily clean stat could stay the same through a rewrite within its tick (`isRacy`)
-  if ← isRacy m then return
+  -- A racily clean stat could stay the same through a rewrite within its modification time's tick (`racyForEntry`)
+  if (← racyForEntry m) > 0 then return
   let file := entryStatFile entry
   if let some dir := file.parent then discard <| (IO.FS.createDirAll dir).toBaseIO
   discard <| (IO.FS.writeFile file (entryStat m)).toBaseIO
@@ -937,8 +953,9 @@ in place with its size and modification time kept is a boundary.
 public def entryIntact (entry : FilePath) (hash : Hash) (text := false) : BaseIO EntryCheck := do
   let .ok m ← entry.metadata.toBaseIO | return .differs
   if let .ok stored ← (IO.FS.readFile (entryStatFile entry)).toBaseIO then
-    if stored == entryStat m && !(← isRacy m) then return .intact
-  match ← readAtRest entry hash text with
+    if stored == entryStat m && (← racyForEntry m) ≤ 0 then return .intact
+  -- Read under churn: another tree's links of the entry do not unsettle the read
+  match ← readAtRest entry hash text (churn := true) with
   | .same obj => storeEntryStat entry (some obj); return .intact
   | .differs => return .differs
   | .unreadable => return .unreadable
