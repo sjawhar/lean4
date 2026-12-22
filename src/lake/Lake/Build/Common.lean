@@ -17,6 +17,7 @@ public import Lake.Build.RemoteCache
 public import Lake.Build.Claim
 import Lake.Util.BuildSlots
 import Lean.Util.ModuleUsage.Basic
+import Lake.Util.Sha256
 
 /-! # Common Build Tools
 This file defines general utilities that abstract common
@@ -345,6 +346,11 @@ If so, replays the log of the trace if available.
   (oldTrace := depTrace.mtime)
 : JobM Bool := (·.isUpToDate) <$> savedTrace.replayIfUpToDate' info depTrace oldTrace
 
+@[inline] public def SavedTrace.hasInputHash (self : SavedTrace) (inputHash : Hash) : Bool :=
+  match self with
+  | .ok data => data.depHash == inputHash
+  | _ => false
+
 /--
 Returns `true` if the saved trace exists and its hash matches `inputHash`.
 
@@ -614,8 +620,9 @@ partial def quarantineAs (dir file : FilePath) (name : String) (n : Nat) : IO (O
 
 /--
 Moves `file` into the cache's quarantine directory as `<name>.<n>`, with the least `n` not yet
-taken, so an earlier quarantined file is never replaced. Returns the new path, or `none` if
-`file` no longer exists (e.g., another process quarantined it first).
+taken, so an earlier quarantined file is never replaced. Returns the new path, or `none` if the move
+found no file or directory: usually because `file` no longer exists (e.g., another process quarantined
+it first), but a quarantine directory removed meanwhile gives the same result.
 -/
 public def Cache.quarantine (cache : Cache) (file : FilePath) (name : String) : IO (Option FilePath) := do
   IO.FS.createDirAll cache.quarantineDir
@@ -624,13 +631,54 @@ public def Cache.quarantine (cache : Cache) (file : FilePath) (name : String) : 
 /-- Describes where `Cache.quarantine` moved a file, given its result. -/
 def describeMoved : Option FilePath → String
   | some dest => s!"moved it to: {dest}"
-  | none => "it was already moved away by another process"
+  | none => "moved nothing: the file or the quarantine directory was gone"
 
 /-- Describes the outcome of `Cache.quarantine`; a failure to quarantine is reported, not thrown. -/
 public def describeQuarantine (cache : Cache) (file : FilePath) (name : String) : BaseIO String := do
   match (← (cache.quarantine file name).toBaseIO) with
   | .ok moved => return describeMoved moved
   | .error e => return s!"could not move it into quarantine: {e}"
+
+/--
+Whether a directory entry named `file` may exist, without following a symbolic link as `FilePath.pathExists` does: only
+"no such file or directory" counts as absent, so a probe that fails otherwise does not skip a cleanup.
+-/
+public def entryExists (file : FilePath) : BaseIO Bool := do
+  return !((← file.symlinkMetadata.toBaseIO) matches .error (.noFileOrDirectory ..))
+
+/-- Removes the build output `file`, and describes what happened to it; a failure is reported, not thrown. -/
+def removeOutput (file : FilePath) : BaseIO String := do
+  match (← (removeFileIfExists file).toBaseIO) with
+  | .ok _ => return "removed it"
+  | .error e => return s!"could not remove it: {e}"
+
+/--
+Moves the build output `file` into the cache's quarantine directory as `describeQuarantine` does, or, where that fails,
+removes it (`removeOutput`). Describes what happened to it; a failure is reported, not thrown.
+-/
+def quarantineOutput (cache : Cache) (file : FilePath) (name : String) : BaseIO String := do
+  match (← (cache.quarantine file name).toBaseIO) with
+  | .ok (some dest) => return describeMoved (some dest)
+  | .ok none =>
+    -- `quarantineAs` also returns `none` when the quarantine directory went missing, so `file` can still be there.
+    if ← entryExists file then return s!"could not move it into quarantine; {← removeOutput file}"
+    return "it was already gone"
+  | .error e => return s!"could not move it into quarantine ({e}); {← removeOutput file}"
+
+/--
+Tries to take the build output `file`, which does not have the bytes it should, out of the build directory: into the
+quarantine of `cache?`, if set (`quarantineOutput`), else by removing it (`removeOutput`). Separately, it tries to remove
+`file`'s `.hash` file. Describes what happened; neither step throws, and a failure of one does not skip the other. It
+acts on the path, so it takes for granted that no other process writes `file` meanwhile.
+-/
+public def discardOutput (cache? : Option Cache) (file : FilePath) (name : String) : BaseIO String := do
+  let unhashed ← match (← (clearFileHash file).toBaseIO) with
+    | .ok _ => pure ""
+    | .error e => pure s!"; could not remove its hash file: {e}"
+  let moved ← match cache? with
+    | some cache => quarantineOutput cache file name
+    | none => removeOutput file
+  return moved ++ unhashed
 
 /-- Hashes `bytes` as `computeFileHash` does; text that is not valid UTF-8 has no hash. -/
 def hashBytes? (bytes : ByteArray) (text : Bool) : Option Hash :=
@@ -684,10 +732,10 @@ normalized line endings if `text`.
 A file that already has the entry's name is kept if it is `file` itself (e.g., `file` was restored
 from the entry as a hard link) or has the artifact's hash, or if it cannot be read. When it has the
 artifact's hash and is another file (another module's output with the same bytes, such as a read
-record, `Lake.ModuleReads`, which many modules share), `file` is replaced by a hard link to it
-(`linkToEntry`), so that each output is the cache's entry, as the outputs stamp requires
-(`Module.unchangedOutputs?`). Any other file there (e.g., the first part of the output, left by a
-write that stopped part way) is moved into the quarantine directory, with a warning, and replaced.
+record, `Lake.ModuleReads`, which many modules share), `relink` tries to replace the unpinned binary output with a
+hard link to it (`linkToEntry`), as the outputs stamp requires (`Module.unchangedOutputs?`). Text outputs can have
+different line endings, and a pinned save must not replace its pin. Any other file there (e.g., the first part of the
+output, left by a write that stopped part way) is moved into the quarantine directory, with a warning, and replaced.
 Without this, the build would map its input to those bytes, and every later restore would serve
 them. If that file cannot be moved, the insert fails, where a restore only reports it
 (`describeQuarantine`): the file would keep the entry's name, and the build would map its input to
@@ -697,7 +745,8 @@ A new binary entry is a hard link to `file` where the file system allows it. A t
 written, because its normalized bytes can differ from those of `file` (e.g., in line endings).
 Entries are written by `writeBinFileIfNew`, so an entry's name never holds part of a file.
 
-Returns whether the entry exists afterwards. Where a hard link into the cache fails (other than for
+Returns `some true` when the entry is the saved inode and already has its mode, `some false` when the caller must
+set the entry's mode, and `none` when there is no entry. Where a hard link into the cache fails (other than for
 an existing file), nothing publishes a whole entry without replacing a file, so this caches nothing
 and logs that at the verbose level; the build goes on with `file`. A hard link that fails because
 the file system cannot hard-link (`cannotHardLink`, i.e., `EPERM`) is remembered for the cache's
@@ -705,50 +754,54 @@ artifact directory (`noHardLinkDirs`): later inserts into it in this process try
 write no temporary copy (which could not be linked either). Another error of a hard link of `file`
 (e.g., `EACCES` for a directory that Lake cannot write to, or `EXDEV` for a cache on another file
 system) goes on to the temporary copy, whose write reports an error that prevents it.
+
+Messages name `file` as `shown`: a pinned save (`withPinnedFile`, `withLinkedFile`) passes the build output's path, not
+the private name that it saves from.
 -/
 def Cache.insertEntry
   (cache : Cache) (descr : ArtifactDescr) (file : FilePath) (bytes : ByteArray) (text : Bool)
-: LogIO Bool := do
+  (shown := file) (relink := false)
+: LogIO (Option Bool) := do
   let entry := cache.artifactDir / descr.relPath
   if (← entry.pathExists) then
     if (← (file.isSameFile entry).toBaseIO) matches .ok true then
-      return true
+      return some true
     match (← (IO.FS.readBinFile entry).toBaseIO) with
     | .ok held =>
       if hashBytes? held text == some descr.hash then
-        -- A text entry holds normalized bytes, which can differ from `file`'s
-        unless text do linkToEntry entry file
-        return true
+        if relink && !text then linkToEntry entry file
+        return some false
       match (← (cache.quarantine entry descr.relPath.toString).toBaseIO) with
       | .ok moved =>
         logWarning s!"{entry}: cached artifact does not match its content hash; \
-          {describeMoved moved}; caching {file} in its place"
+          {describeMoved moved}; caching {shown} in its place"
       | .error e =>
         error s!"failed to cache artifact: {entry}: cached artifact does not match its content \
           hash, and it could not be moved into quarantine: {e}"
     | .error (.noFileOrDirectory ..) => pure () -- removed since, e.g., by a garbage collection
-    | .error _ => return true
+    | .error _ => return some false
   else
     cacheIO <| createParentDirs entry
   if let some (_, e) := (← noHardLinkDirs.get).find? (·.1 == cache.artifactDir) then
     logVerbose s!"{entry}: not cached: the cache's file system did not hard-link an earlier \
       entry: {e}"
-    return false
-  let linked : Except IO.Error Unit ← cacheIO do
+    return none
+  let linked : Except IO.Error Bool ← cacheIO do
     unless text do
       match (← (IO.FS.hardLink file entry).toBaseIO) with
-      | .ok _ | .error (.alreadyExists ..) => return .ok ()
+      | .ok _ => return .ok true
+      | .error (.alreadyExists ..) => return .ok false
       | .error e =>
         -- The file system cannot hard-link, so the temporary copy cannot be linked either
         if cannotHardLink e then return .error e
-    writeBinFileIfNew entry bytes
+    return (← writeBinFileIfNew entry bytes).map fun _ => false
   match linked with
-  | .ok _ => return true
+  | .ok same => return some same
   | .error e =>
     if cannotHardLink e then
       noHardLinkDirs.modify (·.push (cache.artifactDir, e))
     logVerbose s!"{entry}: not cached: the cache's file system did not hard-link the entry: {e}"
-    return false
+    return none
 
 /--
 Returns the bytes that the cache entry of `file` holds (its contents, with normalized line endings
@@ -794,30 +847,164 @@ public def entryId? (file entry : FilePath) : BaseIO (Option (UInt64 × UInt64))
   let e ← fileId? entry
   return if e.isSome && (← fileId? file) == e then e else none
 
+/-- How a save of a build output takes the file that it saves (`Cache.saveArtifactIfMatches`). -/
+public inductive SavePin where
+  /-- The file at the output's path, read and linked into the cache by that path. -/
+  | unpinned
+  /--
+  The file that has the output's path when the save starts, renamed to a private name for the save
+  (`withPinnedFile`). The path is missing for the few microseconds of the save, so this is for the outputs of the
+  job's own service action, which no other Lake job reads meanwhile.
+  -/
+  | rename
+  /--
+  The file that has the output's path when the save starts, hard-linked to a private name for the save
+  (`withLinkedFile`); if the path names another file after the save, that file must have the saved bytes. This is
+  for outputs that another Lake job can look for during the save: a promotion's, a lazy fetch's and a replay's.
+  -/
+  | link
+  deriving Inhabited, BEq
+
 /--
-Like `Cache.saveArtifact`, but if `expected?` is a hash that `file`'s contents do not have,
-caches nothing, leaves `file` and its `.hash` untouched, and returns `file`'s actual hash (`none`
-for text that is not valid UTF-8, which has no hash).
+Runs `save` on the file at `file` under a new name of this process in its directory (`uniqueTmpPath`), to which it
+renames `file` first; then hard-links that file back to `file` and removes the new name, also when `save` fails. A
+writer that replaces `file` after the rename makes a new file there, so `save` reads, and links into the cache, only
+the file that had the name when the rename took it. Returns `none` if no file had the name, else `save`'s result and
+whether `file` names the saved file again: not if another file took the name meanwhile, which stays there. Where the
+build directory cannot hard-link, the file goes back by a rename if no file has the name, which is not one step.
+
+It does not stop a write into the saved file through a handle opened before the rename, nor one after the save,
+through `file` or the cache entry, which is the same file where the cache hard-links: the read-only mode that a save
+gives it stops only a writer that opens it for writing without being root or changing the mode first.
+-/
+def withPinnedFile (file : FilePath) (save : FilePath → LogIO α) : LogIO (Option (α × Bool)) := do
+  let pinned ← cacheIO <| uniqueTmpPath file
+  match ← (IO.FS.rename file pinned).toBaseIO with
+  | .ok _ => pure ()
+  | .error (.noFileOrDirectory ..) => return none
+  | .error e => error s!"failed to cache artifact: {e}"
+  let a ← try save pinned catch e => do
+    discard <| unpin pinned
+    throw e
+  return some (a, ← unpin pinned)
+where
+  unpin (pinned : FilePath) : BaseIO Bool := do
+    let back ← match ← (IO.FS.hardLink pinned file).toBaseIO with
+      | .ok _ => pure true
+      | .error (.alreadyExists ..) => pure false
+      | .error _ =>
+        if ← file.pathExists then pure false else
+          pure ((← (IO.FS.rename pinned file).toBaseIO) matches .ok _)
+    discard <| (removeFileIfExists pinned).toBaseIO
+    return back
+
+/--
+Runs `save` on a hard link of `file` under a new name of this process in its directory (`uniqueTmpPath`), and removes
+that name after, also when `save` fails. A writer that replaces `file` meanwhile does not change the file that `save`
+reads and links into the cache, while `file` keeps a file all along, unlike with `withPinnedFile`: another job that
+fetches the same output meanwhile neither finds the name free nor counts as a replacement. Returns `none` if no file
+had the name, else `save`'s result and whether `file` still names the saved file after it. Where the build directory
+cannot hard-link, `save` runs on `file` itself.
+
+A write into the saved file, which is also the cache entry where the cache hard-links, is not stopped: one through a
+handle opened before the link, or through `file` after `save` read it.
+-/
+def withLinkedFile (file : FilePath) (save : FilePath → LogIO α) : LogIO (Option (α × Bool)) := do
+  let linked ← cacheIO <| uniqueTmpPath file
+  match ← (IO.FS.hardLink file linked).toBaseIO with
+  | .ok _ => pure ()
+  | .error (.noFileOrDirectory ..) => return none
+  | .error _ => return some (← save file, true)
+  let a ← try save linked catch e => do
+    discard <| (removeFileIfExists linked).toBaseIO
+    throw e
+  let same := (← (file.isSameFile linked).toBaseIO) matches .ok true
+  discard <| (removeFileIfExists linked).toBaseIO
+  return some (a, same)
+
+public def RemoteExec.RecordOutput.matchesBytes (out : RemoteExec.RecordOutput) (bytes : ByteArray) : Bool :=
+  bytes.size == out.digest.size && (sha256Bytes bytes).hex == out.digest.hash
+
+/--
+The bytes of `file`, read once, and their Lake hash, if they have the digest of `out`, an output of the build service;
+`none` if they do not, or the file is missing.
+-/
+public def serviceOutputBytes? (file : FilePath) (out : RemoteExec.RecordOutput) :
+    IO (Option (ByteArray × Hash)) := do
+  let bytes ← try IO.FS.readBinFile file catch
+    | .noFileOrDirectory .. => return none
+    | e => throw e
+  return if out.matchesBytes bytes then some (bytes, Hash.ofByteArray bytes) else none
+
+/--
+Like `Cache.saveArtifact`, but if `expected?` is a hash that `file`'s contents do not have, or `digest?` is an output
+of the build service whose digest they do not have, caches nothing, leaves `file` and its `.hash` untouched, and
+returns what it found instead: `got <hash>`, `got not UTF-8 text` for text that is not valid UTF-8, which has no hash,
+or that the bytes do not have the digest.
+
+`pin` says how the save takes the file (`SavePin`). With a pin, the bytes that it hashes and links into the cache are
+those of the file that had the name `file` when the save started. With `.rename`, another file that took the name
+meanwhile is a mismatch, although the cache may then hold the saved file's bytes; with `.link`, it is one only if it
+does not have the saved bytes. A `file` that already is the cache entry of `expected?` is not pinned: its save links
+nothing new into the cache.
 -/
 public def Cache.saveArtifactIfMatches
   (cache : Cache) (file : FilePath) (expected? : Option Hash)
-  (ext := "art") (text exe useLocalFile := false) (writeHash := true)
-: LogIO (Except (Option Hash) Artifact) := do
-  let (some (bytes, hash), fileId) ← withFileId file (cacheIO <| readEntryBytes? file text)
-    | if expected?.isSome then return .error none else
-        error s!"failed to cache artifact: Tried to read file '{file}' containing non UTF-8 data."
-  if let some expected := expected? then
-    if hash != expected then return .error (some hash)
-  let descr := artifactWithExt hash ext
-  let cacheFile := cache.artifactDir / descr.relPath
+  (ext := "art") (text exe useLocalFile := false) (writeHash := true) (pin := SavePin.unpinned)
+  (digest? : Option RemoteExec.RecordOutput := none)
+: LogIO (Except String Artifact) := do
   -- make the local file unwritable where possible to discourage users from
   -- writing to such paths as this can corrupt the cache if the file is hard linked
-  let r := {read := true, write := false, execution := exe && !text}
-  cacheIO <| setAccessRightsIfChanged file ⟨r, r, r⟩
-  let cached ← cache.insertEntry descr file bytes text
+  let r : IO.AccessRight := {read := true, write := false, execution := exe && !text}
+  let mismatch? (bytes : ByteArray) (hash : Hash) : Option String :=
+    if expected?.any (hash != ·) then some s!"got {hash}"
+    else if digest?.any (!·.matchesBytes bytes) then some "but its bytes do not have the build service's digest"
+    else none
+  let insert (relink : Bool) (src : FilePath) :
+      LogIO (Except String (ArtifactDescr × Option Bool × Option (UInt64 × UInt64))) := do
+    let (some (bytes, hash), id?) ← withFileId src (cacheIO <| readEntryBytes? src text)
+      | if expected?.isSome then return .error "got not UTF-8 text" else
+          error s!"failed to cache artifact: Tried to read file '{file}' containing non UTF-8 data."
+    if let some why := mismatch? bytes hash then return .error why
+    let descr := artifactWithExt hash ext
+    cacheIO <| setAccessRightsIfChanged src ⟨r, r, r⟩
+    return .ok (descr, ← cache.insertEntry descr src bytes text (shown := file) (relink := relink), id?)
+  let removed := "but it was removed while Lake saved it"
+  let replaced := "but another file replaced it while Lake saved it"
+  -- Renaming or linking a file changes its status-change time, under which the usage cutoff's digest log keeps its
+  -- records
+  let pin ← match pin, expected? with
+    | .unpinned, _ | _, none => pure pin
+    | _, some expected =>
+      let entry := cache.artifactDir / artifactPath expected ext
+      pure <| if (← (file.isSameFile entry).toBaseIO) matches .ok true then SavePin.unpinned else pin
+  let inserted : Except String (ArtifactDescr × Option Bool × Option (UInt64 × UInt64)) ← match pin with
+    | .unpinned => insert true file
+    | .rename =>
+      match ← withPinnedFile file (insert false) with
+      | none => pure (.error removed)
+      | some (.ok _, false) => pure (.error replaced)
+      | some (inserted, _) => pure inserted
+    | .link =>
+      match ← withLinkedFile file (insert false) with
+      | none => pure (.error removed)
+      | some (.ok (descr, entry?, _), false) => do
+        let (.ok (some (bytes, hash)), id?) ← withFileId file (readEntryBytes? file text).toBaseIO
+          | pure (.error replaced)
+        if hash == descr.hash && (mismatch? bytes hash).isNone then
+          pure (.ok (descr, entry?, id?))
+        else
+          pure (.error replaced)
+      | some (inserted, _) => pure inserted
+  let (descr, entry?, fileId) ← match inserted with
+    | .ok inserted => pure inserted
+    | .error why => return .error why
+  let cached := entry?.isSome
+  let cacheFile := cache.artifactDir / descr.relPath
   cacheIO do
-    if cached then setAccessRightsIfChanged cacheFile ⟨r, r, r⟩
-    if writeHash then writeFileHash file hash
+    -- An entry that is the saved file itself got its mode in `insert`
+    if entry? == some false then setAccessRightsIfChanged cacheFile ⟨r, r, r⟩
+    if writeHash then writeFileHash file descr.hash
   let mtime ← cacheIO <| getMTime (if cached then cacheFile else file)
   let path := if useLocalFile || !cached then file else cacheFile
   -- The cache entry holds the bytes its name records; `file`, those it had when read while it is still that object.
@@ -826,6 +1013,61 @@ public def Cache.saveArtifactIfMatches
     else if (← fileId? file) == fileId then pure fileId
     else entryId? file cacheFile
   return .ok {descr, name := file.toString, path, mtime, cacheSkipped := !cached, id?}
+
+/--
+Records a fetched blob's Lake hash, and saves its bytes if a cache is writable. Returns whether the file's bytes, Lake
+hash and executable bit are those of `out` and `descr`. With a cache, these are the bytes and mode of the file that had
+the name `file` when the save started (`withLinkedFile`), and of the file that has the name after the save if that is
+another one.
+-/
+public def saveMaterializedArtifact (cache? : Option Cache) (out : RemoteExec.RecordOutput)
+    (file : FilePath) (descr : ArtifactDescr) (writeHash := true) : JobM Bool := do
+  let r : IO.AccessRight := {read := true, write := false, execution := out.executable}
+  let check (src : FilePath) : IO (Option ByteArray) := do
+    let bytes ← IO.FS.readBinFile src
+    unless out.matchesBytes bytes && Hash.ofByteArray bytes == descr.hash do return none
+    let some mode ← ModuleUsage.fileMode src | return none
+    unless (mode &&& 0o111 != 0) == out.executable do return none
+    return some bytes
+  let save (src : FilePath) : LogIO Bool := do
+    let some bytes ← check src | return false
+    if let some cache := cache? then
+      cacheIO <| setAccessRightsIfChanged src ⟨r, r, r⟩
+      -- An entry that is `src` itself got its mode above
+      if (← cache.insertEntry descr src bytes false (shown := file)) == some false then
+        cacheIO <| setAccessRightsIfChanged (cache.artifactDir / descr.relPath) ⟨r, r, r⟩
+    return true
+  let matched ← if cache?.isSome then
+      match ← withLinkedFile file save with
+      | some (matched, true) => pure matched
+      | some (matched, false) => pure (matched && ((← (check file).toBaseIO) matches .ok (some _)))
+      | none => pure false
+    else save file
+  if matched && writeHash then writeFileHash file descr.hash
+  return matched
+/-- Link a service output from Lake's cache only after checking the exact inode being restored. -/
+public def Cache.restoreServiceOutput (cache : Cache) (out : RemoteExec.RecordOutput)
+    (descr : ArtifactDescr) (file : FilePath) : JobM Bool := do
+  let entry := cache.artifactDir / descr.relPath
+  unless ← entry.pathExists do return false
+  createParentDirs file
+  let tmp ← uniqueTmpPath file
+  match ← (IO.FS.hardLink entry tmp).toBaseIO with
+  | .error (.noFileOrDirectory ..) => return false
+  | .error err => error s!"cannot restore shared service output {file} from {entry}: {err}"
+  | .ok _ => pure ()
+  try
+    let some (_, hash) ← serviceOutputBytes? tmp out | return false
+    let some mode ← ModuleUsage.fileMode tmp | return false
+    unless hash == descr.hash && ((mode &&& 0o111 != 0) == out.executable) do return false
+    let r : IO.AccessRight := {read := true, write := false, execution := out.executable}
+    setAccessRightsIfChanged tmp ⟨r, r, r⟩
+    IO.FS.rename tmp file
+    writeFileHash file descr.hash
+    return true
+  finally
+    removeFileIfExists tmp
+
 
 /--
 Copies `file` to the Lake cache with the file extension `ext`, and
@@ -859,24 +1101,22 @@ public def cacheArtifact
 Caches `file` like `cacheArtifact`, unless its contents no longer hash to `expected`, the hash
 recorded for it when it was built or packed. Such a file changed after that, e.g., it is a hard
 link to a cache entry that was corrupted in place, and caching it would publish the corrupt bytes
-under a fresh hash. On such a mismatch, this caches nothing, moves `file` into the cache's
-quarantine directory, logs a warning (naming `owner?`, if set), and returns `none`, so that the
-caller rebuilds `file`.
+under a fresh hash. On such a mismatch, this caches nothing, tries to take `file` out of the build directory
+(`discardOutput`), logs a warning (naming `owner?`, if set, and ending with `next`, what the caller does then), and
+returns `none`. `pin` says how the save takes the file (see `Cache.saveArtifactIfMatches`).
 -/
 public def recacheArtifact?
   (owner? : Option String) (file : FilePath) (expected : Hash)
-  (ext := "art") (text exe useLocalFile := false)
+  (ext := "art") (text exe useLocalFile := false) (pin := SavePin.unpinned) (next := "rebuilding")
 : JobM (Option Artifact) := do
   let cache ← getLakeCache
-  match (← cache.saveArtifactIfMatches file expected ext text exe useLocalFile) with
+  match (← cache.saveArtifactIfMatches file expected ext text exe useLocalFile (pin := pin)) with
   | .ok art => return some art
-  | .error actual? =>
-    clearFileHash file
-    let moved ← describeQuarantine cache file (artifactPath expected ext).toString
+  | .error found =>
+    let moved ← discardOutput (some cache) file (artifactPath expected ext).toString
     let pre := match owner? with | some owner => s!"{owner}: " | none => ""
-    let actual := match actual? with | some hash => hash.toString | none => "not UTF-8 text"
     logWarning s!"{pre}build output {file} does not match its trace \
-      (expected {expected}, got {actual}); {moved}, rebuilding"
+      (expected {expected}, {found}); {moved}, {next}"
     return none
 
 /-- **For internal use only.** -/
@@ -924,7 +1164,8 @@ nothing unless `LAKE_REMOTE_CACHE` names a service) and replaces the local one.
     logVerbose msg
   let resolve (out : CacheOutput) (fromRemoteCache : Bool) : JobM (Option (CacheHit α)) := do
     try
-      let localOut := if remoteRead || out.service?.isNone then out else CacheOutput.ofData out.data
+      let localOut := if remoteRead || out.service?.isNone then out else
+        CacheOutput.ofData out.data out.remote?
       let arts ← resolveOutputs localOut
       let hit : CacheHit α :=
         {arts, log := out.log?.getD {}, remote? := out.remote?, fromArchive := out.fromArchive, fromRemoteCache}
@@ -971,7 +1212,7 @@ exists.
     if data.depHash == inputHash then
       if let some out := data.outputs? then
         try
-          let arts ← resolveOutputs (.ofData out)
+          let arts ← resolveOutputs (CacheOutput.ofData out data.remote?)
           if (← pkg.isArtifactCacheWritable) then
             let act := (← getLakeCache).writeOutputs pkg.cacheScope inputHash out
               (log := data.log) (remote? := data.remote?) (fromArchive := data.fromArchive) (overwrite := false)
@@ -1005,6 +1246,7 @@ public def resolveArtifact
   (descr : ArtifactDescr)
   (service? : Option CacheServiceName) (scope? : Option CacheServiceScope) (exe := false)
   (sha256? : Option Sha256Map := none)
+  (held? : Option RemoteExec.RecordOutput := none)
 : JobM Artifact := do
   let ws ← getWorkspace
   let path := ws.lakeCache.artifactDir / descr.relPath
@@ -1013,7 +1255,10 @@ public def resolveArtifact
   | .ok mtime =>
     return {descr, path, mtime, id? := ← fileId? path}
   | .error (.noFileOrDirectory ..) => withLogErrorPos do
-    -- we redownload artifacts on any error
+    if let some held := held? then
+      if ws.lakeEnv.remoteExec?.isSome then
+        return {descr, path, mtime := 0, held? := some held}
+    -- Only a missing local entry can be held or downloaded.
     if let some serviceName := service? then
       if let some service := ws.findCacheService? serviceName.toString then
         let some scope := scope?
@@ -1126,9 +1371,8 @@ it is moved into the cache's quarantine directory, with a warning; if the link f
 stays as it is, and if its rename fails, `file` stays with the entry's mode); if it does not, it
 was changed after it was produced, and it is replaced by the cache entry, with a warning.
 
-To restore `file`, the function attempts to create it as hard link to the artifact. If this fails
-(e.g., because the artifact and path are on differets drives and/or file systems), falls back to
-copying the artifact to the new path.
+Try a hard link first, then copy when the files cannot be linked. A cache entry removed before
+either can read it is a miss, not a restore error.
 
 With `writeHash := false`, no `.hash` file is written for `file` (as for `Cache.saveArtifact`).
 
@@ -1139,14 +1383,15 @@ keyed by it (`Lake.Module.recordImportIds`), so a copy without one would leave e
 
 **For internal use.**
 -/
-public def restoreArtifact
+public def restoreArtifact?
   (file : FilePath) (art : Artifact) (exe text := false) (writeHash := true)
-: JobM Artifact := do
+: JobM (Option Artifact) := do
+  if art.held?.isSome then return some (art.useLocalFile file)
   let isEntry ← if art.path == file then file.pathExists else
     (· matches .ok true) <$> (file.isSameFile art.path).toBaseIO
   if isEntry then
-    if art.path == file then return {art.useLocalFile file with id? := art.id?}
-    return {art.useLocalFile file with id? := ← entryId? file art.path}
+    if art.path == file then return some {art.useLocalFile file with id? := art.id?}
+    return some {art.useLocalFile file with id? := ← entryId? file art.path}
   -- The identity of `file` where it is the entry; else that of the object whose bytes `fid?` hashed, if it still is
   let idOf (fid? : Option (UInt64 × UInt64)) : BaseIO (Option (UInt64 × UInt64)) := do
     if let some e ← entryId? file art.path then return some e
@@ -1184,7 +1429,7 @@ public def restoreArtifact
         logWarning s!"{art.path}: could not read the cache entry to link {file} to it; \
           keeping the file: {e}"
       if writeHash then writeFileHash file art.hash
-      return {art.useLocalFile file with id? := ← idOf fid?}
+      return some {art.useLocalFile file with id? := ← idOf fid?}
     logWarning s!"{file}: does not match the cache entry its trace names; restoring the entry\
       \n  cache entry: {art.path}"
     removeFileIfExists file
@@ -1194,7 +1439,11 @@ public def restoreArtifact
   let mut copied? : Option (UInt64 × UInt64) := none
   if let .error e ← (IO.FS.hardLink art.path file).toBaseIO then
     logVerbose s!"could not hard link artifact, copying from cache instead; error: {e}"
-    copyFile art.path file
+    match ← (copyFile art.path file).toBaseIO with
+    | .ok _ => pure ()
+    | .error e@(.noFileOrDirectory path ..) =>
+      if path == art.path.toString then return none else error e.toString
+    | .error e => error e.toString
     let (bytes, fid?) ← withFileId file (IO.FS.readBinFile file)
     copied? := if hashBytes? bytes text == some art.hash then fid? else none
     -- make the local file unwritable where possible to discourage users from
@@ -1208,7 +1457,15 @@ public def restoreArtifact
     setAccessRightsIfChanged file ⟨r, r, r⟩
   logVerbose s!"restored artifact from cache to: {file}"
   if writeHash then writeFileHash file art.hash
-  return {art.useLocalFile file with id? := ← idOf copied?}
+  return some {art.useLocalFile file with id? := ← idOf copied?}
+
+/-- Restore an artifact for a caller that has no build with which to replace a missing entry. -/
+public def restoreArtifact
+  (file : FilePath) (art : Artifact) (exe text := false) (writeHash := true)
+: JobM Artifact := do
+  let some restored ← restoreArtifact? file art exe text writeHash
+    | error s!"cache entry disappeared while restoring {file}: {art.path}"
+  return restored
 
 /-- **For internal use only.** -/
 @[inline] public def Internal.getOutputsRef? [Functor m] [MonadBuild m] (pkg : Package) : m (Option CacheRef) :=
@@ -1261,13 +1518,12 @@ public def buildArtifactUnlessUpToDate
           getArtifacts? inputHash savedTrace pkg target none remoteRead
         | return none
       let art := hit.arts
+      unless savedTrace.hasInputHash inputHash do removeFileIfExists file
+      let some restored ← if restore then restoreArtifact? file art exe text else pure (some art)
+        | return none
       unless (← savedTrace.replayCachedIfUpToDate inputHash) do
-        removeFileIfExists file
         writeFetchTrace traceFile inputHash (toJson art.descr) hit.log (remote? := hit.remote?)
-      if restore then
-        some <$> restoreArtifact file art exe text
-      else
-        return some art
+      return some restored
     let art ← id do
       if (← pkg.isArtifactCacheWritable) then
         let restore := restore || (← pkg.restoreAllArtifacts)
@@ -1385,28 +1641,39 @@ public def restoreServiceArtifact?
       getArtifacts? inputHash savedTrace pkg target none (remoteRead := false)
     | return none
   let some record := hit.remote? | return none
+  unless savedTrace.hasInputHash inputHash do removeFileIfExists file
+  let some art ← restoreArtifact? file hit.arts (record.executable recordExt) | return none
   unless (← savedTrace.replayCachedIfUpToDate inputHash) do
-    removeFileIfExists file
-    writeFetchTrace traceFile inputHash (toJson hit.arts.descr) hit.log (remote? := record)
-  return some (← restoreArtifact file hit.arts (record.executable recordExt), record)
+    writeFetchTrace traceFile inputHash (toJson art.descr) hit.log (remote? := record)
+  return some (art, record)
 
 /--
 **For internal use only.**
-Saves `file`, a native artifact of service mode, to the Lake cache as `buildArtifactUnlessUpToDate` saves a build's
-artifact, with the build's `log` and the service record `record?` of the file in its cache entry: `none` when no service
-action made the file (a local build did), so the cache entry keeps no record. The artifact keeps the path `file` and
-the executable bit `exe`. Without a writable Lake cache, it is only computed.
+Saves `file`, the output `out` of a service action whose record is `record`, to the Lake cache as
+`buildArtifactUnlessUpToDate` saves a build's artifact, with the build's `log` and `record` in its cache entry, taking
+the file as `pin` says (`Cache.saveArtifactIfMatches`). The artifact keeps the path `file`. Its bytes must have
+`expected?`, the hash that Lake took of them when it checked them against `out`'s digest, or without one, that digest.
+Without a writable Lake cache, a file with no `expected?` is checked and hashed. Returns the artifact, or what the file
+held instead.
 -/
-public def cacheServiceArtifact
-  (pkg : Package) (inputHash : Hash) (file : FilePath) (ext : String) (exe : Bool)
-  (record? : Option RemoteExec.Record) (log : Log)
-: JobM Artifact := do
+public def saveServiceArtifact?
+  (pkg : Package) (inputHash : Hash) (file : FilePath) (ext : String) (out : RemoteExec.RecordOutput)
+  (record : RemoteExec.Record) (log : Log) (pin : SavePin) (expected? : Option Hash := none)
+: JobM (Except String Artifact) := do
   unless (← pkg.isArtifactCacheWritable) do
-    return ← computeArtifact file ext
-  let art ← cacheArtifact file ext (exe := exe) (useLocalFile := true)
-  unless art.cacheSkipped do
-    (← getLakeCache).writeOutputs pkg.cacheScope inputHash art.descr (log := log) (remote? := record?)
-  return art
+    if expected?.isSome then return .ok (← computeArtifact file ext)
+    let (some (_, hash), id?) ← withFileId file (serviceOutputBytes? file out)
+      | return .error "but its bytes do not have the build service's digest"
+    return .ok (← computeArtifactOfHash file hash ext id?)
+  let cache ← getLakeCache
+  let digest? := if expected?.isSome then none else some out
+  match ← cache.saveArtifactIfMatches file expected? ext (exe := out.executable) (useLocalFile := true) (pin := pin)
+      (digest? := digest?) with
+  | .ok art =>
+    unless art.cacheSkipped do
+      cache.writeOutputs pkg.cacheScope inputHash art.descr (log := log) (remote? := some record)
+    return .ok art
+  | .error found => return .error found
 
 /--
 **For internal use only.**
@@ -1415,17 +1682,27 @@ The artifact of `file`, whose saved trace is up to date with `inputHash` and des
 none), with the executable bit that the record gives its output `recordExt`, as `buildArtifactUnlessUpToDate`
 replays an up-to-date artifact: with a writable Lake cache, from the cache entry that the trace names
 (`getArtifactsUsingTrace?`, which writes the input's cache entry only if it is missing). When the cache holds no such
-entry, or is not writable, as `cacheServiceArtifact` saves `file` under `ext` with the trace's log.
+entry, `file` is saved under `ext` with the trace's log and record, if it still has the hash that the trace records:
+else it is quarantined, with a warning that names `target`, and the result is `none` (`recacheArtifact?` with the link
+pin, because another job can read the file during the save). Without a writable Lake cache, it is only computed.
 -/
 public def replayServiceArtifact
-  (pkg : Package) (inputHash : Hash) (savedTrace : SavedTrace) (file : FilePath) (ext recordExt : String)
-: JobM (Artifact × Option RemoteExec.Record) := do
+  (pkg : Package) (inputHash : Hash) (savedTrace : SavedTrace) (target : String) (file : FilePath)
+  (ext recordExt : String)
+: JobM (Option (Artifact × Option RemoteExec.Record)) := do
   let record? := savedTrace.remote?
   let exe := record?.any (·.executable recordExt)
-  if (← pkg.isArtifactCacheWritable) then
-    if let some (art : XArtifact exe) ← getArtifactsUsingTrace? inputHash savedTrace pkg then
-      return (← restoreArtifact file art exe, record?)
-  return (← cacheServiceArtifact pkg inputHash file ext exe record? savedTrace.log, record?)
+  unless (← pkg.isArtifactCacheWritable) do
+    return some (← computeArtifact file ext, record?)
+  if let some (art : XArtifact exe) ← getArtifactsUsingTrace? inputHash savedTrace pkg then
+    if let some restored ← restoreArtifact? file art exe then
+      return some (restored, record?)
+  let some descr := savedTrace.artifactDescr? | return none
+  let some art ← recacheArtifact? (some target) file descr.hash ext (exe := exe) (useLocalFile := true) (pin := .link)
+    | return none
+  unless art.cacheSkipped do
+    (← getLakeCache).writeOutputs pkg.cacheScope inputHash art.descr (log := savedTrace.log) (remote? := record?)
+  return some (art, record?)
 
 /--
 Build `file` using `build` after `dep` completes if the dependency's
@@ -1444,6 +1721,14 @@ If `text := true`, `file` is handled as a text file rather than a binary file.
 
 /-! ## Common Builds -/
 
+private def noteStagedFile (path : FilePath) : JobM Unit := do
+  if (← getLakeEnv).remoteExec?.isSome then
+    let mode := (← Lean.ModuleUsage.fileMode path).getD 0
+    let executable := (mode &&& 0x49) != 0
+    modifyTrace fun t =>
+      let trace := t.mix (BuildTrace.ofHash (Hash.ofHashable executable) "executable")
+      {trace with stagedInput? := some (.file path executable)}
+
 /--
 A build job for a binary file that is expected to already exist (e.g., a data blob).
 
@@ -1451,6 +1736,7 @@ Any byte difference in a binary file will trigger a rebuild of its dependents.
 -/
 public def inputBinFile (path : FilePath) : SpawnM (Job FilePath) := Job.async do
   setTrace (← computeTrace path)
+  noteStagedFile path
   return path
 
 /--
@@ -1460,6 +1746,7 @@ Text file traces have normalized line endings to avoid unnecessary rebuilds acro
 -/
 public def inputTextFile (path : FilePath) : SpawnM (Job FilePath) := Job.async do
   setTrace (← computeTrace (TextFilePath.mk path))
+  noteStagedFile path
   return path
 
 /--
@@ -1498,8 +1785,15 @@ public def inputDir
     let files ← ps.mapM (inputFile · text)
     let root := path.toString.push System.FilePath.pathSeparator
     let names := ps.map fun p => (p.toString.dropPrefix root).toString
+    let remote := (← getLakeEnv).remoteExec?.isSome
     (Job.collectArray files (traceCaption := path.toString)).mapM (sync := true) fun ps => do
       addPureTrace names "files"
+      if remote then
+        modifyTrace fun t =>
+          let inputs := t.stagedInputs.filterMap fun
+            | .file path mode => some (path, mode)
+            | .directory .. => none
+          {t with stagedInput? := some (.directory path inputs)}
       return ps
 
 /-- Mixes the variables that `LAKE_CC_ENV` gives every native compile and link (`ccEnv`) into the current job's trace. -/
@@ -1621,6 +1915,7 @@ public def Internal.buildLeanO
   (weakArgs traceArgs : Array String := #[])
   (leanIncludeDir? : Option (FilePath × BuildTrace) := none)
   (srcName? : Option FilePath := none)
+  (fetchSource : JobM Unit := pure ())
 : SpawnM (Job FilePath) := do
   let lean ← getLeanInstall
   let args := Internal.leanOArgs lean weakArgs traceArgs leanIncludeDir?
@@ -1628,6 +1923,7 @@ public def Internal.buildLeanO
     Internal.addLeanOTrace weakArgs traceArgs leanIncludeDir?
     addCcTrace lean.cc args (ccLanguage lean.cc srcFile)
     let art ← buildArtifactUnlessUpToDate oFile (ext := "o") do
+      fetchSource
       Internal.compileLeanO oFile srcFile args srcName?
     return art.path
 
@@ -1812,11 +2108,13 @@ public def buildLeanSharedLibSync
   (args : Array String := #[]) (plugin := false)
   (linkDeps := Platform.isWindows)
   (macosxDeploymentTarget? : Option String := none)
+  (prepare : JobM Unit := pure ())
 : JobM Dynlib := do
   Internal.addLeanSharedLibTrace
   -- Lean plugins are required to have a specific name
   -- and thus need to restored from the cache with that name
   let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) do
+    prepare
     Internal.linkLeanSharedLib libFile linkObjs linkLibs args linkDeps macosxDeploymentTarget?
   return {name := libName, path := art.path, deps := linkLibs, plugin}
 
@@ -1865,6 +2163,7 @@ public def buildLeanExeSync
   (exeFile : FilePath) (linkObjs : Array FilePath) (linkLibs : Array Dynlib)
   (args : Array String := #[]) (sharedLean : Bool := false)
   (macosxDeploymentTarget? : Option String := none)
+  (prepare : JobM Unit := pure ())
 : JobM FilePath := do
   addLeanTrace
   -- executables are platform-dependent artifacts
@@ -1875,6 +2174,7 @@ public def buildLeanExeSync
   if let some ver := macosxDeploymentTarget? then
     addPureTrace ver "MACOSX_DEPLOYMENT_TARGET"
   let art ← buildArtifactUnlessUpToDate exeFile (ext := FilePath.exeExtension) (exe := true) (restore := true) do
+    prepare
     let args ← mkLeanLinkArgs linkObjs linkLibs args (linkDeps := true) sharedLean
     compileExe exeFile args (← getLeanCc) macosxDeploymentTarget?
   return art.path

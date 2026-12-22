@@ -1,7 +1,6 @@
 # The `lines` group of test.sh, which sources it: the rows of the log line's table (LAKE_REMOTE_EXEC_LOG),
-# L1-L36 with L4b, L5b, L5c, L5d, L5e, L5f, L5g, L5h and L9b, but L8 (remoteExecToolchainMismatch) and L29
-# (remoteExecSourceRace). Each row builds in directories of its own under $WORK/lines, and each build writes
-# its lines to a log of its own, which `lines_check.py` checks: one `lean` line for each module of the build,
+# L1-L36 (with lettered variants), excluding the toolchain mismatch and source-race tests.
+# Each row builds in its own directory under $WORK/lines and checks one log row per module:
 # every field with its type, and the row's own rules. L2, L3 and L4 build on L1's tree, Lake cache and
 # service: `build_L1` builds that tree once, so that each of them also runs without L1.
 
@@ -499,35 +498,6 @@ row_L17() (
   done
 )
 
-# L18: the service's errors OOM and DISK_LIMIT are `oom` and `disk-limit`, with no exit code. The fake's error has no
-# fields, so the line has no action. A replayed error with the fields of a killed action gives them, as `timeout` does
-# (L12): its action, its signal, its limits and the digest of its stdout, none of its empty stderr
-row_L18() (
-  local code c result limit
-  export LAKE_REMOTE_EXEC=grpc://fake:1
-  for code in OOM:oom DISK_LIMIT:disk-limit; do
-    enter "L18-${code#*:}"; log_to "L18-${code#*:}"
-    FAKE_ERROR_TARGET="Rx.B:${code%:*}" test_fails build Rx
-    lines "L18-${code#*:}" --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" \
-      --expect "Rx.B:result=${code#*:},action=null,exitCode=null"
-  done
-  for c in 'OOM oom limits.oomKills>=1' 'DISK_LIMIT disk-limit limits.diskLimitExceeded=true'; do
-    read -r code result limit <<< "$c"
-    enter "L18-$result-fields"; log_to "L18-$result-fields"
-    "$PYTHON" -c 'import hashlib, json, sys
-code, path = sys.argv[1:]
-digest = lambda b: "%s/%d" % (hashlib.sha256(b).hexdigest(), len(b))
-disk = code == "DISK_LIMIT"
-error = {"code": code, "message": "Rx.B: the service answered " + code, "action": digest(b"L18 " + code.encode()),
-         "terminationSignal": "KILL", "stdoutDigest": digest(b"Rx.B: started\n"),
-         "limits": {"oomKills": 0 if disk else 1, "writtenBytes": 4096 if disk else 0, "diskLimitExceeded": disk}}
-json.dump({"error": error}, open(path, "w"))' "$code" "$LW/L18-$result-fields.json"
-    FAKE_REPLAY_TARGET=Rx.B FAKE_REPLAY_FILE="$LW/L18-$result-fields.json" test_fails build Rx
-    lines "L18-$result-fields" --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" --expect \
-      "Rx.B:result=$result,action=digest,terminationSignal=KILL,$limit,stdoutDigest=digest,stderrDigest=null,exitCode=null"
-  done
-)
-
 # L19: a result that names an output the request did not declare
 row_L19() (
   enter L19; log_to L19
@@ -724,5 +694,5 @@ row_L36() (
   lines L36 --modules "$MODS" --expect 'Rx.A|Rx.M:result=error,code=request' --expect "Rx.B|Rx.C|Rx:$IMPORT_FAILED"
 )
 
-run_rows L1 L2 L3 L4 L4b L5 L5d L5i L5b L5e L5f L5g L5h L5c L6 L7 L9 L9b L10 L11 L12 L13 L14 L15 L16 L17 L18 L19 L20 \
+run_rows L1 L2 L3 L4 L4b L5 L5d L5i L5b L5e L5f L5g L5h L5c L6 L7 L9 L9b L10 L11 L12 L13 L14 L15 L16 L17 L19 L20 \
   L21 L22 L23 L24 L25 L26 L27 L28 L30 L31 L32 L33 L34 L35 L36

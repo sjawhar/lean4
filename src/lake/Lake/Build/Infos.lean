@@ -109,6 +109,8 @@ public structure ModulePreSetup where
   differ only in the imports they were produced against.
   -/
   localTrace : BuildTrace
+  /-- Typed action inputs are carried by the library's `needs` trace. -/
+  needsTrace : BuildTrace := .nil
   srcMTime : MTime
   /-- The hash of the source's contents as Lake read them (see `Module.recFetchInput`). -/
   srcHash : Hash

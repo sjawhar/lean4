@@ -1414,6 +1414,38 @@ def appendDigestLog (log : DigestLogState) (file : FilePath) (stamp : ModuleUsag
     if (← (do h.write (DigestLog.encode file stamp digest); h.flush : IO Unit).toBaseIO) matches .error _ then
       set (some (none : Option IO.FS.Handle))
 
+/-- The usage-cutoff file digest of each output path that this process left on the build service, taken from the
+service's record of it (`RemoteExec.RecordOutput.fileDigest?`) by the reader that would otherwise fetch the output
+(`holdFileDigest`). `stampedDigestStamped` takes it only while no file is at the path: a fetch writes there only bytes
+that the record names. A plain `initialize`, unlike Lake's other globals: `lean` runs it when a program it interprets
+imports this module (`stampIs` reads it), which it never does for a `builtin_initialize` of a package it does not
+link. -/
+public initialize heldFileDigests : Std.Mutex (Std.HashMap FilePath ModuleUsage.Digest) ← Std.Mutex.new {}
+
+/-- Records `digest` as the usage-cutoff file digest of the held output at `file` (`heldFileDigests`). -/
+public def holdFileDigest (file : FilePath) (digest : ModuleUsage.Digest) : BaseIO Unit :=
+  heldFileDigests.atomically (modify (·.insert file digest))
+
+/-- Forgets the held output at `file` (`heldFileDigests`), whose path a build is about to write. -/
+public def dropHeldFileDigest (file : FilePath) : BaseIO Unit :=
+  heldFileDigests.atomically (modify (·.erase file))
+
+/-- The digest that `holdFileDigest` recorded for `file`, if any. -/
+public def heldFileDigest? (file : FilePath) : BaseIO (Option ModuleUsage.Digest) :=
+  heldFileDigests.atomically (return (← get)[file]?)
+
+/-- The stamp that a held output with no file at its path stands under (`heldFileDigests`): device and inode 0, which
+no file has, the digest in place of the times, and kind 0 because no filesystem object exists. The build's later
+reads take a record of it (`stampIs`) only while the same bytes are held there. -/
+def heldStamp (digest : ModuleUsage.Digest) : ModuleUsage.FileStamp :=
+  {dev := 0, ino := 0, size := 0, mtimeSec := digest.hi, mtimeNsec := digest.lo, ctimeSec := 0, ctimeNsec := 0,
+    kind := 0}
+
+/-- The digest and stamp of the held output at `file` when no file is there (`heldFileDigests`, `heldStamp`). -/
+def heldDigestStamped? (file : FilePath) : BaseIO (Option (ModuleUsage.Digest × ModuleUsage.FileStamp)) := do
+  if ← file.pathExists then return none
+  return (← heldFileDigest? file).map fun d => (d, heldStamp d)
+
 /--
 The hash of `file`'s current bytes (`Lean.ModuleUsage.fileDigest`, 128 bits), never read from a
 `.hash` file: an `.olean` rewritten behind Lake's back (e.g., by `lean -o`) keeps its old `.hash`,
@@ -1425,7 +1457,8 @@ identity of an import compares, `ModuleReads.stateOf`) is the one recorded when 
 computed here under a settled stamp goes to the build's memo, and to the log only if the stamp's file system sets
 status-change times itself (`Lean.ModuleUsage.stampsFine`, with a nonzero nanosecond field): on others (NFS, FUSE such
 as sshfs, which copies the modification time) a stamp can stay while the bytes change, or look older than the server's
-file, across processes.
+file, across processes. With no file at the path, an output held on the build service gives the digest of the bytes the
+service's record names (`heldFileDigests`), which is what a fetch would write.
 -/
 def stampedDigestStamped (file : FilePath) : JobM (ModuleUsage.Digest × Option ModuleUsage.FileStamp) := do
   let ctx ← getBuildContext
@@ -1437,6 +1470,8 @@ def stampedDigestStamped (file : FilePath) : JobM (ModuleUsage.Digest × Option 
       if recorded == stamp then
         memo.atomically (modify (·.insert file (stamp, hash)))
         return (hash, some stamp)
+  else if let some (digest, stamp) ← heldDigestStamped? file then
+    return (digest, some stamp)
   let (hash, stamp?) ← ModuleUsage.fileDigestStamped file
   if let some stamp := stamp? then
     memo.atomically (modify (·.insert file (stamp, hash)))
@@ -1818,11 +1853,14 @@ public def publishFacts [Monad m] [MonadBuild m] [MonadLiftT BaseIO m] (b : Fact
   } : BaseIO Unit)
 
 /-- Whether the file has its recorded stamp now, comparing every field (`Lean.ModuleUsage.FileStamp`'s `BEq`).
-A record's path stands for its pack while the pack has a stamp (`UsagePack.stampVia`). -/
+A record's path stands for its pack while the pack has a stamp (`UsagePack.stampVia`); a held output with no file
+stands under its held stamp (`heldStamp`). -/
 def stampIs (file : ObservedFile) : BaseIO Bool := do
   match ← (UsagePack.stampVia file.path file.pack?).toBaseIO with
   | .ok (some s) => return s == file.stamp
-  | _ => return false
+  | _ =>
+    if file.pack?.isSome then return false
+    return (← heldDigestStamped? file.path).any (·.2 == file.stamp)
 
 /--
 Whether each file of `files`, a record's files with the stamps it was read under, was seen with its stamp after `t0`,
@@ -2861,6 +2899,12 @@ def copyName : Name → Name
 @[noinline] def freeRegionsThen (regions : Array CompactedRegion) (a : α) : IO α := do
   for r in regions do unsafe CompactedRegion.free r
   return a
+
+/-- Read the direct imports of compiled code, which can differ from its source after edits. -/
+public def readOLeanImports (file : FilePath) : IO (Array Name) := do
+  let (data, region) ← Lean.readModuleData file
+  let imports := data.imports.foldl (·.push <| copyName ·.module) (Array.mkEmpty data.imports.size)
+  freeRegionsThen #[region] imports
 
 /--
 The kernel constant names of the module whose `.olean` parts `load` reads, as name hashes (`Name.hash` of

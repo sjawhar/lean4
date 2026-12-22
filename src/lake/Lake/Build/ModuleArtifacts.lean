@@ -36,6 +36,12 @@ public structure ModuleOutputDescrs where
   /-- The module's read record (`<module>.reads.json`, `Lake.ModuleReads`): every compile writes one, a known empty
   one included, and it is cached and restored with the other outputs. None in an entry written before it was. -/
   reads? : Option ArtifactDescr := none
+  /--
+  Set when the outputs were not compiled for this input but kept: a kept-module checker accepted
+  them for imports other than those they were compiled against. The input hash of the build that
+  compiled them.
+  -/
+  keptFrom? : Option Hash := none
 
 public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array ArtifactDescr := Id.run do
   let mut descrs := #[self.olean]
@@ -44,6 +50,23 @@ public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array Art
   if let some hash := self.oleanPrivate? then
     descrs := descrs.push hash
   return descrs
+
+/-- A descriptor selected by the output's extension. -/
+public def ModuleOutputDescrs.find? (self : ModuleOutputDescrs) : String → Option ArtifactDescr
+  | "olean" => some self.olean
+  | "olean.server" => self.oleanServer?
+  | "olean.private" => self.oleanPrivate?
+  | "ilean" => some self.ilean
+  | "ir.sig" => self.irSig?
+  | "ir" => self.ir?
+  | "c" => self.c?
+  | "bc" => self.bc?
+  | "ltar" => self.ltar?
+  | "usepack" => self.usepack?
+  | "usage" => self.usage?
+  | "resolved" => self.resolved?
+  | "usekey" => self.usekey?
+  | _ => none
 
 public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Json := Id.run do
   let mut obj : JsonObject := {}
@@ -70,6 +93,8 @@ public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Jso
     obj := obj.insert "k" usekey
   if let some reads := self.reads? then
     obj := obj.insert "rd" reads
+  if let some hash := self.keptFrom? then
+    obj := obj.insert "kf" hash
   return obj
 
 public instance : ToJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.toJson⟩
@@ -95,12 +120,14 @@ public protected def ModuleOutputDescrs.fromJson? (val : Json) : Except String M
     resolved? := ← obj.get? "v"
     usekey? := ← obj.get? "k"
     reads? := ← obj.get? "rd"
+    keptFrom? := ← obj.get? "kf"
   }
 
 public instance : FromJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.fromJson?⟩
 
 /-- The descriptions without the usage-cutoff records (pack or files), as a trace records outputs: the records are
-files of the build directory that Lake rewrites after a compile, and an archive of `lake build -o` holds outputs only. -/
+files of the build directory that Lake rewrites after a compile or a kept-module check, and an archive of
+`lake build -o` holds outputs only. -/
 public def ModuleOutputDescrs.withoutRecords (self : ModuleOutputDescrs) : ModuleOutputDescrs :=
   {self with usepack? := none, usage? := none, resolved? := none, usekey? := none}
 
@@ -122,6 +149,8 @@ public structure ModuleOutputArtifacts where
   usage? : Option Artifact := none
   resolved? : Option Artifact := none
   usekey? : Option Artifact := none
+  /-- See `ModuleOutputDescrs.keptFrom?`. -/
+  keptFrom? : Option Hash := none
   /--
   No trace describes these service outputs: the source went by path, or the promoted inputs could not be traced.
   Lake uses them only in this build and writes no trace, cache mapping, usage-index entry, archive or `-o` entry.
@@ -129,6 +158,8 @@ public structure ModuleOutputArtifacts where
   untraced : Bool := false
   /-- The module's read record (`ModuleOutputDescrs.reads?`). -/
   reads? : Option Artifact := none
+  /-- The service record selected together with these outputs, not a later read of their trace. -/
+  remote? : Option RemoteExec.Record := none
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
@@ -147,6 +178,24 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   resolved? := arts.resolved?.map (·.descr)
   usekey? := arts.usekey?.map (·.descr)
   reads? := arts.reads?.map (·.descr)
+  keptFrom? := arts.keptFrom?
+
+/-- An artifact selected by the output's extension. -/
+public def ModuleOutputArtifacts.find? (self : ModuleOutputArtifacts) : String → Option Artifact
+  | "olean" => some self.olean
+  | "olean.server" => self.oleanServer?
+  | "olean.private" => self.oleanPrivate?
+  | "ilean" => some self.ilean
+  | "ir.sig" => self.irSig?
+  | "ir" => self.ir?
+  | "c" => self.c?
+  | "bc" => self.bc?
+  | "ltar" => self.ltar?
+  | "usepack" => self.usepack?
+  | "usage" => self.usage?
+  | "resolved" => self.resolved?
+  | "usekey" => self.usekey?
+  | _ => none
 
 /--
 Whether Lake was to save any of the artifacts in its local cache but did not (see

@@ -137,9 +137,11 @@ def service_record(actions, cas, target, base, parts):
         prefix, ext = rel.split('/' + module_path(target) + '.', 1)
         assert prefix in (REMOTE_LIB.rstrip('/'), f'ir/{PACKAGE}.0'), (target, output)
         actual[ext] = {'digest': output['digest'], 'executable': output['executable']}
-    for ext, data in {'olean': base.with_suffix('.olean').read_bytes(),
-                      'usage': (parts / f'{target}.u').read_bytes(),
-                      'resolved': (parts / f'{target}.v').read_bytes()}.items():
+    files = {'usage': (parts / f'{target}.u').read_bytes(), 'resolved': (parts / f'{target}.v').read_bytes()}
+    # A lazy build leaves the `.olean` on the service; its digest is then the action's alone.
+    if os.environ.get('LAKE_REMOTE_EXEC_LAZY') == '0' or base.with_suffix('.olean').exists():
+        files['olean'] = base.with_suffix('.olean').read_bytes()
+    for ext, data in files.items():
         assert actual[ext] == {'digest': digest(data), 'executable': False}, (target, ext, actual[ext])
     return {'action': result['action'], 'outputs': actual}
 
@@ -211,9 +213,15 @@ def compare_records(tree, parts, reference, reference_parts, modules):
                 for field in sorted(record.keys() | reference_record.keys())
                 if field not in record or field not in reference_record
                 or record[field] != reference_record[field]})
-        pairs = [(stem(tree, target).with_suffix('.olean'), stem(reference, target).with_suffix('.olean'))]
-        pairs += [(parts / f'{target}.{part}', reference_parts / f'{target}.{part}') for part in ('u', 'v')]
-        for produced, expected in pairs:
+        olean, reference_olean = stem(tree, target).with_suffix('.olean'), stem(reference, target).with_suffix('.olean')
+        if os.environ.get('LAKE_REMOTE_EXEC_LAZY') == '0' or olean.exists():
+            assert olean.read_bytes() == reference_olean.read_bytes(), (olean, reference_olean)
+        else:
+            # A lazy build with the cutoff on leaves the `.olean` on the service: its record names the bytes
+            held = read_json(stem(tree, target).with_suffix('.trace'))['remote']['outputs']['olean']['digest']
+            assert held == digest(reference_olean.read_bytes()), (target, held, reference_olean)
+        for part in ('u', 'v'):
+            produced, expected = parts / f'{target}.{part}', reference_parts / f'{target}.{part}'
             assert produced.read_bytes() == expected.read_bytes(), (produced, expected)
 
 

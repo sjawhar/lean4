@@ -13,8 +13,8 @@ For each artifact:
   trace     its trace has the service's record, whose digest of each output is the file's (SHA-256 and size), and it
             describes each output as the file: the Lake cache's artifact of that description holds the file's bytes,
             and the file's `.hash`, if there is one, is the description's hash
-  files     there is no `.trace.nobuild` and no loose module record. The packed `.usage` and `.resolved` match the
-            service record; a packed `.usekey` names the trace's `depHash`
+  files     there is no `.trace.nobuild`, no loose module record and no kept lineage (`kf`). The packed `.usage`
+            and `.resolved` match the service record; a packed `.usekey` names the trace's `depHash`
   entry     the Lake cache's entry under the trace's `depHash` has the trace's record and describes the same outputs,
             including a module's `.usepack`, whose bytes match the cached artifact
   outputs   OUTPUTS maps the trace's `depHash` to the outputs: a native target's to its trace's description; a module's
@@ -156,7 +156,7 @@ class Checker:
         if os.path.isfile(key_file) and read_json(key_file).get("input") != dep:
             self.fail(what, "its packed key does not name its trace's hash %s" % dep)
         # A promotion with the usage cutoff packs its records (`p`); loose records never stay
-        stale_keys = ("u", "v", "k")
+        stale_keys = ("kf", "u", "v", "k")
         for k in stale_keys:
             if k in outs:
                 self.fail(what, "its trace's outputs have `%s`" % k)
