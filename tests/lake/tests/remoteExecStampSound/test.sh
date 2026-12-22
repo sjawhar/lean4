@@ -299,16 +299,31 @@ inplace() {
   observe "$1"
 }
 
-# `.olean` bytes changed in place. Under an intact `.hash` file the outputs replay with the hashes it holds; when it is
-# removed or holds another hash, the importer compiles again. The build after it, with no change, runs nothing: a
-# stamp recorded with a `.hash` file that does not hold the trace's hash would show there
+# `.olean` bytes changed in place, with its size and modification time kept: the write moves its status-change time, so
+# Lake reads the file again, finds other bytes than its trace's, and never replays or adopts them (Verification v44's
+# betweenown row): the cache entry the file is a link of leaves the cache, and `T.A` comes from the service's action
+# cache, with its own bytes, whatever its `.hash` file holds (with none, the outputs are still checked against the
+# stamp: `Module.dropRewrittenOutputs`); `T.B`, whose import has its hash again, replays. The build after it, with no
+# change, runs nothing: a stamp recorded with a `.hash` file that does not hold the trace's hash would show there
+# repaired NAME: T.A's `.olean` in $T holds its bytes from before case NAME rewrote it
+repaired() { test_cmd cmp "$W/$1.orig.olean" "$T/$OUT/A.olean"; }
+# With neither `T.A`'s record nor its `.hash` file (`missing-entry`), the entry's stored stat is all Lake has, and a
+# rewrite through its link that keeps size and modification time passes it: Verification v50's boundary 3(ii). `T.A`'s
+# file stays as written for that build, and `T.B` runs on the service against `T.A`'s recorded digest, not the file;
+# the restore stamped `T.A`, so the next build reads the file again and repairs it
 for branch in stamp entry; do
-  inplace "inplace-intact-$branch" intact "$branch"
-  expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
-  for how in missing other; do
+  for how in intact missing other; do
     inplace "inplace-$how-$branch" "$how" "$branch"
-    expect_runs 0 T.B
-    expect_results T.A:local-cache,T.B:executed T.A:local-cache,T.B:cached
+    if [ "$how-$branch" = missing-entry ]; then
+      expect_line 'exit=0 runs=T.B results=T.A:local-cache,T.B:cached'
+      test_cmd cmp "$VARIANT_OLEAN" "$T/$OUT/A.olean"
+      observe "inplace-$how-$branch-again"
+      expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
+      repaired "inplace-$how-$branch"
+      continue
+    fi
+    expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
+    repaired "inplace-$how-$branch"
     observe "inplace-$how-$branch-again"
     expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
   done
@@ -318,10 +333,12 @@ done
 # of the two Lakes. The cutoff's `.olean` has another size, so these cases write a variant compiled with the cutoff on
 make_variant variant-usage LAKE_USAGE_CUTOFF=1
 LAKE_USAGE_CUTOFF=1 inplace inplace-intact-stamp-usage intact stamp "$W/variant-usage.olean"
-expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
+expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
+repaired inplace-intact-stamp-usage
 for how in missing other; do
   LAKE_USAGE_CUTOFF=1 inplace "inplace-$how-stamp-usage" "$how" stamp "$W/variant-usage.olean"
   test_exp "$OBS_EXIT" = 0
+  repaired "inplace-$how-stamp-usage"
   LAKE_USAGE_CUTOFF=1 observe "inplace-$how-stamp-usage-again"
   test_exp "$OBS_EXIT" = 0
 done
@@ -333,7 +350,9 @@ observe hash-missing-same
 expect_runs 0 -
 
 # Another file with the variant's bytes, a second link and the original modification time, whose `.hash` file holds the
-# variant's hash: the importer compiles again
+# variant's hash: its stat is not its stamp's, so Lake reads it, finds other bytes than `T.A`'s trace, and removes it;
+# `T.A` is restored from its cache entry, with its own bytes, and the importer replays (Verification v44's fourth
+# import-state case: an output rewritten at rest is never replayed or adopted)
 new_case replaced
 f="$T/$OUT/A.olean"
 test_cmd cp -p "$f" "$W/replaced.orig.olean"
@@ -347,11 +366,10 @@ printf %s "$VARIANT_HASH" > "$f.hash"
 test_exp "$(stat_ch "$f")" -eq 2
 test_cmd same_mtime "$W/replaced.orig.olean" "$f"
 observe replaced
-expect_runs 0 T.B
-expect_results T.A:local-cache,T.B:executed T.A:local-cache,T.B:cached
+expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
+repaired replaced
 
-# The same with the `.hash` file intact, holding the trace's hash: the outputs replay, and the file keeps the variant's
-# bytes
+# The same with the `.hash` file intact, holding the trace's hash: the same repair, with no compile
 new_case replaced-intact
 f="$T/$OUT/A.olean"
 test_cmd cp -p "$f" "$W/replaced-intact.orig.olean"
@@ -365,8 +383,7 @@ test_cmd same_mtime "$W/replaced-intact.orig.olean" "$f"
 observe replaced-intact
 expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
 not_stamp T.A
-test_cmd cmp "$VARIANT_OLEAN" "$f"
-test_exp ! "$f" -ef "$(olean_entry "$f")"
+repaired replaced-intact
 
 # `--no-build` sends nothing but `hello` and stamps nothing: the outputs stamp stays as it is, also without T.A's record
 new_case nobuild

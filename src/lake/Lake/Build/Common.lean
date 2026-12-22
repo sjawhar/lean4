@@ -17,6 +17,8 @@ public import Lake.Build.RemoteCache
 public import Lake.Build.Claim
 import Lake.Util.BuildSlots
 import Lean.Util.ModuleUsage.Basic
+import Std.Time.DateTime.Timestamp
+public import Lake.Build.ModuleReads
 
 /-! # Common Build Tools
 This file defines general utilities that abstract common
@@ -769,22 +771,235 @@ public def fileId? (path : FilePath) : BaseIO (Option (UInt64 × UInt64)) := do
   | .ok m => return some (m.device, m.inode)
   | .error _ => return none
 
+/-- An object as one stat gives it: its device and inode, and its state (`Lake.stateOf`). -/
+public abbrev FileObj := (UInt64 × UInt64) × String
+
+/-- The object `path` names now (following links), if any. -/
+public def fileObj? (path : FilePath) : BaseIO (Option FileObj) := do
+  match ← path.metadata.toBaseIO with
+  | .ok m => return some ((m.device, m.inode), stateOf m)
+  | .error _ => return none
+
+/--
+Whether `b` is the object `a` but for its status-change time and link count, which churn moves (a hard link to it or an
+unlink of another link, as another tree restoring from the same cache makes): the same device, inode, kind, size and
+modification time. A rewrite in place that keeps the size and modification time passes too: where Lake has nothing
+else to go by (a cache entry's stored stat, `Lake.entryIntact`), that is a boundary.
+-/
+public def FileObj.sameIgnoringStatus (a b : FileObj) : Bool :=
+  a.1 == b.1 && (a.2 == b.2 || onlyStatusDiffers a.2 b.2)
+
+/--
+The racily-clean window of a file whose status-change time is `t`, in nanoseconds (git's term): a file whose status
+changed within it of a stat may change again within the same timestamp tick with no change of its state, so a state
+taken then is not one Lake stores. The tick is the file system's: 20 ms where times have nanoseconds (the kernel keeps
+them in ticks of its clock, up to 10 ms at 100 Hz); where they have none, whole seconds (1 s, 2 s on FAT), or a minute
+where they fall on one.
+-/
+public def racyWindowNs (t : IO.FS.SystemTime) : Int :=
+  if t.nsec != 0 then 20000000
+  else if t.sec % 60 == 0 then 61000000000
+  else if t.sec % 2 == 0 then 2100000000
+  else 1100000000
+
+/-- `racyFor` of the time `t` of a change (a status change, or for a cache entry, a modification: `racyForEntry`). -/
+public def racyForTime (t : IO.FS.SystemTime) : BaseIO Int := do
+  let .ok now ← Std.Time.Timestamp.now.toBaseIO | return racyWindowNs t
+  let changed : Int := t.sec * 1000000000 + t.nsec.toNat
+  return racyWindowNs t - (now.toNanosecondsSinceUnixEpoch.val - changed)
+
+/--
+How much longer the file `m` describes is racily clean (`racyWindowNs`), in nanoseconds: positive while its status
+changed within the window of now (or after now, by a skewed clock), else zero or less.
+-/
+public def racyFor (m : IO.FS.Metadata) : BaseIO Int := racyForTime m.statusChanged
+
+/--
+`racyFor` for a cache entry, whose state Lake keys by its modification time (`entryStat`: churn, the hard links and
+unlinks of trees that restore from the cache, moves its status-change time and link count): its modification time's.
+-/
+public def racyForEntry (m : IO.FS.Metadata) : BaseIO Int := racyForTime m.modified
+
+/-- Whether the file `m` describes is racily clean (`racyFor`). -/
+public def isRacy (m : IO.FS.Metadata) : BaseIO Bool := return (← racyFor m) > 0
+
+/--
+`take`, a read of the bytes of `path`, with the object it read (`FileObj`) where the object was at rest around it: the
+same device, inode and state before and after, and its status not changed within `racyWindowNs` of the second stat
+(racily clean, `isRacy`). Where the two differ, `take` runs again, up to twice more, from the state the last run ended
+at: a hard link to the file or an unlink of another link (another tree restoring from the same cache) moves its
+status-change time and costs one more read, not the object. `none` if no run saw the file at rest, or it is racy.
+-/
+@[specialize] public def withFileObj [Monad m] [MonadLiftT BaseIO m] (path : FilePath) (take : m α)
+    (churn := false) : m (α × Option FileObj) := do
+  -- With `churn` (a cache entry), links and unlinks may land during the read: only the status-change time and link
+  -- count may move, and raciness is the modification time's (`racyForEntry`)
+  let same (x y : Option FileObj) : Bool := match x, y with
+    | some x, some y => if churn then x.sameIgnoringStatus y else x == y
+    | none, none => true
+    | _, _ => false
+  let mut before ← fileObj? path
+  let mut a ← take
+  let mut after ← fileObj? path
+  for _ in [0:2] do
+    if same before after then break
+    before := after
+    a ← take
+    after ← fileObj? path
+  let some obj := after | return (a, none)
+  unless same before after do return (a, none)
+  let .ok m ← (path.metadata.toBaseIO : BaseIO _) | return (a, none)
+  let racy ← (if churn then racyForEntry m else racyFor m : BaseIO Int)
+  if !same (some ((m.device, m.inode), stateOf m)) (some obj) || racy > 0 then return (a, none)
+  return (a, some obj)
+
+/--
+The object Lake stores with a hash that it took around a read (`read`, from `withFileObj`), after its own steps on the
+file since (the rename into place, the access rights, the cache's link): the object read where it is still exactly the
+one at `path`, else `none`. Those steps move the status-change time, so a file they touched has no stored object, and
+the first compile handed it reads its bytes (`recordedObj?`): a rewrite between the read and the steps (from the hash
+to the rename, the chmod or the link) is never stored under the hash.
+-/
+public def storedObj? (path : FilePath) (read? : Option FileObj) : BaseIO (Option FileObj) := do
+  let some read := read? | return none
+  return if (← fileObj? path) == some read then some read else none
+
+/-- What a read at rest of a file found against a hash (`readAtRest`). -/
+public inductive AtRest where
+  /-- The bytes have the hash, and this is the object read. -/
+  | same (obj : FileObj)
+  /-- The bytes do not have the hash (or the file is gone). -/
+  | differs
+  /-- The file is there but cannot be read (e.g., no read permission): nothing is known of its bytes. -/
+  | unreadable
+  /-- The file was not at rest around any read, or is racily clean for longer than Lake waits: nothing is known. -/
+  | unsettled
+
+/--
+Reads `path` at rest (`withFileObj`) against the hash `hash`, as git's index looks at the bytes of a file whose stat
+changed. A file racily clean (`racyFor`) for at most 1.2 s more is read again once the window is past; one for longer
+(a file system with whole-second or coarser times, changed within its tick) is unsettled.
+-/
+public def readAtRest (path : FilePath) (hash : Hash) (text := false) (churn := false)
+    (reads? : Option (IO.Ref Nat) := none) : BaseIO AtRest := do
+  let take : BaseIO (Except IO.Error (Option (ByteArray × Hash))) := do
+    if let some reads := reads? then reads.modify (· + 1)
+    readEntryBytes? path text |>.toBaseIO
+  for attempt in [0:2] do
+    let (bytes?, obj?) ← withFileObj path take churn
+    match bytes? with
+    | .ok (some (_, h)) =>
+      if h != hash then return .differs
+      if let some obj := obj? then return .same obj
+    | .ok none => return .differs
+    | .error _ => return .unreadable
+    if attempt == 1 then break
+    let .ok m ← path.metadata.toBaseIO | return .differs
+    let left ← if churn then racyForEntry m else racyFor m
+    if left > 1200000000 then return .unsettled
+    IO.sleep ((max left 0) / 1000000 + 5).toNat.toUInt32
+  return .unsettled
+
+/-- The object of `path` read at rest whose bytes have the hash `hash` (`readAtRest`), if any. -/
+public def recordedObj? (path : FilePath) (hash : Hash) (text := false) (reads? : Option (IO.Ref Nat) := none) :
+    BaseIO (Option FileObj) := do
+  match ← readAtRest path hash text (reads? := reads?) with
+  | .same obj => return some obj
+  | _ => return none
+
+/--
+A read of the import `path` against `hash`, for the key of an importer's compile, robust to churn (the hard links and
+unlinks of trees that restore from the same cache, which move a file's status-change time and link count): one read
+between two stats, with no wait. The object returned is the one stated before the read, whose bytes are `hash`'s.
+Where the stat moved during the read in its status-change time or link count alone, or the file is racily clean
+(`isRacy`), the state's status-change time is `racy`: it matches no open, so the compile's check reads the file again
+after the compile (`ReadVerdict.checkImports`), and a rewrite that landed during this read is never keyed. `none`
+where the bytes are not `hash`'s or the object changed otherwise.
+-/
+public def importAtRest (path : FilePath) (hash : Hash) (reads? : Option (IO.Ref Nat) := none) :
+    BaseIO (Option FileObj) := do
+  let .ok mb ← path.metadata.toBaseIO | return none
+  let before : FileObj := ((mb.device, mb.inode), stateOf mb)
+  if let some reads := reads? then reads.modify (· + 1)
+  let .ok (some (_, h)) ← (readEntryBytes? path false).toBaseIO | return none
+  if h != hash then return none
+  let some after ← fileObj? path | return none
+  unless before.sameIgnoringStatus after do return none
+  if before == after && !(← isRacy mb) then return some before
+  return some (before.1, racyStateOf mb)
+
+/-- The stat a cache entry is stored with (`entryStatFile`): its device, inode, kind, size and modification time. -/
+def entryStat (m : IO.FS.Metadata) : String :=
+  let kind := match m.type with
+    | .dir => "dir"
+    | .file => "file"
+    | .symlink => "link"
+    | _ => "other"
+  s!"{m.device} {m.inode} {kind} {m.byteSize} {m.modified.sec} {m.modified.nsec}"
+
+/--
+The file that holds a cache entry's stat (`entryStat`) as Lake stored it with the entry: `<cache>/artifact-stats/<the
+entry's name>.stat`, beside the artifact directory, so that the artifact directory holds only artifacts.
+-/
+public def entryStatFile (entry : FilePath) : FilePath :=
+  let dir := (entry.parent.bind (·.parent)).getD "." / "artifact-stats"
+  dir / ((entry.fileName.getD "entry") ++ ".stat")
+
+/--
+Stores the stat of the cache entry `entry` (in `entryStatFile`), where the entry is the object `read` that Lake
+read the entry's bytes from (`withFileObj`) but for its status-change time and link count (the cache's link); else
+stores nothing, and the next restore reads the entry (`entryIntact`).
+-/
+public def storeEntryStat (entry : FilePath) (read? : Option FileObj) : BaseIO Unit := do
+  let some read := read? | return
+  let .ok m ← entry.metadata.toBaseIO | return
+  unless read.sameIgnoringStatus ((m.device, m.inode), stateOf m) do return
+  -- A racily clean stat could stay the same through a rewrite within its modification time's tick (`racyForEntry`)
+  if (← racyForEntry m) > 0 then return
+  let file := entryStatFile entry
+  if let some dir := file.parent then discard <| (IO.FS.createDirAll dir).toBaseIO
+  discard <| (IO.FS.writeFile file (entryStat m)).toBaseIO
+
+/--
+`entryIntact`'s answer: the entry may be linked, holds other bytes, cannot be read, or is not settled enough to tell.
+-/
+public inductive EntryCheck where
+  | intact
+  | differs
+  | unreadable
+  | unsettled
+
+/--
+Whether the cache entry `entry` may be linked or copied as its hash `hash`'s bytes: its stat is the one Lake stored with
+it (`storeEntryStat`), but for its status-change time and link count, which churn moves; else its bytes, read again, are
+`hash`'s (and the stat is stored). A stat per restore, plus a read where the stored stat is missing or differs: an
+entry rewritten through another tree's link with another size or modification time, or replaced, is read. One rewritten
+in place with its size and modification time kept is a boundary.
+-/
+public def entryIntact (entry : FilePath) (hash : Hash) (text := false) : BaseIO EntryCheck := do
+  let .ok m ← entry.metadata.toBaseIO | return .differs
+  if let .ok stored ← (IO.FS.readFile (entryStatFile entry)).toBaseIO then
+    if stored == entryStat m && (← racyForEntry m) ≤ 0 then return .intact
+  -- Read under churn: another tree's links of the entry do not unsettle the read
+  match ← readAtRest entry hash text (churn := true) with
+  | .same obj => storeEntryStat entry (some obj); return .intact
+  | .differs => return .differs
+  | .unreadable => return .unreadable
+  | .unsettled => return .unsettled
+
 /--
 The identity of a file whose hash `take` takes (`Artifact.id?`): its device and inode before and after, if the two
 agree and so do its size and its modification and status-change times, so that the hash is of that object at rest (a
 file rewritten in place keeps its device and inode, and one put back with its old size and modification time, as
-`cp -p` does, changes its status-change time, which no system call sets); else `none`.
+`cp -p` does, changes its status-change time, which no system call sets). Where they differ, `take` runs again, up
+to twice more, from the state the last run ended at: a hard link to the file or an unlink of another link (another
+tree restoring from the same cache) moves its status-change time and costs one more read, not the identity. `none` if
+no run saw the file at rest.
 -/
 @[specialize] public def withFileId [Monad m] [MonadLiftT BaseIO m] (path : FilePath) (take : m α) :
     m (α × Option (UInt64 × UInt64)) := do
-  let stat : BaseIO (Option (UInt64 × UInt64 × UInt64 × IO.FS.SystemTime × IO.FS.SystemTime)) := do
-    match ← path.metadata.toBaseIO with
-    | .ok m => return some (m.device, m.inode, m.byteSize, m.modified, m.statusChanged)
-    | .error _ => return none
-  let before ← stat
-  let a ← take
-  let after ← stat
-  return (a, if before == after then before.map fun (d, i, _) => (d, i) else none)
+  let (a, obj?) ← withFileObj path take
+  return (a, obj?.map (·.1))
 
 /--
 The identity (`Artifact.id?`) of `file` where it is the cache entry `entry` (the same device and inode), which holds the
@@ -803,7 +1018,7 @@ public def Cache.saveArtifactIfMatches
   (cache : Cache) (file : FilePath) (expected? : Option Hash)
   (ext := "art") (text exe useLocalFile := false) (writeHash := true)
 : LogIO (Except (Option Hash) Artifact) := do
-  let (some (bytes, hash), fileId) ← withFileId file (cacheIO <| readEntryBytes? file text)
+  let (some (bytes, hash), readObj?) ← withFileObj file (cacheIO <| readEntryBytes? file text)
     | if expected?.isSome then return .error none else
         error s!"failed to cache artifact: Tried to read file '{file}' containing non UTF-8 data."
   if let some expected := expected? then
@@ -820,12 +1035,13 @@ public def Cache.saveArtifactIfMatches
     if writeHash then writeFileHash file hash
   let mtime ← cacheIO <| getMTime (if cached then cacheFile else file)
   let path := if useLocalFile || !cached then file else cacheFile
-  -- The cache entry holds the bytes its name records; `file`, those it had when read while it is still that object.
-  -- The insert may have replaced `file` by a link to an entry with the same bytes (`linkToEntry`): then it is the entry
-  let id? ← if path == cacheFile then fileId? cacheFile
-    else if (← fileId? file) == fileId then pure fileId
-    else entryId? file cacheFile
-  return .ok {descr, name := file.toString, path, mtime, cacheSkipped := !cached, id?}
+  -- The object Lake stores with the hash: the one it read, where its own steps since (the access rights, the cache's
+  -- link) left it as it was; else none, and the first compile handed it reads its bytes. The insert may have replaced
+  -- `file` by a link to an entry with the same bytes (`linkToEntry`), which is another object
+  let obj? ← storedObj? path readObj?
+  if cached then storeEntryStat cacheFile readObj?
+  let art : Artifact := {descr, name := file.toString, path, mtime, cacheSkipped := !cached}
+  return .ok {art with id? := obj?.map (·.1), state? := obj?.map (·.2)}
 
 /--
 Copies `file` to the Lake cache with the file extension `ext`, and
@@ -1008,9 +1224,19 @@ public def resolveArtifact
 : JobM Artifact := do
   let ws ← getWorkspace
   let path := ws.lakeCache.artifactDir / descr.relPath
-  -- A cache entry holds the bytes its name records, so its identity now is that of its hash
+  -- A cache entry holds the bytes its name records where its stat is the one Lake stored with it (`entryIntact`), so
+  -- its identity now is that of its hash; an entry that is not is moved to the quarantine, and the build compiles
   match (← getMTime path |>.toBaseIO) with
   | .ok mtime =>
+    match ← entryIntact path descr.hash with
+    | .intact => pure ()
+    | .differs =>
+      let what ← describeQuarantine ws.lakeCache path descr.relPath.toString
+      error s!"{path}: cached artifact does not match its content hash; {what}"
+    | .unreadable =>
+      error s!"{path}: cached artifact cannot be read; not restoring it"
+    | .unsettled =>
+      error s!"{path}: cached artifact changed within its file system's timestamp tick; not restoring it"
     return {descr, path, mtime, id? := ← fileId? path}
   | .error (.noFileOrDirectory ..) => withLogErrorPos do
     -- we redownload artifacts on any error
@@ -1082,7 +1308,8 @@ instance : ResolveOutputs (XArtifact exe) := ⟨(resolveArtifactOutput (exe := e
 
 /--
 Construct an artifact from a path outside the Lake artifact cache, with the identity of the file whose hash it took
-(`withFileId`).
+(`withFileId`). It holds no stored object (`Artifact.state?`): its hash may come from the `.hash` file, with no read
+of the bytes, so an importer's compile is keyed by it only once its bytes are read (`Lake.recordImportIds`).
 
 If `text := true`, `file` is hashed as a text file rather than a binary file.
 -/
@@ -1093,14 +1320,15 @@ public def computeArtifact (path : FilePath) (ext := "art") (text := false) : Jo
 
 /--
 `computeArtifact` for a file whose hash the caller computed from the bytes it just read: saves that hash to the
-file's `.hash` file, as `fetchFileHash` does. Its identity (`Artifact.id?`) is `id?`, which the caller takes around its
-read (`withFileId`); unknown without one.
+file's `.hash` file, as `fetchFileHash` does. Its stored object (`Artifact.id?` and `state?`) is `obj?`, which the
+caller takes around its read (`withFileObj`); unknown without one.
 -/
 public def computeArtifactOfHash (path : FilePath) (hash : Hash) (ext := "art")
-    (id? : Option (UInt64 × UInt64) := none) : JobM Artifact := do
+    (obj? : Option FileObj := none) : JobM Artifact := do
   writeFileHash path hash
   let mtime := (← getMTime path |>.toBaseIO).toOption.getD 0
-  return {descr := artifactWithExt hash ext, name := path.toString, path, mtime, id?}
+  let art : Artifact := {descr := artifactWithExt hash ext, name := path.toString, path, mtime}
+  return {art with id? := obj?.map (·.1), state? := obj?.map (·.2)}
 
 /--
 Moves the cache entry of `art` into the cache's quarantine directory if it is an entry of the

@@ -396,13 +396,15 @@ public structure BuildContext extends BuildConfig, Context where
   (`Lake.Module.recordDecision`). -/
   decisionSink? : Option DecisionSink
   /--
-  The identity (device and inode, `Artifact.id?`) of each file this build hands compiles as an import artifact, by
-  its absolute normalized path, from where the build took the artifact's hash (`Lake.Module.recordImportIds`), with the
-  file's state (`Lake.stateOf`); `none` for a file whose identity is unknown or that two artifacts of the build gave
-  different identities. A compile's open of an import artifact is keyed only if it reached the identity and state
+  The hash of each file this build hands compiles as an import artifact, by its absolute normalized path, with the
+  object (device, inode and state, `Lake.stateOf`) that Lake stored with that hash (`Lake.recordImportIds`): taken
+  around the read that gave the hash, after Lake's own steps on the file since; none yet where Lake holds none that is
+  still the object at the path, which the first compile that is handed the file verifies by reading its bytes
+  (`Lake.recordedObj?`) and records here. `none` for a file that two artifacts of the build gave different hashes, or
+  whose bytes are not the ones hashed. A compile's open of an import artifact is keyed only if it reached the object
   recorded here (`Lake.ModuleReads.ofLeanRecord`).
   -/
-  importIds : Std.Mutex (Std.HashMap String (Option ((UInt64 × UInt64) × String)))
+  importIds : Std.Mutex (Std.HashMap String (Option (Hash × Option ((UInt64 × UInt64) × String))))
 
 /-- A transformer to equip a monad with a `BuildContext`. -/
 public abbrev BuildT := ReaderT BuildContext

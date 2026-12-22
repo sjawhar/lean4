@@ -199,17 +199,18 @@ rm .lake/build/lib/lean/Test/B.olean.hash
 lake_out build -v Test.B
 built_or_restored Test.B
 # `lean -o` without `--usage` rewrites an .olean without digests and keeps its old records (and, without
-# `--rehash`, its old `.hash`): a module compiled against it records nothing it uses from it, so it gets no
-# key and compiles again (and fails) once that import changes. With the artifact cache on, Lake restores the
-# rewritten .olean from the cache entry its trace names before the importer compiles, so the importer sees
-# digests: this block and the next two run with the cache off
+# `--rehash`, its old `.hash`). Lake never replays such an output, with the artifact cache on or off: its stat is
+# not the one the outputs stamp holds, so Lake reads it, finds other bytes than its trace's, and compiles the
+# module again before the importer compiles, so the importer sees digests and gets its key; it then compiles
+# again (and fails) once that import changes. This block and the next two run with the cache off
 printf 'def ow := 1\n' > Test/OW.lean
 LAKE_ARTIFACT_CACHE=false test_run build Test.OW
 "$LAKE" env lean Test/OW.lean -o .lake/build/lib/lean/Test/OW.olean
 printf 'import Test.OW\ntheorem om : ow = 1 := rfl\n' > Test/OM.lean
-LAKE_ARTIFACT_CACHE=false test_run build Test.OM
+LAKE_ARTIFACT_CACHE=false test_out "Test/OW.olean' does not hold the bytes its trace records" build Test.OM
+match_text "Built Test.OW" produced.out
 test_exp -f .lake/build/lib/lean/Test/OM.usepack
-test_cmd_fails usepack_has .lake/build/lib/lean/Test/OM.usepack k
+usepack_has .lake/build/lib/lean/Test/OM.usepack k
 printf 'def ow := 2\n' > Test/OW.lean
 LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/OM.lean" build -v Test.OM
 no_match_text "Replayed Test.OM" produced.out
@@ -218,9 +219,10 @@ printf 'def rw1 := 1\n' > Test/RW.lean
 LAKE_ARTIFACT_CACHE=false test_run build Test.RW
 "$LAKE" env lean Test/RW.lean -o .lake/build/lib/lean/Test/RW.olean
 printf 'import Test.RW\ntheorem rm : rw1 = 1 := rfl\n' > Test/RM.lean
-LAKE_ARTIFACT_CACHE=false test_run --rehash build Test.RM
+LAKE_ARTIFACT_CACHE=false test_out "Test/RW.olean' does not hold the bytes its trace records" --rehash build Test.RM
+match_text "Built Test.RW" produced.out
 test_exp -f .lake/build/lib/lean/Test/RM.usepack
-test_cmd_fails usepack_has .lake/build/lib/lean/Test/RM.usepack k
+usepack_has .lake/build/lib/lean/Test/RM.usepack k
 printf 'def rw1 := 2\n' > Test/RW.lean
 LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/RM.lean" --rehash build -v Test.RM
 no_match_text "Replayed Test.RM" produced.out
@@ -230,30 +232,30 @@ printf 'import Test.OT\ndef oi := 0\n' > Test/OI.lean
 LAKE_ARTIFACT_CACHE=false test_run build Test.OI
 "$LAKE" env lean Test/OT.lean -o .lake/build/lib/lean/Test/OT.olean
 printf 'import Test.OI\ntheorem oj : ot = 1 := rfl\n' > Test/OJ.lean
-LAKE_ARTIFACT_CACHE=false test_run build Test.OJ
+LAKE_ARTIFACT_CACHE=false test_out "Test/OT.olean' does not hold the bytes its trace records" build Test.OJ
+match_text "Built Test.OT" produced.out
 test_exp -f .lake/build/lib/lean/Test/OJ.usepack
-test_cmd_fails usepack_has .lake/build/lib/lean/Test/OJ.usepack k
+usepack_has .lake/build/lib/lean/Test/OJ.usepack k
 printf 'def ot := 2\n' > Test/OT.lean
 LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/OJ.lean" build -v Test.OJ
 no_match_text "Replayed Test.OJ" produced.out
 # an import's .olean compiled from other contents behind Lake's back, with its source and records as
-# they were: under `--rehash` its importer, compiled against the old .olean, is checked against the new
-# one, not against the old `.usage` (which its key binds to the old .olean), so it compiles again and fails.
-# With the artifact cache on, Lake takes VA's hash from its cache entry, not the rewritten file, so VM's
-# trace stays up to date and VM replays with the cutoff off too: this block runs with the cache off
+# they were: with the artifact cache on or off (and under `--rehash`), Lake never replays it: it reads the
+# file, finds other bytes than VA's trace, and compiles VA again, so VM's trace stays up to date and VM
+# replays: this block runs with the cache off
 printf 'def va := 1\n' > Test/VA.lean
 printf 'import Test.VA\ntheorem vm : va = 1 := rfl\n' > Test/VM.lean
 LAKE_ARTIFACT_CACHE=false test_run build Test.VM
 printf 'def va := 2\n' > Test/VA.lean
 "$LAKE" env lean Test/VA.lean -o .lake/build/lib/lean/Test/VA.olean
 printf 'def va := 1\n' > Test/VA.lean
-LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/VM.lean" --rehash build -v Test.VM
-no_match_text "Replayed Test.VM" produced.out
-# without `--rehash`, such an .olean keeps its old `.hash`, which the check never reads: it hashes the
-# bytes. HM's trace goes stale through an unrelated edit to HX, so a build without the cutoff compiles HM
-# again against the real HA.olean (and fails); with the cutoff HM must do the same, not replay. With the
-# artifact cache on, Lake restores the rewritten .olean from its cache entry, so a build without the cutoff
-# does not compile against it either: this block and the next two run with the cache off
+LAKE_ARTIFACT_CACHE=false test_out "Test/VA.olean' does not hold the bytes its trace records" --rehash build -v Test.VM
+match_text "Built Test.VA" produced.out
+match_text "Replayed Test.VM" produced.out
+# without `--rehash`, such an .olean keeps its old `.hash`, but its stat is not the one its outputs stamp
+# holds, so Lake reads it and compiles HA again. HM's trace goes stale through an unrelated edit to HX, so HM
+# is decided against the repaired HA.olean and builds. With the artifact cache on, Lake restores the
+# rewritten .olean from its cache entry instead: this block and the next two run with the cache off
 printf 'def ha := 1\n' > Test/HA.lean
 printf 'def hx := 0\n' > Test/HX.lean
 printf 'import Test.HA\nimport Test.HX\ntheorem hm : ha = 1 := rfl\n' > Test/HM.lean
@@ -262,8 +264,8 @@ printf 'def ha := 2\n' > Test/HA.lean
 "$LAKE" env lean Test/HA.lean -o .lake/build/lib/lean/Test/HA.olean
 printf 'def ha := 1\n' > Test/HA.lean
 printf 'def hx := 0\ndef hx2 := 0\n' > Test/HX.lean
-LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/HM.lean" build -v Test.HM
-no_match_text "Replayed Test.HM" produced.out
+LAKE_ARTIFACT_CACHE=false test_out "Test/HA.olean' does not hold the bytes its trace records" build -v Test.HM
+match_text "Built Test.HA" produced.out
 # the same for the module's own .olean: GM compiles again instead of keeping the rewritten one
 printf 'def gx := 0\n' > Test/GX.lean
 printf 'import Test.GX\ndef gm := 1\n' > Test/GM.lean
@@ -283,8 +285,8 @@ printf 'module\npublic def du : Nat := 2\n' > Test/UH.lean
 "$LAKE" env lean Test/UH.lean -o .lake/build/lib/lean/Test/UH.olean
 printf 'module\npublic def du : Nat := 1\n' > Test/UH.lean
 printf 'def ux := 0\ndef ux2 := 0\n' > Test/UX.lean
-LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/UN.lean" build -v Test.UN
-no_match_text "Replayed Test.UN" produced.out
+LAKE_ARTIFACT_CACHE=false test_out "Test/UH.olean' does not hold the bytes its trace records" build -v Test.UN
+match_text "Built Test.UH" produced.out
 # a failed rebuild leaves no usage-cutoff records behind
 printf 'import Test.A\ndef b : Bool := a\n' > Test/B.lean
 test_err "Test.B" build Test.B
