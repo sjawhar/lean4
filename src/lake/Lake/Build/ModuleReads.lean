@@ -503,15 +503,31 @@ def plainRelative (n : String) : Bool := Id.run do
   return true
 
 /--
+The name of `p` (normalized) relative to the input root `root` (normalized), as `ModuleReads.ofServiceRecord` joins a
+name in normal form to the root: `none` if `p` is not below it, or the root is not known.
+-/
+def relativeToRoot (root : Option String) (p : String) : Option String :=
+  match root with
+  | none => none
+  | some r =>
+    if r.isEmpty then some p
+    else if r == "/" then if p.startsWith "/" then some (p.drop 1).toString else none
+    else if p.startsWith (r ++ "/") then some (p.drop (r.length + 1)).toString else none
+
+/--
 The verdict on the record of a compile on the build service at `file` (`ModuleReads.classify`), whose names are
 relative to the action's input root, the record's `cwd`: `handed`, the files Lake handed the action (the source, the
-setup, the `needs` files), `imports`, the import artifacts it handed, `outputs`, the action's declared outputs, and
-`sysroot`, the toolchain directory the request names. A handed name is keyed by the action's input digests, without the
-identity a local compile checks; anything else the compile observed, under the input root or not, leaves it with no
-key, as locally. A missing or unreadable file, or one without a `cwd`, is an unknown record.
+setup, the `needs` files), less those of `notRaw`; `imports`, the import artifacts it handed, `outputs`, the action's
+declared outputs, and `sysroot`, the toolchain directory the request names. A handed name is keyed by the action's
+input digests, without the identity a local compile checks; anything else the compile observed, under the input root
+or not, leaves it with no key, as locally. A missing or unreadable file, or one without a `cwd`, is an unknown record.
+
+`classify` looks a handed name up only for an entry of the record, and a request hands every artifact of the closure:
+only the names that an entry spells below the input root, and those not in normal form, are made into paths. The check
+of the writer (`LAKE_READS_CHECK`) takes every name too, and fails if the two verdicts differ.
 -/
 public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs : Array String) (sysroot : String)
-    (cutoff : Bool) : IO ModuleReads := do
+    (cutoff : Bool) (notRaw : Array String := #[]) : IO ModuleReads := do
   let some j ← readRecordJson? file | return .unknown
   let .ok (cwd : String) := j.getObjValAs? String "cwd" | return .unknown
   let root := normalizePath (FilePath.mk cwd)
@@ -525,22 +541,41 @@ public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs
         else some (if r.isEmpty then n else if r == "/" then "/" ++ n else r ++ "/" ++ n)
       | none => normalizePath (FilePath.mk cwd / FilePath.mk n)
   -- The check of the writer (`LAKE_READS_CHECK`) also checks each name's normal form against `normalizePath`'s
-  if (← IO.getEnv "LAKE_READS_CHECK").isSome then
+  let check := (← IO.getEnv "LAKE_READS_CHECK").isSome
+  if check then
     for n in handed ++ imports ++ outputs do
       let full := normalizePath (FilePath.mk cwd / FilePath.mk n)
       unless (inRoot #[n])[0]? == full do
         throw <| IO.userError s!"read record check: the name {n} under {cwd} is {inRoot #[n]}, not {full}"
+  -- The names an entry of the record spells below the input root (`none`: every name)
+  let named? : Option (Std.HashSet String) := if root.isNone then none else
+    let entries := (j.getObjValAs? (Array (Array String)) "reads").toOption.getD #[]
+    some <| entries.foldl (init := {}) fun s e =>
+      match (e[0]?.bind fun sp => normalizePath (FilePath.mk sp)).bind (relativeToRoot root) with
+      | some n => s.insert n
+      | none => s
   let sysroot := FilePath.mk sysroot
   let outs := inRoot outputs
-  let inp : ReadInputs := {
-    raw := (inRoot handed).foldl (·.insert ·) {}
-    imports := (inRoot imports).foldl (·.insert · none) {}
-    outputs := outs.foldl (·.insert ·) {}
-    outputDirs := outs.foldl (init := {}) fun s o => if some (parentOf o) == root then s else s.insert (parentOf o)
-    ranFrom := #[sysroot, sysroot / "lib" / "lean"].filterMap normalizePath
-    identity := false
-    cutoff }
+  let inputs (named? : Option (Std.HashSet String)) : ReadInputs :=
+    let take (names : Array String) : Array String := match named? with
+      | some s => names.filter fun n => !plainRelative n || s.contains n
+      | none => names
+    let notRaw : Std.HashSet String := (take notRaw).foldl (·.insert ·) {}
+    { raw := (inRoot ((take handed).filter (!notRaw.contains ·))).foldl (·.insert ·) {}
+      imports := (inRoot (take imports)).foldl (·.insert · none) {}
+      outputs := outs.foldl (·.insert ·) {}
+      outputDirs := outs.foldl (init := {}) fun s o => if some (parentOf o) == root then s else s.insert (parentOf o)
+      ranFrom := #[sysroot, sysroot / "lib" / "lean"].filterMap normalizePath
+      identity := false
+      cutoff }
+  unless check do return (← ModuleReads.classify j (inputs named?)).reads
+  let inp := inputs none
   let v ← ModuleReads.classify j inp
+  -- The check also compares the verdict on the names the entries spell with the one on every name
+  let r ← ModuleReads.classify j (inputs named?)
+  unless r.reads == v.reads && r.changed? == v.changed? && r.rehash == v.rehash do
+    throw <| IO.userError s!"read record check: {file}: the verdict on the names its entries spell differs from the \
+      verdict on every handed name"
   checkRecordFilter "service" j inp v
   return v.reads
 
