@@ -303,7 +303,7 @@ def project (row : ChunkRow) : ExceptT String IO Projected := do
       ("readAll", .bool (u.foundAll.isSome || u.resolvedAll))]
     lists := [("imports", imports), ("closure", u.digested.map (·.1)), ("reads", reads.toArray),
       ("headers", u.readHeaders.map (·.1)), ("states", u.readStates.map (·.1)),
-      ("classes", u.readInstances.map (·.1)), ("orderedClasses", u.instanceOrderReads)]
+      ("classes", u.readInstances.map (·.1))]
     pairs := [("scopes", u.readScopes.map fun (e, ns, _) => (e, ns))]
     provLists := [("states", u.extMods.map (·.1)), ("classes", u.extInsts.map (·.1))]
     provPairs := [("scopes", u.extScopes.map fun (e, ns, _) => (e, ns))]
@@ -500,9 +500,6 @@ structure ReadSet where
   states : Array Name
   scopes : Array (Name × Name)
   classes : Array Name
-  /-- The classes read whose global instances reached the compile's code in their order (`instanceOrderReads`); every
-  class read when the read set predates the field. -/
-  orderedClasses : Array Name
   provStates : Array Name
   provScopes : Array (Name × Name)
   provClasses : Array Name
@@ -547,10 +544,6 @@ def ReadSet.ofJson (names : Array Name) (j : Json) : Except String (Name × Read
     | .null => pure false
     | .str "keep" => pure true
     | v => throw s!"its read set's `verdict` is {v.compress}, not \"keep\" or null"
-  -- A read set of an older projection has no `orderedClasses`: every class read stays ordered
-  let orderedClasses ← match j.getObjValD "orderedClasses" with
-    | .null => ids j "classes"
-    | _ => ids j "orderedClasses"
   -- Required: without it the tool cannot tell how many modules provide a name read by name, so it refuses the read set
   let .ok namedRows := (← field j "named").getArr? | throw "its read set's `named` is not an array"
   let named ← namedRows.mapM fun p => do
@@ -568,7 +561,6 @@ def ReadSet.ofJson (names : Array Name) (j : Json) : Except String (Name × Read
     states := ← ids j "states"
     scopes := ← pairs j "scopes"
     classes := ← ids j "classes"
-    orderedClasses
     provStates := ← ids provides "states"
     provScopes := ← pairs provides "scopes"
     provClasses := ← ids provides "classes"
@@ -1007,7 +999,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       unless isLegacy j && (changed[j]! || clo[j]!.meets changedBits) do continue
       let c := clo[j]!
       let keyed : Array (String × Bits) :=
-        (rs.orderedClasses.filterMap fun k => (provClasses[k]?).map fun p => (s!"the instances of {k}", p)) ++
+        (rs.classes.filterMap fun k => (provClasses[k]?).map fun p => (s!"the instances of {k}", p)) ++
         (rs.scopes.filterMap fun (e, ns) => if orderFreeScope e then none else
           (provScopes[(e, ns)]?).map fun p => (s!"the entries of {e} scoped to {ns}", p)) ++
         (rs.states.filterMap fun e => (provStates[e]?).map fun p => (s!"the state of {e}", p)) ++

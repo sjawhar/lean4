@@ -74,10 +74,6 @@ public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   also a `readModules` row, so the cutoff reads them as any other; `lake usage-imports` does not count them as reads of
   the compile's own code. -/
   importBookkeeping : Array (Name × Name)
-  /-- The classes whose global instances reached the compile's code in their order: synthesis tried one of them, or a
-  caller of `getInstances` received them (`Lean.noteUsageInstanceGlobal`). A reorder of the providers of any other
-  class read can change nothing the compile did; `lake usage-imports` checks the order of these alone. -/
-  instanceOrderReads : Array Name
   /-- For each name the compile read by name that a module of its closure gives a non-local attribute, those modules
   (`Lean.ModuleUsage.namedProvidersOf`): they provide entries for the name besides its declaring module. -/
   namedProviders : Array (Name × Array Name)
@@ -214,7 +210,6 @@ instance : FromJson UsageSidecar where
       sealedReadsComplete := ← j.getObjValAs? Bool "sealedReadsComplete"
       importBookkeeping := (← j.getObjValAs? (Array (SidecarName × SidecarName)) "importBookkeeping").map
         fun (e, m) => (e.name, m.name)
-      instanceOrderReads := (← j.getObjValAs? (Array SidecarName) "instanceOrderReads").map (·.name)
       namedProviders := (← j.getObjValAs? (Array (SidecarName × Array SidecarName)) "namedProviders").map
         fun (n, ms) => (n.name, ms.map (·.name))
       providesDigest := ← j.getObjValAs? ModuleUsage.Digest "providesDigest"
@@ -413,8 +408,6 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
   let (importedDigests, i) ← nameMap? b i
   let i ← lit? b i ",\"indirect\":".toUTF8
   let (indirect, i) ← arr? name? b i
-  let i ← lit? b i ",\"instanceOrderReads\":".toUTF8
-  let (instanceOrderReads, i) ← arr? name? b i
   let i ← lit? b i ",\"moduleDigest\":".toUTF8
   let (moduleDigest, i) ← digest? b i
   let i ← lit? b i ",\"namedProviders\":".toUTF8
@@ -465,7 +458,7 @@ def decode? (b : ByteArray) : Option (Option UsageSidecar) := do
     noskip, moduleDigest, closure, digested, importedClosures, importedDigests, own, used
     extra := extra.map (·.1)
     resolvedDigest, resolvedAll, sealedReads, sealedReadsComplete, providesDigest, provides, indirect, specKeys, specLookups
-    importBookkeeping, instanceOrderReads, namedProviders
+    importBookkeeping, namedProviders
   }
 
 end UsageLayout

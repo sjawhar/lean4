@@ -57,10 +57,6 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
       Checks that MODULE's read set in the read-sets file RS reads a scope of the root namespace.
   fixture.py hasscope RS MODULE NS
       Checks that MODULE's read set in the read-sets file RS reads a scope of the namespace NS (dotted), of any extension.
-  fixture.py ordered RS MODULE [-] CLASS
-      Checks that MODULE's read set in the read-sets file RS reads the class CLASS (dotted), and that the class is among
-      its `orderedClasses`, the classes whose global instances reached its compile's code in their order; with `-`,
-      that it is not.
   fixture.py hasstate RS MODULE EXT
       Checks that MODULE's read set in the read-sets file RS reads the whole state of the extension EXT (dotted, its
       user name: a private extension's `_private.<module>.0.` prefix is dropped).
@@ -225,8 +221,7 @@ def expect(argv):
                     if dotted(m['name']) == mod:
                         names = d.get('names', [])
                         m = dict(m, **{k: [dotted(names[i]) if names[i] else '[]' for i in m[k]]
-                                       for k in ('imports', 'closure', 'reads', 'headers', 'states', 'classes',
-                                                 'orderedClasses')
+                                       for k in ('imports', 'closure', 'reads', 'headers', 'states', 'classes')
                                        if isinstance(m.get(k), list) and all(isinstance(i, int) for i in m[k])})
                         print(f'  read set ({rs}): {json.dumps(m)}')
             try:
@@ -302,18 +297,6 @@ def main(argv):
         hits = [dotted(d['names'][e]) for e, ns in m['scopes'] if d['names'][ns] == comps(argv[3])]
         assert hits, f'{argv[2]} reads no scope of {argv[3]}'
         print(f'ok {argv[2]} reads the scope {argv[3]} of {hits}')
-    elif cmd == 'ordered':
-        d = json.load(open(argv[1]))
-        m = next(m for m in d['modules'] if dotted(m['name']) == argv[2])
-        want = argv[3] != '-'
-        cls = comps(argv[-1])
-        classes = [d['names'][i] for i in m['classes']]
-        assert cls in classes, f'{argv[2]} reads no class {argv[-1]}: {[dotted(c) for c in classes]}'
-        assert isinstance(m.get('orderedClasses'), list), f'{argv[2]}: no orderedClasses in {argv[1]}'
-        ordered = [d['names'][i] for i in m['orderedClasses']]
-        assert (cls in ordered) == want, \
-            f'{argv[2]}: {argv[-1]} {"not " if want else ""}among the ordered classes {[dotted(c) for c in ordered]}'
-        print(f'ok {argv[2]}: {argv[-1]} {"" if want else "not "}ordered')
     elif cmd == 'named':
         d = json.load(open(argv[1]))
         m = next(m for m in d['modules'] if dotted(m['name']) == argv[2])

@@ -228,12 +228,8 @@ def allowed : List (Name × String) := [
   (`Lean.Compiler.LCNF.Specialize.findSpecCache?, "records recordSpecLookup of the key before it reads the cache, \
     Specialize.lean:64-66"),
   (`Lean.Meta.Match.Extension.getMatcherInfo?, "records noteFound, MatcherInfo.lean:145-150"),
-  (`Lean.Meta.SynthInstance.getInstances, "calls getInstancesFor, which records noteUsageInstance of the class before \
-    it reads, SynthInstance.lean:226-228"),
-  (`Lean.Meta.SynthInstance.mkGeneratorNode?, "calls mkGeneratorNodeFor?, whose getInstancesFor records \
-    noteUsageInstance of the class before it reads, SynthInstance.lean:226-228"),
-  (`Lean.Meta.SynthInstance.newSubgoal, "calls mkGeneratorNodeFor?, whose getInstancesFor records \
-    noteUsageInstance of the class before it reads, SynthInstance.lean:226-228"),
+  (`Lean.Meta.SynthInstance.getInstances, "records noteUsageInstance of the class before it reads, \
+    SynthInstance.lean:218-219"),
   (`Lean.Meta.isInstanceCore, "records noteFound, Instances.lean:369-371"),
   (`Lean.Meta.getInstancePriority?, "records noteFound, Instances.lean:377-379"),
   (`Lean.Meta.getInstanceAttrKind?, "records noteFound, Instances.lean:383-385"),

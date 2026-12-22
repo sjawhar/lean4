@@ -205,11 +205,9 @@ def checkSystem : SynthM Unit := do
 instance : Inhabited (SynthM α) where
   default := fun _ _ => default
 
-/-- `getInstances`, which records the class as one whose global instances reached code in their order only if `handOut`
-is set: in `main`'s search it is not (`synthMainHolds`), and `generate` records each global candidate it tries
-(`noteUsageInstanceTried`). -/
+/-- Return globals and locals instances that may unify with `type` -/
 @[noinline]
-private def getInstancesFor (type : Expr) (handOut : Bool) : MetaM (Array Instance) := do
+def getInstances (type : Expr) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
   let localInstances ← getLocalInstances
   forallTelescopeReducing type fun _ type => do
@@ -218,7 +216,6 @@ private def getInstancesFor (type : Expr) (handOut : Bool) : MetaM (Array Instan
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
       let env := noteUsageInstance className (← getEnv)
-      let env := if handOut then noteUsageInstanceGlobal className env else env
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
       let globalInstances := instances.discrTree
       let result ← globalInstances.getUnify type
@@ -249,24 +246,13 @@ private def getInstancesFor (type : Expr) (handOut : Bool) : MetaM (Array Instan
                 order := order.push i
             return order
           result := result.push { val := linst.fvar, synthOrder }
-      if (← isTracingEnabledFor `Meta.synthInstance.instances) then
-        -- the trace prints the global candidates in their order
-        addTrace `Meta.synthInstance.instances
-          (noteUsageInstanceGlobal className (result.map (·.val) : MessageData))
+      trace[Meta.synthInstance.instances] result.map (·.val)
       return result
 
-/-- Return globals and locals instances that may unify with `type`, globals first, sorted by priority. The caller
-receives the global candidates in their order, so the class is recorded as one whose global instances reached code in
-their order (`noteUsageInstanceGlobal`). -/
-@[noinline]
-def getInstances (type : Expr) : MetaM (Array Instance) :=
-  getInstancesFor type true
-
-/-- `mkGeneratorNode?`, which `newSubgoal` calls with `handOut` false in `main`'s search (`synthMainHolds`). -/
-private def mkGeneratorNodeFor? (key mvar : Expr) (handOut : Bool) : MetaM (Option GeneratorNode) := do
+def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
   let mvarType  ← inferType mvar
   let mvarType  ← instantiateMVars mvarType
-  let instances ← getInstancesFor mvarType handOut
+  let instances ← getInstances mvarType
   if instances.isEmpty then
     return none
   else
@@ -277,19 +263,12 @@ private def mkGeneratorNodeFor? (key mvar : Expr) (handOut : Bool) : MetaM (Opti
       currInstanceIdx := instances.size
     }
 
-/-- A generator node for `mvar`; its `instances` hand the global candidates out in their order, so the class is recorded
-as one whose global instances reached code in their order (`noteUsageInstanceGlobal`). -/
-@[noinline]
-def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) :=
-  mkGeneratorNodeFor? key mvar true
-
 /--
   Create a new generator node for `mvar` and add `waiter` as its waiter.
   `key` must be `mkTableKey mctx mvarType`. -/
-@[noinline]
 def newSubgoal (mctx : MetavarContext) (key : Expr) (mvar : Expr) (waiter : Waiter) : SynthM Unit :=
   withMCtx mctx do withTraceNode' `Meta.synthInstance do
-    match (← mkGeneratorNodeFor? key mvar (!synthMainHolds (← read))) with
+    match (← mkGeneratorNode? key mvar) with
     | none      => pure ((), m!"no instances for {key}")
     | some node =>
       let entry : TableEntry := { waiters := #[waiter] }
@@ -653,10 +632,6 @@ def generate : SynthM Unit := do
       withTraceNode `Meta.synthInstance.apply
         (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do
       modifyTop fun gNode => { gNode with currInstanceIdx := idx }
-      -- A global candidate (a constant; a local one is a free variable) reaches the search in its order
-      let inst := match inst.val.getAppFn with
-        | .const c _ => noteUsageInstanceTried c inst
-        | _ => inst
       if let some (mctx, subgoals) ← tryResolve mvar inst then
         consume { key, mvar, subgoals, mctx, size := 0 }
         return some ()
@@ -714,18 +689,13 @@ def main (type : Expr) (maxResultSize : Nat) : MetaM (Option AbstractMVarsResult
   withCurrHeartbeats do
      let mvar ← mkFreshExprMVar type
      let key  ← mkTableKey type
-     -- `main`'s context is registered for the search (`synthMainHolds`): its nodes hand their global candidates to
-     -- `generate` alone, as no caller receives the search's state
      let action : SynthM (Option AbstractMVarsResult) := do
        newSubgoal (← getMCtx) key mvar Waiter.root
-       let r ← synth
-       return noteSynthMainExit r
+       synth
      tryCatchRuntimeEx
        -- unrestricted: a limit, exceeding it throws
-       (action.run (noteSynthMainEnter { maxResultSize, maxHeartbeats := getMaxHeartbeats (← getOptionsUnrestricted) })
-         |>.run' {})
+       (action.run { maxResultSize, maxHeartbeats := getMaxHeartbeats (← getOptionsUnrestricted) } |>.run' {})
        fun ex =>
-         let ex := noteSynthMainExit ex
          if ex.isRuntime then
            throwError "failed to synthesize{indentExpr type}\n{ex.toMessageData}{useDiagnosticMsg}"
          else

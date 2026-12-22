@@ -1499,9 +1499,8 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.CodeAction.holeCodeActionExt, `Lean.CodeAction.cmdCodeActionExt]),
   (.outputCallbacks, "Instances.lean default exporter and Match/MatcherInfo.lean exporter use only the separate local-entry list", [
     `Lean.Meta.defaultInstanceExtension, `Lean.Meta.Match.Extension.extension]),
-  (.recordsK8, "instance synthesis reads only the identified class through raw instance state (getInstancesFor, \
-      behind getInstances and mkGeneratorNode?)", [
-    `Lean.Meta.SynthInstance.getInstancesFor]),
+  (.recordsK8, "instance synthesis reads only the identified class through raw instance state", [
+    `Lean.Meta.SynthInstance.getInstances]),
   (.recordsSpec, "specialization cache lookup records its expression key", [
     `Lean.Compiler.LCNF.Specialize.findSpecCache?]),
   (.usageInternal, "audited usage/output probes use raw accessors without hiding user callbacks", [
@@ -1525,7 +1524,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
   (.usageInternal, "raw metadata snapshots after output and complete cross-table export probes", [
     `Lean.ModuleUsage.readDigests, `Lean.declMetaEntriesRaw, `Lean.declMetaExportedEntries,
     `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest, `Lean.ModuleUsage.reachedByRefs,
-    `Lean.ModuleUsage.instanceOrderReadsOf, `Lean.ModuleUsage.namedProvidersOf]),
+    `Lean.ModuleUsage.namedProvidersOf]),
   (.usageInternal, "Lake checks on-disk toolchain module data, not a compiling module's environment", [
     `Lake.readKernelProvides, `Lake.readKernelProvides.go]),
   (.importMachinery, "header import/setup builds the environment every module starts from; imported-read recording \
@@ -1637,7 +1636,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Tactic.FunInd.deriveInductionStructural.doRealize, `Lean.Tactic.FunInd.isFunInductName,
     `Lean.isExternC, `Lean.Compiler.LCNF.hasTrivialStructure?]),
   (.passesExtension, "SynthInstance.lean synthInstanceCore? names the instance extension only to record its \
-      generation (recordExtGenAccess); per-class reads go through getInstancesFor (K8)", [
+      generation (recordExtGenAccess); per-class reads go through getInstances (K8)", [
     `Lean.Meta.synthInstanceCore?])]
 
 def siteTable : List (Name × SiteClass × String) := Id.run do

@@ -111,26 +111,6 @@ printf 'import T.X\nimport T.Y\ntheorem side : x = 1 := rfl\n' > T/PickSide.lean
 printf 'import T.PickA\nimport T.PickB\nimport T.PickUmbrella\nimport T.PickSide\n' > T/Pick2Consumer.lean
 printf 'example : Pick.val (self := inferInstance) = 2 := rfl\nexample : pickMarker = 0 := rfl\n' >> T/Pick2Consumer.lean
 printf 'example : x = 1 := side\n' >> T/Pick2Consumer.lean
-# Instance order read only through a local instance (INTERFACE.md Revision 16): T.GhostUse's search for Ghost is answered
-# by its own local instance, so the order of T.GhostA's and T.GhostB's global instances, which the umbrella reverses,
-# reaches nothing it does; T.GhostReader hands Ghost's candidates to its own code (`getInstances`), so their order does
-printf 'class Ghost where\n  v : Nat\n' > T/Ghost.lean
-printf 'import T.Ghost\ninstance ghostA : Ghost := ⟨1⟩\n' > T/GhostA.lean
-printf 'import T.Ghost\ninstance ghostB : Ghost := ⟨2⟩\n' > T/GhostB.lean
-printf 'import T.GhostB\nimport T.GhostA\ndef ghostMarker : Nat := 0\n' > T/GhostUmbrella.lean
-printf 'import T.GhostA\nimport T.GhostB\nimport T.GhostUmbrella\n' > T/GhostUse.lean
-printf 'def ghostLocal [Ghost] : Nat := Ghost.v\nexample : ghostMarker = 0 := rfl\n' >> T/GhostUse.lean
-cat > T/GhostReader.lean <<'EOF'
-import Lean
-import T.GhostA
-import T.GhostB
-import T.GhostUmbrella
-open Lean Meta in
-run_meta do
-  let insts ← SynthInstance.getInstances (mkConst ``Ghost)
-  unless insts.size == 2 do throwError "expected the two instances of Ghost"
-example : ghostMarker = 0 := rfl
-EOF
 # An order-free extension: T.NsUse reads the namespace Foo, which T.NsA and T.NsB both register; dropping its redundant
 # import of T.NsA reverses their order, which namespacesExt's join cannot observe
 printf 'namespace Foo\ndef a : Nat := 1\nend Foo\n' > T/NsA.lean
@@ -417,20 +397,6 @@ test_cmd $FIX manifest pick.json T.PickConsumer T.Pick T.PickA T.PickB T.PickUmb
 test_status 0 usage-imports analyze --manifest pick.json --readsets rs8.json --out pick-report.json
 test_cmd $FIX expect pick-report.json clean 1 \
   'T.PickConsumer unchanged=yes keep=T.PickA/T.PickA/unchanged,T.PickB/T.PickB/unchanged,T.PickUmbrella/T.PickUmbrella/unchanged'
-
-# Revision 16: T.GhostUse's search for Ghost tried no global candidate, so Ghost is not among its ordered classes, and the
-# reorder that its removal of T.GhostA and T.GhostB makes is allowed; T.GhostReader received Ghost's candidates, so Ghost
-# is, and the same edit is refused; T.PickConsumer tried Pick's global candidates, and stays refused (above)
-test_cmd $FIX chunk chunk11.json T.Ghost T.GhostA T.GhostB T.GhostUmbrella T.GhostUse T.GhostReader
-test_status 0 usage-imports project --manifest chunk11.json --out rs11.json
-test_cmd $FIX ordered rs11.json T.GhostUse - Ghost
-test_cmd $FIX ordered rs11.json T.GhostReader Ghost
-test_cmd $FIX ordered rs8.json T.PickConsumer Pick
-test_cmd $FIX manifest ghost.json T.GhostUse,T.GhostReader T.Ghost T.GhostA T.GhostB T.GhostUmbrella T.GhostUse T.GhostReader
-test_status 1 usage-imports analyze --manifest ghost.json --readsets rs11.json --out ghost-report.json
-test_cmd $FIX expect ghost-report.json findings 2 \
-  'T.GhostUse remove=T.GhostA,T.GhostB keep=T.GhostUmbrella/T.GhostUmbrella/read' \
-  'T.GhostReader unchanged=yes keep=T.GhostA/T.GhostA/unchanged,T.GhostB/T.GhostB/unchanged,T.GhostUmbrella/T.GhostUmbrella/unchanged,Lean/Lean/unchanged'
 
 # An incomplete reader freezes every module of its closure and keeps its own imports (review-usage-imports-r2.md R2-1):
 # T.HeaderConsumer's record, incomplete, without its header observation, still keeps T.A's import of T.X (input A), and

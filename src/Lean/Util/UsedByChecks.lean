@@ -209,52 +209,6 @@ def noteUsageInstanceNative {α : Type u} (cls : @& Name) (x : α) : α := x
 def noteUsageInstance {α : Type u} (cls : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageInstanceNative cls x
 
-@[never_extract, extern "lean_usage_note_instance_global"]
-def noteUsageInstanceGlobalNative {α : Type u} (cls : @& Name) (x : α) : α := x
-
-/-- Records a class whose global instances reached code in their order: a caller of `getInstances` or of
-`mkGeneratorNode?` received the candidate array, a search outside `SynthInstance.main` made a generator node, or the
-candidates were traced. The mark is a name hash in static storage, so that it takes nothing from Lean's heap and keeps
-none of its objects: it moves neither a heartbeat nor an address of the compile. -/
-@[inline, never_extract]
-def noteUsageInstanceGlobal {α : Type u} (cls : @& Name) (x : α) : α :=
-  if Internal.isStage0 () then x else noteUsageInstanceGlobalNative cls x
-
-@[never_extract, extern "lean_usage_note_instance_tried"]
-def noteUsageInstanceTriedNative {α : Type u} (inst : @& Name) (x : α) : α := x
-
-/-- Records a global instance, by its constant, that instance synthesis tried: the global instances of its class reached
-the search in their order. The usage writer maps each to its class. Kept as `noteUsageInstanceGlobal` keeps its marks. -/
-@[inline, never_extract]
-def noteUsageInstanceTried {α : Type u} (inst : @& Name) (x : α) : α :=
-  if Internal.isStage0 () then x else noteUsageInstanceTriedNative inst x
-
-@[never_extract, extern "lean_usage_synth_main_enter"]
-def noteSynthMainEnterNative {α : Type u} (ctx : α) : α := ctx
-
-/-- Registers `ctx`, the context of a `SynthInstance.main` search, on this thread until `noteSynthMainExit`: the
-search's generator nodes hand their global candidates to `generate` alone (`synthMainHolds`). The registry is a
-fixed array in thread-local storage and holds no reference: `ctx` stays alive while its search runs. -/
-@[inline, never_extract]
-def noteSynthMainEnter {α : Type u} (ctx : α) : α :=
-  if Internal.isStage0 () then ctx else noteSynthMainEnterNative ctx
-
-@[never_extract, extern "lean_usage_synth_main_exit"]
-def noteSynthMainExitNative {α : Type u} (x : α) : α := x
-
-/-- Ends the innermost `SynthInstance.main` search of this thread (`noteSynthMainEnter`). -/
-@[inline, never_extract]
-def noteSynthMainExit {α : Type u} (x : α) : α :=
-  if Internal.isStage0 () then x else noteSynthMainExitNative x
-
-@[never_extract, extern "lean_usage_synth_main_holds"]
-def synthMainHoldsNative {α : Type u} (ctx : @& α) : Bool := false
-
-/-- Whether `ctx` is the context of a `SynthInstance.main` search running on this thread (`noteSynthMainEnter`). -/
-@[inline, never_extract]
-def synthMainHolds {α : Type u} (ctx : @& α) : Bool :=
-  if Internal.isStage0 () then false else synthMainHoldsNative ctx
-
 @[extern "lean_usage_found_names"]
 private def foundNamesNative : BaseIO (Array Name) := pure #[]
 @[inline] def foundNames : BaseIO (Array Name) :=
@@ -287,26 +241,6 @@ private def usageReadScopesNative : BaseIO (Array (Name × Name)) := pure #[]
 private def usageReadInstancesNative : BaseIO (Array Name) := pure #[]
 @[inline] def usageReadInstances : BaseIO (Array Name) :=
   if Internal.isStage0 () then pure #[] else usageReadInstancesNative
-@[extern "lean_usage_instance_global_class"]
-private def usageInstanceGlobalClassNative (cls : @& Name) : BaseIO Bool := pure true
-/-- Whether `noteUsageInstanceGlobal` marked `cls`, or a class with the same hash. -/
-@[inline] def usageInstanceGlobalClass (cls : Name) : BaseIO Bool :=
-  if Internal.isStage0 () then pure true else usageInstanceGlobalClassNative cls
-@[extern "lean_usage_instance_tried"]
-private def usageInstanceTriedNative (inst : @& Name) : BaseIO Bool := pure true
-/-- Whether `noteUsageInstanceTried` marked `inst`, or an instance with the same hash. -/
-@[inline] def usageInstanceTried (inst : Name) : BaseIO Bool :=
-  if Internal.isStage0 () then pure true else usageInstanceTriedNative inst
-@[extern "lean_usage_instance_tried_count"]
-private def usageInstanceTriedCountNative : BaseIO Nat := pure 0
-/-- How many distinct hashes `noteUsageInstanceTried` marked. -/
-@[inline] def usageInstanceTriedCount : BaseIO Nat :=
-  if Internal.isStage0 () then pure 0 else usageInstanceTriedCountNative
-@[extern "lean_usage_instance_order_saturated"]
-private def usageInstanceOrderSaturatedNative : BaseIO Bool := pure true
-/-- Whether a mark found its static set full and was dropped: the writer then counts every class read as ordered. -/
-@[inline] def usageInstanceOrderSaturated : BaseIO Bool :=
-  if Internal.isStage0 () then pure true else usageInstanceOrderSaturatedNative
 @[extern "lean_usage_read_headers"]
 private def usageReadHeadersNative : BaseIO (Array Name) := pure #[]
 @[inline] def usageReadHeaders : BaseIO (Array Name) :=
