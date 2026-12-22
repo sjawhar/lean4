@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Checks `usekey.part` files (doc/dev/usekey-part.md, format 4) against the version-27 usage keys Lake wrote.
+"""Checks `usekey.part` files (doc/dev/usekey-part.md, format 5) against the version-27 usage keys Lake wrote.
 
     check.py [--known=GLOB=REASON]... [--olean-sha-all] [--require=KIND,...] PARTS_DIR LEAN ROOT...
 
-PARTS_DIR holds the parts that `lean --usekey` wrote, in format version 4 (`wrap-lean.sh` names them `<n>.part`), the
+PARTS_DIR holds the parts that `lean --usekey` wrote, in format version 5 (`wrap-lean.sh` names them `<n>.part`), the
 compact records that `lean --usage-compact` wrote beside them (`<n>.compact`), and `<n>.args`. Each ROOT is searched for
 the keys Lake wrote today (`.usekey` parts of `*.usepack` packs, wherever a pack is: build directories and artifact
 caches) and for usage indexes (`usage-index/**/<name>.json` and `<name>.pre`). A key is matched with the parts whose
 header names the same `.usage` and `.olean` digests. For each matched key:
 
-  1. the key that joins the part with Lake's fields (`closure`, `local`, `log`, `input`, `modsys` and each `extra`
-     entry's `.olean` hash from the key; the header's `extra` entries of the modules the key's `extra` names, whose
-     names and `moduleDigest`s must be the key's, in order) equals the key byte for byte;
+  1. the key that joins the part with Lake's fields (`closure`, `local`, `log`, `input`, `modsys`, `pins`, which Lake
+     derives from the header's `rows`, and each `extra` entry's `.olean` hash from the key; the header's `extra`
+     entries of the modules the key's `extra` names, whose names and `moduleDigest`s must be the key's, in order)
+     equals the key byte for byte;
   2. the same join without `input`, whose `Lake.Hash.ofString` names the compile's usage-index entry, equals the key
      without its `input`; that name is looked up among the usage-index entries found;
   3. for each compact record found (`<name>.pre`, `PrefilterUsage.encode` of the `.usage` as the usage index made it),
@@ -131,8 +132,15 @@ def read_pack_key(path):
         return key
 
 
+# A part's header without its `rows` holds no closure-sized field: `extra` and `importedClosures` list the modules the
+# compile used beyond its closure and its direct imports, a few at most in these trees.
+HEADER_BOUND = 4096
+
+
 def parse_part(path):
-    """A part of format version 4 at path, with the compact record beside it (`<n>.compact`; None if there is none)."""
+    """A part of format version 5 at path, with the compact record beside it (`<n>.compact`; None if there is none):
+    its header holds no closure row and no pins (`rows`, one hex digit per closure module, and the digests of the rows
+    with data instead), and, but for `rows`, a size that does not grow with the closure (at most HEADER_BOUND)."""
     with open(path, 'rb') as f:
         b = f.read()
     nl = b.index(b'\n')
@@ -140,9 +148,18 @@ def parse_part(path):
     hdr = json.loads(h)
     rest = b[nl + 1:]
     size_e = hdr['importerE'] or 0
-    if (hdr.get('version') != 4 or 'compact' in hdr or 'modsys' in hdr or 'modsysAll' in hdr or
+    if (hdr.get('version') != 5 or 'compact' in hdr or 'modsys' in hdr or 'modsysAll' in hdr or
             len(rest) != hdr['importer'] + size_e or len(hdr['oleanSha']) != 32):
-        raise ValueError(f'{path}: not a part of version 4 with the sizes its header gives')
+        raise ValueError(f'{path}: not a part of version 5 with the sizes its header gives')
+    if 'closureFlat' in hdr or 'pins' in hdr:
+        raise ValueError(f'{path}: its header holds closure rows or pins')
+    rows = hdr.get('rows')
+    if (not isinstance(rows, str) or any(c not in '0123456789abcdef' for c in rows)
+            or not isinstance(hdr.get('rowsExact'), bool)
+            or any(not isinstance(hdr.get(k), str) or len(hdr[k]) != 32 for k in ('rowsData', 'rowsDataModules'))):
+        raise ValueError(f'{path}: its header has no rows of hex digits, row digests or rowsExact')
+    if len(h) - len(rows) > HEADER_BOUND:
+        raise ValueError(f'{path}: its header without rows is {len(h) - len(rows)} bytes, over {HEADER_BOUND}')
     compact_path = path[:-len('.part')] + '.compact'
     compact = None
     if os.path.isfile(compact_path):
@@ -178,7 +195,7 @@ def join(key_members, part, with_input=True, importer=None):
     if with_input and 'input' in km:
         out += b',"input":' + km['input']
     out += b',"local":' + km['local'] + b',"log":' + km['log']
-    out += b',"modsys":' + km['modsys'] + b',"olean":' + raw['olean'] + b',"pins":' + raw['pins']
+    out += b',"modsys":' + km['modsys'] + b',"olean":' + raw['olean'] + b',"pins":' + km['pins']
     if hdr['private'] is not None:
         out += b',"private":' + raw['private']
     if hdr['server'] is not None:
