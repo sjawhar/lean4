@@ -771,14 +771,19 @@ public def fileId? (path : FilePath) : BaseIO (Option (UInt64 × UInt64)) := do
 
 /--
 The identity of a file whose hash `take` takes (`Artifact.id?`): its device and inode before and after, if the two
-agree, so that the hash is of that object; else `none`.
+agree and so do its size and modification time, so that the hash is of that object at rest (a file rewritten in place
+keeps its device and inode); else `none`.
 -/
 @[specialize] public def withFileId [Monad m] [MonadLiftT BaseIO m] (path : FilePath) (take : m α) :
     m (α × Option (UInt64 × UInt64)) := do
-  let before ← fileId? path
+  let stat : BaseIO (Option (UInt64 × UInt64 × UInt64 × IO.FS.SystemTime)) := do
+    match ← path.metadata.toBaseIO with
+    | .ok m => return some (m.device, m.inode, m.byteSize, m.modified)
+    | .error _ => return none
+  let before ← stat
   let a ← take
-  let after ← fileId? path
-  return (a, if before == after then before else none)
+  let after ← stat
+  return (a, if before == after then before.map fun (d, i, _) => (d, i) else none)
 
 /--
 The identity (`Artifact.id?`) of `file` where it is the cache entry `entry` (the same device and inode), which holds the
