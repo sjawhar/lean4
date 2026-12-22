@@ -20,6 +20,12 @@ another address space, which moves address-sensitive commands such as `simprocEv
 the test-only `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST=1`, keeps the recorders running in the compile's arenas after the
 refusal, the behaviour before the fix, and must change a command: the probe's `hbprobe.control.base` counts one
 heartbeat more whenever recording is on.
+
+The third half is the required control: the test-only `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST=1` makes the recorders work as
+they did before LINUX-2693's heartbeat fix (on the compile's heap, keeping its objects and the values they hand back by
+reference). Each of its two arms, the switch alone and the switch on the shared fallback of a refused reservation, must
+change no command with recording off, and, set on both sides, must make recording on fail at least ten commands of
+`compileHeapFiles` by c-heartbeats' rule.
 -/
 
 open Lean
@@ -66,20 +72,20 @@ def fails (xs ys : List Nat) : Bool :=
     let spread := xs.foldl max 0 - xs.foldl min xs.head!
     (twiceMedian ys - twiceMedian xs).natAbs > 2 * max (2 * spread) 1
 
-/-- The commands that differ between two settings of one file, judged as c-heartbeats judges them, each named with its
-values and `side`, the second setting's name. `as` and `bs` are compiles of the two settings (recording off first), and
-`a i` and `b i` make the `i`th compile of each. A command that is the same in each side's compiles of `as` and `bs` but
-differs between them is compiled until each side has twelve compiles: it fails if each side stays constant through all
-twelve, and where a side varies it is judged as a noisy command (`fails`), on twenty-four compiles a side if it exceeds
-its bound at twelve. A command with two values in repeated compiles, which address-sensitive work gives
-(`simprocEval3.lean`), can land on one value in each side's first three compiles. -/
+/-- The commands that differ between two settings of one file, judged as c-heartbeats judges them, each with its key
+and named with its values and `side`, the second setting's name. `as` and `bs` are compiles of the two settings
+(recording off first), and `a i` and `b i` make the `i`th compile of each. A command that is the same in each side's
+compiles of `as` and `bs` but differs between them is compiled until each side has twelve compiles: it fails if each
+side stays constant through all twelve, and where a side varies it is judged as a noisy command (`fails`), on
+twenty-four compiles a side if it exceeds its bound at twelve. A command with two values in repeated compiles, which
+address-sensitive work gives (`simprocEval3.lean`), can land on one value in each side's first three compiles. -/
 def differing (side : String) (a b : Nat → IO (Std.HashMap String Nat)) (as bs : Array (Std.HashMap String Nat)) :
-    IO (Array String) := do
+    IO (Array (String × String)) := do
   let (x, y) := (stable as.toList, stable bs.toList)
   let mut ks := x.toList.filterMap fun (k, v) => if (y[k]?.map (· != v)).getD false then some k else none
   let mut as := as
   let mut bs := bs
-  let mut out : Array String := #[]
+  let mut out : Array (String × String) := #[]
   for n in [12, 24] do
     if ks.isEmpty then break
     while as.size < n do as := as.push (← a as.size)
@@ -92,7 +98,7 @@ def differing (side : String) (a b : Nat → IO (Std.HashMap String Nat)) (as bs
       if fails xs ys then
         if exact || n == 24 then
           let vals (zs : List Nat) := if zs.all (· == zs.head!) then toString zs.head! else toString zs
-          out := out.push s!"{k}: {vals xs} off, {vals ys} {side}"
+          out := out.push (k, s!"{k}: {vals xs} off, {vals ys} {side}")
         else over := k :: over
     ks := over
   return out
@@ -126,7 +132,7 @@ side gives 105 in its first three compiles only (a transient). -/
     for (k, v) in (stable off.toList).toList do
       if stableOn.contains k then compared := compared + 1
       if plant[k]? != some v then planted := planted + 1
-    for d in ← differing "on" (fun _ => rows file false) (fun _ => rows file true) off on do
+    for (_, d) in ← differing "on" (fun _ => rows file false) (fun _ => rows file true) off on do
       differ := differ.push s!"{file} {d}"
   IO.println s!"commands compared: {decide (compared ≥ 40)}"
   IO.println s!"commands whose heartbeats differ with recording on: {differ}"
@@ -155,10 +161,50 @@ def refusedFiles : List String := ["simprocEval3.lean", "heartbeatReportProbe.le
     let fallback ← rows file true #[refuse, fallbackOn]
     for (k, v) in (stable off.toList).toList do
       if fallback[k]? != some v then moved := moved + 1
-    for d in ← differing "refused" offRun refusedRun off refused do
+    for (_, d) in ← differing "refused" offRun refusedRun off refused do
       differ := differ.push s!"{file} {d}"
-    for d in ← differing "off with the fallback" offRun offFallbackRun off offFallback do
+    for (_, d) in ← differing "off with the fallback" offRun offFallbackRun off offFallback do
       offDiffer := offDiffer.push s!"{file} {d}"
   IO.println s!"commands whose heartbeats differ with the reservation refused: {differ}"
   IO.println s!"commands whose heartbeats the fallback changes with recording off: {offDiffer}"
   IO.println s!"the fallback in the compile's arenas changes a command's heartbeats: {decide (moved > 0)}"
+
+/-- For the compile-heap switch (`LEAN_USAGE_HEAP_COMPILE_HEAP_TEST=1`, tests only), which makes the recorders work as
+before LINUX-2693's heartbeat fix: a file of simp's reads, and the probe. -/
+def compileHeapFiles : List String := ["simpSInt.lean", "heartbeatReportProbe.lean"]
+
+/-- An arm of the heartbeat control over `compileHeapFiles`: `arm`, environment variables that `base` holds too. The
+commands that `arm` changes against `base`, both with recording off, and the number of commands that recording on fails
+by c-heartbeats' rule under `arm`, the probe's control rows apart (they count one heartbeat more whenever recording is
+on). -/
+def armCheck (base arm : Array (String × Option String)) : IO (Array String × Nat) := do
+  let mut offDiffer : Array String := #[]
+  let mut moved := 0
+  for file in compileHeapFiles do
+    let baseRun := fun (_ : Nat) => rows file false base
+    let offRun := fun (_ : Nat) => rows file false arm
+    let onRun := fun (_ : Nat) => rows file true arm
+    let baseOff ← (List.range 3).toArray.mapM baseRun
+    let off ← (List.range 3).toArray.mapM offRun
+    let on ← (List.range 3).toArray.mapM onRun
+    for (_, d) in ← differing "off with the arm" baseRun offRun baseOff off do
+      offDiffer := offDiffer.push s!"{file} {d}"
+    -- the arm on both sides: with recording off it changes nothing, so a difference comes from the recorders
+    for (k, _) in ← differing "on" offRun onRun off on do
+      if !((k.splitOn " ").getLast!.startsWith "hbprobe.control") then moved := moved + 1
+  return (offDiffer, moved)
+
+#eval show IO Unit from do
+  let (offDiffer, moved) ← armCheck #[] #[("LEAN_USAGE_HEAP_COMPILE_HEAP_TEST", some "1")]
+  IO.println s!"commands whose heartbeats the compile-heap switch changes with recording off: {offDiffer}"
+  IO.println s!"the compile-heap switch fails ten commands with recording on: {decide (moved ≥ 10)}"
+
+/- The required arm with a failed reservation: the reservation refused, the recorders kept on through the shared
+fallback, and the compile-heap switch, so that they run as before the heartbeat fix. With recording off, the fallback
+and the switch change nothing against the refused reservation alone. -/
+#eval show IO Unit from do
+  let refuse := ("LEAN_USAGE_HEAP_RESERVE_TEST", some "4611686018427387904")
+  let (offDiffer, moved) ← armCheck #[refuse]
+    #[refuse, ("LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST", some "1"), ("LEAN_USAGE_HEAP_COMPILE_HEAP_TEST", some "1")]
+  IO.println s!"commands whose heartbeats the fallback and the switch change with recording off: {offDiffer}"
+  IO.println s!"the switch on the fallback fails ten commands with recording on: {decide (moved ≥ 10)}"

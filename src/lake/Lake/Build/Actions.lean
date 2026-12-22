@@ -169,13 +169,15 @@ public def ccEnv : BaseIO (Array (String × String)) := do
 /--
 The usage recorders' test-only switches that are set in Lake's environment, each with its value: a module's compile
 gets them as they are, as a test hook. The recorder heap's (`LEAN_USAGE_HEAP_RESERVE_TEST`,
-`LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST`; see `src/runtime/mimalloc.cpp`) change nothing with recording off, and with it on
-the usage record names the failed reservation and is never kept. The seal's (`LEAN_USAGE_SEALED_DROP_TEST`,
-`Lean.ModuleUsage.sealedDropTest`) leaves readers out of the record, for the seal's plants only. They enter no key.
+`LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST`, `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST`; see `src/runtime/mimalloc.cpp` and
+`src/library/usage_digest.cpp`) change nothing with recording off; with it on the first two make the usage record name
+the failed reservation, never kept, and the third makes the recorders work as before LINUX-2693's heartbeat fix. The
+seal's (`LEAN_USAGE_SEALED_DROP_TEST`, `Lean.ModuleUsage.sealedDropTest`) leaves readers out of the record, for the
+seal's plants only. They enter no key.
 -/
 public def usageTestEnv : BaseIO (Array (String × String)) :=
-  #["LEAN_USAGE_HEAP_RESERVE_TEST", "LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST", "LEAN_USAGE_SEALED_DROP_TEST"].filterMapM
-    fun name => return (← IO.getEnv name).map (name, ·)
+  #["LEAN_USAGE_HEAP_RESERVE_TEST", "LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST", "LEAN_USAGE_HEAP_COMPILE_HEAP_TEST",
+    "LEAN_USAGE_SEALED_DROP_TEST"].filterMapM fun name => return (← IO.getEnv name).map (name, ·)
 
 /--
 `args` with the environment of a native compile or link, and of the C compiler's identity probe (`Lake.CcIdentity`),
