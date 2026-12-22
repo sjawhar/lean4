@@ -27,6 +27,8 @@ import Lean.Util.ModuleUsage
 import Lean.Util.Path
 import Std.Data.HashMap
 import Std.Data.HashSet
+import Std.Internal.UV.Signal
+import Std.Sync.Mutex
 import Init.Data.String.TakeDrop
 
 /-! # `lake usage-imports`: an import minimizer from usage-cutoff records
@@ -1492,20 +1494,34 @@ def processEnv : IO (Array (String × ByteArray)) := do
 /-- The supervisor each build of `verify` runs under (`python3 -c containScript LEFT CMD ARG...`). It makes itself the
 child subreaper of every process the build starts (`prctl(PR_SET_CHILD_SUBREAPER)`, Linux), runs `CMD ARG...`, and
 once that exits kills every process the build left, which the kernel re-parents to it whatever session it is in,
-until none is left. It writes each to `LEFT`, its pid and command line, one per line, and exits as `CMD` did; it writes
-`unsupported: <why>` and exits 125 when it cannot be the subreaper. -/
+until none is left. SIGTERM (`verify` stopped) kills `CMD` at once, and then the same. It writes each process it
+killed to `LEFT`, its pid and command line, one per line, and exits as `CMD` did; it writes `unsupported: <why>` and
+exits 125 when it cannot be the subreaper. -/
 def containScript : String := "import ctypes, os, signal, sys
 left = sys.argv[1]
 libc = ctypes.CDLL(None, use_errno=True)
 if libc.prctl(36, 1, 0, 0, 0) != 0:
     open(left, 'w').write('unsupported: prctl(PR_SET_CHILD_SUBREAPER) fails, errno %d\\n' % ctypes.get_errno())
     sys.exit(125)
+child, termed = [], []
+def term(signum, frame):
+    termed.append(signum)
+    for c in child:
+        try:
+            os.kill(c, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+signal.signal(signal.SIGTERM, term)
 pid = os.fork()
 if pid == 0:
     try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         os.execvp(sys.argv[2], sys.argv[2:])
     finally:
         os._exit(127)
+child.append(pid)
+if termed:
+    term(signal.SIGTERM, None)
 rc = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
 me, found = os.getpid(), []
 def reap():
@@ -2052,6 +2068,10 @@ structure VerifyArgs where
   /-- `--coverage <file>`: no build; for each library of the root package taken as the scope, and for `--scope` when
   given, what such a run could verify, written to the file. -/
   coverage? : Option FilePath := none
+  /-- `--log <file>`: every progress line is also written to the file, which the record seals. -/
+  log? : Option FilePath := none
+  /-- `--progress-seconds <n>`: the run's memory is reported every `n` seconds, besides at each stage. -/
+  progressSeconds : Nat := 60
 
 def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
   | [], a => .ok a
@@ -2064,6 +2084,11 @@ def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
     | some k => if k == 0 then .error "`--max-rounds` takes a number of rounds of at least 1"
       else parseVerifyArgs rest { a with maxRounds? := some k }
     | none => .error s!"`--max-rounds` takes a number of rounds, not `{n}`"
+  | "--log" :: p :: rest, a => parseVerifyArgs rest { a with log? := some ⟨p⟩ }
+  | "--progress-seconds" :: n :: rest, a => match n.toNat? with
+    | some k => if k == 0 then .error "`--progress-seconds` takes a number of seconds of at least 1"
+      else parseVerifyArgs rest { a with progressSeconds := k }
+    | none => .error s!"`--progress-seconds` takes a number of seconds, not `{n}`"
   | "--plant" :: m :: rest, a => do
     let chars := (m.foldl (fun (acc : Array Char) c => acc.push c) #[]).toList
     let some cs := nameComponents chars | .error s!"`--plant` takes a module name, not `{m}`"
@@ -2072,18 +2097,238 @@ def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
     if arg.startsWith "-" then .error s!"unexpected argument `{arg}`"
     else parseVerifyArgs rest { a with targets := a.targets.push arg }
 
+/-! ## The progress and the seal of a `verify` run (`INTERFACE.md`, section `verify`, Progress and the record) -/
+
+/-- What `/proc/<pid>/status` (Linux) gives of a process: its name, and its resident set and peak resident set in
+bytes; `none` where there is no such file (another system, or the process ended). -/
+structure ProcMem where
+  name : String
+  rss : Nat
+  peak : Nat
+
+def procMem (pid : Nat) : IO (Option ProcMem) := do
+  let text ← try IO.FS.readFile ⟨s!"/proc/{pid}/status"⟩ catch _ => return none
+  let mut m : ProcMem := { name := "", rss := 0, peak := 0 }
+  for l in text.splitOn "\n" do
+    match l.splitOn ":" with
+    | k :: rest =>
+      let v := (":".intercalate rest).trimAscii.copy
+      let bytes := (((v.splitOn " ").headD "").toNat?.getD 0) * 1024
+      if k == "Name" then m := { m with name := v }
+      else if k == "VmRSS" then m := { m with rss := bytes }
+      else if k == "VmHWM" then m := { m with peak := bytes }
+    | [] => pure ()
+  return some m
+
+/-- Every process descending from `root`, from each process's parent in `/proc/<pid>/stat` (Linux; none elsewhere). -/
+def descendants (root : Nat) : IO (Array Nat) := do
+  let entries ← try (⟨"/proc"⟩ : FilePath).readDir catch _ => return #[]
+  let mut kids : Std.HashMap Nat (Array Nat) := {}
+  for e in entries do
+    let some pid := e.fileName.toNat? | continue
+    let stat ← try IO.FS.readFile (e.path / "stat") catch _ => continue
+    -- the fields after the command, which is in parentheses and may hold any character
+    match ((stat.splitOn ")").getLastD "").trimAscii.copy.splitOn " " with
+    | _ :: ppid :: _ =>
+      if let some p := ppid.toNat? then kids := kids.insert p (((kids[p]?).getD #[]).push pid)
+    | _ => pure ()
+  let mut out : Array Nat := #[]
+  let mut seen : Std.HashSet Nat := ({} : Std.HashSet Nat).insert root
+  let mut todo := (kids[root]?).getD #[]
+  while !todo.isEmpty do
+    let p := todo.back!
+    todo := todo.pop
+    if seen.contains p then continue
+    seen := seen.insert p
+    out := out.push p
+    todo := todo ++ ((kids[p]?).getD #[])
+  return out
+
+/-- The state of a run that its progress lines and its record report. -/
+structure RunState where
+  stage : String := "start"
+  /-- The process of the build that runs now, which SIGTERM stops. -/
+  child? : Option UInt32 := none
+  signal? : Option String := none
+  peakRss : Nat := 0
+  peakChildRss : Nat := 0
+  peakChild : String := ""
+
+/-- A run's progress and seal: each line goes to the standard error and to the log (`--log`), each under `lock`; the
+record (`--out`) is written whole and renamed into place, each time with the log's digest and count of lines. -/
+structure Monitor where
+  t0 : Nat
+  out? : Option FilePath
+  log? : Option (FilePath × IO.FS.Handle)
+  lock : Std.BaseMutex
+  state : IO.Ref RunState
+  lines : IO.Ref Nat
+  running : IO.Ref Bool
+  sigterm : Std.Internal.UV.Signal
+
+namespace Monitor
+
+def locked {α : Type} (mon : Monitor) (act : IO α) : IO α := do
+  mon.lock.lock
+  try act finally mon.lock.unlock
+
+def elapsed (mon : Monitor) : IO Nat := return (← IO.monoMsNow) - mon.t0
+
+/-- One line, `usage-imports verify: MSG`; the caller holds the lock. -/
+def emitLocked (mon : Monitor) (msg : String) : IO Unit := do
+  let line := s!"usage-imports verify: {msg}"
+  let err ← IO.getStderr
+  err.putStrLn line
+  err.flush
+  if let some (_, h) := mon.log? then
+    h.putStrLn line
+    h.flush
+    mon.lines.modify (· + 1)
+
+def emit (mon : Monitor) (msg : String) : IO Unit := mon.locked (mon.emitLocked msg)
+
+/-- The memory line: verify's resident set and peak, and its largest descendant's resident set; the peaks are kept. -/
+def memory (mon : Monitor) : IO Unit := do
+  let me := (← IO.Process.getPID).toNat
+  let self? ← procMem me
+  let mut largest : Option (Nat × ProcMem) := none
+  let ds ← descendants me
+  for d in ds do
+    if let some pm ← procMem d then
+      if largest.all (·.2.rss < pm.rss) then largest := some (d, pm)
+  let st ← mon.state.modifyGet fun st =>
+    let st := { st with peakRss := max st.peakRss ((self?.map (·.peak)).getD 0) }
+    let st := match largest with
+      | some (_, pm) =>
+        if pm.rss > st.peakChildRss then { st with peakChildRss := pm.rss, peakChild := pm.name } else st
+      | none => st
+    (st, st)
+  let head := s!"memory in {st.stage} at {← mon.elapsed} ms"
+  match self? with
+  | none => mon.emit s!"{head}: unknown (no /proc/<pid>/status)"
+  | some s =>
+    let child := match largest with
+      | some (d, pm) => s!"largest child {d} {pm.name} rss {pm.rss} bytes of {ds.size} descendants"
+      | none => "no child"
+    mon.emit s!"{head}: rss {s.rss} bytes, peak {s.peak} bytes; {child}"
+
+/-- The record's `run`: the time, the stage, the signal, the peaks and the log by its digest and count of lines. The
+caller holds the lock, so the log is the one the record names. -/
+def runJsonLocked (mon : Monitor) : IO Json := do
+  let st ← mon.state.get
+  let log ← match mon.log? with
+    | none => pure Json.null
+    | some (p, _) => do
+      let bytes ← IO.FS.readBinFile p
+      pure <| Json.mkObj [("path", .str p.toString), ("sha256", .str (sha256Bytes bytes).hex),
+        ("lines", toJson (← mon.lines.get))]
+  return Json.mkObj [("elapsedMs", toJson (← mon.elapsed)), ("stage", .str st.stage),
+    ("signal", st.signal?.elim .null .str), ("peakRssBytes", toJson st.peakRss),
+    ("peakChildRssBytes", toJson st.peakChildRss), ("peakChild", .str st.peakChild), ("log", log)]
+
+/-- The record `body` with the run's fields, written to `<out>.partial` and renamed to `out`, so that a reader, or a
+run killed while it writes, sees a whole record. The caller holds the lock. -/
+def writeLocked (mon : Monitor) (body : Array (String × Json)) : IO Unit := do
+  let some out := mon.out? | return
+  let v := Json.mkObj (body.toList ++ [("run", ← mon.runJsonLocked)])
+  let part : FilePath := ⟨out.toString ++ ".partial"⟩
+  IO.FS.writeFile part (v.compress ++ "\n")
+  IO.FS.rename part out
+
+/-- A record of a run that has not ended well: no rows, and one error, `reason`, so that `apply` takes nothing. -/
+def incomplete (reason : String) : Array (String × Json) :=
+  #[("version", toJson 1), ("status", .str "incomplete"), ("reason", .str reason), ("rows", .arr #[]),
+    ("errors", .arr #[Json.mkObj [("module", .null), ("reason", .str reason)]])]
+
+/-- The stage `name` begins: SIGTERM, if received, stops the run here; else the stage line, the memory line, and the
+record marked incomplete, which a run killed in this stage leaves. -/
+def stage (mon : Monitor) (name : String) : IO Unit := do
+  if let some s := (← mon.state.get).signal? then
+    throw <| IO.userError s!"stopped by {s} in stage {(← mon.state.get).stage}"
+  mon.state.modify ({ · with stage := name })
+  mon.emit s!"stage {name} at {← mon.elapsed} ms"
+  mon.memory
+  mon.locked <| mon.writeLocked (incomplete s!"the run was in stage {name} when this record was written")
+
+/-- The process of the build that runs now (`none` once it ended), which SIGTERM stops. -/
+def setChild (mon : Monitor) (pid? : Option UInt32) : IO Unit :=
+  mon.state.modify ({ · with child? := pid? })
+
+/-- SIGTERM to the process `pid` (through `sh`, whose `kill` is a builtin); a process that ended is no error. -/
+def sigtermTo (pid : UInt32) : IO Unit :=
+  discard <| (IO.Process.output { cmd := "sh", args := #["-c", s!"kill -TERM {pid} 2> /dev/null"] }).toBaseIO
+
+/-- The build's process `pid` runs now; when SIGTERM came already, it is stopped at once. -/
+def attach (mon : Monitor) (pid : UInt32) : IO Unit := do
+  mon.setChild (some pid)
+  if (← mon.state.get).signal?.isSome then sigtermTo pid
+
+/-- SIGTERM stops the run: the build that runs is stopped (its supervisor kills what it started), the record says so,
+and the run then ends at its next build or stage, putting the sources back on the way. -/
+def terminate (mon : Monitor) (signal : String) : IO Unit := do
+  let st ← mon.state.modifyGet fun st => ({ st with signal? := some signal }, { st with signal? := some signal })
+  if let some pid := st.child? then sigtermTo pid
+  mon.locked do
+    mon.emitLocked s!"{signal} in stage {st.stage} at {← mon.elapsed} ms: stopping the build, then putting the \
+      sources back"
+    mon.writeLocked (incomplete s!"stopped by {signal} in stage {st.stage}; the sources are being put back")
+
+/-- Throws when the run was stopped, after the build that ran then. -/
+def checkSignal (mon : Monitor) : IO Unit := do
+  let st ← mon.state.get
+  if let some s := st.signal? then throw <| IO.userError s!"stopped by {s} in stage {st.stage}"
+
+/-- The ticker and the SIGTERM handler stop (after a run's end, so that nothing keeps the process). -/
+def close (mon : Monitor) : IO Unit := do
+  mon.running.set false
+  mon.sigterm.stop
+
+/-- The seal: the end line, then the record `body`, which names the log with that line; the ticker and the SIGTERM
+handler stop. -/
+def finish (mon : Monitor) (status : String) (reason? : Option String) (body : Array (String × Json)) : IO Unit := do
+  mon.close
+  mon.locked do
+    let st ← mon.state.get
+    mon.emitLocked s!"end: {status} in stage {st.stage} at {← mon.elapsed} ms\
+      {reason?.elim "" (": " ++ ·)}"
+    mon.writeLocked body
+
+/-- A monitor for the record `out?` and the log `log?` (created, or emptied), with its ticker (a memory line every
+`seconds`) and its SIGTERM handler. -/
+def start (out? log? : Option FilePath) (seconds : Nat) : IO Monitor := do
+  let log? ← log?.mapM fun p => do
+    if let some d := p.parent then IO.FS.createDirAll d
+    return (p, ← IO.FS.Handle.mk p .write)
+  let sigterm ← Std.Internal.UV.Signal.mk 15 false
+  let t0 ← IO.monoMsNow
+  let lock ← Std.BaseMutex.new
+  let state ← IO.mkRef ({} : RunState)
+  let lines ← IO.mkRef 0
+  let running ← IO.mkRef true
+  let mon : Monitor := { t0, out?, log?, lock, state, lines, running, sigterm }
+  discard <| IO.asTask (prio := .dedicated) do
+    repeat
+      for _ in [0:seconds] do
+        IO.sleep 1000
+        unless ← mon.running.get do return
+      mon.memory
+  let p ← sigterm.next
+  discard <| IO.mapTask (t := p.result?) fun r => do
+    if r.isSome && (← mon.running.get) then mon.terminate "SIGTERM"
+  return mon
+
+end Monitor
+
 /-- `lake usage-imports verify` in the workspace `ws` (`INTERFACE.md`, section `verify`): exit 0 when every proposal
 holds, 1 when one was dropped, 2 on bad evidence or arguments, a build without the proposals that fails, a proposal
 that a build that does not repeat makes invalid, or a planted difference not seen. The sources are restored on every
 exit. -/
-def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
-  let a ← IO.ofExcept <| parseVerifyArgs args {}
+def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := do
   let some manifestPath := a.manifest? | throw <| IO.userError "`verify` needs `--manifest <manifest.json>`"
   let some reportPath := a.report? | throw <| IO.userError "`verify` needs `--report <report.json>`"
-  let outPath : FilePath ← match a.out?, a.coverage? with
-    | some p, _ => pure p
-    | none, some _ => pure ⟨""⟩
-    | none, none => throw <| IO.userError "`verify` needs `--out <verify.json>`, or `--coverage <coverage.json>`"
+  unless a.out?.isSome || a.coverage?.isSome do
+    throw <| IO.userError "`verify` needs `--out <verify.json>`, or `--coverage <coverage.json>`"
+  mon.stage "graph"
   -- The manifest's modules, which the build graph takes besides those the libraries and executables give
   let manifestBytes ← IO.FS.readBinFile manifestPath
   let entries ← IO.ofExcept <| modulesOf "manifest" manifestPath (← readJsonFile "manifest" manifestPath)
@@ -2117,9 +2362,13 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, and their libraries need no target \
           that could generate one"
       let env := #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false")]
+      mon.stage "generated sources"
       let child ← IO.Process.spawn
         { cmd := lake.toString, args := #["build"] ++ needs, cwd := some ws.root.dir, env := env }
+      mon.attach child.pid
       let rc ← child.wait
+      mon.setChild none
+      mon.checkSignal
       if rc != 0 then
         throw <| IO.userError s!"the build that generates the sources of {(missing.map (·.name)).toList} fails \
           (exit {rc})"
@@ -2205,6 +2454,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         IO.println s!"usage-imports verify: coverage {get "scope"}: {get "modules"} modules, cone {get "cone"}, \
           {get "inside"} proposals inside, blocked by {get "blocked"}, {get "opaqueOutside"} opaque outside; \
           verifiable {get "verifiable"}, {get "verifiableIfLibByImportOnly"} if a library counted only by import"
+    mon.finish "coverage" none #[]
     return 0
   -- In a scoped run, a proposal whose module has any dependent outside the scope is `unverified`, never verified:
   -- the scope's builds do not build or compare that dependent
@@ -2220,6 +2470,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     -- which records each module whose outputs it fetched. Cached by the workspace's commit and the digest of its
     -- configuration file, in a clean checkout only; a build that fails, or a trace with a name that does not read
     -- back, leaves the dependent untraced. Each name is a JSON array of its components, so that it reads back exactly
+    mon.stage "traces"
     let opaques := opaqueDependents ws sc custom
     let repo : GitRepo := ⟨ws.root.dir⟩
     let commit? ← repo.getHeadRevision?
@@ -2260,7 +2511,10 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
           let child ← IO.Process.spawn
             { cmd := lake.toString, args := #["build", spec], cwd := some ws.root.dir, env := env,
               stdout := .null, stderr := .null }
+          mon.attach child.pid
           let rc ← child.wait
+          mon.setChild none
+          mon.checkSignal
           if rc != 0 then pure (Json.mkObj [("error", .str "its build failed")], false) else
           let lines := ((← IO.FS.readFile file).splitOn "\n").filter (!·.isEmpty)
           let mut names : Array Json := #[]
@@ -2295,7 +2549,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       if let some d := f.parent then IO.FS.createDirAll d
       IO.FS.writeFile f (Json.mkObj [("version", toJson 2), ("traces", Json.mkObj toCache.toList)]).compress
     scopeTraceJson := .arr traceJson
-    IO.eprintln s!"usage-imports verify: traces: {opaques.size} opaque dependents outside the scope, \
+    mon.emit s!"traces: {opaques.size} opaque dependents outside the scope, \
       {(traced.toArray.filter fun (_, r) => r matches .ok _).size} traced, \
       {(traced.toArray.filter fun (_, r) => r matches .error _).size} untraced"
     for e in editedReport do
@@ -2326,7 +2580,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         throw <| IO.userError s!"`--plant` names {p}, which the scope cannot verify: {reason}"
   let editedAll := editedReport.filter (!scopeOut.contains ·)
   if let some sc := scope? then
-    IO.eprintln s!"usage-imports verify: scope: {sc.modules.size} modules, {sc.targets.size} targets; \
+    mon.emit s!"scope: {sc.modules.size} modules, {sc.targets.size} targets; \
       {scopeOut.size} of {editedReport.size} edited modules unverified, as they have dependents outside it"
   -- Every path `verify` compares, reads back or writes in its output, in one form (`canonPath`): the workspace's root,
   -- each edited source, which must be in the workspace, and every file a snapshot names
@@ -2410,7 +2664,13 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   -- The inputs: the manifest, the report, and every file of the workspace outside `.git`, `.jj` and `.lake`
   let fileJson (p d : String) : Json := Json.mkObj [("path", .str p), ("digest", .str d)]
   let mut inputFiles : Array (String × String) := #[]
+  -- `verify`'s own record and log (and the record's partial copy, renamed into place) change during the run, so they
+  -- are neither inputs nor compared
+  let own : Std.HashSet String ← (#[a.out?, a.out?.map (⟨·.toString ++ ".partial"⟩), a.log?].filterMap id).foldlM
+    (init := {}) fun s p => return s.insert (← canon p)
+  mon.stage "inputs"
   for p in ← walkFiles rootDir (fun n => n == ".git" || n == ".jj" || n == ".lake") do
+    if own.contains (normPath p) then continue
     inputFiles := inputFiles.push (relTo root (normPath p), fileDigestOf (← IO.FS.readBinFile p))
   let inputsJson := Json.mkObj [
     ("manifest", fileJson manifestPath.toString (fileDigestOf manifestBytes)),
@@ -2431,7 +2691,10 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     let child ← match ← spawn.toBaseIO with
       | .ok c => pure c
       | .error e => throw <| IO.userError s!"cannot run the build under python3, which contains it: {e}"
+    mon.attach child.pid
     let rc ← child.wait
+    mon.setChild none
+    mon.checkSignal
     let left ← if ← leftFile.pathExists then IO.FS.readFile leftFile else pure ""
     if left.startsWith "unsupported" then
       throw <| IO.userError s!"no process containment for the build ({left.trimAscii.copy}): `verify` needs python3 \
@@ -2495,7 +2758,8 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     if let some (m, k) := envDiff base (← moduleEnvs) then
       throw <| IO.userError s!"the compile of {m} in {when} ran in another environment than in the baseline: \
         the variable {k} differs"
-  let owners ← Owners.of canon ws mods
+  let owners0 ← Owners.of canon ws mods
+  let owners := { owners0 with skipped := own.fold (·.insert ·) owners0.skipped }
   let ignore : Std.HashSet String := editedAll.foldl (fun s m => s.insert (canonSrc m)) {}
   let ownedPath (m : Name) (k : String) : String :=
     ((((owners.byModule[m]?).getD #[]).find? (·.1 == k)).map (·.2.1)).getD ""
@@ -2538,11 +2802,8 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     let x ← act
     return (x, (← IO.monoMsNow) - t)
   let msJson (builds snaps : Array Nat) : Json := Json.mkObj [("build", toJson builds), ("snapshot", toJson snaps)]
-  -- Each build reported as it ends, on the standard error, so that a long run shows how far it is
-  let progress (msg : String) : IO Unit := do
-    let err ← IO.getStderr
-    err.putStrLn s!"usage-imports verify: {msg}"
-    err.flush
+  -- Each build reported as it ends, on the standard error and the log, so that a long run shows how far it is
+  let progress := mon.emit
   try
     -- A source a proposal edits must be one file under one name: a checkout has a file for each name, so edits that
     -- a shared file merges would certify a tree that nobody gets
@@ -2562,6 +2823,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
           {if others.isEmpty then "" else s!", the sources {others.toList}"}): a checkout has a file for each \
           name, so `verify` would certify a tree that nobody gets"
     restore
+    mon.stage "baseline build 1"
     let (rc0, b0) ← timed build
     if rc0 != 0 then throw <| IO.userError s!"the build without the proposals fails (exit {rc0})"
     let baseEnvs ← moduleEnvs
@@ -2574,6 +2836,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       for kd in vars do counts := counts.insert kd ((counts[kd]?).getD 0 + 1)
     compileEnvJson := .arr <| (counts.toArray.qsort fun a b => a.1.1 < b.1.1 || (a.1.1 == b.1.1 && a.1.2 < b.1.2)).map
       fun ((k, d), c) => Json.mkObj [("name", .str k), ("digest", .str d), ("compiles", toJson c)]
+    mon.stage "baseline snapshot 1"
     let (base, s0) ← timed (snapshotTree rootDir owners.traces)
     progress s!"baseline build 1: exit {rc0} in {b0} ms; snapshot of {base.size} files in {s0} ms; cone {cone.size} \
       modules, {editedAll.size} edited"
@@ -2587,8 +2850,10 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
         if ← p.pathExists then IO.FS.writeBinFile (tmp / "base" / s!"{m}.{k}") (← IO.FS.readBinFile p)
     -- The baseline built again: a file that differs is not a function of the sources, and no proposal whose cone
     -- holds it can be certified
+    mon.stage "baseline build 2"
     let (rc1, b1) ← timed build
     checkEnv baseEnvs "the baseline's second build"
+    mon.stage "baseline snapshot 2"
     let (base2, s1) ← timed (snapshotTree rootDir owners.traces)
     progress s!"baseline build 2: exit {rc1} in {b1} ms; snapshot of {base2.size} files in {s1} ms"
     checkSources base2 originals
@@ -2658,12 +2923,16 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       let editedNow := plainNow ++ replNow.filter (!plainNow.contains ·)
       let coneNow := coneOf editedNow
       let n := rounds.size + 1
+      mon.stage s!"round {n} build 1"
       let (rc, bt) ← timed build
       checkEnv baseEnvs s!"round {n}"
+      mon.stage s!"round {n} snapshot 1"
       let (snap, st) ← timed (snapshotTree rootDir owners.traces)
       checkSources snap wrote
+      mon.stage s!"round {n} build 2"
       let (rcR, btR) ← timed build
       checkEnv baseEnvs s!"round {n}'s second build"
+      mon.stage s!"round {n} snapshot 2"
       let (snapR, stR) ← timed (snapshotTree rootDir owners.traces)
       checkSources snapR wrote
       let ms := (#[bt, btR], #[st, stR])
@@ -2763,9 +3032,11 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     -- The original sources built again: every file as in the baseline, but those already seen to differ between two
     -- builds of the same sources
     restore
+    mon.stage "restored build"
     let (rc3, b3) ← timed build
     progress s!"restored build: exit {rc3} in {b3} ms"
     checkEnv baseEnvs "the build of the restored sources"
+    mon.stage "restored snapshot"
     let snap3 ← snapshotTree rootDir owners.traces
     checkSources snap3 originals
     let d3 ← diffSnapshots base snap3 owners root #[] {} noHeader
@@ -2787,6 +3058,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     -- nothing read before can be trusted. The test hook runs its command just before, as such a writer could
     if let some cmd ← IO.getEnv "USAGE_IMPORTS_TEST_BEFORE_FINAL_READ" then
       discard <| IO.Process.output { cmd := "sh", args := #["-c", cmd] }
+    mon.stage "final read"
     let final ← snapshotTree rootDir owners.traces
     let dF ← diffSnapshots snap3 final owners root #[] {} noHeader
     unless dF.isEmpty do
@@ -2830,7 +3102,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     if !errors.isEmpty || states.contains "invalid" then "invalid"
     else if states.contains "dropped" then "dropped"
     else if states.contains "unverified" then "unverified" else "verified"
-  let v := Json.mkObj [
+  let fields : Array (String × Json) := #[
     ("version", toJson 1), ("status", .str status), ("githash", .str Lean.githash),
     ("source", sourceJson), ("toolchain", toolchainJson), ("environment", envJson), ("inputs", inputsJson),
     ("targets", .arr (a.targets.map .str)), ("specs", .arr (specs.map .str)),
@@ -2849,20 +3121,38 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     ("compileEnvironment", compileEnvJson),
     ("plant", plantJson),
     ("errors", .arr (errors.map (·.toJson)))]
-  IO.FS.writeFile outPath (v.compress ++ "\n")
-  for e in errors do IO.eprintln s!"usage-imports verify: {e.module?.getD .anonymous}: {e.reason}"
+  for e in errors do mon.emit s!"{e.module?.getD .anonymous}: {e.reason}"
   for r in rows do
     if let some (s, reason) := (plainState[r.name]?) <|> (replState[r.name]?) then
-      IO.eprintln s!"usage-imports verify: {r.name}: {s}: {reason}"
+      mon.emit s!"{r.name}: {s}: {reason}"
+  mon.state.modify ({ · with stage := "done" })
+  mon.finish status none fields
   return if status == "invalid" then 2 else if status == "verified" then 0 else 1
 
 /-- Runs `lake usage-imports verify <args>` in the workspace `ws` and returns its exit code. Any error of the command
-itself (an argument, an unreadable or malformed file, a failed build without the proposals) is exit 2. -/
+itself (an argument, an unreadable or malformed file, a failed build without the proposals, SIGTERM) is exit 2, with
+a record marked `incomplete` that names the stage it stopped in, sealed with the log. -/
 public def verify (ws : Workspace) (args : List String) : IO UInt32 := do
-  try runVerify ws args
+  let a? ← match parseVerifyArgs args {} with
+    | .ok a => pure (some a)
+    | .error e => do
+      IO.eprintln s!"error: lake usage-imports verify: {e}"
+      pure none
+  let some a := a? | return 2
+  let mon? ← match ← (Monitor.start (if a.coverage?.isSome then none else a.out?) a.log? a.progressSeconds).toBaseIO with
+    | .ok m => pure (some m)
+    | .error e => do
+      IO.eprintln s!"error: lake usage-imports verify: cannot start the run's log or record: {e}"
+      pure none
+  let some mon := mon? | return 2
+  try runVerify ws a mon
   catch e =>
     IO.eprintln s!"error: lake usage-imports verify: {e}"
+    try mon.finish "incomplete" (some (toString e)) (Monitor.incomplete (toString e))
+    catch e' => IO.eprintln s!"error: lake usage-imports verify: cannot seal the run's record: {e'}"
     return 2
+  finally
+    mon.close
 
 /-- The writer of `apply` (`python3 -c applyScript apply PLAN JOURNAL` and `rollback JOURNAL`). `apply` reads PLAN, a
 JSON array of `{"target", "staged"}`: each target, a regular file, gets the bytes of its staged file. For each target
@@ -3000,6 +3290,8 @@ def runApply (path : FilePath) : IO UInt32 := do
   let ex {α : Type} (e : Except String α) : IO α := IO.ofExcept e
   unless (← ex ((field v "version").bind (·.getNat?))) == 1 do
     throw <| IO.userError s!"{path} is not a version 1 verification"
+  if (v.getObjValD "status").getStr?.toOption == some "incomplete" then
+    throw <| IO.userError s!"the verification {path} is incomplete (its run did not end), so it certifies no edit"
   unless (← ex ((field v "errors").bind (·.getArr?))).isEmpty do
     throw <| IO.userError s!"the verification {path} has errors, so it certifies no edit"
   let dir : FilePath := ⟨← ex ((field v "source").bind (field · "dir") |>.bind (·.getStr?))⟩

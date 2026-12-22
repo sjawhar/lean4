@@ -506,6 +506,7 @@ USAGE:
   lake usage-imports verify --manifest <manifest.json> --report <report.json>
                             --out <verify.json> [--plant <module>]
                             [--max-rounds <n>] [--scope <target>]...
+                            [--log <file>] [--progress-seconds <n>]
                             [<target>...]
   lake usage-imports verify --manifest <manifest.json> --report <report.json>
                             --coverage <coverage.json> [--scope <target>]...
@@ -518,7 +519,10 @@ analyzed legacy module can drop, and which imports replace them. It reads no
 `.olean` but the toolchain's, and runs no build. `verify` builds every target
 of the root package with and without the report's proposals, twice each,
 compares every file of the workspace, and keeps the proposals that change none
-but the edited headers. `apply` writes the patch of each verified proposal,
+but the edited headers. It reports each stage and its memory as it goes, every
+--progress-seconds (default 60) too, on its standard error and in --log, and
+writes its record at each stage, so a run that is stopped leaves one marked
+incomplete. `apply` writes the patch of each verified proposal,
 once it checks that the source is the one `verify` edited. INTERFACE.md at the
 root of the Lean repository gives the files and the rule.
 
@@ -530,9 +534,10 @@ EXIT CODES:
      some proposal dropped, or left unverified by --max-rounds
   2  missing, invalid, stale or incomplete evidence, a bad argument, or (verify)
      a failed build without the proposals, a proposal that a build that does not
-     repeat makes invalid, two rows of one module, or a planted difference not
-     seen; (apply) a source that is not the one `verify` edited, or a
-     verification with errors"
+     repeat makes invalid, two rows of one module, a planted difference not
+     seen, or a run that did not end (SIGTERM; a record marked incomplete);
+     (apply) a source that is not the one `verify` edited, or a verification
+     with errors or incomplete"
 
 def helpComparator :=
 "Judge a solution against a challenge

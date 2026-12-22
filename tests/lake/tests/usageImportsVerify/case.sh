@@ -844,7 +844,8 @@ outside-writer)
   refused 'changed outside the build' --manifest manifest.json \
     --report report.json --out verify.json T
   unset USAGE_IMPORTS_TEST_BEFORE_FINAL_READ
-  test_cmd_fails test -e verify.json
+  rexpect verify.json status=incomplete
+  test_status 2 usage-imports apply --verification verify.json
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
@@ -874,7 +875,8 @@ EOF
   test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
   refused 'another name' --manifest manifest.json --report report.json \
     --out verify.json T
-  test_cmd_fails test -e verify.json
+  rexpect verify.json status=incomplete
+  test_status 2 usage-imports apply --verification verify.json
   ;;
 
 # A build step puts T.Edit's import of T.Spare back while the edit is in. `verify` reads the edited sources back after
@@ -1105,7 +1107,8 @@ duplicate-rows)
   test_cmd $FIX dup report.json T.Edit T.Base
   test_status_out 2 'two rows for T.Edit' usage-imports verify --manifest manifest.json --report report.json \
     --out verify.json T
-  test_cmd_fails test -e verify.json
+  rexpect verify.json status=incomplete
+  test_status 2 usage-imports apply --verification verify.json
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
