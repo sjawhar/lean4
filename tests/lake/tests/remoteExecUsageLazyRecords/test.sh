@@ -5,18 +5,22 @@ source ../remoteExec/usage-cutoff.sh
 
 # LINUX-2693: the cutoff records of a module that Lake takes from the build service stay with the service until a
 # decision reads them. Its pack (`doc/dev/usepack.md`) names them by the service's digests: always its `.resolved`, and
-# its `.usage` when the outputs hold the compile's part of the usage key (`usekey.part`), so that Lake makes the key
-# without it (format 5: its importers' keys read their own parts, not its `.usage`). A record is fetched by its
-# digest when a decision about its own module reads it, and one that cannot be fetched makes that module compile.
+# its `.usage` and the key's importer views (`usekey.views`) when the outputs hold the compile's part of the usage key
+# (`usekey.part`), so that Lake makes the key without them (format 6: its importers' keys read their own parts and the
+# heads in its key, `doc/dev/usekey.md`). A record is fetched by its digest when a decision reads it, and one that
+# cannot be fetched makes that module compile.
 #
 # The package: T.A (no import), T.B (imports T.A, uses `a`), M (a module-system file), T.C (imports M). A seed tree
 # builds every action, so that the service's action cache holds them; the tree `cached` is then built from nothing.
 # Cases (CASES, default all):
-#   a  the all-cached build of `cached` fetched no `.resolved`, and no `.usage` once the outputs hold the key part, also
-#      not M's: T.C's key takes M's binding from M's key and its rows from its own part (format 5). Each pack names the
-#      records it does not hold by the digests of its trace's service record, and holds the others.
+#   a  the all-cached build of `cached` fetched no `.resolved`, and no `.usage` and no importer view once the outputs
+#      hold the key part, also not M's: T.C's key takes M's binding from M's key and its rows from its own part. Each
+#      pack names the records it does not hold by the digests of its trace's service record, and holds the others.
 #   b  an edit of T.A that T.B does not use: T.A compiles and T.B is kept, as when its records were in its pack; T.B's
-#      `.resolved` is fetched, since T.A's provides changed, and T.C's records are not.
+#      `.resolved` is fetched, since T.A's provides changed; T.A's views come with its outputs, since it had outputs
+#      from before (its importers are about to be decided), and no other view comes: the views T.B's decision reads,
+#      which a fetch at that decision would also have brought (the control that the count of views in a sees them);
+#      T.C's records are not fetched.
 #   c  the same edit after the service lost T.B's `.resolved`, the same edit while the service is down (fallback
 #      `local`), and the same edit in a build with no service: T.B compiles rather than being kept, and the build
 #      succeeds.
@@ -103,6 +107,16 @@ T.B usage $plain
 T.B resolved eager=0 fetched=0
 T.C usage $plain
 T.C resolved eager=0 fetched=0" fetches cached "$W/cached"
+  if [ "$part" = yes ]; then
+    # nor any importer view, which only a decision reads
+    test_cmd_eq "M usekey.views eager=0 fetched=0
+T.A usekey.views eager=0 fetched=0
+T.B usekey.views eager=0 fetched=0
+T.C usekey.views eager=0 fetched=0" "$PYTHON" "$RECORD_CHECK" fetches --ext=usekey.views "$W/cached.requests" \
+      "$W/cached" "${mods[@]}"
+    test_cmd_eq 'views files=0 bytes=0' "$PYTHON" "$RECORD_CHECK" view-bytes "$W/cached.requests" "$W/cached" \
+      "${mods[@]}"
+  fi
   if [ "$compact" = yes ]; then
     # nor any compact usage record, which only the usage index's pre-filter reads
     test_cmd_eq "T.A usage.compact eager=0 fetched=0
@@ -113,10 +127,12 @@ T.C usage.compact eager=0 fetched=0" compact_fetches cached "$W/cached" T.A T.B 
     if [ "$mod" = M ]; then stem="$W/cached/.lake/build/lib/lean/M"; else stem="$W/cached/$OUT/${mod#T.}"; fi
     usepack_alone "$stem"
     test_cmd usepack_has "$stem.usepack" k
-    for ext in usage resolved; do
+    exts='usage resolved'
+    [ "$part" = yes ] && exts="$exts usekey.views"
+    for ext in $exts; do
       digest=$(recorded "$stem" "$ext")
-      case $ext in usage) tag=u ;; *) tag=v ;; esac
-      if [ "$ext" = resolved ] || [ "$plain" = 'eager=0 fetched=0' ]; then
+      case $ext in usage) tag=u ;; usekey.views) tag=w ;; *) tag=v ;; esac
+      if [ "$ext" != usage ] || [ "$plain" = 'eager=0 fetched=0' ]; then
         test_cmd_eq "$digest" usepack_ref "$stem.usepack" "$tag"
       else
         test_cmd_fails usepack_ref "$stem.usepack" "$tag"
@@ -143,6 +159,15 @@ if want b; then
   fi
   match_pat '^T\.C usage eager=0 fetched=0$' "$W/cached-edit.fetches"
   match_pat '^T\.C resolved eager=0 fetched=0$' "$W/cached-edit.fetches"
+  if [ "$part" = yes ]; then
+    # T.A's views came with its outputs, and they are all the build took of views: T.B's decision reads them
+    test_cmd_eq "T.A usekey.views eager=1 fetched=0
+T.B usekey.views eager=0 fetched=0" "$PYTHON" "$RECORD_CHECK" fetches --ext=usekey.views "$W/cached-edit.requests" \
+      "$W/cached" T.A T.B
+    views=$(recorded "$W/cached/$OUT/A" usekey.views)
+    test_cmd_eq "views files=1 bytes=${views#*/}" "$PYTHON" "$RECORD_CHECK" view-bytes "$W/cached-edit.requests" \
+      "$W/cached" "${mods[@]}"
+  fi
 fi
 
 if want c; then
@@ -208,7 +233,7 @@ if want d; then
     make_lazy "$W/old"
     remote_build old-cached "$W/old" "${targets[@]}"
     pack="$W/old/$OUT/B.usepack"
-    sed '1s/^lake-usepack 2 /lake-usepack 1 /' "$pack" > "$pack.tmp"
+    sed '1s/^lake-usepack 3 /lake-usepack 1 /' "$pack" > "$pack.tmp"
     test_cmd mv -f "$pack.tmp" "$pack"
     test_cmd_out 'lake-usepack 1 ' head -n 1 "$pack"
     unused_edit "$W/old"

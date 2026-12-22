@@ -543,7 +543,9 @@ else (
 )
 
 # A recordless B cannot keep its own outputs: stale sends it when no indexed service compile passes,
-# restored recovers an indexed service compile, and fallback can keep locally after sending the action.
+# restored recovers an indexed service compile, and fallback can keep locally after sending the action: its decision
+# reads T.A's importer view, which came with T.A's outputs (T.A had outputs from before, so its importers are decided,
+# `.usekey` version 28), though the build uses the service no more once it failed B's action.
 for arm in stale fallback restored; do (
   export FAKE_CAS="$W/recordless-$arm-cas"
   tree="$W/recordless-$arm"
@@ -571,6 +573,7 @@ for arm in stale fallback restored; do (
     test_cmd_eq $'T.A\nT.B' run_targets recordless-fallback
     test_cmd_eq $'executed T.A\nkept T.B' remote_results recordless-fallback
     match_text 'Replayed T.B' "$W/recordless-fallback.out"
+    no_match_text 'no view' "$W/recordless-fallback.out"
     match_pat '^lake: usage cutoff: on, keep on; .* 1 kept$' "$W/recordless-fallback.out"
   else
     remote_build recordless-restored "$tree" -v T.B

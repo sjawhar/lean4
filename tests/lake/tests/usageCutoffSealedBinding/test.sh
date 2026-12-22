@@ -29,7 +29,7 @@ usepack_part() {
   off=$(( ${#header} + 1 ))
   for w in $header; do
     case $w in
-      [kuv]=*)
+      [kwuv]=*)
         tag=${w%%=*} n=${w#*=} n=${n%%:*}
         if [ "$tag" = "$want" ]; then
           [ "$n" != - ] || return 1
@@ -42,20 +42,20 @@ usepack_part() {
   return 1
 }
 usepack_set() {
-  local pack=$1 part=$2 src=$3 t tag header="lake-usepack 2" f
+  local pack=$1 part=$2 src=$3 t tag header="lake-usepack 3" f
   t=$(mktemp -d)
-  for tag in k u v; do
+  for tag in k w u v; do
     if [ "$tag" = "$part" ]; then [ "$src" = - ] || cat -- "$src" > "$t/$tag"
     elif ! usepack_part "$pack" "$tag" > "$t/$tag"; then rm -f "$t/$tag"; fi
   done
-  for tag in k u v; do
+  for tag in k w u v; do
     if [ -f "$t/$tag" ]; then
       header="$header $tag=$(( $(wc -c < "$t/$tag") )):$(sha256sum < "$t/$tag" | cut -c1-32)"
     else
       header="$header $tag=-"
     fi
   done
-  { printf '%s\n' "$header"; for tag in k u v; do [ -f "$t/$tag" ] && cat -- "$t/$tag"; done; } > "$pack.tmp"
+  { printf '%s\n' "$header"; for tag in k w u v; do [ -f "$t/$tag" ] && cat -- "$t/$tag"; done; } > "$pack.tmp"
   mv -f -- "$pack.tmp" "$pack"
   rm -rf "$t"
 }

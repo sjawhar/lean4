@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Checks `usekey.part` files (doc/dev/usekey-part.md, format 5) against the version-27 usage keys Lake wrote.
+"""Checks `usekey.part` files (doc/dev/usekey-part.md, format 6) against the version-28 usage keys Lake wrote.
 
     check.py [--known=GLOB=REASON]... [--olean-sha-all] [--require=KIND,...] PARTS_DIR LEAN ROOT...
 
-PARTS_DIR holds the parts that `lean --usekey` wrote, in format version 5 (`wrap-lean.sh` names them `<n>.part`), the
-compact records that `lean --usage-compact` wrote beside them (`<n>.compact`), and `<n>.args`. Each ROOT is searched for
+PARTS_DIR holds the parts that `lean --usekey` wrote, in format version 6 (`wrap-lean.sh` names them `<n>.part`), the
+compact records that `lean --usage-compact` wrote beside them (`<n>.compact`), the importer views that
+`lean --usekey-views` wrote (`<n>.views`, whose digest and sizes the part's header gives), and `<n>.args`. Each ROOT is searched for
 the keys Lake wrote today (`.usekey` parts of `*.usepack` packs, wherever a pack is: build directories and artifact
 caches) and for usage indexes (`usage-index/**/<name>.json` and `<name>.pre`). A key is matched with the parts whose
 header names the same `.usage` and `.olean` digests. For each matched key:
 
   1. the key that joins the part with Lake's fields (`closure`, `local`, `log`, `input`, `modsys`, `pins`, which Lake
      derives from the header's `rows`, and each `extra` entry's `.olean` hash from the key; the header's `extra`
-     entries of the modules the key's `extra` names, whose names and `moduleDigest`s must be the key's, in order)
+     entries of the modules the key's `extra` names, whose names and `moduleDigest`s must be the key's, in order; the
+     views' heads, the private one with the header's `importedClosures`, and `views`, the views' digest and sizes)
      equals the key byte for byte;
   2. the same join without `input`, whose `Lake.Hash.ofString` names the compile's usage-index entry, equals the key
      without its `input`; that name is looked up among the usage-index entries found;
@@ -20,7 +22,7 @@ header names the same `.usage` and `.olean` digests. For each matched key:
      part is refused;
   4. the header's `oleanSha` is the SHA-256 (first 128 bits) of the `.olean` beside the key's pack, for at least one key.
 
-Controls, which must fail the comparison they belong to: one changed byte in the importer segment of a matched part,
+Controls, which must fail the comparison they belong to: one changed byte in the importer head of a matched part,
 one in a compact file, and the name of a join with one changed byte. The result is FAIL when a comparison fails, a
 control passes, or a check compared nothing (UNKNOWN is printed for what could not be enumerated).
 """
@@ -111,14 +113,14 @@ def elements(b):
 
 
 def read_pack_key(path):
-    """The `.usekey` bytes of the pack at path (format 2, `doc/dev/usepack.md`, or 1: the key is held, first), or None:
+    """The `.usekey` bytes of the pack at path (format 3, `doc/dev/usepack.md`, or 2 or 1: the key is held, first), or None:
     also when the pack's header does not give the bytes' digest (Lake reads such a pack as no records; some tests write
     one on purpose)."""
     with open(path, 'rb') as f:
-        head = f.read(256)
+        head = f.read(512)
         nl = head.find(b'\n')
-        # format 1 (before `doc/dev/usepack.md`) names the key the same way
-        if not (head.startswith(b'lake-usepack 2 ') or head.startswith(b'lake-usepack 1 ')) or nl < 0:
+        # formats 1 and 2 name the key the same way
+        if not any(head.startswith(b'lake-usepack %d ' % v) for v in (3, 2, 1)) or nl < 0:
             return None
         fields = head[:nl].split(b' ')[2:]
         k = fields[0]
@@ -137,10 +139,23 @@ def read_pack_key(path):
 HEADER_BOUND = 4096
 
 
+def head_with_closures(head, closures):
+    """The raw object `head` (an importer head, compressed JSON) with the member `importedClosures` (raw `closures`)
+    after `closure`, as the key's `importer` holds it (keys in byte order)."""
+    items = members(head)
+    out = []
+    for k, v in items:
+        out.append(json.dumps(k).encode() + b':' + v)
+        if k == 'closure':
+            out.append(b'"importedClosures":' + closures)
+    return b'{' + b','.join(out) + b'}'
+
+
 def parse_part(path):
-    """A part of format version 5 at path, with the compact record beside it (`<n>.compact`; None if there is none):
-    its header holds no closure row and no pins (`rows`, one hex digit per closure module, and the digests of the rows
-    with data instead), and, but for `rows`, a size that does not grow with the closure (at most HEADER_BOUND)."""
+    """A part of format version 6 at path, with the compact record beside it (`<n>.compact`; None if there is none)
+    and its importer views (`<n>.views`, whose SHA-256 and sizes the header gives): its header holds no closure row, no
+    pins and no view (`rows`, one hex digit per closure module, the digests of the rows with data, and the views' heads
+    instead), and, but for `rows`, a size that does not grow with the closure (at most HEADER_BOUND)."""
     with open(path, 'rb') as f:
         b = f.read()
     nl = b.index(b'\n')
@@ -148,9 +163,18 @@ def parse_part(path):
     hdr = json.loads(h)
     rest = b[nl + 1:]
     size_e = hdr['importerE'] or 0
-    if (hdr.get('version') != 5 or 'compact' in hdr or 'modsys' in hdr or 'modsysAll' in hdr or
-            len(rest) != hdr['importer'] + size_e or len(hdr['oleanSha']) != 32):
-        raise ValueError(f'{path}: not a part of version 5 with the sizes its header gives')
+    views_path = path[:-len('.part')] + '.views'
+    if not os.path.isfile(views_path):
+        raise ValueError(f'{path}: no views file {views_path}')
+    with open(views_path, 'rb') as f:
+        views = f.read()
+    if (hdr.get('version') != 6 or 'compact' in hdr or 'modsys' in hdr or 'modsysAll' in hdr or rest or
+            len(views) != hdr['importer'] + size_e or len(hdr['oleanSha']) != 32):
+        raise ValueError(f'{path}: not a part of version 6 with the sizes its header gives')
+    if hashlib.sha256(views).hexdigest()[:32] != hdr['views']:
+        raise ValueError(f'{path}: its views file does not have the digest its header gives')
+    if (hdr['importerEHead'] is None) != (hdr['importerE'] is None):
+        raise ValueError(f'{path}: it has an exported view without its head, or a head without the view')
     if 'closureFlat' in hdr or 'pins' in hdr:
         raise ValueError(f'{path}: its header holds closure rows or pins')
     rows = hdr.get('rows')
@@ -165,12 +189,14 @@ def parse_part(path):
     if os.path.isfile(compact_path):
         with open(compact_path, 'rb') as f:
             compact = f.read()
-    return {'path': path, 'raw': dict(members(h)), 'hdr': hdr, 'importer': rest[:hdr['importer']],
-            'importerE': rest[hdr['importer']:] if hdr['importerE'] is not None else None, 'compact': compact}
+    raw = dict(members(h))
+    return {'path': path, 'raw': raw, 'hdr': hdr, 'views': views,
+            'importer': head_with_closures(raw['importerHead'], raw['importedClosures']),
+            'importerE': raw['importerEHead'] if hdr['importerEHead'] is not None else None, 'compact': compact}
 
 
 def join(key_members, part, with_input=True, importer=None):
-    """The version-27 key Lake writes from `part` and Lake's fields (`closure`, `local`, `log`, `input`, `modsys`, the
+    """The version-28 key Lake writes from `part` and Lake's fields (`closure`, `local`, `log`, `input`, `modsys`, the
     `.olean` hash of each `extra` entry) of the key whose raw members are `key_members`: `importerE` when the part has
     an exported view, `server` and `private` when the part has them (a `module` file). The `extra` entries are the
     part's, for the modules the key's `extra` names; each takes the key's element when its name and `moduleDigest` are
@@ -200,8 +226,9 @@ def join(key_members, part, with_input=True, importer=None):
         out += b',"private":' + raw['private']
     if hdr['server'] is not None:
         out += b',"server":' + raw['server']
-    out += b',"usage":' + raw['usage'] + b',"version":27}'
-    return out
+    out += b',"usage":' + raw['usage'] + b',"version":28'
+    out += b',"views":{"digest":' + raw['views'] + b',"importer":' + raw['importer'] + b',"importerE":' + raw['importerE']
+    return out + b'}}'
 
 
 def without_input(key_members):
@@ -250,8 +277,8 @@ def main():
         if p['compact'] is None:
             fails.append(f'{p["path"]}: no compact record beside it')
         elif p['hdr']['refused'] is not None:
-            if p['compact'] or p['importer']:
-                fails.append(f'{p["path"]}: refused, but its importer view or compact record is not empty')
+            if p['compact'] or p['views']:
+                fails.append(f'{p["path"]}: refused, but its importer views or compact record is not empty')
         else:
             by_usage.setdefault(p['hdr']['usage'], []).append(p)
     keys, index_names, pres = {}, set(), []
@@ -284,8 +311,8 @@ def main():
         try:
             km = members(key)
             kd = dict(km)
-            assert json.loads(kd['version']) == 27 and all(
-                f in kd for f in ('closure', 'extra', 'flat', 'importer', 'local', 'log', 'pins'))
+            assert json.loads(kd['version']) == 28 and all(
+                f in kd for f in ('closure', 'extra', 'flat', 'importer', 'local', 'log', 'pins', 'views'))
             digests = (json.loads(kd['usage']), json.loads(kd['olean']))
         except (AssertionError, ValueError, KeyError, IndexError):
             # not a key of this format (a test's fixture of another version, or one it wrote by hand)
@@ -316,7 +343,7 @@ def main():
     for k in known:
         print('known difference:', k)
     print(f'keys equal to a join {equal} of {len(keys) - no_part - other} with a part; {no_part} keys have no part; '
-          f'{other} are not keys of version 27')
+          f'{other} are not keys of version 28')
     if len(keys) - no_part - other == 0:
         fails.append('no key has a part: nothing compared')
     kinds = {'module': 0, 'flat-importer': 0, 'exported': 0, 'plain': 0}

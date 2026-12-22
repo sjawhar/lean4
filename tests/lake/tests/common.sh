@@ -376,14 +376,14 @@ test_eq() {
   fi
 }
 
-# Usage-cutoff packs (`X.usepack`, `Lake.UsagePack`, `doc/dev/usepack.md`): the header line
-# `lake-usepack 2 k=<e> u=<e> v=<e>`, then the parts the pack holds, `k` (the `.usekey`), `u` (the `.usage`) and `v`
-# (the `.resolved`), in that order. An entry `<e>` is `<n>:<d>` for a part the pack holds, `<n>` its size in bytes and
-# `<d>` the first 32 hex digits of its SHA-256; `<n>@<sha>` (`u` and `v` only) for a part the pack does not hold, which
-# is the build service's blob with the SHA-256 `<sha>` (64 hex digits) and size `<n>`; `-` for a part the module does
-# not have.
+# Usage-cutoff packs (`X.usepack`, `Lake.UsagePack`, `doc/dev/usepack.md`, format 3): the header line
+# `lake-usepack 3 k=<e> w=<e> u=<e> v=<e>`, then the parts the pack holds, `k` (the `.usekey`), `w` (the key's importer
+# views, `doc/dev/usekey.md`), `u` (the `.usage`) and `v` (the `.resolved`), in that order. An entry `<e>` is `<n>:<d>`
+# for a part the pack holds, `<n>` its size in bytes and `<d>` the first 32 hex digits of its SHA-256; `<n>@<sha>` (`w`,
+# `u` and `v` only) for a part the pack does not hold, which is the build service's blob with the SHA-256 `<sha>` (64
+# hex digits) and size `<n>`; `-` for a part the module does not have.
 
-# usepack_entry PACK PART: the header entry of part PART (k, u or v) of PACK on stdout (`-` if it has none); fails if
+# usepack_entry PACK PART: the header entry of part PART (k, w, u or v) of PACK on stdout (`-` if it has none); fails if
 # PACK cannot be read.
 usepack_entry() {
   local header w
@@ -402,7 +402,7 @@ usepack_ref() {
   case $e in *@*) printf '%s/%s\n' "${e#*@}" "${e%%@*}" ;; *) return 1 ;; esac
 }
 
-# usepack_part PACK PART: the bytes of part PART (k, u or v) of PACK on stdout; fails if PACK does not have it. A part
+# usepack_part PACK PART: the bytes of part PART (k, w, u or v) of PACK on stdout; fails if PACK does not have it. A part
 # that PACK names by the build service's digest is read from the blob of that SHA-256 in the fake service's store
 # FAKE_CAS (`fake_lean_remote.py`), which must hold it. (`tail` reads all that `head` writes, so a large part after
 # PART never ends the pipe early with SIGPIPE under `pipefail`.)
@@ -412,7 +412,7 @@ usepack_part() {
   off=$(( ${#header} + 1 ))
   for w in $header; do
     case $w in
-      [kuv]=*)
+      [kwuv]=*)
         tag=${w%%=*} n=${w#*=}
         if [ "$tag" = "$want" ]; then
           [ "$n" != - ] || return 1
@@ -439,27 +439,27 @@ usepack_has() {
   [ -f "$1" ] && e=$(usepack_entry "$1" "$2") && [ "$e" != - ]
 }
 
-# usepack_alone STEM...: each STEM.usepack exists, and no loose record (STEM.usage, STEM.resolved, STEM.usekey) and no
-# STEM.usepack.hash is beside it.
+# usepack_alone STEM...: each STEM.usepack exists, and no loose record (STEM.usage, STEM.resolved, STEM.usekey,
+# STEM.usekeyviews, STEM.usekey.views) and no STEM.usepack.hash is beside it.
 usepack_alone() {
   local stem ext
   for stem in "$@"; do
     echo "? usepack_alone $stem"
     if [ ! -f "$stem.usepack" ]; then echo "FAILURE: $stem.usepack does not exist"; return 1; fi
-    for ext in usage resolved usekey usepack.hash; do
+    for ext in usage resolved usekey usekeyviews usekey.views usepack.hash; do
       if [ -e "$stem.$ext" ]; then echo "FAILURE: $stem.$ext exists beside $stem.usepack"; return 1; fi
     done
   done
 }
 
-# usepack_write PACK K U V: writes PACK of the parts K, U and V, each a file whose bytes the pack holds, `@<sha>/<n>`
-# for a part it names by the build service's digest (U and V only), or `-` for a part it does not have, as a new file
-# renamed over PACK, never through it (it can be a read-only link to a cache entry).
+# usepack_write PACK K W U V: writes PACK of the parts K, W, U and V, each a file whose bytes the pack holds,
+# `@<sha>/<n>` for a part it names by the build service's digest (W, U and V only), or `-` for a part it does not have,
+# as a new file renamed over PACK, never through it (it can be a read-only link to a cache entry).
 usepack_write() {
-  local pack=$1 header="lake-usepack 2" tag f d
-  local -a parts=("$2" "$3" "$4")
+  local pack=$1 header="lake-usepack 3" tag f d
+  local -a parts=("$2" "$3" "$4" "$5")
   local i=0
-  for tag in k u v; do
+  for tag in k w u v; do
     f=${parts[$i]}
     case $f in
       -) header="$header $tag=-" ;;
@@ -478,7 +478,7 @@ usepack_set() {
   local pack=$1 part=$2 src=$3 t tag ref
   local -a files=()
   t=$(mktemp -d)
-  for tag in k u v; do
+  for tag in k w u v; do
     if [ "$tag" = "$part" ]; then
       if [ "$src" = - ]; then files+=(-); else cat -- "$src" > "$t/$tag"; files+=("$t/$tag"); fi
     elif [ -f "$pack" ] && ref=$(usepack_ref "$pack" "$tag"); then
@@ -500,7 +500,7 @@ usepack_hold() {
   local pack=$1 t tag
   local -a files=()
   t=$(mktemp -d)
-  for tag in k u v; do
+  for tag in k w u v; do
     if usepack_has "$pack" "$tag"; then
       usepack_part "$pack" "$tag" > "$t/$tag" || { rm -rf -- "$t"; return 1; }
       files+=("$t/$tag")

@@ -66,7 +66,7 @@ test_not_out "warning" build -v Test.HU
 built_or_restored Test.HU
 # a name component that is neither a string nor a number is corrupt input: warned, then not replayed
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 3\n' > Test/H.lean
-printf '{"version":27,"usage":"00000000000000000000000000000000","local":"0000000000000000","olean":"00000000000000000000000000000000","modsys":"00000000000000000000000000000000","pins":[],"flat":false,"closure":"00000000000000000000000000000000","log":"00000000000000000000000000000000","extra":[[[true],"00000000000000000000000000000000","00000000000000000000000000000000"]]}' > HU.usekey.tmp
+printf '{"version":28,"usage":"00000000000000000000000000000000","local":"0000000000000000","olean":"00000000000000000000000000000000","modsys":"00000000000000000000000000000000","pins":[],"flat":false,"closure":"00000000000000000000000000000000","log":"00000000000000000000000000000000","extra":[[[true],"00000000000000000000000000000000","00000000000000000000000000000000"]]}' > HU.usekey.tmp
 test_cmd usepack_set .lake/build/lib/lean/Test/HU.usepack k HU.usekey.tmp
 test_out "expected a name component" build -v Test.HU
 built_or_restored Test.HU
@@ -82,15 +82,14 @@ test_cmd usepack_set .lake/build/lib/lean/Test/HU.usepack k HU.usekey.tmp
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 2\n' > Test/H.lean
 test_not_out "warning" build -v Test.HU
 built_or_restored Test.HU
-# a key of the previous format version (26, the module-file branch's, without layer 1's `log`; 25 is the release
-# integration's before the module-file cutoff) reads as absent too: HU's own key is taken after an unrelated edit
-# (control: replayed), and the same key with its version set back to 26 is not, after the next one (not replayed, no
-# warning)
+# a key of the previous format version (27, whose key held its importer views, `doc/dev/usekey.md`) reads as absent
+# too: HU's own key is taken after an unrelated edit (control: replayed), and the same key with its version set back to
+# 27 is not, after the next one (not replayed, no warning)
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 5\n' > Test/H.lean
 test_not_out "warning" build -v Test.HU
 match_text "Replayed Test.HU" produced.out
 usepack_part .lake/build/lib/lean/Test/HU.usepack k > HU.usekey.cur
-sed -E 's/"version": ?27([^0-9]|$)/"version":26\1/' HU.usekey.cur > HU.usekey.tmp
+sed -E 's/"version": ?28([^0-9]|$)/"version":27\1/' HU.usekey.cur > HU.usekey.tmp
 test_cmd_fails cmp -s HU.usekey.cur HU.usekey.tmp
 test_cmd usepack_set .lake/build/lib/lean/Test/HU.usepack k HU.usekey.tmp
 printf 'macro "mk" : command => `(def hyg := 5)\nmk\ndef h := 1\ndef unrelatedH := 6\n' > Test/H.lean
