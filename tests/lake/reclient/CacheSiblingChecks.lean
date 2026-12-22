@@ -307,15 +307,15 @@ private def privateCheck : FetchM (Job Unit) := withRegisterJob "private closure
     error "late private promotion changed an earlier retrace"
 
 private def neutralLoadOrder : FetchM (Job Unit) := do
-  let a : Dynlib := {path := "/a.so", name := "same"}
-  let b : Dynlib := {path := "/b.so", name := "b"}
-  let c : Dynlib := {path := "/c.so", name := "c"}
-  let z : Dynlib := {path := "/z.so", name := "same", deps := #[c], runtimeOnlyDeps := #[b, c]}
+  let a : Lake.Dynlib := {path := "/a.so", name := "same"}
+  let b : Lake.Dynlib := {path := "/b.so", name := "b"}
+  let c : Lake.Dynlib := {path := "/c.so", name := "c"}
+  let z : Lake.Dynlib := {path := "/z.so", name := "same", deps := #[c], runtimeOnlyDeps := #[b, c]}
   let forward ← mkLoadOrder #[z, a, z] (neutral := true)
   let reverse ← mkLoadOrder #[a, z] (neutral := true)
   let ordinary ← mkLoadOrder #[z, a]
   withRegisterJob "load order control" <| Job.async do
-    let paths (libs : Array Dynlib) := libs.map (·.path.toString)
+    let paths (libs : Array Lake.Dynlib) := libs.map (·.path.toString)
     unless paths forward == #["/a.so", "/b.so", "/c.so", "/z.so"] && paths forward == paths reverse do
       error "neutral load order lost a path or depended on root or dependency enumeration order"
     unless paths ordinary == #["/c.so", "/b.so", "/z.so"] do
