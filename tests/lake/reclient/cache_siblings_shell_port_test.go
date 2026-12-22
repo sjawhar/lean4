@@ -494,12 +494,15 @@ func TestImportRowsKeyPhysicalPathsAndServiceAction(t *testing.T) {
 }
 
 var cacheSiblingRetraceFlags = []string{
-	"LAKE_RETRACE_VERIFY=1", "LAKE_RETRACE_TRACE=1", "LAKE_REMOTE_EXEC_SKIP_CACHE=1", "SIBLING_ORDINARY_SEED=0",
+	"LAKE_RETRACE_VERIFY=1", "LAKE_RETRACE_TRACE=1", "LAKE_REMOTE_EXEC_SKIP_CACHE=1",
 }
 
+// The real compiler sees neutral lib/retrace only on the service. Paired Lake deliberately does
+// not pass ambient variables through to ordinary Lean compiles.
 const cacheSiblingRetraceLeaf = `import Lean
 elab "localOrService" : term => do
-  return Lean.mkNatLit (if (← IO.getEnv "SIBLING_ORDINARY_SEED") == some "1" then 1 else 2)
+  let path := (← IO.getEnv "LEAN_PATH").getD ""
+  return Lean.mkNatLit (if (path.splitOn ":").contains "lib/retrace" then 2 else 1)
 def a0 : Nat := localOrService
 `
 
@@ -580,7 +583,7 @@ func TestRetraceMemoReplaysDeepPromotionsAndRejectsCorruptMapping(t *testing.T) 
 	calls := observeNativeRoute(c, nil)
 	files, stems := cacheSiblingRetraceFiles(16)
 	seed, root := writeCacheTestTree(t, "retrace", files), writeCacheTestTree(t, "retrace", files)
-	seedEnv := []string{"LAKE_CACHE_DIR=" + t.TempDir(), "SIBLING_ORDINARY_SEED=1"}
+	seedEnv := []string{"LAKE_CACHE_DIR=" + t.TempDir()}
 	mapping, stage := filepath.Join(t.TempDir(), "seed.jsonl"), t.TempDir()
 	targets := cacheSiblingTargets(stems)
 	cacheSiblingRun(t, c, seed, false, seedEnv, append([]string{"build", "-o", mapping}, targets...)...)
@@ -696,7 +699,7 @@ func TestRetraceSelectionControls(t *testing.T) {
 			root := writeCacheTestTree(t, "retrace", files)
 			driver := cacheSiblingDriver(t, c)
 			targets := cacheSiblingTargets(stems)
-			cacheSiblingRun(t, c, root, false, []string{"SIBLING_ORDINARY_SEED=1"}, append([]string{"build"}, targets...)...)
+			cacheSiblingRun(t, c, root, false, nil, append([]string{"build"}, targets...)...)
 			beforeMaps := snapshotFiles(t, filepath.Join(c.cache, "outputs"))
 			if len(beforeMaps) == 0 || archivePromotionRecord(t, root, "A0") != "" {
 				t.Fatal("retracing requires ordinary seed outputs and cache mappings")

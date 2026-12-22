@@ -198,6 +198,30 @@ type archivePromotionTraffic struct {
 	peak     int
 }
 
+func archivePromotionStem(args []string) string {
+	for i, arg := range args {
+		if arg != "--setup" || i+1 == len(args) {
+			continue
+		}
+		if source, ok := strings.CutPrefix(args[i+1], "setup/P/"); ok && strings.HasSuffix(source, ".json") {
+			return strings.TrimSuffix(source, ".json")
+		}
+		break
+	}
+	return ""
+}
+
+func TestArchivePromotionSetupRouting(t *testing.T) {
+	for _, got := range []string{"src/P/A0.lean", "./P/A0.lean"} {
+		if stem := archivePromotionStem([]string{got, "--setup", "setup/P/A0.json"}); stem != "A0" {
+			t.Fatalf("%s did not route to A0: %q", got, stem)
+		}
+	}
+	if stem := archivePromotionStem([]string{"./P/A0.lean", "setup/P/A0.json", "--setup", "other.json"}); stem != "" {
+		t.Fatalf("accepted a setup path not handed to --setup: %q", stem)
+	}
+}
+
 func watchArchivePromotion(c *cachePolicyCase, hook func(string, func() (*repb.ExecuteResponse, error)) (*repb.ExecuteResponse, error)) *archivePromotionTraffic {
 	o := &archivePromotionTraffic{byModule: make(map[string][]*archivePromotionRequest)}
 	worker := c.fake.handler
@@ -213,13 +237,7 @@ func watchArchivePromotion(c *cachePolicyCase, hook func(string, func() (*repb.E
 		if len(args) == 2 && args[1] == "--githash" {
 			return worker(req)
 		}
-		var stem string
-		for _, arg := range args {
-			if source, ok := strings.CutPrefix(arg, "src/P/"); ok && strings.HasSuffix(source, ".lean") {
-				stem = strings.TrimSuffix(source, ".lean")
-				break
-			}
-		}
+		stem := archivePromotionStem(args)
 		if stem == "" {
 			return nil, status.Errorf(codes.InvalidArgument, "unexpected promotion action %q", args)
 		}
