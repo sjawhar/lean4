@@ -90,9 +90,28 @@ func usagePortTraceAt(t *testing.T, root, mod string) usagePortTrace {
 
 func usagePortKey(t *testing.T, part []byte) (local, input string) {
 	t.Helper()
+	return usagePortKeyForKind(t, part, false)
+}
+
+func usagePortKeyForKind(t *testing.T, part []byte, isModule bool) (local, input string) {
+	t.Helper()
 	var fields map[string]json.RawMessage
 	integrityOK(t, json.Unmarshal(part, &fields))
-	want := []string{"closure", "extra", "importer", "input", "local", "modsys", "olean", "usage", "version"}
+	var version int
+	integrityOK(t, json.Unmarshal(fields["version"], &version))
+	var want []string
+	switch version {
+	case 16:
+		want = []string{"closure", "extra", "importer", "input", "local", "modsys", "olean", "usage", "version"}
+	case 28:
+		want = []string{"closure", "extra", "flat", "importer", "input", "local", "log", "modsys", "olean", "pins", "usage", "version", "views"}
+		if isModule {
+			want = append(want, "importerE", "private", "server")
+			slices.Sort(want)
+		}
+	default:
+		t.Fatalf("unsupported usage key version %d", version)
+	}
 	if got := slices.Sorted(maps.Keys(fields)); !slices.Equal(got, want) {
 		t.Fatalf("usage key fields = %v, want %v", got, want)
 	}
@@ -101,12 +120,12 @@ func usagePortKey(t *testing.T, part []byte) (local, input string) {
 	return local, input
 }
 
-func usagePortPacked(t *testing.T, stem string) map[string][]byte {
+func usagePortPacked(t *testing.T, stem string, lookup ...nativeMigrationBlobLookup) map[string][]byte {
 	t.Helper()
 	for _, ext := range []string{"usage", "resolved", "usekey", "usepack.hash"} {
 		integrityAbsent(t, stem+"."+ext)
 	}
-	return nativeMigrationPack(t, stem+".usepack")
+	return nativeMigrationPack(t, stem+".usepack", lookup...)
 }
 
 func usagePortSummary(t *testing.T, out, state, cutoff, keep string, executed, cached, kept int) {
@@ -172,7 +191,7 @@ func TestOrdinaryWriterPushesAliasForKeptServiceCompile(t *testing.T) {
 	usagePortRows(t, seedRows, map[string]string{"P.A": "executed", "P.B": "executed"})
 	stem := usagePortStem(root, "P.B")
 	before := usagePortTraceAt(t, root, "P.B")
-	_, compiled := usagePortKey(t, usagePortPacked(t, stem)["k"])
+	_, compiled := usagePortKey(t, usagePortPacked(t, stem, c.fake.CAS.Get)["k"])
 	if compiled != before.DepHash {
 		t.Fatalf("initial key input = %s, want compile input %s", compiled, before.DepHash)
 	}
@@ -211,7 +230,7 @@ revisionEndpoint = %q
 	}
 	after := usagePortTraceAt(t, root, "P.B")
 	integrityEqual(t, stem+".olean", old)
-	_, kept := usagePortKey(t, usagePortPacked(t, stem)["k"])
+	_, kept := usagePortKey(t, usagePortPacked(t, stem, c.fake.CAS.Get)["k"])
 	if after.DepHash == compiled || kept != compiled {
 		t.Fatalf("kept trace input=%s and key input=%s, want changed trace and original key %s", after.DepHash, kept, compiled)
 	}
@@ -415,16 +434,20 @@ func usagePortRecordAction(t *testing.T, c *cachePolicyCase, call nativeRouteCal
 
 func usagePortCheckRecordTree(t *testing.T, c *cachePolicyCase, root string, cacheWrites, restore bool, records map[string]nativeRouteRow) {
 	t.Helper()
+	var lookup []nativeMigrationBlobLookup
+	if records != nil {
+		lookup = []nativeMigrationBlobLookup{c.fake.CAS.Get}
+	}
 	for _, mod := range usagePortRecordModules {
 		stem := usagePortStem(root, mod)
-		parts := usagePortPacked(t, stem)
+		parts := usagePortPacked(t, stem, lookup...)
 		trace := usagePortTraceAt(t, root, mod)
 		if trace.LocalHash == "" {
 			t.Fatalf("%s: no local input hash", mod)
 		}
 		isPlain := mod == "P.A" || mod == "P.B"
 		if k := parts["k"]; k != nil {
-			local, input := usagePortKey(t, k)
+			local, input := usagePortKeyForKind(t, k, !isPlain)
 			if local != trace.LocalHash || input != trace.DepHash {
 				t.Errorf("%s: usage key %s/%s disagrees with trace %s/%s", mod, local, input, trace.LocalHash, trace.DepHash)
 			}
@@ -572,7 +595,7 @@ func TestUsagePacksAgreeAcrossOrdinaryServiceAndActionCache(t *testing.T) {
 			for _, mod := range usagePortRecordModules {
 				remoteStem, ordinaryStem := usagePortStem(root, mod), usagePortStem(ordinary, mod)
 				integrityEqual(t, remoteStem+".olean", integrityRead(t, ordinaryStem+".olean"))
-				if !reflect.DeepEqual(usagePortPacked(t, remoteStem), usagePortPacked(t, ordinaryStem)) {
+				if !reflect.DeepEqual(usagePortPacked(t, remoteStem, c.fake.CAS.Get), usagePortPacked(t, ordinaryStem)) {
 					t.Errorf("%s: ordinary and service usage pack parts differ", mod)
 				}
 			}
@@ -659,7 +682,7 @@ func TestUsageKeepSwitchDoesNotChangeServiceActionIdentity(t *testing.T) {
 					_, edited := usagePortBuild(t, c, root, true, flags, "+P.B")
 					usagePortTargets(t, calls()[before:], "src/P/A.lean", "src/P/B.lean")
 					usagePortRows(t, edited, map[string]string{"P.A": "executed", "P.B": "executed"})
-					usagePortKey(t, usagePortPacked(t, usagePortStem(root, "P.B"))["k"])
+					usagePortKey(t, usagePortPacked(t, usagePortStem(root, "P.B"), c.fake.CAS.Get)["k"])
 				}
 			}
 			if cutoff == "0" {
@@ -982,7 +1005,7 @@ func TestServiceUsageFailureKeepsCompilerDiagnosticWhenPackCannotBeRemoved(t *te
 				nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), usagePortA+usagePortUnused, 0644)
 			} else {
 				usagePortBuild(t, c, root, true, nil, "+P.A")
-				usagePortKey(t, usagePortPacked(t, stem)["k"])
+				usagePortKey(t, usagePortPacked(t, stem, c.fake.CAS.Get)["k"])
 				if strings.HasPrefix(mode, "blocked") {
 					integrityOK(t, os.Remove(stem+".usepack"))
 					integrityOK(t, os.Mkdir(stem+".usepack", 0755))
@@ -1086,7 +1109,7 @@ func TestServiceRejectsCorruptUsageBlobBeforePublishingPack(t *testing.T) {
 	stem := usagePortStem(root, "P.B")
 	integrityAbsent(t, stem+".trace")
 	usagePortNoSidecars(t, stem)
-	usagePortKey(t, usagePortPacked(t, usagePortStem(root, "P.A"))["k"])
+	usagePortKey(t, usagePortPacked(t, usagePortStem(root, "P.A"), c.fake.CAS.Get)["k"])
 	mapping := filepath.Join(c.cache, "outputs", usagePortPackage, usagePortTraceAt(t, root, "P.A").DepHash+".json")
 	if files := integrityFiles(t, filepath.Dir(mapping), ".json"); !slices.Equal(files, []string{mapping}) {
 		t.Fatalf("corrupt output published a mapping: %v", files)
@@ -1293,7 +1316,8 @@ func TestServiceUsageKeepWithRestoreDisabledMatchesOrdinary(t *testing.T) {
 			logOutcomeAssert(t, rows, "P.B", "executed", "")
 		}
 		for _, mod := range []string{"P.A", "P.B", "P.C"} {
-			s, l := usagePortPacked(t, usagePortStem(service, mod))["k"], usagePortPacked(t, usagePortStem(ordinary, mod))["k"]
+			s := usagePortPacked(t, usagePortStem(service, mod), c.fake.CAS.Get)["k"]
+			l := usagePortPacked(t, usagePortStem(ordinary, mod))["k"]
 			if (s != nil) != (l != nil) {
 				t.Fatalf("%s %s: ordinary and service disagree about usage-key presence", step, mod)
 			}
@@ -1430,7 +1454,7 @@ func TestServiceUsageKeepUsesItsCapturedSharedDependency(t *testing.T) {
 				requireSessionOutput(t, first, "P.M", false)
 				_, rows := usagePortBuild(t, c, first, true, flags, "+P.M")
 				logOutcomeAssert(t, rows, "P.M", "executed", "")
-				usagePortKey(t, usagePortPacked(t, stem)["k"])
+				usagePortKey(t, usagePortPacked(t, stem, c.fake.CAS.Get)["k"])
 			case "while-preparing-unused":
 				_, rows := usagePortBuild(t, c, first, true, flags, "+P.M")
 				usagePortRowRecord(t, logOutcomeAssert(t, rows, "P.M", "kept", ""), initial.Remote)
@@ -1529,7 +1553,7 @@ func TestServiceUsageReplayWithoutPackDoesNotKeepStaleModule(t *testing.T) {
 	original := usagePortTraceAt(t, root, "P.B")
 	for _, mod := range []string{"P.A", "P.B"} {
 		stem := usagePortStem(root, mod)
-		usagePortPacked(t, stem)
+		usagePortPacked(t, stem, c.fake.CAS.Get)
 		integrityOK(t, os.Remove(stem+".usepack"))
 		usagePortNoSidecars(t, stem)
 	}
@@ -1546,7 +1570,7 @@ func TestServiceUsageReplayWithoutPackDoesNotKeepStaleModule(t *testing.T) {
 	_, rows = usagePortBuild(t, c, root, true, flags, "+P.B")
 	usagePortTargets(t, calls()[before:], "src/P/A.lean", "src/P/B.lean")
 	usagePortRows(t, rows, map[string]string{"P.A": "executed", "P.B": "executed"})
-	usagePortKey(t, usagePortPacked(t, usagePortStem(root, "P.B"))["k"])
+	usagePortKey(t, usagePortPacked(t, usagePortStem(root, "P.B"), c.fake.CAS.Get)["k"])
 }
 
 func TestServiceUsageOutputArrivalRetriesAndQuarantinesBadBytes(t *testing.T) {
@@ -1595,7 +1619,7 @@ func TestServiceUsageOutputArrivalRetriesAndQuarantinesBadBytes(t *testing.T) {
 			integrityAbsent(t, stem+"."+tc.ext)
 			integrityAbsent(t, stem+".trace")
 			integrityAbsent(t, stem+".usepack")
-			usagePortKey(t, usagePortPacked(t, usagePortStem(root, "P.A"))["k"])
+			usagePortKey(t, usagePortPacked(t, usagePortStem(root, "P.A"), c.fake.CAS.Get)["k"])
 			switch tc.quarantine {
 			case "off":
 				integrityAbsent(t, quarantine)

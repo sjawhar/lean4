@@ -266,7 +266,7 @@ func TestLazyUntracedModuleOutputsRemainReadable(t *testing.T) {
 		}
 		stem := filepath.Join(root, readerBuildDir, "lib/lean", module)
 		integrityAbsent(t, stem+".trace")
-		pack := nativeMigrationPack(t, stem+".usepack")
+		pack := nativeMigrationPack(t, stem+".usepack", c.fake.CAS.Get)
 		for _, output := range shellReaderArtifacts(retry) {
 			path := output.GetPath()
 			key := digest.NewFromProtoUnvalidated(output.GetDigest())
@@ -295,6 +295,13 @@ func TestLazyUntracedModuleOutputsRemainReadable(t *testing.T) {
 
 func shellReaderOutput(t *testing.T, root, wire string, pack map[string][]byte) []byte {
 	t.Helper()
+	if wire == "usekey.views" && pack != nil {
+		views, ok := pack["w"]
+		if !ok {
+			t.Fatal("worker returned usekey.views but the usage pack has no views")
+		}
+		return views
+	}
 	_, path, _ := strings.Cut(wire, "/")
 	_, rel, _ := strings.Cut(path, "/")
 	for ext, part := range map[string]string{".usage": "u", ".resolved": "v"} {
@@ -642,9 +649,9 @@ def i : Nat := reduceA
 	if out, err := c.run(t, root, false, append(env, "PROMOTION_LOCAL_SEED=1"), "build", "+P.W:elabArts"); err != nil {
 		t.Fatalf("ordinary seed: %v\n%s", err, out)
 	}
-	key := func(root, stem string) string {
+	key := func(root, stem string, lookup ...nativeMigrationBlobLookup) string {
 		t.Helper()
-		pack := nativeMigrationPack(t, archivePromotionOutput(root, stem, "usepack"))
+		pack := nativeMigrationPack(t, archivePromotionOutput(root, stem, "usepack"), lookup...)
 		var key struct{ Input, Local string }
 		integrityOK(t, json.Unmarshal(pack["k"], &key))
 		var trace struct{ DepHash, LocalHash string }
@@ -699,7 +706,7 @@ def i : Nat := reduceA
 			nativeRouteInput(t, c, actions[stem], "lib/"+pkg+"/P/"+dep+".olean", oleans[dep])
 		}
 	}
-	if rows["P.M"].Result != "executed" || key(root, "I") == oldKey {
+	if rows["P.M"].Result != "executed" || key(root, "I", c.fake.CAS.Get) == oldKey {
 		t.Fatalf("importer did not execute, or I reused its ordinary input key: %+v", rows)
 	}
 	// The new service record invalidates the ordinary bytes. Only the archive
@@ -723,7 +730,7 @@ def i : Nat := reduceA
 		t.Fatalf("ordinary reference: %v\n%s", err, out)
 	}
 	for _, stem := range []string{"A", "I", "W", "M"} {
-		pack := nativeMigrationPack(t, archivePromotionOutput(root, stem, "usepack"))
+		pack := nativeMigrationPack(t, archivePromotionOutput(root, stem, "usepack"), c.fake.CAS.Get)
 		refPack := nativeMigrationPack(t, archivePromotionOutput(reference, stem, "usepack"))
 		if got := digest.NewFromBlob(integrityRead(t, archivePromotionOutput(reference, stem, "olean"))); got != oleans[stem] {
 			t.Errorf("ordinary P.%s olean = %s, want service digest %s", stem, got, oleans[stem])
@@ -744,7 +751,7 @@ def i : Nat := reduceA
 		}
 		shellReaderUsageIndex(t, c.cache, root, stem, packFile, trace.Remote.Action)
 		shellReaderUsageIndex(t, referenceCache, reference, stem, "", "")
-		key(root, stem)
+		key(root, stem, c.fake.CAS.Get)
 		key(reference, stem)
 		for _, part := range []string{"k", "u", "v"} {
 			a := bytes.ReplaceAll(pack[part], []byte(root), []byte("<checkout>"))

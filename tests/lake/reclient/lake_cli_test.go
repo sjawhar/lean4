@@ -25,6 +25,7 @@ import (
 type compileFixture struct {
 	Platform map[string]string `json:"platform"`
 	Usage    bool              `json:"usage"`
+	UsekeyPartFormat int       `json:"usekey_part_format"`
 	Actions  map[string]struct {
 		Argv    []string          `json:"argv"`
 		Outputs []string          `json:"output_paths"`
@@ -122,6 +123,12 @@ func TestPlainLakeFixture(t *testing.T) {
 			if profile.Usage != readsCapable {
 				t.Fatalf("fixture usage=%t does not match the paired compiler's expected usage setting %t", profile.Usage, readsCapable)
 			}
+			speed := profile.UsekeyPartFormat == 6
+			if (profile.UsekeyPartFormat != 0 && !speed) || (speed && !readsCapable) {
+				t.Fatalf("unsupported usekey.part format %d for this compiler", profile.UsekeyPartFormat)
+			}
+			speedFlags := []string{"--usekey=usekey.part", "--usage-compact=usage.compact", "--usekey-views=usekey.views"}
+			speedOutputs := []string{"usekey.part", "usage.compact", "usekey.views"}
 			sourceDir := "src"
 			if readsCapable {
 				sourceDir = "pkg-src"
@@ -139,6 +146,11 @@ func TestPlainLakeFixture(t *testing.T) {
 				if slices.Contains(action.Outputs, "reads.json") != readsCapable {
 					t.Fatalf("%s fixture read-record output does not match the paired compiler", name)
 				}
+				for _, output := range speedOutputs {
+					if slices.Contains(action.Outputs, output) != speed {
+						t.Fatalf("%s fixture output %s does not match usekey.part format %d", name, output, profile.UsekeyPartFormat)
+					}
+				}
 				if len(action.Digests) != 3 {
 					t.Fatalf("%s fixture must name exactly three digests", name)
 				}
@@ -150,6 +162,7 @@ func TestPlainLakeFixture(t *testing.T) {
 			}
 			metadataOnly := func(path string) bool {
 				return (sourceDir == "pkg-src" && path == "reads.json") ||
+					(speed && slices.Contains(speedOutputs, path)) ||
 					(profile.Usage && (strings.HasSuffix(path, ".usage") || strings.HasSuffix(path, ".resolved")))
 			}
 			work := t.TempDir()
@@ -248,7 +261,11 @@ def main (args : List String) : IO Unit := do
 				for name, f := range profile.Actions {
 					for _, arg := range c.GetArguments() {
 						modulePath := strings.ReplaceAll(name, ".", "/")
-						if arg != sourceDir+"/"+modulePath+".lean" {
+						wantSource := sourceDir + "/" + modulePath + ".lean"
+						if speed {
+							wantSource = "./" + wantSource
+						}
+						if arg != wantSource {
 							continue
 						}
 						usage := "lib/neutral/" + modulePath + ".usage"
@@ -259,10 +276,26 @@ def main (args : List String) : IO Unit := do
 							(profile.Usage && usageIndex >= slices.Index(c.GetArguments(), arg)) {
 							t.Errorf("%s usage does not match the manifest setting: %v; outputs %v", name, c.GetArguments(), c.GetOutputPaths())
 						}
-						if sourceDir == "pkg-src" && (c.GetArguments()[len(c.GetArguments())-1] != "--reads=reads.json" ||
-							!slices.Contains(c.GetOutputPaths(), "reads.json") ||
-							slices.ContainsFunc(c.GetArguments(), func(arg string) bool { return strings.HasPrefix(arg, "--usekey") })) {
-							t.Errorf("%s did not declare the final reads record without --usekey: %v; outputs %v", name, c.GetArguments(), c.GetOutputPaths())
+						args := c.GetArguments()
+						outs := c.GetOutputPaths()
+						if readsCapable && (args[len(args)-1] != "--reads=reads.json" || !slices.Contains(outs, "reads.json")) {
+							t.Errorf("%s did not declare reads.json and make --reads last: %v; outputs %v", name, args, outs)
+						}
+						if speed {
+							sourceIndex := slices.Index(args, arg)
+							if usageIndex < 0 || sourceIndex != usageIndex+1+len(speedFlags) ||
+								!slices.Equal(args[usageIndex+1:sourceIndex], speedFlags) || args[len(args)-2] != "--reads-handed" {
+								t.Errorf("%s did not emit the ordered format-6 usage and read flags: %v", name, args)
+							}
+						} else if slices.ContainsFunc(args, func(arg string) bool {
+							return strings.HasPrefix(arg, "--usekey") || strings.HasPrefix(arg, "--usage-compact") || arg == "--reads-handed"
+						}) {
+							t.Errorf("%s emitted speed flags outside the format-6 fixture: %v", name, args)
+						}
+						for _, output := range speedOutputs {
+							if slices.Contains(outs, output) != speed {
+								t.Errorf("%s output %s does not match usekey.part format %d: %v", name, output, profile.UsekeyPartFormat, outs)
+							}
 						}
 						actual := map[string]string{"action": d.String(), "command": cmdDigest.String(), "input_root": digest.NewFromProtoUnvalidated(a.GetInputRootDigest()).String()}
 						for k, want := range f.Digests {
