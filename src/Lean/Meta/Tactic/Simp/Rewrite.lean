@@ -13,6 +13,7 @@ public import Lean.Meta.Tactic.Simp.Attr
 public import Lean.Meta.BinderNameHint
 import Lean.Meta.WHNF
 import Lean.Util.UsedByChecks
+import all Lean.Meta.Tactic.Simp.Types  -- the running simp set's raw reader, for the retrieval loops (LINUX-4034's seal)
 public import Lean.Meta.HasAssignableMVar
 public section
 namespace Lean.Meta.Simp
@@ -405,29 +406,29 @@ def simpMatch : Simproc := fun e => do
     return .visit r
   simpMatchCore declName e
 
-def rewritePre (rflOnly := false) : Simproc := fun e => do
-  for thms in (← getContext).simpTheorems do
+@[noinline] def rewritePre (rflOnly := false) : Simproc := fun e => do
+  for thms in (← getSimpTheoremsRaw) do
     if let some r ← rewrite? e thms.pre thms.erased (tag := "pre") (rflOnly := rflOnly)
         (usageTree := usageTreeId thms.usageTree 0) then
       return .visit r
   return .continue
 
-def rewritePost (rflOnly := false) : Simproc := fun e => do
-  for thms in (← getContext).simpTheorems do
+@[noinline] def rewritePost (rflOnly := false) : Simproc := fun e => do
+  for thms in (← getSimpTheoremsRaw) do
     if let some r ← rewrite? e thms.post thms.erased (tag := "post") (rflOnly := rflOnly)
         (usageTree := usageTreeId thms.usageTree 1) then
       return .visit r
   return .continue
 
-def drewritePre : DSimproc := fun e => do
-  for thms in (← getContext).simpTheorems do
+@[noinline] def drewritePre : DSimproc := fun e => do
+  for thms in (← getSimpTheoremsRaw) do
     if let some r ← rewrite? e thms.pre thms.erased (tag := "dpre") (rflOnly := true)
         (usageTree := usageTreeId thms.usageTree 0) then
       return .visit r.expr
   return .continue
 
-def drewritePost : DSimproc := fun e => do
-  for thms in (← getContext).simpTheorems do
+@[noinline] def drewritePost : DSimproc := fun e => do
+  for thms in (← getSimpTheoremsRaw) do
     if let some r ← rewrite? e thms.post thms.erased (tag := "dpost") (rflOnly := true)
         (usageTree := usageTreeId thms.usageTree 1) then
       return .visit r.expr
@@ -465,7 +466,7 @@ def sevalGround : Simproc := fun e => do
   let .const declName lvls := f | return .continue
   -- If declaration has been marked to not be unfolded, return none.
   let ctx ← getContext
-  if ctx.simpTheorems.isErased (.decl declName) then return .continue
+  if ctx.isErased (.decl declName) then return .continue
   -- Matcher applications should have been reduced before we get here.
   if (← isMatcher declName) then return .continue
   if let some eqns ← withDefault <| getEqnsFor? declName then
@@ -547,7 +548,7 @@ def simpGround : Simproc := fun e => do
   let .const declName _ := f | return .continue
   -- If declaration has been marked to not be unfolded, return none.
   let ctx ← getContext
-  if ctx.simpTheorems.isErased (.decl declName) then return .continue
+  if ctx.isErased (.decl declName) then return .continue
   -- Matcher applications should have been reduced before we get here.
   if (← isMatcher declName) then return .continue
   let r ← withTraceNode `Meta.Tactic.simp.ground (fun

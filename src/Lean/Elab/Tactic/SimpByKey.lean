@@ -24,10 +24,10 @@ open TSyntax.Compat
 
 /--
 `mkSimpContext` with the default simp set and simprocs read by key (`SimpExtension.getTheoremsByKey`,
-`Simp.getSimprocsByKey`): for a simp tactic that runs the context itself and hands it to no other code, the simprocs
-it runs being the one exception the usage writer handles (`Lean.noteTreeSimproc`). Its body is `mkSimpContext`'s with
-the two getters replaced, so it compiles to the same code, which allocates and counts the heartbeats `mkSimpContext`
-does; keep the two bodies equal.
+`Simp.getSimprocsByKey`): for a simp tactic that runs the context itself and hands it to no other code; the simprocs it
+runs reach the running simp set only through its recorded readers (the sealed `Simp.Context`, LINUX-4034's seal). Its
+body is `mkSimpContext`'s with the two getters replaced, so it compiles to the same code, which allocates and counts the
+heartbeats `mkSimpContext` does; keep the two bodies equal.
 -/
 private def mkSimpContextByKey (stx : Syntax) (eraseLocal : Bool) (kind := SimpKind.simp) (ignoreStarArg : Bool := false)
     (simpTheorems : CoreM SimpTheorems := getSimpTheoremsByKey) : TacticM MkSimpContextResult := do
