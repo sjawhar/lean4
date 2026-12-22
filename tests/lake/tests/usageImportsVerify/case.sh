@@ -37,6 +37,17 @@ prepare() {
   test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
   test_cmd $FIX expect report.json findings 1 'T.Edit remove=T.Spare keep=Lean/*/*,T.Base/T.Base/read'
 }
+# refused TEXT ARG...: `lake usage-imports verify ARG...` exits 2 and prints TEXT. Its output goes to a file outside
+# the workspace, since `verify` reads every file of the workspace
+refused() {
+  local text=$1 out="../$NAME.verify.out" rc=0
+  shift
+  echo "\$ lake usage-imports verify $*"
+  $LAKE usage-imports verify "$@" > "$out" 2>&1 || rc=$?
+  cat "$out"
+  if [ "$rc" != 2 ]; then echo "FAILURE: Expected Lake to exit with code 2, not $rc."; exit 1; fi
+  grep -F -- "$text" "$out" > /dev/null || { echo "FAILURE: no '$text' in the output."; exit 1; }
+}
 
 case "$NAME" in
 
@@ -259,6 +270,216 @@ patch)
   printf 'import Lean\nimport T.Base\ndef editVal : Nat := base\n' > T/Edit.lean
   test_status 2 usage-imports apply --verification verify.json
   test_cmd test "$(wc -l < T/Edit.lean)" = 3
+  ;;
+
+# Case 32 (usage-imports-verify-r18-probes.json): two patches verified together, the second file read-only. `apply`
+# writes nothing, names the file, and leaves no temporary file; once the file is writable it applies both
+apply-readonly)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  toml
+  test_run build T
+  test_cmd $FIX chunk chunk.json T.Base T.Edit T.Other T.Spare
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other T.Base T.Edit T.Other T.Spare
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' 'T.Other remove=verified' determinism=ok
+  sha256sum T/*.lean > before.sum
+  ls -a T > before.ls
+  chmod a-w T/Other.lean
+  test_status_out 2 'T/Other.lean' usage-imports apply --verification verify.json
+  chmod u+w T/Other.lean
+  test_cmd sha256sum -c before.sum
+  ls -a T > after.ls
+  test_cmd cmp before.ls after.ls
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd $FIX vapplied verify.json
+  ;;
+
+# Case 35: a build step starts a watcher that rewrites a file right after `verify` reads it. Every process a build
+# leaves running is killed before the workspace is read, and a build that leaves one is refused
+late-watcher)
+  base
+  toml
+  cat > late.py <<'EOF'
+import ctypes, os, pathlib, select, subprocess, sys, time
+here = pathlib.Path.cwd()
+witness = here / '.lake/build/witness.txt'
+ready = here.parent / f'{here.name}.ready'
+if sys.argv[1] == 'launch':
+    edited = 'import T.Spare' not in pathlib.Path('T/Edit.lean').read_text()
+    witness.parent.mkdir(parents=True, exist_ok=True)
+    witness.write_text('0')
+    ready.unlink(missing_ok=True)
+    p = subprocess.Popen([sys.executable, __file__, 'watch', str(int(edited))], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + 10
+    while not ready.exists():
+        if p.poll() is not None or time.monotonic() > deadline:
+            raise SystemExit('the watcher did not arm')
+        time.sleep(.005)
+    raise SystemExit(0)
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.inotify_init1(os.O_NONBLOCK)
+wd = libc.inotify_add_watch(fd, os.fsencode(witness), 0x10)
+ready.write_text(str(os.getpid()))
+if select.select([fd], [], [], 120)[0] and sys.argv[2] == '1':
+    witness.write_text('1')
+EOF
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target observed : Unit := do
+  let p ← IO.Process.output {cmd := "python3", args := #["late.py", "launch"]}
+  unless p.exitCode == 0 do error p.stderr
+  return .nil
+EOF
+  rm lakefile.toml
+  prepare T observed -- T.Base T.Edit T.Spare
+  refused 'left running' --manifest manifest.json --report report.json \
+    --out verify.json T observed
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+
+# A build step forks a writer that rewrites a file well after the build when the edit is in: a build that leaves a
+# process running is refused
+delayed-writer)
+  base
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target delayed : Unit := do
+  let cmd := "mkdir -p .lake/build; printf 0 > .lake/build/witness.txt; \
+    if ! grep -q 'import T.Spare' T/Edit.lean; then \
+    (sleep 30; printf 1 > .lake/build/witness.txt) < /dev/null > /dev/null 2>&1 & fi"
+  let p ← IO.Process.output {cmd := "sh", args := #["-c", cmd]}
+  unless p.exitCode == 0 do error p.stderr
+  return .nil
+EOF
+  prepare T delayed -- T.Base T.Edit T.Spare
+  refused 'left running' --manifest manifest.json --report report.json \
+    --out verify.json T delayed
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+
+# A file changes after `verify`'s last snapshot. The test hook USAGE_IMPORTS_TEST_BEFORE_FINAL_READ runs its command
+# between the last snapshot and the final read of every file, as a writer the build did not start could; `verify`
+# refuses the run, naming the file
+outside-writer)
+  base
+  toml
+  prepare T -- T.Base T.Edit T.Spare
+  printf 'notes\n' > notes.txt
+  export USAGE_IMPORTS_TEST_BEFORE_FINAL_READ="printf changed > $PWD/notes.txt"
+  refused 'changed outside the build' --manifest manifest.json \
+    --report report.json --out verify.json T
+  unset USAGE_IMPORTS_TEST_BEFORE_FINAL_READ
+  test_cmd_fails test -e verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+
+# Case 38 (usage-imports-verify-r18-hardlink.json): T/A.lean and T/B.lean are one file under two names. A's proposal
+# drops T.Base and T.Spare, B's T.Spare; written in place, B's edit replaces A's. A checkout has two files, so `verify`
+# refuses a workspace where a source a proposal edits has another name
+hardlink)
+  base
+  cat > T/A.lean <<'EOF'
+import Lean
+import T.Base
+import T.Spare
+open Lean Elab Command in
+run_cmd do
+  if (← getMainModule) == `T.A then
+    unless (← getEnv).imports.any (·.module == `T.Base) do
+      throwError "A requires its direct Base import"
+  else
+    discard <| getConstInfo `base
+EOF
+  ln T/A.lean T/B.lean
+  toml
+  test_run build T
+  test_cmd $FIX chunk chunk.json T.A T.B T.Base T.Edit T.Spare
+  test_cmd $FIX manifest manifest.json T.A,T.B T.A T.B T.Base T.Edit T.Spare
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  refused 'another name' --manifest manifest.json --report report.json \
+    --out verify.json T
+  test_cmd_fails test -e verify.json
+  ;;
+
+# A build step puts T.Edit's import of T.Spare back while the edit is in. `verify` reads the edited sources back after
+# writing them and after each build, and refuses the run when they are not the edit it wrote
+source-rewrite)
+  base
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target restore : Unit := do
+  let s ← IO.FS.readFile "T/Edit.lean"
+  unless (s.splitOn "import T.Spare").length > 1 do
+    IO.FS.writeFile "T/Edit.lean" "import Lean\nimport T.Base\nimport T.Spare\ndef editVal : Nat := base\n"
+  return .nil
+EOF
+  prepare T restore -- T.Base T.Edit T.Spare
+  refused 'not the edit' --manifest manifest.json --report report.json \
+    --out verify.json T restore
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+
+# Case 34 (usage-imports-verify-r18-env.json): the configuration imports a module that loads a native library, whose
+# constructor sets R18_DYNAMIC_MODE in Lake's environment from T.Edit's source, so the compiles of the edited round
+# run in another environment than the baseline's. `verify` records each compile's environment and refuses, naming the
+# variable
+dynamic-env)
+  base
+  mkdir -p ../envplugin
+  cat > ../envplugin/setenv.c <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+__attribute__((constructor)) static void populate_environment(void) {
+  char line[256];
+  const char *mode = "red";
+  FILE *f = fopen("T/Edit.lean", "r");
+  if (!f) return;
+  while (fgets(line, sizeof(line), f))
+    if (strncmp(line, "import T.Spare", 14) == 0) mode = "blue";
+  fclose(f);
+  setenv("R18_DYNAMIC_MODE", mode, 1);
+}
+EOF
+  test_cmd cc -shared -fPIC -o ../envplugin/libsetenv.so ../envplugin/setenv.c
+  printf 'import Lean\ninitialize Lean.loadDynlib "%s/../envplugin/libsetenv.so"\n' "$PWD" > ../envplugin/EnvPlugin.lean
+  test_cmd lean -R ../envplugin -o ../envplugin/EnvPlugin.olean ../envplugin/EnvPlugin.lean
+  export LEAN_PATH="$(cd ../envplugin && pwd)${LEAN_PATH:+:$LEAN_PATH}"
+  cat >> T/Edit.lean <<'EOF'
+open Lean Elab Command in
+run_cmd do
+  let v := (← IO.getEnv "R18_DYNAMIC_MODE").getD "absent"
+  elabCommand (← `(def $(mkIdent `dynamicSeen) : String := $(quote v)))
+EOF
+  cat > lakefile.lean <<'EOF'
+import Lake
+import EnvPlugin
+open Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+EOF
+  prepare T -- T.Base T.Edit T.Spare
+  refused 'R18_DYNAMIC_MODE' --manifest manifest.json --report report.json \
+    --out verify.json T
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
 # Case 21: a custom target sets the modification time of every output to one stamp after building them. T.Consumer's
