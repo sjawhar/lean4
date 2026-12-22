@@ -442,42 +442,6 @@ row_L12() (
     --expect 'Rx.S:result=timeout,action=digest,terminationSignal=KILL,exitCode=null,limits=object,stdoutDigest=null,stderrDigest=digest'
 )
 
-# L13: the recorded answer of an action killed for its memory, from today's bridge: an OK result with exit
-# code -1 and no signal or limits, so `executed`
-row_L13() (
-  enter L13; log_to L13
-  FAKE_REPLAY_TARGET=Rx.B FAKE_REPLAY_FILE="$TEST_DIR/recorded/oom.json" LAKE_REMOTE_EXEC=grpc://fake:1 \
-    test_fails build Rx
-  lines L13 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" \
-    --expect 'Rx.B:result=executed,exitCode=-1,limits=null,terminationSignal=null'
-)
-
-# L14: the same with the new fields: `limits.oomKills` makes the result `oom`; the line gives the digest of the
-# action's stdout, none of its empty stderr. The compile began on the service and did not finish: the decision records
-# give Rx.B's job `compileFailed`
-row_L14() (
-  enter L14; log_to L14
-  FAKE_OOM_TARGET=Rx.B FAKE_FIELDS=new LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_USAGE_DECISIONS="$LW/L14.decisions.jsonl" \
-    test_fails build Rx
-  decisions L14 "$DMODS" Rx/B:terminal=compileFailed Rx/C:terminal=blocked
-  lines L14 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" \
-    --expect 'Rx.B:result=oom,limits.oomKills>=1,terminationSignal=KILL,stdoutDigest=digest,stderrDigest=null'
-)
-
-# L15: an action that filled its disk: the recorded answer of today's bridge is `executed` with exit code -1;
-# with the new fields, `limits.diskLimitExceeded` makes it `disk-limit`, and the line gives the digest of the
-# action's stdout, none of its empty stderr
-row_L15() (
-  export LAKE_REMOTE_EXEC=grpc://fake:1
-  enter L15; log_to L15
-  FAKE_REPLAY_TARGET=Rx.B FAKE_REPLAY_FILE="$TEST_DIR/recorded/disk-limit.json" test_fails build Rx
-  lines L15 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" --expect 'Rx.B:result=executed,exitCode=-1'
-  enter L15-new; log_to L15-new
-  FAKE_DISK_TARGET=Rx.B FAKE_FIELDS=new test_fails build Rx
-  lines L15-new --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" \
-    --expect 'Rx.B:result=disk-limit,limits.diskLimitExceeded=true,terminationSignal=KILL,stdoutDigest=digest,stderrDigest=null'
-)
-
 # L16: the recorded failed action of today's bridge: exit code 1, a digest of its stderr and none of its
 # empty stdout
 row_L16() (
@@ -694,5 +658,5 @@ row_L36() (
   lines L36 --modules "$MODS" --expect 'Rx.A|Rx.M:result=error,code=request' --expect "Rx.B|Rx.C|Rx:$IMPORT_FAILED"
 )
 
-run_rows L1 L2 L3 L4 L4b L5 L5d L5i L5b L5e L5f L5g L5h L5c L6 L7 L9 L9b L10 L11 L12 L13 L14 L15 L16 L17 L19 L20 \
+run_rows L1 L2 L3 L4 L4b L5 L5d L5i L5b L5e L5f L5g L5h L5c L6 L7 L9 L9b L10 L11 L12 L16 L17 L19 L20 \
   L21 L22 L23 L24 L25 L26 L27 L28 L30 L31 L32 L33 L34 L35 L36

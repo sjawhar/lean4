@@ -733,17 +733,21 @@ func usagePortEqualJSON(a, b json.RawMessage) bool {
 	return json.Unmarshal(a, &x) == nil && json.Unmarshal(b, &y) == nil && reflect.DeepEqual(x, y)
 }
 
-func TestUsageKeepSwitchGatesOrdinaryCheckerAndReplay(t *testing.T) {
-	stub := os.Getenv("LAKE_TEST_KEPT_CHECKER")
-	if stub == "" {
-		t.Fatal("set LAKE_TEST_KEPT_CHECKER to tests/lake/tests/keptCheck/stub.sh")
+func requireOrdinaryCutoffReplay(t *testing.T, out string) {
+	t.Helper()
+	if !strings.Contains(out, "Built P.A") || !strings.Contains(out, "Replayed P.B") || strings.Contains(out, "Built P.B") {
+		t.Fatalf("ordinary cutoff did not compile the changed dependency and safely replay P.B:\n%s", out)
 	}
+}
+
+func TestUsageKeepSwitchGatesOrdinaryCutoffReplay(t *testing.T) {
 	for _, tc := range []struct {
 		name, keep, source, edited, value, outcome string
 	}{
+		{"unused-on", "true", usagePortA, usagePortA + usagePortUnused, "1", "Replayed"},
 		{"unused-off", "false", usagePortA, usagePortA + usagePortUnused, "1", "Built"},
-		{"checker-on", "true", "def a : Nat := 1 - 1\n", "def a : Nat := 2 - 2\n", "0", "Checked"},
-		{"checker-off", "false", "def a : Nat := 1 - 1\n", "def a : Nat := 2 - 2\n", "0", "Built"},
+		{"used-body-on", "true", "def a : Nat := 1 - 1\n", "def a : Nat := 2 - 2\n", "0", "Built"},
+		{"used-body-off", "false", "def a : Nat := 1 - 1\n", "def a : Nat := 2 - 2\n", "0", "Built"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := startCachePolicyCase(t)
@@ -752,20 +756,21 @@ func TestUsageKeepSwitchGatesOrdinaryCheckerAndReplay(t *testing.T) {
 				"P/B.lean": "import P.A\ntheorem b : a = " + tc.value + " := rfl\n",
 			})
 			usagePortBuild(t, c, root, false, nil, "+P.B")
-			log := filepath.Join(t.TempDir(), "checker.log")
+			b := usagePortStem(root, "P.B")
+			old := integrityRead(t, b+".olean")
+			before := usagePortTraceAt(t, root, "P.B")
 			nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), tc.edited, 0644)
-			out, _ := usagePortBuild(t, c, root, false, []string{"LAKE_USAGE_CUTOFF_KEEP="+tc.keep,
-				"LAKE_KEPT_CHECKER="+stub, "STUB_LOG="+log}, "+P.B")
-			if !strings.Contains(out, tc.outcome+" P.B") || strings.Contains(out, "Replayed P.B") || c.fake.executeCount.Load() != 0 {
+			out, _ := usagePortBuild(t, c, root, false, []string{"LAKE_USAGE_CUTOFF_KEEP=" + tc.keep}, "+P.B")
+			if !strings.Contains(out, "Built P.A") || !strings.Contains(out, tc.outcome+" P.B") ||
+				strings.Contains(out, "Replayed P.B") != (tc.outcome == "Replayed") || c.fake.executeCount.Load() != 0 {
 				t.Fatalf("ordinary build did not %s P.B without the service:\n%s", tc.outcome, out)
 			}
-			if tc.keep == "true" {
-				integrityEqual(t, log, []byte("P.B\n"))
-			} else {
-				integrityAbsent(t, log)
-				if strings.Contains(out, "Checked P.B") {
-					t.Fatalf("checker ran with keep off:\n%s", out)
-				}
+			after := usagePortTraceAt(t, root, "P.B")
+			if after.Remote != nil || after.Outputs["kf"] != nil || after.DepHash == before.DepHash {
+				t.Fatalf("ordinary cutoff did not publish a changed trace without checker or service provenance: %+v", after)
+			}
+			if tc.outcome == "Replayed" {
+				integrityEqual(t, b+".olean", old)
 			}
 		})
 	}
@@ -1116,9 +1121,9 @@ func TestServiceRejectsCorruptUsageBlobBeforePublishingPack(t *testing.T) {
 	}
 }
 
-func TestServiceUsageIndexRestoresAfterRecheckAndOrdinaryAcceptance(t *testing.T) {
-	for _, accept := range []bool{false, true} {
-		t.Run(fmt.Sprintf("checker-accept=%t", accept), func(t *testing.T) {
+func TestServiceUsageIndexRestoresAfterRecheckAndOrdinaryCutoff(t *testing.T) {
+	for _, preserve := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sound-ordinary-replay=%t", preserve), func(t *testing.T) {
 			c := startCachePolicyCase(t)
 			calls := observeNativeRoute(c, nil)
 			const a = "def a : Nat := 1 - 1\n"
@@ -1133,27 +1138,24 @@ func TestServiceUsageIndexRestoresAfterRecheckAndOrdinaryAcceptance(t *testing.T
 			usagePortBuild(t, c, root, true, flags, "+P.B")
 			seed := usagePortTraceAt(t, root, "P.B")
 			oldOlean := integrityRead(t, usagePortStem(root, "P.B")+".olean")
-			nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), "def a : Nat := 2 - 2\n", 0644)
+			edited := "def a : Nat := 2 - 2\n"
+			if preserve {
+				edited = a + usagePortUnused
+			}
+			nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), edited, 0644)
 			before := len(calls())
-			if accept {
+			if preserve {
 				usagePortBuild(t, c, root, true, flags, "+P.A")
-				stub := os.Getenv("LAKE_TEST_KEPT_CHECKER")
-				if stub == "" {
-					t.Fatal("set LAKE_TEST_KEPT_CHECKER to tests/lake/tests/keptCheck/stub.sh")
+				before = len(calls())
+				out, _ := usagePortBuild(t, c, root, false, flags, "+P.B")
+				if !strings.Contains(out, "Replayed P.B") || strings.Contains(out, "Built P.B") {
+					t.Fatalf("ordinary cutoff did not safely replay B:\n%s", out)
 				}
-				log := filepath.Join(t.TempDir(), "checker.log")
-				out, _ := usagePortBuild(t, c, root, false, append(slices.Clone(flags),
-					"LAKE_KEPT_CHECKER="+stub, "STUB_LOG="+log), "+P.B")
-				if !strings.Contains(out, "Checked P.B") {
-					t.Fatalf("ordinary checker did not accept B:\n%s", out)
-				}
-				integrityEqual(t, log, []byte("P.B\n"))
+				usagePortTargets(t, calls()[before:])
 				integrityEqual(t, usagePortStem(root, "P.B")+".olean", oldOlean)
 				trace := usagePortTraceAt(t, root, "P.B")
-				var from string
-				integrityOK(t, json.Unmarshal(trace.Outputs["kf"], &from))
-				if from != seed.DepHash || trace.DepHash == from || !reflect.DeepEqual(trace.Remote, seed.Remote) {
-					t.Fatalf("ordinary acceptance dropped the service lineage: %+v", trace)
+				if trace.Outputs["kf"] != nil || trace.DepHash == seed.DepHash || !reflect.DeepEqual(trace.Remote, seed.Remote) {
+					t.Fatalf("ordinary cutoff dropped service provenance or retained checker lineage: %+v", trace)
 				}
 				before = len(calls())
 				_, replay := usagePortBuild(t, c, root, true, flags, "+P.B")
@@ -1167,9 +1169,9 @@ func TestServiceUsageIndexRestoresAfterRecheckAndOrdinaryAcceptance(t *testing.T
 				var selected int
 				for _, entry := range integrityFiles(t, filepath.Join(c.cache, "usage-index", usagePortPackage, trace.LocalHash), ".json") {
 					got := usagePortRead[usagePortMapping](t, entry)
-					if bytes.Equal(got.Data["kf"], trace.Outputs["kf"]) {
+					if bytes.Equal(got.Data["o"], seed.Outputs["o"]) {
 						selected++
-						if !reflect.DeepEqual(got.Remote, seed.Remote) {
+						if got.Data["p"] == nil || got.Data["kf"] != nil || !reflect.DeepEqual(got.Remote, seed.Remote) {
 							t.Fatalf("accepted index entry dropped the service record: %s", entry)
 						}
 					} else {
@@ -1177,11 +1179,11 @@ func TestServiceUsageIndexRestoresAfterRecheckAndOrdinaryAcceptance(t *testing.T
 					}
 				}
 				if selected != 1 {
-					t.Fatalf("expected one checker-accepted index entry, found %d", selected)
+					t.Fatalf("expected one indexed copy of the original verified service compile, found %d", selected)
 				}
 				pack := integrityRead(t, usagePortStem(root, "P.B")+".usepack")
 				ordinary := tree()
-				nativeRouteWrite(t, filepath.Join(ordinary, "P/A.lean"), a+usagePortUnused, 0644)
+				nativeRouteWrite(t, filepath.Join(ordinary, "P/A.lean"), a+usagePortUnused+"def otherUnused : Nat := 2\n", 0644)
 				localCache := filepath.Join(t.TempDir(), "ordinary-cache")
 				integrityOK(t, os.CopyFS(localCache, os.DirFS(c.cache)))
 				out, _ = usagePortBuild(t, c, ordinary, false, append(slices.Clone(flags), "LAKE_CACHE_DIR="+localCache), "+P.B")
@@ -1195,7 +1197,7 @@ func TestServiceUsageIndexRestoresAfterRecheckAndOrdinaryAcceptance(t *testing.T
 				usagePortTargets(t, calls()[before:], "src/P/A.lean", "src/P/B.lean")
 				usagePortRows(t, rows, map[string]string{"P.A": "executed", "P.B": "executed"})
 			}
-			nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), a+usagePortUnused, 0644)
+			nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), a+usagePortUnused+"def finalUnused : Nat := 3\n", 0644)
 			before = len(calls())
 			out, rows := usagePortBuild(t, c, root, true, flags, "+P.B")
 			usagePortTargets(t, calls()[before:], "src/P/A.lean")

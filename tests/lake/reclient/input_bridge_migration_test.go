@@ -380,22 +380,23 @@ func TestServiceReplacesKeptDependencyAfterImporterEdit(t *testing.T) {
 		"P/C.lean": "import P.B\nexample : A.w = 0 := B.ok\n",
 	})
 	calls := observeNativeRoute(c, nil)
-	env := append(slices.Clone(inputBridgeNoCache), "LAKE_USAGE_CUTOFF=1")
-	local := func(extra []string) {
+	env := append(slices.Clone(inputBridgeNoCache), "LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=1")
+	local := func() string {
 		t.Helper()
-		if out, err := c.run(t, root, false, append(slices.Clone(env), extra...), "build", "+P.C"); err != nil {
+		out, err := c.run(t, root, false, env, "build", "-v", "+P.C")
+		if err != nil {
 			t.Fatalf("ordinary cutoff build: %v\n%s", err, out)
 		}
+		return out
 	}
-	local(nil)
+	local()
 	bFile := archivePromotionOutput(root, "B", "olean")
 	old := integrityRead(t, bFile)
-	stub := os.Getenv("LAKE_TEST_KEPT_CHECKER")
-	if stub == "" {
-		t.Fatal("set LAKE_TEST_KEPT_CHECKER to tests/lake/tests/keptCheck/stub.sh")
+	nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), "def A.w : Nat := 1 - 1\ndef unused : Nat := 2\n", 0644)
+	requireOrdinaryCutoffReplay(t, local())
+	if c.fake.executeCount.Load() != 0 {
+		t.Fatal("ordinary cutoff contacted the service")
 	}
-	nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), "def A.w : Nat := 2 - 2\n", 0644)
-	local([]string{"LAKE_KEPT_CHECKER=" + stub, "STUB_LOG=" + filepath.Join(root, "checker.log")})
 	bTrace := archivePromotionOutput(root, "B", "trace")
 	bOutputs := func(trace map[string]json.RawMessage) map[string]json.RawMessage {
 		t.Helper()
@@ -403,8 +404,8 @@ func TestServiceReplacesKeptDependencyAfterImporterEdit(t *testing.T) {
 		integrityOK(t, json.Unmarshal(trace["outputs"], &outputs))
 		return outputs
 	}
-	if trace := inputBridgeTrace(t, bTrace); len(bOutputs(trace)["kf"]) == 0 || len(trace["remote"]) != 0 {
-		t.Fatalf("local control did not keep B without a service record: %s", integrityRead(t, bTrace))
+	if trace := inputBridgeTrace(t, bTrace); len(bOutputs(trace)["kf"]) != 0 || len(trace["remote"]) != 0 {
+		t.Fatalf("ordinary cutoff wrote obsolete checker lineage or a service record: %s", integrityRead(t, bTrace))
 	}
 	integrityEqual(t, bFile, old)
 

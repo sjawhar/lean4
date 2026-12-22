@@ -306,10 +306,56 @@ private def privateCheck : FetchM (Job Unit) := withRegisterJob "private closure
   unless sameRetrace (← traced r prep s before) early do
     error "late private promotion changed an earlier retrace"
 
+private def neutralLoadOrder : FetchM (Job Unit) := do
+  let a : Dynlib := {path := "/a.so", name := "same"}
+  let b : Dynlib := {path := "/b.so", name := "b"}
+  let c : Dynlib := {path := "/c.so", name := "c"}
+  let z : Dynlib := {path := "/z.so", name := "same", deps := #[c], runtimeOnlyDeps := #[b, c]}
+  let forward ← mkLoadOrder #[z, a, z] (neutral := true)
+  let reverse ← mkLoadOrder #[a, z] (neutral := true)
+  let ordinary ← mkLoadOrder #[z, a]
+  withRegisterJob "load order control" <| Job.async do
+    let paths (libs : Array Dynlib) := libs.map (·.path.toString)
+    unless paths forward == #["/a.so", "/b.so", "/c.so", "/z.so"] && paths forward == paths reverse do
+      error "neutral load order lost a path or depended on root or dependency enumeration order"
+    unless paths ordinary == #["/c.so", "/b.so", "/z.so"] do
+      error "ordinary load order no longer uses names and the declared dependency order"
+
+private def promotedReads (mode : String) : FetchM (Job Unit) :=
+  withRegisterJob "lazy promotion metadata" <| Job.async do
+    let mod ← pick "A"
+    let trace ← readTraceFile mod.traceFile
+    let .ok data := trace | error "the service seed has no trace"
+    let some descr := trace.moduleOutputDescrs?.bind (·.reads?)
+      | error "the service seed did not describe its normalized reads"
+    let cache ← getLakeCache
+    let entry := cache.artifactDir / descr.relPath
+    let bytes ← IO.FS.readBinFile entry
+    unless (← ModuleReads.load entry false).known && bytes == (← IO.FS.readBinFile mod.readsFile) do
+      error "the normalized cache descriptor and seed record do not agree"
+    unless !(← mod.oleanFile.pathExists) do error "the seed compiled output is not held"
+    logInfo s!"reads control {mode}: {descr.relPath}, cache {entry}, restored {mod.readsFile}"
+    IO.FS.removeFile mod.readsFile
+    if mode != "promotion-reads" then
+      IO.FS.removeFile entry
+      if mode == "promotion-reads-corrupt" then IO.FS.writeFile entry "not a normalized read record"
+    let found ← mod.restorePromoted? (.ofHash data.depHash "lazy promotion reads fixture") none true
+    if mode == "promotion-reads" then
+      let some found := found | error "the lazy promotion did not restore a valid cache entry"
+      unless found.promoted?.any (fun a => a.olean.held?.isSome && a.reads?.isSome) do
+        error "lazy promotion lost the held artifact or restored metadata descriptor"
+      unless (← ModuleReads.load mod.readsFile false).known && (← IO.FS.readBinFile mod.readsFile) == bytes do
+        error "lazy promotion did not restore the exact normalized reads"
+    else
+      unless found.isNone && !(← mod.readsFile.pathExists) do
+        error "lazy promotion authorized an absent or corrupt normalized record"
+    unless !(← mod.oleanFile.pathExists) do error "reading promotion metadata materialized the held .olean"
+
 public def run (args : List String) : IO UInt32 := do
   let [tree, name] := args | throw <| IO.userError "usage: cacheSiblingChecks TREE CASE"
   unless ["import-rows", "unknown-row", "snapshot", "retention-budget", "retry", "failed-fetch",
-      "cancelled", "cancelled-before-seal", "resident", "private-closure"].contains name do
+      "cancelled", "cancelled-before-seal", "resident", "private-closure", "neutral-load-order",
+      "promotion-reads", "promotion-reads-missing", "promotion-reads-corrupt"].contains name do
     throw <| IO.userError s!"unknown retrace fixture: {name}"
   let tree ← IO.FS.realPath tree
   let (elan?, lean?, lake?) ← findInstall?
@@ -332,6 +378,9 @@ public def run (args : List String) : IO UInt32 := do
     | "unknown-row" => ws.runBuild unknownRow cfg
     | "resident" => resident ws cfg
     | "private-closure" => ws.runBuild privateCheck {cfg with outLv := .trace}
+    | "neutral-load-order" => ws.runBuild neutralLoadOrder cfg
+    | "promotion-reads" | "promotion-reads-missing" | "promotion-reads-corrupt" =>
+      ws.runBuild (promotedReads name) cfg
     | "cancelled" | "cancelled-before-seal" =>
       ws.runBuild (cancellationCheck (name == "cancelled-before-seal")) {cfg with failFast := true}
     | _ => ws.runBuild (closureCheck name) cfg

@@ -59,7 +59,7 @@ func TestServiceReplacesLocalKeptModule(t *testing.T) {
 		"P/A.lean": "def A.w : Nat := 1 - 1\n",
 		"P/B.lean": "import P.A\ntheorem B.ok : A.w = 0 := rfl\n",
 	})
-	flags := []string{"LAKE_USAGE_CUTOFF=1", "LAKE_ARTIFACT_CACHE=0"}
+	flags := []string{"LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=1", "LAKE_ARTIFACT_CACHE=0"}
 	if out, err := c.run(t, root, false, flags, "build", "P.B"); err != nil {
 		t.Fatalf("local seed: %v\n%s", err, out)
 	}
@@ -75,23 +75,21 @@ func TestServiceReplacesLocalKeptModule(t *testing.T) {
 	if _, ok := old["remote"]; ok {
 		t.Fatal("control already has a service record")
 	}
-	if err := os.WriteFile(filepath.Join(root, "P", "A.lean"), []byte("def A.w : Nat := 2 - 2\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	// Run the original kept-module checker stub when available in this test checkout.
-	stub := os.Getenv("LAKE_TEST_KEPT_CHECKER")
-	if stub == "" {
-		t.Fatal("set LAKE_TEST_KEPT_CHECKER to tests/lake/tests/keptCheck/stub.sh")
-	}
-	if out, err := c.run(t, root, false, append(flags, "LAKE_KEPT_CHECKER="+stub, "STUB_LOG="+filepath.Join(root, "checker.log")), "build", "P.B"); err != nil {
-		t.Fatalf("kept control: %v\n%s", err, out)
-	}
-	kept, err := os.ReadFile(trace)
+	b := filepath.Join(root, ".lake", "build", "lib", "lean", "P", "B.olean")
+	seed := integrityRead(t, b)
+	nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), "def A.w : Nat := 1 - 1\ndef unused : Nat := 2\n", 0644)
+	out, err := c.run(t, root, false, flags, "build", "-v", "P.B")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("ordinary cutoff control: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(kept), `"kf"`) {
-		t.Fatalf("kept control never wrote its marker: %s", kept)
+	requireOrdinaryCutoffReplay(t, out)
+	if c.fake.executeCount.Load() != 0 {
+		t.Fatal("ordinary cutoff contacted the service")
+	}
+	integrityEqual(t, b, seed)
+	kept := usagePortRead[usagePortTrace](t, trace)
+	if kept.Remote != nil || kept.Outputs["kf"] != nil {
+		t.Fatalf("ordinary cutoff wrote foreign provenance: %+v", kept)
 	}
 	if out, err := c.run(t, root, true, flags, "build", "P.B"); err != nil {
 		t.Fatalf("reclient replacement: %v\n%s", err, out)

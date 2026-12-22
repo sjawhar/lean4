@@ -104,6 +104,22 @@ func lazyCoreHeld(t *testing.T, root string, traces map[string]lazyCoreTrace) {
 	traceFiles := make(map[string]bool, len(traces))
 	for mod, trace := range traces {
 		traceFiles[filepath.Join(base, "lib/lean", mod+".trace")] = true
+		var descrs struct {
+			Reads string `json:"rd"`
+		}
+		integrityOK(t, json.Unmarshal(trace.Outputs, &descrs))
+		if descrs.Reads != "" {
+			file := filepath.Join(base, "lib/lean", mod+".reads.json")
+			var verdict struct {
+				Version int
+				Known   *bool
+			}
+			integrityOK(t, json.Unmarshal(integrityRead(t, file), &verdict))
+			if verdict.Version == 0 || verdict.Known == nil {
+				t.Fatalf("held build did not write a normalized read verdict at %s", file)
+			}
+			traceFiles[file] = true
+		}
 		for ext := range trace.Remote.Outputs {
 			file := filepath.Join(base, readerOutputPath(mod, ext))
 			integrityAbsent(t, file)

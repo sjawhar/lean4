@@ -172,6 +172,12 @@ def check_action(manifest, module, exec_root):
     cwd = exec_root / manifest["working_directory"]
     for output in required:
         require((cwd / output).is_file(), f"compiler did not write {output}")
+    sysroot = Path(argv[4]).parent.parent
+    reads = json.loads((cwd / READS).read_text(encoding="utf-8"))
+    require(
+        reads.get("sysroot") == str(sysroot) and reads.get("libDir") == str(sysroot / "lib" / "lean"),
+        f"read-record compiler identity differs from Action: {reads.get('sysroot')!r}, {reads.get('libDir')!r}; expected {sysroot}",
+    )
     setup_path = cwd / argv[argv.index("--setup") + 1]
     setup = json.loads(setup_path.read_text(encoding="utf-8"))
     import_arts = setup.get("importArts", {})

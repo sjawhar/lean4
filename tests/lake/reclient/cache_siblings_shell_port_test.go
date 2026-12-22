@@ -108,12 +108,12 @@ func TestUnavailableSidecarRestoreStillServesOrdinaryBuilds(t *testing.T) {
 
 func TestKeptModuleNoBuildPreservesOutputsBeforeServiceReplacement(t *testing.T) {
 	for _, tc := range []struct {
-		name                      string
-		exclude, mapping, offline bool
+		name             string
+		mapping, offline bool
 	}{
 		{name: "replay-export"},
-		{name: "excluded-offline", exclude: true, offline: true},
-		{name: "excluded-with-compiled-mapping", exclude: true, mapping: true},
+		{name: "offline", offline: true},
+		{name: "offline-with-compiled-mapping", mapping: true, offline: true},
 		{name: "compiled-mapping", mapping: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -128,22 +128,14 @@ func TestKeptModuleNoBuildPreservesOutputsBeforeServiceReplacement(t *testing.T)
 			cacheSiblingRun(t, c, root, false, local, "build", "+P.B")
 			bOlean, bTrace := archivePromotionOutput(root, "B", "olean"), archivePromotionOutput(root, "B", "trace")
 			keptBytes := integrityRead(t, bOlean)
-			files["P/A.lean"] = "def A.w : Nat := 2 - 2\n"
+			files["P/A.lean"] += "def unused : Nat := 2\n"
 			archivePromotionReplace(t, filepath.Join(root, "P/A.lean"), []byte(files["P/A.lean"]))
-			checker := os.Getenv("LAKE_TEST_KEPT_CHECKER")
-			if checker == "" {
-				t.Fatal("set LAKE_TEST_KEPT_CHECKER")
-			}
-			out := cacheSiblingRun(t, c, root, false, append(slices.Clone(local), "LAKE_KEPT_CHECKER="+checker,
-				"STUB_LOG="+filepath.Join(root, "checker.log")), "build", "+P.B")
+			out := cacheSiblingRun(t, c, root, false, local, "build", "-v", "+P.B")
+			requireOrdinaryCutoffReplay(t, out)
 			keptTrace := integrityRead(t, bTrace)
-			var kept struct {
-				DepHash string
-				Outputs map[string]json.RawMessage
-			}
-			integrityOK(t, json.Unmarshal(keptTrace, &kept))
-			if !strings.Contains(out, "Checked P.B") || kept.DepHash == "" || len(kept.Outputs["kf"]) == 0 {
-				t.Fatalf("ordinary control did not keep P.B:\n%s\n%s", out, keptTrace)
+			kept := usagePortRead[usagePortTrace](t, bTrace)
+			if kept.DepHash == "" || kept.Remote != nil || kept.Outputs["kf"] != nil {
+				t.Fatalf("ordinary cutoff control has the wrong trace: %s", keptTrace)
 			}
 			integrityEqual(t, bOlean, keptBytes)
 			if tc.mapping {
@@ -157,11 +149,6 @@ func TestKeptModuleNoBuildPreservesOutputsBeforeServiceReplacement(t *testing.T)
 				}
 			}
 			flags := []string{"LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=1", "LAKE_REMOTE_EXEC_SKIP_CACHE=1"}
-			if tc.exclude {
-				exclude := filepath.Join(root, "exclude")
-				integrityOK(t, os.WriteFile(exclude, []byte("P.B\n"), 0644))
-				flags = append(flags, "LAKE_KEPT_EXCLUDE="+exclude)
-			}
 			if tc.name != "replay-export" {
 				c.probeUnavailable.Store(tc.offline)
 				out, err := runSessionBuild(t, c, root, t.TempDir(), "fail",
@@ -191,7 +178,7 @@ func TestKeptModuleNoBuildPreservesOutputsBeforeServiceReplacement(t *testing.T)
 			}
 			integrityOK(t, json.Unmarshal(integrityRead(t, bTrace), &latest))
 			if latest.Outputs["kf"] != nil || archivePromotionRecord(t, root, "B") != compiled[1].id.String() {
-				t.Fatal("service replacement did not end B's kept lineage")
+				t.Fatal("service replacement did not record B's compile, or exported obsolete checker lineage")
 			}
 			if tc.name == "replay-export" {
 				entries := cacheSiblingExport(t, export)
@@ -442,6 +429,31 @@ exec "$SIBLING_REAL_LEAN" "$@"
 		})
 	}
 }
+func TestNeutralLoadOrderKeepsDistinctPaths(t *testing.T) {
+	c := startCachePolicyCase(t)
+	root := writeCacheTestTree(t, "loadorder", map[string]string{"P.lean": "def p : Nat := 0\n"})
+	out := cacheSiblingRun(t, cacheSiblingDriver(t, c), root, false, nil, root, "neutral-load-order")
+	if !strings.Contains(out, "checked neutral-load-order") {
+		t.Fatalf("the load-order control did not complete:\n%s", out)
+	}
+}
+
+func TestLazyPromotionRestoresOnlyNormalizedReads(t *testing.T) {
+	for _, name := range []string{"promotion-reads", "promotion-reads-missing", "promotion-reads-corrupt"} {
+		t.Run(name, func(t *testing.T) {
+			c := startCachePolicyCase(t)
+			root := writeCacheTestTree(t, "promotedreads", map[string]string{"P/A.lean": "def a : Nat := 1\n"})
+			flags := []string{"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_SKIP_CACHE=1", "LAKE_USAGE_CUTOFF=0",
+				"LAKE_REMOTE_EXEC_SYSROOT=" + filepath.Dir(filepath.Dir(c.lean))}
+			cacheSiblingRun(t, c, root, true, flags, "build", "+P.A")
+			out := cacheSiblingRun(t, cacheSiblingDriver(t, c), root, true, flags, root, name)
+			if !strings.Contains(out, "checked "+name) || !strings.Contains(out, "reads control "+name+":") {
+				t.Fatalf("the lazy promotion metadata control did not complete:\n%s", out)
+			}
+		})
+	}
+}
+
 
 func cacheSiblingDriver(t *testing.T, c *cachePolicyCase) *cachePolicyCase {
 	t.Helper()

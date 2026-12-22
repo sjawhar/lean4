@@ -1,5 +1,5 @@
 set -euo pipefail
-mkdir -p /scratch/work /scratch/out /scratch/v28 /scratch/tmp
+mkdir -p /scratch/work /scratch/out /scratch/tc /scratch/tmp
 cd /scratch/work
 getconf GNU_LIBC_VERSION
 python3 - <<'PY'
@@ -63,10 +63,9 @@ python3 -I -B prepare.py build-service/conformance/testdata/compile input-format
   --worker-lean "$CAPTURE_WORKER_LEAN" --toolchain "$CAPTURE_TOOLCHAIN"
 tar -xzf test-sources.tgz
 tar -xzf go.tar.gz
-tar --zstd -xf toolchain.tar.zst -C /scratch/v28
-mapfile -t compilers < <(find /scratch/v28 -path '*/bin/lean' -type f)
-test "${#compilers[@]}" = 1
-export LEAN_BIN=${compilers[0]} TMPDIR=/scratch/tmp GOWORK=off GOTOOLCHAIN=local
+tar --zstd -xf toolchain.tar.zst -C /scratch/tc
+test "$CAPTURE_WORKER_LEAN" = /scratch/tc/bin/lean
+export LEAN_BIN="$CAPTURE_WORKER_LEAN" TMPDIR=/scratch/tmp GOWORK=off GOTOOLCHAIN=local
 export PATH="/scratch/work/go/bin:$PATH" GOMA_TMP_DIR=/scratch/tmp
 export CAPTURE_WORK=/scratch/work CAPTURE_FIXTURE=/scratch/work/input-format6
 "$LEAN_BIN" --githash | tee /scratch/out/compiler-githash

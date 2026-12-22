@@ -64,5 +64,5 @@ env "${lake_env[@]}" GOWORK=off FIXTURE="$fixture" RECLIENT_BIN="$reclient" LEAN
   LAKE_BIN="${lake_under_test:-$bin/lake}" \
   LAKE_TEST_TRANSPORT_DRIVER="$bin/checkReclientFixture" LAKE_TEST_LOG_DRIVER="$bin/checkReclientLog" \
   LAKE_TEST_CACHE_SIBLING_DRIVER="$bin/cacheSiblingChecks" \
-  LAKE_TEST_GENERATION_DRIVER="$bin/promotionGeneration" LAKE_TEST_KEPT_CHECKER="$root/tests/keptCheck/stub.sh" \
+  LAKE_TEST_GENERATION_DRIVER="$bin/promotionGeneration" \
   go -C "$here" test -timeout=45m -count=1 -v "$@" .

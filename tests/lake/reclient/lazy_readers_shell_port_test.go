@@ -124,7 +124,7 @@ exec "$READER_REAL_LEAN" "$@"
 		lock := filepath.Join(root, ".lake", "build.lock")
 		integrityOK(t, os.Remove(lock))
 		before, executes := f.readCounts(), f.fake.executeCount.Load()
-		eager, err := shellReaderCommand(f.cachePolicyCase, t, root, "", append(env, "LAKE_REMOTE_EXEC_LAZY=0", "LAKE_KEPT_CHECKER=true"), "serve")
+		eager, err := shellReaderCommand(f.cachePolicyCase, t, root, "", append(env, "LAKE_REMOTE_EXEC_LAZY=0"), "serve")
 		nativeRouteExit(t, eager, err, 1)
 		if eager != out || f.fake.executeCount.Load() != executes {
 			t.Fatalf("warm serve changed the watchdog transcript or contacted the worker:\nfirst: %s\nsecond: %s", out, eager)

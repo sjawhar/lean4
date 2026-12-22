@@ -111,6 +111,7 @@ func nativeRouteRun(t *testing.T, c *cachePolicyCase, root string, cc nativeRout
 	workerPath := filepath.Dir(c.lean) + ":" + os.Getenv("PATH")
 	env := []string{
 		"LEAN_CC=" + cc.path, "PATH=" + filepath.Dir(cc.path) + ":" + workerPath, "NATIVE_ROUTE_CC_LOG=" + cc.log,
+		"LAKE_CC_ENV=NATIVE_ROUTE_CC_LOG,LEAN_SYSROOT",
 		"LAKE_REMOTE_EXEC_CC=/usr/bin/cc", "LAKE_REMOTE_EXEC_PATH=" + workerPath,
 		"LAKE_REMOTE_EXEC_FALLBACK=" + policy, "LAKE_REMOTE_EXEC_INSTANCE=lean", "LAKE_REMOTE_EXEC_SKIP_CACHE=0",
 		"LEAN_PATH=", "LEAN_SRC_PATH=", "LAKE_NO_BUILD_LOCK=0",

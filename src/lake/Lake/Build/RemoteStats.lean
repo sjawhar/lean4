@@ -44,8 +44,7 @@ shared-library results ("other actions"). A result is `cached` (served by the se
 (compiled on this machine by the fallback `local`, because the service did not answer or its
 toolchain mismatched). Each target counts once: one whose outputs the service made but could not
 deliver, and that the fallback then compiled, counts as `local`.
-The usage-cutoff summary also counts modules that the cutoff or kept-module checker kept instead
-of compiling.
+The usage-cutoff summary also counts modules kept by the cutoff instead of compiling.
 `retried` (on a separate `lake: retries:` line) counts job restarts of build-service actions after
 unavailable-service attempts, for Lean modules and other actions together (`retryWhileUnavailable`).
 It does not count the individual requests within an attempt: promotions and lost-input recovery

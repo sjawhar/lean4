@@ -593,7 +593,7 @@ public def recordRemoteModule (cached : Bool) : JobM Unit := do
 public def recordRemoteLocal : JobM Unit := do
   (← getRemoteStats).modify (·.addLeanLocal)
 
-/-- Records one Lean module kept by the usage cutoff or the kept-module checker. -/
+/-- Records one Lean module kept by the usage cutoff. -/
 public def recordRemoteKept : JobM Unit := do
   (← getRemoteStats).modify (·.addKept)
 
