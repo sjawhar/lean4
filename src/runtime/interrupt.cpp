@@ -68,18 +68,20 @@ void throw_heartbeat_exception() {
 }
 
 // `LEAN_HEARTBEAT_REPORT=1`: every elaborator heartbeat check and exhaustion is also recorded by the position of its
-// syntax (`Lean.Core.heartbeatReportOn`), for the frontend's `.hbreport`. Per position it keeps the check with the
-// largest used/budget ratio and the number of exceptions thrown. It allocates no Lean object, so heartbeat counts stay
-// those of a run without it.
+// syntax (`Lean.Core.heartbeatReportOn`), for the frontend's `.hbreport`. Per position and kind (1 for a check of
+// `synthInstance.maxHeartbeats`, 0 for any other) it keeps the check with the largest used/budget ratio and the number
+// of exceptions thrown. The kinds stay apart because their budgets differ (20000 and 200000 thousand heartbeats by
+// default): two checks of different budgets whose ratios nearly tie would otherwise report one or the other budget as
+// the counts' noise falls. It allocates no Lean object, so heartbeat counts stay those of a run without it.
 static bool const g_heartbeat_report = [] {
     char const * v = std::getenv("LEAN_HEARTBEAT_REPORT");
     return v != nullptr && v[0] == '1';
 }();
 struct heartbeat_row { size_t m_used = 0, m_max = 0, m_thrown = 0; };
 static std::mutex & heartbeat_mutex() { static std::mutex m; return m; }
-static std::unordered_map<size_t, heartbeat_row> & heartbeat_rows() {
-    static std::unordered_map<size_t, heartbeat_row> r;
-    return r;
+static std::unordered_map<size_t, heartbeat_row> & heartbeat_rows(uint8 kind) {
+    static std::unordered_map<size_t, heartbeat_row> r[2];
+    return r[kind != 0];
 }
 
 // The byte position of `stx` that `Syntax.getPos?` gives (its head info's), or `SIZE_MAX` for none.
@@ -110,13 +112,13 @@ static size_t syntax_pos(b_obj_arg stx, unsigned depth = 0) {
 /* heartbeatReportOn : Unit → Bool */
 extern "C" LEAN_EXPORT uint8 lean_heartbeat_report_on(b_obj_arg) { return g_heartbeat_report; }
 
-/* noteHeartbeatCheck (used max : @& Nat) (ref : @& Syntax) : BaseIO Unit */
-extern "C" LEAN_EXPORT obj_res lean_heartbeat_note_check(b_obj_arg used, b_obj_arg max, b_obj_arg ref) {
+/* noteHeartbeatCheck (used max : @& Nat) (kind : UInt8) (ref : @& Syntax) : BaseIO Unit */
+extern "C" LEAN_EXPORT obj_res lean_heartbeat_note_check(b_obj_arg used, b_obj_arg max, uint8 kind, b_obj_arg ref) {
     if (!lean_is_scalar(used) || !lean_is_scalar(max)) return lean_box(0);
     size_t u = lean_unbox(used), m = lean_unbox(max);
     size_t pos = syntax_pos(ref);
     std::lock_guard<std::mutex> lock(heartbeat_mutex());
-    heartbeat_row & r = heartbeat_rows()[pos];
+    heartbeat_row & r = heartbeat_rows(kind)[pos];
     if (r.m_max == 0 || static_cast<unsigned __int128>(u) * r.m_max > static_cast<unsigned __int128>(r.m_used) * m) {
         r.m_used = u;
         r.m_max = m;
@@ -124,24 +126,27 @@ extern "C" LEAN_EXPORT obj_res lean_heartbeat_note_check(b_obj_arg used, b_obj_a
     return lean_box(0);
 }
 
-/* noteHeartbeatThrow (ref : @& Syntax) : BaseIO Unit */
-extern "C" LEAN_EXPORT obj_res lean_heartbeat_note_throw(b_obj_arg ref) {
+/* noteHeartbeatThrow (kind : UInt8) (ref : @& Syntax) : BaseIO Unit */
+extern "C" LEAN_EXPORT obj_res lean_heartbeat_note_throw(uint8 kind, b_obj_arg ref) {
     size_t pos = syntax_pos(ref);
     std::lock_guard<std::mutex> lock(heartbeat_mutex());
-    heartbeat_rows()[pos].m_thrown++;
+    heartbeat_rows(kind)[pos].m_thrown++;
     return lean_box(0);
 }
 
-/* heartbeatReportRows : BaseIO (Array Nat): `pos, used, max, thrown` per recorded position, then the elaborator's and
-   the kernel's exhaustion counts. */
+/* heartbeatReportRows : BaseIO (Array Nat): `pos, kind, used, max, thrown` per recorded position and kind, then the
+   elaborator's and the kernel's exhaustion counts. */
 extern "C" LEAN_EXPORT obj_res lean_heartbeat_report_rows() {
     std::lock_guard<std::mutex> lock(heartbeat_mutex());
     object * a = lean_mk_empty_array();
-    for (auto const & kv : heartbeat_rows()) {
-        a = lean_array_push(a, lean_usize_to_nat(kv.first));
-        a = lean_array_push(a, lean_usize_to_nat(kv.second.m_used));
-        a = lean_array_push(a, lean_usize_to_nat(kv.second.m_max));
-        a = lean_array_push(a, lean_usize_to_nat(kv.second.m_thrown));
+    for (uint8 kind = 0; kind < 2; kind++) {
+        for (auto const & kv : heartbeat_rows(kind)) {
+            a = lean_array_push(a, lean_usize_to_nat(kv.first));
+            a = lean_array_push(a, lean_box(kind));
+            a = lean_array_push(a, lean_usize_to_nat(kv.second.m_used));
+            a = lean_array_push(a, lean_usize_to_nat(kv.second.m_max));
+            a = lean_array_push(a, lean_usize_to_nat(kv.second.m_thrown));
+        }
     }
     a = lean_array_push(a, lean_usize_to_nat(g_heartbeat_exhaustions.load(std::memory_order_relaxed)));
     return lean_array_push(a, lean_usize_to_nat(g_kernel_heartbeat_exhaustions.load(std::memory_order_relaxed)));
