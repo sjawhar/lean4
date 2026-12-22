@@ -54,32 +54,36 @@ public def ext : String := "usepack"
 def magic : String := "lake-usepack"
 
 /-- The pack format version, the second word of the header; a pack of another version is `invalid`. Version 1 held
-every part it named. -/
-def version : Nat := 2
+every part it named; version 2 had no part for the key's importer views (`views`). -/
+def version : Nat := 3
 
-/-- No header is longer: the two words, a held `.usekey` and two parts the pack does not hold, each of at most 20 size
-digits (247 bytes with its newline). -/
-def maxHeader : Nat := 256
+/-- No header is longer: the two words, a held `.usekey` and three parts the pack does not hold, each of at most 20 size
+digits (325 bytes with its newline). -/
+def maxHeader : Nat := 512
 
 /-- A part of a pack: the record a module once kept in the file of that extension. -/
 public inductive Part
   | usekey
+  /-- The importer views of the `.usekey` (`.usekeyviews`, `doc/dev/usekey.md`), which the key names by its digest. -/
+  | views
   | usage
   | resolved
   deriving BEq, Inhabited
 
-/-- The length in characters of the fixed ASCII record suffix of `s` (`.usekey`, `.usage`, `.resolved`), or zero if
-it has none. -/
+/-- The length in characters of the fixed ASCII record suffix of `s` (`.usekey`, `.usekeyviews`, `.usage`,
+`.resolved`), or zero if it has none. -/
 def recordSuffixSize (s : String) : Nat :=
   if s.endsWith ".usekey" then 7 else
+  if s.endsWith ".usekeyviews" then 12 else
   if s.endsWith ".usage" then 6 else
   if s.endsWith ".resolved" then 9 else 0
 
-/-- The part named by the sidecar's extension (`.usekey`, `.usage`, `.resolved`), if any. -/
+/-- The part named by the sidecar's extension (`.usekey`, `.usekeyviews`, `.usage`, `.resolved`), if any. -/
 public def Part.ofSidecar? (sidecar : FilePath) : Option Part :=
   if !System.Platform.isWindows && recordSuffixSize sidecar.toString == 0 then none else
   match sidecar.extension with
   | some "usekey" => some .usekey
+  | some "usekeyviews" => some .views
   | some "usage" => some .usage
   | some "resolved" => some .resolved
   | _ => none
@@ -116,6 +120,7 @@ structure Header where
   /-- The length of the header line, its newline included: where the first part starts. -/
   length : Nat
   usekey? : Option Entry
+  views? : Option Entry
   usage? : Option Entry
   resolved? : Option Entry
 
@@ -125,7 +130,7 @@ public inductive PartData where
   | remote (digest : RemoteExec.Digest)
 
 /-- The bytes of a pack of the given parts. A `.usekey` is always held. -/
-public def encode (usekey? : Option ByteArray) (usage? resolved? : Option PartData) : ByteArray :=
+public def encode (usekey? : Option ByteArray) (views? usage? resolved? : Option PartData) : ByteArray :=
   let field (tag : String) (part? : Option PartData) : String :=
     match part? with
     | none => s!" {tag}=-"
@@ -136,13 +141,15 @@ public def encode (usekey? : Option ByteArray) (usage? resolved? : Option PartDa
     | some (.held b) => b
     | _ => .empty
   let usekey? := usekey?.map PartData.held
-  let line := s!"{magic} {version}" ++ field "k" usekey? ++ field "u" usage? ++ field "v" resolved? ++ "\n"
-  line.toUTF8 ++ bytes usekey? ++ bytes usage? ++ bytes resolved?
+  let line := s!"{magic} {version}" ++ field "k" usekey? ++ field "w" views? ++ field "u" usage? ++
+    field "v" resolved? ++ "\n"
+  line.toUTF8 ++ bytes usekey? ++ bytes views? ++ bytes usage? ++ bytes resolved?
 
 /-- Writes the pack `pack` of the given parts as a new file renamed over it (`ModuleUsage.writeFileReplacing`), never
 through the file at `pack`, which can be a read-only link to a cache entry. -/
-public def write (pack : FilePath) (usekey? : Option ByteArray) (usage? resolved? : Option PartData) : IO Unit :=
-  ModuleUsage.writeFileReplacing pack (encode usekey? usage? resolved?)
+public def write (pack : FilePath) (usekey? : Option ByteArray) (views? usage? resolved? : Option PartData) :
+    IO Unit :=
+  ModuleUsage.writeFileReplacing pack (encode usekey? views? usage? resolved?)
 
 /-- The first word of the usage index's file for a compact record that the build service holds (`compactFileBytes`). -/
 def compactRefMagic : String := "lake-compact-ref"
@@ -206,26 +213,30 @@ def parseEntry? (tag : UInt8) (w : List UInt8) (remote : Bool) : Option (Option 
 def Header.parse? (bytes : ByteArray) : Option Header := do
   let limit := min bytes.size maxHeader
   let nl ← (List.range limit).find? (bytes[·]! == 10)
-  let [m, v, k, u, r] := splitBytes (bytes.extract 0 nl).data.toList ' '.toUInt8 | none
+  let [m, v, k, w, u, r] := splitBytes (bytes.extract 0 nl).data.toList ' '.toUInt8 | none
   guard (m == magic.toUTF8.data.toList && v == (toString version).toUTF8.data.toList)
   let usekey? ← parseEntry? 'k'.toUInt8 k (remote := false)
+  let views? ← parseEntry? 'w'.toUInt8 w (remote := true)
   let usage? ← parseEntry? 'u'.toUInt8 u (remote := true)
   let resolved? ← parseEntry? 'v'.toUInt8 r (remote := true)
-  return {length := nl + 1, usekey?, usage?, resolved?}
+  return {length := nl + 1, usekey?, views?, usage?, resolved?}
 
 /-- The size of the pack the header describes. -/
 def Header.total (h : Header) : Nat :=
-  h.length + (h.usekey?.map (·.held)).getD 0 + (h.usage?.map (·.held)).getD 0 + (h.resolved?.map (·.held)).getD 0
+  h.length + (h.usekey?.map (·.held)).getD 0 + (h.views?.map (·.held)).getD 0 + (h.usage?.map (·.held)).getD 0 +
+    (h.resolved?.map (·.held)).getD 0
 
 /-- Where part `p` starts in the pack (where it would start, for a part the pack does not hold), with its entry, if the
 header names it. -/
 def Header.span? (h : Header) (p : Part) : Option (Nat × Entry) :=
   let k := (h.usekey?.map (·.held)).getD 0
+  let w := (h.views?.map (·.held)).getD 0
   let u := (h.usage?.map (·.held)).getD 0
   match p with
   | .usekey => h.usekey?.map (h.length, ·)
-  | .usage => h.usage?.map (h.length + k, ·)
-  | .resolved => h.resolved?.map (h.length + k + u, ·)
+  | .views => h.views?.map (h.length + k, ·)
+  | .usage => h.usage?.map (h.length + k + w, ·)
+  | .resolved => h.resolved?.map (h.length + k + w + u, ·)
 
 /-- What a read of one record found (`readSidecar`). -/
 public inductive Read

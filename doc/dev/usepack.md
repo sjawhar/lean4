@@ -64,9 +64,11 @@ Lake writes a pack after each compile:
 - A local compile holds every record.
 - When Lake takes a compile's outputs from the build service (the module's action ran there or its result was in the
   service's action cache), it does not download the `.resolved`, and writes it as `<size>@<sha256>` of the service's
-  record of the action. It does the same for the `.usage` and the views (`usekey.views`) when the outputs hold the
-  compile's part of the usage key (`usekey.part`, `doc/dev/usekey-part.md`): the key needs neither, and an importer's
-  key reads only the key's heads.
+  record of the action. It does the same for the `.usage` when the outputs hold the compile's part of the usage key
+  (`usekey.part`, `doc/dev/usekey-part.md`), and for the views (`usekey.views`) too unless the module had outputs from
+  before in that tree: the key needs neither, and an importer's key reads only the key's heads. A module rebuilt over
+  its earlier outputs has importers about to be decided, which read its views: they come with its outputs, so that the
+  decisions read them without the service.
 
 The digests in the pack are the ones of the service record in the module's trace and Lake cache entry
 (`remote.outputs.usage`, `remote.outputs.resolved`, `remote.outputs["usekey.views"]`).

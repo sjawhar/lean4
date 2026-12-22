@@ -726,8 +726,9 @@ public structure UsageImport extends ModuleUsage.OwnReadDigests where
   table : ModuleUsage.Digest
   deriving TypeName
 
-/-- Reads the fields an importer checks from a view in a `.usekey` (`UsekeySidecar.importer`, `importerE?`). Its names share their prefixes (`intern`): the build keeps the
-parse (`BuildContext.sidecarCache`), and the names of a module have long prefixes in common. -/
+/-- Reads the fields an importer checks from an importer view of a module's views record (`.usekeyviews`,
+`BoundView.full?`). Its names share their prefixes (`intern`): the build keeps the parse (`BuildContext.usageViews`),
+and the names of a module have long prefixes in common. -/
 public def UsageImport.ofJson? (j : Json) : Except String UsageImport := do
     let own ← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "own"
     let specKeys ← j.getObjValAs? (Array (ModuleUsage.Digest × SidecarName)) "specKeys"
@@ -765,6 +766,81 @@ public def UsageImport.ofJson? (j : Json) : Except String UsageImport := do
     }
 
 public instance : FromJson UsageImport := ⟨UsageImport.ofJson?⟩
+
+/--
+The head of an importer view (`.usekey` version 28, `doc/dev/usekey.md`): the fields of the view that the key's own
+checks and every importer's key read, so that the key holds them and not the view (`UsageImport`), which a decision
+reads from the module's views record (`BoundView.full?`). `importedClosures` only in the private view's head.
+-/
+public structure ImportHead where
+  closure : ModuleUsage.Digest
+  importedClosures : Array (Name × ModuleUsage.Digest) := #[]
+  imports : ModuleUsage.Digest
+  moduleDigest : ModuleUsage.Digest
+  table : ModuleUsage.Digest
+  deriving BEq, Inhabited
+
+instance : FromJson ImportHead where
+  fromJson? j := do
+    let importedClosures ← match j.getObjVal? "importedClosures" with
+      | .ok ic => (·.map fun (n, d) => (n.name, d)) <$> fromJson? (α := Array (SidecarName × ModuleUsage.Digest)) ic
+      | .error _ => pure #[]
+    return {
+      closure := ← j.getObjValAs? ModuleUsage.Digest "closure", importedClosures
+      imports := ← j.getObjValAs? ModuleUsage.Digest "imports"
+      moduleDigest := ← j.getObjValAs? ModuleUsage.Digest "moduleDigest"
+      table := ← j.getObjValAs? ModuleUsage.Digest "table" }
+
+/-- The keys of a head (`ImportHead`). -/
+def importHeadKeys : Array String := #["closure", "importedClosures", "imports", "moduleDigest", "table"]
+
+/-- The head as the key holds it, `importedClosures` with it when `withClosures` (the private view's). -/
+def ImportHead.json (h : ImportHead) (withClosures : Bool) : Json :=
+  Json.mkObj <| [("closure", toJson h.closure)] ++
+    (if withClosures then [("importedClosures", Json.arr <| h.importedClosures.map fun (n, d) =>
+      Json.arr #[ModuleUsage.nameToJson n, toJson d])] else []) ++
+    [("imports", toJson h.imports), ("moduleDigest", toJson h.moduleDigest), ("table", toJson h.table)]
+
+/-- Whether the view `v` has the head `h`'s fields, `importedClosures` too when `withClosures`. -/
+def ImportHead.describes (h : ImportHead) (v : UsageImport) (withClosures : Bool) : Bool :=
+  h.closure == v.closure && h.imports == v.imports && h.moduleDigest == v.moduleDigest && h.table == v.table &&
+    (!withClosures || h.importedClosures == v.importedClosures)
+
+/-- A key's name of its views record (`.usekeyviews`, the pack's record `w`): its digest, and the sizes of the private
+view and of a `module` file's exported view, which follows it. -/
+public structure ViewsRef where
+  digest : ModuleUsage.Digest
+  importer : Nat
+  importerE? : Option Nat
+  deriving BEq, Inhabited
+
+instance : FromJson ViewsRef where
+  fromJson? j := return {
+    digest := ← j.getObjValAs? ModuleUsage.Digest "digest", importer := ← j.getObjValAs? Nat "importer"
+    importerE? := ← j.getObjValAs? (Option Nat) "importerE" }
+
+def ViewsRef.json (v : ViewsRef) : Json :=
+  Json.mkObj [("digest", toJson v.digest), ("importer", toJson v.importer), ("importerE", toJson v.importerE?)]
+
+/--
+An importee's view at one level as its key binds it (`keyView`): the view's head, whether it is a `module` file's
+exported view, and where the whole view is, the views record the key names (`views`) beside `records`, the `.olean`
+beside which the importee's records lie (`importRecordsOlean`). The checks that read only the head read it here
+(`BoundView.closure`, ...); a decision that reads more reads the view (`BoundView.full?`).
+-/
+public structure BoundView where
+  head : ImportHead
+  exported : Bool
+  views : ViewsRef
+  records : FilePath
+  deriving Inhabited
+
+@[inline] public def BoundView.closure (b : BoundView) : ModuleUsage.Digest := b.head.closure
+@[inline] public def BoundView.imports (b : BoundView) : ModuleUsage.Digest := b.head.imports
+@[inline] public def BoundView.moduleDigest (b : BoundView) : ModuleUsage.Digest := b.head.moduleDigest
+@[inline] public def BoundView.table (b : BoundView) : ModuleUsage.Digest := b.head.table
+@[inline] public def BoundView.importedClosures (b : BoundView) : Array (Name × ModuleUsage.Digest) :=
+  b.head.importedClosures
 
 /-- The `.usage`'s own fields that its importers read at the private level. -/
 public def UsageSidecar.privateView (u : UsageSidecar) : ImporterView where
@@ -811,8 +887,8 @@ public def ImporterView.importerJson (v : ImporterView) (importedClosures : Name
     ("specKeys", Json.arr (v.specKeys.map fun (d, n) => Json.arr #[toJson d, ModuleUsage.nameToJson n])),
     ("table", toJson v.table)]
 
-/-- The keys of a view of a `.usekey` (`ImporterView.importerJson`: the `importer` object, and a `module` file's
-`importerE`), each of which `UsageImport.ofJson?` reads. -/
+/-- The keys of an importer view (`ImporterView.importerJson`: a views record's private view, and a `module` file's
+exported view), each of which `UsageImport.ofJson?` reads. -/
 def importerKeys : Array String := #["closure", "extDecls", "extInsts", "extMods", "extScopes", "headerDigest",
   "importedClosures", "imports", "indirect", "moduleDigest", "own", "ownTheorems", "provides", "providesDigest",
   "recorderHeapFailure", "sealedReads", "sealedReadsComplete", "specKeys", "table"]
@@ -823,8 +899,9 @@ module-file branch's 26 (round 2's 24, whose importer view (`ImporterView.import
 `flat`, the importer's exported view; it reads `.usage` 24) and layer 1's `log` (`UsekeySidecar.log`), which the
 release integration's 25 added to 24. Its importer views have one optional field, `recorderHeapFailure`, written only
 for a compile whose recorder heap was not reserved and read as absent otherwise; it took no new number, as 27 had not
-shipped when it was added. It is above every number the fork's branches and the release integration write. -/
-def usekeyVersion : Nat := 27
+shipped when it was added. 28 keeps only each view's head (`ImportHead`) and names the views record (`ViewsRef`,
+`doc/dev/usekey.md`). It is above every number the fork's branches and the release integration write. -/
+def usekeyVersion : Nat := 28
 
 /--
 The digest of the messages of a compile's log (`Lake.Log`, in JSON): its entries at level `info` and above, the ones a
@@ -856,12 +933,14 @@ structure UsekeySidecar where
   /-- For each workspace `extra` module of the `.usage`: the `contentHash` of its `.olean` and its
   `moduleDigest`. -/
   extra : NameMap (ModuleUsage.Digest × ModuleUsage.Digest)
-  /-- What importers that load the module's private level read of the `.usage` the key was written from
-  (`ImporterView.importerJson`), so that an importer reads the key alone: `olean` (and, for a `module` file, `parts?`)
-  binds these fields to the module's outputs as `usage` binds the `.usage`. -/
-  importer : UsageImport
-  /-- A `module` file's view for importers that load its exported level only, bound by `olean` alone. -/
-  importerE? : Option UsageImport := none
+  /-- The head of the view of the `.usage` the key was written from that importers loading the module's private level
+  read (`ImportHead`, with the imported closures): `olean` (and, for a `module` file, `parts?`) binds it to the module's
+  outputs as `usage` binds the `.usage`. The view itself is in the views record (`views`). -/
+  importer : ImportHead
+  /-- The head of a `module` file's view for importers that load its exported level only, bound by `olean` alone. -/
+  importerE? : Option ImportHead := none
+  /-- The module's views record (`.usekeyviews`): the two views whose heads the key holds (`BoundView.full?`). -/
+  views : ViewsRef
   /-- A `module` file's `.olean.server` and `.olean.private` hashes when the key was written. -/
   parts? : Option (ModuleUsage.Digest × ModuleUsage.Digest) := none
   /-- The input hash of the compile that wrote the key (`input`), if it records one (`Module.acceptUsekey`). -/
@@ -884,8 +963,9 @@ instance : FromJson UsekeySidecar where
       flat := ← j.getObjValAs? Bool "flat"
       closure := ← j.getObjValAs? ModuleUsage.Digest "closure"
       extra := ← nameDigestPairs (← j.getObjVal? "extra")
-      importer := ← j.getObjValAs? UsageImport "importer"
-      importerE? := (j.getObjValAs? UsageImport "importerE").toOption
+      importer := ← j.getObjValAs? ImportHead "importer"
+      importerE? := (j.getObjValAs? ImportHead "importerE").toOption
+      views := ← j.getObjValAs? ViewsRef "views"
       parts? := do return (← server?, ← private?)
       input? := (j.getObjValAs? Hash "input").toOption
       log := ← j.getObjValAs? ModuleUsage.Digest "log"
@@ -894,11 +974,11 @@ instance : FromJson UsekeySidecar where
 /-- The keys of a `.usekey` (`Module.acceptUsekey`), each of which `FromJson UsekeySidecar` reads, or
 `parseUsageSidecar` (`version`). -/
 def usekeyKeys : Array String := #["closure", "extra", "flat", "importer", "importerE", "input", "local", "log",
-  "modsys", "olean", "pins", "private", "server", "usage", "version"]
+  "modsys", "olean", "pins", "private", "server", "usage", "version", "views"]
 
 instance : UsageRecordKeys UsekeySidecar where
-  known j := onlyKeys usekeyKeys j && (j.getObjVal? "importer").toOption.all (onlyKeys importerKeys) &&
-    (j.getObjVal? "importerE").toOption.all (onlyKeys importerKeys)
+  known j := onlyKeys usekeyKeys j && (j.getObjVal? "importer").toOption.all (onlyKeys importHeadKeys) &&
+    (j.getObjVal? "importerE").toOption.all (onlyKeys importHeadKeys)
 
 /-- The closure of direct import `m` that the key's compile imported (`UsageImport.importedClosures`, sorted by
 `Name.quickLt` as Lean writes it). -/
@@ -1094,7 +1174,7 @@ def replayRun (r : LoggedRun β) : JobM β := do
   | .error i => throw (⟨pos.val + i⟩ : Log.Pos)
 
 /-- A read of an importee that binds it (`readImportUsage?`), with what it logged. -/
-public abbrev ImportRead := LoggedRun (Option (FilePath × UsageImport))
+public abbrev ImportRead := LoggedRun (Option (FilePath × BoundView))
 
 /-- The level at which an importer loads an importee, from the importee's artifacts in the importer's `importArts`:
 a non-`module` file's (`plain`), a `module` file's `.olean` alone (`exported`), or all its parts (`private`, for
@@ -1117,7 +1197,7 @@ public abbrev KeyBinding := Array (FilePath × ModuleUsage.Digest)
 
 /-- A read of an importee's sidecars (`readImportSidecars?`) with its `.olean`, and what it logged: the binding of the
 importee (`readImportUsage?`) takes it, so that a decision reads each importee's sidecars once. -/
-public abbrev SidecarRead := LoggedRun (Option (FilePath × Option (KeyBinding × UsageImport)))
+public abbrev SidecarRead := LoggedRun (Option (FilePath × Option (KeyBinding × BoundView)))
 
 /-- A file with its recorded stamp and its pack, kept for the build's stamp sweeps (`observedSince`). -/
 public structure ObservedFile where
@@ -1147,14 +1227,14 @@ public structure ImportFact where
   view : ImportView
   sidecar : FilePath
   stamp : ModuleUsage.FileStamp
-  read? : Option (KeyBinding × UsageImport)
+  read? : Option (KeyBinding × BoundView)
   hashed : Array (FilePath × ModuleUsage.FileStamp × ModuleUsage.Digest)
   /-- When a check of this build last saw every file of the record with the recorded stamp (`observedSince`). -/
   observed : ModuleUsage.ObservedAt
   /-- The files of the record with the stamps it was read under: `sidecar`, and those of `hashed`. -/
   files : Array ObservedFile
   /-- The binding that `readImportUsage?` computes from `read?` (`ImportFact.bindingOf`). -/
-  binding : Option (Option (FilePath × UsageImport))
+  binding : Option (Option (FilePath × BoundView))
   /-- The importee's `.usage` (`olean` with the extension `usage`), whose view a binding freezes. -/
   usageFile : FilePath
   deriving TypeName
@@ -1547,7 +1627,7 @@ public structure MemoBinding where
   view : ImportView
   paths : Array FilePath
   hashed : Array (FilePath × ModuleUsage.Digest)
-  binding : Option (FilePath × UsageImport)
+  binding : Option (FilePath × BoundView)
   deriving TypeName
 
 /-- A `module` file's artifact hashes (`modsysHash`) as this build's first read of them gave them
@@ -1922,13 +2002,16 @@ public def pinsHash (hashes : ContentHashes) (importArts : NameMap ImportArtifac
 /-- The view of `key`, the `.usekey` of the importee whose artifacts are `arts` and `.olean` is `olean`, for the level the
 importer loads it at (`ImportView.of`), with the files of the importee's outputs the key binds that view to and their
 hashes the key records (`KeyBinding`); `none` if the key has no view for that level. -/
-def keyView (arts : ImportArtifacts) (olean : FilePath) (key : UsekeySidecar) : Option (KeyBinding × UsageImport) :=
+def keyView (arts : ImportArtifacts) (olean records : FilePath) (key : UsekeySidecar) :
+    Option (KeyBinding × BoundView) :=
+  let bound (head : ImportHead) (exported : Bool) : BoundView := {head, exported, views := key.views, records}
   match ImportView.of arts with
-  | .plain => some (#[(olean, key.olean)], key.importer)
-  | .exported => key.importerE?.map (#[(olean, key.olean)], ·)
+  | .plain => some (#[(olean, key.olean)], bound key.importer false)
+  | .exported => key.importerE?.map fun h => (#[(olean, key.olean)], bound h true)
   | .private => do
     let (server, priv) ← key.parts?
-    return (#[(olean, key.olean), (← arts.oleanServer?, server), (← arts.oleanPrivate?, priv)], key.importer)
+    return (#[(olean, key.olean), (← arts.oleanServer?, server), (← arts.oleanPrivate?, priv)],
+      bound key.importer false)
 
 /--
 The `.olean` beside which importee `m`'s records lie (its `.usekey`, its `.usebind`, or the pack that holds them): for a
@@ -1954,18 +2037,18 @@ version, or it has no view for that level. With the stamp of the sidecar the val
 (`readUsageSidecarStamped`).
 -/
 def readImportSidecarsStamped? (arts : ImportArtifacts) (olean : FilePath) (records := olean) :
-    JobM (Option (KeyBinding × UsageImport) × Option ModuleUsage.FileStamp) := do
+    JobM (Option (KeyBinding × BoundView) × Option ModuleUsage.FileStamp) := do
   let (key?, stamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (records.withExtension "usekey")
-  if let some key := key? then return (keyView arts olean key, stamp?)
+  if let some key := key? then return (keyView arts olean records key, stamp?)
   -- An importee whose compile had no key binds its `.usage` to its outputs for its importers in a record of its own
   -- (`Module.usebindFile`), which its own keep never reads
   let (bind?, bindStamp?) ← readUsageSidecarStamped UsekeySidecar usekeyVersion (records.withExtension "usebind")
   let some bind := bind? | return (none, stamp?)
-  return (keyView arts olean bind, bindStamp?)
+  return (keyView arts olean records bind, bindStamp?)
 
 @[inherit_doc readImportSidecarsStamped?]
 def readImportSidecars? (arts : ImportArtifacts) (olean : FilePath) (records := olean) :
-    JobM (Option (KeyBinding × UsageImport)) :=
+    JobM (Option (KeyBinding × BoundView)) :=
   return (← readImportSidecarsStamped? arts olean records).1
 
 /--
@@ -1977,7 +2060,7 @@ view is what every check of the build reads of it, since a module is checked aft
 built at most once per build.
 -/
 structure UsageView where
-  read? : Option (Option ModuleUsage.Digest × UsageImport)
+  read? : Option (Option ModuleUsage.Digest × BoundView)
   deriving TypeName
 
 /-- The path `BuildContext.usageViews` keeps the view at `view` of the importee whose `.olean` is `olean` under: its
@@ -1986,16 +2069,16 @@ def UsageView.key (olean : FilePath) (view : ImportView) : FilePath :=
   olean.withExtension (if view == .private then "usage.private" else "usage")
 
 /-- A read's view (`UsageView.read?`): its `UsageImport` with the `.olean` hash its binding names. -/
-def UsageView.ofRead (olean : FilePath) (read? : Option (KeyBinding × UsageImport)) :
-    Option (Option ModuleUsage.Digest × UsageImport) :=
+def UsageView.ofRead (olean : FilePath) (read? : Option (KeyBinding × BoundView)) :
+    Option (Option ModuleUsage.Digest × BoundView) :=
   read?.map fun (binds, imp) => ((binds.find? (·.1 == olean)).map (·.2), imp)
 
 /--
 The build's view under `viewFile` (`UsageView`), made `read?` if it has none: returns it, and whether it was made now.
 A view is never replaced.
 -/
-def freezeUsageView (viewFile : FilePath) (read? : Option (Option ModuleUsage.Digest × UsageImport)) :
-    JobM (Option (Option ModuleUsage.Digest × UsageImport) × Bool) := do
+def freezeUsageView (viewFile : FilePath) (read? : Option (Option ModuleUsage.Digest × BoundView)) :
+    JobM (Option (Option ModuleUsage.Digest × BoundView) × Bool) := do
   ((← getBuildContext).usageViews.get (hash viewFile)).atomically do
     if let some view := (← getThe (Lean.PHashMap FilePath Dynamic)).find? viewFile then
       let some view := view.get? UsageView | error s!"{viewFile}: cached usage view has the wrong type"
@@ -2008,7 +2091,7 @@ The build's view of importee `m` (`UsageView`) at the level `importArts` gives i
 whether it was read now. `none` if `m` has no `.olean` in `importArts`.
 -/
 public def usageView? (importArts : NameMap ImportArtifacts) (m : Name) :
-    JobM (Option (Option ModuleUsage.Digest × UsageImport) × Bool) := do
+    JobM (Option (Option ModuleUsage.Digest × BoundView) × Bool) := do
   let some arts := importArts.find? m | return (none, false)
   let some olean := arts.olean? | return (none, false)
   let viewFile := UsageView.key olean (ImportView.of arts)
@@ -2024,7 +2107,7 @@ public def usageView? (importArts : NameMap ImportArtifacts) (m : Name) :
 `none` if `importArts` has no `.olean` for it: what the binding of `m` takes (`readImportUsage?`). With the stamp of
 the sidecar the read stands for. -/
 def readImportSidecarsOf? (importArts : NameMap ImportArtifacts) (m : Name) :
-    JobM (Option (FilePath × Option (KeyBinding × UsageImport)) × Option ModuleUsage.FileStamp) := do
+    JobM (Option (FilePath × Option (KeyBinding × BoundView)) × Option ModuleUsage.FileStamp) := do
   let some arts := importArts.find? m | return (none, none)
   let some olean := arts.olean? | return (none, none)
   let (read?, stamp?) ← readImportSidecarsStamped? arts olean (← importRecordsOlean m olean)
@@ -2046,7 +2129,7 @@ With each file of the binding the read hashed, with its stamp and hash, or `none
 its bytes.
 -/
 def readImportUsage? (hashes : ContentHashes) (read : SidecarRead) (view : ImportView) :
-    JobM (Option (FilePath × UsageImport) ×
+    JobM (Option (FilePath × BoundView) ×
       Option (Array (FilePath × ModuleUsage.FileStamp × ModuleUsage.Digest))) := do
   let some (olean, read?) ← replayRun read | return (none, some #[])
   discard <| freezeUsageView (UsageView.key olean view) (UsageView.ofRead olean read?)
@@ -2064,9 +2147,9 @@ def readImportUsage? (hashes : ContentHashes) (read : SidecarRead) (view : Impor
 /-- The binding that `readImportUsage?` computes from the read `read?` of the importee whose `.olean` is `olean`, with
 the files `hashed` that read hashed, each with its stamp and hash, or `none` if the binding needs a hash `hashed` does
 not hold. -/
-def ImportFact.bindingOf (olean : FilePath) (read? : Option (KeyBinding × UsageImport))
+def ImportFact.bindingOf (olean : FilePath) (read? : Option (KeyBinding × BoundView))
     (hashed : Array (FilePath × ModuleUsage.FileStamp × ModuleUsage.Digest)) :
-    Option (Option (FilePath × UsageImport)) :=
+    Option (Option (FilePath × BoundView)) :=
   match read? with
   | none => some none
   | some (binds, imp) => Id.run do
@@ -2079,7 +2162,7 @@ def ImportFact.bindingOf (olean : FilePath) (read? : Option (KeyBinding × Usage
 of `sidecar` under `stamp`, with what every decision that takes it derives from those (`ImportFact.bindingOf`, the
 files with their stamps and their packs, the `.usage` path), and an observation reading of 0 (`observedSince`). -/
 public def ImportFact.make (olean : FilePath) (view : ImportView) (sidecar : FilePath) (stamp : ModuleUsage.FileStamp)
-    (read? : Option (KeyBinding × UsageImport))
+    (read? : Option (KeyBinding × BoundView))
     (hashed : Array (FilePath × ModuleUsage.FileStamp × ModuleUsage.Digest)) : BaseIO ImportFact :=
   return {
     olean, view, sidecar, stamp, read?, hashed
@@ -2254,13 +2337,62 @@ def readImports (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) 
 the first time the decision binds `m`, and throws its error each time.
 -/
 def importUsage? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m : Name) :
-    JobM (Option (FilePath × UsageImport)) := do
+    JobM (Option (FilePath × BoundView)) := do
   let reads := hashes.imports
   unless (← reads.get).contains m do readImports hashes importArts #[m]
   let some r := (← reads.get)[m]? | return none
   if !r.1.isEmpty && (r.2 matches .ok _) then
     reads.modify (·.insert m (#[], r.2))
   replayRun r
+
+/--
+The whole view (`UsageImport`) of the bound importee `b` (`.usekey` version 28, `doc/dev/usekey.md`): from its views
+record beside `b.records` (`.usekeyviews`, held in the importee's pack or fetched by the build service's digest the pack
+names, `readSidecarBytes?`), taken only if the record has the key's digest and sizes (`ViewsRef`), the view at `b`'s
+level parses, and it has the head the key holds (`ImportHead.describes`). The parse is kept per build under the record's
+digest and the level (`BuildContext.usageViews`), so that a build reads an importee's views once; the head is compared
+on every call, since another key could name the same record. An error names why the binding has no view.
+-/
+def BoundView.full? (b : BoundView) : JobM (Except String UsageImport) := do
+  let level := if b.exported then "exported" else "private"
+  let key := FilePath.mk s!"usekeyviews:{b.views.digest.hex}:{level}"
+  let shard := (← getBuildContext).usageViews.get (hash key)
+  let path := b.records.withExtension "usekeyviews"
+  let cached? ← shard.atomically (return (← getThe (Lean.PHashMap FilePath Dynamic)).find? key)
+  let v ← match cached?.bind (·.get? UsageImport) with
+    | some v => pure v
+    | none => do
+      let some (bytes, _, _) ← readSidecarBytes? path (some b.views.digest)
+        | return .error s!"{path}: no views record with the digest its key names"
+      unless bytes.size == b.views.importer + b.views.importerE?.getD 0 do
+        return .error s!"{path}: its size is not the one its key gives"
+      let (start, size) ← if b.exported then
+          match b.views.importerE? with
+          | some n => pure (b.views.importer, n)
+          | none => return .error s!"{path}: its key names no exported view"
+        else pure (0, b.views.importer)
+      let some text := String.fromUTF8? (bytes.extract start (start + size))
+        | return .error s!"{path}: a view is not UTF-8"
+      let v ← match Json.parse text >>= UsageImport.ofJson? with
+        | .ok v => pure v
+        | .error e => return .error s!"{path}: a view does not parse: {e}"
+      shard.atomically (modifyThe (Lean.PHashMap FilePath Dynamic) (·.insert key (Dynamic.mk v)))
+      pure v
+  unless b.head.describes v (withClosures := !b.exported) do
+    return .error s!"{path}: a view does not have the head its key records"
+  return .ok v
+
+/-- The `.olean` of importee `m` and its whole view (`BoundView.full?`) at the level `importArts` gives it, bound to its
+current outputs (`importUsage?`): what a decision reads of an importee beyond the head. `none` if `importUsage?`
+accepts nothing for `m`, or, with a line in the log that names the reason, if the binding has no view. -/
+def importView? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m : Name) :
+    JobM (Option (FilePath × UsageImport)) := do
+  let some (olean, b) ← importUsage? hashes importArts m | return none
+  match ← b.full? with
+  | .ok v => return some (olean, v)
+  | .error why =>
+    logVerbose s!"usage cutoff: {m}: no view: {why}"
+    return none
 
 unsafe def sameClosureUnsafe (a b : NameMap ImportArtifacts) : Bool := ptrEq a b
 
@@ -2314,7 +2446,7 @@ def boundKeyed (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) :
 and threw nothing: `importUsage?` then only returns it, and an entry with no log is never replaced. Otherwise
 `importUsage?` itself, which replays the binding's log the first time a step of the decision meets it. -/
 @[inline] def KeyedBindings.usage? (b : KeyedBindings) (hashes : ContentHashes) (importArts : NameMap ImportArtifacts)
-    (e : ClosureEntry) : JobM (Option (FilePath × UsageImport)) := do
+    (e : ClosureEntry) : JobM (Option (FilePath × BoundView)) := do
   if let some (log, .ok r) := b.get? e then
     if log.isEmpty then return r
   importUsage? hashes importArts e.name
@@ -2444,7 +2576,7 @@ anything or threw: a check that takes a binding without walking the closure meet
 the walk (`untrustedClosureModules`), which replays it.
 -/
 def quietBinding? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m : Name) :
-    JobM (Option (Option (FilePath × UsageImport) × Bool)) := do
+    JobM (Option (Option (FilePath × BoundView) × Bool)) := do
   -- a module the walk would not meet is bound by none of its checks
   let some arts := importArts.find? m | return none
   readImports hashes importArts #[m]
@@ -2557,14 +2689,19 @@ closure's modules are read in parallel and walked from the decision's view (`bou
 -/
 def untrustedClosureModules (hashes : ContentHashes) (importArts : NameMap ImportArtifacts)
     (roots? : Option (Array Module) := none) : JobM (Array Name) := do
+  -- `LAKE_STEP_TIMES`: `untrusted`, with the closure's size, 1 if the memo answered and 1 if the closure was walked
+  let start ← stepClock
   if usageMemoOn then
     if let some roots := roots? then
-      if ← noUntrustedFromMemo hashes importArts roots then return #[]
+      if ← noUntrustedFromMemo hashes importArts roots then
+        if stepTimesOn then noteStepCounts "untrusted" start [importArts.size, 1, 0]
+        return #[]
   let (view, bound) ← boundKeyed hashes importArts
   let mut out := #[]
   for e in view.entries do
     unless e.findable do continue
     if (← bound.usage? hashes importArts e).isNone then out := out.push e.name
+  if stepTimesOn then noteStepCounts "untrusted" start [importArts.size, 0, 1]
   return out
 
 /-- The first module of `untrusted` (`untrustedClosureModules`) that the compile loaded with data, given the modules it
@@ -2705,9 +2842,13 @@ def importUsageE? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts
   let some arts := importArts.find? m | return none
   let some olean := arts.olean? | return none
   let some key ← readUsageSidecar UsekeySidecar usekeyVersion (olean.withExtension "usekey") | return none
-  let some imp := key.importerE? | return none
+  let some head := key.importerE? | return none
   unless (← contentHash hashes olean) == key.olean do return none
-  return some imp
+  match ← BoundView.full? {head, exported := true, views := key.views, records := olean} with
+  | .ok v => return some v
+  | .error why =>
+    logVerbose s!"usage cutoff: {m}: no exported view: {why}"
+    return none
 
 /-- A copy of the module name `n` that shares no object with it, for a name read from a compacted region that is freed
 later. A module name has only string components (`modToFilePath`). -/
@@ -2932,14 +3073,14 @@ def flatClosure (presetup : ModulePreSetup) (importArts : NameMap ImportArtifact
   else presetup.directImports.any fun i => (importArts.find? i.module).any (·.isModuleSystem)
 
 /-- The format version of the part of a `.usekey` that Lean writes (`UsekeyPart`). -/
-def usekeyPartVersion : Nat := 5
+def usekeyPartVersion : Nat := 6
 
 /--
 The part of a module's `.usekey` that Lean writes in the module's compile (`--usekey`,
-`Lean.ModuleUsage.writeUsekeyPart`; `doc/dev/usekey-part.md`, format 5): what the key takes from the compile's own
-inputs and outputs. Its bytes are a header, one line of JSON, then the private importer view of the key and, for a
-`module` file with an exported view, that view, each exactly as the key embeds it, whose sizes the header gives. The
-compact record of the `.usage` is a file of its own (`--usage-compact`). The part holds no digest of an import's
+`Lean.ModuleUsage.writeUsekeyPart`; `doc/dev/usekey-part.md`, format 6): what the key takes from the compile's own
+inputs and outputs. Its bytes are a header, one line of JSON. The importer views are a file of their own
+(`--usekey-views`, the module's views record), which the header names by its digest (`views`), with each view's head.
+The compact record of the `.usage` is a file of its own (`--usage-compact`). The part holds no digest of an import's
 artifacts: Lake supplies those from the hashes it holds (`Module.acceptUsekey`), and no closure row: one digit of flags
 per module of the compile's `importArts` and the digests of the rows with data (`KeyRows`).
 -/
@@ -2975,10 +3116,13 @@ structure UsekeyPart where
   uncovered? : Option Name
   /-- `Lean.ModuleUsage.Digest.ofBytes` of the `.usage` the compile wrote. -/
   usage : ModuleUsage.Digest
-  /-- The `importer` object of the key. -/
-  importer : ByteArray
-  /-- The `importerE` object of the key, for a `module` file with an exported view. -/
-  importerE? : Option ByteArray
+  /-- The head of the private view (`importerHead`), with `importedClosures`: the key's `importer`. -/
+  importer : ImportHead
+  /-- The head of the exported view (`importerEHead`), for a `module` file with an exported view: the key's
+  `importerE`. -/
+  importerE? : Option ImportHead
+  /-- The views record (`usekey.views`): its digest and the sizes of its views. -/
+  views : ViewsRef
 
 /-- The position of the first byte `10` (`\n`) of `b` from `i` on. -/
 def findNewline (b : ByteArray) (i : Nat) : Option Nat :=
@@ -2995,11 +3139,12 @@ def UsekeyPart.read? (bytes : ByteArray) : Except String UsekeyPart := do
   unless version == usekeyPartVersion do throw s!"it has version {version}, not {usekeyPartVersion}"
   let importerSize ← j.getObjValAs? Nat "importer"
   let importerESize? ← j.getObjValAs? (Option Nat) "importerE"
-  let start := nl + 1
-  let mid := start + importerSize
-  unless bytes.size == mid + importerESize?.getD 0 do throw "its size is not the one its header gives"
+  unless bytes.size == nl + 1 do throw "its size is not the one its header gives"
   let importedClosures := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedClosures").foldl
     (init := {}) fun m (n, d) => m.insert n.name d
+  let head ← j.getObjValAs? ImportHead "importerHead"
+  let headE? ← j.getObjValAs? (Option ImportHead) "importerEHead"
+  let viewsDigest ← j.getObjValAs? ModuleUsage.Digest "views"
   let extra ← (← (← j.getObjVal? "extra").getArr?).mapM fun e => do
     let #[n, d] ← e.getArr? | throw s!"expected [name, moduleDigest], got {e.compress}"
     return ((← fromJson? (α := SidecarName) n).name, ← fromJson? (α := Option ModuleUsage.Digest) d)
@@ -3024,8 +3169,9 @@ def UsekeyPart.read? (bytes : ByteArray) : Except String UsekeyPart := do
     private? := ← j.getObjValAs? (Option ModuleUsage.Digest) "private"
     refused? := ← j.getObjValAs? (Option String) "refused"
     usage := ← j.getObjValAs? ModuleUsage.Digest "usage"
-    importer := bytes.extract start mid
-    importerE? := importerESize?.map fun n => bytes.extract mid (mid + n)
+    importer := {head with importedClosures := importedClosures.foldl (fun a n d => a.push (n, d)) #[]}
+    importerE? := headE?
+    views := {digest := viewsDigest, importer := importerSize, importerE? := importerESize?}
   }
 
 /--
@@ -3115,26 +3261,27 @@ def usageRowsOf? (bytes : ByteArray) (usage : ModuleUsage.Digest) : Option (Arra
     | _ => none
 
 /--
-The bytes of a `.usekey` with these fields, as `Json.compress` prints the key's object (its members in the order of
-their keys, no whitespace), with `importer` and `importerE?`, the importer views' bytes, as the values of `importer`
-and `importerE`. Without `input`, they are the text whose `Hash.ofString` names the compile's usage-index entry
-(`usageIndexName`).
+The bytes of a `.usekey` with these fields (version 28, `doc/dev/usekey.md`), as `Json.compress` prints the key's
+object (its members in the order of their keys, no whitespace), with the views' heads `importer` (with its imported
+closures) and `importerE?`, and `views`, the views record that holds the views. Without `input`, they are the text whose
+`Hash.ofString` names the compile's usage-index entry (`usageIndexName`).
 -/
-def usekeyBytes (closure : ModuleUsage.Digest) (extra : Array Json) (flat : Bool) (importer : ByteArray)
-    (importerE? : Option ByteArray) (input? : Option Hash) (localHash : Hash) (log modsys olean : ModuleUsage.Digest)
-    (pins : Json) (parts? : Option (ModuleUsage.Digest × ModuleUsage.Digest)) (usage : ModuleUsage.Digest) :
-    ByteArray :=
+def usekeyBytes (closure : ModuleUsage.Digest) (extra : Array Json) (flat : Bool) (importer : ImportHead)
+    (importerE? : Option ImportHead) (input? : Option Hash) (localHash : Hash) (log modsys olean : ModuleUsage.Digest)
+    (pins : Json) (parts? : Option (ModuleUsage.Digest × ModuleUsage.Digest)) (usage : ModuleUsage.Digest)
+    (views : ViewsRef) : ByteArray :=
   let member (key : String) (value : Json) := s!",\"{key}\":{value.compress}".toUTF8
   s!"\{\"closure\":{(toJson closure).compress}".toUTF8 ++ member "extra" (.arr extra) ++ member "flat" (toJson flat) ++
-    ",\"importer\":".toUTF8 ++ importer ++
-    (match importerE? with | some e => ",\"importerE\":".toUTF8 ++ e | none => .empty) ++
+    member "importer" (importer.json true) ++
+    (match importerE? with | some e => member "importerE" (e.json false) | none => .empty) ++
     (match input? with | some h => member "input" (toJson h.hex) | none => .empty) ++
     member "local" (toJson localHash.hex) ++ member "log" (toJson log) ++ member "modsys" (toJson modsys) ++
     member "olean" (toJson olean) ++ member "pins" pins ++
     (match parts? with
       | some (server, priv) => member "private" (toJson priv) ++ member "server" (toJson server)
       | none => .empty) ++
-    member "usage" (toJson usage) ++ member "version" (toJson usekeyVersion) ++ "}".toUTF8
+    member "usage" (toJson usage) ++ member "version" (toJson usekeyVersion) ++ member "views" views.json ++
+    "}".toUTF8
 
 /--
 Makes the module's `.usekey` from `part?`, the bytes of the part of it that its compile wrote (`UsekeyPart`,
@@ -3202,7 +3349,7 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
   -- A service run's record must name the outputs the compile wrote: their SHA-256 begins with the part's digests
   if let some recorded := recorded? then
     let names (ext : String) (d : ModuleUsage.Digest) := (recorded ext).any (·.startsWith d.hex)
-    unless names "usage" part.usage && names "olean" part.oleanSha do
+    unless names "usage" part.usage && names "olean" part.oleanSha && names "usekey.views" part.views.digest do
       return ← refuseUsekey mod "the run's record names other outputs than its compile wrote"
   -- The closure rows: the part's flags and digests; the `.usage`'s rows (`usageBytes`, which must be the bytes the
   -- part names) where the part does not hold them exactly, or where its digests do not show every row to hold
@@ -3261,7 +3408,7 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
   let logD := logDigest (← log)
   let join (input? : Option Hash) :=
     usekeyBytes closure extra flat part.importer part.importerE? input? presetup.localTrace.hash logD modsys
-      part.olean (pinsJson pins) parts? part.usage
+      part.olean (pinsJson pins) parts? part.usage part.views
   let key := join inputHash?
   if keep then
     let keyHash := Hash.ofByteArray key
@@ -3672,7 +3819,7 @@ its `.usage` nothing. It notes in `memo` whether the `.usage`'s `digested` names
 digests of each used workspace module's constants it compares (`UsageMemo`).
 -/
 public def usagePrefilter (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts) (hashes : ContentHashes)
-    (importee? : Name → JobM (Option (Option ModuleUsage.Digest × UsageImport)))
+    (importee? : Name → JobM (Option (Option ModuleUsage.Digest × BoundView)))
     (usekeyFile usageFile compactFile : FilePath) (memo : IO.Ref UsageMemo) :
     JobM UsagePrefilter := do
   let some key ← readUsageSidecar UsekeySidecar usekeyVersion usekeyFile | return .key
@@ -3696,7 +3843,8 @@ public def usagePrefilter (presetup : ModulePreSetup) (importArts : NameMap Impo
   -- A module outside the workspace is a toolchain module, pinned by the Lean githash in `localTrace`.
   for (m, consts) in usage.used do
     if (← findModule? m).isNone then continue
-    let some (_, imp) ← importee? m | return .usage
+    let some (_, b) ← importee? m | return .usage
+    let .ok imp ← b.full? | return .usage
     let (current, same) := consts.foldl (init := (PrefilterUsage.digestsSeed, true)) fun (h, same) (c, d) =>
       let d? := imp.own.find? c
       (PrefilterUsage.mixDigest h d?, same && d? == some d)
@@ -3709,7 +3857,9 @@ public def usagePrefilter (presetup : ModulePreSetup) (importArts : NameMap Impo
     unless imp.moduleDigest == digest && keyOlean?.all (· == oleanHash) do return .usage
   unless usage.specLookups.isEmpty do
     let providers ← specProvidersIn (usage.specLookups.map (·.1)) importArts
-      fun m => return (← importee? m).map (·.2.specKeys)
+      fun m => do
+        let some (_, b) ← importee? m | return none
+        return (← b.full?).toOption.map (·.specKeys)
     unless providers == some usage.specLookups do return .usage
   unless (← pinsHash hashes importArts key.pins) == key.modsys do return .usage
   return .passed key.olean

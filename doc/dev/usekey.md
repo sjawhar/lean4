@@ -7,11 +7,12 @@ importer views, what importers' checks read of its `.usage`: about 35 KB per mod
 a821da12), 326 MB that every all-cached build of the slice fetched from the build service in the compiles' parts, though
 no decision of such a build reads a view (runs/measure-8ea6a2b33e0e.AYu2E8, runs/measure-d8913f2e7e40.RX3H7R).
 
-Version 28 keeps in the key only the four digests per view that the key's own checks and every importer's key read (the
+Version 28 keeps in the key only the digests per view that the key's own checks and every importer's key read (the
 view's head), and puts the views in a record of their own, the module's views (`.usekeyviews`, record `w` of the pack),
 which the key names by its digest. A decision that reads a view reads that record: from the pack, or, for a module Lake
-took from the build service, from the service by its digest, as it reads a `.usage` that stays with the service. A build
-that decides about no module reads no views.
+took from the build service and that had no outputs before in that tree, from the service by its digest, as it reads a
+`.usage` that stays with the service. A build that decides about no module reads no views. A module rebuilt over its
+earlier outputs has importers about to be decided: its views come with its outputs.
 
 ## Bytes
 

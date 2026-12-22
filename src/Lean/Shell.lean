@@ -143,6 +143,7 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "      --usage=file       with -o, add usage-cutoff digests to the olean and write its sidecar to file"
   out.putStrLn    "      --usekey=file      with -o and --usage, write the compile's part of its usage key to file"
   out.putStrLn    "      --usage-compact=file  with --usekey, write the compact record of the usage sidecar to file"
+  out.putStrLn    "      --usekey-views=file  with --usekey, write the importer views of the usage key to file"
   out.putStrLn    "      --reads=file       write the paths the compile read through Lean's file functions to file"
   out.putStrLn    "      --reads-handed     with --reads and --setup, on a build service: leave out the header's loads"
   out.putStrLn    "                         of the setup's import artifacts, which the action's input digests hold"
@@ -239,6 +240,7 @@ structure ShellOptions where
   usageFileName? : Option System.FilePath := none
   usekeyFileName? : Option System.FilePath := none
   usageCompactFileName? : Option System.FilePath := none
+  usekeyViewsFileName? : Option System.FilePath := none
   readsFileName? : Option System.FilePath := none
   readsHanded : Bool := false
   ileanFileName? : Option System.FilePath := none
@@ -358,6 +360,8 @@ def ShellOptions.process (opts : ShellOptions)
     return {opts with usekeyFileName? := ← checkOptArg "k" optArg?}
   | 'y' => -- `--usage-compact=file`
     return {opts with usageCompactFileName? := ← checkOptArg "y" optArg?}
+  | 'w' => -- `--usekey-views=file`
+    return {opts with usekeyViewsFileName? := ← checkOptArg "w" optArg?}
   | 'K' => -- `--reads=file`
     return {opts with readsFileName? := ← checkOptArg "K" optArg?}
   | 'X' => -- `--reads-handed`
@@ -505,6 +509,9 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
   if opts.usageCompactFileName?.isSome && opts.usekeyFileName?.isNone then
     IO.eprintln "error: --usage-compact requires --usekey"
     return 1
+  if opts.usekeyViewsFileName?.isSome && opts.usekeyFileName?.isNone then
+    IO.eprintln "error: --usekey-views requires --usekey"
+    return 1
   if opts.onlyDeps && opts.depsJson then
     let fns ←
       if opts.useStdin then
@@ -594,6 +601,7 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     (usageFileName? := opts.usageFileName?)
     (usekeyFileName? := opts.usekeyFileName?)
     (usageCompactFileName? := opts.usageCompactFileName?)
+    (usekeyViewsFileName? := opts.usekeyViewsFileName?)
     (codegen := codegen)
   if let some readsFileName := opts.readsFileName? then
     -- The import artifacts the setup names: on a build service (`--reads-handed`), the names the request handed

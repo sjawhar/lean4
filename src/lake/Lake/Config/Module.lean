@@ -135,6 +135,11 @@ The path of the module's `.resolved` record (`Lake.UsagePack`): the file Lean wr
 @[inline] public def usekeyFile (self : Module) : FilePath :=
   self.leanLibPath "usekey"
 
+/-- The path of the importer views of the module's `.usekey` (`.usekeyviews`, `doc/dev/usekey.md`), which a pack holds
+as its record `w`: a file of its own only where the module's records are loose files. -/
+@[inline] public def usekeyViewsRecordFile (self : Module) : FilePath :=
+  self.leanLibPath "usekeyviews"
+
 /--
 The path of the part of the module's `.usekey` that Lean writes in a compile (`--usekey`, beside the `.usage`): what the
 key takes from the compile, which Lake completes into the `.usekey` (`Module.acceptUsekey`) and then removes.
@@ -149,6 +154,13 @@ once it took it.
 -/
 @[inline] public def usageCompactFile (self : Module) : FilePath :=
   self.leanLibPath "usage.compact"
+
+/--
+The path at which Lean writes the importer views of the module's `.usekey` in a compile (`--usekey-views`): the views
+record (`.usekeyviews`, `doc/dev/usekey.md`), which Lake packs and then removes.
+-/
+@[inline] public def usekeyViewsFile (self : Module) : FilePath :=
+  self.leanLibPath "usekey.views"
 
 /-- The module's pack of its usage-cutoff records (`Lake.UsagePack`). -/
 @[inline] public def usepackFile (self : Module) : FilePath :=

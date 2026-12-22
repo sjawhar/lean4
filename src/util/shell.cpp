@@ -199,6 +199,7 @@ static struct option g_long_options[] = {
     {"incr-header-save", required_argument, 0, 'H'},
     {"usekey",       required_argument, 0, 'k'},
     {"usage-compact", required_argument, 0, 'y'},
+    {"usekey-views", required_argument, 0, 'w'},
 #ifdef LEAN_DEBUG
     {"debug",        required_argument, 0, 'B'},
 #endif
