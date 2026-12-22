@@ -1359,6 +1359,11 @@ public structure ContentHashes where
   viewQueries : IO.Ref Nat
   viewReads : IO.Ref Nat
   viewNames : IO.Ref NameSet
+  /-- The whole importer view of each importee the decision read (`importView?`), and of each `module` file's exported
+  level (`importUsageE?`): a decision queries an importee's view once per name and closure entry it checks, and the
+  binding, and so the view, is the same each time. -/
+  wholeViews : IO.Ref (Std.HashMap Name (Option (FilePath × UsageImport)))
+  wholeViewsE : IO.Ref (Std.HashMap Name (Option UsageImport))
   /-- The decision's start (`Lean.ModuleUsage.monoNow`): it takes a record only after each of its files was seen with
   the recorded stamp after this (`observedSince`). -/
   t0 : UInt64
@@ -1378,6 +1383,8 @@ public def ContentHashes.new : BaseIO ContentHashes :=
     viewQueries := ← IO.mkRef 0
     viewReads := ← IO.mkRef 0
     viewNames := ← IO.mkRef {}
+    wholeViews := ← IO.mkRef {}
+    wholeViewsE := ← IO.mkRef {}
     t0 := ← ModuleUsage.monoNow
   }
 
@@ -1560,6 +1567,13 @@ def loggedRun (x : JobM β) : JobM (LoggedRun β) :=
       | .ok b s' => (s'.log.entries, .ok b)
       | .error e s' => (s'.log.entries, .error e.val)) s
 
+/-- With `LAKE_STEP_TIMES`, a line for the tasks a check ran in parallel (`parallelRuns`, `parallelMap`), which the
+timed step that waited for them does not count: `- STEP START WALL CPU N`, the CPU time of all the tasks' threads and
+the number of elements. -/
+def noteParallel (step : String) (start cpu n : Nat) : BaseIO Unit := do
+  unless stepTimesHandle.isSome do return
+  writeStepLine s!"- {step} {start} {(← IO.monoNanosNow) - start} {cpu} {n}\n"
+
 /--
 Runs `f` on each element of `xs` on its own (`LoggedRun`), so that the caller replays the runs it needs, in order
 (`replayRun`). Up to `usageCutoffReadTasks` tasks take slices of `xs`; with one, the runs are serial.
@@ -1580,11 +1594,18 @@ def parallelRuns (xs : Array α) (f : α → JobM β) : JobM (Array (LoggedRun �
     let size := max minRunsPerTask ((xs.size + tasks - 1) / tasks)
     if xs.size ≤ size then
       return .ok (← xs.mapM run) s
+    let start ← stepClock
     let chunks ← (Array.range ((xs.size + size - 1) / size)).mapM fun i => BaseIO.asTask do
-      (xs.extract (i * size) ((i + 1) * size)).mapM run
+      let c0 ← if stepTimesHandle.isSome then IO.threadCpuNanosNow else pure 0
+      let r ← (xs.extract (i * size) ((i + 1) * size)).mapM run
+      return (r, (← if stepTimesHandle.isSome then IO.threadCpuNanosNow else pure 0) - c0)
     let mut runs := Array.mkEmpty xs.size
+    let mut cpu := 0
     for chunk in chunks do
-      runs := runs ++ (← IO.wait chunk)
+      let (r, c) ← IO.wait chunk
+      runs := runs ++ r
+      cpu := cpu + c
+    noteParallel "parallelRuns" start cpu xs.size
     return .ok runs s
 
 /--
@@ -1595,11 +1616,18 @@ def parallelMap (xs : Array α) (f : α → BaseIO β) : JobM (Array β) := do
   let tasks ← usageCutoffReadTasks
   let size := max minRunsPerTask ((xs.size + tasks - 1) / tasks)
   if xs.size ≤ size then return ← xs.mapM fun x => f x
+  let start ← stepClock
   let chunks ← (Array.range ((xs.size + size - 1) / size)).mapM fun i => BaseIO.asTask do
-    (xs.extract (i * size) ((i + 1) * size)).mapM f
+    let c0 ← if stepTimesHandle.isSome then IO.threadCpuNanosNow else pure 0
+    let r ← (xs.extract (i * size) ((i + 1) * size)).mapM f
+    return (r, (← if stepTimesHandle.isSome then IO.threadCpuNanosNow else pure 0) - c0)
   let mut out := Array.mkEmpty xs.size
+  let mut cpu := 0
   for chunk in chunks do
-    out := out ++ (← IO.wait chunk)
+    let (r, c) ← IO.wait chunk
+    out := out ++ r
+    cpu := cpu + c
+  noteParallel "parallelMap" start cpu xs.size
   return out
 
 /-- Whether the checks log which closure records they took: with `LAKE_USAGE_CUTOFF_TRACE`
@@ -2392,18 +2420,23 @@ def BoundView.full? (b : BoundView) : JobM (Except String UsageImport) := do
 
 /-- The `.olean` of importee `m` and its whole view (`BoundView.full?`) at the level `importArts` gives it, bound to its
 current outputs (`importUsage?`): what a decision reads of an importee beyond the head. `none` if `importUsage?`
-accepts nothing for `m`, or, with a line in the log that names the reason, if the binding has no view. -/
+accepts nothing for `m`, or, with a line in the log that names the reason, if the binding has no view. Read once per
+decision (`ContentHashes.wholeViews`). -/
 def importView? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m : Name) :
     JobM (Option (FilePath × UsageImport)) := do
   hashes.viewQueries.modify (· + 1)
+  if let some r := (← hashes.wholeViews.get)[m]? then return r
   hashes.viewNames.modify (·.insert m)
-  let some (olean, b) ← importUsage? hashes importArts m | return none
-  hashes.viewReads.modify (· + 1)
-  match ← b.full? with
-  | .ok v => return some (olean, v)
-  | .error why =>
-    logVerbose s!"usage cutoff: {m}: no view: {why}"
-    return none
+  let r ← do
+    let some (olean, b) ← importUsage? hashes importArts m | pure none
+    hashes.viewReads.modify (· + 1)
+    match ← b.full? with
+    | .ok v => pure (some (olean, v))
+    | .error why =>
+      logVerbose s!"usage cutoff: {m}: no view: {why}"
+      pure none
+  hashes.wholeViews.modify (·.insert m r)
+  return r
 
 unsafe def sameClosureUnsafe (a b : NameMap ImportArtifacts) : Bool := ptrEq a b
 
@@ -2842,16 +2875,9 @@ def UsageSidecar.flatClosureMismatch? (usage : UsageSidecar) (hashes : ContentHa
     (importArts : NameMap ImportArtifacts) (moduleFilesOnly : Bool := false) : JobM (Option String) :=
   FlatRow.closureMismatch? usage.closureFlat hashes importArts moduleFilesOnly
 
-/--
-The exported view (`UsekeySidecar.importerE?`) of importee `m`, a `module` file the closure (`importArts`) loads with
-its private part, if its `.usekey` has one and records its `.olean`'s current bytes: what a compile that loaded it with
-`import all` read in its public scope (`UsageSidecar.usedE` and the other reads of that view). The key is parsed once
-per build state (`readUsageSidecar`), and the `.olean` hashed once per decision (`contentHash`).
--/
-def importUsageE? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m : Name) :
+/-- `importUsageE?` without the decision's memo of it. -/
+def importUsageEOnce? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m : Name) :
     JobM (Option UsageImport) := do
-  hashes.viewQueries.modify (· + 1)
-  hashes.viewNames.modify (·.insert m)
   let some arts := importArts.find? m | return none
   let some olean := arts.olean? | return none
   let some key ← readUsageSidecar UsekeySidecar usekeyVersion (olean.withExtension "usekey") | return none
@@ -2863,6 +2889,22 @@ def importUsageE? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts
   | .error why =>
     logVerbose s!"usage cutoff: {m}: no exported view: {why}"
     return none
+
+/--
+The exported view (`UsekeySidecar.importerE?`) of importee `m`, a `module` file the closure (`importArts`) loads with
+its private part, if its `.usekey` has one and records its `.olean`'s current bytes: what a compile that loaded it with
+`import all` read in its public scope (`UsageSidecar.usedE` and the other reads of that view). The key is parsed once
+per build state (`readUsageSidecar`), the `.olean` hashed once per decision (`contentHash`), and the view taken once per
+decision (`ContentHashes.wholeViewsE`).
+-/
+def importUsageE? (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m : Name) :
+    JobM (Option UsageImport) := do
+  hashes.viewQueries.modify (· + 1)
+  if let some r := (← hashes.wholeViewsE.get)[m]? then return r
+  hashes.viewNames.modify (·.insert m)
+  let r ← importUsageEOnce? hashes importArts m
+  hashes.wholeViewsE.modify (·.insert m r)
+  return r
 
 /-- A copy of the module name `n` that shares no object with it, for a name read from a compacted region that is freed
 later. A module name has only string components (`modToFilePath`). -/
