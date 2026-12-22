@@ -94,3 +94,24 @@ def refusedFiles : List String := ["simprocEval3.lean", "heartbeatReportProbe.le
   IO.println s!"commands whose heartbeats differ with the reservation refused: {differ}"
   IO.println s!"commands whose heartbeats the fallback changes with recording off: {offDiffer}"
   IO.println s!"the fallback in the compile's arenas changes a command's heartbeats: {decide (moved > 0)}"
+
+/-- For the compile-heap switch (`LEAN_USAGE_HEAP_COMPILE_HEAP_TEST=1`, tests only): a file of simp's reads, and the
+probe, whose read commands it must change. -/
+def compileHeapFiles : List String := ["simpSInt.lean", "heartbeatReportProbe.lean"]
+
+#eval show IO Unit from do
+  let sw := ("LEAN_USAGE_HEAP_COMPILE_HEAP_TEST", some "1")
+  let mut moved := 0
+  let mut probes := 0
+  for file in compileHeapFiles do
+    -- the switch on both sides: with recording off it changes nothing, so a difference comes from the recorders
+    let off := stable (← (List.range 3).mapM fun _ => rows file false #[sw])
+    let on := stable (← (List.range 3).mapM fun _ => rows file true #[sw])
+    for (k, v) in off.toList do
+      if let some w := on[k]? then
+        let name := (k.splitOn " ").getLast!
+        if w != v && !name.startsWith "hbprobe.control" then
+          moved := moved + 1
+          if name.startsWith "hbprobe." then probes := probes + 1
+  IO.println s!"the compile-heap switch changes commands' heartbeats: {decide (moved ≥ 10)}"
+  IO.println s!"the compile-heap switch changes a probe's heartbeats: {decide (probes > 0)}"
