@@ -12,7 +12,8 @@ mkdir work
 ALL="executable glob-excluded omitted-root-import unbuilt-consumer custom-target module-facet diagnostics"
 ALL="$ALL file-output environment determinism patch mtime mtime-nosha duplicate-rows bisect"
 ALL="$ALL apply-readonly late-watcher delayed-writer outside-writer hardlink source-rewrite dynamic-env"
-ALL="$ALL apply-input foreign-trace generated rewrite-before-compile cross-package symlinked-srcdir"
+ALL="$ALL apply-input foreign-trace generated rewrite-before-compile cross-package symlinked-srcdir symlinked-root"
+ALL="$ALL progress"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do

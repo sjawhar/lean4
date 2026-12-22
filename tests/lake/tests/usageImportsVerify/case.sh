@@ -546,6 +546,34 @@ EOF
   test_cmd grep -Fx 'import D.Spare' D/Edit.lean
   ;;
 
+# Lake is given the workspace through a symbolic link to its directory (`lake -d`): every snapshot must name the files
+# the same way, by their real paths, or the baseline's two builds differ in every file
+symlinked-root)
+  base
+  toml
+  prepare T -- T.Base T.Edit T.Spare
+  ln -s "$PWD" ../symlinked-root-link
+  test_status 0 -d ../symlinked-root-link usage-imports verify --manifest manifest.json --report report.json \
+    --out verify.json T
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  ;;
+
+# `verify` reports each build as it ends on its standard error, so that a long run shows its progress: the baseline's
+# two builds, each round's builds and verdict, and the build of the restored sources
+progress)
+  base
+  toml
+  prepare T -- T.Base T.Edit T.Spare
+  $LAKE usage-imports verify --manifest manifest.json --report report.json --out verify.json T \
+    2> ../progress.err > /dev/null
+  cat ../progress.err
+  test_cmd grep -E '^usage-imports verify: baseline build 1: exit 0 in [0-9]+ ms; snapshot of [0-9]+ files in [0-9]+ ms; cone 1 modules, 1 edited$' ../progress.err
+  test_cmd grep -E '^usage-imports verify: baseline build 2: exit 0 in [0-9]+ ms; snapshot of [0-9]+ files in [0-9]+ ms$' ../progress.err
+  test_cmd grep -E '^usage-imports verify: round 1 \(removals\): 1 tried, 1 edited, cone 1 modules: builds exit 0/0 in [0-9]+/[0-9]+ ms; snapshots in [0-9]+/[0-9]+ ms$' ../progress.err
+  test_cmd grep -Fx 'usage-imports verify: round 1: passed' ../progress.err
+  test_cmd grep -E '^usage-imports verify: restored build: exit 0 in [0-9]+ ms$' ../progress.err
+  ;;
+
 # The package's srcDir `src` is a symbolic link to the directory `real`, so Lake names T.Edit's source src/T/Edit.lean,
 # a path the walk of the workspace, which follows no link, does not take: the file is real/T/Edit.lean. `verify` must
 # take the two names for one file, verify the proposal, and give the patch the file's real path
