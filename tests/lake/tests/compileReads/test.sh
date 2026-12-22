@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # A compile is keyed only when its key determines every observation it made (`IO.FS.readFile`, `include_str`, a
 # directory listing, `pathExists`, a program it runs): `driver.py` describes the cases and their results. `roots.lean`
-# checks that a record that claims another toolchain than the one Lake runs gives no key, also when the record holds
-# nothing under that toolchain (the writer leaves out what the toolchain's identity determines). The toolchain rows'
+# checks that a record that left out observations under a directory Lake does not run (`filtered`) gives no key, also
+# when the record holds nothing under it, and that a wrapped `lean`'s record that left them out under the library
+# directory only keeps its key. The toolchain rows'
 # controls: with a writer that leaves out every observation under the toolchain (`LEAN_READ_RECORD_PLANT=toolchain`),
 # the rows whose observation no key determines (metadata, real path, listing) must fail; with one that tests a
 # spelling's raw prefix only (`LEAN_READ_RECORD_PLANT=prefix`), the rows whose spelling begins under the toolchain and
