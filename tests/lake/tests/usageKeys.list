@@ -40,6 +40,11 @@ simp usageCutoffTreeKeys tk_scope_marker control
 simp usageCutoffTreeKeys tk_simp_shape control
 simp usageCutoffTreeKeys tk_simp_taken control
 simp usageCutoffTreeKeys tk_simp_insert_hit control
+simp usageCutoffTreeKeys tk_name_erase control
+simp usageCutoffTreeKeys tk_name_erase_other pair
+simp usageCutoffTreeKeys tk_name_converse control
+simp usageCutoffTreeKeys tk_name_converse_other pair
+simp usageCutoffTreeKeys tk_name_fold pair
 simp usageCutoffTreeKeys tk_simp_listed whole
 grind usageCutoffTreeKeys tk_grind_hit control
 grind usageCutoffTreeKeys tk_grind_cases control

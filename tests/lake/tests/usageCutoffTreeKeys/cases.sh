@@ -8,6 +8,7 @@ export SLICED_CASES="tk_root_hit tk_root_hit_pre tk_root_simponly tk_root_simpro
   tk_simp_rev tk_simp_unrev tk_simp_deep tk_simp_alias tk_simp_eta tk_simp_proj tk_simp_prefix
   tk_scope_active tk_scope_inactive tk_simp_unfold tk_simp_rfl tk_simproc_code tk_simp_listed tk_simp_other:cache
   tk_simp_direct tk_simp_local_erase tk_scope_marker tk_simp_shape tk_simp_taken tk_simp_insert_other tk_simp_insert_hit
+  tk_name_erase tk_name_erase_other tk_name_converse tk_name_converse_other tk_name_fold
   tk_grind_hit tk_grind_other tk_off_grind tk_grind_struct tk_grind_cases tk_grind_erase tk_grind_listed tk_grind_bvdecide tk_grind_bvdecide_meet tk_grind_bvnorm_meet
   tk_grind_bvdecide_norm tk_grind_bvnorm_norm
   tk_inst_hit tk_inst_star tk_inst_prio tk_inst_cache tk_inst_other tk_off_inst tk_inst_fvar tk_inst_default
