@@ -27,7 +27,8 @@ def twiceMedian (xs : List Nat) : Int :=
 #eval show IO Unit from do
   let jobs := (List.range 12).flatMap fun _ => [false, true]
   let mut res : Array (Bool × Std.HashMap String (Nat × Nat × Nat)) := #[]
-  for batch in jobs.toChunks 8 do
+  let batches := [0, 8, 16].map fun s => (jobs.drop s).take 8
+  for batch in batches do
     let ts ← batch.mapM fun u => IO.asTask (prio := .dedicated) (do return (u, ← rows u))
     for t in ts do res := res.push (← IO.ofExcept t.get)
   let keys := (res.foldl (init := (∅ : Std.HashSet String)) fun s (_, m) =>
