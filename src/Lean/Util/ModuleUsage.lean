@@ -1952,8 +1952,11 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
       ((importerViewJsonOf d d.privateView d.importedClosures).toUTF8,
         d.exported?.map (fun v => (importerViewJsonOf d v #[]).toUTF8), compact)
     else (ByteArray.empty, none, ByteArray.empty)
+  -- The part and the compact record are written in place, not through a temporary file and a rename
+  -- (`writeFileReplacing`): their names are the action's declared outputs, whose create the read record holds as the
+  -- compile's own (scratch), and locally they are in the compile's stage directory, which no other build reads
   if let some path := req.compact? then
-    writeFileReplacing path compact
+    IO.FS.writeBinFile path compact
   let mut h := "{\"closureFlat\":" ++ d.closureFlat
   h := arrayJsonInto (h ++ ",\"extra\":") extra fun acc (m, x) =>
     (optDigestJsonInto ((nameJsonInto (acc.push '[') m).push ',') x).push ']'
@@ -1971,7 +1974,7 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
   h := h ++ ",\"uncovered\":" ++ (uncovered.elim "null" (nameJsonInto ""))
   h := digestJsonInto (h ++ ",\"usage\":") d.usage
   h := (h ++ ",\"version\":" ++ toString usekeyPartVersion).push '}'
-  writeFileReplacing req.path ((h.toUTF8.push 10 ++ importer) ++ importerE?.getD .empty)
+  IO.FS.writeBinFile req.path ((h.toUTF8.push 10 ++ importer) ++ importerE?.getD .empty)
 
 /-- The version of the `.bodyreads` layout (`writeUsage`). -/
 def bodyReadsVersion : Nat := 1
