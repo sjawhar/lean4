@@ -7,8 +7,9 @@ Changes:
 - Revision 20 (VerifyRedTeam's r19 replay, usage-imports-verify-r19-replay39.json, case 20): every path `verify`
   compares, reads back or writes in its output, and every target of `apply`, has one canonical form, its real path
   (step 3). A path dependency with `srcDir = ".."` was refused before any edit, as Lake named its source
-  `dep/../D/Edit.lean` and the walk `D/Edit.lean`. `verify` reports each build on its standard error as it ends
-  (section Output), so that a long run shows its rounds, their times and their cones. `apply` writes through
+  `dep/../D/Edit.lean` and the walk `D/Edit.lean`. `verify --max-rounds N` bounds a run: the proposals no round
+  decided by then are `unverified`, never dropped (step 13). `verify` reports each build on its standard error as it
+  ends (section Output), so that a long run shows its rounds, their times and their cones. `apply` writes through
   temporary files no other file has the name of, never through a link, keeps each target's mode and owner, and keeps a
   journal from which a run after an interrupted apply puts the tree back (VerifyRedTeam's cases 74, 75, 76 and 70).
   New section: Threat model.
@@ -114,8 +115,9 @@ each proposal by building. It has three steps:
   [--out <report.json>] [--report-only]` runs one analysis over all read sets and the header graph, and writes the
   report: the proposals.
 - `lake usage-imports verify --manifest <manifest.json> --report <report.json> --out <verify.json>
-  [--plant <module>] [<target> ...]` builds the Lake workspace it runs in with and without the report's proposals,
-  compares every output, and writes which proposals hold, with the digests of every module it built.
+  [--plant <module>] [--max-rounds <n>] [<target> ...]` builds the Lake workspace it runs in with and without the
+  report's proposals, compares every output, and writes which proposals hold, with the digests of every module it
+  built.
 
 `project` and `analyze` read records only: they read no `.olean` of the analyzed tree and run no build. Their
 proposals are candidates; `verify` is the check that a proposal changes nothing the build produces but the edited
@@ -134,7 +136,7 @@ string. Every path is used as given (relative paths resolve against the working 
 | `project` | every module of the chunk projected | (never) | missing, invalid or stale evidence, or a bad manifest or argument |
 | `analyze` | every analyzed module is clean | findings: some module has a removal or a replacement | missing, invalid, stale or incomplete evidence, an analyzed module-system file, or a bad manifest or argument |
 | `analyze --report-only` | clean, or findings | (never) | as `analyze` |
-| `verify` | every proposal verified | some proposal dropped: a file differed, or a build failed | a bad manifest, report or argument; two rows of one module; a source a proposal edits with another name; a module of the report that the workspace does not build; a failed build without the proposals; a build that leaves a process running, or no process containment; an edited source that does not read back as written; a compile environment that differs from the baseline's; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a file that changed after the last snapshot; a planted difference not seen (`--plant`) |
+| `verify` | every proposal verified | some proposal dropped (a file differed, or a build failed), or left `unverified` by `--max-rounds` | a bad manifest, report or argument; two rows of one module; a source a proposal edits with another name; a module of the report that the workspace does not build; a failed build without the proposals; a build that leaves a process running, or no process containment; an edited source that does not read back as written; a compile environment that differs from the baseline's; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a file that changed after the last snapshot; a planted difference not seen (`--plant`) |
 | `apply` | every verified patch written | (never) | a verification with errors; a recorded input that changed; a file that is not the source `verify` edited, or that cannot be written; a patch that does not give the source `verify` built; a target that does not read back as the source `verify` certified |
 
 Any error of the command itself (an unreadable file, a malformed manifest, an unknown option) also exits 2, never 1.
@@ -572,6 +574,11 @@ verified (exit 2, naming the module, before anything is written).
     line, `theorem usageImportsPlanted : True := trivial`. Its proposal must be dropped in that round for a difference
     in its own outputs; if it is not, the comparison could not see a difference it had to see: invalid (exit 2). The
     plant changes what the round blames, so a run with `--plant` is a control run of its own, not a verification.
+13. `--max-rounds <n>` (at least 1) bounds a run: before each round, when `n` rounds have run, every candidate still
+    in the queue is `unverified`, with the reason "the round cap (--max-rounds n) was reached before a round decided
+    it", and so is every replacement not yet tried (in the plain removals' phase, every row's replacement). An
+    `unverified` proposal is never dropped and carries no patch; the proposals verified so far keep their patches. The
+    restored build and the final read run as without the cap. Without it, the rounds end as step 8 says.
 
 The build graph gives the cone and the blame: an importer of an edited module that the manifest leaves out, or that
 only another library's or an executable's root reaches, is built and compared all the same (the Lake tests
@@ -633,8 +640,8 @@ halves` when nothing named a candidate (step 8). The verification file is writte
  "errors": []}
 ```
 
-- `status`: `verified` (exit 0), `dropped` (exit 1), or `invalid` (exit 2: an error, or a row with an `invalid`
-  proposal).
+- `status`: `verified` (exit 0), `dropped` (exit 1: some proposal dropped), `unverified` (exit 1: none dropped, and
+  some left `unverified` by `--max-rounds`), or `invalid` (exit 2: an error, or a row with an `invalid` proposal).
 - `githash`: `Lean.githash` of the toolchain `verify` runs under, which built everything it compares.
 - `source`: the workspace's root directory (its real path), its git `HEAD` commit (`null` outside a git repository),
   and whether its tracked files differed from that commit when `verify` began (`git diff HEAD`). A pull request of a
@@ -664,10 +671,11 @@ halves` when nothing named a candidate (step 8). The verification file is writte
   kinds that differ, `missing` for an `.olean` the build did not write, and the candidates it blamed; or each other
   file, by `path`, and the candidates it blamed), `dropped`, `split` (whether the group was split in halves), and `ms`
   (as the baseline's).
-- `rows[]`: one per row of the report, in its order: `remove` and `replace` are each `verified`, `dropped`, `invalid`
-  or `none` (no such proposal); `reason` gives the first reason, or `null`; `patch` is `null` unless a proposal of the
-  row is verified, and then gives the file (relative to `source.dir`), the digests of its source before and after the
-  edit, the imports blanked (`remove`) and added (`add`), and each line the edit changed, before and after.
+- `rows[]`: one per row of the report, in its order: `remove` and `replace` are each `verified`, `dropped`, `invalid`,
+  `unverified` or `none` (no such proposal); `reason` gives the first reason, or `null`; `patch` is `null` unless a
+  proposal of the row is verified, and then gives the file (relative to `source.dir`), the digests of its source before
+  and after the edit, the imports blanked (`remove`) and added (`add`), and each line the edit changed, before and
+  after.
 - `determinism`: `build`, the first nonzero exit of a build that repeated another (0 when every repeat held), and
   `differ`, each module (`name`, `outputs`) or other file (`path`) that differed between two builds of the same
   sources, with `when`: `baseline`, `round <n>` or `restored`.
