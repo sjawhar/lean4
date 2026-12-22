@@ -6,6 +6,7 @@ module
 prelude
 public import Lean.Data.Json.FromToJson
 public import Std.Data.HashMap.Basic
+public import Std.Data.HashSet.Basic
 import Init.System.IO
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
@@ -137,14 +138,31 @@ def keyedByToolchain (roots realRoots : Array String) (dirs : IO.Ref (Std.HashMa
   return realRoots.any (isUnder · real)
 
 /--
+Whether the record leaves out `entry` by the handed rule (`lean --reads-handed`, a compile on the build service): a load
+in the header phase only (`h`) of one of `handed`, the import artifacts the request handed the action (the setup's
+`importArts`, normalized against the working directory), that allocated nothing and read no varied bytes: an existence
+check, or an open, `mmap`, `digest`, `dlopen` or `exec` that reached an object. Lake keys such a load on the service by
+its name alone (`Lake.ModuleReads.classify`: the input root holds a handed name's bytes by their digest, which the
+action's key holds); locally the load stays in the record, which Lake checks against the object it hashed.
+-/
+def keyedAsHanded (handed : Std.HashSet String) (entry : Array String) : Bool :=
+  entry[2]? == some "h" && entry[6]? != some "1" && entry[7]? != some "varied" &&
+    (match entry[1]?.getD "" with
+     | "exists" => true
+     | "open" | "mmap" | "digest" | "dlopen" | "exec" => !(entry[4]?.getD "").isEmpty
+     | _ => false) &&
+    (normalizePath (entry[0]?.getD "")).any handed.contains
+
+/--
 A planted defect of the record's filter, for its tests' controls (`LEAN_READ_RECORD_PLANT`), never set in a real
 build: `toolchain` leaves out every observation under the toolchain; `prefix` leaves out each observation of an
 operation of `toolchainKeyedOps` whose spelling begins with the record's `sysroot` or `libDir`, as written, without
 normalizing it or reading its real path; `root` also leaves out the first observation under the working directory that
-the filter keeps.
+the filter keeps; `handedLocal` applies the handed rule (`keyedAsHanded`) to a compile that `lean --reads-handed` did
+not ask it for (a local one), and does not say so in `filtered`.
 -/
 inductive Plant where
-  | none | toolchain | «prefix» | root
+  | none | toolchain | «prefix» | root | handedLocal
   deriving BEq
 
 /-- The planted defect `LEAN_READ_RECORD_PLANT` names (`Plant`). -/
@@ -153,16 +171,19 @@ def Plant.ofEnv (v : Option String) : Plant :=
   | some "toolchain" => .toolchain
   | some "prefix" => .prefix
   | some "root" => .root
+  | some "handed-local" => .handedLocal
   | _ => .none
 
 /--
 The observations `reads` of a record whose working directory is `cwd` and whose toolchain is `sysroot` and `libDir`,
-less those it leaves out (`keyedByToolchain`), in their order; with a planted defect (`Plant`), less others too. With
-them, the record's directory fields under which it left observations out, in the order `libDir`, `sysroot`: an
-observation under the `libDir` (its spelling, normalized) counts under the `libDir`, any other under the `sysroot`.
+less those it leaves out (`keyedByToolchain`, and with `handed?`, the import artifacts the request handed a compile on
+the build service, `keyedAsHanded`), in their order; with a planted defect (`Plant`), less others too. With them, the
+fields under which it left observations out (`filtered`), in the order `libDir`, `sysroot`, `handed`: an observation
+under the `libDir` (its spelling, normalized) counts under the `libDir`, any other of the toolchain under the
+`sysroot`; `handed` is listed whenever `handed?` is given.
 -/
-def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (plant := Plant.none) :
-    IO (Array (Array String) × Array String) := do
+def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (plant := Plant.none)
+    (handed? : Option (Std.HashSet String) := none) : IO (Array (Array String) × Array String) := do
   let roots := #[sysroot, libDir].filterMap normalizePath
   let realRoots ← #[sysroot, libDir].filterMapM fun (d : String) =>
     return (← (IO.FS.realPath (System.FilePath.mk d)).toBaseIO).toOption.bind fun r => normalizePath r.toString
@@ -173,6 +194,8 @@ def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (
   let mut underSys := false
   for e in reads do
     let spelling := e[0]?.getD ""
+    if let some handed := handed? then
+      if keyedAsHanded handed e then continue
     let drop ← match plant with
       | .toolchain => pure ((normalizePath spelling).any fun p => roots.any (isUnder · p))
       | .prefix => pure (toolchainKeyedOps.contains (e[1]?.getD "") &&
@@ -182,7 +205,8 @@ def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (
       if (lib?.bind fun l => (normalizePath spelling).map (isUnder l)).getD false then underLib := true
       else underSys := true
     else kept := kept.push e
-  let filtered := (if underLib then #["libDir"] else #[]) ++ (if underSys then #["sysroot"] else #[])
+  let filtered := (if underLib then #["libDir"] else #[]) ++ (if underSys then #["sysroot"] else #[]) ++
+    (if handed?.isSome && plant != .handedLocal then #["handed"] else #[])
   if plant != .root then return (kept, filtered)
   let some root := normalizePath cwd | return (kept, filtered)
   match kept.findIdx? fun e => (normalizePath (e[0]?.getD "")).any (isUnder root ·) with
@@ -193,21 +217,29 @@ def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (
 Writes the read record so far to `file`: `{"version": version, "cwd": …, "sysroot": …, "libDir": …, "filtered":
 [field, …], "reads": [[spelling, op, phases, state, dev, ino, created, read], …]}`, with the working directory (on the
 build service, the action's input root) and the toolchain directory and library directory this `lean` runs from
-(`getBuildDir`, `getLibDir`), less the observations that the toolchain's identity determines (`filterEntries`), and the
-fields of the directories it left observations out under (`filtered`, a subset of `libDir` and `sysroot`); with
-`LEAN_READ_RECORD_FULL=1`, every observation and an empty `filtered`, for the check that compares Lake's verdict on
-both (`LAKE_READS_CHECK`). The observations are taken first, so that the writer's own lookups (`getBuildDir` takes the
-real path of `lean`'s directory) are not among them.
+(`getBuildDir`, `getLibDir`), less the observations that the toolchain's identity determines (`filterEntries`), and,
+with `handed` (`lean --reads-handed`, a compile on the build service), the header loads of the import artifacts the
+request handed, `imports` (the setup's `importArts`, `keyedAsHanded`), with the fields of what it left out
+(`filtered`: `libDir`, `sysroot`, `handed`); with `LEAN_READ_RECORD_FULL=1`, every observation and an empty
+`filtered`, for the check that compares Lake's verdict on both (`LAKE_READS_CHECK`). The observations are taken first,
+so that the writer's own lookups (`getBuildDir` takes the real path of `lean`'s directory) are not among them.
 -/
-def write (file : System.FilePath) : IO Unit := do
+def write (file : System.FilePath) (imports : Array System.FilePath := #[]) (handed := false) : IO Unit := do
   let reads ← take
   let sysroot ← getBuildDir
   let libDir ← getLibDir sysroot
   let cwd ← IO.currentDir
   let full := (← IO.getEnv "LEAN_READ_RECORD_FULL") == some "1"
   let plant := Plant.ofEnv (← IO.getEnv "LEAN_READ_RECORD_PLANT")
+  -- The planted defect applies the handed rule to a compile that did not ask for it (`Plant.handedLocal`)
+  let handedSet? := if handed || plant == .handedLocal then
+      some <| imports.foldl (init := ({} : Std.HashSet String)) fun s p =>
+        match normalizePath (if p.isAbsolute then p else cwd / p).toString with
+        | some n => s.insert n
+        | none => s
+    else none
   let (reads, filtered) ← if full then pure (reads, (#[] : Array String)) else
-    filterEntries cwd.toString sysroot.toString libDir.toString reads plant
+    filterEntries cwd.toString sysroot.toString libDir.toString reads plant handedSet?
   IO.FS.writeFile file <| Json.compress <| Json.mkObj
     [("version", toJson version), ("cwd", toJson cwd.toString), ("sysroot", toJson sysroot.toString),
      ("libDir", toJson libDir.toString), ("filtered", toJson filtered), ("reads", toJson reads)]

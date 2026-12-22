@@ -3605,8 +3605,10 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   if hasLLVM then
     argv := argv ++ #["-b", bcRel]
   -- Every compile writes its read record, as a local one does (`Module.buildLean`): at a fixed name in the input root, a
-  -- declared output (`serviceReadsName`)
-  argv := argv ++ #["--setup", "setup.json", "--json", s!"--reads={serviceReadsName}"]
+  -- declared output (`serviceReadsName`). The record leaves out the header's loads of the import artifacts the
+  -- request hands (`--reads-handed`, the setup's `importArts`): the action's input digests hold their bytes, and Lake
+  -- keys such a load by its name (`ModuleReads.classify`)
+  argv := argv ++ #["--setup", "setup.json", "--json", s!"--reads={serviceReadsName}", "--reads-handed"]
   let mut outs := #[oleanRel, ileanRel]
   if presetup.isModule then
     outs := outs ++ #[remoteLibPath mod "olean.server", remoteLibPath mod "olean.private"]

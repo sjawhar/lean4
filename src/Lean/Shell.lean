@@ -142,6 +142,8 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "  -i, --i=iname          create ilean file"
   out.putStrLn    "      --usage=file       with -o, add usage-cutoff digests to the olean and write its sidecar to file"
   out.putStrLn    "      --reads=file       write the paths the compile read through Lean's file functions to file"
+  out.putStrLn    "      --reads-handed     with --reads and --setup, on a build service: leave out the header's loads"
+  out.putStrLn    "                         of the setup's import artifacts, which the action's input digests hold"
   out.putStrLn    "  -c, --c=fname          name of the C output file"
   out.putStrLn    "  -b, --bc=fname         name of the LLVM bitcode file"
   out.putStrLn    "      --stdin            take input from stdin"
@@ -234,6 +236,7 @@ structure ShellOptions where
   oleanFileName? : Option System.FilePath := none
   usageFileName? : Option System.FilePath := none
   readsFileName? : Option System.FilePath := none
+  readsHanded : Bool := false
   ileanFileName? : Option System.FilePath := none
   cFileName? : Option System.FilePath := none
   bcFileName? : Option System.FilePath := none
@@ -349,6 +352,8 @@ def ShellOptions.process (opts : ShellOptions)
     return {opts with usageFileName? := ← checkOptArg "U" optArg?}
   | 'K' => -- `--reads=file`
     return {opts with readsFileName? := ← checkOptArg "K" optArg?}
+  | 'X' => -- `--reads-handed`
+    return {opts with readsHanded := true}
   | 'R' => -- `-R, --root=dir`
     let arg ← checkOptArg "R" optArg?
     let forwardedArgs := opts.forwardedArgs.push s!"-R{arg}"
@@ -575,7 +580,10 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     (usageFileName? := opts.usageFileName?)
     (codegen := codegen)
   if let some readsFileName := opts.readsFileName? then
-    ReadRecord.write readsFileName
+    -- The import artifacts the setup names: on a build service (`--reads-handed`), the names the request handed
+    let imports := setup?.map fun setup =>
+      setup.importArts.toList.foldl (fun ps (_, arts) => ps ++ arts.toArrays.flatten) (#[] : Array System.FilePath)
+    ReadRecord.write readsFileName (imports.getD #[]) opts.readsHanded
   if let some env := env? then
     if opts.run then
       return ← runMain env opts.leanOpts args
