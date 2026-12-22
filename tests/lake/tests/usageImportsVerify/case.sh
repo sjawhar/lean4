@@ -311,6 +311,27 @@ duplicate-rows)
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
+# Bisection: an executable links T.Edit, so dropping T.Edit's import of T.Spare changes its binary, a file no module
+# owns; dropping T.Other's import of T.Spare changes nothing. The round of both fails on the binary; `verify` must
+# split it and verify T.Other alone
+bisect)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  printf 'import T.Edit\ndef main : IO Unit := IO.println editVal\n' > Main.lean
+  toml
+  printf '[[lean_exe]]\nname = "app"\nroot = "Main"\n' >> lakefile.toml
+  test_run build T app
+  test_cmd $FIX chunk chunk.json Main T.Base T.Edit T.Other T.Spare
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other Main T.Base T.Edit T.Other T.Spare
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  test_cmd $FIX expect report.json findings 2 'T.Edit remove=T.Spare keep=Lean/*/*,T.Base/T.Base/read' \
+    'T.Other remove=T.Spare keep=T.Base/T.Base/read'
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped' 'T.Other remove=verified' determinism=ok
+  test_cmd grep -F 'bin/app' verify.json
+  ;;
+
 *)
   echo "unknown case $NAME"
   exit 1

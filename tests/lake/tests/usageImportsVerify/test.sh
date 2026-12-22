@@ -8,8 +8,10 @@ source ../common.sh
 ./clean.sh
 mkdir work
 
-CASES="executable glob-excluded omitted-root-import unbuilt-consumer custom-target module-facet diagnostics"
-CASES="$CASES file-output environment determinism patch mtime duplicate-rows"
+# CASES, when set (the fast loop's `CASES=`), runs only those cases
+ALL="executable glob-excluded omitted-root-import unbuilt-consumer custom-target module-facet diagnostics"
+ALL="$ALL file-output environment determinism patch mtime duplicate-rows bisect"
+CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do
   if bash ./case.sh "$c" > "work/$c.log" 2>&1; then
