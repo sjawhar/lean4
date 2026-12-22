@@ -214,6 +214,29 @@ printf 'import T.A\nimport T.D\ndef b := a + 1\n' > T/B.lean
 seta3 4
 step usedbody T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.declaration=a \
   T/B:site.cause=used-body T/B:site.recorders=kernel
+# 10h. A construct whose syntax kind holds a comma (machcsl's `path_inventory%` is
+# `Firmware.Draft.PathInventory.«termPath_inventory%_[_,,]»`) round-trips: E reads A's header through the term
+# `hdr% a`, of kind `«hdr,kind»`, and through `#eval`; A gains a declaration, so E's decision refuses at `read-header`
+# on A and names both constructs, each a kind name (a component array), not one string joined with commas
+cat > T/E.lean <<'EOF'
+import Lean
+import T.A
+open Lean Elab Term
+syntax (name := «hdr,kind») "hdr% " ident : term
+@[term_elab «hdr,kind»] def elabHdr : TermElab := fun stx _ => do
+  let env ← getEnv
+  let some i := env.getModuleIdx? stx[1].getId | throwError "missing {stx[1].getId}"
+  return mkNatLit env.header.moduleData[i]!.constNames.size
+def e : Nat := hdr% T.A
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
+  logInfo m!"names: {env.header.moduleData[i]!.constNames.size}"
+EOF
+"$LAKE" build > settle5.out 2>&1 || { echo "--- settle5: build failed"; cat settle5.out; }
+printf "def a := 4\ndef a2 := 5\n$atail" > T/A.lean
+step commakind T/A:terminal=compiled T/E:attempt=compile@trace T/E:site.rule=read-header T/E:site.module=T/A \
+  'T/E:site.construct=[["Lean","Parser","Command","eval"],["hdr,kind"]]'
 
 # 11. `--fail-fast` (the fixture of failFastImport): Fail's compile fails, and the cancellation token stops Importer,
 # whose import Slow waits on a target that finishes only once the build is canceled: Importer is blocked, "stopped
