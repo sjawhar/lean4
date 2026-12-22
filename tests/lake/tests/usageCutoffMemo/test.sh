@@ -3,11 +3,13 @@ source ../common.sh
 # The usage cutoff's once-per-build memo (`BuildContext.usageMemo`): within one build, the checks take a closure
 # module under the root package's directory as the build first bound it, as Lake takes every other file once per
 # build; the next build reads it again. A hook outside Lake writes a real build of other sources over a closure
-# module's outputs while a build is held, and the importer is decided after that write, in the same build: the build
-# keeps it against what it bound first. An edit then sends the importer to its check, and the next build compiles
-# it, with the result of a build from scratch. The control, a planted Lake that keeps the memo across builds
-# (`LAKE_USAGE_MEMO_PLANT`), keeps the importer in the next build too, and the check fails on it. With the rewritten
-# module a `module` file, the held build reads its provided names from its files and compiles the importer.
+# module's outputs while a build is held, and the importer is decided after that write, in the same build. The
+# binding the memo holds names the module's importer views by their digest (`.usekey` version 28), and the hook
+# replaced them: the decision finds no view of the module and compiles the importer, with the result of a build from
+# scratch, as does the next build. The control, a planted Lake that keeps the memo, and a copy of the module's records,
+# across builds (`LAKE_USAGE_MEMO_PLANT`), keeps the importer in the held build and in the next one, and the check fails
+# on it. With the rewritten module a `module` file, the held build reads its provided names from its files and
+# compiles the importer.
 ./clean.sh
 mkdir -p work && cd work
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_TRACE LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_USAGE_MEMO_PLANT
@@ -72,15 +74,6 @@ held_build() {
   wait $pid && rc=0 || rc=$?
   cat held.out
 }
-# kept_stale -- in the held build (`held.out`), `P.Slow`'s compile bound `P.D` before the hook and the memo kept that
-# binding; `P.M`'s check, which comes after the hook, took it and kept `P.M`: the stale keep happened in that build
-kept_stale() {
-  test_exp $rc = 0
-  match_text "usage cutoff: memo bind P.D" held.out
-  match_text "usage cutoff: memo taken P.D" held.out
-  match_text "usage cutoff: decision P.M: upToDate" held.out
-  match_text "Replayed P.M" held.out
-}
 # next_build_compiles DIR -- the next build, after an edit to `P.E` that sends `P.M` to its check, compiles `P.M`
 # against the `P.D` on disk (`sharedValue := 3`): its proof fails, as it does from scratch, and `P.M` is not kept
 next_build_compiles() {
@@ -105,11 +98,12 @@ scenario() {
   test_run -d alt build P.D
 
   # The case with this Lake. The held build decides `P.M` after the hook (`P.M` imports `P.Slow`, which holds the
-  # build until the hook is done). For an ordinary `P.D` it keeps `P.M` against the `P.D` it bound before the hook:
-  # the stale keep happens in that build, and the next build compiles it. For a `module` file the memo holds `P.D`'s
-  # artifact hashes, which `P.Slow`'s key takes (Lean's part of it hashes no import's files, format 4), but `P.M`'s
-  # check reads the parts of `P.D` that its key pins again, which the hook changed: the held build compiles `P.M`,
-  # whose proof fails against the hook's `P.D`, as does the next build.
+  # build until the hook is done). For an ordinary `P.D` the memo holds the key of the `P.D` it bound before the hook,
+  # but `P.M`'s check reads `P.D`'s view from the views record that key names (`.usekey` version 28,
+  # `doc/dev/usekey.md`), which the hook replaced: it finds no view of `P.D` and compiles `P.M`, whose proof fails
+  # against the hook's `P.D`, as does the next build. For a `module` file the memo holds `P.D`'s artifact hashes, which
+  # `P.Slow`'s key takes (Lean's part of it hashes no import's files, format 4), but `P.M`'s check reads the parts of
+  # `P.D` that its key pins again, which the hook changed: the held build compiles `P.M` too.
   mkpkg t
   touch "$GATES/release"
   test_run -d t build P.R
@@ -122,15 +116,21 @@ scenario() {
     no_match_text "Replayed P.M" held.out
     test_cmd next_build_fails t
   else
-    kept_stale
-    test_cmd next_build_compiles t
+    test_exp $rc = 1
+    match_text "usage cutoff: memo bind P.D" held.out
+    match_text "usage cutoff: memo taken P.D" held.out
+    match_pat 'usage cutoff: P\.D: no view: .*D\.usekeyviews: no views record with the digest its key names' held.out
+    match_text "usage cutoff: decision P.M: compile" held.out
+    no_match_text "Replayed P.M" held.out
+    test_cmd next_build_fails t
   fi
   # from scratch: the same failure
   mkpkg fresh
   touch "$GATES/release"
   cp alt/P/D.lean fresh/P/D.lean
   test_status_out 1 "P/M.lean" -d fresh build P.R
-  # the control and the memo-off check need the stale keep, which only an ordinary `P.D` makes
+  # the control and the memo-off check need the stale keep, which only an ordinary `P.D` makes, and only where the
+  # memo's binding still reads the views it bound (the control's kept copy, `LAKE_USAGE_MEMO_PLANT`)
   if [ "$MODSYS" = 1 ]; then rm -f produced.out held.out; return; fi
 
   # The control: the same case with a Lake that keeps the memo across builds keeps `P.M` in the next build too, so

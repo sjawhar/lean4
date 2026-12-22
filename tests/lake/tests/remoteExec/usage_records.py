@@ -14,13 +14,16 @@ import sys
 PACKAGE = 'cutoff'
 REMOTE_LIB = f'lib/{PACKAGE}.0/'
 LEGACY = {'u', 'v', 'k'}
-KEY_FIELDS = {'version', 'usage', 'local', 'olean', 'modsys', 'pins', 'flat', 'closure', 'extra', 'importer', 'input', 'log'}
+KEY_FIELDS = {'version', 'usage', 'local', 'olean', 'modsys', 'pins', 'flat', 'closure', 'extra', 'importer', 'input', 'log',
+              'views'}
 # A `module` file's key also binds its `.olean.server` and `.olean.private` and its importers' exported view (LINUX-2693).
 MODULE_KEY_FIELDS = KEY_FIELDS | {'server', 'private', 'importerE'}
-# The compile's part of the usage key (`doc/dev/usekey-part.md`) and the compact record of its `.usage`
-# (`--usage-compact`): a service action's outputs at these fixed names in the input root, recorded under the same names
+# The compile's part of the usage key (`doc/dev/usekey-part.md`), the compact record of its `.usage`
+# (`--usage-compact`) and the key's importer views (`--usekey-views`, `doc/dev/usekey.md`): a service action's outputs
+# at these fixed names in the input root, recorded under the same names
 USEKEY_PART = 'usekey.part'
 USAGE_COMPACT = 'usage.compact'
+USEKEY_VIEWS = 'usekey.views'
 
 
 def read_json(path):
@@ -69,29 +72,32 @@ def check_requests(log, tree, enabled, inventory):
         out = REMOTE_LIB + rel
         argv, outputs = req['argv'], req['outputs']
         usage = [arg for arg in argv if arg.startswith('--usage=')]
-        usekey = [arg for arg in argv if arg.startswith('--usekey')]
+        usekey = [arg for arg in argv if arg.startswith('--usekey=')]
         compact = [arg for arg in argv if arg.startswith('--usage-compact')]
+        views = [arg for arg in argv if arg.startswith('--usekey-views')]
         records = {name for name in outputs if name.endswith(('.usage', '.resolved'))}
         files = [file for file in req['files'] if file['rel'] in (source, pkg_source)]
         inputs = [item for item in req['inputs'] if item['rel'] in (source, pkg_source)]
         source_bytes = (tree / f'{rel}.lean').read_bytes()
         if enabled:
             assert usage == [f'--usage={out}.usage'], (target, 'missing --usage', argv)
-            # Lean's part of the usage key and the compact record of the `.usage` (`doc/dev/usekey-part.md`), right
-            # after `--usage`, at fixed names in the input root, both declared outputs
+            # Lean's part of the usage key, the compact record of the `.usage` and the key's importer views
+            # (`doc/dev/usekey-part.md`), right after `--usage`, at fixed names in the input root, declared outputs
             assert usekey == [f'--usekey={USEKEY_PART}'] and compact == [f'--usage-compact={USAGE_COMPACT}'] and \
-                argv[argv.index(usage[0]) + 1:argv.index(usage[0]) + 3] == usekey + compact, \
-                (target, 'missing --usekey and --usage-compact after --usage', argv)
+                views == [f'--usekey-views={USEKEY_VIEWS}'] and \
+                argv[argv.index(usage[0]) + 1:argv.index(usage[0]) + 4] == usekey + compact + views, \
+                (target, 'missing --usekey, --usage-compact and --usekey-views after --usage', argv)
             assert records == {out + '.usage', out + '.resolved'} and USEKEY_PART in outputs and \
-                USAGE_COMPACT in outputs, (target, outputs)
+                USAGE_COMPACT in outputs and USEKEY_VIEWS in outputs, (target, outputs)
             assert [{k: v for k, v in file.items() if k != 'path'} for file in files] == \
                 [{'rel': r, 'contents': source_bytes.decode('utf-8')} for r in (source, pkg_source)], (target, files)
             assert os.path.samefile(files[0]['path'], tree / f'{rel}.lean'), (target, files)
             assert 'path' not in files[1], (target, files)
             assert not inputs, (target, inputs)
         else:
-            assert not usage and not usekey and not compact and not records and USEKEY_PART not in outputs and \
-                USAGE_COMPACT not in outputs and not files, (target, req)
+            assert not usage and not usekey and not compact and not views and not records and \
+                USEKEY_PART not in outputs and USAGE_COMPACT not in outputs and USEKEY_VIEWS not in outputs and \
+                not files, (target, req)
             assert [item['rel'] for item in inputs] == [source, pkg_source], (target, inputs)
             assert req['inputs'][:2] == inputs, (target, req['inputs'][:2])
             for item in inputs:
@@ -124,7 +130,7 @@ def service_record(actions, cas, target, base, parts):
         if rel == 'reads.json':
             actual['reads'] = {'digest': output['digest'], 'executable': output['executable']}
             continue
-        if rel in (USEKEY_PART, USAGE_COMPACT):
+        if rel in (USEKEY_PART, USAGE_COMPACT, USEKEY_VIEWS):
             actual[rel] = {'digest': output['digest'], 'executable': output['executable']}
             continue
         # Separate the module path from the extension, which may itself contain a dot.
@@ -251,6 +257,17 @@ def record_fetches(log, tree, modules, exts=('usage', 'resolved')):
             print(f'{target} {ext} eager={hits.count(True)} fetched={hits.count(False)}')
 
 
+def view_bytes(log, tree, modules):
+    """Print how many files, and how many bytes, of the fake's `materialize` requests in LOG were the importer views of
+    MODULES (`usekey.views`, `doc/dev/usekey.md`, by the digests of the service records of the modules' traces), whether
+    written with the module's outputs or fetched by digest: `views files=<n> bytes=<b>`."""
+    files = materialized_files(log)
+    digests = {read_json(stem(tree, t).with_suffix('.trace'))['remote']['outputs']['usekey.views']['digest']
+               for t in modules}
+    hits = [item for item in files if item['digest'] in digests]
+    print(f'views files={len(hits)} bytes={sum(int(item["digest"].split("/")[1]) for item in hits)}')
+
+
 def key_part(log):
     """`yes` if a module's `run` in LOG declares the compile's part of the usage key (`usekey.part`) as an output."""
     print('yes' if any('usekey.part' in req['outputs'] for req in runs(log)) else 'no')
@@ -281,6 +298,9 @@ def main():
             args = args[1:]
         log, tree, *modules = args
         record_fetches(Path(log), Path(tree), modules, exts)
+    elif command == 'view-bytes':
+        log, tree, *modules = args
+        view_bytes(Path(log), Path(tree), modules)
     elif command == 'key-part':
         key_part(Path(args[0]))
     else:

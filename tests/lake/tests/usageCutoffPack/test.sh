@@ -43,13 +43,13 @@ rebuilds_c() {
   match_text "Built P.C" produced.out
   no_match_text "Replayed P.C" produced.out
 }
-# packs DIR -- each module of DIR has one usage-cutoff record file, its pack, which holds a `.usekey`, a `.usage` and
-# a `.resolved`, with no loose record and no `.hash` file beside it
+# packs DIR -- each module of DIR has one usage-cutoff record file, its pack, which holds a `.usekey`, its importer
+# views, a `.usage` and a `.resolved`, with no loose record and no `.hash` file beside it
 packs() {
   local m part
   for m in $MODS; do
     usepack_alone "$1/$OUT/$m"
-    for part in k u v; do test_cmd usepack_has "$1/$OUT/$m.usepack" $part; done
+    for part in k w u v; do test_cmd usepack_has "$1/$OUT/$m.usepack" $part; done
   done
 }
 # nfiles DIR MOD -- the number of files of MOD in DIR's `.lake/build/lib/lean/P`
@@ -95,9 +95,9 @@ packart() {
   usepack_alone "on2/$OUT/B"
 )
 
-# (b) The layout before packs is still read: a tree built with the cutoff on whose packs are each turned back into the
-# three files (`.usekey`, `.usage`, `.resolved`). After the proof edit, `P.C` is still skipped, on its files, and
-# `P.B`, which compiled, now has a pack; `P.C`, which did not compile, keeps its files.
+# (b) The layout before packs is still read: a tree built with the cutoff on whose packs are each turned back into
+# loose files (`.usekey`, `.usekeyviews`, `.usage`, `.resolved`). After the proof edit, `P.C` is still skipped, on its
+# files, and `P.B`, which compiled, now has a pack; `P.C`, which did not compile, keeps its files.
 (
   export LAKE_CACHE_DIR="$PWD/cache-b" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   mkpkg old
@@ -106,6 +106,7 @@ packart() {
   for m in $MODS; do
     p="old/$OUT/$m.usepack"
     usepack_part "$p" k > "old/$OUT/$m.usekey"
+    usepack_part "$p" w > "old/$OUT/$m.usekeyviews"
     usepack_part "$p" u > "old/$OUT/$m.usage"
     usepack_part "$p" v > "old/$OUT/$m.resolved"
     test_cmd rm -f "$p"
@@ -113,7 +114,7 @@ packart() {
   skips_c old
   usepack_alone "old/$OUT/B"
   test_exp ! -e "old/$OUT/C.usepack"
-  for ext in usekey usage resolved; do test_exp -f "old/$OUT/C.$ext"; done
+  for ext in usekey usekeyviews usage resolved; do test_exp -f "old/$OUT/C.$ext"; done
 )
 
 # (c) A pack this Lake cannot read: in a fresh tree built with the cutoff on, one byte of `P.C`'s `.usage` part
@@ -139,9 +140,10 @@ for damage in flip cut huge big v1 kref; do
   size=$(wc -c < "$p")
   case $damage in
     flip)
-      # the first byte of the `.usage` part: after the header line and its newline, and the `.usekey` part
+      # the first byte of the `.usage` part: after the header line and its newline, the `.usekey` part and the views
+      w=$(usepack_part "$p" w | wc -c)
       cat "$p" > bad.tmp
-      printf '\377' | dd of=bad.tmp bs=1 seek=$(( ${#header} + k + 1 )) conv=notrunc status=none
+      printf '\377' | dd of=bad.tmp bs=1 seek=$(( ${#header} + k + w + 1 )) conv=notrunc status=none
       test_exp "$(wc -c < bad.tmp)" = "$size"
       ;;
     cut) head -c $((size - 1)) "$p" > bad.tmp;;
@@ -151,15 +153,16 @@ for damage in flip cut huge big v1 kref; do
       # the header line and the `.usekey` part, then a hole up to the size, under a header whose `.usage` length (9
       # digits) makes its lengths add up to that size
       u=${header#* u=} u=${u%%:*}
+      w=$(usepack_part "$p" w | wc -c)
       v=$(usepack_part "$p" v | wc -c)
       bigsize=$((256 * 1024 * 1024 + 1))
-      bigu=$((bigsize - (${#header} - ${#u} + 9 + 1) - k - v))
+      bigu=$((bigsize - (${#header} - ${#u} + 9 + 1) - k - w - v))
       test_exp ${#bigu} = 9
       { printf '%s\n' "${header/ u=$u:/ u=$bigu:}"; usepack_part "$p" k; } > bad.tmp
       dd if=/dev/null of=bad.tmp bs=1 seek=$bigsize status=none
       test_exp "$(wc -c < bad.tmp)" = "$bigsize"
       ;;
-    v1) sed '1s/^lake-usepack 2 /lake-usepack 1 /' "$p" > bad.tmp
+    v1) sed '1s/^lake-usepack 3 /lake-usepack 1 /' "$p" > bad.tmp
       test_cmd_out 'lake-usepack 1 k=' head -n 1 bad.tmp;;
     kref)
       # the `.usekey` part dropped from the bytes, and named by the digest of its blob instead
@@ -200,11 +203,11 @@ max=$((256 * 1024 * 1024))
 # mkbig FILE SIZE -- such a pack of SIZE bytes
 mkbig() {
   local f=$1 size=$2 hl u ud
-  hl=$(( $(printf 'lake-usepack 2 k=%s:%s u=123456789:%s v=-' "$k" "$kd" "$kd" | wc -c) + 1 ))
+  hl=$(( $(printf 'lake-usepack 3 k=%s:%s w=- u=123456789:%s v=-' "$k" "$kd" "$kd" | wc -c) + 1 ))
   u=$((size - hl - k))
   test_exp ${#u} = 9
   ud=$(head -c "$u" /dev/zero | sha256sum | cut -c1-32)
-  { printf 'lake-usepack 2 k=%s:%s u=%s:%s v=-\n' "$k" "$kd" "$u" "$ud"; cat reader/key; } > "$f"
+  { printf 'lake-usepack 3 k=%s:%s w=- u=%s:%s v=-\n' "$k" "$kd" "$u" "$ud"; cat reader/key; } > "$f"
   dd if=/dev/null of="$f" bs=1 seek="$size" status=none
   test_exp "$(( $(wc -c < "$f") ))" = "$size"
 }
@@ -212,7 +215,7 @@ mkbig reader/big.usepack $((max + 1))
 mkbig reader/edge.usepack $max
 if [ "$(id -u)" != 0 ]; then
   test_cmd cp --sparse=always reader/big.usepack reader/locked-big.usepack
-  test_cmd usepack_write reader/locked-small.usepack reader/key - -
+  test_cmd usepack_write reader/locked-small.usepack reader/key - - -
   test_cmd chmod 000 reader/locked-big.usepack reader/locked-small.usepack
 fi
 test_out "ok" env lean ../reader.lean
