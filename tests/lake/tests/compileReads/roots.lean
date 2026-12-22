@@ -65,4 +65,9 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
   let r ← verdict dir real #[] wrapped (filtered? := some #["sysroot", "libDir"])
   check (!r.known) "a wrapped lean's record that left out observations under the sysroot: no key"
   check (r.first? == some (real, "toolchain")) "the verdict names the sysroot"
+  -- The header's loads of the handed import artifacts are left out only on the build service (`lean --reads-handed`):
+  -- a local record that says it left them out has no key, since Lake checks each against the object it hashed
+  let r ← verdict dir real #[] ranFrom (filtered? := some #["handed"])
+  check (!r.known) "a local record that left out the handed loads: no key"
+  check (r.first? == some ("handed", "filtered")) "the verdict names what the record left out"
   IO.println "ok"

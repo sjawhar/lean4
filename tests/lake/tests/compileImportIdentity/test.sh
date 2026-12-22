@@ -15,6 +15,8 @@
 # the compile opens is the build directory's, where the holds wait): a compile with no key publishes nothing, so in
 # `before` the next build cannot restore `T.Slow` from the cache under the key of the `D` it did not read (else GAP: a
 # stale success from the cache).
+# The control: a writer that leaves the header's loads of the handed import artifacts out of a local record
+# (`LEAN_READ_RECORD_PLANT=handed-local`) loses the before case.
 source ../common.sh
 ./clean.sh
 if [ "$(uname)" != Linux ]; then echo "SKIPPED: the runtime's hold is POSIX only"; exit 0; fi
@@ -116,4 +118,16 @@ ok=1
 for r in "${results[@]}"; do
   case "$r" in *"NO GAP") ;; *) ok=0 ;; esac
 done
+
+# The control: the header's loads of the handed import artifacts are what Lake checks against the object it hashed. A
+# writer that leaves them out of a local record (`LEAN_READ_RECORD_PLANT=handed-local`, which the build service's
+# `lean --reads-handed` does, without saying so in `filtered`) must lose the before case: a stale success (GAP).
+results=()
+# with the artifact cache off, as the case ran before the cache mode (the mode loop ends with it on)
+export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
+export LAKE_LEAN_ENV=LEAN_READ_RECORD_PLANT LEAN_READ_RECORD_PLANT=handed-local LAKE_USAGE_CUTOFF=0
+case_before handed-local
+unset LAKE_LEAN_ENV LEAN_READ_RECORD_PLANT
+echo "CONTROL: ${results[0]}"
+case "${results[0]}" in *": GAP"*) ;; *) ok=0; echo "FAILURE: the planted writer kept the before case" ;; esac
 [ "$ok" = 1 ]
