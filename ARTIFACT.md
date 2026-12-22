@@ -3,44 +3,64 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 17 (`.usage` version 21, the base's).
-- Commit built: `b33f67356e97cd2c33d1e907f7a80b1623adcc68` (sjawhar/lean4 `linux-2221/usage-imports`).
-- Lean core: as at the base, `59bd785f9649`. `git diff 59bd785f9649 b33f67356e97 -- src/Lean src/Init src/Std
+- Implements: INTERFACE.md Revision 18 (`.usage` version 21, the base's).
+- Commit built: `97595b0dd7490f2f9d1dce740e856b7b7c816a73` (sjawhar/lean4 `linux-2221/usage-imports`).
+- Lean core: as at the base, `59bd785f9649`. `git diff 59bd785f9649 97595b0dd749 -- src/Lean src/Init src/Std
   src/library src/runtime src/include src/util src/kernel tests/elab` is empty. The toolchain differs from the base's
   in Lake alone: `Lake.UsageSidecar` and its `parse?` are public, and the CLI has `lake usage-imports`.
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  - `gs://theorem-build-io/out/linux/release-integration/b33f67356e97cd2c33d1e907f7a80b1623adcc68/toolchains/usage-imports-main-kfr62-lxw66.tar.zst`,
-    generation `1797915116643040`, 1,042,279,493 bytes;
+  - `gs://theorem-build-io/out/linux/release-integration/97595b0dd7490f2f9d1dce740e856b7b7c816a73/toolchains/usage-imports-main-9kwqp-zmss6.tar.zst`,
+    generation `1797929595583124`, 1,043,339,831 bytes;
   - the same bytes under `in/`, which build Jobs can read:
-    `gs://theorem-build-io/in/linux/release-integration/b33f67356e97cd2c33d1e907f7a80b1623adcc68/toolchain-b33f67356e97-b2f81c79ff99.tar.zst`,
-    generation `1797915671592913`.
-  - SHA-256: `b2f81c79ff99ffcff065cbc3fe6f54bc2936c39f1b3b02107f5f013e9c77e7b0`.
-- `lean --githash`: `b33f67356e97cd2c33d1e907f7a80b1623adcc68`.
-- `lake --version`: `Lake version 5.0.0-src+b33f673 (Lean version 4.36.0)`.
-- Job: `usage-imports-main-kfr62` in `builds-linux`, 2026-12-22T04:41:00Z to 04:59:40Z: build exit 0 (release preset,
-  `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageCutoffFacts` exit 0. Result
-  archive:
-  `gs://theorem-build-io/out/linux/release-integration/b33f67356e97cd2c33d1e907f7a80b1623adcc68/build/usage-imports-main-kfr62-lxw66.tar.zst`.
+    `gs://theorem-build-io/in/linux/release-integration/97595b0dd7490f2f9d1dce740e856b7b7c816a73/toolchain-97595b0dd749-02a4e53c98b6.tar.zst`,
+    generation `1797929713110345`.
+  - SHA-256: `02a4e53c98b6acbab86d8c9058f7b03d146f313b00a6d47e9494346c989496af`.
+- `lean --githash`: `97595b0dd7490f2f9d1dce740e856b7b7c816a73`.
+- `lake --version`: `Lake version 5.0.0-src+97595b0 (Lean version 4.36.0)`.
+- Job: `usage-imports-main-9kwqp` in `builds-linux`, 2026-12-22T08:43:15Z to 08:56:27Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` exit
+  0. Result archive:
+  `gs://theorem-build-io/out/linux/release-integration/97595b0dd7490f2f9d1dce740e856b7b7c816a73/build/usage-imports-main-9kwqp-zmss6.tar.zst`.
 - Execution image:
   `us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:4b4df1a1537ae6f81b4ad664dfe7fbdbc6540f0464a93b0c0f217cc05a96f175`.
 
-What the Lake test `usageImports` shows on this toolchain: the tool's import discovery order equals
-`Lean.importModules`'s for Lean (2424 modules) and four fixture roots; for the red team's 23 readers
-(usage-imports-order-redteam.md) the filter keeps the import whose drop reverses two providers, and `verify` verifies
-every drop it proposes; `verify` verifies every proposal of the full fixture report (2 rounds), and drops what the
-filter proposes but the build refutes (T.GateImports and T.UseDeprecated, whose builds fail; T.GateCount, whose
-`.olean` and `.c` differ; T.ReplUse's replacement); a declaration planted in an edited module is seen; a build that does
-not repeat (T.Stamp) makes the run invalid.
+What the Lake tests show on this toolchain. `usageImports`: the tool's import discovery order equals
+`Lean.importModules`'s for Lean (2424 modules) and four fixture roots; `verify` verifies every drop the filter proposes
+for the order red team's 23 readers and every proposal of the full fixture report, drops what the build refutes
+(T.GateImports and T.UseDeprecated, whose builds fail; T.GateCount, whose `.olean` and `.c` differ; T.ReplUse's
+replacement), sees a declaration planted in an edited module, and finds T.Stamp's compile not repeating, which makes
+T.StampEdit's proposal `invalid`. `usageImportsVerify`, one workspace per attack of usage-imports-verify-redteam.md
+and two more: an executable's root, a module the globs leave out, an importer reached only through the root, an
+unbuilt consumer, a custom target, a module facet, a compile's messages, a file a compile writes, the environment
+record, a random number (invalid), the patch and `apply`, outputs whose modification times a target resets (with
+`sha256sum`, and with Lake's SHA-256 when `sha256sum` fails), two rows of one module (refused), and a round that an
+executable's binary fails, split so that the other proposal verifies.
 
-Red first, each test against the toolchain before its change, and the controls:
+Red first, each test against the toolchain before its change (fast-loop runs `/work/jobtpl-fast/runs/srv-12220753-128a66-N`):
 
-- `verify`'s `source` and `toolchain` (`bb491aa38bbb`): the tests fail against the toolchain of `64af0ed47527`, with no
-  `source` in the output (Job `usage-imports-archivetests-mcbht`).
-- The tool's discovery order, attribute givers and the deprecation case (`ba8a1e971537`): the tests fail against the
-  toolchain of `dbc7aa57f553`, which has no `discoveryOrder` (Job `usage-imports-archivetests-bjqgx`).
-- The removal control: scratch commit `45e76fbc6f70`, which judges each removal alone, fails `usageImports` at the
-  overlapping cut, T.Overlap (Job `usage-imports-main-2rkcb`).
-- Revision 16 and before: as the previous records of this file give them (`git log -p -- ARTIFACT.md`).
+- The 13 red-team cases (`425f17bf73bf`) fail against the toolchain of `3456a6ed9ee2` (Job
+  `usage-imports-archivetests-6xtwv`, and the fast loop's seed run `main-425f17bf73bf`).
+- The bisection case (`0e89a80427c0`) fails on `7a7439a6d460` (run 5: T.Other dropped for `.lake/build/bin/app`).
+- The `sha256sum` fallback case (`7468a7620146`) fails on `742e5d39f630`, which never runs `sha256sum` (run 18).
+
+Each control breaks one mechanism on a scratch commit (not for merge) and must fail the cases that need it; each did:
+
+| Control | Commit (on) | Breaks | Fails | Run |
+|---|---|---|---|---|
+| nosplit | `b420e4ffe116` (`65cd1c08bcf8`) | a group is never split | bisect | 8 |
+| stat | `41b6fe31d496` (`65cd`), `edef4d3ef578` (`bef03576dddd`) | a digest kept while size and time match | mtime, mtime-nosha | 9, 22 |
+| patch | `63695337e3c9` (`65cd`) | the patch's `after` is the original | patch | 10 |
+| env | `e5e071bbb681` (`65cd`) | no inherited variable recorded | environment | 11 |
+| dup | `e84c0b3e33dd` (`65cd`) | two rows of one module accepted | duplicate-rows | 12 |
+| once | `a84d965ef5b7` (`65cd`) | no repeat build compared | determinism | 13 |
+| targets | `2746933657c5` (`65cd`) | no root target, facet or executable root built | executable, custom-target, module-facet | 14 |
+| files | `013c46353441` (`65cd`) | no file outside the modules', no log compared | file-output, diagnostics | 15 |
+| alone | `3bd93db59ca0` (`65cd`) | each removal judged alone | `usageImports`, at T.Overlap | 16 |
+
+Hashing: Lake's SHA-256 read 2 GiB in 8.2 s; `sha256sum` in 1.61 s, and in 0.41 s as four processes, on a 32-CPU node
+(scratch commit `da8501124ddb`, run 17). Revision 18 runs it in parallel.
+
+Revision 17 and before: as the previous records of this file give them (`git log -p -- ARTIFACT.md`).
 
 Two earlier toolchains failed the gate, all 29,900 compiled outputs of unmodified F0 (machcsl-riscv
 `a821da127635137a16be9ac01ae25998cdc8475f`, built from nothing with the usage cutoff on) byte-identical to those of
@@ -63,16 +83,21 @@ the toolchain of `64af0ed47527` compile all 29,900 outputs byte for byte the sam
 `.olean`, and 490 each of `.ir`, `.ir.sig`, `.olean.private` and `.olean.server`; 0 differ, 0 in one build only; both
 cold builds exit 0 with 9313 modules built), Job `usage-imports-f0outputs-fj87b`, run directory
 `check/runs/f0outputs-64af0ed47527.FdMbIP`. The gate ran on `64af0ed47527`'s toolchain and is not run again on this
-one: their Lean core is the same, and F0 imports no Lake module. `git diff 64af0ed47527 b33f67356e97 --stat`:
+one: their Lean core is the same, and F0 imports no Lake module. `git diff 64af0ed47527 97595b0dd749 --stat`:
 
 ```
- F0-NOSKIP.md                             | 61 ++++++++++++++++++++++++++++++++
- INTERFACE.md                             |  8 +++++
- src/lake/Lake/CLI/UsageImports.lean      | 19 ++++++++++
- tests/lake/tests/usageImports/fixture.py |  6 ++++
- tests/lake/tests/usageImports/test.sh    | 10 +++---
- 5 files changed, 99 insertions(+), 5 deletions(-)
+ ARTIFACT.md                                  | 114 ++--
+ F0-NOSKIP.md                                 |  61 ++
+ INTERFACE.md                                 | 281 ++++++---
+ src/lake/Lake/CLI/Help.lean                  |  19 +-
+ src/lake/Lake/CLI/UsageImports.lean          | 817 +++++++++++++++++++++------
+ tests/lake/tests/usageImports/fixture.py     |  78 ++-
+ tests/lake/tests/usageImports/test.sh        |  68 ++-
+ tests/lake/tests/usageImportsVerify/case.sh  | 348 ++++++++++++
+ tests/lake/tests/usageImportsVerify/clean.sh |   1 +
+ tests/lake/tests/usageImportsVerify/test.sh  |  29 +
+ 10 files changed, 1490 insertions(+), 326 deletions(-)
 ```
 
-Replaces the toolchain of `6c26b168cc93` (Revision 15; Job `usage-imports-main-89ch5`, SHA-256
-`35f512303d8e536dc9e4fa0aae86502ea5608717d5d021064cada6a2f5ae0dee`).
+Replaces the toolchain of `b33f67356e97` (Revision 17; Job `usage-imports-main-kfr62`, SHA-256
+`b2f81c79ff99ffcff065cbc3fe6f54bc2936c39f1b3b02107f5f013e9c77e7b0`).
