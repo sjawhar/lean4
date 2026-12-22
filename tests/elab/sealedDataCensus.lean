@@ -14,11 +14,15 @@ root shows up in its output.
 S is the private definitions through which code gets import data without a record (V2 requires a record for every
 read code makes of an import): those whose type or value mentions `SealedData` (or its implementation), the private
 natives (`@[extern]` or `@[implemented_by]`) whose type mentions a sealed type (`SealedData`, `ImportedConsts`,
-`ModuleData`, `EnvironmentHeader`), the private projections whose value is an array of raw extension states
-(`Array EnvExtensionState`: `Kernel.Environment.extensions`, its `irBaseExts`, `Environment.serverBaseExts`, the async
-branches' `exts`), which a cast or `EnvExtension.getStateImpl` turns into any extension's imported entries (LINUX-2693,
-dispatch://LINUX-2693/comment/0cf3b95a-ac7b-4bb8-a778-02cc960ab1e3), and the unrecorded readers of import-derived state
-(`unrecordedSeeds`), closed under "a private declaration of any shipped module whose value mentions a member of S, or
+`ModuleData`, `EnvironmentHeader`), the private definitions that extract a field holding raw extension states from a
+structure that holds them (`Lean.ModuleUsage.holdsRawStates`: `Kernel.Environment`, `Environment`, `AsyncConst`,
+`ConstPromiseVal`; printed below), in any form, which a cast or `EnvExtension.getStateImpl` turns into any extension's
+imported entries (LINUX-2693, dispatch://LINUX-2693/comment/0cf3b95a-ac7b-4bb8-a778-02cc960ab1e3): a raw projection
+(`Expr.proj`) of such a field, the fields' projection functions included, or the use of an eliminator, no-confusion
+principle or matcher of such a structure (`takesApart`). Those forms themselves are sealed by their form: Lean's usage
+record names each one a compile names (`Lean.ModuleUsage.takesApartConst`, `projectsRawState`). With the unrecorded
+readers of import-derived state (`unrecordedSeeds`), that set is closed under "a private declaration of any shipped
+module whose value mentions a member of S, or
 whose `implemented_by` target is one, and a private native whose extern name is the export name of a member of S" (an
 alias of the member's code). A field that a value copies into the same field of a new value of its structure
 (`{ s with f := x }` passes `s.g` in `g`'s slot) is moved, not read, so that mention does not count (`readsOf`).
@@ -74,7 +78,8 @@ must reach through its value, and for check 6 the allowed readers `plantedInline
 specialization entry is stored) and the control `plantedGoodReader` (`@[noinline, nospecialize]`), which passes; the
 constructor of `PlantedBox`, a structure with a `SealedData` field, stays out of S. For the state-array rule,
 `PlantedStates` has a raw state array: `plantedCopy`, a `{ s with .. }` update that copies the array unchanged, stays
-out of S, and `plantedInspect`, which projects the array and inspects it, joins S.
+out of S, and `plantedInspect`, which projects the array and inspects it, joins S, as do `plantedCases` (the
+eliminator), `plantedMatch` (a pattern, whose matcher is sealed by its form) and `plantedProj` (a raw projection).
 -/
 
 open Lean Elab Command
@@ -98,20 +103,26 @@ private opaque plantedAlias : Lean.Environment → Option Lean.ModuleIdx → Arr
 /-- A private unsealing declaration whose type mentions no sealed type. -/
 private def plantedRawNat (n : Nat) : Nat := plantedRaw (Lean.SealedData.mk n)
 
-/-- A private implementation of a public declaration (`plantedRecordPublic`) that records the read of the environment
-it reads before it reads (`noteUsageState`), and reads only through the environment the recorder returns: it leaves S
-(`recordsBeforeRead`), as `EnvExtension.getStateUnsafe` does. `plantedRawNat`, the implementation of `plantedOpaque`,
-which reads without a record, stays in S: check 1 reports it. -/
-private unsafe def plantedRecordImpl (env : Lean.Environment) : Nat :=
-  let env := Lean.noteUsageState 0 `plantedExt Lean.usageStateWrapper env
-  plantedRaw (Lean.SealedData.mk env.header.moduleNames.size)
+/-- A planted raw reader of an extension's state: it reaches `plantedRaw`, so it is a member of S. -/
+private def plantedStateRaw (ext : Lean.EnvExtension Nat) (env : Lean.Environment) : Nat :=
+  plantedRaw (Lean.SealedData.mk (ext.idx + env.header.moduleNames.size))
+
+/-- A private implementation of a public declaration (`plantedRecordPublic`) that records the read of `ext`'s state,
+by `ext`'s own index and name, in the environment it reads, before it reads (`noteUsageState`), and reads only `ext`
+through the environment the recorder returns: it leaves S (`recordsBeforeRead`), as `EnvExtension.getStateUnsafe`
+does. `plantedRawNat`, the implementation of `plantedOpaque`, which reads without a record, stays in S: check 1
+reports it; so do SealRedTeam's `lyingRecordImpl`, whose record names another extension than it reads, and
+`noRecordImpl`. -/
+private unsafe def plantedRecordImpl (ext : Lean.EnvExtension Nat) (env : Lean.Environment) : Nat :=
+  let env := Lean.noteUsageState ext.idx ext.name Lean.usageStateWrapper env
+  plantedStateRaw ext env
 
 /-- A planted mark producer (`markProducers`): its type ends in a toolchain mark, so the census's rule must find it. -/
 private def plantedMark : IO (Option Lean.ToolchainMark) := Lean.mintToolchainMark
 
 /-- The public reader that `plantedRecordImpl` implements. -/
 @[implemented_by plantedRecordImpl]
-opaque plantedRecordPublic : Lean.Environment → Nat
+opaque plantedRecordPublic : Lean.EnvExtension Nat → Lean.Environment → Nat
 
 /-- A public declaration linked to an unsealing one by its `implemented_by` edge alone (check 2's planted failure). -/
 @[implemented_by plantedRawNat]
@@ -152,6 +163,65 @@ private def plantedCopy (s : PlantedStates) : PlantedStates := { s with other :=
 
 /-- A function that projects the state array and inspects it: a read, so it joins S. -/
 private def plantedInspect (s : PlantedStates) : Nat := s.exts.size
+
+/-- A function that takes the state array apart with the eliminator: it joins S. -/
+private def plantedCases (s : PlantedStates) : Nat := s.casesOn fun exts _ => exts.size
+
+/-- A function that takes the state array apart with a pattern, whose matcher is sealed by its form: it joins S. -/
+private def plantedMatch (s : PlantedStates) : Nat := match s with | ⟨exts, _⟩ => exts.size
+
+/-- `projExts% s`: the raw projection (`Expr.proj`) of `PlantedStates`'s state array, naming no projection function. -/
+elab "projExts% " s:term:max : term => do
+  let s ← Lean.Elab.Term.elabTerm s none
+  return .proj ``PlantedStates 0 s
+
+/-- A function that projects the state array with a raw projection: it joins S. -/
+private def plantedProj (s : PlantedStates) : Nat := (projExts% s : Array Lean.EnvExtensionState).size
+
+/-! SealRedTeam's census shapes (commit 3bbd80d44cec, `usageCutoffSealRedteam/census.lean`), unchanged: a raw
+projection built by an elaborator inside a body (`projectedByExpr`) and a reader whose field type names the raw array
+through an alias (`aliasReader`) must join S, as the ordinary projection (`projectedNormally`) does, and the copy
+(`copiedNormally`) must not. -/
+private structure RawBox where
+  exts : Array EnvExtensionState
+  other : Nat
+private abbrev RawAlias := Array EnvExtensionState
+private structure AliasBox where
+  exts : RawAlias
+  other : Nat
+elab "rawBoxProj%" : term =>
+  return mkLambda `s .default (mkConst ``RawBox) (.proj ``RawBox 0 (.bvar 0))
+private def projectedByExpr : RawBox → Array EnvExtensionState := rawBoxProj%
+private def projectedNormally (s : RawBox) : Array EnvExtensionState := s.exts
+private def copiedNormally (s : RawBox) : RawBox := { s with other := 1 }
+private def aliasReader (s : AliasBox) : Nat := s.exts.size
+
+/-! SealRedTeam's second shapes (commit d2de7e414289), unchanged: the public forms of the same reads must fail check 2,
+a public native over an alias of a sealed type must fail check 4 as the direct one does, and an implementation that
+records another extension (`noteUsageState 0 `forged`) before it reads must stay in S, with its public reader reported,
+as the one that records nothing does. -/
+def projectedPublicDirect (s : RawBox) : Array EnvExtensionState := s.exts
+def projectedPublicByExpr : RawBox → Array EnvExtensionState := rawBoxProj%
+def projectedPublicAlias (s : AliasBox) : Nat := s.exts.size
+private abbrev HiddenSealed := Lean.SealedData Nat
+@[extern "seal_redteam_native"]
+opaque publicAliasedNative : HiddenSealed → Nat
+@[extern "seal_redteam_direct_native"]
+opaque publicDirectNative : Lean.SealedData Nat → Nat
+open Lean.Elab.Term in
+elab "priv% " m:ident n:ident : term =>
+  elabTerm (mkIdent (mkPrivateNameCore m.getId.eraseMacroScopes n.getId.eraseMacroScopes)) none
+private def lyingRecordImpl (env : Environment) : Nat :=
+  let e := noteUsageState 0 `forged usageStateWrapper env
+  ((priv% Lean.ConstTrie Lean.SealedData.get)
+    ((priv% Lean.Environment Lean.EnvironmentHeader.moduleDataSealed) e.header)).size
+@[implemented_by lyingRecordImpl]
+opaque lyingRecordPublic : Environment → Nat
+private def noRecordImpl (env : Environment) : Nat :=
+  ((priv% Lean.ConstTrie Lean.SealedData.get)
+    ((priv% Lean.Environment Lean.EnvironmentHeader.moduleDataSealed) env.header)).size
+@[implemented_by noRecordImpl]
+opaque noRecordPublic : Environment → Nat
 
 -- census:shared:begin (the scan copies this part into each subprocess)
 /-- The reason a helper that passes its module's toolchain mark is an allowed reader: it builds every function the
@@ -432,6 +502,18 @@ partial def dropFieldCopies (env : Environment) (v : Expr) : Expr :=
 def readsOf (env : Environment) (v : Expr) : Array Name :=
   (dropFieldCopies env v).getUsedConstants
 
+/-- Whether `v` takes apart a structure that holds raw extension states, in any form the toolchain's marker seals
+(`Lean.ModuleUsage.takesApartConst`: an eliminator, no-confusion principle or matcher of the structure; and
+`Lean.ModuleUsage.projectsRawState`: a raw projection of a raw-state field). Field copies do not count (`readsOf`). -/
+def takesApart (env : Environment) (v : Expr) : Bool :=
+  (readsOf env v).any (Lean.ModuleUsage.takesApartConst env) || (Lean.ModuleUsage.projectsRawState env v).isSome
+
+/-- Whether `n` is itself a form of that extraction (an eliminator, no-confusion principle or matcher of such a
+structure), sealed by its form wherever it is named, or a generated size function, which has no code that runs. -/
+def sealedByForm (env : Environment) (n : Name) : Bool :=
+  Lean.ModuleUsage.takesApartConst env n ||
+    match n with | .str _ e => e.startsWith "_sizeOf" || e == "sizeOf_spec" | _ => false
+
 /-- Whether `ci` has code that runs: a definition or an opaque. A constructor builds a value and reads none; a theorem,
 a recursor, an axiom and a type have no code. -/
 def hasCode (ci : ConstantInfo) : Bool := ci matches .defnInfo _ | .opaqueInfo _
@@ -445,8 +527,18 @@ def modOf (env : Environment) (n : Name) : Name :=
 def sealedTypes : List Name := [`Lean.SealedData, `Lean.SealedDataImpl, `Lean.ImportedConsts, `Lean.ModuleData,
   `Lean.EnvironmentHeader]
 
-def mentionsSealedType (e : Expr) : Bool :=
-  e.getUsedConstants.any fun c => sealedTypes.contains ((privateToUserName? c).getD c)
+/-- Whether `e` mentions one of the types `tys`, seen through type aliases: a definition of a type (or of a type
+constructor) that `e` names is unfolded, at most `fuel` deep (`abbrev HiddenSealed := SealedData Nat` names
+`SealedData`). -/
+partial def mentionsTypes (env : Environment) (tys : List Name) (e : Expr) (fuel : Nat := 16) : Bool :=
+  e.getUsedConstants.any fun c =>
+    tys.contains ((privateToUserName? c).getD c) ||
+    match fuel, env.find? c with
+    | k + 1, some (.defnInfo d) => d.type.getForallBody.isSort && mentionsTypes env tys d.value k
+    | _, _ => false
+
+/-- Whether `e` mentions a sealed type (`sealedTypes`), seen through type aliases (`mentionsTypes`). -/
+def mentionsSealedType (env : Environment) (e : Expr) : Bool := mentionsTypes env sealedTypes e
 
 /-- Whether `n` is a native: an `@[extern]` declaration or one with an `@[implemented_by]` target. -/
 def isNative (env : Environment) (n : Name) : Bool :=
@@ -590,28 +682,69 @@ def publicImplTargets (env : Environment) : NameSet :=
       | some t => if isPrivateName t then acc.insert t else acc
       | none => acc
 
+/-- The recorder applications in `e`, each with the number of binders above it in `e`. -/
+partial def recorderApps (e : Expr) (d : Nat := 0) (acc : Array (Expr × Nat) := #[]) : Array (Expr × Nat) :=
+  match e with
+  | .app .. =>
+    let acc := match e.getAppFn with
+      | .const c _ => if stateRecorders.contains c then acc.push (e, d) else acc
+      | f => recorderApps f d acc
+    e.getAppArgs.foldl (fun acc a => recorderApps a d acc) acc
+  | .lam _ t b _ | .forallE _ t b _ => recorderApps b (d + 1) (recorderApps t d acc)
+  | .letE _ t v b _ => recorderApps b (d + 1) (recorderApps v d (recorderApps t d acc))
+  | .mdata _ b | .proj _ _ b => recorderApps b d acc
+  | _ => acc
+
+/-- The loose bound variable `k` of a recorder application at depth `d`, when its index and name arguments are the
+index and name of that one variable (`noteUsageState ext.idx ext.name kind env`): the extension it records. -/
+def recordedExt? (a : Expr) (d : Nat) : Option Nat := do
+  let args := a.getAppArgs
+  guard (args.size == 5)
+  let proj (field : Name) (x : Expr) : Option Nat := do
+    guard (x.getAppFn.isConstOf field && x.getAppNumArgs == 2)
+    let .bvar k := x.appArg!.consumeMData | none
+    guard (k ≥ d)
+    return k - d
+  let i ← proj ``Lean.EnvExtension.idx args[1]!
+  let n ← proj ``Lean.EnvExtension.name args[2]!
+  guard (i == n)
+  return i
+
 /--
-Whether a value records the read of each environment it reads before it reads (LINUX-2693): under its binders it is
-`let e := r; b`, where `r` calls a recorder (`stateRecorders`) on a binder of type `Environment` and names no member of
-`s`, and `b` names no binder of type `Environment`, so every read in `b` goes through `e`, the environment the recorder
-returned. This is the census's only way out of S, for the private implementation of a public reader
+Whether a value records the read it makes before it makes it (LINUX-2693): under its binders it is `let e := r; b`,
+where every recorder call of `r` (`stateRecorders`) records the extension state of one binder `x` of type
+`EnvExtension`, by `x`'s own index and name (`noteUsageState x.idx x.name kind env`, on a binder `env` of type
+`Environment`), `r` names no member of `s`, and `b` reads through `x` and `e` alone: it names `x`, no other binder of
+type `EnvExtension`, and no binder of type `Environment`, so every read in `b` is of the state the record names and
+goes through `e`, the environment the recorder returned. A record of another extension (`noteUsageState 0 `forged`)
+does not pass. This is the census's only way out of S, for the private implementation of a public reader
 (`publicImplTargets`): `EnvExtension.getStateUnsafe` passes it; a later edit that drops its record makes the census
 fail.
 -/
 def recordsBeforeRead (s : NameSet) (v : Expr) : Bool :=
   go v #[]
 where
-  go (e : Expr) (envB : Array Bool) : Bool :=
+  -- each binder's kind: 1 an `Environment`, 2 an `EnvExtension`, 0 another
+  go (e : Expr) (kinds : Array Nat) : Bool :=
     match e with
-    | .lam _ ty b _ => go b (envB.push (ty.consumeMData.isConstOf ``Lean.Environment))
-    | .mdata _ b => go b envB
+    | .lam _ ty b _ =>
+      let ty := ty.consumeMData
+      go b (kinds.push (if ty.isConstOf ``Lean.Environment then 1 else if ty.getAppFn.isConstOf ``Lean.EnvExtension then 2
+        else 0))
+    | .mdata _ b => go b kinds
     | .letE _ _ r b _ =>
-      let n := envB.size
-      let used := r.getUsedConstants
+      let n := kinds.size
       -- binder `i` (outermost 0) is `bvar (n - 1 - i)` in `r` and `bvar (n - i)` in `b`
-      used.any stateRecorders.contains && !(used.any s.contains) &&
-        (List.range n).any (fun i => envB[i]! && r.hasLooseBVar (n - 1 - i)) &&
-        !((List.range n).any fun i => envB[i]! && b.hasLooseBVar (n - i))
+      let recs := recorderApps r
+      let named := recs.filterMap fun (a, d) => (recordedExt? a d).bind fun k => if k < n then some (n - 1 - k) else none
+      match named.toList.eraseDups with
+      | [x] =>
+        named.size == recs.size && x < n && kinds[x]! == 2 && !(r.getUsedConstants.any s.contains) &&
+          (List.range n).any (fun i => kinds[i]! == 1 && r.hasLooseBVar (n - 1 - i)) &&
+          !((List.range n).any fun i => kinds[i]! == 1 && b.hasLooseBVar (n - i)) &&
+          b.hasLooseBVar (n - x) &&
+          !((List.range n).any fun i => kinds[i]! == 2 && i != x && b.hasLooseBVar (n - i))
+      | _ => false
     | _ => false
 
 /-- The type that marks the toolchain's own registrations (`Lean.ToolchainMark`). -/
@@ -641,16 +774,14 @@ def unsealingWith (env : Environment) : NameSet × NameSet := Id.run do
   -- what each value reads, field copies left out (`readsOf`), once
   let reads : Std.HashMap Name (Array Name) := consts.foldl (init := {}) fun m (n, ci) =>
     m.insert n ((valueOf? ci).map (readsOf env) |>.getD #[])
-  let seed (c : Name) := let u := (privateToUserName? c).getD c
-    u == `Lean.SealedData || u == `Lean.SealedDataImpl
   let mut s : NameSet := unrecordedSeeds.foldl (init := {}) fun s (m, u, _) =>
     let n := mkPrivateNameCore m u
     if env.contains n then s.insert n else s
   for (n, ci) in consts do
-    if ci.type.getUsedConstants.any seed || (valueOf? ci).any (·.getUsedConstants.any seed) ||
-        (isNative env n && mentionsSealedType ci.type) ||
-        (env.isProjectionFn n && (ci.type.getForallBody.find? fun e =>
-          e.isAppOfArity ``Array 1 && e.appArg!.isConstOf ``Lean.EnvExtensionState).isSome) then
+    if mentionsTypes env [`Lean.SealedData, `Lean.SealedDataImpl] ci.type ||
+        (valueOf? ci).any (mentionsTypes env [`Lean.SealedData, `Lean.SealedDataImpl]) ||
+        (isNative env n && mentionsSealedType env ci.type) ||
+        (!sealedByForm env n && (valueOf? ci).any (takesApart env)) then
       s := s.insert n
   for n in markProducers env do
     s := s.insert n
@@ -713,13 +844,13 @@ def isAllowed (env : Environment) (n : Name) : Bool :=
 
 /-- Whether `v` reads a member of `s` (`readsOf`; the quick test on every name first). -/
 def readsAny (env : Environment) (s : NameSet) (v : Expr) : Bool :=
-  v.getUsedConstants.any s.contains && (readsOf env v).any s.contains
+  (v.getUsedConstants.any s.contains && (readsOf env v).any s.contains) || takesApart env v
 
 /-- Check 2: the public declarations whose code calls a member of `s`, or whose `implemented_by` target is one, and
 that are not allowed. -/
 def check2 (env : Environment) (s : NameSet) : Array (Name × Name) :=
   env.constants.fold (init := #[]) fun acc n ci =>
-    if isPrivateName n || isAllowed env n then acc
+    if isPrivateName n || isAllowed env n || sealedByForm env n then acc
     else if (valueOf? ci).any (readsAny env s) ||
         (Compiler.getImplementedBy? env n).any s.contains then acc.push (n, modOf env n)
     else acc
@@ -733,7 +864,7 @@ def check3 (edges : Array (String × String)) (list : Array Name) : Array String
 def check4 (env : Environment) : Array (Name × Name) :=
   env.constants.fold (init := #[]) fun acc n ci =>
     if isPrivateName n || isAllowed env n then acc
-    else if isNative env n && mentionsSealedType ci.type then acc.push (n, modOf env n)
+    else if isNative env n && mentionsSealedType env ci.type then acc.push (n, modOf env n)
     else acc
 
 /-- The five public state accessors whose bodies name a private state primitive (Environment.lean); check 6 covers
@@ -773,7 +904,7 @@ def staleAllowed (env : Environment) (s : NameSet) : Array Name :=
       let tv := (env.find? t).bind valueOf?
       if (valueOf? ci).any (readsAny env s) || tv.any (readsAny env s) ||
           (Compiler.getImplementedBy? env n).any s.contains || isAuxRecursor env n ||
-          (isNative env n && mentionsSealedType ci.type) then acc
+          (isNative env n && mentionsSealedType env ci.type) then acc
       else acc.push n
     | none => acc
 
@@ -977,6 +1108,35 @@ run_cmd do
   let inS (u : Name) := s.toList.any fun n => privateToUserName? n == some u
   IO.println s!"state-array field copied by an update, plantedCopy, in S: {inS `plantedCopy}; projected and \
     inspected, plantedInspect, in S: {inS `plantedInspect}"
+  IO.println s!"state array taken apart by the eliminator, plantedCases, in S: {inS `plantedCases}; by a pattern, \
+    plantedMatch, in S: {inS `plantedMatch}; by a raw projection, plantedProj, in S: {inS `plantedProj}"
+  IO.println s!"SealRedTeam's shapes: direct-read={inS `projectedNormally} copy-control={inS `copiedNormally} \
+    expr-proj-read={inS `projectedByExpr} alias-read={inS `aliasReader}"
+  let c4 := check4 env
+  IO.println s!"SealRedTeam's second shapes: public-direct={v2.any (·.1 == `projectedPublicDirect)} \
+    public-expr={v2.any (·.1 == `projectedPublicByExpr)} public-alias={v2.any (·.1 == `projectedPublicAlias)} \
+    direct-native={c4.any (·.1 == `publicDirectNative)} alias-native={c4.any (·.1 == `publicAliasedNative)} \
+    no-recorder-in-S={inS `noRecordImpl} no-recorder-public-reported={v2.any (·.1 == `noRecordPublic)} \
+    wrong-recorder-in-S={inS `lyingRecordImpl} wrong-recorder-public-reported={v2.any (·.1 == `lyingRecordPublic)}"
+  let rawStructs := env.constants.fold (init := #[]) fun acc n ci =>
+    if (ci matches .inductInfo _) && Lean.ModuleUsage.holdsRawStates env n then
+      acc.push (toString ((privateToUserName? n).getD n))
+    else acc
+  IO.println s!"structures holding raw extension states (their extraction forms are sealed): \
+    {(rawStructs.qsort (· < ·)).toList}"
+  -- every eliminator, no-confusion principle and matcher of those structures is sealed by its form
+  let unsealed := env.constants.fold (init := #[]) fun acc n ci =>
+    let elim := match n with
+      | .str s _ => Lean.ModuleUsage.holdsRawStates env s &&
+        (isAuxRecursor env n || isRecCore env n || isNoConfusion env n)
+      | _ => false
+    let matcher := Lean.Meta.isMatcherCore env n && (valueOf? ci).any fun v =>
+      v.getUsedConstants.any fun c => match c with
+        | .str s _ => Lean.ModuleUsage.holdsRawStates env s && isAuxRecursor env c
+        | _ => false
+    if (elim || matcher) && !Lean.ModuleUsage.takesApartConst env n then acc.push (toString n) else acc
+  IO.println s!"eliminators, no-confusion principles and matchers of those structures not sealed by their form: \
+    {(unsealed.qsort (· < ·)).toList}"
   -- S equals the shipped readers, and its symbols the shipped symbols
   let computed := dedup (o.get "S")
   let shipped := dedup (sealedDataReaders.map fun (m, u) => s!"{m} {u}")
