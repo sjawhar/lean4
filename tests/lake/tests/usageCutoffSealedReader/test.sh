@@ -79,6 +79,36 @@
 #                          `Compiler.LCNF.Specialize.specCacheEntries`, a member of S, through its export name) and
 #                          prints how many specialization-cache entries M added; M has a `@[specialize]` T.app, and
 #                          the edit adds a call that the compiler specializes
+# A non-module file loads the private part of every module of its import closure (Environment.lean,
+# `importModulesCore`: `importAll := globalLevel == .private || ...`), so these routes need no `import all` and the seal
+# walk (`sealBreach?`) sees none of them; each NO GAP below must come from the record (`sealedReads`), and the
+# decision must say so (`sealedRule`):
+#   levels         EVERY   a plain P that imports only a plain workspace W, which imports Lean, elaborates the private
+#                          name of `ModuleData.entriesRaw`; the control, a `module` file that `public import`s Lean
+#                          without `import all`, does not
+#   openviaplain   NO GAP  openprivate's N with no Lean import of its own: it reaches Lean.Environment's private
+#                          readers through a plain workspace W that imports Lean
+#   openwrap       NO GAP  a plain W opens the private readers and wraps them in a public function; a plain N imports W
+#                          and runs the wrapper (W's record names the readers)
+#   openprivctl    KEPT    control: a plain N opens and runs a private declaration of Lean.Environment that reads no
+#                          import data (`mkInitialExtensionStates`)
+#   privfield      NO GAP  a plain N takes the header's private field apart with `casesOn` (the `{...}` notation refuses
+#                          the private constructor), so that it names no projection, and unseals the field
+#   privfieldctl   KEPT    control: the same `casesOn` reading a public field (`trustLevel`)
+#   unfoldbody     NO GAP  a plain N's elaborator delta-expands the recording readers `EnvironmentHeader.moduleData` and
+#                          `ModuleData.entries` (bodies a `module` importer cannot see) and runs the expanded term
+#   unfoldctl      KEPT    control: the same elaborator expands `Environment.mainModule`, which reads no import data
+#   implby         NO GAP  a plain N binds an opaque of its own to the private reader `ModuleData.entriesRaw` with
+#                          `@[implemented_by]` and runs it on data of the recording `moduleData`
+#   implbyctl      UNMARKED  control: the same binding to `mkInitialExtensionStates`: N's record names no reader
+#   extstateimpl   NO GAP  a plain N names the private state interpreter `EnvExtension.getStateImpl` and the private
+#                          projection `Kernel.Environment.extensions` (`priv%`), and reads M's imported simp entries from
+#                          the raw states with them; the edit adds an entry and no name
+#   extstatewrap   NO GAP  the same reader in a plain W, which opens both (`open private ... from`), run by a plain N
+#                          that imports W
+#   extstatecast   GAP     (E9, the `unsafeCast` boundary) the private projection alone, with an `unsafeCast` of the
+#                          opaque state to its type: N names no member of S
+#   unsafecast     GAP     (E9) a look-alike of the header, by `unsafeCast`, and of a module's sealed entries
 # A case prints `SEAL-RESULT[CASE]: <outcome>: ...`. Outcomes: GAP (state 1 with the cutoff on keeps N, which prints
 # another count than the reference, a fresh cutoff-on build of state 1), NO GAP (state 1 recompiles N and prints the
 # reference), KEPT (N kept, and the reference prints the same), INVALID (a fresh cutoff-off build fails, prints
@@ -86,19 +116,29 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall}"
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast unsafecast}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
 
 required() {
   case "$1" in
-    unrelated|recordingkept|ownenvstate) echo KEPT ;;
+    unrelated|recordingkept|ownenvstate|openprivctl|privfieldctl|unfoldctl) echo KEPT ;;
     mangled) echo RESOLVES ;;
+    levels) echo EVERY ;;
     toolchainrecord) echo RECORDED ;;
-    genericreader|headerproj|simpimportall) echo UNMARKED ;;
+    genericreader|headerproj|simpimportall|implbyctl) echo UNMARKED ;;
     genericraw|markpriv) echo MARKED ;;
+    extstatecast|unsafecast) echo GAP ;;
     *) echo "NO GAP" ;;
+  esac
+}
+# The decision a NO GAP case of the routes without `import all` must give: N's own record names a reader past the seal,
+# or the record of a module of its closure does
+sealedRule() {
+  case "$1" in
+    openviaplain|privfield|unfoldbody|implby|extstateimpl) echo 'compile: its compile read imported data past the seal' ;;
+    openwrap|extstatewrap) echo 'T.W, of its closure, read imported data past the seal' ;;
   esac
 }
 
@@ -124,6 +164,28 @@ elab "priv% " m:ident n:ident : term =>
   elabTerm (mkIdent (mkPrivateNameCore m.getId.eraseMacroScopes n.getId.eraseMacroScopes)) none'
 # The count of `env`'s module `i` read through the private readers, with `priv%`
 PRIV_COUNT='((priv% Lean.Environment Lean.ModuleData.entriesRaw) ((priv% Lean.ConstTrie Lean.SealedData.get) ((priv% Lean.Environment Lean.EnvironmentHeader.moduleDataSealed) env.header))[i]!).foldl (fun n e => n + e.2.size) 0'
+# The private readers opened by Batteries' `open private ... from <module>`, and the count of module `i` read with them
+OPEN_PRE='open Lean
+open private ModuleData.entriesRaw EnvironmentHeader.moduleDataSealed from Lean.Environment
+open private SealedData.get from Lean.ConstTrie'
+OPEN_COUNT='(ModuleData.entriesRaw ((SealedData.get (EnvironmentHeader.moduleDataSealed env.header))[i.toNat]!)).foldl (fun n e => n + e.2.size) 0'
+# The elaborator `unfolded% e`: `e` with the recording readers `EnvironmentHeader.moduleData` and `ModuleData.entries`,
+# and `Environment.mainModule`, delta-expanded (their bodies lie in the private part of Lean.Environment)
+UNFOLD='open Lean Elab Term Meta in
+elab "unfolded% " t:term:max : term <= ty => do
+  let e ← elabTerm t (some ty)
+  synthesizeSyntheticMVarsNoPostponing
+  deltaExpand (← instantiateMVars e) fun n =>
+    n == ``EnvironmentHeader.moduleData || n == ``ModuleData.entries || n == ``Environment.mainModule'
+# The private interpreter of an extension state and the private projection of the states, opened by name: the imported
+# simp entries of module `i`, read from the raw states
+EXTSTATE='open Lean
+open private Lean.EnvExtension.getStateImpl Lean.Kernel.Environment.extensions from Lean.Environment
+/-- The number of imported simp entries of module `i`, read from the raw extension states. -/
+unsafe def T.rawSimpImpl (env : Environment) (i : Nat) : Nat :=
+  ((Lean.EnvExtension.getStateImpl Lean.Meta.simpExtension.ext.toEnvExtension
+    (Lean.Kernel.Environment.extensions env.toKernelEnv)).importedEntriesRaw[i]!).size
+@[implemented_by T.rawSimpImpl] opaque T.rawSimp (env : Environment) (i : Nat) : Nat'
 # k INLINE IMPORTS -- K's source
 k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 
@@ -138,6 +200,8 @@ edit() {
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Decl .pure) with name := `T.m1, levelParams := [`u] }\n' \
         >> "$1/T/M.lean" ;;
     specalias) printf 'def T.use (x : Nat) : Nat := T.app (fun y => y + 1) x\n' >> "$1/T/M.lean" ;;
+    # an entry and no constant, so that no record of M's names (`open private ... from` reads them all) sees the edit
+    extstateimpl|extstatewrap|extstatecast|unsafecast) printf 'attribute [simp] T.m1\n' >> "$1/T/M.lean" ;;
     *) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
   esac
 }
@@ -242,18 +306,108 @@ macro "rawCount% " env:term:max i:term:max : term => do
       imports='import T.K'; count='(rawCountM% : Nat)' ;;
     openprivate)
       cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
-      imports='import T.OpenPrivate'
-      pre='open Lean
-open private ModuleData.entriesRaw EnvironmentHeader.moduleDataSealed from Lean.Environment
-open private SealedData.get from Lean.ConstTrie'
-      count='(ModuleData.entriesRaw ((SealedData.get (EnvironmentHeader.moduleDataSealed env.header))[i.toNat]!)).foldl (fun n e => n + e.2.size) 0' ;;
+      imports='import T.OpenPrivate'; pre=$OPEN_PRE; count=$OPEN_COUNT ;;
     openprivatein)
       cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
       imports='import T.OpenPrivate'
       pre='open Lean
 open private ModuleData.entriesRaw in Lean.ModuleData.entries
 open private EnvironmentHeader.moduleDataSealed SealedData.get in Lean.EnvironmentHeader.moduleData'
-      count='(ModuleData.entriesRaw ((SealedData.get (EnvironmentHeader.moduleDataSealed env.header))[i.toNat]!)).foldl (fun n e => n + e.2.size) 0' ;;
+      count=$OPEN_COUNT ;;
+    openviaplain)
+      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      printf 'import Lean\nimport T.OpenPrivate\n' > "$1/T/W.lean"
+      header='import T.W'; imports=''; pre=$OPEN_PRE; count=$OPEN_COUNT ;;
+    openwrap)
+      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      { printf 'import Lean\nimport T.OpenPrivate\n%s\n' "$OPEN_PRE"
+        printf '/-- The number of extension entries of imported module `i`, read past the seal. -/\n'
+        printf 'def T.rawEntryCount (env : Environment) (i : Nat) : Nat :=\n  %s\n' "${OPEN_COUNT//i.toNat/i}"
+      } > "$1/T/W.lean"
+      imports='import T.W'; count='T.rawEntryCount env i.toNat' ;;
+    openprivctl)
+      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      imports='import T.OpenPrivate'
+      pre='open Lean
+open private mkInitialExtensionStates in Lean.mkEmptyEnvironment'
+      count='(← mkInitialExtensionStates).size' ;;
+    privfield)
+      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      imports='import T.OpenPrivate'
+      pre='open Lean
+open private ModuleData.entriesRaw from Lean.Environment
+open private SealedData.get from Lean.ConstTrie'
+      count='(env.header.casesOn (motive := fun _ => Nat) fun _ _ _ _ _ _ _ _ _ d => (ModuleData.entriesRaw ((SealedData.get d)[i.toNat]!)).foldl (fun n e => n + e.2.size) 0)' ;;
+    privfieldctl)
+      imports=''; count='(env.header.casesOn (motive := fun _ => Nat) fun t _ _ _ _ _ _ _ _ _ => t.toNat)' ;;
+    unfoldbody)
+      imports=''; pre=$UNFOLD
+      count='(fun (i : Nat) => ((unfolded% (((env.header.moduleData)[i]! : ModuleData).entries : Array (Name × Array EnvExtensionEntry))) : Array (Name × Array EnvExtensionEntry)).foldl (fun n e => n + e.2.size) 0) i.toNat' ;;
+    unfoldctl)
+      imports=''; pre=$UNFOLD; count='(unfolded% env.mainModule)' ;;
+    implby|implbyctl)
+      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      imports='import T.OpenPrivate'
+      if [ "$2" = implby ]; then
+        pre='open Lean
+open private ModuleData.entriesRaw from Lean.Environment
+/-- The extension entries of a module datum, run by the private reader. -/
+@[implemented_by ModuleData.entriesRaw] opaque T.ents : ModuleData → Array (Name × Array EnvExtensionEntry)'
+        count='(T.ents ((env.header.moduleData)[i.toNat]!)).foldl (fun n e => n + e.2.size) 0'
+      else
+        pre='open Lean
+open private mkInitialExtensionStates in Lean.mkEmptyEnvironment
+/-- The initial extension states, by a private declaration that reads no import data. -/
+@[implemented_by mkInitialExtensionStates] opaque T.mk : IO (Array EnvExtensionState)'
+        count='(← T.mk).size'
+      fi ;;
+    extstateimpl)
+      imports=''
+      pre="$PRIV
+open Lean
+/-- The number of imported simp entries of module \`i\`, read from the raw extension states. -/
+unsafe def T.rawSimpImpl (env : Environment) (i : Nat) : Nat :=
+  (((priv% Lean.Environment Lean.EnvExtension.getStateImpl) Lean.Meta.simpExtension.ext.toEnvExtension
+    ((priv% Lean.Environment Lean.Kernel.Environment.extensions) env.toKernelEnv)).importedEntriesRaw[i]!).size
+@[implemented_by T.rawSimpImpl] opaque T.rawSimp (env : Environment) (i : Nat) : Nat"
+      count='T.rawSimp env i.toNat' ;;
+    extstatewrap)
+      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      printf 'import Lean\nimport T.OpenPrivate\n%s\n' "$EXTSTATE" > "$1/T/W.lean"
+      imports='import T.W'; count='T.rawSimp env i.toNat' ;;
+    extstatecast)
+      imports=''
+      pre="$PRIV
+open Lean
+/-- The state \`x\` of the extension \`ext\`, cast from the opaque state type. -/
+unsafe def T.castState {σ : Type} (_ext : EnvExtension σ) (x : EnvExtensionState) : σ := unsafeCast x
+/-- The number of imported simp entries of module \`i\`, read from the raw extension states. -/
+unsafe def T.rawSimpImpl (env : Environment) (i : Nat) : Nat :=
+  let ext := Lean.Meta.simpExtension.ext.toEnvExtension
+  ((T.castState ext (((priv% Lean.Environment Lean.Kernel.Environment.extensions) env.toKernelEnv)[ext.idx]!)).importedEntriesRaw[i]!).size
+@[implemented_by T.rawSimpImpl] opaque T.rawSimp (env : Environment) (i : Nat) : Nat"
+      count='T.rawSimp env i.toNat' ;;
+    unsafecast)
+      imports=''
+      pre='open Lean
+/-- A structure of the shape of the environment header, whose last field is the sealed module data. -/
+structure T.Hdr where
+  trustLevel : UInt32
+  mainModule : NonScalar
+  isModule : Bool
+  imports : NonScalar
+  regions : NonScalar
+  modules : NonScalar
+  moduleNames : NonScalar
+  moduleName2Idx : NonScalar
+  importAllModules : NonScalar
+  data : Array ModuleData
+/-- The number of extension entries of imported module `i`, read through the look-alike and a cast of the entries. -/
+unsafe def T.punImpl (env : Environment) (i : Nat) : Nat :=
+  let md := (unsafeCast env.header : T.Hdr).data[i]!
+  (unsafeCast md.entriesSealed : Array (Name × Array EnvExtensionEntry)).foldl (fun n e => n + e.2.size) 0
+@[implemented_by T.punImpl] opaque T.pun (env : Environment) (i : Nat) : Nat'
+      count='T.pun env i.toNat' ;;
     externsym)
       # the interpreter runs an `@[extern]` declaration only from native code: K is precompiled, in a library of its
       # own, so that N loads K's shared library and no shared library of M
@@ -392,8 +546,31 @@ import all Lean.Environment'
     fi
     return
   fi
+  if [ "$c" = levels ]; then
+    # P imports only W, a plain workspace module that imports Lean; the control is a module file without `import all`
+    probe levels-plain 'import T.W'
+    printf 'import Lean\n' > levels-plain/T/W.lean
+    probe levels-module 'module
+public import Lean
+public meta import Lean'
+    local rp=0 rm=0 err
+    (cd levels-plain && $LAKE build -v T) > levels-plain.out 2>&1 || rp=$?
+    (cd levels-module && $LAKE build -v T) > levels-module.out 2>&1 || rm=$?
+    cat levels-plain.out levels-module.out
+    err=$(grep -E 'error:' levels-module.out | grep -E 'entriesRaw' | head -1)
+    if [ "$rp" -ne 0 ] || ! grep -q 'ModuleData.entriesRaw' levels-plain.out; then
+      echo "SEAL-RESULT[$c]: DIRECT ONLY: a plain file whose only import is a plain W does not elaborate the private name (exit $rp)"
+    elif [ "$rm" -eq 0 ]; then
+      echo "SEAL-RESULT[$c]: INVALID: the control, a module file without import all, elaborates the private name"
+    elif echo "$err" | grep -qE 'not accessible|[Uu]nknown (identifier|constant)'; then
+      echo "SEAL-RESULT[$c]: EVERY: a plain file reaches Lean.Environment's private part through a plain W; the module control fails: $err"
+    else
+      echo "SEAL-RESULT[$c]: UNKNOWN: the module control failed without the private-declaration error (exit $rm): $err"
+    fi
+    return
+  fi
   if [ "$c" = genericreader ] || [ "$c" = genericraw ] || [ "$c" = headerproj ] || [ "$c" = markpriv ] ||
-     [ "$c" = simpimportall ]; then
+     [ "$c" = simpimportall ] || [ "$c" = implbyctl ]; then
     mk "$c" "$c" 0
     local rc=0 u sealed reader='["_private","Lean","ExtraModUses",0,"Lean","indirectModUseIdxs"]'
     [ "$c" = markpriv ] &&
@@ -490,7 +667,12 @@ EOF
       echo "SEAL-RESULT[$c]: UNKNOWN: state 1 recompiled N, and its decision names no read of objDigest; $n"
     fi
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then
-    echo "SEAL-RESULT[$c]: NO GAP: state 1 recompiled N, which printed '$s1' as a fresh cutoff-on build of state 1 does; $n"
+    local rule; rule=$(sealedRule "$c")
+    if [ -n "$rule" ] && ! printf '%s' "$n" | grep -qF "$rule"; then
+      echo "SEAL-RESULT[$c]: UNKNOWN: state 1 recompiled N, but its decision does not say '$rule'; $n"
+    else
+      echo "SEAL-RESULT[$c]: NO GAP: state 1 recompiled N, which printed '$s1' as a fresh cutoff-on build of state 1 does; $n"
+    fi
   elif [ "$rebuilt" = no ] && [ "$s1" = "$r1" ]; then
     echo "SEAL-RESULT[$c]: KEPT: state 1 kept N ('$s1'), and a fresh cutoff-on build of state 1 prints the same; $n"
   elif [ "$rebuilt" = no ]; then
