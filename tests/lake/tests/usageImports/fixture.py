@@ -82,6 +82,7 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
       Checks that MODULE's row of REPORT keeps each IMPORT (dotted): neither its plain removals nor its replacement
       drop it. Prints the row's proposals.
 """
+import glob
 import hashlib
 import json
 import os
@@ -139,7 +140,13 @@ def digest(data):
 
 
 def stem(mod):
-    return os.path.join(LIB, *comps(mod))
+    """MODULE's records' path without extension: under the root package's build directory, or else under that of a
+    package one directory down (a path dependency's)."""
+    path = os.path.join(LIB, *comps(mod))
+    if os.path.exists(path + '.usepack'):
+        return path
+    found = sorted(glob.glob(os.path.join('*', LIB, *comps(mod)) + '.usepack'))
+    return found[0][:-len('.usepack')] if found else path
 
 
 def records(mod):
@@ -160,7 +167,7 @@ def chunk_entry(mod):
 def header(mod):
     """`isModule` and the effective imports of MODULE's header, as `Lean.Elab.HeaderSyntax.imports` makes them."""
     is_module, prelude, out = False, False, []
-    with open(os.path.join(*comps(mod)) + '.lean') as f:
+    with open(os.path.join(os.environ.get('FIXTURE_SRC', '.'), *comps(mod)) + '.lean') as f:
         for line in f:
             words = line.split('--', 1)[0].split()
             if not words:

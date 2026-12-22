@@ -512,6 +512,62 @@ EOF
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
+# Case 20 (usage-imports-verify-r19-replay39.json): the path dependency `dep` has srcDir "..", so Lake names D.Edit's
+# source dep/../D/Edit.lean, which is D/Edit.lean of the workspace. T.Consumer, of the root package, counts the modules
+# D.Edit brings: `verify` must take the two names for one file, build T.Consumer and drop D.Edit's proposal
+cross-package)
+  base
+  mkdir -p dep D
+  printf 'name = "dep"\nsrcDir = ".."\n[[lean_lib]]\nname = "D"\n' > dep/lakefile.toml
+  printf 'def dbase : Nat := 7\n' > D/Base.lean
+  printf 'def dspare : Nat := 11\n' > D/Spare.lean
+  printf 'import Lean\nimport D.Base\nimport D.Spare\ndef dedit : Nat := dbase\n' > D/Edit.lean
+  printf 'import D.Root\n' > D.lean
+  printf 'import D.Edit\n' > D/Root.lean
+  cat > T/Consumer.lean <<'EOF'
+import Lean
+import D.Edit
+open Lean Elab Command in
+run_cmd do
+  let n := (← getEnv).allImportedModuleNames.size
+  elabCommand (← `(def $(mkIdent `observed) : Nat := $(quote n)))
+EOF
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf '[[require]]\nname = "dep"\npath = "dep"\n' >> lakefile.toml
+  test_run build T +D.Root +D
+  MODS="D D.Base D.Edit D.Root D.Spare T.Base T.Consumer T.Edit T.Spare"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json D.Edit $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json T +D.Root +D
+  test_cmd $FIX vexpect verify.json dropped 'D.Edit remove=dropped' determinism=ok
+  test_cmd grep -F 'the outputs of T.Consumer differ' verify.json
+  test_cmd grep -Fx 'import D.Spare' D/Edit.lean
+  ;;
+
+# The package's srcDir `src` is a symbolic link to the directory `real`, so Lake names T.Edit's source src/T/Edit.lean,
+# a path the walk of the workspace, which follows no link, does not take: the file is real/T/Edit.lean. `verify` must
+# take the two names for one file, verify the proposal, and give the patch the file's real path
+symlinked-srcdir)
+  mkdir -p real/T
+  printf 'def base : Nat := 7\n' > real/T/Base.lean
+  printf 'def spare : Nat := 11\n' > real/T/Spare.lean
+  printf 'import Lean\nimport T.Base\nimport T.Spare\ndef editVal : Nat := base\n' > real/T/Edit.lean
+  ln -s real src
+  printf 'name = "p"\nsrcDir = "src"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' \
+    > lakefile.toml
+  export FIXTURE_SRC=src
+  prepare T -- T.Base T.Edit T.Spare
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  test_cmd grep -F '"file":"real/T/Edit.lean"' verify.json
+  test_cmd grep -Fx 'import T.Spare' real/T/Edit.lean
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd $FIX vapplied verify.json
+  test_cmd_fails grep -Fx 'import T.Spare' real/T/Edit.lean
+  ;;
+
 # A target that T's modules need writes T.Edit's original source before they compile, in every build: no build
 # compiles the edit, and every build gives the baseline's outputs. Lake sees the source it compiles unchanged, and every
 # build repeats; only the read of the edited source after each build sees that it is not the edit `verify` wrote
