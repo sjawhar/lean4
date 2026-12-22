@@ -473,8 +473,9 @@ def noteTreeRootNative {α : Type u} (e : @& Expr) (code : UInt64) (args : @& Ar
 root key has code `code` (`Lean.Meta.DiscrTree.Key.usageCode`) and children `args`. Every retrieval calls it, those on
 no indexed extension's tree with `tree = 0`, so that the keys it computes (`noteTreeKey`) never reach another query's
 record. `flags`: bit 1 for a unification retrieval (`getUnify`), else strict (`getMatch`). The recorder keeps no
-reference to a query's nodes: it knows a node by its address, its expression data and a hash of its first nodes, and a
-position where nodes of one such identity disagree is unknown (`src/library/usage_digest.cpp`, `tree_id`).
+reference to a query's nodes: it knows a node by its address and its expression data, and a child the retrieval drops
+unkeyed (`noteTreeSkip`) keeps its position from a later node at the same address (`src/library/usage_digest.cpp`,
+`tree_id`).
 Not inlined: the retrieval sees one call that returns `x`, with no branch, so its code reuses the same cells and
 allocates what it allocated without the recorder. -/
 @[noinline, never_extract]
@@ -491,6 +492,17 @@ children `args` for its node `e`; `flags` as for `noteTreeRoot`. Not inlined, as
 @[noinline, never_extract]
 def noteTreeKey {α : Type u} (e : @& Expr) (code : UInt64) (args : @& Array Expr) (flags : UInt8) (x : α) : α :=
   if Internal.isStage0 () then x else noteTreeKeyNative e code args flags x
+
+@[never_extract, extern "lean_usage_tree_skip"]
+def noteTreeSkipNative {α : Type u} (es : @& Array Expr) (flags : UInt8) (x : α) : α := x
+
+/-- Records that the retrieval begun last on this thread (`noteTreeRoot`) drops the children `es` without computing
+their keys (a star edge, a key that matches no edge, a path that ends): called while it still holds them, so that the
+recorder notes what each was before the compile can free it, and a node allocated later at a dropped child's address
+never takes the child's position. `flags` as for `noteTreeRoot`. Not inlined, as `noteTreeRoot`. -/
+@[noinline, never_extract]
+def noteTreeSkip {α : Type u} (es : @& Array Expr) (flags : UInt8) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeSkipNative es flags x
 
 @[never_extract, extern "lean_usage_tree_end"]
 def noteTreeEndNative {α : Type u} (e : @& Expr) (x : α) : α := x
