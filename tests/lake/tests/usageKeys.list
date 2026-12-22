@@ -66,6 +66,10 @@ inst usageCutoffTreeKeys tk_inst_libsimproc control
 inst usageCutoffTreeKeys tk_inst_local pair
 inst usageCutoffTreeKeys tk_inst_local_imp pair
 inst usageCutoffTreeKeys tk_inst_local_use pair
+grind usageCutoffTreeKeys tk_libsimp_grind_keep pair
+inst usageCutoffTreeKeys tk_libsimp_inst_keep pair
+grind usageCutoffTreeKeys tk_libsimp_inner_hit control
+grind usageCutoffTreeKeys tk_libsimp_inner_other pair
 inst usageCutoffTreeKeys tk_inst_local_imp_use pair
 inst usageCutoffTreeKeys tk_inst_bykey_other pair
 inst usageCutoffTreeKeys tk_inst_bykey_hit control

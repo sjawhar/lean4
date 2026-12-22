@@ -561,3 +561,86 @@ tk_tree_id_collide_s1() { tk_tree_id_keep_s1; }
 # Lake gives a compile only the variables LAKE_LEAN_ENV names
 tk_tree_id_collide_env() { echo LAKE_LEAN_ENV=LEAN_USAGE_TREE_ID_COLLIDE_TEST LEAN_USAGE_TREE_ID_COLLIDE_TEST=1; }
 tk_tree_id_collide_c_check() { tk_reason; rd_built && rd_message 1; }
+
+# A library's simproc (Z's `myDecl`, on `myQ _`) that runs in B's keyed `simp` makes B read the simp family whole, the
+# simp sets and simprocs whose keyed state that simp call hands it, and nothing else (LINUX-4034's architect, R1):
+# code in `SimpM` reaches grind's theorems and the instance table only through a recorded route
+# (tests/elab/usageKeysRoutes.lean). Keep halves, B kept: a grind theorem in a bucket B's `grind` never retrieved
+# (`tk_libsimp_grind_keep`), and an instance of B's class that its query does not unify with (`tk_libsimp_inst_keep`).
+# A simproc that runs `grind` itself leaves grind read by that grind's retrievals: a theorem under the symbol it
+# retrieved compiles B (`tk_libsimp_inner_hit`), one in a bucket it did not retrieve keeps B (`tk_libsimp_inner_other`).
+tk_libsimp_z() { # BODY CHANGE: Z with the library simproc `myDecl`, whose body runs BODY (lines) first
+  printf 'import T.A\nimport Lean\nopen Lean Meta Simp\ndef z0 : Nat := 0\nsimproc myDecl (myQ _) := fun _ => do\n%s\n  return .continue\n%s\n' \
+    "$1" "$2" > T/Z.lean
+}
+tk_libsimp_grind_keep_s0() {
+  rd_package; tk_a; tk_libsimp_z '' ''
+  tk_b simp 'myQ 3 = 3' $'def g : Nat := by\n  first | (suffices _h : gP 3 = 3 from 1; (grind); done) | exact 2\n#eval g'
+}
+tk_libsimp_grind_keep_s1() { tk_libsimp_z '' '@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl'; }
+tk_libsimp_grind_keep_c_check() { tk_reason; tk_keep && rd_message 2; }
+tk_libsimp_inst_keep_s0() { tk_inst_libsimproc_s0; }
+tk_libsimp_inst_keep_s1() { tk_inst_libsimproc_z 'instance : MyC String := ⟨5⟩'; }
+tk_libsimp_inst_keep_c_check() { tk_reason; tk_keep && rd_message 2 && rd_message 11; }
+tk_libsimp_inner_body=$'  let goal ← mkFreshExprMVar (← mkEq (mkApp (mkConst ``gP) (mkNatLit 3)) (mkNatLit 3))\n  let t : Elab.TermElabM Unit := do\n    let stx ← `(tactic| grind)\n    discard <| Elab.Tactic.run goal.mvarId! (Elab.Tactic.evalTactic stx)\n  try t.run\' catch _ => pure ()'
+tk_libsimp_inner_s0() { rd_package; tk_a; tk_libsimp_z "$tk_libsimp_inner_body" ''; tk_b simp 'myQ 3 = 3'; }
+tk_libsimp_inner_hit_s0() { tk_libsimp_inner_s0; }
+tk_libsimp_inner_hit_s1() {
+  tk_libsimp_z "$tk_libsimp_inner_body" '@[grind =] theorem gP_eq (n : Nat) : gP n = n := by unfold gP; rfl'
+}
+tk_libsimp_inner_hit_c_check() { tk_reason; rd_built && rd_message 2; }
+tk_libsimp_inner_other_s0() { tk_libsimp_inner_s0; }
+tk_libsimp_inner_other_s1() {
+  tk_libsimp_z "$tk_libsimp_inner_body" '@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl'
+}
+tk_libsimp_inner_other_c_check() { tk_reason; tk_keep && rd_message 2; }
+
+# One generated case per route to grind's theorems or the instance table in the census (`../usageKeys.routes` rows
+# `whole` and `named` of grind and the instance table, and the generic accessors of `tk_sproute_generic`), run by the
+# library simproc in B's `simp`: the route records its read, so a change of the index it reads compiles B again, with
+# B's outputs those of a fresh compile. Each case is `tk_sproute_<id>`.
+tk_sproute_grind=$'@[grind =] theorem myK_g (x : Nat) : myK x 8 = x := rfl'
+# an instance of a class Z adds, so that no instance query of B's own can reach it
+tk_sproute_inst=$'class ZC (α : Type) where\n  z : Nat\ninstance : ZC Nat := ⟨0⟩'
+tk_sproute_body() { # CALL
+  printf '  let r ← (%s)\n  if (unsafe ptrAddrUnsafe r) == 0 then IO.println "route ran at 0"' "$1"
+}
+tk_sproute_define() { # ID CALL CHANGE
+  eval "tk_sproute_$1_s0() { rd_package; tk_a; tk_libsimp_z $(printf '%q' "$(tk_sproute_body "$2")") ''; tk_b simp 'myQ 3 = 3'; }"
+  eval "tk_sproute_$1_s1() { tk_libsimp_z $(printf '%q' "$(tk_sproute_body "$2")") $(printf '%q' "$3"); }"
+  eval "tk_sproute_$1_c_check() { tk_reason; rd_built && rd_message 2; }"
+}
+# ID|CALL|family (grind or inst): the generic accessors of an extension's state, which no routes row names
+tk_sproute_generic=(
+  'grindExt_getState|return Grind.grindExt.getState (← getEnv)|grind'
+  'grindExt_envExtension|return Grind.grindExt.ext.toEnvExtension.getState (← getEnv)|grind'
+  'grindExt_moduleEntries|return Grind.grindExt.ext.getModuleEntries (← getEnv) ((← getEnv).getModuleIdx? `T.Z).get!|grind'
+  'instanceExtension_envExtension|return instanceExtension.ext.toEnvExtension.getState (← getEnv)|inst'
+  'instanceExtension_moduleEntries|return instanceExtension.ext.getModuleEntries (← getEnv) ((← getEnv).getModuleIdx? `T.Z).get!|inst')
+for tk_g in "${tk_sproute_generic[@]}"; do
+  IFS='|' read -r tk_id tk_call tk_fam <<< "$tk_g"
+  if [ "$tk_fam" = grind ]; then tk_sproute_define "$tk_id" "$tk_call" "$tk_sproute_grind"
+  else tk_sproute_define "$tk_id" "$tk_call" "$tk_sproute_inst"; fi
+done
+# the rows of grind and the instance table: a name under `Lean.Meta.Grind.`, or an instance-table route
+tk_sproute_row() { [[ $1 = Lean.Meta.Grind.* || $1 = Lean.Meta.getGlobalInstancesIndex || $1 = Lean.Meta.instanceExtension ||
+  $1 = Lean.Meta.getErasedInstances ]]; }
+while IFS= read -r tk_row; do
+  tk_row=${tk_row%%#*}
+  read -r tk_name tk_kind _ <<< "${tk_row%%|*}"
+  [ -n "${tk_name:-}" ] || continue
+  { [ "$tk_kind" = whole ] || [ "$tk_kind" = named ]; } && tk_sproute_row "$tk_name" || continue
+  tk_call= tk_change=
+  if [[ $tk_row = *'|'* ]]; then
+    tk_rest=${tk_row#*|}
+    tk_call=${tk_rest%%|*}
+    [[ $tk_rest = *'|'* ]] && tk_change=${tk_rest#*|}
+  fi
+  tk_call=$(echo "$tk_call" | sed 's/^ *//; s/ *$//')
+  tk_change=$(echo "$tk_change" | sed 's/^ *//; s/ *$//')
+  [ -n "$tk_call" ] || tk_call=$tk_name
+  if [ -n "$tk_change" ]; then tk_change=$(printf '%b' "$tk_change")
+  elif [[ $tk_name = Lean.Meta.Grind.* ]]; then tk_change=$tk_sproute_grind
+  else tk_change=$tk_sproute_inst; fi
+  tk_sproute_define "${tk_name//./_}" "$tk_call" "$tk_change"
+done < "$tk_routes_file"
