@@ -211,7 +211,7 @@ LAKE_ARTIFACT_CACHE=false test_run build Test.OM
 test_exp -f .lake/build/lib/lean/Test/OM.usepack
 test_cmd_fails usepack_has .lake/build/lib/lean/Test/OM.usepack k
 printf 'def ow := 2\n' > Test/OW.lean
-LAKE_ARTIFACT_CACHE=false test_err "error: Test/OM.lean" build -v Test.OM
+LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/OM.lean" build -v Test.OM
 no_match_text "Replayed Test.OM" produced.out
 # the same with `--rehash`
 printf 'def rw1 := 1\n' > Test/RW.lean
@@ -222,7 +222,7 @@ LAKE_ARTIFACT_CACHE=false test_run --rehash build Test.RM
 test_exp -f .lake/build/lib/lean/Test/RM.usepack
 test_cmd_fails usepack_has .lake/build/lib/lean/Test/RM.usepack k
 printf 'def rw1 := 2\n' > Test/RW.lean
-LAKE_ARTIFACT_CACHE=false test_err "error: Test/RM.lean" --rehash build -v Test.RM
+LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/RM.lean" --rehash build -v Test.RM
 no_match_text "Replayed Test.RM" produced.out
 # the same through an intermediate import, compiled while OT still had digests
 printf 'def ot := 1\n' > Test/OT.lean
@@ -234,7 +234,7 @@ LAKE_ARTIFACT_CACHE=false test_run build Test.OJ
 test_exp -f .lake/build/lib/lean/Test/OJ.usepack
 test_cmd_fails usepack_has .lake/build/lib/lean/Test/OJ.usepack k
 printf 'def ot := 2\n' > Test/OT.lean
-LAKE_ARTIFACT_CACHE=false test_err "error: Test/OJ.lean" build -v Test.OJ
+LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/OJ.lean" build -v Test.OJ
 no_match_text "Replayed Test.OJ" produced.out
 # an import's .olean compiled from other contents behind Lake's back, with its source and records as
 # they were: under `--rehash` its importer, compiled against the old .olean, is checked against the new
@@ -247,7 +247,7 @@ LAKE_ARTIFACT_CACHE=false test_run build Test.VM
 printf 'def va := 2\n' > Test/VA.lean
 "$LAKE" env lean Test/VA.lean -o .lake/build/lib/lean/Test/VA.olean
 printf 'def va := 1\n' > Test/VA.lean
-LAKE_ARTIFACT_CACHE=false test_err "error: Test/VM.lean" --rehash build -v Test.VM
+LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/VM.lean" --rehash build -v Test.VM
 no_match_text "Replayed Test.VM" produced.out
 # without `--rehash`, such an .olean keeps its old `.hash`, which the check never reads: it hashes the
 # bytes. HM's trace goes stale through an unrelated edit to HX, so a build without the cutoff compiles HM
@@ -262,7 +262,7 @@ printf 'def ha := 2\n' > Test/HA.lean
 "$LAKE" env lean Test/HA.lean -o .lake/build/lib/lean/Test/HA.olean
 printf 'def ha := 1\n' > Test/HA.lean
 printf 'def hx := 0\ndef hx2 := 0\n' > Test/HX.lean
-LAKE_ARTIFACT_CACHE=false test_err "error: Test/HM.lean" build -v Test.HM
+LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/HM.lean" build -v Test.HM
 no_match_text "Replayed Test.HM" produced.out
 # the same for the module's own .olean: GM compiles again instead of keeping the rewritten one
 printf 'def gx := 0\n' > Test/GX.lean
@@ -283,7 +283,7 @@ printf 'module\npublic def du : Nat := 2\n' > Test/UH.lean
 "$LAKE" env lean Test/UH.lean -o .lake/build/lib/lean/Test/UH.olean
 printf 'module\npublic def du : Nat := 1\n' > Test/UH.lean
 printf 'def ux := 0\ndef ux2 := 0\n' > Test/UX.lean
-LAKE_ARTIFACT_CACHE=false test_err "error: Test/UN.lean" build -v Test.UN
+LAKE_ARTIFACT_CACHE=false test_err "error: ./Test/UN.lean" build -v Test.UN
 no_match_text "Replayed Test.UN" produced.out
 # a failed rebuild leaves no usage-cutoff records behind
 printf 'import Test.A\ndef b : Bool := a\n' > Test/B.lean
@@ -320,9 +320,9 @@ printf 'import Test.KS\ndef m : Std.HashMap Nat Nat := {}\n' > Test/MS.lean
 printf 'import Test.MS\ndef n := m\n' > Test/NS.lean
 test_run build Test.NS
 printf 'def k := 2\n' > Test/KS.lean
-test_err "error: Test/MS.lean" build -v Test.NS
+test_err "error: ./Test/MS.lean" build -v Test.NS
 printf 'import Test.MS\ntheorem t : m.size = 0 := rfl\n' > Test/PS.lean
-test_err "error: Test/MS.lean" build Test.PS
+test_err "error: ./Test/MS.lean" build Test.PS
 # two levels: KK -> J -> MM, MM uses Std.HashMap, which only KK imports
 printf 'import Std.Data.HashMap\ndef kk := 1\n' > Test/KK.lean
 printf 'import Test.KK\ndef j := 1\n' > Test/J.lean
@@ -344,14 +344,14 @@ match_text "Built Test.KK" produced.out
 match_text "Replayed Test.MM" produced.out
 # J drops it too: MM must rebuild and fail as from scratch
 printf 'import Test.KK\ndef j := 2\n' > Test/J.lean
-test_err "error: Test/MM.lean" build -v Test.MM
+test_err "error: ./Test/MM.lean" build -v Test.MM
 # J's source unchanged and KK drops the import: J's closure changed, so J rebuilds in the same run, and MM,
 # checked after J, reads J's new closure and rebuilds
 printf 'import Std.Data.HashMap\ndef kk := 1\n' > Test/KK.lean
 printf 'import Test.KK\ndef j := 1\n' > Test/J.lean
 test_run build Test.MM
 printf 'def kk := 1\n' > Test/KK.lean
-test_err "error: Test/MM.lean" build -v Test.MM
+test_err "error: ./Test/MM.lean" build -v Test.MM
 match_text "Built Test.J" produced.out
 no_match_text "Replayed Test.MM" produced.out
 # `used` and `extra` modules outside the workspace are toolchain modules, pinned by the Lean githash in the
@@ -382,11 +382,11 @@ printf 'partial def f (n : Nat) : Nat := if n = 0 then 2 else f (n - 1)\n' > Tes
 printf 'import Test.PX\ntheorem t : f 1 = 2 := by native_decide\n' > Test/PM.lean
 test_run build Test.PM
 printf 'partial def f (n : Nat) : Nat := if n = 0 then 3 else f (n - 1)\n' > Test/PX.lean
-test_err "error: Test/PM.lean" build -v Test.PM
+test_err "error: ./Test/PM.lean" build -v Test.PM
 printf 'partial def f (n : Nat) : Nat := if n = 0 then 2 else f (n - 1)\n' > Test/PX.lean
 test_run build Test.PM
 printf 'partial def f (n : Nat) : Nat := if n = 0 then 3 else f (n - 1)\n' > Test/PX.lean
-LAKE_USAGE_CUTOFF=0 test_err "error: Test/PM.lean" build -v Test.PM
+LAKE_USAGE_CUTOFF=0 test_err "error: ./Test/PM.lean" build -v Test.PM
 # a user constant named `_moduleUsage` has its own digest, like any other constant: a change to its value
 # rebuilds a module that proved it through an intermediate `def`. The same for a name declared by `addDecl` from
 # `run_cmd`, which can declare any name (no compiled code, so the intermediate is `noncomputable`)
@@ -395,7 +395,7 @@ printf 'import Test.MX\ndef md : Nat := _moduleUsage\n' > Test/MA.lean
 printf 'import Test.MA\ntheorem mb : md = 1 := rfl\n' > Test/MB.lean
 test_run build Test.MB
 printf 'def _moduleUsage : Nat := 2\n' > Test/MX.lean
-test_err "error: Test/MB.lean" build -v Test.MB
+test_err "error: ./Test/MB.lean" build -v Test.MB
 mkDecl() {
   printf 'import Lean\nopen Lean Elab Command in\nrun_cmd liftCoreM <| addDecl <| .defnDecl { name := `_moduleUsage, levelParams := [], type := mkConst ``Nat, value := mkNatLit %s, hints := .abbrev, safety := .safe }\n' "$1"
 }
@@ -404,7 +404,7 @@ printf 'import Test.MY\nnoncomputable def me : Nat := _moduleUsage\n' > Test/MC.
 printf 'import Test.MC\ntheorem mf : me = 1 := rfl\n' > Test/MD.lean
 test_run build Test.MD
 mkDecl 2 > Test/MY.lean
-test_err "error: Test/MD.lean" build -v Test.MD
+test_err "error: ./Test/MD.lean" build -v Test.MD
 # `bv_decide` checks its certificate with compiled toolchain code only: its module stays skippable
 printf 'def y := 1\n' > Test/BY.lean
 printf 'import Test.BY\nimport Std.Tactic.BVDecide\ntheorem tb (x : BitVec 8) : x + 0#8 = x := by bv_decide\n' \
@@ -452,7 +452,7 @@ printf 'import Test.WrA\ndef wk (xs : List Nat) : List Nat := wrMap Nat.succ xs\
 test_run build Test.WrM
 printf 'import Test.WrB\ndef wh (xs : List Nat) : List Nat := wrMap (· * 10) xs\n' > Test/WrA.lean
 printf 'import Test.WrM\ntheorem bad : wk [1, 2, 3] = [10, 20, 30] := by native_decide\n' > Test/WrN.lean
-test_err "error: Test/WrN.lean" build -v Test.WrN
+test_err "error: ./Test/WrN.lean" build -v Test.WrN
 match_text "Built Test.WrM" produced.out
 # an importee's calling convention: dropping `@&` makes `bf` consume its argument, so the importer's compiled
 # code, which still releases it after the call, must be compiled again
@@ -521,7 +521,7 @@ lake_out build -v Test.PN
 match_text "Built Test.PP" produced.out
 match_text "Replayed Test.PN" produced.out
 printf 'def pq69 : Nat := 70\n' > Test/PQ69.lean
-test_err "error: Test/PN.lean" build -v Test.PN
+test_err "error: ./Test/PN.lean" build -v Test.PN
 printf 'def pq69 : Nat := 69\n' > Test/PQ69.lean
 test_run build Test.PN
 for k in $plast $pfirst; do

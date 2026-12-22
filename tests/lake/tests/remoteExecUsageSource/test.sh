@@ -72,7 +72,7 @@ log, target, tree = sys.argv[1:]
 source = target.replace('.', '/') + '.lean'
 data = (Path(tree) / source).read_bytes()
 for act in map(json.loads, Path(log).read_text().splitlines()):
-    if source not in act['argv']:
+    if './' + source not in act['argv']:
         continue
     # The source under both of its names (`remoteClientSrcPath`), with one digest and executable bit
     found = [item for item in act['inputs'] if item[0] in ('src/' + source, source)]
