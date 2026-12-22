@@ -357,12 +357,13 @@ case_11() {
   restore_check unmarked "$W/unpack-$s/$OUT/A.trace"
 }
 
-# make_release_tree TREE RELEASE: make_chain's tree, at the Git tag `release`, whose package downloads its build archive
-# from the `file:` release repository RELEASE (`releases/download/release/release.tgz`).
+# make_release_tree TREE RELEASE [LINE]: make_chain's tree, at the Git tag `release`, whose package downloads its build
+# archive from the `file:` release repository RELEASE (`releases/download/release/release.tgz`), with the package
+# configuration line LINE, if given.
 make_release_tree() {
   make_chain "$1"
-  printf 'name = "cutoff"\nreleaseRepo = "file://%s"\nbuildArchive = "release.tgz"\n\n[[lean_lib]]\nname = "T"\n' \
-    "$2" > "$1/lakefile.toml"
+  printf 'name = "cutoff"\nreleaseRepo = "file://%s"\nbuildArchive = "release.tgz"\n%s\n[[lean_lib]]\nname = "T"\n' \
+    "$2" "${3:-}" > "$1/lakefile.toml"
   git -C "$1" init -q
   git -C "$1" add -A
   git -C "$1" -c user.name=test -c user.email=test@example.com -c commit.gpgSign=false commit -qm release
@@ -756,9 +757,9 @@ same_state() {
   if [ ! -e "$1" ]; then echo missing; elif cmp -s "$1" "$2"; then echo same; else echo changed; fi
 }
 
-# found TEXT FILE: whether FILE holds the text TEXT: `yes` or `no`
+# found TEXT FILE: whether FILE holds the text TEXT: `yes` or `no` (also when FILE is missing)
 found() {
-  if grep -qF -- "$1" "$2"; then echo yes; else echo no; fi
+  if grep -qsF -- "$1" "$2"; then echo yes; else echo no; fi
 }
 
 # dir_marks BUILD DIR...: for each directory DIR in the build directory BUILD, DIR, its mode (`stat -c %a`) and the
@@ -773,6 +774,9 @@ dir_marks() {
     printf ' %s;' "$(mark_state "$build/$d/x.trace")"
   done
 }
+
+# Cases 22 to 27 unpack with LAKE_REMOTE_CACHE and LAKE_REMOTE_EXEC unset: the unpack's walk reads neither setting, so
+# one setting covers them.
 
 # (22) An unpack removes the shared-cache mark from a trace in a directory without read or search permission as well,
 # as a user other than root, and gives each such directory its mode back. The archive (`lake pack`'s) has last the
@@ -911,30 +915,68 @@ case_25() {
   done
 }
 
-# (26) An unpack whose new trace cannot be written fails, naming the trace, and writes nothing through a hard link to a
-# file outside the build directory. Before the unpack the tree's `lib/lean/T/F.trace` is a hard link to a file outside,
-# `o.json`: A's marked trace with a list `pad` of 400000 zeros, written without spaces. Lake writes the trace without
-# the mark indented, each element of `pad` on a line of its own, more than twice as long; the unpack runs under a file
-# size limit (`ulimit -f`, with SIGXFSZ ignored) above the size of o.json, of the archive (`lake pack`'s) and of each of
-# its members, but below that. `lake unpack` and a download (case 12) exit 1, their output names F.trace and the
-# strip's failure, and the file outside keeps its bytes.
-case_26() {
-  local pack="$W/fsize-pack-$s" release="$W/fsize-release-$s" archive route tree outside limit status out got
-  archive="$release/releases/download/release/release.tgz"
+# fsize_check: fails, as a fixture failure, when this kernel does not enforce a file size limit (`ulimit -f`)
+fsize_check() {
   (ulimit -f 64; trap '' XFSZ; head -c 200000 /dev/zero > "$W/fsize-$s.probe") 2> /dev/null || true
   if [ "$(wc -c < "$W/fsize-$s.probe")" -gt 65536 ]; then
     echo "FIXTURE FAILURE: the file size limit (ulimit -f) is not enforced"
     return 1
   fi
+}
+
+# pad_trace TRACE OUT: writes to OUT the trace TRACE with a list `pad` of 400000 zeros, without spaces. Lake writes a
+# trace indented, each element of `pad` on a line of its own, so more than twice as long.
+pad_trace() {
+  "$PYTHON" -c 'import json, sys
+trace = json.load(open(sys.argv[1]))
+trace["pad"] = [0] * 400000
+open(sys.argv[2], "w").write(json.dumps(trace, separators=(",", ":")))' "$1" "$2"
+}
+
+# fsize_limit FILE... ARCHIVE: a file size limit in KiB (`ulimit -f`) a quarter above the size of each FILE, of ARCHIVE
+# and of each member of ARCHIVE
+fsize_limit() {
+  "$PYTHON" -c 'import os, sys, tarfile
+largest = max([os.path.getsize(p) for p in sys.argv[1:]] + [m.size for m in tarfile.open(sys.argv[-1])])
+print((largest + largest // 4) // 1024)' "$@"
+}
+
+# pack_padded LABEL ARCHIVE: `lake pack` writes to ARCHIVE pack_marked's tree $W/LABEL with its marked A.trace padded
+# (pad_trace)
+pack_padded() {
+  pack_marked "$1" "$W/$1.tgz"
+  pad_trace "$W/$1/$OUT/A.trace" "$W/$1/$OUT/A.trace"
+  mkdir -p "$(dirname "$2")"
+  test_run -d "$W/$1" pack "$2"
+  restore_check archived-mark "$2" lib/lean/T/A.trace
+}
+
+# checked_state LABEL MODULE HASH: whether the service-mode build LABEL, with SERVER_LOG emptied before it, checked
+# MODULE: `checked` when it read the shared mapping of MODULE's input HASH or ran MODULE, else `unchecked`
+checked_state() {
+  local reads
+  reads=$("$PYTHON" -c 'import re, sys
+paths = re.findall(r"^GET (\S+) -> ", open(sys.argv[1]).read(), re.MULTILINE)
+print(sum(path.endswith(f"/in/{sys.argv[2]}.json") for path in paths))' "$SERVER_LOG" "$3")
+  if [ "$reads" -gt 0 ] || run_targets "$1" 2> /dev/null | grep -qx "$2"; then echo checked; else echo unchecked; fi
+}
+
+# (26) An unpack whose new trace cannot be written removes the trace, with a warning naming it, and writes nothing
+# through a hard link to a file outside the build directory. Before the unpack the tree's `lib/lean/T/F.trace` is a hard
+# link to a file outside, `o.json`: A's marked trace padded (pad_trace). The unpack runs under a file size limit
+# (fsize_limit, with SIGXFSZ ignored) above the size of o.json, of the archive (`lake pack`'s) and of each of its
+# members, but below the trace that Lake writes. `lake unpack` and a download (case 12) exit 0, their output warns that
+# F.trace was removed, F.trace is gone, and the file outside keeps its bytes. No case reaches the unpack's failure for a
+# marked trace that can be neither replaced nor removed.
+case_26() {
+  local pack="$W/fsize-pack-$s" release="$W/fsize-release-$s" archive route tree outside limit status out got
+  archive="$release/releases/download/release/release.tgz"
+  fsize_check
   pack_marked "fsize-pack-$s" "$pack.tgz"
   mkdir -p "$(dirname "$archive")"
   cp "$pack.tgz" "$archive"
-  limit=$("$PYTHON" -c 'import json, os, sys, tarfile
-trace = json.load(open(sys.argv[1]))
-trace["pad"] = [0] * 400000
-open(sys.argv[2], "w").write(json.dumps(trace, separators=(",", ":")))
-largest = max([os.path.getsize(p) for p in sys.argv[2:]] + [m.size for m in tarfile.open(sys.argv[3])])
-print((largest + largest // 4) // 1024)' "$pack/$OUT/A.trace" "$W/fsize-$s.json" "$archive")
+  pad_trace "$pack/$OUT/A.trace" "$W/fsize-$s.json"
+  limit=$(fsize_limit "$W/fsize-$s.json" "$archive")
   for route in unpack release; do
     tree="$W/fsize-$route-$s"
     outside="$W/fsize-$route-$s.outside"
@@ -946,14 +988,107 @@ print((largest + largest // 4) // 1024)' "$pack/$OUT/A.trace" "$W/fsize-$s.json"
     status=0
     (ulimit -f "$limit"; trap '' XFSZ; unpack_by "$route" "$tree" "$archive") > "$out" 2>&1 || status=$?
     cat "$out"
-    got="exit $status; names F.trace: $(found "$OUT/F.trace: could not remove the shared-cache mark" "$out");"
-    got+=" strip failure: $(found 'some unpacked traces could not be stripped of the shared-cache mark' "$out");"
-    got+=" o.json $(same_state "$outside/o.json" "$W/fsize-$s.json")"
-    test_exp "$got" = 'exit 1; names F.trace: yes; strip failure: yes; o.json same'
+    got="exit $status; warns: $(found "$OUT/F.trace: removed the trace, as its shared-cache mark could not be removed" \
+      "$out"); F.trace $(mark_state "$tree/$OUT/F.trace"); o.json $(same_state "$outside/o.json" "$W/fsize-$s.json")"
+    test_exp "$got" = 'exit 0; warns: yes; F.trace missing; o.json same'
   done
 }
 
-restore_cases=(1 2 3 4 5 7 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26)
+# (27) An unpack removes the shared-cache mark from a trace whose mark's key spells letters with `\u` escapes as well,
+# which a JSON reader reads as the mark's key: a `\u` escape is the only way a JSON key can spell a letter differently.
+# For each form of the key, one letter escaped (`"fromRemote\u0043ache"`) and every letter escaped, the archive is `lake
+# pack`'s of pack_marked's tree with A's trace so changed, so that its bytes do not hold the text `fromRemoteCache`.
+# `lake unpack` and a download (case 12) of each archive exit 0, and A's unpacked trace, read through its name, has no
+# mark.
+case_27() {
+  local pack="$W/escaped-key-pack-$s" form release archive route tree status got
+  pack_marked "escaped-key-pack-$s" "$pack.tgz"
+  cp "$pack/$OUT/A.trace" "$pack.trace"
+  for form in one every; do
+    archive="$W/escaped-key-release-$form-$s/releases/download/release/release.tgz"
+    test_cmd "$PYTHON" -c 'import sys
+text = open(sys.argv[1]).read()
+assert text.count("\"fromRemoteCache\"") == 1, text
+key = "fromRemote\\u0043ache" if sys.argv[3] == "one" else "".join(f"\\u{ord(c):04x}" for c in "fromRemoteCache")
+open(sys.argv[2], "w").write(text.replace("\"fromRemoteCache\"", f"\"{key}\""))' "$pack.trace" "$pack/$OUT/A.trace" \
+      "$form"
+    mkdir -p "$(dirname "$archive")"
+    test_run -d "$pack" pack "$archive"
+    restore_check archived-mark "$archive" lib/lean/T/A.trace
+    test_cmd "$PYTHON" -c 'import sys, tarfile
+trace = tarfile.open(sys.argv[1]).extractfile("./lib/lean/T/A.trace").read()
+assert b"fromRemoteCache" not in trace, trace' "$archive"
+  done
+  for route in unpack release; do
+    got=
+    for form in one every; do
+      release="$W/escaped-key-release-$form-$s"
+      tree="$W/escaped-key-$form-$route-$s"
+      route_tree "$route" "$tree" "$release"
+      status=0
+      unpack_by "$route" "$tree" "$release/releases/download/release/release.tgz" || status=$?
+      got+="${got:+; }$form: exit $status, A.trace $(mark_state "$tree/$OUT/A.trace")"
+    done
+    test_exp "$got" = 'one: exit 0, A.trace unmarked; every: exit 0, A.trace unmarked'
+  done
+}
+
+# (28) The automatic download of a dependency's build archive (`preferReleaseBuild`) under a file size limit that the
+# trace without the mark exceeds removes the marked trace, so that the build checks its module. The dependency
+# (make_release_tree's, with `preferReleaseBuild = true`) downloads `lake pack`'s archive of pack_marked's tree with A's
+# trace padded (pack_padded), and a root package requires it. A service-mode build of T.A in the root, under the limit
+# (fsize_limit, with SIGXFSZ ignored), exits 0 and reads T.A's shared mapping or runs T.A, and the dependency's A.trace
+# is no longer the archive's (it has no `pad`).
+case_28() {
+  local release="$W/fsize-auto-release-$s" dep="$W/fsize-auto-dep-$s" root="$W/fsize-auto-$s" archive limit status got
+  archive="$release/releases/download/release/release.tgz"
+  fsize_check
+  pack_padded "fsize-auto-pack-$s" "$archive"
+  limit=$(fsize_limit "$archive")
+  make_release_tree "$dep" "$release" 'preferReleaseBuild = true'
+  mkdir -p "$root"
+  printf 'name = "root"\n\n[[require]]\nname = "cutoff"\ngit = "%s"\nrev = "release"\n' "$dep" > "$root/lakefile.toml"
+  test_run -d "$root" update
+  : > "$SERVER_LOG"
+  status=0
+  (ulimit -f "$limit"; trap '' XFSZ; restore_build "fsize-auto-$s" "fsize-auto-$s" "$root" T.A) || status=$?
+  got="build exit $status, T.A $(checked_state "fsize-auto-$s" T.A "$a_hash");"
+  got+=" A.trace padded: $(found '"pad"' "$root/.lake/packages/cutoff/$OUT/A.trace")"
+  test_exp "$got" = 'build exit 0, T.A checked; A.trace padded: no'
+}
+
+# (29) An unpack under a file size limit that the trace without the mark exceeds removes the marked trace, so that a
+# later build checks its module. The archive is `lake pack`'s of pack_marked's tree with A's trace padded (pack_padded),
+# and the limit (fsize_limit, with SIGXFSZ ignored) is above the archive and each of its members. `lake unpack` and a
+# download (case 12), each into a tree without a build directory and into one whose build directory exists, exit 0, A's
+# trace is gone and no trace has the mark; then a service-mode build of T.A exits 0 and reads T.A's shared mapping or
+# runs T.A.
+case_29() {
+  local release="$W/fsize-unpack-release-$s" archive limit route dir label tree status marked build got
+  archive="$release/releases/download/release/release.tgz"
+  fsize_check
+  pack_padded "fsize-unpack-pack-$s" "$archive"
+  limit=$(fsize_limit "$archive")
+  for route in unpack release; do
+    for dir in new existing; do
+      label="fsize-unpack-$route-$dir-$s"
+      tree="$W/$label"
+      route_tree "$route" "$tree" "$release"
+      if [ "$dir" = existing ]; then mkdir -p "$tree/.lake/build"; fi
+      status=0
+      (ulimit -f "$limit"; trap '' XFSZ; unpack_by "$route" "$tree" "$archive") || status=$?
+      marked=$(marked_traces "$tree/.lake/build")
+      got="exit $status; A.trace $(mark_state "$tree/$OUT/A.trace"); marked: ${marked:-none};"
+      : > "$SERVER_LOG"
+      build=0
+      restore_build "$label" "$label" "$tree" T.A || build=$?
+      got+=" build exit $build, T.A $(checked_state "$label" T.A "$a_hash")"
+      test_exp "$got" = 'exit 0; A.trace missing; marked: none; build exit 0, T.A checked'
+    done
+  done
+}
+
+restore_cases=(1 2 3 4 5 7 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29)
 for n in ${RESTORE_CASES:-}; do
   if [[ " ${restore_cases[*]} " != *" $n "* ]]; then
     echo "FAILURE: RESTORE_CASES names no case $n" >&2

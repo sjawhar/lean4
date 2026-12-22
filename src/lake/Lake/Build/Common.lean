@@ -230,11 +230,13 @@ public def SavedTrace.fromRemoteCache : SavedTrace → Bool
 /--
 The text of the trace file `traceFile` without the shared-cache mark (`BuildMetadata.fromRemoteCache`), or `none` when
 it has no mark. Its other fields stay as they are, so a trace that leantar wrote keeps leantar's shape. A file that is no
-JSON object has no mark, and neither does one that cannot be read: a build cannot read it either (`readTraceFile`).
+JSON object has no mark, and neither does one that cannot be read: a build cannot read it either (`readTraceFile`). A
+text that holds neither the mark's name nor a `\u` escape, the only other way a JSON key can spell that name, is not
+parsed.
 -/
 def unmarkedTraceText? (traceFile : FilePath) : BaseIO (Option String) := do
   let .ok contents ← (IO.FS.readFile traceFile).toBaseIO | return none
-  unless contents.contains "fromRemoteCache" do return none
+  unless contents.contains "fromRemoteCache" || contents.contains "\\u" do return none
   let .ok trace@(.obj kvs) := Json.parse contents | return none
   unless (trace.getObjVal? "fromRemoteCache").isOk do return none
   return some (Json.obj (kvs.erase "fromRemoteCache")).pretty
@@ -263,9 +265,13 @@ Removes the shared-cache mark from each trace under `root` (`removeRemoteCacheMa
 unpacked: every `.trace` entry, in any letter case, that is a regular file or a link to one. The walk enters no linked
 directory, whose content an archive cannot write. A directory gets its user's read and search permission only when it
 lacks them, and its user's write permission only when it lacks it and holds a marked trace, each until its entries are
-done; then it gets its mode back. A trace that was there before the unpack loses its mark too, which only makes a later
-build check it again. An entry whose name or metadata cannot be read stays as it is, as a build cannot read it as a trace
-either. Logs each directory it cannot read and each trace it cannot replace, and returns whether there was none.
+done; then it gets its mode back. A set-group-ID directory whose group this user is not in loses that bit if the walk
+changes its mode, as `chmod` then clears it. A trace that was there before the unpack loses its mark too, which only
+makes a later build check it again. A marked trace that cannot be replaced is removed, with a warning, so that no build
+reads its mark and its module is checked or built again. An entry whose name or metadata cannot be read stays as it is,
+as a build cannot read it as a trace either. Logs each directory it cannot read or resolve and each marked trace it can
+neither replace nor remove, and returns whether there was none; such a trace keeps its mark, which an optional fetch of
+a release archive goes on with. An error is thrown when a directory cannot get its mode back.
 -/
 public partial def removeRemoteCacheMarksUnder (root : FilePath) : LogIO Bool := do
   let resolved? ← if System.Platform.isWindows then some <$> IO.FS.realPath root else pure none
@@ -312,8 +318,11 @@ where
           let some text ← unmarkedTraceText? path | continue
           grant 0o200
           if let .error e ← (replaceTraceFile path text).toBaseIO then
-            logError s!"{path}: could not remove the shared-cache mark: {e}"
-            stripped := false
+            if let .error e' ← (IO.FS.removeFile path).toBaseIO then
+              logError s!"{path}: could not remove the shared-cache mark: {e}; nor the trace: {e'}"
+              stripped := false
+            else
+              logWarning s!"{path}: removed the trace, as its shared-cache mark could not be removed: {e}"
         | _ => pure ()
       return stripped
     finally
