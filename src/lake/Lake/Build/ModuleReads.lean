@@ -624,11 +624,13 @@ input digests, without the identity a local compile checks; anything else the co
 or not, leaves it with no key, as locally. A missing or unreadable file, or one without a `cwd`, is an unknown record.
 
 `classify` looks a handed name up only for an entry of the record, and a request hands every artifact of the closure:
-only the names that an entry spells below the input root, and those not in normal form, are made into paths. The check
-of the writer (`LAKE_READS_CHECK`) takes every name too, and fails if the two verdicts differ.
+only the names that an entry spells below the input root, and those not in normal form, are made into paths. With
+`plain`, every name is in normal form (`ServiceHanded.plain`), and a test of its size rules most names out without
+reading them. The check of the writer (`LAKE_READS_CHECK`) takes every name too, and fails if the two verdicts differ
+or a name of a `plain` request is not in normal form.
 -/
 public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs : Array String) (sysroot : String)
-    (cutoff : Bool) (notRaw : Array String := #[]) : IO ModuleReads := do
+    (cutoff : Bool) (notRaw : Array String := #[]) (plain := false) : IO ModuleReads := do
   let some j ← readRecordJson? file | return .unknown
   let .ok (cwd : String) := j.getObjValAs? String "cwd" | return .unknown
   let root := normalizePath (FilePath.mk cwd)
@@ -638,28 +640,32 @@ public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs
     names.filterMap fun (n : String) =>
       match root with
       | some r =>
-        if !plainRelative n then normalizePath (FilePath.mk cwd / FilePath.mk n)
+        if !(plain || plainRelative n) then normalizePath (FilePath.mk cwd / FilePath.mk n)
         else some (if r.isEmpty then n else if r == "/" then "/" ++ n else r ++ "/" ++ n)
       | none => normalizePath (FilePath.mk cwd / FilePath.mk n)
   -- The check of the writer (`LAKE_READS_CHECK`) also checks each name's normal form against `normalizePath`'s
   let check := (← IO.getEnv "LAKE_READS_CHECK").isSome
   if check then
     for n in handed ++ imports ++ outputs do
+      if plain && !plainRelative n then
+        throw <| IO.userError s!"read record check: the request's name {n} is not in normal form"
       let full := normalizePath (FilePath.mk cwd / FilePath.mk n)
       unless (inRoot #[n])[0]? == full do
         throw <| IO.userError s!"read record check: the name {n} under {cwd} is {inRoot #[n]}, not {full}"
-  -- The names an entry of the record spells below the input root (`none`: every name)
-  let named? : Option (Std.HashSet String) := if root.isNone then none else
+  -- The names an entry of the record spells below the input root, and their sizes (`none`: every name)
+  let named? : Option (Std.HashSet String × Std.HashSet Nat) := if root.isNone then none else
     let entries := (j.getObjValAs? (Array (Array String)) "reads").toOption.getD #[]
-    some <| entries.foldl (init := {}) fun s e =>
+    some <| entries.foldl (init := ({}, {})) fun (s, sizes) e =>
       match (e[0]?.bind fun sp => normalizePath (FilePath.mk sp)).bind (relativeToRoot root) with
-      | some n => s.insert n
-      | none => s
+      | some n => (s.insert n, sizes.insert n.utf8ByteSize)
+      | none => (s, sizes)
   let sysroot := FilePath.mk sysroot
   let outs := inRoot outputs
-  let inputs (named? : Option (Std.HashSet String)) : ReadInputs :=
+  let inputs (named? : Option (Std.HashSet String × Std.HashSet Nat)) : ReadInputs :=
     let take (names : Array String) : Array String := match named? with
-      | some s => names.filter fun n => !plainRelative n || s.contains n
+      | some (s, sizes) =>
+        if plain then names.filter fun n => sizes.contains n.utf8ByteSize && s.contains n
+        else names.filter fun n => !plainRelative n || s.contains n
       | none => names
     let notRaw : Std.HashSet String := (take notRaw).foldl (·.insert ·) {}
     { raw := (inRoot ((take handed).filter (!notRaw.contains ·))).foldl (·.insert ·) {}
