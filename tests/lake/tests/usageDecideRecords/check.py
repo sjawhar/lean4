@@ -17,7 +17,8 @@ must be one of CAUSES (tests/lake/tests/usageKeys.causes). Each EXPECT is one of
   M:site.rule=RULE                M's last attempt refused with that rule
   M:site.module=NAME              ... at that module
   M:site.FIELD=VALUE              ... with that value of the site's field (`extension` and `declaration` given as
-                                  names, `/`-separated; `cause`, `useKind`, `construct`, `recorders`, `tables`, `tree`, `stop` as written)
+                                  names, `/`-separated; `construct` as compact JSON, an array of name component
+                                  arrays; `cause`, `useKind`, `recorders`, `tables`, `tree`, `stop` as written)
   M:facts.FACT=STATUS             M's last attempt read FACT with that status (`ok`, `error`, `absent`, `notRead`)
   M:keepRejected=BY               M has a keepRejected record by BY (`keepOutputs`, `sourceChanged`)
   M:noVerdict                     M has a noVerdict record
@@ -184,6 +185,9 @@ def main():
                 got = "/".join(str(c) for c in name_of(got) or ())
             elif key in ("tree", "stop") and got is not None:
                 got = str(got)
+            elif key == "construct":
+                # the kinds, each a name component array, as compact JSON (a kind can hold a comma)
+                got = json.dumps(got, separators=(",", ":"), ensure_ascii=False)
             ok = got == want
         elif rest.startswith("facts."):
             key, _, want = rest[6:].partition("=")
