@@ -1599,12 +1599,13 @@ partial def importCommands (stx : Syntax) : Array (Name × Nat × Nat) :=
   else
     stx.getArgs.foldl (fun acc a => acc ++ importCommands a) #[]
 
-/-- The local build graph of the workspace: every module its libraries list, the root of every executable, every
-module of `names` it builds, and every local module those import, transitively, as Lake finds them
+/-- The local build graph of the workspace: every module its libraries list, the root of every executable of the root
+package, every module of `names` it builds, and every local module those import, transitively, as Lake finds them
 (`Workspace.findModule?`); with each module's imports as its source's header gives them. A library builds its roots'
 local imports though it does not list them, so the graph holds every importer that a build of the workspace's modules
-reaches, from any library's or executable's root. The third component lists the modules whose source does not exist
-(a source a build generates, before a build): their imports are unknown. -/
+reaches, from any library's or executable's root. A dependency's executables are left out: no build of the root
+package builds them, and a dependency cannot import the root package's modules. The third component lists the modules
+whose source does not exist (a source a build generates, before a build): their imports are unknown. -/
 def buildGraph (ws : Workspace) (names : Array Name) :
     IO (Array Module × Std.HashMap Name (Array Name) × Array Module) := do
   let mut seen : Std.HashSet Name := {}
@@ -1615,10 +1616,10 @@ def buildGraph (ws : Workspace) (names : Array Name) :
         unless seen.contains m.name do
           seen := seen.insert m.name
           todo := todo.push m
-    for exe in pkg.leanExes do
-      unless seen.contains exe.root.name do
-        seen := seen.insert exe.root.name
-        todo := todo.push exe.root
+  for exe in ws.root.leanExes do
+    unless seen.contains exe.root.name do
+      seen := seen.insert exe.root.name
+      todo := todo.push exe.root
   for n in names do
     unless seen.contains n do
       if let some m := ws.findModule? n then
@@ -2003,6 +2004,9 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
           (needItems m.lib.pkg.baseName k).foldl (init := acc) fun acc i =>
             let s := needSpec i
             if acc.contains s then acc else acc.push s
+      if needs.isEmpty then
+        throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, and their libraries need no target \
+          that could generate one"
       let env := #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false")]
       let child ← IO.Process.spawn
         { cmd := lake.toString, args := #["build"] ++ needs, cwd := some ws.root.dir, env := env }
