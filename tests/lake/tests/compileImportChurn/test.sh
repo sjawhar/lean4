@@ -38,6 +38,11 @@
 #                cache entry (as trees restoring at once do on the entries their modules share): each restore reads
 #                an entry whose stat Lake has not stored, and the links move only its status-change time and link
 #                count, so the tree must compile nothing (else GAP: churn on a cache entry cost a compile)
+#   importchurn  `T.C` compiles while another process links and unlinks every cache entry (as another tree restoring
+#                from the cache does): `T.C` keeps its key (else GAP: the churn cost the key), and each read of an
+#                import, before the compile or after it, or of an output whose stamp the links moved, takes one read
+#                of the file, as with no churn (else COST: the read was retried while the links moved its
+#                status-change time)
 # INVALID if the `.olean` header has no padding byte. Each case runs with the usage cutoff off (`plain`) and on
 # (`cutoff`).
 source ../common.sh
@@ -165,6 +170,35 @@ run_case() {  # run_case CASE MODE
         else st="GAP (the tree restored the rewritten entry under the old hash)"; fi
       fi
       ;;
+    importchurn)
+      mkdir -p $d/churn
+      python3 - "$d/cache/artifacts" "$d/churn" <<'PY' &
+import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+while True:
+    for e in os.listdir(src):
+        p, q = os.path.join(src, e), os.path.join(dst, e)
+        try:
+            os.link(p, q)
+            os.unlink(q)
+        except OSError:
+            pass
+PY
+      pid=$!
+      sleep 0.5
+      (cd $x && "$LAKE" build -v T.C) > $d/race.log 2>&1 && rc=0 || rc=$?
+      kill $pid 2>/dev/null; wait $pid 2>/dev/null || true
+      cat $d/race.log
+      local most
+      most=$(grep -oE '[0-9]+ reads, [0-9]+ ms\)' $d/race.log | grep -oE '^[0-9]+' | sort -n | tail -1)
+      echo "importchurn: most reads of one file at rest: ${most:-none}"
+      if [ $rc != 0 ]; then st="ERROR (the build failed)"
+      elif ! grep -q "Built T\.C" $d/race.log; then st="INVALID (T.C did not compile)"
+      elif [ -z "$most" ]; then st="INVALID (no read at rest was logged)"
+      elif grep -q "which is not the file its key holds" $d/race.log; then st="GAP (the churn cost T.C its key)"
+      elif [ "$most" -gt 1 ]; then st="COST (a read at rest took $most reads under churn)"
+      else st="NO GAP"; fi
+      ;;
     restorechurn)
       mkdir -p $d/churn
       # a tight loop over every entry, as the restores of many trees and of the modules that share an entry make it
@@ -244,7 +278,7 @@ PY
 for mode in plain cutoff; do
   if [ $mode = plain ]; then export LAKE_USAGE_CUTOFF=0; else export LAKE_USAGE_CUTOFF=1; fi
   for c in ${CASES:-churn putopen putrecord putrename betweenown betweendep linkafter restorerewrite restoresize \
-      restorechurn}; do
+      restorechurn importchurn}; do
     run_case $c $mode
   done
 done
