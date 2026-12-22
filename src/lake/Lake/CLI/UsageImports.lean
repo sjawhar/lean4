@@ -1526,10 +1526,12 @@ def sameButHeader (mod : Name) (k : String) (a b tmp : FilePath) : IO Bool := do
   | "c" => return maskC (← IO.FS.readFile a) == maskC (← IO.FS.readFile b)
   | _ => return false
 
-/-- A round of `verify` (`INTERFACE.md`, section `verify`): the sources with the proposals of `edited`, built twice. -/
+/-- A round of `verify` (`INTERFACE.md`, section `verify`): the sources with the proposals of `edited`, built twice;
+`tried` is the group of candidates the round adds to those already verified together. -/
 structure Round where
   kind : String
   edited : Array Name
+  tried : Array Name
   /-- The exit codes of the round's two builds. -/
   builds : UInt32 × UInt32
   /-- What differs between the round's two builds, and the proposals that made invalid; such a round compares
@@ -1542,18 +1544,21 @@ structure Round where
   /-- Each other file that differs from the baseline, and the proposals it blamed. -/
   differFiles : Array (String × Array Name) := #[]
   dropped : Array Name := #[]
+  /-- Whether nothing named a candidate for what differs, so the group was split in halves. -/
+  split : Bool := false
 
 def outputsJson (ds : Array (String × String)) : Json := Json.mkObj (ds.toList.map fun (k, d) => (k, .str d))
 
 def Round.json (r : Round) : Json := Json.mkObj [
-  ("kind", .str r.kind), ("edited", namesJson r.edited), ("build", toJson r.builds.1.toNat),
+  ("kind", .str r.kind), ("edited", namesJson r.edited), ("tried", namesJson r.tried),
+  ("build", toJson r.builds.1.toNat),
   ("repeat", toJson r.builds.2.toNat), ("nondeterministic", .arr r.repeatDiff.json),
   ("invalid", namesJson r.invalid),
   ("built", .arr <| r.built.map fun (m, ds) => Json.mkObj [("name", nameJson m), ("outputs", outputsJson ds)]),
   ("differ", .arr <| r.differ.map (fun (m, ks, b) =>
       Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("blamed", namesJson b)]) ++
     r.differFiles.map fun (p, b) => Json.mkObj [("path", .str p), ("blamed", namesJson b)]),
-  ("dropped", namesJson r.dropped)]
+  ("dropped", namesJson r.dropped), ("split", toJson r.split)]
 
 /-- `st` with each of `names` that it does not hold given the state `s` and the reason `reason`. -/
 def markAll (st : Std.HashMap Name (String × String)) (names : Array Name) (s reason : String) :
@@ -1743,12 +1748,12 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   let sameHeader (m : Name) (k : String) : IO Bool := sameButHeader m k (tmp / "base" / s!"{m}.{k}") (fileOf m k) tmp
   let noHeader (_ : Name) (_ : String) : IO Bool := pure false
   -- Of the modules that differ, those none of whose closure differs: each blames itself, when it is one of the
-  -- candidates, else the candidates of its closure, or every candidate when it is outside the build graph
+  -- candidates, else the candidates of its closure; a module outside the build graph blames none
   let blame (differ : Array (Name × Array String)) (candidates : Array Name) :
       Array (Name × Array String × Array Name) :=
     let differing := differ.map (·.1)
     differ.map fun (d, ks) =>
-      if !graph.contains d then (d, ks, candidates)
+      if !graph.contains d then (d, ks, #[])
       else
         let cl := closureOf d
         if differing.any fun e => e != d && cl.contains e then (d, ks, #[])
@@ -1809,22 +1814,32 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       let reason := s!"the file {p} differs between two builds of the same sources"
       plainState := markAll plainState editedAll "invalid" reason
       replState := markAll replState editedAll "invalid" reason
-    -- Rounds: the plain removals first, then the replacements on top of those that hold
-    let mut plain := (rows.filter fun r =>
-      (!r.remove.isEmpty || a.plant? == some r.name) && !plainState.contains r.name).map (·.name)
-    let mut repl : Array Name := #[]
+    -- Rounds: the plain removals first, then the replacements on top of those that hold. Each phase keeps the
+    -- candidates verified together so far (`accepted`) and a queue of groups still to try; a round tries `accepted`
+    -- and the queue's first group
+    let mut plainAccepted : Array Name := #[]
     let mut kind := "removals"
+    let mut accepted : Array Name := #[]
+    let mut queue : Array (Array Name) := #[]
+    let firstPlain := (rows.filter fun r =>
+      (!r.remove.isEmpty || a.plant? == some r.name) && !plainState.contains r.name).map (·.name)
+    unless firstPlain.isEmpty do queue := #[firstPlain]
     repeat
-      let candidates := if kind == "removals" then plain else repl
-      if candidates.isEmpty then
+      if queue.isEmpty then
         if kind == "removals" then
+          plainAccepted := accepted
           kind := "replacements"
-          repl := (rows.filter fun r =>
+          accepted := #[]
+          let firstRepl := (rows.filter fun r =>
             r.replace.isSome && !plainState.contains r.name && !replState.contains r.name).map (·.name)
+          unless firstRepl.isEmpty do queue := #[firstRepl]
           continue
         else break
-      let wrote ← writeSources plain repl
-      let editedNow := plain ++ repl.filter (!plain.contains ·)
+      let group := queue[0]!
+      let (plainNow, replNow) :=
+        if kind == "removals" then (accepted ++ group, #[]) else (plainAccepted, accepted ++ group)
+      let wrote ← writeSources plainNow replNow
+      let editedNow := plainNow ++ replNow.filter (!plainNow.contains ·)
       let coneNow := coneOf editedNow
       let n := rounds.size + 1
       let rc ← build
@@ -1833,83 +1848,91 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       let snapR ← snapshotTree ws.root.dir
       let dR ← diffSnapshots snap snapR owners root #[] {} noHeader
       if rc != rcR || !dR.isEmpty then
-        -- The round's two builds differ: nothing it compares means anything. The candidates whose cone holds what
-        -- differs are invalid (every candidate, when what differs is not a module of a candidate's cone), and the
-        -- round runs again without them
+        -- The round's two builds differ: nothing it compares means anything. The group's candidates whose cone holds
+        -- what differs are invalid (the whole group, when the exits differ, when a file no module owns differs, or
+        -- when no candidate's cone holds what differs), and the group is tried again without them
         let mut why : Std.HashMap Name String := {}
         if rc != rcR then
           if detBuild == 0 then detBuild := if rcR != 0 then rcR else rc
-          for r in candidates do
+          for r in group do
             unless why.contains r do
               why := why.insert r s!"round {n}: its two builds exit {rc} and {rcR}"
         for (m, ks) in dR.modules do
           nondet := nondet.push <| Json.mkObj
             [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str s!"round {n}")]
           nondetModules := nondetModules.insert m
-          for r in holding m candidates do
+          for r in holding m group do
             unless why.contains r do
               why := why.insert r s!"round {n}: the outputs of {m} differ between two builds of the same sources \
                 ({", ".intercalate ks.toList})"
         for p in dR.files do
           nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str s!"round {n}")]
           nondetFiles := nondetFiles.insert p
-          for r in candidates do
+          for r in group do
             unless why.contains r do
               why := why.insert r s!"round {n}: the file {p} differs between two builds of the same sources"
         if why.isEmpty then
-          for r in candidates do why := why.insert r s!"round {n}: its two builds differ outside its candidates' cones"
-        let inv := candidates.filter why.contains
+          for r in group do why := why.insert r s!"round {n}: its two builds differ outside its candidates' cones"
+        let inv := group.filter why.contains
         for r in inv do
           let reason := (why[r]?).getD ""
           if kind == "removals" then
             plainState := markAll plainState #[r] "invalid" reason
             replState := markAll replState #[r] "invalid" reason
-            plain := plain.filter (· != r)
           else
             replState := markAll replState #[r] "invalid" reason
-            repl := repl.filter (· != r)
+        let rest := group.filter (!inv.contains ·)
+        queue := if rest.isEmpty then queue.extract 1 queue.size else queue.set! 0 rest
         rounds := rounds.push
-          { kind := kind, edited := editedNow, builds := (rc, rcR), repeatDiff := dR, invalid := inv }
+          { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), repeatDiff := dR, invalid := inv }
         continue
       let d ← diffSnapshots base snap owners root editedNow ignore sameHeader
       let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m =>
         let o := outputsIn snap m
         if o.isEmpty then none else some (m.name, o)
       if let some p := a.plant? then
-        if plantSeen.isNone && plain.contains p then
+        if plantSeen.isNone && kind == "removals" && group.contains p then
           plantSeen := some (((d.modules.find? (·.1 == p)).map (·.2)).getD #[])
       if rc == 0 && d.isEmpty then
         lastPass := wrote
-        rounds := rounds.push { kind := kind, edited := editedNow, builds := (rc, rcR), built := built }
-        if kind == "removals" then
-          kind := "replacements"
-          repl := (rows.filter fun r =>
-            r.replace.isSome && !plainState.contains r.name && !replState.contains r.name).map (·.name)
-          continue
-        else break
-      let blamed := blame d.modules candidates
+        accepted := accepted ++ group
+        queue := queue.extract 1 queue.size
+        rounds := rounds.push
+          { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), built := built }
+        continue
+      -- The modules of the build graph that differ blame the group's candidates of their closure (`blame`); what no
+      -- candidate is named for (a file no module owns, a module outside the graph, a failed build with nothing that
+      -- differs) splits the group in halves, each tried on its own, down to a single candidate, which it drops
+      let blamed := blame d.modules group
       let mut drop := blamed.foldl (init := #[]) fun acc (_, _, bs) => bs.foldl (init := acc) fun acc b =>
         if acc.contains b then acc else acc.push b
-      -- A file outside the graph's modules blames every candidate: nothing says which edit wrote it
-      let blamedFiles := d.files.map (·, candidates)
-      unless d.files.isEmpty do drop := candidates
-      if drop.isEmpty then drop := candidates
+      let blamedFiles := d.files.map (·, if drop.isEmpty then group else #[])
+      let mut split := false
+      if drop.isEmpty then
+        if group.size == 1 then drop := group
+        else split := true
       for x in drop do
         let reason := match blamed.find? fun (_, _, bs) => bs.contains x with
           | some (m, ks, _) => s!"round {n}: the outputs of {m} differ ({", ".intercalate ks.toList})"
-          | none => match d.files[0]? with
-            | some p => s!"round {n}: the file {p} differs"
-            | none => s!"round {n}: the build failed (exit {rc}) with no output that differs"
+          | none => match d.files[0]?, d.modules[0]? with
+            | some p, _ => s!"round {n}: the file {p} differs"
+            | none, some (m, ks) => s!"round {n}: the outputs of {m} differ ({", ".intercalate ks.toList})"
+            | none, none => s!"round {n}: the build failed (exit {rc}) with nothing that differs"
         if kind == "removals" then
           plainState := markAll plainState #[x] "dropped" reason
           replState := markAll replState #[x] "dropped" reason
         else
           replState := markAll replState #[x] "dropped" reason
+      let rest := group.filter (!drop.contains ·)
+      queue := queue.extract 1 queue.size
+      if split then
+        let h := group.size / 2
+        queue := #[group.extract 0 h, group.extract h group.size] ++ queue
+      else if !rest.isEmpty then
+        queue := #[rest] ++ queue
       rounds := rounds.push
-        { kind := kind, edited := editedNow, builds := (rc, rcR), built := built, differ := blamed,
-          differFiles := blamedFiles, dropped := drop }
-      if kind == "removals" then plain := plain.filter (!drop.contains ·)
-      else repl := repl.filter (!drop.contains ·)
+        { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), built := built, differ := blamed,
+          differFiles := blamedFiles, dropped := drop, split := split }
     -- The original sources built again: every file as in the baseline, but those already seen to differ between two
     -- builds of the same sources
     restore
