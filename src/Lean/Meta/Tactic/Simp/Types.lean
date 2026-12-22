@@ -352,14 +352,25 @@ instance : Nonempty MethodsRef :=
 
 abbrev SimpM := ReaderT MethodsRef $ ReaderT Context $ StateRefT State MetaM
 
-@[noinline] def withIncDischargeDepth : SimpM α → SimpM α :=
-  withTheReader Context (fun ctx => { ctx with dischargeDepth := ctx.dischargeDepth + 1 })
+/-- A writer: the context one discharge level deeper. The combinators over the context's writers below are inlined,
+so that a call allocates no closure for its action; the writer, which builds the context, is not (LINUX-4034's seal). -/
+@[noinline]
+def Context.incDischargeDepth (c : Context) : Context :=
+  { c with dischargeDepth := c.dischargeDepth + 1 }
+
+@[inline] def withIncDischargeDepth : SimpM α → SimpM α :=
+  withTheReader Context Context.incDischargeDepth
 
 @[inline] def withSimpTheorems (s : SimpTheoremsArray) : SimpM α → SimpM α :=
   withTheReader Context (fun ctx => ctx.setSimpTheorems s)
 
-@[noinline] def withInDSimp : SimpM α → SimpM α :=
-  withTheReader Context (fun ctx => { ctx with inDSimp := true })
+/-- A writer: the context inside a `dsimp` step. -/
+@[noinline]
+def Context.setInDSimp (c : Context) : Context :=
+  { c with inDSimp := true }
+
+@[inline] def withInDSimp : SimpM α → SimpM α :=
+  withTheReader Context Context.setInDSimp
 
 @[inline] def withInDSimpWithCache (k : ExprStructMap Expr → SimpM (α × ExprStructMap Expr)) : SimpM α := do
   -- replace the cache in the state to ensure the old cache is used linearly.
@@ -566,11 +577,21 @@ def getUserConfigOption [KVMap.Value α] (opt : Lean.Option α) : SimpM α := do
   else
     return Lean.Option.get (← getOptions) opt
 
-@[noinline] def withUserConfig (f : Options → Options) : SimpM α → SimpM α :=
-  withTheReader Context (fun ctx => { ctx with userConfig := f ctx.userConfig})
+/-- A writer: the context with `f` applied to its user options. -/
+@[noinline]
+def Context.modifyUserConfig (c : Context) (f : Options → Options) : Context :=
+  { c with userConfig := f c.userConfig }
 
-@[noinline] def withParent (parent : Expr) (f : SimpM α) : SimpM α :=
-  withTheReader Context (fun ctx => { ctx with parent? := parent }) f
+@[inline] def withUserConfig (f : Options → Options) : SimpM α → SimpM α :=
+  withTheReader Context (·.modifyUserConfig f)
+
+/-- A writer: the context with `parent` as the parent of the term it simplifies. -/
+@[noinline]
+def Context.setParent (c : Context) (parent : Expr) : Context :=
+  { c with parent? := parent }
+
+@[inline] def withParent (parent : Expr) (f : SimpM α) : SimpM α :=
+  withTheReader Context (·.setParent parent) f
 
 /-- The running simp set as a whole read (`Context.simpTheorems`). -/
 @[inline]
