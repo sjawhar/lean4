@@ -1946,22 +1946,30 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
     treeWhole := treeWhole.qsort fun a b => Name.quickLt a.1 b.1 }
   unless keyed.isEmpty do
     -- The toolchain's own entries of each extension read by key: those of the modules without usage digests, which
-    -- `imported` leaves out. Read raw, so the writer records no read of them.
+    -- `imported` leaves out, in the buckets the reader queried (`treeCoreFixed` reads no other). Read raw, so the writer
+    -- records no read of them.
     let toolchainModules := env.header.moduleNames.zipIdx.filter fun (_, i) => !s.hasEntries i
-    let coreOf (ix : IndexedExtension) : Array TreeEntry := Id.run do
+    let coreOf (ix : IndexedExtension) (idx : TreeQueryIndex) : Array TreeEntry := Id.run do
       let some pext := exts.find? (·.name == ix.name) | return #[]
+      let queried (tree b : UInt64) : Bool := match idx.tries[tree]? with
+        | some t => t.strictByRoot.contains b || t.unifyByRoot.contains b
+        | none => false
       return toolchainModules.foldl (init := #[]) fun acc (_, i) =>
         (pext.getModuleEntriesRaw env i).foldl (init := acc) fun acc x =>
-          match ix.keys x with
-          | some k => acc.push
-            { bucket := k.bucket, path := k.path, names := k.names, tree := k.tree, digest := unvouchedDigest }
+          match ix.bucketOf x with
+          | some (tree, b) =>
+            if !queried tree b then acc else
+            match ix.keys x with
+            | some k => acc.push
+              { bucket := k.bucket, path := k.path, names := k.names, tree := k.tree, digest := unvouchedDigest }
+            | none => acc
           | none => acc
     let keptTrees := queries.trees.filter fun t => keyed.any (·.name == t.ext)
     out := { out with
       treeQueries := { queries with trees := keptTrees }
       readTrees := keyed.flatMap fun ix =>
         let idx := queries.indexFor ix.name
-        let core := coreOf ix
+        let core := coreOf ix idx
         let wholeDigest := readClosureDigest (stateRows.getD ix.name #[])
         ix.tries.map fun trie =>
           let fixed := treeCoreFixed idx trie core
