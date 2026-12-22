@@ -31,7 +31,7 @@ public structure ReclientConfig where
   credentialsHelper? : Option FilePath := none
   logDir? : Option FilePath := none
 
-private abbrev DownloadProcesses :=
+abbrev DownloadProcesses :=
   Std.HashMap Nat (IO.Process.Child {stdin := .null, stdout := .piped, stderr := .piped})
 
 public structure Reclient where
@@ -49,7 +49,7 @@ public structure Reclient where
     Std.Mutex (Option (Std.HashMap Nat (IO.Process.Child {stdin := .null, stdout := .piped, stderr := .piped})))
 
 -- Reclient subprocesses write to scratch paths; only Lake can publish their output in the checkout.
-private def runProgram (exe : FilePath) (args : Array String)
+def runProgram (exe : FilePath) (args : Array String)
     (env : Array (String × Option String) := #[]) : IO IO.Process.Output :=
   outputProc {cmd := exe.toString, args, env} (inheritBuildLock := false)
 
@@ -66,7 +66,7 @@ public def Reclient.stop (r : Reclient) : IO Unit := do
     throw (IO.userError s!"stopping reproxy at {r.socket}: {out.stderr}")
   IO.FS.removeDirAll r.root
 
-private def proxyTempDir : IO FilePath := do
+def proxyTempDir : IO FilePath := do
   -- Reclient derives the scanner socket by substituting `reproxy` in the whole address.
   -- Keep both sockets short and independent of the staging directory in TMPDIR.
   let out ← runProgram "mktemp" #["-d", "/tmp/lake-re.XXXXXXXXXX"]
@@ -126,19 +126,19 @@ public def Reclient.start (cfg : ReclientConfig) : IO Reclient := do
     IO.FS.removeDirAll root
     throw err
 
-private def remoteName (name : String) : IO FilePath := do
+def remoteName (name : String) : IO FilePath := do
   let path := FilePath.mk name
   if path.isAbsolute || (name.splitOn "/").any (fun c => c.isEmpty || c == "." || c == "..") ||
       name.contains ',' || name.contains ';' || name.contains '\n' || name.contains '\r' then
     throw (IO.userError s!"invalid reclient path: {name}")
   return path
 
-private def writeMode (path : FilePath) (executable : Bool) : IO Unit := do
+def writeMode (path : FilePath) (executable : Bool) : IO Unit := do
   let owner : IO.AccessRight := {read := true, write := true, execution := executable}
   let other : IO.AccessRight := {read := true, execution := executable}
   IO.setAccessRights path ⟨owner, other, other⟩
 
-private def fetchBlob (r : Reclient) (serial : Nat) (digest : Digest) (path : FilePath) :
+def fetchBlob (r : Reclient) (serial : Nat) (digest : Digest) (path : FilePath) :
     IO IO.Process.Output := do
   let child ← r.downloads.atomically (m := IO) do
     let some downloads ← get | throw (IO.userError "the reclient session was stopped")
@@ -225,7 +225,7 @@ public structure ReclientResult where
   actionLog : Except String ReclientLog
   missing : Array Digest
 
-private def outputDirs (a : ReclientAction) : Array String := Id.run do
+def outputDirs (a : ReclientAction) : Array String := Id.run do
   let mut dirs := a.inputDirs
   for name in a.outputs do
     let some parent := (FilePath.mk name).parent | continue
@@ -236,7 +236,7 @@ private def outputDirs (a : ReclientAction) : Array String := Id.run do
       dirs := dirs.push dir
   return dirs
 
-private def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO ReclientResult := do
+def runStaged (r : Reclient) (a : ReclientAction) (temp : FilePath) : IO ReclientResult := do
   let pending := temp / "input"
   let wdLabel := "w"
   let cwd := pending / wdLabel
