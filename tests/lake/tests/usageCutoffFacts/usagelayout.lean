@@ -239,13 +239,19 @@ def variants (b : ByteArray) (seed : Nat) : Array ByteArray := Id.run do
   return vs
 
 public def main (args : List String) : IO UInt32 := do
+  -- `LAYOUT_SLICE` of `LAYOUT_SLICES` (default 1 of 1) takes every `LAYOUT_SLICES`-th generated seed from the
+  -- `LAYOUT_SLICE`-th, so that the slices of `facts.sh` share the generated texts, and checks its share of the
+  -- 5000 cases; together the slices take every seed and more than 5000 cases
+  let slices := ((← IO.getEnv "LAYOUT_SLICES").bind String.toNat?).getD 1
+  let slice := ((← IO.getEnv "LAYOUT_SLICE").bind String.toNat?).getD 1
   let mut cases := 0
   let mut texts : Array (String × ByteArray × Bool) := #[]
   for f in args do
     texts := texts.push (f, ← IO.FS.readBinFile f, true)
   for seed in [0:60] do
-    texts := texts.push (s!"generated {seed}", layout (seed.toUInt64 + 1) false usageVersion, true)
-    texts := texts.push (s!"generated {seed} with an escape", layout (seed.toUInt64 + 1) true usageVersion, false)
+    if seed % slices == slice - 1 then
+      texts := texts.push (s!"generated {seed}", layout (seed.toUInt64 + 1) false usageVersion, true)
+      texts := texts.push (s!"generated {seed} with an escape", layout (seed.toUInt64 + 1) true usageVersion, false)
   for (what, b, plain) in texts do
     let fast := UsageLayout.decode? b
     if plain && fast.isNone then
@@ -259,7 +265,7 @@ public def main (args : List String) : IO UInt32 := do
       unless sameResult (UsageSidecar.parse? v) (slow v) do
         IO.eprintln s!"failed: the readers differ on a text made from {what} (case {cases})"
         return 1
-  unless cases > 5000 do
+  unless cases * slices > 5000 do
     IO.eprintln s!"failed: only {cases} cases"
     return 1
   -- A `.usage` of the previous format version (15, whose records r25.2's Lean writes with the same fields and another
