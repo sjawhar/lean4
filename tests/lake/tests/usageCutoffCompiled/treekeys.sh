@@ -336,6 +336,29 @@ tk_grind_bvdecide_s0() {
 }
 tk_grind_bvdecide_s1() { tk_grind_other_s1; }
 tk_grind_bvdecide_c_check() { tk_reason; tk_keep && rd_message 1; }
+# These tactics take an `MVarId` target (`.mvarIdTarget`), which their Sym-based preprocessing handles: they build no
+# grind goal and retrieve no grind theorem (only grind's own bv integration, a `.grindTarget`, does, inside the `grind`
+# tactic). So even a grind theorem under the head of B's goal, `HAnd.hAnd` in `x &&& 0 = 0`, keeps B, after `bv_decide`
+# (`tk_grind_bvdecide_meet`) and after `bv_normalize` (`tk_grind_bvnorm_meet`), and B's outputs, its goal's proof among
+# them, equal a clean build's; on the base, which reads the grind set whole, B compiles.
+tk_grind_bvdecide_meet_s0() { tk_grind_bvdecide_s0; }
+tk_grind_bvdecide_meet_s1() { tk_z '@[grind =] theorem bvAndZero (x : BitVec 8) : x &&& 0 = 0 := by simp'; }
+tk_grind_bvdecide_meet_c_check() { tk_reason; tk_keep && rd_message 1; }
+tk_grind_bvnorm_meet_s0() {
+  rd_package; tk_a; tk_z ''; tk_b bv_normalize '∀ x : BitVec 8, x &&& 0 = 0' 'import Std.Tactic.BVDecide'
+}
+tk_grind_bvnorm_meet_s1() { tk_grind_bvdecide_meet_s1; }
+tk_grind_bvnorm_meet_c_check() { tk_reason; tk_keep && rd_message 1; }
+# What these tactics do read of grind's state, they record: the parameters hold grind's norm simp set
+# (`Grind.getSimpContext`, a whole read of `normExt` by `SimpExtension.getTheorems`), so a `[grind norm]` lemma Z adds
+# makes B compile, after `bv_decide` (`tk_grind_bvdecide_norm`) and after `bv_normalize` (`tk_grind_bvnorm_norm`), on the
+# key and on the base alike: the switch to `Grind.mkParamsByKey` keeps that read recorded.
+tk_grind_bvdecide_norm_s0() { tk_grind_bvdecide_s0; }
+tk_grind_bvdecide_norm_s1() { tk_z '@[grind norm] theorem gR_norm (n : Nat) : gR n = n := by unfold gR; rfl'; }
+tk_grind_bvdecide_norm_c_check() { tk_reason; rd_built && rd_message 1; }
+tk_grind_bvnorm_norm_s0() { tk_grind_bvnorm_meet_s0; }
+tk_grind_bvnorm_norm_s1() { tk_grind_bvdecide_norm_s1; }
+tk_grind_bvnorm_norm_c_check() { tk_reason; rd_built && rd_message 1; }
 
 # One generated case per public route to a keyed index's state that reads it (`tests/lake/tests/usageKeys.routes`,
 # rows `whole` and `named`, LINUX-4034): B reaches the state through the route and nothing else, by the row's CALL (a
