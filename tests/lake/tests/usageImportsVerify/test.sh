@@ -10,7 +10,7 @@ mkdir work
 
 # CASES, when set (the fast loop's `CASES=`), runs only those cases
 ALL="executable glob-excluded omitted-root-import unbuilt-consumer custom-target module-facet diagnostics"
-ALL="$ALL file-output environment determinism patch mtime duplicate-rows bisect"
+ALL="$ALL file-output environment determinism patch mtime mtime-nosha duplicate-rows bisect"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do

@@ -262,8 +262,9 @@ patch)
   ;;
 
 # Case 21: a custom target sets the modification time of every output to one stamp after building them. T.Consumer's
-# `.olean` keeps its size and changes its bytes; `verify` must hash every output again in every build
-mtime)
+# `.olean` keeps its size and changes its bytes; `verify` must hash every output again in every build. In
+# `mtime-nosha`, a `sha256sum` that fails comes first on PATH: `verify` hashes with its own SHA-256 and sees the same
+mtime | mtime-nosha)
   base
   cat > T/Consumer.lean <<'EOF'
 import Lean
@@ -294,7 +295,15 @@ target normalized pkg : Unit := do
     unless p.exitCode == 0 do error p.stderr
 EOF
   prepare normalized -- T.Base T.Consumer T.Edit T.Spare
+  if [ "$NAME" = mtime-nosha ]; then
+    mkdir -p ../fakebin
+    printf '#!/bin/sh\ntouch "%s/../sha256sum-called"\nexit 1\n' "$PWD" > ../fakebin/sha256sum
+    chmod +x ../fakebin/sha256sum
+    export PATH="$PWD/../fakebin:$PATH"
+    rm -f ../sha256sum-called
+  fi
   test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json normalized
+  if [ "$NAME" = mtime-nosha ]; then test_cmd test -e ../sha256sum-called; fi
   test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped' determinism=ok
   test_cmd grep -F 'the outputs of T.Consumer differ' verify.json
   ;;
