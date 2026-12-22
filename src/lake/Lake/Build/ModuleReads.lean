@@ -176,20 +176,33 @@ def identityOf (path : String) : BaseIO (String × String) := do
   | .ok m => return (toString m.device, toString m.inode)
   | .error _ => return ("", "")
 
-/-- The state of an object as the runtime's read record writes it (`read_state` in `src/runtime/io.cpp`):
-`<kind>:<size>:<sec>.<nsec>:<sec>.<nsec>` of its modification and status-change times, with the kind `file`, `dir`,
-`link` or `other`. No system call sets the status-change time, so a file put back with its old size and modification
-time on a reused inode has another state. -/
-public def stateOf (m : IO.FS.Metadata) : String :=
+/-- A time as a state writes it (`stateOf`): seconds, a dot and nine digits of nanoseconds. -/
+def stateTime (t : IO.FS.SystemTime) : String :=
+  let ns := toString t.nsec
+  s!"{t.sec}.{"".pushn '0' (9 - ns.length)}{ns}"
+
+/-- The kind, size and modification time of a state (`stateOf`), without its status-change time. -/
+def stateKindSizeModified (m : IO.FS.Metadata) : String :=
   let kind := match m.type with
     | .dir => "dir"
     | .file => "file"
     | .symlink => "link"
     | _ => "other"
-  let time (t : IO.FS.SystemTime) :=
-    let ns := toString t.nsec
-    s!"{t.sec}.{"".pushn '0' (9 - ns.length)}{ns}"
-  s!"{kind}:{m.byteSize}:{time m.modified}:{time m.statusChanged}"
+  s!"{kind}:{m.byteSize}:{stateTime m.modified}"
+
+/-- The state of an object as the runtime's read record writes it (`read_state` in `src/runtime/io.cpp`):
+`<kind>:<size>:<sec>.<nsec>:<sec>.<nsec>` of its modification and status-change times, with the kind `file`, `dir`,
+`link` or `other`. No system call sets the status-change time, so a file put back with its old size and modification
+time on a reused inode has another state. -/
+public def stateOf (m : IO.FS.Metadata) : String :=
+  s!"{stateKindSizeModified m}:{stateTime m.statusChanged}"
+
+/--
+`stateOf`, with `racy` for the status-change time: a state that matches no open, so that a compile handed it reads
+the file again after it (`Lake.importAtRest`, `ReadVerdict.checkImports`).
+-/
+public def racyStateOf (m : IO.FS.Metadata) : String :=
+  s!"{stateKindSizeModified m}:racy"
 
 /--
 What Lake handed a compile, whose observations the key determines (`ModuleReads.classify`), all absolute and normalized:
@@ -279,12 +292,16 @@ public def ReadVerdict.check (v : ReadVerdict) (before : String → Option Hash)
   return none
 
 /--
-The first import artifact of `v.restat` whose bytes are not the ones Lake hashed, by a read of the file at rest at its
-path on the same device and inode (a read during which its stat changes is made again, at most twice more: a link or an
-unlink costs one more read), and the paths whose bytes are. A file rewritten in place and put back during the compile
-is beyond this check, as beyond the open's state (an `.olean` is mapped, so the record has no digest of its bytes).
+The first import artifact of `v.restat` whose bytes are not the ones Lake hashed, by a read of the file at its path on
+the same device and inode, and the paths whose bytes are, each with the reads it took and their milliseconds. A read
+during which the stat moves in its status-change time or link count alone (a link or an unlink, as another tree's
+restore makes) stands; one during which it moves otherwise is made again, at most twice more. A file rewritten in
+place and put back during the compile is beyond this check, as beyond the open's state (an `.olean` is mapped, so the
+record has no digest of its bytes). With each path kept comes the object it was read from, where its whole stat stayed
+the same across the read, which the caller may store with the hash for the build's later importers.
 -/
-public def ReadVerdict.checkImports (v : ReadVerdict) : BaseIO (Option String × Array String) := do
+public def ReadVerdict.checkImports (v : ReadVerdict) :
+    BaseIO (Option String × Array (String × Nat × Nat × Option ((UInt64 × UInt64) × String))) := do
   let stat (p : String) : BaseIO (Option (UInt64 × UInt64 × UInt64 × IO.FS.SystemTime × IO.FS.SystemTime)) := do
     match ← (FilePath.mk p).metadata.toBaseIO with
     | .ok m => return some (m.device, m.inode, m.byteSize, m.modified, m.statusChanged)
@@ -292,15 +309,26 @@ public def ReadVerdict.checkImports (v : ReadVerdict) : BaseIO (Option String ×
   let mut kept := #[]
   for (p, dev, ino, h) in v.restat do
     let mut ok := false
+    let mut reads := 0
+    let mut obj? := none
+    let start ← IO.monoNanosNow
     for _ in [0:3] do
       let before ← stat p
+      reads := reads + 1
       let .ok bytes ← (IO.FS.readBinFile p).toBaseIO | break
       let after ← stat p
-      unless before == after do continue
+      -- the device, inode, size and modification time; not the status-change time, which churn moves
+      let core (s : Option (UInt64 × UInt64 × UInt64 × IO.FS.SystemTime × IO.FS.SystemTime)) :=
+        s.map fun (d, i, n, t, _) => (d, i, n, t)
+      unless core before == core after do continue
       ok := (before.map fun (d, i, _) => (toString d, toString i)) == some (dev, ino) && Hash.ofByteArray bytes == h
+      if ok && before == after then
+        if let .ok m ← (FilePath.mk p).metadata.toBaseIO then
+          let o := ((m.device, m.inode), stateOf m)
+          if after.map (fun (d, i, _) => (d, i)) == some o.1 then obj? := some o
       break
     unless ok do return (some p, kept)
-    kept := kept.push p
+    kept := kept.push (p, reads, ((← IO.monoNanosNow) - start) / 1000000, obj?)
   return (none, kept)
 
 /-- Whether the states `a` and `b` (`stateOf`) differ in the status-change time alone. -/

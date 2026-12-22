@@ -117,7 +117,7 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
     (g0.toString, toString m0.device, toString m0.inode, hash)
   let (bad?, kept) ← ReadVerdict.checkImports
     {reads := .unknown, changed? := none, rehash := #[], restat := #[entry h]}
-  check (bad?.isNone && kept == #[g0.toString]) "the same bytes after a status-only change: kept"
+  check (bad?.isNone && kept.map (·.1) == #[g0.toString]) "the same bytes after a status-only change: kept"
   let (bad?, _) ← ReadVerdict.checkImports
     {reads := .unknown, changed? := none, rehash := #[], restat := #[entry (Hash.ofByteArray "other bytes".toUTF8)]}
   check (bad? == some g0.toString) "other bytes after a status-only change: not the key's file"

@@ -880,9 +880,13 @@ Reads `path` at rest (`withFileObj`) against the hash `hash`, as git's index loo
 changed. A file racily clean (`racyFor`) for at most 1.2 s more is read again once the window is past; one for longer
 (a file system with whole-second or coarser times, changed within its tick) is unsettled.
 -/
-public def readAtRest (path : FilePath) (hash : Hash) (text := false) (churn := false) : BaseIO AtRest := do
+public def readAtRest (path : FilePath) (hash : Hash) (text := false) (churn := false)
+    (reads? : Option (IO.Ref Nat) := none) : BaseIO AtRest := do
+  let take : BaseIO (Except IO.Error (Option (ByteArray × Hash))) := do
+    if let some reads := reads? then reads.modify (· + 1)
+    readEntryBytes? path text |>.toBaseIO
   for attempt in [0:2] do
-    let (bytes?, obj?) ← withFileObj path (readEntryBytes? path text |>.toBaseIO) churn
+    let (bytes?, obj?) ← withFileObj path take churn
     match bytes? with
     | .ok (some (_, h)) =>
       if h != hash then return .differs
@@ -897,10 +901,32 @@ public def readAtRest (path : FilePath) (hash : Hash) (text := false) (churn := 
   return .unsettled
 
 /-- The object of `path` read at rest whose bytes have the hash `hash` (`readAtRest`), if any. -/
-public def recordedObj? (path : FilePath) (hash : Hash) (text := false) : BaseIO (Option FileObj) := do
-  match ← readAtRest path hash text with
+public def recordedObj? (path : FilePath) (hash : Hash) (text := false) (reads? : Option (IO.Ref Nat) := none) :
+    BaseIO (Option FileObj) := do
+  match ← readAtRest path hash text (reads? := reads?) with
   | .same obj => return some obj
   | _ => return none
+
+/--
+A read of the import `path` against `hash`, for the key of an importer's compile, robust to churn (the hard links and
+unlinks of trees that restore from the same cache, which move a file's status-change time and link count): one read
+between two stats, with no wait. The object returned is the one stated before the read, whose bytes are `hash`'s.
+Where the stat moved during the read in its status-change time or link count alone, or the file is racily clean
+(`isRacy`), the state's status-change time is `racy`: it matches no open, so the compile's check reads the file again
+after the compile (`ReadVerdict.checkImports`), and a rewrite that landed during this read is never keyed. `none`
+where the bytes are not `hash`'s or the object changed otherwise.
+-/
+public def importAtRest (path : FilePath) (hash : Hash) (reads? : Option (IO.Ref Nat) := none) :
+    BaseIO (Option FileObj) := do
+  let .ok mb ← path.metadata.toBaseIO | return none
+  let before : FileObj := ((mb.device, mb.inode), stateOf mb)
+  if let some reads := reads? then reads.modify (· + 1)
+  let .ok (some (_, h)) ← (readEntryBytes? path false).toBaseIO | return none
+  if h != hash then return none
+  let some after ← fileObj? path | return none
+  unless before.sameIgnoringStatus after do return none
+  if before == after && !(← isRacy mb) then return some before
+  return some (before.1, racyStateOf mb)
 
 /-- The stat a cache entry is stored with (`entryStatFile`): its device, inode, kind, size and modification time. -/
 def entryStat (m : IO.FS.Metadata) : String :=

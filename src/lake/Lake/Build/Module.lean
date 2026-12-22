@@ -2758,9 +2758,13 @@ def Module.buildLean
               | some (h, none) => do
                 -- No object stored with the hash is still at the path: its bytes, read at rest, must be the ones
                 -- hashed, and the object read is the one recorded (none, for every importer, if they are not)
-                let o? ← recordedObj? k h
+                let reads ← IO.mkRef 0
+                let start ← IO.monoNanosNow
+                let o? ← importAtRest k h (reads? := some reads)
+                let ms := ((← IO.monoNanosNow) - start) / 1000000
                 logVerbose s!"{mod.name}: Lake holds no object of the import '{k}' that is still at its path, so it \
-                  read its bytes ({if o?.isSome then "the ones hashed" else "not the ones hashed, or not at rest"})"
+                  read its bytes ({if o?.isSome then "the ones hashed" else "not the ones hashed, or not at rest"}; \
+                  {← reads.get} reads, {ms} ms)"
                 (importIdsRef.atomically (modify (·.insert k (o?.map (h, some ·)))) : BaseIO Unit)
                 pure (o?.map (·, h))
               | none => pure none
@@ -2803,9 +2807,16 @@ def Module.buildLean
       -- makes), on the same device and inode with the same size and time, is hashed again: its key holds if its bytes
       -- are those Lake hashed
       let (importChanged?, rehashed) ← verdict.checkImports
-      for p in rehashed do
+      for (p, reads, ms, obj?) in rehashed do
         logVerbose s!"{mod.name}: its compile read '{p}', whose status changed after Lake hashed it; its bytes are the \
-          ones its key holds"
+          ones its key holds ({reads} reads, {ms} ms)"
+        -- The state read again is stored with the hash for the build's later importers, as git's index refreshes a
+        -- file's stat once its bytes are the ones recorded, unless racily clean (`isRacy`) or moved since the read
+        if let some obj := obj? then
+          if let some h := importHashes.get? p then
+            if let .ok m ← (FilePath.mk p).metadata.toBaseIO then
+              if ((m.device, m.inode), stateOf m) == obj && !(← isRacy m) then
+                (importIdsRef.atomically (modify (·.insert p (some (h, some obj)))) : BaseIO Unit)
       let changed? ← match verdict.changed? <|> importChanged? with
         | some p => pure (some p)
         | none => verdict.check hashBefore
@@ -4225,7 +4236,10 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
       if old.get? descr.relPath.toString == some (stampLine descr.relPath.toString m) && !(← isRacy m) then continue
       -- Not the object the stamp stored (a link or an unlink since, a rewrite, or no stamp), or racily clean: Lake
       -- reads its bytes again, as git's index does for a file whose stat changed
-      let atRest ← readAtRest path descr.hash
+      let reads ← IO.mkRef 0
+      let start ← IO.monoNanosNow
+      let atRest ← readAtRest path descr.hash (reads? := some reads)
+      let took := s!"{← reads.get} reads, {((← IO.monoNanosNow) - start) / 1000000} ms"
       if atRest matches .unsettled | .unreadable then return none
       let some obj := (match atRest with | .same o => some o | _ => none) | do
         -- Other bytes than the trace's: never adopted. Where the file is the cache entry (an output restored as a
@@ -4244,7 +4258,7 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
       -- any other file takes the full path
       unless obj == ((m.device, m.inode), stateOf m) && (← isCacheEntry cache descr m) do return none
       logVerbose s!"{mod.name}: its output '{path}' changed status since its stamp, so Lake hashed it again: its \
-        bytes are the ones its trace records"
+        bytes are the ones its trace records ({took})"
       objs := objs.set! i (some obj)
     -- Read after the identities above, so that a later change of a `.hash` file shows in the next check
     if hashFiles then
@@ -4343,13 +4357,17 @@ def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM (Option
     if old.get? descr.relPath.toString == some (stampLine descr.relPath.toString m) && !(← isRacy m) then
       objs := objs.push (path, ((m.device, m.inode), stateOf m))
       continue
-    match ← readAtRest path descr.hash with
+    let reads ← IO.mkRef 0
+    let start ← IO.monoNanosNow
+    let atRest ← readAtRest path descr.hash (reads? := some reads)
+    let took := s!"{← reads.get} reads, {((← IO.monoNanosNow) - start) / 1000000} ms"
+    match atRest with
     | .same obj =>
       objs := objs.push (path, obj)
       -- The stamp holds the stat taken before the read: only where it is the object read
       unless obj == ((m.device, m.inode), stateOf m) do stamp := false
       logVerbose s!"{mod.name}: its output '{path}' has another stat than its stamp's, so Lake read it again: its \
-        bytes are the ones its trace records"
+        bytes are the ones its trace records ({took})"
     | .differs =>
       logWarning s!"{mod.name}: its output '{path}' does not hold the bytes its trace records; removed it, so the \
         module compiles"
