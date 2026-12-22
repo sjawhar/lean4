@@ -2922,6 +2922,7 @@ def Module.buildLean
         let key? ← mod.acceptUsekey keyPresetup setup.importArts part? (log := do return (← getLog).takeFrom logPos)
           (some modsysBefore) untrustedBefore (inputHash? := some (← final.get).1.hash) (keep := indexed)
           (compact? := compact?) (roots? := memoRoots? presetup)
+          (usageBytes := do return (← (IO.FS.readBinFile (staged mod.usageFile)).toBaseIO).toOption)
         packUsageRecords (key?.filter fun _ => keyed) (staged mod.usageFile) (staged mod.resolvedFile)
           (staged mod.usepackFile)
         if let some bind := key?.filter fun _ => !keyed then IO.FS.writeBinFile (staged mod.usebindFile) bind
@@ -3532,6 +3533,11 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     mod.acceptUsekey presetup inputs.importArts (some part) log none inputs.untrusted
       (inputHash? := some depTrace.hash) (keep := indexed) (compact? := compact?) (roots? := inputs.roots?)
       (recorded? := some fun ext => (record.outputs.get? ext).map (·.digest.hash))
+      -- the `.usage`'s closure rows, read only where the part's do not decide: fetched by the service's digest if Lake
+      -- did not materialize it (`lazyRemoteRecord`)
+      (usageBytes := match usage with
+        | .held bytes => pure (some bytes)
+        | .remote d => (·.map (·.1)) <$> fetchRecord? mod.usageFile d none)
   removeFileIfExists mod.usekeyPartFile
   removeFileIfExists mod.usageCompactFile
   -- A compile with no key writes no `.usekey`, but the binding for its importers (`Module.usebindFile`), as locally
