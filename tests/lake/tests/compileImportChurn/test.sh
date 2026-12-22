@@ -32,6 +32,12 @@
 #                of another size, then restored into another tree with the same sources and cache: the restore must
 #                read the entry (its stat is not the one stored with it), drop it, and compile `T.B`, so that the tree's
 #                `B.olean` is the one built (else GAP: the tree restored the rewritten entry under the old hash)
+#   restoresize  the same as restorerewrite, with the entry's modification time put back (a rewrite within one
+#                timestamp tick of the stat Lake stored): the size alone differs, and the restore must still refuse it
+#   restorechurn  a tree with the same sources restores from the cache while another process links and unlinks every
+#                cache entry (as trees restoring at once do on the entries their modules share): each restore reads
+#                an entry whose stat Lake has not stored, and the links move only its status-change time and link
+#                count, so the tree must compile nothing (else GAP: churn on a cache entry cost a compile)
 # INVALID if the `.olean` header has no padding byte. Each case runs with the usage cutoff off (`plain`) and on
 # (`cutoff`).
 source ../common.sh
@@ -137,7 +143,7 @@ run_case() {  # run_case CASE MODE
       wait $pid && rc=0 || rc=$?
       cat $d/race.log
       ;;
-    restorerewrite)
+    restorerewrite | restoresize)
       tree $d/v
       printf 'def extra : Nat := 5\n' >> $d/v/x/T/B.lean
       (cd $d/v/x && LAKE_CACHE_DIR=$d/v.cache LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false test_run build T.B)
@@ -147,7 +153,9 @@ run_case() {  # run_case CASE MODE
         local mode
         mode=$(stat -c %a $B)
         chmod u+w $B
+        [ $1 = restoresize ] && touch -r $B $d/B.time
         cp $d/v/x/$OUT/T/B.olean $B
+        [ $1 = restoresize ] && touch -r $d/B.time $B
         chmod "$mode" $B
         tree $d/z
         (cd $d/z/x && "$LAKE" build -v T.C) > $d/race.log 2>&1 && rc=0 || rc=$?
@@ -156,6 +164,31 @@ run_case() {  # run_case CASE MODE
         elif cmp -s $d/z/x/$OUT/T/B.olean $d/B.original; then st="NO GAP"
         else st="GAP (the tree restored the rewritten entry under the old hash)"; fi
       fi
+      ;;
+    restorechurn)
+      mkdir -p $d/churn
+      # a tight loop over every entry, as the restores of many trees and of the modules that share an entry make it
+      python3 - "$d/cache/artifacts" "$d/churn" <<'PY' &
+import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+while True:
+    for e in os.listdir(src):
+        p, q = os.path.join(src, e), os.path.join(dst, e)
+        try:
+            os.link(p, q)
+            os.unlink(q)
+        except OSError:
+            pass
+PY
+      pid=$!
+      sleep 0.5
+      tree $d/z
+      (cd $d/z/x && "$LAKE" build -v T.C) > $d/race.log 2>&1 && rc=0 || rc=$?
+      kill $pid 2>/dev/null; wait $pid 2>/dev/null || true
+      cat $d/race.log
+      if [ $rc != 0 ]; then st="ERROR (the restoring build failed)"
+      elif grep -q "Built [TD]" $d/race.log; then st="GAP (churn on a cache entry cost a compile)"
+      else st="NO GAP"; fi
       ;;
     linkafter)
       local gate=$hold/after
@@ -210,7 +243,8 @@ run_case() {  # run_case CASE MODE
 
 for mode in plain cutoff; do
   if [ $mode = plain ]; then export LAKE_USAGE_CUTOFF=0; else export LAKE_USAGE_CUTOFF=1; fi
-  for c in ${CASES:-churn putopen putrecord putrename betweenown betweendep linkafter restorerewrite}; do
+  for c in ${CASES:-churn putopen putrecord putrename betweenown betweendep linkafter restorerewrite restoresize \
+      restorechurn}; do
     run_case $c $mode
   done
 done
