@@ -129,10 +129,11 @@ key records, and each with a probe command `hbprobe.site.<site>` and its twin in
 which tests/elab/heartbeatReportProbeCheck.lean holds to this list (LINUX-4034's c-heartbeats: recording adds no
 heartbeat). -/
 def recordedReadSites : Array String := #[
-  -- simp: the queries of the simp set's tries, the names rewriting asks about, rewriting itself (its queries and the
-  -- entries they return), and the by-key reads of the set
-  "simp.getMatchWithExtra", "simp.getMatchLiberal", "simp.erased", "simp.toUnfold", "simp.isLemma", "simp.rewrite",
-  "simp.tactic",
+  -- simp: the queries of the simp set's tries, the names rewriting asks about, the names erasing asks about (a
+  -- declaration's equation list in `eraseCore`, the converse orientation in `addSimpTheorem`'s `eraseIfExists`),
+  -- rewriting itself (its queries and the entries they return), and the by-key reads of the set
+  "simp.getMatchWithExtra", "simp.getMatchLiberal", "simp.erased", "simp.toUnfold", "simp.isLemma", "simp.eraseCore",
+  "simp.eraseIfExists", "simp.rewrite", "simp.tactic",
   -- simprocs: the queries of their tries (their by-key read is the simp tactic's, `simp.tactic`)
   "simprocs.getMatchWithExtra",
   -- instances: a class's lookup, its unification query and the entries it returns, by synthesis and by the reader for
