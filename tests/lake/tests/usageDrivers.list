@@ -1,0 +1,8 @@
+# The drivers of the usage tests (LINUX-4034): scripts in a test's directory, outside ctest's glob of `test.sh`
+# (tests/CMakeLists.txt), each needing an input that a CI run does not have, so CI never runs them; the named-test Job
+# runs each. A row is `DRIVER VAR=WHAT...`: DRIVER is under tests/lake/tests and runs from its own directory with the
+# toolchain under test first on PATH, as a test runs (ctest's `export ${TEST_VARS}`), and each VAR set to what WHAT
+# names. A driver without one of its inputs prints a line with `UNKNOWN` and exits 1; on a pass it prints its CASE
+# line with `PASS`.
+#   base-toolchain  a toolchain of the tree without the construct markers: a directory whose `bin/lean` is its `lean`
+usageConstructHeartbeats/driver.sh BASE_TOOLCHAIN=base-toolchain
