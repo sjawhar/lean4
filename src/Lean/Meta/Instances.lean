@@ -107,6 +107,15 @@ private unsafe def instanceEntryKeysUnsafe (e : EnvExtensionEntry) : Option Modu
 @[implemented_by instanceEntryKeysUnsafe]
 private opaque instanceEntryKeys (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys
 
+/-- The trie and bucket `instanceEntryKeys` gives an entry, without its key path. -/
+private unsafe def instanceEntryBucketUnsafe (e : EnvExtensionEntry) : Option (UInt64 × UInt64) :=
+  match (unsafeCast e : ScopedEnvExtension.Entry InstanceEntry) with
+  | .global i => some (0, (i.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket)
+  | .scoped .. => none
+
+@[implemented_by instanceEntryBucketUnsafe]
+private opaque instanceEntryBucket (e : EnvExtensionEntry) : Option (UInt64 × UInt64)
+
 -- Registered as indexed by unification where it is made, from the new extension itself: an initializer that named
 -- `instanceExtension` would be one more reader of its imported state for the read-site census.
 builtin_initialize instanceExtension : SimpleScopedEnvExtension InstanceEntry Instances ← do
@@ -119,7 +128,8 @@ builtin_initialize instanceExtension : SimpleScopedEnvExtension InstanceEntry In
     trackGen := true
   }
   ModuleUsage.registerIndexedExtension
-    { name := ext.ext.name, kind := .unify, keys := instanceEntryKeys, classReads := true }
+    { name := ext.ext.name, kind := .unify, keys := instanceEntryKeys, classReads := true,
+      bucketOf := instanceEntryBucket }
   return ext
 
 private def mkInstanceKey (e : Expr) : MetaM (Array InstanceKey) := do

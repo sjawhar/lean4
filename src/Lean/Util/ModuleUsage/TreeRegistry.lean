@@ -34,14 +34,17 @@ the finer usage key it belongs to, `TreeKind.key`), its tries (`TreeEntry.tree`)
 whose activation `readScopes` records). `classReads`: each reader by key also records the classes it looked up
 (`Lean.noteUsageInstance`, `readInstances`), the record of the base, so that where its reads by key cannot stand (a
 self-check miss, a recorder past its bound, code of the library that can see the keyed state) the usage writer leaves
-the extension to those reads rather than reading it whole. Like the types of `ModuleUsage.Basic`, it adds nothing to
-the global instance table or the simp set. -/
+the extension to those reads rather than reading it whole. `bucketOf`: the trie and bucket `keys` gives an entry,
+computed without its key path, so that the usage writer keys only the toolchain's entries in the buckets a reader
+queried (it derives them from `keys` unless a registration gives a cheaper function that agrees with it). Like the
+types of `ModuleUsage.Basic`, it adds nothing to the global instance table or the simp set. -/
 structure IndexedExtension where
   name : Name
   kind : TreeKind
   tries : Array UInt64 := #[0]
   keys : EnvExtensionEntry → Option TreeEntryKeys
   classReads : Bool := false
+  bucketOf : EnvExtensionEntry → Option (UInt64 × UInt64) := fun x => (keys x).map fun k => (k.tree, k.bucket)
 
 scoped instance : Inhabited IndexedExtension := ⟨{ name := .anonymous, kind := .strict, keys := fun _ => none }⟩
 

@@ -10,6 +10,7 @@ public import Lean.Compiler.ExternAttr
 public import Std.Data.HashMap.Basic
 public import Std.Data.HashSet.Basic
 import Lean.Compiler.BorrowedAnnotation
+import Init.While
 public section
 
 /-!
@@ -899,23 +900,96 @@ with two followed child keys or more, or with a followed child and an entry that
 entries alone (`treeVisitedNodes`' scope). The toolchain is the same for as long as a module can be kept, and an import
 can only add children and entries to such a node, so it stays a `.node` with children, and a retrieval does the same
 work there whatever an import adds or removes (a child it then visits is a node of its own, which counts unless fixed
-too). Named as `treeVisitedNodes` names them; sorted. -/
+too). Named as `treeVisitedNodes` names them; sorted.
+
+The same nodes as walking every query along every entry of its bucket (`treeVisited`), found by walking each query
+once over a trie of the entries' key paths: per query, the work is the nodes it visits, not the entries of its bucket
+times their depth (a reader's thousands of simp queries met tens of thousands of toolchain entries). -/
 def treeCoreFixed (idx : TreeQueryIndex) (trie : UInt64) (entries : Array TreeEntry) : Array UInt64 := Id.run do
-  -- per visited node: up to two distinct followed child keys seen, and whether an entry ends there
-  let mut nodes : Std.HashMap UInt64 (Array UInt64 × Bool) := {}
+  let some t := idx.tries[trie]? | return #[]
+  -- the entries of queried buckets as a trie of their key paths: node `i`'s children `kids[i]` (code, node), whether an
+  -- entry ends at it (`ends[i]`), and its name (`hash[i]`, `treeVisitedNodes`' prefix hash); a bucket's roots are its
+  -- entries' distinct first codes
+  let mut kids : Array (Array (UInt64 × Nat)) := #[]
+  let mut ends : Array Bool := #[]
+  let mut hash : Array UInt64 := #[]
+  let mut rootOf : Std.HashMap (UInt64 × UInt64) Nat := {}
+  let mut roots : Std.HashMap UInt64 (Array Nat) := {}
+  let h0 := treePrefixMix 0xcbf29ce484222325 trie
   for e in entries do
     if e.tree != trie || e.bucket == treeNoBucket || e.bucket == treeStar then continue
-    for (kind, qs) in idx.queriesFor e do
-      for q in qs do
-        let n := treeVisited (kind == 1) e.path q
-        let mut h : UInt64 := treePrefixMix 0xcbf29ce484222325 e.tree
-        for len in [1:n + 1] do
-          h := treePrefixMix h e.path[len - 1]!
-          if len == n && n < e.path.size then break
-          let (cs, ends) := nodes.getD h (#[], false)
-          nodes := nodes.insert h <| match e.path[len]? with
-            | none => (cs, true)
-            | some k => (if cs.contains k || cs.size ≥ 2 then cs else cs.push k, ends)
+    unless t.strictByRoot.contains e.bucket || t.unifyByRoot.contains e.bucket do continue
+    let some p0 := e.path[0]? | continue
+    let mut node := kids.size
+    if let some r := rootOf[(e.bucket, p0)]? then
+      node := r
+    else
+      kids := kids.push #[]; ends := ends.push false; hash := hash.push (treePrefixMix h0 p0)
+      rootOf := rootOf.insert (e.bucket, p0) node
+      roots := roots.alter e.bucket fun o => some ((o.getD #[]).push node)
+    for i in [1:e.path.size] do
+      let k := e.path[i]!
+      match kids[node]!.find? (·.1 == k) with
+      | some (_, c) => node := c
+      | none =>
+        let c := kids.size
+        kids := (kids.modify node (·.push (k, c))).push #[]
+        ends := ends.push false
+        hash := hash.push (treePrefixMix hash[node]! k)
+        node := c
+    ends := ends.set! node true
+  -- per visited node: up to two distinct followed child keys seen, and whether an entry ends there
+  let mut nodes : Std.HashMap UInt64 (Array UInt64 × Bool) := {}
+  -- the nodes whose whole subtree some query visits to the end (a position it does not show), the same for all
+  let mut full : Array Bool := Array.replicate kids.size false
+  for (b, rs) in roots do
+    let qs := ((t.strictByRoot.getD b #[]).map (false, ·)) ++ ((t.unifyByRoot.getD b #[]).map (true, ·))
+    for (unify, q) in qs do
+      -- `visit n j`: at node `n` with the query at position `j`; `skip n need j`: consuming an entry subterm of which
+      -- `need` codes remain, then `visit` at `j` (a query `*` under unification); `whole n`: every path below `n`.
+      -- A task is (mode: 0 visit, 1 skip, 2 whole; node; query position; codes still to skip).
+      let mut todo : Array (UInt8 × Nat × Nat × Nat) := rs.map (0, ·, 1, 0)
+      while h : 0 < todo.size do
+        let (mode, n, j, need) := todo[todo.size - 1]
+        todo := todo.pop
+        if mode == 2 then
+          if full[n]! then continue
+          full := full.set! n true
+        if ends[n]! then
+          nodes := nodes.alter hash[n]! fun o => let (cs, _) := o.getD (#[], false); some (cs, true)
+        for (c, ch) in kids[n]! do
+          -- the next task below `c`, if the walk takes `c`
+          let next? : Option (UInt8 × Nat × Nat × Nat) :=
+            if mode == 2 then some (2, ch, 0, 0)
+            else if mode == 1 then
+              if c == treeTruncated then some (2, ch, 0, 0)
+              else
+                let a := if c == treeUnknown then 0 else treeArity c
+                if a == 0xff then some (2, ch, 0, 0)
+                else
+                  let need' := need - 1 + a.toNat
+                  if need' == 0 then some (0, ch, j, 0) else some (1, ch, j, need')
+            else if c == treeStar then
+              match treeSkip q j with
+              | some j' => some (0, ch, j', 0)
+              | none => some (2, ch, 0, 0)
+            else match q[j]? with
+              | none => some (2, ch, 0, 0)
+              | some qc =>
+                if qc == treeUnknown || qc == treeTruncated then some (2, ch, 0, 0)
+                else if unify && qc == treeStar then
+                  if c == treeTruncated then some (2, ch, 0, 0)
+                  else
+                    let a := if c == treeUnknown then 0 else treeArity c
+                    if a == 0xff then some (2, ch, 0, 0)
+                    else if a == 0 then some (0, ch, j + 1, 0) else some (1, ch, j + 1, a.toNat)
+                else if c == qc then some (0, ch, j + 1, 0)
+                else none
+          if let some task := next? then
+            nodes := nodes.alter hash[n]! fun o =>
+              let (cs, en) := o.getD (#[], false)
+              some (if cs.contains c || cs.size ≥ 2 then cs else cs.push c, en)
+            todo := todo.push task
   return (nodes.toArray.filterMap fun (h, (cs, ends)) =>
     if cs.size ≥ 2 || (cs.size ≥ 1 && ends) then some h else none).qsort (· < ·)
 

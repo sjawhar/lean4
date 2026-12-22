@@ -752,6 +752,17 @@ private unsafe def simpEntryKeysUnsafe (e : EnvExtensionEntry) : Option ModuleUs
 @[implemented_by simpEntryKeysUnsafe]
 private opaque simpEntryKeys (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys
 
+/-- The trie and bucket `simpEntryKeys` gives an entry, without its key path. -/
+private unsafe def simpEntryBucketUnsafe (e : EnvExtensionEntry) : Option (UInt64 × UInt64) :=
+  match (unsafeCast e : ScopedEnvExtension.Entry SimpEntry) with
+  | .global (.thm t) =>
+    some (if t.post then 1 else 0, (t.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket)
+  | .global (.toUnfold _) | .global (.toUnfoldThms ..) => some (0, ModuleUsage.treeNoBucket)
+  | .scoped .. => none
+
+@[implemented_by simpEntryBucketUnsafe]
+private opaque simpEntryBucket (e : EnvExtensionEntry) : Option (UInt64 × UInt64)
+
 /-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
 sealed-data census and `Lean.sealedDataReaders` list it by a stable name (LINUX-2693). -/
 private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
@@ -766,7 +777,8 @@ specialized: its body names this module's toolchain mark (`toolchainMark`), whic
 (LINUX-2693). -/
 @[noinline, nospecialize]
 def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension := do
-  ModuleUsage.registerIndexedExtension { name, kind := .strict, tries := #[0, 1], keys := simpEntryKeys }
+  ModuleUsage.registerIndexedExtension
+    { name, kind := .strict, tries := #[0, 1], keys := simpEntryKeys, bucketOf := simpEntryBucket }
   -- every function the import runs is this helper's own, so it passes the mark and a workspace set keeps its
   -- precision (LINUX-2693)
   registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true }) (mark? := toolchainMark) {
