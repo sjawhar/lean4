@@ -19,7 +19,7 @@ def impA : UsageImport := {
 
 /-- `Fix.R`'s last compile: it used `used`, and `Fix.A` provided what it provides now. -/
 def usageOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) : UsageSidecar := {
-  noskip := false, moduleDigest := d 10, closure := d 11, closureParts := (d 14, #[d 15]), importedClosureParts := {},
+  noskip := false, moduleDigest := d 10, closure := d 11, closureParts := (d 14, #[d 15]),
   digested := #[(`Fix.A, d 3)], importedClosures := {},
   importedDigests := {}, own := {}, ownParts := {}, used, usedParts := #[], extra := #[], resolvedDigest := d 12,
   resolvedAll := false,

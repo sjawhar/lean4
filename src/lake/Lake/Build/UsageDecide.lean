@@ -495,19 +495,19 @@ changed (`Lean.ModuleUsage.tableParts`, comma-separated, in that order): `closur
 no current record (`currentClosure` is `none`: nothing shows its closure; mapped to no key), else `closure-order` if a
 direct import's module order changed and no part did, `closure-tables` if a table part did (the derived constants with
 it or not) and the order did not, `closure-derived` if the derived constants alone did, `closure-both` if the order and
-a part did (the fold of the direct imports' current parts against the one the compile recorded, `foldClosureParts` and
+a part did (the direct imports' current parts against the ones the compile recorded, both `directClosureParts`:
 `Facts.recordedClosureParts`), and `uncomputed` where the parts cannot tell: a direct import whose recorded or current
 parts are missing, or parts that all agree although the closure changed (a module without digests). A harness refuses
 `uncomputed`; it is never read as `closure-both`. It reads the direct imports' records and the module's key, never the
 module's `.usage`: a decision that compiles for a changed closure does not read it. -/
 public def closureCause (f : Facts m) : m (String × Option String) := do
   let mods := f.directModules
-  let mut current : NameMap (Option (ModuleUsage.Digest × Array ModuleUsage.Digest)) := {}
+  let mut views : NameMap UsageImport := {}
   for mm in mods do
     let some imp ← f.view mm | return ("closure-unrecorded", none)
-    current := current.insert mm imp.closureParts?
+    views := views.insert mm imp
   let some (ro, rt) ← f.recordedClosureParts | return ("uncomputed", none)
-  let some (co, ct) := foldClosureParts mods (current.find? · |>.join) | return ("uncomputed", none)
+  let some (co, ct) := directClosureParts mods views.find? | return ("uncomputed", none)
   let order := ro != co
   let changed := ModuleUsage.tableParts.mapIdx fun k _ => rt[k]? != ct[k]?
   let names := (ModuleUsage.tableParts.zip changed).filterMap fun (n, c) => if c then some n.toString else none
