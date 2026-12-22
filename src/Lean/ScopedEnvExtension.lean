@@ -228,6 +228,7 @@ private def ScopedEnvExtension.modifyScopes (ext : ScopedEnvExtension α β σ) 
   -- unlogged: logged above if the state in effect changes
   ext.ext.modifyStateRaw (asyncMode := .local) (bumpGen := record) (log := .unlogged) env f
 
+@[noinline]
 def ScopedEnvExtension.pushScope (ext : ScopedEnvExtension α β σ) (env : Environment) : Environment :=
   -- the new scope starts as a copy of the current state
   ext.modifyScopes env (changed := false) fun s =>
@@ -248,6 +249,7 @@ def ScopedEnvExtension.popScope (ext : ScopedEnvExtension α β σ) (env : Envir
 to turn off delimiting of local entries across multiple implicit scope levels
 (e.g. those introduced by compound `namespace A.B.C` expansions).
 -/
+@[noinline]
 def ScopedEnvExtension.setDelimitsLocal (ext : ScopedEnvExtension α β σ) (env : Environment) (depth : Nat) : Environment :=
   -- only affects where later local entries go
   ext.modifyScopes env (changed := false) fun s =>
@@ -285,6 +287,7 @@ def stateStackModify (ext : ScopedEnvExtension α β σ) (states : List (State �
     let bot := if top.delimitsLocal then states else stateStackModify ext states b
     top :: bot
 
+@[noinline]
 def ScopedEnvExtension.addLocalEntry (ext : ScopedEnvExtension α β σ) (env : Environment) (b : β) : Environment :=
   -- adds `b` through the extension's own `addEntry` and hands no caller the state: no read to record
   ext.ext.modifyStateRaw (asyncMode := .local) (log := ext.writeLog b) env fun s =>

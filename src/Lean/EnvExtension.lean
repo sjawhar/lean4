@@ -140,6 +140,7 @@ def getStateRaw {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtensio
 
 /-- Set the current state of the given `SimplePersistentEnvExtension`. This change is *not* persisted across files.
 It replaces the state, keeping only the local-entry list, so it records no read. -/
+@[noinline]
 def setState {α σ : Type} (ext : SimplePersistentEnvExtension α σ) (env : Environment) (s : σ) : Environment :=
   PersistentEnvExtension.modifyStateRaw ext env (fun ⟨entries, _⟩ => (entries, s))
 

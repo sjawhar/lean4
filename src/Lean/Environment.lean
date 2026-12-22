@@ -806,6 +806,7 @@ private def asyncConsts (env : Environment) : AsyncConsts :=
 Constructs an elaboration environment from a given kernel environment's constants. All constants are
 accessible in both the private and public scope. All other data is empty.
 -/
+@[noinline]
 def ofKernelEnv (env : Kernel.Environment) : Environment :=
   { base.private := env, base.public := env, importRealizationCtx? := none }
 
@@ -1313,6 +1314,7 @@ information.
 will differ from that of the private version. It must be `none` if the constant will not be
 exported.
 -/
+@[noinline]
 def addConstAsync (env : Environment) (constName : Name) (kind : ConstantKind)
     (exportedKind? : Option ConstantKind := some kind) (reportExts := true) (checkMayContain := true) :
     IO AddConstAsyncResult := do
@@ -1399,6 +1401,7 @@ asynchronous constants to the main environment branch. If `info?` is `none`, it 
 given environment. The declaration name and kind must match the original values given to
 `addConstAsync`. The signature must match the previous `commitSignature` call, if any.
 -/
+@[noinline]
 def AddConstAsyncResult.commitConst (res : AddConstAsyncResult) (env : Environment)
     (info? : Option ConstantInfo := none) (exportedInfo? : Option ConstantInfo := none) :
     IO Unit := do
@@ -1921,6 +1924,7 @@ def mkInitialExtStates : IO (Array EnvExtensionState) := do
 Checks whether `modifyState (asyncDecl := declName)` may be called on an async environment
 extension; see `AsyncMode.async` for details.
 -/
+@[noinline]
 def asyncMayModify (ext : EnvExtension σ) (env : Environment) (asyncDecl : Name)
     (asyncMode := ext.asyncMode) : Bool :=
   env.asyncCtx?.all fun ctx =>
@@ -2246,6 +2250,7 @@ private def Environment.findImportedUnrecorded? (env : Environment) (n : Name) :
     Option (ConstantInfo × ModuleIdx) :=
   env.base.private.allImportedConstsRaw.findEntryCachedRaw? n
 
+@[noinline]
 def mkEmptyEnvironment (trustLevel : UInt32 := 0) : IO Environment := do
   let initializing ← IO.initializing
   if initializing then throw (IO.userError "environment objects cannot be created during initialization")
@@ -3613,6 +3618,7 @@ namespace Environment
 private def updateBaseAfterKernelAdd (env : Environment) (kenv : Kernel.Environment) : Environment :=
   { env with checked := .pure kenv }
 
+@[noinline]
 def displayStats (env : Environment) : IO Unit := do
   let pExtDescrs ← persistentEnvExtensionsRef.get
   IO.println ("direct imports:                        " ++ toString env.header.imports);

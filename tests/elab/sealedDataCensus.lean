@@ -14,9 +14,14 @@ root shows up in its output.
 S is the private definitions through which code gets import data without a record (V2 requires a record for every
 read code makes of an import): those whose type or value mentions `SealedData` (or its implementation), the private
 natives (`@[extern]` or `@[implemented_by]`) whose type mentions a sealed type (`SealedData`, `ImportedConsts`,
-`ModuleData`, `EnvironmentHeader`), and the unrecorded readers of import-derived state (`unrecordedSeeds`), closed under
-"a private declaration of any shipped module whose value mentions a member of S, or whose `implemented_by` target is
-one, and a private native whose extern name is the export name of a member of S" (an alias of the member's code).
+`ModuleData`, `EnvironmentHeader`), the private projections whose value is an array of raw extension states
+(`Array EnvExtensionState`: `Kernel.Environment.extensions`, its `irBaseExts`, `Environment.serverBaseExts`, the async
+branches' `exts`), which a cast or `EnvExtension.getStateImpl` turns into any extension's imported entries (LINUX-2693,
+dispatch://LINUX-2693/comment/0cf3b95a-ac7b-4bb8-a778-02cc960ab1e3), and the unrecorded readers of import-derived state
+(`unrecordedSeeds`), closed under "a private declaration of any shipped module whose value mentions a member of S, or
+whose `implemented_by` target is one, and a private native whose extern name is the export name of a member of S" (an
+alias of the member's code). A field that a value copies into the same field of a new value of its structure
+(`{ s with f := x }` passes `s.g` in `g`'s slot) is moved, not read, so that mention does not count (`readsOf`).
 The private implementation of a public reader (its `implemented_by` target) leaves S only when the census proves it
 records the read of each environment it reads before it reads (`recordsBeforeRead`): a compile that calls the public
 reader names the implementation, and reads with a record (`EnvExtension.getStateUnsafe`; LINUX-2693). Only definitions and opaques, which have code that runs, are members: a constructor builds a value and reads
@@ -171,9 +176,39 @@ def allowed : List (Name × String) := [
   (`Lean.Environment.getKernelDeclarersIfOther?, "records noteResolved, Environment.lean:2185-2188"),
   (`Lean.Environment.replayConsts, "runs replayConsts.replayKernel, which reads an extension's imported state (getStateImpl) \
     only to pass it to the extension's replay, and records the read first unless the replay is declared pure or the \
-    extension has no per-module entries, Environment.lean:3710-3720"),
+    extension has no per-module entries, Environment.lean:3716-3725"),
   (`Lean.Environment.realizeConst, "replays the realized constants through replayConsts.replayKernel, which records as \
-    in replayConsts, Environment.lean:3879-3882"),
+    in replayConsts, Environment.lean:3885-3888"),
+  -- the writers and movers of the raw extension states (`Array EnvExtensionState`)
+  (`Lean.EnvExtension.modifyState, "records noteUsageState before modifyStateRaw passes the state to f, \
+    Environment.lean:2036-2037"),
+  (`Lean.EnvExtension.setState, "passes modifyStateRaw a constant function: replaces the state and reads none, \
+    Environment.lean:2049"),
+  (`Lean.EnvExtension.asyncMayModify, "tests only whether an async constant reported states (exts?.isNone), \
+    Environment.lean:1939"),
+  (`Lean.PersistentEnvExtension.addEntry, "applies the extension's addEntryFn to the state alone (s.state), so no \
+    imported entry reaches a caller, Environment.lean:2501-2504"),
+  (`Lean.PersistentEnvExtension.setState, "replaces the state and keeps the imported entries unread, \
+    Environment.lean:2547"),
+  (`Lean.PersistentEnvExtension.modifyState, "records recordStateRead before modifyStateRaw, Environment.lean:2577"),
+  (`Lean.SimplePersistentEnvExtension.setState, "replaces the state, keeping only the local-entry list, \
+    EnvExtension.lean:144-145"),
+  (`Lean.ScopedEnvExtension.addLocalEntry, "adds the entry through the extension's own addEntry and hands no caller \
+    the state, ScopedEnvExtension.lean:291-294"),
+  (`Lean.ScopedEnvExtension.pushScope, "copies the scope stack's top through modifyScopes and hands no caller the \
+    state, ScopedEnvExtension.lean:232-236"),
+  (`Lean.ScopedEnvExtension.setDelimitsLocal, "moves where later local entries go through modifyScopes and hands no \
+    caller the state, ScopedEnvExtension.lean:253-256"),
+  (`Lean.Environment.addConstAsync, "hands the branch's states to the new constant's exts?, which only getStateRaw's \
+    async lookup reads, and reads none, Environment.lean:1340-1343"),
+  (`Lean.Environment.AddConstAsyncResult.commitConst, "moves the branch's states into the constant's promise \
+    (ConstPromiseVal.exts) and reads none, Environment.lean:1432"),
+  (`Lean.Environment.displayStats, "reads only the number of states (extensions.size), and each state through the \
+    recording getState, Environment.lean:3630, 3637"),
+  (`Lean.Environment.ofKernelEnv, "copies the kernel environment's states into serverBaseExts (its default) and \
+    reads none, Environment.lean:810-811"),
+  (`Lean.mkEmptyEnvironment, "builds an environment from the initial states (mkInitialExtensionStates), which hold no \
+    import data, Environment.lean:2257-2267"),
   (`Lean.ImportedConsts.find?, "records noteFound, ConstTrie.lean:577-578"),
   (`Lean.ImportedConsts.foldlM, "records noteFoundAll, ConstTrie.lean:776-777"),
   (`Lean.ImportedConsts.containsResolvedNative, "native (ConstTrie.lean:589-590), which records lean_usage_note_resolved before the lookup, const_cache.cpp:526-527"),
@@ -195,7 +230,6 @@ def allowed : List (Name × String) := [
   -- builders and transformers: they read nothing out of the seal
   (`Lean.SealedData.mk, "seals a value, ConstTrie.lean:259-260"),
   (`Lean.finalizeImport, "the loader: seals the loaded module data (`moduleDataSealed := .mk moduleData`), Environment.lean:3463"),
-  (`Lean.Environment.setMainModule, "copies the header with another mainModule, Environment.lean:1536-1538"),
   (`Lean.ImportedConsts.mkMerged, "builds a view from views, ConstTrie.lean:382"),
   (`Lean.ImportedConsts.withCache, "wraps a view's root in a cached root, ConstTrie.lean:389"),
   (`Lean.ImportedConsts.modifyAt, "replaces a subview, returning a view, ConstTrie.lean:737"),
@@ -370,6 +404,33 @@ def valueOf? : ConstantInfo → Option Expr
   | .defnInfo v => some v.value
   | .opaqueInfo v => some v.value
   | _ => none
+
+/--
+`v` with each copy of a field into the same field of a new value of its structure replaced by the copied value under
+a placeholder: `{ s with f := x }` passes `s.g` to the constructor in `g`'s slot, which moves the field and reads none of
+it. A projection that a value applies, passes elsewhere or transforms (`{ s with g := h s.g }`) stays.
+-/
+partial def dropFieldCopies (env : Environment) (v : Expr) : Expr :=
+  v.replace fun e => do
+    let .const c _ := e.getAppFn | none
+    let some (.ctorInfo ci) := env.find? c | none
+    let some si := getStructureInfo? env ci.induct | none
+    let args := e.getAppArgs
+    guard (args.size == ci.numParams + ci.numFields)
+    some <| mkAppN e.getAppFn <| args.mapIdx fun i a =>
+      let copied? := do
+        guard (i ≥ ci.numParams)
+        let field ← si.fieldNames[i - ci.numParams]?
+        let .const p _ := a.getAppFn | none
+        guard (getProjFnForField? env ci.induct field == some p && a.getAppNumArgs == ci.numParams + 1)
+        some a.appArg!
+      match copied? with
+      | some x => mkApp (mkConst `_fieldCopy) (dropFieldCopies env x)
+      | none => dropFieldCopies env a
+
+/-- The constants `v` names, except the projections of field copies (`dropFieldCopies`). -/
+def readsOf (env : Environment) (v : Expr) : Array Name :=
+  (dropFieldCopies env v).getUsedConstants
 
 /-- Whether `ci` has code that runs: a definition or an opaque. A constructor builds a value and reads none; a theorem,
 a recursor, an axiom and a type have no code. -/
@@ -577,6 +638,9 @@ def markProducers (env : Environment) : NameSet :=
 def unsealingWith (env : Environment) : NameSet × NameSet := Id.run do
   let consts := env.constants.fold (init := #[]) fun acc n ci =>
     if isPrivateName n && hasCode ci then acc.push (n, ci) else acc
+  -- what each value reads, field copies left out (`readsOf`), once
+  let reads : Std.HashMap Name (Array Name) := consts.foldl (init := {}) fun m (n, ci) =>
+    m.insert n ((valueOf? ci).map (readsOf env) |>.getD #[])
   let seed (c : Name) := let u := (privateToUserName? c).getD c
     u == `Lean.SealedData || u == `Lean.SealedDataImpl
   let mut s : NameSet := unrecordedSeeds.foldl (init := {}) fun s (m, u, _) =>
@@ -584,7 +648,9 @@ def unsealingWith (env : Environment) : NameSet × NameSet := Id.run do
     if env.contains n then s.insert n else s
   for (n, ci) in consts do
     if ci.type.getUsedConstants.any seed || (valueOf? ci).any (·.getUsedConstants.any seed) ||
-        (isNative env n && mentionsSealedType ci.type) then
+        (isNative env n && mentionsSealedType ci.type) ||
+        (env.isProjectionFn n && (ci.type.getForallBody.find? fun e =>
+          e.isAppOfArity ``Array 1 && e.appArg!.isConstOf ``Lean.EnvExtensionState).isSome) then
       s := s.insert n
   for n in markProducers env do
     s := s.insert n
@@ -615,7 +681,7 @@ def unsealingWith (env : Environment) : NameSet × NameSet := Id.run do
       | none => acc
     for (n, ci) in consts do
       if s.contains n || out.contains n then continue
-      if (valueOf? ci).any (·.getUsedConstants.any s.contains) ||
+      if (reads.getD n #[]).any s.contains ||
           (Compiler.getImplementedBy? env n).any s.contains ||
           (isNative env n && (externs n).any exports.contains) then
         if leaves s n ci then out := out.insert n else s := s.insert n
@@ -645,12 +711,16 @@ def check1 (env : Environment) (s : NameSet) (list : Array Name) : Array (Name �
 def isAllowed (env : Environment) (n : Name) : Bool :=
   allowedNames.contains n || allowedIn.any (fun (a, am, _) => a == n && am == modOf env n)
 
+/-- Whether `v` reads a member of `s` (`readsOf`; the quick test on every name first). -/
+def readsAny (env : Environment) (s : NameSet) (v : Expr) : Bool :=
+  v.getUsedConstants.any s.contains && (readsOf env v).any s.contains
+
 /-- Check 2: the public declarations whose code calls a member of `s`, or whose `implemented_by` target is one, and
 that are not allowed. -/
 def check2 (env : Environment) (s : NameSet) : Array (Name × Name) :=
   env.constants.fold (init := #[]) fun acc n ci =>
     if isPrivateName n || isAllowed env n then acc
-    else if (valueOf? ci).any (·.getUsedConstants.any s.contains) ||
+    else if (valueOf? ci).any (readsAny env s) ||
         (Compiler.getImplementedBy? env n).any s.contains then acc.push (n, modOf env n)
     else acc
 
@@ -685,7 +755,7 @@ def check6 (env : Environment) (s : NameSet) (names : List Name) : Array String 
     let t := (Compiler.getImplementedBy? env n).getD n
     if (getExternAttrData? env t).isSome then continue
     let some tci := env.find? t | continue
-    unless (valueOf? tci).any (·.getUsedConstants.any s.contains) do continue
+    unless (valueOf? tci).any (readsAny env s) do continue
     let inl := Compiler.getInlineAttribute? env t != some .noinline
     let spec := (Compiler.LCNF.getSpecEntryCore? env t).isSome
     if inl || spec then
@@ -701,7 +771,7 @@ def staleAllowed (env : Environment) (s : NameSet) : Array Name :=
     | some ci =>
       let t := (Compiler.getImplementedBy? env n).getD n
       let tv := (env.find? t).bind valueOf?
-      if (valueOf? ci).any (·.getUsedConstants.any s.contains) || tv.any (·.getUsedConstants.any s.contains) ||
+      if (valueOf? ci).any (readsAny env s) || tv.any (readsAny env s) ||
           (Compiler.getImplementedBy? env n).any s.contains || isAuxRecursor env n ||
           (isNative env n && mentionsSealedType ci.type) then acc
       else acc.push n
