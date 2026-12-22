@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# The instrument of the construct markers' heartbeat parity (LINUX-4034), the cases that need no other toolchain. The
-# parity itself, the probe's counts against those of a toolchain of the tree without the markers, is `driver.sh`
-# beside this file: it needs BASE_TOOLCHAIN, which a CI run does not have, so it is outside ctest's glob of `test.sh`.
+# The heartbeat rule of usage recording (LINUX-4034), the cases that need no other toolchain: the comparison with the
+# release before, a reported figure, is `driver.sh` beside this file, which needs BASE_TOOLCHAIN, which a CI run does
+# not have, so it is outside ctest's glob of `test.sh`.
 # First, the instrument's absolute controls, from LINUX-2693's getter microprobe hbprobe-r4 (control/HbControl.lean, the
 # probe LINUX-4034's c-heartbeats check names): compiled natively, `control.empty` must cost exactly 0 heartbeats per
 # call and `control.small` (one constructor) exactly 1, so that the heartbeat counter this test reads counts one
 # allocation as one; the per-call slope is the least-squares fit of the warm repeats (1 and 2) over N = 0 ... 10000.
-# Then the probe control: `probe.lean`'s five commands, elaborated with usage recording on (`probe.sh`), print five
-# counts, not all equal, so the instrument sees the work of each command.
+# Then the gate (`probe.sh`'s `gate`): `probe.lean`'s five commands count the same heartbeats with usage recording on
+# and off, with the instrument's control at exactly +1 (five counts, not all equal, and one control count printed).
 set -u
 cd "$(dirname "$0")"
 work=$(mktemp -d)
@@ -42,5 +42,4 @@ else:
     print("CASE heartbeat_absolute_controls: FAIL"); sys.exit(1)
 EOF
 source ./probe.sh
-probe lean new || { echo "CASE heartbeat_probe_control: FAIL ($why)"; exit 1; }
-echo "CASE heartbeat_probe_control: PASS"
+gate lean
