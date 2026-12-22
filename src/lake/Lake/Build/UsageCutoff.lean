@@ -1799,9 +1799,9 @@ def bindArts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (sk
 
 /--
 A hash of every artifact of every `module` file in an import closure, with its name: the hash taken as a local
-compile starts (`usekeyBefore`), which `Module.acceptUsekey` compares with the part's `modsysAll`, the same hash as the
-compile ended, so that a key is made only for a compile whose closure's `module` files did not change while it ran
-(the part's `pinsHash` then describes what the compile read). A module's
+compile starts (`usekeyBefore`), which `Module.acceptUsekey` compares with the same hash as the compile ended, so that
+a key is made only for a compile whose closure's `module` files did not change while it ran (`pinsHash` then describes
+what the compile read). A module's
 hashes come from the build's memo (`MemoArts`, `BuildContext.usageMemo`), for a module under the root package's
 directory that this build hashed since this Lake last wrote its outputs; or from one earlier read of the build whose
 files all have their stamps now (`bindArts`); or else from `contentHash` of each file. A read of the last kind, if each
@@ -2920,36 +2920,34 @@ def flatClosure (presetup : ModulePreSetup) (importArts : NameMap ImportArtifact
   else presetup.directImports.any fun i => (importArts.find? i.module).any (·.isModuleSystem)
 
 /-- The format version of the part of a `.usekey` that Lean writes (`UsekeyPart`). -/
-def usekeyPartVersion : Nat := 3
+def usekeyPartVersion : Nat := 4
 
 /--
 The part of a module's `.usekey` that Lean writes in the module's compile (`--usekey`,
-`Lean.ModuleUsage.writeUsekeyPart`; `doc/dev/usekey-part.md`, format 3): what the key takes from the compile's own
+`Lean.ModuleUsage.writeUsekeyPart`; `doc/dev/usekey-part.md`, format 4): what the key takes from the compile's own
 inputs and outputs. Its bytes are a header, one line of JSON, then the private importer view of the key and, for a
 `module` file with an exported view, that view, each exactly as the key embeds it, whose sizes the header gives. The
-compact record of the `.usage` is a file of its own (`--usage-compact`).
+compact record of the `.usage` is a file of its own (`--usage-compact`). The part holds no digest of an import's
+artifacts: Lake supplies those from the hashes it holds (`Module.acceptUsekey`).
 -/
 structure UsekeyPart where
   /-- The `.usage`'s `closureFlat` rows. -/
   closureFlat : Array FlatRow
-  /-- Each entry of the `.usage`'s `extra` list, in its order: the module, the `fileDigest` of its `.olean` among the
-  compile's imports, and the `moduleDigest` the compile imported, each `none` if the compile has none. -/
-  extra : Array (Name × Option ModuleUsage.Digest × Option ModuleUsage.Digest)
+  /-- Each entry of the `.usage`'s `extra` list, in its order: the module and the `moduleDigest` the compile imported,
+  `none` if the compile has none. -/
+  extra : Array (Name × Option ModuleUsage.Digest)
   /-- `flatClosure` as Lean computed it. -/
   flat : Bool
   /-- Each direct import's `closure` as the compile computed it (`UsageSidecar.importedClosures`). -/
   importedClosures : NameMap ModuleUsage.Digest
-  /-- `pinsHash` of `pins` over the files the compile read: the key's `modsys`. -/
-  modsys : ModuleUsage.Digest
-  /-- `modsysHash` of the closure's `module` files as the compile ended, which a local compile's must equal. -/
-  modsysAll : ModuleUsage.Digest
   /-- `Lean.ModuleUsage.fileDigest` of the `.olean` the compile wrote. -/
   olean : ModuleUsage.Digest
   /-- `Lean.ModuleUsage.Digest.ofBytes` of the `.olean` the compile wrote: the first 128 bits of its SHA-256, which a
   service record's digest of the `.olean` begins with. -/
   oleanSha : ModuleUsage.Digest
-  /-- The key's `pins` (`UsageSidecar.pins`), as JSON, whose bytes the key takes. -/
+  /-- The key's `pins` (`UsageSidecar.pins`), as JSON, whose bytes the key takes, and as the list `pinsHash` hashes. -/
   pins : Json
+  pinList : Array (Name × Bool)
   /-- For a `module` file, `fileDigest` of its `.olean.server` and `.olean.private`. -/
   server? : Option ModuleUsage.Digest
   private? : Option ModuleUsage.Digest
@@ -2985,20 +2983,17 @@ def UsekeyPart.read? (bytes : ByteArray) : Except String UsekeyPart := do
   let importedClosures := (← j.getObjValAs? (Array (SidecarName × ModuleUsage.Digest)) "importedClosures").foldl
     (init := {}) fun m (n, d) => m.insert n.name d
   let extra ← (← (← j.getObjVal? "extra").getArr?).mapM fun e => do
-    let #[n, o, d] ← e.getArr? | throw s!"expected [name, olean, moduleDigest], got {e.compress}"
-    return ((← fromJson? (α := SidecarName) n).name, ← fromJson? (α := Option ModuleUsage.Digest) o,
-      ← fromJson? (α := Option ModuleUsage.Digest) d)
+    let #[n, d] ← e.getArr? | throw s!"expected [name, moduleDigest], got {e.compress}"
+    return ((← fromJson? (α := SidecarName) n).name, ← fromJson? (α := Option ModuleUsage.Digest) d)
   let pins ← j.getObjVal? "pins"
-  discard <| fromJson? (α := Array (SidecarName × Bool)) pins
+  let pinList := (← fromJson? (α := Array (SidecarName × Bool)) pins).map fun (n, w) => (n.name, w)
   let uncovered? ← match ← j.getObjVal? "uncovered" with
     | .null => pure none
     | n => some <$> (·.name) <$> fromJson? (α := SidecarName) n
   return {
     closureFlat := ← flatRowsOfJson (← j.getObjVal? "closureFlat")
-    extra, importedClosures, pins, uncovered?
+    extra, importedClosures, pins, pinList, uncovered?
     flat := ← j.getObjValAs? Bool "flat"
-    modsys := ← j.getObjValAs? ModuleUsage.Digest "modsys"
-    modsysAll := ← j.getObjValAs? ModuleUsage.Digest "modsysAll"
     olean := ← j.getObjValAs? ModuleUsage.Digest "olean"
     oleanSha := ← j.getObjValAs? ModuleUsage.Digest "oleanSha"
     server? := ← j.getObjValAs? (Option ModuleUsage.Digest) "server"
@@ -3036,20 +3031,22 @@ Makes the module's `.usekey` from `part?`, the bytes of the part of it that its 
 `--usekey`), and returns its bytes, which the caller packs with the `.usage` and the `.resolved` (`Lake.UsagePack`,
 `Module.packUsageRecords`): the bytes of a key made from the `.usage` (`usekeyVersion` 27), without reading the
 `.usage`. From the part: the digest of the `.usage` bytes, the hashes of the `.olean` (and, for a `module` file, of
-its `.olean.server` and `.olean.private`), the pinned modules of the closure with the `pinsHash` of the bytes the
-compile read, whether the closure is checked row by row (`flat`), the views of the `.usage` importers read, and for
-each `extra` module the hash of its `.olean` and the `moduleDigest` the compile imported. Lake adds the module's local
-trace hash, the input hash of the compile (`inputHash?`), so that a build that later keeps these outputs for another
-input can name the compile that made them (`queueRemoteAlias`), the `closureHash` of its direct imports, and
-`logDigest` of `log`, the compile's log as its trace will record it, read last, after anything this function logs.
+its `.olean.server` and `.olean.private`), the pinned modules of the closure, whether the closure is checked row by row
+(`flat`), the views of the `.usage` importers read, and for each `extra` module the `moduleDigest` the compile imported.
+Lake adds what the part does not read (`doc/dev/usekey-part.md`, format 4: a read of an import's artifacts in the
+compile would be one the key does not determine): the `pinsHash` of the pinned modules' artifacts and the hash of each
+`extra` module's `.olean`, from the hashes it holds of the artifacts it handed the compile (`contentHash`). It adds the
+module's local trace hash, the input hash of the compile (`inputHash?`), so that a build that later keeps these outputs
+for another input can name the compile that made them (`queueRemoteAlias`), the `closureHash` of its direct imports,
+and `logDigest` of `log`, the compile's log as its trace will record it, read last, after anything this function logs.
 
 The key must describe what the compile read, and another workspace can rebuild a shared dependency while the module
 compiles. So Lake's `flatClosure` must be the part's; every direct import's `closure` (for a closure that is composed)
 or every closure module's header and tables (`FlatRow.closureMismatch?`, for one checked row by row), and every
-`extra` module's `moduleDigest`, read now through `importUsage?`, must be what the compile imported, each `extra`
-module's `.olean` must be the one the compile read, and, after a local compile, the closure's `module` files must have
-the bytes they had before it (`modsysBefore?`, the part's `modsysAll`). A service action's input root cannot change,
-and its digest names it, so the part's `modsys` stands for it. Makes no key (`none`) if not, or if the part is
+`extra` module's `moduleDigest`, read now through `importUsage?`, must be what the compile imported, and, after a local
+compile, the closure's `module` files must have the bytes they had before it (`modsysBefore?`, Lake's `modsysHash` of
+them now). The compile's read record keys its reads of the imports' artifacts by the objects Lake hashed. A service
+action's input root cannot change, and its digest names it. Makes no key (`none`) if not, or if the part is
 missing, cannot be read or refuses (the `.usage` does not cover the closure), or if `importUsage?` accepts nothing for
 a direct import or a workspace `extra` module, so the module is never skipped. A module compiled while a workspace
 module of its closure that it read is untrusted — without a key binding its fields to its outputs
@@ -3093,15 +3090,15 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
     let names (ext : String) (d : ModuleUsage.Digest) := (recorded ext).any (·.startsWith d.hex)
     unless names "usage" part.usage && names "olean" part.oleanSha do
       return ← refuseUsekey mod "the run's record names other outputs than its compile wrote"
+  let hashes ← ContentHashes.new
   if let some before := modsysBefore? then
-    unless part.modsysAll == before do
+    unless (← timedStep mod.name "wk.modsys" <| modsysHash hashes importArts) == before do
       return ← refuseUsekey mod "a module-system file of its closure changed while it compiled"
   -- No key if the compile read an untrusted closure module (without a key binding its fields to its outputs):
   -- `untrustedBefore` is that check as the compile started, rechecked here, since another workspace can give that
   -- dependency an ordinary key while this module compiles. A module the compile did not load with data is not read.
   if let some m := FlatRow.untrustedRead? part.closureFlat flat untrustedBefore then
     return ← refuseUsekey mod s!"{m}, of its closure, had no usage key when it started to compile"
-  let hashes ← ContentHashes.new
   if let some m := FlatRow.untrustedRead? part.closureFlat flat (← timedStep mod.name "wk.untrusted" <|
       untrustedClosureModules hashes importArts roots?) then
     return ← refuseUsekey mod s!"{m}, of its closure, has no usage key that binds its records to its .olean"
@@ -3112,17 +3109,15 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
       else closureHash hashes presetup importArts (importedClosures? := some part.importedClosures)
     | refuseUsekey mod "a direct import's closure is not the one it compiled against"
   let mut extra := #[]
-  for (m, olean?, digest?) in part.extra do
+  for (m, digest?) in part.extra do
     if (← findModule? m).isNone then continue
     let some (olean, imp) ← importUsage? hashes importArts m
       | return ← refuseUsekey mod s!"{m}, a module it used beyond its closure, has no usage key"
     unless digest? == some imp.moduleDigest do
       return ← refuseUsekey mod s!"{m}, a module it used beyond its closure, changed while it compiled"
-    let some handed := olean?
-      | return ← refuseUsekey mod s!"{m}, a module it used beyond its closure, has no usage key"
-    unless (← contentHash hashes olean) == handed do
-      return ← refuseUsekey mod s!"{m}, a module it used beyond its closure, is not the .olean its compile read"
-    extra := extra.push <| Json.arr #[ModuleUsage.nameToJson m, toJson handed, toJson imp.moduleDigest]
+    extra := extra.push <| Json.arr #[ModuleUsage.nameToJson m, toJson (← contentHash hashes olean),
+      toJson imp.moduleDigest]
+  let modsys ← timedStep mod.name "wk.pins" <| pinsHash hashes importArts part.pinList
   let mut parts? : Option (ModuleUsage.Digest × ModuleUsage.Digest) := none
   if presetup.isModule then
     match part.server?, part.private? with
@@ -3130,7 +3125,7 @@ public def Module.acceptUsekey (mod : Module) (presetup : ModulePreSetup) (impor
     | _, _ => return ← refuseUsekey mod "its compile wrote no hashes of its .olean.server and .olean.private"
   let logD := logDigest (← log)
   let join (input? : Option Hash) :=
-    usekeyBytes closure extra flat part.importer part.importerE? input? presetup.localTrace.hash logD part.modsys
+    usekeyBytes closure extra flat part.importer part.importerE? input? presetup.localTrace.hash logD modsys
       part.olean part.pins parts? part.usage
   let key := join inputHash?
   if keep then
