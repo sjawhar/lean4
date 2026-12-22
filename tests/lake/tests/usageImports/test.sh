@@ -14,16 +14,20 @@ export LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
 PY="${PYTHON:-python3}"
 FIX="$PY ../fixture.py"
 
-mkdir T R N U
+mkdir T R N U V
 # T: the test's fixtures; R: the red team's (usage-imports-order-redteam.md); N: its native initializer, precompiled;
-# U: a library that lists only its root, whose imports Lake builds as its modules all the same
-printf 'name = "p"\ndefaultTargets = ["T", "R", "N", "U"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+# U and V: libraries that list only their root module, as machcsl-riscv's do; Lake builds the modules under the root
+# that the root's imports reach, though the library does not list them
+printf 'name = "p"\ndefaultTargets = ["T", "R", "N", "U", "V"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
 printf '[[lean_lib]]\nname = "R"\nglobs = ["R.+"]\n[[lean_lib]]\nname = "N"\nglobs = ["N.+"]\n' >> lakefile.toml
 printf 'precompileModules = true\n' >> lakefile.toml
-printf '[[lean_lib]]\nname = "U"\nroots = ["U.Root"]\n' >> lakefile.toml
+printf '[[lean_lib]]\nname = "U"\nroots = ["U"]\n[[lean_lib]]\nname = "V"\nroots = ["V"]\n' >> lakefile.toml
 printf 'def uLeaf : Nat := 5\n' > U/Leaf.lean
 printf 'import U.Leaf\nimport T.Y\ndef uMid : Nat := uLeaf\n' > U/Mid.lean
-printf 'import U.Mid\ntheorem uRoot : uMid = 5 := rfl\n' > U/Root.lean
+printf 'import U.Mid\ntheorem uRoot : uMid = 5 := rfl\n' > U.lean
+printf 'import T.Y\ndef uEdge : Nat := 0\n' > U/Edge.lean
+printf 'import U.Edge\ntheorem vUse : y = 4 := rfl\n' > V/Use.lean
+printf 'import V.Use\ntheorem vRoot : True := trivial\n' > V.lean
 printf 'def x : Nat := 1\n' > T/X.lean
 printf 'def y : Nat := 4\n' > T/Y.lean
 printf 'import T.X\ndef a : Nat := 2\n' > T/A.lean
@@ -807,14 +811,16 @@ test_status 2 usage-imports verify --manifest all.json --report all-report.json 
 # compiles again what it compares. The modules of each manifest are its targets.
 targets() { for m in "$@"; do printf '+%s ' "$m"; done; }
 
-# Every proposal of the full report holds: the plain removals in the first round, the replacements in the second; the
-# sources are as they were after it, and the build repeats
-test_status 0 usage-imports verify --manifest all.json --report all-report.json --out all-verify.json $(targets $ALL)
-test_cmd $FIX vexpect all-verify.json verified 'T.X' 'T.Clean' 'T.Down' \
-  'T.A replace=verified' 'T.B remove=verified' 'T.Unused remove=verified' \
+# The full report, the plain removals in the first round, the replacements after them; the sources are as they were
+# after it, and the build repeats. Every proposal holds but T.A's replacement: it drops T.A's import of T.X, which
+# T.HeaderConsumer, outside the manifest, checks in T.A's header; `verify` builds it, as an importer of T.A
+test_status 1 usage-imports verify --manifest all.json --report all-report.json --out all-verify.json $(targets $ALL)
+test_cmd $FIX vexpect all-verify.json dropped 'T.X' 'T.Clean' 'T.Down' \
+  'T.A replace=dropped' 'T.B remove=verified' 'T.Unused remove=verified' \
   'T.Overlap remove=verified replace=verified' 'T.UseNota remove=verified' 'T.UseInst remove=verified' \
   'T.Reexp remove=verified' 'T.UsePub remove=verified replace=verified' \
   'T.UsePriv remove=verified replace=verified' 'T.Pin remove=verified' determinism=ok
+test_cmd grep -F 'the outputs of T.HeaderConsumer differ (missing' all-verify.json
 test_cmd grep -Fx 'import T.Y' T/Unused.lean
 test_cmd grep -Fx 'import T.A' T/Overlap.lean
 
@@ -847,13 +853,26 @@ test_status 2 usage-imports verify --manifest stamp.json --report stamp-report.j
   $(targets $STAMP)
 test_cmd $FIX vexpect stamp-verify.json invalid 'T.StampEdit remove=dropped' determinism=differs:T.Stamp
 
-# A module its library does not list (U.Mid, built as U.Root's import): `verify` finds it as Lake does, and verifies
-# dropping its unread import of T.Y
-UMODS="U.Leaf T.Y U.Mid U.Root"
+# A module its library does not list (U.Mid, built as an import of U, the library's root): `verify` finds it as Lake
+# does, and verifies dropping its unread import of T.Y
+UMODS="U.Leaf T.Y U.Mid U"
 test_cmd $FIX chunk chunkU.json $UMODS
 test_status 0 usage-imports project --manifest chunkU.json --out rsU.json
-test_cmd $FIX manifest u.json U.Mid,U.Root $UMODS
+test_cmd $FIX manifest u.json U.Mid,U $UMODS
 test_status 1 usage-imports analyze --manifest u.json --readsets rsU.json --out u-report.json
-test_cmd $FIX expect u-report.json findings 2 'U.Mid remove=T.Y keep=U.Leaf/U.Leaf/read' 'U.Root keep=U.Mid/U.Mid/read'
-test_status 0 usage-imports verify --manifest u.json --report u-report.json --out u-verify.json +U.Root
-test_cmd $FIX vexpect u-verify.json verified 'U.Mid remove=verified' 'U.Root' determinism=ok
+test_cmd $FIX expect u-report.json findings 2 'U.Mid remove=T.Y keep=U.Leaf/U.Leaf/read' 'U keep=U.Mid/U.Mid/read'
+test_status 0 usage-imports verify --manifest u.json --report u-report.json --out u-verify.json +U
+test_cmd $FIX vexpect u-verify.json verified 'U.Mid remove=verified' 'U' determinism=ok
+
+# An importer that only a second library's root reaches, and that the manifest leaves out: V.Use reads `y` through
+# U.Edge's import of T.Y. The analysis, which does not see V.Use, proposes dropping it; `verify` builds V.Use, through
+# V's root, and drops the proposal, though its targets name U.Edge alone
+EMODS="T.Y U.Edge"
+test_cmd $FIX chunk chunkE.json $EMODS
+test_status 0 usage-imports project --manifest chunkE.json --out rsE.json
+test_cmd $FIX manifest e.json U.Edge $EMODS
+test_status 1 usage-imports analyze --manifest e.json --readsets rsE.json --out e-report.json
+test_cmd $FIX expect e-report.json findings 1 'U.Edge remove=T.Y'
+test_status 1 usage-imports verify --manifest e.json --report e-report.json --out e-verify.json +U.Edge
+test_cmd $FIX vexpect e-verify.json dropped 'U.Edge remove=dropped' determinism=ok
+test_cmd grep -F 'the outputs of V.Use differ (missing' e-verify.json
