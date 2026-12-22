@@ -327,6 +327,15 @@ tk_grind_listed_c_check() {
   tk_reason; rd_built && rd_message 2 && rd_message 'listed true' || return 1
   [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = public-getter ]
 }
+# `bv_decide` (and `bv_decide?`, `bv_check`, `bv_normalize`) runs grind's machinery with the default `grind` attribute's
+# parameters, which grind's own code alone reads: it reads them by key, as `grind` without a tactic sequence does, so a
+# grind theorem under a constant B's goal never meets keeps B (`tk_grind_bvdecide`). On the heavy runs, 882 of 3,563
+# compiled modules read the grind set whole through `bv_decide`'s whole read, 868 of them using `bv_decide`.
+tk_grind_bvdecide_s0() {
+  rd_package; tk_a; tk_z ''; tk_b bv_decide '∀ x : BitVec 8, x &&& 0 = 0' 'import Std.Tactic.BVDecide'
+}
+tk_grind_bvdecide_s1() { tk_grind_other_s1; }
+tk_grind_bvdecide_c_check() { tk_reason; tk_keep && rd_message 1; }
 
 # One generated case per public route to a keyed index's state that reads it (`tests/lake/tests/usageKeys.routes`,
 # rows `whole` and `named`, LINUX-4034): B reaches the state through the route and nothing else, by the row's CALL (a
