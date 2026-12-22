@@ -197,3 +197,24 @@ inside), each proposal inside has both a module and a library dependent outside 
 through a module of it that imports the edited one frees nothing either. F0 is verified whole, or not at all. The
 scoped run that showed this on `afc0e85a9bba`'s toolchain (Job `usage-imports-f0imports-wptgn`) left all 998
 proposals `unverified`; its first baseline build of `+ROOT`, the cutoff off, took 1,462 s, and its second 2.6 s.
+
+## The whole-F0 verify: its sizing, and why it stopped
+
+`verify` of every target of the root package on F0 (Job `usage-imports-f0imports-48zhj`, the toolchain of
+`76de6981c593`, `--max-rounds 2`, run directory `check/runs/f0imports-76de6981c593.rSY4yh`; result archive
+`gs://theorem-build-io/out/linux/release-integration/f0probe/76de6981c593344541f191ec583767c3d879056d/build/usage-imports-f0imports-48zhj-96lgd.tar.zst`,
+generation `1797981163122305`, SHA-256 `749f0120f983a8f942259fd790bd9ac451570e849854d37b7bf161943dbd2d03`) ran on a
+default (on-demand) node with 88 CPUs, a 176Gi memory limit, a 400Gi scratch claim and a 24 h deadline. Its measured
+peaks, the sizing of a whole-F0 Job:
+
+- the largest process: 140,038,440 KiB resident (133.6 GiB; `/usr/bin/time` over `verify` and its descendants);
+- the Job's cgroup `memory.peak`: 188,978,561,024 bytes, which is the 176Gi limit (page cache included); no compile
+  was killed;
+- `/scratch`: 124,547,641,344 bytes at its peak (the tree after the run 113,370,370,464 bytes, of which `.lake`
+  111,311,661,276); before `verify`, after the cold build of F0, 36,753,436,672 bytes;
+- time: cold build of F0 1,095 s, project 138 s, analyze 46 s, then `verify` 16,380 s, all of it the first baseline
+  build (176,420 jobs, 213,359 s of user time).
+
+That build failed: 3,835 modules of the root package outside F0's closure do not elaborate at a821da12, by errors in
+their own sources, so `verify` refused the run (exit 2) before any round (F0-REMOVAL.md). One of them,
+`Linux.mm.show_mem.SiMemAvailable.Proof`, took 15,243 s to fail.
