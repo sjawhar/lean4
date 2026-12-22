@@ -337,6 +337,8 @@ life_memory_advanced() {
   life_memory_status
   [ "$LIFE_MEMORY_COUNT" -gt "$1" ]
 }
+# A read that starts at the build's end and waits 6 s past its FIFO payload does not delay the idle exit; no read starts
+# in 8 s of the held build, longer than a read's 6 s wait and the timer's 1 s between reads.
 case_idleSlowRead() {
   resident_on || return 0
   local client pid start feeder payload_before earliest
@@ -347,17 +349,21 @@ case_idleSlowRead() {
   pid=$(active_builder)
   start=$(proc_start_time "$pid")
   start_life_observer "$pid" "$start" "$client" 3000 4000
-  life_memory_status
-  test_cmd poll 30 life_memory_advanced "$LIFE_MEMORY_COUNT"
+  # The process's first read starts with it
+  test_cmd poll 30 life_memory_advanced 0
   test_exp "$LIFE_MEMORY_MS" -ge 6000
-  open_life_observer
   mkfifo meminfo.fifo
   mv meminfo.fifo meminfo
   life_guard --feed-memory "$PWD/meminfo" "$PWD/memory.started" > memory.feed.log 2>&1 &
   feeder=$!
   LIFE_HELPERS[$feeder]=$(proc_start_time "$feeder")
+  poll 60 test -e memory.started.ready ||
+    { cat memory.feed.log; fail "the FIFO memory feed did not start"; }
+  if poll 8 test -s memory.started; then fail "a memory read started during the held build"; fi
+  open_life_observer
+  touch go
   poll 30 test -s memory.started ||
-    { cat memory.feed.log; fail "the timer did not start its FIFO memory read"; }
+    { cat memory.feed.log; fail "no memory read started at the build's end"; }
   wait "$feeder" || { cat memory.feed.log; fail "the FIFO memory feed failed"; }
   unset "LIFE_HELPERS[$feeder]"
   printf 'MemTotal:        8388608 kB\nAnonPages:            0 kB\n' > meminfo.next
@@ -365,10 +371,10 @@ case_idleSlowRead() {
   payload_before=$(cat memory.started)
   earliest=$((payload_before + 6000))
   printf 'beforePayloadMs=%s earliestCompletionMs=%s\n' "$payload_before" "$earliest" > memory.pending
-  touch go
   collect "$client"; want_exit 0; expect_resident "$client"
   test_exp "$(builder_of "$client")" = "$pid"
   capture_life_origin
+  test_exp "$payload_before" -ge "$LIFE_ORIGIN"
   test_exp "$((LIFE_ORIGIN + 4000))" -lt "$earliest"
   finish_life_observer
   test_cmd jq -e --argjson earliest "$earliest" \

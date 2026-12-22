@@ -1205,7 +1205,10 @@ the watch's state and the count of paths it named since the last build, each of 
 `memoryReads=<n> memoryReadAtMs=<n> memoryReadMs=<n>`: the number of memory reads since
 the process started, the start on the monotonic clock of the read that started last of
 those that have ended, and its length, both in milliseconds, all three 0 until the first
-read has ended. These live counts and times are not in the record on disk.
+read has ended. The process reads once a second between builds and once after a build's
+end where no next build has started, so during a build and while the process frees what
+the build held they give the last read that started before the build. These live counts and
+times are not in the record on disk.
 `lake resident status --place <file>` prints instead, for each path of the file (one
 to a line), one line: the path, a tab and where
 the watch places an event on it: `module <module>`, `key <key>...`, `none <class>

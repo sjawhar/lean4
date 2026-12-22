@@ -369,8 +369,12 @@ def Server.exitIfOrphaned (st : Server) : IO Unit :=
     let some alive := s.clientAlive? | return
     unless ← alive.get do shutdown st.pfx st.id
 
-/-- Reads the pod's memory (`readMemoryInto`); whether the reading has reached the share. -/
+/-- Reads the pod's memory (`readMemoryInto`) unless a build runs or frees what it held (`Phase`), whose jobs the read
+would compete with; whether the reading has reached the share, `false` where it does not read. No exit acts on a
+reading during a build (`exitIfDue`), and a build's end reads after the build has released the turn, unless the next
+build has been admitted (`handle`). -/
 def Server.readMemory (st : Server) : BaseIO Bool := do
+  if (← st.status.atomically get).phase != .idle then return false
   return (← readMemoryInto st.memory st.memorySettings).over
 
 /-- Writes the record in the current phase, under the status lock, unless an exit is decided (`Status.exiting`): the
@@ -380,8 +384,8 @@ def Server.rewriteRecord (st : Server) : BaseIO Unit :=
     let s ← get
     unless s.exiting do st.writeRecord s.phase s.idleSince s.builds).toBaseIO
 
-/-- Fixed 500 ms deadlines for the drain (rule 3) and exit checks; every second deadline reads the pod's memory,
-also during a build. Late work never moves the following deadlines. -/
+/-- Fixed 500 ms deadlines for the drain (rule 3) and exit checks; every second deadline reads the pod's memory where no
+build runs or frees what it held (`readMemory`). Late work never moves the following deadlines. -/
 partial def Server.timerLoop (st : Server) (deadline : Nat) (readNext := false) : IO Unit := do
   let now ← IO.monoMsNow
   if now < deadline then IO.sleep (deadline - now).toUInt32

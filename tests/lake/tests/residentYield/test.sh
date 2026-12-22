@@ -14,7 +14,10 @@ source ../resident-lib.sh
 # - crossDuringCheck: with rule 10's background check held after the first build (LAKE_RESIDENT_WATCH_HOLD_CHECK, whose
 #   file the case never makes), the status reads `watch=checking` and the record `idle`; AnonPages then passes the
 #   share, and the process exits within 2 s of the crossing.
-# - readInterval: with a 100 ms read delay, idle and held-build windows of at least 30 s have at least 29 reads and a mean gap of 997–1,003 ms; noDelay checks read lengths unset and at 100.
+# - readInterval: with a 100 ms read delay, an idle window of at least 30 s has at least 29 reads and a mean gap of
+#   997–1,003 ms; in a held-build window of at least 30 s the count, start and length of the last read stay the same,
+#   and the first status after the release whose count has passed gives a read started within 2 s after the build's end;
+#   noDelay checks read lengths unset and at 100.
 # - quickCross: the 1 s reader exits within 2 s of a 512 MiB crossing in each of 3 rounds, with the read delay unset and at 100 ms.
 # - silentCross: a connection that sends no `hello` (`greet` waits up to 10 s for one) is open across the crossing;
 #   it is no client, and the process exits within 2 s of the crossing.
@@ -371,16 +374,17 @@ memory_status() {
   echo "$1: $line"
 }
 
-# read_window WHAT PID [CLIENT]: two samples at least 30 s apart; CLIENT, where given, stays held throughout.
+# read_window WHAT PID [CLIENT]: two samples at least 30 s apart. Idle: at least 29 reads at a mean gap of
+# 997–1,003 ms. With CLIENT, whose build stays held throughout: the count, start and length of the last read unchanged.
 read_window() {
-  local what="readInterval $1" p=$2 c=${3:-} count at t0 elapsed reads gap
+  local what="readInterval $1" p=$2 c=${3:-} count at ms t0 elapsed reads gap
   if [ -n "$c" ]; then
     kill -0 "$c" 2>/dev/null || fail "$what: build ended before the first sample"
     rec_ok "$p" '.state == "building"' "$what: first sample is during the build"
   fi
   memory_status "$what first"
   [ "$MR_MS" -ge 100 ] || fail "$what: memoryReadMs $MR_MS is below the 100 ms delay"
-  count=$MR_COUNT at=$MR_AT t0=$(mono_ms)
+  count=$MR_COUNT at=$MR_AT ms=$MR_MS t0=$(mono_ms)
   while [ $(($(mono_ms) - t0)) -lt 30000 ]; do
     proc_alive "$p" || fail "$what: process exited during the window"
     if [ -n "$c" ]; then
@@ -398,6 +402,11 @@ read_window() {
   fi
   reads=$((MR_COUNT - count)) gap=$((MR_AT - at))
   echo "$what: $reads reads, $gap ms between read starts, $elapsed ms sample window"
+  if [ -n "$c" ]; then
+    [ "$reads" = 0 ] && [ "$gap" = 0 ] && [ "$MR_MS" = "$ms" ] ||
+      fail "$what: the count, start or length of the last read changed during the held build"
+    return
+  fi
   [ "$reads" -ge 29 ] || fail "$what: $reads reads, want at least 29"
   [ "$gap" -ge $((997 * reads)) ] && [ "$gap" -le $((1003 * reads)) ] ||
     fail "$what: mean gap $gap/$reads ms is outside 997–1,003 ms"
@@ -405,7 +414,7 @@ read_window() {
 
 case_readInterval() {
   resident_on || return 0
-  local p previous c started=$WORK/ri.started go=$WORK/ri.go i last
+  local p previous c started=$WORK/ri.started go=$WORK/ri.go i last held first ended t0
   mem_case "readInterval noDelay unset" "$BASE" "$LIMIT_V1" "$ON8"
   p=$MC_PID
   wait_idle "$p"
@@ -445,13 +454,26 @@ case_readInterval() {
   cd "$WORK"
   wait_file "$started" 60 || fail "readInterval held: build did not reach its held module within 60 s"
   read_window held "$p" "$c"
+  held=$MR_COUNT
   [ ! -e "$go" ] || fail "readInterval held: module was released during the window"
   touch "$go"
+  # The reads resume at the build's end: the first status after the release whose count has passed the held build's
+  # gives a read that started at or after the build's driver return (the record's `idleSince`), within 2 s of it
+  t0=$(mono_ms)
+  while memory_status "readInterval end"; [ "$MR_COUNT" = "$held" ]; do
+    [ $(($(mono_ms) - t0)) -lt 60000 ] || fail "readInterval end: no read within 60 s of the held build's release"
+    sleep 0.05
+  done
+  first=$MR_AT
   await_client "$c" 60
   want_exit 0
   expect_resident "$c"
   expect_new "$c" false
   [ "$(builder_of "$c")" = "$p" ] || fail "readInterval held: build ran in another process"
+  wait_idle "$p"
+  ended=$(resident_record_json "$p" | jq -r .idleSince)
+  [ "$first" -ge "$ended" ] && [ "$first" -lt $((ended + 2000)) ] ||
+    fail "readInterval end: the first read seen after the build starts at $first ms, not within 2 s of its end at $ended ms"
 }
 
 # norm_out FILE: FILE without job times, with each job's position `[2/8]` as `[_/8]`, its lines sorted: jobs that run at
