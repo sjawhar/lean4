@@ -4001,7 +4001,8 @@ def ModuleOutputDescrs.isComputed (descrs : ModuleOutputDescrs) (isModule skipIR
 
 /--
 The outputs stamp (`Module.outputsStampFile`) of the module's outputs that `descrs` describes, as
-their files in the build directory are now (each file's device, inode, size and modification time),
+their files in the build directory are now (each file's device, inode, size, and modification and status-change
+times: a file put back with its old size and modification time on a reused inode has another status-change time),
 and each file's description, path and metadata; or none if `ok` rejects a file or a file cannot be
 read. With `hashFiles`, the stamp also records each output's `.hash` file, which
 `Module.computeArtifacts` reads, with its status-change time too.
@@ -4014,7 +4015,8 @@ def Module.stampOutputFiles (mod : Module) (descrs : ModuleOutputDescrs)
   for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
     let .ok m ← path.metadata.toBaseIO | return none
     unless (← ok descr m) do return none
-    stamp := stamp ++ s!"{descr.relPath} {m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec}\n"
+    stamp := stamp ++ s!"{descr.relPath} {m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec} \
+      {m.statusChanged.sec} {m.statusChanged.nsec}\n"
     if hashFiles then
       let .ok h ← (FilePath.mk (path.toString ++ ".hash")).metadata.toBaseIO | return none
       stamp := stamp ++ s!"{descr.relPath}.hash {h.device} {h.inode} {h.byteSize} {h.modified.sec} \

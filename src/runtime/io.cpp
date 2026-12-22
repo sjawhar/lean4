@@ -92,15 +92,15 @@ operation, device, inode), with the phases that made it merged: the path as the 
 the working directory; the operation (`open`, `exists`, `metadata`, `lstat`, `realpath`, `samefile`, `readdir`, `exec`,
 `mmap`, `digest`, `stamp`, `statfs`, `dlopen`, `create`, `mktemp`, `remove`, `rmdir`, `rename`, `link`); the phases (the
 header's import, `h`, compile-time code, `c`; the header phase is the import loader's own work, once, in
-`Lean.importModules`); the object's state as the operation found it (`absent`, or its kind, size and modification time;
-for `readdir`, the names the listing returned); the identity (device, inode) of the object it reached, from the
-descriptor where the operation opened one, empty if it failed; and whether this process allocated the object (`create`
-and `mktemp` only: the operation found the name absent and made it). Every primitive that opens, reads, stats, lists,
-loads, creates, removes, moves or links a path for Lean code records its operation through `lean_io_record_observe`
-after it. Lake decides from the record whether the compile gets a key (`Lake.ModuleReads`). The runtime records nothing
-until `IO.startReadRecord`. Not recorded: a raw system call (e.g., in a precompiled extern), what a program the compile
-runs does, past the program's own file, and, during the header's import only, Lean's search for a module on the search
-path (`Lean.SearchPath.withoutReadRecord`).
+`Lean.importModules`); the object's state as the operation found it (`absent`, or its kind, size, and modification and
+status-change times; for `readdir`, the names the listing returned); the identity (device, inode) of the object it
+reached, from the descriptor where the operation opened one, empty if it failed; and whether this process allocated the
+object (`create` and `mktemp` only: the operation found the name absent and made it). Every primitive that opens, reads,
+stats, lists, loads, creates, removes, moves or links a path for Lean code records its operation through
+`lean_io_record_observe` after it. Lake decides from the record whether the compile gets a key (`Lake.ModuleReads`). The
+runtime records nothing until `IO.startReadRecord`. Not recorded: a raw system call (e.g., in a precompiled extern),
+what a program the compile runs does, past the program's own file, and, during the header's import only, Lean's search
+for a module on the search path (`Lean.SearchPath.withoutReadRecord`).
 */
 static std::atomic<bool> g_read_record_on(false);
 static mutex & read_record_mutex() { static mutex m; return m; }
@@ -169,8 +169,10 @@ extern "C" LEAN_EXPORT obj_res lean_io_read_record_header_end(obj_arg) {
     return io_result_mk_ok(box(0));
 }
 
-/* The state of an object from its `stat`, as Lake's `readState` writes it: `<kind>:<size>:<sec>.<nsec>` of its
-   modification time, with the kind `file`, `dir`, `link` or `other`; `absent` without one. */
+/* The state of an object from its `stat`, as Lake's `stateOf` writes it: `<kind>:<size>:<sec>.<nsec>:<sec>.<nsec>` of
+   its modification and status-change times, with the kind `file`, `dir`, `link` or `other`; `absent` without one. No
+   system call sets the status-change time to a chosen value, so a file put back with its old size and modification
+   time (`cp -p`, `tar`, `rsync -t`) on a reused inode still has another state. */
 static std::string read_state(struct stat const * st) {
     if (!st) return "absent";
     char const * kind = S_ISDIR(st->st_mode) ? "dir" : S_ISREG(st->st_mode) ? "file" :
@@ -180,13 +182,16 @@ static std::string read_state(struct stat const * st) {
         "other";
 #if defined(__APPLE__)
     long long sec = st->st_mtimespec.tv_sec; long nsec = st->st_mtimespec.tv_nsec;
+    long long csec = st->st_ctimespec.tv_sec; long cnsec = st->st_ctimespec.tv_nsec;
 #elif defined(LEAN_WINDOWS)
     long long sec = st->st_mtime; long nsec = 0;
+    long long csec = st->st_ctime; long cnsec = 0;
 #else
     long long sec = st->st_mtim.tv_sec; long nsec = st->st_mtim.tv_nsec;
+    long long csec = st->st_ctim.tv_sec; long cnsec = st->st_ctim.tv_nsec;
 #endif
-    char buf[128];
-    snprintf(buf, sizeof(buf), "%s:%lld:%lld.%09ld", kind, (long long)st->st_size, sec, nsec);
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s:%lld:%lld.%09ld:%lld.%09ld", kind, (long long)st->st_size, sec, nsec, csec, cnsec);
     return buf;
 }
 

@@ -10,7 +10,10 @@ So must a create at a fixed name outside the stage whose inode, once the file is
 service compile's create of `data/made.txt` was keyed that way in CacheHitPerf's main-94e9b81d0235.ZUsJg4), and an open
 of a file the compile did not create whose inode is that of a file it allocated at a random name. And the identity Lake
 takes around a hash (`withFileId`) must be none when the file changed in place while it was read, and an import
-artifact's open is keyed only by the object Lake hashed, by its state as well as its device and inode.
+artifact's open is keyed only by the object Lake hashed, by its state as well as its device and inode. A file put back
+with its old size and modification time (as `cp -p`, `tar` and `rsync -t` do) still has another status-change time,
+which both the identity around a hash and the state count; and Lake's state of a file (`stateOf`) is the one the
+runtime's read record writes for it.
 -/
 open Lake System Lean
 
@@ -80,9 +83,34 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
   check id?.isSome "a file read at rest has its identity"
   -- An import artifact whose inode came back as a later file's: the same device and inode, another state
   let imp := (dir / "lib" / "A.olean").toString
-  let hashed : Std.HashMap String _ := ({} : Std.HashMap String _).insert imp (some ("7", "50", "file:100:1.000000001"))
-  let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:2.000000002", "7", "50", "", ""]] hashed
+  let hashed : Std.HashMap String _ :=
+    ({} : Std.HashMap String _).insert imp (some ("7", "50", "file:100:1.000000001:5.000000005"))
+  let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:2.000000002:6.000000006", "7", "50", "", ""]] hashed
   check (v.changed? == some imp) "an import's open of another object at its device and inode: not the key's file"
-  let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:1.000000001", "7", "50", "", ""]] hashed
+  let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:1.000000001:5.000000005", "7", "50", "", ""]] hashed
   check v.changed?.isNone "an import's open of the object Lake hashed: keyed"
+  -- A file rewritten with its old size and modification time put back (`cp -p`, `touch -r`): another status-change time
+  let g := dir / "putback.txt"
+  IO.FS.writeFile g "one"
+  discard <| IO.Process.run {cmd := "cp", args := #["-p", g.toString, (dir / "putback.saved").toString]}
+  let before ← g.metadata
+  let putBack : IO ByteArray := do
+    let b ← IO.FS.readBinFile g
+    IO.sleep 20
+    IO.FS.writeFile g "two"
+    discard <| IO.Process.run {cmd := "touch", args := #["-r", (dir / "putback.saved").toString, g.toString]}
+    pure b
+  let (_, id?) ← withFileId g putBack
+  let after ← g.metadata
+  check (before.byteSize == after.byteSize && before.modified == after.modified)
+    "the stand-in kept the file's size and modification time"
+  check id?.isNone "a file put back with its old size and modification time while it was hashed has no identity"
+  check (stateOf before != stateOf after) "a file put back with its old size and modification time has another state"
+  -- Lake's state of a file is the one the read record writes for its open
+  Lean.ReadRecord.start
+  discard <| IO.FS.readBinFile g
+  let rec_ ← Lean.ReadRecord.take
+  let some e := rec_.find? (fun e => e[0]! == g.toString && e[1]! == "open")
+    | throw <| IO.userError s!"failed: no open of {g} in the read record"
+  check (e[3]! == stateOf (← g.metadata)) s!"the read record's state {e[3]!} is Lake's {stateOf (← g.metadata)}"
   IO.println "ok"
