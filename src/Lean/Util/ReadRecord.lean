@@ -42,7 +42,8 @@ module on the search path (`Lean.SearchPath.withoutReadRecord`).
 
 namespace Lean.ReadRecord
 
-/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. -/
+/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 6
+holds the removals, renames and hard links (`remove`, `rmdir`, `rename`, `link`), which version 5 did not record. -/
 def version : Nat := 6
 
 /-- Starts the read record of this process; before it, the runtime records nothing. -/

@@ -253,8 +253,9 @@ public def ReadVerdict.check (v : ReadVerdict) (before : String → Option Hash)
   return none
 
 /--
-The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, version 6), given what Lake handed the compile
-(`ReadInputs`); one rule for a local compile and a compile on the build service. Each observation is, in this order:
+The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, of version `Lean.ReadRecord.version`), given
+what Lake handed the compile (`ReadInputs`); one rule for a local compile and a compile on the build service. Each
+observation is, in this order:
 
 * scratch, when it is of an object the compile allocated (by device and inode) that is scratch: one at a random name
   (`mktemp`), the stage directory, a declared output, or one created at a fixed name inside a scratch directory; a
@@ -283,7 +284,7 @@ A record of another version, or an entry that is not eight strings, is an unknow
 -/
 public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict := do
   let unknown : ReadVerdict := {reads := .unknown, changed? := none, rehash := #[]}
-  unless j.getObjValAs? Nat "version" matches .ok 6 do return unknown
+  unless (j.getObjValAs? Nat "version").toOption == some Lean.ReadRecord.version do return unknown
   let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return unknown
   unless reads.all (·.size == 8) do return unknown
   -- The toolchain's directories also as the `lean` that ran names them (its `sysroot` and `libDir`), which differ from
