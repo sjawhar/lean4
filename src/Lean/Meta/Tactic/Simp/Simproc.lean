@@ -90,7 +90,6 @@ def registerBuiltinSimprocCore (declName : Name) (key : Array SimpTheoremKey) (p
     throw (IO.userError s!"Invalid builtin simproc declaration `{privateToUserName declName}`: This builtin simproc has already been declared")
   builtinSimprocDeclsRef.modify fun { keys, procs } =>
     { keys := keys.insert declName key, procs := procs.insert declName proc }
-  ModuleUsage.registerToolchainSimproc declName
 
 def registerBuiltinSimproc (declName : Name) (key : Array SimpTheoremKey) (proc : Simproc) : IO Unit := do
   registerBuiltinSimprocCore declName key (.inl proc)

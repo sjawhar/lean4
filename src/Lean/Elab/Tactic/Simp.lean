@@ -394,16 +394,16 @@ structure ElabSimpArgsResult where
 
 /-- Implements the effect of the `*` attribute. -/
 private def applyStarArg (ctx : Simp.Context) : MetaM Simp.Context := do
-  let mut simpTheorems := ctx.simpTheorems
+  let mut ctx := ctx
   /-
   When using `zetaDelta := false`, we do not expand let-declarations when using `[*]`.
   Users must explicitly include it in the list.
   -/
   let hs ← getPropHyps
   for h in hs do
-    unless simpTheorems.isErased (.fvar h) do
-      simpTheorems ← simpTheorems.addTheorem (.fvar h) (← h.getDecl).toExpr (config := ctx.indexConfig)
-  return ctx.setSimpTheorems simpTheorems
+    unless ctx.isErased (.fvar h) do
+      ctx ← ctx.addTheorem (.fvar h) (← h.getDecl).toExpr
+  return ctx
 
 /--
   Elaborate extra simp theorems provided to `simp`. `stx` is of the form `"[" simpTheorem,* "]"`
@@ -434,41 +434,39 @@ def elabSimpArgs (stx : Syntax) (ctx : Simp.Context) (simprocs : Simp.SimprocsAr
           starArg := !ignoreStarArg && (starArg || arg matches .star)
           args := args.push (argStx, arg)
 
-        let mut thmsArray := ctx.simpTheorems
-        let mut thms      := thmsArray[0]!
+        -- the running simp set changes through the context's writers, which read none of it (LINUX-4034's seal)
+        let mut ctx := ctx
         let mut simprocs  := simprocs
         for (ref, arg) in args do
           match arg with
           | .addEntries entries =>
             for entry in entries do
-              thms := thms.uneraseSimpEntry entry
-              thms := thms.addSimpEntry entry
+              ctx := ctx.addSimpEntry entry
           | .addLetToUnfold fvarId =>
-            thms := thms.addLetDeclToUnfold fvarId
+            ctx := ctx.addLetDeclToUnfold fvarId
           | .addSimproc declName post =>
             simprocs ← simprocs.add declName post
           | .erase origin =>
-            -- `thms.erase` checks if the erasure is effective.
+            -- `Context.erase` checks if the erasure is effective.
             -- We do not want this check for local hypotheses (they are added later based on `starArg`)
             if origin matches .fvar _ then
-              thms := thms.eraseCore origin
+              ctx := ctx.eraseCore origin
             -- Nor for decls to unfold when we do auto unfolding
             else if ctx.config.autoUnfold then
-              thms := thms.eraseCore origin
+              ctx := ctx.eraseCore origin
             else
-              thms ← withRef ref <| thms.erase origin
+              ctx ← withRef ref <| ctx.erase origin
           | .eraseSimproc name =>
             simprocs := simprocs.erase name
           | .ext simpExt? simprocExt? _ =>
             if let some simpExt := simpExt? then
-              thmsArray := thmsArray.push (← simpExt.getTheorems)
+              ctx := ctx.pushSimpTheorems (← simpExt.getTheorems)
             if let some simprocExt := simprocExt? then
               simprocs := simprocs.push (← simprocExt.getSimprocs)
           | .star => pure ()
           | .none => pure ()
 
-        let mut ctx := ctx.setZetaDeltaSet zetaDeltaSet (← getZetaDeltaFVarIds)
-        ctx := ctx.setSimpTheorems (thmsArray.set! 0 thms)
+        ctx := ctx.setZetaDeltaSet zetaDeltaSet (← getZetaDeltaFVarIds)
         if !ignoreStarArg && starArg then
           ctx ← applyStarArg ctx
 
