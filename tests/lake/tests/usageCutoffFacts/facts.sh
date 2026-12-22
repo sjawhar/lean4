@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
-source ../common.sh
+# The usage cutoff's facts: closure records shared between checks, the readers of its files, and the walks over
+# toolchain modules. `sN/test.sh` runs slice N of 8. Slice 1 runs every check. Each slice builds workspace `c`
+# again and runs the layout reader's check, which takes most of the time, on its share of `c`'s `.usage` records
+# (every `SLICES`-th by name from the Nth) and of the generated texts (`usagelayout.lean`), so ctest runs the
+# shares at once.
+facts_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$facts_dir/../common.sh"
 
-./clean.sh
+rm -rf work
 mkdir work
 cd work
 # The files that release held builds (`waiter` and the like) and the `.waiting` files that held compiles write: outside
@@ -14,10 +20,12 @@ export LAKE_TEST_HOLD_AFTER="lake-test-hold-release=$GATES/release;lake-test-hol
 lake-test-hold-facts-late=$GATES/j-go.waiting;lake-test-hold-t12-j=$GATES/t12-j-go;\
 lake-test-hold-t12-gate=$GATES/t12-release;lake-test-hold-pm=$GATES/pm-release"
 
+if [ "$SLICE" = 1 ]; then
 # The record of an importee's read is pure, so this direct check isolates it from later closure checks.
-test_out "ok" env lean ../project.lean
+test_out "ok" env lean "$facts_dir/project.lean"
 # The reader of `.resolved` sidecars agrees with the reference reader on tables, truncations, changed and appended bytes.
-test_out "ok" env lean ../resolved.lean
+test_out "ok" env lean "$facts_dir/resolved.lean"
+fi
 
 # Store the Lake cache in the test directory, never the system cache
 export LAKE_CACHE_DIR=
@@ -25,6 +33,8 @@ export LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
 # The checks' `usage cutoff: decision ...` and `fact ... taken` lines that the test matches (with `-v`)
 export LAKE_USAGE_CUTOFF_TRACE=1
 
+# Workspaces `a`, `b` and `dep`: slice 1 alone
+if [ "$SLICE" = 1 ]; then
 # A check takes a closure module's records from an earlier read of the same build (`Lake.readImports`) only if each file
 # they were read from has the recorded stamp after the check started. Workspaces `a` and `b` require the same path
 # dependency `dep`; each build holds only its own workspace's lock, so `b` can rewrite `dep` during a build of `a`.
@@ -204,6 +214,7 @@ cat fixed.log
 test_exp $rc != 0
 no_match_text "Replayed G.G" fixed.log
 match_text "G/G.lean" fixed.log
+fi
 
 # One package, `c`, for the cases below.
 mkdir -p c/C
@@ -503,8 +514,18 @@ mkdir -p records
 for p in c/.lake/build/lib/lean/C/*.usepack; do
   if usepack_has "$p" u; then usepack_part "$p" u > "records/$(basename "$p" .usepack).usage"; fi
 done
-test_out "ok" env lean --run ../usagelayout.lean records/*.usage
+# this slice's share: every `SLICES`-th record by name from the `SLICE`-th
+share=() i=0
+for r in records/*.usage; do
+  if [ $((i % SLICES)) = $((SLICE - 1)) ]; then share+=("$r"); fi
+  i=$((i + 1))
+done
+echo "layout records, slice $SLICE of $SLICES: ${share[*]#records/}"
+export LAYOUT_SLICE=$SLICE LAYOUT_SLICES=$SLICES
+test_out "ok" env lean --run "$facts_dir/usagelayout.lean" "${share[@]}"
 
+# The importers of every `.usepack` of the test: slice 1 alone, which builds them all
+if [ "$SLICE" = 1 ]; then
 # An importer read with its names shared (`Lake.intern`) is what a decoder that does not share names reads, on the
 # importer of every `.usekey` this test's builds wrote (each taken out of its module's pack), on generated importers,
 # and on each of those without one or two of its fields.
@@ -514,4 +535,5 @@ for p in $(find . -name '*.usepack' -not -path './keys/*' | sort); do
   i=$((i + 1))
   if usepack_has "$p" k; then usepack_part "$p" k > "keys/$i.usekey"; fi
 done
-test_out "ok" env lean --run ../usekeyintern.lean $(find keys -name '*.usekey' | sort)
+test_out "ok" env lean --run "$facts_dir/usekeyintern.lean" $(find keys -name '*.usekey' | sort)
+fi
