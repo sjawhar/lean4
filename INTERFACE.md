@@ -10,14 +10,20 @@ Changes:
   module left in every closure in its discovery order (section The rule, steps 2 and 5); the per-key order check,
   Revision 16's `orderedClasses` and its instance marks are gone, since every keyed reorder is a reorder of the
   closure. A replacement (`replace`, which replaces Revision 16's `add`) is proposed where it shrinks the module's
-  closure, without the order rule; `verify` judges it after the plain removals. A name read by name keeps every module
-  that provides it in reach: its declaring modules and the modules that give it a non-local attribute (`.usage`
-  version 40's `namedProviders`, the read sets' `named`; review-usage-imports-r4.md R4-1). `.usage` version 40 is
-  version 22 with `namedProviders`.
+  closure, without the order rule; `verify` judges it after the plain removals. The tool changes nothing in Lean's
+  core: two toolchains whose core carried the tool's recorders compiled F0 differently from the base's (ARTIFACT.md),
+  since user modules reuse core's compiled specializations by name. So `.usage` is the base's, version 21, and the
+  tool takes from it what it reads: the import discovery order is the tool's own (`discoveryOrder`), checked against
+  Lean's by the Lake test `usageImports`; the reads an import itself makes are told apart by extension, as Revision 6
+  did, with `verify` catching a body read of the same entry; and a module that gives a non-local attribute to a
+  declaration of a module a reader read stays in the reader's reach (review-usage-imports-r4.md R4-1), from the giver's
+  own `indirect` list (read sets' `provides.attributes`). Revisions 11 to 16's core changes (`.usage` 22's
+  `importBookkeeping`, the import-bookkeeping modules and token, `importModulesDescribed`, Revision 16's instance
+  marks) are gone with it.
 - Revision 16: the order check of an instance read covered only the classes whose global instances reached the
-  compile's code in their order (`.usage` version 40's `instanceOrderReads`, read sets' `orderedClasses`). Revision 17
-  removes them. Format numbers are allocated by line (section `project`). A whole-state read of `namespacesExt` keeps
-  the order check, which Revision 13 had waived (review-usage-imports-r3.md R3-1).
+  compile's code in their order (`.usage` `instanceOrderReads`, read sets' `orderedClasses`). Revision 17 removes them.
+  A whole-state read of `namespacesExt` keeps the order check, which Revision 13 had waived
+  (review-usage-imports-r3.md R3-1).
 - Revision 15: no file or rule changes; section Limits names what a module can do with the import-bookkeeping token.
 - Revision 14: no file or rule changes. The readers that record a read as import bookkeeping moved out of Lean's core
   modules into `Lean.Compiler.ImportBookkeeping` and `Lean.Elab.ImportBookkeeping`, gated by a private token, so that
@@ -164,10 +170,7 @@ These lines name modules in Lean's string form, for a reader; the report is the 
 - a record whose bytes do not have the digest that `DIGESTS` (or the row) gives, or a `.usage` whose `moduleDigest` is
   not the given one: a stale record;
 - a `.usage` that does not parse as Lake parses it (`Lake.UsageSidecar.parse?`), or whose `version` is not this
-  toolchain's `Lean.ModuleUsage.usageVersion` (21 on round 2's base; a toolchain that moves the format moves it).
-  Record format numbers are allocated by line, so that two members of the release never give one number two formats:
-  the honest-route line takes the 20s (23 now), LINUX-4034's line the 30s (31, 32), and this member the 40s (40:
-  version 22 with `namedProviders`); where the release joins members, the joined format takes a number of its own;
+  toolchain's `Lean.ModuleUsage.usageVersion` (21, the base's: the tool changes no record format);
 - a `.resolved` whose bytes do not have the digest the `.usage` records (`resolvedDigest`), or that does not decode.
 
 An incomplete record is projected, marked (`complete`). `analyze` keeps its module, and every analyzed module of its
@@ -194,8 +197,8 @@ the records of its compile, and the read set itself. `analyze` takes the binding
    "states": [4],
    "scopes": [[3, 5]],
    "classes": [2],
-   "named": [],
-   "provides": {"states": [], "scopes": [[3, 0]], "classes": []}}],
+   "provides": {"states": [], "scopes": [[3, 0]], "classes": [], "attributes": [6],
+                "attributesToolchain": false}}],
  "errors": []}
 ```
 
@@ -216,26 +219,22 @@ the records of its compile, and the read set itself. `analyze` takes the binding
 - `verdict`: `"keep"` when the row's `verdict` certified a keep of these records in this build (above), else `null`.
 - `reads`: the modules the compile read by name: `used`, `found`, `readDecls`, `readModules`, `readHeaders`, `extra`,
   and every module of the `.resolved` groups (names whose defining module the compile looked up). A `readModules` row
-  whose pair the `.usage` lists in `importBookkeeping` is left out: only the import itself read it (the header's
-  deprecation check, `checkDeprecatedImports`, src/Lean/Elab/Import.lean:94; the C and LLVM emitters' per-import
-  initializer calls, src/Lean/Compiler/LCNF/EmitC.lean:1016, :1061, src/Lean/Compiler/IR/EmitLLVM.lean:1377). The
-  recorder lists a pair there only when nothing else read it (src/Lean/Util/ModuleUsage.lean, `writeUsage`), so a read
-  by the compile's own code of the same entry stays a read. Only those callers can record a read there: the native hook
-  is private to `Lean.Compiler.ImportBookkeeping`, and its readers take a token whose constructor and one value are
-  private to `Lean.ImportBookkeepingToken`, which only those callers `import all` (the Lake test
-  `importBookkeepingCensus` lists them).
+  of `Lean.deprecatedModuleExt` or of `modPkgExt` is left out: each direct import's own deprecation entry and package
+  are read by the import itself (the header's deprecation check, src/Lean/Elab/Import.lean:92; the C and LLVM
+  emitters' per-import initializer names, src/Lean/Compiler/LCNF/EmitC.lean:1014, :1059,
+  src/Lean/Compiler/IR/EmitLLVM.lean:1375), and the record cannot tell those reads from a read of the same entry by the
+  compile's own code. Such a read is a need the filter misses, and `verify` refuses the drop (the Lake test
+  `usageImports`, `T.UseDeprecated`).
 - `headers`: the imported modules whose header (their imports, `EnvironmentHeader.moduleData`) the compile read
   (`readHeaders`).
 - `readAll`: the compile read every module (`foundAll`, or `resolvedAll`).
 - `states`, `scopes`, `classes`: keyed reads of the whole state of an extension (`readStates`), of one namespace's
   scoped entries (`readScopes`), and of one class's instances (`readInstances`). `analyze` resolves each to the modules
   of the closure that provide entries for that key.
-- `provides`: the keys this module provides entries for (its own `extMods`, `extScopes`, `extInsts`).
-- `named`: each name the compile read by name that more than one module of its closure provides, as `[name,
-  [provider, ...]]`: a name the `.usage` lists under several declaring modules (`found`, `used`), or one that modules
-  of the closure give a non-local attribute (the `.usage`'s `namedProviders`), with the modules that declare it.
-  Required: without it the tool cannot tell how many modules provide a name read by name, and `analyze` refuses the
-  read set.
+- `provides`: the keys this module provides entries for (its own `extMods`, `extScopes`, `extInsts`); and
+  `attributes`, the modules that declare the imported declarations to which it gives a non-local attribute (its
+  `.usage`'s `indirect`, each placed by its own `found` and `used`), with `attributesToolchain` true when one of those
+  declarations has no module there, as a toolchain module's declaration has not.
 
 ## `analyze`
 
@@ -294,11 +293,9 @@ its `public import` does.
 
 - a field present with the wrong type, in the manifest (`kind`, `isModule`, `analyze`, `imports` and each import's
   `module`, `all`, `public`, `meta`, `keep` and each pin's `module` and `reason`, `exports`) or in a read-sets file
-  (`names`, `errors`, each row's bindings, `complete`, `incomplete`, `verdict`, `readAll`, `named` and each index
-  list); an index that is not a natural number below the size of `names`, a scope that is not a pair of indices: an
-  error row of the module whose entry or row it is, or of no module where the file itself is malformed;
-- a read set without `named` (a projection older than Revision 17): the tool cannot tell how many modules provide a
-  name it read by name;
+  (`names`, `errors`, each row's bindings, `complete`, `incomplete`, `verdict`, `readAll`, `attributesToolchain` and
+  each index list); an index that is not a natural number below the size of `names`, a scope that is not a pair of
+  indices: an error row of the module whose entry or row it is, or of no module where the file itself is malformed;
 - a `module` entry with no read set, or two; a read set of a module the manifest does not list, or of a toolchain
   module; a read-sets file with any `errors` row;
 - a read set whose `imports` are not all among the manifest's imports of that module;
@@ -309,9 +306,8 @@ its `public import` does.
   closure. The subset is checked here, by names, from the read set; the verdict is what makes a smaller closure
   admissible at all (it certified the keep for this build's inputs), so a smaller closure without it is refused. A
   count is never taken as evidence of a subset;
-- a read, a header observation (`headers`) or a provider of a name read by name (`named`) outside the module's
-  closure; an import that resolves nowhere; an import cycle; a `keep` or an `exports` name that is not an import of
-  its module;
+- a read or a header observation (`headers`) outside the module's closure; an import that resolves nowhere; an import
+  cycle; a `keep` or an `exports` name that is not an import of its module;
 - an analyzed module-system file (`isModule: true`): its row has status `unsupported` (`lake shake` covers module
   files), and the report is `invalid`.
 
@@ -327,11 +323,11 @@ For each module `N` whose reads decide anything, `Need(N)` is the set of modules
   (`complete: false`);
 - every module its manifest entry exports (`exports`);
 - for each keyed read (`states`, `scopes`, `classes`), every module of its reach that provides entries for that key;
-- for each name read by name that more than one module provides (`named`), each of those modules: its declaring
-  modules and the modules that give it a non-local attribute (the `attribute` command,
-  src/Lean/Elab/Declaration.lean:336-340), whose entries a lookup of the name, such as `Meta.getInstancePriority?`
-  (src/Lean/Meta/Instances.lean:377-380), can read (review-usage-imports-r4.md R4-1; the Lake test `usageImports`,
-  `T.PriorityUse` and `T.PriorityOne`);
+- every module of its reach that gives a non-local attribute (the `attribute` command,
+  src/Lean/Elab/Declaration.lean:336-340) to a declaration of a module it read, or of a toolchain module (the giver's
+  `provides.attributes`): a lookup of the declaration by name, such as `Meta.getInstancePriority?`
+  (src/Lean/Meta/Instances.lean:377-380), reads what the giver gives it, and the record shows only the declaring
+  module (review-usage-imports-r4.md R4-1; the Lake test `usageImports`, `T.PriorityUse` and `T.PriorityOne`);
 - every toolchain module of its reach: a toolchain `.olean` carries no digests, so the records cannot show what a
   compile read of it (`State.hasEntries`), and every one counts as read. Such a read is satisfied by any remaining
   import whose reach includes the module.
@@ -348,9 +344,11 @@ Plain removals, decided jointly, downstream before upstream:
    removal or addition, and so are the imports the manifest's `keep` pins and the edges the order check pinned (step
    5). The other imports are tried from the last to the first, each against the imports still kept: one is dropped
    when the imports left still reach every member of `Req(M)`, and when `M`'s discovery order of the modules left in
-   its closure is its order before the drop with the modules that left deleted. The discovery order is Lean's, over
-   the described headers of the graph as given (`Lean.importModulesDescribed`, `importModulesCore`'s discovery beside
-   it with a header reader in place of the files, and `ImportState.discoveryOrder`). An import kept for the order is
+   its closure is its order before the drop with the modules that left deleted. The discovery order is Lean's for a
+   legacy file, computed by the tool from the headers of the graph (`Lake.UsageImports.discoveryOrder`): at the private
+   level Lean visits every import of every module, a module after its imports, which it visits in header order, each
+   module once (`importModulesCore`'s `go`, src/Lean/Environment.lean:3202-3254); the Lake test `usageImports` checks
+   it against `Lean.importModules` for Lean's closure and some of the fixture's. An import kept for the order is
    listed with `why` `order`.
 3. A module that is not analyzed keeps its imports, and so does an analyzed module that is `unchanged`: one whose
    header a module of the manifest read (its `headers`: changing its imports would change what that module read);
@@ -545,10 +543,13 @@ What makes `analyze` propose less than it could, or propose what `verify` then d
 - Whole-state reads. Every compile records a read of the whole state of some extensions (the parser, macros, the
   attribute table and others, read when imports load): every module that provides entries for one of them is needed
   by every module that reaches it. Such modules are kept wherever they are reached.
-- The providers of a name read by name are its declaring modules and the modules that give it a non-local attribute
-  through the `attribute` command (`indirectModUseExt`, which the cutoff itself relies on to rebuild an importer when
-  such a module changes). A metaprogram that adds entries for an imported declaration another way is not seen as a
-  provider of that name, by `analyze` or by the cutoff.
+- A module that gives a non-local attribute through the `attribute` command (its `indirect`, which the cutoff itself
+  relies on to rebuild an importer when such a module changes) is kept for every reader that read a module whose
+  declaration it marks, whichever declaration the reader looked up; one that marks a toolchain module's declaration is
+  kept for every reader that reaches it. A metaprogram that adds entries for an imported declaration another way is
+  not seen as a giver, by `analyze` or by the cutoff.
+- A read of an import's own deprecation entry or package by the compile's code is taken for the import's bookkeeping
+  (section `project`, `reads`), and `verify` drops the proposal that loses it.
 - A read that depends on the header, the import order or the module count and that no recorder names (an
   enumeration of the imported modules, a module index, a native initializer's side effect; usage-imports-order-redteam.md)
   is not predicted: a plain removal keeps every order, and `verify` sees what the rest changes.
@@ -557,7 +558,3 @@ What makes `analyze` propose less than it could, or propose what `verify` then d
 - A module outside the manifest that imports an analyzed module cannot be protected by the analysis: its reads are
   not in it. `verify` drops every proposal of a round in which such a module differs.
 - Reach for analyzed modules is Lean's for a legacy importer (section Reach); a module-system file is not analyzed.
-- A workspace module that does `import all Lean.ImportBookkeepingToken` can have its own reads listed as import
-  bookkeeping, which `analyze` then does not count as needs (the cutoff still counts them as reads); the Lake test
-  `importBookkeepingCensus` watches that the toolchain's own holders of the token stay its four callers, and a
-  workspace's holder shows as that `import all` in its header.
