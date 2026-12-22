@@ -156,6 +156,33 @@ run_cmd do
     throwError "namespace enumeration order changed: {got}"
 example : nsEnumMarker = 0 := rfl
 EOF
+# A name read by name that several modules provide (review-usage-imports-r4.md R4-1): T.PA and T.PB give the imported
+# `reclassified` instance priorities 100 and 200, the last provider's wins, and the umbrella reverses their order
+printf 'class PriorityClass where\n  v : Nat\n@[instance_reducible] def reclassified : PriorityClass := ⟨7⟩\n' \
+  > T/PBase.lean
+printf 'import T.PBase\nattribute [instance 100] reclassified\n' > T/PA.lean
+printf 'import T.PBase\nattribute [instance 200] reclassified\n' > T/PB.lean
+printf 'import T.PB\nimport T.PA\ndef priorityMark : Nat := 0\n' > T/PUmb.lean
+cat > T/PriorityUse.lean <<'EOF'
+import Lean
+import T.PA
+import T.PB
+import T.PUmb
+open Lean Meta in
+run_meta do
+  let p ← getInstancePriority? `reclassified
+  unless p == some 200 do throwError "instance priority changed: {p}"
+example : priorityMark = 0 := rfl
+EOF
+# One provider of a name read by name stays in reach: T.PriorityOne reads only the priority T.PA gives
+cat > T/PriorityOne.lean <<'EOF'
+import Lean
+import T.PA
+open Lean Meta in
+run_meta do
+  let p ← getInstancePriority? `reclassified
+  unless p == some 100 do throwError "instance priority changed: {p}"
+EOF
 test_run build
 
 ALL="T.X T.Y T.A T.B T.Clean T.Unused T.Overlap T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down"
@@ -463,6 +490,20 @@ test_cmd $FIX manifest nsenum.json T.NsEnumUse T.NsEnumA T.NsEnumB T.NsEnumUmb T
 test_status 0 usage-imports analyze --manifest nsenum.json --readsets rs12.json --out nsenum-report.json
 test_cmd $FIX expect nsenum-report.json clean 1 \
   'T.NsEnumUse unchanged=yes keep=T.NsEnumA/T.NsEnumA/unchanged,T.NsEnumB/T.NsEnumB/unchanged,T.NsEnumUmb/T.NsEnumUmb/unchanged,Lean/Lean/unchanged'
+
+# Revision 17 (review-usage-imports-r4.md R4-1): a name read by name is exempt from the order check only when one
+# module provides it. T.PriorityUse's `reclassified` has three providers (T.PBase declares it, T.PA and T.PB give it a
+# priority), and its edit, which would reverse T.PA and T.PB, is refused; T.PriorityOne's has one besides its
+# declaring module, T.PA, which must stay in reach although nothing else of T.PA is read
+test_cmd $FIX chunk chunk13.json T.PBase T.PA T.PB T.PUmb T.PriorityUse T.PriorityOne
+test_status 0 usage-imports project --manifest chunk13.json --out rs13.json
+test_cmd $FIX manifest prio.json T.PriorityUse,T.PriorityOne T.PBase T.PA T.PB T.PUmb T.PriorityUse T.PriorityOne
+test_status 0 usage-imports analyze --manifest prio.json --readsets rs13.json --out prio-report.json
+test_cmd $FIX expect prio-report.json clean 2 \
+  'T.PriorityUse unchanged=yes keep=T.PA/T.PA/unchanged,T.PB/T.PB/unchanged,T.PUmb/T.PUmb/unchanged,Lean/Lean/unchanged' \
+  'T.PriorityOne keep=T.PA/T.PA/read,Lean/Lean/*'
+test_cmd $FIX named rs13.json T.PriorityUse reclassified T.PA,T.PB,T.PBase
+test_cmd $FIX named rs13.json T.PriorityOne reclassified T.PA,T.PBase
 
 # The genuine body read keeps T.Deprecated, beside `import Lean`, which no other import reaches
 test_cmd $FIX chunk chunk6.json T.Deprecated T.UseDeprecated

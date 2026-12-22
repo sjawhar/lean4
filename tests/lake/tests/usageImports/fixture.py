@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The usageImports test's manifests and checks of `lake usage-imports` (INTERFACE.md, revision 16).
+"""The usageImports test's manifests and checks of `lake usage-imports` (INTERFACE.md, revision 17).
 
 Module names are written as Lean writes them: dotted, with `«»` around a component that holds a dot.
 
@@ -64,6 +64,9 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
   fixture.py hasstate RS MODULE EXT
       Checks that MODULE's read set in the read-sets file RS reads the whole state of the extension EXT (dotted, its
       user name: a private extension's `_private.<module>.0.` prefix is dropped).
+  fixture.py named RS MODULE NAME PROVIDER,...
+      Checks that MODULE's read set in the read-sets file RS lists NAME (dotted) among its `named` reads, with exactly
+      the providers PROVIDER,... (dotted, as a set).
 """
 import hashlib
 import json
@@ -311,6 +314,13 @@ def main(argv):
         assert (cls in ordered) == want, \
             f'{argv[2]}: {argv[-1]} {"not " if want else ""}among the ordered classes {[dotted(c) for c in ordered]}'
         print(f'ok {argv[2]}: {argv[-1]} {"" if want else "not "}ordered')
+    elif cmd == 'named':
+        d = json.load(open(argv[1]))
+        m = next(m for m in d['modules'] if dotted(m['name']) == argv[2])
+        rows = {dotted(d['names'][k]): sorted(dotted(d['names'][p]) for p in ps) for k, ps in m['named']}
+        assert argv[3] in rows, f'{argv[2]} reads no name {argv[3]} that several modules provide: {sorted(rows)}'
+        assert rows[argv[3]] == sorted(argv[4].split(',')), f'{argv[2]}: {argv[3]} provided by {rows[argv[3]]}'
+        print(f'ok {argv[2]}: {argv[3]} provided by {rows[argv[3]]}')
     elif cmd == 'hasstate':
         d = json.load(open(argv[1]))
         m = next(m for m in d['modules'] if dotted(m['name']) == argv[2])
