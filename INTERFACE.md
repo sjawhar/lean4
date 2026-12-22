@@ -757,91 +757,121 @@ halves` when nothing named a candidate (step 8). The verification file is writte
 - `plant`: `null`, or `{"module": name, "detected": bool, "outputs": [kinds]}`.
 - `errors[]`: `{"module": name or null, "reason": text}`.
 
-## Split verification (contract, not yet built)
+## Split verification (contract, revision 2, not yet built)
 
-The split runs `verify`'s builds on remote Jobs and keeps every decision in one coordinator process. It is the same
-verification: the same rules, the same verdicts, the same output, the same `apply`. It exists because a whole build
-of a large workspace (F0: at least 10,486 s past its cold build, section Limits) does not fit one Job's deadline once
-each round needs four builds. There is never a partial scope (`--scope` is refused) and never a hand verifier: every
-verdict comes from the coordinator's comparison of evidence the workers export.
+The split runs `verify`'s builds on remote workers and keeps every decision in one coordinator process. It is the
+same verification as the single process: the same schedule of builds on the same workspace states, the same rules,
+the same verdicts, the same output, the same `apply`. There is never a partial scope (`--scope` is refused) and never
+a hand verifier: every verdict comes from the coordinator's judgement of evidence bound to the orders it derived.
 
-### Roles
+### The single-process schedule, which the split keeps
 
-- The coordinator, `lake usage-imports verify --split <dir> --manifest <manifest.json> --report <report.json> --out
-  <verify.json> [--plant <module>] [--max-rounds <n>] [<target> ...]`, runs in a checkout of the workspace at the
-  commit to verify and builds nothing. It reads the build graph (step 1), freezes the inputs, and for each round
-  writes one work order, `<dir>/orders/<n>.json`. It reads the evidence for that order from
-  `<dir>/evidence/<n>.json`, judges it, and writes the next order or the verification. When the evidence of the
-  current order is missing, it exits 3 ("waiting for the evidence of order n"), and the driver runs the worker and
-  runs the coordinator again; the coordinator then derives the same orders 1..n again from the same inputs and the
-  evidence so far, and refuses (exit 2) an order file that differs from what it derives.
-- The worker, `lake usage-imports verify-worker --order <order.json> --out <evidence dir>`, runs in a remote Job, in a
-  checkout of the same commit with the same toolchain. It never decides a verdict; it builds and exports.
-- The driver (a Buck2 action, a script, a person's shell) moves orders and evidence between them and stores evidence
-  objects in a bucket whose objects are immutable (a generation each); it decides nothing.
+`verify` in one process (section `verify`) works on one workspace, in this order, each build starting from the state
+the one before it left:
 
-### The work order (frozen by the coordinator)
+1. `B1`, the first baseline build: the original sources; the outputs, hashes and traces of every module of the cone
+   (step 1, the union of every candidate's cone) deleted first; then `lake build` of the specs (step 2). The first run
+   on a tree built with the usage cutoff on rebuilds every module of its builds (section Limits, Cost: 1,462 s on F0's
+   +ROOT); the rest of the workspace (every other module's outputs, the targets' outputs, generated sources, stamps,
+   module times, executables) stays as the build before left it.
+2. `B2`, the baseline repeat: the cone deleted again, then the same build, on `B1`'s state. On F0, with an empty
+   cone, it took 2.6 s: it is warm, not a second cold build.
+3. For each round, in order (steps 7 to 9; a round's group depends on every verdict before it): `C1`, the candidate
+   build (the round's edits written over the sources and read back; the cone deleted; the build), on the state the
+   previous build left; then `C2`, its repeat, on `C1`'s state.
+4. `R`, the restored build: the original sources written back and read back, the cone deleted, the build, on the last
+   candidate's state; then `F`, the final read of every file (step 10).
 
-```json
-{"version": 1, "order": 1, "of": "<sha256 of the coordinator's state before this order>",
- "source": {"commit": "<40 hex digits>", "files": [{"path": "MachCSL/Foo.lean", "digest": "<sha256>:<size>"}],
-            "config": {"path": "lakefile.lean", "digest": "<sha256>:<size>"}},
- "toolchain": {"githash": "<githash>", "files": [{"path": "bin/lean", "digest": "<sha256>:<size>"}]},
- "environment": {"build": [{"name": "LAKE_USAGE_CUTOFF", "value": "false"}, ...],
-                 "inherited": [{"name": "HOME", "digest": "<sha256>:<size>"}], "lake": [{"name": "LEAN_PATH", ...}]},
- "specs": ["@/MachCSL", "+MachCSL.Top"], "facets": [{"kind": ["module"], "facet": ["..."]}],
- "cone": [["MachCSL", "Foo"]],
- "batch": [{"name": ["MachCSL", "Foo"], "file": "MachCSL/Foo.lean", "before": "<sha256>:<size>",
-            "after": "<sha256>:<size>", "remove": [["MachCSL", "Spare"]], "add": []}],
- "plant": null}
-```
+Every build runs under the supervisor (step 2) and is followed by its snapshot (step 3) and the read-back of the
+edited sources (step 6). The schedule is one lineage: no two builds share a parent state, as each starts where the
+one before it ended. A build that started from another state, such as a fresh cold candidate build beside the
+baseline, could miss what only a warm transition shows: a generated file or target output that a candidate build
+leaves stale where a baseline-to-candidate transition rewrites it, or an output that depends on the paths or files
+an earlier build left. So the split forks nothing.
 
-- `source`: the commit, the digest of every input file of the workspace (as `inputs.files`, section Output) and of
-  the root package's configuration file.
-- `toolchain`: the githash and the digests of `bin/lean`, `lake` and every `libleanshared` file.
-- `environment`: the variables the builds run with (`build`, by value), the inherited environment (by digest) and
-  Lake's own (`lake`), as the verification records them.
-- `specs` and `facets`: exactly what every build builds (step 2), and `cone`: the modules whose outputs every build
-  deletes first.
-- `batch`: one removal batch, the round's group of candidates (step 7): each edited source with its digest before and
-  after and the imports blanked and added, so that the edit is derived again (step 6) and checked against `after`.
+### Where the work can move between workers, and what that buys
 
-### The evidence (exported by the worker)
+The split may move the lineage from one worker to another only through a checkpoint, and only between two builds:
 
-The worker first checks its checkout against the order: every `source.files` and `config` digest, every toolchain
-digest, and every `environment` value or digest. A difference refuses the order (exit 2, naming the file or the
-variable) before any build. Then, under the supervisor (step 2), it runs five builds of `specs`, the cone deleted
-first each time: the baseline twice, the candidate (the batch's edits written and read back, step 6) twice, and the
-restored sources once, then the final read (step 10). It exports, for each of the five builds:
+- A checkpoint is the complete workspace state after a build: every file and directory under the workspace root and
+  every scratch directory the build reads or writes (Lake's cache and artifact directories, `TMPDIR`, the
+  toolchain's), including what the comparison excludes (stamps, module times, the hashes and times of traces), with
+  each file's bytes, mode, modification time and owner, and every symbolic link as a link, its target as written.
+  It is taken at canonical paths (the same checkout path, toolchain path and scratch paths on every worker) and bound
+  by its digest; the receiving worker restores it at the same paths and refuses to build unless the restored state's
+  digest is the checkpoint's. A clean checkout plus the build outputs is not a checkpoint.
+- What is judged across workers, from snapshots bound by generation and digest, is every comparison: the repeat
+  comparisons (`B1` with `B2`, `C1` with `C2`), the comparison with the edited headers masked (`B1` with `C1`, from
+  the exported bytes of the edited modules' `.olean`, `.ilean` and `.c`, which the coordinator masks with the same
+  toolchain), the restored comparison (`B1` with `R`) and the final read (`R` with `F`). A comparison is a function of
+  two snapshots and the masked bytes; the coordinator computes it.
+- What must stay on one worker, in one workspace, is what observes the workspace while it changes: each build with
+  its supervisor (a process left running is found and killed by the worker that ran the build), the read-back of the
+  edited sources after each write and each build, and `R` with `F` (the final read must follow the restored build in
+  the same workspace, or a writer between them is missed). The candidate repeat `C2` runs where `C1` ran, and `R` and
+  `F` where the last `C2` ran, unless a verified checkpoint carries the state between them.
 
-- the complete native snapshot: every file of the workspace but in `.git` and `.jj`, by real path, with its digest,
-  exactly as `verify` takes it (step 3), and the snapshot's own digest;
-- the bytes of every edited module's `.olean`, `.ilean` and `.c` (for the header masking of step 4) and their digests;
-- the compile-environment records of every compile (`LAKE_COMPILE_ENV_DIR`), the supervisor's report of processes
-  left running, the exit code, and the times;
+Wall time. The lineage is one chain, so its critical path is the sum of its builds whatever the number of workers,
+plus the time to write, move and restore each checkpoint. The split does not make one verification faster; on F0, the
+first build alone is the bulk of it. What it buys is resumability: a worker lost in round `n` costs the builds since
+the last checkpoint, not the whole run, and each order can take the node it needs. The measured critical path of the
+whole-F0 single-Job run (`usage-imports-f0imports-48zhj`), build by build, sizes it; no speed-up is claimed.
 
-and the final read's snapshot. `evidence/<n>.json` names each exported object by its bucket path, its generation and
-its SHA-256, and repeats the order's digest.
+### The bootstrap order: generated sources
+
+A coordinator that builds nothing cannot read the header of a source a build generates (F0's main has three, under
+`.lake/gen`), and a generated source already in a checkout may be stale. So the first order is a bootstrap: a worker,
+at the frozen inputs, builds the targets that the generated sources' libraries need (step 1), then reads every
+module's header natively and exports the build graph and each generated source's bytes, bound by digest. The
+coordinator builds its graph from that receipt, never from a generated file in its own checkout, and refuses (exit
+2) when a generated source the graph needs is missing from it. The worker of `B1` checks that every generated source
+after its build has the receipt's digest, and refuses otherwise.
+
+### Orders, roles and receipts
+
+The coordinator derives every order from the frozen inputs and the receipts so far. An order names its role
+(`bootstrap`, `B1`, `B2`, `C1`, `C2`, `R`, `F`), its round, its batch (the round's group: each edited source's digest
+before and after, and the imports blanked and added), the parent snapshot or checkpoint digest it must start from,
+and the frozen inputs:
+
+- the source: the commit, every input file's digest, every configuration file of the workspace and its dependencies,
+  and the dependencies' revisions;
+- the toolchain and runtime: the githash and the digests of `bin/lean`, `lake` and every `libleanshared` file;
+- the paths: the checkout path, the toolchain path and every scratch path, and the working directory;
+- the environment: the variables the builds run with, by value; the inherited ones, by digest; Lake's own (step 2);
+- the specs, facets and cone.
+
+A receipt is a worker's evidence for exactly one order. It repeats the order's digest and role and its parent's
+digest, and gives, each object by bucket path, generation and SHA-256: the snapshot of the build (step 3) and its
+digest; the bytes of every edited module's `.olean`, `.ilean` and `.c`, each bound to its path and digest in that
+snapshot; the compile-environment record of every compile; the worker's own observation of every frozen input (the
+files, toolchain, paths, working directory and environment it saw); the read-backs of the edited sources; the
+supervisor's report; the exit code and times; and, for a checkpoint, its digest.
 
 ### What the coordinator checks and decides
 
-Before it judges, the coordinator downloads every object the evidence names and refuses the evidence (exit 2, naming
-the object) when an object's generation or SHA-256 is not the named one, when the evidence repeats another order's
-digest, when a compile's environment is not the frozen one, when the worker's read of the frozen inputs differs from
-the order, or when an object a rule needs is missing. Then it applies `verify`'s rules unchanged to the evidence, as
-if it had built: the repeat rules (steps 5 and 7: the two baseline and the two candidate snapshots compared, what
-differs making the candidates whose cone holds it `invalid`), the comparison with the edited headers masked (step 4),
-the verdict and the blame (step 8), the phases (step 9), the restored build and the final read (step 10), the patches
-(step 11), the plant (step 12) and the round cap (step 13). The output is the verification of section Output, with
-`split`: each order's digest and each evidence object's path, generation and SHA-256. `apply` takes it as it takes any
-verification.
+Each run of the coordinator derives the orders and their state again from the frozen inputs and the receipts in
+`<dir>`; it holds nothing between runs. It exits 3 when the receipt of the next required order is missing (naming the
+order), and 2 when a receipt differs from its order or is malformed: an object whose generation or SHA-256 is not the
+named one; a receipt for an order or role it did not derive, or for the wrong parent; two receipts for one role, or a
+receipt standing for two; a byte object not bound to its snapshot entry; a compile environment, path, working
+directory, toolchain, dependency or configuration that the worker observed differing from the frozen one; a read-back
+that is not the edit; a process left running; a generated source whose digest is not the bootstrap's; or a gap,
+any required role without its one complete receipt. Every receipt is checked before it is judged, and every rule of
+`verify` is applied unchanged: the repeat rules, the masked comparison, the verdict and blame, the phases, the restore
+and final read, the patches, the plant and the round cap. It writes a verification, with exit 0 or 1, only after the
+receipts of `R` and `F`; before that it writes none, and `apply` has nothing to take. The verification is that of
+section Output, with `split`: each order and receipt by digest, and each object by path, generation and SHA-256.
 
 ### Acceptance
 
-- The coordinator refuses evidence whose object digest, generation, compile environment or frozen inputs differ from
-  the order's (a Lake test, one case each).
-- On a fixture, the split gives the same rows, states and patches as `verify` in one process.
-- On F0, the split reproduces the verdicts of the whole-F0 single-Job verify.
+- Lake tests: a refusal for each binding (an object's digest, its generation, a swapped role, a duplicate receipt, a
+  missing receipt, a byte object bound to no snapshot entry, a compile environment and a path that drifted, a stale
+  generated header against the bootstrap); a fixture whose stale file shows only on the warm baseline-to-candidate
+  transition, where the split must give the single process's verdict; and the split equal to the single process on
+  the fixtures of `usageImportsVerify`: the same rows, states and patched bytes.
+- On F0, the split gives the whole-F0 single-Job run's verdicts: the same verified, dropped, invalid and unverified
+  rows, and patches with the same bytes.
 
 ## `apply`
 
