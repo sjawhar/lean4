@@ -459,9 +459,10 @@ a module again for a `meta import`, which would not change its slot.
   hand _ arts := arts
 
 /--
-`fetchTransImportArts` of an importer that is not a module-system file, with the usage cutoff on (`mkModuleSetup`): the
-same walk over the build's cells of the modules it reaches (`cellSlotWalk`, `BuildContext.usageFacts`), each made once
-per build from the jobs `exportSlotWalk` awaits. The cells it made are published in one batch.
+`fetchTransImportArts` of an importer that is not a module-system file (`mkModuleSetup`), with the usage cutoff on or
+off: the same walk over the build's cells of the modules it reaches (`cellSlotWalk`, `BuildContext.usageFacts`), each
+made once per build from the jobs `exportSlotWalk` awaits, where `fetchTransImportArts` awaits every module's jobs
+again for each importer. The cells it made are published in one batch.
 -/
 def fetchCellImportArts (self : Name) (directImports : Array ModuleImport) : FetchM (NameMap ImportArtifacts) := do
   let snap ← getBuildStoreSnapshot
@@ -1143,8 +1144,9 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (hand : UsagePlan.I
     (atServer := mod.importsAtServer presetup) :
     FetchM ModuleSetup := do
   let level := UsagePlan.importerLevel presetup.isModule atServer
-  -- The cells serve the cutoff's checks only: with the cutoff off, no check reads them
-  let importArts ← if !presetup.isModule && (← usageCutoffEnabled) then
+  -- Outside the module system, the walk over the build's cells (made once per build, which the cutoff's checks also
+  -- read) hands what `fetchTransImportArts` would at every `hand` (`tests/elab/usagePlan.lean`)
+  let importArts ← if !presetup.isModule then
       fetchCellImportArts mod.name presetup.directImports
     else
       fetchTransImportArts mod.name presetup.directImports level hand
