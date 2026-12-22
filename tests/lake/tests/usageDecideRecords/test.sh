@@ -193,6 +193,12 @@ step closuretables T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule
 printf 'def d := 1\n' > T/D.lean
 printf 'import T.A\nimport T.D\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > T/B.lean
 step closureboth T/B:terminal=compiled T/C:attempt=compile@trace T/C:site.rule=closure-changed T/C:site.cause=closure-both
+# 10d2. The closure's order alone changes: B imports D before A, which changes no table, so C sees its import's order
+# change and no table part: cause `closure-order`, naming no table (the table parts are over the closure's modules by
+# name, so they do not see the order; the ordered closure digest still compiles C)
+printf 'import T.D\nimport T.A\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > T/B.lean
+step closureorder T/B:terminal=compiled T/C:attempt=compile@trace T/C:site.rule=closure-changed \
+  T/C:site.cause=closure-order
 # 10e. A used constant's statement changed: `a` becomes an `Int`, so B's decision refuses at `used-constant` on `a`,
 # cause `used-statement`
 printf "def a : Int := 2\n$atail" > T/A.lean

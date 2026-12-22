@@ -1092,5 +1092,75 @@
       "Fix/Z.lean"
     ],
     "dependency": null
+  },
+  {
+    "name": "closure_order",
+    "base": {
+      "Fix/A.lean": "def Fix.a : Nat := 1\n",
+      "Fix/D.lean": "def Fix.d : Nat := 1\n",
+      "Fix/B.lean": "import Fix.A\nimport Fix.D\ndef Fix.b : Nat := Fix.a\n",
+      "Fix/C.lean": "import Fix.B\ndef Fix.c : Nat := Fix.b\n"
+    },
+    "edits": [
+      {
+        "Fix/B.lean": "import Fix.D\nimport Fix.A\ndef Fix.b : Nat := Fix.a\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.C",
+        "class": "compile",
+        "reason": "its import closure changed",
+        "site": {
+          "rule": "closure-changed",
+          "check": null,
+          "module": null,
+          "artifact": null,
+          "cause": "closure-order",
+          "tables": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.B",
+      "Fix.C"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null
+  },
+  {
+    "name": "closure_tables",
+    "base": {
+      "Fix/A.lean": "def Fix.a : Nat := 1\n",
+      "Fix/B.lean": "import Fix.A\ndef Fix.b : Nat := Fix.a\n"
+    },
+    "edits": [
+      {
+        "Fix/A.lean": "def Fix.a : Nat := 1\ndef Fix.myT := Nat\nunif_hint where |- Fix.myT =?= Nat\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.B",
+        "class": "compile",
+        "reason": "its import closure changed",
+        "site": {
+          "rule": "closure-changed",
+          "check": null,
+          "module": null,
+          "artifact": null,
+          "cause": "closure-tables",
+          "tables": "Lean.Meta.unificationHintExtension"
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.A",
+      "Fix.B"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null
   }
 ]

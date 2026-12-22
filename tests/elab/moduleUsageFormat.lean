@@ -73,6 +73,15 @@ def formats : List (Nat × List String) := [
     "readInstances", "readModules", "readModulesE", "readScopes", "readStates", "readTrees", "recorderHeapFailure",
     "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table",
     "treeQueries", "treeWhole", "uncovered", "used", "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts",
+    "version", "wholeConstructs"]),
+  -- 34's fields without `importedClosureParts`: Lake folds each direct import's closure parts from its own record
+  (35, ["closure", "closureFlat", "closureParts", "digested", "digestedE", "extDecls", "extInsts", "extMods",
+    "extScopes", "extTrees", "extra", "extraUses", "found", "foundAll", "foundE", "headerDigest", "importedClosures",
+    "importedDigests", "imports", "indirect", "librarySimprocs", "moduleDigest", "noskip", "own", "ownParts",
+    "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE", "readHeaders", "readHeadersE",
+    "readInstances", "readModules", "readModulesE", "readScopes", "readStates", "readTrees", "recorderHeapFailure",
+    "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table",
+    "treeQueries", "treeWhole", "uncovered", "used", "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts",
     "version", "wholeConstructs"])]
 
 /-- Versions whose fields are an earlier version's, each with why it has a number of its own. -/

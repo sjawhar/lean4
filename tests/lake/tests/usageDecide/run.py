@@ -37,8 +37,9 @@ A row is an object with exactly these fields:
   edits        [{path: text}], one edit (a scenario) or two (a sequence, decided after each);
   expect       [{module, class: keep|compile, reason: prefix|null, site}], the decisions after the last edit; `site` is
                null (not checked; always null for a keep) or the refusal site, an object with exactly `rule`, `check`,
-               `module` (a dotted name) and `artifact`, each a string or null, which must equal the site of the
-               module's last attempt on its own outputs in the build's decision records (LAKE_USAGE_DECISIONS);
+               `module` (a dotted name) and `artifact`, and for a `closure-changed` site optionally also `cause` and
+               `tables` (LINUX-4034), each a string or null, which must equal the site of the module's last attempt
+               on its own outputs in the build's decision records (LAKE_USAGE_DECISIONS);
   mustCompile  [module], the modules Lake must compile beside the edited ones, so a row cannot pass vacuously;
   damage       null or an id: binding, modsys_pin, extra_olean (each applied to the first expected module's records
                after the last edit's files are written, before its build), direct_key (the key of the module the first
@@ -57,6 +58,8 @@ import hashlib, json, os, re, shutil, subprocess, sys
 
 FIELDS = {"name", "base", "edits", "expect", "mustCompile", "damage", "modules", "dependency"}
 SITE_FIELDS = {"rule", "check", "module", "artifact"}
+# a closure cause and its table parts (LINUX-4034), compared where a site has them
+CAUSE_FIELDS = {"cause", "tables"}
 LAKE_DAMAGES = {"binding", "modsys_pin", "extra_olean", "direct_key"}
 GATE_DAMAGES = {"pins_identity", "pins_module", "digests_entry", "closure_line", "ifc_digest", "toolchain_index"}
 LAKEFILE = 'name = "fix"\ndefaultTargets = ["Fix"]\n\n[[lean_lib]]\nname = "Fix"\nglobs = ["Fix.+"]\n'
@@ -109,7 +112,8 @@ def check_row(row):
         if set(e) != {"module", "class", "reason", "site"} or e["class"] not in ("keep", "compile"):
             fail_row(f"ill-formed expectation {e}")
         s = e["site"]
-        if s is not None and (e["class"] == "keep" or not isinstance(s, dict) or set(s) != SITE_FIELDS or
+        if s is not None and (e["class"] == "keep" or not isinstance(s, dict) or
+                              set(s) not in (SITE_FIELDS, SITE_FIELDS | CAUSE_FIELDS) or
                               not isinstance(s["rule"], str) or
                               any(v is not None and not isinstance(v, str) for v in s.values())):
             fail_row(f"ill-formed site {s} of {e['module']}")
@@ -158,7 +162,8 @@ def attempt_sites(log):
         s = r.get("site")
         sites[dotted(r["module"])] = None if s is None else {
             "rule": s.get("rule"), "check": s.get("check"),
-            "module": None if s.get("module") is None else dotted(s["module"]), "artifact": s.get("artifact")}
+            "module": None if s.get("module") is None else dotted(s["module"]), "artifact": s.get("artifact"),
+            "cause": s.get("cause"), "tables": s.get("tables")}
     return sites
 
 
@@ -323,7 +328,7 @@ def run_row(row, lake, root, control=None, buck=None):
             problems.append(f"{e['module']}: {got[0]} ({got[1]}, site {site}), expected {e['class']}")
         elif e["reason"] is not None and not (got[1] or "").startswith(e["reason"]):
             problems.append(f"{e['module']}: reason '{got[1]}' (site {site}) does not start with '{e['reason']}'")
-        elif e["site"] is not None and site != e["site"]:
+        elif e["site"] is not None and (not isinstance(site, dict) or {k: site[k] for k in e["site"]} != e["site"]):
             problems.append(f"{e['module']}: site {site}, expected {e['site']} (reason '{got[1]}')")
         if e["class"] == "keep" and e["module"] in built:
             problems.append(f"{e['module']} was kept by its decision but built")
