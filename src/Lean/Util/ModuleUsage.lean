@@ -1624,8 +1624,9 @@ a read changed: `closureParts` and `importedClosureParts` (a closure's order apa
 `usedBodyRecorders` (the used constants whose body a recorder saw read, and which body-read recorders were on). 32
 (Key 2) adds `extTrees`, `readTrees` and `treeQueries`: an indexed extension read by key is recorded by the queries made
 of each of its trees, beside the whole digest. 33 adds `recorderHeapFailure` (`writeUsage`): why a compile whose
-recorder heap could not be reserved recorded no reads (24 on the release line). -/
-def usageVersion : Nat := 33
+recorder heap could not be reserved recorded no reads (24 on the release line). 34 adds `librarySimprocs`: each simproc
+of a library that ran in a keyed simp call, with its module, which a decision of the cause `library-simproc` names. -/
+def usageVersion : Nat := 34
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1684,6 +1685,9 @@ private structure ReadDigests where
   uncovered : Array TreeUncovered := #[]
   /-- Each indexed extension read whole, with why (`WholeCause`), sorted by extension. -/
   treeWhole : Array (Name × WholeCause) := #[]
+  /-- Each simproc of a library that ran in a keyed simp call (the cause `WholeCause.librarySimproc`), with its module,
+  sorted by `Name.cmp` of the simproc. -/
+  librarySimprocs : Array (Name × Name) := #[]
   complete : Bool := true
 
 private def threeNameDigestLt (a b : Name × Name × Name × Digest) : Bool :=
@@ -1856,7 +1860,14 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
   -- the instance table only through a route that records its read (tests/elab/usageKeysRoutes.lean), so it makes the
   -- simp family whole and nothing else (LINUX-4034's architect, R1). A library's grind callback, or a builtin table
   -- written after the seal, runs where every keyed state is: it makes every one whole.
-  let librarySimproc ← reads.treeSimprocs.anyM fun n => return !(← isToolchainSimproc n)
+  let librarySimprocs ← reads.treeSimprocs.filterM fun n => return !(← isToolchainSimproc n)
+  let librarySimproc := !librarySimprocs.isEmpty
+  -- a simproc this module declares and ran is its own
+  let moduleOf (n : Name) : Name := match env.getModuleIdxFor? n with
+    | some i => env.header.moduleNames[i.toNat]?.getD env.mainModule
+    | none => env.mainModule
+  let named := (librarySimprocs.map fun n => (n, moduleOf n)).qsort fun a b => Name.cmp a.1 b.1 == .lt
+  out := { out with librarySimprocs := named }
   let libraryCallback ← libraryObserver
   let keyedCause? (ix : IndexedExtension) : Option WholeCause :=
     if !reads.treeComplete then some .bound
@@ -2377,6 +2388,8 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
     (imported (extraMods.map (·.module)) s.importedModuleDigest?) pair
   out := digestJsonInto (out ++ ",\"imports\":") (importsDigest env.header.isModule env.header.imports)
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
+  out := arrayJsonInto (out ++ ",\"librarySimprocs\":") reads.librarySimprocs fun acc (n, m) =>
+    (nameJsonInto ((nameJsonInto (acc.push '[') n).push ',') m).push ']'
   out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf own)
   let exhausted ← Core.heartbeatExhausted
   -- A compile in the language server's mode (`Elab.inServer`) loads its imports' server level, which no digests
