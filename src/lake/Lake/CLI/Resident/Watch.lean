@@ -18,6 +18,7 @@ import Lake.Config.Env
 import Lake.Load.Workspace
 import Lake.Util.IO
 import Lake.CLI.Resident.Dir
+import Lean.Compiler.NameMangling
 import Std.Sync.Mutex
 import Std.Data.HashSet
 import Init.Data.String.TakeDrop
@@ -26,7 +27,7 @@ import Init.Data.String.Search
 import Init.Data.Array.QSort
 import Init.While
 
-/-! # The resident process's watch of its workspace (S12)
+/-! # The resident process's watch of its workspace
 
 The watch is Linux's inotify, through bindings whose C text the compiler writes into this module's own C file (Lake
 links no C file of its own): `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `read` and `close`, and the
@@ -67,7 +68,8 @@ def IN_DONT_FOLLOW : UInt32 := 0x2000000
 def IN_EXCL_UNLINK : UInt32 := 0x4000000
 def IN_ISDIR : UInt32 := 0x40000000
 
-/-- The mask of each watch (rule 2). -/
+/-- The mask of each watch: changes, creations, removals and renames of its directory's entries and of the directory
+itself, following no symbolic link (`IN_DONT_FOLLOW`) and reporting no entry already unlinked (`IN_EXCL_UNLINK`). -/
 def watchMask : UInt32 :=
   IN_MODIFY ||| IN_ATTRIB ||| IN_CLOSE_WRITE ||| IN_CREATE ||| IN_DELETE ||| IN_DELETE_SELF ||| IN_MOVED_FROM |||
     IN_MOVED_TO ||| IN_MOVE_SELF ||| IN_ONLYDIR ||| IN_DONT_FOLLOW ||| IN_EXCL_UNLINK
@@ -258,14 +260,14 @@ def relUnder? (dir p : String) : Option (List String) :=
 @[inline] def nameOfComponents (cs : List String) : Name :=
   cs.foldl (fun n c => Name.str n c) .anonymous
 
-/-! ## Placing an event (rule 4) -/
+/-! ## Placing an event -/
 
-/-- What rule 4 makes of one event. -/
+/-- What the placement makes of one event. -/
 public inductive Placed where
   /-- The units that it names (a module's unit by the module's key, another unit by its key), and the paths of the
   Lake cache and the directories whose owners the kept results give. -/
   | names (keys : Array BuildKey) (cache : Array FilePath) (dirs : Array FilePath)
-  /-- It names nothing: a class of rule 4, with why. -/
+  /-- It names nothing: the class of its path, with why. -/
   | nothing (cls why : String)
   /-- The next build checks every module (`overflow`, `unplaced` or `gap`). -/
   | fallback (reason : String)
@@ -287,7 +289,7 @@ public structure PkgPaths where
 
 /-- The directories that the globs of `lib` walk (`Glob.forEachModuleIn`), as `lexNorm` gives them, each with whether
 its glob's base is anonymous or has a component that starts with `.` (the glob fallback): such a walk lists the hidden
-entries of a source root, or lies under a hidden directory, and rule 2 watches neither. -/
+entries of a source root, or lies under a hidden directory, and the watch covers neither. -/
 public def globWalks (lib : LeanLib) : Array (String × Bool) :=
   lib.config.globs.filterMap fun
     | .one _ => none
@@ -315,8 +317,8 @@ public structure PlaceIndex where
   cacheDir : String := ""
   /-- Each library's source root. -/
   srcDirs : Array (LeanLib × String) := #[]
-  /-- Each directory that a library's glob walks, with the library, but those of the glob fallback (`globWalks`): rule 2
-  watches the subdirectories under it whose names start with `.`. -/
+  /-- Each directory that a library's glob walks, with the library, but those of the glob fallback (`globWalks`): the
+  watch covers the subdirectories under it whose names start with `.`. -/
   globDirs : Array (LeanLib × String) := #[]
 
 public instance : Inhabited PlaceIndex := ⟨{}⟩
@@ -348,12 +350,11 @@ public def PlaceIndex.of (ws : Workspace) : PlaceIndex := Id.run do
           cacheOutputs := norm cache.outputsDir, cacheArtifacts := norm cache.artifactDir, cacheDir := norm cache.dir,
           srcDirs, globDirs := globDirsOf ws false}
 
-/-- What the placement reads: the workspace's paths (`PlaceIndex`), whether a module's source is one that a module of
-the kept results has, and the module whose shared library (`dynlibFile`) a path is. -/
+/-- What the placement reads: the workspace's paths (`PlaceIndex`), and whether a module's source is one that a module
+of the kept results has. -/
 public structure PlaceCtx where
   idx : PlaceIndex
   known : Module → BaseIO Bool
-  dynlibOwner : FilePath → Option Module
 
 /-- The files that a module's file functions give (`Config/Module.lean:99-218`), but its source. -/
 public def moduleFiles (mod : Module) : Array FilePath :=
@@ -377,8 +378,17 @@ public def linkKeys (mod : Module) : Array BuildKey :=
 public def pkgModule? (pkg : Package) (n : Name) : Option Module :=
   pkg.findModule? n <|> pkg.findTargetModule? n
 
+/-- The module of `pkg` whose shared library (`dynlibFile`) has the file name `file`: the stem of a module's shared
+library is its name as `mkModuleInitializationStem` mangles it, which `Name.demangle?` gives back. -/
+def dynlibModule? (pkg : Package) (file : String) : Option Module := do
+  let stem ← (FilePath.mk file).fileStem
+  let pre := mkModuleInitializationStem .anonymous pkg.id?
+  guard (stem.startsWith pre)
+  pkgModule? pkg (← Name.demangle? (stem.drop pre.length).toString)
+
 /-- The module of the package of `pp` (`pkgModule?`) whose file `base` (a path under its `leanLibDir` or `irDir`,
-without `.hash` or a native `.trace`) is, by the module's own file functions. -/
+without `.hash` or a native `.trace`) is, by the module's own file functions: by its path alone, so that a placement
+with no kept results names the module of each such file as one over them does. -/
 def outputModule? (pp : PkgPaths) (base : String) : Option Module := Id.run do
   for dir in pp.modDirs do
     let some rel := relUnder? dir base | continue
@@ -389,6 +399,9 @@ def outputModule? (pp : PkgPaths) (base : String) : Option Module := Id.run do
       let name := nameOfComponents (stem.splitOn "/")
       let some mod := pkgModule? pp.pkg name | continue
       if (moduleFiles mod).any fun f => (lexNorm f).toString == base then return some mod
+    if let [file] := rel then
+      if let some mod := dynlibModule? pp.pkg file then
+        if (lexNorm mod.dynlibFile).toString == base then return some mod
   return none
 
 /-- Whether the library `lib` covers the modules under the name prefix `pre` (a directory under its source root): one
@@ -411,9 +424,9 @@ def pidTmpBase? (p : String) : Option String := do
   guard (parts.length > 1 && !pid.isEmpty && pid.all Char.isDigit)
   return ".".intercalate parts.dropLast
 
-/-- The class of rule 4 of a path `p` (as `lexNorm` gives it) that names nothing, by where Lake writes it, if it has
-one: the workspace's build lock and records in its Lake directory (`Run.lean`, `Context.lean`, `ModuleTimes.lean`),
-and each package's stamp files with their locks and temporary files (`StampStore.lean`). -/
+/-- The class of a path `p` (as `lexNorm` gives it) that names nothing, by where Lake writes it, if it has one: the
+workspace's build lock and records in its Lake directory (`Run.lean`, `Context.lean`, `ModuleTimes.lean`), and each
+package's stamp files with their locks and temporary files (`StampStore.lean`). -/
 def PlaceIndex.nameClass? (idx : PlaceIndex) (p : String) : Option (String × String) := Id.run do
   if p == idx.lakeDir ++ "/build.lock" then return some ("lock", "Lake's build lock, which no key's function reads")
   let digests := idx.lakeDir ++ "/usage-digests"
@@ -428,7 +441,7 @@ def PlaceIndex.nameClass? (idx : PlaceIndex) (p : String) : Option (String × St
     if pp.stampFiles.contains p then
       return some ("stamps", "a stamp file, read by a module's check, which trusts a record that matches the current \
         identity of what it describes; a write by anything but this process names every kept module of the package \
-        at the next build's start (rule 6)")
+        at the next build's start")
     if base?.any pp.stampFiles.contains then
       return some ("stamps", "a stamp file's lock or temporary file, which no key's function reads")
   return none
@@ -436,9 +449,9 @@ def PlaceIndex.nameClass? (idx : PlaceIndex) (p : String) : Option (String × St
 def otherPath : Placed :=
   .nothing "other" "no kept key's function reads it: a note, or an input of a function of the lakefile, never kept"
 
-/-- Rule 4: what an event with mask `mask` on the path `p` (as `lexNorm` gives it) names, over the workspace of `ctx`.
-A directory event (`IN_ISDIR`) names the `modules` key of each library that covers it and the directory, whose
-modules the kept results give; the watch adds its watches itself. -/
+/-- What an event with mask `mask` on the path `p` (as `lexNorm` gives it) names, over the workspace of `ctx`. A
+directory event (`IN_ISDIR`) names the `modules` key of each library that covers it and the directory, whose modules
+the kept results give; the watch adds its watches itself. -/
 public def placePath (ctx : PlaceCtx) (p : FilePath) (mask : UInt32) : BaseIO Placed := do
   let idx := ctx.idx
   let ps := p.toString
@@ -451,7 +464,7 @@ public def placePath (ctx : PlaceCtx) (p : FilePath) (mask : UInt32) : BaseIO Pl
   let mut keys : Array BuildKey := #[]
   let mut dirs : Array FilePath := #[]
   let mut claimed := false
-  -- The build and output directories (rule 2), before the source roots, which leave out `.lake`
+  -- The build and output directories, before the source roots, which leave out `.lake`
   for pp in idx.pkgs do
     unless (relUnder? pp.buildDir ps).isSome || pp.outDirs.any (relUnder? · ps |>.isSome) do continue
     claimed := true
@@ -474,9 +487,7 @@ public def placePath (ctx : PlaceCtx) (p : FilePath) (mask : UInt32) : BaseIO Pl
       else (base, outputModule? pp base)
     for (f, key) in pp.files do
       if base == f then keys := keys.push key
-    let mod? := outMod?.orElse fun _ =>
-      (ctx.dynlibOwner (FilePath.mk base)).filter (·.pkg.keyName == pp.pkg.keyName)
-    if let some mod := mod? then
+    if let some mod := outMod? then
       keys := keys.push mod.key ++ linkKeys mod
   -- A path under a build or output directory that they do not name may lie under a source root too
   if claimed && (!keys.isEmpty || !dirs.isEmpty) then return .names keys #[] dirs
@@ -509,7 +520,7 @@ public def placePath (ctx : PlaceCtx) (p : FilePath) (mask : UInt32) : BaseIO Pl
     let mod : Module := {lib, name := modName}
     unless (lexNorm mod.leanFile).toString == ps do continue
     keys := keys.push mod.key
-    -- A source under a hidden component names its library's `modules` key on any event (rule 3)
+    -- A source under a hidden component names its library's `modules` key on any event
     if removal || underHidden || !(← ctx.known mod) then
       keys := keys.push (.facet lib.key LeanLib.modulesFacet)
   if !keys.isEmpty || !dirs.isEmpty then return .names keys #[] dirs
@@ -518,9 +529,9 @@ public def placePath (ctx : PlaceCtx) (p : FilePath) (mask : UInt32) : BaseIO Pl
       its base, or whose library's `modules` key the glob fallback names at each build's start"
   return otherPath
 
-/-! ## What the watch covers (rule 2) -/
+/-! ## What the watch covers -/
 
-/-- A covered root of rule 2: a directory whose watch's end is a `gap`. -/
+/-- A covered root: a directory whose watch's end is a `gap`. -/
 public structure Root where
   path : FilePath
   /-- A library's source root: its subdirectories whose names start with `.` are left out, but those that
@@ -729,6 +740,9 @@ public structure WatchState where
   noDtype : Bool := false
   /-- The walk's `lstat` calls since the last setup. -/
   walkLstats : Nat := 0
+  /-- The kernel's queue overflowed since the last setup: the events that it lost may have made directories that no
+  watch covers, so the next build's start sets the watch up again (`startBuild`). -/
+  overflowed : Bool := false
   deriving Inhabited
 
 public structure WalkProgress where
@@ -803,7 +817,7 @@ def listTyped (dir : FilePath) (noDtype : Bool) : BaseIO (Option (Array (String 
   if e != 0 then return none
   return some (if noDtype then entries.map fun (name, _) => (name, DT_UNKNOWN) else entries)
 
-/-- Whether rule 2 watches the directory `p` (as `lexNorm` gives it), whose name starts with `.`, under a source root:
+/-- Whether the watch covers the directory `p` (as `lexNorm` gives it), whose name starts with `.`, under a source root:
 where it lies under a directory that a library's glob walks (`globDirs`), and not directly in a source root. -/
 def PlaceIndex.watchesHidden (idx : PlaceIndex) (p : String) : Bool :=
   idx.globDirs.any (fun (_, d) => (relUnder? d p).isSome) &&
@@ -890,13 +904,13 @@ def WatchState.rootOf? (s : WatchState) (wd : UInt32) : Option Nat :=
   s.roots.findIdx? (·.wd? == some wd)
 
 /--
-Places one event of the watch state `s` (rule 4): updates the watches (an ended watch, a new directory's watches with
-the entries it lists as created) and gives what it names, or its fallback, and the directories of a new directory that
-it did not add once `stopped` gave true (`addTree`).
+Places one event of the watch state `s`: updates the watches (an ended watch, a new directory's watches with the
+entries it lists as created) and gives what it names, or its fallback, and the directories of a new directory that it
+did not add once `stopped` gave true (`addTree`).
 -/
 def WatchState.onEvent (s : WatchState) (ctx : PlaceCtx) (e : WatchEvent) (stopped : BaseIO Bool := pure false) :
     BaseIO (WatchState × Array (String × Placed) × Array (FilePath × Bool)) := do
-  if has e.mask IN_Q_OVERFLOW then return (s, #[("", .fallback "overflow")], #[])
+  if has e.mask IN_Q_OVERFLOW then return ({s with overflowed := true}, #[("", .fallback "overflow")], #[])
   if has e.mask IN_IGNORED || has e.mask IN_DELETE_SELF || has e.mask IN_MOVE_SELF then
     let mut s := s
     let mut out : Array (String × Placed) := #[]
@@ -1158,7 +1172,8 @@ public def Watch.nameByStat (w : Watch) (named : Named) (p : String) (keys : Arr
   return named.add maxNamed p true keys #[] #[]
 
 /-- Checks roots without adding watches on a build's path. A root whose watch ended gives `gap` even where it does not
-exist now, so that the walk after this build's keep watches it again where the build makes it. -/
+exist now, so that the walk after this build's keep watches it again where the build makes it; a kernel queue overflow
+since the last setup gives `overflow`, so that the walk after this build's keep sets up every watch again. -/
 public def Watch.startBuild (w : Watch) : BaseIO (Option String) := do
   let setup := (← w.phase.get) == "setup"
   w.state.atomically do
@@ -1173,6 +1188,7 @@ public def Watch.startBuild (w : Watch) : BaseIO (Option String) := do
         if a != b then reason? := some "reload"
       s := {s with roots := s.roots.set! i {r with real?}}
     unless s.failed.isEmpty do reason? := reason?.orElse fun _ => some "gap"
+    if s.overflowed then reason? := reason?.orElse fun _ => some "overflow"
     set s
     return reason?
 
@@ -1242,7 +1258,7 @@ public def placeEvents (root : String) (watches : Array (Int × String)) (bytes 
   let some wsDir ← resolvePath? root | throw <| IO.userError s!"placeEvents: no directory {root}"
   let some ws ← (loadWorkspace {lakeEnv := env, wsDir}).run?' | throw <| IO.userError s!"placeEvents: no workspace"
   let idx := PlaceIndex.of ws
-  let ctx : PlaceCtx := {idx, known := fun m => m.leanFile.pathExists, dynlibOwner := fun _ => none}
+  let ctx : PlaceCtx := {idx, known := fun m => m.leanFile.pathExists}
   let toWd (i : Int) : UInt32 := if i < 0 then (0 - (-i).toNat.toUInt32) else i.toNat.toUInt32
   let mut s : WatchState := {fd := 0, ws? := some ws, idx, maxNamed := 100000}
   for (wd, dir) in watches do

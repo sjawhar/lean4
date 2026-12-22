@@ -35,7 +35,7 @@ import Init.Data.Array.QSort
 import Init.Data.String.Legacy
 import Init.While
 
-/-! # The kept results of the resident process (S12, S14, S15)
+/-! # The kept results of the resident process
 
 With the watch on, the process keeps the store of its last build (the kept results) and, beside it, what Lake already
 holds at the build's end, each tied to its key by the key on top of the fetch's call stack: each job that
@@ -69,8 +69,8 @@ namespace Lake.Resident
 
 One row for each built-in facet of a module, a library, a package, an executable, an extern library, an input file and
 an input directory (`Module.initFacetConfigs`, `Build/Module.lean`, and the others). A row says whether Lake memoizes
-the facet, whether its function registers a job, the records its jobs write, whether rule 5 never keeps its keys (with
-the reason), whether it is a module's link key, and the declarations that the facet's function names, which
+the facet, whether its function registers a job, the records its jobs write, whether the process never keeps its keys
+(with the reason), whether it is a module's link key, and the declarations that the facet's function names, which
 `residentInventory` holds to Lake's code (`names`). The keys that its function fetches, in Lake's order and with Lake's
 own branch conditions, are `fillRow`'s, which fills a row in from the configuration and the results in a store.
 -/
@@ -86,7 +86,7 @@ public structure KeepRow where
   compare : KeepComparison := .trace
   registers : Bool := false
   records : Array String := #[]
-  /-- The reason rule 5 never keeps the facet's keys, if it never does. -/
+  /-- The reason the process never keeps the facet's keys, if it never does. -/
   never? : Option String := none
   /-- A module's link key (`linkInfoExport`, `linkInfoNoExport`, `dynlib`): a unit of its own, not one of its module's
   unit. -/
@@ -347,7 +347,7 @@ def moduleRows : Array KeepRow :=
   | _ => none
 
 /--
-Why rule 5 never keeps a key whose row is `row?`, if it never does: a key of a function of the lakefile (a custom
+Why the process never keeps a key whose row is `row?`, if it never does: a key of a function of the lakefile (a custom
 target, or a facet with no row, as a lakefile's own facet), or a row's `never?`.
 -/
 @[inline] def neverKeptRow? (row? : Option KeepRow) : Option String :=
@@ -364,8 +364,8 @@ def neverKept? (key : BuildKey) : Option String :=
   | .facet t@(.packageModule ..) _ => if row?.any (·.link) then key else t
   | k => k
 
-/-- The unit of a key (rule 5, "The units"): a module's key for each of its facets but its link keys, else the key
-itself. -/
+/-- The unit of a key, whose keys are decided together: a module's key for each of its facets but its link keys, which
+read the same source and outputs, else the key itself. -/
 @[inline] def unitKey (key : BuildKey) : BuildKey :=
   unitKeyRow key (rowOf? key)
 
@@ -387,7 +387,7 @@ itself. -/
   (snap.get? key).isSome
 
 /-- The keys that a row's function fetches, filled in, and whether it fetches a target of the lakefile (`needs`,
-`extraDepTargets`, `dynlibs`, `plugins`, `moreLinkObjs`, `moreLinkLibs`), which rule 5 never keeps. -/
+`extraDepTargets`, `dynlibs`, `plugins`, `moreLinkObjs`, `moreLinkLibs`), which the process never keeps. -/
 structure Fill where
   keys : Array BuildKey := #[]
   lakefile : Bool := false
@@ -397,7 +397,7 @@ structure Fill where
 @[inline] def Fill.append (x : Fill) (ks : Array BuildKey) : Fill := {x with keys := x.keys ++ ks}
 @[inline] def Fill.lake (x : Fill) (b : Bool) : Fill := {x with lakefile := x.lakefile || b}
 
-/-- The build-cache branch that the row of a dependency's `extraDep` reads (rule 5, "How each key is classed"), with
+/-- The build-cache branch that the row of a dependency's `extraDep` reads, which decides the units it reaches, with
 whether it is its key's own run's: where `snap` holds no result of that key, taken (not its run's); else the branch
 that the key's own run took (`branches`). None for the root package, whose `extraDep` fetches no build cache. -/
 def cacheBranch? (branches : PersistentHashMap BuildKey Bool) (snap : BuildStore) (pkg : Package) :
@@ -439,8 +439,8 @@ def importLibKeys (mod : Module) (imps : Array Module) (precompileModules precom
 @[inline] def nativeKeys (mod : Module) (shouldExport : Bool) : Array BuildKey :=
   (mod.nativeFacets shouldExport).map fun f => mkey mod f.name
 
-/-! A module's own results, as its rows read them where the store does not hold them (rule 5, "How each key is
-classed": a module's unit's rows are filled in from the configuration and the module's kept `imports`). -/
+/-! A module's own results, as its rows read them where the store does not hold them: a module's unit's rows are filled
+in from the configuration and the module's kept `imports`. -/
 
 /-- A module's `imports` in `snap`: its result, else that of its kept `input`; none where `snap` holds neither. -/
 def importsIn? (snap : BuildStore) (mod : Module) : BaseIO (Option (Array Module)) := do
@@ -805,9 +805,9 @@ where
       else return {lakefile := true}
     | (.other, _) => return {lakefile := true}
 
-/-- The facets by whose rows a module's own unit is classed (rule 5, "How each key is classed"): every facet of the
-module but its link keys, whether or not a build fetched it. A link key is a unit of its own, classed by its row where
-the kept store holds it. -/
+/-- The facets by whose rows a module's own unit is classed at a build's start: every facet of the module but its link
+keys, whether or not a build fetched it. A link key is a unit of its own, classed by its row where the kept store holds
+it. -/
 def classFacets : Array Name :=
   moduleRows.filterMap fun r => if r.link then none else some r.facet
 
@@ -832,10 +832,9 @@ def SrcId.ofMetadata (m : IO.FS.Metadata) : SrcId :=
 def SrcId.same (a b : SrcId) : Bool :=
   a.dev == b.dev && a.ino == b.ino && a.size == b.size && a.mtime == b.mtime && a.ctime == b.ctime
 
-/-- The stamp files' baseline (rule 6): for each stamp file of the workspace's packages (`source.stamps`,
-`outputs.stamps`), as `lexNorm` gives it, the identity that the kept results agree with, as an `lstat` found it: no
-file, a regular file, or `unknown` (a failed `lstat` or read, or a file of another kind, which a read follows), which
-agrees with nothing. -/
+/-- The stamp files' baseline: for each stamp file of the workspace's packages (`source.stamps`, `outputs.stamps`), as
+`lexNorm` gives it, the identity that the kept results agree with, as an `lstat` found it: no file, a regular file, or
+`unknown` (a failed `lstat` or read, or a file of another kind, which a read follows), which agrees with nothing. -/
 public structure StampBaseline where
   ids : Std.HashMap FilePath StampStat := {}
   /-- The files that a write of this build could not advance (`Reuse.stampWritten`), which no later write of it does. -/
@@ -856,7 +855,8 @@ public structure KeyRecs where
   stats : List (RemoteStats → RemoteStats) := []
   natives : List NativeArtifact := []
 
-/-- Seed reasons (rule 5, "Each build's seeds"), as bits. -/
+/-- The reasons of a unit that make it dirty at each build's start although the watch named none of its files (seeds),
+as bits. -/
 def bitTarget : UInt8 := 1
 def bitLinked : UInt8 := 2
 def bitService : UInt8 := 4
@@ -937,20 +937,13 @@ def Kept.up (k : Kept) : Array (Array Nat) := Id.run do
 def Kept.holdsUnit (k : Kept) (u : BuildKey) : Bool :=
   (k.unitIdx[u]?).any fun i => (k.units[i]?).any (·.keys > 0)
 
-/-- The module of the module unit of the table, kept or not, whose shared library (`dynlibFile`) is `p`: rule 4 names
-it whether or not its unit holds a key. -/
-def Kept.dynlibOwner (k : Kept) (p : FilePath) : Option Module :=
-  let ps := (lexNorm p).toString
-  k.units.findSome? fun u =>
-    if u.isModule then
-      (moduleOf? k.ws u.key).filter fun m => (lexNorm m.dynlibFile).toString == ps
-    else none
-
-/-- The context of rule 4's placement over the kept results `k?` and the workspace's paths `idx`. -/
+/-- The context of the placement over the kept results `k?` and the workspace's paths `idx`. With none, every source
+counts as new, so that an event on a source names its library's `modules` key, as an event on a new source does over
+kept results. -/
 def placeCtx (k? : Option Kept) (idx : PlaceIndex) : PlaceCtx :=
   match k? with
-  | some k => {idx, known := fun m => return k.holdsUnit m.key, dynlibOwner := k.dynlibOwner}
-  | none => {idx, known := fun m => m.leanFile.pathExists, dynlibOwner := fun _ => none}
+  | some k => {idx, known := fun m => return k.holdsUnit m.key}
+  | none => {idx, known := fun _ => return false}
 
 /-- The records of a build, newest first in each hook's mutex. Consing copies no previous records, even after the
 mutex's reference has become multi-threaded. The keep groups them only after the hooks are unset. -/
@@ -974,7 +967,7 @@ def BuildRecs.new : BaseIO BuildRecs := return {
 @[inline] def addTo {α : Type} (key : BuildKey) (a : α) : Std.AtomicT (List (BuildKey × α)) BaseIO Unit :=
   modify ((key, a) :: ·)
 
-/-- The outcome of a module in a build (rule 7). -/
+/-- The outcome of a module in a build, for its build's line. -/
 public structure ModuleOutcome where
   module : Name
   outcome : String
@@ -1051,9 +1044,9 @@ public structure Build where
 /-- The classes of a unit at a build's start (`classes` line), as bits beside the seed bits. -/
 def classNamed : UInt8 := 32
 
-/-- The kit's variables of `LAKE_RESIDENT_ENV_IGNORE` that only report or that no Lake code reads (rule 6), which a
-build may change without a fallback: `MEASURE_VARIANT` and `MEASURE_ROUND`, which no code of `src/lake` reads, and
-`LAKE_REMOTE_EXEC_LOG`, which a build only appends to, and whose lines the reuse writes again. -/
+/-- The variables of `LAKE_RESIDENT_ENV_IGNORE` that a build may change without a fallback, since no result depends on
+them: `MEASURE_VARIANT` and `MEASURE_ROUND`, which no code of `src/lake` reads, and `LAKE_REMOTE_EXEC_LOG`, which a
+build only appends to, and whose lines the reuse writes again. -/
 def reportOnlyVars : Array String :=
   #["MEASURE_VARIANT", "MEASURE_ROUND", "LAKE_REMOTE_EXEC_LOG"]
 
@@ -1066,9 +1059,9 @@ def ignoredValues : BaseIO (Array (String × Option String)) := do
     out := out.push (name, ← IO.getEnv name)
   return out.qsort (·.1 < ·.1)
 
-/-- Whether this build uses the service, for the `service` seed ("where Lake's own check would send it to the
-service"): Lake's own per-build decision (`remoteDecisionState`; `startRemoteSession` makes it before the build
-starts), `ok` where the build is no `--no-build`; where the process holds none, counted as using it. -/
+/-- Whether this build uses the service, for the `service` seed, which marks a kept key whose outputs Lake's own check
+would send to the service: Lake's own per-build decision (`remoteDecisionState`; `startRemoteSession` makes it before
+the build starts), `ok` where the build is no `--no-build`; where the process holds none, counted as using it. -/
 def serviceUses (ws : Workspace) (noBuild : Bool) : BaseIO Bool := do
   if ws.lakeEnv.remoteExec?.isNone then return false
   match ← remoteDecisionState with
@@ -1138,7 +1131,7 @@ order. -/
 def parallelCpus (cpus : Nat) (xs : Array α) (f : Array α → BaseIO β) : BaseIO (Array β) :=
   parallel xs f (n := max 1 ((xs.size + cpus - 1) / cpus))
 
-/-! ## The registration walk (rule 6) -/
+/-! ## The registration walk -/
 
 /-- Whether `key` was reached in the build. -/
 def Build.isReached (b : Build) (key : BuildKey) : BaseIO Bool :=
@@ -1321,8 +1314,8 @@ def Build.dropKeys (b : Build) (drop : Array BuildKey) : BaseIO (Array BuildKey)
   return erased
 
 /-- Takes out of the build's store the kept keys that it has not reached of the units `units` and of each unit above
-them, under the walk's lock (rule 6, "A write that the build itself makes"); gives the units of `units` that lost a
-key. -/
+them, under the walk's lock: a key that the build reached keeps the job that it got, as a fresh Lake's store keeps a
+key's first job; gives the units of `units` that lost a key. -/
 def Build.dropUnits (b : Build) (units : Array Nat) : BaseIO (Array Nat) := do
   let some k := b.prev? | return #[]
   if units.isEmpty then return #[]
@@ -1362,7 +1355,8 @@ def Build.dropUnreached (b : Build) : BaseIO Unit := do
 
 /-- A drain of the watch `w` inside build `b`, which holds the walk's lock: takes out of the build's store the keys that
 it has not reached of each unit that the drain names and of each unit above it, or of every unit where the watch holds a
-fallback since the build's start (rule 6, "A write that the build itself makes"). -/
+fallback since the build's start, so that a write before the build first reaches a key (a custom target's write of a
+source that it then fetches) is taken before that key is served. -/
 def Build.drainIn (b : Build) (w : Watch) : BaseIO Unit := do
   let drained ← w.drain (placeCtx b.prev?)
   if drained.fallback then b.dropUnreached
@@ -1407,6 +1401,10 @@ public structure Reuse where
   stopWaitMs : IO.Ref Nat
   dropMs : IO.Ref Nat
   keptRef : IO.Ref BuildStore
+  /-- Held by a build's start from its first drain until it sets `build`, and by each drain of the timer or of a status
+  query (`Reuse.drain`): such a drain then places an event either before the start takes the named paths, for this
+  build's start, or after `build` is set, in this build (`Build.drainIn`). -/
+  startLock : Std.Mutex Unit
 
 /-- The reuse of a process whose settings are `settings`: its watch where it is on and available. -/
 public def Reuse.new (settings : Settings) : BaseIO Reuse := do
@@ -1420,7 +1418,7 @@ public def Reuse.new (settings : Settings) : BaseIO Reuse := do
           stop := ← BackgroundStop.new, generation := ← IO.mkRef 0, background := ← IO.mkRef none,
           stoppedKeep := ← IO.mkRef false, keepStop := ← IO.mkRef none,
           startAt := ← IO.mkRef 0, stopWaitMs := ← IO.mkRef 0,
-          dropMs := ← IO.mkRef 0, keptRef := ← IO.mkRef {}}
+          dropMs := ← IO.mkRef 0, keptRef := ← IO.mkRef {}, startLock := ← Std.Mutex.new ()}
 
 /-- Whether the process keeps results between builds. -/
 public def Reuse.active (r : Reuse) : Bool := r.watch?.isSome
@@ -1471,7 +1469,7 @@ public def Reuse.setupMs? (r : Reuse) : BaseIO (Option Nat) := do
   w.setupMs?
 
 /-- A new load of the workspace (`ws`): the kept results hold the old workspace's objects, so the next build is a
-fallback (`first` at the process's first load, else `reload`), and the watches are those of `ws` (rule 2). -/
+fallback (`first` at the process's first load, else `reload`), and the watches are those of `ws`. -/
 public def Reuse.onLoad (r : Reuse) (ws : Workspace) : BaseIO Unit := do
   let some w := r.watch? | return
   r.kept.set none
@@ -1493,14 +1491,17 @@ def Reuse.ctxNow (r : Reuse) : BaseIO (PlaceIndex → PlaceCtx) := do
   let k? ← r.kept.get
   return placeCtx k?
 
-/-- The drain of the process's timer (rule 3). During a build it is the build's own drain (`Build.drainIn`), so that an
-event that the timer reads before the build's next store hit still takes its units out of the build's store. -/
+/-- The drain of the process's timer and of a status query, under `startLock`. During a build it is the build's own
+drain (`Build.drainIn`), so that an event that it reads before the build's next store hit still takes its units out of
+the build's store. -/
 public def Reuse.drain (r : Reuse) : BaseIO Unit := do
   let some w := r.watch? | return
-  if let some b ← r.build.get then
-    b.walkLock.atomically (b.drainIn w)
-  else
-    discard <| w.drain (← r.ctxNow)
+  let go : BaseIO Unit := do
+    if let some b ← r.build.get then
+      b.walkLock.atomically (b.drainIn w)
+    else
+      discard <| w.drain (← r.ctxNow)
+  r.startLock.atomically go
 
 /-- The watch log of this build (`LAKE_RESIDENT_WATCH_LOG` in the client's environment), where it is set and lies in
 no covered directory. -/
@@ -1521,7 +1522,7 @@ def classNames (bits : UInt8) : Array String :=
   #[(classNamed, "named"), (bitTarget, "target"), (bitLinked, "linked"), (bitService, "service"),
     (bitAbove, "above"), (bitDropped, "dropped")].filterMap fun (b, n) => if bits &&& b != 0 then some n else none
 
-/-- The first reason of the classes `bits` (rule 7: `named`, `target`, `linked`, `service`, else `above`). -/
+/-- The first reason of the classes `bits`, by precedence: `named`, `target`, `linked`, `service`, else `above`. -/
 def firstReason (bits : UInt8) : String :=
   if bits &&& classNamed != 0 then "named"
   else if bits &&& bitTarget != 0 then "target"
@@ -1550,10 +1551,10 @@ public def resetKeepHooks : BaseIO Unit := do
 
 /-- The hook at the build store of build `b` (`storeHook`). A hit of a kept key that the build has not reached drains
 the watch, takes out of the store the keys that the build has not reached of each unit that the drain names and of each
-unit above it, and, where the key is still in the store, walks from it (rule 6). A miss of a key that the store held at
-the build's start marks it reached, so that no later drain selects it and no walk replays its kept records over the job
-that the build creates (a drain that selected it before leaves that job, `eraseStartJobs`), and counts it where no drain
-took it out (`refetchedKeys`). -/
+unit above it, and, where the key is still in the store, walks from it (`Build.walk`). A miss of a key that the store
+held at the build's start marks it reached, so that no later drain selects it and no walk replays its kept records over
+the job that the build creates (a drain that selected it before leaves that job, `eraseStartJobs`), and counts it where
+no drain took it out (`refetchedKeys`). -/
 def Reuse.hookFor (r : Reuse) (b : Build) : StoreHook where
   hit key ctx := do
     unless held b.start key do return
@@ -1568,7 +1569,7 @@ def Reuse.hookFor (r : Reuse) (b : Build) : StoreHook where
       discard <| b.reach key
       unless (← b.dropped.get).contains key do b.refetched.modify (· + 1)
 
-/-! ## The start of a build (rule 6) -/
+/-! ## The start of a build -/
 
 /-- One `lstat`: the file's metadata, or none where it does not exist or cannot be read. -/
 def lstat? (p : FilePath) : BaseIO (Option IO.FS.Metadata) := do
@@ -1588,7 +1589,7 @@ def Build.stat (b : Build) : FilePath → BaseIO (Option IO.FS.Metadata) :=
 
 /-- The kept results of `k`'s sources that differ from their `lstat` now (`readSourceStamp?`'s identity, a link count
 above 1, or no regular file): the named units with their paths, and whether the read found the source with more than
-one link, which makes its class `linked` (rule 5, "How each key is classed") rather than `named`. -/
+one link, which makes its class `linked` rather than `named`. -/
 def namedSources (k : Kept) : BaseIO (Array (Nat × FilePath × Bool)) := do
   let mut srcs : Array (Nat × FilePath × SrcId) := #[]
   for i in [0:k.units.size] do
@@ -1626,13 +1627,8 @@ def Reuse.stampWritten (r : Reuse) (file : FilePath) (own : Option (StampStat ×
       else {s with held := s.held.insert f}
     | none => {s with held := s.held.insert f}
 
-/--
-The start of a build (`buildStartHook`, before the build's job starts): its drain, the watch's roots, its fallback, or
-the store that it starts with, and its hooks.
--/
-public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildContext) : BaseIO Unit := do
-  buildStartHook.set none
-  let some w := r.watch? | return
+/-- The work of `Reuse.begin`, under `startLock`. -/
+def Reuse.beginLocked (r : Reuse) (w : Watch) (storeRef : IO.Ref BuildStore) (ctx : BuildContext) : BaseIO Unit := do
   let ws := ctx.workspace
   let watchLog? ← watchLogFile? w (← IO.getStderr)
   let cfg := cfgView ctx.toBuildConfig
@@ -1646,8 +1642,7 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   let pending ← r.pending.modifyGet fun p => (p, none)
   let mut fallback? : Option String := none
   if let some p := pending then fallback? := some p
-  else if rootReason? == some "reload" then fallback? := some "reload"
-  else if rootReason? == some "gap" then fallback? := some "gap"
+  else if rootReason?.isSome then fallback? := rootReason?
   else if (← w.phase.get) != "on" then fallback? := some (← w.phase.get)
   else if prev?.isNone then fallback? := some "first"
   else if let some f := named.fallback? then fallback? := some f
@@ -1662,8 +1657,8 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
     if fallback?.isNone && k.native then
       cc? ← ccIdentity ws.lakeEnv.lean.cc
       if cc?.isNone || cc? != k.cc? then fallback? := some "options"
-  -- The stamp files (rule 6): the observation before this build's reads, against the baseline, which it replaces;
-  -- where the build's read of a file failed, the file's baseline is `unknown`
+  -- The stamp files: the observation before this build's reads, against the baseline, which it replaces; where the
+  -- build's read of a file failed, the file's baseline is `unknown`
   let observed ← r.stamps.atomically (return (← get).observed)
   let mut stamps : Array (FilePath × StampStat × StampStat) := #[]
   for (f, s) in observed do
@@ -1675,8 +1670,9 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
     let old ← get
     set ({ids := stamps.foldl (init := {}) fun m (f, _, base) => m.insert f base} : StampBaseline)
     return stamps.filterMap fun (f, s, _) => if (old.ids[f]?).any (·.same s) then none else some f
-  -- The glob fallback, logged at each build: a library whose glob walks a directory below which rule 2 does not watch
-  -- the hidden entries (a source root, or a directory under a hidden one) has its `modules` key named at each start
+  -- The glob fallback, logged at each build: a library whose glob walks a directory below which the watch does not
+  -- cover the hidden entries (a source root, or a directory under a hidden one) has its `modules` key named at each
+  -- start
   let globFallbacks := globDirsOf ws true
   let logClasses (units : Array Json) : BaseIO Unit := do
     if watchLog?.isNone then return
@@ -1747,7 +1743,7 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
       if linked then srcLinked := srcLinked.set! i true else isNamed := isNamed.set! i true
   let namedNew : Std.HashSet BuildKey := namedKeys.foldl (init := {}) fun s key =>
     if k.unitIdx.contains key then s else s.insert key
-  -- The seeds of rule 5: a unit's own reasons, and its service mark where this build uses the service
+  -- The seeds: a unit's own reasons, and its service mark where this build uses the service
   let serviceMarks := k.units.any fun u => u.keys > 0 && u.serviceMark
   let uses ← if serviceMarks then serviceUses ws ctx.toBuildConfig.noBuild else pure false
   let links ← w.links
@@ -1805,6 +1801,16 @@ public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildCo
   setRecordHooks (some b.recs)
   storeHook.set (some (r.hookFor b))
 
+/--
+The start of a build (`buildStartHook`, before the build's job starts): its drain, the watch's roots, its fallback, or
+the store that it starts with, and its hooks. It holds `startLock` from its drain until it sets `build`, so that no
+other drain reads an event between its take of the named paths and the build that would act on it.
+-/
+public def Reuse.begin (r : Reuse) (storeRef : IO.Ref BuildStore) (ctx : BuildContext) : BaseIO Unit := do
+  buildStartHook.set none
+  let some w := r.watch? | return
+  r.startLock.atomically (r.beginLocked w storeRef ctx)
+
 /-- Has the next build's start come through `Reuse.begin` (`Server.handling`), and its stamp files through
 `Reuse.observeStamps` and `Reuse.stampWritten`. -/
 public def Reuse.handling (r : Reuse) (generation : Nat) : BaseIO Unit := do
@@ -1815,11 +1821,11 @@ public def Reuse.handling (r : Reuse) (generation : Nat) : BaseIO Unit := do
     stampOpenHook.set (some r.observeStamps)
     stampWriteHook.set (some r.stampWritten)
 
-/-! ## A build's line (rule 7) -/
+/-! ## A build's line -/
 
 /-- Whether a key of the module unit `u` reaches a key of a kind that is never kept by a chain of the rows' fetches,
-filled in against `snap` (rule 7's `target`), within `limit` rows. `memo` holds the rows that earlier calls of the same
-summary filled in: a row depends only on the workspace, `branches`, `snap` and its key. -/
+filled in against `snap` (the line's `target`), within `limit` rows. `memo` holds the rows that earlier calls of the
+same summary filled in: a row depends only on the workspace, `branches`, `snap` and its key. -/
 def reachesNeverKept (ws : Workspace) (branches : PersistentHashMap BuildKey Bool) (snap : BuildStore)
     (memo : IO.Ref (Std.HashMap BuildKey Fill)) (u : BuildKey) (limit := 4096) : BaseIO Bool := do
   let mut stack : Array BuildKey := classFacets.map (BuildKey.facet u ·)
@@ -1912,7 +1918,7 @@ public def Reuse.summary (r : Reuse) (full := false) : BaseIO WatchLine := do
     | some k => match k.unitIdx[u]? with
       | some i =>
         let c := b.classes.getD i 0
-        -- A unit that a drain inside the build named (rule 6, "A write that the build itself makes")
+        -- A unit that a drain inside the build named
         if drainNamed.contains i then c ||| classNamed else c
       | none => if b.namedNew.contains u then classNamed else 0
     | none => 0
@@ -1961,7 +1967,7 @@ public def Reuse.summary (r : Reuse) (full := false) : BaseIO WatchLine := do
   b.summary.set (some {line, modules, units})
   return line
 
-/-! ## The link record's reader (rule 9) -/
+/-! ## The link record's reader -/
 
 /-- A checked file whose link count is above Lake's own (`lake`) without the records: a candidate of the keep's read. -/
 structure LinkCandidate where
@@ -2017,16 +2023,16 @@ def nameFailed (id : Nat × Nat) (pathMd : Option (Nat × Nat)) (dirMd : Option 
   none
 
 /--
-The keep's reader of the link records (rule 9, "How the keep reads it"): where `cands` is not empty, reads every record
-in the cache's `links/`, its own tree's included. For each candidate, each path that a line with the candidate's device
-and inode names, other than the file's own and other than a cache entry (a name in `artifactDir`), is taken once. It
-counts where its `lstat` gives that device and inode, its directory's gives the line's device and inode, the stamp line
-that the name's own flush wrote for that directory gives that device and inode, and the directory's latest stamp line
-gives its present device, inode and status-change time, with that line's `k` at most the name's `f` and its own `f` at
-least it. A candidate is `linked` where its links are more than Lake's own plus that count, or where its status-change
-time is later than the latest `c` that any record gives for its device and inode. A line that does not parse, and a
-record of another `v` or that cannot be read, count nothing. With `pending?`, each candidate's line of the watch log
-goes to its pending file as the read makes it.
+The keep's reader of the link records: where `cands` is not empty, reads every record in the cache's `links/`, its own
+tree's included. For each candidate, each path that a line with the candidate's device and inode names, other than the
+file's own and other than a cache entry (a name in `artifactDir`), is taken once. It counts where its `lstat` gives
+that device and inode, its directory's gives the line's device and inode, the stamp line that the name's own flush
+wrote for that directory gives that device and inode, and the directory's latest stamp line gives its present device,
+inode and status-change time, with that line's `k` at most the name's `f` and its own `f` at least it. A candidate is
+`linked` where its links are more than Lake's own plus that count, or where its status-change time is later than the
+latest `c` that any record gives for its device and inode. A line that does not parse, and a record of another `v` or
+that cannot be read, count nothing. With `pending?`, each candidate's line of the watch log goes to its pending file as
+the read makes it.
 -/
 def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandidate) (pending? : Option PendingLog)
     (stopped : BaseIO Bool := pure false) : BaseIO LinkReading := do
@@ -2129,10 +2135,10 @@ def readLinkRecords (cacheDir artifactDir : FilePath) (cands : Array LinkCandida
   if let some p := pending? then p.flush
   return {out with linked}
 
-/-! ## The keep (rule 5) -/
+/-! ## The keep -/
 
-/-- The checked files of a unit whose link count is above Lake's own of rule 5 without the records (the candidates of
-rule 9's read). -/
+/-- The checked files of a unit whose link count is above the count that Lake itself makes, without the records (the
+candidates of the keep's read of the link records). -/
 def candidate (p : FilePath) (md : IO.FS.Metadata) (lake : UInt64) : Array LinkCandidate :=
   if md.numLinks ≤ lake then #[] else
     #[{path := p, dev := md.device, ino := md.inode, links := md.numLinks, lake, ctime := timeNs md.statusChanged}]
@@ -2218,7 +2224,8 @@ def nativeLinked (ws : Workspace) (store : BuildStore) (key : BuildKey)
       out := out ++ candidate p md 1
   return out
 
-/-- Whether a key is native (rule 6's C compiler fallback). -/
+/-- Whether a key is native: kept results that hold one fall back (`options`) where the C compiler's identity
+differs. -/
 def isNative : BuildKey → Bool
   | .facet _ f => f == Module.coExportFacet || f == Module.coNoExportFacet || f == Module.bcoFacet ||
     f == Module.dynlibFacet || f == LeanLib.staticFacet || f == LeanLib.staticExportFacet ||
@@ -2340,12 +2347,12 @@ def chainFrom (ws : Workspace) (branches : PersistentHashMap BuildKey Bool) (sto
   return (units.toArray, target, caches)
 
 /--
-The rows of unit `u` (rule 5, "How the keep walks the reach"), filled in against `store` as the build left it: the row
-of each of its keys (a module's own unit: every facet but its link keys, held or not; any other unit: its key); for each
-key that a row fetches, a key of a kind that is never kept gives `target`, any other key an edge to its unit, and where
-the store does not hold the key, the chain goes on through its row unless the key's unit has a fill of its own
-(`filled`); each chain is walked once per keep and shared between the units that reach it (`chain`, behind a memo).
-With `again` (*fill again*), only the rows: the unit's `linked` mark and source identity stand.
+The rows of unit `u`, filled in against `store` as the build left it: the row of each of its keys (a module's own unit:
+every facet but its link keys, held or not; any other unit: its key); for each key that a row fetches, a key of a kind
+that is never kept gives `target`, any other key an edge to its unit, and where the store does not hold the key, the
+chain goes on through its row unless the key's unit has a fill of its own (`filled`); each chain is walked once per
+keep and shared between the units that reach it (`chain`, behind a memo). With `again` (*fill again*), only the rows:
+the unit's `linked` mark and source identity stand.
 -/
 def fillUnit (ws : Workspace) (branches : PersistentHashMap BuildKey Bool) (store : BuildStore) (r : RecsSnap)
     (idx : ModIndex) (filled : BuildKey → Bool)
@@ -2430,8 +2437,8 @@ structure KeepStats where
 
 /-- One chunk of the keep's pass over the build's store (`ClassPass`): its entries, each with its unit and whether it
 is of a kind that is never kept; the keys that ran (the build's start did not hold them as the same job); the units of
-those of a kind that is kept, with those that rule 5 keeps none of (a key that failed, was canceled or made output, a
-promoted or untraced service result). -/
+those of a kind that is kept, with those whose keys the process keeps none of (a key that failed, was canceled or made
+output, a promoted or untraced service result). -/
 structure ClassPass where
   entries : Array (BuildKey × OpaqueJob)
   info : Array (BuildKey × Bool)
@@ -2512,7 +2519,7 @@ unsafe def compareResultImpl (fn : Name) (a b : Opaque) : Bool :=
 opaque compareResult (fn : Name) (a b : Opaque) : Bool
 
 /--
-Whether rule 10's check keeps a key, from the rerun of its function in check-only mode (`rerun`) and the kept job's
+Whether the background check keeps a key, from the rerun of its function in check-only mode (`rerun`) and the kept job's
 result (`kept`): the rerun ended `.ok`, with no cancellation, no request to rebuild and no action above a replay; it
 fetched no key that the kept store does not hold (`missing`); the kept job ended `.ok`; their traces have the same hash
 and modification time; and the key's row (`row?`) compares their results by its function, or compares by trace.
@@ -2661,7 +2668,7 @@ public def Reuse.check (r : Reuse) (generation : Nat) (log? : Option FilePath) :
   for key in keys do
     if (k.unitIdx[unitKey key]?).any (dropped.getD · false) then store := store.erase key
   -- A dropped unit holds no key; it gets no `dropped`, which marks only a unit that a build ran and its keep did not
-  -- keep, and its edges and reasons stand until the next keep's drop (rule 5), so they only add units to check
+  -- keep, and its edges and reasons stand until the next keep's drop, so they only add units to check
   let units := k.units.mapIdx fun i u => if dropped[i]! then {u with keys := 0} else u
   let recs := k.recs.filter fun key _ => held store key
   r.kept.set (some {k with store, units, recs, candidates := {}, ccInputs := {}})
@@ -2698,7 +2705,7 @@ public def Reuse.startBackground (r : Reuse) (reset release notify : BaseIO Unit
       unless ← r.stop.stopped generation do w.phase.set "on"
   r.background.set (some (task, startMs))
 
-/-- The keep of build `b` (rule 5): the kept state, and the keep's figures. -/
+/-- The keep of build `b`: the kept state, and the keep's figures. -/
 def Build.keep (b : Build) (cpus : Nat) : BaseIO (Option (Kept × KeepStats)) := do
   unless ← b.keepGoing "snapshot" do return none
   let recsSnap ← b.recs.snap
@@ -2752,9 +2759,8 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Option (Kept × KeepStats)) :=
     if (neverKept? k).isSome then continue
     for job in jobs do
       unless ← quiet job do bad := bad.insert (unitKey k)
-  -- The rows (rule 5, "How the keep walks the reach"). A module's unit has a fill of its own where this keep fills it,
-  -- or where the build started with one of its keys in the store and did not run it: a chain ends there. A unit that
-  -- ran and is not kept (`bad`) has no fill.
+  -- The rows. A module's unit has a fill of its own where this keep fills it, or where the build started with one of
+  -- its keys in the store and did not run it: a chain ends there. A unit that ran and is not kept (`bad`) has no fill.
   let prev := b.prev?.getD {ws := b.ws, store := {}, cfg := b.cfg, includes := b.includes}
   let startHeld (i : Nat) : Bool := prev.units[i]!.keys > 0 && !(b.dirty[i]?.getD false)
   let ranUnitsNow := ranUnits
@@ -2849,7 +2855,7 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Option (Kept × KeepStats)) :=
         mismatchLines := mismatchLines.push (Json.mkObj [("key", toJson key.toString), ("fetches", toJson f.toString)])
       mismatch := mismatch.insert key
   st := {st with tableMismatch := mismatch.size, mismatches := mismatchLines}
-  -- The kept store: the store less the keys rule 5 does not keep
+  -- The kept store: the store less the keys that the process does not keep
   unless ← b.keepGoing "filter" do return none
   let mut excludedKeys : Array BuildKey := #[]
   for j in [0:entries.size] do
@@ -2991,7 +2997,7 @@ def buildObject (b : Build) (s : Summary) (st : KeepStats) (carry : LinkRecord.F
 
 /--
 The keep, after the build's `exit` frame, on the freeing task: a drain at the build's end, then of the build's store
-what rule 5 keeps, with its units, edges and records, and the build's object in the watch log. Gives the ref of the
+what the process keeps, with its units, edges and records, and the build's object in the watch log. Gives the ref of the
 kept store, which the process counts as what it holds, or none where it keeps nothing.
 -/
 public def Reuse.endBuild (r : Reuse) : BaseIO (Option (IO.Ref BuildStore)) := do

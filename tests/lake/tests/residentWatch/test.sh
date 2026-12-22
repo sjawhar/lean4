@@ -24,7 +24,7 @@
 # `reason: off`, and a case asserts no resident status and no process record, then passes with no `SKIP:` line.
 # Assertions about the disabled watch run only with the process on; those about rule 9's link record and carry log,
 # which Lake writes with the process off too, are recorded in both runs. Off Linux, or when a first build gives
-# `watch: unavailable`, the case prints `SKIP:` and passes. `overflowKernel` also skips when
+# `watch: unavailable`, the case prints `SKIP:` and passes. `overflowKernel` and `overflowNewDir` also skip when
 # /proc/sys/fs/inotify/max_queued_events does not exist (gVisor), unless the process is off. `aliasedRoots` leaves out
 # its check of the kernel's watch count, with a `SKIP:` line, where the fdinfo of its process's inotify descriptor gives
 # no `inotify wd:` lines (gVisor).
@@ -80,10 +80,10 @@
 #   null>, "carryNs": <n>, "names": <n>}`: whether rule 9's check ran in the build, and the trigger that ran it.
 ALL_CASES=(available noChange plainHit console restart otherProcess renameOver editLeaf editImported editThenBuild
   outputRemoved cacheEntryRemoved newModule deletedModule otherPaths exeRootOutput hiddenGlobModule anonymousGlob
-  hiddenBaseGlob srcUnderBuild sideNameModule overflowCap overflowKernel gap rootGone rootRemade
+  hiddenBaseGlob srcUnderBuild sideNameModule overflowCap overflowKernel overflowNewDir gap rootGone rootRemade
   buildDirLater cacheDirLater reload ancestorRetarget firstOffPath buildDuringWalk walkLockFree retiredDrain gapWindow
   gapWindowQ walkEvents checkHeld idleDuringCheck exitAtNotify checkFailedFetch keepStopped checkNewest keepWaitOn linkedQueued
-  editDuringBuild
+  editDuringBuild newDuringKeep drainDuringStart
   ownWrites ownWritesCache ownWritesCacheNoRestore checkKeepsCompiled stampsWritten hashKeptNoLink outputsFile rehash
   verbosityChange
   wfailReplay partialWfail statusKept off statusPlace placeFixtures recordParse serviceLog serviceLink serviceDownUp
@@ -1287,6 +1287,40 @@ case_overflowKernel() {
   wmod W.A dirty
 }
 
+# A directory made while the kernel's queue overflows, whose events are lost: the drain held with
+# LAKE_RESIDENT_WATCH_DRAIN_HOLD past max_queued_events, then W/Sub with the module W.Sub.M. The next build is a
+# fallback (`watch: overflow`) that builds W.Sub.M, and the walk after it sets the watch up again, so that it watches
+# W/Sub. That build's own writes name W's `modules` key at the build after it; after that build, a new source
+# W/Sub/N.lean names W's `modules` key only through the watch of W/Sub, and the next build builds W.Sub.N as a fresh
+# Lake does.
+case_overflowNewDir() {
+  local limit i
+  if resident_on && [ ! -e /proc/sys/fs/inotify/max_queued_events ]; then
+    echo "SKIP: residentWatch overflowNewDir: /proc/sys/fs/inotify/max_queued_events does not exist (gVisor)"
+    return 0
+  fi
+  enter plain
+  export LAKE_RESIDENT_WATCH_DRAIN_HOLD=$CASE_DIR/hold
+  warm --
+  settle
+  touch "$CASE_DIR/hold"
+  limit=$(cat /proc/sys/fs/inotify/max_queued_events 2>/dev/null || echo 16384)
+  echo "max_queued_events: $limit"
+  for i in $(seq $((limit / 2 + 100))); do : > ".lake/build/overflow-$i"; done
+  rm -f .lake/build/overflow-*
+  mkdir W/Sub
+  put W/Sub/M.lean 'def subM : Nat := 1\n'
+  rm "$CASE_DIR/hold"
+  against_fresh --
+  lw overflow 0
+  wait_watch_on
+  source_watch "$TREE/W/Sub" 1
+  wb0 --
+  lw on - -
+  put W/Sub/N.lean 'def subN : Nat := 1\n'
+  against_fresh --first "named_new W:modules W.Sub.N $TREE/W/Sub/N.lean" --
+}
+
 # A watched directory removed and made again while the drain is held: the build directory, a covered root, whose watch
 # ends; `watch: gap`, every module checked.
 case_gap() {
@@ -2247,6 +2281,44 @@ case_keepWaitOn() {
   wstopped false
 }
 
+# A build's keep holds no kept results until it publishes them: held at `fill` (LAKE_RESIDENT_WATCH_HOLD_KEEP), another
+# process makes the module W.New and removes W.A's shared library (W precompiles its modules, and W.B, which imports
+# W.A, loads it), and a status query drains their events. The new source names W's `modules` key and the library names
+# W.A and its link keys, so the next build builds W.New and links W.A's library again, as a fresh Lake does.
+case_newDuringKeep() {
+  local so
+  enter plain
+  sed -i '/^name = "W"$/a precompileModules = true' lakefile.toml
+  export LAKE_RESIDENT_WATCH_HOLD_KEEP=fill:$CASE_DIR/keep.go
+  touch "$CASE_DIR/keep.go"
+  warm --
+  so=$TREE/.lake/build/lib/lean/watch_W_A.$SHARED_LIB_EXT
+  test_exp -f "$so"
+  rm "$CASE_DIR/keep.go"
+  build --
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  lw on - -
+  # The keep reaches `fill` within milliseconds of the build's `exit` frame, after the build's last drain
+  sleep 2
+  put W/New.lean 'def new : Nat := 1\n'
+  rm "$so"
+  rstatus
+  if resident_on; then
+    grep -qxF "named $TREE/W/New.lean" <<<"$ST_OUT" ||
+      wfail "the status's drain during the held keep does not name $TREE/W/New.lean"
+    grep -qxF "named $so" <<<"$ST_OUT" || wfail "the status's drain during the held keep does not name $so"
+  fi
+  touch "$CASE_DIR/keep.go"
+  against_fresh --first new_during_keep_named --
+  test_exp -f "$so"
+}
+new_during_keep_named() {
+  named_new W:modules W.New "$TREE/W/New.lean"
+  wunit 'W.A:dynlib' named
+}
+
 # The artifact cache on, so that the tree's link record has lines for rule 9's read: a build with the watch `on` that
 # checks W.A, whose `.olean` has a third link outside the tree (its cache entry is the second; made before that build,
 # so its keep counts it), keeps W.A `linked`, and the next build checks it (`linked`). Steps: `alone`, the next build
@@ -2382,6 +2454,76 @@ case_outputRemovedDuringBuild() {
   wmod T.M dirty named
 }
 rewrite_in_place() { chmod u+w "$1"; printf '{}\n' > "$1"; }
+
+# A build's start, from its drain until its build acts on what the watch names: the plain package with a dependency
+# `dep` that has no module, whose `source.stamps` the case makes a FIFO, so that the start waits for its read until the
+# case's writer closes it. In that wait another process removes W.A's `.olean` and the timer drains every 500 ms: the
+# build restores the `.olean`, as a fresh Lake's build does.
+case_drainDuringStart() {
+  local fifo held
+  enter plain
+  printf '\n[[require]]\nname = "dep"\npath = "dep"\n' >> lakefile.toml
+  mkdir -p dep/.lake/build
+  put dep/lakefile.toml 'name = "dep"\n'
+  warm --
+  if ! resident_on; then
+    rm "$(olean W.A)"
+    against_fresh --
+    return 0
+  fi
+  fifo=$TREE/dep/.lake/build/source.stamps
+  rm -f "$fifo"
+  mkfifo "$fifo"
+  fifo_writer "$fifo"
+  WB_FROM=$(fsize "$LAKE_RESIDENT_WATCH_LOG")
+  WOBJ_FOR=
+  start_build --
+  held=$RB_PID
+  wait_file "$CASE_DIR/fifo.ready" 120 || {
+    touch "$CASE_DIR/fifo.go"
+    collect "$held"
+    cat "$RB_OUT"
+    fail "$CASE: the build's start did not read $fifo"
+  }
+  rm "$(olean W.A)"
+  sleep 2
+  touch "$CASE_DIR/fifo.go"
+  collect "$held"
+  cat "$RB_OUT"
+  want_exit 0
+  expect_resident "$RB_PID"
+  rm -f "$fifo"
+  [ -s "$(olean W.A)" ] || fail "$CASE: W.A's .olean, removed during the build's start, is missing after the build"
+  wtable
+  lw on - -
+  wmod W.A built named
+  against_fresh --
+}
+# fifo_writer FIFO: in the background, once a reader opens FIFO, opens it for writing and holds it open, writing
+# nothing, until CASE_DIR/fifo.go exists (at most 120 s), so that the reader's read waits; writes CASE_DIR/fifo.ready
+# once it holds it
+fifo_writer() {
+  rm -f "$CASE_DIR/fifo.ready" "$CASE_DIR/fifo.go"
+  "$PYTHON" -c 'import errno, os, sys, time
+fifo, ready, go = sys.argv[1:4]
+deadline = time.monotonic() + 120
+fd = None
+while fd is None and not os.path.exists(go) and time.monotonic() < deadline:
+    try:
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno != errno.ENXIO:
+            raise
+        time.sleep(0.01)
+if fd is None:
+    sys.exit(1)
+open(ready, "w").close()
+while not os.path.exists(go) and time.monotonic() < deadline:
+    time.sleep(0.01)
+os.close(fd)' "$1" "$CASE_DIR/fifo.ready" "$CASE_DIR/fifo.go" &
+  FIFO_PID=$!
+  track_bg "$FIFO_PID"
+}
 
 # A module that a build compiled is checked at the next build and reused at the one after.
 case_ownWrites() {
