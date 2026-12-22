@@ -1,9 +1,19 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 18, 2026-12-22.
+Revision 19, 2026-12-22.
 
 Changes:
 
+- Revision 19 (VerifyRedTeam's r18 findings: usage-imports-verify-r18-probes.json, -env.json, -hardlink.json and
+  -breadth.json): `verify` runs each build under a python3 supervisor that kills whatever the build leaves running,
+  and refuses the run when anything was left or when it cannot contain the build; it reads every file once more after
+  its last snapshot, and refuses the run when one changed; it reads back every source it edits, after writing it and
+  after every build, and certifies what the files hold; it refuses a source a proposal edits that has another name;
+  it records the environment of every compile (Lake writes it when `LAKE_COMPILE_ENV_DIR` is set) and refuses a
+  compile whose environment differs from the baseline's, naming the variable (new field `compileEnvironment`); and it
+  reads by its log only a trace Lake writes for its own targets, every other file by its bytes. `apply` checks every
+  recorded input, writes all patches or none (temporary files, renames, the originals put back on a failure), reads
+  every target back, and prints the digest of the recorded environment.
 - Revision 18 (VerifyRedTeam, usage-imports-verify-redteam.md): `verify` builds every target the root package
   declares and every custom facet, and compares every file of the workspace, read in full after every build, instead
   of seven output kinds of the graph's modules with a size and time shortcut. It builds each side twice: a module whose
@@ -116,8 +126,8 @@ string. Every path is used as given (relative paths resolve against the working 
 | `project` | every module of the chunk projected | (never) | missing, invalid or stale evidence, or a bad manifest or argument |
 | `analyze` | every analyzed module is clean | findings: some module has a removal or a replacement | missing, invalid, stale or incomplete evidence, an analyzed module-system file, or a bad manifest or argument |
 | `analyze --report-only` | clean, or findings | (never) | as `analyze` |
-| `verify` | every proposal verified | some proposal dropped: a file differed, or a build failed | a bad manifest, report or argument; two rows of one module; a module of the report that the workspace does not build; a failed build without the proposals; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a planted difference not seen (`--plant`) |
-| `apply` | every verified patch written | (never) | a verification with errors; a file that is not the source `verify` edited; a patch that does not give the source `verify` built |
+| `verify` | every proposal verified | some proposal dropped: a file differed, or a build failed | a bad manifest, report or argument; two rows of one module; a source a proposal edits with another name; a module of the report that the workspace does not build; a failed build without the proposals; a build that leaves a process running, or no process containment; an edited source that does not read back as written; a compile environment that differs from the baseline's; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a file that changed after the last snapshot; a planted difference not seen (`--plant`) |
+| `apply` | every verified patch written | (never) | a verification with errors; a recorded input that changed; a file that is not the source `verify` edited, or that cannot be written; a patch that does not give the source `verify` built; a target that does not read back as the source `verify` certified |
 
 Any error of the command itself (an unreadable file, a malformed manifest, an unknown option) also exits 2, never 1.
 `--report-only` changes only the exit status: it is the same analysis, and it writes the same report, byte for byte,
@@ -458,14 +468,22 @@ verified (exit 2, naming the module, before anything is written).
    and the modules of the cone that no other module of the cone imports. It runs with `LAKE_USAGE_CUTOFF=false` and
    `LAKE_ARTIFACT_CACHE=false`, so that every module whose inputs changed is compiled again and nothing is restored from
    a cache. Before each build it deletes the build outputs, the output hashes and the trace of every module of the
-   cone, so every module of the cone is compiled again in every build.
+   cone, so every module of the cone is compiled again in every build. Each build runs under a supervisor (`python3`,
+   Linux): it makes itself the child subreaper of every process the build starts (`prctl(PR_SET_CHILD_SUBREAPER)`), so
+   a process that leaves the build's session is still its descendant, and when `lake build` exits it kills every
+   process the build left. A build that left one is refused (exit 2, naming each), since it could change the workspace
+   after `verify` reads it; so is a build that cannot be contained (no `python3`, or the `prctl` fails). Lake writes
+   the environment of each compile it runs (`env -0` under the compile's settings) to `LAKE_COMPILE_ENV_DIR`, which
+   `verify` sets for its builds.
 3. The snapshot. After each build, `verify` reads every file under the workspace's root directory but in `.git` and
    `.jj` directories, in full (no size or modification-time shortcut), and records its digest: the SHA-256 of its
    bytes in 64 lowercase hex digits, a colon, and its size in bytes in decimal. `sha256sum` processes read the files in
    parallel, one per hardware thread up to 32; when `sha256sum` does not run, Lake's own SHA-256 reads them, one at a
    time (2 GiB took 8.2 s that way, against 0.41 s in four `sha256sum` processes, on a 32-CPU build node). A trace
-   (`.trace`) that is JSON with a `log` field counts by that field, the messages of the build that wrote it, not by the
-   hashes and times beside them.
+   Lake writes for its own targets (each module's `.trace`, the `.trace` beside each file of a module, and the `.trace`
+   beside each executable and library of the root package), when it is JSON with a `log` field, counts by that field,
+   the messages of the build that wrote it, not by the hashes and times beside them. Every other file, a target's own
+   `.trace` among them, counts by its bytes.
 4. The comparison of two snapshots. Every file of either is compared by its digest, and must be present in both or in
    neither, except: the edited modules' sources; each package's `source.stamps` and `outputs.stamps`, and the
    workspace's `.lake/module-times.tsv` (`Lake.ModuleTimes`), which hold times; the `.hash` file Lake writes beside a
@@ -485,14 +503,21 @@ verified (exit 2, naming the module, before anything is written).
 
    A module whose `.olean` the second build lacks differs (`missing`). Every other file of the workspace (an
    executable, a library archive, a custom target's output, a file a compile wrote) is compared byte for byte.
-5. The baseline, built twice. The original sources are built, and a failing build is invalid (exit 2), as is a module
-   of the report that the workspace does not have, or whose `.olean` this build did not build. Then they are built
-   again, and the two snapshots are compared, no header masked. What differs is not a function of the sources: each
-   proposal whose cone holds a module that differs is `invalid`, and every proposal is `invalid` when a file outside the
-   modules' files differs or the second build fails.
+5. The baseline, built twice. Before any build, a source a proposal edits must have one name: one that has more than
+   one link, or the same device and inode as another source of the build graph, refuses the run (exit 2), since a
+   checkout has a file for each name and edits that one file merges would certify a tree nobody gets. The original
+   sources are built, and a failing build is invalid (exit 2), as is a module of the report that the workspace does
+   not have, or whose `.olean` this build did not build. Each compile's environment is recorded (`compileEnvironment`);
+   a compile in any later build whose environment differs from the same module's in this one refuses the run (exit 2),
+   naming the variable. Then the sources are built again, and the two snapshots are compared, no header masked. What
+   differs is not a function of the sources: each proposal whose cone holds a module that differs is `invalid`, and
+   every proposal is `invalid` when a file outside the modules' files differs or the second build fails.
 6. The edits. In a round, each edited module's source is changed in place: each import command that names a removed
    module is overwritten with spaces, so that every other byte of the file keeps its line and its column; each added
-   import is written after the header's last import command, on that command's line.
+   import is written after the header's last import command, on that command's line. Every source `verify` writes is
+   read back at once, and every edited source is checked in the snapshot after each build (the originals after a build
+   of the original sources): one that is not what `verify` wrote refuses the run (exit 2), so what is certified is what
+   the files held when they were built.
 7. Rounds by groups. Each phase (step 9) keeps the candidates verified together so far and a queue of groups still
    to try, at first one group of every candidate of the phase. A round writes the sources of the verified candidates
    and of the queue's first group, and builds them twice. When the two builds' exits or snapshots differ, nothing the
@@ -516,7 +541,10 @@ verified (exit 2, naming the module, before anything is written).
    verification.
 10. The restored build. The original sources are restored and built again, and every file must have its baseline
     digest, but those already seen to differ between two builds of the same sources. A file that differs, or a failing
-    build, is an error: invalid (exit 2). The sources are restored on every exit, error or not.
+    build, is an error: invalid (exit 2). Then every file is read once more: one that differs from this last snapshot
+    was changed by no build `verify` ran, and refuses the run (exit 2, "the workspace changed outside the build"). The
+    environment variable `USAGE_IMPORTS_TEST_BEFORE_FINAL_READ`, for tests only, names a command (`sh -c`) that runs
+    just before that read. The sources are restored on every exit, error or not.
 11. The patches. The verified rows hold together: the sources of the last round that passed are what was built and
     compared. For each verified row, `verify` derives the edit again from the original source and the row (step 6)
     and checks that it gives those bytes (an error otherwise), and the row carries it as its `patch`. A pull request
@@ -587,6 +615,8 @@ usage-imports-verify-redteam.md).
   `/proc/self/environ`, or `env -0`), sorted by name, with the digest of its value, so no secret is written;
   `lake`: the variables Lake sets for the processes it starts (`Workspace.augmentedEnvVars`); `build`: those `verify`
   sets for its builds.
+- `compileEnvironment`: the environment of the baseline's compiles (step 5): each variable and the digest of its value,
+  with the number of compiles that had it.
 - `inputs`: the manifest and the report, each by its path as given and its digest; and `files`, every file of the
   workspace outside `.git`, `.jj` and `.lake` directories when `verify` began (tracked or not), by its path in the
   workspace, with its digest.
@@ -616,12 +646,17 @@ usage-imports-verify-redteam.md).
 ## `apply`
 
 `lake usage-imports apply --verification <verify.json>` writes the patch of every verified row of the verification,
-and nothing else. Each patch is checked before anything is written: its file (`source.dir` joined with `file`) must
-have the patch's `before` digest, and the edit, derived again from that source and the patch's `remove` and `add`
-(`verify`, step 6), must give its `after` digest. It refuses (exit 2, writing nothing) a verification whose `errors`
-is not empty, a file that is not the source `verify` edited (a patch applied already, a source edited since, or
-another form of the cut), an edit that does not give the source `verify` built, and two patches of one file. It
-prints a line per file written and exits 0.
+and nothing else, all or none. First, every recorded input (`inputs.files`, joined with `source.dir`) must have its
+recorded digest, and each patch must check: its file must have the patch's `before` digest, the edit, derived again
+from that source and the patch's `remove` and `add` (`verify`, step 6), must give its `after` digest, and the file must
+be writable. Then each new source is written to a temporary file beside its target; only when every one is written
+are they renamed over the targets, and a failed rename puts every original back. Last, every target is read back and
+must hold its `after` bytes; if one does not, every original is put back. It refuses (exit 2, naming the file and
+leaving the tree as it was) a verification whose `errors` is not empty, a recorded input that changed, a file that is
+not the source `verify` edited (a patch applied already, a source edited since, or another form of the cut), an edit
+that does not give the source `verify` built, a file it cannot write, a temporary file or a rename that fails, a
+target that does not read back, and two patches of one file. It prints a line per file written, then the digest of
+the recorded environment (`environment` and `compileEnvironment`) for a caller to compare with its own, and exits 0.
 
 ## Limits
 
@@ -636,14 +671,22 @@ but the edited modules' sources and the parts of their files that carry their he
 - The edits it built are its patches, applied together (`apply`): a pull request that deletes the import lines moves
   every later position in the file, which its declaration ranges and `.ilean` record, and a subset of the patches is
   a tree no build compared.
-- One toolchain, one machine, one Job, one environment. `verify` records the environment's variables (by digest) and
-  the workspace's files it ran with, and certifies the builds in them; a compile that depends on a variable or a file
+- One toolchain, one machine, one Job, one environment. `verify` records the environment's variables (by digest),
+  each compile's environment and the workspace's files it ran with, and certifies the builds in them; `apply` checks
+  the recorded files but cannot know the environment of a later build. A compile that depends on a variable or a file
   outside the workspace can differ elsewhere. The cut's own full build in CI catches a failure there; a silent
   difference there is not covered. Elaboration close to a heartbeat limit is not a function of the source alone:
   heartbeat counts follow heap layout (LINUX-4034), so a compile near its limit inside `first` or `try` can take
   another branch on another machine or toolchain.
+- Files outside the workspace's root directory. A build's writes there are not snapshotted or compared, so a proposal
+  that changes only such a file is still verified (VerifyRedTeam's case 27); reads from there are the previous limit.
+- A writer `verify` did not start (another process running at the same time) that changes the workspace between two
+  of `verify`'s reads. The final read (step 10) refuses a change after the last snapshot, and a change between two
+  snapshots shows as a difference, but what such a writer does inside a build is not contained.
 - Nondeterminism that two builds of the same sources do not show: each side is built twice, so what differs between
-  them is seen, and what happens to agree twice is not.
+  them is seen, and what happens to agree twice is not. A module whose outputs agree by chance in every build of a run
+  passes (VerifyRedTeam's case 09: 11 runs found it `invalid` and the twelfth verified it; over 8 cold builds its
+  outputs took one value 6 times and another 2 times).
 - A file no module owns that differs from the baseline (an executable, a custom target's output) names no candidate:
   its round is split in halves down to the single candidate that changes it (step 8), which costs about log2 of the
   group's size extra rounds per such candidate, two builds each.
