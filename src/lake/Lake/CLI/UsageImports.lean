@@ -1258,8 +1258,10 @@ def snapshot (mods : Array Module) (cache : DigestCache) : IO (Snapshot × Diges
     unless outs.isEmpty do snap := snap.insert m.name outs
   return (snap, cache)
 
-/-- Every module of every library of every package of the workspace, each name once. -/
-def workspaceModules (ws : Workspace) : IO (Array Module) := do
+/-- Every module of every library of every package of the workspace, and every module of `names` the workspace builds
+(a module a library does not list, but builds as an import of one of its modules, as `Workspace.findModule?` finds it),
+each name once. -/
+def workspaceModules (ws : Workspace) (names : Array Name) : IO (Array Module) := do
   let mut seen : Std.HashSet Name := {}
   let mut out := #[]
   for pkg in ws.packages do
@@ -1268,6 +1270,11 @@ def workspaceModules (ws : Workspace) : IO (Array Module) := do
         unless seen.contains m.name do
           seen := seen.insert m.name
           out := out.push m
+  for n in names do
+    unless seen.contains n do
+      if let some m := ws.findModule? n then
+        seen := seen.insert n
+        out := out.push m
   return out
 
 /-- The import commands of a header, each with the module it names and its byte range in the source. -/
@@ -1438,7 +1445,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   let rows ← IO.ofExcept <| (modulesOf "report" reportPath rj).bind (·.mapM Proposal.ofJson)
   if let some p := a.plant? then
     unless rows.any (·.name == p) do throw <| IO.userError s!"`--plant` names {p}, which is not a row of the report"
-  let mods ← workspaceModules ws
+  let mods ← workspaceModules ws ((graph.toArray.map (·.1)).qsort nameLt)
   -- Each module's source, and the outputs Lake builds for it
   let srcOf : Std.HashMap Name FilePath := mods.foldl (fun m x => m.insert x.name x.leanFile) {}
   let outsOf : Std.HashMap Name (Array (String × FilePath)) :=
