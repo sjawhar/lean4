@@ -107,6 +107,9 @@ def runAction (action : Name) : TermElabM Unit := do
   -- it returns
   | `site.inst.getInstances =>
     keep (← SynthInstance.getInstances (mkApp (mkConst ``ToString [levelZero]) (mkConst ``Nat)))
+  -- the instance table's reader for code outside synthesis: the same query, made by `getGlobalInstancesByKey`
+  | `site.inst.getGlobalInstancesByKey =>
+    keep (← getGlobalInstancesByKey (mkApp (mkConst ``ToString [levelZero]) (mkConst ``Nat)))
   -- the simp tactic's by-key reads of the simp set and the simprocs (`getSimpTheoremsByKey`, `getSimprocsByKey`,
   -- private to the tactics, so reached through the tactic) on the goal `1 + 0 = 1`
   | `site.simp.tactic =>
@@ -189,3 +192,6 @@ hbprobe hbprobe.control.hbprobe.site.simprocs.getMatchWithExtra runs site.simpro
 hbprobe_warm site.inst.getInstances
 hbprobe hbprobe.site.inst.getInstances runs site.inst.getInstances
 hbprobe hbprobe.control.hbprobe.site.inst.getInstances runs site.inst.getInstances
+hbprobe_warm site.inst.getGlobalInstancesByKey
+hbprobe hbprobe.site.inst.getGlobalInstancesByKey runs site.inst.getGlobalInstancesByKey
+hbprobe hbprobe.control.hbprobe.site.inst.getGlobalInstancesByKey runs site.inst.getGlobalInstancesByKey
