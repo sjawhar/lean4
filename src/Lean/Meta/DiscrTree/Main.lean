@@ -515,14 +515,18 @@ private partial def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Arr
           getMatchLoop todo first.2 result
         else
           return result
-      let visitNonStar (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
-        match findKey cs k with
-        | none   => return noteTreeSkip todo 0 (noteTreeSkip args 0 result)
-        | some c => getMatchLoop (todo ++ args) c.2 result
-      let result ← visitStar result
+      -- A child the walk drops unkeyed is reported (`noteTreeSkip`) at its last use, so that no array lives longer than
+      -- it would without the report: `args` where no edge has `k`, before the star branch (which never sees them), and
+      -- `todo` where no branch takes it.
       match k with
-      | .star  => return if first.1 == .star then result else noteTreeSkip todo 0 result
-      | _      => visitNonStar k args result
+      | .star =>
+        if first.1 == .star then getMatchLoop todo first.2 result else return noteTreeSkip todo 0 result
+      | _ =>
+        match findKey cs k with
+        | some c => getMatchLoop (todo ++ args) c.2 (← visitStar result)
+        | none   =>
+          let result := noteTreeSkip args 0 result
+          if first.1 == .star then getMatchLoop todo first.2 result else return noteTreeSkip todo 0 result
 
 private def getMatchRoot (d : DiscrTree α) (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
   match d.root.find? k with
@@ -690,19 +694,22 @@ where
         let e     := todo.back!
         let todo  := todo.pop
         let (k, args) ← getUnifyKeyArgsNoted e
+        let first := cs[0]!
         let visitStar (result : Array α) : MetaM (Array α) :=
-          let first := cs[0]!
           if first.1 == .star then
             process 0 todo first.2 result
           else
             return result
-        let visitNonStar (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
-          match findKey cs k with
-          | none   => return noteTreeSkip todo 2 (noteTreeSkip args 2 result)
-          | some c => process 0 (todo ++ args) c.2 result
+        -- reports as in `getMatchLoop`: `args` where no edge has `k`, before the star branch, and `todo` where no branch
+        -- takes it, each at its last use
         match k with
         | .star  => cs.foldlM (init := result) fun result ⟨k, c⟩ => process k.arity todo c result
-        | _      => visitNonStar k args (← visitStar result)
+        | _      =>
+          match findKey cs k with
+          | some c => process 0 (todo ++ args) c.2 (← visitStar result)
+          | none   =>
+            let result := noteTreeSkip args 2 result
+            if first.1 == .star then process 0 todo first.2 result else return noteTreeSkip todo 2 result
 
 partial def getUnify (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
   getUnifyCore d e 0
