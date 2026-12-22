@@ -248,6 +248,7 @@ def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl : 
 def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
   match env.getModuleIdxFor? decl with
   | some modIdx => noteUsageDecl attr.ext.name decl <|
+    if attr.ext.refused then EnvExtension.refuseDescriptor attr.ext.name false else
     (attr.ext.getModuleEntriesRaw env modIdx).binSearchContains decl Name.quickLt
   | none        => (attr.ext.getStateRaw (asyncDecl := decl) env).contains decl
 
@@ -336,7 +337,8 @@ def getParamFromExt? [Inhabited α]
     (preserveOrder : Bool) (env : Environment) (decl : Name) : Option α :=
   match env.getModuleIdxFor? decl with
   | some modIdx =>
-    let entry? := noteUsageDecl ext.name decl <| if preserveOrder then
+    let entry? := noteUsageDecl ext.name decl <| if ext.refused then EnvExtension.refuseDescriptor ext.name none
+    else if preserveOrder then
       (ext.getModuleEntriesRaw env modIdx).find? (·.1 == decl)
     else
       (ext.getModuleEntriesRaw env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1)
@@ -425,6 +427,7 @@ def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl
   match env.getModuleIdxFor? decl with
   | some modIdx =>
     match noteUsageDecl attr.ext.name decl <|
+        if attr.ext.refused then EnvExtension.refuseDescriptor attr.ext.name none else
         (attr.ext.getModuleEntriesRaw env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1) with
     | some (_, val) => some val
     | none          => none

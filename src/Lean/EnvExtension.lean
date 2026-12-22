@@ -229,6 +229,7 @@ def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Nam
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   match env.getModuleIdxFor? declName with
   | some modIdx => noteUsageDecl ext.name declName <|
+    if ext.refused then EnvExtension.refuseDescriptor ext.name false else
     (ext.getModuleEntriesRaw env modIdx).binSearchContains declName Name.quickLt
   | none        =>
     (PersistentEnvExtension.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) ext env).2.contains declName
@@ -309,6 +310,7 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) 
   match env.getModuleIdxFor? declName with
   | some modIdx =>
     match noteUsageDecl ext.name declName <|
+        if ext.refused then EnvExtension.refuseDescriptor ext.name none else
         (ext.getModuleEntriesRaw (level := level) env modIdx).binSearch (declName, default) (fun a b => Name.quickLt a.1 b.1) with
     | some e => some e.2
     | none   => none
@@ -319,6 +321,7 @@ def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environmen
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   match env.getModuleIdxFor? declName with
   | some modIdx => noteUsageDecl ext.name declName <|
+    if ext.refused then EnvExtension.refuseDescriptor ext.name false else
     (ext.getModuleEntriesRaw env modIdx).binSearchContains (declName, default) (fun a b => Name.quickLt a.1 b.1)
   | none        => (ext.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
 

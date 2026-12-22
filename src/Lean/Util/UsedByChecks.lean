@@ -226,6 +226,16 @@ def noteUsageStateNative {α : Type u} (extIdx : @& Nat) (ext : @& Name) (kind :
 def noteUsageState {α : Type u} (extIdx : @& Nat) (ext : @& Name) (kind : UInt8) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageStateNative extIdx ext kind x
 
+@[never_extract, extern "lean_usage_registered_name"]
+def usageRegisteredNameNative (extIdx : @& Nat) (ext : @& Name) : Bool := true
+
+/-- Whether `ext` is the name of the persistent extension registered at state index `extIdx`
+(`registerUsageExtensionNative`), or none is registered there; true in stage0, which registers none. It allocates
+nothing, so that a check made only while reads are recorded leaves the heartbeats as they are with recording off. -/
+@[inline, never_extract]
+def usageRegisteredName (extIdx : @& Nat) (ext : @& Name) : Bool :=
+  Internal.isStage0 () || usageRegisteredNameNative extIdx ext
+
 @[never_extract, extern "lean_usage_note_scope"]
 def noteUsageScopeNative {α : Type u} (ext ns : @& Name) (x : α) : α := x
 

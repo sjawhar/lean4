@@ -328,6 +328,7 @@ private def ScopedEnvExtension.getStateRaw [Inhabited σ] (ext : ScopedEnvExtens
 @[noinline]
 def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env : Environment)
     (namespaceName : Name) : Environment := Id.run do
+  if ext.ext.refused then return EnvExtension.refuseDescriptor ext.ext.name env
   let env := if usageReadsEnabled () && ext.ext.usagePolicy.moduleEntries then
     noteUsageScope ext.ext.name namespaceName env else env
   let s := ext.ext.getStateRaw (asyncMode := .local) env

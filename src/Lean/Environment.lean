@@ -1858,6 +1858,33 @@ def isGenTracked (ext : EnvExtension σ) : Bool :=
 private builtin_initialize envExtensionsRef : IO.Ref (Array (EnvExtension EnvExtensionState)) ← IO.mkRef #[]
 private builtin_initialize numTrackedExtsRef : IO.Ref Nat ← IO.mkRef 0
 
+/--
+Whether `name` is the name of the persistent extension registered at state index `idx`, or none is registered there (a
+non-persistent extension's state holds no imported data); see `usageRegisteredName`. A descriptor whose name is not (a
+copy of a registered descriptor with its name or its state replaced, `{ ext with name := n }`) would have a reader read
+the state at `idx` and record a read of `n`, whose entries the usage cutoff would compare instead (LINUX-2693). While
+reads are recorded, each public reader that takes a descriptor and records its read refuses such a descriptor
+(`refused`, `refuseDescriptor`): `EnvExtension.getState` and `.modifyState`; `PersistentEnvExtension.getState`,
+`.modifyState`, `.getModuleEntries`, `.getModuleIREntries`, `.findModuleEntries`, `.exportedEntries` and
+`.exportedEntriesForOutput`; `TagAttribute.hasTag`, `ParametricAttribute.getParamFromExt?`, `EnumAttributes.getValue`,
+`TagDeclarationExtension.isTagged`, `MapDeclarationExtension.find?` and `.contains`; and
+`ScopedEnvExtension.activateScoped`. With no record there is nothing to mislead.
+-/
+@[inline] def isRegisteredName (idx : Nat) (name : Name) : Bool :=
+  usageRegisteredName idx name
+
+/-- A reader's refusal of a descriptor that is not its extension's registered one (`isRegisteredName`): a panic, and
+`fallback` for the read. -/
+@[noinline] def refuseDescriptor {α : Type} (name : Name) (fallback : α) : α :=
+  have : Inhabited α := ⟨fallback⟩
+  panic! s!"environment extension descriptor '{name}' is not the extension registered at its state index: its read \
+    is refused"
+
+/-- Whether a reader refuses `ext` (`isRegisteredName`): reads are recorded, and `ext` is not the descriptor registered
+at its state index. -/
+@[inline] def refused {σ : Type} (ext : EnvExtension σ) : Bool :=
+  usageReadsEnabled () && !isRegisteredName ext.idx ext.name
+
 /-- Pads `gens` with initial generations for the generation-tracked extensions registered since. -/
 private def ensureGensArraySize (gens : Array Nat) : IO (Array Nat) := do
   let n ← numTrackedExtsRef.get
@@ -2034,6 +2061,7 @@ interpreter runs for reports it.
     (asyncMode := ext.asyncMode) (asyncDecl : Name := .anonymous)
     (bumpGen := true) (log : WriteLog := .missing) : Environment :=
   let env := if usageReadsEnabled () then noteUsageState ext.idx ext.name usageStateWrapper env else env
+  if ext.refused then refuseDescriptor ext.name env else
   ext.modifyStateRaw env f asyncMode asyncDecl bumpGen log
 
 /--
@@ -2122,6 +2150,7 @@ private opaque getStateRaw {σ : Type} [Inhabited σ] (ext : EnvExtension σ) (e
 private unsafe def getStateUnsafe {σ : Type} [Inhabited σ] (ext : EnvExtension σ) (env : Environment)
     (asyncMode := ext.asyncMode) (asyncDecl : Name := .anonymous) (genRecorded := false) : σ :=
   let env := if usageReadsEnabled () then noteUsageState ext.idx ext.name usageStateWrapper env else env
+  if ext.refused then refuseDescriptor ext.name default else
   getStateRawUnsafe ext env asyncMode asyncDecl genRecorded
 
 /--
@@ -2435,6 +2464,11 @@ private def getModuleIREntriesRaw {α β σ : Type} [Inhabited σ] (ext : Persis
   -- `importedEntries` is empty for extensions without any IR entries
   unsafe (ext.toEnvExtension.getStateImpl env.base.private.irBaseExts).importedEntriesRaw[m]?.getD #[]
 
+/-- Whether a reader refuses `ext` (`EnvExtension.isRegisteredName`): reads are recorded, and `ext` is not the
+descriptor registered at its state index. -/
+@[inline] def refused {α β σ : Type} (ext : PersistentEnvExtension α β σ) : Bool :=
+  usageReadsEnabled () && !EnvExtension.isRegisteredName ext.toEnvExtension.idx ext.name
+
 /--
 The entries of `ext` that imported module `m` exports, at `level` (see `getModuleEntriesRaw`). Records a read of `m`'s
 array (`noteUsageModule`) whatever the registration's read policy says: `ImportReadPolicy.moduleEntries` decides only
@@ -2445,6 +2479,7 @@ its own tables unvouched (`ModuleUsage.readDigests`), as no module row describes
 def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
   let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNames[m]! env else env
+  if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
   ext.getModuleEntriesRaw env m level
 
 /-- The interpreter's entries of `ext` that imported module `m` exports (`getModuleIREntriesRaw`), recording a read of
@@ -2453,6 +2488,7 @@ def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtens
 def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) : Array α :=
   let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNames[m]! env else env
+  if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
   ext.getModuleIREntriesRaw env m
 
 /--
@@ -2468,7 +2504,7 @@ recorded.
 @[noinline]
 def findModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
     (m : ModuleIdx) (key : Name) (entryKey : α → Name) : Array α :=
-  let entries := ext.getModuleEntriesRaw env m
+  let entries := if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else ext.getModuleEntriesRaw env m
   if usageReadsEnabled () then
     match ext.entryKey? with
     | some k =>
@@ -2533,6 +2569,7 @@ says that the state holds imported data.
 def getState {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous)
     (genRecorded := false) : σ :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name default else
   ext.getStateRaw (ext.recordStateRead env) asyncMode asyncDecl genRecorded
 
 /--
@@ -2574,6 +2611,7 @@ interpreter runs for reports it.
 @[noinline, nospecialize] def modifyState {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env : Environment)
     (f : σ → σ) (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := Name.anonymous)
     (bumpGen := true) (log : EnvExtension.WriteLog := .missing) : Environment :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name env else
   ext.modifyStateRaw (ext.recordStateRead env) f (asyncMode := asyncMode) (asyncDecl := asyncDecl)
     (bumpGen := bumpGen) (log := log)
 
@@ -2808,6 +2846,7 @@ private def PersistentEnvExtension.exportedEntriesRaw {α β σ : Type} [Inhabit
 @[noinline]
 def PersistentEnvExtension.exportedEntries {α β σ : Type} [Inhabited σ]
     (ext : PersistentEnvExtension α β σ) (env : Environment) : OLeanEntries (Array α) :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name default else
   ext.exportedEntriesRaw (ext.recordStateRead env)
 
 /-- Only registrations whose exporter consumes local entries may omit the sigma observation.
@@ -2815,6 +2854,7 @@ User code inside the exporter still runs with all recorders active. -/
 @[noinline]
 def PersistentEnvExtension.exportedEntriesForOutput {α β σ : Type} [Inhabited σ]
     (ext : PersistentEnvExtension α β σ) (env : Environment) : OLeanEntries (Array α) :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name default else
   ext.exportedEntriesRaw (ext.recordStateRead (forOutput := true) env)
 
 /--
