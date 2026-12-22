@@ -1811,6 +1811,8 @@ structure UsekeyPartRequest where
   importArts : NameMap ImportArtifacts
   olean : System.FilePath
   compact? : Option System.FilePath := none
+  /-- Where the importer views go (`lean --usekey-views`, `usekey.views`): `path` with `.views` added without it. -/
+  views : System.FilePath := path.addExtension "views"
 
 /-- The fields of one importer view of the `.usage` that differ between the private view and a `module` file's exported
 one (`writeUsekeyPart`, Lake's `ImporterView`). -/
@@ -1865,7 +1867,7 @@ structure UsekeyPartData where
   specLookups : Array (Digest × Digest)
 
 /-- The version of the `usekey.part` layout (`writeUsekeyPart`, `doc/dev/usekey-part.md`). -/
-def usekeyPartVersion : Nat := 5
+def usekeyPartVersion : Nat := 6
 
 /-- An importer view of the `.usage` (the `.usekey`'s `importer` or `importerE`): the bytes Lake's
 `ImporterView.importerJson` gives, compressed, for view `v` of the `.usage` that `d` describes, with `importedClosures`
@@ -1932,8 +1934,10 @@ where
 
 /--
 Writes the module's part of its usage key to `req.path` (`lean --usekey`; the layout is `doc/dev/usekey-part.md`,
-format 5): a header line of JSON, then the private importer view of the `.usage` (`importerViewJsonOf`) and, for a
-`module` file with an exported view, that one. The header holds what Lake checks or copies into its version-27 key: the
+format 6): a header line of JSON; the private importer view of the `.usage` (`importerViewJsonOf`) and, for a `module`
+file with an exported view, that one go to `req.views` (`lean --usekey-views`), which the header names by its digest,
+with each view's head (the four digests a version-28 key keeps of it). The header holds what Lake checks or copies
+into its version-28 key: the
 closure rows as flags per module of `req.importArts` with the digests of the rows with data (`usekeyRows`), from which
 Lake derives the key's pins and checks the rows against its own bindings, the `extra` modules with the `moduleDigest` of
 each as the compile imported it, the closure strategy (`flat`, Lake's `flatClosure`), the direct imports' closures, the
@@ -1984,11 +1988,18 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
       ((importerViewJsonOf d d.privateView d.importedClosures).toUTF8,
         d.exported?.map (fun v => (importerViewJsonOf d v #[]).toUTF8), compact)
     else (ByteArray.empty, none, ByteArray.empty)
-  -- The part and the compact record are written in place, not through a temporary file and a rename
+  -- The part, the views and the compact record are written in place, not through a temporary file and a rename
   -- (`writeFileReplacing`): their names are the action's declared outputs, whose create the read record holds as the
   -- compile's own (scratch), and locally they are in the compile's stage directory, which no other build reads
   if let some path := req.compact? then
     IO.FS.writeBinFile path compact
+  let views := importer ++ importerE?.getD .empty
+  IO.FS.writeBinFile req.views views
+  -- A view's head: the four digests a key keeps of it (`.usekey` version 28)
+  let head (v : UsekeyPartView) : String :=
+    let h := digestJsonInto (digestJsonInto "{\"closure\":" d.closure ++ ",\"imports\":") d.imports
+    let h := digestJsonInto (digestJsonInto (h ++ ",\"moduleDigest\":") v.moduleDigest ++ ",\"table\":") v.table
+    h.push '}'
   let mut h := "{"
   h := arrayJsonInto (h ++ "\"extra\":") extra fun acc (m, x) =>
     (optDigestJsonInto ((nameJsonInto (acc.push '[') m).push ',') x).push ']'
@@ -1996,6 +2007,8 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
   h := arrayJsonInto (h ++ ",\"importedClosures\":") d.importedClosures nameDigestJsonInto
   h := h ++ ",\"importer\":" ++ toString importer.size
   h := h ++ ",\"importerE\":" ++ (importerE?.elim "null" (toString ·.size))
+  h := h ++ ",\"importerEHead\":" ++ (if importerE?.isSome then d.exported?.elim "null" head else "null")
+  h := h ++ ",\"importerHead\":" ++ head d.privateView
   h := digestJsonInto (h ++ ",\"olean\":") (fileDigestOfBytes oleanBytes)
   h := digestJsonInto (h ++ ",\"oleanSha\":") (Digest.ofBytes oleanBytes)
   h := optDigestJsonInto (h ++ ",\"private\":") (parts?.map (·.2))
@@ -2007,8 +2020,9 @@ def writeUsekeyPart (req : UsekeyPartRequest) (d : UsekeyPartData) : IO Unit := 
   h := optDigestJsonInto (h ++ ",\"server\":") (parts?.map (·.1))
   h := h ++ ",\"uncovered\":" ++ (uncovered.elim "null" (nameJsonInto ""))
   h := digestJsonInto (h ++ ",\"usage\":") d.usage
-  h := (h ++ ",\"version\":" ++ toString usekeyPartVersion).push '}'
-  IO.FS.writeBinFile req.path ((h.toUTF8.push 10 ++ importer) ++ importerE?.getD .empty)
+  h := h ++ ",\"version\":" ++ toString usekeyPartVersion
+  h := (digestJsonInto (h ++ ",\"views\":") (Digest.ofBytes views)).push '}'
+  IO.FS.writeBinFile req.path (h.toUTF8.push 10)
 
 /-- The version of the `.bodyreads` layout (`writeUsage`). -/
 def bodyReadsVersion : Nat := 1

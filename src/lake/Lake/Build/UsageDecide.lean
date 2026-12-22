@@ -996,7 +996,7 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
         | return .error (usageRefusal mod.name)
       usageRef.set usage
       return .ok usage
-    view := fun m => return (← importUsage? hashes importArts m).map (·.2)
+    view := fun m => return (← importView? hashes importArts m).map (·.2)
     viewE := fun m => importUsageE? hashes importArts m
     kind := fun m => do
       if importArts.contains m then
@@ -1149,11 +1149,13 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     let some olean := arts.olean? | continue
     let some key ← readUsageSidecarFresh UsekeySidecar usekeyVersion (olean.withExtension "usekey") | continue
     let oleanNow ← ModuleUsage.fileDigest olean
-    if let some (binding, imp) := keyView arts olean key then
+    if let some (binding, b) := keyView arts olean olean key then
       if ← binding.allM fun (p, d) => return (← ModuleUsage.fileDigest p) == d then
-        views := views.insert m imp
-    if let some imp := key.importerE? then
-      if oleanNow == key.olean then viewsE := viewsE.insert m imp
+        if let .ok imp ← b.full? then views := views.insert m imp
+    if let some head := key.importerE? then
+      if oleanNow == key.olean then
+        if let .ok imp ← BoundView.full? {head, exported := true, views := key.views, records := olean} then
+          viewsE := viewsE.insert m imp
   -- the kind of every module the closure holds or the `.usage` names, and its `extra` modules' `.olean`s
   let mut names : NameSet := importArts.foldl (fun s m _ => s.insert m) {}
   let mut extraOleans : NameMap Bool := {}
