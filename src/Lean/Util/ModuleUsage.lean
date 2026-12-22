@@ -1853,6 +1853,9 @@ structure UsekeyPartData where
   indirect : Array Name
   sealedReads : Array Name
   sealedReadsComplete : Bool
+  /-- `writeUsage`'s `recorderHeapFailure`: the error number of the recorder heap's failed reservation, 0 when the heap
+  had its arena. -/
+  recorderHeapFailure : UInt32
   /-- The private view. -/
   privateView : UsekeyPartView
   /-- A `module` file's exported view, if the `.usage` has an `exported` object. -/
@@ -1885,6 +1888,9 @@ private def importerViewJsonOf (d : UsekeyPartData) (v : UsekeyPartView) (import
   out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") v.provides.1 nameJsonInto).push ',') v.provides.2
     nameJsonInto |>.push ']'
   out := digestJsonInto (out ++ ",\"providesDigest\":") v.providesDigest
+  -- only for a compile whose recorder heap was not reserved, as Lake's view writes it
+  if d.recorderHeapFailure != 0 then
+    out := out ++ s!",\"recorderHeapFailure\":\"recorder heap not reserved: {d.recorderHeapFailure}\""
   out := arrayJsonInto (out ++ ",\"sealedReads\":") d.sealedReads nameJsonInto
   out := out ++ ",\"sealedReadsComplete\":" ++ toString d.sealedReadsComplete
   out := arrayJsonInto (out ++ ",\"specKeys\":") v.specKeys fun acc (k, n) =>
@@ -2402,7 +2408,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
       usage := Digest.ofBytes usageBytes, isModule := env.header.isModule
       directImports := env.header.imports.map (·.module), closure, flatRows := rows
       digested, importedClosures, importedDigests, extra := extraMods.map (·.module), imports := importsD, indirect
-      sealedReads, sealedReadsComplete := recordedAll, privateView, exported? := exportedView?
+      sealedReads, sealedReadsComplete := recordedAll, recorderHeapFailure, privateView, exported? := exportedView?
       noskip, used := usedMods, specLookups := lookedUp }
 
 end Lean.ModuleUsage
