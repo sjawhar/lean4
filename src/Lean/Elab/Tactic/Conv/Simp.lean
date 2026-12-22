@@ -9,7 +9,7 @@ prelude
 public import Lean.Elab.Tactic.Split
 public import Lean.Elab.Tactic.Conv.Basic
 public import Lean.Elab.Tactic.SimpTrace
-import all Lean.Elab.Tactic.Simp  -- for the by-key context `mkSimpContextByKey`
+import all Lean.Elab.Tactic.SimpByKey  -- for the by-key context `mkSimpContextByKey`
 
 public section
 
