@@ -429,6 +429,23 @@ EOF
   test_cmd grep -F '"spec":"@p/notes"' verify.json
   ;;
 
+# A path dependency declares an executable whose root has no source (as F0's dependencies do: `no source of [test]`).
+# No build of the root package builds it, so `verify` leaves it out of its graph, with and without `--scope`
+dep-exe-missing)
+  base
+  mkdir -p dep/D
+  printf 'def dval : Nat := 1\n' > dep/D/Lib.lean
+  printf 'name = "dep"\n[[lean_lib]]\nname = "D"\nglobs = ["D.+"]\n[[lean_exe]]\nname = "test"\nroot = "test"\n' \
+    > dep/lakefile.toml
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf '[[require]]\nname = "dep"\npath = "dep"\n' >> lakefile.toml
+  prepare T -- T.Base T.Edit T.Spare
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out scoped.json --scope T
+  test_cmd $FIX vexpect scoped.json verified 'T.Edit remove=verified' determinism=ok
+  ;;
+
 # A custom target outside the scope fetches T.«altr-juart» and T.«2nd», whose components need escapes (machcsl has
 # Firmware.…altr-juart…). Both are edited: the trace must name them exactly, so the target is a dependent of each and
 # both proposals are `unverified`
