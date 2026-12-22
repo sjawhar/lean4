@@ -39,6 +39,10 @@
 #                          forges a registration's trust would: N's record must name it in `sealedReads`
 #   simpimportall  UNMARKED  (Batteries' Lint.Simp) a `module` N that `import all`s Lean.Meta.Tactic.Simp.SimpTheorems
 #                          and reads a simp set, not the mark: N's record must name no reader past the seal
+#   batteriessimp  KEPT    (Batteries' Lean/Meta/Simp, which Batteries' root imports) a `module` K that `import all`s
+#                          Lean.Elab.Tactic.Simp for its private `mkDischargeWrapper`; N imports K and prints a constant
+#                          of K's: no module the sealed set lists is reached through K's `import all`, so N's closure
+#                          holds no seal breach and the cutoff keeps N
 #   headerproj     UNMARKED  a plain N's `#eval` reads the module names of the environment's header
 #                          (`env.header.moduleNames`), a public field: elaborating the projection finds the header's
 #                          private constructor by name, which builds sealed data and reads none; N's record must name no
@@ -86,14 +90,14 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall}"
+: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall batteriessimp}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
 
 required() {
   case "$1" in
-    unrelated|recordingkept|ownenvstate) echo KEPT ;;
+    unrelated|recordingkept|ownenvstate|batteriessimp) echo KEPT ;;
     mangled) echo RESOLVES ;;
     toolchainrecord) echo RECORDED ;;
     genericreader|headerproj|simpimportall) echo UNMARKED ;;
@@ -323,6 +327,13 @@ def T.cnt (env : Environment) (opts : Options) : Except String Nat := do
       printf 'module\npublic import Init.Data.String.Basic\nimport all Init.Data.String.Defs\npublic def T.shout (s : String) : String := s ++ "!"\n' \
         > "$1/T/K.lean"
       imports='import T.K'; count='T.shout "same"' ;;
+    batteriessimp)
+      # Batteries/Lean/Meta/Simp.lean's header and its use of the private `mkDischargeWrapper`
+      printf '%s\n' 'module' 'public import Lean.Elab.Tactic.Simp' \
+        'import all Lean.Elab.Tactic.Simp  -- for accessing `mkDischargeWrapper`' 'public section' \
+        'namespace Lean.Meta.Simp' 'open Elab.Tactic' 'nonrec def mkDischargeWrapper := mkDischargeWrapper' \
+        'end Lean.Meta.Simp' 'def T.kName : String := "k"' > "$1/T/K.lean"
+      imports='import T.K'; count='T.kName' ;;
   esac
   { printf '%s\n%s\nimport T.M\n%s\n' "$header" "$imports" "$pre"; printf '%s' "${N_BODY/COUNT/$count}"; printf '%s\n' "$post"; } \
     > "$1/T/N.lean"
