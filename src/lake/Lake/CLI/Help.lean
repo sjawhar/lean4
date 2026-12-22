@@ -259,6 +259,8 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
   LAKE_RESIDENT_IDLE          seconds from the last build's end before exit (default: 1799);
                               running builds, terminal sends and queued clients are protected
   LAKE_RESIDENT_POD_MAX       resident processes the pod may hold (default: 1)
+  LAKE_RESIDENT_MAX_BUILDS    builds a process serves, its first included, before it exits at the end
+                              of the last one's keep; the next build starts a new process (default: 81)
   LAKE_RESIDENT_POD_DIR       directory of the pod's count, `pod.lock` and `pod/<id>.json`
                               (default: /tmp/lake-resident-<uid>); used only under a covered path
   LAKE_RESIDENT_MEMORY_SHARE  percent of the memory limit at which the process exits (default: unset)
@@ -274,8 +276,9 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
                               sleeps after each piece of 64 KiB (default: 0)
   LAKE_RESIDENT_TURN_DELAY_MS test setting: milliseconds a build waits once it holds the process's
                               turn, before it starts (default: 0)
-  LAKE_RESIDENT_IDLE_LOG test setting: file to which the process appends its idle exit's origin,
-                              period and decision time, by the monotonic clock
+  LAKE_RESIDENT_IDLE_LOG test setting: file to which the process appends its exit's origin, period
+                              and decision time, by the monotonic clock, at the idle deadline
+                              (`reason: idle`) or at the build cap (`reason: cap`)
   LAKE_RESIDENT_ENV_IGNORE    more variable names, comma-separated, left out of the key
   LAKE_RESIDENT_SANDBOX       set by Lake's check sandbox alone: build locally and write no line
   LAKE_RESIDENT_WATCH         0 turns the watch of the workspace and the kept results off (default: 1)
@@ -1189,16 +1192,20 @@ COMMANDS:
                         ask the resident process of the workspace in the current
                         directory and of this Lake what it holds of its builds
 
-`lake resident status` prints `jobResults=<n> storeEntries=<n>`: how many jobs of the
-builds that the process holds have finished, and how many entries their build stores
-have. With the watch off (`LAKE_RESIDENT_WATCH=0`) the process frees what a build held
-just after the build ends, so between two builds both are 0 once it has done so; with it
-on, they count the kept results, and a second line `watch=<value> named=<n>` gives the
-watch's state and the count of paths it named since the last build, each of at most 100
-of them on a line `named <path>` after it. The last line is
+`lake resident status` prints `jobResults=<n> storeEntries=<n> builds=<n> buildCap=<n>`:
+how many jobs of the builds that the process holds have finished, and how many entries
+their build stores have; how many builds the process has served, the one it runs
+included, and its build cap (`LAKE_RESIDENT_MAX_BUILDS`): the process exits once the keep of
+the build that reaches the cap has ended, and its record gives both values too. With the
+watch off (`LAKE_RESIDENT_WATCH=0`) the process frees what a build held
+just after the build ends, so between two builds both counts are 0 once it has done so;
+with it on, they count the kept results, and a second line `watch=<value> named=<n>` gives
+the watch's state and the count of paths it named since the last build, each of at most
+100 of them on a line `named <path>` after it. The last line is
 `memoryReads=<n> memoryReadAtMs=<n> memoryReadMs=<n>`: the number of memory reads since
-the process started, the last finished read's start on the monotonic clock, and its
-length, both in milliseconds. These live counts and times are not in the record on disk.
+the process started, the start on the monotonic clock of the read that started last of
+those that have ended, and its length, both in milliseconds, all three 0 until the first
+read has ended. These live counts and times are not in the record on disk.
 `lake resident status --place <file>` prints instead, for each path of the file (one
 to a line), one line: the path, a tab and where
 the watch places an event on it: `module <module>`, `key <key>...`, `none <class>

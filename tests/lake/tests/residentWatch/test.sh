@@ -716,7 +716,7 @@ rstatus() {
 }
 # status_counts: the first line of ST_OUT as `<jobResults> <storeEntries>`, or nothing
 status_counts() {
-  if [[ $(head -n 1 <<<"$ST_OUT") =~ ^jobResults=([0-9]+)\ storeEntries=([0-9]+)$ ]]; then
+  if [[ $(head -n 1 <<<"$ST_OUT") =~ ^jobResults=([0-9]+)\ storeEntries=([0-9]+)\ builds=[0-9]+\ buildCap=[0-9]+$ ]]; then
     echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
   fi
 }
@@ -2956,7 +2956,7 @@ case_off() {
   fi
   rstatus
   if ! resident_on; then status_off; return 0; fi
-  [ "$ST_EXIT" = 0 ] && [ "${ST_OUT%%$'\n'*}" = 'jobResults=0 storeEntries=0' ] ||
+  [ "$ST_EXIT" = 0 ] && [[ ${ST_OUT%%$'\n'*} =~ ^jobResults=0\ storeEntries=0\ builds=[0-9]+\ buildCap=[0-9]+$ ]] ||
     fail "$CASE: with the watch off, status between builds must print jobResults=0 storeEntries=0 first"
   [[ ${ST_OUT#*$'\n'} =~ ^memoryReads=[0-9]+\ memoryReadAtMs=[0-9]+\ memoryReadMs=[0-9]+$ ]] ||
     fail "$CASE: status must finish with its memory read counts and times: $ST_OUT"

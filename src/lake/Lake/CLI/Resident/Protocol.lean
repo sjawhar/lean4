@@ -22,8 +22,9 @@ With `requestKind` `build` (also where it is missing), the client sends `build` 
 raw bytes) and one `exit` frame (`exit`, `reloaded`, `configImports`, `missedHandover`, `peakKiB`, and
 the watch's `watch`, `reusedModules`, `checkedModules`, `targetModules` and `refetchedKeys`). With
 `requestKind` `status`, the client sends `status` (`{}`, or `place`: paths to place) and the process
-answers `status` (`jobResults`, `storeEntries`, `memoryReads`, `memoryReadAtMs`, `memoryReadMs`, `watch`,
-`named`, `namedPaths`, and with `place` one line for each path). The payloads but `out`'s are JSON.
+answers `status` (`jobResults`, `storeEntries`, `builds`, `buildCap`, `memoryReads`, `memoryReadAtMs`,
+`memoryReadMs`, `watch`, `named`, `namedPaths`, and with `place` one line for each path). The payloads
+but `out`'s are JSON.
 -/
 
 open Lean Std.Internal.UV

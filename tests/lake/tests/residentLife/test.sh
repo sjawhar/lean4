@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # RESIDENT_LIFE_CASES selects idleDefault, idleSetting, idleOrigin, idleHeldKeep, idleSlowRead, idleSecondBuild,
-# idleWaitingClient, idleSilentSocket, orphanSilentSocket and orphanWaitingClient. Without it, the full suite runs.
+# idleWaitingClient, idleSilentSocket, orphanSilentSocket, orphanWaitingClient, buildCap and buildCapKeep. Without it,
+# the full suite runs.
 if [ "$(wc -w <<<"${RESIDENT_LIFE_CASES:-}")" -gt 1 ]; then
   failed=()
   for c in $RESIDENT_LIFE_CASES; do
@@ -22,8 +23,16 @@ source ../resident-lib.sh
 # dead, stopped or stale process is replaced), `clientKilled` and `processKilled` (a death during a build),
 # `starterKilled` (a reservation whose client died before its process was ready: a late process exits without loading,
 # and after the reservation's deadline the next client retires the slot and proves the exit before it admits a new
-# process), `nested` (a build inside a resident build), and the SHA-256 of the Lake build's files, which a process
-# computes from the end of its first build, while it is idle (read with `lake resident status --hash`):
+# process), `nested` (a build inside a resident build), the build cap (`LAKE_RESIDENT_MAX_BUILDS`, at 3 in its cases):
+# - `buildCap`: the status read before the third build gives `builds=2 buildCap=3`, as the idle record does; after the
+#   third build's keep the process exits and logs its decision with `reason: cap`; the fourth build starts a new process
+#   and rebuilds no module.
+# - `buildCapKeep`: with the third build's keep held at `publish`, the status gives `builds=3 buildCap=3`, the process
+#   runs on, and once the hold ends the keep publishes and the process exits. With rule 10's check held, a client that
+#   arrives while that keep is held stops it (it publishes nothing), prints no waiting line and builds in a new process;
+#   a client that arrives during the third build itself also builds in a new process.
+# and the SHA-256 of the Lake build's files, which a process computes from the end of its first build, while it is
+# idle (read with `lake resident status --hash`):
 # - `hashWaiterDies`: a client that dies while it waits for the turn holds the hash only until its handler has taken
 #   the turn and that build has ended; the hash then goes on.
 # - `hashDuringBuild`: the hash reads `waiting pieces=0` during the first build; once that build ends, with a second
@@ -590,9 +599,167 @@ case_idleSetting() {
   finish_life_observer
 }
 
+# The build cap's cases: each build runs with the cap at 3, its exit decisions in CAP_DECISIONS and its watch log in
+# CAP_WATCH_LOG (beside the workspace, where the watch takes a log), and its keep held at `publish` until keep.go
+# exists, which it does but where a case removes it. A case adds its own settings for all its builds to CAP_ENVS.
+cap_setup() {
+  enter "$1"
+  CAP_DECISIONS=$WORK/$1.exits.jsonl
+  CAP_WATCH_LOG=$WORK/$1.watch.jsonl
+  GATES+=("$PWD/keep.go")
+  touch keep.go
+  CAP_ENVS=(LAKE_RESIDENT_MAX_BUILDS=3 "LAKE_RESIDENT_IDLE_LOG=$CAP_DECISIONS" "LAKE_RESIDENT_WATCH_LOG=$CAP_WATCH_LOG"
+    "LAKE_RESIDENT_WATCH_HOLD_KEEP=publish:$PWD/keep.go")
+}
+# cap_first_two: the case's first two builds, in one new process (CAP_PID, its start time CAP_START)
+cap_first_two() {
+  build "${CAP_ENVS[@]}" -- P
+  want_exit 0
+  expect_resident "$RB_PID"
+  test_exp "$(rfield "$RB_PID" newProcess)" = true
+  match_text 'Built P' "$RB_OUT"
+  CAP_PID=$(builder_of "$RB_PID")
+  CAP_START=$(proc_start_time "$CAP_PID")
+  build "${CAP_ENVS[@]}" -- P
+  want_exit 0
+  expect_resident "$RB_PID"
+  test_exp "$(builder_of "$RB_PID")" = "$CAP_PID"
+}
+# cap_third: the case's third build, of the targets given, in the process of the first two
+cap_third() {
+  build "${CAP_ENVS[@]}" -- "$@"
+  want_exit 0
+  expect_resident "$RB_PID"
+  test_exp "$(builder_of "$RB_PID")" = "$CAP_PID"
+}
+# cap_status WHAT: the first line of `lake resident status` here (CAP_LINE) and its `<builds>/<buildCap>` (CAP_COUNTS,
+# `none` where it gives none)
+cap_status() {
+  local out
+  out=$(timeout 10 "$LAKE" resident status) || fail "$1: lake resident status did not answer"
+  CAP_LINE=${out%%$'\n'*}
+  CAP_COUNTS=none
+  if [[ $CAP_LINE =~ \ builds=([0-9]+)\ buildCap=([0-9]+)$ ]]; then CAP_COUNTS=${BASH_REMATCH[1]}/${BASH_REMATCH[2]}; fi
+}
+# cap_running WHAT MS: the capped process runs for the next MS milliseconds
+cap_running() {
+  local end=$(($(now_ms) + $2))
+  while [ "$(now_ms)" -lt "$end" ]; do
+    proc_alive "$CAP_PID" "$CAP_START" || fail "$1: the capped process $CAP_PID exited while its last keep was held"
+    sleep 0.1
+  done
+}
+cap_exited() { ! proc_alive "$CAP_PID" "$CAP_START"; }
+# cap_gone WHAT: the capped process exits within 30 s, and its exit decision gives `reason: cap`
+cap_gone() {
+  poll 30 cap_exited || fail "$1: the capped process $CAP_PID still runs after 30 s"
+  jq -s -e --argjson pid "$CAP_PID" --argjson start "$CAP_START" \
+    'any(.[]; .pid == $pid and .startTime == $start and .reason == "cap")' "$CAP_DECISIONS" >/dev/null ||
+    fail "$1: no exit decision of process $CAP_PID gives reason cap: $(cat "$CAP_DECISIONS" 2>/dev/null)"
+}
+# cap_object N: the case's N-th build object of its watch log (`kind: build`, one for each build's keep), or null
+cap_object() {
+  jq -s -c --argjson n "$1" '[.[] | select(.kind == "build")][$n - 1]' "$CAP_WATCH_LOG" 2>/dev/null || echo null
+}
+# cap_new CLIENT WHAT: client CLIENT, collected, built in a new process, not in the capped one
+cap_new() {
+  want_exit 0
+  expect_resident "$1"
+  [ "$(rfield "$1" newProcess)" = true ] || fail "$2: client $1 did not start a new process: $(rline "$1")"
+  [ "$(builder_of "$1")" != "$CAP_PID" ] || fail "$2: client $1 built in the capped process $CAP_PID"
+}
+
+case_buildCap() {
+  resident_on || return 0
+  cap_setup buildCap
+  cap_first_two
+  wait_idle "$CAP_PID"
+  cap_status buildCap
+  [ "$CAP_COUNTS" = 2/3 ] ||
+    fail "buildCap: the status before the third build does not give builds=2 buildCap=3: $CAP_LINE"
+  test_cmd jq -e '.state == "idle" and .builds == 2 and .buildCap == 3' "$(resident_record "$CAP_PID")"
+  cap_third P
+  cap_gone buildCap
+  build "${CAP_ENVS[@]}" -- -v P
+  cap_new "$RB_PID" buildCap
+  no_match_text 'Built P' "$RB_OUT" || fail "buildCap: the fourth build, the first of a new process, rebuilt P"
+  echo "buildCap: process $CAP_PID exited after its third build's keep; the fourth build ran in process" \
+    "$(builder_of "$RB_PID") (start time $(proc_start_time "$(builder_of "$RB_PID")"))"
+}
+
+# The third build's keep held at `publish`: the process runs on and gives `builds=3 buildCap=3`; once the hold ends, the
+# keep publishes and the process exits
+cap_keep_held() {
+  cap_setup buildCapKeep
+  cap_first_two
+  rm keep.go
+  cap_third P
+  cap_status buildCapKeep
+  [ "$CAP_COUNTS" = 3/3 ] ||
+    fail "buildCapKeep: the status during the held keep does not give builds=3 buildCap=3: $CAP_LINE"
+  test_cmd jq -e '.state == "building" and .builds == 3 and .buildCap == 3' "$(resident_record "$CAP_PID")"
+  cap_running buildCapKeep 1500
+  [ "$(cap_object 3)" = null ] || fail "buildCapKeep: the held keep published: $(cap_object 3)"
+  touch keep.go
+  cap_gone buildCapKeep
+  jq -e '.stopped != true' <<<"$(cap_object 3)" >/dev/null ||
+    fail "buildCapKeep: the third build's keep did not publish once its hold ended: $(cap_object 3)"
+  build "${CAP_ENVS[@]}" -- P
+  cap_new "$RB_PID" buildCapKeep
+}
+# With rule 10's check held, so that it never ends: a client that arrives while the third build's keep is held stops
+# it, and the keep publishes nothing; the client prints no waiting line and builds in a new process
+cap_keep_stopped() {
+  local fourth
+  cap_setup buildCapKeepStop
+  CAP_ENVS+=("LAKE_RESIDENT_WATCH_HOLD_CHECK=$PWD/check.go")
+  GATES+=("$PWD/check.go")
+  cap_first_two
+  rm keep.go
+  cap_third P
+  [ "$(watch_value)" != on ] || fail "buildCapKeep: rule 10's check ended though its hold was not released"
+  start_build "${CAP_ENVS[@]}" -- P
+  fourth=$RB_PID
+  collect "$fourth"
+  cap_new "$fourth" buildCapKeep
+  no_match_text 'waiting for another Lake process' "$RB_OUT" ||
+    fail "buildCapKeep: the client that arrived during the held keep printed the waiting line"
+  cap_gone buildCapKeep
+  jq -e '.stopped == true and .stopPoint == "publish"' <<<"$(cap_object 3)" >/dev/null ||
+    fail "buildCapKeep: the held keep that a client stopped did not end at publish: $(cap_object 3)"
+  touch keep.go
+}
+# A client that arrives during the third build itself waits for it with the waiting line, then builds in a new process
+cap_during_build() {
+  local third fourth fourth_out
+  cap_setup buildCapDuring
+  cap_first_two
+  start_build "${CAP_ENVS[@]}" -- hold
+  third=$RB_PID
+  test_cmd poll 60 test -f started
+  test_exp "$(active_builder)" = "$CAP_PID"
+  start_build "${CAP_ENVS[@]}" -- P
+  fourth=$RB_PID fourth_out=$RB_OUT
+  test_cmd poll 10 grep -q 'waiting for another Lake process' "$fourth_out"
+  touch go
+  collect "$third"
+  want_exit 0
+  expect_resident "$third"
+  test_exp "$(builder_of "$third")" = "$CAP_PID"
+  collect "$fourth"
+  cap_new "$fourth" buildCapKeep
+  cap_gone buildCapKeep
+}
+case_buildCapKeep() {
+  resident_on || return 0
+  cap_keep_held
+  cap_keep_stopped
+  cap_during_build
+}
+
 if [ -n "${RESIDENT_LIFE_CASES:-}" ]; then
   case $RESIDENT_LIFE_CASES in
-    idleDefault|idleSetting|idleOrigin|idleHeldKeep|idleSlowRead|idleSecondBuild|idleWaitingClient|idleSilentSocket|orphanSilentSocket|orphanWaitingClient)
+    idleDefault|idleSetting|idleOrigin|idleHeldKeep|idleSlowRead|idleSecondBuild|idleWaitingClient|idleSilentSocket|orphanSilentSocket|orphanWaitingClient|buildCap|buildCapKeep)
       "case_$RESIDENT_LIFE_CASES" ;;
     *) fail "RESIDENT_LIFE_CASES names no selectable case of this test: $RESIDENT_LIFE_CASES" ;;
   esac
@@ -627,6 +794,8 @@ case_idleWaitingClient
 case_idleSilentSocket
 case_orphanSilentSocket
 case_orphanWaitingClient
+case_buildCap
+case_buildCapKeep
 
 if resident_on; then
   # none/starting/building + a second client: one process, one waiting line, serialized builds.

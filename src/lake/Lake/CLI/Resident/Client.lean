@@ -636,13 +636,17 @@ public def client (args : List String) (opts? : Except String ClientOptions) (bu
         discard <| waitGone pid startTime 60000
   run.buildHere "unreachable" buildHere
 
-/-- What `lake resident status` gets of a process: the counts of its jobs and stores, the last finished memory
-read's count and timing, the state and reads of its hash of its Lake build's files; where its watch is not off, the
-watch's value, the count of paths named since the last build and at most 100 of them; and, for a `--place` query, one
-line for each path asked about. -/
+/-- What `lake resident status` gets of a process: the counts of its jobs and stores, the builds it has served (the one
+it runs included) and its build cap, the memory reads' count and the timing of the read that started last of those that
+have ended, the state and reads of its hash of its Lake build's files; where its watch is not off, the watch's value,
+the count of paths named since the last build and at most 100 of them; and, for a `--place` query, one line for each
+path asked about. -/
 public structure StatusReply where
   jobResults : Nat
   storeEntries : Nat
+  builds : Nat
+  /-- `LAKE_RESIDENT_MAX_BUILDS` of the process. -/
+  buildCap : Nat
   memoryReads : Nat
   memoryReadAtMs : Nat
   memoryReadMs : Nat
@@ -669,13 +673,15 @@ def queryStatus (secretRoot : FilePath) (rec : Record) (workspace : String) (pla
   let some json := parsePayload? payload | return none
   let .ok jobResults := json.getObjValAs? Nat "jobResults" | return none
   let .ok storeEntries := json.getObjValAs? Nat "storeEntries" | return none
+  let .ok builds := json.getObjValAs? Nat "builds" | return none
+  let .ok buildCap := json.getObjValAs? Nat "buildCap" | return none
   let .ok memoryReads := json.getObjValAs? Nat "memoryReads" | return none
   let .ok memoryReadAtMs := json.getObjValAs? Nat "memoryReadAtMs" | return none
   let .ok memoryReadMs := json.getObjValAs? Nat "memoryReadMs" | return none
   let .ok hash := json.getObjValAs? String "hash" | return none
   let .ok hashPieces := json.getObjValAs? Nat "hashPieces" | return none
   return some {
-    jobResults, storeEntries, memoryReads, memoryReadAtMs, memoryReadMs, hash, hashPieces
+    jobResults, storeEntries, builds, buildCap, memoryReads, memoryReadAtMs, memoryReadMs, hash, hashPieces
     watch? := (json.getObjValAs? String "watch").toOption
     named := (json.getObjValAs? Nat "named").toOption.getD 0
     namedPaths := (json.getObjValAs? (Array String) "namedPaths").toOption.getD #[]
