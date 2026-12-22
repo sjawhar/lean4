@@ -126,6 +126,13 @@ public structure Artifact extends descr : ArtifactDescr where
   import artifact is keyed only if it reached this object (`Lake.ModuleReads.ofLeanRecord`).
   -/
   id? : Option (UInt64 × UInt64) := none
+  /--
+  The state (`Lake.stateOf`) of the object `id?` names, as Lake stored it with the hash: taken around the read that
+  gave the hash, or after Lake's own steps on the file since (its rename into place, its access rights, a link into the
+  cache), which change its status-change time and link count only; `none` if Lake holds none (e.g., a hash from a
+  `.hash` file, with no read of the bytes). An importer's compile is keyed by it (`Lake.Module.recordImportIds`).
+  -/
+  state? : Option String := none
   deriving Inhabited, Repr
 
 namespace Artifact
@@ -139,7 +146,7 @@ Sets the `name` and `path` of the artifact using the file outside the Lake artif
 unknown (`Artifact.id?`) until the caller sets it.
 -/
 @[inline] public def useLocalFile (path : FilePath) (self : Artifact) : Artifact :=
-  {self with name := path.toString, path, id? := none}
+  {self with name := path.toString, path, id? := none, state? := none}
 
 /--The build trace formed from this single artifact. -/
 public def trace (self : Artifact) : BuildTrace :=

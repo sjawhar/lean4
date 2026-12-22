@@ -304,7 +304,7 @@ public def ReadVerdict.checkImports (v : ReadVerdict) : BaseIO (Option String ×
   return (none, kept)
 
 /-- Whether the states `a` and `b` (`stateOf`) differ in the status-change time alone. -/
-def onlyStatusDiffers (a b : String) : Bool :=
+public def onlyStatusDiffers (a b : String) : Bool :=
   let pre (s : String) := (s.splitOn ":").dropLast
   a != b && pre a == pre b && (a.splitOn ":").length == 4
 
