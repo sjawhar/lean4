@@ -662,22 +662,27 @@ to the `.olean`. Recording allocates no Lean object, so heartbeat counts stay th
 def heartbeatReportOn : Bool := if Internal.isStage0 () then false else heartbeatReportOnNative ()
 
 @[extern "lean_heartbeat_note_check"]
-private def noteHeartbeatCheckNative (used max : @& Nat) (ref : @& Syntax) : BaseIO Unit := pure ()
+private def noteHeartbeatCheckNative (used max : @& Nat) (kind : UInt8) (ref : @& Syntax) : BaseIO Unit := pure ()
 
 @[extern "lean_heartbeat_note_throw"]
-private def noteHeartbeatThrowNative (ref : @& Syntax) : BaseIO Unit := pure ()
+private def noteHeartbeatThrowNative (kind : UInt8) (ref : @& Syntax) : BaseIO Unit := pure ()
+
+/-- The kind a heartbeat check or exception is reported under (`heartbeatReportRows`): 1 for instance synthesis's own
+budget (`synthInstance.maxHeartbeats`), 0 for any other. -/
+private def heartbeatReportKind (optionName : Name) : UInt8 :=
+  if optionName == `synthInstance.maxHeartbeats then 1 else 0
 
 @[extern "lean_heartbeat_report_rows"]
 private def heartbeatReportRowsNative : BaseIO (Array Nat) := pure #[]
 
-/-- What `heartbeatReportOn` recorded, flattened: `pos, used, max, thrown` per syntax position (the check with the
-largest `used / max` there, and the exceptions thrown there; `pos` is `2^64 - 1` for none), then this process's
-elaborator and kernel exhaustion counts. -/
+/-- What `heartbeatReportOn` recorded, flattened: `pos, kind, used, max, thrown` per syntax position and kind
+(`heartbeatReportKind`: the check with the largest `used / max` there among the checks of that kind, and the exceptions
+of that kind thrown there; `pos` is `2^64 - 1` for none), then this process's elaborator and kernel exhaustion counts. -/
 def heartbeatReportRows : BaseIO (Array Nat) := heartbeatReportRowsNative
 
 def throwMaxHeartbeat (moduleName : Name) (optionName : Name) (max : Nat) : CoreM Unit := do
   unless Internal.isStage0 () do noteHeartbeatExhaustedNative
-  if heartbeatReportOn then noteHeartbeatThrowNative (← getRef)
+  if heartbeatReportOn then noteHeartbeatThrowNative (heartbeatReportKind optionName) (← getRef)
   -- unrestricted: message rendering only
   let includeModuleName := debug.moduleNameAtTimeout.get (← getOptionsUnrestricted)
   let atModuleName := if includeModuleName then s!" at `{moduleName}`" else ""
@@ -690,7 +695,7 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
   unless max == 0 do
     let numHeartbeats ← IO.getNumHeartbeats
     let used := numHeartbeats - (← read).initHeartbeats
-    if heartbeatReportOn then noteHeartbeatCheckNative used max (← getRef)
+    if heartbeatReportOn then noteHeartbeatCheckNative used max (heartbeatReportKind optionName) (← getRef)
     if used > max then
       throwMaxHeartbeat (.mkSimple moduleName) optionName max
 
