@@ -2363,14 +2363,138 @@ public def verify (ws : Workspace) (args : List String) : IO UInt32 := do
     IO.eprintln s!"error: lake usage-imports verify: {e}"
     return 2
 
+/-- The writer of `apply` (`python3 -c applyScript apply PLAN JOURNAL` and `rollback JOURNAL`). `apply` reads PLAN, a
+JSON array of `{"target", "staged"}`: each target, a regular file, gets the bytes of its staged file. For each target
+it creates a temporary file in the target's directory under a name no file has (`O_CREAT|O_EXCL|O_NOFOLLOW`, so it
+neither replaces a file nor follows a link), writes the new bytes, gives it the target's mode and, where permitted,
+its owner, and syncs it. Only then does it write JOURNAL (exclusive create, synced): each target's original bytes,
+mode, owner and temporary file, and the digest of its new bytes. Then it renames each temporary file over its target,
+syncs the directories and removes JOURNAL. A failed rename rolls the tree back at once. `rollback` puts each target
+of JOURNAL back to its original bytes, mode and owner, removes each temporary file of JOURNAL that still holds the new
+bytes, removes JOURNAL, and prints how many targets it put back. -/
+def applyScript : String := "import base64, hashlib, json, os, stat, sys
+def fsync_dir(d):
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+def write_new(target, data, mode, uid, gid):
+    d, b = os.path.split(target)
+    n = 0
+    while True:
+        tmp = os.path.join(d, '.%s.usage-imports-apply.%d.%d' % (b, os.getpid(), n))
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            break
+        except FileExistsError:
+            n += 1
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fchmod(fd, mode)
+        try:
+            os.fchown(fd, uid, gid)
+        except PermissionError:
+            pass
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        os.unlink(tmp)
+        raise
+    os.close(fd)
+    return tmp
+def read_regular(p):
+    st = os.lstat(p)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit('%s is not a regular file' % p)
+    with open(p, 'rb') as f:
+        return st, f.read()
+def rollback(journal):
+    with open(journal) as f:
+        entries = json.load(f)
+    put_back = 0
+    for e in entries:
+        orig = base64.b64decode(e['original'])
+        try:
+            _, cur = read_regular(e['target'])
+        except (OSError, SystemExit):
+            cur = None
+        if cur != orig:
+            tmp = write_new(e['target'], orig, e['mode'], e['uid'], e['gid'])
+            os.replace(tmp, e['target'])
+            put_back += 1
+        try:
+            _, left = read_regular(e['temp'])
+            if hashlib.sha256(left).hexdigest() == e['new']:
+                os.unlink(e['temp'])
+        except (OSError, SystemExit):
+            pass
+    for d in sorted({os.path.dirname(e['target']) for e in entries}):
+        fsync_dir(d)
+    os.unlink(journal)
+    fsync_dir(os.path.dirname(os.path.abspath(journal)))
+    return put_back
+if sys.argv[1] == 'rollback':
+    print(rollback(sys.argv[2]))
+    sys.exit(0)
+with open(sys.argv[2]) as f:
+    plan = json.load(f)
+journal = sys.argv[3]
+entries = []
+try:
+    for p in plan:
+        st, orig = read_regular(p['target'])
+        with open(p['staged'], 'rb') as f:
+            new = f.read()
+        mode = stat.S_IMODE(st.st_mode)
+        tmp = write_new(p['target'], new, mode, st.st_uid, st.st_gid)
+        entries.append({'target': p['target'], 'temp': tmp, 'mode': mode, 'uid': st.st_uid, 'gid': st.st_gid,
+                        'original': base64.b64encode(orig).decode(), 'new': hashlib.sha256(new).hexdigest()})
+    fd = os.open(journal, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, json.dumps(entries).encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    fsync_dir(os.path.dirname(os.path.abspath(journal)))
+except BaseException:
+    for e in entries:
+        os.unlink(e['temp'])
+    raise
+try:
+    for e in entries:
+        os.replace(e['temp'], e['target'])
+    for d in sorted({os.path.dirname(e['target']) for e in entries}):
+        fsync_dir(d)
+except BaseException as err:
+    rollback(journal)
+    raise SystemExit('a rename failed, so every target was put back: %s' % err)
+os.unlink(journal)
+fsync_dir(os.path.dirname(os.path.abspath(journal)))
+"
+
 /-- `lake usage-imports apply --verification <verify.json>` (`INTERFACE.md`, section `apply`): writes the patch of every
 verified row of the output of `verify`, and nothing else, all or none. First every file the verification records as
 an input must have its recorded digest; each patch must apply to the source `verify` edited (its `before` digest) and
-give the source it built (its `after` digest); and each target must be writable. Then each new source goes to a
-temporary file beside its target; only when all exist are they renamed over the targets, and a failed rename puts
-back every original. Each target is read back after: what was certified is what the file must hold. A verification
-with errors certifies no edit. -/
+give the source it built (its `after` digest); and each target must be writable. Then `applyScript` writes them, with
+a journal (`<verify.json>.journal`) of the originals, which a run that finds it rolls the tree back from. Each target
+is read back after: what was certified is what the file must hold. A verification with errors certifies no edit. -/
 def runApply (path : FilePath) : IO UInt32 := do
+  let journal : FilePath := ⟨path.toString ++ ".journal"⟩
+  let helper (args : Array String) : IO IO.Process.Output := do
+    match ← (IO.Process.output { cmd := "python3", args := #["-c", applyScript] ++ args }).toBaseIO with
+    | .ok o => pure o
+    | .error e => throw <| IO.userError s!"cannot run python3, which writes the patches: {e}"
+  -- An earlier apply of this verification stopped between its renames: the tree goes back to the originals first
+  if ← journal.pathExists then
+    let o ← helper #["rollback", journal.toString]
+    unless o.exitCode == 0 do
+      throw <| IO.userError s!"an earlier apply of {path} stopped part way (its journal {journal} is there), and \
+        putting the originals back failed: {o.stderr}"
+    throw <| IO.userError s!"an earlier apply of {path} stopped part way: its journal {journal} put \
+      {o.stdout.trimAscii.copy} files back to their originals, so the tree is as `verify` read it; run apply again"
   let v ← readJsonFile "verification" path
   let ex {α : Type} (e : Except String α) : IO α := IO.ofExcept e
   unless (← ex ((field v "version").bind (·.getNat?))) == 1 do
@@ -2415,25 +2539,24 @@ def runApply (path : FilePath) : IO UInt32 := do
     | .ok _ => pure ()
     | .error e => throw <| IO.userError s!"{fp} cannot be written: {e}"
     edits := edits.push (fp, src, out)
-  let tmpOf (fp : FilePath) : FilePath :=
-    (fp.parent.getD ⟨"."⟩) / s!".{(fp.fileName.getD "source")}.usage-imports-apply"
-  let removeTemps : IO Unit := do
-    for (fp, _, _) in edits do
-      discard <| (IO.FS.removeFile (tmpOf fp)).toBaseIO
-  for (fp, _, out) in edits do
-    match ← (IO.FS.writeBinFile (tmpOf fp) out).toBaseIO with
-    | .ok _ => pure ()
-    | .error e =>
-      removeTemps
-      throw <| IO.userError s!"cannot write the new source of {fp} beside it, so nothing was written: {e}"
-  let mut renamed : Array (FilePath × ByteArray) := #[]
-  for (fp, src, _) in edits do
-    match ← (IO.FS.rename (tmpOf fp) fp).toBaseIO with
-    | .ok _ => renamed := renamed.push (fp, src)
-    | .error e =>
-      for (done, orig) in renamed do IO.FS.writeBinFile done orig
-      removeTemps
-      throw <| IO.userError s!"cannot rename the new source of {fp} over it, so every original was put back: {e}"
+  -- The new sources, staged outside the tree, and written by `applyScript`
+  let stage ← IO.FS.createTempDir
+  try
+    let mut plan : Array Json := #[]
+    for h : i in [0:edits.size] do
+      let (fp, _, out) := edits[i]
+      let staged := stage / s!"{i}"
+      IO.FS.writeBinFile staged out
+      plan := plan.push <| Json.mkObj [("target", .str fp.toString), ("staged", .str staged.toString)]
+    IO.FS.writeFile (stage / "plan.json") (Json.arr plan).compress
+    let o ← helper #["apply", (stage / "plan.json").toString, journal.toString]
+    unless o.exitCode == 0 do
+      let journalLeft ← journal.pathExists
+      let left := if journalLeft then
+        s!"; its journal {journal} is there, so apply again puts the originals back" else ""
+      throw <| IO.userError s!"writing the patches failed (exit {o.exitCode}){left}: {o.stderr.trimAscii.copy}"
+  finally
+    IO.FS.removeDirAll stage
   for (fp, _, out) in edits do
     let back ← IO.FS.readBinFile fp
     unless back == out do
