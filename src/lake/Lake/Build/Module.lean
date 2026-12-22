@@ -3266,7 +3266,7 @@ inductive SkipOrBuildResult (α : Type) where
 `ContentHashes`. -/
 def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
     (depTrace : BuildTrace) (cacheWith? : Option Bool) (requireRecord : Bool) (line? : Option ModuleLine)
-    (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → JobM α) :
+    (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → JobM α) (checked : IO.Ref Bool) :
     JobM (SkipOrBuildResult α) := do
   let env ← getLakeEnv
   if env.usageCutoff && !env.usageCutoffKeep then
@@ -3281,6 +3281,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     if indexed then
       if let some (arts, remote?) ← timedStep mod.name "sob.indexLookup" <|
           mod.restoreFromUsageIndex? presetup depTrace decided.2.importArts hashes requireRecord line? then
+        checked.set true
         return .kept arts remote?
     build (some decided)
   -- Without a verdict of its own, the lookup's setup still goes to the compile
@@ -3299,6 +3300,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
       mod.restoreMissingSidecars data.depHash descrs.olean.hash
   let setup ← timedStep mod.name "sob.setup" <| mkModuleSetup mod presetup
   -- The trace's log is what a skip replays: the records must be of the compile that logged it
+  checked.set true
   let verdict ← timedStep mod.name "sob.verdict" <| mod.usageVerdict presetup setup.importArts hashes data.log
   -- The decision, and the importees whose records it took
   if ← logsUsageCutoffRecords then
@@ -3353,17 +3355,21 @@ applies, and what the module's decision read (`ContentHashes`), and handles its 
 `cacheWith? = some useLocalFile`, the outputs a keep returns are in the cache: kept ones were checked while saving
 them (`recacheOutputArtifacts?`), and restored ones come from it.
 
-Then, if usage cutoff can apply to the module, gives the thread's empty memory pages back
-(`Lean.ModuleUsage.releaseThreadMemory`): a decision makes many short-lived maps and arrays, and the thread that made
-them may wait long before it allocates again, while the build's task pool adds a thread for each blocking wait.
+Then, if usage cutoff can apply to the module and a decision checked it (a verdict, or a restore from the usage index),
+gives the thread's empty memory pages back (`Lean.ModuleUsage.releaseThreadMemory`): a decision makes many short-lived
+maps and arrays, and the thread that made them may wait long before it allocates again, while the build's task pool
+adds a thread for each blocking wait. A module with nothing to check (no trace, no index entry) made none, and the
+release, which walks the process's pages, would cost more than it gives back.
 -/
 def Module.skipOrBuild (mod : Module) (presetup : ModulePreSetup) (savedTrace : SavedTrace)
     (depTrace : BuildTrace) (cacheWith? : Option Bool)
     (compile : Option (UsageVerdict × ModuleSetup) → Option ContentHashes → JobM α)
     (requireRecord := false) (line? : Option ModuleLine := none) :
     JobM (SkipOrBuildResult α) := do
-  let result ← mod.skipOrBuildCore presetup savedTrace depTrace cacheWith? requireRecord line? compile
-  if ← mod.usageIndexApplies then timedStep mod.name "sob.release" ModuleUsage.releaseThreadMemory
+  let checked ← IO.mkRef false
+  let result ← mod.skipOrBuildCore presetup savedTrace depTrace cacheWith? requireRecord line? compile checked
+  if (← checked.get) && (← mod.usageIndexApplies) then
+    timedStep mod.name "sob.release" ModuleUsage.releaseThreadMemory
   return result
 
 section RemoteExec
