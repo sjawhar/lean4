@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 source ../common.sh
 
-# `lake usage-imports`: the imports each module's usage records show it can drop, decided jointly over the header graph
-# (INTERFACE.md at the repository root). Lake builds the fixture with the usage cutoff on; fixture.py writes the
-# manifests from the records it packed, and checks the reports.
+# `lake usage-imports`: the imports each module's usage records show it can drop, decided jointly over the header graph,
+# and their verification by building (INTERFACE.md at the repository root). Lake builds the fixture with the usage
+# cutoff on; fixture.py writes the manifests from the records it packed, and checks the reports.
 
 ./clean.sh
 mkdir work
@@ -14,8 +14,11 @@ export LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
 PY="${PYTHON:-python3}"
 FIX="$PY ../fixture.py"
 
-mkdir T
-printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+mkdir T R N
+# T: the test's fixtures; R: the red team's (usage-imports-order-redteam.md); N: its native initializer, precompiled
+printf 'name = "p"\ndefaultTargets = ["T", "R", "N"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+printf '[[lean_lib]]\nname = "R"\nglobs = ["R.+"]\n[[lean_lib]]\nname = "N"\nglobs = ["N.+"]\n' >> lakefile.toml
+printf 'precompileModules = true\n' >> lakefile.toml
 printf 'def x : Nat := 1\n' > T/X.lean
 printf 'def y : Nat := 4\n' > T/Y.lean
 printf 'import T.X\ndef a : Nat := 2\n' > T/A.lean
@@ -163,6 +166,227 @@ run_meta do
   let p ← getInstancePriority? `reclassified
   unless p == some 100 do throwError "instance priority changed: {p}"
 EOF
+# What the order filter allows and the gate refuses (INTERFACE.md, section `verify`): T.GateImports checks its own
+# header, which no record shows, so dropping its unread import of T.GateY fails its build; T.GateCount turns the count
+# of its imported modules into a definition, so the same drop builds and changes its `.olean`
+printf 'def gx : Nat := 1\n' > T/GateX.lean
+printf 'def gy : Nat := 2\n' > T/GateY.lean
+cat > T/GateImports.lean <<'EOF'
+import Lean
+import T.GateX
+import T.GateY
+open Lean Elab Command in
+run_cmd do
+  unless (← getEnv).imports.any (·.module == `T.GateY) do throwError "T.GateY is not a direct import"
+example : gx = 1 := rfl
+EOF
+cat > T/GateCount.lean <<'EOF'
+import Lean
+import T.GateX
+import T.GateY
+open Lean Elab Command in
+run_cmd do
+  let n := (← getEnv).allImportedModuleNames.size
+  elabCommand (← `(def gateCount : Nat := $(quote n)))
+example : gx = 1 := rfl
+EOF
+# A replacement the gate refuses: T.ReplUse reads RC's instances through the umbrella, which imports T.RP2 before
+# T.RP1, so rp1, the last, is chosen; its replacement imports both in name order, and rp2 is chosen
+printf 'class RC where\n  v : Nat\n' > T/RC.lean
+printf 'import T.RC\ninstance rp1 : RC := ⟨1⟩\n' > T/RP1.lean
+printf 'import T.RC\ninstance rp2 : RC := ⟨2⟩\n' > T/RP2.lean
+printf 'import T.RP2\nimport T.RP1\ndef rumb : Nat := 0\n' > T/RUmb.lean
+printf 'import T.RUmb\nimport T.GateY\nexample : RC.v = 1 := rfl\n' > T/ReplUse.lean
+# A build that does not repeat (the determinism control): T.Stamp, which imports the edited T.StampEdit, defines the
+# time of its compile
+printf 'def sb : Nat := 1\n' > T/StampBase.lean
+printf 'import T.StampBase\nimport T.GateY\ndef se : Nat := sb\n' > T/StampEdit.lean
+cat > T/Stamp.lean <<'EOF'
+import Lean
+import T.StampEdit
+open Lean Elab Command in
+run_cmd do
+  let t ← IO.monoNanosNow
+  elabCommand (← `(def stamp : Nat := $(quote t)))
+example : se = 1 := rfl
+EOF
+# The red team's 23 readers (usage-imports-order-redteam.md, H1 to H23), each of whose original proposals reversed the
+# order of two providers. rt LIB CASE BASE A B USE: LIB.<CASE>Base holds BASE, <CASE>A and <CASE>B import it and hold A
+# and B, the umbrella imports B then A and holds a mark, and the reader imports Lean, A, B and the umbrella, holds USE
+# and reads the mark
+rt() {
+  printf '%s\n' "$3" > "$1/$2Base.lean"
+  printf 'import %s.%sBase\n%s\n' "$1" "$2" "$4" > "$1/$2A.lean"
+  printf 'import %s.%sBase\n%s\n' "$1" "$2" "$5" > "$1/$2B.lean"
+  printf 'import %s.%sB\nimport %s.%sA\ndef %sMark : Nat := 0\n' "$1" "$2" "$1" "$2" "$2" > "$1/$2Umb.lean"
+  printf 'import Lean\nimport %s.%sA\nimport %s.%sB\nimport %s.%sUmb\n%s\nexample : %sMark = 0 := rfl\n' \
+    "$1" "$2" "$1" "$2" "$1" "$2" "$6" "$2" > "$1/$2Use.lean"
+}
+rt R Priority 'class PClass where
+  v : Nat
+@[instance_reducible] def pInst : PClass := ⟨7⟩' 'attribute [instance 100] pInst' 'attribute [instance 200] pInst' \
+'open Lean Meta in
+run_meta do
+  let p ← getInstancePriority? `pInst
+  unless p == some 200 do throwError "priority changed: {p}"'
+rt R AttrKind 'import Lean
+class KClass where
+  val : Nat
+@[instance_reducible] def kInst : KClass := ⟨7⟩' \
+'open Lean Meta in
+run_meta instanceExtension.addEntry (← getEnv) {keys := #[.const `KClass 0], val := mkConst `kInst, priority := 100, globalName? := some `kInst, synthOrder := #[], attrKind := .global} |> setEnv' \
+'open Lean Meta in
+run_meta instanceExtension.addEntry (← getEnv) {keys := #[.const `KClass 0], val := mkConst `kInst, priority := 100, globalName? := some `kInst, synthOrder := #[], attrKind := .scoped} |> setEnv' \
+'open Lean Meta in
+run_meta do
+  let p ← getInstanceAttrKind? `kInst
+  unless p == some .scoped do throwError "instance attribute kind changed"'
+rt R Reducibility 'import Lean
+def redTarget : Nat := 7' 'open Lean in
+run_meta setReducibilityStatus `redTarget .reducible' 'open Lean in
+run_meta setReducibilityStatus `redTarget .irreducible' 'open Lean in
+run_meta do
+  let s ← getReducibilityStatus `redTarget
+  unless s == .irreducible do throwError "reducibility changed: {repr s}"'
+rt R Univ 'import Lean
+class UClass.{u,v} (α : Type u) (β : Type v) where
+  val : Nat' 'attribute [univ_out_params u] UClass' 'attribute [univ_out_params v] UClass' 'open Lean in
+run_meta do
+  let p := getOutLevelParamPositions? (← getEnv) `UClass
+  unless p == some #[1] do throwError "universe positions changed: {p}"'
+rt R OutParams 'import Lean
+axiom OutC : Type → Type → Prop' 'open Lean in
+run_meta modifyEnv fun e => classExtension.addEntry (log := .decl `OutC) e {name := `OutC, outParams := #[0], outLevelParams := #[]}' \
+'open Lean in
+run_meta modifyEnv fun e => classExtension.addEntry (log := .decl `OutC) e {name := `OutC, outParams := #[1], outLevelParams := #[]}' \
+'open Lean in
+run_meta do
+  let p := getOutParamPositions? (← getEnv) `OutC
+  unless p == some #[1] do throwError "out positions changed: {p}"'
+rt R CSimp 'import Lean
+def cFrom : Nat := 7
+def cToA : Nat := 7
+def cToB : Nat := 7' '@[csimp] theorem cEqA : cFrom = cToA := rfl' '@[csimp] theorem cEqB : cFrom = cToB := rfl' \
+'open Lean Compiler in
+run_meta do
+  let p ← CSimp.replaceConstant? (← getEnv) (mkConst `cFrom)
+  unless p == some (mkConst `cToB) do throwError "csimp replacement changed: {p}"'
+rt R Hints 'import Lean
+def hTarget : Nat := 0' '@[unification_hint] def hA (x : Nat) := hTarget = x' \
+'@[unification_hint] def hB (x : Nat) := hTarget = x' 'open Lean Meta in
+run_meta do
+  let s := unificationHintExtension.getState (← getEnv)
+  let p ← s.discrTree.getMatch (mkConst `hTarget)
+  unless p == #[`hA, `hB] do throwError "hint order: {p}"'
+rt R Pass 'import Lean' 'open Lean Compiler LCNF in
+@[cpass] meta def passA : PassInstaller := PassInstaller.installAtEnd .base {phase := .base, name := `redPassA, run := pure}' \
+'open Lean Compiler LCNF in
+@[cpass] meta def passB : PassInstaller := PassInstaller.installAtEnd .base {phase := .base, name := `redPassB, run := pure}' \
+'open Lean Compiler LCNF in
+run_meta do
+  let p := (← getPassManager).basePasses.map (·.name) |>.filter (fun n => n == `redPassA || n == `redPassB)
+  unless p == #[`redPassA, `redPassB] do throwError "pass order changed: {p}"'
+rt R Folder 'import Lean
+@[noinline] def foldTarget (n : Nat) : Nat := n' 'open Lean Compiler LCNF Simp ConstantFold in
+meta def folderA : Folder := fun _ => return some (.lit (.nat 1))
+open Lean Compiler LCNF Simp ConstantFold in
+run_meta registerFolder `foldTarget `folderA' 'open Lean Compiler LCNF Simp ConstantFold in
+meta def folderB : Folder := fun _ => return some (.lit (.nat 2))
+open Lean Compiler LCNF Simp ConstantFold in
+run_meta registerFolder `foldTarget `folderB' '#eval (do
+  unless foldTarget 0 == 2 do throw (IO.userError "constant folder changed") : IO Unit)'
+rt R Matcher 'import Lean
+def realMatch (n : Nat) : Nat := match n with
+  | 0 => 0
+  | n+1 => n' 'open Lean Meta in
+run_meta do
+  let some info ← getMatcherInfo? `realMatch.match_1 | throwError "missing matcher"
+  Match.addMatcherInfo `realMatch.match_1 {info with overlaps := {}}' 'open Lean Meta in
+run_meta do
+  let some info ← getMatcherInfo? `realMatch.match_1 | throwError "missing matcher"
+  Match.addMatcherInfo `realMatch.match_1 {info with overlaps := info.overlaps.insert 0 1}' 'open Lean Meta in
+run_meta do
+  let some info ← getMatcherInfo? `realMatch.match_1 | throwError "missing matcher"
+  let p := info.overlaps.overlapping 1
+  unless p == #[0] do throwError "matcher metadata changed: {p}"'
+rt R DupDoc 'import Lean' '/-- first doc -/
+theorem dupDoc : True := trivial' '/-- second doc -/
+theorem dupDoc : True := trivial' 'open Lean in
+run_meta do
+  let p ← findDocString? (← getEnv) `dupDoc
+  unless p == some "first doc" do throwError "docstring changed: {p}"'
+rt R DupRange 'import Lean' 'theorem dupRange : True := trivial' '
+
+
+
+theorem dupRange : True := trivial' 'open Lean in
+run_meta do
+  let some p ← findDeclarationRanges? `dupRange | throwError "missing ranges"
+  unless p.range.pos.line == 2 do throwError "range changed: {p.range.pos.line}"'
+rt R DupTag 'import Lean' '@[coe_decl] theorem dupTag : True := trivial' 'theorem dupTag : True := trivial' \
+'open Lean Meta in
+run_meta do
+  unless isCoeDecl (← getEnv) `dupTag do throwError "declaration tag changed"'
+rt R DupImpl 'import Lean
+theorem proofImplA : True := trivial
+theorem proofImplB : True := trivial' '@[implemented_by proofImplA] theorem dupImpl : True := trivial' \
+'@[implemented_by proofImplB] theorem dupImpl : True := trivial' 'open Lean Compiler in
+run_meta do
+  let p := getImplementedBy? (← getEnv) `dupImpl
+  unless p == some `proofImplA do throwError "implemented_by changed: {p}"'
+rt R DupExtern 'import Lean' '@[extern "redteam_a"] theorem dupExtern : True := trivial' \
+'@[extern "redteam_b"] theorem dupExtern : True := trivial' 'open Lean in
+run_meta do
+  let p := getExternNameFor (← getEnv) `all `dupExtern
+  unless p == some "redteam_a" do throwError "extern changed: {p}"'
+rt R DupEnum 'import Lean
+open Lean in
+initialize redEnum : EnumAttributes Bool ← registerEnumAttributes [(`red_enum_a, "a", true), (`red_enum_b, "b", false)]' \
+'@[red_enum_a] theorem dupEnum : True := trivial' '@[red_enum_b] theorem dupEnum : True := trivial' 'open Lean in
+run_meta do
+  let p := redEnum.getValue (← getEnv) `dupEnum
+  unless p == some true do throwError "enum attribute changed: {p}"'
+rt R KernelWinner 'import Lean
+theorem proofA : True := trivial
+theorem proofB : True := trivial' 'theorem dupProof : True := proofA' 'theorem dupProof : True := proofB' \
+'open Lean in
+run_meta do
+  let ci ← getConstInfo `dupProof
+  let p := (ci.value? (allowOpaque := true)).map (·.constName!)
+  unless p == some `proofB do throwError "kernel theorem provider changed: {p}"'
+rt R ModuleOrder 'import Lean' 'def moduleA : Nat := 1' 'def moduleB : Nat := 2' 'open Lean in
+run_meta do
+  let p := (← getEnv).allImportedModuleNames.filter (fun n => n == `R.ModuleOrderA || n == `R.ModuleOrderB)
+  unless p == #[`R.ModuleOrderA, `R.ModuleOrderB] do throwError "module order changed: {p}"'
+rt R ModuleIndex 'import Lean' 'def indexA : Nat := 1' 'def indexB : Nat := 2' 'open Lean in
+run_meta do
+  let e ← getEnv
+  let some a := e.getModuleIdx? `R.ModuleIndexA | throwError "missing A"
+  let some b := e.getModuleIdx? `R.ModuleIndexB | throwError "missing B"
+  unless a.toNat < b.toNat do throwError "module index order changed: {a}, {b}"'
+rt R DeclIndex 'import Lean' 'def declIndexA : Nat := 1' 'def declIndexB : Nat := 2' 'open Lean in
+run_meta do
+  let e ← getEnv
+  let some a := e.getModuleIdxFor? `declIndexA | throwError "missing A"
+  let some b := e.getModuleIdxFor? `declIndexB | throwError "missing B"
+  unless a.toNat < b.toNat do throwError "declaration module index changed: {a}, {b}"'
+rt R DirectImports 'import Lean' 'def importA : Nat := 1' 'def importB : Nat := 2' 'open Lean in
+run_meta do
+  let p := (← getEnv).imports.map (·.module)
+  unless p.contains `R.DirectImportsA do throwError "direct header changed"'
+rt N NativeInit 'import Lean
+builtin_initialize nativeRef : IO.Ref Nat ← IO.mkRef 0' 'builtin_initialize nativeRef.set 1' \
+'builtin_initialize nativeRef.set 2' 'open Lean Elab Command in
+run_cmd do
+  let n ← liftIO nativeRef.get
+  unless n == 2 do throwError "native builtin initializer order changed: {n}"'
+rt R Indirect 'import Lean
+def indirectTarget : Nat := 0' 'open Lean in
+run_meta recordIndirectModUse "redteam" `indirectTarget' 'open Lean in
+run_meta recordIndirectModUse "redteam" `indirectTarget' 'open Lean in
+run_meta do
+  let p ← indirectExtraModUses (← getEnv) `indirectTarget
+  unless p == #[`R.IndirectA, `R.IndirectB] do throwError "indirect provider order changed: {p}"'
 test_run build
 
 ALL="T.X T.Y T.A T.B T.Clean T.Unused T.Overlap T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down"
@@ -180,24 +404,25 @@ for c in 0 1 2 3; do
 done
 RS="--readsets rs0.json --readsets rs1.json --readsets rs2.json --readsets rs3.json"
 
-# Every legacy module analyzed: findings
+# Every legacy module analyzed: findings. Plain removals keep every discovery order; T.Overlap drops one of its two
+# carriers of T.X (the last), and its replacement imports T.X itself, which frees T.A of T.X in turn
 test_cmd $FIX manifest all.json "$LEGACY" $ALL
 test_cmd $FIX pin all.json T.Pin T.X 'CI selects its theorems'
 test_status 1 usage-imports analyze --manifest all.json $RS --out all-report.json
 test_cmd $FIX expect all-report.json findings 17 \
   'T.X' 'T.Y' 'T.Nota' 'T.Cls' \
-  'T.A remove=T.X' \
+  'T.A keep=T.X/T.X/consumer/T.Overlap replace=-T.X' \
   'T.B remove=T.X' \
   'T.Clean keep=T.X/T.X/read' \
   'T.Unused remove=T.Y keep=T.X/T.X/read,Std.Data.HashMap/Std.Data.HashMap/*' \
-  'T.Overlap remove=T.A,T.B add=T.X<T.A+T.B' \
+  'T.Overlap remove=T.B keep=T.A/T.X/read replace=-T.A,+T.X<T.A' \
   'T.UseNota remove=T.Y keep=T.Nota/T.Nota/read' \
   'T.Inst keep=T.Cls/T.Cls/read' \
   'T.UseInst remove=T.Cls,T.Y keep=T.Inst/T.Inst/read' \
   'T.Reexp remove=T.Y keep=T.X/T.X/consumer/T.Down' \
   'T.Down keep=T.Reexp/T.Reexp/read' \
-  'T.UsePub remove=T.MPub,T.Y add=T.MBase<T.MPub' \
-  'T.UsePriv remove=T.MPriv,T.Y add=T.MBase2<T.MPriv' \
+  'T.UsePub remove=T.Y keep=T.MPub/T.MBase/read replace=-T.MPub,+T.MBase<T.MPub' \
+  'T.UsePriv remove=T.Y keep=T.MPriv/T.MBase2/read replace=-T.MPriv,+T.MBase2<T.MPriv' \
   'T.Pin remove=T.Y pinned=T.X'
 
 # --report-only: the same report, byte for byte, and exit 0 for findings
@@ -209,8 +434,8 @@ rc=0
 "$LAKE" usage-imports analyze --manifest all.json $RS --out all-report-strict.json 2> findings.err || rc=$?
 cat findings.err
 test_exp "$rc" = 1
-test_cmd grep -F 'usage-imports analyze: T.Overlap: remove import T.A' findings.err
-test_cmd grep -F 'usage-imports analyze: T.Overlap: add import T.X' findings.err
+test_cmd grep -F 'usage-imports analyze: T.Overlap: remove import T.B' findings.err
+test_cmd grep -F 'usage-imports analyze: T.Overlap: replace: add import T.X' findings.err
 test_cmd grep -F 'usage-imports analyze: T.Unused: remove import T.Y' findings.err
 test_cmd cmp all-report-strict.json all-report-only.json
 rc=0
@@ -390,13 +615,14 @@ test_status 0 usage-imports project --manifest chunk7.json --out rs7.json
 test_cmd $FIX manifest hdr.json T.A T.X T.A T.HeaderConsumer
 test_status 0 usage-imports analyze --manifest hdr.json --readsets rs7.json --out hdr-report.json
 test_cmd $FIX expect hdr-report.json clean 1 'T.A unchanged=yes keep=T.X/T.X/unchanged'
-# P1-3: removing T.PickA and T.PickB would reverse the order of Pick's providers, so T.PickConsumer's edit is refused
+# P1-3: removing T.PickA would reverse the order of Pick's providers, so the order filter keeps it; dropping T.PickB,
+# which the umbrella reaches right after T.PickA, keeps every order
 test_cmd $FIX chunk chunk8.json T.Pick T.PickA T.PickB T.PickUmbrella T.PickConsumer
 test_status 0 usage-imports project --manifest chunk8.json --out rs8.json
 test_cmd $FIX manifest pick.json T.PickConsumer T.Pick T.PickA T.PickB T.PickUmbrella T.PickConsumer
-test_status 0 usage-imports analyze --manifest pick.json --readsets rs8.json --out pick-report.json
-test_cmd $FIX expect pick-report.json clean 1 \
-  'T.PickConsumer unchanged=yes keep=T.PickA/T.PickA/unchanged,T.PickB/T.PickB/unchanged,T.PickUmbrella/T.PickUmbrella/unchanged'
+test_status 1 usage-imports analyze --manifest pick.json --readsets rs8.json --out pick-report.json
+test_cmd $FIX expect pick-report.json findings 1 \
+  'T.PickConsumer remove=T.PickB keep=T.PickA/T.PickA/order/T.PickConsumer,T.PickUmbrella/T.PickUmbrella/read'
 
 # An incomplete reader freezes every module of its closure and keeps its own imports (review-usage-imports-r2.md R2-1):
 # T.HeaderConsumer's record, incomplete, without its header observation, still keeps T.A's import of T.X (input A), and
@@ -430,7 +656,7 @@ for c in foreign:T.HeaderConsumer outside:T.A; do
   test_cmd $FIX errors "hdr-${c%%:*}-ro.json" "${c#*:}" 'header'
 done
 
-# Attribution: T.Pick2Consumer's reorder freezes T.Pick2Consumer, and not T.PickSide, whose edit moves no provider
+# T.Pick2Consumer keeps T.PickA for the order, and T.PickSide's own unused import of T.Y moves nothing
 test_cmd $FIX chunk chunk9.json T.PickSide T.Pick2Consumer
 test_status 0 usage-imports project --manifest chunk9.json --out rs9.json
 test_cmd $FIX manifest pick2.json T.Pick2Consumer,T.PickSide \
@@ -438,35 +664,36 @@ test_cmd $FIX manifest pick2.json T.Pick2Consumer,T.PickSide \
 test_status 1 usage-imports analyze --manifest pick2.json --readsets rs8.json --readsets rs-xy.json \
   --readsets rs9.json --out pick2-report.json
 test_cmd $FIX expect pick2-report.json findings 2 \
-  'T.Pick2Consumer unchanged=yes keep=T.PickA/T.PickA/unchanged,T.PickB/T.PickB/unchanged,T.PickUmbrella/T.PickUmbrella/unchanged,T.PickSide/T.PickSide/unchanged' \
+  'T.Pick2Consumer remove=T.PickB keep=T.PickA/T.PickA/order/T.Pick2Consumer,T.PickUmbrella/T.PickUmbrella/read,T.PickSide/T.PickSide/read' \
   'T.PickSide remove=T.Y keep=T.X/T.X/read'
-# Order-free: reversing the providers of the namespace Foo does not freeze T.NsUse's edit
+# No read is order-free (INTERFACE.md, Revision 17): T.NsUse's drop of T.NsA would reverse the providers of the
+# namespace Foo, which only a lookup reads; the order filter keeps it all the same
 test_cmd $FIX chunk chunk10.json T.NsA T.NsB T.NsUmb T.NsUse
 test_status 0 usage-imports project --manifest chunk10.json --out rs10.json
 test_cmd $FIX hasscope rs10.json T.NsUse Foo
 test_cmd $FIX manifest ns.json T.NsUse T.NsA T.NsB T.NsUmb T.NsUse
-test_status 1 usage-imports analyze --manifest ns.json --readsets rs10.json --out ns-report.json
-test_cmd $FIX expect ns-report.json findings 1 'T.NsUse remove=T.NsA keep=T.NsUmb/T.NsUmb/read'
-# Not order-free: T.NsEnumUse reads namespacesExt's whole state, which enumerates; its edit, which would reverse the
-# providers of its two namespaces, is refused (review-usage-imports-r3.md R3-1)
+test_status 0 usage-imports analyze --manifest ns.json --readsets rs10.json --out ns-report.json
+test_cmd $FIX expect ns-report.json clean 1 'T.NsUse keep=T.NsA/T.NsA/order/T.NsUse,T.NsUmb/T.NsUmb/read'
+# T.NsEnumUse enumerates the namespaces (review-usage-imports-r3.md R3-1): its drop of T.NsEnumA would reverse its two
+# namespaces' providers and is refused; its drop of T.NsEnumB keeps every order
 test_cmd $FIX chunk chunk12.json T.NsEnumA T.NsEnumB T.NsEnumUmb T.NsEnumUse
 test_status 0 usage-imports project --manifest chunk12.json --out rs12.json
 test_cmd $FIX hasstate rs12.json T.NsEnumUse Lean.namespacesExt
 test_cmd $FIX manifest nsenum.json T.NsEnumUse T.NsEnumA T.NsEnumB T.NsEnumUmb T.NsEnumUse
-test_status 0 usage-imports analyze --manifest nsenum.json --readsets rs12.json --out nsenum-report.json
-test_cmd $FIX expect nsenum-report.json clean 1 \
-  'T.NsEnumUse unchanged=yes keep=T.NsEnumA/T.NsEnumA/unchanged,T.NsEnumB/T.NsEnumB/unchanged,T.NsEnumUmb/T.NsEnumUmb/unchanged,Lean/Lean/unchanged'
+test_status 1 usage-imports analyze --manifest nsenum.json --readsets rs12.json --out nsenum-report.json
+test_cmd $FIX expect nsenum-report.json findings 1 \
+  'T.NsEnumUse remove=T.NsEnumB keep=Lean/Lean/*,T.NsEnumA/T.NsEnumA/order/T.NsEnumUse,T.NsEnumUmb/T.NsEnumUmb/read'
 
-# Revision 17 (review-usage-imports-r4.md R4-1): a name read by name is exempt from the order check only when one
-# module provides it. T.PriorityUse's `reclassified` has three providers (T.PBase declares it, T.PA and T.PB give it a
-# priority), and its edit, which would reverse T.PA and T.PB, is refused; T.PriorityOne's has one besides its
-# declaring module, T.PA, which must stay in reach although nothing else of T.PA is read
+# A name read by name keeps each module that provides it in reach (review-usage-imports-r4.md R4-1): T.PriorityUse's
+# `reclassified` has three providers (T.PBase declares it, T.PA and T.PB give it a priority), its drop of T.PA would
+# reverse T.PA and T.PB and is refused, its drop of T.PB is not; T.PriorityOne's has one besides its declaring module,
+# T.PA, which stays although nothing else of T.PA is read
 test_cmd $FIX chunk chunk13.json T.PBase T.PA T.PB T.PUmb T.PriorityUse T.PriorityOne
 test_status 0 usage-imports project --manifest chunk13.json --out rs13.json
 test_cmd $FIX manifest prio.json T.PriorityUse,T.PriorityOne T.PBase T.PA T.PB T.PUmb T.PriorityUse T.PriorityOne
-test_status 0 usage-imports analyze --manifest prio.json --readsets rs13.json --out prio-report.json
-test_cmd $FIX expect prio-report.json clean 2 \
-  'T.PriorityUse unchanged=yes keep=T.PA/T.PA/unchanged,T.PB/T.PB/unchanged,T.PUmb/T.PUmb/unchanged,Lean/Lean/unchanged' \
+test_status 1 usage-imports analyze --manifest prio.json --readsets rs13.json --out prio-report.json
+test_cmd $FIX expect prio-report.json findings 2 \
+  'T.PriorityUse remove=T.PB keep=Lean/Lean/*,T.PA/T.PA/order/T.PriorityUse,T.PUmb/T.PUmb/read' \
   'T.PriorityOne keep=T.PA/T.PA/read,Lean/Lean/*'
 test_cmd $FIX named rs13.json T.PriorityUse reclassified T.PA,T.PB,T.PBase
 test_cmd $FIX named rs13.json T.PriorityOne reclassified T.PA,T.PBase
@@ -477,6 +704,50 @@ test_status 0 usage-imports project --manifest chunk6.json --out rs6.json
 test_cmd $FIX manifest dep.json T.UseDeprecated T.Deprecated T.UseDeprecated
 test_status 0 usage-imports analyze --manifest dep.json --readsets rs6.json --out dep-report.json
 test_cmd $FIX expect dep-report.json clean 1 'T.UseDeprecated keep=T.Deprecated/T.Deprecated/read,Lean/Lean/*'
+
+# The gate's cases (INTERFACE.md, section `verify`): the order filter proposes each drop of T.GateY, and T.ReplUse's
+# replacement imports the two providers of RC's instances in name order
+GATE="T.GateX T.GateY T.GateImports T.GateCount T.RC T.RP1 T.RP2 T.RUmb T.ReplUse"
+test_cmd $FIX chunk chunkG.json $GATE
+test_status 0 usage-imports project --manifest chunkG.json --out rsG.json
+test_cmd $FIX manifest g.json T.GateImports,T.GateCount,T.ReplUse $GATE
+test_status 1 usage-imports analyze --manifest g.json --readsets rsG.json --out g-report.json
+test_cmd $FIX expect g-report.json findings 3 \
+  'T.GateImports remove=T.GateY keep=Lean/Lean/*,T.GateX/T.GateX/read' \
+  'T.GateCount remove=T.GateY keep=Lean/Lean/*,T.GateX/T.GateX/read' \
+  'T.ReplUse remove=T.GateY keep=T.RUmb/*/read replace=-T.RUmb,+T.RP1<T.RUmb,+T.RP2<T.RUmb'
+STAMP="T.StampBase T.GateY T.StampEdit T.Stamp"
+test_cmd $FIX chunk chunkS.json $STAMP
+test_status 0 usage-imports project --manifest chunkS.json --out rsS.json
+test_cmd $FIX manifest stamp.json T.StampEdit $STAMP
+test_status 1 usage-imports analyze --manifest stamp.json --readsets rsS.json --out stamp-report.json
+test_cmd $FIX expect stamp-report.json findings 1 'T.StampEdit remove=T.GateY keep=T.StampBase/T.StampBase/read'
+
+# The red team's 23 readers (usage-imports-order-redteam.md): the order filter refuses each drop that would reverse
+# A and B, the one each original proposal made, and proposes the drops that keep every order: B, which the umbrella
+# reaches right after A, and Lean, which A reaches first (R.PriorityBase does not import Lean)
+RT="Priority AttrKind Reducibility Univ OutParams CSimp Hints Pass Folder Matcher DupDoc DupRange DupTag DupImpl"
+RT="$RT DupExtern DupEnum KernelWinner ModuleOrder ModuleIndex DeclIndex DirectImports Indirect"
+RTMODS="" RTUSE=""
+for c in $RT; do
+  for p in Base A B Umb Use; do RTMODS="$RTMODS R.$c$p"; done
+  RTUSE="$RTUSE,R.${c}Use"
+done
+for p in Base A B Umb Use; do RTMODS="$RTMODS N.NativeInit$p"; done
+RTUSE="${RTUSE#,},N.NativeInitUse"
+test_cmd $FIX chunk chunkR.json $RTMODS
+test_status 0 usage-imports project --manifest chunkR.json --out rsR.json
+test_cmd $FIX manifest rt.json "$RTUSE" $RTMODS
+test_status 1 usage-imports analyze --manifest rt.json --readsets rsR.json --out rt-report.json
+rows=('R.PriorityUse remove=R.PriorityB keep=Lean/Lean/*,R.PriorityA/R.PriorityA/order/R.PriorityUse,R.PriorityUmb/R.PriorityUmb/read')
+vrows=()
+for c in $RT NativeInit; do
+  l=R; [ "$c" = NativeInit ] && l=N
+  vrows+=("$l.${c}Use remove=verified")
+  [ "$c" = Priority ] && continue
+  rows+=("$l.${c}Use remove=Lean,$l.${c}B keep=$l.${c}A/$l.${c}A/order/$l.${c}Use,$l.${c}Umb/$l.${c}Umb/read")
+done
+test_cmd $FIX expect rt-report.json findings 23 "${rows[@]}"
 
 # Missing read set: chunk0 (T.Clean) is not projected
 test_status 2 usage-imports analyze --manifest all.json --readsets rs1.json --readsets rs2.json --readsets rs3.json \
@@ -525,3 +796,43 @@ test_cmd $FIX errors gained-report.json T.Top 'closure'
 # A bad argument is exit 2, never 1 (findings)
 test_status 2 usage-imports analyze --manifest all.json --no-such-option
 test_status 2 usage-imports frobnicate
+test_status 2 usage-imports verify --manifest all.json --out none.json
+test_status 2 usage-imports verify --manifest all.json --report all-report.json --out none.json --plant T.NotARow
+
+# `verify` (INTERFACE.md, section `verify`), after every `project`: its builds have the usage cutoff off, and each
+# compiles again what it compares. The modules of each manifest are its targets.
+targets() { for m in "$@"; do printf '+%s ' "$m"; done; }
+
+# Every proposal of the full report holds: the plain removals in the first round, the replacements in the second; the
+# sources are as they were after it, and the build repeats
+test_status 0 usage-imports verify --manifest all.json --report all-report.json --out all-verify.json $(targets $ALL)
+test_cmd $FIX vexpect all-verify.json verified 'T.X' 'T.Clean' 'T.Down' \
+  'T.A replace=verified' 'T.B remove=verified' 'T.Unused remove=verified' \
+  'T.Overlap remove=verified replace=verified' 'T.UseNota remove=verified' 'T.UseInst remove=verified' \
+  'T.Reexp remove=verified' 'T.UsePub remove=verified replace=verified' \
+  'T.UsePriv remove=verified replace=verified' 'T.Pin remove=verified' determinism=ok
+test_cmd grep -Fx 'import T.Y' T/Unused.lean
+test_cmd grep -Fx 'import T.A' T/Overlap.lean
+
+# The red team's 23 readers: every drop the order filter proposes holds
+test_status 0 usage-imports verify --manifest rt.json --report rt-report.json --out rt-verify.json $(targets $RTMODS)
+test_cmd $FIX vexpect rt-verify.json verified "${vrows[@]}" determinism=ok
+
+# What the filter proposes and the gate refuses: T.GateImports's build fails, T.GateCount's builds and its `.olean`
+# differs, and T.ReplUse's replacement fails while its plain removal holds
+test_status 1 usage-imports verify --manifest g.json --report g-report.json --out g-verify.json $(targets $GATE)
+test_cmd $FIX vexpect g-verify.json dropped 'T.GateImports remove=dropped' 'T.GateCount remove=dropped' \
+  'T.ReplUse remove=verified replace=dropped' determinism=ok
+test_cmd grep -F 'the outputs of T.GateImports differ (missing' g-verify.json
+test_cmd grep -F 'the outputs of T.GateCount differ (olean' g-verify.json
+
+# The planted-difference control: a declaration planted in T.Unused's edited source must drop its proposal
+test_status 1 usage-imports verify --manifest unused.json --report unused-report.json --out plant-verify.json \
+  --plant T.Unused $(targets T.X T.Y T.Unused)
+test_cmd $FIX vexpect plant-verify.json dropped 'T.Unused remove=dropped' plant=detected determinism=ok
+test_cmd_fails grep -F usageImportsPlanted T/Unused.lean
+
+# The determinism control: T.Stamp's compile writes its time, so its outputs do not repeat, and nothing verifies
+test_status 2 usage-imports verify --manifest stamp.json --report stamp-report.json --out stamp-verify.json \
+  $(targets $STAMP)
+test_cmd $FIX vexpect stamp-verify.json invalid 'T.StampEdit remove=dropped' determinism=differs:T.Stamp

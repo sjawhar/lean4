@@ -34,8 +34,15 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
       records and of the DIGESTS file. With `other`, the spec's `usage` digest is another record's. Prints the row.
   fixture.py expect REPORT STATUS ANALYZED [ROW...]
       Checks the report: its status, its analyzed count, that every name in it is a component array, and each ROW:
-      `MODULE [status=S] remove=A,B add=X<A+B,... keep=I/C/WHY[/CONSUMER],... pinned=P,...`, where an absent field
-      means empty (the row's status then follows from remove and add) and WHY `*` accepts any. Lists compare as sets.
+      `MODULE [status=S] remove=A,B replace=-C,+X<C+D,... keep=I/C/WHY[/CONSUMER],... pinned=P,...`, where an
+      absent field means empty (`replace` empty: no replacement; the row's status then follows from remove and
+      replace), `-C` drops C and `+X<C+D` adds X in place of C and D, and a carried C or a WHY `*` accepts any.
+      Lists compare as sets.
+  fixture.py vexpect VERIFICATION STATUS [ROW...]
+      Checks the output of `verify`: its version and status, that every digest in it is `<sha256>:<size>`, that its
+      rounds of removals come before its rounds of replacements, and each ROW: `MODULE remove=R replace=P` (each
+      `verified`, `dropped` or `none`; absent means `none`), `plant=detected`, `determinism=ok`, or
+      `determinism=differs:MODULE,...`.
   fixture.py errors REPORT MODULE TEXT
       Checks that the read sets or the report at REPORT have an error row of MODULE (`-`: of no module) whose reason
       contains TEXT.
@@ -190,18 +197,25 @@ def expect(argv):
             assert isinstance(p['reason'], str), p
         for n in r['remove']:
             dotted(n)
-        for a in r['add']:
-            dotted(a['import'])
-            [dotted(n) for n in a['replaces']]
+        rep = r['replace']
+        if rep is not None:
+            assert rep['remove'] or rep['add'], f'an empty replacement: {r}'
+            for n in rep['remove']:
+                dotted(n)
+            for a in rep['add']:
+                dotted(a['import'])
+                for n in a['replaces']:
+                    assert n in rep['remove'], f'{dotted(a["import"])} replaces an import it does not drop: {r}'
         for k in r['keep']:
             dotted(k['import'])
             dotted(k['carries'])
-            assert k['why'] in ('read', 'consumer', 'unrecorded', 'exported', 'unchanged'), k
-            assert (k['consumer'] is None) == (k['why'] != 'consumer'), k
+            assert k['why'] in ('read', 'consumer', 'unrecorded', 'exported', 'unchanged', 'order'), k
+            assert (k['consumer'] is None) == (k['why'] not in ('consumer', 'order')), k
             if k['consumer'] is not None:
                 dotted(k['consumer'])
-        names = [dotted(n) for n in r['remove']] + [dotted(a['import']) for a in r['add']] + \
-            [dotted(k['import']) for k in r['keep']]
+        names = [dotted(n) for n in r['remove']] + [dotted(k['import']) for k in r['keep']]
+        if rep is not None:
+            names += [dotted(n) for n in rep['remove']] + [dotted(a['import']) for a in rep['add']]
         assert 'Init' not in names, f'{dotted(r["name"])} lists Init: {r}'
     failed = 0
     for spec in argv[3:]:
@@ -236,25 +250,29 @@ def expect(argv):
 
 def check_row(r, spec):
     mod, *fields = spec.split(' ')
-    want = {'status': None, 'remove': '', 'add': '', 'keep': '', 'pinned': '', 'incomplete': '', 'unchanged': ''}
+    want = {'status': None, 'remove': '', 'replace': '', 'keep': '', 'pinned': '', 'incomplete': '', 'unchanged': ''}
     for f in fields:
         k, v = f.split('=', 1)
         want[k] = v
     got_remove = sorted(dotted(n) for n in r['remove'])
     exp_remove = sorted(x for x in want['remove'].split(',') if x)
     assert got_remove == exp_remove, f'{mod}: remove {got_remove}, expected {exp_remove}'
-    got_add = sorted(dotted(a['import']) + '<' + '+'.join(sorted(dotted(n) for n in a['replaces']))
-                     for a in r['add'])
-    exp_add = sorted('<'.join([x.split('<')[0], '+'.join(sorted(x.split('<')[1].split('+')))])
-                     for x in want['add'].split(',') if x)
-    assert got_add == exp_add, f'{mod}: add {got_add}, expected {exp_add}'
+    rep = r['replace']
+    got_replace = [] if rep is None else sorted(
+        ['-' + dotted(n) for n in rep['remove']] +
+        ['+' + dotted(a['import']) + '<' + '+'.join(sorted(dotted(n) for n in a['replaces'])) for a in rep['add']])
+    exp_replace = sorted(x if x.startswith('-') else
+                         '<'.join([x.split('<')[0], '+'.join(sorted(x.split('<')[1].split('+')))])
+                         for x in want['replace'].split(',') if x)
+    assert got_replace == exp_replace, f'{mod}: replace {got_replace}, expected {exp_replace}'
     got_keep = {dotted(k['import']): k for k in r['keep']}
     exp_keep = [x.split('/') for x in want['keep'].split(',') if x]
     assert sorted(got_keep) == sorted(x[0] for x in exp_keep), \
         f'{mod}: keep {sorted(got_keep)}, expected {[x[0] for x in exp_keep]}'
     for x in exp_keep:
         k = got_keep[x[0]]
-        assert dotted(k['carries']) == x[1], f'{mod}: keep {x[0]} carries {dotted(k["carries"])}, expected {x[1]}'
+        if x[1] != '*':
+            assert dotted(k['carries']) == x[1], f'{mod}: keep {x[0]} carries {dotted(k["carries"])}, expected {x[1]}'
         if x[2] != '*':
             assert k['why'] == x[2], f'{mod}: keep {x[0]} why {k["why"]}, expected {x[2]}'
         if len(x) > 3:
@@ -268,8 +286,49 @@ def check_row(r, spec):
             f'{mod}: incomplete {r.get("incomplete")!r}, expected {"a reason" if want["incomplete"] else "none"}'
         assert (r.get('unchanged') is not None) == (want['unchanged'] == 'yes'), \
             f'{mod}: unchanged {r.get("unchanged")!r}, expected {"a reason" if want["unchanged"] else "none"}'
-    status = want['status'] or ('findings' if exp_remove or exp_add else 'clean')
+    status = want['status'] or ('findings' if exp_remove or exp_replace else 'clean')
     assert r['status'] == status, f'{mod}: status {r["status"]}, expected {status}'
+
+
+def vexpect(argv):
+    v = json.load(open(argv[0]))
+    assert v['version'] == 1, v['version']
+    assert v['status'] == argv[1], (v['status'], v.get('errors'), v.get('rows'))
+    digest_re = re.compile(r'^[0-9a-f]{64}:[0-9]+$')
+    outputs = [m['outputs'] for m in v['baseline']['modules']] + \
+        [m['outputs'] for r in v['rounds'] for m in r['built']]
+    for o in outputs:
+        for k, d in o.items():
+            assert k in ('olean', 'olean.private', 'olean.server', 'ilean', 'c', 'ir', 'ir.sig'), k
+            assert digest_re.match(d), f'not a digest: {d!r}'
+    kinds = [r['kind'] for r in v['rounds']]
+    assert kinds == sorted(kinds, key=lambda k: k != 'removals'), f'rounds out of order: {kinds}'
+    rows = {dotted(r['name']): r for r in v['rows']}
+    for spec in argv[2:]:
+        if spec == 'plant=detected':
+            assert v['plant'] is not None and v['plant']['detected'], v['plant']
+            print(f'ok plant {dotted(v["plant"]["module"])} detected in {v["plant"]["outputs"]}')
+            continue
+        if spec.startswith('determinism='):
+            got = sorted(dotted(d['name']) for d in v['determinism']['differ'])
+            if spec == 'determinism=ok':
+                assert v['determinism']['build'] == 0 and not got, v['determinism']
+            else:
+                assert got == sorted(spec.split(':', 1)[1].split(',')), v['determinism']
+            print(f'ok {spec}')
+            continue
+        mod, *fields = spec.split(' ')
+        want = {'remove': 'none', 'replace': 'none'}
+        for f in fields:
+            k, val = f.split('=', 1)
+            want[k] = val
+        r = rows.get(mod)
+        assert r is not None, f'no row of {mod}'
+        assert (r['remove'], r['replace']) == (want['remove'], want['replace']), \
+            f'{mod}: remove {r["remove"]}, replace {r["replace"]} ({r["dropped"]}), expected {want}'
+        assert (r['dropped'] is None) == ('dropped' not in want.values()), r
+        print(f'ok {spec}' + (f' ({r["dropped"]})' if r['dropped'] else ''))
+    print(f'ok verification {argv[1]}: {len(v["rounds"])} rounds')
 
 
 def main(argv):
@@ -393,6 +452,8 @@ def main(argv):
         print(json.dumps(row))
     elif cmd == 'expect':
         expect(argv[1:])
+    elif cmd == 'vexpect':
+        vexpect(argv[1:])
     elif cmd == 'errors':
         out = json.load(open(argv[1]))
         assert out['errors'], 'no error rows'
