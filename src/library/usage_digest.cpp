@@ -1159,8 +1159,9 @@ namespace {
 the recorders make the fault the heartbeat comparison (LINUX-2693's heartbeat-equality case, LINUX-4034's c-heartbeats)
 exists to catch, the one the recorders before LINUX-2693's heartbeat fix made. They allocate on the compile's own heap
 (`lean_usage_heap_enter` stays in it); keep the compile's own objects by reference instead of copies
-(`keepable_as_is`); and keep, for each recorded read, a cell on that heap with a reference to the object read and to
-the value the hook returns to its reader (`compile_heap_keep`). A kept reference blocks Lean's reuse of a unique cell
+(`keepable_as_is`); keep, for each recorded read, a cell on that heap with a reference to the object read and to the
+value the hook returns to its reader (`compile_heap_keep`); and the tree recorder holds a reference to each node, child
+and children array of a query until the query ends (`tree_hold`). A kept reference blocks Lean's reuse of a unique cell
 (the reader of a returned value then allocates a new one) and keeps an object alive past the point a compile without
 recording frees it, so the compile allocates, and counts, differently with recording on. With recording off the switch
 changes nothing. */
@@ -2276,7 +2277,30 @@ struct tree_frame {
     std::vector<tree_node> nodes;
     std::unordered_map<tree_id, uint32_t, tree_id_hash> node_of;            // identity -> node
     std::unordered_multimap<tree_id, uint32_t, tree_id_hash> unclaimed;     // identity -> slots no node claimed
+    // under `g_compile_heap_test` only: every node, child and children array the frame was told of, each with one
+    // reference it owns until the query ends (`tree_hold`)
+    std::vector<object *> held;
 };
+// Under `g_compile_heap_test`: holds `o`, the array `args` and its elements until the frame ends. The retrieval then
+// finds the arrays it would update in place shared (`getMatchRoot` pops the root's children as its work list), copies
+// them and counts the copies, as it does for any object a recorder keeps.
+void tree_hold(tree_frame & f, b_obj_arg o, b_obj_arg args) {
+    if (!g_compile_heap_test) return;
+    compile_heap_keep(o);
+    lean_inc(o);
+    f.held.push_back(o);
+    lean_inc(args);
+    f.held.push_back(args);
+    for (size_t i = 0; i < lean_array_size(args); ++i) {
+        object * c = lean_array_get_core(args, i);
+        lean_inc(c);
+        f.held.push_back(c);
+    }
+}
+void tree_release(tree_frame & f) {
+    for (object * o : f.held) lean_dec(o);
+    f.held.clear();
+}
 // `LEAN_USAGE_TREE_ID_COLLIDE_TEST=1` (a test switch, read once at startup): every node has one identity, so a slot takes
 // the key of the first node computed after it, and every slot of nodes that disagree is unknown (tk_tree_id_collide).
 static bool const g_tree_id_collide_test = [] {
@@ -2486,6 +2510,8 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_root(b_obj_arg e, uint64_t code, 
     f.tree = tree;
     f.code = code;
     if (tree != 0) f.children = tree_slots(f, args);
+    tree_hold(f, e, args);
+    compile_heap_keep(x);
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_key(b_obj_arg e, uint64_t code, b_obj_arg args, uint8 flags, obj_arg x) {
@@ -2496,6 +2522,8 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_key(b_obj_arg e, uint64_t code, b
     uint8 mode = (flags & tree_flag_unify) ? 1 : 0;
     if (fs.empty() || fs.back().mode != mode || fs.back().tree == 0) return x;
     tree_frame & f = fs.back();
+    tree_hold(f, e, args);
+    compile_heap_keep(x);
     tree_id id = tree_id_of(e);
     int32_t n;
     auto it = f.node_of.find(id);
@@ -2522,6 +2550,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_key(b_obj_arg e, uint64_t code, b
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_end(b_obj_arg e, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    compile_heap_keep(x);
     tree_stack & st = *get_tree_stack().s;
     lock_guard<mutex> lock(st.m);
     auto & fs = st.frames;
@@ -2529,6 +2558,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_end(b_obj_arg e, obj_arg x) {
     while (!fs.empty()) {
         bool mine = fs.back().root == e;
         tree_record(fs.back(), true);
+        tree_release(fs.back());
         fs.pop_back();
         if (mine) break;
     }
@@ -2536,11 +2566,13 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_end(b_obj_arg e, obj_arg x) {
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_bucket(uint64_t tree, uint64_t code, obj_arg x) {
     if (tree == 0 || !atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    compile_heap_keep(x);
     tree_add_query({tree, tree_kind_bucket, code}, true);
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_returned(uint64_t tree, uint64_t name, obj_arg x) {
     if (tree == 0 || !atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    compile_heap_keep(x);
     tree_add_query({tree, tree_kind_returned, name}, true);
     return x;
 }
@@ -2597,23 +2629,31 @@ object * tree_hash_array(std::unordered_set<uint64_t> const & hs) {
 }
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_keyed(b_obj_arg ext, obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
         note_single(get_tree_seen_names().keyed, *g_tree_keyed, ext);
+        compile_heap_keep(x);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_simproc(b_obj_arg decl, obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
         note_single(get_tree_seen_names().simprocs, *g_tree_simprocs, decl);
+        compile_heap_keep(x);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_name(uint64_t h, obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
         tree_note_hash(get_tree_seen_names().names, *g_tree_names, h);
+        compile_heap_keep(x);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_symbol(uint64_t h, obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed))
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
         tree_note_hash(get_tree_seen_names().symbols, *g_tree_symbols, h);
+        compile_heap_keep(x);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_keyed(uint8 simprocs) {
