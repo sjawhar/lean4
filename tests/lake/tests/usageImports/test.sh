@@ -72,8 +72,8 @@ printf 'import T.Cls\nnoncomputable section\ninstance : Coe Bool Wrap := ⟨fun 
   > T/Inst.only.lean
 printf 'import T.Cls\nimport T.«Inst.only»\nimport T.Y\ntheorem useDotInst : ((true : Bool) : Wrap).n = 1 := rfl\n' \
   > T/UseDotInst.lean
-# A genuine read of an import's deprecation entry by the compile's own code (review-usage-imports.md P1-1): the header's
-# check of the same import is suppressed, so the only read of T.Deprecated is the body's, which keeps the import
+# A genuine read of an import's deprecation entry by the compile's own code (review-usage-imports.md P1-1), with the
+# header's check of the same import suppressed: the records cannot tell it from that check, and `verify` refuses the drop
 printf 'deprecated_module "use nothing" (since := "2026-12-21")\n' > T/Deprecated.lean
 cat > T/UseDeprecated.lean <<'EOF'
 import Lean
@@ -389,6 +389,10 @@ run_meta do
   unless p == #[`R.IndirectA, `R.IndirectB] do throwError "indirect provider order changed: {p}"'
 test_run build
 
+# The tool's import discovery order is Lean's: for Lean's closure and some of the fixture's, the order of the
+# environment's modules after Lean imports each (discovery.lean)
+test_cmd lake env lean --run ../discovery.lean Lean T.Down T.Overlap R.PriorityUse R.ModuleOrderUse
+
 ALL="T.X T.Y T.A T.B T.Clean T.Unused T.Overlap T.Nota T.UseNota T.Cls T.Inst T.UseInst T.Reexp T.Down"
 ALL="$ALL T.MBase T.MPub T.UsePub T.MBase2 T.MPriv T.UsePriv T.Pin"
 LEGACY="T.X,T.Y,T.A,T.B,T.Clean,T.Unused,T.Overlap,T.Nota,T.UseNota,T.Cls,T.Inst,T.UseInst,T.Reexp,T.Down"
@@ -684,26 +688,27 @@ test_status 1 usage-imports analyze --manifest nsenum.json --readsets rs12.json 
 test_cmd $FIX expect nsenum-report.json findings 1 \
   'T.NsEnumUse remove=T.NsEnumB keep=Lean/Lean/*,T.NsEnumA/T.NsEnumA/order/T.NsEnumUse,T.NsEnumUmb/T.NsEnumUmb/read'
 
-# A name read by name keeps each module that provides it in reach (review-usage-imports-r4.md R4-1): T.PriorityUse's
-# `reclassified` has three providers (T.PBase declares it, T.PA and T.PB give it a priority), its drop of T.PA would
-# reverse T.PA and T.PB and is refused, its drop of T.PB is not; T.PriorityOne's has one besides its declaring module,
-# T.PA, which stays although nothing else of T.PA is read
+# A module that gives a non-local attribute to a declaration a reader reads stays in its reach
+# (review-usage-imports-r4.md R4-1): T.PA and T.PB give `reclassified`, which T.PBase declares, instance priorities,
+# and T.PriorityUse and T.PriorityOne read T.PBase, so the givers in their closures stay, as reads, though nothing else
+# of them is read
 test_cmd $FIX chunk chunk13.json T.PBase T.PA T.PB T.PUmb T.PriorityUse T.PriorityOne
 test_status 0 usage-imports project --manifest chunk13.json --out rs13.json
+test_cmd $FIX attributes rs13.json T.PA T.PBase
+test_cmd $FIX attributes rs13.json T.PB T.PBase
 test_cmd $FIX manifest prio.json T.PriorityUse,T.PriorityOne T.PBase T.PA T.PB T.PUmb T.PriorityUse T.PriorityOne
-test_status 1 usage-imports analyze --manifest prio.json --readsets rs13.json --out prio-report.json
-test_cmd $FIX expect prio-report.json findings 2 \
-  'T.PriorityUse remove=T.PB keep=Lean/Lean/*,T.PA/T.PA/order/T.PriorityUse,T.PUmb/T.PUmb/read' \
+test_status 0 usage-imports analyze --manifest prio.json --readsets rs13.json --out prio-report.json
+test_cmd $FIX expect prio-report.json clean 2 \
+  'T.PriorityUse keep=Lean/Lean/*,T.PA/T.PA/read,T.PB/T.PB/read,T.PUmb/T.PUmb/read' \
   'T.PriorityOne keep=T.PA/T.PA/read,Lean/Lean/*'
-test_cmd $FIX named rs13.json T.PriorityUse reclassified T.PA,T.PB,T.PBase
-test_cmd $FIX named rs13.json T.PriorityOne reclassified T.PA,T.PBase
 
-# The genuine body read keeps T.Deprecated, beside `import Lean`, which no other import reaches
+# A genuine read of T.Deprecated's deprecation entry by the compile's own code: the filter takes every read of that
+# extension's module entries for the header's own check, and proposes dropping the import; `verify` refuses it below
 test_cmd $FIX chunk chunk6.json T.Deprecated T.UseDeprecated
 test_status 0 usage-imports project --manifest chunk6.json --out rs6.json
 test_cmd $FIX manifest dep.json T.UseDeprecated T.Deprecated T.UseDeprecated
-test_status 0 usage-imports analyze --manifest dep.json --readsets rs6.json --out dep-report.json
-test_cmd $FIX expect dep-report.json clean 1 'T.UseDeprecated keep=T.Deprecated/T.Deprecated/read,Lean/Lean/*'
+test_status 1 usage-imports analyze --manifest dep.json --readsets rs6.json --out dep-report.json
+test_cmd $FIX expect dep-report.json findings 1 'T.UseDeprecated remove=T.Deprecated keep=Lean/Lean/*'
 
 # The gate's cases (INTERFACE.md, section `verify`): the order filter proposes each drop of T.GateY, and T.ReplUse's
 # replacement imports the two providers of RC's instances in name order
@@ -723,9 +728,8 @@ test_cmd $FIX manifest stamp.json T.StampEdit $STAMP
 test_status 1 usage-imports analyze --manifest stamp.json --readsets rsS.json --out stamp-report.json
 test_cmd $FIX expect stamp-report.json findings 1 'T.StampEdit remove=T.GateY keep=T.StampBase/T.StampBase/read'
 
-# The red team's 23 readers (usage-imports-order-redteam.md): the order filter refuses each drop that would reverse
-# A and B, the one each original proposal made, and proposes the drops that keep every order: B, which the umbrella
-# reaches right after A, and Lean, which A reaches first (R.PriorityBase does not import Lean)
+# The red team's 23 readers (usage-imports-order-redteam.md): each original proposal dropped the reader's import of A,
+# which reverses A and B; the filter keeps that import, and `verify` checks whatever it proposes (below)
 RT="Priority AttrKind Reducibility Univ OutParams CSimp Hints Pass Folder Matcher DupDoc DupRange DupTag DupImpl"
 RT="$RT DupExtern DupEnum KernelWinner ModuleOrder ModuleIndex DeclIndex DirectImports Indirect"
 RTMODS="" RTUSE=""
@@ -739,15 +743,10 @@ test_cmd $FIX chunk chunkR.json $RTMODS
 test_status 0 usage-imports project --manifest chunkR.json --out rsR.json
 test_cmd $FIX manifest rt.json "$RTUSE" $RTMODS
 test_status 1 usage-imports analyze --manifest rt.json --readsets rsR.json --out rt-report.json
-rows=('R.PriorityUse remove=R.PriorityB keep=Lean/Lean/*,R.PriorityA/R.PriorityA/order/R.PriorityUse,R.PriorityUmb/R.PriorityUmb/read')
-vrows=()
 for c in $RT NativeInit; do
   l=R; [ "$c" = NativeInit ] && l=N
-  vrows+=("$l.${c}Use remove=verified")
-  [ "$c" = Priority ] && continue
-  rows+=("$l.${c}Use remove=Lean,$l.${c}B keep=$l.${c}A/$l.${c}A/order/$l.${c}Use,$l.${c}Umb/$l.${c}Umb/read")
+  test_cmd $FIX keeps rt-report.json "$l.${c}Use" "$l.${c}A" "$l.${c}Umb"
 done
-test_cmd $FIX expect rt-report.json findings 23 "${rows[@]}"
 
 # Missing read set: chunk0 (T.Clean) is not projected
 test_status 2 usage-imports analyze --manifest all.json --readsets rs1.json --readsets rs2.json --readsets rs3.json \
@@ -814,9 +813,15 @@ test_cmd $FIX vexpect all-verify.json verified 'T.X' 'T.Clean' 'T.Down' \
 test_cmd grep -Fx 'import T.Y' T/Unused.lean
 test_cmd grep -Fx 'import T.A' T/Overlap.lean
 
-# The red team's 23 readers: every drop the order filter proposes holds
+# The red team's 23 readers: every drop the filter proposes holds
 test_status 0 usage-imports verify --manifest rt.json --report rt-report.json --out rt-verify.json $(targets $RTMODS)
-test_cmd $FIX vexpect rt-verify.json verified "${vrows[@]}" determinism=ok
+test_cmd $FIX vexpect rt-verify.json verified determinism=ok
+
+# The genuine body read of T.Deprecated's deprecation entry: the filter's proposal fails T.UseDeprecated's build
+test_status 1 usage-imports verify --manifest dep.json --report dep-report.json --out dep-verify.json \
+  $(targets T.Deprecated T.UseDeprecated)
+test_cmd $FIX vexpect dep-verify.json dropped 'T.UseDeprecated remove=dropped' determinism=ok
+test_cmd grep -F 'the outputs of T.UseDeprecated differ (missing' dep-verify.json
 
 # What the filter proposes and the gate refuses: T.GateImports's build fails, T.GateCount's builds and its `.olean`
 # differs, and T.ReplUse's replacement fails while its plain removal holds

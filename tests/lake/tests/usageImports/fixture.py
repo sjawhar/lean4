@@ -67,9 +67,12 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
   fixture.py hasstate RS MODULE EXT
       Checks that MODULE's read set in the read-sets file RS reads the whole state of the extension EXT (dotted, its
       user name: a private extension's `_private.<module>.0.` prefix is dropped).
-  fixture.py named RS MODULE NAME PROVIDER,...
-      Checks that MODULE's read set in the read-sets file RS lists NAME (dotted) among its `named` reads, with exactly
-      the providers PROVIDER,... (dotted, as a set).
+  fixture.py attributes RS MODULE [DECLARER,...]
+      Checks that MODULE's read set in the read-sets file RS gives non-local attributes to declarations of exactly the
+      modules DECLARER,... (dotted; none if absent), all placed in a module (`attributesToolchain` false).
+  fixture.py keeps REPORT MODULE IMPORT...
+      Checks that MODULE's row of REPORT keeps each IMPORT (dotted): neither its plain removals nor its replacement
+      drop it. Prints the row's proposals.
 """
 import hashlib
 import json
@@ -356,13 +359,24 @@ def main(argv):
         hits = [dotted(d['names'][e]) for e, ns in m['scopes'] if d['names'][ns] == comps(argv[3])]
         assert hits, f'{argv[2]} reads no scope of {argv[3]}'
         print(f'ok {argv[2]} reads the scope {argv[3]} of {hits}')
-    elif cmd == 'named':
+    elif cmd == 'attributes':
         d = json.load(open(argv[1]))
         m = next(m for m in d['modules'] if dotted(m['name']) == argv[2])
-        rows = {dotted(d['names'][k]): sorted(dotted(d['names'][p]) for p in ps) for k, ps in m['named']}
-        assert argv[3] in rows, f'{argv[2]} reads no name {argv[3]} that several modules provide: {sorted(rows)}'
-        assert rows[argv[3]] == sorted(argv[4].split(',')), f'{argv[2]}: {argv[3]} provided by {rows[argv[3]]}'
-        print(f'ok {argv[2]}: {argv[3]} provided by {rows[argv[3]]}')
+        got = sorted(dotted(d['names'][k]) for k in m['provides']['attributes'])
+        want = sorted(x for x in (argv[3] if len(argv) > 3 else '').split(',') if x)
+        assert got == want, f'{argv[2]} gives attributes to declarations of {got}, expected {want}'
+        assert m['provides']['attributesToolchain'] is False, m['provides']
+        print(f'ok {argv[2]} gives attributes to declarations of {got}')
+    elif cmd == 'keeps':
+        r = json.load(open(argv[1]))
+        row = next((x for x in r['modules'] if dotted(x['name']) == argv[2]), None)
+        assert row is not None, f'no row of {argv[2]}'
+        dropped = [dotted(n) for n in row['remove']]
+        if row['replace'] is not None:
+            dropped += [dotted(n) for n in row['replace']['remove']]
+        for imp in argv[3:]:
+            assert imp not in dropped, f'{argv[2]} drops {imp}: {row}'
+        print(f'ok {argv[2]} keeps {", ".join(argv[3:])}; drops {dropped}')
     elif cmd == 'hasstate':
         d = json.load(open(argv[1]))
         m = next(m for m in d['modules'] if dotted(m['name']) == argv[2])
