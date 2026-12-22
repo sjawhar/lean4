@@ -117,9 +117,11 @@ grind `grind`. -/
 def TreeKind.key : TreeKind → UsageKey
   | .strict => .simp | .unify => .inst | .symbols => .grind
 
-/-- The keys a release reads whole by default, beside those `LAKE_USAGE_KEYS_OFF` names: empty unless a key whose code
-landed is dropped, so that it does not run by default. Lake's decision reads whole the union of the two. -/
-def UsageKey.releaseDefaultOff : Array UsageKey := #[]
+/-- The keys a release reads whole by default, beside those `LAKE_USAGE_KEYS_OFF` names: every key whose code the release
+does not hold, so that a key named here first decides nothing until its code lands, and a key whose code lands leaves
+this list in the same change (tests/elab/usageKeysDefault.lean). Lake's decision reads whole the union of the two. -/
+def UsageKey.releaseDefaultOff : Array UsageKey :=
+  #[.modnames, .importers, .nsconsts, .extradecl, .bodies, .tables]
 
 /-- The read sites the finer keys record, as `<site rule>.<lookup>`: each a lookup of an indexed extension whose read a
 key records, and each with a probe command `hbprobe.site.<site>` and its twin in tests/elab/heartbeatReportProbe.lean,
