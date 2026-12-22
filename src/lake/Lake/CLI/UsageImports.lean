@@ -1572,9 +1572,10 @@ partial def importCommands (stx : Syntax) : Array (Name × Nat × Nat) :=
 module of `names` it builds, and every local module those import, transitively, as Lake finds them
 (`Workspace.findModule?`); with each module's imports as its source's header gives them. A library builds its roots'
 local imports though it does not list them, so the graph holds every importer that a build of the workspace's modules
-reaches, from any library's or executable's root. -/
+reaches, from any library's or executable's root. The third component lists the modules whose source does not exist
+(a source a build generates, before a build): their imports are unknown. -/
 def buildGraph (ws : Workspace) (names : Array Name) :
-    IO (Array Module × Std.HashMap Name (Array Name)) := do
+    IO (Array Module × Std.HashMap Name (Array Name) × Array Module) := do
   let mut seen : Std.HashSet Name := {}
   let mut todo : Array Module := #[]
   for pkg in ws.packages do
@@ -1593,10 +1594,15 @@ def buildGraph (ws : Workspace) (names : Array Name) :
         seen := seen.insert n
         todo := todo.push m
   let mut graph : Std.HashMap Name (Array Name) := {}
+  let mut missing : Array Module := #[]
   let mut k := 0
   while h : k < todo.size do
     let m := todo[k]
     k := k + 1
+    unless ← m.leanFile.pathExists do
+      missing := missing.push m
+      graph := graph.insert m.name #[]
+      continue
     let text ← IO.FS.readFile m.leanFile
     let (header, _, _) ← Parser.parseHeader (Parser.mkInputContext text m.leanFile.toString)
     let imps := (importCommands header.raw).map (·.1)
@@ -1606,7 +1612,7 @@ def buildGraph (ws : Workspace) (names : Array Name) :
         if let some d := ws.findModule? i then
           seen := seen.insert i
           todo := todo.push d
-  return (todo, graph)
+  return (todo, graph, missing)
 
 /-- The declaration `--plant` appends to its module, after its last line. -/
 def plantedDecl : String := "\ntheorem usageImportsPlanted : True := trivial\n"
@@ -1757,7 +1763,27 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     | .ok "module" => manifestNames := manifestNames.push name
     | _ => pure ()
   -- The workspace's build graph, from the sources as they are before any edit: every module a build reaches
-  let (mods, graph) ← buildGraph ws (manifestNames.qsort nameLt)
+  let lake ← IO.appPath
+  let rootSpecs := a.targets ++ ws.root.targetDecls.map fun d => s!"@/{d.name.toString (escape := false)}"
+  let (mods, graph) ← do
+    let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt)
+    if missing.isEmpty then
+      pure (mods, graph)
+    else
+      -- A source a build generates (a custom target's output) exists only after a build: the root package's
+      -- targets are built once, and the graph read again
+      let env := #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false")]
+      let child ← IO.Process.spawn
+        { cmd := lake.toString, args := #["build"] ++ rootSpecs, cwd := some ws.root.dir, env := env }
+      let rc ← child.wait
+      if rc != 0 then
+        throw <| IO.userError s!"the build that generates the sources of {(missing.map (·.name)).toList} fails \
+          (exit {rc})"
+      let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt)
+      unless missing.isEmpty do
+        throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, even after a build of the root \
+          package's targets"
+      pure (mods, graph)
   let mut importers : Std.HashMap Name (Array Name) := {}
   for (m, imps) in graph do
     for i in imps do importers := importers.insert i (((importers[i]?).getD #[]).push m)
@@ -1831,7 +1857,6 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     unless ((importers[m.name]?).getD #[]).any unionCone.contains do specs := specs.push s!"+{m.name}"
   let mut originals : Std.HashMap Name ByteArray := {}
   for m in editedAll do originals := originals.insert m (← IO.FS.readBinFile (srcOf m))
-  let lake ← IO.appPath
   -- What the verification is of, for a pull request of a cut to cite: the workspace's commit, whether its tracked
   -- files differed from it when `verify` began, and the digests of the toolchain that builds what it compares
   let repo : GitRepo := ⟨ws.root.dir⟩
@@ -1896,8 +1921,9 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
     if !(← leftFile.pathExists) then
       throw <| IO.userError s!"the build's supervisor exited {rc} and reported nothing: no process containment"
     unless left.trimAscii.isEmpty do
-      throw <| IO.userError s!"the build left processes running, which could change the workspace after `verify` \
-        reads it (they were killed): {", ".intercalate ((left.trimAscii.copy.splitOn "\n").map (·.trimAscii.copy))}"
+      throw <| IO.userError s!"the build ended with processes left running, which could change the workspace after \
+        `verify` reads it (they were killed): \
+        {", ".intercalate ((left.trimAscii.copy.splitOn "\n").map (·.trimAscii.copy))}"
     return rc
   -- The sources with the plain removals of `plain` and, on top of them, the replacements of `repl`, each read back:
   -- what is certified is what the file holds, not what was written to it
