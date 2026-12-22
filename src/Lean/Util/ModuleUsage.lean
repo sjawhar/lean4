@@ -1237,6 +1237,12 @@ private def importedTableDigest (env : Environment) (i : ModuleIdx) (digestOf : 
   | some r => if r.holds digestOf then r.parts else computedTableDigest env i digestOf
   | none => computedTableDigest env i digestOf
 
+/-- A name's identity in a module's `.resolved` sidecar (`encodeResolved`): the digest of its canonical encoding,
+`(({} : Enc).name n).finish`, computed natively without building the buffer (`src/library/usage_digest.cpp`). Lean's
+writer and Lake's check (`ResolvedTable.providerUnchanged`) both call it. -/
+@[extern "lean_usage_resolved_id"]
+opaque resolvedId (n : @& Name) : Digest
+
 /-- The modules of the import closure of a module whose imports are `roots`, in the order in which `importModules` adds
 them (`EnvironmentHeader.moduleNames`): each module after its own imports (`importsOf`), once. -/
 private def closureOrder (roots : Array Name) (importsOf : Name → Array Name) : Array Name := Id.run do
@@ -1272,13 +1278,15 @@ digests), and the module's own part (`table`). A reordering changes the first al
 table's digest alone; a module that joins or leaves the closure all of them. No decision rests on the parts: Lake
 compiles or keeps on the ordered closure digest (`closureOf`, Lake's `closureHash`), and the parts only name which part
 of a changed closure changed (`UsageDecide.closureCause`), so two closures that differ in order alone have equal table
-parts. -/
+parts. Each module stands in the parts as its `resolvedId`, computed once, so that a part costs each module 33 bytes of
+its buffer and no encoding of the module's name. -/
 private def closurePartsOf (order : Array Name) (tablePartsOf : Name → Option (Array Digest)) (table : Array Digest) :
     Digest × Array Digest :=
-  let sorted := order.qsort Name.quickLt
-  ((({} : Enc).array order fun e m => e.name m).finish,
+  let rows := order.map fun m => (m, resolvedId m, tablePartsOf m)
+  let sorted := rows.qsort (Name.quickLt ·.1 ·.1)
+  ((({} : Enc).array rows fun e (_, id, _) => e.digest id).finish,
    tableParts.mapIdx fun k _ =>
-     (({} : Enc).array sorted (fun e m => e.name m |>.opt ((tablePartsOf m).bind (·[k]?)) Enc.digest)
+     (({} : Enc).array sorted (fun e (_, id, ps) => e.digest id |>.opt (ps.bind (·[k]?)) Enc.digest)
        |>.opt table[k]? Enc.digest).finish)
 
 /-- The closure digests (`closureDigest`) that the current module computes from the imported `.olean` files. -/
@@ -1338,12 +1346,6 @@ private def digestedModules (env : Environment) : Array (Name × Digest) :=
   let s := state env
   env.header.moduleNames.zipIdx.filterMap (fun (m, i) => (m, ·) <$> s.importedProvides? i)
     |>.qsort (Name.quickLt ·.1 ·.1)
-
-/-- A name's identity in a module's `.resolved` sidecar (`encodeResolved`): the digest of its canonical encoding,
-`(({} : Enc).name n).finish`, computed natively without building the buffer (`src/library/usage_digest.cpp`). Lean's
-writer and Lake's check (`ResolvedTable.providerUnchanged`) both call it. -/
-@[extern "lean_usage_resolved_id"]
-opaque resolvedId (n : @& Name) : Digest
 
 /-- Each distinct name of `provides`, a module's `ownProvides` (each array sorted by `Name.quickLt`), with its
 `resolvedId` and the nonzero kinds under which `provides` lists it (`kindsIn`). -/
