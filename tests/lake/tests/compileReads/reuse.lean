@@ -5,6 +5,8 @@ A removal, rename or hard link frees or moves its object, whose inode a later al
 back (LINUX-2693). Each record here holds that reuse outright: the removal of `data/flag`, which the compile did not
 create, has the device and inode of a file the compile allocated at a random name. The removal must give no key; the
 compile's removal of its own file at the name it allocated it at, and a failed removal in the stage, stay scratch.
+So must a create at a fixed name outside the stage whose inode, once the file is gone, a scratch output got back (a
+service compile's create of `data/made.txt` was keyed that way in CacheHitPerf's main-94e9b81d0235.ZUsJg4).
 -/
 open Lake System Lean
 
@@ -35,4 +37,11 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
     check r.known s!"a {op} of the file the compile allocated, at the name it allocated it at: scratch"
   let r ← verdict dir #[#[(dir / "stage" / "x").toString, "remove", "c", "absent", "", "", "", ""]]
   check r.known "a failed removal in the stage: scratch"
+  let made := (dir / "data" / "made.txt").toString
+  let output := #[(dir / "stage" / "N.ilean").toString, "create", "c", "file", "7", "43", "1", ""]
+  let r ← verdict dir #[#[made, "create", "c", "file", "7", "43", "1", ""], output]
+  check (!r.known) "a create at a fixed name outside the stage, whose inode came back as a scratch output: no key"
+  check (r.first? == some (made, "create")) "the verdict names the create"
+  let r ← verdict dir #[output]
+  check r.known "the scratch output alone: scratch"
   IO.println "ok"
