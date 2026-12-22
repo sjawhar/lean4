@@ -510,10 +510,10 @@ def observeDeferral (url owner : String) : BaseIO Nat := do
 /-! ## Taking Claims -/
 
 /--
-When this process first saw each claim with the generation it last saw, and when it first saw that
-generation with a holder that is gone (see `holderGone`), by its own monotonic clock
-(milliseconds), by URL: the claims it waits for (see `observeClaim`). It can hold an entry per input
-of the build, so it is persistent, as `claimWaits` is.
+When this process first saw each claim with the generation it last saw, and when the current run of
+its sightings of that generation with a holder that is gone (see `holderGone`) began, by its own
+monotonic clock (milliseconds), by URL: the claims it waits for (see `observeClaim`). It can hold an
+entry per input of the build, so it is persistent, as `claimWaits` is.
 -/
 builtin_initialize claimSightings : Std.Mutex (Std.TreeMap String (String × Nat × Option Nat)) ←
   Std.Mutex.new {}
