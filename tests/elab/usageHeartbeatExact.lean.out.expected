@@ -1,3 +1,4 @@
+the judgement reports a constant and a noisy shift but not a transient one: true
 commands compared: true
 commands whose heartbeats differ with recording on: #[]
 the plant changes a command's heartbeats: true
