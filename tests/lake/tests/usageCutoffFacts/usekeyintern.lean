@@ -4,9 +4,11 @@ import all Lake.Build.UsageDecide
 import Lean.Util.ModuleUsage.Basic
 /-!
 `FromJson UsageImport`, which keeps each distinct name and prefix of a parse once (`Lake.intern`), gives what a decoder
-that does not share names gives (`refImport`): on the `importer` of every `.usekey` named on the command line, and on
-generated importers whose names share prefixes and have number components; and on each of those with one field or two
-fields removed, the same error. In what it gives, equal names, and equal prefixes of names, are one object.
+that does not share names gives (`refImport`): on the private importer view of every `.usekey` named on the command
+line (the first part of the views record `X.usekeyviews` beside `X.usekey`, of the size the key's `views` gives,
+`doc/dev/usekey.md`), and on generated importers whose names share prefixes and have number components; and on each of
+those with one field or two fields removed, the same error. In what it gives, equal names, and equal prefixes of names,
+are one object.
 -/
 open Lean Lake ModuleUsage
 
@@ -178,7 +180,15 @@ public def main (args : List String) : IO UInt32 := do
   let mut objects : Array (String × List (String × Json)) := #[]
   for f in args do
     let .ok j := Json.parse (← IO.FS.readFile f) | IO.eprintln s!"failed: {f} is not JSON"; return 1
-    let .ok imp := j.getObjVal? "importer" | IO.eprintln s!"failed: {f} has no importer"; return 1
+    let .ok (ref : ViewsRef) := j.getObjValAs? ViewsRef "views" | IO.eprintln s!"failed: {f} names no views"; return 1
+    let bytes ← IO.FS.readBinFile (System.FilePath.mk f |>.withExtension "usekeyviews")
+    unless bytes.size == ref.importer + ref.importerE?.getD 0 do
+      IO.eprintln s!"failed: the views of {f} do not have the sizes it gives"
+      return 1
+    -- the private view, which the record holds first (a `module` file's exported view follows it)
+    let some text := String.fromUTF8? (bytes.extract 0 ref.importer)
+      | IO.eprintln s!"failed: the view of {f} is not UTF-8"; return 1
+    let .ok imp := Json.parse text | IO.eprintln s!"failed: the view of {f} is not JSON"; return 1
     objects := objects.push (f, fieldsOf imp)
   if objects.isEmpty then
     IO.eprintln "failed: no .usekey given"

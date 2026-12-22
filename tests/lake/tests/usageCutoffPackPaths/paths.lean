@@ -3,7 +3,8 @@ import Lake.Build.UsageCutoff
 import Lake.Util.IO
 
 /-!
-LINUX-1736: usage-cutoff record parts, pack paths, and stamp sweeps agree with reference definitions.
+LINUX-1736: usage-cutoff record parts (the key, its views record, the usage and the resolved record), pack paths, and
+stamp sweeps agree with reference definitions.
 The path cases include relative and absolute paths, record and non-record extensions, dotfiles, roots, repeated
 and trailing separators, dotted directories, Unicode, combining characters, case variants, and backslashes.
 The stamp cases keep each file's pack, computed once, across valid packs, loose records only, neither file,
@@ -22,6 +23,7 @@ def combiningE : String :=
 def refOfSidecar? (sidecar : FilePath) : Option Part :=
   match sidecar.extension with
   | some "usekey" => some .usekey
+  | some "usekeyviews" => some .views
   | some "usage" => some .usage
   | some "resolved" => some .resolved
   | _ => none
@@ -58,8 +60,9 @@ def checkPath (s : String) : IO Unit := do
     (if (refOfSidecar? p).isSome then some (refPackOf p).toString else none)) s!"recordPack? {repr s}"
 
 def checkPaths : IO Unit := do
-  let names := #["X.usekey", "X.usage", "X.resolved", "X.usepack", "X.olean", "X.ilean", "X.olean.hash",
-    "X.trace", "X.c", ".usekey", ".usage", ".resolved", ".hidden.usekey", ".hidden.usage", ".hidden.resolved",
+  let names := #["X.usekey", "X.usekeyviews", "X.usage", "X.resolved", "X.usepack", "X.olean", "X.ilean",
+    "X.olean.hash", "X.trace", "X.c", ".usekey", ".usekeyviews", ".usage", ".resolved", ".hidden.usekey",
+    ".hidden.usekeyviews", ".hidden.usage", ".hidden.resolved", "X.usekey.views", "X.USEKEYVIEWS",
     "x.tar.usage", "x..usage", "x.usage.", "..usage", "模块.usage", "é.usekey", combiningE ++ ".resolved", "X.USAGE",
     "X.Usage", "X.USEKEY", "X.RESOLVED", "a\\b.usage", "a\\.usage", "a.usage\\b.olean"]
   for pre in #["", "dir/", "/", "/dir/", "//", "a//", "a.usage/", "a.b/", "目录/"] do
@@ -90,10 +93,11 @@ def checkStamps : IO Unit := do
   let dir : FilePath := "files"
   IO.FS.createDirAll dir
   let stems := #["X", ".hidden", "x.tar", "x.", "模块", combiningE]
-  let records := stems.flatMap fun stem => #["usekey", "usage", "resolved"].map fun e => dir / s!"{stem}.{e}"
+  let records := stems.flatMap fun stem =>
+    #["usekey", "usekeyviews", "usage", "resolved"].map fun e => dir / s!"{stem}.{e}"
   let packs := stems.map fun stem => dir / s!"{stem}.usepack"
-  let others := #[".usekey", ".usage", ".resolved", "X.olean", "X.ilean", "X.olean.hash", "X.trace", "X.c",
-    "X.USAGE", "X.Usage", "x.usage."].map fun (name : String) => dir / name
+  let others := #[".usekey", ".usekeyviews", ".usage", ".resolved", "X.olean", "X.ilean", "X.olean.hash", "X.trace",
+    "X.c", "X.USAGE", "X.Usage", "x.usage."].map fun (name : String) => dir / name
   for p in others do IO.FS.writeFile p "non-record"
   let paths := records ++ packs ++ others ++ #[dir / "missing.usage", dir / "missing.olean"]
   let absolute ← IO.FS.realPath dir
@@ -103,7 +107,8 @@ def checkStamps : IO Unit := do
     for p in records ++ packs do removeFileIfExists p
     if state == "valid pack" || state == "pack and loose" then
       for p in packs do
-        write p (some "key".toUTF8) (some (.held "usage".toUTF8)) (some (.held "resolved".toUTF8))
+        write p (some "key".toUTF8) (some (.held "views".toUTF8)) (some (.held "usage".toUTF8))
+          (some (.held "resolved".toUTF8))
     if state == "invalid pack" then
       for p in packs do IO.FS.writeFile p "not a pack"
     if state == "loose only" || state == "pack and loose" then

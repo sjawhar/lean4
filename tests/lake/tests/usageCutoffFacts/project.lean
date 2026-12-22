@@ -11,23 +11,8 @@ def check (ok : Bool) (what : String) : IO Unit :=
   unless ok do throw <| IO.userError s!"failed: {what}"
 
 #eval show IO Unit from do
-  let imp : UsageImport := {
-    moduleDigest := default
-    closure := default
-    importedClosures := #[]
-    own := {}
-    providesDigest := default
-    provides := (#[], #[])
-    indirect := #[]
-    providedIds := .mk fun _ => #[]
-    indirectIds := .mk fun _ => #[]
-    kernelLows := .mk fun _ => #[]
-    specKeys := #[]
-    sealedReads := #[]
-    sealedReadsComplete := true
-    imports := default
-    table := default
-  }
+  -- a key binds an importee's view by its head and the views record it names (`.usekey` version 28)
+  let imp : BoundView := default
   let oleanStamp : FileStamp := { (default : FileStamp) with ino := 2 }
   let f ← ImportFact.make "hashed.olean" .plain "hashed.usekey" default (some (#[("hashed.olean", default)], imp))
     #[("hashed.olean", oleanStamp, default)]

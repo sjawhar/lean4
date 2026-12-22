@@ -270,10 +270,11 @@ match_text "usage cutoff: decision C.T9: compile: a part of a \`module\` file of
 # A view is frozen at the first binding of the importee in the build, and a later usage-index pre-filter reads it.
 # J's check binds A (its own `.usage` no longer matches its key, so the check stops after the closure) and publishes
 # A's record; J's closure read before its compile then takes that record (a fast binding). Once J's job is done, the
-# test rewrites A's `.olean` and gives A's key another digest of `a`. N's cached candidate passes the pre-filter only on
-# the frozen view, so it reaches the full check, which rejects the rewritten A. A is in a path dependency outside the
-# root (`t12-dep`), whose records each check reads again: the build's memo holds only modules under the root, which a
-# check takes as the build first bound them (`usageCutoffMemo` checks that the next build sees such a rewrite).
+# test rewrites A's `.olean`, gives A's views record (`doc/dev/usekey.md`) another digest of `a`, and makes A's key name
+# that record by its digest. N's cached candidate passes the pre-filter only on the frozen view, so it reaches the full
+# check, which rejects the rewritten A. A is in a path dependency outside the root (`t12-dep`), whose records each check
+# reads again: the build's memo holds only modules under the root, which a check takes as the build first bound them
+# (`usageCutoffMemo` checks that the next build sees such a rewrite).
 t12_ready="$GATES/t12-j-go.waiting"
 t12_release="$GATES/t12-release"
 mkdir -p t12-dep/CA
@@ -322,11 +323,25 @@ make_t12 t12-view marker
   printf 'def a : Nat := 2\n' > t12-dep/CA/A.lean
   (cd t12-dep && "$LAKE" env lean CA/A.lean -o ../A.rewrite.olean)
   mv -f A.rewrite.olean t12-dep/.lake/build/lib/lean/CA/A.olean
+  # the forged digest has as many hex digits as the one it replaces, so the views keep their sizes
+  usepack_part t12-dep/.lake/build/lib/lean/CA/A.usepack w > A.views.tmp
+  test_cmd_eq "1" python3 - A.views.tmp <<'PY'
+import re, sys
+p = sys.argv[1]
+s, n = re.subn(r'("own":\[\[\["a"\],")([0-9a-f]+)', lambda m: m.group(1) + ('deadbeef' * 8)[:len(m.group(2))],
+               open(p).read())
+open(p, 'w').write(s)
+print(n)
+PY
+  test_cmd usepack_set t12-dep/.lake/build/lib/lean/CA/A.usepack w A.views.tmp
+  views=$(sha256sum A.views.tmp | cut -c1-32)
   usepack_part t12-dep/.lake/build/lib/lean/CA/A.usepack k | \
-    sed -E 's/("own":\[\[\["a"\],")[0-9a-f]+/\1deadbeefdeadbeefdeadbeefdeadbeef/' > A.usekey.tmp
+    sed -E "s/(\"views\":\{\"digest\":\")[0-9a-f]{32}/\1$views/" > A.usekey.tmp
   test_cmd usepack_set t12-dep/.lake/build/lib/lean/CA/A.usepack k A.usekey.tmp
   usepack_part t12-dep/.lake/build/lib/lean/CA/A.usepack k > A.usekey.tmp
-  test_cmd grep -q deadbeef A.usekey.tmp
+  test_cmd grep -qF "\"views\":{\"digest\":\"$views\"" A.usekey.tmp
+  usepack_part t12-dep/.lake/build/lib/lean/CA/A.usepack w > A.views.tmp
+  test_cmd grep -q deadbeef A.views.tmp
   printf 'def a : Nat := 1\n' > t12-dep/CA/A.lean
   touch "$t12_release"
   wait $t12_pid && rc=0 || rc=$?
@@ -536,13 +551,16 @@ test_out "ok" env lean --run "$facts_dir/usagelayout.lean" "${share[@]}"
 # The importers of every `.usepack` of the test: slice 1 alone, which builds them all
 if [ "$SLICE" = 1 ]; then
 # An importer read with its names shared (`Lake.intern`) is what a decoder that does not share names reads, on the
-# importer of every `.usekey` this test's builds wrote (each taken out of its module's pack), on generated importers,
-# and on each of those without one or two of its fields.
+# private importer view of every `.usekey` this test's builds wrote (each key and its views record taken out of its
+# module's pack), on generated importers, and on each of those without one or two of its fields.
 mkdir -p keys
 i=0
 for p in $(find . -name '*.usepack' -not -path './keys/*' | sort); do
   i=$((i + 1))
-  if usepack_has "$p" k; then usepack_part "$p" k > "keys/$i.usekey"; fi
+  if usepack_has "$p" k && usepack_has "$p" w; then
+    usepack_part "$p" k > "keys/$i.usekey"
+    usepack_part "$p" w > "keys/$i.usekeyviews"
+  fi
 done
 test_out "ok" env lean --run "$facts_dir/usekeyintern.lean" $(find keys -name '*.usekey' | sort)
 fi

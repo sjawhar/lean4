@@ -658,14 +658,15 @@ $header"
   printf 'import T.N\n' > "$1/T.lean"
 }
 value() { grep -oE 'entries of T\.M: [^ ]+' "$1" | tail -n 1; }
-# usepack_part PACK PART: the bytes of part PART (k, u or v) of the usage-cutoff pack PACK, as common.sh's
+# usepack_part PACK PART: the bytes of part PART (k, w, u or v) of the usage-cutoff pack PACK (format 3,
+# `doc/dev/usepack.md`), as common.sh's
 usepack_part() {
   local pack=$1 want=$2 header off w tag n
   header=$(head -n 1 -- "$pack") || return 1
   off=$(( ${#header} + 1 ))
   for w in $header; do
     case $w in
-      [kuv]=*)
+      [kwuv]=*)
         tag=${w%%=*} n=${w#*=} n=${n%%:*}
         if [ "$tag" = "$want" ]; then
           [ "$n" != - ] || return 1

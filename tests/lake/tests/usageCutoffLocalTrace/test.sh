@@ -167,22 +167,19 @@ key_get() {
 key_set() {
   if [ -f $lib/B.usepack ]; then usepack_set $lib/B.usepack k "$1"; else cp --remove-destination "$1" $lib/B.usekey; fi
 }
-# The required fields: all that `FromJson UsekeySidecar` and `FromJson UsageImport` read, and the format version.
-# The optional ones are `kept` and `input`, and a `module` file's `importerE`, `server` and `private`.
-# `importer.sealedReads` and `importer.sealedReadsComplete` are the readers past the seal that the importer's decision
-# binds (`UsageImport`, LINUX-2693): a key without either is no key.
+# The required fields: all that `FromJson UsekeySidecar`, `FromJson ImportHead` (the key's `importer`, the head of the
+# importer view) and `FromJson ViewsRef` (`views`, the key's name of its views record) read, and the format version
+# (`.usekey` version 28, `doc/dev/usekey.md`). The optional ones are `kept` and `input`, a `module` file's `importerE`,
+# `server` and `private`, the head's `importedClosures` and the views' `importerE`.
 fields=$(echo version local usage olean modsys pins flat closure extra log importer \
-  importer.closure importer.extDecls importer.extInsts importer.extMods importer.extScopes importer.headerDigest \
-  importer.importedClosures importer.imports importer.indirect importer.moduleDigest importer.own \
-  importer.ownTheorems importer.provides importer.providesDigest importer.sealedReads importer.sealedReadsComplete \
-  importer.specKeys importer.table)
+  importer.closure importer.imports importer.moduleDigest importer.table views views.digest views.importer)
 # Every field of the key Lake wrote is in the list, or optional
 test_cmd key_get key.json
 listed=$("$LAKE" env lean --run "$DROP" --list key.json)
 echo "the fields of T.B's .usekey:" $listed
 test_exp "$(echo $listed | wc -w)" -gt 0
 for f in $listed; do
-  case " $fields kept input importerE server private " in
+  case " $fields kept input importerE server private importer.importedClosures views.importerE " in
     *" $f "*) ;;
     *) echo "FAILURE: T.B's .usekey has field $f, which the test does not know"; exit 1 ;;
   esac

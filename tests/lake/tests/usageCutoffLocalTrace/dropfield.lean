@@ -2,9 +2,9 @@ module
 import Lean.Data.Json
 /-!
 A `.usekey` (a JSON object) without one of its fields, for `test.sh`. `IN OUT FIELD` writes the object in file `IN` to
-file `OUT` without `FIELD`, a field of the object or `importer.F` for field `F` of its `importer` object, and fails if
-the object has no such field; `IN OUT` writes the object whole. `--list IN` prints the name of each field of the
-object, and of each field of its `importer` as `importer.F`, one per line.
+file `OUT` without `FIELD`, a field of the object or `O.F` for field `F` of its object `O` (`importer`, `views`), and
+fails if the object has no such field; `IN OUT` writes the object whole. `--list IN` prints the name of each field of
+the object, and of each field of its `importer` and `views` as `importer.F` and `views.F`, one per line.
 -/
 open Lean
 
@@ -34,9 +34,9 @@ public def main (args : List String) : IO UInt32 := do
   | ["--list", f] =>
     for (k, v) in fieldsOf (← readJson f) do
       IO.println k
-      if k == "importer" then
+      if k == "importer" || k == "views" then
         for (k', _) in fieldsOf v do
-          IO.println s!"importer.{k'}"
+          IO.println s!"{k}.{k'}"
     return 0
   | [inp, out] | [inp, out, _] =>
     let path := match args with
