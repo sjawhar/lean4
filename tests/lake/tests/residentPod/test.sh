@@ -755,8 +755,14 @@ case_privateDirGone() {
   pa=$(builder_of "$RB_PID")
   ida=$(id_in "$pa" "$pg")
   pod_entry_ok "$LAKE_RESIDENT_POD_DIR" "$ida" "$pg"
-  # The process: its private directory disappears; it exits and leaves its pod entry
-  rm -rf "$pg"
+  # The process: its private directory disappears; it exits and leaves its pod entry. The process can still write in it
+  # (the record with its Lake build's digests, after the first build's hash), so a removal can meet a new file
+  local tries=0
+  until rm -rf "$pg" 2>/dev/null && [ ! -e "$pg" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 50 ] || fail "the private directory $pg is still there after 50 removals"
+    sleep 0.1
+  done
   wait_gone "$pa" 5 || fail "the process $pa still runs 5 s after its private directory disappeared"
   [ -f "$LAKE_RESIDENT_POD_DIR/pod/$ida.json" ] || fail "the process $pa removed its pod entry"
   # The next client proves its exit by the registered identities, removes its entry and its secret, and starts its own
