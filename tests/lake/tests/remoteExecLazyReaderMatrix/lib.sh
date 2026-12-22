@@ -127,9 +127,9 @@ group_of() {
 
 MODULES=(T.A T.B T.C)
 
-# group_env FAULT CUTOFF VARIANT: the settings of every Lake command of a group and its cells
+# group_env FAULT CUTOFF VARIANT FIXTURE: the settings of every Lake command of a group and its cells
 group_env() {
-  local fault=$1 cut=$2 gvar=$3
+  local fault=$1 cut=$2 gvar=$3 fix=$4
   export LAKE_USAGE_CUTOFF=${cut#c}
   case $fault in
     F13 | F14)
@@ -143,8 +143,11 @@ group_env() {
     *lac-t*) export LAKE_ARTIFACT_CACHE=true ;;
     *lac-f*) export LAKE_ARTIFACT_CACHE=false ;;
     native*)
-      # One C compiler for the start's service actions and for Lake's own compiles and plain keys (`native_cc`)
-      export LAKE="$NATIVE_LAKE" LAKE_REMOTE_EXEC_CC="$NATIVE_CC" LEAN_CC="$(native_cc "$gvar")"
+      export LAKE="$NATIVE_LAKE" LAKE_REMOTE_EXEC_CC="$SERVICE_CC"
+      case $fault:$gvar in
+        F14:native) export LAKE_REMOTE_EXEC_CC="$W/start-cc-$fix-native" ;;
+        F14:native.cross) export LEAN_CC="$CROSS_CC" ;;
+      esac
       if command -v ld.lld > /dev/null; then
         export LAKE_REMOTE_EXEC_PATH="$(dirname "$(command -v ld.lld)"):/usr/bin:/bin"
       fi ;;
@@ -154,11 +157,25 @@ group_env() {
   esac
 }
 
-# native_cc VARIANT: the C compiler of Lake's own compiles and plain keys (LEAN_CC) in a native group and in its push
-# (harness.sh): in `native` the one that the service runs for the start (NATIVE_CC), so that a restore of T.A's
-# precompiled outputs from the mock shared cache gives the start's bytes; in F14's `native.cross` one that makes other
-# bytes (CROSS_CC), so that the restore writes the push's bytes over the start's
-native_cc() { case $1 in native.cross) echo "$CROSS_CC" ;; *) echo "$NATIVE_CC" ;; esac; }
+# start_cc PUSH: writes `start-cc-PUSH`, the service's C compiler of the F14 `native` start whose push is `rc-push-PUSH`
+# (harness.sh). An action whose output is T.A's object or module library gets the push's file, copied, in place of a
+# compile, with the mode that a compile or link gives it, so that the start's tree holds the bytes that the mock holds,
+# under the start's own service record, whatever compiler, flags and paths each route has; any other action runs
+# SERVICE_CC. The fake runs it with LAKE_REMOTE_EXEC_PATH as its whole environment, so the paths are written into it.
+start_cc() {
+  local b=$W/rc-push-$1/.lake/build
+  {
+    echo '#!/bin/sh'
+    echo 'out= prev='
+    echo 'for a in "$@"; do if [ "$prev" = -o ]; then out=$a; fi; prev=$a; done'
+    echo 'case $out in'
+    echo "  */T/A.c.o.export) exec cat \"$b/ir/T/A.c.o.export\" > \"\$out\" ;;"
+    echo "  */cutoff_T_A.so) cat \"$b/lib/lean/cutoff_T_A.so\" > \"\$out\" && exec chmod +x \"\$out\" ;;"
+    echo 'esac'
+    echo "exec \"$SERVICE_CC\" \"\$@\""
+  } > "$W/start-cc-$1"
+  chmod +x "$W/start-cc-$1"
+}
 
 # push_tree FIXTURE VARIANT: the push's tree (harness.sh) whose T.A mapping F14's group of FIXTURE and VARIANT takes
 push_tree() {
@@ -171,6 +188,30 @@ push_tree() {
 
 # native_bytes TREE: the SHA-256 of T.A's object and module library in TREE
 native_bytes() { (cd "$1/.lake/build" && sha256sum ir/T/A.c.o.export lib/lean/cutoff_T_A.so); }
+
+# native_diff PUSH: why a start check of T.A's precompiled bytes failed. For each file, the start's and the push PUSH's
+# SHA-256 and size and the first bytes that differ; then T.A's compile and link in each route as far as the logs show
+# them: the start's actions on the service (the fake's log) and the push's commands (its build's verbose log)
+native_diff() {
+  local f a b
+  for f in ir/T/A.c.o.export lib/lean/cutoff_T_A.so; do
+    a=$T/.lake/build/$f b=$1/.lake/build/$f
+    echo "native $f: start sha256 $(sha256sum < "$a" | cut -c1-64), $(wc -c < "$a") bytes; push sha256" \
+      "$(sha256sum < "$b" | cut -c1-64), $(wc -c < "$b") bytes; first differences (offset, start, push in octal):" \
+      "$({ cmp -l "$a" "$b" 2>&1 || true; } | head -n 3 | tr '\n' ' ')"
+  done
+  echo "native: the start's service actions of T.A (LAKE_REMOTE_EXEC_CC $LAKE_REMOTE_EXEC_CC):"
+  "$PYTHON" -c '
+import json, sys
+for f in sys.argv[1:]:
+    for line in open(f):
+        a = json.loads(line)
+        if any("T/A.c.o" in o or "cutoff_T_A" in o for o in a.get("outputs") or []):
+            print("  " + " ".join(a.get("argv") or []))' "$W/$L"-*.requests.actions || true
+  echo "native: the push's commands of T.A (LEAN_CC ${LEAN_CC:-unset}; its trace's" \
+    "$({ grep -ho 'C compiler: [^"]*' "$1/.lake/build/ir/T/A.c.o.export.trace" || true; } | sort -u | tr '\n' ' '))"
+  { grep -h -e 'T/A\.c' -e 'cutoff_T_A\.so' "$W/${1##*/}.out" || true; } | cut -c1-2000
+}
 
 # restored_from PUSH: after the cell's command, each side's tree holds T.A's precompiled bytes of the push PUSH; prints
 # a side that does not
@@ -366,12 +407,15 @@ fault_setup() {
         usepack) rm -f "$T/$OUT/A.usepack" ;;
         native | native.cross)
           remote_build "$L-dynlib" "$T" +T.A:dynlib
-          # A restore of T.A's precompiled outputs from the mock writes the push's bytes into the tree
+          # The start's precompiled T.A: in `native` the push's own files (`start_cc`), so that a restore from the mock
+          # writes the same bytes; in `native.cross` its own compile, which a restore replaces with the push's bytes
           case $fault:$gvar in
             F14:native)
+              if [ "$(native_bytes "$T")" != "$(native_bytes "$push")" ]; then native_diff "$push"; fi
               setup_check "the start's precompiled T.A has the bytes of the push's, which the mock holds" \
                 same_value "$(native_bytes "$T")" "$(native_bytes "$push")" ;;
             F14:native.cross)
+              if [ "$(native_bytes "$T")" = "$(native_bytes "$push")" ]; then native_diff "$push"; fi
               setup_check "the start's precompiled T.A has other bytes than the push's, which the mock holds" \
                 test "$(native_bytes "$T")" != "$(native_bytes "$push")" ;;
           esac ;;
@@ -521,7 +565,7 @@ prep_group() {
   mkdir -p "$G"
   set -o errtrace
   trap 'echo "line $LINENO: $BASH_COMMAND" >> "$G/error"' ERR
-  group_env "$fault" "$cut" "$gvar"
+  group_env "$fault" "$cut" "$gvar" "$fix"
   if [ ! -f "$G/started" ]; then
     # A start that failed for the plain cells is not made again
     [ ! -e "$G/error" ] || exit 1
@@ -782,7 +826,7 @@ assert_command() {
           "$MAPPINGS" T.A "$facets" "$(cat "$C/on/A.input")" "$W/$L/on-cmd.mock" "$(cat "$C/off/A.input")" \
           "$W/$L/off-cmd.mock" ;;
     esac
-    # The restore of T.A's precompiled outputs writes the push's bytes over the start's other ones (`native_cc`)
+    # The restore of T.A's precompiled outputs writes the push's bytes over the start's other ones (CROSS_CC)
     if [ "$var" = native.cross ]; then
       check "(b) the command writes the push's precompiled T.A over the start's, with each setting" restored_from \
         "$(push_tree "$fix" "$var")"
@@ -1020,7 +1064,7 @@ run_cell() {
   fi
   set -o errtrace
   trap 'echo "line $LINENO: $BASH_COMMAND" >> "$C/error"' ERR
-  group_env "$fault" "$cut" "$gvar"
+  group_env "$fault" "$cut" "$gvar" "$fix"
   if [ "$rc" = 1 ]; then export LAKE_REMOTE_CACHE=ok; fi
   if [ "$fault" != F11 ]; then run_side off; fi
   run_side on
