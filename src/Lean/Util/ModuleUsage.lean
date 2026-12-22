@@ -1849,14 +1849,20 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
   -- Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys).
   let indexed ← indexedExtensions
   let whole := reads.states.foldl (·.insert ·) ({} : NameHashSet)
-  -- A read by key stands for a whole read only if no code outside the toolchain ran where it can see the keyed state (a
-  -- simproc that is not builtin, a library's grind callback, a builtin table written after the seal) and the recorder
-  -- kept every query, and the extension is registered once (`indexedExtensions`); otherwise it is read whole.
+  -- A read by key stands for a whole read only if no code outside the toolchain ran where it can see the keyed state and
+  -- the recorder kept every query, and the extension is registered once (`indexedExtensions`); otherwise it is read
+  -- whole. A simproc that is not builtin runs in `SimpM`, inside the simp call that ran it: it can see that call's keyed
+  -- state, the simp family's (the simp sets and the simprocs, `TreeKind.key` `simp`), and reaches grind's theorems and
+  -- the instance table only through a route that records its read (tests/elab/usageKeysRoutes.lean), so it makes the
+  -- simp family whole and nothing else (LINUX-4034's architect, R1). A library's grind callback, or a builtin table
+  -- written after the seal, runs where every keyed state is: it makes every one whole.
   let librarySimproc ← reads.treeSimprocs.anyM fun n => return !(← isToolchainSimproc n)
   let libraryCallback ← libraryObserver
-  let keyedOk := reads.treeComplete && !librarySimproc && !libraryCallback
-  let keyedCause : WholeCause :=
-    if !reads.treeComplete then .bound else if librarySimproc then .librarySimproc else .libraryCallback
+  let keyedCause? (ix : IndexedExtension) : Option WholeCause :=
+    if !reads.treeComplete then some .bound
+    else if librarySimproc && ix.kind.key matches .simp then some .librarySimproc
+    else if libraryCallback then some .libraryCallback
+    else none
   -- Each indexed extension read whole, with why (`WholeCause`): a public getter, or a read by key that cannot stand.
   let mut treeWhole : Array (Name × WholeCause) := reads.states.filterMap fun e =>
     match indexed[e]? with
@@ -1871,9 +1877,9 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
       if whole.contains e then (ks, ss, ws)
       else match indexed[e]? with
         | some (some ix) =>
-          if keyedOk then (ks.push ix, ss, ws)
-          else if ix.classReads then (ks, ss, ws)
-          else (ks, ss.push e, ws.push (e, keyedCause))
+          match keyedCause? ix with
+          | none => (ks.push ix, ss, ws)
+          | some c => if ix.classReads then (ks, ss, ws) else (ks, ss.push e, ws.push (e, c))
         | _ => (ks, ss.push e, ws.push (e, .notKeyed))
   treeWhole := treeWhole ++ wholeKeyed
   -- The recorded queries of each trie of each extension read by key, found by the trie's id (`Lean.usageTreeId`): a

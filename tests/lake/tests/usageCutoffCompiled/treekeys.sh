@@ -449,10 +449,11 @@ tk_off_inst_c_check() {
   tk_reason; rd_built && rd_message 1 || return 1
   [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = key-off ]
 }
-# Where the keyed reads cannot stand (here a simproc of the library ran in B's `simp`), the instance table falls back to
-# the classes B looked up, as on the base, not to a whole read: an instance of another class added in Z keeps B, on the
-# base and with the key alike (`tk_inst_libsimproc`; a whole read made F0's warm-12 build compile 15 modules the base
-# kept).
+# A simproc of the library ran in B's `simp`: the instance table stays read by key (the cause library-simproc reads the
+# simp family whole, nothing else), and where the keyed reads cannot stand (a library's grind callback, a bound) it falls
+# back to the classes B looked up, as on the base, not to a whole read. An instance of another class added in Z keeps B,
+# on the base and with the key alike (`tk_inst_libsimproc`; a whole read made F0's warm-12 build compile 15 modules the
+# base kept).
 tk_inst_libsimproc_z() {
   printf 'import T.A\nimport Lean\nopen Lean Meta Simp\ndef z0 : Nat := 0\nsimproc myDecl (myQ _) := fun _ => do\n  return .continue\n%s\n' \
     "$1" > T/Z.lean
