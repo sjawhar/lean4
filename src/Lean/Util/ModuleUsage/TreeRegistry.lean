@@ -63,19 +63,9 @@ def indexedExtensions : BaseIO (Std.HashMap Name (Option IndexedExtension)) := d
   return (← indexedExtensionsRef.get).foldl (init := {}) fun m e =>
     m.insert e.name (if m.contains e.name then none else some e)
 
-/-- The builtin simprocs: compiled into the toolchain, so a change to one is a change of toolchain. Closed once the
-toolchain's registrations are sealed (`Lean.sealToolchainCode`), before a plugin or an imported module runs its
-initializers, so neither can add to it. -/
-private builtin_initialize toolchainSimprocsRef : IO.Ref NameSet ← IO.mkRef {}
 /-- Whether code outside the toolchain registered a callback that runs where an indexed extension is read by key and
 can look at its state (`noteLibraryObserver`). -/
 private builtin_initialize libraryObserverRef : IO.Ref Bool ← IO.mkRef false
-
-/-- Registers the builtin simproc `declName` (`Lean.Meta.Simp.registerBuiltinSimprocCore`), unless the toolchain's
-registrations are sealed. -/
-def registerToolchainSimproc (declName : Name) : IO Unit := do
-  if Internal.isStage0 () || (← toolchainSealed) then return
-  toolchainSimprocsRef.modify (·.insert declName)
 
 /-- Notes a registration of a callback that can look at the state of an indexed extension where it is read by key (a
 grind propagator or solver, `Lean.Meta.Grind.registerBuiltinUpwardPropagator`, `registerSolverExtension`): once the
@@ -83,10 +73,6 @@ toolchain's registrations are sealed, it comes from a plugin or a library, and t
 extension whole. -/
 def noteLibraryObserver : IO Unit := do
   if (← toolchainSealed) then libraryObserverRef.set true
-
-/-- Whether `declName` is a builtin simproc (`registerToolchainSimproc`). -/
-def isToolchainSimproc (declName : Name) : BaseIO Bool :=
-  return (← toolchainSimprocsRef.get).contains declName
 
 /-- Whether code outside the toolchain may run where keyed state is read and look at it: it registered such a callback
 (`noteLibraryObserver`), or changed a table of builtin callbacks after the seal (`Lean.sealedStateChanged`), for

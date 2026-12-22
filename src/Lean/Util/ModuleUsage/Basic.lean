@@ -131,9 +131,10 @@ heartbeat). -/
 def recordedReadSites : Array String := #[
   -- simp: the queries of the simp set's tries, the names rewriting asks about, the names erasing asks about (a
   -- declaration's equation list in `eraseCore`, the converse orientation in `addSimpTheorem`'s `eraseIfExists`),
-  -- rewriting itself (its queries and the entries they return), and the by-key reads of the set
+  -- rewriting itself (its queries and the entries they return), the by-key reads of the set, and the running set's
+  -- whole read and keyed retrieval (LINUX-4034's seal)
   "simp.getMatchWithExtra", "simp.getMatchLiberal", "simp.erased", "simp.toUnfold", "simp.isLemma", "simp.eraseCore",
-  "simp.eraseIfExists", "simp.rewrite", "simp.tactic",
+  "simp.eraseIfExists", "simp.rewrite", "simp.tactic", "simp.contextWhole", "simp.getMatchingSimpTheorems",
   -- simprocs: the queries of their tries (their by-key read is the simp tactic's, `simp.tactic`)
   "simprocs.getMatchWithExtra",
   -- instances: a class's lookup, its unification query and the entries it returns, by synthesis and by the reader for
@@ -660,8 +661,6 @@ inductive WholeCause where
   | defaultInstances
   /-- The recorder passed one of its bounds (queries, frames), so the record misses queries. -/
   | bound
-  /-- A simproc that is not builtin ran in a keyed simp call, so code outside the toolchain saw the keyed state. -/
-  | librarySimproc
   /-- A library registered a grind propagator or solver, or wrote a builtin table after the seal, so code outside the
   toolchain can see a keyed state. -/
   | libraryCallback
@@ -680,13 +679,13 @@ inductive WholeCause where
 /-- The stable name of a cause, as the `.usage` and the decision records write it. -/
 def WholeCause.name : WholeCause → String
   | .notKeyed => "not-keyed" | .publicGetter => "public-getter" | .defaultInstances => "default-instances"
-  | .bound => "recorder-bound" | .librarySimproc => "library-simproc" | .libraryCallback => "library-callback"
+  | .bound => "recorder-bound" | .libraryCallback => "library-callback"
   | .selfCheckMiss => "self-check-miss" | .outsideRetrieval => "outside-retrieval" | .moduleFilePin => "module-file-pin"
   | .keyOff => "key-off"
 
 /-- Every cause, in order. -/
 def WholeCause.all : Array WholeCause :=
-  #[.notKeyed, .publicGetter, .defaultInstances, .bound, .librarySimproc, .libraryCallback, .selfCheckMiss,
+  #[.notKeyed, .publicGetter, .defaultInstances, .bound, .libraryCallback, .selfCheckMiss,
     .outsideRetrieval, .moduleFilePin, .keyOff]
 
 /-- The cause named `n`, if any. -/
