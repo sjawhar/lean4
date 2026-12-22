@@ -3,7 +3,9 @@ open Lean Meta Elab Command Term
 
 /-!
 The heartbeat probe of LINUX-4034's `c-heartbeats` check: one command per kind of read that usage recording records
-(`hbprobe.kind.<simp|grind|inst|body>`), one per recorded read site (`hbprobe.site.<site rule>.<lookup>`), and for each
+(`hbprobe.kind.<simp|grind|inst|body>`), one per recorded read site (`hbprobe.site.<site rule>.<lookup>`: the finer
+keys' sites, and the release's, one for each recording hook of `Lean.Util.UsedByChecks` that a public lookup reaches,
+LINUX-2693), and for each
 its twin `hbprobe.control.<the probe's full name>` (for example `hbprobe.control.hbprobe.kind.simp`, the names the
 harness's `probe_of` reads), which runs the same read and counts exactly one heartbeat more, first, when usage
 recording is on (`bump`). `hbprobe.control.base` is LINUX-2693's +1 control alone. Each command calls a recorded lookup
@@ -119,6 +121,23 @@ def runAction (action : Name) : TermElabM Unit := do
   | `site.simprocs.getMatchWithExtra =>
     let s ← Simp.getSimprocs
     keep (← s.post.getMatchWithExtraIn (mkNatAdd (mkNatLit 1) (mkNatLit 0)) (usageTreeId s.usageTree 1))
+  -- `noteResolved`: the module of one imported name
+  | `site.resolve.moduleOf => keep ((← getEnv).getModuleIdxFor? ``Nat.add)
+  -- `noteAllResolved`: the module of every imported name
+  | `site.resolve.all => keep (← getEnv).const2ModIdx
+  -- `noteFound`: an imported declaration's data read by name, here a class's out-parameter positions
+  | `site.found.outParams => keep (getOutParamPositions? (← getEnv) ``HAdd)
+  -- `noteUsageHeaders` and `noteFoundAll`: the imported modules' header data, all at once
+  | `site.header.moduleData => keep (← getEnv).header.moduleData
+  -- `noteUsageDecl`: a declaration's entry in a parametric attribute
+  | `site.decl.paramAttr => keep (Linter.deprecatedAttr.getParam? (← getEnv) ``Nat.add)
+  -- `noteUsageState`: a persistent extension's imported state, read through its public `getState`
+  | `site.state.simp => keep (Meta.simpExtension.getState (← getEnv))
+  -- `noteUsageScope`: one namespace's entries of the namespace table
+  | `site.scope.isNamespace => keep ((← getEnv).isNamespace `Nat)
+  -- `noteUsageInstance`: instance synthesis's lookup of a class's instances
+  | `site.instance.getInstances =>
+    keep (← SynthInstance.getInstances (mkApp (mkConst ``ToString [levelZero]) (mkConst ``Nat)))
   | _ => throwError "hbprobe: no probe {action}"
 
 syntax (name := hbprobeCmd) "hbprobe " declId " runs " ident : command
@@ -195,3 +214,27 @@ hbprobe hbprobe.control.hbprobe.site.inst.getInstances runs site.inst.getInstanc
 hbprobe_warm site.inst.getGlobalInstancesByKey
 hbprobe hbprobe.site.inst.getGlobalInstancesByKey runs site.inst.getGlobalInstancesByKey
 hbprobe hbprobe.control.hbprobe.site.inst.getGlobalInstancesByKey runs site.inst.getGlobalInstancesByKey
+hbprobe_warm site.resolve.moduleOf
+hbprobe hbprobe.site.resolve.moduleOf runs site.resolve.moduleOf
+hbprobe hbprobe.control.hbprobe.site.resolve.moduleOf runs site.resolve.moduleOf
+hbprobe_warm site.resolve.all
+hbprobe hbprobe.site.resolve.all runs site.resolve.all
+hbprobe hbprobe.control.hbprobe.site.resolve.all runs site.resolve.all
+hbprobe_warm site.found.outParams
+hbprobe hbprobe.site.found.outParams runs site.found.outParams
+hbprobe hbprobe.control.hbprobe.site.found.outParams runs site.found.outParams
+hbprobe_warm site.header.moduleData
+hbprobe hbprobe.site.header.moduleData runs site.header.moduleData
+hbprobe hbprobe.control.hbprobe.site.header.moduleData runs site.header.moduleData
+hbprobe_warm site.decl.paramAttr
+hbprobe hbprobe.site.decl.paramAttr runs site.decl.paramAttr
+hbprobe hbprobe.control.hbprobe.site.decl.paramAttr runs site.decl.paramAttr
+hbprobe_warm site.state.simp
+hbprobe hbprobe.site.state.simp runs site.state.simp
+hbprobe hbprobe.control.hbprobe.site.state.simp runs site.state.simp
+hbprobe_warm site.scope.isNamespace
+hbprobe hbprobe.site.scope.isNamespace runs site.scope.isNamespace
+hbprobe hbprobe.control.hbprobe.site.scope.isNamespace runs site.scope.isNamespace
+hbprobe_warm site.instance.getInstances
+hbprobe hbprobe.site.instance.getInstances runs site.instance.getInstances
+hbprobe hbprobe.control.hbprobe.site.instance.getInstances runs site.instance.getInstances
