@@ -108,8 +108,9 @@ def mutate(path, op, d):
     return dict(op=op, before=before, after=after, different=path.read_bytes() != old)
 
 def semantic_failure(text):
+    # Lake names the source `T/C.lean` or, with its package-relative `./` spelling, `./T/C.lean`: the same location
     matches = re.findall(
-        r'^error: (T/C\.lean:\d+:\d+: Tactic `decide` proved that the proposition)\n([^\n]*)\nis false$',
+        r'^error: (?:\./)?(T/C\.lean:\d+:\d+: Tactic `decide` proved that the proposition)\n([^\n]*)\nis false$',
         text, re.MULTILINE)
     if len(matches) != 1:
         return None
