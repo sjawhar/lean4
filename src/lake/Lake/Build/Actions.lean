@@ -167,6 +167,16 @@ public def ccEnv : BaseIO (Array (String × String)) := do
   names.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
 
 /--
+The recorder heap's test-only switches (`LEAN_USAGE_HEAP_RESERVE_TEST`, `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST`; see
+`src/runtime/mimalloc.cpp`) that are set in Lake's environment, each with its value: a module's compile gets them as
+they are, as a test hook. They enter no key: with recording off they change nothing, and with it on the usage record
+names the failed reservation and is never kept.
+-/
+public def usageHeapTestEnv : BaseIO (Array (String × String)) :=
+  #["LEAN_USAGE_HEAP_RESERVE_TEST", "LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST"].filterMapM fun name =>
+    return (← IO.getEnv name).map (name, ·)
+
+/--
 `args` with the environment of a native compile or link, and of the C compiler's identity probe (`Lake.CcIdentity`),
 plus `more`: `PATH` (`defaultNativePath`, unless `LAKE_CC_ENV` names it) and the variables of `ccEnv`, and nothing else
 of Lake's environment, which changes from one shell to the next and which the action's trace does not hold. On

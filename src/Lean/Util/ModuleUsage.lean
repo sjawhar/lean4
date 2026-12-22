@@ -1539,9 +1539,10 @@ private def specLookups (env : Environment) (lookups : Array Expr) : Array (Dige
 /-- The format version of the `.usage` sidecar and of its `.resolved` sidecar; Lake reads a sidecar of any other
 version as absent. 21 adds `sealedReads` and `sealedReadsComplete` (`writeUsage`): the readers past the seal that
 the compile named, and whether its record holds every read. 23 holds those and the fields of a `module` file's records
-(`exported`, `closureFlat`, `table` and the readers' exported-view reads, which the module-file branch wrote as 22); it
-is above every number the fork's branches and the release integration write. -/
-def usageVersion : Nat := 23
+(`exported`, `closureFlat`, `table` and the readers' exported-view reads, which the module-file branch wrote as 22).
+24 adds `recorderHeapFailure` (`writeUsage`): why a compile whose recorder heap could not be reserved recorded no
+reads; it is above every number the fork's branches and the release integration write. -/
+def usageVersion : Nat := 24
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1963,11 +1964,17 @@ digests as `toJson` does. `complete` is false when the list cannot be relied on:
 recording off (`usageReadsEnabled`), or after an `--incr-load` snapshot, whose reused commands' kernel checks did not
 run here; a reader must then treat every body as read. The digest is the one `own` records for the constant in its
 module's `.usage`, which today covers its value. Lake reads nothing of it yet: it is the record for the
-definition-body rule (LINUX-2693, step 6b), whose own digests will cover statements alone. -/
+definition-body rule (LINUX-2693, step 6b), whose own digests will cover statements alone.
+
+`recorderHeapFailure` is the error number of the recorder heap's failed reservation (`Lean.usageHeapFailure`), 0 when
+the heap had its arena. When it is not 0, the frontend recorded no reads (unless the test-only fallback
+`LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST=1` ran the recorders in the compile's arenas), the record is `noskip`, and its
+`recorderHeapFailure` field is the string `"recorder heap not reserved: <errno>"` instead of `null`. -/
 @[noinline]
 def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Digest))
     (provides : Array Name × Array Name) (indirect : Array Name) (used : NameSet) (lookups : Array Expr)
-    (incrLoaded : Bool) (path : System.FilePath) (opts : Options) (workspace : NameSet := {}) : IO Unit := do
+    (incrLoaded : Bool) (path : System.FilePath) (opts : Options) (workspace : NameSet := {})
+    (recorderHeapFailure : UInt32 := 0) : IO Unit := do
   -- Before any bookkeeping: none of the writer's own reads may reach the usage data.
   let snapshot ← ReadSnapshot.take
   let bodyReads ← kernelBodyReads
@@ -2108,7 +2115,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   -- A compile in the language server's mode (`Elab.inServer`) loads its imports' server level, which no digests
   -- describe: its records never keep it.
   let noskip := incrLoaded || !reads.complete || ownExt?.isNone || exhausted || readsE.closureRead ||
-    Elab.inServer.get opts
+    Elab.inServer.get opts || recorderHeapFailure != 0
   out := out ++ ",\"noskip\":" ++ toString noskip
   out := arrayJsonInto (out ++ ",\"own\":") own pair
   out := arrayJsonInto (out ++ ",\"ownTheorems\":") ownExt.ownTheorems pair
@@ -2124,12 +2131,15 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"readModulesE\":") readsE.readModules twoNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"readScopes\":") reads.readScopes twoNameDigestJsonInto
   out := arrayJsonInto (out ++ ",\"readStates\":") reads.readStates pair
+  out := out ++ ",\"recorderHeapFailure\":" ++
+    if recorderHeapFailure == 0 then "null" else s!"\"recorder heap not reserved: {recorderHeapFailure}\""
   out := out ++ ",\"resolvedAll\":" ++ toString resolvedAll
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") (Digest.ofBytes resolved)
   out := arrayJsonInto (out ++ ",\"sealedReads\":") sealedReads nameJsonInto
-  -- Every read of the compile is in the raw sets, unless commands were reused from an `--incr-load` snapshot or
-  -- imported-read recording is off; a heartbeat exhaustion (`noskip`) leaves them complete.
-  let recordedAll := !incrLoaded && usageReadsEnabled ()
+  -- Every read of the compile is in the raw sets, unless commands were reused from an `--incr-load` snapshot,
+  -- imported-read recording is off, or the recorder heap was not reserved (whatever recorded then is not the record);
+  -- a heartbeat exhaustion (`noskip`) leaves them complete.
+  let recordedAll := !incrLoaded && usageReadsEnabled () && recorderHeapFailure == 0
   out := out ++ ",\"sealedReadsComplete\":" ++ toString recordedAll
   out := arrayJsonInto (out ++ ",\"specKeys\":") (ownSpecKeys env) fun acc (d, n) =>
     (nameJsonInto ((digestJsonInto (acc.push '[') d).push ',') n).push ']'

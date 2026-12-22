@@ -64,6 +64,17 @@ objects alive. -/
 @[inline] def usageKeep {α : Type} (a : @& α) : BaseIO α :=
   if Internal.isStage0 () then pure a else usageKeepNative a
 
+@[extern "lean_usage_heap_failure"]
+private def usageHeapFailureNative : BaseIO UInt32 := pure 0
+@[extern "lean_usage_heap_usable"]
+private def usageHeapUsableNative : BaseIO Bool := pure true
+
+/-- The error number of the recorder heap's failed reservation (`src/runtime/mimalloc.cpp`), 0 when it has its arena. -/
+def usageHeapFailure : BaseIO UInt32 := if Internal.isStage0 () then pure 0 else usageHeapFailureNative
+/-- Whether there is a recorder heap: its arena was reserved, or `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST=1` (tests only)
+made one in the compile's arenas. Without one, the frontend leaves usage recording off. -/
+def usageHeapUsable : BaseIO Bool := if Internal.isStage0 () then pure true else usageHeapUsableNative
+
 /--
 Runs `record`, a recorder's update of the state that usage recording keeps, on what it may keep of `a` (`usageKeep`),
 in the usage recorder's heap (`usageHeapEnter`) and without counting what it allocates in this thread's heartbeats
