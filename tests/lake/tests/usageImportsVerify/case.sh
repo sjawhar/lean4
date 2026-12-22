@@ -345,6 +345,34 @@ EOF
   test_cmd grep -F 'foreign.trace' verify.json
   ;;
 
+# F0's generated modules (`.lake/gen`): G's source is written by the target `gen`, which G's library needs, and does
+# not exist before a build of it. `verify` builds the root package's targets once, then reads the graph
+generated)
+  base
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target gen pkg : FilePath := do
+  let out := pkg.dir / ".lake/gen/G.lean"
+  Job.async do
+    createParentDirs out
+    IO.FS.writeFile out "import T.Edit\ndef g : Nat := editVal\n"
+    return out
+lean_lib G where
+  srcDir := ".lake/gen"
+  roots := #[`G]
+  needs := #[gen]
+EOF
+  prepare T -- T.Base T.Edit T.Spare
+  test_cmd_fails test -e .lake/gen/G.lean
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  test_cmd test -e .lake/gen/G.lean
+  ;;
+
 # Case 35: a build step starts a watcher that rewrites a file right after `verify` reads it. Every process a build
 # leaves running is killed before the workspace is read, and a build that leaves one is refused
 late-watcher)
