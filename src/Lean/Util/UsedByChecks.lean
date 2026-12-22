@@ -326,8 +326,9 @@ def noteTreeRootNative {α : Type u} (e : @& Expr) (code : UInt64) (args : @& Ar
 root key has code `code` (`Lean.Meta.DiscrTree.Key.usageCode`) and children `args`. Every retrieval calls it, those on
 no indexed extension's tree with `tree = 0`, so that the keys it computes (`noteTreeKey`) never reach another query's
 record. `flags`: bit 1 for a unification retrieval (`getUnify`), else strict (`getMatch`). The recorder keeps no
-reference to a query's nodes: it knows a node by its address, its expression data and a hash of its first nodes, and a
-position where nodes of one such identity disagree is unknown (`src/library/usage_digest.cpp`, `tree_id`).
+reference to a query's nodes: it knows a node by its address, its expression data and a hash of its whole contents up
+to a node budget, and a position where nodes of one such identity disagree, or past the budget, is unknown
+(`src/library/usage_digest.cpp`, `tree_id`).
 Not inlined: the retrieval sees one call that returns `x`, with no branch, so its code reuses the same cells and
 allocates what it allocated without the recorder. -/
 @[noinline, never_extract]
