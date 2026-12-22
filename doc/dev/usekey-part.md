@@ -145,7 +145,8 @@ Version 28 (`doc/dev/usekey.md`):
  "modsys":M,"olean":O,"pins":P,["private":R,]["server":S,]"usage":U,"version":28,"views":W}
 ```
 
-`H`, `HE`: the header's `importerHead` and `importerEHead` (`importerE` absent when that is `null`). `W`:
+`H`: the header's `importerHead` with the header's `importedClosures` added (`importedClosures` second, in `NameMap`
+order as `I` has them); `HE`: the header's `importerEHead` (`importerE` absent when that is `null`). `W`:
 `{"digest":<views>,"importer":<importer>,"importerE":<importerE>}` of the header. The other values are version 27's:
 
 (one line, no whitespace). `C`: Lake's `closureHash`, with the header's `importedClosures` when `flat` is false.
