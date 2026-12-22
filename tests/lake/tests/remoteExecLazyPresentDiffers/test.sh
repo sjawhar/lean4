@@ -309,21 +309,24 @@ after_marker() {
   sed -n '/B-eval-marker/,$p' "$1" | grep -F -- "$2"
 }
 
-# Rows unhashable-record, dir-record, fifo-record, readonly-hash, stale-ltar-hash and unreadable-ltar: the held chain,
-# then `lake build +T.B:ltar`, which fetches T.B's outputs and writes their `.hash` files, its archive and the archive's
-# `.hash`; from copies of that state, each with the damage of row NAME, `lake build T.B` with the service up, with the
-# setting on and with it off, each under `timeout`, so that a build that blocks on a read ends with exit 124. The exit
-# is EXPECTED under both settings, the messages printed are the same, and a line that holds TEXT prints after T.B's
-# saved log: a lazy replay decides its fetch before the log without the outputs it cannot hash, hashes and checks its
-# artifacts after it, and takes an existing `.hash` file without writing it.
+# Rows unhashable-record, dir-record, fifo-record, readonly-hash, unreadable-stale-hash, stale-ltar-hash and
+# unreadable-ltar: the held chain, then `lake build +T.B:ltar`, which fetches T.B's outputs and writes their `.hash`
+# files, its archive and the archive's `.hash`; from copies of that state, each with the damage of row NAME, `lake build
+# TARGET` (by default T.B) with the service up, with the setting on and with it off, each under `timeout`, so that a
+# build that blocks on a read ends with exit 124. The exit is EXPECTED under both settings, the messages printed are the
+# same, and a line that holds TEXT prints after T.B's saved log: a lazy replay decides its fetch before the log without
+# the outputs it cannot hash, hashes and checks its artifacts after it, and takes an existing `.hash` file without
+# writing it.
 #   unhashable-record: T.B's `.ilean`, an output that its record holds, with mode 000 and no `.hash`
 #   dir-record: a directory at T.B's `.ilean`, with no `.hash`
 #   fifo-record: a FIFO at T.B's `.ilean`, whose `.hash` Lake trusts, so that no build opens it
 #   readonly-hash: T.B's `.ilean.hash` with mode 0444, which needs a user other than root
+#   unreadable-stale-hash: T.B's `.ilean` with mode 000 and a `.hash`, which Lake trusts, with another hash than the
+#     trace's; T.B's outputs are then not its record's, so the TARGET T.C, which imports T.B, promotes it first
 #   stale-ltar-hash: T.B's `.ltar.hash` with another hash
 #   unreadable-ltar: T.B's `.ltar` with mode 000
 present_damaged() {
-  local name=$1 expected=$2 text=$3 tree=$W/$1 ir=.lake/build/ir/T setting lazy copy status failures=0
+  local name=$1 expected=$2 text=$3 target=${4:-T.B} tree=$W/$1 ir=.lake/build/ir/T setting lazy copy status failures=0
   held_seed "$name" "$OUT/B.ilean"
   remote_build "$name-ltar" "$tree" +T.B:ltar
   test_exp -f "$tree/$OUT/B.ilean"
@@ -354,12 +357,16 @@ present_damaged() {
         mkfifo "$copy/$OUT/B.ilean"
         ;;
       readonly-hash) unwritable "$copy/$OUT/B.ilean.hash" ;;
+      unreadable-stale-hash)
+        printf '0123456789abcdef' > "$copy/$OUT/B.ilean.hash"
+        unreadable "$copy/$OUT/B.ilean"
+        ;;
       stale-ltar-hash) printf '0123456789abcdef' > "$copy/$ir/B.ltar.hash" ;;
       unreadable-ltar) unreadable "$copy/$ir/B.ltar" ;;
     esac
     status=0
     LAKE="$W/$name-lake" LAKE_REMOTE_EXEC_LAZY=$lazy LAKE_CACHE_DIR="$copy-cache" FAKE_CAS="$copy-cas" \
-      service_at "$name-$setting" "$copy" build T.B || status=$?
+      service_at "$name-$setting" "$copy" build "$target" || status=$?
     messages "$name-$setting" "$copy" "$status" > "$copy.messages"
   done
   test_cmd diff -u "$W/$name-on.messages" "$W/$name-off.messages" || failures=$((failures + 1))
@@ -386,6 +393,7 @@ row unhashable-record present_damaged unhashable-record 1 'permission denied (er
 row dir-record present_damaged dir-record 1 'inappropriate type (error code: 21, illegal operation on a directory)'
 row fifo-record present_damaged fifo-record 0 'Build completed successfully'
 row readonly-hash present_damaged readonly-hash 0 'Build completed successfully'
+row unreadable-stale-hash present_damaged unreadable-stale-hash 1 'promoting T.B: materializing failed' T.C
 row stale-ltar-hash present_damaged stale-ltar-hash 0 'T/B.ltar: does not match the hash recorded when it was packed'
 row unreadable-ltar present_damaged unreadable-ltar 1 'permission denied (error code: 13)'
 row outage outage

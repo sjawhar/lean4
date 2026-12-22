@@ -102,9 +102,11 @@ source ./lib.sh
 #      Lake cache (its trace, outputs, mappings, entries and usage-index files), so that only a restore from the mock
 #      could supply it; that leaves nothing of F13's trace states, which would all start alike. `native` (c0) is F13's
 #      `native`, whose precompiled outputs the mock supplies: their keys in the Lake cache do not mix in the setting.
-#      Its start and its push compile T.A's C with one compiler, NATIVE_CC (the service's and Lake's own, below), and
-#      the start asserts that its precompiled T.A has the push's bytes, which a restore from the mock gives back.
-#      `native.cross` (c0, `setup-file-nobuild` only) is `native` whose push and Lake's own compiles make other bytes
+#      Its push alone compiles T.A's object and module library; the service gives its start those very files, copied
+#      (`start_cc`), under the start's own service record, so a restore from the mock gives back the start's bytes on
+#      every runner, whatever compiler, flags and paths each route has, and the start asserts it (a failure prints each
+#      file's two SHA-256 and T.A's compile and link in each route). `native.cross` (c0, `setup-file-nobuild` only) is
+#      `native` whose start compiles T.A on the service and whose push and Lake's own compiles make other bytes
 #      (CROSS_CC, -O1 after Lean's -O3): its start asserts other bytes, and its cell that the command writes the push's
 #      bytes over the start's with each setting, so T.B goes out of date at its `.olean`. The record of either holds
 #      for the setting off too.
@@ -305,16 +307,14 @@ export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean"
 # A precompiled module's build loads Lake's plugin, which must be under the sysroot that the actions see.
 ( with_toolchain native-toolchain )
 NATIVE_LAKE="$W/native-toolchain/bin/lake"
-# The C compiler of the native starts and of their pushes, for the service's actions (LAKE_REMOTE_EXEC_CC) and for
-# Lake's own compiles and plain keys (LEAN_CC) alike (`group_env`, `native_cc`): this runner's `cc`, with the
-# toolchain's library directory, where a standalone toolchain keeps the static libraries that Lean's link flags name
-# (as in ../remoteExec/cases/native.sh). Lake's own choice would be a standalone toolchain's `bin/clang`, whose bytes
-# differ from the service's `cc`, and a restore from the mock shared cache would write them over the start's. CROSS_CC
-# adds -O1 after Lean's -O3, which makes other bytes on any compiler (F14 `native.cross`).
-NATIVE_CC=$W/native-cc CROSS_CC=$W/native-cc-O1
-printf '#!/bin/sh\nexec "%s" "$@" -L "%s/lib"\n' "$(command -v cc)" "$LAKE_REMOTE_EXEC_SYSROOT" > "$NATIVE_CC"
-printf '#!/bin/sh\nexec "%s" "$@" -O1 -L "%s/lib"\n' "$(command -v cc)" "$LAKE_REMOTE_EXEC_SYSROOT" > "$CROSS_CC"
-chmod +x "$NATIVE_CC" "$CROSS_CC"
+# The service's C compiler of every native group but F14's `native`, whose start takes T.A's precompiled outputs from
+# its push (`start_cc`): this runner's `cc`. CROSS_CC is Lake's own C compiler in F14's `native.cross` and in its push:
+# `cc` with -O1 after Lean's -O3, which makes other bytes than the start's compile on any compiler, and the toolchain's
+# library directory, where a standalone toolchain keeps the static libraries that Lean's link flags name (as in
+# ../remoteExec/cases/native.sh).
+SERVICE_CC=$(command -v cc) CROSS_CC=$W/native-cc-O1
+printf '#!/bin/sh\nexec "%s" "$@" -O1 -L "%s/lib"\n' "$SERVICE_CC" "$LAKE_REMOTE_EXEC_SYSROOT" > "$CROSS_CC"
+chmod +x "$CROSS_CC"
 GH_DIR="$W/gh"
 mkdir -p "$GH_DIR"
 printf '#!/bin/sh\necho "gh $*" >> "%s"\nexit 0\n' "$W/gh.log" > "$GH_DIR/gh"
@@ -399,9 +399,10 @@ if [ "${#rc[@]}" -gt 0 ]; then
 fi
 if [ "${#shared[@]}" -gt 0 ]; then
   start_mock rc-f14
-  # The pushes of each fixture, whose T.A mappings F14 puts under its cells' input hashes (`fault_setup`); a
-  # precompiled T.A (F14 `native`, `native.cross`) has outputs of its own, which the push compiles with its cells'
-  # plain C compiler (`native_cc`)
+  # The pushes of each fixture, whose T.A mappings F14 puts under its cells' input hashes (`fault_setup`). A precompiled
+  # T.A (F14 `native`, `native.cross`) has outputs of its own, compiled once, by the push, with Lake's own C compiler
+  # (`native.cross`: CROSS_CC); its build logs each command (-v), which a failed start check prints (`native_diff`).
+  # A `native` start takes those very files (`start_cc`).
   pushes=(chain mchain)
   case " ${shared[*]} " in *':F14:c0:native '*) pushes+=(chain-native mchain-native) ;; esac
   case " ${shared[*]} " in *':F14:c0:native.cross '*) pushes+=(chain-native-cross) ;; esac
@@ -411,9 +412,11 @@ if [ "${#shared[@]}" -gt 0 ]; then
     if [ -n "$push_var" ]; then native=native push_lake=$NATIVE_LAKE; fi
     make_fixture "${fx%%-*}" "$W/rc-push-$fx" u "$native"
     (
-      if [ -n "$push_var" ]; then LEAN_CC=$(native_cc "$push_var"); export LEAN_CC; fi
-      LAKE=$push_lake LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true push_build "rc-push-$fx" "$W/rc-push-$fx" T.C
+      if [ "$push_var" = native.cross ]; then export LEAN_CC=$CROSS_CC; fi
+      LAKE=$push_lake LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true push_build "rc-push-$fx" "$W/rc-push-$fx" \
+        ${push_var:+-v} T.C
     )
+    if [ "$push_var" = native ]; then start_cc "$fx"; fi
     if [ ! -f "$(mapping_of "$W/rc-push-$fx" T.A)" ]; then
       echo "FAILURE: the push of $fx left no mapping of T.A in the mock shared cache"
       exit 1
