@@ -164,7 +164,8 @@ Without `"input":"<hex>",` the bytes give the usage-index name (`Hash.ofString`)
 7. `importedClosures`: `closureHash` (with them when `flat` is false).
 8. `extra`: per entry (`findModule?`; the binding's `moduleDigest` must equal the header's, and the `.olean` hash is
    Lake's `contentHash`).
-9. Pins: the pins from `rows`; Lake's `pinsHash` over `importArts`.
+9. Pins: the pins from `rows` (with `rowsExact` `false`, from the `.usage`'s `closureFlat` rows, by the same rule);
+   Lake's `pinsHash` over `importArts`.
 10. The join, with `pins`, `olean`, `usage`, `server`, `private` and the segments.
 11. A service compile: `oleanSha` and `usage` against the run's record (Lake checks it before step 5).
 
