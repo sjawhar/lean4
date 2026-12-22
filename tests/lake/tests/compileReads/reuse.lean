@@ -1,19 +1,37 @@
 import Lake.Build.ModuleReads
+import Lake.Build.Common
 import Lean.Util.ReadRecord
 /-!
 A removal, rename or hard link frees or moves its object, whose inode a later allocation of the same compile can get
 back (LINUX-2693). Each record here holds that reuse outright: the removal of `data/flag`, which the compile did not
 create, has the device and inode of a file the compile allocated at a random name. The removal must give no key; the
 compile's removal of its own file at the name it allocated it at, and a failed removal in the stage, stay scratch.
+So must a create at a fixed name outside the stage whose inode, once the file is gone, a scratch output got back (a
+service compile's create of `data/made.txt` was keyed that way in CacheHitPerf's main-94e9b81d0235.ZUsJg4), and an open
+of a file the compile did not create whose inode is that of a file it allocated at a random name. And the identity Lake
+takes around a hash (`withFileId`) must be none when the file changed in place while it was read, and an import
+artifact's open is keyed only by the object Lake hashed, by its state as well as its device and inode.
 -/
 open Lake System Lean
 
 def check (ok : Bool) (what : String) : IO Unit :=
   unless ok do throw <| IO.userError s!"failed: {what}"
 
-/-- The verdict on a record of the entries `reads` (`#[spelling, op, phases, state, dev, ino, created, read]`), of the
-toolchain this `lean` runs from (`sysroot`, `libDir`): a record that names no toolchain, or another one, gets no key
-whatever it holds (`ReadInputs.ranFrom`, as roots.lean checks). -/
+/-- The read verdict on a record of `reads` whose import artifacts are `imports`. -/
+def verdictWith (dir : FilePath) (reads : Array (Array String))
+    (imports : Std.HashMap String (Option (String × String × String))) : IO ReadVerdict := do
+  let some sysroot := (← IO.appPath).parent.bind (·.parent) | throw <| IO.userError "no sysroot"
+  let real := (← IO.FS.realPath sysroot).toString
+  let ranFrom := #[real, (← IO.FS.realPath (sysroot / "lib" / "lean")).toString]
+  let file := dir / "reads.json"
+  IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson Lean.ReadRecord.version),
+    ("cwd", toJson dir.toString), ("sysroot", toJson real), ("libDir", toJson s!"{real}/lib/lean"),
+    ("reads", toJson reads)]
+  ModuleReads.ofLeanRecord file
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom, imports}
+
+/-- The verdict on a record of the entries `reads` (`#[spelling, op, phases, state, dev, ino, created, read]`) of a
+compile of the toolchain this `lean` runs from (by its real paths, as Lake passes them). -/
 def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := do
   let some sysroot := (← IO.appPath).parent.bind (·.parent) | throw <| IO.userError "no sysroot"
   let real := (← IO.FS.realPath sysroot).toString
@@ -41,4 +59,30 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
     check r.known s!"a {op} of the file the compile allocated, at the name it allocated it at: scratch"
   let r ← verdict dir #[#[(dir / "stage" / "x").toString, "remove", "c", "absent", "", "", "", ""]]
   check r.known "a failed removal in the stage: scratch"
+  let made := (dir / "data" / "made.txt").toString
+  let output := #[(dir / "stage" / "N.ilean").toString, "create", "c", "file", "7", "43", "1", ""]
+  let r ← verdict dir #[#[made, "create", "c", "file", "7", "43", "1", ""], output]
+  check (!r.known) "a create at a fixed name outside the stage, whose inode came back as a scratch output: no key"
+  check (r.first? == some (made, "create")) "the verdict names the create"
+  let r ← verdict dir #[output]
+  check r.known "the scratch output alone: scratch"
+  let other := (dir / "data" / "other.txt").toString
+  let r ← verdict dir #[#[tmp, "mktemp", "c", "file", "7", "44", "1", ""],
+    #[other, "open", "c", "file:2:1.0", "7", "44", "", "2:0000000000000000"]]
+  check (!r.known) "an open of a file the compile did not create, whose inode is that of its scratch file: no key"
+  check (r.first? == some (other, "open")) "the verdict names the open"
+  -- A file changed in place while its hash was taken keeps its device and inode: the identity must be none
+  let f := dir / "inplace.txt"
+  IO.FS.writeFile f "one"
+  let (_, id?) ← withFileId f (do let b ← IO.FS.readBinFile f; IO.FS.writeFile f "changed"; pure b)
+  check id?.isNone "a file changed in place while it was hashed has no identity"
+  let (_, id?) ← withFileId f (IO.FS.readBinFile f)
+  check id?.isSome "a file read at rest has its identity"
+  -- An import artifact whose inode came back as a later file's: the same device and inode, another state
+  let imp := (dir / "lib" / "A.olean").toString
+  let hashed : Std.HashMap String _ := ({} : Std.HashMap String _).insert imp (some ("7", "50", "file:100:1.000000001"))
+  let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:2.000000002", "7", "50", "", ""]] hashed
+  check (v.changed? == some imp) "an import's open of another object at its device and inode: not the key's file"
+  let v ← verdictWith dir #[#[imp, "mmap", "h", "file:100:1.000000001", "7", "50", "", ""]] hashed
+  check v.changed?.isNone "an import's open of the object Lake hashed: keyed"
   IO.println "ok"

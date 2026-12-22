@@ -176,18 +176,30 @@ def identityOf (path : String) : BaseIO (String × String) := do
   | .ok m => return (toString m.device, toString m.inode)
   | .error _ => return ("", "")
 
+/-- The state of an object as the runtime's read record writes it (`read_state` in `src/runtime/io.cpp`):
+`<kind>:<size>:<sec>.<nsec>` of its modification time, with the kind `file`, `dir`, `link` or `other`. -/
+public def stateOf (m : IO.FS.Metadata) : String :=
+  let kind := match m.type with
+    | .dir => "dir"
+    | .file => "file"
+    | .symlink => "link"
+    | _ => "other"
+  let ns := toString m.modified.nsec
+  s!"{kind}:{m.byteSize}:{m.modified.sec}.{"".pushn '0' (9 - ns.length)}{ns}"
+
 /--
 What Lake handed a compile, whose observations the key determines (`ModuleReads.classify`), all absolute and normalized:
 the files whose raw bytes the key hashes (the setup file, plugins, dynlibs, the `needs` files; on the build service,
 every file of the action's input root that Lake handed it); the import artifacts Lake builds and hands it, each with the
-device and inode of the file Lake took its hash from (`none` if unknown); the toolchain's directories (as spelled and by
+device, inode and state (`stateOf`) of the file Lake took its hash from (`none` if unknown: a later file of the same
+device and inode, whose inode came back, has another state); the toolchain's directories (as spelled and by
 their real paths), which the key covers by the toolchain's identity; the compile's stage directory, which Lake creates
 new for each compile, with its device and inode (none on the build service); and whether the usage cutoff is on, with
 which the key stands for each import's usage, not its bytes.
 -/
 public structure ReadInputs where
   raw : Std.HashSet String := {}
-  imports : Std.HashMap String (Option (String × String)) := {}
+  imports : Std.HashMap String (Option (String × String × String)) := {}
   roots : Array String := #[]
   stage : Option String := none
   stageId : Option (String × String) := none
@@ -257,12 +269,12 @@ The verdict on a record that `lean --reads` wrote (`Lean.ReadRecord`, of version
 what Lake handed the compile (`ReadInputs`); one rule for a local compile and a compile on the build service. Each
 observation is, in this order:
 
-* scratch, when it is of an object the compile allocated (by device and inode) that is scratch: one at a random name
-  (`mktemp`), the stage directory, a declared output, or one created at a fixed name inside a scratch directory; a
-  failed lookup of a name
-  in a scratch directory; a listing of a scratch directory only if it holds exactly the names the compile created
-  there. A fixed-name allocation in a directory that existed before is not scratch: its success observed the name's
-  absence.
+* scratch, when it is of an object the compile allocated that is scratch: one at a random name (`mktemp`), the stage
+  directory, a declared output, or one created at a fixed name inside a scratch directory, matched by its name, device
+  and inode together, or by device and inode inside a scratch directory (an inode freed by a removal can come back as a
+  later object's, so the device and inode alone do not tell); a failed lookup of a name in a scratch directory; a
+  listing of a scratch directory only if it holds exactly the names the compile created there. A fixed-name
+  allocation in a directory that existed before is not scratch: its success observed the name's absence.
 * keyed, only when the key determines its result: an `exists` of a handed file or under the toolchain; an `open`,
   `mmap`, `digest`, `dlopen` or `exec` under the toolchain, of a handed raw file, or of a handed import artifact (with
   the usage cutoff on, only the header's load of one: the key holds the import's usage, not its bytes). An import
@@ -327,8 +339,11 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
   let mut scratchDirs : Std.HashSet String :=
     inp.outputDirs.fold (·.insert ·) (inp.stage.map ({} : Std.HashSet _).insert |>.getD {})
   let mut createdIn : Std.HashMap String (Array String) := {}
-  -- Each scratch object by the name the compile allocated it at, with its device and inode
-  let mut createdAt : Std.HashSet (String × String × String) := {}
+  -- Each scratch object by the name the compile allocated it at, with its device and inode (the stage by its name)
+  let mut createdAt : Std.HashSet (String × String × String) :=
+    match inp.stage, inp.stageId with
+    | some st, some (d, i) => ({} : Std.HashSet _).insert ((normalizePath st).getD st, d, i)
+    | _, _ => {}
   let creates := reads.filter (fun r => r[6]! == "1") |>.qsort (fun a b => a[0]!.length < b[0]!.length)
   for r in creates do
     let some p := normalizePath r[0]! | continue
@@ -355,9 +370,13 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
       unless inScratchDir || (dev != "" && (p?.map fun p => createdAt.contains (p, dev, ino)).getD false) do
         if first?.isNone then first? := some (spelling, op)
       continue
-    -- Scratch
-    if created == "1" && scratchIds.contains id then continue
-    if created != "1" && dev != "" && scratchIds.contains id then
+    -- Scratch. An allocation only where it is one of the scratch allocations itself (by name, device and inode): a
+    -- freed object's inode can come back as one, so the device and inode alone do not tell
+    if created == "1" && dev != "" && (p?.map fun p => createdAt.contains (p, dev, ino)).getD false then continue
+    -- An observation of a scratch object by its device and inode: in a scratch directory, or at the name the compile
+    -- allocated it at, since a freed object's inode can come back as a scratch object's
+    if created != "1" && dev != "" && scratchIds.contains id &&
+        (inScratchDir || (p?.map fun p => createdAt.contains (p, dev, ino)).getD false) then
       if op == "readdir" then
         let names := ((state.drop 5).toString.splitOn "/").filter (!·.isEmpty) |>.toArray
           |>.qsort (fun a b => compare a b == .lt)
@@ -385,9 +404,10 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
         else if let some hashed := inp.imports.get? p then
           if inp.cutoff && phases.contains 'c' then pure false
           else do
-            -- The object it reached is the one whose hash the key holds
+            -- The object it reached is the one whose hash the key holds: its device and inode, and its state, since an
+            -- inode can come back as a later file's
             if inp.identity then
-              unless hashed == some id do changed? := changed? <|> some p
+              unless hashed == some (dev, ino, state) do changed? := changed? <|> some p
             pure true
         else pure false
       | some p, "readdir" => pure <| match inp.listings.get? p with
