@@ -1623,6 +1623,11 @@ retired_drain() {
   # The hold exists before the process starts: a drain checks it once, before its reads, so a hold made later leaves a
   # drain already past that check free to read the backlog
   touch "$CASE_DIR/hold"
+  # The first build reads the sources more than 2 s after their copy, so that it records their stamps
+  # (`maySourceStamp`) and no later build writes `.lake/build/source.stamps`: the reload's write there lands under the
+  # retired watches, 4 events where it records nothing and 7 where it records the stamps, as a reload 2 s after the copy
+  # does
+  sleep 2.5
   warm --
   settle
   # Distinct new files give distinct events (IN_CREATE, IN_CLOSE_WRITE, then IN_DELETE), which the kernel does not
