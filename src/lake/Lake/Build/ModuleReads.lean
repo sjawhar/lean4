@@ -276,9 +276,12 @@ observation is, in this order:
   exist; any other listing is not keyed.
   The source is never keyed here: a compile-time read of it as bytes sees line endings, which Lake's source hash leaves
   out.
-* else, it leaves the compile with no key; `first?` names the first such observation. So does any other operation:
-  `remove`, `rmdir`, `rename` and `link` (whose success or failure observes what is at the name), and one this rule does
-  not know, which is never skipped.
+* else, it leaves the compile with no key; `first?` names the first such observation. So does any operation this rule
+  does not name, which is never skipped.
+
+A `remove`, `rmdir`, `rename` or `link` (whose success or failure observes what is at the name) is scratch only in a
+scratch directory, or where the compile allocated that object (device and inode) at that very name: it frees or moves
+the object, whose inode a later allocation of the compile can reuse. Any other leaves the compile with no key.
 
 A record of another version, or an entry that is not eight strings, is an unknown record.
 -/
@@ -307,11 +310,14 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
   let mut scratchDirs : Std.HashSet String :=
     inp.outputDirs.fold (·.insert ·) (inp.stage.map ({} : Std.HashSet _).insert |>.getD {})
   let mut createdIn : Std.HashMap String (Array String) := {}
+  -- Each scratch object by the name the compile allocated it at, with its device and inode
+  let mut createdAt : Std.HashSet (String × String × String) := {}
   let creates := reads.filter (fun r => r[6]! == "1") |>.qsort (fun a b => a[0]!.length < b[0]!.length)
   for r in creates do
     let some p := normalizePath r[0]! | continue
     if r[1]! == "mktemp" || inp.outputs.contains p || scratchDirs.contains (parentOf p) then
       scratchIds := scratchIds.insert (r[4]!, r[5]!)
+      createdAt := createdAt.insert (p, r[4]!, r[5]!)
       if r[3]!.startsWith "dir:" then scratchDirs := scratchDirs.insert p
       let name := (FilePath.mk p).fileName.getD p
       createdIn := createdIn.insert (parentOf p) ((createdIn.getD (parentOf p) #[]).push name)
@@ -323,6 +329,15 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
       (r[0]!, r[1]!, r[2]!, r[3]!, r[4]!, r[5]!, r[6]!, r[7]!)
     let p? := normalizePath spelling
     let id := (dev, ino)
+    let inScratchDir := (p?.map fun p => scratchDirs.contains (parentOf p) &&
+      (!inp.outputDirs.contains (parentOf p) || inp.outputs.contains p)).getD false
+    -- A removal, rename or hard link frees or moves its object, whose inode a later allocation of the compile can
+    -- reuse: it is scratch only in a scratch directory, or where the compile allocated that object at that very name;
+    -- else it leaves the compile with no key
+    if op == "remove" || op == "rmdir" || op == "rename" || op == "link" then
+      unless inScratchDir || (dev != "" && (p?.map fun p => createdAt.contains (p, dev, ino)).getD false) do
+        if first?.isNone then first? := some (spelling, op)
+      continue
     -- Scratch
     if created == "1" && scratchIds.contains id then continue
     if created != "1" && dev != "" && scratchIds.contains id then
@@ -333,8 +348,7 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
         if names == made then continue
       else
         continue
-    if dev == "" && (p?.map fun p => scratchDirs.contains (parentOf p) &&
-        (!inp.outputDirs.contains (parentOf p) || inp.outputs.contains p)).getD false then continue
+    if dev == "" && inScratchDir then continue
     -- Keyed
     let keyed ← match p?, op with
       | some p, "exists" => pure (inp.raw.contains p || inp.imports.contains p || underRoot p)
