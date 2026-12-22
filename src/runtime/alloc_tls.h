@@ -42,4 +42,6 @@ extern __thread lean_runtime_tls lean_g_tls;
 #endif
 /* Defined in `runtime/mimalloc.cpp`; only available (and only needed) with mimalloc. */
 void lean_mi_theap_cache_init(void);
+/* The usage recorder's heap, in an arena of its own (`runtime/mimalloc.cpp`): made once at startup. */
+void lean_usage_heap_init(void);
 }

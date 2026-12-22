@@ -944,15 +944,16 @@ private:
             auto o = o_entry->second;
             value r = type_is_scalar(t) ? unbox_t(o, t) : o;
             // `run_init` resolved `fn` (`lookup_symbol`), possibly before usage recording was switched on: this hit is a
-            // resolution too. Recorded once per interpreter, which then finds `fn` in its own cache.
+            // resolution too. Recorded once per interpreter, which then finds `fn` in its own cache. The cache entry is
+            // made with recording on or off, so that the interpreter's own work is the same either way.
             if (usage_recording_on()) {
                 std::shared_lock<std::shared_mutex> lock(*g_native_symbol_cache_mutex);
                 auto ne = g_native_symbol_cache->find(fn);
                 bool recorded = ne != g_native_symbol_cache->end() && ne->second.m_recorded;
                 lock.unlock();
                 if (!recorded) note_used(fn);
-                m_constant_cache.insert({ fn, constant_cache_entry { type_is_scalar(t), r } });
             }
+            m_constant_cache.insert({ fn, constant_cache_entry { type_is_scalar(t), r } });
             return r;
         }
 

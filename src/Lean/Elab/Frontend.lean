@@ -468,11 +468,10 @@ def runFrontend
   let (written, usage?) ← match oleanFileName? with
     | none => pure (env, none)
     | some oleanFileName => do
-      let recorded ← recordedDeclConsts
       -- the digests cover the exported axioms, so both take the stored ones
       let stored := if usageFileName?.isSome then storeExportedAxioms env else env
       let usage? := usageFileName?.map fun usageFileName =>
-        let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored recorded)
+        let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored)
         let own := ModuleUsage.localDigestsOf stored nodes
         let provides := ModuleUsage.ownProvides stored
         let indirect := ModuleUsage.ownIndirect stored
