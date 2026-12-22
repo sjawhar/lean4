@@ -507,6 +507,7 @@ USAGE:
                             --out <verify.json> [--plant <module>]
                             [--max-rounds <n>] [--scope <target>]...
                             [--log <file>] [--progress-seconds <n>]
+                            [--roots <roots.txt> --roots-graph <graph.json>...]
                             [<target>...]
   lake usage-imports verify --manifest <manifest.json> --report <report.json>
                             --coverage <coverage.json> [--scope <target>]...

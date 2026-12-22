@@ -2072,6 +2072,11 @@ structure VerifyArgs where
   log? : Option FilePath := none
   /-- `--progress-seconds <n>`: the run's memory is reported every `n` seconds, besides at each stage. -/
   progressSeconds : Nat := 60
+  /-- `--roots <file>`: the `+module` specs whose closure every build is, as CI's required builds build it. -/
+  roots? : Option FilePath := none
+  /-- `--roots-graph <graph.json>` (repeated): CI's import graphs, whose importers of an edited module the roots'
+  closure must hold. -/
+  rootsGraphs : Array FilePath := #[]
 
 def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
   | [], a => .ok a
@@ -2085,6 +2090,8 @@ def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
       else parseVerifyArgs rest { a with maxRounds? := some k }
     | none => .error s!"`--max-rounds` takes a number of rounds, not `{n}`"
   | "--log" :: p :: rest, a => parseVerifyArgs rest { a with log? := some ⟨p⟩ }
+  | "--roots" :: p :: rest, a => parseVerifyArgs rest { a with roots? := some ⟨p⟩ }
+  | "--roots-graph" :: p :: rest, a => parseVerifyArgs rest { a with rootsGraphs := a.rootsGraphs.push ⟨p⟩ }
   | "--progress-seconds" :: n :: rest, a => match n.toNat? with
     | some k => if k == 0 then .error "`--progress-seconds` takes a number of seconds of at least 1"
       else parseVerifyArgs rest { a with progressSeconds := k }
@@ -2096,6 +2103,87 @@ def parseVerifyArgs : List String → VerifyArgs → Except String VerifyArgs
   | arg :: rest, a =>
     if arg.startsWith "-" then .error s!"unexpected argument `{arg}`"
     else parseVerifyArgs rest { a with targets := a.targets.push arg }
+
+/-! ## The roots of a `verify --roots` run (`INTERFACE.md`, section `verify`, step 17) -/
+
+/-- The name that `str` spells (`Name.toString`'s form, escapes read back), or `none`. -/
+def nameOfString? (str : String) : Option Name :=
+  (nameComponents (str.foldl (fun (acc : Array Char) c => acc.push c) #[]).toList).map
+    (·.foldl Name.mkStr .anonymous)
+
+/-- A CI import graph (`lean-closure-graph/2`, as machcsl's CI inventory writes it): its path and digest, how many
+modules it has, and each module's importers in it, by name. -/
+structure CiGraph where
+  path : FilePath
+  digest : String
+  modules : Nat
+  importers : Std.HashMap Name (Array Name)
+
+/-- The roots of a run: the file and its digest, its `+module` specs as given, by name, and the CI graphs. -/
+structure Roots where
+  path : FilePath
+  digest : String
+  specs : Array String
+  names : Array Name
+  graphs : Array CiGraph
+
+/-- The roots file `path`: one `+module` spec per line (blank lines aside), each naming a module once; anything else
+is refused. That each is a module of the workspace's build graph is checked once the graph is read. -/
+def readRoots (path : FilePath) : IO (String × Array String × Array Name) := do
+  let bytes ← IO.FS.readBinFile path
+  let some text := String.fromUTF8? bytes | throw <| IO.userError s!"the `--roots` file {path} is not UTF-8"
+  let mut specs : Array String := #[]
+  let mut names : Array Name := #[]
+  let mut seen : Std.HashSet Name := {}
+  let mut n := 0
+  for l in text.splitOn "\n" do
+    n := n + 1
+    let s := l.trimAscii.copy
+    if s.isEmpty then continue
+    let bad := IO.userError s!"the `--roots` file {path}, line {n}: `{s}` is not a `+module` spec"
+    unless s.startsWith "+" && !s.contains ':' do throw bad
+    let some m := nameOfString? (s.drop 1).copy | throw bad
+    if seen.contains m then throw <| IO.userError s!"the `--roots` file {path}, line {n}: {m} again"
+    seen := seen.insert m
+    specs := specs.push s
+    names := names.push m
+  if names.isEmpty then throw <| IO.userError s!"the `--roots` file {path} names no root"
+  return (fileDigestOf bytes, specs, names)
+
+/-- The CI graph `path`: `{"schema": "lean-closure-graph/2", "modules": {module: [import, ...]}}`, each name as
+`Name.toString` writes it; anything else is refused. -/
+def readCiGraph (path : FilePath) : IO CiGraph := do
+  let bytes ← IO.FS.readBinFile path
+  let bad (why : String) := IO.userError s!"the `--roots-graph` {path} is not a `lean-closure-graph/2` graph: {why}"
+  let some text := String.fromUTF8? bytes | throw (bad "not UTF-8")
+  let j ← match Json.parse text with
+    | .ok j => pure j
+    | .error e => throw (bad s!"not JSON ({e})")
+  unless j.getObjValD "schema" == Json.str "lean-closure-graph/2" do
+    throw (bad s!"its schema is {(j.getObjValD "schema").compress}")
+  let .ok (.obj kvs) := j.getObjVal? "modules" | throw (bad "no `modules` object")
+  let entries := kvs.foldl (init := (#[] : Array (String × Json))) fun acc k v => acc.push (k, v)
+  let mut importers : Std.HashMap Name (Array Name) := {}
+  for (k, v) in entries do
+    let some m := nameOfString? k | throw (bad s!"`{k}` is not a module name")
+    let .ok imps := v.getArr? | throw (bad s!"the imports of {k} are not an array")
+    for i in imps do
+      let .ok s := i.getStr? | throw (bad s!"an import of {k} is not a string")
+      let some im := nameOfString? s | throw (bad s!"`{s}`, an import of {k}, is not a module name")
+      importers := importers.insert im (((importers[im]?).getD #[]).push m)
+  return { path, digest := fileDigestOf bytes, modules := entries.size, importers }
+
+/-- The importers of `e` in the CI graph `g`, directly or not. -/
+def CiGraph.importersOf (g : CiGraph) (e : Name) : Std.HashSet Name := Id.run do
+  let mut seen : Std.HashSet Name := {}
+  let mut todo := (g.importers[e]?).getD #[]
+  while !todo.isEmpty do
+    let m := todo.back!
+    todo := todo.pop
+    unless seen.contains m do
+      seen := seen.insert m
+      todo := todo ++ ((g.importers[m]?).getD #[])
+  return seen
 
 /-! ## The progress and the seal of a `verify` run (`INTERFACE.md`, section `verify`, Progress and the record) -/
 
@@ -2328,6 +2416,20 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   let some reportPath := a.report? | throw <| IO.userError "`verify` needs `--report <report.json>`"
   unless a.out?.isSome || a.coverage?.isSome do
     throw <| IO.userError "`verify` needs `--out <verify.json>`, or `--coverage <coverage.json>`"
+  -- `--roots`: the builds are the roots' closure, and CI's graphs say which importers it must hold
+  let roots? : Option Roots ← match a.roots? with
+    | none => do
+      unless a.rootsGraphs.isEmpty do throw <| IO.userError "`--roots-graph` needs `--roots <roots.txt>`"
+      pure none
+    | some path => do
+      unless a.scope.isEmpty && a.targets.isEmpty do
+        throw <| IO.userError "`--roots` excludes `--scope` and target arguments: the roots are every build's targets"
+      if a.coverage?.isSome then throw <| IO.userError "`--roots` excludes `--coverage`"
+      if a.rootsGraphs.isEmpty then
+        throw <| IO.userError "`--roots` needs `--roots-graph <graph.json>`, CI's graph whose importers it must cover"
+      let (digest, specs, names) ← readRoots path
+      let graphs ← a.rootsGraphs.mapM readCiGraph
+      pure (some { path, digest, specs, names, graphs })
   mon.stage "graph"
   -- The manifest's modules, which the build graph takes besides those the libraries and executables give
   let manifestBytes ← IO.FS.readBinFile manifestPath
@@ -2379,7 +2481,14 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       pure (mods, graph)
   -- The scope (`--scope`, with the targets given): every build and the build graph are its closure. Without it, the
   -- whole local graph of the workspace
-  let scope? ← if a.scope.isEmpty then pure none else some <$> resolveScope ws graph0 (a.scope ++ a.targets)
+  if let some rr := roots? then
+    for m in rr.names do
+      unless graph0.contains m do
+        throw <| IO.userError s!"the `--roots` file {rr.path} names {m}, which is not a module of the workspace"
+  let scopeSpecs := match roots? with
+    | some r => r.specs
+    | none => if a.scope.isEmpty then #[] else a.scope ++ a.targets
+  let scope? ← if scopeSpecs.isEmpty then pure none else some <$> resolveScope ws graph0 scopeSpecs
   let mods := match scope? with
     | some sc => mods0.filter (sc.modules.contains ·.name)
     | none => mods0
@@ -2461,7 +2570,59 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   let mut scopeOut : Std.HashMap Name String := {}
   let mut scopeOutJson : Array Json := #[]
   let mut scopeTraceJson : Json := .null
-  if let some sc := scope? then
+  -- With `--roots`, an importer outside the roots' closure is not built and is listed (`roots.outside`); a proposal is
+  -- `unverified` only when its module is outside the closure, or when a CI graph names an importer of it outside
+  let mut rootsOutJson : Array Json := #[]
+  let mut rootsOpaque : Std.HashMap String Nat := {}
+  if let (some sc, some rr) := (scope?, roots?) then
+    let mut libMods : Array (Name × Name × Array Name) := #[]
+    for pkg in ws.packages do
+      for lib in pkg.leanLibs do
+        libMods := libMods.push (pkg.baseName, lib.name, (← lib.getModuleArray).map (·.name))
+    for d in opaqueDependents ws sc custom do
+      rootsOpaque := rootsOpaque.insert d.kind ((rootsOpaque[d.kind]?).getD 0 + 1)
+    for e in editedReport do
+      let mut ups : Std.HashSet Name := {}
+      let mut stack := (importers0[e]?).getD #[]
+      while !stack.isEmpty do
+        let x := stack.back!
+        stack := stack.pop
+        unless ups.contains x do
+          ups := ups.insert x
+          stack := stack ++ (importers0[x]?).getD #[]
+      let deps := if sc.modules.contains e then outsideDependents ws sc libMods #[] {} e ups else #[]
+      let mut ciOut : Array (Name × FilePath) := #[]
+      let mut ciSeen : Std.HashSet Name := {}
+      for g in rr.graphs do
+        for m in (g.importersOf e).toArray.qsort nameLt do
+          unless sc.modules.contains m || ciSeen.contains m do
+            ciSeen := ciSeen.insert m
+            ciOut := ciOut.push (m, g.path)
+      if !sc.modules.contains e then
+        scopeOut := scopeOut.insert e s!"the roots' closure does not hold {e}, so no build of the roots builds it"
+      else if let some (m, g) := ciOut[0]? then
+        scopeOut := scopeOut.insert e s!"the CI importer {m} ({g}) is outside the roots' closure ({ciOut.size} CI \
+          importers outside it)"
+      if deps.isEmpty && ciOut.isEmpty && sc.modules.contains e then continue
+      let kinds := deps.foldl (init := ({} : Std.HashMap String Nat)) fun acc d =>
+        acc.insert d.kind ((acc[d.kind]?).getD 0 + 1)
+      rootsOutJson := rootsOutJson.push <| Json.mkObj [("name", nameJson e),
+        ("inClosure", .bool (sc.modules.contains e)), ("count", toJson deps.size),
+        ("first", match deps[0]? with
+          | some d => Json.mkObj (("kind", .str d.kind) :: d.id)
+          | none => .null),
+        ("kinds", Json.mkObj ((kinds.toArray.qsort (·.1 < ·.1)).toList.map fun (k, c) => (k, toJson c))),
+        ("ci", toJson ciOut.size),
+        ("ciFirst", match ciOut[0]? with
+          | some (m, g) => Json.mkObj [("module", nameJson m), ("graph", .str g.toString)]
+          | none => .null)]
+    mon.emit s!"roots: {rr.names.size} roots, a closure of {sc.modules.size} modules; {rootsOutJson.size} of \
+      {editedReport.size} edited modules have importers outside it, {scopeOut.size} unverified for CI importers \
+      outside it or for being outside it themselves"
+    if let some p := a.plant? then
+      if let some reason := scopeOut[p]? then
+        throw <| IO.userError s!"`--plant` names {p}, which the roots cannot verify: {reason}"
+  if let some sc := scope?.filter fun _ => roots?.isNone then
     let mut libMods : Array (Name × Name × Array Name) := #[]
     for pkg in ws.packages do
       for lib in pkg.leanLibs do
@@ -2579,7 +2740,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       if let some reason := scopeOut[p]? then
         throw <| IO.userError s!"`--plant` names {p}, which the scope cannot verify: {reason}"
   let editedAll := editedReport.filter (!scopeOut.contains ·)
-  if let some sc := scope? then
+  if let some sc := scope?.filter fun _ => roots?.isNone then
     mon.emit s!"scope: {sc.modules.size} modules, {sc.targets.size} targets; \
       {scopeOut.size} of {editedReport.size} edited modules unverified, as they have dependents outside it"
   -- Every path `verify` compares, reads back or writes in its output, in one form (`canonPath`): the workspace's root,
@@ -2607,7 +2768,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   match scope? with
   | none =>
     for d in ws.root.targetDecls do specs := specs.push s!"@/{str d.name}"
-  | some _ => specs := specs ++ a.scope
+  | some _ => specs := specs ++ (match roots? with | some r => r.specs | none => a.scope)
   for (kind, facet) in custom do
     let f := str facet
     if kind == Module.facetKind then
@@ -3106,7 +3267,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     ("version", toJson 1), ("status", .str status), ("githash", .str Lean.githash),
     ("source", sourceJson), ("toolchain", toolchainJson), ("environment", envJson), ("inputs", inputsJson),
     ("targets", .arr (a.targets.map .str)), ("specs", .arr (specs.map .str)),
-    ("scope", match scope? with
+    ("scope", match scope?.filter fun _ => roots?.isNone with
       | none => .null
       | some sc => Json.mkObj [("specs", .arr ((a.scope ++ a.targets).map .str)),
           ("modules", toJson sc.modules.size),
@@ -3114,6 +3275,16 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
             fun (p, t) => Json.mkObj [("package", nameJson p), ("target", nameJson t)])),
           ("packages", .arr ((sc.packages.toArray.qsort nameLt).map nameJson)),
           ("outside", .arr scopeOutJson), ("traces", scopeTraceJson)]),
+    ("roots", match scope?, roots? with
+      | some sc, some rr => Json.mkObj [("file", .str rr.path.toString), ("digest", .str rr.digest),
+          ("specs", toJson rr.specs.size), ("closure", toJson sc.modules.size),
+          ("targets", toJson sc.targets.size),
+          ("graphs", .arr <| rr.graphs.map fun g => Json.mkObj [("file", .str g.path.toString),
+            ("digest", .str g.digest), ("modules", toJson g.modules)]),
+          ("outside", .arr rootsOutJson),
+          ("opaqueOutside", Json.mkObj ((rootsOpaque.toArray.qsort (·.1 < ·.1)).toList.map fun (k, c) =>
+            (k, toJson c)))]
+      | _, _ => .null),
     ("baseline", baseJson),
     ("rounds", .arr (rounds.map (·.json))),
     ("rows", .arr rowsJson),
