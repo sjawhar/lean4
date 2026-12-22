@@ -10,7 +10,11 @@
 #           before `lean` starts): the compile read bytes its key does not hold, so it gets no key, and the build says
 #           why, naming `D.olean`. `T.Slow` holds only against the new `D`, so with `D` back as it was, the next build of
 #           `a` compiles `T.Slow` again and fails as a build from scratch does (else GAP: a stale success).
-# Each case runs with the usage cutoff off (`plain`) and on (`cutoff`).
+# Each case runs with the usage cutoff off (`plain`) and on (`cutoff`), and on with the artifact cache on and its
+# artifacts restored into the build directory (`cache`, a Lake cache of the mode's own; restored, so that the `.olean`
+# the compile opens is the build directory's, where the holds wait): a compile with no key publishes nothing, so in
+# `before` the next build cannot restore `T.Slow` from the cache under the key of the `D` it did not read (else GAP: a
+# stale success from the cache).
 source ../common.sh
 ./clean.sh
 if [ "$(uname)" != Linux ]; then echo "SKIPPED: the runtime's hold is POSIX only"; exit 0; fi
@@ -96,8 +100,13 @@ case_before() {
   results+=("before-$mode: $st")
 }
 
-for mode in plain cutoff; do
-  if [ $mode = cutoff ]; then export LAKE_USAGE_CUTOFF=1; else export LAKE_USAGE_CUTOFF=0; fi
+for mode in plain cutoff cache; do
+  if [ $mode = plain ]; then export LAKE_USAGE_CUTOFF=0; else export LAKE_USAGE_CUTOFF=1; fi
+  if [ $mode = cache ]; then
+    export LAKE_CACHE_DIR="$PWD/work/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  else
+    export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
+  fi
   case_after $mode
   case_before $mode
 done
