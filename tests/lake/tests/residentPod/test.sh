@@ -28,7 +28,8 @@ source ../resident-lib.sh
 # - reservationBusy: a reservation whose process has not written its first record yet occupies the slot until its
 #   stored deadline: clients of other workspaces, with the same or another `LAKE_RESIDENT_DIR`, build as today
 #   (`reason: pod-busy`), also one whose own start timeout the reservation's age passed (reserved).
-# - idleStopRace: a SIGTERM to a process whose accepted build runs ends no build (it ends the process after the build);
+# - idleStopRace: a SIGTERM to a process whose accepted build runs ends no build, nor does a second one (it ends the
+#   process after the build);
 #   a client that read the victim as idle, marked it `retiring` and stopped it, keeps its slot once the victim proves
 #   busy, and builds as today (`reason: pod-busy`) (retiring).
 # - privateDirGone: a process whose private directory disappears exits and leaves its pod entry, which the next client
@@ -659,7 +660,9 @@ case_idleStopRace() {
     expect_resident "$RB_PID"
     return 0
   fi
-  # The process: a SIGTERM while it runs an accepted build ends no build; the process ends after that build
+  # The process: a SIGTERM while it runs an accepted build ends no build; the process ends after that build. A second
+  # SIGTERM, as a second client's stop of the same victim sends where it reads the victim's record as idle, ends no build
+  # either
   pa=$(builder_of "$RB_PID")
   hold_module ir-a Ira "$WORK/ir1.started" "$WORK/ir1.go"
   cd "$WORK/ir-a"
@@ -668,8 +671,10 @@ case_idleStopRace() {
   cd "$WORK"
   wait_file "$WORK/ir1.started" 60 || fail "ir-a's build did not reach its held module within 60 s"
   resident_signal TERM "$pa" "$(proc_start_time "$pa")"
+  sleep 1
+  resident_signal TERM "$pa" "$(proc_start_time "$pa")"
   sleep 2
-  proc_alive "$pa" || fail "the process $pa ended on a SIGTERM during its accepted build"
+  proc_alive "$pa" || fail "the process $pa ended on a second SIGTERM during its accepted build"
   kill -0 "$ca" 2>/dev/null || fail "ir-a's build ended on its process's SIGTERM"
   touch "$WORK/ir1.go"
   await_client "$ca" 60

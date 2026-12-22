@@ -1459,7 +1459,9 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     return e.phase == "reserved" && (← IO.monoMsNow) < e.deadline + grace
   let some e ← readPodRecord? pdir id | shutdown pfx id
   unless ← holds e 0 do shutdown pfx id
-  let signalHandler ← Signal.mk 15 false
+  -- Repeating: a one-shot handler gives `SIGTERM` back its default action once it fires, so a second stop of the
+  -- process, which clients send to a victim whose record still reads `idle`, would end a build that the first deferred
+  let signalHandler ← Signal.mk 15 true
   let sigterm ← signalHandler.next
   let listener ← TCP.Socket.new
   listener.bind (.v4 {addr := .ofParts 127 0 0 1, port := 0})
