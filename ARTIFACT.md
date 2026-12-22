@@ -3,27 +3,28 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 20 (`.usage` version 21, the base's).
-- Commit built: `e36fedf86efb9e76d1189d09ab422c7459a26282` (sjawhar/lean4 `linux-2221/usage-imports`).
-- Lean core: as at the base, `59bd785f9649`. `git diff 59bd785f9649 e36fedf86efb -- src/Lean src/Init src/Std
+- Implements: INTERFACE.md Revision 20 with `--scope` and its fetch trace (`.usage` version 21, the base's).
+- Commit built: `afc0e85a9bba603d0d986f1e1f50cd161648485c` (sjawhar/lean4 `linux-2221/usage-imports`).
+- Lean core: as at the base, `59bd785f9649`: `git diff 59bd785f9649 afc0e85a9bba -- src/Lean src/Init src/Std
   src/library src/runtime src/include src/util src/kernel tests/elab` is empty. The toolchain differs from the base's
-  in Lake alone: `Lake.UsageSidecar` and its `parse?` are public, the CLI has `lake usage-imports`, and
+  in Lake alone: `Lake.UsageSidecar` and its `parse?` are public; the CLI has `lake usage-imports`;
   `Lake.compileLeanModule` writes the environment of each compile to `LAKE_COMPILE_ENV_DIR` when that variable is set
-  (`src/lake/Lake/Build/Actions.lean`, 8 lines).
+  (`src/lake/Lake/Build/Actions.lean`); and `Lake.recBuildWithIndex` appends each module whose outputs a build fetches,
+  as the JSON array of its name's components, to `LAKE_FETCH_TRACE` when that variable is set
+  (`src/lake/Lake/Build/Index.lean`, `traceModuleFetch`).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  `gs://theorem-build-io/out/linux/release-integration/e36fedf86efb9e76d1189d09ab422c7459a26282/toolchains/usage-imports-main-lxnh7-p7csj.tar.zst`,
-  generation `1797940502955970`, 1,044,593,327 bytes, SHA-256
-  `c7b601ec72a71449697c1e34817331882fe5669b48736f39bd90a224054bf0e5`.
-- `lean --githash`: `e36fedf86efb9e76d1189d09ab422c7459a26282`.
-- `lake --version`: `Lake version 5.0.0-src+e36fedf (Lean version 4.36.0)`.
-- Job: `usage-imports-main-lxnh7` in `builds-linux`, 2026-12-22T11:46:31Z to 12:01:02Z: a clean build exit 0 (release
-  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (35
-  cases) exit 0. Memory peak 17,333,956,608 bytes; `/scratch` 7.6G used. Result archive under
-  `gs://theorem-build-io/out/linux/release-integration/e36fedf86efb9e76d1189d09ab422c7459a26282/build/`.
-- The toolchain of `2a8b5ad04956`, which differs from it only by `--max-rounds`, built green the same way (Job
-  `usage-imports-main-9fqn8`, 11:30:15Z to 11:45:53Z, SHA-256 `6915300b78cd73b46360f47f88497cab7386d96e1017a3367354a398a6c86c00`,
-  under `in/` as `toolchain-2a8b5ad04956-6915300b78cd.tar.zst`, generation `1797939704526688`); the second F0 run
-  uses it.
+  `gs://theorem-build-io/out/linux/release-integration/afc0e85a9bba603d0d986f1e1f50cd161648485c/toolchains/usage-imports-main-kh5fz-8ff6l.tar.zst`,
+  generation `1797953432915079`, 1,045,506,264 bytes, SHA-256
+  `058f10a769937901bc41858790145976298689e552fd20cddf2d536a1c17618b`; the same bytes under `in/`, which build Jobs
+  can read, as `toolchain-afc0e85a9bba-058f10a76993.tar.zst`, generation `1797953623614710`.
+- `lean --githash`: `afc0e85a9bba603d0d986f1e1f50cd161648485c`.
+- `lake --version`: `Lake version 5.0.0-src+afc0e85 (Lean version 4.36.0)`.
+- Job: `usage-imports-main-kh5fz` in `builds-linux`, 2026-12-22T15:19:49Z to 15:38:24Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (49
+  cases) exit 0. Memory peak 17,270,976,512 bytes; `/scratch` 7.9G used. Result archive under
+  `gs://theorem-build-io/out/linux/release-integration/afc0e85a9bba603d0d986f1e1f50cd161648485c/build/`.
+- Replaces the record of `e36fedf86efb` (Job `usage-imports-main-lxnh7`, SHA-256
+  `c7b601ec72a71449697c1e34817331882fe5669b48736f39bd90a224054bf0e5`), which `git log -p -- ARTIFACT.md` keeps.
 - Execution image:
   `us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:4b4df1a1537ae6f81b4ad664dfe7fbdbc6540f0464a93b0c0f217cc05a96f175`.
 
@@ -48,7 +49,10 @@ and a source directory reached through a symbolic link are verified, the workspa
 too; `verify` prints each build as it ends; `apply` leaves alone a file that has its temporary file's old name (74),
 does not write through a link of that name (75), keeps a target's mode (76), and after being killed between its
 renames puts the tree back, byte for byte, on the next run (70); and `--max-rounds 1` leaves the proposal no round
-decided `unverified`.
+decided `unverified`. `--scope` adds: a module importer, a custom target and an executable outside the scope leave a
+proposal `unverified`; the same targets in the scope are built and compared; a custom target outside the scope that
+fetches no edited module is traced and clears it, one whose build fails stays a dependent; a trace names modules such
+as `T.«altr-juart»` and `T.«2nd»` exactly; and a dependency's executable without a source does not stop `verify`.
 
 Red first, each test against the toolchain before its change (fast-loop runs `/work/jobtpl-fast/runs/srv-12220753-128a66-N`):
 
@@ -66,6 +70,12 @@ Red first, each test against the toolchain before its change (fast-loop runs `/w
   and symlinked-root passes there, as Lake resolves `-d` itself; the apply cases 74, 75, 76 and 70 (`82da7f033b51`)
   fail on `819a6ff1b83e`'s code (run 10); max-rounds (`c300fe183d2b`) fails on `2a8b5ad04956`'s (run 14). Green on
   `e36fedf86efb`: `usageImportsVerify` (run 15) and `usageImports` (run 16).
+- `--scope` and its trace (runs `/work/jobtpl-fast/runs/srv-12221338-727f8a-N`): the five scope cases (`6c97888523bd`)
+  fail on `e36fedf86efb`'s code (run 1) and pass on `3d4247a9b99b` (run 3); scope-trace-clear and scope-trace-failed
+  (`9f695c750bf7`) fail on 3d42's code (run 7) and pass on `66464fc9283e` (run 11); scope-trace-escaped
+  (`f21f78b36585`) fails on 66464's code with "1 traced, 0 of 2 unverified", both proposals falsely verified (runs 15,
+  16), and passes on `81fb836e70d0` (run 18); dep-exe-missing (`e4994623eaa5`) fails on 81fb's code with "no source of
+  [test]" (run 19). Green on `afc0e85a9bba`: `usageImportsVerify` (run 21) and `usageImports` (run 22).
 
 Each control breaks one mechanism on a scratch commit (not for merge) and must fail the cases that need it; each did:
 
@@ -91,9 +101,12 @@ Each control breaks one mechanism on a scratch commit (not for merge) and must f
 | input | `a5aea34a2e93` (`6d63`) | `apply` checks no recorded input | apply-input | 15 |
 | trace | `0e1f78691b45` (`6d63`) | every `.trace` counts by its log | foreign-trace | 16 |
 | lexical | `1eb8e6d4d946` (`68ec92bfb6db`) | paths normalized lexically, no real path | symlinked-srcdir, while cross-package passes | 3 |
+| scope | `1d826ffa0308` (`3d4247a9b99b`) | no dependent outside the scope found | scope-importer, scope-target-outside, scope-exe-outside: each exits 0 | 4 |
+| tracenone | `7beab45e2b4f` (`66464fc9283e`) | every trace ignored | scope-trace-clear: exit 1 for 0 | 12 |
 
 The runs of the first nine rows are on the fast-loop server `12220753-128a66`, those of the next ten on
-`12220932-070356`, and that of the last on `12221039-8fc1d8` (`/work/jobtpl-fast/runs/srv-<server>-<run>`). The
+`12220932-070356`, that of lexical on `12221039-8fc1d8`, and those of the last two on `12221338-727f8a`
+(`/work/jobtpl-fast/runs/srv-<server>-<run>`). The
 lexical control is the test of the choice of the real path: lexical normalization verifies case 20 and fails the
 symbolically linked source directory. The read-back and the inode check overlap on the hardlink case by
 design: the inode check refuses it before any build, and the read-back sees B's edit in A's file; the combined control
