@@ -1258,25 +1258,6 @@ def snapshot (mods : Array Module) (cache : DigestCache) : IO (Snapshot × Diges
     unless outs.isEmpty do snap := snap.insert m.name outs
   return (snap, cache)
 
-/-- Every module of every library of every package of the workspace, and every module of `names` the workspace builds
-(a module a library does not list, but builds as an import of one of its modules, as `Workspace.findModule?` finds it),
-each name once. -/
-def workspaceModules (ws : Workspace) (names : Array Name) : IO (Array Module) := do
-  let mut seen : Std.HashSet Name := {}
-  let mut out := #[]
-  for pkg in ws.packages do
-    for lib in pkg.leanLibs do
-      for m in ← lib.getModuleArray do
-        unless seen.contains m.name do
-          seen := seen.insert m.name
-          out := out.push m
-  for n in names do
-    unless seen.contains n do
-      if let some m := ws.findModule? n then
-        seen := seen.insert n
-        out := out.push m
-  return out
-
 /-- The import commands of a header, each with the module it names and its byte range in the source. -/
 partial def importCommands (stx : Syntax) : Array (Name × Nat × Nat) :=
   if stx.getKind == ``Lean.Parser.Module.import then
@@ -1285,6 +1266,41 @@ partial def importCommands (stx : Syntax) : Array (Name × Nat × Nat) :=
     | _, _, _ => #[]
   else
     stx.getArgs.foldl (fun acc a => acc ++ importCommands a) #[]
+
+/-- The local build graph of the workspace: every module its libraries list, every module of `names` it builds, and
+every local module those import, transitively, as Lake finds them (`Workspace.findModule?`); with each module's imports
+as its source's header gives them. A library builds its roots' local imports though it does not list them, so the
+graph holds every importer that a build of the workspace's modules reaches, from any library's root. -/
+def buildGraph (ws : Workspace) (names : Array Name) :
+    IO (Array Module × Std.HashMap Name (Array Name)) := do
+  let mut seen : Std.HashSet Name := {}
+  let mut todo : Array Module := #[]
+  for pkg in ws.packages do
+    for lib in pkg.leanLibs do
+      for m in ← lib.getModuleArray do
+        unless seen.contains m.name do
+          seen := seen.insert m.name
+          todo := todo.push m
+  for n in names do
+    unless seen.contains n do
+      if let some m := ws.findModule? n then
+        seen := seen.insert n
+        todo := todo.push m
+  let mut graph : Std.HashMap Name (Array Name) := {}
+  let mut k := 0
+  while h : k < todo.size do
+    let m := todo[k]
+    k := k + 1
+    let text ← IO.FS.readFile m.leanFile
+    let (header, _, _) ← Parser.parseHeader (Parser.mkInputContext text m.leanFile.toString)
+    let imps := (importCommands header.raw).map (·.1)
+    graph := graph.insert m.name imps
+    for i in imps do
+      unless seen.contains i do
+        if let some d := ws.findModule? i then
+          seen := seen.insert i
+          todo := todo.push d
+  return (todo, graph)
 
 /-- The declaration `--plant` appends to its module, after its last line. -/
 def plantedDecl : String := "\ntheorem usageImportsPlanted : True := trivial\n"
@@ -1402,20 +1418,20 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   let some manifestPath := a.manifest? | throw <| IO.userError "`verify` needs `--manifest <manifest.json>`"
   let some reportPath := a.report? | throw <| IO.userError "`verify` needs `--report <report.json>`"
   let some outPath := a.out? | throw <| IO.userError "`verify` needs `--out <verify.json>`"
-  -- The manifest's graph: each module's imports
+  -- The manifest's modules, which the build graph takes besides those the libraries list
   let entries ← IO.ofExcept <| modulesOf "manifest" manifestPath (← readJsonFile "manifest" manifestPath)
-  let mut graph : Std.HashMap Name (Array Name) := {}
+  let mut manifestNames : Array Name := #[]
   for e in entries do
     let name ← IO.ofExcept <| (field e "name").bind nameOfJson
     match (e.getObjValD "kind").getStr? with
-    | .ok "module" =>
-      let imps ← IO.ofExcept do (← (← field e "imports").getArr?).mapM fun i => do nameOfJson (← field i "module")
-      graph := graph.insert name imps
+    | .ok "module" => manifestNames := manifestNames.push name
     | _ => pure ()
+  -- The workspace's build graph, from the sources as they are before any edit: every module a build reaches
+  let (mods, graph) ← buildGraph ws (manifestNames.qsort nameLt)
   let mut importers : Std.HashMap Name (Array Name) := {}
   for (m, imps) in graph do
     for i in imps do importers := importers.insert i (((importers[i]?).getD #[]).push m)
-  -- The edited modules and every module of the manifest whose closure holds one
+  -- The edited modules and every module of the build graph whose closure holds one
   let coneOf (seeds : Array Name) : Std.HashSet Name := Id.run do
     let mut seen : Std.HashSet Name := seeds.foldl (·.insert ·) {}
     let mut todo := seeds
@@ -1445,7 +1461,6 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   let rows ← IO.ofExcept <| (modulesOf "report" reportPath rj).bind (·.mapM Proposal.ofJson)
   if let some p := a.plant? then
     unless rows.any (·.name == p) do throw <| IO.userError s!"`--plant` names {p}, which is not a row of the report"
-  let mods ← workspaceModules ws ((graph.toArray.map (·.1)).qsort nameLt)
   -- Each module's source, and the outputs Lake builds for it
   let srcOf : Std.HashMap Name FilePath := mods.foldl (fun m x => m.insert x.name x.leanFile) {}
   let outsOf : Std.HashMap Name (Array (String × FilePath)) :=
@@ -1453,9 +1468,13 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
   let editedAll := (rows.filter fun r => !r.remove.isEmpty || r.replace.isSome || a.plant? == some r.name).map (·.name)
   for m in editedAll do
     unless srcOf.contains m do throw <| IO.userError s!"the workspace has no module {m}, which the report edits"
-    unless graph.contains m do throw <| IO.userError s!"the manifest has no module {m}, which the report edits"
+    unless graph.contains m do throw <| IO.userError s!"the build graph has no module {m}, which the report edits"
   let unionCone := coneOf editedAll
   let cone := mods.filter (unionCone.contains ·.name)
+  -- The cone's modules that no other module of the cone imports: built besides the targets, so that every importer of
+  -- an edited module is built and compared, whichever library reaches it
+  let coneTops := (cone.filter fun m => !((importers[m.name]?).getD #[]).any unionCone.contains).map
+    fun m => s!"+{m.name}"
   let mut originals : Std.HashMap Name ByteArray := {}
   for m in editedAll do originals := originals.insert m (← IO.FS.readBinFile ((srcOf[m]?).getD ⟨""⟩))
   let tmp ← IO.FS.createTempDir
@@ -1484,7 +1503,7 @@ def runVerify (ws : Workspace) (args : List String) : IO UInt32 := do
       m.clearOutputArtifacts
       m.clearOutputHashes
     let child ← IO.Process.spawn {
-      cmd := lake.toString, args := #["build"] ++ a.targets, cwd := some ws.root.dir
+      cmd := lake.toString, args := #["build"] ++ a.targets ++ coneTops, cwd := some ws.root.dir
       env := #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false")] }
     child.wait
   -- The sources with the plain removals of `plain` and, on top of them, the replacements of `repl`

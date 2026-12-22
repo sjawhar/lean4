@@ -259,8 +259,8 @@ the records of its compile, and the read set itself. `analyze` takes the binding
   `isModule` and the effective imports exactly as `lean --deps-json` gives them, implicit `Init` entries included, each
   `{module, all, public, meta}` as Buck's `LeanModule` keeps it. A name may appear in more than one entry. `analyze:
   true` selects the repo-owned population; the other entries give the graph and the reads of downstream consumers.
-- Every module that imports an analyzed module must be in the manifest: its reads constrain the analyzed module, and
-  `verify` takes its imports from the manifest to tell which edit a difference in its outputs comes from.
+- Every module that imports an analyzed module should be in the manifest: its reads constrain the analyzed module.
+  One the manifest leaves out is not protected by the analysis, and `verify`, which builds it, drops what breaks it.
 - `keep` (optional): imports the module must keep, each `{module, reason}`, as Shake's `shake: keep`: a generated
   module whose imports are the theorems CI selects, or an umbrella that gathers proofs. `analyze` never proposes
   removing or replacing a kept import, and the module's other imports are still analyzed. A kept import is reach as
@@ -433,21 +433,26 @@ same manifest and the report `analyze` wrote. It decides which proposals hold, b
 
 ### What it does
 
-1. The baseline. It runs `lake build` with the targets given (the workspace's default targets if none), with
+1. The build graph. `verify` reads, before any edit, the header of every module the workspace builds: every module a
+   `lean_lib` of a package of the workspace lists, every module of the manifest, and every local module those import,
+   transitively, as Lake finds it (`Workspace.findModule?`; a library builds the local imports of its roots, though it
+   does not list them). The cone of an edit is the module it edits (or `--plant` names) and every module of this graph
+   whose closure holds it, whichever library's root reaches it.
+2. The baseline. It runs `lake build` with the targets given (the workspace's default targets if none) and the modules
+   of the cone that no other module of the cone imports, so that every module of the cone is built, with
    `LAKE_USAGE_CUTOFF=false` and `LAKE_ARTIFACT_CACHE=false`, so that every module whose inputs changed is compiled
    again and nothing is restored from a cache. Before each build it deletes the build outputs, the output hashes and
-   the trace of every module of the affected cone: each module that a row edits (or `--plant` names) and each module
-   of the manifest whose closure holds one of them. So every module of the cone is compiled again in every build. It
-   then records the outputs of every module of every `lean_lib` of every package of the workspace: for each output
-   file present, of the kinds `.olean`, `.olean.private`, `.olean.server`, `.ilean`, `.c`, `.ir` and `.ir.sig`, at
-   the paths Lake builds them (`Module.oleanFile` and its siblings), its digest: the SHA-256 of its bytes in 64
-   lowercase hex digits, a colon, and its size in bytes in decimal. A baseline build that fails is invalid (exit 2), and
-   so is a module of the report that the workspace does not have, or whose `.olean` the baseline did not build.
-2. The edits. In a round, each edited module's source is changed in place: each import command that names a removed
+   the trace of every module of the cone, so every module of the cone is compiled again in every build. It then
+   records the outputs of every module of the build graph: for each output file present, of the kinds `.olean`,
+   `.olean.private`, `.olean.server`, `.ilean`, `.c`, `.ir` and `.ir.sig`, at the paths Lake builds them
+   (`Module.oleanFile` and its siblings), its digest: the SHA-256 of its bytes in 64 lowercase hex digits, a colon,
+   and its size in bytes in decimal. A baseline build that fails is invalid (exit 2), and so is a module of the report
+   that the workspace does not have, or whose `.olean` the baseline did not build.
+3. The edits. In a round, each edited module's source is changed in place: each import command that names a removed
    module is overwritten with spaces, so that every other byte of the file keeps its line and its column; each added
    import is written after the header's last import command, on that command's line. Then the same build runs, and
    the outputs are recorded again.
-3. The comparison. Every output file of every module must have its baseline digest, and be present in both builds or
+4. The comparison. Every output file of every module must have its baseline digest, and be present in both builds or
    in neither, except three outputs of an edited module, which carry its header and are compared with the header
    masked: its `.olean`, both read and saved again with an empty `imports` (`Lean.readModuleData`,
    `Lean.saveModuleData`), compared byte for byte; its `.ilean`, compared as JSON without `directImports`; and its
@@ -455,27 +460,28 @@ same manifest and the report `analyze` wrote. It decides which proposals hold, b
    calls to them (`lean_object* initialize_…(uint8_t builtin);`, and `res = initialize_…(builtin);` with the two
    lines that follow it). A module of the cone whose `.olean` the build did not write (the build failed at it or
    before it) differs too.
-4. The verdict of a round. A round passes when its build exits 0 and no module differs. Otherwise, of the modules that
+5. The verdict of a round. A round passes when its build exits 0 and no module differs. Otherwise, of the modules that
    differ, those none of whose closure differs are blamed on an edit: such a module, when it is edited itself, drops
-   its own proposal of the round; else every edited module of its closure (by the manifest's imports) drops its
-   proposal of the round. A module outside the manifest that differs drops every proposal of the round, and so does a
-   round that blames none (a failed build with no output that differs). The round is then run again without the
-   dropped proposals. Each run again drops at least one proposal, so the rounds end.
-5. Plain removals first. The first rounds apply each row's `remove`. When they pass, the next rounds apply, on top of
+   its own proposal of the round; else every edited module of its closure (by the build graph) drops its proposal of
+   the round. A module outside the build graph that differs drops every proposal of the round, and so does a round that
+   blames none (a failed build with no output that differs). The round is then run again without the dropped
+   proposals. Each run again drops at least one proposal, so the rounds end.
+6. Plain removals first. The first rounds apply each row's `remove`. When they pass, the next rounds apply, on top of
    the plain removals that passed, each `replace` of a row whose plain removals passed; a failing replacement is
    dropped, its module keeps its plain removals, and only replacements are blamed in these rounds (the plain removals
    passed without them). So a failing replacement never costs a plain removal its verification.
-6. The determinism control. The original sources are restored, the cone is deleted and built again, and every
+7. The determinism control. The original sources are restored, the cone is deleted and built again, and every
    output must have its baseline digest. If one does not, the build does not repeat, and the comparisons mean nothing:
    invalid (exit 2). The sources are restored on every exit, error or not.
-7. `--plant <module>`, the planted-difference control: the module's source, in every round that edits it (it is edited
+8. `--plant <module>`, the planted-difference control: the module's source, in every round that edits it (it is edited
    in the first round, with or without a plain removal of its own), also gets a declaration after its last line,
    `theorem usageImportsPlanted : True := trivial`. Its proposal must be dropped in that round for a difference in
    its own outputs; if it is not, the comparison could not see a difference it had to see: invalid (exit 2). The plant
    changes what the round blames, so a run with `--plant` is a control run of its own, not a verification.
 
-The manifest gives the cone and the blame; it must list every module of the workspace that the targets build and that
-imports an edited module (as `analyze` also requires).
+The build graph gives the cone and the blame: an importer of an edited module that the manifest leaves out, or that
+only another library's root reaches, is built and compared all the same (the Lake test `usageImports`, `V.Use` and
+`T.HeaderConsumer`).
 
 ### Output: the verification
 
@@ -533,7 +539,8 @@ headers. What it does not cover:
 
 - What it does not compare: build products other than the seven output kinds (object files, shared libraries,
   executables, LLVM bitcode), which Lake makes from them.
-- Modules that no target builds, and packages outside the workspace.
+- Modules the workspace does not build (no library lists them or reaches them through imports), and packages outside
+  the workspace: a downstream repository that imports an edited module is not built.
 - The edit it built is the blanked one: a pull request that deletes the import lines moves every later position in
   the file, which its declaration ranges and `.ilean` record.
 - One toolchain, one machine, one Job. The determinism control shows the build repeats there. Elaboration close to a
@@ -564,5 +571,5 @@ What makes `analyze` propose less than it could, or propose what `verify` then d
 - Specialization-cache lookups (`specLookups`) are not needs: a removed provider makes the compiler specialize
   locally, which changes code, and `verify` drops such a proposal.
 - A module outside the manifest that imports an analyzed module cannot be protected by the analysis: its reads are
-  not in it. `verify` drops every proposal of a round in which such a module differs.
+  not in it. `verify` builds it (section `verify`, the build graph) and drops a proposal that changes it.
 - Reach for analyzed modules is Lean's for a legacy importer (section Reach); a module-system file is not analyzed.
