@@ -157,15 +157,20 @@ def Plant.ofEnv (v : Option String) : Plant :=
 
 /--
 The observations `reads` of a record whose working directory is `cwd` and whose toolchain is `sysroot` and `libDir`,
-less those it leaves out (`keyedByToolchain`), in their order; with a planted defect (`Plant`), less others too.
+less those it leaves out (`keyedByToolchain`), in their order; with a planted defect (`Plant`), less others too. With
+them, the record's directory fields under which it left observations out, in the order `libDir`, `sysroot`: an
+observation under the `libDir` (its spelling, normalized) counts under the `libDir`, any other under the `sysroot`.
 -/
 def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (plant := Plant.none) :
-    IO (Array (Array String)) := do
+    IO (Array (Array String) × Array String) := do
   let roots := #[sysroot, libDir].filterMap normalizePath
   let realRoots ← #[sysroot, libDir].filterMapM fun (d : String) =>
     return (← (IO.FS.realPath (System.FilePath.mk d)).toBaseIO).toOption.bind fun r => normalizePath r.toString
+  let lib? := normalizePath libDir
   let dirs ← IO.mkRef ({} : Std.HashMap String (Option String))
   let mut kept := #[]
+  let mut underLib := false
+  let mut underSys := false
   for e in reads do
     let spelling := e[0]?.getD ""
     let drop ← match plant with
@@ -173,21 +178,26 @@ def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (
       | .prefix => pure (toolchainKeyedOps.contains (e[1]?.getD "") &&
           #[sysroot, libDir].any fun (d : String) => spelling.startsWith d)
       | _ => keyedByToolchain roots realRoots dirs e
-    unless drop do kept := kept.push e
-  if plant != .root then return kept
-  let some root := normalizePath cwd | return kept
+    if drop then
+      if (lib?.bind fun l => (normalizePath spelling).map (isUnder l)).getD false then underLib := true
+      else underSys := true
+    else kept := kept.push e
+  let filtered := (if underLib then #["libDir"] else #[]) ++ (if underSys then #["sysroot"] else #[])
+  if plant != .root then return (kept, filtered)
+  let some root := normalizePath cwd | return (kept, filtered)
   match kept.findIdx? fun e => (normalizePath (e[0]?.getD "")).any (isUnder root ·) with
-  | some i => return kept.eraseIdx! i
-  | none => return kept
+  | some i => return (kept.eraseIdx! i, filtered)
+  | none => return (kept, filtered)
 
 /--
-Writes the read record so far to `file`: `{"version": version, "cwd": …, "sysroot": …, "libDir": …, "reads":
-[[spelling, op, phases, state, dev, ino, created, read], …]}`, with the working directory (on the build service, the
-action's input root) and the toolchain directory and library directory this `lean` runs from (`getBuildDir`,
-`getLibDir`), less the observations that the toolchain's identity determines (`filterEntries`); with
-`LEAN_READ_RECORD_FULL=1`, every observation, for the check that compares Lake's verdict on both
-(`LAKE_READS_CHECK`). The observations are taken first, so that the writer's own lookups (`getBuildDir` takes the real
-path of `lean`'s directory) are not among them.
+Writes the read record so far to `file`: `{"version": version, "cwd": …, "sysroot": …, "libDir": …, "filtered":
+[field, …], "reads": [[spelling, op, phases, state, dev, ino, created, read], …]}`, with the working directory (on the
+build service, the action's input root) and the toolchain directory and library directory this `lean` runs from
+(`getBuildDir`, `getLibDir`), less the observations that the toolchain's identity determines (`filterEntries`), and the
+fields of the directories it left observations out under (`filtered`, a subset of `libDir` and `sysroot`); with
+`LEAN_READ_RECORD_FULL=1`, every observation and an empty `filtered`, for the check that compares Lake's verdict on
+both (`LAKE_READS_CHECK`). The observations are taken first, so that the writer's own lookups (`getBuildDir` takes the
+real path of `lean`'s directory) are not among them.
 -/
 def write (file : System.FilePath) : IO Unit := do
   let reads ← take
@@ -196,8 +206,10 @@ def write (file : System.FilePath) : IO Unit := do
   let cwd ← IO.currentDir
   let full := (← IO.getEnv "LEAN_READ_RECORD_FULL") == some "1"
   let plant := Plant.ofEnv (← IO.getEnv "LEAN_READ_RECORD_PLANT")
-  let reads ← if full then pure reads else filterEntries cwd.toString sysroot.toString libDir.toString reads plant
-  IO.FS.writeFile file <| Json.compress <| Json.mkObj [("version", toJson version), ("cwd", toJson cwd.toString),
-    ("sysroot", toJson sysroot.toString), ("libDir", toJson libDir.toString), ("reads", toJson reads)]
+  let (reads, filtered) ← if full then pure (reads, (#[] : Array String)) else
+    filterEntries cwd.toString sysroot.toString libDir.toString reads plant
+  IO.FS.writeFile file <| Json.compress <| Json.mkObj
+    [("version", toJson version), ("cwd", toJson cwd.toString), ("sysroot", toJson sysroot.toString),
+     ("libDir", toJson libDir.toString), ("filtered", toJson filtered), ("reads", toJson reads)]
 
 end Lean.ReadRecord

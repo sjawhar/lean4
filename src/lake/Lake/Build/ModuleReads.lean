@@ -284,10 +284,14 @@ scratch directory, or where the compile allocated that object (device and inode)
 the object, whose inode a later allocation of the compile can reuse. Any other leaves the compile with no key.
 
 A record of another version, or an entry that is not eight strings, is an unknown record. The record leaves out the
-observations that the toolchain's identity determines (`Lean.ReadRecord.keyedByToolchain`), so it keys none only if
-its `sysroot` and `libDir` are the toolchain of the compile (`ReadInputs.ranFrom`): one that names another, or names
-none, leaves the compile with no key (`first?` names the directory, with the operation `toolchain`), as an observation
-under that toolchain would have.
+observations that the toolchain's identity determines (`Lean.ReadRecord.keyedByToolchain`), and names the fields of the
+directories it left them out under (`filtered`; a record without the field is taken to have left them out under both
+its `sysroot` and its `libDir`). Each such directory must be under a directory whose observations Lake keys by the
+toolchain's identity (the toolchain Lake runs, and those of the record's directories that are it by their real paths,
+`ReadInputs.ranFrom`), so that every observation left out is one Lake would have keyed; else the compile gets no key
+(`first?` names the directory, with the operation `toolchain`), as an observation under it would have. A wrapped
+`lean` (a toolchain of links whose `bin/lean` runs the real one) runs from a `sysroot` Lake does not run but a `libDir`
+it does, and its record keeps its key when it left observations out under the `libDir` only.
 -/
 public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict := do
   let unknown : ReadVerdict := {reads := .unknown, changed? := none, rehash := #[]}
@@ -295,11 +299,8 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
   let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return unknown
   unless reads.all (·.size == 8) do return unknown
   -- The toolchain's directories also as the `lean` that ran names them (its `sysroot` and `libDir`), which differ from
-  -- Lake's when Lake's toolchain is a directory of links, but only where they are the toolchain of the compile: a
-  -- record that names another toolchain keys nothing under it, and gets no key at all (`foreign?`), since the record
-  -- leaves out what the compile observed under the toolchain it names
+  -- Lake's when Lake's toolchain is a directory of links, but only where they are the toolchain of the compile
   let mut roots := inp.roots
-  let mut foreign? : Option String := none
   for k in #["sysroot", "libDir"] do
     let accepted? : Option (Array String) ← do
       let .ok (d : String) := j.getObjValAs? String k | pure none
@@ -310,9 +311,15 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
         let .ok real ← (IO.FS.realPath (FilePath.mk d)).toBaseIO | pure none
         let some real := normalizePath real | pure none
         pure (if inp.ranFrom.contains real then some #[spelled, real] else none)
-    match accepted? with
-    | some dirs => roots := roots ++ dirs
-    | none => foreign? := foreign? <|> some ((j.getObjValAs? String k).toOption.getD k)
+    if let some dirs := accepted? then roots := roots ++ dirs
+  -- A directory the record left observations out under that is not under one of them: what it left out there is not
+  -- what the key holds, and the compile gets no key (`foreign?`)
+  let filtered := (j.getObjValAs? (Array String) "filtered").toOption.getD #["sysroot", "libDir"]
+  let mut foreign? : Option String := none
+  for k in filtered do
+    let d? := (j.getObjValAs? String k).toOption
+    unless (d?.bind fun d => normalizePath (FilePath.mk d)).any (fun d => roots.any (isUnder · d)) do
+      foreign? := foreign? <|> some (d?.getD k)
   let underRoot (p : String) : Bool := roots.any (isUnder · p)
   -- The scratch objects (by device and inode) and directories (by name), and the names the compile created in each
   -- directory: creates in the order of their names, so that a directory comes before what is created in it
@@ -420,8 +427,8 @@ def checkRecordFilter (kind : String) (j : Json) (inp : ReadInputs) (full : Read
   let .ok (reads : Array (Array String)) := j.getObjValAs? (Array (Array String)) "reads" | return
   let str (k : String) : String := (j.getObjValAs? String k).toOption.getD ""
   let plant := Lean.ReadRecord.Plant.ofEnv (← IO.getEnv "LEAN_READ_RECORD_PLANT")
-  let kept ← Lean.ReadRecord.filterEntries (str "cwd") (str "sysroot") (str "libDir") reads plant
-  let written := j.setObjVal! "reads" (Lean.toJson kept)
+  let (kept, filtered) ← Lean.ReadRecord.filterEntries (str "cwd") (str "sysroot") (str "libDir") reads plant
+  let written := (j.setObjVal! "reads" (Lean.toJson kept)).setObjVal! "filtered" (Lean.toJson filtered)
   let v ← ModuleReads.classify written inp
   -- The observations left out, in order: the writer keeps the order of those it keeps
   let mut dropped : Array (Array String) := #[]
