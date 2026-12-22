@@ -4389,9 +4389,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
             for (d, file) in files do
               unless record.outputs.contains d.ext && (← file.pathExists) do continue
               -- An output that cannot be hashed fails `computeArtifacts` after the replay, as with the setting off
-              let pos ← getLogPos
-              let some art ← tryCatch (some <$> computeArtifact file d.ext) fun _ => dropLogFrom pos *> pure none
-                | continue
+              let some art ← (some <$> computeArtifact file d.ext) <|> pure none | continue
               if art.descr.hash != d.hash then
                 otherBytes := true
                 break
