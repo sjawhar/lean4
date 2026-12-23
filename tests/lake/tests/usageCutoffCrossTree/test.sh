@@ -218,7 +218,8 @@ case5() {
 }
 
 # 6a. Another workspace rewrites a dependency the build has read: workspaces `a` and `b` require the same path
-# dependency `D`, and each build holds only its own workspace's lock, so `b` rebuilds `D` while a build of `a` holds.
+# dependency `D`, whose build lock no build can take (a directory stands where its file would be), so `b` rebuilds `D`
+# while a build of `a` holds.
 # `M0`'s lookup reads `D`'s records before the rewrite; then `D`'s `shared_eq` gets another proof (which leaves its
 # closure as it was). `M`, which uses `shared_eq`, passes the pre-filter against what this build first read of `D`,
 # and its full check, which reads `D` again, rejects it. `M2`, which uses only `otherValue`, is restored against the
@@ -242,7 +243,7 @@ case6a() {
     printf 'import T.Slow\nimport D\ntheorem m2t : otherValue = 3 := rfl\n' > "$1/T/M2.lean"
   }
   local d_src='def sharedValue : Nat := 1\ntheorem shared_eq : sharedValue = 1 := %s\ndef otherValue : Nat := 3\n'
-  mkdir -p dep b
+  mkdir -p dep b dep/.lake/build.lock
   printf 'name = "shared"\n[[lean_lib]]\nname = "D"\n' > dep/lakefile.toml
   printf "$d_src" sorry > dep/D.lean
   printf 'name = "b"\n[[require]]\nname = "shared"\npath = "../dep"\n' > b/lakefile.toml

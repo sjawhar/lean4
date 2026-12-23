@@ -18,7 +18,10 @@ export LAKE_ARTIFACT_CACHE=false LAKE_USAGE_CUTOFF=1
 # The `usage cutoff: decision ...` lines that the test matches (with `-v`)
 export LAKE_USAGE_CUTOFF_TRACE=1
 
+# No build can take `dep`'s build lock (a directory stands where its file would be), so `b` can rebuild `K` while a
+# build of `a` holds. (With the lock, `b` waits: buildLockNested's L-1.)
 mkdir -p dep a/T b
+mkdir -p dep/.lake/build.lock
 printf 'name = "shared"\n[[lean_lib]]\nname = "K"\n[[lean_lib]]\nname = "L"\n' > dep/lakefile.toml
 printf 'module\npublic class C where\n  c : Nat\npublic def l : C := ⟨2⟩\n' > dep/L.lean
 write_k() { printf 'module\npublic import L\n%b' "$1" > dep/K.lean; }

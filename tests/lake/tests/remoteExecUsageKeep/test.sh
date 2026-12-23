@@ -195,6 +195,10 @@ make_shared() {
   printf 'name = "first"\n[[require]]\nname = "shared"\npath = "../dep"\n[[lean_lib]]\nname = "T"\n' > "$dir/first/lakefile.toml"
   printf 'name = "second"\n[[require]]\nname = "shared"\npath = "../dep"\n' > "$dir/second/lakefile.toml"
   printf '/-! The shared input. -/\ndef sharedValue : Nat := 1\n' > "$dir/dep/D.lean"
+  # No build can take the shared package's build lock (a directory stands where its file would be), so the second
+  # workspace's build of D runs while the first's is held: there the usage cutoff checks D's files again in each
+  # decision, which is what these rows test. (With the lock, the second build waits: buildLockNested's L-1.)
+  mkdir -p "$dir/dep/.lake/build.lock"
 }
 
 # Two workspaces use the same module; restore the exact times, not its old contents.
