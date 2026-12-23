@@ -102,6 +102,9 @@ Knobs, all through the environment:
                       `<FAKE_DOWN_FILE>.tripped` records it), as a service that stops answering mid-build
   FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`: a `materialize` that names a path ending with SUFFIX answers
                       CODE (UNAVAILABLE, NOT_FOUND, INTERNAL) and writes none of its files
+  FAKE_MATERIALIZE_SHORT a path suffix: a `materialize` write of a file whose path ends with it writes only the
+                      first 23 bytes of the blob (fewer for a smaller one) at the path and answers INTERNAL, as
+                      the native bridge's short read (`short read: 23 of 723 bytes`)
   FAKE_WRONG_OUTPUT_DIGEST `TARGET:KIND`: report a wrong digest for that target's successful output
                       with extension `KIND`, but materialize its original bytes on this connection
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
@@ -139,6 +142,7 @@ SLEEP = float(os.environ.get("FAKE_SLEEP_MS") or 0) / 1000.0
 INFLIGHT_FILE = os.environ.get("FAKE_INFLIGHT")
 SLOW_WRITE = os.environ.get("FAKE_SLOW_WRITE")
 SLOW_WRITE_GO = os.environ.get("FAKE_SLOW_WRITE_GO")
+SHORT_WRITE = os.environ.get("FAKE_MATERIALIZE_SHORT")
 CANCELLED = "cancelled, because the client closed its connection"
 DOWN_FILE = os.environ.get("FAKE_DOWN_FILE")
 FIELDS = os.environ.get("FAKE_FIELDS") or "today"
@@ -658,6 +662,12 @@ def materialize(p):
             deadline = time.monotonic() + 600
             while not (_gone.is_set() and os.path.exists(SLOW_WRITE_GO)) and time.monotonic() < deadline:
                 time.sleep(0.01)
+        if SHORT_WRITE and f["path"].endswith(SHORT_WRITE):
+            size = int(digest.split("/")[1])
+            with open(src, "rb") as h: data = h.read(min(23, max(size - 1, 0)))
+            with open(tmp, "wb") as h: h.write(data)
+            os.replace(tmp, f["path"])
+            raise Err("INTERNAL", f"fake: short read: {len(data)} of {size} bytes of {f['path']}")
         shutil.copyfile(src, tmp)
         if file_digest(tmp) != digest: os.remove(tmp); raise Err("INTERNAL", "digest mismatch")
         os.chmod(tmp, 0o555 if f.get("executable") else 0o444); os.replace(tmp, f["path"])
