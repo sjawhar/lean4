@@ -230,6 +230,7 @@ def promotion_inputs(log, tree, before):
         assert old != stem(tree, target).with_suffix('.olean').read_bytes(), (target, 'promotion did not change bytes')
 
 
+<<<<<<< HEAD
 def check_wrong_digest(log, target, ext, materialized):
     result, = [row for row in map(json.loads, log.read_text().splitlines()) if row['target'] == target]
     observed = digest(materialized.read_bytes())
@@ -273,6 +274,8 @@ def key_part(log):
     print('yes' if any('usekey.part' in req['outputs'] for req in runs(log)) else 'no')
 
 
+=======
+>>>>>>> fa6e9acf
 def main():
     command, *args = sys.argv[1:]
     if command == 'requests':
@@ -288,6 +291,7 @@ def main():
                         [spec.split(':')[0] for spec in modules])
     elif command == 'promotion-inputs':
         promotion_inputs(*map(Path, args))
+<<<<<<< HEAD
     elif command == 'wrong-digest':
         log, target, ext, materialized = args
         check_wrong_digest(Path(log), target, ext, Path(materialized))
@@ -303,6 +307,8 @@ def main():
         view_bytes(Path(log), Path(tree), modules)
     elif command == 'key-part':
         key_part(Path(args[0]))
+=======
+>>>>>>> fa6e9acf
     else:
         raise ValueError(command)
 

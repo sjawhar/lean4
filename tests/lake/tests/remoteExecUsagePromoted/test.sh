@@ -2,6 +2,7 @@
 source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
+<<<<<<< HEAD
 
 # A and I finish locally. W brings the service back during its own local compile (the test holds it from outside),
 # so M's service request has to promote A, I and W instead of reusing their local files.
@@ -46,6 +47,9 @@ example : i = 2 := rfl
 def m : Nat := i + w
 LEAN
 }
+=======
+source ../remoteExec/promotion.sh
+>>>>>>> fa6e9acf
 
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 inventory=(T.A:leaf T.I:plain T.W:plain T.M:plain)

@@ -6,12 +6,21 @@ source ../common.sh
 # outputs-stamp check as without it; only the result name `stamp` (vs `local-cache`) differs. Each observation is a
 # line `NAME exit=<status> runs=<run targets> requests=<method[:target],...> results=<module:result,...>` of
 # `work/observed.txt`, with `stamp` shown as `local-cache`, so that the files of a Lake with the check and of one
+<<<<<<< HEAD
 # without it compare equal. The cases: modules that need a service record (without one under the usage cutoff, from an
 # archive), outputs that the check must not take as they are (removed, copied, copied with the cache's entry changed,
 # replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`) and the cache's entry
 # with a new modification time, which it takes, `.olean` bytes changed in place under an intact `.hash` file, or a
 # removed or other one followed by a build with no change, with a matching stamp record and without one, and
 # `--no-build`, which stamps nothing.
+=======
+# without it compare equal. The cases: modules that need a service record (without one or with one that Lake rejected
+# under the usage cutoff, from an archive), outputs that the check must not take as they are (removed, copied, copied
+# with the cache's entry changed, replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`,
+# kept) and the cache's entry with a new modification time, which it takes, `.olean` bytes changed in place under an
+# intact `.hash` file, or a removed or other one followed by a build with no change, with a matching stamp record and
+# without one, and `--no-build`, which stamps nothing.
+>>>>>>> fa6e9acf
 
 source ../remoteExecStamp/fixture.sh
 export FAKE_CAS="$W/cas"
@@ -136,6 +145,27 @@ LAKE_USAGE_CUTOFF=1 observe record-on-importer
 expect_line 'exit=0 runs=T.B results=T.A:local-cache,T.B:executed'
 expect_raw 'T.A:stamp,T.B:executed'
 
+<<<<<<< HEAD
+=======
+# With the usage cutoff on, a module whose trace names a service record that Lake rejected goes to the service, as one
+# without a record does. The rejection's marker (`Module.rejectedRecordFile`: the trace's name, then the SHA-256 of the
+# record's JSON, compact with sorted keys as Lean writes it) stays beside a trace that names the record when a Lake
+# stops between the two steps of `Module.retireRecord`
+LAKE_USAGE_CUTOFF=1 new_case rejected-on
+lines rejected-on-fill '*:result=executed|cached,action=digest,outputs=digests,code=null'
+if stamping; then test_cmd stamp_of "$T" T.A; fi
+"$PYTHON" - "$T/$OUT/A.trace" <<'PY'
+import hashlib, json, sys
+trace = sys.argv[1]
+with open(trace) as f:
+    record = json.dumps(json.load(f)["remote"], separators=(",", ":"), sort_keys=True)
+open(f"{trace}.remote-rejected-{hashlib.sha256(record.encode()).hexdigest()}", "w").close()
+PY
+LAKE_USAGE_CUTOFF=1 observe rejected-on
+test_exp "$OBS_EXIT" = 0
+expect_run T.A
+
+>>>>>>> fa6e9acf
 # Outputs restored from an archive have its mark and no service record (`archive_seed` and L5g of
 # ../remoteExec/cases/lines.sh): while the service does not answer they replay, and when it answers each module goes to
 # it
@@ -244,6 +274,36 @@ observe outputs -o "$T/out.jsonl"
 not_stamp T.A T.B
 expect_runs 0 -
 
+<<<<<<< HEAD
+=======
+# Outputs that a kept-module check accepted (their trace has `kf`), built as K-15 of remoteExecUsageKeep builds them:
+# `T.B` (`make_recheck`'s proof) compiled on the service, then `a` changed so that the proof still holds, and a local
+# build whose checker (../keptCheck/stub.sh) accepts `T.B`. Then two builds with no change
+T="$W/kept"
+make_tree "$T"
+export LAKE_CACHE_DIR="$W/kept.cache"
+kept_a() {
+  printf '/-! The module that `T.B` imports. -/\ndef s : String := "aaaa"\ndef a : Nat := %s\n' "$1" > "$T/T/A.lean"
+}
+kept_a '1 - 1'
+printf 'import T.A\n/-! A proof that holds again after a change to `a`. -/\ntheorem b : a = 0 := rfl\n' > "$T/T/B.lean"
+LAKE_USAGE_CUTOFF=1 build kept-seed "$T"
+kept_a '2 - 2'
+(
+  unset LAKE_REMOTE_EXEC
+  LAKE_USAGE_CUTOFF=1 LAKE_KEPT_CHECKER="$HERE/../keptCheck/stub.sh" STUB_LOG="$W/kept-stub.log" \
+    build kept-checked "$T" -v
+)
+match_text 'Checked T.B' "$W/kept-checked.out"
+test_cmd grep -q '"kf"' "$T/$OUT/B.trace"
+LAKE_USAGE_CUTOFF=1 observe kept
+not_stamp T.B
+test_exp "$OBS_EXIT" = 0
+LAKE_USAGE_CUTOFF=1 observe kept-again
+not_stamp T.B
+test_exp "$OBS_EXIT" = 0
+
+>>>>>>> fa6e9acf
 # rewrite_olean NAME VARIANT: T.A's `.olean` in $T holds the bytes of the `.olean` VARIANT, written in place (the cache's
 # entry, the same file, changes with it): its inode, links, size and modification time stay
 rewrite_olean() {
@@ -299,6 +359,7 @@ inplace() {
   observe "$1"
 }
 
+<<<<<<< HEAD
 # `.olean` bytes changed in place, with its size and modification time kept: the write moves its status-change time, so
 # Lake reads the file again, finds other bytes than its trace's, and never replays or adopts them (Verification v44's
 # betweenown row): the cache entry the file is a link of leaves the cache, and `T.A` comes from the service's action
@@ -347,6 +408,18 @@ for branch in stamp entry; do
     fi
     expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
     repaired "inplace-$how-$branch"
+=======
+# `.olean` bytes changed in place. Under an intact `.hash` file the outputs replay with the hashes it holds; when it is
+# removed or holds another hash, the importer compiles again. The build after it, with no change, runs nothing: a
+# stamp recorded with a `.hash` file that does not hold the trace's hash would show there
+for branch in stamp entry; do
+  inplace "inplace-intact-$branch" intact "$branch"
+  expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
+  for how in missing other; do
+    inplace "inplace-$how-$branch" "$how" "$branch"
+    expect_runs 0 T.B
+    expect_results T.A:local-cache,T.B:executed T.A:local-cache,T.B:cached
+>>>>>>> fa6e9acf
     observe "inplace-$how-$branch-again"
     expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
   done
@@ -356,12 +429,19 @@ done
 # of the two Lakes. The cutoff's `.olean` has another size, so these cases write a variant compiled with the cutoff on
 make_variant variant-usage LAKE_USAGE_CUTOFF=1
 LAKE_USAGE_CUTOFF=1 inplace inplace-intact-stamp-usage intact stamp "$W/variant-usage.olean"
+<<<<<<< HEAD
 expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
 repaired inplace-intact-stamp-usage
 for how in missing other; do
   LAKE_USAGE_CUTOFF=1 inplace "inplace-$how-stamp-usage" "$how" stamp "$W/variant-usage.olean"
   test_exp "$OBS_EXIT" = 0
   repaired "inplace-$how-stamp-usage"
+=======
+expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
+for how in missing other; do
+  LAKE_USAGE_CUTOFF=1 inplace "inplace-$how-stamp-usage" "$how" stamp "$W/variant-usage.olean"
+  test_exp "$OBS_EXIT" = 0
+>>>>>>> fa6e9acf
   LAKE_USAGE_CUTOFF=1 observe "inplace-$how-stamp-usage-again"
   test_exp "$OBS_EXIT" = 0
 done
@@ -373,9 +453,13 @@ observe hash-missing-same
 expect_runs 0 -
 
 # Another file with the variant's bytes, a second link and the original modification time, whose `.hash` file holds the
+<<<<<<< HEAD
 # variant's hash: its stat is not its stamp's, so Lake reads it, finds other bytes than `T.A`'s trace, and removes it;
 # `T.A` is restored from its cache entry, with its own bytes, and the importer replays (Verification v44's fourth
 # import-state case: an output rewritten at rest is never replayed or adopted)
+=======
+# variant's hash: the importer compiles again
+>>>>>>> fa6e9acf
 new_case replaced
 f="$T/$OUT/A.olean"
 test_cmd cp -p "$f" "$W/replaced.orig.olean"
@@ -389,10 +473,18 @@ printf %s "$VARIANT_HASH" > "$f.hash"
 test_exp "$(stat_ch "$f")" -eq 2
 test_cmd same_mtime "$W/replaced.orig.olean" "$f"
 observe replaced
+<<<<<<< HEAD
 expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
 repaired replaced
 
 # The same with the `.hash` file intact, holding the trace's hash: the same repair, with no compile
+=======
+expect_runs 0 T.B
+expect_results T.A:local-cache,T.B:executed T.A:local-cache,T.B:cached
+
+# The same with the `.hash` file intact, holding the trace's hash: the outputs replay, and the file keeps the variant's
+# bytes
+>>>>>>> fa6e9acf
 new_case replaced-intact
 f="$T/$OUT/A.olean"
 test_cmd cp -p "$f" "$W/replaced-intact.orig.olean"
@@ -406,7 +498,12 @@ test_cmd same_mtime "$W/replaced-intact.orig.olean" "$f"
 observe replaced-intact
 expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
 not_stamp T.A
+<<<<<<< HEAD
 repaired replaced-intact
+=======
+test_cmd cmp "$VARIANT_OLEAN" "$f"
+test_exp ! "$f" -ef "$(olean_entry "$f")"
+>>>>>>> fa6e9acf
 
 # `--no-build` sends nothing but `hello` and stamps nothing: the outputs stamp stays as it is, also without T.A's record
 new_case nobuild
