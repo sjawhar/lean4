@@ -3556,7 +3556,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       -- Each module's outputs that differ, but those already seen to differ, by kind: a log seen to differ before
       -- does not hide a `.olean` that differs now
       let newMods := d3.modules.filterMap fun (m, ks) =>
-        let ks := ks.filter fun k => !nondetOutputs.contains (m, k)
+        let ks := if ks.any fun k => nondetOutputs.contains (m, k) then #[] else ks
         if ks.isEmpty then none else some (m, ks)
       let newFiles := d3.files.filter (!nondetFiles.contains ·)
       for (m, ks) in newMods do
