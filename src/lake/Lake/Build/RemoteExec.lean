@@ -1515,11 +1515,13 @@ structure RecordFetch where
   exe : Bool
   done : IO.Promise (Option String)
 
-/-- The record fetches of a build that wait to be sent (`fetchRecords`), and how many batches were taken from them: the
-number of the batch that waits now, so that the timer of a batch sends that batch only. -/
+/-- The record fetches of a build that wait to be sent (`fetchRecords`), always fewer than `materializeFilesPerRequest`;
+how many batches of them are in flight; and how many may be in flight before a fetch waits for one of them to return,
+read on the first fetch (`materializeLimits`). -/
 structure RecordQueue where
   pending : Array RecordFetch := #[]
-  batches : Nat := 0
+  inFlight : Nat := 0
+  limit? : Option Nat := none
 
 /--
 The native artifacts and their promotions of one build (`nativeBuildState`), by local path, the module actions that
@@ -2264,13 +2266,6 @@ where
     return answers
 
 /--
-The batching window for record fetches (`fetchRecords`). Twenty milliseconds lets sibling module completions share a
-request while bounding the added delay on dependency chains: an importer waits for its import's records too. It is
-shorter than r24's 114 ms per-file `materialize` time (`materializeFilesPerRequest`).
--/
-def recordBatchDelayMs : UInt32 := 20
-
-/--
 Sends one `materialize` of the record fetches `batch` (`fetchRecords`) and ends each. Each file is then checked against
 its blob's full SHA-256 and size (`readServiceBlob`), also when the service answered an error: a file that passes holds
 the blob's bytes whatever the request answered, and the service can have written some files before it failed. A file
@@ -2300,24 +2295,31 @@ def sendRecordBatch (s : RemoteSession) (cancelTk? : Option IO.CancelToken) (bat
     if why?.isSome then discard <| (removeFileIfExists e.file).toBaseIO
     e.done.resolve why?
 
-/-- Sends the record fetches of the batch numbered `batch` (`RecordQueue.batches`) if they still wait in `queue`. -/
-def flushRecordBatch (queue : Std.Mutex RecordQueue) (s : RemoteSession) (cancelTk? : Option IO.CancelToken)
-    (batch : Nat) : BaseIO Unit := do
-  let entries : Array RecordFetch ← queue.atomically (m := BaseIO) do
+/--
+Sends the batch `batch` of the record fetches of `queue` (`sendRecordBatch`), then the fetches that joined the queue
+meanwhile, one batch after the other, until none waits; the batch is in flight until then (`RecordQueue.inFlight`).
+-/
+partial def sendRecordBatches (queue : Std.Mutex RecordQueue) (s : RemoteSession) (cancelTk? : Option IO.CancelToken)
+    (batch : Array RecordFetch) : BaseIO Unit := do
+  sendRecordBatch s cancelTk? batch
+  let next : Array RecordFetch ← queue.atomically (m := BaseIO) do
     let q ← get
-    if q.batches != batch then return #[]
-    set ({pending := #[], batches := batch + 1} : RecordQueue)
+    set ({q with pending := #[], inFlight := if q.pending.isEmpty then q.inFlight - 1 else q.inFlight} : RecordQueue)
     return q.pending
-  unless entries.isEmpty do sendRecordBatch s cancelTk? entries
+  unless next.isEmpty do sendRecordBatches queue s cancelTk? next
 
 /--
 Fetches the build service's blobs `files`, each to its local file with its executable bit: the records of a module's
 service action that its job fetches after the outputs (`Module.fetchRemoteRecords`). They go through the build's record
-queue (`NativeBuildState.recordQueue`), which sends one `materialize` of up to `materializeFilesPerRequest` fetches of
-any jobs once it holds that many, or `recordBatchDelayMs` after the first of them came, whichever is first
-(`sendRecordBatch`). The job waits for its own fetches as for a request's answer (`RemoteExec.awaitAnswer`). Returns,
-for each file, `none` once it holds the blob's bytes, else why not, and then the file is gone. When the build was
-canceled meanwhile, the job's files go too and the job is canceled, so that it publishes nothing.
+queue (`NativeBuildState.recordQueue`), with no fixed delay: while fewer than K record batches are in flight, the
+fetches go at once in a `materialize` of their own; otherwise they join the batch that waits, which a batch in flight
+sends as soon as it returns (`sendRecordBatches`), or which goes at once when it holds `materializeFilesPerRequest`
+fetches. K is the bound on a closure's `materialize` requests in flight, a quarter of the daemon's blob reads at once
+(`materializeLimits`, 64 by default), so that the records of a build take no more of the daemon than one reader. Each
+batch goes on a thread of its own, and the job waits for its own fetches as for a request's answer
+(`RemoteExec.awaitAnswer`). Returns, for each file, `none` once it holds the blob's bytes, else why not, and then the
+file is gone. When the build was canceled meanwhile, the job's files go too and the job is canceled, so that it
+publishes nothing.
 -/
 public def fetchRecords (s : RemoteSession) (files : Array (RemoteExec.Digest × FilePath × Bool)) :
     JobM (Array (Option String)) := do
@@ -2327,23 +2329,24 @@ public def fetchRecords (s : RemoteSession) (files : Array (RemoteExec.Digest ×
   let entries ← files.mapM fun ((digest, file, exe) : RemoteExec.Digest × FilePath × Bool) => do
     let done : IO.Promise (Option String) ← IO.Promise.new
     return ({digest, file, exe, done} : RecordFetch)
-  let (full, timer?) ← queue.atomically (m := BaseIO) do
+  let opened : Array (Array RecordFetch) ← queue.atomically (m := BaseIO) do
     let q ← get
-    let pending := q.pending ++ entries
-    let count := pending.size / materializeFilesPerRequest
-    let mut full : Array (Array RecordFetch) := #[]
-    for i in [:count] do
-      full := full.push (pending.extract (i * materializeFilesPerRequest) ((i + 1) * materializeFilesPerRequest))
-    let rest := pending.extract (count * materializeFilesPerRequest) pending.size
-    set ({pending := rest, batches := q.batches + count} : RecordQueue)
-    let timer? := if !rest.isEmpty && (q.pending.isEmpty || count > 0) then some (q.batches + count) else none
-    return (full, timer?)
-  if let some batch := timer? then
-    discard <| BaseIO.asTask (prio := .dedicated) do
-      IO.sleep recordBatchDelayMs
-      flushRecordBatch queue s cancelTk? batch
-  for batch in full do
-    sendRecordBatch s cancelTk? batch
+    let limit ← match q.limit? with
+      | some limit => pure limit
+      | none => do
+        let (limit, _) ← materializeLimits
+        pure limit
+    let mut pending := q.pending ++ entries
+    let mut inFlight := q.inFlight
+    let mut opened : Array (Array RecordFetch) := #[]
+    while pending.size ≥ materializeFilesPerRequest || (!pending.isEmpty && inFlight < limit) do
+      opened := opened.push (pending.extract 0 materializeFilesPerRequest)
+      pending := pending.extract materializeFilesPerRequest pending.size
+      inFlight := inFlight + 1
+    set ({pending, inFlight, limit? := some limit} : RecordQueue)
+    return opened
+  for batch in opened do
+    discard <| BaseIO.asTask (prio := .dedicated) (sendRecordBatches queue s cancelTk? batch)
   let mut whys : Array (Option String) := #[]
   for e in entries do
     whys := whys.push ((← RemoteExec.awaitAnswer e.done.result?).getD (some "the record queue dropped the fetch"))
