@@ -2561,8 +2561,8 @@ def lazyRemoteRecord (hasKeyPart prior : Bool) (ext : String) : Bool :=
 
 /-- Whether the cutoff record `ext` of a module's service outputs comes with the outputs but is a record, not an output:
 the compile's part of the usage key (`remoteUsekeyPartName`), and the key's importer views when they do not stay with
-the service (`lazyRemoteRecord`). Lake fetches each on its own after the outputs (`Module.fetchRemoteRecords`), and a
-fetch that fails does not fail the build. -/
+the service (`lazyRemoteRecord`). Lake fetches them through the build's record queue after the outputs
+(`Module.fetchRemoteRecords`), and a fetch that fails does not fail the build. -/
 def remoteFetchedRecord (hasKeyPart prior : Bool) (ext : String) : Bool :=
   (ext == remoteUsekeyPartName || ext == remoteUsekeyViewsName) && !lazyRemoteRecord hasKeyPart prior ext
 
@@ -2590,22 +2590,25 @@ def Module.hadPriorOutputs (mod : Module) (s : RemoteSession) (savedTrace : LogI
 /--
 Fetches the records among the outputs `found` of a module's service action that come with the outputs
 (`remoteFetchedRecord`), and with `held` (a lazy result whose outputs stay with the service, so that no `materialize` of
-them brought the compile's read record) that read record (`remoteReadsOutput`), each in a `materialize` of its own after
-the outputs, checked against the blob's full digest as every record fetch is (`materializeChecked`). A fetch that
-fails, or wrote other bytes than the blob's, leaves no file: with no part the module gets no key
-(`Module.finishRemoteArtifacts`), as when the service's record names none or other bytes, with no read record its
-record is not known (`Module.serviceReads`), and either way its outputs and trace stand; views not fetched go into the
-pack by their digest, as views that stay with the service do. Only a failed fetch of an output fails the build
+them brought the compile's read record) that read record (`remoteReadsOutput`), through the build's record queue
+(`fetchRecords`). The job awaits its records before their readers run, and each file is checked against the blob's
+full digest. A fetch that fails, or wrote other bytes than the blob's, leaves no file: with no part the module gets
+no key (`Module.finishRemoteArtifacts`), as when the service's record names none or other bytes, with no read record
+its record is not known (`Module.serviceReads`), and either way its outputs and trace stand; views not fetched go into
+the pack by their digest, as views that stay with the service do. Only a failed fetch of an output fails the build
 (`eagerRemoteOutputs`, `Module.fetchRecordedOutputs?`).
 -/
 def Module.fetchRemoteRecords (mod : Module) (s : RemoteSession) (prior : Bool)
     (found : Array (String × RemoteExec.Digest × FilePath × Bool)) (held := false) : JobM Unit := do
   let hasKeyPart := found.any (·.1 == remoteUsekeyPartName)
-  for (ext, d, file, x) in found do
-    let reads := held && ext == remoteReadsOutput.ext
-    unless reads || remoteFetchedRecord hasKeyPart prior ext do continue
-    removeFileIfExists file
-    if let .error why ← materializeChecked s d file x then
+  let records := found.filter fun ((ext, _, _, _) : String × RemoteExec.Digest × FilePath × Bool) =>
+    (held && ext == remoteReadsOutput.ext) || remoteFetchedRecord hasKeyPart prior ext
+  for (_, _, file, _) in records do removeFileIfExists file
+  let whys ← fetchRecords s (records.map fun ((_, d, file, x) : String × RemoteExec.Digest × FilePath × Bool) =>
+    (d, file, x))
+  for (ext, _, _, _) in records, why? in whys do
+    if let some why := why? then
+      let reads := held && ext == remoteReadsOutput.ext
       if reads then
         logVerbose s!"{mod.name}: its read record could not be fetched from the build service ({why}), so it is \
           not known"

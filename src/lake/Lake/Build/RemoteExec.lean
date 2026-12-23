@@ -1124,11 +1124,10 @@ public def runAction (s : RemoteSession) (epoch : Nat) (params : Json) (lost : A
     | .error msg => return .error {
         code := .internal, codeText := "malformed-result", message := s!"malformed run result: {msg}"}
 
-/-- Materializes output blobs to local paths through the daemon; `epoch` is `remoteEpoch`, read
-before (see `callService`). -/
-public def materializeFiles (s : RemoteSession) (epoch : Nat)
-    (files : Array (RemoteExec.Digest × FilePath × Bool)) (lost : Array RemoteExec.Digest := #[]) :
-    JobM (Except RemoteExec.Error RemoteExec.MaterializeResult) := do
+/-- `materializeFiles` outside a job: the record queue sends its batches on threads of their own
+(`sendRecordBatch`). -/
+def materializeCall (s : RemoteSession) (epoch : Nat) (files : Array (RemoteExec.Digest × FilePath × Bool))
+    (lost : Array RemoteExec.Digest := #[]) : BaseIO (Except RemoteExec.Error RemoteExec.MaterializeResult) := do
   let arr := files.map fun (d, p, exe) =>
     Json.mkObj [("digest", (toJson d : Json)), ("path", p.toString), ("executable", exe)]
   match ← callService s epoch "materialize" (Json.mkObj [("files", Json.arr arr)]) lost with
@@ -1137,12 +1136,27 @@ public def materializeFiles (s : RemoteSession) (epoch : Nat)
     | .ok r => return .ok r
     | .error msg => return .error {code := .internal, message := s!"malformed materialize result: {msg}"}
 
+/-- Materializes output blobs to local paths through the daemon; `epoch` is `remoteEpoch`, read
+before (see `callService`). -/
+public def materializeFiles (s : RemoteSession) (epoch : Nat)
+    (files : Array (RemoteExec.Digest × FilePath × Bool)) (lost : Array RemoteExec.Digest := #[]) :
+    JobM (Except RemoteExec.Error RemoteExec.MaterializeResult) := do
+  return ← materializeCall s epoch files lost
+
+/-- The bytes that the build service wrote at `file` for its blob `d`, if they have the blob's digest, its full SHA-256
+and size (`RecordOutput.matchesBytes`, as every fetched output is checked, `saveMaterializedArtifact`), else why not. -/
+def readServiceBlob (d : RemoteExec.Digest) (file : FilePath) (exe : Bool) : BaseIO (Except String ByteArray) := do
+  match ← (IO.FS.readBinFile file).toBaseIO with
+  | .error e => return .error s!"what the build service wrote cannot be read: {e}"
+  | .ok bytes =>
+    if ({digest := d, executable := exe} : RemoteExec.RecordOutput).matchesBytes bytes then return .ok bytes
+    return .error s!"what the build service wrote does not have the digest {d}"
+
 /--
 Materializes the build service's blob `d` at `file`, with the executable bit `exe`, in one `materialize` (contract
-C5.1), and returns its bytes if they have the blob's digest, its full SHA-256 and size (`RecordOutput.matchesBytes`, as
-every fetched output is checked, `saveMaterializedArtifact`). Otherwise `file` goes, and the error says why: the service
-answered an error (`NOT_FOUND`: it does not have the blob, and no producer runs again), or what it wrote cannot be read
-or is not the blob's. An `UNAVAILABLE` answer is noted as for any request (`callService`).
+C5.1), and returns its bytes if they have the blob's digest (`readServiceBlob`). Otherwise `file` goes, and the error
+says why: the service answered an error (`NOT_FOUND`: it does not have the blob, and no producer runs again), or what it
+wrote cannot be read or is not the blob's. An `UNAVAILABLE` answer is noted as for any request (`callService`).
 -/
 public def materializeChecked (s : RemoteSession) (d : RemoteExec.Digest) (file : FilePath) (exe := false) :
     JobM (Except String ByteArray) := do
@@ -1151,11 +1165,9 @@ public def materializeChecked (s : RemoteSession) (d : RemoteExec.Digest) (file 
     return .error why
   if let .error e ← materializeFiles s (← remoteEpoch) #[(d, file, exe)] then
     return ← fail s!"the build service answered {e.code.toString}: {e.message}"
-  match ← (IO.FS.readBinFile file).toBaseIO with
-  | .error e => fail s!"what the build service wrote cannot be read: {e}"
-  | .ok bytes =>
-    if ({digest := d, executable := exe} : RemoteExec.RecordOutput).matchesBytes bytes then return .ok bytes
-    fail s!"what the build service wrote does not have the digest {d}"
+  match ← readServiceBlob d file exe with
+  | .ok bytes => return .ok bytes
+  | .error why => fail why
 
 /--
 The bytes that the build service has for its blob `d`, which the file `what` names (a usage-cutoff record that a pack
@@ -1494,11 +1506,27 @@ inductive LostBlobRun where
   | native (digest : RemoteExec.Digest)
   deriving BEq, Hashable
 
+/-- A record of a module's service action that its job fetches through its build's record queue (`fetchRecords`): the
+service's blob, the local file and its executable bit, and the end of the fetch: `none` once the file holds the blob's
+bytes, else why it does not. -/
+structure RecordFetch where
+  digest : RemoteExec.Digest
+  file : FilePath
+  exe : Bool
+  done : IO.Promise (Option String)
+
+/-- The record fetches of a build that wait to be sent (`fetchRecords`), and how many batches were taken from them: the
+number of the batch that waits now, so that the timer of a batch sends that batch only. -/
+structure RecordQueue where
+  pending : Array RecordFetch := #[]
+  batches : Nat := 0
+
 /--
 The native artifacts and their promotions of one build (`nativeBuildState`), by local path, the module actions that
-can make a module output of the build again, and its runs again of the actions whose output the service lost. A later
-build of the same process starts with none of them, as a new process does: an earlier build's artifact, promotion or
-module action names a file that a later build can make again, and the service can lose the same blob again.
+can make a module output of the build again, its runs again of the actions whose output the service lost, and the
+record fetches of its module jobs that wait to be sent. A later build of the same process starts with none of them, as
+a new process does: an earlier build's artifact, promotion or module action names a file that a later build can make
+again, and the service can lose the same blob again.
 -/
 structure NativeBuildState where
   /-- Each native job of service mode registers its artifact however it got it (a replay, a restore, the service, the
@@ -1515,6 +1543,8 @@ structure NativeBuildState where
   /-- The fetch that a job of the build runs of each held module output, by its local path and digest
   (`claimHeldFetches`), resolved when that fetch ends. -/
   heldFetches : Std.Mutex (Std.HashMap (FilePath × RemoteExec.Digest) (IO.Promise Unit))
+  /-- The record fetches of the build's module jobs that wait to be sent (`fetchRecords`). -/
+  recordQueue : Std.Mutex RecordQueue
   deriving TypeName
 
 /-- The native state of the job's own build (`BuildContext.nativeBuildState?`). A job of an earlier build keeps its
@@ -1526,7 +1556,8 @@ def nativeBuildState : JobM NativeBuildState := do
     if let some state := (← get).bind (·.get? NativeBuildState) then return state
     let state : NativeBuildState := {
       artifacts := ← Std.Mutex.new {}, promotions := ← Std.Mutex.new {}, lostBlobRuns := ← Std.Mutex.new {}
-      moduleBlobProducers := ← Std.Mutex.new {}, heldFetches := ← Std.Mutex.new {}}
+      moduleBlobProducers := ← Std.Mutex.new {}, heldFetches := ← Std.Mutex.new {}
+      recordQueue := ← Std.Mutex.new {}}
     set (some (Dynamic.mk state))
     return state
 
@@ -2231,6 +2262,96 @@ where
       bytes := bytes + size
     for task in inFlight do answers := answers.push (← IO.wait task)
     return answers
+
+/--
+The batching window for record fetches (`fetchRecords`). Twenty milliseconds lets sibling module completions share a
+request while bounding the added delay on dependency chains: an importer waits for its import's records too. It is
+shorter than r24's 114 ms per-file `materialize` time (`materializeFilesPerRequest`).
+-/
+def recordBatchDelayMs : UInt32 := 20
+
+/--
+Sends one `materialize` of the record fetches `batch` (`fetchRecords`) and ends each. Each file is then checked against
+its blob's full SHA-256 and size (`readServiceBlob`), also when the service answered an error: a file that passes holds
+the blob's bytes whatever the request answered, and the service can have written some files before it failed. A file
+that fails the check goes. A build canceled (`cancelTk?`) before the request sends none, and one canceled by its answer
+keeps none of the files. An `UNAVAILABLE` answer is noted as for any request (`callService`).
+-/
+def sendRecordBatch (s : RemoteSession) (cancelTk? : Option IO.CancelToken) (batch : Array RecordFetch) :
+    BaseIO Unit := do
+  let canceled : BaseIO Bool := match cancelTk? with
+    | some tk => tk.isSet
+    | none => pure false
+  if ← canceled then
+    for e in batch do
+      discard <| (removeFileIfExists e.file).toBaseIO
+      e.done.resolve (some "the build was canceled")
+    return
+  let answer ← materializeCall s (← remoteEpoch) (batch.map fun (e : RecordFetch) => (e.digest, e.file, e.exe))
+  let canceledAfter ← canceled
+  for e in batch do
+    let mut why? : Option String := some "the build was canceled"
+    unless canceledAfter do
+      let checked ← readServiceBlob e.digest e.file e.exe
+      why? := match checked, answer with
+        | .ok _, _ => none
+        | .error _, .error err => some s!"the build service answered {err.code.toString}: {err.message}"
+        | .error why, .ok _ => some why
+    if why?.isSome then discard <| (removeFileIfExists e.file).toBaseIO
+    e.done.resolve why?
+
+/-- Sends the record fetches of the batch numbered `batch` (`RecordQueue.batches`) if they still wait in `queue`. -/
+def flushRecordBatch (queue : Std.Mutex RecordQueue) (s : RemoteSession) (cancelTk? : Option IO.CancelToken)
+    (batch : Nat) : BaseIO Unit := do
+  let entries : Array RecordFetch ← queue.atomically (m := BaseIO) do
+    let q ← get
+    if q.batches != batch then return #[]
+    set ({pending := #[], batches := batch + 1} : RecordQueue)
+    return q.pending
+  unless entries.isEmpty do sendRecordBatch s cancelTk? entries
+
+/--
+Fetches the build service's blobs `files`, each to its local file with its executable bit: the records of a module's
+service action that its job fetches after the outputs (`Module.fetchRemoteRecords`). They go through the build's record
+queue (`NativeBuildState.recordQueue`), which sends one `materialize` of up to `materializeFilesPerRequest` fetches of
+any jobs once it holds that many, or `recordBatchDelayMs` after the first of them came, whichever is first
+(`sendRecordBatch`). The job waits for its own fetches as for a request's answer (`RemoteExec.awaitAnswer`). Returns,
+for each file, `none` once it holds the blob's bytes, else why not, and then the file is gone. When the build was
+canceled meanwhile, the job's files go too and the job is canceled, so that it publishes nothing.
+-/
+public def fetchRecords (s : RemoteSession) (files : Array (RemoteExec.Digest × FilePath × Bool)) :
+    JobM (Array (Option String)) := do
+  if files.isEmpty then return #[]
+  let cancelTk? := (← getBuildContext).cancelTk?
+  let queue := (← nativeBuildState).recordQueue
+  let entries ← files.mapM fun ((digest, file, exe) : RemoteExec.Digest × FilePath × Bool) => do
+    let done : IO.Promise (Option String) ← IO.Promise.new
+    return ({digest, file, exe, done} : RecordFetch)
+  let (full, timer?) ← queue.atomically (m := BaseIO) do
+    let q ← get
+    let pending := q.pending ++ entries
+    let count := pending.size / materializeFilesPerRequest
+    let mut full : Array (Array RecordFetch) := #[]
+    for i in [:count] do
+      full := full.push (pending.extract (i * materializeFilesPerRequest) ((i + 1) * materializeFilesPerRequest))
+    let rest := pending.extract (count * materializeFilesPerRequest) pending.size
+    set ({pending := rest, batches := q.batches + count} : RecordQueue)
+    let timer? := if !rest.isEmpty && (q.pending.isEmpty || count > 0) then some (q.batches + count) else none
+    return (full, timer?)
+  if let some batch := timer? then
+    discard <| BaseIO.asTask (prio := .dedicated) do
+      IO.sleep recordBatchDelayMs
+      flushRecordBatch queue s cancelTk? batch
+  for batch in full do
+    sendRecordBatch s cancelTk? batch
+  let mut whys : Array (Option String) := #[]
+  for e in entries do
+    whys := whys.push ((← RemoteExec.awaitAnswer e.done.result?).getD (some "the record queue dropped the fetch"))
+  if let some tk := cancelTk? then
+    if ← tk.isSet then
+      for e in entries do removeFileIfExists e.file
+      Job.cancelJob
+  return whys
 
 def lakeHashScript : String := r#"import Init
 
