@@ -850,12 +850,8 @@ mismatch falls back only under `local`; `wait` and `fail` fail with exit code 75
 code in `outcome`.
 -/
 public def useService (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) : JobM Bool := do
-<<<<<<< HEAD
   let verdicts ← remoteVerdicts
-  match ← ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback with
-=======
   match ← sessionDecision s with
->>>>>>> fa6e9acf
   | .active => return true
   | .toolchainMismatch msg =>
     if s.cfg.fallback == .compileLocally then
@@ -1099,21 +1095,13 @@ def noteUnreachable (s : RemoteSession) (epoch : Nat) (msg : String) : BaseIO Un
 
 /-- Sends one request on the session's connection; `epoch` is `remoteEpoch`, read before the request
 was sent. An `UNAVAILABLE` answer means the service did not answer (contract C5.1): see
-<<<<<<< HEAD
 `noteUnreachable`. Under `wait` the decision is left alone here (as in `admitHello` under every
 fallback): an answer that a request got before a probe (`awaitService`) found the service again must
 not undo that verdict; the job sends the request again or probes, by `retryWhileUnavailable`'s epoch
 rule. An `UNAVAILABLE` answer whose `missing` names one of `lost`, inputs that the caller can make
 again or send by path (`runRetryingLost`), came from a service that answered, and is not noted
-either. -/
-=======
-`noteUnreachable`. Under `wait` the decision is left alone, here and in `admitHello`: an answer that a
-request got before a probe (`awaitService`) found the service again must not undo that verdict; the
-job sends the request again or probes, by `retryWhileUnavailable`'s epoch rule. An `UNAVAILABLE`
-answer whose `missing` names one of `lost`, inputs that the caller can make again
-(`runRetryingLost`), came from a service that answered, and is not noted either. With `noteOutage`
-false no answer is noted: the caller does without the request (`hashHeldFiles`). -/
->>>>>>> fa6e9acf
+either. With `noteOutage` false no answer is noted: the caller does without the request
+(`hashHeldFiles`). -/
 def callService (s : RemoteSession) (epoch : Nat) (method : String) (params : Json)
     (lost : Array RemoteExec.Digest := #[]) (noteOutage := true) : BaseIO (Except RemoteExec.Error Json) := do
   let r ← RemoteExec.call s.client method params
@@ -1253,19 +1241,13 @@ public def leaveRunError (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (a
     (pos : Log.Pos) (epoch : Nat) (target : String) (count : Bool → JobM Unit) (e : RemoteExec.Error) : JobM α := do
   let msg := s!"the build service's run of {target} failed: {e.message}"
   if e.code == .unavailable then
-<<<<<<< HEAD
     remoteUnavailable s outcome attempt pos epoch msg
   -- These answers say the service ran the action and it failed there (contract C5.1).
-  if e.code == .oom || e.code == .timeout || e.code == .diskLimit then
-=======
-    remoteUnavailable s outcome why pos epoch msg
   if e.code.ranAndFailed then
->>>>>>> fa6e9acf
     count false
   outcome.set (.ofError e)
   error msg
 
-<<<<<<< HEAD
 /--
 Materializes `files`, the outputs of the service action for `target` whose build action started at the log position
 `pos`, and counts the service's result (`cached` or not) with `count`: once the outputs are here, or when `materialize`
@@ -1274,11 +1256,6 @@ when the job fails there under `fail`.
 -/
 public def materializeOrLeave (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt)
     (pos : Log.Pos) (target : String) (count : Bool → JobM Unit) (cached : Bool)
-=======
-/-- Materializes a service action's outputs or leaves through the service's fallback policy. -/
-public def materializeOrLeave (s : RemoteSession) (outcome : IO.Ref RemoteOutcome)
-    (why : IO.Ref (Option (String × Nat))) (pos : Log.Pos) (target : String)
->>>>>>> fa6e9acf
     (files : Array (RemoteExec.Digest × FilePath × Bool)) : JobM Unit := do
   let epoch ← remoteEpoch
   match ← materializeFiles s epoch files with
@@ -1286,14 +1263,10 @@ public def materializeOrLeave (s : RemoteSession) (outcome : IO.Ref RemoteOutcom
   | .error e =>
     let msg := s!"materializing {target} from the build service failed: {e.message}"
     if e.code == .unavailable then
-<<<<<<< HEAD
       -- Under `fail` the service's result stays the job's when the job fails there; otherwise the fallback, or the
       -- request sent again, replaces it.
       remoteUnavailable s outcome attempt pos epoch msg (count cached)
     count cached
-=======
-      remoteUnavailable s outcome why pos epoch msg
->>>>>>> fa6e9acf
     error msg
 
 /-! ## Promotion of the inputs of service actions
@@ -1340,7 +1313,6 @@ public inductive PromotionError
 public def PromotionError.ofError (e : RemoteExec.Error) (epoch : Nat) (msg : String) : PromotionError :=
   if e.code == .unavailable then .unavailable epoch msg else .failed msg
 
-<<<<<<< HEAD
 /-- How a name in an action's input root names a file (`inputRootNameKind`). -/
 public inductive InputRootName where
   /-- A relative path in normal form: not empty, with no empty, `.` or `..` component. -/
@@ -1366,7 +1338,7 @@ public def inputRootNameKind (n : String) : InputRootName := Id.run do
       if len == 0 || (len == 1 && b[start]! == 46) then kind := .relative
       start := i + 1
   return kind
-=======
+
 /-- Whether this error reports loss of a blob the request named, rather than a service outage. -/
 public def isLostBlob (e : RemoteExec.Error) (digest : RemoteExec.Digest) : Bool :=
   (e.code == .unavailable || e.code == .notFound) && e.missing.contains digest
@@ -1375,7 +1347,6 @@ public def isLostBlob (e : RemoteExec.Error) (digest : RemoteExec.Digest) : Bool
 public structure BlobReplay where
   action : String
   run : RemoteExec.Digest → JobM (Except PromotionError Unit)
->>>>>>> fa6e9acf
 
 /-- The error of `target`'s request when one of its `names` in the action's input root is absolute or has a `..`
 component, which could name a file outside the root (`inputRootNameKind`); otherwise whether every name is a relative
@@ -1883,28 +1854,19 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
   return .ok (act.request s ins skipCacheLookup, ins.byDigest)
 
 /--
-<<<<<<< HEAD
 Sends the `run` request that `build` makes, given the digests of the inputs to send by path (its params, and each input
 that it takes by digest with its local path: a native artifact of this process, an import's output, or a plugin or
 dynlib that no native job of this process made, by its trace's record (`nativeServiceOutput`)), and returns the answer
 with `remoteEpoch`, read before the request was sent. When the answer is `UNAVAILABLE` with `missing` naming one of
 those digests, the service lost that blob (contract C5.1), and `build` makes the request again (`remakeLost`): after
-the native action that made such a blob runs once more past the action cache, or with such an import's output by path;
-that request is sent once more, and its answer is the result. A lost plugin or dynlib that no native job of this process
-made fails the request (`rerunLostBlob`).
+the action that made such a blob runs once more past the action cache (a native action, or the module action of an
+output that the service holds), or with such an import's output by path; that request is sent once more, and its
+answer is the result. A lost plugin or dynlib that no native job of this process made fails the request
+(`rerunLostBlob`). `noteOutage` is `callService`'s.
 -/
 public partial def runRetryingLost (s : RemoteSession)
     (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
-    (retryInvalid? : Option (JobM (Option Json)) := none) :
-=======
-Sends `build`'s prepared request. If the answer identifies an evicted input, remakes
-that blob and prepares and sends the request once more. The answer carries the epoch
-from before its request so the caller can distinguish an outage from a stale failure. `noteOutage` is `callService`'s.
--/
-public partial def runRetryingLost (s : RemoteSession)
-    (build : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
     (retryInvalid? : Option (JobM (Option Json)) := none) (noteOutage := true) :
->>>>>>> fa6e9acf
     JobM (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
   let (params, byDigest) ← match ← build #[] with
     | .ok r => pure r
@@ -1920,16 +1882,13 @@ public partial def runRetryingLost (s : RemoteSession)
     return .error (.failed "the build service still lacks a requested input after rebuilding it")
   return .ok (epoch, result)
 
-<<<<<<< HEAD
 /--
 Makes a request again with `build` once the service lost its inputs `lost` (`runRetryingLost`): first runs once more
 each native action of this process that made one of them (`rerunLostBlob`), then has `build` send each other one by
-path, which it does for an import's output (`Module.remoteRunRequest`). A lost input that no native job of this process
-made and that the request still takes by digest fails as `rerunLostBlob` fails for it.
+path, which it does for an import's output on disk (`Module.remoteRunRequest`). A lost input that the request still
+takes by digest is made again by `rerunLostBlob`: by its module's action when it is an output the service holds,
+else the request fails as `rerunLostBlob` fails for it.
 -/
-=======
-/-- Remakes the producers of the missing inputs, then prepares the request again. -/
->>>>>>> fa6e9acf
 partial def remakeLost (s : RemoteSession) (lost : Array (RemoteExec.Digest × FilePath))
     (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath)))) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
@@ -1956,7 +1915,7 @@ public partial def rerunLostBlob (s : RemoteSession) (digest : RemoteExec.Digest
   if let some replay := producer? then
     return ← replay.replay digest
   let some a ← nativeArtifact? file
-    | return .error (.failed s!"{file}: no job of this build made its service blob")
+    | return .error (.failed s!"{file}: no native job of this build made it")
   promoteOnce (← nativeBuildState).lostBlobRuns (.native digest) do
     return (← a.action.promote s (skipCacheLookup := true)).map fun _ => ()
 
@@ -1974,13 +1933,9 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
     (found? : Option (JobM (Option α))) (finish : RemoteExec.RunResult → JobM (Except PromotionError α))
     (retryInvalid? : Option (JobM (Option Json)) := none) :
     JobM (Except PromotionError α) := do
-<<<<<<< HEAD
-  let (params, byDigest) ← match ← build #[] with
-=======
   if (← getNoBuild) then
     return .error (.failed (msg "--no-build forbids running the service action"))
-  let (params, byDigest) ← match ← build with
->>>>>>> fa6e9acf
+  let (params, byDigest) ← match ← build #[] with
     | .ok r => pure r
     | .error e => return .error e
   let held ← IO.mkRef (none : Option InputLock)
@@ -2512,15 +2467,10 @@ public def buildModuleO (mod : Module) (facet : String) (oFile : FilePath) (cJob
     return ← Internal.buildLeanO oFile cJob weakArgs traceArgs leanIncludeDir? srcName?
   let args := Internal.leanOArgs (← getLeanInstall) weakArgs traceArgs leanIncludeDir?
   cJob.mapM fun cFile => do
-<<<<<<< HEAD
     Internal.addLeanOTrace weakArgs traceArgs leanIncludeDir?
-    let compile := Internal.compileLeanO oFile cFile args srcName?
-=======
-    Internal.addLeanOTrace traceArgs leanIncludeDir?
     let compile := do
       fetchSource
       Internal.compileLeanO oFile cFile args srcName?
->>>>>>> fa6e9acf
     let art ← match ← remoteSession? with
       | none => buildArtifactUnlessUpToDate oFile compile (ext := "o")
       | some s =>

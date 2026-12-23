@@ -1,16 +1,22 @@
 # Copyright (c) 2026 Theorem Labs. All rights reserved.
 # Released under Apache 2.0 license as described in the file LICENSE.
 
-# A and I finish locally. W brings the service back during its own local compile,
+# A and I finish locally. W brings the service back during its own local compile (the test holds it from outside),
 # so M's service request has to promote A, I and W instead of reusing their local files.
+# A's value is 1 when it compiles in the main tree, `$W/remote` (its local compile), and 2 anywhere else: on the
+# service, in its action's input root, and in the reference tree, which a local compile must match. It tells them apart
+# by its working directory, which the read record does not hold, so it keeps its key (LINUX-2693: an observation such as
+# probing the outage file would leave it with no key, and a compile gets no variable of Lake's environment that
+# `LAKE_LEAN_ENV` does not name). The outage's down file is the fake's signal, not A's input.
 make_promotion() {
   make_pkg "$1"
-  cat > "$1/T/A.lean" <<'LEAN'
+  cat > "$1/T/A.lean" <<LEAN
 import Lean
-/-! A dependency with intentionally different local and service outputs. -/
+/-! A dependency with intentionally different local and service outputs: 1 when it compiles in the main tree, 2
+elsewhere (see \`promotion.sh\`). -/
 elab "promotionValue" : term => do
-  let localBuild ← IO.getEnv "FAKE_DOWN_FILE"
-  return Lean.mkNatLit (if localBuild.isSome then 1 else 2)
+  let localBuild := (← IO.currentDir) == System.FilePath.mk "$W/remote"
+  return Lean.mkNatLit (if localBuild then 1 else 2)
 def a : Nat := promotionValue
 LEAN
   cat > "$1/T/I.lean" <<'LEAN'
@@ -21,31 +27,13 @@ elab "reduceA" : term => do
   return value
 def i : Nat := reduceA
 LEAN
+  # W's compile finishes the outage from outside it: the runtime holds it at a probe under the toolchain (keyed) while
+  # `promote_watcher` snapshots I's outputs, removes the down file and waits for a successful probe (LINUX-2693: a
+  # compile that wrote the snapshot or removed the down file itself would have no key)
   cat > "$1/T/W.lean" <<'LEAN'
 import T.I
-/-! Finish the outage only after `I` has compiled locally, then wait for a successful probe. -/
-#eval show IO Unit from do
-  let some down ← IO.getEnv "FAKE_DOWN_FILE" | return
-  let down : System.FilePath := down
-  if !(← down.pathExists) then return
-  let some tree ← IO.getEnv "PROMOTION_TREE" | throw (IO.userError "missing PROMOTION_TREE")
-  let some snapshot ← IO.getEnv "PROMOTION_SNAPSHOT" | throw (IO.userError "missing PROMOTION_SNAPSHOT")
-  let some log ← IO.getEnv "FAKE_LOG" | throw (IO.userError "missing FAKE_LOG")
-  let out := System.FilePath.mk tree / ".lake/build/lib/lean/T"
-  if let some link ← IO.getEnv "PROMOTION_HARDLINK" then
-    discard <| IO.Process.run {cmd := "ln", args := #[(out / "A.olean").toString, link]}
-  for (src, dst) in [("A.olean", "T.A.olean"), ("I.olean", "T.I.olean"),
-                     ("I.trace", "I.trace"), ("I.usepack", "I.usepack")] do
-    let bytes ← IO.FS.readBinFile (out / src)
-    IO.FS.writeBinFile (System.FilePath.mk snapshot / dst) bytes
-  IO.FS.removeFile down
-  for _ in [0:1200] do
-    if ((← IO.FS.readFile log).splitOn "\"reachable\": true").length > 1 then
-      -- Let Lake process the hello answer before the importer starts.
-      IO.sleep 2000
-      return
-    IO.sleep 100
-  throw (IO.userError "the service did not come back")
+/-! Finish the outage only after `I` has compiled locally, then wait for a successful probe: the test holds it. -/
+#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-promote").pathExists
 def w : Nat := i
 LEAN
   cat > "$1/T/M.lean" <<'LEAN'
@@ -55,4 +43,28 @@ import T.W
 example : i = 2 := rfl
 def m : Nat := i + w
 LEAN
+}
+
+# promote_watcher OUTAGE TREE BEFORE REQUESTS [HARDLINK], run in the background beside a build of TREE with
+# `FAKE_DOWN_FILE=OUTAGE/down` and `LAKE_TEST_HOLD_AFTER=lake-test-hold-promote=OUTAGE/promote`: once W's compile holds,
+# hard-links A's output to HARDLINK (if given), snapshots A's and I's outputs into BEFORE, removes the down file, waits
+# until the fake's request log REQUESTS has a `hello` answered as reachable and 2 s more (so that Lake processes it
+# before the importer starts), then releases W.
+promote_watcher() {
+  local outage=$1 tree=$2 before=$3 requests=$4 link=${5:-}
+  for _ in $(seq 1 3000); do
+    if [ -e "$outage/promote.waiting" ]; then
+      if [ -n "$link" ]; then ln "$tree/$OUT/A.olean" "$link"; fi
+      for pair in "A.olean T.A.olean" "I.olean T.I.olean" "I.trace I.trace" "I.usepack I.usepack"; do
+        set -- $pair
+        cp "$tree/$OUT/$1" "$before/$2"
+      done
+      rm -f "$outage/down"
+      for _ in $(seq 1 1200); do grep -q '"reachable": true' "$requests" 2>/dev/null && break; sleep 0.1; done
+      sleep 2
+      touch "$outage/promote"
+      return 0
+    fi
+    sleep 0.05
+  done
 }

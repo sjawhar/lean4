@@ -59,6 +59,8 @@ check_pair cold true true index
 # wrong digest: it fetches the output again, which still differs, so T.B fails and leaves neither that output nor B's
 # trace or usage pack. The `olean-cache` arm writes the artifact cache, so each rejected olean goes into its
 # quarantine; in `olean-noquarantine` a file holds the quarantine's path, so Lake removes each rejected olean instead.
+# B's `.usage` stays with the service (the outputs hold the key part; `doc/dev/usepack.md`), so in the `usage` arm no
+# bytes reach Lake to check: B builds, and its pack names the `.usage` by the digest the run reported, with no key.
 for arm in olean olean-cache olean-noquarantine usage; do (
   ext=${arm%%-*}
   label="mismatch-$arm"
@@ -75,6 +77,30 @@ for arm in olean olean-cache olean-noquarantine usage; do (
   make_records "$tree"
   status=0
   FAKE_WRONG_OUTPUT_DIGEST="T.B:$ext" remote_build "$label" "$tree" T.B:elabArts || status=$?
+  if [ "$arm" = usage ]; then
+    test_exp "$status" = 0
+    test_cmd_eq $'executed T.A\nexecuted T.B' remote_results "$label"
+    usepack_alone "$tree/$OUT/A" "$tree/$OUT/B"
+    usepack_has "$tree/$OUT/A.usepack" k
+    usepack_has "$tree/$OUT/B.usepack" u
+    usepack_has "$tree/$OUT/B.usepack" v
+    test_exp -s "$tree/$OUT/B.olean"
+    if ! ref=$(usepack_ref "$tree/$OUT/B.usepack" u); then
+      echo "FAILURE: $label packed B's .usage instead of naming it by the service's digest" >&2
+      exit 1
+    fi
+    # The pack names the digest the run reported, which names no blob the service holds
+    reported=$("$PYTHON" -c 'import json, sys
+row, = [r for r in map(json.loads, open(sys.argv[1])) if r["target"] == "T.B"]
+print(row["outputs"]["usage"])' "$W/$label.jsonl")
+    test_exp "$ref" = "$reported"
+    test_exp ! -e "$FAKE_CAS/${ref%%/*}"
+    if usepack_has "$tree/$OUT/B.usepack" k; then
+      echo "FAILURE: $label wrote a key despite the wrong digest" >&2
+      exit 1
+    fi
+    exit 0
+  fi
   test_exp "$status" = 1
   test_cmd_eq $'error T.B\nexecuted T.A' remote_results "$label"
   test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" \
@@ -83,32 +109,6 @@ for arm in olean olean-cache olean-noquarantine usage; do (
   [ "$arm" = olean-noquarantine ] || match_pat "/T/B\\.$ext .*, failing the job\$" "$W/$label.out"
   usepack_alone "$tree/$OUT/A"
   usepack_has "$tree/$OUT/A.usepack" k
-<<<<<<< HEAD
-  usepack_has "$tree/$OUT/B.usepack" u
-  usepack_has "$tree/$OUT/B.usepack" v
-  test_exp -s "$tree/$OUT/B.olean"
-  if [ "$ext" = usage ] && ref=$(usepack_ref "$tree/$OUT/B.usepack" u); then
-    # B's `.usage` stays with the service (the outputs hold the key part; `doc/dev/usepack.md`), so no bytes were
-    # materialized to check: its pack names it by the digest the run reported, which names no blob the service holds
-    reported=$("$PYTHON" -c 'import json, sys
-row, = [r for r in map(json.loads, open(sys.argv[1])) if r["target"] == "T.B"]
-print(row["outputs"]["usage"])' "$W/$label.jsonl")
-    test_exp "$ref" = "$reported"
-    test_exp ! -e "$FAKE_CAS/${ref%%/*}"
-  else
-    if [ "$ext" = usage ]; then
-      usepack_part "$tree/$OUT/B.usepack" u > "$W/$label.usage"
-      materialized="$W/$label.usage"
-    else
-      materialized="$tree/$OUT/B.olean"
-    fi
-    test_cmd "$PYTHON" "$RECORD_CHECK" wrong-digest "$W/$label.jsonl" T.B "$ext" "$materialized"
-  fi
-  if usepack_has "$tree/$OUT/B.usepack" k; then
-    echo "FAILURE: $label wrote a key despite the wrong digest" >&2
-    exit 1
-  fi
-=======
   test_exp ! -e "$tree/$OUT/B.$ext"
   test_exp ! -e "$tree/$OUT/B.trace"
   test_exp ! -e "$tree/$OUT/B.usepack"
@@ -122,7 +122,6 @@ print(row["outputs"]["usage"])' "$W/$label.jsonl")
       match_pat "^  file: .*/quarantine\\); removed it, failing the job\$" "$W/$label.out"
       test_exp -f "$LAKE_CACHE_DIR/quarantine" ;;
   esac
->>>>>>> fa6e9acf
 ); done
 
 # A directory at the old pack path fails unlink even when the test runs as root.

@@ -11,11 +11,15 @@ export LAKE_REMOTE_EXEC_LAZY=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=t
   inventory=(T.A:leaf T.I:plain T.W:plain T.M:plain)
   tree="$W/remote"
   before="$W/before"
+  # The outage's down file and the hold's release file (`promotion.sh`)
+  outage=$(mktemp -d /tmp/lake-lazy-promoted.XXXXXX)
   make_promotion "$tree"
   mkdir "$before"
-  touch "$W/down"
-  PROMOTION_TREE="$tree" PROMOTION_SNAPSHOT="$before" PROMOTION_HARDLINK="$before/open-A.olean" \
-    FAKE_DOWN_FILE="$W/down" LAKE_REMOTE_EXEC_FALLBACK=local remote_build promote "$tree" T.M:elabArts
+  touch "$outage/down"
+  promote_watcher "$outage" "$tree" "$before" "$W/promote.requests" "$before/open-A.olean" &
+  FAKE_DOWN_FILE="$outage/down" LAKE_REMOTE_EXEC_FALLBACK=local \
+    LAKE_TEST_HOLD_AFTER="lake-test-hold-promote=$outage/promote" remote_build promote "$tree" T.M:elabArts
+  rm -rf "$outage"
   check_record_requests promote "$tree" on "${inventory[@]}"
   test_cmd_eq $'executed T.M\nlocal T.A\nlocal T.I\nlocal T.W' remote_results promote
   test_cmd_eq $'T.A\nT.I\nT.W\nT.M' module_runs promote

@@ -1320,12 +1320,9 @@ def ModuleOutputDescrs.resolve
     c? := ← descrs.c?.mapM (resolve "c")
     ltar? := ← descrs.ltar?.mapM (resolve "ltar")
     usepack? := r.usepack?, usage? := r.usage?, resolved? := r.resolved?, usekey? := r.usekey?
-<<<<<<< HEAD
-    reads? := ← descrs.reads?.mapM resolve
-=======
-    keptFrom? := descrs.keptFrom?
+    -- The read record is always materialized with the outputs (`Module.remoteOutputFiles`), so it is never held
+    reads? := ← descrs.reads?.mapM (resolveArtifact · service? scope? (sha256? := sha256?))
     remote?
->>>>>>> fa6e9acf
   }
   if Lean.Internal.hasLLVMBackend () then
     let some descr := descrs.bc?
@@ -1513,27 +1510,10 @@ where
     else
       return some none
 
-<<<<<<< HEAD
-/--
-Some module build artifacts must be located in the build directory (e.g., ILeans, and the read record, which the next
-build's key covers, `Lake.ModuleReads`). This copies the required artifacts from the local Lake cache to the build
-directory and updates the data structure with the new paths.
--/
-def Module.restoreNeededArtifacts (mod : Module) (cached : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
-  return {cached with
-    ilean := ← restoreArtifact mod.ileanFile cached.ilean
-    reads? := ← cached.reads?.mapM (restoreArtifact mod.readsFile ·)
-  }
-
-def Module.restoreAllArtifacts (mod : Module) (cached : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
-  return {cached with
-    olean := ← restoreArtifact mod.oleanFile cached.olean
-=======
 def Module.restoreAllArtifacts (mod : Module) (cached : ModuleOutputArtifacts) (onlyNeeded := false) :
     JobM ModuleOutputArtifacts := do
   return {cached with
     olean := ← restore mod.oleanFile cached.olean
->>>>>>> fa6e9acf
     oleanServer? := ← restoreSome mod.oleanServerFile cached.oleanServer?
     oleanPrivate? := ← restoreSome mod.oleanPrivateFile cached.oleanPrivate?
     ilean := ← restoreArtifact mod.ileanFile cached.ilean (exe := executable cached.ilean)
@@ -1547,7 +1527,8 @@ def Module.restoreAllArtifacts (mod : Module) (cached : ModuleOutputArtifacts) (
     usage? := ← restoreSome mod.usageFile cached.usage?
     resolved? := ← restoreSome mod.resolvedFile cached.resolved?
     usekey? := ← restoreSome mod.usekeyFile cached.usekey?
-    reads? := ← restoreSome mod.readsFile cached.reads?
+    -- The read record is never held, and the next build's key covers it (`Lake.ModuleReads`), so it is always restored
+    reads? := ← cached.reads?.mapM (restoreArtifact mod.readsFile ·)
   }
 where
   executable (art : Artifact) := cached.remote?.any (·.executable art.ext)
@@ -1555,7 +1536,11 @@ where
     if onlyNeeded && art.held?.isNone then pure art else restoreArtifact file art (exe := executable art)
   @[inline] restoreSome file art? := art?.mapM (restore file ·)
 
-/-- Restores ILean files and assigns held outputs their build-directory paths. -/
+/--
+Restores the module build artifacts that must be located in the build directory (ILeans, and the read record, which
+the next build's key covers, `Lake.ModuleReads`) from the local Lake cache, and assigns held outputs their
+build-directory paths.
+-/
 def Module.restoreNeededArtifacts (mod : Module) (cached : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts :=
   mod.restoreAllArtifacts cached (onlyNeeded := true)
 
@@ -2210,7 +2195,6 @@ def ModuleLine.checkKeptSource (line? : Option ModuleLine) (mod : Module)
   else
     mod.checkSourceUnchanged presetup
 
-<<<<<<< HEAD
 /-- `ModuleLine.checkKeptSource`, which writes a `keepRejected` decision record of the candidate (`entry?`: the
 module's own outputs, or the usage index entry) when the module's source changed during the build. -/
 def Module.checkKeptSourceRecorded (mod : Module) (line? : Option ModuleLine) (presetup : ModulePreSetup)
@@ -2219,10 +2203,7 @@ def Module.checkKeptSourceRecorded (mod : Module) (line? : Option ModuleLine) (p
     mod.recordDecision "keepRejected" [("candidate", decisionCandidateJson entry?), ("by", toJson "sourceChanged")]
     throw e
 
-/-- Writes the job's line `o`, unless the job wrote its line already. -/
-=======
 /-- Records the job's line `o`, unless the job recorded its line already. -/
->>>>>>> fa6e9acf
 def ModuleLine.write (line : ModuleLine) (mod : Module) (o : RemoteOutcome) : IO Unit := do
   let some log := line.log? | return
   if ← line.written.swap true then return
@@ -2685,19 +2666,8 @@ def ModuleOutputArtifacts.changedImports (old new : ModuleOutputArtifacts) (impo
     (imports.ir?.isSome && changed old.ir? new.ir?)
 
 /--
-<<<<<<< HEAD
-Ends a promotion of the module (`Module.promote`, `Module.restorePromoted?`), whose files now hold the outputs `arts`
-with the service's bytes and whose trace is written under `depTrace`, the module's trace after the promotion of its
-inputs (`Module.retrace`): the trace of a `--no-build` run goes. When the outputs are traced and the old `.ltar` existed
-(`hadLtar`) or the build writes `-o` mappings, the archive is packed again from the outputs. Then, in one step after
-the last step that can fail, `serviceInputHashes` takes `depTrace`'s hash, the module's `-o` entry, which its job wrote
-before any promotion of the module (`trackOutputsIfEnabled`), becomes `depTrace`'s hash mapped to that archive, and
-`promotedModules` notes the outputs. Untraced outputs (`ModuleOutputArtifacts.untraced`) have no archive: the module
-leaves `serviceInputHashes`, and its `-o` entry is removed instead. Returns the outputs.
-=======
 Cancels the job when the build's cooperative cancellation token is set. A promotion checks it around its service calls,
 because awaiting a service call does not observe the token.
->>>>>>> fa6e9acf
 -/
 def checkPromotionCanceled : JobM Unit := do
   if let some tk := (← getBuildContext).cancelTk? then
@@ -2747,19 +2717,14 @@ def Module.restorePromoted? (mod : Module) (depTrace : BuildTrace) (localHash? :
     pure none
   let some out := out? | return none
   let some record := out.remote? | return none
-<<<<<<< HEAD
-  let arts? ← try some <$> resolveModuleOutputArtifacts (.ofData out.data) catch e => do
-=======
   if (← mod.recordRejected (some record)) then return none
   let .ok descrs := ModuleOutputDescrs.fromJson? out.data | return none
-  if descrs.keptFrom?.isSome then return none
   let exts := (mod.remoteOutputFiles false).toArray.map (·.2.1)
   let arts? ← try
     let arts ← descrs.resolve none none (remote? := some record)
     unless (← mod.fetchCandidateEntries? arts exts) do return none
     some <$> descrs.resolve none none
   catch e =>
->>>>>>> fa6e9acf
     dropLogFrom e
     pure none
   let some arts := arts? | return none
@@ -2909,29 +2874,6 @@ def Module.promotedLibTrace? (mod : Module) (presetup : ModulePreSetup) : Except
     throwThe String "its library trace is not the one that its setup made"
   return some libTrace
 
-<<<<<<< HEAD
-/--
-The trace of the module's action as the next build computes it from the files, with the timeout rule
-(`RemoteSession.mixTimeout`), for an action on the service whose request promoted inputs (`Module.fetchRemote`'s,
-`Module.promote`'s): the module's trace (`ModulePreSetup.trace`) with the imports' trace and the library trace mixed
-again from the hashes of the service's outputs that this process's promotions put in place of the outputs that the
-build's jobs hashed (`promotedImportInfo?`, `Module.promotedLibTrace?`). It is the module's trace when no promotion
-changed either. An error says why it cannot be computed: the module's trace is not the mix that `recFetchPreSetup`
-makes, the same mix with no promotion substituted does not give the imports' trace or the library trace of the
-module's setup, or a job it reads failed.
--/
-def Module.retraceInputs (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) :
-    JobM (Except String BuildTrace) := ExceptT.run do
-  let promoted ← promotedModules.atomically (m := BaseIO) get
-  -- Only the promotion of a transitive import changes the module's import info
-  let importPromoted ← if promoted.isEmpty then pure false else do
-    let imps ← awaitBuilt mod.name.toString (← mod.transImports.fetch)
-    pure (imps.any (promoted.contains ·.name))
-  let info? ← if importPromoted then
-      (promotedImportInfo? promoted mod.name presetup.isModule presetup.directImports).run' {}
-    else pure none
-  let libTrace? ← mod.promotedLibTrace? presetup
-=======
 partial def sameRetrace (a b : BuildTrace) : Bool :=
   a.caption == b.caption && a.hash == b.hash && a.mtime == b.mtime &&
     a.inputs.size == b.inputs.size && (a.inputs.zip b.inputs).all (fun (a, b) => sameRetrace a b)
@@ -2950,7 +2892,6 @@ def sameExportSummary (a? b? : Option ModuleMetaExportInfo) : Bool :=
 
 def Module.remixPromotedTrace (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (info? : Option ModuleImportInfo) (libTrace? : Option BuildTrace) : ExceptT String JobM BuildTrace := do
->>>>>>> fa6e9acf
   if info?.isNone && libTrace?.isNone then return s.mixTimeout presetup.trace
   let malformed := "its trace is not the one that its setup makes"
   -- `recFetchPreSetup` mixes the imports' trace into the first input of the module's trace, after the library's
@@ -2969,11 +2910,6 @@ def Module.remixPromotedTrace (mod : Module) (presetup : ModulePreSetup) (s : Re
   let some trace := presetup.trace.withInputs? inputs | throwThe String malformed
   return s.mixTimeout trace
 
-<<<<<<< HEAD
-/-- `Module.retraceInputs`, or the module's trace with the timeout rule when it cannot be computed: the action has
-run, and a trace that keeps the hash from before the promotion costs one more build of the module. A verbose line says
-so. -/
-=======
 def Module.retraceInputsIn (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (view : ModulePromotionState) : JobM (Except String BuildTrace) := ExceptT.run do
   let env ← getLakeEnv
@@ -3025,7 +2961,17 @@ def Module.retraceInputsIn (mod : Module) (presetup : ModulePreSetup) (s : Remot
   if env.verifyRetrace && (← closed.hits.get) > 0 then logVerbose "retrace memo: hit"
   return trace
 
-/-- A later memo must never enter an earlier promoted snapshot. -/
+/--
+The trace of the module's action as the next build computes it from the files, with the timeout rule
+(`RemoteSession.mixTimeout`), for an action on the service whose request promoted inputs (`Module.fetchRemote`'s,
+`Module.promote`'s): the module's trace (`ModulePreSetup.trace`) with the imports' trace and the library trace mixed
+again from the hashes of the service's outputs that this process's promotions put in place of the outputs that the
+build's jobs hashed (`promotedImportInfo?`, `Module.promotedLibTrace?`). It is the module's trace when no promotion
+changed either. An error says why it cannot be computed: the module's trace is not the mix that `recFetchPreSetup`
+makes, the same mix with no promotion substituted does not give the imports' trace or the library trace of the
+module's setup, or a job it reads failed. It reads a snapshot of the build's promotions (`moduleRetraceView`), and a
+later memo never enters an earlier promoted snapshot.
+-/
 def Module.retraceInputs (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) :
     JobM (Except String BuildTrace) := do
   let timed := (← getLakeEnv).traceRetrace
@@ -3036,8 +2982,9 @@ def Module.retraceInputs (mod : Module) (presetup : ModulePreSetup) (s : RemoteS
     logVerbose s!"retrace snapshot: {mod.name} cpu_ns={stop - start}"
   mod.retraceInputsIn presetup s view
 
-/-- Falls back to the original trace when it cannot account for a promotion. -/
->>>>>>> fa6e9acf
+/-- `Module.retraceInputs`, or the module's trace with the timeout rule when it cannot be computed: the action has
+run, and a trace that keeps the hash from before the promotion costs one more build of the module. A verbose line says
+so. -/
 def Module.retrace (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession) : JobM BuildTrace := do
   match ← mod.retraceInputs presetup s with
   | .ok trace => return trace
@@ -3469,7 +3416,6 @@ partial def Module.buildLean
   (hashes? : Option ContentHashes := none)
 : JobM ModuleOutputArtifacts := do
   let depTrace ← getTrace
-<<<<<<< HEAD
   mod.noteDecisionProgress ({· with compiling := true})
   -- The publication lock, held from the publication of the outputs until `buildAction` has written the trace
   let lock ← IO.mkRef (none : Option IO.FS.Handle)
@@ -3510,6 +3456,9 @@ partial def Module.buildLean
       -- (`Module.srcPath`). Use `FilePath.join`: Lake's scoped `/` removes a leading `.`.
       let relSrcFile := FilePath.join "." (relPathFrom mod.pkg.dir presetup.srcFile)
       let setup ← setup?.getDM (mkModuleSetup mod presetup)
+      -- A held import output (`Artifact.held?`) reaches the build directory, through the checked fetch, before the
+      -- compile reads it, so the local rule of `Lake.ModuleReads` applies to it unchanged
+      fetchImportOutputs setup.importArts (readUsage := usage)
       let finals := mod.mkArtifacts presetup.srcFile presetup.isModule
       let outputPaths : ModuleArtifacts := {finals with
         olean? := finals.olean?.map staged, oleanServer? := finals.oleanServer?.map staged
@@ -3726,34 +3675,6 @@ partial def Module.buildLean
       discard <| stageLock.unlock.toBaseIO
   finally
     if let some h ← lock.get then discard <| h.unlock.toBaseIO
-=======
-  buildAction depTrace mod.traceFile (localHash? := some presetup.localTrace.hash) do
-  let usage ← usageCutoffEnabled
-  let args := mod.weakLeanArgs ++ mod.leanArgs
-  let args := if usage then args.push s!"--usage={mod.usageFile}" else args
-  let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
-  let setup ← setup?.getDM (mkModuleSetup mod presetup)
-  fetchImportOutputs setup.importArts (readUsage := usage)
-  let outputPaths := mod.mkArtifacts presetup.srcFile presetup.isModule
-  mod.clearOutputArtifacts
-  let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
-  withJobBuildSlot <| compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile outputPaths args
-    (← getLeanPath) (← getLean) (takeSlot := false)
-  mod.checkSourceUnchanged presetup
-  -- With usage cutoff, one read of the `.olean` gives both the artifact's hash and the `.usekey`'s: the bytes the
-  -- outputs record are the bytes the key binds.
-  let olean? ← if usage then some <$> IO.FS.readBinFile mod.oleanFile else pure none
-  let arts ← mod.computeArtifacts setup.isModule presetup.postponeCompile (olean?.map Hash.ofByteArray)
-  if let some (modsysBefore, untrustedBefore?) := before? then
-    -- the `.usage` is kept for the usage index only where `Module.indexUsage` takes it after the build
-    let indexed := !presetup.isModule && !mod.shouldPrecompile && (← mod.pkg.isArtifactCacheWritable) &&
-      (← mod.pkg.restoreAllArtifacts)
-    let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore?
-      (olean?.map ModuleUsage.fileDigestOfBytes) (inputHash? := some depTrace.hash)
-      (usageArt? := if indexed then arts.usage?.map (·.hash) else none)
-    mod.packUsageRecords key?
-  return arts
->>>>>>> fa6e9acf
 
 end
 

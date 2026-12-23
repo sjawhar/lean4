@@ -17,12 +17,9 @@ public import Lake.Build.RemoteCache
 public import Lake.Build.Claim
 import Lake.Util.BuildSlots
 import Lean.Util.ModuleUsage.Basic
-<<<<<<< HEAD
 import Std.Time.DateTime.Timestamp
 public import Lake.Build.ModuleReads
-=======
 import Lake.Util.Sha256
->>>>>>> fa6e9acf
 
 /-! # Common Build Tools
 This file defines general utilities that abstract common

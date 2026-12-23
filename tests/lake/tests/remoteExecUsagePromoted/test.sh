@@ -2,54 +2,10 @@
 source ../common.sh
 ./clean.sh
 source ../remoteExec/usage-cutoff.sh
-<<<<<<< HEAD
-
-# A and I finish locally. W brings the service back during its own local compile (the test holds it from outside),
-# so M's service request has to promote A, I and W instead of reusing their local files.
-# A's value is 1 when it compiles in the main tree, `$W/remote` (its local compile), and 2 anywhere else: on the
-# service, in its action's input root, and in the reference tree, which a local compile must match. It tells them apart
-# by its working directory, which the read record does not hold, so it keeps its key (LINUX-2693: an observation such as
-# probing the outage file would leave it with no key). The outage's down file is the fake's signal, not A's input.
-outage=$(mktemp -d /tmp/lake-promoted.XXXXXX)
-make_promotion() {
-  make_pkg "$1"
-  cat > "$1/T/A.lean" <<LEAN
-import Lean
-/-! A dependency with intentionally different local and service outputs: 1 when it compiles in the main tree, 2
-elsewhere (see the top of the test). -/
-elab "promotionValue" : term => do
-  let localBuild := (← IO.currentDir) == System.FilePath.mk "$W/remote"
-  return Lean.mkNatLit (if localBuild then 1 else 2)
-def a : Nat := promotionValue
-LEAN
-  cat > "$1/T/I.lean" <<'LEAN'
-import T.A
-/-! Its input and its output change when `A` is promoted. -/
-elab "reduceA" : term => do
-  let value ← Lean.Meta.whnf (Lean.mkConst ``a)
-  return value
-def i : Nat := reduceA
-LEAN
-  # W's compile finishes the outage from outside it: the runtime holds it at a probe under the toolchain (keyed) while
-  # `promote_watcher` snapshots I's outputs, removes the down file and waits for a successful probe (LINUX-2693: a
-  # compile that wrote the snapshot or removed the down file itself would have no key)
-  cat > "$1/T/W.lean" <<'LEAN'
-import T.I
-/-! Finish the outage only after `I` has compiled locally, then wait for a successful probe: the test holds it. -/
-#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-promote").pathExists
-def w : Nat := i
-LEAN
-  cat > "$1/T/M.lean" <<'LEAN'
-import T.I
-import T.W
-/-! The service must compile the importer against the promoted value of `i`. -/
-example : i = 2 := rfl
-def m : Nat := i + w
-LEAN
-}
-=======
 source ../remoteExec/promotion.sh
->>>>>>> fa6e9acf
+
+# The outage's down file and the hold's release file (`promotion.sh`)
+outage=$(mktemp -d /tmp/lake-promoted.XXXXXX)
 
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 inventory=(T.A:leaf T.I:plain T.W:plain T.M:plain)
@@ -58,23 +14,7 @@ before="$W/before"
 make_promotion "$tree"
 mkdir "$before"
 touch "$outage/down"
-# promote_watcher: once W's compile holds, snapshots A's and I's outputs into `before`, removes the down file, waits until
-# the fake answered a `hello` as reachable and 2 s more (so that Lake processes it before the importer starts), then
-# releases W
-( for _ in $(seq 1 3000); do
-    if [ -e "$outage/promote.waiting" ]; then
-      for pair in "A.olean T.A.olean" "I.olean T.I.olean" "I.trace I.trace" "I.usepack I.usepack"; do
-        set -- $pair
-        cp "$tree/$OUT/$1" "$before/$2"
-      done
-      rm -f "$outage/down"
-      for _ in $(seq 1 1200); do grep -q '"reachable": true' "$W/promote.requests" 2>/dev/null && break; sleep 0.1; done
-      sleep 2
-      touch "$outage/promote"
-      exit 0
-    fi
-    sleep 0.05
-  done ) &
+promote_watcher "$outage" "$tree" "$before" "$W/promote.requests" &
 PROMOTION_TREE="$tree" PROMOTION_SNAPSHOT="$before" FAKE_DOWN_FILE="$outage/down" LAKE_REMOTE_EXEC_FALLBACK=local \
   LAKE_TEST_HOLD_AFTER="lake-test-hold-promote=$outage/promote" remote_build promote "$tree" T.M:elabArts
 check_record_requests promote "$tree" on "${inventory[@]}"

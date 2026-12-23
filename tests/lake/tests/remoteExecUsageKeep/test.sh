@@ -485,18 +485,8 @@ for policy in local fail; do (
     hello_only "$label"
     test_cmd cmp "$W/$label.trace" "$tree/$OUT/B.trace"
     for dir in outputs usage-index; do test_cmd diff -r "$W/$label-$dir" "$LAKE_CACHE_DIR/$dir/cutoff"; done
-<<<<<<< HEAD
     test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" --modules T.A,T.B \
       --expect 'T.B:result=error,code=no-build' --expect 'T.A:result=stamp'
-=======
-    if [ "$edit" = unused ]; then
-      match_text 'Replayed T.B' "$W/$label.out"
-      test_cmd_eq 'kept T.B' remote_results "$label" kept
-    else
-      test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" --modules T.A,T.B \
-        --expect 'T.B:result=error,code=no-build' --expect 'T.A:result=stamp'
-    fi
->>>>>>> fa6e9acf
   done
 ); done
 
