@@ -1004,6 +1004,49 @@ def LeanLib.neededInputFiles (self : LeanLib) : FetchM (Array (FilePath × Bool)
   return out
 
 /--
+The hashes this process took of the files it hands compiles (`handedFileHash`), each with the object it read the bytes
+from at rest (`withFileObj`).
+-/
+builtin_initialize handedHashes : IO.Ref (Std.HashMap String (FileObj × Hash)) ← IO.mkRef {}
+
+/--
+The hash of the bytes of `p`, a file Lake hands a compile (`ModulePreSetup.neededFiles`, `ModulePreSetup.libFiles`), or
+`none` if it cannot be read: taken again only where `p` is no longer the object, at rest, that the last hash of this
+process was read from (`handedHashes`), as git's index refreshes a file, so the modules of a library hash its `needs`
+files and a shared dynlib once per build.
+-/
+def handedFileHash (p : FilePath) : BaseIO (Option Hash) := do
+  if let some obj ← fileObj? p then
+    if let some (o, h) := (← handedHashes.get).get? p.toString then
+      if o == obj then return some h
+  let (h?, obj?) ← withFileObj p (computeBinFileHash p).toBaseIO
+  let .ok h := h? | return none
+  if let some o := obj? then handedHashes.modify (·.insert p.toString (o, h))
+  return some h
+
+/--
+The first file the compile is handed besides its setup and imports (`ModulePreSetup.neededFiles`, and `libFiles` with
+`libs`) whose bytes now are not the ones the key took (present where it was absent, or the reverse, included), if any.
+-/
+def ModulePreSetup.handedChanged? (self : ModulePreSetup) (libs := true) : BaseIO (Option FilePath) := do
+  for (p, h?) in self.neededFiles ++ (if libs then self.libFiles else #[]) do
+    if (← (computeBinFileHash p).toBaseIO).toOption != h? then return some p
+  return none
+
+/--
+The read record `reads` of a compile on the build service, not known where a file its request handed held other bytes
+than the key took before the request (`before?`) or after the response (`ModulePreSetup.handedChanged?`; the dynlibs
+and plugins too with `libs`: a promotion's retraced key holds those it hands, which the promotion of an import can have
+built again).
+-/
+def Module.withHandedUnchanged (mod : Module) (presetup : ModulePreSetup) (before? : Option FilePath)
+    (reads : ModuleReads) (libs := true) : JobM ModuleReads := do
+  let some p := before? <|> (← presetup.handedChanged? libs) | return reads
+  logVerbose s!"{mod.name}: its request handed '{p}', which is not the file its key holds (it changed after Lake took \
+    the module's key), so its outputs get no cache entry and the next build compiles it again"
+  return {reads with known := false}
+
+/--
 Recursively build a module's dependencies, including:
 * Transitive local imports
 * Shared libraries (e.g., `extern_lib` targets or precompiled modules)
@@ -1075,19 +1118,19 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     -- swaps it). These are all the compile is given (`Module.buildLean`): its arguments, weak ones included (a weak
     -- option is read through `getOptions` like any other), the path of its source as it is handed to `lean`
     -- (`Core.Context.fileName`), relative to the package's directory, where `lean` runs, and the variables of
-    -- `LAKE_LEAN_ENV`, its environment besides `LEAN_PATH`; the raw bytes of each file of the library's `needs` that
-    -- Lake hashes as text (whose trace leaves line endings out), so that a compile that reads one as bytes is keyed
-    -- (`Lake.ModuleReads`); and whether its last compile observed only what its key determines.
+    -- `LAKE_LEAN_ENV`, its environment besides `LEAN_PATH`; the raw bytes of each file of the library's `needs`, or
+    -- that it is absent, as Lake hands them (`ModulePreSetup.neededFiles`), so that a compile that reads one is keyed
+    -- by exactly those bytes (`Lake.ModuleReads`); and whether its last compile observed only what its key determines.
     -- A module never built in this tree (no trace) and with no record has the record of a compile that observed only
     -- that, the key under which a cache entry of such a compile is found; a built one with no record is unknown
     let fresh := !(← mod.traceFile.pathExists) && !(← mod.readsFile.pathExists)
     let reads ← ModuleReads.load mod.readsFile fresh
     let readsTrace? ← reads.trace?
-    let neededRaw ← (← mod.lib.neededInputFiles).filterMapM fun (p, text) => do
-      if text then
-        let t : BuildTrace ← computeTrace p
-        return some (t.withCaption s!"raw: {p}")
-      else return none
+    let neededFiles ← (← mod.lib.neededInputFiles).mapM fun (p, _) => return (p, ← handedFileHash p)
+    let libFiles ← (dynlibs.map (·.path) ++ plugins.map (·.path)).mapM fun p => return (p, ← handedFileHash p)
+    let neededRaw := neededFiles.map fun (p, h?) =>
+      let rel := mkRelPathString (relPathFrom mod.pkg.dir p)
+      pureTrace s!"{rel} {(h?.map toString).getD "absent"}" s!"raw: {rel}"
     -- The names of every entry of each `input_dir` the library needs, as of now, relative to the package's directory
     let neededListings ← (← mod.lib.neededInputDirs).mapM fun d => return (d, ← listingNames d)
     -- The usage recorders' test switches and the runtime's variables that reach the compile (`usageTestEnv`,
@@ -1124,7 +1167,8 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       isModule := input.header.isModule
       directImports := input.imports
       irSigTrace := info.irSigTrace
-      dynlibs, plugins, leanOptions, reads, traceNoReads, localNoReads, cutoffTrace, neededListings
+      dynlibs, plugins, leanOptions, reads, traceNoReads, localNoReads, cutoffTrace, neededListings, neededFiles,
+      libFiles
     }
     let (trace, localTrace) := presetup.tracesWith readsTrace?
     setTrace trace
@@ -2821,16 +2865,19 @@ def Module.buildLean
       let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? (roots? := memoRoots? presetup)
         else pure none
       -- What the compile is handed whose observations its key determines (`Lake.ModuleReads`): the files whose raw
-      -- bytes the key hashes (the setup, dynlibs, plugins, the `input_file`s the library `needs`), each hashed now to
-      -- compare after the compile; the artifacts of the imports Lake builds; the toolchain's directories; the stage
+      -- bytes the key hashes, the setup (hashed now) and the dynlibs, plugins and `needs` files exactly as the key took
+      -- them (`ModulePreSetup.neededFiles`, `libFiles`, not listed again), each with the hash the key took, to compare
+      -- with its bytes now and after the compile; the artifacts of the imports Lake builds; the toolchain's
+      -- directories; the stage
       let cwd ← IO.currentDir
       let abs := handedName cwd
-      let needed ← mod.lib.neededInputFiles
-      let rawFiles := #[abs mod.setupFile] ++ setup.dynlibs.map abs ++ setup.plugins.map (abs ·.path) ++
-        needed.map (abs ·.1)
-      let rawBefore ← rawFiles.mapM fun (p : String) =>
-        return (p, (← computeBinFileHash (FilePath.mk p) |>.toBaseIO).toOption)
-      let hashBefore (p : String) : Option Hash := (rawBefore.find? (·.1 == p)).bind (·.2)
+      let handed := (presetup.neededFiles ++ presetup.libFiles).map fun (p, h?) => (abs p, h?)
+      let setupHash := (← (computeBinFileHash mod.setupFile).toBaseIO).toOption
+      let rawFiles := #[abs mod.setupFile] ++ (handed.filter (·.2.isSome)).map (·.1)
+      let absent := (handed.filter (·.2.isNone)).foldl (·.insert ·.1) ({} : Std.HashSet String)
+      let handedChanged? := (← presetup.handedChanged?).map (abs ·)
+      let hashBefore (p : String) : Option Hash :=
+        if p == abs mod.setupFile then setupHash else (handed.find? (·.1 == p)).bind (·.2)
       -- Each with the identity of the file whose hash the key holds
       let importIdsRef := (← getBuildContext).importIds
       let importIds ← (importIdsRef.atomically get : BaseIO (Std.HashMap String (Option (Hash × Option FileObj))))
@@ -2867,7 +2914,7 @@ def Module.buildLean
       let ranFrom := #[leanSysroot?, ← real (FilePath.mk sysroot / "lib" / "lean")].filterMap id
       let listings := presetup.neededListings.foldl (init := {}) fun m (d, names?) => m.insert (abs d) names?
       let inputs : ReadInputs := {
-        raw := rawFiles.foldl (·.insert ·) {}, imports, importHashes, roots, stage := some (abs stage),
+        raw := rawFiles.foldl (·.insert ·) {}, absent, imports, importHashes, roots, stage := some (abs stage),
         stageId := some stageId, cutoff := usage, ranFrom, listings}
       -- Test hooks, which only wait, so neither hides an observation nor enters the key: with `LAKE_TEST_HOLD_DIR`, a
       -- module whose `<dir>/<module>.hold` exists has its compile held in its build slot before `lean` starts (Lake
@@ -2906,7 +2953,7 @@ def Module.buildLean
             if let .ok m ← (FilePath.mk p).metadata.toBaseIO then
               if ((m.device, m.inode), stateOf m) == obj && !(← isRacy m) then
                 (importIdsRef.atomically (modify (·.insert p (some (h, some obj)))) : BaseIO Unit)
-      let changed? ← match verdict.changed? <|> importChanged? with
+      let changed? ← match handedChanged? <|> verdict.changed? <|> importChanged? with
         | some p => pure (some p)
         | none => verdict.check hashBefore
       -- A compile that read an import artifact other than the one Lake hashed, or a handed file that changed, has no key
@@ -3675,6 +3722,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   -- those of the module's input before the promotion.
   let handedOnly := presetup.withReads {} none
   let handed ← IO.mkRef ({} : ServiceHanded)
+  -- The request stages handed files by path (`Module.withHandedUnchanged`)
+  let changedBefore? ← presetup.handedChanged? (libs := false)
   let usage ← usageCutoffEnabled
   let source? ← if usage then presetup.inlineSource? else pure none
   let localHashOf (p : ModulePreSetup) := if usage then some p.localTrace.hash else none
@@ -3724,7 +3773,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   removeFileIfExists mod.usekeyFile
   removeFileIfExists mod.usebindFile
   -- The compile's read record in Lake's terms, as `Module.buildRemote` reads it
-  let reads ← mod.serviceReads (← handed.get)
+  let reads ← mod.withHandedUnchanged presetup changedBefore? (← mod.serviceReads (← handed.get)) (libs := false)
   reads.save mod.readsFile
   let promoted := presetup.withReads reads (← reads.trace?)
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
@@ -3873,12 +3922,13 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
       source.state.set .byPath
       return none
     return some source
-  -- The files of the library's `needs` under the package's directory that compile-time code may read
-  -- (`LeanLib.neededInputFiles`), at their paths relative to that directory, as the source is: a read of one by the
-  -- name a local compile uses (`lean` runs in the package's directory) finds it in the input root
-  let needed := (← mod.lib.neededInputFiles).filterMap fun (p, _) =>
+  -- The files of the library's `needs` under the package's directory that compile-time code may read, exactly as the
+  -- key took them (`ModulePreSetup.neededFiles`: one absent then is not staged), at their paths relative to that
+  -- directory, as the source is: a read of one by the name a local compile uses (`lean` runs in the package's
+  -- directory) finds it in the input root
+  let needed := presetup.neededFiles.filterMap fun (p, h?) =>
     let rel := remoteSrcPath mod p
-    if (FilePath.mk rel).isAbsolute || rel.startsWith ".." then none else some (p, rel)
+    if h?.isNone || (FilePath.mk rel).isAbsolute || rel.startsWith ".." then none else some (p, rel)
   let inputs := if inline?.isSome then importPaths ++ head.inputFiles ++ needed else
     srcRels.map (presetup.srcFile, ·) ++ importPaths ++ head.inputFiles ++ needed
   let digestInputs := importDigests ++ head.digestInputs
@@ -3980,6 +4030,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     (source? : Option InlineModuleSource) (setup? : Option ModuleSetup) : JobM RemoteBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
+  -- The request stages handed files by path (`Module.withHandedUnchanged`)
+  let changedBefore? ← presetup.handedChanged?
   let handed ← IO.mkRef ({} : ServiceHanded)
   let (runEpoch, r) ← match ← timedStep mod.name "run" <| runRetryingLost s
       (fun byPath => timedStep mod.name "request" <|
@@ -4043,7 +4095,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- client staged), a record that is not known, whose key no other build computes: the next build in service mode
   -- sends the request again and the service's action digest decides, a tree outside service mode compiles the module,
   -- and the outputs get no Lake cache entry (`ModulePreSetup.readsKnown`, `ModuleOutputArtifacts.cacheIfKnown`)
-  let reads ← mod.serviceReads (← handed.get)
+  let reads ← mod.withHandedUnchanged presetup changedBefore? (← mod.serviceReads (← handed.get))
   reads.save mod.readsFile
   let presetup := presetup.withReads reads (← reads.trace?)
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))

@@ -210,6 +210,8 @@ which the key stands for each import's usage, not its bytes.
 -/
 public structure ReadInputs where
   raw : Std.HashSet String := {}
+  /-- The files of the library's `needs` that were absent when Lake took the key, which a failed lookup observes. -/
+  absent : Std.HashSet String := {}
   imports : Std.HashMap String (Option (String × String × String)) := {}
   /-- The hash Lake holds for each import artifact of `imports` whose identity it knows. -/
   importHashes : Std.HashMap String Hash := {}
@@ -466,9 +468,12 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
     if dev == "" && inScratchDir then continue
     -- Keyed
     let keyed ← match p?, op with
-      | some p, "exists" => pure (inp.raw.contains p || inp.imports.contains p || underRoot p)
+      -- A lookup is keyed where it found what the key holds: a handed file or import artifact the key holds the bytes
+      -- of, or nothing where the key holds that the file was absent
+      | some p, "exists" => pure (underRoot p ||
+          if dev == "" then inp.absent.contains p else inp.raw.contains p || inp.imports.contains p)
       | some p, "open" | some p, "mmap" | some p, "digest" | some p, "dlopen" | some p, "exec" =>
-        if dev == "" then pure (underRoot p)
+        if dev == "" then pure (underRoot p || inp.absent.contains p)
         else if underRoot p then pure true
         else if read == "varied" then
           -- Reads that handed back no prefix of one content (a write, rewind or truncate through the handle, or two

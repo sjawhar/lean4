@@ -136,6 +136,15 @@ public structure ModulePreSetup where
   compile's listing of exactly that directory is keyed (`Lake.ModuleReads.classify`).
   -/
   neededListings : Array (FilePath × Option (Array String)) := #[]
+  /--
+  The files the compile is handed besides its setup and imports, as Lake took them for the key, each with the hash of
+  its bytes then (`none` if Lake could not read it): each file of the library's `needs` (`LeanLib.neededInputFiles`),
+  whose hash the key holds, and each dynlib and plugin it loads, whose job's trace in the key stands for its bytes. The
+  compile is handed exactly these (no file listed again later), and gets no key if one holds other bytes when it runs
+  or after (`Module.buildLean`, `Module.buildRemote`).
+  -/
+  neededFiles : Array (FilePath × Option Hash) := #[]
+  libFiles : Array (FilePath × Option Hash) := #[]
 
 /--
 The module's trace and local trace with the read-record trace `readsTrace?` (`ModuleReads.trace?`) in place of its own:
