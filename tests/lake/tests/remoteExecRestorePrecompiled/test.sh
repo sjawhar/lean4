@@ -16,10 +16,11 @@ wrap_base_lake
 # that the service built under that key, and never restores one that an older Lake recorded there. A second build that
 # replays every native output reads nothing from the shared cache. A C compiler that cannot run, or that never answers,
 # makes the lookup a miss, and a process that a call of the compiler leaves holding the call's output delays neither the
-# build nor Lake's exit (case 4). A PATH without `sh` does not make the lookup a miss (`case_native_no_sh`). Case 9 also
-# checks that the plain route rejects those older entries but keeps record-free local restores. Each case runs with the
-# usage cutoff off and on; `REMOTE_CACHE_CASES` selects cases (`run_cases`), `RESTORE_CUTOFFS` the cutoffs, and
-# `RESTORE_PLAIN_RUNS` case 9's `cache`, `trace` and `genuine` runs.
+# build nor Lake's exit (case 4). A PATH without `sh` does not make the lookup a miss (`case_native_no_sh`), and a C
+# compiler given as a bare name is the file that Lake's PATH names, for the lookup as for a compile
+# (`case_native_bare_cc`). Case 9 also checks that the plain route rejects those older entries but keeps record-free
+# local restores. Each case runs with the usage cutoff off and on; `REMOTE_CACHE_CASES` selects cases (`run_cases`),
+# `RESTORE_CUTOFFS` the cutoffs, and `RESTORE_PLAIN_RUNS` case 9's `cache`, `trace` and `genuine` runs.
 
 # The client's C compiler runs the service's (LAKE_REMOTE_EXEC_CC) as the fake does, with only
 # PATH=$LAKE_REMOTE_EXEC_PATH (as in remoteExecUsagePrecompiled), so that both write the same bytes.
@@ -257,6 +258,37 @@ case_native_no_sh() {
   hello_only "nosh-$s"
   native_lines "nosh-$s" "$pkg" bucket
   test_cmd diff <(natives "$push") <(natives "$tree")
+}
+
+# (8) Lake identifies a LEAN_CC given as a bare name, for the lookup under the plain route's key, as the file that
+# Lake's own PATH names, which is the file that a compile runs, though a native action's PATH
+# (`/usr/local/bin:/usr/bin:/bin`) may name another file or none: a service-mode build from a fresh tree restores each
+# of P's native outputs from the plain route's entries that the same compiler wrote, as case_native_hit does, and the
+# service gets no request. The compiler, in a directory of its own first on Lake's PATH, runs $W/cc and prints a line
+# of its own before its `--version`, so that its identity is that of no other compiler. Its name is `lake-test-cc`,
+# which the native PATH does not name, and then `cc`, whose file on the native PATH, if any, is another compiler.
+case_native_bare_cc() {
+  local name pkg label bin native
+  for name in lake-test-cc cc; do
+    pkg=bare${name//-/}$cutoff
+    label="bare-$name-$s"
+    bin="$W/$label-bin"
+    mkdir "$bin"
+    printf '#!/bin/sh\nif [ "$1" = --version ]; then echo "a test compiler"; fi\nexec "%s" "$@"\n' "$W/cc" \
+      > "$bin/$name"
+    chmod +x "$bin/$name"
+    native=$(env PATH=/usr/local/bin:/usr/bin:/bin sh -c 'command -v "$1" || true' sh "$name")
+    echo "--- $name on the native PATH: ${native:-none}"
+    if [ "$name" != cc ]; then test_exp -z "$native"; fi
+    make_precompiled "$W/$label-push" "$pkg" own
+    PATH="$bin:$PATH" LEAN_CC=$name push_build "$label-push" "$W/$label-push" "${NATIVE_TARGETS[@]}"
+    native_mapped "$pkg"
+    make_precompiled "$W/$label" "$pkg" own
+    PATH="$bin:$PATH" LEAN_CC=$name restore_build "$label" "$label" "$W/$label" "${NATIVE_TARGETS[@]}"
+    hello_only "$label"
+    native_lines "$label" "$pkg" bucket
+    test_cmd diff <(natives "$W/$label-push") <(natives "$W/$label")
+  done
 }
 
 # (8) The service's native actions write other valid bytes than the client's compiler. P's native outputs, restored
@@ -725,6 +757,6 @@ for cutoff in ${RESTORE_CUTOFFS:-0 1}; do
   export LAKE_USAGE_CUTOFF=$cutoff
   s=c$cutoff
   echo "# usage cutoff $cutoff"
-  run_cases case_module_only case_native_hit case_native_no_sh case_native_bytes case_native_miss case_native_partial \
-    case_native_unrunnable case_native_plain_route
+  run_cases case_module_only case_native_hit case_native_no_sh case_native_bare_cc case_native_bytes \
+    case_native_miss case_native_partial case_native_unrunnable case_native_plain_route
 done

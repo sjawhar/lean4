@@ -175,13 +175,17 @@ def outputWithin (args : IO.Process.SpawnArgs) (timeLimitMs : Nat) : IO IO.Proce
 Runs the compiler `cc` with `args` (with no standard input) and returns its output. As every C
 compiler command of a build, it runs in a build slot (`withBuildSlot`), and with a native action's
 environment (`nativeSpawnArgs`), so that the identity is the compiler's as a compile runs it. With `timeLimited`, it
-runs with `outputWithin` and `ccLookupTimeLimitMs`, whose time starts once it holds the slot. (Because of its own
-session, a Ctrl-C that stops Lake does not reach it.)
+runs with `outputWithin` and `ccLookupTimeLimitMs`, whose time starts once it holds the slot, and as the file that
+`findProgram?` finds for `cc`: a compile's spawn looks a bare name up on Lake's own `PATH`, but `outputWithin`'s
+`/bin/sh` would look it up on the native action's. (Because of its own session, a Ctrl-C that stops Lake does not
+reach it.)
 -/
 def runCompiler
   (cc : FilePath) (args : Array String) (timeLimited : Bool)
 : BaseIO (Except IO.Error IO.Process.Output) := do
-  let spawnArgs ← nativeSpawnArgs {cmd := cc.toString, args}
+  let mut spawnArgs ← nativeSpawnArgs {cmd := cc.toString, args}
+  if timeLimited then
+    spawnArgs := {spawnArgs with cmd := ((← findProgram? cc).getD cc).toString}
   withBuildSlot (do
     if timeLimited then return ← outputWithin spawnArgs ccLookupTimeLimitMs
     if (← lendingWorkers.get) then outputLending spawnArgs else outputProc spawnArgs) |>.toBaseIO
