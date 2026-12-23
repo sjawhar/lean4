@@ -9,7 +9,9 @@ library-callback     # a library grind propagator or solver, or a builtin table 
 self-check-miss      # the writer's self-check found an entry a retrieval returned that the rule does not select
 outside-retrieval    # the keyed state was read outside a recorded retrieval
 module-file-pin      # a non-module or import-all reader of a module-system file
-key-off              # the key is switched off (LAKE_USAGE_KEYS_OFF or the release's default set)
+key-off              # the key is switched off by the caller (LAKE_USAGE_KEYS_OFF, the gate's setting), and is not
+                     # in the release's default set
+default-off          # the key is in the release's default set (UsageKey.releaseDefaultOff)
 closure-order        # closure-changed: a direct import's module order changed, no part did
 closure-tables       # closure-changed: a table part changed (the derived constants with it or not), the order did not
 closure-derived      # closure-changed: the derived constants of another module's base changed alone

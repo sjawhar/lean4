@@ -485,13 +485,16 @@ class CauseTableTest(Case):
                 'Lean.Meta.NormCast.pushCastExt')],
             'read-instances': [(site('read-instances', extension=INSTANCES, cause='not-keyed'), 'inst'),
                                (site('read-instances', extension=INSTANCES, cause='default-instances'), None),
-                               (site('read-instances', extension=INSTANCES, cause='key-off'), 'inst')],
+                               (site('read-instances', extension=INSTANCES, cause='key-off'), 'inst'),
+                               (site('read-instances', extension=INSTANCES, cause='default-off'), 'inst')],
             # a read by key whose selection changed is no key's; read whole with its key off, its extension's key
             'read-tree': [(site('read-tree', extension=SIMP, tree=3), None),
                           (site('read-tree', extension=SIMP, tree=3, cause='key-off'), 'simp'),
+                          (site('read-tree', extension=SIMP, tree=3, cause='default-off'), 'simp'),
                           (site('read-tree', extension='Lean.Meta.Simp.simprocExtension', tree=0, cause='key-off'),
                            'simp'),
                           (site('read-tree', extension=GRIND, tree=1, cause='key-off'), 'grind'),
+                          (site('read-tree', extension=GRIND, tree=1, cause='default-off'), 'grind'),
                           (site('read-tree', extension='Lean.Linter.someExtension', tree=0, cause='key-off'), None)],
             'extra-changed': [(site('extra-changed', module='P', useKind=kind), key) for kind, key in (
                 ('declaration', 'extradecl'), ('indirect', 'extradecl'), ('machinery', None),

@@ -248,17 +248,18 @@ NSCONSTS_CONSTRUCTS = ('LinuxMmu.SK.Draft.ExecCtxInst.eciAssemble',)
 # L5: a change of the derived constants alone counts for `tables` only where each derived-constant lookup is recorded
 # by name.
 DERIVED_BY_NAME = False
-# The whole-read causes under which a read maps by the extension, use kind or construct its site names; the other
-# whole-read causes keep a read whole for a reason no key removes.
-WHOLE_CAUSES = ('not-keyed', 'key-off')
+# The whole-read causes under which a read maps by the extension, use kind or construct its site names (its key read
+# whole: switched off by the caller, or in the release's default set); the other whole-read causes keep a read whole for
+# a reason no key removes.
+WHOLE_CAUSES = ('not-keyed', 'key-off', 'default-off')
 OTHER_WHOLE_CAUSES = ('public-getter', 'default-instances', 'recorder-bound', 'library-callback', 'self-check-miss',
                       'outside-retrieval', 'module-file-pin')
 _REFUSE, _DERIVED = object(), object()
 # rule -> (the site field it maps by, {value: key}): `extension` (an unlisted extension: no key), `useKind` and `cause`
 # (an unlisted value exits 2), `construct` (MODNAMES_CONSTRUCTS and its siblings), `keyed`, or None (no key). A rule
 # mapped by `cause` carries causes of its own; every other rule takes the whole-read causes alone. A `keyed` rule is a
-# read by key: with no cause the entries its queries select changed, which no key removes; with `key-off`, its key
-# read it whole, and it maps by its extension.
+# read by key: with no cause the entries its queries select changed, which no key removes; with `key-off` or
+# `default-off`, its key read it whole, and it maps by its extension.
 CAUSE_TABLE = {
     'read-states': ('extension', {**dict.fromkeys(SIMP_EXTENSIONS, 'simp'), **dict.fromkeys(GRIND_EXTENSIONS, 'grind')}),
     'read-instances': ('extension', {INSTANCE_EXTENSION: 'inst'}),
@@ -320,7 +321,7 @@ def site_key(reason):
             return 'tables' if DERIVED_BY_NAME else None
         return key
     if how == 'keyed':
-        if cause not in (None, 'key-off'):
+        if cause not in (None, 'key-off', 'default-off'):
             raise Refusal(f'a {rule} site with cause {cause!r}, which the cause table does not list for it')
         return None if cause is None else rows.get(reason.get('extension'))
     if cause is not None and cause not in WHOLE_CAUSES:
