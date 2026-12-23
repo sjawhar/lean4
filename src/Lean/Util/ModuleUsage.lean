@@ -1626,8 +1626,9 @@ a read changed: `closureParts` and `importedClosureParts` (a closure's order apa
 `usedParts` (each constant's statement and unfolding status, `constParts`), and `usedBodyReads` with
 `usedBodyRecorders` (the used constants whose body a recorder saw read, and which body-read recorders were on). 32
 (Key 2) adds `extTrees`, `readTrees` and `treeQueries`: an indexed extension read by key is recorded by the queries made
-of each of its trees, beside the whole digest. -/
-def usageVersion : Nat := 32
+of each of its trees, beside the whole digest. 33 adds `recorderHeapFailure` (`writeUsage`): why a compile whose
+recorder heap could not be reserved recorded no reads (24 on the release line). -/
+def usageVersion : Nat := 33
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the

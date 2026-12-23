@@ -1189,7 +1189,7 @@ for a compile whose recorder heap was not reserved and read as absent otherwise;
 shipped when it was added. 28 keeps only each view's head (`ImportHead`) and names the views record (`ViewsRef`,
 `doc/dev/usekey.md`). 31 (LINUX-4034) is over `.usage` version 31 and adds `closureParts` and `ownParts` to the
 importer view. 32 (LINUX-4034) adds `directClosureParts` (`UsekeySidecar.directClosureParts?`). 33 (Key 2) is over
-`.usage` version 32 and adds `extTrees` to the importer view. It is above every number the fork's branches and the
+`.usage` version 33 and adds `extTrees` to the importer view. It is above every number the fork's branches and the
 release integration write. -/
 def usekeyVersion : Nat := 33
 

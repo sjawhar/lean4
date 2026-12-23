@@ -62,7 +62,16 @@ def formats : List (Nat × List String) := [
     "readInstances", "readModules", "readModulesE", "readScopes", "readStates", "readTrees", "resolvedAll",
     "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table", "treeQueries",
     "treeWhole", "uncovered", "used", "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts", "version",
-    "wholeConstructs"])]
+    "wholeConstructs"]),
+  -- 32's fields and `recorderHeapFailure`: why a compile whose recorder heap was not reserved recorded no reads
+  (33, ["closure", "closureFlat", "closureParts", "digested", "digestedE", "extDecls", "extInsts", "extMods",
+    "extScopes", "extTrees", "extra", "extraUses", "found", "foundAll", "foundE", "headerDigest", "importedClosureParts",
+    "importedClosures", "importedDigests", "imports", "indirect", "moduleDigest", "noskip", "own", "ownParts",
+    "ownTheorems", "provides", "providesDigest", "readDecls", "readDeclsE", "readHeaders", "readHeadersE",
+    "readInstances", "readModules", "readModulesE", "readScopes", "readStates", "readTrees", "recorderHeapFailure",
+    "resolvedAll", "resolvedDigest", "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table",
+    "treeQueries", "treeWhole", "uncovered", "used", "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts",
+    "version", "wholeConstructs"])]
 
 /-- Versions whose fields are an earlier version's, each with why it has a number of its own. -/
 def meaningOnly : List (Nat × String) := [
