@@ -2868,9 +2868,9 @@ def cmd_agree(args):
 # The repository's tests directory: tests/elab, and the build's tests/with_stage1_test_env.sh
 TESTS_DIR = Path(__file__).resolve().parent.parent / 'tests'
 # One compile of a tests/elab file as tests/elab/run_test.sh compiles it (its .init.sh, .before.sh and .after.sh
-# included), plus -o, -DElab.async=false and hb_usage_option's last argument, under LEAN_HEARTBEAT_REPORT=1. Run by
-# tests/with_stage1_test_env.sh, which sources tests/util.sh and so its `set -e`.
-ELAB_COMPILE = '''cd "$TEST_DIR/elab"
+# included), plus -o, -DElab.async=false and hb_usage_option's last argument, under LEAN_HEARTBEAT_REPORT=1, in `elab`
+# (tests/elab or a copy of it). Run by tests/with_stage1_test_env.sh, which sources tests/util.sh and so its `set -e`.
+ELAB_COMPILE = '''cd {elab}
 f={test}
 source_init "$f"
 run_before "$f"
@@ -2911,11 +2911,12 @@ HB_FORCED_HALVES = {'built': HB_FORCED_TESTS, 'fallback': HB_FORCED_TESTS, 'comp
 HB_RESERVATION_FAILURE = 'recorder heap not reserved: 12'
 
 
-def fork_test(test, scratch, env=None):
-    """One tests/elab file compiled in the stage1 test environment (ELAB_COMPILE) without and with --usage on
-    hbschedule's schedule, with `env` added to both sides' environment: ('compared', its record with the seconds of its
-    compiles and, with `env`, each compile with recording's `recorderHeapFailure`), ('skipped', None) where its first
-    compile fails, or ('failed', why)."""
+def fork_test(test, scratch, env=None, elab=None):
+    """One tests/elab file compiled in the stage1 test environment (ELAB_COMPILE) in `elab` (tests/elab by default)
+    without and with --usage on hbschedule's schedule, with `env` added to both sides' environment: ('compared', its
+    record with the seconds of its compiles and, with `env`, each compile with recording's `recorderHeapFailure`),
+    ('skipped', None) where its first compile fails, or ('failed', why)."""
+    elab = elab or TESTS_DIR / 'elab'
     texts = {'without': [], 'with': []}
     failures = []
     seconds, more = 0.0, 1
@@ -2926,8 +2927,8 @@ def fork_test(test, scratch, env=None):
                 olean.parent.mkdir(parents=True)
                 usage = ' ' + shlex.quote(hb_usage_option(olean.with_suffix('.usage'), side == 'with', '..'))
                 script = olean.parent / 'compile.sh'
-                script.write_text(ELAB_COMPILE.format(test=shlex.quote(test), olean=shlex.quote(str(olean)),
-                                                      usage=usage))
+                script.write_text(ELAB_COMPILE.format(elab=shlex.quote(str(elab)), test=shlex.quote(test),
+                                                      olean=shlex.quote(str(olean)), usage=usage))
                 start = time.monotonic()
                 proc = subprocess.run(['bash', str(TESTS_DIR / 'with_stage1_test_env.sh'), str(script)],
                                       capture_output=True, text=True, env={**os.environ, **env} if env else None)
@@ -2984,10 +2985,17 @@ def cmd_forkhb(args):
         found = tool_output(['bash', str(environment), str(which)], os.environ, environment.name)
         if Path(found).resolve() != lean.resolve():
             raise Refusal(f'{environment.name} compiles with {found}, not {lean}')
+        # A half compiles the same files as the others at the same time, and a test may write a file of a fixed name
+        # beside itself (sealedDataCensus.tmp) and delete it: each half compiles in its own copy of tests/elab, named
+        # `elab` so that `--root=..` names its modules as tests/elab does.
+        copies = {half: Path(scratch) / f'tests-{half}' / 'elab' for half in halves}
+        for copy in copies.values():
+            shutil.copytree(elab, copy, symlinks=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
             results = list(pool.map(lambda test: (test, *fork_test(test, Path(scratch))), tests))
             forced_results = list(pool.map(lambda job: (job, *fork_test(job[1], Path(scratch) / job[0],
-                                                                        HB_FORCED_ENV[job[0]])), forced_jobs))
+                                                                        HB_FORCED_ENV[job[0]], copies[job[0]])),
+                                           forced_jobs))
         compared = [(test, record) for test, status, record in results if status == 'compared']
         skipped = [test for test, status, _ in results if status == 'skipped']
         failed = [(test, why) for test, status, why in results if status == 'failed']

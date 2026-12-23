@@ -2352,6 +2352,15 @@ class ForkHbTest(Case):
                          {half: both for half in ('built', 'fallback', 'compile_heap', 'pre_fix')})
         self.assertIn({'side': 1, 'forced': str(1 << 62), 'shared': True, 'heap': True},
                       [{k: c[k] for k in ('side', 'forced', 'shared', 'heap')} for c in self.calls('simpSInt.lean')])
+        # each half compiles in a copy of tests/elab of its own, named elab, so that a test's fixed-name scratch file
+        # (sealedDataCensus.tmp) is not another half's
+        cwds = {}
+        for c in self.calls('simpSInt.lean'):
+            cwds.setdefault((c['forced'], c['shared'], c['heap']), set()).add(Path(c['cwd']).resolve())
+        self.assertEqual((len(cwds), {len(d) for d in cwds.values()}), (4, {1}), cwds)
+        dirs = {d for half in cwds.values() for d in half}
+        self.assertEqual((len(dirs), {d.name for d in dirs}), (4, {'elab'}), dirs)
+        self.assertNotIn(self.elab.resolve(), dirs)
         self.main('hbcheck', self.out, '--out', self.tmp / 'check.json')
         check = json.loads((self.tmp / 'check.json').read_text())
         self.assertEqual((check['pre_fix']['result'], check['compile_heap']['result'], check['forced']['result']),
