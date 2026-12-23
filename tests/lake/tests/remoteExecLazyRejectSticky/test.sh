@@ -105,12 +105,14 @@ for p in pending:
 PY
 }
 
-# unread_fetches LABEL: T.B's outputs that build LABEL materialized, but for those the usage cutoff reads (at cutoff 1).
+# unread_fetches LABEL: T.B's outputs that build LABEL materialized, but its read record, which a service compile
+# fetches on its own (`Module.fetchRemoteRecords`), and at cutoff 1 its `.olean`, which its usage key binds, and its
+# key's part and views.
 unread_fetches() {
   if [ "$LAKE_USAGE_CUTOFF" = 1 ]; then
-    materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.(olean|usage|resolved)$' || true
+    materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.(olean|service-reads\.json|usekey\.part|usekey\.views)$' || true
   else
-    materialized "$1" | grep -F 'T/B.' || true
+    materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.service-reads\.json$' || true
   fi
 }
 
