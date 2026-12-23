@@ -1608,6 +1608,12 @@ def copyName : Name → Name
   for r in regions do unsafe CompactedRegion.free r
   return a
 
+/-- Read the direct imports of compiled code, which can differ from its source after edits. -/
+public def readOLeanImports (file : FilePath) : IO (Array Name) := do
+  let (data, region) ← Lean.readModuleData file
+  let imports := data.imports.foldl (·.push <| copyName ·.module) (Array.mkEmpty data.imports.size)
+  freeRegionsThen #[region] imports
+
 /--
 The kernel constant names of the module whose `.olean` parts `load` reads, as name hashes (`Name.hash` of
 `ModuleData.constNames` of the last part, the private level), and its direct imports, or `none`, with a warning, if
