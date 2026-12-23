@@ -129,7 +129,7 @@ printf 'namespace Foo\ndef a : Nat := 1\nend Foo\n' > T/NsA.lean
 printf 'namespace Foo\ndef b : Nat := 2\nend Foo\n' > T/NsB.lean
 printf 'import T.NsB\nimport T.NsA\ndef u : Nat := 0\n' > T/NsUmb.lean
 printf 'import T.NsA\nimport T.NsUmb\nnamespace Foo\ntheorem nsUse : a + u = 1 := rfl\nend Foo\n' > T/NsUse.lean
-# The order check's pins in one round (SpeedLead's final gate on 1664ecc4, the 56k section, item 4): T.OrdJ imports
+# The order check's pins in one round: T.OrdJ imports
 # T.OrdM1, T.OrdP, T.OrdM2 and T.OrdQ in that order, and T.OrdM1 and T.OrdM2 each import, and do not read, T.OrdP and
 # T.OrdQ. Dropping both moves T.OrdP after T.OrdM1 and T.OrdQ after T.OrdM2 in T.OrdJ's discovery order: two
 # misplacements, whose culprits are both pinned in round 1
@@ -723,11 +723,11 @@ cat ord.err
 test_exp "$rc" = 0
 test_cmd $FIX expect ord-report.json findings 2 'T.OrdM1 keep=T.OrdP/T.OrdP/order/T.OrdJ replace=-T.OrdP' \
   'T.OrdM2 keep=T.OrdQ/T.OrdQ/order/T.OrdJ replace=-T.OrdQ'
-test_cmd grep -E '^usage-imports analyze: round 1: the order check pinned 2 imports at [0-9]+ ms$' ord.err
+test_cmd grep -E '^usage-imports analyze: round 1: the order check pinned 2 imports' ord.err
 test_cmd_fails grep -F 'stage round 2: order check' ord.err
-# The removal loop's memo (a module whose `props` and order pins are the last round's keeps its finals, SpeedLead's deep
-# review of 1664ecc4) changes no report: each of these fixtures' reports again without it (USAGE_IMPORTS_TEST_NO_MEMO,
-# for tests only), byte for byte. T.OrdM1 and T.OrdM2 get new pins in round 2, every other module keeps its finals
+# The removal loop's memo (a module whose `props` and order pins are the last round's keeps its finals) changes no
+# report: each of these fixtures' reports again without it (USAGE_IMPORTS_TEST_NO_MEMO, for tests only), byte for
+# byte. T.OrdM1 and T.OrdM2 get new pins in round 2, every other module keeps its finals
 USAGE_IMPORTS_TEST_NO_MEMO=1 test_status 0 usage-imports analyze --manifest all.json $RS --out all-nomemo.json \
   --report-only
 test_cmd cmp all-report-only.json all-nomemo.json

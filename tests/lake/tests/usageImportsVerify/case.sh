@@ -837,11 +837,10 @@ max-rounds)
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
-# Case 104 (nlk7v: only Linux.Model.Draft.ExecReceipt85's message log differed in the restored build): T.Noisy's log
-# changes in the restored build alone (noisyLog). T.Edit's proposal, whose cone holds T.Noisy, is `invalid`; T.Other's,
-# whose cone does not, had passed in one round with T.Edit's, so it is built again without it (a second pass: round 2
-# tries T.Other alone, T.Noisy's log, already seen to differ, not compared), and verifies; the run is not refused, and
-# `apply` writes T.Other's patch alone (SpeedLead's quality review of 1664ecc4, finding 1)
+# Case 104: T.Noisy's log changes in the restored build alone (noisyLog). T.Edit's proposal, whose cone holds T.Noisy,
+# is `invalid`; T.Other's, whose cone does not, had passed in one round with T.Edit's, so it is built again without it
+# (a second pass: round 2 tries T.Other alone, T.Noisy's log, already seen to differ, not compared), and verifies; the
+# run is not refused, and `apply` writes T.Other's patch alone: T.Noisy's difference is outside its cone
 restored-log)
   base
   printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
@@ -882,7 +881,7 @@ EOF
   test_cmd grep -Fx 'import T.Spare' T/Other.lean
   ;;
 
-# Case 106 (SpeedLead's quality review of 1664ecc4, finding 1): as case 104, and T.Agree, which imports T.Other, reads
+# Case 106: as case 104, and T.Agree, which imports T.Other, reads
 # T/Edit.lean and T/Other.lean as it compiles and defines whether they agree on importing T.Spare. The baseline, the
 # round that drops both imports and the restored build all agree; T.Other's patch alone does not. When the restored
 # build makes T.Edit's proposal invalid, T.Other's is built again without it, its exact set, and dropped for T.Agree's
@@ -935,7 +934,7 @@ restored-log-limit)
   for m in Edit Other Third Fourth; do test_cmd grep -Fx 'import T.Spare' T/$m.lean; done
   ;;
 
-# Case 110 (SpeedLead's ruling on the exception of outputs already seen to differ): T.Mx imports T.Other, and T.Edit
+# Case 110: T.Mx imports T.Other, and T.Edit
 # imports T.Mx and reads it. T.Mx's log differs between the baseline's two builds, so T.Other, whose cone holds it, is
 # `invalid`, and T.Mx's log is excepted from then on; from its third compile, round 1's, T.Mx's definition changes
 # too. Round 1 edits T.Edit alone, whose cone T.Mx is outside, so the round excepts T.Mx's log, but not its `.olean`:
@@ -969,7 +968,7 @@ EOF
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
-# Case 111 (SpeedLead's deep review of 1664ecc4, H1, its `rv-subset`): T.N names the `Foo` instance of the module last
+# Case 111: T.N names the `Foo` instance of the module last
 # in its discovery order; T.A imports T.P, T.B imports T.Q then T.P, and T.N imports T.A then T.B, so its name is "Q".
 # The report (written as the review's: analyze proposes only T.B's) drops T.P from both, which together keeps "Q",
 # while T.A's alone gives "P". T.Noisy (importing T.B) logs another message in the restored build, which makes T.B
@@ -1011,7 +1010,7 @@ EOF
   test_cmd grep -Fx 'import T.P' T/B.lean
   ;;
 
-# Case 112 (SpeedLead's deep review of 1664ecc4, N8): `--plant T.Edit` with case 104's T.Noisy (its log changes from
+# Case 112: `--plant T.Edit` with case 104's T.Noisy (its log changes from
 # its seventh compile, the restored build's after round 2): the plant drops T.Edit in round 1, T.Other verifies in
 # round 2, and the restored build's log of T.Noisy, whose cone T.Edit holds, leaves T.Edit `dropped`: the control saw
 # its plant (exit 1), not a false "did not see the declaration planted"
@@ -1025,7 +1024,7 @@ restored-log-plant)
   rexpect verify.json 'errors.0=null' 'determinism.differ.0.when=restored'
   ;;
 
-# Case 113 (SpeedLead's deep review of 1664ecc4, N7, its `rv-scope-hidden`): `--scope +T.Hidden`, a module no glob
+# Case 113: `--scope +T.Hidden`, a module no glob
 # reaches (case 101's workspace). The scope's graph is seeded with it as `lake build +T.Hidden` finds it, so the scope
 # holds T.Hidden and T.Edit; T.Edit's importer T, outside the scope, leaves it `unverified` for that reason (before,
 # the scope was empty, and T.Edit `unverified` as "the scope does not hold T.Edit")
@@ -1050,8 +1049,7 @@ EOF
   test_cmd_fails grep -F 'the scope does not hold T.Edit' verify.json
   ;;
 
-# Case 114 (nlk7v order 2, D2: machcsl's MachCSLMeta, `precompileModules`, has its shared library
-# libmachcsl_MachCSLMeta.so): the library T is built with its shared library (`defaultFacets`), which Lake links from
+# Case 114: the library T is built with its shared library (`defaultFacets`), which Lake links from
 # its modules' objects. Dropping T.Edit's unread import changes T.Edit's `.c` (its imports' initializers), so its object,
 # and so the library's binary and its `.hash`. They are T's modules' as their objects are: not compared in a round that
 # edits one of them, and T.Edit verifies (before, a file no module owns differed, and T.Edit was dropped)
@@ -1066,8 +1064,7 @@ lib-binary)
   rexpect verify.json 'errors.0=null' 'rounds.0.differ.0=null' 'rounds.0.build#0' 'rounds.1=null'
   ;;
 
-# Case 115 (nlk7v order 2, D1: each of 18 modules was reached from CI's roots only through one import that a proposal
-# of the group removed): `--roots` with the root T.Top, as CI's run (a run without it also builds each edited module).
+# Case 115: `--roots` with the root T.Top, as CI's run (a run without it also builds each edited module).
 # T.Top imports T.Edit, which imports T.Base and T.Spare, the only path to T.Spare; T.Spare imports T.Base and reads
 # nothing of it. The report proposes both drops. In round 1, the build exits 0 and T.Spare is not built at all
 # (`missing`): T.Edit's dropped import, not T.Spare's, took it out of the build, so T.Edit's proposal is dropped, and
@@ -1183,7 +1180,7 @@ restored-log-cap)
   test_cmd grep -Fx 'import T.Spare' T/Other.lean
   ;;
 
-# Case 107 (SpeedLead's quality review of 1664ecc4, finding 2): T.Noisy's log differs between the baseline's two builds
+# Case 107: T.Noisy's log differs between the baseline's two builds
 # (its first compile under `verify` logs `first`, the others `later`), so T.Edit's proposal is `invalid` and T.Noisy's
 # log, and only its log, is excepted from the later comparisons. Its fifth compile, the restored build's, also changes
 # its definition: its `.olean` differs, which that exception does not cover, and the run is refused (an error)
@@ -1212,7 +1209,7 @@ EOF
   test_cmd grep -Fx 'import T.Spare' T/Other.lean
   ;;
 
-# Case 108 (SpeedLead's quality review of 1664ecc4, finding 2): a trace the restored build leaves missing, or not JSON,
+# Case 108: a trace the restored build leaves missing, or not JSON,
 # is not a message log (restoredTrace)
 restored-trace-missing)
   restoredTrace missing
@@ -1960,7 +1957,7 @@ roots-graph-stale-outside)
 # Case 100 (SpeedLead's quality review Q3): the graph has the keys `T.Top` and `T.«Top»`, which name one module. Which
 # row the checks read and which edges the lookups walk would depend on the order of the keys: the graph is refused
 # (exit 2), naming both keys. Both rows give T.Top's true imports, so a reader that took either row would accept the
-# graph and run: only the refusal of the two keys gives exit 2 (SpeedLead's quality review of 1664ecc4)
+# graph and run: only the refusal of the two keys gives exit 2
 roots-graph-aliased)
   rootsTop
   graph ../$NAME.graph.json T.Top:T.Edit 'T.«Top»:T.Edit' T.Edit:T.Base,T.Spare T.Base: T.Spare:

@@ -2383,11 +2383,11 @@ def trackedImporters (g : Std.HashMap Name (Array Name)) (tracked : Array Name) 
   let mut tIdx : Std.HashMap Name Nat := {}
   for h : k in [0:t] do tIdx := tIdx.insert tracked[k] k
   -- Imports first (a walk of each module's imports, each module after them), then taken from the last
-  let mut state : Std.HashMap Name Bool := {}
+  let mut visited : Std.HashSet Name := {}
   let mut order : Array Name := #[]
   for (s, _) in g do
-    if state.contains s then continue
-    state := state.insert s false
+    if visited.contains s then continue
+    visited := visited.insert s
     let mut stack : Array (Name × Nat) := #[(s, 0)]
     while !stack.isEmpty do
       let (v, k) := stack.back!
@@ -2395,8 +2395,8 @@ def trackedImporters (g : Std.HashMap Name (Array Name)) (tracked : Array Name) 
       if k < imps.size then
         stack := stack.set! (stack.size - 1) (v, k + 1)
         let w := imps[k]!
-        unless state.contains w do
-          state := state.insert w false
+        unless visited.contains w do
+          visited := visited.insert w
           stack := stack.push (w, 0)
       else
         stack := stack.pop
@@ -2846,7 +2846,11 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     | some sc => graph0.fold (init := {}) fun acc k v => if sc.modules.contains k then acc.insert k v else acc
     | none => graph0
   let importers := reverseIndex graph
-  let importers0 := if scope?.isSome then reverseIndex graph0 else {}
+  -- The whole graph's importers, which only `--scope`'s dependents outside the scope read (`--roots` reads the CI
+  -- graphs' instead, `trackedImporters`)
+  let importers0 : Std.HashMap Name (Array Name) := match plan with
+    | .scope _ _ => reverseIndex graph0
+    | _ => {}
   -- The edited modules and every module of the build graph whose closure holds one
   let coneOf (seeds : Array Name) : Std.HashSet Name := Id.run do
     let mut seen : Std.HashSet Name := seeds.foldl (·.insert ·) {}

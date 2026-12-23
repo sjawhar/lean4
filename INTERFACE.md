@@ -1,9 +1,17 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 28, 2026-12-23.
+Revision 29, 2026-12-23.
 
 Changes:
 
+- Revision 29 (SpeedLead's deep and quality gates on fd3e1129, with the lead's cone guard): a round whose two builds
+  differ makes invalid every edited proposal whose cone holds what differs, the verified ones too, and a verified one
+  so made invalid ends the pass as the restored build's log rule does (step 7); one transition withdraws a verified
+  set and starts a new pass, or at the pass limit leaves the rest `unverified` (step 10). The record gives each row
+  with a patch its `cone` and each difference the `modules` it stands for; `apply` refuses a row without its cone, a
+  difference that stands for no module of the graph, and a difference in a written row's cone, at any `when`
+  (section `apply`). The `when` set is closed (`baseline`, `round <n>`, `restored`, `restored 2`, `restored 3`).
+  The round cap names a later pass that did not build a proposal again (step 13).
 - Revision 28 (the whole run's verify, Job `usage-imports-f0imports-nlk7v` order 2, verified no proposal): a
   root-package library's static and shared libraries, with the files Lake writes beside them (`.hash`, `.rsp`), belong
   to the modules Lake links into them, and are not compared in a round that edits one of them, as those modules'
@@ -661,30 +669,34 @@ verified (exit 2, naming the module, before anything is written).
    failing replacement is dropped, its module keeps its plain removals, and only replacements are blamed in these
    rounds (the plain removals passed without them). So a failing replacement never costs a plain removal its
    verification.
-10. The restored build. The original sources are restored and built again, and every file must have its baseline
-    digest, but the outputs and files already seen to differ between two builds of the same sources, each by its kind
-    (a module whose log differed before still has its `.olean` compared). A module whose outputs differ only in its
-    message log (`log`, step 4; its other outputs the same) is not a function of the sources in its messages alone:
-    every proposal whose cone holds it is `invalid` ("the message log of M differs between two builds of the same
-    sources (the restored build)"), and its log is seen to differ from then on. Any other output or file that differs,
-    `trace` included, or a failing build, is an error: invalid (exit 2). When the log rule makes a verified proposal
-    invalid and the run has no error, the other verified proposals had passed only together with it, so they are not
-    verified yet: a new pass tries the plain removals verified so far, without the invalid ones, as one group of the
-    rounds (steps 7 to 9; rounds record their `pass`), then the replacements on them, and then the restored build again
-    ("the restored build of pass n"). A pass whose candidates the round cap leaves `unverified` builds nothing, and the
-    last restored build stands. There are at most 3 passes: when the restored build of the third makes a verified
-    proposal R invalid, every other proposal verified with it is `unverified` ("not verified as a set: the pass limit
-    (3) was reached after the restored build of pass 3, after round N, made R invalid"): no build showed it to fail,
-    and none built it without R. Then every file is read once more: one that differs from the last restored
-    snapshot was changed by no build `verify` ran, and refuses the run (exit 2, "the workspace changed outside the
-    build"). The environment variable `USAGE_IMPORTS_TEST_BEFORE_FINAL_READ`, for tests only, names a command (`sh
-    -c`) that runs just before that read. The sources are restored on every exit, error or not.
+10. The restored build. Unless a round's repeat ended the pass (step 7), the original sources are restored and built
+    again, and every file must have its baseline digest, but the outputs and files already seen to differ between two
+    builds of the same sources, each by its kind (a module whose log differed before still has its `.olean`
+    compared). A module whose remaining differences, once those are set aside, are only its message log (`log`, step
+    4) is not a function of the sources in its messages alone: every proposal whose cone holds it is `invalid` ("the
+    message log of M differs between two builds of the same sources (the restored build)"), but one left `unverified`
+    and the planted module dropped for its plant (step 12), and its log is seen to differ from then on. Any other
+    output or file that differs, `trace` included, or a failing build, is an error: invalid (exit 2). When the log rule
+    (or a round's repeat, step 7) makes a verified proposal invalid and the run has no error, the other verified
+    proposals had passed only together with it, so they are not verified yet: their set is withdrawn, and a new pass
+    tries the plain removals verified so far, without the invalid ones, as one group of the rounds (steps 7 to 9;
+    rounds record their `pass`, and round numbers count on), then the rest of the phase's queue, then the replacements,
+    and then the restored build again ("the restored build of pass n"). A later pass that builds nothing (the round cap
+    leaves its candidates `unverified`, step 13) runs no restored build: the last one stands. There are at most 3
+    passes: when the third ends so with a verified proposal R made invalid, every other proposal verified with it, and
+    every candidate not yet decided, is `unverified` ("not verified as a set: the pass limit (3) was reached after the
+    restored build of pass 3, after round N, made R invalid", or "after round N of pass 3"): no build showed it to
+    fail, and none built it without R. Those rows are `unverified`; the run is still `invalid` (exit 2), since R is.
+    Then every file is read once more: one that differs from the last restored snapshot was changed by no build
+    `verify` ran, and refuses the run (exit 2, "the workspace changed outside the build"). The environment variable
+    `USAGE_IMPORTS_TEST_BEFORE_FINAL_READ`, for tests only, names a command (`sh -c`) that runs just before that read.
+    The sources are restored on every exit, error or not.
 11. The patches. The verified rows hold together: the sources of the last round that passed are what was built and
-    compared, and that round built exactly the verified proposals (a pass after the restored build tries them again
-    without those it made invalid). For each verified row, `verify` derives the edit again from the original source
+    compared, and that round built exactly the verified proposals (a pass after a withdrawn set tries the survivors
+    again without those made invalid). For each verified row, `verify` derives the edit again from the original source
     and the row (step 6) and checks that it gives those bytes (an error otherwise), and the row carries it as its
-    `patch`. A pull request of the cut applies exactly these patches, all of them (`apply`); another form of the cut
-    (the import lines deleted, a subset of the patches) is not what `verify` built.
+    `patch`, with its `cone`. A pull request of the cut applies exactly these patches, all of them (`apply`); another
+    form of the cut (the import lines deleted, a subset of the patches) is not what `verify` built.
 12. `--plant <module>`, the planted-difference control: the module's source, in every round that edits it (it is
     edited in the first round, with or without a plain removal of its own), also gets a declaration after its last
     line, `theorem usageImportsPlanted : True := trivial`. Its proposal must be dropped in that round for a difference
@@ -693,10 +705,11 @@ verified (exit 2, naming the module, before anything is written).
     planted module dropped for its plant stays `dropped` when the restored build's log rule (step 10) holds it.
 13. `--max-rounds <n>` (at least 1) bounds a run: before each round, when `n` rounds have run, every candidate still
     in the queue is `unverified`, with the reason "the round cap (--max-rounds n) was reached before a round decided
-    it", and so is every replacement not yet tried (in the plain removals' phase, every row's replacement). The cap
-    counts the rounds of every pass. An `unverified` proposal is never dropped and carries no patch; the proposals
-    verified so far keep their patches. The restored build and the final read run as without the cap. Without it,
-    the rounds end as step 8 says.
+    it" ("before pass p built it again" for one an earlier pass verified), and so is every replacement not yet tried
+    (in the plain removals' phase, every row's replacement). The cap counts the rounds of every pass. An `unverified`
+    proposal is never dropped and carries no patch; the proposals verified so far keep their patches. The restored
+    build runs as without the cap, but for a later pass that the cap leaves without a round (step 10); the final read
+    runs as without it. Without it, the rounds end as step 8 says.
 14. `--scope <target>` (repeated, each a `lake build` target spec: `+Mod`, `@pkg`, `@pkg/target`, `@/target`,
     `pkg/target` or `target`, with an optional `:facet`; the positional targets join the scope) narrows a run to the
     closure of the given targets, and never silently: what it cannot see is `unverified`.
