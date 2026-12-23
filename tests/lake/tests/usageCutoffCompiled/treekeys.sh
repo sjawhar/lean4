@@ -800,3 +800,162 @@ while IFS= read -r tk_row; do
   else tk_change=$tk_sproute_inst; fi
   tk_sproute_define "${tk_name//./_}" "$tk_call" "$tk_change"
 done < "$tk_routes_file"
+
+# c-index (1) and (7) of LINUX-4034: the removal controls, run by ../usageCutoffRemovalControls (whose cases.sh lists
+# them). A control is a case below run with test switches (its `_env`), and names what its run must show
+# (`tk_ctl_expect`): `pass`, the case passes and its check names the layer that caught the change, or `stale`, the
+# switches keep B, whose outputs then differ from a fresh compile's, so the harness fails the case for that difference,
+# which is the control's pass.
+declare -gA tk_ctl_expect=()
+
+# (1) Three layers decide a read by key: the selection rule (`treeSelectedByQueries`), the shape digest of the nodes
+# the queries visit (`treeVisitedNodes`, part of the selection digest) and the writer's own check (`treeSelfCheck`: an
+# entry a retrieval returned that the rule does not select reads the extension whole). The test switches
+# LEAN_USAGE_TREE_RULE_OFF_TEST=1, LEAN_USAGE_TREE_SHAPE_OFF_TEST=1 and LEAN_USAGE_TREE_SELF_CHECK_OFF_TEST=1
+# (`Lean.ModuleUsage.treeLayerOffTest`) each take one out, in the writer and in Lake's decision alike. In a covered case
+# all three out keep B stale, one out leaves the change to the other two, and each layer alone (the other two out)
+# catches what it can see: the rule and the shape an entry added along a path a query followed, the writer's check a
+# rule that misses an entry a retrieval returned while B compiled, never an entry added later. The covered cases:
+#   tk_root_hit       (simp) a lemma under the root `myQ`, where B's query stopped with nothing returned: the shape
+#                     alone catches it, the check alone cannot;
+#   tk_simp_hit       (simp) a lemma on the path of A's lemma, which B's query returned: the check alone catches the
+#                     removed rule's miss of A's lemma, the shape alone cannot (the path's nodes stay the same);
+#   tk_inst_hit       (inst) the same with an instance: the check's miss falls back to the classes B looked up;
+#   tk_inst_none_hit  (inst) an instance where B's query found none: as tk_root_hit;
+#   tk_grind_hit      (grind) a theorem under a symbol B's grind found, where it found none: grind's selection has no
+#                     shape digest, so with the rule out nothing sees the new theorem;
+#   tk_grind_seen     (grind) a theorem under a symbol B's grind reached through A's theorem, which it returned: with the
+#                     rule out, the writer's check must see A's theorem as a miss.
+# A control is `tk_rm_<OFF>_<case without tk_>`, OFF the layers out: `rule`, `shape`, `check`, two of them joined by
+# `_`, or `all`. What the run must show: `stale`, or the decision that catches the change, `tree` (the selection
+# digest, rule `read-tree`), `self` (the writer's check: rule `read-states`, cause `self-check-miss`) or `classes` (the
+# writer's check on the instance table: rule `read-instances`).
+tk_inst_none_hit_s0() { tk_inst_files 'by first | exact MyC.v (α := Bool) | exact 2'; }
+tk_inst_none_hit_s1() { tk_z 'instance : MyC Bool := ⟨3⟩'; }
+tk_inst_none_hit_c_check() { tk_reason; rd_compiled && rd_message 2 0 && rd_message 3; }
+tk_grind_seen_s0() {
+  tk_files grind 'gP 3 = 3'
+  printf '@[grind =] theorem gP_gR (n : Nat) : gP n = gR n := by unfold gP gR; rfl\n' >> T/A.lean
+}
+tk_grind_seen_s1() { tk_z '@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl'; }
+tk_grind_seen_c_check() { tk_reason; rd_compiled && rd_message 2 0 && rd_message 1; }
+tk_rm_caught() { # tree, self or classes: the decision of B's state-1 build (`rd_site`) is that layer's
+  local rule cause
+  rule=$(rd_site rule) cause=$(rd_site cause)
+  echo "CAUGHT rule=$rule cause=$cause"
+  case $1 in
+    tree) [ "$rule" = read-tree ] ;;
+    self) [ "$rule" = read-states ] && [ "$cause" = self-check-miss ] ;;
+    classes) [ "$rule" = read-instances ] ;;
+    *) false ;;
+  esac
+}
+tk_rm_define() { # CASE OFF EXPECT
+  local c="tk_rm_$2_${1#tk_}" env= l
+  for l in ${2//_/ }; do
+    case $l in
+      rule) env+=" LEAN_USAGE_TREE_RULE_OFF_TEST=1" ;;
+      shape) env+=" LEAN_USAGE_TREE_SHAPE_OFF_TEST=1" ;;
+      check) env+=" LEAN_USAGE_TREE_SELF_CHECK_OFF_TEST=1" ;;
+      all) env+=" LEAN_USAGE_TREE_RULE_OFF_TEST=1 LEAN_USAGE_TREE_SHAPE_OFF_TEST=1 LEAN_USAGE_TREE_SELF_CHECK_OFF_TEST=1" ;;
+    esac
+  done
+  eval "${c}_s0() { $1_s0; }"
+  eval "${c}_s1() { $1_s1; }"
+  eval "${c}_env() { echo$env; }"
+  if [ "$3" = stale ]; then
+    eval "${c}_c_check() { $1_c_check; }"
+    tk_ctl_expect[$c]=stale
+  else
+    eval "${c}_c_check() { $1_c_check && tk_rm_caught $3; }"
+    tk_ctl_expect[$c]=pass
+  fi
+}
+tk_rm_matrix() { # CASE OFF=EXPECT...
+  local c=$1 w
+  shift
+  for w in "$@"; do tk_rm_define "$c" "${w%%=*}" "${w#*=}"; done
+}
+tk_rm_matrix tk_root_hit rule=tree shape=tree check=tree shape_check=tree rule_check=tree rule_shape=stale all=stale
+tk_rm_matrix tk_simp_hit rule=self shape=tree check=tree shape_check=tree rule_check=stale rule_shape=self all=stale
+tk_rm_matrix tk_inst_hit rule=classes shape=tree check=tree shape_check=tree rule_check=stale rule_shape=classes \
+  all=stale
+tk_rm_matrix tk_inst_none_hit rule=tree shape=tree check=tree shape_check=tree rule_check=tree rule_shape=stale \
+  all=stale
+tk_rm_matrix tk_grind_hit rule=stale shape=tree check=tree all=stale
+tk_rm_matrix tk_grind_seen rule=self all=stale
+
+# (7) The readers that record what B reads of a keyed index: the keyed retrievals for code outside the toolchain
+# (`Simp.getMatchingSimpTheorems`, `getGlobalInstancesByKey`) and the running simp set's name readers
+# (`Simp.Context.isErased`, `isDeclToUnfold`, `isLetDeclToUnfold`). In each case Z removes in state 1 the entry the read
+# found in state 0, which no other read of B's reaches, and B's value changes with it: with the read recorded B compiles
+# (`tk_rr_*`), and with the test switch LEAN_USAGE_READ_RECORD_OFF_TEST naming the reader (`Lean.readRecordOffTest`) B
+# is kept, stale (`tk_rr_*_off`, a control). The simp readers run in the library simproc `mySP` of `S`, a module that
+# no state changes: a simproc that rewrote is a declaration B used, so in Z, which changes, it would compile B anyway.
+tk_rr_s() { # BODY: S, with `mySP` on `myQ _`, whose body runs BODY (lines) first
+  printf 'import Lean\nimport T.A\nopen Lean Meta Simp\nsimproc mySP (myQ _) := fun _ => do\n%s\n  return .continue\n' \
+    "$1" > T/S.lean
+}
+# COND [A-LINES]: B's value is 1 where `mySP` rewrites `myQ 3` to `3`, which it does when COND holds, else 2; A-LINES
+# are added to A. Z is the case's.
+tk_rr_files() {
+  rd_package; tk_a
+  [ -z "${2:-}" ] || printf '%s\n' "$2" >> T/A.lean
+  tk_rr_s "$(printf '  if %s then return .done { expr := mkNatLit 3 }' "$1")"
+  tk_b simp 'myQ 3 = 3' 'import T.S'
+}
+# KEYED WHOLE: the reader's COND; on a toolchain without LINUX-4034's seal (`TREEKEYS_BASE=1`), whose running simp set
+# is a public field, the simproc asks the set itself instead (WHOLE), a whole read
+tk_rr_cond() { if [ "${TREEKEYS_BASE:-}" = 1 ]; then echo "$2"; else echo "$1"; fi; }
+tk_rr_check() { # BEFORE AFTER: B's messages in state 0 and state 1
+  tk_reason; rd_compiled && rd_message "$1" 0 && rd_message "$2" || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site rule)" = read-tree ]
+}
+tk_rr_keyed_s0() {
+  tk_rr_files "$(tk_rr_cond '(← getMatchingSimpTheorems (mkApp (mkConst ``myH) (mkNatLit 7))).size > 0' \
+    '(← getContext).simpTheorems.any (·.lemmaNames.contains (.decl ``myH_eq))')"
+  tk_z "$tk_seal_myH"
+}
+tk_rr_keyed_s1() { tk_z ''; }
+tk_rr_keyed_c_check() { tk_rr_check 1 2; }
+tk_rr_bykey_s0() {
+  rd_package; tk_inst_a; tk_z 'instance zi : MyC Nat := ⟨2⟩'
+  tk_inst_bykey_b '← getGlobalInstancesByKey (mkApp (mkConst ``MyC) (mkConst ``Nat))'
+}
+tk_rr_bykey_s1() { tk_z ''; }
+tk_rr_bykey_c_check() { tk_rr_check 'found 2' 'found 1'; }
+# `simp ←` in Z erases A's forward `hK` as B's import folds the set
+tk_rr_erased_s0() {
+  tk_rr_files "$(tk_rr_cond '(← getContext).isErased (.decl ``hK)' '(← getContext).simpTheorems.isErased (.decl ``hK)')" \
+    '@[simp] theorem hK (n : Nat) : myK n 0 = myH n := rfl'
+  tk_z 'attribute [simp ←] hK'
+}
+tk_rr_erased_s1() { tk_z ''; }
+tk_rr_erased_c_check() { tk_rr_check 1 2; }
+# `myG` only in `toUnfold`
+tk_rr_unfold_s0() {
+  tk_rr_files "$(tk_rr_cond '(← getContext).isDeclToUnfold ``myG' '(← getContext).simpTheorems.isDeclToUnfold ``myG')"
+  tk_z 'attribute [simp] myG'
+}
+tk_rr_unfold_s1() { tk_z ''; }
+tk_rr_unfold_c_check() { tk_rr_check 1 2; }
+# a `toUnfold` entry named as the local definition the simproc asks about
+tk_rr_letunfold_s0() {
+  tk_rr_files "$(tk_rr_cond '(← getContext).isLetDeclToUnfold ⟨`zz⟩' \
+    '(← getContext).simpTheorems.isLetDeclToUnfold ⟨`zz⟩')"
+  tk_name_z 'run_meta Lean.Meta.simpExtension.add (.toUnfold `zz)'
+}
+tk_rr_letunfold_s1() { tk_name_z ''; }
+tk_rr_letunfold_c_check() { tk_rr_check 1 2; }
+tk_rr_off() { # CASE READER: the control `CASE_off`, CASE with READER's record removed
+  eval "$1_off_s0() { $1_s0; }"
+  eval "$1_off_s1() { $1_s1; }"
+  eval "$1_off_env() { echo LEAN_USAGE_READ_RECORD_OFF_TEST=$2; }"
+  eval "$1_off_c_check() { $1_c_check; }"
+  tk_ctl_expect[$1_off]=stale
+}
+tk_rr_off tk_rr_keyed getMatchingSimpTheorems
+tk_rr_off tk_rr_bykey getGlobalInstancesByKey
+tk_rr_off tk_rr_erased isErased
+tk_rr_off tk_rr_unfold isDeclToUnfold
+tk_rr_off tk_rr_letunfold isLetDeclToUnfold
