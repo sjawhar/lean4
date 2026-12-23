@@ -261,9 +261,9 @@ DERIVED_BY_NAME = False
 WHOLE_CAUSES = ('not-keyed', 'key-off', 'default-off')
 OTHER_WHOLE_CAUSES = ('public-getter', 'default-instances', 'recorder-bound', 'library-callback', 'self-check-miss',
                       'outside-retrieval', 'module-file-pin')
-# The causes of a read by key that name the part of its digest that changed: the entries its queries select, or only
-# the trie nodes their walks visit.
-KEYED_CAUSES = ('tree-selection', 'tree-visited')
+# The causes of a read by key that name the part of its digest that changed: the entries its queries select, only the
+# trie nodes their walks visit, or a module whose selected entries' digest is unvouched.
+KEYED_CAUSES = ('tree-selection', 'tree-visited', 'tree-unvouched')
 _REFUSE, _DERIVED = object(), object()
 # rule -> (the site field it maps by, {value: key}): `extension` (an unlisted extension: no key), `useKind` and `cause`
 # (an unlisted value exits 2), `construct` (MODNAMES_CONSTRUCTS and its siblings), `keyed`, or None (no key). A rule

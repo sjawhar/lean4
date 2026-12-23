@@ -27,3 +27,5 @@ tree-selection       # read-tree: the selected entries of the named module chang
                      # its current entries)
 tree-visited         # read-tree: the selected entries stayed, the trie nodes the queries visit over the named
                      # module's entries changed (the site's query, if any, visits its current entries)
+tree-unvouched       # read-tree: the named module's selected entries have an unvouched digest, which never keeps the
+                     # read (the site's query, if any, selects its current entries)

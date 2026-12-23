@@ -500,6 +500,7 @@ class CauseTableTest(Case):
             'read-tree': [(site('read-tree', extension=SIMP, tree=3), None),
                           (site('read-tree', extension=SIMP, tree=3, cause='tree-selection'), None),
                           (site('read-tree', extension=GRIND, tree=1, cause='tree-visited'), None),
+                          (site('read-tree', extension=INSTANCES, tree=0, cause='tree-unvouched'), None),
                           (site('read-tree', extension=SIMP, tree=3, cause='key-off'), 'simp'),
                           (site('read-tree', extension=SIMP, tree=3, cause='default-off'), 'simp'),
                           (site('read-tree', extension='Lean.Meta.Simp.simprocExtension', tree=0, cause='key-off'),
