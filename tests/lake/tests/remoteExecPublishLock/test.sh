@@ -198,9 +198,15 @@ hang_refetch() {
   printf 'other bytes' > "$T/P/$OUT/A.olean.other" && mv -f "$T/P/$OUT/A.olean.other" "$T/P/$OUT/A.olean"
   second "$c-2" "$R2"
   touch "$hold/T.A.cache-go"
-  if ended "$SECOND" $((5 + HOLD_S)); then bounded=1; else bounded=0; fi
-  # T.C's run answers only now, after the fetch again's deadline passed
+  # T.C's run answers once the fetch again's deadline passed: when build 1 reports it, or 10 s after the release at
+  # the latest (twice the deadline), well inside the fake's 30 s barrier limit
+  n=0
+  until grep -q 'LAKE_REMOTE_EXEC_REFETCH_TIMEOUT' "$W/$c-1.out" 2>/dev/null || [ $n -ge 100 ]; do
+    sleep 0.1
+    n=$((n + 1))
+  done
   touch "$W/$c.barrier.answer"
+  if ended "$SECOND" $((5 + HOLD_S)); then bounded=1; else bounded=0; fi
   wait "$first" || rc1=$?
   touch "$W/$c.go"
   wait "$SECOND" || rc2=$?
