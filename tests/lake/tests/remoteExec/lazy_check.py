@@ -174,9 +174,24 @@ def text(file, tree, sysroot):
     sys.stdout.write(normalize(Path(file).read_text(), tree, sysroot))
 
 
+RECORD_SUFFIXES = ('.service-reads.json', '.usekey.part', '.usekey.views')
+
+
 def request_keys(log, tree, sysroot):
-    params = sorted(normalize(json.dumps(r['params'], sort_keys=True), tree, sysroot)
-                    for r in rows(log) if r.get('method') in ('run', 'materialize'))
+    """A digest of LOG's `run` and `materialize` requests. Record fetches count one file at a time: the build's record
+    queue groups concurrent modules' records by timing (`Lake.fetchRecords`)."""
+    params = []
+    for r in rows(log):
+        if r.get('method') == 'run':
+            params.append(r['params'])
+        elif r.get('method') == 'materialize':
+            files = r['params']['files']
+            records = [f for f in files if f['path'].endswith(RECORD_SUFFIXES)]
+            others = [f for f in files if not f['path'].endswith(RECORD_SUFFIXES)]
+            if others:
+                params.append(dict(r['params'], files=others))
+            params += [dict(r['params'], files=[f]) for f in records]
+    params = sorted(normalize(json.dumps(p, sort_keys=True), tree, sysroot) for p in params)
     assert params, log
     print('REQUESTS', sha('\n'.join(params) + '\n'))
 
