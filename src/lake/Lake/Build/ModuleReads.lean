@@ -46,17 +46,14 @@ public def moduleReadsVersion : Nat := 2
 Whether a module's last compile observed only what its key determines (`known`). A record that is not `known` comes
 in three kinds, each of which keys the module with a value no other build has (`trace?`), so that it compiles until a
 compile observes only what its key determines: a compile that made an observation its key does not determine (`first?`
-names the first one: its path and operation); a record Lake lost or could not read; and the marker of a compile whose
-observations were not recorded (`notRecorded`: a compile on the build service, whose input root holds only the inputs
-Lake hands it), which keys it with a stable value instead, so that an exact replay stays up to date. Nothing keeps or
+names the first one: its path and operation); and a record Lake lost or could not read, among them one that says its
+observations were not recorded (`"recorded": false`), which Lake does not write. Nothing keeps or
 restores a module whose record is not known across a changed input (`ModulePreSetup.readsKnown`). The record of a
 compile on the build service is read from the record the service returned (`ofServiceRecord`) by the rule of a local
 compile (`classify`), with the action's input digests in place of each handed file's identity.
 -/
 public structure ModuleReads where
   known : Bool := true
-  /-- With `known` false: the explicit marker of a compile whose observations were not recorded. -/
-  notRecorded : Bool := false
   /-- With `known` false: the first observation the key does not determine, as its path and operation. -/
   first? : Option (String × String) := none
   /-- With `known` false: names in the action's input root that a compile on the build service read and Lake did not
@@ -67,17 +64,14 @@ public structure ModuleReads where
 /-- A record Lake lost or could not read. -/
 public def ModuleReads.unknown : ModuleReads := {known := false}
 
-/-- The marker of a compile whose observations were not recorded (`ModuleReads`). -/
-public def ModuleReads.notRecordedMarker : ModuleReads := {known := false, notRecorded := true}
-
 /--
 The record as JSON: `{"version": moduleReadsVersion, "known": …, "recorded": …, "first": [path, op] | null,
 "staged": [name, …]}`;
-`recorded` is false only for the marker of a compile whose observations were not recorded.
+Lake writes `recorded` true; a record with it false is read as not known.
 -/
 public def ModuleReads.toJson (self : ModuleReads) : Json :=
   Json.mkObj [("version", Lean.toJson moduleReadsVersion), ("known", Lean.toJson self.known),
-    ("recorded", Lean.toJson !self.notRecorded),
+    ("recorded", Lean.toJson true),
     ("first", match self.first? with | some (p, op) => Lean.toJson #[p, op] | none => .null),
     ("staged", Lean.toJson self.staged)]
 
@@ -92,14 +86,15 @@ public def ModuleReads.fromJson? (j : Json) : Except String ModuleReads := do
   unless (← j.getObj?).all (fun k _ => moduleReadsKeys.contains k) do
     throw "read record with a key this Lake does not read"
   let known ← j.getObjValAs? Bool "known"
-  let notRecorded := !known && (j.getObjValAs? Bool "recorded").toOption == some false
+  -- A record that says its observations were not recorded is not known (Lake writes none)
+  let recorded := (j.getObjValAs? Bool "recorded").toOption != some false
   let first? ← match j.getObjValD "first" with
     | .null => pure none
     | f => do
       let e : Array String ← Lean.fromJson? f
       if h : e.size = 2 then pure (some (e[0], e[1])) else throw "malformed read record"
   let staged ← j.getObjValAs? (Array String) "staged"
-  return {known := known && staged.isEmpty, notRecorded, first?, staged}
+  return {known := known && recorded && staged.isEmpty, first?, staged}
 
 /--
 Reads the module's record at `file`. A record that cannot be read or is of another version is unknown, and so is a
@@ -128,13 +123,11 @@ public def ModuleReads.save (self : ModuleReads) (file : FilePath) : IO Unit := 
   IO.FS.writeFile file self.toJson.compress
 
 /--
-The trace a record adds to the module's local trace: none for a known record; for the marker of a compile whose
-observations were not recorded, a stable value; for any other record that is not known, a value no other build has.
+The trace a record adds to the module's local trace: none for a known record; for a record that is not known, a
+value no other build has.
 -/
 public def ModuleReads.trace? (self : ModuleReads) : BaseIO (Option BuildTrace) := do
   if self.known then return none
-  if self.notRecorded then
-    return some <| .ofHash (Hash.ofString "read record: not recorded") "reads: not recorded"
   let nonce ← IO.monoNanosNow
   let bytes := (← (IO.getRandomBytes 8).toBaseIO).toOption.getD .empty
   let salt := bytes.foldl (fun acc b => acc * 256 + b.toNat) 0

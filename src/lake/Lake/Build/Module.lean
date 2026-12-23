@@ -3427,13 +3427,13 @@ section RemoteExec
 
 /--
 The outputs of the compile that just ran (`Module.buildLean`), saved to Lake's cache (`cacheOutputArtifacts`) only if
-its read record is known (the marker of a service compile counts as known, as in the cache step's check): a compile with
-no key publishes nothing to Lake's cache, not even its outputs' bytes, which no build could find by its key.
+its read record is known, as in the cache step's check: a compile with no key publishes nothing to Lake's cache, not
+even its outputs' bytes, which no build could find by its key.
 -/
 def Module.cacheCompiledArtifacts (mod : Module) (presetup : ModulePreSetup) (useLocalFile : Bool) :
     JobM ModuleOutputArtifacts := do
   let saved ← ModuleReads.load mod.readsFile (fresh := false)
-  if saved.known || (saved.notRecorded && saved == presetup.reads) then
+  if saved.known then
     mod.cacheOutputArtifacts presetup.isModule useLocalFile presetup.postponeCompile
   else
     mod.computeArtifacts presetup.isModule presetup.postponeCompile
@@ -4944,9 +4944,8 @@ where
           -- rule (`Cache.writeOutputsCore`) keeps accepted outputs until a source compile replaces them.
           -- Outputs of a compile whose read record is not the one the key covers (`Module.buildLean`) get no mapping,
           -- no queue line and no index entry: the key does not describe them
-          -- A compile with no key gets no cache entry; the marker of a service compile keys its entry stably
-          let saved ← ModuleReads.load mod.readsFile (fresh := false)
-          let keyed := saved.known || (saved.notRecorded && saved == presetup.reads)
+          -- A compile with no key gets no cache entry
+          let keyed := (← ModuleReads.load mod.readsFile (fresh := false)).known
           unless arts.cacheSkipped || !keyed do
             if (← compiledHere) then
               -- `lake cache push` packs the per-file outputs into the archive it uploads
@@ -5201,9 +5200,7 @@ where
   trackOutputsIfEnabled (jobHash : Hash) arts : JobM ModuleOutputArtifacts := do
     if arts.untraced || arts.cacheSkipped then return arts
     if let some ref ← Internal.getOutputsRef? mod.pkg then
-      let presetup ← (← mod.presetup.fetch).await
-      let saved ← ModuleReads.load mod.readsFile (fresh := false)
-      unless saved.known || (saved.notRecorded && saved == presetup.reads) do return arts
+      unless (← ModuleReads.load mod.readsFile (fresh := false)).known do return arts
       let inputHash := (← serviceInputHashes.atomically (m := BaseIO) (return (← get).find? mod.name)).getD
         jobHash
       let (arts, ltar) ← id do
