@@ -5415,7 +5415,9 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       let handedOnly := presetup.withReads {} none
       let handedTrace ← mod.retrace handedOnly s
       line.found.set none
-      if let some arts ← fromCache savedTrace needRecord (some (handedOnly, handedTrace.hash)) (!shared) then
+      -- Under the key `findCached` used, this job has read the shared cache already
+      let readShared := !shared && handedTrace.hash != (← getTrace).hash
+      if let some arts ← fromCache savedTrace needRecord (some (handedOnly, handedTrace.hash)) readShared then
         let some arts ← finishRestore arts pos | return none
         setTrace handedTrace
         (← moduleBuildState).serviceInputHashes.atomically (m := BaseIO)
