@@ -1088,17 +1088,20 @@ set_option genInjectivity false in
 /-- A `readTrees` digest and its parts (`treeReadParts`): the digest itself (`treeSelectionDigest`), the digest of the
 selected entries alone (`selected`), and per module, by its position in the closure's modules, the low bits
 (`treePartMask`) of its part of the selected entries (`selParts`: the digest of its selected entries) and of the visited
-nodes (`visitParts`, `treeVisitedCore`), each sorted by position. -/
+nodes (`visitParts`, `treeVisitedCore`), each sorted by position; and the position of the first module whose selected
+entries' digest is unvouched (`unvouched?`), which makes the digest unvouched. -/
 structure TreeReadParts where
   selection : Digest
   selected : Digest
   selParts : Array (Nat × UInt64) := #[]
   visitParts : Array (Nat × UInt64) := #[]
+  unvouched? : Option Nat := none
 
 @[inline] private def treeSelectionCore (parts : Bool) (idx : TreeQueryIndex) (ext : Name) (kind : TreeKind)
     (trie : UInt64) (modules : Array (Name × ImportReadDigests)) (fixed : Array UInt64) : TreeReadParts := Id.run do
   let mut pairs : Array (Name × Digest) := #[]
   let mut selParts : Array (Nat × UInt64) := #[]
+  let mut unvouched? : Option Nat := none
   for h : m in [0:modules.size] do
     let (n, d) := modules[m]
     let part? := match d.extTrees.find? (·.ext == ext) with
@@ -1107,17 +1110,19 @@ structure TreeReadParts where
         if md == unvouchedDigest then md else (({} : Enc).u8 0xff |>.digest md).finish
     if let some p := part? then
       pairs := pairs.push (n, p)
-      if parts then selParts := selParts.push (m, p.lo &&& treePartMask)
+      if parts then
+        selParts := selParts.push (m, p.lo &&& treePartMask)
+        if p == unvouchedDigest && unvouched?.isNone then unvouched? := some m
   let sel := readClosureDigest pairs
   match kind with
-  | .symbols => return { selection := sel, selected := sel, selParts }
+  | .symbols => return { selection := sel, selected := sel, selParts, unvouched? }
   | .strict | .unify =>
-    if sel == unvouchedDigest then return { selection := sel, selected := sel, selParts }
+    if sel == unvouchedDigest then return { selection := sel, selected := sel, selParts, unvouched? }
     let words (e : Enc) (ws : Array UInt64) : Enc := e.array ws Enc.u64
     let (rows, visitParts) := treeVisitedCore parts idx ext trie modules (fixed.foldl (·.insert ·) {})
     let selection := (({} : Enc).digest sel |>.array rows fun e (k, q, ns) =>
       words (e.u8 k) q |>.array ns fun e (h, c, k) => e.u64 h |>.u8 c |>.u64 k).finish
-    return { selection, selected := sel, selParts, visitParts }
+    return { selection, selected := sel, selParts, visitParts, unvouched? }
 
 /-- What a reader records of trie `trie` of the indexed extension `ext`, of kind `kind`, which it read by key
 (`readTrees`), and Lake computes again: over the closure's modules in import order (`modules`, each with its usage

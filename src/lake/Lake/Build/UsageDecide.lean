@@ -44,10 +44,11 @@ an indexed extension, the query that selected or visited what changed (its numbe
 tree, `Lean.ModuleUsage.treeQuerySelecting`) and its stop point (its position in the query's key codes), and for a
 read the record keeps whole, why (`Lean.ModuleUsage.WholeCause.name`), with the key switched off when that is why
 (`Lean.ModuleUsage.UsageKey.name`); for a read of a tree by key, the part of its digest that changed (`tree-selection`
-or `tree-visited`, as its cause); for an extra module, the kind of use (`machinery`, `declaration`, `indirect`,
-`compiler-code`, or `declarations` for several) and the one declaration whose data it was used for; for a whole read
-of the name map or of a header, the syntax kinds of the constructs that made it (sorted, each a name component array,
-as a kind can hold a comma: machcsl's `path_inventory%` is `Firmware.Draft.PathInventory.«termPath_inventory%_[_,,]»`);
+or `tree-visited`, as its cause, or `tree-unvouched`); for an extra module, the kind of use (`machinery`,
+`declaration`, `indirect`, `compiler-code`, or `declarations` for several) and the one declaration whose data it was
+used for; for a whole read of the name map or of a header, the syntax kinds of the constructs that made it (sorted,
+each a name component array, as a kind can hold a comma: machcsl's `path_inventory%` is
+`Firmware.Draft.PathInventory.«termPath_inventory%_[_,,]»`);
 for a used constant whose body alone changed with no read of it shown (`used-body`), the body-read recorders that were
 on (comma-separated; empty when none was); and for a changed closure, the table parts that changed
 (`Lean.ModuleUsage.tableParts`, comma-separated). A harness groups decisions by these fields, never by the reason's
@@ -153,31 +154,37 @@ public def instanceExtensionName : Name := `Lean.Meta.instanceExtension
 only once that digest differs: the part that changed (`tree-selection` where the selected entries' digest differs,
 else `tree-visited`, the visited nodes), the first module of `closure`, in its order, whose part of the digest differs
 from the record's (`Lean.ModuleUsage.treeReadParts`), and the first recorded query of the trie that selects that
-module's current entries (`tree-selection`) or whose walk visits them (`tree-visited`), with its stop point. The note
-names the module, and says so when no module's part differs or when no recorded query selects or visits the module's
-current entries (an entry removed, or selected by its names alone). -/
+module's current entries (`tree-selection`) or whose walk visits them (`tree-visited`), with its stop point. Where the
+selected entries' digest is unvouched, now or in the record, which never keeps the read, the cause is `tree-unvouched`
+and the module the first whose selected entries are unvouched (now's, else the record's, whose kept bits are then all
+set). The note names the module, and says so when no module's part differs (or none is unvouched) or when no
+recorded query selects or visits the module's current entries (an entry removed, or selected by its names alone). -/
 public def treeChangeSite (queries : ModuleUsage.TreeQueries) (r : ModuleUsage.TreeRead)
     (idx : ModuleUsage.TreeQueryIndex) (closure : Array (Name × ModuleUsage.ImportReadDigests)) :
     RefusalSite × String :=
   let now := ModuleUsage.treeReadParts idx r.ext r.kind r.trie closure r.fixed
-  let selection := now.selected != r.selected
+  let unvouched := now.selected == ModuleUsage.unvouchedDigest || r.selected == ModuleUsage.unvouchedDigest
+  let selection := unvouched || now.selected != r.selected
   let site : RefusalSite :=
     {rule := "read-tree", extension? := r.ext, tree? := some r.trie.toNat,
-     cause? := some (if selection then "tree-selection" else "tree-visited")}
+     cause? := some (if unvouched then "tree-unvouched" else if selection then "tree-selection" else "tree-visited")}
   let was := (ModuleUsage.treePartsOfHex (if selection then r.selParts else r.visitParts)).getD #[]
-  let first? := ModuleUsage.treePartsFirstChange was (if selection then now.selParts else now.visitParts)
+  let first? := if unvouched then now.unvouched? <|> (was.find? (·.2 == ModuleUsage.treePartMask)).map (·.1)
+    else ModuleUsage.treePartsFirstChange was (if selection then now.selParts else now.visitParts)
   match first?.bind fun i => closure[i]? with
-  | none => (site, ", and no module's part of them differs")
+  | none =>
+    (site, if unvouched then ", and no module's selected entries are unvouched"
+      else ", and no module's part of them differs")
   | some (mm, d) =>
     let site := {site with module? := some mm}
     let entries := (d.extTrees.find? (·.ext == r.ext)).map (·.entries) |>.getD #[]
     let q? := (queries.trees.find? fun s => s.ext == r.ext && s.trie == r.trie).bind fun s =>
       if selection then ModuleUsage.treeQuerySelecting s r.kind entries
       else ModuleUsage.treeQueryVisiting s entries r.fixed
+    let inMM := if unvouched then s!", in {mm}, whose selected entries are unvouched" else s!", in {mm}"
     match q? with
-    | some (q, stop) => ({site with query? := some q, stop? := some stop}, s!", in {mm}")
-    | none =>
-      (site, s!", in {mm}, and no recorded query {if selection then "selects" else "visits"} its entries now")
+    | some (q, stop) => ({site with query? := some q, stop? := some stop}, inMM)
+    | none => (site, s!"{inMM}, and no recorded query {if selection then "selects" else "visits"} its entries now")
 
 public instance : FromJson RefusalSite := ⟨RefusalSite.ofJson?⟩
 
@@ -1721,7 +1728,7 @@ none). 4 adds the refusal site's `recorders` (the body-read recorders that were 
 as a kind can hold a comma; no released toolchain wrote 4 with `construct` as one comma-joined string. 5 adds the
 refusal site's `query` (the query of a read-tree site, `treeChangeSite`) and `key` (the key switched off, for a
 `key-off` or `default-off` cause), and the causes `tree-selection` and `tree-visited` (the part of a read-tree digest
-that changed). -/
+that changed) and `tree-unvouched` (a module whose selected entries are unvouched, which never keeps the read). -/
 public def DecisionRecord.formatVersion : Nat := 5
 
 /-- The kinds of decision record. -/
