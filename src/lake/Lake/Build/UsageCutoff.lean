@@ -987,26 +987,21 @@ def UsekeySidecar.importedClosure? (key : UsekeySidecar) (m : Name) : Option Mod
 
 /--
 The bytes of the record at the sidecar path `path` that its pack does not hold (`UsagePack.Read.remote`): the build
-service's blob `d`, fetched by its digest (`fetchServiceBlob`), with their digest (`Lean.ModuleUsage.Digest.ofBytes`,
-the first 128 bits of the SHA-256 that names the blob). `none` if that digest is not `expected?` (then nothing is
-fetched), or, with a line in the log, if the blob cannot be fetched (the build uses no service, the service does not
-answer or does not have it) or the bytes fetched are not the blob's: a record that cannot be fetched is absent, so the
-module builds normally, and the build goes on.
+service's blob `d`, fetched by its digest and checked against its full SHA-256 and size (`fetchServiceBlob`), with
+their digest (`Lean.ModuleUsage.Digest`, the first 128 bits of that SHA-256). `none` if that digest is not `expected?`
+(then nothing is fetched), or, with a line in the log, if the blob cannot be fetched (the build uses no service, the
+service does not answer or does not have it) or the bytes fetched are not the blob's: a record that cannot be fetched
+is absent, so the module builds normally, and the build goes on.
 -/
 public def fetchRecord? (path : FilePath) (d : RemoteExec.Digest) (expected? : Option ModuleUsage.Digest) :
     JobM (Option (ByteArray × ModuleUsage.Digest)) := do
-  let named := (d.hash.take 32).copy
-  if expected?.any (·.hex != named) then return none
+  let some digest := ModuleUsage.Digest.ofHex? (d.hash.take 32).copy | return none
+  if expected?.any (· != digest) then return none
   match ← fetchServiceBlob d path with
   | .error why =>
     logVerbose s!"{path}: not fetched from the build service ({why}); reading the record as absent"
     return none
-  | .ok bytes =>
-    let digest := ModuleUsage.Digest.ofBytes bytes
-    unless digest.hex == named && bytes.size == d.size do
-      logVerbose s!"{path}: the build service's bytes are not those of {d}; reading the record as absent"
-      return none
-    return some (bytes, digest)
+  | .ok bytes => return some (bytes, digest)
 
 /--
 The bytes of the usage-cutoff record that the sidecar path `path` names (`Lake.UsagePack.readSidecar`: from the
@@ -2917,6 +2912,12 @@ def copyName : Name → Name
 @[noinline] def freeRegionsThen (regions : Array CompactedRegion) (a : α) : IO α := do
   for r in regions do unsafe CompactedRegion.free r
   return a
+
+/-- Read the direct imports of compiled code, which can differ from its source after edits. -/
+public def readOLeanImports (file : FilePath) : IO (Array Name) := do
+  let (data, region) ← Lean.readModuleData file
+  let imports := data.imports.foldl (·.push <| copyName ·.module) (Array.mkEmpty data.imports.size)
+  freeRegionsThen #[region] imports
 
 /--
 The kernel constant names of the module whose `.olean` parts `load` reads, as name hashes (`Name.hash` of
