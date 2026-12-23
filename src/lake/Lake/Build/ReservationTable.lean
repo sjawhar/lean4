@@ -65,6 +65,10 @@ public structure WorkRecord (κ : Type u) where
   finished : Bool := false
   job : List Nat := []
   links : List (Nat × Nat) := []
+  /-- The record's present life; `reviveM` starts the next. -/
+  life : Nat := 0
+  /-- The life of `parent?` that reserved the record: the stack edge from the parent's key counts only in it. -/
+  parentLife : Nat := 0
   deriving BEq, Hashable, Repr
 
 /--
@@ -79,6 +83,11 @@ public structure Join (κ : Type u) where
   outlivesOwner : Bool := false
   counted : Bool := true
   ownerEnded : Bool := false
+  /--
+  The record and the life that made each stack key's edge after the joined key, from the owner outward: such an edge
+  counts only in that life of that record. Empty for a join whose stack keys count by key.
+  -/
+  stackLives : List (RecId × Nat) := []
   deriving BEq, Hashable, Repr
 
 /-- A dormant task join can count again after a first hold, so it is skipped but not debited. -/
@@ -165,12 +174,14 @@ public structure JoinIndex (κ : Type u) [BEq κ] [Hashable κ] where
 /--
 `kept` holds each task token's edges from finished lives: a done token can be held later, and its
 edges then count again from the holder's key. `keptLinks` likewise holds, by holding token, the
-`.task` ids that a finished record's tokens hold, since a holder in another record can still reach
-them. `holders` maps a held `.task` id to its holding tokens and their records. A link stays after
-its holder ends, because a later hold of the holder makes it count again; the readers say which
-tokens count. A check visits `joins` in the order of their ids, oldest first. `keyHolders` holds, by
-the key of the holder's record, every token that has held a task: a held join counts from that key
-while it has live work, also through a token of a finished life, which no live record's links reach.
+`.task` ids that a token holds outside its record's present life: those of a finished life, and
+those of a hold made while the life's work had ended, until the holder's entry moves them into the
+life it joins (`reviveLinksM`). `holders` maps a held `.task` id to its holding tokens and their
+records. A link stays after its holder ends, because a later hold of the holder makes it count again;
+the readers say which tokens count. A check visits `joins` in the order of their ids, oldest first.
+`keyHolders` holds, by the key of the holder's record, every token that has held a task, for a
+check's first search; a held join counts from that key only through a link of the record's present
+life (`holdCounts`).
 -/
 public structure Table (κ : Type u) (σ : Type v) [BEq κ] [Hashable κ] where
   reservations : PersistentMap κ RecId := {}
@@ -241,6 +252,7 @@ public class TableStore (κ : outParam Type) (σ : outParam Type) [BEq κ] [Hash
   setFinished : RecId → Bool → m Unit
   setJob : RecId → List Nat → m Unit
   setLinks : RecId → List (Nat × Nat) → m Unit
+  setLife : RecId → Nat → m Unit
   kept? : Nat → m (Option (List (Target κ σ)))
   setKept : Nat → Option (List (Target κ σ)) → m Unit
   keptLinks? : Nat → m (Option (List Nat))
@@ -284,6 +296,7 @@ public instance [Monad m] : TableStore κ σ (StateT (Table κ σ) m) where
   setFinished r b := modify fun t => {t with records := t.records.modify r ({· with finished := b})}
   setJob r js := modify fun t => {t with records := t.records.modify r ({· with job := js})}
   setLinks r ls := modify fun t => {t with records := t.records.modify r ({· with links := ls})}
+  setLife r l := modify fun t => {t with records := t.records.modify r ({· with life := l})}
   kept? id := do return (← get).kept[id]?
   setKept id v := modify fun t => {t with kept := match v with
     | some ts => t.kept.insert id ts
@@ -311,21 +324,24 @@ public def KeyCells.new : BaseIO KeyCells := return {
   reservation := ← IO.mkRef none, live := ← IO.mkRef none, keyHolders := ← IO.mkRef none,
   counts := ← IO.mkRef (0, 0)}
 
-/-- A record's cells; its key and parent never change. -/
+/-- A record's cells; its key, parent and parent's life never change. -/
 public structure RecordCells (κ : Type) where
   key : κ
   parent? : Option RecId
+  parentLife : Nat
   finished : IO.Ref Bool
   job : IO.Ref (List Nat)
   links : IO.Ref (List (Nat × Nat))
+  life : IO.Ref Nat
 
 public def RecordCells.new (record : WorkRecord κ) : BaseIO (RecordCells κ) := return {
-  key := record.key, parent? := record.parent?, finished := ← IO.mkRef record.finished,
-  job := ← IO.mkRef record.job, links := ← IO.mkRef record.links}
+  key := record.key, parent? := record.parent?, parentLife := record.parentLife,
+  finished := ← IO.mkRef record.finished, job := ← IO.mkRef record.job, links := ← IO.mkRef record.links,
+  life := ← IO.mkRef record.life}
 
 public def RecordCells.read (c : RecordCells κ) : BaseIO (WorkRecord κ) := return {
   key := c.key, parent? := c.parent?, finished := ← c.finished.get, job := ← c.job.get,
-  links := ← c.links.get}
+  links := ← c.links.get, life := ← c.life.get, parentLife := c.parentLife}
 
 /-- A `.task` token's cells. -/
 public structure TokenCells (κ : Type) (σ : Type) where
@@ -423,6 +439,8 @@ public instance : TableStore κ σ (StateT (CellTable κ σ) BaseIO) where
     if let some cells := (← get).records[r]? then cells.job.set js
   setLinks r ls := do
     if let some cells := (← get).records[r]? then cells.links.set ls
+  setLife r l := do
+    if let some cells := (← get).records[r]? then cells.life.set l
   kept? id := do
     let some cells := (← get).tokens[id]? | return none
     cells.kept.get
@@ -495,6 +513,20 @@ public structure Fresh where
   records : List RecId := []
   holds : Bool := false
   joins : List JoinId := []
+  /--
+  A hold's or an inner job's own links, as (holder, held) pairs: the links that it made. Such a check, and a move's
+  (`moved`), reports a cycle only when one of its steps counts only through its own change (`links`, `moved` and
+  `revived`), and leaves any other to the check of the edge that closes it. Empty for every other check, which reports
+  each cycle that it finds.
+  -/
+  links : List (Nat × Nat) := []
+  /--
+  A move's own links: the holder's kept links that its entry brought into its record's present life. Without the move
+  they are kept links again, which lead on from the holder's token node but do not count.
+  -/
+  moved : List (Nat × Nat) := []
+  /-- The tasks that count only through `links`: those at and below the held ones that did not count before. -/
+  revived : List Nat := []
 
 section Transitions
 variable {n : Type → Type} [Monad n] [TableStore κ σ n]
@@ -537,7 +569,12 @@ public def reserveM (key : κ) (inStore : Bool) (parent? : Option RecId) : n (Ou
   if let some r ← TableStore.reservation? key then return {value := .mustJoin r}
   let r ← TableStore.nextRecord
   TableStore.setNextRecord (r + 1)
-  TableStore.addRecord r {key := key, parent? := parent?}
+  let parentLife ← match parent? with
+    | some p => do
+      let record? ← TableStore.record? p
+      pure ((record?.map (·.life)).getD 0)
+    | none => pure 0
+  TableStore.addRecord r {key := key, parent? := parent?, parentLife := parentLife}
   TableStore.setLive key (some (r :: ((← TableStore.live? key).getD [])))
   TableStore.setReservation key (some r)
   return {value := .reserved r}
@@ -639,11 +676,12 @@ public def resumeJoinsM (ids : List JoinId) : n (Outcome Nat) := do
 /--
 A hold makes the held tasks' joins and edges count from the holder's key. The runtime raises the
 counter by `resumed` and then searches when `check` is set: a holder of another record, or revived
-joins, can make a key count that did not count before. A holder whose record has finished keeps its
-links in `keptLinks`, where a finished life's links are.
+joins, can make a key count that did not count before. A holder whose record has finished, or whose
+caller found that record's work ended (`keep`), keeps its links in `keptLinks` until its entry moves
+them into the life it joins (`reviveLinksM`).
 -/
 public def holdM (holder : Nat) (holderRecord : RecId) (held : List (Nat × RecId))
-    (revived : List JoinId) : n (Outcome HoldResult) := do
+    (revived : List JoinId) (keep := false) : n (Outcome HoldResult) := do
   let link := (holder, holderRecord)
   let mut fresh : List Nat := []
   for (id, _) in held do
@@ -653,7 +691,7 @@ public def holdM (holder : Nat) (holderRecord : RecId) (held : List (Nat × RecI
       fresh := id :: fresh
   unless fresh.isEmpty do
     if let some record ← TableStore.record? holderRecord then
-      if record.finished then
+      if record.finished || keep then
         TableStore.setKeptLinks holder (some (fresh ++ ((← TableStore.keptLinks? holder).getD [])))
       else
         TableStore.setLinks holderRecord (fresh.map (holder, ·) ++ record.links)
@@ -686,7 +724,18 @@ public def reviveM (r : RecId) : n Unit := do
   let some record ← TableStore.record? r | return
   if record.finished then
     TableStore.setFinished r false
+    TableStore.setLife r (record.life + 1)
     TableStore.setLive record.key (some (r :: ((← TableStore.live? record.key).getD [])))
+
+/--
+At the holder's entry into `r`'s present life, its links kept from the hold or from an ended life become links of that
+life; links that others kept stay.
+-/
+public def reviveLinksM (holder : Nat) (r : RecId) : n Unit := do
+  let ids := (← TableStore.keptLinks? holder).getD []
+  if ids.isEmpty then return
+  TableStore.setLinks r (ids.map (holder, ·) ++ (← TableStore.links r))
+  TableStore.setKeptLinks holder none
 
 /-- A root join has no record whose finish could end it; uncounted rows have no counter share. -/
 public def endJoinM (id : JoinId) : n (Outcome Unit) := do
@@ -775,11 +824,30 @@ structure Readers (m : Type → Type) (κ σ : Type) [BEq κ] [Hashable κ] wher
   holders : Nat → m Holders
   kept : Nat → m (List (Target κ σ))
   keptLinks : Nat → m (List Nat)
+  life : RecId → m Nat
   joins : m (Std.TreeMap JoinId (Join κ))
   index : m (JoinIndex κ)
   finishRecord : RecId → m (Outcome Unit)
   endJoin : JoinId → m (Outcome Unit)
   indexed : m Unit
+  /-- Holder keys count through their record's present life; off, by key in any life (a control's mutation). -/
+  holdersByLife : Bool
+
+/--
+The readers without what a check's own change made count (`Fresh.links`, `Fresh.moved`, `Fresh.revived`): a hold's or
+inner job's links neither count nor lead to the held tasks, and an inner job that they published is not in its
+holder's closure; a move's links are kept links again; and a task that counts only through the links is not live and
+has no edge.
+-/
+def Readers.without [Monad m] (R : Readers m κ σ) (f : Fresh) : Readers m κ σ := {R with
+  edges := fun r => do return (← R.edges r).filter fun (_, token?) => !token?.any f.revived.contains
+  links := fun r => do return (← R.links r).filter fun link => !f.links.contains link && !f.moved.contains link
+  keptLinks := fun token => do
+    let kept := (← R.keptLinks token).filter fun held => !f.links.contains (token, held)
+    return kept ++ f.moved.filterMap fun (holder, held) => if holder == token then some held else none
+  token := fun id => do
+    if f.revived.contains id then return none
+    return (← R.token id).map fun view => {view with inner := view.inner.filter fun t => !f.links.contains (id, t)}}
 
 /-- What one check has read of the runtime's edges and tokens. -/
 structure Reads (κ σ : Type) where
@@ -789,8 +857,9 @@ structure Reads (κ σ : Type) where
 def checkReaders {n : Type → Type} [Monad n] [TableStore κ σ n]
     (readEdges : RecId → n (List (Target κ σ × Option Nat)))
     (ended jobEnded : RecId → n Bool) (snapEnded : σ → n Bool) (snapId : σ → Nat)
-    (snapTokens : σ → List Nat) (joinLife : JoinId → n JoinLife) (readToken : Nat → n (Option TokenView)) :
-    Readers (StateT (Reads κ σ) n) κ σ where
+    (snapTokens : σ → List Nat) (joinLife : JoinId → n JoinLife) (readToken : Nat → n (Option TokenView))
+    (holdersByLife := true) : Readers (StateT (Reads κ σ) n) κ σ where
+  holdersByLife := holdersByLife
   edges r := do
     if let some es := (← get).edges[r]? then return es
     let es ← StateT.lift (readEdges r)
@@ -819,6 +888,7 @@ def checkReaders {n : Type → Type} [Monad n] [TableStore κ σ n]
   holders id := StateT.lift do return (← TableStore.holders? id).getD {}
   kept id := StateT.lift do return (← TableStore.kept? id).getD []
   keptLinks id := StateT.lift do return (← TableStore.keptLinks? id).getD []
+  life r := StateT.lift do return ((← TableStore.record? r).map (·.life)).getD 0
   joins := StateT.lift TableStore.joins
   index := StateT.lift TableStore.index
   finishRecord r := StateT.lift (finishRecordM r)
@@ -842,7 +912,21 @@ partial def closure [Monad m] (R : Readers m κ σ) (todo : List Nat) (seen : St
     | none => closure R rest seen out
     | some view => closure R (view.inputs ++ view.inner ++ rest) seen (out.push (id, view))
 
-/-- Records of the living holders above the tokens in `todo`, transitively, through the up links. -/
+/--
+A record counts while its present life is unfinished and work of that life runs, as `jobEnded` reads it, whatever
+its shares: the one test for a join's stack and holder keys, the search's record visits and `retireEnded`.
+-/
+def recordCounts [Monad m] (R : Readers m κ σ) (r : RecId) : m Bool := do
+  return (← R.active r) && !(← R.jobEnded r)
+
+/-- Whether `holder`'s link to `held` in `record` counts: a link of the record's present life, while it counts. -/
+def holdCounts [Monad m] (R : Readers m κ σ) (holder held : Nat) (record : RecId) : m Bool := do
+  return !R.holdersByLife || (← R.links record).contains (holder, held) && (← recordCounts R record)
+
+/--
+Records of the living holders above the tokens in `todo`, transitively, through the up links, each through a link
+that counts (`holdCounts`), since `finishRecordM` keeps an ended life's links apart.
+-/
 partial def holderChain [Monad m] (R : Readers m κ σ) (todo : List Nat)
     (seen : Std.HashSet Nat) (out : Array RecId) : m (Array RecId) := do
   match todo with
@@ -854,12 +938,22 @@ partial def holderChain [Monad m] (R : Readers m κ σ) (todo : List Nat)
     for (holder, record) in (← R.holders id).links do
       if (← liveToken R holder).isSome then
         next := holder :: next
-        out := out.push record
+        if ← holdCounts R holder id record then out := out.push record
     holderChain R next (seen.insert id) out
 
 /--
-The joined key always counts; a fallback keeps the owner's key; holder keys and other stack keys,
-the owner's included, count while the key has live work.
+Whether `key` counts as a stack key of `j`: through the record and life in `stackLives` that made its edge, while that
+record is in that life and counts, so a later life or another attempt of the key does not bring the edge back. A join
+without stamps counts a key of its stack while one of the key's records counts.
+-/
+def stackKeyCounts [Monad m] (R : Readers m κ σ) (j : Join κ) (key : κ) : m Bool := do
+  if j.stackLives.isEmpty then return j.stack.contains key && (← (← R.live key).anyM (recordCounts R))
+  ((j.stack.drop 1).zip j.stackLives |>.filter (·.1 == key)).anyM fun (_, r, life) => do
+    return (← R.life r) == life && (← recordCounts R r)
+
+/--
+The joined key always counts, and a fallback keeps the owner's key. Holder keys count as `holderChain` gives them, and
+other stack keys as `stackKeyCounts` does.
 -/
 def joinStack [Monad m] (R : Readers m κ σ) (j : Join κ) (fallback : Bool) :
     m (List κ × List κ) := do
@@ -874,9 +968,15 @@ def joinStack [Monad m] (R : Readers m κ σ) (j : Join κ) (fallback : Bool) :
   let holderKeys ← holders.toList.filterMapM R.key?
   let mut rest : Array κ := #[]
   let mut seen : Std.HashSet κ := {}
-  for key in holderKeys ++ j.stack do
+  for key in holderKeys do
     if seen.contains key || pinned.contains key then continue
-    unless ← (← R.live key).anyM R.active do continue
+    if !R.holdersByLife then
+      unless ← (← R.live key).anyM (recordCounts R) do continue
+    rest := rest.push key
+    seen := seen.insert key
+  for key in j.stack do
+    if seen.contains key || pinned.contains key then continue
+    unless ← stackKeyCounts R j key do continue
     rest := rest.push key
     seen := seen.insert key
   return (pinned ++ rest.toList, pinned)
@@ -924,6 +1024,8 @@ def OwnEdge.closes (own : OwnEdge κ) (witness : Witness κ σ) (k : κ) : Bool 
 /-- `goal?` is the node where a search met its goal, whose other edges a check can still read. -/
 structure Found (κ σ : Type) where
   path : List RecId
+  /-- The node of each record in `path`: a record node, or a token node that a closure reached. -/
+  nodes : List Node := []
   edges : List (Witness κ σ)
   closing? : Option κ := none
   goal? : Option Node := none
@@ -969,14 +1071,14 @@ def nodeLinks [Monad m] (R : Readers m κ σ) (node : Node) : m (List (Nat × Na
 
 /-- A held node is attributed to its holder, so its record's key is not on the cycle. -/
 def unwind (parents : Std.HashMap Node (Node × Witness κ σ)) :
-    Nat → Node → List RecId → List (Witness κ σ) → List RecId × List (Witness κ σ)
-  | 0, node, path, edges => (node.record :: path, edges)
-  | fuel + 1, node, path, edges =>
+    Nat → Node → List Node → List (Witness κ σ) → List Node × List (Witness κ σ)
+  | 0, node, nodes, edges => (node :: nodes, edges)
+  | fuel + 1, node, nodes, edges =>
     match parents[node]? with
     | some (parent, edge) =>
-      let path := if edge.isHold then path else node.record :: path
-      unwind parents fuel parent path (edge :: edges)
-    | none => (node.record :: path, edges)
+      let nodes := if edge.isHold then nodes else node :: nodes
+      unwind parents fuel parent nodes (edge :: edges)
+    | none => (node :: nodes, edges)
 
 abbrev Frontier := Array Node × Std.HashMap Node (Node × Witness κ σ) × Std.HashSet Node
 
@@ -1023,7 +1125,7 @@ def expand [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat)
     | .key k =>
       if stack.contains k || own?.any (·.closes witness k) then return .error (witness, k)
       for r in ← R.live k do
-        if ← R.active r then state := enqueue state node {record := r} witness
+        if ← recordCounts R r then state := enqueue state node {record := r} witness
     | .snapshot snapshot =>
       if allowSnapshots && !blocked.contains (R.snapId snapshot) then
         unless ← R.snapEnded snapshot do
@@ -1051,12 +1153,12 @@ partial def search [Monad m] (R : Readers m κ σ)
     if source == node.record then
       for (witness, target) in es do
         if allowedTarget allowSnapshots target && sameTarget R.snapId target goal then
-          let (path, witnesses) := unwind parents seen.size node [] [witness]
-          return some {path := path, edges := witnesses, goal? := some node}
+          let (nodes, witnesses) := unwind parents seen.size node [] [witness]
+          return some {path := nodes.map (·.record), nodes, edges := witnesses, goal? := some node}
   match ← expand R blocked stack own? allowSnapshots node es (queue, parents, seen) with
   | .error (witness, k) =>
-    let (path, witnesses) := unwind parents seen.size node [] [witness]
-    return some {path := path, edges := witnesses, closing? := some k}
+    let (nodes, witnesses) := unwind parents seen.size node [] [witness]
+    return some {path := nodes.map (·.record), nodes, edges := witnesses, closing? := some k}
   | .ok (queue, parents, seen) => search R blocked stack own? allowSnapshots goal? queue (i + 1) parents seen
 
 def findFrom [Monad m] (R : Readers m κ σ)
@@ -1067,7 +1169,7 @@ def findFrom [Monad m] (R : Readers m κ σ)
   let mut seen : Std.HashSet Node := {}
   for node in starts do
     if seen.contains node then continue
-    if node.token?.isSome || (← R.active node.record) then
+    if node.token?.isSome || (← recordCounts R node.record) then
       queue := queue.push node
       seen := seen.insert node
   search R blocked stack own? allowSnapshots goal? queue 0 {} seen
@@ -1092,7 +1194,7 @@ partial def reaches [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat)
     if viaHolders then
       for (witness, target) in es do
         if let .key k := target then
-          if ← (← R.live k).anyM R.active then
+          if ← (← R.live k).anyM (recordCounts R) then
             for holder in ← R.keyHolders k do
               if let some view ← liveToken R holder then
                 state := enqueue state node {record := view.record, token? := some holder} witness
@@ -1130,13 +1232,13 @@ partial def reach [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat)
   | [] => return out
   | .key k :: rest =>
     if out.keys.contains k then return ← reach R blocked rest out
-    let records ← (← R.live k).filterM R.active
+    let records ← (← R.live k).filterM (recordCounts R)
     let holders ← if records.isEmpty then pure [] else (·.toList) <$> R.keyHolders k
     reach R blocked (records.map Reach.record ++ holders.map Reach.token ++ rest)
       {out with keys := out.keys.insert k}
   | .record r :: rest =>
     if out.records.contains r then return ← reach R blocked rest out
-    unless ← R.active r do return ← reach R blocked rest out
+    unless ← recordCounts R r do return ← reach R blocked rest out
     let mut next := rest
     for (target, _) in ← R.edges r do
       next ← reachTarget R blocked next target
@@ -1276,7 +1378,8 @@ partial def keysDown [Monad m] (R : Readers m κ σ) (below : Std.HashMap Nat (N
 /--
 The keys of the holds from the nearest living holder whose key is `closing` down to the joining task
 that `queue` starts with: each holder's key, then the key of the task that it holds. The search is
-breadth-first over the holders' links, so the chain is the shortest one and the same on every run.
+breadth-first over the holders' links that count, so the chain is the shortest one and the same on
+every run.
 -/
 partial def holdChain [Monad m] (R : Readers m κ σ) (closing : κ) (queue : Array Nat) (i : Nat)
     (below : Std.HashMap Nat (Nat × RecId)) : m (List κ) := do
@@ -1285,6 +1388,7 @@ partial def holdChain [Monad m] (R : Readers m κ σ) (closing : κ) (queue : Ar
   let mut below := below
   for (holder, record) in (← R.holders held).links do
     if queue.contains holder || (← liveToken R holder).isNone then continue
+    unless ← holdCounts R holder held record do continue
     below := below.insert holder (held, record)
     queue := queue.push holder
     if (← R.key? record) == some closing then return ← keysDown R below holder
@@ -1293,16 +1397,17 @@ partial def holdChain [Monad m] (R : Readers m κ σ) (closing : κ) (queue : Ar
 /--
 A non-root join's cycle passes the owner's work: through a stack link, through a holder key whose
 chain of holds ends at the joining task, or through the owner's own edge into the joined key; so the
-owner's live key is on it. A cycle that closes at a key of the caller's stack names the stack inward
-from there; one that closes at a holder key names the holds from that holder down to the joining
-task. Each chain keeps only the keys in `stack`: those with live work and the key a fallback pins. The
-found walk can pass a key twice. Its loops are erased in time order from the source of the checked
-edge, or of the join's first link or own edge when no edge is checked, so the name is a simple cycle
-through what the check checked. A name starts at the joined key when the cycle passes it, since a root
-join's cycle closes there.
+owner's key is on it while its edge counts (`stackKeyCounts`) or a fallback pins it. A cycle that
+closes at a key of the caller's stack names the stack inward from there; one that closes at a holder
+key names the holds that count from that holder down to the joining task. Each chain keeps only the
+keys in `stack`. A key can be in `stack` as a holder key while its stack edge does not count, so a
+caller is a stack key whose own edge counts. The found walk can pass a key twice. Its loops are erased
+in time order from the source of the checked edge, or of the join's first link or own edge when no
+edge is checked, so the name is a simple cycle through what the check checked. A name starts at the
+joined key when the cycle passes it, since a root join's cycle closes there.
 -/
 def cycleKeys [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List κ) (found : Found κ σ)
-    (closing : κ) : m (List κ) := do
+    (closing : κ) (fallback := false) : m (List κ) := do
   let split := found.checked?.getD found.path.length
   let before ← (found.path.take split).filterMapM R.key?
   let forward := before ++ (← (found.path.drop split).filterMapM R.key?)
@@ -1310,7 +1415,9 @@ def cycleKeys [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List κ) (f
     | some r => R.key? r
     | none => pure none
   let joined? ← R.key? j.target
-  let callers := (j.stack.filter fun k => joined? != some k && stack.contains k).eraseDups
+  let pinnedOwner := fun k => fallback && ownerKey? == some k
+  let callers ← (j.stack.filter fun k => joined? != some k && stack.contains k).eraseDups.filterM fun k => do
+    return pinnedOwner k || (← stackKeyCounts R j k)
   let held ← if joined? == some closing || callers.contains closing then pure []
     else match j.scope? with
       | some scope => holdChain R closing #[scope] 0 {}
@@ -1320,7 +1427,12 @@ def cycleKeys [Monad m] (R : Readers m κ σ) (j : Join κ) (stack : List κ) (f
     else match held.filter stack.contains with
       | [] => [closing]
       | chain => chain
-  let own := (ownerKey?.filter stack.contains).filter fun k => !forward.contains k && !links.contains k
+  let ownerOn ← match ownerKey? with
+    | some k => do
+      let counts ← stackKeyCounts R j k
+      pure (stack.contains k && (pinnedOwner k || counts))
+    | none => pure false
+  let own := (if ownerOn then ownerKey? else none).filter fun k => !forward.contains k && !links.contains k
   let walk := forward ++ links ++ own.toList
   let start := if found.checked?.isSome then before.length - 1
     else if links.isEmpty then forward.length - 1 else forward.length
@@ -1429,6 +1541,141 @@ def Origin.viaHolders : Origin κ σ → Bool
   | .fresh f => f.holds
   | _ => false
 
+/--
+Whether a walk from `queue` reaches `target` in one step of a cycle's name: by an edge into it, or by a closure to a
+token of one of its records, passing only tasks that the nodes' tokens hold, which are attributed to their holders.
+-/
+partial def stepReaches [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) (allowSnapshots : Bool)
+    (target : κ) (queue : Array Node) (i : Nat) (seen : Std.HashSet Node) : m Bool := do
+  let some node := queue[i]? | return false
+  let closes (tokens : List Nat) : m Bool := do
+    (← closure R tokens {} #[]).anyM fun (_, view) => do return (← R.key? view.record) == some target
+  for (_, t) in ← nodeEdges R node do
+    match t with
+    | .key k => if k == target then return true
+    | .snapshot snapshot =>
+      if allowSnapshots && !blocked.contains (R.snapId snapshot) && !(← R.snapEnded snapshot) then
+        if ← closes (R.snapTokens snapshot) then return true
+  if node.token?.isNone then
+    if ← closes (← R.job node.record) then return true
+  let mut queue := queue
+  let mut seen := seen
+  for (holder, held) in ← nodeLinks R node do
+    if (← liveToken R holder).isSome then
+      if let some view ← liveToken R held then
+        let next : Node := {record := view.record, token? := some held}
+        unless seen.contains next do
+          queue := queue.push next
+          seen := seen.insert next
+  stepReaches R blocked allowSnapshots target queue (i + 1) seen
+
+/--
+The steps of `found`'s walk once its loops are erased, each as the node that it leaves and the key that it reaches: a
+repeated key cuts the walk back to that key's first visit, whose node the later one replaces, and the closing key ends
+the walk, at its start or at the key's first visit.
+-/
+def walkSteps [Monad m] (R : Readers m κ σ) (found : Found κ σ) (closing : κ) : m (List (Node × κ)) := do
+  let mut kept : List (κ × Node) := []
+  for (r, node) in found.path.zip found.nodes do
+    let some k ← R.key? r | continue
+    kept := match kept.findIdx? (·.1 == k) with
+      | some i => (k, node) :: kept.drop (i + 1)
+      | none => (k, node) :: kept
+  let (entries, last?) := match kept.findIdx? (·.1 == closing) with
+    | some i => if i + 1 == kept.length then (kept.reverse, some closing) else ((kept.drop i).reverse, none)
+    | none => (kept.reverse, some closing)
+  return (entries.zip ((entries.drop 1).map (·.1) ++ last?.toList)).map fun ((_, node), k) => (node, k)
+
+/-- The keys from which `j` counts through its holders' links (`holderChain`). -/
+def chainKeys [Monad m] (R : Readers m κ σ) (j : Join κ) : m (List κ) := do
+  let some scope := j.scope? | return []
+  (← holderChain R [scope] {} #[]).toList.filterMapM R.key?
+
+/--
+Whether a cycle that closes at `closing` passes `j`: `closing` is pinned (the joined key, or a fallback's owner key), a
+stack key whose edge counts, or a key from which `j` counts through a holder's link.
+-/
+def closingCounts [Monad m] (R : Readers m κ σ) (j : Join κ) (pinned : List κ) (closing : κ) : m Bool := do
+  return pinned.contains closing || (← stackKeyCounts R j closing) || (← chainKeys R j).contains closing
+
+/--
+Whether a cycle that a hold's, an inner job's or a move's check found is that check's to report: one of its steps
+counts only through the check's own change (`Readers.without`). Each step of the erased walk is tried from the node
+that it leaves, and the closing step from the closing key through `j`'s chains.
+-/
+def ownCycle [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) (f : Fresh) (j : Join κ)
+    (pinned : List κ) (allowSnapshots : Bool) (found : Found κ σ) (closing : κ) : m Bool := do
+  let without := R.without f
+  for (node, k) in ← walkSteps R found closing do
+    unless ← stepReaches without blocked allowSnapshots k #[node] 0 (({} : Std.HashSet Node).insert node) do
+      return true
+  return !(← closingCounts without j pinned closing)
+
+/--
+A walk from `queue`, as `search` walks with no closing key, to a node that lists one of `links`: each such walk, ending
+with the link and with the held task's node in `goal?`, goes to `accept`, and the first that it takes is the result.
+-/
+partial def searchLink [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) (allowSnapshots : Bool)
+    (links : List (Nat × Nat)) (accept : Found κ σ → m (Option (Found κ σ))) (queue : Array Node) (i : Nat)
+    (parents : Std.HashMap Node (Node × Witness κ σ)) (seen : Std.HashSet Node) : m (Option (Found κ σ)) := do
+  let some node := queue[i]? | return none
+  for (holder, held) in ← nodeLinks R node do
+    if links.contains (holder, held) && (← liveToken R holder).isSome then
+      if let some view ← liveToken R held then
+        let (nodes, witnesses) := unwind parents seen.size node [] [.hold holder held]
+        let toLink : Found κ σ := {
+          path := nodes.map (·.record), nodes, edges := witnesses
+          goal? := some {record := view.record, token? := some held}}
+        if let some found ← accept toLink then return some found
+  let es ← nodeEdges R node
+  match ← expand R blocked [] none allowSnapshots node es (queue, parents, seen) with
+  | .error _ => return none
+  | .ok (queue, parents, seen) => searchLink R blocked allowSnapshots links accept queue (i + 1) parents seen
+
+/--
+A cycle of `j` that is the check's own (`ownCycle`) when the first one that the check found is not: a walk from the
+joined record to a node that lists one of the check's links, the link, then a walk from the held task to a key at
+which the join closes; else a walk from the joined record that closes at a key from which `j` counts only through the
+check's own change. A shorter cycle through another fetch's pending edge can hide the check's own from the first
+search, and that fetch's own check reports only its own.
+-/
+def findOwnCycle [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) (f : Fresh) (j : Join κ)
+    (stack pinned : List κ) (life : JoinLife) : m (Option (Found κ σ)) := do
+  unless ← recordCounts R j.target do return none
+  let (closeAt, own?) ← closers R j stack
+  let allowSnapshots := life == .live
+  let start : Node := {record := j.target}
+  let accept : Found κ σ → m (Option (Found κ σ)) := fun toLink => do
+    let some held := toLink.goal? | return none
+    let some tail ← findFrom R blocked closeAt own? allowSnapshots none [held] | return none
+    let some closing := tail.closing? | return none
+    -- The held task's record is attributed to its holder, so its key is not on the cycle.
+    let found : Found κ σ := {
+      path := toLink.path ++ tail.path.drop 1, nodes := toLink.nodes ++ tail.nodes.drop 1
+      edges := toLink.edges ++ tail.edges, closing? := some closing}
+    return if (← ownCycle R blocked f j pinned allowSnapshots found closing) then some found else none
+  let seen : Std.HashSet Node := ({} : Std.HashSet Node).insert start
+  if let some found ← searchLink R blocked allowSnapshots (f.links ++ f.moved) accept #[start] 0 {} seen then
+    return some found
+  let without ← chainKeys (R.without f) j
+  let alone ← (← chainKeys R j).filterM fun k => do
+    return closeAt.contains k && !pinned.contains k && !without.contains k && !(← stackKeyCounts R j k)
+  if alone.isEmpty then return none
+  findFrom R blocked alone none allowSnapshots none [start]
+
+/--
+For a hold's, an inner job's or a move's check, `found` when it is the check's own (`ownCycle`), else such a cycle of
+`j` (`findOwnCycle`). A join that the check made count again (`Origin.forces`) counts only through its change, so
+each of its cycles is the check's.
+-/
+def holdCycle [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) (origin : Origin κ σ) (id : JoinId)
+    (j : Join κ) (stack pinned : List κ) (life : JoinLife) (found : Found κ σ) : m (Option (Found κ σ)) := do
+  let .fresh f := origin | return some found
+  if (f.links.isEmpty && f.moved.isEmpty) || origin.forces id then return some found
+  let some closing := found.closing? | return some found
+  if ← ownCycle R blocked f j pinned (life == .live) found closing then return some found
+  findOwnCycle R blocked f j stack pinned life
+
 /-- The joins that a check verifies, oldest first. -/
 def candidates [Monad m] (R : Readers m κ σ) (blocked : Std.HashSet Nat) :
     Origin κ σ → m (List JoinId)
@@ -1466,7 +1713,7 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ)
       let live := life == .live
       let seen := if live then missed else missedFallback
       if seen.contains first then continue
-      unless ← R.active j.target do continue
+      unless ← recordCounts R j.target do continue
       let (met, seen) ← reaches R blocked live origin.viaHolders
         (origin.goal R.snapId records tokens live) #[first] 0 (seen.insert first)
       if !met then
@@ -1474,6 +1721,7 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ)
         continue
     let (stack, pinned) ← joinStack R j (life == .fallback)
     let some found ← findCycle R blocked j stack life origin.newEdge? | continue
+    let some found ← holdCycle R blocked origin id j stack pinned life found | continue
     let some closing := found.closing? | continue
     let (retiredProgress, retired) ← retireEnded R p (found.path ++ (← closingRecords R pinned closing))
     if retired then return ← checkLoop R origin only? retiredProgress blocked id
@@ -1485,7 +1733,7 @@ partial def checkLoop [Monad m] (R : Readers m κ σ) (origin : Origin κ σ)
     if currentLife == .fallback && usesSnapshot found then return ← checkLoop R origin only? p blocked id
     let (currentStack, _) ← joinStack R j (currentLife == .fallback)
     if !currentStack.contains closing then return ← checkLoop R origin only? p blocked id
-    return (p, some (← cycleKeys R j currentStack found closing))
+    return (p, some (← cycleKeys R j currentStack found closing (currentLife == .fallback)))
   return (p, none)
 
 section Checks
@@ -1496,9 +1744,9 @@ public def checkFetchM
     (edges : RecId → n (List (Target κ σ × Option Nat))) (ended jobEnded : RecId → n Bool)
     (snapEnded : σ → n Bool) (snapId : σ → Nat) (snapTokens : σ → List Nat)
     (joinLife : JoinId → n JoinLife) (token : Nat → n (Option TokenView))
-    (source : RecId) (target : Target κ σ) : n (Outcome (Option (List κ))) := do
+    (source : RecId) (target : Target κ σ) (holdersByLife := true) : n (Outcome (Option (List κ))) := do
   unless ← activeM source do return {value := none}
-  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token
+  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token holdersByLife
   let (p, cycle?) ← (checkLoop R (.edge source target) none {} {}).run' {}
   return {value := cycle?, endedJoins := p.debit, finished := p.finished}
 
@@ -1511,12 +1759,29 @@ public def checkJoinsM
     (edges : RecId → n (List (Target κ σ × Option Nat))) (ended jobEnded : RecId → n Bool)
     (snapEnded : σ → n Bool) (snapId : σ → Nat) (snapTokens : σ → List Nat)
     (joinLife : JoinId → n JoinLife) (token : Nat → n (Option TokenView))
-    (only? : Option (List JoinId) := none) (fresh? : Option Fresh := none) :
+    (only? : Option (List JoinId) := none) (fresh? : Option Fresh := none) (holdersByLife := true) :
     n (Outcome (Option (List κ))) := do
-  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token
+  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token holdersByLife
   let origin : Origin κ σ := match fresh? with | some f => .fresh f | none => .all
   let (p, cycle?) ← (checkLoop R origin only? {} {}).run' {}
   return {value := cycle?, endedJoins := p.debit, finished := p.finished}
+
+/--
+The record and life that made each stack key's edge below the joined key: the owner in its present life, then each
+record's parent in the life that reserved that record.
+-/
+def stackLivesM (owner? : Option RecId) (count : Nat) : n (List (RecId × Nat)) := do
+  let some owner := owner? | return []
+  let mut out : Array (RecId × Nat) := #[]
+  let mut r := owner
+  let mut life := ((← TableStore.record? owner).map (·.life)).getD 0
+  for _ in List.range count do
+    let some record ← TableStore.record? r | break
+    out := out.push (r, life)
+    let some parent := record.parent? | break
+    life := record.parentLife
+    r := parent
+  return out.toList
 
 /--
 A rejection rolls back the caller's pending counter increment as well as any retired joins. The
@@ -1528,10 +1793,14 @@ public def joinM
     (snapEnded : σ → n Bool) (snapId : σ → Nat) (snapTokens : σ → List Nat)
     (joinLife : JoinId → n JoinLife) (token : Nat → n (Option TokenView))
     (target : RecId) (stack : List κ) (owner? : Option RecId)
-    (scope? : Option Nat := none) (outlivesOwner : Bool := false) :
+    (scope? : Option Nat := none) (outlivesOwner : Bool := false)
+    (stackLives? : Option (List (RecId × Nat)) := none) (holdersByLife := true) :
     n (Outcome (Except (List κ) JoinId)) := do
-  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token
-  let j : Join κ := {stack, target, owner?, scope?, outlivesOwner}
+  let R := checkReaders edges ended jobEnded snapEnded snapId snapTokens joinLife token holdersByLife
+  let stackLives ← match stackLives? with
+    | some given => pure given
+    | none => stackLivesM owner? (stack.length - 1)
+  let j : Join κ := {stack, target, owner?, scope?, outlivesOwner, stackLives}
   let (p, cycle?) ← (joinLoop R j {} {}).run' {}
   if let some keys := cycle? then
     return {value := .error keys, endedJoins := p.debit + 1, finished := p.finished}
