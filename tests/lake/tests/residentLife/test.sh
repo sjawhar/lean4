@@ -1086,7 +1086,9 @@ if resident_on; then
   assert_new
   test_cmd poll 5 files_gone "$old_prefix"
 
-  # idle + SIGSTOP: the 5 s welcome deadline must end in SIGKILL, cleanup and a new process.
+  # idle + SIGSTOP: the 5 s welcome deadline must end in SIGKILL, cleanup and a new process. Before the SIGKILL, the
+  # client's retire note reads the process's thread count and each thread that it records stopped, with its CPU ticks,
+  # and the age of the process's last line in the client log.
   enter stopped
   build -- P; want_exit 0; expect_resident "$RB_PID"
   OLD_BUILDER=$(builder_of "$RB_PID")
@@ -1096,6 +1098,14 @@ if resident_on; then
   start_build -- P
   test_cmd poll 15 not_running "$RB_PID"
   collect "$RB_PID"; want_exit 0
+  jq -se --argjson c "$RB_PID" --argjson p "$OLD_BUILDER" 'any(.[]; .clientPid == $c and any(.retired[]?;
+      .server.pid == $p and .why == "no-answer" and (.threads | type == "array" and length > 0
+        and all(.[]; (.state == "T" or .state == "t") and (.ticks | type == "number")))
+      and (.threadCount | type == "number") and .threadCount >= (.threads | length)
+      and (.lastLogAgeMs | type == "number")))' "$RLOG" >/dev/null ||
+    fail "stopped: no line of client $RB_PID notes its retire of process $OLD_BUILDER with its thread count, each" \
+      "thread that it records stopped with its ticks, and the age of the process's last log line:" \
+      "$(jq -c --argjson c "$RB_PID" 'select(.clientPid == $c)' "$RLOG")"
   assert_new
   wait_gone "$OLD_BUILDER" 3
   test_cmd poll 5 files_gone "$old_prefix"

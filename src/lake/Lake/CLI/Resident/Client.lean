@@ -286,6 +286,125 @@ def keyPartsNote (ctx : Ctx) (rec : Record) : BaseIO Json := do
   let .ok secret ← (IO.FS.readFile (secretFile ctx.secretRoot rec.id)).toBaseIO | return Json.null
   return keyPartsDiff process (ctx.key.partDigests secret.trimAscii.toString)
 
+/-- One thread of a process that gave no answer, as `/proc/<pid>/task/<tid>` gives it: its `tid`; from its `stat`, its
+`state` (field 3) and `ticks`, its user and system time in clock ticks (fields 14 and 15), which tell a busy thread from
+a blocked one where the kernel gives no `wchan` or `syscall` (as gVisor may); and its `wchan` and `syscall`, each file's
+text. A field is `unreadable` where its file cannot be read. -/
+def threadNote (task : FilePath) (tid : Nat) : BaseIO Json := do
+  let text? (name : String) : BaseIO (Option String) := do
+    return (← (IO.FS.readFile (task / name)).toBaseIO).toOption.map (·.trimAscii.toString)
+  let stat? ← text? "stat"
+  -- The command (field 2) may hold spaces and parentheses: the fields after its last `)`
+  let rest? : Option String := stat?.bind fun stat => (stat.splitOn ")").getLast?
+  let fields : Array String := match rest? with
+    | some rest => ((rest.trimAscii.toString.splitOn " ").filter fun (s : String) => !s.isEmpty).toArray
+    | none => #[]
+  let ticks? : Option Nat := do
+    return (← fields[11]?.bind String.toNat?) + (← fields[12]?.bind String.toNat?)
+  let unreadable := Json.str "unreadable"
+  return Json.mkObj [("tid", toJson tid), ("state", (fields[0]?.map Json.str).getD unreadable),
+    ("ticks", (ticks?.map toJson).getD unreadable), ("wchan", ((← text? "wchan").map Json.str).getD unreadable),
+    ("syscall", ((← text? "syscall").map Json.str).getD unreadable)]
+
+/-- The threads whose files a no-answer note reads (`threadNotes?`): the bound of those reads, which run under
+`pod.lock`. -/
+def maxNotedThreads : Nat := 64
+
+/-- The count of the threads of the process `pid` with start time `startTime`, and the `maxNotedThreads` of them with
+the lowest `tid`s (`threadNote`), the main thread first; `none` where its task directory cannot be read, or where `pid`
+names no process of that start time before or after the reads. -/
+def threadNotes? (pid startTime : Nat) : BaseIO (Option (Nat × Array Json)) := do
+  let same : BaseIO Bool := do return (← procInfo? pid).any (·.startTime == startTime)
+  unless ← same do return none
+  let task := FilePath.mk s!"/proc/{pid}/task"
+  let .ok entries ← task.readDir.toBaseIO | return none
+  let tids := (entries.filterMap fun (e : IO.FS.DirEntry) => e.fileName.toNat?).qsort (· < ·)
+  let notes ← (tids.extract 0 maxNotedThreads).mapM fun tid => threadNote (task / toString tid) tid
+  unless ← same do return none
+  return some (tids.size, notes)
+
+/-- The end of the file `path`, at most `cap` bytes, by one `lseek` to its end and one `pread`, so that the read's time
+does not grow with the file: the offset where the bytes start, and the bytes; no bytes where it cannot be read. The
+open is `O_NONBLOCK`, so that a FIFO's does not wait for a writer (its `lseek` then fails). No bytes off Linux and on an
+architecture other than x86-64, AArch64 and RISC-V, whose `O_NONBLOCK` and `O_CLOEXEC` values it uses. -/
+@[extern c inline "({
+%:if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv))
+  extern int open(const char *, int, ...); extern long lseek(int, long, int);
+  extern long pread(int, void *, unsigned long, long); extern int close(int);
+  lean_object * b_ = lean_alloc_sarray(1, 0, #2);
+  long o_ = 0;
+  int fd_ = open(lean_string_cstr(#1), 04000 | 02000000);
+  if (fd_ >= 0) {
+    long end_ = lseek(fd_, 0, 2);
+    if (end_ > 0) {
+      o_ = (unsigned long)end_ > #2 ? end_ - (long)#2 : 0;
+      long r_ = pread(fd_, lean_sarray_cptr(b_), (unsigned long)(end_ - o_), o_);
+      if (r_ > 0) lean_to_sarray(b_)->m_size = (size_t)r_;
+    }
+    close(fd_);
+  }
+%:else
+  lean_object * b_ = lean_alloc_sarray(1, 0, 0);
+  long o_ = 0;
+%:endif
+  lean_object * p_ = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(p_, 0, lean_box_uint64((uint64_t)o_));
+  lean_ctor_set(p_, 1, b_);
+  p_;
+})"]
+opaque readFileTail (path : @& String) (cap : USize) : BaseIO (UInt64 × ByteArray)
+
+/-- The bytes of the client log's end that a client reads for the process that gave no answer (`lastLogAgeMs?`): the
+bound of that read and of its parse, whatever the log's length. -/
+def logTailBytes : Nat := 65536
+
+/-- The lines of `bytes`, a file's bytes from offset `offset`, that end in a newline, each without it; less the first
+where `offset` is not 0, since it may begin within a line. -/
+def windowLines (offset : UInt64) (bytes : ByteArray) : Array ByteArray := Id.run do
+  let mut lines : Array ByteArray := #[]
+  let mut start := 0
+  let mut cut := offset != 0
+  for i in [0:bytes.size] do
+    if bytes[i]! == 10 then
+      if cut then
+        cut := false
+      else
+        lines := lines.push (bytes.extract start i)
+      start := i + 1
+  return lines
+
+/--
+The age at `now`, by the wall clock in milliseconds, of the newest line of the client log `log` that names the process of
+`rec` as its builder (`handled: resident` and its `builderPid`) and is no older than the process (`startedAt`), so that no
+line of an earlier process with the same pid counts. A start line's time is its `at`; an end line's is its `at`, its
+client's start, plus its `ms`. Only the complete lines of the log's last `logTailBytes` bytes are read; `none` where none
+of them names the process.
+-/
+def lastLogAgeMs? (log : FilePath) (rec : Record) (now : Nat) : BaseIO (Option Nat) := do
+  let (offset, bytes) ← readFileTail log.toString logTailBytes.toUSize
+  for line in (windowLines offset bytes).reverse do
+    let some j := parsePayload? line | continue
+    let builder := (j.getObjValAs? String "handled").toOption == some "resident" &&
+      (j.getObjValAs? Nat "builderPid").toOption == some rec.pid
+    unless builder do continue
+    let some atMs := (j.getObjValAs? Nat "at").toOption | continue
+    let t := atMs + (j.getObjValAs? Nat "ms").toOption.getD 0
+    if rec.startedAt ≤ t then return some (now - t)
+  return none
+
+/-- The fields of a retire's note for the process of `rec`, which gave its `hello` no answer, read before any signal
+can end it: `threadCount` and `threads` (`threadNotes?`, both `null` where it gives none) and `lastLogAgeMs`
+(`lastLogAgeMs?`, `null` where the client has no log). They tell a process that waits, for a lock or the kernel, from
+one that runs or has stopped. -/
+def noAnswerNote (ctx : Ctx) (rec : Record) : BaseIO (List (String × Json)) := do
+  let now ← wallMs
+  let age? ← match ctx.settings.logFile? (some ctx.dir) with
+    | some log => lastLogAgeMs? log rec now
+    | none => pure none
+  let threads? ← threadNotes? rec.pid rec.startTime
+  return [("threadCount", toJson (threads?.map Prod.fst)), ("threads", toJson (threads?.map Prod.snd)),
+    ("lastLogAgeMs", toJson age?)]
+
 /-- Waits up to `ms` milliseconds until every process of entry `e` has exited (`PodRecord.gone`). -/
 def awaitGone (e : PodRecord) (ms : Nat) : BaseIO Bool := do
   let gone ← pollFor ms 50 do
@@ -485,8 +604,9 @@ def sameWorkspace (ctx : Ctx) (e : PodRecord) : IO Step := do
   -- It runs and holds its lock but does not answer: a `SIGKILL` would end the build of another
   -- client that it may run
   | .noAnswer =>
+    let note ← noAnswerNote ctx rec
     let sig? := if (← buildsNothing e) then some "9" else none
-    return .awaitExit #[← retire ctx e sig? "no-answer"]
+    return .awaitExit #[← retire ctx e sig? "no-answer" note]
 
 /--
 The look at the pod registry under `pod.lock`. A reservation before its deadline, an admitted
