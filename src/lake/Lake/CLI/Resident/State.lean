@@ -419,7 +419,7 @@ public def backgroundGlobals : Array (Name × BackgroundClass) :=
     | _ => none)
 
 /-- How a Lake definition that changes a name in a directory before the link record's check (`linkCarryCheck`) stands
-to that check (`residentInventory`'s `carryTriggers`). -/
+to that check. -/
 public inductive WriteClass where
   /-- It runs only after a trigger in each of its callers in a build: each caller that calls it before the check
   changes a name through it. -/
