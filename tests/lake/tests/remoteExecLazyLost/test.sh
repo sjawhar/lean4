@@ -669,7 +669,9 @@ eager_cutoff_case() (
 )
 row eager_cutoff_case
 
-# An eager and a lazy replay must each rehash changed C bytes before deciding whether its object is current.
+# An eager and a lazy replay that read T.A's C file, rewritten in place with its timestamp kept, under `--rehash` never
+# replay its other bytes: the file goes and T.A compiles (`Module.outputsAtRest`), here on this machine, as the service
+# is unreachable. The compile writes the C file's bytes again, so the object, current for them, stays the seed's.
 rehash_case() (
   local name=$1 tree=$W/$1
   export LAKE_REMOTE_EXEC_LAZY=$2 LAKE_ARTIFACT_CACHE=false
@@ -682,19 +684,20 @@ rehash_case() (
   # come too: beside the edited C file, a held output makes the replay fetch it, which fails offline and compiles T.A.
   service_at "$name-c" "$tree" build +T.A:c +T.A:olean +T.A:ilean
   test_exp -f "$c"
-  # Replace the read-only output. Keep its timestamp so only the changed bytes can invalidate the object.
+  test_cmd cp "$c" "$W/$name-original.c"
+  # Replace the read-only output. Keep its timestamp so only the changed bytes tell it from the trace's.
   test_cmd cp "$c" "$c.edited"
   test_cmd chmod u+w "$c.edited"
   printf '\nint lake_rehash_probe = 1;\n' >> "$c.edited"
   test_cmd touch -r "$c" "$c.edited"
   test_cmd mv "$c.edited" "$c"
-  # Force a local C compile so that promotion cannot overwrite the edited C.
   FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local \
     service_at "$name-read" "$tree" build --rehash +T.A:c.o.export
-  test_cmd_eq 'local-cache T.A' remote_results "$name-read"
-  test_exp -f "$obj"
-  test_cmd_fails cmp -s "$obj" "$W/$name-original.o"
-  match_text 'int lake_rehash_probe = 1;' "$c"
+  match_text "T.A: its output '$c' does not hold the bytes its trace records; removed it, so the module compiles" \
+    <(cat "$W/$name-read.stdout" "$W/$name-read.stderr")
+  test_cmd_eq 'local T.A' remote_results "$name-read"
+  test_cmd cmp "$c" "$W/$name-original.c"
+  test_cmd cmp "$obj" "$W/$name-original.o"
 )
 row rehash_case eager-rehash 0
 row rehash_case lazy-rehash 1
