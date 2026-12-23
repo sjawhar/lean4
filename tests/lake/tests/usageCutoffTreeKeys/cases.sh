@@ -40,3 +40,11 @@ export LAKE_USAGE_CUTOFF_TRACE=1
 # c-index (1) and (7) of LINUX-4034 (SIFT): the covered cases of the removal controls (../usageCutoffRemovalControls)
 SLICED_CASES+=" tk_inst_none_hit tk_grind_seen tk_rr_keyed tk_rr_bykey tk_rr_erased tk_rr_unfold tk_rr_letunfold
   tk_grind_reinsert tk_grind_param"
+# the covering cases of the keyed readers the widened scan found untested (`tk_cov_*`)
+SLICED_CASES+=" tk_cov_erase_hit tk_cov_erase_other tk_cov_simpa_hit tk_cov_simpa_other tk_cov_simpa_bang_hit
+  tk_cov_simpa_bang_other tk_cov_conv_simp_hit tk_cov_conv_simp_other tk_cov_conv_simptrace_hit tk_cov_conv_dsimp_hit
+  tk_cov_conv_dsimp_other tk_cov_conv_dsimptrace_hit tk_cov_simp_all_trace_hit tk_cov_simp_all_trace_other
+  tk_cov_simp_set_whole tk_cov_lia_hit tk_cov_lia_other tk_cov_cutsat_hit tk_cov_cutsat_other tk_cov_grind_erase_hit
+  tk_cov_grind_erase_other tk_cov_grind_erasecases_hit tk_cov_grind_erasecases_other tk_cov_grind_funcc_hit
+  tk_cov_grind_funcc_other tk_cov_grind_ext_hit tk_cov_grind_ext_other tk_cov_bvdecide_trace_hit
+  tk_cov_bvdecide_trace_other tk_cov_grind_trace_whole"
