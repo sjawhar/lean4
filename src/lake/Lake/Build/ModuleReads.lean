@@ -212,6 +212,11 @@ public structure ReadInputs where
   raw : Std.HashSet String := {}
   /-- The files of the library's `needs` that were absent when Lake took the key, which a failed lookup observes. -/
   absent : Std.HashSet String := {}
+  /--
+  The variables of the compile's environment whose value its key holds (`Lake.keyedEnvNames`): a read of one is keyed,
+  and so is a read of a variable the fixed environment left unset.
+  -/
+  keyedEnv : Std.HashSet String := {}
   imports : Std.HashMap String (Option (String × String × String)) := {}
   /-- The hash Lake holds for each import artifact of `imports` whose identity it knows. -/
   importHashes : Std.HashMap String Hash := {}
@@ -440,6 +445,16 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
   for r in reads do
     let (spelling, op, phases, state, dev, ino, created, read) :=
       (r[0]!, r[1]!, r[2]!, r[3]!, r[4]!, r[5]!, r[6]!, r[7]!)
+    -- The process's environment and working directory (`lean_io_record_name`), which name no path: a variable is
+    -- keyed where the key holds its value or the fixed environment left it unset; the working directory and the whole
+    -- environment name the tree's own paths (the working directory, `LEAN_PATH`), so they never are
+    if op == "getenv" then
+      unless state == "unset" || inp.keyedEnv.contains spelling do
+        if first?.isNone then first? := some (spelling, op)
+      continue
+    if op == "cwd" || op == "environ" then
+      if first?.isNone then first? := some (spelling, op)
+      continue
     let p? := normalizePath spelling
     let id := (dev, ino)
     let inScratchDir := (p?.map fun p => scratchDirs.contains (parentOf p) &&
@@ -634,7 +649,8 @@ reading them. The check of the writer (`LAKE_READS_CHECK`) takes every name too,
 or a name of a `plain` request is not in normal form.
 -/
 public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs : Array String) (sysroot : String)
-    (cutoff : Bool) (notRaw : Array String := #[]) (plain := false) : IO ModuleReads := do
+    (cutoff : Bool) (keyedEnv : Std.HashSet String) (notRaw : Array String := #[]) (plain := false) :
+    IO ModuleReads := do
   let some j ← readRecordJson? file | return .unknown
   let .ok (cwd : String) := j.getObjValAs? String "cwd" | return .unknown
   let root := normalizePath (FilePath.mk cwd)
@@ -678,7 +694,7 @@ public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs
       outputDirs := outs.foldl (init := {}) fun s o => if some (parentOf o) == root then s else s.insert (parentOf o)
       ranFrom := #[sysroot, sysroot / "lib" / "lean"].filterMap normalizePath
       identity := false
-      cutoff }
+      cutoff, keyedEnv }
   unless check do return (← ModuleReads.classify j (inputs named?)).reads
   let inp := inputs none
   let v ← ModuleReads.classify j inp

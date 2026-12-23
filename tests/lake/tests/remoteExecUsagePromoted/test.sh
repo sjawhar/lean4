@@ -5,19 +5,22 @@ source ../remoteExec/usage-cutoff.sh
 
 # A and I finish locally. W brings the service back during its own local compile (the test holds it from outside),
 # so M's service request has to promote A, I and W instead of reusing their local files.
-# A's value is 1 when it compiles in the main tree, `$W/remote` (its local compile), and 2 anywhere else: on the
-# service, in its action's input root, and in the reference tree, which a local compile must match. It tells them apart
-# by its working directory, which the read record does not hold, so it keeps its key (LINUX-2693: an observation such as
-# probing the outage file would leave it with no key). The outage's down file is the fake's signal, not A's input.
+# A's value is 1 when it compiles locally and 2 on the service. It tells them apart by `LAKE_TEST_PROMOTION_SIDE`, a
+# variable `LAKE_LEAN_ENV` names, so its value (`local`) is in the key and A keeps its key; the fake service runs every
+# action with `service` in its place (`FAKE_ACTION_ENV`), as a service whose outputs differ from a local compile's
+# under the same key. A read of anything the key does not hold (the working directory, or probing the outage file)
+# would leave A with no key (LINUX-2693). The outage's down file is the fake's signal, not A's input.
+export LAKE_LEAN_ENV=LAKE_TEST_PROMOTION_SIDE LAKE_TEST_PROMOTION_SIDE=local
+export FAKE_ACTION_ENV=LAKE_TEST_PROMOTION_SIDE=service
 outage=$(mktemp -d /tmp/lake-promoted.XXXXXX)
 make_promotion() {
   make_pkg "$1"
   cat > "$1/T/A.lean" <<LEAN
 import Lean
-/-! A dependency with intentionally different local and service outputs: 1 when it compiles in the main tree, 2
-elsewhere (see the top of the test). -/
+/-! A dependency with intentionally different local and service outputs: 1 when it compiles locally, 2 on the
+service (see the top of the test). -/
 elab "promotionValue" : term => do
-  let localBuild := (← IO.currentDir) == System.FilePath.mk "$W/remote"
+  let localBuild := (← IO.getEnv "LAKE_TEST_PROMOTION_SIDE") != some "service"
   return Lean.mkNatLit (if localBuild then 1 else 2)
 def a : Nat := promotionValue
 LEAN
@@ -84,10 +87,11 @@ test_exp "$(dep_hash "$before/I.trace")" = "$("$PYTHON" -c 'import json,sys; pri
 test_exp "$(dep_hash "$before/I.trace")" != "$(dep_hash "$tree/$OUT/I.trace")"
 check_record_tree promote "$tree" "$LAKE_CACHE_DIR" promotion promote "${inventory[@]}"
 
-# Without the outage variable a local compile reads the same values as the service did.
+# A build on the service from the start, with no outage, writes the same records as the promotion did.
 make_promotion "$W/reference"
-LAKE_CACHE_DIR="$W/reference-cache" build_at reference "$W/reference" T.M:elabArts
-check_record_tree reference "$W/reference" "$W/reference-cache" index - "${inventory[@]}"
+LAKE_CACHE_DIR="$W/reference-cache" FAKE_CAS="$W/reference-cas" remote_build reference "$W/reference" T.M:elabArts
+FAKE_CAS="$W/reference-cas" check_record_tree reference "$W/reference" "$W/reference-cache" index reference \
+  "${inventory[@]}"
 compare_record_trees promote "$tree" reference "$W/reference" "${inventory[@]}"
 
 # B was compiled on the service, then compiled here against A's rebuilt output: during the outage B's records, which
@@ -98,13 +102,12 @@ write_recovery_a() {
     write_a "$2" "$3"
     return
   fi
-  # the path of the arm's outage file (`check_recovery_keep`), which a compile reads instead of Lake's environment
-  cat > "$2/T/A.lean" <<LEAN
+  cat > "$2/T/A.lean" <<'LEAN'
 import Lean
-/-! This import can export a different constant after promotion: a local compile runs in the tree, a service compile
-in the action's input root (the working directory is no observation the read record holds). -/
+/-! This import can export a different constant after promotion: 1 in a local compile, 2 in a service compile, by
+the keyed `LAKE_TEST_PROMOTION_SIDE` (see the top of the test). -/
 elab "valueAfterRecovery" : term => do
-  let localBuild := (← IO.currentDir) == System.FilePath.mk "$2"
+  let localBuild := (← IO.getEnv "LAKE_TEST_PROMOTION_SIDE") != some "service"
   return Lean.mkNatLit (if localBuild then 1 else 2)
 LEAN
   printf 'def a : Nat := %s\n' "$3" >> "$2/T/A.lean"

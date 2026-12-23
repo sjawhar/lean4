@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lake.Util.Log
+public import Std.Data.HashSet
 import Lake.Util.Proc
 import Lake.Util.FilePath
 import Lake.Util.IO
@@ -166,6 +167,11 @@ public def ccEnv : BaseIO (Array (String × String)) := do
   let names := names.qsort (fun a b => compare a b == .lt) |>.toList.eraseDups.toArray
   names.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
 
+/-- The usage recorders' test-only switches (`usageTestEnv`). -/
+public def usageTestVars : Array String :=
+  #["LEAN_USAGE_HEAP_RESERVE_TEST", "LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST", "LEAN_USAGE_HEAP_COMPILE_HEAP_TEST",
+    "LEAN_USAGE_SEALED_DROP_TEST"]
+
 /--
 The variables of Lean's runtime and frontend that change what a compile does or writes, which a compile inherited
 before Lake fixed its environment: a panic aborts the compile (`LEAN_ABORT_ON_PANIC`, `src/runtime/object.cpp`; the
@@ -196,8 +202,16 @@ name the failed reservation, never kept, and the third makes the recorders work 
 the seal's (`LEAN_USAGE_SEALED_DROP_TEST`, `Lean.ModuleUsage.sealedDropTest`) leaves readers out of the record.
 -/
 public def usageTestEnv : BaseIO (Array (String × String)) :=
-  #["LEAN_USAGE_HEAP_RESERVE_TEST", "LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST", "LEAN_USAGE_HEAP_COMPILE_HEAP_TEST",
-    "LEAN_USAGE_SEALED_DROP_TEST"].filterMapM fun name => return (← IO.getEnv name).map (name, ·)
+  usageTestVars.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
+
+/--
+The variables of a compile's environment whose value its key holds, or stands for: `PATH` (Lake's own, a constant of
+the machine), those `leanEnv` names (`LAKE_LEAN_ENV`), and Lean's runtime variables and the usage recorders' test
+switches (`leanRuntimeVars`, `usageTestVars`), each in the key when set. A compile's read of any other variable is keyed
+only where the fixed environment left it unset (`Lake.ModuleReads.classify`): `LEAN_PATH` names the tree's own paths.
+-/
+public def keyedEnvNames (leanEnv : Array (String × String)) : Std.HashSet String :=
+  (#["PATH"] ++ leanEnv.map (·.1) ++ leanRuntimeVars ++ usageTestVars).foldl (·.insert ·) {}
 
 /--
 `args` with the environment of a native compile or link, and of the C compiler's identity probe (`Lake.CcIdentity`),

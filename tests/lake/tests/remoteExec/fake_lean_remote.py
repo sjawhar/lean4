@@ -107,6 +107,9 @@ Knobs, all through the environment:
                       the native bridge's short read (`short read: 23 of 723 bytes`)
   FAKE_WRONG_OUTPUT_DIGEST `TARGET:KIND`: report a wrong digest for that target's successful output
                       with extension `KIND`, but materialize its original bytes on this connection
+  FAKE_ACTION_ENV     `NAME=VALUE`, comma-separated: every action runs with these variables set over the
+                      request's `env`, which its key still holds, as a service whose machine differs from the
+                      client's (a test of outputs that differ between a local compile and the service's)
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
   FAKE_INPUT_BARRIER  file prefix: mark <prefix>.ready before reading inputs, wait for <prefix>.go
   FAKE_INPUT_BARRIER_TARGET  if set, restrict the input barrier to this target
@@ -608,7 +611,11 @@ def run_action(p):
         staged = tree_bytes(root) if enforce else 0
         check_gone()
         started = time.time()
-        proc = subprocess.Popen(p["argv"], cwd=root, env=dict(p.get("env") or {}),
+        env = dict(p.get("env") or {})
+        for item in filter(None, (os.environ.get("FAKE_ACTION_ENV") or "").split(",")):
+            name, _, value = item.partition("=")
+            env[name] = value
+        proc = subprocess.Popen(p["argv"], cwd=root, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         deadline = time.monotonic() + p.get("timeoutSecs", DEFAULT_TIMEOUT_S) if enforce else None
         while True:

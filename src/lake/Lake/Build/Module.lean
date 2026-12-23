@@ -2223,7 +2223,8 @@ def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleRea
   -- The files whose raw bytes the key holds: the request's names but its declared outputs, the source's names and the
   -- imports' artifacts (keyed as imports: with the usage cutoff on, by their usage only)
   let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile (handed.names.map (·.1)) handed.imports handed.outputs
-    handed.sysroot handed.cutoff (notRaw := handed.outputs ++ handed.sources ++ handed.imports) (plain := handed.plain)
+    handed.sysroot handed.cutoff (keyedEnvNames (← getLakeEnv).leanEnv)
+    (notRaw := handed.outputs ++ handed.sources ++ handed.imports) (plain := handed.plain)
   removeFileIfExists mod.serviceReadsFile
   -- As for a local compile (`Module.buildLean`): the first observation the key does not determine, by its spelling
   if let some (p, op) := reads.first? then
@@ -2915,7 +2916,8 @@ def Module.buildLean
       let listings := presetup.neededListings.foldl (init := {}) fun m (d, names?) => m.insert (abs d) names?
       let inputs : ReadInputs := {
         raw := rawFiles.foldl (·.insert ·) {}, absent, imports, importHashes, roots, stage := some (abs stage),
-        stageId := some stageId, cutoff := usage, ranFrom, listings}
+        stageId := some stageId, cutoff := usage, ranFrom, listings,
+        keyedEnv := keyedEnvNames (← getLakeEnv).leanEnv}
       -- Test hooks, which only wait, so neither hides an observation nor enters the key: with `LAKE_TEST_HOLD_DIR`, a
       -- module whose `<dir>/<module>.hold` exists has its compile held in its build slot before `lean` starts (Lake
       -- writes `<dir>/<module>.started` and waits for `<dir>/<module>.go`); `LAKE_TEST_HOLD_AFTER` goes to `lean` as
