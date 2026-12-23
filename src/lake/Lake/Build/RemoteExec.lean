@@ -1070,8 +1070,7 @@ public def leaveRunError (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (w
   let msg := s!"the build service's run of {target} failed: {e.message}"
   if e.code == .unavailable then
     remoteUnavailable s outcome why pos epoch msg
-  -- These answers say the service ran the action and it failed there (contract C5.1).
-  if e.code == .oom || e.code == .timeout || e.code == .diskLimit then
+  if e.code.ranAndFailed then
     count false
   outcome.set (.ofError e)
   error msg
