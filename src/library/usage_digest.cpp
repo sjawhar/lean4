@@ -2708,4 +2708,56 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_names(uint8 symbols) {
     lock_guard<mutex> lock(g_reads_mutex);
     return tree_hash_array(symbols == 2 ? *g_tree_whole : symbols ? *g_tree_symbols : *g_tree_names);
 }
+
+/* The removal controls of the index keys (LINUX-4034, tests/lake/tests/usageCutoffRemovalControls), test switches read
+once at startup. `LEAN_USAGE_TREE_RULE_OFF_TEST=1`, `LEAN_USAGE_TREE_SHAPE_OFF_TEST=1` and
+`LEAN_USAGE_TREE_SELF_CHECK_OFF_TEST=1` each take one layer of a keyed read's decision out, in the writer and in Lake's
+decision alike (`Lean.ModuleUsage.treeLayerOffTest`): layer 0 the selection rule, 1 the shape digest, 2 the writer's own
+check. `LEAN_USAGE_READ_RECORD_OFF_TEST=<reader>[,<reader>...]` makes each reader it names record nothing of what it
+reads (`Lean.readRecordOffTest`); a name it does not know stops the process. */
+namespace {
+char const * const g_tree_layer_switches[] = {
+    "LEAN_USAGE_TREE_RULE_OFF_TEST", "LEAN_USAGE_TREE_SHAPE_OFF_TEST", "LEAN_USAGE_TREE_SELF_CHECK_OFF_TEST"};
+uint8_t const g_tree_layer_off_test = [] {
+    uint8_t bits = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        char const * v = std::getenv(g_tree_layer_switches[i]);
+        if (v != nullptr && v[0] == '1' && v[1] == 0) bits |= static_cast<uint8_t>(1u << i);
+    }
+    return bits;
+}();
+// The readers of `LEAN_USAGE_READ_RECORD_OFF_TEST`, in the order of their numbers (`Lean.readRecordOffTest`).
+char const * const g_read_record_readers[] = {
+    "getMatchingSimpTheorems", "isErased", "isDeclToUnfold", "isLetDeclToUnfold", "getGlobalInstancesByKey"};
+uint32_t const g_read_record_off_test = [] {
+    char const * v = std::getenv("LEAN_USAGE_READ_RECORD_OFF_TEST");
+    uint32_t bits = 0;
+    if (v == nullptr) return bits;
+    char const * p = v;
+    while (*p != 0) {
+        char const * end = std::strchr(p, ',');
+        size_t len = end ? static_cast<size_t>(end - p) : std::strlen(p);
+        bool known = false;
+        for (unsigned i = 0; i < sizeof(g_read_record_readers) / sizeof(g_read_record_readers[0]); ++i) {
+            if (std::strlen(g_read_record_readers[i]) == len && std::strncmp(g_read_record_readers[i], p, len) == 0) {
+                bits |= 1u << i;
+                known = true;
+            }
+        }
+        if (!known) {
+            std::fprintf(stderr, "LEAN_USAGE_READ_RECORD_OFF_TEST: unknown reader '%.*s'\n", static_cast<int>(len), p);
+            std::abort();
+        }
+        p += len;
+        if (*p == ',') ++p;
+    }
+    return bits;
+}();
+}
+extern "C" LEAN_EXPORT uint8 lean_usage_tree_layer_off_test(uint8 layer) {
+    return layer < 8 && ((g_tree_layer_off_test >> layer) & 1);
+}
+extern "C" LEAN_EXPORT uint8 lean_usage_read_record_off_test(uint8 reader) {
+    return reader < 32 && ((g_read_record_off_test >> reader) & 1);
+}
 }
