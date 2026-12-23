@@ -1128,8 +1128,6 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         let pinnedIdx := nodes[i]!.pins.map (index[·.1]!)
         let orderPins := (edgePins[i]?).getD #[]
         let fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x || orderPins.any (·.1 == x)
-        -- An import listed twice would leave with both its places, which the order shortcut below does not model
-        let distinct := (imps.foldl (·.set ·) (Bits.zeros n)).count == imps.size
         if frozenWhy?.isNone then
           -- Each other import, from the last to the first, against the imports still kept (against all the original
           -- ones for the removal control): dropped when the rest still reaches `req` and keeps `i`'s discovery order.
@@ -1157,7 +1155,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
               continue
             -- Lean skips a header import that the imports before it already reached, so dropping such an import
             -- leaves the discovery order as it is: no order to compute
-            if distinct && pre[j]!.get x then
+            if pre[j]!.get x then
               final := final.filter (· != x)
               continue
             let base := match judge with
@@ -1222,38 +1220,55 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
           (.of nodes[i]!.name s!"internal: no proposed import of it reaches {nodes[r]!.name}, which it needs")
     -- The order check: each legacy module that the plan changes, or whose closure holds one, keeps the discovery order
     -- of every module it still reaches. A dropped import that is, or reaches, one of the first two modules out of place
-    -- is pinned, and the plan made again; each round pins at least one more import, so the rounds end.
+    -- is pinned, and the plan made again; each round pins at least one more import, so the rounds end. Each pin is
+    -- applied at once to the finals that the checks read (`cur`: the import back in its place, as the next round's
+    -- plan keeps it), and the module's order is checked again: one round pins the culprits of every misplacement of
+    -- an order, one after another, not only of the first (at 56k modules, a round per misplacement made the rounds
+    -- of a tree many, one pin each). The next round makes the plan again with all of them and checks every order
     let changed : Array Bool := (Array.range n).map fun j => finals[j]!.size != deps[j]!.size
     unless changed.any id do break
     stage s!"round {round}: order check" n
     let changedBits := (Array.range n).foldl (init := Bits.zeros n) fun b j => if changed[j]! then b.set j else b
     let mut pinCount := 0
+    let mut cur := finals
     for j in [0:n] do
       step j
       unless isLegacy j && (changed[j]! || clo[j]!.meets changedBits) do continue
       if !beforeOrders.contains j then
         beforeOrders := beforeOrders.insert j (discovery (deps[·]!) deps[j]!)
       let before := beforeOrders[j]!
-      let after := discovery (finals[·]!) finals[j]!
-      if keepsOrder before after then continue
-      let staying := after.foldl (·.set ·) (Bits.zeros n)
-      let bf := before.filter staying.get
-      let first := ((List.range (max bf.size after.size)).find? fun k => bf[k]? != after[k]?).getD 0
-      let moved := #[bf[first]?, after[first]?].filterMap id
       let inClosure := (clo[j]!.set j).toArrayDesc.filter (changed[·]!)
-      let dropped (k : Nat) : Array Nat := deps[k]!.filter (!finals[k]!.contains ·)
-      let mut culprits : Array (Nat × Nat) := #[]
-      for k in inClosure do
-        for x in dropped k do
-          if moved.any fun p => x == p || clo[x]!.get p then culprits := culprits.push (k, x)
-      if culprits.isEmpty then
-        for k in inClosure do
-          for x in dropped k do culprits := culprits.push (k, x)
-      for (k, x) in culprits do
-        let ps := (edgePins[k]?).getD #[]
-        unless ps.any (·.1 == x) do
-          edgePins := edgePins.insert k (ps.push (x, j))
-          pinCount := pinCount + 1
+      -- The imports dropped in the closure's changed modules that are still out of `cur`, listed at the first
+      -- misplacement; each pass pins, and puts back, at least one of them, so the passes end
+      let mut pending? : Option (Array (Nat × Nat)) := none
+      repeat
+        let after := discovery (cur[·]!) cur[j]!
+        if keepsOrder before after then break
+        let staying := after.foldl (·.set ·) (Bits.zeros n)
+        let bf := before.filter staying.get
+        let first := ((List.range (max bf.size after.size)).find? fun k => bf[k]? != after[k]?).getD 0
+        let moved := #[bf[first]?, after[first]?].filterMap id
+        let pending : Array (Nat × Nat) := match pending? with
+          | some o => o
+          | none => inClosure.foldl (init := #[]) fun acc k =>
+            let kept : Std.HashSet Nat := cur[k]!.foldl (·.insert ·) {}
+            (deps[k]!.filter (!kept.contains ·)).foldl (fun acc x => acc.push (k, x)) acc
+        let mut culprits := pending.filter fun (_, x) => moved.any fun p => x == p || clo[x]!.get p
+        if culprits.isEmpty then culprits := pending
+        if culprits.isEmpty then break
+        let back : Std.HashSet (Nat × Nat) := culprits.foldl (·.insert ·) {}
+        pending? := some (pending.filter (!back.contains ·))
+        let mut touched : Std.HashMap Nat (Array Nat) := {}
+        for (k, x) in culprits do
+          let ps := (edgePins[k]?).getD #[]
+          unless ps.any (·.1 == x) do
+            edgePins := edgePins.insert k (ps.push (x, j))
+            pinCount := pinCount + 1
+          touched := touched.insert k (((touched[k]?).getD #[]).push x)
+        -- Each such module's imports in header order, those pinned back in their places
+        for (k, xs) in touched do
+          let keep : Std.HashSet Nat := xs.foldl (·.insert ·) (cur[k]!.foldl (·.insert ·) {})
+          cur := cur.set! k (deps[k]!.filter keep.contains)
     if let some p := prog? then p.line s!"round {round}: the order check pinned {pinCount} imports"
     if pinCount == 0 then break
   -- Every need again, in the graph of the plain removals, whose strict closures are `clo1`
@@ -2313,14 +2328,56 @@ def importersUp (importers : Std.HashMap Name (Array Name)) (e : Name) : Std.Has
       todo := todo ++ ((importers[m]?).getD #[])
   return seen
 
+/-- For each module of the import graph `g` (each module's imports), the modules of `tracked` that import it,
+directly or not, as a set over `tracked`'s indices: one pass over `g`, importers before their imports, each module
+giving its set and itself to its imports, in place of one walk up the graph from each module asked about. -/
+def trackedImporters (g : Std.HashMap Name (Array Name)) (tracked : Array Name) : Std.HashMap Name Bits := Id.run do
+  let t := tracked.size
+  let mut tIdx : Std.HashMap Name Nat := {}
+  for h : k in [0:t] do tIdx := tIdx.insert tracked[k] k
+  -- Imports first (a walk of each module's imports, each module after them), then taken from the last
+  let mut state : Std.HashMap Name Bool := {}
+  let mut order : Array Name := #[]
+  for (s, _) in g do
+    if state.contains s then continue
+    state := state.insert s false
+    let mut stack : Array (Name × Nat) := #[(s, 0)]
+    while !stack.isEmpty do
+      let (v, k) := stack.back!
+      let imps := (g[v]?).getD #[]
+      if k < imps.size then
+        stack := stack.set! (stack.size - 1) (v, k + 1)
+        let w := imps[k]!
+        unless state.contains w do
+          state := state.insert w false
+          stack := stack.push (w, 0)
+      else
+        stack := stack.pop
+        order := order.push v
+  let mut ups : Std.HashMap Name Bits := {}
+  let mut j := order.size
+  while j > 0 do
+    j := j - 1
+    let v := order[j]!
+    let mine := (ups[v]?).getD (Bits.zeros t)
+    let give := match tIdx[v]? with
+      | some k => mine.set k
+      | none => mine
+    for w in (g[v]?).getD #[] do
+      ups := ups.insert w (((ups[w]?).getD (Bits.zeros t)).union give)
+  return ups
+
+/-- The members of `s` among `tracked`, `s` a set over `tracked`'s indices (`trackedImporters`). -/
+def Bits.namesIn (s : Bits) (tracked : Array Name) : Std.HashSet Name :=
+  s.toArrayDesc.foldl (fun acc k => acc.insert tracked[k]!) {}
+
 /-- A CI import graph (`lean-closure-graph/2`, as machcsl's CI inventory writes it): its path and digest, how many
-modules it has, each module's imports, and the importers made from those. -/
+modules it has, and each module's imports. -/
 structure CiGraph where
   path : FilePath
   digest : String
   modules : Nat
   imports : Std.HashMap Name (Array Name)
-  importers : Std.HashMap Name (Array Name)
 
 /-- Whether the graph holds the module `m`. -/
 def CiGraph.holds (g : CiGraph) (m : Name) : Bool := g.imports.contains m
@@ -2373,7 +2430,8 @@ def readRoots (path : FilePath) : IO (String × Array String × Array Name) := d
 
 /-- The CI graph `path`: `{"schema": "lean-closure-graph/2", "modules": {module: [import, ...]}}`, each name as
 `Name.toString` writes it; anything else is refused, and so are two keys that name one module (`T.Top` and
-`T.«Top»`). Its importers are made from the imports read, so that every check and every lookup reads one graph. -/
+`T.«Top»`). Every check and every lookup reads its imports, one graph (`trackedImporters` takes its importers from
+them). -/
 def readCiGraph (path : FilePath) : IO CiGraph := do
   let bytes ← IO.FS.readBinFile path
   let bad (why : String) := IO.userError s!"the `--roots-graph` {path} is not a `lean-closure-graph/2` graph: {why}"
@@ -2397,10 +2455,7 @@ def readCiGraph (path : FilePath) : IO CiGraph := do
       let some im := nameOfString? s | throw (bad s!"`{s}`, an import of {k}, is not a module name")
       pure im
     imports := imports.insert m out
-  return { path, digest := fileDigestOf bytes, modules := entries.size, imports, importers := reverseIndex imports }
-
-/-- The importers of `e` in the CI graph `g`, directly or not. -/
-def CiGraph.importersOf (g : CiGraph) (e : Name) : Std.HashSet Name := importersUp g.importers e
+  return { path, digest := fileDigestOf bytes, modules := entries.size, imports }
 
 /-! ## The progress and the seal of a `verify` run (`INTERFACE.md`, section `verify`, Progress and the record) -/
 
@@ -2836,8 +2891,23 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     -- modules that import `e` are listed themselves, and a module's own library would list every edited module
     for d in opaqueDependents ws sc custom do
       rootsOpaque := rootsOpaque.insert d.kind ((rootsOpaque[d.kind]?).getD 0 + 1)
+    -- The importers that count, found in one pass over each graph (`trackedImporters`), not by a walk up from each
+    -- edited module: in the workspace's graph, its modules outside the closure and the executables' roots (what
+    -- `outsideDependents` reads of `ups`); in each CI graph, its modules outside the closure
+    let noNames : Array Name := #[]
+    let exeRoots := ws.packages.foldl (init := noNames) fun acc pkg =>
+      pkg.leanExes.foldl (fun acc exe => acc.push exe.root.name) acc
+    let wsTracked := (graph0.fold (init := noNames) fun acc k _ =>
+      if sc.modules.contains k then acc else acc.push k) ++ exeRoots.filter (sc.modules.contains ·)
+    let wsUps := trackedImporters graph0 wsTracked
+    let ciUps : Array (FilePath × Array Name × Std.HashMap Name Bits) := rr.graphs.map fun g =>
+      let tracked := g.imports.fold (init := noNames) fun acc k _ =>
+        if sc.modules.contains k then acc else acc.push k
+      (g.path, tracked, trackedImporters g.imports tracked)
     for e in editedReport do
-      let ups := importersUp importers0 e
+      let ups : Std.HashSet Name := match wsUps[e]? with
+        | some s => s.namesIn wsTracked
+        | none => {}
       -- A generated module no root reaches has unknown imports, so it may import `e`: it counts as outside (`unread`)
       let unreadOut := if sc.modules.contains e then unread.filter (!sc.modules.contains ·) else #[]
       let unreadDep (m : Name) : Dependent :=
@@ -2848,11 +2918,14 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       let held := rr.graphs.any (·.holds e)
       let mut ciOut : Array (Name × FilePath) := #[]
       let mut ciSeen : Std.HashSet Name := {}
-      for g in rr.graphs do
-        for m in ((g.importersOf e).toArray.filter (!sc.modules.contains ·)).qsort nameLt do
+      for (path, tracked, gUps) in ciUps do
+        let found : Std.HashSet Name := match gUps[e]? with
+          | some s => s.namesIn tracked
+          | none => {}
+        for m in found.toArray.qsort nameLt do
           unless ciSeen.contains m do
             ciSeen := ciSeen.insert m
-            ciOut := ciOut.push (m, g.path)
+            ciOut := ciOut.push (m, path)
       if !sc.modules.contains e then
         scopeOut := scopeOut.insert e s!"the roots' closure does not hold {e}, so no build of the roots builds it"
       else if !held then
@@ -3036,7 +3109,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   let str (n : Name) : String := toString n
   let mut specs : Array String := match plan with
     | .whole => a.targets ++ ws.root.targetDecls.map fun d => s!"@/{str d.name}"
-    | .scope _ _ => a.targets ++ a.scope
+    | .scope specs _ => specs
     | .roots rr _ => rr.specs
   for (kind, facet) in custom do
     let f := str facet
@@ -3308,6 +3381,9 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       (!r.remove.isEmpty || a.plant? == some r.name) && !plainState.contains r.name).map (·.name)
     unless firstPlain.isEmpty do queue := #[firstPlain]
     let mut pass := 1
+    -- At most this many passes: a restored build of the last that makes a verified proposal invalid leaves no
+    -- proposal of it verified
+    let passLimit := 3
     let mut snap3 : Snapshot := {}
     repeat
       let roundsBefore := rounds.size
@@ -3513,8 +3589,18 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       -- A verified proposal made invalid here had passed in one round with the others verified: their patches alone
       -- were never built. Unless the run is refused, the others go back to the rounds without it, as one group of
       -- plain removals and then the replacements on them (a new pass), and the restored build runs again after them;
-      -- a patch comes only from a round that built exactly the verified proposals
+      -- a patch comes only from a round that built exactly the verified proposals. At the pass limit, they are invalid
       if hit.isEmpty || !errors.isEmpty then break
+      if pass ≥ passLimit then
+        let reason := s!"it passed only together with {hit[0]!}, which the restored build made invalid"
+        let others := (plainAcc ++ replAcc.filter (!plainAcc.contains ·)).filter fun r =>
+          !hit.contains r && (!plainState.contains r || !replState.contains r)
+        for r in others do
+          unless plainState.contains r do plainState := plainState.insert r ("invalid", reason)
+          unless replState.contains r do replState := replState.insert r ("invalid", reason)
+        progress s!"{tag} build: {hit.size} verified proposals invalid, at the pass limit ({passLimit}): the \
+          {others.size} others verified with them are invalid too"
+        break
       let again := plainAcc.filter (!plainState.contains ·)
       progress s!"{tag} build: {hit.size} verified proposals invalid; pass {pass + 1} tries the {again.size} other \
         plain removals again without them, and then the replacements"
@@ -3522,6 +3608,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       kind := "removals"
       accepted := #[]
       plainAccepted := #[]
+      lastPass := {}
       queue := if again.isEmpty then #[] else #[again]
     -- Every file read once more: one that changed since the last snapshot was changed by no build `verify` ran, and
     -- nothing read before can be trusted. The test hook runs its command just before, as such a writer could

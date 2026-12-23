@@ -4,14 +4,17 @@ Revision 27, 2026-12-23.
 
 Changes:
 
-- Revision 27 (SpeedLead's quality review of 1664ecc4, findings 1 and 2): Revision 26's rule no longer certifies a
-  part of a group: when it makes a verified proposal invalid, the others verified with it go back to the rounds
-  without it, a new pass, and the restored build runs again after them, so a patch comes only from a round that built
-  exactly the verified proposals (steps 10, 11; rounds record their `pass`). The restored comparison excepts each
-  output already seen to differ by its kind, not every output of its module, and a trace differs as `log` only when
-  both snapshots read its message log; a missing trace, or one that is not such JSON, differs as `trace`, which
-  refuses the run (steps 4, 10). A round's comparison with the baseline excepts the outputs, already seen to differ, of
-  a module outside its cone, and records them (`excepted`, step 7).
+- Revision 27 (SpeedLead's quality review and final gate on 1664ecc4: B1, B2, S1 to S7, and item 4 of the 56k
+  section): Revision 26's rule no longer certifies a part of a group: when it makes a verified proposal invalid, the
+  others verified with it go back to the rounds without it, a new pass, and the restored build runs again after them,
+  so a patch comes only from a round that built exactly the verified proposals; at most 3 passes, after which the
+  others are `invalid` too (steps 10, 11; rounds record their `pass`). The restored comparison excepts each output
+  already seen to differ by its kind, not every output of its module, and a trace differs as `log` only when both
+  snapshots read its message log; a missing trace, or one that is not such JSON, differs as `trace`, which refuses
+  the run (steps 4, 10). A round's comparison with the baseline excepts the outputs, already seen to differ, of a
+  module outside its cone, and records them (`excepted`, step 7). The order check pins the culprits of every place
+  where a reader's order differs in one round, not only of the first (section The rule, step 5). Under `--roots`, the
+  importers outside the closure come from one pass over each graph. `--coverage` exits 0, and builds no proposal.
 - Revision 26 (the whole run on CI's roots, Job `usage-imports-f0imports-nlk7v`, refused for one module): a module
   whose restored build differs from the baseline only in its message log (its trace's `log`; its `.olean`, `.ilean`
   and `.c` the same) makes each proposal whose cone holds it `invalid`, and the other proposals keep their verdicts;
@@ -186,7 +189,7 @@ string. Every path is used as given (relative paths resolve against the working 
 | `project` | every module of the chunk projected | (never) | missing, invalid or stale evidence, or a bad manifest or argument |
 | `analyze` | every analyzed module is clean | findings: some module has a removal or a replacement | missing, invalid, stale or incomplete evidence, an analyzed module-system file, or a bad manifest or argument |
 | `analyze --report-only` | clean, or findings | (never) | as `analyze` |
-| `verify` | every proposal verified | some proposal dropped (a file differed, or a build failed), or left `unverified` by `--max-rounds`, `--scope`, `--roots` or a generated source | a bad manifest, report or argument; two rows of one module; a source a proposal edits with another name; a module of the report that the workspace does not build; a failed build without the proposals; a build that leaves a process running, or no process containment; an edited source that does not read back as written; a compile environment that differs from the baseline's; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a file that changed after the last snapshot; a planted difference not seen (`--plant`), or a planted module with a dependent outside the scope or the roots' closure; a `--scope` spec that names no target or module; a malformed roots file or graph, a `--roots-graph` that is not CI's graph of this tree, or `--roots` without a graph or with `--scope`, targets or `--coverage`; a run that did not end (SIGTERM, or any error: a record marked `incomplete`, step 16) |
+| `verify` | every proposal verified, or (`--coverage`) the coverage written | some proposal dropped (a file differed, or a build failed), or left `unverified` by `--max-rounds`, `--scope`, `--roots` or a generated source | a bad manifest, report or argument; two rows of one module; a source a proposal edits with another name; a module of the report that the workspace does not build; a failed build without the proposals; a build that leaves a process running, or no process containment; an edited source that does not read back as written; a compile environment that differs from the baseline's; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a file that changed after the last snapshot; a planted difference not seen (`--plant`), or a planted module with a dependent outside the scope or the roots' closure; a `--scope` spec that names no target or module; a malformed roots file or graph, a `--roots-graph` that is not CI's graph of this tree, or `--roots` without a graph or with `--scope`, targets or `--coverage`; a run that did not end (SIGTERM, or any error: a record marked `incomplete`, step 16) |
 | `apply` | every verified patch written | (never) | a verification with errors, or `incomplete`; a recorded input that changed; a file that is not the source `verify` edited, or that cannot be written; a patch that does not give the source `verify` built; a target that does not read back as the source `verify` certified |
 
 Any error of the command itself (an unreadable file, a malformed manifest, an unknown option) also exits 2, never 1.
@@ -443,8 +446,10 @@ Plain removals, decided jointly, downstream before upstream:
    module the plan changes, `N`'s discovery order in the edited graph must be its order in the original graph with
    the modules that left `N`'s closure deleted. Where it is not, take the first place where the two differ and the two
    modules there: every dropped import, of `N` or of a changed module of `N`'s closure, that is one of them or reaches
-   one of them is pinned, and the plan is made again from step 1. A pinned import is listed with `why` `order` and,
-   as `consumer`, `N`.
+   one of them is pinned (or, when none is, every such dropped import), and put back in the plan the following checks
+   read; then `N`'s order is checked again in that plan, until it holds, so that one check pins the culprits of every
+   place where `N`'s order differs, one after another. When some import was pinned, the plan is made again from
+   step 1. A pinned import is listed with `why` `order` and, as `consumer`, the `N` it was pinned for.
 
 One plan visits each module once: `Prop` flows only from importers to their imports, so a module's `Req` is complete
 when it is visited, and no decision is revisited. An order can change only through a dropped import whose reach holds
@@ -636,19 +641,20 @@ verified (exit 2, naming the module, before anything is written).
 10. The restored build. The original sources are restored and built again, and every file must have its baseline
     digest, but the outputs and files already seen to differ between two builds of the same sources, each by its kind
     (a module whose log differed before still has its `.olean` compared). A module whose outputs differ only in its
-    message log (`log`, step 4; its `.olean`, `.ilean` and `.c` the same) is not a function of the sources in its
-    messages alone: every proposal whose cone holds it is `invalid` ("the message log of M differs between two builds
-    of the same sources (the restored build)"), and its log is seen to differ from then on. Any other output or file
-    that differs, `trace` included, or a failing build, is an error: invalid (exit 2). When the log rule makes a
-    verified proposal invalid and the run has no error, the other verified proposals had passed only together with it,
-    so they are not verified yet: a new pass tries the plain removals verified so far, without the invalid ones, as one
-    group of the rounds (steps 7 to 9; rounds record their `pass`), then the replacements on them, and then the
-    restored build again ("the restored build of pass n"). A pass whose candidates the round cap leaves `unverified`
-    builds nothing, and the last restored build stands. Each further pass makes a verified proposal invalid, so the
-    passes end. Then every file is read once more: one that differs from the last restored snapshot was changed by no
-    build `verify` ran, and refuses the run (exit 2, "the workspace changed outside the build"). The environment
-    variable `USAGE_IMPORTS_TEST_BEFORE_FINAL_READ`, for tests only, names a command (`sh -c`) that runs just before
-    that read. The sources are restored on every exit, error or not.
+    message log (`log`, step 4; its other outputs the same) is not a function of the sources in its messages alone:
+    every proposal whose cone holds it is `invalid` ("the message log of M differs between two builds of the same
+    sources (the restored build)"), and its log is seen to differ from then on. Any other output or file that differs,
+    `trace` included, or a failing build, is an error: invalid (exit 2). When the log rule makes a verified proposal
+    invalid and the run has no error, the other verified proposals had passed only together with it, so they are not
+    verified yet: a new pass tries the plain removals verified so far, without the invalid ones, as one group of the
+    rounds (steps 7 to 9; rounds record their `pass`), then the replacements on them, and then the restored build again
+    ("the restored build of pass n"). A pass whose candidates the round cap leaves `unverified` builds nothing, and the
+    last restored build stands. There are at most 3 passes: when the restored build of the third makes a verified
+    proposal R invalid, every other proposal verified with it is `invalid` too ("it passed only together with R, which
+    the restored build made invalid"). Then every file is read once more: one that differs from the last restored
+    snapshot was changed by no build `verify` ran, and refuses the run (exit 2, "the workspace changed outside the
+    build"). The environment variable `USAGE_IMPORTS_TEST_BEFORE_FINAL_READ`, for tests only, names a command (`sh
+    -c`) that runs just before that read. The sources are restored on every exit, error or not.
 11. The patches. The verified rows hold together: the sources of the last round that passed are what was built and
     compared, and that round built exactly the verified proposals (a pass after the restored build tries them again
     without those it made invalid). For each verified row, `verify` derives the edit again from the original source
@@ -857,10 +863,10 @@ step 16.
 ```
 
 - `status`: `verified` (exit 0), `dropped` (exit 1: some proposal dropped), `unverified` (exit 1: none dropped, and
-  some left `unverified` by `--max-rounds` or `--scope`), or `invalid` (exit 2: an error, or a row with an `invalid`
-  proposal). A record of a run that has not ended, or that an error or SIGTERM ended (step 16), is `{"version": 1,
-  "status": "incomplete", "reason": <why>, "rows": [], "errors": [{"module": null, "reason": <why>}], "run": ...}`
-  (exit 2 at its end), and `apply` refuses it.
+  some left `unverified` by `--max-rounds`, `--scope`, `--roots`, or a source no round may edit), or `invalid` (exit 2:
+  an error, or a row with an `invalid` proposal). A record of a run that has not ended, or that an error or SIGTERM
+  ended (step 16), is `{"version": 1, "status": "incomplete", "reason": <why>, "rows": [], "errors": [{"module": null,
+  "reason": <why>}], "run": ...}` (exit 2 at its end), and `apply` refuses it.
 - `run`: `elapsedMs`, `stage` (the stage it was in; `done` in a verification), `signal` (`SIGTERM`, or `null`),
   `peakRssBytes` (`verify`'s peak resident set) and `peakChildRssBytes` and `peakChild` (the largest resident set a
   descendant was seen with, and its name), as of the memory lines so far; and `log`: `null` without `--log`, else

@@ -529,11 +529,11 @@ every file of the workspace and keeps the proposals that change none but the
 edited headers. It reports each stage and its memory as it goes, every
 --progress-seconds (default 60) too, on its standard error and in --log, and
 writes its record at each stage, so a run that is stopped leaves one marked
-incomplete. With --coverage it builds nothing and writes, for each library
-taken as the scope, what a scoped run could verify. `apply` writes the patch of
-each verified proposal, once it checks that the source is the one `verify`
-edited. INTERFACE.md at the root of the Lean repository gives the files and the
-rule.
+incomplete. With --coverage it builds no proposal (only a missing generated
+source) and writes, for each library taken as the scope, what a scoped run
+could verify. `apply` writes the patch of each verified proposal, once it checks
+that the source is the one `verify` edited. INTERFACE.md at the root of the Lean
+repository gives the files and the rule.
 
 EXIT CODES:
   0  project, apply: done; analyze: every analyzed module is clean (with
