@@ -15,6 +15,7 @@ import Lake.Build.Common
 import Lake.Build.Targets
 import Lake.Build.Job.Register
 import Lake.Reservoir
+import Lake.Util.LockedBuild
 
 /-! # Package Facet Builds
 Build function definitions for a package's builtin facets.
@@ -163,7 +164,17 @@ def Package.getReleaseUrl (self : Package) : JobM String := do
       error s!"no release tag found for revision{rev}"
   return s!"{repoUrl}/releases/download/{tag}/{self.buildArchive}"
 
-/-- Tries to download and unpack a build archive for the package from a URL. -/
+/-- The files under `dir`, none if it does not exist. -/
+def filesUnder (dir : FilePath) : IO (Array FilePath) := do
+  unless ← dir.pathExists do return #[]
+  (← dir.walkDir).filterM fun p => return !(← p.isDir)
+
+/--
+Tries to download and unpack a build archive for the package from a URL. The unpack writes over files of the package's
+build directory that checks of this build may have seen, its modules' outputs among them (`withRewrites`): each file
+there before the unpack is marked while it runs, and each file there after it, which covers those it made, is marked
+again when it ends.
+-/
 def Package.fetchBuildArchive
   (self : Package) (url : String) (archiveFile : FilePath)
   (headers : Array String := #[])
@@ -174,7 +185,12 @@ def Package.fetchBuildArchive
     download url archiveFile headers
   unless upToDate && (← self.buildDir.pathExists) do
     updateAction .unpack
-    untar archiveFile self.buildDir
+    let before ← filesUnder self.buildDir
+    try withRewrites before (untar archiveFile self.buildDir)
+    finally
+      let after ← filesUnder self.buildDir
+      beginRewrites after
+      endRewrites after
 
 @[inline]
 def Package.mkOptBuildArchiveFacetConfig

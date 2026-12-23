@@ -30,6 +30,7 @@ import Init.Data.String.Search
 import Lean.ConstTrie
 import Init.Data.Iterators.Consumers
 import Lake.Util.Sha256
+import Lake.Util.LockedBuild
 
 /-! # Module Build Definitions -/
 
@@ -1349,6 +1350,14 @@ def removeOutputFile (file : FilePath) : IO PUnit := do
   removeFileIfExists file
   clearFileHash file
 
+/-- The paths of the module's outputs and usage-cutoff records that a check can see (`ObservedFile`), and of its
+`.usage` and `.resolved`. A write of them marks them while it runs (`withRewrites`), so that no check of them taken
+before the write ends stands for the build (`lockedSince?`): the module's job, a promotion of the module, and a pack of
+its archive that restores its outputs. -/
+def Module.observedOutputFiles (mod : Module) : Array FilePath :=
+  #[mod.oleanFile, mod.oleanServerFile, mod.oleanPrivateFile, mod.irSigFile, mod.irFile, mod.usepackFile,
+    mod.usageFile, mod.resolvedFile, mod.usekeyFile]
+
 /--
 Remove all existing artifacts produced by a Lean build of the module, and their `.hash` files. Lake owns the
 usage-cutoff record paths (the pack `.usepack`, and the `.usage`, `.resolved` and `.usekey` of the layout before packs,
@@ -1706,14 +1715,16 @@ where
   restore (file : FilePath) (descr? : Option ArtifactDescr) (writeHash := true) : JobM Unit := do
     let some descr := descr? | return
     if (← file.pathExists) then return
-    -- Only the local cache (`resolveArtifact` downloads nothing without a cache service), and only an entry with the
-    -- bytes the mapping names: the file is then the record of the compile the mapping describes, and readable
-    try
-      let art ← resolveArtifact descr none none
-      unless Hash.ofByteArray (← IO.FS.readBinFile art.path) == descr.hash do return
-      discard <| restoreArtifact file art (writeHash := writeHash)
-    catch e =>
-      dropLogFrom e
+    -- A record is a file that a check can see, so its write is marked, whichever job restores it (`withRewrites`)
+    withRewrites #[file] do
+      -- Only the local cache (`resolveArtifact` downloads nothing without a cache service), and only an entry with the
+      -- bytes the mapping names: the file is then the record of the compile the mapping describes, and readable
+      try
+        let art ← resolveArtifact descr none none
+        unless Hash.ofByteArray (← IO.FS.readBinFile art.path) == descr.hash do return
+        discard <| restoreArtifact file art (writeHash := writeHash)
+      catch e =>
+        dropLogFrom e
 
 public def Module.checkArtifactsExist
   (self : Module) (isModule : Bool) (skipIR := isModule && self.postponeCompile)
@@ -1945,7 +1956,9 @@ def Module.packLtar
   let arts ← id do
     if (← self.checkArtifactsExist arts.isModule arts.c?.isNone) then
       return arts
-    else self.restoreAllArtifacts arts
+    else
+      -- The restore can rewrite outputs that importers' checks may have seen (`withRewrites`)
+      withRewrites self.observedOutputFiles (self.restoreAllArtifacts arts)
   let files ← match arts.descrs.ltarFiles with
     | .ok files => pure files
     | .error e => error e
@@ -2330,13 +2343,15 @@ def Module.restorePromoted? (mod : Module) (depTrace : BuildTrace) (localHash? :
   let log := (← readTraceFile mod.traceFile).log
   let hadLtar ← mod.ltarFile.pathExists
   -- The files have the local build's bytes, which `restoreArtifact` would replace only with a warning; the `.ltar` and
-  -- the usage sidecars go too, as in a promotion
-  mod.clearOutputArtifacts
-  mod.clearOutputHashes
-  let arts ← mod.restoreAllArtifacts arts
-  let descrs := if localHash?.isSome then arts.descrs.withoutRecords else arts.descrs
-  writeBuildTrace mod.traceFile depTrace (toJson descrs) log
-    (localHash? := localHash?) (remote? := some record)
+  -- the usage sidecars go too, as in a promotion. Importers' checks may have seen the files (`withRewrites`)
+  let arts ← withRewrites mod.observedOutputFiles do
+    mod.clearOutputArtifacts
+    mod.clearOutputHashes
+    let arts ← mod.restoreAllArtifacts arts
+    let descrs := if localHash?.isSome then arts.descrs.withoutRecords else arts.descrs
+    writeBuildTrace mod.traceFile depTrace (toJson descrs) log
+      (localHash? := localHash?) (remote? := some record)
+    return arts
   let arts ← mod.notePromoted depTrace hadLtar arts
   return some {record, promoted? := some arts}
 
@@ -3577,36 +3592,38 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
       return .error (.failed (msg s!"the build service did not return output {rel}"))
   let inputs? ← inlineUsageInputs? source?
   if usage && inputs?.isNone then removeFileIfExists mod.traceFile
-  let materializeEpoch ← remoteEpoch
-  -- A service record of an earlier compile never stands for this one's (`Module.serviceReads`)
-  removeFileIfExists mod.serviceReadsFile
-  let materialized ← materializeFiles s materializeEpoch (found.map fun (_, d, file, x) => (d, file, x))
-  -- The files can hold other bytes now
-  mod.clearOutputHashes
-  if let .error e := materialized then
-    return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
-  let hadLtar ← mod.ltarFile.pathExists
-  removeFileIfExists mod.ltarFile
-  removeFileIfExists mod.usepackFile
-  unless usage do
-    removeFileIfExists mod.usageFile
-    removeFileIfExists mod.resolvedFile
-  removeFileIfExists mod.usekeyFile
-  -- The compile's read record in Lake's terms, as `Module.buildRemote` reads it
-  let reads ← mod.serviceReads (← handed.get)
-  reads.save mod.readsFile
-  let promoted := presetup.withReads reads (← reads.trace?)
-  let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
-  -- the trace written below keeps the log of the trace it replaces
-  let (arts, depTrace) ← mod.finishRemoteArtifacts promoted s record usage inputs?
-    (do return (← readTraceFile mod.traceFile).log)
-  let arts := arts.cacheIfKnown reads
-  let arts ← if arts.untraced then pure arts else do
-    writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) (← readTraceFile mod.traceFile).log
-      (localHash? := localHashOf promoted) (remote? := some record)
-    mod.cacheRemoteOutputs promoted depTrace.hash arts record usage
-  let arts ← mod.notePromoted depTrace hadLtar arts
-  return .ok {record, promoted? := some arts}
+  -- The promotion writes over files that importers' checks may have seen, up to its records (`withRewrites`)
+  withRewrites mod.observedOutputFiles do
+    let materializeEpoch ← remoteEpoch
+    -- A service record of an earlier compile never stands for this one's (`Module.serviceReads`)
+    removeFileIfExists mod.serviceReadsFile
+    let materialized ← materializeFiles s materializeEpoch (found.map fun (_, d, file, x) => (d, file, x))
+    -- The files can hold other bytes now
+    mod.clearOutputHashes
+    if let .error e := materialized then
+      return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
+    let hadLtar ← mod.ltarFile.pathExists
+    removeFileIfExists mod.ltarFile
+    removeFileIfExists mod.usepackFile
+    unless usage do
+      removeFileIfExists mod.usageFile
+      removeFileIfExists mod.resolvedFile
+    removeFileIfExists mod.usekeyFile
+    -- The compile's read record in Lake's terms, as `Module.buildRemote` reads it
+    let reads ← mod.serviceReads (← handed.get)
+    reads.save mod.readsFile
+    let promoted := presetup.withReads reads (← reads.trace?)
+    let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
+    -- the trace written below keeps the log of the trace it replaces
+    let (arts, depTrace) ← mod.finishRemoteArtifacts promoted s record usage inputs?
+      (do return (← readTraceFile mod.traceFile).log)
+    let arts := arts.cacheIfKnown reads
+    let arts ← if arts.untraced then pure arts else do
+      writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) (← readTraceFile mod.traceFile).log
+        (localHash? := localHashOf promoted) (remote? := some record)
+      mod.cacheRemoteOutputs promoted depTrace.hash arts record usage
+    let arts ← mod.notePromoted depTrace hadLtar arts
+    return .ok {record, promoted? := some arts}
 
 /-- The `run` request of the module's action with its head (`remoteHead`, `Module.remoteRunRequest`), and each input
 that it takes by digest with its local path. An import's file whose digest is one of `byPath` goes by path; a plugin or
@@ -4265,7 +4282,8 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
     runWithClaimWaits fun sawDone => do
       let before := (← getThe JobState).buildTime
       let compiled ← trackBuilds
-      match ← fetchCore presetup sawDone line? with
+      -- Importers' checks see the module's files only after the job wrote them (`withRewrites`)
+      match ← withRewrites mod.observedOutputFiles (fetchCore presetup sawDone line?) with
       | .done arts =>
         if let some mt := moduleTimes? then
           -- Only a compile (a `.build` action) records its time: a skip and a cache restore record nothing.
@@ -4847,8 +4865,10 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
       -- `leanir` imports at the `.exported` level whatever the options (`LeanIR`)
       let irSetup ← mkModuleSetup mod presetup .leanir (atServer := false)
       IO.FS.writeFile mod.irSetupFile (toJson irSetup).pretty
-      mod.clearIROutputArtifacts
-      compileLeanIR mod.irSetupFile mod.irFile mod.cFile (← getLeanPath) (← getLeanir)
+      -- `leanir` writes over files that importers' checks may have seen (`withRewrites`)
+      withRewrites #[mod.irSigFile, mod.irFile, mod.cFile] do
+        mod.clearIROutputArtifacts
+        compileLeanIR mod.irSetupFile mod.irFile mod.cFile (← getLeanPath) (← getLeanir)
     let arts ← mod.computeIRArtifacts elabArts upToDate
     let arts ← adjustMTime arts mod.irTraceFile
     let arts ← trackOutputsIfEnabled jobHash arts
