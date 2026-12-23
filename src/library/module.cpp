@@ -324,11 +324,6 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
     uint32_t pid = getpid();
 #endif
     std::string olean_tmp_fn = std::string(olean_fn) + ".tmp." + std::to_string(pid);
-#ifndef LEAN_WINDOWS
-    // Whether the temporary file's name holds an object before the save opens it, which the open then truncates
-    struct stat tmp_before;
-    bool tmp_existed = lstat(olean_tmp_fn.c_str(), &tmp_before) == 0;
-#endif
 
     try {
         std::ofstream out(olean_tmp_fn, std::ios_base::binary);
@@ -421,21 +416,19 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
         }
     } catch (exception & ex) {
 #ifndef LEAN_WINDOWS
-        // The failure observes the temporary file's name (the read record, `lean --reads`)
-        lean_io_record_observe(olean_tmp_fn.c_str(), "create", nullptr, 0, nullptr);
+        // The failure observes the name the save writes (the read record, `lean --reads`): what is there, or nothing
+        lean_io_record_path(olean_fn, "create");
 #endif
         std::remove(olean_tmp_fn.c_str());
         return io_result_mk_error((sstream() << "failed to write '" << olean_fn << "': " << ex.what()).str());
     }
 
 #ifndef LEAN_WINDOWS
-    // The save as the read record (`lean --reads`) holds it, as `IO.FS` would record the same steps: the create of the
-    // temporary file (an allocation unless its name held an object), its rename with the object it moves, and the
-    // name the rename makes, a create that allocated the file only if the name held nothing before (`lstat`: a link
-    // counts): a save over an object that exists observes what is at the name, as a write over an existing file does
-    struct stat tmp_st;
-    bool have_tmp = lstat(olean_tmp_fn.c_str(), &tmp_st) == 0;
-    lean_io_record_observe(olean_tmp_fn.c_str(), "create", have_tmp ? &tmp_st : nullptr, tmp_existed ? 0 : 1, nullptr);
+    // The read record (`lean --reads`) holds the save as one `create` of the name it writes, as a write through `IO.FS`
+    // records it: one that allocated the file only if the name held nothing before (`lstat`: a link counts), so a save
+    // over an object that exists observes what is at the name. The temporary file, whose name holds this process's id,
+    // and its rename are how the save writes that name, in the same directory: they observe nothing the `create` does
+    // not, and a record that named them would differ between two runs of the same compile.
     struct stat before;
     bool existed = lstat(olean_fn, &before) == 0;
 #endif
@@ -458,15 +451,13 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
         }
 #else
         int e = errno;
-        // A failed rename observes the source and what is at the target, as `IO.FS.rename` records it
-        lean_io_record_observe(olean_tmp_fn.c_str(), "rename", have_tmp ? &tmp_st : nullptr, 0, nullptr);
-        lean_io_record_observe(olean_fn, "rename", existed ? &before : nullptr, 0, nullptr);
+        // A failed rename observes what is at the name
+        lean_io_record_observe(olean_fn, "create", existed ? &before : nullptr, 0, nullptr);
         errno = e;
 #endif
         return io_result_mk_error((sstream() << "failed to write '" << olean_fn << "': " << errno << " " << strerror(errno)).str());
     }
 #ifndef LEAN_WINDOWS
-    lean_io_record_observe(olean_tmp_fn.c_str(), "rename", have_tmp ? &tmp_st : nullptr, 0, nullptr);
     {
         struct stat st;
         lean_io_record_observe(olean_fn, "create", stat(olean_fn, &st) == 0 ? &st : nullptr, existed ? 0 : 1, nullptr);
