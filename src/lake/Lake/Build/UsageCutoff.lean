@@ -1562,7 +1562,7 @@ def loggedRun (x : JobM β) : JobM (LoggedRun β) :=
       | .ok b s' => (s'.log.entries, .ok b)
       | .error e s' => (s'.log.entries, .error e.val)) s
 
-/-- With `LAKE_STEP_TIMES`, a line for the tasks a check ran in parallel (`parallelRuns`, `parallelMap`), which the
+/-- With `LAKE_STEP_TIMES`, a line for the tasks a check ran in parallel (`parallelRuns`), which the
 timed step that waited for them does not count: `- STEP START WALL CPU N`, the CPU time of all the tasks' threads and
 the number of elements. -/
 def noteParallel (step : String) (start cpu n : Nat) : BaseIO Unit := do
@@ -1571,7 +1571,9 @@ def noteParallel (step : String) (start cpu n : Nat) : BaseIO Unit := do
 
 /--
 Runs `f` on each element of `xs` on its own (`LoggedRun`), so that the caller replays the runs it needs, in order
-(`replayRun`). Up to `usageCutoffReadTasks` tasks take slices of `xs`; with one, the runs are serial.
+(`replayRun`). Up to `usageCutoffReadTasks` tasks take slices of `xs`; with one, the runs are serial. Each task has a
+thread of its own (`Task.Priority.dedicated`): in the task manager's queue, behind the build's other jobs, a slice can
+wait far longer than its reads take.
 
 A check alone in a build, or one of a few, is on the build's critical path, and its reads in tasks use idle cores. A
 round of a large workspace runs hundreds of checks at once, each its own job, so the reads already use every core,
@@ -1590,7 +1592,7 @@ def parallelRuns (xs : Array α) (f : α → JobM β) : JobM (Array (LoggedRun �
     if xs.size ≤ size then
       return .ok (← xs.mapM run) s
     let start ← stepClock
-    let chunks ← (Array.range ((xs.size + size - 1) / size)).mapM fun i => BaseIO.asTask do
+    let chunks ← (Array.range ((xs.size + size - 1) / size)).mapM fun i => BaseIO.asTask (prio := .dedicated) do
       let c0 ← if stepTimesHandle.isSome then IO.threadCpuNanosNow else pure 0
       let r ← (xs.extract (i * size) ((i + 1) * size)).mapM run
       return (r, (← if stepTimesHandle.isSome then IO.threadCpuNanosNow else pure 0) - c0)
@@ -1602,28 +1604,6 @@ def parallelRuns (xs : Array α) (f : α → JobM β) : JobM (Array (LoggedRun �
       cpu := cpu + c
     noteParallel "parallelRuns" start cpu xs.size
     return .ok runs s
-
-/--
-`f` of each element of `xs`, in order, for reads that log nothing and throw nothing: in up to `usageCutoffReadTasks`
-tasks that take slices of `xs`, as `parallelRuns` slices, but with no `JobM` run per element.
--/
-def parallelMap (xs : Array α) (f : α → BaseIO β) : JobM (Array β) := do
-  let tasks ← usageCutoffReadTasks
-  let size := max minRunsPerTask ((xs.size + tasks - 1) / tasks)
-  if xs.size ≤ size then return ← xs.mapM fun x => f x
-  let start ← stepClock
-  let chunks ← (Array.range ((xs.size + size - 1) / size)).mapM fun i => BaseIO.asTask do
-    let c0 ← if stepTimesHandle.isSome then IO.threadCpuNanosNow else pure 0
-    let r ← (xs.extract (i * size) ((i + 1) * size)).mapM f
-    return (r, (← if stepTimesHandle.isSome then IO.threadCpuNanosNow else pure 0) - c0)
-  let mut out := Array.mkEmpty xs.size
-  let mut cpu := 0
-  for chunk in chunks do
-    let (r, c) ← IO.wait chunk
-    out := out ++ r
-    cpu := cpu + c
-  noteParallel "parallelMap" start cpu xs.size
-  return out
 
 /-- Whether the checks log which closure records they took: with `LAKE_USAGE_CUTOFF_TRACE`
 (`Lake.Env.logUsageCutoffRecords`) and `-v` only, for the usage-cutoff tests, which match these lines. -/
@@ -1878,6 +1858,11 @@ build's earlier reads (`ArtsFact`): one read of the same paths each of whose fil
 after the decision started (`observedSince`). The decision then holds those hashes (`ContentHashes.arts`,
 `ContentHashes.taken`) for every later `contentHash` of them. A module of which the decision hashed a file already keeps
 the hashes it read, and a module `skip` names is taken elsewhere. Returns how many modules it took.
+
+The stamps are read in the caller's thread. A stat takes about 2.5 µs, so a sweep of a large closure takes about
+0.1 s; in tasks of the task manager the same sweeps took 120-190 µs a stat on average, and over 2 ms in the widest part
+of a build, waiting in the queue behind the build's other jobs (ExecCtxInstKthRoot's closure, 7,575 modules: 5,100 s
+for 34.5 million stats, against about 90 s of stats).
 -/
 def bindArts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (skip : Name → Bool := fun _ => false) :
     JobM Nat := do
@@ -1895,7 +1880,7 @@ def bindArts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (sk
   if cands.isEmpty then return 0
   -- before the first stat of the pass
   let t ← ModuleUsage.monoNow
-  let ok ← parallelMap cands fun (_, f) => observedSince f.observed f.files hashes.t0 t
+  let ok ← cands.mapM fun (_, f) => observedSince f.observed f.files hashes.t0 t
   let mut taken := #[]
   let mut took := #[]
   for c in cands, b in ok do
@@ -2209,8 +2194,8 @@ which the decision has not read: one of the importee's `.olean` and view (`Impor
 whose files was seen with the recorded stamp after the decision started (`observedSince`: in a stat of this pass, or
 of another check of the build that came after the decision's start), and none of whose hashed files the decision has
 hashed. A taken record serves the binding of its module in the decision (`ContentHashes.facts`), and its hashes every
-`contentHash` of those files (`ContentHashes.taken`). The stamps are read in parallel (`parallelMap`). Returns the
-snapshot it looked in and how many records it took.
+`contentHash` of those files (`ContentHashes.taken`). The stamps are read in the caller's thread, as `bindArts` reads
+them. Returns the snapshot it looked in and how many records it took.
 -/
 def bindFacts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (mods : Array Name) :
     JobM (UsageFacts × Nat) := do
@@ -2227,7 +2212,7 @@ def bindFacts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m
   if cands.isEmpty then return (snap, 0)
   -- before the first stat of the pass
   let t ← ModuleUsage.monoNow
-  let ok ← parallelMap cands fun (_, f) => observedSince f.observed f.files hashes.t0 t
+  let ok ← cands.mapM fun (_, f) => observedSince f.observed f.files hashes.t0 t
   let mut took := #[]
   let mut taken := #[]
   for c in cands, b in ok do
