@@ -1269,6 +1269,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         for (k, xs) in touched do
           let keep : Std.HashSet Nat := xs.foldl (·.insert ·) (cur[k]!.foldl (·.insert ·) {})
           cur := cur.set! k (deps[k]!.filter keep.contains)
+        break
     if let some p := prog? then p.line s!"round {round}: the order check pinned {pinCount} imports"
     if pinCount == 0 then break
   -- Every need again, in the graph of the plain removals, whose strict closures are `clo1`
