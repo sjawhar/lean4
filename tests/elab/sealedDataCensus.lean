@@ -149,6 +149,20 @@ planted failure). -/
 @[noinline, nospecialize] def plantedGoodReader {m : Type → Type} [Monad m] (s : Lean.SealedData Nat) : m Nat :=
   pure (plantedRaw s)
 
+/-- A public function that records a read by its descriptor before it refuses a copy (check 7's planted failure). -/
+def plantedNoteFirst (ext : Lean.EnvExtension Nat) (env : Lean.Environment) : Lean.Environment :=
+  let env := Lean.noteUsageState ext.idx ext.name Lean.usageStateWrapper env
+  if ext.refused then Lean.EnvExtension.refuseDescriptor ext.name env else env
+
+/-- A public function that takes a descriptor and records a read by it with no refusal (check 7's planted failure). -/
+def plantedNoRefusal (ext : Lean.PersistentEnvExtension Nat Nat Nat) (env : Lean.Environment) : Lean.Environment :=
+  ext.recordStateRead env
+
+/-- The control of check 7: it refuses a copy before it records. -/
+def plantedRefusesFirst (ext : Lean.EnvExtension Nat) (env : Lean.Environment) : Lean.Environment :=
+  if ext.refused then Lean.EnvExtension.refuseDescriptor ext.name env else
+  Lean.noteUsageState ext.idx ext.name Lean.usageStateWrapper env
+
 /-- A private structure with a sealed field: its constructor builds sealed data and reads none, so it stays out of S. -/
 private structure PlantedBox where
   val : Lean.SealedData Nat
@@ -279,6 +293,15 @@ def allowed : List (Name × String) := [
     reads none, Environment.lean:810-811"),
   (`Lean.mkEmptyEnvironment, "builds an environment from the initial states (mkInitialExtensionStates), which hold no \
     import data, Environment.lean:2286-2296"),
+  -- registration: each registers the descriptor object it built, for a state index no other registration has
+  (`Lean.registerEnvExtension, "registers the EnvExtension it builds for a new state index \
+    (EnvExtension.registerUsageDescriptorNative), and reads nothing, Environment.lean:2226-2228"),
+  (`Lean.registerPersistentEnvExtensionWithPolicyUnsafe, "registers the PersistentEnvExtension it builds and its read \
+    policy for a new state index (registerUsageExtensionNative, EnvExtension.registerUsageDescriptorNative), and \
+    reads nothing, Environment.lean:2744-2750"),
+  (`Lean.registerScopedEnvExtensionWithPolicyUnsafe, "registers the ScopedEnvExtension it builds for the new state \
+    index of its persistent extension (EnvExtension.registerUsageDescriptorNative), and reads nothing, \
+    ScopedEnvExtension.lean:202-205"),
   (`Lean.ImportedConsts.find?, "records noteFound, ConstTrie.lean:577-578"),
   (`Lean.ImportedConsts.foldlM, "records noteFoundAll, ConstTrie.lean:776-777"),
   (`Lean.ImportedConsts.containsResolvedNative, "native (ConstTrie.lean:589-590), which records lean_usage_note_resolved before the lookup, const_cache.cpp:526-527"),
@@ -461,7 +484,15 @@ def allowed : List (Name × String) := [
   (`Lean.Meta.mkSimpExt, markedHelper "Meta/Tactic/Simp/SimpTheorems.lean:744"),
   (`Lean.Meta.Grind.mkExtension, markedHelper "Meta/Tactic/Grind/Extension.lean:204"),
   (`Lean.Meta.Sym.Simp.mkSymSimpExt, markedHelper "Meta/Sym/Simp/Theorems.lean:307"),
-  (`Lean.ParserCompiler.registerCombinatorAttribute, markedHelper "ParserCompiler/Attribute.lean:35")]
+  (`Lean.ParserCompiler.registerCombinatorAttribute, markedHelper "ParserCompiler/Attribute.lean:35"),
+  -- registration (LINUX-2693): each registers the read policy and the descriptor objects it built, for a fresh state
+  -- index, while the process initializes
+  (`Lean.registerEnvExtension, "registers the EnvExtension it built for a fresh index (registerUsageDescriptorNative), \
+    Environment.lean:2227"),
+  (`Lean.registerPersistentEnvExtensionWithPolicyUnsafe, "registers the read policy and the PersistentEnvExtension it \
+    built for a fresh index (registerUsageExtensionNative, registerUsageDescriptorNative), Environment.lean:2733-2737"),
+  (`Lean.registerScopedEnvExtensionWithPolicyUnsafe, "registers the ScopedEnvExtension it built for the fresh index of \
+    its persistent extension (registerUsageDescriptorNative), ScopedEnvExtension.lean:204")]
 
 def allowedNames : NameSet := allowed.foldl (fun s (n, _) => s.insert n) {}
 
@@ -577,7 +608,13 @@ def unrecordedSeeds : List (Name × Name × String) := [
   (`Lean.ScopedEnvExtension, `Lean.ScopedEnvExtension.getStateRaw,
     "a scoped extension's state with no record, ScopedEnvExtension.lean:316"),
   (`Lean.Environment, `Lean.Environment.const2ModIdxCacheRef,
-    "the cached module map of the imported constants, read with no noteAllResolved, Environment.lean:1108-1109")]
+    "the cached module map of the imported constants, read with no noteAllResolved, Environment.lean:1108-1109"),
+  (`Lean.Environment, `Lean.EnvExtension.registerUsageDescriptorNative,
+    "registers the descriptor object that readers accept for a state index (`EnvExtension.refused`): a compile that \
+    calls it could have them accept a copy, Environment.lean:1867-1868"),
+  (`Lean.Environment, `Lean.registerUsageExtensionNative,
+    "sets the read policy of an extension, which decides what a read of it records: a compile that calls it could \
+    switch an extension's records off, Environment.lean:2685-2686")]
 
 /-- The type heads of extension and reference declarations: their state can hold import data (check 5). -/
 def stateTypes : List Name := [`Lean.EnvExtension, `Lean.PersistentEnvExtension, `Lean.SimplePersistentEnvExtension,
@@ -718,11 +755,12 @@ where every recorder call of `r` (`stateRecorders`) records the extension state 
 `Environment`), `r` names no member of `s`, and `b` reads through `x` and `e` alone: it names `x`, no other binder of
 type `EnvExtension`, and no binder of type `Environment`, so every read in `b` is of the state the record names and
 goes through `e`, the environment the recorder returned. A record of another extension (`noteUsageState 0 `forged`)
-does not pass. This is the census's only way out of S, for the private implementation of a public reader
-(`publicImplTargets`): `EnvExtension.getStateUnsafe` passes it; a later edit that drops its record makes the census
-fail.
+does not pass. The value may first refuse a copy of the descriptor (`if ext.refused then refuse else ...`, where the
+refusal names no member of `s`); the shape above is then its other branch. This is the census's only way out of S, for
+the private implementation of a public reader (`publicImplTargets`): `EnvExtension.getStateUnsafe` passes it; a later
+edit that drops its record makes the census fail.
 -/
-def recordsBeforeRead (s : NameSet) (v : Expr) : Bool :=
+partial def recordsBeforeRead (s : NameSet) (v : Expr) : Bool :=
   go v #[]
 where
   -- each binder's kind: 1 an `Environment`, 2 an `EnvExtension`, 0 another
@@ -733,6 +771,14 @@ where
       go b (kinds.push (if ty.isConstOf ``Lean.Environment then 1 else if ty.getAppFn.isConstOf ``Lean.EnvExtension then 2
         else 0))
     | .mdata _ b => go b kinds
+    | .app .. =>
+      let args := e.getAppArgs
+      match e.getAppFn with
+      | .const c _ =>
+        (c == ``ite || c == ``dite) && args.size == 5 &&
+          args[1]!.getUsedConstants.any ([`Lean.EnvExtension.refused, `Lean.PersistentEnvExtension.refused].contains ·) &&
+          !(args[3]!.getUsedConstants.any s.contains) && go args[4]! kinds
+      | _ => false
     | .letE _ _ r b _ =>
       let n := kinds.size
       -- binder `i` (outermost 0) is `bvar (n - 1 - i)` in `r` and `bvar (n - i)` in `b`
@@ -896,6 +942,95 @@ def check6 (env : Environment) (s : NameSet) (names : List Name) : Array String 
         s!"{n} ({modOf env n}){via}:{if inl then " inlinable" else ""}{if spec then " specializable" else ""}"
   return acc
 
+/-- The extension descriptor types (check 7). A binder's type counts when its head is one of them, seen through type
+aliases (`SimplePersistentEnvExtension`, `TagDeclarationExtension`, `LCNF.DeclExt`, `optParam`). -/
+def descriptorTypes : List Name := [`Lean.EnvExtension, `Lean.PersistentEnvExtension, `Lean.ScopedEnvExtension,
+  `Lean.MapDeclarationExtension, `Lean.TagAttribute, `Lean.ParametricAttribute, `Lean.EnumAttributes,
+  `Lean.KeyedDeclsAttribute]
+
+/-- The refusal checks (check 7): `EnvExtension.refused` and its persistent and scoped kinds. -/
+def refusalChecks : List Name := [`Lean.EnvExtension.refused, `Lean.PersistentEnvExtension.refused,
+  `Lean.ScopedEnvExtension.refused]
+
+/-- What a function that takes a descriptor may do only once it refused a copy of it (check 7): record a read, read or
+write the state through a raw primitive, or run one of the descriptor's functions. -/
+def guardedOps : List Name := [`Lean.noteUsageState, `Lean.noteUsageStateNative, `Lean.noteUsageDecl,
+  `Lean.noteUsageDeclNative, `Lean.noteUsageModule, `Lean.noteUsageModuleNative, `Lean.noteUsageScope,
+  `Lean.noteUsageScopeNative, `Lean.PersistentEnvExtension.recordStateRead, `Lean.EnvExtension.getStateRaw,
+  `Lean.EnvExtension.getStateRawUnsafe, `Lean.EnvExtension.modifyStateRaw, `Lean.EnvExtension.getStateImpl,
+  `Lean.PersistentEnvExtension.getStateRaw, `Lean.PersistentEnvExtension.modifyStateRaw,
+  `Lean.PersistentEnvExtension.getModuleEntriesRaw, `Lean.PersistentEnvExtension.getModuleIREntriesRaw,
+  `Lean.PersistentEnvExtension.exportedEntriesRaw, `Lean.ScopedEnvExtension.getStateRaw,
+  `Lean.ScopedEnvExtension.modifyScopes, `Lean.PersistentEnvExtension.addEntryFn,
+  `Lean.PersistentEnvExtension.exportEntriesFn, `Lean.PersistentEnvExtension.addImportedFn,
+  `Lean.ScopedEnvExtension.Descr.addEntry, `Lean.Compiler.LCNF.getDigestedDeclCore?,
+  `Lean.Compiler.LCNF.getDigestedSigCore?]
+
+/-- The functions that take a descriptor and do a guarded operation, but touch no state by it (check 7). -/
+def refusalExempt : List (Name × String) := [
+  (`Lean.stateStackModify, "runs the extension's `addEntry` on the states its caller passes, and reads no environment, \
+    ScopedEnvExtension.lean:292-298; its auxiliary definitions (`_f`, `_sunfold`, `_unsafe_rec`) with it")]
+
+/-- Whether the head of `t`, seen through type aliases (a definition of a type unfolded, at most `fuel` deep), is one of
+`tys`. -/
+partial def headIn (env : Environment) (tys : List Name) (t : Expr) (fuel : Nat := 16) : Bool :=
+  let t := t.consumeMData
+  match t.getAppFn with
+  | .const c us =>
+    tys.contains c || match fuel, env.find? c with
+      | k + 1, some (.defnInfo d) =>
+        d.type.getForallBody.isSort && headIn env tys ((d.value.instantiateLevelParams d.levelParams us).beta t.getAppArgs) k
+      | _, _ => false
+  | _ => false
+
+/-- Whether a declaration of type `ty` takes an extension descriptor (`descriptorTypes`). -/
+def takesDescriptor (env : Environment) (ty : Expr) : Bool :=
+  go ty
+where
+  go : Expr → Bool
+    | .forallE _ d b _ => headIn env descriptorTypes d || go b
+    | .mdata _ b => go b
+    | _ => false
+
+/-- Whether `c` names a guarded operation (`guardedOps`), a private one by its name without the private prefix. -/
+def isGuardedOp (c : Name) : Bool :=
+  guardedOps.contains ((privateToUserName? c).getD c)
+
+/-- Whether every guarded operation in `v` lies in a branch of an `if` (`ite`, `dite`) whose condition names a refusal
+check (`refusalChecks`); with `guarded`, `v` is such a branch. -/
+partial def refusesFirst (v : Expr) (guarded : Bool := false) : Bool :=
+  match v with
+  | .app .. =>
+    let args := v.getAppArgs
+    match v.getAppFn with
+    | .const c _ =>
+      if (c == ``ite || c == ``dite) && args.size == 5 &&
+          args[1]!.getUsedConstants.any (refusalChecks.contains ·) then
+        refusesFirst args[3]! true && refusesFirst args[4]! true
+      else if !guarded && isGuardedOp c then false
+      else args.all (refusesFirst · guarded)
+    | f => refusesFirst f guarded && args.all (refusesFirst · guarded)
+  | .lam _ t b _ | .forallE _ t b _ => refusesFirst t guarded && refusesFirst b guarded
+  | .letE _ t x b _ => refusesFirst t guarded && refusesFirst x guarded && refusesFirst b guarded
+  | .mdata _ b | .proj _ _ b => refusesFirst b guarded
+  | .const c _ => guarded || !isGuardedOp c
+  | _ => true
+
+/-- Check 7 (LINUX-2693): the public declarations that take an extension descriptor and record a read, read or write
+state through it, or run one of its functions (`guardedOps`) before they refuse a copy of it (`refusesFirst`): each
+must refuse a descriptor that is not the registered object first, so that it neither records under a copy's name, which
+hides a later read of the extension (`lean_usage_note_state`'s bit per index), nor runs a copy's functions. For a
+declaration with an `@[implemented_by]` target the target is checked. The guarded operations themselves and
+`refusalExempt` are exempt. -/
+def check7 (env : Environment) : Array (Name × Name) :=
+  env.constants.fold (init := #[]) fun acc n ci =>
+    if isPrivateName n || isGuardedOp n || refusalExempt.any (·.1.isPrefixOf n) || !takesDescriptor env ci.type then acc
+    else
+      let t := (Compiler.getImplementedBy? env n).getD n
+      match (env.find? t).bind valueOf? with
+      | some v => if v.getUsedConstants.any isGuardedOp && !refusesFirst v then acc.push (n, modOf env n) else acc
+      | none => acc
+
 /-- The allowed declarations whose code names no member of `s`: an entry no longer needed. -/
 def staleAllowed (env : Environment) (s : NameSet) : Array Name :=
   allowed.foldl (init := #[]) fun acc (n, _) =>
@@ -960,6 +1095,7 @@ def report (env : Environment) : IO Unit := do
   for x in fmt (check2 env s) do IO.println s!"C2 {x}"
   for x in fmt (check4 env) do IO.println s!"C4 {x}"
   for x in check6 env s (check6Names env) do IO.println s!"C6 {x}"
+  for x in fmt (check7 env) do IO.println s!"C7 {x}"
   for n in staleAllowed env s do IO.println s!"STALE {n}"
   for n in s do
     let m := modOf env n
@@ -1101,6 +1237,11 @@ run_cmd do
     {c6has "plantedSmallReader" " inlinable"}; planted plantedSpecReader reported specializable: \
     {c6has "plantedSpecReader" " specializable"} and inlinable: {c6has "plantedSpecReader" " inlinable"}; control \
     plantedGoodReader reported: {c6.any (·.startsWith "plantedGoodReader ")}; others: {(o.get "C6").toList}"
+  let c7 := check7 env
+  IO.println s!"check 7 (each function that takes a descriptor refuses a copy first): planted plantedNoteFirst \
+    reported: {c7.any (·.1 == `plantedNoteFirst)}; planted plantedNoRefusal reported: \
+    {c7.any (·.1 == `plantedNoRefusal)}; control plantedRefusesFirst reported: {c7.any (·.1 == `plantedRefusesFirst)}; \
+    others: {(dedup (o.get "C7")).toList}"
   IO.println s!"allowed entries whose code names no member of S: {(o.get "STALE").toList}"
   IO.println s!"constructor of PlantedBox in S: \
     {s.toList.any fun n => (privateToUserName? n).getD n == `PlantedBox.mk}"

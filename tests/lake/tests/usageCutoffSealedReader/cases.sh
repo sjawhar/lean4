@@ -125,13 +125,36 @@
 #   elimctl        UNMARKED  control: the same of `Prod`, which holds no raw state
 #   unsafecast     GAP     (E9, the `unsafeCast` boundary) a look-alike of the header, by `unsafeCast`, and of a module's
 #                          sealed entries: N names no member of S
-# A forged extension descriptor (SealRedTeam's forgemod and forgestate, commit 3bbd80d44cec): a copy of a registered
-# descriptor with its name replaced, read with a public reader that records the read under the descriptor's name:
+# A forged extension descriptor: a copy of a registered descriptor, with its name replaced (SealRedTeam's forgemod and
+# forgestate, commit 3bbd80d44cec) or a function replaced and its name kept (LINUX-2693 ruling fade04f4, item 3). Each
+# reader refuses a descriptor that is not the registered object before it records or reads anything, and the refusal
+# keeps N from being kept (`refusedDescriptor.<ext>` in its `sealedReads`):
 #   forgemod       REFUSED `({ simpExtension.ext with name := `forged }).getModuleEntries env i`: a cutoff-on build of
-#                          N panics, the reader refusing the descriptor, and prints what state 1 prints
+#                          N panics with the refusal, state 1 recompiles N, and both print what a fresh build prints
 #   forgestate     REFUSED the same of `EnvExtension.getState`, on a copy of `simpExtension.ext.toEnvExtension` made with
 #                          its private constructor (`priv%`; the `{ e with .. }` notation refuses a private constructor)
+#   forgedeclcore  REFUSED (blocking finding 10, comment 5030983736) `getDeclCore?` of customdecl's table renamed to
+#                          `Lean.Compiler.LCNF.baseExt`, a digested table, so that the read records `T.m1` alone
+#   forgesigcore   REFUSED the same of `getSigCore?` and customext's table, renamed to `Lean.Compiler.LCNF.impureSigExt`
+#   forgeexport    REFUSED the simp extension's descriptor with its name kept and `exportEntriesFn` replaced, read with
+#                          `exportedEntries`
+#   forgeaddentry  REFUSED `Lean.protectedExt` with its name kept and `addEntryFn` replaced, written with `addEntry`
+#   forgescoped    REFUSED the scoped simp extension with its name kept and `descr.addEntry` replaced, run with
+#                          `activateScoped`
 #   forgemodctl    NO GAP  control: the real descriptor, whose read the record names, so that the edit recompiles N
+#   forgeexportctl, forgeaddentryctl, forgescopedctl  NOT REFUSED  controls: the same calls with the real descriptor,
+#                          which no build refuses
+# A refused read hides no later real read of the same extension (blocking finding 10, comment 5030983747): N's record
+# names the state read of the simp extension that N makes after it, as the control's record, N's real read alone
+# (forgehidesctl), does:
+#   forgehides     SHOWN   N reads the state through forgestate's copy, then through the real descriptor
+#   forgehidesnote SHOWN   N calls the public recorder `noteUsageState` itself with the simp extension's index and another
+#                          name, then reads through the real descriptor
+# `ModuleData.entries` records the extensions of the entries it returns (blocking finding 13, comment 5030983780):
+#   entriesunreg   NO GAP  `module` files: X registers T.myExt, M imports X privately and adds an entry, N public-imports
+#                          M (so that N's compile does not load X and never registers T.myExt) and prints the count of
+#                          M's T.myExt entries from `ModuleData.entries`; the edit adds a second entry
+#   entriesreg     NO GAP  control: the same with plain files, whose compile of N registers T.myExt
 # The controls of the by-name routes, each the route's own shape with a declaration that reads no import data or with
 # the recording reader instead, so that the record of each file that opens names no reader past the seal (UNMARKED):
 #   openprivatectl   openprivate's `open private ... from` of `mkInitialExtensionStates`
@@ -153,7 +176,7 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-sealed_cases="direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast extstatecastsrv extstatecases extstatecasesimpl extstateproj extstatematch elimforms elimctl unsafecast openprivatectl openviaplainctl openwrapctl extstatectl extstatewrapctl forgemod forgestate forgemodctl openprivate@direct openprivatein@direct openviaplain@direct openwrap@direct openprivctl@direct privfield@direct privfieldctl@direct unfoldbody@direct unfoldctl@direct implby@direct implbyctl@direct extstateimpl@direct extstatewrap@direct extstatecast@direct extstatecastsrv@direct extstatecases@direct extstatecasesimpl@direct extstateproj@direct extstatematch@direct elimforms@direct elimctl@direct openprivatectl@direct openviaplainctl@direct openwrapctl@direct extstatectl@direct extstatewrapctl@direct forgemod@direct forgestate@direct forgemodctl@direct extstatecasesimpl@drop-getStateImpl+takeApart extstatecast@drop-stateArrays extstatecastsrv@drop-stateArrays extstateimpl@drop-getStateImpl+stateArrays extstatewrap@drop-getStateImpl+stateArrays extstatecases@drop-takeApart extstateproj@drop-takeApart extstatematch@drop-takeApart"
+sealed_cases="direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast extstatecastsrv extstatecases extstatecasesimpl extstateproj extstatematch elimforms elimctl unsafecast openprivatectl openviaplainctl openwrapctl extstatectl extstatewrapctl forgemod forgestate forgemodctl forgedeclcore forgesigcore forgeexport forgeaddentry forgescoped forgeexportctl forgeaddentryctl forgescopedctl forgehides forgehidesnote entriesunreg entriesreg openprivate@direct openprivatein@direct openviaplain@direct openwrap@direct openprivctl@direct privfield@direct privfieldctl@direct unfoldbody@direct unfoldctl@direct implby@direct implbyctl@direct extstateimpl@direct extstatewrap@direct extstatecast@direct extstatecastsrv@direct extstatecases@direct extstatecasesimpl@direct extstateproj@direct extstatematch@direct elimforms@direct elimctl@direct openprivatectl@direct openviaplainctl@direct openwrapctl@direct extstatectl@direct extstatewrapctl@direct forgemod@direct forgestate@direct forgemodctl@direct forgedeclcore@direct forgesigcore@direct forgeexport@direct forgeaddentry@direct forgescoped@direct forgehides@direct forgehidesnote@direct extstatecasesimpl@drop-getStateImpl+takeApart extstatecast@drop-stateArrays extstatecastsrv@drop-stateArrays extstateimpl@drop-getStateImpl+stateArrays extstatewrap@drop-getStateImpl+stateArrays extstatecases@drop-takeApart extstateproj@drop-takeApart extstatematch@drop-takeApart"
 : "${SLICE:=1}" "${SLICES:=1}"
 if [ -z "${CASES:-}" ]; then
   CASES= i=0
@@ -178,7 +201,9 @@ required() {
     openprivatectl|openviaplainctl|openwrapctl|extstatectl|extstatewrapctl|elimctl) echo UNMARKED ;;
     genericraw|markpriv|elimforms) echo MARKED ;;
     unsafecast) echo GAP ;;
-    forgemod|forgestate) echo REFUSED ;;
+    forgemod|forgestate|forgedeclcore|forgesigcore|forgeexport|forgeaddentry|forgescoped) echo REFUSED ;;
+    forgeexportctl|forgeaddentryctl|forgescopedctl) echo "NOT REFUSED" ;;
+    forgehides|forgehidesnote) echo SHOWN ;;
     *) echo "NO GAP" ;;
   esac
 }
@@ -243,6 +268,16 @@ unsafe def T.rawSimpImpl (env : Environment) (i : Nat) : Nat :=
 @[implemented_by T.rawSimpImpl] opaque T.rawSimp (env : Environment) (i : Nat) : Nat'
 # The same count of module `i`'s imported simp entries through the recording `EnvExtension.getState` (the controls)
 RECORDED_SIMP='((Lean.Meta.simpExtension.ext.toEnvExtension.getState env).importedEntriesRaw[i.toNat]!).size'
+# A workspace extension of names (entriesunreg, entriesreg), and the run of M that adds its first entry
+MYEXT='initialize T.myExt : SimplePersistentEnvExtension Name (Array Name) ←
+  registerSimplePersistentEnvExtension { name := `T.myExt, addEntryFn := Array.push, addImportedFn := fun _ => #[] }'
+MYEXT_ADD='run_cmd Lean.modifyEnv (T.myExt.addEntry · `T.foo)'
+# forgestate's copy of the simp extension's descriptor, made with its private constructor (`priv%`)
+FORGED="/-- A copy of the simp extension's descriptor with its name replaced, made with the private constructor. -/
+def T.forged :=
+  let e := Lean.Meta.simpExtension.ext.toEnvExtension
+  (priv% Lean.Environment Lean.EnvExtension.mk) (idx := e.idx) (mkInitial := e.mkInitial) (asyncMode := e.asyncMode)
+    (replay? := e.replay?) (name := \`forged) (genIdx? := e.genIdx?) (logWrites := e.logWrites)"
 # k INLINE IMPORTS -- K's source
 k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 
@@ -250,16 +285,18 @@ k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 edit() {
   case "${2%%@*}" in
     inlinedmodule) printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
-    customext|customextcore)
+    customext|customextcore|forgesigcore)
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Signature .impure) with name := `T.m1, levelParams := [`u] }\n' \
         >> "$1/T/M.lean" ;;
-    customdecl|customdeclcore)
+    customdecl|customdeclcore|forgedeclcore)
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Decl .pure) with name := `T.m1, levelParams := [`u] }\n' \
         >> "$1/T/M.lean" ;;
+    entriesunreg|entriesreg) printf 'run_cmd Lean.modifyEnv (T.myExt.addEntry · `T.bar)\n' >> "$1/T/M.lean" ;;
     specalias) printf 'def T.use (x : Nat) : Nat := T.app (fun y => y + 1) x\n' >> "$1/T/M.lean" ;;
     # an entry and no constant, so that no record of M's names (`open private ... from` reads them all) sees the edit
     extstateimpl|extstatewrap|extstatecast|extstatecastsrv|extstatecases|extstatecasesimpl|extstateproj|extstatematch|\
-      unsafecast|extstatectl|extstatewrapctl|forgemod|forgestate|forgemodctl)
+      unsafecast|extstatectl|extstatewrapctl|forgemod|forgestate|forgemodctl|forgeexport|forgeaddentry|forgescoped|\
+      forgeexportctl|forgeaddentryctl|forgescopedctl|forgehides|forgehidesnote|forgehidesctl)
       printf 'attribute [simp] T.m1\n' >> "$1/T/M.lean" ;;
     *) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
   esac
@@ -276,21 +313,29 @@ import Lean" ;; esac
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
   case "$2" in
     inlinedmodule) printf 'module\npublic theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
-    customext|customextcore)
+    customext|customextcore|forgesigcore)
       printf 'import Lean\ninitialize T.myExt : Lean.Compiler.LCNF.SigExt .impure ← Lean.Compiler.LCNF.mkSigDeclExt .impure `T.myExt\n' \
         > "$1/T/K.lean"
       printf 'import T.K\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
-    customdecl|customdeclcore)
+    customdecl|customdeclcore|forgedeclcore)
       printf 'import Lean\ninitialize T.myExt : Lean.Compiler.LCNF.DeclExt .pure ← Lean.Compiler.LCNF.mkDeclExt .base `T.myExt\n' \
         > "$1/T/K.lean"
       printf 'import T.K\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    entriesunreg)
+      # module files: N's exported view of M skips M's private import of X, so N's compile never registers T.myExt
+      printf 'module\npublic import Lean\npublic section\nopen Lean\n%s\n' "$MYEXT" > "$1/T/X.lean"
+      printf 'module\nmeta import Lean\nmeta import T.X\n%s\npublic theorem T.m1 : True := trivial\n' "$MYEXT_ADD" \
+        > "$1/T/M.lean" ;;
+    entriesreg)
+      printf 'import Lean\nopen Lean\n%s\n' "$MYEXT" > "$1/T/X.lean"
+      printf 'import T.X\n%s\ntheorem T.m1 : True := trivial\n' "$MYEXT_ADD" > "$1/T/M.lean" ;;
     specalias)
       printf 'theorem T.m1 : True := trivial\n@[specialize] def T.app (f : Nat → Nat) (x : Nat) : Nat := f (f x)\n' \
         > "$1/T/M.lean" ;;
     *) printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
   esac
   [ "$3" = 1 ] && edit "$1" "$2"
-  local imports count header='import Lean' pre='' post=''
+  local imports count header='import Lean' pre='' post='' mimport='import T.M'
   case "$2" in
     direct)
       k '' "$SEALED_IMPORTS" > "$1/T/K.lean"
@@ -553,6 +598,53 @@ def T.forged :=
       count='(T.forged.getState env).importedEntriesRaw[i.toNat]!.size' ;;
     forgemodctl)
       imports=''; pre='open Lean'; count='(Lean.Meta.simpExtension.ext.getModuleEntries env i).size' ;;
+    forgedeclcore)
+      imports=''
+      count='((Lean.Compiler.LCNF.getDeclCore? env ({ T.myExt with name := `Lean.Compiler.LCNF.baseExt } : Lean.Compiler.LCNF.DeclExt .pure) `T.m1).map (·.levelParams.length)).getD 0' ;;
+    forgesigcore)
+      imports=''
+      count='((Lean.Compiler.LCNF.getSigCore? env ({ T.myExt with name := `Lean.Compiler.LCNF.impureSigExt } : Lean.Compiler.LCNF.SigExt .impure) `T.m1).map (·.levelParams.length)).getD 0' ;;
+    forgeexport|forgeexportctl)
+      imports=''; pre='open Lean'
+      if [ "$2" = forgeexport ]; then
+        count='(({ Lean.Meta.simpExtension.ext with exportEntriesFn := fun env s => Lean.Meta.simpExtension.ext.exportEntriesFn env s }).exportedEntries env).exported.size'
+      else
+        count='(Lean.Meta.simpExtension.ext.exportedEntries env).exported.size'
+      fi ;;
+    forgeaddentry|forgeaddentryctl)
+      imports=''; pre='open Lean'
+      if [ "$2" = forgeaddentry ]; then
+        count='(if isProtected (({ protectedExt with addEntryFn := fun s _ => s } : PersistentEnvExtension Name Name (List Name × NameSet)).addEntry env `T.zz) `T.zz then 1 else 0)'
+      else
+        count='(if isProtected (protectedExt.addEntry env `T.zz) `T.zz then 1 else 0)'
+      fi ;;
+    forgescoped|forgescopedctl)
+      imports=''; pre='open Lean'
+      if [ "$2" = forgescoped ]; then
+        count='(({ Lean.Meta.simpExtension with descr := { Lean.Meta.simpExtension.descr with addEntry := fun s _ => s } }).activateScoped env `T).header.moduleNames.size'
+      else
+        count='(Lean.Meta.simpExtension.activateScoped env `T).header.moduleNames.size'
+      fi ;;
+    forgehides|forgehidesnote|forgehidesctl)
+      imports=''
+      local first='0'
+      [ "$2" = forgehides ] && first='(T.forged.getState env).importedEntriesRaw[i]!.size'
+      [ "$2" = forgehidesnote ] &&
+        first='(Lean.noteUsageState Lean.Meta.simpExtension.ext.toEnvExtension.idx `bogus Lean.usageStateWrapper env).header.moduleNames.size'
+      pre="$PRIV
+open Lean
+$FORGED
+/-- A read that may hide the next one (\`first\`), then the simp extension's state through its registered descriptor. -/
+def T.both (env : Environment) (i : Nat) : IO Nat := do
+  let a ← IO.lazyPure fun _ => $first
+  let b ← IO.lazyPure fun _ => ((Lean.Meta.simpExtension.ext.toEnvExtension.getState env).importedEntriesRaw[i]!).size
+  return a + b"
+      count='(← T.both env i.toNat)' ;;
+    entriesunreg|entriesreg)
+      imports=''
+      [ "$2" = entriesunreg ] && { header='module
+meta import Lean'; mimport='public import T.M'; }
+      count='((((env.header.moduleData)[i.toNat]!).entries.find? (·.1 == `T.myExt)).map (·.2.size)).getD 0' ;;
     extstatewrapctl)
       cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       { printf '%s\nimport T.OpenPrivate\nopen Lean\n' "$wlean"
@@ -653,7 +745,7 @@ def T.cnt (env : Environment) (opts : Options) : Except String Nat := do
   esac
   [ -n "$direct" ] && header="$DIRECT_IMPORTS
 $header"
-  { printf '%s\n%s\nimport T.M\n%s\n' "$header" "$imports" "$pre"; printf '%s' "${N_BODY/COUNT/$count}"; printf '%s\n' "$post"; } \
+  { printf '%s\n%s\n%s\n%s\n' "$header" "$imports" "$mimport" "$pre"; printf '%s' "${N_BODY/COUNT/$count}"; printf '%s\n' "$post"; } \
     > "$1/T/N.lean"
   printf 'import T.N\n' > "$1/T.lean"
 }
@@ -679,6 +771,13 @@ usepack_part() {
   return 1
 }
 nline() { grep -E 'T\.N\b' "$1" | grep -vE '^(trace|info): ' | head -2 | tr '\n' ' '; }
+# state_names DIR: the extensions whose state N's usage record names as read (`readStates`), one JSON name a line
+state_names() {
+  local u
+  u=$(usepack_part "$1/.lake/build/lib/lean/T/N.usepack" u) || return 0
+  printf '%s' "$u" | sed -nE 's/.*"readStates":\[(.*)\],"recorderHeapFailure".*/\1/p' | grep -oE '\[\[[^]]*\]' |
+    sed 's/^\[//' | sort -u
+}
 
 # The mangled-name probe: P names `ModuleData.entriesRaw` by its real private name, from an elaborator
 probe() {
@@ -744,6 +843,29 @@ public meta import Lean'
       echo "SEAL-RESULT[$c]: EVERY: a plain file reaches Lean.Environment's private part through a plain W; the module control fails: $err"
     else
       echo "SEAL-RESULT[$c]: UNKNOWN: the module control failed without the private-declaration error (exit $rm): $err"
+    fi
+    return
+  fi
+  if [ "$k" = forgehides ] || [ "$k" = forgehidesnote ]; then
+    # N's record names every state read the control's record names: the control is N's second read alone
+    local d rc want got missing
+    for d in "$c-ctl:forgehidesctl${c#"$k"}" "$c:$c"; do
+      mk "${d%%:*}" "${d#*:}" 0
+      rc=0; (cd "${d%%:*}" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "${d%%:*}.out" 2>&1 || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        cat "${d%%:*}.out"; echo "SEAL-RESULT[$c]: INVALID: the build of ${d%%:*} failed (exit $rc)"; return
+      fi
+    done
+    want=$(state_names "$c-ctl"); got=$(state_names "$c")
+    if [ -z "$want" ]; then
+      echo "SEAL-RESULT[$c]: INVALID: the control's record names no state read"
+    else
+      missing=$(comm -23 <(printf '%s\n' "$want") <(printf '%s\n' "$got"))
+      if [ -z "$missing" ]; then
+        echo "SEAL-RESULT[$c]: SHOWN: N's record names the state reads the control's names ($(echo $want)); N's: $(echo $got)"
+      else
+        echo "SEAL-RESULT[$c]: HIDDEN: N's record lacks the state read $(echo $missing) that the control's names; N's: $(echo $got)"
+      fi
     fi
     return
   fi
@@ -834,11 +956,14 @@ EOF
     echo "SEAL-RESULT[$c]: INVALID: fresh builds failed or printed nothing (cutoff off: state 0 exit $rcf0 '$f0', state 1 exit $rcf1 '$f1'; cutoff on: state 1 exit $rcr '$r1')"
     return
   fi
-  # a refused read returns nothing in any build that records reads; the red run shows the edit changes what it reads
-  if [ "$(required "$c")" != KEPT ] && [ "$(required "$c")" != REFUSED ] && [ "$f0" = "$f1" ]; then
-    echo "SEAL-RESULT[$c]: INVALID: the edit changes nothing N prints ('$f0' in both fresh builds)"
-    return
-  fi
+  # a refused read returns nothing in any build that records reads, and a control's read may not change with the edit;
+  # the red run shows the edit changes what the read returns
+  case "$(required "$c")" in KEPT|REFUSED|"NOT REFUSED") ;; *)
+    if [ "$f0" = "$f1" ]; then
+      echo "SEAL-RESULT[$c]: INVALID: the edit changes nothing N prints ('$f0' in both fresh builds)"
+      return
+    fi ;;
+  esac
   # State 0 with the cutoff on, the edit, state 1 with the cutoff on, in one tree
   mk "$c" "$c" 0
   rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s0.out" 2>&1 || rc=$?
@@ -862,16 +987,24 @@ EOF
     else
       echo "SEAL-RESULT[$c]: UNKNOWN: state 1 recompiled N, and its decision names no read of objDigest; $n"
     fi
-  elif [ "$(required "$c")" = REFUSED ]; then
-    # a refusal makes N's read return nothing: a cutoff-on build panics and prints what state 1 with the cutoff on does
+  elif [ "$(required "$c")" = REFUSED ] || [ "$(required "$c")" = "NOT REFUSED" ]; then
+    # a refusal makes N's read return nothing, and names the refused extension in N's `sealedReads`, so that state 1
+    # recompiles N, whose decision names the refusal (`refusedDescriptor`)
     local refusal
-    refusal=$(grep -oE "descriptor 'forged' is not the extension registered at its state index[^\"]*" "$c-r1.out" | head -n 1)
-    if [ -n "$refusal" ] && [ "$s1" = "$r1" ]; then
-      echo "SEAL-RESULT[$c]: REFUSED: a cutoff-on build of N says '$refusal' and prints '$r1'; state 1 printed '$s1' (rebuilt=$rebuilt; cutoff off: '$f0' then '$f1'); $n"
+    refusal=$(cat "$c-s0.out" "$c-s1.out" "$c-r1.out" |
+      grep -oE "descriptor '[^']*' is not the descriptor registered for its state index" | head -n 1)
+    if [ "$(required "$c")" = "NOT REFUSED" ]; then
+      if [ -z "$refusal" ] && ! printf '%s' "$n" | grep -qF 'refusedDescriptor' && [ "$s1" = "$r1" ]; then
+        echo "SEAL-RESULT[$c]: NOT REFUSED: no build refused the descriptor, and state 1 printed '$s1' as a fresh build does (rebuilt=$rebuilt); $n"
+      else
+        echo "SEAL-RESULT[$c]: UNKNOWN: refusal '$refusal'; rebuilt=$rebuilt, printed '$s1', fresh cutoff-on state 1 '$r1'; $n"
+      fi
+    elif [ -n "$refusal" ] && [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ] && printf '%s' "$n" | grep -qF 'refusedDescriptor'; then
+      echo "SEAL-RESULT[$c]: REFUSED: a cutoff-on build says '$refusal'; state 1 recompiled N, which printed '$s1' as a fresh build does (cutoff off: '$f0' then '$f1'); $n"
     elif [ "$rebuilt" = no ] && [ "$s1" != "$r1" ]; then
       echo "SEAL-RESULT[$c]: GAP: state 1 kept N, which printed '$s1', while a fresh cutoff-on build of state 1 prints '$r1' (cutoff off: '$f0' then '$f1'); $n"
     else
-      echo "SEAL-RESULT[$c]: UNKNOWN: no refusal in the cutoff-on build ('$refusal'); rebuilt=$rebuilt, printed '$s1', fresh cutoff-on state 1 '$r1', cutoff off '$f0' then '$f1'; $n"
+      echo "SEAL-RESULT[$c]: UNKNOWN: refusal '$refusal'; rebuilt=$rebuilt, printed '$s1', fresh cutoff-on state 1 '$r1', cutoff off '$f0' then '$f1'; $n"
     fi
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then
     local rule; rule=$(sealedRule "$c")
