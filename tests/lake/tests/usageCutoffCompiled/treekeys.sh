@@ -652,6 +652,94 @@ tk_skip_unify_s0() {
 tk_skip_unify_s1() { tk_z 'instance : MyC3 Nat (Array Nat) Unit := ⟨3⟩'; }
 tk_skip_unify_c_check() { tk_reason; rd_built && rd_message 4 0 && rd_message 3; }
 
+# A subterm the retrieval drops at one position and keys at another (LINUX-4034's architect, on records that differ from
+# run to run only in precision). Z's library simproc, which runs in B's `simp` on B's `myQ 3` (`e`), looks up
+# `myK (myF e) e'` through the keyed retrieval `Simp.getMatchingSimpTheorems`. At `myK`'s first argument the retrieval
+# finds no `myF` edge and drops the `e` under `myF` (a skip event); then it keys the second argument `e'` through the
+# star branch's `myQ` edge. When `e'` is `e`, one object, that key event claims the dropped position, which is then
+# known with the object's own key `myQ`; when `e'` is a copy (`mkAppN e.getAppFn e.getAppArgs`, built as the simproc
+# runs) the dropped position stays unknown. (Copies the code cannot tell apart from `e` are `e`: a goal's two copies
+# reach simp's retrieval as one object, since simp's cache returns the first copy's result for the second; the compiler
+# shares equal closed terms, and turns `mkApp e.appFn! e.appArg!` back into `e`.) B's record must show which
+# (`tk_after_myF`), and in both a lemma under `myK (myF (myQ _)) _` compiles B: a new edge at the node where the query
+# stopped changes what it visits there. On a toolchain without the keyed retrieval (`TREEKEYS_BASE=1`) the simproc reads
+# the set whole, and B's record holds no query.
+tk_share_z() { # SHARED CHANGE: Z's simproc on `myQ _`, with `e` its argument, then CHANGE
+  local body
+  if [ "${TREEKEYS_BASE:-}" = 1 ]; then body=$(tk_seal_whole_ctx_body)
+  else
+    if [ "$1" = 1 ]; then body="  let e' := e"; else body="  let e' := mkAppN e.getAppFn e.getAppArgs"; fi
+    body+=$'\n'"  let q := mkApp2 (mkConst \`\`myK) (mkApp (mkConst \`\`myF) e) e'"
+    body+=$'\n'$(tk_seal_use '(← getMatchingSimpTheorems q).size == 99')
+  fi
+  printf '%s\n' 'import T.A' 'import Lean' 'open Lean Meta Simp' 'def z0 : Nat := 0' \
+    'simproc myDecl (myQ _) := fun e => do' "$body" '  return .continue' "$2" > T/Z.lean
+}
+tk_share_s0() {
+  rd_package; tk_a
+  printf '%s\n' '@[simp] theorem myK_hs (n y : Nat) : myK (myH n) y = myH n := rfl' \
+    '@[simp] theorem myK_sq (x n : Nat) : myK x (myQ n) = x := rfl' >> T/A.lean
+  tk_share_z "$1" ''; tk_b simp 'myQ 3 = 3'
+  printf '%s\n' 'import Lean' 'open Lean Meta DiscrTree' 'def c (n : Name) (a : Nat) := (Key.const n a).usageCode' \
+    '#eval IO.println s!"CODES {c `myK 2} {c `myF 1} {c `myQ 1}"' > Codes.lean
+}
+# PACK: what B's queries of `myK (myF _) _` record below `myF` in the pack PACK, one word each: `myQ`, `unknown` or
+# another code; `none` when PACK holds no such query. Each recorded query rooted at `myK` goes to stderr as
+# `PATH <trie> <keys>`. The cases read B's pack of state 0 (`B0.usepack`, saved before state 1 changes Z): in state 1
+# the new lemma's `myF` edge lets the retrieval key the position anyway.
+tk_after_myF() {
+  local codes
+  codes=$("$LAKE" env lean Codes.lean 2>&1 | sed -n 's/^CODES //p')
+  usepack_part "$1" u | python3 -c '
+import json, sys
+k, f, q = (format(int(x), "016x") for x in sys.argv[1].split())
+try:
+    tq = json.load(sys.stdin)["treeQueries"]
+except Exception:
+    print("none"); sys.exit()
+ks = tq["keys"]; keys = [ks[i:i + 16] for i in range(0, len(ks), 16)]
+nm = {k: "myK", f: "myF", q: "myQ", "f" * 16: "unknown"}
+def node(seq, i):
+    # a recorded query is its nodes in preorder, each node child last argument first; a code`s low byte is its arity
+    c = seq[i]
+    a = 0 if c in ("f" * 16, "f" * 15 + "e") else int(c, 16) & 0xff
+    kids, i = [], i + 1
+    for _ in range(a if a < 0xff and c != "f" * 15 + "e" else 0):
+        if i >= len(seq):
+            break
+        kid, i = node(seq, i)
+        kids.append(kid)
+    return (c, kids), i
+after = set()
+for t in tq["trees"]:
+    if ".".join(t[0]) != "Lean.Meta.simpExtension":
+        continue
+    for p in t[2]:
+        seq = [keys[i] for i in p]
+        if not seq or seq[0] != k:
+            continue
+        print("PATH", t[1], " ".join(nm.get(c, c[-4:]) for c in seq), file=sys.stderr)
+        (c, kids), _ = node(seq, 0)
+        for kid in kids:
+            if kid[0] == f and kid[1]:
+                after.add(nm.get(kid[1][0][0], kid[1][0][0]))
+print(" ".join(sorted(after)) or "none")' "$codes"
+}
+tk_share_lemma_q='@[simp] theorem myK_fq (n y : Nat) : myK (myF (myQ n)) y = myF (myQ n) := rfl'
+tk_share_hit_s0() { tk_share_s0 1; }
+tk_share_save() { cp .lake/build/lib/lean/T/B.usepack B0.usepack 2>/dev/null || true; }
+tk_share_hit_s1() { tk_share_save; tk_share_z 1 "$tk_share_lemma_q"; }
+tk_share_hit_c_check() {
+  local after; tk_reason; after=$(tk_after_myF B0.usepack); echo "AFTER_MYF $after"
+  rd_built && rd_message 2 && [ "$after" = myQ ]
+}
+tk_copy_hit_s0() { tk_share_s0 0; }
+tk_copy_hit_s1() { tk_share_save; tk_share_z 0 "$tk_share_lemma_q"; }
+tk_copy_hit_c_check() {
+  local after; tk_reason; after=$(tk_after_myF B0.usepack); echo "AFTER_MYF $after"
+  rd_built && rd_message 2 && [ "$after" = unknown ]
+}
+
 # A library's simproc (Z's `myDecl`, on `myQ _`) that runs in B's keyed `simp` makes B read the simp family whole, the
 # simp sets and simprocs whose keyed state that simp call hands it, and nothing else (LINUX-4034's architect, R1):
 # code in `SimpM` reaches grind's theorems and the instance table only through a recorded route
