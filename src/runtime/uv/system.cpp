@@ -139,7 +139,10 @@ static lean_obj_res get_uv_string(int (*get)(char *, size_t *)) {
 
 // Std.Internal.UV.System.cwd : IO String
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_cwd() {
-    return get_uv_string(uv_cwd);
+    lean_obj_res r = get_uv_string(uv_cwd);
+    // The working directory names the tree a compile runs in: an observation (`lean_io_record_name`)
+    if (lean_io_result_is_ok(r)) lean_io_record_name(lean_string_cstr(lean_io_result_get_value(r)), "cwd", "dir");
+    return r;
 }
 
 // Std.Internal.UV.System.chdir : @& String → IO Unit
@@ -257,6 +260,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_environ() {
     if (result < 0) {
         return io_result_mk_uv_error(result);
     }
+    // The whole environment, `LEAN_PATH` included: an observation (`lean_io_record_name`)
+    lean_io_record_name("(environment)", "environ", "set");
 
     lean_object* env_array = lean_mk_empty_array();
 
@@ -286,6 +291,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_getenv(b_obj_arg name) {
     size_t size = sizeof(stack_buffer);
 
     int result = uv_os_getenv(name_str, stack_buffer, &size);
+    // Whether the variable was set, not its value: an observation (`lean_io_record_name`), as `IO.getEnv`'s
+    lean_io_record_name(name_str, "getenv", result == UV_ENOENT ? "unset" : "set");
 
     if (result == UV_ENOENT) {
         return lean_io_result_mk_ok(lean_box(0));

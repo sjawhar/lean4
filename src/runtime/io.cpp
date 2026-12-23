@@ -105,7 +105,11 @@ queries the machine's state, records its operation through `lean_io_record_obser
 decides from the record whether the compile gets a key (`Lake.ModuleReads`). The runtime records nothing until
 `IO.startReadRecord`. Not recorded: a raw system call (e.g., in a precompiled extern), what a program the compile runs
 does, past the program's own file, and, during the header's import only, Lean's search for a module on the search path
-(`Lean.SearchPath.withoutReadRecord`).
+(`Lean.SearchPath.withoutReadRecord`). A compile's reads of its process's environment are entries of names that are no
+paths (`lean_io_record_name`): `getenv` of a variable's name, with the state `set` or `unset` (never its value;
+`IO.getEnv`, `Std.Internal.UV.System.osGetenv`), `environ` of the whole environment (the name `(environment)`), and
+`cwd` of the working directory (its path, state `dir`; `IO.currentDir`, `IO.Process.getCurrentDir`,
+`Std.Internal.UV.System.cwd`).
 */
 static std::atomic<bool> g_read_record_on(false);
 static mutex & read_record_mutex() { static mutex m; return m; }
@@ -1485,6 +1489,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_getenv(b_obj_arg env_var) {
             return 0;
         }
     }, env_var_str));
+    lean_io_record_name(env_var_str, "getenv", val ? "set" : "unset");
 
     if (val) {
         object * valLean = mk_string(val);
@@ -1495,6 +1500,8 @@ extern "C" LEAN_EXPORT obj_res lean_io_getenv(b_obj_arg env_var) {
     }
 #else
     char * val = std::getenv(env_var_str);
+    // A compile's read of a variable is an observation (`lean_io_record_name`): whether it was set, not its value
+    lean_io_record_name(env_var_str, "getenv", val ? "set" : "unset");
     if (val) {
         return mk_option_some(mk_string(val));
     } else {
@@ -2038,6 +2045,8 @@ extern "C" LEAN_EXPORT obj_res lean_io_current_dir() {
     char buffer[PATH_MAX];
     char * cwd = getcwd(buffer, sizeof(buffer));
     if (cwd) {
+        // The working directory names the tree a compile runs in: an observation (`lean_io_record_name`)
+        lean_io_record_name(cwd, "cwd", "dir");
         return io_result_mk_ok(mk_string(cwd));
     } else {
         return io_result_mk_error("failed to retrieve current working directory");

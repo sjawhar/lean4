@@ -68,6 +68,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_process_get_current_dir() {
     char path[MAX_PATH];
     DWORD sz = GetCurrentDirectory(MAX_PATH, path);
     if (sz != 0) {
+        lean_io_record_name(std::string(path, sz).c_str(), "cwd", "dir");
         return io_result_mk_ok(lean_mk_string_from_bytes(path, sz));
     } else {
         return io_result_mk_error((sstream() << GetLastError()).str());
@@ -322,6 +323,7 @@ void finalize_process() {}
 extern "C" LEAN_EXPORT obj_res lean_io_process_get_current_dir() {
     char path[PATH_MAX];
     if (getcwd(path, PATH_MAX)) {
+        lean_io_record_name(path, "cwd", "dir");
         return io_result_mk_ok(mk_string(path));
     } else {
         return io_result_mk_error(decode_io_error(errno, nullptr));
