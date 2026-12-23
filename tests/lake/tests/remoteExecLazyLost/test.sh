@@ -131,7 +131,7 @@ eager_rerun_differs_case() (
   b=$(remote_digest "$tree" T.B olean)
   test_cmd rm -- "$FAKE_CAS/${b%%/*}"
   FAKE_WRONG_OUTPUT_DIGEST=T.B:olean LAKE_REMOTE_EXEC_LAZY=0 \
-    status_is nonzero remote_build eager-differs-read "$tree" T.C
+    status_is 1 remote_build eager-differs-read "$tree" T.C
   test_cmd_eq 'T.B!' module_runs eager-differs-read
   match_text 'cannot recover' "$W/eager-differs-read.out"
   match_text 'lake build T.B' "$W/eager-differs-read.out"
@@ -181,7 +181,7 @@ eager_rerun_down_case() (
     match_text '0 cached (0 from manifest), 0 executed, 2 local;' "$W/$name-read.out"
     test_cmd_eq $'local T.B\nlocal T.C\nlocal-cache T.A' remote_results "$name-read"
   else
-    test_exp "$status" != 0
+    test_exp "$status" = 75
     match_text '0 cached (0 from manifest), 1 executed, 0 local;' "$W/$name-read.out"
     test_cmd "$PYTHON" "$REMOTE_FIXTURES/lines_check.py" "$W/$name-read.jsonl" \
       --expect 'T.B:result=error,code=materialize,action=digest'
@@ -189,6 +189,30 @@ eager_rerun_down_case() (
 )
 row eager_rerun_down_case local
 row eager_rerun_down_case fail
+
+# T.B kept by the usage cutoff with the setting off, its record's `.ilean` missing from the tree and its blob lost: the
+# keep exit fetches the `.ilean`, so T.B's own job sends T.B's action again. The unused edit is reverted before the
+# build, so the action is the record's and the answer matches it: T.B's line has the run's result, not `kept`. With no
+# Lake cache, no restore by input hash takes T.B first.
+eager_rerun_kept_case() (
+  local tree=$W/eager-kept ilean
+  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=false FAKE_CAS="$W/eager-kept-cas"
+  unset LAKE_RESTORE_ARTIFACTS
+  new_chain eager-kept
+  unused_edit "$tree"
+  LAKE_REMOTE_EXEC_LAZY=0 remote_build eager-kept-seed "$tree" T.C
+  sed_i 's/^def unused : Nat := 0$/def unused : Nat := 1/' "$tree/T/A.lean"
+  LAKE_REMOTE_EXEC_LAZY=0 remote_build eager-kept-keep "$tree" T.C
+  match_pat '^kept T\.B$' <(remote_results eager-kept-keep)
+  sed_i 's/^def unused : Nat := 1$/def unused : Nat := 0/' "$tree/T/A.lean"
+  ilean=$(remote_digest "$tree" T.B ilean)
+  test_cmd rm -f -- "$tree/$OUT/B.ilean" "$tree/$OUT/B.ilean.hash" "$FAKE_CAS/${ilean%%/*}"
+  LAKE_REMOTE_EXEC_LAZY=0 remote_build eager-kept-read "$tree" T.C
+  match_pat '^T\.B!$' <(module_runs eager-kept-read)
+  match_pat '^executed T\.B$' <(remote_results eager-kept-read)
+  test_exp -f "$tree/$OUT/B.ilean"
+)
+row eager_rerun_kept_case
 
 # L-3: a lost output cannot be rebuilt under --no-build. Use a different once marker.
 no_build_case() (

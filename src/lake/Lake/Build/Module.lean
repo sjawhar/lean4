@@ -3933,9 +3933,9 @@ record retires the record (`retireRecord`). The record is one that this build se
 artifacts, or as a producer that `registerServiceReplay` registered), which is of the inputs of the module's trace, so
 its replay may build the request's inputs. A reader's run (`BuildConfig.heldReader`) replays nothing
 (`materializeHeldFiles?`). The service's answer is counted as any service run of the module is. With the module's own
-job's line `line?`, the answer is that line's outcome, the run's result is the job's at each exit where it has its
-outputs, and the job counts the run (`ModuleLine.countRerun`); a run that another job sends is counted here and adds
-no line. -/
+job's line `line?`, each answer but `UNAVAILABLE` is that line's outcome, the run's result is the job's at each exit
+where it has its outputs, and the job counts the run (`ModuleLine.countRerun`); a run that another job sends is
+counted here and adds no line. -/
 partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
     (setup : JobM ModulePreSetup) (byPath : Bool) (digest : RemoteExec.Digest)
     (line? : Option ModuleLine) : JobM (Except PromotionError Unit) := do
