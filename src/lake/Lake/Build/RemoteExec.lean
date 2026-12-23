@@ -2381,7 +2381,7 @@ public def hashHeldFiles (s : RemoteSession) (target : String)
     else runRetryingLost s (fun _ => pure (.ok (params sent, byDigest))) (noteOutage := false)
   let mut sent := records
   let mut answer ← match ← send sent with
-    | .ok (_, answer) => pure answer
+    | .ok (_, a) => pure a
     | .error e => return .error e
   if let .error e := answer then
     if sent.any (isLostBlob e ·.2.digest) then
@@ -2389,7 +2389,7 @@ public def hashHeldFiles (s : RemoteSession) (target : String)
       if files.isEmpty && sent.isEmpty then
         return .ok (some (#[], records.map fun _ => .error "the build service lost it"))
       answer ← match ← send sent with
-        | .ok (_, answer) => pure answer
+        | .ok (_, a) => pure a
         | .error e => return .error e
   let bad (detail : String) := s!"hashing {target} on the build service failed: {detail}"
   let result ← match answer with
