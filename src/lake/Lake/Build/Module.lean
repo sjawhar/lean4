@@ -5462,7 +5462,8 @@ def needsSharedCacheCheck (savedTrace : SavedTrace) (inputHash : Hash) : JobM Bo
 /--
 Fetch a module's outputs from the build service (contract C5.1): replay an up-to-date trace with no request, its
 outputs taken as the cache restores them (`Module.keepOutputs?`) or once `atRest` found each the trace's bytes
-(`Module.outputsAtRest`), else restore them from the local Lake cache, or a checked shared-cache entry, with no request
+(`Module.outputsAtRest`, which in lazy mode leaves out each held output: an absent one that the trace's service record
+names), else restore them from the local Lake cache, or a checked shared-cache entry, with no request
 (`fromCache`). Outputs with no service record go to the service instead of a replay or a restore when
 `needServiceRecord` says so. Then, with the usage cutoff on and `LAKE_USAGE_CUTOFF_KEEP` not off, the cutoff may keep a
 stale module whose saved trace has a service record and no archive mark, or restore a usage-index entry with a record
@@ -5495,7 +5496,8 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       (readShared : Bool) →
       JobM (Option ModuleOutputArtifacts))
     (stamp : ModuleOutputDescrs → JobM Unit)
-    (atRest : SavedTrace → JobM (Option (Array (FilePath × FileObj)))) : JobM (Option ModuleOutputArtifacts) := do
+    (atRest : SavedTrace → Option RemoteExec.Record → JobM (Option (Array (FilePath × FileObj)))) :
+    JobM (Option ModuleOutputArtifacts) := do
   let fetchStart ← stepClock
   let depTrace ← getTrace
   let inputHash := depTrace.hash
@@ -5578,52 +5580,34 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       let arts? ← if cacheFirst then
         mod.keepOutputs? presetup.isModule presetup.postponeCompile savedTrace.moduleOutputDescrs? cacheWith? remote?
       else pure none
-      -- In lazy mode, a trace with the service's record and its descriptions replays with its held outputs absent: a
-      -- present output with other bytes than its descriptor is not the record's, and the module fetches the record's
-      -- outputs before its log is replayed. Else replayed on their trusted hashes only while the outputs are the
-      -- trace's at rest, as a local replay is (`atRest`, `Module.outputsAtRest`, which removes any that is not): the
-      -- module is then restored or built
-      let lazyHeld := !cacheFirst && s.cfg.lazy && remote?.isSome && savedTrace.moduleOutputDescrs?.isSome
-      let objs? ← if cacheFirst || lazyHeld then pure none else atRest savedTrace
-      if arts?.isSome || objs?.isSome || lazyHeld then
-        let lazy? ← match arts?, s.cfg.lazy, remote?, savedTrace.moduleOutputDescrs? with
-          | none, true, some record, some descrs => do
-            let (saved, files) := mod.outputArtifacts descrs (fun _ => 0) (some record)
-            let mut otherBytes := false
-            for (d, file) in files do
-              unless record.outputs.contains d.ext && (← file.pathExists) do continue
-              -- An output that cannot be hashed fails `computeArtifacts` after the replay, as with the setting off
-              let some art ← (some <$> computeArtifact file d.ext) <|> pure none | continue
-              if art.descr.hash != d.hash then
-                otherBytes := true
-                break
-            if otherBytes then
-              unless (← mod.fetchRecordedOutputs? record exts (some descrs)
-                  (replay? := some fun _ => replay record)) do return none
-              pure none
-            else
-              pure (some (saved, files))
-          | _, _, _, _ => pure none
+      -- Replayed on their trusted hashes only while the outputs are the trace's at rest, as a local replay is (`atRest`,
+      -- `Module.outputsAtRest`, which removes any that is not): the module is then restored or built. In lazy mode, an
+      -- absent output that the trace's service record names is held, and a read fetches it by the record's digest.
+      let held? := if s.cfg.lazy && savedTrace.moduleOutputDescrs?.isSome then remote? else none
+      let objs? ← if cacheFirst then pure none else atRest savedTrace held?
+      if arts?.isSome || objs?.isSome then
         if ← savedTrace.replayCachedIfUpToDate inputHash then
-          let arts : ModuleOutputArtifacts ← match arts?, lazy? with
-            | some arts, _ => do
+          let arts : ModuleOutputArtifacts ← match arts?, held?, savedTrace.moduleOutputDescrs? with
+            | some arts, _, _ => do
               unless (← getNoBuild) || arts.cacheSkipped do
                 (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs
                   (log := savedTrace.log) (remote? := remote? <|> savedTrace.remote?)
                   (fromArchive := savedTrace.fromArchive)
               pure arts
-            | none, some (saved, files) => do
+            | none, some record, some descrs => do
               -- Absent outputs keep their saved hashes, unfetched; present ones are hashed, so `--rehash` applies.
+              let (saved, files) := mod.outputArtifacts descrs (fun _ => 0) (some record)
               let mut hashes : Std.TreeMap String Hash := {}
               for (descr, file) in files do
                 unless (← file.pathExists) do hashes := hashes.insert descr.ext descr.hash
               let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile (remote? := remote?)
                 (hashes := hashes)
               -- `computeArtifacts` omits the cutoff records, and later fetches select only outputs listed here.
-              pure {arts with
+              let arts := {arts with
                 usepack? := saved.usepack?, usage? := saved.usage?
                 resolved? := saved.resolved?, usekey? := saved.usekey?}
-            | none, _ => do
+              pure (arts.withObjs (objs?.getD #[]))
+            | none, _, _ => do
               let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
               pure (arts.withObjs (objs?.getD #[]))
           if let some record := remote? then
@@ -5754,29 +5738,34 @@ def stampLines (stamp? : Option String) : Std.HashMap String String :=
     | _ => m
 
 /--
-The outputs stamp (`Module.outputsStampFile`) of the module's outputs that `descrs` describes, as
-their files in the build directory are now (each file's device, inode, size, and modification and status-change
-times: a file put back with its old size and modification time on a reused inode has another status-change time),
-and each file's description, path and metadata; or none if `ok` rejects a file or a file cannot be
-read. With `hashFiles`, the stamp also records each output's `.hash` file, which
-`Module.computeArtifacts` reads, with its status-change time too.
+The outputs stamp (`Module.outputsStampFile`) of the output files `files`, as they are now in the build directory (each
+file's device, inode, size, and modification and status-change times: a file put back with its old size and
+modification time on a reused inode has another status-change time), and each file's description, path and metadata;
+or none if `ok` rejects a file or a file cannot be read. With `hashFiles`, the stamp also records each output's `.hash`
+file, which `Module.computeArtifacts` reads, with its status-change time too.
 -/
-def Module.stampOutputFiles (mod : Module) (descrs : ModuleOutputDescrs)
+def stampOutputPaths (files : Array (ArtifactDescr × FilePath))
     (ok : ArtifactDescr → IO.FS.Metadata → JobM Bool) (hashFiles := false) (markRacy := false) :
     JobM (Option (String × Array (ArtifactDescr × FilePath × IO.FS.Metadata))) := do
   let line (name : String) (m : IO.FS.Metadata) : BaseIO String :=
     if markRacy then stampLineMarked name m else pure (stampLine name m)
   let mut stamp := ""
-  let mut files := #[]
-  for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
+  let mut stamped := #[]
+  for (descr, path) in files do
     let .ok m ← path.metadata.toBaseIO | return none
     unless (← ok descr m) do return none
     stamp := stamp ++ (← line descr.relPath.toString m) ++ "\n"
     if hashFiles then
       let .ok h ← (FilePath.mk (path.toString ++ ".hash")).metadata.toBaseIO | return none
       stamp := stamp ++ (← line s!"{descr.relPath}.hash" h) ++ "\n"
-    files := files.push (descr, path, m)
-  return some (stamp, files)
+    stamped := stamped.push (descr, path, m)
+  return some (stamp, stamped)
+
+/-- `stampOutputPaths` of the module's outputs that `descrs` describes, at their files in its build directory. -/
+def Module.stampOutputFiles (mod : Module) (descrs : ModuleOutputDescrs)
+    (ok : ArtifactDescr → IO.FS.Metadata → JobM Bool) (hashFiles := false) (markRacy := false) :
+    JobM (Option (String × Array (ArtifactDescr × FilePath × IO.FS.Metadata))) :=
+  stampOutputPaths (mod.outputArtifacts descrs fun _ => default).2 ok hashFiles markRacy
 
 /--
 Whether the `.hash` files of the outputs `files` (`Module.stampOutputFiles`), which
@@ -5981,14 +5970,19 @@ does. Each output's `.hash` file, which `Module.computeArtifacts` trusts, must g
 trace's hash; a missing one (as a restore from a cache that the package does not write leaves) is written from the
 trace once the output's bytes are read. A stat of each output and of its `.hash` file on each replay, and a read of
 each output whose stat changed, once after the compile that wrote it too. With `--rehash`, each output is read. A
-trace that describes no outputs (an older Lake's) is taken as it is. Returns `none` where the module must compile, else
-each output's object, read at rest with the trace's hash (the stamp's, or the one read again), which the replayed
-artifacts carry (`ModuleOutputArtifacts.withObjs`), so that an importer's compile reads none of them.
+trace that describes no outputs (an older Lake's) is taken as it is. With `held?` (in lazy mode, the trace's service
+record), an output whose file is absent and that the record names is held: a read fetches it by the record's digest
+(`Module.fetchRecordedOutputs?`), no step here checks it, and the stamp gets no line of it, so that the first replay
+after that fetch reads it at rest. An output that is here goes through every step. Returns `none` where the module must
+compile, else each output's object, read at rest with the trace's hash (the stamp's, or the one read again), which the
+replayed artifacts carry (`ModuleOutputArtifacts.withObjs`), so that an importer's compile reads none of them.
 -/
-def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM (Option (Array (FilePath × FileObj))) := do
+def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) (held? : Option RemoteExec.Record := none) :
+    JobM (Option (Array (FilePath × FileObj))) := do
   -- A trace of an older Lake describes no outputs, so nothing is checked against it (as before)
   let some descrs := savedTrace.moduleOutputDescrs? | return some #[]
-  let descrs := {descrs with ltar? := none}
+  let outs ← (mod.outputArtifacts {descrs with ltar? := none} fun _ => default).2.filterM fun (descr, path) => do
+    return !held?.any (·.outputs.contains descr.ext) || (← path.pathExists)
   let reject (descr : ArtifactDescr) (path : FilePath) : JobM Unit := do
     let cache ← getLakeCache
     let entry? : Option String ← id do
@@ -6003,11 +5997,11 @@ def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM (Option
         the module compiles"
     removeFileIfExists path
     clearFileHash path
-  let mut files? ← mod.stampOutputFiles descrs (fun _ _ => pure true) (hashFiles := true)
+  let mut files? ← stampOutputPaths outs (fun _ _ => pure true) (hashFiles := true)
   if files?.isNone then
     -- A restore that wrote no `.hash` files (from a cache that the package does not write): each such output is read,
     -- and its `.hash` file written from the trace where its bytes are the trace's
-    for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
+    for (descr, path) in outs do
       if ← (FilePath.mk (path.toString ++ ".hash")).pathExists then continue
       match ← readAtRest path descr.hash with
       | .same _ => writeFileHash path descr.hash
@@ -6015,7 +6009,7 @@ def Module.outputsAtRest (mod : Module) (savedTrace : SavedTrace) : JobM (Option
         reject descr path
         return none
       | .unreadable | .unsettled => return none
-    files? ← mod.stampOutputFiles descrs (fun _ _ => pure true) (hashFiles := true)
+    files? ← stampOutputPaths outs (fun _ _ => pure true) (hashFiles := true)
   let some (now, files) := files? | return none
   let stamp? ← (← getStamps).find? mod.outputsStampFile mod.name.toString
   let old := if (← getTrustHash) then stampLines stamp? else {}
@@ -6399,7 +6393,8 @@ where
       try
         mod.fetchRemote presetup s line savedTrace
           (fun t needRecord other? readShared => fromLocalCache presetup line t needRecord other? readShared)
-          (fun descrs => do if stamps then mod.stampOutputDescrs descrs (hashFiles := true)) mod.outputsAtRest
+          (fun descrs => do if stamps then mod.stampOutputDescrs descrs (hashFiles := true))
+          (fun t held? => mod.outputsAtRest t held?)
       catch e =>
         line.countRerun
         throw e

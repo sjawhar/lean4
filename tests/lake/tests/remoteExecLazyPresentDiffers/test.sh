@@ -3,12 +3,15 @@ source ../common.sh
 ./clean.sh
 source ../remoteExec/lazy.sh
 
-# `LAKE_REMOTE_EXEC_LAZY=1` changes no action, no input hash and none of the module's files that later steps read when an
-# output file of the module is in the build directory with other bytes than its service record gives (README, "Outputs
-# the service holds"), and neither the messages that a build prints nor its exit, with the service down or when an
-# output file there cannot be read or hashed or its `.hash` is stale or read-only. Each row makes one state, runs the
-# same `lake` commands on a copy of it with the setting on and on another copy with the setting off, and compares what
-# they leave or print. A compile on this machine gives other bytes than the service's through `skew_toolchain`.
+# `LAKE_REMOTE_EXEC_LAZY=1` changes no action, no input hash, no module run and none of the bytes that later steps read of
+# the module's outputs when an output file of the module is in the build directory with other bytes than its service
+# record gives (README, "Outputs the service holds"), and neither the messages that a build prints nor its exit when an
+# output file there cannot be read or hashed or its `.hash` is stale or read-only. Under either setting a replay first
+# reads each output file that is here at rest (`Module.outputsAtRest`): other bytes are removed, with a warning, and the
+# module goes to the service again. With the setting on, an absent output that the record names is held, and a later
+# read fetches it by the record's digest. Each row makes one state, runs the same `lake` commands on a copy of it with
+# the setting on and on another copy with the setting off, and compares what they leave or print. A compile on this
+# machine gives other bytes than the service's through `skew_toolchain`.
 export LAKE_REMOTE_EXEC_LAZY=1
 
 # skew_toolchain: the tested Lake beside a `lean` that, while the file $SKEW_ON exists, compiles T/B.lean with one more
@@ -64,9 +67,25 @@ for line in (log.read_text().splitlines() if log.exists() else []):
 PY
 }
 
-# present_facts LABEL TREE: T.B's `.olean` in the build directory, each action that takes it and T.C's input hash
+# read_digest TREE EXT FILE: the bytes that a read of T.B's output EXT at FILE takes, as `file_digest` gives them: the
+# file's, or for an absent file that T.B's trace names in its service record (held), the record's, which the read fetches
+read_digest() {
+  if [ -e "$3" ] || [ ! -e "$1/$OUT/B.trace" ]; then
+    file_digest "$3"
+    return
+  fi
+  "$PYTHON" - "$1/$OUT/B.trace" "$2" <<'PY'
+import json, sys
+out = (json.load(open(sys.argv[1])).get('remote') or {}).get('outputs', {}).get(sys.argv[2])
+print(out['digest'] if out else 'missing')
+PY
+}
+
+# present_facts LABEL TREE: the bytes that a read of T.B's `.olean` takes (`read_digest`), the modules that LABEL ran on
+# the service, each action that takes T.B's `.olean` and T.C's input hash
 present_facts() {
-  echo "T.B .olean: $(file_digest "$2/$OUT/B.olean")"
+  echo "T.B .olean: $(read_digest "$2" olean "$2/$OUT/B.olean")"
+  echo "module runs: $(module_runs "$1" | sort | tr '\n' ' ')"
   echo "actions that take T.B's .olean:"
   actions "$1" T/B.olean
   if [ -e "$2/$OUT/C.trace" ]; then echo "T.C input hash: $(dep_hash "$2/$OUT/C.trace")"; fi
@@ -79,28 +98,15 @@ c_facts() {
   actions "$1" T/B.c
 }
 
-# held_facts LABEL TREE: T.B's `.olean`, `.ilean`, `.c` and `.ltar` in the build directory, and each request of LABEL that
-# materializes a file of T.B (as its path in the build directory and its digest) or runs an action of T.B
+# held_facts LABEL TREE: the bytes that a read of T.B's `.olean`, `.ilean`, `.c` and `.ltar` takes (`read_digest`), and
+# the modules that LABEL ran on the service. Which held files a build fetches is the setting's to decide, so the
+# requests that fetch them are not compared.
 held_facts() {
   local file
   for file in lib/lean/T/B.olean lib/lean/T/B.ilean ir/T/B.c ir/T/B.ltar; do
-    echo "T.B ${file##*/}: $(file_digest "$2/.lake/build/$file")"
+    echo "T.B ${file##*/}: $(read_digest "$2" "${file##*.}" "$2/.lake/build/$file")"
   done
-  "$PYTHON" - "$W/$1.requests" <<'PY'
-import json, sys
-from pathlib import Path
-log = Path(sys.argv[1])
-lines = []
-for r in (map(json.loads, log.read_text().splitlines()) if log.exists() else []):
-    if r.get('method') == 'materialize':
-        for f in r['params']['files']:
-            rel = ('/' + f['path']).split('/.lake/build/', 1)[-1]
-            if rel.startswith(('lib/lean/T/B.', 'ir/T/B.')):
-                lines.append(f"materialize {rel} {f['digest']}")
-    elif r.get('method') == 'run' and r['params']['target'].startswith('T.B'):
-        lines.append(f"run {r['params']['target']}")
-print('requests:', *sorted(lines), sep='\n  ')
-PY
+  echo "module runs: $(module_runs "$1" | sort | tr '\n' ' ')"
 }
 
 # on_off NAME FACTS STEP...: from copies of the tree $W/NAME, of its Lake cache and of the fake's store, `lake STEP` (each
@@ -187,7 +193,8 @@ olean_state() {
   fi
 }
 
-# Rows olean-other and olean-record: from olean_state, `lake build T.B` and `lake build T.C`
+# Rows olean-other and olean-record: from olean_state, `lake build T.B` and `lake build T.C`. With a local compile's bytes
+# (olean-other), `lake build T.B` removes T.B's `.olean` and runs T.B on the service under either setting.
 present_olean() {
   olean_state "$1" "$2"
   on_off "$1" present_facts 'build T.B' 'build T.C'
@@ -203,8 +210,10 @@ present_olean_cache() {
   match_pat '^[0-9a-f]{16} ' "$W/$1-on.facts"
 }
 
-# Rows held-*: from olean_state with a local compile's bytes, STEPs that read T.B's other outputs, which the setting off
-# fetches when T.B starts: `lake build +T.B:ilean`, the archive facet, and `lake build T.B` then the reader `lake pack`
+# Rows held-*: from olean_state with a local compile's bytes, STEPs that read T.B's other outputs: `lake build
+# +T.B:ilean`, the archive facet, and `lake build T.B` then the reader `lake pack`. Under either setting the first step
+# removes T.B's `.olean` and runs T.B on the service; the setting off then fetches each output of T.B, the setting on
+# those that a step reads.
 held_steps() {
   local name=$1
   shift
@@ -263,9 +272,11 @@ for line in text.splitlines():
 # Rows down-local and down-fail: from olean_state with a local compile's bytes and T.A built first with the setting
 # off, so that T.B alone has held outputs, among them its `.ilean`, which no Lake cache entry holds (the artifact cache
 # is off); from copies of that state, `lake build T.C` with the service down and LAKE_REMOTE_EXEC_FALLBACK=FALLBACK,
-# with the setting on and with it off. The exit and the messages printed, T.B's saved log among them, are the same, and
-# T.B's message prints MARKERS times: once, from its compile here, under `local`, and never under `fail`, whose error
-# ends T.B's job before any replay.
+# with the setting on and with it off. The exit is the same, and under each setting T.B's message prints MARKERS times:
+# once, from its compile here, under `local`, and never under `fail`, whose error ends T.B's job before any replay. The
+# messages are not the same: the setting off first fetches T.B's missing outputs, which fails with the service down,
+# while the setting on holds them and reads T.B's `.olean` at rest first, so only its build removes that file with a
+# warning, and under `fail` it fails at the compile's service decision instead of at the fetch.
 present_down() {
   local name=$1 fallback=$2 markers=$3 setting lazy status failures=0
   olean_state "$name" other "$OUT/B.olean" T.A
@@ -283,8 +294,11 @@ present_down() {
       LAKE_CACHE_DIR="$W/$name-$setting-cache" service_at "$name-$setting" "$W/$name-$setting" build T.C || status=$?
     messages "$name-$setting" "$W/$name-$setting" "$status" > "$W/$name-$setting.messages"
   done
-  test_cmd diff -u "$W/$name-on.messages" "$W/$name-off.messages" || failures=$((failures + 1))
-  test_exp "$(grep -c B-eval-marker "$W/$name-on.messages" || true)" = "$markers" || failures=$((failures + 1))
+  test_exp "$(sed -n 1p "$W/$name-on.messages")" = "$(sed -n 1p "$W/$name-off.messages")" || failures=$((failures + 1))
+  for setting in on off; do
+    test_exp "$(grep -c B-eval-marker "$W/$name-$setting.messages" || true)" = "$markers" || failures=$((failures + 1))
+  done
+  match_text "T/B.olean' does not hold the bytes its trace records" "$W/$name-on.messages" || failures=$((failures + 1))
   test_exp "$failures" = 0
 }
 
@@ -318,19 +332,22 @@ after_marker() {
 # files, its archive and the archive's `.hash`; from copies of that state, each with the damage of row NAME, `lake build
 # TARGET` (by default T.B) with the service up, with the setting on and with it off, each under `timeout`, so that a
 # build that blocks on a read ends with exit 124. The exit is EXPECTED under both settings, the messages printed are the
-# same, and a line that holds TEXT prints after T.B's saved log: a lazy replay decides its fetch before the log without
-# the outputs it cannot hash, hashes and checks its artifacts after it, and takes an existing `.hash` file without
-# writing it.
+# same, and a line that holds TEXT prints: after T.B's message where MARKERS is 1, and with no message of T.B where it
+# is 0. A replay first reads each output but the archive at rest (`Module.outputsAtRest`), taking an existing `.hash`
+# file without writing it: an output that it cannot read stops the replay, and T.B goes to the service again, whose
+# outputs replace T.B's. The archive is checked after the replay.
 #   unhashable-record: T.B's `.ilean`, an output that its record holds, with mode 000 and no `.hash`
-#   dir-record: a directory at T.B's `.ilean`, with no `.hash`
-#   fifo-record: a FIFO at T.B's `.ilean`, whose `.hash` Lake trusts, so that no build opens it
+#   dir-record: a directory at T.B's `.ilean`, with no `.hash`, which T.B's service build cannot remove, so it fails
+#     before it prints T.B's message
+#   fifo-record: a FIFO at T.B's `.ilean`, whose `.hash` Lake trusts: no build may block on it
 #   readonly-hash: T.B's `.ilean.hash` with mode 0444, which needs a user other than root
 #   unreadable-stale-hash: T.B's `.ilean` with mode 000 and a `.hash`, which Lake trusts, with another hash than the
-#     trace's; T.B's outputs are then not its record's, so the TARGET T.C, which imports T.B, promotes it first
+#     trace's; T.B goes to the service again before the TARGET T.C, which imports T.B
 #   stale-ltar-hash: T.B's `.ltar.hash` with another hash
 #   unreadable-ltar: T.B's `.ltar` with mode 000
 present_damaged() {
-  local name=$1 expected=$2 text=$3 target=${4:-T.B} tree=$W/$1 ir=.lake/build/ir/T setting lazy copy status failures=0
+  local name=$1 expected=$2 markers=$3 text=$4 target=${5:-T.B} tree=$W/$1 ir=.lake/build/ir/T setting lazy copy status
+  local failures=0
   held_seed "$name" "$OUT/B.ilean"
   remote_build "$name-ltar" "$tree" +T.B:ltar
   test_exp -f "$tree/$OUT/B.ilean"
@@ -375,7 +392,53 @@ present_damaged() {
   done
   test_cmd diff -u "$W/$name-on.messages" "$W/$name-off.messages" || failures=$((failures + 1))
   test_exp "$(sed -n 1p "$W/$name-on.messages")" = "exit $expected" || failures=$((failures + 1))
-  test_cmd after_marker "$W/$name-on.messages" "$text" || failures=$((failures + 1))
+  if [ "$markers" = 1 ]; then
+    test_cmd after_marker "$W/$name-on.messages" "$text" || failures=$((failures + 1))
+  else
+    no_match_text B-eval-marker "$W/$name-on.messages" || failures=$((failures + 1))
+    match_text "$text" "$W/$name-on.messages" || failures=$((failures + 1))
+  fi
+  test_exp "$failures" = 0
+}
+
+# Row rewritten-olean: the held chain, then `lake build +T.B:ltar`, which fetches T.B's outputs and writes their `.hash`
+# files; T.B's `.c` removed with its `.hash`, so that the record holds it again; from copies of that state, each with
+# T.B's `.olean` rewritten in place with a local compile's bytes and its `.hash` left as it was, `lake build T.B` with the
+# setting on and with it off. Under either setting no build replays T.B's trace, which names the service's record, with
+# those bytes: the replay reads the `.olean` at rest first, removes it with a warning, and T.B goes to the service again,
+# so no output file of T.B is left with other bytes than its record (`record_bytes`).
+present_rewritten() {
+  local name=$1 tree=$W/$1 ir=.lake/build/ir/T setting lazy copy olean hash inode status failures=0
+  held_seed "$name" "$OUT/B.olean"
+  remote_build "$name-ltar" "$tree" +T.B:ltar
+  test_exp -f "$tree/$OUT/B.olean.hash"
+  rm "$tree/$ir/B.c" "$tree/$ir/B.c.hash"
+  local_skew "$name"
+  mkdir -p "$LAKE_CACHE_DIR"
+  for setting in on off; do
+    if [ "$setting" = on ]; then lazy=1; else lazy=0; fi
+    copy=$W/$name-$setting
+    cp -a "$tree" "$copy"
+    cp -a "$LAKE_CACHE_DIR" "$copy-cache"
+    cp -a "$FAKE_CAS" "$copy-cas"
+    olean=$copy/$OUT/B.olean
+    hash=$(cat "$olean.hash")
+    inode=$(stat -c %i "$olean")
+    chmod u+w "$olean"
+    cat "$W/$name-local/$OUT/B.olean" > "$olean"
+    chmod u-w "$olean"
+    test_exp "$(stat -c %i "$olean")" = "$inode"
+    test_exp "$(cat "$olean.hash")" = "$hash"
+    test_exp "$(file_digest "$olean")" != "$(remote_digest "$copy" T.B olean)"
+    status=0
+    LAKE_REMOTE_EXEC_LAZY=$lazy LAKE_CACHE_DIR="$copy-cache" FAKE_CAS="$copy-cas" \
+      service_at "$name-$setting" "$copy" build T.B || status=$?
+    messages "$name-$setting" "$copy" "$status" > "$copy.messages"
+    test_cmd record_bytes "$copy" || failures=$((failures + 1))
+    test_exp "$status" = 0 || failures=$((failures + 1))
+    test_exp -n "$(module_runs "$name-$setting" T.B)" || failures=$((failures + 1))
+    match_text "T/B.olean' does not hold the bytes its trace records" "$copy.messages" || failures=$((failures + 1))
+  done
   test_exp "$failures" = 0
 }
 
@@ -391,15 +454,16 @@ row() {
 row olean-record present_olean olean-record record
 row olean-other present_olean olean-other other
 row olean-other-cache present_olean_cache olean-other-cache
+row rewritten-olean present_rewritten rewritten-olean
 row down-local present_down down-local local 1
 row down-fail present_down down-fail fail 0
-row unhashable-record present_damaged unhashable-record 1 'permission denied (error code: 13)'
-row dir-record present_damaged dir-record 1 'inappropriate type (error code: 21, illegal operation on a directory)'
-row fifo-record present_damaged fifo-record 0 'Build completed successfully'
-row readonly-hash present_damaged readonly-hash 0 'Build completed successfully'
-row unreadable-stale-hash present_damaged unreadable-stale-hash 1 'promoting T.B: materializing failed' T.C
-row stale-ltar-hash present_damaged stale-ltar-hash 0 'T/B.ltar: does not match the hash recorded when it was packed'
-row unreadable-ltar present_damaged unreadable-ltar 1 'permission denied (error code: 13)'
+row unhashable-record present_damaged unhashable-record 0 1 'Build completed successfully'
+row dir-record present_damaged dir-record 1 0 'inappropriate type (error code: 21, illegal operation on a directory)'
+row fifo-record present_damaged fifo-record 0 1 'Build completed successfully'
+row readonly-hash present_damaged readonly-hash 0 1 'Build completed successfully'
+row unreadable-stale-hash present_damaged unreadable-stale-hash 0 1 'Build completed successfully' T.C
+row stale-ltar-hash present_damaged stale-ltar-hash 0 1 'T/B.ltar: does not match the hash recorded when it was packed'
+row unreadable-ltar present_damaged unreadable-ltar 1 1 'permission denied (error code: 13)'
 row outage outage
 row held-ilean held_steps held-ilean 'build +T.B:ilean'
 row held-ltar held_steps held-ltar 'build +T.B:ltar'
