@@ -17,10 +17,19 @@ SELECT is false and `T.b : Bool` when it is true. State 0 hands the compile fals
 Each runs in the way `plain` (usage cutoff off; only the input changes between the states) and the way `cutoff`
 (usage cutoff on; the state-1 edit also changes `T.b`, which the state-0 compile did not read), and envdecl also in the
 way `index` (the usage index, lakekeep-02 `index`: `T.N`'s outputs and trace are removed before the state-1 build,
-and a writable artifact cache holds the state-0 compile). Cases are the arguments, else `CASES`, else every case.
+and a writable artifact cache holds the state-0 compile).
 
-With MODULE_FIXTURES=1 (the sibling test `compileKeyInputsModules`), every Lean file of a case is a `module` file
-(`usageCutoffCompiled/modulize.py`), so that the cutoff way decides under the module-file cutoff.
+Two environment variables give the other forms of the cases (the sibling tests `compileKeyInputsModules` and
+`compileKeyInputsService`):
+  MODULE_FIXTURES=1   every Lean file of a case is a `module` file (`usageCutoffCompiled/modulize.py`), so the cutoff
+                      way decides under the module-file cutoff
+  CUTOFF_VIA=service  every cutoff-on build compiles through Lake's service mode against the local fake service of the
+                      remoteExec tests (`remoteExec/fake_lean_remote.py`), with no local fallback, as LINUX-2390's U1
+                      runs its cases; the fresh builds stay local. The default cases are then those whose input the
+                      service hands the compile: weak-cutoff and ownership-cutoff (the service hands a compile no
+                      variable of Lake's environment, and its source under a path of its own). A case whose state-0
+                      build did not compile `T.N` through the service is INVALID.
+Cases are the arguments, else `CASES`, else every default case.
 
 Each case builds state 0 and state 1 from scratch in trees of their own (the fresh values), then state 0 and state 1
 one after the other in one tree. Its result is:
@@ -39,13 +48,21 @@ HERE = Path(__file__).resolve().parent
 ROOT = Path(tempfile.mkdtemp(prefix="work-", dir=Path.cwd()))
 LAKE = shlex.split(os.environ.get("LAKE", "lake"))
 MODULES = os.environ.get("MODULE_FIXTURES") == "1"
+VIA = os.environ.get("CUTOFF_VIA") or "local"
 ENV = os.environ.copy()
 for k in ["LAKE_USAGE_CUTOFF", "LAKE_USAGE_CUTOFF_KEEP", "LAKE_USAGE_CUTOFF_TRACE", "LAKE_REMOTE_EXEC",
-          "LAKE_REMOTE_CACHE", "LAKE_LEAN_ENV", "LAKEKEEP_SELECT", "MODULE_FIXTURES", "CASES"]:
+          "LAKE_REMOTE_EXEC_CLIENT", "LAKE_REMOTE_EXEC_FALLBACK", "LAKE_REMOTE_EXEC_LOG", "LAKE_REMOTE_CACHE",
+          "LAKE_LEAN_ENV", "LAKEKEEP_SELECT", "MODULE_FIXTURES", "CUTOFF_VIA", "CASES"]:
     ENV.pop(k, None)
 ENV.update(LAKE_CACHE_DIR="", LAKE_ARTIFACT_CACHE="false", LAKE_RESTORE_ARTIFACTS="false")
 OUT = Path(".lake/build/lib/lean/T")
 RESULTS = []
+if VIA == "service":
+    SERVICE = dict(
+        LAKE_REMOTE_EXEC="grpc://fake:1", LAKE_REMOTE_EXEC_CLIENT=str(HERE.parent / "remoteExec/fake_lean_remote.py"),
+        LAKE_REMOTE_EXEC_TOOLCHAIN="sha256:" + "0" * 63 + "1", LAKE_REMOTE_EXEC_FALLBACK="fail",
+        LAKE_REMOTE_EXEC_SYSROOT=subprocess.run(["lean", "--print-prefix"], stdout=subprocess.PIPE, text=True,
+                                                check=True).stdout.strip())
 if MODULES:
     # loaded from the checked-in tree, which gets no `__pycache__`
     sys.dont_write_bytecode = True
@@ -118,8 +135,18 @@ def write_state(p, input, way, state):
     put(p / srcdir / "T/N.lean", READ.replace("@SELECT@", SELECT[input]).replace("@OUTSIDE@", str(outside(p))))
 
 
+def service_ran(log):
+    """Whether the fake service's request log `log` holds a `run` of `T.N`."""
+    rows = [json.loads(l) for l in log.read_text().splitlines() if l.strip()] if log.exists() else []
+    return any(r.get("method") == "run" and r.get("params", {}).get("target") == "T.N" for r in rows)
+
+
 def run(p, label, input, state, cutoff, cache=None):
     env = ENV | {"LAKE_USAGE_CUTOFF": "true" if cutoff else "false", "LAKE_USAGE_CUTOFF_TRACE": "true"}
+    served = cutoff and VIA == "service"
+    if served:
+        env.update(SERVICE, FAKE_CAS=f"{p}.svc-cas", FAKE_LOG=str(ROOT / (label + ".requests")),
+                   LAKE_CACHE_DIR=f"{p}.svc-cache")
     if input in ("env", "envdecl"):
         env["LAKEKEEP_SELECT"] = "b" if state else "a"
     if input == "envdecl":
@@ -127,7 +154,8 @@ def run(p, label, input, state, cutoff, cache=None):
     if cache:
         env.update(LAKE_CACHE_DIR=str(cache), LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true")
     cmd = LAKE + ["build", "-v", "T.N"]
-    shown = {k: env[k] for k in ("LAKE_USAGE_CUTOFF", "LAKEKEEP_SELECT", "LAKE_LEAN_ENV", "LAKE_CACHE_DIR") if k in env}
+    shown = {k: env[k] for k in ("LAKE_USAGE_CUTOFF", "LAKEKEEP_SELECT", "LAKE_LEAN_ENV", "LAKE_CACHE_DIR",
+                                 "LAKE_REMOTE_EXEC") if k in env}
     print("COMMAND:", p, " ".join(cmd), json.dumps(shown), flush=True)
     r = subprocess.run(cmd, cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     (ROOT / (label + ".log")).write_text(r.stdout)
@@ -136,7 +164,8 @@ def run(p, label, input, state, cutoff, cache=None):
     vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', r.stdout)
     seen = re.findall(r'LAYER1-SEEN: ([^\r\n]+)', r.stdout)
     built = re.search(r'\bBuilt T\.N(?:\s|$)', r.stdout) is not None
-    return dict(exit=r.returncode, value=vals[-1] if vals else None, seen=seen[-1] if seen else None, built=built)
+    return dict(exit=r.returncode, value=vals[-1] if vals else None, seen=seen[-1] if seen else None, built=built,
+                served=served and service_ran(ROOT / (label + ".requests")))
 
 
 def case(input, way):
@@ -158,9 +187,12 @@ def case(input, way):
     s1 = run(inc, name + "-s1", input, 1, cutoff, cache)
     row = dict(name=name, fresh0=b0["value"], fresh1=b1["value"], observed=s1["value"], built=s1["built"],
                seen=[b0["seen"], b1["seen"], s0["seen"], s1["seen"]], exit_codes=[b0["exit"], b1["exit"], s0["exit"], s1["exit"]])
+    via_service = cutoff and VIA == "service"
+    if via_service:
+        row["served"] = [s0["served"], s1["served"]]
     if MODULES:
         row["modules"] = True
-    if any(x["exit"] or x["value"] is None for x in (b0, b1, s0, s1)):
+    if any(x["exit"] or x["value"] is None for x in (b0, b1, s0, s1)) or via_service and not s0["served"]:
         status = "INVALID"
     elif b0["value"] == b1["value"]:
         status = "NOT HANDED" if b0["seen"] == b1["seen"] == "none" and input == "env" else "INVALID"
@@ -175,7 +207,10 @@ def case(input, way):
     print(f"LAYER1-RESULT[{name}]: {status}: {json.dumps(row)}", flush=True)
 
 
-default = [f"{i}-{w}" for i in SELECT for w in ("plain", "cutoff")] + ["envdecl-index"]
+if VIA == "service":
+    default = ["weak-cutoff", "ownership-cutoff"]
+else:
+    default = [f"{i}-{w}" for i in SELECT for w in ("plain", "cutoff")] + ["envdecl-index"]
 names = sys.argv[1:] or os.environ.get("CASES", "").split() or default
 for n in names:
     input, way = n.rsplit("-", 1)
