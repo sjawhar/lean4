@@ -2811,13 +2811,75 @@ def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (arts : ModuleOut
   return arts
 
 /--
+The directory of the package's compiles in progress (`Module.buildLean`): each compile's own directory, and each
+module's publication lock (`Module.lockPublication`).
+-/
+def Package.stageDir (pkg : Package) : FilePath :=
+  pkg.buildDir / "stage"
+
+/-- The module's publication lock file, `<stage dir>/<module>.lock` (`Module.lockPublication`). -/
+def Module.publicationLockFile (mod : Module) : FilePath :=
+  mod.pkg.stageDir / s!"{mod.name}.lock"
+
+/--
+Takes the module's publication lock, an exclusive `flock` of `<stage dir>/<module>.lock`, and returns its handle; the
+kernel releases it when the process dies. A compile holds it while it puts its outputs, records and trace in the
+build directory (`Module.buildLean`; on the build service `Module.buildRemote`, `Module.promote` and
+`Module.restorePromoted?`), so that two builds that share the package's build directory (workspaces that
+require one path package) publish one compile after the other, never parts of two. The wait runs on a dedicated
+task, as an input lock's does (`Lake.InputLock`).
+-/
+def Module.lockPublication (mod : Module) : IO IO.FS.Handle := do
+  let file := mod.publicationLockFile
+  createParentDirs file
+  let h ← IO.FS.Handle.mk file .append
+  unless (← h.tryLock) do
+    IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) h.lock
+  return h
+
+/--
+Takes the module's publication lock (`Module.lockPublication`) only if its lock file exists, without creating it, and
+returns its handle; `none` when there is no lock file. A step that publishes nothing (under `--no-build`) uses it, so
+that no build makes a module's lock file unless it publishes that module (LINUX-2371's architect). With no lock file no
+publication of the module is under way, since a publication makes the file before it changes anything: the step reads
+unlocked and checks that the file is still absent once it has read.
+-/
+def Module.lockPublicationIfAny? (mod : Module) : IO (Option IO.FS.Handle) := do
+  match ← (IO.FS.Handle.mk mod.publicationLockFile .read).toBaseIO with
+  | .ok h =>
+    unless (← h.tryLock) do
+      IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) h.lock
+    return some h
+  | .error (.noFileOrDirectory ..) => return none
+  | .error e => throw e
+
+/--
+Runs `act` while holding the module's publication lock (`Module.lockPublication`). `act` must not compile the module
+(`Module.buildLean` takes the lock itself, from another handle, which waits for this one).
+-/
+def Module.withPublicationLock (mod : Module) (act : JobM α) : JobM α := do
+  let h ← mod.lockPublication
+  try act finally discard <| h.unlock.toBaseIO
+
+/--
+Runs `act` while holding the module's publication lock (`Module.lockPublication`), as `Module.withPublicationLock`
+does, but hands `act` the action that releases the lock, for it to release once the trace is written; the lock is
+released when `act` ends if it was not before.
+-/
+def Module.withPublicationLockUntil (mod : Module) (act : BaseIO Unit → JobM α) : JobM α := do
+  let lock ← IO.mkRef (some (← mod.lockPublication))
+  let release : BaseIO Unit := do if let some h ← lock.swap none then discard <| h.unlock.toBaseIO
+  try act release finally release
+
+/--
 Another Lake process's promotion of the module, if the Lake cache entry of `depTrace`, the module's trace after the
 promotion of its inputs (`Module.retrace`, or `Module.retraceInputs` with the usage cutoff), has the service's record
 (`Module.promote` reads it under the input lock): restores the entry's outputs over the module's files, with the usage
 pack when the entry has one, writes the trace as a promotion does, with that record and, with the usage cutoff
-(`localHash?`), the module's local hash, and ends the promotion as `Module.promote` does (`Module.notePromoted`). Called
-under the module's publication lock (`Module.lockPublication`): the old trace goes before any output, so that a kill
-leaves no trace that describes other outputs.
+(`localHash?`), the module's local hash, and ends the promotion as `Module.promote` does (`Module.notePromoted`). It
+looks the entry up unlocked and takes the module's publication lock (`Module.lockPublication`) only with a candidate,
+reading the entry again under it, so that a miss makes no lock file; the old trace goes before any output, so that a
+kill leaves no trace that describes other outputs.
 -/
 def Module.restorePromoted? (mod : Module) (depTrace : BuildTrace) (localHash? : Option Hash) :
     JobM (Option ModuleService) := do
@@ -2837,6 +2899,17 @@ def Module.restorePromoted? (mod : Module) (depTrace : BuildTrace) (localHash? :
     dropLogFrom e
     pure none
   let some arts := arts? | return none
+  -- A candidate: now under the module's publication lock, and only now, so that a miss makes no lock file; the entry
+  -- is read again under it, and must still have the record
+  mod.withPublicationLock do
+  let out? ← try (← getLakeCache).readOutputs? mod.pkg.cacheScope depTrace.hash catch e => do
+    dropLogFrom e
+    pure none
+  let same := match out?.bind (·.remote?) with
+    | some r => (toJson r).compress == (toJson record).compress
+    | none => false
+  unless same do return none
+  if (← mod.recordRejected (some record)) then return none
   let log := (← readTraceFile mod.traceFile).log
   checkPromotionCanceled
   removeFileIfExists mod.traceFile
@@ -3356,46 +3429,6 @@ def missingImportOutputs (imports : NameMap ImportArtifacts) (readUsage : Bool) 
     if missing || missingPack then found := found.push (n, paths, missing, missingPack)
   return found
 
-/--
-The directory of the package's compiles in progress (`Module.buildLean`): each compile's own directory, and each
-module's publication lock (`Module.lockPublication`).
--/
-def Package.stageDir (pkg : Package) : FilePath :=
-  pkg.buildDir / "stage"
-
-/--
-Takes the module's publication lock, an exclusive `flock` of `<stage dir>/<module>.lock`, and returns its handle; the
-kernel releases it when the process dies. A compile holds it while it puts its outputs, records and trace in the
-build directory (`Module.buildLean`; on the build service `Module.buildRemote`, `Module.promote` and
-`Module.restorePromoted?`), so that two builds that share the package's build directory (workspaces that
-require one path package) publish one compile after the other, never parts of two. The wait runs on a dedicated
-task, as an input lock's does (`Lake.InputLock`).
--/
-def Module.lockPublication (mod : Module) : IO IO.FS.Handle := do
-  let file := mod.pkg.stageDir / s!"{mod.name}.lock"
-  createParentDirs file
-  let h ← IO.FS.Handle.mk file .append
-  unless (← h.tryLock) do
-    IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) h.lock
-  return h
-
-/--
-Runs `act` while holding the module's publication lock (`Module.lockPublication`). `act` must not compile the module
-(`Module.buildLean` takes the lock itself, from another handle, which waits for this one).
--/
-def Module.withPublicationLock (mod : Module) (act : JobM α) : JobM α := do
-  let h ← mod.lockPublication
-  try act finally discard <| h.unlock.toBaseIO
-
-/--
-Runs `act` while holding the module's publication lock (`Module.lockPublication`), as `Module.withPublicationLock`
-does, but hands `act` the action that releases the lock, for it to release once the trace is written; the lock is
-released when `act` ends if it was not before.
--/
-def Module.withPublicationLockUntil (mod : Module) (act : BaseIO Unit → JobM α) : JobM α := do
-  let lock ← IO.mkRef (some (← mod.lockPublication))
-  let release : BaseIO Unit := do if let some h ← lock.swap none then discard <| h.unlock.toBaseIO
-  try act release finally release
 
 /--
 A test hook that only waits, as `LAKE_TEST_HOLD_DIR`'s compile hold does (`Module.buildLean`): with that directory set,
@@ -4218,8 +4251,10 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
   unless verdict matches .upToDate do return ← lookupOrBuild (verdict, setup)
   -- Under the publication lock no compile publishes: the trace the decision read must still be there unchanged, so
   -- the outputs and records it decided on are still those of one compile, until the new trace is written. A compile
-  -- takes the lock itself, so the fallback runs after it is released.
-  let kept? : Except String ModuleOutputArtifacts ← mod.withPublicationLock do
+  -- takes the lock itself, so the fallback runs after it is released. Under `--no-build` the keep writes nothing, so it
+  -- makes no lock file (`Module.lockPublicationIfAny?`): with none, it checks once it has read that no publication
+  -- made one meanwhile
+  let keep : JobM (Except String ModuleOutputArtifacts) := do
     let unchanged := match ← readTraceFile mod.traceFile with
       | .ok d => (toJson d).compress == (toJson data).compress
       | _ => false
@@ -4239,6 +4274,15 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
         (some presetup.localTrace.hash) (remote? := data.remote?)
       removeFileIfExists (mod.traceFile.addExtension "nobuild")
     return .ok arts
+  let kept? : Except String ModuleOutputArtifacts ← if !(← getNoBuild) then mod.withPublicationLock keep else
+    match ← mod.lockPublicationIfAny? with
+    | some h => try keep finally discard <| h.unlock.toBaseIO
+    | none =>
+      let r ← keep
+      if (r matches .ok _) && (← mod.publicationLockFile.pathExists) then
+        mod.recordDecision "keepRejected" [("candidate", decisionCandidateJson none), ("by", toJson "publication")]
+        pure (.error "another build published its outputs while it was decided")
+      else pure r
   match kept? with
   | .ok arts =>
     mod.noteTerminal "kept" (some "trace")
@@ -4678,9 +4722,9 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     if usage then
       let .ok trace ← mod.retraceInputs handedOnly s | return none
       -- a restore writes the module's outputs and records: the rest of the build reads them again
-      withUsageMemoDropped mod.name <| mod.withPublicationLock <| mod.restorePromoted? trace (localHashOf handedOnly)
+      withUsageMemoDropped mod.name <| mod.restorePromoted? trace (localHashOf handedOnly)
     else
-      mod.withPublicationLock <| mod.restorePromoted? (← mod.retrace handedOnly s) (localHashOf handedOnly)
+      mod.restorePromoted? (← mod.retrace handedOnly s) (localHashOf handedOnly)
   promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash
     (fun byPath => mod.serviceRequest presetup s usage source? incompatibleSetup? (handed? := some handed)
       (byPath := byPath)) restore?

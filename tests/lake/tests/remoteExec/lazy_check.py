@@ -185,7 +185,12 @@ def no_write(tree, *modules):
     # which Lake writes for every service result, held or not (LINUX-2371's architect, 2026-12-23, `own_reads`): no
     # output, so no write of one
     reads_files = {Path(f'{stem(Path(tree), m)}.reads.json{suffix}') for m in modules for suffix in ('', '.hash')}
-    unexpected = actual - required - stamps - reads_files
+    # The publication lock file of each module given (`Module.lockPublication`, round 1: `<stage dir>/<module>.lock`),
+    # which the build took to publish that module's trace and read record, and which stays: no output, so no write of
+    # one. A lock file of any other module is a write (LINUX-2371's architect: a build makes no module's lock file
+    # unless it publishes that module)
+    pub_locks = {base / 'stage' / f'{m}.lock' for m in modules}
+    unexpected = actual - required - stamps - reads_files - pub_locks
     assert all(p.suffix == '.log' for p in unexpected), (tree, unexpected)
 
 
