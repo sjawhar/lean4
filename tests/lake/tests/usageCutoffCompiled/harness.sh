@@ -85,23 +85,52 @@ observe_control
 # The `.olean` (with a `module` file's `.olean.server` and `.olean.private`), `.ilean`, `.ir` and `.ir.sig` files below
 # build directory `$1`.
 build_outputs() { (cd "$1" && find . \( -name '*.olean*' -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' \)); }
+# B's outputs below build directory `$1` that `run_case` compares: its `build_outputs` and its C file.
+b_outputs() { { build_outputs "$1"; (cd "$1" && find . -name '*.c'); } | grep -E '/T/B\.[^/]+$' || true; }
+# T.B's terminal result in the decision records `$1` (LAKE_USAGE_DECISIONS): how its build ended, such as `traceReuse`
+# or `inputHashRestore`.
+b_terminal() {
+  python3 - "$1" <<'EOF'
+import json, sys
+val = ''
+for line in open(sys.argv[1]):
+    r = json.loads(line)
+    if r.get('kind') == 'terminal' and r.get('module') == ['T', 'B']:
+        val = r.get('result') or ''
+print(val)
+EOF
+}
 
 # Builds case `$1` both ways and compares. With `$2 = cache`, both cutoff-on builds use an artifact cache
 # shared with a second state-1 tree (`work/cut/CASE_cache.shared`), which is built from it and compared too;
 # the state-1 tree is built a second time, and both builds are observed (`cut/CASE_cache.obs`, `.obs2`). A case
 # that defines `CASE_drop` has it run in the cutoff tree after the state-0 build, to remove outputs, and state 0
 # built again from the cache (`cut/CASE_cache.0r.log`), so that the state-1 build checks modules restored from it.
+# With `$2 = stale`, B's state-0 outputs (`b_outputs`) replace those of the state-1 build before the comparisons
+# (`run_stale`). With `$2 = keyoff`, state 1 is built with every key on, which must keep B (`cut/CASE_keyoff.k.log`),
+# then again so, which must serve that keep from B's trace (`.s.log`, the control), and then with B's key (`CASE_key`)
+# named in LAKE_USAGE_KEYS_OFF: the build compared, whose check is `keyoff_c_check`. With `$2 = keyoff-cache`, the
+# keep is built in another tree (`cut/CASE_keyoff-cache.seed`) with an artifact cache, the control in a new tree that
+# must restore that keep from the cache (`.served`), and the build compared in another new tree.
 # After the other comparisons the cutoff tree's outputs are compared with a clean cutoff-on build of the same
 # sources at the same path (see the end of `run_case`).
 run_case() {
   local c=$1 mode=${2:-}
   local n=$c${mode:+_$mode}
   local cut=cut/$n fresh=fresh/$n rc
+  # the tree built in state 0, which a key-off mode also builds with every key on in state 1
+  local first=$cut
+  local -a trees=("$cut")
   echo "=== $n"
   mkdir -p "$cut" "$fresh"
   local -a env=()
-  if [ "$mode" = cache ]; then
+  if [ "$mode" = cache ] || [ "$mode" = keyoff-cache ]; then
     env=(LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true "LAKE_CACHE_DIR=$PWD/cut/$n.cache")
+  fi
+  if [ "$mode" = cache ]; then trees+=("cut/$n.shared"); fi
+  if [ "$mode" = keyoff-cache ]; then
+    first=cut/$n.seed
+    mkdir -p "$first"
   fi
   # A case that defines `CASE_env` has its words (`VAR=VALUE`) set for the cutoff tree's builds, such as
   # `LAKE_USAGE_KEYS_OFF=simp` (LINUX-4034).
@@ -110,10 +139,17 @@ run_case() {
     read -ra extra <<< "$("${c}_env")"
     env+=("${extra[@]}")
   fi
-  if ! (cd "$cut" && "${c}_s0" && modulize && env "${env[@]}" "$LAKE" build -v > ../$n.0.log 2>&1); then
+  if ! (cd "$first" && "${c}_s0" && modulize && env "${env[@]}" "$LAKE" build -v > ../$n.0.log 2>&1); then
     cat "cut/$n.0.log"
     echo "FAILURE: $n: state 0 does not build"
     return 2
+  fi
+  local planted=$PWD/cut/$n.planted
+  if [ "$mode" = stale ]; then
+    rm -rf "$planted.s0"
+    mkdir -p "$planted.s0"
+    b_outputs "$cut/.lake/build" > "$planted"
+    (cd "$cut/.lake/build" && xargs -r cp --parents -t "$planted.s0" < "$planted")
   fi
   if [ "$mode" = cache ] && declare -F "${c}_drop" > /dev/null; then
     if ! (cd "$cut" && "${c}_drop" && env "${env[@]}" "$LAKE" build -v > ../$n.0r.log 2>&1); then
@@ -122,12 +158,42 @@ run_case() {
       return 1
     fi
   fi
-  (cd "$cut" && "${c}_s1" && modulize)
+  (cd "$first" && "${c}_s1" && modulize)
+  if [ "$mode" = keyoff ] || [ "$mode" = keyoff-cache ]; then
+    rc=0
+    (cd "$first" && env "${env[@]}" "$LAKE" build -v > ../$n.k.log 2>&1) || rc=$?
+    if [ $rc != 0 ] || ! grep -qE '(Replayed|Reused|Restored|Unpacked) T\.B( |$)' "cut/$n.k.log" ||
+        grep -qE '(Building|Built) T\.B( |$)' "cut/$n.k.log"; then
+      cat "cut/$n.k.log"
+      echo "FAILURE: $n: the build of state 1 with every key on (cut/$n.k.log) does not keep T.B"
+      return 1
+    fi
+    local served=$cut serve=traceReuse sdec=$PWD/cut/$n.s.decisions.jsonl got
+    if [ "$mode" = keyoff-cache ]; then
+      served=cut/$n.served serve=inputHashRestore
+      mkdir -p "$served"
+      (cd "$served" && "${c}_s0" && modulize && "${c}_s1" && modulize)
+      (cd "$cut" && "${c}_s0" && modulize && "${c}_s1" && modulize)
+    fi
+    rm -f "$sdec"
+    rc=0
+    (cd "$served" && env "${env[@]}" "LAKE_USAGE_DECISIONS=$sdec" "$LAKE" build -v > ../$n.s.log 2>&1) || rc=$?
+    got=$(b_terminal "$sdec")
+    if [ $rc != 0 ] || [ "$got" != "$serve" ]; then
+      echo "FAILURE: $n: with every key on, $served (cut/$n.s.log) must serve the keep of T.B ($serve), not '$got'"
+      return 1
+    fi
+    echo "keyoff control: with every key on, $served serves the keep of T.B ($got)"
+    env+=("LAKE_USAGE_KEYS_OFF=$("${c}_key")")
+  fi
   rc=0
   # the state-1 build's decision records (LAKE_USAGE_DECISIONS), which checks read with `rd_site` (reads.sh)
   local dec=$PWD/cut/$n.1.decisions.jsonl
   rm -f "$dec"
   (cd "$cut" && env "${env[@]}" "LAKE_USAGE_DECISIONS=$dec" "$LAKE" build -v > ../$n.1.log 2>&1) || rc=$?
+  if [ "$mode" = stale ]; then
+    (build=$PWD/$cut/.lake/build && cd "$planted.s0" && xargs -r cp --remove-destination --parents -t "$build" < "$planted")
+  fi
   (cd "$cut" && observe $rc ../$n.1.log) > cut/$n.obs
   local cutrc=$rc rcs=0
   if [ "$mode" = cache ]; then
@@ -145,13 +211,15 @@ run_case() {
   (cd "$fresh" && "${c}_s0" && modulize && "${c}_s1" && modulize && LAKE_USAGE_CUTOFF=0 "$LAKE" build -v > ../$n.log 2>&1) || rc=$?
   (cd "$fresh" && observe $rc ../$n.log) > fresh/$n.obs
   local ok=1 o t f
-  for o in cut/$n.obs ${mode:+cut/$n.obs2 cut/$n.shared.obs}; do
+  local -a obs=(cut/$n.obs)
+  if [ "$mode" = cache ]; then obs+=(cut/$n.obs2 cut/$n.shared.obs); fi
+  for o in "${obs[@]}"; do
     if ! diff -u fresh/$n.obs "$o"; then
       ok=0
       echo "FAILURE: $n: $o (cutoff on) differs from a fresh build (fresh/$n.obs, above as ---)"
     fi
   done
-  for t in "$cut" ${mode:+"cut/$n.shared"}; do
+  for t in "${trees[@]}"; do
     for f in $(cd "$fresh/.lake/build/ir" && find . -name '*.c' | LC_ALL=C sort); do
       if ! cmp -s "$fresh/.lake/build/ir/$f" "$t/.lake/build/ir/$f"; then
         ok=0
@@ -169,6 +237,7 @@ run_case() {
     if declare -F "${c}_module_c_check" > /dev/null; then check="${c}_module_c_check"; fi
     pinned=$(awk -v c="$c" '$1 == c { print $2; exit }' "$fixtures_dir/module-pinned.txt")
   fi
+  if [ "$mode" = keyoff ] || [ "$mode" = keyoff-cache ]; then check=keyoff_c_check; fi
   if [ -n "$pinned" ]; then
     if ! grep -qF "usage cutoff: decision T.$pinned: compile: a part of a \`module\` file of its closure that its key pins changed" \
         "cut/$n.1.log"; then
@@ -184,7 +253,7 @@ run_case() {
   # writes `.olean` files without digests) and is made at the same path, which a module that logs a message
   # embeds in its `.olean`. When a build fails, the outputs both builds produced are compared.
   local kept trc name
-  for t in "$cut" ${mode:+"cut/$n.shared"}; do
+  for t in "${trees[@]}"; do
     kept="$t.kept"
     name=${t##*/}
     trc=$cutrc
@@ -225,6 +294,26 @@ run_case() {
     done
     return 1
   fi
+}
+
+# The check of a key-off mode's build (`run_case`): B, kept with every key on, is decided again with its key named in
+# LAKE_USAGE_KEYS_OFF and compiles, for the cause `key-off`.
+keyoff_c_check() { tk_reason; rd_built && [ "$(rd_site cause)" = key-off ]; }
+
+# The planted control of the fresh-compile comparison (`NAME:stale`): `run_case` in stale mode, whose comparisons must
+# fail, and only on B's planted outputs (`cut/NAME_stale.planted`). Its log is indented, so that the failures it must
+# report do not read as the suite's.
+run_stale() {
+  local n=${1}_stale out fails named
+  out=$(run_case "$1" stale 2>&1)
+  printf '%s\n' "$out" | sed 's/^/  /'
+  fails=$(grep "^FAILURE: $n: " <<< "$out" || true)
+  named=$(grep -F -f <(sed 's|^\./||; s|$| |' "cut/$n.planted") <<< "$fails" || true)
+  if [ -z "$fails" ] || [ "$named" != "$fails" ]; then
+    echo "FAILURE: $n: the comparisons must fail on B's state-0 outputs (cut/$n.planted), and only on them"
+    return 1
+  fi
+  echo "stale control: the comparisons failed on B's planted outputs only"
 }
 
 lakefile_app() {
@@ -2635,24 +2724,26 @@ if [ -z "$cases" ]; then
   done
 fi
 failed=()
-# `NAME:cache` runs a case with the artifact cache (see `run_case`).
+# `NAME:cache`, `NAME:stale`, `NAME:keyoff` and `NAME:keyoff-cache` run case NAME in that mode (see `run_case`; a
+# stale run is judged by `run_stale`).
 # Each case ends with one line `CASE NAME: PASS`, `CASE NAME: FAIL` or, for a listed module exception, `CASE NAME: SKIP`;
 # a case that fails for a named defect or a missing member outside the usage cutoff (`module-xfail.txt` with
 # `MODULE_FIXTURES=1`, or a variable `NAME_xfail` naming it) ends with `CASE NAME: XFAIL` when it fails and
 # `CASE NAME: XPASS` once that is fixed, and neither fails the test.
 for c in $cases; do
-  xfail_var="${c%:cache}_xfail"
+  xfail_var="${c%%:*}_xfail"
   xfail=${!xfail_var:-}
   if [ "${MODULE_FIXTURES:-}" = 1 ]; then
-    skip=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-exceptions.txt")
+    skip=$(awk -v c="${c%%:*}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-exceptions.txt")
     if [ -n "$skip" ]; then echo "CASE $c: SKIP $skip"; continue; fi
     if [ -z "$xfail" ]; then
-      xfail=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-xfail.txt")
+      xfail=$(awk -v c="${c%%:*}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-xfail.txt")
     fi
   fi
   rc=0
   case $c in
-    *:cache) run_case "${c%:cache}" cache || rc=$? ;;
+    *:cache | *:keyoff | *:keyoff-cache) run_case "${c%%:*}" "${c#*:}" || rc=$? ;;
+    *:stale) run_stale "${c%:stale}" || rc=$? ;;
     *) run_case $c || rc=$? ;;
   esac
   if [ -n "$xfail" ]; then
