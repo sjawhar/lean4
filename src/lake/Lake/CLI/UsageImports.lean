@@ -1680,7 +1680,7 @@ def diffSnapshots (a b : Snapshot) (o : Owners) (root : String) (edited : Array 
       let lib? := o.libs.fold (init := (none : Option (Array Name))) fun acc l ms =>
         if acc.isNone && (p == l || p.startsWith (l ++ ".")) then some ms else acc
       if let some ms := lib? then
-        if edited.any ms.contains then continue
+        if edited.any ms.contains && ms.isEmpty then continue
       files := files.push (relTo root p)
   let kinds := #["missing", "olean", "ilean", "c", "olean.private", "olean.server", "ir", "ir.sig", "log", "trace",
     "usage", "resolved", "usekey", "usepack", "c.o.export", "c.o.noexport", "bc", "bc.o", "dynlib"]
