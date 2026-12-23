@@ -99,11 +99,13 @@ then the caller holds one for it (`withJobBuildSlot`).
 
 `lean` runs in `cwd?` (by default Lake's own working directory), and its environment is fixed: `LEAN_PATH`
 (`leanPath`), `PATH` (`leanCompilePath`: the toolchain's `bin` and the system's directories, unless `leanEnv` names
-`PATH`) and the variables `leanEnv` name, and nothing of Lake's own. A compile's key must cover every input the
-compile is given, so an input that is not in the key must not reach it: Lake's environment changes from one shell to
-the next, and code that runs at compile time reads it (`IO.getEnv`). The build service runs `lean` with `LEAN_PATH`
-and the variables of `leanEnv` (`Module.remoteRunRequest`). On Windows, where a process needs variables of the
-system's own, `lean` inherits Lake's environment, as a native action does (`nativeSpawnArgs`).
+`PATH`) and the variables `leanEnv` name, and nothing else of Lake's own but `LAKE_HELD_BUILD_LOCKS`, which
+`spawnProc` adds so that a Lake run inside the compile does not wait for a lock this build holds
+(`heldBuildLocksVar`). A compile's key must cover every input the compile is given, so an input that is not in the
+key must not reach it: Lake's environment changes from one shell to the next, and code that runs at compile time reads
+it (`IO.getEnv`). The build service runs `lean` with `LEAN_PATH` and the variables of `leanEnv`
+(`Module.remoteRunRequest`). On Windows, where a process needs variables of the system's own, `lean` inherits Lake's
+environment, as a native action does (`nativeSpawnArgs`).
 -/
 public def compileLeanModule
   (leanFile relLeanFile : FilePath)
@@ -185,8 +187,9 @@ public def usageTestEnv : BaseIO (Array (String × String)) :=
 /--
 `args` with the environment of a native compile or link, and of the C compiler's identity probe (`Lake.CcIdentity`),
 plus `more`: `PATH` (`defaultNativePath`, unless `LAKE_CC_ENV` names it) and the variables of `ccEnv`, and nothing else
-of Lake's environment, which changes from one shell to the next and which the action's trace does not hold. On
-Windows, where a compiler needs variables of the system's own, a native action inherits Lake's environment.
+of Lake's environment, which changes from one shell to the next and which the action's trace does not hold, but
+`LAKE_HELD_BUILD_LOCKS` (`spawnProc`, `heldBuildLocksVar`). On Windows, where a compiler needs variables of the
+system's own, a native action inherits Lake's environment.
 -/
 public def nativeSpawnArgs (args : IO.Process.SpawnArgs) (more : Array (String × Option String) := #[]) :
     BaseIO IO.Process.SpawnArgs := do
