@@ -493,7 +493,9 @@ def ModuleMetaExportInfo.disambiguationHash
   if nonModule then
     self.legacyTransTrace.hash.mix self.allArtsTrace.hash
   else if imp.importAll then
-    self.allTransTrace.hash.mix self.allArtsTrace.hash
+    let h := self.allTransTrace.hash.mix self.allArtsTrace.hash
+    -- `meta import all`: as `ModuleImportInfo.addImport` keys it
+    if imp.isMeta then h.mix self.metaTransTrace.hash else h
   else if imp.isMeta then
     self.metaTransTrace.hash.mix self.metaArtsTrace.hash
   else
@@ -513,7 +515,9 @@ def ModuleImportInfo.addImport
         if nonModule then
           info.trace.mix expInfo.legacyTransTrace |>.mix expInfo.allArtsTrace.withoutInputs
         else
-          info.trace.mix expInfo.allTransTrace |>.mix expInfo.allArtsTrace.withoutInputs
+          let t := info.trace.mix expInfo.allTransTrace |>.mix expInfo.allArtsTrace.withoutInputs
+          -- `meta import all`: the loader also reads the IR of each module below (`needsIRTrans`), as under `meta`
+          if imp.isMeta then t.mix expInfo.metaTransTrace else t
       else if imp.isMeta then
         info.trace.mix expInfo.metaTransTrace |>.mix expInfo.metaArtsTrace.withoutInputs
       else
@@ -528,10 +532,10 @@ def ModuleImportInfo.addImport
   let info := {info with
     allTransTrace :=
       if imp.importAll then
-        info.allTransTrace
-        |>.mix expInfo.allTransTrace
-        |>.mix expInfo.allArtsTrace.withoutInputs
-        |>.withoutInputs
+        let t := info.allTransTrace
+          |>.mix expInfo.allTransTrace
+          |>.mix expInfo.allArtsTrace.withoutInputs
+        (if imp.isMeta then t.mix expInfo.metaTransTrace else t).withoutInputs
       else if imp.isMeta then
         info.allTransTrace
         |>.mix expInfo.metaTransTrace
