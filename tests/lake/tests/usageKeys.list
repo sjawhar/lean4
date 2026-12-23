@@ -145,3 +145,21 @@ inst usageCutoffRemovalControls tk_rr_bykey_off control
 simp usageCutoffRemovalControls tk_rr_erased_off control
 simp usageCutoffRemovalControls tk_rr_unfold_off control
 simp usageCutoffRemovalControls tk_rr_letunfold_off control
+# What the usage cutoff stores (usageCutoffKeyOffKeep): a kept B's state-0 outputs planted over its state-1 ones must
+# fail the comparisons; a keep made with every key on is not served once B's key is off, in the same tree and in a
+# new tree through the artifact cache
+simp usageCutoffKeyOffKeep tk_simp_hit:stale control
+grind usageCutoffKeyOffKeep tk_grind_hit:stale control
+inst usageCutoffKeyOffKeep tk_inst_hit:stale control
+simp usageCutoffKeyOffKeep tk_simp_other:keyoff off
+simp usageCutoffKeyOffKeep tk_simp_other:keyoff-cache off
+grind usageCutoffKeyOffKeep tk_grind_other:keyoff off
+grind usageCutoffKeyOffKeep tk_grind_other:keyoff-cache off
+inst usageCutoffKeyOffKeep tk_inst_other:keyoff off
+inst usageCutoffKeyOffKeep tk_inst_other:keyoff-cache off
+# A keep made with every key on, then B's key switched off, through the routes to another tree or client: the remote
+# cache's alias and the build service (remoteExecUsageKeysOff)
+simp remoteExecUsageKeysOff alias off
+simp remoteExecUsageKeysOff svc_same off
+simp remoteExecUsageKeysOff svc_cache off
+simp remoteExecUsageKeysOff svc_service off
