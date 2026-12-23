@@ -1631,6 +1631,16 @@ static obj_res timespec_to_obj(uv_timespec_t const & ts) {
     return o;
 }
 
+/* The `IO.FS.FileType` of an object of mode `mode`: `dir`, `file`, `symlink` or `other`. */
+static uint8 file_type_of(uint64_t mode) {
+    return S_ISDIR(mode) ? 0 :
+           S_ISREG(mode) ? 1 :
+#ifndef LEAN_WINDOWS
+           S_ISLNK(mode) ? 2 :
+#endif
+           3;
+}
+
 static obj_res metadata_core(uv_stat_t const & st) {
     // The compiler's layout of `IO.FS.Metadata` (src/Init/System/IO.lean): object fields in declaration
     // order, then scalar fields by decreasing size, each size in declaration order
@@ -1642,43 +1652,45 @@ static obj_res metadata_core(uv_stat_t const & st) {
     cnstr_set_uint64(mdata, 3 * sizeof(object *) + sizeof(uint64), st.st_nlink);
     cnstr_set_uint64(mdata, 3 * sizeof(object *) + 2 * sizeof(uint64), st.st_dev);
     cnstr_set_uint64(mdata, 3 * sizeof(object *) + 3 * sizeof(uint64), st.st_ino);
-    cnstr_set_uint8(mdata, 3 * sizeof(object *) + 4 * sizeof(uint64),
-                    S_ISDIR(st.st_mode) ? 0 :
-                    S_ISREG(st.st_mode) ? 1 :
-#ifndef LEAN_WINDOWS
-                    S_ISLNK(st.st_mode) ? 2 :
-#endif
-                    3);
+    cnstr_set_uint8(mdata, 3 * sizeof(object *) + 4 * sizeof(uint64), file_type_of(st.st_mode));
     return io_result_mk_ok(mdata);
 }
 
-/* `metadata` of `filename`, recorded as the operation `op`: `metadata`, or `exists` for a caller that asks only whether
-   the object exists and its kind (`System.FilePath.pathExists`, `isDir`) */
-static obj_res metadata_as(b_obj_arg filename, char const * op) {
+/* The `stat` of `filename` (following links) into `st`, recorded as the operation `op`; false, with the IO error result
+   in `err`, if it fails. */
+static bool stat_recorded(b_obj_arg filename, char const * op, uv_stat_t & st, obj_res & err) {
     const char* fname = string_cstr(filename);
     if (strlen(fname) != lean_string_size(filename) - 1) {
-        return mk_embedded_nul_error(filename);
+        err = mk_embedded_nul_error(filename);
+        return false;
     }
     uv_fs_t req;
     lean_io_record_path(fname, op);
     int ret = uv_fs_stat(NULL, &req, fname, NULL);
     if (ret < 0) {
         uv_fs_req_cleanup(&req);
-        return io_result_mk_error(decode_uv_error(ret, filename));
-    } else {
-        object* mdata = metadata_core(req.statbuf);
-        uv_fs_req_cleanup(&req);
-        return mdata;
+        err = io_result_mk_error(decode_uv_error(ret, filename));
+        return false;
     }
+    st = req.statbuf;
+    uv_fs_req_cleanup(&req);
+    return true;
 }
 
 extern "C" LEAN_EXPORT obj_res lean_io_metadata(b_obj_arg filename) {
-    return metadata_as(filename, "metadata");
+    uv_stat_t st;
+    obj_res err;
+    if (!stat_recorded(filename, "metadata", st, err)) return err;
+    return metadata_core(st);
 }
 
-/* System.FilePath.existsMetadata : @& FilePath → IO IO.FS.Metadata: `metadata`, recorded as `exists` */
-extern "C" LEAN_EXPORT obj_res lean_io_exists_metadata(b_obj_arg filename) {
-    return metadata_as(filename, "exists");
+/* System.FilePath.existsKind : @& FilePath → IO IO.FS.FileType: whether the object exists and its kind, all that
+   `isDir` and `pathExists` ask, recorded as an `exists`, which observes only these. */
+extern "C" LEAN_EXPORT obj_res lean_io_exists_kind(b_obj_arg filename) {
+    uv_stat_t st;
+    obj_res err;
+    if (!stat_recorded(filename, "exists", st, err)) return err;
+    return io_result_mk_ok(box(file_type_of(st.st_mode)));
 }
 
 extern "C" LEAN_EXPORT obj_res lean_io_symlink_metadata(b_obj_arg filename) {
