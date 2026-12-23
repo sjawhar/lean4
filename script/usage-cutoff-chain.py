@@ -8,7 +8,7 @@ Usage:
                                [--exceptions FILE] [--pr-runs LIST] [--push-runs LIST] [--mq-runs LIST]
                                [--second-round KEYS] [--read-whole KEYS] [--before-stand-in TEXT]
   usage-cutoff-chain.py gate-run --verdicts FILE --whatran FILE (--repo-bundle FILE | --source-archive C=URL#SHA)
-                                 --head SHA --out FILE [--compare DECISIONS] [--work DIR]
+                                 --head SHA --out FILE [--compare DECISIONS] [--closure-parts DECISIONS] [--work DIR]
   usage-cutoff-chain.py causes-check FILE
   usage-cutoff-chain.py agree --replay DIR --module M --work DIR [--arm ARM] [--rule today|b1]
   usage-cutoff-chain.py forkhb --stage1 DIR --tests LIST --out FORK-DIR [--commit SHA --sha256 HEX]
@@ -56,11 +56,14 @@ records.tar.zst (base), records.tar.zst, heartbeats.json and hbreports.tar.zst (
 `report` reads stored phases (local directories) and writes report.json. `gate-run` reads one gate run's verdict lines
 (usage-verdicts.jsonl from its buck2-gate-verdict artifact, or measure.py's {module: line} output), its what-ran JSONL
 and the head's import headers, and writes its critical path and its compiled modules grouped by reason; with --compare,
-it compares the verdicts with a harness arm's attempt records. `causes-check` compares the cause table with a
-usageKeys.causes file. `agree` decides one module with the step-1 replay's model over the run's stored base and fresh
-records, and compares that with the arm's verdict. `forkhb` runs c-heartbeats' fork half (tests/elab files of a stage1
-tree) and stores its values in --out, hbcheck's FORK-DIR; `hbcheck` judges c-heartbeats over those values and a run's
-stored fresh phase together. `render-job` fills script/usage-cutoff-chain-job.yaml.
+it compares the verdicts with a harness arm's attempt records. A line whose closure cause is `closure-changed (part not
+recorded by the gate)`, which the gate writes where it recorded no closure parts and Lake never writes, maps to no key;
+with --closure-parts, Lake's decision records of the same run, it takes the key of the closure part that its module's
+attempt there names. `causes-check` compares the cause table with a usageKeys.causes file. `agree` decides one module
+with the step-1 replay's model over the run's stored base and fresh records, and compares that with the arm's verdict.
+`forkhb` runs c-heartbeats' fork half (tests/elab files of a stage1 tree) and stores its values in --out, hbcheck's
+FORK-DIR; `hbcheck` judges c-heartbeats over those values and a run's stored fresh phase together. `render-job` fills
+script/usage-cutoff-chain-job.yaml.
 
 Exit: 0; 1 when the control fails (a kept module differs from its fresh compile or is missing from a side), an
 `uncovered` is not empty, a heartbeat row differs with no exception named, c-heartbeats' sign test fails, a kind of
@@ -68,9 +71,9 @@ read has no exact probe command, the fork half has no hbprobe.control.base row, 
 forkhb compile after a test's first fails, or gate-run's comparison disagrees; 2 when a phase fails or cannot run, the
 fork half of c-heartbeats names no fork commit and toolchain or another than the run's, or an input holds what the
 harness does not know (a record version, kind, result, rule, cause, a restore result, a module with other than one
-terminal record, a reason text, a duration, a probe row's name); 3 when a figure reads UNKNOWN (such as a sign test
-over too few files, or coverage where the fork half has no probe) and nothing else failed; causes-check exits
-1 on any difference.
+terminal record, a reason text, a duration, a probe row's name, a gate line with no closure part in --closure-parts);
+3 when a figure reads UNKNOWN (such as a sign test over too few files, or coverage where the fork half has no probe)
+and nothing else failed; causes-check exits 1 on any difference.
 """
 import argparse
 import concurrent.futures
@@ -290,6 +293,14 @@ CAUSE_TABLE = {
         'untrusted-closure-module', 'exported-names', 'flat-changed', 'no-exported-view')},
 }
 GROUP_FIELDS = ('rule', 'extension', 'provider', 'tree', 'cause', 'useKind', 'construct', 'tables', 'recorders', 'key')
+# The gate gives a changed closure this cause where it recorded no closure parts, so `decide` could not compute the part
+# (Lake's `uncomputed`). Lake never writes it: it is read in gate lines alone (GATE_CAUSES), outside the cause table.
+GATE_CLOSURE = ('closure-changed', 'closure-changed (part not recorded by the gate)')
+# (rule, cause) -> key of the causes only the gate writes
+GATE_CAUSES = {GATE_CLOSURE: None}
+# The closure-changed causes that name the part of a closure that changed: what --closure-parts reads from Lake's
+# attempt for a GATE_CLOSURE line.
+CLOSURE_PARTS = ('closure-order', 'closure-tables', 'closure-derived', 'closure-both')
 
 
 def table_causes():
@@ -349,7 +360,7 @@ def pseudo_reason(rule):
     return {**dict.fromkeys(GROUP_FIELDS), 'declaration': None, 'stop': None, 'rule': rule}
 
 
-def reason_of_site(site, version):
+def reason_of_site(site, version, keyer=site_key):
     reason = {'rule': site.get('rule'), 'extension': name_text(site.get('extension')),
               'provider': name_text(site.get('module')), 'declaration': name_text(site.get('declaration'))}
     for field in ('tree', 'stop', 'cause', 'useKind', 'tables', 'recorders'):
@@ -360,16 +371,16 @@ def reason_of_site(site, version):
     if construct is not None and not isinstance(construct, list):
         raise Refusal(f'a {reason["rule"]} site whose construct is not an array of kind names: {construct!r}')
     reason['construct'] = None if construct is None else tuple(name_text(kind) for kind in construct)
-    reason['key'] = site_key(reason)
+    reason['key'] = keyer(reason)
     return reason
 
 
-def reason_of(record):
+def reason_of(record, keyer=site_key):
     """The reason of a compile attempt: its site from DR-1's format on, else (an earlier format, or no site) its reason
     text through REASON_TEXTS."""
     version, site = record['version'], record.get('site')
     if version >= SITE_FORMAT and isinstance(site, dict):
-        return reason_of_site(site, version)
+        return reason_of_site(site, version, keyer)
     text = record.get('reason')
     if not isinstance(text, str):
         raise Refusal(f'{name_text(record["module"])}: a compile attempt of format {version} without a reason text')
@@ -2551,6 +2562,12 @@ class Verdict:
         self.decision, self.reason = decision, reason
 
 
+def gate_site_key(reason):
+    """site_key of a gate line's reason, where a cause only the gate writes maps by GATE_CAUSES."""
+    row = (reason['rule'], reason['cause'])
+    return GATE_CAUSES[row] if row in GATE_CAUSES else site_key(reason)
+
+
 def read_gate_verdicts(text):
     """{module: Verdict or None (no line)} of a gate run's usage-verdicts.jsonl, or of measure.py's {module: line}."""
     try:
@@ -2578,8 +2595,36 @@ def read_gate_verdicts(text):
                           f'({WRITER_MISSES_FIELD})')
         if module in out:
             raise Refusal(f'{module}: two verdict lines')
-        out[module] = Verdict(record['decision'], reason_of(record) if record['decision'] == 'compile' else None)
+        out[module] = Verdict(record['decision'],
+                              reason_of(record, gate_site_key) if record['decision'] == 'compile' else None)
     return out
+
+
+def read_attempts(text, source):
+    """{module: Verdict} of each module's last attempt in decision records."""
+    attempts = {}
+    for record in parse_records(text, source):
+        if record['kind'] == 'attempt':
+            attempts[name_text(record['module'])] = Verdict(
+                record['decision'], reason_of(record) if record['decision'] == 'compile' else None)
+    return attempts
+
+
+def key_closure_parts(gate, text):
+    """Key each GATE_CLOSURE line of `gate` as Lake's own line of the closure part that its module's attempt names in
+    `text`, Lake's decision records of the same run."""
+    lake = read_attempts(text, 'closure parts')
+    for module, mine in sorted(gate.items()):
+        if mine is None or mine.decision != 'compile' or (mine.reason['rule'], mine.reason['cause']) != GATE_CLOSURE:
+            continue
+        theirs = lake.get(module)
+        if theirs is None or theirs.decision != 'compile':
+            what = 'has no attempt of it' if theirs is None else 'keeps it'
+            raise Refusal(f'{module}: --closure-parts {what}, so it names no part of its closure')
+        if theirs.reason['rule'] != 'closure-changed' or theirs.reason['cause'] not in CLOSURE_PARTS:
+            raise Refusal(f'{module}: its --closure-parts attempt names {theirs.reason["rule"]} with cause '
+                          f'{theirs.reason["cause"]!r}, not a part of its closure')
+        mine.reason['key'] = theirs.reason['key']
 
 
 def module_file_importers(headers):
@@ -2605,11 +2650,7 @@ def module_file_importers(headers):
 
 
 def compare_verdicts(gate, harness_text, headers, weights, path):
-    harness = {}
-    for record in parse_records(harness_text, 'harness decisions'):
-        if record['kind'] == 'attempt':
-            harness[name_text(record['module'])] = Verdict(
-                record['decision'], reason_of(record) if record['decision'] == 'compile' else None)
+    harness = read_attempts(harness_text, 'harness decisions')
     importers = module_file_importers(headers)
     on_path = set(path)
     site_differs, disagree, compared = [], [], 0
@@ -2668,6 +2709,8 @@ def cmd_gate_run(args):
         headers = scan_headers(tree)
         executed, whatran_modules = read_whatran(fetch(args.whatran, work).read_text())
     gate = read_gate_verdicts(gate_verdicts_text(Path(args.verdicts)))
+    if args.closure_parts:
+        key_closure_parts(gate, Path(args.closure_parts).read_text())
     judged = set(gate) | whatran_modules
     compiled = {m for m in judged if gate.get(m) is None or gate[m].decision == 'compile'}
     kept = judged - compiled
@@ -3272,7 +3315,15 @@ def build_parser():
     gate.add_argument('--source-archive', action='append', metavar='COMMIT=URL#SHA256')
     gate.add_argument('--head', required=True)
     gate.add_argument('--out', required=True)
-    gate.add_argument('--compare', metavar='DECISIONS')
+    gate.add_argument('--compare', metavar='DECISIONS',
+                      help='a harness arm\'s decision records, whose attempts the verdicts are compared with; the gate '
+                      'lines\' keys stay as they are (see --closure-parts)')
+    gate.add_argument('--closure-parts', metavar='DECISIONS',
+                      help='Lake\'s decision records of the same run: each gate line with the cause '
+                      f'`{GATE_CLOSURE[1]}`, which only the gate writes, takes the key of the closure part that '
+                      'its module\'s last attempt there names (closure-order, closure-tables, closure-derived or '
+                      'closure-both), as Lake\'s own line of that part maps; a module with no such attempt exits 2. '
+                      'Other lines stay as they are')
     gate.add_argument('--work')
     gate.set_defaults(func=cmd_gate_run)
     causes = commands.add_parser('causes-check', help='the cause table against a usageKeys.causes file')

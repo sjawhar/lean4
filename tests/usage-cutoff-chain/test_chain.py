@@ -63,6 +63,9 @@ GRIND = 'Lean.Meta.Grind.grindExt'
 INSTANCES = 'Lean.Meta.instanceExtension'
 CLOSURE_TEXT = ('its import closure changed, or a direct import has no usage record that shows its closure, so a name it '
                 'looked up, used or referred to may resolve elsewhere')
+# The cause the gate gives a changed closure whose parts it does not record (machcsl-riscv UsageVerdict.lean)
+GATE_CLOSURE = 'closure-changed (part not recorded by the gate)'
+KEY_SETS = {'keysOff': [], 'defaultOff': ['bodies', 'extradecl', 'importers', 'modnames', 'nsconsts', 'tables']}
 
 # Decision records, in the shapes of tests/lake/tests/usageDecideRecords/check.py (format 4) and of the captures
 FACTS = {'binding': 'ok', 'closureChangedFast': 'ok', 'extraOlean': {'error': [], 'ok': []}, 'importOrder': 'ok',
@@ -2686,16 +2689,21 @@ class GateRunTest(Case):
                      'C.lean': '-- a comment\nimport B\n\ndef c : Nat := 3\n', 'D.lean': 'def d : Nat := 4\n',
                      'E.lean': 'def e : Nat := 5\n', 'F.lean': 'def f : Nat := 6\n', 'G.lean': 'def g : Nat := 7\n'}
 
-    def compare(self, gate, harness):
-        verdicts, decisions, whatran = (self.tmp / name for name in ('gate.jsonl', 'harness.jsonl', 'whatran.jsonl'))
+    def compare(self, gate, harness=None, parts=None):
+        """gate-run over COMPARED_TREE, with --compare HARNESS and --closure-parts PARTS where given."""
+        verdicts, whatran = self.tmp / 'gate.jsonl', self.tmp / 'whatran.jsonl'
         verdicts.write_text(jsonl(gate))
-        decisions.write_text(jsonl(harness))
+        extra = []
+        for flag, records, name in (('--compare', harness, 'harness.jsonl'), ('--closure-parts', parts, 'parts.jsonl')):
+            if records is not None:
+                (self.tmp / name).write_text(jsonl(records))
+                extra += [flag, self.tmp / name]
         rows = [json.loads(line) for line in (FIXTURES / 'gate-run-whatran.jsonl').read_text().splitlines()[:2]]
         for r, (module, duration) in zip(rows, (('C', '4.0s'), ('G', '2.0s'))):
             r['identity'] = re.sub(r'\(lean \S+\)$', f'(lean {module})', r['identity'])
             r['duration'] = duration
         whatran.write_text(jsonl(rows))
-        return self.gate_run(verdicts, '--compare', decisions, whatran=whatran, source=self.archive(self.COMPARED_TREE))
+        return self.gate_run(verdicts, *extra, whatran=whatran, source=self.archive(self.COMPARED_TREE))
 
     def test_the_comparison_with_the_harness_attempt_lines(self):
         gate = [self.gate_line('C', 'compile', site('closure-changed', 2), reason=CLOSURE_TEXT),
@@ -2725,6 +2733,88 @@ class GateRunTest(Case):
                               version=4)
         self.assertEqual(self.compare([line], kept('C'))[0], 2)
         self.assertIn('cause uncomputed: its parts cannot tell what changed', self.output)
+
+    def closure_line(self, module, cause=GATE_CLOSURE, rule='closure-changed'):
+        """A format-5 gate line of a changed closure, in the envelope the gate writes."""
+        line = self.gate_line(module, 'compile', site(rule, 5, cause=cause), reason=CLOSURE_TEXT, version=5)
+        return {**line, 'keySets': KEY_SETS}
+
+    def closure_gate(self):
+        return [self.closure_line('C'), self.closure_line('D'), self.closure_line('E', 'closure-unrecorded'),
+                self.gate_line('G', 'keep', version=5)]
+
+    @staticmethod
+    def lake_closure(module, cause, **fields):
+        decision, terminal_ = compiled(module, site('closure-changed', 5, cause=cause, **fields), version=5)
+        return [{**decision, 'keySets': KEY_SETS}, terminal_]
+
+    def lake_parts(self):
+        """Lake's records of the same run: C's tables changed, D's import order, E's tables."""
+        return [*self.lake_closure('C', 'closure-tables', tables='Lean.Meta.unificationHintExtension'),
+                *self.lake_closure('D', 'closure-order'), *self.lake_closure('E', 'closure-tables'),
+                *kept('G', version=5)]
+
+    def test_the_gates_closure_cause_maps_to_no_key_without_closure_parts(self):
+        for harness in (None, self.lake_parts()):
+            with self.subTest(compare=harness is not None):
+                code, out = self.compare(self.closure_gate(), harness)
+                self.assertEqual(code, 0, self.output)
+                rows = {(r['rule'], r['cause'], r['key']): (r['modules'], r['seconds']) for r in out['reasons']}
+                self.assertEqual(rows, {('closure-changed', GATE_CLOSURE, None): (2, 4.0),
+                                        ('closure-changed', 'closure-unrecorded', None): (1, 0.0)})
+                self.assertEqual(list(out['keys']), ['none'])
+        # Lake's own records are read by Lake's causes alone
+        code, _ = self.compare(self.closure_gate(), [*self.lake_parts(), *self.lake_closure('F', GATE_CLOSURE)])
+        self.assertEqual(code, 2)
+        self.assertIn(f'cause {GATE_CLOSURE!r}, which the cause table does not list', self.output)
+
+    def test_closure_parts_key_each_gate_closure_line_by_its_modules_lake_part(self):
+        code, out = self.compare(self.closure_gate(), parts=self.lake_parts())
+        self.assertEqual(code, 0, self.output)
+        self.assertEqual((out['compiled'], out['kept'], out['path'], out['chain_seconds']),
+                         (['C', 'D', 'E'], ['G'], ['C'], 4.0))
+        rows = {(r['rule'], r['cause'], r['key']): (r['modules'], r['seconds']) for r in out['reasons']}
+        self.assertEqual(rows, {('closure-changed', GATE_CLOSURE, 'tables'): (1, 4.0),
+                                ('closure-changed', GATE_CLOSURE, None): (1, 0.0),
+                                ('closure-changed', 'closure-unrecorded', None): (1, 0.0)})
+        self.assertEqual({key: (r['modules'], r['chain_seconds']) for key, r in out['keys'].items()},
+                         {'none': (2, 0.0), 'tables': (1, 4.0)})
+        for cause, fields in (('closure-derived', {'tables': 'derivedConsts'}), ('closure-both', {})):
+            with self.subTest(cause=cause):
+                code, out = self.compare([self.closure_line('C')], parts=self.lake_closure('C', cause, **fields))
+                self.assertEqual(code, 0, self.output)
+                self.assertEqual(list(out['keys']), ['none'])
+
+    def test_closure_parts_refuse_a_lake_record_that_names_no_closure_part(self):
+        gate = [self.closure_line('C')]
+        self.assertEqual(self.compare(gate, parts=self.lake_closure('C', 'closure-tables'))[0], 0, self.output)
+        refused = 'usage-cutoff-chain: C: '
+        for name, parts, why in (
+                ('no record of the module', self.lake_closure('D', 'closure-tables'), refused),
+                ('a keep', kept('C', version=5), refused),
+                ('another rule', compiled('C', simp(version=5), version=5), refused),
+                ('a closure change with no cause', self.lake_closure('C', None), refused),
+                ('an unrecorded closure', self.lake_closure('C', 'closure-unrecorded'), refused),
+                ('an uncomputed part', self.lake_closure('C', 'uncomputed'),
+                 'cause uncomputed: its parts cannot tell what changed'),
+                ("the gate's cause", self.lake_closure('C', GATE_CLOSURE),
+                 f'cause {GATE_CLOSURE!r}, which the cause table does not list')):
+            with self.subTest(name):
+                self.assertEqual(self.compare(gate, parts=parts), (2, None))
+                self.assertIn(why, self.output)
+
+    def test_a_closure_cause_the_gate_does_not_write_exits_2(self):
+        for name, line, why in (
+                ('another text', self.closure_line('C', 'closure-changed (part not recorded)'),
+                 "cause 'closure-changed (part not recorded)', which the cause table does not list"),
+                ('another rule', self.closure_line('C', rule='used-constant'),
+                 f'cause {GATE_CLOSURE!r}, which the cause table does not list'),
+                ("Lake's uncomputed part", self.closure_line('C', 'uncomputed'),
+                 'cause uncomputed: its parts cannot tell what changed')):
+            for parts in (None, self.lake_parts()):
+                with self.subTest(name, closure_parts=parts is not None):
+                    self.assertEqual(self.compare([line], parts=parts), (2, None))
+                    self.assertIn(why, self.output)
 
 
 if __name__ == '__main__':
