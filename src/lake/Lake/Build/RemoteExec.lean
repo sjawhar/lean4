@@ -1115,8 +1115,9 @@ again or send by path (`runRetryingLost`), came from a service that answered, an
 either. With `noteOutage` false no answer is noted: the caller does without the request
 (`hashHeldFiles`). -/
 def callService (s : RemoteSession) (epoch : Nat) (method : String) (params : Json)
-    (lost : Array RemoteExec.Digest := #[]) (noteOutage := true) : BaseIO (Except RemoteExec.Error Json) := do
-  let r ← RemoteExec.call s.client method params
+    (lost : Array RemoteExec.Digest := #[]) (noteOutage := true) (deadlineMs? : Option Nat := none) :
+    BaseIO (Except RemoteExec.Error Json) := do
+  let r ← RemoteExec.call s.client method params (deadlineMs? := deadlineMs?)
   if let .error e := r then
     if noteOutage && e.code == .unavailable && s.cfg.fallback != .wait && !e.missing.any lost.contains then
       noteUnreachable s epoch s!"build service at {s.cfg.endpoint} did not answer: {e.message}"
@@ -1137,21 +1138,26 @@ public def runAction (s : RemoteSession) (epoch : Nat) (params : Json) (lost : A
 /-- `materializeFiles` outside a job: the record queue sends its batches on threads of their own
 (`sendRecordBatch`). -/
 def materializeCall (s : RemoteSession) (epoch : Nat) (files : Array (RemoteExec.Digest × FilePath × Bool))
-    (lost : Array RemoteExec.Digest := #[]) : BaseIO (Except RemoteExec.Error RemoteExec.MaterializeResult) := do
+    (lost : Array RemoteExec.Digest := #[]) (deadlineMs? : Option Nat := none) :
+    BaseIO (Except RemoteExec.Error RemoteExec.MaterializeResult) := do
   let arr := files.map fun (d, p, exe) =>
     Json.mkObj [("digest", (toJson d : Json)), ("path", p.toString), ("executable", exe)]
-  match ← callService s epoch "materialize" (Json.mkObj [("files", Json.arr arr)]) lost with
+  -- A request with a deadline leaves the session as it is when the deadline passes: it notes no outage
+  match ← callService s epoch "materialize" (Json.mkObj [("files", Json.arr arr)]) lost
+      (noteOutage := deadlineMs?.isNone) (deadlineMs? := deadlineMs?) with
   | .error e => return .error e
   | .ok j => match RemoteExec.MaterializeResult.ofJson? j with
     | .ok r => return .ok r
     | .error msg => return .error {code := .internal, message := s!"malformed materialize result: {msg}"}
 
 /-- Materializes output blobs to local paths through the daemon; `epoch` is `remoteEpoch`, read
-before (see `callService`). -/
+before (see `callService`). With `deadlineMs?`, a request with no answer by then ends as `timeout` and notes no outage
+(`RemoteExec.call`). -/
 public def materializeFiles (s : RemoteSession) (epoch : Nat)
-    (files : Array (RemoteExec.Digest × FilePath × Bool)) (lost : Array RemoteExec.Digest := #[]) :
+    (files : Array (RemoteExec.Digest × FilePath × Bool)) (lost : Array RemoteExec.Digest := #[])
+    (deadlineMs? : Option Nat := none) :
     JobM (Except RemoteExec.Error RemoteExec.MaterializeResult) := do
-  return ← materializeCall s epoch files lost
+  return ← materializeCall s epoch files lost (deadlineMs? := deadlineMs?)
 
 /-- The bytes that the build service wrote at `file` for its blob `d`, if they have the blob's digest, its full SHA-256
 and size (`RecordOutput.matchesBytes`, as every fetched output is checked, `saveMaterializedArtifact`), else why not. -/

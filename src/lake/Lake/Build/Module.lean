@@ -2647,6 +2647,13 @@ def Module.hadPriorOutputs (mod : Module) (s : RemoteSession) (savedTrace : LogI
   unless s.cfg.lazy do return false
   return (← savedTrace).moduleOutputDescrs?.isSome
 
+/-- The records among the outputs `found` of a module's service action that `Module.fetchRemoteRecords` fetches. -/
+def remoteRecordsFetched (prior held : Bool) (found : Array (String × RemoteExec.Digest × FilePath × Bool)) :
+    Array (String × RemoteExec.Digest × FilePath × Bool) :=
+  let hasKeyPart := found.any (·.1 == remoteUsekeyPartName)
+  found.filter fun ((ext, _, _, _) : String × RemoteExec.Digest × FilePath × Bool) =>
+    (held && ext == remoteReadsOutput.ext) || remoteFetchedRecord hasKeyPart prior ext
+
 /--
 Fetches the records among the outputs `found` of a module's service action that come with the outputs
 (`remoteFetchedRecord`), and with `held` (a lazy result whose outputs stay with the service, so that no `materialize` of
@@ -2660,9 +2667,7 @@ the pack by their digest, as views that stay with the service do. Only a failed 
 -/
 def Module.fetchRemoteRecords (mod : Module) (s : RemoteSession) (prior : Bool)
     (found : Array (String × RemoteExec.Digest × FilePath × Bool)) (held := false) : JobM Unit := do
-  let hasKeyPart := found.any (·.1 == remoteUsekeyPartName)
-  let records := found.filter fun ((ext, _, _, _) : String × RemoteExec.Digest × FilePath × Bool) =>
-    (held && ext == remoteReadsOutput.ext) || remoteFetchedRecord hasKeyPart prior ext
+  let records := remoteRecordsFetched prior held found
   for (_, _, file, _) in records do removeFileIfExists file
   let whys ← fetchRecords s (records.map fun ((_, d, file, x) : String × RemoteExec.Digest × FilePath × Bool) =>
     (d, file, x))
@@ -3427,9 +3432,11 @@ def isStageOf (name file : String) : Bool :=
 Removes the module's compile directories (`Module.newStage`, `isStageOf`) other than `own` that no compile holds any
 more: those whose lock (`stageLockName`) this process can take, since a compile holds it until it ends, and the kernel
 releases it when the compile's process dies (a crash, a kill). The lock file is opened, never created: a directory with
-none belongs to a compile between creating the directory and its lock, or to one that died there, and goes only if it is
-empty, which the compile then sees (`Module.newStage`). A directory of a compile still running in another process stays.
-Called under the module's publication lock (`Module.lockPublication`).
+none belongs to a compile between creating the directory and its lock, or to one that died there (empty, and the
+compile then sees it gone, `Module.newStage`), or holds only what a late answer to a fetch wrote after its directory was
+removed (`Module.withStage`); either way it goes, with its contents. A directory of a compile still running in another
+process stays. Called under the module's publication lock (`Module.lockPublication`), by a local compile and by a
+service result's publication.
 -/
 def Module.removeStaleStages (mod : Module) (own : FilePath) : IO Unit := do
   let .ok entries ← mod.pkg.stageDir.readDir.toBaseIO | return
@@ -3442,7 +3449,10 @@ def Module.removeStaleStages (mod : Module) (own : FilePath) : IO Unit := do
       if (← h.tryLock.toBaseIO) matches .ok true then
         discard <| (removeDirAllIfExists e.path).toBaseIO
         discard <| h.unlock.toBaseIO
-    | .error (.noFileOrDirectory ..) => discard <| (IO.FS.removeDir e.path).toBaseIO
+    -- With no lock file: empty, a compile between making it and its lock (`Module.newStage` makes another), or else
+    -- what a late answer to a fetch wrote into a compile directory already removed (`Module.withStage`), which no
+    -- compile owns: it goes with its contents
+    | .error (.noFileOrDirectory ..) => discard <| (removeDirAllIfExists e.path).toBaseIO
     | .error _ => pure ()
 
 /--
@@ -3484,6 +3494,34 @@ def publishFile (staged final : FilePath) : IO Unit := do
     removeFileIfExists final
     IO.FS.writeBinFile final bytes
     removeFileIfExists staged
+
+/--
+Runs `act` with a new compile directory of the module (`Module.newStage`), into which a service result's files are
+fetched before the publication lock is taken (`stageFound`), so that a service that does not answer holds no other
+build's publication of the module; the directory and its lock go when `act` ends.
+-/
+def Module.withStage (mod : Module) (act : FilePath → JobM α) : JobM α := do
+  let (stage, _, h) ← mod.newStage
+  try act stage finally
+    discard <| (removeDirAllIfExists stage).toBaseIO
+    discard <| h.unlock.toBaseIO
+
+/-- `found`, the outputs of a module's service action, each with its file in the compile directory `stage` at the
+file's path relative to the package's build directory (`Module.withStage`). -/
+def stageFound (pkg : Package) (stage : FilePath) (found : Array (String × RemoteExec.Digest × FilePath × Bool)) :
+    Array (String × RemoteExec.Digest × FilePath × Bool) :=
+  found.map fun (ext, d, file, x) => (ext, d, stage / relPathFrom pkg.buildDir file, x)
+
+/-- Puts each file of `found` that a fetch wrote into `stage` (`stageFound`) at its own path (`publishFile`), and
+removes the file at the path of each record of `records` (`remoteRecordsFetched`) whose fetch wrote none, so that no
+earlier result's record stands for this one's, as `Module.fetchRemoteRecords` does. Under the module's publication
+lock. -/
+def publishStaged (pkg : Package) (stage : FilePath) (found records : Array (String × RemoteExec.Digest × FilePath × Bool)) :
+    IO Unit := do
+  for (_, _, file, _) in found do
+    let staged := stage / relPathFrom pkg.buildDir file
+    if ← staged.pathExists then publishFile staged file
+    else if records.any (·.2.2.1 == file) then removeFileIfExists file
 
 mutual
 
@@ -4267,10 +4305,12 @@ descriptor as it is saved, from the file that has its name when its save starts 
 rename pin for the job's own result, which no other job reads meanwhile, and with the link pin `inPromotion`, when the
 importers that wait for the promotion may already look for the files. So the cache gets only bytes that Lake checked.
 An output that does not match, or that another file replaced meanwhile in a way that its pin counts as a mismatch, is
-discarded as far as Lake can (`discardOutput`), fetched again by its digest (in lazy mode first from its Lake cache
-entry, else from the service), checked as any fetch (`fetchRecordedOutputs?`, which reruns no producer of a lost blob
-`inPromotion`) and saved. If the discard left the file at its path (the fetch fetches only missing outputs), if the
-fetch fails, or if that save finds a mismatch again,
+discarded as far as Lake can (`discardOutput`), fetched again by its digest into a compile directory of the module's own
+(in lazy mode first from its Lake cache entry, `restoreFromCacheEntry`, else from the service with a deadline,
+`LAKE_REMOTE_EXEC_REFETCH_TIMEOUT`), put in place and saved, which checks it. This runs under the module's publication
+lock, so a blob that the service lost reruns no producer here: the fetch fails, and so does the job, and the next build
+reruns the producer. If the discard left the file at its path, if the fetch fails, or if that save finds a mismatch
+again,
 the module fails with an integrity error; after a failed fetch or a second mismatch, Lake first tries to discard the
 file at the output's path. A cache that cannot be written gives a warning, and the outputs stay as they are, unless the
 save reported a mismatch before it failed: that output is handled as any mismatch.
@@ -4310,12 +4350,38 @@ def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputH
     let stuck ← (arts.expectedFiles (← rejected.get)).filterM fun (file, _) => entryExists file
     unless stuck.isEmpty do
       failOutputIntegrity mod.name.toString stuck "Lake could not take them out of the build directory"
-    let refetch := mod.fetchRecordedOutputs? record failed (some arts.descrs) (some arts) (inPromotion := inPromotion)
-    let fetched ← try refetch catch _ => pure false
-    unless fetched do
+    -- The fetch again is the one request to the build service under the module's publication lock. It goes into a
+    -- compile directory of the module's own (`Module.withStage`), with a deadline on the request alone
+    -- (`LAKE_REMOTE_EXEC_REFETCH_TIMEOUT`, `RemoteExec.call`): a service that does not answer holds the lock no longer
+    -- and fails no other request, and an answer that comes later writes where nothing reads. The fetched files are then
+    -- put in place, and the save below checks them
+    let bound := ((← getLakeEnv).remoteExec?.map (·.refetchTimeoutSecs)).getD defaultRefetchTimeoutSecs
+    let why? ← mod.withStage fun stage => do
+      let some s ← remoteSession? | return some "no build service is in use"
+      let files := failed.filterMap fun ext => do
+        let art ← arts.find? ext
+        let o ← record.outputs.get? ext
+        pure (art.path, art.descr, (o : RemoteExec.RecordOutput))
+      if files.size != failed.size then return some "the service's record does not name them"
+      let stagedOf (file : FilePath) := stage / relPathFrom mod.pkg.buildDir file
+      -- In lazy mode each first from its entry in the local Lake cache, which needs no request
+      -- (`Module.restoreFromCacheEntry`, which checks the restored bytes)
+      let fromService ← files.filterM fun (file, descr, o) => do
+        if !s.cfg.lazy then return true
+        return !(← mod.restoreFromCacheEntry o (stagedOf file) descr)
+      unless fromService.isEmpty do
+        let staged := fromService.map fun (file, _, o) => (o.digest, stagedOf file, o.executable)
+        if let .error e ← materializeFiles s (← remoteEpoch) staged (deadlineMs? := some (bound * 1000)) then
+          return some (if e.code == .timeout then s!"no answer within {bound} s (LAKE_REMOTE_EXEC_REFETCH_TIMEOUT)"
+            else e.message)
+      for (file, _, _) in files do
+        unless ← (stagedOf file).pathExists do return some s!"the build service wrote no {file}"
+        publishFile (stagedOf file) file
+      return none
+    if let some why := why? then
       discardUncheckedOutputs mod.pkg mod.name.toString ((arts.expectedFiles failed).map (·.1))
       failOutputIntegrity mod.name.toString (arts.expectedFiles failed)
-        "Lake could not fetch them again from the build service"
+        s!"Lake could not fetch them again from the build service: {why}"
     checked ← try recache "failing the job" (← IO.mkRef #[]) catch e => return ← notSaved e
   let cached ← match checked with
     | .ok cached => pure cached
@@ -4630,21 +4696,27 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   -- whether the module had outputs from before in this tree (`Module.hadPriorOutputs`), whose importers are then about
   -- to be decided
   let prior ← mod.hadPriorOutputs s (readTraceFile mod.traceFile)
+  -- The result's files are fetched into a compile directory of the module's own before the publication lock is taken
+  -- (`Module.withStage`), so that a service that does not answer holds no other build's publication of the module
+  mod.withStage fun stage => do
+  let staged := stageFound mod.pkg stage found
+  let materializeEpoch ← remoteEpoch
+  let materialized ← materializeFiles s materializeEpoch (eagerRemoteOutputs prior staged)
+  if let .error e := materialized then
+    return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
+  mod.fetchRemoteRecords s prior staged
   -- Publication, under the module's lock until the trace is written and the outputs saved (`Module.lockPublication`):
   -- the old trace goes first, so that a kill from here on leaves no trace that describes other outputs
   mod.withPublicationLockUntil fun published => do
   -- the trace written below keeps the log of the trace it replaces
   let oldLog := (← readTraceFile mod.traceFile).log
   removeFileIfExists mod.traceFile
-  let materializeEpoch ← remoteEpoch
   -- A service record of an earlier compile never stands for this one's (`Module.serviceReads`)
   removeFileIfExists mod.serviceReadsFile
-  let materialized ← materializeFiles s materializeEpoch (eagerRemoteOutputs prior found)
+  mod.removeStaleStages stage
+  publishStaged mod.pkg stage found (remoteRecordsFetched prior false found)
   -- The files can hold other bytes now
   mod.clearOutputHashes
-  if let .error e := materialized then
-    return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
-  mod.fetchRemoteRecords s prior found
   removeFileIfExists mod.ltarFile
   removeFileIfExists mod.usepackFile
   unless usage do
@@ -5354,40 +5426,49 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       error s!"the build service returned an unexpected output {o.rel} for {mod.name}"
   let run := RemoteOutcome.ofRun result (found.map fun (ext, d, _, _) => (ext, d))
   let inputs? ← inlineUsageInputs? source?
-  lock.set (some (← mod.lockPublication))
-  if s.cfg.lazy || result.exitCode == 0 then
-    removeFileIfExists mod.traceFile
-  mod.clearOutputArtifacts
-  mod.clearOutputHashes
-  -- A service record of an earlier compile never stands for this one's (`Module.serviceReads`)
-  removeFileIfExists mod.serviceReadsFile
-  -- Replay the compile's output and fail on a bad exit, as a local compile does.
-  let out : IO.Process.Output := {
-    exitCode := (if result.exitCode < 0 then 255 else result.exitCode.toNat).toUInt32
-    stdout := result.stdout, stderr := result.stderr}
-  try
-    withLogErrorPos <| logLeanOutput out (FilePath.join "." (relPathFrom mod.pkg.dir presetup.srcFile))
-  catch e =>
-    recordRemoteModule result.cached
-    outcome.set run
-    -- The service's compile failed (or the service answered with the result of one that did, `result.cached`): its
-    -- terminal record is `compileFailed`, as a local compile's is
-    if result.exitCode != 0 then mod.noteDecisionProgress ({· with compiling := true})
-    throw e
-  -- From here on, a failure is the module's with the run's fields
-  outcome.set (run.asError "materialize")
-  if usage then
-    if let some rel := mod.missingRemoteUsage? result then
-      recordRemoteModule result.cached
-      error s!"the build service did not return output {rel} for {mod.name}"
-  let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
-  let required := mod.requiredOutputFiles presetup.isModule presetup.postponeCompile
-  if let some (ext, _) := required.find? (fun (ext, _) => !record.outputs.contains ext) then
-    recordRemoteModule result.cached
-    error s!"the build service did not return .{ext} for {mod.name}"
-  if record.action.isEmpty || record.outputs.size != found.size then
-    recordRemoteModule result.cached
-    error s!"{mod.name}: the build service returned an invalid output record"
+  -- Under the publication lock, which the caller releases (`lock`): the old trace goes first (on a successful run, and
+  -- always in lazy mode), then the old outputs and records
+  let clearOld : JobM Unit := do
+    lock.set (some (← mod.lockPublication))
+    if s.cfg.lazy || result.exitCode == 0 then
+      removeFileIfExists mod.traceFile
+    mod.clearOutputArtifacts
+    mod.clearOutputHashes
+    -- A service record of an earlier compile never stands for this one's (`Module.serviceReads`)
+    removeFileIfExists mod.serviceReadsFile
+  let record ← try
+      -- Replay the compile's output and fail on a bad exit, as a local compile does.
+      let out : IO.Process.Output := {
+        exitCode := (if result.exitCode < 0 then 255 else result.exitCode.toNat).toUInt32
+        stdout := result.stdout, stderr := result.stderr}
+      try
+        withLogErrorPos <| logLeanOutput out (FilePath.join "." (relPathFrom mod.pkg.dir presetup.srcFile))
+      catch e =>
+        recordRemoteModule result.cached
+        outcome.set run
+        -- The service's compile failed (or the service answered with the result of one that did, `result.cached`):
+        -- its terminal record is `compileFailed`, as a local compile's is
+        if result.exitCode != 0 then mod.noteDecisionProgress ({· with compiling := true})
+        throw e
+      -- From here on, a failure is the module's with the run's fields
+      outcome.set (run.asError "materialize")
+      if usage then
+        if let some rel := mod.missingRemoteUsage? result then
+          recordRemoteModule result.cached
+          error s!"the build service did not return output {rel} for {mod.name}"
+      let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
+      let required := mod.requiredOutputFiles presetup.isModule presetup.postponeCompile
+      if let some (ext, _) := required.find? (fun (ext, _) => !record.outputs.contains ext) then
+        recordRemoteModule result.cached
+        error s!"the build service did not return .{ext} for {mod.name}"
+      if record.action.isEmpty || record.outputs.size != found.size then
+        recordRemoteModule result.cached
+        error s!"{mod.name}: the build service returned an invalid output record"
+      pure record
+    catch e =>
+      -- A result that fails here fetches nothing; its old outputs and records go as they would
+      clearOld
+      throw e
   mod.registerServiceReplay s record (pure presetup) (byPath := inputs?.isNone)
   let hashes? : Option (Std.TreeMap String Hash) ← if s.cfg.lazy then do
       let inputHash := ((← mod.retraceInputs presetup s).toOption.map (·.hash)).getD (← getTrace).hash
@@ -5400,9 +5481,24 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         recordRemoteModule result.cached
         error msg
     else pure none
-  let hashes ← match hashes? with
+  -- The result's files are fetched into a compile directory of the module's own before the publication lock is taken
+  -- (`Module.withStage`), so that a service that does not answer holds no other build's publication of the module;
+  -- then, under the lock, the old trace, outputs and records go and the fetched files are put in their place
+  let hashes ← mod.withStage fun stage => do
+    let staged := stageFound mod.pkg stage found
+    if hashes?.isNone then
+      timedStep mod.name "materialize" <|
+        materializeOrLeave s outcome attempt pos mod.name.toString recordRemoteModule result.cached
+          (eagerRemoteOutputs prior staged)
+    timedStep mod.name "materialize.records" <| mod.fetchRemoteRecords s prior staged (held := hashes?.isSome)
+    clearOld
+    mod.removeStaleStages stage
+    publishStaged mod.pkg stage found (remoteRecordsFetched prior hashes?.isSome found)
+    match hashes? with
     | some hashes =>
       if usage then
+        -- A held output's fetch (`Module.fetchRecordedOutputs?`) writes into the build directory, so it stays under
+        -- the lock
         let fetchOlean := timedStep mod.name "materialize" <| mod.fetchRecordedOutputs? record #["olean"]
         let fetched ← try fetchOlean catch e => do
           recordRemoteModule result.cached
@@ -5413,12 +5509,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
             (count := recordRemoteModule result.cached)
       recordRemoteModule result.cached
       pure hashes
-    | none =>
-      timedStep mod.name "materialize" <|
-        materializeOrLeave s outcome attempt pos mod.name.toString recordRemoteModule result.cached
-          (eagerRemoteOutputs prior found)
-      pure {}
-  timedStep mod.name "materialize.records" <| mod.fetchRemoteRecords s prior found (held := hashes?.isSome)
+    | none => pure {}
   outcome.set (run.asError "source-changed")
   timedStep mod.name "checkSource" <| mod.checkSourceUnchanged presetup
   outcome.set (run.asError "materialize")
@@ -5644,36 +5735,42 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     let prevAction ← if usage then JobState.action <$> getThe JobState else pure .unknown
     -- Whether the module had outputs from before, decided before the first attempt removes them (`Module.buildRemote`)
     let prior ← mod.hadPriorOutputs s (pure savedTrace)
-    let some b ← retryWhileUnavailable s line.outcome fun attempt => do
-        -- The publication lock that `Module.buildRemote` takes, held until `buildAction` has written the trace
-        let lock ← IO.mkRef (none : Option IO.FS.Handle)
-        try
-          timedStep mod.name "buildAction" <|
-          buildAction depTrace mod.traceFile
-            (mod.buildRemote presetup s line.outcome attempt usage source? setup? savedTrace prior lock)
-            (localHash? := localHash?) (remote? := (some ·.record)) (finalTrace := (·.depTrace))
-            (finalLocalHash := fun b => localHash?.map fun _ => b.localHash)
-            (saveTrace := fun b => !b.arts.untraced)
-        finally
-          if let some h ← lock.swap none then discard <| h.unlock.toBaseIO
-      | do
-        -- Do not let the abandoned service attempt mask a replay in the fallback.
-        if usage then modify fun st => {st with action := prevAction}
-        return none
-    line.outcome.set b.outcome
-    mod.noteTerminal "serviceHit"
-    let state ← moduleBuildState
-    if b.arts.untraced then
-      state.untracedRecords.atomically (m := BaseIO) (modify (·.insert mod.name b.record))
-      return some b.arts
-    state.serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name b.depTrace.hash))
-    line.outcome.set (b.outcome.asError "materialize")
-    let arts ← timedStep mod.name "cacheRemote" <| mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record usage
-    line.outcome.set b.outcome
-    mod.registerServiceReplay s b.record (pure presetup) (arts? := some arts)
-    timedStep mod.name "stamp" <| stamp b.arts.descrs
-    noteStepSince mod.name "fetchRemote" fetchStart
-    return some arts
+    -- The publication lock that `Module.buildRemote` takes once the result's files are fetched, held until
+    -- `cacheRemoteOutputs` has saved the outputs (LINUX-2693's architect, decision 1); an attempt that fails releases it
+    let lock ← IO.mkRef (none : Option IO.FS.Handle)
+    let release : BaseIO Unit := do if let some h ← lock.swap none then discard <| h.unlock.toBaseIO
+    try
+      let some b ← retryWhileUnavailable s line.outcome fun attempt => do
+          try
+            timedStep mod.name "buildAction" <|
+            buildAction depTrace mod.traceFile
+              (mod.buildRemote presetup s line.outcome attempt usage source? setup? savedTrace prior lock)
+              (localHash? := localHash?) (remote? := (some ·.record)) (finalTrace := (·.depTrace))
+              (finalLocalHash := fun b => localHash?.map fun _ => b.localHash)
+              (saveTrace := fun b => !b.arts.untraced)
+          catch e =>
+            release
+            throw e
+        | do
+          -- Do not let the abandoned service attempt mask a replay in the fallback.
+          if usage then modify fun st => {st with action := prevAction}
+          return none
+      line.outcome.set b.outcome
+      mod.noteTerminal "serviceHit"
+      let state ← moduleBuildState
+      if b.arts.untraced then
+        state.untracedRecords.atomically (m := BaseIO) (modify (·.insert mod.name b.record))
+        return some b.arts
+      state.serviceInputHashes.atomically (m := BaseIO) (modify (·.insert mod.name b.depTrace.hash))
+      line.outcome.set (b.outcome.asError "materialize")
+      let arts ← timedStep mod.name "cacheRemote" <| mod.cacheRemoteOutputs presetup b.depTrace.hash b.arts b.record usage
+      release
+      line.outcome.set b.outcome
+      mod.registerServiceReplay s b.record (pure presetup) (arts? := some arts)
+      timedStep mod.name "stamp" <| stamp b.arts.descrs
+      noteStepSince mod.name "fetchRemote" fetchStart
+      return some arts
+    finally release
   unless usage && !traced && (← getLakeEnv).usageCutoffKeep do return ← compile none
   if s.cfg.fallback == .compileLocally && !(← getNoBuild) then
     match ← remoteDecision? with

@@ -347,8 +347,12 @@ public def awaitAnswer {α : Type} (answer : Task α) : BaseIO α := do
   else
     IO.waitAny [answer]
 
-/-- Sends one request and waits for its answer (`awaitAnswer`). -/
-public def call (cfg : ClientConfig) (method : String) (params : Json) : BaseIO (Except Error Json) := do
+/-- Sends one request and waits for its answer (`awaitAnswer`). With `deadlineMs?`, an answer that has not come within
+that many milliseconds ends the request as `timeout`: the request leaves the pending table, so its answer, if it comes
+later, is dropped, and the bridge and every other request go on. Whichever of the answer and the deadline takes the
+request from the table first decides it. -/
+public def call (cfg : ClientConfig) (method : String) (params : Json) (deadlineMs? : Option Nat := none) :
+    BaseIO (Except Error Json) := do
   let conn ← match ← getConn cfg with
     | .ok c => pure c
     | .error e => return .error e
@@ -357,6 +361,21 @@ public def call (cfg : ClientConfig) (method : String) (params : Json) : BaseIO 
   let id ← conn.nextId.modifyGet fun n => (n, n + 1)
   let promise ← IO.Promise.new
   conn.pending.atomically (modify (·.insert id promise))
+  if let some ms := deadlineMs? then
+    -- The watch ends as soon as the request has left the table (answered or dropped), so it never keeps the process
+    -- from ending for the rest of the deadline: a dedicated task outlives no wait of its own
+    discard <| IO.asTask (prio := .dedicated) do
+      let deadline := (← IO.monoMsNow) + ms
+      repeat
+        unless ← conn.pending.atomically (do return (← get).contains id) do return
+        let now ← IO.monoMsNow
+        if now ≥ deadline then
+          let mine ← conn.pending.atomically (modifyGet fun m => (m.contains id, m.erase id))
+          if mine then
+            promise.resolve (.error {code := .timeout,
+              message := s!"the build service did not answer within {ms / 1000} s"})
+          return
+        IO.sleep (min 100 (deadline - now)).toUInt32
   let line := (Json.mkObj [("id", id), ("method", method), ("params", params)]).compress
   if let .error e ← (conn.writeLock.atomically (m := IO) do
       let some h ← conn.stdin.get

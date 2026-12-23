@@ -52,6 +52,9 @@ public def defaultRemoteTimeoutSecs : Nat := 3600
 /-- The largest value of `LAKE_REMOTE_EXEC_TIMEOUT`, in seconds. -/
 public def maxRemoteTimeoutSecs : Nat := 21600
 
+/-- The default of `LAKE_REMOTE_EXEC_REFETCH_TIMEOUT`, in seconds. -/
+public def defaultRefetchTimeoutSecs : Nat := 120
+
 /-- The build service settings of this Lake process (`LAKE_REMOTE_EXEC*`, contract C5.1). -/
 public structure RemoteExecConfig where
   endpoint : String
@@ -70,6 +73,9 @@ public structure RemoteExecConfig where
   lazy : Bool := false
   /-- The longest a service action may run, in seconds (`LAKE_REMOTE_EXEC_TIMEOUT`). -/
   timeoutSecs : Nat := defaultRemoteTimeoutSecs
+  /-- The longest Lake waits, under a module's publication lock, for the fetch again of a service output whose save
+  found other bytes (`Module.cacheRemoteOutputs`), in seconds (`LAKE_REMOTE_EXEC_REFETCH_TIMEOUT`). -/
+  refetchTimeoutSecs : Nat := defaultRefetchTimeoutSecs
   deriving Inhabited, Repr
 
 /-- A Lake environment. -/
@@ -452,8 +458,15 @@ where
         if 0 < n ∧ n ≤ maxRemoteTimeoutSecs then pure n else
           throw s!"'LAKE_REMOTE_EXEC_TIMEOUT' must be a whole number of seconds from 1 to {maxRemoteTimeoutSecs}, \
             got '{v}'"
+    let refetchTimeoutSecs : Nat ← match ← get "LAKE_REMOTE_EXEC_REFETCH_TIMEOUT" with
+      | none => pure defaultRefetchTimeoutSecs
+      | some v =>
+        let n := if v.all Char.isDigit then v.toNat?.getD 0 else 0
+        if 0 < n ∧ n ≤ maxRemoteTimeoutSecs then pure n else
+          throw s!"'LAKE_REMOTE_EXEC_REFETCH_TIMEOUT' must be a whole number of seconds from 1 to \
+            {maxRemoteTimeoutSecs}, got '{v}'"
     return some {
-      endpoint, fallback, timeoutSecs, lazy
+      endpoint, fallback, timeoutSecs, lazy, refetchTimeoutSecs
       toolchain? := ← get "LAKE_REMOTE_EXEC_TOOLCHAIN"
       sysroot? := (← get "LAKE_REMOTE_EXEC_SYSROOT").map FilePath.mk
       cc := (← get "LAKE_REMOTE_EXEC_CC").getD "/usr/bin/cc"
