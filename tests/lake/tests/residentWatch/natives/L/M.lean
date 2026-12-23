@@ -1,6 +1,6 @@
 module
 
-/-! LINUX-2856: module with all module-system artifacts for facet replay. -/
+/-! Module with all module-system artifacts for facet replay. -/
 
 public section
 

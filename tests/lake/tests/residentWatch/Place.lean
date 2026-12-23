@@ -1,22 +1,23 @@
 import Lean
 
 /-!
-LINUX-2856, rule 4 of the watch ("Placing an event"), on the inotify events of `fixtures/`, captured
-from the kernel as the process reads them (the kit's `writers/events.sh`, under gVisor and under
-runc): the placement function places each event against the plain package in the directory given,
-and this script checks each decision against rule 4. It also feeds it an event of a descriptor
+The watch's placement of an event, on the inotify events of `fixtures/`, captured from the kernel
+as the process reads them, under gVisor and under runc (`test.sh` says how): the placement function
+places each event against the plain package in the directory given, and this script checks each
+decision against `want`. It also feeds it an event of a descriptor
 that is not in the map and an event with no name where one is needed (`unplaced`), and an `EACCES`
 and an `ENOSPC` result of `inotify_add_watch` (`gap`).
-Rule 4's class inventory is `test.sh`'s `place_inventory`, through `lake resident status --place`. Scoped-glob fixtures
-use `--glob-log <log> <offset> <library> <dir>` to check the build-start rescan and naming before the fresh comparison.
+The inventory of the placement's classes is `test.sh`'s `place_inventory`, through `lake resident status --place`.
+Scoped-glob fixtures use `--glob-log <log> <offset> <library> <dir>` to check the build-start rescan and naming before
+the fresh comparison.
 
 `lean --run Place.lean <fixtures> <tree>`, in `lake env`, calls `Lake.Resident.placeEvents`, whose
 arguments are the workspace root, the watch descriptor-to-directory map, the bytes of the events,
 and failed watch additions (directory and errno). It returns one decision per event, then per
 failed addition. This is the library entry point to the watch's event decoder and placement
-function; it is looked up by name so that this test still elaborates before the watch exists.
+function; it is looked up by name so that this test still elaborates against a Lake without the watch.
 A decision is `names <unit> ...` (`module:<module>` for a module's own unit, `key:<key>` for
-another unit, by `Lake.BuildKey.toString`), `nothing <class>` (a class of rule 4 that names
+another unit, by `Lake.BuildKey.toString`), `nothing <class>` (a class of paths that names
 nothing), or `fallback <reason>` (`overflow`, `unplaced`, `gap`).
 -/
 
@@ -64,8 +65,8 @@ def eventBytes (wd : Int) (mask : UInt32) (name : String) : ByteArray :=
   let w : UInt32 := if wd < 0 then (wd + 0x100000000).toNat.toUInt32 else wd.toNat.toUInt32
   le32 w ++ le32 mask ++ le32 0 ++ le32 raw.size.toUInt32 ++ raw
 
-/-- What rule 4 gives for an event: the units it must name (`module:<m>`, or `*<suffix>` for a key that ends with
-it), that it names nothing, a fallback, or no constraint. -/
+/-- What the placement must give for an event: the units it must name (`module:<m>`, or `*<suffix>` for a key that
+ends with it), that it names nothing, a fallback, or no constraint. -/
 inductive Want where
   | names (units : List String)
   | nothing (cls : String)
@@ -88,8 +89,8 @@ def Want.describe : Want → String
   | .fallback reason => s!"fallback {reason}"
   | .any => "any"
 
-/-- Rule 4 on the plain package (library `W` with the globs `W.*`, `Warn`) for an event in the directory `rel`
-(relative to the tree) on `name`. -/
+/-- What the placement must give on the plain package (library `W` with the globs `W.*`, `Warn`) for an event in the
+directory `rel` (relative to the tree) on `name`. -/
 def want (rel : String) (e : Event) : Want :=
   let change := has e.mask IN_MODIFY || has e.mask IN_ATTRIB || has e.mask IN_CLOSE_WRITE || has e.mask IN_MOVED_TO
   if e.wd == -1 && has e.mask IN_Q_OVERFLOW then .fallback "overflow" else
@@ -111,7 +112,7 @@ def check (fails : IO.Ref (Array String)) (ok : Bool) (message : String) : IO Un
     IO.println s!"FAIL: placeFixtures: {message}"
     fails.modify (·.push message)
 
-/-- The watches of a fixture's decoded `.jsonl` (`writers/probe.py`): each `watch` row's descriptor and directory. -/
+/-- The watches of a fixture's decoded `.jsonl`: each `watch` row's descriptor and directory. -/
 def watches (text : String) : Array (Int × String) := Id.run do
   let mut out := #[]
   for line in text.splitOn "\n" do
@@ -204,7 +205,7 @@ def main (args : List String) : IO UInt32 := do
         let dir := (ws.find? (·.1 == e.wd)).map (rel ·.2) |>.getD "?"
         let w := want dir e
         check fails (w.ok line) s!"{label}: {dir}/{e.name} (mask {e.mask}): want {w.describe}, got {line}"
-  -- An event of a descriptor not in the map, and an event with no name where rule 4 needs one
+  -- An event of a descriptor not in the map, and an event with no name where the placement needs one
   let bytes := eventBytes 999 IN_MODIFY "A.lean" ++ eventBytes 2 IN_CREATE ""
   let ws := #[(1, tree.toString), (2, (tree / "W").toString)]
   let errors := #[((tree / "W").toString, 13), ((tree / ".lake" / "build").toString, 28)]

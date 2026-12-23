@@ -349,7 +349,7 @@ wait_hash() {
 }
 
 # watch_value [DIR]: the watch's value in the reply of `lake resident status` in DIR (default the current directory),
-# ended after 10 s: the value of its `watch=<value>` line (`setup` and `checking` while rule 10's walk and background
+# ended after 10 s: the value of its `watch=<value>` line (`setup` and `checking` while the background walk and
 # check run, `on`, a fallback's reason, `unavailable`), `off` where the reply has no such line, and `none` where no
 # process answers
 watch_value() {
@@ -359,7 +359,7 @@ watch_value() {
   echo "${out:-off}"
 }
 
-# wait_watch_on [DIR]: waits, for at most 60 s, until `watch_value DIR` reads `on`. Rule 10's walk and background check
+# wait_watch_on [DIR]: waits, for at most 60 s, until `watch_value DIR` reads `on`. The background walk and check
 # run after a build that needs them (a process's first build, a new load, a covered root with no live watch), and a
 # build that starts before the check has ended checks every module, so a case that asserts `watch: on`, a reuse or a
 # kept store after such a build waits first. Returns at once with the process off, or with the watch off or
@@ -621,7 +621,7 @@ expect_resident() {
   fi
 }
 
-# expect_local <client pid> <reason>: the client built as today for <reason> (with the process off: `reason: off`).
+# expect_local <client pid> <reason>: the client built locally for <reason> (with the process off: `reason: off`).
 expect_local() {
   local h r want=$2
   resident_on || want=off
@@ -701,7 +701,7 @@ put() {
 
 fsize() { if [ -f "$1" ]; then stat -c %s -- "$1"; else echo 0; fi; }
 
-# rkey DIR: the key of the link record of the workspace whose root is DIR (rule 9)
+# rkey DIR: the key of the link record of the workspace whose root is DIR
 rkey() { printf '%s' "$(realpath "$1")" | sha256sum | cut -c1-32; }
 
 # latest_stamp FILE DIR: `<f> <k>` of DIR's latest stamp line in the stamps file FILE (the largest `f`), or `none`

@@ -7,8 +7,8 @@ source ../resident-lib.sh
 # cases, with the admission phase (and the process's activity) that each covers in parentheses:
 # - idleLongest: a client of another workspace that finds the number reached stops the process idle longest (the one
 #   that went idle first, not the one that started first) and starts its own.
-# - busy: where no process of the pod is idle, a client of another workspace builds as today (`reason: pod-busy`) and
-#   stops nothing.
+# - busy: where no process of the pod is idle, a client of another workspace builds in its own process
+#   (`reason: pod-busy`) and stops nothing.
 # - otherBuildStops: a client of another Lake build (a copy of the executable at another path) reads the record of the
 #   first one's idle process and stops it; the first one then stops the copy's process in the same way.
 # - simultaneous: 10 pairs of clients of two workspaces, started at once after a barrier with no process running,
@@ -20,18 +20,18 @@ source ../resident-lib.sh
 #   `environment`.
 # - differentDirectoriesIdle: a client of another workspace and another `LAKE_RESIDENT_DIR` at the limit stops the idle
 #   process, and its own starts only after that one's exit and lock release (admitted idle).
-# - differentDirectoriesBusy: the same client, where the process builds, builds as today (`reason: pod-busy`) and the
-#   build goes on (admitted building).
+# - differentDirectoriesBusy: the same client, where the process builds, builds in its own process
+#   (`reason: pod-busy`) and the build goes on (admitted building).
 # - differentDirectories: 10 barrier pairs of clients of two workspaces with two `LAKE_RESIDENT_DIR` values and one pod
 #   directory: each client is resident or `pod-busy`, and at most one process survives each pair (a replaced idle
 #   victim has exited).
 # - reservationBusy: a reservation whose process has not written its first record yet occupies the slot until its
-#   stored deadline: clients of other workspaces, with the same or another `LAKE_RESIDENT_DIR`, build as today
-#   (`reason: pod-busy`), also one whose own start timeout the reservation's age passed (reserved).
+#   stored deadline: clients of other workspaces, with the same or another `LAKE_RESIDENT_DIR`, build in their own
+#   process (`reason: pod-busy`), also one whose own start timeout the reservation's age passed (reserved).
 # - idleStopRace: a SIGTERM to a process whose accepted build runs ends no build, nor does a second one (it ends the
 #   process after the build);
 #   a client that read the victim as idle, marked it `retiring` and stopped it, keeps its slot once the victim proves
-#   busy, and builds as today (`reason: pod-busy`) (retiring).
+#   busy, and builds in its own process (`reason: pod-busy`) (retiring).
 # - privateDirGone: a process whose private directory disappears exits and leaves its pod entry, which the next client
 #   reaps by the registered identities; a live process whose private files are gone keeps its slot (admitted).
 # - lockInode: `pod.lock` keeps its inode, and is never unlinked, across admissions.
@@ -290,7 +290,7 @@ case_busy() {
   ca=$RB_PID caout=$RB_OUT
   cd "$WORK"
   wait_file "$WORK/bu.started" 60 || fail "bu-a's build did not reach its held module within 60 s"
-  # bu-a's process runs a build, so bu-b's client builds as today, at once, and stops nothing.
+  # bu-a's process runs a build, so bu-b's client builds in its own process, at once, and stops nothing.
   cd "$WORK/bu-b"
   rbuild_bg --
   cb=$RB_PID
@@ -367,7 +367,7 @@ start_at_barrier() {
   SB_PID=$!
 }
 
-# The line of a client of a simultaneous pair: run by a resident process, or built as today for `pod-busy`.
+# The line of a client of a simultaneous pair: run by a resident process, or built in its own process for `pod-busy`.
 pair_line_ok() {
   local h r
   if ! resident_on; then expect_resident "$1"; return 0; fi
@@ -504,7 +504,8 @@ case_differentDirectoriesBusy() {
   cd "$WORK"
   wait_file "$WORK/db.started" 60 || fail "db-a's build did not reach its held module within 60 s"
   before=$(cd "$PRIV_B" && ls -- *.json 2>/dev/null || true)
-  # db-a's process runs a build: db-b's client, with another private directory, builds as today and stops nothing
+  # db-a's process runs a build: db-b's client, with another private directory, builds in its own process and stops
+  # nothing
   cd "$WORK/db-b"
   rbuild_bg "LAKE_RESIDENT_DIR=$PRIV_B" --
   cb=$RB_PID
@@ -621,7 +622,7 @@ case_reservationBusy() {
   [ ! -e "$LAKE_RESIDENT_DIR/$id.json" ] || fail "the delayed process wrote its record before its delay ended"
   sleep 2
   # Another workspace with the same private directory, whose own start timeout (1 s) the reservation's age passed: the
-  # reservation's stored deadline counts, so it builds as today
+  # reservation's stored deadline counts, so it builds in its own process
   inb rb-y LAKE_RESIDENT_START_TIMEOUT=1 --
   want_exit 0
   expect_local "$RB_PID" pod-busy
@@ -689,7 +690,7 @@ case_idleStopRace() {
 
   # The client: ir-b's client reads the victim's activity as idle (the test writes `idle` in its record while it builds,
   # as where that read came just before the victim accepted ir-a's client), marks it `retiring` and stops it; the
-  # victim proves busy, so the client keeps its slot occupied, restores its phase and builds as today
+  # victim proves busy, so the client keeps its slot occupied, restores its phase and builds in its own process
   mkpkg ir-a Ira
   inb ir-a --
   want_exit 0
@@ -784,7 +785,7 @@ case_privateDirGone() {
   [ ! -e "$(resident_secret "$ida")" ] || fail "the secret of the exited process $pa remains"
 
   # A live process whose private files are gone keeps its slot. Stopped, it cannot notice the loss; a client of another
-  # workspace either builds as today, or stops it with a checked kill and starts its own only after its exit.
+  # workspace either builds in its own process, or stops it with a checked kill and starts its own only after its exit.
   stop_residents
   inb pg-a "LAKE_RESIDENT_DIR=$pg2" --
   want_exit 0

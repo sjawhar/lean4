@@ -64,7 +64,7 @@ mkdir -p "$CASE_DIR"
 CARRY_LOG=$CASE_DIR/carry.jsonl
 # The first tree's process and the second tree's run at once
 export LAKE_RESIDENT_POD_MAX=2
-# Rule 9 records the links of the artifact cache, which is off unless a setting turns it on
+# The link record holds the links of the artifact cache, which is off unless a setting turns it on
 export LAKE_CACHE_DIR=$CASE_DIR/cache LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE \
   LAKE_RESIDENT_ENV_IGNORE LAKE_RESIDENT_WATCH LAKE_RESIDENT_WATCH_LOG LAKE_LINK_CARRY_LOG
@@ -154,7 +154,7 @@ rb() {
   settle
 }
 
-# tb WATCH [NAME=VALUE ...] -- ARGS: the build that the case's row is about, as `rb`, with LAKE_LINK_CARRY_LOG; sets
+# tb WATCH [NAME=VALUE ...] -- ARGS: the build that the case is about, as `rb`, with LAKE_LINK_CARRY_LOG; sets
 # CLINES, the lines that it appended to the carry log, and with the process on WOBJ, its object of the watch log WATCH
 tb() {
   local watch=$1 from wfrom
@@ -270,12 +270,12 @@ wcounted() {
 }
 
 # ============================================================================================================
-# The cases: one for each row of the state table that names linkCarryLazy
+# The cases
 # ============================================================================================================
 
 # A no-change build of the second tree, whose record holds stamp lines (with the process on, a new process's first
-# build, which at c9bb2874 runs the check at its fallback's start), makes no act of rule 9's trigger list: no check and
-# no flush. A no-change build before it writes what the restore's build left to write.
+# build), makes none of the acts that trigger the check: no check and no flush. A no-change build before it writes what
+# the restore's build left to write.
 case_lazyNoAct() {
   two_trees
   local before
@@ -348,7 +348,7 @@ case_lazyResidentWriter() {
   lib=$(realpath "$TREE/.lake/build/lib/lean/W")
   dirs=$(dirs_file "$TREE")
   cd "$TREE"
-  # Every build of the case sets the carry log, so that the build that the row is about runs in the process that these
+  # Every build of the case sets the carry log, so that the build that the case is about runs in the process that these
   # builds started also where the key still holds the variable
   rb "$watch" "LAKE_LINK_CARRY_LOG=$CARRY_LOG" --
   wait_watch_on
@@ -359,7 +359,7 @@ case_lazyResidentWriter() {
   after=$(latest_stamp "$dirs" "$lib")
   stamp_carried "the rebuild's stamp line of $lib" "$before" "$after"
   if resident_on; then
-    # The row's state: the process that built the first tree is idle when the build comes, and runs it
+    # The case's state: the process that built the first tree is idle when the build comes, and runs it
     cexp "the build's newProcess" "$(rfield "$RB_PID" newProcess)" false
     ns=$(jq -r '.carryNs // 0' <<<"$WOBJ")
     [ "$ns" -gt 0 ] 2>/dev/null || cfail "the watch log's build object: carryNs: want above 0, got $ns"

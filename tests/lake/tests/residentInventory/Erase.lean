@@ -4,15 +4,15 @@ import Lean
 import Lake.CLI.Resident.Keep
 
 /-!
-LINUX-2856, `residentInventory`'s `eraseStartJobs`: a drain inside a build takes a kept key out of the build's store
+A drain inside a build takes a kept key out of the build's store
 only while the store's job for it is the one that the store held at the build's start, so that a drain that read the
 key unreached takes out no job that the build created after that read. `lean --run Erase.lean`, in `lake env`, calls
 `Lake.Resident.eraseStartJobs` on one key three times and reads the store it returns: with the start's job in the
 store, the key leaves the store and is reported; with another job for the key, that job stays and the key is not
 reported; with the key absent, the store stays empty and nothing is reported. The function, the keys' hash and their
 equality are looked up by name in an environment that imports Lake's modules again with their code, since this file's
-own imports carry no code of Lake's functions that `lean --run` can call; so this script also runs, and fails, before
-the function exists. It prints one `FAIL:` line for each failed check and exits 1 where there is one.
+own imports carry no code of Lake's functions that `lean --run` can call; so where the function is missing, this script
+still runs and fails. It prints one `FAIL:` line for each failed check and exits 1 where there is one.
 -/
 
 public section

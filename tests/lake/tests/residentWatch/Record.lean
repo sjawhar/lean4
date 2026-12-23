@@ -1,13 +1,13 @@
 import Lean
 
 /-!
-LINUX-2856, rule 9's link record: Lake's parser of a tree's record against the fixture records of
+The link record: Lake's parser of a tree's record against the fixture records of
 `fixtures/`, one of each line form. `record-names.jsonl` holds a header, two name lines and a last
 line that a flush is still writing (cut part way), which names nothing; `record-v2.jsonl`, a record
 of another `v`, names nothing; `record-dirs.jsonl` holds a header, two stamp lines and a cut one.
 
 `lean --run Record.lean <fixtures>`, in `lake env`. The parsers, looked up by name in Lake's
-environment (they are rule 9's code, which a Lake without the watch does not hold):
+environment (a Lake without the link record does not hold them):
 `Lake.LinkRecord.parseNames : String → Array (String × Nat × Nat × Nat × Nat × Nat × Nat)`, each name
 line's `p`, `d`, `i`, `pd`, `pi`, `c` and `f`, and
 `Lake.LinkRecord.parseStamps : String → Array (String × Nat × Nat × Nat × Nat × Nat)`, each stamp

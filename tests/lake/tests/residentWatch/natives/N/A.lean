@@ -1,6 +1,6 @@
 module
 
-/-! LINUX-2856: leaf of the static/shared library fixture. -/
+/-! Leaf of the static/shared library fixture. -/
 
 public section
 

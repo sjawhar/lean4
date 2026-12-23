@@ -2,7 +2,7 @@ module
 
 import L.M
 
-/-! LINUX-2856: executable root whose link keys reach an extern library. -/
+/-! Executable root whose link keys reach an extern library. -/
 
 public section
 

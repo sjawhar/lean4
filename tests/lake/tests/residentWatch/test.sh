@@ -21,14 +21,14 @@
 #
 # With LAKE_RESIDENT=0 (the run with the process off) every build runs with the process off: each line gives
 # `reason: off`, and a case asserts no resident status and no process record, then passes with no `SKIP:` line.
-# Assertions about the disabled watch run only with the process on; those about rule 9's link record and carry log,
+# Assertions about the disabled watch run only with the process on; those about the link record and carry log,
 # which Lake writes with the process off too, are recorded in both runs. Off Linux, or when a first build gives
 # `watch: unavailable`, the case prints `SKIP:` and passes. `overflowKernel` and `overflowNewDir` also skip when
 # /proc/sys/fs/inotify/max_queued_events does not exist (gVisor), unless the process is off. `aliasedRoots` leaves out
 # its check of the kernel's watch count, with a `SKIP:` line, where the fdinfo of its process's inotify descriptor gives
 # no `inotify wd:` lines (gVisor).
 #
-# Rule 10's test settings, which a case that holds the walk, the check or the keep exports for each of its builds, so
+# The test settings that hold the walk, the check or the keep, which a case exports for each of its builds, so
 # that its builds run in one process also where the key holds them: LAKE_RESIDENT_WATCH_HOLD_WALK=<file>[:<directory>]
 # holds the walk while <file> does not exist, before its first `inotify_add_watch`, or once it has watched and listed
 # <directory> (relative to the workspace's root), so that a directory made in the hold reaches the walk by its event
@@ -54,10 +54,10 @@
 #   `stopWaitMs` (its wait for the stop of a keep, walk or check, from its stop request or from the start of that work
 #   where it came later) and `dropMs` (its wait for the drops of the stores that a stopped keep or check held). A
 #   build whose keep a later build stopped gives instead, at the stop, `{"kind": "build", "stopped": true,
-#   "stopPoint", "startAt", "exitAt"}` with its `exit` frame's fields and no module list. For each candidate of rule
-#   9's keep, `{"kind": "candidate", "path", "key", "names": [{"path", "f", "own": {"f", "d", "i", "c"}, "latest":
-#   {"f", "k"}, "counted", "failed"}]}`.
-# - Rule 10's lines in the watch log, each with `at` on that clock, in the log of the last build before them: the walk's
+#   "stopPoint", "startAt", "exitAt"}` with its `exit` frame's fields and no module list. For each candidate of the
+#   keep's read of the link records, `{"kind": "candidate", "path", "key", "names": [{"path", "f", "own": {"f", "d",
+#   "i", "c"}, "latest": {"f", "k"}, "counted", "failed"}]}`.
+# - Background lines in the watch log, with `at` on that clock, in the log of the last build before them: the walk's
 #   `{"kind": "setup", "step"}` with the step `walkStart`, `walkParked` (with `droppedEvents`, the events that this walk
 #   dropped before it parked), `walkResumed`, `retiredHeld` (the hold of LAKE_RESIDENT_WATCH_HOLD_RETIRED, with
 #   `droppedEvents` after the first read), `added` (a directory that it watched on an event that it read before its
@@ -71,12 +71,12 @@
 # - `lake resident status`: its first line `jobResults=<n> storeEntries=<n>`; where the process's watch is not off, a
 #   line `watch=<value> named=<count>`, then one line `named <path>` for each of at most 100 named paths; last, a line `memoryReads=<n> memoryReadAtMs=<n> memoryReadMs=<n>`.
 # - `lake resident status --place <file>`: for each path of the file, one line `<path>\t<kind>\t<value>[\t<reason>]`:
-#   `module\t<module>`, `key\t<key> ...` (the keys it names), `none\t<class>\t<reason>` (a class of rule 4 that names
+#   `module\t<module>`, `key\t<key> ...` (the keys it names), `none\t<class>\t<reason>` (a class of paths that names
 #   nothing), or `unplaced\t<why>`.
-# - Rule 9's link record of a tree, `<LAKE_CACHE_DIR>/links/<key>.jsonl` and `<key>.dirs.jsonl` with `<key>.lock`,
+# - The link record of a tree, `<LAKE_CACHE_DIR>/links/<key>.jsonl` and `<key>.dirs.jsonl` with `<key>.lock`,
 #   `<key>` the first 32 hexadecimal digits of the SHA-256 of the real path of the workspace's root.
 # - LAKE_LINK_CARRY_LOG: one line for each build, with the process off and on, `{"check": <bool>, "trigger": <name or
-#   null>, "carryNs": <n>, "names": <n>}`: whether rule 9's check ran in the build, and the trigger that ran it.
+#   null>, "carryNs": <n>, "names": <n>}`: whether the carry check ran in the build, and the trigger that ran it.
 ALL_CASES=(available noChange plainHit console restart otherProcess renameOver editLeaf editImported editThenBuild
   outputRemoved cacheEntryRemoved newModule deletedModule otherPaths exeRootOutput hiddenGlobModule anonymousGlob
   hiddenBaseGlob srcUnderBuild sideNameModule overflowCap overflowKernel overflowNewDir gap rootGone rootRemade
@@ -110,7 +110,7 @@ inotify_line() {
     v=$(cat "/proc/sys/fs/inotify/$f" 2>/dev/null) || v=absent
     line+=" $f=$v"
   done
-  # One `readlink` for each descriptor: given them all at once, the issue pod's readlink (uutils') printed none
+  # One `readlink` for each descriptor: given them all at once, uutils' readlink can print none
   for p in /proc/[0-9]*; do
     [ -O "$p" ] || continue
     for fd in "$p"/fd/*; do
@@ -207,7 +207,7 @@ wexp() {
   resident_on || return 0
   if [ "$2" != "$3" ]; then wfail "$1: want $3, got $2"; fi
 }
-# rfail MESSAGE / rexp WHAT GOT WANT: as wfail and wexp, for an assertion about rule 9's link record or carry log, which
+# rfail MESSAGE / rexp WHAT GOT WANT: as wfail and wexp, for an assertion about the link record or carry log, which
 # Lake writes with the process off too, so that it is recorded in both runs
 rfail() {
   WFAILS+=("$*")
@@ -256,7 +256,7 @@ enter() {
 }
 
 # settle: waits (at most 30 s) until the case's process reads idle, which it does only once its last build's keep
-# ended; nothing where no process runs. Rule 10's walk and check run while it reads idle, so a case that needs the
+# ended; nothing where no process runs. The background walk and check run while it reads idle, so a case that needs the
 # watch `on` calls `wait_watch_on`
 settle() {
   local rec
@@ -343,7 +343,7 @@ local_build() {
 
 # warm [NAME=VALUE ...] -- ARGS: a fresh Lake builds the tree, then the case's process does: its first build
 # (`watch: first`) checks every module as a fresh Lake checks it, and writes no output, so that its keep keeps every
-# result; then the case waits until the watch is `on` (`wait_watch_on`), once rule 10's walk and check have run
+# result; then the case waits until the watch is `on` (`wait_watch_on`), once the background walk and check have run
 warm() {
   local_build "$@"
   wb0 "$@"
@@ -423,7 +423,7 @@ against_here() {
   test_cmd "$PYTHON" "$RESIDENT_TEST_DIR/same.py" "$TREE" "$TREE" "$RB_OUT" "$FRESH_OUT" --jobs-only
 }
 # job_fields FILE: FILE less each job line's own counter and time. A job line starts with its mark and its counter
-# (`^\S+ \[i/n\]`, the form of the kit's `JOB`); its `[i/n]` follows the mark, and its ` (t)` is the line's last field,
+# (`^\S+ \[i/n\]`); its `[i/n]` follows the mark, and its ` (t)` is the line's last field,
 # printed only where the job had build time (`Build/Run.lean:205-206`). Counter-like or time-like text in a warning or
 # a caption stays. A fresh Lake numbers a job in the order its monitor's scans see jobs finish (`Monitor.scanJobs`),
 # which the machine's load decides; the process's kept jobs are finished when they are registered.
@@ -497,7 +497,7 @@ keep_builder() {
 # show_ended PID: client PID's build started a new process. Where the case has a resident build before it, prints what
 # shows why that build's process ended: that build's state (`show_build`), whether its process runs, its exit status
 # file (a process that ends itself leaves none), each file of its Lake build and of its workspace's configuration that
-# is not as `keep_builder` kept it (S2 ends a process at such a change), and its key and memory reading beside the new
+# is not as `keep_builder` kept it (a process ends at such a change), and its key and memory reading beside the new
 # process's
 show_ended() {
   local p=$1 old=${BEFORE[$1]-$LAST_BUILD} b rec new id state
@@ -751,8 +751,8 @@ olean() { printf '%s/.lake/build/lib/lean/%s.olean\n' "${2:-$TREE}" "${1//.//}";
 # append_byte FILE: changes FILE in place (its inode stays) by one more byte
 append_byte() { chmod u+w "$1"; printf 'x' >> "$1"; }
 # lake_shared_lib: the shared library of the Lake under test (`LakeInstall.sharedLib`), the first that exists beside it:
-# lib/lean/libLake (an l22 Job's link to the library that `lake build` built in tests/lake), lib/lean/liblake_Lake (a
-# kit arm's, named as `lake build` names the Lake library's shared facet), lib/liblake_Lake (a `lake build` in
+# lib/lean/libLake (a link to the library that `lake build` built in tests/lake), lib/lean/liblake_Lake (named as
+# `lake build` names the Lake library's shared facet), lib/liblake_Lake (a `lake build` in
 # tests/lake with no such link); else lib/lean/libLake_shared of a Lake that lies beside its Lean (`LakeInstall.ofLean`,
 # as CI's stage1); else lib/lean/libLake
 lake_shared_lib() {
@@ -774,7 +774,7 @@ lake_shared_lib() {
 
 # shared_trees [PACKAGE [OVERLAY]]: two trees on the case's Lake cache (the artifact cache on): a fresh Lake builds the
 # case's tree, which fills the cache, and then a second tree (CASE_DIR/second, a copy of the same sources), which
-# restores the same outputs from the cache with Lake, recording its links (rule 9)
+# restores the same outputs from the cache with Lake, recording its links in its link record
 shared_trees() {
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   copy_fixture "$CASE_DIR/second" "${1:-plain}" "${2:-}"
@@ -787,7 +787,7 @@ shared_trees() {
   SECOND_KEY=$(rkey "$CASE_DIR/second")
   have_record "$LAKE_CACHE_DIR/links/$SECOND_KEY.jsonl" || true
 }
-# have_record FILE: FILE (a file of a tree's link record, which any Lake of rule 9 writes, with the process off too)
+# have_record FILE: FILE (a file of a tree's link record, which Lake writes with the process off too)
 # exists; else a recorded failure, and the caller skips what it would do to it
 have_record() {
   if [ -f "$1" ]; then return 0; fi
@@ -822,13 +822,13 @@ release_lock() {
 }
 
 # ============================================================================================================
-# S12: the watch, the reuse, and its fallbacks (plain: libraries W, with W, W.A, W.B importing W.A, W.C, and Warn,
+# The watch, the reuse, and its fallbacks (plain: libraries W, with W, W.A, W.B importing W.A, W.C, and Warn,
 # whose module warns; a TOML package with no key that is a function of the lakefile)
 # ============================================================================================================
 
 # The bindings of the watch work in this build of Lake: on Linux the watch is not `unavailable`, and it reaches `on`.
-# Rule 10's walk runs after the first build, so it watches the root's `.lake/build` that the first build made, and the
-# build after the watch is `on` is no `gap`.
+# The background walk runs after the first build, so it watches the root's `.lake/build` that the first build made,
+# and the build after the watch is `on` is no `gap`.
 case_available() {
   enter plain
   wb0 --
@@ -841,7 +841,7 @@ case_available() {
   lw on - -
 }
 
-# S1/S12: the watch-on counterpart of residentReuse's noChange: the second build of the process reuses every module,
+# The watch-on counterpart of residentReuse's noChange: the second build of the process reuses every module,
 # with a fresh no-change build's job lines and outputs.
 case_noChange() {
   enter plain
@@ -898,7 +898,7 @@ case_sameOutputFields() {
 }
 
 # The process killed, a source edited, a new process: its first build logs `watch: first` and checks every module, and
-# rule 10's walk starts after that build's `exit` frame.
+# the background walk starts after that build's `exit` frame.
 case_restart() {
   enter plain
   warm --
@@ -913,7 +913,7 @@ case_restart() {
   walk_after_exit
 }
 
-# S13: a write from a process in another session names the module; then a `touch` from another session.
+# A write from a process in another session names the module; then a `touch` from another session.
 case_otherProcess() {
   enter plain
   warm --
@@ -1205,8 +1205,9 @@ case_srcUnderBuild() {
   against_fresh --first "named_new G:modules G.New $TREE/.lake/build/gen/G/New.lean" -- G
 }
 
-# Rule 4's exact side-file paths must not exempt an ordinary source or directory with a similar basename. Moving the
-# directory away gives no child-create event: the directory event itself must name the module set and affected unit.
+# The placement's exact side-file paths must not exempt an ordinary source or directory with a similar basename.
+# Moving the directory away gives no child-create event: the directory event itself must name the module set and
+# affected unit.
 case_sideNameModule() {
   enter plain
   put W/usage-digests.lean 'def usageDigests : Nat := 1\n'
@@ -1239,9 +1240,9 @@ case_overflowCap() {
   lw overflow 0
 }
 
-# S14: an edit made while the kernel's queue overflows, whose event is lost: the drain held with
+# An edit made while the kernel's queue overflows, whose event is lost: the drain held with
 # LAKE_RESIDENT_WATCH_DRAIN_HOLD past max_queued_events, then an edit; `watch: overflow`, every module checked. Then, in
-# a process of its own, the queue filled while rule 10's walk is held right after it watched W, and an edit: once the
+# a process of its own, the queue filled while the watch's walk is held right after it watched W, and an edit: once the
 # walk goes on, it reads `IN_Q_OVERFLOW` before its publish and starts again from its beginning (two `walkStart` lines
 # before its `published` line), and the build after the watch is `on` checks the edited module as a fresh Lake does.
 case_overflowKernel() {
@@ -1339,7 +1340,7 @@ case_gap() {
 }
 
 # A covered root removed: `watch: gap`, every module checked, as a fresh Lake builds them. That build makes the root
-# again, and rule 10's walk adds its watches after the build's `exit` frame; once the watch is `on` again, an `.olean`
+# again, and the watch's walk adds its watches after the build's `exit` frame; once the watch is `on` again, an `.olean`
 # removed in that root names its module, which the next build restores as a fresh Lake does.
 case_rootGone() {
   enter plain
@@ -1356,7 +1357,7 @@ case_rootGone() {
 }
 
 # A build directory removed and made again by another build, after the watch is `on`: at the next build's start the
-# root has no live watch, so the build is a fallback (`gap`), and rule 10's walk adds the root's watches after that
+# root has no live watch, so the build is a fallback (`gap`), and the watch's walk adds the root's watches after that
 # build's `exit` frame; once the watch is `on` again, an `.olean` removed in that root names its module, which the next
 # build restores as a fresh Lake does.
 case_rootRemade() {
@@ -1374,8 +1375,8 @@ case_rootRemade() {
   wmod W.A dirty named
 }
 
-# A root's `.lake/build` that the first build made: rule 10's walk, after that build, watches it, so the build after the
-# watch is `on` is no `gap`; it checks every module, since the first build compiled them and kept none (rule 5). Then
+# A root's `.lake/build` that the first build made: the watch's walk, after that build, watches it, so the build after
+# the watch is `on` is no `gap`; it checks every module, since the first build compiled them and kept none. Then
 # it is removed and made again by a build with the process off: the next build is a `gap`, its walk after its `exit`
 # frame, and once the watch is `on` again an `.olean` removed there names its module.
 case_buildDirLater() {
@@ -1397,7 +1398,7 @@ case_buildDirLater() {
   wmod W.A dirty named
 }
 
-# The cache's `outputs/<scope>/` that the first build made (the tree built before with the cache off): rule 10's walk,
+# The cache's `outputs/<scope>/` that the first build made (the tree built before with the cache off): the watch's walk,
 # after that build, watches it, so the build after the watch is `on` is no `gap`. Then it is removed and made again by
 # a build with the process off (which builds an edited W.C): the next build is a `gap`, its walk after its `exit` frame,
 # and once the watch is `on` again the removal of the mappings there names W.C.
@@ -1426,7 +1427,7 @@ case_cacheDirLater() {
   wmod W.C dirty named
 }
 
-# An input of the load that S2 does not name (`-R`): `watch: reload`, every module checked; rule 10's walk runs again
+# A load input that does not end the process (`-R`): `watch: reload`, every module checked; the watch's walk runs again
 # after that build's `exit` frame.
 case_reload() {
   enter plain
@@ -1464,10 +1465,10 @@ case_ancestorRetarget() {
 }
 
 # ============================================================================================================
-# Rule 10: the walk and the background check, off every build's path (plain; targets in keepStopped's queued step)
+# The walk and the background check, off every build's path (plain; targets in keepStopped's queued step)
 # ============================================================================================================
 
-# walk_after_exit: rule 10's walk runs after the last build: the build's object gives `exitAt`, and the walk's next
+# walk_after_exit: the watch's walk runs after the last build: the build's object gives `exitAt`, and the walk's next
 # `walkStart` line after that object in the watch log (waited for up to 10 s) an `at` not before it
 walk_after_exit() {
   resident_on || return 0
@@ -1625,7 +1626,7 @@ case_walkLockFree() {
   against_fresh --first "wmod W.C dirty named" --
 }
 
-# Rule 10's walk stopped while it reads the events of the watches that a setup retired: a reload's walk (`-R`) removes
+# The walk stopped while it reads the events of the watches that a setup retired: a reload's walk (`-R`) removes
 # the old watches and reads the events queued on them, a backlog of several 64 KiB reads made while the drain was held,
 # and LAKE_RESIDENT_WATCH_HOLD_RETIRED holds it after its first read. Two builds then each stop a walk there, so that it
 # parks before its next read (its `walkParked` line gives its first read's `droppedEvents`) and the build waits less
@@ -1759,7 +1760,7 @@ gap_window_checked() {
   wreused Warn
 }
 
-# c-watch-gap's case (3) alone: in the same window another process only makes W.Q under W's glob, so no module below
+# gapWindow's new module alone: in the same window another process only makes W.Q under W's glob, so no module below
 # `W:modules` changes and no later event names one. Only the check's comparison of `W:modules`' result can drop it;
 # a check that keeps the old list leaves W.Q out of the next build, unlike a fresh Lake.
 case_gapWindowQ() {
@@ -1820,7 +1821,7 @@ walk_events_named() {
   wnamed "$TREE/W/New/A.lean" watch
 }
 
-# c-watch-gap's case (2): with the background check held, the status reads `checking`, and a build after an edit of
+# With the background check held, the status reads `checking`, and a build after an edit of
 # W.C runs at once with Lake's stamps (`watch: checking`), as a fresh Lake's build; the check stops for it and starts
 # again after its keep, reading that keep, and once the check ends the next build reuses what that keep kept.
 case_checkHeld() {
@@ -1945,9 +1946,9 @@ case_idleDuringCheck() {
   want_exit 0
 }
 
-# Rule 10's background task held after the walk's publish, before its `notify`, which writes the record under the
+# The background task held after the walk's publish, before its `notify`, which writes the record under the
 # process's status (LAKE_RESIDENT_WATCH_HOLD_NOTIFY, whose file the case never makes; the stop that the exit requests
-# ends the hold): an exit that comes due there ends the process within S9's 2 s, through `shutdown` (its record gone and
+# ends the hold): an exit that comes due there ends the process within 2 s, through `shutdown` (its record gone and
 # no exit status file), and the next build starts a new process. One step for each order that reaches the exit check:
 # `timer`, SIGTERM while the first build's task holds, which the timer's exit check reads; `afterBuild`, SIGTERM during
 # a build that came while the watch was `checking`, whose end starts a task that publishes at once (no second walk) and
@@ -2011,9 +2012,9 @@ steps_exitAtNotify_afterBuild() {
   wb0 --
   lw first 0
 }
-# notify_held: rule 10's task of the case's process holds after its walk's publish, before its notify: the status reads
-# `checking`, answered within 1 s, the watch log has the walk's `published` line after the last build, and no check has
-# started
+# notify_held: the background task of the case's process holds after its walk's publish, before its notify: the status
+# reads `checking`, answered within 1 s, the watch log has the walk's `published` line after the last build, and no
+# check has started
 notify_held() {
   resident_on || return 0
   local t0 t1 v
@@ -2037,7 +2038,7 @@ term_target() {
   TERM_START=$(proc_start_time "$BUILDER") || fail "$CASE: the process $BUILDER does not run"
   TERM_REC=$(resident_record "$BUILDER") || fail "$CASE: no record names the process $BUILDER"
 }
-# term_exit FROM: the case's process, sent SIGTERM, ends within S9's 2 s of FROM (`now_ms`), through `shutdown`, which
+# term_exit FROM: the case's process, sent SIGTERM, ends within 2 s of FROM (`now_ms`), through `shutdown`, which
 # removes its record first, so that its start shell writes no exit status. Past the bound the case fails with what tells
 # a held status from a slow exit: whether `lake resident status`, whose answer reads the status, answers within 10 s
 term_exit() {
@@ -2084,13 +2085,13 @@ case_checkFailedFetch() {
 # files_state: each file of the case's tree and Lake cache, with its size, modification time and inode
 files_state() { { find "$TREE" "$LAKE_CACHE_DIR" -type f -printf '%p %s %T@ %i\n' 2>/dev/null || true; } | sort; }
 
-# A build that comes while a keep runs, before the check has ended, stops that keep and waits for no keep (decision
-# (a)): the keep, held at a point (LAKE_RESIDENT_WATCH_HOLD_KEEP), stops there and publishes nothing, and the build ends
+# A build that comes while a keep runs, before the check has ended, stops that keep and waits for no keep: the keep,
+# held at a point (LAKE_RESIDENT_WATCH_HOLD_KEEP), stops there and publishes nothing, and the build ends
 # while the hold's file is still absent, with `keepStopped: true` and `watch: setup`, its object `storeAtStart: 0`,
 # `stopWaitMs` and `dropMs`, and the stopped build's small object its stop point; after its keep and the check, the
 # status's counts and the next build's `classes` line equal those of a new process whose first build is this build's.
 # One step for each point (`modules`, `fill`, `links`, `publish`), on two trees on one Lake cache, so that the keep
-# reads rule 9's records; and `queued`, in which the build queued behind the first build (as in residentLife's
+# reads the link records; and `queued`, in which the build queued behind the first build (as in residentLife's
 # twoAtOnce), before that build's keep began.
 case_keepStopped() {
   if [ -n "${RESIDENT_WATCH_STEP:-}" ]; then
@@ -2252,7 +2253,7 @@ case_checkNewest() {
 }
 
 # After the check has ended (the watch `on`), a build that comes during the keep of the build before it waits for that
-# keep, as before rule 10, and is then `on`: the case holds that keep at `fill` until it makes the hold's file.
+# keep, and is then `on`: the case holds that keep at `fill` until it makes the hold's file.
 case_keepWaitOn() {
   local second
   enter plain
@@ -2320,11 +2321,11 @@ new_during_keep_named() {
   wunit 'W.A:dynlib' named
 }
 
-# The artifact cache on, so that the tree's link record has lines for rule 9's read: a build with the watch `on` that
+# The artifact cache on, so that the tree's link record has lines for the keep to read: a build with the watch `on` that
 # checks W.A, whose `.olean` has a third link outside the tree (its cache entry is the second; made before that build,
 # so its keep counts it), keeps W.A `linked`, and the next build checks it (`linked`). Steps: `alone`, the next build
 # after that keep; `queued`, the next build's client connects while that keep is held at `fill`: with the watch `on` the
-# stop that it requests ends no part of the keep (`keepGoing`), rule 9's read of the records included.
+# stop that it requests ends no part of the keep (`keepGoing`), its read of the link records included.
 case_linkedQueued() {
   if [ -n "${RESIDENT_WATCH_STEP:-}" ]; then
     CASE=$CASE.$RESIDENT_WATCH_STEP
@@ -2408,7 +2409,8 @@ case_editDuringBuild() {
   wmod T.M reused
   against_fresh -- T
   wmod T.M dirty named
-  # The watch's event names the source; a head that drops a build's events leaves it to rule 6's stat (`by: stat`)
+  # The watch's event names the source; a watch that dropped a build's events would leave it to the build start's
+  # `lstat` (`by: stat`)
   wnamed "$TREE/T/M.lean" watch
 }
 
@@ -2568,7 +2570,7 @@ steps_ownWritesCache() {
 }
 
 # Modules compiled to objects, whose keys reach no function of the lakefile (natives, with the artifact cache on and
-# restoring, as c-same-watch's package: L.M and L.R, whose objects the executable `app` links, and N.A, whose object N's
+# restoring: L.M and L.R, whose objects the executable `app` links, and N.A, whose object N's
 # static library takes): the background check after the first build reruns each object's function in check-only mode,
 # with the object's key on the call stack as a build fetches it (the artifact cache names the key in its lookup), finds
 # it up to date and keeps the units, so the next build reuses them, as a fresh Lake builds the tree; P.A, whose dynlib
@@ -3051,7 +3053,7 @@ case_partialWfail() {
   lw on 4 0
 }
 
-# S1/S12: between builds with the watch on, status gives the kept store's counts above 0, `watch=on` and the paths
+# Between builds with the watch on, status gives the kept store's counts above 0, `watch=on` and the paths
 # named since the last build.
 case_statusKept() {
   enter plain
@@ -3078,8 +3080,8 @@ case_statusKept() {
   wexp "status's named path" "$(sed -n 3p <<<"$ST_OUT")" "named $TREE/W/A.lean"
 }
 
-# S12: LAKE_RESIDENT_WATCH=0: no watch, no kept result, and no walk or check: `watch: off`, `reusedModules: 0` and
-# `keepStopped: false`, status `jobResults=0 storeEntries=0` between builds, and the watch log has no line of rule 10's
+# LAKE_RESIDENT_WATCH=0: no watch, no kept result, and no walk or check: `watch: off`, `reusedModules: 0` and
+# `keepStopped: false`, status `jobResults=0 storeEntries=0` between builds, and the watch log has no line of the
 # walk, check or stopped keep, and no keep `candidate` line.
 case_off() {
   export LAKE_RESIDENT_WATCH=0
@@ -3123,8 +3125,8 @@ module_paths() {
 }
 
 # `lake resident status --place`: each file that Lake's path functions give for the natives package's modules,
-# libraries and executable, with its owner, and one path of each class that names nothing; for the classes that rule 4
-# gives by where Lake writes a file, each path that Lake writes, with its class: the workspace's build lock
+# libraries and executable, with its owner, and one path of each class that names nothing; for the classes that the
+# placement gives by where Lake writes a file, each path that Lake writes, with its class: the workspace's build lock
 # (`buildLockFile`), its records and their temporary files (`Build/Context.lean:217`, `Build/Run.lean:487`,
 # `Build/ModuleTimes.lean:52, 378`), and the package's stamp files with their locks and temporary files
 # (`Config/Module.lean:159-171`, `writeStampFile`, `writeStampChanges`).
@@ -3208,12 +3210,12 @@ status_place_default() {
   done
 }
 
-# Rule 4 against the captured inotify events (fixtures/events-*.bin) and the fallbacks of an event of a descriptor
-# not in the map, an event with no name, and an EACCES and an ENOSPC of inotify_add_watch (Place.lean, on the plain
-# TOML package), then the inventory of rule 4's classes (`place_inventory`); the kinds `anonymous` and `hidden` are
-# `steps_scoped_glob`'s, with Place.lean's check of their watch log.
-# The kernel fixtures were captured on Linux by the LINUX-2856 kit's `writers/events.sh <dir> <label>`, which runs
-# `writers/probe.py --record` while it writes, renames, creates and deletes files: `events-gvisor.*` under gVisor,
+# The placement against the captured inotify events (fixtures/events-*.bin) and the fallbacks of an event of a
+# descriptor not in the map, an event with no name, and an EACCES and an ENOSPC of inotify_add_watch (Place.lean, on
+# the plain TOML package), then the inventory of the placement's classes (`place_inventory`); the kinds `anonymous`
+# and `hidden` are `steps_scoped_glob`'s, with Place.lean's check of their watch log.
+# The kernel fixtures hold the inotify events that a reader got on Linux while a script wrote, renamed, created and
+# deleted files in the watched directories: `events-gvisor.*` under gVisor,
 # `events-runc.*` and `inotify-limits-runc.txt` under runc, where the filler files that made the queue overflow are
 # cut and the IN_Q_OVERFLOW event kept. The `record-*.jsonl` fixtures are written by hand.
 case_placeFixtures() {
@@ -3234,7 +3236,7 @@ case_placeFixtures() {
   fi
   place_inventory
 }
-# place_inventory: a path of each class of rule 4's audit (plan v215), with the paths that a placement by the file's
+# place_inventory: a path of each class of the placement, with the paths that a placement by the file's
 # name alone, by library modules alone, by the build directory alone or with every hidden path left out gives `other`
 # or another class, each placed by `lake resident status --place` against its tree's process and held to its owner
 # (`module <m>`, `key ...`) or class identifier (`none <class>`, with a reason), never the reason's text. `--place`
@@ -3300,7 +3302,7 @@ place_row() {
   fi
 }
 
-# Rule 9's record parser against fixture records: each line form, a torn line and another `v` (Record.lean).
+# The link record's parser against fixture records: each line form, a torn line and another `v` (Record.lean).
 case_recordParse() {
   enter plain
   wb0 --
@@ -3841,7 +3843,7 @@ case_sharedReach() {
 
 # A dependency with `preferReleaseBuild` whose build directory is removed between two builds (as noRelease's): where
 # the keeping build fetched the cache, the modules that reach that `extraDep` are `target`; the first build makes the
-# dependency's build directory, which rule 10's walk after it watches, and after its removal the build is a fallback,
+# dependency's build directory, which the watch's walk after it watches, and after its removal the build is a fallback,
 # `watch: gap`; each build's job count and output equal a fresh Lake's.
 case_buildCacheDep() {
   enter walkD
@@ -3852,7 +3854,7 @@ case_buildCacheDep() {
   against_fresh --
   lw on - -
   # A new process over existing outputs keeps quiet results. Fetching optCache in the same build in which
-  # extraDep runs conservatively marks its branch taken (rule 5), unlike the later probe in walkCacheProbe.
+  # extraDep runs conservatively marks its branch taken, unlike the later probe in walkCacheProbe.
   restart_process
   wb0 -- +M @P:optCache
   wbranch 'P:extraDep' taken
@@ -4115,7 +4117,7 @@ case_symlinkNewModule() {
 
 # A file link and a directory link in the package, outside `W/`, the one directory that library `W`'s glob (`W.*`)
 # walks: no walked directory is a link, lies under one or holds one, so `W`'s `modules` key is not `linked`, and the next
-# build reuses every module (rule 5). `W` precompiles its modules and `Warn` imports `W.A`, so `Warn`'s build reaches
+# build reuses every module. `W` precompiles its modules and `Warn` imports `W.A`, so `Warn`'s build reaches
 # `W:modules` through `W:shared` (`Module.fetchImportLibs`, `LeanLib.recBuildShared`): a `linked` key would check it.
 case_symlinkOutsideGlob() {
   enter plain
@@ -4150,13 +4152,13 @@ steps_newDirectory() {
   wreused W W.A W.B W.C
 }
 
-# Rule 2's walk where the listing gives no entry's type: with LAKE_RESIDENT_WATCH_NO_DTYPE=1 the listing gives
+# The watch's walk where the listing gives no entry's type: with LAKE_RESIDENT_WATCH_NO_DTYPE=1 the listing gives
 # `DT_UNKNOWN` for every entry, so that the walk takes each entry's type from its `lstat`. The steps of symlinkSource,
 # symlinkDir and newDirectory, each in a tree and a process of its own without the setting and with it, give the same
 # watch log (each build's named paths and module outcomes, and the watches and recorded links of the build that set the
 # watch up, less the trees' directories) and the same results (each build against a fresh Lake's). The build that set
 # the watch up gives `walkLstats` equal to the entries of its watched directories with the setting, and 0 without it,
-# where the listing gives each entry's type (the filesystems of an l22 Job and of CI); those come last.
+# where the listing gives each entry's type (as on the file systems of CI); those come last.
 case_noDtypeWalk() {
   local s setting what first=1
   local -A digest=() lstats=() entries=()
@@ -4190,13 +4192,13 @@ case_noDtypeWalk() {
   done
 }
 
-# Rule 2's typed listing (`Lake.Resident.readDirTyped`, its row of the table of fixtures): a directory with a regular
+# The walk's typed listing (`Lake.Resident.readDirTyped`): a directory with a regular
 # file, a subdirectory, a file link, a directory link and a FIFO, listed by the binding (Listing.lean) and by `lstat`
-# (the shell's file tests over a glob of the directory; the issue pod's `find`, uutils', leaves the FIFO out of its
+# (the shell's file tests over a glob of the directory; uutils' `find` leaves the FIFO out of its
 # `-printf` listing): each name once, no `.` or `..`, and each type the `lstat` type or `DT_UNKNOWN` (0). The binding's C
 # text has no IR that the interpreter runs, so Listing.lean runs in `lean` with Lake's shared library loaded
 # (`--load-dynlib`), where the interpreter finds its compiled code; a program linked with -lLake_shared would take
-# BUILD_DIR's library, which in an l22 Job is the toolchain's, not that of the Lake under test.
+# BUILD_DIR's library, which can be the toolchain's, not that of the Lake under test.
 case_listingTypes() {
   local dir out lib errno rc=0 t name p
   local -A want=() seen=()
@@ -4241,7 +4243,7 @@ case_listingTypes() {
   for name in "${!want[@]}"; do [ -n "${seen[$name]:-}" ] || fail "$CASE: the listing lacks $name"; done
 }
 
-# Rule 2's merge where two covered roots reach one directory by two paths (plan row 392): the source root
+# The walk's merge where two covered roots reach one directory by two paths: the source root
 # `lnk/lib/lean` of a library `Alias`, with `lnk` a link to `.lake/build` (`inotify_add_watch` follows a link in an
 # earlier component), and the build directory, which comes after the source roots in `coveredRoots`. The shared
 # descriptors are mapped as the build directory's: the watches of the walk after the first build (its `published` line)
@@ -4424,7 +4426,7 @@ case_hardLinkLib() {
 }
 
 # ============================================================================================================
-# Rule 9: the link record of two trees on one Lake cache (the artifact cache on)
+# The link record of two trees on one Lake cache (the artifact cache on)
 # ============================================================================================================
 
 # The second tree restores the same outputs from the cache with Lake before the first tree's process starts: its
@@ -4441,8 +4443,8 @@ case_linkRecordShared() {
 }
 
 # `cp -al` of the first tree's `.lake` into a second tree, a Lake build there (which links nothing), then a keep of the
-# first tree's results made after the copy (S12 counts the links at the build that kept a key; a copy made after that
-# build is S13's writer, which no event shows), then a change in place of an `.olean` through the copy: no record names
+# first tree's results made after the copy (the keep counts the links at the build that kept a key; a copy made after
+# that build is a writer that no event shows), then a change in place of an `.olean` through the copy: no record names
 # the copy's links, so the key is `linked` and checked at each build.
 case_cpAlCopy() {
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -4485,7 +4487,7 @@ case_linkRecordStale() {
 # Lake restore of the same file into a third tree that records a later link; then by a Lake build in the second tree
 # that builds another module in the same directory and flushes; and after its directory was removed and made again
 # (`rm -rf .lake`, then `cp -al`): none counts, and W.A is `linked`. Each act comes after the build that kept W.A, so
-# the process starts again before each check: its keep reads the links at the build that keeps W.A (S12, S13).
+# the process starts again before each check: its keep reads the links at the build that keeps W.A.
 case_linkRecordRevived() {
   enter plain
   shared_trees
@@ -4544,8 +4546,8 @@ case_linkRecordTorn() {
   lw on 0 -
 }
 
-# A second tree that a Lake without rule 9 built (no record): the shared keys are `linked` at each build; then that
-# tree removes its build directory and restores it with this Lake, and its record names its links.
+# A second tree that a Lake without the link record built (no record): the shared keys are `linked` at each build;
+# then that tree removes its build directory and restores it with this Lake, and its record names its links.
 case_linkRecordOlder() {
   enter plain
   shared_trees
@@ -4754,7 +4756,7 @@ carry_check() {
     esac
   done
 }
-# candidate_line PATH: the watch log's last candidate line of PATH (a first-tree file that rule 9's keep read), or
+# candidate_line PATH: the watch log's last candidate line of PATH (a first-tree file whose links the keep read), or
 # nothing
 candidate_line() {
   jq -c --arg p "$1" 'select(.kind == "candidate" and .path == $p)' "$LAKE_RESIDENT_WATCH_LOG" 2>/dev/null | tail -n 1
@@ -4987,17 +4989,17 @@ case_linkCarryCompact() {
   wexp "the second builds' outcomes after the rewrite" "$after" "$before"
 }
 
-# No-change builds of the first tree that its kept store serves run no function, so there is no act of rule 9's trigger
-# list, no check and no flush: its record keeps its size and modification time, each build's LAKE_LINK_CARRY_LOG line
-# gives no check, and `carryNs` is 0.
+# No-change builds of the first tree that its kept store serves run no function, so there is no act that triggers the
+# carry check, no check and no flush: its record keeps its size and modification time, each build's LAKE_LINK_CARRY_LOG
+# line gives no check, and `carryNs` is 0.
 case_linkCarryIdle() {
   # Set before the first tree's process starts, so that the builds below run in that process also where the key still
   # holds the variable
   export LAKE_LINK_CARRY_LOG=$WORK/$CASE/carry.jsonl
   carry_trees
   # A build does not stamp a source changed less than 2 s before it starts (`maySourceStamp`), and a later build writes
-  # that stamp, an act of rule 9's trigger list: with the process off, `carry_trees`' builds come right after the copy,
-  # so one more build 3 s later writes the stamps before the no-change builds that the row is about
+  # that stamp, an act that triggers the carry check: with the process off, `carry_trees`' builds come right after the
+  # copy, so one more build 3 s later writes the stamps before the no-change builds that the case is about
   sleep 3
   wb0 --
   local key rec dirs before from n

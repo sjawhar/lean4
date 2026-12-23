@@ -1,8 +1,8 @@
 499ecc00000-49a2cc00000 rw-p 00000000 00:00 0 
-5565dc9ee000-5565e04b5000 r--p 00000000 00:31 255889                     /legion/scratch/tmp/impl-2856/pod/arm-base2854/bin/lake
-5565e04b5000-5565e7e7d000 r-xp 03ac6000 00:31 255889                     /legion/scratch/tmp/impl-2856/pod/arm-base2854/bin/lake
-5565e7e7d000-5565e81bb000 r--p 0b48e000 00:31 255889                     /legion/scratch/tmp/impl-2856/pod/arm-base2854/bin/lake
-5565e81bb000-5565e81cb000 rw-p 0b7cb000 00:31 255889                     /legion/scratch/tmp/impl-2856/pod/arm-base2854/bin/lake
+5565dc9ee000-5565e04b5000 r--p 00000000 00:31 255889                     /scratch/static-gvisor/bin/lake
+5565e04b5000-5565e7e7d000 r-xp 03ac6000 00:31 255889                     /scratch/static-gvisor/bin/lake
+5565e7e7d000-5565e81bb000 r--p 0b48e000 00:31 255889                     /scratch/static-gvisor/bin/lake
+5565e81bb000-5565e81cb000 rw-p 0b7cb000 00:31 255889                     /scratch/static-gvisor/bin/lake
 5565e81cb000-5565e8492000 rw-p 00000000 00:00 0 
 5565e8492000-5565e84c8000 rw-p 00000000 00:00 0                          [heap]
 7f28424d3000-7f2842cd3000 rw-p 00000000 00:00 0                          [stack]

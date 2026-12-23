@@ -5,7 +5,7 @@ source ../resident-lib.sh
 ./clean.sh
 
 # The client's log line: one JSON end line for each `lake build`, with every field but `reloaded`, for a build that a
-# resident process handled and for each `reason` a client gives when it builds as today; the case `off` (this test sets
+# resident process handled and for each `reason` a client gives when it builds locally; the case `off` (this test sets
 # LAKE_RESIDENT=0 on one command); and a client that cannot append its line, which builds unchanged and prints nothing
 # about it. The start line (`phase: "start"`) and `../resident-pid.sh`, which reads it, so that the builder's pid can be
 # read while its build runs: `startLine` (while a resident process runs a build held at a barrier, the log holds one
@@ -299,7 +299,7 @@ if resident_on; then
   # Once the client has exited, the helper reads its end line past the mark
   test_exp "$("$RPID" "$sc" "$mark")" = "$sb"
 else
-  # With the process off: the build as today writes an end line alone, and the helper prints the client's pid at once
+  # With the process off: the local build writes an end line alone, and the helper prints the client's pid at once
   touch "$RESIDENT_LOG_GO"
   mark=$(log_mark)
   t0=$(now_ms); rbuild -- slow; t1=$(now_ms); rshow
@@ -352,7 +352,7 @@ test_exp "$(fx_pid "$fc" "$off")" = 105
 # Under LAKE_RESIDENT=0 the helper prints the client's pid, whatever the log holds
 test_exp "$(LAKE_RESIDENT=0 LAKE_RESIDENT_LOG="$FX" "$RPID" "$fc" "$off")" = "$fc"
 
-# --- startLineLocal: a build as today writes no start line ---
+# --- startLineLocal: a local build writes no start line ---
 
 echo "# startLineLocal: a pod-busy build and a LAKE_RESIDENT=0 build write no start line; resident-pid.sh prints their client's pid"
 if resident_on; then
@@ -361,7 +361,7 @@ if resident_on; then
   rbuild_bg -- slow
   slow_pid=$RB_PID slow_out=$RB_OUT
   wait_started
-  # The one process allowed runs `slow`: a client of another workspace builds as today, pod-busy
+  # The one process allowed runs `slow`: a client of another workspace builds locally, pod-busy
   cd "$WORK/busy2"
   bws=$(pwd -P)
   mark=$(log_mark)

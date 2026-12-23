@@ -10,7 +10,7 @@ copy_to_work lakefile.toml Inventory.lean Tables.lean Compare.lean Erase.lean Ti
 # No Lake build is hidden inside `lake env lean --run`.
 test_cmd "$LAKE" env lean --run Inventory.lean
 
-# The watch's inventories ("The four lists"), rule 10's and rule 9's `carryTriggers`: each case of Tables.lean runs
+# The watch's inventories, the cases of Tables.lean: each case runs
 # alone and prints one `FAIL:` line for each field, table row, facet, global and site that fails, so that a run shows
 # them all; the test fails after the last case where any failed. `carryShapes` reads the shapes of CarryShapes.lean,
 # built here with the process off, so that the package's resident process starts at the build below; `keepRows` reads
@@ -27,7 +27,7 @@ expect_local "$RB_PID" off
 for c in state buildConfig perBuildTables keepRows hardLinks checkOnly carryTriggers carryShapes; do
   test_cmd "$LAKE" env lean --run Tables.lean "$c" || failed+=("$c")
 done
-# Rule 10's check drops a key of a `.nil` trace whose rerun has another result, and keeps one with the kept result.
+# The background check drops a key of a `.nil` trace whose rerun has another result, and keeps one with the kept result.
 test_cmd "$LAKE" env lean --run Compare.lean || failed+=("checkCompare")
 # A drain takes a key out of the build's store only while its job is the one that the store held at the build's start.
 test_cmd "$LAKE" env lean --run Erase.lean || failed+=("eraseStartJobs")

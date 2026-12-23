@@ -4,13 +4,13 @@ import Lean
 import Lake.CLI.Resident.Keep
 
 /-!
-LINUX-2856, `residentInventory`'s `checkCompare`: rule 10's check keeps a key whose job has a `.nil` trace only where
+The background check keeps a key whose job has a `.nil` trace only where
 its rerun's result equals the kept job's by the key's row. `lean --run Compare.lean`, in `lake env`, calls
 `Lake.Resident.keepAfterRerun`, the check's decision for one key, for a key of `importInfo`, whose row compares
 results, with every other input held equal: a rerun that ends `.ok` with another result is dropped, and a rerun that
 ends `.ok` with the kept result is kept. The decision, the rows and the facet's name are looked up by name in an
 environment that imports Lake's modules again with their code, since this file's own imports carry no code of Lake's
-functions that `lean --run` can call; so this script also runs, and fails, before the decision exists. It prints one
+functions that `lean --run` can call; so where the decision is missing, this script still runs and fails. It prints one
 `FAIL:` line for each failed check and exits 1 where there is one.
 -/
 

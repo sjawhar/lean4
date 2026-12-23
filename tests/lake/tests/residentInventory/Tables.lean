@@ -4,13 +4,13 @@ import Lean
 import Lake.CLI.Resident.State
 
 /-!
-LINUX-2856, the watch's inventories ("The four lists") and rule 10's: `state` and `perBuildTables` class each global
-that rule 10's walk or background check reads or writes, `buildConfig` classes each field of `Lake.BuildConfig`,
+The watch's inventories: `state` and `perBuildTables` class each global that the background walk or check reads
+or writes, `buildConfig` classes each field of `Lake.BuildConfig`,
 `perBuildTables` classes each per-build table, `keepRows` holds `Lake.Resident.keepRows` to the functions of Lake's
 built-in facets, their actual memoization settings and a fixture build's job traces; `hardLinks` finds each hard link outside
-`Lake.hardLinkRecorded`, `carryTriggers` finds each change of a name in a directory that does not wait on rule 9's
-check, and `checkOnly` finds each site that writes a file, spawns a process, calls the build service or takes a field
-out of a stream outside check-only mode. `checkOnlyShapes` tests its guard decisions with synthetic bodies.
+`Lake.hardLinkRecorded`, `carryTriggers` finds each change of a name in a directory that does not wait on
+`Lake.linkCarryCheck`, and `checkOnly` finds each site that writes a file, spawns a process, calls the build service or
+takes a field out of a stream outside check-only mode. `checkOnlyShapes` tests its guard decisions on synthetic bodies.
 `lean --run Tables.lean <case>` prints one `FAIL:` line for each failure of the case and exits 1 where there is one.
 -/
 
@@ -40,31 +40,31 @@ class fails:
   `neverKept (readers : Array Name) (why : String)` (its readers, by facet name, are never kept).
 - `Lake.Resident.keepRows : Array r`, one row for each built-in facet, where `r` has the fields
   `facet : Name`, `memoize : Bool` (checked against the actual facet configuration), `never? : Option String`
-  (the reason rule 5 never keeps the facet's keys),
+  (the reason the process never keeps the facet's keys),
   `names : Array Name`: the declarations that the facet's function uses, through the Lake
   definitions it calls, to fetch (facet accessors, `fetchIn`, `fetchTargetJob`), to read the
   configuration (each field of a target's configuration, the target-holding ones among them) and to
-  register a job (`Lake.withRegisterJob`); and `compare : c`, how rule 10's check compares a rerun of a kept key with
-  the kept job, `c` being `trace` (by its trace) or `result (fn : Name)` (the job carries no trace: by `fn`, a
+  register a job (`Lake.withRegisterJob`); and `compare : c`, how the background check compares a rerun of a kept key
+  with the kept job, `c` being `trace` (by its trace) or `result (fn : Name)` (the job carries no trace: by `fn`, a
   declaration that `Keep.lean` uses, on the two results, as a library's `modules` compares its modules by name and in
   order).
 - `Lake.Resident.writeSites : Array (Name × c)`, one row for each Lake definition that changes a
-  name in a directory before rule 9's check (by its name, as `carryTriggers` reads it), `c` being
+  name in a directory before `Lake.linkCarryCheck` (by its name, as `carryTriggers` reads it), `c` being
   `afterTrigger (why : String)` (it runs only after a trigger in each of its callers, so that each
   caller that calls it before the check changes a name through it), `unstamped (why : String)` (it
   changes no name that the link record stamps: only `links/` and its lock, a log, `$TMPDIR`, or none,
   as a spawn of `git` that only reads) or `outsideBuild (why : String)` (it runs outside a build and a
   linking `lake cache` command).
 - `Lake.Resident.backgroundGlobals : Array (Name × c)`, one row for each global (a row of `processState` by its name,
-  or a field of `Lake.BuildContext` as `Lake.BuildContext.<field>`) that rule 10's walk or check reads or writes, `c`
-  being `own (why : String)` (a value of the walk's or the check's own, which no build reads: a field of the check's
-  own build context), `unset (why : String)` (a hook that is unset while they run, as each of rule 6's),
+  or a field of `Lake.BuildContext` as `Lake.BuildContext.<field>`) that the background walk or check reads or writes,
+  `c` being `own (why : String)` (a value of the walk's or the check's own, which no build reads: a field of the check's
+  own build context), `unset (why : String)` (a hook that is unset while they run, as each of the reuse's hooks),
   `guarded (why : String)` (only a site that check-only mode stops writes it), `reset (why : String)` (a `reset` row
   that the check writes and that `resetProcessState` resets before the next build) or `shared (why : String)` (a build,
   the timer or a status reply also reads or writes it, through no lock that they wait on).
 - `Lake.Resident.checkOnlySites : Array (Name × c)`, one row for each Lake definition that writes a file, spawns a
   process, calls the build service or takes a field out of a stream on a path not proved guarded by check-only mode,
-  `c` being `unreachable (why : String)` (no run of rule 10's check reaches it).
+  `c` being `unreachable (why : String)` (no run of the background check reaches it).
 -/
 
 private def scanned : Array Lean.Import :=
@@ -232,7 +232,7 @@ private def sameNames (fails : Fails) (label : String) (actual listed : Array Na
     failIf fails (!listed.contains name) s!"{label}: {name} {missing}"
   IO.println s!"residentInventory {label}: {actual.size} members, {listed.size} table entries"
 
-/-- The rows of a table of classes; a missing one (the head before the watch) as a table of no rows. -/
+/-- The rows of a table of classes; a missing table as one of no rows. -/
 private def tableRows (env : Environment) (fails : Fails) (label : String) (decl : Name) :
     IO (Array (Name × Cls)) := do
   match ← runMeta env (classRows decl) with
@@ -249,7 +249,8 @@ private def textAt (env : Environment) (cls : Cls) (i : Nat) : IO String :=
 
 /-! ## `buildConfig` -/
 
--- The plan's own examples ("The four lists"; rule 6 for the verbosity, which a caption can hold).
+-- Pinned classes: the monitor applies `failLv` to a replayed job's entries too, and the others change a kept result
+-- (a registered job's caption can hold `verbosity`).
 private def configPins : Array (Name × String) :=
   #[(`failLv, "report"), (`oldMode, "result"), (`trustHash, "result"), (`outputsFile?, "result"),
     (`verbosity, "result")]
@@ -267,7 +268,7 @@ private def buildConfig (env : Environment) (fails : Fails) : IO Unit := do
       failIf fails (cls.word != word) s!"buildConfig: {field} must be {word}, not {cls.word}"
   sameNames fails "buildConfig" actual (rows.map (·.1)) "has no class"
 
-/-! ## The built-in facets, and what rule 10's walk and check reach -/
+/-! ## The built-in facets, and what the background walk and check reach -/
 
 private def initConfigs : Array Name :=
   #[`Lake.Module.initFacetConfigs, `Lake.LeanLib.initFacetConfigs, `Lake.Package.initFacetConfigs,
@@ -316,8 +317,9 @@ private def facetAccessor (env : Environment) (c : Name) : Bool := Id.run do
   return d.value.getUsedConstants.any (facetCores.contains ·)
 
 /-
-Rule 10 ("The lock", "The background check"): `state` and `perBuildTables` class each global that the walk or the check
-reads or writes (`Lake.Resident.backgroundGlobals`). The check runs the function of each key that the newest keep kept,
+The background walk and check take no lock that a build, the timer or a status reply waits on: `state` and
+`perBuildTables` class each global that the walk or the check reads or writes (`Lake.Resident.backgroundGlobals`). The
+check runs the function of each key that the newest keep kept,
 in a build context of its own, its fetches of other keys served from the kept store, and a facet with
 `memoize := false` runs where a kept key fetches it: so it reads or writes each global that the configuration of a
 facet that is not never kept uses, through the Lake definitions it calls, but not through a fetch of another key (a
@@ -330,7 +332,7 @@ private def backgroundEntries : Array Name :=
   #[`Lake.Resident.Watch.runWalk, `Lake.Resident.WatchState.onEvent, `Lake.Resident.Reuse.startBackground,
     `Lake.Resident.Reuse.check]
 
--- Rule 6's hooks: those of the reuse (`Keep.lean`), and the stamps' start observer and own-write guard
+-- The reuse's hooks (`Keep.lean`), with the stamps' start observer and own-write guard
 private def rule6Hooks : Array Name :=
   #[`Lake.buildStartHook, `Lake.storeHook, `Lake.registerHook, `Lake.sourceStatHook, `Lake.outputStatHook,
     `Lake.remoteLineHook, `Lake.remoteStatHook, `Lake.serviceHook, `Lake.nativeHook, `Lake.stampOpenHook,
@@ -375,7 +377,7 @@ private def reachFrom (env : Environment) (starts : Array (Name × String)) (mem
           todo := todo.push c
   return found
 
-/-- What rule 10's walk and check read or write of `members`, each with what reaches it first (`reachFrom`). -/
+/-- What the background walk and check read or write of `members`, each with what reaches it first (`reachFrom`). -/
 private def backgroundReach (env : Environment) (fails : Fails) (label : String) (members : NameSet) :
     IO (Std.HashMap Name String) := do
   let rows := (← keepRowsOf env).getD #[]
@@ -392,9 +394,10 @@ private def backgroundReach (env : Environment) (fails : Fails) (label : String)
 
 /--
 The failures of `Lake.Resident.backgroundGlobals` (`rows`) against `part`, the globals that the case `label` classes:
-each member of `part` that has no row and that the walk or the check reads or writes (`reached`) or that is one of rule
-6's hooks, and each row of a member of `part` without one of `backgroundClasses` and its reason, or against a pin: a
-hook of rule 6 is `unset`, a field of `BuildContext` is `own`, and only a member of `resets` is `reset`.
+each member of `part` that has no row and that the walk or the check reads or writes (`reached`) or that is one of the
+reuse's hooks (`rule6Hooks`), and each row of a member of `part` without one of `backgroundClasses` and its reason, or
+against a pin: a hook of the reuse is `unset`, a field of `BuildContext` is `own`, and only a member of `resets` is
+`reset`.
 -/
 private def classBackground (env : Environment) (fails : Fails) (label : String) (part resets : Array Name)
     (rows : Array (Name × Cls)) (reached : Std.HashMap Name String) : IO Unit := do
@@ -427,7 +430,7 @@ private def classBackground (env : Environment) (fails : Fails) (label : String)
 /-! ## `state` -/
 
 /--
-Each `kept` row of `processState` that rule 10's walk or check reads or writes, classed for them; `perBuildTables`
+Each `kept` row of `processState` that the background walk or check reads or writes, classed for them; `perBuildTables`
 classes the `reset` rows and the fields of `BuildContext`.
 -/
 private def state (env : Environment) (fails : Fails) : IO Unit := do
@@ -441,8 +444,9 @@ private def state (env : Environment) (fails : Fails) : IO Unit := do
 
 /-! ## `perBuildTables` and `keepRows`' never-kept facets -/
 
--- Rule 5 names these records; rule 6 the start values (the bootstrap include trace, read by kept `c.o` keys,
--- and the remote decision, which each key reads again).
+-- `remoteStats` and `moduleTimes?` are records that the reuse writes again; the process sets the start values at each
+-- build's start (the bootstrap include trace, read by kept `c.o` keys, and the remote decision, which each key reads
+-- again).
 private def tablePins : Array (Name × String × Option Bool) :=
   #[(`Lake.BuildContext.remoteStats, "record", none), (`Lake.BuildContext.moduleTimes?, "record", none),
     (`Lake.BuildContext.leanIncludeDirs, "start", some true), (`Lake.remoteDecisionRef, "start", some false)]
@@ -556,7 +560,7 @@ private def facetNames (env : Environment) (start : Name) : NameSet := Id.run do
   return named
 
 /-
-(4): rule 10's check keeps a key whose rerun gives the kept job's trace, and where the job carries no trace, the kept
+The background check keeps a key whose rerun gives the kept job's trace, and where the job carries no trace, the kept
 result by the comparison that its row names. The fixture build of `traces/` (its target `facetTraces`, run with the
 process off before this case) writes `facet-traces.txt`: for each facet job of its store that ended `.ok`, `nil` or
 `traced` (whether its trace's hash is `Hash.nil`), its facet and its key; for each facet that it does not fetch,
@@ -600,7 +604,7 @@ private def facetMemoization (env : Environment) (fails : Fails) (facets : Array
   return actual
 
 /--
-(4): the actual memoized configuration, not the row's metadata, selects each comparison and required fixture job.
+The actual memoized configuration, not the row's metadata, selects each comparison and required fixture job.
 A job with a `.nil` trace needs a result comparison. Only the two LLVM-only facets may be skipped.
 -/
 private def keepCompare (env : Environment) (fails : Fails) (rows : Array Row)
@@ -679,7 +683,7 @@ private def keepRows (env : Environment) (fails : Fails) : IO Unit := do
 
 /-! ## `hardLinks` -/
 
--- Rule 9: `Lake.hardLinkRecorded` records each name it links; `publishNewFile` removes its own name at once.
+-- The link record: `Lake.hardLinkRecorded` records each name it links; `publishNewFile` removes its own name at once.
 private def linkers : Array Name := #[`Lake.hardLinkRecorded, `Lake.publishNewFile]
 
 -- Count occurrences, not just the set of referenced constants: restoreArtifact has two hard-link sites.
@@ -709,7 +713,7 @@ private def hardLinks (env : Environment) (fails : Fails) : IO Unit := do
 /-! ## `carryTriggers` -/
 
 /-
-Rule 9's moved check ("The check's trigger (S18)"): each change of a name in a directory under a package's build
+The link carry check: each change of a name in a directory under a package's build
 directory or the Lake cache that a build makes waits on `Lake.linkCarryCheck`. The case reads each Lake definition's
 body as the paths that it runs, and holds each change to the check on its path. It reads only the paths where the
 shared check-only flag is false: in check-only mode no site changes a name (`checkOnly` holds that), so a branch on
@@ -751,7 +755,7 @@ an `if`'s condition and a `match`'s discriminants, a join point's arguments, a l
 arguments, a lambda applied where it is written, and a projection.
 
 A definition waits where no change on any of its paths comes before the check; each other definition that changes a
-name must have a class. Each trigger of rule 9's list must wait, and reach the check on some path.
+name must have a class. Each trigger of `carryPins` must wait, and reach the check on some path.
 
 The case `carryShapes` reads the definitions of `CarryShapes.lean` with this code, `CarryShapes.check` standing for
 `Lake.linkCarryCheck` and `CarryShapes.beginLinkBuild` for `Lake.LinkRecord.beginLinkBuild`, and checks each shape's
@@ -762,8 +766,8 @@ private def carryCheckFn : Name := `Lake.linkCarryCheck
 
 private def carryDropFn : Name := `Lake.LinkRecord.beginLinkBuild
 
--- Rule 9's primitives, with `IO.FS.removeDir`, which removes a name as `IO.FS.removeDirAll` does, and the temporary
--- files and directories of `IO.FS`, whose names are in `$TMPDIR`
+-- The primitives that change a name, also `IO.FS.removeDir`, which removes a name as `IO.FS.removeDirAll` does, and
+-- the temporary files and directories of `IO.FS`, whose names are in `$TMPDIR`
 private def changePrims : Array Name :=
   #[`IO.FS.writeFile, `IO.FS.writeBinFile, `IO.FS.removeFile, `IO.FS.removeDir, `IO.FS.removeDirAll,
     `IO.FS.rename, `IO.FS.createDir, `IO.FS.createDirAll, `IO.FS.hardLink, `IO.setAccessRights,
@@ -774,8 +778,8 @@ private def openPrims : Array Name := #[`IO.FS.Handle.mk, `IO.FS.withFile]
 private def keepModes : Array Name := #[`IO.FS.Mode.read, `IO.FS.Mode.readWrite]
 
 /-
-`Util/Proc.lean`'s spawns, each of which reaches `Lake.spawnProc` (the case `spawns`). Rule 9 names the spawns of
-`lean`, the C compiler, the linker, `leantar` and `tar`; a spawn's command is a value that this scan does not read, so
+`Util/Proc.lean`'s spawns, each of which reaches `Lake.spawnProc` (the case `spawns`). The spawns of `lean`, the C
+compiler, the linker, `leantar` and `tar` change names; a spawn's command is a value that this scan does not read, so
 each spawn is a change, and a definition whose spawns change no name that the record stamps is classed.
 -/
 private def spawnFns : Array Name :=
@@ -797,7 +801,7 @@ private def lifts : Array (Name × Nat) :=
 private def isJoinPoint (n : Name) : Bool :=
   n.eraseMacroScopes == `__do_jp
 
--- Rule 9's trigger list at `c9bb2874`, each of which waits on the check itself: `buildArtifactUnlessUpToDate` holds
+-- The acts that trigger the carry check, each of which waits on the check itself: `buildArtifactUnlessUpToDate` holds
 -- `fetchArt?`, `resolveArtifact` the `.fetch` paths, and `Module.recBuildElabArts.fetchFromCache?` the `.unpack` path
 private def carryPins : Array Name :=
   #[`Lake.buildAction, `Lake.hardLinkRecorded, `Lake.removeFileIfExists, `Lake.clearFileHash,
@@ -897,7 +901,7 @@ private structure Scan where
   owner : Std.HashMap Name Name
   /-- The constants with `@[implemented_by]` whose implementation the scan does not read. -/
   unread : NameSet
-  /-- Rule 9's check. -/
+  /-- The link carry check. -/
   checkFn : Name
   /-- `beginLinkBuild`. -/
   dropFn : Name
@@ -906,7 +910,7 @@ private structure Scan where
   /-- The count of the body's parameters. -/
   params : Nat
   checkOnlyMode : Bool := false
-  /-- Rule 9's scan of the paths where the shared check-only flag (`flags`) is false: in check-only mode no site
+  /-- The scan of the paths where the shared check-only flag (`flags`) is false: in check-only mode no site
   changes a name (`checkOnly`), so a branch on the flag keeps only its flag-false path. -/
   flagFalse : Bool := false
   flags : NameSet := {}
@@ -1255,7 +1259,7 @@ private structure ScanResult where
   rounds : Nat
 
 /--
-Scans the definitions `decls`, with `checkFn` as rule 9's check, `dropFn` as `beginLinkBuild`, and `afterTrigger`
+Scans the definitions `decls`, with `checkFn` as the link carry check, `dropFn` as `beginLinkBuild`, and `afterTrigger`
 giving those classed so. A constant with `@[implemented_by]` is not scanned: a call of it is read as a call of its
 implementation, or as a change where the implementation is not one of `decls`.
 -/
@@ -1291,7 +1295,7 @@ private def scanDecls (env : Environment) (decls : Array (Name × ConstantInfo))
   let (rounds, results) := settleScan defs arity drops afterTrigger
   return {results, arity, types, drops, rounds}
 
-/-- Rule 9's scan of synthetic bodies with the shared flag false: a branch on `Lake.getCheckOnly` keeps only its
+/-- The carry scan of synthetic bodies with the shared flag false: a branch on `Lake.getCheckOnly` keeps only its
 flag-false path, where a change must still follow the check. -/
 private def carryFlagShapes (env : Environment) (fails : Fails) : IO Unit := do
   let hole := mkSort .zero
@@ -1371,7 +1375,7 @@ private def carryTriggers (env : Environment) (fails : Fails) : IO Unit := do
 /-! ## `carryShapes` -/
 
 /-
-The shapes of `CarryShapes.lean`, read by `carryTriggers`' scan with `CarryShapes.check` as rule 9's check and
+The shapes of `CarryShapes.lean`, read by `carryTriggers`' scan with `CarryShapes.check` as the link carry check and
 `CarryShapes.beginLinkBuild` as `beginLinkBuild`: each assertion is the scan's verdict on a shape.
 -/
 private def carryShapes (env : Environment) (fails : Fails) : IO Unit := do
@@ -1425,8 +1429,8 @@ private def carryShapes (env : Environment) (fails : Fails) : IO Unit := do
 /-! ## `checkOnly` -/
 
 /-
-Rule 10's background check runs the function of each kept key in check-only mode, in which every site that writes a
-file, spawns a process or calls a cache or the service obeys one flag and does nothing ("The background check"). The
+The background check runs the function of each kept key in check-only mode, in which every site that writes a
+file, spawns a process or calls a cache or the service obeys one flag and does nothing. The
 case uses the structured event scanner of `carryTriggers`, with `contentPrims` (the writes of a handle and of a stream)
 in addition to the name-changing primitives and all non-read opens; each form that takes a field out of a stream (a
 named or raw projection, `casesOn`, `rec`) is a site too. A bind of `getCheckOnly` or of the shared flag's read marks
@@ -1575,8 +1579,8 @@ private def siteVerb (prim : Name) : String :=
   else if prim.getPrefix == `IO.FS.Stream && !contentPrims.contains prim then "takes a field out of a stream"
   else "writes a file"
 
--- Sites of the kinds that the plan names, which the scan must detect before any guarded wrapper hides them: a `.hash`
--- file's write, a compiler's spawn, a request to the service
+-- Sites of the kinds that check-only mode must stop, which the scan must detect before any guarded wrapper hides
+-- them: a `.hash` file's write, a compiler's spawn, a request to the service
 private def checkPins : Array (Name × String) :=
   #[(`Lake.writeFileHash, "its IO.FS.writeFile"), (`Lake.compileO, "its spawn of the C compiler"),
     (`Lake.callService, "its request to the build service")]

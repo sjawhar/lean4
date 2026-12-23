@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Theorem Labs. All rights reserved.
-   LINUX-2856: STAMPS_PROBE names a control file containing `<pid> <stamp path> <mode>`.
+   STAMPS_PROBE names a control file containing `<pid> <stamp path> <mode>`.
    Only that process and path are affected. Modes: order records lstat/read ordering; metadata fails one lstat;
    lock refuses the writer's lock open; rename fails one rename. `<control>.hit` acknowledges the selected operation.
    Order delays the first lstat before recording it, allowing an already-scheduled asynchronous read to run first.

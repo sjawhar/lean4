@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Theorem Labs. All rights reserved.
-   LINUX-2856: pause a record rewrite immediately before rename, while its flock remains held.
+   Pause a record rewrite immediately before rename, while its flock remains held.
    WATCH_REWRITE names the record; WATCH_REWRITE_READY receives the temporary path; WATCH_REWRITE_GATE is a FIFO.
    WATCH_PUSH_ENTRY/WATCH_PUSH_LINKED mark the push's successful return link, before its record flush. */
 #define _GNU_SOURCE

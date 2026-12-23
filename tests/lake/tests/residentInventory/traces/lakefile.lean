@@ -2,7 +2,7 @@ import Lake
 import Lake.CLI.Resident.Keep
 
 /-!
-LINUX-2856, `residentInventory`'s case `keepRows` (4): actual built-in facet configurations select the memoized jobs
+Actual built-in facet configurations select the memoized jobs
 whose traces require a result comparison. Incorrect `keepRows.memoize` metadata cannot narrow this fixture.
 -/
 

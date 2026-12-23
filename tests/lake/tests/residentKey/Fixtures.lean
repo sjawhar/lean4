@@ -43,14 +43,14 @@ def main (args : List String) : IO Unit := do
     check sigIgn?.isNone s!"{name}: SigIgn {sigIgn?}"
   -- Each fixture's install prefix: the parent of the `bin` directory of the `lake` it ran
   let releases := [
-    ("maps-release-gvisor.txt", "/legion/scratch/tmp/impl-2856/pod/rel"),
+    ("maps-release-gvisor.txt", "/scratch/rel-gvisor"),
     ("maps-release-runc.txt", "/scratch/rel")]
   for (name, pfx) in releases do
     let paths := lakeBuildPaths (FilePath.mk s!"{pfx}/bin/lake") (← read name)
     let want := (#["bin/lake"] ++ releaseLibs.map ("lib/" ++ ·)).map (s!"{pfx}/" ++ ·)
     check (paths == want.qsort (· < ·)) s!"{name}: {paths}"
   let statics := [
-    ("maps-static-gvisor.txt", "/legion/scratch/tmp/impl-2856/pod/arm-base2854"),
+    ("maps-static-gvisor.txt", "/scratch/static-gvisor"),
     ("maps-static-runc.txt", "/scratch/static")]
   for (name, pfx) in statics do
     let paths := lakeBuildPaths (FilePath.mk s!"{pfx}/bin/lake") (← read name)

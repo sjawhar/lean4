@@ -58,7 +58,8 @@ new_case() {
   # A separate local cache for every case prevents a previous case repairing removed outputs.
   export LAKE_CACHE_DIR=$CASE_DIR/cache
   SERVICE=0
-  # Each case starts with the watch at its default; the S1 cases below set it off on all their commands
+  # Each case starts with the watch at its default; the cases below that export LAKE_RESIDENT_WATCH=0 test the process
+  # without the watch
   unset LAKE_RESIDENT_WATCH
 }
 

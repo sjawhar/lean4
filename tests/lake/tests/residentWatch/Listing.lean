@@ -1,7 +1,7 @@
 import Lean
 
 /-!
-LINUX-2856, rule 2's typed listing: Lake's binding `Lake.Resident.readDirTyped`, which reads a
+The typed listing of the watch's walk: Lake's binding `Lake.Resident.readDirTyped`, which reads a
 directory's entries with the `d_type` of each that `getdents64` gives (`DT_UNKNOWN` 0, `DT_FIFO` 1,
 `DT_CHR` 2, `DT_DIR` 4, `DT_BLK` 6, `DT_REG` 8, `DT_LNK` 10, `DT_SOCK` 12), less `.` and `..`, with
 `errno` (0 where the listing succeeded).

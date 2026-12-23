@@ -30,10 +30,10 @@ source ../resident-lib.sh
 #   third build's keep the process exits and logs its decision with `reason: cap`; the fourth build starts a new process
 #   and rebuilds no module.
 # - `buildCapKeep`: with the third build's keep held at `publish`, the status gives `builds=3 buildCap=3`, the process
-#   runs on, and once the hold ends the keep publishes and the process exits. With rule 10's check held, a client that
-#   arrives while that keep is held stops it (it publishes nothing), prints no waiting line and builds in a new process;
-#   a client that arrives during the third build itself also builds in a new process, also where the process gets a
-#   SIGTERM after the third build's client has left and before that client has the process's answer.
+#   runs on, and once the hold ends the keep publishes and the process exits. With the background check held, a client
+#   that arrives while that keep is held stops it (it publishes nothing), prints no waiting line and builds in a new
+#   process; a client that arrives during the third build itself also builds in a new process, also where the process
+#   gets a SIGTERM after the third build's client has left and before that client has the process's answer.
 # and the SHA-256 of the Lake build's files, which a process computes from the end of its first build, while it is
 # idle (read with `lake resident status --hash`):
 # - `hashWaiterDies`: a client that dies while it waits for the turn holds the hash only until its handler has taken
@@ -784,8 +784,8 @@ cap_keep_held() {
   build "${CAP_ENVS[@]}" -- P
   cap_new "$RB_PID" buildCapKeep
 }
-# With rule 10's check held, so that it never ends: a client that arrives while the third build's keep is held stops
-# it, and the keep publishes nothing; the client prints no waiting line and builds in a new process
+# With the background check held, so that it never ends: a client that arrives while the third build's keep is held
+# stops it, and the keep publishes nothing; the client prints no waiting line and builds in a new process
 cap_keep_stopped() {
   local fourth
   cap_setup buildCapKeepStop

@@ -4,7 +4,7 @@ import Lean
 import Lake.CLI.Resident.State
 
 /-!
-LINUX-2856: inventories Lake's process state and the types of the state it keeps, exits, process
+Inventories Lake's process state and the types of the state it keeps, exits, process
 spawns, the `Lake.Env` fields whose changes invalidate a resident workspace, and the resident
 process's test settings.
 -/
@@ -66,8 +66,8 @@ private def sameNames (label : String) (actual listed : Array Name) : IO Unit :=
 private def buildResultTypes : Array Name :=
   #[`Lake.Job, `Lake.JobTask, `Lake.OpaqueJob, `Lake.OpaqueJobTask, `Lake.JobResult, `Lake.BuildStore]
 
--- The constants of a type but those under a function type: a function field holds a capture, which
--- the plan reviews apart from the values that a holder keeps.
+-- The constants of a type but those under a function type: a function field holds a capture, whose captured values
+-- its type does not show.
 private partial def typeConsts (e : Expr) (acc : Array Name) : Array Name :=
   match e with
   | .const name _ => acc.push name

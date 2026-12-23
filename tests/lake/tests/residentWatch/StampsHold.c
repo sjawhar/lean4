@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Theorem Labs. All rights reserved.
-   LINUX-2856: pause a stamp file's writer immediately before it opens the file's lock (`writeStampChanges`,
+   Pause a stamp file's writer immediately before it opens the file's lock (`writeStampChanges`,
    Build/StampStore.lean), so that another process can change the file before the writer reads and merges it.
    STAMPS_HOLD names a control file holding `<pid> <stamp file>`, the file as `realpath` gives it. The process whose
    pid that is, at its first `open` of `<stamp file>.lock` while the control file names it, writes `<control>.reached`

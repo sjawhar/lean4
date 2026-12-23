@@ -490,7 +490,7 @@ case_loadInputs-lakeEnv() {
   test_exp "$(git -C "$dep" remote get-url origin)" = "$PWD/mirror"
 }
 
-# The configuration import ("Lifetime (S2)"): a process that has imported Lake's configuration environment hands a build
+# The configuration import: a process that has imported Lake's configuration environment hands a build
 # whose load could import it again to a fresh process before the load (a `mismatch` frame with part `configImport`), as
 # an import after a process's first copies every `.olean` that it reads; a process whose load imported twice ends after
 # its build, whose `exit` frame gives its peak resident size (`peakKiB`). Each case reads the log line's import fields.

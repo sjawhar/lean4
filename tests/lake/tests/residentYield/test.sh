@@ -11,7 +11,7 @@ source ../resident-lib.sh
 #   `lake resident config` gives the defaults; each setting moves the share.
 # - idleCross: AnonPages rises in steps of 256 MiB; the idle process outlives each step below the share and exits
 #   within 2 s of the step that passes it.
-# - crossDuringCheck: with rule 10's background check held after the first build (LAKE_RESIDENT_WATCH_HOLD_CHECK, whose
+# - crossDuringCheck: with the background check held after the first build (LAKE_RESIDENT_WATCH_HOLD_CHECK, whose
 #   file the case never makes), the status reads `watch=checking` and the record `idle`; AnonPages then passes the
 #   share, and the process exits within 2 s of the crossing.
 # - readInterval: with a 100 ms read delay, an idle window of at least 30 s has at least 29 reads and a mean gap of

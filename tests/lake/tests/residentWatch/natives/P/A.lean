@@ -1,6 +1,6 @@
 module
 
-/-! LINUX-2856: editable leaf of the precompiled library fixture. -/
+/-! Editable leaf of the precompiled library fixture. -/
 
 public section
 

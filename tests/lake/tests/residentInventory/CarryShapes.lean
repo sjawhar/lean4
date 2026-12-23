@@ -1,7 +1,7 @@
 module
 
 /-!
-LINUX-2856: shapes that `Tables.lean`'s case `carryShapes` reads with `carryTriggers`' scan, `check` standing for
+Shapes that `Tables.lean`'s case `carryShapes` reads with `carryTriggers`' scan, `check` standing for
 `Lake.linkCarryCheck` and `beginLinkBuild` for `Lake.LinkRecord.beginLinkBuild`. Nothing runs them; each shape's
 docstring gives the scan's verdict on it, which `carryShapes` checks.
 -/

@@ -4,7 +4,7 @@ import Lean
 import Lake.CLI.Resident.Dir
 
 /-!
-LINUX-2856, `residentLife`'s `hashIdentity`: the guard of the resident process's SHA-256 of its Lake
+The guard of the resident process's SHA-256 of its Lake
 build's files. `Lake.Resident.LakeBuildFile.sha256? : LakeBuildFile → IO Unit → BaseIO (Option String)`
 gives a file's digest only where the file's identity just before the open and just after the last
 piece is the one recorded for the process, so that no digest of a replaced file is published beside
@@ -15,7 +15,7 @@ calls it with the file's recorded identity, after the file is replaced by a copy
 the call, and with the file replaced between two pieces. It runs in no resident process, so no exit
 of one decides its result. The guard and `fileId?` are looked up by name in an environment that imports
 Lake's modules again with their code: this file's own imports carry no code of Lake's functions that
-`lean --run` can call, and the lookup lets this script run before the guard exists. It prints one
+`lean --run` can call, and the lookup lets this script elaborate against a Lake without the guard. It prints one
 `FAIL:` line for each failed check and exits 1 where there is one.
 
 The `--clock` and `--alive` modes use `IO.monoMsNow`, the clock of the record's `idleSince`.
