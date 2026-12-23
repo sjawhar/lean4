@@ -779,9 +779,7 @@ def i : Nat := reduceA
 		key(root, stem, c.fake.CAS.Get)
 		key(reference, stem)
 		for _, part := range []string{"k", "u", "v"} {
-			a := bytes.ReplaceAll(pack[part], []byte(root), []byte("<checkout>"))
-			b := bytes.ReplaceAll(refPack[part], []byte(reference), []byte("<checkout>"))
-			if len(a) == 0 || !bytes.Equal(a, b) {
+			if len(pack[part]) == 0 || !bytes.Equal(pack[part], refPack[part]) {
 				t.Errorf("P.%s usage pack part %s differs from the ordinary reference", stem, part)
 			}
 		}
