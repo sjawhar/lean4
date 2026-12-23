@@ -71,5 +71,7 @@ one fact in Lake's replay or eager reader. They are not rows, and the gate's run
   row adds to the release's default set of keys read whole, `decide`'s `Facts.defaultOff`
   (`UsageKey.releaseDefaultOff` with them added). A runner gives the decision that set: `run.py` sets
   `LAKE_USAGE_KEYS_DEFAULT_OFF_TEST` to the names, comma-separated, which `Lake.usageKeysDefaultOff` reads, and leaves
-  it unset for `null`. The `default_off_*` rows use it: `Fix.N` is kept with the key applied, and compiled with the key
-  in the default set, its site's cause `default-off`.
+  it unset for `null`. The `default_off_{simp,grind,inst}` rows use it: `Fix.N` is kept with the key applied, and
+  compiled with the key in the default set, its site's cause `default-off`. `default_off_partial_body` names `simp`
+  only, and the release's own default set stays: a `used-body` change compiles `Fix.N` with a reason that names
+  `bodies` in the default set.

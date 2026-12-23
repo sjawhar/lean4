@@ -39,4 +39,5 @@ done < "$(dirname "${BASH_SOURCE[0]}")/../usageKeys.routes"
 export LAKE_USAGE_CUTOFF_TRACE=1
 # c-index (6), SIFT: each key's keep case with that key in the release's default set, the setting empty, and a keep
 # stored without it (`tk_dflt_*` in treekeys.sh)
-SLICED_CASES+=" tk_dflt_simp tk_dflt_grind tk_dflt_inst tk_dflt_empty tk_dflt_stored"
+SLICED_CASES+=" tk_dflt_simp tk_dflt_grind tk_dflt_inst tk_dflt_empty tk_dflt_stored tk_dflt_body tk_dflt_body_empty"
+SLICED_CASES+=" tk_dflt_body_simp"

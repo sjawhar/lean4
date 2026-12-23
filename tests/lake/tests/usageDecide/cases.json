@@ -1397,5 +1397,42 @@
     "defaultOff": [
       "inst"
     ]
+  },
+  {
+    "name": "default_off_partial_body",
+    "base": {
+      "Fix/A.lean": "def Fix.a := 3\n",
+      "Fix/N.lean": "import Fix.A\ndef Fix.b := Fix.a + 1\n"
+    },
+    "edits": [
+      {
+        "Fix/A.lean": "def Fix.a := 4\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "a constant it used, Fix.a, changed meaning, and its key bodies is in the release's default set",
+        "site": {
+          "rule": "used-constant",
+          "check": null,
+          "module": "Fix.A",
+          "artifact": null,
+          "cause": "used-body",
+          "tables": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.A",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null,
+    "defaultOff": [
+      "simp"
+    ]
   }
 ]
