@@ -288,6 +288,11 @@ private def activateTheoremsCore [TheoremLike α] (declName : Name)
     (activateThm : α → GoalM Unit) : GoalM Unit := do
   if let some (thms, s) := (← getThms).retrieve? declName then
     setThms s
+    -- The usage writer's own check of grind's rule (LINUX-4034): each theorem activated here, all its symbols found, is
+    -- noted as returned by the grind set's index, by its origin's name (in memory only, never in the record); the
+    -- check finds it under the symbol it was first filed under. A theorem given to `grind` directly (`assertExtra`) is
+    -- activated elsewhere, and not noted.
+    let tree := usageTreeId (usageTreeTag grindExt.ext.name) 0
     for thm in thms do
       let origin := TheoremLike.getOrigin thm
       trace_goal[grind.debug.theorem.activate] "`{declName}` => `{origin.key}`"
@@ -299,7 +304,7 @@ private def activateTheoremsCore [TheoremLike α] (declName : Name)
         match symbols with
         | [] =>
           trace_goal[grind.debug.theorem.activate] "`{origin.key}`"
-          activateThm thm
+          activateThm (noteTreeReturned tree origin.key thm)
         | _ =>
           trace_goal[grind.debug.theorem.activate] "reinsert `{origin.key}`"
           reinsertThm thm
