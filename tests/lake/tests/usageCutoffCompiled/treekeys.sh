@@ -701,6 +701,50 @@ tk_xd_off_c_check() {
   [ "${TREEKEYS_BASE:-}" = 1 ] || { [ "$(rd_site rule)" = extra-changed ] && [ "$(rd_site cause)" = key-off ]; }
 }
 
+# A used simp lemma's module that gains an unrelated declaration, the lemma beside its function as libraries keep it:
+# A declares `myQ`, which B's goal names, and `myQ_eq`, which B's `simp` rewrites with, so A is an extra module of B for
+# `myQ_eq`'s data alone (`tk_xd_lemma_extra`) as well as the module of a constant B uses.
+#   tk_xd_lemma_keep  A gains `def unrelated`: B is kept (the release before compiled it, A `extra-changed`);
+#   tk_xd_lemma_off   tk_xd_lemma_keep with LAKE_USAGE_KEYS_OFF=extradecl: the whole of A decides, the site's cause
+#                     `key-off`;
+#   tk_xd_lemma_hit   `myQ_eq` gets another proof (`id rfl`): B compiles again at `extra-decl-changed`, naming A's lemma.
+tk_xd_lemma_a() { tk_a; printf '@[simp] theorem myQ_eq (n : Nat) : myQ n = n := %s\n%s\n' "$1" "${2:-}" >> T/A.lean; }
+# Fails unless B's record names A as an extra module and, where it says why (`extraUses`), for `myQ_eq`'s data alone:
+# without that a keep would not exercise the key. Prints A's rows.
+tk_xd_lemma_extra() {
+  local u rc=0
+  u=$(mktemp)
+  rf_get B u "$u" && python3 - "$u" <<'EOF' || rc=1
+import json, sys
+u = json.load(open(sys.argv[1]))
+a = ['T', 'A']
+extra = [r for r in u['extra'] if r[0] == a]
+uses = [r for r in u.get('extraUses', []) if r[0] == a]
+print('EXTRA', json.dumps(extra), 'USES', json.dumps(uses))
+sys.exit(0 if extra and ('extraUses' not in u or uses == [[a, 'declaration', ['myQ_eq']]]) else 1)
+EOF
+  rm -f -- "$u"
+  return $rc
+}
+tk_xd_lemma_keep_s0() { rd_package; tk_xd_lemma_a rfl; tk_z ''; tk_b simp 'myQ 3 = 3'; }
+tk_xd_lemma_keep_s1() { tk_xd_lemma_a rfl 'def unrelated : Nat := 1'; }
+tk_xd_lemma_keep_c_check() { tk_reason; tk_xd_lemma_extra && tk_keep && rd_message 1; }
+tk_xd_lemma_off_s0() { tk_xd_lemma_keep_s0; }
+tk_xd_lemma_off_s1() { tk_xd_lemma_keep_s1; }
+tk_xd_lemma_off_env() { echo LAKE_USAGE_KEYS_OFF=extradecl; }
+tk_xd_lemma_off_c_check() {
+  tk_reason; tk_xd_lemma_extra && rd_built && rd_message 1 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] ||
+    { [ "$(rd_site rule)" = extra-changed ] && [ "$(rd_site module)" = T.A ] && [ "$(rd_site cause)" = key-off ]; }
+}
+tk_xd_lemma_hit_s0() { tk_xd_lemma_keep_s0; }
+tk_xd_lemma_hit_s1() { tk_xd_lemma_a 'id rfl'; }
+tk_xd_lemma_hit_c_check() {
+  tk_reason; tk_xd_lemma_extra && rd_built && rd_message 1 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || { [ "$(rd_site rule)" = extra-decl-changed ] && [ "$(rd_site module)" = T.A ] &&
+    [ "$(rd_site declaration)" = myQ_eq ]; }
+}
+
 # A library's simproc (Z's `myDecl`, on `myQ _`) that runs in B's keyed `simp` makes B read the simp family whole, the
 # simp sets and simprocs whose keyed state that simp call hands it, and nothing else (LINUX-4034's architect, R1):
 # code in `SimpM` reaches grind's theorems and the instance table only through a recorded route

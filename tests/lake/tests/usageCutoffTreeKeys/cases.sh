@@ -20,7 +20,8 @@ export SLICED_CASES="tk_root_hit tk_root_hit_pre tk_root_simponly tk_root_simpro
   tk_seal_whole_ctx tk_seal_whole_get tk_seal_keyed_hit tk_seal_keyed_miss tk_seal_noread_keep tk_seal_name_unfold
   tk_seal_local tk_seal_let tk_seal_at_h tk_seal_simp_all
   tk_sproute_grindExt_getState tk_sproute_grindExt_envExtension tk_sproute_grindExt_moduleEntries
-  tk_sproute_instanceExtension_envExtension tk_sproute_instanceExtension_moduleEntries"
+  tk_sproute_instanceExtension_envExtension tk_sproute_instanceExtension_moduleEntries
+  tk_xd_lemma_keep tk_xd_lemma_hit tk_xd_lemma_off"
 # one generated case per public route that reads an index (`../usageKeys.routes` rows `whole` and `named`; the cases
 # are in treekeys.sh)
 while read -r tk_name tk_kind _; do
