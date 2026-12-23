@@ -1267,6 +1267,38 @@
     ]
   },
   {
+    "name": "default_off_simp_keep_module",
+    "base": {
+      "Fix/A.lean": "module\n@[expose] public def myF (n : Nat) : Nat := n\n@[expose] public def myG (n : Nat) : Nat := n\n@[simp] public theorem myF_myG (n : Nat) : myF (myG n) = n := rfl\n",
+      "Fix/Z.lean": "module\npublic import Fix.A\npublic def z0 : Nat := 0\n",
+      "Fix/N.lean": "module\npublic import Fix.A\npublic import Fix.Z\ndef v : Nat := by\n  first | (suffices _h : myF (myG 3) = 3 from 1; (simp); done) | exact 2\n"
+    },
+    "edits": [
+      {
+        "Fix/Z.lean": "module\npublic import Fix.A\npublic def z0 : Nat := 0\n@[expose] public def zNew (n : Nat) : Nat := n\n@[simp] public theorem zNew_eq (n : Nat) : zNew n = n := rfl\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.Z"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/A.lean",
+      "Fix/N.lean",
+      "Fix/Z.lean"
+    ],
+    "dependency": null,
+    "defaultOff": null
+  },
+  {
     "name": "default_off_grind_keep",
     "base": {
       "Fix/A.lean": "@[irreducible] def gP (n : Nat) : Nat := n\n@[irreducible] def gR (n : Nat) : Nat := n\n",
@@ -1333,6 +1365,38 @@
     ]
   },
   {
+    "name": "default_off_grind_keep_module",
+    "base": {
+      "Fix/A.lean": "module\n@[expose, irreducible] public def gP (n : Nat) : Nat := n\n@[expose, irreducible] public def gR (n : Nat) : Nat := n\n",
+      "Fix/Z.lean": "module\npublic import Fix.A\npublic def z0 : Nat := 0\n",
+      "Fix/N.lean": "module\npublic import Fix.A\npublic import Fix.Z\ndef v : Nat := by\n  first | (suffices _h : gP 3 = 3 from 1; (grind); done) | exact 2\n"
+    },
+    "edits": [
+      {
+        "Fix/Z.lean": "module\npublic import Fix.A\npublic def z0 : Nat := 0\n@[grind =] public theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.Z"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/A.lean",
+      "Fix/N.lean",
+      "Fix/Z.lean"
+    ],
+    "dependency": null,
+    "defaultOff": null
+  },
+  {
     "name": "default_off_inst_keep",
     "base": {
       "Fix/A.lean": "class MyC (α : Type) where\n  v : Nat\ninstance : MyC Nat := ⟨1⟩\n",
@@ -1397,6 +1461,38 @@
     "defaultOff": [
       "inst"
     ]
+  },
+  {
+    "name": "default_off_inst_keep_module",
+    "base": {
+      "Fix/A.lean": "module\npublic class MyC (α : Type) where\n  v : Nat\npublic instance : MyC Nat := ⟨1⟩\n",
+      "Fix/Z.lean": "module\npublic import Fix.A\npublic def z0 : Nat := 0\n",
+      "Fix/N.lean": "module\npublic import Fix.A\npublic import Fix.Z\ndef v : Nat := MyC.v (α := Nat)\n"
+    },
+    "edits": [
+      {
+        "Fix/Z.lean": "module\npublic import Fix.A\npublic def z0 : Nat := 0\npublic instance : MyC String := ⟨5⟩\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.Z"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/A.lean",
+      "Fix/N.lean",
+      "Fix/Z.lean"
+    ],
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "default_off_partial_body",

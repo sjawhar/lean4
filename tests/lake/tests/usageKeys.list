@@ -267,10 +267,13 @@ inst usageCutoffTreeKeys tk_dflt_inst off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=inst
 simp usageCutoffTreeKeys tk_dflt_empty pair LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=
 simp usageCutoffTreeKeys tk_dflt_stored off
 simp usageDecide default_off_simp_keep pair
+simp usageDecide default_off_simp_keep_module pair
 simp usageDecide default_off_simp off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=simp
 grind usageDecide default_off_grind_keep pair
+grind usageDecide default_off_grind_keep_module pair
 grind usageDecide default_off_grind off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=grind
 inst usageDecide default_off_inst_keep pair
+inst usageDecide default_off_inst_keep_module pair
 inst usageDecide default_off_inst off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=inst
 # The setting only adds: a `bodies` change (a key of the release's default set, with no code at this head) still compiles
 # B whole, the reason naming the default set, with the setting unset, empty and naming simp
@@ -341,6 +344,8 @@ grind usageCutoffModulesTreeKeys/plain tk_grind_bvnorm_meet pair
 grind usageCutoffModulesTreeKeys/plain tk_libsimp_grind_keep pair
 grind usageCutoffModulesTreeKeys/plain tk_libsimp_inner_other pair
 simp usageCutoffModulesTreeKeys/plain tk_simp_other whole
+simp usageCutoffModulesTreeKeys/plain tk_simp_conv whole
+simp usageCutoffModulesTreeKeys/plain tk_simp_conv_fwd whole
 simp usageCutoffModulesTreeKeys/plain tk_name_erase_other whole
 inst usageCutoffModulesTreeKeys/plain tk_inst_other whole
 inst usageCutoffModulesTreeKeys/plain tk_inst_fvar whole
@@ -382,6 +387,8 @@ grind usageCutoffModulesTreeKeys/import tk_grind_bvnorm_meet pair
 grind usageCutoffModulesTreeKeys/import tk_libsimp_grind_keep pair
 grind usageCutoffModulesTreeKeys/import tk_libsimp_inner_other pair
 simp usageCutoffModulesTreeKeys/import tk_simp_other whole
+simp usageCutoffModulesTreeKeys/import tk_simp_conv whole
+simp usageCutoffModulesTreeKeys/import tk_simp_conv_fwd whole
 simp usageCutoffModulesTreeKeys/import tk_name_erase_other whole
 inst usageCutoffModulesTreeKeys/import tk_inst_other whole
 inst usageCutoffModulesTreeKeys/import tk_inst_fvar whole
@@ -423,6 +430,8 @@ grind usageCutoffModulesTreeKeys/public tk_grind_bvnorm_meet pair
 grind usageCutoffModulesTreeKeys/public tk_libsimp_grind_keep pair
 grind usageCutoffModulesTreeKeys/public tk_libsimp_inner_other pair
 simp usageCutoffModulesTreeKeys/public tk_simp_other whole
+simp usageCutoffModulesTreeKeys/public tk_simp_conv whole
+simp usageCutoffModulesTreeKeys/public tk_simp_conv_fwd whole
 simp usageCutoffModulesTreeKeys/public tk_name_erase_other whole
 inst usageCutoffModulesTreeKeys/public tk_inst_other whole
 inst usageCutoffModulesTreeKeys/public tk_inst_fvar whole
@@ -464,6 +473,8 @@ grind usageCutoffModulesTreeKeys/all tk_grind_bvnorm_meet whole
 grind usageCutoffModulesTreeKeys/all tk_libsimp_grind_keep whole
 grind usageCutoffModulesTreeKeys/all tk_libsimp_inner_other whole
 simp usageCutoffModulesTreeKeys/all tk_simp_other whole
+simp usageCutoffModulesTreeKeys/all tk_simp_conv whole
+simp usageCutoffModulesTreeKeys/all tk_simp_conv_fwd whole
 simp usageCutoffModulesTreeKeys/all tk_name_erase_other whole
 inst usageCutoffModulesTreeKeys/all tk_inst_other whole
 inst usageCutoffModulesTreeKeys/all tk_inst_fvar whole

@@ -19,7 +19,8 @@ SLICED_CASES+=" tk_simp_otherkey_tree tk_skip_held tk_skip_held_inline tk_dflt_e
   tk_cov_simpa_other tk_cov_simpa_bang_other tk_cov_conv_simp_other tk_cov_conv_dsimp_other
   tk_cov_simp_all_trace_other tk_grind_drop_other tk_grind_param tk_grind_reinsert tk_cov_lia_other
   tk_cov_cutsat_other tk_cov_grind_erase_other tk_cov_grind_erasecases_other tk_cov_grind_funcc_other
-  tk_cov_grind_ext_other tk_cov_bvdecide_trace_other tk_cov_bvcheck_other tk_inst_drop_other"
+  tk_cov_grind_ext_other tk_cov_bvdecide_trace_other tk_cov_bvcheck_other tk_inst_drop_other tk_simp_conv
+  tk_simp_conv_fwd"
 # ../test.sh runs the seal cases in the `public import` form, the default of `MODULE_FIXTURES=1`.
 if [ "${MODULE_IMPORT:-}" = 'public import' ]; then
   SLICED_CASES=$(printf '%s\n' $SLICED_CASES | grep -v '^tk_seal_' | tr '\n' ' ')

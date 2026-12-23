@@ -32,3 +32,5 @@ tk_cov_erase_other B loads Z's IR, whose edit changes it, as in tk_simp_other
 tk_cov_grind_erase_other B loads Z's IR, whose edit changes it, as in tk_simp_other
 tk_cov_grind_erasecases_other B loads Z's IR, whose edit changes it, as in tk_simp_other
 tk_cov_grind_funcc_other B loads Z's IR, whose edit changes it, as in tk_simp_other
+tk_simp_conv B loads Z's IR, whose edit changes it, as in tk_simp_other
+tk_simp_conv_fwd B loads Z's IR, whose edit changes it, as in tk_simp_other
