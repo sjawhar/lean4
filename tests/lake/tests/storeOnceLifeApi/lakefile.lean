@@ -66,8 +66,8 @@ def join (res : StoreReservations) (key : BuildKey) (stack : List BuildKey) :
 def workEnded (res : StoreReservations) (w : StoreWork) : IO Bool :=
   res.locked do StoreReservations.jobEnded (← get) w.id
 
-/-- The shares that `w`'s state word holds, above its four flag bits. -/
-def shares (w : StoreWork) : IO Nat := return (← w.state.get) / 16
+/-- The shares that `w`'s state word holds. -/
+def shares (w : StoreWork) : IO Nat := return StoreWork.sharesOf (← w.state.get)
 
 /-- `r`'s links, `holder`'s kept links and `r`'s life in the table, read after a section that closes. -/
 def tableView (res : StoreReservations) (r holder : Nat) :
@@ -120,7 +120,7 @@ def holdWhileWorkRuns (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   expect tally label "no cycle" cycle?.isNone
   expect tally label "the links count with life 0"
     (links == [(taskId tokH, taskId tokT)] && kept.isNone && life == some 0)
-  expect tally label "the entry took a share of life 0" ((← shares wA) == 2 && (← wA.life.get) == 0)
+  expect tally label "the entry took a share of life 0" ((← shares wA) == 2 && (← wA.life) == 0)
 
 def keptThenMoved (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   let label := "keptThenMoved"
@@ -132,7 +132,7 @@ def keptThenMoved (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   let (_, tokH, cycle?) ← (withWork res wA).withToken tokT.toList (enter := true)
   let (links, kept, life) ← tableView res wA.id (taskId tokH)
   expect tally label "no cycle" cycle?.isNone
-  expect tally label "the entry revived the record into life 1" ((← wA.life.get) == 1 && life == some 1)
+  expect tally label "the entry revived the record into life 1" ((← wA.life) == 1 && life == some 1)
   expect tally label "the links moved into life 1" (links == [(taskId tokH, taskId tokT)] && kept.isNone)
   expect tally label "the holder's share is life 1's work" (!(← workEnded res wA) && (← shares wA) == 1)
 
@@ -165,7 +165,7 @@ def cycleAfterMove (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   expect tally label "the holder's own section after its entry rejects it" cycle?.isSome
   expect tally label "the entry's share is given back" ((← shares wA) == 0)
   expect tally label "the moved links are gone" (links.isEmpty && kept.isNone)
-  expect tally label "the revived life ended with the share's release" ((← wA.life.get) == 2 && life == some 1)
+  expect tally label "the revived life ended with the share's release" ((← wA.life) == 2 && life == some 1)
 
 /--
 `C`'s task C2 joins `A`, and its edge into `A` counts while `C`'s creation runs. `A`'s creation reserves
@@ -188,7 +188,7 @@ def stackLives (tally : IO.Ref (Nat × Nat)) (label : String) (revive : Bool) :
     (withWork res wA).enterWork
     let (_, _, life) ← tableView res wA.id 0
     expect tally label "A's life ended and a lease revived it, whose work runs"
-      ((← wA.life.get) == 1 && life == some 1 && !(← workEnded res wA))
+      ((← wA.life) == 1 && life == some 1 && !(← workEnded res wA))
   let j2 ← join resB1 keyC [keyC, keyB, keyA]
   if let .error cycle := j2 then IO.println s!"     {label}: cycle {cycle}"
   return j2
@@ -211,7 +211,7 @@ def wrongInputs (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   let (_, tokH, cycle?) ← (withWork res wA).withToken [.task 999999] (enter := true)
   let (links, kept, _) ← tableView res wA.id (taskId tokH)
   expect tally label "a token of no task of this build is no hold" (cycle?.isNone && links.isEmpty && kept.isNone)
-  expect tally label "the entry still revives and enters" ((← wA.life.get) == 1 && (← shares wA) == 1)
+  expect tally label "the entry still revives and enters" ((← wA.life) == 1 && (← shares wA) == 1)
   let (_, token?, cycle?) ← res.withToken [.task 999999] (enter := true)
   expect tally label "outside every record: no token and no cycle" (token?.isNone && cycle?.isNone)
 
@@ -271,7 +271,7 @@ def keptLinkHold (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   res.leave wA
   let (_, kept, life) ← tableView res wA.id (taskId tokH)
   expect tally label "A's life ended and kept H's link to T"
-    (kept == some [taskId tokT] && life == some 0 && (← wA.life.get) == 1)
+    (kept == some [taskId tokT] && life == some 0 && (← wA.life) == 1)
   let tEnded ← match resT.scope with
     | .task cell => cell.done.get
     | _ => pure false
