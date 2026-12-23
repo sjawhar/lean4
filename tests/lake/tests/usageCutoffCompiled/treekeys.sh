@@ -1077,6 +1077,98 @@ tk_rr_off tk_rr_erased isErased
 tk_rr_off tk_rr_unfold isDeclToUnfold
 tk_rr_off tk_rr_letunfold isLetDeclToUnfold
 
+# The keyed readers that the audit of LINUX-4034's widened c-index scan found correct but untested, each run by a case:
+# a covered/uncovered pair (`_hit`: Z changes an entry the reader reads, and B compiles; `_other`: Z changes one it
+# cannot read, and B is kept), or a whole read (`_whole`: the reader reads the index whole, so B compiles on a change no
+# query of it meets). `tk_cov_define NAME KIND TACTIC GOAL Z0 Z1 [A-LINES] [PRE]`: B runs TACTIC on GOAL (`tk_b`, PRE
+# after its imports), A gets A-LINES, and Z holds Z0 in state 0 and Z1 in state 1.
+tk_cov_define() {
+  local c=tk_cov_$1 check zw=tk_z
+  # a decision on the reader's record: its selection (`read-tree`) or, for a whole read, the state (`read-states`)
+  case $2 in
+    hit) check='rd_built && tk_cov_site read-tree read-states' ;;
+    whole) check='rd_built && tk_cov_site read-states' ;;
+    other) check='tk_keep' ;;
+  esac
+  # a Z that changes an entry by a metaprogram imports Lean in both states
+  [[ "$5$6" != *run_meta* ]] || zw=tk_name_z
+  eval "${c}_s0() { rd_package; tk_a
+    [ -z $(printf '%q' "${7:-}") ] || printf '%s\n' $(printf '%q' "${7:-}") >> T/A.lean
+    $zw $(printf '%q' "$5"); tk_b $(printf '%q' "$3") $(printf '%q' "$4") $(printf '%q' "${8:-}"); }"
+  eval "${c}_s1() { $zw $(printf '%q' "$6"); }"
+  eval "${c}_c_check() { tk_reason; $check; }"
+}
+# RULE...: the decision rule of B's state-1 build is one of them (on a toolchain without the key, any)
+tk_cov_site() {
+  [ "${TREEKEYS_BASE:-}" = 1 ] && return 0
+  local r
+  r=$(rd_site rule)
+  [[ " $* " = *" $r "* ]] || { echo "SITE rule=$r, not one of: $*"; return 1; }
+}
+tk_cov_myQ='@[simp] theorem myQ_eq (n : Nat) : myQ n = n := rfl'
+tk_cov_myK='@[simp] theorem myK_d (x : Nat) : myK x 9 = x := rfl'
+tk_cov_grindK='@[grind =] theorem myK_g (x : Nat) : myK x 8 = x := rfl'
+# `simp [-x]` without autoUnfold: `Simp.Context.erase` asks `SimpTheorems.isLemma`, `isDeclToUnfold` and the equation
+# list of `myH` (B warns that `myH` has no `[simp]` attribute until Z gives it one). Z changes the entry by a
+# metaprogram: an attribute on `myH`, a name B resolved, would compile B through that name instead.
+tk_cov_define erase_hit hit 'simp [-myH]' 'myF (myG 3) = 3' '' 'run_meta Lean.Meta.simpExtension.add (.toUnfold `myH)'
+tk_cov_define erase_other other 'simp [-myH]' 'myF (myG 3) = 3' '' \
+  'run_meta Lean.Meta.simpExtension.add (.toUnfold `myK)'
+# `simpa` and `simpa using!` (`Simpa.evalSimpaCore`), the conv simp tactics and `simp_all?` read the simp set by key
+tk_cov_define simpa_hit hit simpa 'myQ 3 = 3' '' "$tk_cov_myQ"
+tk_cov_define simpa_other other simpa 'myQ 3 = 3' '' "$tk_cov_myK"
+tk_cov_define simpa_bang_hit hit 'simpa using! (rfl : (3 : Nat) = 3)' 'myQ 3 = 3' '' "$tk_cov_myQ"
+tk_cov_define simpa_bang_other other 'simpa using! (rfl : (3 : Nat) = 3)' 'myQ 3 = 3' '' "$tk_cov_myK"
+tk_cov_define conv_simp_hit hit 'conv => lhs; simp' 'myQ 3 = 3' '' "$tk_cov_myQ"
+tk_cov_define conv_simp_other other 'conv => lhs; simp' 'myQ 3 = 3' '' "$tk_cov_myK"
+tk_cov_define conv_simptrace_hit hit 'conv => lhs; simp?' 'myQ 3 = 3' '' "$tk_cov_myQ"
+tk_cov_define conv_dsimp_hit hit 'conv => lhs; dsimp' 'myQ 3 = 3' '' "$tk_cov_myQ"
+tk_cov_define conv_dsimp_other other 'conv => lhs; dsimp' 'myQ 3 = 3' '' "$tk_cov_myK"
+tk_cov_define conv_dsimptrace_hit hit 'conv => lhs; dsimp?' 'myQ 3 = 3' '' "$tk_cov_myQ"
+tk_cov_define simp_all_trace_hit hit 'simp_all?' 'myQ 3 = 3' '' "$tk_cov_myQ"
+tk_cov_define simp_all_trace_other other 'simp_all?' 'myQ 3 = 3' '' "$tk_cov_myK"
+# a simp set named in the call (`simp [seval]`): `Context.pushSimpTheorems` takes it from `SimpExtension.getTheorems`,
+# a whole read
+tk_cov_define simp_set_whole whole 'simp [seval]' 'myF (myG 3) = 3' '' \
+  '@[seval] theorem myK_s (x : Nat) : myK x 7 = x := rfl'
+# `lia` and `cutsat` read grind's and lia's sets by key (`Grind.getLiaExtensionsByKey`); a theorem is selected once the
+# symbol it is filed under is found, so each change is an equation filed under `gP`, which B's goal meets, or `gR`
+tk_cov_lia_gP='@[lia =] theorem gP_eq3 (n : Nat) : gP n = n := by unfold gP; rfl'
+tk_cov_lia_gR='@[lia =] theorem gR_eq3 (n : Nat) : gR n = n := by unfold gR; rfl'
+tk_cov_define lia_hit hit lia 'gP 3 ≤ 3' '' "$tk_cov_lia_gP"
+tk_cov_define lia_other other lia 'gP 3 ≤ 3' '' "$tk_cov_lia_gR"
+tk_cov_define cutsat_hit hit cutsat 'gP 3 ≤ 3' '' "$tk_cov_lia_gP"
+tk_cov_define cutsat_other other cutsat 'gP 3 ≤ 3' '' "$tk_cov_lia_gR"
+# grind's name readers: `grind [-x]` asks `Theorems.contains` (`Params.containsEMatch`, `isInjectiveTheorem`), and for
+# a type `CasesTypes.contains`. The hit removes Z's attribute on A's `x`; the keep half adds a `funCC` entry for `gR`,
+# which B's grind never applies, by a metaprogram: a new attribute or declaration in Z compiles B through the names it
+# resolved, which the name-lookup key decides, not this one.
+tk_cov_define grind_erase_hit hit 'grind [-gP_eq]' 'gP 3 = 3' 'attribute [grind =] gP_eq' '' \
+  'theorem gP_eq (n : Nat) : gP n = n := by unfold gP; rfl'
+tk_cov_define grind_erase_other other 'grind [-gP_eq]' 'gP 3 = 3' 'attribute [grind =] gP_eq' \
+  $'attribute [grind =] gP_eq\nrun_meta Lean.Meta.Grind.grindExt.add (.funCC `gR)' \
+  'theorem gP_eq (n : Nat) : gP n = n := by unfold gP; rfl'
+tk_cov_define grind_erasecases_hit hit 'grind [-Col]' '∀ c : Col, c = .red ∨ c = .blue' 'attribute [grind cases] Col' ''
+tk_cov_define grind_erasecases_other other 'grind [-Col]' '∀ c : Col, c = .red ∨ c = .blue' \
+  'attribute [grind cases] Col' $'attribute [grind cases] Col\nrun_meta Lean.Meta.Grind.grindExt.add (.funCC `gR)'
+# `hasFunCCModifier`, asked of each function grind applies (Z's entry by a metaprogram: an attribute on `myK`, a name B
+# resolved, would compile B through that name), and `isExtTheorem`, asked of each extensionality theorem of a type whose
+# equality grind meets
+tk_cov_define grind_funcc_hit hit grind 'myK 1 2 = 1' '' 'run_meta Lean.Meta.Grind.grindExt.add (.funCC `myK)'
+tk_cov_define grind_funcc_other other grind 'myK 1 2 = 1' '' 'run_meta Lean.Meta.Grind.grindExt.add (.funCC `gR)'
+tk_cov_ext=$'@[ext] structure PE where\n  a : Nat\n  b : Nat\n@[ext] structure PF where\n  a : Nat'
+tk_cov_define grind_ext_hit hit grind '∀ p q : PE, p.a = q.a → p.b = q.b → p = q' '' 'attribute [grind ext] PE.ext' \
+  "$tk_cov_ext"
+tk_cov_define grind_ext_other other grind '∀ p q : PE, p.a = q.a → p.b = q.b → p = q' '' \
+  'attribute [grind ext] PF.ext' "$tk_cov_ext"
+# `bv_decide?` (`BVDecide.evalBvTraceTactic`) reads grind's parameters by key and their norm simp set whole
+tk_cov_define bvdecide_trace_hit hit 'bv_decide?' '∀ x : BitVec 8, x &&& 0 = 0' '' \
+  '@[grind norm] theorem gR_norm (n : Nat) : gR n = n := by unfold gR; rfl' '' 'import Std.Tactic.BVDecide'
+tk_cov_define bvdecide_trace_other other 'bv_decide?' '∀ x : BitVec 8, x &&& 0 = 0' '' \
+  '@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl' '' 'import Std.Tactic.BVDecide'
+# `grind?` reads the grind set whole (`Elab.Tactic.mkGrindParams`, `byKey := false`)
+tk_cov_define grind_trace_whole whole 'grind?' '(1 : Nat) + 1 = 2' '' "$tk_cov_grindK"
+
 # c-index (6), SIFT: each key's keep case with that key in the release's default set, which a test extends through
 # LAKE_USAGE_KEYS_DEFAULT_OFF_TEST (`Facts.defaultOff`), not through LAKE_USAGE_KEYS_OFF: `decide` reads the key whole,
 # so B compiles again, the site's cause is `default-off` and the reason names the default set (`tk_dflt_simp` from
