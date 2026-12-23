@@ -95,10 +95,11 @@ it, made absolute against the working directory (for an entry of a name that is 
 `chdir`, and `system` for a query of the machine's state, named by the Lean function that makes it); the phases (the
 header's import, `h`, compile-time code, `c`; the header phase is the import loader's own work, once, in
 `Lean.importModules`); the object's state as the operation found it (`absent`, or its kind, size, and modification and
-status-change times; for `readdir`, the names the listing returned); the identity (device, inode) of the object it
-reached, from the descriptor where the operation opened one, empty if it failed; and whether this process allocated the
-object (`create` and `mktemp` only: the operation found the name absent and made it; a write, an append or a save of
-module data over a name that holds an object is a `create` that allocated nothing). Every primitive that opens, reads,
+status-change times; for `readdir`, the names the listing returned; `varied` if two observations of the entry that
+allocated nothing found different states); the identity (device, inode) of the object it reached, from the descriptor
+where the operation opened one, empty if it failed; and whether this process allocated the object (`create` and
+`mktemp` only: the operation found the name absent and made it; a write, an append or a save of module data over a name
+that holds an object is a `create` that allocated nothing). Every primitive that opens, reads,
 stats, lists, loads, creates, removes, moves, links, changes the rights of or changes into a path for Lean code, or
 queries the machine's state, records its operation through `lean_io_record_observe` or `lean_io_record_name`. Lake
 decides from the record whether the compile gets a key (`Lake.ModuleReads`). The runtime records nothing until
@@ -115,7 +116,10 @@ struct read_record_key {
     }
 };
 struct read_record_entry {
-    std::string state;    // the object's state as the operation found it
+    // The object's state as the operation found it; `varied` when two observations of the entry found different states
+    // (two listings of one directory that returned different names), except an allocation's, whose state is the one
+    // it made
+    std::string state;
     bool header = false;  // made by the header's import
     bool code = false;    // made by compile-time code
     bool created = false; // the operation allocated the object
@@ -291,6 +295,7 @@ static void record_entry(std::string spelling, char const * op, struct stat cons
         auto r = read_record().emplace(std::move(k), read_record_entry());
         read_record_entry & e = r.first->second;
         if (r.second) e.state = std::move(s);
+        else if (!e.created && !created && e.state != s) e.state = "varied";
         if (header) e.header = true; else e.code = true;
         if (created) e.created = true;
     }

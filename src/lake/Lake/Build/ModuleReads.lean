@@ -359,7 +359,8 @@ observation is, in this order:
   bytes of the action's input digests. A spelling is compared lexically (`normalizePath`): a handed file is keyed only
   by its own name. A `readdir` of exactly an `input_dir` the library needs is keyed if it returned the names of every
   entry that the key holds (`ReadInputs.listings`), and a failed one if the key holds that the directory did not
-  exist; any other listing is not keyed.
+  exist; any other listing is not keyed, among them one whose state is `varied` (two listings of the directory that
+  returned different names).
   The source is never keyed here: a compile-time read of it as bytes sees line endings, which Lake's source hash leaves
   out.
 * else, it leaves the compile with no key; `first?` names the first such observation. So does any operation this rule
