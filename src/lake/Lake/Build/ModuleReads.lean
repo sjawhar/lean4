@@ -531,8 +531,9 @@ verdict on it (`full`) with its verdict on the record the writer writes from tho
 two verdicts are equal (`ReadVerdict`: the record, the changed file and the files to compare); `bad`, how many of the
 observations the writer leaves out are not ones Lake keys by the toolchain the record names (an operation of
 `Lean.ReadRecord.toolchainKeyedOps` that allocated nothing, whose spelling, normalized, is under the record's `sysroot`
-or `libDir` and whose real path is under their real paths) nor, on the build service, a header load of an import
-artifact the request handed (`Lean.ReadRecord.keyedAsHanded`, which the writer applies there, `lean --reads-handed`),
+or `libDir` and whose real path is under that same directory's real path, `Lean.ReadRecord.underToolchain`) nor, on the
+build service, a header load of an import artifact the request handed (`Lean.ReadRecord.keyedAsHanded`, which the
+writer applies there, `lean --reads-handed`),
 with the first of them; the record's entries and bytes, kept and left out, how many of those left out are handed loads
 (`droppedHanded`), and the fields the written record lists in `filtered`. The writer's planted defect
 (`LEAN_READ_RECORD_PLANT`) applies to the record compared, as it does to the record written.
@@ -559,16 +560,18 @@ def checkRecordFilter (kind : String) (j : Json) (inp : ReadInputs) (full : Read
         i := i + 1
         continue
     dropped := dropped.push e
-  let roots := #[str "sysroot", str "libDir"].filterMap fun d => normalizePath (FilePath.mk d)
+  -- Each of the record's directories with its own real path: an observation is in the toolchain only if its spelling
+  -- and its real path are under the same one (`Lean.ReadRecord.underToolchain`)
+  let roots ← Lean.ReadRecord.toolchainRoots (str "sysroot") (str "libDir")
   let real (p : String) : IO (Option String) := do
     return (← (IO.FS.realPath (FilePath.mk p)).toBaseIO).toOption.bind normalizePath
-  let realRoots ← #[str "sysroot", str "libDir"].filterMapM real
   let bad ← dropped.filterM fun e => do
     if service && Lean.ReadRecord.keyedAsHanded importNames e then return false
     let keyedOp := e[6]! != "1" && Lean.ReadRecord.toolchainKeyedOps.contains e[1]!
-    let spelled := (normalizePath (FilePath.mk e[0]!)).any fun p => roots.any (isUnder · p)
-    let inToolchain := (← real e[0]!).any fun r => realRoots.any (isUnder · r)
-    return !(keyedOp && spelled && inToolchain)
+    let inToolchain := match normalizePath (FilePath.mk e[0]!), ← real e[0]! with
+      | some p, some r => Lean.ReadRecord.underToolchain roots p r
+      | _, _ => false
+    return !(keyedOp && inToolchain)
   let same := full.reads == v.reads && full.changed? == v.changed? && full.rehash == v.rehash
   let line := Json.compress <| Json.mkObj [("kind", Lean.toJson kind), ("same", Lean.toJson same),
     ("bad", Lean.toJson bad.size), ("firstBad", Lean.toJson (bad[0]?.map fun e => (e[0]!, e[1]!))),
