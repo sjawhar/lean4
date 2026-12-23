@@ -796,6 +796,9 @@ public structure LogLine where
   watch : WatchLine := {}
   exit : Nat
   ms : Nat
+  /-- Each process that the client retired before this build: its entry, its process, the signal sent and why
+  (`retire`). -/
+  retired : Array Json := #[]
 
 public def LogLine.toJson (l : LogLine) : Json :=
   Json.mkObj <| [
@@ -808,6 +811,7 @@ public def LogLine.toJson (l : LogLine) : Json :=
     ("handover", Lean.toJson (l.handoverImports?.map fun _ => "configImport")),
     ("handoverImports", Lean.toJson l.handoverImports?), ("missedHandover", Lean.toJson l.missedHandover),
     ("peakKiB", Lean.toJson l.peakKiB?)] ++ l.watch.toJsonFields ++
-    [("exit", Lean.toJson l.exit), ("ms", Lean.toJson l.ms)]
+    [("exit", Lean.toJson l.exit), ("ms", Lean.toJson l.ms)] ++
+    (if l.retired.isEmpty then [] else [("retired", Json.arr l.retired)])
 
 end Lake.Resident

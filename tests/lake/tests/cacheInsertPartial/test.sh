@@ -130,9 +130,11 @@ test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
 # retires that process before the build. The cache is emptied after that `--no-build`, so that the
 # build below writes the entry into an empty cache, as without the resident process. The process may
 # not exit at the pod's memory share between the two builds (`LAKE_RESIDENT_MEMORY_SHARE=100`), which
-# a loaded machine can reach. A handover to a new process before the load is the one way the build
-# may then run in another process: that attempt did not collide, and the section starts again, three
-# times at most; any other new process fails the test with the build's line and the old one's state.
+# a loaded machine can reach. The build may then run in another process only after a handover to a new
+# process before the load, or where the build's client retired that process because its Lake build
+# changed in place or its key differs (the line's `retired` names the cause); that attempt did not
+# collide, and the section starts again, three times at most; any other new process fails the test
+# with the build's line and the old one's state.
 (
   source ../../resident-lib.sh
   resident_setup
@@ -164,12 +166,15 @@ test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
     why="the build ran in Lake process $ran, not the planted name's $builder (alive: $(kill -0 "$builder" \
       2>/dev/null && echo yes || echo no)); its line: $line; the --no-build's lines: $warm_line; exit decisions: \
       $(cat planted-idle.log 2>/dev/null || true); exit statuses: $statuses"
-    jq -se 'any(.[]; .handover == "configImport")' <<<"$line" >/dev/null ||
-      fail "attempt $attempt: $why, with no handover"
-    echo "attempt $attempt: $why, after a handover"
+    jq -se --argjson b "$builder" 'any(.[]; .handover == "configImport" or
+      any(.retired[]?; .server.pid == $b and (.why == "lake-build-changed" or .why == "other-key")))' \
+      <<<"$line" >/dev/null ||
+      fail "attempt $attempt: $why, with no handover and no retire for a changed Lake build or key"
+    echo "attempt $attempt: $why, after a handover or such a retire"
   done
   [ "$ran" = "$builder" ] ||
-    fail "the build ran in another Lake process than the planted name's after a handover in each of 3 attempts"
+    fail "the build ran in another Lake process than the planted name's after a handover or such a retire" \
+      "in each of 3 attempts"
   test_exp $rc = 0
   for n in $(seq 0 4095); do
     read -r text < "$PLANTED.$n.tmp" && [ "$text" = planted ] || fail "$PLANTED.$n.tmp no longer reads planted"

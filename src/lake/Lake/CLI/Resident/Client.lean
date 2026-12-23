@@ -69,6 +69,8 @@ structure Run where
   args : List String
   /-- Where an old process handed the build over before its load (`configImport`): its imports then. -/
   handoverImports? : Option Nat := none
+  /-- Each process that this client retired before its build, with why (`retire`), for its log lines. -/
+  retired : IO.Ref (Array Json)
 
 /-- The fields of a resident build's `exit` frame that its line gives. -/
 structure ExitFields where
@@ -86,6 +88,11 @@ def ExitFields.ofJson (json : Json) : ExitFields where
   peakKiB? := (json.getObjValAs? Nat "peakKiB").toOption
   watch := WatchLine.ofJson json
 
+/-- The log line's `retired` field, where the client retired a process (`retire`). -/
+def retiredField (retired : IO.Ref (Array Json)) : BaseIO (List (String × Json)) := do
+  let notes ← retired.get
+  return if notes.isEmpty then [] else [("retired", Json.arr notes)]
+
 /-- Appends the build's line to the client log. -/
 def Run.write (r : Run) (handled : String) (builderPid : Nat) (reason? : Option String) (exit : Nat)
     (newProcess : Bool := false) (fields : ExitFields := {}) : BaseIO Unit := do
@@ -95,19 +102,19 @@ def Run.write (r : Run) (handled : String) (builderPid : Nat) (reason? : Option 
     atMs := r.atMs, clientPid := r.pid, workspace := r.workspace, args := r.args, handled, builderPid
     reason?, newProcess, reloaded := fields.reloaded, configImports := fields.configImports
     handoverImports? := r.handoverImports?, missedHandover := fields.missedHandover, peakKiB? := fields.peakKiB?
-    watch := fields.watch, exit, ms
+    watch := fields.watch, exit, ms, retired := ← r.retired.get
   }
 
 /-- Appends the start line of a build that a resident process will run, before sending `build`. -/
 def Run.writeStart (r : Run) (builderPid : Nat) (newProcess : Bool) : BaseIO Unit := do
   let some log := r.settings.logFile? r.dir? | return
-  appendLogLine log <| Json.mkObj [
+  appendLogLine log <| Json.mkObj <| [
     ("phase", Json.str "start"), ("at", Lean.toJson (← wallMs)), ("clientPid", Lean.toJson r.pid),
     ("clientStartTime", Lean.toJson (r.startTime?.getD 0)),
     ("workspace", Json.str r.workspace), ("args", Json.arr (r.args.toArray.map Json.str)),
     ("handled", Json.str "resident"), ("builderPid", Lean.toJson builderPid),
     ("newProcess", Lean.toJson newProcess)
-  ]
+  ] ++ (← retiredField r.retired)
 
 /-- Builds in this process, as Lake does with the resident process off, for `reason`: its line is
 written when the build ends, also where it ends the process (`BuildExit.client`). -/
@@ -133,6 +140,8 @@ structure Ctx where
   me : ProcId
   exe : String
   pushShell : FilePath
+  /-- `Run.retired`. -/
+  retired : IO.Ref (Array Json)
 
 /-- The answer of a process to a `hello`. -/
 inductive Hello
@@ -253,13 +262,27 @@ def readyRecord? (e : PodRecord) : BaseIO (Option Record) := do
   unless ← lockHeld e.pfx do return none
   return some rec
 
-/-- Marks the entry of `e` `retiring` under `pod.lock`, and sends its processes `sig?` (`PodRecord.stop`). -/
-def retire (root : FilePath) (e : PodRecord) (sig? : Option String) : IO PodRecord := do
+/-- Marks the entry of `e` `retiring` under `pod.lock`, sends its processes `sig?` (`PodRecord.stop`), and notes for
+the client's log line the entry, its process and `why`, with `detail`. -/
+def retire (ctx : Ctx) (e : PodRecord) (sig? : Option String) (why : String) (detail : List (String × Json) := []) :
+    IO PodRecord := do
+  let root := ctx.podRoot
   let cur := (← readPodRecord? root e.id).getD e
   let e := {cur with phase := "retiring"}
   writePodRecord root e.id e.toJson
+  ctx.retired.modify (·.push <| Json.mkObj <| [("id", Json.str e.id), ("why", Json.str why),
+    ("server", e.server?.elim Json.null (·.toJson)), ("signal", Lean.toJson sig?)] ++ detail)
   if let some sig := sig? then e.stop sig
   return e
+
+/-- The files of the Lake build whose identity the process's record and the client read differently, each with both
+identities (`null` where the client found none), for the log line of a retire for a changed Lake build. -/
+def lakeBuildChanges (recorded current : Array LakeBuildFile) : Json :=
+  Json.arr <| recorded.filterMap fun f =>
+    let now? := (current.find? (·.path == f.path)).map (·.id)
+    if now? == some f.id then none
+    else some <| Json.mkObj [("path", Json.str f.path), ("process", Json.mkObj f.id.toJsonFields),
+      ("client", fileIdJson now?)]
 
 /-- Waits up to `ms` milliseconds until every process of entry `e` has exited (`PodRecord.gone`). -/
 def awaitGone (e : PodRecord) (ms : Nat) : BaseIO Bool := do
@@ -416,7 +439,7 @@ def finishStart (ctx : Ctx) (shell : StartShell) (e : PodRecord) : IO Route := d
   let (route?, e) ← withPodLock root do
     if let some rec := ready? then
       if let some route ← admit ctx e rec true then return (some route, e)
-    return (none, ← retire root e none)
+    return (none, ← retire ctx e none "start-failed")
   if let some route := route? then return route
   -- The shell is this client's child until `exited` says so: its pid names nothing else
   unless ← shell.exited do shell.kill
@@ -432,7 +455,6 @@ is left alone; another client's start is awaited; a process of another key, or o
 answer, is retired; else the client says `hello`.
 -/
 def sameWorkspace (ctx : Ctx) (e : PodRecord) : IO Step := do
-  let root := ctx.podRoot
   if e.phase == "retiring" then return .awaitExit #[e]
   if e.lakeBuild.map (·.path) != ctx.lakeBuild.map (·.path) then return .done (.here "other-lake-build")
   if e.phase == "reserved" then
@@ -440,24 +462,28 @@ def sameWorkspace (ctx : Ctx) (e : PodRecord) : IO Step := do
     if sameKey && !(← e.client.runs) then
       if let some rec ← readyRecord? e then
         if let some route ← admit ctx e rec false then return .done route
-        return .awaitExit #[← retire root e (some "9")]
+        return .awaitExit #[← retire ctx e (some "9") "start-unadmitted"]
     return .awaitReady e sameKey
   -- A process that ends removes its record first; one whose private files are gone ends by itself
-  let some rec ← readRecord? e.pfx | return .awaitExit #[← retire root e none]
-  unless ← lockHeld e.pfx do return .awaitExit #[← retire root e none]
+  let some rec ← readRecord? e.pfx | return .awaitExit #[← retire ctx e none "record-gone"]
+  unless ← lockHeld e.pfx do return .awaitExit #[← retire ctx e none "lock-free"]
   if rec.format != format then return .done (.here "unreachable")
   if rec.lakeBuild.map (·.path) != ctx.lakeBuild.map (·.path) then return .done (.here "other-lake-build")
-  if rec.lakeBuild != ctx.lakeBuild || rec.keyHash != ctx.keyHash then
-    -- Another key, or a Lake build changed in place: the process exits once its build ends
-    return .awaitExit #[← retire root e (some "15")]
+  if rec.lakeBuild != ctx.lakeBuild then
+    -- A Lake build changed in place: the process exits once its build ends
+    return .awaitExit #[← retire ctx e (some "15") "lake-build-changed"
+      [("changed", lakeBuildChanges rec.lakeBuild ctx.lakeBuild)]]
+  if rec.keyHash != ctx.keyHash then
+    return .awaitExit #[← retire ctx e (some "15") "other-key"
+      [("processKeyHash", Json.str rec.keyHash), ("clientKeyHash", Json.str ctx.keyHash)]]
   match ← hello ctx rec with
   | .welcome conn pid => return .done (.resident conn pid rec.startTime e.pfx false)
-  | .mismatch => return .awaitExit #[← retire root e (some "15")]
+  | .mismatch => return .awaitExit #[← retire ctx e (some "15") "mismatch"]
   -- It runs and holds its lock but does not answer: a `SIGKILL` would end the build of another
   -- client that it may run
   | .noAnswer =>
     let sig? := if (← buildsNothing e) then some "9" else none
-    return .awaitExit #[← retire root e sig?]
+    return .awaitExit #[← retire ctx e sig? "no-answer"]
 
 /--
 The look at the pod registry under `pod.lock`. A reservation before its deadline, an admitted
@@ -486,7 +512,8 @@ def survey (ctx : Ctx) : IO Step := do
       else if e.phase == "retiring" then
         live := live.push e
       else
-        waits := waits.push (← retire root e (if e.phase == "reserved" then some "9" else none))
+        let (sig?, why) := if e.phase == "reserved" then (some "9", "start-expired") else (none, "server-gone")
+        waits := waits.push (← retire ctx e sig? why)
   unless waits.isEmpty do return .awaitExit waits
   if let some e := live.find? (·.workspace == ctx.workspace) then
     return ← sameWorkspace ctx e
@@ -502,7 +529,7 @@ def survey (ctx : Ctx) : IO Step := do
   let need := taken + 1 - ctx.settings.podMax
   if idle.size < need then return .done (.here "pod-busy")
   let victims := (idle.qsort (fun a b => a.2 < b.2)).extract 0 need
-  return .evict (← victims.mapM fun (v, _) => retire root v (some "15"))
+  return .evict (← victims.mapM fun (v, _) => retire ctx v (some "15") "evicted")
 
 /-- Whether `e` is an entry of the client's workspace whose process runs and says it builds. -/
 def buildsHere (ctx : Ctx) (e : PodRecord) : BaseIO Bool := do
@@ -524,7 +551,7 @@ def connect (settings : Settings) (opts : ClientOptions) (run : Run) : IO Route 
   let ctx : Ctx := {
     settings, dir, podRoot := pdir, secretRoot := ← secretRoot, workspace := run.workspace, key, keyHash := key.hash
     lakeBuild := ← lakeBuildFiles, me := {pid := run.pid, startTime}
-    exe := (← IO.FS.realPath (← IO.appPath)).toString, pushShell := opts.pushShell
+    exe := (← IO.FS.realPath (← IO.appPath)).toString, pushShell := opts.pushShell, retired := run.retired
   }
   -- A client that waits for its workspace's process to end a build prints, once, the line of a fresh
   -- Lake that waits for that build's lock. The process holds the lock only while the build runs: its
@@ -629,7 +656,7 @@ public def client (args : List String) (opts? : Except String ClientOptions) (bu
     | .error _ => (cwd?.map (·.toString)).getD ""
   let run : Run := {
     settings, args, atMs := ← wallMs, started := ← IO.monoMsNow, pid := ← selfPid
-    workspace, dir? := ← resolveDir settings.dir
+    workspace, dir? := ← resolveDir settings.dir, retired := ← IO.mkRef #[]
   }
   unless settings.on do return ← run.buildHere "off" buildHere
   if (← IO.getEnv "LAKE_RESIDENT_SERVER").isSome then return ← run.buildHere "inside-resident" buildHere

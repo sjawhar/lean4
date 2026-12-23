@@ -909,6 +909,7 @@ case_envChangeWhileBusy() {
   done
   test_cmd kill -0 "$OLD_BUILDER"
   test_exp ! -e observed
+  test_cmd poll 30 retiring_here
   touch go
   collect "$first_client"
   want_exit 0
@@ -919,6 +920,53 @@ case_envChangeWhileBusy() {
   RB_PID=$second_client
   new_builder
   test_exp "$(head -n 1 observed)" = two
+  retired_by "$second_client" "$OLD_BUILDER" '.why == "other-key" and .signal == "15"
+    and .processKeyHash != .clientKeyHash'
+}
+
+# retiring_here: the pod registry's entry of this case's workspace reads `retiring`: a client has retired its process
+retiring_here() {
+  jq -se --arg w "$(pwd -P)" 'any(.[]; .workspace == $w and .phase == "retiring")' \
+    "$LAKE_RESIDENT_POD_DIR"/pod/*.json >/dev/null 2>&1
+}
+
+# retired_by CLIENT PID TEST: a log line of client CLIENT notes its retire of process PID, and that note satisfies the
+# jq condition TEST
+retired_by() {
+  jq -se --argjson c "$1" --argjson p "$2" \
+    "any(.[]; .clientPid == \$c and any(.retired[]?; .server.pid == \$p and ($3)))" "$RLOG" >/dev/null ||
+    fail "$CASE: no line of client $1 notes its retire of process $2 with $3:" \
+      "$(jq -c --argjson c "$1" 'select(.clientPid == $c)' "$RLOG")"
+}
+
+# building + a Lake build changed in place (the executable's identity): the next client retires the process with
+# SIGTERM and notes why, with the changed file's identity in the process's record and as the client read it; the first
+# build ends in that process, and the next client builds in a new one.
+case_lakeBuildChangeWhileBusy() {
+  resident_on || return 0
+  enter lakeBuildChangeWhileBusy
+  LAKE=$WORK/lake-a/bin/lake
+  start_build -- hold
+  first_client=$RB_PID
+  test_cmd poll 60 test -f started
+  OLD_BUILDER=$(jq -r --argjson p "$first_client" 'select(.clientPid == $p and .phase == "start") | .builderPid' \
+    "$RLOG")
+  test_exp -n "$OLD_BUILDER"
+  touch "$WORK/lake-a/bin/lake"
+  start_build -- observe
+  second_client=$RB_PID
+  test_cmd poll 30 retiring_here
+  touch go
+  collect "$first_client"
+  want_exit 0
+  test_exp "$(builder_of "$first_client")" = "$OLD_BUILDER"
+  collect "$second_client"
+  LAKE=$ORIGINAL_LAKE
+  want_exit 0
+  RB_PID=$second_client
+  new_builder
+  retired_by "$second_client" "$OLD_BUILDER" '.why == "lake-build-changed" and .signal == "15"
+    and any(.changed[]; (.path | endswith("/lake-a/bin/lake")) and .process != .client and .client != null)'
 }
 
 # not_admitted ENTRY: the pod entry file ENTRY is gone, or its phase is not `admitted`
@@ -1031,6 +1079,7 @@ run_cases otherLakeBuild lakeBuildChangeRace lakeBuildChange \
   newArray fetchedLakefile headerChanged twoArrays \
   loadInputs-git-head loadInputs-git-localChanges loadInputs-git-remoteUrl loadInputs-git-subDir \
   lakeEnvBuildOnly lakefileChange manifestChange toolchainChange lakefileChange-toml envChangeWhileBusy \
+  lakeBuildChangeWhileBusy \
   stoppedBeforeBuild formatMismatch optionChange reconfigure offSetting
 
 if [ -n "$ONLY_CASE" ] && [ "$RAN_CASES" = 0 ]; then fail "RESIDENT_KEY_CASES names no case of this test: $ONLY_CASE"; fi
