@@ -1212,7 +1212,8 @@ def treeQueryVisiting (s : TreeQuerySet) (entries : Array TreeEntry) (fixed : Ar
 
 /-- The usage writer's self-check of the rule `rule` (the writer passes `treeSelectedByQueries`) against what retrieval
 returned: the modules of `modules`, the closure's, that hold an entry of trie `trie` of `ext` named by a hash in
-`returned` (`Lean.noteTreeReturned`), for each such name of which the recorded queries select no closure entry of the
+`returned` (`Lean.noteTreeReturned`; a simp theorem's name with its orientation, `Meta.Origin.returnedId`, which a simp
+entry's names hold beside its name), for each such name of which the recorded queries select no closure entry of the
 trie. A returned entry the rule does not select means the record missed a query: the writer then records the extension
 whole and lists the miss (`uncovered`). Sorted, each module once. -/
 def treeUncovered (rule : TreeQueryIndex → TreeKind → TreeEntry → Bool) (idx : TreeQueryIndex) (ext : Name)

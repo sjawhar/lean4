@@ -627,7 +627,7 @@ def getMatchingSimpTheorems (e : Expr) : SimpM (Array (SimpTheorem × Nat)) := d
     for (tree, trie) in [(thms.pre, (0 : UInt64)), (thms.post, 1)] do
       let usageTree := if off then 0 else usageTreeId thms.usageTree trie
       for (thm, n) in ← withSimpIndexConfig <| tree.getMatchWithExtraIn e usageTree do
-        let thm := noteTreeReturned usageTree thm.origin.key thm
+        let thm := noteOriginReturned usageTree thm.origin thm
         let erased := thms.erased.contains thm.origin
         unless (if off then erased else noteTreeName thm.origin.key erased) do
           out := out.push (thm, n)

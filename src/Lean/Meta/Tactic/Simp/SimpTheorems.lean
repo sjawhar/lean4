@@ -104,6 +104,19 @@ def Origin.converse : Origin → Option Origin
   | .decl declName phase inv => some (.decl declName phase (not inv))
   | _ => none
 
+/-- The identity under which the usage writer's own check takes a simp theorem that a retrieval returned
+(`noteOriginReturned`) for an imported entry (`ModuleUsage.treeUncovered`, which matches it against the entry's names,
+`simpEntryKeys`): the hash of its origin's key mixed with its orientation. A theorem that a module adds in the converse
+orientation of an imported entry (`simp [← thm]`) has that entry's name, and is never taken for it, nor the reverse
+(LINUX-4034). -/
+def Origin.returnedId (o : Origin) : UInt64 :=
+  mixHash (hash o.key) (match o with | .decl _ _ true => 2 | _ => 1)
+
+/-- Records that a retrieval on the tree `tree` returned the theorem of origin `o`, by its identity (`returnedId`), for
+the usage writer's own check (`noteTreeReturnedId`); nothing for `tree = 0`. -/
+@[inline] def noteOriginReturned {α : Type _} (tree : UInt64) (o : Origin) (x : α) : α :=
+  noteTreeReturnedId tree o.returnedId x
+
 instance : BEq Origin where
   beq a b := match a, b with
     | .decl declName₁ _ inv₁, .decl declName₂ _ inv₂ =>
@@ -752,7 +765,7 @@ private unsafe def simpEntryKeysUnsafe (e : EnvExtensionEntry) : Option ModuleUs
   | .global (.thm t) => some {
       bucket := (t.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket
       path := t.keys.map (·.usageCode)
-      names := #[hash t.origin.key]
+      names := #[hash t.origin.key, t.origin.returnedId]
       tree := if t.post then 1 else 0 }
   | .global (.toUnfold n) => some { bucket := ModuleUsage.treeNoBucket, path := #[], names := #[hash n] }
   | .global (.toUnfoldThms n thms) =>
