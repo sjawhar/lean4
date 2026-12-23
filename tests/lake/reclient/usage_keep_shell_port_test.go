@@ -185,17 +185,6 @@ func usagePortTargets(t *testing.T, calls []nativeRouteCall, want ...string) {
 }
 
 func TestOrdinaryWriterPushesAliasForKeptServiceCompile(t *testing.T) {
-	c := startCachePolicyCase(t)
-	root := usagePortChain(t)
-	_, seedRows := usagePortBuild(t, c, root, true, nil, "+P.B")
-	usagePortRows(t, seedRows, map[string]string{"P.A": "executed", "P.B": "executed"})
-	stem := usagePortStem(root, "P.B")
-	before := usagePortTraceAt(t, root, "P.B")
-	_, compiled := usagePortKey(t, usagePortPacked(t, stem, c.fake.CAS.Get)["k"])
-	if compiled != before.DepHash {
-		t.Fatalf("initial key input = %s, want compile input %s", compiled, before.DepHash)
-	}
-	old := integrityRead(t, stem+".olean")
 	var mu sync.Mutex
 	objects := map[string][]byte{}
 	bucket := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -222,7 +211,95 @@ artifactEndpoint = %q
 revisionEndpoint = %q
 `, bucket.URL+"/a", bucket.URL+"/r")), 0644))
 	flags := []string{"LAKE_CONFIG=" + config, "LAKE_REMOTE_CACHE=test", "LAKE_REMOTE_CACHE_QUEUE=true",
-		"LAKE_REMOTE_CACHE_ALIASES=true", "LAKE_REMOTE_CACHE_CLAIMS=false", "LAKE_CACHE_KEY=mock:key"}
+		"LAKE_REMOTE_CACHE_ALIASES=true", "LAKE_REMOTE_CACHE_CLAIMS=false", "LAKE_CACHE_KEY=mock:key",
+		"LAKE_USAGE_CUTOFF_KEEP=true", "LAKE_REMOTE_EXEC_SKIP_CACHE=1"}
+	for _, arm := range []struct {
+		name    string
+		service bool
+	}{{"service-keeps", true}, {"offline-compiles", false}} {
+		t.Run(arm.name, func(t *testing.T) {
+			c := startCachePolicyCase(t)
+			calls := observeNativeRoute(c, nil)
+			root := usagePortChain(t)
+			_, seedRows := usagePortBuild(t, c, root, true, flags, "+P.B")
+			usagePortRows(t, seedRows, map[string]string{"P.A": "executed", "P.B": "executed"})
+			stem := usagePortStem(root, "P.B")
+			seed := usagePortTraceAt(t, root, "P.B")
+			usagePortRowRecord(t, seedRows["P.B"], seed.Remote)
+			oldOlean, oldPack := integrityRead(t, stem+".olean"), integrityRead(t, stem+".usepack")
+			_, compiled := usagePortKey(t, usagePortPacked(t, stem, c.fake.CAS.Get)["k"])
+			if compiled != seed.DepHash {
+				t.Fatalf("seed key input = %s, want %s", compiled, seed.DepHash)
+			}
+			queue := filepath.Join(c.cache, "push.jsonl")
+			integrityAbsent(t, queue)
+			nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), usagePortA+usagePortUnused, 0644)
+			start := len(calls())
+			out, rows := usagePortBuild(t, c, root, arm.service, flags, "+P.B")
+			after := usagePortTraceAt(t, root, "P.B")
+			if after.DepHash == compiled {
+				t.Fatalf("dependency edit did not change B's input:\n%s", out)
+			}
+			if arm.service {
+				usagePortTargets(t, calls()[start:], "src/P/A.lean")
+				usagePortRows(t, rows, map[string]string{"P.A": "executed", "P.B": "kept"})
+				usagePortRowRecord(t, rows["P.B"], seed.Remote)
+				if !strings.Contains(out, "Replayed P.B") || strings.Count(out, usagePortMarker+"1") != 1 ||
+					!reflect.DeepEqual(after.Remote, seed.Remote) {
+					t.Fatalf("service keep lost the original compile or diagnostic: %+v\n%s", after, out)
+				}
+				integrityEqual(t, stem+".olean", oldOlean)
+				integrityEqual(t, stem+".usepack", oldPack)
+				// Service keeps publish a local cache mapping, not a shared bucket alias.
+				mapping := usagePortRead[usagePortMapping](t, filepath.Join(c.cache, "outputs", usagePortPackage, after.DepHash+".json"))
+				if mapping.Data["p"] == nil || !reflect.DeepEqual(mapping.Remote, seed.Remote) {
+					t.Fatalf("kept mapping lost its pack or service provenance: %+v", mapping)
+				}
+				integrityAbsent(t, queue)
+				return
+			}
+			usagePortTargets(t, calls()[start:])
+			if !strings.Contains(out, "not fetched from the build service") || !strings.Contains(out, "Built P.B") ||
+				strings.Contains(out, "Replayed P.B") || after.Remote != nil {
+				t.Fatalf("ordinary writer did not compile without the service record: %+v\n%s", after, out)
+			}
+			_, localInput := usagePortKey(t, usagePortPacked(t, stem)["k"])
+			if localInput != after.DepHash {
+				t.Fatalf("new compile key input = %s, want %s", localInput, after.DepHash)
+			}
+			type entry struct{ Target, InputHash, CompiledFor string }
+			var found bool
+			for line := range bytes.SplitSeq(integrityRead(t, queue), []byte("\n")) {
+				if len(bytes.TrimSpace(line)) == 0 {
+					continue
+				}
+				var queued entry
+				integrityOK(t, json.Unmarshal(line, &queued))
+				if queued.Target == "P.B" {
+					if queued.CompiledFor != "" || queued.InputHash != after.DepHash {
+						t.Fatalf("ordinary rebuild queued an alias instead of the new compile: %s", line)
+					}
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("ordinary rebuild did not exercise the output queue")
+			}
+		})
+	}
+
+	// A held pack from an ordinary compile is the positive control for the alias writer.
+	c := startCachePolicyCase(t)
+	root := usagePortChain(t)
+	seedFlags := append(slices.Clone(flags), "LAKE_REMOTE_CACHE_QUEUE=false")
+	usagePortBuild(t, c, root, false, seedFlags, "+P.B")
+	stem := usagePortStem(root, "P.B")
+	before := usagePortTraceAt(t, root, "P.B")
+	_, compiled := usagePortKey(t, usagePortPacked(t, stem)["k"])
+	if compiled != before.DepHash {
+		t.Fatalf("initial key input = %s, want compile input %s", compiled, before.DepHash)
+	}
+	old := integrityRead(t, stem+".olean")
 	nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), usagePortA+usagePortUnused, 0644)
 	out, _ := usagePortBuild(t, c, root, false, flags, "+P.B")
 	if !strings.Contains(out, "Replayed P.B") {
@@ -230,7 +307,7 @@ revisionEndpoint = %q
 	}
 	after := usagePortTraceAt(t, root, "P.B")
 	integrityEqual(t, stem+".olean", old)
-	_, kept := usagePortKey(t, usagePortPacked(t, stem, c.fake.CAS.Get)["k"])
+	_, kept := usagePortKey(t, usagePortPacked(t, stem)["k"])
 	if after.DepHash == compiled || kept != compiled {
 		t.Fatalf("kept trace input=%s and key input=%s, want changed trace and original key %s", after.DepHash, kept, compiled)
 	}
@@ -257,7 +334,52 @@ revisionEndpoint = %q
 	if count != 1 || queued.InputHash != after.DepHash || queued.CompiledFor != compiled || queued.SrcHash == "" {
 		t.Fatalf("want one P.B alias from %s to %s, got %d %+v", after.DepHash, compiled, count, queued)
 	}
-	out, err := c.run(t, root, false, flags, "cache", "push", "--wait")
+	// A changed B produces a new compile, not a second kept alias.
+	bPath := filepath.Join(root, "P/B.lean")
+	nativeRouteWrite(t, bPath, "import P.A\ndef b : Nat := a + 42\n", 0644)
+	out, _ = usagePortBuild(t, c, root, false, flags, "+P.B")
+	changed := usagePortTraceAt(t, root, "P.B")
+	if !strings.Contains(out, "Built P.B") || changed.DepHash == after.DepHash ||
+		bytes.Equal(integrityRead(t, stem+".olean"), old) {
+		t.Fatalf("changed B did not produce new compiled bytes: %+v\n%s", changed, out)
+	}
+	queue := filepath.Join(c.cache, "push.jsonl")
+	beforeFailure := integrityRead(t, queue)
+	var changedQueued int
+	for line := range bytes.SplitSeq(beforeFailure, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var entry alias
+		integrityOK(t, json.Unmarshal(line, &entry))
+		if entry.Target == "P.B" && entry.InputHash == changed.DepHash {
+			changedQueued++
+			if entry.CompiledFor != "" {
+				t.Fatalf("changed bytes were queued as a keep: %s", line)
+			}
+		}
+	}
+	if changedQueued != 1 {
+		t.Fatalf("want one compile entry for changed B, got %d", changedQueued)
+	}
+
+	// A failed compile cannot add a mapping or a queue entry, even with the writer enabled.
+	mappingDir := filepath.Join(c.cache, "outputs", usagePortPackage)
+	mappings := integrityFiles(t, mappingDir, ".json")
+	log := filepath.Join(t.TempDir(), "failed.jsonl")
+	nativeRouteWrite(t, bPath, "import P.A\n#check noSuchUsagePortConstant\n", 0644)
+	out, err := c.run(t, root, false, append(slices.Clone(flags), "LAKE_USAGE_CUTOFF=1", "LAKE_REMOTE_EXEC_LOG="+log), "build", "-v", "+P.B")
+	nativeRouteExit(t, out, err, 1)
+	if !strings.Contains(out, "Unknown identifier `noSuchUsagePortConstant`") {
+		t.Fatalf("compile did not fail for the planted error:\n%s", out)
+	}
+	integrityAbsent(t, log)
+	integrityEqual(t, queue, beforeFailure)
+	if got := integrityFiles(t, mappingDir, ".json"); !slices.Equal(got, mappings) {
+		t.Fatalf("failed compile changed the output mappings: %v -> %v", mappings, got)
+	}
+
+	out, err = c.run(t, root, false, flags, "cache", "push", "--wait")
 	if err != nil {
 		t.Fatalf("cache push: %v\n%s", err, out)
 	}
@@ -265,7 +387,10 @@ revisionEndpoint = %q
 	defer mu.Unlock()
 	count = 0
 	for path, blob := range objects {
-		if strings.HasPrefix(path, "/a/v1/") && strings.HasSuffix(path, "/"+usagePortPackage+"/kept/"+after.DepHash+".json") {
+		if strings.HasPrefix(path, "/a/v1/") && strings.Contains(path, "/"+usagePortPackage+"/kept/") {
+			if !strings.HasSuffix(path, "/kept/"+after.DepHash+".json") {
+				t.Fatalf("unexpected kept alias: %s", path)
+			}
 			count++
 			var pushed alias
 			integrityOK(t, json.Unmarshal(blob, &pushed))
@@ -385,6 +510,85 @@ compiler.postponeCompile = true
 	return root
 }
 
+// Choose the contract from the selected compiler, not from the command being checked.
+func usagePortPairedCompiler(t *testing.T, c *cachePolicyCase) bool {
+	t.Helper()
+	marker := filepath.Join(filepath.Dir(filepath.Dir(c.lean)), "lib/lean/Lean/Util/ReadRecord.olean")
+	_, err := os.Stat(marker)
+	if os.IsNotExist(err) {
+		return false
+	}
+	integrityOK(t, err)
+	return true
+}
+
+func usagePortFixedOutput(path string) bool {
+	switch path {
+	case "usage.compact", "usekey.part", "usekey.views":
+		return true
+	default:
+		return false
+	}
+}
+
+func usagePortActionSidecars(cmd *repb.Command, lib string, cutoff, paired bool) error {
+	var args, outputs, wantArgs, wantOutputs []string
+	for _, arg := range cmd.GetArguments() {
+		name, _, _ := strings.Cut(arg, "=")
+		switch name {
+		case "--usage", "--usekey", "--usage-compact", "--usekey-views":
+			args = append(args, arg)
+		}
+	}
+	for _, path := range cmd.GetOutputPaths() {
+		if strings.HasSuffix(path, ".usage") || strings.HasSuffix(path, ".resolved") || usagePortFixedOutput(filepath.Base(path)) {
+			outputs = append(outputs, path)
+		}
+	}
+	if cutoff {
+		wantArgs = []string{"--usage=" + lib + ".usage"}
+		wantOutputs = []string{lib + ".resolved", lib + ".usage"}
+		if paired {
+			wantArgs = append(wantArgs, "--usekey=usekey.part", "--usage-compact=usage.compact", "--usekey-views=usekey.views")
+			wantOutputs = append(wantOutputs, "usage.compact", "usekey.part", "usekey.views")
+		}
+	}
+	slices.Sort(outputs)
+	if !slices.Equal(args, wantArgs) || !slices.Equal(outputs, wantOutputs) {
+		return fmt.Errorf("usage sidecar flags or output paths: got %q / %q, want %q / %q", args, outputs, wantArgs, wantOutputs)
+	}
+	return nil
+}
+
+func TestUsagePortActionSidecarObserver(t *testing.T) {
+	const lib = "lib/usageport/P/B"
+	legacyArgs := []string{"--usage=lib/usageport/P/B.usage"}
+	legacyOutputs := []string{"lib/usageport/P/B.resolved", "lib/usageport/P/B.usage"}
+	pairedArgs := []string{"--usage=lib/usageport/P/B.usage", "--usekey=usekey.part", "--usage-compact=usage.compact", "--usekey-views=usekey.views"}
+	pairedOutputs := []string{"lib/usageport/P/B.resolved", "lib/usageport/P/B.usage", "usage.compact", "usekey.part", "usekey.views"}
+	for _, tc := range []struct {
+		name                  string
+		args, outputs         []string
+		cutoff, paired, valid bool
+	}{
+		{"legacy", legacyArgs, legacyOutputs, true, false, true},
+		{"paired", pairedArgs, pairedOutputs, true, true, true},
+		{"cutoff-off", nil, nil, false, true, true},
+		{"paired-labeled-legacy", pairedArgs, pairedOutputs, true, false, false},
+		{"legacy-labeled-paired", legacyArgs, legacyOutputs, true, true, false},
+		{"compact-labeled-usage", []string{pairedArgs[0], pairedArgs[1], "--usage=usage.compact", pairedArgs[3]}, pairedOutputs, true, true, false},
+		{"misplaced-compact-output", pairedArgs, []string{legacyOutputs[0], legacyOutputs[1], "other/usage.compact", "usekey.part", "usekey.views"}, true, true, false},
+		{"compact-with-cutoff-off", []string{"--usage-compact=usage.compact"}, []string{"usage.compact"}, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := usagePortActionSidecars(&repb.Command{Arguments: tc.args, OutputPaths: tc.outputs}, lib, tc.cutoff, tc.paired)
+			if (err == nil) != tc.valid {
+				t.Fatalf("observer error = %v, want valid = %t", err, tc.valid)
+			}
+		})
+	}
+}
+
 func usagePortRecordAction(t *testing.T, c *cachePolicyCase, call nativeRouteCall, mod, source string, cutoff, module, postponed bool) {
 	t.Helper()
 	rel := strings.ReplaceAll(mod, ".", "/")
@@ -393,24 +597,8 @@ func usagePortRecordAction(t *testing.T, c *cachePolicyCase, call nativeRouteCal
 	if slices.Contains(args, "-c") == postponed || slices.Contains(outputs, lib+".olean.private") != module {
 		t.Errorf("%s: wrong C or private olean policy: %v outputs=%v", mod, args, outputs)
 	}
-	var usageArgs, sidecars []string
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "--usage") {
-			usageArgs = append(usageArgs, arg)
-		}
-	}
-	for _, file := range outputs {
-		if strings.HasSuffix(file, ".usage") || strings.HasSuffix(file, ".resolved") {
-			sidecars = append(sidecars, file)
-		}
-	}
-	if cutoff {
-		if !slices.Equal(usageArgs, []string{"--usage="+lib+".usage"}) ||
-			!slices.Equal(slices.Sorted(slices.Values(sidecars)), []string{lib+".resolved", lib+".usage"}) {
-			t.Errorf("%s: wrong usage sidecar flags or output paths: %v %v", mod, usageArgs, sidecars)
-		}
-	} else if len(usageArgs)+len(sidecars) != 0 {
-		t.Errorf("%s: cutoff off requested sidecars: %v %v", mod, usageArgs, sidecars)
+	if err := usagePortActionSidecars(call.command, lib, cutoff, usagePortPairedCompiler(t, c)); err != nil {
+		t.Errorf("%s: %v", mod, err)
 	}
 	inputs, err := archivePromotionInputs(c, call.action.GetInputRootDigest(), call.command.GetWorkingDirectory())
 	integrityOK(t, err)
@@ -451,8 +639,8 @@ func usagePortCheckRecordTree(t *testing.T, c *cachePolicyCase, root string, cac
 			if local != trace.LocalHash || input != trace.DepHash {
 				t.Errorf("%s: usage key %s/%s disagrees with trace %s/%s", mod, local, input, trace.LocalHash, trace.DepHash)
 			}
-		} else if isPlain && restore {
-			t.Errorf("%s: no use key for a plain module with restoration enabled", mod)
+		} else if restore {
+			t.Errorf("%s: no use key with restoration enabled", mod)
 		}
 		if records == nil {
 			if trace.Remote != nil {
@@ -508,9 +696,9 @@ func usagePortCheckRecordTree(t *testing.T, c *cachePolicyCase, root string, cac
 		if !maps.EqualFunc(mappingOutputs, traceOutputs, usagePortEqualJSON) {
 			t.Errorf("%s trace and mapping disagree on compiled outputs", mod)
 		}
-		if !restore || !isPlain {
+		if !restore {
 			if len(candidates) != 0 {
-				t.Errorf("%s was indexed despite restore or module policy: %v", mod, candidates)
+				t.Errorf("%s was indexed with restoration disabled: %v", mod, candidates)
 			}
 			continue
 		}
@@ -527,7 +715,7 @@ func usagePortCheckRecordTree(t *testing.T, c *cachePolicyCase, root string, cac
 	if cacheWrites {
 		wantMappings = len(usagePortRecordModules)
 		if restore {
-			wantCandidates = 2
+			wantCandidates = len(usagePortRecordModules)
 		}
 	}
 	for dir, want := range map[string]int{"outputs": wantMappings, "usage-index": wantCandidates} {
@@ -578,6 +766,9 @@ func TestUsagePacksAgreeAcrossOrdinaryServiceAndActionCache(t *testing.T) {
 					if !ok {
 						ext, ok = strings.CutPrefix(output.GetPath(), "ir/usageport/"+path+".")
 					}
+					if usagePortFixedOutput(output.GetPath()) {
+						ext, ok = output.GetPath(), true
+					}
 					d := digest.NewFromProtoUnvalidated(output.GetDigest())
 					saved := record.Outputs[ext]
 					if !ok || !slices.Contains(call.command.GetOutputPaths(), output.GetPath()) || saved.Digest != d.String() || saved.Executable != output.GetIsExecutable() {
@@ -627,6 +818,59 @@ func TestUsagePacksAgreeAcrossOrdinaryServiceAndActionCache(t *testing.T) {
 			usagePortRows(t, edited, map[string]string{"P.A": "executed", "P.B": "kept"})
 			usagePortSummary(t, out, "ok", "on", "on", 1, 0, 1)
 			usagePortRowRecord(t, edited["P.B"], usagePortTraceAt(t, root, "P.B").Remote)
+		})
+	}
+	for _, tc := range []struct {
+		name, cutoff string
+		precompile   bool
+	}{
+		{"module-index-precompile-on", "1", true},
+		{"module-index-cutoff-off", "0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, service := range []bool{false, true} {
+				t.Run(fmt.Sprintf("service=%t", service), func(t *testing.T) {
+					c := startCachePolicyCase(t)
+					root := usagePortRecordsTree(t)
+					if tc.precompile {
+						file := filepath.Join(root, "lakefile.toml")
+						config := string(integrityRead(t, file))
+						const lib = "name = \"M\"\n"
+						if strings.Count(config, lib) != 1 {
+							t.Fatalf("cannot set precompileModules on M in %s", file)
+						}
+						nativeRouteWrite(t, file, strings.Replace(config, lib, lib+"precompileModules = true\n", 1), 0644)
+					}
+					flags := []string{"LAKE_ARTIFACT_CACHE=1", "LAKE_USAGE_CUTOFF_KEEP=true",
+						"LAKE_RESTORE_ARTIFACTS=1", "LAKE_USAGE_CUTOFF="+tc.cutoff}
+					out, rows := usagePortBuild(t, c, root, service, flags, "M:elabArts")
+					if service {
+						usagePortRows(t, rows, map[string]string{"M": "executed"})
+					} else if !strings.Contains(out, "Built M") {
+						t.Fatalf("ordinary M compile control did not run:\n%s", out)
+					}
+					stem := usagePortStem(root, "M")
+					trace := usagePortTraceAt(t, root, "M")
+					if service {
+						usagePortRowRecord(t, rows["M"], trace.Remote)
+					} else if trace.Remote != nil {
+						t.Fatalf("ordinary M acquired service provenance: %+v", trace)
+					}
+					mapping := usagePortRead[usagePortMapping](t, filepath.Join(c.cache, "outputs", usagePortPackage, trace.DepHash+".json"))
+					if mapping.Data["o"] == nil || !reflect.DeepEqual(mapping.Remote, trace.Remote) {
+						t.Fatalf("M compile did not publish a compiled output mapping: %+v", mapping)
+					}
+					for _, ext := range []string{".olean", ".olean.private"} {
+						integrityRead(t, stem+ext)
+					}
+					if tc.cutoff == "0" {
+						integrityAbsent(t, stem+".usepack")
+					}
+					if files := integrityFiles(t, filepath.Join(c.cache, "usage-index", usagePortPackage), ".json"); len(files) != 0 {
+						t.Fatalf("ineligible module published usage-index candidates: %v", files)
+					}
+				})
+			}
 		})
 	}
 }
@@ -1079,8 +1323,84 @@ func TestServiceUsageFailureKeepsCompilerDiagnosticWhenPackCannotBeRemoved(t *te
 	}
 }
 
+const usagePortBWireStem = "lib/usageport/P/B"
+
+// Format 6 needs the key header now; the full usage, compact record and views
+// stay by digest on a cold build. Legacy compiles need the full usage now.
+func usagePortBWantedUsage(paired bool) (ext, wirePath string) {
+	if paired {
+		return "usekey.part", "usekey.part"
+	}
+	return "usage", usagePortBWireStem + ".usage"
+}
+
+func usagePortFetchLine(file string, d digest.Digest) string {
+	return fmt.Sprintf("lake: fetched %s (%d bytes, %s)\n", file, d.Size, d)
+}
+
+func usagePortPairedFaultBoundary(t *testing.T, call nativeRouteCall, out, stem string) {
+	t.Helper()
+	olean := call.output(t, usagePortBWireStem+".olean")
+	if n := strings.Count(out, usagePortFetchLine(stem+".olean", olean)); n != 1 {
+		t.Errorf("distinct .olean download %s arrived %d times, want one:\n%s", olean, n, out)
+	}
+	for _, path := range []string{usagePortBWireStem + ".usage", usagePortBWireStem + ".resolved", "usage.compact", "usekey.views"} {
+		d := call.output(t, path)
+		for line := range strings.SplitSeq(out, "\n") {
+			if strings.HasPrefix(line, "lake: fetched ") && strings.HasSuffix(line, ", "+d.String()+")") {
+				t.Errorf("cold usage fault unexpectedly downloaded %s (%s): %s", path, d, line)
+			}
+		}
+	}
+}
+
+func usagePortRequireBCompilerMarker(t *testing.T, out string) {
+	t.Helper()
+	const marker = "\ninfo: P/B.lean:3:0: \"usage-port-diag a=1\"\n"
+	if n := strings.Count("\n"+out, marker); n != 1 {
+		t.Errorf("successful P.B compiler diagnostic appeared %d times, want one:\n%s", n, out)
+	}
+}
+
+func usagePortFaultPublication(t *testing.T, c *cachePolicyCase, stem, log string) {
+	t.Helper()
+	for _, suffix := range []string{".usekey.part", ".usekey", ".usebind", ".trace", ".usepack"} {
+		data, err := os.ReadFile(stem + suffix)
+		switch {
+		case os.IsNotExist(err):
+			t.Logf("fault publication %s absent", suffix)
+		case err != nil:
+			t.Errorf("fault publication %s not readable: %v", suffix, err)
+		default:
+			t.Logf("fault publication %s present digest=%s", suffix, digest.NewFromBlob(data))
+			if suffix == ".trace" {
+				var trace usagePortTrace
+				integrityOK(t, json.Unmarshal(data, &trace))
+				t.Logf("fault trace dep=%s local=%s outputs=%v remote=%+v",
+					trace.DepHash, trace.LocalHash, slices.Sorted(maps.Keys(trace.Outputs)), trace.Remote)
+			}
+			if suffix == ".usepack" {
+				header, _, ok := bytes.Cut(data, []byte("\n"))
+				if !ok || len(header) >= 512 || !bytes.HasPrefix(header, []byte("lake-usepack ")) {
+					t.Errorf("fault publication has malformed usage pack header")
+				} else {
+					t.Logf("fault pack header: %s", header)
+				}
+			}
+		}
+	}
+	if row, ok := nativeRouteLog(t, log)["P.B"]; ok {
+		t.Logf("fault module outcome P.B result=%s code=%s", row.Result, row.Code)
+	}
+	mappingDir := filepath.Join(c.cache, "outputs", usagePortPackage)
+	t.Logf("fault output mappings: %v", integrityFiles(t, mappingDir, ".json"))
+}
+
 func TestServiceRejectsCorruptUsageBlobBeforePublishingPack(t *testing.T) {
 	c := startCachePolicyCase(t)
+	paired := usagePortPairedCompiler(t, c)
+	ext, wirePath := usagePortBWantedUsage(paired)
+	calls := observeNativeRoute(c, nil)
 	var key atomic.Pointer[digest.Digest]
 	var corruptReads atomic.Int64
 	c.fake.CAS.readOverride = func(d digest.Digest) ([]byte, bool) {
@@ -1093,31 +1413,104 @@ func TestServiceRejectsCorruptUsageBlobBeforePublishingPack(t *testing.T) {
 	worker := c.fake.handler
 	c.fake.handler = func(req *repb.ExecuteRequest) (*repb.ExecuteResponse, error) {
 		result, err := worker(req)
+		// Fixed output names also occur in A's reply. Arm only from B's reply.
+		if !slices.ContainsFunc(result.GetResult().GetOutputFiles(), func(out *repb.OutputFile) bool {
+			return out.GetPath() == usagePortBWireStem+".olean"
+		}) {
+			return result, err
+		}
 		for _, output := range result.GetResult().GetOutputFiles() {
-			if output.GetPath() == "lib/usageport/P/B.usage" {
+			if output.GetPath() == wirePath {
 				d := digest.NewFromProtoUnvalidated(output.GetDigest())
 				key.Store(&d)
 			}
 		}
 		return result, err
 	}
-	root := usagePortChain(t)
+	root, rootErr := filepath.EvalSymlinks(usagePortChain(t))
+	integrityOK(t, rootErr)
+	stem := usagePortStem(root, "P.B")
 	log := filepath.Join(t.TempDir(), "lake.jsonl")
 	out, err := runSessionBuild(t, c, root, t.TempDir(), "fail", []string{"LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=true",
 		"LAKE_ARTIFACT_CACHE=1", "LAKE_RESTORE_ARTIFACTS=1", "LAKE_REMOTE_EXEC_LOG="+log}, "+P.B")
+	call := nativeRouteAction(t, calls(), "src/P/B.lean")
+	want := call.output(t, wirePath)
+	if got := key.Load(); got == nil || *got != want || corruptReads.Load() == 0 {
+		t.Fatalf("fault did not serve corrupt bytes for P.B %s (%s): armed=%v, reads=%d\n%s",
+			wirePath, want, got, corruptReads.Load(), out)
+	}
+	usagePortFaultPublication(t, c, stem, log)
+	usagePortRequireBCompilerMarker(t, out)
+	if strings.Contains(out, usagePortFetchLine(stem+"."+ext, want)) {
+		t.Errorf("corrupted CAS response was accepted as a verified download of %s (%s):\n%s", ext, want, out)
+	}
+	if paired {
+		usagePortRequireKeylessB(t, c, call, root, log, out, err)
+		usagePortPairedFaultBoundary(t, call, out, stem)
+		return
+	}
 	requireSessionExit(t, out, err, 1, 0)
 	rows := nativeRouteLog(t, log)
 	logOutcomeAssert(t, rows, "P.A", "executed", "")
-	if b := logOutcomeAssert(t, rows, "P.B", "error", "materialize"); b.ExitCode == nil || *b.ExitCode != 0 || corruptReads.Load() == 0 {
-		t.Fatalf("corruption did not fail after the successful compiler exit: %+v, reads=%d\n%s", b, corruptReads.Load(), out)
+	if b := logOutcomeAssert(t, rows, "P.B", "error", "materialize"); b.ExitCode == nil || *b.ExitCode != 0 ||
+		b.Outputs[ext] != want.String() || !strings.Contains(out, "materializing P.B from the build service failed:") {
+		t.Fatalf("corruption did not fail materializing %s with digest %s after the successful compiler exit: %+v\n%s", ext, want, b, out)
 	}
-	stem := usagePortStem(root, "P.B")
+	integrityAbsent(t, stem+"."+ext)
 	integrityAbsent(t, stem+".trace")
 	usagePortNoSidecars(t, stem)
 	usagePortKey(t, usagePortPacked(t, usagePortStem(root, "P.A"), c.fake.CAS.Get)["k"])
 	mapping := filepath.Join(c.cache, "outputs", usagePortPackage, usagePortTraceAt(t, root, "P.A").DepHash+".json")
 	if files := integrityFiles(t, filepath.Dir(mapping), ".json"); !slices.Equal(files, []string{mapping}) {
 		t.Fatalf("corrupt output published a mapping: %v", files)
+	}
+}
+
+func usagePortRequireKeylessB(t *testing.T, c *cachePolicyCase, call nativeRouteCall, root, log, out string, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("a bad format-6 part should leave a successful keyless compile: %v\n%s", err, out)
+	}
+	rows := nativeRouteLog(t, log)
+	logOutcomeAssert(t, rows, "P.A", "executed", "")
+	b := logOutcomeAssert(t, rows, "P.B", "executed", "")
+	if b.ExitCode == nil || *b.ExitCode != 0 || b.Outputs["usekey.part"] != call.output(t, "usekey.part").String() ||
+		!strings.Contains(out, "; 2 executed, 0 cached, 0 local, 0 kept") {
+		t.Fatalf("mismatched part changed the compiler verdict or authorized reuse: %+v\n%s", b, out)
+	}
+	stem := usagePortStem(root, "P.B")
+	for _, suffix := range []string{".usekey.part", ".usekey", ".usebind"} {
+		integrityAbsent(t, stem+suffix)
+	}
+	oleanDigest := call.output(t, usagePortBWireStem+".olean")
+	good, ok := c.fake.CAS.Get(oleanDigest)
+	if !ok {
+		t.Fatalf("missing valid compiled B.olean %s", oleanDigest)
+	}
+	integrityEqual(t, stem+".olean", good)
+	trace := usagePortTraceAt(t, root, "P.B")
+	if trace.Remote == nil || trace.Remote.Action != call.id.String() || trace.Outputs["kf"] != nil {
+		t.Fatalf("keyless trace has the wrong compile provenance: %+v", trace)
+	}
+	if pack, err := os.ReadFile(stem + ".usepack"); err == nil {
+		header, _, _ := bytes.Cut(pack, []byte("\n"))
+		want := "lake-usepack 3 k=-"
+		for _, part := range []struct{ tag, wire string }{
+			{"w", "usekey.views"}, {"u", usagePortBWireStem + ".usage"}, {"v", usagePortBWireStem + ".resolved"},
+		} {
+			blob := call.output(t, part.wire)
+			want += fmt.Sprintf(" %s=%d@%s", part.tag, blob.Size, blob.Hash)
+		}
+		if string(header) != want {
+			t.Fatalf("pack named anything but the verified deferred records: %q, want %q", header, want)
+		}
+		parts, decodeErr := decodeNativeMigrationPack(pack, c.fake.CAS.Get)
+		integrityOK(t, decodeErr)
+		if parts["k"] != nil {
+			t.Fatal("corrupt part authorized a usage key")
+		}
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
 	}
 }
 
@@ -1138,6 +1531,7 @@ func TestServiceUsageIndexRestoresAfterRecheckAndOrdinaryCutoff(t *testing.T) {
 			usagePortBuild(t, c, root, true, flags, "+P.B")
 			seed := usagePortTraceAt(t, root, "P.B")
 			oldOlean := integrityRead(t, usagePortStem(root, "P.B")+".olean")
+			oldPack := integrityRead(t, usagePortStem(root, "P.B")+".usepack")
 			edited := "def a : Nat := 2 - 2\n"
 			if preserve {
 				edited = a + usagePortUnused
@@ -1145,22 +1539,61 @@ func TestServiceUsageIndexRestoresAfterRecheckAndOrdinaryCutoff(t *testing.T) {
 			nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), edited, 0644)
 			before := len(calls())
 			if preserve {
-				usagePortBuild(t, c, root, true, flags, "+P.A")
-				before = len(calls())
-				out, _ := usagePortBuild(t, c, root, false, flags, "+P.B")
+				out, kept := usagePortBuild(t, c, root, true, flags, "+P.B")
+				usagePortTargets(t, calls()[before:], "src/P/A.lean")
+				usagePortRows(t, kept, map[string]string{"P.A": "executed", "P.B": "kept"})
+				usagePortRowRecord(t, kept["P.B"], seed.Remote)
 				if !strings.Contains(out, "Replayed P.B") || strings.Contains(out, "Built P.B") {
-					t.Fatalf("ordinary cutoff did not safely replay B:\n%s", out)
+					t.Fatalf("service cutoff did not safely replay B:\n%s", out)
 				}
-				usagePortTargets(t, calls()[before:])
 				integrityEqual(t, usagePortStem(root, "P.B")+".olean", oldOlean)
 				trace := usagePortTraceAt(t, root, "P.B")
 				if trace.Outputs["kf"] != nil || trace.DepHash == seed.DepHash || !reflect.DeepEqual(trace.Remote, seed.Remote) {
-					t.Fatalf("ordinary cutoff dropped service provenance or retained checker lineage: %+v", trace)
+					t.Fatalf("service cutoff dropped service provenance or retained checker lineage: %+v", trace)
 				}
-				before = len(calls())
-				_, replay := usagePortBuild(t, c, root, true, flags, "+P.B")
-				usagePortTargets(t, calls()[before:])
-				usagePortRowRecord(t, logOutcomeAssert(t, replay, "P.B", "local-cache", ""), seed.Remote)
+				t.Run("unchanged-stamp", func(t *testing.T) {
+					before := len(calls())
+					_, replay := usagePortBuild(t, c, root, true, flags, "+P.B")
+					usagePortTargets(t, calls()[before:])
+					usagePortRowRecord(t, logOutcomeAssert(t, replay, "P.B", "stamp", ""), seed.Remote)
+					integrityEqual(t, usagePortStem(root, "P.B")+".olean", oldOlean)
+				})
+				t.Run("missing-outputs-mapping", func(t *testing.T) {
+					mappingPath := filepath.Join(c.cache, "outputs", usagePortPackage, trace.DepHash+".json")
+					mapping := usagePortRead[usagePortMapping](t, mappingPath)
+					if !bytes.Equal(mapping.Data["o"], seed.Outputs["o"]) || !reflect.DeepEqual(mapping.Remote, seed.Remote) {
+						t.Fatalf("local mapping does not name the kept compile: %+v", mapping)
+					}
+					if mapping.Data["l"] != nil {
+						t.Fatalf("mapping replay control can restore an archive: %s", mappingPath)
+					}
+					integrityAbsent(t, archivePromotionOutput(root, "B", "ltar"))
+					// Leave the trace and the normalized read record intact; remove
+					// the compiler outputs so the output stamp cannot satisfy the build.
+					removed := map[string][]byte{}
+					reads := map[digest.Digest]int{}
+					for _, ext := range []string{"olean", "ilean", "c"} {
+						path := filepath.Join(root, readerBuildDir, readerOutputPath("P/B", ext))
+						d, err := digest.NewFromString(seed.Remote.Outputs[ext].Digest)
+						integrityOK(t, err)
+						reads[d] = c.fake.CAS.BlobReads(d)
+						removed[path] = integrityRead(t, path)
+						integrityOK(t, os.Remove(path))
+						integrityAbsent(t, path)
+					}
+					before := len(calls())
+					_, replay := usagePortBuild(t, c, root, true, flags, "+P.B")
+					usagePortTargets(t, calls()[before:])
+					usagePortRowRecord(t, logOutcomeAssert(t, replay, "P.B", "local-cache", ""), seed.Remote)
+					for path, data := range removed {
+						integrityEqual(t, path, data)
+					}
+					for d, count := range reads {
+						if got := c.fake.CAS.BlobReads(d); got != count {
+							t.Fatalf("mapping replay fetched %s from the service: reads %d → %d", d, count, got)
+						}
+					}
+				})
 				nativeRouteWrite(t, filepath.Join(root, "P/C.lean"), "import P.B\ndef c : a = 0 := b\n", 0644)
 				before = len(calls())
 				_, importer := usagePortBuild(t, c, root, true, flags, "+P.C")
@@ -1181,16 +1614,7 @@ func TestServiceUsageIndexRestoresAfterRecheckAndOrdinaryCutoff(t *testing.T) {
 				if selected != 1 {
 					t.Fatalf("expected one indexed copy of the original verified service compile, found %d", selected)
 				}
-				pack := integrityRead(t, usagePortStem(root, "P.B")+".usepack")
-				ordinary := tree()
-				nativeRouteWrite(t, filepath.Join(ordinary, "P/A.lean"), a+usagePortUnused+"def otherUnused : Nat := 2\n", 0644)
-				localCache := filepath.Join(t.TempDir(), "ordinary-cache")
-				integrityOK(t, os.CopyFS(localCache, os.DirFS(c.cache)))
-				out, _ = usagePortBuild(t, c, ordinary, false, append(slices.Clone(flags), "LAKE_CACHE_DIR="+localCache), "+P.B")
-				if !strings.Contains(out, "usage index: restored") || !reflect.DeepEqual(usagePortTraceAt(t, ordinary, "P.B").Remote, seed.Remote) {
-					t.Fatalf("ordinary build did not restore the accepted service compile:\n%s", out)
-				}
-				integrityEqual(t, usagePortStem(ordinary, "P.B")+".usepack", pack)
+				// The fresh service checkout below must take this compile from the index.
 				root = tree()
 			} else {
 				_, rows := usagePortBuild(t, c, root, true, flags, "+P.B")
@@ -1203,9 +1627,28 @@ func TestServiceUsageIndexRestoresAfterRecheckAndOrdinaryCutoff(t *testing.T) {
 			usagePortTargets(t, calls()[before:], "src/P/A.lean")
 			usagePortRows(t, rows, map[string]string{"P.A": "executed", "P.B": "kept"})
 			usagePortRowRecord(t, rows["P.B"], seed.Remote)
+			integrityEqual(t, usagePortStem(root, "P.B")+".usepack", oldPack)
 			integrityEqual(t, usagePortStem(root, "P.B")+".olean", oldOlean)
 			if !strings.Contains(out, "usage index: restored") || usagePortTraceAt(t, root, "P.B").DepHash == seed.DepHash {
 				t.Fatalf("earlier service compile was not indexed for the changed input:\n%s", out)
+			}
+			t.Log("fresh service checkout restored the original verified compile from the usage index")
+			if preserve {
+				ordinary := tree()
+				nativeRouteWrite(t, filepath.Join(ordinary, "P/A.lean"), a+usagePortUnused+"def otherUnused : Nat := 2\n", 0644)
+				before = len(calls())
+				out, _ := usagePortBuild(t, c, ordinary, false, flags, "+P.B")
+				usagePortTargets(t, calls()[before:])
+				trace := usagePortTraceAt(t, ordinary, "P.B")
+				if !strings.Contains(out, "not fetched from the build service") || !strings.Contains(out, "Built P.B") ||
+					strings.Contains(out, "usage index: restored") || trace.Remote != nil {
+					t.Fatalf("ordinary build took an index entry whose record it could not fetch: %+v\n%s", trace, out)
+				}
+				_, compiled := usagePortKey(t, usagePortPacked(t, usagePortStem(ordinary, "P.B"))["k"])
+				if compiled != trace.DepHash || compiled == seed.DepHash {
+					t.Fatalf("ordinary build did not save a compile for the changed input: %+v key=%s", trace, compiled)
+				}
+				t.Log("second offline checkout compiled without keeping the service-held record")
 			}
 		})
 	}
@@ -1581,6 +2024,10 @@ func TestServiceUsageOutputArrivalRetriesAndQuarantinesBadBytes(t *testing.T) {
 	// Corrupt both arrivals, not just the first download.
 	fault := strings.Replace(integrityPreload, "static atomic_flag fired = ATOMIC_FLAG_INIT;", "static atomic_uint fired;", 1)
 	fault = strings.Replace(fault, "if (atomic_flag_test_and_set(&fired)) return;", "if (atomic_fetch_add(&fired, 1) >= 2) return;", 1)
+	// Record each completed write, including its exact destination, not just the
+	// fact that one of the two attempts entered the preload hook.
+	fault = strings.Replace(fault, "O_CREAT | O_EXCL | O_CLOEXEC, 0600", "O_CREAT | O_APPEND | O_CLOEXEC, 0600", 1)
+	fault = strings.Replace(fault, "(void)write(log, at, strlen(at));", `(void)dprintf(log, "%s %s\n", at, path);`, 1)
 	integrityOK(t, os.WriteFile(source, []byte(fault), 0600))
 	cc := exec.CommandContext(t.Context(), "cc", "-shared", "-fPIC", "-o", preload, source, "-ldl")
 	if out, err := cc.CombinedOutput(); err != nil {
@@ -1594,6 +2041,13 @@ func TestServiceUsageOutputArrivalRetriesAndQuarantinesBadBytes(t *testing.T) {
 			root, err := filepath.EvalSymlinks(usagePortChain(t))
 			integrityOK(t, err)
 			stem := usagePortStem(root, "P.B")
+			paired := usagePortPairedCompiler(t, c)
+			ext, wirePath := tc.ext, usagePortBWireStem+"."+tc.ext
+			if tc.ext == "usage" {
+				ext, wirePath = usagePortBWantedUsage(paired)
+			}
+			file := stem + "." + ext
+			calls := observeNativeRoute(c, nil)
 			scratch := t.TempDir()
 			bad, fired := filepath.Join(scratch, "bad"), filepath.Join(scratch, "fired")
 			const badBytes = "corrupted after valid download"
@@ -1607,18 +2061,55 @@ func TestServiceUsageOutputArrivalRetriesAndQuarantinesBadBytes(t *testing.T) {
 			out, err := runSessionBuild(t, c, root, t.TempDir(), "fail", []string{
 				"LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=true", "LAKE_ARTIFACT_CACHE="+tc.writable,
 				"LAKE_RESTORE_ARTIFACTS="+tc.writable, "LAKE_REMOTE_EXEC_LOG="+log,
-				"LD_PRELOAD="+preload, "LAKE_TEST_MUTATE_FILE="+stem+"."+tc.ext, "LAKE_TEST_MUTATE_AT=materialize",
+				"LD_PRELOAD="+preload, "LAKE_TEST_MUTATE_FILE="+file, "LAKE_TEST_MUTATE_AT=materialize",
 				"LAKE_TEST_MUTATE_HOW=write", "LAKE_TEST_MUTATE_FROM="+bad, "LAKE_TEST_MUTATE_LOG="+fired}, "+P.B")
+			call := nativeRouteAction(t, calls(), "src/P/B.lean")
+			d := call.output(t, wirePath)
+			marker := "materialize " + file + "\n"
+			firedBytes, markerErr := os.ReadFile(fired)
+			if markerErr != nil || (string(firedBytes) != marker && string(firedBytes) != marker+marker) {
+				t.Fatalf("no exact arrival marker for %s (%s): %q (%v)\n%s", file, d, firedBytes, markerErr, out)
+			}
+			t.Logf("arrival fault fired %d times for %s (%s)", strings.Count(string(firedBytes), marker), file, d)
+			if tc.ext == "usage" {
+				usagePortFaultPublication(t, c, stem, log)
+			}
+			if tc.ext == "usage" {
+				usagePortRequireBCompilerMarker(t, out)
+				if paired {
+					usagePortPairedFaultBoundary(t, call, out, stem)
+				}
+			}
+			if paired && tc.ext == "usage" {
+				// Compiled outputs survive; the untrusted part cannot authorize a key.
+				integrityEqual(t, fired, []byte(marker))
+				if n := strings.Count(out, usagePortFetchLine(file, d)); n != 1 {
+					t.Fatalf("format-6 part downloaded %d times, want one:\n%s", n, out)
+				}
+				usagePortRequireKeylessB(t, c, call, root, log, out, err)
+				if files := integrityFiles(t, filepath.Join(c.cache, "outputs", usagePortPackage), ".json"); len(files) != 0 {
+					t.Fatalf("keyless non-caching compile wrote output mappings: %v", files)
+				}
+				return
+			}
+			if tc.ext == "olean" {
+				if c.fake.CAS.BlobReads(d) == 0 {
+					t.Fatalf("the real output %s (%s) never reached the materializer", file, d)
+				}
+			} else if n := strings.Count(out, usagePortFetchLine(file, d)); n != 2 {
+				t.Errorf("wanted %s (%s) downloaded %d times, want two:\n%s", file, d, n, out)
+			}
 			requireSessionExit(t, out, err, 1, 0)
-			integrityEqual(t, fired, []byte("materialize"))
+			integrityEqual(t, fired, []byte(marker+marker))
 			rows := nativeRouteLog(t, log)
 			logOutcomeAssert(t, rows, "P.A", "executed", "")
 			r := logOutcomeAssert(t, rows, "P.B", "error", "materialize")
-			if r.ExitCode == nil || *r.ExitCode != 0 || !strings.Contains(out, "P.B: integrity error") ||
+			if r.ExitCode == nil || *r.ExitCode != 0 || r.Outputs[ext] != d.String() ||
+				!strings.Contains(out, "P.B: integrity error") || !strings.Contains(out, file+" (expected digest "+d.String()+")") ||
 				!strings.Contains(out, "they still differ after Lake fetched them again") {
 				t.Fatalf("arrival and refetch corruption lost the successful compiler exit or integrity failure:\n%s", out)
 			}
-			integrityAbsent(t, stem+"."+tc.ext)
+			integrityAbsent(t, file)
 			integrityAbsent(t, stem+".trace")
 			integrityAbsent(t, stem+".usepack")
 			usagePortKey(t, usagePortPacked(t, usagePortStem(root, "P.A"), c.fake.CAS.Get)["k"])

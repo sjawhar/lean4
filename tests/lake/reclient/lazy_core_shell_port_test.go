@@ -22,6 +22,7 @@ import (
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/stats"
+	"google.golang.org/protobuf/proto"
 )
 
 const lazyCorePackage = "lazyCore"
@@ -100,35 +101,76 @@ func lazyCoreDefaultBuild(t *testing.T, c *cachePolicyCase, root, log string, ar
 
 func lazyCoreHeld(t *testing.T, root string, traces map[string]lazyCoreTrace) {
 	t.Helper()
+	integrityOK(t, lazyCoreCheckHeld(root, traces))
+}
+
+func lazyCoreCheckHeld(root string, traces map[string]lazyCoreTrace) error {
 	base := filepath.Join(root, readerBuildDir)
 	traceFiles := make(map[string]bool, len(traces))
+	publicationLocks := make(map[string]bool, len(traces))
 	for mod, trace := range traces {
 		traceFiles[filepath.Join(base, "lib/lean", mod+".trace")] = true
+		publicationLocks[filepath.Join(base, "stage", strings.ReplaceAll(mod, "/", ".")+".lock")] = true
 		var descrs struct {
 			Reads string `json:"rd"`
 		}
-		integrityOK(t, json.Unmarshal(trace.Outputs, &descrs))
+		if err := json.Unmarshal(trace.Outputs, &descrs); err != nil {
+			return fmt.Errorf("decode output descriptors for %s: %w", mod, err)
+		}
 		if descrs.Reads != "" {
 			file := filepath.Join(base, "lib/lean", mod+".reads.json")
+			hash, ok := strings.CutSuffix(descrs.Reads, ".reads.json")
+			if !ok || hash == "" {
+				return fmt.Errorf("%s: invalid read verdict descriptor %q", file, descrs.Reads)
+			}
 			var verdict struct {
 				Version int
 				Known   *bool
 			}
-			integrityOK(t, json.Unmarshal(integrityRead(t, file), &verdict))
+			data, err := os.ReadFile(file)
+			if err != nil {
+				return err
+			}
+			if err := json.Unmarshal(data, &verdict); err != nil {
+				return fmt.Errorf("decode normalized read verdict %s: %w", file, err)
+			}
 			if verdict.Version == 0 || verdict.Known == nil {
-				t.Fatalf("held build did not write a normalized read verdict at %s", file)
+				return fmt.Errorf("held build did not write a normalized read verdict at %s", file)
 			}
 			traceFiles[file] = true
+			// Restoring this local record from the cache can also write its Lake hash.
+			hashFile := file + ".hash"
+			switch data, err := os.ReadFile(hashFile); {
+			case err == nil:
+				if string(data) != hash {
+					return fmt.Errorf("%s does not match read verdict descriptor %q", hashFile, descrs.Reads)
+				}
+				traceFiles[hashFile] = true
+			case !os.IsNotExist(err):
+				return err
+			}
 		}
 		for ext := range trace.Remote.Outputs {
 			file := filepath.Join(base, readerOutputPath(mod, ext))
-			integrityAbsent(t, file)
-			integrityAbsent(t, file+".hash")
+			for _, path := range []string{file, file + ".hash"} {
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					return fmt.Errorf("expected %s to be absent, stat error: %v", path, err)
+				}
+			}
 		}
 	}
-	integrityOK(t, filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+	return filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || traceFiles[path] || filepath.Ext(path) == ".log" {
 			return err
+		}
+		if publicationLocks[path] && d.Type().IsRegular() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if info.Size() == 0 {
+				return nil
+			}
 		}
 		switch strings.TrimPrefix(path, base+string(os.PathSeparator)) {
 		case "source.stamps", "source.stamps.lock", "outputs.stamps", "outputs.stamps.lock":
@@ -136,7 +178,163 @@ func lazyCoreHeld(t *testing.T, root string, traces map[string]lazyCoreTrace) {
 		default:
 			return fmt.Errorf("held build wrote %s", path)
 		}
-	}))
+	})
+}
+
+func TestLazyCoreHeldSeparatesReadMetadataFromCompiledOutputs(t *testing.T) {
+	const hash = "0123456789abcdef"
+	const verdict = `{"version":2,"known":true,"recorded":true,"first":null,"staged":[]}`
+	const stem = "lib/lean/P/A"
+	for _, tc := range []struct {
+		name, descrs, reads, hash, forbidden string
+	}{
+		{name: "old-trace", descrs: `{}`},
+		{name: "old-trace-with-stray-hash", descrs: `{}`, hash: hash, forbidden: ".reads.json.hash"},
+		{name: "declared-verdict-without-hash", descrs: `{"rd":"` + hash + `.reads.json"}`, reads: verdict},
+		{name: "declared-verdict-and-hash", descrs: `{"rd":"` + hash + `.reads.json"}`, reads: verdict, hash: hash},
+		{name: "declared-hash-without-verdict", descrs: `{"rd":"` + hash + `.reads.json"}`, hash: hash, forbidden: ".reads.json"},
+		{name: "stale-verdict-hash", descrs: `{"rd":"` + hash + `.reads.json"}`, reads: verdict, hash: "fedcba9876543210", forbidden: ".reads.json.hash"},
+		{name: "compiled-output-with-valid-metadata", descrs: `{"rd":"` + hash + `.reads.json"}`, reads: verdict, hash: hash, forbidden: ".olean"},
+		{name: "compiled-output-hash-with-valid-metadata", descrs: `{"rd":"` + hash + `.reads.json"}`, reads: verdict, hash: hash, forbidden: ".olean.hash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, readerBuildDir, stem)
+			integrityOK(t, os.MkdirAll(filepath.Dir(path), 0755))
+			if tc.reads != "" {
+				integrityOK(t, os.WriteFile(path+".reads.json", []byte(tc.reads), 0644))
+			}
+			if tc.hash != "" {
+				integrityOK(t, os.WriteFile(path+".reads.json.hash", []byte(tc.hash), 0644))
+			}
+			if strings.HasPrefix(tc.forbidden, ".olean") {
+				integrityOK(t, os.WriteFile(path+tc.forbidden, []byte("planted compiled artifact"), 0644))
+			}
+			trace := lazyCoreTrace{Outputs: json.RawMessage(tc.descrs)}
+			trace.Remote.Outputs = map[string]struct {
+				Digest     string
+				Executable bool
+			}{"olean": {}}
+			err := lazyCoreCheckHeld(root, map[string]lazyCoreTrace{"P/A": trace})
+			if tc.forbidden == "" {
+				integrityOK(t, err)
+			} else if err == nil || !strings.Contains(err.Error(), path+tc.forbidden) {
+				t.Fatalf("held check got %v, want rejection of %s", err, path+tc.forbidden)
+			}
+		})
+	}
+}
+
+func TestLazyCoreHeldOnlyAllowsKnownPublicationLocks(t *testing.T) {
+	for _, tc := range []struct {
+		file, body string
+		valid      bool
+	}{
+		{"stage/P.A.lock", "", true},
+		{"stage/P.Other.lock", "", false},
+		{"stage/P.A.lock", "not an empty lock", false},
+		{"lib/lean/P/A.olean", "planted compiled output", false},
+	} {
+		t.Run(tc.file+strconv.FormatBool(tc.valid), func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, readerBuildDir, tc.file)
+			integrityOK(t, os.MkdirAll(filepath.Dir(path), 0755))
+			integrityOK(t, os.WriteFile(path, []byte(tc.body), 0644))
+			err := lazyCoreCheckHeld(root, map[string]lazyCoreTrace{"P/A": {Outputs: json.RawMessage("{}")}})
+			if (err == nil) != tc.valid || err != nil && !strings.Contains(err.Error(), path) {
+				t.Fatalf("held check for %s: %v (want valid=%t)", tc.file, err, tc.valid)
+			}
+		})
+	}
+}
+
+func lazyCoreProbeRoot(t *testing.T, c *cachePolicyCase, root *repb.Digest) map[string]string {
+	t.Helper()
+	entries := map[string]string{}
+	var visit func(string, *repb.Digest)
+	visit = func(prefix string, key *repb.Digest) {
+		dir := new(repb.Directory)
+		integrityOK(t, c.fake.object(key, dir))
+		if props := dir.GetNodeProperties(); props != nil {
+			entries[prefix] = fmt.Sprintf("directory properties=%v", props)
+		}
+		for _, f := range dir.GetFiles() {
+			entries[prefix+f.GetName()] = fmt.Sprintf("file digest=%s executable=%t properties=%v",
+				digest.NewFromProtoUnvalidated(f.GetDigest()), f.GetIsExecutable(), f.GetNodeProperties())
+		}
+		for _, symlink := range dir.GetSymlinks() {
+			entries[prefix+symlink.GetName()] = fmt.Sprintf("symlink target=%q properties=%v", symlink.GetTarget(), symlink.GetNodeProperties())
+		}
+		for _, d := range dir.GetDirectories() {
+			path := prefix + d.GetName() + "/"
+			entries[path] = "directory"
+			visit(path, d.GetDigest())
+		}
+	}
+	visit("", root)
+	return entries
+}
+
+var lazyCoreProbeReproxyDir = regexp.MustCompile(`^w/\.reproxy_tmp/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/$`)
+
+func lazyCoreCheckProbeInputs(entries map[string]string) error {
+	if entries["w/"] != "directory" {
+		return fmt.Errorf("worker probe has no working directory: %v", entries)
+	}
+	count := 0
+	for path, kind := range entries {
+		if kind == "directory" {
+			switch path {
+			case "w/", "w/.reproxy_tmp/":
+				continue
+			}
+			if lazyCoreProbeReproxyDir.MatchString(path) && count == 0 {
+				count++
+				continue
+			}
+		}
+		return fmt.Errorf("worker probe staged an unexpected input %q: %s", path, kind)
+	}
+	if _, tmp := entries["w/.reproxy_tmp/"]; tmp && count != 1 {
+		return fmt.Errorf("worker probe scratch parent has no execution directory")
+	}
+	return nil
+}
+
+func TestLazyCoreProbeInputsRejectPlantedFiles(t *testing.T) {
+	const scratch = "w/.reproxy_tmp/04570ec5-d694-4d5e-a4b3-efd4e3cdd6b9/"
+	inputs := map[string]string{"w/": "directory", "w/.reproxy_tmp/": "directory", scratch: "directory"}
+	integrityOK(t, lazyCoreCheckProbeInputs(inputs))
+	for _, path := range []string{"w/planted.lean", scratch + "planted.lean"} {
+		inputs[path] = "file digest=planted executable=false"
+		err := lazyCoreCheckProbeInputs(inputs)
+		if err == nil || !strings.Contains(err.Error(), path) {
+			t.Fatalf("worker probe did not refuse the planted file %q: %v", path, err)
+		}
+		delete(inputs, path)
+	}
+}
+
+func TestLostReaderObserverRequiresBoundSetup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"legacy-source", []string{"src/P/A1.lean", "--setup", "setup/P/A1.json"}, "A1"},
+		{"checkpoint-source", []string{"P/A1.lean", "--setup", "setup/P/A1.json"}, "A1"},
+		{"paired-source", []string{"./P/A1.lean", "--setup", "setup/P/A1.json"}, "A1"},
+		{"stale-source-only", []string{"src/P/A1.lean"}, ""},
+		{"unbound-setup-path", []string{"./P/A1.lean", "--other", "setup/P/A1.json"}, ""},
+		{"different-module-setup", []string{"./P/A1.lean", "--setup", "setup/P/B1.json"}, ""},
+		{"setup-without-source", []string{"--setup", "setup/P/A1.json"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := lostReaderCompileModule(tc.args); got != tc.want {
+				t.Fatalf("compile module for %q = %q, want %q", tc.args, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestLazyModuleResultsAndHashActionsUseTheServiceCache(t *testing.T) {
@@ -791,9 +989,13 @@ func TestLazyCacheMappingsReplayAndExportTheSameArchives(t *testing.T) {
 				t.Fatalf("expected only Execute of %q with skip_cache_lookup and no outputs; got %s %s (skipCache=%t)\nAction: %v\nCommand: %v",
 					probe.command.GetArguments(), req.method, req.action, req.skipCache, action, command)
 			}
-			if req.action != probe.id {
-				t.Logf("worker probe has a different Action digest: seed %s (%v), observed %s (%v)\nseed Command: %v\nobserved Command: %v",
-					probe.id, probe.action, req.action, action, probe.command, command)
+			// Ignore only reproxy's per-execution empty scratch directory on
+			// worker probes. Command and the rest of the Action must match.
+			integrityOK(t, lazyCoreCheckProbeInputs(lazyCoreProbeRoot(t, c, probe.action.GetInputRootDigest())))
+			integrityOK(t, lazyCoreCheckProbeInputs(lazyCoreProbeRoot(t, c, action.GetInputRootDigest())))
+			action.InputRootDigest = probe.action.GetInputRootDigest()
+			if !proto.Equal(action, probe.action) || !proto.Equal(command, probe.command) {
+				t.Fatalf("worker probe Action or Command differs after excluding empty reproxy scratch: %v / %v", action, command)
 			}
 		}
 		if n := len(traffic); n < minProbes || n > maxProbes {
@@ -932,6 +1134,36 @@ func TestLazyCacheMappingsReplayAndExportTheSameArchives(t *testing.T) {
 	}
 	if !reflect.DeepEqual(stageFiles(eagerStage), stageFiles(heldStage)) {
 		t.Fatal("eager and held exports staged different archive names or bytes")
+	}
+	// Actual module compiles are cacheable: unlike the --githash probes, a
+	// compile must never stage reproxy's ephemeral working directories.
+	type compileDigests struct{ action, command string }
+	compiled := map[string]compileDigests{}
+	for _, call := range calls() {
+		name := lostReaderCompileModule(call.command.GetArguments())
+		if name == "" {
+			continue
+		}
+		for path := range lazyCoreProbeRoot(t, c, call.action.GetInputRootDigest()) {
+			if slices.Contains(strings.Split(path, "/"), ".reproxy_tmp") {
+				t.Fatalf("module compile %s %s staged reproxy scratch %q", name, call.id, path)
+			}
+		}
+		got := compileDigests{call.id.String(), digest.NewFromProtoUnvalidated(call.action.GetCommandDigest()).String()}
+		if existing, ok := compiled[name]; ok && existing != got {
+			t.Fatalf("module compile %s changed Action or Command: got %+v want %+v", name, got, existing)
+		}
+		compiled[name] = got
+	}
+	if len(compiled) != len(mods) {
+		t.Fatalf("compile-root check saw %d modules, want %d", len(compiled), len(mods))
+	}
+	for _, mod := range mods {
+		name := filepath.Base(mod)
+		if got := compiled[name]; got.action != traces[mod].Remote.Action {
+			t.Fatalf("module compile %s Action = %s, want trace's %s", mod, got.action, traces[mod].Remote.Action)
+		}
+		t.Logf("module compile root has no reproxy scratch: %s action=%s command=%s", mod, compiled[name].action, compiled[name].command)
 	}
 }
 

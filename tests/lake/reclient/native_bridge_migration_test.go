@@ -660,8 +660,10 @@ func TestNativePromotionExportsCurrentArtifacts(t *testing.T) {
 	nativeRouteOK(t, c, root, cc, false, nil, "cache", "stage", manifest, stage)
 	freshEnv := []string{cutoff, "LAKE_CACHE_DIR=" + t.TempDir()}
 	readerDir := t.TempDir()
-	readerCC := nativeRouteCC{filepath.Join(readerDir, "cc"), filepath.Join(readerDir, "calls")}
-	nativeRouteWrite(t, readerCC.log, "", 0644)
+	// The paired Lake hashes LAKE_CC_ENV into native keys. Keep the witness path the
+	// same as the writer's; only the reader's compiler executable may change.
+	readerCC := nativeRouteCC{filepath.Join(readerDir, "cc"), cc.log}
+	beforeReader := len(cc.calls(t))
 	nativeRouteWrite(t, readerCC.path, `#!/bin/sh
 case "$1" in
   -c|-shared) printf '%s\t%s\n' "$1" "$3" >> "$NATIVE_ROUTE_CC_LOG" ;;
@@ -669,7 +671,19 @@ esac
 exec env -i PATH=/usr/bin:/bin /usr/bin/cc "$@"
 `, 0755)
 	nativeRouteOK(t, c, fresh, readerCC, false, freshEnv, "cache", "unstage", stage)
-	out := nativeRouteOK(t, c, fresh, readerCC, false, freshEnv, "build", "Use2", "Nat0:shared")
+	out := nativeRouteOK(t, c, fresh, readerCC, false, freshEnv, "build", "-v", "Use2", "Nat0:shared")
+	for _, output := range outputs {
+		if !strings.HasSuffix(output.checkout, ".so") {
+			continue
+		}
+		var exported, restored nativeMigrationTrace
+		integrityOK(t, json.Unmarshal(nativeRouteRead(t, filepath.Join(root, nativeRouteBuildDir, output.checkout+".trace")), &exported))
+		integrityOK(t, json.Unmarshal(nativeRouteRead(t, filepath.Join(fresh, nativeRouteBuildDir, output.checkout+".trace")), &restored))
+		t.Logf("native cache facet %s: exported=%s restored=%s", output.target, exported.DepHash, restored.DepHash)
+		if exported.DepHash == "" || exported.DepHash != restored.DepHash {
+			t.Errorf("%s did not restore under its exported native input key", output.target)
+		}
+	}
 	// The ordinary object trace includes the local compiler's identity.
 	// Only objects may rebuild; Lake labels the exporting job ":c.o" too.
 	for line := range strings.SplitSeq(out, "\n") {
@@ -680,7 +694,11 @@ exec env -i PATH=/usr/bin:/bin /usr/bin/cc "$@"
 			}
 		}
 	}
-	if strings.Contains(readerCC.calls(t), "-shared\t") || c.fake.executeCount.Load() != beforeRestore {
+	readerCalls := readerCC.calls(t)
+	if len(readerCalls) < beforeReader {
+		t.Fatal("reader truncated the shared compiler witness")
+	}
+	if strings.Contains(readerCalls[beforeReader:], "-shared\t") || c.fake.executeCount.Load() != beforeRestore {
 		t.Errorf("fresh archive restore linked a library or contacted the service:\n%s", out)
 	}
 	for _, rel := range readBack {

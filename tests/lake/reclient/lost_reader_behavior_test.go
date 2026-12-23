@@ -94,6 +94,28 @@ type lostReaderCase struct {
 	compiles []lostReaderCompile
 }
 
+func lostReaderCompileModule(args []string) string {
+	i := slices.Index(args, "--setup")
+	if i < 0 || i+1 == len(args) {
+		return ""
+	}
+	stem, ok := strings.CutPrefix(args[i+1], "setup/P/")
+	if !ok {
+		return ""
+	}
+	module, ok := strings.CutSuffix(stem, ".json")
+	if !ok || module == "" || strings.Contains(module, "/") {
+		return ""
+	}
+	// The setup identifies the module; bind it to the same source whether the
+	// compiler uses the neutral input name or its package-relative spelling.
+	source := "P/" + module + ".lean"
+	if slices.Contains(args, "src/"+source) || slices.Contains(args, source) || slices.Contains(args, "./"+source) {
+		return module
+	}
+	return ""
+}
+
 func startLostReaderCase(t *testing.T) *lostReaderCase {
 	t.Helper()
 	c := startCachePolicyCase(t)
@@ -111,13 +133,9 @@ func startLostReaderCase(t *testing.T) *lostReaderCase {
 		if err := c.fake.object(a.GetCommandDigest(), cmd); err != nil {
 			return nil, err
 		}
-		for _, arg := range cmd.GetArguments() {
-			stem, ok := strings.CutPrefix(arg, "src/P/")
-			if !ok || !strings.HasSuffix(stem, ".lean") {
-				continue
-			}
+		if module := lostReaderCompileModule(cmd.GetArguments()); module != "" {
 			call := lostReaderCompile{
-				module:    strings.TrimSuffix(stem, ".lean"),
+				module:    module,
 				action:    digest.NewFromProtoUnvalidated(req.GetActionDigest()).String(),
 				skipCache: req.GetSkipCacheLookup(),
 			}

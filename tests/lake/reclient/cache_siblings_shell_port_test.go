@@ -151,14 +151,34 @@ func TestKeptModuleNoBuildPreservesOutputsBeforeServiceReplacement(t *testing.T)
 			flags := []string{"LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=1", "LAKE_REMOTE_EXEC_SKIP_CACHE=1"}
 			if tc.name != "replay-export" {
 				c.probeUnavailable.Store(tc.offline)
-				out, err := runSessionBuild(t, c, root, t.TempDir(), "fail",
-					append(slices.Clone(flags), fmt.Sprintf("LAKE_ARTIFACT_CACHE=%t", tc.mapping), "LAKE_RESTORE_ARTIFACTS=1"), "--no-build", "+P.B")
-				nativeRouteExit(t, out, err, 3)
-				integrityEqual(t, bTrace, keptTrace)
-				integrityEqual(t, bOlean, keptBytes)
-				if len(inputBridgeModuleCalls(calls())) != 0 {
-					t.Fatal("--no-build sent a kept module or its dependency to the service")
+				noBuild := func() (string, error) {
+					return runSessionBuild(t, c, root, t.TempDir(), "fail",
+						append(slices.Clone(flags), fmt.Sprintf("LAKE_ARTIFACT_CACHE=%t", tc.mapping), "LAKE_RESTORE_ARTIFACTS=1"), "--no-build", "+P.B")
 				}
+				unchanged := func() {
+					integrityEqual(t, bTrace, keptTrace)
+					integrityEqual(t, bOlean, keptBytes)
+					if len(inputBridgeModuleCalls(calls())) != 0 {
+						t.Fatal("--no-build sent a kept module or its dependency to the service")
+					}
+				}
+				// The cutoff has already kept B after an unused import edit, without
+				// an external checker. This is a valid current output.
+				out, err := noBuild()
+				if err != nil {
+					t.Fatalf("cutoff no-build rejected a current output: %v\n%s", err, out)
+				}
+				unchanged()
+				t.Log("cutoff no-build accepted a current output without service execution")
+				// Keep the refusal check on a source that really requires compilation,
+				// even when the prior compiled mapping is available.
+				bSource := filepath.Join(root, "P/B.lean")
+				archivePromotionReplace(t, bSource, []byte(files["P/B.lean"]+"def changed : Nat := 9\n"))
+				out, err = noBuild()
+				nativeRouteExit(t, out, err, 3)
+				unchanged()
+				t.Log("cutoff no-build refused the changed source without service execution")
+				archivePromotionReplace(t, bSource, []byte(files["P/B.lean"]))
 				c.probeUnavailable.Store(false)
 			}
 			export := filepath.Join(root, "outputs.jsonl")
