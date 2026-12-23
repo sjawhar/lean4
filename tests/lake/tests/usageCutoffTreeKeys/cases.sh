@@ -37,3 +37,6 @@ while read -r tk_name tk_kind _; do
   SLICED_CASES+=" tk_sproute_${tk_name//./_}"
 done < "$(dirname "${BASH_SOURCE[0]}")/../usageKeys.routes"
 export LAKE_USAGE_CUTOFF_TRACE=1
+# c-index (6), SIFT: each key's keep case with that key in the release's default set, and the setting empty
+# (`tk_dflt_*` in treekeys.sh)
+SLICED_CASES+=" tk_dflt_simp tk_dflt_grind tk_dflt_inst tk_dflt_empty"

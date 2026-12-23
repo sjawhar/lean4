@@ -48,7 +48,10 @@ A row is an object with exactly these fields:
   modules      [path], the files that are written as `module` files after the last edit (the text says so too; the
                gate uses the list);
   dependency   null or {name, lib}: a dependency package in the directory `name`, required by path, with the library
-               `lib`, globs `lib.+`; the rows' paths of its files start with `name/`.
+               `lib`, globs `lib.+`; the rows' paths of its files start with `name/`;
+  defaultOff   null or [key]: usage key names (`Lean.ModuleUsage.UsageKey.name`) the row adds to the release's default
+               set of keys read whole (LINUX-4034), given to Lake's build in LAKE_USAGE_KEYS_DEFAULT_OFF_TEST
+               (comma-separated; null leaves it unset).
 
 The root package is fixed: library `Fix`, globs `Fix.+`. An unknown field, a missing field or an unknown damage id fails
 the row. Each row prints `CASE <name>: PASS|FAIL|N/A`; the runner exits 1 if any row fails, and with no row run. CASES
@@ -56,7 +59,9 @@ selects rows by name (and the controls by theirs). FORMAT.md gives the format's 
 """
 import hashlib, json, os, re, shutil, subprocess, sys
 
-FIELDS = {"name", "base", "edits", "expect", "mustCompile", "damage", "modules", "dependency"}
+FIELDS = {"name", "base", "edits", "expect", "mustCompile", "damage", "modules", "dependency", "defaultOff"}
+# the test setting that adds keys to the release's default set (`Lake.usageKeysDefaultOff`), from a row's `defaultOff`
+DEFAULT_OFF_VAR = "LAKE_USAGE_KEYS_DEFAULT_OFF_TEST"
 SITE_FIELDS = {"rule", "check", "module", "artifact"}
 # a closure cause and its table parts (LINUX-4034), compared where a site has them
 CAUSE_FIELDS = {"cause", "tables"}
@@ -125,6 +130,10 @@ def check_row(row):
                             not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", v)
                                     for v in dep.values())):
         fail_row(f"ill-formed dependency {dep}")
+    off = row["defaultOff"]
+    if off is not None and (not isinstance(off, list) or not off or
+                            not all(isinstance(k, str) and re.fullmatch(r"[a-z]+", k) for k in off)):
+        fail_row(f"ill-formed defaultOff {off}")
 
 
 def write_files(files):
@@ -266,6 +275,9 @@ def run_row(row, lake, root, control=None, buck=None):
     os.chdir(work)
     env = dict(os.environ, LAKE_USAGE_CUTOFF="1", LAKE_USAGE_CUTOFF_TRACE="1", LAKE_CACHE_DIR="",
                LAKE_ARTIFACT_CACHE="false", LAKE_USAGE_DECIDE_REPLAY="1", LAKE_USAGE_DECIDE_EAGER="1")
+    env.pop(DEFAULT_OFF_VAR, None)
+    if row["defaultOff"] is not None:
+        env[DEFAULT_OFF_VAR] = ",".join(row["defaultOff"])
     if control:
         var, value = CONTROLS[control][:2]
         env[var] = value

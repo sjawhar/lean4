@@ -23,7 +23,8 @@
     ],
     "damage": null,
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "compile_used_change",
@@ -50,7 +51,8 @@
     ],
     "damage": null,
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "damage_binding",
@@ -77,7 +79,8 @@
     ],
     "damage": "binding",
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "damage_modsys_pin",
@@ -104,7 +107,8 @@
     ],
     "damage": "modsys_pin",
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "damage_extra_olean",
@@ -132,7 +136,8 @@
     ],
     "damage": "extra_olean",
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "keep_extra_unchanged",
@@ -159,7 +164,8 @@
     ],
     "damage": null,
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "left_closure_closure_check",
@@ -188,7 +194,8 @@
     ],
     "damage": null,
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "module_pin_equal",
@@ -217,7 +224,8 @@
     "modules": [
       "Fix/MM.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "module_pin_public_change",
@@ -247,7 +255,8 @@
     "modules": [
       "Fix/MM.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "module_pin_private_change",
@@ -277,7 +286,8 @@
     "modules": [
       "Fix/MM.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "module_pin_ir_change",
@@ -307,7 +317,8 @@
     "modules": [
       "Fix/MM.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "compile_kernel_duplicate",
@@ -335,7 +346,8 @@
     ],
     "damage": null,
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "keep_kernel_names_differ",
@@ -364,7 +376,8 @@
     "modules": [
       "Fix/MM.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "compile_seal_breach",
@@ -394,7 +407,8 @@
     "modules": [
       "Fix/K.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "keep_import_all_unsealed",
@@ -423,7 +437,8 @@
     "modules": [
       "Fix/K.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "keep_plain_import_sealed",
@@ -452,7 +467,8 @@
     "modules": [
       "Fix/K.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "keep_direct_unused",
@@ -479,7 +495,8 @@
     ],
     "damage": null,
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "compile_direct_key",
@@ -507,7 +524,8 @@
     ],
     "damage": "direct_key",
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_flat_keep",
@@ -536,7 +554,8 @@
       "Fix/M.lean",
       "Fix/N.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_exported_used",
@@ -571,7 +590,8 @@
       "Fix/M.lean",
       "Fix/N.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_flat_changed",
@@ -605,7 +625,8 @@
     "modules": [
       "Fix/M.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_rows_keep",
@@ -638,7 +659,8 @@
       "Fix/L.lean",
       "Fix/P.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_rows_changed",
@@ -677,7 +699,8 @@
       "Fix/L.lean",
       "Fix/P.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_private_read_keep",
@@ -706,7 +729,8 @@
       "Fix/M.lean",
       "Fix/N.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_private_read",
@@ -741,7 +765,8 @@
       "Fix/M.lean",
       "Fix/N.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_exported_view_keep",
@@ -770,7 +795,8 @@
       "Fix/M.lean",
       "Fix/N.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_exported_view",
@@ -805,7 +831,8 @@
       "Fix/M.lean",
       "Fix/N.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_seal_chain",
@@ -842,7 +869,8 @@
       "Fix/W.lean",
       "Fix/N.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_import_all_unsealed",
@@ -871,7 +899,8 @@
       "Fix/M.lean",
       "Fix/N.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_plain_reader_keep",
@@ -899,7 +928,8 @@
     "modules": [
       "Fix/MM.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_dep_keep",
@@ -931,7 +961,8 @@
     "dependency": {
       "name": "dep",
       "lib": "Dep"
-    }
+    },
+    "defaultOff": null
   },
   {
     "name": "modfile_dep_used",
@@ -969,7 +1000,8 @@
     "dependency": {
       "name": "dep",
       "lib": "Dep"
-    }
+    },
+    "defaultOff": null
   },
   {
     "name": "modfile_sealed_reads",
@@ -1018,7 +1050,8 @@
       "Fix/R.lean",
       "Fix/N.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_sealed_reads_ctl",
@@ -1061,7 +1094,8 @@
       "Fix/R.lean",
       "Fix/N.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "modfile_composed_deep_keep",
@@ -1091,7 +1125,8 @@
     "modules": [
       "Fix/Z.lean"
     ],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "closure_order",
@@ -1127,7 +1162,8 @@
     ],
     "damage": null,
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
   },
   {
     "name": "closure_tables",
@@ -1161,6 +1197,205 @@
     ],
     "damage": null,
     "modules": [],
-    "dependency": null
+    "dependency": null,
+    "defaultOff": null
+  },
+  {
+    "name": "default_off_simp_keep",
+    "base": {
+      "Fix/A.lean": "def myF (n : Nat) : Nat := n\ndef myG (n : Nat) : Nat := n\n@[simp] theorem myF_myG (n : Nat) : myF (myG n) = n := rfl\n",
+      "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\n",
+      "Fix/N.lean": "import Fix.A\nimport Fix.Z\ndef v : Nat := by\n  first | (suffices _h : myF (myG 3) = 3 from 1; (simp); done) | exact 2\n"
+    },
+    "edits": [
+      {
+        "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\ndef zNew (n : Nat) : Nat := n\n@[simp] theorem zNew_eq (n : Nat) : zNew n = n := rfl\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.Z"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null,
+    "defaultOff": null
+  },
+  {
+    "name": "default_off_simp",
+    "base": {
+      "Fix/A.lean": "def myF (n : Nat) : Nat := n\ndef myG (n : Nat) : Nat := n\n@[simp] theorem myF_myG (n : Nat) : myF (myG n) = n := rfl\n",
+      "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\n",
+      "Fix/N.lean": "import Fix.A\nimport Fix.Z\ndef v : Nat := by\n  first | (suffices _h : myF (myG 3) = 3 from 1; (simp); done) | exact 2\n"
+    },
+    "edits": [
+      {
+        "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\ndef zNew (n : Nat) : Nat := n\n@[simp] theorem zNew_eq (n : Nat) : zNew n = n := rfl\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "the Lean.Meta.simpExtension entries of its closure changed, and its key simp is in the release's default set",
+        "site": {
+          "rule": "read-tree",
+          "check": null,
+          "module": null,
+          "artifact": null,
+          "cause": "default-off",
+          "tables": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.Z",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null,
+    "defaultOff": [
+      "simp"
+    ]
+  },
+  {
+    "name": "default_off_grind_keep",
+    "base": {
+      "Fix/A.lean": "@[irreducible] def gP (n : Nat) : Nat := n\n@[irreducible] def gR (n : Nat) : Nat := n\n",
+      "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\n",
+      "Fix/N.lean": "import Fix.A\nimport Fix.Z\ndef v : Nat := by\n  first | (suffices _h : gP 3 = 3 from 1; (grind); done) | exact 2\n"
+    },
+    "edits": [
+      {
+        "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\n@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.Z"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null,
+    "defaultOff": null
+  },
+  {
+    "name": "default_off_grind",
+    "base": {
+      "Fix/A.lean": "@[irreducible] def gP (n : Nat) : Nat := n\n@[irreducible] def gR (n : Nat) : Nat := n\n",
+      "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\n",
+      "Fix/N.lean": "import Fix.A\nimport Fix.Z\ndef v : Nat := by\n  first | (suffices _h : gP 3 = 3 from 1; (grind); done) | exact 2\n"
+    },
+    "edits": [
+      {
+        "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\n@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "the Lean.Meta.Grind.grindExt entries of its closure changed, and its key grind is in the release's default set",
+        "site": {
+          "rule": "read-tree",
+          "check": null,
+          "module": null,
+          "artifact": null,
+          "cause": "default-off",
+          "tables": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.Z",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null,
+    "defaultOff": [
+      "grind"
+    ]
+  },
+  {
+    "name": "default_off_inst_keep",
+    "base": {
+      "Fix/A.lean": "class MyC (α : Type) where\n  v : Nat\ninstance : MyC Nat := ⟨1⟩\n",
+      "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\n",
+      "Fix/N.lean": "import Fix.A\nimport Fix.Z\ndef v : Nat := MyC.v (α := Nat)\n"
+    },
+    "edits": [
+      {
+        "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\ninstance : MyC String := ⟨5⟩\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.Z"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null,
+    "defaultOff": null
+  },
+  {
+    "name": "default_off_inst",
+    "base": {
+      "Fix/A.lean": "class MyC (α : Type) where\n  v : Nat\ninstance : MyC Nat := ⟨1⟩\n",
+      "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\n",
+      "Fix/N.lean": "import Fix.A\nimport Fix.Z\ndef v : Nat := MyC.v (α := Nat)\n"
+    },
+    "edits": [
+      {
+        "Fix/Z.lean": "import Fix.A\ndef z0 : Nat := 0\ninstance : MyC String := ⟨5⟩\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.N",
+        "class": "compile",
+        "reason": "the instances of MyC in its closure changed, and its key inst is in the release's default set",
+        "site": {
+          "rule": "read-instances",
+          "check": null,
+          "module": null,
+          "artifact": null,
+          "cause": "default-off",
+          "tables": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.Z",
+      "Fix.N"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null,
+    "defaultOff": [
+      "inst"
+    ]
   }
 ]
