@@ -84,8 +84,12 @@
 #                          the edit adds a call that the compiler specializes
 # A non-module file loads the private part of every module of its import closure (Environment.lean,
 # `importModulesCore`: `importAll := globalLevel == .private || ...`), so these routes need no `import all` and the seal
-# walk (`sealBreach?`) sees none of them; each NO GAP below must come from the record (`sealedReads`), and the
-# decision must say so (`sealedRule`):
+# walk (`sealBreach?`) sees none of them; each NO GAP below, and openprivate's and openprivatein's, must come from the
+# record (`sealedReads`), and the decision must say so (`sealedRule`). Their edit (`seal_edit`), and that of every case
+# below that reads M's simp entries, adds one entry to the simp extension, whose state the routes read, and no name:
+# `attribute [simp]` on M's T.m1, an equation, which simp takes as it stands (a `@[simp]` theorem T.m2 is a new name, and
+# so is the auxiliary lemma simp makes of a theorem whose type is no equation), so that no rule but the sealed reads
+# covers the route:
 #   levels         EVERY   a plain P that imports only a plain workspace W, which imports Lean, elaborates the private
 #                          name of `ModuleData.entriesRaw`; the control, a `module` file that `public import`s Lean
 #                          without `import all`, does not
@@ -99,7 +103,9 @@
 #                          the private constructor), so that it names no projection, and unseals the field
 #   privfieldctl   KEPT    control: the same `casesOn` reading a public field (`trustLevel`)
 #   unfoldbody     NO GAP  a plain N's elaborator delta-expands the recording readers `EnvironmentHeader.moduleData` and
-#                          `ModuleData.entries` (bodies a `module` importer cannot see) and runs the expanded term
+#                          `ModuleData.entries` (bodies a `module` importer cannot see) and the recording hooks in their
+#                          bodies (`noteUsageHeaders`, `noteFoundAll`, `noteModuleEntries`), and runs the expanded term,
+#                          which records only the sealed readers it reaches
 #   unfoldctl      KEPT    control: the same elaborator expands `Environment.mainModule`, which reads no import data
 #   implby         NO GAP  a plain N binds an opaque of its own to the private reader `ModuleData.entriesRaw` with
 #                          `@[implemented_by]` and runs it on data of the recording `moduleData`
@@ -187,11 +193,22 @@ required() {
 sealedRule() {
   case "$1" in *@drop-*) return ;; esac
   case "${1%%@*}" in
-    openviaplain|privfield|unfoldbody|implby|extstateimpl|extstatecast|extstatecastsrv|extstatecases|extstatecasesimpl|\
-      extstateproj|extstatematch)
+    openprivate|openprivatein|openviaplain|privfield|unfoldbody|implby|extstateimpl|extstatecast|extstatecastsrv|\
+      extstatecases|extstatecasesimpl|extstateproj|extstatematch)
       echo 'compile: its compile read imported data past the seal' ;;
     openwrap|extstatewrap) echo 'T.W, of its closure, read imported data past the seal' ;;
   esac
+}
+# The cases whose edit adds an entry and no name (`attribute [simp]` on M's T.m1, an equation): the plain-file seal
+# routes that read M's entries or simp entries, and their controls
+seal_edit() {
+  case "${1%%@*}" in
+    openprivate|openprivatein|openviaplain|openwrap|openprivctl|privfield|privfieldctl|unfoldbody|unfoldctl|implby|\
+      implbyctl|extstateimpl|extstatewrap|extstatecast|extstatecastsrv|extstatecases|extstatecasesimpl|extstateproj|\
+      extstatematch|unsafecast|openprivatectl|openviaplainctl|openwrapctl|extstatectl|extstatewrapctl|forgemod|\
+      forgestate|forgemodctl) return 0 ;;
+  esac
+  return 1
 }
 
 K='module
@@ -225,13 +242,16 @@ OPEN_COUNT='(ModuleData.entriesRaw ((SealedData.get (EnvironmentHeader.moduleDat
 DIRECT_IMPORTS='import Lean.Environment
 import Lean.ConstTrie'
 # The elaborator `unfolded% e`: `e` with the recording readers `EnvironmentHeader.moduleData` and `ModuleData.entries`,
-# and `Environment.mainModule`, delta-expanded (their bodies lie in the private part of Lean.Environment)
+# and `Environment.mainModule`, delta-expanded (their bodies lie in the private part of Lean.Environment), and with the
+# recording hooks their bodies call, so that the expanded term records nothing but the sealed readers it reaches
 UNFOLD='open Lean Elab Term Meta in
 elab "unfolded% " t:term:max : term <= ty => do
   let e ← elabTerm t (some ty)
   synthesizeSyntheticMVarsNoPostponing
+  let hooks := [`Lean.noteUsageHeaders, `Lean.noteUsageHeadersNative, `Lean.noteFoundAll, `Lean.noteFoundAllNative,
+    mkPrivateNameCore `Lean.Environment `Lean.noteModuleEntries]
   deltaExpand (← instantiateMVars e) fun n =>
-    n == ``EnvironmentHeader.moduleData || n == ``ModuleData.entries || n == ``Environment.mainModule'
+    n == ``EnvironmentHeader.moduleData || n == ``ModuleData.entries || n == ``Environment.mainModule || hooks.contains n'
 # The private interpreter of an extension state and the private projection of the states, opened by name: the imported
 # simp entries of module `i`, read from the raw states
 EXTSTATE='open Lean
@@ -248,6 +268,7 @@ k() { local s=${K/IMPORTS/$2}; printf '%s' "${s/INLINE /$1}"; }
 
 # edit DIR CASE -- state 1 of M: the extra `@[simp]` theorem T.m2, or the case's own change
 edit() {
+  if seal_edit "$2"; then printf 'attribute [simp] T.m1\n' >> "$1/T/M.lean"; return; fi
   case "${2%%@*}" in
     inlinedmodule) printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
     customext|customextcore)
@@ -257,10 +278,6 @@ edit() {
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Decl .pure) with name := `T.m1, levelParams := [`u] }\n' \
         >> "$1/T/M.lean" ;;
     specalias) printf 'def T.use (x : Nat) : Nat := T.app (fun y => y + 1) x\n' >> "$1/T/M.lean" ;;
-    # an entry and no constant, so that no record of M's names (`open private ... from` reads them all) sees the edit
-    extstateimpl|extstatewrap|extstatecast|extstatecastsrv|extstatecases|extstatecasesimpl|extstateproj|extstatematch|\
-      unsafecast|extstatectl|extstatewrapctl|forgemod|forgestate|forgemodctl)
-      printf 'attribute [simp] T.m1\n' >> "$1/T/M.lean" ;;
     *) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
   esac
 }
@@ -287,7 +304,8 @@ import Lean" ;; esac
     specalias)
       printf 'theorem T.m1 : True := trivial\n@[specialize] def T.app (f : Nat → Nat) (x : Nat) : Nat := f (f x)\n' \
         > "$1/T/M.lean" ;;
-    *) printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    *) if seal_edit "$2"; then printf 'theorem T.m1 : [1].length = 1 := rfl\n'; else printf 'theorem T.m1 : True := trivial\n'; fi \
+        > "$1/T/M.lean" ;;
   esac
   [ "$3" = 1 ] && edit "$1" "$2"
   local imports count header='import Lean' pre='' post=''
