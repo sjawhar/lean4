@@ -138,6 +138,12 @@ def runAction (action : Name) : TermElabM Unit := do
   | `site.simprocs.getMatchWithExtra =>
     let s ← Simp.getSimprocs
     keep (← s.post.getMatchWithExtraIn (mkNatAdd (mkNatLit 1) (mkNatLit 0)) (usageTreeId s.usageTree 1))
+  -- grind's note of a theorem it activates from the grind set (`activateTheoremsCore`), for the usage writer's own
+  -- check, made alone as the site makes it: a whole `grind` run's count varies between compiles, which the fork half
+  -- (`forkhb` over grind's tests) measures instead
+  | `site.grind.activate =>
+    let s ← Grind.grindExt.getEMatchTheorems
+    keep (noteTreeReturned (usageTreeId (usageTreeTag Grind.grindExt.ext.name) 0) ``List.append_nil s)
   -- `noteResolved`: the module of one imported name
   | `site.resolve.moduleOf => keep ((← getEnv).getModuleIdxFor? ``Nat.add)
   -- `noteAllResolved`: the module of every imported name
@@ -246,6 +252,9 @@ hbprobe hbprobe.control.hbprobe.site.inst.getInstances runs site.inst.getInstanc
 hbprobe_warm site.inst.getGlobalInstancesByKey
 hbprobe hbprobe.site.inst.getGlobalInstancesByKey runs site.inst.getGlobalInstancesByKey
 hbprobe hbprobe.control.hbprobe.site.inst.getGlobalInstancesByKey runs site.inst.getGlobalInstancesByKey
+hbprobe_warm site.grind.activate
+hbprobe hbprobe.site.grind.activate runs site.grind.activate
+hbprobe hbprobe.control.hbprobe.site.grind.activate runs site.grind.activate
 hbprobe_warm site.resolve.moduleOf
 hbprobe hbprobe.site.resolve.moduleOf runs site.resolve.moduleOf
 hbprobe hbprobe.control.hbprobe.site.resolve.moduleOf runs site.resolve.moduleOf
