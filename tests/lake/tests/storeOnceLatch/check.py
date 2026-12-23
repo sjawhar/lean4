@@ -418,6 +418,10 @@ elif name == "crossBuildRetainedJob":
             "Build 1 did not verify live registry cell and pending probe before return")
     require("observation-a: retention-probe pass" in text,
             "observation (a) retention probe did not pass")
+    require(any(int(n) >= 1 for n in occurrences(r"build1 end queue length=(\d+)")),
+            "Build 1 did not end with an entry in its log")
+    require("build2 start queue length=0" in text,
+            "Build 2's log did not start empty")
     require("build2 X recId=1" in text and "build2 X->A joinId=0" in text,
             "Build 2 did not establish colliding RecId 1 / JoinId 0")
     require("no live record @storeOnceCross:x" in text,
