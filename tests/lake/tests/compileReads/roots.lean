@@ -10,12 +10,12 @@ left out observations under a directory that is not the toolchain Lake runs give
 under it: the check is the record's, not an observation's. A record that names no `filtered` is taken to have left out
 observations under both its directories. A wrapped `lean` (a toolchain of links whose `bin/lean` is a script running
 the real one) runs from a `sysroot` Lake does not run, but a `libDir` it does: a record that left out observations
-under the `libDir` only keeps its key.
+under the `libDir` only keeps its key. A record of format version 6, which lacks observations that leave a compile with
+no key (a write over an existing file, `chmod`, `chdir`, the machine's state), is unknown. The record's filter pairs
+each of its directories with that directory's own real path: a spelling under the `sysroot` whose real path is under
+the real path of the `libDir` only (a `libDir` that is a link out of the `sysroot`) stays in the record.
 -/
 open Lake System Lean
-
-def check (ok : Bool) (what : String) : IO Unit :=
-  unless ok do throw <| IO.userError s!"failed: {what}"
 
 /-- The verdict on a record whose toolchain is `sysroot`, whose observations are the loads of `obs`, and which left out
 observations under the directories `filtered?` names (none: the field is absent). -/
@@ -32,6 +32,12 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
   return v.reads
 
 #eval show IO Unit from do
+  -- Each failing check is printed, so that one run shows every check that fails
+  let failures ← IO.mkRef 0
+  let check (ok : Bool) (what : String) : IO Unit := do
+    unless ok do
+      IO.println s!"failed: {what}"
+      failures.modify (· + 1)
   -- The toolchain this `lean` runs from, by its real paths, as Lake passes them
   let some sysroot := (← IO.appPath).parent.bind (·.parent) | throw <| IO.userError "no sysroot"
   let real := (← IO.FS.realPath sysroot).toString
@@ -70,4 +76,35 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
   let r ← verdict dir real #[] ranFrom (filtered? := some #["handed"])
   check (!r.known) "a local record that left out the handed loads: no key"
   check (r.first? == some ("handed", "filtered")) "the verdict names what the record left out"
-  IO.println "ok"
+  -- A record of version 6 lacks observations that version 7 records, so Lake cannot take its verdict
+  let file := dir / "v6.json"
+  IO.FS.writeFile file <| Json.compress <| Json.mkObj
+    [("version", toJson (6 : Nat)), ("cwd", toJson dir.toString), ("sysroot", toJson real),
+     ("libDir", toJson s!"{real}/lib/lean"), ("filtered", toJson (#[] : Array String)),
+     ("reads", toJson (#[] : Array (Array String)))]
+  let v ← ModuleReads.ofLeanRecord file
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom}
+  check (v.reads == .unknown) "a record of version 6: unknown"
+  -- The filter pairs each directory with its own real path. `pair/tc` is the sysroot, its `lib` a link to
+  -- `pair/elsewhere`, so the libDir `pair/tc/lib/lean` is really `pair/elsewhere/lean`
+  let pair := dir / "pair"
+  IO.FS.createDirAll (pair / "tc" / "bin")
+  IO.FS.createDirAll (pair / "elsewhere" / "lean")
+  IO.FS.writeFile (pair / "elsewhere" / "lean" / "x") "x"
+  IO.FS.writeFile (pair / "tc" / "bin" / "g") "g"
+  let ln (target link : FilePath) : IO Unit := do
+    discard <| IO.Process.run {cmd := "ln", args := #["-sfn", target.toString, link.toString]}
+  ln "../elsewhere" (pair / "tc" / "lib")
+  ln ((← IO.FS.realPath (pair / "elsewhere" / "lean" / "x"))) (pair / "tc" / "bin" / "f")
+  let tc := (← IO.FS.realPath (pair / "tc")).toString
+  let entry (p : String) : Array String := #[p, "open", "c", "file:1:0.000000000:0.000000000", "1", "2", "0", ""]
+  -- `bin/f` is under the sysroot as spelled, and really under the libDir's real path only: it stays
+  let (kept, filtered) ← Lean.ReadRecord.filterEntries dir.toString tc s!"{tc}/lib/lean" #[entry s!"{tc}/bin/f"]
+  check (kept == #[entry s!"{tc}/bin/f"] && filtered.isEmpty)
+    "a spelling under the sysroot whose real path is under the libDir's real path only: kept"
+  -- The controls: a file under the sysroot, and one under the libDir, each really under its own directory, are left out
+  let (kept, filtered) ← Lean.ReadRecord.filterEntries dir.toString tc s!"{tc}/lib/lean"
+    #[entry s!"{tc}/bin/g", entry s!"{tc}/lib/lean/x"]
+  check (kept.isEmpty && filtered == #["libDir", "sysroot"])
+    "files under the sysroot and the libDir, really under their own directories: left out"
+  if (← failures.get) == 0 then IO.println "ok"

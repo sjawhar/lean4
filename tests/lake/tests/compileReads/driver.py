@@ -100,11 +100,11 @@ KEPT (stale); a keyed row's second build, after an edit that changes nothing it 
                   changes
   scratchdir-keep makes a directory and a file in a directory of `IO.FS.withTempDir`, reads the file, lists both
                   directories: KEPT; `data/other.txt` changes
-  tc-exists, tc-open, tc-mmap, tc-dlopen, tc-exec   one observation of each operation that the key holds by the
-                  toolchain's identity, of a path under the toolchain (`lean`'s own `lib/lean/Init.olean`, its
-                  `libLake_shared.so`, its `bin/lean --version`): KEPT, and the record that `lean --reads` writes for
-                  the module leaves the observation out (`Lean.ReadRecord.keyedByToolchain`), else RECORD;
-                  `data/other.txt` changes
+  tc-exists, tc-open, tc-mmap, tc-dlopen, tc-exec, tc-apppath   one observation of each operation that the key holds
+                  by the toolchain's identity, of a path under the toolchain (`lean`'s own `lib/lean/Init.olean`, its
+                  `libLake_shared.so`, its `bin/lean --version`, and `IO.appPath`, an `exists` of `bin/lean`): KEPT,
+                  and the record of every observation holds it while the record that `lean --reads` writes for the
+                  module leaves it out (`Lean.ReadRecord.keyedByToolchain`), else RECORD; `data/other.txt` changes
   tc-metadata, tc-realpath, tc-listing   a `metadata` of `lib/lean/Init.olean`, a real path and a listing of `lib/lean`
                   under the toolchain, which no key determines (a toolchain install's modification times, real paths
                   and listings differ between machines with the same toolchain): NO KEY, and the record keeps the
@@ -118,17 +118,35 @@ KEPT (stale); a keyed row's second build, after an edit that changes nothing it 
                   keeps the observation, whose real path is not the toolchain's, else RECORD; `data/other.txt` changes.
                   With `LEAN_READ_RECORD_PLANT=prefix` (a writer that tests a spelling's raw prefix only), both must fail
   save-existing   reads `Init/Prelude.olean` under the toolchain and saves its module data with `Lean.saveModuleData`
-                  over `data/snap.olean`, which exists before the build: the runtime's save through a temporary file and
-                  a rename observes nothing of the name, as a write through `IO.FS` over an existing file does (KEPT);
-                  `data/other.txt` changes
+                  over `data/snap.olean`, which exists before the build: the save's success observes what is at the
+                  name, as a write through `IO.FS` over an existing file does (NO KEY, naming `data/snap.olean`
+                  (create)); nothing changes
   save-new        the same save at a name that does not exist before either build: the save records a create there,
                   which the key does not determine (NO KEY, naming `data/snap.olean` (create)); the change removes the
                   file again
-and two held rows, built twice with nothing changed: `renamed`, which lists a directory it made with `IO.FS.createTempDir`
-after a writer outside the compile renamed an entry into it (the runtime holds the compile between the two), must give
-no key (NO KEY), else KEPT; `restored`, which reads `data/sel.txt`, declared, while the test has rewritten it (`b`) and
-puts it back (`a`) before the compile ends, must give no key, so the next build compiles `T.N` again and prints `a`
-(NO GAP), else GAP (the read digest catches a rewrite the hash after the compile misses).
+  nokey-write-existing, nokey-append-existing   `IO.FS.writeFile`, and a `.append` handle, of `data/out.txt`, which
+                  exists before each build, printing whether the write succeeded: its success observes what is at the
+                  name; the change makes `data/out.txt` a directory
+  nokey-chmod     `IO.setAccessRights` of `data/flag`, printing whether it succeeded; the change makes the file
+  nokey-chdir, nokey-uvchdir   `IO.Process.setCurrentDir`, and `Std.Internal.UV.System.chdir`, into `data/d` and back,
+                  printing whether it succeeded; the change makes the directory
+  nokey-system    `Std.Internal.UV.System.constrainedMemory`, a query of the machine's state (libuv reads the
+                  cgroup's limit from `/sys/fs/cgroup`); nothing changes
+  nokey-digeststamped, nokey-readstamped   `Lean.ModuleUsage.fileDigestStamped` and `readFileStamped` of
+                  `data/sel.txt`, declared, which return its stamp (device, inode, size, times) with its bytes' digest
+                  or its bytes; the change moves the file's modification time only
+  nokey-existsmetadata   the modification time of `data/sel.txt`, declared, through `System.FilePath.existsMetadata`;
+                  the change moves it
+  nokey-trylock   `IO.FS.Handle.tryLock` of a handle of `data/sel.txt`, declared, which tells whether another process
+                  holds a lock on it; nothing changes
+and three held rows, built twice with nothing changed: `renamed`, which lists a directory it made with
+`IO.FS.createTempDir` after a writer outside the compile renamed an entry into it (the runtime holds the compile between
+the two), must give no key (NO KEY), else KEPT; `restored`, which reads `data/sel.txt`, declared, while the test has
+rewritten it (`b`) and puts it back (`a`) before the compile ends, must give no key, so the next build compiles `T.N`
+again and prints `a` (NO GAP), else GAP (the read digest catches a rewrite the hash after the compile misses);
+`listedtwice`, which lists `pairs`, a declared `input_dir`, twice, while the test adds a file between the listings and
+removes it after the second: the next build must compile `T.N` again (NO GAP), else GAP (a record that keeps the first
+listing only, which matches the key).
 and `hadkey` (cutoff way): `T.N` reads `data/sel.txt`, declared, and is kept across an unused edit of `T.M`; then it
 also reads `data/other.txt`, undeclared, and builds; after one more unused edit of `T.M` it must compile again
 (NO GAP), not be kept by its earlier key (GAP).
@@ -509,6 +527,34 @@ RULE = {
     "scratchdir-keep": ('IO.FS.withTempDir fun d => do\n    IO.FS.createDir (d / "sub")\n'
                         '    IO.FS.writeFile (d / "sub" / "f.txt") "a"\n    discard <| d.readDir\n'
                         '    discard <| (d / "sub").readDir\n    IO.FS.readFile (d / "sub" / "f.txt")', False),
+    # A write or an append over `data/out.txt`, which exists before each build: its success observes what is at the
+    # name (a file this process can write); the change makes the name a directory
+    "nokey-write-existing": ('do\n    try\n      IO.FS.writeFile "data/out.txt" "x"\n      pure "wrote"\n'
+                             '    catch _ => pure "failed"', False),
+    "nokey-append-existing": ('do\n    try\n      let h ← IO.FS.Handle.mk "data/out.txt" .append\n'
+                              '      h.putStr "x"\n      h.flush\n      pure "wrote"\n    catch _ => pure "failed"',
+                              False),
+    # Whether each succeeds tells whether `data/flag` and `data/d` exist; the change makes them
+    "nokey-chmod": ('do\n    try\n      IO.setAccessRights "data/flag" {user := {read := true, write := true}}\n'
+                    '      pure "had"\n    catch _ => pure "none"', False),
+    "nokey-chdir": ('do\n    try\n      IO.Process.setCurrentDir "data/d"\n      IO.Process.setCurrentDir "../.."\n'
+                    '      pure "had"\n    catch _ => pure "none"', False),
+    "nokey-uvchdir": ('do\n    try\n      Std.Internal.UV.System.chdir "data/d"\n'
+                      '      Std.Internal.UV.System.chdir "../.."\n      pure "had"\n    catch _ => pure "none"', False),
+    # A query of the machine's state (libuv reads the cgroup's limit from `/sys/fs/cgroup`); nothing changes
+    "nokey-system": ('do\n    discard <| Std.Internal.UV.System.constrainedMemory\n    pure "asked"', False),
+    # `data/sel.txt`, declared, through the primitives that also return its stamp; the change moves its modification
+    # time only
+    "nokey-digeststamped": ('do\n    let d := (← Lean.ModuleUsage.fileDigestStamped "data/sel.txt").1\n'
+                            '    pure (toString d.hi)', True),
+    "nokey-readstamped": ('do\n    let b := (← Lean.ModuleUsage.readFileStamped "data/sel.txt").1\n'
+                          '    pure (toString b.size)', True),
+    # The modification time of `data/sel.txt`, declared, through `existsMetadata`, which the record holds as an
+    # `exists`; the change moves it
+    "nokey-existsmetadata": ('pure (toString (← System.FilePath.existsMetadata "data/sel.txt").modified.sec)', True),
+    # Whether another process holds a lock on `data/sel.txt`, declared (`tryLock`); nothing changes
+    "nokey-trylock": ('do\n    let h ← IO.FS.Handle.mk "data/sel.txt" .read\n    let got ← h.tryLock\n'
+                      '    discard <| h.readToEnd\n    pure (toString got)', True),
 }
 # The toolchain rows: the path under the toolchain each observes, and its operation in the record
 TC = 'let tc := (← IO.appPath).parent.get!.parent.get!\n    '
@@ -529,42 +575,60 @@ RULE.update({
     "tc-dotdot": ('do\n    ' + TC + 'let up := String.join (List.replicate (tc.components.filter (· != "")).length "../")\n'
                   '    IO.FS.readFile (tc.toString ++ "/" ++ up ++ "@TREE_REL@/data/other.txt")', False),
     "tc-symlink": ('do\n    ' + TC + 'IO.FS.readFile (tc / "lib" / "lean" / "cachehit-ws-link.txt")', False),
+    # `IO.appPath` (bv_decide finds its solver beside it): an existence check of the program, `bin/lean`
+    "tc-apppath": ('do\n    pure ((← IO.appPath).fileName.getD "")', False),
 })
-# The saves of module data through the runtime (`Lean.saveModuleData`): over a file that exists, which observes
-# nothing of it, as a write through `IO.FS` over an existing file does; and at a new name, a create
+# The saves of module data through the runtime (`Lean.saveModuleData`) through a temporary file and a rename: over a
+# file that exists, whose success observes what is at the name, as a write through `IO.FS` over an existing file does;
+# and at a new name, a create; both in `data/`, which the compile did not make
 SAVE = ('do\n    ' + TC + 'let (d, _) ← Lean.readModuleData (tc / "lib" / "lean" / "Init" / "Prelude.olean")\n'
         '    Lean.saveModuleData "data/snap.olean" `T.snap d\n    pure "saved"')
 RULE.update({"save-existing": (SAVE, False), "save-new": (SAVE, False)})
 # A toolchain row's import beyond `T.M`, and its observation: the path (under the toolchain, or `ws:` under the tree) and
 # the operation
 TC_IMPORTS = {"tc-mmap": "import Lean.Environment\n", "tc-dlopen": "import Lean.LoadDynlib\n",
-              "save-existing": "import Lean.Environment\n", "save-new": "import Lean.Environment\n"}
+              "save-existing": "import Lean.Environment\n", "save-new": "import Lean.Environment\n",
+              "nokey-uvchdir": "import Std.Internal.UV.System\n", "nokey-system": "import Std.Internal.UV.System\n",
+              "nokey-digeststamped": "import Lean.Util.ModuleUsage.Basic\n",
+              "nokey-readstamped": "import Lean.Util.ModuleUsage.Basic\n"}
 TC_OBS = {"tc-exists": ("lib/lean/Init.olean", "exists"), "tc-open": ("lib/lean/Init.olean", "open"),
           "tc-mmap": ("lib/lean/Init/Prelude.olean", "mmap"), "tc-dlopen": ("lib/lean/libLake_shared.so", "dlopen"),
           "tc-exec": ("bin/lean", "exec"), "tc-metadata": ("lib/lean/Init.olean", "metadata"),
           "tc-realpath": ("lib/lean", "realpath"), "tc-listing": ("lib/lean", "readdir"),
-          "tc-dotdot": ("ws:data/other.txt", "open"), "tc-symlink": ("lib/lean/cachehit-ws-link.txt", "open")}
+          "tc-dotdot": ("ws:data/other.txt", "open"), "tc-symlink": ("lib/lean/cachehit-ws-link.txt", "open"),
+          "tc-apppath": ("bin/lean", "exists")}
+# The toolchain rows whose observation the record spells by the real path of its object (`/proc/self/exe`)
+TC_REAL = ("tc-apppath",)
 # The toolchain rows whose observation the record keeps; it leaves out the others'
 TC_KEEP = ("tc-metadata", "tc-realpath", "tc-listing", "tc-dotdot", "tc-symlink")
 KEYED_RULES = ("keyed-control", "scratch-keep", "scratchdir-keep", "tc-exists", "tc-open", "tc-mmap", "tc-dlopen",
-               "tc-exec", "tc-symlink", "save-existing")
+               "tc-exec", "tc-symlink", "tc-apppath")
 # The part of the observed path that a no-key row's warning must name
 RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadata": "data/other.txt",
              "nokey-realpath": "data/link", "nokey-listing": "/data'", "nokey-create": "data/made.txt",
              "nokey-rewind": "data/sel.txt", "tc-metadata": "lib/lean/Init.olean", "tc-realpath": "/lib/lean'",
              "tc-listing": "/lib/lean'", "tc-dotdot": "data/other.txt", "nokey-remove": "data/flag'",
              "nokey-rename": "data/flag'", "nokey-link": "data/flag'", "nokey-rmdir": "data/d'",
-             "nokey-remove-reuse": "data/flag'", "save-new": "data/snap.olean' (create)"}
+             "nokey-remove-reuse": "data/flag'", "save-new": "data/snap.olean' (create)",
+             "save-existing": "data/snap.olean' (create)", "nokey-write-existing": "data/out.txt' (create)",
+             "nokey-append-existing": "data/out.txt' (create)", "nokey-chmod": "data/flag' (chmod)",
+             "nokey-chdir": "data/d' (chdir)", "nokey-uvchdir": "data/d' (chdir)",
+             "nokey-system": "constrainedMemory' (system)", "nokey-digeststamped": "data/sel.txt' (stamp)",
+             "nokey-readstamped": "data/sel.txt' (stamp)", "nokey-existsmetadata": "data/sel.txt'",
+             "nokey-trylock": "data/sel.txt' (open)"}
 # The rows whose compile removes or moves what the change made: the change is made again before the fresh tree is copied
 DESTRUCTIVE_RULES = ("nokey-remove", "nokey-rename", "nokey-link", "nokey-rmdir", "nokey-remove-reuse")
 
 
-def record_holds(t, rel, op, lake=None):
+def record_holds(t, rel, op, lake=None, full=False, real=False):
     """Whether the record that `lean --reads` writes for `T.N` in tree `t` (`lake env lean`, as Lake runs it) holds the
     observation `op` of `rel` under the toolchain `lean` runs from (`ws:rel`: under the tree), by its spelling with
-    `..` and empty components cancelled."""
+    `..` and empty components cancelled (with `real`, by its real path); with `full`, the record of every observation
+    (`LEAN_READ_RECORD_FULL=1`), before the writer leaves out what the toolchain's identity determines."""
     lake = lake or LAKE
     env = ENV | {k: v for k, v in os.environ.items() if k.startswith("LEAN_READ_RECORD_")}
+    if full:
+        env["LEAN_READ_RECORD_FULL"] = "1"
     prefix = subprocess.run(lake + ["env", "lean", "--print-prefix"], cwd=t, env=env, stdout=subprocess.PIPE,
                             text=True).stdout.strip()
     out = t / "reads-check.json"
@@ -573,6 +637,8 @@ def record_holds(t, rel, op, lake=None):
     base = str(t) if rel.startswith("ws:") else os.path.realpath(prefix)
     want = os.path.normpath(os.path.join(base, rel.removeprefix("ws:")))
     reads = json.loads(out.read_text())["reads"]
+    if real:
+        return any(e[1] == op and os.path.realpath(e[0]) == os.path.realpath(want) for e in reads)
     return any(e[1] == op and os.path.normpath(e[0]) == want for e in reads)
 
 
@@ -641,6 +707,15 @@ def rule_change(name, t):
     elif name == "save-new":
         # each build saves at a name that does not exist
         (t / "data/snap.olean").unlink(missing_ok=True)
+    elif name in ("nokey-write-existing", "nokey-append-existing"):
+        (t / "data/out.txt").unlink()
+        (t / "data/out.txt").mkdir()
+    elif name == "nokey-chmod":
+        put(t / "data/flag", "x")
+    elif name in ("nokey-chdir", "nokey-uvchdir"):
+        (t / "data/d").mkdir(exist_ok=True)
+    elif name in ("nokey-digeststamped", "nokey-readstamped", "nokey-existsmetadata"):
+        os.utime(t / "data/sel.txt", (1000000000, 1000000000))
 
 
 WARNING = "which its key does not determine"
@@ -673,13 +748,18 @@ def rule_case(name, way):
     rule_tree(t, body, declared, imports=TC_IMPORTS.get(name, ""))
     if name == "save-existing":
         put(t / "data/snap.olean", "a file the save replaces\n")
+    if name in ("nokey-write-existing", "nokey-append-existing"):
+        put(t / "data/out.txt", "old\n")
     (t / "data/link").symlink_to("sel.txt")
     # A no-key row's builds use a Lake cache of their own, which must stay without the module's outputs
     cache = ROOT / f"{name}-{way}-cache"
     cached = {} if name in KEYED_RULES else {"LAKE_CACHE_DIR": str(cache), "LAKE_ARTIFACT_CACHE": "true"}
     lake = tc_copy(t) if name == "tc-symlink" else None
     r0 = run(t, f"{name}-{way}-0", cutoff, cached, lake=lake)
-    in_record = record_holds(t, *TC_OBS[name], lake=lake) if name in TC_OBS else None
+    # A toolchain row's observation, in the record the writer writes and in the record of every observation
+    real = name in TC_REAL
+    in_record = record_holds(t, *TC_OBS[name], lake=lake, real=real) if name in TC_OBS else None
+    in_full = record_holds(t, *TC_OBS[name], lake=lake, full=True, real=real) if name in TC_OBS else None
     rule_change(name, t)
     r1 = run(t, f"{name}-{way}-1", cutoff, cached, lake=lake)
     if name in DESTRUCTIVE_RULES:
@@ -692,6 +772,9 @@ def rule_case(name, way):
     label = f"{name}-{way}-1"
     if r0["exit"] or r1["exit"] or fresh["exit"] or r0["value"] is None:
         status = "INVALID"
+    elif in_full is False:
+        # A toolchain row whose observation the runtime does not record at all
+        status = "RECORD"
     elif in_record is not None and in_record != (name in TC_KEEP):
         # A toolchain row whose record keeps an observation it must leave out, or leaves out one it must keep
         status = "RECORD"
@@ -704,7 +787,8 @@ def rule_case(name, way):
     else:
         status = "INVALID"
     row = dict(name=f"{name}-{way}", second_built=r1["built"], warned=warned(label), values=[r0["value"], r1["value"]],
-               fresh=fresh["value"], in_record=in_record, status=status, expect="KEPT" if keyed else "NO KEY")
+               fresh=fresh["value"], in_record=in_record, in_full=in_full, status=status,
+               expect="KEPT" if keyed else "NO KEY")
     row["ok"] = status == row["expect"]
     RESULTS.append(row)
     print(f"LAYER1-RESULT[{name}-{way}]: {status}: {json.dumps(row)}", flush=True)
@@ -816,6 +900,43 @@ def restored_case(way):
     print(f"LAYER1-RESULT[restored-{way}]: {status}: {json.dumps(row)}", flush=True)
 
 
+def listed_twice_case(way):
+    """`T.N` lists `pairs`, an `input_dir` the library needs, whose names the key holds; a writer outside the compile
+    adds `pairs/b.txt` (the runtime holds the compile), the compile lists `pairs` again and prints how many entries it
+    found, and the writer removes the file before the compile ends. Its record must not keep only the first listing,
+    which matches the key: the next build, with nothing changed, must compile `T.N` again and print 1 (NO GAP), not
+    keep it (GAP)."""
+    cutoff = way == "cutoff"
+    t = ROOT / f"listedtwice-{way}"
+    rule_tree(t, '"unused"', False)
+    put(t / "lakefile.toml", 'name = "layer1"\n[[input_dir]]\nname = "pairs"\npath = "pairs"\n'
+        '[[lean_lib]]\nname = "T"\nneeds = ["pairs"]\n')
+    put(t / "pairs/a.txt", "a\n")
+    put(t / "T/N.lean", 'import T.M\ndef T.n : Nat := T.a\n#eval show IO Unit from do\n'
+        '  discard <| System.FilePath.readDir "pairs"\n'
+        f'  {hold_probe("listed")}\n'
+        '  let n := (← System.FilePath.readDir "pairs").size\n'
+        f'  {hold_probe("relisted")}\n'
+        '  IO.println s!"LAYER1-VALUE: {n}"\n')
+    added = t / "pairs/b.txt"
+    r0 = run_held(t, f"listedtwice-{way}-0", cutoff,
+                  [("listed", lambda: put(added, "b\n")), ("relisted", lambda: added.unlink())])
+    r1 = run(t, f"listedtwice-{way}-1", cutoff)
+    if r0["exit"] or r1["exit"] or r0["value"] != "2":
+        status = "INVALID"
+    elif r1["built"] and r1["value"] == "1":
+        status = "NO GAP"
+    elif not r1["built"] and r1["value"] == "2":
+        status = "GAP"
+    else:
+        status = "INVALID"
+    row = dict(name=f"listedtwice-{way}", values=[r0["value"], r1["value"]], second_built=r1["built"],
+               status=status, expect="NO GAP")
+    row["ok"] = status == "NO GAP"
+    RESULTS.append(row)
+    print(f"LAYER1-RESULT[listedtwice-{way}]: {status}: {json.dumps(row)}", flush=True)
+
+
 def hadkey_case():
     # `include_str`, not `#eval`, which reads the whole imported environment, so that the cutoff can keep `T.N`
     def tree(other, unused):
@@ -849,7 +970,7 @@ names = sys.argv[1:] or [f"{c}-{w}" for c in
                           "readfilestamped", "filedigest", "filedigeststamped", "filestamp", "filemode", "stampsfine",
                           "loaddynlib", "crlf")
                          for w in ("plain", "cutoff")] + ["changed-plain", "symlink-plain", "declkeep-cutoff"]
-names = (names if sys.argv[1:] else [f"{r}-{w}" for r in list(RULE) + ["renamed", "restored"]
+names = (names if sys.argv[1:] else [f"{r}-{w}" for r in list(RULE) + ["renamed", "restored", "listedtwice"]
                                      for w in ("plain", "cutoff")] + ["hadkey-cutoff"] + names)
 for n in names:
     c, w = n.rsplit("-", 1)
@@ -859,6 +980,8 @@ for n in names:
         renamed_case(w)
     elif c == "restored":
         restored_case(w)
+    elif c == "listedtwice":
+        listed_twice_case(w)
     elif c == "hadkey":
         hadkey_case()
     else:
