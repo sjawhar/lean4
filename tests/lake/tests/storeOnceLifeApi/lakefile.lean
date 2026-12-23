@@ -20,6 +20,8 @@ so their holds never find the record's work ended) and on routes that the store'
   publishes later, so the check of that inner job reports the cycle through the snapshot.
 * `keptLinkHold`: a hold of a task whose links its record's ended life kept makes them count again
   through the hold, so its check runs, though every record above the holder is the held task's own.
+* `manyKeys`: reserves past a rehash of the table's key cells and past its first chunk of record
+  cells; every key still finds its own record, with its work, and no two records share an id.
 -/
 
 open Lake DSL
@@ -283,10 +285,30 @@ def keptLinkHold (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   IO.println s!"     {label}: cycle {cycle?}"
   expect tally label "V's hold of H reports the cycle through H's kept link" cycle?.isSome
 
+def manyKeys (tally : IO.Ref (Nat × Nat)) : IO Unit := do
+  let label := "manyKeys"
+  let res ← StoreReservations.new
+  let fresh : ReservationTable.CellTable StoreKey StoreSnap StoreWork ← ReservationTable.CellTable.empty
+  let keys := (List.range 4200).map fun i => BuildKey.module (.mkSimple s!"M{i}")
+  let works ← keys.mapM (reserve res)
+  let ids := works.map (·.id)
+  expect tally label "no two records share an id"
+    ((ids.foldl (·.insert ·) (∅ : Std.HashSet Nat)).size == keys.length)
+  let (found, grown) ← res.locked do
+    let found ← StoreReservations.onTable <| (keys.zip ids).allM fun (key, id) => do
+      let reserved ← ReservationTable.TableStore.reservation? (StoreKey.of key)
+      let recordKey ← ReservationTable.TableStore.key? id
+      let work ← (← get).work? id
+      return reserved == some id && recordKey == some (StoreKey.of key) && work.map (·.id) == some id
+    let table := (← get).table
+    return (found, table.keys.buckets.size > fresh.keys.buckets.size && table.records.chunks.size > 1)
+  expect tally label "the key cells rehashed and the record cells began a second chunk" grown
+  expect tally label "every key finds its own record, which has its key and its work" found
+
 script lifeApi do
   let tally ← IO.mkRef (0, 0)
   for run in [presentWork, holdWhileWorkRuns, keptThenMoved, cycleBeforeEntry, cycleAfterMove,
-      stackSameLife, stackLaterLife, wrongInputs, snapshotThroughBind, keptLinkHold] do
+      stackSameLife, stackLaterLife, wrongInputs, snapshotThroughBind, keptLinkHold, manyKeys] do
     run tally
   let (passed, failed) ← tally.get
   IO.println s!"store life API: {passed + failed} checks, {failed} failed"
