@@ -203,16 +203,16 @@ def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
       else
         return none
 
-/-- Records each candidate in `cs` as returned by a retrieval on the tree `tree` (`noteTreeReturned`), for the usage
+/-- Records each candidate in `cs` as returned by a retrieval on the tree `tree` (`noteOriginReturned`), for the usage
 writer's self-check. Called once per retrieval, so the rewriting loop stays the stock code; it allocates nothing. -/
 @[noinline] private partial def noteSimpReturned (tree : UInt64) (i : Nat) (cs : Array (SimpTheorem × Nat)) :
     Array (SimpTheorem × Nat) :=
-  if h : i < cs.size then noteSimpReturned tree (i + 1) (noteTreeReturned tree cs[i].1.origin.key cs) else cs
+  if h : i < cs.size then noteSimpReturned tree (i + 1) (noteOriginReturned tree cs[i].1.origin cs) else cs
 
 /-- `noteSimpReturned` for the candidates of `getMatchLiberal`. -/
 @[noinline] private partial def noteSimpReturnedLiberal (tree : UInt64) (i : Nat) (cs : Array SimpTheorem) :
     Array SimpTheorem :=
-  if h : i < cs.size then noteSimpReturnedLiberal tree (i + 1) (noteTreeReturned tree cs[i].origin.key cs) else cs
+  if h : i < cs.size then noteSimpReturnedLiberal tree (i + 1) (noteOriginReturned tree cs[i].origin cs) else cs
 
 /--
 Remark: the parameter tag is used for creating trace messages. It is irrelevant otherwise.
