@@ -1964,9 +1964,11 @@ structure ModuleLine where
   outcome : IO.Ref RemoteOutcome
   /-- How the job found its outputs without a compile: a cache restore, replay or usage keep. -/
   found : IO.Ref (Option RemoteOutcome)
-  /-- The result of the run of the module's action that the job sent again for a lost output
-  (`replayServiceRecord`), which is the job's result in place of a restore or replay. -/
+  /-- The result of the run of the module's action that the job sent again for a lost output (`replayServiceRecord`):
+  the job's result at each exit where it has its outputs (`ModuleLine.resultOr`). -/
   rerun : IO.Ref (Option RemoteOutcome)
+  /-- Whether that run's answer came from the service's cache, until the job counts it (`ModuleLine.countRerun`). -/
+  rerunCount : IO.Ref (Option Bool)
   /-- When the job's work started. -/
   start : IO.Ref (Option RemoteLogStart)
   written : IO.Ref Bool
@@ -1977,7 +1979,17 @@ def ModuleLine.new (cfg : RemoteExecConfig) (deferred : Std.Mutex (Option Dynami
   return {
     log? := cfg.log?, mayRebuildLocally := cfg.lazy && cfg.fallback == .compileLocally
     outcome := ← IO.mkRef (.error "setup"), found := ← IO.mkRef none, rerun := ← IO.mkRef none
-    start := ← IO.mkRef none, written := ← IO.mkRef false, deferred }
+    rerunCount := ← IO.mkRef none, start := ← IO.mkRef none, written := ← IO.mkRef false, deferred }
+
+/-- The job's result at an exit where it has its outputs: the result of the run that it sent again for a lost output,
+if it sent one, else `o`. -/
+def ModuleLine.resultOr (line : ModuleLine) (o : RemoteOutcome) : BaseIO RemoteOutcome :=
+  return (← line.rerun.get).getD o
+
+/-- Counts the run that the job sent again for a lost output, once its result is the job's: when the job has its
+outputs or fails. A job that leaves to the fallback drops it instead, as the fallback's build counts. -/
+def ModuleLine.countRerun (line : ModuleLine) : JobM Unit := do
+  if let some cached ← line.rerunCount.swap none then recordRemoteModule cached
 
 /-- Notes outputs found without a compile (`ModuleLine.found`): `bucket` when the shared remote cache's
 mapping named them, which is not the service, so with no record; else `local-cache` with `record?`. -/
@@ -3920,11 +3932,13 @@ longer exist, so a successful `run` with today's inputs is not sufficient eviden
 record retires the record (`retireRecord`). The record is one that this build selected for the module (with its
 artifacts, or as a producer that `registerServiceReplay` registered), which is of the inputs of the module's trace, so
 its replay may build the request's inputs. A reader's run (`BuildConfig.heldReader`) replays nothing
-(`materializeHeldFiles?`). The run counts on the end line as any service run of the module does, and its result is the
-line of the module's job `line?` when that job sends it. -/
+(`materializeHeldFiles?`). The service's answer is counted as any service run of the module is. With the module's own
+job's line `line?`, the answer is that line's outcome, the run's result is the job's at each exit where it has its
+outputs, and the job counts the run (`ModuleLine.countRerun`); a run that another job sends is counted here and adds
+no line. -/
 partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
     (setup : JobM ModulePreSetup) (byPath : Bool) (digest : RemoteExec.Digest)
-    (line? : Option ModuleLine := none) : JobM (Except PromotionError Unit) := do
+    (line? : Option ModuleLine) : JobM (Except PromotionError Unit) := do
   let usage := record.outputs.contains "usage"
   let outputFiles := mod.remoteOutputFiles usage
   let output := outputFiles.findSome? fun (_, ext, file) =>
@@ -3937,23 +3951,23 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
   let (epoch, answer) ← match ← runRetryingLost s request (retryInvalid? := source?.map mod.retrySourceByPath) with
     | .ok r => pure r
     | .error e => return .error e
+  let count (cached : Bool) : JobM Unit := match line? with
+    | some line => line.rerunCount.set (some cached)
+    | none => recordRemoteModule cached
   let result ← match answer with
-    | .ok r =>
-      recordRemoteModule r.cached
-      if let some line := line? then
-        line.rerun.set (some (.ofRun r (r.outputs.filterMap fun o =>
-          (outputFiles.find? (·.1 == o.rel)).map fun (_, ext, _) => (ext, o.digest))))
-      pure r
+    | .ok r => pure r
     | .error e =>
       -- An eager build uploads its own copy here instead, and an outage fails that upload as `UNAVAILABLE`.
       if e.code == .unavailable then
         return .error (.unavailable epoch s!"rebuilding {mod.name} on the build service failed: {e.message}")
-      -- These answers say the service ran the action and it failed there (contract C5.1), as for `leaveRunError`.
-      if e.code == .oom || e.code == .timeout || e.code == .diskLimit then
-        recordRemoteModule false
-        if let some line := line? then line.outcome.set (.ofError e)
+      if let some line := line? then line.outcome.set (.ofError e)
+      if e.code.ranAndFailed then
+        count false
         return .error (.failed s!"the build service's run of {mod.name} failed: {e.message}")
       return .error (.failed s!"rebuilding {mod.name} on the build service failed: {e.message}")
+  count result.cached
+  let run := RemoteOutcome.ofRun result (result.outputs.filterMap fun o =>
+    (outputFiles.find? (·.1 == o.rel)).map fun (_, ext, _) => (ext, o.digest))
   unless result.exitCode == 0 && result.action == record.action &&
       result.outputs.size == record.outputs.size &&
       record.outputs.toList.all (fun (ext, expected) =>
@@ -3961,8 +3975,13 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
           result.outputs.any fun o =>
             o.rel == rel && o.digest == expected.digest && o.executable == expected.executable) do
     mod.retireRecord record
+    if let some line := line? then line.outcome.set run
     return .error (.failed s!"{mod.name}: cannot recover {output.getD "its output"} ({digest}) from its original \
       build-service action; run `lake build {mod.name}`")
+  if let some line := line? then
+    line.rerun.set (some run)
+    -- Until the job has the outputs, a failure of its fetch is the run's, as after `buildRemote`'s run.
+    line.outcome.set (run.asError "materialize")
   -- The original trace and cache mapping already contain exactly the recovered record.
   return .ok ()
 
@@ -3978,12 +3997,12 @@ partial def Module.registerServiceReplay (mod : Module) (s : RemoteSession) (rec
       | some art => if art.path == localFile then files else files.push (art.path, o.digest)
       | none => files
   registerModuleBlobProducers files {
-    action := record.action, run := fun digest => mod.replayServiceRecord s record setup byPath digest }
+    action := record.action, run := fun digest => mod.replayServiceRecord s record setup byPath digest none }
 
 end
 
 def Module.serviceReplay (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
-    (setup : JobM ModulePreSetup) (line? : Option ModuleLine := none) : BlobReplay :=
+    (setup : JobM ModulePreSetup) (line? : Option ModuleLine) : BlobReplay :=
   {action := record.action, run := fun digest => mod.replayServiceRecord s record setup false digest line?}
 
 /-- The module's service record (the one selected with `arts?`, else its saved trace's), its output descriptors and
@@ -4129,7 +4148,7 @@ def Module.fetchHeldOutputs (mod : Module) (record : RemoteExec.Record) (descrs 
     failure
   -- An untraced result already registered the source mode of its action when it ran.
   let replay? := if arts?.any (·.untraced) then none else some fun s =>
-    mod.serviceReplay s record (do (← mod.presetup.fetch).await)
+    mod.serviceReplay s record (do (← mod.presetup.fetch).await) none
   unless (← mod.fetchRecordedOutputs? record exts (some descrs) arts? replay? lost?) do
     mod.buildHeldLocally exts (arts?.map (·.descrs))
 
@@ -4248,7 +4267,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let result ← match r with
     | .ok r => pure r
     | .error e =>
-      if usage && (e.code == .oom || e.code == .timeout || e.code == .diskLimit) then
+      if usage && e.code.ranAndFailed then
         mod.discardFailedUsage
       leaveRunError s outcome why pos runEpoch mod.name.toString recordRemoteModule e
   try
@@ -4398,7 +4417,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
           dropLogFrom pos
           return none
       mod.registerServiceReplay s record (pure presetup) (arts? := some arts)
-    line.outcome.set ((← line.rerun.get) <|> (← line.found.get) |>.getD (.ofRecord "local-cache" none))
+    line.outcome.set (← line.resultOr ((← line.found.get).getD (.ofRecord "local-cache" none)))
     return some arts
   let restore : JobM (Option ModuleOutputArtifacts) := do
     let pos ← getLogPos
@@ -4471,7 +4490,7 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
           if let some record := remote? then
             mod.registerServiceReplay s record (pure presetup) (arts? := some arts)
           if let some descrs := savedTrace.moduleOutputDescrs? then stamp descrs
-          line.outcome.set ((← line.rerun.get).getD (.ofRecord "local-cache" (remote? <|> savedTrace.remote?)))
+          line.outcome.set (← line.resultOr (.ofRecord "local-cache" (remote? <|> savedTrace.remote?)))
           return some arts
     unless cacheFirst do
       if let some arts ← restore then return some arts
@@ -4527,8 +4546,9 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       if let some restore := cacheWith? then
         mod.writeServiceOutputs presetup inputHash {arts with ltar? := none} restore
           (← readTraceFile mod.traceFile).log remote?
-    line.outcome.set (.ofRecord "kept" remote?)
-    recordRemoteKept
+    let o ← line.resultOr (.ofRecord "kept" remote?)
+    line.outcome.set o
+    if o.result == "kept" then recordRemoteKept
     return some arts
 where
   computeLocalArtifacts : JobM ModuleOutputArtifacts := do
@@ -5078,9 +5098,17 @@ where
         if let some record := savedTrace.remote? then
           mod.registerServiceReplay s record (pure presetup) (arts? := some arts)
         return .done arts
-    if let some arts ← mod.fetchRemote presetup s line savedTrace (fromLocalCache presetup line)
-        (fun descrs => do if stamps then mod.stampOutputDescrs descrs (hashFiles := true)) then
+    let arts? ←
+      try
+        mod.fetchRemote presetup s line savedTrace (fromLocalCache presetup line)
+          (fun descrs => do if stamps then mod.stampOutputDescrs descrs (hashFiles := true))
+      catch e =>
+        line.countRerun
+        throw e
+    if let some arts := arts? then
+      line.countRerun
       return .done arts
+    line.rerunCount.set none
     let result ← fallbackResult
     -- A fallback compile that fails gives the line no exit code
     line.outcome.set {result}

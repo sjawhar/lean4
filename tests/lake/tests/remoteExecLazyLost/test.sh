@@ -38,13 +38,16 @@ fetch_lost_case() (
 row fetch_lost_case
 
 # L-2: do not let an action-cache hit for B bypass input resolution. A is already
-# traced in this tree and only B's source is new, so the first digest consumer is B.
+# traced in this tree and only B's source is new, so the first digest consumer is B. A's run again, which B's job
+# sends, counts on the end line and adds no line: A keeps the line of its own job.
 run_repair_case() (
   fresh_chain run-repair T.A
   printf '\ndef recoveryEdit : Nat := b\n' >> "$W/run-repair/T/B.lean"
   a=$(remote_digest "$W/run-repair" T.A olean)
   FAKE_DROP_ONCE="$a" remote_build lost-input "$W/run-repair" T.B
   test_cmd_eq $'T.B\nT.A!\nT.B' module_runs lost-input
+  match_text '0 cached (0 from manifest), 2 executed, 0 local;' "$W/lost-input.out"
+  test_cmd_eq $'executed T.B\nlocal-cache T.A' remote_results lost-input
   test_exp -f "$FAKE_CAS.dropped-${a%/*}"
   lazy_check by-digest "$W/lost-input.requests" "$W/run-repair" T.B T.A olean
   held_only "$W/run-repair" T.B
@@ -118,6 +121,74 @@ eager_rerun_timeout_case() (
   test_exp ! -e "$tree/$OUT/B.olean"
 )
 row eager_rerun_timeout_case
+
+# The same run answered with another digest than the record's: the record is retired and the build fails naming the
+# module to rebuild, while the run counts as executed and T.B's line has its result.
+eager_rerun_differs_case() (
+  export FAKE_CAS="$W/eager-differs-cas"
+  fresh_chain eager-differs
+  tree="$W/eager-differs"
+  b=$(remote_digest "$tree" T.B olean)
+  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
+  FAKE_WRONG_OUTPUT_DIGEST=T.B:olean LAKE_REMOTE_EXEC_LAZY=0 \
+    status_is nonzero remote_build eager-differs-read "$tree" T.C
+  test_cmd_eq 'T.B!' module_runs eager-differs-read
+  match_text 'cannot recover' "$W/eager-differs-read.out"
+  match_text 'lake build T.B' "$W/eager-differs-read.out"
+  match_text '0 cached (0 from manifest), 1 executed, 0 local;' "$W/eager-differs-read.out"
+  test_cmd_eq 'executed T.B' remote_results eager-differs-read executed
+)
+row eager_rerun_differs_case
+
+# The same run answered `INTERNAL`: the build fails, T.B's line has the service's code, and no run counts.
+eager_rerun_error_case() (
+  export FAKE_CAS="$W/eager-error-cas"
+  fresh_chain eager-error
+  tree="$W/eager-error"
+  b=$(remote_digest "$tree" T.B olean)
+  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
+  FAKE_ERROR_TARGET=T.B:INTERNAL LAKE_REMOTE_EXEC_LAZY=0 \
+    status_is nonzero remote_build eager-error-read "$tree" T.C
+  test_cmd_eq 'T.B!' module_runs eager-error-read
+  match_text 'rebuilding T.B on the build service failed' "$W/eager-error-read.out"
+  match_text '0 cached (0 from manifest), 0 executed, 0 local;' "$W/eager-error-read.out"
+  test_cmd "$PYTHON" "$REMOTE_FIXTURES/lines_check.py" "$W/eager-error-read.jsonl" \
+    --expect 'T.B:result=error,code=INTERNAL'
+)
+row eager_rerun_error_case
+
+# The same run answered, after which the service stops answering before T.B's outputs arrive. Under `local` the
+# fallback builds T.B and T.C here and counts them, and the run whose outputs never arrived does not count; under
+# `fail` the build fails, the run counts, and T.B's line keeps the run's action with the code `materialize`.
+eager_rerun_down_case() (
+  local fallback=$1 name="eager-down-$1" pid status=0
+  export FAKE_CAS="$W/$name-cas" FAKE_DOWN_FILE="$W/$name-down"
+  fresh_chain "$name"
+  tree="$W/$name"
+  b=$(remote_digest "$tree" T.B olean)
+  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
+  FAKE_ANSWER_BARRIER="$W/$name-barrier" FAKE_ANSWER_BARRIER_TARGET=T.B LAKE_REMOTE_EXEC_FALLBACK=$fallback \
+    LAKE_REMOTE_EXEC_LAZY=0 remote_build "$name-read" "$tree" T.C > /dev/null 2>&1 &
+  pid=$!
+  await_marker "$W/$name-barrier.ran" "$pid"
+  touch "$FAKE_DOWN_FILE"
+  touch "$W/$name-barrier.answer"
+  wait "$pid" || status=$?
+  cat "$W/$name-read.out"
+  test_cmd_eq 'T.B!' module_runs "$name-read"
+  if [ "$fallback" = local ]; then
+    test_exp "$status" = 0
+    match_text '0 cached (0 from manifest), 0 executed, 2 local;' "$W/$name-read.out"
+    test_cmd_eq $'local T.B\nlocal T.C\nlocal-cache T.A' remote_results "$name-read"
+  else
+    test_exp "$status" != 0
+    match_text '0 cached (0 from manifest), 1 executed, 0 local;' "$W/$name-read.out"
+    test_cmd "$PYTHON" "$REMOTE_FIXTURES/lines_check.py" "$W/$name-read.jsonl" \
+      --expect 'T.B:result=error,code=materialize,action=digest'
+  fi
+)
+row eager_rerun_down_case local
+row eager_rerun_down_case fail
 
 # L-3: a lost output cannot be rebuilt under --no-build. Use a different once marker.
 no_build_case() (

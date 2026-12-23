@@ -44,6 +44,11 @@ public def ErrorCode.toString : ErrorCode → String
   | .diskLimit => "DISK_LIMIT" | .invalid => "INVALID" | .unauthenticated => "UNAUTHENTICATED"
   | .permissionDenied => "PERMISSION_DENIED" | .internal => "INTERNAL"
 
+/-- Whether an answer with this code says that the service ran the action and it failed there (contract C5.1): it is
+the result of the action's target, counted as executed, and no reason to fall back. -/
+public def ErrorCode.ranAndFailed (c : ErrorCode) : Bool :=
+  c == .oom || c == .timeout || c == .diskLimit
+
 public structure Error where
   code : ErrorCode
   /-- The code as the bridge sent it, a code that `ErrorCode` does not know included (`code` is then
