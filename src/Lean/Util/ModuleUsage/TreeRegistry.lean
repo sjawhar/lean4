@@ -81,13 +81,14 @@ structure TreeSelfCheck where
 extension read by key (`sets`: the extension, the trie, its recorded queries and the hashes of the names of the entries
 its retrievals returned, `TreeQuerySet.ofRecorded`), the closure's modules (`imported`) with a returned entry that the
 rule selects for none of the queries `queries` (`treeUncovered`). An extension of `keyed₀`, those read by key, with a miss
-is read whole, as the reader's whole reads `states₀` are, and named with `WholeCause.selfCheckMiss`. -/
+is read whole, as the reader's whole reads `states₀` are, and named with `WholeCause.selfCheckMiss`. Under the check's
+removal control (`treeLayerOffTest 2`) it finds no miss. -/
 def treeSelfCheck (rule : TreeQueryIndex → TreeKind → TreeEntry → Bool)
     (sets : Array (IndexedExtension × UInt64 × TreeQuerySet × Array UInt64)) (queries : TreeQueries)
     (imported : Array (Name × ImportReadDigests)) (keyed₀ : Array IndexedExtension) (states₀ : Array Name) :
     TreeSelfCheck := Id.run do
   let mut uncovered : Array TreeUncovered := #[]
-  for (ix, trie, (_, returned)) in sets do
+  for (ix, trie, (_, returned)) in (if treeLayerOffTest 2 then #[] else sets) do
     for m in treeUncovered rule (queries.indexFor ix.name) ix.name ix.kind trie imported returned do
       uncovered := uncovered.push { rule := ix.kind.key.name, module := m, ext := ix.name, trie }
   let (keyed, states) := keyed₀.foldl (init := ((#[] : Array IndexedExtension), states₀)) fun (ks, ss) ix =>
