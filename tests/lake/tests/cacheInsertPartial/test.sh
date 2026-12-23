@@ -119,11 +119,13 @@ LAKE_CACHE_DIR="$PWD/cache1" test_run build linked
 test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
 
 # A file at a temporary name that another Lake process could also use is not this process's: Lake
-# neither removes it nor fails. Here the file has the name that the run's first temporary file
-# would have if such names held only the process ID and a counter, `<entry>.<pid>.0.tmp`, as two
-# Lake processes with the same ID (e.g., in two containers that share the cache) would. The process
-# is the resident Lake process that runs the build, which a `--no-build` of the same key starts
-# first, else `lake` (`../resident-pid.sh`), and the build's own log line must name it. The section
+# neither removes it nor fails. Here files have the names that the run's temporary files would have
+# if such names held only the process ID and a counter, `<entry>.<pid>.<n>.tmp`, as two Lake
+# processes with the same ID (e.g., in two containers that share the cache) would. The process is
+# the resident Lake process that runs the build, which a `--no-build` of the same key starts first,
+# else `lake` (`../resident-pid.sh`), and the build's own log line must name it. Its counter is past
+# 0 by then (each record it writes takes a name), so the names cover each count from 0 to 4095,
+# far more than its two builds of this workspace write files. The section
 # has private and pod directories of its own (`resident_setup`), so that no other test's `lake`
 # retires that process before the build. The cache is emptied after that `--no-build`, so that the
 # build below writes the entry into an empty cache, as without the resident process. The process may
@@ -137,28 +139,31 @@ test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
   export LAKE_RESIDENT_MEMORY_SHARE=100 LAKE_RESIDENT_IDLE_LOG="$PWD/planted-idle.log"
   for attempt in 1 2 3; do
     rm -rf cache4 && mkdir -p cache4/artifacts
-    mark=$(log_mark)
+    wmark=$(log_mark)
     (LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out --no-build) > warm.out 2>&1 &
     warm=$!
     wait $warm || true
-    builder=$(../../resident-pid.sh "$warm" "$mark")
+    builder=$(../../resident-pid.sh "$warm" "$wmark")
     rm -rf cache4 && mkdir -p cache4/artifacts
     mark=$(log_mark)
     (sleep 2; LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out) > planted.out 2>&1 &
     pid=$!
     [ "$builder" != "$warm" ] || builder=$pid
-    PLANTED="cache4/artifacts/$TEXT_ENTRY.$builder.0.tmp"
-    echo planted > "$PLANTED"
-    echo "\$ (sleep 2; lake build out) & # attempt $attempt, pid $pid, Lake $builder, with $PLANTED"
+    PLANTED="cache4/artifacts/$TEXT_ENTRY.$builder"
+    for n in $(seq 0 4095); do echo planted > "$PLANTED.$n.tmp"; done
+    echo "\$ (sleep 2; lake build out) & # attempt $attempt, pid $pid, Lake $builder, with $PLANTED.{0..4095}.tmp"
     rc=0
     wait $pid || rc=$?
     cat planted.out
     ran=$(../../resident-pid.sh "$pid" "$mark")
     [ "$ran" != "$builder" ] || break
     line=$(tail -c +$((mark + 1)) "$(resident_log)" | jq -c --argjson p "$pid" 'select(.clientPid == $p)')
+    warm_line=$(tail -c +$((wmark + 1)) "$(resident_log)" | jq -c --argjson p "$warm" 'select(.clientPid == $p)')
+    statuses=$(for f in "$LAKE_RESIDENT_DIR"/*.exit; do
+      [ ! -f "$f" ] || printf '%s: %s; ' "${f##*/}" "$(cat "$f")"; done)
     why="the build ran in Lake process $ran, not the planted name's $builder (alive: $(kill -0 "$builder" \
-      2>/dev/null && echo yes || echo no)); its line: $line; exit decisions: $(cat planted-idle.log \
-      2>/dev/null || true)"
+      2>/dev/null && echo yes || echo no)); its line: $line; the --no-build's lines: $warm_line; exit decisions: \
+      $(cat planted-idle.log 2>/dev/null || true); exit statuses: $statuses"
     jq -se 'any(.[]; .handover == "configImport")' <<<"$line" >/dev/null ||
       fail "attempt $attempt: $why, with no handover"
     echo "attempt $attempt: $why, after a handover"
@@ -166,7 +171,9 @@ test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
   [ "$ran" = "$builder" ] ||
     fail "the build ran in another Lake process than the planted name's after a handover in each of 3 attempts"
   test_exp $rc = 0
-  test_cmd grep -qx planted "$PLANTED"
+  for n in $(seq 0 4095); do
+    read -r text < "$PLANTED.$n.tmp" && [ "$text" = planted ] || fail "$PLANTED.$n.tmp no longer reads planted"
+  done
   test_cmd cmp input.txt "cache4/artifacts/$TEXT_ENTRY"
 )
 
