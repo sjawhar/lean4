@@ -68,7 +68,8 @@ Lake writes a pack after each compile:
   (`usekey.part`, `doc/dev/usekey-part.md`), and for the views (`usekey.views`) too unless the module had outputs from
   before in that tree: the key needs neither, and an importer's key reads only the key's heads. A module rebuilt over
   its earlier outputs has importers about to be decided, which read its views: they come with its outputs, so that the
-  decisions read them without the service.
+  decisions read them without the service. Lake fetches them on their own after the outputs, and when that fetch fails
+  the pack names them as `<size>@<sha256>` all the same.
 
 The digests in the pack are the ones of the service record in the module's trace and Lake cache entry
 (`remote.outputs.usage`, `remote.outputs.resolved`, `remote.outputs["usekey.views"]`).

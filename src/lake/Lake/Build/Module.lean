@@ -2113,14 +2113,42 @@ def lazyRemoteRecord (hasKeyPart prior : Bool) (ext : String) : Bool :=
   ext == "resolved" || ext == remoteUsageCompactName || (ext == "usage" && hasKeyPart) ||
     (ext == remoteUsekeyViewsName && hasKeyPart && !prior)
 
+/-- Whether the cutoff record `ext` of a module's service outputs comes with the outputs but is a record, not an output:
+the compile's part of the usage key (`remoteUsekeyPartName`), and the key's importer views when they do not stay with
+the service (`lazyRemoteRecord`). Lake fetches each on its own after the outputs (`Module.fetchRemoteRecords`), and a
+fetch that fails does not fail the build. -/
+def remoteFetchedRecord (hasKeyPart prior : Bool) (ext : String) : Bool :=
+  (ext == remoteUsekeyPartName || ext == remoteUsekeyViewsName) && !lazyRemoteRecord hasKeyPart prior ext
+
 /-- What Lake materializes of the outputs `found` of a module's service action, each with its extension, digest, local
 file and executable bit: all but the cutoff records that stay with the service (`lazyRemoteRecord`; `prior`: the module
-had outputs from before in this tree). -/
+had outputs from before in this tree) and those it fetches on their own (`remoteFetchedRecord`). -/
 def eagerRemoteOutputs (prior : Bool) (found : Array (String × RemoteExec.Digest × FilePath × Bool)) :
     Array (RemoteExec.Digest × FilePath × Bool) :=
   let hasKeyPart := found.any (·.1 == remoteUsekeyPartName)
   found.filterMap fun (ext, d, file, x) =>
-    if lazyRemoteRecord hasKeyPart prior ext then none else some (d, file, x)
+    if lazyRemoteRecord hasKeyPart prior ext || remoteFetchedRecord hasKeyPart prior ext then none
+    else some (d, file, x)
+
+/--
+Fetches the records among the outputs `found` of a module's service action that come with the outputs
+(`remoteFetchedRecord`), each in a `materialize` of its own after the outputs. A fetch that fails, whether it wrote
+nothing or fewer bytes than the blob's, leaves no file: with no part the module gets no key
+(`Module.finishRemoteArtifacts`), as when the service's record names none or other bytes, and its outputs and trace
+stand; views not fetched go into the pack by their digest, as views that stay with the service do. Only a failed fetch
+of an output fails the build (`eagerRemoteOutputs`).
+-/
+def Module.fetchRemoteRecords (mod : Module) (s : RemoteSession) (prior : Bool)
+    (found : Array (String × RemoteExec.Digest × FilePath × Bool)) : JobM Unit := do
+  let hasKeyPart := found.any (·.1 == remoteUsekeyPartName)
+  for (ext, d, file, x) in found do
+    unless remoteFetchedRecord hasKeyPart prior ext do continue
+    removeFileIfExists file
+    if let .error e ← materializeFiles s (← remoteEpoch) #[(d, file, x)] then
+      removeFileIfExists file
+      let what := if ext == remoteUsekeyPartName then "so it gets no key" else "so its pack names it by its digest"
+      logVerbose s!"usage cutoff: {mod.name}: its record {ext} could not be fetched from the build service \
+        ({e.message}), {what}"
 
 /-- Each output of a module's service action: its path in the input root, its extension (its name in the service
 record) and its local file. -/
@@ -3501,9 +3529,10 @@ def Module.discardFailedUsage (mod : Module) : JobM Unit := do
       logWarning s!"{file}: could not remove stale usage hash: {e}"
 
 /-- Computes the artifacts and the trace that describes the promoted inputs. For cutoff builds, the `.usekey` is made
-from the part of it the action wrote (`Module.acceptUsekey`), whose bytes must be those the run's record names, and the
-key records `log`, the log that the module's trace will replay. A cutoff record that the caller did not materialize
-(`lazyRemoteRecord`) goes into the pack as the record's digest. -/
+from the part of it the action wrote (`Module.acceptUsekey`), whose bytes must be those the run's record names (with no
+such part, the module gets no key), and the key records `log`, the log that the module's trace will replay. A cutoff
+record that the caller did not materialize (`lazyRemoteRecord`), or fetched on its own and could not fetch
+(`Module.fetchRemoteRecords`), goes into the pack as the record's digest. -/
 def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (record : RemoteExec.Record) (usage : Bool) (inputs? : Option RemoteUsageInputs) (log : JobM Log) (prior : Bool) :
     JobM (ModuleOutputArtifacts × BuildTrace) := do
@@ -3523,8 +3552,10 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
       removeFileIfExists mod.traceFile
       pure (s.mixTimeout presetup.trace, false)
   let hasKeyPart := record.outputs.contains remoteUsekeyPartName
+  -- a record Lake fetched on its own and could not fetch (`Module.fetchRemoteRecords`) goes in by its digest too
   let readRecord (ext : String) (file : FilePath) : JobM UsagePack.PartData := do
-    if lazyRemoteRecord hasKeyPart prior ext then
+    if lazyRemoteRecord hasKeyPart prior ext ||
+        (remoteFetchedRecord hasKeyPart prior ext && !(← file.pathExists)) then
       let some o := record.outputs.get? ext | error s!"the build service's record of {mod.name} has no output {ext}"
       return .remote o.digest
     return .held (← ModuleUsage.readFileStamped file).1
@@ -3678,6 +3709,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   mod.clearOutputHashes
   if let .error e := materialized then
     return .error (.ofError e materializeEpoch (msg s!"materializing failed: {e.message}"))
+  mod.fetchRemoteRecords s prior found
   let hadLtar ← mod.ltarFile.pathExists
   removeFileIfExists mod.ltarFile
   removeFileIfExists mod.usepackFile
@@ -3997,6 +4029,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   timedStep mod.name "materialize" <|
   materializeOrLeave s outcome attempt pos mod.name.toString recordRemoteModule result.cached
     (eagerRemoteOutputs prior found)
+  timedStep mod.name "materialize.records" <| mod.fetchRemoteRecords s prior found
   outcome.set (run.asError "source-changed")
   timedStep mod.name "checkSource" <| mod.checkSourceUnchanged presetup
   outcome.set (run.asError "materialize")
