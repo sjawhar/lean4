@@ -830,3 +830,17 @@ tk_dflt_empty_s0() { tk_simp_other_s0; }
 tk_dflt_empty_s1() { tk_simp_other_s1; }
 tk_dflt_empty_env() { echo LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=; }
 tk_dflt_empty_c_check() { tk_reason; tk_keep && rd_message 1; }
+# A keep stored with the setting unset, then the same build in the same workspace with the setting naming B's key: the
+# key set read whole is part of B's trace, so the stored keep is not served: B is decided again and compiles
+# (`tk_dflt_stored`; its second build's log is `NAME.2.log`). Served, B would be replayed with no decision.
+tk_dflt_stored_s0() { tk_simp_other_s0; }
+tk_dflt_stored_s1() { tk_simp_other_s1; }
+tk_dflt_stored_c_check() {
+  tk_reason; tk_keep && rd_message 1 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] && return 0
+  local log=../${PWD##*/}.2.log
+  LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=simp "$LAKE" build -v > "$log" 2>&1 || return 1
+  grep -E 'usage cutoff: decision T\.B: |(Built|Replayed) T\.B( |$)' "$log" | sed 's/^/SECOND /'
+  grep -qE 'Built T\.B( |$)' "$log" && grep -qE '^info: \./T/B[.]lean:[0-9]+:[0-9]+: 1$' "$log" &&
+    grep -qE 'usage cutoff: decision T\.B: compile: ' "$log"
+}
