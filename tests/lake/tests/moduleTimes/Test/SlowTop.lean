@@ -1,2 +1,5 @@
 import Test.Slow
-#eval IO.FS.withFile "order.txt" .append (·.putStrLn "Test.SlowTop")
+#eval show IO Unit from do
+  let (h, _) ← IO.FS.createTempFile
+  h.putStrLn s!"{← IO.monoNanosNow} Test.SlowTop"
+  h.flush

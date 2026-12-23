@@ -5,6 +5,18 @@ copy_to_work lakefile.toml Main.lean Test.lean Test WriteFails.lean FlushFails.l
 
 REC=.lake/module-times.tsv
 
+# Each module of `Test` writes its name, after the time its compile reached that line (`IO.monoNanosNow`), into a
+# file of its own at a random name (`IO.FS.createTempFile`) in `order.d`, which `TMPDIR` names and `LAKE_LEAN_ENV`
+# hands the compile; `order` writes the module names into `order.txt` in that order. A file at a random name is the
+# compile's scratch (a `mktemp`: src/lake/Lake/Build/ModuleReads.lean:435), so each module keeps its key; an append to
+# one `order.txt` that the compiles share is a write outside their scratch, which gives no key (LINUX-2693).
+mkdir -p order.d
+export TMPDIR="$PWD/order.d" LAKE_LEAN_ENV=TMPDIR
+order() {
+  for f in order.d/*; do if [ -f "$f" ]; then cat "$f"; fi; done | { grep -E '^[0-9]+ ' || true; } | sort -n |
+    cut -d' ' -f2- > order.txt
+}
+
 # has_row NAME [MS]: the record has a line for the module whose encoded name is NAME (with compile
 # time MS, if given).
 has_row() {
@@ -57,6 +69,7 @@ sys.exit(0 if eval(sys.argv[1]) else 1)
 
 # No record: stock order, the first import starts first. The build writes a record.
 LEAN_NUM_THREADS=1 test_run build
+order
 test_cmd_eq "Test.Quick1" head -n1 order.txt
 test_cmd test -f $REC
 has_row Test.Slow
@@ -64,13 +77,14 @@ has_row Test.Slow
 has_row 'Test.a%20b%2Ec%25d'
 
 # The record survives a removed build directory.
-rm -rf .lake/build order.txt
+rm -rf .lake/build order.txt order.d/*
 test_cmd test -f $REC
 # The longest remaining path starts first. Priorities are bands of `log₂` seconds, so the order is
 # checked against a record with fixed numbers rather than measured times: `Test.Slow` at 128 s
 # (priority 7), the other modules ready at the start at 0.
 printf 'lake-module-times 3\n0\t0\tTest.Quick1\t\n0\t0\tTest.Quick2\t\n0\t0\tTest.Quick3\t\n128000\t128000\tTest.Slow\t\n0\t0\tTest.a%%20b%%2Ec%%25d\t\n' > $REC
 LEAN_NUM_THREADS=1 test_run build
+order
 test_cmd_eq "Test.Slow" head -n1 order.txt
 
 # An executable's root module gets an entry too.
