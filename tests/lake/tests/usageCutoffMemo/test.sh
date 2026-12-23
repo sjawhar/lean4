@@ -6,10 +6,11 @@ source ../common.sh
 # module's outputs while a build is held, and the importer is decided after that write, in the same build. The
 # binding the memo holds names the module's importer views by their digest (`.usekey` version 28), and the hook
 # replaced them: the decision finds no view of the module and compiles the importer, with the result of a build from
-# scratch, as does the next build. The control, a planted Lake that keeps the memo, and a copy of the module's records,
-# across builds (`LAKE_USAGE_MEMO_PLANT`), keeps the importer in the held build and in the next one, and the check fails
-# on it. With the rewritten module a `module` file, the held build reads its provided names from its files and
-# compiles the importer.
+# scratch of the hook's sources. The next build finds the module's outputs rewritten at rest and compiles the module
+# from its own source, then the importer, as a build from scratch of the package's sources does. The control, a planted
+# Lake that keeps the memo, and a copy of the module's records, across builds (`LAKE_USAGE_MEMO_PLANT`), keeps the
+# importer in the held build and in the next one, and the check fails on it. With the rewritten module a `module` file,
+# the held build reads its provided names from its files and compiles the importer.
 ./clean.sh
 mkdir -p work && cd work
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_TRACE LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_USAGE_MEMO_PLANT
@@ -83,13 +84,17 @@ next_build_compiles() {
   test_exp $rc = 1 && match_text "usage cutoff: decision P.M: compile" produced.out &&
     match_text "P/M.lean" produced.out && no_match_text "Replayed P.M" produced.out
 }
-# next_build_fails DIR -- the next build, after an edit to `P.E`, compiles `P.M` against the `P.D` on disk: its proof
-# fails, as it does from scratch, and `P.M` is not kept (after a held build that compiled it, it has no outputs to keep)
-next_build_fails() {
+# next_build_recovers DIR -- the next build, after an edit to `P.E`: `P.D`'s outputs are not the bytes its trace
+# records (the hook wrote them at rest), so Lake removes them and compiles `P.D` from its source (`sharedValue := 2`;
+# Verification v44's fourth import-state case: an output rewritten at rest is compiled, not replayed), and `P.M`
+# compiles against it and its proof holds, as in the build of DIR from scratch at its start (after a held build that
+# compiled `P.M`, it has no outputs to keep)
+next_build_recovers() {
   ede "$1" 2
   "$LAKE" -d "$1" build -v P.R > produced.out 2>&1 && rc=0 || rc=$?
   cat produced.out
-  test_exp $rc = 1 && match_text "P/M.lean" produced.out && no_match_text "Replayed P.M" produced.out
+  test_exp $rc = 0 && match_text "does not hold the bytes its trace records" produced.out &&
+    match_text "Built P.D" produced.out && match_text "Built P.M" produced.out
 }
 
 # scenario -- the case, its control and the memo-off check, in the current directory
@@ -101,9 +106,10 @@ scenario() {
   # build until the hook is done). For an ordinary `P.D` the memo holds the key of the `P.D` it bound before the hook,
   # but `P.M`'s check reads `P.D`'s view from the views record that key names (`.usekey` version 28,
   # `doc/dev/usekey.md`), which the hook replaced: it finds no view of `P.D` and compiles `P.M`, whose proof fails
-  # against the hook's `P.D`, as does the next build. For a `module` file the memo holds `P.D`'s artifact hashes, which
-  # `P.Slow`'s key takes (Lean's part of it hashes no import's files, format 4), but `P.M`'s check reads the parts of
-  # `P.D` that its key pins again, which the hook changed: the held build compiles `P.M` too.
+  # against the hook's `P.D`. For a `module` file the memo holds `P.D`'s artifact hashes, which `P.Slow`'s key takes
+  # (Lean's part of it hashes no import's files, format 4), but `P.M`'s check reads the parts of `P.D` that its key pins
+  # again, which the hook changed: the held build compiles `P.M` too. Either way the next build compiles `P.D` again
+  # from its source, whose outputs the hook rewrote at rest, and `P.M` holds (`next_build_recovers`).
   mkpkg t
   touch "$GATES/release"
   test_run -d t build P.R
@@ -114,7 +120,7 @@ scenario() {
     pinned="usage cutoff: decision P.M: compile: a part of a \`module\` file of its closure that its key pins changed"
     match_text "$pinned" held.out
     no_match_text "Replayed P.M" held.out
-    test_cmd next_build_fails t
+    test_cmd next_build_recovers t
   else
     test_exp $rc = 1
     match_text "usage cutoff: memo bind P.D" held.out
@@ -122,9 +128,9 @@ scenario() {
     match_pat 'usage cutoff: P\.D: no view: .*D\.usekeyviews: no views record with the digest its key names' held.out
     match_text "usage cutoff: decision P.M: compile" held.out
     no_match_text "Replayed P.M" held.out
-    test_cmd next_build_fails t
+    test_cmd next_build_recovers t
   fi
-  # from scratch: the same failure
+  # from scratch with the hook's `P.D` source: the held build's failure
   mkpkg fresh
   touch "$GATES/release"
   cp alt/P/D.lean fresh/P/D.lean
