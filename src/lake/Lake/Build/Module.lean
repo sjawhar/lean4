@@ -1090,6 +1090,10 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       else return none
     -- The names of every entry of each `input_dir` the library needs, as of now, relative to the package's directory
     let neededListings ← (← mod.lib.neededInputDirs).mapM fun d => return (d, ← listingNames d)
+    -- The usage recorders' test switches that reach the compile (`usageTestEnv`), when one is set
+    let testEnv ← usageTestEnv
+    let testEnvTrace :=
+      if testEnv.isEmpty then #[] else #[pureTrace (testEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.usageTestEnv"]
     let listingTraces := neededListings.map fun (d, names?) =>
       let rel := mkRelPathString (relPathFrom mod.pkg.dir d)
       let names := match names? with
@@ -1103,7 +1107,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       pureTrace mod.weakLeanArgs "Module.weakLeanArgs",
       pureTrace (mkRelPathString (FilePath.join "." (relPathFrom mod.pkg.dir input.path))) "Module.srcPath",
       pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv"] ++ neededRaw ++
-      listingTraces
+      listingTraces ++ testEnvTrace
     let cutoffTrace := usageCutoffTrace (← usageCutoffEnabled)
     addTrace depTrace
     baseInputs.forM addTrace
