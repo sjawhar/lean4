@@ -161,7 +161,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
   -- Made before the lock; a request that joins or finds the job stored drops them.
   let promise : IO.Promise (StoreCreationOutcome key) ← IO.Promise.new
   let fresh ← StoreWork.new 0 key promise
-  let decision : Reserve key ← res.state.atomically do
+  let decision : Reserve key ← res.locked do
     let stored? := (← store.get).get? key
     let u ← StoreReservations.onTable
       (ReservationTable.reserveM key stored?.isSome (owner?.map (·.id)))
@@ -174,6 +174,8 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
         fun (made, accepted) => (made + 1, accepted)
       return .reserved work promise
     | none, .mustJoin target =>
+      -- A join's marks, counter rise and search must see what admitted operations queued.
+      res.close
       let s ← get
       let some joined ← s.inLife? target
         | return panic! "a reserved key has no record"
@@ -210,7 +212,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     -- The promise is resolved after the creator releases the lock, so this wait holds no lock.
     let outcome ← IO.wait promise.result!
     if owner?.isNone then
-      res.state.atomically do
+      res.locked do
         res.install (← StoreReservations.onTable (ReservationTable.endJoinM id))
     match outcome with
     | .ok job => return .ok job log
@@ -235,7 +237,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
       res.leavePublished work job.task
       return .ok job log
     | .error e log =>
-      res.state.atomically do
+      res.locked do
         work.creating.set false
         res.install (← StoreReservations.onTable (ReservationTable.failM key work.id))
       promise.resolve (.error (⟨e.val - start.val⟩, log.takeFrom start))
@@ -250,7 +252,10 @@ public instance instMonadFetchOrCreate1OfFetchM
 /-- The reservations made and the joins accepted for `key` in this build, and its live records now. -/
 public def reservationCounts (key : BuildKey) : FetchM (Nat × Nat × Nat) :=
   .ofFn fun _ _ _ _ ctx log => do
-    let counts ← ctx.storeReservations.state.atomically do
+    let res := ctx.storeReservations
+    let counts ← res.locked do
+      -- The live records then include no record whose end an admitted settle queued.
+      res.close
       let some cells := (← get).table.keys[key]? | return (0, 0, 0)
       let (made, joined) ← cells.counts.get
       return (made, joined, ((← cells.live.get).getD []).length)
