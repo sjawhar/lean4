@@ -18,7 +18,10 @@ null), `exitCode`, `terminationSignal`, `stdoutDigest`, `stderrDigest`, `code`, 
                       `object`, or else the text itself. `rest=null`: every field that no other rule names is
                       null, but `kind`, `target`, `result`, `wallMs` and `startMs`.
   --same-as O:F,...   every line has one line of the same kind and target in the log O, with the same
-                      fields F,..., which both lines have
+                      fields F,..., which both lines have. Two `executed` lines, two runs of the action past
+                      the action cache, have the same `outputs` when they differ only in `reads`: the
+                      service's read record of a module's compile names the action's input root and the
+                      times and inode numbers of the files that the compile opened
   --unique            no two lines have the same kind and target
 """
 import argparse, json, os, re, sys, tempfile
@@ -130,6 +133,10 @@ def lookup(line, path):
     return v
 
 
+def without_reads(outputs):
+    return {ext: d for ext, d in outputs.items() if ext != "reads"} if isinstance(outputs, dict) else outputs
+
+
 def value_matches(v, want):
     if want == "null": return v is None
     if want == "true": return v is True
@@ -219,8 +226,11 @@ def check(log, modules=None, expects=(), same_as=(), unique=False):
             if len(match) != 1:
                 errors.append((line, f"has {len(match)} lines of the same kind and target in {other}, not 1"))
                 continue
+            runs = line.get("result") == match[0].get("result") == "executed"
             for f in fields.split(","):
                 mine, theirs = lookup(line, f), lookup(match[0], f)
+                if runs and f == "outputs":
+                    mine, theirs = without_reads(mine), without_reads(theirs)
                 if mine is MISSING:
                     errors.append((line, f"has no `{f}` (--same-as {spec})"))
                 elif theirs is MISSING:
@@ -360,6 +370,15 @@ def self_test():
         case("a field that neither log has", log(line("A")), "has no `actoin`", same_as=[f"{good}:actoin"])
         case("a field that the other log's line lacks", log(dict(line("A"), extra=1)),
              "has no `extra`", same_as=[f"{good}:extra"])
+        run = log(line("A", outputs={"olean": D2, "reads": D1}))
+        case("two runs with other read records", log(line("A", outputs={"olean": D2, "reads": D2})),
+             same_as=[f"{run}:outputs"])
+        case("two runs with other outputs", log(line("A", outputs={"olean": D1, "reads": D1})), "`outputs` differs",
+             same_as=[f"{run}:outputs"])
+        case("a run and a restore of another run", log(line("A", "local-cache", outputs={"olean": D2, "reads": D2})),
+             "`outputs` differs", same_as=[f"{run}:outputs"])
+        case("two runs' read records named", log(line("A", outputs={"olean": D2, "reads": D2})),
+             "`outputs.reads` differs", same_as=[f"{run}:outputs.reads"])
         case("every line of a log with no line", log(), "the log has no line", expects=["*:result=executed"])
         case("unique lines", log(line("A"), line("A", kind="c"), line("B")), unique=True)
         case("two lines of one kind and target", log(line("A"), line("B"), line("A")),
