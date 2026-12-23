@@ -55,30 +55,47 @@ check_pair cold true true index
     grep -A 1 '^lake: remote: ' "$W/off.out"
 )
 
-# The fake materializes the real bytes but reports a wrong digest, so neither arm may certify B.
-for ext in olean usage; do (
-  label="mismatch-$ext"
+# The fake materializes the real bytes but reports a wrong digest. Lake's arrival check cannot tell wrong bytes from a
+# wrong digest: it fetches the output again, which still differs, so T.B fails and leaves neither that output nor B's
+# trace or usage pack. The `olean-cache` arm writes the artifact cache, so each rejected olean goes into its
+# quarantine; in `olean-noquarantine` a file holds the quarantine's path, so Lake removes each rejected olean instead.
+for arm in olean olean-cache olean-noquarantine usage; do (
+  ext=${arm%%-*}
+  label="mismatch-$arm"
   tree="$W/$label"
   export LAKE_CACHE_DIR="$W/$label-cache" FAKE_CAS="$W/$label-cas"
+  case "$arm" in
+    olean-*) export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true ;;
+    *) export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false ;;
+  esac
+  if [ "$arm" = olean-noquarantine ]; then
+    mkdir -p "$LAKE_CACHE_DIR"
+    : > "$LAKE_CACHE_DIR/quarantine"
+  fi
   make_records "$tree"
-  FAKE_WRONG_OUTPUT_DIGEST="T.B:$ext" remote_build "$label" "$tree" T.B:elabArts
-  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results "$label"
-  usepack_alone "$tree/$OUT/A" "$tree/$OUT/B"
+  status=0
+  FAKE_WRONG_OUTPUT_DIGEST="T.B:$ext" remote_build "$label" "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  test_cmd_eq $'error T.B\nexecuted T.A' remote_results "$label"
+  test_cmd "$PYTHON" "$HERE/../remoteExec/lines_check.py" "$W/$label.jsonl" \
+    --expect 'T.B:kind=lean,result=error,code=materialize,exitCode=0' --unique
+  match_text "T.B: integrity error: these build outputs do not have the build service's bytes, and they still differ after Lake fetched them again" "$W/$label.out"
+  [ "$arm" = olean-noquarantine ] || match_pat "/T/B\\.$ext .*, failing the job\$" "$W/$label.out"
+  usepack_alone "$tree/$OUT/A"
   usepack_has "$tree/$OUT/A.usepack" k
-  usepack_has "$tree/$OUT/B.usepack" u
-  usepack_has "$tree/$OUT/B.usepack" v
-  test_exp -s "$tree/$OUT/B.olean"
-  if [ "$ext" = usage ]; then
-    usepack_part "$tree/$OUT/B.usepack" u > "$W/$label.usage"
-    materialized="$W/$label.usage"
-  else
-    materialized="$tree/$OUT/B.olean"
-  fi
-  test_cmd "$PYTHON" "$RECORD_CHECK" wrong-digest "$W/$label.jsonl" T.B "$ext" "$materialized"
-  if usepack_has "$tree/$OUT/B.usepack" k; then
-    echo "FAILURE: $label wrote a key despite the wrong digest" >&2
-    exit 1
-  fi
+  test_exp ! -e "$tree/$OUT/B.$ext"
+  test_exp ! -e "$tree/$OUT/B.trace"
+  test_exp ! -e "$tree/$OUT/B.usepack"
+  case "$arm" in
+    olean-cache)
+      test_cmd_eq "$(dep_hash "$tree/$OUT/A.trace").json" ls "$LAKE_CACHE_DIR/outputs/cutoff"
+      test_cmd_eq $'B.olean.0\nB.olean.1' ls "$LAKE_CACHE_DIR/quarantine" ;;
+    olean-noquarantine)
+      # The quarantine's error spans two lines, so the warning ends on the second.
+      match_pat "/T/B\\.olean .*but it has other bytes\\); could not move it into quarantine " "$W/$label.out"
+      match_pat "^  file: .*/quarantine\\); removed it, failing the job\$" "$W/$label.out"
+      test_exp -f "$LAKE_CACHE_DIR/quarantine" ;;
+  esac
 ); done
 
 # A directory at the old pack path fails unlink even when the test runs as root.
