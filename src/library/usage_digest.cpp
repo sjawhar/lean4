@@ -1447,8 +1447,12 @@ static resolved_set * g_instances = new resolved_set();
 static resolved_set * g_headers = new resolved_set();
 static resolved_set * g_digested = new resolved_set();
 static atomic<bool> g_digested_ready(false);
-// The extensions whose imported state `lean_usage_note_entries` records (`Lean.usageEntriesMember`).
+// The extensions whose imported state `lean_usage_note_entries` records whether or not the module read holds entries
+// of them (`Lean.usageEntriesMember`).
 static resolved_set * g_entry_extensions = new resolved_set();
+// The extensions registered without `Lean.usageEntriesMember` (`ImportReadPolicy.moduleEntries` false: a whole
+// cross-module table, or the usage writer's own): `lean_usage_note_entries` records no other name it finds.
+static resolved_set * g_entry_excluded = new resolved_set();
 // `noteUsageState` kinds each persistent extension records, by extension index, with `Lean.usageEntriesMember`;
 // set at registration.
 static std::vector<uint8_t> * g_state_policies = new std::vector<uint8_t>();
@@ -1574,6 +1578,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_register_extension(b_obj_arg idx, b_ob
     // bit 8 is `Lean.usageEntriesMember`, which selects the extension for the all-extension-entries accessor
     // (`Lean.ModuleData.entries`); the `noteUsageState` kinds are bits 1, 2 and 4
     if (policy & 8) { if (object * k = g_entry_extensions->insert_kept(n)) lean_mark_mt(k); }
+    else if (object * k = g_entry_excluded->insert_kept(n)) lean_mark_mt(k);
     if (i < g_ext_names_capacity) {
         lean_inc(n);
         lean_mark_mt(n);
@@ -1618,6 +1623,11 @@ extern "C" LEAN_EXPORT obj_res lean_usage_refused_names() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_refused->to_array();
 }
+/* Records a read of every extension's entries of one module (`Lean.ModuleData.entries`): the imported state of each
+extension registered with `Lean.usageEntriesMember`, whether or not the module holds entries of it, and of each other
+extension the module holds entries of, unless its registration left it out (`g_entry_excluded`). That covers an
+extension this process never registered, whose registering module it did not load: a `module` file's exported view
+skips the private imports of its imports (LINUX-2693). */
 extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     compile_heap_keep(x);
@@ -1625,6 +1635,12 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     g_entry_extensions->for_each([](object * n) {
         if (object * k = g_states->insert_kept(n)) lean_mark_mt(k);
     });
+    size_t sz = lean_array_size(x);
+    for (size_t j = 0; j < sz; ++j) {
+        object * n = lean_ctor_get(lean_array_get_core(x, j), 0);
+        if (g_entry_excluded->contains(n)) continue;
+        if (object * k = g_states->insert_kept(n)) lean_mark_mt(k);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
