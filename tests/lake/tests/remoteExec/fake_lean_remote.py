@@ -36,12 +36,12 @@ missing, a symlink or not a regular file answers INVALID.
 Knobs, all through the environment:
   FAKE_CAS            directory of the content store and the action cache; persists across Lake runs
   FAKE_LOG            file taking one JSON line per request, with the time it came as `t` (seconds
-                      since the epoch) and the id of the fake process that got it as `pid`, and after
-                      each `hello` its answer as a line `{"answer": "hello", "reachable": …, "t": …,
-                      "pid": …}`; `<FAKE_LOG>.actions` takes the action of each `run` that gets one:
-                      the fields of its key, each input as `[rel, digest, executable]`. It names no
-                      path of this machine, so a test can check that the action a client sends is the
-                      same on every machine
+                      since the epoch) and the id of the fake process that got it as `pid`. `hello`,
+                      `materialize` and `LakeHash` answers have their own lines, with `answer` instead of
+                      `method`, and also with `pid`. `<FAKE_LOG>.actions` takes the action of each `run`
+                      that gets one: the fields of its key, each input as `[rel, digest, executable]`. It
+                      names no path of this machine, so a test can check that the action a client sends
+                      is the same on every machine
   FAKE_UNREACHABLE    `1`: `hello` answers `reachable: false`, as a build service that does not answer
   FAKE_UNREACHABLE_LATER  a file counting connections: `hello` answers `reachable: false` on every
                       connection after the first, as a service that stops answering mid-build
@@ -82,6 +82,7 @@ Knobs, all through the environment:
   FAKE_ERROR_TARGET   `TARGET:CODE`: TARGET's `run` answers an error with code CODE, any text without `:`
   FAKE_REPLAY_TARGET  a target name: its `run` answers what FAKE_REPLAY_FILE holds, as it is: a
   FAKE_REPLAY_FILE    recorded response line (`recorded/*.json`), or the `result` or `error` of one
+  FAKE_REPLAY_METHOD  `materialize` to replay a recorded materialize response (no target needed)
   FAKE_EXTRA_OUTPUT_TARGET a target name: its result also names an output that the request did not
                       declare, whose blob is in the CAS
   FAKE_MALFORMED_TARGET a target name: its result's `exitCode` is a string, not a number
@@ -93,14 +94,29 @@ Knobs, all through the environment:
                       bring the service back
   FAKE_DOWN_AT_TARGET a target name: its first `run` creates FAKE_DOWN_FILE (once: the marker
                       `<FAKE_DOWN_FILE>.tripped` records it), as a service that stops answering mid-build
+  FAKE_DOWN_AT_MATERIALIZE a path suffix: the first `materialize` that names a path ending with it creates
+                      FAKE_DOWN_FILE (once, as FAKE_DOWN_AT_TARGET), as a service that stops answering when
+                      a client fetches that file
   FAKE_MATERIALIZE_FAIL `CODE:SUFFIX`: a `materialize` that names a path ending with SUFFIX answers
-                      CODE (UNAVAILABLE, NOT_FOUND, INTERNAL) and writes none of its files
+                      CODE (UNAVAILABLE with `missing`, NOT_FOUND, INTERNAL) and writes none of its files
+  FAKE_MATERIALIZE_FAIL_ONCE `1`: fail only the first match, across connections to this CAS
+                      (the marker `<FAKE_CAS>.mfailed-<suffix>` records it, with `/` escaped as `%2F`)
+  FAKE_MATERIALIZE_DELAY_MS `SUFFIX:MS`: a `materialize` that names a path ending with SUFFIX waits MS
+                      milliseconds before it writes any file, as a slow download of that file
+  FAKE_MATERIALIZE_HOLD `SUFFIX:MARKER`: after a `materialize` renames a file whose path ends with SUFFIX into
+                      place, it makes MARKER.held and waits until MARKER exists, at most 30 s, before it answers
+  FAKE_MATERIALIZE_UNCHECKED `1`: a `materialize` writes the store's blob as it is, without checking it
+                      against the digest it was asked for, as a bridge whose store returns corrupt bytes
+  FAKE_HASH_SHORT     `1`: drop the last stdout line from `LakeHash` answers, without changing the cache
   FAKE_WRONG_OUTPUT_DIGEST `TARGET:KIND`: report a wrong digest for that target's successful output
                       with extension `KIND`, but materialize its original bytes on this connection
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
   FAKE_MATERIALIZE_SLEEP_MS  sleep this long in every `materialize`, before its first write
   FAKE_INPUT_BARRIER  file prefix: mark <prefix>.ready before reading inputs, wait for <prefix>.go
   FAKE_INPUT_BARRIER_TARGET  if set, restrict the input barrier to this target (`*` as for the answer barrier)
+  FAKE_INPUT_BARRIER_AFTER_BLOBS  `1`: wait at the input barrier after the check that every input given by
+                      digest is in the CAS instead of before it, so that a request answered that a blob is lost
+                      passes and the request sent again holds there
   FAKE_ANSWER_BARRIER file prefix: mark <prefix>.ran after the action ran or its cached result was
                       found, then wait for <prefix>.answer before answering
   FAKE_ANSWER_BARRIER_TARGET  if set, restrict the answer barrier to this target; `*`: every target,
@@ -207,6 +223,13 @@ def append(name, obj):
 def down():
     """Whether the service is down (FAKE_DOWN_FILE exists)."""
     return bool(DOWN_FILE) and os.path.exists(DOWN_FILE)
+
+
+def trip_down():
+    """Creates FAKE_DOWN_FILE, once across connections (the marker `<FAKE_DOWN_FILE>.tripped` records it)."""
+    with _lock:
+        if not os.path.exists(DOWN_FILE + ".tripped"):
+            open(DOWN_FILE + ".tripped", "w").close(); open(DOWN_FILE, "w").close()
 
 
 def check_down():
@@ -430,13 +453,10 @@ def in_flight(method):
             _inflight[method] -= 1
 
 
-def run(p):
+def run(p, skip_cache):
     check_gone()
     target = p.get("target")
-    if DOWN_FILE and named("FAKE_DOWN_AT_TARGET", target):
-        with _lock:
-            if not os.path.exists(DOWN_FILE + ".tripped"):
-                open(DOWN_FILE + ".tripped", "w").close(); open(DOWN_FILE, "w").close()
+    if DOWN_FILE and named("FAKE_DOWN_AT_TARGET", target): trip_down()
     check_down()
     check_module_inputs(p, target)
     p = apply_declaration(p)
@@ -455,12 +475,17 @@ def run(p):
     if named("FAKE_DISK_TARGET", target): return killed(target, action_digest(action_key(p)), disk=True)
     with in_flight("run"):
         if SLEEP and _gone.wait(SLEEP): check_gone()
-        wait_at_barrier("input", "ready", "go", target)
-        res = run_action(p)
+        if os.environ.get("FAKE_INPUT_BARRIER_AFTER_BLOBS") != "1": wait_at_barrier("input", "ready", "go", target)
+        res = run_action(p, skip_cache)
         if WRONG_OUTPUT_TARGET and target == WRONG_OUTPUT_TARGET and res["exitCode"] == 0:
             misreport_output_digests(res)
         if named("FAKE_EXTRA_OUTPUT_TARGET", target): res = dict(res, outputs=(res["outputs"] or []) + [undeclared()])
         if named("FAKE_MALFORMED_TARGET", target): res = dict(res, exitCode=str(res["exitCode"]))
+        if p.get("mnemonic") == "LakeHash" and os.environ.get("FAKE_HASH_SHORT") == "1":
+            out = "".join(res["stdout"].splitlines(keepends=True)[:-1]).encode()
+            res = dict(res, stdout=out.decode())
+            res.pop("stdoutDigest", None)
+            res.update(stream_digests(out, b""))
         wait_at_barrier("answer", "ran", "answer", target)
         return res
 
@@ -500,7 +525,7 @@ def check_digest_inputs(p):
     for i in p["inputs"]:
         if i.get("path") or not i.get("digest"): continue
         blob = blob_path(i["digest"])
-        if not os.path.exists(blob) or (i["digest"] == drop and first_drop(blob)):
+        if not os.path.exists(blob) or (i["digest"] == drop and once("dropped", os.path.basename(blob))):
             missing.append(i["digest"])
     if missing:
         raise Err("UNAVAILABLE", f"the build service lacks {len(missing)} input blob(s) given only by digest", missing)
@@ -520,10 +545,10 @@ def go_duration(s):
     return f"{s // 60}m{s % 60}s" if s >= 60 else f"{s}s"
 
 
-def first_drop(blob):
-    """Whether this is the first use of FAKE_DROP_ONCE's blob file `blob`, in any fake on this CAS."""
+def once(kind, key):
+    """Claim a fault once across all fake processes using this CAS."""
     try:
-        os.close(os.open(f"{os.path.normpath(CAS)}.dropped-{os.path.basename(blob)}",
+        os.close(os.open(f"{os.path.normpath(CAS)}.{kind}-{key}",
                          os.O_CREAT | os.O_EXCL | os.O_WRONLY))
         return True
     except FileExistsError:
@@ -542,14 +567,15 @@ def tree_bytes(root):
     return sum(os.lstat(os.path.join(d, f)).st_size for d, _, fs in os.walk(root) for f in fs)
 
 
-def run_action(p):
+def run_action(p, skip_cache):
     files = inline_files(p)
     key = action_key(p, files)
     ac = os.path.join(CAS, "ac", key)
-    if os.path.exists(ac) and not p.get("skipCacheLookup"):
+    if os.path.exists(ac) and not (skip_cache or p.get("skipCacheLookup")):
         res = json.load(open(ac)); res["cached"] = True; return res
     if p.get("noExecute"): raise Err("NOT_FOUND", "no cached result")
     check_digest_inputs(p)
+    if os.environ.get("FAKE_INPUT_BARRIER_AFTER_BLOBS") == "1": wait_at_barrier("input", "ready", "go", p.get("target"))
     queued = time.time()
     root = tempfile.mkdtemp(prefix="fake-root-")
     try:
@@ -596,14 +622,27 @@ def run_action(p):
 
 
 def materialize(p):
+    trip_at = os.environ.get("FAKE_DOWN_AT_MATERIALIZE")
+    if DOWN_FILE and trip_at and any(f["path"].endswith(trip_at) for f in p["files"]): trip_down()
     check_down()
     fail = os.environ.get("FAKE_MATERIALIZE_FAIL")
     if fail:
         code, suffix = fail.split(":", 1)
-        if any(f["path"].endswith(suffix) for f in p["files"]):
+        matching = [f for f in p["files"] if f["path"].endswith(suffix)]
+        if matching and (os.environ.get("FAKE_MATERIALIZE_FAIL_ONCE") != "1"
+                         or once("mfailed", suffix.replace("%", "%25").replace("/", "%2F"))):
+            if code == "UNAVAILABLE":
+                f = matching[0]
+                raise Err(code, f"materializing {f['path']}: the build service no longer holds {f['digest']}",
+                          [f["digest"]])
             raise Err(code, f"fake: a materialize of *{suffix} answers {code}")
     with in_flight("materialize"):
         if MATERIALIZE_SLEEP and _gone.wait(MATERIALIZE_SLEEP): check_gone()
+        delay = os.environ.get("FAKE_MATERIALIZE_DELAY_MS")
+        if delay:
+            suffix, ms = delay.rsplit(":", 1)
+            if any(f["path"].endswith(suffix) for f in p["files"]):
+                time.sleep(int(ms) / 1000)
         return write_files(p["files"])
 
 
@@ -628,9 +667,17 @@ def write_files(files):
             while not (_gone.is_set() and os.path.exists(SLOW_WRITE_GO)) and time.monotonic() < deadline:
                 time.sleep(0.01)
         shutil.copyfile(src, tmp)
-        if file_digest(tmp) != digest: os.remove(tmp); raise Err("INTERNAL", "digest mismatch")
+        if os.environ.get("FAKE_MATERIALIZE_UNCHECKED") != "1" and file_digest(tmp) != digest:
+            os.remove(tmp); raise Err("INTERNAL", "digest mismatch")
         os.chmod(tmp, 0o555 if f.get("executable") else 0o444); os.replace(tmp, f["path"])
         written += 1; nbytes += int(digest.split("/")[1])
+        hold = os.environ.get("FAKE_MATERIALIZE_HOLD")
+        suffix, _, marker = (hold or "").partition(":")
+        if hold and f["path"].endswith(suffix):
+            open(marker + ".held", "w").close()
+            deadline = time.monotonic() + 30
+            while not os.path.exists(marker) and time.monotonic() < deadline:
+                time.sleep(0.001)
     return {"written": written, "present": present, "bytes": nbytes}
 
 
@@ -639,9 +686,11 @@ def hello(p):
     time.sleep(float(os.environ.get("FAKE_HELLO_DELAY_S") or 0))
     res = hello_answer(p)
     _inline_source_path = res.get("inlineSourcePath") is True
-    # The answer too, with its time, so a test can tell when the service answered again, and which
-    # connection (fake process) answered
-    append(LOG, {"answer": "hello", "reachable": res["reachable"], "t": time.time(), "pid": os.getpid()})
+    # The answer too, with its time, so a test can tell when the service answered again, which connection (fake
+    # process) answered, and the toolchain that it answered and whether it verified it, so a test can tell which
+    # toolchain fault the client met
+    append(LOG, {"answer": "hello", "reachable": res["reachable"], "t": time.time(), "pid": os.getpid(),
+                 "toolchainVerified": res.get("toolchainVerified"), "toolchainGithash": res.get("toolchainGithash")})
     return res
 
 
@@ -679,7 +728,7 @@ def hello_answer(p):
     return res
 
 
-def answer(req, greeted):
+def answer(req, greeted, skip_cache):
     """The result of one request, or `Err`. `greeted`: a `hello` came before it (contract C5.1)."""
     m, p = req["method"], req.get("params", {})
     if m == "hello": return hello(p)
@@ -688,19 +737,25 @@ def answer(req, greeted):
         for x in p["paths"]:
             if not os.path.exists(x): raise Err("INVALID", f"no such file: {x}")
         return {"digests": [file_digest(x) for x in p["paths"]]}
-    if m == "run": return run(p)
-    if m == "materialize": return materialize(p)
+    if m == "run": return run(p, skip_cache)
+    if m == "materialize":
+        return replayed() if os.environ.get("FAKE_REPLAY_METHOD") == m else materialize(p)
     raise Err("INVALID", f"unknown method {m}")
 
 
-def respond(req, greeted):
+def respond(req, greeted, skip_cache=False):
     try:
-        return {"id": req["id"], "result": answer(req, greeted)}
+        body = {"result": answer(req, greeted, skip_cache)}
     except Err as e:
-        return {"id": req["id"], "error": e.error}
+        body = {"error": e.error}
     except Exception as e:                                  # never leave a client waiting
-        return {"id": req["id"], "error": {"code": "INTERNAL", "message": f"{type(e).__name__}: {e}"}}
-
+        body = {"error": {"code": "INTERNAL", "message": f"{type(e).__name__}: {e}"}}
+    m, p = req["method"], req.get("params", {})
+    if m == "materialize":
+        append(LOG, {"answer": m, "id": req["id"], "t": time.time(), "pid": os.getpid(), **body})
+    elif m == "run" and p.get("mnemonic") == "LakeHash":
+        append(LOG, {"answer": m, "target": p["target"], "t": time.time(), "pid": os.getpid(), **body})
+    return {"id": req["id"], **body}
 
 def write(resp):
     with _out:
@@ -734,9 +789,9 @@ def main():
 
     def in_order():
         while (req := work.get()) is not None:
-            write(respond(req, True))
+            write(respond(req, True, skip_cache))
 
-    greeted, requests = False, 0
+    greeted, requests, skip_cache = False, 0, False
     for line in sys.stdin:
         if not line.strip(): continue
         req = json.loads(line); append(LOG, dict(req, t=time.time(), pid=os.getpid())); requests += 1
@@ -745,10 +800,11 @@ def main():
             # C5.1: a connection whose first request is not `hello` gets INVALID and closes.
             if req["method"] != "hello": return 0
             greeted = True
+            skip_cache = req.get("params", {}).get("skipCache", False)
             if not concurrent:
                 threads.append(threading.Thread(target=in_order)); threads[-1].start()
         elif concurrent:
-            threads.append(threading.Thread(target=lambda r=req: write(respond(r, True))))
+            threads.append(threading.Thread(target=lambda r=req: write(respond(r, True, skip_cache))))
             threads[-1].start()
         else:
             work.put(req)
