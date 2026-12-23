@@ -1085,15 +1085,16 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   -- `importsOf` (`discoveryOrder`)
   let discovery (importsOf : Nat → Array Nat) (roots : Array Nat) : Array Nat := discoveryOrder n importsOf roots
   let toolchainOf : Array Bool := nodes.map (·.toolchain)
-  -- Whether `after` is `before` with the modules that left deleted: every module that stays keeps its place
-  let keepsOrder (before after : Array Nat) : Bool := Id.run do
+  -- Where `after` is not `before` with the modules that left deleted: the modules at the first place where the two
+  -- differ (that of `before` and that of `after`, when each has one); none when every module that stays keeps its place
+  let misplaced? (before after : Array Nat) : Option (Array Nat) := Id.run do
     let staying := after.foldl (·.set ·) (Bits.zeros n)
     let mut k := 0
     for m in before do
       if staying.get m then
-        if after[k]? != some m then return false
+        if after[k]? != some m then return some (#[m] ++ (after[k]?).toArray)
         k := k + 1
-    return k == after.size
+    return if k == after.size then none else some (after[k]?).toArray
   -- The plain removals (`INTERFACE.md`, the rule, steps 1 to 5): one pass, importers first, made again after each round
   -- of the order check pins more imports. `edgePins` holds, per module, each import the order check pinned and the
   -- module whose order dropping it changed; `beforeOrders` each module's discovery order in the original graph.
@@ -1106,8 +1107,8 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   let mut internal : Array Problem := #[]
   -- A module's final imports are a function of its `props` and its order pins alone (its need, its imports, its
   -- manifest pins and the graph do not change between rounds): a module whose two are the last round's keeps that
-  -- round's finals, and its removal loop, a discovery walk per candidate, is skipped (SpeedLead's deep review of
-  -- 1664ecc4). `USAGE_IMPORTS_TEST_NO_MEMO`, for tests only, turns this off, so that a test can compare the reports
+  -- round's finals, and its removal loop, a discovery walk per candidate, is skipped. `USAGE_IMPORTS_TEST_NO_MEMO`,
+  -- for tests only, turns this off, so that a test can compare the reports
   let memoOn := (← IO.getEnv "USAGE_IMPORTS_TEST_NO_MEMO").isNone
   let mut memo : Array (Option (Option Bits × Array (Nat × Nat) × Array Nat)) := Array.replicate n none
   let sameProps (a b : Option Bits) : Bool := match a, b with
@@ -1137,7 +1138,6 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         let frozenWhy? := frozen[i]?
         let pinnedIdx := nodes[i]!.pins.map (index[·.1]!)
         let orderPins := (edgePins[i]?).getD #[]
-        let fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x || orderPins.any (·.1 == x)
         let memoHit? : Option (Array Nat) := if !memoOn || frozenWhy?.isSome then none else
           match memo[i]! with
           | some (p, ps, f) => if sameProps p props[i]! && ps == orderPins then some f else none
@@ -1145,6 +1145,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         if let some f := memoHit? then
           final := f
         else if frozenWhy?.isNone then
+          let fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x || orderPins.any (·.1 == x)
           -- Each other import, from the last to the first, against the imports still kept (against all the original
           -- ones for the removal control): dropped when the rest still reaches `req` and keeps `i`'s discovery order.
           -- What the rest reaches is what the imports before `x` reach (`pre`) and what those after it that stay reach
@@ -1185,7 +1186,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
               | .joint => current?.getD original
               | .alone => original
             let after := discovery (deps[·]!) cand
-            unless keepsOrder before after do
+            if (misplaced? before after).isSome then
               keptAfter := (keptAfter.union clo[x]!).set x
               continue
             final := final.filter (· != x)
@@ -1240,8 +1241,8 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     -- is pinned, and the plan made again; each round pins at least one more import, so the rounds end. Each pin is
     -- applied at once to the finals that the checks read (`cur`: the import back in its place, as the next round's
     -- plan keeps it), and the module's order is checked again: one round pins the culprits of every misplacement of
-    -- an order, one after another, not only of the first (at 56k modules, a round per misplacement made the rounds
-    -- of a tree many, one pin each). The next round makes the plan again with all of them and checks every order
+    -- an order, one after another, not only of the first. The next round makes the plan again with all of them and
+    -- checks every order
     let changed : Array Bool := (Array.range n).map fun j => finals[j]!.size != deps[j]!.size
     unless changed.any id do break
     stage s!"round {round}: order check" n
@@ -1260,11 +1261,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       let mut pending? : Option (Array (Nat × Nat)) := none
       repeat
         let after := discovery (cur[·]!) cur[j]!
-        if keepsOrder before after then break
-        let staying := after.foldl (·.set ·) (Bits.zeros n)
-        let bf := before.filter staying.get
-        let first := ((List.range (max bf.size after.size)).find? fun k => bf[k]? != after[k]?).getD 0
-        let moved := #[bf[first]?, after[first]?].filterMap id
+        let some moved := misplaced? before after | break
         let pending : Array (Nat × Nat) := match pending? with
           | some o => o
           | none => inClosure.foldl (init := #[]) fun acc k =>
@@ -1644,6 +1641,22 @@ def Diff.json (d : Diff) : Array Json :=
   d.modules.map (fun (m, ks) => Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str))]) ++
     d.files.map fun p => Json.mkObj [("path", .str p)]
 
+/-- `d`'s modules split by the outputs already seen to differ between two builds of the same sources: of each module
+`may` admits, the kinds `seen` holds (the first array) and the others (the second); each other module whole in the
+second. A module with no kind left on a side is not on that side. -/
+def Diff.splitSeen (d : Diff) (may : Name → Bool) (seen : Name → String → Bool) :
+    Array (Name × Array String) × Array (Name × Array String) :=
+  d.modules.foldl (init := (#[], #[])) fun (ex, kp) (m, ks) =>
+    if !may m then (ex, kp.push (m, ks)) else
+      let (s, f) := ks.partition (seen m)
+      (if s.isEmpty then ex else ex.push (m, s), if f.isEmpty then kp else kp.push (m, f))
+
+/-- The modules linked into the library whose binary is the canonical path `p`, or that Lake wrote `p` beside (its
+`.hash`, its link's response file `.rsp`, its `.trace`): `Owners.libs`. -/
+def Owners.libOf? (o : Owners) (p : String) : Option (Array Name) :=
+  o.libs.fold (init := (none : Option (Array Name))) fun acc l ms =>
+    if acc.isNone && (p == l || p.startsWith (l ++ ".")) then some ms else acc
+
 /-- The differences of snapshot `b` from snapshot `a`, over every path of either but those of `ignore`, the stamp
 stores, and the hashes Lake writes beside a module's files: a module's file by its rule, where the modules of `edited`
 are those whose source the edit changed, and `sameHeader m k` compares a `header` file of kind `k` of module `m`; a
@@ -1677,9 +1690,7 @@ def diffSnapshots (a b : Snapshot) (o : Owners) (root : String) (edited : Array 
         mods := mods.insert m (((mods[m]?).getD #[]).push label)
     | none =>
       if p.endsWith ".hash" && o.files.contains (p.take (p.length - 5)).copy then continue
-      let lib? := o.libs.fold (init := (none : Option (Array Name))) fun acc l ms =>
-        if acc.isNone && (p == l || p.startsWith (l ++ ".")) then some ms else acc
-      if let some ms := lib? then
+      if let some ms := o.libOf? p then
         if edited.any ms.contains then continue
       files := files.push (relTo root p)
   let kinds := #["missing", "olean", "ilean", "c", "olean.private", "olean.server", "ir", "ir.sig", "log", "trace",
@@ -2041,37 +2052,37 @@ partial def needItems (pkg : Name) (k : BuildKey) : Array NeedItem :=
 def findPackage? (ws : Workspace) (n : Name) : Option Package :=
   ws.packages.find? fun p => p.baseName == n || p.origName == n
 
-/-- The scope of the target specs `specs` (`lake build`'s: `+Mod`, `@pkg`, `@pkg/target`, `@/target`, `pkg/target`
-or `target`, each with an optional `:facet`), in the workspace `ws` whose local import graph is `graph`. Its targets
-are those named, and, to a fixed point, those of the `needs` of every library or executable in it and of the library
-of every module in it, which Lake builds before those modules; its packages are those named whole; its modules, the
-modules of its libraries, the roots of its executables, the modules named, and every local module they import. -/
+/-- The item of the target spec `s` (`lake build`'s: `+Mod`, `@pkg`, `@pkg/target`, `@/target`, `pkg/target` or
+`target`, each with an optional `:facet`, which the scope does not distinguish). -/
+def parseScopeSpec (ws : Workspace) (s : String) : IO NeedItem := do
+  let base := ((s.splitOn ":")[0]?).getD s
+  let nameOf (str : String) : IO Name := do
+    let chars := (str.foldl (fun (acc : Array Char) c => acc.push c) #[]).toList
+    let some cs := nameComponents chars | throw <| IO.userError s!"`--scope {s}`: `{str}` is not a name"
+    return cs.foldl Name.mkStr .anonymous
+  if base.startsWith "+" then
+    return .module (← nameOf (base.drop 1).copy)
+  else if base.startsWith "@" then
+    match (base.drop 1).copy.splitOn "/" with
+    | [p] => return .package (← if p.isEmpty then pure ws.root.baseName else nameOf p)
+    | [p, t] => return .target (← if p.isEmpty then pure ws.root.baseName else nameOf p) (← nameOf t)
+    | _ => throw <| IO.userError s!"`--scope {s}` is not a target spec"
+  else
+    match base.splitOn "/" with
+    | [t] => return .target ws.root.baseName (← nameOf t)
+    | [p, t] => return .target (← nameOf p) (← nameOf t)
+    | _ => throw <| IO.userError s!"`--scope {s}` is not a target spec"
+
+/-- The scope of the target specs `specs` (`parseScopeSpec`), in the workspace `ws` whose local import graph is
+`graph`. Its targets are those named, and, to a fixed point, those of the `needs` of every library or executable in it
+and of the library of every module in it, which Lake builds before those modules; its packages are those named whole;
+its modules, the modules of its libraries, the roots of its executables, the modules named, and every local module
+they import. -/
 partial def resolveScope (ws : Workspace) (graph : Std.HashMap Name (Array Name)) (specs : Array String) :
     IO Scope := do
   let mut sc : Scope := {}
   let mut todo : Array NeedItem := #[]
-  for s in specs do
-    let base := ((s.splitOn ":")[0]?).getD s
-    let nameOf (str : String) : IO Name := do
-      let chars := (str.foldl (fun (acc : Array Char) c => acc.push c) #[]).toList
-      let some cs := nameComponents chars | throw <| IO.userError s!"`--scope {s}`: `{str}` is not a name"
-      return cs.foldl Name.mkStr .anonymous
-    if base.startsWith "+" then
-      todo := todo.push (.module (← nameOf (base.drop 1).copy))
-    else if base.startsWith "@" then
-      match (base.drop 1).copy.splitOn "/" with
-      | [p] => do
-        let pn ← if p.isEmpty then pure ws.root.baseName else nameOf p
-        todo := todo.push (.package pn)
-      | [p, t] => do
-        let pn ← if p.isEmpty then pure ws.root.baseName else nameOf p
-        todo := todo.push (.target pn (← nameOf t))
-      | _ => throw <| IO.userError s!"`--scope {s}` is not a target spec"
-    else
-      match base.splitOn "/" with
-      | [t] => todo := todo.push (.target ws.root.baseName (← nameOf t))
-      | [p, t] => todo := todo.push (.target (← nameOf p) (← nameOf t))
-      | _ => throw <| IO.userError s!"`--scope {s}` is not a target spec"
+  for s in specs do todo := todo.push (← parseScopeSpec ws s)
   let mut libsDone : Std.HashSet (Name × Name) := {}
   repeat
     let mut seeds : Array Name := #[]
@@ -2774,9 +2785,11 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   let (mods0, graph0, unread, plan) ← do
     -- The graph's seeds: the roots, or each `+M` of the scope (and of the targets that join it), found as `lake build
     -- +M` finds it, so that a module no glob reaches is in the graph its scope is resolved in
-    let scopeSeeds : Array Module := if a.scope.isEmpty then #[] else (a.scope ++ a.targets).filterMap fun s =>
-      let base := ((s.splitOn ":")[0]?).getD s
-      if base.startsWith "+" then (nameOfString? (base.drop 1).copy).bind ws.findTargetModule? else none
+    let scopeSeeds : Array Module ← if a.scope.isEmpty then pure #[] else
+      (a.scope ++ a.targets).filterMapM fun s => do
+        match ← parseScopeSpec ws s with
+        | .module m => pure (ws.findTargetModule? m)
+        | _ => pure none
     let seeds := (roots?.map (·.modules)).getD scopeSeeds
     let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt) seeds
     match roots? with
@@ -3325,7 +3338,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   -- candidates, else the candidates of its closure; a module outside the build graph blames none. A module that a
   -- build exiting 0 (`built`) left without its `.olean` (`missing`) was not built at all: an edit took it out of what
   -- the build reaches, so it blames the candidates whose removed imports are it or import it, the edits that cut
-  -- that reach (nlk7v order 2: an umbrella's unread import was the only path from CI's roots to each of 18 modules)
+  -- that reach (as an umbrella's import that is the only path from the build's roots to a module)
   let blame (differ : Array (Name × Array String)) (candidates : Array Name) (built : Bool) :
       Array (Name × Array String × Array Name) :=
     let differing := differ.map (·.1)
@@ -3432,8 +3445,8 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       replState := markAll replState editedAll "invalid" reason
     -- Rounds: the plain removals first, then the replacements on top of those that hold. Each phase keeps the
     -- candidates verified together so far (`accepted`) and a queue of groups still to try; a round tries `accepted`
-    -- and the queue's first group. A pass is the rounds and then the restored build; a restored build that makes a
-    -- verified proposal invalid starts another pass of the others (step 10)
+    -- and the queue's first group. A pass is the rounds and then the restored build; a round's repeat or a restored
+    -- build that makes a verified proposal invalid starts another pass of the others (steps 7, 10)
     let mut plainAccepted : Array Name := #[]
     let mut kind := "removals"
     let mut accepted : Array Name := #[]
@@ -3442,12 +3455,18 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       (!r.remove.isEmpty || a.plant? == some r.name) && !plainState.contains r.name).map (·.name)
     unless firstPlain.isEmpty do queue := #[firstPlain]
     let mut pass := 1
-    -- At most this many passes: a restored build of the last that makes a verified proposal invalid leaves no
-    -- proposal of it verified
+    -- At most this many passes: one that ends by making a verified proposal invalid, at the limit, leaves no proposal
+    -- of it verified
     let passLimit := 3
     let mut snap3 : Snapshot := {}
+    -- Whether a round built since the last restored build (at first, none was built: the restored build must run)
+    let mut dirty := true
+    -- The verified proposals a round's repeat made invalid, and that round: the pass ends with it
+    let mut roundHit : Array Name := #[]
+    let mut roundHitAt := 0
+    -- The plain removals an earlier pass verified, which this pass tries again
+    let mut carried : Std.HashSet Name := {}
     repeat
-      let roundsBefore := rounds.size
       repeat
         if queue.isEmpty then
           if kind == "removals" then
@@ -3463,8 +3482,10 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         if let some cap := a.maxRounds? then
           if rounds.size ≥ cap then
             let reason := s!"the round cap (--max-rounds {cap}) was reached before a round decided it"
+            let again := s!"the round cap (--max-rounds {cap}) was reached before pass {pass} built it again"
             let left := queue.foldl (· ++ ·) #[]
             if kind == "removals" then
+              plainState := markAll plainState (left.filter carried.contains) "unverified" again
               plainState := markAll plainState left "unverified" reason
               let replLeft := (rows.filter fun r => r.replace.isSome).map (·.name)
               replState := markAll replState replLeft "unverified" reason
@@ -3476,6 +3497,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         let (plainNow, replNow) :=
           if kind == "removals" then (accepted ++ group, #[]) else (plainAccepted, accepted ++ group)
         let wrote ← writeSources plainNow replNow
+        dirty := true
         let editedNow := plainNow ++ replNow.filter (!plainNow.contains ·)
         let coneNow := coneOf editedNow
         let n := rounds.size + 1
@@ -3496,9 +3518,11 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           builds exit {rc}/{rcR} in {bt}/{btR} ms; snapshots in {st}/{stR} ms"
         let dR ← diffSnapshots snap snapR owners root #[] {} noHeader
         if rc != rcR || !dR.isEmpty then
-          -- The round's two builds differ: nothing it compares means anything. The group's candidates whose cone
-          -- holds what differs are invalid (the whole group, when the exits differ, when a file no module owns
-          -- differs, or when no candidate's cone holds what differs), and the group is tried again without them
+          -- The round's two builds differ: nothing compared of what differs means anything, in this round or in an
+          -- earlier one. Each edited proposal (the group's, and those verified so far) whose cone holds a module that
+          -- differs is invalid, and each one when a file no module owns differs; the whole group when the exits
+          -- differ, or when nothing names a proposal. A verified proposal made invalid ends the pass: the others
+          -- verified with it go back to the rounds without it (a new pass, below)
           let mut why : Std.HashMap Name String := {}
           if rc != rcR then
             if detBuild == 0 then detBuild := if rcR != 0 then rcR else rc
@@ -3509,22 +3533,25 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
             nondet := nondet.push <| Json.mkObj
               [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str s!"round {n}")]
             for k in ks do nondetOutputs := nondetOutputs.insert (m, k)
-            for r in holding m group do
+            for r in holding m editedNow do
               unless why.contains r do
                 why := why.insert r s!"round {n}: the outputs of {m} differ between two builds of the same \
                   sources ({", ".intercalate ks.toList})"
           for p in dR.files do
             nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str s!"round {n}")]
             nondetFiles := nondetFiles.insert p
-            for r in group do
+            for r in editedNow do
               unless why.contains r do
                 why := why.insert r s!"round {n}: the file {p} differs between two builds of the same sources"
           if why.isEmpty then
             for r in group do why := why.insert r s!"round {n}: its two builds differ outside its candidates' cones"
-          let inv := group.filter why.contains
+          let inv := editedNow.filter why.contains
+          -- The verified proposals among them: plain removals verified so far, and replacements in their phase
+          let accNow := if kind == "removals" then accepted else plainAccepted ++ accepted
+          let hitAcc := inv.filter accNow.contains
           for r in inv do
             let reason := (why[r]?).getD ""
-            if kind == "removals" then
+            if kind == "removals" || plainAccepted.contains r then
               plainState := markAll plainState #[r] "invalid" reason
               replState := markAll replState #[r] "invalid" reason
             else
@@ -3535,15 +3562,15 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           rounds := rounds.push
             { kind := kind, pass := pass, edited := editedNow, tried := group, builds := (rc, rcR), repeatDiff := dR,
               invalid := inv, ms := ms }
+          unless hitAcc.isEmpty do
+            roundHit := hitAcc
+            roundHitAt := n
+            break
           continue
         let dAll ← diffSnapshots base snap owners root editedNow ignore sameHeader
         -- An output already seen to differ between two builds of the same sources, of a module no edited source
         -- reaches (outside the round's cone), says nothing of the round's edits: it is excepted, and recorded so
-        let noDiff : Array (Name × Array String) := #[]
-        let (excepted, kept) := dAll.modules.foldl (init := (noDiff, noDiff)) fun (ex, kp) (m, ks) =>
-          if coneNow.contains m then (ex, kp.push (m, ks)) else
-            let (seen, fresh) := ks.partition fun k => nondetOutputs.contains (m, k)
-            (if seen.isEmpty then ex else ex.push (m, seen), if fresh.isEmpty then kp else kp.push (m, fresh))
+        let (excepted, kept) := dAll.splitSeen (!coneNow.contains ·) fun m k => nondetOutputs.contains (m, k)
         let d := { dAll with modules := kept }
         let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m =>
           let o := outputsIn snap owners m.name
@@ -3598,86 +3625,99 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           { kind := kind, pass := pass, edited := editedNow, tried := group, builds := (rc, rcR), built := built,
             differ := blamed, differFiles := blamedFiles, excepted := excepted, dropped := drop, split := split,
             ms := ms }
-      -- A pass after the first that built nothing (its candidates left to the round cap): the last restored build
-      -- stands
-      if pass != 1 && rounds.size == roundsBefore then break
-      -- The original sources built again: every file as in the baseline, but the outputs and files already seen to
-      -- differ between two builds of the same sources
-      restore
-      let tag := if pass == 1 then "restored" else s!"restored {pass}"
-      mon.stage s!"{tag} build"
-      let (rc3, b3) ← timed build
-      progress s!"{tag} build: exit {rc3} in {b3} ms"
-      checkEnv baseEnvs "the build of the restored sources"
-      mon.stage s!"{tag} snapshot"
-      snap3 ← snapshotTree rootDir owners.traces
-      checkSources snap3 originals
-      let d3 ← diffSnapshots base snap3 owners root #[] {} noHeader
-      if rc3 != 0 then
-        if detBuild == 0 then detBuild := rc3
-        errors := errors.push { module? := none, reason := s!"the build without the proposals fails after the \
-          rounds (exit {rc3})" }
-      -- Each module's outputs that differ, but those already seen to differ, by kind: a log seen to differ before
-      -- does not hide a `.olean` that differs now
-      let newMods := d3.modules.filterMap fun (m, ks) =>
-        let ks := ks.filter fun k => !nondetOutputs.contains (m, k)
-        if ks.isEmpty then none else some (m, ks)
-      let newFiles := d3.files.filter (!nondetFiles.contains ·)
-      for (m, ks) in newMods do
-        nondet := nondet.push <| Json.mkObj
-          [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str tag)]
-      for p in newFiles do
-        nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str tag)]
-      -- A module whose restored build differs from the baseline only in its message log (`log`: a trace read as a
-      -- message log in both snapshots), its other outputs the same, is not a function of the sources in its messages
-      -- alone: every proposal whose cone holds it is `invalid` (a verdict that compared it means nothing). Any other
-      -- difference refuses the run: the workspace did not come back to the baseline
-      let (logOnly, fatal) := newMods.partition fun (_, ks) => ks.all (· == "log")
-      -- The proposals verified so far: those of the last round that passed, in each phase
+      -- The verified proposals this pass made invalid, and where: a round's repeat (above), or the restored build
+      let mut withdrawn := roundHit
+      let mut withdrawnAt := s!"round {roundHitAt} of pass {pass}"
+      roundHit := #[]
+      -- Unless a round's repeat ended the pass so, the original sources are built again (the restored build): every
+      -- file as in the baseline, but the outputs and files already seen to differ between two builds of the same
+      -- sources. A pass that built nothing since the last restored build (its candidates left to the round cap) keeps
+      -- that one
+      if withdrawn.isEmpty && dirty then
+        restore
+        let tag := if pass == 1 then "restored" else s!"restored {pass}"
+        mon.stage s!"{tag} build"
+        let (rc3, b3) ← timed build
+        progress s!"{tag} build: exit {rc3} in {b3} ms"
+        checkEnv baseEnvs "the build of the restored sources"
+        mon.stage s!"{tag} snapshot"
+        snap3 ← snapshotTree rootDir owners.traces
+        dirty := false
+        checkSources snap3 originals
+        let d3 ← diffSnapshots base snap3 owners root #[] {} noHeader
+        if rc3 != 0 then
+          if detBuild == 0 then detBuild := rc3
+          errors := errors.push { module? := none, reason := s!"the build without the proposals fails after the \
+            rounds (exit {rc3})" }
+        -- What differs but the outputs and files already seen to differ: a log seen to differ before does not hide a
+        -- `.olean` that differs now
+        let (_, newMods) := d3.splitSeen (fun _ => true) fun m k => nondetOutputs.contains (m, k)
+        let newFiles := d3.files.filter (!nondetFiles.contains ·)
+        for (m, ks) in newMods do
+          nondet := nondet.push <| Json.mkObj
+            [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str tag)]
+        for p in newFiles do
+          nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str tag)]
+        -- A module whose remaining differences are only its message log (`log`: a trace read as a message log in both
+        -- snapshots) is not a function of the sources in its messages alone: every proposal whose cone holds it is
+        -- `invalid` (a verdict that compared it means nothing), but one left `unverified` and the planted module
+        -- dropped for its plant (`--plant`: the control saw it). Any other difference refuses the run: the
+        -- workspace did not come back to the baseline
+        let (logOnly, fatal) := newMods.partition fun (_, ks) => ks.all (· == "log")
+        let accNow := if kind == "removals" then accepted else plainAccepted ++ accepted
+        let mut hit : Array Name := #[]
+        for (m, _) in logOnly do
+          nondetOutputs := nondetOutputs.insert (m, "log")
+          let reason := s!"the message log of {m} differs between two builds of the same sources \
+            ({if pass == 1 then "the restored build" else s!"the restored build of pass {pass}"})"
+          for r in holding m editedAll do
+            if a.plant? == some r && ((plainState[r]?).map (·.1)) == some "dropped" then continue
+            if accNow.contains r && !hit.contains r then hit := hit.push r
+            unless ((plainState[r]?).map (·.1)) == some "unverified" do
+              plainState := plainState.insert r ("invalid", reason)
+            unless ((replState[r]?).map (·.1)) == some "unverified" do
+              replState := replState.insert r ("invalid", reason)
+        unless fatal.isEmpty && newFiles.isEmpty do
+          errors := errors.push { module? := none, reason := s!"the build without the proposals does not repeat \
+            after the rounds: {fatal.size} modules and {newFiles.size} other files differ from the first one" }
+        if errors.isEmpty then
+          withdrawn := hit
+          withdrawnAt := s!"the restored build of pass {pass}, after round {rounds.size}"
+      if withdrawn.isEmpty then break
+      -- The one transition from a verified set that lost members: the others verified with them passed only together
+      -- with them, so their patches alone were never built. The set is withdrawn (no patch comes from its builds), and
+      -- its survivors go back to the rounds as a new pass, the plain removals first as one group, then the rest of
+      -- this phase's queue, then the replacements; or, at the pass limit, they and every candidate not yet decided
+      -- are `unverified` (no build showed them to fail, and none built them as a set: `invalid` is a shown failure)
       let plainAcc := if kind == "removals" then accepted else plainAccepted
       let replAcc := if kind == "removals" then #[] else accepted
-      let mut hit : Array Name := #[]
-      for (m, _) in logOnly do
-        nondetOutputs := nondetOutputs.insert (m, "log")
-        let reason := s!"the message log of {m} differs between two builds of the same sources \
-          ({if pass == 1 then "the restored build" else s!"the restored build of pass {pass}"})"
-        for r in holding m editedAll do
-          -- The planted module dropped for its plant keeps `dropped`: the control saw the plant (`--plant`)
-          if a.plant? == some r && ((plainState[r]?).map (·.1)) == some "dropped" then continue
-          if (plainAcc.contains r || replAcc.contains r) && !hit.contains r then hit := hit.push r
-          unless ((plainState[r]?).map (·.1)) == some "unverified" do
-            plainState := plainState.insert r ("invalid", reason)
-          unless ((replState[r]?).map (·.1)) == some "unverified" do
-            replState := replState.insert r ("invalid", reason)
-      unless fatal.isEmpty && newFiles.isEmpty do
-        errors := errors.push { module? := none, reason := s!"the build without the proposals does not repeat after \
-          the rounds: {fatal.size} modules and {newFiles.size} other files differ from the first one" }
-      -- A verified proposal made invalid here had passed in one round with the others verified: their patches alone
-      -- were never built. Unless the run is refused, the others go back to the rounds without it, as one group of
-      -- plain removals and then the replacements on them (a new pass), and the restored build runs again after them;
-      -- a patch comes only from a round that built exactly the verified proposals. At the pass limit they are
-      -- `unverified`: no build showed them to fail, and none built them as a set (`invalid` is a shown failure)
-      if hit.isEmpty || !errors.isEmpty then break
-      if pass ≥ passLimit then
-        let reason := s!"not verified as a set: the pass limit ({passLimit}) was reached after the restored build \
-          of pass {pass}, after round {rounds.size}, made {hit[0]!} invalid"
-        let others := (plainAcc ++ replAcc.filter (!plainAcc.contains ·)).filter fun r =>
-          !hit.contains r && (!plainState.contains r || !replState.contains r)
-        for r in others do
-          unless plainState.contains r do plainState := plainState.insert r ("unverified", reason)
-          unless replState.contains r do replState := replState.insert r ("unverified", reason)
-        progress s!"{tag} build: {hit.size} verified proposals invalid, at the pass limit ({passLimit}): the \
-          {others.size} others verified with them are unverified"
-        break
-      let again := plainAcc.filter (!plainState.contains ·)
-      progress s!"{tag} build: {hit.size} verified proposals invalid; pass {pass + 1} tries the {again.size} other \
-        plain removals again without them, and then the replacements"
-      pass := pass + 1
-      kind := "removals"
+      let others := (plainAcc ++ replAcc.filter (!plainAcc.contains ·)).filter fun r =>
+        !withdrawn.contains r && (!plainState.contains r || !replState.contains r)
+      let pending := if kind == "removals" then queue else #[]
       accepted := #[]
       plainAccepted := #[]
       lastPass := {}
-      queue := if again.isEmpty then #[] else #[again]
+      if pass ≥ passLimit then
+        let reason := s!"not verified as a set: the pass limit ({passLimit}) was reached after {withdrawnAt}, made \
+          {withdrawn[0]!} invalid"
+        let undecided := s!"the pass limit ({passLimit}) was reached after {withdrawnAt}, before a round decided it"
+        for r in others do
+          unless plainState.contains r do plainState := plainState.insert r ("unverified", reason)
+          unless replState.contains r do replState := replState.insert r ("unverified", reason)
+        plainState := markAll plainState (pending.foldl (· ++ ·) #[]) "unverified" undecided
+        replState := markAll replState ((rows.filter fun r => r.replace.isSome).map (·.name)) "unverified" undecided
+        queue := #[]
+        progress s!"{withdrawnAt}: {withdrawn.size} verified proposals invalid, at the \
+          pass limit ({passLimit}): the {others.size} others verified with them are unverified"
+        -- The last restored build stands, or, after a round's repeat, one more is built
+        if dirty then continue else break
+      let again := plainAcc.filter (!plainState.contains ·)
+      progress s!"{withdrawnAt}: {withdrawn.size} verified proposals invalid; pass \
+        {pass + 1} tries the {again.size} other plain removals again without them, and then the replacements"
+      pass := pass + 1
+      kind := "removals"
+      carried := again.foldl (·.insert ·) {}
+      queue := (if again.isEmpty then #[] else #[again]) ++ pending
     -- Every file read once more: one that changed since the last snapshot was changed by no build `verify` ran, and
     -- nothing read before can be trusted. The test hook runs its command just before, as such a writer could
     if let some cmd ← IO.getEnv "USAGE_IMPORTS_TEST_BEFORE_FINAL_READ" then
@@ -3713,8 +3753,23 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         if (← editSource (srcOf r.name) orig rm adds false) != built then
           errors := errors.push (.of r.name "its verified edit is not the source the round whose builds held built")
         else patch := patchJson (relTo root (canonSrc r.name)) orig built rm adds
-    rowsJson := rowsJson.push <| Json.mkObj [("name", nameJson r.name), ("remove", .str remove),
-      ("replace", .str replace), ("reason", reason.elim .null .str), ("patch", patch)]
+    -- A row with a patch carries its cone: the modules whose outputs its verdict compared, its own and every module
+    -- of the build graph that imports it, directly or not (`coneOf`); `apply` reads it, and computes none
+    let cone := if patch.isNull then [] else
+      [("cone", .arr (((coneOf #[r.name]).toArray.qsort nameLt).map nameJson))]
+    rowsJson := rowsJson.push <| Json.mkObj <| [("name", nameJson r.name), ("remove", .str remove),
+      ("replace", .str replace), ("reason", reason.elim .null .str), ("patch", patch)] ++ cone
+  -- Each difference between two builds of the same sources, with the modules of the build graph it stands for: a
+  -- module's, that module, when the graph holds it; a file's, the modules linked into the library it belongs to
+  -- (`Owners.libOf?`); else none, which `apply` refuses
+  let differJson := nondet.map fun e =>
+    let ms : Array Name := match (e.getObjValD "name"), (e.getObjValD "path").getStr? with
+      | .arr _, _ => match nameOfJson (e.getObjValD "name") with
+        | .ok m => if graph.contains m then #[m] else #[]
+        | .error _ => #[]
+      | _, .ok p => (owners.libOf? (if p.startsWith "/" then p else root ++ "/" ++ p)).getD #[]
+      | _, _ => #[]
+    e.setObjVal! "modules" (.arr ((ms.qsort nameLt).map nameJson))
   let mut plantJson := Json.null
   if let some p := a.plant? then
     let ks := plantSeen.getD #[]
@@ -3751,7 +3806,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     ("baseline", baseJson),
     ("rounds", .arr (rounds.map (·.json))),
     ("rows", .arr rowsJson),
-    ("determinism", Json.mkObj [("build", toJson detBuild.toNat), ("differ", .arr nondet)]),
+    ("determinism", Json.mkObj [("build", toJson detBuild.toNat), ("differ", .arr differJson)]),
     ("compileEnvironment", compileEnvJson),
     ("plant", plantJson),
     ("errors", .arr (errors.map (·.toJson)))]
@@ -3928,6 +3983,33 @@ def runApply (path : FilePath) : IO UInt32 := do
     throw <| IO.userError s!"the verification {path} is incomplete (its run did not end), so it certifies no edit"
   unless (← ex ((field v "errors").bind (·.getArr?))).isEmpty do
     throw <| IO.userError s!"the verification {path} has errors, so it certifies no edit"
+  -- The cone guard. A difference between two builds of the same sources (any `when`: `baseline`, `round <n>`,
+  -- `restored`, `restored <pass>`) of a module in the cone of a row this would write means that row's verdict
+  -- compared bytes that are not a function of the sources. `verify` writes each such row's cone and the modules of
+  -- the build graph each difference stands for; this reads them and computes neither, so a row without its cone, or a
+  -- difference that stands for no module of the graph (a module the graph lacks, a file of no library), is refused
+  let mut inCone : Std.HashMap Name Name := {}
+  for r in ← ex ((field v "rows").bind (·.getArr?)) do
+    if (r.getObjValD "patch").isNull then continue
+    let rn ← ex ((field r "name").bind (nameOfJson ·))
+    let some cone := (r.getObjValD "cone").getArr?.toOption
+      | throw <| IO.userError s!"the verification {path} gives no cone for the row {rn}, so it certifies no edit"
+    for c in cone do inCone := inCone.insert (← ex (nameOfJson c)) rn
+  unless inCone.isEmpty do
+    for d in ← ex ((field v "determinism").bind (field · "differ") |>.bind (·.getArr?)) do
+      let w := (d.getObjValD "when").getStr?.toOption.getD ""
+      let what := match (d.getObjValD "name").getArr?, (d.getObjValD "path").getStr? with
+        | .ok n, _ => ".".intercalate (n.toList.map fun (c : Json) => (c.getStr?.toOption.getD c.compress))
+        | _, .ok p => p
+        | _, _ => d.compress
+      let ms := ((d.getObjValD "modules").getArr?.toOption.getD #[]).filterMap fun j => (nameOfJson j).toOption
+      if ms.isEmpty then
+        throw <| IO.userError s!"the verification {path} records a difference between two builds of the same \
+          sources that stands for no module of the build graph ({what}, {w}), so it certifies no edit"
+      for m in ms do
+        if let some rn := inCone[m]? then
+          throw <| IO.userError s!"the verification {path} records that {m} differs between two builds of the same \
+            sources ({what}, {w}), and the row {rn}'s cone holds it, so it certifies no edit"
   let dir : FilePath := ⟨← ex ((field v "source").bind (field · "dir") |>.bind (·.getStr?))⟩
   let pathOf (file : String) : FilePath := if FilePath.isAbsolute ⟨file⟩ then ⟨file⟩ else dir / file
   -- Every input `verify` read: a file that changed since is a tree no build of `verify` compared

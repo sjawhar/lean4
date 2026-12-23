@@ -634,14 +634,16 @@ verified (exit 2, naming the module, before anything is written).
    the files held when they were built.
 7. Rounds by groups. Each phase (step 9) keeps the candidates verified together so far and a queue of groups still
    to try, at first one group of every candidate of the phase. A round writes the sources of the verified candidates
-   and of the queue's first group, and builds them twice. When the two builds' exits or snapshots differ, nothing the
-   round compares means anything: each candidate of the group whose cone holds a module that differs is `invalid`
-   (the whole group, when the exits differ, when a file no module owns differs, or when no candidate's cone holds what
-   differs), and the group is tried again without them; each output and file that differed is recorded as seen to
-   differ between two builds of the same sources. Otherwise the first build is compared with the baseline (step 4,
-   the round's edited modules masked), but for the outputs of a module outside the round's cone (no edited source in
-   its closure) that were already seen to differ between two builds of the same sources: those say nothing of the
-   round's edits, and the round records them as `excepted`.
+   and of the queue's first group, and builds them twice. When the two builds' exits or snapshots differ, nothing
+   compared of what differs means anything, in this round or in an earlier one: each edited proposal (the group's and
+   each one verified so far) whose cone holds a module that differs is `invalid`, and each one when a file no module
+   owns differs; the whole group when the exits differ or when nothing names a proposal; and the group is tried again
+   without them. A verified proposal so made invalid ends the pass, as the restored build's does (step 10): the others
+   verified with it go back to the rounds without it, a new pass. Each output and file that differed is recorded as
+   seen to differ between two builds of the same sources. Otherwise the first build is compared with the baseline
+   (step 4, the round's edited modules masked), but for the outputs of a module outside the round's cone (no edited
+   source in its closure) that were already seen to differ between two builds of the same sources: those say nothing
+   of the round's edits, and the round records them as `excepted`.
 8. The verdict of a round. A round passes when its build exits 0 and nothing differs: its group joins the verified
    candidates. Otherwise, of the modules of the build graph that differ, those none of whose closure differs are
    blamed on the group: such a module, when it is a candidate of the group, drops its own proposal; else every
@@ -948,11 +950,14 @@ step 16.
   `unverified` or `none` (no such proposal); `reason` gives the first reason, or `null`; `patch` is `null` unless a
   proposal of the row is verified, and then gives the file (relative to `source.dir`), the digests of its source before
   and after the edit, the imports blanked (`remove`) and added (`add`), and each line the edit changed, before and
-  after.
+  after; and a row with a patch has `cone`: the modules whose outputs its verdict compared, its own module and every
+  module of the build graph that imports it, directly or not, sorted.
 - `determinism`: `build`, the first nonzero exit of a build that repeated another (0 when every repeat held), and
   `differ`, each module (`name`, `outputs`) or other file (`path`) that differed between two builds of the same
-  sources, with `when`: `baseline`, `round <n>`, `restored`, or `restored <pass>` for the restored build of a later
-  pass.
+  sources, with `when`, one of exactly: `baseline`; `round <n>`, `n` the round's number, which counts on across
+  passes; `restored` (pass 1); `restored 2` and `restored 3` (the restored build of a later pass); and `modules`, the
+  modules of the build graph it stands for: a module's, that module, when the graph holds it; a file's, the modules
+  linked into the library it belongs to (step 4); else none.
 - `plant`: `null`, or `{"module": name, "detected": bool, "outputs": [kinds]}`.
 - `errors[]`: `{"module": name or null, "reason": text}`.
 
@@ -971,10 +976,14 @@ rename puts every original back at once. An apply stopped between its renames (k
 the next `apply` of that verification puts every target back to its original bytes, mode and owner, removes the
 temporary files, removes the journal, says how many files it put back, and exits 2 without applying; the run after
 applies. Last, every target is read back and must hold its `after` bytes; if one does not, every original is put
-back. It refuses (exit 2, naming the file and leaving the tree as it was) a verification whose `errors` is not empty,
-a recorded input that changed, a file that is not the source `verify` edited (a patch applied already, a source edited
-since, or another form of the cut), an edit that does not give the source `verify` built, a file it cannot write, a
-temporary file or a rename that fails, a target that does not read back, and two patches of one file (by real path).
+back. It refuses (exit 2, naming the file and leaving the tree as it was) a verification whose `errors` is not empty;
+when it would write a patch, one whose row of that patch has no `cone`, one with a `determinism.differ` entry (any
+`when`) whose `modules` are none, and one with an entry of a module in the `cone` of a row it would write (that row's
+verdict compared bytes that are not a function of the sources): it reads the cones and the modules, and computes
+neither; and a recorded input that changed, a file that is not the source `verify` edited (a patch applied already, a
+source edited since, or another form of the cut), an edit that does not give the source `verify` built, a file it
+cannot write, a temporary file or a rename that fails, a target that does not read back, and two patches of one file
+(by real path).
 It prints a line per file written, then the digest of the recorded environment (`environment` and
 `compileEnvironment`) for a caller to compare with its own, and exits 0.
 
