@@ -994,8 +994,9 @@ each name in the input root that the request takes as an input, writes inline or
 file; the names of the imports' artifacts among them; the names of the module's source, which Lake's key holds without
 its line endings, so that a compile-time read of it is not keyed (as locally); the action's declared outputs; the
 toolchain directory the request names (the action's key holds that toolchain by its digest); whether the usage
-cutoff is on; and whether every name here is a relative path in normal form (`inputRootNameKind`), which the record's
-reader then need not normalize.
+cutoff is on; whether every name here is a relative path in normal form (`inputRootNameKind`), which the record's
+reader then need not normalize; and the names of the imports' artifacts that only the service holds and that the
+request does not hand by the digest Lake's key holds for them (`unbound`, `heldImportsUnbound`).
 -/
 public structure ServiceHanded where
   names : Array (String × FilePath) := #[]
@@ -1005,6 +1006,7 @@ public structure ServiceHanded where
   sysroot : String := ""
   cutoff : Bool := false
   plain : Bool := false
+  unbound : Array String := #[]
 
 /--
 The module's source in the action's input root: its path relative to its package's directory. The compiler gets
@@ -1136,28 +1138,43 @@ public def materializeFiles (s : RemoteSession) (epoch : Nat)
     | .error msg => return .error {code := .internal, message := s!"malformed materialize result: {msg}"}
 
 /--
+Materializes the build service's blob `d` at `file`, with the executable bit `exe`, in one `materialize` (contract
+C5.1), and returns its bytes if they have the blob's digest, its full SHA-256 and size (`RecordOutput.matchesBytes`, as
+every fetched output is checked, `saveMaterializedArtifact`). Otherwise `file` goes, and the error says why: the service
+answered an error (`NOT_FOUND`: it does not have the blob, and no producer runs again), or what it wrote cannot be read
+or is not the blob's. An `UNAVAILABLE` answer is noted as for any request (`callService`).
+-/
+public def materializeChecked (s : RemoteSession) (d : RemoteExec.Digest) (file : FilePath) (exe := false) :
+    JobM (Except String ByteArray) := do
+  let fail (why : String) : JobM (Except String ByteArray) := do
+    discard <| (removeFileIfExists file).toBaseIO
+    return .error why
+  if let .error e ← materializeFiles s (← remoteEpoch) #[(d, file, exe)] then
+    return ← fail s!"the build service answered {e.code.toString}: {e.message}"
+  match ← (IO.FS.readBinFile file).toBaseIO with
+  | .error e => fail s!"what the build service wrote cannot be read: {e}"
+  | .ok bytes =>
+    if ({digest := d, executable := exe} : RemoteExec.RecordOutput).matchesBytes bytes then return .ok bytes
+    fail s!"what the build service wrote does not have the digest {d}"
+
+/--
 The bytes that the build service has for its blob `d`, which the file `what` names (a usage-cutoff record that a pack
-does not hold, `Lake.UsagePack.Read.remote`), or why there are none: the build uses no build service, this process does
-not use the service (`ensureDecision`: it does not answer, or it is refused), the service answers an error (`NOT_FOUND`:
-it does not have the blob), or what it wrote cannot be read. The service writes them (contract C5.1 `materialize`) into
-a file beside a temporary file of this process, whose name ends with `what`'s name, so that the service's request log
-tells which record was fetched; both files are then removed. An `UNAVAILABLE` answer is noted as for any request
-(`callService`). The caller checks that the bytes are the blob's.
+does not hold, `Lake.UsagePack.Read.remote`), checked against the blob's digest (`materializeChecked`), or why there are
+none: the build uses no build service, this process does not use the service (`sessionDecision`: it does not answer, or
+it is refused), or the fetch fails. The service writes them into a file beside a temporary file of this process, whose
+name ends with `what`'s name, so that the service's request log tells which record was fetched; both files are then
+removed.
 -/
 public def fetchServiceBlob (d : RemoteExec.Digest) (what : FilePath) : JobM (Except String ByteArray) := do
   let some s ← remoteSession? | return .error "this build uses no build service"
-  unless (← ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback) matches .active do
+  unless (← sessionDecision s) matches .active do
     return .error s!"this build does not use the build service at {s.cfg.endpoint} now"
   let .ok (_, tmp) ← (IO.FS.createTempFile).toBaseIO | return .error "no temporary file could be made for it"
   let file : FilePath := ⟨s!"{tmp}-{what.fileName.getD "record"}"⟩
-  let materialized ← materializeFiles s (← remoteEpoch) #[(d, file, false)]
-  let read ← (IO.FS.readBinFile file).toBaseIO
+  let fetched ← materializeChecked s d file
   discard <| (removeFileIfExists file).toBaseIO
   discard <| (removeFileIfExists tmp).toBaseIO
-  match materialized, read with
-  | .error e, _ => return .error s!"the build service answered {e.code.toString}: {e.message}"
-  | .ok _, .error e => return .error s!"what the build service wrote cannot be read: {e}"
-  | .ok _, .ok bytes => return .ok bytes
+  return fetched
 
 /-- How many attempts a service action gets under the fallback `fail` when the service does not answer.
 The second starts only after a new `hello`, 1 s after the failure, finds the service answering (`recheckService`).
@@ -2242,7 +2259,7 @@ public def hashHeldFiles (s : RemoteSession) (target : String)
   let ran : Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult) ← if skipCacheLookup then
       Except.ok <$> runPreparedAction s (params.setObjVal! "skipCacheLookup" (true : Json)) (byDigest.map (·.1)) none
         (noteOutage := false)
-    else runRetryingLost s (pure (.ok (params, byDigest))) (noteOutage := false)
+    else runRetryingLost s (fun _ => pure (.ok (params, byDigest))) (noteOutage := false)
   let (_, answer) ← match ran with
     | .ok answer => pure answer
     | .error e => return .error e

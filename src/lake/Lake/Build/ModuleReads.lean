@@ -623,6 +623,12 @@ declared outputs, and `sysroot`, the toolchain directory the request names. A ha
 input digests, without the identity a local compile checks; anything else the compile observed, under the input root
 or not, leaves it with no key, as locally. A missing or unreadable file, or one without a `cwd`, is an unknown record.
 
+An import artifact that only the build service holds (a held output, which has no file here) is keyed by the digest
+that Lake's key holds for it, which the action's input digest under its name must be. `unbound` names each that the
+request did not hand by that digest (`Lake.heldImportsUnbound`): the compile then gets no key, and `first?` names the
+first with the operation `unbound`. The record leaves out the header's loads of the imports the request hands
+(`lean --reads-handed`), and the header loads every import, so no entry of the record tells such a load apart.
+
 `classify` looks a handed name up only for an entry of the record, and a request hands every artifact of the closure:
 only the names that an entry spells below the input root, and those not in normal form, are made into paths. With
 `plain`, every name is in normal form (`ServiceHanded.plain`), and a test of its size rules most names out without
@@ -630,9 +636,11 @@ reading them. The check of the writer (`LAKE_READS_CHECK`) takes every name too,
 or a name of a `plain` request is not in normal form.
 -/
 public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs : Array String) (sysroot : String)
-    (cutoff : Bool) (notRaw : Array String := #[]) (plain := false) : IO ModuleReads := do
+    (cutoff : Bool) (notRaw : Array String := #[]) (plain := false) (unbound : Array String := #[]) :
+    IO ModuleReads := do
   let some j ← readRecordJson? file | return .unknown
   let .ok (cwd : String) := j.getObjValAs? String "cwd" | return .unknown
+  if let some n := unbound[0]? then return {known := false, first? := some (n, "unbound")}
   let root := normalizePath (FilePath.mk cwd)
   -- Each name under the input root, normalized; a name in normal form (a request's names are) is appended to the root
   -- without being split

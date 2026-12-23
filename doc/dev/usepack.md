@@ -48,7 +48,8 @@ take it to have no usage key. A format-1 or format-2 pack is refused this way, a
 
 A record named by `<size>@<sha256>` is fetched by that digest when a reader needs its bytes. Lake asks the build service
 in use (`materialize` of contract C5.1, into a temporary file of `$TMPDIR` that Lake then removes) and takes the bytes
-only if their size is `<size>` and their `Digest.ofBytes` is the first 32 hex digits of `<sha256>`. The client writes a
+only if their size is `<size>` and their SHA-256 is `<sha256>`, the check of every output Lake fetches from the service
+(`materializeChecked`); no producer runs again for a blob the service lost. The client writes a
 blob at any absolute path it is given: theorem-labs/agent-infra e27dcda,
 `build-service/build-remote/internal/daemon/session.go:1003-1034` (`Session.Materialize`, no check of the path) and
 `:116-156` (`fetch`: creates the path's directory, writes `<path>.build-remote-<pid>-<n>.tmp` beside it, renames it
