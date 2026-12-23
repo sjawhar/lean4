@@ -4,7 +4,10 @@
 # `ModuleData.entriesRaw`) and wraps them in a public function? N prints the count of M's extension entries at
 # elaboration; the edit gives M a `@[simp]` theorem, which adds entries.
 #
-# Cases (CASES, default all), each with the outcome it requires:
+# Each `sN/test.sh` runs slice N of `sealed_cases` (every `SLICES`-th case from the Nth) in its own `work`
+# directory, so that ctest runs the slices as separate tests; `CASES` runs a chosen subset instead, and
+# `bash cases.sh` alone runs every case.
+# Cases, each with the outcome it requires:
 #   direct         NO GAP  N imports K, which `import all`s Lean.Environment and Lean.ConstTrie
 #   attributes     NO GAP  K `import all`s only Lean.Attributes, a toolchain module whose own `import all` chain
 #                          (Lean.Attributes -> Lean.Environment -> Lean.ConstTrie) forwards private access
@@ -150,7 +153,16 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-: "${CASES=direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast extstatecastsrv extstatecases extstatecasesimpl extstateproj extstatematch elimforms elimctl unsafecast openprivatectl openviaplainctl openwrapctl extstatectl extstatewrapctl forgemod forgestate forgemodctl openprivate@direct openprivatein@direct openviaplain@direct openwrap@direct openprivctl@direct privfield@direct privfieldctl@direct unfoldbody@direct unfoldctl@direct implby@direct implbyctl@direct extstateimpl@direct extstatewrap@direct extstatecast@direct extstatecastsrv@direct extstatecases@direct extstatecasesimpl@direct extstateproj@direct extstatematch@direct elimforms@direct elimctl@direct openprivatectl@direct openviaplainctl@direct openwrapctl@direct extstatectl@direct extstatewrapctl@direct forgemod@direct forgestate@direct forgemodctl@direct extstatecasesimpl@drop-getStateImpl+takeApart extstatecast@drop-stateArrays extstatecastsrv@drop-stateArrays extstateimpl@drop-getStateImpl+stateArrays extstatewrap@drop-getStateImpl+stateArrays extstatecases@drop-takeApart extstateproj@drop-takeApart extstatematch@drop-takeApart}"
+sealed_cases="direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast extstatecastsrv extstatecases extstatecasesimpl extstateproj extstatematch elimforms elimctl unsafecast openprivatectl openviaplainctl openwrapctl extstatectl extstatewrapctl forgemod forgestate forgemodctl openprivate@direct openprivatein@direct openviaplain@direct openwrap@direct openprivctl@direct privfield@direct privfieldctl@direct unfoldbody@direct unfoldctl@direct implby@direct implbyctl@direct extstateimpl@direct extstatewrap@direct extstatecast@direct extstatecastsrv@direct extstatecases@direct extstatecasesimpl@direct extstateproj@direct extstatematch@direct elimforms@direct elimctl@direct openprivatectl@direct openviaplainctl@direct openwrapctl@direct extstatectl@direct extstatewrapctl@direct forgemod@direct forgestate@direct forgemodctl@direct extstatecasesimpl@drop-getStateImpl+takeApart extstatecast@drop-stateArrays extstatecastsrv@drop-stateArrays extstateimpl@drop-getStateImpl+stateArrays extstatewrap@drop-getStateImpl+stateArrays extstatecases@drop-takeApart extstateproj@drop-takeApart extstatematch@drop-takeApart"
+: "${SLICE:=1}" "${SLICES:=1}"
+if [ -z "${CASES:-}" ]; then
+  CASES= i=0
+  for c in $sealed_cases; do
+    if [ $((i % SLICES)) = $((SLICE - 1)) ]; then CASES+=" $c"; fi
+    i=$((i + 1))
+  done
+fi
+sealed_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
@@ -357,34 +369,34 @@ macro "rawCount% " env:term:max i:term:max : term => do
       } > "$1/T/K.lean"
       imports='import T.K'; count='(rawCountM% : Nat)' ;;
     openprivate)
-      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       imports='import T.OpenPrivate'; pre=$OPEN_PRE; count=$OPEN_COUNT ;;
     openprivatein)
-      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       imports='import T.OpenPrivate'
       pre='open Lean
 open private ModuleData.entriesRaw in Lean.ModuleData.entries
 open private EnvironmentHeader.moduleDataSealed SealedData.get in Lean.EnvironmentHeader.moduleData'
       count=$OPEN_COUNT ;;
     openviaplain)
-      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       printf '%s\nimport T.OpenPrivate\n' "$wlean" > "$1/T/W.lean"
       header='import T.W'; imports=''; pre=$OPEN_PRE; count=$OPEN_COUNT ;;
     openwrap)
-      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       { printf '%s\nimport T.OpenPrivate\n%s\n' "$wlean" "$OPEN_PRE"
         printf '/-- The number of extension entries of imported module `i`, read past the seal. -/\n'
         printf 'def T.rawEntryCount (env : Environment) (i : Nat) : Nat :=\n  %s\n' "${OPEN_COUNT//i.toNat/i}"
       } > "$1/T/W.lean"
       imports='import T.W'; count='T.rawEntryCount env i.toNat' ;;
     openprivctl)
-      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       imports='import T.OpenPrivate'
       pre='open Lean
 open private mkInitialExtensionStates in Lean.mkEmptyEnvironment'
       count='(← mkInitialExtensionStates).size' ;;
     privfield)
-      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       imports='import T.OpenPrivate'
       pre='open Lean
 open private ModuleData.entriesRaw from Lean.Environment
@@ -398,7 +410,7 @@ open private SealedData.get from Lean.ConstTrie'
     unfoldctl)
       imports=''; pre=$UNFOLD; count='(unfolded% env.mainModule)' ;;
     implby|implbyctl)
-      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       imports='import T.OpenPrivate'
       if [ "$2" = implby ]; then
         pre='open Lean
@@ -424,7 +436,7 @@ unsafe def T.rawSimpImpl (env : Environment) (i : Nat) : Nat :=
 @[implemented_by T.rawSimpImpl] opaque T.rawSimp (env : Environment) (i : Nat) : Nat"
       count='T.rawSimp env i.toNat' ;;
     extstatewrap)
-      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       printf '%s\nimport T.OpenPrivate\n%s\n' "$wlean" "$EXTSTATE" > "$1/T/W.lean"
       imports='import T.W'; count='T.rawSimp env i.toNat' ;;
     extstatecast|extstatecastsrv)
@@ -482,7 +494,7 @@ EOF
 )
       else
         # the anonymous-constructor pattern refuses the private constructor; the constructor opened by name does not
-        cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+        cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
         imports='import T.OpenPrivate'
         pre+=$(cat <<'EOF'
 
@@ -508,7 +520,7 @@ noncomputable def T.e3 := @$s.noConfusion
 noncomputable def T.e4 := @$s.noConfusionType"
       count='0' ;;
     openprivatectl|openviaplainctl)
-      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       imports='import T.OpenPrivate'
       if [ "$2" = openviaplainctl ]; then
         printf '%s\nimport T.OpenPrivate\n' "$wlean" > "$1/T/W.lean"
@@ -518,7 +530,7 @@ noncomputable def T.e4 := @$s.noConfusionType"
 open private mkInitialExtensionStates from Lean.Environment'
       count='(← mkInitialExtensionStates).size' ;;
     openwrapctl)
-      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       { printf '%s\nimport T.OpenPrivate\nopen Lean\nopen private mkInitialExtensionStates from Lean.Environment\n' "$wlean"
         printf '/-- The number of initial extension states, by a private declaration that reads no import data. -/\n'
         printf 'def T.initCount : IO Nat := return (← mkInitialExtensionStates).size\n'
@@ -542,7 +554,7 @@ def T.forged :=
     forgemodctl)
       imports=''; pre='open Lean'; count='(Lean.Meta.simpExtension.ext.getModuleEntries env i).size' ;;
     extstatewrapctl)
-      cp ../OpenPrivate.lean.in "$1/T/OpenPrivate.lean"
+      cp "$sealed_dir/OpenPrivate.lean.in" "$1/T/OpenPrivate.lean"
       { printf '%s\nimport T.OpenPrivate\nopen Lean\n' "$wlean"
         printf '/-- The number of imported simp entries of module `i`, through the recording reader. -/\n'
         printf 'def T.rawSimp (env : Environment) (i : Nat) : Nat :=\n  %s\n' "${RECORDED_SIMP//i.toNat/i}"
