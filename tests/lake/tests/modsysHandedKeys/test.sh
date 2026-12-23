@@ -8,8 +8,8 @@
 #   keyed   the value of T.k, which is exposed (the public `.olean`): the control, which every importer keys
 # The importer N.N reads Dep at elaboration and logs `KEYS-VALUE: <value>`, by one of two routes:
 #   path    (default options) the bytes of each file the setup (`lean --setup`) hands for T.Dep, by the paths in the
-#           setup file that `/proc/self/cmdline` names: a compile that reads a handed path directly. The reader fails
-#           the compile when it finds no `--setup`, no entry for T.Dep, or no `.olean` in it
+#           setup file, which it reads at its path in the build directory: a compile that reads a handed path directly.
+#           The reader fails the compile when it finds no entry for T.Dep, or no `.olean` in it
 #   api     (`Elab.inServer = true` in N's lean options, which a package may set) the docstring of T.g
 #           (`findDocString?`) and the value of T.f (`evalConst`, no meta check): the loader's own reads at the level
 #           that option selects, `.server`. State 0 must show them (`KEYS-LEVEL`, `api_level`): a build that imports
@@ -31,8 +31,10 @@
 #   leanir     `compiler.postponeCompile`: L.B `import all`s L.M, which imports L.N privately; L.B calls L.N's
 #              `nf`, whose borrow annotation (in L.N's `.ir.sig`, written by `leanir`) the edit `sig` flips. The
 #              value is the SHA-256 of L.B's `.c`, which `leanir` writes from the signatures it loads.
-# Each case runs each of its edits: state 0 is built, the edit is made, the tree is built again (the incremental
-# build), then `.lake` is removed and the tree is built from nothing (the fresh build), in the same directory.
+# Each case runs each of its edits: state 0 is built, built again with no change (the importer's first compile in a
+# tree has no key: see `run`), and once more, which must not compile the importer (`KEYS-KEYED`: it has a key, so a GAP
+# can show); the edit is made, the tree is built again (the incremental build), then `.lake` is removed and the tree is
+# built from nothing (the fresh build), in the same directory.
 # A line `KEYS-RESULT[CASE/EDIT]: OUTCOME: ...` per run. Outcomes:
 #   GAP        the incremental build's value differs from the fresh build's (the importer kept a stale result)
 #   NO GAP     the two values are equal
@@ -44,7 +46,7 @@
 # T.Dep; for leanir, of L.M and L.N in L.B's `leanir` setup) must be exactly those its importer's trace keys
 # (`allowed`).
 # The test fails unless every server/ir/sig run gives NO GAP, every keyed run RECOMPILED, the misnamed run INVALID with
-# the reader's message, and every KEYS-PARTS and KEYS-LEVEL line OK; it fails on an empty case set.
+# the reader's message, and every KEYS-PARTS, KEYS-LEVEL and KEYS-KEYED line OK; it fails on an empty case set.
 : "${CASES=path-plain path-public path-meta path-all path-nonmodule path-misnamed api-plain api-public api-meta api-all api-trans api-transdirect spath-plain spath-trans leanir}"
 if [ -z "${CASES// /}" ]; then echo "KEYS-SUMMARY: FAIL: no case to run"; exit 2; fi
 # Lake's own keys only: the usage cutoff off
@@ -63,14 +65,14 @@ import T.Dep
 public def T.mid : Nat := T.f + 100
 '
 # The importer's reader. PATH_READ: the file bytes of each part the setup hands for ENTRY (T.Dep; `olean` included, so
-# that the keyed edit shows in the value too). It fails the compile when it cannot read: no `--setup` argument, no entry
-# for ENTRY, or no `.olean` among the parts. API_READ: what the environment shows of T.g's docstring and T.f's value.
+# that the keyed edit shows in the value too). It reads the setup at its path in the build directory (SETUP,
+# `Module.setupFile`), whose bytes the importer's key holds, and the files it hands, which the key holds as imports: a
+# read of anything else (such as `/proc/self/cmdline`, to find the setup) would leave the importer with no key, so that
+# it compiles on every build and no GAP could show. It fails the compile when it cannot read: no entry for ENTRY, or no
+# `.olean` among the parts. API_READ: what the environment shows of T.g's docstring and T.f's value.
 PATH_READ='open Lean Elab Command in
 run_cmd do
-  let args := String.fromUTF8! (← IO.FS.readBinFile "/proc/self/cmdline") |>.splitOn "\x00"
-  let some setup := (args.zip (args.drop 1)).find? (·.1 == "--setup") |>.map (·.2)
-    | throwError "KEYS-READER: the compile has no --setup argument"
-  let j ← IO.ofExcept <| Json.parse (← IO.FS.readFile setup)
+  let j ← IO.ofExcept <| Json.parse (← IO.FS.readFile "SETUP")
   let .ok (.arr rows) := j.getObjVal? "importArts" >>= (·.getObjVal? "ENTRY")
     | throwError "KEYS-READER: the setup hands no entry ENTRY"
   let mut parts : Array String := #[]
@@ -144,6 +146,7 @@ mk() {
   # at the `.server` level a module reached privately is handed its IR alone
   [ "$2" = spath-trans ] && optional=true
   body=${body//OLEAN_OPTIONAL/$optional}
+  body=${body//SETUP/$PWD/$1/.lake/build/ir/N/N.setup.json}
   if [ "$route" = api ]; then
     # name literals without an existence check: under `trans`, T.g is out of N's scope
     local q='`' f=T.f
@@ -236,6 +239,19 @@ run() {
   local c=$1 e=$2 d="$1-$2" rc0=0 rc1=0 rc2=0
   mk "$d" "$c"
   build "$d" "$d-0.out" || rc0=$?
+  # Settled: the importer's first compile in the tree read its setup file, which did not exist before that compile, so
+  # it has no key until it compiles once more; then a build with no change must keep it (it has a key: else it compiles
+  # on every build, and no GAP could show)
+  if [ "$rc0" -eq 0 ]; then build "$d" "$d-0s.out" || rc0=$?; fi
+  if [ "$rc0" -eq 0 ]; then
+    build "$d" "$d-0k.out" || rc0=$?
+    if grep -qE 'Built (N\.N|L\.B)\b' "$d-0k.out"; then
+      echo "KEYS-KEYED[$c/$e]: BAD: a build with no change compiled the importer again: it has no key"
+      failed+=("$c/$e:keyed")
+    else
+      echo "KEYS-KEYED[$c/$e]: OK: a build with no change kept the importer"
+    fi
+  fi
   local v0 o0 t0
   v0=$(value "$d" "$d-0.out"); o0=$(part "$d" olean); t0=$(part "$d" "$(target_part "$e")")
   # the parts the build handed, against those its importer's trace keys
