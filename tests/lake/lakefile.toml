@@ -36,3 +36,17 @@ root = "cases"
 srcDir = "../../tests/lake/tests/remoteExecRetraceMemo"
 needs = ["Lake"]
 supportInterpreter = true
+
+[[lean_exe]]
+name = "importRows"
+root = "ImportRows"
+srcDir = "../../tests/lake/tests/remoteExecImportRows"
+needs = ["Lake"]
+supportInterpreter = true
+
+[[lean_exe]]
+name = "untracedRetrace"
+root = "UntracedRetrace"
+srcDir = "../../tests/lake/tests/remoteExecLazyReaders"
+needs = ["Lake"]
+supportInterpreter = true
