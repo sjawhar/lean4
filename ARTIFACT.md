@@ -3,31 +3,38 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 23: `--scope`, its fetch trace and `--coverage`, verify's progress, its record at
-  each stage and SIGTERM, and `--roots` with `--roots-graph`, with ReviewRoots R1 and R2 fixed (`.usage` version 21,
-  the base's).
-- Commit built: `039a401c5efdf343d450cdf1eee6daf7d9e21425` (sjawhar/lean4 `linux-2221/usage-imports`).
-- Lean core: as at the base, `59bd785f9649`: `git diff 59bd785f9649 039a401c5efd -- src/Lean src/Init src/Std
-  src/library src/runtime src/include src/util src/kernel tests/elab` is empty. The toolchain differs from the base's
-  in Lake alone: `Lake.UsageSidecar` and its `parse?` are public; the CLI has `lake usage-imports`;
-  `Lake.compileLeanModule` writes the environment of each compile to `LAKE_COMPILE_ENV_DIR` when that variable is set
+- Implements: INTERFACE.md Revision 26: Revision 23's `--scope`, `--coverage`, progress, records and `--roots`; the
+  deep review's generated sources and `--roots` checks (24); the quality, deep and final gates on 932e1358 (25); the
+  restored build's log-only rule (26); and analyze's linear reach checks and discovery orders in module indices
+  (`1e00bd15b149`, `33583b608b03`). `.usage` version 21, the base's.
+- Commit built: `c7d620eb5173e2cf55d40dd1b2877343e70cad3e` (sjawhar/lean4 `linux-2221/usage-imports`).
+- Lean core: as at the base, `59bd785f9649`; `git diff 039a401c5efd c7d620eb5173` touches only
+  `src/lake/Lake/CLI`, ARTIFACT.md, INTERFACE.md and the Lake tests. The toolchain differs from the base's in Lake
+  alone: `Lake.UsageSidecar` and its `parse?` are public; the CLI has `lake usage-imports`; `Lake.compileLeanModule`
+  writes the environment of each compile to `LAKE_COMPILE_ENV_DIR` when that variable is set
   (`src/lake/Lake/Build/Actions.lean`); and `Lake.recBuildWithIndex` appends each module whose outputs a build fetches,
   as the JSON array of its name's components, to `LAKE_FETCH_TRACE` when that variable is set
   (`src/lake/Lake/Build/Index.lean`, `traceModuleFetch`).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  `gs://theorem-build-io/out/linux/release-integration/039a401c5efdf343d450cdf1eee6daf7d9e21425/toolchains/usage-imports-main-q5br4-f9n42.tar.zst`,
-  generation `1797990425522818`, 1,046,899,890 bytes, SHA-256
-  `d4b890d39b9f00f9926a60cd7784f5069440f51a1e5b193614c9f1aedf621146` (the Job's receipt, and the same read back
-  here); the same bytes under `in/`, which build Jobs can read, as `toolchain-039a401c5efd-d4b890d39b9f.tar.zst`,
-  generation `1797990922081277`.
-- `lean --githash`: `039a401c5efdf343d450cdf1eee6daf7d9e21425`.
-- `lake --version`: `Lake version 5.0.0-src+039a401 (Lean version 4.36.0)`.
-- Job: `usage-imports-main-q5br4` in `builds-linux`, 2026-12-23T01:37:44Z to 01:56:04Z: a clean build exit 0 (release
-  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (60
-  cases) exit 0. Memory peak 17,738,518,528 bytes; `/scratch` 7.9G used. Result archive
-  `gs://theorem-build-io/out/linux/release-integration/039a401c5efdf343d450cdf1eee6daf7d9e21425/build/usage-imports-main-q5br4-f9n42.tar.zst`.
-- Replaces the record of `6f64eca5633d` (Job `usage-imports-main-fd7lh`, SHA-256
-  `2c8b4fee5024f1dfc56824b6748da20de6e1ee06d72aaed1144012fe886021bb`), which `git log -p -- ARTIFACT.md` keeps.
+  `gs://theorem-build-io/out/linux/release-integration/c7d620eb5173e2cf55d40dd1b2877343e70cad3e/toolchains/usage-imports-main-84csn-7vhrj.tar.zst`,
+  generation `1798045265964916`, 1,046,833,314 bytes, SHA-256
+  `45767a787f7cbafb58b857d1b3bb33d897acb8ee77aae1ed77e943a6aecf6ecc` (the Job's receipt); the same bytes under `in/`,
+  which build Jobs can read, as `toolchain-c7d620eb5173-45767a787f7c.tar.zst`, generation `1798048485229627` (a
+  copy in the bucket; the whole run's rerun order 2 linked it and read back githash `c7d620eb5173`).
+- `lean --githash`: `c7d620eb5173e2cf55d40dd1b2877343e70cad3e`.
+- `lake --version`: `Lake version 5.0.0-src+c7d620e (Lean version 4.36.0)`.
+- Job: `usage-imports-main-84csn` in `builds-linux`, 2026-12-23T16:51:22Z to 17:12:44Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (66
+  cases) exit 0. Memory peak 18,005,454,848 bytes; `/scratch` 7.9G used. Result archive
+  `gs://theorem-build-io/out/linux/release-integration/c7d620eb5173e2cf55d40dd1b2877343e70cad3e/build/usage-imports-main-84csn-7vhrj.tar.zst`.
+- The log-only rule's evidence (fast loop, server `12231608-8c60e2`): its test `78fb2f7d7321` fails case
+  `restored-log` on the toolchain of `7279ed6341c0` (run 6: `T.Edit: remove verified`, expected `invalid`; the run
+  refused whole) while `restored-olean` passes; on `c7d620eb5173` both pass (run 7), and so do the whole
+  `usageImportsVerify` (run 10) and `usageImports` (run 9). The control `d6db8ffb836c` (branch
+  `scratch/ui-r26-ctl-logany`), which takes every restored difference for a log-only one, fails `restored-olean`
+  (run 8: the run ends with `T.Edit: invalid` instead of refusing).
+- Replaces the record of `039a401c5efd` (Job `usage-imports-main-q5br4`, SHA-256
+  `d4b890d39b9f00f9926a60cd7784f5069440f51a1e5b193614c9f1aedf621146`), which `git log -p -- ARTIFACT.md` keeps.
 - Execution image:
   `us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:4b4df1a1537ae6f81b4ad664dfe7fbdbc6540f0464a93b0c0f217cc05a96f175`.
 
@@ -70,7 +77,14 @@ importer the CI graph names and the roots' closure lacks leaves the proposal `un
 malformed roots file or graph, or `--roots` without a graph or with `--scope` or targets, is refused. Revision 23
 adds: a root no CI graph holds is refused before any build, and a module no CI graph holds leaves its proposal
 `unverified`; and a generator that no root reaches, which fails, is never built under `--roots` (an unknown root is
-refused before it), the generated module listed as `unread` outside the closure.
+refused before it), the generated module listed as `unread` outside the closure. Revisions 24 to 26 add: a proposal
+in a generated source stays `unverified` (`generated-edit`); a CI graph that is stale, inside or outside the closure,
+or whose two keys name one module, is refused (`roots-graph-stale`, `roots-graph-stale-outside`,
+`roots-graph-aliased`); a root no glob reaches and an executable's root are resolved as `lake build +M` resolves them
+(`roots-glob-root`, `roots-exe-root`); escaped names and generators inside the closure (`roots-unescaped`,
+`roots-gen-inside`, `roots-gen-missing`); and a restored build that differs only in a module's message log makes the
+proposals holding it `invalid` while the others keep their verdicts (`restored-log`), where a differing `.olean`
+still refuses the run (`restored-olean`).
 
 Red first, each test against the toolchain before its change (fast-loop runs `/work/jobtpl-fast/runs/srv-12220753-128a66-N`):
 
