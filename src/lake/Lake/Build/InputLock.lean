@@ -10,6 +10,7 @@ public import Lake.Build.Job.Monad
 import Lake.Config.InstallPath
 import Lake.Config.Monad
 import Lake.Util.IO
+import Lake.Util.BuildLock
 
 /-! # Input Lock
 
@@ -50,10 +51,6 @@ namespace Lake
   (cache : Cache) (scope : String) (inputHash : Hash)
 : FilePath :=
   cache.dir / "locks" / scope / inputHash.toString
-
-/-- Whether `LAKE_NO_BUILD_LOCK` turns Lake's build locks off. -/
-public def isBuildLockDisabled : BaseIO Bool := do
-  return (← IO.getEnv "LAKE_NO_BUILD_LOCK").bind envToBool? |>.getD false
 
 /-- A held input lock (see `acquireInputLock?`). -/
 public structure InputLock where
