@@ -217,7 +217,7 @@ Spawn a job that asynchronously performs `act`. Its module compile asks for a bu
   let ctx := {ctx with storeReservations := inner}
   let task ← BaseIO.asTask (prio := prio) do
     let r ← (withLoggedIO act).toFnInline fetch pkg? stack store ctx {slotPrio := prio}
-    res.finishWork token?
+    inner.finishWork
     return r
   return {Job.ofTask (caption := caption) task with token?}
 
@@ -302,7 +302,7 @@ A module compile in `f` asks for a build slot at `prio` (`JobState.slotPrio`).
   let job ← self.bindTask fun task => do
     BaseIO.mapTask (t := task) (prio := prio) (sync := sync) fun result => do
       let r ← step result
-      res.finishWork token?
+      inner.finishWork
       return r
   return {job with token?}
 
@@ -327,27 +327,27 @@ A module compile in `f` asks for a build slot at `prio` (`JobState.slotPrio`).
       | .ok a sa => do
         if let some tk := ctx.cancelTk? then
           if ← tk.isSet then
-            res.finishWork token?
+            inner.finishWork
             return Task.pure (canceledResult sa)
         let trace := mixTrace trace sa.trace
         let st := {sa with trace, slotPrio := prio}
         match (← withLoggedIO (do
           let job ← f a
-          if let some cycle ← res.resolveInner token? job.token? then
+          if let some cycle ← inner.resolveInner job.token? then
             error (buildCycleError cycle)
           return job) |>.toFnInline fetch pkg? stack store ctx st) with
         | .ok job sa =>
           -- The bound task stays unfinished while the returned job runs, so the share lasts as long.
           BaseIO.mapTask (t := job.task) (prio := prio) (sync := true) fun r => do
-            res.finishWork token?
+            inner.finishWork
             return match r with
               | .ok b sb => .ok b {sa.merge sb with trace := sb.trace}
               | .error e sb => .error ⟨sa.log.size + e.val⟩ {sa.merge sb with trace := sb.trace}
         | .error e sa =>
-          res.finishWork token?
+          inner.finishWork
           return Task.pure (.error e sa)
       | .error e sa => do
-        res.finishWork token?
+        inner.finishWork
         return Task.pure (.error e sa)
   return {job with token?}
 
