@@ -1631,8 +1631,9 @@ from that import's own record (`closureParts`), which the key's closure check bi
 imported, so a compile no longer computes them once per direct import. 36 (LINUX-4034's seal) drops `librarySimprocs`
 with the cause `library-simproc`: a simproc reads the running simp set only through its recorded readers. 37 adds to
 each `readTrees` row what names a change of its selection digest (`TreeRead.selected`, `selParts`, `visitParts`): the
-provider module and the part that changed. -/
-def usageVersion : Nat := 37
+provider module and the part that changed. 38 has 37's fields; a visited node's class in a `readTrees` digest follows
+from the closure's entries alone (`treeVisitedNodes`), where 37's could follow the order the walk met them in. -/
+def usageVersion : Nat := 38
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the

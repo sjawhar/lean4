@@ -900,6 +900,17 @@ def TreeQueryIndex.queriesFor (idx : TreeQueryIndex) (e : TreeEntry) : Array (UI
 module's part changed, which the verdict does not rest on. -/
 def treePartMask : UInt64 := 0xffffffffffff
 
+/-- A total order of entries by their content (LINUX-4034): bucket, key path, trie, names, then digest. Entries it does
+not order are equal in every field, so that no order the visited nodes are built in rests on where an entry sits in the
+closure. -/
+def treeEntryLt (a b : TreeEntry) : Bool :=
+  if a.bucket != b.bucket then a.bucket < b.bucket
+  else if a.path != b.path then treeQueryLt a.path b.path
+  else if a.tree != b.tree then a.tree < b.tree
+  else if a.names != b.names then treeQueryLt a.names b.names
+  else if a.digest.hi != b.digest.hi then a.digest.hi < b.digest.hi
+  else a.digest.lo < b.digest.lo
+
 /-- `treeVisitedNodes`' rows and, if `parts`, each module's part of them (`treeReadParts`): for each module of
 `modules` whose entries add a step to a walk, by its position in `modules`, the low bits (`treePartMask`) of a sum
 that does not depend on the order of the steps, over each step its entries add: the query (with its row kind), the
@@ -920,8 +931,8 @@ node and the followed child. Neither, under the shape digest's test switch (`tre
       if t.strictByRoot.contains e.bucket || t.unifyByRoot.contains e.bucket then
         es := es.push e
         if parts then own := own.push m
-  -- the entries in bucket order, by their positions in `es`
-  let ord := (Array.range es.size).qsort fun a b => es[a]!.bucket < es[b]!.bucket
+  -- the entries in their content order (`treeEntryLt`), by their positions in `es`
+  let ord := (Array.range es.size).qsort fun a b => treeEntryLt es[a]! es[b]!
   let mut rows := #[]
   -- per module, by its position in `modules`: the sum of its steps
   let mut sums : Std.HashMap Nat UInt64 := {}
@@ -935,8 +946,9 @@ node and the followed child. Neither, under the shape digest's test switch (`tre
     for (kind, qs) in #[((0 : UInt8), t.strictByRoot.getD b #[]), (1, t.unifyByRoot.getD b #[])] do
       for q in (qs.qsort treeQueryLt).eraseReps do
         let qh : UInt64 := if parts then q.foldl treePrefixMix (treePrefixMix 0x9e3779b97f4a7c15 kind.toUInt64) else 0
-        -- per visited node: the first followed child key seen, and whether another one was seen
-        let mut nodes : Std.HashMap UInt64 (Option UInt64 × Bool) := {}
+        -- per visited node: a followed child key seen, whether another one was seen, and whether an entry ends there,
+        -- none of which rests on the order the walk meets the entries in
+        let mut nodes : Std.HashMap UInt64 (Option UInt64 × Bool × Bool) := {}
         for k in [i:j] do
           let o := ord[k]!
           let e := es[o]!
@@ -950,9 +962,11 @@ node and the followed child. Neither, under the shape digest's test switch (`tre
             if len == n && n < e.path.size then break
             if fixed.contains h then continue
             let child := e.path[len]?
-            nodes := nodes.alter h fun
-              | none => some (child, false)
-              | some (c, more) => some (c, more || c != child)
+            nodes := nodes.alter h fun v? =>
+              let (c, more, ends) := v?.getD (none, false, false)
+              match child with
+              | none => some (c, more, true)
+              | some ck => some (some (c.getD ck), more || c.any (· != ck), ends)
             if parts then
               sum := sum + treePrefixMix (treePrefixMix qh h) (child.getD treeUnknown)
               stepped := true
@@ -961,11 +975,10 @@ node and the followed child. Neither, under the shape digest's test switch (`tre
         -- A query whose visited nodes are all fixed has no row: the first project entry under a root the toolchain
         -- fills changes nothing.
         unless nodes.isEmpty do
-          let ns := nodes.toArray.map fun (h, (c, more)) =>
-            match c, more with
-            | none, _ => (h, (0 : UInt8), (0 : UInt64))
-            | some _, true => (h, 2, 0)
-            | some k, false => (h, 1, k)
+          let ns := nodes.toArray.map fun (h, (c, more, ends)) =>
+            match c with
+            | none => (h, (0 : UInt8), (0 : UInt64))
+            | some k => if more || ends then (h, 2, 0) else (h, 1, k)
           rows := rows.push (kind, q,
             ns.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && (a.2.1 < b.2.1 || (a.2.1 == b.2.1 && a.2.2 < b.2.2))))
     i := j
@@ -976,8 +989,10 @@ node and the followed child. Neither, under the shape digest's test switch (`tre
 heartbeats it counts, at the scope of spec v4 (LINUX-4034): only the children the query's matching follows. Per query,
 each visited node: a prefix of a closure entry's path under the query's root that the walk reaches (`treeVisited`),
 named by a hash of the trie and the prefix, with the children the walk follows there, the query's computed key, the
-`*` child, and every child at or past the query's stop point (where the query shows no key): `(0, 0)` for a leaf,
-`(1, k)` for a node whose only followed child key in the closure is `k`, `(2, 0)` for one with more. An entry under a
+`*` child, and every child at or past the query's stop point (where the query shows no key): `(0, 0)` for a leaf (no
+followed child), `(1, k)` for a node whose only followed child key in the closure is `k` and where no entry ends,
+`(2, 0)` for one with more, or with a followed child and an entry that ends there, as `treeCoreFixed` counts them; each
+from the closure's entries alone, whatever the order the walk meets them in. An entry under a
 child the walk does not take changes no row: a new simp lemma under `Eq`'s node with another constant than the one a
 query took leaves the query's rows as they were. A node in `fixed`, whose shape the toolchain's own entries fix
 (`treeCoreFixed`), is left out. Sorted by query, then by node. -/
