@@ -136,8 +136,9 @@ public structure UsageDecide.ToolchainIndex where
   complete : Lean.NameSet := {}
 
 /-- Memoization of the usage cutoff's seal walk (`Lake.UsageDecide.sealBreach?`) across decisions: for each module a walk
-visited, the sealed module it reaches through `import all` alone and whether every edge of the path had its flag. Valid
-while the headers are, as in one build. Built only by `Lake.UsageDecide.sealReachOf`. -/
+visited with every header its result depends on at hand, the sealed module it reaches through `import all` alone and
+whether every edge of the path had its flag. Valid while the headers are, as in one build. Built only by
+`Lake.UsageDecide.sealReachOf`. -/
 public abbrev UsageDecide.SealReach := Lean.NameMap (Option (Lean.Name × Bool))
 
 /--

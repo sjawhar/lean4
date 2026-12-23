@@ -175,8 +175,8 @@ public structure Facts (m : Type → Type) where
   module the headers name (`Facts.toolchainRoots`) is complete in it and no claimed constant is in it; the decision is
   the one without it. -/
   toolchainIndex? : Option ToolchainIndex := none
-  /-- The caller's seal reach map (`SealReach`), if it keeps one: memoization only, built by `sealReachOf`; the decision
-  is the one without it (`sealBreach?`). -/
+  /-- The caller's seal reach map (`SealReach`), if it keeps one: memoization only, the map `sealReachOf` gives to keep
+  (results that depend on no header the facts lack); the decision is the one without it (`sealBreach?`). -/
   sealReach? : Option SealReach := none
 
 /-- The decided module's direct imports that are workspace modules, sorted by `Name.quickLt`, each once. -/
@@ -225,38 +225,53 @@ public def ToolchainIndex.add (ix : ToolchainIndex) (reached : Array (Name × Ar
   return { ix with complete := done }
 
 /--
-The seal walk of `sealBreach?` (`sealBreach?`'s doc), from `memo`: `memo` with, for the decided module and each
-workspace module of its closure, and each module the walk visits from them, the sealed module it reaches through
-`import all` alone and whether every edge of the path had its flag. A module `memo` holds is not walked again, so a caller that keeps
-the map across decisions (`Facts.sealReach?`) walks each module once while the headers stay the same.
+The seal walk of `sealBreach?` (`sealBreach?`'s doc), from `memo`: for the decided module and each workspace module of
+its closure, and each module the walk visits from them, the sealed module it reaches through `import all` alone and
+whether every edge of the path had its flag. Returns the map for this decision (`memo` with every result of the walk)
+and the map a caller may keep across decisions (`Facts.sealReach?`): `memo` with the results that depend on no module
+whose header the facts lack. The facts give the headers of the decided module and of its closure's workspace modules
+only, and a module-system decision's closure can leave out a workspace module that an edge names (the private
+`import all` of a module it loads at the exported level), which this walk reads as having no imports; another
+decision, whose closure holds that module, must walk it again. A module the kept map holds is not walked again, so a
+caller that keeps it walks each module once while the headers stay the same, and a decision with it is the decision
+without it.
 -/
-public def sealReachOf (f : Facts m) (memo : SealReach := {}) : SealReach := Id.run do
+public def sealReachOf (f : Facts m) (memo : SealReach := {}) : SealReach × SealReach := Id.run do
   let headers : NameMap (Array Edge) :=
     f.closure.foldl (init := ({} : NameMap (Array Edge)).insert f.module f.directImports) fun hs cm =>
       if cm.workspace then hs.insert cm.name cm.imports else hs
   -- the sealed module that `x` reaches through `import all` alone, and whether every edge of the path had its flag,
-  -- memoized in `memo`; `fuel` bounds the depth
-  let rec unsealedBy (fuel : Nat) (memo : NameMap (Option (Name × Bool))) (x : Name) :
-      Option (Name × Bool) × NameMap (Option (Name × Bool)) :=
+  -- with whether the result is whole: every module the walk visited had its header here (or a whole result in
+  -- `memo`) and the walk did not run out of `fuel`, which bounds the depth. Whole results go to `memo`, the others to
+  -- `part`, which serves this decision only.
+  let rec unsealedBy (fuel : Nat) (memo part : NameMap (Option (Name × Bool))) (x : Name) :
+      (Option (Name × Bool) × Bool) × NameMap (Option (Name × Bool)) × NameMap (Option (Name × Bool)) :=
     match fuel with
-    | 0 => (some (x, true), memo)
+    | 0 => ((some (x, true), false), memo, part)
     | fuel + 1 =>
-      match memo.find? x with
-      | some r => (r, memo)
-      | none =>
-        let (r, memo) := ((headers.find? x).getD #[]).foldl (init := (none, memo)) fun (r, memo) e =>
-          if r.isSome || e.importAll == some false then (r, memo)
-          else if Lean.sealedDataModules.contains e.module then (some (e.module, e.importAll.isSome), memo)
-          else if e.workspace then
-            let (r, memo) := unsealedBy fuel memo e.module
-            (r.map fun (s, known) => (s, known && e.importAll.isSome), memo)
-          else (none, memo)
-        (r, memo.insert x r)
+      match memo.find? x, part.find? x with
+      | some r, _ => ((r, true), memo, part)
+      | none, some r => ((r, false), memo, part)
+      | none, none =>
+        match headers.find? x with
+        | none => ((none, false), memo, part.insert x none)
+        | some edges =>
+          let ((r, whole), memo, part) := edges.foldl (init := ((none, true), memo, part))
+            fun ((r, whole), memo, part) e =>
+              if r.isSome || e.importAll == some false then ((r, whole), memo, part)
+              else if Lean.sealedDataModules.contains e.module then
+                ((some (e.module, e.importAll.isSome), whole), memo, part)
+              else if e.workspace then
+                let ((r, w), memo, part) := unsealedBy fuel memo part e.module
+                ((r.map fun (s, known) => (s, known && e.importAll.isSome), whole && w), memo, part)
+              else ((none, whole), memo, part)
+          ((r, whole), if whole then memo.insert x r else memo, if whole then part else part.insert x r)
   let fuel := f.closure.size + 2
   let mut memo := memo
+  let mut part : NameMap (Option (Name × Bool)) := {}
   for x in #[f.module] ++ (f.closure.filter (·.workspace)).map (·.name) do
-    memo := (unsealedBy fuel memo x).2
-  return memo
+    (memo, part) := (unsealedBy fuel memo part x).2
+  return (part.foldl (fun m k v => m.insert k v) memo, memo)
 
 /--
 The first module, of the decided module (its header, `Facts.directImports`) and then the workspace modules of its
@@ -270,7 +285,7 @@ it fails closed. A walk deeper than the closure (an import cycle, which Lean ref
 stopped at.
 -/
 public def sealBreach? (f : Facts m) : Option (Name × Name × Bool) := Id.run do
-  let memo := sealReachOf f (f.sealReach?.getD {})
+  let memo := (sealReachOf f (f.sealReach?.getD {})).1
   for x in #[f.module] ++ (f.closure.filter (·.workspace)).map (·.name) do
     if let some (some (s, known)) := memo.find? x then return some (x, s, known)
   return none
@@ -1031,9 +1046,9 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
         ctx.kernelProviders.atomically (modify fun s => {s with index := s.index.add reached inWorkspace})
       return r
   }
-  -- the build's memoization: the seal reach map with this decision's modules, and the toolchain index so far
+  -- the build's memoization: the seal reach map with this decision's whole results, and the toolchain index so far
   let reach ← ctx.sealReach.atomically do
-    let r := UsageDecide.sealReachOf f (← get)
+    let r := (UsageDecide.sealReachOf f (← get)).2
     set r
     return r
   let index := (← ctx.kernelProviders.atomically get).index
