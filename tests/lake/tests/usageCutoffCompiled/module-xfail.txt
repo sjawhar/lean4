@@ -1,1 +1,2 @@
-rd_importmodules Lake does not trace an importee's `.olean.server`, which `importModules` reads (`mkMetaExportInfo` gives a `module` file's importers its `.olean.server` while their trace covers only its `.olean`): in state 1 B is not stale and keeps A's old docstring, where a fresh build reads the new one. That Lake defect is fixed by its own fork member, not by the usage cutoff
+# Cases that `MODULE_FIXTURES=1` expects to fail, one per line: `CASE reason`, the reason a named defect or a missing
+# member outside the usage cutoff (harness.sh). A listed case that passes prints XPASS and asserts nothing: remove it.
