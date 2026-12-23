@@ -1262,7 +1262,7 @@ public def Cache.saveArtifactIfMatches
   let obj? ← storedObj? path readObj?
   if cached then
     unless (← storeEntryStat cacheFile readObj?) do
-      pendingEntryStats.modify (·.push (cacheFile, hash, text))
+      pendingEntryStats.modify (·.push (cacheFile, descr.hash, text))
   let art : Artifact := {descr, name := file.toString, path, mtime, cacheSkipped := !cached}
   return .ok {art with id? := obj?.map (·.1), state? := obj?.map (·.2)}
 
@@ -1927,9 +1927,9 @@ public def saveServiceArtifact?
 : JobM (Except String Artifact) := do
   unless (← pkg.isArtifactCacheWritable) do
     if expected?.isSome then return .ok (← computeArtifact file ext)
-    let (some (_, hash), id?) ← withFileId file (serviceOutputBytes? file out)
+    let (some (_, hash), obj?) ← withFileObj file (serviceOutputBytes? file out)
       | return .error "but its bytes do not have the build service's digest"
-    return .ok (← computeArtifactOfHash file hash ext id?)
+    return .ok (← computeArtifactOfHash file hash ext obj?)
   let cache ← getLakeCache
   let digest? := if expected?.isSome then none else some out
   match ← cache.saveArtifactIfMatches file expected? ext (exe := out.executable) (useLocalFile := true) (pin := pin)
