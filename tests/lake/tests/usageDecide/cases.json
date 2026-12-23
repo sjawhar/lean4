@@ -1092,5 +1092,52 @@
       "Fix/Z.lean"
     ],
     "dependency": null
+  },
+  {
+    "name": "seal_memo_partial_closure",
+    "base": {
+      "Fix/W.lean": "module\npublic import Lean\nimport all Lean.Environment\npublic def Fix.w : Nat := 0\n",
+      "Fix/N.lean": "module\nimport all Fix.W\npublic def Fix.n : Nat := 1\n",
+      "Fix/K.lean": "module\npublic def Fix.k : Nat := 0\n",
+      "Fix/P.lean": "module\npublic import Fix.N\npublic import Fix.K\npublic def Fix.p : Nat := Fix.n + Fix.k\n",
+      "Fix/Q.lean": "module\nimport all Fix.N\npublic import Fix.P\npublic def Fix.q : Nat := Fix.p\n"
+    },
+    "edits": [
+      {
+        "Fix/K.lean": "module\npublic def Fix.k : Nat := 0\npublic theorem Fix.k2 : 1 = 1 := rfl\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.P",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      },
+      {
+        "module": "Fix.Q",
+        "class": "compile",
+        "reason": null,
+        "site": {
+          "rule": "seal-breach",
+          "check": null,
+          "module": "Fix.Q",
+          "artifact": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.K",
+      "Fix.Q"
+    ],
+    "damage": null,
+    "modules": [
+      "Fix/W.lean",
+      "Fix/N.lean",
+      "Fix/K.lean",
+      "Fix/P.lean",
+      "Fix/Q.lean"
+    ],
+    "dependency": null
   }
 ]
