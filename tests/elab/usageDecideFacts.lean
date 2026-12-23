@@ -143,21 +143,25 @@ def counting (f : Facts Id) : Facts (StateM Nat) := {
 def rec (fields : List (String × Json)) : Json :=
   Json.mkObj (fields ++ [("module", ModuleUsage.nameToJson `T.B), ("kind", toJson "terminal")])
 #guard (DecisionRecord.ofJson? (DecisionRecord.render `T.B "terminal" [("result", toJson "kept")])) matches .ok _
-#guard DecisionRecord.formatVersion == 4
+#guard DecisionRecord.formatVersion == 5
 #guard (DecisionRecord.ofJson? (rec [("version", toJson (1 : Nat))])) matches .error _
-#guard (DecisionRecord.ofJson? (rec [("version", toJson (3 : Nat))])) matches .error _
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (4 : Nat))])) matches .error _
 #guard (DecisionRecord.ofJson? (rec [])) matches .error _
-#guard (DecisionRecord.ofJson? (rec [("version", toJson (4 : Nat))])) matches .ok _
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (5 : Nat))])) matches .ok _
 
--- a refusal site round-trips with its structured fields (LINUX-4034): the extension, the tree, the stop point and why a
--- read is whole
+-- a refusal site round-trips with its structured fields (LINUX-4034): the extension, the tree, the query and its stop
+-- point, why a read is whole and the key switched off
 def siteW : RefusalSite :=
   {rule := "read-states", extension? := `Lean.Meta.simpExtension, cause? := ModuleUsage.WholeCause.notKeyed.name}
 #guard (RefusalSite.ofJson? (toJson siteW)).toOption == some siteW
 def siteT : RefusalSite :=
   {rule := "read-tree", module? := `Fix.A, extension? := `Lean.Meta.simpExtension,
-   tree? := some 1, stop? := some 0}
+   tree? := some 1, query? := some 2, stop? := some 0, cause? := some "tree-selection"}
 #guard (RefusalSite.ofJson? (toJson siteT)).toOption == some siteT
+def siteK : RefusalSite :=
+  {rule := "read-tree", extension? := `Lean.Meta.simpExtension, tree? := some 0, cause? := some "key-off",
+   key? := some "simp"}
+#guard (RefusalSite.ofJson? (toJson siteK)).toOption == some siteK
 -- a whole read of an extension that no key covers names its extension and its cause
 #guard match decidePure {factsOf #[] .closure with
     usage := .ok {usageOf #[] with readStates := #[(`Lean.Meta.simpExtension, d 40)]}} with

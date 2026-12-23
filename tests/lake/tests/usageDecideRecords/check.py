@@ -3,8 +3,8 @@
 
 FILE is the JSON-lines file the build wrote; MODULES is a comma-separated list of the modules the build has jobs for:
 each must have exactly one terminal record, with a known result (a module with none, or two, fails). Every record must
-carry the format version 4 (Lake.DecisionRecord.formatVersion; a record of another version, or with none, fails),
-have exactly its kind's version-4 keys (KEYS; for an attempt also its candidate's, site's and facts' keys, and facts'
+carry the format version 5 (Lake.DecisionRecord.formatVersion; a record of another version, or with none, fails),
+have exactly its kind's version-5 keys (KEYS; for an attempt also its candidate's, site's and facts' keys, and facts'
 `views`, `viewsE` and `extraOlean` sub-keys; an attempt's `verdictNs` a natural number; a terminal's `uncovered` an
 object from rule to a positive count), name its module as a component array and have a known kind; a site's `cause`
 must be one of CAUSES (tests/lake/tests/usageKeys.causes). Each EXPECT is one of:
@@ -18,13 +18,14 @@ must be one of CAUSES (tests/lake/tests/usageKeys.causes). Each EXPECT is one of
   M:site.module=NAME              ... at that module
   M:site.FIELD=VALUE              ... with that value of the site's field (`extension` and `declaration` given as
                                   names, `/`-separated; `construct` as compact JSON, an array of name component
-                                  arrays; `cause`, `useKind`, `recorders`, `tables`, `tree`, `stop` as written)
+                                  arrays; `cause`, `useKind`, `recorders`, `tables`, `tree`, `query`, `stop`, `key` as
+                                  written)
   M:facts.FACT=STATUS             M's last attempt read FACT with that status (`ok`, `error`, `absent`, `notRead`)
   M:keepRejected=BY               M has a keepRejected record by BY (`keepOutputs`, `sourceChanged`)
   M:noVerdict                     M has a noVerdict record
   M:order=KIND,KIND,...           M's records of these kinds appear in this order (other kinds are skipped)
   M:envelope=CANDIDATE            M has exactly one line in the merge-queue gate's envelope shape: kind `attempt`,
-                                  `version` 4 as its last key, the module as a component array, a candidate of kind
+                                  `version` 5 as its last key, the module as a component array, a candidate of kind
                                   CANDIDATE, decision `keep`, and `site` and `reason` null (the gate compiles on zero
                                   such lines or two)
 
@@ -34,10 +35,11 @@ import json, os, sys
 
 KINDS = {"attempt", "noVerdict", "keepRejected", "mode", "terminal"}
 # Lake.DecisionRecord.formatVersion: a record of another version, or with none, is refused
-VERSION = 4
-# The exact keys of each kind of record at version 4 (the merge-queue gate's reader refuses any other key): a change to
+VERSION = 5
+# The exact keys of each kind of record at version 5 (the merge-queue gate's reader refuses any other key): a change to
 # a record's fields must bump the version. Version 2 added the facts recordedFlat and viewsE; 3 (LINUX-4034) the site's
-# structured fields, an attempt's verdictNs and a terminal's uncovered; 4 the site's recorders and tables
+# structured fields, an attempt's verdictNs and a terminal's uncovered; 4 the site's recorders and tables; 5 the site's
+# query and key
 KEYS = {
     "attempt": {"version", "module", "kind", "candidate", "decision", "site", "reason", "facts", "verdictNs"},
     "noVerdict": {"version", "module", "kind", "reason"},
@@ -49,8 +51,8 @@ FACT_KEYS = {"binding", "modsys", "closureChangedFast", "recordedClosure", "reco
              "importOrder", "kernelDisjoint", "views", "viewsE", "extraOlean"}
 VIEW_KEYS = {"ok", "absent"}
 EXTRA_KEYS = {"ok", "error"}
-SITE_KEYS = {"rule", "check", "module", "artifact", "extension", "tree", "stop", "cause", "useKind", "declaration",
-             "construct", "recorders", "tables"}
+SITE_KEYS = {"rule", "check", "module", "artifact", "extension", "tree", "query", "stop", "cause", "key", "useKind",
+             "declaration", "construct", "recorders", "tables"}
 CANDIDATE_KEYS = {"trace": {"kind"}, "index": {"kind", "entry"}}
 # The whole-read causes (Lean.ModuleUsage.WholeCause.name), one per line of tests/lake/tests/usageKeys.causes
 _CAUSES_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "usageKeys.causes")
@@ -58,7 +60,7 @@ CAUSES = {l.split("#")[0].strip() for l in open(_CAUSES_FILE)} - {""}
 
 
 def schema_errors(r):
-    """The ways record `r` departs from its kind's exact version-4 key set (KEYS and the nested sets)."""
+    """The ways record `r` departs from its kind's exact version-5 key set (KEYS and the nested sets)."""
     errs = []
     want = KEYS[r["kind"]]
     if set(r) != want:
@@ -183,7 +185,7 @@ def main():
             got = site.get(key)
             if key in ("module", "extension", "declaration"):
                 got = "/".join(str(c) for c in name_of(got) or ())
-            elif key in ("tree", "stop") and got is not None:
+            elif key in ("tree", "query", "stop") and got is not None:
                 got = str(got)
             elif key == "construct":
                 # the kinds, each a name component array, as compact JSON (a kind can hold a comma)

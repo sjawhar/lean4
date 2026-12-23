@@ -1629,8 +1629,10 @@ recorder heap could not be reserved recorded no reads (24 on the release line). 
 of a library that ran in a keyed simp call). 35 drops `importedClosureParts`: Lake folds each direct import's parts
 from that import's own record (`closureParts`), which the key's closure check binds to the closure the compile
 imported, so a compile no longer computes them once per direct import. 36 (LINUX-4034's seal) drops `librarySimprocs`
-with the cause `library-simproc`: a simproc reads the running simp set only through its recorded readers. -/
-def usageVersion : Nat := 36
+with the cause `library-simproc`: a simproc reads the running simp set only through its recorded readers. 37 adds to
+each `readTrees` row what names a change of its selection digest (`TreeRead.selected`, `selParts`, `visitParts`): the
+provider module and the part that changed. -/
+def usageVersion : Nat := 37
 
 /-- The reads of imports that the process recorded (`Lean.foundNames` and the other recorders of
 `Lean.Util.UsedByChecks`), taken by `writeUsage` before its own bookkeeping, so that no read the writer makes reaches the
@@ -1972,8 +1974,9 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
         let wholeDigest := readClosureDigest (stateRows.getD ix.name #[])
         ix.tries.map fun trie =>
           let fixed := treeCoreFixed idx trie core
-          { ext := ix.name, kind := ix.kind, trie, whole := wholeDigest
-            selection := treeSelectionDigest idx ix.name ix.kind trie imported fixed, fixed } }
+          let p := treeReadParts idx ix.name ix.kind trie imported fixed
+          { ext := ix.name, kind := ix.kind, trie, whole := wholeDigest, selection := p.selection, fixed
+            selected := p.selected, selParts := treePartsHex p.selParts, visitParts := treePartsHex p.visitParts } }
   let readScopes := reads.scopes
   let scopeRows := addKeyedRows imported (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|
     readScopes.foldl (fun rows k => rows.insert k #[]) {}

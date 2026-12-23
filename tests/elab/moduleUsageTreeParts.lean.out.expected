@@ -1,0 +1,7 @@
+digest mismatches: 0
+round-trip failures: 0
+changes naming another module: 0
+changes naming no module, at most one in 20: true
+changed digests, at least 200: true
+of them in the visited nodes, at least 20: true
+far positions round-trip: true

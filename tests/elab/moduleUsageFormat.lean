@@ -90,11 +90,20 @@ def formats : List (Nat × List String) := [
     "providesDigest", "readDecls", "readDeclsE", "readHeaders", "readHeadersE", "readInstances", "readModules",
     "readModulesE", "readScopes", "readStates", "readTrees", "recorderHeapFailure", "resolvedAll", "resolvedDigest",
     "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table", "treeQueries", "treeWhole", "uncovered",
+    "used", "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts", "version", "wholeConstructs"]),
+  -- 36's fields; each `readTrees` row also holds what names a change of its selection digest (LINUX-4034)
+  (37, ["closure", "closureFlat", "closureParts", "digested", "digestedE", "extDecls", "extInsts", "extMods",
+    "extScopes", "extTrees", "extra", "extraUses", "found", "foundAll", "foundE", "headerDigest", "importedClosures",
+    "importedDigests", "imports", "indirect", "moduleDigest", "noskip", "own", "ownParts", "ownTheorems", "provides",
+    "providesDigest", "readDecls", "readDeclsE", "readHeaders", "readHeadersE", "readInstances", "readModules",
+    "readModulesE", "readScopes", "readStates", "readTrees", "recorderHeapFailure", "resolvedAll", "resolvedDigest",
+    "sealedReads", "sealedReadsComplete", "specKeys", "specLookups", "table", "treeQueries", "treeWhole", "uncovered",
     "used", "usedBodyReads", "usedBodyRecorders", "usedE", "usedParts", "version", "wholeConstructs"])]
 
 /-- Versions whose fields are an earlier version's, each with why it has a number of its own. -/
 def meaningOnly : List (Nat × String) := [
-  (20, "15's fields and records; a number of its own for the joined code, whose Lake members change files the usage member changes")]
+  (20, "15's fields and records; a number of its own for the joined code, whose Lake members change files the usage member changes"),
+  (37, "36's fields; each readTrees row also holds its selection digest's parts (selected, selParts, visitParts)")]
 
 #eval show IO Unit from IO.FS.withTempDir fun dir => do
   IO.FS.writeFile (dir / "A.lean") "def a := 1\n"

@@ -40,15 +40,18 @@ namespace Lake.UsageDecide
 /-- Where a refusal comes from: the rule that refused (a stable id, `RefusalSite.rule`), the caller check when one of the
 caller's own checks refused (`binding`, `modsys`, `usage`, `extraOlean`, `eligible`), the module (the provider of what
 changed) and the artifact it concerns, when there is one; for a read of an extension, the extension, the tree of
-an indexed extension and the stop point of the query that selected what changed (its position in the query's key
-codes), and for a read the record keeps whole, why (`Lean.ModuleUsage.WholeCause.name`); for an extra module, the kind
-of use (`machinery`, `declaration`, `indirect`, `compiler-code`, or `declarations` for several) and the one declaration
-whose data it was used for; for a whole read of the name map or of a header, the syntax kinds of
-the constructs that made it (sorted, each a name component array, as a kind can hold a comma: machcsl's
-`path_inventory%` is `Firmware.Draft.PathInventory.«termPath_inventory%_[_,,]»`); for a used constant whose body alone
-changed with no read of it shown (`used-body`), the body-read recorders that were on (comma-separated; empty when none
-was); and for a changed closure, the table parts that changed (`Lean.ModuleUsage.tableParts`, comma-separated). A
-harness groups decisions by these fields, never by the reason's text. -/
+an indexed extension, the query that selected or visited what changed (its number in the record's queries of that
+tree, `Lean.ModuleUsage.treeQuerySelecting`) and its stop point (its position in the query's key codes), and for a
+read the record keeps whole, why (`Lean.ModuleUsage.WholeCause.name`), with the key switched off when that is why
+(`Lean.ModuleUsage.UsageKey.name`); for a read of a tree by key, the part of its digest that changed (`tree-selection`
+or `tree-visited`, as its cause); for an extra module, the kind of use (`machinery`, `declaration`, `indirect`,
+`compiler-code`, or `declarations` for several) and the one declaration whose data it was used for; for a whole read
+of the name map or of a header, the syntax kinds of the constructs that made it (sorted, each a name component array,
+as a kind can hold a comma: machcsl's `path_inventory%` is `Firmware.Draft.PathInventory.«termPath_inventory%_[_,,]»`);
+for a used constant whose body alone changed with no read of it shown (`used-body`), the body-read recorders that were
+on (comma-separated; empty when none was); and for a changed closure, the table parts that changed
+(`Lean.ModuleUsage.tableParts`, comma-separated). A harness groups decisions by these fields, never by the reason's
+text. -/
 public structure RefusalSite where
   rule : String
   check? : Option String := none
@@ -56,8 +59,10 @@ public structure RefusalSite where
   artifact? : Option String := none
   extension? : Option Name := none
   tree? : Option Nat := none
+  query? : Option Nat := none
   stop? : Option Nat := none
   cause? : Option String := none
+  key? : Option String := none
   useKind? : Option String := none
   declaration? : Option Name := none
   construct? : Option (Array Name) := none
@@ -77,8 +82,10 @@ public instance : ToJson RefusalSite where
       ("artifact", toJson s.artifact?),
       ("extension", name s.extension?),
       ("tree", toJson s.tree?),
+      ("query", toJson s.query?),
       ("stop", toJson s.stop?),
       ("cause", toJson s.cause?),
+      ("key", toJson s.key?),
       ("useKind", toJson s.useKind?),
       ("declaration", name s.declaration?),
       ("construct", match s.construct? with
@@ -99,8 +106,10 @@ public def RefusalSite.ofJson? (j : Json) : Except String RefusalSite := do
     artifact? := ← j.getObjValAs? (Option String) "artifact"
     extension? := ← name? "extension"
     tree? := ← j.getObjValAs? (Option Nat) "tree"
+    query? := ← j.getObjValAs? (Option Nat) "query"
     stop? := ← j.getObjValAs? (Option Nat) "stop"
     cause? := ← j.getObjValAs? (Option String) "cause"
+    key? := ← j.getObjValAs? (Option String) "key"
     useKind? := ← j.getObjValAs? (Option String) "useKind"
     declaration? := ← name? "declaration"
     construct? := ← match j.getObjValD "construct" with
@@ -139,6 +148,36 @@ public def constructsOf (rows : Array (String × Option Name × Name)) (read : S
 
 /-- The instance table's extension (`Lean.Meta.instanceExtension`), which a refusal of a read of instances names. -/
 public def instanceExtensionName : Name := `Lean.Meta.instanceExtension
+
+/-- The site of a refusal by the selection of trie `r.trie` of `r.ext`, and a note for its reason (LINUX-4034), found
+only once that digest differs: the part that changed (`tree-selection` where the selected entries' digest differs,
+else `tree-visited`, the visited nodes), the first module of `closure`, in its order, whose part of the digest differs
+from the record's (`Lean.ModuleUsage.treeReadParts`), and the first recorded query of the trie that selects that
+module's current entries (`tree-selection`) or whose walk visits them (`tree-visited`), with its stop point. The note
+names the module, and says so when no module's part differs or when no recorded query selects or visits the module's
+current entries (an entry removed, or selected by its names alone). -/
+public def treeChangeSite (queries : ModuleUsage.TreeQueries) (r : ModuleUsage.TreeRead)
+    (idx : ModuleUsage.TreeQueryIndex) (closure : Array (Name × ModuleUsage.ImportReadDigests)) :
+    RefusalSite × String :=
+  let now := ModuleUsage.treeReadParts idx r.ext r.kind r.trie closure r.fixed
+  let selection := now.selected != r.selected
+  let site : RefusalSite :=
+    {rule := "read-tree", extension? := r.ext, tree? := some r.trie.toNat,
+     cause? := some (if selection then "tree-selection" else "tree-visited")}
+  let was := (ModuleUsage.treePartsOfHex (if selection then r.selParts else r.visitParts)).getD #[]
+  let first? := ModuleUsage.treePartsFirstChange was (if selection then now.selParts else now.visitParts)
+  match first?.bind fun i => closure[i]? with
+  | none => (site, ", and no module's part of them differs")
+  | some (mm, d) =>
+    let site := {site with module? := some mm}
+    let entries := (d.extTrees.find? (·.ext == r.ext)).map (·.entries) |>.getD #[]
+    let q? := (queries.trees.find? fun s => s.ext == r.ext && s.trie == r.trie).bind fun s =>
+      if selection then ModuleUsage.treeQuerySelecting s r.kind entries
+      else ModuleUsage.treeQueryVisiting s entries r.fixed
+    match q? with
+    | some (q, stop) => ({site with query? := some q, stop? := some stop}, s!", in {mm}")
+    | none =>
+      (site, s!", in {mm}, and no recorded query {if selection then "selects" else "visits"} its entries now")
 
 public instance : FromJson RefusalSite := ⟨RefusalSite.ofJson?⟩
 
@@ -875,13 +914,16 @@ public def decide (f : Facts m) : m Decision := do
         unless now.vouchedEq recorded do
           return .compile
               {rule := "read-instances", extension? := instanceExtensionName,
-               cause? := if instKeyed then instOff.map (·.name) else cause instanceExtensionName}
+               cause? := if instKeyed then instOff.map (·.name) else cause instanceExtensionName,
+               key? := if instKeyed then some ModuleUsage.UsageKey.inst.name else none}
             s!"the instances of {cls} in its closure changed{offNote instOff .inst}"
     -- Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys): a trie of an indexed extension read by key compiles
     -- the module only when the entries that its recorded queries of that trie select changed
     -- (`Lean.ModuleUsage.treeSelectionDigest`). An unchanged closure digest of the whole extension shows that at once;
     -- a key read whole (`Facts.keysOff`, `Facts.defaultOff`) is decided by that digest alone, as the
-    -- release before the key decided it, except instances, whose classes decide (above).
+    -- release before the key decided it, except instances, whose classes decide (above). Once a selection digest
+    -- differs, `treeChangeSite` names what changed from the record's parts, whose positions are those of `current`:
+    -- the writer's modules with digests, in the load order that the closure checks above bound to the compile's.
     unless usage.readTrees.isEmpty do
       let treeRows := ModuleUsage.addKeyedRows current (·.extMods) id <|
         usage.readTrees.foldl (fun rows r => rows.insert r.ext #[]) {}
@@ -891,12 +933,13 @@ public def decide (f : Facts m) : m Decision := do
         if let some off := offCause r.kind.key then
           if r.kind.key.name == ModuleUsage.UsageKey.inst.name then continue
           return .compile
-              {rule := "read-tree", extension? := r.ext, tree? := some r.trie.toNat, cause? := off.name}
+              {rule := "read-tree", extension? := r.ext, tree? := some r.trie.toNat, cause? := off.name,
+               key? := some r.kind.key.name}
             s!"the {r.ext} entries of its closure changed{offNote (some off) r.kind.key}"
         let idx := usage.treeQueries.indexFor r.ext
         unless (ModuleUsage.treeSelectionDigest idx r.ext r.kind r.trie closure r.fixed).vouchedEq r.selection do
-          return .compile {rule := "read-tree", extension? := r.ext, tree? := some r.trie.toNat}
-            s!"the {r.ext} trie {r.trie} entries that its index queries select changed"
+          let (site, note) := treeChangeSite usage.treeQueries r idx closure
+          return .compile site s!"the {r.ext} trie {r.trie} entries that its index queries select changed{note}"
   f.prefetch <| ← usage.used.filterMapM fun (mm, _) => do
     return if (← f.kind mm) == .closure then some mm else none
   for (mm, consts) in usage.used, k in [0:usage.used.size] do
@@ -1675,8 +1718,11 @@ none). 4 adds the refusal site's `recorders` (the body-read recorders that were 
 `tables` (the closure's table parts that changed), and the causes `closure-order`, `closure-tables`,
 `closure-derived`, `closure-both`, `closure-unrecorded`, `uncomputed`, `used-statement`, `used-unfolding`,
 `used-body-read` and `used-body`, and writes the site's `construct` as an array of kind names (name component arrays),
-as a kind can hold a comma; no released toolchain wrote 4 with `construct` as one comma-joined string. -/
-public def DecisionRecord.formatVersion : Nat := 4
+as a kind can hold a comma; no released toolchain wrote 4 with `construct` as one comma-joined string. 5 adds the
+refusal site's `query` (the query of a read-tree site, `treeChangeSite`) and `key` (the key switched off, for a
+`key-off` or `default-off` cause), and the causes `tree-selection` and `tree-visited` (the part of a read-tree digest
+that changed). -/
+public def DecisionRecord.formatVersion : Nat := 5
 
 /-- The kinds of decision record. -/
 public def DecisionRecord.kinds : Array String := #["attempt", "noVerdict", "keepRejected", "mode", "terminal"]

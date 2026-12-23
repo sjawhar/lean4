@@ -39,11 +39,11 @@ step cold T/A:terminal=compiled T/B:terminal=compiled T/C:terminal=compiled T/B:
 # The checker's controls: it fails on a module with two terminal records, and on one with none
 cp cold.jsonl twice.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -F '["T","B"]' >> twice.jsonl
 grep -v '"kind":"terminal"' cold.jsonl > none.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -vF '["T","B"]' >> none.jsonl
-# ... and on a record of the previous format version, 3 (LINUX-4034's first, without the closure and used-constant
-# detail), and on one without a version (each record's last key is `version`, as Lean writes a JSON object's keys sorted)
-sed 's/"version":4}$/"version":3}/' cold.jsonl > v3.jsonl
-sed 's/,"version":4}$/}/' cold.jsonl > noversion.jsonl
-for c in twice none v3 noversion; do
+# ... and on a record of the previous format version, 4 (without the read-tree site's query and the key switched off),
+# and on one without a version (each record's last key is `version`, as Lean writes a JSON object's keys sorted)
+sed 's/"version":5}$/"version":4}/' cold.jsonl > v4.jsonl
+sed 's/,"version":5}$/}/' cold.jsonl > noversion.jsonl
+for c in twice none v4 noversion; do
   if python3 ../check.py "$c.jsonl" "$MODS" > "$c.check" 2>&1; then
     echo "CASE control_$c: FAIL (the checker accepted it)"; failed+=("control_$c")
   else
@@ -106,9 +106,10 @@ doctor unused.jsonl ns-missing.jsonl attempt T/B 'del r["verdictNs"]'
 doctor cold.jsonl uncov-bad.jsonl terminal T/B 'r["uncovered"] = {"simp": 0}'
 doctor used.jsonl cause-bad.jsonl attempt T/B 'r["site"]["cause"] = "no-such-cause"'
 doctor used.jsonl site-missing.jsonl attempt T/B 'del r["site"]["construct"]'
+doctor used.jsonl query-missing.jsonl attempt T/B 'del r["site"]["query"]'
 doctor unused.jsonl same.jsonl attempt T/B 'pass'
 for c in term-extra term-missing att-extra att-missing facts-extra facts-missing views-missing viewsE-missing \
-    flat-missing ns-missing uncov-bad cause-bad site-missing; do
+    flat-missing ns-missing uncov-bad cause-bad site-missing query-missing; do
   if python3 ../check.py "$c.jsonl" "$MODS" > "schema-$c.check" 2>&1; then
     echo "CASE control_schema_$c: FAIL (the checker accepted it)"; failed+=("control_schema_$c")
   else

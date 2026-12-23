@@ -155,7 +155,8 @@ public structure UsageSidecar extends ModuleUsage.OwnReadDigests where
   digestedE : Array (Name × ModuleUsage.Digest)
   /-- Each trie of each indexed extension the module read by key (`Lean.ModuleUsage.TreeRead`): the closure digest a
   whole read records, the digest of the trie's entries the module's queries select
-  (`Lean.ModuleUsage.treeSelectionDigest`), and the visited nodes the toolchain's own entries fix. -/
+  (`Lean.ModuleUsage.treeSelectionDigest`), the visited nodes the toolchain's own entries fix, and the parts of that
+  digest that name what changed once it differs (`Lean.ModuleUsage.treeReadParts`, `UsageDecide.treeChangeSite`). -/
   readTrees : Array ModuleUsage.TreeRead
   /-- The module's queries of the indexed extensions, per trie (`Lean.ModuleUsage.TreeQueries`). -/
   treeQueries : ModuleUsage.TreeQueries
@@ -727,7 +728,8 @@ def exportedView? (b : ByteArray) (i : Nat) : Option (ImporterView × Nat) := do
   return (view, i + 1)
 
 /-- A `readTrees` row (`ModuleUsage.treeReadJsonInto`): extension, kind, trie, whole digest, selection digest, fixed
-nodes. -/
+nodes, the selected entries' digest and the parts (`ModuleUsage.treePartsHex`), kept as their hex text: a decision
+decodes them only once the selection digest differs. -/
 def readTree? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeRead × Nat) := do
   guard (byteAt b i == 91)
   let (ext, i) ← name? b (i + 1)
@@ -741,8 +743,14 @@ def readTree? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeRead × Nat) :
   let (selection, i) ← digest? b (i + 1)
   guard (byteAt b i == 44)
   let (fixed, i) ← hexWords? b (i + 1)
-  guard (byteAt b i == 93)
-  return ({ ext, kind, trie := trie.toUInt64, whole, selection, fixed }, i + 1)
+  guard (byteAt b i == 44)
+  let (selected, i) ← digest? b (i + 1)
+  guard (byteAt b i == 44)
+  let (selParts, i) ← str? b (i + 1)
+  guard (ModuleUsage.isHexWords selParts && byteAt b i == 44)
+  let (visitParts, i) ← str? b (i + 1)
+  guard (ModuleUsage.isHexWords visitParts && byteAt b i == 93)
+  return ({ ext, kind, trie := trie.toUInt64, whole, selection, fixed, selected, selParts, visitParts }, i + 1)
 
 /-- An `uncovered` row (`ModuleUsage.treeUncoveredJsonInto`): rule, module, extension, trie. -/
 def treeUncovered? (b : ByteArray) (i : Nat) : Option (ModuleUsage.TreeUncovered × Nat) := do

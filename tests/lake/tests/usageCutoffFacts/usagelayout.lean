@@ -136,8 +136,10 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
       «strict» := #[#[w1.hi, treeUnknown, w1.lo], #[w1.hi, treeTruncated]], unify := #[#[treeStar]]
       buckets := #[w2.lo] }
   let queries : TreeQueries := { trees := own.map (querySet ·.1), names := #[w2.hi, w2.lo], symbols := #[w1.lo] }
+  -- parts at positions far enough apart that the gap needs a skip word (`treePartsHex`)
   let reads : Array TreeRead := own.map fun (n, d) =>
-    { ext := n, kind := .strict, trie := 1, whole := d, selection := d, fixed := #[d.hi, d.lo] }
+    { ext := n, kind := .strict, trie := 1, whole := d, selection := d, fixed := #[d.hi, d.lo], selected := d
+      selParts := treePartsHex #[(0, d.lo), (70000, d.hi)], visitParts := treePartsHex #[(3, d.hi)] }
   let uncovered : Array TreeUncovered := own.map fun (n, _) => { rule := "simp", module := n, ext := n, trie := 0 }
   let treeWhole : Array (Name × WholeCause) :=
     own.zipIdx.map fun ((n, _), i) => (n, (WholeCause.all[i % WholeCause.all.size]?).getD .publicGetter)
