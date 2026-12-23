@@ -6,10 +6,12 @@
 # only the bytes that the run's record names for it, by their full SHA-256 and size (LINUX-2693, decision 2 of the port
 # of #28). Rows:
 #   forged   T.D reads `data/input.txt`, which only its `lean-remote.json` declaration stages, so its own record leaves
-#            it with no key. The fake answers with that record's digest but materializes other bytes for it: the same
-#            record with no observation (`FAKE_READS_TARGET=T.D:forged`). Lake must warn that the record does not have
-#            those bytes, give T.D no key (its verdict not known, no usage key) and, after `data/input.txt` changes,
-#            send T.D again (NO KEY). A Lake that parses the forged bytes keys T.D and keeps it (KEPT: the defect).
+#            it with no key. The answer of T.D's hash action carries in place of that record (`records/reads`) other
+#            bytes under its digest: the same record with no observation (`FAKE_READS_TARGET=T.D:forged`). Lake must
+#            not take them: T.D's read record is the one its digest names, whose first observation is the undeclared
+#            read of `data/input.txt` (its verdict not known, no usage key), and after `data/input.txt` changes T.D is
+#            sent again (NO KEY). A Lake that parses the forged bytes keys T.D and keeps it (KEPT: the defect), or holds
+#            a record other than the digest's (FORGED RECORD).
 #   control  T.R reads the handed `data/keyed.txt`, and its record has the bytes its digest names: its verdict is known
 #            and the second build sends nothing for it (KEPT), else RESENT or NOT KNOWN.
 # The script exits 0 when forged is NO KEY and control is KEPT.
@@ -62,8 +64,8 @@ was_sent() { case " $sent " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 results=()
 if ! was_sent T.D; then results+=("forged: KEPT (T.D was keyed on the forged record)")
-elif ! grep -q "T.D: the build service's read record does not have the bytes its digest names" "$W/b1.out"; then
-  results+=("forged: NO WARNING")
+elif ! grep -q '"first":\["[^"]*/data/input.txt","open"\]' "$W/b1-D.reads.json"; then
+  results+=("forged: FORGED RECORD (verdict $(cat "$W/b1-D.reads.json"))")
 elif grep -q '"known":true' "$W/b1-D.reads.json" || [ $d_key = present ]; then
   results+=("forged: KEYED (verdict $(cat "$W/b1-D.reads.json"), usage key $d_key)")
 else results+=("forged: NO KEY"); fi
