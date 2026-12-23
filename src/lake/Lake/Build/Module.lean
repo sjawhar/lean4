@@ -3392,6 +3392,19 @@ def Module.withPublicationLockUntil (mod : Module) (act : BaseIO Unit → JobM �
   let release : BaseIO Unit := do if let some h ← lock.swap none then discard <| h.unlock.toBaseIO
   try act release finally release
 
+/--
+A test hook that only waits, as `LAKE_TEST_HOLD_DIR`'s compile hold does (`Module.buildLean`): with that directory set,
+a module whose `<dir>/<module>.<point>-hold` exists is held here (Lake writes `<dir>/<module>.<point>-held` and waits
+for `<dir>/<module>.<point>-go`). The points: `cache`, as `Module.cacheRemoteOutputs` starts.
+-/
+def Module.testHold (mod : Module) (point : String) : IO Unit := do
+  let some dir := (← IO.getEnv "LAKE_TEST_HOLD_DIR").map FilePath.mk | return
+  unless ← (dir / s!"{mod.name}.{point}-hold").pathExists do return
+  IO.FS.writeFile (dir / s!"{mod.name}.{point}-held") ""
+  repeat
+    if ← (dir / s!"{mod.name}.{point}-go").pathExists then break
+    IO.sleep 20
+
 /-- The file in a compile's own directory whose `flock` the compile holds while it runs (`Module.buildLean`). -/
 def stageLockName : String := ".lock"
 
@@ -4268,6 +4281,7 @@ def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputH
   -- A service compile whose read record is not known (`ModuleOutputArtifacts.cacheIfKnown`) publishes nothing to Lake's
   -- cache, not even its outputs' bytes
   if arts.untraced || arts.cacheSkipped then return arts
+  mod.testHold "cache"
   unless (← mod.pkg.isArtifactCacheWritable) do return arts
   let notSaved (e : Log.Pos) : JobM ModuleOutputArtifacts := do
     let log ← takeLogFrom e
