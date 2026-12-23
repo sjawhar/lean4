@@ -94,3 +94,7 @@ inst usageCutoffTreeKeys tk_inst_local_imp_use pair
 inst usageCutoffTreeKeys tk_inst_bykey_other pair
 inst usageCutoffTreeKeys tk_inst_bykey_hit control
 inst usageCutoffTreeKeys tk_inst_index_whole whole
+# c-matcher: generated tests (SIFT)
+simp usageKeysGenerated gen_simp generated GEN_CASES=300 GEN_SEED=1
+inst usageKeysGenerated gen_inst generated GEN_CASES=300 GEN_SEED=1
+grind usageKeysGenerated gen_grind generated GEN_CASES=300 GEN_SEED=1
