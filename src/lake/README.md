@@ -749,7 +749,7 @@ Under `local`, Lake asks the service again with a `hello` on a bridge of its own
 * If the service runs another Lean, the later modules build on this machine with the result `toolchain-mismatch`, and Lake stops asking.
 * If the service refuses, nothing changes, and Lake asks again.
 
-Lake stops asking when the build ends: it waits at most 1 s for a `hello` still in flight, and then goes on, or exits, without its answer. A compile that failed on the service, and the answers `OOM`, `TIMEOUT` and `DISK_LIMIT`, are the result of the module, not a reason to fall back. A `TIMEOUT` while replaying a lost output follows `LAKE_REMOTE_EXEC_FALLBACK`, as `UNAVAILABLE` does. The hash action has its own fetch-and-hash fallback, described in [Outputs the service holds](#outputs-the-service-holds).
+Lake stops asking when the build ends: it waits at most 1 s for a `hello` still in flight, and then goes on, or exits, without its answer. A compile that failed on the service, and the answers `OOM`, `TIMEOUT` and `DISK_LIMIT`, are the result of the module, not a reason to fall back, also for a run of a module's action that Lake sends again for a lost output. The hash action has its own fetch-and-hash fallback, described in [Outputs the service holds](#outputs-the-service-holds).
 
 ### Another Lean on the Service
 
@@ -819,6 +819,7 @@ These write no line:
 * a C object or shared library whose input failed (the job of that input reports the cause: in its line when it writes one, else in its log)
 * the targets that stay on this machine (see [Native Code on the Service](#native-code-on-the-service))
 * the promotion of an input (the promoted target keeps its one line)
+* a run of a module's action that Lake sends again for a lost output from a job other than the module's own (the module keeps its one line; when the module's own job sends it, that line has the run's result)
 
 At the end of a service-mode build, Lake prints these two lines, unless `-q` (`--quiet`) is set:
 
@@ -827,7 +828,7 @@ lake: remote: <state>; <c> cached (<m> from manifest), <e> executed, <l> local; 
 lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c> cached, <l> local, <k> kept
 ```
 
-The first counts are for Lean modules. `<m>` is always 0: it stays only to keep the line's format. The other actions are the C objects and shared libraries of native actions. `cached` and `executed` count, once, each target whose action the service answered, from its cache or by running it for this build: a compile that failed there, an `OOM`, `TIMEOUT` or `DISK_LIMIT` answer (as `executed`), and a run whose outputs Lake could not write are included. They do not count another error answer of the service, a run whose output Lake rejected (`undeclared-output`), the run of a promotion, or, under `local` and `wait`, a run whose outputs the service did not deliver because it stopped answering (the fallback's build or the next run counts instead). `local` counts each target that the fallback built successfully on this machine. Lake does not count `local-cache` and `bucket` lines. `<state>` is `ok` (the service is in use), `unreachable`, `off: <reason>` (the service is refused or runs another Lean) or `idle` (no `hello` was sent).
+The first counts are for Lean modules. `<m>` is always 0: it stays only to keep the line's format. The other actions are the C objects and shared libraries of native actions. `cached` and `executed` count, once, each target whose action the service answered, from its cache or by running it for this build: a compile that failed there, an `OOM`, `TIMEOUT` or `DISK_LIMIT` answer (as `executed`), and a run whose outputs Lake could not write are included, and so is each run of a module's action that Lake sends again past the service's action cache for a lost output, each time Lake sends it. They do not count another error answer of the service, a run whose output Lake rejected (`undeclared-output`), the run of a promotion, or, under `local` and `wait`, a run whose outputs the service did not deliver because it stopped answering (the fallback's build or the next run counts instead). `local` counts each target that the fallback built successfully on this machine. Lake does not count `local-cache` and `bucket` lines. `<state>` is `ok` (the service is in use), `unreachable`, `off: <reason>` (the service is refused or runs another Lean) or `idle` (no `hello` was sent).
 
 The second line repeats the Lean module counts and adds the number of `kept` module jobs. Its two flags report `LAKE_USAGE_CUTOFF` and `LAKE_USAGE_CUTOFF_KEEP`. The first line's format is unchanged.
 
