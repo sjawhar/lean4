@@ -347,6 +347,49 @@ case_loadInputs-packageOverrides() {
   same_value depInfo 'alt one'
 }
 
+# A read-only input of the load that the load makes after it has read it: leanDep's changed lakefile, which the load
+# elaborates after it read the package overrides, writes them, to load leanDep from leanDepAlt. That load's workspace did
+# not read them, so the next build does not reuse it: a fresh process loads (`handed_over`), as a fresh Lake reads them.
+# No lakefile here is a `module`, so that leanDepAlt's gives no second imports array (`newArray`).
+case_loadInputs-overridesDuringLoad() {
+  enter loadInputs-overridesDuringLoad
+  dep_info
+  sed -e '/^module$/d' -e '/^public section$/d' lakefile.lean > lakefile.lean.new
+  mv lakefile.lean.new lakefile.lean
+  plain_dep leanDep one
+  cp -r leanDep leanDepAlt
+  plain_dep leanDepAlt alt
+  override_lean_dep > overrides.json
+  first -- depInfo
+  test_exp "$(cat depInfo)" = 'one one'
+  cat > leanDep/lakefile.lean.new <<'EOF'
+import Lake
+open System Lake DSL
+
+package leanDep where
+  description := "two"
+
+-- Where the root has no package overrides, writes its overrides.json as them
+def writeOverrides : Unit := run_io do
+  let root := __dir__ / ".."
+  let file := root / ".lake" / "package-overrides.json"
+  unless ← file.pathExists do
+    IO.FS.writeFile file (← IO.FS.readFile (root / "overrides.json"))
+EOF
+  mv leanDep/lakefile.lean.new leanDep/lakefile.lean
+  build -- depInfo
+  want_exit 0
+  same_builder
+  test_exp "$(cat depInfo)" = 'two one'
+  test_exp -f .lake/package-overrides.json
+  against_fresh -- depInfo
+  both_exit 0
+  test_exp "$(cat "$FRESH/depInfo")" = 'alt one'
+  [ "$(cat depInfo)" = 'alt one' ] || fail "loadInputs-overridesDuringLoad: the build after a load that made the" \
+    "package overrides after it read them wrote depInfo '$(cat depInfo)', a fresh Lake 'alt one'"
+  handed_over
+}
+
 # The LAKE_CONFIG file names a default cache service that it does not define: the load fails.
 case_loadInputs-lakeConfig() {
   enter loadInputs-lakeConfig
@@ -732,6 +775,45 @@ case_loadInputs-git-head() { git_check head; }
 case_loadInputs-git-localChanges() { git_check localChanges; }
 case_loadInputs-git-remoteUrl() { git_check remoteUrl; }
 
+# A git dependency in a directory of its repository (`/ "sub"`): the checks read the repository's state at its root,
+# `.lake/packages/gitDep`, as `materializeGitRepo` does. After a checkout of another revision there, a fresh Lake checks
+# the manifest's revision out again.
+case_loadInputs-git-subDir() {
+  local dep rev rev2
+  enter loadInputs-git-subDir
+  mkdir -p origin/sub
+  printf 'name = "gitDep"\n' > origin/sub/lakefile.toml
+  printf 'one\n' > origin/sub/data.txt
+  git -C origin init -q
+  git -C origin -c user.name=test -c user.email=test@example.com add .
+  git -C origin -c user.name=test -c user.email=test@example.com commit -qm one
+  rev=$(git -C origin rev-parse HEAD)
+  printf 'two\n' > origin/sub/data.txt
+  git -C origin -c user.name=test -c user.email=test@example.com commit -qam two
+  rev2=$(git -C origin rev-parse HEAD)
+  printf '\nrequire gitDep from git "%s" @ "%s" / "sub"\n' "$PWD/origin" "$rev" >> lakefile.lean
+  cat >> lakefile.lean <<'EOF'
+
+target depData pkg : Unit := Job.async do
+  let some dep ← findPackageByName? `gitDep | error "residentKey: no gitDep"
+  IO.FS.writeFile (pkg.dir / "depData") (← IO.FS.readFile (dep.dir / "data.txt"))
+EOF
+  first -- depData
+  test_exp "$(cat depData)" = one
+  dep=$PWD/.lake/packages/gitDep
+  git -C "$dep" fetch -q origin
+  git -C "$dep" checkout -q --detach "$rev2"
+  test_exp "$(cat "$dep/sub/data.txt")" = two
+  against_fresh -- depData
+  both_exit 0
+  same_builder
+  test_exp "$(cat "$FRESH/depData")" = one
+  [ "$(cat depData)" = one ] || fail "loadInputs-git-subDir: after a checkout of another revision in the repository" \
+    "of a dependency in its directory sub, the build read '$(cat depData)', a fresh Lake 'one' at the manifest's revision"
+  test_exp "$(git -C "$FRESH/.lake/packages/gitDep" rev-parse HEAD)" = "$rev"
+  test_exp "$(git -C "$dep" rev-parse HEAD)" = "$rev"
+}
+
 # Only remoteExec?.log changes (ignored in the environment key): same load, new log destination.
 # Use the repository's real fake bridge fixture, rather than a second protocol implementation.
 case_lakeEnvBuildOnly() {
@@ -819,6 +901,48 @@ case_envChangeWhileBusy() {
   test_exp "$(head -n 1 observed)" = two
 }
 
+# not_admitted ENTRY: the pod entry file ENTRY is gone, or its phase is not `admitted`
+not_admitted() { [ "$(pod_phase "$1")" != admitted ]; }
+# start_line PID: the client log holds the start line of client PID, which it writes once a process welcomed it
+start_line() { [ -n "$(jq -c --argjson p "$1" 'select(.clientPid == $p and .phase == "start")' "$RLOG" 2>/dev/null)" ]; }
+
+# A process stopped after it welcomed a build client, before that build sets its phase (each build waits 10 s once it
+# holds the turn): its record says `building` from the welcome, so the next client, whose `hello` gets no answer,
+# retires it with no SIGKILL. Once the process goes on, the first build ends in it, and the next client builds in a new
+# process.
+case_stoppedBeforeBuild() {
+  resident_on || return 0
+  local delay=LAKE_RESIDENT_TURN_DELAY_MS=10000 pid start entry client next
+  enter stoppedBeforeBuild
+  first "$delay" -- observe
+  pid=$OLD_BUILDER
+  start=$(proc_start_time "$pid")
+  entry=$LAKE_RESIDENT_POD_DIR/pod/$(resident_id_of "$pid").json
+  wait_idle "$pid"
+  start_build "$delay" -- observe
+  client=$RB_PID
+  poll 60 start_line "$client" || fail "stoppedBeforeBuild: process $pid did not welcome client $client within 60 s"
+  kill -STOP "$pid"
+  start_build "$delay" -- observe
+  next=$RB_PID
+  poll 20 not_admitted "$entry" || fail "stoppedBeforeBuild: client $next did not retire the stopped process $pid"
+  for _ in $(seq 20); do
+    proc_alive "$pid" "$start" || fail "stoppedBeforeBuild: client $next ended the stopped process $pid, whose" \
+      "welcomed client $client waited for its build"
+    sleep 0.1
+  done
+  resident_signal CONT "$pid" "$start"
+  collect "$client"
+  want_exit 0
+  expect_resident "$client"
+  test_exp "$(builder_of "$client")" = "$pid"
+  collect "$next"
+  want_exit 0
+  expect_resident "$next"
+  expect_new "$next" true
+  test_exp "$(builder_of "$next")" != "$pid"
+}
+
 # Changed record protocol format: no resident build is sent.
 case_formatMismatch() {
   resident_on || return 0
@@ -881,12 +1005,12 @@ copy_lake "$WORK/lake-b"
 
 run_cases otherLakeBuild lakeBuildChangeRace lakeBuildChange \
   loadInputs-leanDep-lakefile loadInputs-tomlDep-lakefile loadInputs-lakefileOlean loadInputs-lakefileTrace \
-  loadInputs-packageOverrides loadInputs-lakeConfig loadInputs-packagesFile loadInputs-packagesOption \
-  loadInputs-configFileOption loadInputs-R loadInputs-update loadInputs-lakeEnv secondImport newArray fetchedLakefile \
-  headerChanged twoArrays \
-  loadInputs-git-head loadInputs-git-localChanges loadInputs-git-remoteUrl \
+  loadInputs-packageOverrides loadInputs-overridesDuringLoad loadInputs-lakeConfig loadInputs-packagesFile \
+  loadInputs-packagesOption loadInputs-configFileOption loadInputs-R loadInputs-update loadInputs-lakeEnv secondImport \
+  newArray fetchedLakefile headerChanged twoArrays \
+  loadInputs-git-head loadInputs-git-localChanges loadInputs-git-remoteUrl loadInputs-git-subDir \
   lakeEnvBuildOnly lakefileChange manifestChange toolchainChange lakefileChange-toml envChangeWhileBusy \
-  formatMismatch optionChange reconfigure offSetting
+  stoppedBeforeBuild formatMismatch optionChange reconfigure offSetting
 
 if [ -n "$ONLY_CASE" ] && [ "$RAN_CASES" = 0 ]; then fail "RESIDENT_KEY_CASES names no case of this test: $ONLY_CASE"; fi
 

@@ -186,7 +186,7 @@ private def recordedOrigin (pid startTime : Nat) (record : FilePath) :
 private def millisInterval (p : Nat × Nat) : Nat × Nat :=
   (p.1 / 1000000, (p.2 + 999999) / 1000000)
 
-/-- The one idle decision of `pid`/`startTime` in `log`; `none` where the log has none. -/
+/-- The one exit decision of `pid`/`startTime` in `log`; `none` where the log has none. -/
 private def idleDecisionOf (log : FilePath) (pid startTime : Nat) : IO (Option Json) := do
   let text? ← try some <$> IO.FS.readFile log catch e =>
     if ← log.pathExists then throw e else pure none
@@ -197,7 +197,7 @@ private def idleDecisionOf (log : FilePath) (pid startTime : Nat) : IO (Option J
     let json ← IO.ofExcept <| Json.parse line
     if (json.getObjValAs? Nat "pid").toOption == some pid &&
         (json.getObjValAs? Nat "startTime").toOption == some startTime then
-      if found.isSome then throw <| IO.userError s!"two idle decisions of {pid}/{startTime} in {log}"
+      if found.isSome then throw <| IO.userError s!"two exit decisions of {pid}/{startTime} in {log}"
       found := some json
   return found
 
@@ -304,6 +304,10 @@ private def observeExit (pid startTime : Nat) (record gate decisionLog : FilePat
         let some decision := decision
           | IO.println s!"FAIL: process {pid}/{startTime} recorded no idle decision in {decisionLog}"
             return 1
+        let reason := (decision.getObjValAs? String "reason").toOption.getD ""
+        unless reason == "idle" do
+          IO.println s!"FAIL: process {pid}/{startTime} exited for {reason}, not idle: {decision.compress}"
+          return 1
         let decidedOrigin ← IO.ofExcept <| decision.getObjValAs? Nat "originMs"
         let period ← IO.ofExcept <| decision.getObjValAs? Nat "periodMs"
         let decided ← IO.ofExcept <| decision.getObjValAs? Nat "decidedAtMs"
