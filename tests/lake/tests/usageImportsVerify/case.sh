@@ -809,7 +809,7 @@ EOF
   test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
   test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
-  test_cmd grep -F '"module":["G"]' verify.json
+  rexpect verify.json 'roots.outside.0.unread.0.0=G' 'roots.outside.0.kinds.module#1'
   test_cmd_fails test -e .lake/gen/G.lean
   ;;
 

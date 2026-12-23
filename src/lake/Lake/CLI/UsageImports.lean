@@ -2112,11 +2112,12 @@ def nameOfString? (str : String) : Option Name :=
     (·.foldl Name.mkStr .anonymous)
 
 /-- A CI import graph (`lean-closure-graph/2`, as machcsl's CI inventory writes it): its path and digest, how many
-modules it has, and each module's importers in it, by name. -/
+modules it has, the modules it holds, and each module's importers in it, by name. -/
 structure CiGraph where
   path : FilePath
   digest : String
   modules : Nat
+  names : Std.HashSet Name
   importers : Std.HashMap Name (Array Name)
 
 /-- The roots of a run: the file and its digest, its `+module` specs as given, by name, and the CI graphs. -/
@@ -2164,14 +2165,16 @@ def readCiGraph (path : FilePath) : IO CiGraph := do
   let .ok (.obj kvs) := j.getObjVal? "modules" | throw (bad "no `modules` object")
   let entries := kvs.foldl (init := (#[] : Array (String × Json))) fun acc k v => acc.push (k, v)
   let mut importers : Std.HashMap Name (Array Name) := {}
+  let mut names : Std.HashSet Name := {}
   for (k, v) in entries do
     let some m := nameOfString? k | throw (bad s!"`{k}` is not a module name")
+    names := names.insert m
     let .ok imps := v.getArr? | throw (bad s!"the imports of {k} are not an array")
     for i in imps do
       let .ok s := i.getStr? | throw (bad s!"an import of {k} is not a string")
       let some im := nameOfString? s | throw (bad s!"`{s}`, an import of {k}, is not a module name")
       importers := importers.insert im (((importers[im]?).getD #[]).push m)
-  return { path, digest := fileDigestOf bytes, modules := entries.size, importers }
+  return { path, digest := fileDigestOf bytes, modules := entries.size, names, importers }
 
 /-- The importers of `e` in the CI graph `g`, directly or not. -/
 def CiGraph.importersOf (g : CiGraph) (e : Name) : Std.HashSet Name := Id.run do
@@ -2448,43 +2451,68 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     | .module m => s!"+{m}"
     | .package p => s!"@{p}"
     | .target p t => s!"@{p}/{t}"
-  let (mods0, graph0) ← do
+  -- A source a build generates (a custom target's output) exists only after a build: the targets its library needs,
+  -- which Lake builds before its modules, are built, and the graph read again
+  let generate (missing : Array Module) : IO (Array String) := do
+    let needs := missing.foldl (init := #[]) fun acc m =>
+      m.lib.config.needs.foldl (init := acc) fun acc k =>
+        (needItems m.lib.pkg.baseName k).foldl (init := acc) fun acc i =>
+          let s := needSpec i
+          if acc.contains s then acc else acc.push s
+    if needs.isEmpty then
+      throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, and their libraries need no target \
+        that could generate one"
+    let env := #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false")]
+    mon.stage "generated sources"
+    let child ← IO.Process.spawn
+      { cmd := lake.toString, args := #["build"] ++ needs, cwd := some ws.root.dir, env := env }
+    mon.attach child.pid
+    let rc ← child.wait
+    mon.setChild none
+    mon.checkSignal
+    if rc != 0 then
+      throw <| IO.userError s!"the build that generates the sources of {(missing.map (·.name)).toList} fails \
+        (exit {rc})"
+    return needs
+  -- With `--roots`, only the missing sources in the roots' closure are generated, to a fixed point (a generated
+  -- source's imports can bring more into the closure); one outside it keeps unknown imports (`unread`) and is never
+  -- built. Without it, every missing source is generated once
+  let (mods0, graph0, unread) ← do
     let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt)
-    if missing.isEmpty then
-      pure (mods, graph)
-    else
-      -- A source a build generates (a custom target's output) exists only after a build: the targets its library
-      -- needs, which Lake builds before its modules, are built once, and the graph read again
-      let needs := missing.foldl (init := #[]) fun acc m =>
-        m.lib.config.needs.foldl (init := acc) fun acc k =>
-          (needItems m.lib.pkg.baseName k).foldl (init := acc) fun acc i =>
-            let s := needSpec i
-            if acc.contains s then acc else acc.push s
-      if needs.isEmpty then
-        throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, and their libraries need no target \
-          that could generate one"
-      let env := #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false")]
-      mon.stage "generated sources"
-      let child ← IO.Process.spawn
-        { cmd := lake.toString, args := #["build"] ++ needs, cwd := some ws.root.dir, env := env }
-      mon.attach child.pid
-      let rc ← child.wait
-      mon.setChild none
-      mon.checkSignal
-      if rc != 0 then
-        throw <| IO.userError s!"the build that generates the sources of {(missing.map (·.name)).toList} fails \
-          (exit {rc})"
-      let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt)
-      unless missing.isEmpty do
-        throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, even after a build of the targets \
-          their libraries need ({needs.toList})"
-      pure (mods, graph)
-  -- The scope (`--scope`, with the targets given): every build and the build graph are its closure. Without it, the
-  -- whole local graph of the workspace
-  if let some rr := roots? then
-    for m in rr.names do
-      unless graph0.contains m do
-        throw <| IO.userError s!"the `--roots` file {rr.path} names {m}, which is not a module of the workspace"
+    match roots? with
+    | none =>
+      if missing.isEmpty then
+        pure (mods, graph, #[])
+      else
+        let needs ← generate missing
+        let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt)
+        unless missing.isEmpty do
+          throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, even after a build of the targets \
+            their libraries need ({needs.toList})"
+        pure (mods, graph, #[])
+    | some rr =>
+      -- before any build: each root a module of the workspace (a generated one is, with its imports unknown), and
+      -- held by a CI graph (a graph that does not hold the roots is not CI's graph of them, and would check nothing)
+      for m in rr.names do
+        unless graph.contains m do
+          throw <| IO.userError s!"the `--roots` file {rr.path} names {m}, which is not a module of the workspace"
+        unless rr.graphs.any (·.names.contains m) do
+          throw <| IO.userError s!"the `--roots` file {rr.path} names {m}, which no --roots-graph holds: the graphs \
+            are not CI's graphs of these roots"
+      let mut cur := (mods, graph, missing)
+      let mut tried : Std.HashSet Name := {}
+      repeat
+        let sc ← resolveScope ws cur.2.1 rr.specs
+        let inside := cur.2.2.filter (sc.modules.contains ·.name)
+        if inside.isEmpty then break
+        if let some m := inside.find? (tried.contains ·.name) then
+          throw <| IO.userError s!"no source of {m.name}, even after a build of the targets its library needs"
+        tried := inside.foldl (·.insert ·.name) tried
+        discard <| generate inside
+        cur ← buildGraph ws (manifestNames.qsort nameLt)
+      pure (cur.1, cur.2.1, cur.2.2.map (·.name))
+  -- The scope (`--scope`, with the targets given, or the roots): every build and the build graph are its closure.
+  -- Without it, the whole local graph of the workspace
   let scopeSpecs := match roots? with
     | some r => r.specs
     | none => if a.scope.isEmpty then #[] else a.scope ++ a.targets
@@ -2590,7 +2618,14 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         unless ups.contains x do
           ups := ups.insert x
           stack := stack ++ (importers0[x]?).getD #[]
-      let deps := if sc.modules.contains e then outsideDependents ws sc libMods #[] {} e ups else #[]
+      -- A generated module no root reaches has unknown imports, so it may import `e`: it counts as outside (`unread`)
+      let unreadOut := if sc.modules.contains e then unread.filter (!sc.modules.contains ·) else #[]
+      let unreadDep (m : Name) : Dependent :=
+        { kind := "module", display := s!"{m} (generated, its imports unknown)",
+          id := [("module", nameJson m), ("unread", .bool true)] }
+      let deps : Array Dependent :=
+        (if sc.modules.contains e then outsideDependents ws sc libMods #[] {} e ups else #[]) ++ unreadOut.map unreadDep
+      let held := rr.graphs.any (·.names.contains e)
       let mut ciOut : Array (Name × FilePath) := #[]
       let mut ciSeen : Std.HashSet Name := {}
       for g in rr.graphs do
@@ -2600,14 +2635,17 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
             ciOut := ciOut.push (m, g.path)
       if !sc.modules.contains e then
         scopeOut := scopeOut.insert e s!"the roots' closure does not hold {e}, so no build of the roots builds it"
+      else if !held then
+        scopeOut := scopeOut.insert e s!"no CI graph holds {e}, so the importers CI builds of it are unknown"
       else if let some (m, g) := ciOut[0]? then
         scopeOut := scopeOut.insert e s!"the CI importer {m} ({g}) is outside the roots' closure ({ciOut.size} CI \
           importers outside it)"
-      if deps.isEmpty && ciOut.isEmpty && sc.modules.contains e then continue
+      if deps.isEmpty && ciOut.isEmpty && sc.modules.contains e && held then continue
       let kinds := deps.foldl (init := ({} : Std.HashMap String Nat)) fun acc d =>
         acc.insert d.kind ((acc[d.kind]?).getD 0 + 1)
       rootsOutJson := rootsOutJson.push <| Json.mkObj [("name", nameJson e),
-        ("inClosure", .bool (sc.modules.contains e)), ("count", toJson deps.size),
+        ("inClosure", .bool (sc.modules.contains e)), ("inGraphs", .bool held), ("count", toJson deps.size),
+        ("unread", .arr (unreadOut.map nameJson)),
         ("first", match deps[0]? with
           | some d => Json.mkObj (("kind", .str d.kind) :: d.id)
           | none => .null),

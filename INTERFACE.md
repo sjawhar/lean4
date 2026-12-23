@@ -1,9 +1,13 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 22, 2026-12-23.
+Revision 23, 2026-12-23.
 
 Changes:
 
+- Revision 23 (ReviewRoots R1, R2): a root that no `--roots-graph` holds is refused, and a proposal whose module no
+  graph holds is `unverified`, so a graph that is not CI's graph of the roots can no longer verify on nothing; under
+  `--roots`, only the generated sources in the roots' closure are generated, and the roots are checked before any
+  generator runs (step 17).
 - Revision 22 (LINUX-2221's lead, after the whole-F0 run stopped on 3,835 modules no CI build compiles): `verify
   --roots FILE --roots-graph GRAPH ...` takes CI's required builds as the root: every build is the closure of the
   roots' `+module` specs, never the package's other declared targets; an importer outside that closure is not built
@@ -690,8 +694,15 @@ verified (exit 2, naming the module, before anything is written).
       lines aside), each a module of the workspace, each once. Anything else (a line without `+`, a facet, a name
       that is no module of the workspace, a name twice, no root at all) is refused (exit 2) before any build. Each
       graph is CI's import graph, `{"schema": "lean-closure-graph/2", "modules": {module: [import, ...]}}` (machcsl's
-      CI inventory); another schema, or a name that does not read back, is refused. `--roots` excludes `--scope`,
-      target arguments and `--coverage`, and needs at least one `--roots-graph`, which needs `--roots`.
+      CI inventory); another schema, or a name that does not read back, is refused, and so is a root that no graph
+      holds (the graphs are then not CI's graphs of these roots, and their importers would check nothing).
+      `--roots` excludes `--scope`, target arguments and `--coverage`, and needs at least one `--roots-graph`, which
+      needs `--roots`.
+    - Generated sources (step 1): only a missing source in the roots' closure is generated, by a build of the targets
+      its library needs, and the graph is read again, until no module of the closure is missing (a generated
+      source's imports can bring more modules into it); a missing source that is still missing after that build is
+      refused. A missing source outside the closure is never generated: its imports are unknown, and it counts as
+      an importer outside the closure of every edited module in it (`unread`).
     - The closure of the roots is the roots, every local module they import, and the targets in the `needs` of
       their libraries (as step 14 resolves a scope). Every build of the run (the baseline, its repeat, each round's
       two, the restored build) builds the roots' specs, the custom module facets of the cone's modules and the
@@ -699,13 +710,15 @@ verified (exit 2, naming the module, before anything is written).
       never built, so its failure does not stop the run.
     - Coverage: every importer of an edited module inside the closure is built and compared, as step 2 says.
     - The boundary: an importer outside the closure (a module of the workspace's local graph, a library one of whose
-      modules imports the edited one, an executable whose root does) is not built, and the record lists it under
-      `roots.outside`, by kind and count, with the first; the opaque targets outside the closure (custom targets,
-      external libraries, custom facets) are counted once, by kind (`roots.opaqueOutside`), and not traced. Neither
-      makes a proposal `unverified`: they are what CI does not build.
+      modules imports the edited one, an executable whose root does, a generated module never generated) is not
+      built, and the record lists it under `roots.outside`, by kind and count, with the first; the opaque targets
+      outside the closure (custom targets, external libraries, custom facets) are counted once, by kind
+      (`roots.opaqueOutside`), and not traced. Neither makes a proposal `unverified`: they are what CI does not
+      build.
     - Fail-closed: a proposal is `unverified`, never verified, when its module is outside the closure ("the roots'
-      closure does not hold M"), or when a graph names an importer of its module, directly or not, that the
-      closure lacks ("the CI importer N (graph) is outside the roots' closure (k CI importers outside it)").
+      closure does not hold M"), when no graph holds its module ("no CI graph holds M, so the importers CI builds of
+      it are unknown"), or when a graph names an importer of its module, directly or not, that the closure lacks
+      ("the CI importer N (graph) is outside the roots' closure (k CI importers outside it)").
     - The record (`roots`, section Output) names the roots file and each graph by path and digest, and gives the
       number of specs, the closure's size, its `needs` targets, and the boundary.
 
@@ -795,10 +808,11 @@ step 16.
 - `roots`: `null` without `--roots` (and `scope` is `null` with it); else `file` and `digest` (the roots file as
   given, `<sha256>:<size>`), `specs` (how many), `closure` (how many local modules the closure holds), `targets` (how
   many `needs` targets it holds), `graphs` (each `{"file", "digest", "modules"}`), `outside` (one entry per edited
-  module with an importer outside the closure, a CI importer outside it, or itself outside it: `name`, `inClosure`,
-  `count` and `kinds` of its importers outside the closure (`module`, `lean_lib`, `lean_exe`), `first`, `ci` (how
-  many importers the graphs name that the closure lacks) and `ciFirst` (`{"module", "graph"}`, or `null`)), and
-  `opaqueOutside` (the opaque targets outside the closure, counted by kind).
+  module with an importer outside the closure, a CI importer outside it, no graph holding it, or itself outside it:
+  `name`, `inClosure`, `inGraphs` (whether a graph holds it), `count` and `kinds` of its importers outside the closure
+  (`module`, `lean_lib`, `lean_exe`), `unread` (the generated modules outside the closure, whose imports are unknown,
+  that it counts), `first`, `ci` (how many importers the graphs name that the closure lacks) and `ciFirst`
+  (`{"module", "graph"}`, or `null`)), and `opaqueOutside` (the opaque targets outside the closure, counted by kind).
 - `githash`: `Lean.githash` of the toolchain `verify` runs under, which built everything it compares.
 - `source`: the workspace's root directory (its real path), its git `HEAD` commit (`null` outside a git repository),
   and whether its tracked files differed from that commit when `verify` began (`git diff HEAD`). A pull request of a
