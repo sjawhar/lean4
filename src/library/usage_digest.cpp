@@ -1452,10 +1452,18 @@ static resolved_set * g_entry_extensions = new resolved_set();
 // `noteUsageState` kinds each persistent extension records, by extension index, with `Lean.usageEntriesMember`;
 // set at registration.
 static std::vector<uint8_t> * g_state_policies = new std::vector<uint8_t>();
-// The name each persistent extension was registered with, by extension index (`lean_usage_register_extension`), for
-// `lean_usage_registered_name`. Registration is initialization-only; a reader loads an entry without the lock.
+// The name each persistent extension was registered with, by extension index (`lean_usage_register_extension`):
+// `lean_usage_note_state` lets a read of index `i` stand for later reads of it in the thread only under that name.
+// Registration is initialization-only; a reader loads an entry without the lock.
 static constexpr size_t g_ext_names_capacity = size_t(1) << 16;
 static std::atomic<object *> * g_ext_names = new std::atomic<object *>[g_ext_names_capacity]();
+// The descriptor object registration made for each state index, by kind (0 `EnvExtension`, 1
+// `PersistentEnvExtension`, 2 `ScopedEnvExtension`; `lean_usage_register_descriptor`), for
+// `lean_usage_registered_descriptor`. Initialization-only, as `g_ext_names`.
+static constexpr unsigned g_descriptor_kinds = 3;
+static std::atomic<object *> * g_descriptors = new std::atomic<object *>[g_descriptor_kinds * g_ext_names_capacity]();
+// The extensions whose descriptor a reader refused (`lean_usage_note_refused`).
+static resolved_set * g_refused = new resolved_set();
 MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_found);
 struct digested_answers {
     ptr_cache yes, no;
@@ -1573,16 +1581,42 @@ extern "C" LEAN_EXPORT obj_res lean_usage_register_extension(b_obj_arg idx, b_ob
     }
     return box(0);
 }
-/* Whether `n` is the name of the persistent extension registered at state index `idx`, or no persistent extension is
-registered there (a non-persistent extension's state holds no imported data). A reader that records its read refuses a
-descriptor this rejects (`Lean.EnvExtension.isRegisteredName`, LINUX-2693). It allocates nothing, so that a check made
-only while reads are recorded leaves the heartbeats as they are with recording off. */
-extern "C" LEAN_EXPORT uint8 lean_usage_registered_name(b_obj_arg idx, b_obj_arg n) {
-    if (!lean_is_scalar(idx)) return false;
+/* Registers `d`, the descriptor object of kind `kind` that registration made for state index `idx`
+(`Lean.EnvExtension.registerUsageDescriptorNative`). The first registration of a slot holds. */
+extern "C" LEAN_EXPORT obj_res lean_usage_register_descriptor(b_obj_arg idx, uint8 kind, b_obj_arg d) {
+    if (!lean_is_scalar(idx) || kind >= g_descriptor_kinds) return box(0);
+    size_t i = lean_unbox(idx);
+    if (i >= g_ext_names_capacity) return box(0);
+    lock_guard<mutex> lock(g_reads_mutex);
+    std::atomic<object *> & slot = g_descriptors[kind * g_ext_names_capacity + i];
+    if (slot.load(std::memory_order_relaxed) != nullptr) return box(0);
+    lean_inc(d);
+    lean_mark_mt(d);
+    slot.store(d, std::memory_order_release);
+    return box(0);
+}
+/* Whether `d` is the descriptor object of kind `kind` registered for state index `idx`: the same object, so that a
+copy with a function or its name replaced is not (LINUX-2693). A reader that records its read refuses a descriptor this
+rejects (`Lean.EnvExtension.refused`). It allocates nothing, so that a check made only while reads are recorded leaves
+the heartbeats as they are with recording off. */
+extern "C" LEAN_EXPORT uint8 lean_usage_registered_descriptor(b_obj_arg idx, uint8 kind, b_obj_arg d) {
+    if (!lean_is_scalar(idx) || kind >= g_descriptor_kinds) return false;
     size_t i = lean_unbox(idx);
     if (i >= g_ext_names_capacity) return false;
-    object * r = g_ext_names[i].load(std::memory_order_acquire);
-    return r == nullptr || r == n || lean_name_eq(r, n);
+    return g_descriptors[kind * g_ext_names_capacity + i].load(std::memory_order_acquire) == d;
+}
+/* Records that a reader refused a descriptor of extension `n` (`Lean.EnvExtension.refuseDescriptor`); the usage writer
+names it in the record's `sealedReads`. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_refused(b_obj_arg n, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    compile_heap_keep(x);
+    lock_guard<mutex> lock(g_reads_mutex);
+    if (object * k = g_refused->insert_kept(n)) lean_mark_mt(k);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_refused_names() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return g_refused->to_array();
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
@@ -1659,7 +1693,19 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_state(b_obj_arg idx, b_obj_arg ex
     compile_heap_keep(ext);
     compile_heap_keep(x);
     size_t i = lean_unbox(idx);
-    // One thread-local bit per extension and kind (1, 2 or 4): the first sighting decides it.
+    object * registered = i < g_ext_names_capacity ? g_ext_names[i].load(std::memory_order_acquire) : nullptr;
+    // No persistent extension at `i`: no policy, so nothing records (a plain extension's state holds no import data).
+    if (registered == nullptr) return x;
+    if (registered != ext && !lean_name_eq(registered, ext)) {
+        // Not the name registered for index `i` (any caller may call the recorder): record the name given, if the
+        // index records `kind`, and set no bit, so that it stands for no later read of the extension at `i`
+        // (LINUX-2693).
+        lock_guard<mutex> lock(g_reads_mutex);
+        if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind))
+            if (object * k = g_states->insert_kept(ext)) lean_mark_mt(k);
+        return x;
+    }
+    // One thread-local bit per extension and kind (1, 2 or 4), under its registered name: the first sighting decides it.
     if (!get_seen_states().insert(i * 8 + kind)) return x;
     lock_guard<mutex> lock(g_reads_mutex);
     if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind))

@@ -1859,31 +1859,36 @@ private builtin_initialize envExtensionsRef : IO.Ref (Array (EnvExtension EnvExt
 private builtin_initialize numTrackedExtsRef : IO.Ref Nat ← IO.mkRef 0
 
 /--
-Whether `name` is the name of the persistent extension registered at state index `idx`, or none is registered there (a
-non-persistent extension's state holds no imported data); see `usageRegisteredName`. A descriptor whose name is not (a
-copy of a registered descriptor with its name or its state replaced, `{ ext with name := n }`) would have a reader read
-the state at `idx` and record a read of `n`, whose entries the usage cutoff would compare instead (LINUX-2693). While
-reads are recorded, each public reader that takes a descriptor and records its read refuses such a descriptor
-(`refused`, `refuseDescriptor`): `EnvExtension.getState` and `.modifyState`; `PersistentEnvExtension.getState`,
-`.modifyState`, `.getModuleEntries`, `.getModuleIREntries`, `.findModuleEntries`, `.exportedEntries` and
-`.exportedEntriesForOutput`; `TagAttribute.hasTag`, `ParametricAttribute.getParamFromExt?`, `EnumAttributes.getValue`,
-`TagDeclarationExtension.isTagged`, `MapDeclarationExtension.find?` and `.contains`; and
-`ScopedEnvExtension.activateScoped`. With no record there is nothing to mislead.
+Registers `d`, the descriptor object that registration made for state index `idx`, under its kind: 0 an
+`EnvExtension` (`registerEnvExtension`), 1 a `PersistentEnvExtension` (`registerPersistentEnvExtensionWithPolicy`), 2 a
+`ScopedEnvExtension` (`registerScopedEnvExtensionWithPolicy`). The first registration of a slot holds. Private, and a
+member of the sealed set S (`Lean.sealedDataReaders`): a compile that names it, by `open private` say, is never kept.
 -/
-@[inline] def isRegisteredName (idx : Nat) (name : Name) : Bool :=
-  usageRegisteredName idx name
+@[extern "lean_usage_register_descriptor"]
+private def registerUsageDescriptorNative {α : Type} (idx : @& Nat) (kind : UInt8) (d : @& α) : BaseIO Unit := pure ()
 
-/-- A reader's refusal of a descriptor that is not its extension's registered one (`isRegisteredName`): a panic, and
-`fallback` for the read. -/
+/--
+A reader's refusal of a descriptor that is not the registered descriptor object of its state index (`refused`): a
+panic, `fallback` for the read, and a record of the refusal (`noteUsageRefused`), which the usage writer puts in the
+record's `sealedReads`, so that no compile that was refused a read is kept (LINUX-2693).
+-/
 @[noinline] def refuseDescriptor {α : Type} (name : Name) (fallback : α) : α :=
   have : Inhabited α := ⟨fallback⟩
-  panic! s!"environment extension descriptor '{name}' is not the extension registered at its state index: its read \
-    is refused"
+  noteUsageRefused name <| panic! s!"environment extension descriptor '{name}' is not the descriptor registered for its \
+    state index (a copy of it, or one built with a constructor): its use is refused"
 
-/-- Whether a reader refuses `ext` (`isRegisteredName`): reads are recorded, and `ext` is not the descriptor registered
-at its state index. -/
+/--
+Whether a reader refuses `ext`: reads are recorded, and `ext` is not the descriptor object that registration made for
+its state index (`usageRegisteredDescriptor`). A copy (`{ ext with name := n }`, a replaced `mkInitial`, or one built
+with the private constructor) would have a reader read the state at the index under the copy's name, or run the copy's
+functions on it, and record what the copy says, which the usage cutoff would compare instead (LINUX-2693). Each public
+function that takes a descriptor and records a read of the state it indexes, reads or writes that state, or runs one
+of the descriptor's functions on it, refuses such a descriptor before it records or reads anything: the persistent
+and scoped kinds have their own `refused` (`PersistentEnvExtension.refused`, `ScopedEnvExtension.refused`), and the
+sealed-data census checks that every such function refuses first (its check 7).
+-/
 @[inline] def refused {σ : Type} (ext : EnvExtension σ) : Bool :=
-  usageReadsEnabled () && !isRegisteredName ext.idx ext.name
+  usageReadsEnabled () && !usageRegisteredDescriptor ext.idx 0 ext
 
 /-- Pads `gens` with initial generations for the generation-tracked extensions registered since. -/
 private def ensureGensArraySize (gens : Array Nat) : IO (Array Nat) := do
@@ -2060,8 +2065,8 @@ interpreter runs for reports it.
 @[noinline, nospecialize] def modifyState {σ : Type} (ext : EnvExtension σ) (env : Environment) (f : σ → σ)
     (asyncMode := ext.asyncMode) (asyncDecl : Name := .anonymous)
     (bumpGen := true) (log : WriteLog := .missing) : Environment :=
-  let env := if usageReadsEnabled () then noteUsageState ext.idx ext.name usageStateWrapper env else env
   if ext.refused then refuseDescriptor ext.name env else
+  let env := if usageReadsEnabled () then noteUsageState ext.idx ext.name usageStateWrapper env else env
   ext.modifyStateRaw env f asyncMode asyncDecl bumpGen log
 
 /--
@@ -2074,6 +2079,7 @@ interpreter runs for reports it.
 -/
 @[noinline, nospecialize] def setState {σ : Type} (ext : EnvExtension σ) (env : Environment) (s : σ)
     (asyncMode := ext.asyncMode) (log : WriteLog := .missing) : Environment :=
+  if ext.refused then refuseDescriptor ext.name env else
   modifyStateRaw (asyncMode := asyncMode) (log := log) ext env fun _ => s
 
 -- `unsafe` fails to infer `Nonempty` here
@@ -2149,8 +2155,8 @@ private opaque getStateRaw {σ : Type} [Inhabited σ] (ext : EnvExtension σ) (e
 @[noinline]
 private unsafe def getStateUnsafe {σ : Type} [Inhabited σ] (ext : EnvExtension σ) (env : Environment)
     (asyncMode := ext.asyncMode) (asyncDecl : Name := .anonymous) (genRecorded := false) : σ :=
-  let env := if usageReadsEnabled () then noteUsageState ext.idx ext.name usageStateWrapper env else env
   if ext.refused then refuseDescriptor ext.name default else
+  let env := if usageReadsEnabled () then noteUsageState ext.idx ext.name usageStateWrapper env else env
   getStateRawUnsafe ext env asyncMode asyncDecl genRecorded
 
 /--
@@ -2197,6 +2203,7 @@ end EnvExtension
 
    `trackGen` makes the extension generation-tracked; see
    `PersistentEnvExtensionDescrCore.trackGen`. -/
+@[noinline]
 def registerEnvExtension {σ : Type} (mkInitial : IO σ)
     (replay? : Option (ReplayFn σ) := none)
     (asyncMode : EnvExtension.AsyncMode := .mainOnly)
@@ -2218,6 +2225,7 @@ def registerEnvExtension {σ : Type} (mkInitial : IO σ)
     { idx, mkInitial, asyncMode, replay?, name, genIdx?, logWrites }
   -- safety: `EnvExtensionState` is opaque, so we can upcast to it
   EnvExtension.envExtensionsRef.modify fun exts => exts.push (unsafe unsafeCast ext)
+  unless Internal.isStage0 () do EnvExtension.registerUsageDescriptorNative idx 0 ext
   pure ext
 
 private def mkInitialExtensionStates : IO (Array EnvExtensionState) := EnvExtension.mkInitialExtStates
@@ -2464,10 +2472,11 @@ private def getModuleIREntriesRaw {α β σ : Type} [Inhabited σ] (ext : Persis
   -- `importedEntries` is empty for extensions without any IR entries
   unsafe (ext.toEnvExtension.getStateImpl env.base.private.irBaseExts).importedEntriesRaw[m]?.getD #[]
 
-/-- Whether a reader refuses `ext` (`EnvExtension.isRegisteredName`): reads are recorded, and `ext` is not the
-descriptor registered at its state index. -/
+/-- Whether a reader refuses `ext`: reads are recorded, and `ext` is not the persistent descriptor object registration
+made for its state index (`EnvExtension.refused`). A copy that keeps the registered name and replaces a function
+(`{ ext with exportEntriesFn := f }`) is refused too: it is another object. -/
 @[inline] def refused {α β σ : Type} (ext : PersistentEnvExtension α β σ) : Bool :=
-  usageReadsEnabled () && !EnvExtension.isRegisteredName ext.toEnvExtension.idx ext.name
+  usageReadsEnabled () && !usageRegisteredDescriptor ext.toEnvExtension.idx 1 ext
 
 /--
 The entries of `ext` that imported module `m` exports, at `level` (see `getModuleEntriesRaw`). Records a read of `m`'s
@@ -2478,8 +2487,8 @@ its own tables unvouched (`ModuleUsage.readDigests`), as no module row describes
 @[noinline]
 def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
-  let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNames[m]! env else env
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
+  let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNames[m]! env else env
   ext.getModuleEntriesRaw env m level
 
 /-- The interpreter's entries of `ext` that imported module `m` exports (`getModuleIREntriesRaw`), recording a read of
@@ -2487,8 +2496,8 @@ def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtens
 @[noinline]
 def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) : Array α :=
-  let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNames[m]! env else env
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
+  let env := if usageReadsEnabled () then noteUsageModule ext.name env.header.moduleNames[m]! env else env
   ext.getModuleIREntriesRaw env m
 
 /--
@@ -2504,7 +2513,8 @@ recorded.
 @[noinline]
 def findModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
     (m : ModuleIdx) (key : Name) (entryKey : α → Name) : Array α :=
-  let entries := if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else ext.getModuleEntriesRaw env m
+  if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
+  let entries := ext.getModuleEntriesRaw env m
   if usageReadsEnabled () then
     match ext.entryKey? with
     | some k =>
@@ -2525,7 +2535,8 @@ def findModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExten
   else env
 
 /--
-Adds the entry `b` to the extension's local state through its registered `addEntryFn`.
+Adds the entry `b` to the extension's local state through its registered `addEntryFn`. Refuses a copy of the
+descriptor (`refused`), whose `addEntryFn` could pass the state's imported data on where no reader records it.
 
 Not inlined and not specialized (LINUX-2693): its body names a private state primitive, and a copy of it in a
 workspace's interpreted code would name that primitive in the copy, where the usage record of the module the
@@ -2534,6 +2545,7 @@ interpreter runs for reports it.
 @[noinline, nospecialize] def addEntry {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env : Environment)
     (b : β) (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous)
     (log : EnvExtension.WriteLog := .missing) : Environment :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name env else
   ext.toEnvExtension.modifyStateRaw (asyncMode := asyncMode) (asyncDecl := asyncDecl) (log := log) env
     fun s =>
     let state   := ext.addEntryFn s.state b;
@@ -2581,6 +2593,7 @@ interpreter runs for reports it.
 -/
 @[noinline, nospecialize] def setState {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env : Environment)
     (s : σ) (log : EnvExtension.WriteLog := .missing) : Environment :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name env else
   ext.toEnvExtension.modifyStateRaw (log := log) env fun ps => { ps with state := s }
 
 /--
@@ -2673,6 +2686,7 @@ extension. -/
 @[extern "lean_usage_register_extension"]
 private def registerUsageExtensionNative (idx : @& Nat) (name : @& Name) (policy : UInt8) : BaseIO Unit := pure ()
 
+@[noinline, nospecialize]
 unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inhabited σ]
     (descr : PersistentEnvExtensionDescr α β σ) (usagePolicy : ImportReadPolicy := {})
     (entryKey? : Option (α → Name) := none) (exportStateImports : Bool := true)
@@ -2722,6 +2736,7 @@ unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inh
     usageStateWrapper ||| (if usagePolicy.moduleEntries then usageEntriesMember else 0) |||
       (if readsState then usageStatePublic else 0) ||| (if readsState && exportStateImports then usageStateExporter else 0)
   persistentEnvExtensionsRef.modify fun pExts => pExts.push (unsafeCast pExt)
+  unless Internal.isStage0 () do EnvExtension.registerUsageDescriptorNative ext.idx 1 pExt
   return pExt
 
 /-- Registers a persistent extension with imported-read metadata kept outside its native layout.

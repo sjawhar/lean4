@@ -2355,7 +2355,10 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   -- The record holds the digests of the foreign declarations its entries name, which an entry written without a read
   -- of its declaration would leave out of `used`.
   let usedAll := record.digests.foldl (fun u (n, _) => u.insert n) used
-  let sealedReads := sealedReadsOf env nodes usedAll (drop := ← sealedDropTest)
+  -- A reader that refused a descriptor (`EnvExtension.refuseDescriptor`) read nothing; naming the refusal here keeps the
+  -- module and its importers from being kept (LINUX-2693).
+  let sealedReads := (sealedReadsOf env nodes usedAll (drop := ← sealedDropTest) ++
+    (← usageRefusedNames).map (`refusedDescriptor ++ ·)).qsort Name.quickLt
   let usedMods := moduleUsed env usedAll nodes
   -- Before `resolvedNames`, as `moduleUsed`: its resolver lookups reach `.resolved`.
   let bodyReadMods := bodyReadDigests env bodyReads

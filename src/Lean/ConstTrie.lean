@@ -964,6 +964,8 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_impl_12),
   (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_impl_15),
   (`Lean.Environment, `Lean.EnvExtension.modifyStateRaw),
+  (`Lean.Environment, `Lean.EnvExtension.registerUsageDescriptorNative),
+  (`Lean.Environment, `Lean.registerUsageExtensionNative),
   (`Lean.Environment, `Lean.Environment.ConstPromiseVal.exts),
   (`Lean.Environment, `Lean.Environment.const2ModIdxCacheRef),
   (`Lean.Environment, `Lean.Environment.const2ModIdxMemo),
@@ -1371,6 +1373,10 @@ public def sealedDataSymbols : Array String := #[
   "lean_imported_consts_find_mod_idx_cached", "lean_ir_export_entries", "lean_ir_find_env_decl",
   "lean_ir_find_env_decl_boxed", "lean_run_init_attrs", "lean_spec_cache_entries",
   "lean_usage_obj_digest",
-  "lean_usage_obj_digests"]
+  "lean_usage_obj_digests", "lean_usage_register_descriptor", "lean_usage_register_extension",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_registerUsageDescriptorNative",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_registerUsageDescriptorNative___boxed",
+  "l___private_Lean_Environment_0__Lean_registerUsageExtensionNative",
+  "l___private_Lean_Environment_0__Lean_registerUsageExtensionNative___boxed"]
 
 end Lean

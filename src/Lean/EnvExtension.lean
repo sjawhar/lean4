@@ -124,6 +124,7 @@ instance {α σ : Type} [Inhabited σ] : Inhabited (SimplePersistentEnvExtension
 @[noinline]
 def getEntries {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtension α σ)
     (env : Environment) (asyncMode := ext.toEnvExtension.asyncMode) : List α :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name [] else
   (PersistentEnvExtension.getStateRaw (asyncMode := asyncMode) ext env).1
 
 /-- Get the current state of the given `SimplePersistentEnvExtension`. -/
@@ -142,6 +143,7 @@ def getStateRaw {α σ : Type} [Inhabited σ] (ext : SimplePersistentEnvExtensio
 It replaces the state, keeping only the local-entry list, so it records no read. -/
 @[noinline]
 def setState {α σ : Type} (ext : SimplePersistentEnvExtension α σ) (env : Environment) (s : σ) : Environment :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name env else
   PersistentEnvExtension.modifyStateRaw ext env (fun ⟨entries, _⟩ => (entries, s))
 
 /-- Modify the state of the given extension in the given environment by applying the given function. This change is
@@ -211,6 +213,7 @@ instance : Inhabited TagDeclarationExtension :=
 
 @[noinline]
 def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : Environment :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name env else
   if declName.isAnonymous then
     -- This case might happen on partial elaboration; ignore instead of triggering any panics below
     env
@@ -227,9 +230,9 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : 
 @[noinline]
 def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name false else
   match env.getModuleIdxFor? declName with
   | some modIdx => noteUsageDecl ext.name declName <|
-    if ext.refused then EnvExtension.refuseDescriptor ext.name false else
     (ext.getModuleEntriesRaw env modIdx).binSearchContains declName Name.quickLt
   | none        =>
     (PersistentEnvExtension.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) ext env).2.contains declName
@@ -289,6 +292,7 @@ existing entry, which invalidates such facts; use it only where that is justifie
 @[noinline]
 def insert (ext : MapDeclarationExtension α) (env : Environment) (declName : Name) (val : α)
     (allowOverwrite := false) : Environment :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name env else
   have : Inhabited Environment := ⟨env⟩
   if let some modIdx := env.getModuleIdxFor? declName then -- See comment at `MapDeclarationExtension`
     panic! s!"cannot insert `{declName}` into `{ext.name}`, it is not defined in the current module but in `{env.allImportedModuleNames[modIdx]!}`"
@@ -307,10 +311,10 @@ def insert (ext : MapDeclarationExtension α) (env : Environment) (declName : Na
 @[noinline]
 def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) (level := OLeanLevel.exported) : Option α :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name none else
   match env.getModuleIdxFor? declName with
   | some modIdx =>
     match noteUsageDecl ext.name declName <|
-        if ext.refused then EnvExtension.refuseDescriptor ext.name none else
         (ext.getModuleEntriesRaw (level := level) env modIdx).binSearch (declName, default) (fun a b => Name.quickLt a.1 b.1) with
     | some e => some e.2
     | none   => none
@@ -319,9 +323,9 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) 
 @[noinline]
 def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name false else
   match env.getModuleIdxFor? declName with
   | some modIdx => noteUsageDecl ext.name declName <|
-    if ext.refused then EnvExtension.refuseDescriptor ext.name false else
     (ext.getModuleEntriesRaw env modIdx).binSearchContains (declName, default) (fun a b => Name.quickLt a.1 b.1)
   | none        => (ext.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
 

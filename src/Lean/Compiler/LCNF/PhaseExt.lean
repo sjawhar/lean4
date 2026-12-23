@@ -188,6 +188,7 @@ digest covers, it is `findExtEntry?`, which records the module arrays and the st
 -/
 @[noinline]
 def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
+  if PersistentEnvExtension.refused ext then EnvExtension.refuseDescriptor (PersistentEnvExtension.name ext) none else
   if declDigestedCompilerTables.contains (PersistentEnvExtension.name ext) then
     getDigestedDeclCore? env ext declName
   else
@@ -200,6 +201,7 @@ declaration digest covers, it is `findExtEntry?`, which records the module array
 -/
 @[noinline]
 def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option (Signature pu) :=
+  if PersistentEnvExtension.refused ext then EnvExtension.refuseDescriptor (PersistentEnvExtension.name ext) none else
   if declDigestedCompilerTables.contains (PersistentEnvExtension.name ext) then
     getDigestedSigCore? env ext declName
   else

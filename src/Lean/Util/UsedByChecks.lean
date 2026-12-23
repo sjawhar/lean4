@@ -226,15 +226,32 @@ def noteUsageStateNative {α : Type u} (extIdx : @& Nat) (ext : @& Name) (kind :
 def noteUsageState {α : Type u} (extIdx : @& Nat) (ext : @& Name) (kind : UInt8) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageStateNative extIdx ext kind x
 
-@[never_extract, extern "lean_usage_registered_name"]
-def usageRegisteredNameNative (extIdx : @& Nat) (ext : @& Name) : Bool := true
+@[never_extract, extern "lean_usage_registered_descriptor"]
+def usageRegisteredDescriptorNative {α : Type u} (extIdx : @& Nat) (kind : UInt8) (d : @& α) : Bool := true
 
-/-- Whether `ext` is the name of the persistent extension registered at state index `extIdx`
-(`registerUsageExtensionNative`), or none is registered there; true in stage0, which registers none. It allocates
-nothing, so that a check made only while reads are recorded leaves the heartbeats as they are with recording off. -/
+/-- Whether `d` is the descriptor object of kind `kind` that registration made for state index `extIdx`
+(`EnvExtension.registerUsageDescriptorNative`): the same object, not a copy; true in stage0, which registers none. It
+allocates nothing, so that a check made only while reads are recorded leaves the heartbeats as they are with recording
+off. -/
 @[inline, never_extract]
-def usageRegisteredName (extIdx : @& Nat) (ext : @& Name) : Bool :=
-  Internal.isStage0 () || usageRegisteredNameNative extIdx ext
+def usageRegisteredDescriptor {α : Type u} (extIdx : @& Nat) (kind : UInt8) (d : @& α) : Bool :=
+  Internal.isStage0 () || usageRegisteredDescriptorNative extIdx kind d
+
+@[never_extract, extern "lean_usage_note_refused"]
+def noteUsageRefusedNative {α : Type u} (ext : @& Name) (x : α) : α := x
+
+/-- Records that a reader refused a descriptor of extension `ext` (`EnvExtension.refuseDescriptor`). The usage writer
+names each refusal in the record's `sealedReads` (`refusedDescriptor.<ext>`), so that no module whose compile was
+refused a read is kept, nor any importer of it (LINUX-2693). -/
+@[inline, never_extract]
+def noteUsageRefused {α : Type u} (ext : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageRefusedNative ext x
+
+@[extern "lean_usage_refused_names"]
+private def usageRefusedNamesNative : BaseIO (Array Name) := pure #[]
+/-- The extensions whose descriptor a reader refused in this process (`noteUsageRefused`). -/
+@[inline] def usageRefusedNames : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else usageRefusedNamesNative
 
 @[never_extract, extern "lean_usage_note_scope"]
 def noteUsageScopeNative {α : Type u} (ext ns : @& Name) (x : α) : α := x

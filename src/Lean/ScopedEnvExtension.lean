@@ -162,10 +162,17 @@ structure ScopedEnvExtension (α : Type) (β : Type) (σ : Type) where
   ext   : PersistentEnvExtension (Entry α) (Entry β) (StateStack α β σ)
   deriving Inhabited
 
+/-- Whether a reader refuses `ext`: reads are recorded, and `ext` is not the scoped descriptor object that registration
+made for its state index (`EnvExtension.refused`). A copy with its `descr` replaced would run the copy's functions on
+the extension's state, whose imported data a read of its own descriptor records (LINUX-2693). -/
+@[inline] def ScopedEnvExtension.refused (ext : ScopedEnvExtension α β σ) : Bool :=
+  usageReadsEnabled () && !usageRegisteredDescriptor ext.ext.toEnvExtension.idx 2 ext
+
 builtin_initialize scopedEnvExtensionsRef : IO.Ref (Array (ScopedEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)) ← IO.mkRef #[]
 
 -- Keep usage metadata out of `Descr`: stage0's native initializers also create these descriptors,
 -- and adding an object field would move the existing `trackGen` and `logWrites` scalar fields.
+@[noinline]
 unsafe def registerScopedEnvExtensionWithPolicyUnsafe (descr : Descr α β σ)
     (usagePolicy : ImportReadPolicy := { «scoped» := true }) (mark? : Option ToolchainMark := none) :
     IO (ScopedEnvExtension α β σ) := do
@@ -195,6 +202,7 @@ unsafe def registerScopedEnvExtensionWithPolicyUnsafe (descr : Descr α β σ)
   }
   let ext := { descr := descr, ext := ext : ScopedEnvExtension α β σ }
   scopedEnvExtensionsRef.modify fun exts => exts.push (unsafeCast ext)
+  unless Internal.isStage0 () do EnvExtension.registerUsageDescriptorNative ext.ext.toEnvExtension.idx 2 ext
   return ext
 
 @[implemented_by registerScopedEnvExtensionWithPolicyUnsafe]
@@ -231,6 +239,7 @@ private def ScopedEnvExtension.modifyScopes (ext : ScopedEnvExtension α β σ) 
 @[noinline]
 def ScopedEnvExtension.pushScope (ext : ScopedEnvExtension α β σ) (env : Environment) : Environment :=
   -- the new scope starts as a copy of the current state
+  if ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else
   ext.modifyScopes env (changed := false) fun s =>
     match s.stateStack with
     | [] => s
@@ -240,7 +249,8 @@ def ScopedEnvExtension.pushScope (ext : ScopedEnvExtension α β σ) (env : Envi
 
 @[noinline]
 def ScopedEnvExtension.popScope (ext : ScopedEnvExtension α β σ) (env : Environment) :
-    Environment := Id.run do
+    Environment :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else Id.run do
   let top :: state₂ :: stack := (ext.ext.getStateRaw (asyncMode := .local) env).stateStack | return env
   ext.modifyScopes env (changed := top.scopeChanged) (changedDecls := top.scopeChangedDecls)
     fun s => { s with stateStack := state₂ :: stack }
@@ -252,6 +262,7 @@ to turn off delimiting of local entries across multiple implicit scope levels
 @[noinline]
 def ScopedEnvExtension.setDelimitsLocal (ext : ScopedEnvExtension α β σ) (env : Environment) (depth : Nat) : Environment :=
   -- only affects where later local entries go
+  if ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else
   ext.modifyScopes env (changed := false) fun s =>
     {s with stateStack := go depth s.stateStack}
 where
@@ -268,9 +279,11 @@ where
   .decl (if let some decl := ext.descr.entryDecl? then decl b else .anonymous)
 
 def ScopedEnvExtension.addEntry (ext : ScopedEnvExtension α β σ) (env : Environment) (b : β) : Environment :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else
   ext.ext.addEntry (log := ext.writeLog b) env (Entry.global b)
 
 def ScopedEnvExtension.addScopedEntry (ext : ScopedEnvExtension α β σ) (env : Environment) (namespaceName : Name) (b : β) : Environment :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else
   ext.ext.addEntry (log := ext.writeLog b) env (Entry.«scoped» namespaceName b)
 
 /-- The following function is used to implement `end_local_scope` command.
@@ -290,6 +303,7 @@ def stateStackModify (ext : ScopedEnvExtension α β σ) (states : List (State �
 @[noinline]
 def ScopedEnvExtension.addLocalEntry (ext : ScopedEnvExtension α β σ) (env : Environment) (b : β) : Environment :=
   -- adds `b` through the extension's own `addEntry` and hands no caller the state: no read to record
+  if ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else
   ext.ext.modifyStateRaw (asyncMode := .local) (log := ext.writeLog b) env fun s =>
     {s with stateStack := stateStackModify ext s.stateStack b}
 
@@ -307,6 +321,7 @@ def ScopedEnvExtension.add [Monad m] [MonadResolveName m] [MonadEnv m] (ext : Sc
 def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β σ)
     (env : Environment) (asyncMode := ext.ext.toEnvExtension.asyncMode)
     (genRecorded := false) : σ :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.ext.name default else
   match ext.ext.getState (asyncMode := asyncMode) (genRecorded := genRecorded) env |>.stateStack with
   | top :: _ => top.state
   | _        => unreachable!
@@ -327,8 +342,8 @@ private def ScopedEnvExtension.getStateRaw [Inhabited σ] (ext : ScopedEnvExtens
 
 @[noinline]
 def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env : Environment)
-    (namespaceName : Name) : Environment := Id.run do
-  if ext.ext.refused then return EnvExtension.refuseDescriptor ext.ext.name env
+    (namespaceName : Name) : Environment :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else Id.run do
   let env := if usageReadsEnabled () && ext.ext.usagePolicy.moduleEntries then
     noteUsageScope ext.ext.name namespaceName env else env
   let s := ext.ext.getStateRaw (asyncMode := .local) env
@@ -351,6 +366,7 @@ def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env :
 /-- Applies `f` to the state in effect. `f` receives that state, imported entries included, so this records a read of
 the extension's imported state (`PersistentEnvExtension.modifyState`). -/
 def ScopedEnvExtension.modifyState (ext : ScopedEnvExtension α β σ) (env : Environment) (f : σ → σ) : Environment :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else
   ext.ext.modifyState env fun s =>
     match s.stateStack with
     | top :: stack =>
