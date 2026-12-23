@@ -119,7 +119,8 @@ def TreeKind.key : TreeKind → UsageKey
 
 /-- The keys a release reads whole by default, beside those `LAKE_USAGE_KEYS_OFF` names: every key whose code the release
 does not hold, so that a key named here first decides nothing until its code lands, and a key whose code lands leaves
-this list in the same change (tests/elab/usageKeysDefault.lean). Lake's decision reads whole the union of the two. -/
+this list in the same change (tests/elab/usageKeysDefault.lean). Lake's decision reads whole the union of the two
+(`Lake.UsageDecide.Facts.defaultOff`, to which a test can add keys). -/
 def UsageKey.releaseDefaultOff : Array UsageKey :=
   #[.modnames, .importers, .nsconsts, .extradecl, .bodies, .tables]
 
@@ -581,21 +582,24 @@ inductive WholeCause where
   /-- The module-file pin: a reader that is no module file, or that `import all`s a module-system file, reads that
   file's entries whole. -/
   | moduleFilePin
-  /-- The read's key is switched off (`LAKE_USAGE_KEYS_OFF` or the release's default set); a decision's cause, never a
-  record's. -/
+  /-- The read's key is switched off by the caller (`LAKE_USAGE_KEYS_OFF`, the gate's setting); a decision's cause, never
+  a record's. -/
   | keyOff
+  /-- The read's key is in the release's default set (`UsageKey.releaseDefaultOff`) and not switched off by the caller;
+  a decision's cause, never a record's. -/
+  | defaultOff
 
 /-- The stable name of a cause, as the `.usage` and the decision records write it. -/
 def WholeCause.name : WholeCause → String
   | .notKeyed => "not-keyed" | .publicGetter => "public-getter" | .defaultInstances => "default-instances"
   | .bound => "recorder-bound" | .libraryCallback => "library-callback"
   | .selfCheckMiss => "self-check-miss" | .outsideRetrieval => "outside-retrieval" | .moduleFilePin => "module-file-pin"
-  | .keyOff => "key-off"
+  | .keyOff => "key-off" | .defaultOff => "default-off"
 
 /-- Every cause, in order. -/
 def WholeCause.all : Array WholeCause :=
   #[.notKeyed, .publicGetter, .defaultInstances, .bound, .libraryCallback, .selfCheckMiss,
-    .outsideRetrieval, .moduleFilePin, .keyOff]
+    .outsideRetrieval, .moduleFilePin, .keyOff, .defaultOff]
 
 /-- The cause named `n`, if any. -/
 def WholeCause.ofName? (n : String) : Option WholeCause :=
