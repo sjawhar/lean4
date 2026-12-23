@@ -139,14 +139,49 @@ func TestLazyCutoffKeepsImporterWithoutDownloadingItsInputs(t *testing.T) {
 	for _, mod := range []string{"A", "B", "C"} {
 		logOutcomeAssert(t, seed, "P."+mod, "executed", "")
 	}
+	seedCalls := slices.Clone(calls())
 	for _, mode := range []string{"separate-build", "same-build"} {
 		t.Run(mode, func(t *testing.T) {
 			root := lazyFaultTree(t, "")
 			before := len(calls())
 			reads := map[digest.Digest]int{}
-			for _, mod := range []string{"P/A", "P/B", "P/C"} {
-				for key, n := range lazyFaultOutputReads(t, c, eager, mod) {
-					reads[key] = n
+			if paired {
+				// Format 6 fetches these two records on a cold Action-cache hit.
+				// Account by Action output path, never by an unexplained digest delta.
+				type entry struct {
+					path  string
+					extra int
+				}
+				owners := map[digest.Digest]entry{}
+				for _, mod := range []string{"A", "B", "C"} {
+					call := nativeRouteAction(t, seedCalls, "src/P/"+mod+".lean")
+					seen := map[string]bool{}
+					for _, out := range call.reply.GetResult().GetOutputFiles() {
+						path := out.GetPath()
+						if seen[path] {
+							t.Fatalf("%s declared output %q twice", mod, path)
+						}
+						seen[path] = true
+						d := digest.NewFromProtoUnvalidated(out.GetDigest())
+						extra := 0
+						if path == "usekey.part" || path == "reads.json" {
+							extra = 1
+						}
+						if old, ok := owners[d]; ok && (old.extra != 0 || extra != 0) {
+							t.Fatalf("metadata output %s:%s aliases %s at %s", mod, path, old.path, d)
+						}
+						owners[d] = entry{mod + ":" + path, extra}
+						reads[d] = c.fake.CAS.BlobReads(d) + extra
+					}
+					if !seen["usekey.part"] || !seen["reads.json"] {
+						t.Fatalf("missing format-6 cutoff records for %s: %v", mod, seen)
+					}
+				}
+			} else {
+				for _, mod := range []string{"P/A", "P/B", "P/C"} {
+					for key, n := range lazyFaultOutputReads(t, c, eager, mod) {
+						reads[key] = n
+					}
 				}
 			}
 			_, cached := lazyFaultBuild(t, c, root, lazy, "+P.C")
@@ -160,19 +195,15 @@ func TestLazyCutoffKeepsImporterWithoutDownloadingItsInputs(t *testing.T) {
 				if len(want["k"]) == 0 || !reflect.DeepEqual(parts, want) {
 					t.Fatalf("%s lazy pack changed the eager usage key or sidecar bytes", mod)
 				}
-				for _, ext := range []string{"usage", "resolved"} {
-					key, err := digest.NewFromString(lazyFaultTrace(t, root, mod).Remote.Outputs[ext].Digest)
-					integrityOK(t, err)
-					if !paired && c.fake.CAS.BlobReads(key) <= reads[key] {
-						t.Errorf("the lazy build did not read its %s digest %s", ext, key)
+				if !paired {
+					for _, ext := range []string{"usage", "resolved"} {
+						key, err := digest.NewFromString(lazyFaultTrace(t, root, mod).Remote.Outputs[ext].Digest)
+						integrityOK(t, err)
+						if c.fake.CAS.BlobReads(key) <= reads[key] {
+							t.Errorf("the lazy build did not read its %s digest %s", ext, key)
+						}
+						delete(reads, key)
 					}
-				}
-			}
-			for _, mod := range []string{"P/A", "P/B", "P/C"} {
-				for _, ext := range []string{"usage", "resolved"} {
-					key, err := digest.NewFromString(lazyFaultTrace(t, root, mod).Remote.Outputs[ext].Digest)
-					integrityOK(t, err)
-					delete(reads, key)
 				}
 			}
 			lazyFaultRequireReads(t, c, reads)
