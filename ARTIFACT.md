@@ -3,12 +3,11 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 22: `--scope`, its fetch trace and `--coverage`, verify's progress, its record at
-  each stage and SIGTERM, and `--roots` with `--roots-graph` (`.usage` version 21, the base's).
-- Commit built: `6f64eca5633d28e5875a296cdd8bb3e79f7e60c8` (sjawhar/lean4 `linux-2221/usage-imports`). The branch's
-  `54acd3a0d258` differs from it only in a test helper (`git diff --stat 6f64eca5633d 54acd3a0d258`: one line of
-  `tests/lake/tests/usageImportsVerify/case.sh`), so this toolchain is that head's.
-- Lean core: as at the base, `59bd785f9649`: `git diff 59bd785f9649 54acd3a0d258 -- src/Lean src/Init src/Std
+- Implements: INTERFACE.md Revision 23: `--scope`, its fetch trace and `--coverage`, verify's progress, its record at
+  each stage and SIGTERM, and `--roots` with `--roots-graph`, with ReviewRoots R1 and R2 fixed (`.usage` version 21,
+  the base's).
+- Commit built: `039a401c5efdf343d450cdf1eee6daf7d9e21425` (sjawhar/lean4 `linux-2221/usage-imports`).
+- Lean core: as at the base, `59bd785f9649`: `git diff 59bd785f9649 039a401c5efd -- src/Lean src/Init src/Std
   src/library src/runtime src/include src/util src/kernel tests/elab` is empty. The toolchain differs from the base's
   in Lake alone: `Lake.UsageSidecar` and its `parse?` are public; the CLI has `lake usage-imports`;
   `Lake.compileLeanModule` writes the environment of each compile to `LAKE_COMPILE_ENV_DIR` when that variable is set
@@ -16,19 +15,19 @@ toolchain replaces this record.
   as the JSON array of its name's components, to `LAKE_FETCH_TRACE` when that variable is set
   (`src/lake/Lake/Build/Index.lean`, `traceModuleFetch`).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  `gs://theorem-build-io/out/linux/release-integration/6f64eca5633d28e5875a296cdd8bb3e79f7e60c8/toolchains/usage-imports-main-fd7lh-86bdx.tar.zst`,
-  generation `1797985779834429`, 1,047,070,792 bytes, SHA-256
-  `2c8b4fee5024f1dfc56824b6748da20de6e1ee06d72aaed1144012fe886021bb` (the Job's receipt, and the same read back
-  here); the same bytes under `in/`, which build Jobs can read, as `toolchain-6f64eca5633d-2c8b4fee5024.tar.zst`,
-  generation `1797986368275446`.
-- `lean --githash`: `6f64eca5633d28e5875a296cdd8bb3e79f7e60c8`.
-- `lake --version`: `Lake version 5.0.0-src+6f64eca (Lean version 4.36.0)`.
-- Job: `usage-imports-main-fd7lh` in `builds-linux`, 2026-12-23T00:20:47Z to 00:38:21Z: a clean build exit 0 (release
-  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (57
-  cases) exit 0. Memory peak 17,506,271,232 bytes; `/scratch` 7.9G used. Result archive
-  `gs://theorem-build-io/out/linux/release-integration/6f64eca5633d28e5875a296cdd8bb3e79f7e60c8/build/usage-imports-main-fd7lh-86bdx.tar.zst`.
-- Replaces the record of `815803776bb7` (Job `usage-imports-main-msrrc`, SHA-256
-  `b74d2e390ee762ae39320fe7d044e741e2083fed0d6e56261ede9054da1c0089`), which `git log -p -- ARTIFACT.md` keeps.
+  `gs://theorem-build-io/out/linux/release-integration/039a401c5efdf343d450cdf1eee6daf7d9e21425/toolchains/usage-imports-main-q5br4-f9n42.tar.zst`,
+  generation `1797990425522818`, 1,046,899,890 bytes, SHA-256
+  `d4b890d39b9f00f9926a60cd7784f5069440f51a1e5b193614c9f1aedf621146` (the Job's receipt, and the same read back
+  here); the same bytes under `in/`, which build Jobs can read, as `toolchain-039a401c5efd-d4b890d39b9f.tar.zst`,
+  generation `1797990922081277`.
+- `lean --githash`: `039a401c5efdf343d450cdf1eee6daf7d9e21425`.
+- `lake --version`: `Lake version 5.0.0-src+039a401 (Lean version 4.36.0)`.
+- Job: `usage-imports-main-q5br4` in `builds-linux`, 2026-12-23T01:37:44Z to 01:56:04Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (60
+  cases) exit 0. Memory peak 17,738,518,528 bytes; `/scratch` 7.9G used. Result archive
+  `gs://theorem-build-io/out/linux/release-integration/039a401c5efdf343d450cdf1eee6daf7d9e21425/build/usage-imports-main-q5br4-f9n42.tar.zst`.
+- Replaces the record of `6f64eca5633d` (Job `usage-imports-main-fd7lh`, SHA-256
+  `2c8b4fee5024f1dfc56824b6748da20de6e1ee06d72aaed1144012fe886021bb`), which `git log -p -- ARTIFACT.md` keeps.
 - Execution image:
   `us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:4b4df1a1537ae6f81b4ad664dfe7fbdbc6540f0464a93b0c0f217cc05a96f175`.
 
@@ -68,7 +67,10 @@ adds `--roots`: a declared library no root reaches, which fails to compile, is n
 compile marker shows it), and a run without `--roots` compiles it and stops in its first baseline build; an importer no
 root reaches and no CI graph names is not built and is listed under `roots.outside` (a module and two libraries); an
 importer the CI graph names and the roots' closure lacks leaves the proposal `unverified`, its reason naming it; and a
-malformed roots file or graph, or `--roots` without a graph or with `--scope` or targets, is refused.
+malformed roots file or graph, or `--roots` without a graph or with `--scope` or targets, is refused. Revision 23
+adds: a root no CI graph holds is refused before any build, and a module no CI graph holds leaves its proposal
+`unverified`; and a generator that no root reaches, which fails, is never built under `--roots` (an unknown root is
+refused before it), the generated module listed as `unread` outside the closure.
 
 Red first, each test against the toolchain before its change (fast-loop runs `/work/jobtpl-fast/runs/srv-12220753-128a66-N`):
 
@@ -105,6 +107,10 @@ Red first, each test against the toolchain before its change (fast-loop runs `/w
   roots-graph-gap and roots-malformed (`137d985e08d1`, folded into `7dcef3c75ba1`) fail on `fd1515d6e609`'s code, which
   has no `--roots` (run 1); they pass on `6f64eca5633d` (run 3, but for a test's expected text, fixed) and on
   `54acd3a0d258` (run 9). Green on `6f64eca5633d`: `usageImportsVerify` (run 4) and `usageImports` (run 5).
+- Revision 23 (runs `/work/jobtpl-fast/runs/srv-12230049-fffb33-N`): roots-graph-empty, roots-graph-lacks-edit
+  (`9ac60ef8b880`) and roots-gen-outside (`6b376f75fb96`) fail on `54acd3a0d258`'s code (run 1: an empty graph and a
+  graph without T.Edit verify, exit 0; the failing generator stops the run); they pass on `0ba5738e5337` (run 3), with
+  the four roots cases and generated.
 
 Each control breaks one mechanism on a scratch commit (not for merge) and must fail the cases that need it; each did:
 
@@ -139,11 +145,14 @@ Each control breaks one mechanism on a scratch commit (not for merge) and must f
 | all | `33a510fb2f65` (`6f64eca5633d`) | `--roots` also builds every declared target | roots-other-target: the baseline build fails | 6 |
 | noci | `5aae6ec2da6b` (`6f64`) | no check against the CI graphs | roots-graph-gap: verified, exit 0 | 7 |
 | noboundary | `b3f1f42c9c69` (`6f64`) | the importers outside the roots' closure never listed | roots-outside-importer: `roots.outside` empty | 8 |
+| noroothold | `124f5a808817` (`0ba5738e5337`) | no check that a CI graph holds the roots | roots-graph-empty: exit 1, not refused | 4 |
+| noheld | `1b732e1920c1` (`0ba5`) | every edited module held by a CI graph | roots-graph-lacks-edit: verified, not exit 1 | 5 |
+| genall | `185af8d18d32` (`0ba5`) | every missing source generated under `--roots` | roots-gen-outside: the generator's build fails, exit 2 | 6 |
 
 The runs of the first nine rows are on the fast-loop server `12220753-128a66`, those of the next ten on
 `12220932-070356`, that of lexical on `12221039-8fc1d8`, those of scope and tracenone on `12221338-727f8a`, those of
-the next four on `12221911-ecb5ba`, and those of the last three on `12222354-a8f6f5`
-(`/work/jobtpl-fast/runs/srv-<server>-<run>`). The
+the next four on `12221911-ecb5ba`, those of all, noci and noboundary on `12222354-a8f6f5`, and those of the last three
+on `12230049-fffb33` (`/work/jobtpl-fast/runs/srv-<server>-<run>`). The
 lexical control is the test of the choice of the real path: lexical normalization verifies case 20 and fails the
 symbolically linked source directory. The read-back and the inode check overlap on the hardlink case by
 design: the inode check refuses it before any build, and the read-back sees B's edit in A's file; the combined control
