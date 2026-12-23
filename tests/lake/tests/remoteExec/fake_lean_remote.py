@@ -108,6 +108,8 @@ Knobs, all through the environment:
   FAKE_MATERIALIZE_UNCHECKED `1`: a `materialize` writes the store's blob as it is, without checking it
                       against the digest it was asked for, as a bridge whose store returns corrupt bytes
   FAKE_HASH_SHORT     `1`: drop the last stdout line from `LakeHash` answers, without changing the cache
+  FAKE_HASH_PLANT     `TARGET:EXT`: the answer of TARGET's `LakeHash` run (`TARGET:hashes`) carries, in place of the
+                      hash of the output EXT (`<lib or ir path>.EXT`), that hash plus one, without changing the cache
   FAKE_WRONG_OUTPUT_DIGEST `TARGET:KIND`: report a wrong digest for that target's successful output
                       with extension `KIND`, but materialize its original bytes on this connection
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
@@ -486,8 +488,27 @@ def run(p, skip_cache):
             res = dict(res, stdout=out.decode())
             res.pop("stdoutDigest", None)
             res.update(stream_digests(out, b""))
+        if p.get("mnemonic") == "LakeHash" and os.environ.get("FAKE_HASH_PLANT"):
+            res = plant_hash(res, target)
         wait_at_barrier("answer", "ran", "answer", target)
         return res
+
+
+def plant_hash(res, target):
+    """`res`, the answer of the `LakeHash` run `target` (`<module>:hashes`), as FAKE_HASH_PLANT changes it (see the top);
+    the action cache keeps the original."""
+    module, _, ext = os.environ["FAKE_HASH_PLANT"].rpartition(":")
+    if target != f"{module}:hashes": return res
+    lines = []
+    for line in res["stdout"].splitlines():
+        rel, _, value = line.partition("\t")
+        if rel.endswith(f".{ext}"): value = str((int(value) + 1) % 2 ** 64)
+        lines.append(f"{rel}\t{value}\n")
+    out = "".join(lines).encode()
+    res = dict(res, stdout=out.decode())
+    res.pop("stdoutDigest", None)
+    res.update(stream_digests(out, b""))
+    return res
 
 
 def executable(i):
