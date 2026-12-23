@@ -203,8 +203,13 @@ job constructors start in its work, and one for each `toFn` lease; the created j
 public structure StoreWork where
   id : ReservationTable.RecId
   key : BuildKey
-  /-- Resolved when the creation ends; every request that joins the record waits on it. -/
-  promise : IO.Promise (StoreCreationOutcome key)
+  /--
+  The promise that the creation resolves when it ends, which every request that joins the record waits
+  on. The first such request makes it, and the creation takes it in the section that publishes the job
+  or records the failure, both under the table's lock; it is made only for a join, since each resolve
+  takes the task manager's lock and most creations have no joiner.
+  -/
+  promise? : IO.Ref (Option (IO.Promise (StoreCreationOutcome key)))
   edges : IO.Ref (List StoreEdge)
   /--
   The `kept?` of `edges`' rows, newest first, so that a life's end takes them without walking every
@@ -251,21 +256,39 @@ def retireDue (w : Nat) : Bool :=
   sharesOf w == 0 && has w bLive && !(has w bPublished && !has w bDone)
 
 /-- The new record holds its creation's share. -/
-public def new (id : ReservationTable.RecId) (key : BuildKey)
-    (promise : IO.Promise (StoreCreationOutcome key)) : BaseIO StoreWork := do
+public def new (id : ReservationTable.RecId) (key : BuildKey) : BaseIO StoreWork := do
   return {
-    id, key, promise, edges := ← IO.mkRef [], keptEdges := ← IO.mkRef [], job? := ← IO.mkRef none,
-    state := ← IO.mkRef (shareUnit + bLive + bJoinable), creating := ← IO.mkRef true}
+    id, key, promise? := ← IO.mkRef none, edges := ← IO.mkRef [], keptEdges := ← IO.mkRef [],
+    job? := ← IO.mkRef none, state := ← IO.mkRef (shareUnit + bLive + bJoinable),
+    creating := ← IO.mkRef true}
 
 /-- The lives of the record that have ended, which numbers its present or next life. -/
 public def life (work : StoreWork) : BaseIO Nat :=
   return (← work.state.get) / lifeUnit
 
-/-- The creation's promise, as a creation of `key`. -/
-public def promiseOf? (work : StoreWork) (key : BuildKey) : Option (IO.Promise (StoreCreationOutcome key)) :=
+/-- The creation's promise as a creation of `key`, made now if none was; callers hold the table's lock. -/
+public def joinPromise? (work : StoreWork) (key : BuildKey) :
+    BaseIO (Option (IO.Promise (StoreCreationOutcome key))) := do
   if h : work.key = key then
-    some (cast (congrArg (fun k => IO.Promise (StoreCreationOutcome k)) h) work.promise)
-  else none
+    let promise ← match ← work.promise?.get with
+      | some promise => pure promise
+      | none => do
+        let promise ← IO.Promise.new
+        work.promise?.set (some promise)
+        pure promise
+    return some (cast (congrArg (fun k => IO.Promise (StoreCreationOutcome k)) h) promise)
+  else return none
+
+/--
+Takes the creation's promise as a creation of `key`, if a request that joined made it; callers hold
+the table's lock in the section that ends the key's reservation, after which a request finds the job
+stored or, after a failure, reserves a record of its own, and never joins this one.
+-/
+public def takePromise? (work : StoreWork) (key : BuildKey) :
+    BaseIO (Option (IO.Promise (StoreCreationOutcome key))) := do
+  if h : work.key = key then
+    return (← work.promise?.swap none).map (cast (congrArg (fun k => IO.Promise (StoreCreationOutcome k)) h))
+  else return none
 
 /--
 The job's finish map can run after continuations attached later, so the job's own end counts. The
@@ -986,10 +1009,13 @@ def moveLinks (self : StoreReservations) (work : StoreWork) (holder : TaskCell)
 
 /--
 The returned job can come from another key without a fetch. Check its new token path before a
-store hit or reservation waiter can observe a successful creation.
+store hit or reservation waiter can observe a successful creation. Returns the cycle that the check
+found, or else the promise that joiners wait on, if one was made, which the caller resolves after the
+lock is released, since the promise's sync continuations may take the lock.
 -/
 public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreWork)
-    (job : Job (BuildData key)) (store : IO.Ref BuildStore) : BaseIO (Option (List BuildKey)) := do
+    (job : Job (BuildData key)) (store : IO.Ref BuildStore) :
+    BaseIO (Except (List BuildKey) (Option (IO.Promise (StoreCreationOutcome key)))) := do
   -- The job's token names only cells registered before it existed, so this reads the same here.
   let jobIds ← self.ownIds job.token?
   let opaqueJob := job.toOpaque
@@ -1003,7 +1029,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
         | return panic! "a reserved key has no record"
       onTable (ReservationTable.completeM storeKey work.id jobIds)
       checked ← onTable (self.searchJoins s {tokens := jobIds})
-      if checked.value.isSome then
+      if let some cycle := checked.value then
         -- Failure keeps its reservation until the normal error path publishes its outcome.
         onTable do
           ReservationTable.TableStore.setFinished work.id original.finished
@@ -1011,7 +1037,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
           ReservationTable.TableStore.setLinks work.id original.links
           ReservationTable.TableStore.setReservation storeKey (some work.id)
         discard <| self.install checked
-        return checked.value
+        return .error cycle
     else
       onTable (ReservationTable.completeM storeKey work.id jobIds)
     work.job?.set (some opaqueJob)
@@ -1019,7 +1045,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
     store.modify (·.insertHashed storeKey.hash key job)
     work.creating.set false
     discard <| self.install checked
-    return none
+    return .ok (← work.takePromise? key)
 
 /--
 The context for the body of a task that a job constructor makes, which holds `inputs` while it lives.

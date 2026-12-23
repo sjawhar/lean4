@@ -41,8 +41,7 @@ def expect (tally : IO.Ref (Nat × Nat)) (label name : String) (ok : Bool) : IO 
 /-- A reservation of `key` from `parent?`'s work, as `fetchOrReserve` makes it. -/
 def reserve (res : StoreReservations) (key : BuildKey) (parent? : Option StoreWork := none) :
     IO StoreWork := do
-  let promise : IO.Promise (StoreCreationOutcome key) ← IO.Promise.new
-  let fresh ← StoreWork.new 0 key promise
+  let fresh ← StoreWork.new 0 key
   let id? ← res.locked do
     let u ← StoreReservations.onTable (ReservationTable.reserveM (.of key) false (parent?.map (·.id)))
     let .reserved id := u.value | return none
