@@ -265,3 +265,16 @@ def treeSite (now : ModuleUsage.Digest) : Option (Option Name × Option String �
 #guard treeSite (d 31) == some (some `Fix.A, some "tree-selection", some 0)
 -- the entry's digest is now unvouched, which never keeps the read: its module, with a cause of its own
 #guard treeSite ModuleUsage.unvouchedDigest == some (some `Fix.A, some "tree-unvouched", some 0)
+
+-- a read of a `module` file's exported view names its extension, as the read of the private view does
+def exportedSite (u : UsageSidecar) : Option (String × Option String × Option Name) :=
+  match decidePure {factsOf #[] .closure with
+      viewE := fun m => if m == `Fix.A then
+        some {impA with extDecls := #[(`x, `Fix.a, d 41)], extMods := #[(`x, d 41)]} else none
+      usage := .ok u} with
+  | .compile s _ => some (s.rule, s.check?, s.extension?)
+  | .keep => none
+#guard exportedSite {usageOf #[] with readDeclsE := #[(`x, `Fix.A, `Fix.a, d 40)]} ==
+  some ("read-decl-entry", some "exported", some `x)
+#guard exportedSite {usageOf #[] with readModulesE := #[(`x, `Fix.A, d 40)]} ==
+  some ("read-module-entries", some "exported", some `x)
