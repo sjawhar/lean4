@@ -156,10 +156,12 @@ case1b() {
       cut) test_cmd truncate -s $((size - 13)) $damage/$LOG;;
       garbage) printf 'this is not a record of the log\0\1\2\3\4\5\6\7' >> $damage/$LOG;;
       flip)
-        # a byte of the digest of `P/D.olean`'s last record: the record's path, then seven stamp fields, then the digest
+        # a byte of the digest of `P/D.olean`'s last record: the record's path, then the stamp's eight fields, then the
+        # digest. (premise) The record's stamp is still the file's: only the record's own hash keeps it from being taken
         local at
         at=$(grep -aboF "P/D.olean" $damage/$LOG | tail -n 1 | cut -d: -f1)
-        printf '\377' | dd of=$damage/$LOG bs=1 seek=$((at + 9 + 7 * 8 + 3)) conv=notrunc status=none
+        printf '\377' | dd of=$damage/$LOG bs=1 seek=$((at + 9 + 8 * 8 + 3)) conv=notrunc status=none
+        test_exp "$(logstamp $damage D)" = "$(stampnow $damage/$OUT/D.olean)"
         ;;
     esac
     replays_m $damage 2
