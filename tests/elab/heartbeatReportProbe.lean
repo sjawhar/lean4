@@ -98,6 +98,7 @@ def runAction (action : Name) : TermElabM Unit := do
     let o : Origin := .decl ``Nat.add_zero
     keep (noteTreeName o.key (s.erased.contains o))
   | `site.simp.toUnfold => keep ((← getSimpTheorems).isDeclToUnfold ``Nat.add)
+  | `site.simp.isLetDeclToUnfold => keep ((← getSimpTheorems).isLetDeclToUnfold ⟨`_hbprobe_let⟩)
   | `site.simp.isLemma => keep ((← getSimpTheorems).isLemma (.decl ``Nat.add_zero))
   -- the names erasing asks about: `eraseCore`'s look-up of a declaration's equation list, and `eraseIfExists`'s question
   -- whether the converse orientation is in the set, which `addSimpTheorem` asks for a `←` theorem
@@ -212,6 +213,9 @@ hbprobe hbprobe.control.hbprobe.site.simp.erased runs site.simp.erased
 hbprobe_warm site.simp.toUnfold
 hbprobe hbprobe.site.simp.toUnfold runs site.simp.toUnfold
 hbprobe hbprobe.control.hbprobe.site.simp.toUnfold runs site.simp.toUnfold
+hbprobe_warm site.simp.isLetDeclToUnfold
+hbprobe hbprobe.site.simp.isLetDeclToUnfold runs site.simp.isLetDeclToUnfold
+hbprobe hbprobe.control.hbprobe.site.simp.isLetDeclToUnfold runs site.simp.isLetDeclToUnfold
 hbprobe_warm site.simp.isLemma
 hbprobe hbprobe.site.simp.isLemma runs site.simp.isLemma
 hbprobe hbprobe.control.hbprobe.site.simp.isLemma runs site.simp.isLemma

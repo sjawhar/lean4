@@ -129,12 +129,13 @@ key records, and each with a probe command `hbprobe.site.<site>` and its twin in
 which tests/elab/heartbeatReportProbeCheck.lean holds to this list (LINUX-4034's c-heartbeats: recording adds no
 heartbeat). -/
 def recordedReadSites : Array String := #[
-  -- simp: the queries of the simp set's tries, the names rewriting asks about, the names erasing asks about (a
-  -- declaration's equation list in `eraseCore`, the converse orientation in `addSimpTheorem`'s `eraseIfExists`),
-  -- rewriting itself (its queries and the entries they return), the by-key reads of the set, and the running set's
-  -- whole read and keyed retrieval (LINUX-4034's seal)
-  "simp.getMatchWithExtra", "simp.getMatchLiberal", "simp.erased", "simp.toUnfold", "simp.isLemma", "simp.eraseCore",
-  "simp.eraseIfExists", "simp.rewrite", "simp.tactic", "simp.contextWhole", "simp.getMatchingSimpTheorems",
+  -- simp: the queries of the simp set's tries, the names rewriting asks about (a local definition's among them, in
+  -- `isLetDeclToUnfold`), the names erasing asks about (a declaration's equation list in `eraseCore`, the converse
+  -- orientation in `addSimpTheorem`'s `eraseIfExists`), rewriting itself (its queries and the entries they return), the
+  -- by-key reads of the set, and the running set's whole read and keyed retrieval (LINUX-4034's seal)
+  "simp.getMatchWithExtra", "simp.getMatchLiberal", "simp.erased", "simp.toUnfold", "simp.isLetDeclToUnfold",
+  "simp.isLemma", "simp.eraseCore", "simp.eraseIfExists", "simp.rewrite", "simp.tactic", "simp.contextWhole",
+  "simp.getMatchingSimpTheorems",
   -- simprocs: the queries of their tries (their by-key read is the simp tactic's, `simp.tactic`)
   "simprocs.getMatchWithExtra",
   -- instances: a class's lookup, its unification query and the entries it returns, by synthesis and by the reader for
