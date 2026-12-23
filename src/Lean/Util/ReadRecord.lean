@@ -46,7 +46,9 @@ queries, `osHomedir`, `osGetPasswd`, `osGetGroup`, `osGetHostname`, `osUname`, `
 name and which has no object; the phases: the header's import (`h`: the import loader's own search and loads, once
 per process, in `Lean.importModules`, before any imported code runs), compile-time code (`c`), or both; the object's
 state as the operation found it (`absent`, or its kind, size, and modification and status-change times; for
-`readdir`, `list:` and the names it returned, sorted, joined by `/`); the device and inode of the object it reached,
+`readdir`, `list:` and the names it returned, sorted, joined by `/`; `varied` if two observations of the entry that
+allocated nothing found different states, such as two listings of one directory that returned different names); the
+device and inode of the object it reached,
 from the descriptor where it opened one, empty if it failed; whether the operation allocated the object (`1`, for
 `create` and `mktemp` only: the name was absent and the allocation succeeded); and, for an `open` or a `digest`, the
 bytes that reads through its handle handed back, from the start of the file, as `<count>:<FNV-1a 64, 16 hex digits>`
