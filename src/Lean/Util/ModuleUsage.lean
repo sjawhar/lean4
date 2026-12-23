@@ -1895,20 +1895,8 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
   -- query of any other tree saw none of their entries.
   let byTree : Std.HashMap UInt64 (Array (Array UInt64)) := reads.treeQueries.foldl (init := {}) fun m q =>
     if h : 0 < q.size then m.alter q[0] fun o => some ((o.getD #[]).push q) else m
-  let trieSet (ix : IndexedExtension) (trie : UInt64) : TreeQuerySet × Array UInt64 := Id.run do
-    let mut s : TreeQuerySet := { ext := ix.name, trie }
-    let mut returned : Array UInt64 := #[]
-    for q in byTree.getD (usageTreeId (usageTreeTag ix.name) trie) #[] do
-      let kind : UInt64 := q[1]?.getD 0xff
-      if kind == 0 then s := { s with strict := s.strict.push (q.extract 2) }
-      else if kind == 1 then s := { s with unify := s.unify.push (q.extract 2) }
-      else if kind == 2 then
-        if let some c := q[2]? then s := { s with buckets := s.buckets.push c }
-      else if kind == 3 then
-        if let some n := q[2]? then returned := returned.push n
-    return ({ s with
-      strict := s.strict.qsort treeQueryLt, unify := s.unify.qsort treeQueryLt
-      buckets := s.buckets.qsort (· < ·) |>.eraseReps }, returned.qsort (· < ·) |>.eraseReps)
+  let trieSet (ix : IndexedExtension) (trie : UInt64) : TreeQuerySet × Array UInt64 :=
+    TreeQuerySet.ofRecorded ix.name trie (byTree.getD (usageTreeId (usageTreeTag ix.name) trie) #[])
   let sets := keyed₀.flatMap fun ix => ix.tries.map fun t => (ix, t, trieSet ix t)
   let base : TreeQueries := {
     trees := (sets.map (·.2.2.1)).qsort fun a b => Name.quickLt a.ext b.ext || (a.ext == b.ext && a.trie < b.trie)
@@ -1941,23 +1929,19 @@ private def readDigests (env : Environment) (reads : ReadSnapshot) (used : Array
           names := names.insert m
           todo := todo.push m
   let queries := { base with names := names.toArray.qsort (· < ·) }
-  -- The self-check (`treeUncovered`): an imported entry a retrieval returned that the rule does not select for the
+  -- The self-check (`treeSelfCheck`): an imported entry a retrieval returned that the rule does not select for the
   -- recorded queries makes its extension a whole read, and is listed.
-  let mut uncovered : Array TreeUncovered := #[]
-  for (ix, trie, (_, returned)) in sets do
-    for m in treeUncovered (queries.indexFor ix.name) ix.name ix.kind trie imported returned do
-      uncovered := uncovered.push { rule := ix.kind.key.name, module := m, ext := ix.name, trie }
-  let (keyed, states) := keyed₀.foldl (init := ((#[] : Array IndexedExtension), states₀)) fun (ks, ss) ix =>
-    if uncovered.any (·.ext == ix.name) then (ks, if ix.classReads then ss else ss.push ix.name) else (ks.push ix, ss)
+  let selfCheck := treeSelfCheck treeSelectedByQueries sets queries imported keyed₀ states₀
+  let keyed := selfCheck.keyed
+  let states := selfCheck.states
   let stateRows := addKeyedRows imported (·.extMods) id <|
     (states ++ keyed.map (·.name)).foldl (fun rows k => rows.insert k #[]) {}
   for extName in states do
     out := { out with readStates := out.readStates.push (extName,
       if ownTables.contains extName then unvouchedDigest else readClosureDigest (stateRows.getD extName #[])) }
-  treeWhole := treeWhole ++ (states.filter fun e => uncovered.any (·.ext == e)).map (·, WholeCause.selfCheckMiss)
+  treeWhole := treeWhole ++ selfCheck.whole
   out := { out with
-    uncovered := uncovered.qsort fun a b => Name.quickLt a.ext b.ext || (a.ext == b.ext &&
-      (a.trie < b.trie || (a.trie == b.trie && Name.quickLt a.module b.module)))
+    uncovered := selfCheck.uncovered
     treeWhole := treeWhole.qsort fun a b => Name.quickLt a.1 b.1 }
   unless keyed.isEmpty do
     -- The toolchain's own entries of each extension read by key: those of the modules without usage digests, which
