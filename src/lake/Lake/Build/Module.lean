@@ -2759,21 +2759,66 @@ def Module.withPublicationLock (mod : Module) (act : JobM α) : JobM α := do
 def stageLockName : String := ".lock"
 
 /--
-Removes the module's compile directories (`Module.buildLean`, `<stage dir>/<module>.<…>.tmp`) other than `own` that no
-compile holds any more: those whose lock (`stageLockName`) this process can take, since a compile holds it until it
-ends, and the kernel releases it when the compile's process dies (a crash, a kill). A directory of a compile still
-running in another process stays. Called under the module's publication lock (`Module.lockPublication`).
+Whether `file` names a compile directory of the module named `name` (`Module.newStage`): `name` followed by the suffix
+of `uniqueTmpPath`, `.<pid>.<n>.<random>.tmp`, and nothing else. A directory of a module whose name extends `name`
+(`<name>.<more>.<pid>.<n>.<random>.tmp`) is not one.
+-/
+def isStageOf (name file : String) : Bool :=
+  let pre := name.splitOn "."
+  let parts := file.splitOn "."
+  parts.length == pre.length + 4 && parts.take pre.length == pre &&
+    match parts.drop pre.length with
+    | [pid, n, r, "tmp"] =>
+      let digits (s : String) := !s.isEmpty && s.all Char.isDigit
+      digits pid && digits n && !r.isEmpty && r.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
+    | _ => false
+
+/--
+Removes the module's compile directories (`Module.newStage`, `isStageOf`) other than `own` that no compile holds any
+more: those whose lock (`stageLockName`) this process can take, since a compile holds it until it ends, and the kernel
+releases it when the compile's process dies (a crash, a kill). The lock file is opened, never created: a directory with
+none belongs to a compile between creating the directory and its lock, or to one that died there, and goes only if it is
+empty, which the compile then sees (`Module.newStage`). A directory of a compile still running in another process stays.
+Called under the module's publication lock (`Module.lockPublication`).
 -/
 def Module.removeStaleStages (mod : Module) (own : FilePath) : IO Unit := do
   let .ok entries ← mod.pkg.stageDir.readDir.toBaseIO | return
-  let pre := s!"{mod.name}."
+  let name := mod.name.toString
   for e in entries do
-    unless e.fileName.startsWith pre && e.fileName.endsWith ".tmp" && e.path != own do continue
+    unless isStageOf name e.fileName && e.path != own do continue
     unless (← e.path.isDir) do continue
-    let .ok h ← (IO.FS.Handle.mk (e.path / stageLockName) .append).toBaseIO | continue
-    if (← h.tryLock.toBaseIO) matches .ok true then
-      discard <| (removeDirAllIfExists e.path).toBaseIO
+    match ← (IO.FS.Handle.mk (e.path / stageLockName) .read).toBaseIO with
+    | .ok h =>
+      if (← h.tryLock.toBaseIO) matches .ok true then
+        discard <| (removeDirAllIfExists e.path).toBaseIO
+        discard <| h.unlock.toBaseIO
+    | .error (.noFileOrDirectory ..) => discard <| (IO.FS.removeDir e.path).toBaseIO
+    | .error _ => pure ()
+
+/--
+Makes the compile directory of a compile of the module, `<stage dir>/<module>.<pid>.<n>.<random>.tmp`
+(`uniqueTmpPath`), new and empty, and takes the lock in it (`stageLockName`) that the compile holds until it ends.
+Returns the directory, its device and inode, and the lock's handle. A sweep of another compile of the module
+(`Module.removeStaleStages`) may take a directory before its compile locks it: a directory removed before its lock file
+exists, or found after the lock is taken to be gone or another directory than the one made, is left, and another is
+made.
+-/
+def Module.newStage (mod : Module) : IO (FilePath × (String × String) × IO.FS.Handle) := do
+  IO.FS.createDirAll mod.pkg.stageDir
+  for _ in [0:8] do
+    let stage ← uniqueTmpPath (mod.pkg.stageDir / mod.name.toString)
+    IO.FS.createDir stage
+    let .ok made ← stage.metadata.toBaseIO | continue
+    match ← (IO.FS.Handle.mk (stage / stageLockName) .append).toBaseIO with
+    | .error (.noFileOrDirectory ..) => continue
+    | .error e => throw e
+    | .ok h =>
+      unless (← h.tryLock) do IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) h.lock
+      if let .ok now ← stage.metadata.toBaseIO then
+        if now.device == made.device && now.inode == made.inode then
+          return (stage, (toString made.device, toString made.inode), h)
       discard <| h.unlock.toBaseIO
+  throw <| IO.userError s!"{mod.name}: other builds removed each new directory of its compile under {mod.pkg.stageDir}"
 
 /--
 Puts the file `staged` of a compile's own directory at `final`, by a rename, or else (e.g., the two are on different
@@ -2827,17 +2872,10 @@ def Module.buildLean
     -- The log that `buildAction` saves in the trace: every entry from here on
     let logPos ← getLogPos
     let usage ← usageCutoffEnabled
-    let stage ← uniqueTmpPath (mod.pkg.stageDir / mod.name.toString)
-    -- New and empty for this compile: `createDir` fails on a name that exists, so that nothing in the stage existed
+    -- New and empty for this compile (`createDir` fails on a name that exists), so that nothing in the stage existed
     -- before the compile but what Lake puts there, and the stage is scratch for the compile
-    -- (`ModuleReads.ofLeanRecord`)
-    IO.FS.createDirAll mod.pkg.stageDir
-    IO.FS.createDir stage
-    let stageMeta ← stage.metadata
-    let stageId := (toString stageMeta.device, toString stageMeta.inode)
-    -- Held until the compile ends: a later build removes a stage whose lock it can take (`Module.removeStaleStages`)
-    let stageLock ← IO.FS.Handle.mk (stage / stageLockName) .append
-    discard <| stageLock.tryLock
+    -- (`ModuleReads.ofLeanRecord`); its lock is held until the compile ends (`Module.removeStaleStages`)
+    let (stage, stageId, stageLock) ← mod.newStage
     try
       -- A file of the module's build directory in the compile's own directory: by its name
       let staged (file : FilePath) : FilePath := stage / (file.fileName.getD file.toString)
