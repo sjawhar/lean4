@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RESIDENT_LIFE_CASES selects idleDefault, idleSetting, idleOrigin, idleHeldKeep, idleSlowRead, idleSecondBuild,
-# idleWaitingClient, idleSilentSocket, orphanSilentSocket, orphanWaitingClient, buildCap and buildCapKeep. Without it,
-# the full suite runs.
+# idleWaitingClient, idleSilentSocket, orphanSilentSocket, orphanWaitingClient, stoppedBuilding, recordGoneBuilding,
+# buildCap and buildCapKeep. Without it, the full suite runs.
 if [ "$(wc -w <<<"${RESIDENT_LIFE_CASES:-}")" -gt 1 ]; then
   failed=()
   for c in $RESIDENT_LIFE_CASES; do
@@ -20,7 +20,9 @@ source ../resident-lib.sh
 # The resident process's life. Cases: `noShellHighFd` (no shell can close an inherited descriptor above 9:
 # start-failed), `startTimeout` (no record within the start timeout: start-failed), `idleDefault` and `idleSetting` (the
 # idle period), `twoAtOnce` (two clients of one workspace share one process), `killed`, `stopped` and `staleRecord` (a
-# dead, stopped or stale process is replaced), `clientKilled` and `processKilled` (a death during a build),
+# dead, stopped or stale process is replaced), `stoppedBuilding` and `recordGoneBuilding` (a process held in a build
+# that answers no `hello`, or whose record is gone, keeps that build while another client waits for its exit),
+# `clientKilled` and `processKilled` (a death during a build),
 # `starterKilled` (a reservation whose client died before its process was ready: a late process exits without loading,
 # and after the reservation's deadline the next client retires the slot and proves the exit before it admits a new
 # process), `nested` (a build inside a resident build), the build cap (`LAKE_RESIDENT_MAX_BUILDS`, at 3 in its cases):
@@ -552,6 +554,71 @@ case_orphanWaitingClient() {
   test_cmd wait_gone "$pid" 5
 }
 
+# not_admitted ENTRY: the pod entry file ENTRY is gone, or its phase is not `admitted`
+not_admitted() { [ "$(pod_phase "$1")" != admitted ]; }
+
+# A process held in a build and stopped gives a second client's `hello` no answer within 5 s: that client retires it
+# with no signal, so the build ends for its client once the process goes on. The second client prints the line of a
+# fresh Lake that waits for the build lock, and builds in a new process.
+case_stoppedBuilding() {
+  resident_on || return 0
+  local client pid start entry next next_out
+  enter stoppedBuilding
+  start_build -- hold
+  client=$RB_PID
+  test_cmd poll 60 test -f started
+  pid=$(active_builder)
+  start=$(proc_start_time "$pid")
+  entry=$LAKE_RESIDENT_POD_DIR/pod/$(resident_id_of "$pid").json
+  test_exp "$(pod_phase "$entry")" = admitted
+  kill -STOP "$pid"
+  start_build -- P
+  next=$RB_PID next_out=$RB_OUT
+  test_cmd poll 20 not_admitted "$entry"
+  resident_signal CONT "$pid" "$start"
+  touch go
+  collect "$client"
+  [ "$RB_EXIT" = 0 ] ||
+    fail "stoppedBuilding: the build of a process that answered no hello ended with exit $RB_EXIT"
+  expect_resident "$client"
+  test_exp "$(builder_of "$client")" = "$pid"
+  collect "$next"; want_exit 0; expect_resident "$next"; expect_new "$next" true
+  test_exp "$(builder_of "$next")" != "$pid"
+  match_text "waiting for another Lake process building this workspace to finish (lock: $PWD/.lake/build.lock)" \
+    "$next_out"
+}
+
+# A process held in a build whose private record is removed: a second client retires it with no signal and waits
+# for its exit, and the build ends for its client once the test lets it go, 10 s later, past the client's 5 s wait
+# and its two looks 500 ms apart. The second client then builds in a new process.
+case_recordGoneBuilding() {
+  resident_on || return 0
+  local client pid start id entry next lost
+  enter recordGoneBuilding
+  start_build -- hold
+  client=$RB_PID
+  test_cmd poll 60 test -f started
+  pid=$(active_builder)
+  start=$(proc_start_time "$pid")
+  id=$(resident_id_of "$pid")
+  entry=$LAKE_RESIDENT_POD_DIR/pod/$id.json
+  test_exp "$(pod_phase "$entry")" = admitted
+  rm "$LAKE_RESIDENT_DIR/$id.json"
+  start_build -- P
+  next=$RB_PID
+  test_cmd poll 20 not_admitted "$entry"
+  sleep 10
+  lost="recordGoneBuilding: the build of a process whose record is gone ended while another client waited"
+  proc_alive "$pid" "$start" || fail "$lost"
+  touch go
+  collect "$client"
+  [ "$RB_EXIT" = 0 ] || fail "$lost: exit $RB_EXIT"
+  expect_resident "$client"
+  test_exp "$(builder_of "$client")" = "$pid"
+  collect "$next"; want_exit 0; expect_resident "$next"; expect_new "$next" true
+  test_exp "$(builder_of "$next")" != "$pid"
+}
+
 case_idleDefault() {
   local line displayed actual
   echo 'case idleDefault'
@@ -765,7 +832,7 @@ case_buildCapKeep() {
 
 if [ -n "${RESIDENT_LIFE_CASES:-}" ]; then
   case $RESIDENT_LIFE_CASES in
-    idleDefault|idleSetting|idleOrigin|idleHeldKeep|idleSlowRead|idleSecondBuild|idleWaitingClient|idleSilentSocket|orphanSilentSocket|orphanWaitingClient|buildCap|buildCapKeep)
+    idleDefault|idleSetting|idleOrigin|idleHeldKeep|idleSlowRead|idleSecondBuild|idleWaitingClient|idleSilentSocket|orphanSilentSocket|orphanWaitingClient|stoppedBuilding|recordGoneBuilding|buildCap|buildCapKeep)
       "case_$RESIDENT_LIFE_CASES" ;;
     *) fail "RESIDENT_LIFE_CASES names no selectable case of this test: $RESIDENT_LIFE_CASES" ;;
   esac
@@ -857,6 +924,9 @@ if resident_on; then
   assert_new
   wait_gone "$OLD_BUILDER" 3
   test_cmd poll 5 files_gone "$old_prefix"
+
+  case_stoppedBuilding
+  case_recordGoneBuilding
 
   # any + a stale record whose pid belongs to someone else: remove it, but do not signal that pid.
   enter staleRecord

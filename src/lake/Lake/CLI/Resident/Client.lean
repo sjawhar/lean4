@@ -22,12 +22,13 @@ import Init.While
 /-! # The `lake build` client of the resident Lake process
 
 The client finds or starts the resident process of its workspace and key, sends it the build, writes
-what it sends to its own standard output and error, and exits with the build's status. Where a rule
-sends a build to "build as today", it runs today's Lake code in its own process. Each `lake build`
-appends one line to the client log, whichever way it builds.
+what it sends to its own standard output and error, and exits with the build's status. Where it uses
+no resident process, it builds in its own process, as Lake does with the process off. Each
+`lake build` outside Lake's check sandbox appends one line to the client log, whichever way it builds,
+where `LAKE_RESIDENT_LOG` or a private directory that `resolveDir` accepts names one (`Settings.logFile?`).
 
-The pod's processes occupy at most `LAKE_RESIDENT_POD_MAX` slots of the pod directory's registry
-(S8), whatever private directory each client names. Under `pod.lock` a client reads every entry,
+The pod's processes occupy at most `LAKE_RESIDENT_POD_MAX` slots of the pod directory's registry,
+whatever private directory each client names. Under `pod.lock` a client reads every entry,
 frees the slots of processes it proves gone, and reserves a slot before it starts a process; it
 releases `pod.lock` while the process starts and while a process it stops exits, and admits the
 process under `pod.lock` again. A slot is free only once every process of its entry has exited.
@@ -57,7 +58,7 @@ public def BuildOptions.toClient (opts : BuildOptions) : ClientOptions :=
 /-- One `lake build` of a client, for its log line. -/
 structure Run where
   settings : Settings
-  /-- The directory, once resolved: its `clients.log` is the default log. -/
+  /-- The directory where `resolveDir` accepted it. -/
   dir? : Option FilePath := none
   /-- This process's start time (field 22 of `/proc/<pid>/stat`), once read. -/
   startTime? : Option Nat := none
@@ -88,8 +89,9 @@ def ExitFields.ofJson (json : Json) : ExitFields where
 /-- Appends the build's line to the client log. -/
 def Run.write (r : Run) (handled : String) (builderPid : Nat) (reason? : Option String) (exit : Nat)
     (newProcess : Bool := false) (fields : ExitFields := {}) : BaseIO Unit := do
+  let some log := r.settings.logFile? r.dir? | return
   let ms := (← IO.monoMsNow) - r.started
-  appendLogLine (r.settings.logFile r.dir?) <| LogLine.toJson {
+  appendLogLine log <| LogLine.toJson {
     atMs := r.atMs, clientPid := r.pid, workspace := r.workspace, args := r.args, handled, builderPid
     reason?, newProcess, reloaded := fields.reloaded, configImports := fields.configImports
     handoverImports? := r.handoverImports?, missedHandover := fields.missedHandover, peakKiB? := fields.peakKiB?
@@ -98,7 +100,8 @@ def Run.write (r : Run) (handled : String) (builderPid : Nat) (reason? : Option 
 
 /-- Appends the start line of a build that a resident process will run, before sending `build`. -/
 def Run.writeStart (r : Run) (builderPid : Nat) (newProcess : Bool) : BaseIO Unit := do
-  appendLogLine (r.settings.logFile r.dir?) <| Json.mkObj [
+  let some log := r.settings.logFile? r.dir? | return
+  appendLogLine log <| Json.mkObj [
     ("phase", Json.str "start"), ("at", Lean.toJson (← wallMs)), ("clientPid", Lean.toJson r.pid),
     ("clientStartTime", Lean.toJson (r.startTime?.getD 0)),
     ("workspace", Json.str r.workspace), ("args", Json.arr (r.args.toArray.map Json.str)),
@@ -106,8 +109,8 @@ def Run.writeStart (r : Run) (builderPid : Nat) (newProcess : Bool) : BaseIO Uni
     ("newProcess", Lean.toJson newProcess)
   ]
 
-/-- Builds as today, in this process, for `reason`: its line is written when the build ends, also
-where it ends the process (`BuildExit.client`). -/
+/-- Builds in this process, as Lake does with the resident process off, for `reason`: its line is
+written when the build ends, also where it ends the process (`BuildExit.client`). -/
 def Run.buildHere (r : Run) (reason : String) (build : BaseIO UInt32) : BaseIO UInt32 := do
   let written ← IO.mkRef false
   let writeOnce (rc : Nat) : BaseIO Unit := do
@@ -264,24 +267,40 @@ def awaitGone (e : PodRecord) (ms : Nat) : BaseIO Bool := do
   return gone.isSome
 
 /--
-Whether entry `e`, whose processes have not exited, builds nothing, at two looks at its private
-record 500 ms apart: a process that ends a build says `idle` for a moment, once it has answered its
-client and freed what the build held, before it exits. With `idleOnly` the record must say `idle`;
-else any state but `building`, or no record, counts.
+Whether another process holds the workspace build lock `lockFile` (`Workspace.withBuildLock`). A
+missing file is a free lock: the probe opens it for reading, so it creates none.
+-/
+def buildLockHeld (lockFile : FilePath) : BaseIO Bool := do
+  let .ok h ← (IO.FS.Handle.mk lockFile .read).toBaseIO | return false
+  match ← h.tryLock.toBaseIO with
+  | .ok true => discard <| h.unlock.toBaseIO; return false
+  | .ok false => return true
+  | .error _ => return false
+
+/--
+Whether the process of entry `e` builds nothing at this look: its private record says `idle`, or with
+`idleOnly` false any state but `building`, and its workspace's build lock is free. A missing record
+proves nothing: a process builds on after its private files are gone.
+-/
+def buildsNothing (e : PodRecord) (idleOnly := false) : BaseIO Bool := do
+  let some rec ← readRecord? e.pfx | return false
+  unless (if idleOnly then rec.state == "idle" else rec.state != "building") do return false
+  return !(← buildLockHeld (buildLockFile (FilePath.mk e.workspace / defaultLakeDir)))
+
+/--
+Whether entry `e`, whose processes have not exited, builds nothing (`buildsNothing`) at two looks
+500 ms apart: a process that ends a build says `idle` for a moment, once it has answered its client
+and freed what the build held, before it exits.
 -/
 def stuck (e : PodRecord) (idleOnly := false) : BaseIO Bool := do
-  let quiet : BaseIO Bool := do
-    match ← readRecord? e.pfx with
-    | some rec => return if idleOnly then rec.state == "idle" else rec.state != "building"
-    | none => return !idleOnly
-  unless ← quiet do return false
+  unless ← buildsNothing e idleOnly do return false
   if ← awaitGone e 500 then return false
-  quiet
+  buildsNothing e idleOnly
 
 /--
 Waits, without `pod.lock`, until every process of `entries` has exited: a process that ends a build
-first. A process that has not exited within 5 s and builds nothing (`stuck`: it is stopped, or its
-start hangs) gets a checked `SIGKILL` of its group. `false` where one still runs 5 s after that.
+first. A process that has not exited within 5 s and builds nothing (`stuck`) gets a checked `SIGKILL`
+of its group. `false` where one still runs 5 s after that.
 -/
 def awaitExit (entries : Array PodRecord) : BaseIO Bool := do
   for e in entries do
@@ -326,7 +345,7 @@ def awaitReady (root : FilePath) (e : PodRecord) (sameKey : Bool) : BaseIO Unit 
 /--
 Waits, without `pod.lock`, up to 5 s for each idle victim that `SIGTERM` stopped to exit. A victim that
 runs on is read again: where its private record no longer says `idle` (it accepted a client before
-the stop), it keeps its slot, its entry is `admitted` again, and the client builds as today
+the stop), it keeps its slot, its entry is `admitted` again, and the client builds in its own process
 (`pod-busy`); where it says `idle` on (`stuck`), it gets a checked `SIGKILL` of its group. `none` where
 every victim has exited.
 -/
@@ -373,8 +392,10 @@ def reserve (ctx : Ctx) : IO Step := do
 
 /--
 Waits, without `pod.lock`, for this client's new process to publish its endpoint, then admits it. Where
-it does not by the reservation's deadline, or its shell ends first, the client retires the reservation,
-stops the start's group, frees the slot once every process of it has exited, and builds as today
+it does not by the reservation's deadline, or its shell ends first, or it does not answer the
+admission's `hello`, the client retires the reservation in the same hold of `pod.lock` as the
+admission, so that no other client starts a build in the process it then stops; it stops the start's
+group, frees the slot once every process of it has exited, and builds in its own process
 (`start-failed`).
 -/
 def finishStart (ctx : Ctx) (shell : StartShell) (e : PodRecord) : IO Route := do
@@ -387,9 +408,11 @@ def finishStart (ctx : Ctx) (shell : StartShell) (e : PodRecord) : IO Route := d
     if ready?.isSome || (← shell.exited) || (← IO.monoMsNow) ≥ e.deadline then break
     IO.sleep pollMs.toUInt32
     pollMs := min (pollMs * 2) 20
-  if let some rec := ready? then
-    if let some route ← withPodLock root (admit ctx e rec true) then return route
-  let e ← withPodLock root (retire root e none)
+  let (route?, e) ← withPodLock root do
+    if let some rec := ready? then
+      if let some route ← admit ctx e rec true then return (some route, e)
+    return (none, ← retire root e none)
+  if let some route := route? then return route
   -- The shell is this client's child until `exited` says so: its pid names nothing else
   unless ← shell.exited do shell.kill
   e.stop "9" (group := true)
@@ -425,15 +448,18 @@ def sameWorkspace (ctx : Ctx) (e : PodRecord) : IO Step := do
   match ← hello ctx rec with
   | .welcome conn pid => return .done (.resident conn pid rec.startTime e.pfx false)
   | .mismatch => return .awaitExit #[← retire root e (some "15")]
-  -- Its identity runs and holds its lock, but it does not answer (stopped)
-  | .noAnswer => return .awaitExit #[← retire root e (some "9")]
+  -- It runs and holds its lock but does not answer: a `SIGKILL` would end the build of another
+  -- client that it may run
+  | .noAnswer =>
+    let sig? := if (← buildsNothing e) then some "9" else none
+    return .awaitExit #[← retire root e sig?]
 
 /--
-The look at the pod registry under `pod.lock` (S8). A reservation before its deadline, an admitted
+The look at the pod registry under `pod.lock`. A reservation before its deadline, an admitted
 process that runs and a `retiring` entry whose processes run each occupy a slot. The slot of an entry
 whose processes have all exited is freed; an expired reservation, or an admitted process that has
 exited while its shell runs on, is retired first. Then the client uses its workspace's process, or
-reserves a free slot, or stops the processes idle longest, or builds as today (`pod-busy`).
+reserves a free slot, or stops the processes idle longest, or builds in its own process (`pod-busy`).
 -/
 def survey (ctx : Ctx) : IO Step := do
   let root := ctx.podRoot
@@ -479,20 +505,9 @@ def buildsHere (ctx : Ctx) (e : PodRecord) : BaseIO Bool := do
   return (← readRecord? e.pfx).any (·.state == "building")
 
 /--
-Whether another process holds the workspace build lock `lockFile` (`Workspace.withBuildLock`). A
-missing file is a free lock: the probe opens it for reading, so it creates none.
--/
-def buildLockHeld (lockFile : FilePath) : BaseIO Bool := do
-  let .ok h ← (IO.FS.Handle.mk lockFile .read).toBaseIO | return false
-  match ← h.tryLock.toBaseIO with
-  | .ok true => discard <| h.unlock.toBaseIO; return false
-  | .ok false => return true
-  | .error _ => return false
-
-/--
 Finds or starts the resident process of the client's workspace and key: the directory, the pod
 registry under `pod.lock`, the checks that a process is alive, the key, the connection and the
-handshake through `welcome`. `.here reason` where the client builds as today.
+handshake through `welcome`. `.here reason` where the client builds in its own process.
 -/
 def connect (settings : Settings) (opts : ClientOptions) (run : Run) : IO Route := do
   let some dir := run.dir? | return .here "dir-not-covered"
@@ -592,9 +607,11 @@ def reraise (pid status : Nat) : BaseIO Unit := do
     IO.sleep 2000
 
 /--
-The `lake build` client: sends the build to the resident process of its workspace and key, or
-builds as today with `buildHere` where a rule says so. `opts?` is what it reads of its command line,
-or why that does not parse. Appends its line to the client log.
+The `lake build` client: sends the build to the resident process of its workspace and key, or builds
+in its own process with `buildHere`: in Lake's check sandbox, with the process off, inside a resident
+build, or where it reaches no process (`Route.here`). `opts?` is what it reads of its command line, or
+why that does not parse. Appends its line to the client log (`Settings.logFile?`) where it has one, except in
+the sandbox.
 -/
 public def client (args : List String) (opts? : Except String ClientOptions) (buildHere : BaseIO UInt32) :
     BaseIO UInt32 := do
@@ -606,13 +623,12 @@ public def client (args : List String) (opts? : Except String ClientOptions) (bu
     | .error _ => (cwd?.map (·.toString)).getD ""
   let run : Run := {
     settings, args, atMs := ← wallMs, started := ← IO.monoMsNow, pid := ← selfPid
-    workspace
+    workspace, dir? := ← resolveDir settings.dir
   }
   unless settings.on do return ← run.buildHere "off" buildHere
   if (← IO.getEnv "LAKE_RESIDENT_SERVER").isSome then return ← run.buildHere "inside-resident" buildHere
   let .ok opts := opts? | run.buildHere "unreachable" buildHere
-  let mut run := {run with
-    dir? := ← resolveDir settings.dir, startTime? := (← procInfo? run.pid).map (·.startTime)}
+  let mut run := {run with startTime? := (← procInfo? run.pid).map (·.startTime)}
   for _ in [0:3] do
     match ← (connect settings opts run).toBaseIO with
     | .error _ => return ← run.buildHere "unreachable" buildHere

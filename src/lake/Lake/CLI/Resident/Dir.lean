@@ -739,9 +739,12 @@ public def appendLogLine (log : FilePath) (line : Json) : BaseIO Unit :=
     h.putStr (line.compress ++ "\n")
     h.flush).toBaseIO
 
-/-- The client log: `LAKE_RESIDENT_LOG`, else `clients.log` of the directory. -/
-public def Settings.logFile (s : Settings) (dir? : Option FilePath := none) : FilePath :=
-  s.log?.getD ((dir?.getD s.dir) / "clients.log")
+/--
+The client log: `LAKE_RESIDENT_LOG`, else `clients.log` of `dir?`, the directory where `resolveDir` accepted it. A
+directory that it refuses gets no line: another user may have made it and planted a link there.
+-/
+public def Settings.logFile? (s : Settings) (dir? : Option FilePath) : Option FilePath :=
+  s.log? <|> dir?.map (· / "clients.log")
 
 /-- The watch's fields of a build's line: its `watch` value (`off`, `unavailable`, `on`, or the reason of the build's
 fallback) and its counts of modules and keys. The `exit` frame carries them to the client. -/

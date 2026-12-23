@@ -17,6 +17,9 @@ source ../resident-lib.sh
 # `Lake.Env` Lake rejects: the process prints Lake's error and exits 1, with a fresh Lake's output) and `ownPid` (under
 # a preload whose `getpid()` gives 4242, the client's line names its real pid, and its builder is the process of the
 # record that names it).
+# `refusedDirLog`: with LAKE_RESIDENT_LOG unset, the default log `clients.log` lies in the private directory only where
+# the client accepts that directory; a link planted at it in a LAKE_RESIDENT_DIR of mode 0777 gets no line of a build
+# with the process on or off, nor of `lake comparator`, and a private LAKE_RESIDENT_DIR gets the line of a build.
 # A process's record reads `idle` only once the process has freed what its last build held, which it does after that
 # build's `exit` frame: before a client that must stop an idle process, and before a case edits a process's record, a
 # case waits for that (`wait_idle`). Before such an edit it also waits until `lake resident status --hash` reads `done`
@@ -542,6 +545,38 @@ done <<<"$lines"
 # Each line names a launch of its own
 test_exp "$(jq -r '.builderPid' <<<"$lines" | sort -u | wc -l)" = "$launches"
 cd "$WS"
+
+# --- refusedDirLog: a refused private directory gets no line ---
+
+echo "# refusedDirLog: with LAKE_RESIDENT_LOG unset, no line of a client, with the process on or off, or of lake comparator goes through a link at clients.log of a LAKE_RESIDENT_DIR of mode 0777; a private one gets its line"
+resident_new_dir refused
+chmod 0777 "$refused"
+leak=$WORK/leak.log
+: > "$leak"
+ln -s "$leak" "$refused/clients.log"
+leaked=
+rbuild -u LAKE_RESIDENT_LOG "LAKE_RESIDENT_DIR=$refused" -- LogLib; rshow
+test_exp "$RB_EXIT" = 0
+if [ -s "$leak" ]; then leaked+=" build"; : > "$leak"; fi
+rbuild -u LAKE_RESIDENT_LOG LAKE_RESIDENT=0 "LAKE_RESIDENT_DIR=$refused" -- LogLib; rshow
+test_exp "$RB_EXIT" = 0
+if [ -s "$leak" ]; then leaked+=" off"; : > "$leak"; fi
+cd "$WORK/sandbox"
+set +e
+env -u LAKE_RESIDENT_LOG "LAKE_RESIDENT_DIR=$refused" COMPARATOR_BWRAP="$RESIDENT_TEST_DIR/../fake-bwrap.sh" \
+  "$LAKE" comparator --config config.json > "$WORK/comparator-refused.out" 2>&1
+crc=$?
+set -e
+cd "$WS"
+cat "$WORK/comparator-refused.out"
+test_exp "$crc" = 0
+if [ -s "$leak" ]; then leaked+=" sandbox"; fi
+[ -z "$leaked" ] || fail "refusedDirLog: lines went through a link at clients.log of a refused LAKE_RESIDENT_DIR:$leaked"
+test_exp "$(ls -A "$refused")" = clients.log
+resident_new_dir accepted
+rbuild -u LAKE_RESIDENT_LOG LAKE_RESIDENT=0 "LAKE_RESIDENT_DIR=$accepted" -- LogLib; rshow
+test_exp "$RB_EXIT" = 0
+test_exp "$(jq -r --argjson p "$RB_PID" 'select(.clientPid == $p) | .reason' "$accepted/clients.log")" = off
 
 # --- unwritableLog: a client that cannot append its line builds unchanged and prints nothing about it ---
 

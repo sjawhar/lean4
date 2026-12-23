@@ -264,7 +264,8 @@ def runSandBoxed (spawnArgs : SandboxArgs) : M Unit := do
     throw <| .userError s!"Child exited with {ret}"
 
 /-- Runs a `lake build` in the sandbox and appends its `reason: sandbox` line to the client log
-outside it. With `--inadvisably-no-sandbox` no sandbox runs and the child writes its own line. -/
+outside it, where it has one (`Settings.logFile?`). With `--inadvisably-no-sandbox` no sandbox runs and
+the child writes its own line. -/
 def runSandBoxedBuild (spawnArgs : SandboxArgs) : M Unit := do
   match (← read).whichSandbox with
   | .noSandbox => runSandBoxed spawnArgs
@@ -278,15 +279,16 @@ def runSandBoxedBuild (spawnArgs : SandboxArgs) : M Unit := do
     let settings ← Lake.Resident.Settings.read
     unless settings.sandbox do
       let dir? ← Lake.Resident.resolveDir settings.dir
-      let projectDir ← getProjectDir
-      let ws := match ← (IO.FS.realPath projectDir).toBaseIO with
-        | .ok p => p.toString
-        | .error _ => projectDir.toString
-      Lake.Resident.appendLogLine (settings.logFile dir?) <| Lake.Resident.LogLine.toJson {
-        atMs, clientPid := ← Lake.Resident.selfPid, workspace := ws
-        args := spawnArgs.args.toList, handled := "local", builderPid
-        reason? := some "sandbox", exit := ret.toNat, ms
-      }
+      if let some log := settings.logFile? dir? then
+        let projectDir ← getProjectDir
+        let ws := match ← (IO.FS.realPath projectDir).toBaseIO with
+          | .ok p => p.toString
+          | .error _ => projectDir.toString
+        Lake.Resident.appendLogLine log <| Lake.Resident.LogLine.toJson {
+          atMs, clientPid := ← Lake.Resident.selfPid, workspace := ws
+          args := spawnArgs.args.toList, handled := "local", builderPid
+          reason? := some "sandbox", exit := ret.toNat, ms
+        }
     if ret != 0 then
       throw <| .userError s!"Child exited with {ret}"
 
