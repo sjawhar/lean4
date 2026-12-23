@@ -512,8 +512,9 @@ def baseline_writes(ch, full=False, names=None):
 
 def host_free(write, names=None):
     """A write `<kind> <path>` with the parts of its path that the toolchain and the host choose replaced: the content
-    hash in the name of a Lake cache artifact (`cache/artifacts/<hash>.<ext>`; another toolchain builds other bytes) by
-    the module output whose bytes it names in NAMES (`artifact_names`, e.g. `T.A.olean`), else by `<hash>`; the input
+    hash in the name of a Lake cache artifact (`cache/artifacts/<hash>.<ext>`; another toolchain builds other bytes), and
+    of its stat file (`cache/artifact-stats/<hash>.<ext>.stat`), by the module output whose bytes it names in NAMES
+    (`artifact_names`, e.g. `T.A.olean`), else by `<hash>`; the input
     hash in the name of a Lake cache mapping (`cache/outputs/<scope>/<hash>.json`; another toolchain hashes other inputs:
     the route Lake r24 of run lbp-l22-laketests-full-20261220t193357z-b4cd40 in the four cells
     setup-file-nobuild:F16:c1:rel.{lost,present}.lac-{u,f}.pac-t) by `<hash>`; and the target triple in the name of the
@@ -524,6 +525,11 @@ def host_free(write, names=None):
     if m:
         ext = m.group(2) or ''
         path = 'cache/artifacts/' + ((names or {}).get(m.group(1) + ext) or '<hash>' + ext)
+    # A cache entry's stat file (`entryStatFile`, our line) is named by the entry's name
+    m = re.fullmatch(r'cache/artifact-stats/([0-9a-f]{16})(\.[^/]*)?\.stat', path)
+    if m:
+        ext = m.group(2) or ''
+        path = 'cache/artifact-stats/' + ((names or {}).get(m.group(1) + ext) or '<hash>' + ext) + '.stat'
     path = re.sub(r'^(cache/outputs/[^/]+/)[0-9a-f]{16}(?=\.json$)', r'\1<hash>', path)
     path = re.sub(r'^(\.lake/[^/-]+)-[^/]+\.tar\.gz$', r'\1-<triple>.tar.gz', path)
     return f'{kind} {path}'
