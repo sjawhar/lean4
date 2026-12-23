@@ -35,9 +35,12 @@ export LAKE_REMOTE_EXEC_LAZY=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=t
   lazy_check cutoff "$tree" "$W/promote.parts" T.M
   test_cmd cmp "$before/open-A.olean" "$before/T.A.olean"
 
+  # A build on the service from the start, with no outage, writes the same records as the promotion did.
   make_promotion "$W/reference"
-  LAKE_CACHE_DIR="$W/reference-cache" build_at reference "$W/reference" T.M:elabArts
-  check_record_tree reference "$W/reference" "$W/reference-cache" index - "${inventory[@]}"
+  LAKE_REMOTE_EXEC_LAZY=0 LAKE_CACHE_DIR="$W/reference-cache" FAKE_CAS="$W/reference-cas" \
+    remote_build reference "$W/reference" T.M:elabArts
+  FAKE_CAS="$W/reference-cas" check_record_tree reference "$W/reference" "$W/reference-cache" index reference \
+    "${inventory[@]}"
   compare_record_trees promote "$tree" reference "$W/reference" "${inventory[@]}"
 )
 
