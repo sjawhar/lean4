@@ -778,6 +778,44 @@ EOF
   test_cmd test -e .lake/gen/G.lean
   ;;
 
+# Case 95 (SpeedLead's deep review, M1): the target `gen` writes G's source, .lake/gen/G.lean, with an import of T.Spare
+# it does not read, and the report removes it. As main's generators do (`buildFileUnlessUpToDate'`), it writes the file
+# again only when its inputs change, so an edit survives `verify`'s builds; but a generated source is not the
+# repository's, and the next generation restores the import. So G's proposal is `unverified`, never edited, while
+# T.Edit's is verified
+generated-edit)
+  base
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target gen pkg : FilePath := do
+  let out := pkg.dir / ".lake/gen/G.lean"
+  Job.async do
+    buildFileUnlessUpToDate' out (text := true) do
+      createParentDirs out
+      IO.FS.writeFile out "import T.Base\nimport T.Spare\ndef g : Nat := base\n"
+    return out
+lean_lib G where
+  srcDir := ".lake/gen"
+  roots := #[`G]
+  needs := #[gen]
+EOF
+  test_run build T G
+  test_cmd $FIX chunk chunk.json T.Base T.Edit T.Spare G
+  FIXTURE_SRC=.:.lake/gen test_cmd $FIX manifest manifest.json T.Edit,G T.Base T.Edit T.Spare G
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  test_cmd $FIX expect report.json findings 2 'T.Edit remove=T.Spare keep=Lean/*/*,T.Base/T.Base/read' \
+    'G remove=T.Spare keep=T.Base/T.Base/read'
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json T G
+  test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=verified' 'G remove=unverified' determinism=ok
+  test_cmd grep -F 'generated' verify.json
+  test_cmd grep -Fx 'import T.Spare' .lake/gen/G.lean
+  ;;
+
 # Case 94 (ReviewRoots R2): the library G's source is written by the target `gen`, which fails, and no root reaches G.
 # Under `--roots` the generator is never built: an unknown root is refused before it, and a run with the root T.Top
 # verifies T.Edit's removal and lists G, whose imports are unknown, as outside

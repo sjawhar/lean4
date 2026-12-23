@@ -166,9 +166,11 @@ def chunk_entry(mod):
 
 
 def header(mod):
-    """`isModule` and the effective imports of MODULE's header, as `Lean.Elab.HeaderSyntax.imports` makes them."""
+    """`isModule` and the effective imports of MODULE's header, as `Lean.Elab.HeaderSyntax.imports` makes them. Its
+    source is under the first directory of FIXTURE_SRC (`:`-separated, default `.`) that has it."""
     is_module, prelude, out = False, False, []
-    with open(os.path.join(os.environ.get('FIXTURE_SRC', '.'), *comps(mod)) + '.lean') as f:
+    paths = [os.path.join(d, *comps(mod)) + '.lean' for d in os.environ.get('FIXTURE_SRC', '.').split(':')]
+    with open(next((p for p in paths if os.path.exists(p)), paths[0])) as f:
         for line in f:
             words = line.split('--', 1)[0].split()
             if not words:
