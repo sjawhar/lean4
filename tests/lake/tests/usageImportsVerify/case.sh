@@ -778,6 +778,41 @@ EOF
   test_cmd test -e .lake/gen/G.lean
   ;;
 
+# Case 94 (ReviewRoots R2): the library G's source is written by the target `gen`, which fails, and no root reaches G.
+# Under `--roots` the generator is never built: an unknown root is refused before it, and a run with the root T.Top
+# verifies T.Edit's removal and lists G, whose imports are unknown, as outside
+roots-gen-outside)
+  base
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target gen pkg : FilePath := do
+  let _ := pkg
+  Job.async do
+    error "gen fails"
+lean_lib G where
+  srcDir := ".lake/gen"
+  roots := #[`G]
+  needs := #[gen]
+EOF
+  prepare T -- T.Base T.Edit T.Spare T.Top
+  graph ../$NAME.graph.json T.Top:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  printf '+T.Nope\n' > ../$NAME.roots
+  refused 'not a module of the workspace' --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd_fails test -e .lake/gen/G.lean
+  printf '+T.Top\n' > ../$NAME.roots
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  test_cmd grep -F '"module":["G"]' verify.json
+  test_cmd_fails test -e .lake/gen/G.lean
+  ;;
+
 # Case 35: a build step starts a watcher that rewrites a file right after `verify` reads it. Every process a build
 # leaves running is killed before the workspace is read, and a build that leaves one is refused
 late-watcher)
