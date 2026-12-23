@@ -123,27 +123,37 @@ test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
 # would have if such names held only the process ID and a counter, `<entry>.<pid>.0.tmp`, as two
 # Lake processes with the same ID (e.g., in two containers that share the cache) would. The process
 # is the resident Lake process that runs the build, which a `--no-build` of the same key starts
-# first, else `lake` (`../resident-pid.sh`). The cache is emptied after that `--no-build`, so that the
+# first, else `lake` (`../resident-pid.sh`), and the build's own log line must name it. The section
+# has private and pod directories of its own (`resident_setup`), so that no other test's `lake`
+# retires that process before the build. The cache is emptied after that `--no-build`, so that the
 # build below writes the entry into an empty cache, as without the resident process.
-mkdir -p cache4/artifacts
-mark=$(source ../../resident-lib.sh && log_mark)
-(LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out --no-build) > warm.out 2>&1 &
-warm=$!
-wait $warm || true
-builder=$(../../resident-pid.sh "$warm" "$mark")
-rm -rf cache4 && mkdir -p cache4/artifacts
-(sleep 2; LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out) > planted.out 2>&1 &
-pid=$!
-[ "$builder" != "$warm" ] || builder=$pid
-PLANTED="cache4/artifacts/$TEXT_ENTRY.$builder.0.tmp"
-echo planted > "$PLANTED"
-echo "\$ (sleep 2; lake build out) & # pid $pid, Lake $builder, with $PLANTED"
-rc=0
-wait $pid || rc=$?
-cat planted.out
-test_exp $rc = 0
-test_cmd grep -qx planted "$PLANTED"
-test_cmd cmp input.txt "cache4/artifacts/$TEXT_ENTRY"
+(
+  source ../../resident-lib.sh
+  resident_setup
+  mkdir -p cache4/artifacts
+  mark=$(log_mark)
+  (LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out --no-build) > warm.out 2>&1 &
+  warm=$!
+  wait $warm || true
+  builder=$(../../resident-pid.sh "$warm" "$mark")
+  rm -rf cache4 && mkdir -p cache4/artifacts
+  mark=$(log_mark)
+  (sleep 2; LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out) > planted.out 2>&1 &
+  pid=$!
+  [ "$builder" != "$warm" ] || builder=$pid
+  PLANTED="cache4/artifacts/$TEXT_ENTRY.$builder.0.tmp"
+  echo planted > "$PLANTED"
+  echo "\$ (sleep 2; lake build out) & # pid $pid, Lake $builder, with $PLANTED"
+  rc=0
+  wait $pid || rc=$?
+  cat planted.out
+  ran=$(../../resident-pid.sh "$pid" "$mark")
+  [ "$ran" = "$builder" ] ||
+    fail "the build ran in another Lake process than the planted name's: $ran, not $builder"
+  test_exp $rc = 0
+  test_cmd grep -qx planted "$PLANTED"
+  test_cmd cmp input.txt "cache4/artifacts/$TEXT_ENTRY"
+)
 
 # `lake cache unstage` writes each entry from the staging directory (here the module's archive),
 # also when the limit stops it

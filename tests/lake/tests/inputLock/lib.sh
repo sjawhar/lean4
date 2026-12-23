@@ -254,12 +254,14 @@ descendants() {
 
 # start_lake NAME ROOT ARG... -- runs `lake -v -d ROOT ARG...` in the background, with the
 # caller's environment (and `LD_PRELOAD=$LAKE_PRELOAD` if that is set), its standard output in
-# `NAME.out` and its standard error in `NAME.err`. Sets `PID_NAME`, the process ID of `lake`.
+# `NAME.out` and its standard error in `NAME.err`. Sets `PID_NAME`, the process ID of `lake`, and
+# `MARK_NAME`, the client log's size before it started (`log_mark` of `../resident-lib.sh`).
 start_lake() {
   local name=$1 root=$2 pid
   shift 2
   grep -qxF -- "$name" "$CASE_DIR/lakes.started" 2> /dev/null || echo "$name" >> "$CASE_DIR/lakes.started"
   echo "\$ lake -v -d $root $* &   # $name"
+  printf -v "MARK_$name" %s "$(source "$IL_DIR/../resident-lib.sh" && log_mark)"
   env ${LAKE_PRELOAD:+"LD_PRELOAD=$LAKE_PRELOAD"} "$LAKE" -v -d "$root" "$@" \
     > "$CASE_DIR/$name.out" 2> "$CASE_DIR/$name.err" &
   pid=$!
@@ -271,8 +273,8 @@ start_lake() {
 # builder NAME -- prints, while the build NAME runs, the process ID of the Lake process that runs
 # it: the resident Lake process that runs it, else the `lake` of `start_lake` (`../resident-pid.sh`)
 builder() {
-  local var="PID_$1"
-  "$IL_DIR/../resident-pid.sh" "${!var}"
+  local var="PID_$1" mark="MARK_$1"
+  "$IL_DIR/../resident-pid.sh" "${!var}" "${!mark}"
 }
 
 # show_lake NAME -- prints what the build NAME wrote, and puts both streams in `NAME.log`

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LINUX-2856, the streamed watch log (LAKE_RESIDENT_WATCH_LOG): a keep writes each candidate line of rule 9's read to a
+# The streamed watch log (LAKE_RESIDENT_WATCH_LOG): a keep writes each candidate line of the link record's read to a
 # pending file beside the log, `<log>.pending-<pid>-<startAt>` (the process's pid and its build's `startAt`), as the
 # read makes it, and its publish copies that file into the log, appends the build's object and removes the file.
 #
@@ -22,7 +22,7 @@
 # Lake (LAKE_RESIDENT=0) on one Lake cache with the artifact cache on: W.A's outputs in the first tree then have a third
 # link, which the second tree's Lake recorded, so the first tree's keep reads them as candidates, with names, and only
 # W.A's unit gives candidates, so that their order does not depend on the keep's chunks. With the process off
-# (LAKE_RESIDENT=0) or the watch unavailable, a case prints `SKIP:` and passes.
+# (LAKE_RESIDENT=0) a case has nothing to check and passes; off Linux, where the watch is unavailable, it prints `SKIP:`.
 ALL_CASES=(streamed stopped deadPending guard)
 if [ -z "${RESIDENT_WATCH_STREAM_CASE:-}" ]; then
   ./clean.sh
@@ -47,7 +47,7 @@ fi
 
 resident_setup
 if ! resident_on; then
-  echo "SKIP: residentWatchStream $CASE: the process is off"
+  echo "residentWatchStream $CASE: no resident process to stream from with the process off"
   exit 0
 fi
 PYTHON=${PYTHON:-python3}

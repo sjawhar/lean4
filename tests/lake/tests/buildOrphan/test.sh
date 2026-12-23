@@ -16,6 +16,8 @@ fi
 # test started (`../resident-pid.sh`).
 
 RPID="$PWD/../resident-pid.sh"
+RLIB="$PWD/../resident-lib.sh"
+client_log_mark() { (source "$RLIB" && log_mark); }
 
 mkdir -p work && cd work
 export LAKE_CACHE_DIR="$PWD/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -47,10 +49,11 @@ WAIT_GO="#eval show IO Unit from do
 
 # Kill Lake while `lean` compiles `P.X` from `X.v := 1` (held back until `$GO` exists)
 mkp t; setx t 1 "$WAIT_GO"
+mark_a=$(client_log_mark)
 "$LAKE" -d t build P.D P.E > a.log 2>&1 &
 lake_a=$!
 test_cmd wait_until test -f "$STARTED"
-builder_a=$("$RPID" "$lake_a")
+builder_a=$("$RPID" "$lake_a" "$mark_a")
 orphans=$(pgrep -P "$builder_a" -x lean || true)
 test_exp -n "$orphans"
 test_cmd kill -9 "$builder_a"

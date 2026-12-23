@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# The watch and the kept results of the resident process (S12 to S15): each watch row of the plan's state table and
-# each row of "Test rows" for S12 to S15. Each case builds a copy of a fixture package of this directory in the case's
-# resident process, against a fresh Lake's build (LAKE_RESIDENT=0) of a copy of the same tree made just before the
-# build where the row says so, and reads the client's log line (`watch`, `reusedModules`, `checkedModules`,
+# The watch and the kept results of the resident process: each case builds a copy of a fixture package of this directory
+# in the case's resident process, against a fresh Lake's build (LAKE_RESIDENT=0) of a copy of the same tree made just
+# before the build where the case says so, and reads the client's log line (`watch`, `reusedModules`, `checkedModules`,
 # `targetModules`, `refetchedKeys`, `keepStopped`) and the watch log (LAKE_RESIDENT_WATCH_LOG).
 #
 # RESIDENT_WATCH_CASES='<case> ...' runs only the named cases (default: every case). Each case runs alone, in a run of
@@ -86,6 +85,7 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   editDuringBuild newDuringKeep drainDuringStart
   ownWrites ownWritesCache ownWritesCacheNoRestore checkKeepsCompiled stampsWritten hashKeptNoLink outputsFile rehash
   verbosityChange
+  ignoredHoldVars
   wfailReplay partialWfail statusKept off statusPlace placeFixtures recordParse serviceLog serviceLink serviceDownUp
   nativeOutputRemoved outputDirOutside partialLink linkAfterElab ccChange bootstrapHeader nonModuleDep partialNeeds
   generatorImporter newImportNeeds importerLink generatorImporterPrecompiled dropImportNeeds inputAfterGenerator
@@ -1715,13 +1715,13 @@ retired_step() {
 }
 retired_seen() { [ "$(retired_step "$1" "$2")" != none ]; }
 
-# c-watch-gap's cases (1) and (3): with the walk held before its first watch, after the first build's read and keep,
-# another process removes W.C's `.olean`, rewrites W.A's trace in place, edits W.D's source, makes a new module W.Q
-# under W's glob, and, the artifact cache on and the service off, rewrites W.E's `.olean.hash`, none of which any event
-# shows. The background check finds W.C's and W.A's files changed, `W:modules`' result different and W.E's
-# `.olean.hash` changed against the identity that the keep recorded, and keeps none of their units, as its `end` line
-# gives; the next build checks W.C, W.A, W.D and W.E (W.E `checked`), builds W.Q, reuses Warn, and gives a fresh Lake's
-# modules, verdicts and outputs.
+# The window between the first build's keep and its walk's first watch: with the walk held before its first watch, after
+# the first build's read and keep, another process removes W.C's `.olean`, rewrites W.A's trace in place, edits W.D's
+# source, makes a new module W.Q under W's glob, and, the artifact cache on and the service off, rewrites W.E's
+# `.olean.hash`, none of which any event shows. The background check finds W.C's and W.A's files changed, `W:modules`'
+# result different and W.E's `.olean.hash` changed against the identity that the keep recorded, and keeps none of their
+# units, as its `end` line gives; the next build checks W.C, W.A, W.D and W.E (W.E `checked`), builds W.Q, reuses Warn,
+# and gives a fresh Lake's modules, verdicts and outputs.
 case_gapWindow() {
   local trace hash
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -3437,6 +3437,52 @@ case_ignoredResultVar() {
   warm LAKE_USAGE_CUTOFF=0 --
   against_fresh LAKE_USAGE_CUTOFF=1 --
   lw options 0
+}
+
+# The walk's holds that the key leaves out (LAKE_RESIDENT_WATCH_HOLD_RETIRED, LAKE_RESIDENT_WATCH_HOLD_NOTIFY) come from
+# the environment of the build whose end starts the walk: a client with neither starts the process, then a reload (`-R`)
+# by a client that sets both runs in that process, and the walk that its end starts holds after its first read of the
+# retired watches' events (a `retiredHeld` line, no `published` line, the status `setup`), then, released there,
+# publishes and holds before its notify (the status `checking`, no `check` line). With both files removed, a build with
+# neither, which loads again after the reload, runs in the same process as a fresh Lake's, and its walk holds nowhere.
+case_ignoredHoldVars() {
+  local starter
+  enter plain
+  warm --
+  starter=$BUILDER
+  wexp "client $RB_PID: newProcess" "$(rfield "$RB_PID" newProcess)" true
+  wb0 "LAKE_RESIDENT_WATCH_HOLD_RETIRED=$CASE_DIR/retired.go" "LAKE_RESIDENT_WATCH_HOLD_NOTIFY=$CASE_DIR/notify.go" \
+    -- -R
+  lw reload 0
+  if resident_on; then
+    wexp "client $RB_PID: newProcess" "$(rfield "$RB_PID" newProcess)" false
+    wexp "client $RB_PID: builder, against the process that the client with no hold started" "$BUILDER" "$starter"
+    RETIRED_FROM=$WB_FROM
+    poll 60 retired_seen retiredHeld 0 ||
+      wfail "no retiredHeld line within 60 s of client $RB_PID's reload, which set LAKE_RESIDENT_WATCH_HOLD_RETIRED"
+    sleep 1
+    wexp "the published line's droppedEvents with the walk held after its retired read" \
+      "$(retired_step published 0)" none
+    wexp "status's watch with the walk held after its retired read" "$(watch_value)" setup
+    touch "$CASE_DIR/retired.go"
+    watch_phase checking on
+    poll 10 published_since || wfail "no published line of a walk after client $RB_PID's build"
+    sleep 1
+    wexp "check lines after client $RB_PID's build, with the walk's task held before its notify" \
+      "$(tail -c +$((WB_FROM + 1)) "$LAKE_RESIDENT_WATCH_LOG" | jq -s 'map(select(.kind == "check")) | length')" 0
+    wexp "status's watch with the walk's task held before its notify" "$(watch_value)" checking
+    touch "$CASE_DIR/notify.go"
+    wait_watch_on
+  fi
+  rm -f "$CASE_DIR/retired.go" "$CASE_DIR/notify.go"
+  against_fresh --
+  lw reload 0
+  wait_watch_on
+  resident_on || return 0
+  wexp "client $RB_PID: builder, against the process that the client with no hold started" "$BUILDER" "$starter"
+  RETIRED_FROM=$WB_FROM
+  wexp "the retiredHeld line's droppedEvents after client $RB_PID's build, which set no hold" \
+    "$(retired_step retiredHeld 0)" none
 }
 
 # ============================================================================================================

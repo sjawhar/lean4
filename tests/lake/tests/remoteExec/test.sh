@@ -104,6 +104,9 @@ def on(p):
     return (s.st_dev, s.st_ino) == (f.st_dev, f.st_ino)
 print(sum(1 for n in os.listdir(d) if on(os.path.join(d, n))))' "$1" "$2"
 }
+# client_log_mark: the client log's size (`log_mark` of `../resident-lib.sh`), taken before a `lake` starts, for
+# `../resident-pid.sh`
+client_log_mark() { (source "$TEST_DIR/../resident-lib.sh" && log_mark); }
 # results FILE: the `result` of each line of a LAKE_REMOTE_EXEC_LOG file, counted, e.g. `cached 2 local 3`
 results() {
   "$PYTHON" -c 'import collections,json,sys
@@ -548,6 +551,7 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
 (
   cd "$WORK/termed-write"
   trap 'touch "$WORK/termedw.go"' EXIT
+  mark=$(client_log_mark)
   FAKE_SLOW_WRITE=lib/lean/Rx/A.olean FAKE_SLOW_WRITE_GO="$WORK/termedw.go" FAKE_PIDFILE="$WORK/termedw.pid" \
     FAKE_EXIT_LOG="$WORK/termedw.exits" LAKE_REMOTE_EXEC=grpc://fake:1 \
     setsid "$LAKE" build Rx >"$WORK/termedw.out" 2>&1 &
@@ -571,7 +575,7 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
   fi
   pgid=$(ps -o pgid= -p "$lake_pid" | tr -d ' ')
   test_exp "$pgid" = "$lake_pid" -a "$pgid" != "$(ps -o pgid= -p $$ | tr -d ' ')"
-  builder=$("$TEST_DIR/../resident-pid.sh" "$lake_pid")
+  builder=$("$TEST_DIR/../resident-pid.sh" "$lake_pid" "$mark")
   bgid=$(ps -o pgid= -p "$builder" | tr -d ' ')
   rc=0; kill -TERM -- "-$pgid" $([ "$bgid" = "$pgid" ] || echo "-$bgid"); wait "$lake_pid" || rc=$?
   test_exp "$rc" = 143
@@ -627,6 +631,7 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
 (
   cd "$WORK/late"
   trap 'touch "$WORK/late.go"' EXIT
+  mark=$(client_log_mark)
   FAKE_SLOW_WRITE=lib/lean/Rx/A.olean FAKE_SLOW_WRITE_GO="$WORK/late.go" FAKE_PIDFILE="$WORK/late.pid" \
     LAKE_REMOTE_EXEC=grpc://fake:1 "$LAKE" build Rx >"$WORK/late1.out" 2>&1 &
   lake_pid=$!
@@ -645,7 +650,7 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
     kill -9 "$lake_pid"; wait "$lake_pid" || true
     exit 0
   fi
-  builder=$("$TEST_DIR/../resident-pid.sh" "$lake_pid")
+  builder=$("$TEST_DIR/../resident-pid.sh" "$lake_pid" "$mark")
   kill -9 "$builder"; wait "$lake_pid" || true
   test_cmd_fails lock_free .lake/build.lock
   new_a='/-! A leaf module, changed again. -/\n\ndef a := 3\n'

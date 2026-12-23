@@ -19,6 +19,8 @@ fi
 
 STUB="$PWD/stub.sh"
 RPID="$PWD/../resident-pid.sh"
+RLIB="$PWD/../resident-lib.sh"
+client_log_mark() { (source "$RLIB" && log_mark); }
 mkdir -p work && cd work
 export LAKE_ARTIFACT_CACHE=false
 unset LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE LAKE_KEPT_CHECKER_TIMEOUT STUB_MODE STUB_VERDICTS
@@ -739,6 +741,7 @@ seta t50 2
 export STUB_LOG="$PWD/t50.log"
 # Lake runs under a script (`bash -c`), as a caller's would: Lake dies by the signal, and so the
 # script stops too rather than running on after it (`t50.after`)
+mark=$(client_log_mark)
 set -m
 LAKE_KEPT_CHECKER="$STUB" STUB_MODE=mute-once \
   bash -c '"$1" -d t50 build P > t50.out 2>&1; echo "Lake exited $?" > t50.after' t50 "$LAKE" &
@@ -747,7 +750,7 @@ set +m
 # (the stub stops answering at its first request, whichever candidate that is)
 for _ in $(seq 3000); do [ -s t50.log ] && break; sleep 0.1; done
 test_exp -s t50.log
-lake_builder=$("$RPID" "$(pgrep -P "$script_pid")")
+lake_builder=$("$RPID" "$(pgrep -P "$script_pid")" "$mark")
 lake_group=$(ps -o pgid= -p "$lake_builder" | tr -d ' ')
 test_cmd kill -INT -- "-$script_pid" $([ "$lake_group" = "$script_pid" ] || echo "-$lake_group")
 if wait "$script_pid"; then rc=0; else rc=$?; fi
@@ -770,13 +773,14 @@ mkp t51
 test_run -d t51 build P
 seta t51 2
 export STUB_LOG="$PWD/t51.log"
+mark=$(client_log_mark)
 set -m
 LAKE_KEPT_CHECKER="$STUB" STUB_MODE=mute-once "$LAKE" -d t51 build P > t51.out 2>&1 &
 lake_pid=$!
 set +m
 for _ in $(seq 3000); do [ -s t51.log ] && break; sleep 0.1; done
 test_exp -s t51.log
-lake_builder=$("$RPID" "$lake_pid")
+lake_builder=$("$RPID" "$lake_pid" "$mark")
 lake_group=$(ps -o pgid= -p "$lake_builder" | tr -d ' ')
 test_cmd kill -TERM -- "-$lake_pid" $([ "$lake_group" = "$lake_pid" ] || echo "-$lake_group")
 if wait "$lake_pid"; then rc=0; else rc=$?; fi

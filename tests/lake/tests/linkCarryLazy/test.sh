@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# LINUX-2856, rule 9's moved check (S18): each Lake build runs the link record's check once, at its first act that can
-# change a name in a directory under a package's build directory or the Lake cache, and that act waits for it; a build
-# that makes no such act runs no check and writes nothing of the record. Each case is a row of the plan's state table
-# that names linkCarryLazy. The run takes the process's mode from its environment (`resident_on`): with LAKE_RESIDENT=0
-# every build runs with the process off; else the build that a row is about runs in its tree's resident process.
+# The check of a tree's link record: each Lake build runs it once, at its first act that can change a name in a
+# directory under a package's build directory or the Lake cache, and that act waits for it; a build that makes no such
+# act runs no check and writes nothing of the record. The run takes the process's mode from its environment
+# (`resident_on`): with LAKE_RESIDENT=0 every build runs with the process off; else the build that a case is about runs
+# in its tree's resident process.
 #
 # - lazyNoAct: a no-change build of a tree whose record holds stamp lines runs no check and writes nothing of the record.
 # - lazyRebuild: the second tree rebuilds an edited module; the check runs at `buildAction` and carries the directory.
@@ -19,7 +19,7 @@
 # The shapes these cases read:
 # - LAKE_LINK_CARRY_LOG: one line for each build, with the process off and on, `{"check": <bool>, "trigger": <name or
 #   null>, "carryNs": <n>, "names": <n>}`.
-# - Rule 9's link record of a tree, `<LAKE_CACHE_DIR>/links/<key>.jsonl` (a header line, then `{"p", "d", "i", "pd",
+# - The link record of a tree, `<LAKE_CACHE_DIR>/links/<key>.jsonl` (a header line, then `{"p", "d", "i", "pd",
 #   "pi", "c", "f"}` for each recorded name) and `<key>.dirs.jsonl` (a header line, then `{"dir", "d", "i", "c", "f",
 #   "k"}` for each stamped directory), `<key>` the first 32 hexadecimal digits of the SHA-256 of the real path of the
 #   workspace's root.
@@ -30,7 +30,7 @@
 # LINK_CARRY_LAZY_CASES='<case> ...' runs only the named cases (default: every case). Each case runs alone, in a run of
 # this script of its own (LINK_CARRY_LAZY_CASE=<case>), and the test fails after the last one where any failed. A
 # failed assertion prints a `CARRY-FAIL:` line and fails its case at the case's end, so that a run shows each one. Each
-# case keeps the carry log lines of the build that its row is about in `produced.<case>.<off|on>.carry.jsonl`, and prints
+# case keeps the carry log lines of the build that it is about in `produced.<case>.<off|on>.carry.jsonl`, and prints
 # each as `carry-line <case> <off|on> <line>`, since a test run outside the tree keeps only its output.
 ALL_CASES=(lazyNoAct lazyRebuild lazyStaleRestore lazyResidentWriter lazyUserWrite lazyOneCheck lazyStampWrite
   lazyRecache lazyBuildArchive lazyPackLtar)

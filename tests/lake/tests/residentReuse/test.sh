@@ -193,7 +193,7 @@ release_held() {
 
 new_case noChange
 export LAKE_RESIDENT_WATCH=0
-# The second build's job lines and outputs are a fresh Lake's (compare.py)
+# The second build's job lines and outputs are those of a new resident process's first build (compare.py)
 prime P
 compare_build 0 P
 build_in "$LIVE" countProbe
