@@ -48,7 +48,8 @@ SLICED_CASES+=" tk_cov_erase_hit tk_cov_erase_other tk_cov_simpa_hit tk_cov_simp
   tk_cov_simp_set_whole tk_cov_lia_hit tk_cov_lia_other tk_cov_cutsat_hit tk_cov_cutsat_other tk_cov_grind_erase_hit
   tk_cov_grind_erase_other tk_cov_grind_erasecases_hit tk_cov_grind_erasecases_other tk_cov_grind_funcc_hit
   tk_cov_grind_funcc_other tk_cov_grind_ext_hit tk_cov_grind_ext_other tk_cov_bvdecide_trace_hit
-  tk_cov_bvdecide_trace_other tk_cov_grind_trace_whole"
+  tk_cov_bvdecide_trace_other tk_cov_grind_trace_whole
+  tk_cov_grind_field_callback tk_cov_bvcheck_hit tk_cov_bvcheck_other tk_cov_grind_seq_whole"
 # c-index (6), SIFT: each key's keep case with that key in the release's default set, the setting empty, and a keep
 # stored without it (`tk_dflt_*` in treekeys.sh)
 SLICED_CASES+=" tk_dflt_simp tk_dflt_grind tk_dflt_inst tk_dflt_empty tk_dflt_stored tk_dflt_body tk_dflt_body_empty"
