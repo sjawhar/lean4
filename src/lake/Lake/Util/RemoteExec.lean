@@ -372,8 +372,8 @@ public def call (cfg : ClientConfig) (method : String) (params : Json) (deadline
         if now ≥ deadline then
           let mine ← conn.pending.atomically (modifyGet fun m => (m.contains id, m.erase id))
           if mine then
-            promise.resolve (.error {code := .timeout,
-              message := s!"the build service did not answer within {ms / 1000} s"})
+            let msg := s!"the build service did not answer within {ms / 1000} s"
+            promise.resolve (.error {code := .timeout, message := msg})
           return
         IO.sleep (min 100 (deadline - now)).toUInt32
   let line := (Json.mkObj [("id", id), ("method", method), ("params", params)]).compress
