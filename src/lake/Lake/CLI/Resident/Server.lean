@@ -1087,6 +1087,10 @@ structure LoadBefore where
   readOnly : Array (FilePath × Option FileId)
   files : Array (String × Option FileId)
   git : Array (String × Array (FilePath × Option FileId))
+  /-- The root's manifest was missing while a package overrides file or a `--packages` file named a package, or could
+  not be read: the load then updates the dependencies and reads neither (`loadWorkspace`), while the next load reads
+  the manifest that it writes and applies them. -/
+  overridesUnread : Bool
 
 /-- Whether the inputs that the load only reads, read again by their paths, are as they were before the load began
 (`LoadBefore`), one that was missing then missing still, and whether each of `files`, taken after the load, and the
@@ -1145,12 +1149,20 @@ def Server.loadBefore (st : Server) (opts : BuildOptions) : BaseIO LoadBefore :=
     let state ← snapshot (← gitStateFiles (FilePath.mk key))
     if let some (_, some _) := state[0]? then git := git.push (key, state)
   let ids ← files.mapM fun f => return (← realKey f, ← fileId? f)
-  return {readOnly, files := ids, git}
+  let overridesUnread ← do
+    if (← fileId? (wsDir / defaultManifestFile)).isSome then pure false
+    else (#[overrides] ++ opts.packagesFiles).anyM fun f => do
+      match ← (Manifest.tryLoadEntries f).toBaseIO with
+      | .ok entries => return !entries.isEmpty
+      | .error _ => return true
+  return {readOnly, files := ids, git, overridesUnread}
 
 /-- Keeps `ws`, which this build loaded, with the inputs of its load, unless one changed after the load began
 (`LoadBefore.unchanged`): the workspace could hold what the load read before the change, while the identities that the
-next build compares are those after it. The compiled configurations, which the load itself writes, are not compared. -/
+next build compares are those after it; and unless the load read no overrides that the next load applies
+(`LoadBefore.overridesUnread`). The compiled configurations, which the load itself writes, are not compared. -/
 def Server.keep (st : Server) (ws : Workspace) (opts : BuildOptions) (before : LoadBefore) : BaseIO Unit := do
+  if before.overridesUnread then return
   let inputs ← snapshot (loadInputFiles ws opts)
   let git ← gitStates ws
   unless ← before.unchanged inputs git do return

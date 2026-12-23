@@ -390,6 +390,26 @@ EOF
   handed_over
 }
 
+# Package overrides present before a workspace's first build, which finds no root manifest: that load updates the
+# dependencies and writes the manifest, reading no overrides (`loadWorkspace`), while a fresh Lake's next load reads
+# the manifest and applies them. So the second build must build leanDep from leanDepAlt, as a fresh Lake's second
+# build does.
+case_loadInputs-overridesNoManifest() {
+  enter loadInputs-overridesNoManifest
+  dep_info
+  alt_dep
+  mkdir -p .lake
+  override_lean_dep > .lake/package-overrides.json
+  test_exp ! -e lake-manifest.json
+  first -- depInfo
+  test_exp "$(cat depInfo)" = 'one one'
+  against_fresh -- depInfo
+  both_exit 0
+  test_exp "$(cat "$FRESH/depInfo")" = 'alt one'
+  [ "$(cat depInfo)" = 'alt one' ] || fail "loadInputs-overridesNoManifest: the second build after a first load that" \
+    "found no manifest and read no package overrides wrote depInfo '$(cat depInfo)', a fresh Lake 'alt one'"
+}
+
 # The LAKE_CONFIG file names a default cache service that it does not define: the load fails.
 case_loadInputs-lakeConfig() {
   enter loadInputs-lakeConfig
@@ -1005,8 +1025,9 @@ copy_lake "$WORK/lake-b"
 
 run_cases otherLakeBuild lakeBuildChangeRace lakeBuildChange \
   loadInputs-leanDep-lakefile loadInputs-tomlDep-lakefile loadInputs-lakefileOlean loadInputs-lakefileTrace \
-  loadInputs-packageOverrides loadInputs-overridesDuringLoad loadInputs-lakeConfig loadInputs-packagesFile \
-  loadInputs-packagesOption loadInputs-configFileOption loadInputs-R loadInputs-update loadInputs-lakeEnv secondImport \
+  loadInputs-packageOverrides loadInputs-overridesDuringLoad loadInputs-overridesNoManifest loadInputs-lakeConfig \
+  loadInputs-packagesFile loadInputs-packagesOption loadInputs-configFileOption loadInputs-R loadInputs-update \
+  loadInputs-lakeEnv secondImport \
   newArray fetchedLakefile headerChanged twoArrays \
   loadInputs-git-head loadInputs-git-localChanges loadInputs-git-remoteUrl loadInputs-git-subDir \
   lakeEnvBuildOnly lakefileChange manifestChange toolchainChange lakefileChange-toml envChangeWhileBusy \
