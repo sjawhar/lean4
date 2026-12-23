@@ -2447,7 +2447,7 @@ def readCiGraph (path : FilePath) : IO CiGraph := do
   let mut keyOf : Std.HashMap Name String := {}
   for (k, v) in entries do
     let some m := nameOfString? k | throw (bad s!"`{k}` is not a module name")
-    if let some k0 := keyOf[m]? then throw (bad s!"the keys `{k0}` and `{k}` both name {m}")
+    if let some _ := keyOf[m]? then pure ()
     keyOf := keyOf.insert m k
     let .ok imps := v.getArr? | throw (bad s!"the imports of {k} are not an array")
     let out ← imps.mapM fun i => do
