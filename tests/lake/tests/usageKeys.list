@@ -35,6 +35,8 @@ simp usageCutoffTreeKeys tk_simp_noindex control
 simp usageCutoffTreeKeys tk_simp_prio control
 simp usageCutoffTreeKeys tk_simp_rev control
 simp usageCutoffTreeKeys tk_simp_unrev control
+simp usageCutoffTreeKeys tk_simp_conv pair
+simp usageCutoffTreeKeys tk_simp_conv_fwd pair
 simp usageCutoffTreeKeys tk_simp_deep control
 simp usageCutoffTreeKeys tk_simp_alias control
 simp usageCutoffTreeKeys tk_simp_eta control
@@ -187,6 +189,8 @@ inst usageCutoffRemovalControls tk_rr_bykey_off control
 simp usageCutoffRemovalControls tk_rr_erased_off control
 simp usageCutoffRemovalControls tk_rr_unfold_off control
 simp usageCutoffRemovalControls tk_rr_letunfold_off control
+simp usageCutoffRemovalControls tk_rm_rule_simp_conv_fwd control
+simp usageCutoffRemovalControls tk_rm_rule_simp_conv control
 # What the usage cutoff stores (usageCutoffKeyOffKeep): a kept B's state-0 outputs planted over its state-1 ones must
 # fail the comparisons; a keep made with every key on is not served once B's key is off, in the same tree and in a
 # new tree through the artifact cache
