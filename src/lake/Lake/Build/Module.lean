@@ -191,10 +191,12 @@ the source's identity and link count without a stat of its own.
 public builtin_initialize sourceStatHook : IO.Ref (Option (BuildKey → IO.FS.Metadata → BaseIO Unit)) ← IO.mkRef none
 
 /--
-Set by the resident process for each of its builds that keeps results, unset outside it: `Module.stampOutputFiles`
-gives it, for a module whose outputs it stat'ed (each, and with `hashFiles` each `.hash`), the module's key, whether it
-stat'ed the `.hash` files, and each file that had more links than Lake makes for it, with its metadata and Lake's
-count: an output 2 (its cache entry's link), a `.hash` file 1.
+Set by the resident process for each of its builds that keeps results, unset outside it: `Module.noteOutputLinks` gives
+it, for a module whose outputs Lake stat'ed (each, and with `hashFiles` each `.hash`) and checked to be their cache
+entries (the same device and inode), the module's key, whether it stat'ed the `.hash` files, and each file that had
+more links than Lake makes for it, with its metadata and Lake's count: an output 2 (its cache entry's link), a `.hash`
+file 1. A module whose outputs matched their outputs stamp gives no record: Lake did not compare them with their
+entries.
 -/
 public builtin_initialize outputStatHook :
     IO.Ref (Option (BuildKey → Bool → Array (FilePath × IO.FS.Metadata × UInt64) → BaseIO Unit)) ← IO.mkRef none
@@ -1074,10 +1076,11 @@ def removeOutputFile (file : FilePath) : IO PUnit := do
   clearFileHash file
 
 /--
-Remove all existing artifacts produced by a Lean build of the module, and their `.hash` files, after rule 9's check
-(`linkCarryCheck`). Lake owns the usage-cutoff record paths (the pack `.usepack`, and the `.usage`, `.resolved` and
-`.usekey` of the layout before packs, `Lake.UsagePack`) and removes them also with the cutoff off, so that a rebuild
-never leaves an earlier build's records beside its outputs, or saves them to the cache with them (`cacheUsageRecords`).
+Remove all existing artifacts produced by a Lean build of the module, and their `.hash` files, after the link record's
+check (`linkCarryCheck`). Lake owns the usage-cutoff record paths (the pack `.usepack`, and the `.usage`, `.resolved`
+and `.usekey` of the layout before packs, `Lake.UsagePack`) and removes them also with the cutoff off, so that a
+rebuild never leaves an earlier build's records beside its outputs, or saves them to the cache with them
+(`cacheUsageRecords`).
 -/
 public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
   linkCarryCheck "Module.clearOutputArtifacts"
@@ -3658,13 +3661,15 @@ def ModuleOutputDescrs.isComputed (descrs : ModuleOutputDescrs) (isModule skipIR
 /--
 The outputs stamp (`Module.outputsStampFile`) of the module's outputs that `descrs` describes, as
 their files in the build directory are now (each file's device, inode, size and modification time),
-and each file's description, path and metadata; or none if `ok` rejects a file or a file cannot be
-read. With `hashFiles`, the stamp also records each output's `.hash` file, which
-`Module.computeArtifacts` reads, with its status-change time too.
+each file's description, path and metadata, and the files that have more links than Lake makes for
+them if each output is its cache entry, with Lake's count (`Module.noteOutputLinks`); or none if
+`ok` rejects a file or a file cannot be read. With `hashFiles`, the stamp also records each output's
+`.hash` file, which `Module.computeArtifacts` reads, with its status-change time too.
 -/
 def Module.stampOutputFiles (mod : Module) (descrs : ModuleOutputDescrs)
     (ok : ArtifactDescr → IO.FS.Metadata → JobM Bool) (hashFiles := false) :
-    JobM (Option (String × Array (ArtifactDescr × FilePath × IO.FS.Metadata))) := do
+    JobM (Option (String × Array (ArtifactDescr × FilePath × IO.FS.Metadata) ×
+      Array (FilePath × IO.FS.Metadata × UInt64))) := do
   let mut stamp := ""
   let mut files := #[]
   -- The files that have more links than Lake makes for them, for the resident process's `linked` marks
@@ -3681,8 +3686,15 @@ def Module.stampOutputFiles (mod : Module) (descrs : ModuleOutputDescrs)
       stamp := stamp ++ s!"{descr.relPath}.hash {h.device} {h.inode} {h.byteSize} {h.modified.sec} \
         {h.modified.nsec} {h.statusChanged.sec} {h.statusChanged.nsec}\n"
     files := files.push (descr, path, m)
+  return some (stamp, files, linked)
+
+/--
+Gives the resident process (`outputStatHook`) the files `linked` of the module's outputs
+(`Module.stampOutputFiles`), once each output is checked to be its cache entry.
+-/
+def Module.noteOutputLinks (mod : Module) (hashFiles : Bool) (linked : Array (FilePath × IO.FS.Metadata × UInt64)) :
+    BaseIO Unit := do
   if let some note ← outputStatHook.get then note mod.key hashFiles linked
-  return some (stamp, files)
 
 /--
 Whether the `.hash` files of the outputs `files` (`Module.stampOutputFiles`), which
@@ -3755,7 +3767,8 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
   -- Outputs that a kept-module check accepted take the full path, which applies the supersede rule to them
   if descrs.keptFrom?.isSome then return none
   let stamp? ← (← getStamps).find? mod.outputsStampFile mod.name.toString
-  let some (now, files) ← mod.stampOutputFiles descrs (fun _ m => pure (m.numLinks ≥ 2)) hashFiles | return none
+  let some (now, files, linked) ← mod.stampOutputFiles descrs (fun _ m => pure (m.numLinks ≥ 2)) hashFiles
+    | return none
   let cache ← getLakeCache
   unless (← (cache.outputsFile mod.pkg.cacheScope inputHash).pathExists) do return none
   let restamp := stamp? != some now
@@ -3770,6 +3783,8 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
   if restamp then
     unless (← getNoBuild) do
       setStamp mod.outputsStampFile mod.name.toString now
+    -- Only here are the files checked to be their cache entries: a matching stamp gives no record
+    mod.noteOutputLinks hashFiles linked
   -- The trace is current (checked above), so this replays its log
   discard <| savedTrace.replayCachedIfUpToDate inputHash
   let arts := (mod.outputArtifacts descrs fun i => files[i]?.map (·.2.2.modified) |>.getD default).1
@@ -3798,8 +3813,9 @@ def Module.stampOutputDescrs (mod : Module) (descrs : ModuleOutputDescrs) (hashF
   if hashFiles then
     for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
       linkCacheEntry cache descr path
-  let some (stamp, files) ← mod.stampOutputFiles descrs (fun descr m => isCacheEntry cache descr m) hashFiles
+  let some (stamp, files, linked) ← mod.stampOutputFiles descrs (fun descr m => isCacheEntry cache descr m) hashFiles
     | return
+  mod.noteOutputLinks hashFiles linked
   if hashFiles then
     unless (← hashFilesHold files) do return
   setStamp mod.outputsStampFile mod.name.toString stamp

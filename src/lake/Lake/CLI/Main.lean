@@ -560,8 +560,8 @@ def endpointDeprecation : String :=
    "configuring the cache service via environment variables is deprecated; use --service instead"
 
 /--
-The link record's start of a `lake cache` command that links (rule 9, "The carry"): the tree is `--dir`'s, on the Lake
-cache of the command's environment, else the tree's own, and the carry's check comes before the command's first link.
+The link record's start of a `lake cache` command that links: the tree is `--dir`'s, on the Lake cache of the command's
+environment, else the tree's own, and the carry's check comes before the command's first link.
 Where the environment cannot be computed, no tree is set, the check stores an empty carry and the command's flush
 (`withLinkFlush`) writes nothing.
 -/

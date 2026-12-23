@@ -11,7 +11,7 @@ import Init.Data.String.Legacy
 import Init.Data.String.TakeDrop
 import Init.Data.String.Search
 
-/-! # The resident process's reading of the pod's memory (S9)
+/-! # The resident process's reading of the pod's memory
 
 Legion's memory guard reads `AnonPages` of `/proc/meminfo` and the cgroup's limit at each reading,
 and acts at its line, a percent of the limit (`memoryguard.go`, `Guard.sample`). The resident process

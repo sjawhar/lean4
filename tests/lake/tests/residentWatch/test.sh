@@ -97,6 +97,7 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   symlinkSource symlinkDir symlinkRetarget symlinkNewModule symlinkOutsideGlob noDtypeWalk listingTypes aliasedRoots
   hardLinkSource hardLinkLater hardLinkOutput hardLinkTrace
   hardLinkExeTrace hardLinkOutputNoCache hardLinkLib linkRecordShared cpAlCopy linkRecordStale linkRecordRevived
+  outputLinkNotEntry
   linkRecordTorn linkRecordOlder linkRecordRewrite linkRecordWaiter linkRecordSource linkCarryRebuild linkCarryCacheOff
   linkCarryNativeOnly linkCarryBroken linkCarryUnstamped linkCarryEarlyWrite linkCarryInterleave linkCarryCompact
   linkCarryIdle ignoredResultVar ignoredReportVar serviceDownUpNative outputRemovedDuringBuild sameOutputFields)
@@ -4337,6 +4338,29 @@ case_hardLinkOutputNoCache() {
   warm --
   hard_linked_output "$(olean W.A)"
   wmod W.A dirty linked
+}
+
+# The artifact cache on: with no process running, W.A's cache entry is replaced by a copy (its mapping kept) and its
+# `.olean` gets a second link outside, so that the `.olean` has two links and is not its entry. Its outputs stamp still
+# matches, so a new process's build reuses W.A without comparing the `.olean` with its entry; a change in place through
+# the outside link makes the next build check W.A (`linked`), as a fresh Lake, whose stamp no longer matches, does.
+case_outputLinkNotEntry() {
+  local olean entry
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  enter plain
+  warm --
+  restart_process
+  olean=$(olean W.A)
+  entry=$LAKE_CACHE_DIR/artifacts/$(cat "$olean.hash").olean
+  test_exp "$(stat -c %i "$entry")" = "$(stat -c %i "$olean")"
+  cp -p "$entry" "$entry.copy"
+  mv "$entry.copy" "$entry"
+  mkdir -p "$CASE_DIR/outside"
+  ln "$olean" "$CASE_DIR/outside/A.olean"
+  wb0 --
+  wait_watch_on
+  append_byte "$CASE_DIR/outside/A.olean"
+  against_fresh --first 'wmod W.A dirty linked' --
 }
 
 # A library's `.a` and `.so`, each with a second link made before the keep: their keys are `linked`.

@@ -46,7 +46,7 @@ public inductive BuildExit where
   /-- It ends the process. -/
   | process
   /-- It runs `beforeExit` with the exit code, then ends the process: a `lake build` client that
-  builds as today, which writes its log line first. -/
+  builds in its own process, not in a resident process, which writes its log line first. -/
   | client (beforeExit : UInt8 → BaseIO Unit)
   /-- A build of the resident Lake process (`lake resident serve`) runs: it ends that build alone.
   `stderr` is the client's standard error, which the children Lake starts with Lake's own standard

@@ -954,9 +954,9 @@ def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO
   return result.failures.size > 0 && result.failures.size == (← bctx.remoteStats.get).unavailableFailures
 
 /--
-The test setting `LAKE_LINK_CARRY_LOG`: appends one line for the build whose flush gave `flushed`, with whether rule 9's
-check ran in it, the act that ran it, the check's time and the count of names that the flush took. A failed write
-changes nothing else.
+The test setting `LAKE_LINK_CARRY_LOG`: appends one line for the build whose flush gave `flushed`, with whether the link
+record's check ran in it, the act that ran it, the check's time and the count of names that the flush took. A failed
+write changes nothing else.
 -/
 def appendCarryLog (flushed : LinkRecord.Flush) : BaseIO Unit := do
   if ← getCheckOnly then return

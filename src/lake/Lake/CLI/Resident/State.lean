@@ -364,7 +364,7 @@ public def perBuildTables : Array (Name × TableClass) := #[
   (`Lake.linkNames, .writerOnly "the names that this build's hard links made, which its end writes to the link record"),
   (`Lake.linkCarryDone, .start false "whether this build's check of the link record ran"),
   (`Lake.linkCarryState, .start false "the tree of this build's link record, set at its start, and the check of its \
-    stamp lines, made at the build's first act of rule 9's trigger list"),
+    stamp lines, made at the build's first call of `linkCarryCheck`"),
   (`Lake.BuildContext.leanTrace, .start false "Lean's githash, which the key fixes for the process"),
   (`Lake.BuildContext.leanIncludeDirs, .start true "a bootstrap package's include trace, which each kept `c.o` \
     trace mixes in"),
@@ -418,8 +418,8 @@ public def backgroundGlobals : Array (Name × BackgroundClass) :=
       some (name, .own "a fresh check context; no build reads its queues, tables or configuration")
     | _ => none)
 
-/-- How a Lake definition that changes a name in a directory before rule 9's check (`linkCarryCheck`) stands to that
-check (`residentInventory`'s `carryTriggers`). -/
+/-- How a Lake definition that changes a name in a directory before the link record's check (`linkCarryCheck`) stands
+to that check (`residentInventory`'s `carryTriggers`). -/
 public inductive WriteClass where
   /-- It runs only after a trigger in each of its callers in a build: each caller that calls it before the check
   changes a name through it. -/
@@ -448,8 +448,8 @@ def loadStep : WriteClass :=
     before its build's start)"
 
 /--
-Each Lake definition that changes a name in a directory before rule 9's check and neither runs the check first nor
-calls a definition that runs it on every path, with why that does not delay a carry (rule 9, "The check's trigger").
+Each Lake definition that changes a name in a directory before the link record's check and neither runs the check first
+nor calls a definition that runs it on every path, with why that does not delay a carry.
 -/
 public def writeSites : Array (Name × WriteClass) := #[
   -- `Util/IO.lean`

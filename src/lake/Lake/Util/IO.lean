@@ -35,7 +35,7 @@ public def timeNs (t : IO.FS.SystemTime) : Nat :=
 
 /-! # Check-only mode
 
-Rule 10's background check of a resident Lake process runs the function of each kept key with Lake's
+The background check of a resident Lake process runs the function of each kept key with Lake's
 checks, and each site that would write a file, spawn a process or call a cache or the build service
 does nothing in this mode.
 -/
@@ -52,7 +52,10 @@ public initialize checkOnly : IO.Ref Bool ← IO.mkRef false
 @[inline] public def getCheckOnly : BaseIO Bool :=
   checkOnly.get
 
-/-! # The carry of rule 9's link record
+/-! # The carry of the link record
+
+A tree's link record (in the Lake cache's {lit}`links/`) names each hard link that Lake made, so that a resident Lake
+process counts those links as Lake's own.
 
 The check of a build's own tree's stamp lines ({lit}`<key>.dirs.jsonl` in the Lake cache's {lit}`links/`, which the
 link record's flush in {lit}`Build/Run.lean` writes). Each act that can change a name in a directory under a package's
@@ -180,7 +183,7 @@ public structure Carry where
   changed : Std.HashSet String := {}
   /-- The check's time, in nanoseconds. -/
   ns : Nat := 0
-  /-- The act of rule 9's trigger list that ran the check. -/
+  /-- The act that ran the check (the {lit}`trigger` that it gave {lit}`linkCarryCheck`). -/
   trigger : String := ""
   deriving Inhabited
 
@@ -245,10 +248,11 @@ end LinkRecord
 
 open LinkRecord in
 /--
-Rule 9's check of the link record of the build's tree ("the carry"), which each act of its trigger list calls right
-before its first change of a name, {lit}`trigger` naming the act: the build's first call reads the tree's own stamp
-lines once and {lit}`lstat`s each stamped directory, a call while it runs waits for its end, and each later call
-returns at once. A call outside a build stores an empty carry, which the next build's start resets.
+The check of the link record of the build's tree ("the carry"), which each act that can change a name in a directory
+under a package's build directory or the Lake cache calls right before its first change of a name, {lit}`trigger`
+naming the act: the build's first call reads the tree's own stamp lines once and {lit}`lstat`s each stamped directory,
+a call while it runs waits for its end, and each later call returns at once. A call outside a build stores an empty
+carry, which the next build's start resets.
 -/
 public def linkCarryCheck (trigger : String) : BaseIO Unit := do
   if ← getCheckOnly then return
@@ -268,8 +272,8 @@ public def createParentDirs (path : FilePath) : IO Unit := do
   if let some dir := path.parent then IO.FS.createDirAll dir
 
 /--
-Remove the file at {lean}`path` if it exists. A removal waits on rule 9's check ({lit}`linkCarryCheck`); where no file
-has the name, nothing changes and no check runs.
+Remove the file at {lean}`path` if it exists. A removal waits on the link record's check ({lit}`linkCarryCheck`);
+where no file has the name, nothing changes and no check runs.
 -/
 public def removeFileIfExists (path : FilePath) : IO Unit := do
   if ← getCheckOnly then return
@@ -450,7 +454,7 @@ public def writeFileAtomic (path : FilePath) (content : String) : IO Unit := do
 /--
 Remove a directory and all its contents.
 Like {lean}`IO.FS.removeDirAll`, but does not fail if {lean}`path` does not exist
-or if a file is first deleted by a racing process. The removal of the directory waits on rule 9's check
+or if a file is first deleted by a racing process. The removal of the directory waits on the link record's check
 ({lit}`linkCarryCheck`), as each removal of a file in it does.
 -/
 public partial def removeDirAllIfExists (path : FilePath) : IO Unit := do
@@ -511,7 +515,7 @@ public def resolvePath (path : FilePath) : BaseIO FilePath := do
   let path ← resolvePath path
   return if path.toString.isEmpty then none else some path
 
-/-- One name that a hard link of Lake made (rule 9's link record): its absolute path, the file's device and inode,
+/-- One name that a hard link of Lake made, as the link record holds it: its absolute path, the file's device and inode,
 the device and inode of the name's directory, and the file's status-change time in nanoseconds, read once the operation
 that the link is part of ended. -/
 public structure LinkName where
@@ -531,7 +535,7 @@ public structure LinkMade where
   link : FilePath
 
 /-- The one way that Lake makes a hard link: {lean}`IO.FS.hardLink orig link`, which throws as that does, after the
-link record's check, rule 9's {lit}`linkCarryCheck`. Where the link is made, the caller puts the new name into the
+link record's check ({lit}`linkCarryCheck`). Where the link is made, the caller puts the new name into the
 record with `LinkMade.record` once the operation that the link is part of (a rename into place, a mode change) ends;
 an existing name or an error records nothing. -/
 public def hardLinkRecorded (orig link : FilePath) : IO LinkMade := do

@@ -381,7 +381,7 @@ file, merges the changes and replaces the file, so that writes from other proces
 where the lock cannot be taken (a filesystem without advisory locks, or another process holds it
 for `stampLockWaitMs`), it writes without it. Errors are ignored, as the records only let a later
 build skip work. Its names in the package's build directory (the stamp file's directory, its lock,
-its temporary file and the stamp file) wait on rule 9's check (`linkCarryCheck`).
+its temporary file and the stamp file) wait on the link record's check (`linkCarryCheck`).
 -/
 def writeStampChanges (file : FilePath) (changes : Std.HashMap String StampChange) :
     BaseIO Unit := do

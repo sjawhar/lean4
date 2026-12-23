@@ -500,7 +500,7 @@ See `buildUnlessUpToDate?` for more details on how Lake determines whether
 /--
 Saves the hash of a file to its `.hash` file, unless that file already holds the hash's text: a rewrite would change
 the file's times, which the outputs stamp records (`Module.stampOutputFiles`), and the resident process's watch would
-see it. The write waits on rule 9's check (`linkCarryCheck`).
+see it. The write waits on the link record's check (`linkCarryCheck`).
 -/
 public def writeFileHash (file : FilePath) (hash : Hash) : IO Unit := do
   if ← getCheckOnly then return
@@ -534,7 +534,8 @@ public def cacheFileHashIfExists (file : FilePath) (text := false) : IO Unit := 
     | .noFileOrDirectory .. => pure ()
     | e => throw e
 
-/-- Remove the cached hash of a file (its `.hash` file) if it exists, after rule 9's check (`linkCarryCheck`). -/
+/-- Remove the cached hash of a file (its `.hash` file) if it exists, after the link record's check
+(`linkCarryCheck`). -/
 public def clearFileHash (file : FilePath) : IO Unit := do
   if ← getCheckOnly then return
   linkCarryCheck "clearFileHash"
@@ -635,7 +636,7 @@ partial def quarantineAs (dir file : FilePath) (name : String) (n : Nat) : IO (O
 
 /--
 Moves `file` into the cache's quarantine directory as `<name>.<n>`, with the least `n` not yet
-taken, so an earlier quarantined file is never replaced, after rule 9's check (`linkCarryCheck`).
+taken, so an earlier quarantined file is never replaced, after the link record's check (`linkCarryCheck`).
 Returns the new path, or `none` if `file` no longer exists (e.g., another process quarantined it
 first).
 -/
