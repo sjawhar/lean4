@@ -4293,7 +4293,7 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
   -- first 128 bits of SHA-256, which Lean's runtime computes)
   let partNamed (bytes : ByteArray) : IO Bool := do
     let d ← IO.lazyPure fun _ => ModuleUsage.Digest.ofBytes bytes
-    return (record.outputs.get? remoteUsekeyPartName).any fun o =>
+    return (record.outputs.get? remoteUsekeyPartName).any fun (o : RemoteExec.RecordOutput) =>
       bytes.size == o.digest.size && o.digest.hash.startsWith d.hex
   let key? : Option ByteArray ← id do
     unless traced do return none
@@ -4310,12 +4310,13 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     timedStep mod.name "fin.acceptUsekey" <|
     mod.acceptUsekey presetup inputs.importArts (some part) log none inputs.untrusted
       (inputHash? := some depTrace.hash) (keep := indexed) (compact? := compact?) (roots? := inputs.roots?)
-      (recorded? := some fun ext => (record.outputs.get? ext).map (·.digest.hash))
+      (recorded? := some fun ext => (record.outputs.get? ext).map fun (o : RemoteExec.RecordOutput) => o.digest.hash)
       -- the `.usage`'s closure rows, read only where the part's do not decide: fetched by the service's digest if Lake
       -- did not materialize it (`lazyRemoteRecord`)
       (usageBytes := match usage with
         | .held bytes => pure (some bytes)
-        | .remote d => (·.map (·.1)) <$> fetchRecord? mod.usageFile d none)
+        | .remote d => (fun (r? : Option (ByteArray × ModuleUsage.Digest)) => r?.map (·.1)) <$>
+          fetchRecord? mod.usageFile d none)
   removeFileIfExists mod.usekeyPartFile
   removeFileIfExists mod.usageCompactFile
   -- A compile with no key writes no `.usekey`, but the binding for its importers (`Module.usebindFile`), as locally
