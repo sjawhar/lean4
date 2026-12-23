@@ -55,3 +55,5 @@ SLICED_CASES+=" tk_cov_erase_hit tk_cov_erase_other tk_cov_simpa_hit tk_cov_simp
 # stored without it (`tk_dflt_*` in treekeys.sh)
 SLICED_CASES+=" tk_dflt_simp tk_dflt_grind tk_dflt_inst tk_dflt_empty tk_dflt_stored tk_dflt_body tk_dflt_body_empty"
 SLICED_CASES+=" tk_dflt_body_simp"
+# the writer's own check takes a returned simp theorem by its name and orientation (`tk_simp_conv*` in treekeys.sh)
+SLICED_CASES+=" tk_simp_conv tk_simp_conv_fwd"

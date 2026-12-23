@@ -278,6 +278,40 @@ tk_simp_unrev_s0() { rd_package; tk_rev_a; tk_z 'attribute [simp ←] fh'; tk_b 
 tk_simp_unrev_s1() { tk_z ''; }
 tk_simp_unrev_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
 
+# The writer's own check takes a theorem that a retrieval returned for an imported entry by its name and its
+# orientation (`Simp.Origin.returnedId`). B's `simp [← fooC]` adds the converse of A's conditional simp lemma `fooC`,
+# which has `fooC`'s name: B's query of `myQ 3` returns that converse, whose discharger then fails on `3 = 5`, and no
+# query of B's reaches A's forward `fooC` (`myH _`). The converse is no imported entry, so B's record names no miss
+# (`uncovered`) and reads the simp set by key, and B is kept across Z's simp lemma under a root B never queries
+# (`tk_simp_conv`). Taken by its name alone, the converse made A's `fooC` a miss and the simp set a whole read, which
+# compiled B. `tk_simp_conv_fwd`: B's `simp` proves `myH 5 = myQ 5` with A's forward `fooC`, which its query of
+# `myH 5` selects: no miss, and B is kept. Their controls (`tk_rm_rule_simp_conv`, `tk_rm_rule_simp_conv_fwd`) take the
+# rule out.
+tk_conv_a() {
+  tk_a; printf '@[simp] theorem fooC (n : Nat) (h : n = 5) : myH n = myQ n := by subst h; rfl\n' >> T/A.lean
+}
+# B's `.usage` (state 1) names no miss of the writer's own check: an empty `uncovered`, no `self-check-miss` whole read
+tk_no_miss() {
+  [ "${TREEKEYS_BASE:-}" = 1 ] && return 0
+  local u
+  u=$(usepack_part .lake/build/lib/lean/T/B.usepack u) || return 1
+  echo "MISSES $(printf '%s' "$u" | grep -oE '"uncovered":\[[^]]*\]' | head -c 300)"
+  printf '%s' "$u" | grep -q '"uncovered":\[\]' && ! printf '%s' "$u" | grep -q '"self-check-miss"'
+}
+# MOD: B's `.usage` (state 1) names a miss of the writer's own check in MOD's simp set entries, trie 1
+tk_miss_of() {
+  local u
+  u=$(usepack_part .lake/build/lib/lean/T/B.usepack u) || return 1
+  echo "MISSES $(printf '%s' "$u" | grep -oE '"uncovered":\[[^]]*\]' | head -c 300)"
+  printf '%s' "$u" | grep -qF "[\"simp\",[\"${1//./\",\"}\"],[\"Lean\",\"Meta\",\"simpExtension\"],1]"
+}
+tk_simp_conv_s0() { rd_package; tk_conv_a; tk_z ''; tk_b 'simp [← fooC]' 'myQ 3 = 3'; }
+tk_simp_conv_s1() { tk_simp_other_s1; }
+tk_simp_conv_c_check() { tk_reason; tk_keep && rd_message 2 && tk_no_miss; }
+tk_simp_conv_fwd_s0() { rd_package; tk_conv_a; tk_z ''; tk_b simp 'myH 5 = myQ 5'; }
+tk_simp_conv_fwd_s1() { tk_simp_other_s1; }
+tk_simp_conv_fwd_c_check() { tk_reason; tk_keep && rd_message 1 && tk_no_miss; }
+
 # An empty bucket gains a deep match: no simp lemma has root `myQ` in state 0, so B's query of `myQ (myG (myF 3))`
 # reached no position below the root (`tk_simp_deep`).
 tk_simp_deep_s0() { tk_files simp 'myQ (myG (myF 3)) = 3'; }
@@ -1078,6 +1112,21 @@ tk_rm_matrix tk_inst_none_hit rule=tree shape=tree check=tree shape_check=tree r
 tk_rm_matrix tk_grind_hit rule=stale shape=tree check=tree all=stale
 tk_rm_matrix tk_grind_seen rule=self all=stale
 tk_rm_matrix tk_grind_reinsert rule=built:self
+# The writer's check with the rule out (LEAN_USAGE_TREE_RULE_OFF_TEST=1): no query selects any entry, so every imported
+# entry a retrieval returned is a miss. `tk_rm_rule_simp_conv_fwd`: B's retrieval returned A's forward `fooC`, and the
+# check must name it (an `uncovered` row for T.A, the simp set read whole, B compiled). `tk_rm_rule_simp_conv`: B's
+# retrieval returned only the converse that B made, which is no imported entry: the check names no miss, and B is kept
+# across Z's unrelated lemma.
+tk_rm_rule_simp_conv_fwd_s0() { tk_simp_conv_fwd_s0; }
+tk_rm_rule_simp_conv_fwd_s1() { tk_simp_conv_fwd_s1; }
+tk_rm_rule_simp_conv_fwd_env() { echo LEAN_USAGE_TREE_RULE_OFF_TEST=1; }
+tk_rm_rule_simp_conv_fwd_c_check() { tk_reason; rd_built && tk_rm_caught self && tk_miss_of T.A; }
+tk_ctl_expect[tk_rm_rule_simp_conv_fwd]=pass
+tk_rm_rule_simp_conv_s0() { tk_simp_conv_s0; }
+tk_rm_rule_simp_conv_s1() { tk_simp_conv_s1; }
+tk_rm_rule_simp_conv_env() { echo LEAN_USAGE_TREE_RULE_OFF_TEST=1; }
+tk_rm_rule_simp_conv_c_check() { tk_simp_conv_c_check; }
+tk_ctl_expect[tk_rm_rule_simp_conv]=pass
 
 # (7) The readers that record what B reads of a keyed index: the keyed retrievals for code outside the toolchain
 # (`Simp.getMatchingSimpTheorems`, `getGlobalInstancesByKey`) and the running simp set's name readers
