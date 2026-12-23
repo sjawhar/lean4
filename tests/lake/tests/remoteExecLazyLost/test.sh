@@ -85,6 +85,40 @@ cache_path_case() (
 )
 row cache_path_case
 
+# L-2 with the setting off: an eager build of T.C fetches T.B's held olean, which the service lost, so T.B's own job
+# sends T.B's action again past the action cache. That run counts on the end line as executed, and T.B's line has its
+# result, as when the old Lake rebuilt the module.
+eager_rerun_count_case() (
+  export FAKE_CAS="$W/eager-rerun-cas"
+  fresh_chain eager-rerun
+  tree="$W/eager-rerun"
+  b=$(remote_digest "$tree" T.B olean)
+  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
+  LAKE_REMOTE_EXEC_LAZY=0 remote_build eager-rerun-read "$tree" T.C
+  test_cmd_eq 'T.B!' module_runs eager-rerun-read
+  match_text '0 cached (0 from manifest), 1 executed, 0 local;' "$W/eager-rerun-read.out"
+  test_cmd_eq $'executed T.B\nlocal-cache T.A\nlocal-cache T.C' remote_results eager-rerun-read
+)
+row eager_rerun_count_case
+
+# The same run answered `TIMEOUT` under the fallback `local`: the service ran the action and it failed there, so the
+# build compiles nothing on this machine and fails with the service's failure, counted as executed.
+eager_rerun_timeout_case() (
+  export FAKE_CAS="$W/eager-timeout-cas"
+  fresh_chain eager-timeout
+  tree="$W/eager-timeout"
+  b=$(remote_digest "$tree" T.B olean)
+  test_cmd rm -- "$FAKE_CAS/${b%%/*}"
+  FAKE_TIMEOUT_TARGET=T.B LAKE_REMOTE_EXEC_FALLBACK=local LAKE_REMOTE_EXEC_LAZY=0 \
+    status_is nonzero remote_build eager-timeout-read "$tree" T.C
+  test_cmd_eq 'T.B!' module_runs eager-timeout-read
+  match_text "the build service's run of T.B failed" "$W/eager-timeout-read.out"
+  match_text '0 cached (0 from manifest), 1 executed, 0 local;' "$W/eager-timeout-read.out"
+  test_cmd_eq 'timeout T.B' remote_results eager-timeout-read timeout
+  test_exp ! -e "$tree/$OUT/B.olean"
+)
+row eager_rerun_timeout_case
+
 # L-3: a lost output cannot be rebuilt under --no-build. Use a different once marker.
 no_build_case() (
   fresh_chain no-build
