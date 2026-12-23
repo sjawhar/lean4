@@ -165,11 +165,13 @@ simp remoteExecUsageKeysOff svc_cache off
 simp remoteExecUsageKeysOff svc_service off
 # c-index (6): default-set cases (SIFT)
 # `off` here: the key in the release's default set (LAKE_USAGE_KEYS_DEFAULT_OFF_TEST), not in LAKE_USAGE_KEYS_OFF: B
-# compiles, the reason names the default set and the cause `default-off`; the setting empty keeps B (`pair`)
+# compiles, the reason names the default set and the cause `default-off`; the setting empty keeps B (`pair`);
+# `tk_dflt_stored` sets the setting itself, only for a second build after a keep stored without it: B compiles again
 simp usageCutoffTreeKeys tk_dflt_simp off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=simp
 grind usageCutoffTreeKeys tk_dflt_grind off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=grind
 inst usageCutoffTreeKeys tk_dflt_inst off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=inst
 simp usageCutoffTreeKeys tk_dflt_empty pair LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=
+simp usageCutoffTreeKeys tk_dflt_stored off
 simp usageDecide default_off_simp_keep pair
 simp usageDecide default_off_simp off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=simp
 grind usageDecide default_off_grind_keep pair
