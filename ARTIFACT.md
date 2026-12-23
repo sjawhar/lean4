@@ -3,13 +3,14 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 27: Revision 23's `--scope`, `--coverage`, progress, records and `--roots`; the
+- Implements: INTERFACE.md Revision 29: Revision 23's `--scope`, `--coverage`, progress, records and `--roots`; the
   deep review's generated sources and `--roots` checks (24); the quality, deep and final gates on 932e1358 (25); the
-  restored build's log-only rule (26), with SpeedLead's gates on 1664ecc4 (27: passes after the restored build,
-  outputs excepted by kind, `trace`, the pass limit's `unverified`, the order check's pins of every misplacement in a
-  round, the removal loop's memo, N7, N8, S1 to S7); and analyze's linear reach checks and discovery orders in module
+  restored build's log-only rule (26), with SpeedLead's gates on 1664ecc4 (27); a library's binary owned by its linked
+  modules and a cut reach blamed on its cut (28, the whole run nlk7v order 2); and the deep and quality gates on
+  fd3e1129 with the lead's cone guard (29: a round's repeat that hits a verified proposal, one transition for a
+  withdrawn verified set, `apply`'s cone guard); and analyze's linear reach checks and discovery orders in module
   indices (`1e00bd15b149`, `33583b608b03`). `.usage` version 21, the base's.
-- Commit built: `ef7d1f1c779bc95f0d0ee5648d8cebea6b279599` (sjawhar/lean4 `linux-2221/usage-imports`).
+- Commit built: `87f55b58501499024af127e4bb45356377a933c5` (sjawhar/lean4 `linux-2221/usage-imports`).
 - Lean core: as at the base, `59bd785f9649`; since `c7d620eb5173` only `src/lake/Lake/CLI`, ARTIFACT.md,
   INTERFACE.md and the Lake tests changed. The toolchain differs from the base's in Lake alone: `Lake.UsageSidecar`
   and its `parse?` are public; the CLI has `lake usage-imports`; `Lake.compileLeanModule` writes the environment of
@@ -17,36 +18,48 @@ toolchain replaces this record.
   `Lake.recBuildWithIndex` appends each module whose outputs a build fetches, as the JSON array of its name's
   components, to `LAKE_FETCH_TRACE` when that variable is set (`src/lake/Lake/Build/Index.lean`, `traceModuleFetch`).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  `gs://theorem-build-io/out/linux/release-integration/ef7d1f1c779bc95f0d0ee5648d8cebea6b279599/toolchains/usage-imports-main-t8nst-4dsr9.tar.zst`,
-  generation `1798059284551949`, 1,048,394,679 bytes, SHA-256
-  `b708aef851bbb59e07f112c9a46a1ea8c27c42f4a733619b0906e0d6036de8cd` (the Job's receipt); the same bytes under `in/`,
-  which build Jobs can read, as `toolchain-ef7d1f1c779b-b708aef851bb.tar.zst`, generation `1798059908438173` (the
-  fresh whole run, Job `usage-imports-f0imports-hfpkm`, runs it).
-- `lean --githash`: `ef7d1f1c779bc95f0d0ee5648d8cebea6b279599`.
-- `lake --version`: `Lake version 5.0.0-src+ef7d1f1 (Lean version 4.36.0)`.
-- Job: `usage-imports-main-t8nst` in `builds-linux`, 2026-12-23T20:45:37Z to 21:09:20Z: a clean build exit 0 (release
-  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (75
-  cases) exit 0. Memory peak 17,589,952,512 bytes. Result archive
-  `gs://theorem-build-io/out/linux/release-integration/ef7d1f1c779bc95f0d0ee5648d8cebea6b279599/build/usage-imports-main-t8nst-4dsr9.tar.zst`.
-- Revision 27's red runs (fast loop, server `12231902-caaca0`, each test against the toolchain before its fix):
-  `9cf144dbf5ae` on `c7d620eb5173`'s code (runs 1, 2): `restored-log` has no second pass, `restored-log-subset` keeps
-  T.Other `verified`, `restored-olean-after-log` has no error, `restored-trace-missing` and `-malformed` end
-  `verified` (exit 0); `b54551c8f4f7` on `35cc063273cc` (run 4): T.Fourth `verified` with no pass limit;
-  `ec219a6d3e7c` on `35cc063273cc` (run 6): round 1 pins 1, round 2 pins 1; `e1cd90b0b163` on `7df7687bac25` (run
-  15): T.Fourth `invalid` (not `unverified`), the plant refused for its log (exit 2), and `--scope +T.Hidden` an empty
-  scope, while `excepted-olean` passes there (the exception by kind came with `35cc063273cc`). The deep gate's
-  `rv-subset` (`restored-subset-instance`) on `1664ecc4`'s code (branch `scratch/ui-r27-red-rvsubset`, run 19): T.A
-  `verified`, its patch alone a tree no build compared.
-- On `ef7d1f1c779b` itself: `usageImportsVerify` (run 16, all cases) and `usageImports` (run 17) pass. Each control,
-  a scratch commit that breaks one mechanism, fails its case: `scratch/ui-r27-ctl-memopins` (`81a0a92b9721`, the memo
-  ignores pins; run 18: T.OrdM1 and T.OrdM2 drop their pinned imports); `-ctl-aliased` (`1a477686c456`, no
-  duplicate-key refusal; run 20: `roots-graph-aliased` exits 0); `-ctl-onepin` (`a9d2a0f04fb8`, one misplacement per
-  round; run 21: pins 1 then 1); `-ctl-noexcept` (`0a2cf349b6fc`, rounds compare outputs seen to differ; run 22:
-  T.Other dropped for T.Noisy's log in pass 2); `-ctl-tracelog` (`1612a602fb9e`, every trace difference `log`; run
-  23: both trace cases end without an error); `-ctl-modexcept` (`e26729eeada5`, the restored build excepts whole
-  modules; run 24: `restored-olean-after-log` has no error).
-- Replaces the record of `c7d620eb5173` (Job `usage-imports-main-84csn`, SHA-256
-  `45767a787f7cbafb58b857d1b3bb33d897acb8ee77aae1ed77e943a6aecf6ecc`), which `git log -p -- ARTIFACT.md` keeps.
+  `gs://theorem-build-io/out/linux/release-integration/87f55b58501499024af127e4bb45356377a933c5/toolchains/usage-imports-main-xbxtl-kr8nn.tar.zst`,
+  1,048,566,017 bytes, SHA-256 `aabe1081a193d673295ae2cc01074eb8533c5f5e975ea6cf2adb16633367e130` (the Job's
+  receipt); the same bytes under `in/`, which build Jobs can read, as `toolchain-87f55b585014-aabe1081a193.tar.zst`,
+  generation `1798068691659813`.
+- `lean --githash`: `87f55b58501499024af127e4bb45356377a933c5`.
+- `lake --version`: `Lake version 5.0.0-src+87f55b5 (Lean version 4.36.0)`.
+- Job: `usage-imports-main-xbxtl` in `builds-linux`, 2026-12-23T23:06:19Z to 23:29:36Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (80
+  cases) exit 0. Memory peak 17,959,550,976 bytes. Result archive under
+  `gs://theorem-build-io/out/linux/release-integration/87f55b58501499024af127e4bb45356377a933c5/build/`.
+- The cause of Revision 28, from nlk7v order 2's record (Job `usage-imports-f0imports-nlk7v`, toolchain
+  `c7d620eb5173`): 18 modules built in the baseline were not built in its rounds (`missing`), each with one importer in
+  CI's graph, whose plain removal in the round's group removes it. Read from that run's `report.json` in Job
+  `usage-imports-d1check-w7cgl` (D1-CHECK PASS, 18 of 18):
+
+  | Importer (its `remove`, imports) | The modules its removal took out of the build |
+  |---|---|
+  | `MachCSL` (244) | `MachCSL.S.WpSctxAmoIpi`, `.WpPmpNoLockExt`, `.WpSmodeKpt`, `.WpSmodeMem2`, `.WpSmodeSatpU` |
+  | `Linux.UnitTest.Early.Gen.Range.All` (36) | `…Range.Audit`, `.AuditCopy`, `.Early`, `.Late`, `.Layer834`, `.Layer835` |
+  | `Firmware.Test.All` (9) | `Firmware.Test.FwFactsP2`, `Firmware.Test.TrylockFrame` |
+  | `Linux.Model.Draft.ExecCtxInstAll` (72) | `Linux.Model.Draft.CpuhpDyingInstRw` |
+  | `Linux.Boot.P7Link.Installed835` (4) | `Linux.Boot.P7Rows.Batch1` |
+  | `Linux.drivers.clk.clk.ClkUnregister.Spec` (2) | `Linux.drivers.clk.clk.ClkPrepareUnlock.Spec` |
+  | `Linux.kernel.sched.build_utility.OutOfLineWaitOnBitTimeout.SpecDraft` (2) | `…OutOfLineWaitOnBitTimeout.Spec` |
+  | `Linux.mm.slub.DoKmemCacheCreate.ProofDraftNodeCall` (1) | `Linux.mm.slub.DoKmemCacheCreate.ProofDraftNodeStock` |
+
+  Its `libmachcsl_MachCSLMeta.so` and `.hash` differed in every round, owned by no module (D2).
+- Revisions 28 and 29, red first (fast loop, server `12232202-a0ff5e`, runs `/work/jobtpl-fast/runs/srv-12232202-a0ff5e-N`):
+  `6d373584b65a` on `fd3e1129`'s code (run 6): `lib-binary` drops T.Edit for ".lake/build/lib/libp_T.so differs",
+  and `cut-reach` drops T.Spare for its own `missing` outputs, then T.Edit; `832911dc795d` on `20957889d4b9` (run 13):
+  `round-repeat-verified` keeps T.Edit `verified`, `apply-guard`'s record has no cone, and `restored-log-cap` says
+  "before a round decided it". On `20957889d4b9`, both D cases pass (run 7), and its clean build
+  `usage-imports-main-9ddr2` passes both suites; on `e6c85cc59dfd`, the new and related cases pass (run 14); on
+  `87f55b585014`, `usageImports` (run 17) and `usageImportsVerify` (run 18) pass. Controls, each a scratch commit that
+  breaks one mechanism, fail their case: `scratch/ui-r28-ctl-libbin` (`5be61d9195d9`, the library's binary compared in
+  every round; run 8); `-r28-ctl-cutreach` (`461de29f2f4c`, a missing module blames by its closure; run 9);
+  `-r29-ctl-m1group` (`3c4871aef590`, a round's repeat holds the group alone; run 15: T.Edit stays `verified`);
+  `-r29-ctl-guardrestored` (`6219270459d2`, the guard reads only `restored` entries; run 16: `apply` writes the
+  `round 3` record).
+- Revision 27's evidence (red runs on server `12231902-caaca0`, the seven controls of `scratch/ui-r27-*`) is in the
+  record of `ef7d1f1c779b`, which this replaces (Job `usage-imports-main-t8nst`, SHA-256
+  `b708aef851bbb59e07f112c9a46a1ea8c27c42f4a733619b0906e0d6036de8cd`); `git log -p -- ARTIFACT.md` keeps it.
 - Execution image:
   `us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/lbp-gates@sha256:4b4df1a1537ae6f81b4ad664dfe7fbdbc6540f0464a93b0c0f217cc05a96f175`.
 
@@ -94,9 +107,16 @@ in a generated source stays `unverified` (`generated-edit`); a CI graph that is 
 or whose two keys name one module, is refused (`roots-graph-stale`, `roots-graph-stale-outside`,
 `roots-graph-aliased`); a root no glob reaches and an executable's root are resolved as `lake build +M` resolves them
 (`roots-glob-root`, `roots-exe-root`); escaped names and generators inside the closure (`roots-unescaped`,
-`roots-gen-inside`, `roots-gen-missing`); and a restored build that differs only in a module's message log makes the
-proposals holding it `invalid` while the others keep their verdicts (`restored-log`), where a differing `.olean`
-still refuses the run (`restored-olean`).
+`roots-gen-inside`, `roots-gen-missing`). Revisions 26 to 29 add: a restored build that differs only in a module's
+message log makes the proposals holding it `invalid`, and the others verified with them are built again without them
+in a new pass (`restored-log`, `restored-log-subset`, `restored-subset-instance`), at most 3 passes, after which they
+are `unverified` (`restored-log-limit`); a differing `.olean`, a missing or unreadable trace, or a later `.olean`
+after an earlier log difference still refuses the run (`restored-olean`, `restored-trace-missing`,
+`restored-trace-malformed`, `restored-olean-after-log`); a round's repeat that shows an output a verified proposal
+compared not to repeat makes it `invalid` and starts a new pass (`round-repeat-verified`); a library's binary
+belongs to the modules linked into it (`lib-binary`); a module a cut import leaves unbuilt blames that cut
+(`cut-reach`); and `apply` refuses a record whose difference is in a written row's cone, whose row lacks its cone, or
+whose difference stands for no module of the graph (`apply-guard`).
 
 Red first, each test against the toolchain before its change (fast-loop runs `/work/jobtpl-fast/runs/srv-12220753-128a66-N`):
 
