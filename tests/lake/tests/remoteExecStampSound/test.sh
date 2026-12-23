@@ -303,48 +303,14 @@ inplace() {
 # Lake reads the file again, finds other bytes than its trace's, and never replays or adopts them (Verification v44's
 # betweenown row): the cache entry the file is a link of leaves the cache, and `T.A` comes from the service's action
 # cache, with its own bytes, whatever its `.hash` file holds (with none, the outputs are still checked against the
-# stamp: `Module.dropRewrittenOutputs`); `T.B`, whose import has its hash again, replays. The build after it, with no
-# change, runs nothing: a stamp recorded with a `.hash` file that does not hold the trace's hash would show there
+# stamp: `Module.dropRewrittenOutputs`; with neither the stamp record nor the `.hash` file, at rest before the replay:
+# `Module.outputsAtRest`); `T.B`, whose import has its hash again, replays. The build after it, with no change, runs
+# nothing: a stamp recorded with a `.hash` file that does not hold the trace's hash would show there
 # repaired NAME: T.A's `.olean` in $T holds its bytes from before case NAME rewrote it
 repaired() { test_cmd cmp "$W/$1.orig.olean" "$T/$OUT/A.olean"; }
-# With neither `T.A`'s record nor its `.hash` file (`missing-entry`), the entry's stored stat is all Lake has, and a
-# rewrite through its link that keeps size and modification time passes it: Verification v50's boundary 3(ii). `T.A`
-# replays, and `T.B`'s request promotes it (`Module.serviceFor`): its outputs as handed are not those of its record.
-# The promotion restores `T.A` from the Lake cache entry under the key of a compile of its handed inputs when there is
-# one (`Module.restorePromoted?`), by a link of the rewritten entry, so the file keeps the rewritten bytes for that
-# build and the next build repairs it (`runs=T.B`); when there is none, `T.A` runs on the service, whose action cache
-# holds it, and the service's bytes are materialized over the file in this build (`runs=T.A,T.B`). Either way `T.B`
-# runs on the service with `T.A`'s `.olean` handed by the digest of `T.A`'s record, not the file's bytes
-# handed_by_record NAME: in build NAME, T.B's run hands T.A's `.olean` by the digest T.A's line records
-handed_by_record() {
-  "$PYTHON" - "$W/$1.jsonl" "$W/$1.requests.actions" <<'PY'
-import json, sys
-lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-a = next(l for l in lines if l['target'] == 'T.A')['outputs']['olean']
-acts = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
-b = next(x for x in acts if any(arg.endswith('B.lean') for arg in x['argv']))
-handed = [i[1] for i in b['inputs'] if i[0].endswith('/T/A.olean')]
-sys.exit(0 if handed == [a] else 1)
-PY
-}
 for branch in stamp entry; do
   for how in intact missing other; do
     inplace "inplace-$how-$branch" "$how" "$branch"
-    if [ "$how-$branch" = missing-entry ]; then
-      test_cmd handed_by_record "inplace-$how-$branch"
-      if [ "$OBS_RUNS" = T.B ]; then
-        expect_line 'exit=0 runs=T.B results=T.A:local-cache,T.B:cached'
-        test_cmd cmp "$VARIANT_OLEAN" "$T/$OUT/A.olean"
-        observe "inplace-$how-$branch-again"
-        expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
-      else
-        expect_line 'exit=0 runs=T.A,T.B results=T.A:local-cache,T.B:cached'
-        observe "inplace-$how-$branch-again"
-        expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
-      fi
-      repaired "inplace-$how-$branch"
-      continue
-    fi
     expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
     repaired "inplace-$how-$branch"
     observe "inplace-$how-$branch-again"
