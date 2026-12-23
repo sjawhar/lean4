@@ -52,7 +52,8 @@
 #   and `exitAt` (when the build started to run, after any wait for a stop and a drop, and when it sent its `exit`
 #   frame, in ms on the clock of the client line's `at`), `storeAtStart` (the entries of its store at its start),
 #   `stopWaitMs` (its wait for the stop of a keep, walk or check, from its stop request or from the start of that work
-#   where it came later) and `dropMs` (its wait for the drops of the stores that a stopped keep or check held). A
+#   where it came later) and `dropMs` (its wait for the drops of the stores that a stopped keep or check held); with
+#   LAKE_RESIDENT_WATCH_COUNT_STORE_HOOK=1, `storeHookCalls` (`{"hit", "miss"}`, the calls of its store hook). A
 #   build whose keep a later build stopped gives instead, at the stop, `{"kind": "build", "stopped": true,
 #   "stopPoint", "startAt", "exitAt"}` with its `exit` frame's fields and no module list. For each candidate of the
 #   keep's read of the link records, `{"kind": "candidate", "path", "key", "names": [{"path", "f", "own": {"f", "d",
@@ -92,6 +93,7 @@ ALL_CASES=(available noChange plainHit console restart otherProcess renameOver e
   needsReadsHeader staleCarry createOnce countProbeNeeds sharedReach buildCacheDep replayEqual targetWritesSource
   targetWritesAfterReach targetPartialReach drainRecreated drainRecreatedFallback drainKeepsAbove walkRemovedUnit
   walkFailedUnit
+  emptyStartStore
   walkFirstRun
   walkDroppedFill walkCacheProbe
   symlinkSource symlinkDir symlinkRetarget symlinkNewModule symlinkOutsideGlob noDtypeWalk listingTypes aliasedRoots
@@ -150,7 +152,8 @@ export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE \
   LAKE_RESIDENT_ENV_IGNORE LAKE_RESIDENT_WATCH LAKE_RESIDENT_WATCH_MAX_NAMED LAKE_RESIDENT_WATCH_DRAIN_HOLD \
   LAKE_RESIDENT_WATCH_NO_DTYPE LAKE_RESIDENT_WATCH_HOLD_WALK LAKE_RESIDENT_WATCH_HOLD_CHECK \
-  LAKE_RESIDENT_WATCH_HOLD_NOTIFY LAKE_RESIDENT_WATCH_HOLD_RETIRED LAKE_RESIDENT_WATCH_HOLD_KEEP LAKE_LINK_CARRY_LOG
+  LAKE_RESIDENT_WATCH_HOLD_NOTIFY LAKE_RESIDENT_WATCH_HOLD_RETIRED LAKE_RESIDENT_WATCH_HOLD_KEEP LAKE_LINK_CARRY_LOG \
+  LAKE_RESIDENT_WATCH_COUNT_STORE_HOOK
 SERVICE=0
 FRESH_N=0
 WB_FIRST=1
@@ -1435,6 +1438,43 @@ case_reload() {
   against_fresh -- -R
   lw reload 0
   walk_after_exit
+}
+
+# A build whose store is empty at its start, the first of a new process and a fallback after kept results (`-R`,
+# `watch: reload`), sets no store hook: its watch log object gives `storeAtStart: 0` and no call of the hook, and its
+# line and object give every module `checked`. A build with kept results calls the hook at its hits and reuses every
+# module. LAKE_RESIDENT_WATCH_COUNT_STORE_HOOK is part of the key, so the case sets it for each of its builds.
+case_emptyStartStore() {
+  export LAKE_RESIDENT_WATCH_COUNT_STORE_HOOK=1
+  enter plain
+  local_build --
+  wb0 --
+  lw first 0 5 0
+  store_hook_calls "the first build" empty
+  wait_watch_on
+  against_fresh --
+  lw on 5 0 0
+  store_hook_calls "the build with kept results" kept
+  against_fresh -- -R
+  lw reload 0 5 0
+  store_hook_calls "the -R build" empty
+}
+# store_hook_calls WHAT START: the last build's watch log object gives, where START is `empty`, `storeAtStart` 0, no
+# call of the store hook and each of the five modules `checked`, with `keysRun` 0 and no reason; where START is `kept`,
+# `storeAtStart` above 0 and a call of the hook at a hit
+store_hook_calls() {
+  resident_on || return 0
+  wobj
+  echo "$1: storeAtStart $(wq '.storeAtStart'), storeHookCalls $(wq '.storeHookCalls | tojson')"
+  if [ "$2" = empty ]; then
+    wexp "$1: storeAtStart" "$(wq '.storeAtStart')" 0
+    wexp "$1: store hook calls at a hit and at a miss" "$(wq '.storeHookCalls | "\(.hit) \(.miss)"')" "0 0"
+    wexp "$1: modules" "$(wq '[.modules[]? | "\(.module) \(.outcome) \(.keysRun) \(.reason)"] | join(", ")')" \
+      "W checked 0 null, W.A checked 0 null, W.B checked 0 null, W.C checked 0 null, Warn checked 0 null"
+  else
+    wexp "$1: storeAtStart above 0" "$(wq '.storeAtStart > 0')" true
+    wexp "$1: a store hook call at a hit" "$(wq '.storeHookCalls.hit > 0')" true
+  fi
 }
 
 # A library's source root `sources/current/tree`, with `current` a link to A, retargeted to B while A remains: the

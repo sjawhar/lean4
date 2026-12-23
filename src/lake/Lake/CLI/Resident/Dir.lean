@@ -270,6 +270,7 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_WATCH_HOLD_NOTIFY", ""),
     ("LAKE_RESIDENT_WATCH_HOLD_RETIRED", ""),
     ("LAKE_RESIDENT_WATCH_HOLD_KEEP", ""),
+    ("LAKE_RESIDENT_WATCH_COUNT_STORE_HOOK", ""),
     ("LAKE_LINK_CARRY_LOG", "")
   ]
   let pod ← podRoot

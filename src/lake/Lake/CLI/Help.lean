@@ -305,6 +305,8 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
                               first read of the events of the watches that it removed
   LAKE_RESIDENT_WATCH_HOLD_KEEP test setting: <modules|fill|links|publish>:<file> holds the keep until
                               the file exists; builds stop these holds before checking ends
+  LAKE_RESIDENT_WATCH_COUNT_STORE_HOOK test setting: 1 makes each build's object in the watch log
+                              give its store hook's calls at a hit and at a miss (`storeHookCalls`)
   LAKE_LINK_CARRY_LOG         test setting: file to which each build, with the process on or off,
                               appends one JSON line: whether the link record's check ran, the act
                               that ran it, the check's time and the count of names flushed"
