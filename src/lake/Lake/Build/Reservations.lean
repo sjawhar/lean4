@@ -568,12 +568,29 @@ public def subtractEnded (self : StoreReservations) (n : Nat) :
   if ← self.liveJoins.modifyGet fun c => (c - n == 0, c - n) then
     modify fun s => {s with reopenDue := true}
 
+unsafe def sameTableUnsafe (a b : ReservationTable.CellTable BuildKey StoreSnap) : Bool := ptrEq a b
+
+/--
+Whether `a` and `b` are one table object. The state is shared between threads, so a transition that
+writes a table field returns a new object. Opaque: compiled code compares the pointers.
+-/
+@[implemented_by sameTableUnsafe]
+opaque sameTable (a b : ReservationTable.CellTable BuildKey StoreSnap) : Bool
+
+/--
+Puts `table`, which a transition made from `s.table`, into the state `s`; callers hold the table's lock.
+A table that no transition wrote is not put back, since each write copies the state.
+-/
+public def keepTable (s : StoreReservationState) (table : ReservationTable.CellTable BuildKey StoreSnap) :
+    Std.AtomicT StoreReservationState BaseIO Unit := do
+  unless sameTable table s.table do set {s with table}
+
 /-- Runs `x` on the table; callers hold the table's lock. -/
 public def onTable (x : StateT (ReservationTable.CellTable BuildKey StoreSnap) BaseIO α) :
     Std.AtomicT StoreReservationState BaseIO α := do
   let s ← get
   let (a, table) ← x.run s.table
-  set {s with table}
+  keepTable s table
   return a
 
 /-- The end of a record's life takes its dormant task joins out of the counter; they stay for revival. -/
@@ -823,21 +840,24 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
   let opaqueJob := job.toOpaque
   self.locked do
     let s ← get
-    let some original ← onTable (ReservationTable.TableStore.record? work.id)
-      | return panic! "a reserved key has no record"
-    onTable (ReservationTable.completeM key work.id jobIds)
-    let checked ← if (← self.liveJoins.get) == 0 then
-        pure ({value := none} : ReservationTable.Outcome (Option (List BuildKey)))
-      else onTable (self.searchJoins s {tokens := jobIds})
-    if checked.value.isSome then
-      -- Failure keeps its reservation until the normal error path publishes its outcome.
-      onTable do
-        ReservationTable.TableStore.setFinished work.id original.finished
-        ReservationTable.TableStore.setJob work.id original.job
-        ReservationTable.TableStore.setLinks work.id original.links
-        ReservationTable.TableStore.setReservation key (some work.id)
-      discard <| self.install checked
-      return checked.value
+    let mut checked : ReservationTable.Outcome (Option (List BuildKey)) := {value := none}
+    -- `original` is put back only after a search's cycle, and a search runs only while a join counts.
+    if (← self.liveJoins.get) != 0 then
+      let some original ← onTable (ReservationTable.TableStore.record? work.id)
+        | return panic! "a reserved key has no record"
+      onTable (ReservationTable.completeM key work.id jobIds)
+      checked ← onTable (self.searchJoins s {tokens := jobIds})
+      if checked.value.isSome then
+        -- Failure keeps its reservation until the normal error path publishes its outcome.
+        onTable do
+          ReservationTable.TableStore.setFinished work.id original.finished
+          ReservationTable.TableStore.setJob work.id original.job
+          ReservationTable.TableStore.setLinks work.id original.links
+          ReservationTable.TableStore.setReservation key (some work.id)
+        discard <| self.install checked
+        return checked.value
+    else
+      onTable (ReservationTable.completeM key work.id jobIds)
     work.job?.set (some opaqueJob)
     work.state.modify (· ||| StoreWork.bPublished)
     store.modify (·.insert key job)
