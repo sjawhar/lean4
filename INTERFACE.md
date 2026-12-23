@@ -1,9 +1,13 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 25, 2026-12-23.
+Revision 26, 2026-12-23.
 
 Changes:
 
+- Revision 26 (the whole run on CI's roots, Job `usage-imports-f0imports-nlk7v`, refused for one module): a module
+  whose restored build differs from the baseline only in its message log (its trace's `log`; its `.olean`, `.ilean`
+  and `.c` the same) makes each proposal whose cone holds it `invalid`, and the other proposals keep their verdicts;
+  any other file that differs still refuses the run (step 10).
 - Revision 25 (SpeedLead's gates on 932e1358: quality Q1 to Q3 and its smaller findings, deep N1 to N5, final):
   `verify --roots` resolves the roots by the lookup `lake build +M` uses (a module no glob reaches, an executable's
   root) and decides its build plan once; a CI graph whose two keys name one module is refused, and every module a
