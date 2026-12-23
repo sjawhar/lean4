@@ -1,32 +1,14 @@
 #!/usr/bin/env python3
-"""A public request (R) can finish while a private import in its summary closure (X) is still promoting. The build's
-memo keeps no summary over X until X is sealed, so R's retraces while X is held and after X publishes both match
-fresh recursion."""
+"""A private import in a public request's summary closure (X) whose bytes change. On #28's line X kept a valid trace and
+was promoted while the request (R) went on; on ours X reads a file that no declaration names, so its compile has no key:
+X has no cache mapping and compiles on every build, and the final consumer compiles against X's changed service bytes
+(LINUX-2693's architect, the same ruling as remoteExecRetraceMemo/retrace.py's late-closure)."""
 import json
-from pathlib import Path
-import subprocess
-import time
 
-from retrace import BASE, HERE, LAKE, REMOTE, WORK, rows, run
+from retrace import BASE, REMOTE, WORK, rows, run
 
 
-def wait_until(proc, predicate, seconds=25):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline and not predicate() and proc.poll() is None:
-        time.sleep(0.02)
-    return predicate()
-
-
-def published(trace):
-    """Whether `trace` names a service record. Lake rewrites a trace in place, so a read can find it missing, empty
-    or cut short while Lake writes it; that is not published yet."""
-    try:
-        return bool(json.loads(trace.read_text()).get("remote"))
-    except (OSError, ValueError):
-        return False
-
-
-def check_case(name, corrupt):
+def check_case(name):
     tree = WORK / name
     (tree / "T").mkdir(parents=True)
     (tree / "lakefile.toml").write_text('name = "coverage"\n[[lean_lib]]\nname = "T"\n')
@@ -46,7 +28,12 @@ def check_case(name, corrupt):
                FAKE_LOG=str(tree / "requests.jsonl"))
     targets = [f"T.{stem}:elabArts" for stem in sources]
     run(tree, env, "build", *targets)
-    for stem in ("X", "Z", "R", "C"):
+    # X reads `value`, which no declaration names, so its compile gets no key (`Lake.ModuleReads`): no cache mapping, and
+    # every build compiles it again
+    x_trace = json.loads((tree / ".lake/build/lib/lean/T/X.trace").read_text())
+    assert not list((tree / "cache/outputs").rglob(str(x_trace["depHash"]) + ".json")), \
+        "X, whose read its key does not determine, got a cache mapping"
+    for stem in ("Z", "R", "C"):
         trace_path = tree / f".lake/build/lib/lean/T/{stem}.trace"
         trace = json.loads(trace_path.read_text())
         record = trace.pop("remote")
@@ -55,45 +42,29 @@ def check_case(name, corrupt):
         assert len(mappings) == 1
         mapping = json.loads(mappings[0].read_text())
         assert mapping["remote"] == record
-        if corrupt and stem == "X":
-            mapping["data"]["o"] = ["not-a-content-hash.olean"]
-        else:
-            mapping.pop("remote")
+        mapping.pop("remote")
         mappings[0].write_text(json.dumps(mapping))
     value.write_text("two")
     with (tree / "T/Root.lean").open("a") as source:
         source.write('example : x = "two" := rfl\n')
-    held_x, held_r = tree / "held-x", tree / "held-r"
-    env.update(FAKE_CAS=str(tree / "cas2"), FAKE_ANSWER_BARRIER=str(held_x), FAKE_ANSWER_BARRIER_TARGET="T.X",
-               FAKE_INPUT_BARRIER=str(held_r), FAKE_INPUT_BARRIER_TARGET="T.R")
-    output_path = tree / "held.log"
-    with output_path.open("w") as output:
-        proc = subprocess.Popen([LAKE, "-d", str(tree), "build", "-v", "T.Root:elabArts"], env=env,
-                                stdout=output, stderr=subprocess.STDOUT)
-        try:
-            assert wait_until(proc, lambda: held_x.with_suffix(".ran").exists()), "X never reached its answer barrier"
-            assert wait_until(proc, lambda: held_r.with_suffix(".ready").exists()), "the public request waited on a private producer"
-            held_x.with_suffix(".answer").touch()
-            trace_x = tree / ".lake/build/lib/lean/T/X.trace"
-            assert wait_until(proc, lambda: published(trace_x)), "X never published"
-            held_r.with_suffix(".go").touch()
-            assert proc.wait(timeout=120) == 0, output_path.read_text()
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-    output = output_path.read_text()
-    print(output, end="", flush=True)
-    # R retraces before its request, while X is held, and again for its outputs, after X published: a summary over the
-    # unsealed X kept by the first retrace would fail the oracle at the second.
-    assert output.count("retrace oracle: T.R OK") >= 2, "R's retraces were not both checked against fresh recursion"
+    # Not checked here: R's request going on while X's late promotion is held, and (private-corrupt) X's corrupted
+    # mapping, neither of which can arise once an undeclared read gives X no key: X has no mapping and compiles on every
+    # build, before Y and R, instead of keeping a stale trace
+    env.update(FAKE_CAS=str(tree / "cas2"), FAKE_LOG=str(tree / "held-requests.jsonl"))
+    output = run(tree, env, "build", "-v", "T.Root:elabArts")
     assert "MISMATCH" not in output
-    requests = [r["params"] for r in rows(tree / "requests.jsonl") if r.get("method") == "run"]
-    latest_r = [r for r in requests if r["target"] == "T.R"][-1]
-    assert not any(i["rel"].endswith("/T/X.olean") for i in latest_r["inputs"])
-    print(f"PASS {name}: private coverage remains fresh and the consumer uses X's changed service bytes")
+    sent = [r["params"]["target"] for r in rows(tree / "held-requests.jsonl") if r.get("method") == "run"]
+    assert sent.count("T.X") == 1, sent
+    # A build with no change compiles X again; its bytes are the same, so Root is not sent
+    env.update(FAKE_LOG=str(tree / "again-requests.jsonl"))
+    run(tree, env, "build", "T.Root:elabArts")
+    again = [r["params"]["target"] for r in rows(tree / "again-requests.jsonl") if r.get("method") == "run"]
+    assert again.count("T.X") == 1 and "T.Root" not in again, again
+    print(f"PASS {name}: X, whose read its key does not determine, has no cache mapping and compiles on every build, "
+          "and the consumer compiles against X's changed service bytes")
 
 
 if __name__ == "__main__":
-    check_case("private-late", False)
-    check_case("private-corrupt", True)
+    # private-corrupt corrupted X's mapping on #28's line; X has none here, so both cases check the same outcome
+    check_case("private-late")
+    check_case("private-corrupt")
