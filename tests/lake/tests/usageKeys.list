@@ -108,6 +108,8 @@ inst usageCutoffTreeKeys tk_rr_bykey control
 simp usageCutoffTreeKeys tk_rr_erased control
 simp usageCutoffTreeKeys tk_rr_unfold control
 simp usageCutoffTreeKeys tk_rr_letunfold control
+grind usageCutoffTreeKeys tk_grind_reinsert pair
+grind usageCutoffTreeKeys tk_grind_param pair
 simp usageCutoffRemovalControls tk_rm_rule_root_hit control
 simp usageCutoffRemovalControls tk_rm_shape_root_hit control
 simp usageCutoffRemovalControls tk_rm_check_root_hit control
@@ -142,6 +144,7 @@ grind usageCutoffRemovalControls tk_rm_check_grind_hit control
 grind usageCutoffRemovalControls tk_rm_all_grind_hit control
 grind usageCutoffRemovalControls tk_rm_rule_grind_seen control
 grind usageCutoffRemovalControls tk_rm_all_grind_seen control
+grind usageCutoffRemovalControls tk_rm_rule_grind_reinsert control
 simp usageCutoffRemovalControls tk_rr_keyed_off control
 inst usageCutoffRemovalControls tk_rr_bykey_off control
 simp usageCutoffRemovalControls tk_rr_erased_off control

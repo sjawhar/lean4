@@ -39,7 +39,8 @@ while read -r tk_name tk_kind _; do
 done < "$(dirname "${BASH_SOURCE[0]}")/../usageKeys.routes"
 export LAKE_USAGE_CUTOFF_TRACE=1
 # c-index (1) and (7) of LINUX-4034 (SIFT): the covered cases of the removal controls (../usageCutoffRemovalControls)
-SLICED_CASES+=" tk_inst_none_hit tk_grind_seen tk_rr_keyed tk_rr_bykey tk_rr_erased tk_rr_unfold tk_rr_letunfold"
+SLICED_CASES+=" tk_inst_none_hit tk_grind_seen tk_rr_keyed tk_rr_bykey tk_rr_erased tk_rr_unfold tk_rr_letunfold
+  tk_grind_reinsert tk_grind_param"
 # c-index (6), SIFT: each key's keep case with that key in the release's default set, the setting empty, and a keep
 # stored without it (`tk_dflt_*` in treekeys.sh)
 SLICED_CASES+=" tk_dflt_simp tk_dflt_grind tk_dflt_inst tk_dflt_empty tk_dflt_stored tk_dflt_body tk_dflt_body_empty"

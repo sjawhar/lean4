@@ -914,10 +914,19 @@ declare -gA tk_ctl_expect=()
 #                     shape digest, so with the rule out nothing sees the new theorem;
 #   tk_grind_seen     (grind) a theorem under a symbol B's grind reached through A's theorem, which it returned: with the
 #                     rule out, the writer's check must see A's theorem as a miss.
+# Each theorem of a grind set that B's grind activates is noted as returned (in memory, never in the record), so with
+# the rule in, these make no false miss of the writer's check, and B is kept across a grind theorem Z adds under a symbol
+# B never finds:
+#   tk_grind_reinsert  A's `gPR`, under `gP (gR _)`, is filed under `gP`; B's grind finds `gP` first, files `gPR` again
+#                      under `gR` (its trace shows `reinsert`) and activates it once `gR` is found: checked against its
+#                      own bucket in the grind set, `gP`, it is selected (with the rule out, the check's miss);
+#   tk_grind_param     A's grind theorem `gR_eq`, given to B's `grind` as a parameter, is activated outside the grind
+#                      set's index and not noted: noted, its bucket `gR`, which B's grind never finds, would be a miss.
 # A control is `tk_rm_<OFF>_<case without tk_>`, OFF the layers out: `rule`, `shape`, `check`, two of them joined by
 # `_`, or `all`. What the run must show: `stale`, or the decision that catches the change, `tree` (the selection
 # digest, rule `read-tree`), `self` (the writer's check: rule `read-states`, cause `self-check-miss`) or `classes` (the
-# writer's check on the instance table: rule `read-instances`).
+# writer's check on the instance table: rule `read-instances`), each after the case's own check, or after `B compiled`
+# alone for a case that keeps B (`built:` before it).
 tk_inst_none_hit_s0() { tk_inst_files 'by first | exact MyC.v (α := Bool) | exact 2'; }
 tk_inst_none_hit_s1() { tk_z 'instance : MyC Bool := ⟨3⟩'; }
 tk_inst_none_hit_c_check() { tk_reason; rd_compiled && rd_message 2 0 && rd_message 3; }
@@ -927,6 +936,22 @@ tk_grind_seen_s0() {
 }
 tk_grind_seen_s1() { tk_z '@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl'; }
 tk_grind_seen_c_check() { tk_reason; rd_compiled && rd_message 2 0 && rd_message 1; }
+tk_grind_reinsert_s0() {
+  rd_package; tk_a; tk_z ''
+  printf '@[grind =] theorem gPR (n : Nat) : gP (gR n) = n := by unfold gP gR; rfl\n' >> T/A.lean
+  tk_b grind '∀ x : Nat, gP x ≠ 3 → x = gR 3 → False' 'set_option trace.grind.debug.theorem.activate true'
+}
+tk_grind_reinsert_s1() { tk_z "$tk_sproute_grind"; }
+tk_grind_reinsert_c_check() {
+  tk_reason; tk_keep && rd_message 1 && grep -q 'reinsert `gPR`' "$(rd_log 0)"
+}
+tk_grind_param_s0() {
+  rd_package; tk_a; tk_z ''
+  printf '@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl\n' >> T/A.lean
+  tk_b 'grind [gR_eq]' 'gP 3 = 3'
+}
+tk_grind_param_s1() { tk_z "$tk_sproute_grind"; }
+tk_grind_param_c_check() { tk_reason; tk_keep && rd_message 2; }
 tk_rm_caught() { # tree, self or classes: the decision of B's state-1 build (`rd_site`) is that layer's
   local rule cause
   rule=$(rd_site rule) cause=$(rd_site cause)
@@ -954,6 +979,9 @@ tk_rm_define() { # CASE OFF EXPECT
   if [ "$3" = stale ]; then
     eval "${c}_c_check() { $1_c_check; }"
     tk_ctl_expect[$c]=stale
+  elif [[ $3 = built:* ]]; then
+    eval "${c}_c_check() { tk_reason; rd_built && tk_rm_caught ${3#built:}; }"
+    tk_ctl_expect[$c]=pass
   else
     eval "${c}_c_check() { $1_c_check && tk_rm_caught $3; }"
     tk_ctl_expect[$c]=pass
@@ -972,6 +1000,7 @@ tk_rm_matrix tk_inst_none_hit rule=tree shape=tree check=tree shape_check=tree r
   all=stale
 tk_rm_matrix tk_grind_hit rule=stale shape=tree check=tree all=stale
 tk_rm_matrix tk_grind_seen rule=self all=stale
+tk_rm_matrix tk_grind_reinsert rule=built:self
 
 # (7) The readers that record what B reads of a keyed index: the keyed retrievals for code outside the toolchain
 # (`Simp.getMatchingSimpTheorems`, `getGlobalInstancesByKey`) and the running simp set's name readers
