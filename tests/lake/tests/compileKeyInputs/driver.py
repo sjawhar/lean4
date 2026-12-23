@@ -19,6 +19,9 @@ Each runs in the way `plain` (usage cutoff off; only the input changes between t
 way `index` (the usage index, lakekeep-02 `index`: `T.N`'s outputs and trace are removed before the state-1 build,
 and a writable artifact cache holds the state-0 compile). Cases are the arguments, else `CASES`, else every case.
 
+With MODULE_FIXTURES=1 (the sibling test `compileKeyInputsModules`), every Lean file of a case is a `module` file
+(`usageCutoffCompiled/modulize.py`), so that the cutoff way decides under the module-file cutoff.
+
 Each case builds state 0 and state 1 from scratch in trees of their own (the fresh values), then state 0 and state 1
 one after the other in one tree. Its result is:
   GAP        the state-1 build in the shared tree exited 0, did not compile `T.N`, and gave another value than the
@@ -29,18 +32,26 @@ one after the other in one tree. Its result is:
   INVALID    a build failed, or the fresh builds agree while the compile saw the input
 The script exits 0 when every case is NO GAP or NOT HANDED.
 """
-import json, os, re, shlex, shutil, subprocess, sys, tempfile
+import importlib.util, json, os, re, shlex, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
 ROOT = Path(tempfile.mkdtemp(prefix="work-", dir=Path.cwd()))
 LAKE = shlex.split(os.environ.get("LAKE", "lake"))
+MODULES = os.environ.get("MODULE_FIXTURES") == "1"
 ENV = os.environ.copy()
 for k in ["LAKE_USAGE_CUTOFF", "LAKE_USAGE_CUTOFF_KEEP", "LAKE_USAGE_CUTOFF_TRACE", "LAKE_REMOTE_EXEC",
-          "LAKE_REMOTE_CACHE", "LAKE_LEAN_ENV", "LAKEKEEP_SELECT", "CASES"]:
+          "LAKE_REMOTE_CACHE", "LAKE_LEAN_ENV", "LAKEKEEP_SELECT", "MODULE_FIXTURES", "CASES"]:
     ENV.pop(k, None)
 ENV.update(LAKE_CACHE_DIR="", LAKE_ARTIFACT_CACHE="false", LAKE_RESTORE_ARTIFACTS="false")
 OUT = Path(".lake/build/lib/lean/T")
 RESULTS = []
+if MODULES:
+    # loaded from the checked-in tree, which gets no `__pycache__`
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("modulize", HERE.parent / "usageCutoffCompiled/modulize.py")
+    modulize = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulize)
 
 READ = '''import Lean
 import T.M
@@ -71,7 +82,7 @@ def outside(p):
 
 def put(p, text):
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text)
+    p.write_text(modulize.convert(text, {}) if MODULES and p.suffix == ".lean" else text)
 
 
 def write_state(p, input, way, state):
@@ -96,9 +107,10 @@ def write_state(p, input, way, state):
     if input == "outside":
         put(outside(p), "b\n" if state else "a\n")
     put(p / "lakefile.toml", 'name = "layer1"\n' + libs)
-    # The plain way edits nothing else; the cutoff way also changes `T.b`, which state 0 did not read
-    b = 'def T.b : Bool := true\n' if way == "plain" or state else 'def T.b : Nat := 2\n'
-    put(p / "T/M.lean", 'def T.a : Nat := 1\n' + b)
+    # The plain way edits nothing else; the cutoff way also changes `T.b`, which state 0 did not read. `T.b` has no
+    # compiled code, so the edit leaves `T.M`'s IR, which a `module` importer that runs code pins, as it was
+    b = 'Bool := true' if way == "plain" or state else 'Nat := 2'
+    put(p / "T/M.lean", f'def T.a : Nat := 1\nnoncomputable def T.b : {b}\n')
     for d in ("old", "new"):
         shutil.rmtree(p / d, ignore_errors=True)
     if (p / "T/N.lean").exists():
@@ -146,6 +158,8 @@ def case(input, way):
     s1 = run(inc, name + "-s1", input, 1, cutoff, cache)
     row = dict(name=name, fresh0=b0["value"], fresh1=b1["value"], observed=s1["value"], built=s1["built"],
                seen=[b0["seen"], b1["seen"], s0["seen"], s1["seen"]], exit_codes=[b0["exit"], b1["exit"], s0["exit"], s1["exit"]])
+    if MODULES:
+        row["modules"] = True
     if any(x["exit"] or x["value"] is None for x in (b0, b1, s0, s1)):
         status = "INVALID"
     elif b0["value"] == b1["value"]:
