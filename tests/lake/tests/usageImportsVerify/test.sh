@@ -20,6 +20,7 @@ ALL="$ALL sigterm killed-compile memory-progress"
 ALL="$ALL roots-other-target roots-outside-importer roots-graph-gap roots-malformed"
 ALL="$ALL roots-graph-empty roots-graph-lacks-edit roots-gen-outside generated-edit"
 ALL="$ALL roots-graph-stale roots-unescaped roots-gen-inside"
+ALL="$ALL roots-graph-stale-outside roots-graph-aliased roots-glob-root roots-exe-root roots-gen-missing"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do

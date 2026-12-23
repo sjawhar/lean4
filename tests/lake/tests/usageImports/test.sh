@@ -457,10 +457,14 @@ rc=0
 test_exp "$rc" = 0
 test_cmd_fails grep -F ': remove import' report-only.err
 # Progress (INTERFACE.md, section analyze): each stage of the analysis begins with a line on the standard error, its
-# rounds and their pins named, so that a run of hours shows where it is
-for s in 'read the inputs' 'manifest' 'closures' 'read sets' 'record checks' 'needs' 'round 1: removals' \
-    'round 1: order check' 'replacements' 'rows' 'done'; do
+# rounds and their pins named, so that a run of hours shows where it is; a stage gives how much it has to do only when
+# it counts how far it is
+for s in 'closures' 'record checks' 'providers' 'needs' 'round 1: removals' 'round 1: order check' \
+    'closures after the removals' 'replacements' 'closures after the replacements'; do
   test_cmd grep -E "^usage-imports analyze: stage $s \\([0-9]+ to do\\) at [0-9]+ ms$" report-only.err
+done
+for s in 'read the inputs' 'manifest' 'read sets' 'rows' 'done'; do
+  test_cmd grep -E "^usage-imports analyze: stage $s at [0-9]+ ms$" report-only.err
 done
 test_cmd grep -E '^usage-imports analyze: round 1: the order check pinned [0-9]+ imports at [0-9]+ ms$' report-only.err
 

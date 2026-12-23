@@ -70,7 +70,7 @@ for c in sys.argv[2:]:
     ok = (v is None if want == 'null' else v is (want == 'true') if want in ('true', 'false') else v == want) \
         if op == '=' else \
         (isinstance(v, str) and want in v) if op == '~' else \
-        (isinstance(v, int) and v == int(want)) if op == '#' else (isinstance(v, int) and v > 0)
+        (type(v) is int and v == int(want)) if op == '#' else (type(v) is int and v > 0)
     print(('ok   ' if ok else 'FAILURE: ') + f'{c} (the record has {json.dumps(v)[:300]})')
     bad += not ok
 sys.exit(1 if bad else 0)
@@ -89,6 +89,18 @@ for a in sys.argv[2:]:
     mods[m] = [i for i in imps.split(',') if i]
 json.dump({'schema': 'lean-closure-graph/2', 'modules': mods}, open(sys.argv[1], 'w'))
 EOF
+}
+# rootsTop: the workspace of the roots cases: the root T.Top imports T.Edit, and U.Ci, in the library U, imports it too;
+# the cases vary the roots file and the graph, not the workspace
+rootsTop() {
+  base
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
+  mkdir -p U
+  printf 'import T.Edit\ndef ciVal : Nat := editVal\n' > U/Ci.lean
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf '[[lean_lib]]\nname = "U"\nglobs = ["U.+"]\n' >> lakefile.toml
+  prepare T U -- T.Base T.Edit T.Spare T.Top U.Ci
+  printf '+T.Top\n' > ../$NAME.roots
 }
 # sealed LOG RECORD STATUS: RECORD has STATUS and names LOG by its SHA-256 and its count of lines, LOG ends with its end
 # line for STATUS, and every line of LOG is one of verify's
@@ -781,8 +793,10 @@ EOF
 # Case 95 (SpeedLead's deep review, M1): the target `gen` writes G's source, .lake/gen/G.lean, with an import of T.Spare
 # it does not read, and the report removes it. As main's generators do (`buildFileUnlessUpToDate'`), it writes the file
 # again only when its inputs change, so an edit survives `verify`'s builds; but a generated source is not the
-# repository's, and the next generation restores the import. So G's proposal is `unverified`, never edited, while
-# T.Edit's is verified
+# repository's, and the next generation restores the import. So G's proposal is `unverified`, never edited, with its
+# source named relative to the workspace (N3), while T.Edit's is verified. A scope that holds everything reports no
+# dependent outside it, G being unverified for its source (N2); `--plant G` is refused (N4); and `--coverage` names G
+# apart instead of counting it verifiable
 generated-edit)
   base
   cat > lakefile.lean <<'EOF'
@@ -812,7 +826,13 @@ EOF
     'G remove=T.Spare keep=T.Base/T.Base/read'
   test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json T G
   test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=verified' 'G remove=unverified' determinism=ok
-  test_cmd grep -F 'generated' verify.json
+  test_cmd grep -F 'its source .lake/gen/G.lean is generated' verify.json
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out scoped.json \
+    --log ../$NAME.scoped.log --scope T --scope G
+  test_cmd grep -E '^usage-imports verify: scope: .*; 0 of 2 edited modules unverified' ../$NAME.scoped.log
+  refused '`verify` cannot edit' --manifest manifest.json --report report.json --out plant.json --plant G T G
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --coverage coverage.json
+  rexpect coverage.json 'notEditable.0.0=G'
   test_cmd grep -Fx 'import T.Spare' .lake/gen/G.lean
   ;;
 
@@ -839,7 +859,7 @@ lean_lib G where
 EOF
   prepare T -- T.Base T.Edit T.Spare T.Top
   graph ../$NAME.graph.json T.Top:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
-  printf '+T.Nope\n' > ../$NAME.roots
+  printf '+X.Nope\n' > ../$NAME.roots
   refused 'not a module of the workspace' --manifest manifest.json --report report.json --out verify.json \
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
   test_cmd_fails test -e .lake/gen/G.lean
@@ -1354,21 +1374,13 @@ roots-outside-importer)
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
   test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
   rexpect verify.json 'roots.outside.0.count#1' 'roots.outside.0.kinds.module#1' 'roots.outside.0.kinds.lean_lib=null' \
-    'roots.outside.0.ci#0'
-  test_cmd grep -F '"module":["U","Out"]' verify.json
+    'roots.outside.0.ci#0' 'roots.outside.0.first.module.0=U' 'roots.outside.0.first.module.1=Out'
   ;;
 
 # Case 90: the CI graph names U.Ci, an importer of T.Edit, which the roots' closure lacks: the roots do not cover what
 # CI builds, so T.Edit's proposal is `unverified`, its reason naming U.Ci, never verified
 roots-graph-gap)
-  base
-  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
-  mkdir -p U
-  printf 'import T.Edit\ndef ciVal : Nat := editVal\n' > U/Ci.lean
-  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
-  printf '[[lean_lib]]\nname = "U"\nglobs = ["U.+"]\n' >> lakefile.toml
-  prepare T U -- T.Base T.Edit T.Spare T.Top U.Ci
-  printf '+T.Top\n' > ../$NAME.roots
+  rootsTop
   graph ../$NAME.graph.json T.Top:T.Edit U.Ci:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
   test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
@@ -1381,14 +1393,7 @@ roots-graph-gap)
 # importers would pass on nothing. A root no graph holds is refused before any build: the graphs are not CI's graphs
 # of these roots
 roots-graph-empty)
-  base
-  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
-  mkdir -p U
-  printf 'import T.Edit\ndef ciVal : Nat := editVal\n' > U/Ci.lean
-  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
-  printf '[[lean_lib]]\nname = "U"\nglobs = ["U.+"]\n' >> lakefile.toml
-  prepare T U -- T.Base T.Edit T.Spare T.Top U.Ci
-  printf '+T.Top\n' > ../$NAME.roots
+  rootsTop
   printf '{"schema": "lean-closure-graph/2", "modules": {}}\n' > ../$NAME.graph.json
   refused 'which no --roots-graph holds' --manifest manifest.json --report report.json --out verify.json \
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
@@ -1398,11 +1403,7 @@ roots-graph-empty)
 # Case 93 (ReviewRoots R1): the CI graph holds the root T.Top, with its header's imports, but not T.Edit, so the
 # importers CI builds of T.Edit are unknown: its proposal is `unverified`, never verified
 roots-graph-lacks-edit)
-  base
-  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
-  toml
-  prepare T -- T.Base T.Edit T.Spare T.Top
-  printf '+T.Top\n' > ../$NAME.roots
+  rootsTop
   graph ../$NAME.graph.json T.Top:T.Edit
   test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
@@ -1415,14 +1416,63 @@ roots-graph-lacks-edit)
 # header imports T.Edit. A graph whose imports of a module of the roots' closure are not its header's is refused (exit
 # 2) before any build, naming the module
 roots-graph-stale)
-  base
-  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
-  toml
-  prepare T -- T.Base T.Edit T.Spare T.Top
-  printf '+T.Top\n' > ../$NAME.roots
+  rootsTop
   graph ../$NAME.graph.json T.Top:T.Base T.Edit:T.Base,T.Spare T.Base: T.Spare:
   refused 'T.Top imports T.Base there' --manifest manifest.json --report report.json --out verify.json \
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  ;;
+
+# Case 99 (SpeedLead's deep review N1): the graph's row of U.Ci, outside the roots' closure, is stale: it says U.Ci
+# imports T.Base, where U.Ci's header imports T.Edit. Every module the graph holds and the workspace read is checked,
+# not only the closure's: the run is refused (exit 2), naming U.Ci
+roots-graph-stale-outside)
+  rootsTop
+  graph ../$NAME.graph.json T.Top:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare: U.Ci:T.Base
+  refused 'U.Ci imports T.Base there' --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  ;;
+
+# Case 100 (SpeedLead's quality review Q3): the graph has the keys `T.Top` and `T.«Top»`, which name one module. Which
+# row the checks read and which edges the lookups walk would depend on the order of the keys: the graph is refused
+# (exit 2), naming both keys
+roots-graph-aliased)
+  rootsTop
+  graph ../$NAME.graph.json T.Top:T.Edit 'T.«Top»:T.Base' T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  refused 'both name T.Top' --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  ;;
+
+# Case 101 (SpeedLead's quality review Q1): the root T.Hidden is a module Lake builds (`lake build +T.Hidden`), which no
+# glob of T reaches and the manifest leaves out (case 02's workspace). `verify` resolves the roots as Lake does, so the
+# run builds T.Hidden and verifies T.Edit's removal
+roots-glob-root)
+  base
+  printf 'import T.Edit\n' > T.lean
+  printf 'import T.Edit\ndef hiddenVal : Nat := editVal\n' > T/Hidden.lean
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T", "T.Edit", "T.Base", "T.Spare"]\n' \
+    > lakefile.toml
+  prepare T +T.Hidden -- T T.Base T.Edit T.Spare
+  printf '+T.Hidden\n' > ../$NAME.roots
+  graph ../$NAME.graph.json T.Hidden:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  rexpect verify.json 'roots.closure#4' 'specs.0=+T.Hidden'
+  ;;
+
+# Case 102 (SpeedLead's final gate, with Q1): the root App is an executable's root, in no library. Lake builds
+# `+App`, so `verify` resolves it as Lake does and verifies T.Edit's removal through it
+roots-exe-root)
+  base
+  printf 'import T.Edit\ndef main : IO Unit := IO.println editVal\n' > App.lean
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf '[[lean_exe]]\nname = "app"\nroot = "App"\n' >> lakefile.toml
+  prepare T +App -- T.Base T.Edit T.Spare
+  printf '+App\n' > ../$NAME.roots
+  graph ../$NAME.graph.json App:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
   ;;
 
 # Case 97 (SpeedLead's deep review m3): the roots file names T.«altr-juart» unescaped, `+T.altr-juart`, which Lake's
@@ -1475,21 +1525,47 @@ EOF
   test_cmd test -e .lake/gen/G.lean
   ;;
 
+# Case 103 (SpeedLead's deep review N4): as case 98, but the target `gen` writes nothing: the source of G, which the root
+# R.Top imports, is still missing after a build of the targets its library needs, and the run is refused (exit 2). R.Top
+# is in a library of its own, so that the fixture's build of T does not need G
+roots-gen-missing)
+  base
+  mkdir -p R
+  printf 'import G\ndef topVal : Nat := g\n' > R/Top.lean
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+lean_lib R where
+  roots := #[`R.Top]
+target gen pkg : FilePath := do
+  Job.async do return pkg.dir / ".lake/gen/G.lean"
+lean_lib G where
+  srcDir := ".lake/gen"
+  roots := #[`G]
+  needs := #[gen]
+EOF
+  prepare T -- T.Base T.Edit T.Spare
+  printf '+R.Top\n' > ../$NAME.roots
+  graph ../$NAME.graph.json R.Top:G G:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  refused 'no source of G, even after a build' --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  ;;
+
 # Case 91: a roots file or graph `verify` cannot take is refused (exit 2) before any build: a line without `+`, a
 # facet, a name that is no module of the workspace, an empty file, a graph of another schema, `--roots` without a
-# graph, and `--roots` with `--scope` or with targets
+# graph, a graph without `--roots`, and `--roots` with `--scope`, with targets or with `--coverage`
 roots-malformed)
-  base
-  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
-  toml
-  prepare T -- T.Base T.Edit T.Spare T.Top
+  rootsTop
   graph ../$NAME.graph.json T.Top:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
   V='--manifest manifest.json --report report.json --out verify.json'
   printf 'T.Top\n' > ../$NAME.roots
   refused 'is not a `+module` spec' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
   printf '+T.Top:olean\n' > ../$NAME.roots
   refused 'is not a `+module` spec' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
-  printf '+T.Nope\n' > ../$NAME.roots
+  printf '+X.Nope\n' > ../$NAME.roots
   refused 'not a module of the workspace' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
   : > ../$NAME.roots
   refused 'names no root' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
@@ -1499,6 +1575,9 @@ roots-malformed)
   refused 'needs `--roots-graph <graph.json>`' $V --roots ../$NAME.roots
   refused 'excludes' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json --scope T
   refused 'excludes' $V --roots ../$NAME.roots --roots-graph ../$NAME.graph.json T
+  refused 'needs `--roots <roots.txt>`' $V --roots-graph ../$NAME.graph.json
+  refused 'excludes `--coverage`' --manifest manifest.json --report report.json --coverage cov.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
   ;;
 
 *)
