@@ -1069,18 +1069,6 @@ public def Facts.recording (f : Facts m) (note : (FactReads → FactReads) → m
 
 end UsageDecide
 
-/-- The finer usage keys (`Lean.ModuleUsage.UsageKey`) that Lake's decisions read whole (`Facts.keysOff`): those
-`LAKE_USAGE_KEYS_OFF` names, read with the parser the gate shares (`UsageKey.parseList`; unset or empty: none), with
-the release's default set (`UsageKey.releaseDefaultOff`), each once, in `UsageKey.all`'s order; or the error that names
-a name it does not know, which fails the build. The one source of the set, for the decision and the module's trace
-(`Lake.usageKeysOffTrace`), so lists that name the same keys give the same value. -/
-public def usageKeysOff : BaseIO (Except String (Array ModuleUsage.UsageKey)) := do
-  match ModuleUsage.UsageKey.parseList ((← IO.getEnv "LAKE_USAGE_KEYS_OFF").getD "") with
-  | .error e => return .error ("LAKE_USAGE_KEYS_OFF: " ++ e)
-  | .ok named =>
-    let off := named ++ ModuleUsage.UsageKey.releaseDefaultOff
-    return .ok (ModuleUsage.UsageKey.all.filter fun k => off.any (·.name == k.name))
-
 /-- The release's default set of keys read whole (`Facts.defaultOff`): `Lean.ModuleUsage.UsageKey.releaseDefaultOff`
 with the keys a test adds through `LAKE_USAGE_KEYS_DEFAULT_OFF_TEST` (`UsageKey.parseList`; unset or empty: none), or
 the error that names one it does not know, which fails the build. -/
@@ -1090,6 +1078,21 @@ public def usageKeysDefaultOff : BaseIO (Except String (Array ModuleUsage.UsageK
     | .ok ks => .ok <| ks.foldl (init := ModuleUsage.UsageKey.releaseDefaultOff) fun acc k =>
       if acc.any (·.name == k.name) then acc else acc.push k
     | .error e => .error s!"LAKE_USAGE_KEYS_DEFAULT_OFF_TEST: {e}"
+
+/-- The finer usage keys (`Lean.ModuleUsage.UsageKey`) that Lake's decisions read whole (`Facts.keysOff`): those
+`LAKE_USAGE_KEYS_OFF` names, read with the parser the gate shares (`UsageKey.parseList`; unset or empty: none), with
+the release's default set as `usageKeysDefaultOff` reads it, each once, in `UsageKey.all`'s order; or the error that
+names a name either setting does not know, which fails the build. The one source of the set, for the decision and the
+module's trace (`Lake.usageKeysOffTrace`), so lists that name the same keys give the same value. -/
+public def usageKeysOff : BaseIO (Except String (Array ModuleUsage.UsageKey)) := do
+  match ModuleUsage.UsageKey.parseList ((← IO.getEnv "LAKE_USAGE_KEYS_OFF").getD "") with
+  | .error e => return .error ("LAKE_USAGE_KEYS_OFF: " ++ e)
+  | .ok named =>
+    match ← usageKeysDefaultOff with
+    | .error e => return .error e
+    | .ok dflt =>
+      let off := named ++ dflt
+      return .ok (ModuleUsage.UsageKey.all.filter fun k => off.any (·.name == k.name))
 
 /-- What a stale module's usage records say about it (`Module.usageVerdict`). -/
 public inductive UsageVerdict
