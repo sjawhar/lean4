@@ -138,8 +138,8 @@ expect_raw 'T.A:stamp,T.B:executed'
 
 # With the usage cutoff on, a module whose trace names a service record that Lake rejected goes to the service, as one
 # without a record does. The rejection's marker (`Module.rejectedRecordFile`: the trace's name, then the SHA-256 of the
-# record's JSON, compact with sorted keys as Lean writes it, with the service's read record named by its size alone)
-# stays beside a trace that names the record when a Lake stops between the two steps of `Module.retireRecord`
+# record's JSON without the service's read record, compact with sorted keys as Lean writes it) stays beside a trace that
+# names the record when a Lake stops between the two steps of `Module.retireRecord`
 LAKE_USAGE_CUTOFF=1 new_case rejected-on
 lines rejected-on-fill '*:result=executed|cached,action=digest,outputs=digests,code=null'
 if stamping; then test_cmd stamp_of "$T" T.A; fi
@@ -148,8 +148,7 @@ import hashlib, json, sys
 trace = sys.argv[1]
 with open(trace) as f:
     record = json.load(f)["remote"]
-reads = record["outputs"]["reads"]
-reads["digest"] = "/" + reads["digest"].split("/")[1]
+del record["outputs"]["reads"]
 record = json.dumps(record, separators=(",", ":"), sort_keys=True)
 open(f"{trace}.remote-rejected-{hashlib.sha256(record.encode()).hexdigest()}", "w").close()
 PY

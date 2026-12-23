@@ -1937,17 +1937,14 @@ record) and its local file. -/
 def Module.remoteOutputFiles (mod : Module) (usage : Bool) : List (String × String × FilePath) :=
   (remoteModuleOutputs ++ remoteReadsOutput :: (if usage then remoteUsageOutputs else [])).map (·.files mod)
 
-/- A workspace-local rejection leaves shared mappings untouched. Its key includes the whole record:
-an action that was rebuilt with different outputs must not be rejected with the old result. It ends when a run of the
-module answers with the record again and a hash action past the action cache reads every output of the record
-(`Module.buildRemote`). The key holds the service's read record (`remoteReadsOutput`) by its size alone: that record
-names the action's input root and the times and inode numbers of the files the compile opened, so a run of the same
-action past the action cache gives other bytes for it. -/
+/- A workspace-local rejection leaves shared mappings untouched. Its key includes the whole record but the service's
+read record (`remoteReadsOutput`): an action that was rebuilt with different outputs must not be rejected with the old
+result. It ends when a run of the module answers with the record again and a hash action past the action cache reads
+every output of the record (`Module.buildRemote`). The read record names the action's input root and the times and
+inode numbers of the files the compile opened, in decimal, so a run of the same action past the action cache gives
+other bytes for it, of another size too. -/
 def Module.rejectedRecordFile (mod : Module) (record : RemoteExec.Record) : FilePath :=
-  let ext := remoteReadsOutput.ext
-  let outputs := match record.outputs.get? ext with
-    | some o => record.outputs.insert ext {o with digest := {o.digest with hash := ""}}
-    | none => record.outputs
+  let outputs := record.outputs.erase remoteReadsOutput.ext
   let key := (sha256Bytes (toJson {record with outputs}).compress.toUTF8).hex
   mod.traceFile.addExtension s!"remote-rejected-{key}"
 
