@@ -13,6 +13,7 @@ public import Std.Data.HashSet.Basic
 public import Std.Data.TreeMap.Basic
 public import Std.Data.TreeSet.Basic
 public import Lean.Data.PersistentHashMap
+public import Lean.Data.PersistentArray
 
 /-!
 # Build-store reservations
@@ -134,6 +135,42 @@ public instance : GetElem? (PersistentMap κ β) κ β (fun m k => (m.trie.find?
   getElem? m k := m.trie.find? k
 
 end PersistentMap
+
+/--
+Values by the ids of a counter, such as records'. The ids are dense, so an insert is an array push: in
+the runtime's shared state a `Lean.PersistentArray` push copies a short tail, where a `Std.TreeMap`
+insert copies a path of nodes.
+-/
+public structure IdMap (β : Type v) where
+  slots : Lean.PersistentArray (Option β) := {}
+
+namespace IdMap
+
+variable {β : Type v}
+
+public def get? (m : IdMap β) (i : Nat) : Option β :=
+  if i < m.slots.size then m.slots.get! i else none
+
+def padTo (slots : Lean.PersistentArray (Option β)) : Nat → Lean.PersistentArray (Option β)
+  | 0 => slots
+  | n + 1 => padTo (slots.push none) n
+
+/-- Sets the value of `i`; ids below it that were never inserted read as absent. -/
+public def insert (m : IdMap β) (i : Nat) (v : β) : IdMap β :=
+  if i < m.slots.size then ⟨m.slots.set i (some v)⟩
+  else ⟨(padTo m.slots (i - m.slots.size)).push (some v)⟩
+
+/-- The entries in increasing id order. -/
+public def toList (m : IdMap β) : List (Nat × β) :=
+  let step (acc : List (Nat × β) × Nat) (v? : Option β) :=
+    (match v? with | some v => (acc.2, v) :: acc.1 | none => acc.1, acc.2 + 1)
+  (m.slots.foldl step ([], 0)).1.reverse
+
+public instance : GetElem? (IdMap β) Nat β (fun m i => (m.get? i).isSome) where
+  getElem m i h := (m.get? i).get h
+  getElem? m i := m.get? i
+
+end IdMap
 
 /-- Orders the links on one held task by holder, then by the holder's record. -/
 public def linkCmp (a b : Nat × RecId) : Ordering :=
@@ -344,7 +381,7 @@ gains an entry only when a key, record or token first gets a value, and never lo
 -/
 public structure CellTable (κ : Type) (σ : Type) [BEq κ] [Hashable κ] where
   keys : PersistentMap κ KeyCells := {}
-  records : Std.TreeMap RecId (RecordCells κ) := {}
+  records : IdMap (RecordCells κ) := {}
   tokens : Std.TreeMap Nat (TokenCells κ σ) := {}
   joins : Std.TreeMap JoinId (Join κ) := {}
   index : JoinIndex κ := {}
@@ -468,7 +505,7 @@ public def toTable (c : CellTable κ σ) : BaseIO (Table κ σ) := do
     if let some r ← cells.reservation.get then t := {t with reservations := t.reservations.insert k r}
     if let some rs ← cells.live.get then t := {t with live := t.live.insert k rs}
     if let some hs ← cells.keyHolders.get then t := {t with keyHolders := t.keyHolders.insert k hs}
-  for (r, cells) in c.records do
+  for (r, cells) in c.records.toList do
     t := {t with records := t.records.insert r (← cells.read)}
   for (id, cells) in c.tokens do
     if let some ts ← cells.kept.get then t := {t with kept := t.kept.insert id ts}
