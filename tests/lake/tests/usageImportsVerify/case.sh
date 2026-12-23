@@ -1338,7 +1338,8 @@ roots-other-target)
   ;;
 
 # Case 89: U.Out imports T.Edit, and no root reaches it, nor does the CI graph name it: it is not built, the
-# record lists it as outside (the module U.Out and the library U), and T.Edit's removal is verified
+# record lists it as outside (the module U.Out; no library, as CI's roots build modules, never a library, so a library
+# would only repeat its modules: SpeedLead's deep review m1), and T.Edit's removal is verified
 roots-outside-importer)
   base
   printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
@@ -1352,7 +1353,7 @@ roots-outside-importer)
   test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
   test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
-  rexpect verify.json 'roots.outside.0.count#3' 'roots.outside.0.kinds.module#1' 'roots.outside.0.kinds.lean_lib#2' \
+  rexpect verify.json 'roots.outside.0.count#1' 'roots.outside.0.kinds.module#1' 'roots.outside.0.kinds.lean_lib=null' \
     'roots.outside.0.ci#0'
   test_cmd grep -F '"module":["U","Out"]' verify.json
   ;;
@@ -1394,20 +1395,84 @@ roots-graph-empty)
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
-# Case 93 (ReviewRoots R1): the CI graph holds the root T.Top but not T.Edit, so the importers CI builds of T.Edit are
-# unknown: its proposal is `unverified`, never verified
+# Case 93 (ReviewRoots R1): the CI graph holds the root T.Top, with its header's imports, but not T.Edit, so the
+# importers CI builds of T.Edit are unknown: its proposal is `unverified`, never verified
 roots-graph-lacks-edit)
   base
   printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
   toml
   prepare T -- T.Base T.Edit T.Spare T.Top
   printf '+T.Top\n' > ../$NAME.roots
-  graph ../$NAME.graph.json T.Top:
+  graph ../$NAME.graph.json T.Top:T.Edit
   test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
   test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=unverified'
   test_cmd grep -F 'no CI graph holds T.Edit' verify.json
   rexpect verify.json 'roots.outside.0.inGraphs=false'
+  ;;
+
+# Case 96 (SpeedLead's deep review m2): the CI graph is of another tree: it says T.Top imports T.Base, where T.Top's
+# header imports T.Edit. A graph whose imports of a module of the roots' closure are not its header's is refused (exit
+# 2) before any build, naming the module
+roots-graph-stale)
+  base
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
+  toml
+  prepare T -- T.Base T.Edit T.Spare T.Top
+  printf '+T.Top\n' > ../$NAME.roots
+  graph ../$NAME.graph.json T.Top:T.Base T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  refused 'T.Top imports T.Base there' --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  ;;
+
+# Case 97 (SpeedLead's deep review m3): the roots file names T.«altr-juart» unescaped, `+T.altr-juart`, which Lake's
+# target spec does not read as that module. `verify` builds the roots by the names it read and checked, escaped as Lake
+# reads them back, so the run verifies T.Edit's removal
+roots-unescaped)
+  base
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/altr-juart.lean
+  toml
+  prepare T -- T.Base T.Edit T.Spare
+  printf '+T.altr-juart\n' > ../$NAME.roots
+  graph ../$NAME.graph.json 'T.«altr-juart»:T.Edit' T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  test_cmd grep -F '"specs":["+T.«altr-juart»"' verify.json
+  ;;
+
+# Case 98 (SpeedLead's deep review m4): the root T.Top imports G, whose source the target `gen` writes; G imports
+# T.Edit. Under `--roots`, the generator is in the closure, so `verify` builds it, and verifies T.Edit's removal through
+# the generated importer
+roots-gen-inside)
+  base
+  printf 'import G\ndef topVal : Nat := g\n' > T/Top.lean
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target gen pkg : FilePath := do
+  let out := pkg.dir / ".lake/gen/G.lean"
+  Job.async do
+    buildFileUnlessUpToDate' out (text := true) do
+      createParentDirs out
+      IO.FS.writeFile out "import T.Edit\ndef g : Nat := editVal\n"
+    return out
+lean_lib G where
+  srcDir := ".lake/gen"
+  roots := #[`G]
+  needs := #[gen]
+EOF
+  prepare G -- T.Base T.Edit T.Spare
+  rm -rf .lake/gen
+  printf '+T.Top\n' > ../$NAME.roots
+  graph ../$NAME.graph.json T.Top:G G:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' determinism=ok
+  test_cmd test -e .lake/gen/G.lean
   ;;
 
 # Case 91: a roots file or graph `verify` cannot take is refused (exit 2) before any build: a line without `+`, a

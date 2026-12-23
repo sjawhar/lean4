@@ -19,6 +19,7 @@ ALL="$ALL scope-trace-clear scope-trace-failed scope-trace-escaped dep-exe-missi
 ALL="$ALL sigterm killed-compile memory-progress"
 ALL="$ALL roots-other-target roots-outside-importer roots-graph-gap roots-malformed"
 ALL="$ALL roots-graph-empty roots-graph-lacks-edit roots-gen-outside generated-edit"
+ALL="$ALL roots-graph-stale roots-unescaped roots-gen-inside"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do
