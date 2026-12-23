@@ -382,11 +382,24 @@ def setters : Array String := #["setNextRecord", "setNextJoin", "setJoins", "set
 
 /--
 The runtime instance, counting the calls of each write in `setters`' order: every write must be
-called by some sequence, so that no cell is left out of the comparison.
+called by some sequence, so that no cell is left out of the comparison. It reads `Impl.rehashLosesKey`.
 -/
-abbrev Counted := StateT (Array Nat) Cells
+abbrev Counted := StateT (Array Nat) (ReaderT Bool Cells)
 
 def wrote (i : Nat) : Counted Unit := modifyThe (Array Nat) (·.modify i (· + 1))
+
+/--
+A write of a key's cells. Under `rehashLosesKey`, a write that rehashed the key cells, at a key's first
+value, then empties the first bucket that holds a key, as a rehash that dropped that bucket would.
+-/
+def keyWrite (i : Nat) (write : Cells Unit) : Counted Unit := do
+  wrote i
+  let before := (← getThe (CellTable Nat Nat Unit)).keys.buckets.size
+  write
+  unless ← read do return
+  let keys := (← getThe (CellTable Nat Nat Unit)).keys
+  if keys.buckets.size != before then
+    if let some bucket ← keys.buckets.findM? fun b => return !(← b.get).isEmpty then bucket.set []
 
 def addWrites (a b : Array Nat) : Array Nat :=
   (Array.range setters.size).map fun i => a.getD i 0 + b.getD i 0
@@ -401,11 +414,11 @@ instance : TableStore Nat Nat Counted where
   index := monadLift (TableStore.index (m := Cells))
   setIndex index := do wrote 3; monadLift (TableStore.setIndex (m := Cells) index)
   reservation? k := monadLift (TableStore.reservation? (m := Cells) k)
-  setReservation k v := do wrote 4; monadLift (TableStore.setReservation (m := Cells) k v)
+  setReservation k v := keyWrite 4 (TableStore.setReservation (m := Cells) k v)
   live? k := monadLift (TableStore.live? (m := Cells) k)
-  setLive k v := do wrote 5; monadLift (TableStore.setLive (m := Cells) k v)
+  setLive k v := keyWrite 5 (TableStore.setLive (m := Cells) k v)
   keyHolders? k := monadLift (TableStore.keyHolders? (m := Cells) k)
-  setKeyHolders k v := do wrote 6; monadLift (TableStore.setKeyHolders (m := Cells) k v)
+  setKeyHolders k v := keyWrite 6 (TableStore.setKeyHolders (m := Cells) k v)
   record? r := monadLift (TableStore.record? (m := Cells) r)
   finished? r := monadLift (TableStore.finished? (m := Cells) r)
   key? r := monadLift (TableStore.key? (m := Cells) r)
@@ -555,8 +568,9 @@ structure Applied where
   runtime : Counted (List Nat)
 
 /-- Reruns the transition through the runtime instance, on fresh cells that hold `before`. -/
-def Applied.check (a : Applied) (writes : Array Nat) : BaseIO (Option String × Array Nat) := do
-  let ((outcome, writes), cells) ← (a.runtime.run writes).run (← runtimeCells a.before)
+def Applied.check (a : Applied) (rehashLosesKey : Bool) (writes : Array Nat) :
+    BaseIO (Option String × Array Nat) := do
+  let ((outcome, writes), cells) ← ((a.runtime.run writes).run rehashLosesKey).run (← runtimeCells a.before)
   let diverged := (divergence a.outcome a.after outcome (← cells.toTable)).map
     (s!"{a.name} from table={encodeTable a.before} rest={encodeRest a.before}: " ++ ·)
   return (diverged, writes)
@@ -1214,6 +1228,8 @@ structure Impl where
   noKeptTrigger : Bool := false
   /-- A locked hold's search does not start for an ended held cell's kept links, which its record's life end kept. -/
   noLifeEndTrigger : Bool := false
+  /-- The runtime table's rehash of its key cells loses a bucket (`keyWrite`). -/
+  rehashLosesKey : Bool := false
   /-- `none` checks every property; a control checks the one it must fail. -/
   propertyOnly : Option Nat := none
   deriving Repr
@@ -1280,7 +1296,8 @@ def controls : Array (Impl × String × List Nat) := #[
   ({name := "holdForeignCycle", holdForeignCycle := true}, "holdMark", [3]),
   ({name := "holdSkipsPending", holdSkipsPending := true}, "holdKey", [3]),
   ({name := "noKeptTrigger", noKeptTrigger := true}, "keptLinkHold2", [3]),
-  ({name := "noLifeEndTrigger", noLifeEndTrigger := true}, "keptLinkHold2", [3])]
+  ({name := "noLifeEndTrigger", noLifeEndTrigger := true}, "keptLinkHold2", [3]),
+  ({name := "rehashLosesKey", rehashLosesKey := true}, "differentKeys", [5])]
 
 /--
 Controls that run for their outcome only, since no system can fail them: an inner job published after its leave
@@ -3314,7 +3331,7 @@ def checkState (sys : System) (impl : Impl) (decodeCheck rankCheck : Bool) (s : 
   let mut writes := stats.writes
   for (step, next) in moves do
     for applied in next.log do
-      let (diverged, counted) ← applied.check writes
+      let (diverged, counted) ← applied.check impl.rehashLosesKey writes
       writes := counted
       if let some message := diverged then
         return .error ({property := 5, message}, some step)
@@ -4890,7 +4907,7 @@ def Replay.step (name : String) (encode : α → List Nat)
     (expected? : Option (Outcome α) := none) : Replay Unit := do
   let b ← get
   let (o, after) := Id.run ((@step (StateT ModelTable Id) _ _).run b.table)
-  let ((got, writes), cells) ← ((@step Counted _ _).run b.writes).run b.cells
+  let ((got, writes), cells) ← (((@step Counted _ _).run b.writes).run false).run b.cells
   let outcome := encodeOutcome encode o
   let runtimeOutcome := encodeOutcome encode got
   if let some expected := expected?.map (encodeOutcome encode) then
