@@ -743,8 +743,8 @@ written, because its normalized bytes can differ from those of `file` (e.g., in 
 Entries are written by `writeBinFileIfNew`, so an entry's name never holds part of a file.
 
 Returns whether the entry exists afterwards: `some true` when the entry is `file` itself (the same
-inode, so it has `file`'s mode), `some false` when it is another file, `none` when there is no
-entry. Where a hard link into the cache fails (other than for
+inode, so it has `file`'s mode), `some false` when it is another file (also when `linkToEntry` then
+made `file` a link of it), `none` when there is no entry. Where a hard link into the cache fails (other than for
 an existing file), nothing publishes a whole entry without replacing a file, so this caches nothing
 and logs that at the verbose level; the build goes on with `file`. A hard link that fails because
 the file system cannot hard-link (`cannotHardLink`, i.e., `EPERM`) is remembered for the cache's
@@ -753,8 +753,9 @@ write no temporary copy (which could not be linked either). Another error of a h
 (e.g., `EACCES` for a directory that Lake cannot write to, or `EXDEV` for a cache on another file
 system) goes on to the temporary copy, whose write reports an error that prevents it.
 
-Messages name `file` as `shown`: a pinned save (`withPinnedFile`, `withLinkedFile`) passes the build output's path, not
-the private name that it saves from.
+A pinned save (`withPinnedFile`, `withLinkedFile`) passes the private name that it saves from as `file`, and the build
+output's path as `shown`, which messages name. `linkToEntry` relinks that private name: the rename pin's restore takes
+the link to the output's path, the link pin's does not.
 -/
 def Cache.insertEntry
   (cache : Cache) (descr : ArtifactDescr) (file : FilePath) (bytes : ByteArray) (text : Bool)
@@ -767,13 +768,9 @@ def Cache.insertEntry
     match (← (IO.FS.readBinFile entry).toBaseIO) with
     | .ok held =>
       if hashBytes? held text == some descr.hash then
-<<<<<<< HEAD
         -- A text entry holds normalized bytes, which can differ from `file`'s
         unless text do linkToEntry entry file
-        return true
-=======
         return some false
->>>>>>> fa6e9acf
       match (← (cache.quarantine entry descr.relPath.toString).toBaseIO) with
       | .ok moved =>
         logWarning s!"{entry}: cached artifact does not match its content hash; \
@@ -819,7 +816,6 @@ def readEntryBytes? (file : FilePath) (text : Bool) : IO (Option (ByteArray × H
   else
     return some (contents, Hash.ofByteArray contents)
 
-<<<<<<< HEAD
 /-- The device and inode of the object `path` names now (following links), if any. -/
 public def fileId? (path : FilePath) : BaseIO (Option (UInt64 × UInt64)) := do
   match ← path.metadata.toBaseIO with
@@ -1089,7 +1085,7 @@ bytes its name records; else `none`.
 public def entryId? (file entry : FilePath) : BaseIO (Option (UInt64 × UInt64)) := do
   let e ← fileId? entry
   return if e.isSome && (← fileId? file) == e then e else none
-=======
+
 /-- How a save of a build output takes the file that it saves (`Cache.saveArtifactIfMatches`). -/
 public inductive SavePin where
   /-- The file at the output's path, read and linked into the cache by that path. -/
@@ -1107,7 +1103,6 @@ public inductive SavePin where
   -/
   | link
   deriving Inhabited, BEq
->>>>>>> fa6e9acf
 
 /--
 Runs `save` on the file at `file` under a new name of this process in its directory (`uniqueTmpPath`), to which it
@@ -1212,21 +1207,9 @@ nothing new into the cache.
 -/
 public def Cache.saveArtifactIfMatches
   (cache : Cache) (file : FilePath) (expected? : Option Hash)
-<<<<<<< HEAD
-  (ext := "art") (text exe useLocalFile := false) (writeHash := true)
-: LogIO (Except (Option Hash) Artifact) := do
-  let (some (bytes, hash), readObj?) ← withFileObj file (cacheIO <| readEntryBytes? file text)
-    | if expected?.isSome then return .error none else
-        error s!"failed to cache artifact: Tried to read file '{file}' containing non UTF-8 data."
-  if let some expected := expected? then
-    if hash != expected then return .error (some hash)
-  let descr := artifactWithExt hash ext
-  let cacheFile := cache.artifactDir / descr.relPath
-=======
   (ext := "art") (text exe useLocalFile := false) (writeHash := true) (pin := SavePin.unpinned)
   (digest? : Option RemoteExec.RecordOutput := none)
 : LogIO (Except String Artifact) := do
->>>>>>> fa6e9acf
   -- make the local file unwritable where possible to discourage users from
   -- writing to such paths as this can corrupt the cache if the file is hard linked
   let r : IO.AccessRight := {read := true, write := false, execution := exe && !text}
@@ -1234,27 +1217,27 @@ public def Cache.saveArtifactIfMatches
     if expected?.any (hash != ·) then some s!"got {hash}"
     else if digest?.any (!·.matchesBytes bytes) then some "but its bytes do not have the build service's digest"
     else none
-  let insert (src : FilePath) : LogIO (Except String (ArtifactDescr × Option Bool)) := do
-    let some (bytes, hash) ← cacheIO <| readEntryBytes? src text
+  let insert (src : FilePath) : LogIO (Except String (ArtifactDescr × Option Bool × Option FileObj)) := do
+    let (some (bytes, hash), readObj?) ← withFileObj src (cacheIO <| readEntryBytes? src text)
       | if expected?.isSome then return .error "got not UTF-8 text" else
           error s!"failed to cache artifact: Tried to read file '{file}' containing non UTF-8 data."
     if let some why := mismatch? bytes hash then return .error why
     let descr := artifactWithExt hash ext
     cacheIO <| setAccessRightsIfChanged src ⟨r, r, r⟩
-    return .ok (descr, ← cache.insertEntry descr src bytes text (shown := file))
+    return .ok (descr, ← cache.insertEntry descr src bytes text (shown := file), readObj?)
   let replacementMatches (descr : ArtifactDescr) : LogIO Bool := do
     let .ok (some (bytes, hash)) ← (readEntryBytes? file text).toBaseIO | return false
     return hash == descr.hash && (mismatch? bytes hash).isNone
   let removed := "but it was removed while Lake saved it"
   let replaced := "but another file replaced it while Lake saved it"
   -- Renaming or linking a file changes its status-change time, under which the usage cutoff's digest log keeps its
-  -- records
+  -- records, and so loses the object stored with its hash (`storedObj?`)
   let pin ← match pin, expected? with
     | .unpinned, _ | _, none => pure pin
     | _, some expected =>
       let entry := cache.artifactDir / artifactPath expected ext
       pure <| if (← (file.isSameFile entry).toBaseIO) matches .ok true then SavePin.unpinned else pin
-  let inserted : Except String (ArtifactDescr × Option Bool) ← match pin with
+  let inserted : Except String (ArtifactDescr × Option Bool × Option FileObj) ← match pin with
     | .unpinned => insert file
     | .rename =>
       match ← withPinnedFile file insert with
@@ -1267,7 +1250,7 @@ public def Cache.saveArtifactIfMatches
       | some (.ok inserted, false) =>
         if ← replacementMatches inserted.1 then pure (.ok inserted) else pure (.error replaced)
       | some (inserted, _) => pure inserted
-  let (descr, entry?) ← match inserted with
+  let (descr, entry?, readObj?) ← match inserted with
     | .ok inserted => pure inserted
     | .error why => return .error why
   let cached := entry?.isSome
@@ -1278,13 +1261,14 @@ public def Cache.saveArtifactIfMatches
     if writeHash then writeFileHash file descr.hash
   let mtime ← cacheIO <| getMTime (if cached then cacheFile else file)
   let path := if useLocalFile || !cached then file else cacheFile
-  -- The object Lake stores with the hash: the one it read, where its own steps since (the access rights, the cache's
-  -- link) left it as it was; else none, and the first compile handed it reads its bytes. The insert may have replaced
-  -- `file` by a link to an entry with the same bytes (`linkToEntry`), which is another object
+  -- The object Lake stores with the hash: the one it read, where its own steps since (a pin's rename or link and its
+  -- restore, the access rights, the cache's link) left it as it was; else none, and the first compile handed it reads
+  -- its bytes. The insert may have replaced the file it saved by a link to an entry with the same bytes
+  -- (`linkToEntry`), which is another object
   let obj? ← storedObj? path readObj?
   if cached then
     unless (← storeEntryStat cacheFile readObj?) do
-      pendingEntryStats.modify (·.push (cacheFile, hash, text))
+      pendingEntryStats.modify (·.push (cacheFile, descr.hash, text))
   let art : Artifact := {descr, name := file.toString, path, mtime, cacheSkipped := !cached}
   return .ok {art with id? := obj?.map (·.1), state? := obj?.map (·.2)}
 
