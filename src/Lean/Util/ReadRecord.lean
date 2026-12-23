@@ -129,25 +129,45 @@ def realPathVia (dirs : IO.Ref (Std.HashMap String (Option String))) (path : Str
   | _ => return some (if dir == "/" then "/" ++ name else dir ++ "/" ++ name)
 
 /--
+The toolchain's directories, the record's `sysroot` and `libDir`: each lexically normalized as spelled, with its own
+real path, normalized; a directory whose real path is unknown is left out.
+-/
+def toolchainRoots (sysroot libDir : String) : IO (Array (String × String)) :=
+  #[sysroot, libDir].filterMapM fun (d : String) => do
+    let some spelled := normalizePath d | return none
+    let real? := (← (IO.FS.realPath (System.FilePath.mk d)).toBaseIO).toOption.bind (normalizePath ·.toString)
+    let some real := real? | return none
+    return some (spelled, real)
+
+/--
+Whether a path whose normalized spelling is `spelled` and whose normalized real path is `real` lies in the toolchain:
+its spelling under one of `roots`' directories (`toolchainRoots`) and its real path under the real path of that same
+directory. A spelling under the `sysroot` whose real path is under the `libDir`'s real path only (a `libDir` that is a
+link out of the `sysroot`) does not.
+-/
+def underToolchain (roots : Array (String × String)) (spelled real : String) : Bool :=
+  roots.any fun (s, r) => isUnder s spelled && isUnder r real
+
+/--
 Whether the record leaves out `entry` (`#[spelling, op, phases, state, dev, ino, created, read]`): an observation that
 Lake keys by the toolchain's identity, given that the record names the toolchain Lake runs (`Lake.ModuleReads.classify`
-refuses a record that names another): an operation of `toolchainKeyedOps` that allocated nothing, of a path whose
-spelling, lexically normalized, is under one of `roots`, the record's own `sysroot` and `libDir`, normalized, and
-whose real path (that of the spelling as the compile gave it) is under one of `realRoots`, their real paths. A spelling
-that leaves the toolchain by `..` or through a link in it stays in the record, as does one whose real path is unknown,
-and one of an object the compile did not reach (no device), which has no real path: the filter does not look it up,
-so that its own lookups (which the record's test hook `LEAN_TEST_HOLD_AFTER` also sees) observe only objects that
-exist.
+refuses a record that names another): an operation of `toolchainKeyedOps` that allocated nothing, of a path in the
+toolchain (`underToolchain`: its spelling, lexically normalized, under one of `roots`, the record's own `sysroot` and
+`libDir`, and its real path, that of the spelling as the compile gave it, under that directory's real path). A
+spelling that leaves the toolchain by `..` or through a link in it stays in the record, as does one whose real path is
+unknown, and one of an object the compile did not reach (no device), which has no real path: the filter does not look
+it up, so that its own lookups (which the record's test hook `LEAN_TEST_HOLD_AFTER` also sees) observe only objects
+that exist.
 -/
-def keyedByToolchain (roots realRoots : Array String) (dirs : IO.Ref (Std.HashMap String (Option String)))
+def keyedByToolchain (roots : Array (String × String)) (dirs : IO.Ref (Std.HashMap String (Option String)))
     (entry : Array String) : IO Bool := do
   unless entry[6]? != some "1" && toolchainKeyedOps.contains (entry[1]?.getD "") do return false
   if (entry[4]?.getD "").isEmpty then return false
   let spelling := entry[0]?.getD ""
   let some p := normalizePath spelling | return false
-  unless roots.any (isUnder · p) do return false
+  unless roots.any (isUnder ·.1 p) do return false
   let some real ← realPathVia dirs spelling | return false
-  return realRoots.any (isUnder · real)
+  return underToolchain roots p real
 
 /--
 Whether the record leaves out `entry` by the handed rule (`lean --reads-handed`, a compile on the build service): a load
@@ -196,9 +216,7 @@ under the `libDir` (its spelling, normalized) counts under the `libDir`, any oth
 -/
 def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (plant := Plant.none)
     (handed? : Option (Std.HashSet String) := none) : IO (Array (Array String) × Array String) := do
-  let roots := #[sysroot, libDir].filterMap normalizePath
-  let realRoots ← #[sysroot, libDir].filterMapM fun (d : String) =>
-    return (← (IO.FS.realPath (System.FilePath.mk d)).toBaseIO).toOption.bind fun r => normalizePath r.toString
+  let roots ← toolchainRoots sysroot libDir
   let lib? := normalizePath libDir
   let dirs ← IO.mkRef ({} : Std.HashMap String (Option String))
   let mut kept := #[]
@@ -209,10 +227,10 @@ def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (
     if let some handed := handed? then
       if keyedAsHanded handed e then continue
     let drop ← match plant with
-      | .toolchain => pure ((normalizePath spelling).any fun p => roots.any (isUnder · p))
+      | .toolchain => pure ((normalizePath spelling).any fun p => roots.any (isUnder ·.1 p))
       | .prefix => pure (toolchainKeyedOps.contains (e[1]?.getD "") &&
           #[sysroot, libDir].any fun (d : String) => spelling.startsWith d)
-      | _ => keyedByToolchain roots realRoots dirs e
+      | _ => keyedByToolchain roots dirs e
     if drop then
       if (lib?.bind fun l => (normalizePath spelling).map (isUnder l)).getD false then underLib := true
       else underSys := true
