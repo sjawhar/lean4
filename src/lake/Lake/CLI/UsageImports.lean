@@ -3483,7 +3483,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           if coneNow.contains m then (ex, kp.push (m, ks)) else
             let (seen, fresh) := ks.partition fun k => nondetOutputs.contains (m, k)
             (if seen.isEmpty then ex else ex.push (m, seen), if fresh.isEmpty then kp else kp.push (m, fresh))
-        let d := { dAll with modules := kept }
+        let d := { dAll with modules := kept ++ excepted }
         let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m =>
           let o := outputsIn snap owners m.name
           if o.isEmpty then none else some (m.name, o)
