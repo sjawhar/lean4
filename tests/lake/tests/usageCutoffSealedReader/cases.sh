@@ -6,7 +6,9 @@
 #
 # Each `sN/test.sh` runs slice N of `sealed_cases` (every `SLICES`-th case from the Nth) in its own `work`
 # directory, so that ctest runs the slices as separate tests; `CASES` runs a chosen subset instead, and
-# `bash cases.sh` alone runs every case.
+# `bash cases.sh` alone runs every case. With `MODULE_FIXTURES=1` every Lean file a case writes is made a `module` file
+# (`usageCutoffCompiled/modulize.py`) after each state is written, as usageCutoffCompiled's module variants are
+# (`../usageCutoffSealedReaderModules`).
 # Cases, each with the outcome it requires:
 #   direct         NO GAP  N imports K, which `import all`s Lean.Environment and Lean.ConstTrie
 #   attributes     NO GAP  K `import all`s only Lean.Attributes, a toolchain module whose own `import all` chain
@@ -78,7 +80,9 @@
 #                          `priv%`, as reflect does, and prints its digest of the whole environment header, whose sealed
 #                          module data holds every import: a native over `@& α`, whose type names no sealed type. The
 #                          digest covers the header's `regions`, which differ in each process, so N's recompile and the
-#                          read its decision names decide the outcome, not the printed value
+#                          read its decision names decide the outcome, not the printed value. As a `module` file
+#                          (`MODULE_FIXTURES=1`) N reaches the private name through `meta import all
+#                          Lean.Util.ModuleUsage.Basic`, and the decision may name that `import all` instead
 #   specalias      NO GAP  a plain N reaches the private native `ModuleUsage.specCacheEntries` by `priv%` (an alias of
 #                          `Compiler.LCNF.Specialize.specCacheEntries`, a member of S, through its export name) and
 #                          prints how many specialization-cache entries M added; M has a `@[specialize]` T.app, and
@@ -688,6 +692,13 @@ $header"
   { printf '%s\n%s\nimport T.M\n%s\n' "$header" "$imports" "$pre"; printf '%s' "${N_BODY/COUNT/$count}"; printf '%s\n' "$post"; } \
     > "$1/T/N.lean"
   printf 'import T.N\n' > "$1/T.lean"
+  if [ "${MODULE_FIXTURES:-}" = 1 ]; then
+    (cd "$1" && python3 "$sealed_dir/../usageCutoffCompiled/modulize.py")
+    # a `module` file sees the private names only of a module it `import all`s, and `#eval` runs only `meta` code
+    if [ "$2" = objdigesthdr ]; then
+      sed -i '1s/^module /module meta import all Lean.Util.ModuleUsage.Basic /' "$1/T/N.lean"
+    fi
+  fi
 }
 value() { grep -oE 'entries of T\.M: [^ ]+' "$1" | tail -n 1; }
 # usepack_part PACK PART: the bytes of part PART (k, w, u or v) of the usage-cutoff pack PACK (format 3,
@@ -887,8 +898,11 @@ EOF
     echo "SEAL-RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc)"
   elif [ "$c" = objdigesthdr ]; then
     # The header's digest covers its `regions`, the addresses of this process's loaded `.olean` files, so no two builds
-    # print the same value: N's recompile and the read its decision names decide the outcome
-    if [ "$rebuilt" = yes ] && printf '%s' "$n" | grep -qF 'Lean.ModuleUsage.objDigest'; then
+    # print the same value: N's recompile and the read its decision names decide the outcome (a `module` N's decision
+    # may name its `import all` of the native's module instead)
+    if [ "$rebuilt" = yes ] &&
+       printf '%s' "$n" | grep -qE 'Lean\.ModuleUsage\.objDigest|reaches Lean\.Util\.ModuleUsage\.Basic through `import all`'
+    then
       echo "SEAL-RESULT[$c]: NO GAP: state 1 recompiled N for its read of objDigest (no two builds print the same digest); $n"
     elif [ "$rebuilt" = no ]; then
       echo "SEAL-RESULT[$c]: GAP: state 1 kept N, which printed '$s1', a digest of the header of state 0; $n"
