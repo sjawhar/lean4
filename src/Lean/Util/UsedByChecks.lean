@@ -361,7 +361,10 @@ def noteTreeSkip {α : Type u} (es : @& Array Expr) (flags : UInt8) (x : α) : �
 def noteTreeEndNative {α : Type u} (e : @& Expr) (x : α) : α := x
 
 /-- Ends the query whose root is `e` and records its key tree with its tree. A query an exception ends is recorded
-later, of the keys it computed (`src/library/usage_digest.cpp`). Not inlined, as `noteTreeRoot`. -/
+later, of the keys it computed (`src/library/usage_digest.cpp`). Not inlined, as `noteTreeRoot`. Each recorded
+retrieval passes its root here after its walk, recording on or off, so the root and every field of it live until the
+query ends: the recorder relies on it to claim a held child's position without a content hash
+(`tree_slot::held`). -/
 @[noinline, never_extract]
 def noteTreeEnd {α : Type u} (e : @& Expr) (x : α) : α :=
   if Internal.isStage0 () then x else noteTreeEndNative e x
