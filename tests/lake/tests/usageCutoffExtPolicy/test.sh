@@ -5,8 +5,9 @@
 # enum and parametric attributes, simp and label sets, the tag and map declaration extensions) keep them for a
 # workspace's registration; any other registration a workspace makes, whose import callback, exporter or key function
 # is its own, gets the strict policy, so its import and its readers record what they read. The cases are the honest
-# routes of the red-team lanes extstate (extstate-01..03), codeexec (codeexec-02, -04, -05) and RedEnvAPI
-# (RedEnvAPI-01, -03); each but the controls kept a stale N on the first sealed-reads round (86e72731f7).
+# routes of the red-team lanes extstate (extstate-01..03), codeexec (codeexec-01, -02, -04, -05), RedEnvAPI
+# (RedEnvAPI-01, -03) and RedUnsafe (postsnap); each but the controls kept a stale N on the first sealed-reads round
+# (86e72731f7).
 #
 # Cases (CASES, default all), each with the outcome it requires:
 #   mapdeclorder     KEPT     K's `mkMapDeclarationExtension` exporter writes the map in reverse order; N prints whether
@@ -54,6 +55,14 @@
 #                             after its snapshot, where nothing it reads is recorded. The registration gets the strict
 #                             policy, without its key: N prints no key output, and the edit (a `@[simp]` theorem in M)
 #                             keeps it
+#   postsnapfind     KEPT     RedUnsafe's postsnap: K's declaration-keyed generic extension has a key of its own
+#                             (`implemented_by` an `unsafeBaseIO` function), which, once N has set a flag, prints the
+#                             count of M's extension entries through the recording reader from an environment N stored;
+#                             K2 adds an entry for its own `T.kdecl`, which N reads with the recording
+#                             `findModuleEntries ... T.kdecl T.key` before it sets the flag, so that the key would print
+#                             only in the usage writer, after its snapshot. The registration gets the strict policy,
+#                             without its key: N prints no key output, and the edit (`attribute [simp] T.m1` in M: new
+#                             entries, no new declaration) keeps it
 #   keyall           COMPILE  codeexec-01: K's declaration-keyed extension has a key of its own, which traces each entry
 #                             it is given (`KEYSEEN <name>`); N reads M's entries keyed T.m1 with `findModuleEntries`,
 #                             which runs the key over every entry of M while the read recorded one key; the edit gives M
@@ -82,13 +91,13 @@
 #                             calls the helper (machcsl-riscv's MachCSLMeta): the helper's mark is its own, not its
 #                             caller's
 #   entryarrayprecompown COMPILE  control: entryarrayown with K precompiled the same way
-: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey keyall keyallctl indirecthelper indirecthelperstop forgecopy entryarray entryarrayown entryarrayused entryarrayprecomp
-  entryarrayprecompown}"
+: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey postsnapfind keyall keyallctl indirecthelper indirecthelperstop forgecopy entryarray entryarrayown entryarrayused
+  entryarrayprecomp entryarrayprecompown}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() {
   case "$1" in
-    mapdecl*|simpunused|postsnapkey|entryarray|entryarrayprecomp) echo KEPT ;;
+    mapdecl*|simpunused|postsnap*|entryarray|entryarrayprecomp) echo KEPT ;;
     keyall|entryarrayown|entryarrayprecompown) echo COMPILE ;;
     scopedflag) echo 'VALUE value=true;' ;;
     *) echo "NO GAP" ;;
@@ -105,12 +114,12 @@ extract() {
     cbstart|cbstop) if grep -q 'IMPORTCB says loud'; then echo 'value=loud;'; else echo 'value=quiet;'; fi ;;
     keyall*) grep -oE 'KEYSEEN [A-Za-z0-9_.]+|entries keyed T\.m1: [0-9]+|all entries: [0-9]+' | sort -u ;;
     # the key's line, or none when N's own line shows N ran
-    postsnapkey)
+    postsnap*)
       local b v
       b=$(cat)
       v=$(printf '%s\n' "$b" | grep -oE 'POSTSNAP entries of T\.M: [0-9]+' | tail -n 1)
       if [ -n "$v" ]; then echo "$v"
-      elif printf '%s\n' "$b" | grep -q 'noted 7'; then echo 'no key output'
+      elif printf '%s\n' "$b" | grep -qE 'noted 7|kdecl entries: 1'; then echo 'no key output'
       fi ;;
     *) token ;;
   esac
@@ -482,6 +491,67 @@ open Lean
 EOF
 }
 
+# --- RedUnsafe's postsnap: the key reached through a recorded `findModuleEntries` read of another module's entry
+K_POSTSNAPFIND='import Lean
+open Lean
+
+namespace T
+
+/-- The environment of the module that reads, which its `#eval` sets; `none` in every other module. -/
+initialize envRef : IO.Ref (Option Environment) ← IO.mkRef none
+/-- Set by N after its own read of K2'"'"'s entry, so that only the key'"'"'s next call prints. -/
+initialize doneRef : IO.Ref Bool ← IO.mkRef false
+
+/-- The number of extension entries of module `T.M`, through the recording reader. -/
+def countM (env : Environment) : Nat :=
+  match env.getModuleIdx? `T.M with
+  | some i => (env.header.moduleData[i.toNat]!).entries.foldl (fun n e => n + e.2.size) 0
+  | none => 0
+
+def printCount (env : Environment) : IO Unit := do
+  IO.println s!"POSTSNAP entries of T.M: {countM env}"
+  (← IO.getStdout).flush
+
+/-- The key: the identity, which once the flag is set prints `countM` of the stored environment, once. -/
+unsafe def keyImpl (n : Name) : Name := unsafeBaseIO do
+  if (← doneRef.get) then
+    doneRef.set false
+    if let some env ← envRef.get then
+      let _ ← (printCount env).toBaseIO
+  return n
+
+@[implemented_by keyImpl] def key (n : Name) : Name := n
+
+initialize kExt : PersistentEnvExtension Name Name (List Name) ←
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { declKeyed := true, stateImports := false })
+    (entryKey? := some key) {
+      name := `T.kExt
+      mkInitial := pure []
+      addImportedFn := fun _ => pure []
+      addEntryFn := fun s n => n :: s
+      exportEntriesFn := fun s => s.reverse.toArray }
+
+end T
+'
+mk_postsnapfind() {
+  printf '%s' "$K_POSTSNAPFIND" > "$1/T/K.lean"
+  printf 'import T.K\nopen Lean\ndef T.kdecl : Nat := 0\nrun_cmd modifyEnv (T.kExt.addEntry · `T.kdecl)\n' > "$1/T/K2.lean"
+  printf 'theorem T.m1 : True := trivial\n' > "$1/T/M.lean"
+  cat > "$1/T/N.lean" <<'EOF'
+import Lean
+import T.M
+import T.K2
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `T.K2 | throwError "no T.K2"
+  let es := T.kExt.findModuleEntries env i `T.kdecl T.key
+  IO.println s!"kdecl entries: {es.size}"
+  T.envRef.set (some env)
+  T.doneRef.set true
+EOF
+}
+
 # --- codeexec-01: a key of the workspace's own, run over every entry of the module read
 K_KEYALL='import Lean
 open Lean Elab Command
@@ -596,6 +666,7 @@ mk() {
     frozen*) mk_frozen "$1" "$2" ;;
     simp*) mk_simp "$1" "$2" ;;
     postsnapkey) mk_postsnap "$1" ;;
+    postsnapfind) mk_postsnapfind "$1" ;;
     keyall*) mk_keyall "$1" "$2" ;;
     indirecthelper*) mk_indirect "$1" "$2" ;;
     entryarray*) mk_entryarray "$1" "$2" ;;
@@ -616,6 +687,7 @@ edit() {
     frozen*) printf 'c_add T.m2\n' >> "$1/T/M.lean" ;;
     simp*) printf '@[t_simp] theorem T.m2 (n : Nat) : 0 + n = n := Nat.zero_add n\n' >> "$1/T/M.lean" ;;
     postsnapkey) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
+    postsnapfind) printf 'attribute [simp] T.m1\n' >> "$1/T/M.lean" ;;
     keyall*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
     indirecthelper) printf 'attribute [simp] T.foo\n' >> "$1/T/A.lean" ;;
     indirecthelperstop) printf 'import T.M\ntheorem T.a : True := trivial\n' > "$1/T/A.lean" ;;
