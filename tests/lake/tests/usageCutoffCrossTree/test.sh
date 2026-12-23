@@ -6,7 +6,8 @@ source ../common.sh
 #
 # Each case runs in its own directory under `work/`, with a Lake cache of its own that one or more fresh package
 # directories share. Restored and cached outputs are read-only hard links into the cache, so a case edits one by
-# replacing it, never by writing through it. `./test.sh CASE...` runs only the cases listed (e.g. `./test.sh 4 6a`).
+# replacing it, never by writing through it, except `damage_usage`, which writes through on purpose.
+# `./test.sh CASE...` runs only the cases listed (e.g. `./test.sh 4 6a`).
 ./clean.sh
 LAKEFILE="$PWD/lakefile.toml"
 mkdir -p work && cd work
@@ -93,6 +94,46 @@ joblog() {
 # jobhas MOD TEXT [FILE] / jobnot MOD TEXT [FILE] -- MOD's job prints TEXT / does not
 jobhas() { joblog "$1" "${3:-produced.out}" > job.out; match_text "$2" job.out; }
 jobnot() { joblog "$1" "${3:-produced.out}" > job.out; no_match_text "$2" job.out; }
+# usage_at PACK -- the offset in PACK of the first byte of its `.usage` part (`u`), which PACK holds (the parts follow
+# the header line in the order k, w, u, v)
+usage_at() {
+  local header w n off
+  header=$(head -n 1 -- "$1")
+  off=$(( ${#header} + 1 ))
+  for w in $header; do
+    case $w in
+      u=*) echo $off; return ;;
+      [kw]=*) n=${w#*=}; case $n in -|*@*) ;; *) off=$((off + ${n%%:*})) ;; esac ;;
+    esac
+  done
+  return 1
+}
+# entrystat FILE -- FILE's stat as Lake stores it with a cache entry (`entryStat`): device, inode, kind, size and
+# modification time (`%y` gives its nanoseconds as the kernel does; `%.9Y` can round them)
+entrystat() {
+  local -a s
+  s=($(stat -c '%d %i %s %Y %y' "$1"))
+  echo "${s[0]} ${s[1]} file ${s[2]} ${s[3]} $((10#${s[5]##*.}))"
+}
+# damage_usage ART -- the first byte of the `.usage` part of the cached pack ART flipped in place, so that the part no
+# longer parses, with the entry's inode, size and modification time kept. (premise) The stat Lake stored with the entry
+# still matches it: a lookup's resolve takes the entry without reading it (`entryIntact`, whose boundary this is), so
+# the pre-filter, which reads the candidate's compact record before its `.usage`, is reached, and the check, which
+# reads the `.usage` by the digest the key records, rejects the candidate.
+damage_usage() {
+  local art=$1 stored mode
+  stored="$LAKE_CACHE_DIR/artifact-stats/$(basename "$art").stat"
+  test_exp -f "$stored"
+  cp -p "$art" art-old.tmp
+  mode=$(stat -c %a "$art")
+  chmod u+w "$art"
+  printf '\377' | dd of="$art" bs=1 seek=$(usage_at "$art") conv=notrunc status=none
+  chmod "$mode" "$art"
+  touch -r art-old.tmp "$art"
+  test_cmd_fails cmp -s art-old.tmp "$art"
+  rm -f art-old.tmp
+  test_exp "$(cat "$stored")" = "$(entrystat "$art")"
+}
 
 # 1. A hit when only an unused import changed: no tree built B and G against the edited `X`, and the cache's
 # compiles of them pass the cutoff's check. G's `extra` module `MS` is a module-system file, whose `.usekey` the
@@ -485,10 +526,12 @@ case13() {
   jobhas Test.B "Built Test.B"
 }
 
-# 14. The same, for a candidate whose used constants carry names with numeric components: a private name
-# (`_private.<module>.0.Secret`) and a macro's hygienic one (`Hid._@.Test.A.<n>._hygCtx._hyg.3`), which the record
-# encodes through the name table's number branch. The cached `.usage` (in the cached pack) replaced, as in case 13,
-# the resolve quarantines the pack and B builds; the record's round trip is checked on the premise's pack.
+# 14. The pre-filter reads a candidate's compact usage record (`<name>.pre`, which the index writes beside the
+# compile's file) through the name table's number branch: B's used constants carry names with numeric components, a
+# private name (`_private.<module>.0.Secret`) and a macro's hygienic one (`Hid._@.Test.A.<n>._hygCtx._hyg.3`). With the
+# `.usage` in the cached pack damaged in place (`damage_usage`), only the record can carry them, so the pre-filter
+# passes the candidate to the check (`1 fully checked`), which rejects it on the `.usage`, exactly when they
+# round-trip; a record that does not decode, or decodes to other names, is rejected unchecked (`0 fully checked`).
 case14() {
   local art
   mkpkg f
@@ -499,15 +542,14 @@ case14() {
   test_cmd_out '"_hygCtx","_hyg",3' usepack_part f/$OUT/B.usepack u
   test_exp -f "$(idxdir f B)/$(idxname f B | sed 's/\.json$/.pre/')"
   art="$LAKE_CACHE_DIR/artifacts/$(entryArt "$(entry f B)" p)"
-  printf 'not a usage record\n' > bad.tmp
-  test_cmd usepack_set "$art" u bad.tmp
+  damage_usage "$art"
   mkpkg t
   setnum t
   edx t
   lake_out -d t build -v Test.B Test.C
   jobhas Test.C "usage index: restored"
-  jobhas Test.B "warning: usage index: $art"
-  jobhas Test.B "usage index: no match (1 candidates, 0 parsed, 0 fully checked"
+  jobnot Test.B "warning: usage index"
+  jobhas Test.B "usage index: no match (1 candidates, 1 parsed, 1 fully checked"
   jobhas Test.B "Built Test.B"
 }
 
@@ -656,10 +698,10 @@ case18() {
 
 # 19. Records the header cannot serve, read as the second candidate, after the first one's pre-filter filled the memo:
 # one of format 1 (no header, as Lake wrote them before format 2) and one cut short inside its header. The lookup
-# takes each through the whole pre-filter and restores B; the hit writes the format 1 record again in format 2. With
-# the cached `.usage` (in the cached pack) of the format 1 candidate replaced by bytes that do not parse, the resolve
-# quarantines the pack before its record is read (Verification v44's restorerewrite row, as in case 13), and the other
-# candidate is parsed and rejected. An index file cut short is skipped.
+# takes each through the whole pre-filter and restores B; the hit writes the format 1 record again in format 2. A
+# format 1 record still decodes: with the `.usage` (in the cached pack) it was made from damaged in place
+# (`damage_usage`), it alone passes its candidate to the check (`1 fully checked`, as in case 14), which rejects it on
+# that `.usage`, and the other candidate is parsed and rejected. An index file cut short is skipped.
 case19() {
   local d p1u p1 p3 g
   mkpkg f
@@ -687,13 +729,12 @@ EOF
     test_cmd python3 -c 'import sys; assert open(sys.argv[1], "rb").read(5) == b"LKUP\x02"' "$p1"
     # the format 1 record decodes: the `.usage` it was made from no longer parses
     test_cmd cp v1.pre "$p1"
-    printf 'not a usage record\n' > bad.tmp
-    test_cmd usepack_set "$LAKE_CACHE_DIR/artifacts/$p1u" u bad.tmp
+    damage_usage "$LAKE_CACHE_DIR/artifacts/$p1u"
     mkpkg t2
     edx t2 2
     lake_out -d t2 build -v Test.B
-    jobhas Test.B "warning: usage index: $LAKE_CACHE_DIR/artifacts/$p1u"
-    jobhas Test.B "usage index: no match (2 candidates, 1 parsed, 0 fully checked"
+    jobnot Test.B "warning: usage index"
+    jobhas Test.B "usage index: no match (2 candidates, 2 parsed, 1 fully checked"
     jobhas Test.B "Built Test.B"
   fi
   # cut short inside its header, which counts more used modules than the file holds
