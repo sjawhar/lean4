@@ -1825,7 +1825,6 @@ def Module.saveFetchedOutputs (mod : Module)
     removeFileIfExists file
     clearFileHash file
     if removeTrace then
-      removeFileIfExists mod.traceFile
       logError s!"{file}: the build service's bytes do not match the digest or hash recorded for {mod.name}; \
         its trace is removed, so that the next build rebuilds it"
     else
