@@ -9,7 +9,6 @@ public import Lake.CLI.Resident.Key
 import Lake.Config.InstallPath
 import Lake.Util.IO
 import Lake.Util.Proc
-import Std.Internal.UV.System
 import Std.Time.DateTime.Timestamp
 import Init.Data.String.Legacy
 import Init.Data.String.TakeDrop
@@ -25,6 +24,10 @@ directory (`podRoot`) holds `pod.lock` and the registry `pod/<id>.json`, one ent
 occupied slot of the pod, which clients alone write under `pod.lock`. Each process's secret cookie
 lives at the fixed root `secretRoot` (`/tmp/lake-resident-<uid>/secrets/<id>`, mode 0600), covered
 by the check sandbox's final `--tmpfs` mount.
+
+Lake uses each of these directories only where it is the user's own, of mode 0700, and not a link
+(`ensurePrivateDir`): another user who made one of them first could read or plant its records,
+entries and cookies.
 -/
 
 open System Lean
@@ -55,11 +58,71 @@ public def envNat? (name : String) : BaseIO (Option Nat) := do
 public def envPath? (name : String) : BaseIO (Option FilePath) := do
   return ((← IO.getEnv name).filter (!·.isEmpty)).map FilePath.mk
 
-/-- The default pod-wide root when `LAKE_RESIDENT_POD_DIR` is unset: `/tmp/lake-resident-<uid>`. -/
+/-- This process's effective user id (`geteuid`); `0xFFFFFFFF` on Windows. -/
+@[extern c inline "({
+%:if !defined(_WIN32)
+  extern unsigned int geteuid(void);
+  (uint32_t)geteuid();
+%:else
+  (uint32_t)-1;
+%:endif
+})"]
+opaque effectiveUid : BaseIO UInt32
+
+/--
+The `statx` of `path` with `AT_SYMLINK_NOFOLLOW`, which reads a link at the path's last component rather than its
+target: `errno` (0 where the call succeeded), the mode and the owner's user id. `statx` rather than `lstat`, since its
+record has one layout on every architecture and this text has no header to give `struct stat`'s; through `syscall`,
+since glibc has a `statx` function only from 2.28. `ENOSYS` (38) off Linux and on an architecture other than x86-64,
+AArch64 and RISC-V.
+-/
+@[extern c inline "({
+%:if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv))
+%:if defined(__x86_64__)
+  long nr_ = 332;
+%:else
+  long nr_ = 291;
+%:endif
+  extern long syscall(long, ...); extern int *__errno_location(void);
+  long at_fdcwd_ = -100, nofollow_ = 0x100, type_mode_uid_ = 0x1 | 0x2 | 0x8;
+  struct { uint32_t mask, blksize; uint64_t attributes; uint32_t nlink, uid, gid; uint16_t mode, spare;
+    uint64_t rest[28]; } s_;
+  uint32_t e_ = 0, m_ = 0, u_ = 0;
+  if (syscall(nr_, at_fdcwd_, (long)lean_string_cstr(#1), nofollow_, type_mode_uid_, (long)&s_) < 0) {
+    e_ = (uint32_t)*__errno_location();
+  } else {
+    m_ = s_.mode;
+    u_ = s_.uid;
+  }
+%:else
+  uint32_t e_ = 38, m_ = 0, u_ = 0;
+%:endif
+  lean_object * o_ = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(o_, 0, lean_box_uint32(m_));
+  lean_ctor_set(o_, 1, lean_box_uint32(u_));
+  lean_object * r_ = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(r_, 0, lean_box_uint32(e_));
+  lean_ctor_set(r_, 1, o_);
+  r_;
+})"]
+opaque statNoFollow (path : @& String) : BaseIO (UInt32 × UInt32 × UInt32)
+
+/-- `mkdir(path, 0700)`: 0, or the `errno` of its failure; `ENOSYS` (38) off Linux. -/
+@[extern c inline "({
+%:if defined(__linux__)
+  extern int mkdir(const char *, unsigned int); extern int *__errno_location(void);
+  (uint32_t)(mkdir(lean_string_cstr(#1), 0700) < 0 ? *__errno_location() : 0);
+%:else
+  (uint32_t)38;
+%:endif
+})"]
+opaque mkdirPrivate (path : @& String) : BaseIO UInt32
+
+/-- The default pod-wide root when `LAKE_RESIDENT_POD_DIR` is unset: `/tmp/lake-resident-<uid>`, by the effective user
+id, which a user without a passwd entry has too. -/
 public def defaultPodRoot : BaseIO FilePath := do
-  match ← Std.Internal.UV.System.osGetPasswd.toBaseIO with
-  | .ok {uid := some uid, ..} => return s!"/tmp/lake-resident-{uid}"
-  | _ => return "/tmp/lake-resident"
+  let uid ← effectiveUid
+  return s!"/tmp/lake-resident-{uid}"
 
 /--
 The one pod-wide root for `pod.lock` and `pod/<id>.json`: `LAKE_RESIDENT_POD_DIR`, else
@@ -108,7 +171,7 @@ public structure Settings where
   /-- `LAKE_RESIDENT_MAX_BUILDS`: the builds that a process serves, its first included, before it exits at the end of
   the last one's keep; at least 1. -/
   maxBuilds : Nat
-  /-- `LAKE_RESIDENT_WATCH`: `0` turns the watch and the kept results off (S12). -/
+  /-- `LAKE_RESIDENT_WATCH`: `0` turns the watch and the kept results off. -/
   watch : Bool
   /-- `LAKE_RESIDENT_WATCH_MAX_NAMED`: the paths named since the last build above which the watch falls back. -/
   watchMaxNamed : Nat
@@ -122,7 +185,7 @@ public def defaultGuardPercent : Nat := 75
 public def defaultMemoryMargin : Nat := 1073741824
 public def defaultMeminfo : FilePath := "/proc/meminfo"
 public def defaultWatchMaxNamed : Nat := 100000
-/-- The build cap: the builds that one process served in the soak, its first and the 80 after it. -/
+/-- The default build cap: no process serves more builds than one has been tested to serve, its first and 80 more. -/
 public def defaultMaxBuilds : Nat := 81
 
 public def Settings.read : BaseIO Settings := do
@@ -223,30 +286,45 @@ public def configLines : BaseIO (Array String) := do
 /-- The rights of a private directory: mode `0700`. -/
 def privateDirRights : IO.FileRight := {user := {read := true, write := true, execution := true}}
 
-/-- Creates the directory `dir` with mode `0700` where it does not exist; `false` where that fails. -/
-def ensurePrivateDir (dir : FilePath) : BaseIO Bool := do
-  unless ← dir.isDir do
-    if (← (IO.FS.createDirAll dir).toBaseIO) matches .error _ then return false
-    discard <| (IO.setAccessRights dir privateDirRights).toBaseIO
-  return true
+/-- Whether `dir` is a directory, not a link, that this process's effective user owns, with mode `0700`. -/
+def isPrivateDir (dir : FilePath) : BaseIO Bool := do
+  let (err, mode, uid) ← statNoFollow dir.toString
+  return err == 0 && mode &&& 0o170777 == 0o040700 && uid == (← effectiveUid)
 
 /--
-The real path of the directory `dir`, created with mode `0700` where it does not exist, where it lies
-under `sandboxTmpfsRoots`; `none` where it does not (the process is then off for the client).
+Whether `dir` is a private directory (`isPrivateDir`), which it creates, with its missing ancestors, where nothing has
+its name. A directory of another owner or mode, or a link, is never used: another user may have made it.
+-/
+def ensurePrivateDir (dir : FilePath) : BaseIO Bool := do
+  if ← isPrivateDir dir then return true
+  if let some parent := dir.parent then discard <| (IO.FS.createDirAll parent).toBaseIO
+  -- `mkdir` makes nothing where any file or link has the name; `chmod` sets the bits that the umask cleared
+  if (← mkdirPrivate dir.toString) == 0 then
+    if (← (IO.setAccessRights dir privateDirRights).toBaseIO) matches .error _ then return false
+  isPrivateDir dir
+
+/--
+The real path of the directory `dir` where it lies under `sandboxTmpfsRoots` and `dir` is a private directory
+(`ensurePrivateDir`), created where missing; `none` where not (the client then builds in its own process).
 -/
 public def resolveDir (dir : FilePath) : BaseIO (Option FilePath) := do
   let some path ← realPathOf? dir | return none
   unless isCovered path do return none
-  unless ← ensurePrivateDir path do return none
+  unless ← ensurePrivateDir dir do return none
   return some path
 
+/-- The fixed root of the resident processes' secrets: `/tmp/lake-resident-<uid>/secrets`. No setting moves it. -/
+public def secretRoot : BaseIO FilePath :=
+  return (← defaultPodRoot) / "secrets"
+
 /--
-The real path of `podRoot`, created with its `pod` subdirectory (mode `0700`) where missing, where
-it lies under `sandboxTmpfsRoots`; `none` where it does not.
+The real path of `podRoot` where it lies under `sandboxTmpfsRoots`, and it, its `pod` subdirectory, `defaultPodRoot`
+and `secretRoot` are private directories (`ensurePrivateDir`), each created where missing; `none` where not.
 -/
 public def resolvePodRoot : BaseIO (Option FilePath) := do
   let some root ← resolveDir (← podRoot) | return none
-  unless ← ensurePrivateDir (root / "pod") do return none
+  for dir in [root / "pod", ← defaultPodRoot, ← secretRoot] do
+    unless ← ensurePrivateDir dir do return none
   return some root
 
 /--
@@ -266,18 +344,6 @@ public def filesOf (dir : FilePath) (id : String) : FilePath :=
 public def recordFile (pfx : FilePath) : FilePath := pfx.toString ++ ".json"
 public def lockFile (pfx : FilePath) : FilePath := pfx.toString ++ ".lock"
 public def exitFile (pfx : FilePath) : FilePath := pfx.toString ++ ".exit"
-
-/-- The fixed root of the resident processes' secrets: `/tmp/lake-resident-<uid>/secrets`. No setting moves it. -/
-public def secretRoot : BaseIO FilePath :=
-  return (← defaultPodRoot) / "secrets"
-
-/-- Creates `/tmp/lake-resident-<uid>` and `/tmp/lake-resident-<uid>/secrets` (mode `0700`) where missing. -/
-public def ensureSecretRoot : IO FilePath := do
-  let root ← secretRoot
-  for d in [← defaultPodRoot, root] do
-    IO.FS.createDirAll d
-    discard <| (IO.setAccessRights d privateDirRights).toBaseIO
-  return root
 
 public def secretFile (root : FilePath) (id : String) : FilePath := root / id
 
@@ -677,9 +743,8 @@ public def appendLogLine (log : FilePath) (line : Json) : BaseIO Unit :=
 public def Settings.logFile (s : Settings) (dir? : Option FilePath := none) : FilePath :=
   s.log?.getD ((dir?.getD s.dir) / "clients.log")
 
-/-- The watch's fields of a build's line ("The watch and the kept results", rule 7): its `watch` value (`off`,
-`unavailable`, `on`, or the reason of the build's fallback) and its counts of modules and keys. The `exit` frame carries
-them to the client. -/
+/-- The watch's fields of a build's line: its `watch` value (`off`, `unavailable`, `on`, or the reason of the build's
+fallback) and its counts of modules and keys. The `exit` frame carries them to the client. -/
 public structure WatchLine where
   watch : String := "off"
   keepStopped : Bool := false

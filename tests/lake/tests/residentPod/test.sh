@@ -37,6 +37,9 @@ source ../resident-lib.sh
 # - lockInode: `pod.lock` keeps its inode, and is never unlinked, across admissions.
 # - podDirIsolation: two pod directories that the test selects each keep their own idle process at limit 1, and work in
 #   one does not stop the other's process.
+# - privateDirs: a private directory or a pod directory of mode 0777, or a link to a directory of the user's of mode
+#   0700 as either, is not used: the client builds in its own process (`reason: dir-not-covered`) and writes nothing
+#   there.
 # `PRIV_B`, the second private directory of the differentDirectories* and reservationBusy cases, is the pod directory
 # itself, so each pod entry is checked to locate the record in the right private directory and to hold no secret, and
 # the registry, where the two directories coincide, to lie in its `pod` subdirectory alone. With the process off
@@ -919,6 +922,31 @@ case_podDirIsolation() {
   procs_in "$pod2" "$pc"
 }
 
+case_privateDirs() {
+  echo "== privateDirs"
+  local open openpod real podreal link podlink d
+  mkpkg pd-a Pda
+  resident_new_dir open
+  resident_new_pod_dir openpod
+  resident_new_dir real
+  resident_new_pod_dir podreal
+  chmod 0777 "$open" "$openpod"
+  link=$RBUILDS/private-link
+  podlink=$RBUILDS/pod-link
+  ln -s "$real" "$link"
+  ln -s "$podreal" "$podlink"
+  for d in "LAKE_RESIDENT_DIR=$open" "LAKE_RESIDENT_POD_DIR=$openpod" "LAKE_RESIDENT_DIR=$link" \
+      "LAKE_RESIDENT_POD_DIR=$podlink"; do
+    inb pd-a "$d" --
+    want_exit 0
+    expect_local "$RB_PID" dir-not-covered
+  done
+  for d in "$open" "$openpod" "$real" "$podreal"; do
+    [ -z "$(ls -A "$d")" ] || fail "privateDirs: a client wrote in $d: $(ls -A "$d" | tr '\n' ' ')"
+  done
+}
+
+case_privateDirs
 case_idleLongest
 case_podMax2
 case_podDirDefault

@@ -5,10 +5,10 @@ source ../resident-lib.sh
 ./clean.sh
 
 # The resident Lake process: its start, its later builds, the descriptors it does not inherit, the exits a build calls,
-# the client's directory, and what a build and a workspace load write to the process's descriptors 1 and 2. The cases:
-# `first` (the client reserves and admits the process under the pod directory's `pod.lock`,
-# `$LAKE_RESIDENT_POD_DIR/pod.lock`, and its pod entry locates its record), `second`, `noWaitAfterExit`, `pipes`,
-# `lowFds`, `exitCodes`, `subdirTarget`, `fdLoad`, `fdWrites` and `fdExit`.
+# the client's directory, what a build and a workspace load write to the process's descriptors 1 and 2, and the write
+# of a new process's cookie. The cases: `first` (the client reserves and admits the process under the pod directory's
+# `pod.lock`, `$LAKE_RESIDENT_POD_DIR/pod.lock`, and its pod entry locates its record), `second`, `noWaitAfterExit`,
+# `pipes`, `lowFds`, `exitCodes`, `subdirTarget`, `fdLoad`, `fdWrites`, `fdExit` and `cookieLink`.
 
 # The process, its record and its descriptors are read from Linux's /proc
 if [ "$UNAME" != Linux ]; then
@@ -505,6 +505,33 @@ if resident_on; then
   links=$(fd_links "$p")
   echo "descriptors of $p:"; echo "$links"
   ! grep -qxF "$(cat "$pipef")" <<<"$links" || fail "the process $p holds the caller's pipe on descriptor 5"
+fi
+
+# --- cookieLink ---
+
+echo "# cookieLink: a link at a new process's secrets/<id>.tmp is not followed: the process does not start, the build runs in its client (start-failed), and the link's target keeps its bytes"
+if resident_on; then
+  stop_residents
+  cd "$WS"
+  target=$WORK/cookie-target
+  printf 'planted\n' > "$target"
+  # The process waits 5 s before it reads its pod entry, and writes its cookie after that: the link goes in meanwhile
+  rbuild_bg LAKE_RESIDENT_START_DELAY_MS=5000 --
+  c=$RB_PID
+  poll 10 pod_reserved_id >/dev/null || fail "cookieLink: client $c reserved no pod entry within 10 s"
+  id=$(pod_reserved_id)
+  tmp=$(resident_secret_root)/$id.tmp
+  ln -s "$target" "$tmp"
+  await_client "$c" 120
+  linked=0
+  if [ -L "$tmp" ]; then linked=1; fi
+  rm -f "$tmp"
+  rshow
+  [ "$(cat "$target")" = planted ] || fail "cookieLink: the process wrote its cookie through the link at secrets/<id>.tmp"
+  want_exit 0
+  [ "$linked" = 1 ] || fail "cookieLink: the link at $tmp is gone"
+  expect_local "$c" start-failed
+  [ ! -e "$(resident_secret "$id")" ] || fail "cookieLink: the process that did not start left its secret"
 fi
 
 resident_end

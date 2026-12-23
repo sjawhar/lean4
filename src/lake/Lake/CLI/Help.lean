@@ -255,14 +255,18 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
   LAKE_RESIDENT_DIR           directory of the process's non-secret files (default:
                               $XDG_RUNTIME_DIR/lake-resident, else /tmp/lake-resident-<uid>);
                               used only under /home, /root, /run/user or /tmp (second guard;
-                              cookies live at /tmp/lake-resident-<uid>/secrets)
+                              cookies live at /tmp/lake-resident-<uid>/secrets), and only where
+                              it, the secrets directory and its parent are the user's own, of
+                              mode 0700 and not links; else the build runs in its client
   LAKE_RESIDENT_IDLE          seconds from the last build's end before exit (default: 1799);
                               running builds, terminal sends and queued clients are protected
   LAKE_RESIDENT_POD_MAX       resident processes the pod may hold (default: 1)
   LAKE_RESIDENT_MAX_BUILDS    builds a process serves, its first included, before it exits at the end
                               of the last one's keep; the next build starts a new process (default: 81)
   LAKE_RESIDENT_POD_DIR       directory of the pod's count, `pod.lock` and `pod/<id>.json`
-                              (default: /tmp/lake-resident-<uid>); used only under a covered path
+                              (default: /tmp/lake-resident-<uid>); used only under a covered path,
+                              and only where it and its `pod` are the user's own, of mode 0700
+                              and not links
   LAKE_RESIDENT_MEMORY_SHARE  percent of the memory limit at which the process exits (default: unset)
   LAKE_RESIDENT_GUARD_PERCENT memory guard's line, percent of the limit (default: 75)
   LAKE_RESIDENT_MEMORY_MARGIN bytes below the guard's line for the default share (default: 1 GiB)

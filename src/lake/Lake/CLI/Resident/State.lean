@@ -628,7 +628,6 @@ public def writeSites : Array (Name × WriteClass) := #[
   (`Lake.Resident.spawnProcess, .outsideBuild "the client starts the resident process before it sends its build"),
   (`Lake.Resident.signal, .unstamped "sends a signal with `kill`, which writes no file"),
   (`Lake.Resident.ensurePrivateDir, residentFile),
-  (`Lake.Resident.ensureSecretRoot, residentFile),
   (`Lake.Resident.withPodLock, residentFile),
   (`Lake.Resident.removeLifecycleFile, residentFile),
   (`Lake.Resident.appendLogLine, residentFile),
@@ -682,7 +681,6 @@ public def checkOnlySites : Array (Name × CheckOnlyClass) := #[
   (`Lake.Resident.appendLogLine, .unreachable
     "the client, the server protocol and the idle deadline write their logs, not facet functions"),
   (`Lake.Resident.ensurePrivateDir, .unreachable "resident admission prepares the private directory before any check"),
-  (`Lake.Resident.ensureSecretRoot, .unreachable "resident admission prepares the secret directory before any check"),
   (`Lake.Resident.removeLifecycleFile, .unreachable
     "only resident shutdown, a failed start and the reap of a retired slot remove a process's record, lock, exit \
     status, secret and pod entry; no facet function or check reaches it"),

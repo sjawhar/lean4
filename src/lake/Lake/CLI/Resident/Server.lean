@@ -1472,11 +1472,12 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   listener.listen 64
   let port := (← listener.getSockName).port.toNat
   let cookie := hexBytes (← IO.getRandomBytes 32)
-  let secretPath := secretFile (← ensureSecretRoot) id
+  let secretPath := secretFile (← secretRoot) id
   let cookieTmp : FilePath := secretPath.toString ++ ".tmp"
-  IO.FS.writeFile cookieTmp ""
-  IO.setAccessRights cookieTmp {user := {read := true, write := true}}
-  IO.FS.writeFile cookieTmp cookie
+  -- `writeNew` opens with `O_CREAT | O_EXCL`, which fails where any file or link has the name and follows no link
+  IO.FS.withFile cookieTmp .writeNew fun h => do
+    IO.setAccessRights cookieTmp {user := {read := true, write := true}}
+    h.putStr cookie
   IO.FS.rename cookieTmp secretPath
   writeRecord pfx ((record port).toJson #[] (← memory.atomically get).reading.toJson)
   let firstRead ← BaseIO.asTask (prio := .dedicated) (readMemoryInto memory memorySettings)
