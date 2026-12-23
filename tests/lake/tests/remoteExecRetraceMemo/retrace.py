@@ -226,27 +226,36 @@ def check_late_closure(race=False):
                FAKE_LOG=str(tree / "seed-requests.jsonl"))
     targets = [f"T.{stem}:elabArts" for stem in sources]
     run(tree, env, "build", *targets)
-    for stem in ("W", "Z"):
-        path = tree / f".lake/build/lib/lean/T/{stem}.trace"
-        trace = json.loads(path.read_text())
-        record = trace.pop("remote")
-        path.write_text(json.dumps(trace))
-        mappings = list((tree / "cache/outputs").rglob(str(trace["depHash"]) + ".json"))
-        assert len(mappings) == 1
-        mapping = json.loads(mappings[0].read_text())
-        assert mapping.pop("remote") == record
-        mappings[0].write_text(json.dumps(mapping))
+    path = tree / ".lake/build/lib/lean/T/W.trace"
+    trace = json.loads(path.read_text())
+    record = trace.pop("remote")
+    path.write_text(json.dumps(trace))
+    mappings = list((tree / "cache/outputs").rglob(str(trace["depHash"]) + ".json"))
+    assert len(mappings) == 1
+    mapping = json.loads(mappings[0].read_text())
+    assert mapping.pop("remote") == record
+    mappings[0].write_text(json.dumps(mapping))
+    # Z reads `value`, which no declaration names, so its compile gets no key (`Lake.ModuleReads`): no cache mapping, and
+    # every build compiles it again
+    z_trace = json.loads((tree / ".lake/build/lib/lean/T/Z.trace").read_text())
+    assert not list((tree / "cache/outputs").rglob(str(z_trace["depHash"]) + ".json")), \
+        "Z, whose read its key does not determine, got a cache mapping"
     value.write_text("two")
     env.update(FAKE_CAS=str(tree / "cas2"), FAKE_LOG=str(tree / "requests.jsonl"))
-    assert "PASS lateClosure:" in helper(tree, env, "snapshotRace" if race else "lateClosure")
-    requests = [row["params"] for row in rows(tree / "requests.jsonl") if row.get("method") == "run"]
-    assert [request["target"] for request in requests].count("T.Z") == 1
-    assert all(request["target"] != "T.X" for request in requests), "X's existing record should not promote Z"
+    # Not checked here: Z's late promotion after X's first summary (`lateClosure` in cases.lean, and its race), which
+    # cannot arise once an undeclared read gives Z no key: Z compiles on every build instead of keeping a stale trace
     with (tree / "T/Root.lean").open("a") as source:
         source.write('example : z = "two" := rfl\n')
     run(tree, env, "build", "-v", "T.Root:elabArts")
-    run(tree, env, "build", "--no-build", "T.Root:elabArts")
-    print("PASS late-closure: the final consumer compiles against Z's changed bytes and replays its cache mapping")
+    sent = [row["params"]["target"] for row in rows(tree / "requests.jsonl") if row.get("method") == "run"]
+    assert sent.count("T.Z") == 1, sent
+    # A build with no change compiles Z again; its bytes are the same, so Root is not sent
+    env.update(FAKE_LOG=str(tree / "again-requests.jsonl"))
+    run(tree, env, "build", "T.Root:elabArts")
+    again = [row["params"]["target"] for row in rows(tree / "again-requests.jsonl") if row.get("method") == "run"]
+    assert again.count("T.Z") == 1 and "T.Root" not in again, again
+    print(f"PASS {'snapshot-race' if race else 'late-closure'}: Z, whose read its key does not determine, has no cache "
+          "mapping and compiles on every build, and the final consumer compiles against Z's changed bytes")
 
 
 if __name__ == "__main__":
