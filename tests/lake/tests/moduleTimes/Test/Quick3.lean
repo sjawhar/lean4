@@ -1,1 +1,4 @@
-#eval IO.FS.withFile "order.txt" .append (·.putStrLn "Test.Quick3")
+#eval show IO Unit from do
+  let (h, _) ← IO.FS.createTempFile
+  h.putStrLn s!"{← IO.monoNanosNow} Test.Quick3"
+  h.flush
