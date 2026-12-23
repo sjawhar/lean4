@@ -921,9 +921,13 @@ def Cache.insertEntry
 
 /--
 Returns the bytes that the cache entry of `file` holds (its contents, with normalized line endings
-if `text`) and their hash, or `none` for text that is not valid UTF-8, which has no hash.
+if `text`) and their hash, or `none` for text that is not valid UTF-8, which has no hash. An object
+that is neither a file nor a directory (a FIFO or a device) is an error, and is never opened.
 -/
 def readEntryBytes? (file : FilePath) (text : Bool) : IO (Option (ByteArray × Hash)) := do
+  -- An open of a FIFO blocks until a writer opens it, and a device's bytes need not end
+  if (← file.metadata).type matches .other then
+    throw <| IO.userError s!"'{file}' is a FIFO or a device, which Lake does not read"
   let contents ← IO.FS.readBinFile file
   if text then
     return String.fromUTF8? contents |>.map fun s =>
@@ -1035,7 +1039,7 @@ public def storedObj? (path : FilePath) (read? : Option FileObj) : BaseIO (Optio
 public inductive AtRest where
   /-- The bytes have the hash, and this is the object read. -/
   | same (obj : FileObj)
-  /-- The bytes do not have the hash (or the file is gone). -/
+  /-- The bytes do not have the hash, the file is gone, or the object is a FIFO or a device. -/
   | differs
   /-- The file is there but cannot be read (e.g., no read permission): nothing is known of its bytes. -/
   | unreadable
@@ -1052,6 +1056,8 @@ public def readAtRest (path : FilePath) (hash : Hash) (text := false) (churn := 
   let take : BaseIO (Except IO.Error (Option (ByteArray × Hash))) := do
     if let some reads := reads? then reads.modify (· + 1)
     readEntryBytes? path text |>.toBaseIO
+  if let .ok m ← path.metadata.toBaseIO then
+    if m.type matches .other then return .differs
   for attempt in [0:2] do
     let (bytes?, obj?) ← withFileObj path take churn
     match bytes? with
