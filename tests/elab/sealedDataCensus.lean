@@ -1020,7 +1020,8 @@ structure Scan where
 def Scan.get (o : Scan) (tag : String) : Array String :=
   dedup <| o.lines.filterMap fun l => if l.startsWith (tag ++ " ") then some (l.drop (tag.length + 1)).toString else none
 
-/-- Scans each root of the toolchain, then each module no root reaches, in a `lean` process of its own. -/
+/-- Scans each root of the toolchain, then each module no root reaches, in a `lean` process of its own, with the scan
+sources in a temporary directory that no other compile of this file shares and that is removed even when a scan fails. -/
 def scan (shared : String) : IO Scan := do
   let mods ← shippedModules
   if mods.isEmpty then throw <| IO.userError "census: no module found in the toolchain's lib/lean"
@@ -1028,24 +1029,21 @@ def scan (shared : String) : IO Scan := do
   for r in expectedRoots do
     unless roots.contains r do throw <| IO.userError s!"census: the toolchain's lib/lean has no root {r}"
   let lean := (← IO.appPath).toString
-  let dir : System.FilePath := "sealedDataCensus.tmp"
-  if ← dir.pathExists then IO.FS.removeDirAll dir
-  IO.FS.createDirAll dir
-  let mut lines := #[]
-  for r in roots do
-    lines := lines ++ (← scanIn lean dir shared (toString r) #[r])
-  let loaded (ls : Array String) : Std.HashSet String :=
-    ls.foldl (fun s l => if l.startsWith "LOADED " then s.insert (l.drop 7).toString else s) {}
-  let mut seen := loaded lines
-  let mut i := 0
-  for m in mods do
-    unless seen.contains (toString m) do
-      i := i + 1
-      let ls ← scanIn lean dir shared s!"Unreached{i}" #[m]
-      lines := lines ++ ls
-      seen := loaded lines
-  IO.FS.removeDirAll dir
-  return { roots := roots.map toString, allScanned := mods.all (seen.contains <| toString ·), lines }
+  IO.FS.withTempDir fun dir => do
+    let mut lines := #[]
+    for r in roots do
+      lines := lines ++ (← scanIn lean dir shared (toString r) #[r])
+    let loaded (ls : Array String) : Std.HashSet String :=
+      ls.foldl (fun s l => if l.startsWith "LOADED " then s.insert (l.drop 7).toString else s) {}
+    let mut seen := loaded lines
+    let mut i := 0
+    for m in mods do
+      unless seen.contains (toString m) do
+        i := i + 1
+        let ls ← scanIn lean dir shared s!"Unreached{i}" #[m]
+        lines := lines ++ ls
+        seen := loaded lines
+    return { roots := roots.map toString, allScanned := mods.all (seen.contains <| toString ·), lines }
 
 run_cmd do
   let src ← IO.FS.readFile (← getFileName)
