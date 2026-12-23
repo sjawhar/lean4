@@ -696,6 +696,67 @@ max-rounds)
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
+# Case 104 (nlk7v: only Linux.Model.Draft.ExecReceipt85's message log differed in the restored build): T.Noisy imports
+# T.Edit and logs a message that changes from the fifth compile under `verify` (the cutoff off): the baseline, its
+# repeat and the round's two builds agree, and the restored build differs in T.Noisy's log alone. T.Edit's proposal,
+# whose cone holds T.Noisy, is `invalid`; T.Other's, whose cone does not, stays verified; the run is not refused
+restored-log)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  cat > T/Noisy.lean <<EOF
+import T.Edit
+open Lean Elab Command in
+run_cmd do
+  if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+    let f : System.FilePath := "$PWD/../$NAME.count"
+    let mut n := 0
+    if ← f.pathExists then
+      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+    IO.FS.writeFile f (toString (n + 1))
+    logInfo m!"{if n + 1 ≥ 5 then "the restored build" else "every build before it"}"
+def noisyVal : Nat := editVal
+EOF
+  toml
+  test_run build T
+  test_cmd $FIX chunk chunk.json T.Base T.Edit T.Noisy T.Other T.Spare
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other T.Base T.Edit T.Noisy T.Other T.Spare
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  rm -f ../$NAME.count
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=verified'
+  test_cmd grep -F 'the message log of T.Noisy differs between two builds of the same sources' verify.json
+  rexpect verify.json 'errors.0=null' 'determinism.differ.0.when=restored' 'determinism.differ.0.outputs.0=log'
+  ;;
+
+# Case 105, the control of case 104: T.Noisy's fifth compile under `verify` changes a definition, so its olean differs
+# in the restored build too. The workspace did not come back to the baseline, and the run is refused (an error)
+restored-olean)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  cat > T/Noisy.lean <<EOF
+import T.Edit
+open Lean Elab Command in
+run_cmd do
+  let mut n := 0
+  if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+    let f : System.FilePath := "$PWD/../$NAME.count"
+    if ← f.pathExists then
+      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+    IO.FS.writeFile f (toString (n + 1))
+  elabCommand (← \`(def noisyVal : Nat := \$(quote (if n + 1 ≥ 5 then 1 else 0))))
+EOF
+  toml
+  test_run build T
+  test_cmd $FIX chunk chunk.json T.Base T.Edit T.Noisy T.Other T.Spare
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other T.Base T.Edit T.Noisy T.Other T.Spare
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  rm -f ../$NAME.count
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd grep -F 'the build without the proposals does not repeat after the rounds: 1 modules' verify.json
+  ;;
+
 # Case 70: `apply` is killed right after its first rename (a library preloaded into it kills the process that renames a
 # temporary file over T/Edit.lean). Run again, it puts the tree back to the originals, byte for byte, and says so; run
 # once more, it applies both patches
