@@ -9,6 +9,8 @@ export CASES=${CASES:-"rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range 
   rd_modentries rd_impentries rd_moddoc rd_struct rd_find rd_inst rd_inst_other rd_class_other
   rd_match rd_match_other rd_find_computed rd_find_async rd_contains rd_find_miss rd_fold
   rd_class rd_class_key_other rd_outparam rd_outparam_other rd_isinst rd_isinst_other rd_instprio rd_instprio_other
+  rd_isinst_attr rd_instprio_attr rd_instgrid_member_own rd_instgrid_prio_own rd_instgrid_member_other
+  rd_instgrid_prio_other
   rd_instkind rd_instkind_other rd_matchinfo rd_matchinfo_other rd_ns_register rd_ns_register_other
   rd_scoped_key rd_scoped_other
   rd_thm_annotations rd_thm_fold rd_thm_unread
@@ -16,7 +18,7 @@ export CASES=${CASES:-"rd_doc rd_doc_first rd_doc_inherit rd_doc_verso rd_range 
   rd_field_hint rd_dotted_hint rd_pattern_hint
   rd_suggestions rd_stored_suggestions rd_deprecated rd_init_modules
   rd_ref_alias rd_ref_unread rd_header rd_header_decls
-  rd_axioms_direct rd_axioms_direct_control rd_axioms_through rd_axioms_through_control
+  rd_axioms_direct rd_axioms_direct_control rd_axioms_through rd_axioms_through_control rd_print_body
   rd_moddata rd_moddata_entries rd_moddata_other rd_trace rd_doc_other rd_range_other
   rd_tag_other rd_param_other rd_enum_other rd_find_other rd_moddoc_other rd_state_other
   rd_none_doc rd_none_range rd_none_proof rd_none_tag rd_none_use

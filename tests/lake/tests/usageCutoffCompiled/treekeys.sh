@@ -260,6 +260,32 @@ tk_simp_noindex_s0() { tk_files 'simp (config := { index := false })' 'myF (myG 
 tk_simp_noindex_s1() { tk_simp_lit_s1; }
 tk_simp_noindex_c_check() { rd_built && rd_message 1; }
 
+# A query's key `.other` (here a lambda) is no wildcard: an entry meets it there only with `.other` or `*`. B's `simp`
+# queries `myL (fun x => myG x + 1)` as `myL` with `.other` below, so Z's lemma under the same keys is on its path: B
+# compiles again and now closes its goal (`tk_simp_otherkey_hit`). The same lemma keeps B when the query with that
+# `.other` key ran on another tree, B's `simp only` set, and B's `simp` never meets `myL` (`tk_simp_otherkey_tree`; the
+# base, which reads the simp set whole, compiles B).
+tk_otherkey_a() { tk_a; printf 'def myL (f : Nat → Nat) : Nat := f 0\n' >> T/A.lean; }
+tk_otherkey_lemma='@[simp] theorem myL_lam : myL (fun x => myG x + 1) = 1 := rfl'
+tk_simp_otherkey_hit_s0() { rd_package; tk_otherkey_a; tk_z ''; tk_b simp 'myL (fun x => myG x + 1) = 1'; }
+tk_simp_otherkey_hit_s1() { tk_z "$tk_otherkey_lemma"; }
+tk_simp_otherkey_hit_c_check() { tk_reason; rd_compiled && rd_message 2 0 && rd_message 1; }
+tk_simp_otherkey_tree_s0() {
+  rd_package; tk_otherkey_a; tk_z ''
+  cat > T/B.lean <<'EOF'
+import T.A
+import T.Z
+def v : Nat := by
+  first | (suffices _h : myL (fun x => myG x + 1) = 1 from 1; (simp only [myH_eq2]); done) | exact 2
+def w : Nat := by
+  first | (suffices _h : myF (myG 3) = 3 from 1; (simp); done) | exact 2
+#eval v
+#eval w
+EOF
+}
+tk_simp_otherkey_tree_s1() { tk_z "$tk_otherkey_lemma"; }
+tk_simp_otherkey_tree_c_check() { tk_reason; tk_keep && rd_message 2 && rd_message 1; }
+
 # Priority alone: `Z`'s lemma rewrites to `myQ n` at low priority, below `A`'s, and B closes its goal; state 1 raises
 # it above `A`'s (`tk_simp_prio`).
 tk_simp_prio_s0() {
@@ -383,6 +409,20 @@ EOF
 }
 tk_simp_listed_s1() { tk_simp_other_s1; }
 tk_simp_listed_c_check() { rd_built && rd_message 1 && rd_message 'listed true'; }
+# `exact?` lists every imported declaration (`LazyDiscrTree` reads `EnvironmentHeader.moduleData`, which records all
+# imported declarations and the module headers), a whole read that no key refines (cause not-keyed): B, whose `simp`
+# alone would be kept across `tk_simp_other`'s change, compiles again (`tk_simp_exact`). `gP` is irreducible, so
+# `exact?` needs a lemma of the library rather than `rfl`.
+tk_simp_exact_s0() {
+  tk_files simp 'myF (myG 3) = 3'
+  printf 'theorem gP_id (n : Nat) : gP n = n := by unfold gP; rfl\n' >> T/A.lean
+  printf 'example : gP 4 = 4 := by exact?\n' >> T/B.lean
+}
+tk_simp_exact_s1() { tk_simp_other_s1; }
+tk_simp_exact_c_check() {
+  tk_reason; rd_built && rd_message 1 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = not-keyed ]
+}
 
 # Grind (commit 2). `gP` and `gR` are opaque, so B's `grind` proves `gP 3 = 3` only with an E-matching theorem about
 # `gP`. A new theorem whose symbols B's grind found reruns B (`tk_grind_hit`); one about `gR`, which B never meets, keeps
@@ -430,6 +470,27 @@ tk_grind_listed_s1() { tk_grind_other_s1; }
 tk_grind_listed_c_check() {
   tk_reason; rd_built && rd_message 2 && rd_message 'listed true' || return 1
   [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = public-getter ]
+}
+# A grind propagator that a library registers (P's `initialize`, which runs when B imports P) runs in B's `grind` on
+# `gP 3` and lists the theorems of grind's goal, a read no recorder sees: B's keyed reads in that run cannot stand, so
+# each is read whole (cause library-callback). On `tk_grind_other`'s change, which B's `grind` alone would keep it
+# across, B compiles again, and the propagator now finds `gR_eq` (`tk_grind_libprop`).
+tk_grind_libprop_p() {
+  cat > T/P.lean <<'EOF'
+import Lean
+import T.A
+open Lean Meta Grind
+initialize
+  registerBuiltinUpwardPropagator ``gP fun _ => do
+    let found := (← get).ematch.thmMap.any (·.getOrigins.any (·.key == `gR_eq))
+    logInfo m!"gR_eq {found}"
+EOF
+}
+tk_grind_libprop_s0() { rd_package; tk_grind_a; tk_z ''; tk_grind_libprop_p; tk_b grind 'gP 3 = 3' 'import T.P'; }
+tk_grind_libprop_s1() { tk_grind_other_s1; }
+tk_grind_libprop_c_check() {
+  tk_reason; rd_compiled && rd_message 'gR_eq false' 0 && rd_message 'gR_eq true' && rd_message 1 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = library-callback ]
 }
 # `bv_decide` (and `bv_decide?`, `bv_check`, `bv_normalize`) runs grind's machinery with the default `grind` attribute's
 # parameters, which grind's own code alone reads: it reads them by key, as `grind` without a tactic sequence does, so a
@@ -629,7 +690,12 @@ tk_inst_bykey_b() {
     "$1" > T/B.lean
 }
 tk_inst_bykey_s0() {
-  rd_package; tk_inst_a; tk_z ''; tk_inst_bykey_b '← getGlobalInstancesByKey (mkApp (mkConst ``MyC) (mkConst ``Nat))'
+  rd_package; tk_inst_a; tk_z ''
+  # a toolchain without the by-key getter (`TREEKEYS_BASE=1`) runs B with the whole read it replaces, which returns the
+  # same entries
+  if [ "${TREEKEYS_BASE:-}" = 1 ]; then
+    tk_inst_bykey_b '← (← getGlobalInstancesIndex).getUnify (mkApp (mkConst ``MyC) (mkConst ``Nat))'
+  else tk_inst_bykey_b '← getGlobalInstancesByKey (mkApp (mkConst ``MyC) (mkConst ``Nat))'; fi
 }
 tk_inst_bykey_other_s0() { tk_inst_bykey_s0; }
 tk_inst_bykey_other_s1() { tk_inst_other_s1; }
@@ -849,6 +915,28 @@ tk_copy_hit_s1() { tk_share_save; tk_share_z 0 "$tk_share_lemma_q"; }
 tk_copy_hit_c_check() {
   local after; tk_reason; after=$(tk_after_myF B0.usepack); echo "AFTER_MYF $after"
   rd_built && rd_message 2 && { [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$after" = unknown ]; }
+}
+
+# The recorder keeps at most 100,000 distinct queries (`tree_queries_max`, src/library/usage_digest.cpp); past that its
+# record misses queries, so each read by key is read whole (cause recorder-bound). B's `#eval` makes 100,001 distinct
+# instance queries, `MyN 0` to `MyN 100000`; on `tk_simp_other`'s change, which B's `simp` alone would keep it across,
+# B compiles again (`tk_simp_bound`).
+tk_simp_bound_s0() {
+  tk_files simp 'myF (myG 3) = 3'
+  printf 'class MyN (n : Nat) where\ninstance (n : Nat) : MyN n := ⟨⟩\n' >> T/A.lean
+  sed -i '1i import Lean' T/B.lean
+  cat >> T/B.lean <<'EOF'
+set_option maxHeartbeats 0 in
+open Lean Meta in
+#eval show MetaM Unit from do
+  for i in [0:100001] do
+    discard <| synthInstance? (mkApp (mkConst ``MyN) (mkRawNatLit i))
+EOF
+}
+tk_simp_bound_s1() { tk_simp_other_s1; }
+tk_simp_bound_c_check() {
+  tk_reason; rd_built && rd_message 1 || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = recorder-bound ]
 }
 
 # A library's simproc (Z's `myDecl`, on `myQ _`) that runs in B's keyed `simp` makes B read the simp family whole, the
@@ -1391,3 +1479,82 @@ tk_dflt_body_simp_s0() { tk_dflt_body_s0; }
 tk_dflt_body_simp_s1() { tk_dflt_body_s1; }
 tk_dflt_body_simp_env() { echo LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=simp; }
 tk_dflt_body_simp_c_check() { tk_dflt_body_c_check; }
+
+# Erasure and re-add for grind and the instance table (simp's are `tk_simp_rev`, `tk_simp_unrev` and
+# `tk_simp_local_erase`). `attribute [-grind]` and `attribute [-instance]` are local erasures, which Z does not export
+# (`tk_grind_erase`), so an entry is erased for B when its import no longer brings it: Z gives a theorem or instance the
+# attribute in state 0 and not in state 1. An entry B's read retrieved compiles B by that read (rule read-tree): A's
+# `gP_eq`, without which B no longer proves `gP 3 = 3` (`tk_grind_drop_hit`), and Z's `zLow`, below the instance B's
+# synthesis takes (`tk_inst_drop_hit`). One under a key B never meets, about `gR` or for `MyC String`, keeps B
+# (`tk_grind_drop_other`, `tk_inst_drop_other`; the base, which reads the set whole, compiles B). The re-add: Z erases
+# its own entry and in state 1 gives it the attribute again, under the key B's read retrieved, so B compiles by that
+# read: `zP_dbl`, which B's `grind` activates but never instantiates (`tk_grind_readd`), and `zLow` (`tk_inst_readd`).
+# Only `tk_grind_drop_*` attribute A's declarations: an instance entry Z writes for one is in the closure's table digest
+# (rule closure-changed), and B looks up each grind theorem it activates by name, so Z's state-1 entry for one of A's
+# compiles B by that name (rule resolved-changed), whatever B's reads select.
+# FIELD VALUE: B's decision site has VALUE in FIELD, except on the base, which decides without the keys
+tk_site() { [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site "$1")" = "$2" ]; }
+tk_grind_drop_hit_s0() {
+  rd_package; tk_a; printf 'theorem gP_eq (n : Nat) : gP n = n := by unfold gP; rfl\n' >> T/A.lean
+  tk_z 'attribute [grind =] gP_eq'; tk_b grind 'gP 3 = 3'
+}
+tk_grind_drop_hit_s1() { tk_z ''; }
+tk_grind_drop_hit_c_check() { tk_reason; rd_compiled && rd_message 1 0 && rd_message 2 && tk_site rule read-tree; }
+tk_grind_drop_other_s0() {
+  rd_package; tk_grind_a; printf 'theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl\n' >> T/A.lean
+  tk_z 'attribute [grind =] gR_eq'; tk_b grind 'gP 3 = 3'
+}
+tk_grind_drop_other_s1() { tk_z ''; }
+tk_grind_drop_other_c_check() { tk_reason; tk_keep && rd_message 1; }
+tk_grind_zdbl=$'@[grind =] theorem zP_dbl (n : Nat) : gP (gP n) = gP n := by unfold gP; rfl\nattribute [-grind] zP_dbl'
+tk_grind_readd_s0() { rd_package; tk_grind_a; tk_z "$tk_grind_zdbl"; tk_b grind 'gP 3 = 3'; }
+tk_grind_readd_s1() { tk_z "$tk_grind_zdbl"$'\nattribute [grind =] zP_dbl'; }
+tk_grind_readd_c_check() { tk_reason; rd_built && rd_message 1 && tk_site rule read-tree; }
+tk_inst_zlow='@[reducible] def zLow : MyC Nat := ⟨9⟩'
+tk_inst_zstr='@[reducible] def zStr : MyC String := ⟨5⟩'
+tk_inst_drop_hit_s0() { tk_inst_files 'MyC.v (α := Nat)' "$tk_inst_zlow"$'\nattribute [instance low] zLow'; }
+tk_inst_drop_hit_s1() { tk_z "$tk_inst_zlow"; }
+tk_inst_drop_hit_c_check() { tk_reason; rd_built && rd_message 1 && tk_site rule read-tree; }
+tk_inst_drop_other_s0() { tk_inst_files 'MyC.v (α := Nat)' "$tk_inst_zstr"$'\nattribute [instance] zStr'; }
+tk_inst_drop_other_s1() { tk_z "$tk_inst_zstr"; }
+tk_inst_drop_other_c_check() { tk_reason; tk_keep && rd_message 1; }
+tk_inst_readd_z=$'\nattribute [instance low] zLow\nattribute [-instance] zLow'
+tk_inst_readd_s0() { tk_inst_files 'MyC.v (α := Nat)' "$tk_inst_zlow$tk_inst_readd_z"; }
+tk_inst_readd_s1() { tk_z "$tk_inst_zlow$tk_inst_readd_z"$'\nattribute [instance low] zLow'; }
+tk_inst_readd_c_check() { tk_reason; rd_built && rd_message 1 && tk_site rule read-tree; }
+
+# An opened scope that already holds an entry gains one: B opens `N`, where A's scoped `myQ_eq` closes B's goal in
+# state 0, and Z adds a second scoped lemma to `N`. Scoped entries get no keys (`IndexedExtension.keys`), so the entries
+# of a namespace B opened are read whole (rule read-scopes, cause not-keyed): B compiles for a lemma its query of
+# `myQ 3` returns, of higher priority, which rewrites to `myH 3` and leaves B's goal open (`tk_scope_grow_hit`), and for
+# one under `myH`, which B's queries never meet (`tk_scope_grow_other`).
+tk_scope_grow_s0() {
+  rd_package; tk_a; tk_scope_z ''; tk_b simp 'myQ 3 = 3' 'open N'
+  printf 'namespace N\n@[scoped simp] theorem myQ_eq (n : Nat) : myQ n = n := rfl\nend N\n' >> T/A.lean
+}
+tk_scope_read() { tk_site rule read-scopes && tk_site cause not-keyed; }
+tk_scope_grow_hit_s0() { tk_scope_grow_s0; }
+tk_scope_grow_hit_s1() { tk_scope_z '@[scoped simp high] theorem myQ_h (n : Nat) : myQ n = myH n := rfl'; }
+tk_scope_grow_hit_c_check() { tk_reason; rd_compiled && rd_message 1 0 && rd_message 2 && tk_scope_read; }
+tk_scope_grow_other_s0() { tk_scope_grow_s0; }
+tk_scope_grow_other_s1() { tk_scope_z '@[scoped simp] theorem myH_eq (n : Nat) : myH n = n := rfl'; }
+tk_scope_grow_other_c_check() { tk_reason; rd_built && rd_message 1 && tk_scope_read; }
+
+# A walk of the simp set's `toUnfold` (`tk_simp_walk_unfold`) or `erased` (`tk_simp_walk_erased`), like that of its
+# `lemmaNames` (`tk_simp_direct`), reads the set whole: `tk_simp_other`'s change, which neither the walk nor B's `simp`
+# meets, compiles B, for the cause public-getter.
+tk_simp_walk_s0() { # FIELD
+  tk_files simp 'myF (myG 3) = 3'
+  sed -i '1i import Lean' T/B.lean
+  printf 'open Lean Meta in\n#eval show CoreM Unit from do\n  logInfo m!"%s {(← getSimpTheorems).%s.toList.length}"\n' \
+    "$1" "$1" >> T/B.lean
+}
+tk_simp_walk_c_check() { # FIELD
+  tk_reason; rd_built && rd_message 1 && rd_message "$1 [0-9]+" && tk_site cause public-getter
+}
+tk_simp_walk_unfold_s0() { tk_simp_walk_s0 toUnfold; }
+tk_simp_walk_unfold_s1() { tk_simp_other_s1; }
+tk_simp_walk_unfold_c_check() { tk_simp_walk_c_check toUnfold; }
+tk_simp_walk_erased_s0() { tk_simp_walk_s0 erased; }
+tk_simp_walk_erased_s1() { tk_simp_other_s1; }
+tk_simp_walk_erased_c_check() { tk_simp_walk_c_check erased; }

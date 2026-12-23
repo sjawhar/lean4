@@ -24,9 +24,26 @@ every import's IR). A file therefore also imports each of its imports `X`:
 
 A file's imports are decided when it is converted: a file that a case's state 1 does not rewrite keeps its state-0
 header.
+
+Three variables choose a form other than this one, for a case run in each form (usageCutoffModulesTreeKeys):
+
+* `MODULE_PLAIN`: modules that stay non-`module` files, with each package module that imports one, since a `module`
+  file cannot import a non-`module` one;
+* `MODULE_IMPORTERS` and `MODULE_IMPORT`: each module of `MODULE_IMPORTERS` imports the package's modules with
+  `MODULE_IMPORT`, one of `IMPORT_KEYWORDS` (its other imports stay `public import`). The public scope does not see a
+  declaration that a private import (`import`, `import all`) brings, so such a file gets no `@[expose] public section`,
+  and its declarations stay private.
 """
 import os
 import re
+import sys
+
+IMPORT_KEYWORDS = ('public import', 'import', 'import all')
+PLAIN = set(os.environ.get('MODULE_PLAIN', '').split())
+IMPORTERS = set(os.environ.get('MODULE_IMPORTERS', '').split())
+IMPORT = os.environ.get('MODULE_IMPORT', 'public import')
+if IMPORT not in IMPORT_KEYWORDS:
+    sys.exit(f'modulize.py: MODULE_IMPORT is {IMPORT!r}, not one of {", ".join(IMPORT_KEYWORDS)}')
 
 # Attributes whose declaration must be `meta` in a `module` file (`Lean.ensureAttrDeclIsMeta`).
 META_ATTRS = {'delab', 'app_unexpander', 'term_elab', 'command_elab', 'tactic', 'macro', 'cpass', 'simproc'}
@@ -123,8 +140,9 @@ def package_roots():
     return roots
 
 
-def convert(src, mods):
+def convert(src, mods, importer):
     _, prelude, imports, body = parse_header(src)
+    private = importer and not IMPORT.startswith('public ')
     text = src[body:]
     marked = [False]
 
@@ -153,14 +171,14 @@ def convert(src, mods):
     pos = (prelude or imports[0])[0]
     for start, end, name in imports:
         out.append(src[pos:start])
-        out.append(f'public import {name}')
+        out.append(f'{IMPORT if importer and name in mods else "public import"} {name}')
         if public_meta:
             out.append(f' public meta import {name}')
         elif runs_code or needs_init(name, set()):
             out.append(f' meta import {name}')
         pos = end
     last = imports[-1][1] if imports else prelude[1]
-    out += [src[pos:last], ' @[expose] public section', src[last:body], text]
+    out += [src[pos:last], '' if private else ' @[expose] public section', src[last:body], text]
     return ''.join(out)
 
 
@@ -171,12 +189,16 @@ def main():
     for p, src in srcs.items():
         _, _, imports, body = parse_header(src)
         mods[module_name(p)] = (INIT_RE.search(src, body) is not None, [name for _, _, name in imports])
+    plain = set(PLAIN)
+    while more := {m for m, (_, deps) in mods.items() if m not in plain and plain.intersection(deps)}:
+        plain |= more
     for p, src in srcs.items():
         name = module_name(p)
-        if not any(name == r or sub and name.startswith(r + '.') for r, sub in roots) or parse_header(src)[0]:
+        if not any(name == r or sub and name.startswith(r + '.') for r, sub in roots) or parse_header(src)[0] \
+                or name in plain:
             continue
         with open(p, 'w', encoding='utf-8') as f:
-            f.write(convert(src, mods))
+            f.write(convert(src, mods, name in IMPORTERS))
 
 
 if __name__ == '__main__':

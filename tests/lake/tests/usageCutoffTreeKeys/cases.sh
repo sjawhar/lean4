@@ -4,12 +4,13 @@
 # ../usageCutoffCompiled/treekeys.sh). Each `sN/test.sh` runs slice N of them; `CASES` runs a chosen subset, and
 # `TREEKEYS_BASE=1` runs them in base mode (each keep case expects B compiled, as on a toolchain without the key).
 export SLICED_CASES="tk_root_hit tk_root_hit_pre tk_root_simponly tk_root_simproc tk_off_simp
-  tk_simp_hit tk_simp_removed tk_simp_other tk_struct_other tk_simp_lit tk_simp_noindex tk_simp_prio
-  tk_simp_rev tk_simp_unrev tk_simp_deep tk_simp_alias tk_simp_eta tk_simp_proj tk_simp_prefix
-  tk_scope_active tk_scope_inactive tk_simp_unfold tk_simp_rfl tk_simproc_code tk_simp_listed tk_simp_other:cache
+  tk_simp_hit tk_simp_removed tk_simp_other tk_struct_other tk_simp_lit tk_simp_noindex tk_simp_otherkey_hit tk_simp_otherkey_tree
+  tk_simp_prio tk_simp_rev tk_simp_unrev tk_simp_deep tk_simp_alias tk_simp_eta tk_simp_proj tk_simp_prefix
+  tk_scope_active tk_scope_inactive tk_simp_unfold tk_simp_rfl tk_simproc_code tk_simp_listed tk_simp_exact
   tk_simp_direct tk_simp_local_erase tk_scope_marker tk_simp_shape tk_simp_taken tk_simp_insert_other tk_simp_insert_hit
-  tk_name_erase tk_name_erase_other tk_name_converse tk_name_converse_other tk_name_fold
-  tk_grind_hit tk_grind_other tk_off_grind tk_grind_struct tk_grind_cases tk_grind_erase tk_grind_listed tk_grind_bvdecide tk_grind_bvdecide_meet tk_grind_bvnorm_meet
+  tk_simp_other:cache tk_name_erase tk_name_erase_other tk_name_converse tk_name_converse_other tk_name_fold
+  tk_grind_hit tk_grind_other tk_off_grind tk_grind_struct tk_grind_cases tk_grind_erase tk_grind_listed tk_grind_libprop
+  tk_grind_bvdecide tk_grind_bvdecide_meet tk_grind_bvnorm_meet
   tk_grind_bvdecide_norm tk_grind_bvnorm_norm
   tk_inst_hit tk_inst_star tk_inst_prio tk_inst_cache tk_inst_other tk_off_inst tk_inst_fvar tk_inst_default
   tk_inst_outparam tk_inst_libsimproc tk_inst_local tk_inst_local_imp tk_inst_local_use tk_inst_local_imp_use
@@ -17,6 +18,7 @@ export SLICED_CASES="tk_root_hit tk_root_hit_pre tk_root_simponly tk_root_simpro
   tk_skip_shared tk_skip_budget tk_skip_held tk_skip_held_inline tk_skip_reduced tk_skip_mismatch tk_skip_star
   tk_skip_nokey tk_skip_unify
   tk_share_hit tk_copy_hit
+  tk_simp_bound
   tk_libsimp_grind_keep tk_libsimp_inst_keep tk_libsimp_inner_hit tk_libsimp_inner_other
   tk_seal_whole_ctx tk_seal_whole_get tk_seal_keyed_hit tk_seal_keyed_miss tk_seal_noread_keep tk_seal_name_unfold
   tk_seal_local tk_seal_let tk_seal_at_h tk_seal_simp_all
@@ -38,6 +40,9 @@ while read -r tk_name tk_kind _; do
     $tk_name = Lean.Meta.getErasedInstances ]] || continue
   SLICED_CASES+=" tk_sproute_${tk_name//./_}"
 done < "$(dirname "${BASH_SOURCE[0]}")/../usageKeys.routes"
+# after the generated cases, so that each case above keeps its slice
+SLICED_CASES+=" tk_grind_drop_hit tk_grind_drop_other tk_grind_readd tk_inst_drop_hit tk_inst_drop_other tk_inst_readd
+  tk_scope_grow_hit tk_scope_grow_other tk_simp_walk_unfold tk_simp_walk_erased"
 export LAKE_USAGE_CUTOFF_TRACE=1
 # c-index (1) and (7) of LINUX-4034 (SIFT): the covered cases of the removal controls (../usageCutoffRemovalControls)
 SLICED_CASES+=" tk_inst_none_hit tk_grind_seen tk_rr_keyed tk_rr_bykey tk_rr_erased tk_rr_unfold tk_rr_letunfold

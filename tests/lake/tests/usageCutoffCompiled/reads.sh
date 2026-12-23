@@ -724,15 +724,16 @@ rd_outparam_other_s1() {
 }
 rd_outparam_other_c_check() { rd_kept && rd_message 'outParams: some #\[1\]'; }
 
-# The instance-name readers, each on its own: B logs `$1` about `myInst`. A changes `myInst` (`rd_isinst`,
-# `rd_instprio`, `rd_instkind`), or adds another instance (their `_other` cases). `$1` of `rd_instname_a` declares it.
+# The instance-name readers, each on its own: B logs `$1` about `myInst`, importing `$2` (default T.A). A changes
+# `myInst` (`rd_isinst`, `rd_instprio`, `rd_instkind`), or adds another instance (their `_other` cases). `$1` of
+# `rd_instname_a` declares it.
 rd_instname_a() {
   printf 'import Lean\nset_option warn.classDefReducibility false\nclass MyC (α : Type) where x : α\n%s myInst : MyC Nat := ⟨1⟩\n' \
     "$1" > T/A.lean
 }
 rd_instname_b() {
   cat > T/B.lean <<EOF
-import T.A
+import ${2:-T.A}
 open Lean Meta
 #eval show CoreM Unit from do
   let n := Name.str .anonymous "myInst"
@@ -758,6 +759,53 @@ rd_instkind_c_check() { rd_compiled && rd_message 'instance: true' 0 && rd_messa
 rd_instkind_other_s0() { rd_instkind_s0; }
 rd_instkind_other_s1() { rd_instname_other; }
 rd_instkind_other_c_check() { rd_kept && rd_message 'instance: true'; }
+
+# The same readers where the instance attribute of `myInst`, a `def` in A, is in I, which B imports: I adds the
+# attribute (`rd_isinst_attr`), or changes its priority (`rd_instprio_attr`). The entry is I's, not A's, so a read that
+# looked only at `myInst`'s own module would keep B.
+rd_instname_i() { printf 'import T.A\nset_option warn.classDefReducibility false\n%s\n' "$1" > T/I.lean; }
+rd_isinst_attr_s0() { rd_package; rd_instname_a def; rd_instname_i ''; rd_instname_b '(← isInstance n)' T.I; }
+rd_isinst_attr_s1() { rd_instname_i 'attribute [instance] myInst'; }
+rd_isinst_attr_c_check() { rd_isinst_c_check; }
+rd_instprio_attr_s0() {
+  rd_package; rd_instname_a def; rd_instname_i 'attribute [instance] myInst'
+  rd_instname_b '(← getInstancePriority? n).getD 0' T.I
+}
+rd_instprio_attr_s1() { rd_instname_i 'attribute [instance low] myInst'; }
+rd_instprio_attr_c_check() { rd_instprio_c_check; }
+
+# Both instance-name readers in one B, which logs `isInstance` and `getInstancePriority?` of `myInst`, importing `$1`:
+# A changes `myInst`'s instance membership or priority (`_own`), or I, which B imports, changes its attribute of
+# `myInst` (`_other`). In the priority cases `isInstance`'s answer stays `true`: only the priority B read changes.
+rd_instgrid_b() {
+  cat > T/B.lean <<EOF
+import $1
+open Lean Meta
+#eval show CoreM Unit from do
+  let n := Name.str .anonymous "myInst"
+  logInfo m!"member: {(← isInstance n)}"
+  logInfo m!"priority: {repr (← getInstancePriority? n)}"
+EOF
+}
+# rd_instgrid_check MEMBER0 PRIORITY0 MEMBER1 PRIORITY1: B compiled, and logged these answers in state 0 and state 1.
+rd_instgrid_check() {
+  rd_compiled && rd_message "member: $1" 0 && rd_message "priority: $2" 0 &&
+    rd_message "member: $3" && rd_message "priority: $4"
+}
+rd_instgrid_member_own_s0() { rd_package; rd_instname_a def; rd_instgrid_b T.A; }
+rd_instgrid_member_own_s1() { rd_instname_a instance; }
+rd_instgrid_member_own_c_check() { rd_instgrid_check false none true 'some 1000'; }
+rd_instgrid_prio_own_s0() { rd_package; rd_instname_a instance; rd_instgrid_b T.A; }
+rd_instgrid_prio_own_s1() { rd_instname_a 'instance (priority := low)'; }
+rd_instgrid_prio_own_c_check() { rd_instgrid_check true 'some 1000' true 'some 100'; }
+rd_instgrid_member_other_s0() { rd_package; rd_instname_a def; rd_instname_i ''; rd_instgrid_b T.I; }
+rd_instgrid_member_other_s1() { rd_instname_i 'attribute [instance] myInst'; }
+rd_instgrid_member_other_c_check() { rd_instgrid_member_own_c_check; }
+rd_instgrid_prio_other_s0() {
+  rd_package; rd_instname_a def; rd_instname_i 'attribute [instance] myInst'; rd_instgrid_b T.I
+}
+rd_instgrid_prio_other_s1() { rd_instname_i 'attribute [instance low] myInst'; }
+rd_instgrid_prio_other_c_check() { rd_instgrid_prio_own_c_check; }
 
 # `Meta.Match.Extension.getMatcherInfo?` of a matcher named at run time: A gives `g`'s match a second discriminant
 # (`rd_matchinfo`), or adds another function with a match (`rd_matchinfo_other`).
@@ -1515,6 +1563,13 @@ rd_axioms_through_c_check() { rd_axioms_direct_c_check; }
 rd_axioms_through_control_s0() { rd_axioms_through_s0; }
 rd_axioms_through_control_s1() { rd_axioms_a unused; }
 rd_axioms_through_control_c_check() { rd_axioms_direct_control_c_check; }
+
+# `#print` of an imported definition whose body alone changes, in plain form (`md_t18_elision` is the module form). The
+# body is on the message's second line, which `rd_compiled` and the fresh comparison do not see, so the check reads it.
+rd_print_body_a() { printf 'def x : String := "%s body"\n' "$1" > T/A.lean; }
+rd_print_body_s0() { rd_package; rd_print_body_a old; printf 'import T.A\n#print x\n' > T/B.lean; }
+rd_print_body_s1() { rd_print_body_a new; }
+rd_print_body_c_check() { rd_built && grep -qxF '"old body"' "$(rd_log 0)" && grep -qxF '"new body"' "$(rd_log 1)"; }
 
 ## Refusals (LINUX-2693 step 2), selected by usageCutoffRefusals: the cutoff never keeps a module whose records cannot
 ## vouch for what it read, nor one whose closure lost a module it names, nor one a new declaration shadows a name for.

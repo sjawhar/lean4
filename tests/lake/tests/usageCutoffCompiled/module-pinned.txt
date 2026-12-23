@@ -17,3 +17,18 @@ rf_hb_caught_control B runs code of A at elaboration (`meta import T.A`); A's ne
 rf_import_entry_control B runs code of A at elaboration (`meta import T.A`); A's new declaration changes A's `.ir`
 rf_import_entries_raw_control B runs code of A at elaboration (`meta import T.A`); A's new declaration changes A's `.ir`
 rf_replay_filter_control B runs code of A at elaboration (`meta import T.A`); A's new declaration changes A's `.ir`
+tk_simp_other B runs code at elaboration (`#eval`), so it loads Z's IR in each form; Z's new `zNew` changes Z's `.ir`
+tk_name_erase_other B runs code at elaboration (`#eval`), so it loads Z's IR in each form; Z's edit changes Z's `.ir`
+tk_inst_other B runs code at elaboration (`#eval`), so it loads Z's IR in each form; Z's new instance changes Z's `.ir`
+tk_inst_fvar B loads Z's IR, whose new instance changes it, as in tk_inst_other
+tk_inst_local B loads Z's IR, whose new instance changes it, as in tk_inst_other
+tk_inst_local_imp B loads Z's IR, whose new instance changes it, as in tk_inst_other
+tk_inst_local_use B loads Z's IR, whose new instance changes it, as in tk_inst_other
+tk_inst_local_imp_use B loads Z's IR, whose new instance changes it, as in tk_inst_other
+tk_libsimp_inst_keep B loads Z's IR, whose new instance changes it, as in tk_inst_other
+tk_inst_bykey_other B loads Z's IR, whose new instance changes it, as in tk_inst_other
+tk_dflt_empty B loads Z's IR, whose edit changes it, as in tk_simp_other
+tk_cov_erase_other B loads Z's IR, whose edit changes it, as in tk_simp_other
+tk_cov_grind_erase_other B loads Z's IR, whose edit changes it, as in tk_simp_other
+tk_cov_grind_erasecases_other B loads Z's IR, whose edit changes it, as in tk_simp_other
+tk_cov_grind_funcc_other B loads Z's IR, whose edit changes it, as in tk_simp_other

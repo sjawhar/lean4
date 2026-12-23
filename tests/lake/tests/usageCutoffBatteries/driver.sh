@@ -8,7 +8,8 @@
 # Batteries.Lean.Meta.Simp and Z and runs `simp` on `myQ 3 = 3`:
 #   keep  Z gains a simp lemma under `myH`, which B's simp queries do not reach: B is kept (no seal breach), and prints
 #         what a fresh build of the new state prints;
-#   hit   Z gains the lemma `myQ n = n`, which B's query of `myQ 3` returns: B compiles again and now closes its goal.
+#   hit   Z gains the lemma `myQ n = n`, which B's query of `myQ 3` returns: B compiles again and now closes its goal;
+#   root  as keep, but B imports Batteries' root module `Batteries` instead of Batteries.Lean.Meta.Simp: B is kept.
 # Without either input, or with a tarball of another hash, it is UNKNOWN and the driver fails: a check that built nothing
 # is no pass. Each case prints `CASE NAME: PASS|FAIL`; the last line is `usageCutoffBatteries: PASS N of N cases` (exit
 # 0), `usageCutoffBatteries: FAIL K of N cases` (exit 1) or `usageCutoffBatteries: UNKNOWN: WHY` (exit 1).
@@ -30,22 +31,22 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/batteries.src"
 tar -xf "$BATTERIES_TARBALL" -C "$work/batteries.src" || unknown "BATTERIES_TARBALL does not unpack"
 tops=("$work"/batteries.src/*)
-[ "${#tops[@]}" = 1 ] && [ -f "${tops[0]}/Batteries/Lean/Meta/Simp.lean" ] ||
-  unknown "BATTERIES_TARBALL does not hold one directory with Batteries/Lean/Meta/Simp.lean"
+[ "${#tops[@]}" = 1 ] && [ -f "${tops[0]}/Batteries/Lean/Meta/Simp.lean" ] && [ -f "${tops[0]}/Batteries.lean" ] ||
+  unknown "BATTERIES_TARBALL does not hold one directory with Batteries.lean and Batteries/Lean/Meta/Simp.lean"
 batteries=${tops[0]}
 
-# pkg DIR FORM -- the package: library T (A, Z, B) requiring its own copy of Batteries by path, so that no other
-# package's build touches its outputs; `module` form runs modulize.py. The copy has no `lean-toolchain`: with one,
-# Lake's first resolution would move the package to Batteries' toolchain and restart through elan, so the build would
-# not be the toolchain's under test.
+# pkg DIR FORM IMPORT -- the package: library T (A, Z, B) requiring its own copy of Batteries by path, so that no other
+# package's build touches its outputs, with B importing the Batteries module IMPORT; `module` form runs modulize.py.
+# The copy has no `lean-toolchain`: with one, Lake's first resolution would move the package to Batteries' toolchain
+# and restart through elan, so the build would not be the toolchain's under test.
 pkg() {
   mkdir -p "$1/T" && cp -R "$batteries" "$1/batteries" && rm -f "$1/batteries/lean-toolchain" || return 1
   printf 'name = "t"\ndefaultTargets = ["T"]\n\n[[require]]\nname = "batteries"\npath = "batteries"\n\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' \
     > "$1/lakefile.toml"
   printf 'def myQ (n : Nat) : Nat := n\ndef myH (n : Nat) : Nat := n\n' > "$1/T/A.lean"
   printf 'import T.A\ndef z0 : Nat := 0\n' > "$1/T/Z.lean"
-  printf 'import Batteries.Lean.Meta.Simp\nimport T.Z\ndef v : Nat := by\n  first | (suffices _h : myQ 3 = 3 from 1; (simp); done) | exact 2\n#eval v\n' \
-    > "$1/T/B.lean"
+  printf 'import %s\nimport T.Z\ndef v : Nat := by\n  first | (suffices _h : myQ 3 = 3 from 1; (simp); done) | exact 2\n#eval v\n' \
+    "$3" > "$1/T/B.lean"
   if [ "$2" = module ]; then (cd "$1" && python3 "$here/../usageCutoffCompiled/modulize.py") || return 1; fi
 }
 # edit DIR FORM LEMMA -- state 1: Z gains LEMMA
@@ -58,15 +59,16 @@ message() { grep -oE "^info: (\./)?T/B\.lean:[0-9]+:[0-9]+: [0-9]+$" "$1/build.l
 
 n=0 failed=0
 for form in plain module; do
-  for c in keep hit; do
+  for c in keep hit root; do
     name=${c}_$form; n=$((n + 1)); d=$work/$name; f=$work/$name.fresh
-    if [ "$c" = keep ]; then lemma='@[simp] theorem myH_eq (n : Nat) : myH n = n := rfl'; else
-      lemma='@[simp] theorem myQ_eq (n : Nat) : myQ n = n := rfl'; fi
+    if [ "$c" = hit ]; then lemma='@[simp] theorem myQ_eq (n : Nat) : myQ n = n := rfl'; else
+      lemma='@[simp] theorem myH_eq (n : Nat) : myH n = n := rfl'; fi
+    if [ "$c" = root ]; then import=Batteries; else import=Batteries.Lean.Meta.Simp; fi
     why=
-    if ! pkg "$d" "$form" || ! build "$d" LAKE_USAGE_CUTOFF=true; then why="state 0 does not build"
+    if ! pkg "$d" "$form" "$import" || ! build "$d" LAKE_USAGE_CUTOFF=true; then why="state 0 does not build"
     elif ! edit "$d" "$form" "$lemma" || ! build "$d" LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=1; then
       why="state 1 does not build"
-    elif ! pkg "$f" "$form" || ! edit "$f" "$form" "$lemma" || ! build "$f" LAKE_USAGE_CUTOFF=false; then
+    elif ! pkg "$f" "$form" "$import" || ! edit "$f" "$form" "$lemma" || ! build "$f" LAKE_USAGE_CUTOFF=false; then
       why="the fresh build does not build"
     else
       decision=$(grep -E 'usage cutoff: decision T\.B: ' "$d/build.log" | tail -n 1)
@@ -77,8 +79,8 @@ for form in plain module; do
       got=$(message "$d") want=$(message "$f")
       if [ -z "$want" ] || [ "$got" != "$want" ]; then why="B printed '$got', a fresh build '$want'"
       elif grep -qi 'seal' <<< "$decision"; then why="B's decision names the seal"
-      elif [ "$c" = keep ] && ! grep -qE 'decision T\.B: upToDate' <<< "$decision"; then why="B was not kept"
-      elif [ "$c" = keep ] && grep -qE 'Built T\.B( |$)' "$d/build.log"; then why="B was kept by its decision but built"
+      elif [ "$c" != hit ] && ! grep -qE 'decision T\.B: upToDate' <<< "$decision"; then why="B was not kept"
+      elif [ "$c" != hit ] && grep -qE 'Built T\.B( |$)' "$d/build.log"; then why="B was kept by its decision but built"
       elif [ "$c" = hit ] && { ! grep -qE 'Built T\.B( |$)' "$d/build.log" || [ "$got" != 1 ]; }; then
         why="B did not compile again and close its goal"
       fi
