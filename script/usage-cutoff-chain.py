@@ -236,7 +236,8 @@ def read_phase(text):
 # ---------------------------------------------------------------------------------------------------------------------
 # The cause table: each site rule, and the key that refines a compile at it (R3, R8)
 
-KNOWN_KEYS = ('simp', 'grind', 'inst', 'extradecl', 'modnames', 'importers', 'nsconsts', 'bodies', 'tables')
+KNOWN_KEYS = ('simp', 'grind', 'inst', 'extradecl', 'modnames', 'importers', 'nsconsts', 'bodies', 'tables',
+              'closure-join')
 SIMP_EXTENSIONS = ('Lean.Meta.simpExtension', 'Lean.Meta.sevalSimpExtension', 'Lean.Meta.Simp.simprocExtension',
                    'Lean.Meta.Simp.simprocSEvalExtension', 'Lean.Elab.WF.wfPreprocessSimpExtension',
                    'Lean.Elab.Tactic.Omega.bitvec_to_nat', 'Std.Internal.treeTacExt', 'Lean.methodSpecsSimpExtension',
@@ -322,21 +323,36 @@ def construct_key(construct):
     return None
 
 
+def part_key(rule, cause, rows):
+    """The key of a site of a rule mapped by `cause`; refuses a cause the table does not list for it."""
+    if cause not in rows:
+        raise Refusal(f'a {rule} site with cause {cause!r}, which the cause table does not list for it')
+    key = rows[cause]
+    if key is _REFUSE:
+        raise Refusal(f'a {rule} site with cause {cause}: its parts cannot tell what changed')
+    if key is _DERIVED:
+        return 'tables' if DERIVED_BY_NAME else None
+    return key
+
+
 def site_key(reason):
-    """The key the cause table maps a reason to, or None; refuses a rule or cause it does not list."""
+    """The key the cause table maps a reason to, or None; refuses a rule or cause it does not list. A site that names
+    the key it read whole (format 5's `key`, which Lake sets on a `key-off` or `default-off` read) maps by its part
+    where that part alone maps to a key, else to the key it names."""
     rule, cause = reason['rule'], reason.get('cause')
     if rule not in CAUSE_TABLE:
         raise Refusal(f'site rule {rule!r} is not in the cause table')
     how, rows = CAUSE_TABLE[rule]
+    named = reason.get('switched')
+    if named is not None:
+        if named not in KNOWN_KEYS:
+            raise Refusal(f'a {rule} site names the key {named!r}, which the harness does not know')
+        if how == 'cause' and cause not in ('key-off', 'default-off'):
+            return part_key(rule, cause, rows) or named
+        if cause in ('key-off', 'default-off'):
+            return named
     if how == 'cause':
-        if cause not in rows:
-            raise Refusal(f'a {rule} site with cause {cause!r}, which the cause table does not list for it')
-        key = rows[cause]
-        if key is _REFUSE:
-            raise Refusal(f'a {rule} site with cause {cause}: its parts cannot tell what changed')
-        if key is _DERIVED:
-            return 'tables' if DERIVED_BY_NAME else None
-        return key
+        return part_key(rule, cause, rows)
     if how == 'keyed':
         if cause not in (None, 'key-off', 'default-off') + KEYED_CAUSES:
             raise Refusal(f'a {rule} site with cause {cause!r}, which the cause table does not list for it')
@@ -365,6 +381,7 @@ def reason_of_site(site, version, keyer=site_key):
               'provider': name_text(site.get('module')), 'declaration': name_text(site.get('declaration'))}
     for field in ('tree', 'stop', 'cause', 'useKind', 'tables', 'recorders'):
         reason[field] = site.get(field)
+    reason['switched'] = site.get('key')
     if not isinstance(reason['rule'], str):
         raise Refusal(f'a site of format {version} without a rule')
     construct = site.get('construct')

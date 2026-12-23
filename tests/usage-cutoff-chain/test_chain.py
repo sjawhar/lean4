@@ -287,24 +287,25 @@ GRAPH = {'A': [], 'B': ['A'], 'C': ['A'], 'D': ['B', 'C'], 'E': ['A']}
 SECONDS = {'A': 1.0, 'B': 2.0, 'C': 5.0, 'D': 1.0, 'E': 0.5}
 
 
-def synthetic_run(store, run, arms, seconds=SECONDS, graph=GRAPH):
+def synthetic_run(store, run, arms, seconds=SECONDS, graph=GRAPH, version=4):
     """A run whose arms ({phase: {module: site or 'keep'}}) compile or keep what they name and reuse the rest."""
     times = {m: (round(s * 1000), graph[m]) for m, s in seconds.items()}
     outputs = {m: module_outputs(m) for m in graph}
-    store.phase(run, 'base', records=[r for m in graph for r in (no_verdict(m), terminal(m, 'compiled'))],
-                times=times, outputs=outputs)
-    store.phase(run, 'fresh', records=[terminal(m, 'compiled') for m in graph], times=times, outputs=outputs)
+    base = [r for m in graph for r in (no_verdict(m, version), terminal(m, 'compiled', version=version))]
+    store.phase(run, 'base', records=base, times=times, outputs=outputs)
+    store.phase(run, 'fresh', records=[terminal(m, 'compiled', version=version) for m in graph], times=times,
+                outputs=outputs)
     store.phase(run, 'seconds', seconds=seconds)
     for arm, verdicts in arms.items():
         records = []
         for m in graph:
             verdict = verdicts.get(m)
             if verdict is None:
-                records.append(terminal(m, 'traceReuse'))
+                records.append(terminal(m, 'traceReuse', version=version))
             elif verdict == 'keep':
-                records += kept(m)
+                records += kept(m, version=version)
             else:
-                records += compiled(m, verdict)
+                records += compiled(m, verdict, version=version)
         keys = [] if arm == 'arm-all' else arm[len('arm-'):].split('+')
         store.phase(run, arm, records=records, times=times, outputs=outputs, keys_off=keys,
                     keys_off_readback=','.join(keys), keys_off_added=[])
@@ -538,6 +539,22 @@ class CauseTableTest(Case):
         chain.check_record(attempt('M', 'compile', at, version=5), 'decision records:1')
         with self.assertRaisesRegex(chain.Refusal, r"a site of format 4 with fields \[.*'query'"):
             chain.check_record(attempt('M', 'compile', at, version=4), 'decision records:1')
+
+    def test_a_site_naming_its_key_read_whole_maps_by_its_part_else_to_that_key(self):
+        unlisted = 'Lean.Linter.someExtension'
+        for at, key in ((site('read-tree', 5, extension=unlisted, tree=0, cause='key-off', key='simp'), 'simp'),
+                        (site('closure-changed', 5, cause='key-off', key='closure-join'), 'closure-join'),
+                        (site('closure-changed', 5, cause='default-off', key='closure-join'), 'closure-join'),
+                        # a closure part that maps to a key of its own decides; one that maps to none, the named key
+                        (site('closure-changed', 5, cause='closure-tables', key='closure-join'), 'tables'),
+                        (site('closure-changed', 5, cause='closure-order', key='closure-join'), 'closure-join')):
+            with self.subTest(site=at):
+                self.assertEqual(self.reason(at, version=5)['key'], key)
+        with self.assertRaisesRegex(chain.Refusal, "names the key 'no-such-key', which the harness does not know"):
+            self.reason(site('closure-changed', 5, cause='key-off', key='no-such-key'), version=5)
+        # a switched-off site that names no key maps as before: by its extension, or not at all
+        with self.assertRaisesRegex(chain.Refusal, "closure-changed site with cause 'key-off'"):
+            self.reason(site('closure-changed', 5, cause='key-off'), version=5)
 
     def test_a_construct_maps_to_the_key_whose_list_holds_its_syntax_kinds(self):
         lists = {'modnames': 'MODNAMES_CONSTRUCTS', 'importers': 'IMPORTERS_CONSTRUCTS',
@@ -1061,6 +1078,17 @@ BODIES_SITE = site('used-constant', module='A', declaration='A.f', cause='used-b
 
 
 class GainTest(Case):
+    def test_closure_join_serves_from_its_own_arm_where_a_site_names_it_switched_off(self):
+        join = site('closure-changed', 5, cause='key-off', key='closure-join')
+        for serves in (True, False):
+            with self.subTest(serves=serves):
+                store = Store(self.tmp / f'join-{serves}')
+                synthetic_run(store, 'R1', {'arm-all': ALL_KEPT, 'arm-closure-join': serving_arms(serves, join)},
+                              version=5)
+                code, report = self.report(works=[store.root])
+                self.assertEqual(code, 0, self.output)
+                self.assertEqual(report['runs']['R1']['serves'], {'closure-join': serves})
+
     def test_serves_from_the_keys_own_arm_and_built_from_the_all_keys_arm(self):
         synthetic_run(self.store, 'R1', {
             'arm-all': {**ALL_KEPT, 'C': site('read-instances', extension=INSTANCES, cause='not-keyed')},
@@ -2815,6 +2843,15 @@ class GateRunTest(Case):
                 with self.subTest(name, closure_parts=parts is not None):
                     self.assertEqual(self.compare([line], parts=parts), (2, None))
                     self.assertIn(why, self.output)
+
+    def test_a_gate_line_naming_closure_join_read_whole_maps_by_its_part_else_to_the_key(self):
+        def line(module, cause):
+            at = site('closure-changed', 5, cause=cause, key='closure-join')
+            return {**self.gate_line(module, 'compile', at, reason=CLOSURE_TEXT, version=5), 'keySets': KEY_SETS}
+        code, out = self.compare([line('C', 'default-off'), line('D', 'closure-tables')])
+        self.assertEqual(code, 0, self.output)
+        rows = {(r['cause'], r['key']): r['modules'] for r in out['reasons'] if r['rule'] == 'closure-changed'}
+        self.assertEqual(rows, {('default-off', 'closure-join'): 1, ('closure-tables', 'tables'): 1})
 
 
 if __name__ == '__main__':
