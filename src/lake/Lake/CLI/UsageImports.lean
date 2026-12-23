@@ -2777,16 +2777,27 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     if let some p := a.plant? then
       if let some reason := scopeOut[p]? then
         throw <| IO.userError s!"`--plant` names {p}, which the scope cannot verify: {reason}"
-  let editedAll := editedReport.filter (!scopeOut.contains ·)
-  if let some sc := scope?.filter fun _ => roots?.isNone then
-    mon.emit s!"scope: {sc.modules.size} modules, {sc.targets.size} targets; \
-      {scopeOut.size} of {editedReport.size} edited modules unverified, as they have dependents outside it"
   -- Every path `verify` compares, reads back or writes in its output, in one form (`canonPath`): the workspace's root,
   -- each edited source, which must be in the workspace, and every file a snapshot names
   let canonCache ← IO.mkRef ({} : Std.HashMap String String)
   let canon := canonPath canonCache
   let root ← canon ws.root.dir
   let rootDir : FilePath := ⟨root⟩
+  -- A source under a `.lake` directory is a target's output (a generated source, as `.lake/gen`): an edit there is not
+  -- the repository's, and the generator writes the file again, so its proposal is `unverified`, never edited
+  for m in editedReport do
+    if scopeOut.contains m then continue
+    let c ← canon (srcOf m)
+    if c.startsWith (root ++ "/") && ((c.drop (root.length + 1)).copy.splitOn "/").contains ".lake" then
+      scopeOut := scopeOut.insert m s!"its source {c} is generated (under .lake): an edit there would not reach a \
+        checkout, and its generator writes it again"
+  if let some p := a.plant? then
+    if let some reason := scopeOut[p]? then
+      throw <| IO.userError s!"`--plant` names {p}, which `verify` cannot edit: {reason}"
+  let editedAll := editedReport.filter (!scopeOut.contains ·)
+  if let some sc := scope?.filter fun _ => roots?.isNone then
+    mon.emit s!"scope: {sc.modules.size} modules, {sc.targets.size} targets; \
+      {scopeOut.size} of {editedReport.size} edited modules unverified, as they have dependents outside it"
   let srcCanon ← editedAll.foldlM (init := ({} : Std.HashMap Name String)) fun acc m => do
     let c ← canon (srcOf m)
     unless c.startsWith (root ++ "/") do
