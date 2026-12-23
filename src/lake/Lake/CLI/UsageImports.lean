@@ -4002,6 +4002,7 @@ def runApply (path : FilePath) : IO UInt32 := do
   unless inCone.isEmpty do
     for d in ← ex ((field v "determinism").bind (field · "differ") |>.bind (·.getArr?)) do
       let w := (d.getObjValD "when").getStr?.toOption.getD ""
+      unless w.startsWith "restored" do continue
       let what := match (d.getObjValD "name").getArr?, (d.getObjValD "path").getStr? with
         | .ok n, _ => ".".intercalate (n.toList.map fun (c : Json) => (c.getStr?.toOption.getD c.compress))
         | _, .ok p => p
