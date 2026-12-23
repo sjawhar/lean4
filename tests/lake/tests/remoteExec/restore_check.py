@@ -229,8 +229,10 @@ def retire(trace, cache):
     record = data['remote']
     mapping, = (Path(cache) / 'outputs').rglob(f'{data["depHash"]}.json')
     assert json.loads(mapping.read_text()).get('remote') == record, f'{mapping}: holds another record than {trace}'
-    # `Module.rejectedRecordFile`: the SHA-256 of the record's JSON, compact with sorted keys as Lean writes it
-    key = hashlib.sha256(json.dumps(record, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
+    # `Module.rejectedRecordFile`: the SHA-256 of the record's JSON without the service's read record (`reads`), compact
+    # with sorted keys as Lean writes it
+    named = dict(record, outputs={ext: out for ext, out in record['outputs'].items() if ext != 'reads'})
+    key = hashlib.sha256(json.dumps(named, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
     marker = Path(f'{trace}.remote-rejected-{key}')
     marker.touch()
     Path(trace).unlink()
