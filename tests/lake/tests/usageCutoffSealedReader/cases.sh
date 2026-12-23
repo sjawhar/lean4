@@ -130,6 +130,7 @@
 #   elimforms      MARKED  the eliminators that have no code (`rec`, `recOn`, `noConfusion`, `noConfusionType`): N names
 #                          them in noncomputable definitions, and its record names each
 #   elimctl        UNMARKED  control: the same of `Prod`, which holds no raw state
+#   elimforms@drop-takeApart  UNMARKED  the plant below without the eliminators: N's record names none of them
 #   unsafecast     GAP     (E9, the `unsafeCast` boundary) a look-alike of the header, by `unsafeCast`, and of a module's
 #                          sealed entries: N names no member of S
 # A forged extension descriptor: a copy of a registered descriptor, with its name replaced (SealRedTeam's forgemod and
@@ -194,8 +195,8 @@
 # them; CASE alone reaches them through `import Lean` only.
 # CASE@drop-GROUPS is a plant: CASE with members of S left out by the test-only switch `LEAN_USAGE_SEALED_DROP_TEST`
 # (GROUPS joined by `+`: `getStateImpl`, `stateArrays`, and `takeApart`, the eliminators, matchers and raw projections),
-# so that the route's reader is no longer named and the cutoff keeps N stale (GAP); it shows each group of S is the one
-# that catches its route.
+# so that the route's reader is no longer named and the cutoff keeps N stale (GAP), or, for elimforms, N's record names
+# none of the eliminators (UNMARKED); it shows each group of S is the one that catches its route.
 # A case prints `SEAL-RESULT[CASE]: <outcome>: ...`. Outcomes: GAP (state 1 with the cutoff on keeps N, which prints
 # another count than the reference, a fresh cutoff-on build of state 1), NO GAP (state 1 recompiles N and prints the
 # reference), KEPT (N kept, and the reference prints the same), INVALID (a fresh cutoff-off build fails, prints
@@ -203,7 +204,7 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-sealed_cases="direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast extstatecastsrv extstatecases extstatecasesimpl extstateproj extstatematch elimforms elimctl unsafecast openprivatectl openviaplainctl openwrapctl extstatectl extstatewrapctl forgemod forgestate forgemodctl forgedeclcore forgesigcore forgeexport forgeaddentry forgescoped forgeexportctl forgeaddentryctl forgescopedctl forgehides forgehidesnote entriesunreg entriesreg kindbuiltintag kindbuiltinadd kindtag kindmapfind kindmapcontains kindhastag kindparam kindenum kindhelperctl openprivate@direct openprivatein@direct openviaplain@direct openwrap@direct openprivctl@direct privfield@direct privfieldctl@direct unfoldbody@direct unfoldctl@direct implby@direct implbyctl@direct extstateimpl@direct extstatewrap@direct extstatecast@direct extstatecastsrv@direct extstatecases@direct extstatecasesimpl@direct extstateproj@direct extstatematch@direct elimforms@direct elimctl@direct openprivatectl@direct openviaplainctl@direct openwrapctl@direct extstatectl@direct extstatewrapctl@direct forgemod@direct forgestate@direct forgemodctl@direct forgedeclcore@direct forgesigcore@direct forgeexport@direct forgeaddentry@direct forgescoped@direct forgehides@direct forgehidesnote@direct extstatecasesimpl@drop-getStateImpl+takeApart extstatecast@drop-stateArrays extstatecastsrv@drop-stateArrays extstateimpl@drop-getStateImpl+stateArrays extstatewrap@drop-getStateImpl+stateArrays extstatecases@drop-takeApart extstateproj@drop-takeApart extstatematch@drop-takeApart"
+sealed_cases="direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast extstatecastsrv extstatecases extstatecasesimpl extstateproj extstatematch elimforms elimctl unsafecast openprivatectl openviaplainctl openwrapctl extstatectl extstatewrapctl forgemod forgestate forgemodctl forgedeclcore forgesigcore forgeexport forgeaddentry forgescoped forgeexportctl forgeaddentryctl forgescopedctl forgehides forgehidesnote entriesunreg entriesreg kindbuiltintag kindbuiltinadd kindtag kindmapfind kindmapcontains kindhastag kindparam kindenum kindhelperctl openprivate@direct openprivatein@direct openviaplain@direct openwrap@direct openprivctl@direct privfield@direct privfieldctl@direct unfoldbody@direct unfoldctl@direct implby@direct implbyctl@direct extstateimpl@direct extstatewrap@direct extstatecast@direct extstatecastsrv@direct extstatecases@direct extstatecasesimpl@direct extstateproj@direct extstatematch@direct elimforms@direct elimctl@direct openprivatectl@direct openviaplainctl@direct openwrapctl@direct extstatectl@direct extstatewrapctl@direct forgemod@direct forgestate@direct forgemodctl@direct forgedeclcore@direct forgesigcore@direct forgeexport@direct forgeaddentry@direct forgescoped@direct forgehides@direct forgehidesnote@direct extstatecasesimpl@drop-getStateImpl+takeApart extstatecast@drop-stateArrays extstatecastsrv@drop-stateArrays extstateimpl@drop-getStateImpl+stateArrays extstatewrap@drop-getStateImpl+stateArrays extstatecases@drop-takeApart extstateproj@drop-takeApart extstatematch@drop-takeApart elimforms@drop-takeApart"
 : "${SLICE:=1}" "${SLICES:=1}"
 if [ -z "${CASES:-}" ]; then
   CASES= i=0
@@ -218,7 +219,7 @@ export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
 
 required() {
-  case "$1" in *@drop-*) echo GAP; return ;; esac
+  case "$1" in elimforms@drop-*) echo UNMARKED; return ;; *@drop-*) echo GAP; return ;; esac
   case "${1%%@*}" in
     unrelated|recordingkept|ownenvstate|openprivctl|privfieldctl|unfoldctl|kindhelperctl) echo KEPT ;;
     mangled) echo RESOLVES ;;
