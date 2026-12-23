@@ -66,8 +66,12 @@ public structure TaskCell where
 /-- The number of shards of the token registry, so that constructors that run at once seldom wait. -/
 def registryShards : Nat := 64
 
-/-- This build's `.task` cells by id. -/
-public abbrev TaskRegistry := Array (Std.Mutex (Std.HashMap Nat TaskCell))
+/--
+This build's `.task` cells by id. A shard's map is shared between threads, so an insert copies it
+instead of updating it in place; a `PersistentMap` insert copies one path, a cost that does not grow
+with the shard.
+-/
+public abbrev TaskRegistry := Array (Std.Mutex (ReservationTable.PersistentMap Nat TaskCell))
 
 def TaskRegistry.lookup (registry : TaskRegistry) (id : Nat) : BaseIO (Option TaskCell) := do
   let some shard := registry[id % registryShards]? | return none
@@ -721,7 +725,8 @@ def settleFast (self : StoreReservations) (work : StoreWork) : BaseIO Unit := do
     if ← work.claimEnd retireDue then
       let edges ← work.edges.swap []
       work.life.modify (· + 1)
-      self.log.modify (.finish work.id (keptEdges edges) :: ·)
+      let entry := StorePending.finish work.id (keptEdges edges)
+      self.log.modify (entry :: ·)
   if passed.isNone then self.settleLocked work
 
 public def leave (self : StoreReservations) (work : StoreWork) : BaseIO Unit := do
