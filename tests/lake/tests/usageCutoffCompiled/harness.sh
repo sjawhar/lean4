@@ -67,7 +67,8 @@ build_outputs() { (cd "$1" && find . \( -name '*.olean*' -o -name '*.ilean' -o -
 # that defines `CASE_drop` has it run in the cutoff tree after the state-0 build, to remove outputs, and state 0
 # built again from the cache (`cut/CASE_cache.0r.log`), so that the state-1 build checks modules restored from it.
 # After the other comparisons the cutoff tree's outputs are compared with a clean cutoff-on build of the same
-# sources at the same path (see the end of `run_case`).
+# sources at the same path (see the end of `run_case`). Returns 0 when every check passes, 3 when only
+# `CASE_xfail_check` fails, 2 when state 0 does not build and 1 otherwise.
 run_case() {
   local c=$1 mode=${2:-}
   local n=$c${mode:+_$mode}
@@ -144,6 +145,12 @@ run_case() {
     ok=0
     echo "FAILURE: $n: $check failed in $cut"
   fi
+  # The one check a case's named expected failure (`CASE_xfail`) fails: every other check still fails the case.
+  local xok=1
+  if declare -F "${c}_xfail_check" > /dev/null && ! (cd "$cut" && "${c}_xfail_check"); then
+    xok=0
+    echo "FAILURE: $n: ${c}_xfail_check failed in $cut"
+  fi
   # The cutoff's promise is that what it keeps is what a clean build produces. For the cutoff tree, and in cache
   # mode for the tree restored from the shared cache, the clean build has the cutoff on (a build without it
   # writes `.olean` files without digests) and is made at the same path, which a module that logs a message
@@ -180,7 +187,7 @@ run_case() {
     done
     rm -rf "$kept"
   done
-  if [ $ok = 0 ]; then
+  if [ $ok = 0 ] || [ $xok = 0 ]; then
     echo "-- the cutoff build of state 1 (cut/$n.1.log):"
     grep -E 'Built|Replayed|Restored|Unpacked|Reused|error|undefined|usage cutoff: decision [^ ]+: ' "cut/$n.1.log" |
       grep -v 'c\.o' || true
@@ -188,7 +195,8 @@ run_case() {
     for log in cut/$n.*.log; do
       grep -H 'usage cutoff: key [^ ]*: none: ' "$log" || true
     done
-    return 1
+    if [ $ok = 0 ]; then return 1; fi
+    return 3
   fi
 }
 
@@ -2599,18 +2607,20 @@ if [ -z "$cases" ]; then
 fi
 failed=()
 # `NAME:cache` runs a case with the artifact cache (see `run_case`).
-# Each case ends with one line `CASE NAME: PASS`, `CASE NAME: FAIL` or, for a listed module exception, `CASE NAME: SKIP`;
-# a case that fails for a named defect or a missing member outside the usage cutoff (`module-xfail.txt` with
-# `MODULE_FIXTURES=1`, or a variable `NAME_xfail` naming it) ends with `CASE NAME: XFAIL` when it fails and
-# `CASE NAME: XPASS` once that is fixed, and neither fails the test.
+# Each case ends with one line `CASE NAME: PASS`, `CASE NAME: FAIL` or, for a listed module exception, `CASE NAME: SKIP`.
+# A case that fails for a named defect or a missing member outside the usage cutoff names it in a variable `NAME_xfail`
+# and puts the one check that defect fails in `NAME_xfail_check`: it ends with `CASE NAME: XFAIL` when that check alone
+# fails, `CASE NAME: XPASS` once it passes, and `CASE NAME: FAIL` when any other check fails, the comparison with a fresh
+# build included. With `MODULE_FIXTURES=1` a case `module-xfail.txt` lists, whose named defect is a difference from a
+# fresh build, ends with `XFAIL` whichever check fails and `XPASS` once none does. Neither XFAIL nor XPASS fails the test.
 for c in $cases; do
   xfail_var="${c%:cache}_xfail"
-  xfail=${!xfail_var:-}
+  xfail=${!xfail_var:-} xfail_any=
   if [ "${MODULE_FIXTURES:-}" = 1 ]; then
     skip=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-exceptions.txt")
     if [ -n "$skip" ]; then echo "CASE $c: SKIP $skip"; continue; fi
     if [ -z "$xfail" ]; then
-      xfail=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-xfail.txt")
+      xfail_any=$(awk -v c="${c%:cache}" '$1 == c { $1 = ""; sub(/^ +/, ""); print; exit }' "$fixtures_dir/module-xfail.txt")
     fi
   fi
   rc=0
@@ -2618,8 +2628,10 @@ for c in $cases; do
     *:cache) run_case "${c%:cache}" cache || rc=$? ;;
     *) run_case $c || rc=$? ;;
   esac
-  if [ -n "$xfail" ]; then
-    if [ $rc = 0 ]; then echo "CASE $c: XPASS $xfail"; else echo "CASE $c: XFAIL $xfail"; fi
+  if [ -n "$xfail_any" ]; then
+    if [ $rc = 0 ]; then echo "CASE $c: XPASS $xfail_any"; else echo "CASE $c: XFAIL $xfail_any"; fi
+  elif [ -n "$xfail" ] && [ $rc = 0 ]; then echo "CASE $c: XPASS $xfail"
+  elif [ -n "$xfail" ] && [ $rc = 3 ]; then echo "CASE $c: XFAIL $xfail"
   elif [ $rc = 0 ]; then echo "CASE $c: PASS"; else failed+=("$c"); echo "CASE $c: FAIL"; fi
 done
 if [ ${#failed[@]} -gt 0 ]; then

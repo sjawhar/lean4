@@ -2,7 +2,8 @@
 # The usage cutoff for `module` files (LINUX-2693 follow-up, the design's T1-T23), selected by usageCutoffModules
 # rather than all_cases. Every fixture is a `module` file unless its case says otherwise. Each case's state-1 build
 # with the cutoff on is compared with a fresh cutoff-off build and with a clean cutoff-on build (`run_case`); its
-# `_c_check` asserts which modules compiled and which the cutoff kept.
+# `_c_check` asserts which modules compiled and which the cutoff kept, and its `_xfail_check`, if any, the one of those
+# its named expected failure (`_xfail`) fails.
 
 # md_package ROOTIMPORTS...: a library `T` whose root module publicly imports ROOTIMPORTS (default T.N)
 md_package() {
@@ -132,13 +133,16 @@ md_t6b_axioms_s0() {
 md_t6b_axioms_s1() { md_save_olean M; md_t6b_m 'Classical.choice ⟨trivial⟩'; }
 md_t6b_axioms_c_check() { ! md_same_olean M && md_built N1 && md_kept N3; }
 # N2 uses `tt` without asking for its axioms: kept once the axiom frontier stores only the names a declaration reaches
-# (the axiom-frontier member), so that `t2`'s own row does not change.
+# (the axiom-frontier member), so that `t2`'s own row does not change. `CheckAxioms.lean` prints `t2`'s axioms, so that
+# a kept N2 holding its old row differs from a fresh build.
 md_t6b_user_s0() {
   md_package T.N2; md_t6b_m trivial
   printf 'module\npublic import T.M\npublic theorem t2 : True := tt\n' > T/N2.lean
+  printf 'import T.N2\n#print axioms t2\n' > CheckAxioms.lean
 }
 md_t6b_user_s1() { md_t6b_m 'Classical.choice ⟨trivial⟩'; }
-md_t6b_user_c_check() { md_built M && md_kept N2; }
+md_t6b_user_c_check() { md_built M; }
+md_t6b_user_xfail_check() { md_kept N2; }
 md_t6b_user_xfail="needs the axiom-frontier member: on this base \`t2\`'s exported axiom row holds \`tt\`'s axioms"
 
 ## T7: `import all`
