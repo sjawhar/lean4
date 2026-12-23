@@ -4,7 +4,9 @@
 # uses of the module's outputs changed. `T.K` reads `data/u.txt`, which no `needs` declares (`include_str`), so it has
 # no key; `T.I` imports `T.K` and `T.A` and prints what it uses of them. With the usage cutoff on:
 #   unchanged  a build with nothing changed compiles `T.K` again, with byte-identical outputs, and keeps `T.I` (KEPT;
-#              RECOMPILED otherwise)
+#              RECOMPILED otherwise, as under a Lake that compiles each importer of a module with no key). `T.I`'s
+#              trace is the same as the last build's, so `T.I` is up to date before any usage-cutoff decision: a Lake
+#              whose cutoff alone cannot keep such an importer (it skips `T.K`'s `.usebind`) fails `unused`, not this row
 #   unused     an edit of `T.A` that `T.I` does not use: `T.K` compiles again with byte-identical outputs, and the usage
 #              cutoff keeps `T.I` (KEPT; RECOMPILED when `T.K`'s lack of a key costs `T.I` its own usage key)
 #   changed    `data/u.txt` changes, so `T.K`'s outputs change: `T.I` must compile again and print the new value (NO GAP;
