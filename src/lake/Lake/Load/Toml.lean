@@ -11,6 +11,7 @@ public import Lake.Config.LakefileConfig
 public import Lake.Load.Config
 public import Lake.Toml.Decode
 import Lake.Toml.Load
+import Lake.Load.Record
 import Lean.Parser.Extension
 import Lake.Build.Infos
 import Init.Omega
@@ -481,6 +482,7 @@ where
 
 /-- Load a Lake configuration from a file written in TOML. -/
 public def loadTomlConfig (cfg : LoadConfig) : LogIO LakefileConfig := do
+  noteLoad fun _ => .read cfg.configFile
   let input ← IO.FS.readFile cfg.configFile
   let ictx := mkInputContext input cfg.relConfigFile.toString
   match (← loadToml ictx |>.toBaseIO) with
@@ -511,6 +513,7 @@ public def loadTomlConfig (cfg : LoadConfig) : LogIO LakefileConfig := do
 
 /-- Load the system Lake configuration from a TOML file. -/
 def loadLakeConfigCore (path : FilePath) (lakeEnv : Lake.Env) : LogIO LoadedLakeConfig := do
+  noteLoad fun _ => .read path
   let input ← IO.FS.readFile path
   let ictx := mkInputContext input path.toString
   match (← loadToml ictx |>.toBaseIO) with
@@ -588,7 +591,9 @@ Load the system Lake configuration from tehe environment-configured TOML file.
 -/
 public def loadLakeConfig (lakeEnv : Lake.Env) : LogIO LoadedLakeConfig := do
   if let some path := lakeEnv.lakeConfig? then
-    if (← path.pathExists) then
+    let found ← path.pathExists
+    noteLoad fun _ => .probe path found
+    if found then
       loadLakeConfigCore path lakeEnv
     else return .mkDefault lakeEnv
   else return .mkDefault lakeEnv

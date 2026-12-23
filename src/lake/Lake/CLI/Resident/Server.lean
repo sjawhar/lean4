@@ -32,6 +32,7 @@ import Lake.Util.Sha256
 import Lake.Config.InstallPath
 import Lake.Config.Defaults
 import Lake.Load.Manifest
+import Lake.Load.Record
 import Lake.Load.Toml
 import Init.Data.String.Legacy
 import Init.Data.String.Search
@@ -74,28 +75,41 @@ public structure Driver where
   /-- Runs `lake` with these arguments as `Lake.cli` runs them, the build with the hooks. -/
   run : List String → BuildHooks → BaseIO UInt32
 
-/-- The `git` state of a dependency that the load's checks of a repository read (`materializeGitRepo`). -/
-structure GitState where
-  name : String
-  dir : FilePath
-  url? : Option String
-  head? : Option GitRev
-  dirty : Bool
+/-- An observation of a load's record (`recordLoad`), which the next build takes again (`LoadObs.same`, `gitChecks`). -/
+inductive LoadObs where
+  /-- The identity of the file at `path`, `none` where it did not exist. -/
+  | file (path : FilePath) (id? : Option FileId)
+  /-- Whether `path` existed. -/
+  | probe (path : FilePath) (found : Bool)
+  /-- The real path of `path` (`resolvePath?`), `none` where it did not exist. -/
+  | real (path : FilePath) (real? : Option FilePath)
+  /-- The `.olean` of `module` that the root of its package in the load's search path gives. -/
+  | oleanAt (module : Name) (olean : FilePath)
+  /-- A file that could have changed after the load read it: never the same again. -/
+  | changed (what : String)
+  /-- The answer of `git <args>` in the repository `repo`, that of the package `name`. -/
+  | gitOut (name : String) (repo : FilePath) (args : Array String) (answer : Option String)
+  /-- The exit status of `git <args>` in the repository `repo`, that of the package `name`. -/
+  | gitTest (name : String) (repo : FilePath) (args : Array String) (ok : Bool)
   deriving BEq
 
-/-- The loaded workspace, with the inputs of its load. -/
+/-- The path of a file or path observation. -/
+def LoadObs.path? : LoadObs → Option FilePath
+  | .file path _ | .probe path _ | .real path _ => some path
+  | _ => none
+
+/-- The repository of a `git` observation. -/
+def LoadObs.repo? : LoadObs → Option FilePath
+  | .gitOut _ repo .. | .gitTest _ repo .. => some repo
+  | _ => none
+
+/-- The loaded workspace, with the record of its load. -/
 structure LoadedWs where
   ws : Workspace
   opts : BuildOptions
   envView : String
-  files : Array (FilePath × Option FileId)
-  git : Array GitState
-  /-- The packages directory, relative to the workspace's, under which the load found its `git` dependencies
-  (`loadPkgsDir`). -/
-  pkgsDir : FilePath
-  /-- The configuration files of the dependencies that the load could have read in place of theirs
-  (`LoadBefore.choices`), among `files`. -/
-  choices : Array FilePath
+  /-- What the load read, each observation taken at its read (`recordLoad`). -/
+  record : Array LoadObs
 
 /-- Why the process exits: the `reason` of its decision in the idle log (`Server.logExit`). -/
 inductive ExitReason where
@@ -652,78 +666,88 @@ def envLoadView (e : Lake.Env) : String :=
   ]
 
 /-- The configuration files that `resolveConfigFile` tries, in its order, for the configuration name `rel` of the
-package in `dir`: `rel` where it has an extension, else `rel` with `.lean`, then with `.toml`. -/
+package in `dir`: `rel` where it has an extension, else `rel` with `.lean`, then with `.toml`. A copy of the load's rule
+for `importsAgain`'s prediction, which decides no reuse. -/
 def configCandidates (dir rel : FilePath) : Array FilePath :=
   let file := dir / rel
   if file.extension.isSome then #[file] else #[file.addExtension "lean", file.addExtension "toml"]
 
-/-- Where the configuration name `rel` of the package in `dir` has no extension, both files that it can name
-(`configCandidates`), else none. A load reads the `.lean` file where it exists, so that one made beside the `.toml` file
-that a load read changes what the next load reads. -/
-def configChoices (dir rel : FilePath) : Array FilePath :=
-  if (dir / rel).extension.isSome then #[] else configCandidates dir rel
-
 /-- The files whose package entries a load applies over the root manifest's, in this order
-(`Workspace.materializeDeps`): the package overrides `overrides`, then the `--packages` files. -/
+(`Workspace.materializeDeps`): the package overrides `overrides`, then the `--packages` files. A copy of the load's rule
+for `importsAgain`'s prediction, which decides no reuse. -/
 def overrideSources (overrides : FilePath) (opts : BuildOptions) : Array FilePath :=
   #[overrides] ++ opts.packagesFiles
 
-/-- The files that a load reads and never writes, each compared present or absent: the override sources
-(`overrideSources`), the system configuration and the root's configuration choices (`configChoices`). -/
-def readOnlyInputs (overrides : FilePath) (opts : BuildOptions) : Array FilePath :=
-  overrideSources overrides opts ++ opts.lakeEnv.lakeConfig?.toArray ++
-    configChoices opts.wsDir (opts.configFile?.getD defaultConfigFile)
+/-- What the recorder of a load holds (`recordLoad`). -/
+structure LoadRecord where
+  obs : Array LoadObs := #[]
+  /-- The load applied no override that the next load applies (`LoadRead.updatePath`), or fetched a revision that is no
+  commit id (`LoadRead.movingRev`): no workspace is kept. -/
+  unkept : Bool := false
+  /-- The wall clock (`wallMs`) when the last import of a lakefile's modules started (`LoadRead.importStart`). -/
+  importStart : Nat := 0
 
-/-- The files that the load of `ws` read: each package's configuration file and manifest, then `readOnlyInputs`, then
-the configuration choices of its dependencies `choices` (`LoadBefore.choices`). -/
-def loadInputFiles (ws : Workspace) (opts : BuildOptions) (choices : Array FilePath) : Array FilePath := Id.run do
-  let mut files : Array FilePath := #[]
-  for pkg in ws.packages do
-    files := files.push pkg.configFile |>.push pkg.manifestFile
-  return files ++ readOnlyInputs ws.packageOverridesFile opts ++ choices
+/-- The step of a file's change time: a module of an import whose change time is less than this before the import's
+start could have been written after the import read it. -/
+def changeStepMs : Nat := 2000
 
-/-- The compiled configurations of the packages (`LoadConfig.configDir`), which a load writes where it elaborates a
-configuration file. -/
-def configOutputs (ws : Workspace) : BaseIO (Array FilePath) := do
-  let mut files := #[]
-  if let .ok dirs ← (ws.dir / defaultLakeDir / "config").readDir.toBaseIO then
-    for dir in dirs.qsort (·.fileName < ·.fileName) do
-      if let .ok entries ← dir.path.readDir.toBaseIO then
-        for entry in entries.qsort (·.fileName < ·.fileName) do
-          if entry.fileName.endsWith ".olean" || entry.fileName.endsWith ".olean.trace" then
-            files := files.push entry.path
-  return files
+/-- The recorder of the load of a build that loads (`Lake.loadObserver`): adds to `record` an observation of each read
+that the load notes, taken at that moment. Identical observations are held once; `wrote` replaces those of its path. -/
+def recordLoad (record : IO.Ref LoadRecord) (read : LoadRead) : BaseIO Unit := do
+  let add (o : LoadObs) : BaseIO Unit :=
+    record.modify fun r => if r.obs.contains o then r else {r with obs := r.obs.push o}
+  match read with
+  | .read path => add (.file path (← fileId? path))
+  | .probe path found => add (.probe path found)
+  | .realPath path real? => add (.real path real?)
+  | .gitOut name repo args answer => add (.gitOut name repo args answer)
+  | .gitTest name repo args ok => add (.gitTest name repo args ok)
+  | .wrote path =>
+    record.modify fun r => {r with obs := r.obs.filter (·.path? != some path)}
+    -- A directory's own identity changes with each entry made in it: the load reads only whether it exists
+    if ← path.isDir then add (.probe path true) else add (.file path (← fileId? path))
+  | .importStart =>
+    let now ← wallMs
+    record.modify ({· with importStart := now})
+  | .imported modules files =>
+    -- Lean's import opens the files itself, so each identity is taken after it: a file whose change time is not before
+    -- the import's start, less the step, or whose size is not the size read, may hold other bytes than the import read
+    let since : Int := ((((← record.get).importStart - changeStepMs) * 1000000 : Nat) : Int)
+    for mod in modules do
+      match ← (findOLean mod).toBaseIO with
+      | .error _ => add (.changed mod.toString)
+      | .ok olean =>
+        add (.oleanAt mod olean)
+        let parts := #[olean, olean.addExtension "server", olean.addExtension "private",
+          olean.withExtension "ir.sig", olean.withExtension "ir"]
+        for (file, size) in files do
+          unless parts.contains file do continue
+          match ← fileId? file with
+          | some id =>
+            if id.ctime < since && id.size.toNat == size then add (.file file (some id))
+            else add (.changed file.toString)
+          | none => add (.changed file.toString)
+  | .updatePath overridesFile packagesEntries =>
+    let entries? ← (Manifest.tryLoadEntries overridesFile).toBaseIO
+    let applied := match entries? with
+      | .ok entries => entries.isEmpty && packagesEntries == 0
+      | .error _ => false
+    unless applied do record.modify ({· with unkept := true})
+  | .movingRev .. => record.modify ({· with unkept := true})
 
-/-- The files of the load of `ws` whose identities a kept workspace records: `loadInputFiles`, then `configOutputs`. -/
-def loadFiles (ws : Workspace) (opts : BuildOptions) (choices : Array FilePath) : BaseIO (Array FilePath) :=
-  return loadInputFiles ws opts choices ++ (← configOutputs ws)
-
-/-- The packages directory, relative to the workspace's, under which the load of `ws` materialized its dependencies
-(`Workspace.materializeDeps`): the root manifest's `packagesDir`, else the workspace's. -/
-def loadPkgsDir (ws : Workspace) : BaseIO FilePath := do
-  let .ok (some manifest) ← (Manifest.load? ws.manifestFile).toBaseIO | return ws.relPkgsDir
-  return manifest.packagesDir?.getD ws.relPkgsDir
-
-/-- The directory of the `git` repository that `materializeGitRepo` reads for the package `pkg` of `ws`, whose load
-materialized its dependencies under `pkgsDir` (`loadPkgsDir`): for a package there, `<pkgsDir>/<name>`, whose `subDir`
-the package's directory can be; else the package's directory. -/
-def repoDir (ws : Workspace) (pkgsDir : FilePath) (pkg : Package) : FilePath :=
-  let rel := pkgsDir / pkg.prettyName
-  if rel.components.isPrefixOf pkg.relDir.components then ws.dir / rel else pkg.dir
-
-/-- The state of each dependency that is a `git` repository (`repoDir`), each read on a task of its own. -/
-def gitStates (ws : Workspace) (pkgsDir : FilePath) : BaseIO (Array GitState) := do
-  let tasks : Array (Task (Option GitState)) ← ws.packages.filterMapM fun pkg => do
-    if pkg.wsIdx == 0 then return none
-    some <$> BaseIO.asTask (prio := .dedicated) do
-      let dir := repoDir ws pkgsDir pkg
-      let repo : GitRepo := ⟨dir⟩
-      unless ← repo.gitExists do return none
-      return some {
-        name := pkg.prettyName, dir, url? := ← repo.getRemoteUrl?
-        head? := ← repo.getHeadRevision?, dirty := ← repo.hasDiff
-      }
-  tasks.filterMapM IO.wait
+/-- Whether the observation `o`, taken again now, is the same, with the load's search path `sp`; `git` observations are
+`gitChecks`'. -/
+def LoadObs.same (sp : System.SearchPath) (o : LoadObs) : BaseIO Bool := do
+  match o with
+  | .file path id? => return (← fileId? path) == id?
+  | .probe path found => return (← path.pathExists) == found
+  | .real path real? => return (← resolvePath? path) == real?
+  | .oleanAt mod olean =>
+    -- With no root cache (`findOLean`'s), as a fresh Lake's first lookup
+    let .ok (some found) ← (Lean.SearchPath.findWithExt sp "olean" mod).toBaseIO | return false
+    return found == olean
+  | .changed _ => return false
+  | .gitOut .. | .gitTest .. => return true
 
 /-- `ws` with the `Lake.Env` of this build, whose fields that the load reads are those of its load. -/
 def withEnv (ws : Workspace) (env : Lake.Env) : Workspace where
@@ -734,32 +758,56 @@ def withEnv (ws : Workspace) (env : Lake.Env) : Workspace where
 load's inputs are those of its load, with the warnings that its load would log. -/
 structure LoadCheck where
   opts? : Option BuildOptions := none
-  /-- The kept workspace, where the checks so far found the load's inputs unchanged. -/
+  /-- The kept workspace, with its load's record, where the checks so far found the load's inputs unchanged. -/
   candidate? : Option LoadedWs := none
   /-- The kept workspace with this build's `Lake.Env`, and its load's warnings, where every check passed. -/
   kept? : Option (Workspace × Array String) := none
 
 /--
-Checks the load's inputs but the `git` repositories (`gitChecks`): the options of the command line
-that the load reads, the `Lake.Env` fields that it reads, and the identity of each file that it read or could have read
-in place of one (`configChoices`), present or absent. `-R` and `--update` always load again.
+Checks the load's inputs but the `git` repositories (`gitChecks`): the options of the command line that the load reads,
+the `Lake.Env` fields that it reads, and each other observation of the kept load's record, taken again
+(`LoadObs.same`). `-R` and `--update` always load again.
 -/
 def Server.loadInputs (st : Server) (args : List String) : IO LoadCheck := do
   let some (.ok opts) ← st.driver.readOptions args | return {}
   let some k ← st.kept.get | return {opts? := opts}
   unless opts.sameLoad k.opts && envLoadView opts.lakeEnv == k.envView do return {opts? := opts}
-  unless (← snapshot (← loadFiles k.ws opts k.choices)) == k.files do return {opts? := opts}
+  let sp := opts.lakeEnv.leanSearchPath
+  for o in k.record do
+    unless ← o.same sp do return {opts? := opts}
   return {opts? := opts, candidate? := k}
 
-/-- The three checks that `materializeGitRepo` makes of each `git` dependency of the kept workspace,
-which keep it only where none differs from its load. -/
+/-- The arguments of `GitRepo.hasNoDiff`, whose answer `false` `materializeGitRepo` warns of. -/
+def diffArgs : Array String := #["diff", "--exit-code", "HEAD"]
+
+/-- Runs again, in each repository on a task of its own and in the recorded order, each `git` query that the kept load
+recorded of it, and keeps the workspace only where every answer is the same, with the warning of `materializeGitRepo`
+for each repository whose working tree had local changes. -/
 def gitChecks (check : LoadCheck) : BaseIO LoadCheck := do
   let some k := check.candidate? | return check
   let some opts := check.opts? | return check
-  let git ← gitStates k.ws k.pkgsDir
-  unless git == k.git do return check
-  let warnings := git.filterMap fun g =>
-    if g.dirty then some s!"{g.name}: repository has local changes:\n  {g.dir}" else none
+  let mut repos : Array (FilePath × Array LoadObs) := #[]
+  for o in k.record do
+    let some repo := o.repo? | continue
+    match repos.findIdx? (·.1 == repo) with
+    | some i => repos := repos.modify i fun (r, queries) => (r, queries.push o)
+    | none => repos := repos.push (repo, #[o])
+  let tasks ← repos.mapM fun (dir, queries) => BaseIO.asTask (prio := .dedicated) do
+    let repo : GitRepo := ⟨dir⟩
+    -- Without its `.git`, `git` would answer for a repository above it
+    unless ← repo.gitExists do return false
+    for q in queries do
+      match q with
+      | .gitOut _ _ args answer => if (← repo.captureGit? args) != answer then return false
+      | .gitTest _ _ args ok => if (← repo.testGit args) != ok then return false
+      | _ => pure ()
+    return true
+  for task in tasks do
+    unless ← IO.wait task do return check
+  let warnings := k.record.filterMap fun
+    | .gitTest name repo args false =>
+      if args == diffArgs then some s!"{name}: repository has local changes:\n  {repo}" else none
+    | _ => none
   return {check with kept? := some (withEnv k.ws opts.lakeEnv, warnings)}
 
 /-- The bytes of a build's output that wait at most before they are sent. -/
@@ -1117,17 +1165,18 @@ def Server.handling (st : Server) (conn : Conn) (req : BuildRequest) (generation
   return {req, cancelTk, alive, buf, out, err}
 
 /-- The configuration file of the package in `dir` as `resolveConfigFile` finds `rel` (`configCandidates`); `none` where
-there is none. -/
+there is none. For `importsAgain`'s prediction, which decides no reuse. -/
 def resolveConfig? (dir rel : FilePath) : BaseIO (Option FilePath) :=
   (configCandidates dir rel).findM? (·.pathExists)
 
 /-- The packages that the TOML configuration file `file` of the package in `dir` requires; `none` where
-it cannot be read or parsed. -/
+it cannot be read or parsed. For `importsAgain`'s prediction, which decides no reuse. -/
 def tomlRequires? (lakeEnv : Lake.Env) (wsDir dir file : FilePath) : BaseIO (Option (Array Name)) := do
   let (config?, _) ← (loadTomlConfig {lakeEnv, wsDir, pkgDir := dir, relConfigFile := file, configFile := file}).run? {}
   return config?.map (·.depConfigs.map (·.name))
 
-/-- The directory of the package of `entry`, as `PackageEntry.materialize` makes it. -/
+/-- The directory of the package of `entry`, as `PackageEntry.materialize` makes it. A copy of the load's rule for
+`importsAgain`'s prediction, which decides no reuse. -/
 def entryDir (wsDir relPkgsDir : FilePath) (entry : PackageEntry) : FilePath :=
   match entry.src with
   | .path dir copy => if copy then wsDir / relPkgsDir / entry.dirName else wsDir / dir
@@ -1138,7 +1187,8 @@ def entryDir (wsDir relPkgsDir : FilePath) (entry : PackageEntry) : FilePath :=
     | none => gitDir
 
 /-- The package entries of each of the override sources `sources` (`overrideSources`), in their order; `none` where one
-cannot be read or parsed. A missing source has none (`Manifest.tryLoadEntries`). -/
+cannot be read or parsed. A missing source has none (`Manifest.tryLoadEntries`). For `importsAgain`'s prediction, which
+decides no reuse. -/
 def readOverrides? (sources : Array FilePath) : BaseIO (Option (Array (Array PackageEntry))) := do
   let mut all := #[]
   for file in sources do
@@ -1149,7 +1199,7 @@ def readOverrides? (sources : Array FilePath) : BaseIO (Option (Array (Array Pac
 /-- The root manifest in `wsDir`, with each package entry that a load reads before it materializes the packages
 (`Workspace.materializeDeps`): the manifest's, then those of the override sources `overrides` (`readOverrides?`), an
 entry in place of an earlier one of its name, with each name in the order of the files; `none` where the root has no
-manifest that can be read. -/
+manifest that can be read. A copy of the load's rule for `importsAgain`'s prediction, which decides no reuse. -/
 def readEntries? (wsDir : FilePath) (overrides : Array (Array PackageEntry)) :
     BaseIO (Option (Manifest × NameMap PackageEntry × Array Name)) := do
   let .ok (some manifest) ← (Manifest.load? (wsDir / defaultManifestFile)).toBaseIO | return none
@@ -1159,141 +1209,26 @@ def readEntries? (wsDir : FilePath) (overrides : Array (Array PackageEntry)) :
   let (entries, names) := overrides.foldl (fun acc source => source.foldl add acc) init
   return some (manifest, entries, names)
 
-/-- `path` with its links resolved where it exists, as the load names a package's directory and configuration file
-(`resolvePath?`), else `path`. -/
-def realKey (path : FilePath) : BaseIO String := do
-  match ← (IO.FS.realPath path).toBaseIO with
-  | .ok real => return real.toString
-  | .error _ => return path.toString
-
-/-- The files of the `git` repository in `dir` that hold its state as `gitStates` reads it, named with no `git` process:
-`.git/HEAD`, the ref that it names and `.git/packed-refs` (the revision), and `.git/config` (the remote's URL). `git`
-writes each of them as a new file. -/
-def gitStateFiles (dir : FilePath) : BaseIO (Array FilePath) := do
-  let git := dir / ".git"
-  let head := git / "HEAD"
-  let mut files := #[head, git / "config"]
-  if let .ok text ← (IO.FS.readFile head).toBaseIO then
-    if text.startsWith "ref: " then
-      files := files.push (git / FilePath.mk (text.drop 5).trimAscii.toString) |>.push (git / "packed-refs")
-  return files
-
-/-- The identities of the inputs of a load and of the state files (`gitStateFiles`) of each `git` repository that
-existed then (`git`), taken before the build's driver parsed its command line (`Server.loadBefore`). By their paths,
-each compared present or absent: the files that the load only reads (`readOnly`, `readOnlyInputs`) and the
-configuration choices of its dependencies (`choices`). By their paths with their links resolved (`realKey`): the
-repositories, and `files`, which holds the root manifest, the configuration files and manifests that the files that the
-load reads first name, and every file of the kept workspace's load (`LoadedWs.files`, its read-only inputs and compiled
-configurations included). -/
-structure LoadBefore where
-  readOnly : Array (FilePath × Option FileId)
-  /-- The configuration choices (`configChoices`) of each package whose entry the root manifest or an override source
-  gives, where its directory existed: a package that the load clones has nothing to compare. -/
-  choices : Array (FilePath × Option FileId)
-  files : Array (String × Option FileId)
-  git : Array (String × Array (FilePath × Option FileId))
-  /-- The root's manifest was missing while a package overrides file or a `--packages` file named a package, or could
-  not be read: the load then updates the dependencies and reads neither (`loadWorkspace`), while the next load reads
-  the manifest that it writes and applies them. -/
-  overridesUnread : Bool
-
-/-- Whether the files that the load only reads and the configuration choices, read again by their paths, are as they
-were before the build's driver began (`LoadBefore`), one that was missing then missing still, and whether each of
-`files`, taken after the load, and the state files of each repository of `git`, read now, are as they were then. Of
-`files`, an input of a package or a repository that did not exist then, and a path that no input before the load
-named, have nothing to compare: the load made them, as it makes a missing manifest or clones a missing package, or they
-are of a package that the load found in its configuration files alone. The state files are read after `git`, so that
-`git` holds no change that they miss. The working tree's changes (`dirty`) are not compared: they only decide a
-warning, which the next build takes from the state that it reads (`gitChecks`). -/
-def LoadBefore.unchanged (b : LoadBefore) (files : Array (FilePath × Option FileId)) (git : Array GitState) :
-    BaseIO Bool := do
-  unless (← snapshot (b.readOnly.map (·.1))) == b.readOnly do return false
-  unless (← snapshot (b.choices.map (·.1))) == b.choices do return false
-  for (path, id?) in files do
-    let key ← realKey path
-    if let some (_, some id) := b.files.find? (·.1 == key) then
-      if id? != some id then return false
-  for g in git do
-    let key ← realKey g.dir
-    let some (_, ids) := b.git.find? (·.1 == key) | continue
-    for (path, id?) in ids do
-      if (← fileId? path) != id? then return false
-  return true
+/-- Keeps `ws`, which this build loaded, with the record of its load (`recordLoad`), unless the record marks it unkept
+(`LoadRecord.unkept`): the next load could apply overrides that this one did not, or fetch another revision. Each
+observation was taken at its read, so that a change made during the load shows at the next build
+(`Server.loadInputs`). -/
+def Server.keep (st : Server) (ws : Workspace) (opts : BuildOptions) (record : LoadRecord) : BaseIO Unit := do
+  if record.unkept then return
+  st.kept.set (some {ws, opts, envView := envLoadView opts.lakeEnv, record := record.obs})
 
 /--
-The identities of the inputs of a load of `opts` and of the state files of its `git` repositories, before the build's
-driver parses its command line, whose read of the `--packages` files gives the entries that the load applies
-(`Server.runBuild`), and with no `git` process, as far as the files that the load reads first name them: the files that
-it only reads (`readOnlyInputs`); the root's configuration file and manifest; the inputs and repositories of the kept
-workspace's load; and of each package that the root's manifest and the override sources name (`readEntries?`), its
-configuration file, its configuration choices where its directory exists, its manifest, and its directory, or for a
-`git` package its repository's (`repoDir`).
--/
-def Server.loadBefore (st : Server) (opts : BuildOptions) : BaseIO LoadBefore := do
-  let wsDir := opts.wsDir
-  let k? ← st.kept.get
-  let overridesFile := match k? with
-    | some k => k.ws.packageOverridesFile
-    | none => wsDir / defaultLakeDir / "package-overrides.json"
-  let readOnly ← snapshot (readOnlyInputs overridesFile opts)
-  let mut files := #[wsDir / defaultManifestFile]
-  if let some root ← resolveConfig? wsDir (opts.configFile?.getD defaultConfigFile) then files := files.push root
-  let mut dirs : Array FilePath := #[]
-  let mut choices : Array FilePath := #[]
-  if let some k := k? then
-    files := files ++ k.files.map (·.1)
-    dirs := dirs ++ k.git.map (·.dir)
-  let overrides? ← readOverrides? (overrideSources overridesFile opts)
-  if let some overrides := overrides? then
-    if let some (manifest, entries, names) ← readEntries? wsDir overrides then
-      let relPkgsDir := manifest.packagesDir?.getD ((k?.map (·.ws.relPkgsDir)).getD defaultPackagesDir)
-      for name in names do
-        let some entry := entries.find? name | continue
-        let dir := entryDir wsDir relPkgsDir entry
-        dirs := dirs.push (if entry.src matches .git .. then wsDir / relPkgsDir / entry.dirName else dir)
-        if ← dir.isDir then choices := choices ++ configChoices dir entry.configFile
-        if let some config ← resolveConfig? dir entry.configFile then files := files.push config
-        files := files.push (dir / (entry.manifestFile?.getD defaultManifestFile))
-  let mut git : Array (String × Array (FilePath × Option FileId)) := #[]
-  for dir in dirs do
-    let key ← realKey dir
-    if git.any (·.1 == key) then continue
-    let state ← snapshot (← gitStateFiles (FilePath.mk key))
-    if let some (_, some _) := state[0]? then git := git.push (key, state)
-  let choiceIds ← snapshot choices
-  let ids ← files.mapM fun f => return (← realKey f, ← fileId? f)
-  let overridesUnread ← do
-    if (← fileId? (wsDir / defaultManifestFile)).isSome then pure false
-    else pure (overrides?.all (·.any (!·.isEmpty)))
-  return {readOnly, choices := choiceIds, files := ids, git, overridesUnread}
-
-/-- Keeps `ws`, which this build loaded, with the inputs of its load, unless one changed after the build's driver began
-(`LoadBefore.unchanged`): the workspace could hold what the load read before the change, while the identities that the
-next build compares are those after it; and unless the load read no overrides that the next load applies
-(`LoadBefore.overridesUnread`). The compiled configurations, which the load itself writes, are not compared. -/
-def Server.keep (st : Server) (ws : Workspace) (opts : BuildOptions) (before : LoadBefore) : BaseIO Unit := do
-  if before.overridesUnread then return
-  let choices := before.choices.map (·.1)
-  let inputs ← snapshot (loadInputFiles ws opts choices)
-  -- Read once `inputs` holds the root manifest's identity, which the next build compares
-  let pkgsDir ← loadPkgsDir ws
-  let git ← gitStates ws pkgsDir
-  unless ← before.unchanged inputs git do return
-  let files := inputs ++ (← snapshot (← configOutputs ws))
-  st.kept.set (some {ws, opts, envView := envLoadView opts.lakeEnv, files, git, pkgsDir, choices})
-
-/--
-Whether this build's load could import Lake's configuration environment again, in a process that has
-imported it (`importEnvMisses`): the import would copy the imported files, so the build goes to a
-fresh process instead (`serveBuild`). The check lists the configuration files that the load would read
-from the inputs that the load reads, with no import: the root that it loads (`-f`), and each package
-that the root requires, which the root's `lake-manifest.json`, `.lake/package-overrides.json` and the
-`--packages` files locate, in the order that `Workspace.materializeDeps` reads them. A TOML
-configuration names its requirements; a Lean one is elaborated to give them, so it may require each
-package that those files name. The load could import again where, under the build's search path, a
-`lakefile.lean`'s key is not in `importEnvCache` (`configImportCached`), where a package's directory
-is missing (the load clones it), where one of those inputs cannot be read or parsed, or with
-`--update`. A process that keeps no workspace could.
+Predicts whether this build's load could import Lake's configuration environment again, in a process that has imported
+it (`importEnvMisses`): the import would copy the imported files, so the build goes to a fresh process instead
+(`serveBuild`). It decides no reuse, which the kept load's record decides (`Server.loadInputs`, `gitChecks`). The check
+lists the configuration files that the load would read from the inputs that the load reads, with no import: the root
+that it loads (`-f`), and each package that the root requires, which the root's `lake-manifest.json`,
+`.lake/package-overrides.json` and the `--packages` files locate, in the order that `Workspace.materializeDeps` reads
+them. A TOML configuration names its requirements; a Lean one is elaborated to give them, so it may require each package
+that those files name. The load could import again where, under the build's search path, a `lakefile.lean`'s key is not
+in `importEnvCache` (`configImportCached`), where a package's directory is missing (the load clones it), where one of
+those inputs cannot be read or parsed, or with `--update`. A process that keeps no workspace could. A wrong prediction
+costs a fresh process, or an import that `missedHandover` records, never a stale workspace.
 -/
 def Server.importsAgain (st : Server) (check : LoadCheck) : IO Bool := do
   if check.kept?.isSome || (← importEnvMissCount) == 0 then return false
@@ -1329,26 +1264,43 @@ def Server.importsAgain (st : Server) (check : LoadCheck) : IO Bool := do
       configs := configs.push (pkgDir, config)
   return false
 
-/-- Ends a load: drops the imported environments that the next load must not reuse, and, once the
-process has imported, has a later import record that `importsAgain` missed it (`missedHandover`). -/
+/--
+The second point of the build's `LAKE_RESIDENT_HOLD_LOAD` hold `<file>`, which the load runs after each import of a
+lakefile's modules (`afterImportEnv`), so that a test can replace a module's file once the import has read it: where
+`<file>.import` exists, appends a line to `<file>.import.held`, then waits until `<file>.import.go` exists. The first
+point still holds and writes its line at each load.
+-/
+def Server.importHold (st : Server) : BaseIO (BaseIO Unit) := do
+  let some hold ← envPath? "LAKE_RESIDENT_HOLD_LOAD" | return pure ()
+  let armed := hold.addExtension "import"
+  return do
+    unless ← armed.pathExists do return
+    appendLogLine (armed.addExtension "held") (Json.mkObj [("pid", toJson st.pid)])
+    holdUntil (armed.addExtension "go")
+
+/-- Ends a load: disarms its recorder (`Lake.loadObserver`) and its import hold (`importHold`), drops the imported
+environments that the next load must not reuse, and, once the process has imported, has a later import record that
+`importsAgain` missed it (`missedHandover`). -/
 def Server.endLoad (st : Server) : BaseIO Unit := do
+  loadObserver.set none
+  afterImportEnv.set (pure ())
   -- The next load imports again a lakefile's imports other than Lean's and Lake's
   forgetWorkspaceImportEnvs
   if (← importEnvMissCount) > 0 then beforeImportEnv.set (st.missedHandover.set true)
 
 /-- Runs the build: Lake's own `lake build` of the request, on the kept workspace where `check` allows
-it. Returns the exit code of `lake` and whether the build loaded the workspace. The identities that a load's keep
-compares are those from before the driver (`loadBefore`). A load first appends a line to the file of the build's
-`LAKE_RESIDENT_HOLD_LOAD` with `.held` added to its name and waits for that hold (`envHold?`); it drops the kept
-results, which hold the old workspace's objects, and gives the watch the new workspace's directories (`Reuse.onLoad`)
-before the build's first module check. The build's streams are the client's: this thread's Lean streams, and
-descriptors 1 and 2 where `FdRelays.start` relays them, which each way out of the driver restores before the `exit`
-frame, and whose bytes an exit that the build calls gives the client first (`FdRelays.deliver`). -/
+it. Returns the exit code of `lake` and whether the build loaded the workspace. A build that loads records its load's
+reads (`recordLoad`) from before the driver parses the command line, whose read of the `--packages` files the load
+applies, to the end of the load, and keeps the workspace with that record (`keep`). A load first appends a line to the
+file of the build's `LAKE_RESIDENT_HOLD_LOAD` with `.held` added to its name and waits for that hold (`envHold?`); it
+drops the kept results, which hold the old workspace's objects, and gives the watch the new workspace's directories
+(`Reuse.onLoad`) before the build's first module check. The build's streams are the client's: this thread's Lean
+streams, and descriptors 1 and 2 where `FdRelays.start` relays them, which each way out of the driver restores before
+the `exit` frame, and whose bytes an exit that the build calls gives the client first (`FdRelays.deliver`). -/
 def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32 × Bool) := do
   let loaded ← IO.mkRef false
-  -- Before the driver's parse of the command line, whose read of the `--packages` files the load applies
-  let before? : Option (BuildOptions × LoadBefore) ← if check.kept?.isSome then pure none else
-    check.opts?.mapM fun opts => do return (opts, ← st.loadBefore opts)
+  let record? : Option (BuildOptions × IO.Ref LoadRecord) ← if check.kept?.isSome then pure none else
+    check.opts?.mapM fun opts => do return (opts, ← IO.mkRef {})
   let hooks : BuildHooks := {
     cancelTk := h.cancelTk
     workspace := fun config => do
@@ -1360,10 +1312,11 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
         holdUntil hold
       st.kept.set none
       st.reuse.beforeLoad
+      afterImportEnv.set (← st.importHold)
       let ws ← tryFinally (loadWorkspace config) st.endLoad
       loaded.set true
       st.reuse.onLoad ws
-      if let some (opts, before) := before? then st.keep ws opts before
+      if let some (opts, record) := record? then st.keep ws opts (← record.get)
       return ws
   }
   let relays? ← FdRelays.start h.buf h.req.stdoutTty h.req.stderrTty
@@ -1371,6 +1324,7 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
   let prevOut ← IO.setStdout h.out
   let prevErr ← IO.setStderr h.err
   let rc ← try
+    if let some (_, record) := record? then loadObserver.set (some (recordLoad record))
     let rc ← st.driver.run h.req.args hooks
     let endedAt ← IO.monoMsNow
     st.status.atomically do
@@ -1378,6 +1332,8 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
       st.idleChanged.notifyAll
     pure rc
   finally
+    -- Where the driver ends before the load, which disarms it (`endLoad`)
+    loadObserver.set none
     discard <| IO.setStdout prevOut
     discard <| IO.setStderr prevErr
     if let some relays := relays? then relays.stop

@@ -24,7 +24,7 @@ build LAKE_RESIDENT=0 -- -d traces facetTraces
 cat "$RB_OUT"
 want_exit 0
 expect_local "$RB_PID" off
-for c in state buildConfig perBuildTables keepRows hardLinks checkOnly carryTriggers carryShapes; do
+for c in state buildConfig perBuildTables keepRows hardLinks checkOnly carryTriggers carryShapes loadRecorder; do
   test_cmd "$LAKE" env lean --run Tables.lean "$c" || failed+=("$c")
 done
 # The background check drops a key of a `.nil` trace whose rerun has another result, and keeps one with the kept result.

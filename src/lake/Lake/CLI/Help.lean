@@ -287,7 +287,10 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
                               by the monotonic clock
   LAKE_RESIDENT_HOLD_LOAD test setting, read from each build's environment and left out of the key: a
                               build that loads its workspace appends a line to <file>.held once its
-                              command line is parsed, then waits until the named file exists
+                              command line is parsed, then waits until the named file exists; where
+                              <file>.import exists, the load also appends a line to <file>.import.held
+                              after each import of a lakefile's modules, then waits until
+                              <file>.import.go exists
   LAKE_RESIDENT_HOLD_EXIT test setting, read from the environment of the last build and left out of the
                               key: an exit that is not an idle, cap or orphaned one waits, once its
                               decision is in the idle log, until the named file exists; the idle

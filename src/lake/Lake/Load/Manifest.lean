@@ -13,6 +13,7 @@ import Lake.Util.Error
 public import Lake.Util.FilePath
 import Lake.Util.JsonObject
 import Init.Data.Option.Coe
+import Lake.Load.Record
 
 open System Lean
 
@@ -260,6 +261,7 @@ public def parse (data : String) : Except String Manifest := do
 
 /-- Parse a manifest file. -/
 public def load (file : FilePath) : IO Manifest := do
+  noteLoad fun _ => .read file
   let contents ← IO.FS.readFile file
   match inline <| Manifest.parse contents with
   | .ok a => return a
@@ -293,6 +295,7 @@ public def parseEntries (data : String) : Except String (Array PackageEntry) := 
 
 /-- Deserialize manifest package entries from a JSON file. -/
 public def loadEntries (file : FilePath) : IO (Array PackageEntry) := do
+  noteLoad fun _ => .read file
   let contents ← IO.FS.readFile file
   match inline <| parseEntries contents with
   | .ok a => return a

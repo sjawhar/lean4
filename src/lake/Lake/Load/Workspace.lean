@@ -13,6 +13,7 @@ import Lake.Load.Package
 import Lake.Load.Lean.Eval
 import Lake.Load.Toml
 import Lake.Build.InitFacets
+import Lake.Load.Record
 
 /-! # Workspace Loader
 
@@ -62,10 +63,12 @@ public def loadWorkspace (config : LoadConfig) : LoggerIO Workspace := do
   let {reconfigure, leanOpts, updateDeps, updateToolchain, packageOverrides, ..} := config
   let ws ← loadWorkspaceRoot config
   if updateDeps then
+    noteLoad fun _ => .updatePath ws.packageOverridesFile packageOverrides.size
     ws.updateAndMaterialize {} leanOpts updateToolchain
   else if let some manifest ← Manifest.load? ws.manifestFile then
     ws.materializeDeps manifest leanOpts reconfigure packageOverrides
   else
+    noteLoad fun _ => .updatePath ws.packageOverridesFile packageOverrides.size
     ws.updateAndMaterialize {} leanOpts updateToolchain
 
 /-- Updates the manifest for the loaded Lake workspace (see `updateAndMaterialize`). -/
