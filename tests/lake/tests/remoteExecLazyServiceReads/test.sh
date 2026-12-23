@@ -47,9 +47,9 @@
 #   plant-import  the same for T.Qa's `.olean`, which T.Q's request reads: the build of T.Q fails once with an error
 #             that names T.Qa, whose trace goes; the next build compiles T.Qa and T.Q
 #   plant-cache  plant-import with a Lake cache that the build writes, whose mapping and usage-index entry of T.Qa keep
-#             the planted hash: the next build still compiles T.Qa, whose trace then holds the `.olean`'s hash, and the
-#             build after it sends nothing; a copy of the tree whose trace of T.Qa holds the planted hash does not
-#             take that trace
+#             the planted hash: the next build still compiles T.Qa, whose trace then holds the `.olean`'s hash, and in
+#             the build after it T.Qa sends nothing (T.Q, keyless as in r4, goes again); a copy of the tree whose trace
+#             of T.Qa holds the planted hash does not take that trace
 #   ident     the read record that Lake writes from the answer of T.Q's hash action holds exactly the bytes of the
 #             service's blob: an edit of T.Q's source while that action runs (FAKE_ANSWER_BARRIER) fails T.Q's job after
 #             Lake wrote the record and before it read it (`Module.checkSourceUnchanged`), so the file stays
@@ -292,8 +292,9 @@ test_exp "$first" != "$second"
 
 # plant-cache: plant-import with a Lake cache that the build writes, whose mapping and usage-index entry of T.Qa keep the
 # planted hash: the first build of T.Q fails once, the second compiles T.Qa, whose trace then holds the hash of the
-# `.olean`'s bytes, and the third sends nothing. A copy of the tree taken before the failure, whose trace of T.Qa still
-# holds the planted hash, takes T.Qa from the cache instead, and a checked fetch of its `.olean` succeeds
+# `.olean`'s bytes, and in the third T.Qa sends nothing; T.Q goes again, since its read of T.Qa's `.olean` leaves it
+# with no key, as in r4. A copy of the tree taken before the failure, whose trace of T.Qa still holds the planted hash,
+# takes T.Qa from the cache instead, and a checked fetch of its `.olean` succeeds
 (
   export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CAS="$W/plant-cache-cas"
   make_reader "$W/plant-cache-eager"
@@ -312,7 +313,9 @@ test_exp "$first" != "$second"
   test_cmd_eq $'T.Qa\nT.Q' module_runs pc3
   test_cmd lazy_check same-descr "$W/plant-cache-eager" "$tree" T.Qa olean
   remote_build pc4 "$tree" T.Q
-  test_cmd_eq '' requests pc4 run materialize
+  test_cmd_eq T.Q module_runs pc4
+  test_cmd_eq T.Q:hashes lazy_check runs "$W/pc4.requests" LakeHash
+  test_cmd_eq '' materialized pc4
   remote_build pc5 "$W/plant-cache-copy" +T.Qa:olean
   test_cmd lazy_check same-descr "$W/plant-cache-eager" "$W/plant-cache-copy" T.Qa olean
   test_cmd_eq "$(remote_digest "$W/plant-cache-copy" T.Qa olean)" lazy_check file-digest \
