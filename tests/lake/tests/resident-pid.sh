@@ -53,14 +53,14 @@ limit=$((SECONDS + secs + 5))
 while [ "$SECONDS" -lt "$limit" ]; do
   if [ -z "$start" ] || ! proc_alive "$client" "$start"; then
     # The client has exited: its end line past the offset, else its own pid
-    builder=$(end_builder)
-    echo "${builder:-$client}"
+    server=$(end_builder)
+    echo "${server:-$client}"
     exit 0
   fi
-  builder=$(start_builder)
-  [ -n "$builder" ] || builder=$(end_builder)
-  if [ -n "$builder" ]; then
-    echo "$builder"
+  server=$(start_builder)
+  [ -n "$server" ] || server=$(end_builder)
+  if [ -n "$server" ]; then
+    echo "$server"
     exit 0
   fi
   sleep 0.05

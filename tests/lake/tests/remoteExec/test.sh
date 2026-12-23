@@ -575,8 +575,8 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
   fi
   pgid=$(ps -o pgid= -p "$lake_pid" | tr -d ' ')
   test_exp "$pgid" = "$lake_pid" -a "$pgid" != "$(ps -o pgid= -p $$ | tr -d ' ')"
-  builder=$("$TEST_DIR/../resident-pid.sh" "$lake_pid" "$mark")
-  bgid=$(ps -o pgid= -p "$builder" | tr -d ' ')
+  server=$("$TEST_DIR/../resident-pid.sh" "$lake_pid" "$mark")
+  bgid=$(ps -o pgid= -p "$server" | tr -d ' ')
   rc=0; kill -TERM -- "-$pgid" $([ "$bgid" = "$pgid" ] || echo "-$bgid"); wait "$lake_pid" || rc=$?
   test_exp "$rc" = 143
   test_cmd write_started
@@ -584,7 +584,7 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
   touch "$WORK/termedw.go"
   bridge=$(cat "$WORK/termedw.pid")
   test_cmd wait_dead "$bridge"
-  test_cmd wait_dead "$builder"
+  test_cmd wait_dead "$server"
   test_cmd lock_free .lake/build.lock
   # The build's bridge, which the pid file names, not the decision's (see `remote2`)
   test_cmd_eq 1 grep -cxF "\"end of input $bridge\"" "$WORK/termedw.exits"
@@ -650,8 +650,8 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
     kill -9 "$lake_pid"; wait "$lake_pid" || true
     exit 0
   fi
-  builder=$("$TEST_DIR/../resident-pid.sh" "$lake_pid" "$mark")
-  kill -9 "$builder"; wait "$lake_pid" || true
+  server=$("$TEST_DIR/../resident-pid.sh" "$lake_pid" "$mark")
+  kill -9 "$server"; wait "$lake_pid" || true
   test_cmd_fails lock_free .lake/build.lock
   new_a='/-! A leaf module, changed again. -/\n\ndef a := 3\n'
   printf "$new_a" > Rx/A.lean

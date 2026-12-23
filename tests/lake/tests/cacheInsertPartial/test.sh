@@ -130,11 +130,11 @@ test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
 # retires that process before the build. The cache is emptied after that `--no-build`, so that the
 # build below writes the entry into an empty cache, as without the resident process. The process may
 # not exit at the pod's memory share between the two builds (`LAKE_RESIDENT_MEMORY_SHARE=100`), which
-# a loaded machine can reach. The build may then run in another process only after a handover to a new
-# process before the load, or where the build's client retired that process because its Lake build
-# changed in place or its key differs (the line's `retired` names the cause); that attempt did not
-# collide, and the section starts again, three times at most; any other new process fails the test
-# with the build's line and the old one's state.
+# a loaded machine can reach. A handover to a new process before the load is the one way the build
+# may then run in another process: that attempt did not collide, and the section starts again, three
+# times at most; any other new process fails the test with the build's line and the old one's state.
+# The process's pid is in `server`, not `builder`: where the shell exports `builder` (`nix develop`
+# does), each new value would reach the next `lake`'s environment, so its key, and start a new process.
 (
   source ../../resident-lib.sh
   resident_setup
@@ -145,36 +145,33 @@ test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
     (LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out --no-build) > warm.out 2>&1 &
     warm=$!
     wait $warm || true
-    builder=$(../../resident-pid.sh "$warm" "$wmark")
+    server=$(../../resident-pid.sh "$warm" "$wmark")
     rm -rf cache4 && mkdir -p cache4/artifacts
     mark=$(log_mark)
     (sleep 2; LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out) > planted.out 2>&1 &
     pid=$!
-    [ "$builder" != "$warm" ] || builder=$pid
-    PLANTED="cache4/artifacts/$TEXT_ENTRY.$builder"
+    [ "$server" != "$warm" ] || server=$pid
+    PLANTED="cache4/artifacts/$TEXT_ENTRY.$server"
     for n in $(seq 0 4095); do echo planted > "$PLANTED.$n.tmp"; done
-    echo "\$ (sleep 2; lake build out) & # attempt $attempt, pid $pid, Lake $builder, with $PLANTED.{0..4095}.tmp"
+    echo "\$ (sleep 2; lake build out) & # attempt $attempt, pid $pid, Lake $server, with $PLANTED.{0..4095}.tmp"
     rc=0
     wait $pid || rc=$?
     cat planted.out
     ran=$(../../resident-pid.sh "$pid" "$mark")
-    [ "$ran" != "$builder" ] || break
+    [ "$ran" != "$server" ] || break
     line=$(tail -c +$((mark + 1)) "$(resident_log)" | jq -c --argjson p "$pid" 'select(.clientPid == $p)')
     warm_line=$(tail -c +$((wmark + 1)) "$(resident_log)" | jq -c --argjson p "$warm" 'select(.clientPid == $p)')
     statuses=$(for f in "$LAKE_RESIDENT_DIR"/*.exit; do
       [ ! -f "$f" ] || printf '%s: %s; ' "${f##*/}" "$(cat "$f")"; done)
-    why="the build ran in Lake process $ran, not the planted name's $builder (alive: $(kill -0 "$builder" \
+    why="the build ran in Lake process $ran, not the planted name's $server (alive: $(kill -0 "$server" \
       2>/dev/null && echo yes || echo no)); its line: $line; the --no-build's lines: $warm_line; exit decisions: \
       $(cat planted-idle.log 2>/dev/null || true); exit statuses: $statuses"
-    jq -se --argjson b "$builder" 'any(.[]; .handover == "configImport" or
-      any(.retired[]?; .server.pid == $b and (.why == "lake-build-changed" or .why == "other-key")))' \
-      <<<"$line" >/dev/null ||
-      fail "attempt $attempt: $why, with no handover and no retire for a changed Lake build or key"
-    echo "attempt $attempt: $why, after a handover or such a retire"
+    jq -se 'any(.[]; .handover == "configImport")' <<<"$line" >/dev/null ||
+      fail "attempt $attempt: $why, with no handover"
+    echo "attempt $attempt: $why, after a handover"
   done
-  [ "$ran" = "$builder" ] ||
-    fail "the build ran in another Lake process than the planted name's after a handover or such a retire" \
-      "in each of 3 attempts"
+  [ "$ran" = "$server" ] ||
+    fail "the build ran in another Lake process than the planted name's after a handover in each of 3 attempts"
   test_exp $rc = 0
   for n in $(seq 0 4095); do
     read -r text < "$PLANTED.$n.tmp" && [ "$text" = planted ] || fail "$PLANTED.$n.tmp no longer reads planted"
@@ -225,10 +222,10 @@ if [ "$UNAME" = Linux ]; then
   test_cmd rm -f "$ENTRY5"
   echo "\$ (preload: links to and writes into $ENTRY5 fail; lake -v -d t5 build out)"
   rc=0
-  out=$(env LD_PRELOAD="$PRELOAD" LAKE_TEST_FAIL_LINK="$ENTRY5" LAKE_TEST_FINAL_PATH="$ENTRY5" \
+  forced=$(env LD_PRELOAD="$PRELOAD" LAKE_TEST_FAIL_LINK="$ENTRY5" LAKE_TEST_FINAL_PATH="$ENTRY5" \
     LAKE_TEST_OPEN_LOG="$PWD/final-open.log" LAKE_CACHE_DIR="$PWD/cache5" \
     "$LAKE" -v -d t5 build out 2>&1) || rc=$?
-  printf '%s\n' "$out" > forced.out
+  printf '%s\n' "$forced" > forced.out
   cat forced.out
   test_exp $rc = 0
   match_text "$TEXT_ENTRY: not cached" forced.out
@@ -242,10 +239,10 @@ if [ "$UNAME" = Linux ]; then
   ENTRY7="$PWD/cache7/artifacts/$BAD"
   echo "\$ (preload: links to and writes into $ENTRY7 fail; lake cache unstage staging)"
   rc=0
-  out=$(env LD_PRELOAD="$PRELOAD" LAKE_TEST_FAIL_LINK="$ENTRY7" LAKE_TEST_FINAL_PATH="$ENTRY7" \
+  forced=$(env LD_PRELOAD="$PRELOAD" LAKE_TEST_FAIL_LINK="$ENTRY7" LAKE_TEST_FINAL_PATH="$ENTRY7" \
     LAKE_TEST_OPEN_LOG="$PWD/final-open.log" LAKE_CACHE_DIR="$PWD/cache7" \
     "$LAKE" cache unstage staging 2>&1) || rc=$?
-  printf '%s\n' "$out" > forced.out
+  printf '%s\n' "$forced" > forced.out
   cat forced.out
   test_exp $rc != 0
   match_text "$BAD: not cached" forced.out
@@ -314,10 +311,10 @@ if [ "$UNAME" = Linux ]; then
   test_cmd rm -rf cache8/outputs
   echo "\$ (preload: links into $PWD/cache8/outputs/ fail; lake -d t8 build out)"
   rc=0
-  out=$(env LD_PRELOAD="$PRELOAD" LAKE_TEST_FAIL_LINK="$PWD/cache8/outputs/" \
+  forced=$(env LD_PRELOAD="$PRELOAD" LAKE_TEST_FAIL_LINK="$PWD/cache8/outputs/" \
     LAKE_TEST_LINK_LOG="$PWD/link8.log" LAKE_CACHE_DIR="$PWD/cache8" \
     "$LAKE" -d t8 build out 2>&1) || rc=$?
-  printf '%s\n' "$out"
+  printf '%s\n' "$forced"
   test_exp $rc = 0
   test_exp -s link8.log
   test_exp "$(find cache8/outputs -name '*.json' | wc -l)" = 1
@@ -330,10 +327,10 @@ if [ "$UNAME" = Linux ]; then
   ARTS9="$PWD/cache9/artifacts/"
   echo "\$ (preload: links into $ARTS9 fail; lake -v -d t10 build Big)"
   rc=0
-  out=$(env LD_PRELOAD="$PRELOAD" LAKE_TEST_FAIL_LINK="$ARTS9" LAKE_TEST_LINK_LOG="$PWD/link9.log" \
+  forced=$(env LD_PRELOAD="$PRELOAD" LAKE_TEST_FAIL_LINK="$ARTS9" LAKE_TEST_LINK_LOG="$PWD/link9.log" \
     LAKE_TEST_CREATE_PREFIX="$ARTS9" LAKE_TEST_CREATE_LOG="$PWD/create9.log" \
     LAKE_CACHE_DIR="$PWD/cache9" "$LAKE" -v -d t10 build Big 2>&1) || rc=$?
-  printf '%s\n' "$out" > forced.out
+  printf '%s\n' "$forced" > forced.out
   cat forced.out
   test_exp $rc = 0
   match_text ": not cached" forced.out

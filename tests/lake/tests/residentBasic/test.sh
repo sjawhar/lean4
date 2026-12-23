@@ -446,14 +446,14 @@ chmod +x "$push_shell"
 # The caller's setup: a child inherits exactly 3 and 12
 test_exp "$( (exec 12>"$f12"; fd_flags 3>&1) | inherited_fds)" = "3 12"
 (
-  out=$(
+  got=$(
     exec 12>"$f12"
     readlink "/proc/$BASHPID/fd/1" > "$pipef"
     LAKE_PUSH_SHELL="$push_shell" "$LAKE" build 3>&1 2>&1 &
     echo $! > "$pidf"
     if wait $!; then echo "exit=0"; else echo "exit=$?"; fi
   )
-  printf '%s\n' "$out" > "$cap"
+  printf '%s\n' "$got" > "$cap"
 ) &
 sub=$!
 wait_gone "$sub" 120 || fail "\$(lake build) did not return within 120 s: a process still holds its pipe"
@@ -482,13 +482,13 @@ if resident_on; then stop_residents; fi
 test_exp "$(fd_flags 5>&1 | inherited_fds)" = "5"
 rm -f "$pidf" "$pipef" "$cap"
 (
-  out=$(
+  got=$(
     readlink "/proc/$BASHPID/fd/1" > "$pipef"
     LAKE_PUSH_SHELL=/nonexistent/resident-test-shell "$LAKE" build 5>&1 >"$WORK/lowfds.build.out" 2>&1 &
     echo $! > "$pidf"
     if wait $!; then echo "exit=0"; else echo "exit=$?"; fi
   )
-  printf '%s\n' "$out" > "$cap"
+  printf '%s\n' "$got" > "$cap"
 ) &
 sub=$!
 wait_gone "$sub" 120 || fail "\$(lake build) did not return within 120 s: a process still holds its pipe"
