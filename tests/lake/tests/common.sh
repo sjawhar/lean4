@@ -46,6 +46,15 @@ else
 fi
 norm_dirname() { norm_path "$(dirname -- "$1")";  }
 
+# hold_eval NAME -- a line of Lean that holds the compile of the module it is in, after the header has loaded the
+# imports, while the build sets `LAKE_TEST_HOLD_AFTER=lake-test-hold-NAME=GATE` and GATE does not exist; `lean` first
+# appends its process ID to `GATE.waiting` (see `LEAN_TEST_HOLD_AFTER` in the runtime). The line asks whether a file
+# `lake-test-hold-NAME` exists beside `lean`: an observation under the toolchain, which the module's key covers, so
+# that the module keeps its key (a gate file the module itself polled would leave it with none).
+hold_eval() {
+  printf '#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-%s").pathExists\n' "$1"
+}
+
 # Copy the given paths into the ignored `work/` directory and `cd` into it, so that tests
 # which mutate their inputs or initialize a Git repository leave the checked-in source tree
 # untouched. The copies are made writable because `cp` propagates the source mode and CI
@@ -367,78 +376,133 @@ test_eq() {
   fi
 }
 
-# Usage-cutoff packs (`X.usepack`, `Lake.UsagePack`): the header line `lake-usepack 1 k=<n>:<d> u=<n>:<d> v=<n>:<d>`,
-# then the parts `k` (the `.usekey`), `u` (the `.usage`) and `v` (the `.resolved`), in that order. `<n>` is the
-# part's size in bytes and `<d>` the first 32 hex digits of its SHA-256; a part the pack does not hold is `k=-` (etc.).
+# Usage-cutoff packs (`X.usepack`, `Lake.UsagePack`, `doc/dev/usepack.md`, format 3): the header line
+# `lake-usepack 3 k=<e> w=<e> u=<e> v=<e>`, then the parts the pack holds, `k` (the `.usekey`), `w` (the key's importer
+# views, `doc/dev/usekey.md`), `u` (the `.usage`) and `v` (the `.resolved`), in that order. An entry `<e>` is `<n>:<d>`
+# for a part the pack holds, `<n>` its size in bytes and `<d>` the first 32 hex digits of its SHA-256; `<n>@<sha>` (`w`,
+# `u` and `v` only) for a part the pack does not hold, which is the build service's blob with the SHA-256 `<sha>` (64
+# hex digits) and size `<n>`; `-` for a part the module does not have.
 
-# usepack_part PACK PART: the bytes of part PART (k, u or v) of PACK on stdout; fails if PACK does not hold it. (`tail`
-# reads all that `head` writes, so a large part after PART never ends the pipe early with SIGPIPE under `pipefail`.)
+# usepack_entry PACK PART: the header entry of part PART (k, w, u or v) of PACK on stdout (`-` if it has none); fails if
+# PACK cannot be read.
+usepack_entry() {
+  local header w
+  header=$(head -n 1 -- "$1") || return 1
+  for w in $header; do
+    case $w in "$2"=*) printf '%s\n' "${w#*=}"; return ;; esac
+  done
+  return 1
+}
+
+# usepack_ref PACK PART: the build service's digest `<sha>/<n>` of part PART of PACK, if the pack names the part by it
+# instead of holding it; fails otherwise.
+usepack_ref() {
+  local e
+  e=$(usepack_entry "$1" "$2") || return 1
+  case $e in *@*) printf '%s/%s\n' "${e#*@}" "${e%%@*}" ;; *) return 1 ;; esac
+}
+
+# usepack_part PACK PART: the bytes of part PART (k, w, u or v) of PACK on stdout; fails if PACK does not have it. A part
+# that PACK names by the build service's digest is read from the blob of that SHA-256 in the fake service's store
+# FAKE_CAS (`fake_lean_remote.py`), which must hold it. (`tail` reads all that `head` writes, so a large part after
+# PART never ends the pipe early with SIGPIPE under `pipefail`.)
 usepack_part() {
   local pack=$1 want=$2 header off w tag n
   header=$(head -n 1 -- "$pack") || return 1
   off=$(( ${#header} + 1 ))
   for w in $header; do
     case $w in
-      [kuv]=*)
-        tag=${w%%=*} n=${w#*=} n=${n%%:*}
+      [kwuv]=*)
+        tag=${w%%=*} n=${w#*=}
         if [ "$tag" = "$want" ]; then
           [ "$n" != - ] || return 1
-          head -c $((off + n)) -- "$pack" | tail -c "$n"
+          case $n in
+            *@*)
+              [ -n "${FAKE_CAS:-}" ] && [ -f "$FAKE_CAS/${n#*@}" ] || return 1
+              [ "$(( $(wc -c < "$FAKE_CAS/${n#*@}") ))" = "${n%%@*}" ] || return 1
+              cat -- "$FAKE_CAS/${n#*@}" ;;
+            *)
+              n=${n%%:*}
+              head -c $((off + n)) -- "$pack" | tail -c "$n" ;;
+          esac
           return
         fi
-        [ "$n" = - ] || off=$((off + n)) ;;
+        case $n in -|*@*) ;; *) off=$((off + ${n%%:*})) ;; esac ;;
     esac
   done
   return 1
 }
 
-# usepack_has PACK PART: whether PACK exists and holds part PART.
+# usepack_has PACK PART: whether PACK exists and has part PART, held or named by the build service's digest.
 usepack_has() {
-  [ -f "$1" ] && usepack_part "$1" "$2" > /dev/null
+  local e
+  [ -f "$1" ] && e=$(usepack_entry "$1" "$2") && [ "$e" != - ]
 }
 
-# usepack_alone STEM...: each STEM.usepack exists, and no loose record (STEM.usage, STEM.resolved, STEM.usekey) and no
-# STEM.usepack.hash is beside it.
+# usepack_alone STEM...: each STEM.usepack exists, and no loose record (STEM.usage, STEM.resolved, STEM.usekey,
+# STEM.usekeyviews, STEM.usekey.views) and no STEM.usepack.hash is beside it.
 usepack_alone() {
   local stem ext
   for stem in "$@"; do
     echo "? usepack_alone $stem"
     if [ ! -f "$stem.usepack" ]; then echo "FAILURE: $stem.usepack does not exist"; return 1; fi
-    for ext in usage resolved usekey usepack.hash; do
+    for ext in usage resolved usekey usekeyviews usekey.views usepack.hash; do
       if [ -e "$stem.$ext" ]; then echo "FAILURE: $stem.$ext exists beside $stem.usepack"; return 1; fi
     done
   done
 }
 
-# usepack_write PACK K U V: writes PACK of the parts in the files K, U and V (`-` for a part it does not hold), as a new
-# file renamed over PACK, never through it (it can be a read-only link to a cache entry).
+# usepack_write PACK K W U V: writes PACK of the parts K, W, U and V, each a file whose bytes the pack holds,
+# `@<sha>/<n>` for a part it names by the build service's digest (W, U and V only), or `-` for a part it does not have,
+# as a new file renamed over PACK, never through it (it can be a read-only link to a cache entry).
 usepack_write() {
-  local pack=$1 header="lake-usepack 1" tag f
-  local -a parts=("$2" "$3" "$4")
+  local pack=$1 header="lake-usepack 3" tag f d
+  local -a parts=("$2" "$3" "$4" "$5")
   local i=0
-  for tag in k u v; do
+  for tag in k w u v; do
     f=${parts[$i]}
-    if [ "$f" = - ]; then
-      header="$header $tag=-"
-    else
-      header="$header $tag=$(( $(wc -c < "$f") )):$(sha256sum < "$f" | cut -c1-32)"
-    fi
+    case $f in
+      -) header="$header $tag=-" ;;
+      @*) d=${f#@}; header="$header $tag=${d#*/}@${d%%/*}" ;;
+      *) header="$header $tag=$(( $(wc -c < "$f") )):$(sha256sum < "$f" | cut -c1-32)" ;;
+    esac
     i=$((i + 1))
   done
-  { printf '%s\n' "$header"; for f in "${parts[@]}"; do [ "$f" = - ] || cat -- "$f"; done; } > "$pack.tmp"
+  { printf '%s\n' "$header"; for f in "${parts[@]}"; do case $f in -|@*) ;; *) cat -- "$f" ;; esac; done; } > "$pack.tmp"
   mv -f -- "$pack.tmp" "$pack"
 }
 
-# usepack_set PACK PART FILE: rewrites PACK with part PART replaced by the bytes of FILE, or without it if FILE is `-`.
-# A PACK that does not exist is made of that part alone.
+# usepack_set PACK PART FILE: rewrites PACK with part PART replaced by the bytes of FILE, or without it if FILE is `-`;
+# a part named by the build service's digest stays so. A PACK that does not exist is made of that part alone.
 usepack_set() {
-  local pack=$1 part=$2 src=$3 t tag
+  local pack=$1 part=$2 src=$3 t tag ref
   local -a files=()
   t=$(mktemp -d)
-  for tag in k u v; do
+  for tag in k w u v; do
     if [ "$tag" = "$part" ]; then
       if [ "$src" = - ]; then files+=(-); else cat -- "$src" > "$t/$tag"; files+=("$t/$tag"); fi
+    elif [ -f "$pack" ] && ref=$(usepack_ref "$pack" "$tag"); then
+      files+=("@$ref")
     elif [ -f "$pack" ] && usepack_part "$pack" "$tag" > "$t/$tag"; then
+      files+=("$t/$tag")
+    else
+      files+=(-)
+    fi
+  done
+  usepack_write "$pack" "${files[@]}"
+  rm -rf -- "$t"
+}
+
+# usepack_hold PACK: rewrites PACK with every part it names by the build service's digest held in it instead, read from
+# the fake service's store FAKE_CAS (`usepack_part`), as a tool that copies packs to a machine without that service
+# does (`doc/dev/usepack.md`, "Copying packs"). Fails if a blob is not there.
+usepack_hold() {
+  local pack=$1 t tag
+  local -a files=()
+  t=$(mktemp -d)
+  for tag in k w u v; do
+    if usepack_has "$pack" "$tag"; then
+      usepack_part "$pack" "$tag" > "$t/$tag" || { rm -rf -- "$t"; return 1; }
       files+=("$t/$tag")
     else
       files+=(-)
