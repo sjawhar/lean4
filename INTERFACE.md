@@ -1,9 +1,14 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 21, 2026-12-22.
+Revision 22, 2026-12-23.
 
 Changes:
 
+- Revision 22 (LINUX-2221's lead, after the whole-F0 run stopped on 3,835 modules no CI build compiles): `verify
+  --roots FILE --roots-graph GRAPH ...` takes CI's required builds as the root: every build is the closure of the
+  roots' `+module` specs, never the package's other declared targets; an importer outside that closure is not built
+  and is listed; and a proposal is verified only when every importer CI's graphs name of its module is in the closure
+  (step 17).
 - Revision 21 (LINUX-2221's lead, after a producer Job ended in an OOM with nothing sealed): `verify` reports each
   stage as it begins and the run's memory (its own resident set and peak, and its largest descendant's resident set)
   at each stage and every `--progress-seconds` (default 60), on its standard error and in `--log`; it writes its
@@ -129,7 +134,7 @@ each proposal by building. It has three steps:
   report: the proposals.
 - `lake usage-imports verify --manifest <manifest.json> --report <report.json> --out <verify.json>
   [--plant <module>] [--max-rounds <n>] [--scope <target> ...] [--log <file>] [--progress-seconds <n>]
-  [<target> ...]` builds the Lake workspace it runs in
+  [--roots <roots.txt> --roots-graph <graph.json> ...] [<target> ...]` builds the Lake workspace it runs in
   with and without the report's proposals, compares every output, and writes which proposals hold, with the digests
   of every module it built. With `--coverage <coverage.json>` in place of `--out`, it builds nothing and writes, for
   each library of the root package taken as the scope, what a scoped run could verify (step 15).
@@ -151,7 +156,7 @@ string. Every path is used as given (relative paths resolve against the working 
 | `project` | every module of the chunk projected | (never) | missing, invalid or stale evidence, or a bad manifest or argument |
 | `analyze` | every analyzed module is clean | findings: some module has a removal or a replacement | missing, invalid, stale or incomplete evidence, an analyzed module-system file, or a bad manifest or argument |
 | `analyze --report-only` | clean, or findings | (never) | as `analyze` |
-| `verify` | every proposal verified | some proposal dropped (a file differed, or a build failed), or left `unverified` by `--max-rounds` or `--scope` | a bad manifest, report or argument; two rows of one module; a source a proposal edits with another name; a module of the report that the workspace does not build; a failed build without the proposals; a build that leaves a process running, or no process containment; an edited source that does not read back as written; a compile environment that differs from the baseline's; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a file that changed after the last snapshot; a planted difference not seen (`--plant`), or a planted module with a dependent outside the scope; a `--scope` spec that names no target or module; a run that did not end (SIGTERM, or any error: a record marked `incomplete`, step 16) |
+| `verify` | every proposal verified | some proposal dropped (a file differed, or a build failed), or left `unverified` by `--max-rounds`, `--scope` or `--roots` | a bad manifest, report or argument; two rows of one module; a source a proposal edits with another name; a module of the report that the workspace does not build; a failed build without the proposals; a build that leaves a process running, or no process containment; an edited source that does not read back as written; a compile environment that differs from the baseline's; a proposal made `invalid` by a build that does not repeat; a restored build that differs; a file that changed after the last snapshot; a planted difference not seen (`--plant`), or a planted module with a dependent outside the scope or the roots' closure; a `--scope` spec that names no target or module; a malformed roots file or graph, or `--roots` without a graph or with `--scope`, targets or `--coverage`; a run that did not end (SIGTERM, or any error: a record marked `incomplete`, step 16) |
 | `apply` | every verified patch written | (never) | a verification with errors, or `incomplete`; a recorded input that changed; a file that is not the source `verify` edited, or that cannot be written; a patch that does not give the source `verify` built; a target that does not read back as the source `verify` certified |
 
 Any error of the command itself (an unreadable file, a malformed manifest, an unknown option) also exits 2, never 1.
@@ -679,6 +684,30 @@ verified (exit 2, naming the module, before anything is written).
     - The record seals the log: `run.log` names it by its SHA-256 and its count of lines when the record was written,
       the last time after the end line. `verify`'s record, its `.partial` copy and its log are neither inputs (`apply`
       does not check them) nor compared, wherever they are.
+17. `--roots <roots.txt>` with `--roots-graph <graph.json>` (one or more) makes CI's required builds the root of the
+    run, in place of every target the root package declares.
+    - The roots file has one `+module` spec per line (`lake build`'s, the name as `Name.toString` writes it; blank
+      lines aside), each a module of the workspace, each once. Anything else (a line without `+`, a facet, a name
+      that is no module of the workspace, a name twice, no root at all) is refused (exit 2) before any build. Each
+      graph is CI's import graph, `{"schema": "lean-closure-graph/2", "modules": {module: [import, ...]}}` (machcsl's
+      CI inventory); another schema, or a name that does not read back, is refused. `--roots` excludes `--scope`,
+      target arguments and `--coverage`, and needs at least one `--roots-graph`, which needs `--roots`.
+    - The closure of the roots is the roots, every local module they import, and the targets in the `needs` of
+      their libraries (as step 14 resolves a scope). Every build of the run (the baseline, its repeat, each round's
+      two, the restored build) builds the roots' specs, the custom module facets of the cone's modules and the
+      cone's tops in the closure (step 2), and nothing else: a target the package declares that no root reaches is
+      never built, so its failure does not stop the run.
+    - Coverage: every importer of an edited module inside the closure is built and compared, as step 2 says.
+    - The boundary: an importer outside the closure (a module of the workspace's local graph, a library one of whose
+      modules imports the edited one, an executable whose root does) is not built, and the record lists it under
+      `roots.outside`, by kind and count, with the first; the opaque targets outside the closure (custom targets,
+      external libraries, custom facets) are counted once, by kind (`roots.opaqueOutside`), and not traced. Neither
+      makes a proposal `unverified`: they are what CI does not build.
+    - Fail-closed: a proposal is `unverified`, never verified, when its module is outside the closure ("the roots'
+      closure does not hold M"), or when a graph names an importer of its module, directly or not, that the
+      closure lacks ("the CI importer N (graph) is outside the roots' closure (k CI importers outside it)").
+    - The record (`roots`, section Output) names the roots file and each graph by path and digest, and gives the
+      number of specs, the closure's size, its `needs` targets, and the boundary.
 
 The build graph gives the cone and the blame: an importer of an edited module that the manifest leaves out, or that
 only another library's or an executable's root reaches, is built and compared all the same (the Lake tests
@@ -763,6 +792,13 @@ step 16.
   entry per opaque dependent: `kind`, `package`, `target` and `facet` as in `first`, `spec`, `modules` (how many
   modules its trace holds, or `null` when it has no trace), `error` (why, or `null`) and `cached`. Every name here is
   the JSON array of its components, as everywhere in these files.
+- `roots`: `null` without `--roots` (and `scope` is `null` with it); else `file` and `digest` (the roots file as
+  given, `<sha256>:<size>`), `specs` (how many), `closure` (how many local modules the closure holds), `targets` (how
+  many `needs` targets it holds), `graphs` (each `{"file", "digest", "modules"}`), `outside` (one entry per edited
+  module with an importer outside the closure, a CI importer outside it, or itself outside it: `name`, `inClosure`,
+  `count` and `kinds` of its importers outside the closure (`module`, `lean_lib`, `lean_exe`), `first`, `ci` (how
+  many importers the graphs name that the closure lacks) and `ciFirst` (`{"module", "graph"}`, or `null`)), and
+  `opaqueOutside` (the opaque targets outside the closure, counted by kind).
 - `githash`: `Lean.githash` of the toolchain `verify` runs under, which built everything it compares.
 - `source`: the workspace's root directory (its real path), its git `HEAD` commit (`null` outside a git repository),
   and whether its tracked files differed from that commit when `verify` began (`git diff HEAD`). A pull request of a
