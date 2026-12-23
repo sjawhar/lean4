@@ -774,13 +774,13 @@ tk_share_save() { cp .lake/build/lib/lean/T/B.usepack B0.usepack 2>/dev/null || 
 tk_share_hit_s1() { tk_share_save; tk_share_z 1 "$tk_share_lemma_q"; }
 tk_share_hit_c_check() {
   local after; tk_reason; after=$(tk_after_myF B0.usepack); echo "AFTER_MYF $after"
-  rd_built && rd_message 2 && [ "$after" = myQ ]
+  rd_built && rd_message 2 && { [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$after" = myQ ]; }
 }
 tk_copy_hit_s0() { tk_share_s0 0; }
 tk_copy_hit_s1() { tk_share_save; tk_share_z 0 "$tk_share_lemma_q"; }
 tk_copy_hit_c_check() {
   local after; tk_reason; after=$(tk_after_myF B0.usepack); echo "AFTER_MYF $after"
-  rd_built && rd_message 2 && [ "$after" = unknown ]
+  rd_built && rd_message 2 && { [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$after" = unknown ]; }
 }
 
 # A library's simproc (Z's `myDecl`, on `myQ _`) that runs in B's keyed `simp` makes B read the simp family whole, the
@@ -1073,14 +1073,16 @@ tk_rr_check() { # BEFORE AFTER: B's messages in state 0 and state 1
 }
 tk_rr_keyed_s0() {
   tk_rr_files "$(tk_rr_cond '(← getMatchingSimpTheorems (mkApp (mkConst ``myH) (mkNatLit 7))).size > 0' \
-    '(← getContext).simpTheorems.any (·.lemmaNames.contains (.decl ``myH_eq))')"
+    '(← getContext).simpTheorems.any (·.lemmaNames.contains (.decl `myH_eq))')"
   tk_z "$tk_seal_myH"
 }
 tk_rr_keyed_s1() { tk_z ''; }
 tk_rr_keyed_c_check() { tk_rr_check 1 2; }
+# on a toolchain without `getGlobalInstancesByKey` (`TREEKEYS_BASE=1`), B reads the instance table whole instead
 tk_rr_bykey_s0() {
   rd_package; tk_inst_a; tk_z 'instance zi : MyC Nat := ⟨2⟩'
-  tk_inst_bykey_b '← getGlobalInstancesByKey (mkApp (mkConst ``MyC) (mkConst ``Nat))'
+  tk_inst_bykey_b "$(tk_rr_cond '← getGlobalInstancesByKey (mkApp (mkConst ``MyC) (mkConst ``Nat))' \
+    '← (← getGlobalInstancesIndex).getUnify (mkApp (mkConst ``MyC) (mkConst ``Nat))')"
 }
 tk_rr_bykey_s1() { tk_z ''; }
 tk_rr_bykey_c_check() { tk_rr_check 'found 2' 'found 1'; }
