@@ -93,6 +93,11 @@ public structure BuildMetadata where
   of `outputs?` too, and an archive does not keep it.
   -/
   fromArchive : Bool := false
+  /--
+  This tree's outputs were restored from a checked mapping of the shared Lake cache. Unlike the
+  archive mark, this mark stays only in the tree's trace, never in a local cache mapping.
+  -/
+  fromRemoteCache : Bool := false
 
 /-- The current version of the trace file format. -/
 def BuildMetadata.schemaVersion : String := "2025-09-10"
@@ -108,6 +113,7 @@ public protected def BuildMetadata.toJson (self : BuildMetadata) : Json :=
     |>.insertSome "localHash" self.localHash?
     |>.insertSome "remote" self.remote?
     |>.insertSome "fromArchive" (if self.fromArchive then some true else none)
+    |>.insertSome "fromRemoteCache" (if self.fromRemoteCache then some true else none)
 
 public instance : ToJson BuildMetadata := ⟨BuildMetadata.toJson⟩
 
@@ -133,7 +139,8 @@ public def BuildMetadata.fromJsonObject? (obj : JsonObject) : Except String Buil
   -- A record that does not parse is no record: the trace still describes its outputs
   let remote? : Option RemoteExec.Record := (obj.get? "remote").toOption.join
   let fromArchive ← obj.getD "fromArchive" false
-  return {depHash, inputs, outputs?, log, synthetic, localHash?, remote?, fromArchive}
+  let fromRemoteCache ← obj.getD "fromRemoteCache" false
+  return {depHash, inputs, outputs?, log, synthetic, localHash?, remote?, fromArchive, fromRemoteCache}
 
 public protected def BuildMetadata.fromJson? (json : Json) : Except String BuildMetadata := do
   match json with
@@ -164,9 +171,10 @@ public def BuildMetadata.parse (contents : String) : Except String BuildMetadata
 /-- Construct build metadata from a cached input-to-output mapping and the build log stored with it. -/
 public def BuildMetadata.ofFetch
   (inputHash : Hash) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
-  (remote? : Option RemoteExec.Record := none) (fromArchive := false)
+  (remote? : Option RemoteExec.Record := none) (fromArchive := false) (fromRemoteCache := false)
 : BuildMetadata :=
-  {depHash := inputHash, outputs? := outputs, synthetic := true, inputs := #[], log, localHash?, remote?, fromArchive}
+  {depHash := inputHash, outputs? := outputs, synthetic := true, inputs := #[], log, localHash?, remote?,
+    fromArchive, fromRemoteCache}
 
 partial def serializeInputs (inputs : Array BuildTrace) : Array (String × Json) :=
   inputs.foldl (init := {}) fun r trace =>
@@ -216,6 +224,114 @@ public def SavedTrace.fromArchive : SavedTrace → Bool
 | .ok data => data.fromArchive
 | _ => false
 
+/-- Whether this tree's trace records a checked shared-cache restore (`BuildMetadata.fromRemoteCache`). -/
+public def SavedTrace.fromRemoteCache : SavedTrace → Bool
+| .ok data => data.fromRemoteCache && !data.fromArchive
+| _ => false
+
+/--
+The text of the trace file `traceFile` without the shared-cache mark (`BuildMetadata.fromRemoteCache`), or `none` when
+it has no mark. Its other fields stay as they are, so a trace that leantar wrote keeps leantar's shape. A file that is no
+JSON object has no mark, and neither does one that cannot be read: a build cannot read it either (`readTraceFile`). A
+text that holds neither the mark's name nor a `\u` escape, the only other way a JSON key can spell that name, is not
+parsed.
+-/
+def unmarkedTraceText? (traceFile : FilePath) : BaseIO (Option String) := do
+  let .ok contents ← (IO.FS.readFile traceFile).toBaseIO | return none
+  unless contents.contains "fromRemoteCache" || contents.contains "\\u" do return none
+  let .ok trace@(.obj kvs) := Json.parse contents | return none
+  unless (trace.getObjVal? "fromRemoteCache").isOk do return none
+  return some (Json.obj (kvs.erase "fromRemoteCache")).pretty
+
+/--
+Replaces the trace file `traceFile` with a new file of the text `text` (`writeFileAtomic`), so another name of the old
+file, a hard link or the target of a symbolic link, keeps its bytes; the trace's directory must take the new file. The
+new file gets the old one's mode where the file system keeps modes.
+-/
+def replaceTraceFile (traceFile : FilePath) (text : String) : IO Unit := do
+  let mode? ← Lean.ModuleUsage.fileMode traceFile
+  writeFileAtomic traceFile text
+  -- Only a file system that keeps no modes refuses the mode of a file this process just made.
+  if let some mode := mode? then discard <| (IO.Prim.setAccessRights traceFile mode).toBaseIO
+
+/--
+Removes the shared-cache mark from the trace file `traceFile` (`unmarkedTraceText?`, `replaceTraceFile`), as an unpack
+does: no read of this build checked those outputs in the shared cache. An error is thrown when a marked trace cannot be
+replaced.
+-/
+public def removeRemoteCacheMark (traceFile : FilePath) : IO Unit := do
+  if let some text ← unmarkedTraceText? traceFile then replaceTraceFile traceFile text
+
+/--
+Removes the shared-cache mark from each trace under `root` (`unmarkedTraceText?`, `replaceTraceFile`), as an unpack does
+for the tree it unpacked: every `.trace` entry, in any letter case, that is a regular file or a link to one. The walk
+enters no linked directory, whose content an archive cannot write. A directory gets its user's read and search
+permission only when it lacks them, and its user's write permission only when it lacks it and holds a marked trace, each
+until its entries are done; then it gets its mode back. A set-group-ID directory whose group this user is not in loses
+that bit if the walk changes its mode, as `chmod` then clears it. A trace that was there before the unpack loses its
+mark too, which only makes a later build check it again. A marked trace that cannot be replaced is removed, with a
+warning, so that no build reads its mark and its module is checked or built again. An entry whose name or metadata
+cannot be read stays as it is, as a build cannot read it as a trace either. Logs each directory it cannot read or
+resolve and each marked trace it can neither replace nor remove, which keeps its mark, and returns whether there was
+none. An error is thrown when a directory cannot get its mode back.
+-/
+public partial def removeRemoteCacheMarksUnder (root : FilePath) : LogIO Bool := do
+  let resolved? ← if System.Platform.isWindows then some <$> IO.FS.realPath root else pure none
+  go root resolved?
+where
+  go (dir : FilePath) (resolvedDir? : Option FilePath) : LogIO Bool := do
+    let mode? ← Lean.ModuleUsage.fileMode dir
+    -- The user permission bits the walk gave `dir`; a ref, as the `finally` below sees no later `let mut` value
+    let added ← IO.mkRef (0 : UInt32)
+    let grant (bits : UInt32) : BaseIO Unit := do
+      let some mode := mode? | return
+      let now := mode ||| (← added.get)
+      if now &&& bits == bits then return
+      if (← (IO.Prim.setAccessRights dir (now ||| bits)).toBaseIO) matches .ok _ then added.modify (· ||| bits)
+    grant 0o500
+    try
+      let entries ← match ← dir.readDir.toBaseIO with
+        | .ok entries => pure entries
+        | .error e => do
+          logError s!"{dir}: could not read the directory to remove shared-cache marks: {e}"
+          return false
+      let mut stripped := true
+      for entry in entries do
+        let path := entry.path
+        match ← path.symlinkMetadata.toBaseIO with
+        | .ok {type := .dir, ..} =>
+          -- On Windows `symlinkMetadata` follows links. Check the resolved child against its parent.
+          let mut resolved? := none
+          if let some parent := resolvedDir? then
+            match ← (IO.FS.realPath path).toBaseIO with
+            | .ok resolved =>
+              unless resolved == parent / entry.fileName do continue
+              resolved? := some resolved
+            | .error e =>
+              logError s!"{path}: could not resolve the directory to remove shared-cache marks: {e}"
+              stripped := false
+              continue
+          unless (← go path resolved?) do stripped := false
+        | .ok md@{type := .file, ..} | .ok md@{type := .symlink, ..} =>
+          unless path.extension.map (·.toLower) == some "trace" do continue
+          -- A link to anything but a regular file is no trace a build reads; reading a FIFO would block.
+          if md.type matches .symlink then
+            unless (← path.metadata.toBaseIO) matches .ok {type := .file, ..} do continue
+          let some text ← unmarkedTraceText? path | continue
+          grant 0o200
+          if let .error e ← (replaceTraceFile path text).toBaseIO then
+            if let .error e' ← (IO.FS.removeFile path).toBaseIO then
+              logError <| s!"{path}: could remove neither the shared-cache mark nor the trace: {e'}\n" ++
+                s!"replacing the trace with a new file failed: {e}"
+              stripped := false
+            else
+              logWarning s!"{path}: removed the trace, as its shared-cache mark could not be removed: {e}"
+        | _ => pure ()
+      return stripped
+    finally
+      if let some mode := mode? then
+        if (← added.get) != 0 then IO.Prim.setAccessRights dir mode
+
 /--
 Try to read data from a trace file.
 Logs if the read failed or the contents where invalid.
@@ -251,15 +367,14 @@ def BuildMetadata.replayCached (data : BuildMetadata) : JobM Unit := do
     data.log.replay
 
 /--
-Write a trace file containing metadata on an artifact fetched from a cache,
-including the log of its build stored in the cache (and the cache entry's service record and archive mark), and replay
-that log.
+Write a trace for fetched outputs and replay their build log. The trace keeps the cache entry's service record
+and archive mark, or records a checked shared-cache restore with `fromRemoteCache`.
 -/
 public def writeFetchTrace
   (path : FilePath) (inputHash : Hash) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
-  (remote? : Option RemoteExec.Record := none) (fromArchive := false)
+  (remote? : Option RemoteExec.Record := none) (fromArchive := false) (fromRemoteCache := false)
 : JobM Unit := do
-  let data := BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive
+  let data := BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive fromRemoteCache
   data.writeFile path
   data.replayCached
 
@@ -1368,8 +1483,9 @@ public class ResolveOutputs (α : Type) where
 /--
 Outputs found in the Lake cache (`getArtifacts?`), with the log of the build that produced them, the
 service record of the trace or cache entry that named them (`BuildMetadata.remote?`, `CacheOutput.remote?`),
-whether that trace or entry has the archive mark (`BuildMetadata.fromArchive`,
-`CacheOutput.fromArchive`), and whether the shared remote cache's mapping named them (`readRemoteOutputs?`).
+whether that trace or entry has the archive mark (`BuildMetadata.fromArchive`, `CacheOutput.fromArchive`),
+whether this build read the shared mapping (`fromRemoteCache`), and whether the saved trace records an earlier
+checked shared-cache restore (`fromRemoteRestore`, `BuildMetadata.fromRemoteCache`).
 
 **For internal use only.**
 -/
@@ -1379,6 +1495,7 @@ public structure CacheHit (α : Type) where
   remote? : Option RemoteExec.Record := none
   fromArchive : Bool := false
   fromRemoteCache : Bool := false
+  fromRemoteRestore : Bool := false
 
 open ResolveOutputs in
 /--
@@ -1388,12 +1505,14 @@ stored in the cached input-to-content mapping, along with the build log stored w
 A local mapping that cannot be used (e.g., its artifacts were pruned from the cache) does not hide
 the shared remote cache: the remote mapping is then read (see `readRemoteOutputs?`, which reads
 nothing unless `LAKE_REMOTE_CACHE` names a service) and replaces the local one.
+With `localRead := false`, skip the local mapping and read the shared mapping directly; this lets a caller retry
+an entry it cannot accept without removing another process's local mapping.
 
 **For internal use only.**
 -/
-@[specialize] def getArtifactsUsingCache?
+@[specialize] public def getArtifactsUsingCache?
   [ResolveOutputs α] (inputHash : Hash) (pkg : Package) (target : String) (srcHash? : Option Hash)
-  (remoteRead := true)
+  (remoteRead := true) (localRead := true)
 : JobM (Option (CacheHit α)) := do
   let reportIssue (e : Log.Pos) : JobM Unit := do
     let log ← takeLogFrom e
@@ -1415,16 +1534,19 @@ nothing unless `LAKE_REMOTE_CACHE` names a service) and replaces the local one.
       reportIssue e
       return none
   let cache ← getLakeCache
-  let local? ← try cache.readOutputs? pkg.cacheScope inputHash catch e =>
-    reportIssue e
-    pure none
+  let local? ← if localRead then
+    try cache.readOutputs? pkg.cacheScope inputHash catch e =>
+      reportIssue e
+      pure none
+  else pure none
   if let some out := local? then
     if let some a ← resolve out false then
       return some a
   unless remoteRead do return none
   -- A local mapping file that exists but cannot be used (it does not parse, or its artifacts are
-  -- gone) is replaced by the remote one, so that it does not hide the remote cache again
-  let hadLocal ← (cache.outputsFile pkg.cacheScope inputHash).pathExists
+  -- gone) is replaced by the remote one, so that it does not hide the remote cache again. A caller
+  -- that skipped the local mapping (`localRead := false`) refused a usable one, which stays.
+  let hadLocal ← if localRead then (cache.outputsFile pkg.cacheScope inputHash).pathExists else pure false
   let out? ← readRemoteOutputs? inputHash pkg target srcHash? (replace := hadLocal)
   -- The read gave this job's worker up and may have taken seconds, in which another job's
   -- failure can have ended the build (`--fail-fast`)
@@ -1468,8 +1590,8 @@ open ResolveOutputs in
 /--
 Retrieve artifacts from the Lake cache using the outputs stored in either
 the saved trace file or in the cached input-to-content mapping,
-along with the build log, service record and archive mark stored with them. With `remoteRead := false`, the shared
-remote cache is not read (see `getArtifactsUsingCache?`).
+along with their build log, service record, archive mark and any shared-cache mark on the saved trace.
+With `remoteRead := false`, the shared cache is not read (see `getArtifactsUsingCache?`).
 
 **For internal use only.**
 -/
@@ -1479,7 +1601,13 @@ remote cache is not read (see `getArtifactsUsingCache?`).
 : JobM (Option (CacheHit α)) := do
   if let some a ← getArtifactsUsingTrace? inputHash savedTrace pkg then
     let fromArchive := savedTrace.fromArchive
-    return some {arts := a, log := savedTrace.log, remote? := savedTrace.remote?, fromArchive}
+    return some {
+      arts := a
+      log := savedTrace.log
+      remote? := savedTrace.remote?
+      fromArchive := fromArchive
+      fromRemoteRestore := savedTrace.fromRemoteCache
+    }
   getArtifactsUsingCache? inputHash pkg target srcHash? remoteRead
 
 /-- **For internal use only.** -/
@@ -1741,6 +1869,10 @@ If `platformIndependent := true`, the artifact will be included in
 platform-independent caches.
 
 If `remoteRead := false`, the shared remote cache is not read (see `getArtifacts?`).
+
+Outside service mode (`LAKE_REMOTE_EXEC` unset), a saved trace or a cache entry that carries a service record is an
+output of service mode, which this route never takes: such a trace counts as missing, and after such an entry only the
+shared remote cache is read (`localRead := false`). An entry with no record restores as before.
 -/
 public def buildArtifactUnlessUpToDate
   (file : FilePath) (build : JobM PUnit)
@@ -1751,13 +1883,19 @@ public def buildArtifactUnlessUpToDate
   let builtHere ← trackBuilds
   let depTrace ← getTrace
   let traceFile := FilePath.mk <| file.toString ++ ".trace"
-  let savedTrace ← readTraceFile traceFile
+  let plainRoute := (← getLakeEnv).remoteExec?.isNone
+  let savedTrace ← do
+    let t ← readTraceFile traceFile
+    pure (if plainRoute && t.remote?.isSome then SavedTrace.missing else t)
   if let some pkg ← getCurrPackage? then
     let inputHash := depTrace.hash
     let fetchArt? restore := do
       let target ← currentRemoteCacheTarget
       let some (hit : CacheHit (XArtifact exe)) ←
           getArtifacts? inputHash savedTrace pkg target none remoteRead
+        | return none
+      let some hit ← if !plainRoute || hit.remote?.isNone then pure (some hit) else
+          getArtifactsUsingCache? (α := XArtifact exe) inputHash pkg target none remoteRead (localRead := false)
         | return none
       let art := hit.arts
       unless (← savedTrace.replayCachedIfUpToDate inputHash) do
@@ -1867,6 +2005,35 @@ public def SavedTrace.fileUpToDate (self : SavedTrace) (inputHash : Hash) (file 
   let .ok data := self | return false
   unless data.depHash == inputHash do return false
   self.describesFile file
+
+/--
+**For internal use only.**
+Restores `file`, a native artifact of service mode, under `inputHash`, the plain route's key of the artifact, as
+`buildArtifactUnlessUpToDate` restores it with `restore := true` (`getArtifacts?`): from the cache entry that a saved
+trace up to date with that key names, else from the local mapping, or else from the shared remote cache, with that
+route's checks. A build outside service mode writes no service record of its own, so a trace or an entry with one under
+that key is an output of service mode: Lake skips such a trace, and after such an entry reads the shared remote cache
+alone (`localRead := false`). A trace that is not up to date, or has a service record, is written again, with the
+shared-cache mark (`BuildMetadata.fromRemoteCache`) when the mapping came from the shared remote cache. Returns the
+artifact and whether its mapping came from the shared remote cache.
+-/
+public def restorePlainNative?
+  (pkg : Package) (inputHash : Hash) (savedTrace : SavedTrace) (file traceFile : FilePath)
+: JobM (Option (Artifact × Bool)) := do
+  unless (← pkg.isArtifactCacheReadable) do return none
+  let target ← currentRemoteCacheTarget
+  let some (hit : CacheHit (XArtifact false)) ←
+      if savedTrace.remote?.isNone then getArtifacts? inputHash savedTrace pkg target none
+      else getArtifactsUsingCache? inputHash pkg target none
+    | return none
+  let some hit ← if hit.remote?.isNone then pure (some hit) else
+      getArtifactsUsingCache? (α := XArtifact false) inputHash pkg target none (localRead := false)
+    | return none
+  let replayed ← if savedTrace.remote?.isNone then savedTrace.replayCachedIfUpToDate inputHash else pure false
+  unless replayed do
+    removeFileIfExists file
+    writeFetchTrace traceFile inputHash (toJson hit.arts.descr) hit.log (fromRemoteCache := hit.fromRemoteCache)
+  return some (← restoreArtifact file hit.arts, hit.fromRemoteCache)
 
 /--
 **For internal use only.**
