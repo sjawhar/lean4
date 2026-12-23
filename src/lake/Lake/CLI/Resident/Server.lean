@@ -119,6 +119,8 @@ inductive ExitReason where
   | configImport
   /-- A build's load made the process's imports of that environment more than one (`Server.serveBuild`). -/
   | configImports
+  /-- `serve` threw once the process was admitted (`Server.acceptLoop` or the writes before it). -/
+  | failed
 
 /-- The idle log's `reason` for an exit of this reason. -/
 def ExitReason.name : ExitReason → String
@@ -131,6 +133,26 @@ def ExitReason.name : ExitReason → String
   | .stores => "stores"
   | .configImport => "configImport"
   | .configImports => "configImports"
+  | .failed => "failed"
+
+/-- Whether a decision for this reason ends the process only once its clients have their answers
+(`Server.exitOnceAnswered`): a build that runs finishes, and a client that waits for the turn gets `mismatch exiting`.
+The decision can come while a build runs or frees what it held, which keeps its backstops: `markFreeing` still moves
+the phase, and `exitIfOrphaned` still reads the build's client. -/
+def ExitReason.waitsForAnswers : ExitReason → Bool
+  | .cap | .configImports | .failed => true
+  | _ => false
+
+/-- Where the process is in its exit. -/
+inductive ExitState where
+  | none
+  /-- Asked for at a build's end (`Server.requestExit`): the process exits once no client is served, where `exitIfDue`
+  decides it with this reason. `greet` refuses new builds; a client already welcomed still gets its build. -/
+  | asked (reason : ExitReason) (detail : String)
+  /-- Decided, with its line in the idle log (`Server.decideExit`): no build is admitted and no record is written. A
+  decision that waits for answers (`ExitReason.waitsForAnswers`) ends the process once no client is served; the path
+  that took any other ends it itself. -/
+  | decided (reason : ExitReason)
 
 /-- Where the process is in its builds. -/
 inductive Phase where
@@ -151,26 +173,22 @@ structure Status where
   completedClients : Nat := 0
   /-- The last driver's return, by the monotonic clock in milliseconds; admission before the first build. -/
   idleSince : Nat
-  /-- Why the process exits once no client is served, where an end of a build decided it: the first decision's
-  reason and detail for the idle log (`logExit`). -/
-  exitWhy? : Option (ExitReason × String) := none
-  /-- Set under this lock once an exit is decided: no later build is admitted and no record write follows,
-  since `shutdown` removes the record outside this lock. -/
-  exiting : Bool := false
-  /-- Set under this lock once an exit's decision is in the idle log (`Server.logExit`): the idle deadline then logs no
-  decision of its own. -/
-  exitLogged : Bool := false
-  /-- Whether the client of the build that runs is connected; `none` between builds, and from the exit's decision at the
-  cap on (`endBuild`), when the one client counted can be one that waits for its `mismatch` frame. -/
+  /-- The process's exit: none, asked for or decided (`ExitState`). Only `Server.decideExit` decides it, and only
+  `Server.requestExit` asks for it. -/
+  exit : ExitState := .none
+  /-- Whether the client of the build that runs or frees what it held is connected, until that build's `endBuild` ends
+  (`markIdle`, or the decision at the cap); it is cleared in that build's turn, before another build can set its own.
+  `none` between builds, and from a decision that does not wait for answers on (`decideExit`). -/
   clientAlive? : Option (IO.Ref Bool) := none
   /-- The build clients that wait for the turn, each from its first failed try (`awaitTurn`) to the step that sets
   `building` for it (`handle`). Only the hash reads it (`holdsHash`): idle, exit and `clients` do not. -/
   waiting : Nat := 0
   /-- The builds that the process has admitted (`handle`), the one that runs included. -/
   builds : Nat := 0
-  /-- Set under this lock, with `exiting`, once the keep of the build that reached the cap (`Server.buildCap`) has
-  ended: the process exits once no client is served (`exitAtCap`). -/
-  capped : Bool := false
+
+/-- Whether the process's exit is decided: no later build is admitted and no record write follows, since `shutdown`
+removes the record outside the status lock. -/
+def Status.decided (s : Status) : Bool := s.exit matches .decided _
 
 /-- Whether the hash waits before its next piece (`beforeHashPiece`): a build runs or frees what it held, or a build
 client waits for the turn, so that the hash reads no piece between a build and the one queued behind it. -/
@@ -279,8 +297,11 @@ structure Server where
   /-- `LAKE_RESIDENT_IDLE_LOG`. -/
   idleLog? : Option FilePath
   /-- `LAKE_RESIDENT_HOLD_EXIT` of the environment of the build that the process applied last (`applyRequest`): an exit
-  that `exitIfDue` decides waits once it is logged until the file exists. -/
+  that `exitIfDue` or the idle deadline (`idleLoop`) decides waits once it is logged until the file exists. -/
   holdExit : IO.Ref (Option FilePath)
+  /-- `LAKE_RESIDENT_FAIL_ACCEPT` of the environment of the build that the process applied last (`applyRequest`):
+  `acceptLoop` throws after an accepted connection where the file exists. -/
+  failAccept : IO.Ref (Option FilePath)
   /-- `LAKE_RESIDENT_MAX_BUILDS`: the builds that the process serves before it exits at the end of the last one's
   keep. -/
   buildCap : Nat
@@ -332,7 +353,7 @@ def Server.setStatus [Monad m] [MonadLiftT (ST IO.RealWorld) m] [MonadLiftT Base
     Std.AtomicT Status m Unit := do
   let prev ← get
   set s
-  unless s.exiting || s.recordState == prev.recordState do
+  unless s.decided || s.recordState == prev.recordState do
     discard <| (st.writeRecord s).toBaseIO
 
 /-- The identities of `paths`. -/
@@ -360,87 +381,101 @@ def Server.changed? (st : Server) (idle := false) : BaseIO (Option String) := do
   if idle && e.phase == "retiring" then return some "a client retires it"
   return none
 
-/-- Ends the resident process between builds, or before its admission: removes its files (the
-record first, so that its shell writes no exit status) and its secret, and exits. Its pod entry stays
-for the client that proves its exit. -/
+/-- Ends the resident process once no client is served (between builds, or after the answers of an exit decided at the
+cap, after a second import or on a failure of `serve`), during a build whose client has gone on `SIGTERM`, or before
+its admission: removes its files (the record first, so that its shell writes no exit status) and its secret, and
+exits. Its pod entry stays for the client that proves its exit. -/
 public def shutdown (pfx : FilePath) (id : String) : IO α := do
   removeFiles pfx
   removeSecret id
   IO.Process.forceExit 0
 
-/-- Waits until `file` exists: the hold of a test setting. -/
-def holdUntil (file : FilePath) : BaseIO Unit := do
+/-- Waits until `file` exists, for at most `maxMs?` milliseconds where given: the hold of a test setting. -/
+def holdUntil (file : FilePath) (maxMs? : Option Nat := none) : BaseIO Unit := do
+  let start ← IO.monoMsNow
   repeat
     if ← file.pathExists then break
+    if let some maxMs := maxMs? then
+      if (← IO.monoMsNow) - start ≥ maxMs then break
     IO.sleep 10
 
-/-- Appends an exit's decision to `LAKE_RESIDENT_IDLE_LOG`, where set, and marks it logged (`Status.exitLogged`), under
-the status lock: the origin and period of the idle deadline, the decision's time by the monotonic clock, its `reason`
-(`ExitReason.name`) and, where the reason has one, its `detail`. Each exit that the process decides writes one: `idle`
-(`idleLoop`), `cap` (`endBuild`), `orphaned` (`exitIfOrphaned`), and those of `exitIfDue`: `memory`, `sigterm` and
-`changed` (the detail names the change, `changed?`), or the end of a build's (`Status.exitWhy?`): `changed`, `memory`,
-`stores`, `configImport` or `configImports`. -/
-def Server.logExit [Monad m] [MonadLiftT (ST IO.RealWorld) m] [MonadLiftT BaseIO m] (st : Server) (reason : ExitReason)
-    (origin now : Nat) (detail := "") : Std.AtomicT Status m Unit := do
-  modify fun s => {s with exitLogged := true}
+/-- The bound of the hold of an idle exit (`idleLoop`): the idle deadline must not leave a process waiting for a test
+file for ever. -/
+def idleHoldMs : Nat := 30000
+
+/-- Appends an exit's decision to `LAKE_RESIDENT_IDLE_LOG`, where set: the origin and period of the idle deadline, the
+decision's time by the monotonic clock, its `reason` (`ExitReason`) and, where the reason has one, its `detail`. -/
+def Server.logExit (st : Server) (reason : ExitReason) (origin now : Nat) (detail := "") : BaseIO Unit := do
   if let some log := st.idleLog? then
     appendLogLine log <| Json.mkObj <| [("pid", toJson st.pid), ("startTime", toJson st.startTime),
       ("originMs", toJson origin), ("periodMs", toJson st.idleMs), ("decidedAtMs", toJson now),
       ("reason", Json.str reason.name)] ++ (if detail.isEmpty then [] else [("detail", Json.str detail)])
 
-/-- Exits for non-idle causes once no client is served (`clients`): marks `exiting` and logs its decision (`logExit`)
-under the status, then, after releasing that lock, waits for the hold of the build that the process applied last
-(`holdExit`) and joins the background task, whose record notification takes the lock too. That join has no bound: where
-the task does not stop, the idle deadline ends the process (`idleLoop`). -/
+/-- Decides the process's exit, in the caller's hold of the status lock, where none is decided yet: sets `exit` to
+`decided reason`, appends the decision to the idle log (`logExit`) and wakes `idleChanged`. Returns whether it decided;
+where an exit is decided already it changes nothing, so the idle log holds one decision of each process. A caller sets
+any field of its own before the call: a status that it read before would erase the decision. -/
+def Server.decideExit [Monad m] [MonadLiftT (ST IO.RealWorld) m] [MonadLiftT BaseIO m] (st : Server)
+    (reason : ExitReason) (detail := "") : Std.AtomicT Status m Bool := do
+  let s ← get
+  if s.decided then return false
+  set {s with exit := .decided reason, clientAlive? := if reason.waitsForAnswers then s.clientAlive? else none}
+  st.logExit reason s.idleSince (← IO.monoMsNow) detail
+  st.idleChanged.notifyAll
+  return true
+
+/-- Exits once no client is served (`clients`), for the exit that a build's end asked for (`ExitState.asked`), else for
+the pod's memory, `SIGTERM` or a change (`changed?`): decides it (`decideExit`) under the status, then, after releasing
+that lock, waits for the hold of the build that the process applied last (`holdExit`) and joins the background task,
+whose record notification takes the lock too. That join has no bound: where the task does not stop, the idle deadline
+ends the process (`idleLoop`). -/
 def Server.exitIfDue (st : Server) (checkFiles memoryOver : Bool) : IO Unit := do
   let due ← st.status.atomically do
     let s ← get
-    if s.exiting || s.phase != .idle || s.clients > 0 then return false
+    if s.decided || s.phase != .idle || s.clients > 0 then return false
     let why? : Option (ExitReason × String) ← do
-      if s.exitWhy?.isSome then pure s.exitWhy?
+      if let .asked reason detail := s.exit then pure (some (reason, detail))
       else if memoryOver then pure (some (.memory, ""))
       else if ← st.sigterm.isResolved then pure (some (.sigterm, ""))
       else if checkFiles then pure ((← st.changed? (idle := true)).map ((ExitReason.changed, ·)))
       else pure none
     let some (reason, detail) := why? | return false
-    set {s with exiting := true}
-    st.logExit reason s.idleSince (← IO.monoMsNow) detail
-    st.idleChanged.notifyAll
-    return true
+    st.decideExit reason detail
   if due then
     if let some hold ← st.holdExit.get then holdUntil hold
     discard st.reuse.requestStop
     st.reuse.stopBackground
     shutdown st.pfx st.id
 
-/-- Has the process exit once no client is served (`exitIfDue`), for `reason` with `detail` unless an earlier decision
-gave its own. -/
+/-- Has the process exit once no client is served (`exitIfDue`), for `reason` with `detail`, unless an exit is asked
+for or decided already. -/
 def Server.requestExit (st : Server) (reason : ExitReason) (detail := "") : BaseIO Unit :=
   discard <| (show IO Unit from st.status.atomically do
-    modify fun s => {s with exitWhy? := s.exitWhy? <|> some (reason, detail)}).toBaseIO
+    modify fun s => if s.exit matches .none then {s with exit := .asked reason detail} else s).toBaseIO
 
-/-- Exits once the process has reached its cap (`Status.capped`) and no client is served: each build client that
-waited for the turn has had its `mismatch` frame. -/
-def Server.exitAtCap (st : Server) : IO Unit := do
+/-- Exits where a decision that waits for its clients' answers (`ExitReason.waitsForAnswers`) is taken and no client is
+served: each build client that waited for the turn has had its `mismatch` frame. -/
+def Server.exitOnceAnswered (st : Server) : IO Unit := do
   let s ← st.status.atomically get
-  if s.capped && s.clients == 0 then shutdown st.pfx st.id
+  if let .decided reason := s.exit then
+    if reason.waitsForAnswers && s.clients == 0 then shutdown st.pfx st.id
 
 /-- The deadline has its own worker: neither maintenance nor a completed build's cleanup may postpone it.
-Origins only advance, so sleeping to an older deadline is safe; every wake rechecks the status. At the deadline it ends
-the process also where another exit is decided, whose join of the background task need not end (`exitIfDue`); where
-that exit's decision is logged (`Status.exitLogged`), it logs none of its own. -/
+Origins only advance, so sleeping to an older deadline is safe; every wake rechecks the status. An idle exit that it
+decides waits once logged for the hold of the build that the process applied last (`holdExit`), for at most
+`idleHoldMs`. At the deadline it ends the process also where another exit is decided, whose hold, join of the background
+task or clients' answers need not end: that exit's decision is logged, so it logs none of its own and waits for no
+hold. -/
 partial def Server.idleLoop (st : Server) : IO Unit := do
-  let delay ← st.status.atomicallyOnce st.idleChanged
+  let (delay, decided) ← st.status.atomicallyOnce st.idleChanged
     (do return !(← get).protectsIdle)
     (do
-      let s ← get
-      let now ← IO.monoMsNow
-      let delay := idleDelayMs s.idleSince st.idleMs now
-      if delay == 0 then
-        set {s with exiting := true}
-        unless s.exitLogged do st.logExit .idle s.idleSince now
-      return delay)
+      let delay := idleDelayMs (← get).idleSince st.idleMs (← IO.monoMsNow)
+      if delay > 0 then return (delay, false)
+      return (0, ← st.decideExit .idle))
   if delay == 0 then
+    if decided then
+      if let some hold ← st.holdExit.get then holdUntil hold (some idleHoldMs)
     discard st.reuse.requestStop
     shutdown st.pfx st.id
   else
@@ -450,16 +485,16 @@ partial def Server.idleLoop (st : Server) : IO Unit := do
 /-- Exits on `SIGTERM` during a build whose client has gone where no other client is connected: the
 build's client is the only one counted (`clients` counts each build connection from its welcome to its
 end, one that waits in `awaitTurn` too). The process defers `SIGTERM` for the build of a client, and a
-build with no client ends as `lake` ends on the signal; `shutdown` removes the record first and exits. Once the exit at
-the cap is decided, no build's client is read (`Status.clientAlive?`), and the process exits once its clients have
-their answers (`exitAtCap`). -/
+build with no client ends as `lake` ends on the signal; `shutdown` removes the record first and exits. A decision that
+does not wait for answers clears the build's client (`Status.clientAlive?`), and its path ends the process; under one
+that waits for answers, whose line is written, this ends the process with no line of its own. -/
 def Server.exitIfOrphaned (st : Server) : IO Unit :=
   st.status.atomically do
     let s ← get
     unless s.phase != .idle && s.clients == 1 && (← st.sigterm.isResolved) do return
     let some alive := s.clientAlive? | return
     unless ← alive.get do
-      st.logExit .orphaned s.idleSince (← IO.monoMsNow)
+      discard <| st.decideExit .orphaned
       shutdown st.pfx st.id
 
 /-- Reads the pod's memory (`readMemoryInto`) unless a build runs or frees what it held (`Phase`), whose jobs the read
@@ -470,12 +505,12 @@ def Server.readMemory (st : Server) : BaseIO Bool := do
   if (← st.status.atomically get).phase != .idle then return false
   return (← readMemoryInto st.memory st.memorySettings).over
 
-/-- Writes the record in the current phase, under the status lock, unless an exit is decided (`Status.exiting`): the
+/-- Writes the record in the current phase, under the status lock, unless an exit is decided (`Status.decided`): the
 end of the process's first memory read gives the record its reading so (`serve`). -/
 def Server.rewriteRecord (st : Server) : BaseIO Unit :=
   discard <| (show IO Unit from st.status.atomically do
     let s ← get
-    unless s.exiting do st.writeRecord s).toBaseIO
+    unless s.decided do st.writeRecord s).toBaseIO
 
 /-- Fixed 500 ms deadlines for the watch's drain (`Reuse.drain`) and exit checks; every second deadline reads the pod's
 memory where no build runs or frees what it held (`readMemory`). Late work never moves the following deadlines. -/
@@ -551,7 +586,7 @@ def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
   -- A build counts as a client from the step that checks the exit: the idle exit either refuses it here or waits for it
   let part? ← st.status.atomically do
     let s ← get
-    let exiting := s.exiting || s.exitWhy?.isSome || (← st.sigterm.isResolved)
+    let exiting := !(s.exit matches .none) || (← st.sigterm.isResolved)
     let part? := if isBuild && exiting then some "exiting" else part?
     if isBuild && part?.isNone then st.setStatus {s with clients := s.clients + 1}
     return part?
@@ -608,14 +643,15 @@ def envHold? (env : Array (String × String)) (name : String) : Option FilePath 
   (env.find? (·.1 == name)).bind fun (_, path) => if path.isEmpty then none else some (FilePath.mk path)
 
 /-- Makes the process's environment and directory the client's, with `LAKE_RESIDENT_SERVER`, and gives the watch the
-client's drain hold (`Watch.drainHold`) and the process its exit hold (`Server.holdExit`). From here on only the build
-reads the environment: no job of an earlier build runs, the background walk and check have stopped
-(`Reuse.stopBackground`), and the drains of the timer and of a status query, which run beside this, read their hold from
-the watch, as an exit reads its hold from the process. -/
+client's drain hold (`Watch.drainHold`) and the process its exit hold and its accept failure (`Server.holdExit`,
+`Server.failAccept`). From here on only the build reads the environment: no job of an earlier build runs, the
+background walk and check have stopped (`Reuse.stopBackground`), and the drains of the timer and of a status query,
+which run beside this, read their hold from the watch, as an exit and `acceptLoop` read theirs from the process. -/
 def Server.applyRequest (st : Server) (req : BuildRequest) : IO Unit := do
   if let some w := st.reuse.watch? then
     w.drainHold.set (envHold? req.env "LAKE_RESIDENT_WATCH_DRAIN_HOLD")
   st.holdExit.set (envHold? req.env "LAKE_RESIDENT_HOLD_EXIT")
+  st.failAccept.set (envHold? req.env "LAKE_RESIDENT_FAIL_ACCEPT")
   for (name, _) in ← Std.Internal.UV.System.osEnviron do
     unless req.env.any (·.1 == name) do Std.Internal.UV.System.osUnsetenv name
   for (name, value) in req.env do
@@ -1338,12 +1374,11 @@ def Server.endLoad (st : Server) : BaseIO Unit := do
 
 /-- Runs the build: Lake's own `lake build` of the request, on the kept workspace where `check` allows
 it. Returns the exit code of `lake` and whether the build loaded the workspace. The identities that a load's keep
-compares are those from before the driver (`loadBefore`). A load first appends a line to the file of the build's
-`LAKE_RESIDENT_HOLD_LOAD` with `.held` added to its name and waits for that hold (`envHold?`); it drops the kept
-results, which hold the old workspace's objects, and gives the watch the new workspace's directories (`Reuse.onLoad`)
-before the build's first module check. The build's streams are the client's: this thread's Lean streams, and
-descriptors 1 and 2 where `FdRelays.start` relays them, which each way out of the driver restores before the `exit`
-frame, and whose bytes an exit that the build calls gives the client first (`FdRelays.deliver`). -/
+compares are those from before the driver (`loadBefore`). A load drops the kept results, which hold the old workspace's
+objects, and gives the watch the new workspace's directories (`Reuse.onLoad`) before the build's first module check.
+The build's streams are the client's: this thread's Lean streams, and descriptors 1 and 2 where `FdRelays.start` relays
+them, which each way out of the driver restores before the `exit` frame, and whose bytes an exit that the build calls
+gives the client first (`FdRelays.deliver`). -/
 def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32 × Bool) := do
   let loaded ← IO.mkRef false
   -- Before the driver's parse of the command line, whose read of the `--packages` files the load applies
@@ -1355,7 +1390,7 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
       if let some (ws, warnings) := check.kept? then
         for warning in warnings do logWarning warning
         return ws
-      if let some hold := envHold? h.req.env "LAKE_RESIDENT_HOLD_LOAD" then
+      if let some hold ← envPath? "LAKE_RESIDENT_HOLD_LOAD" then
         appendLogLine (hold.addExtension "held") (Json.mkObj [("pid", toJson st.pid)])
         holdUntil hold
       st.kept.set none
@@ -1385,16 +1420,16 @@ def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32
 
 /-- Moves the process to `freeing` at the end of a build, before its `exit` frame: takes the identities of the
 watched files as the build left them, so that an edit during the freeing ends the process at its next build
-(`changed?`), and has a build that comes from then on wait for the turn silently (`awaitTurn`). -/
+(`changed?`), and has a build that comes from then on wait for the turn silently (`awaitTurn`). Under a decided exit
+it moves the phase too, so that once the build's client has completed the idle deadline can end a process whose
+`endBuild` does not end (`protectsIdle`), and writes no record. -/
 def Server.markFreeing (st : Server) : BaseIO Unit := do
   st.watched.set (← snapshot st.watchedFiles)
   st.status.atomically do
-    let s ← get
-    if s.exiting then return
-    let s := {s with phase := .freeing}
+    let s := {(← get) with phase := .freeing}
     set s
     -- The origin must be readable even if cleanup never finishes.
-    discard <| (st.writeRecord s).toBaseIO
+    unless s.decided do discard <| (st.writeRecord s).toBaseIO
 
 /--
 The SHA-256 of the Lake build's file `f`, given only where the file's identity just before the open and
@@ -1425,14 +1460,14 @@ def Server.beforeHashPiece (st : Server) : IO Unit := do
       unless (← st.status.atomically get).holdsHash do break
   st.hash.atomically (modify fun h => {h with state := .running, pieces := h.pieces + 1})
 
-/-- Publishes the hash's digests and writes them to the record where the process is idle and not exiting; whether it
-wrote. Its caller holds the turn, so no build writes the record meanwhile; it holds the status, so that no exit removes
-the record under the write, nor before it (`Status.exiting`). -/
+/-- Publishes the hash's digests and writes them to the record where the process is idle and no exit is decided;
+whether it wrote. Its caller holds the turn, so no build writes the record meanwhile; it holds the status, so that no
+exit removes the record under the write, nor before it (`Status.decided`). -/
 def Server.writeDigests (st : Server) (sha256s : Array (Option String)) : IO Bool := do
   st.hash.atomically (modify fun h => {h with sha256s})
   st.status.atomically do
     let s ← get
-    if s.phase != .idle || s.exiting then return false
+    if s.phase != .idle || s.decided then return false
     st.writeRecord s
     return true
 
@@ -1443,7 +1478,7 @@ hash. Once the hash has ended, the digest writer waits for the turn, which a bui
 digests (`writeDigests`); the hash is `done` once that write has finished, `stopped` where it failed.
 -/
 def Server.startHash (st : Server) : BaseIO Unit := st.status.atomically do
-  if (← get).exiting then return
+  if (← get).decided then return
   let start ← st.hash.atomically do
     if (← get).state != .waiting then return false
     modify fun h => {h with state := .running}
@@ -1457,11 +1492,14 @@ def Server.startHash (st : Server) : BaseIO Unit := st.status.atomically do
     st.hash.atomically (modify fun h => {h with state := if written matches .ok true then .done else .stopped})
 
 /-- Moves the process to `idle` and publishes its record (`Status.recordState`) without moving the build-end origin past
-reply or cleanup. -/
+reply or cleanup. Under a decided exit it only ends the build's client (`Status.clientAlive?`): the one client counted
+next can be one that waits for its `mismatch` frame. -/
 def Server.markIdle (st : Server) : BaseIO Unit := do
   st.status.atomically do
     let s ← get
-    if s.exiting then return
+    if s.decided then
+      set {s with clientAlive? := none}
+      return
     let s := {s with phase := .idle, clientAlive? := none}
     set s
     st.idleChanged.notifyAll
@@ -1504,8 +1542,8 @@ error in place of the client's, and gives the freed pages back to the system (`r
 on this thread too, which ran the build's driver), unless a build that comes stopped the keep. A store that a job of
 the build filled again stays counted: the process then gives no pages back, runs no other build (`serveBuild`) and
 exits once its clients have their answers. Then moves the process back to `idle`. After the keep of the build that
-reached the cap (`Server.buildCap`) it does none of that: it decides the process's exit (`Status.capped`), which then
-publishes nothing more.
+reached the cap (`Server.buildCap`) it does none of that: it decides the process's exit (`decideExit`, `cap`), which
+then publishes nothing more.
 -/
 def Server.endBuild (st : Server) : BaseIO Unit := do
   let held ← st.held.atomically get
@@ -1519,11 +1557,9 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
   let (keptStore?, left) ← IO.wait freeing
   st.held.atomically (set ({stores := left, keptStore?} : HeldState))
   let cap ← st.status.atomically do
-    let s ← get
-    unless s.builds ≥ st.buildCap && !s.exiting do return false
-    set {s with exiting := true, capped := true, clientAlive? := none}
-    st.logExit .cap s.idleSince (← IO.monoMsNow)
-    st.idleChanged.notifyAll
+    unless (← get).builds ≥ st.buildCap do return false
+    unless ← st.decideExit .cap do return false
+    modify fun s => {s with clientAlive? := none}
     return true
   if cap then
     discard st.reuse.requestStop
@@ -1536,11 +1572,11 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
   if !left.isEmpty then st.requestExit .stores s!"{left.size} stores refilled after their drop"
   else if !stopped then releasePoolMemory
   st.markIdle
-  unless (← st.status.atomically get).exiting do
+  unless (← st.status.atomically get).decided do
     st.reuse.startBackground (resetProcessState st.stderr) releasePoolMemory do
       discard <| (show IO Unit from st.status.atomically do
         let s : Status ← get
-        if s.phase == .idle && !s.exiting then st.writeRecord s).toBaseIO
+        if s.phase == .idle && !s.decided then st.writeRecord s).toBaseIO
 
 /--
 What `lake resident status` reports of `held`: how many jobs of its stores, of its kept store and of
@@ -1617,7 +1653,8 @@ def Server.reply (st : Server) (conn : Conn) (h : Handled) (result : Except IO.E
 /-- Serves one build, whose turn this connection holds, up to its `exit` frame (`reply`), or up to a
 `mismatch` frame where a change ends the process first, or where the build's load could import Lake's
 configuration environment again (`importsAgain`, part `configImport`): the client then sends the build
-to a fresh process. -/
+to a fresh process. A load that left the process's imports at more than one decides its exit (`configImports`), which
+waits for its clients' answers. -/
 def Server.serveBuild (st : Server) (conn : Conn) (req : BuildRequest) (generation : Nat) : IO Unit := do
   -- No build runs on stores that an earlier build's `endBuild` could not empty
   unless (← st.held.atomically get).stores.isEmpty do
@@ -1640,8 +1677,9 @@ def Server.serveBuild (st : Server) (conn : Conn) (req : BuildRequest) (generati
   let result ← (show IO (UInt32 × Bool) from do st.runBuild h (← IO.ofExcept check)).toBaseIO
   st.reply conn h result
   -- A load that imported twice, a first load's two imports arrays or a missed handover: the process
-  -- holds no copy of the imported files past this build
-  if (← importEnvMissCount) > 1 then st.requestExit .configImports s!"{← importEnvMissCount} imports"
+  -- holds no copy of the imported files past this build, and builds for no client that waits for the turn
+  if (← importEnvMissCount) > 1 then
+    discard <| st.status.atomically (st.decideExit .configImports s!"{← importEnvMissCount} imports")
 
 /-- Ends a build client's service, including its queued or completed count, with the record's state that follows
 (`Status.recordState`). -/
@@ -1674,7 +1712,7 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
         if st.turnDelayMs > 0 then IO.sleep st.turnDelayMs.toUInt32
         let admitted ← st.status.atomically do
           let s ← get
-          if s.exiting then return false
+          if s.decided then return false
           let prev ← handler.swap HandlerState.serving
           set {s with
             phase := .building, builds := s.builds + 1
@@ -1694,7 +1732,8 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
               st.idleChanged.notifyAll
             st.endBuild
         else
-          -- An exit is decided, which a welcomed client can meet only at the cap: it starts a new process
+          -- A decision that waits for its clients' answers (`ExitReason.waitsForAnswers`): this client starts a new
+          -- process
           conn.send (st.mismatch "exiting")
       finally
         st.turn.unlock
@@ -1702,15 +1741,19 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
     finally
       st.leave (← handler.get)
   | _ => pure ()
-  st.exitAtCap
+  st.exitOnceAnswered
   -- A build that ends with `AnonPages` at the share: the process exits once its clients have their answers
   if ← st.readMemory then st.requestExit .memory
   st.exitIfDue (checkFiles := false) (memoryOver := false)
 
-/-- Accepts each connection, served on a thread of its own. -/
+/-- Accepts each connection, served on a thread of its own. Where the file that `LAKE_RESIDENT_FAIL_ACCEPT` of the
+build applied last names exists (`failAccept`), it throws after an accepted connection instead, as a failure of the
+listener would (`serve`'s catch). -/
 partial def Server.acceptLoop (st : Server) (listener : TCP.Socket) : IO Unit := do
   let accepted ← listener.accept
   if let some (.ok socket) ← IO.wait accepted.result? then
+    if let some file ← st.failAccept.get then
+      if ← file.pathExists then throw <| IO.userError s!"LAKE_RESIDENT_FAIL_ACCEPT: {file} exists"
     discard <| IO.asTask (prio := .dedicated) (st.handle socket)
   st.acceptLoop listener
 
@@ -1718,25 +1761,34 @@ partial def Server.acceptLoop (st : Server) (listener : TCP.Socket) : IO Unit :=
 client that admitted it just before the deadline. -/
 def admissionGraceMs : Nat := 1000
 
+/-- What `startServe` gives `serve` once a client has admitted the process: the server, its listener, its first memory
+read and the admission's time by the monotonic clock. -/
+structure Admitted where
+  st : Server
+  listener : TCP.Socket
+  firstRead : Task MemoryReading
+  now : Nat
+
 /--
-Runs the resident process of id `id`, which a client reserved in the pod registry. It publishes its
+Starts the resident process of id `id`, which a client reserved in the pod registry. It publishes its
 identity in its private record, takes `<id>.lock` and checks the reservation: where it is missing,
 expired or retiring, the process exits without loading. It then listens on a port of `127.0.0.1`,
-writes the cookie and its endpoint, waits until a client admits it, and only then serves builds. It
+writes the cookie and its endpoint, and waits until a client admits it. It
 reads the registry and never writes it or takes `pod.lock`. Its record carries from its first write the
 reading that the memory limit alone gives (`pendingReading`); its first read of `/proc/meminfo` starts once the
-endpoint is written, and its end gives the record that read (`Server.rewriteRecord`).
+endpoint is written, and its end gives the record that read (`Server.rewriteRecord`). Gives the exit code where it ends
+before its first record.
 -/
-public def serve (id : String) (driver : Driver) : IO UInt32 := do
+def startServe (id : String) (driver : Driver) : IO (Except UInt32 Admitted) := do
   let settings ← Settings.read
-  let some dir ← resolveDir settings.dir | return 1
-  let some pdir ← resolvePodRoot | return 1
+  let some dir ← resolveDir settings.dir | return .error 1
+  let some pdir ← resolvePodRoot | return .error 1
   let pfx := filesOf dir id
   if settings.startDelayMs > 0 then IO.sleep settings.startDelayMs.toUInt32
-  let some entry ← readPodRecord? pdir id | return 1
-  unless entry.dir == dir.toString && entry.record == (recordFile pfx).toString do return 1
+  let some entry ← readPodRecord? pdir id | return .error 1
+  unless entry.dir == dir.toString && entry.record == (recordFile pfx).toString do return .error 1
   let pid ← selfPid
-  let some info ← procInfo? pid | return 1
+  let some info ← procInfo? pid | return .error 1
   let me : ProcId := {pid, startTime := info.startTime}
   let memorySettings ← MemorySettings.read
   let memory ← Std.Mutex.new ({reading := ← pendingReading memorySettings, reads := 0, readAtMs := 0, readMs := 0} :
@@ -1765,11 +1817,17 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
   let cookie := hexBytes (← IO.getRandomBytes 32)
   let secretPath := secretFile (← secretRoot) id
   let cookieTmp : FilePath := secretPath.toString ++ ".tmp"
-  -- `writeNew` opens with `O_CREAT | O_EXCL`, which fails where any file or link has the name and follows no link
-  IO.FS.withFile cookieTmp .writeNew fun h => do
+  -- `writeNew` opens with `O_CREAT | O_EXCL`, which fails where any file or link has the name and follows no link: a
+  -- file there that the process did not make stays
+  let h ← IO.FS.Handle.mk cookieTmp .writeNew
+  try
     IO.setAccessRights cookieTmp {user := {read := true, write := true}}
     h.putStr cookie
-  IO.FS.rename cookieTmp secretPath
+    h.flush
+    IO.FS.rename cookieTmp secretPath
+  catch e =>
+    discard <| (IO.FS.removeFile cookieTmp).toBaseIO
+    throw e
   writeRecord pfx ((record port).toJson #[] (← memory.atomically get).reading.toJson)
   let firstRead ← BaseIO.asTask (prio := .dedicated) (readMemoryInto memory memorySettings)
   -- From 2 ms, doubled up to 20 ms: a prompt admission is seen at once, and a long wait looks 50 times a second
@@ -1788,6 +1846,7 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     buildLockOff := ← isBuildLockDisabled
     lakeBuild, hashPieceDelayMs := settings.hashPieceDelayMs, hash := ← Std.Mutex.new {}, sigterm
     turnDelayMs := settings.turnDelayMs, idleLog? := settings.idleLog?, holdExit := ← IO.mkRef none
+    failAccept := ← IO.mkRef none
     buildCap := settings.maxBuilds
     status := ← Std.Mutex.new {idleSince := now}, idleChanged := ← Std.Condvar.new
     turn := ← Std.BaseMutex.new, held := ← Std.Mutex.new {}, kept := ← IO.mkRef none
@@ -1795,13 +1854,35 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     stderr := ← IO.getStderr, keyParts := ← IO.mkRef none
     memorySettings, memory, lockHandle, signalHandler
   }
-  st.watched.set (← snapshot st.watchedFiles)
-  st.writeRecord {idleSince := now}
-  discard <| BaseIO.mapTask (t := firstRead) (prio := .dedicated) fun _ => st.rewriteRecord
-  discard <| IO.mapTask (t := sigterm.result?) fun _ => st.exitIfOrphaned
-  discard <| IO.asTask (prio := .dedicated) (st.timerLoop (now + 500))
-  discard <| IO.asTask (prio := .dedicated) st.idleLoop
-  st.acceptLoop listener
-  return 0
+  return .ok {st, listener, firstRead, now}
+
+/--
+Runs the resident process of id `id` (`startServe`), then serves builds until an exit ends it. A throw before the
+process has a `Server` removes the cookie and leaves the record, so that the start shell
+writes the exit status that the starting client reads. A throw after it decides the process's exit (`failed`), which
+waits for its clients' answers: a build that runs finishes, and the process then ends (`exitOnceAnswered`).
+-/
+public def serve (id : String) (driver : Driver) : IO UInt32 := do
+  let started ← tryCatch (startServe id driver) fun e => do
+    removeSecret id
+    throw e
+  match started with
+  | .error rc => return rc
+  | .ok ⟨st, listener, firstRead, now⟩ =>
+    try
+      st.watched.set (← snapshot st.watchedFiles)
+      st.writeRecord {idleSince := now}
+      discard <| BaseIO.mapTask (t := firstRead) (prio := .dedicated) fun _ => st.rewriteRecord
+      discard <| IO.mapTask (t := st.sigterm.result?) fun _ => st.exitIfOrphaned
+      discard <| IO.asTask (prio := .dedicated) (st.timerLoop (now + 500))
+      discard <| IO.asTask (prio := .dedicated) st.idleLoop
+      st.acceptLoop listener
+    catch e =>
+      if ← st.status.atomically (st.decideExit .failed (toString e)) then
+        discard st.reuse.requestStop
+        st.status.atomicallyOnce st.idleChanged (do return (← get).clients == 0) (pure ())
+        st.exitOnceAnswered
+      throw e
+    return 0
 
 end Lake.Resident

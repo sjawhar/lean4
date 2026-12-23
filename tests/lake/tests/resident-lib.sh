@@ -347,6 +347,9 @@ wait_idle() {
     fail "the record of process $1 does not read idle within 10 s: $(cat "$rec" 2>/dev/null)"
 }
 
+# decided FILE PID: the idle log FILE (LAKE_RESIDENT_IDLE_LOG) holds an exit decision of process PID
+decided() { jq -se --argjson p "$2" 'any(.[]; .pid == $p)' "$1" >/dev/null 2>&1; }
+
 # hash_status: `lake resident status --hash` here, ended after 10 s, which prints one line `hash=<state> pieces=<n>`;
 # sets HASH_STATE and HASH_PIECES, and fails on another output or exit status
 hash_status() {

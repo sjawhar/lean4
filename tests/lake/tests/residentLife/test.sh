@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RESIDENT_LIFE_CASES selects idleDefault, idleSetting, idleOrigin, idleHeldKeep, idleSlowRead, idleSecondBuild,
-# idleWaitingClient, idleSilentSocket, orphanSilentSocket, orphanWaitingClient, stoppedFreeing, stoppedBuilding,
-# stoppedPastWait, recordGoneBuilding, buildCap and buildCapKeep. Without it, the full suite runs.
+# idleWaitingClient, idleSilentSocket, orphanSilentSocket, orphanWaitingClient, failedDuringBuild, stoppedFreeing,
+# stoppedBuilding, stoppedPastWait, recordGoneBuilding, buildCap and buildCapKeep. Without it, the full suite runs.
 if [ "$(wc -w <<<"${RESIDENT_LIFE_CASES:-}")" -gt 1 ]; then
   failed=()
   for c in $RESIDENT_LIFE_CASES; do
@@ -26,7 +26,9 @@ source ../resident-lib.sh
 # `hello`, or whose record is gone, keeps that build while another client waits for its exit), `stoppedPastWait` (a
 # process held in a build and stopped past another client's wait for its exit: that client builds in its own process
 # and prints the line of a fresh Lake that waits for the build lock once),
-# `clientKilled` and `processKilled` (a death during a build),
+# `clientKilled` and `processKilled` (a death during a build), `failedDuringBuild` (a failure of `serve` during a build,
+# `LAKE_RESIDENT_FAIL_ACCEPT`: its client still gets its answer, and the idle deadline or `SIGTERM` with the client gone
+# still ends the process),
 # `starterKilled` (a reservation whose client died before its process was ready: a late process exits without loading,
 # and after the reservation's deadline the next client retires the slot and proves the exit before it admits a new
 # process), `nested` (a build inside a resident build), the build cap (`LAKE_RESIDENT_MAX_BUILDS`, at 3 in its cases):
@@ -585,6 +587,70 @@ case_orphanWaitingClient() {
   test_cmd wait_gone "$pid" 5
 }
 
+# failed_setup PART IDLE: a process that a build with no LAKE_RESIDENT_FAIL_ACCEPT started (FAILED_PID, FAILED_START),
+# with an idle period of IDLE s and its watch `on`, so that a stop cannot release the keep's hold; then a build of
+# `hold` in that same process (FAILED_CLIENT) that sets LAKE_RESIDENT_FAIL_ACCEPT, during which `fail.go` and one
+# status query make `acceptLoop` throw: the process decides `failed`, read from the setting after `applyRequest`, with
+# one line
+failed_setup() {
+  idle_setup "failedDuringBuild-$1" "$2" 1
+  GATES+=("$PWD/fail.go" "$PWD/keep.go")
+  IDLE_ENVS+=("LAKE_RESIDENT_WATCH_HOLD_KEEP=modules:$PWD/keep.go")
+  touch keep.go
+  build "${IDLE_ENVS[@]}" -- P
+  want_exit 0
+  expect_resident "$RB_PID"
+  FAILED_PID=$(builder_of "$RB_PID")
+  FAILED_START=$(proc_start_time "$FAILED_PID")
+  watch_turns_on
+  rm keep.go
+  start_build "${IDLE_ENVS[@]}" "LAKE_RESIDENT_FAIL_ACCEPT=$PWD/fail.go" -- hold
+  FAILED_CLIENT=$RB_PID
+  test_cmd poll 60 test -f started
+  test_exp "$(active_builder)" = "$FAILED_PID"
+  touch fail.go
+  timeout 10 "$LAKE" resident status >/dev/null 2>&1 || true
+  poll 10 decided "$LIFE_DECISIONS" "$FAILED_PID" ||
+    fail "failedDuringBuild: process $FAILED_PID decided no exit within 10 s of a status query with fail.go"
+  failed_one_line
+  test_cmd proc_alive "$FAILED_PID" "$FAILED_START"
+}
+# failed_one_line: the idle log holds one decision of process FAILED_PID, `failed`
+failed_one_line() {
+  local got
+  got=$(jq -c --argjson p "$FAILED_PID" 'select(.pid == $p) | .reason' "$LIFE_DECISIONS")
+  [ "$got" = '"failed"' ] ||
+    fail "failedDuringBuild: process $FAILED_PID must log one decision, failed; its reasons: $(tr '\n' ' ' <<<"$got")"
+}
+
+# A failure of `serve` during a build (LAKE_RESIDENT_FAIL_ACCEPT) decides `failed`, which waits for its clients'
+# answers: the build's client still gets exit 0, and the idle log holds that one decision. That decision keeps both
+# backstops of the build: with the keep held after the `exit` frame, the idle deadline still ends the process; and in a
+# second process, `SIGTERM` with the build's client gone ends it while its `hold` job still runs.
+case_failedDuringBuild() {
+  resident_on || return 0
+  failed_setup idle 5
+  touch go
+  collect "$FAILED_CLIENT"
+  want_exit 0
+  expect_resident "$FAILED_CLIENT"
+  test_exp "$(builder_of "$FAILED_CLIENT")" = "$FAILED_PID"
+  poll 10 not_running "$FAILED_PID" ||
+    fail "failedDuringBuild: process $FAILED_PID, failed with its keep held, still ran 10 s after its build's end"
+  test_exp ! -e keep.go
+  failed_one_line
+  failed_setup orphaned 60
+  kill -TERM "$FAILED_PID"
+  sleep 0.5
+  test_cmd proc_alive "$FAILED_PID" "$FAILED_START"
+  kill -KILL "$FAILED_CLIENT"
+  collect "$FAILED_CLIENT"; want_exit 137
+  poll 5 not_running "$FAILED_PID" ||
+    fail "failedDuringBuild: process $FAILED_PID, failed, still ran 5 s after SIGTERM and its build's client went"
+  test_exp ! -e go
+  failed_one_line
+}
+
 # A process stopped while it frees what a build held, after that build has ended for its client: its record says
 # `building`, its keep is held at `publish` and the workspace's build lock is free. A second client's `hello` gets no
 # answer within 5 s, so that client retires it with no signal; it waits a bounded time (30 s) for its exit, then builds
@@ -1006,7 +1072,7 @@ case_buildCapKeep() {
 
 if [ -n "${RESIDENT_LIFE_CASES:-}" ]; then
   case $RESIDENT_LIFE_CASES in
-    idleDefault|idleSetting|idleOrigin|idleHeldKeep|idleSlowRead|idleSecondBuild|idleWaitingClient|idleSilentSocket|orphanSilentSocket|orphanWaitingClient|stoppedFreeing|stoppedBuilding|stoppedPastWait|recordGoneBuilding|buildCap|buildCapKeep)
+    idleDefault|idleSetting|idleOrigin|idleHeldKeep|idleSlowRead|idleSecondBuild|idleWaitingClient|idleSilentSocket|orphanSilentSocket|orphanWaitingClient|failedDuringBuild|stoppedFreeing|stoppedBuilding|stoppedPastWait|recordGoneBuilding|buildCap|buildCapKeep)
       "case_$RESIDENT_LIFE_CASES" ;;
     *) fail "RESIDENT_LIFE_CASES names no selectable case of this test: $RESIDENT_LIFE_CASES" ;;
   esac
@@ -1041,6 +1107,7 @@ case_idleWaitingClient
 case_idleSilentSocket
 case_orphanSilentSocket
 case_orphanWaitingClient
+case_failedDuringBuild
 case_buildCap
 case_buildCapKeep
 

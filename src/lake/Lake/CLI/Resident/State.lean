@@ -176,7 +176,8 @@ public def exitSites : Array (Name × String) := #[
   (`Lake.finalizeBuild, "`--no-build` with a build needed (3) and a service-only failure (75) call \
     `exitProcess`, which ends the build"),
   (`Lake.cli, "ends the process only with `oneShot`, which the resident process never sets"),
-  (`Lake.Resident.shutdown, "the resident process's own end, between builds or before its admission")
+  (`Lake.Resident.shutdown, "the resident process's own end: once no client is served, during a build whose client \
+    has gone on `SIGTERM`, or before its admission")
 ]
 
 /--
@@ -636,7 +637,7 @@ public def writeSites : Array (Name × WriteClass) := #[
   (`Lake.Resident.appendBytes, .unstamped
     "the log of `LAKE_RESIDENT_WATCH_LOG` and the keep's pending files beside it"),
   (`Lake.Resident.PendingLog.remove, .unstamped "a keep's pending file beside the log of `LAKE_RESIDENT_WATCH_LOG`"),
-  (`Lake.Resident.serve, residentFile)
+  (`Lake.Resident.startServe, residentFile)
 ]
 
 /--
@@ -690,7 +691,7 @@ public def checkOnlySites : Array (Name × CheckOnlyClass) := #[
     "the client copies the server's output to its own stdout and stderr; no facet function runs in the client"),
   (`Lake.Resident.request, .unreachable
     "the client reads its streams' terminal flags for its build frame; no facet function runs in the client"),
-  (`Lake.Resident.serve, .unreachable "the resident command starts the server; no facet starts one"),
+  (`Lake.Resident.startServe, .unreachable "the resident command starts the server; no facet starts one"),
   (`Lake.Resident.watchLogFile?, .unreachable
     "a build and startBackground read the watch log's path, warning on stderr, before the check sets the flag"),
   (`Lake.Resident.withPodLock, .unreachable "resident admission locks the pod registry outside the check"),

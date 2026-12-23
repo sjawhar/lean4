@@ -902,8 +902,6 @@ case_twoArrays() {
   done
 }
 
-# decided FILE PID: the idle log FILE holds an exit decision of process PID
-decided() { jq -se --argjson p "$2" 'any(.[]; .pid == $p)' "$1" >/dev/null 2>&1; }
 # one_decision PID REASON: the idle log DECISIONS holds one exit decision of process PID, whose reason is REASON
 one_decision() {
   local got
@@ -936,38 +934,75 @@ print(int(time.monotonic() * 1000))
 EOF
 }
 # ended_by_deadline PID START: process PID, of start time START, whose first decision in DECISIONS gives the idle
-# deadline's origin and period, ends within 1,000 ms of that deadline (residentLife's bound for its idle cases: origin
-# + 4,000 ms for a 3 s period)
+# deadline's origin and period, ends after that deadline and within 1,000 ms of it
 ended_by_deadline() {
   local gone origin period
   origin=$(jq -s --argjson p "$1" 'map(select(.pid == $p)) | .[0].originMs' "$DECISIONS")
   period=$(jq -s --argjson p "$1" 'map(select(.pid == $p)) | .[0].periodMs' "$DECISIONS")
   gone=$(gone_ms "$1" "$2" $(((period + 5000) / 1000))) ||
     fail "$CASE: process $1, whose exit's path did not end it, still ran 5 s past its idle deadline"
-  [ "$gone" -le $((origin + period + 1000)) ] ||
-    fail "$CASE: process $1 ended at $gone ms, past its idle deadline's origin $origin ms + $period ms + 1000 ms"
+  [ "$gone" -ge $((origin + period)) ] && [ "$gone" -le $((origin + period + 1000)) ] ||
+    fail "$CASE: process $1 ended at $gone ms, not within 1000 ms after its idle deadline, origin $origin ms +" \
+      "$period ms"
 }
 
-# An exit that a build's end decides (its load imports two arrays, as in `twoArrays`) waits once it is logged
-# (LAKE_RESIDENT_HOLD_EXIT, from that build's environment), past the idle deadline of 3 s: the deadline still ends the
-# process, which the exit's path has not ended, by origin + 4,000 ms, and logs no decision of its own, so the idle log
-# holds the build's alone.
+# An exit that a second build asks for (`--update`, which the process hands to a fresh one: `configImport`) waits once
+# it is logged (LAKE_RESIDENT_HOLD_EXIT, from that build's environment), past the idle deadline of 5 s from the first
+# build's end: the deadline still ends the process, which the exit's path has not ended, by origin + 6,000 ms, and logs
+# no decision of its own, so the idle log holds the ask's alone. The second client builds in a new process.
 case_exitDecidedOnce() {
   resident_on || return 0
-  local pid start
+  local envs pid start
   enter exitDecidedOnce
+  DECISIONS=$PWD/decisions.jsonl
+  GATES+=("$PWD/exit.go")
+  envs=(LAKE_RESIDENT_IDLE=5 "LAKE_RESIDENT_IDLE_LOG=$DECISIONS")
+  first "${envs[@]}" -- observe
+  pid=$OLD_BUILDER
+  start=$(proc_start_time "$pid") || fail "$CASE: process $pid ended after its first build"
+  start_build "${envs[@]}" "LAKE_RESIDENT_HOLD_EXIT=$PWD/exit.go" -- --update observe
+  poll 10 decided "$DECISIONS" "$pid" || fail "$CASE: process $pid logged no exit decision within 10 s"
+  ended_by_deadline "$pid" "$start"
+  collect "$RB_PID"
+  want_exit 0
+  handed_over
+  test_exp ! -e exit.go
+  one_decision "$pid" configImport
+}
+
+# A build whose load imports two arrays decides at its end the process's exit (`configImports`), which waits for its
+# clients' answers, while a second client, welcomed during that build, waits for the turn. That client gets
+# `mismatch exiting` and builds in a new process, not in the one that holds the copies of the imported files; it is no
+# `configImport` handover (`handoverImports` null). The process's idle log holds its one decision, `configImports`.
+case_waitingAfterImports() {
+  resident_on || return 0
+  local first second second_out pid
+  enter waitingAfterImports
   dep_info
   plain_dep leanDep plain
   DECISIONS=$PWD/decisions.jsonl
-  GATES+=("$PWD/exit.go")
-  build LAKE_RESIDENT_IDLE=3 "LAKE_RESIDENT_IDLE_LOG=$DECISIONS" "LAKE_RESIDENT_HOLD_EXIT=$PWD/exit.go" -- depInfo
+  start_build "LAKE_RESIDENT_IDLE_LOG=$DECISIONS" -- depInfo hold
+  first=$RB_PID
+  test_cmd poll 60 test -f started
+  pid=$(jq -r --argjson p "$first" 'select(.clientPid == $p and .phase == "start") | .builderPid' "$RLOG")
+  proc_start_time "$pid" >/dev/null || fail "$CASE: process $pid of client $first ended during its build"
+  start_build "LAKE_RESIDENT_IDLE_LOG=$DECISIONS" -- depInfo
+  second=$RB_PID second_out=$RB_OUT
+  test_cmd poll 10 grep -q 'waiting for another Lake process' "$second_out"
+  touch go
+  collect "$first"
   want_exit 0
-  expect_resident "$RB_PID"
-  pid=$(builder_of "$RB_PID")
-  start=$(proc_start_time "$pid") || fail "$CASE: process $pid ended before its exit's hold"
-  poll 10 decided "$DECISIONS" "$pid" || fail "$CASE: process $pid logged no exit decision within 10 s"
-  ended_by_deadline "$pid" "$start"
-  test_exp ! -e exit.go
+  expect_resident "$first"
+  test_exp "$(builder_of "$first")" = "$pid"
+  import_fields 2 null
+  collect "$second"
+  want_exit 0
+  expect_resident "$second"
+  [ "$(builder_of "$second")" != "$pid" ] ||
+    fail "$CASE: client $second, which waited for the turn, built in process $pid after its configImports ask"
+  test_exp "$(rfield "$second" newProcess)" = true
+  import_fields "" null
+  poll 30 not_running "$pid" || fail "$CASE: process $pid still ran 30 s after its configImports ask"
   one_decision "$pid" configImports
 }
 
@@ -993,6 +1028,39 @@ case_exitBackstop() {
   ended_by_deadline "$pid" "$start"
   test_exp ! -e check.go
   one_decision "$pid" sigterm
+}
+
+# An idle exit decided while a build frees what it held (its keep held, LAKE_RESIDENT_WATCH_HOLD_KEEP), after SIGTERM
+# came during that build, waits once it is logged (LAKE_RESIDENT_HOLD_EXIT). The build's client, stopped before the
+# build's end so that its connection stays open until then, then goes, which runs the orphaned build's exit
+# (`exitIfOrphaned`) after the idle one. The process ends, at once or once the idle exit's hold ends, with the idle
+# decision alone in the idle log.
+case_exitOrphanedAfterIdle() {
+  resident_on || return 0
+  local client pid start
+  enter exitOrphanedAfterIdle
+  DECISIONS=$PWD/decisions.jsonl
+  GATES+=("$PWD/keep.go" "$PWD/exit.go")
+  start_build LAKE_RESIDENT_IDLE=2 "LAKE_RESIDENT_IDLE_LOG=$DECISIONS" "LAKE_RESIDENT_HOLD_EXIT=$PWD/exit.go" \
+    "LAKE_RESIDENT_WATCH_HOLD_KEEP=modules:$PWD/keep.go" -- hold
+  client=$RB_PID
+  test_cmd poll 60 test -f started
+  pid=$(jq -r --argjson p "$client" 'select(.clientPid == $p and .phase == "start") | .builderPid' "$RLOG")
+  start=$(proc_start_time "$pid") || fail "$CASE: process $pid of client $client ended during its build"
+  kill -TERM "$pid"
+  kill -STOP "$client"
+  touch go
+  poll 10 decided "$DECISIONS" "$pid" || fail "$CASE: process $pid logged no exit decision within 10 s of its build"
+  sleep 0.5
+  proc_alive "$pid" "$start" ||
+    fail "$CASE: process $pid ended before its build's client went; its decisions: $(tr '\n' ' ' < "$DECISIONS")"
+  kill -KILL "$client"
+  collect "$client"
+  want_exit 137
+  poll 2 not_running "$pid" || touch exit.go
+  poll 5 not_running "$pid" || fail "$CASE: process $pid still ran 5 s after its client went and its exit's hold ended"
+  test_exp ! -e keep.go
+  one_decision "$pid" idle
 }
 
 git_check() {
@@ -1337,7 +1405,8 @@ run_cases otherLakeBuild lakeBuildChangeRace lakeBuildChange \
   loadInputs-packagesFile loadInputs-packagesFileDuringParse loadInputs-packagesOption loadInputs-depConfigChoice \
   loadInputs-rootLakefileDuringBuild loadInputs-rootLakefileDuringLoad loadInputs-configFileOption loadInputs-R \
   loadInputs-update loadInputs-lakeEnv secondImport \
-  newArray fetchedLakefile headerChanged twoArrays exitDecidedOnce exitBackstop \
+  newArray fetchedLakefile headerChanged twoArrays exitDecidedOnce waitingAfterImports exitBackstop \
+  exitOrphanedAfterIdle \
   loadInputs-git-head loadInputs-git-localChanges loadInputs-git-remoteUrl loadInputs-git-subDir \
   loadInputs-git-subDir-packagesDir \
   lakeEnvBuildOnly lakefileChange manifestChange toolchainChange lakefileChange-toml envChangeWhileBusy \

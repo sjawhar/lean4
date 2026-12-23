@@ -152,7 +152,7 @@ unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_KEPT_CHECK
   LAKE_RESIDENT_ENV_IGNORE LAKE_RESIDENT_WATCH LAKE_RESIDENT_WATCH_MAX_NAMED LAKE_RESIDENT_WATCH_DRAIN_HOLD \
   LAKE_RESIDENT_WATCH_NO_DTYPE LAKE_RESIDENT_WATCH_HOLD_WALK LAKE_RESIDENT_WATCH_HOLD_CHECK \
   LAKE_RESIDENT_WATCH_HOLD_NOTIFY LAKE_RESIDENT_WATCH_HOLD_RETIRED LAKE_RESIDENT_WATCH_HOLD_KEEP LAKE_LINK_CARRY_LOG \
-  LAKE_RESIDENT_HOLD_LOAD LAKE_RESIDENT_HOLD_EXIT
+  LAKE_RESIDENT_HOLD_LOAD LAKE_RESIDENT_HOLD_EXIT LAKE_RESIDENT_FAIL_ACCEPT
 SERVICE=0
 FRESH_N=0
 WB_FIRST=1
@@ -3542,7 +3542,7 @@ case_ignoredHoldVars() {
   decisions=$LAKE_RESIDENT_IDLE_LOG
   start=$(proc_start_time "$BUILDER") || fail "$CASE: process $BUILDER ended before its SIGTERM"
   resident_signal TERM "$BUILDER" "$start"
-  poll 10 decided_by "$decisions" "$BUILDER" ||
+  poll 10 decided "$decisions" "$BUILDER" ||
     wfail "no exit decision of process $BUILDER within 10 s of its SIGTERM"
   sleep 1
   wexp "process $BUILDER, its exit logged and held (LAKE_RESIDENT_HOLD_EXIT of its last build), runs" \
@@ -3552,8 +3552,6 @@ case_ignoredHoldVars() {
   wexp "the decisions of process $BUILDER in the idle log" \
     "$(jq -sc --argjson p "$BUILDER" 'map(select(.pid == $p) | .reason)' "$decisions")" '["sigterm"]'
 }
-# decided_by FILE PID: the idle log FILE holds an exit decision of process PID
-decided_by() { jq -se --argjson p "$2" 'any(.[]; .pid == $p)' "$1" >/dev/null 2>&1; }
 
 # ============================================================================================================
 # Native outputs (natives: L with L.R, the root of `app`; N, built as static and shared libraries; the precompiled P;

@@ -282,16 +282,20 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
                               turn, before it starts (default: 0)
   LAKE_RESIDENT_IDLE_LOG test setting: file to which the process appends a line at each exit that it
                               decides: its reason (idle, cap, orphaned, memory, sigterm, changed,
-                              stores, configImport or configImports), the detail where the reason has
-                              one, and the idle deadline's origin and period and the decision's time,
-                              by the monotonic clock
+                              stores, configImport, configImports or failed), the detail where the
+                              reason has one, and the idle deadline's origin and period and the
+                              decision's time, by the monotonic clock
   LAKE_RESIDENT_HOLD_LOAD test setting, read from each build's environment and left out of the key: a
                               build that loads its workspace appends a line to <file>.held once its
                               command line is parsed, then waits until the named file exists
   LAKE_RESIDENT_HOLD_EXIT test setting, read from the environment of the last build and left out of the
-                              key: an exit that is not an idle, cap or orphaned one waits, once its
-                              decision is in the idle log, until the named file exists; the idle
-                              deadline still ends the process
+                              key: once its decision is in the idle log, an exit that is not decided
+                              at the cap, after a second import, on a failure or for an orphaned
+                              build waits until the named file exists, an idle exit at most 30 s;
+                              the idle deadline still ends a process whose other exit waits
+  LAKE_RESIDENT_FAIL_ACCEPT test setting, read from the environment of the last build and left out of
+                              the key: once the named file exists, the process fails after the next
+                              connection that it accepts, as a failure of its listener would
   LAKE_RESIDENT_ENV_IGNORE    more variable names, comma-separated, left out of the key
   LAKE_RESIDENT_SANDBOX       set by Lake's check sandbox alone: build locally and write no line
   LAKE_RESIDENT_WATCH         0 turns the watch of the workspace and the kept results off (default: 1)
