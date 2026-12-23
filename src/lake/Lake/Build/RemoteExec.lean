@@ -2390,11 +2390,10 @@ public def hashHeldFiles (s : RemoteSession) (target : String)
     | .ok _ => records
   if lost && files.isEmpty && sent.isEmpty then
     return .ok (some (#[], records.map fun _ => .error "the build service lost it"))
-  let mut answer := first
-  if lost then
-    answer ← match ← send sent with
-      | .ok (_, a) => pure a
-      | .error e => return .error e
+  let resent ← if lost then send sent else pure (Except.ok (0, first))
+  let answer ← match resent with
+    | .ok (_, a) => pure a
+    | .error e => return .error e
   let bad (detail : String) := s!"hashing {target} on the build service failed: {detail}"
   let result ← match answer with
     | .ok result => pure result
