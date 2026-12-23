@@ -3,6 +3,9 @@
 
 Module names are written as Lean writes them: dotted, with `«»` around a component that holds a dot.
 
+  fixture.py wide MANIFEST READSETS K
+      A manifest and read sets with no compile behind them: K modules with no import, and W.Top, analyzed, which
+      imports and reads each of them (the scale of a module with thousands of imports).
   fixture.py chunk OUT MODULE...
       The chunk manifest of MODULE... (names of the test, as Lean writes them), from the records Lake
       packed in .lake/build/lib/lean (`X.usepack`): each module's `.usage` and `.resolved` sidecar paths, the path of a
@@ -393,9 +396,33 @@ def vapplied(path):
         print(f'ok {p["file"]} is the verified edit')
 
 
+def wide(manifest, readsets, k):
+    """A manifest and its read sets with no compile behind them: K modules W.L<i> with no import, and W.Top, analyzed,
+    which imports all of them and reads each. Nothing can be removed, so the analysis is clean; its cost is what it
+    takes to see that for one module with K imports (main's umbrella modules have thousands)."""
+    leaves = [['W', f'L{i}'] for i in range(k)]
+    top = ['W', 'Top']
+    imp = lambda m: {'module': m, 'all': False, 'public': True, 'meta': False}
+    write(manifest, {'version': 1, 'modules': [{'name': m, 'kind': 'module', 'isModule': False, 'analyze': False,
+                                                 'imports': []} for m in leaves] +
+                     [{'name': top, 'kind': 'module', 'isModule': False, 'analyze': True,
+                       'imports': [imp(m) for m in leaves]}]})
+    names = leaves + [top]
+    def row(i, imports, closure, reads):
+        return {'name': names[i], 'usageDigest': 'x', 'resolvedDigest': 'x', 'moduleDigest': 'x', 'incomplete': None,
+                'verdict': None, 'complete': True, 'imports': imports, 'closure': closure, 'reads': reads,
+                'readAll': False, 'states': [], 'scopes': [], 'classes': [], 'headers': [],
+                'provides': {'states': [], 'scopes': [], 'classes': [], 'attributes': [], 'attributesToolchain': False}}
+    every = list(range(k))
+    write(readsets, {'version': 1, 'names': names, 'errors': [],
+                     'modules': [row(i, [], [], []) for i in range(k)] + [row(k, every, every, every)]})
+
+
 def main(argv):
     cmd = argv[0]
-    if cmd == 'chunk':
+    if cmd == 'wide':
+        wide(argv[1], argv[2], int(argv[3]))
+    elif cmd == 'chunk':
         write(argv[1], {'version': 1, 'modules': [chunk_entry(m) for m in argv[2:]]})
     elif cmd == 'manifest':
         analyzed = set(argv[2].split(',')) if argv[2] else set()

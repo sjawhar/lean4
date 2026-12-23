@@ -464,6 +464,17 @@ for s in 'read the inputs' 'manifest' 'closures' 'read sets' 'record checks' 'ne
 done
 test_cmd grep -E '^usage-imports analyze: round 1: the order check pinned [0-9]+ imports at [0-9]+ ms$' report-only.err
 
+# Scale (LINUX-2221: analyze ran for hours at CI scale, main's umbrella modules having thousands of imports): a module
+# with 10,000 imports, each read, is analyzed in well under two minutes. Checking each import against the union of all
+# the others' closures takes time quadratic in the imports
+test_cmd $FIX wide wide.json wide-rs.json 10000
+rc=0
+timeout 120 "$LAKE" usage-imports analyze --manifest wide.json --readsets wide-rs.json --out wide-report.json \
+  2> wide.err || rc=$?
+tail -n 3 wide.err
+test_exp "$rc" = 0
+test_cmd $FIX expect wide-report.json clean 1
+
 # A legacy re-export with its consumer not analyzed: the consumer keeps its imports, and still constrains T.Reexp
 test_cmd $FIX manifest reexp.json T.Reexp $ALL
 test_status 1 usage-imports analyze --manifest reexp.json $RS --out reexp-report.json
