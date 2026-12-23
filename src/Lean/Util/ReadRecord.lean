@@ -34,12 +34,13 @@ path), `readdir`, `exec` (the program `IO.Process.spawn` runs; each `PATH` candi
 `fileDigestStamped` and `readFileStamped`, which return the file's stamp beside its digest or bytes), `statfs`
 (`stampsFine`), `dlopen` (`Lean.loadDynlib`, `loadPlugin`; a name with no directory part, which the loader looks up on
 its own search path, not in the working directory, as given, with no object), `create` (an allocation at a fixed name:
-a write-mode open, `IO.FS.createDir`, `Lean.saveModuleData` of the temporary file it writes and of the name it renames
-it to; a write, an append or a save over a name that holds an object allocates nothing), `mktemp` (an allocation at a
-random name: `IO.FS.createTempFile`, `createTempDir`), `remove` (`IO.FS.removeFile`), `rmdir` (`IO.FS.removeDir`),
-`rename` (`IO.FS.rename`, `Lean.saveModuleData`: its source, and its target where it failed), `link` (`IO.FS.hardLink`:
-the original and the link's name), `chmod` (`IO.setAccessRights`) or `chdir` (`IO.Process.setCurrentDir`,
-`Std.Internal.UV.System.chdir`, spelled against the working directory before the change), each with the object it found
+a write-mode open, `IO.FS.createDir`, `Lean.saveModuleData` of the name it writes, through a temporary file it renames
+there, which the record leaves out; a write, an append or a save over a name that holds an object allocates nothing),
+`mktemp` (an allocation at a random name: `IO.FS.createTempFile`, `createTempDir`), `remove` (`IO.FS.removeFile`),
+`rmdir` (`IO.FS.removeDir`), `rename` (`IO.FS.rename`: its source, and its target where it failed), `link`
+(`IO.FS.hardLink`: the original and the link's name), `chmod` (`IO.setAccessRights`) or `chdir`
+(`IO.Process.setCurrentDir`, `Std.Internal.UV.System.chdir`, spelled against the working directory before the change),
+each with the object it found
 at the name before, or `system`, a query of the machine's state (`Std.Internal.UV.System.cpuInfo`, `uptime`, the memory
 queries, `osHomedir`, `osGetPasswd`, `osGetGroup`, `osGetHostname`, `osUname`, `osGetPriority`, `osSetPriority`,
 `Std.Net.interfaceAddresses`, `Std.Internal.UV.DNS.getAddrInfo` and `getNameInfo`), whose spelling is the function's
@@ -65,8 +66,8 @@ namespace Lean.ReadRecord
 /-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 7
 holds observations that version 6 did not record, so a record of version 6 may lack one that leaves a compile with no
 key: a write, an append or a save of module data over a name that holds an object (a `create` that allocated nothing),
-the save's temporary file and rename, `chmod`, `chdir`, the queries of the machine's state (`system`), `IO.appPath`
-(`exists`), the stamp of `fileDigestStamped` and `readFileStamped` (`stamp`), a lock attempt (a `varied` read), a bare
+`chmod`, `chdir`, the queries of the machine's state (`system`), `IO.appPath` (`exists`), the stamp of
+`fileDigestStamped` and `readFileStamped` (`stamp`), a lock attempt (a `varied` read), a bare
 library name (`dlopen` with no object), and a `varied` state; and it holds entries that name no path
 (`lean_io_record_name`: no device, and a spelling not made absolute). -/
 def version : Nat := 7
