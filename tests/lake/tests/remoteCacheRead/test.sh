@@ -28,8 +28,9 @@ roots = [$(IFS=,; echo "${many_roots[*]}")]
 EOF
 # A library of 8 modules, none of which imports another, whose compile records when it starts and
 # ends in `$BUSY_LOG`, if that file exists: a `+ <ns>` line, a second of work, and a `- <ns>` line,
-# with times from `IO.monoNanosNow`, a clock that all processes share. The log is under /tmp, which
-# no compile's read record holds, so that it is not an input of the modules that write it.
+# with times from `IO.monoNanosNow`, a clock that all processes share. Lake does not hand the
+# compile the log, so its check of the log leaves each module with no key; the cases that build
+# `Busy` start from a fresh tree, where each module is looked up in the caches and compiled anyway.
 BUSY_LOG=$(mktemp -u /tmp/lake-remoteCacheRead-busy-XXXXXX)
 mkdir -p Busy
 busy_roots=()
