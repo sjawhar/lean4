@@ -339,8 +339,10 @@ def vexpect(argv):
     for o in outputs:
         for k, d in o.items():
             assert digest_re.match(d), f'not a digest: {k}: {d!r}'
-    kinds = [r['kind'] for r in v['rounds']]
-    assert kinds == sorted(kinds, key=lambda k: k != 'removals'), f'rounds out of order: {kinds}'
+    # Within each pass (a pass after a restored build that made verified proposals invalid tries the others again),
+    # the rounds of removals come before the rounds of replacements, and the passes are in order
+    kinds = [(r.get('pass', 1), r['kind']) for r in v['rounds']]
+    assert kinds == sorted(kinds, key=lambda pk: (pk[0], pk[1] != 'removals')), f'rounds out of order: {kinds}'
     rows = {dotted(r['name']): r for r in v['rows']}
     for r in v['rows']:
         verified = 'verified' in (r['remove'], r['replace'])

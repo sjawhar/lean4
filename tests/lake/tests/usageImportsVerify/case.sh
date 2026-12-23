@@ -102,6 +102,70 @@ rootsTop() {
   prepare T U -- T.Base T.Edit T.Spare T.Top U.Ci
   printf '+T.Top\n' > ../$NAME.roots
 }
+# noisyAt MODULE IMPORT FROM: T.MODULE imports T.IMPORT and logs a message that changes from its FROM-th compile under
+# `verify` (the cutoff off). Its count of compiles is ../$NAME.MODULE.count
+noisyAt() {
+  cat > T/$1.lean <<EOF
+import Lean
+import T.$2
+open Lean Elab Command in
+run_cmd do
+  if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+    let f : System.FilePath := "$PWD/../$NAME.$1.count"
+    let mut n := 0
+    if ← f.pathExists then
+      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+    IO.FS.writeFile f (toString (n + 1))
+    logInfo m!"{if n + 1 ≥ $3 then "the restored build" else "every build before it"}"
+def val$1 : Nat := 0
+EOF
+}
+# noisyLog: T.Noisy imports T.Edit and its log changes from its fifth compile under `verify`, the restored build's:
+# the baseline, its repeat and round 1's two builds agree, and the restored build differs in T.Noisy's log alone
+noisyLog() {
+  noisyAt Noisy Edit 5
+}
+# restoredPrepare MODULE...: the workspace of the restored-build cases: T.Other also drops its unread import of T.Spare;
+# the workspace (T.Base, T.Edit, T.Other, T.Spare and MODULE...) is built, T.Edit and T.Other (and ANALYZED, a comma
+# list) are analyzed, and the counts of compiles are set back to 0 for `verify`
+restoredPrepare() {
+  toml
+  test_run build T
+  test_cmd $FIX chunk chunk.json T.Base T.Edit T.Other T.Spare "$@"
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other${ANALYZED:+,$ANALYZED} T.Base T.Edit T.Other T.Spare "$@"
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  rm -f ../$NAME.count ../$NAME.*.count
+}
+# restoredTrace MODE: T.Late imports T.Edit, and its fifth compile under `verify`, the restored build's, deletes T.Base's
+# trace (MODE `missing`) or writes it with bytes that are not JSON (`malformed`); T.Base itself is not rebuilt. The
+# trace's digest is then not of a message log, so its difference is not one of the messages alone: the run is refused
+# (an error), and no proposal is made invalid in its place
+restoredTrace() {
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  cat > T/Late.lean <<EOF
+import T.Edit
+open Lean Elab Command in
+run_cmd do
+  if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+    let f : System.FilePath := "$PWD/../$NAME.count"
+    let mut n := 0
+    if ← f.pathExists then
+      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+    IO.FS.writeFile f (toString (n + 1))
+    let t : System.FilePath := "$PWD/.lake/build/lib/lean/T/Base.trace"
+    if n + 1 ≥ 5 && (← t.pathExists) then
+      if "$1" == "missing" then IO.FS.removeFile t else IO.FS.writeFile t "not json"
+def lateVal : Nat := editVal
+EOF
+  restoredPrepare T.Late
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  rexpect verify.json 'errors.0.reason~does not repeat after the rounds: 1 modules' \
+    'determinism.differ.0.name.1=Base' 'determinism.differ.0.outputs.0=trace'
+  test_status 2 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Other.lean
+}
 # sealed LOG RECORD STATUS: RECORD has STATUS and names LOG by its SHA-256 and its count of lines, LOG ends with its end
 # line for STATUS, and every line of LOG is one of verify's
 sealed() {
@@ -696,41 +760,29 @@ max-rounds)
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
-# Case 104 (nlk7v: only Linux.Model.Draft.ExecReceipt85's message log differed in the restored build): T.Noisy imports
-# T.Edit and logs a message that changes from the fifth compile under `verify` (the cutoff off): the baseline, its
-# repeat and the round's two builds agree, and the restored build differs in T.Noisy's log alone. T.Edit's proposal,
-# whose cone holds T.Noisy, is `invalid`; T.Other's, whose cone does not, stays verified; the run is not refused
+# Case 104 (nlk7v: only Linux.Model.Draft.ExecReceipt85's message log differed in the restored build): T.Noisy's log
+# changes in the restored build alone (noisyLog). T.Edit's proposal, whose cone holds T.Noisy, is `invalid`; T.Other's,
+# whose cone does not, had passed in one round with T.Edit's, so it is built again without it (a second pass: round 2
+# tries T.Other alone, T.Noisy's log, already seen to differ, not compared), and verifies; the run is not refused, and
+# `apply` writes T.Other's patch alone (SpeedLead's quality review of 1664ecc4, finding 1)
 restored-log)
   base
   printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
-  cat > T/Noisy.lean <<EOF
-import T.Edit
-open Lean Elab Command in
-run_cmd do
-  if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
-    let f : System.FilePath := "$PWD/../$NAME.count"
-    let mut n := 0
-    if ← f.pathExists then
-      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
-    IO.FS.writeFile f (toString (n + 1))
-    logInfo m!"{if n + 1 ≥ 5 then "the restored build" else "every build before it"}"
-def noisyVal : Nat := editVal
-EOF
-  toml
-  test_run build T
-  test_cmd $FIX chunk chunk.json T.Base T.Edit T.Noisy T.Other T.Spare
-  test_cmd $FIX manifest manifest.json T.Edit,T.Other T.Base T.Edit T.Noisy T.Other T.Spare
-  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
-  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
-  rm -f ../$NAME.count
+  noisyLog
+  restoredPrepare T.Noisy
   test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
   test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=verified'
   test_cmd grep -F 'the message log of T.Noisy differs between two builds of the same sources' verify.json
-  rexpect verify.json 'errors.0=null' 'determinism.differ.0.when=restored' 'determinism.differ.0.outputs.0=log'
+  rexpect verify.json 'errors.0=null' 'determinism.differ.0.when=restored' 'determinism.differ.0.outputs.0=log' \
+    'rounds.1.pass#2' 'rounds.1.tried.0.1=Other' 'rounds.1.tried.1=null' 'rounds.1.build#0' 'rounds.2=null'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  test_cmd_fails grep -F 'T.Spare' T/Other.lean
   ;;
 
 # Case 105, the control of case 104: T.Noisy's fifth compile under `verify` changes a definition, so its olean differs
-# in the restored build too. The workspace did not come back to the baseline, and the run is refused (an error)
+# in the restored build too. The workspace did not come back to the baseline, and the run is refused (an error), so
+# `apply` writes nothing, not even T.Other's patch
 restored-olean)
   base
   printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
@@ -746,15 +798,218 @@ run_cmd do
     IO.FS.writeFile f (toString (n + 1))
   elabCommand (← \`(def noisyVal : Nat := \$(quote (if n + 1 ≥ 5 then 1 else 0))))
 EOF
+  restoredPrepare T.Noisy
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  rexpect verify.json 'errors.0.reason~the build without the proposals does not repeat after the rounds: 1 modules'
+  test_status 2 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Other.lean
+  ;;
+
+# Case 106 (SpeedLead's quality review of 1664ecc4, finding 1): as case 104, and T.Agree, which imports T.Other, reads
+# T/Edit.lean and T/Other.lean as it compiles and defines whether they agree on importing T.Spare. The baseline, the
+# round that drops both imports and the restored build all agree; T.Other's patch alone does not. When the restored
+# build makes T.Edit's proposal invalid, T.Other's is built again without it, its exact set, and dropped for T.Agree's
+# outputs: no patch certifies a part of a group that never built without the rest
+restored-log-subset)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  noisyLog
+  cat > T/Agree.lean <<EOF
+import Lean
+import T.Other
+open Lean Elab Command in
+run_cmd do
+  let e ← IO.FS.readFile ("$PWD/T/Edit.lean" : System.FilePath)
+  let o ← IO.FS.readFile ("$PWD/T/Other.lean" : System.FilePath)
+  let same := (e.splitOn "import T.Spare").length == (o.splitOn "import T.Spare").length
+  elabCommand (← \`(def agreeVal : Bool := \$(quote same)))
+EOF
+  restoredPrepare T.Noisy T.Agree
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=dropped'
+  test_cmd grep -F 'the outputs of T.Agree differ' verify.json
+  rexpect verify.json 'errors.0=null' 'rounds.1.pass#2' 'rounds.1.tried.0.1=Other'
+  ;;
+
+# Case 109 (SpeedLead's final gate on 1664ecc4, B1: a limit on the passes): T.Edit, T.Other, T.Third and T.Fourth
+# each drop T.Spare, and pass together in round 1. T.Noisy (importing T.Edit), T.Noisy2 (T.Other) and T.Noisy3
+# (T.Third) each log another message from the restored build of passes 1, 2 and 3 on (their 5th, 8th and 11th
+# compiles). Each restored build makes one more proposal invalid, and the next pass tries the others again (rounds 2
+# and 3, each passing); at the third, the pass limit, T.Fourth, which no build showed to fail and none built without
+# T.Third, is `unverified` (SpeedLead's ruling: `invalid` is a shown failure), and `apply` writes none of the rows
+restored-log-limit)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  printf 'import T.Base\nimport T.Spare\ndef thirdVal : Nat := base\n' > T/Third.lean
+  printf 'import T.Base\nimport T.Spare\ndef fourthVal : Nat := base\n' > T/Fourth.lean
+  noisyAt Noisy Edit 5
+  noisyAt Noisy2 Other 8
+  noisyAt Noisy3 Third 11
+  ANALYZED=T.Third,T.Fourth restoredPrepare T.Noisy T.Noisy2 T.Noisy3 T.Third T.Fourth
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=invalid' \
+    'T.Third remove=invalid' 'T.Fourth remove=unverified'
+  test_cmd grep -F 'not verified as a set: the pass limit (3) was reached after the restored build of pass 3, after round 3, made T.Third invalid' verify.json
+  rexpect verify.json 'errors.0=null' 'rounds.1.pass#2' 'rounds.1.tried.2.1=Fourth' 'rounds.2.pass#3' \
+    'rounds.2.tried.0.1=Third' 'rounds.2.tried.1.1=Fourth' 'rounds.2.build#0' 'rounds.3=null' \
+    'determinism.differ.1.when=restored 2' 'determinism.differ.2.when=restored 3'
+  "$LAKE" usage-imports apply --verification verify.json > ../$NAME.apply.out 2>&1 || true
+  cat ../$NAME.apply.out
+  for m in Edit Other Third Fourth; do test_cmd grep -Fx 'import T.Spare' T/$m.lean; done
+  ;;
+
+# Case 110 (SpeedLead's ruling on the exception of outputs already seen to differ): T.Mx imports T.Other, and T.Edit
+# imports T.Mx and reads it. T.Mx's log differs between the baseline's two builds, so T.Other, whose cone holds it, is
+# `invalid`, and T.Mx's log is excepted from then on; from its third compile, round 1's, T.Mx's definition changes
+# too. Round 1 edits T.Edit alone, whose cone T.Mx is outside, so the round excepts T.Mx's log, but not its `.olean`:
+# T.Edit is dropped, never verified, and the restored build, whose `.olean` of T.Mx differs, refuses the run
+excepted-olean)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  printf 'import Lean\nimport T.Base\nimport T.Spare\nimport T.Mx\ndef editVal : Nat := base + valMx\n' > T/Edit.lean
+  cat > T/Mx.lean <<EOF
+import Lean
+import T.Other
+open Lean Elab Command in
+run_cmd do
+  let mut n := 0
+  if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+    let f : System.FilePath := "$PWD/../$NAME.count"
+    if ← f.pathExists then
+      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+    IO.FS.writeFile f (toString (n + 1))
+  logInfo m!"{if n + 1 == 1 then "first" else "later"}"
+  elabCommand (← \`(def valMx : Nat := \$(quote (if n + 1 ≥ 3 then 1 else 0))))
+EOF
+  restoredPrepare T.Mx
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=dropped' 'T.Other remove=invalid'
+  rexpect verify.json 'determinism.differ.0.when=baseline' 'determinism.differ.0.outputs.0=log' \
+    'rounds.0.excepted.0.name.1=Mx' 'rounds.0.excepted.0.outputs.0=log' 'rounds.0.excepted.0.outputs.1=null' \
+    'errors.0.reason~the build without the proposals does not repeat after the rounds'
+  test_cmd grep -F 'round 1: the outputs of T.' verify.json
+  test_status 2 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+
+# Case 111 (SpeedLead's deep review of 1664ecc4, H1, its `rv-subset`): T.N names the `Foo` instance of the module last
+# in its discovery order; T.A imports T.P, T.B imports T.Q then T.P, and T.N imports T.A then T.B, so its name is "Q".
+# The report (written as the review's: analyze proposes only T.B's) drops T.P from both, which together keeps "Q",
+# while T.A's alone gives "P". T.Noisy (importing T.B) logs another message in the restored build, which makes T.B
+# `invalid`; T.A, verified only together with it, is built again alone (pass 2) and dropped for T.N's outputs, so
+# `apply` writes nothing
+restored-subset-instance)
+  mkdir -p T
+  printf 'class Foo where\n  name : String\n' > T/Foo.lean
+  printf 'import T.Foo\ninstance instP : Foo := ⟨"P"⟩\n' > T/P.lean
+  printf 'import T.Foo\ninstance instQ : Foo := ⟨"Q"⟩\n' > T/Q.lean
+  printf 'import T.P\ndef aVal : Nat := 1\n' > T/A.lean
+  printf 'import T.Q\nimport T.P\ndef bVal : Nat := 2\n' > T/B.lean
+  printf 'import T.A\nimport T.B\ndef nName : String := Foo.name\n' > T/N.lean
+  noisyAt Noisy B 5
   toml
   test_run build T
-  test_cmd $FIX chunk chunk.json T.Base T.Edit T.Noisy T.Other T.Spare
-  test_cmd $FIX manifest manifest.json T.Edit,T.Other T.Base T.Edit T.Noisy T.Other T.Spare
+  MODS="T.A T.B T.Foo T.N T.Noisy T.P T.Q"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.A,T.B $MODS
   test_status 0 usage-imports project --manifest chunk.json --out readsets.json
-  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
-  rm -f ../$NAME.count
+  $LAKE usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json --report-only
+  "$PY" - <<'EOF'
+import json
+r = json.load(open('report.json'))
+want = {('T', 'A'): [['T', 'P']], ('T', 'B'): [['T', 'P']]}
+for x in r['modules']:
+    x['remove'] = want.get(tuple(x['name']), [])
+    x['replace'] = None
+r['status'] = 'findings'
+json.dump(r, open('report.json', 'w'), indent=1)
+EOF
+  rm -f ../$NAME.count ../$NAME.*.count
   test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
-  test_cmd grep -F 'the build without the proposals does not repeat after the rounds: 1 modules' verify.json
+  test_cmd $FIX vexpect verify.json invalid 'T.A remove=dropped' 'T.B remove=invalid'
+  rexpect verify.json 'errors.0=null' 'rounds.0.tried.1.1=B' 'rounds.1.pass#2' 'rounds.1.edited.0.1=A' \
+    'rounds.1.edited.1=null' 'rounds.1.dropped.0.1=A'
+  test_cmd grep -F 'round 2: the outputs of T.N differ' verify.json
+  "$LAKE" usage-imports apply --verification verify.json > ../$NAME.apply.out 2>&1 || true
+  cat ../$NAME.apply.out
+  test_cmd grep -Fx 'import T.P' T/A.lean
+  ;;
+
+# Case 112 (SpeedLead's deep review of 1664ecc4, N8): `--plant T.Edit` with case 104's T.Noisy (its log changes from
+# its seventh compile, the restored build's after round 2): the plant drops T.Edit in round 1, T.Other verifies in
+# round 2, and the restored build's log of T.Noisy, whose cone T.Edit holds, leaves T.Edit `dropped`: the control saw
+# its plant (exit 1), not a false "did not see the declaration planted"
+restored-log-plant)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  noisyAt Noisy Edit 7
+  restoredPrepare T.Noisy
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json --plant T.Edit T
+  test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped' 'T.Other remove=verified' plant=detected
+  rexpect verify.json 'errors.0=null' 'determinism.differ.0.when=restored'
+  ;;
+
+# Case 113 (SpeedLead's deep review of 1664ecc4, N7, its `rv-scope-hidden`): `--scope +T.Hidden`, a module no glob
+# reaches (case 101's workspace). The scope's graph is seeded with it as `lake build +T.Hidden` finds it, so the scope
+# holds T.Hidden and T.Edit; T.Edit's importer T, outside the scope, leaves it `unverified` for that reason (before,
+# the scope was empty, and T.Edit `unverified` as "the scope does not hold T.Edit")
+scope-hidden)
+  base
+  printf 'import T.Edit\n' > T.lean
+  cat > T/Hidden.lean <<'EOF'
+import Lean
+import T.Edit
+open Lean Elab Command in
+run_cmd do
+  let n := (← getEnv).allImportedModuleNames.size
+  elabCommand (← `(def observed : Nat := $(quote n)))
+EOF
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T", "T.Edit", "T.Base", "T.Spare"]\n' \
+    > lakefile.toml
+  prepare T +T.Hidden -- T T.Base T.Edit T.Spare
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json --scope +T.Hidden
+  test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=unverified'
+  rexpect verify.json 'scope.modules>0' 'scope.specs.0=+T.Hidden'
+  test_cmd grep -F 'outside the scope, depends on it' verify.json
+  test_cmd_fails grep -F 'the scope does not hold T.Edit' verify.json
+  ;;
+
+# Case 107 (SpeedLead's quality review of 1664ecc4, finding 2): T.Noisy's log differs between the baseline's two builds
+# (its first compile under `verify` logs `first`, the others `later`), so T.Edit's proposal is `invalid` and T.Noisy's
+# log, and only its log, is excepted from the later comparisons. Its fifth compile, the restored build's, also changes
+# its definition: its `.olean` differs, which that exception does not cover, and the run is refused (an error)
+restored-olean-after-log)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  cat > T/Noisy.lean <<EOF
+import T.Edit
+open Lean Elab Command in
+run_cmd do
+  let mut n := 0
+  if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+    let f : System.FilePath := "$PWD/../$NAME.count"
+    if ← f.pathExists then
+      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+    IO.FS.writeFile f (toString (n + 1))
+  logInfo m!"{if n + 1 == 1 then "first" else "later"}"
+  elabCommand (← \`(def noisyVal : Nat := \$(quote (if n + 1 ≥ 5 then 1 else 0))))
+EOF
+  restoredPrepare T.Noisy
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  rexpect verify.json 'determinism.differ.0.when=baseline' 'determinism.differ.0.outputs.0=log' \
+    'errors.0.reason~the build without the proposals does not repeat after the rounds: 1 modules'
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=verified'
+  test_status 2 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Other.lean
+  ;;
+
+# Case 108 (SpeedLead's quality review of 1664ecc4, finding 2): a trace the restored build leaves missing, or not JSON,
+# is not a message log (restoredTrace)
+restored-trace-missing)
+  restoredTrace missing
+  ;;
+restored-trace-malformed)
+  restoredTrace malformed
   ;;
 
 # Case 70: `apply` is killed right after its first rename (a library preloaded into it kills the process that renames a
@@ -1495,10 +1750,11 @@ roots-graph-stale-outside)
 
 # Case 100 (SpeedLead's quality review Q3): the graph has the keys `T.Top` and `T.«Top»`, which name one module. Which
 # row the checks read and which edges the lookups walk would depend on the order of the keys: the graph is refused
-# (exit 2), naming both keys
+# (exit 2), naming both keys. Both rows give T.Top's true imports, so a reader that took either row would accept the
+# graph and run: only the refusal of the two keys gives exit 2 (SpeedLead's quality review of 1664ecc4)
 roots-graph-aliased)
   rootsTop
-  graph ../$NAME.graph.json T.Top:T.Edit 'T.«Top»:T.Base' T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  graph ../$NAME.graph.json T.Top:T.Edit 'T.«Top»:T.Edit' T.Edit:T.Base,T.Spare T.Base: T.Spare:
   refused 'both name T.Top' --manifest manifest.json --report report.json --out verify.json \
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
   ;;
