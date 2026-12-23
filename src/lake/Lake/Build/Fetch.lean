@@ -164,7 +164,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
   let decision : Reserve key ← res.locked do
     let stored? := (← store.get).getHashed? storeKey.hash key
     let s ← get
-    let (u, table) ← StateT.run (m := BaseIO) (σ := ReservationTable.CellTable StoreKey StoreSnap)
+    let (u, table) ← StateT.run (m := BaseIO) (σ := ReservationTable.CellTable StoreKey StoreSnap StoreWork)
       (ReservationTable.reserveM storeKey stored?.isSome (owner?.map (·.id))) s.table
     match stored?, u.value with
     | some job, _ =>
@@ -172,10 +172,10 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
       return .stored job
     | none, .reserved id =>
       let work := {fresh with id}
+      table.setWork id work
       let (cells, table) ← (ReservationTable.CellTable.keyCells storeKey).run table
       cells.counts.modify fun (made, accepted) => (made + 1, accepted)
-      -- Each write copies the shared state, so the reservation, its record and its key's cells go in one.
-      set {s with table, works := s.works.insert id work}
+      StoreReservations.keepTable s table
       return .reserved work
     | none, .mustJoin target =>
       StoreReservations.keepTable s table
@@ -248,7 +248,7 @@ public def reservationCounts (key : BuildKey) : FetchM (Nat × Nat × Nat) :=
     let counts ← res.locked do
       -- The live records then include no record whose end an admitted settle queued.
       res.close
-      let some cells := (← get).table.keys[StoreKey.of key]? | return (0, 0, 0)
+      let some cells ← (← get).table.keys.find? (StoreKey.of key) | return (0, 0, 0)
       let (made, joined) ← cells.counts.get
       return (made, joined, ((← cells.live.get).getD []).length)
     return .ok counts log

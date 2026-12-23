@@ -366,7 +366,14 @@ def decodeTable (data : Array Nat) : ModelTable := Id.run do
   return decode.run' 0
 
 /-- The runtime instance's monad, in which Lake runs the transitions under the store's lock. -/
-abbrev Cells := StateT (CellTable Nat Nat) BaseIO
+abbrev Cells := StateT (CellTable Nat Nat Unit) BaseIO
+
+/--
+The runtime table holding `t`, with one bucket for keys and for tokens and two records per chunk, so
+that the systems' few keys, tokens and records rehash the buckets and cross chunks.
+-/
+def runtimeCells (t : ModelTable) : BaseIO (CellTable Nat Nat Unit) :=
+  CellTable.ofTable t (buckets := 1) (chunk := 2)
 
 /-- The writes of `TableStore`, in the order of `Counted`'s counts. -/
 def setters : Array String := #["setNextRecord", "setNextJoin", "setJoins", "setIndex",
@@ -549,7 +556,7 @@ structure Applied where
 
 /-- Reruns the transition through the runtime instance, on fresh cells that hold `before`. -/
 def Applied.check (a : Applied) (writes : Array Nat) : BaseIO (Option String × Array Nat) := do
-  let ((outcome, writes), cells) ← (a.runtime.run writes).run (← CellTable.ofTable a.before)
+  let ((outcome, writes), cells) ← (a.runtime.run writes).run (← runtimeCells a.before)
   let diverged := (divergence a.outcome a.after outcome (← cells.toTable)).map
     (s!"{a.name} from table={encodeTable a.before} rest={encodeRest a.before}: " ++ ·)
   return (diverged, writes)
@@ -4868,7 +4875,7 @@ def checkHeldOwnKey : IO Unit := do
 structure Both where
   name : String
   table : ModelTable
-  cells : CellTable Nat Nat
+  cells : CellTable Nat Nat Unit
   steps : Nat := 0
   writes : Array Nat := Array.replicate setters.size 0
 
@@ -4899,7 +4906,7 @@ the branch never touched.
 -/
 def Replay.branch (seq : Replay Unit) : Replay Unit := do
   let b ← get
-  set {b with cells := ← CellTable.ofTable b.table}
+  set {b with cells := ← runtimeCells b.table}
   seq
   let after ← get
   set {b with steps := after.steps, writes := after.writes}
@@ -5107,7 +5114,7 @@ def replayOldestJoin (bFirst : Bool) : Replay Unit := do
 
 def replay (name : String) (seq : Replay Unit) : IO Both := do
   let table : ModelTable := emptyTable
-  let (_, b) ← seq.run {name, table, cells := ← CellTable.ofTable table}
+  let (_, b) ← seq.run {name, table, cells := ← runtimeCells table}
   return b
 
 def checkOldestJoin : IO Unit := do
@@ -5120,7 +5127,7 @@ Only the hold family's few systems hold tasks, so the API checks' hold sequences
 instances here; returns their writes per setter.
 -/
 def checkHoldSequences : IO (Array Nat) := do
-  let empty : CellTable Nat Nat ← CellTable.empty
+  let empty : CellTable Nat Nat Unit ← CellTable.empty
   if let some message := divergence [] {} [] (← empty.toTable) then
     throw <| IO.userError s!"CellTable.empty does not read out as the empty table: {message}"
   let runs ← [("checkAPI", replayAPI), ("checkHolds", replayHolds), ("checkKeptLinks", replayKeptLinks),
