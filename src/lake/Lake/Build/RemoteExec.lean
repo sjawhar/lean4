@@ -2379,18 +2379,21 @@ public def hashHeldFiles (s : RemoteSession) (target : String)
       Except.ok <$> runPreparedAction s ((params sent).setObjVal! "skipCacheLookup" (true : Json))
         (byDigest.map (·.1)) none (noteOutage := false)
     else runRetryingLost s (fun _ => pure (.ok (params sent, byDigest))) (noteOutage := false)
-  let mut sent := records
-  let mut answer ← match ← send sent with
+  let first ← match ← send records with
     | .ok (_, a) => pure a
     | .error e => return .error e
-  if let .error e := answer then
-    if sent.any (isLostBlob e ·.2.digest) then
-      sent := sent.filter (!isLostBlob e ·.2.digest)
-      if files.isEmpty && sent.isEmpty then
-        return .ok (some (#[], records.map fun _ => .error "the build service lost it"))
-      answer ← match ← send sent with
-        | .ok (_, a) => pure a
-        | .error e => return .error e
+  let lost := match first with
+    | .error e => records.any (isLostBlob e ·.2.digest)
+    | .ok _ => false
+  let sent := match first with
+    | .error e => if lost then records.filter (!isLostBlob e ·.2.digest) else records
+    | .ok _ => records
+  if lost && files.isEmpty && sent.isEmpty then
+    return .ok (some (#[], records.map fun _ => .error "the build service lost it"))
+  let resent ← if lost then send sent else pure (Except.ok (0, first))
+  let answer ← match resent with
+    | .ok (_, a) => pure a
+    | .error e => return .error e
   let bad (detail : String) := s!"hashing {target} on the build service failed: {detail}"
   let result ← match answer with
     | .ok result => pure result
