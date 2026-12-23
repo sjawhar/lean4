@@ -1204,7 +1204,11 @@ class PhaseTest(Case):
         self.hb_used = {}
         # the modules whose report has a second command with the same values
         self.hb_twice = set()
-        for name, value in (('run_build', self.lake), ('heartbeat_compile', self.fake_heartbeats)):
+        # a container limited to 47.5 CPUs
+        self.cpu_max = self.tmp / 'cpu.max'
+        self.cpu_max.write_text('4750000 100000\n')
+        for name, value in (('run_build', self.lake), ('heartbeat_compile', self.fake_heartbeats),
+                            ('CGROUP_CPU_MAX', self.cpu_max)):
             patcher = mock.patch.object(chain, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1258,6 +1262,25 @@ class PhaseTest(Case):
         self.assertEqual(self.main(*self.args('run', '--phases', 'arm:simp')), 0, self.output)
         self.assertEqual(len(self.lake.calls), calls + 1)
 
+    def test_a_build_runs_as_many_commands_as_the_containers_cpu_limit_else_the_processors(self):
+        nproc = len(os.sched_getaffinity(0))
+        for text, jobs in (('4750000 100000\n', {'jobs': 48, 'from': 'cpu.max'}),
+                           ('200000 100000\n', {'jobs': 2, 'from': 'cpu.max'}),
+                           ('max 100000\n', {'jobs': nproc, 'from': 'nproc'}),
+                           ('', {'jobs': nproc, 'from': 'nproc'}), (None, {'jobs': nproc, 'from': 'nproc'})):
+            with self.subTest(cpu_max=text):
+                if text is None:
+                    self.cpu_max.unlink(missing_ok=True)
+                else:
+                    self.cpu_max.write_text(text)
+                self.assertEqual(chain.build_jobs(), jobs)
+
+    def test_a_tree_whose_lakecache_sets_another_job_count_is_refused_before_it_builds(self):
+        self.head_tree(PROJECT / 'head', 'export LEAN_NUM_THREADS=64\n')
+        self.assertEqual(self.main(*self.args('fresh')), 2)
+        self.assertIn("sets LEAN_NUM_THREADS to '64', not the harness's 48", self.output)
+        self.assertEqual(self.lake.calls, [])
+
     def test_run_builds_each_phase_once_and_a_second_run_skips_every_stored_phase(self):
         whatran = FIXTURES / 'whatran-50037287061-cut.jsonl'
         argv = self.args('run', '--phases', 'base,fresh,seconds,arm:', '--whatran', whatran)
@@ -1271,6 +1294,7 @@ class PhaseTest(Case):
             self.assertEqual(Path(env['LAKE_CACHE_DIR']).stat().st_size, 0)
             self.assertNotIn('LAKE_USAGE_CUTOFF_TRACE', env)
             self.assertTrue(env['PATH'].startswith(str(Path(env['LEAN_SYSROOT']) / 'bin')))
+            self.assertEqual(env['LEAN_NUM_THREADS'], '48')
         self.assertEqual(fresh['LAKE_USAGE_CUTOFF_KEEP'], 'false')
         self.assertNotIn('LAKE_USAGE_CUTOFF_KEEP', base)
         self.assertEqual(arm['LAKE_USAGE_KEYS_OFF'], '')
@@ -1283,6 +1307,7 @@ class PhaseTest(Case):
         result = json.loads((self.dir('arm-all') / 'result.json').read_text())
         self.assertEqual((result['lean_githash'], result['lake_version'], result['machine']),
                          ('fakegithash', 'Lake version 5.0.0-fake', MACHINE))
+        self.assertEqual(result['build_jobs'], {'jobs': 48, 'from': 'cpu.max'})
         self.assertEqual(result['identity'], {'role': 'implementer', 'run': 'R1', 'base': BASE, 'head': HEAD,
                                               'toolchain_sha256': self.tc_sha, 'patch': 'none',
                                               'targets_digest': TARGETS_DIGEST, 'phase': 'arm-all'})
@@ -1330,6 +1355,7 @@ class PhaseTest(Case):
         self.assertEqual(self.main(*argv), 0, self.output)
         sysroots = [Path(call['env']['LEAN_SYSROOT']) for call in self.lake.calls]
         self.assertEqual((sysroots[0].name, self.tc_sha in sysroots[1].parts), (before_sha, True))
+        self.assertEqual([call['env']['LEAN_NUM_THREADS'] for call in self.lake.calls], ['48', '48'])
         # one pair, stored together under its head toolchain
         results = {phase: json.loads((self.store.dir('R1', phase, pair=self.tc_sha) / 'result.json').read_text())
                    for phase in ('overhead-before', 'overhead-head')}
@@ -1337,6 +1363,7 @@ class PhaseTest(Case):
                           for phase, r in results.items()},
                          {'overhead-before': ('beforegithash', before_sha, self.tc_sha),
                           'overhead-head': ('fakegithash', self.tc_sha, self.tc_sha)})
+        self.assertEqual({r['build_jobs']['jobs'] for r in results.values()}, {48})
         # a stored pair is skipped whole; a pair whose head is not stored builds its before phase again with it
         calls = len(self.lake.calls)
         self.assertEqual(self.main(*argv), 0, self.output)

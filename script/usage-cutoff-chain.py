@@ -25,7 +25,8 @@ PHASE-FLAGS: --run RUNID --role implementer|tester --store DIR|gs://BUCKET/PREFI
 
 Each phase is one build of the run's tree through the tree's own tools/lb.sh in one absolute directory (--abs), with
 the toolchain first on PATH, LEAN_SYSROOT set, Lake's artifact cache off (LB_BENCHMARK=1, LAKE_ARTIFACT_CACHE=false,
-MACHCSL_LAKE_REMOTE=off, LAKE_CACHE_DIR a regular file) and LAKE_USAGE_CUTOFF=true:
+MACHCSL_LAKE_REMOTE=off, LAKE_CACHE_DIR a regular file), LAKE_USAGE_CUTOFF=true and LEAN_NUM_THREADS at the container's
+CPU limit (cgroup cpu.max, else the processors; result.json's `build_jobs`):
   base             BASE cold, with decision records; the workspace is then stored as the checkpoint of the arms
   fresh            HEAD cold with LAKE_USAGE_CUTOFF_KEEP=false; with --heartbeats, c-heartbeats' harness half: N modules
                    (those with the most keyed queries, then 50 more of that ranking at a time while they and the fork
@@ -1450,6 +1451,32 @@ def machine_info():
             'node': os.environ.get('CHAIN_NODE') or UNKNOWN}
 
 
+# The container's cgroup v2 CPU limit: `<quota> <period>`, or `max <period>` where it sets none.
+CGROUP_CPU_MAX = Path('/sys/fs/cgroup/cpu.max')
+
+
+def build_jobs():
+    """How many commands a phase's Lake runs at once (LEAN_NUM_THREADS, which Lake.buildSlotCount and Lean's task pool
+    read): the container's CPU limit (CGROUP_CPU_MAX, rounded up), else the processors this process may use. Lake's
+    own default is the node's processors, so under a lower limit each module's seconds would count its wait for a CPU."""
+    with contextlib.suppress(OSError, ValueError):
+        quota, period = CGROUP_CPU_MAX.read_text().split()[:2]
+        if quota != 'max' and int(period) > 0 and int(quota) > 0:
+            return {'jobs': -(-int(quota) // int(period)), 'from': 'cpu.max'}
+    return {'jobs': len(os.sched_getaffinity(0)) or os.cpu_count() or 1, 'from': 'nproc'}
+
+
+def jobs_readback(tree, env):
+    """Refuses a tree whose tools/lakecache.sh, which tools/lb.sh sources, sets another LEAN_NUM_THREADS than env's."""
+    if not (Path(tree) / 'tools/lakecache.sh').is_file():
+        return
+    value = tool_output(['bash', '-c', 'cd "$1" && { . tools/lakecache.sh; printf %s "${LEAN_NUM_THREADS-}"; }', '-',
+                         str(tree)], env, 'sourcing tools/lakecache.sh')
+    if value != env['LEAN_NUM_THREADS']:
+        raise Refusal(f'tools/lakecache.sh sets LEAN_NUM_THREADS to {value!r}, not the harness\'s '
+                      f'{env["LEAN_NUM_THREADS"]}')
+
+
 class Gcs:
     API = 'https://storage.googleapis.com'
 
@@ -1979,6 +2006,9 @@ def phase_build(args, store, sources, kind, keys_off, phase, out, work):
         env['LAKE_USAGE_CUTOFF_KEEP'] = 'false'
     if kind == 'fresh':
         extra['heartbeats_asked'] = args.heartbeats
+    extra['build_jobs'] = build_jobs()
+    env['LEAN_NUM_THREADS'] = str(extra['build_jobs']['jobs'])
+    jobs_readback(tree, env)
     code = run_build(tree, targets, env, out / 'build.log')
     extra['exit_code'] = code
     if code:
