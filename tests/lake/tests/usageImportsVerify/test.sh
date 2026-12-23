@@ -22,7 +22,7 @@ ALL="$ALL roots-graph-empty roots-graph-lacks-edit roots-gen-outside generated-e
 ALL="$ALL roots-graph-stale roots-unescaped roots-gen-inside"
 ALL="$ALL roots-graph-stale-outside roots-graph-aliased roots-glob-root roots-exe-root roots-gen-missing"
 ALL="$ALL restored-log restored-olean restored-log-subset restored-olean-after-log restored-trace-missing"
-ALL="$ALL restored-trace-malformed"
+ALL="$ALL restored-trace-malformed restored-log-limit"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do

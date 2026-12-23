@@ -102,35 +102,40 @@ rootsTop() {
   prepare T U -- T.Base T.Edit T.Spare T.Top U.Ci
   printf '+T.Top\n' > ../$NAME.roots
 }
-# noisyLog: T.Noisy imports T.Edit and logs a message that changes from its fifth compile under `verify` (the cutoff
-# off), the restored build's: the baseline, its repeat and round 1's two builds agree, and the restored build differs in
-# T.Noisy's log alone. Its count of compiles is ../$NAME.count
-noisyLog() {
-  cat > T/Noisy.lean <<EOF
-import T.Edit
+# noisyAt MODULE IMPORT FROM: T.MODULE imports T.IMPORT and logs a message that changes from its FROM-th compile under
+# `verify` (the cutoff off). Its count of compiles is ../$NAME.MODULE.count
+noisyAt() {
+  cat > T/$1.lean <<EOF
+import Lean
+import T.$2
 open Lean Elab Command in
 run_cmd do
   if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
-    let f : System.FilePath := "$PWD/../$NAME.count"
+    let f : System.FilePath := "$PWD/../$NAME.$1.count"
     let mut n := 0
     if ← f.pathExists then
       n := (← IO.FS.readFile f).trimAscii.copy.toNat!
     IO.FS.writeFile f (toString (n + 1))
-    logInfo m!"{if n + 1 ≥ 5 then "the restored build" else "every build before it"}"
-def noisyVal : Nat := editVal
+    logInfo m!"{if n + 1 ≥ $3 then "the restored build" else "every build before it"}"
+def val$1 : Nat := 0
 EOF
 }
+# noisyLog: T.Noisy imports T.Edit and its log changes from its fifth compile under `verify`, the restored build's:
+# the baseline, its repeat and round 1's two builds agree, and the restored build differs in T.Noisy's log alone
+noisyLog() {
+  noisyAt Noisy Edit 5
+}
 # restoredPrepare MODULE...: the workspace of the restored-build cases: T.Other also drops its unread import of T.Spare;
-# the workspace (T.Base, T.Edit, T.Other, T.Spare and MODULE...) is built, T.Edit and T.Other are analyzed, and the
-# count of compiles is set back to 0 for `verify`
+# the workspace (T.Base, T.Edit, T.Other, T.Spare and MODULE...) is built, T.Edit and T.Other (and ANALYZED, a comma
+# list) are analyzed, and the counts of compiles are set back to 0 for `verify`
 restoredPrepare() {
   toml
   test_run build T
   test_cmd $FIX chunk chunk.json T.Base T.Edit T.Other T.Spare "$@"
-  test_cmd $FIX manifest manifest.json T.Edit,T.Other T.Base T.Edit T.Other T.Spare "$@"
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other${ANALYZED:+,$ANALYZED} T.Base T.Edit T.Other T.Spare "$@"
   test_status 0 usage-imports project --manifest chunk.json --out readsets.json
   test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
-  rm -f ../$NAME.count
+  rm -f ../$NAME.count ../$NAME.*.count
 }
 # restoredTrace MODE: T.Late imports T.Edit, and its fifth compile under `verify`, the restored build's, deletes T.Base's
 # trace (MODE `missing`) or writes it with bytes that are not JSON (`malformed`); T.Base itself is not rebuilt. The
@@ -824,6 +829,29 @@ EOF
   test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=dropped'
   test_cmd grep -F 'the outputs of T.Agree differ' verify.json
   rexpect verify.json 'errors.0=null' 'rounds.1.pass#2' 'rounds.1.tried.0.1=Other'
+  ;;
+
+# Case 109 (SpeedLead's final gate on 1664ecc4, B1: a limit on the passes): T.Edit, T.Other, T.Third and T.Fourth
+# each drop T.Spare, and pass together in round 1. T.Noisy (importing T.Edit), T.Noisy2 (T.Other) and T.Noisy3
+# (T.Third) each log another message from the restored build of passes 1, 2 and 3 on (their 5th, 8th and 11th
+# compiles). Each restored build makes one more proposal invalid, and the next pass tries the others again (rounds 2
+# and 3, each passing); at the third, the pass limit, T.Fourth, which passed only together with T.Third, is invalid too
+restored-log-limit)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  printf 'import T.Base\nimport T.Spare\ndef thirdVal : Nat := base\n' > T/Third.lean
+  printf 'import T.Base\nimport T.Spare\ndef fourthVal : Nat := base\n' > T/Fourth.lean
+  noisyAt Noisy Edit 5
+  noisyAt Noisy2 Other 8
+  noisyAt Noisy3 Third 11
+  ANALYZED=T.Third,T.Fourth restoredPrepare T.Noisy T.Noisy2 T.Noisy3 T.Third T.Fourth
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=invalid' \
+    'T.Third remove=invalid' 'T.Fourth remove=invalid'
+  test_cmd grep -F 'it passed only together with T.Third, which the restored build made invalid' verify.json
+  rexpect verify.json 'errors.0=null' 'rounds.1.pass#2' 'rounds.1.tried.2.1=Fourth' 'rounds.2.pass#3' \
+    'rounds.2.tried.0.1=Third' 'rounds.2.tried.1.1=Fourth' 'rounds.2.build#0' 'rounds.3=null' \
+    'determinism.differ.1.when=restored 2' 'determinism.differ.2.when=restored 3'
   ;;
 
 # Case 107 (SpeedLead's quality review of 1664ecc4, finding 2): T.Noisy's log differs between the baseline's two builds
