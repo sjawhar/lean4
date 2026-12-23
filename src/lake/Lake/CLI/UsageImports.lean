@@ -1140,7 +1140,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         let fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x || orderPins.any (·.1 == x)
         let memoHit? : Option (Array Nat) := if !memoOn || frozenWhy?.isSome then none else
           match memo[i]! with
-          | some (p, ps, f) => if sameProps p props[i]! && ps == orderPins then some f else none
+          | some (p, ps, f) => if sameProps p props[i]! && (ps == ps || ps == orderPins) then some f else none
           | none => none
         if let some f := memoHit? then
           final := f
