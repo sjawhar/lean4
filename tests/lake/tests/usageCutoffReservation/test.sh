@@ -18,8 +18,9 @@
 #             error, and the `.olean`, `.ilean` and read record are those of a compile without the knob
 #   reserve   (Linux) `lean` reserves the heap with recording on and off; Lake and an executable built by Lake reserve
 #             nothing (their `VmSize`)
-# PLANT=complete (a control of the test): A's key is rewritten after A's second compile to say that its sealed reads are
-# complete and no reservation failed; B and C are then kept, and `failed` must fail.
+# PLANT=complete (a control of the test): after A's second compile, the importer views of A's key are rewritten to say
+# that its sealed reads are complete and no reservation failed (`plant_complete`); B and C are then kept, and `failed`
+# must fail.
 source ../common.sh
 ./clean.sh
 : "${CASES=failed reserved cache silent reserve}"
@@ -55,17 +56,41 @@ build() {
   (cd "$1" && LAKE_USAGE_DECISIONS="$PWD/$3.d1" LAKE_USAGE_CUTOFF_TRACE=1 "$LAKE" build -v T.Z > "$3.1" 2>&1) || return 1
   (cd "$1" && if [ -n "$knob" ]; then export LEAN_USAGE_HEAP_RESERVE_TEST=$REFUSE; fi &&
     LAKE_USAGE_DECISIONS="$PWD/$3.d2" LAKE_USAGE_CUTOFF_TRACE=1 "$LAKE" build -v T.A > "$3.2" 2>&1) || return 1
-  if [ "$PLANT" = complete ] && [ -n "$knob" ] && [ "${4:-}" = edited ]; then plant_complete "$1"; fi
+  if [ "$PLANT" = complete ] && [ -n "$knob" ] && [ "${4:-}" = edited ]; then plant_complete "$1" A || return 1; fi
   (cd "$1" && LAKE_USAGE_DECISIONS="$PWD/$3.d3" LAKE_USAGE_CUTOFF_TRACE=1 "$LAKE" build -v T.C > "$3.3" 2>&1) || return 1
   cat "$1/$3.1" "$1/$3.2" "$1/$3.3" > "$1/$3"
   cat "$1/$3.d1" "$1/$3.d2" "$1/$3.d3" > "$1/$3.decisions" 2>/dev/null || true
 }
-# plant_complete DIR: A's key says its sealed reads are complete and no reservation failed
+# plant_complete DIR MOD: the importer views of MOD's key (the pack's part `w`, `doc/dev/usekey.md`) say that its sealed
+# reads are complete and no reservation failed, and the key's `views` gives the digest and sizes of the views so written;
+# INVALID if the views say neither
 plant_complete() {
-  usepack_part "$1/$LIB/A.usepack" k |
-    sed -e 's/"recorderHeapFailure":"[^"]*"/"recorderHeapFailure":null/g' \
-      -e 's/"sealedReadsComplete":false/"sealedReadsComplete":true/g' > "$1/A.usekey.plant"
-  usepack_set "$1/$LIB/A.usepack" k "$1/A.usekey.plant" > /dev/null
+  local pack=$1/$LIB/$2.usepack
+  if { usepack_part "$pack" k > "$1/$2.k.plant" && usepack_part "$pack" w > "$1/$2.w.plant"; } &&
+    python3 - "$1/$2.k.plant" "$1/$2.w.plant" <<'PY' &&
+import hashlib, json, re, sys
+kf, wf = sys.argv[1], sys.argv[2]
+key, views = open(kf, encoding='utf-8').read(), open(wf, 'rb').read()
+ref = json.loads(key)['views']
+n, m = ref['importer'], ref['importerE']
+parts = [views[:n].decode()] + ([views[n:n + m].decode()] if m is not None else [])
+if not all('"recorderHeapFailure":"' in p and '"sealedReadsComplete":false' in p for p in parts):
+    sys.exit(f'{wf}: a view names no failed reservation, or marks its sealed reads complete')
+parts = [re.sub(r',"recorderHeapFailure":"[^"]*"', '', p)
+         .replace('"sealedReadsComplete":false', '"sealedReadsComplete":true').encode() for p in parts]
+new = b''.join(parts)
+ref = {'digest': hashlib.sha256(new).hexdigest()[:32], 'importer': len(parts[0]),
+       'importerE': len(parts[1]) if m is not None else None}
+key, k = re.subn(r'"views":\{[^}]*\}', lambda _: '"views":' + json.dumps(ref, separators=(',', ':')), key)
+if k != 1: sys.exit(f'{kf}: no views reference')
+open(kf, 'w', encoding='utf-8').write(key)
+open(wf, 'wb').write(new)
+PY
+    usepack_set "$pack" w "$1/$2.w.plant" > /dev/null && usepack_set "$pack" k "$1/$2.k.plant" > /dev/null; then
+    echo "PLANT=complete: $1's $2 key and views rewritten"
+  else
+    echo "INVALID: PLANT=complete did not apply to $1's $2"; fails=$((fails + 1)); return 1
+  fi
 }
 # decision DIR LOG MOD: MOD's verdict records in LOG.decisions, one compact JSON object a line
 decision() {
