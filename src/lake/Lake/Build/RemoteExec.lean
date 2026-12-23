@@ -866,10 +866,12 @@ public def startRemoteSession (ws : Workspace) : IO (Option (String × ExitCode)
   | _ => return none
 
 /--
-The service's state for the end-of-build line (contract C5.1): `idle` when no job asked whether to use the service
-(`ensureDecision`, which a job runs before its first action, `useService`, and a reader before its first fetch,
-`Module.fetchHeldForReader`). A fetch of held outputs, a hash action and a lost output's run again go on the bridge's
-connection without asking, so a build whose only requests are those also ends `idle`.
+The service's state for the end-of-build line (contract C5.1): `idle` when this process made no decision on the service
+(`ensureDecision`). `lake build` makes one at its start (`startRemoteSession`), so it never ends `idle`. Another command
+that runs a build, such as `lake lean` or `lake setup-file`, makes one before a job's first action (`useService`) and a
+reader's first fetch (`Module.fetchHeldForReader`), and under `wait` when a request finds no service (`awaitService`).
+It ends `idle` when its only requests were a module job's own fetches of held outputs, hash actions or a lost output's
+action sent again, which go on the bridge's connection without a decision.
 -/
 public def remoteDecisionState : BaseIO RemoteState := do
   match ← (remoteDecisionRef.atomically (getThe (Option SessionDecision)) : BaseIO _) with
