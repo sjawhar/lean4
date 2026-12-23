@@ -352,9 +352,57 @@ def runCycle (pkg : Package) : FetchM (Job Unit) := do
   let _x : Job Unit ← (pkg.facet `x).fetch
   fetchK pkg
 
+package_data dropped : String
+package_data publishing : String
+
+@[«package_facet»] def droppedFacet : PackageFacetDecl :=
+  ⟨`package.dropped, mkFacetJobConfig fun _ => do
+    recordEvent "creation-dropped"
+    return .pure "dropped"⟩
+
+@[«package_facet»] def publishingFacet : PackageFacetDecl :=
+  ⟨`package.publishing, mkFacetJobConfig fun _ => do
+    recordEvent "creation-publishing"
+    signal "publishing-started"
+    waitGate "publish-go"
+    return .pure "published"⟩
+
+/--
+A store write made while a publication waits in its section of the table's lock survives it. `publishJob`
+reads the live-join counter in that section before it writes the store, so a task T that holds the
+counter's slot (`IO.Ref.modify` with `dbgSleep`) stops the publication of `publishing` there. Meanwhile
+W takes `dropped` out of the store with one update, as `Build.dropKeys` does and as `evictBeforeReturn`
+evicts. A publication that writes the store with one update after T applies it to W's store; one that
+read the store before T and writes that read after T puts `dropped` back.
+-/
+def runDropDuringPublish (pkg : Package) : FetchM (Job Unit) := do
+  let res := (← getBuildContext).storeReservations
+  let store ← storeRef
+  let dropped := (pkg.facet `dropped).key
+  discard <| (← (pkg.facet `dropped).fetch).await
+  unless ((← store.get).get? dropped).isSome do error "dropDuringPublish: dropped was not stored"
+  let creator ← Job.async (prio := .dedicated) do
+    discard <| (← (pkg.facet `publishing).fetch).await
+  waitGate "publishing-started"
+  let hold ← Job.async (prio := .dedicated) do
+    signal "joins-held"
+    res.liveJoins.modify fun n => dbgSleep 600 fun _ => n
+  waitGate "joins-held"
+  IO.sleep 20
+  signal "publish-go"
+  -- The creation sees `publish-go` within 10 ms and returns; its publication then waits for T in the lock.
+  IO.sleep 200
+  store.modify (·.erase dropped)
+  recordEvent "w-erased"
+  hold.await
+  creator.await
+  IO.println s!"dropDuringPublish: dropped present={((← store.get).get? dropped).isSome}"
+  return .nil
+
 target run pkg : Unit := do
   match ← caseName with
   | "hitDrains" | "evictBeforeReturn" | "oneCreation" | "targetMiss" => runHeld pkg
   | "hookHitCycle-unset" | "hookHitCycle-set" => runCycle pkg
   | "evictedHit" | "aliasedEvictedHit" | "sameTaskNewer" => runEvicted pkg
+  | "dropDuringPublish" => runDropDuringPublish pkg
   | name => error s!"unknown hook case: {name}"

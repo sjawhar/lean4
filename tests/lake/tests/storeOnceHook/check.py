@@ -147,6 +147,12 @@ else:
             require(found(r"creation w\b") == ["creation w"], "W did not create once")
             counts([("@storeOnceHook:k", 2, 0), ("@storeOnceHook:l", 1, 0),
                     ("@storeOnceHook:m", 1, 0), ("@storeOnceHook:w", 1, 1)])
+    elif name == "dropDuringPublish":
+        require(events("creation-dropped") == 1, "dropped did not create once")
+        require(events("creation-publishing") == 1, "publishing did not create once")
+        require(events("w-erased") == 1, "W did not take dropped out of the store")
+        require(found(r"dropDuringPublish: dropped present=(\w+)") == ["false"],
+                "the publication's store write put back the key that W took out while it waited")
     else:
         require(False, f"unknown case: {name}")
 

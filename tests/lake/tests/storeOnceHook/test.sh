@@ -5,7 +5,7 @@ set +e
 
 cases=(hitDrains evictBeforeReturn hookHitCycle-unset hookHitCycle-set evictedHit
        aliasedEvictedHit sameTaskNewer targetMiss oneCreation checkFetchEndedJoin
-       residentCrossBuildRetainedJob)
+       residentCrossBuildRetainedJob dropDuringPublish)
 selected=()
 if [ "${STORE_ONCE_CASES+x}" = x ]; then
   read -r -a requested <<< "${STORE_ONCE_CASES//,/ }"
