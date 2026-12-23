@@ -376,10 +376,11 @@ def allowed : List (Name × String) := [
   (`Lean.Compiler.LCNF.Specialize.findSpecCache?, "records recordSpecLookup of the key before it reads the cache, \
     Specialize.lean:64-66"),
   (`Lean.Meta.Match.Extension.getMatcherInfo?, "records noteFound, MatcherInfo.lean:145-150"),
-  (`Lean.Meta.SynthInstance.getInstances, "records noteUsageInstance of the class before it reads, \
-    SynthInstance.lean:232-233"),
-  (`Lean.Meta.getGlobalInstancesByKey, "records noteTreeKeyed and noteUsageInstance of the class before it reads, \
-    and hands on only the entries its recorded query returns (LINUX-4034), SynthInstance.lean:274-281"),
+  (`Lean.Meta.SynthInstance.getInstances, "records noteUsageInstance of the class, and of the alias the instance index \
+    keys its lookup under, before it reads, SynthInstance.lean:244-247"),
+  (`Lean.Meta.getGlobalInstancesByKey, "records noteTreeKeyed and noteUsageInstance of the class, and of the alias the \
+    instance index keys its lookup under, before it reads, and hands on only the entries its recorded query returns \
+    (LINUX-4034), SynthInstance.lean:289-298"),
   (`Lean.Meta.isInstanceCore, "records noteFound, Instances.lean:398-400"),
   -- the running simp set (LINUX-4034's seal): its recorded readers
   (`Lean.Meta.Simp.Context.simpTheorems, "records noteTreeWhole of each set's extension tag, a whole read, \
