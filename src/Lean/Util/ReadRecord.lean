@@ -17,11 +17,11 @@ public section
 
 /-!
 The read record of a compile (`lean --reads=file`), format version 7: every observation that the compile made of the
-file system through the runtime's primitives, its removals, renames and hard links included, as a dependency file
-records a compile's inputs (a C compiler's `-MD`), less those that the toolchain's identity determines
-(`keyedByToolchain`). Lake decides from it whether the compile gets a key (`Lake.ModuleReads`): an observation the key
-determines is keyed, one of an object the compile itself allocated is scratch, and any other leaves the module with no
-key.
+file system or of the machine's state through the runtime's primitives, its removals, renames, hard links, rights and
+working directory changes included, as a dependency file records a compile's inputs (a C compiler's `-MD`), less those
+that the toolchain's identity determines (`keyedByToolchain`). Lake decides from it whether the compile gets a key
+(`Lake.ModuleReads`): an observation the key determines is keyed, one of an object the compile itself allocated is
+scratch, and any other leaves the module with no key.
 
 Each entry is one distinct (spelling, operation, device, inode), with the phases that made it merged: the path as the
 primitive got it, made absolute against the working directory; the operation: `open` (`IO.FS.Handle.mk` for reading),
@@ -30,17 +30,24 @@ primitive got it, made absolute against the working directory; the operation: `o
 rejected is a failed `exists`), `mmap` (`CompactedRegion.read`, which reads `.olean` files), `digest`
 (`Lean.ModuleUsage.fileDigest`, `fileDigestStamped`, `readFileStamped`), `stamp` (`fileStamp`, `fileMode`), `statfs`
 (`stampsFine`), `dlopen` (`Lean.loadDynlib`, `loadPlugin`), `create` (an allocation at a fixed name: a write-mode open,
-`IO.FS.createDir`), `mktemp` (an allocation at a random name: `IO.FS.createTempFile`, `createTempDir`), `remove`
-(`IO.FS.removeFile`), `rmdir` (`IO.FS.removeDir`), `rename` (`IO.FS.rename`: its source, and its target where it failed)
-or `link` (`IO.FS.hardLink`: the original and the link's name), each with the object it found at the name before; the
-phases: the header's import (`h`: the import loader's own search and loads, once per process, in `Lean.importModules`,
-before any imported code runs), compile-time code (`c`), or both; the object's state as the operation found it
-(`absent`, or its kind, size, and modification and status-change times; for `readdir`, `list:` and the names it
-returned, sorted, joined by `/`); the device and inode of the object it reached, from the descriptor where it opened
-one, empty if it failed; whether the operation allocated the object (`1`, for `create` and `mktemp` only: the name was
-absent and the allocation succeeded); and, for an `open` or a `digest`, the bytes that reads through its handle handed
-back, from the start of the file, as `<count>:<FNV-1a 64, 16 hex digits>` (`digest`), `varied` if two handles of the
-same object read different bytes or one wrote, rewound or truncated, and empty otherwise.
+`IO.FS.createDir`, `Lean.saveModuleData` of the temporary file it writes and of the name it renames it to; a write, an
+append or a save over a name that holds an object allocates nothing), `mktemp` (an allocation at a random name:
+`IO.FS.createTempFile`, `createTempDir`), `remove` (`IO.FS.removeFile`), `rmdir` (`IO.FS.removeDir`), `rename`
+(`IO.FS.rename`, `Lean.saveModuleData`: its source, and its target where it failed), `link` (`IO.FS.hardLink`: the
+original and the link's name), `chmod` (`IO.setAccessRights`) or `chdir` (`IO.Process.setCurrentDir`,
+`Std.Internal.UV.System.chdir`, spelled against the working directory before the change), each with the object it found
+at the name before, or `system`, a query of the machine's state (`Std.Internal.UV.System.cpuInfo`, `uptime`, the memory
+queries, `osHomedir`, `osGetPasswd`, `osGetGroup`, `osGetHostname`, `osUname`, `osGetPriority`, `osSetPriority`,
+`Std.Net.interfaceAddresses`, `Std.Internal.UV.DNS.getAddrInfo` and `getNameInfo`), whose spelling is the function's
+name and which has no object; the phases: the header's import (`h`: the import loader's own search and loads, once
+per process, in `Lean.importModules`, before any imported code runs), compile-time code (`c`), or both; the object's
+state as the operation found it (`absent`, or its kind, size, and modification and status-change times; for
+`readdir`, `list:` and the names it returned, sorted, joined by `/`); the device and inode of the object it reached,
+from the descriptor where it opened one, empty if it failed; whether the operation allocated the object (`1`, for
+`create` and `mktemp` only: the name was absent and the allocation succeeded); and, for an `open` or a `digest`, the
+bytes that reads through its handle handed back, from the start of the file, as `<count>:<FNV-1a 64, 16 hex digits>`
+(`digest`), `varied` if two handles of the same object read different bytes or one wrote, rewound, truncated or tried a
+lock that can fail (`tryLock`, which observes other processes' locks), and empty otherwise.
 
 Not recorded: a raw system call (e.g., in a precompiled extern), which is code written to evade the record, what a
 program the compile runs does, past the program's own file, and, during the header's import only, Lean's search for a

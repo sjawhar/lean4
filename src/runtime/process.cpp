@@ -75,6 +75,8 @@ extern "C" LEAN_EXPORT obj_res lean_io_process_get_current_dir() {
 }
 
 extern "C" LEAN_EXPORT obj_res lean_io_process_set_current_dir(b_obj_arg path) {
+    // Whether it succeeds observes the directory, recorded against the working directory before the change
+    lean_io_record_path(string_cstr(path), "chdir");
     if (SetCurrentDirectory(string_cstr(path))) {
         return io_result_mk_ok(box(0));
     } else {
@@ -327,6 +329,8 @@ extern "C" LEAN_EXPORT obj_res lean_io_process_get_current_dir() {
 }
 
 extern "C" LEAN_EXPORT obj_res lean_io_process_set_current_dir(b_obj_arg path) {
+    // Whether it succeeds observes the directory, recorded against the working directory before the change
+    lean_io_record_path(string_cstr(path), "chdir");
     if (!chdir(string_cstr(path))) {
         return io_result_mk_ok(box(0));
     } else {

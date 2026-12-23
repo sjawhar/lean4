@@ -8,6 +8,7 @@ Author: Sofia Rodrigues
 #include <string>
 #include "runtime/uv/system.h"
 #include "runtime/uv/util.h"
+#include "runtime/io.h"
 
 namespace lean {
 #ifndef LEAN_EMSCRIPTEN
@@ -53,6 +54,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_set_process_title(b_obj_arg title) {
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_uptime() {
     double uptime;
 
+    // A query of the machine's state (`/proc/uptime`), which no key determines
+    lean_io_record_name("Std.Internal.UV.System.uptime", "system", "query");
     int result = uv_uptime(&uptime);
 
     if (result < 0) {
@@ -81,6 +84,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_cpu_info() {
     uv_cpu_info_t* cpu_infos;
     int count;
 
+    // A query of the machine's state (`/proc/cpuinfo`, `/proc/stat`, `/sys`), which no key determines
+    lean_io_record_name("Std.Internal.UV.System.cpuInfo", "system", "query");
     int result = uv_cpu_info(&cpu_infos, &count);
 
     if (result < 0) {
@@ -144,6 +149,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_chdir(b_obj_arg path) {
         return mk_embedded_nul_error(path);
     }
 
+    // Whether it succeeds observes the directory, recorded against the working directory before the change
+    lean_io_record_path(path_str, "chdir");
     int result = uv_chdir(path_str);
 
     if (result < 0) {
@@ -155,6 +162,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_chdir(b_obj_arg path) {
 
 // Std.Internal.UV.System.osHomedir : IO String
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_homedir() {
+    // `HOME`, else the user's entry in the password database (`/etc/passwd`), which no key determines
+    lean_io_record_name("Std.Internal.UV.System.osHomedir", "system", "query");
     return get_uv_string(uv_os_homedir);
 }
 
@@ -167,6 +176,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_tmpdir() {
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_get_passwd() {
     uv_passwd_t passwd;
 
+    // The user's entry in the password database (`/etc/passwd`), which no key determines
+    lean_io_record_name("Std.Internal.UV.System.osGetPasswd", "system", "query");
     int result = uv_os_get_passwd(&passwd);
 
     if (result < 0) {
@@ -195,6 +206,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_get_passwd() {
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_get_group(uint64_t gid) {
 #if UV_VERSION_HEX >= 0x012D00
     uv_group_t group;
+    // An entry of the group database (`/etc/group`), which no key determines
+    lean_io_record_name("Std.Internal.UV.System.osGetGroup", "system", "query");
     int result = uv_os_get_group(&group, gid);
 
     if (result == UV_ENOENT) {
@@ -349,6 +362,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_gethostname() {
     char hostname[256];
     size_t size = sizeof(hostname);
 
+    // The machine's name, which no key determines
+    lean_io_record_name("Std.Internal.UV.System.osGetHostname", "system", "query");
     int result = uv_os_gethostname(hostname, &size);
 
     if (result < 0) {
@@ -363,6 +378,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_gethostname() {
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_getpriority(uint64_t pid) {
     int priority;
 
+    // A process's priority, which no key determines
+    lean_io_record_name("Std.Internal.UV.System.osGetPriority", "system", "query");
     int result = uv_os_getpriority(pid, &priority);
 
     if (result < 0) {
@@ -378,6 +395,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_setpriority(uint64_t pid, int64_t
         return io_result_mk_uv_error(UV_EINVAL);
     }
 
+    // Whether it succeeds observes the process `pid` (whether it exists, whose it is)
+    lean_io_record_name("Std.Internal.UV.System.osSetPriority", "system", "query");
     int result = uv_os_setpriority(pid, (int)priority);
 
     if (result < 0) {
@@ -391,6 +410,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_setpriority(uint64_t pid, int64_t
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_uname() {
     uv_utsname_t uname_info;
 
+    // The kernel's name, release and version and the machine's architecture, which no key determines
+    lean_io_record_name("Std.Internal.UV.System.osUname", "system", "query");
     int result = uv_os_uname(&uname_info);
 
     if (result < 0) {
@@ -522,18 +543,24 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_exepath() {
 
 // Std.Internal.UV.System.freeMemory : IO UInt64
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_get_free_memory() {
+    // A query of the machine's state (`/proc/meminfo`), which no key determines
+    lean_io_record_name("Std.Internal.UV.System.freeMemory", "system", "query");
     uint64_t mem = uv_get_free_memory();
     return lean_io_result_mk_ok(lean_box_uint64(mem));
 }
 
 // Std.Internal.UV.System.totalMemory : IO UInt64
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_get_total_memory() {
+    // A query of the machine's state (`/proc/meminfo`), which no key determines
+    lean_io_record_name("Std.Internal.UV.System.totalMemory", "system", "query");
     uint64_t mem = uv_get_total_memory();
     return lean_io_result_mk_ok(lean_box_uint64(mem));
 }
 
 // Std.Internal.UV.System.constrainedMemory : IO UInt64
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_get_constrained_memory() {
+    // A query of the machine's state (the cgroup's limit, under `/sys/fs/cgroup`), which no key determines
+    lean_io_record_name("Std.Internal.UV.System.constrainedMemory", "system", "query");
     uint64_t mem = uv_get_constrained_memory();
     return lean_io_result_mk_ok(lean_box_uint64(mem));
 }
@@ -541,6 +568,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_get_constrained_memory() {
 // Std.Internal.UV.System.availableMemory : IO UInt64
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_get_available_memory() {
 #if UV_VERSION_HEX >= 0x012D00
+    // A query of the machine's state (`/proc/meminfo` and the cgroup's limit), which no key determines
+    lean_io_record_name("Std.Internal.UV.System.availableMemory", "system", "query");
     uint64_t mem = uv_get_available_memory();
     return lean_io_result_mk_ok(lean_box_uint64(mem));
 #else

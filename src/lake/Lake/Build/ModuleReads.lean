@@ -363,7 +363,9 @@ observation is, in this order:
   The source is never keyed here: a compile-time read of it as bytes sees line endings, which Lake's source hash leaves
   out.
 * else, it leaves the compile with no key; `first?` names the first such observation. So does any operation this rule
-  does not name, which is never skipped.
+  does not name, which is never skipped: among them a `create` that allocated nothing (a write, an append or a save of
+  module data over a name that holds an object) of an object the compile did not allocate, a `chmod` or a `chdir`
+  outside the compile's own objects, and every `system` entry, a query of the machine's state with no object.
 
 A `remove`, `rmdir`, `rename` or `link` (whose success or failure observes what is at the name) is scratch only in a
 scratch directory, or where the compile allocated that object (device and inode) at that very name: it frees or moves
