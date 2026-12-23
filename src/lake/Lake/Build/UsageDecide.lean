@@ -689,9 +689,18 @@ public def decide (f : Facts m) : m Decision := do
   if usage.foundAll.isSome || !usage.readStates.isEmpty || !usage.readScopes.isEmpty ||
       !usage.readInstances.isEmpty then
     let workspace : NameSet := f.closure.foldl (init := {}) fun s cm => if cm.workspace then s.insert cm.name else s
+    -- The modules whose rows the compile digested, in its order: those it loaded with data, as it loaded them. A
+    -- `module` file's compile loads a module where an import it can see first reaches it (`importModulesCore`), not
+    -- where a depth-first walk of every import does (`importOrder`), so a closure checked row by row takes the
+    -- compile's own order (`closureFlat`, whose rows `flatMismatch?` bound to the current headers above); any other
+    -- closure loads every import, in `importOrder`.
+    let loaded? := loadedWithData? usage flat
+    let order ← if flat && !usage.closureFlat.isEmpty then
+        pure <| usage.closureFlat.filterMap fun r => if r.hasData then some r.module else none
+      else f.importOrder
     let mut current : Array (Name × UsageImport) := #[]
     let mut seen : NameSet := {}
-    for dep in ← f.importOrder do
+    for dep in order do
       unless workspace.contains dep do continue
       let some imp ← f.view dep
         | return .compile {rule := "no-current-record", module? := dep, artifact? := ".usage"} <|
@@ -699,7 +708,7 @@ public def decide (f : Facts m) : m Decision := do
       current := current.push (dep, imp)
       seen := seen.insert dep
     for cm in f.closure do
-      if cm.workspace && !seen.contains cm.name then
+      if cm.workspace && !seen.contains cm.name && loaded?.all (·.contains cm.name) then
         return .compile {rule := "closure-order", module? := cm.name} <|
           s!"the import order of {cm.name}, whose imported data it read, is unavailable"
     let digest := ModuleUsage.readClosureDigest
