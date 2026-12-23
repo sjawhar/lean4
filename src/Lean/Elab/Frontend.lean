@@ -295,11 +295,15 @@ private def heartbeatReportField (s : String) : String :=
 the extension `hbreport`). It decides nothing. Line 1 is `# heartbeat-report v1 module=M thrown=N kernel_thrown=K`, the
 heartbeat exceptions of the elaborator and of the kernel, caught or not. Then one tab-separated row per command, by
 position: `line:column`, the command's name (`heartbeatCommandName`), the heartbeats used and the budget at its
-tightest check (the largest used/budget among all of the command's checks, `maxHeartbeats`, `synthInstance` and any
-other scope, on any thread; `0 0` when it made none), and the exceptions thrown in it. The end of input is a command
-too (`Lean.Parser.Command.eoi`). Checks at a position outside every command go to a row whose position is `-` and name
-`<outside>`. Kernel exceptions have no position. The module and command names are written with `\`, newline and tab
-escaped (`heartbeatReportField`), so every row is one line. -/
+tightest check (the largest used/budget among the command's checks of `maxHeartbeats` and any other scope but instance
+synthesis's, on any thread; `0 0` when it made none), and the exceptions of those scopes thrown in it. A command that
+made a check of instance synthesis's own budget (`synthInstance.maxHeartbeats`) or threw its exception has a second
+row at its position, named `synthInstance <name>`, with the same fields for those checks alone: the two budgets differ
+(20000 and 200000 thousand heartbeats by default), and a command whose checks of each nearly tie in used/budget would
+otherwise report one budget or the other as the counts' noise falls. The end of input is a command too
+(`Lean.Parser.Command.eoi`). Checks at a position outside every command go to a row whose position is `-` and name
+`<outside>` (`synthInstance <outside>` for instance synthesis's). Kernel exceptions have no position. The module and
+command names are written with `\`, newline and tab escaped (`heartbeatReportField`), so every row is one line. -/
 private def writeHeartbeatReport (path : System.FilePath) (module : Name) (fileMap : FileMap)
     (trees : Array InfoTree) : IO Unit := do
   let flat ← Core.heartbeatReportRows
@@ -308,17 +312,20 @@ private def writeHeartbeatReport (path : System.FilePath) (module : Name) (fileM
     return ((← stx.getPos?).byteIdx, (← stx.getTailPos?).byteIdx, heartbeatCommandName stx)
   let cmds := (cmds.qsort (·.1 < ·.1)).foldl (init := #[]) fun acc c =>
     if acc.back?.any (·.1 == c.1) then acc else acc.push c
-  -- per command, and a last entry for positions outside every command: used, budget, thrown
-  let mut rows := Array.replicate (cmds.size + 1) ((0 : Nat), (0 : Nat), (0 : Nat))
-  for i in [0:(flat.size - 2) / 4] do
-    let (pos, used, max, thrown) := (flat[4 * i]!, flat[4 * i + 1]!, flat[4 * i + 2]!, flat[4 * i + 3]!)
+  -- per kind (`Core.heartbeatReportRows`), per command and a last entry for positions outside every command: used,
+  -- budget, thrown
+  let n := cmds.size + 1
+  let mut rows := Array.replicate (2 * n) ((0 : Nat), (0 : Nat), (0 : Nat))
+  for i in [0:(flat.size - 2) / 5] do
+    let (pos, kind, used, max, thrown) :=
+      (flat[5 * i]!, flat[5 * i + 1]!, flat[5 * i + 2]!, flat[5 * i + 3]!, flat[5 * i + 4]!)
     -- the last command that starts at or before `pos`, if `pos` is within it
     let mut lo := 0
     let mut hi := cmds.size
     while lo < hi do
       let mid := (lo + hi) / 2
       if cmds[mid]!.1 ≤ pos then lo := mid + 1 else hi := mid
-    let j := if lo > 0 && pos ≤ cmds[lo - 1]!.2.1 then lo - 1 else cmds.size
+    let j := (if kind == 0 then 0 else n) + if lo > 0 && pos ≤ cmds[lo - 1]!.2.1 then lo - 1 else cmds.size
     let (u, m, t) := rows[j]!
     let (u, m) := if max > 0 && (m == 0 || used * m > u * max) then (used, max) else (u, m)
     rows := rows.set! j (u, m, t + thrown)
@@ -329,8 +336,13 @@ private def writeHeartbeatReport (path : System.FilePath) (module : Name) (fileM
     let p := fileMap.toPosition ⟨start⟩
     let (u, m, t) := rows[j]!
     out := out ++ s!"{p.line}:{p.column}\t{heartbeatReportField name}\t{u}\t{m}\t{t}\n"
+    let (u, m, t) := rows[n + j]!
+    if m > 0 || t > 0 then
+      out := out ++ s!"{p.line}:{p.column}\tsynthInstance {heartbeatReportField name}\t{u}\t{m}\t{t}\n"
   let (u, m, t) := rows[cmds.size]!
   if m > 0 || t > 0 then out := out ++ s!"-\t<outside>\t{u}\t{m}\t{t}\n"
+  let (u, m, t) := rows[n + cmds.size]!
+  if m > 0 || t > 0 then out := out ++ s!"-\tsynthInstance <outside>\t{u}\t{m}\t{t}\n"
   IO.FS.writeFile path out
 
 @[noinline]
@@ -354,7 +366,15 @@ def runFrontend
     (codegen : Environment → IO Unit := fun _ => pure ())
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
-  if oleanFileName?.isSome && usageFileName?.isSome then
+  -- Without a recorder heap (`usageHeapUsable`), no recorder runs inside any command: its allocations would move the
+  -- compile's own objects and change its heartbeats. The usage record then says why it is incomplete.
+  let recording := oleanFileName?.isSome && usageFileName?.isSome
+  -- queried with recording on or off alike, so that both compiles do the same work before their commands
+  let heapFailure ← usageHeapFailure
+  let heapUsable ← usageHeapUsable
+  if recording && heapFailure != 0 then
+    IO.eprintln s!"lean: {if heapUsable then "usage recording in the compile's arenas (test fallback)" else "usage recording off for this compile"}: recorder heap not reserved: {heapFailure}"
+  if recording && heapUsable then
     enableUsageRecording
     ModuleUsage.prepareReadRecording
   let inputCtx := Parser.mkInputContext input fileName
@@ -468,11 +488,10 @@ def runFrontend
   let (written, usage?) ← match oleanFileName? with
     | none => pure (env, none)
     | some oleanFileName => do
-      let recorded ← recordedDeclConsts
       -- the digests cover the exported axioms, so both take the stored ones
       let stored := if usageFileName?.isSome then storeExportedAxioms env else env
       let usage? := usageFileName?.map fun usageFileName =>
-        let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored recorded)
+        let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored)
         let own := ModuleUsage.localDigestsOf stored nodes
         let provides := ModuleUsage.ownProvides stored
         let indirect := ModuleUsage.ownIndirect stored
@@ -518,12 +537,13 @@ def runFrontend
 
   -- Last of the outputs: the usage data records every name resolved in writing the others.
   if let some (usageFileName, nodes, own, provides, indirect) := usage? then
-    let used ← ModuleUsage.usedFromInfoTrees trees (← usedNames)
+    let used ← if heapUsable then ModuleUsage.usedFromInfoTrees trees (← usedNames) else pure {}
     profileitIO "usage data" finalOpts do
       -- the workspace modules: those Lake gave the artifacts of (`ModuleSetup.importArts`)
       let workspace := setup?.elim {} fun s => s.importArts.foldl (fun acc n _ => acc.insert n) ({} : NameSet)
       ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)
         (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts (workspace := workspace)
+        (recorderHeapFailure := heapFailure)
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps

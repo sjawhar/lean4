@@ -1,0 +1,9 @@
+the judgement reports a constant and a noisy shift but not a transient one: true
+commands compared: true
+commands whose heartbeats differ with recording on: #[]
+the plant changes a command's heartbeats: true
+commands whose heartbeats differ with the reservation refused: #[]
+commands whose heartbeats the fallback changes with recording off: #[]
+the fallback in the compile's arenas changes a command's heartbeats: true
+the compile-heap switch changes commands' heartbeats: true
+the compile-heap switch changes a probe's heartbeats: true

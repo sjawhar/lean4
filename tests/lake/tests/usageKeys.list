@@ -1,0 +1,101 @@
+# The tests of the finer usage keys (LINUX-4034), per key: `KEY SUITE CASE KIND [VAR=VALUE...]`. SUITE is a directory
+# under tests/lake/tests (its cases run in every slice sN/ of it), CASE a case of the suite's harness, KIND one of
+#   control    a planted control: a change the key must rerun B for, or keep B across
+#   pair       a covered/uncovered pair: B kept with the key on, compiled on the base (TREEKEYS_BASE=1)
+#   off        the key switched off (LAKE_USAGE_KEYS_OFF): B compiles, the reason names `key-off`
+#   whole      a whole read the key keeps on purpose (a public getter, a library callback): B compiles
+#   generated  cases a generator makes: its trailing VAR=VALUE words give a small case count and a fixed seed, which
+#              a fast run sets (the full run leaves them unset)
+# A run of one case sets `CASES=CASE` in SUITE's slice that holds it. The named-test Job and the pull request body read
+# this list.
+simp usageCutoffTreeKeys tk_root_hit control
+simp usageCutoffTreeKeys tk_root_hit_pre control
+simp usageCutoffTreeKeys tk_root_simponly pair
+simp usageCutoffTreeKeys tk_root_simproc pair
+simp usageCutoffTreeKeys tk_off_simp off
+simp usageCutoffTreeKeys tk_simp_hit control
+simp usageCutoffTreeKeys tk_simp_other pair
+simp usageCutoffTreeKeys tk_tree_id_keep pair
+simp usageCutoffTreeKeys tk_skip_shared pair
+simp usageCutoffTreeKeys tk_skip_budget control
+simp usageCutoffTreeKeys tk_skip_mismatch control
+simp usageCutoffTreeKeys tk_skip_star control
+simp usageCutoffTreeKeys tk_skip_nokey control
+inst usageCutoffTreeKeys tk_skip_unify control
+extradecl usageCutoffTreeKeys tk_xd_keep pair
+extradecl usageCutoffTreeKeys tk_xd_hit control
+extradecl usageCutoffTreeKeys tk_xd_indirect control
+extradecl usageCutoffTreeKeys tk_xd_code control
+extradecl usageCutoffTreeKeys tk_xd_off off
+simp usageCutoffTreeKeys tk_struct_other pair
+simp usageCutoffTreeKeys tk_simp_insert_other pair
+simp usageCutoffTreeKeys tk_scope_inactive pair
+simp usageCutoffTreeKeys tk_simp_lit pair
+simp usageCutoffTreeKeys tk_simp_noindex control
+simp usageCutoffTreeKeys tk_simp_prio control
+simp usageCutoffTreeKeys tk_simp_rev control
+simp usageCutoffTreeKeys tk_simp_unrev control
+simp usageCutoffTreeKeys tk_simp_deep control
+simp usageCutoffTreeKeys tk_simp_alias control
+simp usageCutoffTreeKeys tk_simp_eta control
+simp usageCutoffTreeKeys tk_simp_proj control
+simp usageCutoffTreeKeys tk_simp_prefix control
+simp usageCutoffTreeKeys tk_scope_active control
+simp usageCutoffTreeKeys tk_simp_unfold control
+simp usageCutoffTreeKeys tk_simp_rfl control
+simp usageCutoffTreeKeys tk_simproc_code control
+simp usageCutoffTreeKeys tk_simp_direct control
+simp usageCutoffTreeKeys tk_simp_local_erase control
+simp usageCutoffTreeKeys tk_scope_marker control
+simp usageCutoffTreeKeys tk_simp_shape control
+simp usageCutoffTreeKeys tk_simp_taken control
+simp usageCutoffTreeKeys tk_simp_insert_hit control
+simp usageCutoffTreeKeys tk_name_erase control
+simp usageCutoffTreeKeys tk_name_erase_other pair
+simp usageCutoffTreeKeys tk_name_converse control
+simp usageCutoffTreeKeys tk_name_converse_other pair
+simp usageCutoffTreeKeys tk_name_fold pair
+simp usageCutoffTreeKeys tk_simp_listed whole
+grind usageCutoffTreeKeys tk_grind_hit control
+grind usageCutoffTreeKeys tk_grind_cases control
+grind usageCutoffTreeKeys tk_grind_erase control
+grind usageCutoffTreeKeys tk_grind_other pair
+grind usageCutoffTreeKeys tk_grind_struct pair
+grind usageCutoffTreeKeys tk_grind_bvdecide pair
+grind usageCutoffTreeKeys tk_grind_bvdecide_meet pair
+grind usageCutoffTreeKeys tk_grind_bvnorm_meet pair
+grind usageCutoffTreeKeys tk_grind_bvdecide_norm control
+grind usageCutoffTreeKeys tk_grind_bvnorm_norm control
+grind usageCutoffTreeKeys tk_off_grind off
+grind usageCutoffTreeKeys tk_grind_listed whole
+inst usageCutoffTreeKeys tk_inst_hit control
+inst usageCutoffTreeKeys tk_inst_star control
+inst usageCutoffTreeKeys tk_inst_prio control
+inst usageCutoffTreeKeys tk_inst_cache control
+inst usageCutoffTreeKeys tk_inst_fvar pair
+inst usageCutoffTreeKeys tk_inst_outparam control
+inst usageCutoffTreeKeys tk_inst_default whole
+inst usageCutoffTreeKeys tk_inst_other pair
+inst usageCutoffTreeKeys tk_off_inst off
+inst usageCutoffTreeKeys tk_inst_libsimproc control
+inst usageCutoffTreeKeys tk_inst_local pair
+inst usageCutoffTreeKeys tk_inst_local_imp pair
+inst usageCutoffTreeKeys tk_inst_local_use pair
+grind usageCutoffTreeKeys tk_libsimp_grind_keep pair
+inst usageCutoffTreeKeys tk_libsimp_inst_keep pair
+grind usageCutoffTreeKeys tk_libsimp_inner_hit control
+grind usageCutoffTreeKeys tk_libsimp_inner_other pair
+simp usageCutoffTreeKeys tk_seal_whole_ctx control
+simp usageCutoffTreeKeys tk_seal_whole_get control
+simp usageCutoffTreeKeys tk_seal_keyed_hit control
+simp usageCutoffTreeKeys tk_seal_keyed_miss pair
+simp usageCutoffTreeKeys tk_seal_noread_keep pair
+simp usageCutoffTreeKeys tk_seal_name_unfold control
+simp usageCutoffTreeKeys tk_seal_local pair
+simp usageCutoffTreeKeys tk_seal_let pair
+simp usageCutoffTreeKeys tk_seal_at_h pair
+simp usageCutoffTreeKeys tk_seal_simp_all pair
+inst usageCutoffTreeKeys tk_inst_local_imp_use pair
+inst usageCutoffTreeKeys tk_inst_bykey_other pair
+inst usageCutoffTreeKeys tk_inst_bykey_hit control
+inst usageCutoffTreeKeys tk_inst_index_whole whole

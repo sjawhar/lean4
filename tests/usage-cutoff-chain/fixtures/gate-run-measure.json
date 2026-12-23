@@ -1,0 +1,5 @@
+{
+  "Other": "keep",
+  "Reader": "compile: the Lean.Meta.simpExtension entries of its closure changed",
+  "Seed": null
+}

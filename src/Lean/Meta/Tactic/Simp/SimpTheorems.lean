@@ -13,6 +13,8 @@ import Lean.Meta.Eqns
 import Lean.Meta.WHNF
 public import Init.Data.Format.Macro
 import Lean.ExtraModUses
+public import Lean.Util.ModuleUsage.TreeRegistry
+import Lean.Util.UsedByChecks
 public section
 
 /-!
@@ -607,13 +609,25 @@ structure SimpTheorems where
   toUnfold     : PHashSet Name := {}
   erased       : PHashSet Origin := {}
   toUnfoldThms : PHashMap Name (Array Name) := {}
+  /-- The hash of the name of the simp extension whose state this is (`Lean.usageTreeId`), set once the import has
+  folded in the imported entries (`mkSimpExt`) and kept by every update; `0` for a set built here (`simp only [...]`)
+  and during that fold. The usage data records each query of `pre` and `post` with its tree (LINUX-4034). A scalar, so
+  it adds no allocation. -/
+  usageTree    : UInt64 := 0
   deriving Inhabited
 
+/-- `noteTreeName n x` when `d` holds an extension's entries (`usageTree ≠ 0`): a set built here holds only this
+module's own entries, and the import's fold of an extension's entries is no read of the module. -/
+@[inline] private def SimpTheorems.noteEntryName {α : Type} (d : SimpTheorems) (n : Name) (x : α) : α :=
+  if d.usageTree != 0 then noteTreeName n x else x
+
+/-- Erases `thmId`, and for a declaration its equation theorems: it looks up the declaration's equation list, and
+records the name it asks about. -/
 partial def SimpTheorems.eraseCore (d : SimpTheorems) (thmId : Origin) : SimpTheorems :=
   let d := { d with erased := d.erased.insert thmId, lemmaNames := d.lemmaNames.erase thmId }
   if let .decl declName .. := thmId then
     let d := { d with toUnfold := d.toUnfold.erase declName }
-    if let some thms := d.toUnfoldThms.find? declName then
+    if let some thms := d.noteEntryName declName (d.toUnfoldThms.find? declName) then
       let dummy := true
       thms.foldl (init := d) (eraseCore · <| .decl · dummy (inv := false))
     else
@@ -622,7 +636,7 @@ partial def SimpTheorems.eraseCore (d : SimpTheorems) (thmId : Origin) : SimpThe
     d
 
 private def eraseIfExists (d : SimpTheorems) (thmId : Origin) : SimpTheorems :=
-  if d.lemmaNames.contains thmId then
+  if d.noteEntryName thmId.key (d.lemmaNames.contains thmId) then
     d.eraseCore thmId
   else
     d
@@ -660,13 +674,13 @@ def SimpTheorems.addLetDeclToUnfold (d : SimpTheorems) (fvarId : FVarId) : SimpT
 
 /-- Return `true` if `declName` is tagged to be unfolded using `unfoldDefinition?` (i.e., without using equational theorems). -/
 def SimpTheorems.isDeclToUnfold (d : SimpTheorems) (declName : Name) : Bool :=
-  d.toUnfold.contains declName
+  noteTreeName declName (d.toUnfold.contains declName)
 
 def SimpTheorems.isLetDeclToUnfold (d : SimpTheorems) (fvarId : FVarId) : Bool :=
   d.toUnfold.contains fvarId.name -- See comment at `addLetDeclToUnfold`
 
 def SimpTheorems.isLemma (d : SimpTheorems) (thmId : Origin) : Bool :=
-  d.lemmaNames.contains thmId
+  noteTreeName thmId.key (d.lemmaNames.contains thmId)
 
 /-- Register the equational theorems for the given definition. -/
 def SimpTheorems.registerDeclToUnfoldThms (d : SimpTheorems) (declName : Name) (eqThms : Array Name) : SimpTheorems :=
@@ -676,7 +690,7 @@ def SimpTheorems.erase [Monad m] [MonadLog m] [AddMessageContext m] [MonadOption
     (d : SimpTheorems) (thmId : Origin) : m SimpTheorems := do
   if d.isLemma thmId ||
     match thmId with
-    | .decl declName .. => d.isDeclToUnfold declName || d.toUnfoldThms.contains declName
+    | .decl declName .. => d.isDeclToUnfold declName || noteTreeName declName (d.toUnfoldThms.contains declName)
     | _ => false
   then
     return d.eraseCore thmId
@@ -729,6 +743,34 @@ def addSimpTheorem (ext : SimpExtension) (declName : Name) (post : Bool) (inv : 
     ext.add (SimpEntry.thm simpThm) attrKind
 
 
+/-- The keys of an exported simp entry (`ModuleUsage.IndexedExtension`): a theorem by the codes of its key path and its
+origin's declaration, a definition to unfold by its name, an equation list by the definition and its equations. -/
+private unsafe def simpEntryKeysUnsafe (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys :=
+  match (unsafeCast e : ScopedEnvExtension.Entry SimpEntry) with
+  | .global (.thm t) => some {
+      bucket := (t.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket
+      path := t.keys.map (·.usageCode)
+      names := #[hash t.origin.key]
+      tree := if t.post then 1 else 0 }
+  | .global (.toUnfold n) => some { bucket := ModuleUsage.treeNoBucket, path := #[], names := #[hash n] }
+  | .global (.toUnfoldThms n thms) =>
+    some { bucket := ModuleUsage.treeNoBucket, path := #[], names := (#[n] ++ thms).map hash }
+  | .scoped .. => none
+
+@[implemented_by simpEntryKeysUnsafe]
+private opaque simpEntryKeys (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys
+
+/-- The trie and bucket `simpEntryKeys` gives an entry, without its key path. -/
+private unsafe def simpEntryBucketUnsafe (e : EnvExtensionEntry) : Option (UInt64 × UInt64) :=
+  match (unsafeCast e : ScopedEnvExtension.Entry SimpEntry) with
+  | .global (.thm t) =>
+    some (if t.post then 1 else 0, (t.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket)
+  | .global (.toUnfold _) | .global (.toUnfoldThms ..) => some (0, ModuleUsage.treeNoBucket)
+  | .scoped .. => none
+
+@[implemented_by simpEntryBucketUnsafe]
+private opaque simpEntryBucket (e : EnvExtensionEntry) : Option (UInt64 × UInt64)
+
 /-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
 sealed-data census and `Lean.sealedDataReaders` list it by a stable name (LINUX-2693). -/
 private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
@@ -738,15 +780,21 @@ every function its relaxed read-policy flags vouch for, so it passes it, and a w
 it keeps its precision (LINUX-2693). -/
 @[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
 
-/-- The extension of a simp set. Not inlined and not specialized: its body names this module's toolchain mark
-(`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+/-- The extension of a simp set, registered as indexed by its entries' keys (LINUX-4034). Not inlined and not
+specialized: its body names this module's toolchain mark (`toolchainMark`), which a copy in other code would name too
+(LINUX-2693). -/
 @[noinline, nospecialize]
-def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension :=
+def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension := do
+  ModuleUsage.registerIndexedExtension
+    { name, kind := .strict, tries := #[0, 1], keys := simpEntryKeys, bucketOf := simpEntryBucket }
   -- every function the import runs is this helper's own, so it passes the mark and a workspace set keeps its
   -- precision (LINUX-2693)
   registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true }) (mark? := toolchainMark) {
     name     := name
     initial  := {}
+    -- the tag the usage data records this set's queries with, kept by every update of the state (LINUX-4034); set
+    -- after the import's fold of the imported entries, which so records no name a reader asks about (`noteEntryName`)
+    finalizeImport := fun d => { d with usageTree := usageTreeTag name }
     addEntry := fun d e => d.addSimpEntry e
     exportEntry? := fun _ e =>
       -- export only annotations on public decls
@@ -800,7 +848,7 @@ def SimpTheoremsArray.eraseTheorem (thmsArray : SimpTheoremsArray) (thmId : Orig
   thmsArray.map fun thms => thms.eraseCore thmId
 
 def SimpTheoremsArray.isErased (thmsArray : SimpTheoremsArray) (thmId : Origin) : Bool :=
-  thmsArray.any fun thms => thms.erased.contains thmId
+  noteTreeName thmId.key (thmsArray.any fun thms => thms.erased.contains thmId)
 
 def SimpTheoremsArray.isDeclToUnfold (thmsArray : SimpTheoremsArray) (declName : Name) : Bool :=
   thmsArray.any fun thms => thms.isDeclToUnfold declName

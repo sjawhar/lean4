@@ -1,0 +1,7 @@
+name = "chainfix"
+defaultTargets = ["ChainFix"]
+
+[[lean_lib]]
+name = "ChainFix"
+roots = ["Seed", "Reader", "Other", "SeedMod", "ReaderMod", "BodySeed", "BodyReaderU", "BodyReaderS",
+  "TableSeed", "TableReaderA", "TableReaderB"]

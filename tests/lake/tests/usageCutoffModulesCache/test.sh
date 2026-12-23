@@ -55,7 +55,7 @@ case_t22_tamper() {
   printf 'module\ndef h : Nat := 2\npublic def x : Nat := 0\n' > t22/T/M.lean
   (cd t22 && "$LAKE" env lean T/M.lean -o $OUT/M.olean)
   printf 'module\ndef h : Nat := 1\npublic def x : Nat := 0\n' > t22/T/M.lean
-  test_err "error: T/N.lean" -d t22 --rehash build -v
+  test_err "error: ./T/N.lean" -d t22 --rehash build -v
   no_match_text "Replayed T.N" produced.out
 }
 

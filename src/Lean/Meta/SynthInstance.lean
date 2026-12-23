@@ -205,7 +205,21 @@ def checkSystem : SynthM Unit := do
 instance : Inhabited (SynthM α) where
   default := fun _ _ => default
 
-/-- Return globals and locals instances that may unify with `type` -/
+/-- Records each instance in `cs` from position `i` as returned by a retrieval on the tree `tree`
+(`noteTreeReturned`), for the usage writer's self-check. Called once per lookup; it allocates nothing. -/
+@[noinline] private partial def noteInstancesReturned (tree : UInt64) (i : Nat) (cs : Array InstanceEntry) :
+    Array InstanceEntry :=
+  if h : i < cs.size then
+    let cs' := match cs[i].globalName? with
+      | some n => noteTreeReturned tree n cs
+      | none => cs
+    noteInstancesReturned tree (i + 1) cs'
+  else cs
+
+/-- Return globals and locals instances that may unify with `type`. The instance table is read by key
+(`noteTreeKeyed`, LINUX-4034): the unification query `getUnifyIn` records, with metavariables (the outParams
+`synthInstance` replaced) as wildcards, stands for the read; the class's instances are recorded too
+(`noteUsageInstance`), the whole form a decision falls back to when the instance key is off. -/
 @[noinline]
 def getInstances (type : Expr) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
@@ -215,10 +229,11 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
     match className? with
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
-      let env := noteUsageInstance className (← getEnv)
+      let env := noteTreeKeyed instanceExtension.ext.name (noteUsageInstance className (← getEnv))
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
       let globalInstances := instances.discrTree
-      let result ← globalInstances.getUnify type
+      let tree := usageTreeId (usageTreeTag instanceExtension.ext.name) 0
+      let result := noteInstancesReturned tree 0 (← globalInstances.getUnifyIn type tree)
       -- Using insertion sort because it is stable and the array `result` should be mostly sorted.
       -- Most instances have default priority.
       let result := result.insertionSort fun e₁ e₂ => e₁.priority < e₂.priority
@@ -248,6 +263,21 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
           result := result.push { val := linst.fvar, synthOrder }
       trace[Meta.synthInstance.instances] result.map (·.val)
       return result
+
+/-- The global instances whose discrimination keys may unify with `type`, a class application under binders or not, for
+code that inspects the instance table without synthesis (`(← getGlobalInstancesIndex).getUnify type` returns the same
+entries). Erased instances stay in, as there. The table is read by key, as `getInstances` reads it (LINUX-4034): the
+unification query, `type`'s metavariables as wildcards, stands for the read, the entries it returns are recorded for
+the usage writer's self-check, and the class is recorded for a decision whose instance key is off. -/
+@[noinline]
+def _root_.Lean.Meta.getGlobalInstancesByKey (type : Expr) : MetaM (Array InstanceEntry) := do
+  recordExtGenAccess instanceExtension.ext.toEnvExtension
+  forallTelescopeReducing type fun _ type => do
+    let some className ← isClass? type | throwError "type class instance expected{indentExpr type}"
+    let env := noteTreeKeyed instanceExtension.ext.name (noteUsageInstance className (← getEnv))
+    let tree := usageTreeId (usageTreeTag instanceExtension.ext.name) 0
+    let index := (instanceExtension.getStateRaw (genRecorded := true) env).discrTree
+    return noteInstancesReturned tree 0 (← index.getUnifyIn type tree)
 
 def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
   let mvarType  ← inferType mvar

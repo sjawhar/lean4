@@ -39,10 +39,10 @@ step cold T/A:terminal=compiled T/B:terminal=compiled T/C:terminal=compiled T/B:
 # The checker's controls: it fails on a module with two terminal records, and on one with none
 cp cold.jsonl twice.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -F '["T","B"]' >> twice.jsonl
 grep -v '"kind":"terminal"' cold.jsonl > none.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -vF '["T","B"]' >> none.jsonl
-# ... and on a record of format version 3, and on one without a version (each record's last key is `version`, as Lean
-# writes a JSON object's keys sorted)
-sed 's/"version":2}$/"version":3}/' cold.jsonl > v3.jsonl
-sed 's/,"version":2}$/}/' cold.jsonl > noversion.jsonl
+# ... and on a record of the previous format version, 3 (LINUX-4034's first, without the closure and used-constant
+# detail), and on one without a version (each record's last key is `version`, as Lean writes a JSON object's keys sorted)
+sed 's/"version":4}$/"version":3}/' cold.jsonl > v3.jsonl
+sed 's/,"version":4}$/}/' cold.jsonl > noversion.jsonl
 for c in twice none v3 noversion; do
   if python3 ../check.py "$c.jsonl" "$MODS" > "$c.check" 2>&1; then
     echo "CASE control_$c: FAIL (the checker accepted it)"; failed+=("control_$c")
@@ -59,10 +59,11 @@ seta 1 1
 step unused T/A:terminal=compiled T/B:terminal=kept@trace T/B:attempt=keep@trace T/B:envelope=trace T/B:facts.binding=ok \
   T/B:facts.usage=ok T/B:facts.modsys=ok T/B:facts.recordedFlat=ok T/C:terminal!=compiled
 
-# 4. A used edit of A: B's decision refuses at the constant it used, and B compiles
+# 4. A used edit of A: B's decision refuses at the constant it used, `a`, whose body alone changed (LINUX-4034: the
+# statement `Nat` and the unfolding status stayed), and B compiles
 seta 2 1
 step used T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.module=T/A \
-  T/B:terminal=compiled
+  T/B:site.declaration=a T/B:site.cause=used-body T/B:terminal=compiled
 
 # The envelope check's controls: it fails on B's refused attempt of step 4, on step 3's keep with its module written
 # as a dotted string, and on step 3's records with B's name as the one component "T.B", another module than ("T","B")
@@ -101,9 +102,13 @@ doctor unused.jsonl facts-missing.jsonl attempt T/B 'del r["facts"]["resolved"]'
 doctor unused.jsonl views-missing.jsonl attempt T/B 'del r["facts"]["views"]["absent"]'
 doctor unused.jsonl viewsE-missing.jsonl attempt T/B 'del r["facts"]["viewsE"]["absent"]'
 doctor unused.jsonl flat-missing.jsonl attempt T/B 'del r["facts"]["recordedFlat"]'
+doctor unused.jsonl ns-missing.jsonl attempt T/B 'del r["verdictNs"]'
+doctor cold.jsonl uncov-bad.jsonl terminal T/B 'r["uncovered"] = {"simp": 0}'
+doctor used.jsonl cause-bad.jsonl attempt T/B 'r["site"]["cause"] = "no-such-cause"'
+doctor used.jsonl site-missing.jsonl attempt T/B 'del r["site"]["construct"]'
 doctor unused.jsonl same.jsonl attempt T/B 'pass'
 for c in term-extra term-missing att-extra att-missing facts-extra facts-missing views-missing viewsE-missing \
-    flat-missing; do
+    flat-missing ns-missing uncov-bad cause-bad site-missing; do
   if python3 ../check.py "$c.jsonl" "$MODS" > "schema-$c.check" 2>&1; then
     echo "CASE control_schema_$c: FAIL (the checker accepted it)"; failed+=("control_schema_$c")
   else
@@ -165,6 +170,79 @@ if grep -q leantar unpack.out; then echo "CASE unpack_ran: PASS"; else echo "CAS
 printf 'import 1\n' > T/A.lean
 step badheader T/A:terminal=otherFailure T/B:terminal=blocked T/C:terminal=blocked
 seta 2 9
+
+# 10b. A whole read names its extension and why it is whole (LINUX-4034): B reads the simp set through the public
+# getter `getSimpTheorems`, a whole read (its `simp` reads the set by key, which A's new lemma does not reach); a new
+# simp lemma in A compiles B at `read-states`, cause `public-getter`
+printf 'import Lean\nimport T.A\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\nopen Lean Meta in\n#eval show MetaM Unit from do let _ ← getSimpTheorems\n' \
+  > T/B.lean
+"$LAKE" build > settle2.out 2>&1 || { echo "--- settle2: build failed"; cat settle2.out; }
+printf 'def a := 2\ndef unused := 9\n@[simp] theorem unused_eq : unused = 9 := rfl\n' > T/A.lean
+step wholeread T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=read-states \
+  T/B:site.cause=public-getter T/B:site.extension=Lean/Meta/simpExtension T/B:terminal=compiled
+
+# 10c. Which part of the closure changed (LINUX-4034): a unification hint in A changes one table of A's cross-module
+# compiler tables (`Lean.Meta.unificationHintExtension`) and no module's order, so B's decision refuses at
+# `closure-changed`, cause `closure-tables`, naming that table alone. Every later A keeps the hint.
+atail='def unused := 9\n@[simp] theorem unused_eq : unused = 9 := rfl\ndef myT := Nat\nunif_hint where |- myT =?= Nat\n'
+printf "def a := 2\n$atail" > T/A.lean
+step closuretables T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=closure-changed \
+  T/B:site.cause=closure-tables T/B:site.tables=Lean.Meta.unificationHintExtension
+# 10d. A module joins the closure: B imports a new module D, so C, which imports B, sees its import's order and tables
+# change, cause `closure-both`
+printf 'def d := 1\n' > T/D.lean
+printf 'import T.A\nimport T.D\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > T/B.lean
+step closureboth T/B:terminal=compiled T/C:attempt=compile@trace T/C:site.rule=closure-changed T/C:site.cause=closure-both
+# 10d2. The closure's order alone changes: B imports D before A, which changes no table, so C sees its import's order
+# change and no table part: cause `closure-order`, naming no table (the table parts are over the closure's modules by
+# name, so they do not see the order; the ordered closure digest still compiles C)
+printf 'import T.D\nimport T.A\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > T/B.lean
+step closureorder T/B:terminal=compiled T/C:attempt=compile@trace T/C:site.rule=closure-changed \
+  T/C:site.cause=closure-order
+# 10e. A used constant's statement changed: `a` becomes an `Int`, so B's decision refuses at `used-constant` on `a`,
+# cause `used-statement`
+printf "def a : Int := 2\n$atail" > T/A.lean
+step usedstatement T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.declaration=a \
+  T/B:site.cause=used-statement
+# 10f/10g. A used constant whose body alone changed (`a := 3`, then `4`: the statement `Nat` and the unfolding status
+# stay). In 10f B checks `a ≤ 10` by `decide`, so the kernel unfolds `a`: cause `used-body-read`. In 10g B only uses `a`
+# in a definition, which the kernel checks without unfolding it: cause `used-body`, with the body-read recorders that
+# were on (`kernel`), as no record can yet show that B did not read the body in `Meta` or the compiler
+seta3() { printf "def a := $1\n$atail" > T/A.lean; }
+seta3 2
+printf 'import T.A\nimport T.D\ndef b := a + 1\ntheorem bt : a ≤ 10 := by decide\n' > T/B.lean
+"$LAKE" build > settle3.out 2>&1 || { echo "--- settle3: build failed"; cat settle3.out; }
+seta3 3
+step usedbodyread T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.declaration=a \
+  T/B:site.cause=used-body-read
+printf 'import T.A\nimport T.D\ndef b := a + 1\n' > T/B.lean
+"$LAKE" build > settle4.out 2>&1 || { echo "--- settle4: build failed"; cat settle4.out; }
+seta3 4
+step usedbody T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=used-constant T/B:site.declaration=a \
+  T/B:site.cause=used-body T/B:site.recorders=kernel
+# 10h. A construct whose syntax kind holds a comma (machcsl's `path_inventory%` is
+# `Firmware.Draft.PathInventory.«termPath_inventory%_[_,,]»`) round-trips: E reads A's header through the term
+# `hdr% a`, of kind `«hdr,kind»`, and through `#eval`; A gains a declaration, so E's decision refuses at `read-header`
+# on A and names both constructs, each a kind name (a component array), not one string joined with commas
+cat > T/E.lean <<'EOF'
+import Lean
+import T.A
+open Lean Elab Term
+syntax (name := «hdr,kind») "hdr% " ident : term
+@[term_elab «hdr,kind»] def elabHdr : TermElab := fun stx _ => do
+  let env ← getEnv
+  let some i := env.getModuleIdx? stx[1].getId | throwError "missing {stx[1].getId}"
+  return mkNatLit env.header.moduleData[i]!.constNames.size
+def e : Nat := hdr% T.A
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
+  logInfo m!"names: {env.header.moduleData[i]!.constNames.size}"
+EOF
+"$LAKE" build > settle5.out 2>&1 || { echo "--- settle5: build failed"; cat settle5.out; }
+printf "def a := 4\ndef a2 := 5\n$atail" > T/A.lean
+step commakind T/A:terminal=compiled T/E:attempt=compile@trace T/E:site.rule=read-header T/E:site.module=T/A \
+  'T/E:site.construct=[["Lean","Parser","Command","eval"],["hdr,kind"]]'
 
 # 11. `--fail-fast` (the fixture of failFastImport): Fail's compile fails, and the cancellation token stops Importer,
 # whose import Slow waits on a target that finishes only once the build is canceled: Importer is blocked, "stopped

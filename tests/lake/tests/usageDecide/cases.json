@@ -1092,5 +1092,133 @@
       "Fix/Z.lean"
     ],
     "dependency": null
+  },
+  {
+    "name": "closure_order",
+    "base": {
+      "Fix/A.lean": "def Fix.a : Nat := 1\n",
+      "Fix/D.lean": "def Fix.d : Nat := 1\n",
+      "Fix/B.lean": "import Fix.A\nimport Fix.D\ndef Fix.b : Nat := Fix.a\n",
+      "Fix/C.lean": "import Fix.B\ndef Fix.c : Nat := Fix.b\n"
+    },
+    "edits": [
+      {
+        "Fix/B.lean": "import Fix.D\nimport Fix.A\ndef Fix.b : Nat := Fix.a\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.C",
+        "class": "compile",
+        "reason": "its import closure changed",
+        "site": {
+          "rule": "closure-changed",
+          "check": null,
+          "module": null,
+          "artifact": null,
+          "cause": "closure-order",
+          "tables": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.B",
+      "Fix.C"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null
+  },
+  {
+    "name": "closure_tables",
+    "base": {
+      "Fix/A.lean": "def Fix.a : Nat := 1\n",
+      "Fix/B.lean": "import Fix.A\ndef Fix.b : Nat := Fix.a\n"
+    },
+    "edits": [
+      {
+        "Fix/A.lean": "def Fix.a : Nat := 1\ndef Fix.myT := Nat\nunif_hint where |- Fix.myT =?= Nat\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.B",
+        "class": "compile",
+        "reason": "its import closure changed",
+        "site": {
+          "rule": "closure-changed",
+          "check": null,
+          "module": null,
+          "artifact": null,
+          "cause": "closure-tables",
+          "tables": "Lean.Meta.unificationHintExtension"
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.A",
+      "Fix.B"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null
+  },
+  {
+    "name": "extradecl_keep",
+    "base": {
+      "Fix/Z.lean": "def Fix.q (n : Nat) : Nat := n\n@[simp] theorem Fix.q_eq (n : Nat) : Fix.q n = n := rfl\n",
+      "Fix/B.lean": "import Fix.Z\ntheorem Fix.b : Fix.q 3 = 3 := by simp\n"
+    },
+    "edits": [
+      {
+        "Fix/Z.lean": "def Fix.q (n : Nat) : Nat := n\n@[simp] theorem Fix.q_eq (n : Nat) : Fix.q n = n := rfl\ndef Fix.z1 : Nat := 1\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.B",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.Z"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null
+  },
+  {
+    "name": "extradecl_changed",
+    "base": {
+      "Fix/Z.lean": "def Fix.q (n : Nat) : Nat := n\n@[simp] theorem Fix.q_eq (n : Nat) : Fix.q n = n := rfl\n",
+      "Fix/B.lean": "import Fix.Z\ntheorem Fix.b : Fix.q 3 = 3 := by simp\n"
+    },
+    "edits": [
+      {
+        "Fix/Z.lean": "def Fix.q (n : Nat) : Nat := n\n@[simp] theorem Fix.q_eq (n : Nat) : Fix.q n = n := id rfl\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.B",
+        "class": "compile",
+        "reason": "Fix.q_eq of Fix.Z, whose data it used, changed",
+        "site": {
+          "rule": "extra-decl-changed",
+          "check": null,
+          "module": "Fix.Z",
+          "artifact": null
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.Z",
+      "Fix.B"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null
   }
 ]

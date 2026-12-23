@@ -1,0 +1,2 @@
+nproc=8
+cpu_model=AMD EPYC 9B14

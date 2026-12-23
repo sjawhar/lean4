@@ -237,9 +237,62 @@ def allowed : List (Name × String) := [
   (`Lean.Meta.Match.Extension.getMatcherInfo?, "records noteFound, MatcherInfo.lean:145-150"),
   (`Lean.Meta.SynthInstance.getInstances, "records noteUsageInstance of the class before it reads, \
     SynthInstance.lean:218-219"),
+  (`Lean.Meta.getGlobalInstancesByKey, "records noteTreeKeyed and noteUsageInstance of the class before it reads, \
+    and hands on only the entries its recorded query returns (LINUX-4034), SynthInstance.lean:274-280"),
   (`Lean.Meta.isInstanceCore, "records noteFound, Instances.lean:369-371"),
+  -- the running simp set (LINUX-4034's seal): its recorded readers
+  (`Lean.Meta.Simp.Context.simpTheorems, "records noteTreeWhole of each set's extension tag, a whole read, \
+    Simp/Types.lean:211-213"),
+  (`Lean.Meta.Simp.Context.isErased, "records the name it asks about (SimpTheoremsArray.isErased), \
+    Simp/Types.lean:217-218"),
+  (`Lean.Meta.Simp.Context.isLetDeclToUnfold, "records the name it asks about \
+    (SimpTheoremsArray.isLetDeclToUnfold), Simp/Types.lean:235-236"),
+  (`Lean.Meta.Simp.Context.isDeclToUnfold, "records the name it asks about (SimpTheoremsArray.isDeclToUnfold), \
+    Simp/Types.lean:289-290"),
+  (`Lean.Meta.Simp.getMatchingSimpTheorems, "keys its retrievals on each set's pre and post trees \
+    (getMatchWithExtraIn with the tree's usageTreeId), records each entry they return (noteTreeReturned) and each \
+    erased check (noteTreeName), Simp/Types.lean:588-598"),
+  (`Lean.Meta.Simp.rewritePre, "keys its retrievals (rewrite?, which records them and each erased check, \
+    Rewrite.lean:232, 295, 303), Rewrite.lean:409-414"),
+  (`Lean.Meta.Simp.rewritePost, "keys its retrievals (rewrite?), Rewrite.lean:416-421"),
+  (`Lean.Meta.Simp.drewritePre, "keys its retrievals (rewrite?), Rewrite.lean:423-428"),
+  (`Lean.Meta.Simp.drewritePost, "keys its retrievals (rewrite?), Rewrite.lean:430-435"),
   (`Lean.Meta.getInstancePriority?, "records noteFound, Instances.lean:377-379"),
   (`Lean.Meta.getInstanceAttrKind?, "records noteFound, Instances.lean:383-385"),
+  (mkPrivateNameCore `Lean.Meta.Tactic.Simp.KeyedReads `Lean.Meta.SimpExtension.getTheoremsByKey,
+    "records noteTreeKeyed, whose queries the usage data records instead (LINUX-4034); private, so no public route \
+    hands its state on, Simp/KeyedReads.lean:29-30"),
+  (mkPrivateNameCore `Lean.Meta.Tactic.Simp.KeyedReads `Lean.Meta.Simp.getSimprocsByKey,
+    "records noteTreeKeyed (LINUX-4034); private, Simp/KeyedReads.lean:41-42"),
+  (mkPrivateNameCore `Lean.Meta.Tactic.Grind.KeyedReads `Lean.Meta.Grind.Extension.getStateByKey,
+    "records noteTreeKeyed (LINUX-4034); private, Grind/KeyedReads.lean:28-29"),
+  -- the tactics that read a keyed index by key (LINUX-4034): each runs its simp or grind call with a state its private
+  -- by-key reader made (noteTreeKeyed) and hands no state on, so its own code is the only reader of that state
+  (`Lean.Elab.Tactic.evalSimp, "runs simp with mkSimpContextByKey's context, Elab/Tactic/SimpByKey.lean"),
+  (`Lean.Elab.Tactic.evalSimpAll, "runs simp_all with mkSimpContextByKey's context, Elab/Tactic/SimpByKey.lean"),
+  (`Lean.Elab.Tactic.evalDSimp, "runs dsimp with mkSimpContextByKey's context, Elab/Tactic/SimpByKey.lean"),
+  (`Lean.Elab.Tactic.evalSimpTrace, "runs simp? with mkSimpContextByKey's context, Elab/Tactic/SimpTrace.lean"),
+  (`Lean.Elab.Tactic.evalSimpAllTrace, "runs simp_all? with mkSimpContextByKey's context, Elab/Tactic/SimpTrace.lean"),
+  (`Lean.Elab.Tactic.Simpa.evalSimpa, "runs simpa through evalSimpaCore, Elab/Tactic/Simpa.lean"),
+  (`Lean.Elab.Tactic.Simpa.evalSimpaUsingBang, "runs simpa! through evalSimpaCore, Elab/Tactic/Simpa.lean"),
+  (`Lean.Elab.Tactic.Conv.evalSimp, "runs conv simp with mkSimpContextByKey's context, Elab/Tactic/Conv/Simp.lean"),
+  (`Lean.Elab.Tactic.Conv.evalSimpTrace, "runs conv simp? with mkSimpContextByKey's context, Conv/Simp.lean"),
+  (`Lean.Elab.Tactic.Conv.evalDSimp, "runs conv dsimp with mkSimpContextByKey's context, Conv/Simp.lean"),
+  (`Lean.Elab.Tactic.Conv.evalDSimpTrace, "runs conv dsimp? with mkSimpContextByKey's context, Conv/Simp.lean"),
+  (`Lean.Elab.Tactic.grind, "runs grind with mkGrindParamsCore's parameters, by key only without a tactic sequence, \
+    Elab/Tactic/Grind/Main.lean"),
+  (`Lean.Elab.Tactic.evalLia, "runs lia with getLiaExtensionsByKey's states, Elab/Tactic/Grind/Main.lean"),
+  (`Lean.Elab.Tactic.evalCutsat, "runs cutsat with getLiaExtensionsByKey's states, Elab/Tactic/Grind/Main.lean"),
+  (`Lean.Elab.Tactic.mkGrindParams, "calls mkGrindParamsCore with byKey false: a whole read of the default grind \
+    attribute (mkDefaultParams), Elab/Tactic/Grind/Main.lean"),
+  (`Lean.Elab.Tactic.BVDecide.evalBvDecide, "runs bv_decide's grind with mkParamsByKey's parameters, \
+    Elab/Tactic/BVDecide.lean"),
+  (`Lean.Elab.Tactic.BVDecide.evalBvTraceTactic, "runs bv_decide?'s grind with mkParamsByKey's parameters, \
+    Elab/Tactic/BVDecide.lean"),
+  (`Lean.Elab.Tactic.BVDecide.evalBvCheckTactic, "runs bv_check's grind with mkParamsByKey's parameters, \
+    Elab/Tactic/BVDecide.lean"),
+  (`Lean.Elab.Tactic.BVDecide.evalBVNormalize, "runs bv_normalize's grind with mkParamsByKey's parameters, \
+    Elab/Tactic/BVDecide.lean"),
   (`Lean.isClass, "records noteFound, Class.lean:80-81"),
   (`Lean.getOutParamPositions?, "records noteFound, Class.lean:85-86"),
   (`Lean.getOutLevelParamPositions?, "records noteFound, Class.lean:96-97"),
@@ -339,7 +392,36 @@ def allowed : List (Name × String) := [
   (`Lean.Meta.Sym.Simp.mkSymSimpExt, markedHelper "Meta/Sym/Simp/Theorems.lean:307"),
   (`Lean.ParserCompiler.registerCombinatorAttribute, markedHelper "ParserCompiler/Attribute.lean:35")]
 
-def allowedNames : NameSet := allowed.foldl (fun s (n, _) => s.insert n) {}
+/-- The writers (LINUX-4034's seal): public declarations that reach a sealed raw value only to write it, and hand back no
+read of it; a write reads nothing an importer's change can alter, so it records nothing. -/
+def writers : List (Name × String) := [
+  (`Lean.Meta.Simp.Context.eraseTheorem, "erases a name from the running simp set (SimpTheoremsArray.eraseTheorem, \
+    which records the names it asks about) and returns the context, Simp/Types.lean:223-224"),
+  (`Lean.Meta.Simp.Context.addTheorem, "adds a local theorem to the running simp set and returns the context, \
+    Simp/Types.lean:228-230"),
+  (`Lean.Meta.Simp.Context.addSimpEntry, "adds and unerases a simp entry in the first set, Simp/Types.lean:245-246"),
+  (`Lean.Meta.Simp.Context.addLetDeclToUnfold, "adds a local definition to unfold to the first set, \
+    Simp/Types.lean:250-251"),
+  (`Lean.Meta.Simp.Context.eraseCore, "erases a name from the first set, Simp/Types.lean:256-257"),
+  (`Lean.Meta.Simp.Context.erase, "erases a name from the first set (SimpTheorems.erase, which records the name it \
+    asks about), Simp/Types.lean:263-266"),
+  (`Lean.Meta.Simp.Context.pushSimpTheorems, "adds a set, read through its extension's own getter, \
+    Simp/Types.lean:270-271"),
+  -- the context's other writers: a structure update copies the sealed value into the new context unread
+  (`Lean.Meta.Simp.Context.setConfig, "Simp/Types.lean:191-196"),
+  (`Lean.Meta.Simp.Context.setLctxInitIndices, "Simp/Types.lean:273-274"),
+  (`Lean.Meta.Simp.Context.setAutoUnfold, "Simp/Types.lean:276-277"),
+  (`Lean.Meta.Simp.Context.setFailIfUnchanged, "Simp/Types.lean:279-280"),
+  (`Lean.Meta.Simp.Context.setMemoize, "Simp/Types.lean:282-283"),
+  (`Lean.Meta.Simp.Context.setZetaDeltaSet, "Simp/Types.lean:285-286"),
+  -- the writers under simp's own combinators (`withIncDischargeDepth`, `withInDSimp`, `withUserConfig`,
+  -- `withParent`), which inline over them and so name no member of S
+  (`Lean.Meta.Simp.Context.incDischargeDepth, "Simp/Types.lean:358-359"),
+  (`Lean.Meta.Simp.Context.setInDSimp, "Simp/Types.lean:369-370"),
+  (`Lean.Meta.Simp.Context.modifyUserConfig, "Simp/Types.lean:582-583"),
+  (`Lean.Meta.Simp.Context.setParent, "Simp/Types.lean:590-591")]
+
+def allowedNames : NameSet := (allowed ++ writers).foldl (fun s (n, _) => s.insert n) {}
 
 /-- Public callers allowed in one module only (a name such as `main` that several shipped roots declare), with the
 module and the reason. -/
@@ -490,6 +572,8 @@ def stateExplained : List (Name × Name × String) := [
     module's data, Environment.lean:1782-1787"),
   (`Lean.ExtraModUses, `Lean.extraModUsesByChecksRef, "the extra module uses this process recorded \
     (ExtraModUses.lean:99-102): the compile's own records, which the usage writer writes"),
+  (`Lean.ExtraModUses, `Lean.extraModUseKindsRef, "why each extra module use was made, the module, kind and \
+    declaration this process recorded (ExtraModUses.lean:108-112, LINUX-4034): the compile's own records"),
   (`Lean.Environment, `Lean.RealizationContext.realizeMapRef, "the realizations this process computed: empty when \
     made (Environment.lean:1178, 3513), filled only by realizeValue's callback (:3734-3774), whose reads of imports \
     are recorded as it runs")]
@@ -673,7 +757,7 @@ def check6 (env : Environment) (s : NameSet) (names : List Name) : Array String 
 
 /-- The allowed declarations whose code names no member of `s`: an entry no longer needed. -/
 def staleAllowed (env : Environment) (s : NameSet) : Array Name :=
-  allowed.foldl (init := #[]) fun acc (n, _) =>
+  (allowed ++ writers).foldl (init := #[]) fun acc (n, _) =>
     match env.find? n with
     | some ci =>
       let t := (Compiler.getImplementedBy? env n).getD n
@@ -687,7 +771,8 @@ def staleAllowed (env : Environment) (s : NameSet) : Array Name :=
 /-- The declarations check 6 covers in a scan: the allowed readers (those of `allowedIn` in their module) and the state
 accessors. -/
 def check6Names (env : Environment) : List Name :=
-  allowed.map (·.1) ++ (allowedIn.filter fun (n, m, _) => env.contains n && modOf env n == m).map (·.1) ++ accessors
+  (allowed ++ writers).map (·.1) ++ (allowedIn.filter fun (n, m, _) => env.contains n && modOf env n == m).map (·.1) ++
+    accessors
 
 def fmt (xs : Array (Name × Name)) : Array String := xs.map fun (n, m) => s!"{n} ({m})"
 

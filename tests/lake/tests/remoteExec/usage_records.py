@@ -135,7 +135,9 @@ def check_records(tree, cache, parts, log, cas, mode, inventory):
         if key_path.exists() or mode in ('index', 'promotion'):
             key = read_json(key_path)
             want = MODULE_KEY_FIELDS if kind in ('module', 'postponed') else KEY_FIELDS
-            assert set(key) == want, (target, key)
+            # LINUX-4034's `directClosureParts`, the direct imports' closure parts folded, which a key leaves out when an
+            # import has none
+            assert want <= set(key) <= want | {'directClosureParts'}, (target, key)
             assert key['local'] == trace['localHash'], (target, key, trace)
             assert key['input'] == trace['depHash'], (target, key, trace)
         assert not LEGACY.intersection(trace['outputs']), (target, trace)

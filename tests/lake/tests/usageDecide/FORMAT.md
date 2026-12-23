@@ -53,3 +53,21 @@ the exported level refuse at `kernel-unread`.
 
 The four new controls (`control_flip_flat`, `control_swap_levels`, `control_flip_module`, `control_drop_views_e`) damage
 one fact in Lake's replay or eager reader. They are not rows, and the gate's runner needs nothing for them.
+
+## The closure cause (LINUX-4034)
+
+- **`expect[i].site`**, changed: a site may also have `cause` and `tables`, both together, each a string or `null`
+  (`RefusalSite.cause?`, `RefusalSite.tables?`). A runner compares them with its decision's site where the row has them.
+  `closure_order` and `closure_tables` use them: a `closure-changed` site whose cause is `closure-order` (the closure's
+  order changed and no table part did) or `closure-tables` (a table part changed, named in `tables`).
+- `.usage` format 35 has no `importedClosureParts`. The key's `directClosureParts` (`recordedClosureParts`) is
+  `UsageDecide.directClosureParts` over the direct imports' own records as the compile imported them, the same function
+  `closureCause` runs over their current records. A caller that writes its own key makes it the same way, after its
+  closure check has bound each direct import's record to the closure the compile imported.
+
+## The extradecl key (LINUX-4034)
+
+- `extradecl_keep` and `extradecl_changed`: B uses Z only for the data of Z's lemma `Fix.q_eq`. A new declaration of
+  Z keeps B; a new proof of the lemma compiles B at the rule `extra-decl-changed`, which names the lemma in the site's
+  `declaration`. That rule is the keyed refusal's alone: the whole-module refusal of an extra module, reached when the
+  key is read whole or by any other kind of use, is `extra-changed`, so a harness tells the two apart by the rule.

@@ -1,0 +1,10 @@
+{"kind":"noVerdict","module":["Seed"],"reason":"it has no trace","version":1}
+{"kind":"noVerdict","module":["SeedMod"],"reason":"it has no trace","version":1}
+{"candidate":null,"kind":"terminal","module":["SeedMod"],"result":"compiled","version":1}
+{"kind":"noVerdict","module":["ReaderMod"],"reason":"it has no trace","version":1}
+{"candidate":null,"kind":"terminal","module":["Seed"],"result":"compiled","version":1}
+{"kind":"noVerdict","module":["Other"],"reason":"it has no trace","version":1}
+{"kind":"noVerdict","module":["Reader"],"reason":"it has no trace","version":1}
+{"candidate":null,"kind":"terminal","module":["ReaderMod"],"result":"compiled","version":1}
+{"candidate":null,"kind":"terminal","module":["Reader"],"result":"compiled","version":1}
+{"candidate":null,"kind":"terminal","module":["Other"],"result":"compiled","version":1}

@@ -21,9 +21,13 @@ def flatTuple (r : FlatRow) :=
   (r.module, r.isExported, r.importAll, r.hasData, r.irPhases, r.hasIR, r.imports?, r.table?)
 
 def sameUsage (a b : UsageSidecar) : Bool :=
-  a.noskip == b.noskip && a.moduleDigest == b.moduleDigest && a.closure == b.closure && a.digested == b.digested &&
+  a.noskip == b.noskip && a.recorderHeapFailure == b.recorderHeapFailure && a.moduleDigest == b.moduleDigest &&
+    a.closure == b.closure && a.digested == b.digested &&
+    a.closureParts == b.closureParts &&
     a.importedClosures.toList == b.importedClosures.toList && a.importedDigests.toList == b.importedDigests.toList &&
     a.own.toList == b.own.toList && a.used == b.used && a.extra == b.extra && a.resolvedDigest == b.resolvedDigest &&
+    a.ownParts.toList == b.ownParts.toList && a.usedParts == b.usedParts && a.usedBodyReads == b.usedBodyReads &&
+    a.usedBodyRecorders == b.usedBodyRecorders &&
     a.resolvedAll == b.resolvedAll && a.providesDigest == b.providesDigest && a.provides == b.provides &&
     a.indirect == b.indirect && a.specKeys == b.specKeys && a.specLookups == b.specLookups &&
     a.toOwnReadDigests == b.toOwnReadDigests && a.found == b.found && a.foundAll == b.foundAll &&
@@ -36,7 +40,10 @@ def sameUsage (a b : UsageSidecar) : Bool :=
     (match a.exported?, b.exported? with
       | some x, some y => sameView x y
       | none, none => true
-      | _, _ => false)
+      | _, _ => false) &&
+    a.readTrees == b.readTrees && a.treeQueries == b.treeQueries && a.uncovered == b.uncovered &&
+    a.treeWhole.map (fun (n, c) => (n, c.name)) == b.treeWhole.map (fun (n, c) => (n, c.name)) &&
+    a.extraUses == b.extraUses && a.wholeConstructs == b.wholeConstructs
 
 def sameResult : Except String (Option UsageSidecar) → Except String (Option UsageSidecar) → Bool
   | .ok (some a), .ok (some b) => sameUsage a b
@@ -118,7 +125,22 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   let (sk, g) := g.pairs 2
   let (sl, g) := g.pairs 2
   let (um, g) := g.names 2
-  let (uc, _) := g.pairs 3
+  let (uc, g) := g.pairs 3
+  let (w1, g) := g.digest
+  let (w2, _) := g.digest
+  let entry : TreeEntry := { bucket := w1.hi, path := #[w1.hi, treeStar, w1.lo], names := #[w2.hi], digest := w2 }
+  let trees : Array TreeExport := own.map fun (n, _) => { ext := n, kind := .strict, entries := #[entry, entry] }
+  -- one trie's queries; the fields of a structure instance that spans lines start in one column
+  let querySet (n : Name) : TreeQuerySet :=
+    { ext := n, trie := 1
+      «strict» := #[#[w1.hi, treeUnknown, w1.lo], #[w1.hi, treeTruncated]], unify := #[#[treeStar]]
+      buckets := #[w2.lo] }
+  let queries : TreeQueries := { trees := own.map (querySet ·.1), names := #[w2.hi, w2.lo], symbols := #[w1.lo] }
+  let reads : Array TreeRead := own.map fun (n, d) =>
+    { ext := n, kind := .strict, trie := 1, whole := d, selection := d, fixed := #[d.hi, d.lo] }
+  let uncovered : Array TreeUncovered := own.map fun (n, _) => { rule := "simp", module := n, ext := n, trie := 0 }
+  let treeWhole : Array (Name × WholeCause) :=
+    own.zipIdx.map fun ((n, _), i) => (n, (WholeCause.all[i % WholeCause.all.size]?).getD .publicGetter)
   let pair (acc : String) (nd : Name × Digest) : String :=
     (digestJsonInto ((nameJsonInto (acc.push '[') nd.1).push ',') nd.2).push ']'
   let two (acc : String) (row : Name × Digest) : String :=
@@ -142,6 +164,8 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
     (if i == 1 then acc ++ "null" else digestJsonInto acc rd).push ']'
   let mut out := digestJsonInto "{\"closure\":" closure
   out := arrayJsonInto (out ++ ",\"closureFlat\":") digested.zipIdx flat
+  out := (arrayJsonInto ((digestJsonInto (out ++ ",\"closureParts\":[") md).push ',') #[closure, md]
+    digestJsonInto).push ']'
   out := arrayJsonInto (out ++ ",\"digested\":") digested pair
   out := arrayJsonInto (out ++ ",\"digestedE\":") digested pair
   if seed % 2 == 0 then
@@ -150,6 +174,7 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
     out := arrayJsonInto (out ++ ",\"extInsts\":") sk pair
     out := arrayJsonInto (out ++ ",\"extMods\":") ic pair
     out := arrayJsonInto (out ++ ",\"extScopes\":") id two
+    out := arrayJsonInto (out ++ ",\"extTrees\":") trees treeExportJsonInto
     out := digestJsonInto (out ++ ",\"headerDigest\":") md
     out := out ++ ",\"importedClosures\":[]"
     out := digestJsonInto (out ++ ",\"imports\":") rd
@@ -166,8 +191,13 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"extInsts\":") sk pair
   out := arrayJsonInto (out ++ ",\"extMods\":") ic pair
   out := arrayJsonInto (out ++ ",\"extScopes\":") id two
+  out := arrayJsonInto (out ++ ",\"extTrees\":") trees treeExportJsonInto
   out := arrayJsonInto (out ++ ",\"extra\":") (extra.zip #[true, false]) fun acc (n, m) =>
     nameJsonInto (acc.push '[') n ++ (if m then ",true]" else ",false]")
+  -- extra uses: a machinery use and a declaration use (LINUX-4034)
+  out := arrayJsonInto (out ++ ",\"extraUses\":") (extra.zip #["machinery", "declaration"]) fun acc (n, k) =>
+    let acc := (nameJsonInto (acc.push '[') n).push ','
+    (nameJsonInto ((acc ++ (Json.str k).compress).push ',') (if k == "machinery" then .anonymous else n)).push ']'
   out := arrayJsonInto (out ++ ",\"found\":") own two
   out := out ++ ",\"foundAll\":"
   out := if seed % 2 == 0 then out ++ "null" else digestJsonInto out md
@@ -180,6 +210,9 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := digestJsonInto (out ++ ",\"moduleDigest\":") md
   out := out ++ ",\"noskip\":" ++ toString (seed % 2 == 0)
   out := arrayJsonInto (out ++ ",\"own\":") own pair
+  -- parts parallel to `own`: the first one zero (a compiler-only name, left out of the map)
+  out := arrayJsonInto (out ++ ",\"ownParts\":") own.zipIdx fun acc ((_, d), i) =>
+    digestJsonInto acc (if i == 0 then ⟨0, 0⟩ else d)
   out := arrayJsonInto (out ++ ",\"ownTheorems\":") sk pair
   out := arrayJsonInto ((arrayJsonInto (out ++ ",\"provides\":[") k nameJsonInto).push ',') c nameJsonInto |>.push ']'
   out := digestJsonInto (out ++ ",\"providesDigest\":") pd
@@ -192,6 +225,9 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"readModulesE\":") ic two
   out := arrayJsonInto (out ++ ",\"readScopes\":") id two
   out := arrayJsonInto (out ++ ",\"readStates\":") own pair
+  out := arrayJsonInto (out ++ ",\"readTrees\":") reads treeReadJsonInto
+  out := out ++ ",\"recorderHeapFailure\":" ++
+    if seed % 7 == 0 then s!"\"recorder heap not reserved: {seed % 200}\"" else "null"
   out := out ++ ",\"resolvedAll\":" ++ toString (seed % 3 == 0)
   out := digestJsonInto (out ++ ",\"resolvedDigest\":") rd
   out := arrayJsonInto (out ++ ",\"sealedReads\":") indirect nameJsonInto
@@ -201,12 +237,26 @@ def layout (seed : UInt64) (odd : Bool) (version : Nat) : ByteArray := Id.run do
   out := arrayJsonInto (out ++ ",\"specLookups\":") sl fun acc (_, d) =>
     (digestJsonInto ((digestJsonInto (acc.push '[') d).push ',') d).push ']'
   out := table (out ++ ",\"table\":")
+  out := treeQueriesJsonInto (out ++ ",\"treeQueries\":") queries
+  out := arrayJsonInto (out ++ ",\"treeWhole\":") treeWhole treeWholeJsonInto
+  out := arrayJsonInto (out ++ ",\"uncovered\":") uncovered treeUncoveredJsonInto
   let usedRows := um.zip #[uc, uc.extract 0 1]
   let usedRow (acc : String) (row : Name × Array (Name × Digest)) : String :=
     (arrayJsonInto ((nameJsonInto (acc.push '[') row.1).push ',') row.2 pair).push ']'
   out := arrayJsonInto (out ++ ",\"used\":") usedRows usedRow
+  out := arrayJsonInto (out ++ ",\"usedBodyReads\":") (um.zip #[uc.map (·.1), #[]]) fun acc (m, cs) =>
+    (arrayJsonInto ((nameJsonInto (acc.push '[') m).push ',') cs nameJsonInto).push ']'
+  out := arrayJsonInto (out ++ ",\"usedBodyRecorders\":") (if seed % 2 == 0 then #["kernel"] else #[]) fun acc s =>
+    acc ++ (Json.str s).compress
   out := arrayJsonInto (out ++ ",\"usedE\":") usedRows usedRow
-  out := (out ++ ",\"version\":" ++ toString version).push '}'
+  out := arrayJsonInto (out ++ ",\"usedParts\":") (usedRows.map (·.2)) fun acc cs =>
+    arrayJsonInto acc cs fun acc (_, d) => digestJsonInto acc d
+  out := out ++ ",\"version\":" ++ toString version
+  -- the constructs of the whole reads: of the name map (no module) and of a header
+  out := (arrayJsonInto (out ++ ",\"wholeConstructs\":") (indirect.map fun n => (n, seed % 2 == 0)) fun acc (n, h) =>
+    let acc := (acc.push '[' ++ (Json.str (if h then "header" else "resolved-all")).compress).push ','
+    let acc := (if h then nameJsonInto acc n else acc ++ "null").push ','
+    (nameJsonInto acc n).push ']').push '}'
   return out.toUTF8
 
 /-- `b` with `bytes` in place of the byte at `i`. -/
@@ -219,13 +269,19 @@ def findBytes? (b : ByteArray) (pat : ByteArray) (from_ : Nat := 0) : Option Nat
     if (List.range pat.size).all fun k => b[i + k]! == pat[k]! then return some i
   return none
 
-/-- `b` changed as the module docstring lists. -/
+/-- `b` changed as the module docstring lists. A byte is cut short after or doubled with a space at every 29th position,
+and altered at every 13th, from an offset that `seed` picks; past 1,160 and 780 bytes the strides grow with the text,
+so that a text has at most about 40 and 60 such positions, spread over all of it. Each change is read by both readers,
+in time linear in the text, so changes at every 29th byte of a record cost time quadratic in its size: a `.usage` of
+this test's builds holds tens of thousands of bytes. -/
 def variants (b : ByteArray) (seed : Nat) : Array ByteArray := Id.run do
   let mut vs := #[b.push 32, b.extract 0 (b.size - 1), ByteArray.mk #[32] ++ b]
+  let cut := max 29 (b.size / 40)
+  let alter := max 13 (b.size / 60)
   for i in [0:b.size] do
-    if i % 29 == seed % 29 then
+    if i % cut == seed % cut then
       vs := vs.push (b.extract 0 i) |>.push (splice b i (ByteArray.mk #[b[i]!, 32]))
-    if i % 13 == seed % 13 then
+    if i % alter == seed % alter then
       vs := vs.push (b.set! i (b[i]! + 1)) |>.push (b.set! i (b[i]! - 1)) |>.push (b.set! i 9)
   -- an escape in the first string of a name, and another format version
   if let some i := findBytes? b "[\"".toUTF8 then
@@ -258,6 +314,16 @@ public def main (args : List String) : IO UInt32 := do
       cases := cases + 1
       unless sameResult (UsageSidecar.parse? v) (slow v) do
         IO.eprintln s!"failed: the readers differ on a text made from {what} (case {cases})"
+        -- where the variant departs from its text, and what each reader made of it
+        let first := (List.range (min b.size v.size)).find? (fun k => b[k]! != v[k]!) |>.getD (min b.size v.size)
+        let lo := first - min first 120
+        IO.eprintln s!"variant from byte {first} (text {b.size} bytes, variant {v.size}): \
+          {String.fromUTF8! (v.extract lo (min v.size (first + 120)))}"
+        let fast := match UsageLayout.decode? v with
+          | none => "none" | some none => "some none" | some (some _) => "some record"
+        let slowS := match slow v with
+          | .ok none => "ok none" | .ok (some _) => "ok record" | .error e => s!"error {e}"
+        IO.eprintln s!"layout reader: {fast}; JSON reader: {slowS}"
         return 1
   unless cases > 5000 do
     IO.eprintln s!"failed: only {cases} cases"

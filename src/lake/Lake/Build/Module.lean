@@ -1240,7 +1240,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       pureTrace input.header.isModule "isModule", pureTrace mod.name "Module.name",
       pureTrace mod.pkg.id? "Package.id?", pureTrace mod.leanArgs "Module.leanArgs",
       pureTrace mod.weakLeanArgs "Module.weakLeanArgs",
-      pureTrace (mkRelPathString (relPathFrom mod.pkg.dir input.path)) "Module.srcPath",
+      pureTrace (mkRelPathString (FilePath.join "." (relPathFrom mod.pkg.dir input.path))) "Module.srcPath",
       pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv"]
     let cutoffTrace := usageCutoffTrace (← usageCutoffEnabled)
     addTrace depTrace
@@ -2095,8 +2095,14 @@ def Module.writeDecisionTerminal (mod : Module) (job : Job ModuleOutputArtifacts
         else if p.compiling && !(p.terminal?.any (["compiled", "serviceHit"].contains ·.kind)) then
           pure {kind := "compileFailed"}
         else pure {kind := "otherFailure"}
+    -- the module's self-check misses per rule (LINUX-4034), from the `.usage` its job ends with; `{}` when none or
+    -- when it has none
+    let uncovered : Json ← do
+      let bytes? ← (some <$> IO.FS.readBinFile mod.usageFile).catchExceptions fun _ => pure none
+      let us := (bytes?.bind UsageLayout.uncovered?).getD #[]
+      pure <| Json.mkObj ((ModuleUsage.uncoveredCounts us).toList.map fun (rule, n) => (rule, toJson n))
     sink.write <| DecisionRecord.render mod.name "terminal"
-      [("result", toJson t.kind), ("candidate", toJson t.candidate?)]
+      [("result", toJson t.kind), ("candidate", toJson t.candidate?), ("uncovered", uncovered)]
     return r
 
 /--
@@ -2833,10 +2839,9 @@ def Module.buildLean
       -- The compile's dependency file (`Lean.ReadRecord`)
       let leanReads := stage / "reads.lean.json"
       let args := args.push s!"--reads={leanReads}"
-      -- `lean` gets the source by its path relative to the package's directory, where it runs: the path it is given
-      -- is `Core.Context.fileName`, which compile-time code reads, so it is part of the key
-      -- (`Module.recFetchPreSetup`'s `Module.srcPath`), and it does not change when the workspace moves
-      let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
+      -- The `./` package-relative source name is `Core.Context.fileName` and part of the key
+      -- (`Module.srcPath`). Use `FilePath.join`: Lake's scoped `/` removes a leading `.`.
+      let relSrcFile := FilePath.join "." (relPathFrom mod.pkg.dir presetup.srcFile)
       let setup ← setup?.getDM (mkModuleSetup mod presetup)
       let finals := mod.mkArtifacts presetup.srcFile presetup.isModule
       let outputPaths : ModuleArtifacts := {finals with
@@ -2847,9 +2852,11 @@ def Module.buildLean
       -- A compile that fails leaves no outputs, as before: the old ones describe sources that changed
       mod.clearOutputArtifacts
       let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
+      -- The recorder heap's test-only switches (`usageHeapTestEnv`) go to `lean` as they are, as a test hook
+      let heapTestEnv ← usageHeapTestEnv
       withJobBuildSlot <| compileLeanModule relSrcFile relSrcFile setup mod.setupFile outputPaths args
         (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir)
-        (leanEnv := (← getLakeEnv).leanEnv)
+        (leanEnv := (← getLakeEnv).leanEnv ++ heapTestEnv)
       mod.checkSourceUnchanged presetup
       -- The files the compile read besides the inputs it was handed (`Lake.ModuleReads`), and whether each is in the
       -- state it was in when the compile first read it. Its key covered the record of the module's last compile, with
@@ -3624,8 +3631,8 @@ with its local path as `path` and, when it has one, its executable bit as `execu
 inline and the client reads that `path` (`remoteInlineSourcePath`); otherwise `source?` turns by-path, so that the
 compile writes no usage key. The source is in the input root under two names when they differ, by path or inline
 alike: first `src/<Module/Path>.lean` (`remoteClientSrcPath`), by which the client finds the module's root and its
-declarations, then its path relative to the package's directory (`remoteSrcPath`), which `lean` is handed, so that
-`Core.Context.fileName` is a local compile's. An inline request also saves its by-path form in the source state, using the same
+declarations, then its path relative to the package's directory (`remoteSrcPath`), which `lean` is handed with a
+leading `./`, so that `Core.Context.fileName` is a local compile's. An inline request also saves its by-path form in the source state, using the same
 promoted inputs. Returns the request and the inputs that it takes by digest, each with its local path. It fails when
 one of its names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a module's or a
 package's name can make.
@@ -3678,7 +3685,7 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let mut argv := #[s!"{head.sysroot}/bin/lean"]
   argv := argv ++ mod.weakLeanArgs ++ mod.leanArgs
   if usage then argv := argv.push s!"--usage={remoteLibPath mod "usage"}"
-  argv := argv.push srcRel
+  argv := argv.push (mkRelPathString (FilePath.join "." (FilePath.mk srcRel)))
   argv := argv ++ #["-o", oleanRel, "-i", ileanRel]
   unless postpone do
     argv := argv ++ #["-c", cRel]
@@ -3743,7 +3750,9 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     ("argv", (toJson argv : Json)),
     -- The environment of a local compile (`compileLeanModule`): `LEAN_PATH` and the variables of `LAKE_LEAN_ENV`
     ("env", Json.mkObj <| ("LEAN_PATH", toJson head.leanPath) ::
-      ((← getLakeEnv).leanEnv.toList.map fun (n, v) => (n, toJson v))),
+      ((← getLakeEnv).leanEnv.toList.map fun (n, v) => (n, toJson v)) ++
+      -- the recorder heap's test-only switches, as for a local compile (`Module.buildLean`)
+      ((← usageHeapTestEnv).toList.map fun (n, v) => (n, toJson v))),
     ("workingDirectory", ""),
     ("inputDirs", Json.arr #[]),
     ("outputs", (toJson outs : Json)),
@@ -3827,7 +3836,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     exitCode := (if result.exitCode < 0 then 255 else result.exitCode.toNat).toUInt32
     stdout := result.stdout, stderr := result.stderr}
   try
-    withLogErrorPos <| logLeanOutput out (relPathFrom mod.pkg.dir presetup.srcFile)
+    withLogErrorPos <| logLeanOutput out (FilePath.join "." (relPathFrom mod.pkg.dir presetup.srcFile))
   catch e =>
     recordRemoteModule result.cached
     outcome.set run
@@ -5143,7 +5152,7 @@ def setupEditedModule
   let extraDepJob ← mod.lib.extraDep.fetch
   let directImports ← header.imports.mapM fun imp => do
     return ⟨imp, ← findModule? imp.module⟩
-  let fileName := mod.relLeanFile.toString
+  let fileName := (FilePath.join "." mod.relLeanFile).toString
   let localImports := directImports.filterMap (·.module?)
   let impInfoJob ← fetchImportInfo fileName mod.pkg.keyName mod.name header
     (allowNonModules := mod.allowNonModules)

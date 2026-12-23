@@ -1,0 +1,5 @@
+name = "hbcontrol"
+
+[[lean_exe]]
+name = "hbcontrol"
+root = "HbControl"

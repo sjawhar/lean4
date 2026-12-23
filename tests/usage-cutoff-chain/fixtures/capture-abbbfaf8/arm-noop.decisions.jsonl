@@ -1,0 +1,11 @@
+{"candidate":null,"kind":"terminal","module":["Seed"],"result":"traceReuse","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["SeedMod"],"result":"traceReuse","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["BodySeed"],"result":"traceReuse","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["TableSeed"],"result":"traceReuse","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["Other"],"result":"traceReuse","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["Reader"],"result":"traceReuse","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["BodyReaderS"],"result":"traceReuse","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["TableReaderB"],"result":"traceReuse","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["BodyReaderU"],"result":"traceReuse","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["ReaderMod"],"result":"traceReuse","uncovered":{},"version":4}
+{"candidate":null,"kind":"terminal","module":["TableReaderA"],"result":"traceReuse","uncovered":{},"version":4}
