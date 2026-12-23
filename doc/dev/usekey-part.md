@@ -3,7 +3,7 @@
 `lean --usage=U --usekey=P --usage-compact=K` writes `P`, the part of the module's usage key (`.usekey`) that is a
 function of the compile's own inputs and outputs (`Lean.ModuleUsage.writeUsekeyPart`), and `K`, the compact record of
 the `.usage` that the usage index keeps. Lake joins `P` with the fields only Lake has (`local`, `input`, `log`,
-`closure`) into the `.usekey`, whose format (`usekeyVersion` 27, `Lake.Module.writeUsekey`) and bytes do not change, and
+`closure`) into the `.usekey`, whose format (`usekeyVersion` 28, `Lake.Module.writeUsekey`) and bytes do not change, and
 makes the same refusals as `writeUsekey` without reading the `.usage`. A service action declares `P` and `K` as outputs,
 so an all-cached build fetches them instead of computing the key.
 

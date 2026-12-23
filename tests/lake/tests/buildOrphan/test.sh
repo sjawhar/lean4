@@ -16,7 +16,8 @@ fi
 mkdir -p work && cd work
 export LAKE_CACHE_DIR="$PWD/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 unset LAKE_NO_BUILD_LOCK
-# The gate's files: under /tmp, which no compile's read record holds, so that `$GO` is not an input of `P.X`
+# The gate's files: only the orphan's compile of `P.X` (its source holds `WAIT_GO`) observes them; the
+# `P.X` the test compares reads neither, and keeps its key
 GATES=$(mktemp -d /tmp/lake-buildOrphan-XXXXXX)
 trap 'rm -rf "$GATES"' EXIT
 GO="$GATES/go"
