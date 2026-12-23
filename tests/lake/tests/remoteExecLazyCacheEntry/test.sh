@@ -27,13 +27,18 @@ source ../remoteExecLazyReaderReplay/lib.sh
 export LAKE_REMOTE_EXEC_LAZY=1
 
 # skew toolchain: $SKEW_LAKE, a Lake whose `lean` compiles T/B.lean with one more definition while the file $SKEW_ON
-# exists, so that a local compile gives other bytes than the service, whose actions use the sysroot's own `lean`
+# exists, so that a local compile gives other bytes than the service, whose actions use the sysroot's own `lean`. A
+# compile gets no variable of Lake's environment that `LAKE_LEAN_ENV` does not name (LINUX-2693), so the wrapper holds
+# the paths it reads.
 ( with_toolchain skew-toolchain )
 rm "$W/skew-toolchain/bin/lean"
-cat > "$W/skew-toolchain/bin/lean" <<'SH'
-#!/usr/bin/env bash
+REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" SKEW_ON="$W/skew-on" SKEW_LOG="$W/skew.log"
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'REAL_LEAN=%q SKEW_ON=%q SKEW_LOG=%q\n' "$REAL_LEAN" "$SKEW_ON" "$SKEW_LOG"
+  cat <<'SH'
 skew=
-if [ -e "${SKEW_ON:-/nonexistent}" ]; then
+if [ -e "$SKEW_ON" ]; then
   for a in "$@"; do case $a in */T/B.lean | T/B.lean) skew=$a ;; esac; done
 fi
 if [ -z "$skew" ]; then exec "$REAL_LEAN" "$@"; fi
@@ -45,8 +50,8 @@ mv -f -- "$skew.skew-orig" "$skew"
 echo "$skew" >> "$SKEW_LOG"
 exit "$st"
 SH
+} > "$W/skew-toolchain/bin/lean"
 chmod +x "$W/skew-toolchain/bin/lean"
-export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" SKEW_ON="$W/skew-on" SKEW_LOG="$W/skew.log"
 SKEW_LAKE=$W/skew-toolchain/bin/lake
 
 # kept_fixture NAME: in $W/NAME, with its own store and Lake cache, the usage cutoff keeps T.B after an unused edit of

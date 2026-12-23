@@ -13,12 +13,16 @@ export LAKE_REMOTE_EXEC_LAZY=1
 
 # skew_toolchain: the tested Lake beside a `lean` that, while the file $SKEW_ON exists, compiles T/B.lean with one more
 # definition, gives the source back its bytes and modification time, and appends its path to $SKEW_LOG. The fake service
-# compiles with the sysroot's own `lean`.
+# compiles with the sysroot's own `lean`. The script holds the real `lean`, $SKEW_ON and $SKEW_LOG by their paths: a
+# compile gets no variable of Lake's environment that LAKE_LEAN_ENV does not name.
 skew_toolchain() {
   with_toolchain skew
   rm "$W/skew/bin/lean"
-  cat > "$W/skew/bin/lean" <<'SH'
-#!/usr/bin/env bash
+  export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" SKEW_ON="$W/skew-on" SKEW_LOG="$W/skew.log"
+  {
+    echo '#!/usr/bin/env bash'
+    printf 'REAL_LEAN=%q SKEW_ON=%q SKEW_LOG=%q\n' "$REAL_LEAN" "$SKEW_ON" "$SKEW_LOG"
+    cat <<'SH'
 skew=
 if [ -e "$SKEW_ON" ]; then
   for a in "$@"; do case $a in */T/B.lean | T/B.lean) skew=$a ;; esac; done
@@ -32,8 +36,8 @@ mv -f -- "$skew.orig" "$skew"
 echo "$skew" >> "$SKEW_LOG"
 exit "$st"
 SH
+  } > "$W/skew/bin/lean"
   chmod +x "$W/skew/bin/lean"
-  export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" SKEW_ON="$W/skew-on" SKEW_LOG="$W/skew.log"
 }
 skew_toolchain
 

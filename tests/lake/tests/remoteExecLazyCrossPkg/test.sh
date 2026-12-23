@@ -43,10 +43,15 @@ test_cmd_eq 11 cat "$W/seed-dshow.stdout"
 for f in X Y; do test_exp -f "$W/seed/$DEP_OUT/$f.olean"; done
 
 export LAKE_REMOTE_EXEC_LAZY=1
+# The lazy build materializes no output, only the read record of each module's compile, once (LINUX-2693: Lake writes
+# its own read record for every service result, held or not)
+service_reads=$'lib/lean/D/X.service-reads.json\nlib/lean/D/Y.service-reads.json\nlib/lean/T/A.service-reads.json'
+service_reads+=$'\nlib/lean/T/B.service-reads.json'
 fresh_two() {
   make_two "$W/$1"
   remote_build "$1" "$W/$1" T.B
-  test_cmd_eq 0 count_method materialize "$1"
+  test_cmd_eq '' materialized_outputs "$1"
+  test_cmd_eq "$service_reads" materialized "$1"
   for f in X Y; do test_exp ! -e "$W/$1/$DEP_OUT/$f.olean"; done
   for f in A B; do test_exp ! -e "$W/$1/$OUT/$f.olean"; done
 }

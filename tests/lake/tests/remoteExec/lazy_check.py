@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import sys
 
-from usage_records import actions, digest, module_path, read_json, stem
+from usage_records import USAGE_COMPACT, USEKEY_PART, USEKEY_VIEWS, actions, digest, module_path, read_json, stem
 
 
 def rows(path):
@@ -22,15 +22,57 @@ def trace(tree, module):
     return read_json(stem(Path(tree), module).with_suffix('.trace'))
 
 
+# The records of a module's service result (`Module.remoteOutputFiles`), by their names in the record, each with the name
+# of the file `<m>.<name>` that Lake writes when it fetches the record: the compile's read record (`reads`, the action's
+# `reads.json`, which Lake reads into its own record `<m>.reads.json` and then removes, `Module.serviceReads`) and the
+# usage-cutoff records, which stay with the service or go into the module's `.usepack` (`lazyRemoteRecord`,
+# `remoteFetchedRecord`). Their bytes are never a file of the build directory once a build is done.
+RECORDS = {'reads': 'service-reads.json', 'usage': 'usage', 'resolved': 'resolved', USAGE_COMPACT: USAGE_COMPACT,
+           USEKEY_PART: USEKEY_PART, USEKEY_VIEWS: USEKEY_VIEWS}
+# The records at fixed names in the action's input root, by those names (`serviceReadsName`, `remoteUsekeyPartName`, ...)
+FIXED_RECORDS = {'reads.json': 'reads', USEKEY_PART: USEKEY_PART, USAGE_COMPACT: USAGE_COMPACT,
+                 USEKEY_VIEWS: USEKEY_VIEWS}
+
+
+def outputs(rec):
+    """The outputs among the entries `rec` of a service record (`remote.outputs`): every entry but its records."""
+    return {ext: out for ext, out in rec.items() if ext not in RECORDS}
+
+
 def local_path(tree, module, ext):
+    """The file of the build directory that holds the service's bytes of output `ext` of `module`, or that Lake fetches
+    record `ext` to."""
     base = Path(tree) / '.lake/build' / ('ir' if ext in ('c', 'bc', 'ltar') else 'lib/lean')
-    return base / f'{module_path(module)}.{ext}'
+    return base / f'{module_path(module)}.{RECORDS.get(ext, ext)}'
 
 
 def output_paths(tree, modules):
     for mod in modules:
-        for ext, out in trace(tree, mod)['remote']['outputs'].items():
+        for ext, out in outputs(trace(tree, mod)['remote']['outputs']).items():
             yield local_path(tree, mod, ext), out['digest']
+
+
+def record_paths(tree, modules):
+    for mod in modules:
+        for ext, out in trace(tree, mod)['remote']['outputs'].items():
+            if ext in RECORDS:
+                yield local_path(tree, mod, ext), out['digest']
+
+
+def no_records(tree, module, rec):
+    """No record of the service record entries `rec` of `module` is a file of the tree's build directory."""
+    for ext in rec.keys() & RECORDS.keys():
+        path = local_path(tree, module, ext)
+        assert not path.exists() and not Path(f'{path}.hash').exists(), path
+
+
+def own_reads(tree, module):
+    """Lake wrote its own read record of `module`'s service compile (`Module.readsFile`), as it does for every service
+    result, held or not, and kept no record as a file (LINUX-2371's architect, 2026-12-23)."""
+    rec = trace(tree, module)['remote']['outputs']
+    assert 'reads' in rec, (tree, module, rec)
+    assert Path(f'{stem(Path(tree), module)}.reads.json').is_file(), (tree, module)
+    no_records(tree, module, rec)
 
 
 def materializations(log):
@@ -59,24 +101,40 @@ def build_relative(path):
 
 
 def all_fetched(log, tree, *modules):
+    """LOG materialized each output of the modules' service records once, with the record's digest, and nothing else
+    but records: the modules' records, each at the file Lake fetches it to with the record's digest, and the read record
+    of any other module of the tree, which a build fetches for every service result (`Module.fetchRemoteRecords`), with
+    the digest of that module's record. The build directory then holds every output of the modules and no record."""
     want = {build_relative(path): value for path, value in output_paths(tree, modules)}
+    recs = {build_relative(path): value for path, value in record_paths(tree, modules)}
     fetched = materializations(log)
     actual = {build_relative(f['path']): f['digest'] for f in fetched}
-    assert want and actual == want and len(actual) == len(fetched), (log, want, fetched)
+    reads_suffix = '.' + RECORDS['reads']
+    others = {path: value for path, value in actual.items() if path not in recs and path.endswith(reads_suffix)}
+    got = {path: value for path, value in actual.items() if path not in recs and path not in others}
+    assert want and got == want and len(actual) == len(fetched), (log, want, fetched)
+    assert all(recs[path] == value for path, value in actual.items() if path in recs), (log, recs, fetched)
+    for path, value in others.items():
+        mod = path.removeprefix('lib/lean/').removesuffix(reads_suffix).replace('/', '.')
+        assert trace(tree, mod)['remote']['outputs']['reads']['digest'] == value, (log, path, value)
     for mod in modules:
-        held(tree, mod, *trace(tree, mod)['remote']['outputs'])
+        held(tree, mod, *outputs(trace(tree, mod)['remote']['outputs']))
 
 
 def held(tree, module, *present):
+    """`module`'s outputs `present` are files with the bytes of its service record, its other outputs and their `.hash`
+    files are not, and no record of its service record is a file (`RECORDS`)."""
     rec = trace(tree, module)['remote']['outputs']
-    assert rec and set(present) <= rec.keys(), (module, rec, present)
-    for ext in rec:
+    outs = outputs(rec)
+    assert outs and set(present) <= outs.keys(), (module, rec, present)
+    for ext in outs:
         path = local_path(tree, module, ext)
         if ext in present:
             assert path.is_file(), path
-            assert digest(path.read_bytes()) == rec[ext]['digest'], path
+            assert digest(path.read_bytes()) == outs[ext]['digest'], path
         else:
             assert not path.exists() and not Path(f'{path}.hash').exists(), path
+    no_records(tree, module, rec)
 
 
 def files(seed, tree, *module_exts):
@@ -86,13 +144,26 @@ def files(seed, tree, *module_exts):
         assert want.read_bytes() == got.read_bytes(), (want, got)
 
 
-def records(seed, tree, *modules):
+def records(seed, tree, *modules, executed=False):
+    """Each module's service record in `tree`'s trace is the seed's, every output of the seed has its record's bytes,
+    and both trees have Lake's own read record of each module and no record as a file (`own_reads`). With `executed`
+    (`tree`'s compiles ran again past the action cache), the records' read records may differ: the service's read record
+    of a compile holds its action root, file times and inodes (`lean --reads`), so each run writes other bytes."""
     for mod in modules:
         want = trace(seed, mod)['remote']
         actual = trace(tree, mod)['remote']
-        assert actual == want and actual['outputs'], (mod, actual, want)
+        if executed:
+            want, actual = (dict(r, outputs={k: v for k, v in r['outputs'].items() if k != 'reads'})
+                            for r in (want, actual))
+        assert actual == want and outputs(actual['outputs']), (mod, actual, want)
+        for t in (seed, tree):
+            own_reads(t, mod)
     for path, want in output_paths(seed, modules):
         assert digest(path.read_bytes()) == want, (path, want)
+
+
+def records_executed(seed, tree, *modules):
+    records(seed, tree, *modules, executed=True)
 
 
 def same_outputs(seed, tree, *modules):
@@ -104,15 +175,17 @@ def same_outputs(seed, tree, *modules):
 def no_write(tree, *modules):
     for mod in modules:
         held(tree, mod)
+        own_reads(tree, mod)
     base = Path(tree) / '.lake/build'
     actual = {p for p in base.rglob('*') if p.is_file()}
     required = {stem(Path(tree), m).with_suffix('.trace') for m in modules}
     assert required <= actual, (tree, required - actual)
     stamps = {base / f'{kind}.stamps{suffix}' for kind in ('source', 'outputs') for suffix in ('', '.lock')}
-    # Lake's own read record of each module (`Module.readsFile`), which the next build's key covers and which Lake writes
-    # for every service result, held or not (LINUX-2371's architect, 2026-12-23): no output, so no write of one
-    own_reads = {Path(f'{stem(Path(tree), m)}.reads.json') for m in modules}
-    unexpected = actual - required - stamps - own_reads
+    # Lake's own read record of each module (`Module.readsFile`) and its Lake hash, which the next build's key covers and
+    # which Lake writes for every service result, held or not (LINUX-2371's architect, 2026-12-23, `own_reads`): no
+    # output, so no write of one
+    reads_files = {Path(f'{stem(Path(tree), m)}.reads.json{suffix}') for m in modules for suffix in ('', '.hash')}
+    unexpected = actual - required - stamps - reads_files
     assert all(p.suffix == '.log' for p in unexpected), (tree, unexpected)
 
 
@@ -128,6 +201,22 @@ def by_digest(log, tree, consumer, producer, *exts):
             assert len(got) == 1 and got[0] == dict(rec[ext], rel=got[0]['rel']), (consumer, ext, got, rec[ext])
 
 
+def lost_by_path(log, consumer, producer, ext, lost_digest):
+    """`consumer`'s module runs in `log` are two: the first takes `producer`'s output `ext` by `lost_digest`, which the
+    service then had lost, and the second (`remakeLost`) takes it by path, at a file with that digest's bytes, since an
+    import's output on disk goes by path; no run of `producer` goes past the action cache."""
+    reqs = [r['params'] for r in rows(log) if r.get('method') == 'run' and r['params']['mnemonic'] == 'LeanModule']
+    replays = [p for p in reqs if p['target'] == producer and p.get('skipCacheLookup')]
+    assert not replays, (log, replays)
+    suffix = f'/{module_path(producer)}.{ext}'
+    taken = [[i for i in p['inputs'] if i['rel'].endswith(suffix)] for p in reqs if p['target'] == consumer]
+    assert len(taken) == 2 and all(len(t) == 1 for t in taken), (log, consumer, taken)
+    (first,), (second,) = taken
+    assert first.get('digest') == lost_digest and not first.get('path'), first
+    assert second.get('path') and digest(Path(second['path']).read_bytes()) == lost_digest, second
+    print('LOST BY PATH', consumer, producer, ext)
+
+
 def hash_runs(log, tree, state, *modules):
     reqs = [r['params'] for r in rows(log) if r.get('method') == 'run' and r['params']['mnemonic'] == 'LakeHash']
     answers = [r for r in rows(log) if r.get('answer') == 'run']
@@ -136,7 +225,8 @@ def hash_runs(log, tree, state, *modules):
     by_target = {r['target']: r['result'] for r in answers}
     for req in reqs:
         mod = req['target'].removesuffix(':hashes')
-        want = trace(tree, mod)['remote']['outputs']
+        # A hash action reads the held outputs only: never a record (`Module.heldOutputHashes`)
+        want = outputs(trace(tree, mod)['remote']['outputs'])
         assert not req['outputs'] and req['argv'][1:3] == ['--run', 'lakehash.lean'], req
         assert not req.get('env', {}).get('LEAN_PATH'), req
         assert {f['rel'] for f in req['files']} == {'lakehash.lean'}, req
@@ -157,8 +247,10 @@ def action_cache(tree, log, cas, *modules):
     hash_keys = {r['result']['action'].split('/')[0] for r in rows(log) if r.get('answer') == 'run'}
     assert len(hash_keys) == len(modules) and not module_keys & hash_keys, (module_keys, hash_keys)
     assert {p.name for p in cache.iterdir()} == module_keys | hash_keys, cache
-    for _, expected in output_paths(tree, modules):
-        assert digest((Path(cas) / expected.split('/')[0]).read_bytes()) == expected, expected
+    for mod in modules:
+        for out in trace(tree, mod)['remote']['outputs'].values():
+            expected = out['digest']
+            assert digest((Path(cas) / expected.split('/')[0]).read_bytes()) == expected, expected
 
 
 def sha(data):
@@ -253,10 +345,15 @@ def mappings(seed, tree, seed_cache, cache, *modules):
         name = f"{lazy_trace['depHash']}.json"
         ref, actual = (read_json(Path(d) / 'outputs/cutoff' / name) for d in (seed_cache, cache))
         assert ref['data'] == actual['data'] and ref['remote'] == actual['remote'] == lazy_trace['remote'], (mod, ref, actual)
-        descrs = [d for v in actual['data'].values() for d in (v if isinstance(v, list) else [v])]
-        assert any(d.endswith('.olean') for d in descrs if isinstance(d, str)), (mod, actual['data'])
-        for descr in descrs:
-            if isinstance(descr, str) and not descr.endswith('.usepack'):
+        descrs = [(k, d) for k, v in actual['data'].items() for d in (v if isinstance(v, list) else [v])]
+        assert any(d.endswith('.olean') for _, d in descrs if isinstance(d, str)), (mod, actual['data'])
+        for key, descr in descrs:
+            if key == 'rd':
+                # Lake's own read record (`Module.readsFile`), never held: it writes one for every service result
+                # (LINUX-2371's architect, 2026-12-23), and caches and restores it with the outputs
+                saved = Path(cache) / 'artifacts' / descr
+                assert saved.read_bytes() == Path(f'{stem(Path(tree), mod)}.reads.json').read_bytes(), (mod, descr)
+            elif isinstance(descr, str) and not descr.endswith('.usepack'):
                 assert not (Path(cache) / 'artifacts' / descr).exists(), (mod, descr)
 
 
@@ -312,7 +409,10 @@ def service_result(log, cas, target):
 
 
 def service_outputs(log, cas, target):
-    return {out['rel'].split(f'/{module_path(target)}.', 1)[1]: out
+    """The outputs of the fake's action-cache result of `target`'s `run` in `log`, by their names in Lake's service
+    record (`Module.remoteOutputFiles`): the records at fixed names in the input root (`FIXED_RECORDS`) by those names,
+    every other output by its extension."""
+    return {FIXED_RECORDS.get(out['rel']) or out['rel'].split(f'/{module_path(target)}.', 1)[1]: out
             for out in service_result(log, cas, target)['outputs']}
 
 
@@ -321,19 +421,25 @@ def service_files(tree, log, cas, target):
     want = {ext: dict(digest=out['digest'], executable=out['executable'])
             for ext, out in service_outputs(log, cas, target).items()}
     assert want and trace(tree, target)['remote'] == dict(action=result['action'], outputs=want), (tree, want)
-    held(tree, target, *want)
+    held(tree, target, *outputs(want))
 
 
 def untraced(log, cas, tree, *modules):
-    """Each module has no trace, and every output of its service result is in the build directory with the service's
-    bytes; Lake packs the cutoff records into the `.usepack`."""
+    """Each module has no trace, every output of its service result is in the build directory with the service's
+    bytes, Lake wrote its own read record of the compile, and no record is a file: Lake packs the cutoff records into the
+    `.usepack` and reads the service's read record into its own (`Module.serviceReads`)."""
     for mod in modules:
         assert not stem(Path(tree), mod).with_suffix('.trace').exists(), mod
         outs = service_outputs(log, cas, mod)
-        assert {'olean', 'olean.server', 'olean.private', 'ilean', 'ir.sig', 'ir', 'c'} <= outs.keys(), (mod, outs)
+        assert {'olean', 'olean.server', 'olean.private', 'ilean', 'ir.sig', 'ir', 'c', 'reads'} <= outs.keys(), \
+            (mod, outs)
         for ext, out in outs.items():
-            if ext not in ('usage', 'resolved'):
-                assert digest(local_path(tree, mod, ext).read_bytes()) == out['digest'], (mod, ext)
+            path = local_path(tree, mod, ext)
+            if ext in RECORDS:
+                assert not path.exists() and not Path(f'{path}.hash').exists(), (mod, ext)
+            else:
+                assert digest(path.read_bytes()) == out['digest'], (mod, ext)
+        assert Path(f'{stem(Path(tree), mod)}.reads.json').is_file(), mod
 
 
 def service_fetched(seed, tree, log, cas, *specs):
@@ -349,16 +455,30 @@ def service_fetched(seed, tree, log, cas, *specs):
 
 
 def promotion(tree, log, seed_parts, *modules):
-    requested = {f['path'] for f in materializations(log)}
+    """`log` materialized each output of each promoted module's service record at its file with the record's digest,
+    which the file then has, and its records as Lake fetches those of a module that had outputs from before
+    (`lazyRemoteRecord` with `prior`, `Module.fetchRemoteRecords`): the read record, the key part and the importer views
+    at their own files with the record's digests; the `.resolved`, the compact `.usage` and, with a key part, the
+    `.usage` stay with the service. The `.usage` and `.resolved` of the module's pack (`seed_parts`) have the record's
+    bytes, and no record is a file."""
+    requested = {(build_relative(f['path']), f['digest']) for f in materializations(log)}
+    paths = {path for path, _ in requested}
     for mod in modules:
         rec = trace(tree, mod)['remote']['outputs']
-        assert rec, mod
+        assert outputs(rec), mod
         for ext, out in rec.items():
             path = local_path(tree, mod, ext)
-            assert any(build_relative(x) == build_relative(path) for x in requested), (path, requested)
+            if ext in ('resolved', USAGE_COMPACT) or (ext == 'usage' and USEKEY_PART in rec):
+                assert build_relative(path) not in paths, (path, requested)
+            else:
+                assert (build_relative(path), out['digest']) in requested, (path, out, requested)
             if ext in ('usage', 'resolved'):
-                path = Path(seed_parts) / f"{mod}.{dict(usage='u', resolved='v')[ext]}"
-            assert digest(path.read_bytes()) == out['digest'], path
+                part = Path(seed_parts) / f"{mod}.{dict(usage='u', resolved='v')[ext]}"
+                assert digest(part.read_bytes()) == out['digest'], part
+            elif ext in RECORDS:
+                assert not path.exists() and not Path(f'{path}.hash').exists(), path
+            else:
+                assert digest(path.read_bytes()) == out['digest'], path
 
 
 def setup_paths(setup_file, tree):
@@ -492,7 +612,7 @@ def trace_state(tree):
 
 
 COMMANDS = {f.__name__.replace('_', '-'): f for f in (
-    requests, runs, materialized, held, files, records, same_outputs, no_write, by_digest,
+    requests, runs, materialized, held, files, records, records_executed, same_outputs, no_write, by_digest, lost_by_path,
     hash_runs, action_cache, text, request_keys, trace_keys, trace_payload, verdict, fetch_once, mappings,
     saved_artifacts, cutoff, same_record, service_files, untraced, service_fetched, promotion, setup_paths, all_fetched,
     sandbox_result, reader_message, run_actions, kept_runs, record_copy, lost, trace_state,

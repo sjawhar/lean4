@@ -62,7 +62,10 @@ SESSION_PY='import json, os, sys
 LOG = os.environ["FAKE_LOG"]
 failed = []
 def lines():
-    return [json.loads(l) for l in open(LOG) if l.strip()] if os.path.exists(LOG) else []
+    # The fake also logs each `materialize` answer and each `LakeHash` run answer (`"answer": "run"`); these checks read
+    # the requests and the `hello` answers, so they leave those lines out
+    es = [json.loads(l) for l in open(LOG) if l.strip()] if os.path.exists(LOG) else []
+    return [e for e in es if e.get("answer") not in ("materialize", "run")]
 def runs(es, t=None):
     return [e for e in es if e.get("method") == "run" and (t is None or e["params"].get("target") == t)]
 def answers(es):

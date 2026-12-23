@@ -6,7 +6,8 @@ export LAKE_REMOTE_EXEC_LAZY=1
 
 # The store loses A's held .olean, so B's request makes Lake replay A's action. An eager build would upload its own
 # copy of A, which an outage fails as UNAVAILABLE: a replay that meets an outage takes LAKE_REMOTE_EXEC_FALLBACK in the
-# same way (`local` builds A and B here, `fail` refuses B). A TIMEOUT answer says the service ran A's action and it
+# same way (`local` builds A and B here; `fail` asks the service again after 1 s and, since it answers, starts B's job
+# once more, whose replay of A fails again, and then refuses B). A TIMEOUT answer says the service ran A's action and it
 # failed there, as for any service run: B fails under either fallback, A's run counts as executed, and nothing
 # compiles here.
 failures=0
@@ -40,7 +41,8 @@ for fallback in fail local; do
         remote_status 75 "$name-read" "$W/$name" T.B
         test_cmd "$PYTHON" "$REMOTE_FIXTURES/lines_check.py" "$W/$name-read.jsonl" --modules T.A,T.B \
           --expect 'T.A:result=local-cache' --expect 'T.B:result=error,code=UNAVAILABLE'
-        test_cmd_eq $'T.B\nT.A!' module_runs "$name-read"
+        test_cmd grep -xF 'lake: retries: 1' "$W/$name-read.out"
+        test_cmd_eq $'T.B\nT.A!\nT.B\nT.A!' module_runs "$name-read"
       else
         remote_status 0 "$name-read" "$W/$name" T.B
         test_cmd_eq $'local T.A\nlocal T.B' remote_results "$name-read"

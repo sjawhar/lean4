@@ -55,8 +55,8 @@ run_repair_case() (
 row run_repair_case
 
 # L-2 where the outputs stamp takes A (the artifact cache written and every artifact restored, A's outputs here from an
-# eager build): no job of this build runs or replays A, yet when the service has lost the olean of A that B's request
-# names by digest, A's record must remake it.
+# eager build): no job of this build runs or replays A, and when the service has lost the olean of A that B's request
+# names by digest, B's request goes again with A's olean by path, which is here (`remakeLost`, LINUX-2693).
 stamp_lost_case() (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CAS="$W/stamp-lost-cas"
   new_chain stamp-lost
@@ -65,15 +65,15 @@ stamp_lost_case() (
   a=$(remote_digest "$tree" T.A olean)
   FAKE_DROP_ONCE="$a" status_is 0 remote_build stamp-lost-read "$tree" T.B
   test_cmd_eq 'stamp T.A' remote_results stamp-lost-read stamp
-  test_cmd_eq $'T.B\nT.A!\nT.B' module_runs stamp-lost-read
+  test_cmd_eq $'T.B\nT.B' module_runs stamp-lost-read
   test_exp -f "$FAKE_CAS.dropped-${a%/*}"
-  lazy_check by-digest "$W/stamp-lost-read.requests" "$tree" T.B T.A olean
+  lazy_check lost-by-path "$W/stamp-lost-read.requests" T.B T.A olean "$a"
 )
 row stamp_lost_case
 
 # L-2 where B's request names A's olean at its artifact-cache entry (the cache written, artifacts not restored): A's
-# outputs come from a local build, B's request promotes A on the service, and the lost olean's producer is found under
-# the cache entry's path, which only that request's registration names; `Module.promote` registers A's build files.
+# outputs come from a local build, B's request promotes A on the service, and when the service has lost the olean, B's
+# request goes again with it by path, which is here (`remakeLost`, LINUX-2693).
 cache_path_case() (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=false FAKE_CAS="$W/cache-path-cas"
   new_chain cache-path-seed
@@ -83,8 +83,9 @@ cache_path_case() (
   tree="$W/cache-path"
   build_at cache-path-local "$tree" T.A
   FAKE_DROP_ONCE="$a" status_is 0 remote_build cache-path-read "$tree" T.B
-  test_cmd_eq $'T.A\nT.B\nT.A!\nT.B' module_runs cache-path-read
+  test_cmd_eq $'T.A\nT.B\nT.B' module_runs cache-path-read
   test_exp -f "$FAKE_CAS.dropped-${a%/*}"
+  lazy_check lost-by-path "$W/cache-path-read.requests" T.B T.A olean "$a"
 )
 row cache_path_case
 

@@ -979,8 +979,8 @@ recover() {
 # with its `.hash` and the record's digest. Otherwise it sends one run of T.B's action of today, which under F5 and F16
 # is the record's and recovers alone, and under F15 and F17 (a kept record of other inputs) exits 1, retires the record
 # and names `lake build T.B`, which then compiles T.B on the service with that action. F16's `changedentry` changes one
-# byte of the entry first, at the same size: the build warns, drops the link and fetches the file, so it takes the
-# chain without the entry, and leaves no file with the changed bytes.
+# byte of the entry first, at the same size: the build takes the entry into the cache's quarantine and fetches the file,
+# so it takes the chain without the entry, and leaves no file with the changed bytes.
 named_build() {
   local target=$1 lb=$2 tree=$C/on/tree
   local facet=${target#+}
@@ -1008,7 +1008,9 @@ named_build() {
   keys=$(mx run-keys "$W/$lb.requests" "$mod")
   check "(r) the named build sends one run of $mod" same_value "$(module_runs "$lb" | sed 's/!$//' | paste -sd ' ')" "$mod"
   if [ -n "$changed" ]; then
-    check "(r) it warns that the entry lacks the record's bytes" warns_about "$W/$lb.entry.json" "$W/$lb.all"
+    # On our line the cache lookup checks the entry against the stat Lake stored with it (`entryIntact`) and takes an
+    # entry with other bytes into the quarantine before anything uses it; it reports that at verbose level
+    check "(r) it takes the changed entry into the cache's quarantine" quarantined "$LAKE_CACHE_DIR" "$changed"
     check_py '(r) no file in the build directory has the changed bytes' no-bytes "$tree" "$changed"
   fi
   case $fault in
@@ -1032,11 +1034,9 @@ named_build() {
   esac
 }
 
-# warns_about ENTRY_JSON OUT: a warning line of OUT names the cache entry of ENTRY_JSON (`matrix.py own-entry`)
-warns_about() {
-  local descr
-  descr=$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["descr"])' "$1")
-  grep -F -- "$descr" "$2" | grep -qi warning
+# quarantined CACHE SHA: a file in CACHE's quarantine directory has the SHA-256 SHA
+quarantined() {
+  [ -d "$1/quarantine" ] && find "$1/quarantine" -type f -exec sha256sum {} + | grep -q "^$2 "
 }
 
 run_build_cmd() {

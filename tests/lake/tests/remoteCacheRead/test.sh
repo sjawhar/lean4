@@ -48,7 +48,8 @@ script atomic (args) do
 
 script index (args) do
   let [dir, data, compact] := args | return 2
-  let compact? := if compact == "-" then none else some compact.toUTF8
+  -- On this line the index takes a pack record, held or named by the service's digest (`UsagePack.PartData`)
+  let compact? := if compact == "-" then none else some (UsagePack.PartData.held compact.toUTF8)
   match ← ((Cache.mk dir).writeUsageIndex "scope" ⟨1⟩ ⟨2⟩ (.str data) (compact? := compact?)).toBaseIO with
   | .ok _ => return 0
   | .error e =>

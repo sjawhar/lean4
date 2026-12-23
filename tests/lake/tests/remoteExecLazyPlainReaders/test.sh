@@ -36,13 +36,15 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #     and leaves the file held; `lake env timeout 600 lean T/C.lean` (and `lake env nice lean T/C.lean` where `nice`
 #     exists), whose Lean another program runs, fetches it with no `run` and exits 0.
 
-# A toolchain whose `lean` marks the start of a server (`lean --server`) in the file $SERVE_MARK, then runs the real one
+# A toolchain whose `lean` marks the start of a server (`lean --server`) in the file $SERVE_MARK, then runs the real one.
+# It names the real one by its path: a compile gets no variable of Lake's environment that LAKE_LEAN_ENV does not name,
+# while `lake serve` starts the server with Lake's environment, so $SERVE_MARK reaches it.
 ( with_toolchain serve-toolchain )
 rm "$W/serve-toolchain/bin/lean"
-printf '%s\n' '#!/usr/bin/env bash' 'if [ "${1:-}" = --server ] && [ -n "${SERVE_MARK:-}" ]; then : > "$SERVE_MARK"; fi' \
-  'exec "$REAL_LEAN" "$@"' > "$W/serve-toolchain/bin/lean"
-chmod +x "$W/serve-toolchain/bin/lean"
 export REAL_LEAN="$LAKE_REMOTE_EXEC_SYSROOT/bin/lean" LAKE="$W/serve-toolchain/bin/lake"
+printf '%s\n' '#!/usr/bin/env bash' 'if [ "${1:-}" = --server ] && [ -n "${SERVE_MARK:-}" ]; then : > "$SERVE_MARK"; fi' \
+  "exec $(printf %q "$REAL_LEAN") \"\$@\"" > "$W/serve-toolchain/bin/lean"
+chmod +x "$W/serve-toolchain/bin/lean"
 echo "INFO: $("$LAKE" --version)"
 
 # plain: unsets this row's service-mode settings (upstream Lake's default)

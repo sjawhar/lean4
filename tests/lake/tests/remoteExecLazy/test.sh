@@ -23,14 +23,16 @@ export LAKE_REMOTE_EXEC_LAZY=1
 for name in cached cached-again execute; do
   make_outputs "$W/$name"
   export LAKE_CACHE_DIR="$W/$name-cache"
-  module_state=cached hash_state=executed skip=0
+  module_state=cached hash_state=executed skip=0 records=records
   case $name in
     cached-again) hash_state=cached ;;
-    execute) module_state=executed; skip=1 ;;
+    # A compile run again past the action cache writes another service read record (it holds the action root, file
+    # times and inodes): every other output is the seed's (LINUX-2693)
+    execute) module_state=executed; skip=1; records=records-executed ;;
   esac
   LAKE_REMOTE_EXEC_SKIP_CACHE=$skip remote_build "$name" "$W/$name" "${targets[@]}"
   test_cmd_eq "$(printf "$module_state %s\n" "${mods[@]}" | sort)" remote_results "$name"
-  lazy_check records "$W/seed" "$W/$name" "${mods[@]}"
+  lazy_check "$records" "$W/seed" "$W/$name" "${mods[@]}"
   lazy_check no-write "$W/$name" "${mods[@]}"
   test_cmd_eq '' materialized_outputs "$name"
   lazy_check hash-runs "$W/$name.requests" "$W/$name" "$hash_state" "${mods[@]}"

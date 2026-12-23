@@ -75,9 +75,10 @@ test_cmd diff -u "$W/bad-0.verdict" "$W/bad-1.verdict"
 cat "$W/bad-1.verdict"
 
 # The setting enters no action digest, also when an import's present output was changed in place under its intact
-# `.hash` file: the importer's action takes the bytes on disk with the setting on, as with it off. HOW is the change of
-# T.A's fetched `.olean`: `bytes`, one byte written; `size`, the bytes of another T.A's `.olean`, of another size; `exec`,
-# its executable bit set.
+# `.hash` file: the importer's action takes the import's file by the digest and executable bit of its service record,
+# whatever the bytes at its path, with the setting on as with it off (LINUX-2693, `importRowFor`: no local output is an
+# input of a service action). HOW is the change of T.A's fetched `.olean`: `bytes`, one byte written; `size`, the bytes
+# of another T.A's `.olean`, of another size; `exec`, its executable bit set.
 tamper_tree() {
   local olean=$W/$1/$OUT/A.olean
   fresh_chain "$1" T.B
@@ -101,16 +102,20 @@ for line in open(sys.argv[1]):
         print(line, end='')
 PY
 }
-# not_recorded TREE ACTION: the action file ACTION takes T.A's `.olean` with another digest or executable bit than the
-# record in TREE's trace of T.A
-not_recorded() {
-  "$PYTHON" - "$1/$OUT/A.trace" "$2" <<'PY'
-import json, sys
+# recorded TREE ACTION: T.A's `.olean` in TREE has another digest or executable bit than the record in TREE's trace of
+# T.A, and the action file ACTION takes it with the record's digest and executable bit
+recorded() {
+  "$PYTHON" - "$1/$OUT/A.trace" "$2" "$1/$OUT/A.olean" <<'PY'
+import hashlib, json, os, sys
 out = json.load(open(sys.argv[1]))['remote']['outputs']['olean']
+want = [out['digest'], out.get('executable', False)]
+data = open(sys.argv[3], 'rb').read()
+local = [f'{hashlib.sha256(data).hexdigest()}/{len(data)}', bool(os.stat(sys.argv[3]).st_mode & 0o111)]
+assert local != want, (local, out)
 line, = open(sys.argv[2]).read().splitlines()
 taken = [i for i in json.loads(line)['inputs'] if i[0].endswith('/T/A.olean')]
-assert len(taken) == 1 and taken[0][1:] != [out['digest'], out.get('executable', False)], (taken, out)
-print('tampered input', taken[0], 'record', out)
+assert len(taken) == 1 and taken[0][1:] == want, (taken, out)
+print('recorded input', taken[0], 'file', local)
 PY
 }
 new_chain tamper-variant
@@ -125,7 +130,7 @@ for how in bytes size exec; do
       LAKE_REMOTE_EXEC_LAZY=$mode remote_build "tamper-$how-$mode-b" "$W/tamper-$how-$mode" T.B
       importer_action "tamper-$how-$mode-b" > "$W/tamper-$how-$mode.action"
     done
-    test_cmd not_recorded "$W/tamper-$how-0" "$W/tamper-$how-0.action"
+    test_cmd recorded "$W/tamper-$how-0" "$W/tamper-$how-0.action"
     test_cmd diff -u "$W/tamper-$how-0.action" "$W/tamper-$how-1.action"
   ) &
   wait "$!" || { echo "FAILED: tamper-$how"; failures=$((failures + 1)); }

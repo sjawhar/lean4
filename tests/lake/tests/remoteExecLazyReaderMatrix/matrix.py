@@ -27,12 +27,20 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+# The service's read record (`reads`, a declared output on our line) in a trace, a cache mapping or an archived trace:
+# the record names the action's input root, which the fake makes fresh for each run (`tempfile.mkdtemp`), and the times
+# and inode numbers of the files the compile opened, in decimal, so two runs of one action give records of other digests
+# and sizes. Its digest is compared as present, its executable bit as it is; the object may hold its keys in either order.
+READS_OBJECT = re.compile(rb'"reads"\s*:\s*\{[^{}]*\}')
+READS_DIGEST = re.compile(rb'"[0-9a-f]{64}/[0-9]+"')
+
+
 def norm_bytes(data):
     for root in ROOTS:
         r = re.escape(root.encode())
         data = re.sub(r + rb'/(?:[^/\s"\'\\:]+/)*?(tree|cache|cas)(?=[/\s"\'\\:`),]|$)', rb'<\1>', data)
         data = data.replace(root.encode(), b'<W>')
-    return data
+    return READS_OBJECT.sub(lambda m: READS_DIGEST.sub(b'"<service read record>"', m.group(0)), data)
 
 
 def norm_text(text):
@@ -116,6 +124,11 @@ def listing(tree, cache):
                     out[f'{rel}#{key}'] = {'sha': value, 'raw': value, 'mode': None, 'stamp': True}
                 continue
             entry = {'sha': sha(norm_bytes(data)), 'raw': sha(data), 'mode': mode}
+            if prefix == 'cache/' and rel.startswith('cache/artifact-stats/'):
+                # A cache entry's stat as Lake stored it (`entryStatFile`, our line): its device, inode and times, which
+                # the host chooses and which Lake stores again each time it takes the entry, so only whether the file
+                # exists is compared
+                entry = {'sha': 'entry stat', 'raw': None, 'mode': mode}
             if prefix == '.lake/' and rel.endswith('.tar.gz'):
                 try:
                     entry['members'] = archive_members(p)
@@ -444,7 +457,14 @@ def cmd_fault(kind, requests, *args):
     elif kind == 'fetched':
         ok = any('result' in a and a['result'].get('written', 0) > 0 for a in answers)
     elif kind == 'no-fetch':
-        ok = not any(r.get('method') == 'materialize' for r in rs)
+        # No output reaches the build directory. On our line the usage cutoff's records stay with the service, named in
+        # the pack, and a decision that reads one fetches it by its digest into a temporary file (`fetchRecord?`): such a
+        # `materialize` writes nothing under the tree's `.lake/build`
+        fetched = [f['path'] for r in rs if r.get('method') == 'materialize' for f in r['params']['files']]
+        into_build = [p for p in fetched if '/.lake/build/' in p]
+        ok = not into_build
+        if fetched:
+            print('materialized:', ' '.join(norm_text(p) for p in fetched))
     elif kind == 'no-usage-fetch':
         ok = not any(f['path'].endswith(('.usage', '.resolved'))
                      for r in rs if r.get('method') == 'materialize' for f in r['params']['files'])
@@ -1051,12 +1071,18 @@ def cmd_no_bytes(tree, digest):
     sys.exit(1 if found else 0)
 
 
+# The service record's outputs of our line that are records, not build facets: the service's read record and the
+# cutoff records that the pack names (`Module.remoteOutputFiles`)
+RECORD_ONLY_EXTS = ('reads', 'usage.compact', 'usekey.part', 'usekey.views')
+
+
 def cmd_facets(tree, *exclude):
-    """`+M:F` for each output F that the saved trace of each module M of TREE records, but those of EXCLUDE."""
+    """`+M:F` for each output F that the saved trace of each module M of TREE records, but those of EXCLUDE and the
+    records that are no facet (`RECORD_ONLY_EXTS`)."""
     for p in sorted((Path(tree) / '.lake/build/lib/lean').rglob('*.trace')):
         mod = str(p.relative_to(Path(tree) / '.lake/build/lib/lean'))[:-len('.trace')].replace('/', '.')
         for ext in sorted(((json.loads(p.read_text()).get('remote') or {}).get('outputs') or {})):
-            if ext not in exclude:
+            if ext not in exclude and ext not in RECORD_ONLY_EXTS:
                 print(f'+{mod}:{ext}')
 
 
