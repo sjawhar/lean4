@@ -259,6 +259,58 @@ if python3 ../check.py failfast.jsonl Fail,Importer Fail:terminal=compileFailed 
   echo "CASE failfast: PASS"
 else echo "CASE failfast: FAIL"; failed+=(failfast); fi
 
+# 12. The writer's own check misses (LINUX-4034): U reports (`Lean.noteTreeReturned`) that the instance table returned
+# A's `instCNat`, which none of its queries selects, so its `.usage` holds one uncovered row, of rule `inst`; K, the
+# control, makes no report (the fallback cases of usageKeysGenerated). Each terminal record's `uncovered` counts per
+# rule the misses of the record its job ends with, which the pack holds: U's `{"inst": 1}`, K's `{}` (`uncov`). The old
+# read, of `U.usage` after the pack removed it, sees no row; the pack holds U's row and no row of K's (`uncovpack`), so a
+# `{}` for U above is the field's fault, not the fixture's.
+mkdir -p uncov/T
+(
+  cd uncov
+  printf 'name = "u"\ndefaultTargets = ["T"]\n\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf 'class C (α : Type) where\n  v : Nat\ninstance instCBool : C Bool := ⟨1⟩\ninstance instCNat : C Nat := ⟨2⟩\n' \
+    > T/A.lean
+  cat > T/U.lean <<'EOF'
+import Lean
+import T.A
+def u : Nat := (inferInstance : C Bool).v
+#eval Lean.noteTreeReturned (Lean.usageTreeId (Lean.usageTreeTag `Lean.Meta.instanceExtension) 0) `instCNat (0 : Nat)
+EOF
+  printf 'import Lean\nimport T.A\ndef k : Nat := (inferInstance : C Bool).v\n#eval (0 : Nat)\n' > T/K.lean
+  rm -f ../uncov.jsonl
+  LAKE_USAGE_DECISIONS="$PWD/../uncov.jsonl" "$LAKE" build -v > ../uncov.out 2>&1
+  echo "--- uncov: build exit $?"
+)
+if python3 ../check.py uncov.jsonl T/A,T/U,T/K T/U:terminal=compiled 'T/U:uncovered={"inst":1}' 'T/K:uncovered={}'
+then echo "CASE uncov: PASS"; else echo "CASE uncov: FAIL"; failed+=(uncov); fi
+if python3 - uncov/.lake/build/lib/lean/T <<'EOF'
+import collections, json, os, sys
+d = sys.argv[1]
+def counts(u):
+    return dict(collections.Counter(r[0] for r in (u or {}).get("uncovered", [])))
+def pack_usage(pack):
+    if not os.path.exists(pack):
+        return None
+    header, _, rest = open(pack, "rb").read().partition(b"\n")
+    off = 0
+    for w in header.split()[2:]:
+        tag, _, v = w.decode().partition("=")
+        n = v.split(":")[0]
+        if n == "-":
+            continue
+        if tag == "u":
+            return json.loads(rest[off:off + int(n)])
+        off += int(n)
+    return None
+old = counts(json.load(open(f"{d}/U.usage"))) if os.path.exists(f"{d}/U.usage") else {}
+pu, pk = pack_usage(f"{d}/U.usepack"), pack_usage(f"{d}/K.usepack")
+print(f"uncovpack: U's old read (U.usage after packing) {old}, U's pack {counts(pu)}, K's pack {counts(pk)}")
+sys.exit(0 if old == {} and pu is not None and counts(pu) == {"inst": 1} and pk is not None and counts(pk) == {}
+         else 1)
+EOF
+then echo "CASE uncovpack: PASS"; else echo "CASE uncovpack: FAIL"; failed+=(uncovpack); fi
+
 if [ ${#failed[@]} -gt 0 ]; then
   echo "FAILURE: cases failed: ${failed[*]}"
   exit 1
