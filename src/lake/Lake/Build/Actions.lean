@@ -166,15 +166,21 @@ public def ccEnv : BaseIO (Array (String × String)) := do
   names.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
 
 /--
-The recorder heap's test-only switches (`LEAN_USAGE_HEAP_RESERVE_TEST`, `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST`,
-`LEAN_USAGE_HEAP_COMPILE_HEAP_TEST`; see `src/runtime/mimalloc.cpp` and `src/library/usage_digest.cpp`) that are set in
-Lake's environment, each with its value: a module's compile gets them as they are, as a test hook. They enter no key:
-with recording off they change nothing, and with it on the first two make the usage record name the failed
-reservation, never kept, and the third makes the recorders work as before LINUX-2693's heartbeat fix.
+The usage data's test-only switches that are set in Lake's environment, each with its value: a module's compile gets
+them as they are, as a test hook. They enter no key. The recorder heap's (`LEAN_USAGE_HEAP_RESERVE_TEST`,
+`LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST`, `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST`; see `src/runtime/mimalloc.cpp` and
+`src/library/usage_digest.cpp`) change nothing with recording off, and with it on the first two make the usage record
+name the failed reservation, never kept, and the third makes the recorders work as before LINUX-2693's heartbeat fix.
+The index keys' removal controls (`LEAN_USAGE_TREE_RULE_OFF_TEST`, `LEAN_USAGE_TREE_SHAPE_OFF_TEST`,
+`LEAN_USAGE_TREE_SELF_CHECK_OFF_TEST`, `LEAN_USAGE_READ_RECORD_OFF_TEST`; `Lean.ModuleUsage.treeLayerOffTest`,
+`Lean.readRecordOffTest`) take a layer of a keyed read's decision, or a reader's record, out of the compile's usage
+record; Lake's decision reads the rule and shape switches itself.
 -/
-public def usageHeapTestEnv : BaseIO (Array (String × String)) :=
+public def usageTestEnv : BaseIO (Array (String × String)) :=
   #["LEAN_USAGE_HEAP_RESERVE_TEST", "LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST",
-    "LEAN_USAGE_HEAP_COMPILE_HEAP_TEST"].filterMapM fun name => return (← IO.getEnv name).map (name, ·)
+    "LEAN_USAGE_HEAP_COMPILE_HEAP_TEST", "LEAN_USAGE_TREE_RULE_OFF_TEST", "LEAN_USAGE_TREE_SHAPE_OFF_TEST",
+    "LEAN_USAGE_TREE_SELF_CHECK_OFF_TEST", "LEAN_USAGE_READ_RECORD_OFF_TEST"].filterMapM fun name =>
+      return (← IO.getEnv name).map (name, ·)
 
 /--
 `args` with the environment of a native compile or link, and of the C compiler's identity probe (`Lake.CcIdentity`),
