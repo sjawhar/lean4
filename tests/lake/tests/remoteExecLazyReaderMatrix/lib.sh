@@ -11,7 +11,7 @@ READER_ROWS="$HERE/../remoteExecLazyReaders/commands.txt"
 NOBUILD_COMMANDS=(setup-file-nobuild pack-nobuild)
 # The build rows against their records at c180a1e4; `*-off` runs with the setting off
 BUILD_COMMANDS=(build-file-off setup-file-off build-file-nobuild)
-FAULTS=(F0 F1 F2 F3 F4 F5 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17 F15u F16u F18)
+FAULTS=(F0 F1 F2 F3 F4 F5 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F15u F16u F18)
 OTHER_GITHASH=0000000000000000000000000000000000000000
 mx() { "$PYTHON" "$MATRIX_PY" "$@"; }
 
@@ -66,7 +66,6 @@ cell_variants() {
         for k in rel rst; do echo "c0:$k.lost.$c c0:$k.present.$c c1:$k.lost.$c c1:$k.present.$c"; done
       done
       if [ "$cmd" = env ]; then echo c1:rst.lost.lac-t.pac-u.changedentry; fi ;;
-    F17) echo c1:lost c1:present ;;
     F15u) case $cmd in pack | upload) for c in $(combos); do echo "c1:$c"; done ;; esac ;;
     F16u) case $cmd in pack | upload) for c in $(combos); do echo "c1:rst.$c"; done ;; esac ;;
     F18) if [ "$cmd" = serve ]; then echo c1; fi ;;
@@ -92,15 +91,14 @@ all_cells() {
 
 base_var() { case $1 in rc) echo '' ;; *.rc) echo "${1%.rc}" ;; *) echo "$1" ;; esac; }
 needs_rc() { [[ $1 == *:F14:* || $1 == *rc ]]; }
-# lost VARIANT: F15, F16 and F17's own blob is lost, not `present`
+# lost VARIANT: F15's and F16's own blob is lost, not `present`
 lost() { [[ $1 != *present* ]]; }
 
-# cell_fixture COMMAND FAULT: `chain` (the plain chain T.A, T.B, T.C), `mchain` (the same as module-system files, which
-# `lake shake` needs) or `recheck` (a chain whose T.B a kept-module check can accept). With the usage cutoff a
-# module-system import's bytes are pinned, so the keeps of F15 and F15u need plain files.
+# cell_fixture COMMAND FAULT: `chain` (the plain chain T.A, T.B, T.C) or `mchain` (the same as module-system files, which
+# `lake shake` needs). With the usage cutoff a module-system import's bytes are pinned, so the keeps of F15 and F15u need
+# plain files.
 cell_fixture() {
   case $2 in
-    F17) echo recheck ;;
     F15 | F15u) echo chain ;;
     *) case $1 in shake | shake-force) echo mchain ;; *) echo chain ;; esac ;;
   esac
@@ -247,7 +245,7 @@ cache_writable() {
 # T.B's compile fetched, and every output of a build without lazy fetches (F16 `rel`, the reference Lake). F15's start
 # writes the cache with the package's setting, else LAKE_ARTIFACT_CACHE=true when the combination turns it on; F16's
 # `rst` start always (LAKE_ARTIFACT_CACHE=true, the package's setting comes after it), its `rel` start with lac-t; F5's
-# and F17's starts never.
+# start never.
 entry_expected() {
   case $fault:$var in
     F15:*) [ "$1" = olean ] && [[ $var == *pac-t* || $var == *lac-t.pac-u* ]] ;;
@@ -284,13 +282,6 @@ make_fixture() {
       printf 'module\n/-! The import of the module-system chain. -/\npublic def a : Nat := 1\n' > "$tree/T/A.lean"
       printf 'module\nimport T.A\n/-! A module-system user of `a`. -/\npublic def b : Nat := a + 1\n' > "$tree/T/B.lean"
       printf 'module\nimport T.B\n/-! A module-system user of `b`. -/\npublic def c : Nat := b + 1\n' > "$tree/T/C.lean"
-      ;;
-    recheck)
-      make_pkg "$tree"
-      write_a "$tree" '1 - 1'
-      printf 'import T.A\n/-! A proof that a kept-module check can accept after an edit of `a`. -/\ntheorem b : a = 0 := rfl\n' \
-        > "$tree/T/B.lean"
-      printf 'import T.B\n/-! An importer of the checked proof. -/\ntheorem c : a = 0 := b\n' > "$tree/T/C.lean"
       ;;
   esac
   matrix_lakefile "$tree" "$3" $native
@@ -439,18 +430,9 @@ fault_setup() {
     F16 | F16u)
       # The package's own setting comes after the start, which the reference Lake and the restore make without it
       matrix_lakefile "$T" "$(pac_of "$gvar")" ;;
-    F17)
-      # A kept-module check takes only a module whose outputs are all on disk
-      remote_build "$L-outputs" "$T" $(mx facets "$T" usage resolved)
-      write_a "$T" '2 - 2'
-      touch "$d/down"
-      FAKE_DOWN_FILE="$d/down" LAKE_REMOTE_EXEC_FALLBACK=local LAKE_KEPT_CHECKER="$HERE/../keptCheck/stub.sh" \
-        STUB_LOG="$d/stub.log" remote_build "$L-accept" "$T" -v T.C
-      rm -f "$d/down"
-      setup_check 'a kept-module check accepted T.B' match_text 'Checked T.B' "$W/$L-accept.out" ;;
   esac
   case $fault in
-    F15 | F15u | F16 | F16u | F17)
+    F15 | F15u | F16 | F16u)
       setup_check "T.B's trace holds a service record" "$PYTHON" -c \
         'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("remote") else 1)' "$T/$OUT/B.trace" ;;
   esac
@@ -463,7 +445,7 @@ keeps_own_files() { [[ $fault == F15u || $fault == F16u || $fault:$gvar == F2:cf
 fault_mutate() {
   case $fault in
     F5 | F7 | F8 | F12 | F13 | F14) lose_blob T.B olean; lose_blob T.B ilean ;;
-    F15 | F16 | F17) if lost "$gvar"; then lose_blob T.B olean; lose_blob T.B ilean; fi ;;
+    F15 | F16) if lost "$gvar"; then lose_blob T.B olean; lose_blob T.B ilean; fi ;;
   esac
   case $fault in
     F7) save_orig T/A.lean; printf '\ndef readerEdit : Nat := 0\n' >> "$T/T/A.lean" ;;
@@ -732,7 +714,7 @@ succeeded() {
   st=$(cat "$W/$1.status")
   case $cmd:$fix in
     serve:*) [ -e "$W/$1.server-started" ] ;;
-    shake:chain | shake:recheck | shake-force:chain | shake-force:recheck)
+    shake:chain | shake-force:chain)
       [ "$st" = 1 ] && grep -qF 'only works with `module`s' "$W/$1.all" ;;
     *) [ "$st" = 0 ] ;;
   esac
@@ -765,7 +747,7 @@ expect_cell() {
       EXP=reader EXP_MOD=T.B EXP_CAUSE="${CAUSE_FAILED}fake: a materialize of *$(own_suffix) answers TIMEOUT"
       E_CHECKS=(timeout) ;;
     F5 | F7 | F8 | F12 | F13 | F14) EXP=reader EXP_MOD=T.B EXP_CAUSE=$CAUSE_LOST E_CHECKS=("lost $own") ;;
-    F15 | F16 | F17)
+    F15 | F16)
       if lost "$var"; then
         EXP=reader EXP_MOD=T.B EXP_CAUSE=$CAUSE_LOST E_CHECKS=("lost $own")
       else
@@ -910,7 +892,7 @@ assert_command() {
   done
 }
 
-# assert_builds: (d), the build of F12, F18 and F7's `keep` with the edit kept, and the recovery of F5, F15, F16 and F17.
+# assert_builds: (d), the build of F12, F18 and F7's `keep` with the edit kept, and the recovery of F5, F15 and F16.
 # A `*-off` row, a build with the setting off, is judged by its record at c180a1e4 alone. F14's plain shake and
 # `setup-file-nobuild`, whose commands run outside reader mode and restore T.A from the mock as the setting off's do, are
 # judged against the setting off's builds after that command.
@@ -956,7 +938,7 @@ assert_builds() {
   done
   mx final "$tree" "$C/on-final.json" "${MODULES[@]}"
   check_py '(d) the final traces' compare final "$refb-final.json" "$C/on-final.json"
-  if [ "$EXP" = reader ]; then case $fault in F5 | F15 | F16 | F17) recover ;; esac; fi
+  if [ "$EXP" = reader ]; then case $fault in F5 | F15 | F16) recover ;; esac; fi
 }
 
 # recover: after (d), the build that the reader message names (`named_build`), then the command again; while the command
@@ -992,7 +974,7 @@ recover() {
 # that the cell's settings and start give, asserted before it runs: with the file's entry in the Lake cache
 # (`entry_expected`), which the package reads, the build sends no run and links the entry into the build directory,
 # with its `.hash` and the record's digest. Otherwise it sends one run of T.B's action of today, which under F5 and F16
-# is the record's and recovers alone, and under F15 and F17 (a kept record of other inputs) exits 1, retires the record
+# is the record's and recovers alone, and under F15 (a kept record of other inputs) exits 1, retires the record
 # and names `lake build T.B`, which then compiles T.B on the service with that action. F16's `changedentry` changes one
 # byte of the entry first, at the same size: the build warns, drops the link and fetches the file, so it takes the
 # chain without the entry, and leaves no file with the changed bytes.
@@ -1032,7 +1014,7 @@ named_build() {
       check "(r) its run is $mod's action of today, the record's" same_value "$keys" \
         "$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["action"])' \
           "$C/on/records.json" "$mod")" ;;
-    F15 | F17)
+    F15)
       check '(r) the named build exits 1' same_value "$st" 1
       check '(r) it writes the marker' test -n "$(markers_of "$tree")"
       check '(r) it removes the trace' no_file "$tree/$OUT/B.trace"

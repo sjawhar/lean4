@@ -113,8 +113,6 @@
 {"cell": "pack-nobuild:F16:c1:rst.present.lac-u.pac-f", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-x86_64-pc-linux-gnu.tar.gz"]}
 {"cell": "pack-nobuild:F16:c1:rst.present.lac-u.pac-t", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-x86_64-pc-linux-gnu.tar.gz", "added cache/artifacts/128780db6c6b44d7.ilean", "added cache/artifacts/1993f90dd18b2706.c", "added cache/artifacts/2f9afc5738c693a9.ilean", "added cache/artifacts/42be80d7219a9267.ilean", "added cache/artifacts/a897b63b7040e7fb.c", "added cache/artifacts/fe5ec683382e7d42.c"]}
 {"cell": "pack-nobuild:F16:c1:rst.present.lac-u.pac-u", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-x86_64-pc-linux-gnu.tar.gz"]}
-{"cell": "pack-nobuild:F17:c1:lost", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it", "error: build failed"], "exit": 1, "writes": []}
-{"cell": "pack-nobuild:F17:c1:present", "errors": [], "exit": 0, "writes": ["added .lake/cutoff-x86_64-pc-linux-gnu.tar.gz"]}
 {"cell": "pack-nobuild:F1:c0", "errors": ["error: materializing T.? from the build service failed: build service at grpc://fake:1 did not answer: fake: the service is down"], "exit": 75, "writes": []}
 {"cell": "pack-nobuild:F1:c1", "errors": ["error: materializing T.? from the build service failed: build service at grpc://fake:1 did not answer: fake: the service is down"], "exit": 75, "writes": []}
 {"cell": "pack-nobuild:F2:c0", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs", "error: build failed"], "exit": 1, "writes": []}
@@ -245,8 +243,6 @@
 {"cell": "setup-file-nobuild:F16:c1:rst.present.lac-u.pac-f", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F16:c1:rst.present.lac-u.pac-t", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F16:c1:rst.present.lac-u.pac-u", "errors": [], "exit": 0, "writes": []}
-{"cell": "setup-file-nobuild:F17:c1:lost", "errors": ["error: T.?: <tree>/.lake/build/lib/lean/T/B.olean (<digest>) is missing from the build service; --no-build forbids rebuilding it"], "exit": 3, "writes": []}
-{"cell": "setup-file-nobuild:F17:c1:present", "errors": [], "exit": 0, "writes": []}
 {"cell": "setup-file-nobuild:F1:c0", "errors": ["error: materializing T.? from the build service failed: build service at grpc://fake:1 did not answer: fake: the service is down"], "exit": 75, "writes": []}
 {"cell": "setup-file-nobuild:F1:c1", "errors": ["error: materializing T.? from the build service failed: build service at grpc://fake:1 did not answer: fake: the service is down"], "exit": 75, "writes": []}
 {"cell": "setup-file-nobuild:F2:c0", "errors": ["error: T.?: the build service did not answer and --no-build forbids compiling its outputs"], "exit": 3, "writes": []}

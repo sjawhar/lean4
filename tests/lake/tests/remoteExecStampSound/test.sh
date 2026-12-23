@@ -8,8 +8,8 @@ source ../common.sh
 # `work/observed.txt`, with `stamp` shown as `local-cache`, so that the files of a Lake with the check and of one
 # without it compare equal. The cases: modules that need a service record (without one or with one that Lake rejected
 # under the usage cutoff, from an archive), outputs that the check must not take as they are (removed, copied, copied
-# with the cache's entry changed, replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`,
-# kept) and the cache's entry with a new modification time, which it takes, `.olean` bytes changed in place under an
+# with the cache's entry changed, replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`)
+# and the cache's entry with a new modification time, which it takes, `.olean` bytes changed in place under an
 # intact `.hash` file, or a removed or other one followed by a build with no change, with a matching stamp record and
 # without one, and `--no-build`, which stamps nothing.
 
@@ -261,47 +261,6 @@ new_case outputs
 observe outputs -o "$T/out.jsonl"
 not_stamp T.A T.B
 expect_runs 0 -
-
-# Outputs that a kept-module check accepted (their trace has `kf`), built as K-15 of remoteExecUsageKeep builds them:
-# `T.B` (`make_recheck`'s proof) compiled on the service, then `a` changed so that the proof still holds, and a local
-# build whose checker (../keptCheck/stub.sh) accepts `T.B`. Then two builds with no change
-T="$W/kept"
-make_tree "$T"
-export LAKE_CACHE_DIR="$W/kept.cache"
-# kept_checker_present TREE: whether this Lake has the kept-module checker (`LAKE_KEPT_CHECKER`). A Lake with it refuses
-# the variable without the usage cutoff before it builds anything ("LAKE_KEPT_CHECKER needs the usage cutoff"); a Lake
-# without it (the speed line removed it in 450af600) ignores the variable
-kept_checker_present() {
-  local out
-  out=$(cd "$1" && env -u LAKE_REMOTE_EXEC LAKE_KEPT_CHECKER=/bin/false LAKE_USAGE_CUTOFF=0 "$LAKE" build --no-build 2>&1) ||
-    true
-  case $out in *'LAKE_KEPT_CHECKER needs the usage cutoff'*) return 0 ;; *) return 1 ;; esac
-}
-if ! kept_checker_present "$T"; then
-  echo "SKIP remoteExecStampSound kept: this Lake has no kept-module checker (removed by 450af600);" \
-    "usageCutoffEvalCompiles covers the module the check kept, which now compiles"
-else
-  kept_a() {
-    printf '/-! The module that `T.B` imports. -/\ndef s : String := "aaaa"\ndef a : Nat := %s\n' "$1" > "$T/T/A.lean"
-  }
-  kept_a '1 - 1'
-  printf 'import T.A\n/-! A proof that holds again after a change to `a`. -/\ntheorem b : a = 0 := rfl\n' > "$T/T/B.lean"
-  LAKE_USAGE_CUTOFF=1 build kept-seed "$T"
-  kept_a '2 - 2'
-  (
-    unset LAKE_REMOTE_EXEC
-    LAKE_USAGE_CUTOFF=1 LAKE_KEPT_CHECKER="$HERE/../keptCheck/stub.sh" STUB_LOG="$W/kept-stub.log" \
-      build kept-checked "$T" -v
-  )
-  match_text 'Checked T.B' "$W/kept-checked.out"
-  test_cmd grep -q '"kf"' "$T/$OUT/B.trace"
-  LAKE_USAGE_CUTOFF=1 observe kept
-  not_stamp T.B
-  test_exp "$OBS_EXIT" = 0
-  LAKE_USAGE_CUTOFF=1 observe kept-again
-  not_stamp T.B
-  test_exp "$OBS_EXIT" = 0
-fi
 
 # rewrite_olean NAME VARIANT: T.A's `.olean` in $T holds the bytes of the `.olean` VARIANT, written in place (the cache's
 # entry, the same file, changes with it): its inode, links, size and modification time stay

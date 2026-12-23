@@ -46,7 +46,7 @@ source ./lib.sh
 # `rst.lost.lac-t.pac-u` only, also with no run and no marker).
 #
 # Fixtures: the chain T.A <- T.B <- T.C of ../remoteExec/usage-cutoff.sh; the shake rows take the same chain of
-# module-system files, which Shake needs, except under F15 and F17, whose keeps need plain files (a `lake shake` of plain
+# module-system files, which Shake needs, except under F15, whose keeps need plain files (a `lake shake` of plain
 # files fetches its imports, then Shake refuses them: that is its success there). "Own blob": T.B's `.olean` and
 # `.ilean`, which some reader reads. With the setting on, every start but F15u's, F16u's and `pack:F2:c0:cfile` has
 # them deleted from the tree with their `.hash` files (with the cutoff on, T.B's own compile fetched its `.olean`), and
@@ -149,16 +149,15 @@ source ./lib.sh
 #      success, no materialize of a usage record, and (b): the archive's members equal with the setting off. F16u has
 #      no `rel` variant: a release Lake's record holds no usage output to lose.
 #   F15, F16, F15u and F16u run in every combination of LAKE_ARTIFACT_CACHE (`lac-`) unset, true and false and the
-#      package's `enableArtifactCache` (`pac-`) unset, true and false. Each start of F15 to F17 has a service record in
+#      package's `enableArtifactCache` (`pac-`) unset, true and false. Each start of F15 and F16 has a service record in
 #      T.B's trace.
-#   F17 (c1) a kept-module check's accept (`acceptKept`) under `local`, then F15's `present` and `lost`.
 #   F18 (serve; c1) F15's unused definition in T/A.lean from the first build, then 1 (reverted before (d)'s three
 #      builds), T.B's blob kept: success. (d) also runs F12's builds with the edit kept under
 #      LAKE_REMOTE_EXEC_FALLBACK=wait, where the service goes down at the first materialize of T.B's `.olean` (T.B's
 #      usage cutoff decision, since `lake serve` fetches only `.ilean` files and the Lake cache holds no entry of the
 #      `.olean`, both asserted) and comes back 5 s later: each build keeps T.B with no run of it, as the setting off.
 #
-# The recovery of F5, F15, F16 and F17 after (d): `lake build +T.B:<facet>`, as the reader message names it. Whether the
+# The recovery of F5, F15 and F16 after (d): `lake build +T.B:<facet>`, as the reader message names it. Whether the
 # Lake cache holds that file's entry follows from the cell's settings and start, and the cell asserts it before the
 # build: an entry in a cache that the package reads (its `enableArtifactCache`, else LAKE_ARTIFACT_CACHE, else yes) makes
 # the build send no run and link the entry into the build directory with its `.hash` and the record's digest; without

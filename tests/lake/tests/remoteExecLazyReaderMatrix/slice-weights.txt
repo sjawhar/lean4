@@ -140,8 +140,6 @@ mchain.F16.c0.rst.lost.lac-f.pac-f 16 33
 mchain.F16.c0.rst.present.lac-f.pac-f 13 27
 mchain.F16.c1.rst.lost.lac-f.pac-f 16 31
 mchain.F16.c1.rst.present.lac-f.pac-f 13 26
-recheck.F17.c1.lost 39 76
-recheck.F17.c1.present 26 52
 chain.F0.c0 20 32
 chain.F0.c1 17 35
 chain.F1.c0 16 40
