@@ -1,7 +1,8 @@
 # The public routes to a keyed index's state (LINUX-4034, R2): every public declaration that returns a simp set, simprocs,
 # grind theorems, the instance table or a context holding them without taking one, by name and kind:
-#   whole   it reads the environment's state through a public getter, which records a whole read of the index
-#           (`readStates`; cause public-getter): a reader through it compiles again on any change of the index
+#   whole   it reads the environment's state through a public getter, or the running simp set through its whole-read
+#           accessor (`Simp.getSimpTheorems`, `noteTreeWhole`), and records a whole read of the index (`readStates`;
+#           cause public-getter): a reader through it compiles again on any change of the index
 #   named   a `whole` route whose result type names no keyed type (found by reading its code): the census cannot find
 #           it, and checks only that it is a declaration
 #   field   a projection or a monad accessor that hands back a state its holder already has; code reaches a keyed
@@ -44,7 +45,9 @@ Lean.Meta.instanceExtension whole | return instanceExtension.getState (← getEn
 Lean.Meta.getErasedInstances named
 Lean.Meta.getGlobalInstancesByKey keyed
 Lean.Meta.Simp.getContext field
-Lean.Meta.Simp.getSimpTheorems field
+# `Simp.getSimpTheorems` reads the running set whole; its own case is tk_seal_whole_get (a simproc in B's simp), while
+# the generated case reaches it in a context of the default set, which `getSimpTheorems` reads whole too
+Lean.Meta.Simp.getSimpTheorems whole | return (← Simp.SimpM.run (← Simp.mkContext {} (Array.singleton (← getSimpTheorems)) (← getSimpCongrTheorems)) (k := Simp.getSimpTheorems)).1
 Lean.Meta.SimpAll.State.ctx field
 Lean.Meta.SimpAll.State.simprocs field
 Lean.Elab.Tactic.ElabSimpArgsResult.ctx field
