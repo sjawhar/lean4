@@ -206,6 +206,7 @@ BUILD SERVICE:          compile Lean modules and their native code on a shared s
   LAKE_REMOTE_EXEC_SOCKET     daemon socket passed to the bridge
   LAKE_REMOTE_EXEC_REPO       repository name, sent as `repo` in the `hello` (default: none)
   LAKE_REMOTE_EXEC_SKIP_CACHE 1 sends `skipCache: true` in the `hello` (default: unset, false)
+  LAKE_REMOTE_EXEC_LAZY       fetch module outputs when Lake reads them (boolean, default: false)
   LAKE_REMOTE_EXEC_FALLBACK   local (default), wait or fail: what to do when the service does not
                               answer (below)
   LAKE_REMOTE_EXEC_LOG        append one JSON line for each module, and for each C object and shared
@@ -214,6 +215,11 @@ BUILD SERVICE:          compile Lean modules and their native code on a shared s
   LAKE_USAGE_CUTOFF           record usage and skip compiles when no used constant changed
   LAKE_USAGE_CUTOFF_KEEP      false records usage but disables cutoff keeps, usage-index restores,
                               aliases and kept-module checks (default: true)
+
+With lazy outputs, explicit module file targets, setup-file, lean, env with Lean file arguments,
+serve, shake, builtin lint, pack and upload fetch the files they need. Set LAKE_REMOTE_EXEC_LAZY=0
+for builds whose outputs other programs read directly by path. Valid values have no effect outside
+service mode. Lake rejects invalid values even when no service is configured.
 
 Below, a target is a Lean module, or a C object or shared library of a native action. Lake refuses a
 service that does not verify that its toolchain runs this Lake's Lean, or that it cannot use
@@ -243,7 +249,8 @@ Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> fr
 `executed` count, with the exceptions that README lists, the targets whose action the service
 answered, from its cache or by running it for this build, compiles that failed there included;
 `<m>` is always 0; `local` counts the targets that the fallback built here successfully; `<state>`
-is ok, unreachable, off: <reason>, or idle.
+is ok, unreachable, off: <reason>, or idle, which `lake build` never prints because it decides at
+its start: another command, such as `lake lean`, that made no decision on the service ends idle.
 The next line is `lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c> cached,
 <l> local, <k> kept`. These counts are for Lean modules; `<k>` counts the `kept` rows.
 Before the completion or failure report, Lake also prints `lake: retries: <r>`, which counts job
@@ -924,10 +931,10 @@ compiles fill its slots and that finds the claim taken waits for the input's
 mapping instead of compiling, and takes the claim over when the claim says
 that the compile failed, when the claim says that its compile or its upload
 still runs but its holder (the build, or the push that uploads its outputs)
-is a process of this machine that no longer runs and the build has seen the
-claim unchanged for 5 seconds, or when the remote cache has not replaced it
-for `LAKE_CLAIM_TAKEOVER_SECS` seconds (600 by default) or the build has seen
-it unchanged for that long by its own clock.
+is a process of this machine that no longer runs and the build has seen that
+holder gone, with the claim unchanged, for 5 seconds, or when the remote cache
+has not replaced it for `LAKE_CLAIM_TAKEOVER_SECS` seconds (600 by default) or
+the build has seen it unchanged for that long by its own clock.
 Builds that see each other compiling share the inputs out: each gives every
 input it is about to compile to one of the builds whose live claim saying
 `building` it has read, by the input's hash, claims its own and leaves the

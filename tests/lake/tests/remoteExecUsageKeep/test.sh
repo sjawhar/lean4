@@ -199,16 +199,18 @@ make_shared() {
 }
 
 # A request sends an import by its service record's digest, and the races below need D sent by path, so that the
-# service reads D's files as they are when it reads a held request's inputs: this drops D's import outputs from that
-# record.
+# service reads D's files as they are when it reads a held request's inputs: this removes the blobs of D's import
+# outputs from the fake's store, so that each request that takes them is answered that they are lost and is sent once
+# more with D's files by path (`remakeLost`, with `LAKE_REMOTE_EXEC_LAZY` off). D's record stays whole: a record that
+# lacks an output D requires is no record (`Module.usableRecord?`), and D would go to the service again.
 by_path_d() {
-  "$PYTHON" - "$1/dep/.lake/build/lib/lean/D.trace" <<'PY'
-import json, sys
-path = sys.argv[1]
-trace = json.load(open(path))
+  "$PYTHON" - "$1/dep/.lake/build/lib/lean/D.trace" "$FAKE_CAS" <<'PY'
+import json, os, sys
+outputs = json.load(open(sys.argv[1]))['remote']['outputs']
 for ext in ('olean', 'olean.server', 'olean.private', 'ir.sig', 'ir'):
-    trace['remote']['outputs'].pop(ext, None)
-json.dump(trace, open(path, 'w'))
+    if ext in outputs:
+        blob = os.path.join(sys.argv[2], outputs[ext]['digest'].split('/')[0])
+        if os.path.exists(blob): os.remove(blob)
 PY
 }
 
@@ -259,7 +261,8 @@ for edit in unused used; do (
   pid=$!
   trap 'touch "$barrier.go"; wait "$pid" || true' EXIT
   await_marker "$pid" "race-$edit" test -f "$barrier.ready"
-  test_cmd_eq $'T.E\nT.Slow' run_targets "race-$edit"
+  # E's request goes twice: by D's lost digests, then with D by path (`by_path_d`)
+  test_cmd_eq $'T.E\nT.E\nT.Slow' run_targets "race-$edit"
   usepack_has "$shared/first/$OUT/E.usepack" k
   if [ "$edit" = unused ]; then
     printf 'def unrelated : Nat := 0\n' >> "$shared/dep/D.lean"
@@ -273,13 +276,15 @@ for edit in unused used; do (
   trap - EXIT
   if [ "$edit" = unused ]; then
     test_exp "$status" = 0
-    test_cmd_eq $'T.E\nT.Slow' run_targets race-unused
+    # Each request that takes D goes twice: by D's lost digests, then with D by path (`by_path_d`)
+    test_cmd_eq $'T.E\nT.E\nT.Slow\nT.Slow' run_targets race-unused
     test_cmd_eq 'kept T.M' remote_results race-unused kept
     usepack_part "$shared/first/$OUT/M.usepack" k > "$W/race-unused-after.key"
     test_cmd cmp "$W/race-unused.key" "$W/race-unused-after.key"
   else
     test_exp "$status" = 1
-    test_cmd_eq $'T.E\nT.Slow\nT.M' run_targets race-used
+    # Each request that takes D goes twice: by D's lost digests, then with D by path (`by_path_d`)
+    test_cmd_eq $'T.E\nT.E\nT.Slow\nT.Slow\nT.M\nT.M' run_targets race-used
     match_text 'T/M.lean' "$W/race-used.out"
     assert_no_keep race-used
     test_exp ! -e "$shared/first/$OUT/M.olean"
@@ -299,11 +304,14 @@ for edit in unused used; do (
   usepack_has "$shared/first/$OUT/M.usepack" k
   printf 'import D\n/-! This proof only works with the new input. -/\ntheorem m : sharedValue = 2 := rfl\n' > "$shared/first/T/M.lean"
   barrier="$W/race-key.input"
-  FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.M remote_build race-key "$shared/first" T.M &
+  # The request sent again with D by path (`by_path_d`) is the one held, its closure taken from D as it was
+  FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.M FAKE_INPUT_BARRIER_AFTER_BLOBS=1 \
+    remote_build race-key "$shared/first" T.M &
   pid=$!
   trap 'touch "$barrier.go"; wait "$pid" || true' EXIT
   await_marker "$pid" race-key test -f "$barrier.ready"
-  test_cmd_eq T.M run_targets race-key
+  # M's request goes twice: by D's lost digests, then with D by path (`by_path_d`)
+  test_cmd_eq $'T.M\nT.M' run_targets race-key
   printf 'module\n/-! The replacement shared input. -/\npublic def sharedValue : Nat := 2\n' > "$shared/dep/D.lean"
   remote_build race-key-dep "$shared/second" D
   touch "$barrier.go"
@@ -315,6 +323,28 @@ for edit in unused used; do (
   usepack_has "$pack" u
   usepack_has "$pack" v
   if usepack_has "$pack" k; then echo 'FAILURE: raced T.M has a key'; exit 1; fi
+)
+
+# Control for race-key: the same held request, with D unchanged, gives M its key.
+(
+  shared="$W/race-key-ctl"
+  make_shared "$shared"
+  printf 'module\n/-! A shared module-system input. -/\npublic def sharedValue : Nat := 1\n' > "$shared/dep/D.lean"
+  printf 'import D\n/-! A proof over the shared input. -/\ntheorem m : sharedValue = 1 := rfl\n' > "$shared/first/T/M.lean"
+  remote_build race-key-ctl-seed "$shared/first" T.M
+  by_path_d "$shared"
+  printf 'import D\n/-! The same proof, compiled again. -/\ntheorem m : sharedValue = 1 := rfl\n' > "$shared/first/T/M.lean"
+  barrier="$W/race-key-ctl.input"
+  FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.M FAKE_INPUT_BARRIER_AFTER_BLOBS=1 \
+    remote_build race-key-ctl "$shared/first" T.M &
+  pid=$!
+  trap 'touch "$barrier.go"; wait "$pid" || true' EXIT
+  await_marker "$pid" race-key-ctl test -f "$barrier.ready"
+  touch "$barrier.go"
+  wait "$pid"
+  trap - EXIT
+  test_cmd_eq 'executed T.M' remote_results race-key-ctl executed
+  usepack_has "$shared/first/$OUT/M.usepack" k
 )
 
 # Down at startup, unavailable only for B, and wait until a probe sees the outage.
