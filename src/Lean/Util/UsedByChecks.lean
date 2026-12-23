@@ -535,6 +535,13 @@ query of the tree selects makes the record of its extension whole. Not inlined, 
 def noteTreeReturned {α : Type u} (tree : UInt64) (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteTreeReturnedNative tree n.hash x
 
+/-- `noteTreeReturned` by an identity `h` that the caller computes instead of a name's hash: a simp theorem's name with
+its orientation (`Meta.Origin.returnedId`), which an imported entry's names hold beside its name. Not inlined, as
+`noteTreeRoot`. -/
+@[noinline, never_extract]
+def noteTreeReturnedId {α : Type u} (tree : UInt64) (h : UInt64) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeReturnedNative tree h x
+
 @[never_extract, extern "lean_usage_note_tree_keyed"]
 def noteTreeKeyedNative {α : Type u} (ext : @& Name) (x : α) : α := x
 
