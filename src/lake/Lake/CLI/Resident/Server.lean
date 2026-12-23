@@ -546,8 +546,8 @@ def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
     else if isBuild && (hello.getObjValAs? String "keyHash").toOption != some st.keyHash then some "key"
     else none
   if isBuild && part?.isNone && (← st.keyParts.get).isNone then
-    if let .ok key := hello.getObjVal? "key" >>= Key.fromJson? then
-      if key.hash == st.keyHash then st.keyParts.set (some (key.partDigests st.cookie))
+    if let .ok key := hello.getObjVal? "key" then
+      if Key.jsonHash key == st.keyHash then st.keyParts.set (some (Key.partDigests key st.cookie))
   -- A build counts as a client from the step that checks the exit: the idle exit either refuses it here or waits for it
   let part? ← st.status.atomically do
     let s ← get

@@ -237,6 +237,11 @@ def pushBE64 (b : ByteArray) (x : UInt64) : ByteArray :=
     |>.push (x >>> 32).toUInt8 |>.push (x >>> 24).toUInt8 |>.push (x >>> 16).toUInt8
     |>.push (x >>> 8).toUInt8 |>.push x.toUInt8
 
+/-- The digest of a final state (§6.2.2, step 4): its 32 bytes, whose digits `State.toHex` gives. -/
+def State.toBytes (s : State) : ByteArray :=
+  let pair (b : ByteArray) (x y : UInt32) := pushBE64 b (x.toUInt64 <<< 32 ||| y.toUInt64)
+  pair (pair (pair (pair (.emptyWithCapacity 32) s.a s.b) s.c s.d) s.e s.f) s.g s.h
+
 /--
 Pads and processes `rest`, the final bytes (fewer than 64) of a message of `len` bytes (§5.1.1):
 a `1` bit, zero bits up to 64 bits short of a block boundary, and the message's length in bits as a
@@ -246,6 +251,11 @@ def finish (s : State) (rest : ByteArray) (len : Nat) : State :=
   let blocks := if rest.size < 56 then 1 else 2
   let padded := pushZeros (rest.push 0x80) (blocks * 64 - 8 - (rest.size + 1))
   compressBlocks s (pushBE64 padded (len * 8).toUInt64) 0 blocks
+
+/-- The final state of the hash of `b`. -/
+def hashBytes (b : ByteArray) : State :=
+  let blocks := b.size / 64
+  finish (compressBlocks .init b 0 blocks) (b.extract (blocks * 64) b.size) b.size
 
 /--
 Hashes the rest of the file `h`, running `beforePiece` before each read of a piece. `s` is the state
@@ -295,8 +305,21 @@ open Sha256
 
 /-- The SHA-256 digest of `b`. -/
 public def sha256Bytes (b : ByteArray) : Sha256 :=
-  let blocks := b.size / 64
-  ⟨(finish (compressBlocks .init b 0 blocks) (b.extract (blocks * 64) b.size) b.size).toHex⟩
+  ⟨(hashBytes b).toHex⟩
+
+/-- The 32 bytes of the SHA-256 digest of `b`, whose hexadecimal digits `sha256Bytes` gives. -/
+public def sha256Raw (b : ByteArray) : ByteArray :=
+  (hashBytes b).toBytes
+
+/-- The HMAC-SHA256 of `msg` under `key` (RFC 2104), in hexadecimal. -/
+public def hmacSha256 (key msg : ByteArray) : String :=
+  let key := if key.size > 64 then sha256Raw key else key
+  let pad (b : UInt8) : ByteArray := Id.run do
+    let mut out := ByteArray.emptyWithCapacity 64
+    for i in [0:64] do
+      out := out.push (key[i]?.getD 0 ^^^ b)
+    return out
+  (sha256Bytes (pad 0x5c ++ sha256Raw (pad 0x36 ++ msg))).hex
 
 /--
 The SHA-256 digest of the file at `path`, as `sha256File` gives it, with `beforePiece` run before each

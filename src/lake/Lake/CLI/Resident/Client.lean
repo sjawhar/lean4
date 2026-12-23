@@ -143,12 +143,15 @@ inductive Hello
   | mismatch
   | noAnswer
 
+/-- The secret of the process of `rec` (its cookie) in `secretRoot`; `none` where it cannot be read. -/
+def readSecret? (secretRoot : FilePath) (rec : Record) : BaseIO (Option String) := do
+  return (← (IO.FS.readFile (secretFile secretRoot rec.id)).toBaseIO).toOption.map (·.trimAscii.toString)
+
 /-- Sends a `hello` with `fields` and the cookie of `rec` from `secretRoot`, and waits 5 s for its answer. -/
 def sayHello (secretRoot : FilePath) (rec : Record) (fields : List (String × Json)) : IO Hello := do
-  let .ok cookie ← (IO.FS.readFile (secretFile secretRoot rec.id)).toBaseIO | return .noAnswer
+  let some cookie ← readSecret? secretRoot rec | return .noAnswer
   let .ok conn ← (Conn.connect rec.port 5000).toBaseIO | return .noAnswer
-  let msg := Json.mkObj <|
-    ("format", toJson format) :: ("cookie", Json.str cookie.trimAscii.toString) :: fields
+  let msg := Json.mkObj <| ("format", toJson format) :: ("cookie", Json.str cookie) :: fields
   let .ok () ← (conn.send (jsonFrame Frame.hello msg)).toBaseIO | return .noAnswer
   match ← (conn.readFrame? (some 5000)).toBaseIO with
   | .ok (some (type, payload)) =>
@@ -279,12 +282,11 @@ def lakeBuildChanges (recorded current : Array LakeBuildFile) : Json :=
       ("client", fileIdJson now?)]
 
 /-- What differs between the key of the process of `rec` and the client's (`keyPartsDiff`), by the digests of the key's
-parts under the process's secret, which the client reads as it does to say `hello`; `null` where the record holds no
-digests or the secret cannot be read. -/
+parts under the process's secret; `null` where the record holds no digests or the secret cannot be read. -/
 def keyPartsNote (ctx : Ctx) (rec : Record) : BaseIO Json := do
   let some process := rec.keyParts? | return Json.null
-  let .ok secret ← (IO.FS.readFile (secretFile ctx.secretRoot rec.id)).toBaseIO | return Json.null
-  return keyPartsDiff process (ctx.key.partDigests secret.trimAscii.toString)
+  let some secret ← readSecret? ctx.secretRoot rec | return Json.null
+  return keyPartsDiff process (Key.partDigests ctx.key.toJson secret)
 
 /-- One thread of a process that gave no answer, as `/proc/<pid>/task/<tid>` gives it: its `tid`; from its `stat`, its
 `state` (field 3) and `ticks`, its user and system time in clock ticks (fields 14 and 15), which tell a busy thread from
