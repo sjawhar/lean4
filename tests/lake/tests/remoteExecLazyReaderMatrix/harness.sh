@@ -278,7 +278,7 @@ if ! kept_checker_present "$W/kept-probe"; then
   CELLS=(${kept[@]+"${kept[@]}"})
   if [ "$checker_not_run" -gt 0 ]; then
     echo "SKIP remoteExecLazyReaderMatrix F17 ($checker_not_run cells): this Lake has no kept-module checker (removed by" \
-      "450af600); usageCutoffEvalCompiles covers the module the check kept, which now compiles"
+      "450af600); F15's c1 present and lost cells cover the same reads from a module the usage cutoff kept"
   fi
 fi
 if [ "${#CELLS[@]}" = 0 ]; then
