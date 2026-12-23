@@ -422,6 +422,9 @@ elif name == "crossBuildRetainedJob":
             "Build 1 did not end with an entry in its log")
     require("build2 start queue length=0" in text,
             "Build 2's log did not start empty")
+    require(len(occurrences(r"build1 registry slots=(\d+)")) == 1 and
+            len(occurrences(r"build2 registry slots=(\d+)")) == 1,
+            "a build did not report its registry's slots")
     require("build2 X recId=1" in text and "build2 X->A joinId=0" in text,
             "Build 2 did not establish colliding RecId 1 / JoinId 0")
     require("no live record @storeOnceCross:x" in text,
