@@ -821,9 +821,9 @@ def respond(req, greeted, skip_cache=False):
         body = {"error": {"code": "INTERNAL", "message": f"{type(e).__name__}: {e}"}}
     m, p = req["method"], req.get("params", {})
     if m == "materialize":
-        append(LOG, {"answer": m, "id": req["id"], "t": time.time(), **body})
+        append(LOG, {"answer": m, "id": req["id"], "t": time.time(), "pid": os.getpid(), **body})
     elif m == "run" and p.get("mnemonic") == "LakeHash":
-        append(LOG, {"answer": m, "target": p["target"], "t": time.time(), **body})
+        append(LOG, {"answer": m, "target": p["target"], "t": time.time(), "pid": os.getpid(), **body})
     return {"id": req["id"], **body}
 
 def write(resp):

@@ -625,7 +625,9 @@ case_archives_bad() {
 }
 
 case_archives_truncated() {
-  # A truncated local archive bypasses download validation, but only its module may compile.
+  # A truncated local archive bypasses download validation, but only its module may compile. On this line the restore
+  # checks a cache entry's bytes against the hash its name records before it unpacks it, so the truncated archive is
+  # quarantined and never unpacked.
   local m5
   m5="$(archive_of Many/M5)"
   test_cmd rm -rf staging
@@ -637,9 +639,10 @@ case_archives_truncated() {
     "$CACHE_DIR/artifacts/$m5"
   : > "$UNPACK_LOG"
   (export LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$FARM" LAKE_RESTORE_ARTIFACTS=true
-    test_out "$m5: file is corrupted" -v build Many Chain Apart)
+    test_out "$m5: cached artifact does not match its content hash" -v build Many Chain Apart)
   archives built produced.out Many.M5
-  archives alone "$UNPACK_LOG" "$m5"
+  archives alone "$UNPACK_LOG"
+  no_match_text "$m5" "$UNPACK_LOG"
   archives snapshot .lake/build "$WORK_DIR/truncated.json"
   archives same "$WORK_DIR/alone.json" "$WORK_DIR/truncated.json" Many/M5.
   echo "# archives_truncated: passed"

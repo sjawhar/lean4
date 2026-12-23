@@ -1276,7 +1276,7 @@ public def materializeOrLeave (s : RemoteSession) (outcome : IO.Ref RemoteOutcom
     (files : Array (RemoteExec.Digest × FilePath × Bool)) : JobM Unit := do
   let epoch ← remoteEpoch
   match ← materializeFiles s epoch files with
-  | .ok _ => pure ()
+  | .ok _ => count cached
   | .error e =>
     let msg := s!"materializing {target} from the build service failed: {e.message}"
     if e.code == .unavailable then

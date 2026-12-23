@@ -56,9 +56,13 @@ def seed(name, edited=True):
     tree = WORK / name
     (tree / "T").mkdir(parents=True)
     (tree / "lakefile.toml").write_text('name = "retrace"\n[[lean_lib]]\nname = "T"\n')
-    (tree / "T/A0.lean").write_text("""import Lean
+    # A0 is 1 when it compiles in the tree (the seed's local build) and 2 anywhere else (on the service, in its action's
+    # input root). It tells them apart by its working directory, which neither its key nor its read record holds: a
+    # compile gets no variable of Lake's environment that `LAKE_LEAN_ENV` does not name, so `RETRACE_LOCAL` cannot reach
+    # it (`remoteExec/promotion.sh` does the same)
+    (tree / "T/A0.lean").write_text(f"""import Lean
 elab "seedValue" : term => do
-  return Lean.mkNatLit (if (← IO.getEnv "RETRACE_LOCAL").isSome then 1 else 2)
+  return Lean.mkNatLit (if (← IO.currentDir) == System.FilePath.mk "{tree}" then 1 else 2)
 def a0 : Nat := seedValue
 """)
     for i in range(1, N):
