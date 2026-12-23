@@ -32,12 +32,13 @@ path), `readdir`, `exec` (the program `IO.Process.spawn` runs; each `PATH` candi
 `mmap` (`CompactedRegion.read`, which reads `.olean` files), `digest`
 (`Lean.ModuleUsage.fileDigest`, `fileDigestStamped`, `readFileStamped`), `stamp` (`fileStamp`, `fileMode`, and
 `fileDigestStamped` and `readFileStamped`, which return the file's stamp beside its digest or bytes), `statfs`
-(`stampsFine`), `dlopen` (`Lean.loadDynlib`, `loadPlugin`), `create` (an allocation at a fixed name: a write-mode open,
-`IO.FS.createDir`, `Lean.saveModuleData` of the temporary file it writes and of the name it renames it to; a write, an
-append or a save over a name that holds an object allocates nothing), `mktemp` (an allocation at a random name:
-`IO.FS.createTempFile`, `createTempDir`), `remove` (`IO.FS.removeFile`), `rmdir` (`IO.FS.removeDir`), `rename`
-(`IO.FS.rename`, `Lean.saveModuleData`: its source, and its target where it failed), `link` (`IO.FS.hardLink`: the
-original and the link's name), `chmod` (`IO.setAccessRights`) or `chdir` (`IO.Process.setCurrentDir`,
+(`stampsFine`), `dlopen` (`Lean.loadDynlib`, `loadPlugin`; a name with no directory part, which the loader looks up on
+its own search path, not in the working directory, as given, with no object), `create` (an allocation at a fixed name:
+a write-mode open, `IO.FS.createDir`, `Lean.saveModuleData` of the temporary file it writes and of the name it renames
+it to; a write, an append or a save over a name that holds an object allocates nothing), `mktemp` (an allocation at a
+random name: `IO.FS.createTempFile`, `createTempDir`), `remove` (`IO.FS.removeFile`), `rmdir` (`IO.FS.removeDir`),
+`rename` (`IO.FS.rename`, `Lean.saveModuleData`: its source, and its target where it failed), `link` (`IO.FS.hardLink`:
+the original and the link's name), `chmod` (`IO.setAccessRights`) or `chdir` (`IO.Process.setCurrentDir`,
 `Std.Internal.UV.System.chdir`, spelled against the working directory before the change), each with the object it found
 at the name before, or `system`, a query of the machine's state (`Std.Internal.UV.System.cpuInfo`, `uptime`, the memory
 queries, `osHomedir`, `osGetPasswd`, `osGetGroup`, `osGetHostname`, `osUname`, `osGetPriority`, `osSetPriority`,
