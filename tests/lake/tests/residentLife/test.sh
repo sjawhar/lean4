@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RESIDENT_LIFE_CASES selects idleDefault, idleSetting, idleOrigin, idleHeldKeep, idleSlowRead, idleSecondBuild,
 # idleWaitingClient, idleSilentSocket, orphanSilentSocket, orphanWaitingClient, stoppedFreeing, stoppedBuilding,
-# recordGoneBuilding, buildCap and buildCapKeep. Without it, the full suite runs.
+# stoppedPastWait, recordGoneBuilding, buildCap and buildCapKeep. Without it, the full suite runs.
 if [ "$(wc -w <<<"${RESIDENT_LIFE_CASES:-}")" -gt 1 ]; then
   failed=()
   for c in $RESIDENT_LIFE_CASES; do
@@ -23,7 +23,9 @@ source ../resident-lib.sh
 # dead, stopped idle or stale process is replaced), `stoppedFreeing` (a process stopped while it frees what a build held,
 # after that build ended for its client: the next client waits a bounded time, then builds in its own process and
 # leaves the process alive), `stoppedBuilding` and `recordGoneBuilding` (a process held in a build that answers no
-# `hello`, or whose record is gone, keeps that build while another client waits for its exit),
+# `hello`, or whose record is gone, keeps that build while another client waits for its exit), `stoppedPastWait` (a
+# process held in a build and stopped past another client's wait for its exit: that client builds in its own process
+# and prints the line of a fresh Lake that waits for the build lock once),
 # `clientKilled` and `processKilled` (a death during a build),
 # `starterKilled` (a reservation whose client died before its process was ready: a late process exits without loading,
 # and after the reservation's deadline the next client retires the slot and proves the exit before it admits a new
@@ -80,10 +82,17 @@ test_exp "$(stat_start_time < "$RESIDENT_TEST_DIR/fixtures/stat-runc.txt")" = 50
 
 EXTRA_PIDS=()
 GATES=()
+# LIFE_EVIDENCE: a function that prints the running case's evidence where the test fails, before the cleanup ends the
+# case's builds; empty where the case has none
+LIFE_EVIDENCE=
 declare -A LIFE_HELPERS=()
 life_cleanup() {
   local rc=$? p gate
   set +e
+  if [ "$rc" != 0 ]; then
+    resident_capture
+    if [ -n "$LIFE_EVIDENCE" ]; then "$LIFE_EVIDENCE"; fi
+  fi
   for gate in "${GATES[@]}"; do touch "$gate"; done
   if [ -n "${LIFE_OBSERVER_PID:-}" ]; then
     resident_signal TERM "$LIFE_OBSERVER_PID" "$LIFE_OBSERVER_START"
@@ -104,6 +113,7 @@ enter() {
   chmod -R u+w "$WORK/$1"
   cd "$WORK/$1"
   GATES+=("$PWD/go")
+  RESIDENT_CAPTURE_LOGS=
 }
 record_for() {
   local f
@@ -254,9 +264,27 @@ idle_setup() {
   printf 'MemTotal:        8388608 kB\nAnonPages:            0 kB\n' > meminfo
   printf '8589934592\n' > memlimit
   LIFE_DECISIONS=$PWD/idle-decisions.jsonl
+  RESIDENT_CAPTURE_LOGS=$LIFE_DECISIONS
   IDLE_ENVS=("LAKE_RESIDENT_IDLE=$2" "LAKE_RESIDENT_IDLE_LOG=$LIFE_DECISIONS" "LAKE_RESIDENT_WATCH=$3"
     "LAKE_RESIDENT_MEMINFO=$PWD/meminfo" "LAKE_RESIDENT_MEMLIMIT=$PWD/memlimit"
     "LAKE_RESIDENT_MEMINFO_DELAY_MS=${4:-0}" LAKE_RESIDENT_START_TIMEOUT=35)
+}
+
+# watch_turns_on: waits, for at most 60 s, until `watch_value` reads `on`; fails where it reads `off` or `unavailable`.
+# The read that gives `on` is its last: a build started next reaches the process with no further status read spending
+# the process's idle period
+watch_turns_on() {
+  local deadline v
+  deadline=$(($(now_ms) + 60000))
+  while :; do
+    v=$(watch_value)
+    case $v in
+      on) return 0 ;;
+      off | unavailable) fail "the watch reads $v, not on" ;;
+    esac
+    [ "$(now_ms)" -lt "$deadline" ] || fail "lake resident status does not read watch=on within 60 s: watch=$v"
+    sleep 0.2
+  done
 }
 
 # With the watch on, another client's stop cannot release this keep.
@@ -270,8 +298,7 @@ held_cleanup() {
   expect_resident "$RB_PID"
   CLEANUP_PID=$(builder_of "$RB_PID")
   CLEANUP_START=$(proc_start_time "$CLEANUP_PID")
-  wait_watch_on
-  test_exp "$(watch_value)" = on
+  watch_turns_on
   test_cmd proc_alive "$CLEANUP_PID" "$CLEANUP_START"
   rm keep.go
   start_build "${IDLE_ENVS[@]}" -- P hold
@@ -310,7 +337,8 @@ case_idleOrigin() {
 case_idleHeldKeep() {
   resident_on || return 0
   held_cleanup idleHeldKeep 3
-  start_life_observer "$CLEANUP_PID" "$CLEANUP_START" "$CLEANUP_CLIENT" 3000 4000
+  # The observer allows the gone read to end up to 4 s past the 3 s idle period
+  start_life_observer "$CLEANUP_PID" "$CLEANUP_START" "$CLEANUP_CLIENT" 3000 7000
   open_life_observer
   finish_cleanup_build
   schedule_life_release "$PWD/keep.go"
@@ -319,7 +347,7 @@ case_idleHeldKeep() {
     '.state == "building" and .idleSince == $origin' "$LIFE_OBSERVER_GATE.record"
   test_exp ! -e keep.go
   finish_life_observer
-  life_guard --until "$LIFE_ORIGIN" 4001 > keep-held-through.ms
+  life_guard --until "$LIFE_ORIGIN" 7001 > keep-held-through.ms
   test_exp ! -e keep.go
   touch keep.go
   test_exp ! -e "$CLEANUP_RECORD"
@@ -594,9 +622,6 @@ case_stoppedFreeing() {
   test_cmd wait_gone "$pid" 30
 }
 
-# not_admitted ENTRY: the pod entry file ENTRY is gone, or its phase is not `admitted`
-not_admitted() { [ "$(pod_phase "$1")" != admitted ]; }
-
 # A process held in a build and stopped gives a second client's `hello` no answer within 5 s: that client retires it
 # with no signal, so the build ends for its client once the process goes on. The second client prints the line of a
 # fresh Lake that waits for the build lock, and builds in a new process.
@@ -626,6 +651,53 @@ case_stoppedBuilding() {
   test_exp "$(builder_of "$next")" != "$pid"
   match_text "waiting for another Lake process building this workspace to finish (lock: $PWD/.lake/build.lock)" \
     "$next_out"
+}
+
+# has_open PID FILE: process PID has FILE, a real path, open
+has_open() {
+  local fd
+  for fd in "/proc/$1/fd/"*; do
+    [ "$(readlink "$fd" 2>/dev/null)" != "$2" ] || return 0
+  done
+  return 1
+}
+# waits_for_lock PID FILE: process PID has FILE open at two looks 1 s apart. A client's probe of the build lock opens it
+# only for a moment; the build in the client's own process holds it open while it waits for the lock
+waits_for_lock() { has_open "$1" "$2" && sleep 1 && has_open "$1" "$2"; }
+
+# A process held in a build and stopped past the 30 s that a second client waits for its exit: that client prints the
+# line of a fresh Lake that waits for the build lock, then builds in its own process (`reason: exit-timeout`), whose
+# wait for the lock that the stopped process holds prints no second line.
+case_stoppedPastWait() {
+  resident_on || return 0
+  local client pid start entry next next_out lock lines
+  enter stoppedPastWait
+  start_build -- hold
+  client=$RB_PID
+  test_cmd poll 60 test -f started
+  pid=$(active_builder)
+  start=$(proc_start_time "$pid")
+  entry=$LAKE_RESIDENT_POD_DIR/pod/$(resident_id_of "$pid").json
+  test_exp "$(pod_phase "$entry")" = admitted
+  lock=$(readlink -f .lake/build.lock)
+  kill -STOP "$pid"
+  start_build -- P
+  next=$RB_PID next_out=$RB_OUT
+  test_cmd poll 20 not_admitted "$entry"
+  poll 90 waits_for_lock "$next" "$lock" ||
+    fail "stoppedPastWait: client $next does not wait for the build lock in its own process within 90 s"
+  resident_signal CONT "$pid" "$start"
+  touch go
+  collect "$client"
+  [ "$RB_EXIT" = 0 ] || fail "stoppedPastWait: the build of the stopped process ended with exit $RB_EXIT"
+  expect_resident "$client"
+  test_exp "$(builder_of "$client")" = "$pid"
+  collect "$next"; want_exit 0
+  expect_local "$next" exit-timeout
+  lines=$(grep -Fxc "waiting for another Lake process building this workspace to finish (lock: $PWD/.lake/build.lock)" \
+    "$next_out" || true)
+  [ "$lines" = 1 ] ||
+    { cat "$next_out"; fail "stoppedPastWait: client $next printed the wait line $lines times, not once"; }
 }
 
 # A process held in a build whose private record is removed: a second client retires it with no signal and waits
@@ -659,6 +731,19 @@ case_recordGoneBuilding() {
   test_exp "$(builder_of "$next")" != "$pid"
 }
 
+# guard_refuses TEXT ARG...: `life_guard ARG...` exits 1 with a `FAIL:` line that holds TEXT; its output is printed
+# indented
+guard_refuses() {
+  local text=$1 out rc=0 line refused=
+  shift
+  out=$(life_guard "$@" 2>&1) || rc=$?
+  sed 's/^/  guard: /' <<<"$out"
+  while IFS= read -r line; do
+    if [[ $line == "FAIL: "*"$text"* ]]; then refused=1; fi
+  done <<<"$out"
+  [ "$rc" = 1 ] && [ -n "$refused" ] || fail "life_guard $* did not refuse with '$text' (exit $rc)"
+}
+
 case_idleDefault() {
   local line displayed actual
   echo 'case idleDefault'
@@ -673,6 +758,39 @@ case_idleDefault() {
   test_exp "$displayed" = "$actual"
   grep -Fx 'LAKE_RESIDENT_POD_MAX=1 (default)' "$WORK/default.config"
   test_cmd life_guard --idle-decision
+  # The observer's verdict on an exit decision, with no process, for a 3000 ms idle period from 1000 ms: a `sigterm`
+  # exit 500 ms into it passes where the case allows `sigterm` and fails where it does not; a `sigterm` exit after it
+  # fails where the case allows no other reason; an `idle` decision at its end passes
+  printf '%s\n' \
+    '{"pid":7,"startTime":1,"originMs":1000,"periodMs":3000,"decidedAtMs":1500,"reason":"sigterm"}' \
+    '{"pid":8,"startTime":1,"originMs":1000,"periodMs":3000,"decidedAtMs":4500,"reason":"sigterm"}' \
+    '{"pid":9,"startTime":1,"originMs":1000,"periodMs":3000,"decidedAtMs":4001,"reason":"idle"}' \
+    > "$WORK/decisions.jsonl"
+  test_cmd life_guard --decision "$WORK/decisions.jsonl" 7 1 1000 3000 1600 orphaned,sigterm
+  guard_refuses 'is gone before the earliest full-period boundary' \
+    --decision "$WORK/decisions.jsonl" 7 1 1000 3000 1600 memory
+  guard_refuses 'exited for sigterm, which the case does not allow' --decision "$WORK/decisions.jsonl" 8 1 1000 3000 4600
+  test_cmd life_guard --decision "$WORK/decisions.jsonl" 9 1 1000 3000 4002
+}
+
+# setting_running: a client of idleSetting that `collect` has not collected still runs
+setting_running() {
+  local p
+  for p in "${!CLIENT_OUTPUTS[@]}"; do proc_alive "$p" && return 0; done
+  return 1
+}
+# setting_evidence: idleSetting's evidence where it fails, after `resident_capture` and before the cleanup ends its
+# builds: its turnstile opens until its clients have ended, for at most 10 s, so that each writes its end line; then
+# the client log's lines of its workspace (start and end, with any `retired` note)
+setting_evidence() {
+  local dir=$WORK/idleSetting i
+  for i in $(seq 100); do
+    setting_running || break
+    touch "$dir/turnstile.open"
+    sleep 0.1
+  done
+  echo "idleSetting: the client log's lines of its workspace:"
+  jq -c --arg ws "$(cd "$dir" && pwd -P)" 'select(.workspace == $ws)' "$RLOG"
 }
 
 case_idleSetting() {
@@ -683,14 +801,16 @@ case_idleSetting() {
     expect_resident "$RB_PID"
     return
   fi
+  LIFE_EVIDENCE=setting_evidence
   LIFE_DECISIONS=$PWD/idle-decisions.jsonl
+  RESIDENT_CAPTURE_LOGS=$LIFE_DECISIONS
   LAKE_RESIDENT_IDLE=2 timeout 30 "$LAKE" resident config > idle.config
   grep -Fx 'LAKE_RESIDENT_IDLE=2 (environment)' idle.config
   GATES+=("$PWD/turnstile.open")
   start_build LAKE_RESIDENT_IDLE=2 LAKE_RESIDENT_IDLE_LOG="$LIFE_DECISIONS" -- turnstile
   first=$RB_PID
   test_cmd poll 60 test -f turnstile.waiting
-  pid=$(active_builder)
+  pid=$(active_builder) || fail "idleSetting: no process of this workspace builds the turnstile"
   start=$(proc_start_time "$pid")
   test_cmd_fails life_guard --alive "$pid" "$((start + 1))" 20
   test_cmd life_guard --alive "$pid" "$start" 2200
@@ -710,6 +830,7 @@ case_idleSetting() {
   collect "$second"; want_exit 0; expect_resident "$second"
   test_exp "$(builder_of "$second")" = "$pid"
   finish_life_observer
+  LIFE_EVIDENCE=
 }
 
 # The build cap's cases: each build runs with the cap at 3, its exit decisions in CAP_DECISIONS and its watch log in
@@ -718,6 +839,7 @@ case_idleSetting() {
 cap_setup() {
   enter "$1"
   CAP_DECISIONS=$WORK/$1.exits.jsonl
+  RESIDENT_CAPTURE_LOGS=$CAP_DECISIONS
   CAP_WATCH_LOG=$WORK/$1.watch.jsonl
   GATES+=("$PWD/keep.go")
   touch keep.go
@@ -884,7 +1006,7 @@ case_buildCapKeep() {
 
 if [ -n "${RESIDENT_LIFE_CASES:-}" ]; then
   case $RESIDENT_LIFE_CASES in
-    idleDefault|idleSetting|idleOrigin|idleHeldKeep|idleSlowRead|idleSecondBuild|idleWaitingClient|idleSilentSocket|orphanSilentSocket|orphanWaitingClient|stoppedFreeing|stoppedBuilding|recordGoneBuilding|buildCap|buildCapKeep)
+    idleDefault|idleSetting|idleOrigin|idleHeldKeep|idleSlowRead|idleSecondBuild|idleWaitingClient|idleSilentSocket|orphanSilentSocket|orphanWaitingClient|stoppedFreeing|stoppedBuilding|stoppedPastWait|recordGoneBuilding|buildCap|buildCapKeep)
       "case_$RESIDENT_LIFE_CASES" ;;
     *) fail "RESIDENT_LIFE_CASES names no selectable case of this test: $RESIDENT_LIFE_CASES" ;;
   esac
@@ -980,6 +1102,7 @@ if resident_on; then
 
   case_stoppedFreeing
   case_stoppedBuilding
+  case_stoppedPastWait
   case_recordGoneBuilding
 
   # any + a stale record whose pid belongs to someone else: remove it, but do not signal that pid.
@@ -1172,10 +1295,10 @@ if ! resident_on; then
   want_exit 0
   expect_resident "$RB_PID"
   set +e
-  out=$(timeout 10 "$LAKE" resident status --hash 2>&1)
+  got=$(timeout 10 "$LAKE" resident status --hash 2>&1)
   rc=$?
   set -e
-  test_exp "$rc:$out" = 1:
+  test_exp "$rc:$got" = 1:
 else
   start_build LAKE_RESIDENT_TURN_DELAY_MS=200 -- turnstile
   first=$RB_PID

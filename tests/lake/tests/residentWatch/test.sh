@@ -151,7 +151,8 @@ export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_REMOTE_CACHE_QUEUE LAKE_KEPT_CHECKER LAKE_KEPT_EXCLUDE \
   LAKE_RESIDENT_ENV_IGNORE LAKE_RESIDENT_WATCH LAKE_RESIDENT_WATCH_MAX_NAMED LAKE_RESIDENT_WATCH_DRAIN_HOLD \
   LAKE_RESIDENT_WATCH_NO_DTYPE LAKE_RESIDENT_WATCH_HOLD_WALK LAKE_RESIDENT_WATCH_HOLD_CHECK \
-  LAKE_RESIDENT_WATCH_HOLD_NOTIFY LAKE_RESIDENT_WATCH_HOLD_RETIRED LAKE_RESIDENT_WATCH_HOLD_KEEP LAKE_LINK_CARRY_LOG
+  LAKE_RESIDENT_WATCH_HOLD_NOTIFY LAKE_RESIDENT_WATCH_HOLD_RETIRED LAKE_RESIDENT_WATCH_HOLD_KEEP LAKE_LINK_CARRY_LOG \
+  LAKE_RESIDENT_HOLD_LOAD LAKE_RESIDENT_HOLD_EXIT
 SERVICE=0
 FRESH_N=0
 WB_FIRST=1
@@ -173,6 +174,7 @@ track_bg() {
 watch_cleanup() {
   local rc=$? p
   set +e
+  if [ "$rc" != 0 ]; then resident_capture; fi
   if [ "$rc" != 0 ] && resident_on; then show_failed_build; fi
   if [ -n "${STAMPS_HOLD:-}" ]; then touch "$STAMPS_HOLD.go"; fi
   if [ -n "${IDLE_OBSERVER_PID:-}" ]; then
@@ -184,10 +186,10 @@ watch_cleanup() {
     wait "$IDLE_RELEASE_PID" 2>/dev/null || true
   fi
   for p in "${!BGS[@]}"; do resident_signal KILL "$p" "${BGS[$p]}"; done
-  # A held walk, check, notify or keep goes on, so that the process ends on the trap's SIGTERM
+  # A held walk, check, notify, keep, load or exit goes on, so that the process ends on the trap's SIGTERM
   if [ -n "${CASE_DIR:-}" ]; then
     touch "$CASE_DIR/go" "$CASE_DIR/release" "$CASE_DIR/walk.go" "$CASE_DIR/check.go" "$CASE_DIR/notify.go" \
-      "$CASE_DIR/keep.go"
+      "$CASE_DIR/keep.go" "$CASE_DIR/load.go" "$CASE_DIR/exit.go"
   fi
   (exit "$rc")
   resident_cleanup
@@ -3478,24 +3480,33 @@ case_ignoredResultVar() {
   lw options 0
 }
 
-# The walk's holds that the key leaves out (LAKE_RESIDENT_WATCH_HOLD_RETIRED, LAKE_RESIDENT_WATCH_HOLD_NOTIFY) come from
-# the environment of the build whose end starts the walk: a client with neither starts the process, then a reload (`-R`)
-# by a client that sets both runs in that process, and the walk that its end starts holds after its first read of the
-# retired watches' events (a `retiredHeld` line, no `published` line, the status `setup`), then, released there,
-# publishes and holds before its notify (the status `checking`, no `check` line). With both files removed, a build with
-# neither, which loads again after the reload, runs in the same process as a fresh Lake's, and its walk holds nowhere.
+# The test settings that the key leaves out come from the environment of a build: the walk's holds
+# (LAKE_RESIDENT_WATCH_HOLD_RETIRED, LAKE_RESIDENT_WATCH_HOLD_NOTIFY) from that of the build whose end starts the walk,
+# the load's (LAKE_RESIDENT_HOLD_LOAD) from that of the build that loads, and the exit's (LAKE_RESIDENT_HOLD_EXIT) from
+# that of the build that the process applied last. Every build of the case sets the same LAKE_RESIDENT_IDLE_LOG, which
+# the key holds. A client with no hold starts the process, then a reload (`-R`) by a client that sets all four runs in
+# that process: its load signals its hold (`load.go.held`) and passes it, as the hold's file exists, and the walk that
+# its end starts holds after its first read of the retired watches' events (a `retiredHeld` line, no `published` line,
+# the status `setup`), then, released there, publishes and holds before its notify (the status `checking`, no `check`
+# line). With every file removed, a build with none, which loads again after the reload, runs in the same process as a
+# fresh Lake's; its load signals no hold, and its walk holds nowhere. Last, a build that sets the exit's hold alone runs
+# in that process too, and the exit that SIGTERM then decides waits once it is logged; released before the idle
+# deadline, it ends the process, whose one decision in the idle log is `sigterm`.
 case_ignoredHoldVars() {
-  local starter
+  local starter start decisions
   enter plain
+  export LAKE_RESIDENT_IDLE_LOG=$CASE_DIR/idle-decisions.jsonl
   warm --
   starter=$BUILDER
   wexp "client $RB_PID: newProcess" "$(rfield "$RB_PID" newProcess)" true
+  touch "$CASE_DIR/load.go" "$CASE_DIR/exit.go"
   wb0 "LAKE_RESIDENT_WATCH_HOLD_RETIRED=$CASE_DIR/retired.go" "LAKE_RESIDENT_WATCH_HOLD_NOTIFY=$CASE_DIR/notify.go" \
-    -- -R
+    "LAKE_RESIDENT_HOLD_LOAD=$CASE_DIR/load.go" "LAKE_RESIDENT_HOLD_EXIT=$CASE_DIR/exit.go" -- -R
   lw reload 0
   if resident_on; then
     wexp "client $RB_PID: newProcess" "$(rfield "$RB_PID" newProcess)" false
     wexp "client $RB_PID: builder, against the process that the client with no hold started" "$BUILDER" "$starter"
+    wexp "client $RB_PID: the load's hold signalled" "$(test -e "$CASE_DIR/load.go.held" && echo yes)" yes
     RETIRED_FROM=$WB_FROM
     poll 60 retired_seen retiredHeld 0 ||
       wfail "no retiredHeld line within 60 s of client $RB_PID's reload, which set LAKE_RESIDENT_WATCH_HOLD_RETIRED"
@@ -3513,7 +3524,7 @@ case_ignoredHoldVars() {
     touch "$CASE_DIR/notify.go"
     wait_watch_on
   fi
-  rm -f "$CASE_DIR/retired.go" "$CASE_DIR/notify.go"
+  rm -f "$CASE_DIR/retired.go" "$CASE_DIR/notify.go" "$CASE_DIR/load.go" "$CASE_DIR/load.go.held" "$CASE_DIR/exit.go"
   against_fresh --
   lw reload 0
   wait_watch_on
@@ -3522,7 +3533,27 @@ case_ignoredHoldVars() {
   RETIRED_FROM=$WB_FROM
   wexp "the retiredHeld line's droppedEvents after client $RB_PID's build, which set no hold" \
     "$(retired_step retiredHeld 0)" none
+  wexp "the load's hold signalled after client $RB_PID's build, which set no hold" \
+    "$(test -e "$CASE_DIR/load.go.held" && echo yes)" ""
+  wb0 "LAKE_RESIDENT_HOLD_EXIT=$CASE_DIR/exit.go" --
+  wexp "client $RB_PID: builder, against the process that the client with no hold started" "$BUILDER" "$starter"
+  settle
+  wait_watch_on
+  decisions=$LAKE_RESIDENT_IDLE_LOG
+  start=$(proc_start_time "$BUILDER") || fail "$CASE: process $BUILDER ended before its SIGTERM"
+  resident_signal TERM "$BUILDER" "$start"
+  poll 10 decided_by "$decisions" "$BUILDER" ||
+    wfail "no exit decision of process $BUILDER within 10 s of its SIGTERM"
+  sleep 1
+  wexp "process $BUILDER, its exit logged and held (LAKE_RESIDENT_HOLD_EXIT of its last build), runs" \
+    "$(proc_alive "$BUILDER" "$start" && echo yes)" yes
+  touch "$CASE_DIR/exit.go"
+  poll 10 not_running "$BUILDER" || wfail "process $BUILDER still ran 10 s after its exit's hold ended"
+  wexp "the decisions of process $BUILDER in the idle log" \
+    "$(jq -sc --argjson p "$BUILDER" 'map(select(.pid == $p) | .reason)' "$decisions")" '["sigterm"]'
 }
+# decided_by FILE PID: the idle log FILE holds an exit decision of process PID
+decided_by() { jq -se --argjson p "$2" 'any(.[]; .pid == $p)' "$1" >/dev/null 2>&1; }
 
 # ============================================================================================================
 # Native outputs (natives: L with L.R, the root of `app`; N, built as static and shared libraries; the precompiled P;

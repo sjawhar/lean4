@@ -28,7 +28,9 @@ the latter is diagnostic only. A late or straddling gone interval does not pass.
 The full period rests on the process's own decision, which it appends to `LAKE_RESIDENT_IDLE_LOG`:
 the observer requires that decision's origin to be the recorded one, its period the configured one,
 and its time at or after origin + period + 1 ms and before the gone read. A live sample at the rounded
-expiration is only a reading: a correct process may exit exactly then.
+expiration is only a reading: a correct process may exit exactly then. A case may name the reasons other than
+`idle` that it allows (`--observe`'s last argument, comma-separated): a decision for one of them passes at any
+time before the gone read. `--decision` gives the observer's verdict on a decision log alone, with no process.
 `--idle-decision` checks `idleDelayMs` itself at the full-period boundary for the short, legacy
 explicit and default periods.
 
@@ -187,7 +189,7 @@ private def millisInterval (p : Nat × Nat) : Nat × Nat :=
   (p.1 / 1000000, (p.2 + 999999) / 1000000)
 
 /-- The one exit decision of `pid`/`startTime` in `log`; `none` where the log has none. -/
-private def idleDecisionOf (log : FilePath) (pid startTime : Nat) : IO (Option Json) := do
+private def exitDecisionOf (log : FilePath) (pid startTime : Nat) : IO (Option Json) := do
   let text? ← try some <$> IO.FS.readFile log catch e =>
     if ← log.pathExists then throw e else pure none
   let some text := text? | return none
@@ -201,8 +203,50 @@ private def idleDecisionOf (log : FilePath) (pid startTime : Nat) : IO (Option J
       found := some json
   return found
 
+/-- The reasons of a comma-separated list. -/
+private def reasonsArg (text : String) : Array String :=
+  (text.splitOn ",").toArray.filter (!·.isEmpty)
+
+/--
+Why the observer refuses an exit whose gone read ended at `goneAfterNs`, with `decision?` the process's exit decision;
+`none` where it passes. A decision for a reason of `allowed`, the reasons other than `idle` that the case allows,
+passes at any time before the gone read. Else the gone read ends no earlier than origin + `minimum`, and the decision
+is `idle`, counted `minimum` ms from `origin`, at or after origin + `minimum` + 1 ms and before the gone read.
+-/
+private def exitRefusal? (decision? : Option Json) (allowed : Array String) (origin minimum goneAfterNs : Nat) :
+    Except String (Option String) := do
+  let reason := (decision?.bind fun d => (d.getObjValAs? String "reason").toOption).getD ""
+  let other := reason != "idle" && allowed.contains reason
+  if !other && goneAfterNs < (origin + minimum) * 1000000 then
+    return some "is gone before the earliest full-period boundary"
+  let some decision := decision? | return some "recorded no exit decision"
+  let decided ← decision.getObjValAs? Nat "decidedAtMs"
+  unless other do
+    unless reason == "idle" do
+      return some s!"exited for {reason}, which the case does not allow: {decision.compress}"
+    let decidedOrigin ← decision.getObjValAs? Nat "originMs"
+    let period ← decision.getObjValAs? Nat "periodMs"
+    if decidedOrigin != origin || period != minimum then
+      return some s!"counted {period} ms from {decidedOrigin} in its idle decision, not {minimum} ms from {origin}"
+    if decided < origin + 1 + minimum then
+      return some s!"decided to exit at {decided} ms, before origin + {minimum} + 1 ms"
+  if decided * 1000000 > goneAfterNs then
+    return some s!"decided to exit at {decided} ms, after the gone read"
+  return none
+
+/-- `--decision`: the observer's verdict, with no process, on the exit decision of `pid`/`startTime` in `log` for an
+idle period of `minimum` ms from `origin`, a gone read that ended at `goneMs`, and the reasons `allowed`. -/
+private def decisionVerdict (log : FilePath) (pid startTime origin minimum goneMs : Nat) (allowed : Array String) :
+    IO UInt32 := do
+  let decision ← exitDecisionOf log pid startTime
+  if let some why ← IO.ofExcept (exitRefusal? decision allowed origin minimum (goneMs * 1000000)) then
+    IO.println s!"FAIL: process {pid}/{startTime} {why}"
+    return 1
+  IO.println s!"process {pid}/{startTime}: its exit decision passes"
+  return 0
+
 private def observeExit (pid startTime : Nat) (record gate decisionLog : FilePath)
-    (client clientStart minimum maximum : Nat) : IO UInt32 := do
+    (client clientStart minimum maximum : Nat) (allowed : Array String) : IO UInt32 := do
   unless minimum < maximum do throw <| IO.userError "observation requires minimum < maximum"
   unless ← processAlive pid startTime do
     throw <| IO.userError s!"process {pid}/{startTime} is not alive before observation"
@@ -290,35 +334,16 @@ private def observeExit (pid startTime : Nat) (record gate decisionLog : FilePat
           IO.println s!"FAIL: process {pid}/{startTime} is alive at its recorded origin + {maximum} ms"
           return 1
       else
-        let decision ← idleDecisionOf decisionLog pid startTime
+        let decision ← exitDecisionOf decisionLog pid startTime
         report (some (before, after)) (decision.getD .null)
-        if after < (origin + minimum) * 1000000 then
-          IO.println s!"FAIL: process {pid}/{startTime} is gone before the earliest full-period boundary"
-          return 1
         if after > deadline * 1000000 then
           IO.println s!"INCONCLUSIVE: gone read is not wholly before origin + {maximum} ms"
           return 1
+        if let some why ← IO.ofExcept (exitRefusal? decision allowed origin minimum after) then
+          IO.println s!"FAIL: process {pid}/{startTime} {why}"
+          return 1
         unless clientFirstGone.isSome do
           IO.println s!"FAIL: original client {client}/{clientStart} has not returned"
-          return 1
-        let some decision := decision
-          | IO.println s!"FAIL: process {pid}/{startTime} recorded no idle decision in {decisionLog}"
-            return 1
-        let reason := (decision.getObjValAs? String "reason").toOption.getD ""
-        unless reason == "idle" do
-          IO.println s!"FAIL: process {pid}/{startTime} exited for {reason}, not idle: {decision.compress}"
-          return 1
-        let decidedOrigin ← IO.ofExcept <| decision.getObjValAs? Nat "originMs"
-        let period ← IO.ofExcept <| decision.getObjValAs? Nat "periodMs"
-        let decided ← IO.ofExcept <| decision.getObjValAs? Nat "decidedAtMs"
-        if decidedOrigin != origin || period != minimum then
-          IO.println s!"FAIL: the idle decision counted {period} ms from {decidedOrigin}, not {minimum} ms from {origin}"
-          return 1
-        if decided < notBefore then
-          IO.println s!"FAIL: the process decided to exit at {decided} ms, before origin + {minimum} + 1 ms"
-          return 1
-        if decided * 1000000 > after then
-          IO.println s!"FAIL: the idle decision at {decided} ms follows the gone read"
           return 1
         return 0
     else if !alive || after ≥ (started + 60000) * 1000000 then
@@ -398,13 +423,23 @@ def main (args : List String) : IO UInt32 := do
     return 0
   | ["--observe", pid, startTime, record, gate, decisionLog, client, clientStart, minimum, maximum] =>
     observeExit (← natArg pid) (← natArg startTime) record gate decisionLog
-      (← natArg client) (← natArg clientStart) (← natArg minimum) (← natArg maximum)
+      (← natArg client) (← natArg clientStart) (← natArg minimum) (← natArg maximum) #[]
+  | ["--observe", pid, startTime, record, gate, decisionLog, client, clientStart, minimum, maximum, reasons] =>
+    observeExit (← natArg pid) (← natArg startTime) record gate decisionLog
+      (← natArg client) (← natArg clientStart) (← natArg minimum) (← natArg maximum) (reasonsArg reasons)
+  | ["--decision", log, pid, startTime, origin, minimum, goneMs] =>
+    decisionVerdict log (← natArg pid) (← natArg startTime) (← natArg origin) (← natArg minimum) (← natArg goneMs) #[]
+  | ["--decision", log, pid, startTime, origin, minimum, goneMs, reasons] =>
+    decisionVerdict log (← natArg pid) (← natArg startTime) (← natArg origin) (← natArg minimum) (← natArg goneMs)
+      (reasonsArg reasons)
   | ["--feed-memory", fifo, marker] => feedMemory fifo marker
   | [file, digest] => hashMain file digest
   | _ => throw (IO.userError "usage: Guard.lean <file> <digest> | --default-idle | --idle-decision | --clock | \
       --until <origin> <ms> | \
       --alive <pid> <start> <ms> | --alive-until <pid> <start> <origin> <ms> | \
-      --observe <pid> <start> <record> <gate> <decision-log> <client> <client-start> <minimum-ms> <maximum-ms> | \
+      --observe <pid> <start> <record> <gate> <decision-log> <client> <client-start> <minimum-ms> <maximum-ms> \
+        [<reason>,...] | \
+      --decision <decision-log> <pid> <start> <origin-ms> <minimum-ms> <gone-ms> [<reason>,...] | \
       --feed-memory <fifo> <marker>")
 
 end

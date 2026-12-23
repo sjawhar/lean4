@@ -188,7 +188,8 @@ case_envChange-lakeSetting() {
   new_builder
 }
 
-# idle + changed /proc/self/limits. The wrapper execs Lake, preserving RB_PID.
+# idle + changed /proc/self/limits. The wrapper execs Lake, preserving RB_PID. Its note of the retire names the limits
+# alone (`keyParts`).
 case_limitsChange() {
   enter limitsChange
   first -- observe
@@ -202,6 +203,8 @@ case_limitsChange() {
   if resident_on; then
     grep -Eq '^Max file size[[:space:]]+1024000[[:space:]]+1024000[[:space:]]+bytes' \
       "/proc/$(builder_of "$RB_PID")/limits"
+    retired_by "$RB_PID" "$OLD_BUILDER" '.why == "other-key" and .keyParts.parts == ["limits"]
+      and .keyParts.envDiffer == [] and .keyParts.envAdded == [] and .keyParts.envMissing == []'
   fi
 }
 
@@ -440,6 +443,47 @@ case_loadInputs-packagesFile() {
   same_value depInfo 'alt one'
 }
 
+# The --packages file changes after the build's command line was read, before its load (held at the load,
+# LAKE_RESIDENT_HOLD_LOAD): the load applies the entries that the command line's read gave, so the next build loads
+# again, in a fresh process (`handed_over`), as a fresh Lake reads the changed file. The held build is the second load,
+# once the root has a manifest: a load with none reads no --packages file and is not kept where that file names a
+# package. With the process off, the build runs before the change.
+case_loadInputs-packagesFileDuringParse() {
+  local hold client
+  enter loadInputs-packagesFileDuringParse
+  dep_info
+  alt_dep
+  hold=LAKE_RESIDENT_HOLD_LOAD=$PWD/load.go
+  GATES+=("$PWD/load.go")
+  touch load.go
+  printf '{"version":"1.3.0","packages":[]}\n' > packages.json
+  first "$hold" -- --packages packages.json depInfo
+  test_exp "$(cat depInfo)" = 'one one'
+  rm -f load.go load.go.held
+  # The same entries under a new identity: the next build loads again
+  replace_identity packages.json
+  start_build "$hold" -- --packages packages.json depInfo
+  client=$RB_PID
+  if resident_on; then
+    poll 60 test -e load.go.held || fail "$CASE: the build reached no load hold within 60 s"
+  else
+    collect "$client"
+  fi
+  override_lean_dep > packages.json.new
+  mv packages.json.new packages.json
+  touch load.go
+  if resident_on; then collect "$client"; fi
+  want_exit 0
+  same_builder
+  test_exp "$(cat depInfo)" = 'one one'
+  against_fresh "$hold" -- --packages packages.json depInfo
+  both_exit 0
+  test_exp "$(cat "$FRESH/depInfo")" = 'alt one'
+  [ "$(cat depInfo)" = 'alt one' ] || fail "$CASE: the build after a load whose --packages file changed after the" \
+    "command line's read wrote depInfo '$(cat depInfo)', a fresh Lake 'alt one'"
+  handed_over
+}
+
 case_loadInputs-packagesOption() {
   enter loadInputs-packagesOption
   dep_info
@@ -451,6 +495,107 @@ case_loadInputs-packagesOption() {
   both_exit 0
   same_builder
   same_value depInfo 'alt one'
+}
+
+# A dependency whose entry names its configuration with no extension (a package overrides entry with no `configFile`)
+# loads its lakefile.lean before its lakefile.toml: one written beside tomlDep's lakefile.toml after a build makes the
+# next build load it, as a fresh Lake does.
+case_loadInputs-depConfigChoice() {
+  enter loadInputs-depConfigChoice
+  dep_info
+  first -- depInfo
+  test_exp "$(cat depInfo)" = 'one one'
+  printf '{"version":"1.3.0","packages":[{"type":"path","scope":"","name":"tomlDep","inherited":false,%s}]}\n' \
+    '"dir":"./tomlDep"' > .lake/package-overrides.json
+  build -- depInfo
+  want_exit 0
+  same_builder
+  test_exp "$(cat depInfo)" = 'one one'
+  printf 'module\nimport Lake\nopen Lake DSL\n\npublic section\n\npackage tomlDep where\n  description := "lean"\n' \
+    > tomlDep/lakefile.lean
+  against_fresh -- depInfo
+  both_exit 0
+  test_exp "$(cat "$FRESH/depInfo")" = 'one lean'
+  [ "$(cat depInfo)" = 'one lean' ] || fail "$CASE: after lakefile.lean was written beside the lakefile.toml of a" \
+    "dependency whose entry names no configuration file, the build wrote depInfo '$(cat depInfo)', a fresh Lake" \
+    "'one lean'"
+  same_builder
+}
+
+# root_lakefile LIB: a root lakefile.lean of package residentKey with the library LIB and the target configured, which
+# writes `lean`
+root_lakefile() {
+  printf 'import Lake\nopen Lake DSL\n\npackage residentKey\n\ntarget configured pkg : Unit := Job.async do\n'
+  printf '  IO.FS.writeFile (pkg.dir / "configured") "lean"\n\nlean_lib %s\n' "$1"
+}
+# lean_root_result CASE WHEN: the last build, after lakefile.lean was written beside the root's lakefile.toml WHEN,
+# built configured from it, as the fresh build did
+lean_root_result() {
+  test_exp "$FRESH_EXIT" = 0
+  test_exp "$(cat "$FRESH/configured")" = lean
+  if [ "$RB_EXIT" != 0 ] || [ "$(cat configured 2>/dev/null)" != lean ]; then
+    cat "$RB_OUT"
+    fail "$1: after lakefile.lean was written beside the root's lakefile.toml $2, the next build exited $RB_EXIT and" \
+      "wrote configured '$(cat configured 2>/dev/null)', a fresh Lake exited 0 and wrote 'lean'"
+  fi
+}
+
+# A root with only lakefile.toml, beside which lakefile.lean is written during a build: its module Held waits for `go`
+# once it has written `started`. The next build loads lakefile.lean, as a fresh Lake does.
+case_loadInputs-rootLakefileDuringBuild() {
+  local client
+  enter loadInputs-rootLakefileDuringBuild
+  rm lakefile.lean
+  printf 'name = "residentKey"\n[[lean_lib]]\nname = "Held"\n' > lakefile.toml
+  cat > Held.lean <<'EOF'
+#eval show IO Unit from do
+  IO.FS.writeFile ("started" : System.FilePath) ""
+  for _ in [0:1200] do
+    if ← ("go" : System.FilePath).pathExists then return
+    IO.sleep 50
+  throw <| IO.userError "residentKey: Held timed out"
+EOF
+  start_build -- Held
+  client=$RB_PID
+  poll 60 test -e started || fail "loadInputs-rootLakefileDuringBuild: module Held did not start within 60 s"
+  root_lakefile Held > lakefile.lean
+  touch go
+  collect "$client"
+  want_exit 0
+  expect_resident "$RB_PID"
+  OLD_BUILDER=$(builder_of "$RB_PID")
+  against_fresh -- configured
+  lean_root_result loadInputs-rootLakefileDuringBuild 'during a build'
+  same_builder
+}
+
+# The same root, which requires leanDep, beside which leanDep's lakefile writes lakefile.lean while the load elaborates
+# it: that load's workspace did not read it, so the next build loads it in a fresh process (`handed_over`), as a fresh
+# Lake does.
+case_loadInputs-rootLakefileDuringLoad() {
+  enter loadInputs-rootLakefileDuringLoad
+  rm lakefile.lean
+  printf 'name = "residentKey"\n[[require]]\nname = "leanDep"\npath = "leanDep"\n[[lean_lib]]\nname = "P"\n' \
+    > lakefile.toml
+  root_lakefile P > lakefile.lean.next
+  cat > leanDep/lakefile.lean.new <<'EOF'
+import Lake
+open System Lake DSL
+
+package leanDep
+
+-- Where the root has no lakefile.lean, writes its lakefile.lean.next as it
+def writeRootLakefile : Unit := run_io do
+  let root := __dir__ / ".."
+  unless ← (root / "lakefile.lean").pathExists do
+    IO.FS.writeFile (root / "lakefile.lean") (← IO.FS.readFile (root / "lakefile.lean.next"))
+EOF
+  mv leanDep/lakefile.lean.new leanDep/lakefile.lean
+  first -- P
+  test_exp -f lakefile.lean
+  against_fresh -- configured
+  lean_root_result loadInputs-rootLakefileDuringLoad 'during the load'
+  handed_over
 }
 
 case_loadInputs-configFileOption() {
@@ -757,6 +902,99 @@ case_twoArrays() {
   done
 }
 
+# decided FILE PID: the idle log FILE holds an exit decision of process PID
+decided() { jq -se --argjson p "$2" 'any(.[]; .pid == $p)' "$1" >/dev/null 2>&1; }
+# one_decision PID REASON: the idle log DECISIONS holds one exit decision of process PID, whose reason is REASON
+one_decision() {
+  local got
+  got=$(jq -c --argjson p "$1" 'select(.pid == $p)' "$DECISIONS")
+  [ "$(wc -l <<<"$got")" = 1 ] && [ "$(jq -r .reason <<<"$got")" = "$2" ] ||
+    fail "$CASE: process $1 must log one exit decision, $2; its decisions: $(tr '\n' ' ' <<<"$got")"
+}
+# check_running: the status of the case's process reads `checking`: its background check runs
+check_running() { [ "$(watch_value)" = checking ]; }
+# gone_ms PID START SECS: waits at most SECS seconds until process PID, of start time START, has ended, and prints the
+# time of the first read that found it gone, in milliseconds by the monotonic clock (the clock of the idle log's
+# times); fails where it still runs
+gone_ms() {
+  "${PYTHON:-python3}" - "$@" <<'EOF'
+import sys, time
+pid, start, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
+deadline = time.monotonic() + secs
+def alive():
+    try:
+        s = open(f"/proc/{pid}/stat").read()
+    except OSError:
+        return False
+    f = s[s.rindex(")") + 2:].split()
+    return f[0] != "Z" and f[19] == start
+while alive():
+    if time.monotonic() > deadline:
+        sys.exit(1)
+    time.sleep(0.01)
+print(int(time.monotonic() * 1000))
+EOF
+}
+# ended_by_deadline PID START: process PID, of start time START, whose first decision in DECISIONS gives the idle
+# deadline's origin and period, ends within 1,000 ms of that deadline (residentLife's bound for its idle cases: origin
+# + 4,000 ms for a 3 s period)
+ended_by_deadline() {
+  local gone origin period
+  origin=$(jq -s --argjson p "$1" 'map(select(.pid == $p)) | .[0].originMs' "$DECISIONS")
+  period=$(jq -s --argjson p "$1" 'map(select(.pid == $p)) | .[0].periodMs' "$DECISIONS")
+  gone=$(gone_ms "$1" "$2" $(((period + 5000) / 1000))) ||
+    fail "$CASE: process $1, whose exit's path did not end it, still ran 5 s past its idle deadline"
+  [ "$gone" -le $((origin + period + 1000)) ] ||
+    fail "$CASE: process $1 ended at $gone ms, past its idle deadline's origin $origin ms + $period ms + 1000 ms"
+}
+
+# An exit that a build's end decides (its load imports two arrays, as in `twoArrays`) waits once it is logged
+# (LAKE_RESIDENT_HOLD_EXIT, from that build's environment), past the idle deadline of 3 s: the deadline still ends the
+# process, which the exit's path has not ended, by origin + 4,000 ms, and logs no decision of its own, so the idle log
+# holds the build's alone.
+case_exitDecidedOnce() {
+  resident_on || return 0
+  local pid start
+  enter exitDecidedOnce
+  dep_info
+  plain_dep leanDep plain
+  DECISIONS=$PWD/decisions.jsonl
+  GATES+=("$PWD/exit.go")
+  build LAKE_RESIDENT_IDLE=3 "LAKE_RESIDENT_IDLE_LOG=$DECISIONS" "LAKE_RESIDENT_HOLD_EXIT=$PWD/exit.go" -- depInfo
+  want_exit 0
+  expect_resident "$RB_PID"
+  pid=$(builder_of "$RB_PID")
+  start=$(proc_start_time "$pid") || fail "$CASE: process $pid ended before its exit's hold"
+  poll 10 decided "$DECISIONS" "$pid" || fail "$CASE: process $pid logged no exit decision within 10 s"
+  ended_by_deadline "$pid" "$start"
+  test_exp ! -e exit.go
+  one_decision "$pid" configImports
+}
+
+# An exit decided between builds (SIGTERM) while the background check does not stop (held through the stop,
+# LAKE_RESIDENT_WATCH_HOLD_CHECK=nostop:<file>): the exit's join of the background task waits, and the idle deadline
+# still ends the process, within 1,000 ms, with the exit's decision alone in the idle log. The idle period is 10 s: the
+# signal comes once the check is held, and the timer reads it within 500 ms, both before the deadline.
+case_exitBackstop() {
+  resident_on || return 0
+  local pid start
+  enter exitBackstop
+  DECISIONS=$PWD/decisions.jsonl
+  GATES+=("$PWD/check.go")
+  build LAKE_RESIDENT_IDLE=10 "LAKE_RESIDENT_IDLE_LOG=$DECISIONS" \
+    "LAKE_RESIDENT_WATCH_HOLD_CHECK=nostop:$PWD/check.go" -- P
+  want_exit 0
+  expect_resident "$RB_PID"
+  pid=$(builder_of "$RB_PID")
+  start=$(proc_start_time "$pid") || fail "$CASE: process $pid ended after its build"
+  poll 8 check_running || fail "$CASE: process $pid ran no background check within 8 s of its build"
+  kill -TERM "$pid"
+  poll 5 decided "$DECISIONS" "$pid" || fail "$CASE: process $pid logged no exit decision within 5 s of SIGTERM"
+  ended_by_deadline "$pid" "$start"
+  test_exp ! -e check.go
+  one_decision "$pid" sigterm
+}
+
 git_check() {
   local event=$1 dep fresh_dep
   enter "loadInputs-git-$event"
@@ -795,12 +1033,10 @@ case_loadInputs-git-head() { git_check head; }
 case_loadInputs-git-localChanges() { git_check localChanges; }
 case_loadInputs-git-remoteUrl() { git_check remoteUrl; }
 
-# A git dependency in a directory of its repository (`/ "sub"`): the checks read the repository's state at its root,
-# `.lake/packages/gitDep`, as `materializeGitRepo` does. After a checkout of another revision there, a fresh Lake checks
-# the manifest's revision out again.
-case_loadInputs-git-subDir() {
-  local dep rev rev2
-  enter loadInputs-git-subDir
+# sub_dir_dep: requires gitDep from origin/ in its directory sub (`/ "sub"`) at origin's first commit ($rev), whose
+# sub/data.txt is `one`; origin's second commit ($rev2) makes it `two`. The target depData copies it from the loaded
+# gitDep.
+sub_dir_dep() {
   mkdir -p origin/sub
   printf 'name = "gitDep"\n' > origin/sub/lakefile.toml
   printf 'one\n' > origin/sub/data.txt
@@ -818,9 +1054,13 @@ target depData pkg : Unit := Job.async do
   let some dep ← findPackageByName? `gitDep | error "residentKey: no gitDep"
   IO.FS.writeFile (pkg.dir / "depData") (← IO.FS.readFile (dep.dir / "data.txt"))
 EOF
+}
+# sub_dir_check DIR: the checks read the state of gitDep's repository at its root, DIR/gitDep, as `materializeGitRepo`
+# does. After a checkout of $rev2 there, a fresh Lake checks the manifest's revision out again.
+sub_dir_check() {
+  local dep=$PWD/$1/gitDep
   first -- depData
   test_exp "$(cat depData)" = one
-  dep=$PWD/.lake/packages/gitDep
   git -C "$dep" fetch -q origin
   git -C "$dep" checkout -q --detach "$rev2"
   test_exp "$(cat "$dep/sub/data.txt")" = two
@@ -828,10 +1068,28 @@ EOF
   both_exit 0
   same_builder
   test_exp "$(cat "$FRESH/depData")" = one
-  [ "$(cat depData)" = one ] || fail "loadInputs-git-subDir: after a checkout of another revision in the repository" \
-    "of a dependency in its directory sub, the build read '$(cat depData)', a fresh Lake 'one' at the manifest's revision"
-  test_exp "$(git -C "$FRESH/.lake/packages/gitDep" rev-parse HEAD)" = "$rev"
+  [ "$(cat depData)" = one ] || fail "$CASE: after a checkout of another revision in the repository $1/gitDep of a" \
+    "dependency in its directory sub, the build read '$(cat depData)', a fresh Lake 'one' at the manifest's revision"
+  test_exp "$(git -C "$FRESH/$1/gitDep" rev-parse HEAD)" = "$rev"
   test_exp "$(git -C "$dep" rev-parse HEAD)" = "$rev"
+}
+case_loadInputs-git-subDir() {
+  local rev rev2
+  enter loadInputs-git-subDir
+  sub_dir_dep
+  sub_dir_check .lake/packages
+}
+# The manifest's packagesDir, deps, differs from the lakefile's, .lake/packages, as after a change of the lakefile's
+# that no `lake update` followed: the load finds gitDep under the manifest's, and so must the checks of its repository.
+case_loadInputs-git-subDir-packagesDir() {
+  local rev rev2
+  enter loadInputs-git-subDir-packagesDir
+  sub_dir_dep
+  timeout 60 "$LAKE" resolve-deps > resolve.out 2>&1 || { cat resolve.out; fail "resolve-deps failed"; }
+  mv .lake/packages deps
+  jq '.packagesDir = "deps"' lake-manifest.json > lake-manifest.json.new
+  mv lake-manifest.json.new lake-manifest.json
+  sub_dir_check deps
 }
 
 # Only remoteExec?.log changes (ignored in the environment key): same load, new log destination.
@@ -890,7 +1148,9 @@ case_lakefileChange-toml() {
   new_builder
 }
 
-# building + another environment: request an exit, finish the first build, then replace the process.
+# building + another environment: request an exit, finish the first build, then replace the process. The retire's note
+# names what differs by the salted digests of the key's parts (`keyParts`): the environment's RESIDENT_KEY_VALUE alone,
+# with no value.
 case_envChangeWhileBusy() {
   resident_on || return 0
   enter envChangeWhileBusy
@@ -921,7 +1181,9 @@ case_envChangeWhileBusy() {
   new_builder
   test_exp "$(head -n 1 observed)" = two
   retired_by "$second_client" "$OLD_BUILDER" '.why == "other-key" and .signal == "15"
-    and .processKeyHash != .clientKeyHash'
+    and .processKeyHash != .clientKeyHash and .keyParts.parts == ["env"]
+    and .keyParts.envDiffer == ["RESIDENT_KEY_VALUE"] and .keyParts.envAdded == [] and .keyParts.envMissing == []
+    and (tostring | (contains("\"one\"") or contains("\"two\"")) | not)'
 }
 
 # retiring_here: the pod registry's entry of this case's workspace reads `retiring`: a client has retired its process
@@ -969,8 +1231,6 @@ case_lakeBuildChangeWhileBusy() {
     and any(.changed[]; (.path | endswith("/lake-a/bin/lake")) and .process != .client and .client != null)'
 }
 
-# not_admitted ENTRY: the pod entry file ENTRY is gone, or its phase is not `admitted`
-not_admitted() { [ "$(pod_phase "$1")" != admitted ]; }
 # start_line PID: the client log holds the start line of client PID, which it writes once a process welcomed it
 start_line() { [ -n "$(jq -c --argjson p "$1" 'select(.clientPid == $p and .phase == "start")' "$RLOG" 2>/dev/null)" ]; }
 
@@ -1074,10 +1334,12 @@ copy_lake "$WORK/lake-b"
 run_cases otherLakeBuild lakeBuildChangeRace lakeBuildChange \
   loadInputs-leanDep-lakefile loadInputs-tomlDep-lakefile loadInputs-lakefileOlean loadInputs-lakefileTrace \
   loadInputs-packageOverrides loadInputs-overridesDuringLoad loadInputs-overridesNoManifest loadInputs-lakeConfig \
-  loadInputs-packagesFile loadInputs-packagesOption loadInputs-configFileOption loadInputs-R loadInputs-update \
-  loadInputs-lakeEnv secondImport \
-  newArray fetchedLakefile headerChanged twoArrays \
+  loadInputs-packagesFile loadInputs-packagesFileDuringParse loadInputs-packagesOption loadInputs-depConfigChoice \
+  loadInputs-rootLakefileDuringBuild loadInputs-rootLakefileDuringLoad loadInputs-configFileOption loadInputs-R \
+  loadInputs-update loadInputs-lakeEnv secondImport \
+  newArray fetchedLakefile headerChanged twoArrays exitDecidedOnce exitBackstop \
   loadInputs-git-head loadInputs-git-localChanges loadInputs-git-remoteUrl loadInputs-git-subDir \
+  loadInputs-git-subDir-packagesDir \
   lakeEnvBuildOnly lakefileChange manifestChange toolchainChange lakefileChange-toml envChangeWhileBusy \
   lakeBuildChangeWhileBusy \
   stoppedBeforeBuild formatMismatch optionChange reconfigure offSetting
