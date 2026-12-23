@@ -129,6 +129,15 @@ printf 'namespace Foo\ndef a : Nat := 1\nend Foo\n' > T/NsA.lean
 printf 'namespace Foo\ndef b : Nat := 2\nend Foo\n' > T/NsB.lean
 printf 'import T.NsB\nimport T.NsA\ndef u : Nat := 0\n' > T/NsUmb.lean
 printf 'import T.NsA\nimport T.NsUmb\nnamespace Foo\ntheorem nsUse : a + u = 1 := rfl\nend Foo\n' > T/NsUse.lean
+# The order check's pins in one round (SpeedLead's final gate on 1664ecc4, the 56k section, item 4): T.OrdJ imports
+# T.OrdM1, T.OrdP, T.OrdM2 and T.OrdQ in that order, and T.OrdM1 and T.OrdM2 each import, and do not read, T.OrdP and
+# T.OrdQ. Dropping both moves T.OrdP after T.OrdM1 and T.OrdQ after T.OrdM2 in T.OrdJ's discovery order: two
+# misplacements, whose culprits are both pinned in round 1
+printf 'def ordP : Nat := 1\n' > T/OrdP.lean
+printf 'def ordQ : Nat := 2\n' > T/OrdQ.lean
+printf 'import T.OrdP\ndef ordM1 : Nat := 3\n' > T/OrdM1.lean
+printf 'import T.OrdQ\ndef ordM2 : Nat := 4\n' > T/OrdM2.lean
+printf 'import T.OrdM1\nimport T.OrdP\nimport T.OrdM2\nimport T.OrdQ\ndef ordJ : Nat := 0\n' > T/OrdJ.lean
 # Namespace enumeration is not order-free (review-usage-imports-r3.md R3-1): T.NsEnumUse lists the namespaces through
 # the public `Environment.getNamespaces`, in the imported hash map's order; the two names' scrambled hashes share their
 # low 24 bits, so they share a bucket, whose order is their providers' (T.NsEnumA, T.NsEnumB), which the umbrella reverses
@@ -701,6 +710,21 @@ test_status 1 usage-imports analyze --manifest pick2.json --readsets rs8.json --
 test_cmd $FIX expect pick2-report.json findings 2 \
   'T.Pick2Consumer remove=T.PickB keep=T.PickA/T.PickA/order/T.Pick2Consumer,T.PickUmbrella/T.PickUmbrella/read,T.PickSide/T.PickSide/read' \
   'T.PickSide remove=T.Y keep=T.X/T.X/read'
+# Both misplacements of T.OrdJ's discovery order are pinned in round 1 (each pin applied to the plan the next check
+# reads, as the next round would keep the import), not one per round; round 2 changes no module, so it checks no order.
+# The replacements, which have no order check, still drop both imports, for `verify` to judge
+test_cmd $FIX chunk chunk-ord.json T.OrdP T.OrdQ T.OrdM1 T.OrdM2 T.OrdJ
+test_status 0 usage-imports project --manifest chunk-ord.json --out rs-ord.json
+test_cmd $FIX manifest ord.json T.OrdM1,T.OrdM2 T.OrdP T.OrdQ T.OrdM1 T.OrdM2 T.OrdJ
+rc=0
+"$LAKE" usage-imports analyze --manifest ord.json --readsets rs-ord.json --out ord-report.json --report-only \
+  2> ord.err || rc=$?
+cat ord.err
+test_exp "$rc" = 0
+test_cmd $FIX expect ord-report.json findings 2 'T.OrdM1 keep=T.OrdP/T.OrdP/order/T.OrdJ replace=-T.OrdP' \
+  'T.OrdM2 keep=T.OrdQ/T.OrdQ/order/T.OrdJ replace=-T.OrdQ'
+test_cmd grep -E '^usage-imports analyze: round 1: the order check pinned 2 imports at [0-9]+ ms$' ord.err
+test_cmd_fails grep -F 'stage round 2: order check' ord.err
 # No read is order-free (INTERFACE.md, Revision 17): T.NsUse's drop of T.NsA would reverse the providers of the
 # namespace Foo, which only a lookup reads; the order filter keeps it all the same
 test_cmd $FIX chunk chunk10.json T.NsA T.NsB T.NsUmb T.NsUse
