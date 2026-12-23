@@ -2207,15 +2207,19 @@ def nameOfString? (str : String) : Option Name :=
     (·.foldl Name.mkStr .anonymous)
 
 /-- A CI import graph (`lean-closure-graph/2`, as machcsl's CI inventory writes it): its path and digest, how many
-modules it has, the modules it holds, and each module's importers in it, by name. -/
+modules it has, each module's imports and its importers in it, by name. -/
 structure CiGraph where
   path : FilePath
   digest : String
   modules : Nat
-  names : Std.HashSet Name
+  imports : Std.HashMap Name (Array Name)
   importers : Std.HashMap Name (Array Name)
 
-/-- The roots of a run: the file and its digest, its `+module` specs as given, by name, and the CI graphs. -/
+/-- Whether the graph holds the module `m`. -/
+def CiGraph.holds (g : CiGraph) (m : Name) : Bool := g.imports.contains m
+
+/-- The roots of a run: the file and its digest, its `+module` specs (each the name escaped as Lake reads it back,
+`Name.toString`), by name, and the CI graphs. -/
 structure Roots where
   path : FilePath
   digest : String
@@ -2224,7 +2228,9 @@ structure Roots where
   graphs : Array CiGraph
 
 /-- The roots file `path`: one `+module` spec per line (blank lines aside), each naming a module once; anything else
-is refused. That each is a module of the workspace's build graph is checked once the graph is read. -/
+is refused. That each is a module of the workspace's build graph is checked once the graph is read. Each spec is made
+again from the name read, escaped, so that Lake builds the module `verify` checked (`+T.altr-juart` is not one to
+Lake's target specs). -/
 def readRoots (path : FilePath) : IO (String × Array String × Array Name) := do
   let bytes ← IO.FS.readBinFile path
   let some text := String.fromUTF8? bytes | throw <| IO.userError s!"the `--roots` file {path} is not UTF-8"
@@ -2241,7 +2247,7 @@ def readRoots (path : FilePath) : IO (String × Array String × Array Name) := d
     let some m := nameOfString? (s.drop 1).copy | throw bad
     if seen.contains m then throw <| IO.userError s!"the `--roots` file {path}, line {n}: {m} again"
     seen := seen.insert m
-    specs := specs.push s
+    specs := specs.push s!"+{m.toString (escape := true)}"
     names := names.push m
   if names.isEmpty then throw <| IO.userError s!"the `--roots` file {path} names no root"
   return (fileDigestOf bytes, specs, names)
@@ -2259,17 +2265,19 @@ def readCiGraph (path : FilePath) : IO CiGraph := do
     throw (bad s!"its schema is {(j.getObjValD "schema").compress}")
   let .ok (.obj kvs) := j.getObjVal? "modules" | throw (bad "no `modules` object")
   let entries := kvs.foldl (init := (#[] : Array (String × Json))) fun acc k v => acc.push (k, v)
+  let mut imports : Std.HashMap Name (Array Name) := {}
   let mut importers : Std.HashMap Name (Array Name) := {}
-  let mut names : Std.HashSet Name := {}
   for (k, v) in entries do
     let some m := nameOfString? k | throw (bad s!"`{k}` is not a module name")
-    names := names.insert m
+    let mut out : Array Name := #[]
     let .ok imps := v.getArr? | throw (bad s!"the imports of {k} are not an array")
     for i in imps do
       let .ok s := i.getStr? | throw (bad s!"an import of {k} is not a string")
       let some im := nameOfString? s | throw (bad s!"`{s}`, an import of {k}, is not a module name")
       importers := importers.insert im (((importers[im]?).getD #[]).push m)
-  return { path, digest := fileDigestOf bytes, modules := entries.size, names, importers }
+      out := out.push im
+    imports := imports.insert m out
+  return { path, digest := fileDigestOf bytes, modules := entries.size, imports, importers }
 
 /-- The importers of `e` in the CI graph `g`, directly or not. -/
 def CiGraph.importersOf (g : CiGraph) (e : Name) : Std.HashSet Name := Id.run do
@@ -2570,7 +2578,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       for m in rr.names do
         unless graph.contains m do
           throw <| IO.userError s!"the `--roots` file {rr.path} names {m}, which is not a module of the workspace"
-        unless rr.graphs.any (·.names.contains m) do
+        unless rr.graphs.any (·.holds m) do
           throw <| IO.userError s!"the `--roots` file {rr.path} names {m}, which no --roots-graph holds: the graphs \
             are not CI's graphs of these roots"
       let mut cur := (mods, graph, missing)
@@ -2584,6 +2592,20 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         tried := inside.foldl (·.insert ·.name) tried
         discard <| generate inside
         cur ← buildGraph ws (manifestNames.qsort nameLt)
+      -- Each graph must be CI's graph of this tree: its imports of each module of the roots' closure that it holds
+      -- are the module's header's, among the workspace's modules (a stale graph would check stale importers)
+      let sc ← resolveScope ws cur.2.1 rr.specs
+      let inWorkspace (xs : Array Name) : Array Name :=
+        ((xs.filter cur.2.1.contains).foldl (init := ({} : Std.HashSet Name)) (·.insert ·)).toArray.qsort nameLt
+      for g in rr.graphs do
+        for m in sc.modules do
+          let some there := g.imports[m]? | continue
+          let here := inWorkspace ((cur.2.1[m]?).getD #[])
+          let there := inWorkspace there
+          unless here == there do
+            let says (xs : Array Name) := if xs.isEmpty then "nothing" else ", ".intercalate (xs.toList.map toString)
+            throw <| IO.userError s!"the `--roots-graph` {g.path} is not CI's graph of this tree: {m} imports \
+              {says there} there, and {says here} in its header"
       pure (cur.1, cur.2.1, cur.2.2.map (·.name))
   -- The scope (`--scope`, with the targets given, or the roots): every build and the build graph are its closure.
   -- Without it, the whole local graph of the workspace
@@ -2677,10 +2699,8 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   let mut rootsOutJson : Array Json := #[]
   let mut rootsOpaque : Std.HashMap String Nat := {}
   if let (some sc, some rr) := (scope?, roots?) then
-    let mut libMods : Array (Name × Name × Array Name) := #[]
-    for pkg in ws.packages do
-      for lib in pkg.leanLibs do
-        libMods := libMods.push (pkg.baseName, lib.name, (← lib.getModuleArray).map (·.name))
+    -- A root is a module, never a library build, so no library counts as an importer outside the closure: its
+    -- modules that import `e` are listed themselves, and a module's own library would list every edited module
     for d in opaqueDependents ws sc custom do
       rootsOpaque := rootsOpaque.insert d.kind ((rootsOpaque[d.kind]?).getD 0 + 1)
     for e in editedReport do
@@ -2698,12 +2718,12 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         { kind := "module", display := s!"{m} (generated, its imports unknown)",
           id := [("module", nameJson m), ("unread", .bool true)] }
       let deps : Array Dependent :=
-        (if sc.modules.contains e then outsideDependents ws sc libMods #[] {} e ups else #[]) ++ unreadOut.map unreadDep
-      let held := rr.graphs.any (·.names.contains e)
+        (if sc.modules.contains e then outsideDependents ws sc #[] #[] {} e ups else #[]) ++ unreadOut.map unreadDep
+      let held := rr.graphs.any (·.holds e)
       let mut ciOut : Array (Name × FilePath) := #[]
       let mut ciSeen : Std.HashSet Name := {}
       for g in rr.graphs do
-        for m in (g.importersOf e).toArray.qsort nameLt do
+        for m in ((g.importersOf e).toArray.filter (!sc.modules.contains ·)).qsort nameLt do
           unless sc.modules.contains m || ciSeen.contains m do
             ciSeen := ciSeen.insert m
             ciOut := ciOut.push (m, g.path)
