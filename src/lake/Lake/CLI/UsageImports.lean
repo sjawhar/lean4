@@ -1587,12 +1587,17 @@ def treeDigest (s : Snapshot) : String :=
 the kind of the file and its rule (`moduleFiles`), and each module's files by kind; the files `verify` never compares,
 which hold times: each package's stamp stores (`Module.sourceStampFile`) and the workspace's module-times record
 (`Lake.ModuleTimes`); and the traces Lake writes for its own targets, by path: each module's, those beside a module's
-files, and those beside the root package's executables and libraries, which a snapshot reads by their logs. -/
+files, and those beside the root package's executables and libraries, which a snapshot reads by their logs; and each
+binary of a root-package library (its static, static-export and shared library, which Lake links from its modules'
+objects), with the library's modules (its globs'; `verify` adds the root package's modules they import, which Lake
+links too): built from their `.c`, it and the files Lake writes beside it (`diffSnapshots`) are not compared in a
+round that edits one of them, as their `.c.o` are not (`Rule.derived`). -/
 structure Owners where
   files : Std.HashMap String (Name × String × Rule) := {}
   byModule : Std.HashMap Name (Array (String × String × Rule)) := {}
   skipped : Std.HashSet String := {}
   traces : Std.HashSet String := {}
+  libs : Std.HashMap String (Array Name) := {}
 
 def Owners.of (canon : FilePath → IO String) (ws : Workspace) (mods : Array Module) : IO Owners := do
   let mut files : Std.HashMap String (Name × String × Rule) := {}
@@ -1609,16 +1614,20 @@ def Owners.of (canon : FilePath → IO String) (ws : Workspace) (mods : Array Mo
     byModule := byModule.insert m.name own
   for exe in ws.root.leanExes do
     traces := traces.insert ((← canon exe.file) ++ ".trace")
+  let mut libs : Std.HashMap String (Array Name) := {}
   for lib in ws.root.leanLibs do
+    let names := (← lib.getModuleArray).map (·.name)
     for f in #[lib.staticLibFile, lib.staticExportLibFile, lib.sharedLibFile] do
-      traces := traces.insert ((← canon f) ++ ".trace")
+      let c ← canon f
+      traces := traces.insert (c ++ ".trace")
+      libs := libs.insert c names
   let mut skipped : Std.HashSet String := {}
   for pkg in ws.packages do
     for f in #["source.stamps", "outputs.stamps"] do
       skipped := skipped.insert (← canon (pkg.buildDir / f))
   for f in #[moduleTimesFileName, ⟨legacyModuleTimesFileName⟩] do
     skipped := skipped.insert (← canon (ws.lakeDir / f))
-  return { files, byModule, skipped, traces }
+  return { files, byModule, skipped, traces, libs }
 
 /-- The differences between two snapshots: each module whose files differ, with the kinds of those files (`missing` for
 an `.olean` of the first that the second lacks; `log` for a trace whose digest is of its message log in both snapshots,
@@ -1637,7 +1646,9 @@ def Diff.json (d : Diff) : Array Json :=
 
 /-- The differences of snapshot `b` from snapshot `a`, over every path of either but those of `ignore`, the stamp
 stores, and the hashes Lake writes beside a module's files: a module's file by its rule, where the modules of `edited`
-are those whose source the edit changed, and `sameHeader m k` compares a `header` file of kind `k` of module `m`. -/
+are those whose source the edit changed, and `sameHeader m k` compares a `header` file of kind `k` of module `m`; a
+library's binary, and each file Lake writes beside it (its `.hash`, its link's response file `.rsp`, its `.trace`), as
+derived from its modules' `.c` (not compared when `edited` holds one of them). -/
 def diffSnapshots (a b : Snapshot) (o : Owners) (root : String) (edited : Array Name)
     (ignore : Std.HashSet String) (sameHeader : Name → String → IO Bool) : IO Diff := do
   let mut paths : Array String := #[]
@@ -1665,8 +1676,12 @@ def diffSnapshots (a b : Snapshot) (o : Owners) (root : String) (edited : Array 
           else if k == "log" && !(a.logs.contains p && b.logs.contains p) then "trace" else k
         mods := mods.insert m (((mods[m]?).getD #[]).push label)
     | none =>
-      unless p.endsWith ".hash" && o.files.contains (p.take (p.length - 5)).copy do
-        files := files.push (relTo root p)
+      if p.endsWith ".hash" && o.files.contains (p.take (p.length - 5)).copy then continue
+      let lib? := o.libs.fold (init := (none : Option (Array Name))) fun acc l ms =>
+        if acc.isNone && (p == l || p.startsWith (l ++ ".")) then some ms else acc
+      if let some ms := lib? then
+        if edited.any ms.contains then continue
+      files := files.push (relTo root p)
   let kinds := #["missing", "olean", "ilean", "c", "olean.private", "olean.server", "ir", "ir.sig", "log", "trace",
     "usage", "resolved", "usekey", "usepack", "c.o.export", "c.o.noexport", "bc", "bc.o", "dynlib"]
   let rank (k : String) : Nat := (kinds.findIdx? (· == k)).getD kinds.size
@@ -3289,19 +3304,38 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       throw <| IO.userError s!"the compile of {m} in {when} ran in another environment than in the baseline: \
         the variable {k} differs"
   let owners0 ← Owners.of canon ws mods
-  let owners := { owners0 with skipped := own.fold (·.insert ·) owners0.skipped }
+  -- A library's binary links the objects of its modules and of the root package's modules they import (Lake's
+  -- `recCollectLocalModules`): each of those owns it
+  let rootMods : Std.HashSet Name :=
+    mods.foldl (fun s m => if m.pkg.baseName == ws.root.baseName then s.insert m.name else s) {}
+  let linked (roots : Array Name) : Array Name :=
+    let all := roots.foldl (fun s r => (closureOf r).fold (fun s m => s.insert m) (s.insert r)) ({} : Std.HashSet Name)
+    all.toArray.filter rootMods.contains
+  let owners := { owners0 with skipped := own.fold (·.insert ·) owners0.skipped,
+                               libs := owners0.libs.map fun _ roots => linked roots }
   let ignore : Std.HashSet String := editedAll.foldl (fun s m => s.insert (canonSrc m)) {}
   let ownedPath (m : Name) (k : String) : String :=
     ((((owners.byModule[m]?).getD #[]).find? (·.1 == k)).map (·.2.1)).getD ""
   let sameHeader (m : Name) (k : String) : IO Bool := sameButHeader m k (tmp / "base" / s!"{m}.{k}") (fileOf m k) tmp
   let noHeader (_ : Name) (_ : String) : IO Bool := pure false
+  -- Each row's removed imports, of its plain removals and of its replacement
+  let removedOf : Std.HashMap Name (Array Name) := rows.foldl (init := {}) fun acc r =>
+    acc.insert r.name (r.remove ++ ((r.replace.map (·.1)).getD #[]))
   -- Of the modules that differ, those none of whose closure differs: each blames itself, when it is one of the
-  -- candidates, else the candidates of its closure; a module outside the build graph blames none
-  let blame (differ : Array (Name × Array String)) (candidates : Array Name) :
+  -- candidates, else the candidates of its closure; a module outside the build graph blames none. A module that a
+  -- build exiting 0 (`built`) left without its `.olean` (`missing`) was not built at all: an edit took it out of what
+  -- the build reaches, so it blames the candidates whose removed imports are it or import it, the edits that cut
+  -- that reach (nlk7v order 2: an umbrella's unread import was the only path from CI's roots to each of 18 modules)
+  let blame (differ : Array (Name × Array String)) (candidates : Array Name) (built : Bool) :
       Array (Name × Array String × Array Name) :=
     let differing := differ.map (·.1)
     differ.map fun (d, ks) =>
-      if !graph.contains d then (d, ks, #[])
+      let cut := if built && ks.contains "missing" then
+          let ups := (importersUp importers d).insert d
+          candidates.filter fun r => ((removedOf[r]?).getD #[]).any ups.contains
+        else #[]
+      if !cut.isEmpty then (d, ks, cut)
+      else if !graph.contains d then (d, ks, #[])
       else
         let cl := closureOf d
         if differing.any fun e => e != d && cl.contains e then (d, ks, #[])
@@ -3529,7 +3563,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         -- The modules of the build graph that differ blame the group's candidates of their closure (`blame`); what
         -- no candidate is named for (a file no module owns, a module outside the graph, a failed build with nothing
         -- that differs) splits the group in halves, each tried on its own, down to a single candidate, which it drops
-        let blamed := blame d.modules group
+        let blamed := blame d.modules group (rc == 0)
         let mut drop := blamed.foldl (init := #[]) fun acc (_, _, bs) => bs.foldl (init := acc) fun acc b =>
           if acc.contains b then acc else acc.push b
         let blamedFiles := d.files.map (·, if drop.isEmpty then group else #[])
@@ -3539,7 +3573,10 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           else split := true
         for x in drop do
           let reason := match blamed.find? fun (_, _, bs) => bs.contains x with
-            | some (m, ks, _) => s!"round {n}: the outputs of {m} differ ({", ".intercalate ks.toList})"
+            | some (m, ks, _) =>
+              if rc == 0 && ks.contains "missing" && x != m && !(closureOf m).contains x then
+                s!"round {n}: {m} is no longer built: an import {x} removes is {m} or imports it"
+              else s!"round {n}: the outputs of {m} differ ({", ".intercalate ks.toList})"
             | none => match d.files[0]?, d.modules[0]? with
               | some p, _ => s!"round {n}: the file {p} differs"
               | none, some (m, ks) => s!"round {n}: the outputs of {m} differ ({", ".intercalate ks.toList})"

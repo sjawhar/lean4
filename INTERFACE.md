@@ -1,9 +1,16 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 27, 2026-12-23.
+Revision 28, 2026-12-23.
 
 Changes:
 
+- Revision 28 (the whole run's verify, Job `usage-imports-f0imports-nlk7v` order 2, verified no proposal): a
+  root-package library's static and shared libraries, with the files Lake writes beside them (`.hash`, `.rsp`), belong
+  to the modules Lake links into them, and are not compared in a round that edits one of them, as those modules'
+  objects are not (step 4; they differed in every round, and split 8,027 candidates down to the round cap); and a
+  module that a build exiting 0 did not build blames first the candidates that removed an import that is it or imports
+  it, which took it out of the build (step 8; 18 modules each reached from CI's roots only through an umbrella's import
+  that a proposal removed).
 - Revision 27 (SpeedLead's quality review and final gate on 1664ecc4: B1, B2, S1 to S7, and item 4 of the 56k
   section): Revision 26's rule no longer certifies a part of a group: when it makes a verified proposal invalid, the
   others verified with it go back to the rounds without it, a new pass, and the restored build runs again after them,
@@ -592,7 +599,10 @@ verified (exit 2, naming the module, before anything is written).
      (`lean_object* initialize_…(uint8_t builtin);`, and `res = initialize_…(builtin);` with the two lines that follow
      it);
    - an edited module's `.c.o.export`, `.c.o.noexport`, `.bc`, `.bc.o` and shared library, which Lake builds from its
-     `.c`, are not compared: its `.c` is;
+     `.c`, are not compared: its `.c` is; nor is the static, static-export or shared library of a root-package library,
+     or a file Lake writes beside it (its `.hash`, its link's response file `.rsp`), which Lake links from the objects
+     of the library's modules and of the root package's modules they import, when the edit changed one of those
+     modules (the build of the original sources compares them);
    - `.ir.trace`, `.setup.json`, `.irsetup.json` and `.ltar`, Lake's bookkeeping of a module's build, which follows
      from the files compared, are never compared;
    - every other file of a module (`.olean.private`, `.olean.server`, `.ir`, `.ir.sig`, the trace's `log`, the usage
@@ -600,8 +610,8 @@ verified (exit 2, naming the module, before anything is written).
 
    A module whose `.olean` the second build lacks differs (`missing`). A trace differs as `log` only when both snapshots
    read it as JSON with a `log` field, so that its messages alone differ; a trace missing from either, or not such JSON
-   in either, differs as `trace`. Every other file of the workspace (an executable, a library archive, a custom
-   target's output, a file a compile wrote) is compared byte for byte.
+   in either, differs as `trace`. Every other file of the workspace (an executable, a custom target's output, a file a
+   compile wrote) is compared byte for byte.
 5. The baseline, built twice. Before any build, a source a proposal edits must have one name: one that has more than
    one link, or the same device and inode as another source of the build graph, refuses the run (exit 2), since a
    checkout has a file for each name and edits that one file merges would certify a tree nobody gets. The original
@@ -636,11 +646,14 @@ verified (exit 2, naming the module, before anything is written).
    candidates. Otherwise, of the modules of the build graph that differ, those none of whose closure differs are
    blamed on the group: such a module, when it is a candidate of the group, drops its own proposal; else every
    candidate of the group in its closure (by the build graph) drops its proposal; and the group is tried again without
-   them. When nothing names a candidate of the group (a file no module owns differs, such as an executable or a custom
-   target's output, or a module outside the build graph, or the build failed with nothing that differs), the group is
-   split in halves, each tried on its own in turn, down to a single candidate, which is then dropped. So one proposal
-   that changes an executable costs about log2 of the group's size rounds, and the others in its group verify. Each
-   round that does not pass drops, invalidates or splits, and groups only shrink, so the rounds end.
+   them. A module that a build exiting 0 did not build at all (`missing`) was taken out of what the build reaches: it
+   blames first the candidates of the group one of whose removed imports is the module or imports it ("M is no longer
+   built: an import R removes is M or imports it"), as a root package's umbrella that was the only path from the
+   targets to M. When nothing names a candidate of the group (a file no module owns differs, such as an executable or
+   a custom target's output, or a module outside the build graph, or the build failed with nothing that differs), the
+   group is split in halves, each tried on its own in turn, down to a single candidate, which is then dropped. So one
+   proposal that changes an executable costs about log2 of the group's size rounds, and the others in its group
+   verify. Each round that does not pass drops, invalidates or splits, and groups only shrink, so the rounds end.
 9. Plain removals first. The first phase tries each row's `remove`. When its queue is empty, the second phase tries,
    on top of the plain removals verified, each `replace` of a row whose plain removals were not dropped or invalid; a
    failing replacement is dropped, its module keeps its plain removals, and only replacements are blamed in these
