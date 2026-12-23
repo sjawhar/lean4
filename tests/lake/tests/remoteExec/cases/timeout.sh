@@ -11,7 +11,7 @@ export LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_CAS="$GROUP_CAS"
 unset LAKE_REMOTE_EXEC_TIMEOUT LAKE_ARTIFACT_CACHE
 
 # fake_log NAME: the next builds log to a new fake log, $TW/NAME.fake.log
-fake_log() { export FAKE_LOG="$TW/$1.fake.log"; rm -f "$FAKE_LOG" "$FAKE_LOG.actions"; }
+fake_log() { export FAKE_LOG="$TW/$1.fake.log"; rm -f "$FAKE_LOG" "$FAKE_LOG.actions" "$FAKE_LOG.sent"; }
 # target_timeouts [TARGET]: the `timeoutSecs` values of the `run` requests (of TARGET) in the fake's log, sorted,
 # each once
 target_timeouts() {

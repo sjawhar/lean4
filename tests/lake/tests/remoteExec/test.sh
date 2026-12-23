@@ -143,7 +143,7 @@ enter() {
 # logs NAME: the next builds log to the new files $GW/NAME.fake.log (the fake's) and $GW/NAME.jsonl (Lake's lines)
 logs() {
   export FAKE_LOG="$GW/$1.fake.log" LAKE_REMOTE_EXEC_LOG="$GW/$1.jsonl"
-  rm -f "$FAKE_LOG" "$FAKE_LOG.actions" "$LAKE_REMOTE_EXEC_LOG"
+  rm -f "$FAKE_LOG" "$FAKE_LOG.actions" "$FAKE_LOG.sent" "$LAKE_REMOTE_EXEC_LOG"
 }
 # native_lines LOG: the lines of LAKE_REMOTE_EXEC_LOG file LOG whose kind is not `lean`, each `TARGET=RESULT`, sorted
 native_lines() {
@@ -193,7 +193,9 @@ test_cmd grep -xF "lake: retries: 0" "$WORK/remote/produced.out"
 match_text "c says hi" "$WORK/remote/produced.out"
 test_cmd_eq 5 count_method run
 test_cmd same_outputs "$WORK/remote"
-no_match_text "$WORK" "$FAKE_LOG.actions"
+# No request names a path of this machine, in an inline file (`setup.json`) either
+test_exp -s "$FAKE_LOG.sent"
+no_match_text "$WORK" "$FAKE_LOG.sent"
 
 # The same modules from another directory are the same actions, and the service's cache serves them.
 # Lake ends the bridge that carried the build's requests by closing its input, not by killing it, so

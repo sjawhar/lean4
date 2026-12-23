@@ -160,11 +160,14 @@ row_N3() (
   test_exp ! -s "$NW/N3.cc.log"
 )
 
-# N4: the actions name no path of this machine: N1's actions, the native ones among them, do not hold $WORK
+# N4: the requests name no path of this machine: N1's requests, the native ones among them and the response files
+# that carry the links' arguments, do not hold $WORK
 row_N4() (
   build_N1
-  match_text "\"argv\": [\"$LAKE_REMOTE_EXEC_CC\"," "$NW/N1.fake.log.actions"
-  no_match_text "$WORK" "$NW/N1.fake.log.actions"
+  match_text "\"argv\": [\"$LAKE_REMOTE_EXEC_CC\"," "$NW/N1.fake.log.sent"
+  # with the links' response files: the argument `-L <sysroot>/lib/lean` on its line, as JSON writes it
+  match_text '\"-L\"\n\"'"$LAKE_REMOTE_EXEC_SYSROOT"'/lib/lean\"' "$NW/N1.fake.log.sent"
+  no_match_text "$WORK" "$NW/N1.fake.log.sent"
 )
 
 # N5: N1's tree built again replays every job: each native line is `local-cache` with N1's record, and no request

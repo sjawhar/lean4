@@ -44,7 +44,12 @@ Knobs, all through the environment:
                       "pid": …}`; `<FAKE_LOG>.actions` takes the action of each `run` that gets one:
                       the fields of its key, each input as `[rel, digest, executable]`. It names no
                       path of this machine, so a test can check that the action a client sends is the
-                      same on every machine
+                      same on every machine. An inline file is there by its digest alone, so
+                      `<FAKE_LOG>.sent` takes what each such `run` hands the service: its params, each
+                      input as `[rel, digest, executable]`, each inline file with its contents, and no
+                      `path` (of an input, an inline file or an input directory: a file of this
+                      machine, which the client reads), so that a test can check that no request
+                      names a path of this machine
   FAKE_UNREACHABLE    `1`: `hello` answers `reachable: false`, as a build service that does not answer
   FAKE_UNREACHABLE_LATER  a file counting connections: `hello` answers `reachable: false` on every
                       connection after the first, as a service that stops answering mid-build
@@ -517,16 +522,21 @@ def inline_files(p):
 
 
 def action_key(p, files=None):
-    """The key of `p`'s action in the action cache: the SHA-256 of the line it logs to FAKE_LOG.actions."""
+    """The key of `p`'s action in the action cache: the SHA-256 of the line it logs to FAKE_LOG.actions. What the
+    request hands the service goes to FAKE_LOG.sent."""
     act = {k: p.get(k) for k in ("argv", "env", "outputs", "platform", "workingDirectory")}
     act["timeoutSecs"] = p.get("timeoutSecs", DEFAULT_TIMEOUT_S)
-    inputs = [[i["rel"], file_digest(i["path"]) if i.get("path") else i["digest"], executable(i)]
-              for i in p["inputs"]]
-    inputs.extend([rel, bytes_digest(data), x] for rel, data, x in (inline_files(p) if files is None else files))
+    taken = [[i["rel"], file_digest(i["path"]) if i.get("path") else i["digest"], executable(i)]
+             for i in p["inputs"]]
+    inputs = taken + [[rel, bytes_digest(data), x] for rel, data, x in (inline_files(p) if files is None else files)]
     inputs.sort()
     act["inputs"] = inputs
     line = json.dumps(act, sort_keys=True)
     append_line(LOG and LOG + ".actions", line)
+    # An input as its triple; an inline file or input directory without its `path`, a file of this machine
+    unpathed = {k: [{f: v for f, v in e.items() if f != "path"} for e in p[k]]
+                for k in ("files", "inputDirs") if k in p}
+    append(LOG and LOG + ".sent", dict(p, inputs=taken, **unpathed))
     return hashlib.sha256(line.encode()).hexdigest()
 
 

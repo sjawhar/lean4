@@ -483,6 +483,27 @@ def inline_input_key():
               [[rel, digest_of(data), False]], [[rel, digest_of(data), False]], [[rel, digest_of(data), True]],
               [[rel, digest_of(data), True]], [[rel, digest_of(changed), False]]], json.dumps(acts))
 
+# --- FAKE_LOG.sent: what each run hands the service, an inline file with its contents, which FAKE_LOG.actions has by
+# its digest alone, and no path of this machine
+@case
+def sent_log():
+    path = os.path.join(work, "sent.txt")
+    with open(path, "w") as f: f.write("by path\n")
+    files = [{"rel": "args.rsp", "contents": f'"-L{work}/lib"\n', "path": os.path.join(work, "args.rsp")}]
+    log = os.path.join(work, "sent.log")
+    b = greeted(FAKE_LOG=log)
+    r = result(b.call("run", sh("cat in.txt args.rsp > out/out.txt", inputs=[{"rel": "in.txt", "path": path}],
+                                 files=files, outputs=["out/out.txt"])))
+    b.close()
+    with open(log + ".actions") as f: acts = [json.loads(line) for line in f]
+    with open(log + ".sent") as f: sent = [json.loads(line) for line in f]
+    check("FAKE_LOG.actions has an inline file by its digest alone",
+          r["exitCode"] == 0 and len(acts) == 1 and work not in json.dumps(acts), json.dumps(acts))
+    check("FAKE_LOG.sent holds the run's params, its input as the triple, its inline file with its contents, no path",
+          len(sent) == 1 and sent[0]["argv"] == ["/bin/sh", "-c", "cat in.txt args.rsp > out/out.txt"]
+          and sent[0]["mnemonic"] == "SelfTest" and sent[0]["inputs"] == [["in.txt", digest_of(path), False]]
+          and sent[0]["files"] == [{"rel": "args.rsp", "contents": f'"-L{work}/lib"\n'}], json.dumps(sent))
+
 
 def wait_for_mark(b, path):
     """Wait for a barrier marker, unless the bridge answers first."""
