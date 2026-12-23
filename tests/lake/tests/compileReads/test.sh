@@ -8,8 +8,9 @@
 # the rows whose observation no key determines (metadata, real path, listing) must fail; with one that tests a
 # spelling's raw prefix only (`LEAN_READ_RECORD_PLANT=prefix`), the rows whose spelling begins under the toolchain and
 # whose path is not the toolchain's (`..`, a link) must fail.
-# `reuse.lean` checks that a removal whose inode came back as the compile's own allocation gives no key. `CASES`, if
-# set, names the driver's rows to run, as its arguments do (without the planted controls).
+# `reuse.lean` checks that a removal whose inode came back as the compile's own allocation gives no key, and
+# `recorded.lean` that a record saying its observations were not recorded is not a key. `CASES`, if set, names the
+# driver's rows to run, as its arguments do (without the planted controls).
 source ../common.sh
 
 if [ -n "${CASES:-}" ]; then set -- $CASES; fi
@@ -26,6 +27,7 @@ mkdir -p work-roots
 failed=0
 (cd work-roots && test_out "ok" env lean ../roots.lean) || failed=1
 (cd work-roots && test_out "ok" env lean ../reuse.lean) || failed=1
+(cd work-roots && test_out "ok" env lean ../recorded.lean) || failed=1
 python3 driver.py "$@" || failed=1
 if [ $# -eq 0 ]; then
   controls=("toolchain tc-metadata-plain tc-realpath-plain tc-listing-plain" "prefix tc-dotdot-plain tc-symlink-plain")
