@@ -140,7 +140,9 @@ def recordedReadSites : Array String := #[
   "simprocs.getMatchWithExtra",
   -- instances: a class's lookup, its unification query and the entries it returns, by synthesis and by the reader for
   -- code outside synthesis
-  "inst.getInstances", "inst.getGlobalInstancesByKey"]
+  "inst.getInstances", "inst.getGlobalInstancesByKey",
+  -- grind: each theorem of a grind set its E-matching activates, noted for the writer's own check (in memory only)
+  "grind.activate"]
 
 scoped instance : Inhabited TreeKind := ⟨.strict⟩
 scoped instance : BEq TreeKind := ⟨fun a b => a.toNat == b.toNat⟩
