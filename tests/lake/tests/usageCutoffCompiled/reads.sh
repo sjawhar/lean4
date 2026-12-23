@@ -1232,24 +1232,47 @@ EOF
 rd_dotted_backtrack_s1() { rd_add_g; }
 rd_dotted_backtrack_c_check() { rd_kept; }
 
-# Saving a snapshot must preserve the deferred closure, not force discarded suggestion lookups. The snapshot files
-# exist before the first build, so the compile's writes to them (`B.snap` from C++, through a temporary file renamed
-# over it, and `B.snap.deps` through `IO.FS.writeFile`) observe nothing of them, and its key holds (LINUX-2693, layer 1).
+# Saving a snapshot must preserve the deferred closure, not force discarded suggestion lookups. `--incr-save` writes
+# the snapshot (`B.snap` from C++, through a temporary file renamed over it, and `B.snap.deps` through
+# `IO.FS.writeFile`) at the fixed names its command line gives, and no scratch rule covers a fixed name in the
+# package's directory (only the compile's stage directory, a random name, or a name in a directory the compile made:
+# `Lake.ModuleReads.classify`), so those writes give T.B no key, whether or not the files existed before
+# (`rd_dotted_snapshot_new` checks that), and its keep cannot show the property (LINUX-2693, blocking finding 8). The
+# check instead compiles `T/B.lean` twice through `lake env lean` into a directory of its own, without and with
+# `--incr-save`, and requires the same usage record from both: a lookup that the save forced is a read of `T.A`'s
+# names that only the second would hold.
 rd_snapshot_lib() { printf '[[lean_lib]]\nname = "T.B"\nmoreLeanArgs = ["--incr-save=B.snap"]\n' >> lakefile.toml; }
 rd_snapshot_show() {
   echo "${PWD##*/}: B.snap files:"; ls -la B.snap* 2>&1 | sed 's/^/  /'
   for i in 0 1; do echo "${PWD##*/}: T.B in the build of state $i:"; grep 'T\.B' "$(rd_log $i)" | sed 's/^/  /'; done
   false
 }
-rd_dotted_snapshot_s0() { rd_dotted_backtrack_s0; rd_snapshot_lib; : > B.snap; : > B.snap.deps; }
-rd_dotted_snapshot_s1() { rd_add_g; }
-rd_dotted_snapshot_c_check() {
-  test -s B.snap && ! grep -q "T.B: its compile observed" "$(rd_log 0)" && rd_kept || rd_snapshot_show
+# rd_snapshot_reads_same [EXTRA]: T.B's usage record is the same with the snapshot's save as without it; with EXTRA,
+# a line appended to `T/B.lean` for the second compile only (the check's control: a read the first does not make)
+rd_snapshot_reads_same() {
+  local d rc=0
+  d=$(mktemp -d)
+  cp T/B.lean "$d/B.lean.orig"
+  "$LAKE" env lean -o "$d/B.olean" --usage="$d/B.usage" T/B.lean > "$d/plain.out" 2>&1 &&
+    mv "$d/B.usage" "$d/plain.usage" && rm -f "$d/B.olean" &&
+    { if [ -n "${1:-}" ]; then printf '%s\n' "$1" >> T/B.lean; fi; } &&
+    "$LAKE" env lean -o "$d/B.olean" --usage="$d/B.usage" --incr-save="$d/B.snap" T/B.lean > "$d/snap.out" 2>&1 &&
+    test -s "$d/B.snap" && test -s "$d/plain.usage" && cmp "$d/plain.usage" "$d/B.usage" || rc=1
+  cp "$d/B.lean.orig" T/B.lean
+  if [ $rc != 0 ]; then
+    echo "${PWD##*/}: the usage records of T.B without and with --incr-save differ, or a compile failed:"
+    ls -la "$d" | sed 's/^/  /'; cat "$d/plain.out" "$d/snap.out" 2>/dev/null | sed 's/^/  /'
+  fi
+  rm -rf "$d"
+  return $rc
 }
-# Without them, the first build creates `B.snap` and `B.snap.deps` at fixed names in the package's directory, whose
-# success observed those names' absence, which the key does not determine: the module gets no key, the build names
-# one of them (`B.snap` where the runtime records the snapshot's save, else `B.snap.deps`), and the next build compiles
-# it again.
+rd_dotted_snapshot_s0() { rd_dotted_backtrack_s0; rd_snapshot_lib; }
+rd_dotted_snapshot_s1() { rd_add_g; }
+rd_dotted_snapshot_c_check() { test -s B.snap && rd_snapshot_reads_same || rd_snapshot_show; }
+# The snapshot's writes themselves: the first build creates `B.snap` and `B.snap.deps` at fixed names in the
+# package's directory, whose success observed what was at those names, which the key does not determine: the module
+# gets no key, the build names one of them as a `create`, and the next build compiles it again. (A write over a file
+# that exists gives no key either: `compileReads`' nokey-write-existing and nokey-append-existing.)
 rd_dotted_snapshot_new_s0() { rd_dotted_backtrack_s0; rd_snapshot_lib; }
 rd_dotted_snapshot_new_s1() { rd_add_g; }
 rd_dotted_snapshot_new_c_check() {
