@@ -25,11 +25,13 @@ scratch, and any other leaves the module with no key.
 
 Each entry is one distinct (spelling, operation, device, inode), with the phases that made it merged: the path as the
 primitive got it, made absolute against the working directory; the operation: `open` (`IO.FS.Handle.mk` for reading),
-`exists` (`System.FilePath.pathExists`, `isDir`, and the program's own file for `IO.appPath` and
-`Std.Internal.UV.System.exePath`, which for `lean` is a file of the toolchain), `metadata`, `lstat` (`symlinkMetadata`),
-`realpath`, `samefile` (`isSameFile`, one entry per path), `readdir`, `exec` (the program `IO.Process.spawn` runs; each
-`PATH` candidate it rejected is a failed `exists`), `mmap` (`CompactedRegion.read`, which reads `.olean` files), `digest`
-(`Lean.ModuleUsage.fileDigest`, `fileDigestStamped`, `readFileStamped`), `stamp` (`fileStamp`, `fileMode`), `statfs`
+`exists` (`System.FilePath.existsKind`, which returns only whether the object exists and its kind, as `pathExists` and
+`isDir` ask, and the program's own file for `IO.appPath` and `Std.Internal.UV.System.exePath`, which for `lean` is a
+file of the toolchain), `metadata`, `lstat` (`symlinkMetadata`), `realpath`, `samefile` (`isSameFile`, one entry per
+path), `readdir`, `exec` (the program `IO.Process.spawn` runs; each `PATH` candidate it rejected is a failed `exists`),
+`mmap` (`CompactedRegion.read`, which reads `.olean` files), `digest`
+(`Lean.ModuleUsage.fileDigest`, `fileDigestStamped`, `readFileStamped`), `stamp` (`fileStamp`, `fileMode`, and
+`fileDigestStamped` and `readFileStamped`, which return the file's stamp beside its digest or bytes), `statfs`
 (`stampsFine`), `dlopen` (`Lean.loadDynlib`, `loadPlugin`), `create` (an allocation at a fixed name: a write-mode open,
 `IO.FS.createDir`, `Lean.saveModuleData` of the temporary file it writes and of the name it renames it to; a write, an
 append or a save over a name that holds an object allocates nothing), `mktemp` (an allocation at a random name:

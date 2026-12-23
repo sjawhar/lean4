@@ -135,8 +135,8 @@ KEPT (stale); a keyed row's second build, after an edit that changes nothing it 
   nokey-digeststamped, nokey-readstamped   `Lean.ModuleUsage.fileDigestStamped` and `readFileStamped` of
                   `data/sel.txt`, declared, which return its stamp (device, inode, size, times) with its bytes' digest
                   or its bytes; the change moves the file's modification time only
-  nokey-existsmetadata   the modification time of `data/sel.txt`, declared, through `System.FilePath.existsMetadata`;
-                  the change moves it
+  existskind      the kind of `data/sel.txt`, declared, through `System.FilePath.existsKind` (an `exists`, which returns
+                  only that): KEPT; the change moves the file's modification time, which no `exists` returns
   nokey-trylock   `IO.FS.Handle.tryLock` of a handle of `data/sel.txt`, declared, which tells whether another process
                   holds a lock on it; nothing changes
 and three held rows, built twice with nothing changed: `renamed`, which lists a directory it made with
@@ -549,9 +549,9 @@ RULE = {
                             '    pure (toString d.hi)', True),
     "nokey-readstamped": ('do\n    let b := (← Lean.ModuleUsage.readFileStamped "data/sel.txt").1\n'
                           '    pure (toString b.size)', True),
-    # The modification time of `data/sel.txt`, declared, through `existsMetadata`, which the record holds as an
-    # `exists`; the change moves it
-    "nokey-existsmetadata": ('pure (toString (← System.FilePath.existsMetadata "data/sel.txt").modified.sec)', True),
+    # The kind of `data/sel.txt`, declared, through `existsKind`, which the record holds as an `exists`: the change
+    # moves its modification time, which `existsKind` does not return
+    "existskind": ('pure (toString ((← System.FilePath.existsKind "data/sel.txt") == .file))', True),
     # Whether another process holds a lock on `data/sel.txt`, declared (`tryLock`); nothing changes
     "nokey-trylock": ('do\n    let h ← IO.FS.Handle.mk "data/sel.txt" .read\n    let got ← h.tryLock\n'
                       '    discard <| h.readToEnd\n    pure (toString got)', True),
@@ -602,7 +602,7 @@ TC_REAL = ("tc-apppath",)
 # The toolchain rows whose observation the record keeps; it leaves out the others'
 TC_KEEP = ("tc-metadata", "tc-realpath", "tc-listing", "tc-dotdot", "tc-symlink")
 KEYED_RULES = ("keyed-control", "scratch-keep", "scratchdir-keep", "tc-exists", "tc-open", "tc-mmap", "tc-dlopen",
-               "tc-exec", "tc-symlink", "tc-apppath")
+               "tc-exec", "tc-symlink", "tc-apppath", "existskind")
 # The part of the observed path that a no-key row's warning must name
 RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadata": "data/other.txt",
              "nokey-realpath": "data/link", "nokey-listing": "/data'", "nokey-create": "data/made.txt",
@@ -614,7 +614,7 @@ RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadat
              "nokey-append-existing": "data/out.txt' (create)", "nokey-chmod": "data/flag' (chmod)",
              "nokey-chdir": "data/d' (chdir)", "nokey-uvchdir": "data/d' (chdir)",
              "nokey-system": "constrainedMemory' (system)", "nokey-digeststamped": "data/sel.txt' (stamp)",
-             "nokey-readstamped": "data/sel.txt' (stamp)", "nokey-existsmetadata": "data/sel.txt'",
+             "nokey-readstamped": "data/sel.txt' (stamp)",
              "nokey-trylock": "data/sel.txt' (open)"}
 # The rows whose compile removes or moves what the change made: the change is made again before the fresh tree is copied
 DESTRUCTIVE_RULES = ("nokey-remove", "nokey-rename", "nokey-link", "nokey-rmdir", "nokey-remove-reuse")
@@ -688,8 +688,10 @@ def names_path(label, part):
 
 def rule_change(name, t):
     """The change between a rule row's two builds: only the path the row observes (`RULE`), or, for a keyed row, a
-    file it does not read."""
-    if name in ("nokey-read", "nokey-metadata", "tc-dotdot") or name in KEYED_RULES:
+    file it does not read (`existskind`: what an `exists` of the file it observes does not return)."""
+    if name == "existskind":
+        os.utime(t / "data/sel.txt", (1000000000, 1000000000))
+    elif name in ("nokey-read", "nokey-metadata", "tc-dotdot") or name in KEYED_RULES:
         put(t / "data/other.txt", "bb\n")
     elif name == "nokey-tmp":
         (GATES / f"tmp-{t.name}.txt").write_text("b\n")
@@ -714,7 +716,7 @@ def rule_change(name, t):
         put(t / "data/flag", "x")
     elif name in ("nokey-chdir", "nokey-uvchdir"):
         (t / "data/d").mkdir(exist_ok=True)
-    elif name in ("nokey-digeststamped", "nokey-readstamped", "nokey-existsmetadata"):
+    elif name in ("nokey-digeststamped", "nokey-readstamped"):
         os.utime(t / "data/sel.txt", (1000000000, 1000000000))
 
 

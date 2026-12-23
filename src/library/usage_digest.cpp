@@ -879,6 +879,9 @@ extern "C" LEAN_EXPORT obj_res lean_usage_file_digest_stamped(b_obj_arg path) {
     if (f == nullptr) return err;
     object * stamp = mk_option_none();
 #if !defined(LEAN_WINDOWS)
+    // The result holds the file's stamp (device, inode, size, times, kind), which no key determines: a `stamp` of it,
+    // beside the `digest` of the bytes it read
+    lean_io_record_fd(string_cstr(path), "stamp", fileno(f), 0);
     struct timespec start;
     struct stat st;
     uint64_t before[stamp_fields];
@@ -923,6 +926,8 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_file_stamped(b_obj_arg path) {
     object * stamp = mk_option_none();
     size_t expected = 0;
 #if !defined(LEAN_WINDOWS)
+    // The result holds the file's stamp, which no key determines: a `stamp` of it, beside the `digest` of its bytes
+    lean_io_record_fd(string_cstr(path), "stamp", fileno(f), 0);
     struct timespec start;
     struct stat st;
     uint64_t before[stamp_fields];
