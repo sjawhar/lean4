@@ -835,7 +835,8 @@ EOF
 # each drop T.Spare, and pass together in round 1. T.Noisy (importing T.Edit), T.Noisy2 (T.Other) and T.Noisy3
 # (T.Third) each log another message from the restored build of passes 1, 2 and 3 on (their 5th, 8th and 11th
 # compiles). Each restored build makes one more proposal invalid, and the next pass tries the others again (rounds 2
-# and 3, each passing); at the third, the pass limit, T.Fourth, which passed only together with T.Third, is invalid too
+# and 3, each passing); at the third, the pass limit, T.Fourth, which no build showed to fail and none built without
+# T.Third, is `unverified` (SpeedLead's ruling: `invalid` is a shown failure), and `apply` writes none of the rows
 restored-log-limit)
   base
   printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
@@ -847,11 +848,130 @@ restored-log-limit)
   ANALYZED=T.Third,T.Fourth restoredPrepare T.Noisy T.Noisy2 T.Noisy3 T.Third T.Fourth
   test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
   test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=invalid' \
-    'T.Third remove=invalid' 'T.Fourth remove=invalid'
-  test_cmd grep -F 'it passed only together with T.Third, which the restored build made invalid' verify.json
+    'T.Third remove=invalid' 'T.Fourth remove=unverified'
+  test_cmd grep -F 'not verified as a set: the pass limit (3) was reached after the restored build of pass 3, after round 3, made T.Third invalid' verify.json
   rexpect verify.json 'errors.0=null' 'rounds.1.pass#2' 'rounds.1.tried.2.1=Fourth' 'rounds.2.pass#3' \
     'rounds.2.tried.0.1=Third' 'rounds.2.tried.1.1=Fourth' 'rounds.2.build#0' 'rounds.3=null' \
     'determinism.differ.1.when=restored 2' 'determinism.differ.2.when=restored 3'
+  "$LAKE" usage-imports apply --verification verify.json > ../$NAME.apply.out 2>&1 || true
+  cat ../$NAME.apply.out
+  for m in Edit Other Third Fourth; do test_cmd grep -Fx 'import T.Spare' T/$m.lean; done
+  ;;
+
+# Case 110 (SpeedLead's ruling on the exception of outputs already seen to differ): T.Mx imports T.Other, and T.Edit
+# imports T.Mx and reads it. T.Mx's log differs between the baseline's two builds, so T.Other, whose cone holds it, is
+# `invalid`, and T.Mx's log is excepted from then on; from its third compile, round 1's, T.Mx's definition changes
+# too. Round 1 edits T.Edit alone, whose cone T.Mx is outside, so the round excepts T.Mx's log, but not its `.olean`:
+# T.Edit is dropped, never verified, and the restored build, whose `.olean` of T.Mx differs, refuses the run
+excepted-olean)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  printf 'import Lean\nimport T.Base\nimport T.Spare\nimport T.Mx\ndef editVal : Nat := base + valMx\n' > T/Edit.lean
+  cat > T/Mx.lean <<EOF
+import Lean
+import T.Other
+open Lean Elab Command in
+run_cmd do
+  let mut n := 0
+  if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+    let f : System.FilePath := "$PWD/../$NAME.count"
+    if ← f.pathExists then
+      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+    IO.FS.writeFile f (toString (n + 1))
+  logInfo m!"{if n + 1 == 1 then "first" else "later"}"
+  elabCommand (← \`(def \$(mkIdent \`valMx) : Nat := \$(quote (if n + 1 ≥ 3 then 1 else 0))))
+EOF
+  restoredPrepare T.Mx
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=dropped' 'T.Other remove=invalid'
+  rexpect verify.json 'determinism.differ.0.when=baseline' 'determinism.differ.0.outputs.0=log' \
+    'rounds.0.excepted.0.name.1=Mx' 'rounds.0.excepted.0.outputs.0=log' 'rounds.0.excepted.0.outputs.1=null' \
+    'errors.0.reason~the build without the proposals does not repeat after the rounds'
+  test_cmd grep -F 'round 1: the outputs of T.' verify.json
+  test_status 2 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+
+# Case 111 (SpeedLead's deep review of 1664ecc4, H1, its `rv-subset`): T.N names the `Foo` instance of the module last
+# in its discovery order; T.A imports T.P, T.B imports T.Q then T.P, and T.N imports T.A then T.B, so its name is "Q".
+# The report (written as the review's: analyze proposes only T.B's) drops T.P from both, which together keeps "Q",
+# while T.A's alone gives "P". T.Noisy (importing T.B) logs another message in the restored build, which makes T.B
+# `invalid`; T.A, verified only together with it, is built again alone (pass 2) and dropped for T.N's outputs, so
+# `apply` writes nothing
+restored-subset-instance)
+  mkdir -p T
+  printf 'class Foo where\n  name : String\n' > T/Foo.lean
+  printf 'import T.Foo\ninstance instP : Foo := ⟨"P"⟩\n' > T/P.lean
+  printf 'import T.Foo\ninstance instQ : Foo := ⟨"Q"⟩\n' > T/Q.lean
+  printf 'import T.P\ndef aVal : Nat := 1\n' > T/A.lean
+  printf 'import T.Q\nimport T.P\ndef bVal : Nat := 2\n' > T/B.lean
+  printf 'import T.A\nimport T.B\ndef nName : String := Foo.name\n' > T/N.lean
+  noisyAt Noisy B 5
+  toml
+  test_run build T
+  MODS="T.A T.B T.Foo T.N T.Noisy T.P T.Q"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.A,T.B $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  $LAKE usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json --report-only
+  "$PY" - <<'EOF'
+import json
+r = json.load(open('report.json'))
+want = {('T', 'A'): [['T', 'P']], ('T', 'B'): [['T', 'P']]}
+for x in r['modules']:
+    x['remove'] = want.get(tuple(x['name']), [])
+    x['replace'] = None
+r['status'] = 'findings'
+json.dump(r, open('report.json', 'w'), indent=1)
+EOF
+  rm -f ../$NAME.count ../$NAME.*.count
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.A remove=dropped' 'T.B remove=invalid'
+  rexpect verify.json 'errors.0=null' 'rounds.0.tried.1.1=B' 'rounds.1.pass#2' 'rounds.1.edited.0.1=A' \
+    'rounds.1.edited.1=null' 'rounds.1.dropped.0.1=A'
+  test_cmd grep -F 'round 2: the outputs of T.N differ' verify.json
+  "$LAKE" usage-imports apply --verification verify.json > ../$NAME.apply.out 2>&1 || true
+  cat ../$NAME.apply.out
+  test_cmd grep -Fx 'import T.P' T/A.lean
+  ;;
+
+# Case 112 (SpeedLead's deep review of 1664ecc4, N8): `--plant T.Edit` with case 104's T.Noisy (its log changes from
+# its seventh compile, the restored build's after round 2): the plant drops T.Edit in round 1, T.Other verifies in
+# round 2, and the restored build's log of T.Noisy, whose cone T.Edit holds, leaves T.Edit `dropped`: the control saw
+# its plant (exit 1), not a false "did not see the declaration planted"
+restored-log-plant)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  noisyAt Noisy Edit 7
+  restoredPrepare T.Noisy
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json --plant T.Edit T
+  test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped' 'T.Other remove=verified' plant=detected
+  rexpect verify.json 'errors.0=null' 'determinism.differ.0.when=restored'
+  ;;
+
+# Case 113 (SpeedLead's deep review of 1664ecc4, N7, its `rv-scope-hidden`): `--scope +T.Hidden`, a module no glob
+# reaches (case 101's workspace). The scope's graph is seeded with it as `lake build +T.Hidden` finds it, so the scope
+# holds T.Hidden and T.Edit; T.Edit's importer T, outside the scope, leaves it `unverified` for that reason (before,
+# the scope was empty, and T.Edit `unverified` as "the scope does not hold T.Edit")
+scope-hidden)
+  base
+  printf 'import T.Edit\n' > T.lean
+  cat > T/Hidden.lean <<'EOF'
+import Lean
+import T.Edit
+open Lean Elab Command in
+run_cmd do
+  let n := (← getEnv).allImportedModuleNames.size
+  elabCommand (← `(def observed : Nat := $(quote n)))
+EOF
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T", "T.Edit", "T.Base", "T.Spare"]\n' \
+    > lakefile.toml
+  prepare T +T.Hidden -- T T.Base T.Edit T.Spare
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json --scope +T.Hidden
+  test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=unverified'
+  rexpect verify.json 'scope.modules>0' 'scope.specs.0=+T.Hidden'
+  test_cmd grep -F 'outside the scope, depends on it' verify.json
+  test_cmd_fails grep -F 'the scope does not hold T.Edit' verify.json
   ;;
 
 # Case 107 (SpeedLead's quality review of 1664ecc4, finding 2): T.Noisy's log differs between the baseline's two builds
