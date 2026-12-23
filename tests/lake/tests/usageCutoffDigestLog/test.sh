@@ -148,7 +148,9 @@ case2() {
   test_exp -z "$(opened open.trace "$OUT/D.olean")"
 }
 
-CLOSURE_REASON="its import closure changed, or a direct import has no usage record that shows its closure, so a name it looked up, used or referred to may resolve elsewhere"
+# With the closure join (LINUX-4034, on by default), a changed closure compiles a module at the join's `tables` fallback
+# when a cross-module compiler table of the closure changed, before the module's `.usage` is read (`joinGate?`)
+CLOSURE_REASON="a cross-module compiler table of its import closure changed, or their order did, which the compiler reads whole"
 
 # 3. A wide module whose direct import's closure changed is compiled without its own `.usage` being read: `P.M` gains a
 # `@[csimp]` lemma (`CSIMP`), which changes its closure digest but nothing `P.R` uses. `P.R` compiles for that reason
@@ -200,10 +202,10 @@ case3() {
 }
 
 # 3b. The early exit looks only at the direct imports whose key is newer than the module's: `P/L1.olean` gets other bytes
-# behind Lake's back (its key no longer describes it), and `P.M` gains the `@[csimp]` lemma. Folding every direct
-# import's closure would find no record for `P.L1`, where the early exit finds `P.M`'s changed closure first: both
-# refuse at decide's one closure site with one reason (`UsageDecide.closureChanged`), so the reason does not depend on
-# which check found it.
+# behind Lake's back (its key no longer describes it), and `P.M` gains the `@[csimp]` lemma. The early exit finds
+# `P.M`'s changed closure first, and folding every direct import's closure would find no record for `P.L1`; with the
+# closure join, either way the closure moved, and the join's check of the closure's records names `P.L1`, whose record
+# no longer binds its `.olean`, before the tables (`joinGate?`), so the reason does not depend on which check found it.
 case3b() {
   mkpkg altl
   printf 'def l1 : Nat := 5\n' > altl/P/L1.lean
@@ -218,7 +220,7 @@ case3b() {
   LAKE_USAGE_CUTOFF_TRACE=1 lake_out -d t build -v P.R
   match_text "Built P.M" produced.out
   match_text "Built P.R" produced.out
-  match_text "usage cutoff: decision P.R: compile: $CLOSURE_REASON" produced.out
+  match_text "usage cutoff: decision P.R: compile: P.L1, of its import closure, has no current usage record" produced.out
 }
 
 # 4. The usage index's pre-filter rejects a candidate of `P.R` whose key records another closure of `P.M`, the import

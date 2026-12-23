@@ -39,11 +39,11 @@ step cold T/A:terminal=compiled T/B:terminal=compiled T/C:terminal=compiled T/B:
 # The checker's controls: it fails on a module with two terminal records, and on one with none
 cp cold.jsonl twice.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -F '["T","B"]' >> twice.jsonl
 grep -v '"kind":"terminal"' cold.jsonl > none.jsonl; grep '"kind":"terminal"' cold.jsonl | grep -vF '["T","B"]' >> none.jsonl
-# ... and on a record of the previous format version, 4 (without the read-tree site's query and the key switched off),
-# and on one without a version (each record's last key is `version`, as Lean writes a JSON object's keys sorted)
-sed 's/"version":5}$/"version":4}/' cold.jsonl > v4.jsonl
-sed 's/,"version":5}$/}/' cold.jsonl > noversion.jsonl
-for c in twice none v4 noversion; do
+# ... and on a record of the previous format version, 5 (without the closure join's keepCause and join), and on one
+# without a version (each record's last key is `version`, as Lean writes a JSON object's keys sorted)
+sed 's/"version":6}$/"version":5}/' cold.jsonl > v5.jsonl
+sed 's/,"version":6}$/}/' cold.jsonl > noversion.jsonl
+for c in twice none v5 noversion; do
   if python3 ../check.py "$c.jsonl" "$MODS" > "$c.check" 2>&1; then
     echo "CASE control_$c: FAIL (the checker accepted it)"; failed+=("control_$c")
   else
@@ -183,23 +183,30 @@ step wholeread T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=rea
   T/B:site.cause=public-getter T/B:site.extension=Lean/Meta/simpExtension T/B:terminal=compiled
 
 # 10c. Which part of the closure changed (LINUX-4034): a unification hint in A changes one table of A's cross-module
-# compiler tables (`Lean.Meta.unificationHintExtension`) and no module's order, so B's decision refuses at
-# `closure-changed`, cause `closure-tables`, naming that table alone. Every later A keeps the hint.
+# compiler tables (`Lean.Meta.unificationHintExtension`) and no module's order. With the closure join (on by default),
+# B's decision refuses at `closure-join`, cause `tables`, before it reads B's `.usage`; with the join off
+# (LAKE_USAGE_KEYS_OFF=closure-join), another hint refuses at `closure-changed`, cause `closure-tables`, naming that
+# table alone. Every later A keeps the second hint.
+atail0='def unused := 9\n@[simp] theorem unused_eq : unused = 9 := rfl\ndef myT0 := Nat\nunif_hint where |- myT0 =?= Nat\n'
+printf "def a := 2\n$atail0" > T/A.lean
+step closurejoin T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=closure-join T/B:site.cause=tables \
+  T/B:facts.usage=notRead
 atail='def unused := 9\n@[simp] theorem unused_eq : unused = 9 := rfl\ndef myT := Nat\nunif_hint where |- myT =?= Nat\n'
 printf "def a := 2\n$atail" > T/A.lean
-step closuretables T/A:terminal=compiled T/B:attempt=compile@trace T/B:site.rule=closure-changed \
-  T/B:site.cause=closure-tables T/B:site.tables=Lean.Meta.unificationHintExtension
+STEP_ENV=LAKE_USAGE_KEYS_OFF=closure-join step closuretables T/A:terminal=compiled T/B:attempt=compile@trace \
+  T/B:site.rule=closure-changed T/B:site.cause=closure-tables T/B:site.tables=Lean.Meta.unificationHintExtension
 # 10d. A module joins the closure: B imports a new module D, so C, which imports B, sees its import's order and tables
-# change, cause `closure-both`
+# change; with the join off, cause `closure-both`
 printf 'def d := 1\n' > T/D.lean
 printf 'import T.A\nimport T.D\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > T/B.lean
-step closureboth T/B:terminal=compiled T/C:attempt=compile@trace T/C:site.rule=closure-changed T/C:site.cause=closure-both
-# 10d2. The closure's order alone changes: B imports D before A, which changes no table, so C sees its import's order
-# change and no table part: cause `closure-order`, naming no table (the table parts are over the closure's modules by
-# name, so they do not see the order; the ordered closure digest still compiles C)
+STEP_ENV=LAKE_USAGE_KEYS_OFF=closure-join step closureboth T/B:terminal=compiled T/C:attempt=compile@trace \
+  T/C:site.rule=closure-changed T/C:site.cause=closure-both
+# 10d2. The closure's order alone changes: B imports D before A, which changes no table, so with the join off C sees its
+# import's order change and no table part: cause `closure-order`, naming no table (the table parts are over the
+# closure's modules by name, so they do not see the order; the ordered closure digest still compiles C)
 printf 'import T.D\nimport T.A\ndef b := a + 1\nexample : (1 : Nat) + 0 = 1 := by simp\n' > T/B.lean
-step closureorder T/B:terminal=compiled T/C:attempt=compile@trace T/C:site.rule=closure-changed \
-  T/C:site.cause=closure-order
+STEP_ENV=LAKE_USAGE_KEYS_OFF=closure-join step closureorder T/B:terminal=compiled T/C:attempt=compile@trace \
+  T/C:site.rule=closure-changed T/C:site.cause=closure-order
 # 10e. A used constant's statement changed: `a` becomes an `Int`, so B's decision refuses at `used-constant` on `a`,
 # cause `used-statement`
 printf "def a : Int := 2\n$atail" > T/A.lean

@@ -1163,7 +1163,9 @@
     "damage": null,
     "modules": [],
     "dependency": null,
-    "defaultOff": null
+    "defaultOff": [
+      "closure-join"
+    ]
   },
   {
     "name": "closure_tables",
@@ -1188,6 +1190,102 @@
           "artifact": null,
           "cause": "closure-tables",
           "tables": "Lean.Meta.unificationHintExtension"
+        }
+      }
+    ],
+    "mustCompile": [
+      "Fix.A",
+      "Fix.B"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null,
+    "defaultOff": [
+      "closure-join"
+    ]
+  },
+  {
+    "name": "closure_order_join",
+    "base": {
+      "Fix/A.lean": "def Fix.a : Nat := 1\n",
+      "Fix/D.lean": "def Fix.d : Nat := 1\n",
+      "Fix/B.lean": "import Fix.A\nimport Fix.D\ndef Fix.b : Nat := Fix.a\n",
+      "Fix/C.lean": "import Fix.B\ndef Fix.c : Nat := Fix.b\n"
+    },
+    "edits": [
+      {
+        "Fix/B.lean": "import Fix.D\nimport Fix.A\ndef Fix.b : Nat := Fix.a\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.C",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.B"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null,
+    "defaultOff": null
+  },
+  {
+    "name": "closure_join_new_module",
+    "base": {
+      "Fix/A.lean": "def Fix.a : Nat := 1\n",
+      "Fix/D.lean": "def Fix.d : Nat := 1\n",
+      "Fix/B.lean": "import Fix.A\nimport Fix.D\ndef Fix.b : Nat := Fix.a\n",
+      "Fix/C.lean": "import Fix.B\ndef Fix.c : Nat := Fix.b\n"
+    },
+    "edits": [
+      {
+        "Fix/E.lean": "def Fix.e : Nat := 1\n",
+        "Fix/B.lean": "import Fix.A\nimport Fix.D\nimport Fix.E\ndef Fix.b : Nat := Fix.a\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.C",
+        "class": "keep",
+        "reason": null,
+        "site": null
+      }
+    ],
+    "mustCompile": [
+      "Fix.B"
+    ],
+    "damage": null,
+    "modules": [],
+    "dependency": null,
+    "defaultOff": null
+  },
+  {
+    "name": "closure_tables_join",
+    "base": {
+      "Fix/A.lean": "def Fix.a : Nat := 1\n",
+      "Fix/B.lean": "import Fix.A\ndef Fix.b : Nat := Fix.a\n"
+    },
+    "edits": [
+      {
+        "Fix/A.lean": "def Fix.a : Nat := 1\ndef Fix.myT := Nat\nunif_hint where |- Fix.myT =?= Nat\n"
+      }
+    ],
+    "expect": [
+      {
+        "module": "Fix.B",
+        "class": "compile",
+        "reason": "a cross-module compiler table of its import closure changed",
+        "site": {
+          "rule": "closure-join",
+          "check": null,
+          "module": null,
+          "artifact": null,
+          "cause": "tables",
+          "tables": null
         }
       }
     ],

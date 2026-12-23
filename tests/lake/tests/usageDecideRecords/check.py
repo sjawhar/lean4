@@ -3,8 +3,8 @@
 
 FILE is the JSON-lines file the build wrote; MODULES is a comma-separated list of the modules the build has jobs for:
 each must have exactly one terminal record, with a known result (a module with none, or two, fails). Every record must
-carry the format version 5 (Lake.DecisionRecord.formatVersion; a record of another version, or with none, fails),
-have exactly its kind's version-5 keys (KEYS; for an attempt also its candidate's, site's and facts' keys, and facts'
+carry the format version 6 (Lake.DecisionRecord.formatVersion; a record of another version, or with none, fails),
+have exactly its kind's version-6 keys (KEYS; for an attempt also its candidate's, site's and facts' keys, and facts'
 `views`, `viewsE` and `extraOlean` sub-keys; an attempt's `verdictNs` a natural number; a terminal's `uncovered` an
 object from rule to a positive count), name its module as a component array and have a known kind; a site's `cause`
 must be one of CAUSES (tests/lake/tests/usageKeys.causes). Each EXPECT is one of:
@@ -26,7 +26,7 @@ must be one of CAUSES (tests/lake/tests/usageKeys.causes). Each EXPECT is one of
   M:noVerdict                     M has a noVerdict record
   M:order=KIND,KIND,...           M's records of these kinds appear in this order (other kinds are skipped)
   M:envelope=CANDIDATE            M has exactly one line in the merge-queue gate's envelope shape: kind `attempt`,
-                                  `version` 5 as its last key, the module as a component array, a candidate of kind
+                                  `version` 6 as its last key, the module as a component array, a candidate of kind
                                   CANDIDATE, decision `keep`, and `site` and `reason` null (the gate compiles on zero
                                   such lines or two)
 
@@ -36,13 +36,14 @@ import json, os, sys
 
 KINDS = {"attempt", "noVerdict", "keepRejected", "mode", "terminal"}
 # Lake.DecisionRecord.formatVersion: a record of another version, or with none, is refused
-VERSION = 5
-# The exact keys of each kind of record at version 5 (the merge-queue gate's reader refuses any other key): a change to
+VERSION = 6
+# The exact keys of each kind of record at version 6 (the merge-queue gate's reader refuses any other key): a change to
 # a record's fields must bump the version. Version 2 added the facts recordedFlat and viewsE; 3 (LINUX-4034) the site's
 # structured fields, an attempt's verdictNs and a terminal's uncovered; 4 the site's recorders and tables; 5 the site's
-# query and key
+# query and key; 6 an attempt's keepCause and join (the closure join, LINUX-4034)
 KEYS = {
-    "attempt": {"version", "module", "kind", "candidate", "decision", "site", "reason", "facts", "verdictNs"},
+    "attempt": {"version", "module", "kind", "candidate", "decision", "site", "reason", "facts", "verdictNs",
+                "keepCause", "join"},
     "noVerdict": {"version", "module", "kind", "reason"},
     "keepRejected": {"version", "module", "kind", "candidate", "by"},
     "mode": {"version", "module", "kind", "mode"},
@@ -61,7 +62,7 @@ CAUSES = {l.split("#")[0].strip() for l in open(_CAUSES_FILE)} - {""}
 
 
 def schema_errors(r):
-    """The ways record `r` departs from its kind's exact version-5 key set (KEYS and the nested sets)."""
+    """The ways record `r` departs from its kind's exact version-6 key set (KEYS and the nested sets)."""
     errs = []
     want = KEYS[r["kind"]]
     if set(r) != want:
@@ -79,6 +80,13 @@ def schema_errors(r):
         ns = r.get("verdictNs")
         if not isinstance(ns, int) or isinstance(ns, bool) or ns < 0:
             errs.append(f"verdictNs {ns} is not a natural number")
+        kc = r.get("keepCause")
+        if kc is not None and (kc != "closure-join" or r.get("decision") != "keep" or r.get("join") is None):
+            errs.append(f"keepCause {kc} is not null, nor closure-join on a keep with its join")
+        j = r.get("join")
+        if j is not None and (not isinstance(j, dict) or set(j) != {"joined", "departed"} or not all(
+                isinstance(j[k], list) and all(name_of(n) is not None for n in j[k]) for k in j)):
+            errs.append(f"join {j} is not null nor an object of joined and departed module names")
         site = r.get("site")
         if site is not None and (not isinstance(site, dict) or set(site) != SITE_KEYS):
             errs.append(f"site {site} has not the keys {sorted(SITE_KEYS)}")

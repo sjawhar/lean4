@@ -38,7 +38,7 @@ def factsOf (used : Array (Name × Array (Name × ModuleUsage.Digest))) (kindP :
     directImports := #[{module := `Fix.A, importAll := some false, workspace := true}]
     binding := .ok (), modsys := .ok (), closureChangedFast := false, recordedClosure := default
     recordedFlat := false
-    recordedClosureParts := none
+    recordedClosureParts := none, recordedJoin := none
     usage := .ok (usageOf used)
     view := fun m => if m == `Fix.A then some impA else none
     viewE := fun _ => none
@@ -71,17 +71,33 @@ def usedP : Array (Name × Array (Name × ModuleUsage.Digest)) := #[(`Fix.P, #[(
 -- a toolchain module's row is skipped, as Lake skips a module it does not compile
 #guard decidePure (factsOf usedP .toolchain) == .keep
 
--- the closure check refuses before any row: Lake's own build answers this way for a provider that left
--- (no direct import's closure parts are recorded here, so which part changed is `uncomputed`, never `closure-both`)
-#guard decidePure { factsOf usedP .otherWorkspace with recordedClosure := d 99 } ==
+-- the closure check refuses before any row, with the closure join off (`joinOff`): Lake's own build answered this way
+-- for a provider that left (no direct import's closure parts are recorded here, so which part changed is `uncomputed`,
+-- never `closure-both`)
+def joinOff : Array ModuleUsage.UsageKey := #[.closureJoin]
+#guard decidePure { factsOf usedP .otherWorkspace with recordedClosure := d 99, keysOff := joinOff } ==
   .compile {rule := "closure-changed", cause? := some "uncomputed"}
     "its import closure changed, or a direct import has no usage record that shows its closure, so a name it looked up, \
       used or referred to may resolve elsewhere"
 -- a direct import with no current record shows no closure (`currentClosure` is none): its own cause,
 -- `closure-unrecorded`, mapped to no key (not `uncomputed`)
-#guard (match decidePure { factsOf usedP .otherWorkspace with view := fun _ => none } with
+#guard (match decidePure { factsOf usedP .otherWorkspace with view := fun _ => none, keysOff := joinOff } with
     | .compile s _ => (s.rule, s.cause?, s.tables?)
     | .keep => ("keep", none, none)) == ("closure-changed", some "closure-unrecorded", none)
+-- With the closure join (LINUX-4034, on by default), a changed closure is no refusal: a key without the join's record
+-- compiles at its `unrecorded` fallback, and one with it reaches the rows, where the provider that left is named
+#guard (match decidePure { factsOf usedP .otherWorkspace with recordedClosure := d 99 } with
+    | .compile s _ => (s.rule, s.cause?)
+    | .keep => ("keep", none)) == ("closure-join", some "unrecorded")
+def joinA : JoinRecord := {tables := joinTables #[(`Fix.A, impA)], roots := #[]}
+#guard (match decidePure { factsOf usedP .otherWorkspace with recordedClosure := d 99, recordedJoin := some joinA } with
+    | .compile s _ => (s.rule, s.module?)
+    | .keep => ("keep", none)) == ("left-closure", some `Fix.P)
+-- ... and the same closure with `Fix.A`'s tables changed compiles at the join's `tables` fallback
+#guard (match decidePure { factsOf usedP .otherWorkspace with
+      recordedClosure := d 99, recordedJoin := some {joinA with tables := d 77} } with
+    | .compile s _ => (s.rule, s.cause?)
+    | .keep => ("keep", none)) == ("closure-join", some "tables")
 
 -- The toolchain index across decisions (round 3's review): a walk skips the modules of the current decision's closure,
 -- so the walk of decision A, whose closure held `Fix.W`, read the toolchain root `Fix.T` but not `Fix.W`, which `Fix.T`
@@ -98,7 +114,7 @@ def factsB (ix? : Option ToolchainIndex) : Facts Id := {
     {module := `Fix.C, importAll := some false, workspace := true}]
   binding := .ok (), modsys := .ok (), closureChangedFast := false, recordedClosure := default
   recordedFlat := false
-  recordedClosureParts := none
+  recordedClosureParts := none, recordedJoin := none
   usage := .ok (usageOf #[])
   view := fun m => if m == `Fix.C then some impC else none
   viewE := fun _ => none
@@ -128,7 +144,7 @@ def counting (f : Facts Id) : Facts (StateM Nat) := {
   module := f.module, eligible := f.eligible, closure := f.closure, directImports := f.directImports
   binding := pure f.binding, modsys := pure f.modsys, closureChangedFast := pure f.closureChangedFast
   recordedClosure := pure f.recordedClosure, recordedFlat := pure f.recordedFlat
-  recordedClosureParts := pure f.recordedClosureParts, usage := pure f.usage
+  recordedClosureParts := pure f.recordedClosureParts, recordedJoin := pure f.recordedJoin, usage := pure f.usage
   view := fun m => pure (f.view m), viewE := fun m => pure (f.viewE m)
   kind := fun m => pure (f.kind m), extraRecorded := fun m => pure (f.extraRecorded m)
   extraOlean := fun m => pure (f.extraOlean m), prefetch := fun _ => pure (), importOrder := pure f.importOrder
@@ -143,11 +159,11 @@ def counting (f : Facts Id) : Facts (StateM Nat) := {
 def rec (fields : List (String × Json)) : Json :=
   Json.mkObj (fields ++ [("module", ModuleUsage.nameToJson `T.B), ("kind", toJson "terminal")])
 #guard (DecisionRecord.ofJson? (DecisionRecord.render `T.B "terminal" [("result", toJson "kept")])) matches .ok _
-#guard DecisionRecord.formatVersion == 5
+#guard DecisionRecord.formatVersion == 6
 #guard (DecisionRecord.ofJson? (rec [("version", toJson (1 : Nat))])) matches .error _
-#guard (DecisionRecord.ofJson? (rec [("version", toJson (4 : Nat))])) matches .error _
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (5 : Nat))])) matches .error _
 #guard (DecisionRecord.ofJson? (rec [])) matches .error _
-#guard (DecisionRecord.ofJson? (rec [("version", toJson (5 : Nat))])) matches .ok _
+#guard (DecisionRecord.ofJson? (rec [("version", toJson (6 : Nat))])) matches .ok _
 
 -- a refusal site round-trips with its structured fields (LINUX-4034): the extension, the tree, the query and its stop
 -- point, why a read is whole and the key switched off
@@ -202,7 +218,7 @@ def recordedA (recorded : ModuleUsage.Digest × Array ModuleUsage.Digest) :
 def closureSite (recorded : ModuleUsage.Digest × Array ModuleUsage.Digest) : Option RefusalSite :=
   match decidePure {factsOf #[] .closure with
       view := fun m => if m == `Fix.A then some {impA with closureParts? := some (d 50, partsNow)} else none
-      recordedClosure := d 99, recordedClosureParts := recordedA recorded, usage := unreadUsage} with
+      recordedClosure := d 99, recordedClosureParts := recordedA recorded, usage := unreadUsage, keysOff := joinOff} with
   | .compile s _ => some s
   | .keep => none
 #guard (closureSite (d 50, partsNow.set! 6 (d 99))).map (fun s => (s.rule, s.cause?, s.tables?)) ==
@@ -219,20 +235,21 @@ def closureSite (recorded : ModuleUsage.Digest × Array ModuleUsage.Digest) : Op
 -- a direct import whose current record holds no parts: what changed cannot be told, `uncomputed` (never `closure-both`)
 #guard (match decidePure {factsOf #[] .closure with
       view := fun m => if m == `Fix.A then some impA else none
-      recordedClosure := d 99, recordedClosureParts := recordedA (d 51, partsNow), usage := unreadUsage} with
+      recordedClosure := d 99, recordedClosureParts := recordedA (d 51, partsNow), usage := unreadUsage,
+      keysOff := joinOff} with
     | .compile s _ => (s.cause?, s.tables?)
     | .keep => (some "keep", none)) == (some "uncomputed", none)
 -- a key that records no parts: `uncomputed`, whatever the current parts
 #guard (match decidePure {factsOf #[] .closure with
       view := fun m => if m == `Fix.A then some {impA with closureParts? := some (d 50, partsNow)} else none
-      recordedClosure := d 99, recordedClosureParts := none, usage := unreadUsage} with
+      recordedClosure := d 99, recordedClosureParts := none, usage := unreadUsage, keysOff := joinOff} with
     | .compile s _ => (s.cause?, s.tables?)
     | .keep => (some "keep", none)) == (some "uncomputed", none)
 -- the closure shortcut's path (`closureChangedFast`) names the part as the slow path does
 #guard (match decidePure {factsOf #[] .closure with
       view := fun m => if m == `Fix.A then some {impA with closureParts? := some (d 50, partsNow)} else none
       closureChangedFast := true, recordedClosureParts := recordedA (d 50, partsNow.set! 9 (d 98))
-      usage := unreadUsage} with
+      usage := unreadUsage, keysOff := joinOff} with
     | .compile s _ => (s.rule, s.cause?, s.tables?)
     | .keep => ("keep", none, none)) == ("closure-changed", some "closure-derived", some "derivedConsts")
 -- the fold tells parts apart by module: the same digests under another module's name are another fold

@@ -29,3 +29,13 @@ tree-visited         # read-tree: the selected entries stayed, the trie nodes th
                      # module's entries changed (the site's query, if any, visits its current entries)
 tree-unvouched       # read-tree: the named module's selected entries have an unvouched digest, which never keeps the
                      # read (the site's query, if any, selects its current entries)
+unrecorded           # closure-join: the import closure moved and the key has no join record (`.usekey` `join`), so the
+                     # closure's compiler tables and toolchain modules cannot be checked (the reads still could)
+toolchain            # closure-join: the toolchain modules of the import closure changed
+tables               # closure-join: a cross-module compiler table of the closure changed (other than derived constants),
+                     # or the order of the modules that hold one did
+spec-order           # closure-join: a looked-up specialization-cache key has two or more providers in the closure
+namespace-presence   # read-scopes: a namespace read whose workspace rows appeared or vanished (closure-join)
+map-entry            # read-decl-entry: a joined module has an entry of a declaration-keyed extension under a name read
+joined               # resolved-changed: a joined module provides a name the compile resolved or looked up and missed
+departed             # resolved-changed: a departed module provided a name the compile resolved
