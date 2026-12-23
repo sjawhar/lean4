@@ -6,12 +6,12 @@ source ../common.sh
 # outputs-stamp check as without it; only the result name `stamp` (vs `local-cache`) differs. Each observation is a
 # line `NAME exit=<status> runs=<run targets> requests=<method[:target],...> results=<module:result,...>` of
 # `work/observed.txt`, with `stamp` shown as `local-cache`, so that the files of a Lake with the check and of one
-# without it compare equal. The cases: modules that need a service record (without one under the usage cutoff, from an
-# archive), outputs that the check must not take as they are (removed, copied, copied with the cache's entry changed,
-# replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`) and the cache's entry
-# with a new modification time, which it takes, `.olean` bytes changed in place under an intact `.hash` file, or a
-# removed or other one followed by a build with no change, with a matching stamp record and without one, and
-# `--no-build`, which stamps nothing.
+# without it compare equal. The cases: modules that need a service record (without one or with one that Lake rejected
+# under the usage cutoff, from an archive), outputs that the check must not take as they are (removed, copied, copied
+# with the cache's entry changed, replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`,
+# kept) and the cache's entry with a new modification time, which it takes, `.olean` bytes changed in place under an
+# intact `.hash` file, or a removed or other one followed by a build with no change, with a matching stamp record and
+# without one, and `--no-build`, which stamps nothing.
 
 source ../remoteExecStamp/fixture.sh
 export FAKE_CAS="$W/cas"
@@ -136,6 +136,26 @@ LAKE_USAGE_CUTOFF=1 observe record-on-importer
 expect_line 'exit=0 runs=T.B results=T.A:local-cache,T.B:executed'
 expect_raw 'T.A:stamp,T.B:executed'
 
+# With the usage cutoff on, a module whose trace names a service record that Lake rejected goes to the service, as one
+# without a record does. The rejection's marker (`Module.rejectedRecordFile`: the trace's name, then the SHA-256 of the
+# record's JSON without the service's read record, compact with sorted keys as Lean writes it) stays beside a trace that
+# names the record when a Lake stops between the two steps of `Module.retireRecord`
+LAKE_USAGE_CUTOFF=1 new_case rejected-on
+lines rejected-on-fill '*:result=executed|cached,action=digest,outputs=digests,code=null'
+if stamping; then test_cmd stamp_of "$T" T.A; fi
+"$PYTHON" - "$T/$OUT/A.trace" <<'PY'
+import hashlib, json, sys
+trace = sys.argv[1]
+with open(trace) as f:
+    record = json.load(f)["remote"]
+del record["outputs"]["reads"]
+record = json.dumps(record, separators=(",", ":"), sort_keys=True)
+open(f"{trace}.remote-rejected-{hashlib.sha256(record.encode()).hexdigest()}", "w").close()
+PY
+LAKE_USAGE_CUTOFF=1 observe rejected-on
+test_exp "$OBS_EXIT" = 0
+expect_run T.A
+
 # Outputs restored from an archive have its mark and no service record (`archive_seed` and L5g of
 # ../remoteExec/cases/lines.sh): while the service does not answer they replay, and when it answers each module goes to
 # it
@@ -243,6 +263,33 @@ new_case outputs
 observe outputs -o "$T/out.jsonl"
 not_stamp T.A T.B
 expect_runs 0 -
+
+# Outputs that a kept-module check accepted (their trace has `kf`), built as K-15 of remoteExecUsageKeep builds them:
+# `T.B` (`make_recheck`'s proof) compiled on the service, then `a` changed so that the proof still holds, and a local
+# build whose checker (../keptCheck/stub.sh) accepts `T.B`. Then two builds with no change
+T="$W/kept"
+make_tree "$T"
+export LAKE_CACHE_DIR="$W/kept.cache"
+kept_a() {
+  printf '/-! The module that `T.B` imports. -/\ndef s : String := "aaaa"\ndef a : Nat := %s\n' "$1" > "$T/T/A.lean"
+}
+kept_a '1 - 1'
+printf 'import T.A\n/-! A proof that holds again after a change to `a`. -/\ntheorem b : a = 0 := rfl\n' > "$T/T/B.lean"
+LAKE_USAGE_CUTOFF=1 build kept-seed "$T"
+kept_a '2 - 2'
+(
+  unset LAKE_REMOTE_EXEC
+  LAKE_USAGE_CUTOFF=1 LAKE_KEPT_CHECKER="$HERE/../keptCheck/stub.sh" STUB_LOG="$W/kept-stub.log" \
+    build kept-checked "$T" -v
+)
+match_text 'Checked T.B' "$W/kept-checked.out"
+test_cmd grep -q '"kf"' "$T/$OUT/B.trace"
+LAKE_USAGE_CUTOFF=1 observe kept
+not_stamp T.B
+test_exp "$OBS_EXIT" = 0
+LAKE_USAGE_CUTOFF=1 observe kept-again
+not_stamp T.B
+test_exp "$OBS_EXIT" = 0
 
 # rewrite_olean NAME VARIANT: T.A's `.olean` in $T holds the bytes of the `.olean` VARIANT, written in place (the cache's
 # entry, the same file, changes with it): its inode, links, size and modification time stay
