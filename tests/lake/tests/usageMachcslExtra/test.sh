@@ -32,7 +32,8 @@ else
   [ -n "$loose" ] || { echo "FAILURE: no B.usepack and no B.usage"; exit 1; }
   cp "$loose" "$usage"
 fi
-python3 - "$fixture" "$usage" <<'EOF'
+# -B: importing the fixture would otherwise write its bytecode beside it, into the source tree
+python3 -B - "$fixture" "$usage" <<'EOF'
 import importlib.util, json, sys, types
 fixture, usage = sys.argv[1], sys.argv[2]
 # the gate's tool imports its sibling `lean_messages`, which `module_name` does not use
