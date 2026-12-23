@@ -33,8 +33,8 @@ frees the slots of processes it proves gone, and reserves a slot before it start
 releases `pod.lock` while the process starts and while a process it stops exits, and admits the
 process under `pod.lock` again. A slot is free only once every process of its entry has exited.
 
-`lake resident status` (`status`) only reads: it asks the process of its workspace and Lake build
-what it holds, with no `pod.lock` and no line in the client log.
+`lake resident status` (`status`) reads only the registry and secrets that `resolvePodRoot` accepts: it asks
+the process of its workspace and Lake build what it holds, with no `pod.lock` and no line in the client log.
 -/
 
 open System Lean
@@ -233,7 +233,8 @@ inductive Route
 /-- What the client does after a look at the pod registry under `pod.lock`. -/
 inductive Step
   | done (route : Route)
-  /-- Wait, without `pod.lock`, until every process of these `retiring` entries has exited, then look again. -/
+  /-- Wait, without `pod.lock`, until every process of these `retiring` entries has exited (`awaitExit`), then look
+  again. -/
   | awaitExit (entries : Array PodRecord)
   /-- Wait, without `pod.lock`, while another client's reservation of this workspace starts, then look
   again; `sameKey` where it is of this client's key, which may admit it. -/
@@ -300,9 +301,11 @@ def stuck (e : PodRecord) (idleOnly := false) : BaseIO Bool := do
 /--
 Waits, without `pod.lock`, until every process of `entries` has exited: a process that ends a build
 first. A process that has not exited within 5 s and builds nothing (`stuck`) gets a checked `SIGKILL`
-of its group. `false` where one still runs 5 s after that.
+of its group. `false` where one still runs 5 s after that, or where one that is not `stuck` still runs
+30 s after the wait began, which gets no signal: it may build for a client, or be stopped in that build.
 -/
 def awaitExit (entries : Array PodRecord) : BaseIO Bool := do
+  let deadline := (← IO.monoMsNow) + 30000
   for e in entries do
     let mut killed := false
     repeat
@@ -311,6 +314,8 @@ def awaitExit (entries : Array PodRecord) : BaseIO Bool := do
       if ← stuck e then
         e.stop "9" (group := true)
         killed := true
+      else if (← IO.monoMsNow) ≥ deadline then
+        return false
   return true
 
 /--
@@ -395,8 +400,8 @@ Waits, without `pod.lock`, for this client's new process to publish its endpoint
 it does not by the reservation's deadline, or its shell ends first, or it does not answer the
 admission's `hello`, the client retires the reservation in the same hold of `pod.lock` as the
 admission, so that no other client starts a build in the process it then stops; it stops the start's
-group, frees the slot once every process of it has exited, and builds in its own process
-(`start-failed`).
+group, frees the slot where every process of it exits within `awaitExit`'s wait, and builds in its own
+process (`start-failed`).
 -/
 def finishStart (ctx : Ctx) (shell : StartShell) (e : PodRecord) : IO Route := do
   let root := ctx.podRoot
@@ -507,7 +512,8 @@ def buildsHere (ctx : Ctx) (e : PodRecord) : BaseIO Bool := do
 /--
 Finds or starts the resident process of the client's workspace and key: the directory, the pod
 registry under `pod.lock`, the checks that a process is alive, the key, the connection and the
-handshake through `welcome`. `.here reason` where the client builds in its own process.
+handshake through `welcome`. `.here reason` where the client builds in its own process: `exit-timeout`
+where a process that it waits for has not exited (`awaitExit`).
 -/
 def connect (settings : Settings) (opts : ClientOptions) (run : Run) : IO Route := do
   let some dir := run.dir? | return .here "dir-not-covered"
@@ -534,7 +540,7 @@ def connect (settings : Settings) (opts : ClientOptions) (run : Run) : IO Route 
           if ← buildLockHeld lockFile then
             IO.eprintln (buildLockWaitMessage lockFile)
             waitLine := false
-      unless ← awaitExit entries do return .here "unreachable"
+      unless ← awaitExit entries do return .here "exit-timeout"
     | .awaitReady e sameKey => awaitReady pdir e sameKey
     | .evict victims => if let some route ← evict pdir victims then return route
     | .started shell e => return ← finishStart ctx shell e
@@ -708,14 +714,14 @@ def queryStatus (secretRoot : FilePath) (rec : Record) (workspace : String) (pla
 `lake resident status`: what the resident process of the workspace in the current directory and of
 this Lake build holds of its builds: how many of their jobs have finished, and how many entries their
 stores have, with its watch's state; with `place`, where the watch places each of those paths. `none` where no such
-process answers. It reads the pod registry and the process's record without `pod.lock`, never starts, stops, retires
-or reserves a process, loads no workspace and writes no line to the client log.
+process answers, or where `resolvePodRoot` refuses the pod directory. It reads the pod registry and the process's
+record without `pod.lock`, never starts, stops, retires or reserves a process, loads no workspace and writes no line to
+the client log.
 -/
 public def status (place : Array String := #[]) : BaseIO (Option StatusReply) := do
   let settings ← Settings.read
   unless settings.on && !settings.sandbox do return none
-  let some root ← realPathOf? (← podRoot) | return none
-  unless isCovered root do return none
+  let some root ← resolvePodRoot | return none
   let .ok cwd ← IO.currentDir.toBaseIO | return none
   let .ok workspace ← (IO.FS.realPath cwd).toBaseIO | return none
   let .ok lakeBuild ← lakeBuildFiles.toBaseIO | return none
