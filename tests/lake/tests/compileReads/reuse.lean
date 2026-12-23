@@ -84,11 +84,23 @@ def verdict (dir : FilePath) (reads : Array (Array String)) : IO ModuleReads := 
   check (id?.isNone || bytes == (← IO.FS.readBinFile f))
     "a file changed in place while hashed: no identity of other bytes"
   -- Racily clean (git's term): a file whose status changed within a timestamp tick of the read may change again within
-  -- the same tick with no change of its state, so it has no identity yet; it has one once the tick is past
-  IO.FS.writeFile f "fresh"
-  let (_, id?) ← withFileId f (IO.FS.readBinFile f)
-  check id?.isNone "a file read within a timestamp tick of its last change has no identity (racily clean)"
-  IO.sleep 30
+  -- the same tick with no change of its state, so it has no identity yet; it has one once the tick is past. Whether a
+  -- read lands within the tick depends on the machine's load, so each check first settles which side it is on
+  -- (`racyFor`): a read whose window is still open after it ran inside the window, and one taken after the window
+  -- closed is at rest. A write and its read are tried up to 50 times until the read lands inside the window
+  let mut inside := false
+  for _ in [0:50] do
+    IO.FS.writeFile f "fresh"
+    let (_, id?) ← withFileId f (IO.FS.readBinFile f)
+    if (← racyFor (← f.metadata)) > 0 then
+      check id?.isNone "a file read within a timestamp tick of its last change has no identity (racily clean)"
+      inside := true
+      break
+  check inside "a read landed within the timestamp tick of its file's write (50 tries), so the racy case was checked"
+  -- At rest: the window is waited out before the read, so the read is after it
+  let left ← racyFor (← f.metadata)
+  if left > 0 then IO.sleep (left / 1000000 + 1).toNat.toUInt32
+  check ((← racyFor (← f.metadata)) ≤ 0) "the read below comes after its file's timestamp tick"
   let (_, id?) ← withFileId f (IO.FS.readBinFile f)
   check id?.isSome "a file read at rest has its identity"
   -- An import artifact whose inode came back as a later file's: the same device and inode, another state
