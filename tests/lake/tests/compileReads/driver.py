@@ -105,6 +105,9 @@ KEPT (stale); a keyed row's second build, after an edit that changes nothing it 
                   `libLake_shared.so`, its `bin/lean --version`, and `IO.appPath`, an `exists` of `bin/lean`): KEPT,
                   and the record of every observation holds it while the record that `lean --reads` writes for the
                   module leaves it out (`Lean.ReadRecord.keyedByToolchain`), else RECORD; `data/other.txt` changes
+  tc-bvdecide     a theorem of `T.N` proved by `bv_decide`, which finds its solver, `cadical`, beside `IO.appPath` and
+                  runs it: KEPT, and its `exists` of `bin/lean` is recorded and left out as `tc-apppath`'s is, else
+                  RECORD; `data/other.txt` changes
   tc-metadata, tc-realpath, tc-listing   a `metadata` of `lib/lean/Init.olean`, a real path and a listing of `lib/lean`
                   under the toolchain, which no key determines (a toolchain install's modification times, real paths
                   and listings differ between machines with the same toolchain): NO KEY, and the record keeps the
@@ -577,6 +580,8 @@ RULE.update({
     "tc-symlink": ('do\n    ' + TC + 'IO.FS.readFile (tc / "lib" / "lean" / "cachehit-ws-link.txt")', False),
     # `IO.appPath` (bv_decide finds its solver beside it): an existence check of the program, `bin/lean`
     "tc-apppath": ('do\n    pure ((← IO.appPath).fileName.getD "")', False),
+    # `bv_decide` proves a theorem of `T.N` (`TC_IMPORTS`): it finds its solver beside `IO.appPath` and runs it
+    "tc-bvdecide": ('do\n    pure "proved"', False),
 })
 # The saves of module data through the runtime (`Lean.saveModuleData`) through a temporary file and a rename: over a
 # file that exists, whose success observes what is at the name, as a write through `IO.FS` over an existing file does;
@@ -590,19 +595,21 @@ TC_IMPORTS = {"tc-mmap": "import Lean.Environment\n", "tc-dlopen": "import Lean.
               "save-existing": "import Lean.Environment\n", "save-new": "import Lean.Environment\n",
               "nokey-uvchdir": "import Std.Internal.UV.System\n", "nokey-system": "import Std.Internal.UV.System\n",
               "nokey-digeststamped": "import Lean.Util.ModuleUsage.Basic\n",
-              "nokey-readstamped": "import Lean.Util.ModuleUsage.Basic\n"}
+              "nokey-readstamped": "import Lean.Util.ModuleUsage.Basic\n",
+              "tc-bvdecide": "import Std.Tactic.BVDecide\n"
+                             "theorem T.bv (x y z : BitVec 4) : x * (y + z) = x * y + x * z := by bv_decide\n"}
 TC_OBS = {"tc-exists": ("lib/lean/Init.olean", "exists"), "tc-open": ("lib/lean/Init.olean", "open"),
           "tc-mmap": ("lib/lean/Init/Prelude.olean", "mmap"), "tc-dlopen": ("lib/lean/libLake_shared.so", "dlopen"),
           "tc-exec": ("bin/lean", "exec"), "tc-metadata": ("lib/lean/Init.olean", "metadata"),
           "tc-realpath": ("lib/lean", "realpath"), "tc-listing": ("lib/lean", "readdir"),
           "tc-dotdot": ("ws:data/other.txt", "open"), "tc-symlink": ("lib/lean/cachehit-ws-link.txt", "open"),
-          "tc-apppath": ("bin/lean", "exists")}
+          "tc-apppath": ("bin/lean", "exists"), "tc-bvdecide": ("bin/lean", "exists")}
 # The toolchain rows whose observation the record spells by the real path of its object (`/proc/self/exe`)
-TC_REAL = ("tc-apppath",)
+TC_REAL = ("tc-apppath", "tc-bvdecide")
 # The toolchain rows whose observation the record keeps; it leaves out the others'
 TC_KEEP = ("tc-metadata", "tc-realpath", "tc-listing", "tc-dotdot", "tc-symlink")
 KEYED_RULES = ("keyed-control", "scratch-keep", "scratchdir-keep", "tc-exists", "tc-open", "tc-mmap", "tc-dlopen",
-               "tc-exec", "tc-symlink", "tc-apppath", "existskind")
+               "tc-exec", "tc-symlink", "tc-apppath", "tc-bvdecide", "existskind")
 # The part of the observed path that a no-key row's warning must name
 RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadata": "data/other.txt",
              "nokey-realpath": "data/link", "nokey-listing": "/data'", "nokey-create": "data/made.txt",

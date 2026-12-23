@@ -146,6 +146,9 @@ SYSTEM = [
     ("Std.Internal.UV.System.osUname", "import Std.Internal.UV.System", "Std.Internal.UV.System.osUname"),
     ("Std.Internal.UV.System.osGetPriority", "import Std.Internal.UV.System",
      "Std.Internal.UV.System.osGetPriority 0"),
+    # Sets the process's priority to the one it has, so that the compile runs on as it was
+    ("Std.Internal.UV.System.osSetPriority", "import Std.Internal.UV.System",
+     "Std.Internal.UV.System.osSetPriority 0 (← Std.Internal.UV.System.osGetPriority 0)"),
     ("Std.Net.interfaceAddresses", "import Std.Net.Addr", "Std.Net.interfaceAddresses"),
     ("Std.Internal.UV.DNS.getAddrInfo", "import Std.Internal.UV.DNS",
      'Std.Internal.UV.DNS.getAddrInfo "localhost" "" 0'),
