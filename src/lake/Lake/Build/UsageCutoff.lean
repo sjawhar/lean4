@@ -12,6 +12,7 @@ public import Std.Data.HashSet
 import Lean.Util.ModuleUsage
 import Lake.Config.Monad
 import Lake.Build.UsagePack
+import Lake.Util.LockedBuild
 
 /-!
 # Usage cutoff
@@ -1805,8 +1806,10 @@ def stampIs (file : ObservedFile) : BaseIO Bool := do
   | _ => return false
 
 /--
-Whether each file of `files`, a record's files with the stamps it was read under, was seen with its stamp after `t0`,
-the start of the decision that asks (`ContentHashes.t0`). Either a check of this build saw them all in one sweep and
+Whether each file of `files`, a record's files with the stamps it was read under, was seen with its stamp after `t0`:
+the start of the decision that asks (`ContentHashes.t0`), or, for files that only this process writes, the reading at
+which it took the build lock or last wrote one of them (`lockedSince?`). Either a check of this build saw them all in
+one sweep and
 then raised `observed` to a reading it took before that sweep, and that reading is later than `t0`
 (`Lean.ModuleUsage.ObservedAt.after`: acquire order, strictly greater); or the caller sees them all now, after which
 `observed` is raised to `t`, a reading the caller took before its first stat (`ObservedAt.raise`: release order, after
@@ -1824,7 +1827,8 @@ public def observedSince (observed : ModuleUsage.ObservedAt) (files : Array Obse
 /--
 Takes the artifact hashes of each `module` file of the closure (`importArts`) that the decision has not hashed from the
 build's earlier reads (`ArtsFact`): one read of the same paths each of whose files was seen with the recorded stamp
-after the decision started (`observedSince`). The decision then holds those hashes (`ContentHashes.arts`,
+after the decision started, or for files only this process writes after the lock's reading (`observedSince`). The
+decision then holds those hashes (`ContentHashes.arts`,
 `ContentHashes.taken`) for every later `contentHash` of them. A module of which the decision hashed a file already keeps
 the hashes it read. Returns how many modules it took.
 -/
@@ -1843,7 +1847,10 @@ def bindArts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) : J
   if cands.isEmpty then return 0
   -- before the first stat of the pass
   let t ← ModuleUsage.monoNow
-  let ok ← parallelMap cands fun (_, f) => observedSince f.observed f.files hashes.t0 t
+  -- A record of files only this process writes stands from the build lock on, else from the decision's start
+  let ok ← parallelMap cands fun (_, f) => do
+    let since ← lockedSince? (f.files.flatMap fun o => #[o.path] ++ o.pack?.toArray)
+    observedSince f.observed f.files (since.getD hashes.t0) t
   let mut taken := #[]
   let mut took := #[]
   for c in cands, b in ok do
@@ -2110,7 +2117,10 @@ def bindFacts (hashes : ContentHashes) (importArts : NameMap ImportArtifacts) (m
   if cands.isEmpty then return (snap, 0)
   -- before the first stat of the pass
   let t ← ModuleUsage.monoNow
-  let ok ← parallelMap cands fun (_, f) => observedSince f.observed f.files hashes.t0 t
+  -- A record of files only this process writes stands from the build lock on, else from the decision's start
+  let ok ← parallelMap cands fun (_, f) => do
+    let since ← lockedSince? (f.files.flatMap fun o => #[o.path] ++ o.pack?.toArray)
+    observedSince f.observed f.files (since.getD hashes.t0) t
   let mut took := #[]
   let mut taken := #[]
   for c in cands, b in ok do
