@@ -617,8 +617,11 @@ verified (exit 2, naming the module, before anything is written).
    rounds (the plain removals passed without them). So a failing replacement never costs a plain removal its
    verification.
 10. The restored build. The original sources are restored and built again, and every file must have its baseline
-    digest, but those already seen to differ between two builds of the same sources. A file that differs, or a failing
-    build, is an error: invalid (exit 2). Then every file is read once more: one that differs from this last snapshot
+    digest, but those already seen to differ between two builds of the same sources. A module whose files differ only
+    in its message log (its trace's `log`; its `.olean`, `.ilean` and `.c` the same) is not a function of the sources
+    in its messages alone: every proposal whose cone holds it is `invalid` ("the message log of M differs between two
+    builds of the same sources (the restored build)"), and the rest keep their verdicts. Any other file that differs,
+    or a failing build, is an error: invalid (exit 2). Then every file is read once more: one that differs from this last snapshot
     was changed by no build `verify` ran, and refuses the run (exit 2, "the workspace changed outside the build"). The
     environment variable `USAGE_IMPORTS_TEST_BEFORE_FINAL_READ`, for tests only, names a command (`sh -c`) that runs
     just before that read. The sources are restored on every exit, error or not.
