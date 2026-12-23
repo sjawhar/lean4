@@ -959,3 +959,33 @@ tk_rr_off tk_rr_bykey getGlobalInstancesByKey
 tk_rr_off tk_rr_erased isErased
 tk_rr_off tk_rr_unfold isDeclToUnfold
 tk_rr_off tk_rr_letunfold isLetDeclToUnfold
+
+# c-index (6), SIFT: each key's keep case with that key in the release's default set, which a test extends through
+# LAKE_USAGE_KEYS_DEFAULT_OFF_TEST (`Facts.defaultOff`), not through LAKE_USAGE_KEYS_OFF: `decide` reads the key whole,
+# so B compiles again, the site's cause is `default-off` and the reason names the default set (`tk_dflt_simp` from
+# `tk_simp_other`, `tk_dflt_grind` from `tk_grind_other`, `tk_dflt_inst` from `tk_inst_other`, whose classes decide).
+# The setting set but empty names no key, so B is kept as in `tk_simp_other` (`tk_dflt_empty`).
+tk_dflt_check() { # MESSAGE...: B compiled with these messages, for the release's default set
+  tk_reason; rd_built || return 1
+  local m
+  for m in "$@"; do rd_message "$m" || return 1; done
+  [ "${TREEKEYS_BASE:-}" = 1 ] && return 0
+  [ "$(rd_site cause)" = default-off ] &&
+    grep -qE "usage cutoff: decision T\.B: compile: .*, and its key [a-z]+ is in the release's default set$" "$(rd_log 1)"
+}
+tk_dflt_simp_s0() { tk_simp_other_s0; }
+tk_dflt_simp_s1() { tk_simp_other_s1; }
+tk_dflt_simp_env() { echo LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=simp; }
+tk_dflt_simp_c_check() { tk_dflt_check 1; }
+tk_dflt_grind_s0() { tk_grind_other_s0; }
+tk_dflt_grind_s1() { tk_grind_other_s1; }
+tk_dflt_grind_env() { echo LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=grind; }
+tk_dflt_grind_c_check() { tk_dflt_check 2; }
+tk_dflt_inst_s0() { tk_inst_other_s0; }
+tk_dflt_inst_s1() { tk_inst_other_s1; }
+tk_dflt_inst_env() { echo LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=inst; }
+tk_dflt_inst_c_check() { tk_dflt_check 1; }
+tk_dflt_empty_s0() { tk_simp_other_s0; }
+tk_dflt_empty_s1() { tk_simp_other_s1; }
+tk_dflt_empty_env() { echo LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=; }
+tk_dflt_empty_c_check() { tk_reason; tk_keep && rd_message 1; }

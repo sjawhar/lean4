@@ -64,3 +64,12 @@ one fact in Lake's replay or eager reader. They are not rows, and the gate's run
   `UsageDecide.directClosureParts` over the direct imports' own records as the compile imported them, the same function
   `closureCause` runs over their current records. A caller that writes its own key makes it the same way, after its
   closure check has bound each direct import's record to the closure the compile imported.
+
+## The default set (LINUX-4034)
+
+- **`defaultOff`**, new, in every row: `null`, or the names of usage keys (`Lean.ModuleUsage.UsageKey.name`) that the
+  row adds to the release's default set of keys read whole, `decide`'s `Facts.defaultOff`
+  (`UsageKey.releaseDefaultOff` with them added). A runner gives the decision that set: `run.py` sets
+  `LAKE_USAGE_KEYS_DEFAULT_OFF_TEST` to the names, comma-separated, which `Lake.usageKeysDefaultOff` reads, and leaves
+  it unset for `null`. The `default_off_*` rows use it: `Fix.N` is kept with the key applied, and compiled with the key
+  in the default set, its site's cause `default-off`.
