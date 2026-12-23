@@ -911,9 +911,14 @@ public def decide (f : Facts m) : m Decision := do
               else if bodyRead then "used-body-read" else "used-body"
           let recorders? := if cause? == some "used-body" then some (",".intercalate usage.usedBodyRecorders.toList)
             else none
+          -- a body-only change with no read of the body shown is the `bodies` key's to refine: while the default set
+          -- holds that key, the reason names it
+          let bodies := ModuleUsage.UsageKey.bodies.name
+          let note := if cause? == some "used-body" && f.defaultOff.any (·.name == bodies) then
+            s!", and its key {bodies} is in the release's default set" else ""
           return .compile
               {rule := "used-constant", module? := mm, declaration? := c, cause? := cause?, recorders? := recorders?}
-            s!"a constant it used, {c}, changed meaning"
+            s!"a constant it used, {c}, changed meaning{note}"
   -- A module it loaded with `import all` it also saw at its exported level, in its public scope: those reads are checked
   -- against that module's exported view (`Facts.viewE`).
   for (mm, consts) in usage.usedE do
