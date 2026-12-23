@@ -1040,6 +1040,12 @@ public def buildLockWaitMessage (lockFile : FilePath) : String :=
   s!"waiting for another Lake process building this workspace to finish (lock: {lockFile})"
 
 /--
+Whether this process has already printed `buildLockWaitMessage` for the next wait of `withBuildLock`: the resident
+process's client sets it where it waited for its process's build and then builds in its own process.
+-/
+public builtin_initialize buildLockWaitShown : IO.Ref Bool ← IO.mkRef false
+
+/--
 Runs `act` holding an exclusive `flock` on the workspace's `.lake/build.lock`, so that two Lake
 processes never build the same workspace at once (they would delete, rewrite, and cache each
 other's outputs mid-build). The lock is released when `act` finishes, or by the OS when the
@@ -1048,6 +1054,8 @@ which registers it as `buildLockHandle`), so if Lake is killed, the lock is held
 too: the compiler of a killed Lake cannot write into the workspace while another Lake builds it.
 A process that runs in a session of its own (the kept-module checker, the detached `lake cache push`,
 the cache token command) does not inherit it. (Windows releases the lock with the process.)
+While it waits, it prints `buildLockWaitMessage`, unless `buildLockWaitShown` says that the line is out; it clears
+that flag.
 Setting `LAKE_NO_BUILD_LOCK=1` disables it and the input lock (`acquireInputLock?`) of each module build
 and each promotion to the build service.
 -/
@@ -1062,8 +1070,9 @@ public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
     IO.eprintln s!"warning: could not open build lock '{lockFile}', building without it: {e}"
     pure none
   let some h := h? | act
+  let shown ← buildLockWaitShown.swap false
   unless (← h.tryLock) do
-    IO.eprintln (buildLockWaitMessage lockFile)
+    unless shown do IO.eprintln (buildLockWaitMessage lockFile)
     h.lock
   h.setInheritable true
   buildLockHandle.set (some h)

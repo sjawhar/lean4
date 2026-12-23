@@ -90,6 +90,47 @@ structure LoadedWs where
   envView : String
   files : Array (FilePath × Option FileId)
   git : Array GitState
+  /-- The packages directory, relative to the workspace's, under which the load found its `git` dependencies
+  (`loadPkgsDir`). -/
+  pkgsDir : FilePath
+  /-- The configuration files of the dependencies that the load could have read in place of theirs
+  (`LoadBefore.choices`), among `files`. -/
+  choices : Array FilePath
+
+/-- Why the process exits: the `reason` of its decision in the idle log (`Server.logExit`). -/
+inductive ExitReason where
+  /-- The idle deadline passed (`Server.idleLoop`). -/
+  | idle
+  /-- The keep of the build that reached the cap ended (`Server.endBuild`). -/
+  | cap
+  /-- `SIGTERM` came during a build whose client has gone (`Server.exitIfOrphaned`). -/
+  | orphaned
+  /-- The pod's memory reached the share, between builds or at a build's end. -/
+  | memory
+  /-- `SIGTERM` came between builds. -/
+  | sigterm
+  /-- A file of the Lake build or of the workspace, the workspace itself or the process's own files changed, or its pod
+  entry no longer names it (`Server.changed?`). -/
+  | changed
+  /-- Stores of a build's jobs that a job filled again after their drop (`Server.endBuild`). -/
+  | stores
+  /-- A build's load could import Lake's configuration environment again: a fresh process runs it
+  (`Server.importsAgain`). -/
+  | configImport
+  /-- A build's load made the process's imports of that environment more than one (`Server.serveBuild`). -/
+  | configImports
+
+/-- The idle log's `reason` for an exit of this reason. -/
+def ExitReason.name : ExitReason → String
+  | .idle => "idle"
+  | .cap => "cap"
+  | .orphaned => "orphaned"
+  | .memory => "memory"
+  | .sigterm => "sigterm"
+  | .changed => "changed"
+  | .stores => "stores"
+  | .configImport => "configImport"
+  | .configImports => "configImports"
 
 /-- Where the process is in its builds. -/
 inductive Phase where
@@ -111,11 +152,14 @@ structure Status where
   /-- The last driver's return, by the monotonic clock in milliseconds; admission before the first build. -/
   idleSince : Nat
   /-- Why the process exits once no client is served, where an end of a build decided it: the first decision's
-  `reason` and detail for the idle log (`logExit`). -/
-  exitWhy? : Option (String × String) := none
+  reason and detail for the idle log (`logExit`). -/
+  exitWhy? : Option (ExitReason × String) := none
   /-- Set under this lock once an exit is decided: no later build is admitted and no record write follows,
   since `shutdown` removes the record outside this lock. -/
   exiting : Bool := false
+  /-- Set under this lock once an exit's decision is in the idle log (`Server.logExit`): the idle deadline then logs no
+  decision of its own. -/
+  exitLogged : Bool := false
   /-- Whether the client of the build that runs is connected; `none` between builds, and from the exit's decision at the
   cap on (`endBuild`), when the one client counted can be one that waits for its `mismatch` frame. -/
   clientAlive? : Option (IO.Ref Bool) := none
@@ -234,6 +278,9 @@ structure Server where
   turnDelayMs : Nat
   /-- `LAKE_RESIDENT_IDLE_LOG`. -/
   idleLog? : Option FilePath
+  /-- `LAKE_RESIDENT_HOLD_EXIT` of the environment of the build that the process applied last (`applyRequest`): an exit
+  that `exitIfDue` decides waits once it is logged until the file exists. -/
+  holdExit : IO.Ref (Option FilePath)
   /-- `LAKE_RESIDENT_MAX_BUILDS`: the builds that the process serves before it exits at the end of the last one's
   keep. -/
   buildCap : Nat
@@ -248,6 +295,9 @@ structure Server where
   kept : IO.Ref (Option LoadedWs)
   /-- The identities of the workspace's files that the process watches, as the last build left them. -/
   watched : IO.Ref (Array (FilePath × Option FileId))
+  /-- The digests of the parts of the process's key under its cookie (`Key.partDigests`), once a client of that key has
+  said `hello` (`greet`); the record gives them. -/
+  keyParts : IO.Ref (Option Json)
   /-- Set where this build's load imported Lake's configuration environment again, which
   `importsAgain` should have handed over (`beforeImportEnv`). -/
   missedHandover : IO.Ref Bool
@@ -272,7 +322,7 @@ def Server.writeRecord (st : Server) (s : Status) : IO Unit := do
     format, id := st.id, pid := st.pid, startTime := st.startTime, workspace := st.workspace
     keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state := s.recordState
     idleSince := s.idleSince, startedAt := st.startedAt, builds := s.builds, buildCap := st.buildCap
-    watchSetupMs? := ← st.reuse.setupMs?
+    watchSetupMs? := ← st.reuse.setupMs?, keyParts? := ← st.keyParts.get
   }
   Resident.writeRecord st.pfx (r.toJson sha256s (← st.memory.atomically get).reading.toJson)
 
@@ -318,42 +368,54 @@ public def shutdown (pfx : FilePath) (id : String) : IO α := do
   removeSecret id
   IO.Process.forceExit 0
 
-/-- Appends an exit's decision to `LAKE_RESIDENT_IDLE_LOG`, where set: the origin and period of the idle deadline, the
-decision's time by the monotonic clock, its `reason` and, where the reason has one, its `detail`. The reason is `idle`
-(`idleLoop`), `cap` (`endBuild`), `orphaned` (`exitIfOrphaned`), or that of `exitIfDue`: `memory`, `sigterm`,
-`changed` (the detail names the change, `changed?`), or the end of a build's (`Status.exitWhy?`). -/
-def Server.logExit (st : Server) (reason : String) (origin now : Nat) (detail := "") : BaseIO Unit := do
+/-- Waits until `file` exists: the hold of a test setting. -/
+def holdUntil (file : FilePath) : BaseIO Unit := do
+  repeat
+    if ← file.pathExists then break
+    IO.sleep 10
+
+/-- Appends an exit's decision to `LAKE_RESIDENT_IDLE_LOG`, where set, and marks it logged (`Status.exitLogged`), under
+the status lock: the origin and period of the idle deadline, the decision's time by the monotonic clock, its `reason`
+(`ExitReason.name`) and, where the reason has one, its `detail`. Each exit that the process decides writes one: `idle`
+(`idleLoop`), `cap` (`endBuild`), `orphaned` (`exitIfOrphaned`), and those of `exitIfDue`: `memory`, `sigterm` and
+`changed` (the detail names the change, `changed?`), or the end of a build's (`Status.exitWhy?`): `changed`, `memory`,
+`stores`, `configImport` or `configImports`. -/
+def Server.logExit [Monad m] [MonadLiftT (ST IO.RealWorld) m] [MonadLiftT BaseIO m] (st : Server) (reason : ExitReason)
+    (origin now : Nat) (detail := "") : Std.AtomicT Status m Unit := do
+  modify fun s => {s with exitLogged := true}
   if let some log := st.idleLog? then
     appendLogLine log <| Json.mkObj <| [("pid", toJson st.pid), ("startTime", toJson st.startTime),
       ("originMs", toJson origin), ("periodMs", toJson st.idleMs), ("decidedAtMs", toJson now),
-      ("reason", Json.str reason)] ++ (if detail.isEmpty then [] else [("detail", Json.str detail)])
+      ("reason", Json.str reason.name)] ++ (if detail.isEmpty then [] else [("detail", Json.str detail)])
 
-/-- Exits for non-idle causes once no client is served (`clients`), with its decision in the idle log (`logExit`).
-Marks `exiting` under the status and joins the background task only after releasing that lock: the task's record
-notification takes it too. -/
+/-- Exits for non-idle causes once no client is served (`clients`): marks `exiting` and logs its decision (`logExit`)
+under the status, then, after releasing that lock, waits for the hold of the build that the process applied last
+(`holdExit`) and joins the background task, whose record notification takes the lock too. That join has no bound: where
+the task does not stop, the idle deadline ends the process (`idleLoop`). -/
 def Server.exitIfDue (st : Server) (checkFiles memoryOver : Bool) : IO Unit := do
-  let due? ← st.status.atomically do
+  let due ← st.status.atomically do
     let s ← get
-    if s.exiting || s.phase != .idle || s.clients > 0 then return none
-    let why? ← do
+    if s.exiting || s.phase != .idle || s.clients > 0 then return false
+    let why? : Option (ExitReason × String) ← do
       if s.exitWhy?.isSome then pure s.exitWhy?
-      else if memoryOver then pure (some ("memory", ""))
-      else if ← st.sigterm.isResolved then pure (some ("sigterm", ""))
-      else if checkFiles then pure ((← st.changed? (idle := true)).map (("changed", ·)))
+      else if memoryOver then pure (some (.memory, ""))
+      else if ← st.sigterm.isResolved then pure (some (.sigterm, ""))
+      else if checkFiles then pure ((← st.changed? (idle := true)).map ((ExitReason.changed, ·)))
       else pure none
-    let some why := why? | return none
+    let some (reason, detail) := why? | return false
     set {s with exiting := true}
+    st.logExit reason s.idleSince (← IO.monoMsNow) detail
     st.idleChanged.notifyAll
-    return some (why, s.idleSince, ← IO.monoMsNow)
-  if let some ((reason, detail), origin, now) := due? then
-    st.logExit reason origin now detail
+    return true
+  if due then
+    if let some hold ← st.holdExit.get then holdUntil hold
     discard st.reuse.requestStop
     st.reuse.stopBackground
     shutdown st.pfx st.id
 
 /-- Has the process exit once no client is served (`exitIfDue`), for `reason` with `detail` unless an earlier decision
 gave its own. -/
-def Server.requestExit (st : Server) (reason : String) (detail := "") : BaseIO Unit :=
+def Server.requestExit (st : Server) (reason : ExitReason) (detail := "") : BaseIO Unit :=
   discard <| (show IO Unit from st.status.atomically do
     modify fun s => {s with exitWhy? := s.exitWhy? <|> some (reason, detail)}).toBaseIO
 
@@ -364,19 +426,21 @@ def Server.exitAtCap (st : Server) : IO Unit := do
   if s.capped && s.clients == 0 then shutdown st.pfx st.id
 
 /-- The deadline has its own worker: neither maintenance nor a completed build's cleanup may postpone it.
-Origins only advance, so sleeping to an older deadline is safe. Even another exit's background join cannot
-disarm this deadline; every wake rechecks the status. -/
+Origins only advance, so sleeping to an older deadline is safe; every wake rechecks the status. At the deadline it ends
+the process also where another exit is decided, whose join of the background task need not end (`exitIfDue`); where
+that exit's decision is logged (`Status.exitLogged`), it logs none of its own. -/
 partial def Server.idleLoop (st : Server) : IO Unit := do
-  let (delay, origin, now) ← st.status.atomicallyOnce st.idleChanged
+  let delay ← st.status.atomicallyOnce st.idleChanged
     (do return !(← get).protectsIdle)
     (do
       let s ← get
       let now ← IO.monoMsNow
       let delay := idleDelayMs s.idleSince st.idleMs now
-      if delay == 0 then set {s with exiting := true}
-      return (delay, s.idleSince, now))
+      if delay == 0 then
+        set {s with exiting := true}
+        unless s.exitLogged do st.logExit .idle s.idleSince now
+      return delay)
   if delay == 0 then
-    st.logExit "idle" origin now
     discard st.reuse.requestStop
     shutdown st.pfx st.id
   else
@@ -395,7 +459,7 @@ def Server.exitIfOrphaned (st : Server) : IO Unit :=
     unless s.phase != .idle && s.clients == 1 && (← st.sigterm.isResolved) do return
     let some alive := s.clientAlive? | return
     unless ← alive.get do
-      st.logExit "orphaned" s.idleSince (← IO.monoMsNow)
+      st.logExit .orphaned s.idleSince (← IO.monoMsNow)
       shutdown st.pfx st.id
 
 /-- Reads the pod's memory (`readMemoryInto`) unless a build runs or frees what it held (`Phase`), whose jobs the read
@@ -463,7 +527,8 @@ inductive HandlerState where
 Reads the client's `hello` and answers it: `welcome` after the cookie, the format, the workspace and,
 for a build, the key; `mismatch` where one but the cookie differs, or where a build comes while the
 process is to exit. A status query compares no key and is answered in every state. A first frame
-that does not carry the cookie closes the connection with no answer.
+that does not carry the cookie closes the connection with no answer. The first build client of the process's key gives
+it the digests of that key's parts (`keyParts`), from the key that its `hello` carries.
 -/
 def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
   let some (type, payload) ← conn.readFrame? (some 10000) (maxLen := 1024 * 1024) | return none
@@ -480,18 +545,21 @@ def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
     else if (hello.getObjValAs? String "workspace").toOption != some st.workspace then some "workspace"
     else if isBuild && (hello.getObjValAs? String "keyHash").toOption != some st.keyHash then some "key"
     else none
+  if isBuild && part?.isNone && (← st.keyParts.get).isNone then
+    if let .ok key := hello.getObjVal? "key" >>= Key.fromJson? then
+      if key.hash == st.keyHash then st.keyParts.set (some (key.partDigests st.cookie))
   -- A build counts as a client from the step that checks the exit: the idle exit either refuses it here or waits for it
-  let (part?, state) ← st.status.atomically do
+  let part? ← st.status.atomically do
     let s ← get
     let exiting := s.exiting || s.exitWhy?.isSome || (← st.sigterm.isResolved)
     let part? := if isBuild && exiting then some "exiting" else part?
     if isBuild && part?.isNone then st.setStatus {s with clients := s.clients + 1}
-    return (part?, (← get).recordState)
+    return part?
   if let some part := part? then
     conn.send (st.mismatch part)
     return none
   try
-    conn.send (jsonFrame Frame.welcome (Json.mkObj [("pid", toJson st.pid), ("state", Json.str state)]))
+    conn.send (jsonFrame Frame.welcome (Json.mkObj [("pid", toJson st.pid)]))
   catch e =>
     if isBuild then
       st.status.atomically do
@@ -535,14 +603,19 @@ def Server.awaitTurn (st : Server) (conn : Conn) (handler : IO.Ref HandlerState)
   st.turn.lock
   return (generation, requestMs)
 
+/-- The file that the test setting `name` of the build's environment `env` names, where set and not empty. -/
+def envHold? (env : Array (String × String)) (name : String) : Option FilePath :=
+  (env.find? (·.1 == name)).bind fun (_, path) => if path.isEmpty then none else some (FilePath.mk path)
+
 /-- Makes the process's environment and directory the client's, with `LAKE_RESIDENT_SERVER`, and gives the watch the
-client's drain hold (`Watch.drainHold`). From here on only the build reads the environment: no job of an earlier build
-runs, the background walk and check have stopped (`Reuse.stopBackground`), and the drains of the timer and of a status
-query, which run beside this, read their hold from the watch. -/
+client's drain hold (`Watch.drainHold`) and the process its exit hold (`Server.holdExit`). From here on only the build
+reads the environment: no job of an earlier build runs, the background walk and check have stopped
+(`Reuse.stopBackground`), and the drains of the timer and of a status query, which run beside this, read their hold from
+the watch, as an exit reads its hold from the process. -/
 def Server.applyRequest (st : Server) (req : BuildRequest) : IO Unit := do
   if let some w := st.reuse.watch? then
-    w.drainHold.set <| (req.env.find? (·.1 == "LAKE_RESIDENT_WATCH_DRAIN_HOLD")).bind fun (_, path) =>
-      if path.isEmpty then none else some (FilePath.mk path)
+    w.drainHold.set (envHold? req.env "LAKE_RESIDENT_WATCH_DRAIN_HOLD")
+  st.holdExit.set (envHold? req.env "LAKE_RESIDENT_HOLD_EXIT")
   for (name, _) in ← Std.Internal.UV.System.osEnviron do
     unless req.env.any (·.1 == name) do Std.Internal.UV.System.osUnsetenv name
   for (name, value) in req.env do
@@ -578,17 +651,36 @@ def envLoadView (e : Lake.Env) : String :=
     toString e.initSharedLibPath, toString e.initPath, e.toolchain
   ]
 
-/-- The files that a load reads and never writes: the package overrides `overrides`, the `--packages` files and the
-system configuration. -/
-def readOnlyInputs (overrides : FilePath) (opts : BuildOptions) : Array FilePath :=
-  #[overrides] ++ opts.packagesFiles ++ opts.lakeEnv.lakeConfig?.toArray
+/-- The configuration files that `resolveConfigFile` tries, in its order, for the configuration name `rel` of the
+package in `dir`: `rel` where it has an extension, else `rel` with `.lean`, then with `.toml`. -/
+def configCandidates (dir rel : FilePath) : Array FilePath :=
+  let file := dir / rel
+  if file.extension.isSome then #[file] else #[file.addExtension "lean", file.addExtension "toml"]
 
-/-- The files that the load of `ws` read: each package's configuration file and manifest, then `readOnlyInputs`. -/
-def loadInputFiles (ws : Workspace) (opts : BuildOptions) : Array FilePath := Id.run do
+/-- Where the configuration name `rel` of the package in `dir` has no extension, both files that it can name
+(`configCandidates`), else none. A load reads the `.lean` file where it exists, so that one made beside the `.toml` file
+that a load read changes what the next load reads. -/
+def configChoices (dir rel : FilePath) : Array FilePath :=
+  if (dir / rel).extension.isSome then #[] else configCandidates dir rel
+
+/-- The files whose package entries a load applies over the root manifest's, in this order
+(`Workspace.materializeDeps`): the package overrides `overrides`, then the `--packages` files. -/
+def overrideSources (overrides : FilePath) (opts : BuildOptions) : Array FilePath :=
+  #[overrides] ++ opts.packagesFiles
+
+/-- The files that a load reads and never writes, each compared present or absent: the override sources
+(`overrideSources`), the system configuration and the root's configuration choices (`configChoices`). -/
+def readOnlyInputs (overrides : FilePath) (opts : BuildOptions) : Array FilePath :=
+  overrideSources overrides opts ++ opts.lakeEnv.lakeConfig?.toArray ++
+    configChoices opts.wsDir (opts.configFile?.getD defaultConfigFile)
+
+/-- The files that the load of `ws` read: each package's configuration file and manifest, then `readOnlyInputs`, then
+the configuration choices of its dependencies `choices` (`LoadBefore.choices`). -/
+def loadInputFiles (ws : Workspace) (opts : BuildOptions) (choices : Array FilePath) : Array FilePath := Id.run do
   let mut files : Array FilePath := #[]
   for pkg in ws.packages do
     files := files.push pkg.configFile |>.push pkg.manifestFile
-  return files ++ readOnlyInputs ws.packageOverridesFile opts
+  return files ++ readOnlyInputs ws.packageOverridesFile opts ++ choices
 
 /-- The compiled configurations of the packages (`LoadConfig.configDir`), which a load writes where it elaborates a
 configuration file. -/
@@ -603,22 +695,28 @@ def configOutputs (ws : Workspace) : BaseIO (Array FilePath) := do
   return files
 
 /-- The files of the load of `ws` whose identities a kept workspace records: `loadInputFiles`, then `configOutputs`. -/
-def loadFiles (ws : Workspace) (opts : BuildOptions) : BaseIO (Array FilePath) :=
-  return loadInputFiles ws opts ++ (← configOutputs ws)
+def loadFiles (ws : Workspace) (opts : BuildOptions) (choices : Array FilePath) : BaseIO (Array FilePath) :=
+  return loadInputFiles ws opts choices ++ (← configOutputs ws)
 
-/-- The directory of the `git` repository that `materializeGitRepo` reads for the package `pkg` of `ws`: for a package
-in the workspace's packages directory, `<packagesDir>/<name>`, whose `subDir` the package's directory can be; else the
-package's directory. -/
-def repoDir (ws : Workspace) (pkg : Package) : FilePath :=
-  let rel := ws.relPkgsDir / pkg.prettyName
+/-- The packages directory, relative to the workspace's, under which the load of `ws` materialized its dependencies
+(`Workspace.materializeDeps`): the root manifest's `packagesDir`, else the workspace's. -/
+def loadPkgsDir (ws : Workspace) : BaseIO FilePath := do
+  let .ok (some manifest) ← (Manifest.load? ws.manifestFile).toBaseIO | return ws.relPkgsDir
+  return manifest.packagesDir?.getD ws.relPkgsDir
+
+/-- The directory of the `git` repository that `materializeGitRepo` reads for the package `pkg` of `ws`, whose load
+materialized its dependencies under `pkgsDir` (`loadPkgsDir`): for a package there, `<pkgsDir>/<name>`, whose `subDir`
+the package's directory can be; else the package's directory. -/
+def repoDir (ws : Workspace) (pkgsDir : FilePath) (pkg : Package) : FilePath :=
+  let rel := pkgsDir / pkg.prettyName
   if rel.components.isPrefixOf pkg.relDir.components then ws.dir / rel else pkg.dir
 
 /-- The state of each dependency that is a `git` repository (`repoDir`), each read on a task of its own. -/
-def gitStates (ws : Workspace) : BaseIO (Array GitState) := do
+def gitStates (ws : Workspace) (pkgsDir : FilePath) : BaseIO (Array GitState) := do
   let tasks : Array (Task (Option GitState)) ← ws.packages.filterMapM fun pkg => do
     if pkg.wsIdx == 0 then return none
     some <$> BaseIO.asTask (prio := .dedicated) do
-      let dir := repoDir ws pkg
+      let dir := repoDir ws pkgsDir pkg
       let repo : GitRepo := ⟨dir⟩
       unless ← repo.gitExists do return none
       return some {
@@ -643,14 +741,14 @@ structure LoadCheck where
 
 /--
 Checks the load's inputs but the `git` repositories (`gitChecks`): the options of the command line
-that the load reads, the `Lake.Env` fields that it reads, and the identity of each file that it read.
-`-R` and `--update` always load again.
+that the load reads, the `Lake.Env` fields that it reads, and the identity of each file that it read or could have read
+in place of one (`configChoices`), present or absent. `-R` and `--update` always load again.
 -/
 def Server.loadInputs (st : Server) (args : List String) : IO LoadCheck := do
   let some (.ok opts) ← st.driver.readOptions args | return {}
   let some k ← st.kept.get | return {opts? := opts}
   unless opts.sameLoad k.opts && envLoadView opts.lakeEnv == k.envView do return {opts? := opts}
-  unless (← snapshot (← loadFiles k.ws opts)) == k.files do return {opts? := opts}
+  unless (← snapshot (← loadFiles k.ws opts k.choices)) == k.files do return {opts? := opts}
   return {opts? := opts, candidate? := k}
 
 /-- The three checks that `materializeGitRepo` makes of each `git` dependency of the kept workspace,
@@ -658,7 +756,7 @@ which keep it only where none differs from its load. -/
 def gitChecks (check : LoadCheck) : BaseIO LoadCheck := do
   let some k := check.candidate? | return check
   let some opts := check.opts? | return check
-  let git ← gitStates k.ws
+  let git ← gitStates k.ws k.pkgsDir
   unless git == k.git do return check
   let warnings := git.filterMap fun g =>
     if g.dirty then some s!"{g.name}: repository has local changes:\n  {g.dir}" else none
@@ -1018,12 +1116,10 @@ def Server.handling (st : Server) (conn : Conn) (req : BuildRequest) (generation
   st.reuse.handling generation
   return {req, cancelTk, alive, buf, out, err}
 
-/-- The configuration file of the package in `dir` as `resolveConfigFile` finds `rel`: `rel` where it
-has an extension, else `rel` with `.lean`, else with `.toml`; `none` where there is none. -/
-def resolveConfig? (dir rel : FilePath) : BaseIO (Option FilePath) := do
-  let file := dir / rel
-  let files := if file.extension.isSome then [file] else [file.addExtension "lean", file.addExtension "toml"]
-  files.findM? (·.pathExists)
+/-- The configuration file of the package in `dir` as `resolveConfigFile` finds `rel` (`configCandidates`); `none` where
+there is none. -/
+def resolveConfig? (dir rel : FilePath) : BaseIO (Option FilePath) :=
+  (configCandidates dir rel).findM? (·.pathExists)
 
 /-- The packages that the TOML configuration file `file` of the package in `dir` requires; `none` where
 it cannot be read or parsed. -/
@@ -1041,23 +1137,26 @@ def entryDir (wsDir relPkgsDir : FilePath) (entry : PackageEntry) : FilePath :=
     | some subDir => gitDir / subDir
     | none => gitDir
 
+/-- The package entries of each of the override sources `sources` (`overrideSources`), in their order; `none` where one
+cannot be read or parsed. A missing source has none (`Manifest.tryLoadEntries`). -/
+def readOverrides? (sources : Array FilePath) : BaseIO (Option (Array (Array PackageEntry))) := do
+  let mut all := #[]
+  for file in sources do
+    let .ok entries ← (Manifest.tryLoadEntries file).toBaseIO | return none
+    all := all.push entries
+  return some all
+
 /-- The root manifest in `wsDir`, with each package entry that a load reads before it materializes the packages
-(`Workspace.materializeDeps`): the manifest's, then those of the package overrides `overrides` and of the `--packages`
-files `packagesFiles`, an entry in place of an earlier one of its name, with each name in the order of the files;
-`none` where the root has no manifest, or where one of those files cannot be read or parsed. -/
-def readEntries? (wsDir overrides : FilePath) (packagesFiles : Array FilePath) :
+(`Workspace.materializeDeps`): the manifest's, then those of the override sources `overrides` (`readOverrides?`), an
+entry in place of an earlier one of its name, with each name in the order of the files; `none` where the root has no
+manifest that can be read. -/
+def readEntries? (wsDir : FilePath) (overrides : Array (Array PackageEntry)) :
     BaseIO (Option (Manifest × NameMap PackageEntry × Array Name)) := do
   let .ok (some manifest) ← (Manifest.load? (wsDir / defaultManifestFile)).toBaseIO | return none
-  let mut entries := mkNameMap PackageEntry
-  let mut names : Array Name := #[]
-  let mut sources := #[manifest.packages]
-  for file in #[overrides] ++ packagesFiles do
-    let .ok more ← (Manifest.tryLoadEntries file).toBaseIO | return none
-    sources := sources.push more
-  for source in sources do
-    for entry in source do
-      entries := entries.insert entry.name entry
-      names := names.push entry.name
+  let add (acc : NameMap PackageEntry × Array Name) (entry : PackageEntry) :=
+    (acc.1.insert entry.name entry, acc.2.push entry.name)
+  let init := manifest.packages.foldl add (mkNameMap PackageEntry, #[])
+  let (entries, names) := overrides.foldl (fun acc source => source.foldl add acc) init
   return some (manifest, entries, names)
 
 /-- `path` with its links resolved where it exists, as the load names a package's directory and configuration file
@@ -1080,11 +1179,17 @@ def gitStateFiles (dir : FilePath) : BaseIO (Array FilePath) := do
   return files
 
 /-- The identities of the inputs of a load and of the state files (`gitStateFiles`) of each `git` repository that
-existed then (`git`), taken before the load began (`Server.loadBefore`): the inputs that the load only reads
-(`readOnly`, `readOnlyInputs`) by their paths, and the other inputs (`files`) and the repositories by their paths with
-their links resolved (`realKey`). -/
+existed then (`git`), taken before the build's driver parsed its command line (`Server.loadBefore`). By their paths,
+each compared present or absent: the files that the load only reads (`readOnly`, `readOnlyInputs`) and the
+configuration choices of its dependencies (`choices`). By their paths with their links resolved (`realKey`): the
+repositories, and `files`, which holds the root manifest, the configuration files and manifests that the files that the
+load reads first name, and every file of the kept workspace's load (`LoadedWs.files`, its read-only inputs and compiled
+configurations included). -/
 structure LoadBefore where
   readOnly : Array (FilePath × Option FileId)
+  /-- The configuration choices (`configChoices`) of each package whose entry the root manifest or an override source
+  gives, where its directory existed: a package that the load clones has nothing to compare. -/
+  choices : Array (FilePath × Option FileId)
   files : Array (String × Option FileId)
   git : Array (String × Array (FilePath × Option FileId))
   /-- The root's manifest was missing while a package overrides file or a `--packages` file named a package, or could
@@ -1092,17 +1197,18 @@ structure LoadBefore where
   the manifest that it writes and applies them. -/
   overridesUnread : Bool
 
-/-- Whether the inputs that the load only reads, read again by their paths, are as they were before the load began
-(`LoadBefore`), one that was missing then missing still, and whether each of `files`, taken after the load, and the
-state files of each repository of `git`, read now, are as they were then. Of `files`, an input of a package or a
-repository that did not exist then, and a path that no input before the load named, have nothing to compare: the load
-made them, as it makes a missing manifest or clones a missing package, or they are of a package that the load found in
-its configuration files alone. The state files are read after `git`, so that `git` holds no change that they miss. The
-working tree's changes (`dirty`) are not compared: they only decide a warning, which the next build takes from the state
-that it reads (`gitChecks`). -/
+/-- Whether the files that the load only reads and the configuration choices, read again by their paths, are as they
+were before the build's driver began (`LoadBefore`), one that was missing then missing still, and whether each of
+`files`, taken after the load, and the state files of each repository of `git`, read now, are as they were then. Of
+`files`, an input of a package or a repository that did not exist then, and a path that no input before the load
+named, have nothing to compare: the load made them, as it makes a missing manifest or clones a missing package, or they
+are of a package that the load found in its configuration files alone. The state files are read after `git`, so that
+`git` holds no change that they miss. The working tree's changes (`dirty`) are not compared: they only decide a
+warning, which the next build takes from the state that it reads (`gitChecks`). -/
 def LoadBefore.unchanged (b : LoadBefore) (files : Array (FilePath × Option FileId)) (git : Array GitState) :
     BaseIO Bool := do
   unless (← snapshot (b.readOnly.map (·.1))) == b.readOnly do return false
+  unless (← snapshot (b.choices.map (·.1))) == b.choices do return false
   for (path, id?) in files do
     let key ← realKey path
     if let some (_, some id) := b.files.find? (·.1 == key) then
@@ -1115,59 +1221,66 @@ def LoadBefore.unchanged (b : LoadBefore) (files : Array (FilePath × Option Fil
   return true
 
 /--
-The identities of the inputs of a load of `opts` and of the state files of its `git` repositories, before the load and
-with no `git` process, as far as the files that the load reads first name them: the inputs that it only reads
-(`readOnlyInputs`); the root's configuration file and manifest; the inputs and repositories of the kept workspace's
-load; and the configuration file and manifest of each package that the root's manifest, the package overrides and the
-`--packages` files name (`readEntries?`), with its directory, or for a `git` package its repository's (`repoDir`).
+The identities of the inputs of a load of `opts` and of the state files of its `git` repositories, before the build's
+driver parses its command line, whose read of the `--packages` files gives the entries that the load applies
+(`Server.runBuild`), and with no `git` process, as far as the files that the load reads first name them: the files that
+it only reads (`readOnlyInputs`); the root's configuration file and manifest; the inputs and repositories of the kept
+workspace's load; and of each package that the root's manifest and the override sources name (`readEntries?`), its
+configuration file, its configuration choices where its directory exists, its manifest, and its directory, or for a
+`git` package its repository's (`repoDir`).
 -/
 def Server.loadBefore (st : Server) (opts : BuildOptions) : BaseIO LoadBefore := do
   let wsDir := opts.wsDir
   let k? ← st.kept.get
-  let overrides := match k? with
+  let overridesFile := match k? with
     | some k => k.ws.packageOverridesFile
     | none => wsDir / defaultLakeDir / "package-overrides.json"
-  let readOnly ← snapshot (readOnlyInputs overrides opts)
+  let readOnly ← snapshot (readOnlyInputs overridesFile opts)
   let mut files := #[wsDir / defaultManifestFile]
   if let some root ← resolveConfig? wsDir (opts.configFile?.getD defaultConfigFile) then files := files.push root
   let mut dirs : Array FilePath := #[]
+  let mut choices : Array FilePath := #[]
   if let some k := k? then
     files := files ++ k.files.map (·.1)
     dirs := dirs ++ k.git.map (·.dir)
-  if let some (manifest, entries, names) ← readEntries? wsDir overrides opts.packagesFiles then
-    let relPkgsDir := manifest.packagesDir?.getD ((k?.map (·.ws.relPkgsDir)).getD defaultPackagesDir)
-    for name in names do
-      let some entry := entries.find? name | continue
-      let dir := entryDir wsDir relPkgsDir entry
-      dirs := dirs.push (if entry.src matches .git .. then wsDir / relPkgsDir / entry.dirName else dir)
-      if let some config ← resolveConfig? dir entry.configFile then files := files.push config
-      files := files.push (dir / (entry.manifestFile?.getD defaultManifestFile))
+  let overrides? ← readOverrides? (overrideSources overridesFile opts)
+  if let some overrides := overrides? then
+    if let some (manifest, entries, names) ← readEntries? wsDir overrides then
+      let relPkgsDir := manifest.packagesDir?.getD ((k?.map (·.ws.relPkgsDir)).getD defaultPackagesDir)
+      for name in names do
+        let some entry := entries.find? name | continue
+        let dir := entryDir wsDir relPkgsDir entry
+        dirs := dirs.push (if entry.src matches .git .. then wsDir / relPkgsDir / entry.dirName else dir)
+        if ← dir.isDir then choices := choices ++ configChoices dir entry.configFile
+        if let some config ← resolveConfig? dir entry.configFile then files := files.push config
+        files := files.push (dir / (entry.manifestFile?.getD defaultManifestFile))
   let mut git : Array (String × Array (FilePath × Option FileId)) := #[]
   for dir in dirs do
     let key ← realKey dir
     if git.any (·.1 == key) then continue
     let state ← snapshot (← gitStateFiles (FilePath.mk key))
     if let some (_, some _) := state[0]? then git := git.push (key, state)
+  let choiceIds ← snapshot choices
   let ids ← files.mapM fun f => return (← realKey f, ← fileId? f)
   let overridesUnread ← do
     if (← fileId? (wsDir / defaultManifestFile)).isSome then pure false
-    else (#[overrides] ++ opts.packagesFiles).anyM fun f => do
-      match ← (Manifest.tryLoadEntries f).toBaseIO with
-      | .ok entries => return !entries.isEmpty
-      | .error _ => return true
-  return {readOnly, files := ids, git, overridesUnread}
+    else pure (overrides?.all (·.any (!·.isEmpty)))
+  return {readOnly, choices := choiceIds, files := ids, git, overridesUnread}
 
-/-- Keeps `ws`, which this build loaded, with the inputs of its load, unless one changed after the load began
+/-- Keeps `ws`, which this build loaded, with the inputs of its load, unless one changed after the build's driver began
 (`LoadBefore.unchanged`): the workspace could hold what the load read before the change, while the identities that the
 next build compares are those after it; and unless the load read no overrides that the next load applies
 (`LoadBefore.overridesUnread`). The compiled configurations, which the load itself writes, are not compared. -/
 def Server.keep (st : Server) (ws : Workspace) (opts : BuildOptions) (before : LoadBefore) : BaseIO Unit := do
   if before.overridesUnread then return
-  let inputs ← snapshot (loadInputFiles ws opts)
-  let git ← gitStates ws
+  let choices := before.choices.map (·.1)
+  let inputs ← snapshot (loadInputFiles ws opts choices)
+  -- Read once `inputs` holds the root manifest's identity, which the next build compares
+  let pkgsDir ← loadPkgsDir ws
+  let git ← gitStates ws pkgsDir
   unless ← before.unchanged inputs git do return
   let files := inputs ++ (← snapshot (← configOutputs ws))
-  st.kept.set (some {ws, opts, envView := envLoadView opts.lakeEnv, files, git})
+  st.kept.set (some {ws, opts, envView := envLoadView opts.lakeEnv, files, git, pkgsDir, choices})
 
 /--
 Whether this build's load could import Lake's configuration environment again, in a process that has
@@ -1191,7 +1304,8 @@ def Server.importsAgain (st : Server) (check : LoadCheck) : IO Bool := do
   searchPathRef.set opts.lakeEnv.leanSearchPath
   let wsDir := opts.wsDir
   let some root ← resolveConfig? wsDir (opts.configFile?.getD defaultConfigFile) | return true
-  let some (manifest, entries, names) ← readEntries? wsDir k.ws.packageOverridesFile opts.packagesFiles | return true
+  let some overrides ← readOverrides? (overrideSources k.ws.packageOverridesFile opts) | return true
+  let some (manifest, entries, names) ← readEntries? wsDir overrides | return true
   let relPkgsDir := manifest.packagesDir?.getD k.ws.relPkgsDir
   let mut configs : Array (FilePath × FilePath) := #[(wsDir, root)]
   let mut seen : NameSet := {}
@@ -1223,20 +1337,27 @@ def Server.endLoad (st : Server) : BaseIO Unit := do
   if (← importEnvMissCount) > 0 then beforeImportEnv.set (st.missedHandover.set true)
 
 /-- Runs the build: Lake's own `lake build` of the request, on the kept workspace where `check` allows
-it. Returns the exit code of `lake` and whether the build loaded the workspace. A load drops the kept
-results, which hold the old workspace's objects, and gives the watch the new workspace's directories
-(`Reuse.onLoad`) before the build's first module check. The build's streams are the client's: this thread's Lean
-streams, and descriptors 1 and 2 where `FdRelays.start` relays them, which each way out of the driver restores before
-the `exit` frame, and whose bytes an exit that the build calls gives the client first (`FdRelays.deliver`). -/
+it. Returns the exit code of `lake` and whether the build loaded the workspace. The identities that a load's keep
+compares are those from before the driver (`loadBefore`). A load first appends a line to the file of the build's
+`LAKE_RESIDENT_HOLD_LOAD` with `.held` added to its name and waits for that hold (`envHold?`); it drops the kept
+results, which hold the old workspace's objects, and gives the watch the new workspace's directories (`Reuse.onLoad`)
+before the build's first module check. The build's streams are the client's: this thread's Lean streams, and
+descriptors 1 and 2 where `FdRelays.start` relays them, which each way out of the driver restores before the `exit`
+frame, and whose bytes an exit that the build calls gives the client first (`FdRelays.deliver`). -/
 def Server.runBuild (st : Server) (h : Handled) (check : LoadCheck) : IO (UInt32 × Bool) := do
   let loaded ← IO.mkRef false
+  -- Before the driver's parse of the command line, whose read of the `--packages` files the load applies
+  let before? : Option (BuildOptions × LoadBefore) ← if check.kept?.isSome then pure none else
+    check.opts?.mapM fun opts => do return (opts, ← st.loadBefore opts)
   let hooks : BuildHooks := {
     cancelTk := h.cancelTk
     workspace := fun config => do
       if let some (ws, warnings) := check.kept? then
         for warning in warnings do logWarning warning
         return ws
-      let before? ← check.opts?.mapM fun opts => do return (opts, ← st.loadBefore opts)
+      if let some hold := envHold? h.req.env "LAKE_RESIDENT_HOLD_LOAD" then
+        appendLogLine (hold.addExtension "held") (Json.mkObj [("pid", toJson st.pid)])
+        holdUntil hold
       st.kept.set none
       st.reuse.beforeLoad
       let ws ← tryFinally (loadWorkspace config) st.endLoad
@@ -1397,14 +1518,14 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
     return (keptStore?, ← held.stores.filterM fun store => do return storeSize (← store.get) > 0)
   let (keptStore?, left) ← IO.wait freeing
   st.held.atomically (set ({stores := left, keptStore?} : HeldState))
-  let cap? : Option (Nat × Nat) ← st.status.atomically do
+  let cap ← st.status.atomically do
     let s ← get
-    unless s.builds ≥ st.buildCap && !s.exiting do return none
+    unless s.builds ≥ st.buildCap && !s.exiting do return false
     set {s with exiting := true, capped := true, clientAlive? := none}
+    st.logExit .cap s.idleSince (← IO.monoMsNow)
     st.idleChanged.notifyAll
-    return some (s.idleSince, ← IO.monoMsNow)
-  if let some (origin, now) := cap? then
-    st.logExit "cap" origin now
+    return true
+  if cap then
     discard st.reuse.requestStop
     return
   -- The build that stopped the keep waits only for the stop and the drop: it resets the process's state
@@ -1412,7 +1533,7 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
   let stopped ← st.reuse.keepStopped
   unless stopped do resetProcessState st.stderr
   -- A refilled store's jobs may still hold the workers, which the release's tasks would wait for
-  if !left.isEmpty then st.requestExit "stores" s!"{left.size} stores refilled after their drop"
+  if !left.isEmpty then st.requestExit .stores s!"{left.size} stores refilled after their drop"
   else if !stopped then releasePoolMemory
   st.markIdle
   unless (← st.status.atomically get).exiting do
@@ -1506,7 +1627,7 @@ def Server.serveBuild (st : Server) (conn : Conn) (req : BuildRequest) (generati
   if let some part ← st.changed? then
     h.buf.flush (close := true)
     conn.send (st.mismatch part)
-    st.requestExit "changed" part
+    st.requestExit .changed part
     return
   st.missedHandover.set false
   let check ← (do gitChecks (← st.loadInputs h.req.args)).toBaseIO
@@ -1514,13 +1635,13 @@ def Server.serveBuild (st : Server) (conn : Conn) (req : BuildRequest) (generati
     if ← st.importsAgain check then
       h.buf.flush (close := true)
       conn.send (st.mismatch "configImport" [("configImports", toJson (← importEnvMissCount))])
-      st.requestExit "configImport"
+      st.requestExit .configImport
       return
   let result ← (show IO (UInt32 × Bool) from do st.runBuild h (← IO.ofExcept check)).toBaseIO
   st.reply conn h result
   -- A load that imported twice, a first load's two imports arrays or a missed handover: the process
   -- holds no copy of the imported files past this build
-  if (← importEnvMissCount) > 1 then st.requestExit "configImports" s!"{← importEnvMissCount} imports"
+  if (← importEnvMissCount) > 1 then st.requestExit .configImports s!"{← importEnvMissCount} imports"
 
 /-- Ends a build client's service, including its queued or completed count, with the record's state that follows
 (`Status.recordState`). -/
@@ -1583,7 +1704,7 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
   | _ => pure ()
   st.exitAtCap
   -- A build that ends with `AnonPages` at the share: the process exits once its clients have their answers
-  if ← st.readMemory then st.requestExit "memory"
+  if ← st.readMemory then st.requestExit .memory
   st.exitIfDue (checkFiles := false) (memoryOver := false)
 
 /-- Accepts each connection, served on a thread of its own. -/
@@ -1666,11 +1787,12 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     keyHash := entry.keyHash, cookie, idleMs := settings.idleSecs * 1000, startedAt
     buildLockOff := ← isBuildLockDisabled
     lakeBuild, hashPieceDelayMs := settings.hashPieceDelayMs, hash := ← Std.Mutex.new {}, sigterm
-    turnDelayMs := settings.turnDelayMs, idleLog? := settings.idleLog?, buildCap := settings.maxBuilds
+    turnDelayMs := settings.turnDelayMs, idleLog? := settings.idleLog?, holdExit := ← IO.mkRef none
+    buildCap := settings.maxBuilds
     status := ← Std.Mutex.new {idleSince := now}, idleChanged := ← Std.Condvar.new
     turn := ← Std.BaseMutex.new, held := ← Std.Mutex.new {}, kept := ← IO.mkRef none
     watched := ← IO.mkRef #[], missedHandover := ← IO.mkRef false, reuse := ← Reuse.new settings, driver
-    stderr := ← IO.getStderr
+    stderr := ← IO.getStderr, keyParts := ← IO.mkRef none
     memorySettings, memory, lockHandle, signalHandler
   }
   st.watched.set (← snapshot st.watchedFiles)

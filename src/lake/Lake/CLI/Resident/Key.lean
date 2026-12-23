@@ -138,7 +138,7 @@ public def builtinIgnored : Array String :=
   #["PI_TOOL_CALL_ID", "_", "OLDPWD", "PWD", "SHLVL", "LAKE_RESIDENT_WATCH_LOG", "LAKE_RESIDENT_WATCH_DRAIN_HOLD",
     "LAKE_RESIDENT_WATCH_NO_DTYPE", "LAKE_RESIDENT_WATCH_HOLD_WALK", "LAKE_RESIDENT_WATCH_HOLD_CHECK",
     "LAKE_RESIDENT_WATCH_HOLD_NOTIFY", "LAKE_RESIDENT_WATCH_HOLD_RETIRED", "LAKE_RESIDENT_WATCH_HOLD_KEEP",
-    "LAKE_LINK_CARRY_LOG"]
+    "LAKE_RESIDENT_HOLD_LOAD", "LAKE_RESIDENT_HOLD_EXIT", "LAKE_LINK_CARRY_LOG"]
 
 /-- The names of a `LAKE_RESIDENT_ENV_IGNORE` value `list`: comma-separated, trimmed, the empty ones left out. -/
 public def envIgnoreNames (list : String) : Array String :=
@@ -176,6 +176,65 @@ public def Key.toJson (k : Key) : Json :=
 /-- The key's hash, which the record and the `hello` carry. -/
 public def Key.hash (k : Key) : String :=
   (sha256Bytes k.toJson.compress.toUTF8).hex
+
+/-- The key that the JSON `j` of `Key.toJson` gives. -/
+public def Key.fromJson? (j : Json) : Except String Key := do
+  let env ← (← (← j.getObjVal? "env").getObj?).toArray.mapM fun (name, value) => do return (name, ← value.getStr?)
+  let toolchain ← j.getObjVal? "toolchain"
+  let toolchainFile? ← match toolchain.getObjValD "file" with
+    | .null => pure none
+    | file => some <$> FileId.fromJson? file
+  return {
+    env, limits := ← j.getObjValAs? String "limits", sigIgn? := ← j.getObjValAs? (Option String) "sigIgn"
+    toolchainFile?, sysroot := ← toolchain.getObjValAs? String "sysroot"
+  }
+
+/-- The 32 bytes of the digest `d`. -/
+def digestBytes (d : Sha256) : ByteArray := Id.run do
+  -- The digits are lowercase: `0`-`9` are 48-57 and `a`-`f` 97-102
+  let nibble (c : UInt8) : UInt8 := if c ≤ 57 then c - 48 else c - 87
+  let digits := d.hex.toUTF8
+  let mut out := ByteArray.emptyWithCapacity (digits.size / 2)
+  for i in [0:digits.size / 2] do
+    out := out.push (16 * nibble digits[2 * i]! + nibble digits[2 * i + 1]!)
+  return out
+
+/-- The HMAC-SHA256 of `msg` under `key` (RFC 2104), in hexadecimal. -/
+public def hmacSha256 (key msg : ByteArray) : String :=
+  let key := if key.size > 64 then digestBytes (sha256Bytes key) else key
+  let pad (b : UInt8) : ByteArray := Id.run do
+    let mut out := ByteArray.emptyWithCapacity 64
+    for i in [0:64] do
+      out := out.push (key[i]?.getD 0 ^^^ b)
+    return out
+  (sha256Bytes (pad 0x5c ++ digestBytes (sha256Bytes (pad 0x36 ++ msg)))).hex
+
+/-- The digest of each part of the key `k` under `secret` (`hmacSha256`), which only a resident process and its clients
+read: each variable of `env` by its name, then `limits`, `sigIgn`, `toolchainFile` and `sysroot`. Without the secret, a
+digest tells nothing of its value; with it, a client can tell which parts of its key differ from a process's. -/
+public def Key.partDigests (k : Key) (secret : String) : Json :=
+  let mac (part value : String) := Json.str (hmacSha256 secret.toUTF8 s!"{part}\x00{value}".toUTF8)
+  Json.mkObj [
+    ("env", Json.mkObj (k.env.toList.map fun (name, value) => (name, mac s!"env\x00{name}" value))),
+    ("limits", mac "limits" k.limits), ("sigIgn", mac "sigIgn" (Lean.toJson k.sigIgn?).compress),
+    ("toolchainFile", mac "toolchainFile" (fileIdJson k.toolchainFile?).compress), ("sysroot", mac "sysroot" k.sysroot)
+  ]
+
+/-- What differs between a process's key part digests `process` and a client's `client` (`Key.partDigests`, under the
+same secret): the parts whose digests differ (`parts`), and the variables of the environment, by name, whose digests
+differ (`envDiffer`), that the client adds (`envAdded`) and that it lacks (`envMissing`). It names no value. -/
+public def keyPartsDiff (process client : Json) : Json :=
+  let names (j : Json) : Array String := match j.getObjValD "env" with
+    | .obj kvs => kvs.toArray.map (·.1)
+    | _ => #[]
+  let digest (j : Json) (name : String) : Option Json := ((j.getObjValD "env").getObjVal? name).toOption
+  let differ := (names client).filter fun n => (digest process n).any (some · != digest client n)
+  let added := (names client).filter fun n => (digest process n).isNone
+  let missing := (names process).filter fun n => (digest client n).isNone
+  let parts := (if differ.isEmpty && added.isEmpty && missing.isEmpty then #[] else #["env"]) ++
+    #["limits", "sigIgn", "toolchainFile", "sysroot"].filter fun p => process.getObjValD p != client.getObjValD p
+  Json.mkObj [("parts", Lean.toJson parts), ("envDiffer", Lean.toJson differ), ("envAdded", Lean.toJson added),
+    ("envMissing", Lean.toJson missing)]
 
 /-- The `SigIgn` line of the text `status` of a `/proc/<pid>/status`, where the kernel gives one. -/
 public def sigIgnOf? (status : String) : Option String :=

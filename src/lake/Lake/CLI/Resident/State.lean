@@ -122,6 +122,8 @@ public def processState : Array (Name × StateClass) := #[
   (`Lake.tmpPathCount, counter),
   (`Lake.spawnMutex, bareLock),
   (`Lake.buildLockHandle, .kept "`withBuildLock` sets it for a build and clears it when the build ends"),
+  (`Lake.buildLockWaitShown, .kept "set only by the client of `lake build` before it builds in its own process \
+    (`exit-timeout`), which a resident process never runs, so it stays false there"),
   (`Lake.buildExit, .reset),
   (`Lake.lendingWorkers, .reset),
   (`Lake.buildStoreObserver, .reset),

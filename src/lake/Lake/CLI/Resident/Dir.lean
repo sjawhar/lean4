@@ -165,8 +165,8 @@ public structure Settings where
   /-- `LAKE_RESIDENT_TURN_DELAY_MS`: test setting, milliseconds a build waits once it holds the process's turn,
   before it sets the `building` phase; unset adds no wait. -/
   turnDelayMs : Nat
-  /-- `LAKE_RESIDENT_IDLE_LOG`: test setting, the file to which the process appends its exit's decision, at the idle
-  deadline or at the build cap. -/
+  /-- `LAKE_RESIDENT_IDLE_LOG`: test setting, the file to which the process appends each exit's decision, with its
+  reason. -/
   idleLog? : Option FilePath
   /-- `LAKE_RESIDENT_MAX_BUILDS`: the builds that a process serves, its first included, before it exits at the end of
   the last one's keep; at least 1. -/
@@ -185,7 +185,6 @@ public def defaultGuardPercent : Nat := 75
 public def defaultMemoryMargin : Nat := 1073741824
 public def defaultMeminfo : FilePath := "/proc/meminfo"
 public def defaultWatchMaxNamed : Nat := 100000
-/-- The default build cap (`LAKE_RESIDENT_MAX_BUILDS`): the builds that one process serves, its first and 80 more. -/
 public def defaultMaxBuilds : Nat := 81
 
 public def Settings.read : BaseIO Settings := do
@@ -258,6 +257,8 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_HASH_PIECE_DELAY_MS", "0"),
     ("LAKE_RESIDENT_TURN_DELAY_MS", "0"),
     ("LAKE_RESIDENT_IDLE_LOG", ""),
+    ("LAKE_RESIDENT_HOLD_LOAD", ""),
+    ("LAKE_RESIDENT_HOLD_EXIT", ""),
     ("LAKE_RESIDENT_ENV_IGNORE", ""),
     ("LAKE_RESIDENT_SANDBOX", ""),
     ("LAKE_RESIDENT_WATCH", "1"),
@@ -394,6 +395,9 @@ public structure Record where
   buildCap : Nat := 0
   /-- The watch's last setup time in milliseconds (`watchSetupMs`), once the watch has been set up. -/
   watchSetupMs? : Option Nat := none
+  /-- The digests of the parts of the process's key under its secret (`Key.partDigests`), from the `hello` of its first
+  client of that key; a client of another key names from them what differs (`keyPartsDiff`). -/
+  keyParts? : Option Json := none
   deriving Inhabited
 
 def lakeBuildJson (files : Array LakeBuildFile) (sha256s : Array (Option String)) : Json :=
@@ -411,7 +415,7 @@ public def Record.toJson (r : Record) (sha256s : Array (Option String) := #[]) (
     ("port", Lean.toJson r.port), ("state", Json.str r.state), ("idleSince", Lean.toJson r.idleSince),
     ("startedAt", Lean.toJson r.startedAt), ("builds", Lean.toJson r.builds), ("buildCap", Lean.toJson r.buildCap),
     ("memory", memory)
-  ] ++ Json.opt "watchSetupMs" r.watchSetupMs?
+  ] ++ Json.opt "watchSetupMs" r.watchSetupMs? ++ Json.opt "keyParts" r.keyParts?
 
 /-- Reads a record. A record of another format gives its `format`, `workspace` and `pid` alone. -/
 public def Record.fromJson? (j : Json) : Except String Record := do
@@ -434,6 +438,7 @@ public def Record.fromJson? (j : Json) : Except String Record := do
     builds := (j.getObjValAs? Nat "builds").toOption.getD 0
     buildCap := (j.getObjValAs? Nat "buildCap").toOption.getD 0
     watchSetupMs? := (j.getObjValAs? Nat "watchSetupMs").toOption
+    keyParts? := (j.getObjVal? "keyParts").toOption
   }
 
 /-- Writes a record by a new file that replaces it. -/
@@ -800,6 +805,11 @@ public structure LogLine where
   (`retire`). -/
   retired : Array Json := #[]
 
+/-- The `retired` field of a client log line: each process that the client retired before its build, with why
+(`retire`); none where it retired none. -/
+public def retiredFields (retired : Array Json) : List (String × Json) :=
+  if retired.isEmpty then [] else [("retired", Json.arr retired)]
+
 public def LogLine.toJson (l : LogLine) : Json :=
   Json.mkObj <| [
     ("at", Lean.toJson l.atMs), ("clientPid", Lean.toJson l.clientPid), ("workspace", Json.str l.workspace),
@@ -811,7 +821,6 @@ public def LogLine.toJson (l : LogLine) : Json :=
     ("handover", Lean.toJson (l.handoverImports?.map fun _ => "configImport")),
     ("handoverImports", Lean.toJson l.handoverImports?), ("missedHandover", Lean.toJson l.missedHandover),
     ("peakKiB", Lean.toJson l.peakKiB?)] ++ l.watch.toJsonFields ++
-    [("exit", Lean.toJson l.exit), ("ms", Lean.toJson l.ms)] ++
-    (if l.retired.isEmpty then [] else [("retired", Json.arr l.retired)])
+    [("exit", Lean.toJson l.exit), ("ms", Lean.toJson l.ms)] ++ retiredFields l.retired
 
 end Lake.Resident

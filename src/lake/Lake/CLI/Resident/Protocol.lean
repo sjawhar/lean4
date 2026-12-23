@@ -15,7 +15,7 @@ import Init.While
 One TCP connection on `127.0.0.1` for each request. Each frame is a 4-byte big-endian length, which
 counts the type byte and the payload, then a 1-byte type and its payload. The client sends `hello`
 (`format`, `cookie`, `requestKind`, `workspace`, and for a build `keyHash` and the key's parts) and
-the process answers `welcome` (its `pid` and `state`) or `mismatch` (the `part` that differs).
+the process answers `welcome` (its `pid`) or `mismatch` (the `part` that differs).
 
 With `requestKind` `build` (also where it is missing), the client sends `build` (`args`, `cwd`, `env`,
 `stdoutTty`, `stderrTty`, `clientPid`); the process sends `out` frames (the stream, 1 or 2, then the

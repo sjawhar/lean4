@@ -280,9 +280,18 @@ RESIDENT PROCESS:       keep one Lake process for each workspace across `lake bu
                               sleeps after each piece of 64 KiB (default: 0)
   LAKE_RESIDENT_TURN_DELAY_MS test setting: milliseconds a build waits once it holds the process's
                               turn, before it starts (default: 0)
-  LAKE_RESIDENT_IDLE_LOG test setting: file to which the process appends its exit's origin, period
-                              and decision time, by the monotonic clock, at the idle deadline
-                              (`reason: idle`) or at the build cap (`reason: cap`)
+  LAKE_RESIDENT_IDLE_LOG test setting: file to which the process appends a line at each exit that it
+                              decides: its reason (idle, cap, orphaned, memory, sigterm, changed,
+                              stores, configImport or configImports), the detail where the reason has
+                              one, and the idle deadline's origin and period and the decision's time,
+                              by the monotonic clock
+  LAKE_RESIDENT_HOLD_LOAD test setting, read from each build's environment and left out of the key: a
+                              build that loads its workspace appends a line to <file>.held once its
+                              command line is parsed, then waits until the named file exists
+  LAKE_RESIDENT_HOLD_EXIT test setting, read from the environment of the last build and left out of the
+                              key: an exit that is not an idle, cap or orphaned one waits, once its
+                              decision is in the idle log, until the named file exists; the idle
+                              deadline still ends the process
   LAKE_RESIDENT_ENV_IGNORE    more variable names, comma-separated, left out of the key
   LAKE_RESIDENT_SANDBOX       set by Lake's check sandbox alone: build locally and write no line
   LAKE_RESIDENT_WATCH         0 turns the watch of the workspace and the kept results off (default: 1)

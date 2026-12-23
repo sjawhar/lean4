@@ -88,11 +88,6 @@ def ExitFields.ofJson (json : Json) : ExitFields where
   peakKiB? := (json.getObjValAs? Nat "peakKiB").toOption
   watch := WatchLine.ofJson json
 
-/-- The log line's `retired` field, where the client retired a process (`retire`). -/
-def retiredField (retired : IO.Ref (Array Json)) : BaseIO (List (String × Json)) := do
-  let notes ← retired.get
-  return if notes.isEmpty then [] else [("retired", Json.arr notes)]
-
 /-- Appends the build's line to the client log. -/
 def Run.write (r : Run) (handled : String) (builderPid : Nat) (reason? : Option String) (exit : Nat)
     (newProcess : Bool := false) (fields : ExitFields := {}) : BaseIO Unit := do
@@ -114,7 +109,7 @@ def Run.writeStart (r : Run) (builderPid : Nat) (newProcess : Bool) : BaseIO Uni
     ("workspace", Json.str r.workspace), ("args", Json.arr (r.args.toArray.map Json.str)),
     ("handled", Json.str "resident"), ("builderPid", Lean.toJson builderPid),
     ("newProcess", Lean.toJson newProcess)
-  ] ++ (← retiredField r.retired)
+  ] ++ retiredFields (← r.retired.get)
 
 /-- Builds in this process, as Lake does with the resident process off, for `reason`: its line is
 written when the build ends, also where it ends the process (`BuildExit.client`). -/
@@ -140,7 +135,6 @@ structure Ctx where
   me : ProcId
   exe : String
   pushShell : FilePath
-  /-- `Run.retired`. -/
   retired : IO.Ref (Array Json)
 
 /-- The answer of a process to a `hello`. -/
@@ -283,6 +277,14 @@ def lakeBuildChanges (recorded current : Array LakeBuildFile) : Json :=
     if now? == some f.id then none
     else some <| Json.mkObj [("path", Json.str f.path), ("process", Json.mkObj f.id.toJsonFields),
       ("client", fileIdJson now?)]
+
+/-- What differs between the key of the process of `rec` and the client's (`keyPartsDiff`), by the digests of the key's
+parts under the process's secret, which the client reads as it does to say `hello`; `null` where the record holds no
+digests or the secret cannot be read. -/
+def keyPartsNote (ctx : Ctx) (rec : Record) : BaseIO Json := do
+  let some process := rec.keyParts? | return Json.null
+  let .ok secret ← (IO.FS.readFile (secretFile ctx.secretRoot rec.id)).toBaseIO | return Json.null
+  return keyPartsDiff process (ctx.key.partDigests secret.trimAscii.toString)
 
 /-- Waits up to `ms` milliseconds until every process of entry `e` has exited (`PodRecord.gone`). -/
 def awaitGone (e : PodRecord) (ms : Nat) : BaseIO Bool := do
@@ -475,7 +477,8 @@ def sameWorkspace (ctx : Ctx) (e : PodRecord) : IO Step := do
       [("changed", lakeBuildChanges rec.lakeBuild ctx.lakeBuild)]]
   if rec.keyHash != ctx.keyHash then
     return .awaitExit #[← retire ctx e (some "15") "other-key"
-      [("processKeyHash", Json.str rec.keyHash), ("clientKeyHash", Json.str ctx.keyHash)]]
+      [("processKeyHash", Json.str rec.keyHash), ("clientKeyHash", Json.str ctx.keyHash),
+        ("keyParts", ← keyPartsNote ctx rec)]]
   match ← hello ctx rec with
   | .welcome conn pid => return .done (.resident conn pid rec.startTime e.pfx false)
   | .mismatch => return .awaitExit #[← retire ctx e (some "15") "mismatch"]
@@ -555,19 +558,23 @@ def connect (settings : Settings) (opts : ClientOptions) (run : Run) : IO Route 
   }
   -- A client that waits for its workspace's process to end a build prints, once, the line of a fresh
   -- Lake that waits for that build's lock. The process holds the lock only while the build runs: its
-  -- record still says `building` while it frees what the build held, when a fresh Lake prints nothing
-  let mut waitLine := !(← isBuildLockDisabled)
+  -- record still says `building` while it frees what the build held, when a fresh Lake prints nothing.
+  -- Where it then builds in its own process (`exit-timeout`), that build's wait for the lock goes on from this one
+  let waitLine := !(← isBuildLockDisabled)
+  let mut shown := false
   let lockFile := buildLockFile (FilePath.mk ctx.workspace / defaultLakeDir)
   for _ in [0:16] do
     match ← withPodLock pdir (survey ctx) with
     | .done route => return route
     | .awaitExit entries =>
-      if waitLine then
+      if waitLine && !shown then
         if ← (entries.anyM (buildsHere ctx) : BaseIO Bool) then
           if ← buildLockHeld lockFile then
             IO.eprintln (buildLockWaitMessage lockFile)
-            waitLine := false
-      unless ← awaitExit entries do return .here "exit-timeout"
+            shown := true
+      unless ← awaitExit entries do
+        buildLockWaitShown.set shown
+        return .here "exit-timeout"
     | .awaitReady e sameKey => awaitReady pdir e sameKey
     | .evict victims => if let some route ← evict pdir victims then return route
     | .started shell e => return ← finishStart ctx shell e
