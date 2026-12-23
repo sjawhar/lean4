@@ -172,6 +172,10 @@ public def usageTestVars : Array String :=
   #["LEAN_USAGE_HEAP_RESERVE_TEST", "LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST", "LEAN_USAGE_HEAP_COMPILE_HEAP_TEST",
     "LEAN_USAGE_SEALED_DROP_TEST"]
 
+/-- The switches of `usageTestVars` that a module's key holds (`usageKeyedTestEnv`). -/
+public def usageKeyedTestVars : Array String :=
+  #["LEAN_USAGE_HEAP_COMPILE_HEAP_TEST", "LEAN_USAGE_SEALED_DROP_TEST"]
+
 /--
 The variables of Lean's runtime and frontend that change what a compile does or writes, which a compile inherited
 before Lake fixed its environment: a panic aborts the compile (`LEAN_ABORT_ON_PANIC`, `src/runtime/object.cpp`; the
@@ -194,24 +198,32 @@ public def leanRuntimeEnv : BaseIO (Array (String × String)) :=
 
 /--
 The usage recorders' test-only switches that are set in Lake's environment, each with its value: a module's compile
-gets them as they are, as a test hook, and each one set is in the module's key (`Module.recFetchPreSetup`), since they
-change what a compile does: the recorder heap's (`LEAN_USAGE_HEAP_RESERVE_TEST`, `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST`,
-`LEAN_USAGE_HEAP_COMPILE_HEAP_TEST`; see `src/runtime/mimalloc.cpp` and `src/library/usage_digest.cpp`) move the heap,
-which address-sensitive commands observe even with recording off, and with it on the first two make the usage record
-name the failed reservation, never kept, and the third makes the recorders work as before LINUX-2693's heartbeat fix;
-the seal's (`LEAN_USAGE_SEALED_DROP_TEST`, `Lean.ModuleUsage.sealedDropTest`) leaves readers out of the record.
+gets them as they are, as a test hook (see `src/runtime/mimalloc.cpp`, `src/library/usage_digest.cpp`,
+`Lean.ModuleUsage.sealedDropTest`). Those that can make a compile write other outputs or a record that the cutoff keeps
+on are in the module's key (`usageKeyedTestEnv`): the recorder heap's `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST`, which makes
+the recorders work as before LINUX-2693's heartbeat fix, and the seal's `LEAN_USAGE_SEALED_DROP_TEST`, which leaves
+readers out of the record. The heap's `LEAN_USAGE_HEAP_RESERVE_TEST` and `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST` are
+not: they refuse the heap's reservation, so the usage record names the failure and is never kept (`noskip`), which only
+makes the cutoff keep less, and the outputs are those of a compile without them (`usageCutoffReservation`'s `silent`
+case); in its key they would compile again a module that a test compiled under one of them, whose record the test
+of the failure decides its importers by.
 -/
 public def usageTestEnv : BaseIO (Array (String × String)) :=
   usageTestVars.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
 
+/-- The switches of `usageTestEnv` that the module's key holds (`usageKeyedTestVars`), each with its value. -/
+public def usageKeyedTestEnv : BaseIO (Array (String × String)) :=
+  usageKeyedTestVars.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
+
 /--
 The variables of a compile's environment whose value its key holds, or stands for: `PATH` (Lake's own, a constant of
 the machine), those `leanEnv` names (`LAKE_LEAN_ENV`), and Lean's runtime variables and the usage recorders' test
-switches (`leanRuntimeVars`, `usageTestVars`), each in the key when set. A compile's read of any other variable is keyed
-only where the fixed environment left it unset (`Lake.ModuleReads.classify`): `LEAN_PATH` names the tree's own paths.
+switches the key holds (`leanRuntimeVars`, `usageKeyedTestVars`), each in the key when set. A compile's read of any
+other variable is keyed only where the fixed environment left it unset (`Lake.ModuleReads.classify`): `LEAN_PATH` names
+the tree's own paths.
 -/
 public def keyedEnvNames (leanEnv : Array (String × String)) : Std.HashSet String :=
-  (#["PATH"] ++ leanEnv.map (·.1) ++ leanRuntimeVars ++ usageTestVars).foldl (·.insert ·) {}
+  (#["PATH"] ++ leanEnv.map (·.1) ++ leanRuntimeVars ++ usageKeyedTestVars).foldl (·.insert ·) {}
 
 /--
 `args` with the environment of a native compile or link, and of the C compiler's identity probe (`Lake.CcIdentity`),

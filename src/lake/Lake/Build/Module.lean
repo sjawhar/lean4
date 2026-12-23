@@ -1137,9 +1137,9 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       pureTrace s!"{rel} {(h?.map toString).getD "absent"}" s!"raw: {rel}"
     -- The names of every entry of each `input_dir` the library needs, as of now, relative to the package's directory
     let neededListings ← (← mod.lib.neededInputDirs).mapM fun d => return (d, ← listingNames d)
-    -- The usage recorders' test switches and the runtime's variables that reach the compile (`usageTestEnv`,
-    -- `leanRuntimeEnv`), when one is set
-    let testEnv := (← usageTestEnv) ++ (← leanRuntimeEnv)
+    -- The usage recorders' test switches the key holds and the runtime's variables that reach the compile
+    -- (`usageKeyedTestEnv`, `leanRuntimeEnv`), when one is set
+    let testEnv := (← usageKeyedTestEnv) ++ (← leanRuntimeEnv)
     let testEnvTrace :=
       if testEnv.isEmpty then #[] else #[pureTrace (testEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.usageTestEnv"]
     let listingTraces := neededListings.map fun (d, names?) =>
