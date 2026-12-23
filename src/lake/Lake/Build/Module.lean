@@ -3420,70 +3420,73 @@ Whether `file` names a compile directory of the module named `name` (`Module.new
 of `uniqueTmpPath`, `.<pid>.<n>.<random>.tmp`, and nothing else. A directory of a module whose name extends `name`
 (`<name>.<more>.<pid>.<n>.<random>.tmp`) is not one.
 -/
-def isStageOf (name file : String) : Bool :=
+def isStageOf (name file : String) (ext := "tmp") : Bool :=
   let pre := name.splitOn "."
   let parts := file.splitOn "."
   parts.length == pre.length + 4 && parts.take pre.length == pre &&
     match parts.drop pre.length with
-    | [pid, n, r, "tmp"] =>
+    | [pid, n, r, e] =>
       let digits (s : String) := !s.isEmpty && s.all Char.isDigit
-      digits pid && digits n && !r.isEmpty && r.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
+      e == ext && digits pid && digits n && !r.isEmpty && r.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
     | _ => false
 
 /--
 Removes the module's compile directories (`Module.newStage`, `isStageOf`) other than `own` that no compile holds any
 more: those whose lock (`stageLockName`) this process can take, since a compile holds it until it ends, and the kernel
-releases it when the compile's process dies (a crash, a kill). The lock file is opened, never created: a directory with
-none belongs to a compile between creating the directory and its lock, or to one that died there (empty, and the
-compile then sees it gone, `Module.newStage`), or holds only what a late answer to a fetch wrote after its directory was
-removed (`Module.withStage`); either way it goes, with its contents. A directory of a compile still running in another
-process stays. Called under the module's publication lock (`Module.lockPublication`), by a local compile and by a
+releases it when the compile's process dies (a crash, a kill). The lock file is opened, never created. A compile
+directory is locked from its birth (`Module.newStage`), so one with no lock file holds only what a late answer to a
+fetch wrote after its directory was removed (`Module.withStage`), and it goes with its contents; a birth directory
+(`.new`) goes only when its lock is free (its maker died before renaming it). A directory of a compile still running
+in another process stays. Called under the module's publication lock (`Module.lockPublication`), by a local compile and by a
 service result's publication.
 -/
 def Module.removeStaleStages (mod : Module) (own : FilePath) : IO Unit := do
   let .ok entries ← mod.pkg.stageDir.readDir.toBaseIO | return
   let name := mod.name.toString
   for e in entries do
-    unless isStageOf name e.fileName && e.path != own do continue
+    let birth := isStageOf name e.fileName (ext := "new")
+    unless (isStageOf name e.fileName || birth) && e.path != own do continue
     unless (← e.path.isDir) do continue
     match ← (IO.FS.Handle.mk (e.path / stageLockName) .read).toBaseIO with
     | .ok h =>
       if (← h.tryLock.toBaseIO) matches .ok true then
         discard <| (removeDirAllIfExists e.path).toBaseIO
         discard <| h.unlock.toBaseIO
-    -- With no lock file: empty, a compile between making it and its lock (`Module.newStage` makes another), or else
-    -- what a late answer to a fetch wrote into a compile directory already removed (`Module.withStage`), which no
-    -- compile owns: it goes with its contents
+    -- With no lock file, a compile directory holds only what a late answer to a fetch wrote after its directory was
+    -- removed (`Module.withStage`): no compile owns it, since each is locked from its birth (`Module.newStage`), and it
+    -- goes with its contents. A birth directory with no lock file may be one being made: it stays
     | .error (.noFileOrDirectory ..) =>
-      mod.testHold "sweep"
-      discard <| (removeDirAllIfExists e.path).toBaseIO
+      unless birth do
+        mod.testHold "sweep"
+        discard <| (removeDirAllIfExists e.path).toBaseIO
     | .error _ => pure ()
 
 /--
 Makes the compile directory of a compile of the module, `<stage dir>/<module>.<pid>.<n>.<random>.tmp`
-(`uniqueTmpPath`), new and empty, and takes the lock in it (`stageLockName`) that the compile holds until it ends.
-Returns the directory, its device and inode, and the lock's handle. A sweep of another compile of the module
-(`Module.removeStaleStages`) may take a directory before its compile locks it: a directory removed before its lock file
-exists, or found after the lock is taken to be gone or another directory than the one made, is left, and another is
-made.
+(`uniqueTmpPath`), new and empty, with the lock in it (`stageLockName`) that the compile holds until it ends, from its
+birth: the directory is made as `<module>.<pid>.<n>.<random>.new`, a name that no sweep takes (`isStageOf`), its lock
+file is made and locked there, and only then is it renamed to its `.tmp` name. So a sweep of another compile of the
+module (`Module.removeStaleStages`) never finds a live compile directory without its lock. Returns the directory, its
+device and inode, and the lock's handle.
 -/
 def Module.newStage (mod : Module) : IO (FilePath × (String × String) × IO.FS.Handle) := do
   IO.FS.createDirAll mod.pkg.stageDir
   for _ in [0:8] do
     let stage ← uniqueTmpPath (mod.pkg.stageDir / mod.name.toString)
-    IO.FS.createDir stage
+    let birth := stage.withExtension "new"
+    IO.FS.createDir birth
     mod.testHold "stage"
-    let .ok made ← stage.metadata.toBaseIO | continue
-    match ← (IO.FS.Handle.mk (stage / stageLockName) .append).toBaseIO with
-    | .error (.noFileOrDirectory ..) => continue
-    | .error e => throw e
-    | .ok h =>
-      unless (← h.tryLock) do IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) h.lock
-      if let .ok now ← stage.metadata.toBaseIO then
-        if now.device == made.device && now.inode == made.inode then
-          return (stage, (toString made.device, toString made.inode), h)
+    let h ← IO.FS.Handle.mk (birth / stageLockName) .append
+    unless (← h.tryLock) do IO.ofExcept <| ← IO.wait <| ← IO.asTask (prio := .dedicated) h.lock
+    match ← (IO.FS.rename birth stage).toBaseIO with
+    | .ok _ =>
+      if let .ok made ← stage.metadata.toBaseIO then
+        return (stage, (toString made.device, toString made.inode), h)
       discard <| h.unlock.toBaseIO
-  throw <| IO.userError s!"{mod.name}: other builds removed each new directory of its compile under {mod.pkg.stageDir}"
+    | .error _ =>
+      discard <| (removeDirAllIfExists birth).toBaseIO
+      discard <| h.unlock.toBaseIO
+  throw <| IO.userError s!"{mod.name}: could not make a new directory of its compile under {mod.pkg.stageDir}"
 
 /--
 Puts the file `staged` of a compile's own directory at `final`, by a rename, or else (e.g., the two are on different
