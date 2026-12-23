@@ -233,10 +233,37 @@ resident_remove_owned() {
   done < <(resident_tracked_paths)
 }
 
+# resident_capture: once per run, before any process is stopped, prints each live `lake resident serve` of the test's
+# pod with each thread's stat, wchan and syscall, the test's records and pod entries, and the idle logs that
+# LAKE_RESIDENT_IDLE_LOG and RESIDENT_CAPTURE_LOGS (paths, space-separated) name: where a case fails on a slow start or
+# exit, the threads show where the process waited.
+resident_capture() {
+  [ -z "${RESIDENT_CAPTURED:-}" ] && [ -n "${LAKE_RESIDENT_POD_DIR:-}" ] || return 0
+  RESIDENT_CAPTURED=1
+  local p t f
+  echo "--- resident capture at $(now_ms) ms"
+  for p in $(resident_serve_procs); do
+    echo "process $p: $(cat "/proc/$p/stat" 2>/dev/null || echo gone)"
+    for t in "/proc/$p/task"/*; do
+      echo "  thread ${t##*/}: stat $(cat "$t/stat" 2>/dev/null || echo unreadable);" \
+        "wchan $(cat "$t/wchan" 2>/dev/null || echo unreadable);" \
+        "syscall $(cat "$t/syscall" 2>/dev/null || echo unreadable)"
+    done
+  done
+  for f in "$LAKE_RESIDENT_DIR"/*.json "$LAKE_RESIDENT_POD_DIR"/pod/*.json; do
+    if [ -f "$f" ]; then echo "$f: $(cat "$f" 2>/dev/null)"; fi
+  done
+  for f in ${LAKE_RESIDENT_IDLE_LOG:-} ${RESIDENT_CAPTURE_LOGS:-}; do
+    if [ -f "$f" ]; then echo "$f:"; cat "$f"; fi
+  done
+  echo "--- end of resident capture"
+}
+
 # The exit trap: stops the test's processes, then, once all of them have exited, removes its files.
 resident_cleanup() {
   local rc=$?
   set +e
+  if [ "$rc" != 0 ]; then resident_capture; fi
   if [ -n "${RWATCH_PID:-}" ]; then kill "$RWATCH_PID" 2>/dev/null; fi
   if [ -n "${RTRACK:-}" ] && [ -d "$RTRACK" ]; then
     if resident_stop_owned; then
@@ -444,6 +471,9 @@ sys.exit(1)' "$1"
 # pod_phase FILE: the admission phase (`reserved`, `admitted` or `retiring`) of the pod entry FILE, or nothing
 pod_phase() { jq -r '.phase // empty' "$1" 2>/dev/null || true; }
 
+# not_admitted ENTRY: the pod entry file ENTRY is gone, or its phase is not `admitted`
+not_admitted() { [ "$(pod_phase "$1")" != admitted ]; }
+
 # pod_reserved_id [POD]: the id of a pod entry of POD (default the test's) whose phase is `reserved`; fails where none is
 pod_reserved_id() {
   local f
@@ -607,6 +637,7 @@ rfield() {
 
 fail() {
   echo "FAIL: $*"
+  resident_capture || true
   exit 1
 }
 
