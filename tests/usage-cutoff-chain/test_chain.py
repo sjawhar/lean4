@@ -72,6 +72,7 @@ SITE_KEYS = {1: ('rule', 'check', 'module', 'artifact')}
 SITE_KEYS[2] = SITE_KEYS[1]
 SITE_KEYS[3] = SITE_KEYS[1] + ('extension', 'tree', 'stop', 'cause', 'useKind', 'declaration', 'construct')
 SITE_KEYS[4] = SITE_KEYS[3] + ('recorders', 'tables')
+SITE_KEYS[5] = SITE_KEYS[4] + ('query', 'key')
 
 
 def site(rule, version=4, **fields):
@@ -365,7 +366,7 @@ class RecordsTest(Case):
                 if phase == 'arm-all':
                     records[-1].update(fields)
             return edit
-        for name, edit in (('version 5', change(version=5)), ('version 0', change(version=0)),
+        for name, edit in (('version 6', change(version=6)), ('version 0', change(version=0)),
                            ('kind', change(kind='verdict')), ('result', change(result='mystery'))):
             with self.subTest(case=name):
                 code, _ = self.capture_report(edit=edit)
@@ -487,8 +488,11 @@ class CauseTableTest(Case):
                                (site('read-instances', extension=INSTANCES, cause='default-instances'), None),
                                (site('read-instances', extension=INSTANCES, cause='key-off'), 'inst'),
                                (site('read-instances', extension=INSTANCES, cause='default-off'), 'inst')],
-            # a read by key whose selection changed is no key's; read whole with its key off, its extension's key
+            # a read by key whose selection or visited nodes changed is no key's; read whole with its key off, its
+            # extension's key
             'read-tree': [(site('read-tree', extension=SIMP, tree=3), None),
+                          (site('read-tree', extension=SIMP, tree=3, cause='tree-selection'), None),
+                          (site('read-tree', extension=GRIND, tree=1, cause='tree-visited'), None),
                           (site('read-tree', extension=SIMP, tree=3, cause='key-off'), 'simp'),
                           (site('read-tree', extension=SIMP, tree=3, cause='default-off'), 'simp'),
                           (site('read-tree', extension='Lean.Meta.Simp.simprocExtension', tree=0, cause='key-off'),
@@ -515,9 +519,19 @@ class CauseTableTest(Case):
                 with self.subTest(rule=rule, site=at):
                     self.assertEqual(self.reason(at)['key'], key)
                     self.assertEqual(self.reason(at)['rule'], rule)
-        # decide writes a read by key with no cause or with key-off alone
+        # decide writes a read by key with no cause, the part of its digest that changed, or its key off
         with self.assertRaisesRegex(chain.Refusal, "read-tree site with cause 'not-keyed'"):
             self.reason(site('read-tree', extension=SIMP, tree=3, cause='not-keyed'))
+
+    def test_format_5_sites_name_the_query_and_the_key_switched_off(self):
+        at = site('read-tree', 5, extension=SIMP, tree=3, module='T.A', cause='tree-selection', query=0, stop=2)
+        self.assertIsNone(self.reason(at, version=5)['key'])
+        self.assertEqual(self.reason(at, version=5)['provider'], 'T.A')
+        off = site('read-tree', 5, extension=GRIND, tree=1, cause='key-off', key='grind')
+        self.assertEqual(self.reason(off, version=5)['key'], 'grind')
+        chain.check_record(attempt('M', 'compile', at, version=5), 'decision records:1')
+        with self.assertRaisesRegex(chain.Refusal, r"a site of format 4 with fields \[.*'query'"):
+            chain.check_record(attempt('M', 'compile', at, version=4), 'decision records:1')
 
     def test_a_construct_maps_to_the_key_whose_list_holds_its_syntax_kinds(self):
         lists = {'modnames': 'MODNAMES_CONSTRUCTS', 'importers': 'IMPORTERS_CONSTRUCTS',

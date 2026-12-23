@@ -124,9 +124,11 @@ RESTORES = {'inputHashRestore', 'archiveUnpack', 'serviceHit', 'indexRestore'}
 _SITE_V1 = frozenset({'rule', 'check', 'module', 'artifact'})
 _SITE_V3 = _SITE_V1 | {'extension', 'tree', 'stop', 'cause', 'useKind', 'declaration', 'construct'}
 # The refusal-site fields of each record format the harness reads (Lake.DecisionRecord.formatVersion): 1 is
-# linux-2693/usage-decide's, 2 the module-file port's, 3 DR-1's, 4 DR-2's. A record of a format not listed is refused;
-# a later format's site fields are added here.
+# linux-2693/usage-decide's, 2 the module-file port's, 3 DR-1's, 4 DR-2's, 5 the one whose read-tree site names its
+# query and whose whole read names the key switched off. A record of a format not listed is refused; a later format's
+# site fields are added here.
 SITE_FIELDS = {1: _SITE_V1, 2: _SITE_V1, 3: _SITE_V3, 4: _SITE_V3 | {'recorders', 'tables'}}
+SITE_FIELDS[5] = SITE_FIELDS[4] | {'query', 'key'}
 # Sites before this format name no extension or cause: they are read by their reason text (REASON_TEXTS).
 SITE_FORMAT = 3
 # A gate verdict line of DR-1's format or later carries the writer's misses (the move adds them to Lake's attempt
@@ -254,12 +256,15 @@ DERIVED_BY_NAME = False
 WHOLE_CAUSES = ('not-keyed', 'key-off', 'default-off')
 OTHER_WHOLE_CAUSES = ('public-getter', 'default-instances', 'recorder-bound', 'library-callback', 'self-check-miss',
                       'outside-retrieval', 'module-file-pin')
+# The causes of a read by key that name the part of its digest that changed: the entries its queries select, or only
+# the trie nodes their walks visit.
+KEYED_CAUSES = ('tree-selection', 'tree-visited')
 _REFUSE, _DERIVED = object(), object()
 # rule -> (the site field it maps by, {value: key}): `extension` (an unlisted extension: no key), `useKind` and `cause`
 # (an unlisted value exits 2), `construct` (MODNAMES_CONSTRUCTS and its siblings), `keyed`, or None (no key). A rule
 # mapped by `cause` carries causes of its own; every other rule takes the whole-read causes alone. A `keyed` rule is a
-# read by key: with no cause the entries its queries select changed, which no key removes; with `key-off` or
-# `default-off`, its key read it whole, and it maps by its extension.
+# read by key: with no cause or a KEYED_CAUSES cause, what its queries select or visit changed, which no key removes;
+# with `key-off` or `default-off`, its key read it whole, and it maps by its extension.
 CAUSE_TABLE = {
     'read-states': ('extension', {**dict.fromkeys(SIMP_EXTENSIONS, 'simp'), **dict.fromkeys(GRIND_EXTENSIONS, 'grind')}),
     'read-instances': ('extension', {INSTANCE_EXTENSION: 'inst'}),
@@ -287,7 +292,7 @@ GROUP_FIELDS = ('rule', 'extension', 'provider', 'tree', 'cause', 'useKind', 'co
 
 
 def table_causes():
-    causes = set(WHOLE_CAUSES) | set(OTHER_WHOLE_CAUSES)
+    causes = set(WHOLE_CAUSES) | set(OTHER_WHOLE_CAUSES) | set(KEYED_CAUSES)
     for how, rows in CAUSE_TABLE.values():
         if how == 'cause':
             causes |= set(rows) - {None}
@@ -321,9 +326,9 @@ def site_key(reason):
             return 'tables' if DERIVED_BY_NAME else None
         return key
     if how == 'keyed':
-        if cause not in (None, 'key-off', 'default-off'):
+        if cause not in (None, 'key-off', 'default-off') + KEYED_CAUSES:
             raise Refusal(f'a {rule} site with cause {cause!r}, which the cause table does not list for it')
-        return None if cause is None else rows.get(reason.get('extension'))
+        return rows.get(reason.get('extension')) if cause in ('key-off', 'default-off') else None
     if cause is not None and cause not in WHOLE_CAUSES:
         if cause in OTHER_WHOLE_CAUSES:
             return None

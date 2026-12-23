@@ -23,3 +23,7 @@ used-unfolding       # used-constant: its statement stayed, its unfolding status
 used-body-read       # used-constant: only its body changed, and a body-read recorder saw the module read the body
 used-body            # used-constant: only its body changed, with no read of it shown by the recorders that were on
                      # (named on the site); not yet the bodies key's unread read, which needs every recorder on
+tree-selection       # read-tree: the selected entries of the named module changed (the site's query, if any, selects
+                     # its current entries)
+tree-visited         # read-tree: the selected entries stayed, the trie nodes the queries visit over the named
+                     # module's entries changed (the site's query, if any, visits its current entries)
