@@ -15,9 +15,10 @@ def kinds : List String := ["simp", "grind", "inst", "body"]
 
 /-- The release's recording sites, `<site>.<lookup>`: one for each recording hook of `Lean.Util.UsedByChecks` that a
 public lookup reaches (`noteResolved`, `noteAllResolved`, `noteFound`, `noteUsageHeaders` with `noteFoundAll`,
-`noteUsageDecl`, `noteUsageState`, `noteUsageScope`, `noteUsageInstance`). -/
+`noteUsageDecl`, `noteUsageState`, `noteUsageScope`, `noteUsageInstance` of a class and of the alias of a class that the
+instance index keys a lookup under). -/
 def sites : List String := ["resolve.moduleOf", "resolve.all", "found.outParams", "header.moduleData",
-  "decl.paramAttr", "state.simp", "scope.isNamespace", "instance.getInstances"]
+  "decl.paramAttr", "state.simp", "scope.isNamespace", "instance.getInstances", "instance.getInstancesAlias"]
 
 /-- The twin of probe `hbprobe.<label>`: `hbprobe.control.hbprobe.<label>`, the probe's full name under
 `hbprobe.control`. -/

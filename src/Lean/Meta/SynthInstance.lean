@@ -205,7 +205,20 @@ def checkSystem : SynthM Unit := do
 instance : Inhabited (SynthM α) where
   default := fun _ _ => default
 
-/-- Return globals and locals instances that may unify with `type` -/
+/-- The head constant of the root key the instance index gives `type`, when it is not the class `className` itself. The
+index keys a lookup (`getUnify`), and files each instance, under `DiscrTree.reduceDT`'s root reduction, which stops before
+an unfolding into a `let` or a beta redex: a reducible alias of a class with such a body
+(`abbrev MyC (α : Type) : Type := let β := α; Add β`) keys under the alias, where `isClass?` unfolds it to the class. A
+`type` headed by `className`, the usual case, costs nothing. -/
+private def indexKeyClass? (type : Expr) (className : Name) : MetaM (Option Name) := do
+  if type.getAppFn.isConstOf className then return none
+  match (← withReducible <| DiscrTree.reduceDT type (root := true)).getAppFn with
+  | .const c _ => return if c == className then none else some c
+  | _ => return none
+
+/-- Return globals and locals instances that may unify with `type`. The usage record reads the instances of the class,
+and of the alias the instance index keys `type` under when that differs (`indexKeyClass?`): the alias's instances are
+filed under it. -/
 @[noinline]
 def getInstances (type : Expr) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
@@ -215,7 +228,9 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
     match className? with
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
+      let keyClass? ← indexKeyClass? type className
       let env := noteUsageInstance className (← getEnv)
+      let env := if let some c := keyClass? then noteUsageInstance c env else env
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
       let globalInstances := instances.discrTree
       let result ← globalInstances.getUnify type

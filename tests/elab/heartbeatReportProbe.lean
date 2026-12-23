@@ -48,6 +48,10 @@ which the command catches (`tryCatchRuntimeEx`). -/
 def finalCheck : CoreM Unit :=
   tryCatchRuntimeEx (Core.checkMaxHeartbeatsCore "hbprobe" `hbprobe 1) fun _ => pure ()
 
+/-- A reducible alias of a class whose unfolding the instance index stops before (a `let`): `getInstances` also reads
+the instance table of the alias, which the index keys its lookup under. -/
+abbrev HbAlias (α : Type) : Type := let β := α; ToString β
+
 /-- The read that the probe `action` makes: a recorded lookup alone, in this command's `TermElabM` context. -/
 def runAction (action : Name) : TermElabM Unit := do
   match action with
@@ -87,6 +91,9 @@ def runAction (action : Name) : TermElabM Unit := do
   -- `noteUsageInstance`: instance synthesis's lookup of a class's instances
   | `site.instance.getInstances =>
     keep (← SynthInstance.getInstances (mkApp (mkConst ``ToString [levelZero]) (mkConst ``Nat)))
+  -- `noteUsageInstance` of the alias the instance index keys a lookup under, beside the class
+  | `site.instance.getInstancesAlias =>
+    keep (← SynthInstance.getInstances (mkApp (mkConst ``HbAlias) (mkConst ``Nat)))
   | _ => throwError "hbprobe: no probe {action}"
 
 syntax (name := hbprobeCmd) "hbprobe " declId " runs " ident : command
@@ -148,3 +155,6 @@ hbprobe hbprobe.control.hbprobe.site.scope.isNamespace runs site.scope.isNamespa
 hbprobe_warm site.instance.getInstances
 hbprobe hbprobe.site.instance.getInstances runs site.instance.getInstances
 hbprobe hbprobe.control.hbprobe.site.instance.getInstances runs site.instance.getInstances
+hbprobe_warm site.instance.getInstancesAlias
+hbprobe hbprobe.site.instance.getInstancesAlias runs site.instance.getInstancesAlias
+hbprobe hbprobe.control.hbprobe.site.instance.getInstancesAlias runs site.instance.getInstancesAlias
