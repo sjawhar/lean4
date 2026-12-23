@@ -487,9 +487,56 @@ assert status["failures"] >= 16, status
 }
 
 case_service_cached_mapping() {
-  # A writable restore rewrites the remote metadata; a read-only restore retains it.
-  # Both keep the mapping while pruning its blobs, and neither may fetch them in service mode.
+  # A writable restore rewrites the remote metadata; a read-only restore retains it. With the
+  # blobs pruned, service mode restores each module from `LAKE_REMOTE_CACHE` with no `run`, never
+  # from a local mapping alone; without that variable it reads nothing and the service compiles.
   local mode
+  # service_mode LABEL CMD...: runs CMD in service mode, with a fresh fake service whose log is
+  # `$WORK_DIR/service-LABEL.log` and with LAKE_REMOTE_EXEC_LOG `$WORK_DIR/service-LABEL.jsonl`
+  service_mode() {
+    local label=$1
+    shift
+    LAKE_REMOTE_EXEC=grpc://fake:1 \
+      LAKE_REMOTE_EXEC_CLIENT="$LIB_DIR/../remoteExec/fake_lean_remote.py" \
+      LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001 \
+      LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" \
+      LAKE_REMOTE_EXEC_LOG="$WORK_DIR/service-$label.jsonl" \
+      FAKE_CAS="$WORK_DIR/service-$label-cas" FAKE_LOG="$WORK_DIR/service-$label.log" "$@"
+  }
+  # service_runs LABEL: the modules of `Test` that the fake service of LABEL got a `run` request for
+  service_runs() {
+    "$PYTHON" -c '
+import json, os, sys
+p = sys.argv[1]
+rows = [json.loads(l) for l in open(p) if l.strip()] if os.path.exists(p) else []
+runs = {r["params"].get("target") for r in rows if r.get("method") == "run"}
+print(*sorted(runs & {"Test", "Test.Basic"}))
+' "$WORK_DIR/service-$1.log"
+  }
+  # service_lines LABEL RULES: each module's line in the LAKE_REMOTE_EXEC_LOG of LABEL follows RULES
+  service_lines() {
+    test_cmd "$PYTHON" "$LIB_DIR/../remoteExec/lines_check.py" "$WORK_DIR/service-$1.jsonl" \
+      --modules Test.Basic,Test --expect "Test.Basic|Test:kind=lean,$2"
+  }
+  # shared_gets: each GET in `$SERVER_LOG`, sorted: `in` (a mapping) or `a` (an artifact), the
+  # module whose mapping in the shared cache names the object, and the status
+  shared_gets() {
+    "$PYTHON" - "$STORE_DIR/a0" "$SERVER_LOG" <<'PY'
+import json, pathlib, re, sys
+maps = {p.stem: json.loads(p.read_text()) for p in pathlib.Path(sys.argv[1]).glob('**/in/*.json')}
+by_sha = {d: m['target'] for m in maps.values() for d in m.get('sha256', {}).values()}
+gets = []
+for path, status in re.findall(r'GET (\S+) -> (\S+)', pathlib.Path(sys.argv[2]).read_text()):
+    if m := re.search(r'/in/(\w+)\.json', path):
+        kind, module = 'in', maps.get(m[1], {}).get('target')
+    elif m := re.search(r'/a/(\w+)\.art', path):
+        kind, module = 'a', by_sha.get(m[1])
+    else:
+        kind, module = 'other', path
+    gets.append(f'{kind}:{module}:{status}')
+print(*sorted(gets))
+PY
+  }
   for mode in writable readonly; do
     if [ "$mode" = readonly ]; then sed_i '/^enableArtifactCache = true$/d' lakefile.toml; fi
     seed_remote
@@ -509,21 +556,150 @@ PY
     test_cmd rm -rf .lake/build
     find "$CACHE_DIR/artifacts" -type f -delete
     : > "$SERVER_LOG"
-    LAKE_REMOTE_CACHE=ok LAKE_REMOTE_EXEC=grpc://fake:1 \
-      LAKE_REMOTE_EXEC_CLIENT="$LIB_DIR/../remoteExec/fake_lean_remote.py" \
-      LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001 \
-      LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" \
-      FAKE_CAS="$WORK_DIR/service-$mode-cas" FAKE_LOG="$WORK_DIR/service-$mode.log" \
-      test_run build Test
+    LAKE_REMOTE_CACHE=ok service_mode "$mode" lake_out build Test
+    test_cmd cp produced.out "$WORK_DIR/service-$mode.out"
+    # Each module's mapping and archive come from the shared cache, and the service compiles neither
+    test_cmd_eq 'a:Test.Basic:200 a:Test:200 in:Test.Basic:200 in:Test:200' shared_gets
+    test_cmd_eq '' service_runs "$mode"
+    service_lines "$mode" result=bucket
+    no_match_text 'Built ' "$WORK_DIR/service-$mode.out"
+    # Without `LAKE_REMOTE_CACHE`, the shared cache, which still holds both modules, is not read.
+    # Its compiles rewrite the writable mappings, so the restored ones are kept for the miss below.
+    test_cmd cp -r "$CACHE_DIR/outputs" "$WORK_DIR/outputs-$mode"
+    test_cmd rm -rf .lake/build
+    find "$CACHE_DIR/artifacts" -type f -delete
+    : > "$SERVER_LOG"
+    service_mode "$mode-nocache" test_run build Test
     test_cmd_eq 0 count 'GET ' "$SERVER_LOG"
-    test_exp -s "$WORK_DIR/service-$mode.log"
+    test_cmd_eq 'Test Test.Basic' service_runs "$mode-nocache"
+    # Once the shared cache lacks the mappings, the restored local ones restore nothing: each
+    # mapping read misses and the service compiles both modules
+    find "$STORE_DIR/a0" -path '*/in/*.json' -delete
+    test_cmd rm -rf "$CACHE_DIR/outputs"
+    test_cmd cp -r "$WORK_DIR/outputs-$mode" "$CACHE_DIR/outputs"
+    test_cmd diff -r "$WORK_DIR/outputs-$mode" "$CACHE_DIR/outputs"
+    test_cmd rm -rf .lake/build
+    find "$CACHE_DIR/artifacts" -type f -delete
+    : > "$SERVER_LOG"
+    LAKE_REMOTE_CACHE=ok service_mode "$mode-miss" test_run build Test
+    test_cmd_eq 2 count '^GET .*/in/.* -> 404 ' "$SERVER_LOG"
+    test_cmd_eq 'Test Test.Basic' service_runs "$mode-miss"
+    service_lines "$mode-miss" 'result!=bucket'
   done
 }
+
+case_service_retained_prefetch() (
+  cd "$TEST_DIR"
+  source ../remoteExec/usage-cutoff.sh
+  source ../remoteExec/usage-keep.sh
+  cd "$WORK_DIR"
+  source "$HERE/../remoteExec/restore.sh"
+  export LAKE_USAGE_CUTOFF=0 LAKE_REMOTE_CACHE_QUEUE=false LAKE_REMOTE_CACHE_CLAIMS=false
+  export LAKE_REMOTE_CACHE_ALIASES=false
+  local check="$TEST_DIR/retained_prefetch.py" producer="$W/retained-producer"
+  local arm tree cache label status mapping
+  local -a consumer_args
+  # `REMOTE_CACHE_CASES` runs a selected case in each `run_cases` call of this file
+  test_cmd rm -rf "$W"/retained-*
+
+  retained_chain() {
+    make_chain "$1"
+    cat >> "$1/T/A.lean" <<'LEAN'
+#eval show IO Unit from do
+  if let some log ← IO.getEnv "LAKE_TEST_COMPILE_LOG" then
+    IO.FS.withFile log .append fun h => h.putStrLn "T.A"
+LEAN
+    cat >> "$1/T/B.lean" <<'LEAN'
+#eval show IO Unit from do
+  if let some log ← IO.getEnv "LAKE_TEST_COMPILE_LOG" then
+    IO.FS.withFile log .append fun h => h.putStrLn "T.B"
+LEAN
+  }
+
+  retained_build() {
+    local label=$1 tree=$2
+    shift 2
+    "$PYTHON" "$check" settings "$W/$label.settings.json" "$LAKE" -d "$tree" build "$@" || return
+    build_at "$label" "$tree" "$@"
+  }
+
+  retained_service() {
+    LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$W/$1.requests" LAKE_REMOTE_EXEC_LOG="$W/$1.jsonl" \
+      retained_build "$@"
+  }
+
+  retained_chain "$producer"
+  push_build retained-producer "$producer" T.A
+  mapping=$(mapping_of "$producer" T.A)
+  test_exp -f "$mapping"
+  for arm in checked plain-stamp plain miss; do
+    tree="$W/retained-$arm"
+    cache="$W/retained-$arm.cache"
+    retained_chain "$tree"
+    label="retained-$arm-prefetch"
+    : > "$W/$label.requests"
+    : > "$SERVER_LOG"
+    status=0
+    # B is absent from the shared cache: a prefetch must restore A and leave B a genuine miss.
+    if [ "$arm" != checked ]; then
+      LAKE_CACHE_DIR="$cache" LAKE_REMOTE_CACHE=ok LAKE_TEST_COMPILE_LOG="$W/$label.compiles" \
+        retained_build "$label" "$tree" --no-build --rehash -v T.B || status=$?
+    else
+      LAKE_CACHE_DIR="$cache" LAKE_REMOTE_CACHE=ok LAKE_TEST_COMPILE_LOG="$W/$label.compiles" \
+        FAKE_CAS="$W/$label.cas" retained_service "$label" "$tree" --no-build --rehash -v T.B || status=$?
+    fi
+    test_cmd cp "$SERVER_LOG" "$W/$label.shared.log"
+    test_exp "$status" = 3
+    test_cmd "$PYTHON" "$check" no-build "$W/$label" "$arm" "$W/$label.shared.log"
+    test_cmd "$PYTHON" "$check" snapshot "$arm" "$tree" "$cache" "$producer" "$mapping" \
+      "$W/$label.snapshot.json"
+    if [ "$arm" = miss ]; then
+      local phase target expected
+      for phase in leaf-one leaf-two importer; do
+        target=T.A expected=none
+        if [ "$phase" = importer ]; then target=T.B expected=T.A,T.B; fi
+        label="retained-miss-$phase"
+        : > "$SERVER_LOG"
+        LAKE_CACHE_DIR="$cache" LAKE_REMOTE_CACHE=miss FAKE_CAS="$W/$label.cas" \
+          retained_service "$label" "$tree" -v "$target"
+        test_cmd cp "$SERVER_LOG" "$W/$label.shared.log"
+        test_cmd "$PYTHON" "$check" miss "$W/$label" "$tree" \
+          "$W/retained-$arm-prefetch.snapshot.json" "$expected"
+      done
+      continue
+    fi
+    : > "$SERVER_LOG"
+    label="retained-$arm-consumer"
+    consumer_args=(--rehash -v T.B)
+    if [ "$arm" = plain-stamp ]; then consumer_args=(-v T.B); fi
+    # Only the service session and its CAS are fresh; A's outputs, trace and cache stay in place.
+    LAKE_CACHE_DIR="$cache" LAKE_REMOTE_CACHE=ok FAKE_CAS="$W/$label.cas" \
+      retained_service "$label" "$tree" "${consumer_args[@]}"
+    test_cmd cp "$SERVER_LOG" "$W/$label.shared.log"
+    if [ "$arm" = checked ]; then
+      line_result "$label" T.A local-cache
+    elif [ "$arm" = plain-stamp ]; then
+      line_result "$label" T.A 'local-cache|bucket|stamp'
+    else
+      line_result "$label" T.A 'local-cache|bucket'
+    fi
+    line_result "$label" T.B executed
+    test_cmd "$PYTHON" "$check" consumer "$arm" "$W/$label" "$tree" "$cache" "$producer" \
+      "$W/retained-$arm-prefetch.snapshot.json"
+    : > "$SERVER_LOG"
+    label="retained-$arm-again"
+    LAKE_CACHE_DIR="$cache" LAKE_REMOTE_CACHE=ok FAKE_CAS="$W/$label.cas" \
+      retained_service "$label" "$tree" "${consumer_args[@]}"
+    test_cmd cp "$SERVER_LOG" "$W/$label.shared.log"
+    test_cmd "$PYTHON" "$check" again "$arm" "$W/$label" "$tree" "$cache" "$producer" \
+      "$W/retained-$arm-prefetch.snapshot.json"
+  done
+)
 
 run_cases case_read_through case_read_404 case_read_invalid_mapping case_read_bad_artifact \
   case_read_bad_descriptor case_read_transport case_read_status case_read_artifact_status \
   case_read_status_persistence case_read_silent case_read_shared_runs case_read_compile_slots \
-  case_read_slot_wait_time case_read_fast_refusals case_service_cached_mapping
+  case_read_slot_wait_time case_read_fast_refusals case_service_cached_mapping case_service_retained_prefetch
 
 # Archives must not hold their modules' importers while another archive is downloading.
 echo 'def apart := 1' > Apart.lean
