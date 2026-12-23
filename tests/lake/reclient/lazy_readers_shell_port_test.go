@@ -267,9 +267,25 @@ func TestLazyUntracedModuleOutputsRemainReadable(t *testing.T) {
 		stem := filepath.Join(root, readerBuildDir, "lib/lean", module)
 		integrityAbsent(t, stem+".trace")
 		pack := nativeMigrationPack(t, stem+".usepack", c.fake.CAS.Get)
+		if len(pack["k"]) != 0 {
+			t.Fatalf("the untraced %s compile published a portable key", module)
+		}
+		integrityAbsent(t, stem+".usekey")
+		integrityAbsent(t, stem+".usebind")
 		for _, output := range shellReaderArtifacts(retry) {
 			path := output.GetPath()
 			key := digest.NewFromProtoUnvalidated(output.GetDigest())
+			if path == "usekey.part" || path == "usage.compact" {
+				// These worker outputs have fixed Action-relative names, not checkout paths.
+				// With no traced key they are neither installed nor published as a key or index.
+				data, present := c.fake.CAS.Get(key)
+				if !present || digest.NewFromBlob(data) != key {
+					t.Fatalf("untraced %s did not produce the named worker-only %s: %s", module, path, key)
+				}
+				integrityAbsent(t, stem+"."+path)
+				reads[key] = c.fake.CAS.BlobReads(key)
+				continue
+			}
 			if got := digest.NewFromBlob(shellReaderOutput(t, root, path, pack)); got != key {
 				t.Errorf("untraced output %s = %s, want service digest %s", path, got, key)
 			}
@@ -631,7 +647,8 @@ func TestLazyPromotionReplacesLocalOutputsAndRetracesUsageKey(t *testing.T) {
 		"P/A.lean": `import Lean
 /-! The ordinary and service compilers produce different values. -/
 elab "promotionValue" : term => do
-  return Lean.mkNatLit (if (← IO.getEnv "PROMOTION_LOCAL_SEED").isSome then 1 else 2)
+  let path := (← IO.getEnv "LEAN_PATH").getD ""
+  return Lean.mkNatLit (if (path.splitOn ":").any (·.endsWith "/ordinary-seed/.lake/build/lib/lean") then 1 else 2)
 def a : Nat := promotionValue
 `,
 		"P/I.lean": `import P.A
@@ -644,9 +661,11 @@ def i : Nat := reduceA
 		"P/W.lean": "import P.I\n/-! A second ordinary dependency to promote. -/\ndef w : Nat := i\n",
 		"P/M.lean": "import P.I\nimport P.W\n/-! Promotion must use the service outputs throughout the closure. -/\nexample : i = 2 := rfl\nexample : w = 2 := rfl\ndef m : Nat := i + w\n",
 	}
-	root := writeCacheTestTree(t, pkg, files)
+	seed := writeCacheTestTree(t, pkg, files)
+	root := filepath.Join(t.TempDir(), "ordinary-seed")
+	integrityOK(t, os.Rename(seed, root))
 	env := []string{"LAKE_USAGE_CUTOFF=1", "LAKE_REMOTE_EXEC_FALLBACK=fail"}
-	if out, err := c.run(t, root, false, append(env, "PROMOTION_LOCAL_SEED=1"), "build", "+P.W:elabArts"); err != nil {
+	if out, err := c.run(t, root, false, env, "build", "+P.W:elabArts"); err != nil {
 		t.Fatalf("ordinary seed: %v\n%s", err, out)
 	}
 	key := func(root, stem string, lookup ...nativeMigrationBlobLookup) string {
@@ -706,6 +725,9 @@ def i : Nat := reduceA
 			nativeRouteInput(t, c, actions[stem], "lib/"+pkg+"/P/"+dep+".olean", oleans[dep])
 		}
 	}
+	if oleans["A"] == digest.NewFromBlob(oldA) || oleans["I"] == digest.NewFromBlob(oldI) {
+		t.Fatal("the ordinary and service compilers did not produce the required distinct A and I bytes")
+	}
 	if rows["P.M"].Result != "executed" || key(root, "I", c.fake.CAS.Get) == oldKey {
 		t.Fatalf("importer did not execute, or I reused its ordinary input key: %+v", rows)
 	}
@@ -719,9 +741,6 @@ def i : Nat := reduceA
 	integrityBuild(t, c, root, append(env, "LAKE_REMOTE_EXEC_LAZY=1"), "+P.A:ltar", "+P.I:ltar", "+P.W:ltar")
 	if c.compiles.Load() != before {
 		t.Fatal("archiving already promoted modules ran a new compiler action")
-	}
-	if oleans["A"] == digest.NewFromBlob(oldA) || oleans["I"] == digest.NewFromBlob(oldI) {
-		t.Fatal("promotion left A's or I's old output selected")
 	}
 	integrityEqual(t, openA, oldA)
 	reference := writeCacheTestTree(t, pkg, files)

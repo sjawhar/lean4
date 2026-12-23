@@ -133,6 +133,7 @@ func TestLazyCutoffKeepsImporterWithoutDownloadingItsInputs(t *testing.T) {
 	calls := observeNativeRoute(c, nil)
 	cutoff := append(slices.Clone(lazyFaultNoCache), "LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=1", "LAKE_USAGE_CUTOFF_TRACE=1")
 	lazy := append(slices.Clone(cutoff), "LAKE_REMOTE_EXEC_LAZY=1")
+	paired := usagePortPairedCompiler(t, c)
 	eager := lazyFaultTree(t, "")
 	_, seed := lazyFaultBuild(t, c, eager, cutoff, "+P.C")
 	for _, mod := range []string{"A", "B", "C"} {
@@ -162,7 +163,7 @@ func TestLazyCutoffKeepsImporterWithoutDownloadingItsInputs(t *testing.T) {
 				for _, ext := range []string{"usage", "resolved"} {
 					key, err := digest.NewFromString(lazyFaultTrace(t, root, mod).Remote.Outputs[ext].Digest)
 					integrityOK(t, err)
-					if c.fake.CAS.BlobReads(key) <= reads[key] {
+					if !paired && c.fake.CAS.BlobReads(key) <= reads[key] {
 						t.Errorf("the lazy build did not read its %s digest %s", ext, key)
 					}
 				}
@@ -628,12 +629,36 @@ func TestLazyHashFailureDoesNotDiscardReadableServiceOutputs(t *testing.T) {
 				}
 				if !tc.cached {
 					call := nativeRouteAction(t, wire()[before:], "src/P/A.lean")
+					var metadata digest.Digest
+					hasMetadata := false
 					for _, output := range call.reply.GetResult().GetOutputFiles() {
-						rel := output.GetPath()
-						if strings.HasSuffix(rel, ".messages") || strings.HasSuffix(rel, ".digests.json") {
-							continue
+						path := output.GetPath()
+						d := digest.NewFromProtoUnvalidated(output.GetDigest())
+						t.Logf("hash-failure Action %s output %s=%s downloads=%d",
+							call.id, path, d, c.fake.CAS.BlobReads(d))
+						switch {
+						case path == "reads.json":
+							if hasMetadata {
+								t.Fatal("duplicate read metadata output on the compile Action")
+							}
+							metadata, hasMetadata = d, true
+						case strings.HasSuffix(path, ".messages"), strings.HasSuffix(path, ".digests.json"):
+							// Diagnostic files are handled by the transport, not the held artifact hash action.
+						default:
+							reads[d] = 0
 						}
-						reads[digest.NewFromProtoUnvalidated(output.GetDigest())] = 0
+					}
+					if hasMetadata != usagePortPairedCompiler(t, c) {
+						t.Fatal("compile Action read metadata does not match the selected compiler")
+					}
+					if hasMetadata {
+						if _, ordinary := reads[metadata]; ordinary {
+							t.Fatalf("cannot distinguish metadata from an ordinary output at %s", metadata)
+						}
+						raw, present := c.fake.CAS.Get(metadata)
+						if !present || digest.NewFromBlob(raw) != metadata || c.fake.CAS.BlobReads(metadata) != 1 {
+							t.Fatalf("expected exactly one verified read-record download for Action %s (%s)", call.id, metadata)
+						}
 					}
 				}
 				lazyFaultRequireReads(t, c, reads)

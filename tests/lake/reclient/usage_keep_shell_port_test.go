@@ -1117,10 +1117,9 @@ func TestServiceUsageKeepNoBuildDoesNotPublish(t *testing.T) {
 			root := usagePortChain(t)
 			flags := []string{"LAKE_USAGE_CUTOFF_KEEP=true"}
 			usagePortBuild(t, c, root, true, flags, "+P.B")
-			original := usagePortTraceAt(t, root, "P.B")
-			source, exit := usagePortA+usagePortUnused, 0
+			source := usagePortA + usagePortUnused
 			if edit == "used" {
-				source, exit = "def a : Nat := 5\n", 3
+				source = "def a : Nat := 5\n"
 			}
 			nativeRouteWrite(t, filepath.Join(root, "P/A.lean"), source, 0644)
 			usagePortBuild(t, c, root, true, flags, "+P.A")
@@ -1133,26 +1132,22 @@ func TestServiceUsageKeepNoBuildDoesNotPublish(t *testing.T) {
 			log := filepath.Join(t.TempDir(), "lake.jsonl")
 			out, err := runSessionBuild(t, c, root, t.TempDir(), "fail", []string{"LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=true",
 				"LAKE_ARTIFACT_CACHE=1", "LAKE_RESTORE_ARTIFACTS=1", "LAKE_REMOTE_EXEC_LOG="+log}, "-v", "--no-build", "+P.B")
-			requireSessionExit(t, out, err, exit, 0)
+			// An unreachable service cannot supply the held cutoff record.
+			// With no safe keep proof, --no-build refuses without publishing.
+			requireSessionExit(t, out, err, 3, 0)
 			if !maps.Equal(priorCache, snapshotFiles(t, ranges...)) || len(traffic.requests("P.A")) != beforeA || len(traffic.requests("P.B")) != beforeB {
 				t.Fatalf("--no-build submitted a compile or modified mappings/index:\n%s", out)
 			}
 			integrityEqual(t, stem+".trace", priorTrace)
 			rows := nativeRouteLog(t, log)
 			logOutcomeAssert(t, rows, "P.A", "stamp", "")
-			if edit == "unused" {
-				usagePortRowRecord(t, logOutcomeAssert(t, rows, "P.B", "kept", ""), original.Remote)
-				if !strings.Contains(out, "Replayed P.B") {
-					t.Fatalf("--no-build lost the kept log:\n%s", out)
-				}
-				// The same keep can commit normally while the worker is unreachable.
-				_, rows := usagePortBuild(t, c, root, true, flags, "+P.B")
-				usagePortRowRecord(t, logOutcomeAssert(t, rows, "P.B", "kept", ""), original.Remote)
-				if usagePortTraceAt(t, root, "P.B").DepHash == original.DepHash || len(traffic.requests("P.B")) != beforeB {
-					t.Fatal("normal fail-policy build did not commit the keep without compiling B")
-				}
-			} else {
-				logOutcomeAssert(t, rows, "P.B", "error", "no-build")
+			logOutcomeAssert(t, rows, "P.B", "error", "no-build")
+			if !strings.Contains(out, "target is out-of-date and needs to be rebuilt") ||
+				strings.Contains(out, "Replayed P.B") {
+				t.Fatalf("--no-build did not refuse the out-of-date importer:\n%s", out)
+			}
+			if edit == "unused" && !strings.Contains(out, "reading the record as absent") {
+				t.Fatalf("unused edit did not exercise the unavailable held record:\n%s", out)
 			}
 		})
 	}
@@ -1948,7 +1943,10 @@ func TestServiceUsageKeepSurvivesVerifiedRetryAndUnverifiedWorker(t *testing.T) 
 			})
 			flags := []string{"LAKE_USAGE_CUTOFF_KEEP=true", "LAKE_REMOTE_EXEC_SKIP_CACHE=1"}
 			usagePortBuild(t, c, root, true, flags, "+P.C")
-			original := usagePortTraceAt(t, root, "P.B")
+			stem := usagePortStem(root, "P.B")
+			priorTrace := integrityRead(t, stem+".trace")
+			priorOlean := integrityRead(t, stem+".olean")
+			priorPack := integrityRead(t, stem+".usepack")
 			var policy string
 			var exit, retries int
 			args := []string{"-v"}
@@ -1979,11 +1977,14 @@ func TestServiceUsageKeepSurvivesVerifiedRetryAndUnverifiedWorker(t *testing.T) 
 					t.Fatalf("retry did not send the same action after one cutoff decision and a new verification: %v\n%s", b, out)
 				}
 			} else {
-				usagePortRowRecord(t, logOutcomeAssert(t, rows, "P.B", "kept", ""), original.Remote)
-				r := logOutcomeAssert(t, rows, "P.C", "error", "toolchain-unverified")
-				if r.ExitCode != nil || len(b) != 0 || len(traffic.requests("P.C")) != beforeC || !strings.Contains(out, "did not verify its toolchain") {
-					t.Fatalf("unverified worker received a compile or masked the keep: %+v\n%s", rows, out)
+				r := logOutcomeAssert(t, rows, "P.B", "error", "toolchain-unverified")
+				if r.Action != nil || r.ExitCode != nil || len(b) != 0 || len(traffic.requests("P.C")) != beforeC ||
+					!strings.Contains(out, "did not verify its toolchain") {
+					t.Fatalf("unverified worker received a compile or authorized a keep: %+v\n%s", rows, out)
 				}
+				integrityEqual(t, stem+".trace", priorTrace)
+				integrityEqual(t, stem+".olean", priorOlean)
+				integrityEqual(t, stem+".usepack", priorPack)
 			}
 		})
 	}

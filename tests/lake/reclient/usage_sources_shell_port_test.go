@@ -562,15 +562,18 @@ func TestServiceCutoffRetracesPromotedUsageKeys(t *testing.T) {
 	files := map[string]string{
 		"P/A.lean": `import Lean
 elab "seedValue" : term => do
-  return Lean.mkNatLit (if (← IO.getEnv "USAGE_SOURCE_ORDINARY_SEED").isSome then 1 else 2)
+  let path := (← IO.getEnv "LEAN_PATH").getD ""
+  return Lean.mkNatLit (if (path.splitOn ":").any (·.endsWith "/ordinary-seed/.lake/build/lib/lean") then 1 else 2)
 def a : Nat := seedValue
 `,
 		"P/I.lean": "import P.A\nelab \"reduceA\" : term => do\n  let value ← Lean.Meta.whnf (Lean.mkConst ``a)\n  return value\ndef i : Nat := reduceA\n",
 		"P/M.lean": "import P.I\nexample : i = 2 := rfl\ndef m := i\n",
 	}
-	root := writeCacheTestTree(t, "usagesourceretrace", files)
+	seed := writeCacheTestTree(t, "usagesourceretrace", files)
+	root := filepath.Join(t.TempDir(), "ordinary-seed")
+	integrityOK(t, os.Rename(seed, root))
 	stem := func(tree, mod string) string { return filepath.Join(tree, ".lake/build/lib/lean/P", mod) }
-	usageSourceBuild(t, c, root, false, []string{"USAGE_SOURCE_ORDINARY_SEED=1"}, "+P.I")
+	usageSourceBuild(t, c, root, false, nil, "+P.I")
 	oldTrace := readUsageSourceTrace(t, stem(root, "I"))
 	usageSourcePack(t, stem(root, "I"), oldTrace)
 	oldA, oldI := integrityRead(t, stem(root, "A")+".olean"), integrityRead(t, stem(root, "I")+".olean")
