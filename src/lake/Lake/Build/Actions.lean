@@ -167,6 +167,26 @@ public def ccEnv : BaseIO (Array (String × String)) := do
   names.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
 
 /--
+The variables of Lean's runtime and frontend that change what a compile does or writes, which a compile inherited
+before Lake fixed its environment: a panic aborts the compile (`LEAN_ABORT_ON_PANIC`, `src/runtime/object.cpp`; the
+stdlib build and `tests/pkg` set it as a guard), so does a nonlinear use (`LEAN_ABORT_ON_NONLINEAR`); the kernel's
+numeral limit (`LEAN_NAT_MAX_SIZE`, `src/kernel/type_checker.cpp`) and the main thread's stack
+(`LEAN_STACK_SIZE_KB`, `LEAN_MAIN_USE_THREAD`, `src/runtime/thread.cpp`) decide whether a compile succeeds; the
+heartbeat report writes a `.hbreport` (`LEAN_HEARTBEAT_REPORT`, `src/runtime/interrupt.cpp`); and docstrings' manual
+links follow `LEAN_MANUAL_ROOT` (`Lean.DocString.Links`).
+-/
+public def leanRuntimeVars : Array String :=
+  #["LEAN_ABORT_ON_PANIC", "LEAN_ABORT_ON_NONLINEAR", "LEAN_NAT_MAX_SIZE", "LEAN_STACK_SIZE_KB",
+    "LEAN_MAIN_USE_THREAD", "LEAN_HEARTBEAT_REPORT", "LEAN_MANUAL_ROOT"]
+
+/--
+The variables of `leanRuntimeVars` that are set in Lake's environment, each with its value: a module's compile gets
+them as they are, and each one set is in the module's key (`Module.recFetchPreSetup`).
+-/
+public def leanRuntimeEnv : BaseIO (Array (String × String)) :=
+  leanRuntimeVars.filterMapM fun name => return (← IO.getEnv name).map (name, ·)
+
+/--
 The usage recorders' test-only switches that are set in Lake's environment, each with its value: a module's compile
 gets them as they are, as a test hook, and each one set is in the module's key (`Module.recFetchPreSetup`), since they
 change what a compile does: the recorder heap's (`LEAN_USAGE_HEAP_RESERVE_TEST`, `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST`,

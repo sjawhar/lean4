@@ -1090,8 +1090,9 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       else return none
     -- The names of every entry of each `input_dir` the library needs, as of now, relative to the package's directory
     let neededListings ← (← mod.lib.neededInputDirs).mapM fun d => return (d, ← listingNames d)
-    -- The usage recorders' test switches that reach the compile (`usageTestEnv`), when one is set
-    let testEnv ← usageTestEnv
+    -- The usage recorders' test switches and the runtime's variables that reach the compile (`usageTestEnv`,
+    -- `leanRuntimeEnv`), when one is set
+    let testEnv := (← usageTestEnv) ++ (← leanRuntimeEnv)
     let testEnvTrace :=
       if testEnv.isEmpty then #[] else #[pureTrace (testEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.usageTestEnv"]
     let listingTraces := neededListings.map fun (d, names?) =>
@@ -2875,7 +2876,7 @@ def Module.buildLean
       -- usage recorders' test-only switches (`usageTestEnv`) go to `lean` as they are.
       let holdDir? := (← IO.getEnv "LAKE_TEST_HOLD_DIR").map FilePath.mk
       let holdAfter := (← IO.getEnv "LAKE_TEST_HOLD_AFTER").map (fun v => #[("LEAN_TEST_HOLD_AFTER", v)]) |>.getD #[]
-      let holdAfter := holdAfter ++ (← usageTestEnv)
+      let holdAfter := holdAfter ++ (← usageTestEnv) ++ (← leanRuntimeEnv)
       withJobBuildSlot do
         if let some dir := holdDir? then
           if ← (dir / s!"{mod.name}.hold").pathExists then
@@ -3922,10 +3923,10 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     -- The environment of a local compile (`compileLeanModule`): `LEAN_PATH` and the variables of `LAKE_LEAN_ENV`
     ("env", Json.mkObj <| ("LEAN_PATH", toJson head.leanPath) ::
       ((← getLakeEnv).leanEnv.toList.map fun (n, v) => (n, toJson v)) ++
-      -- The test hooks that hold a compile and the usage recorders' test-only switches (`Module.buildLean`), as for a
-      -- local compile
+      -- The test hooks that hold a compile, the usage recorders' test-only switches and the runtime's variables
+      -- (`Module.buildLean`), as for a local compile
       ((← IO.getEnv "LAKE_TEST_HOLD_AFTER").toList.map fun v => ("LEAN_TEST_HOLD_AFTER", toJson v)) ++
-      ((← usageTestEnv).toList.map fun (n, v) => (n, toJson v))),
+      (((← usageTestEnv) ++ (← leanRuntimeEnv)).toList.map fun (n, v) => (n, toJson v))),
     ("workingDirectory", ""),
     ("inputDirs", Json.arr #[]),
     ("outputs", (toJson outs : Json)),
