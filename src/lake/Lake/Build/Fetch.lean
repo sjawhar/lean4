@@ -161,43 +161,33 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
   -- Made before the lock; a request that joins or finds the job stored drops them.
   let promise : IO.Promise (StoreCreationOutcome key) ← IO.Promise.new
   let fresh ← StoreWork.new 0 key promise
-  let decision : Reserve key ← res.state.atomically do
+  let decision : Reserve key ← res.locked do
     let stored? := (← store.get).get? key
-    let u ← StoreReservations.onTable
-      (ReservationTable.reserveM key stored?.isSome (owner?.map (·.id)))
+    let s ← get
+    let (u, table) ← StateT.run (m := BaseIO) (σ := ReservationTable.CellTable BuildKey StoreSnap)
+      (ReservationTable.reserveM key stored?.isSome (owner?.map (·.id))) s.table
     match stored?, u.value with
-    | some job, _ => return .stored job
+    | some job, _ =>
+      StoreReservations.keepTable s table
+      return .stored job
     | none, .reserved id =>
       let work := {fresh with id}
-      modify fun s => {s with works := s.works.insert id work}
-      (← StoreReservations.onTable (ReservationTable.CellTable.keyCells key)).counts.modify
-        fun (made, accepted) => (made + 1, accepted)
+      let (cells, table) ← (ReservationTable.CellTable.keyCells key).run table
+      cells.counts.modify fun (made, accepted) => (made + 1, accepted)
+      -- Each write copies the shared state, so the reservation, its record and its key's cells go in one.
+      set {s with table, works := s.works.insert id work}
       return .reserved work promise
     | none, .mustJoin target =>
-      let s ← get
-      let some joined ← s.inLife? target
+      StoreReservations.keepTable s table
+      -- A join's marks, counter rise and search must see what admitted operations queued.
+      res.close
+      let some joined ← (← get).inLife? target
         | return panic! "a reserved key has no record"
       let some promise := joined.promiseOf? key
         | return panic! "a reserved key has no promise"
-      let scope ← res.joinScope joined
-      let scopeTask? := match scope with
-        | .task t => some t
-        | _ => none
-      res.liveJoins.modify (· + 1)
-      if let some owner := owner? then owner.edges.modify (res.keyEdge key :: ·)
-      let j ← StoreReservations.onTable (ReservationTable.joinM (fun r => res.readEdges s r)
-        (fun r => StoreReservations.claimEnded s r) (fun r => StoreReservations.jobEnded s r)
-        (fun snap => StoreReservations.snapEnded snap) StoreReservations.snapId
-        StoreReservations.snapTokens (fun j => StoreReservations.joinLife s j) (fun id => res.token id)
-        target stack (owner?.map (·.id)) (scopeTask?.map (·.id)) scope.outlivesOwner)
-      match ← res.install j with
-      | .error cycle =>
-        -- The request gets the error and no longer waits, so its edge stops counting in this step.
-        if let some owner := owner? then owner.dropEdge (res.keyEdge key)
-        return .cycle cycle
+      match ← res.joinRecord key joined stack with
+      | .error cycle => return .cycle cycle
       | .ok id =>
-        if let some t := scopeTask? then t.joins.modify (id :: ·)
-        modify fun s => {s with joinScopes := s.joinScopes.insert id scope}
         (← StoreReservations.onTable (ReservationTable.CellTable.keyCells key)).counts.modify
           fun (made, accepted) => (made, accepted + 1)
         return .joined id promise
@@ -210,7 +200,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     -- The promise is resolved after the creator releases the lock, so this wait holds no lock.
     let outcome ← IO.wait promise.result!
     if owner?.isNone then
-      res.state.atomically do
+      res.locked do
         res.install (← StoreReservations.onTable (ReservationTable.endJoinM id))
     match outcome with
     | .ok job => return .ok job log
@@ -235,7 +225,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
       res.leavePublished work job.task
       return .ok job log
     | .error e log =>
-      res.state.atomically do
+      res.locked do
         work.creating.set false
         res.install (← StoreReservations.onTable (ReservationTable.failM key work.id))
       promise.resolve (.error (⟨e.val - start.val⟩, log.takeFrom start))
@@ -250,11 +240,18 @@ public instance instMonadFetchOrCreate1OfFetchM
 /-- The reservations made and the joins accepted for `key` in this build, and its live records now. -/
 public def reservationCounts (key : BuildKey) : FetchM (Nat × Nat × Nat) :=
   .ofFn fun _ _ _ _ ctx log => do
-    let counts ← ctx.storeReservations.state.atomically do
+    let res := ctx.storeReservations
+    let counts ← res.locked do
+      -- The live records then include no record whose end an admitted settle queued.
+      res.close
       let some cells := (← get).table.keys[key]? | return (0, 0, 0)
       let (made, joined) ← cells.counts.get
       return (made, joined, ((← cells.live.get).getD []).length)
     return .ok counts log
+
+/-- The entries in this build's store log now (`StoreReservations.logLength`). -/
+public def storeLogLength : FetchM Nat :=
+  .ofFn fun _ _ _ _ ctx log => return .ok (← ctx.storeReservations.logLength) log
 
 /-- Fetch the result associated with the info using the Lake build index. -/
 @[inline] public def BuildInfo.fetch (self : BuildInfo) [FamilyOut BuildData self.key α] : FetchM (Job α) :=

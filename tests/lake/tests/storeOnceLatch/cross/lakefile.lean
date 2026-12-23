@@ -3,7 +3,8 @@ import Lake
 /-!
 LINUX-3839: a retained job from an earlier build drops its build's registry tracking state once
 that build's context is released (`forgetContext := false`), and a second build in the same process
-with colliding `RecId`/`JoinId` takes no foreign activation, traversal, or resumed join from it.
+with colliding `RecId`/`JoinId` takes no foreign activation, traversal, or resumed join from it. Build
+1 also ends with an entry in its store's log, and Build 2's log starts empty.
 -/
 
 open System Lean Lake DSL
@@ -73,6 +74,24 @@ def waitNoLive (key : BuildKey) (timeoutMs : Nat := 30000) : FetchM Unit := onDe
     cur ← reservationCounts key
   event s!"no live record {key}"
 
+def waitNoJoins (timeoutMs : Nat := 30000) : FetchM Unit := onDedicatedFetch do
+  let res := (← getBuildContext).storeReservations
+  let start ← IO.monoMsNow
+  while (← res.liveJoins.get) != 0 do
+    if (← IO.monoMsNow) - start > timeoutMs then
+      error s!"crossBuildRetainedJob: a join still counts at Build 1's end: {← res.liveJoins.get}"
+    IO.sleep 10
+
+def waitQueued (n : Nat) (timeoutMs : Nat := 30000) : FetchM Nat := onDedicatedFetch do
+  let start ← IO.monoMsNow
+  let mut length ← storeLogLength
+  while length < n do
+    if (← IO.monoMsNow) - start > timeoutMs then
+      error s!"crossBuildRetainedJob: Build 1's log holds {length} entries, not {n}"
+    IO.sleep 10
+    length ← storeLogLength
+  return length
+
 package_data k1 : Nat
 package_data b1 : Unit
 package_data x : Unit
@@ -82,6 +101,7 @@ package_data j1snap : Nat
 package_data l : Nat
 package_data c1 : Unit
 package_data c2 : Unit
+package_data q1 : Unit
 
 @[«package_facet»] def stateFacet : PackageFacetDecl :=
   ⟨`package.state, mkFacetJobConfig fun _ => do
@@ -175,6 +195,9 @@ def sharedState (pkg : Package) : FetchM CrossState := do
       discard <| (← (pkg.facet `c1).fetch).await
     return c⟩
 
+@[«package_facet»] def q1Facet : PackageFacetDecl :=
+  ⟨`package.q1, mkFacetJobConfig fun _ => return .pure ()⟩
+
 def rootRequest (act : FetchM Unit) : FetchM (Job Unit) :=
   Job.async (prio := .dedicated) do act
 
@@ -241,6 +264,11 @@ def runBuild1 (ws : Workspace) (gateTask : Task (Option Unit)) :
     if ← IO.hasFinished probe then error "build1: probe finished before Build 1 returned"
     if (← res.token cellId).isNone then error "build1: cell missing from registry before return"
     event s!"build1 registered recId=1 joinId=0 cell={cellId} probe-alive=true"
+    -- With no join counting, `q1`'s finish goes through the gate into the log and stays there.
+    waitNoJoins
+    discard <| (← (pkg.facet `q1).fetch).await
+    let queued ← waitQueued 1
+    event s!"build1 end queue length={queued}"
     let _ : OptDataKind (Job Nat × Task (Option Unit) × Nat) := .anonymous
     return Job.pure (j1, probe, cellId)
 
@@ -250,6 +278,11 @@ def runBuild2 (ws : Workspace) (j1 : Job Nat) (build1CellId : Nat) : IO Unit :=
     let res := (← getBuildContext).storeReservations
     if (← res.token build1CellId).isSome then
       error "build2: foreign cell unexpectedly present in Build 2 registry"
+    -- Whatever Build 1 left in its log, this build's log starts empty.
+    let length ← storeLogLength
+    unless length == 0 do
+      error s!"build2: the store's log did not start empty: {length} entries"
+    event "build2 start queue length=0"
     let x ← rootRequest do discard <| (← (pkg.facet `x).fetch).await
     waitFor "x-reserved"
     let a ← rootRequest do discard <| (← (pkg.facet `a).fetch).await
