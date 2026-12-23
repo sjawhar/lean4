@@ -913,8 +913,9 @@ end ConstMap
 The private definitions through which code gets import data without a record (V2 requires a record for every read code
 makes of an import), each `(module, name)`: the census's set S (`tests/elab/sealedDataCensus.lean`), which equals this
 list. Constructors and theorems are not members: a constructor builds a value and reads none, and a theorem has no code.
-A compile whose terms, interpreted code or by-name reads name one of them writes it in its usage record
-(`sealedReads`), and Lake keeps neither that module nor any importer of it.
+A compile whose terms or interpreted code name one of them, or that runs one (the IR interpreter records each
+declaration it resolves, `evalConst`'s included), writes it in its usage record (`sealedReads`), and Lake keeps neither
+that module nor any importer of it. A reader the compile only finds by name, reading its declaration, is no sealed read.
 -/
 public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Attributes, `Lean.mintMark),

@@ -2220,17 +2220,18 @@ def sealedDropTest : IO NameSet := do
   return if groups.contains "takeApart" then s.insert `takeApart else s
 
 /-- The members of `Lean.sealedDataReaders` that the compile named, taken from the raw sets before any name is left out
-for want of a digest: `used` (the constants of its terms, and the declarations its IR interpreter ran, `usedNames`),
-its nodes' references (their values, types and `implemented_by` targets) and `found` (its by-name reads); as
-`takeApart.<c>`, each constant of those sets that takes apart a structure holding raw extension states
-(`takesApartConst`), and as `takeApart.proj.<structure>`, each such structure whose raw-state field the code of one of
-its own declarations projects (`projectsRawState`); and, as `extern.<symbol>`, each symbol of `Lean.sealedDataSymbols`
-that one of its own `@[extern]` declarations binds, or that an inline extern pattern of one contains. Sorted. A compile
-that names none of them reads no import data past the seal except through code outside its terms (FFI, `unsafeCast`).
-The writer writes it with `sealedReadsComplete`, false when the raw sets may miss reads (an `--incr-load` run, or
-recording off). `drop` is `sealedDropTest`'s. -/
-def sealedReadsOf (env : Environment) (nodes : Array Node) (used : NameSet) (found : Array Name)
-    (drop : NameSet := {}) : Array Name :=
+for want of a digest: `used` (the constants of its terms, and the declarations its IR interpreter ran, `usedNames`) and
+its nodes' references (their values, types and `implemented_by` targets); as `takeApart.<c>`, each constant of those
+sets that takes apart a structure holding raw extension states (`takesApartConst`), and as `takeApart.proj.<structure>`,
+each such structure whose raw-state field the code of one of its own declarations projects (`projectsRawState`); and, as
+`extern.<symbol>`, each symbol of `Lean.sealedDataSymbols` that one of its own `@[extern]` declarations binds, or that
+an inline extern pattern of one contains. Sorted. A reader the compile only found by name (its by-name reads, `found`)
+is no sealed read: finding it reads its declaration, not import data, and every path that runs a declaration found by
+name puts it in `used` (the interpreter records each declaration it resolves, `evalConst`'s included, `recordUsedName`;
+LINUX-2693 ruling c554ea81). A compile that names none of them reads no import data past the seal except through code
+outside its terms (FFI, `unsafeCast`). The writer writes it with `sealedReadsComplete`, false when the raw sets may miss
+reads (an `--incr-load` run, or recording off). `drop` is `sealedDropTest`'s. -/
+def sealedReadsOf (env : Environment) (nodes : Array Node) (used : NameSet) (drop : NameSet := {}) : Array Name :=
   let readers : Std.HashSet Name := sealedDataReaders.foldl (init := {}) fun s (m, u) =>
     let n := mkPrivateNameCore m u
     if drop.contains n then s else s.insert n
@@ -2239,7 +2240,7 @@ def sealedReadsOf (env : Environment) (nodes : Array Node) (used : NameSet) (fou
     if readers.contains n then acc.insert n
     else if takeApart && takesApartConst env n then acc.insert (`takeApart ++ n)
     else acc
-  let acc := found.foldl hit (nodes.foldl (fun acc nd => nd.refs.foldl hit acc) (used.foldl hit {}))
+  let acc := nodes.foldl (fun acc nd => nd.refs.foldl hit acc) (used.foldl hit {})
   let acc := if !takeApart then acc else nodes.foldl (init := acc) fun acc nd =>
     let v? := match env.find? nd.name with
       | some (.defnInfo d) => some d.value
@@ -2349,7 +2350,7 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   -- The record holds the digests of the foreign declarations its entries name, which an entry written without a read
   -- of its declaration would leave out of `used`.
   let usedAll := record.digests.foldl (fun u (n, _) => u.insert n) used
-  let sealedReads := sealedReadsOf env nodes usedAll snapshot.found (drop := ← sealedDropTest)
+  let sealedReads := sealedReadsOf env nodes usedAll (drop := ← sealedDropTest)
   let usedMods := moduleUsed env usedAll nodes
   -- Before `resolvedNames`, as `moduleUsed`: its resolver lookups reach `.resolved`.
   let bodyReadMods := bodyReadDigests env bodyReads
