@@ -1,0 +1,6 @@
+(c) the old rows differ under the edit elsewhere: true
+(a) rows equal under the edit elsewhere: true
+(a) digest equal under the edit elsewhere: true
+rows equal with the entries in the other order: true
+(b) digest differs for a new child at the node: true
+(b) and with the edit elsewhere present: true

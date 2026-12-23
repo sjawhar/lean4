@@ -560,6 +560,62 @@ tk_inst_outparam_s1() {
   tk_z $'structure FreshT where\n  x : Nat\nderiving Repr\ninstance (priority := high) : MyO Nat FreshT := ⟨fun n => ⟨n⟩⟩'
 }
 tk_inst_outparam_c_check() { rd_compiled && rd_message 3 0 && rd_message '\{ x := 3 \}'; }
+# A goal-known query under positions it does not know (LINUX-4034, the shape of the tester's run 5): B's
+# `MyG.m (g := gA)` asks `MyG ?o ?s gA`, its outParams wildcards, and A's `MyG Bool 5 gA` answers it. A sibling of that
+# instance that differs at the goal alone, `MyG Bool 5 gB`, sits under a key the walk does not take at the goal's node,
+# and adds no node or child the walk visits: B is kept (`tk_inst_goal_sibling`). An instance under the goal's key,
+# `MyG Bool 5 gA` of higher priority, compiles B (`tk_inst_goal_taken`). One that also differs at `s`, where the
+# query's wildcard follows every child, adds a child the walk visits there (`7` beside `5`): B compiles, at Z's part of
+# the visited nodes (`tk_inst_goal_star`).
+tk_goal_files() {
+  rd_package
+  cat > T/A.lean <<'EOF'
+def gA (n : Nat) : Nat := n
+def gB (n : Nat) : Nat := n
+class MyG (o : outParam Type) (s : outParam Nat) (g : Nat → Nat) where
+  m : Nat
+instance : MyG Bool 5 gA := ⟨1⟩
+EOF
+  tk_z ''
+  printf 'import T.A\nimport T.Z\ndef v : Nat := MyG.m (g := gA)\n#eval v\n' > T/B.lean
+}
+tk_inst_goal_sibling_s0() { tk_goal_files; }
+tk_inst_goal_sibling_s1() { tk_z 'instance : MyG Bool 5 gB := ⟨2⟩'; }
+tk_inst_goal_sibling_c_check() { tk_reason; tk_keep && rd_message 1; }
+tk_inst_goal_taken_s0() { tk_goal_files; }
+tk_inst_goal_taken_s1() { tk_z 'instance (priority := high) : MyG Bool 5 gA := ⟨3⟩'; }
+tk_inst_goal_taken_c_check() {
+  tk_reason; rd_compiled && rd_message 1 0 && rd_message 3 && tk_tree_site T.Z tree-selection query
+}
+tk_inst_goal_star_s0() { tk_goal_files; }
+tk_inst_goal_star_s1() { tk_z 'instance : MyG Bool 7 gB := ⟨2⟩'; }
+tk_inst_goal_star_c_check() { tk_reason; rd_built && rd_message 1 && tk_tree_site T.Z tree-visited query; }
+# With an unknown position before the goal (the tester's run 5, whose FromModal queries stop at UPred's first argument):
+# B's `MyC3 Nat (Array Nat) Unit` finds no `Array` edge on any branch (A has `MyC3 α Bool γ` and `MyC3 α β Unit`), so
+# the retrieval never keys `Array`'s argument and the query stops there, at position 3. An instance that agrees with
+# the query up to there, with a concrete head at the unknown position, and differs at the goal alone, `MyC3 Nat (Array
+# Nat) Bool`, is selected (an unknown query position matches any entry below it): B compiles at Z's part of the
+# selection (`tk_inst_goal_unknown`). With a wildcard there instead, `MyC3 Nat (Array δ) Bool`, the entry's wildcard
+# skips the unknown position as one node and the goal decides: not selected, and B compiles at the visited nodes, as
+# the walk takes the new `Nat` and `Array` children on the way (`tk_inst_goal_unknown_star`).
+tk_goal_unknown_files() {
+  rd_package; tk_a; tk_z ''
+  printf '%s\n' 'class MyC3 (α β γ : Type) where' '  v : Nat' 'instance {α γ : Type} : MyC3 α Bool γ := ⟨2⟩' \
+    'instance {α β : Type} : MyC3 α β Unit := ⟨4⟩' >> T/A.lean
+  printf 'import T.A\nimport T.Z\ndef v : Nat := MyC3.v (α := Nat) (β := Array Nat) (γ := Unit)\n#eval v\n' > T/B.lean
+}
+tk_inst_goal_unknown_s0() { tk_goal_unknown_files; }
+tk_inst_goal_unknown_s1() { tk_z 'instance : MyC3 Nat (Array Nat) Bool := ⟨5⟩'; }
+tk_inst_goal_unknown_c_check() {
+  tk_reason; rd_built && rd_message 4 && tk_tree_site T.Z tree-selection query || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site stop)" = 3 ]
+}
+tk_inst_goal_unknown_star_s0() { tk_goal_unknown_files; }
+tk_inst_goal_unknown_star_s1() { tk_z 'instance {δ : Type} : MyC3 Nat (Array δ) Bool := ⟨5⟩'; }
+tk_inst_goal_unknown_star_c_check() {
+  tk_reason; rd_built && rd_message 4 && tk_tree_site T.Z tree-visited query || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site stop)" = 3 ]
+}
 # A local instance attribute (`attribute [local instance] x`) changes no read of B's: an instance of another class Z
 # adds keeps B, whether x is B's own (`tk_inst_local`) or imported from A, which does not change (`tk_inst_local_imp`),
 # and whether B's queries use it (`tk_inst_local_use`, `tk_inst_local_imp_use`).
