@@ -43,7 +43,11 @@ the original and the link's name), `chmod` (`IO.setAccessRights`) or `chdir` (`I
 at the name before, or `system`, a query of the machine's state (`Std.Internal.UV.System.cpuInfo`, `uptime`, the memory
 queries, `osHomedir`, `osGetPasswd`, `osGetGroup`, `osGetHostname`, `osUname`, `osGetPriority`, `osSetPriority`,
 `Std.Net.interfaceAddresses`, `Std.Internal.UV.DNS.getAddrInfo` and `getNameInfo`), whose spelling is the function's
-name and which has no object; the phases: the header's import (`h`: the import loader's own search and loads, once
+name, or a read of the process's environment or working directory: `getenv` (`IO.getEnv`,
+`Std.Internal.UV.System.osGetenv`: the variable's name, with the state `set` or `unset`, never its value), `environ`
+(`Std.Internal.UV.System.osEnviron`: the name `(environment)`, state `set`) or `cwd` (`IO.currentDir`,
+`IO.Process.getCurrentDir`, `Std.Internal.UV.System.cwd`: the working directory's path, state `dir`), each of which has
+no object; the phases: the header's import (`h`: the import loader's own search and loads, once
 per process, in `Lean.importModules`, before any imported code runs), compile-time code (`c`), or both; the object's
 state as the operation found it (`absent`, or its kind, size, and modification and status-change times; for
 `readdir`, `list:` and the names it returned, sorted, joined by `/`; `varied` if two observations of the entry that
@@ -65,10 +69,11 @@ namespace Lean.ReadRecord
 /-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 7
 holds observations that version 6 did not record, so a record of version 6 may lack one that leaves a compile with no
 key: a write, an append or a save of module data over a name that holds an object (a `create` that allocated nothing),
-the save's temporary file and rename, `chmod`, `chdir`, the queries of the machine's state (`system`), `IO.appPath`
-(`exists`), the stamp of `fileDigestStamped` and `readFileStamped` (`stamp`), a lock attempt (a `varied` read), a bare
-library name (`dlopen` with no object), and a `varied` state; and it holds entries that name no path
-(`lean_io_record_name`: no device, and a spelling not made absolute). -/
+the save's temporary file and rename, `chmod`, `chdir`, the queries of the machine's state (`system`), the reads of the
+process's environment and working directory (`getenv`, `environ`, `cwd`), `IO.appPath` (`exists`), the stamp of
+`fileDigestStamped` and `readFileStamped` (`stamp`), a lock attempt (a `varied` read), a bare library name (`dlopen`
+with no object), and a `varied` state; and it holds entries that name no path (`lean_io_record_name`: no device, and a
+spelling not made absolute). -/
 def version : Nat := 7
 
 /-- Starts the read record of this process; before it, the runtime records nothing. -/
