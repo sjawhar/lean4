@@ -19,8 +19,10 @@ The cases:
   chmod-missing      the same of a name that does not exist: a `chmod` that found nothing
   chdir              `IO.Process.setCurrentDir` into a directory and back: a `chdir` of it
   uv-chdir           the same with `Std.Internal.UV.System.chdir`
-  save-existing      `Lean.saveModuleData` over a file that exists: a `create` of it that allocated nothing
-  save-temp          `Lean.saveModuleData` at a new name: the create of its temporary file and its `rename`
+  save-existing      `Lean.saveModuleData` over a file that exists: a `create` of it that allocated nothing, and no
+                     entry of its temporary file, whose name holds the process's id
+  save-new           `Lean.saveModuleData` at a new name: a `create` of it that allocated the file, and no entry of
+                     its temporary file
   system-<query>     each of libuv's queries of the machine's state (`Std.Internal.UV.System`, `Std.Net`, DNS): a
                      `system` entry that names the query
   apppath, exepath   `IO.appPath` and `Std.Internal.UV.System.exePath`: an `exists` of the program, `bin/lean`
@@ -103,10 +105,11 @@ CASES = [
      'Std.Internal.UV.System.chdir "dd"\n  Std.Internal.UV.System.chdir ".."', folder("dd"),
      lambda r, d: entries(r, "chdir", at(d, "dd"), dev=True, state="dir:")),
     ("save-existing", "import Lean.Environment", SAVE, file("s.olean", "old\n"),
-     lambda r, d: entries(r, "create", at(d, "s.olean"), created="0", dev=True)),
-    ("save-temp", "import Lean.Environment", SAVE, None,
-     lambda r, d: [e for e in entries(r, "rename", dev=True) if e[0].startswith(at(d, "s.olean.tmp."))] and
-     [e for e in entries(r, "create", created="1", dev=True) if e[0].startswith(at(d, "s.olean.tmp."))]),
+     lambda r, d: entries(r, "create", at(d, "s.olean"), created="0", dev=True) and
+     not [e for e in r if e[0].startswith(at(d, "s.olean.tmp."))]),
+    ("save-new", "import Lean.Environment", SAVE, None,
+     lambda r, d: entries(r, "create", at(d, "s.olean"), created="1", dev=True) and
+     not [e for e in r if e[0].startswith(at(d, "s.olean.tmp."))]),
     ("apppath", "", 'discard <| IO.appPath', None,
      lambda r, d: entries(r, "exists", LEAN, dev=True, state="file:")),
     ("exepath", "import Std.Internal.UV.System", 'discard <| Std.Internal.UV.System.exePath', None,
