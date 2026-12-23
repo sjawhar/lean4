@@ -3,18 +3,21 @@
 
 A module `T.N` reads one input at compile time, `SELECT`, and prints the declaration it then reads: `T.a : Nat` when
 SELECT is false and `T.b : Bool` when it is true. State 0 hands the compile false, state 1 true. Sub-cases, by input:
-  weak       a weak Lean argument (`weakLeanArgs`), read through `getOptions`
+  weak       a weak Lean argument (`weakLeanArgs`), read through `getOptions` (red-team case lakekeep-01)
   ownership  a library declared after the module's own library takes the module, with other weak arguments
-  srcroot    the library's `srcDir` moves; the compile reads `Core.Context.fileName`
-  env        a variable of Lake's environment, read through `IO.getEnv`, not declared to Lake
+             (lakekeep-04)
+  srcroot    the library's `srcDir` moves; the compile reads `Core.Context.fileName` (lakekeep-06)
+  env        a variable of Lake's environment, read through `IO.getEnv`, not declared to Lake (lakekeep-02 `env`)
   envdecl    the same variable, declared in `LAKE_LEAN_ENV`
   needs      a file the library declares through `needs` (an `input_file`), read through `IO.FS.readFile`: a guard,
              not a red case, since Lake has always traced it; it shows that the key keeps a declared input when the
              usage cutoff decides
+  outside    a file outside the package's directory (`<tree>-outside/select.txt`, beside it), read by its absolute
+             path through `IO.FS.readFile`; nothing declares it and no link leads to it
 Each runs in the way `plain` (usage cutoff off; only the input changes between the states) and the way `cutoff`
 (usage cutoff on; the state-1 edit also changes `T.b`, which the state-0 compile did not read), and envdecl also in the
-way `index` (the usage index: `T.N`'s outputs and trace are removed before the state-1 build, and a writable artifact
-cache holds the state-0 compile).
+way `index` (the usage index, lakekeep-02 `index`: `T.N`'s outputs and trace are removed before the state-1 build,
+and a writable artifact cache holds the state-0 compile). Cases are the arguments, else `CASES`, else every case.
 
 Each case builds state 0 and state 1 from scratch in trees of their own (the fresh values), then state 0 and state 1
 one after the other in one tree. Its result is:
@@ -33,7 +36,7 @@ ROOT = Path(tempfile.mkdtemp(prefix="work-", dir=Path.cwd()))
 LAKE = shlex.split(os.environ.get("LAKE", "lake"))
 ENV = os.environ.copy()
 for k in ["LAKE_USAGE_CUTOFF", "LAKE_USAGE_CUTOFF_KEEP", "LAKE_USAGE_CUTOFF_TRACE", "LAKE_REMOTE_EXEC",
-          "LAKE_REMOTE_CACHE", "LAKE_LEAN_ENV", "LAKEKEEP_SELECT"]:
+          "LAKE_REMOTE_CACHE", "LAKE_LEAN_ENV", "LAKEKEEP_SELECT", "CASES"]:
     ENV.pop(k, None)
 ENV.update(LAKE_CACHE_DIR="", LAKE_ARTIFACT_CACHE="false", LAKE_RESTORE_ARTIFACTS="false")
 OUT = Path(".lake/build/lib/lean/T")
@@ -57,7 +60,13 @@ SELECT = {
     "env": '(← IO.getEnv "LAKEKEEP_SELECT") == some "b"',
     "envdecl": '(← IO.getEnv "LAKEKEEP_SELECT") == some "b"',
     "needs": '(← IO.FS.readFile "select.txt").trimAscii.copy == "b"',
+    "outside": '(← IO.FS.readFile "@OUTSIDE@").trimAscii.copy == "b"',
 }
+
+
+def outside(p):
+    """The file that the case `outside` reads in tree `p`: beside the package's directory, outside it."""
+    return p.parent / f"{p.name}-outside" / "select.txt"
 
 
 def put(p, text):
@@ -84,6 +93,8 @@ def write_state(p, input, way, state):
         put(p / "select.txt", "b\n" if state else "a\n")
     else:
         libs = '[[lean_lib]]\nname = "T"\n'
+    if input == "outside":
+        put(outside(p), "b\n" if state else "a\n")
     put(p / "lakefile.toml", 'name = "layer1"\n' + libs)
     # The plain way edits nothing else; the cutoff way also changes `T.b`, which state 0 did not read
     b = 'def T.b : Bool := true\n' if way == "plain" or state else 'def T.b : Nat := 2\n'
@@ -92,7 +103,7 @@ def write_state(p, input, way, state):
         shutil.rmtree(p / d, ignore_errors=True)
     if (p / "T/N.lean").exists():
         (p / "T/N.lean").unlink()
-    put(p / srcdir / "T/N.lean", READ.replace("@SELECT@", SELECT[input]))
+    put(p / srcdir / "T/N.lean", READ.replace("@SELECT@", SELECT[input]).replace("@OUTSIDE@", str(outside(p))))
 
 
 def run(p, label, input, state, cutoff, cache=None):
@@ -150,7 +161,8 @@ def case(input, way):
     print(f"LAYER1-RESULT[{name}]: {status}: {json.dumps(row)}", flush=True)
 
 
-names = sys.argv[1:] or [f"{i}-{w}" for i in SELECT for w in ("plain", "cutoff")] + ["envdecl-index"]
+default = [f"{i}-{w}" for i in SELECT for w in ("plain", "cutoff")] + ["envdecl-index"]
+names = sys.argv[1:] or os.environ.get("CASES", "").split() or default
 for n in names:
     input, way = n.rsplit("-", 1)
     case(input, way)

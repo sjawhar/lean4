@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Every input that Lake hands a native compile is in the object's key: its environment (`SOURCE_DATE_EPOCH`, which the
-# C compiler reads for `__DATE__`) reaches it only when `LAKE_CC_ENV` declares it, and then it is in the key.
-# `driver.py` describes the cases and their results.
+# C compiler reads for `__DATE__`) reaches it only when `LAKE_CC_ENV` declares it, and then it is in the key; so are
+# the weak C arguments of `buildO` and of a library (`weakLeancArgs`). `driver.py` describes the cases and their
+# results.
 source ../common.sh
 
 ./clean.sh
