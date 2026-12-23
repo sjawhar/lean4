@@ -2049,6 +2049,10 @@ partial def resolveScope (ws : Workspace) (graph : Std.HashMap Name (Array Name)
       match item with
       | .module m =>
         unless (ws.findTargetModule? m).isSome do throw <| IO.userError s!"`--scope`: no module {m} in the workspace"
+        -- `verify` seeds its build graph with each `+M` (as with `--roots`); a seed it lacks would leave the scope
+        -- empty, so it is refused
+        unless graph.contains m do
+          throw <| IO.userError s!"`--scope`: the module {m} is not in the build graph"
         seeds := seeds.push m
       | .package p =>
         let some pkg := findPackage? ws p | throw <| IO.userError s!"`--scope`: no package {p} in the workspace"
@@ -2736,12 +2740,18 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   -- source's imports can bring more into the closure); one outside it keeps unknown imports (`unread`) and is never
   -- built. Without it, every missing source is generated once
   let (mods0, graph0, unread, plan) ← do
-    let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt) ((roots?.map (·.modules)).getD #[])
+    -- The graph's seeds: the roots, or each `+M` of the scope (and of the targets that join it), found as `lake build
+    -- +M` finds it, so that a module no glob reaches is in the graph its scope is resolved in
+    let scopeSeeds : Array Module := if a.scope.isEmpty then #[] else (a.scope ++ a.targets).filterMap fun s =>
+      let base := ((s.splitOn ":")[0]?).getD s
+      if base.startsWith "+" then (nameOfString? (base.drop 1).copy).bind ws.findTargetModule? else none
+    let seeds := (roots?.map (·.modules)).getD scopeSeeds
+    let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt) seeds
     match roots? with
     | none =>
       let (mods, graph) ← if missing.isEmpty then pure (mods, graph) else do
         let needs ← generate missing
-        let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt)
+        let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt) seeds
         unless missing.isEmpty do
           throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, even after a build of the targets \
             their libraries need ({needs.toList})"
@@ -3578,6 +3588,8 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         let reason := s!"the message log of {m} differs between two builds of the same sources \
           ({if pass == 1 then "the restored build" else s!"the restored build of pass {pass}"})"
         for r in holding m editedAll do
+          -- The planted module dropped for its plant keeps `dropped`: the control saw the plant (`--plant`)
+          if a.plant? == some r && ((plainState[r]?).map (·.1)) == some "dropped" then continue
           if (plainAcc.contains r || replAcc.contains r) && !hit.contains r then hit := hit.push r
           unless ((plainState[r]?).map (·.1)) == some "unverified" do
             plainState := plainState.insert r ("invalid", reason)
@@ -3589,17 +3601,19 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       -- A verified proposal made invalid here had passed in one round with the others verified: their patches alone
       -- were never built. Unless the run is refused, the others go back to the rounds without it, as one group of
       -- plain removals and then the replacements on them (a new pass), and the restored build runs again after them;
-      -- a patch comes only from a round that built exactly the verified proposals. At the pass limit, they are invalid
+      -- a patch comes only from a round that built exactly the verified proposals. At the pass limit they are
+      -- `unverified`: no build showed them to fail, and none built them as a set (`invalid` is a shown failure)
       if hit.isEmpty || !errors.isEmpty then break
       if pass ≥ passLimit then
-        let reason := s!"it passed only together with {hit[0]!}, which the restored build made invalid"
+        let reason := s!"not verified as a set: the pass limit ({passLimit}) was reached after the restored build \
+          of pass {pass}, after round {rounds.size}, made {hit[0]!} invalid"
         let others := (plainAcc ++ replAcc.filter (!plainAcc.contains ·)).filter fun r =>
           !hit.contains r && (!plainState.contains r || !replState.contains r)
         for r in others do
-          unless plainState.contains r do plainState := plainState.insert r ("invalid", reason)
-          unless replState.contains r do replState := replState.insert r ("invalid", reason)
+          unless plainState.contains r do plainState := plainState.insert r ("unverified", reason)
+          unless replState.contains r do replState := replState.insert r ("unverified", reason)
         progress s!"{tag} build: {hit.size} verified proposals invalid, at the pass limit ({passLimit}): the \
-          {others.size} others verified with them are invalid too"
+          {others.size} others verified with them are unverified"
         break
       let again := plainAcc.filter (!plainState.contains ·)
       progress s!"{tag} build: {hit.size} verified proposals invalid; pass {pass + 1} tries the {again.size} other \

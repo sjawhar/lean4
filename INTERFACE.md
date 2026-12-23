@@ -8,13 +8,19 @@ Changes:
   section): Revision 26's rule no longer certifies a part of a group: when it makes a verified proposal invalid, the
   others verified with it go back to the rounds without it, a new pass, and the restored build runs again after them,
   so a patch comes only from a round that built exactly the verified proposals; at most 3 passes, after which the
-  others are `invalid` too (steps 10, 11; rounds record their `pass`). The restored comparison excepts each output
+  others are `unverified`, as no build showed them to fail (SpeedLead's ruling: `invalid` is a shown failure) (steps
+  10, 11; rounds record their `pass`). The restored comparison excepts each output
   already seen to differ by its kind, not every output of its module, and a trace differs as `log` only when both
   snapshots read its message log; a missing trace, or one that is not such JSON, differs as `trace`, which refuses
   the run (steps 4, 10). A round's comparison with the baseline excepts the outputs, already seen to differ, of a
   module outside its cone, and records them (`excepted`, step 7). The order check pins the culprits of every place
   where a reader's order differs in one round, not only of the first (section The rule, step 5). Under `--roots`, the
   importers outside the closure come from one pass over each graph. `--coverage` exits 0, and builds no proposal.
+  From the deep gate on 1664ecc4: a `--scope +M` seeds the build graph (N7, step 14), and the planted module keeps
+  `dropped` under the log rule (N8, step 12). Not taken, S8 (bit sets over 64-bit words): Lean core has no unboxed
+  array of words (`ByteArray` has no word access, and `Array UInt64` boxes each word), so it needs a new runtime
+  primitive, which would end the cutoff runs' identical Lean core; it is revisited only if a profile of `analyze` at
+  56k shows the bit-set operations as its cost.
 - Revision 26 (the whole run on CI's roots, Job `usage-imports-f0imports-nlk7v`, refused for one module): a module
   whose restored build differs from the baseline only in its message log (its trace's `log`; its `.olean`, `.ilean`
   and `.c` the same) makes each proposal whose cone holds it `invalid`, and the other proposals keep their verdicts;
@@ -650,8 +656,9 @@ verified (exit 2, naming the module, before anything is written).
     rounds (steps 7 to 9; rounds record their `pass`), then the replacements on them, and then the restored build again
     ("the restored build of pass n"). A pass whose candidates the round cap leaves `unverified` builds nothing, and the
     last restored build stands. There are at most 3 passes: when the restored build of the third makes a verified
-    proposal R invalid, every other proposal verified with it is `invalid` too ("it passed only together with R, which
-    the restored build made invalid"). Then every file is read once more: one that differs from the last restored
+    proposal R invalid, every other proposal verified with it is `unverified` ("not verified as a set: the pass limit
+    (3) was reached after the restored build of pass 3, after round N, made R invalid"): no build showed it to fail,
+    and none built it without R. Then every file is read once more: one that differs from the last restored
     snapshot was changed by no build `verify` ran, and refuses the run (exit 2, "the workspace changed outside the
     build"). The environment variable `USAGE_IMPORTS_TEST_BEFORE_FINAL_READ`, for tests only, names a command (`sh
     -c`) that runs just before that read. The sources are restored on every exit, error or not.
@@ -665,7 +672,8 @@ verified (exit 2, naming the module, before anything is written).
     edited in the first round, with or without a plain removal of its own), also gets a declaration after its last
     line, `theorem usageImportsPlanted : True := trivial`. Its proposal must be dropped in that round for a difference
     in its own outputs; if it is not, the comparison could not see a difference it had to see: invalid (exit 2). The
-    plant changes what the round blames, so a run with `--plant` is a control run of its own, not a verification.
+    plant changes what the round blames, so a run with `--plant` is a control run of its own, not a verification. A
+    planted module dropped for its plant stays `dropped` when the restored build's log rule (step 10) holds it.
 13. `--max-rounds <n>` (at least 1) bounds a run: before each round, when `n` rounds have run, every candidate still
     in the queue is `unverified`, with the reason "the round cap (--max-rounds n) was reached before a round decided
     it", and so is every replacement not yet tried (in the plain removals' phase, every row's replacement). The cap
@@ -678,7 +686,9 @@ verified (exit 2, naming the module, before anything is written).
     - The scope's targets are those given, and, to a fixed point, the targets in the `needs` of each library or
       executable in the scope and of the library of each module in the scope (Lake builds them before those
       modules); a package given whole (`@pkg`) brings every target it declares. Its modules are those of its
-      libraries, the roots of its executables, the modules given, and every local module they import. The build
+      libraries, the roots of its executables, the modules given, and every local module they import; each module
+      given (`+M`) seeds the build graph as `lake build +M` finds it (a module no glob reaches), and one the graph
+      lacks refuses the run. The build
       graph and every build of the run are the scope's: its specs, the custom facets of its targets and of the
       packages given whole, the custom module facets of the cone's modules, and the cone's tops. The scope's own
       targets and facets are all built and compared, as without a scope.
