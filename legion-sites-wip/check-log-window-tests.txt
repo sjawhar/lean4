@@ -1,0 +1,46 @@
+# check-log-window.sh on A' (b42f0aff) libLake_shared.so fe26f404, and on HoistTest.lean compiled by Lean 4.36.0 507b0038 (2026-12-23T07:06:40Z)
+$ check-log-window.sh A-prime/libLake_shared.so
+== l___private_Lake_Build_Reservations_0__Lake_StoreReservations_settleFast___lam__0 [0x00000000009361e0, 0x0000000000936350)
+  window 1: take at 93621a:
+    put at 93623e:
+  window 2: take at 93624a:
+    OTHER 93625c: l_List_filterMapTR_go___at___00__private_Lake_Build_Reservations_0__Lake_StoreReservations_keptEdges_spec__0
+    alloc 936281: lean_alloc_small_object_core@plt
+    OTHER 9362a3: lean_alloc_small_object_core@plt (allocation 2, over 1)
+    put at 9362cc:
+  windows: 2, FAIL inside
+verdict: FAIL
+exit 1
+$ MAX_ALLOCS=2 check-log-window.sh A-prime/libLake_shared.so _StoreReservations_holdAdmitted___lam__
+== l___private_Lake_Build_Reservations_0__Lake_StoreReservations_holdAdmitted___lam__0 [0x0000000000938720, 0x00000000009389d0)
+  window 1: take at 938816:
+    put at 93883a:
+  window 2: take at 938849:
+    alloc 93888e: lean_alloc_small_object_core@plt
+    alloc 9388b6: lean_alloc_small_object_core@plt
+    put at 9388d9:
+  windows: 2, allocations only, at most 2 each
+verdict: PASS
+exit 0
+$ check-log-window.sh libhoist2.so settleHoisted___lam__
+== l_settleHoisted___lam__0 [0x0000000000002310, 0x0000000000002420)
+  window 1: take at 232f:
+    put at 2353:
+  window 2: take at 238e:
+    alloc 239b: lean_alloc_small_object_core@plt
+    put at 23c8:
+  windows: 2, allocations only, at most 1 each
+verdict: PASS
+exit 0
+$ check-log-window.sh libhoist2.so settleInside___lam__
+== l_settleInside___lam__0 [0x0000000000002030, 0x0000000000002140)
+  window 1: take at 204f:
+    put at 2073:
+  window 2: take at 207b:
+    OTHER 208d: l_List_filterMapTR_go___at___00keptEdges_spec__0
+    alloc 209a: lean_alloc_small_object_core@plt
+    OTHER 20bb: lean_alloc_small_object_core@plt (allocation 2, over 1)
+    put at 20e8:
+  windows: 2, FAIL inside
+verdict: FAIL
+exit 1

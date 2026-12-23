@@ -1,0 +1,29 @@
+# pod timings, 2026-12-23T06:48:15Z, Lean 4.36.0 507b0038 toolchain, issue pod (gVisor, 2.5 CPUs shared)
+## traced: inserts that saw a shared map (first 200 inserts)
+st: 64
+mt: 200
+## Std.HashMap shards
+st shards=64 n=147881 register_us=0.179512 lookup_us=0.311116 hits=147881 register_total_ms=26
+mt shards=64 n=147881 register_us=9.142814 lookup_us=0.472848 hits=147881 register_total_ms=1352
+st shards=64 n=147881 register_us=0.188131 lookup_us=0.361527 hits=147881 register_total_ms=27
+mt shards=64 n=147881 register_us=11.487216 lookup_us=0.431441 hits=147881 register_total_ms=1698
+mt shards=1024 n=147881 register_us=2.257386 lookup_us=0.475879 hits=147881 register_total_ms=333
+mt shards=4096 n=147881 register_us=0.648150 lookup_us=0.333977 hits=147881 register_total_ms=95
+mt shards=16384 n=147881 register_us=0.236810 lookup_us=0.250642 hits=147881 register_total_ms=35
+mt shards=16384 n=147881 register_us=0.279622 lookup_us=0.271393 hits=147881 register_total_ms=41
+## one multi-threaded shard, growing
+mt shards=1 n=5000 register_us=35.632693 lookup_us=0.109140 hits=5000 register_total_ms=178
+mt shards=1 n=10000 register_us=64.221930 lookup_us=0.096591 hits=10000 register_total_ms=642
+mt shards=1 n=20000 register_us=131.320430 lookup_us=0.188578 hits=20000 register_total_ms=2626
+## Lean.PersistentHashMap shards, multi-threaded
+phm mt shards=64 n=147881 register_us=1.395722 lookup_us=0.652292 hits=147881 make_64_hash_shards_ms=0.035670
+phm mt shards=16384 n=147881 register_us=1.123765 lookup_us=0.794662 hits=147881 make_16384_hash_shards_ms=1.060900
+## log push, 4 and 16 tasks
+modify tasks=4 per=50000 entries=200000 per_task_order_kept=true wall_ms=55 ns_per_push=278
+swap tasks=4 per=50000 entries=200000 per_task_order_kept=true wall_ms=62 ns_per_push=313
+modify tasks=4 per=50000 entries=200000 per_task_order_kept=true wall_ms=60 ns_per_push=302
+swap tasks=4 per=50000 entries=200000 per_task_order_kept=true wall_ms=111 ns_per_push=558
+modify tasks=16 per=20000 entries=320000 per_task_order_kept=true wall_ms=125 ns_per_push=390
+swap tasks=16 per=20000 entries=320000 per_task_order_kept=true wall_ms=134 ns_per_push=421
+modify tasks=16 per=20000 entries=320000 per_task_order_kept=true wall_ms=143 ns_per_push=449
+swap tasks=16 per=20000 entries=320000 per_task_order_kept=true wall_ms=158 ns_per_push=494

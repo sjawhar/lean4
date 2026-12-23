@@ -1,0 +1,26 @@
+# pod timings, 2026-12-23T07:01:00Z, RegTest3.lean, Lean 4.36.0 507b0038 toolchain, issue pod (gVisor, 2.5 CPUs shared); shards shared with a task before the timed registers
+## N = 147,881
+pmap shards=64 n=147881 full register_us=1.460423 register_total_ms=215.968853 lookup_us=0.683984 hits=147881 make_shards_ms=0.058111
+pmap shards=64 n=147881 full register_us=1.453286 register_total_ms=214.913403 lookup_us=0.665989 hits=147881 make_shards_ms=0.038620
+phm shards=64 n=147881 full register_us=1.412801 register_total_ms=208.926383 lookup_us=0.737462 hits=147881 make_shards_ms=0.029290
+hash shards=64 n=147881 full register_us=8.923285 register_total_ms=1319.584289 lookup_us=0.487931 hits=147881 make_shards_ms=0.037540
+hash shards=64 n=147881 full register_us=9.908984 register_total_ms=1465.350412 lookup_us=0.472663 hits=147881 make_shards_ms=0.032411
+pmap shards=64 n=147881 tail20000 register_us=1.878499 register_total_ms=37.569977 lookup_us=0.588691 hits=147881 make_shards_ms=0.038430
+hash shards=64 n=147881 tail20000 register_us=14.288558 register_total_ms=285.771166 lookup_us=0.407401 hits=147881 make_shards_ms=0.036240
+## N = 1,478,810 (10 N); Std.HashMap only by tail, since a full run is quadratic
+pmap shards=64 n=1478810 full register_us=2.110955 register_total_ms=3121.701991 lookup_us=0.863824 hits=1478810 make_shards_ms=0.048000
+pmap shards=64 n=1478810 full register_us=1.999106 register_total_ms=2956.298299 lookup_us=0.920348 hits=1478810 make_shards_ms=0.031240
+phm shards=64 n=1478810 full register_us=2.191326 register_total_ms=3240.554607 lookup_us=0.880391 hits=1478810 make_shards_ms=0.038100
+pmap shards=64 n=1478810 tail20000 register_us=2.411006 register_total_ms=48.220116 lookup_us=0.703432 hits=1478810 make_shards_ms=0.034540
+hash shards=64 n=1478810 tail20000 register_us=319.820167 register_total_ms=6396.403342 lookup_us=0.496289 hits=1478810 make_shards_ms=0.031020
+## earlier runs of the same test before the pmap kind was added (console output, 2026-12-23 06:58-06:59Z), the bracketed figures in report.md
+hash shards=64 n=147881 full register_us=10.096019 register_total_ms=1493.009330 lookup_us=0.433706 hits=147881 make_shards_ms=0.041760
+hash shards=64 n=147881 tail20000 register_us=16.619828 register_total_ms=332.396553 lookup_us=0.368026 hits=147881 make_shards_ms=0.027920
+phm shards=64 n=147881 full register_us=1.474782 register_total_ms=218.092213 lookup_us=0.640132 hits=147881 make_shards_ms=0.044170
+hash shards=64 n=147881 full register_us=9.196481 register_total_ms=1359.984758 lookup_us=0.454011 hits=147881 make_shards_ms=0.054020
+phm shards=64 n=147881 full register_us=1.331147 register_total_ms=196.851394 lookup_us=0.619823 hits=147881 make_shards_ms=0.034190
+phm shards=64 n=1478810 full register_us=2.294732 register_total_ms=3393.471914 lookup_us=1.182512 hits=1478810 make_shards_ms=0.032180
+hash shards=64 n=1478810 tail20000 register_us=333.860414 register_total_ms=6677.208279 lookup_us=0.416732 hits=1478810 make_shards_ms=0.042010
+phm shards=64 n=1478810 tail20000 register_us=3.088510 register_total_ms=61.770205 lookup_us=0.730595 hits=1478810 make_shards_ms=0.040310
+phm shards=64 n=1478810 full register_us=2.482149 register_total_ms=3670.626867 lookup_us=0.901390 hits=1478810 make_shards_ms=0.040571
+hash shards=64 n=1478810 tail20000 register_us=333.837550 register_total_ms=6676.750996 lookup_us=0.824674 hits=1478810 make_shards_ms=0.039231

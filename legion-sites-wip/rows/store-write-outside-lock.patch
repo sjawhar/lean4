@@ -1,0 +1,26 @@
+diff --git a/src/lake/Lake/Build/Reservations.lean b/src/lake/Lake/Build/Reservations.lean
+index cc3bb26187..13f9331ee5 100644
+--- a/src/lake/Lake/Build/Reservations.lean
++++ b/src/lake/Lake/Build/Reservations.lean
+@@ -838,7 +838,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
+   -- The job's token names only cells registered before it existed, so this reads the same here.
+   let jobIds ← self.ownIds job.token?
+   let opaqueJob := job.toOpaque
+-  self.locked do
++  let cycle? ← self.locked do
+     let s ← get
+     let mut checked : ReservationTable.Outcome (Option (List BuildKey)) := {value := none}
+     -- `original` is put back only after a search's cycle, and a search runs only while a join counts.
+@@ -860,10 +860,11 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
+       onTable (ReservationTable.completeM key work.id jobIds)
+     work.job?.set (some opaqueJob)
+     work.state.modify (· ||| StoreWork.bPublished)
+-    store.modify (·.insert key job)
+     work.creating.set false
+     discard <| self.install checked
+     return none
++  if cycle?.isNone then store.modify (·.insert key job)
++  return cycle?
+ 
+ /--
+ The context for the body of a task that a job constructor makes, which holds `inputs` while it lives.

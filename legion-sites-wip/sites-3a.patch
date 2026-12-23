@@ -1,0 +1,133 @@
+diff --git a/src/lake/Lake/Build/Fetch.lean b/src/lake/Lake/Build/Fetch.lean
+index 5fdd06f6f5..2ef71caf2c 100644
+--- a/src/lake/Lake/Build/Fetch.lean
++++ b/src/lake/Lake/Build/Fetch.lean
+@@ -163,17 +163,22 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
+   let fresh ← StoreWork.new 0 key promise
+   let decision : Reserve key ← res.locked do
+     let stored? := (← store.get).get? key
+-    let u ← StoreReservations.onTable
+-      (ReservationTable.reserveM key stored?.isSome (owner?.map (·.id)))
++    let s ← get
++    let (u, table) ← StateT.run (m := BaseIO) (σ := ReservationTable.CellTable BuildKey StoreSnap)
++      (ReservationTable.reserveM key stored?.isSome (owner?.map (·.id))) s.table
+     match stored?, u.value with
+-    | some job, _ => return .stored job
++    | some job, _ =>
++      StoreReservations.keepTable s table
++      return .stored job
+     | none, .reserved id =>
+       let work := {fresh with id}
+-      modify fun s => {s with works := s.works.insert id work}
+-      (← StoreReservations.onTable (ReservationTable.CellTable.keyCells key)).counts.modify
+-        fun (made, accepted) => (made + 1, accepted)
++      let (cells, table) ← (ReservationTable.CellTable.keyCells key).run table
++      cells.counts.modify fun (made, accepted) => (made + 1, accepted)
++      -- Each write copies the shared state, so the reservation, its record and its key's cells go in one.
++      set {s with table, works := s.works.insert id work}
+       return .reserved work promise
+     | none, .mustJoin target =>
++      StoreReservations.keepTable s table
+       -- A join's marks, counter rise and search must see what admitted operations queued.
+       res.close
+       let s ← get
+diff --git a/src/lake/Lake/Build/Reservations.lean b/src/lake/Lake/Build/Reservations.lean
+index 0538466cc0..cc3bb26187 100644
+--- a/src/lake/Lake/Build/Reservations.lean
++++ b/src/lake/Lake/Build/Reservations.lean
+@@ -66,8 +66,12 @@ public structure TaskCell where
+ /-- The number of shards of the token registry, so that constructors that run at once seldom wait. -/
+ def registryShards : Nat := 64
+ 
+-/-- This build's `.task` cells by id. -/
+-public abbrev TaskRegistry := Array (Std.Mutex (Std.HashMap Nat TaskCell))
++/--
++This build's `.task` cells by id. A shard's map is shared between threads, so an insert copies it
++instead of updating it in place; a `PersistentMap` insert copies one path, a cost that does not grow
++with the shard.
++-/
++public abbrev TaskRegistry := Array (Std.Mutex (ReservationTable.PersistentMap Nat TaskCell))
+ 
+ def TaskRegistry.lookup (registry : TaskRegistry) (id : Nat) : BaseIO (Option TaskCell) := do
+   let some shard := registry[id % registryShards]? | return none
+@@ -564,12 +568,29 @@ public def subtractEnded (self : StoreReservations) (n : Nat) :
+   if ← self.liveJoins.modifyGet fun c => (c - n == 0, c - n) then
+     modify fun s => {s with reopenDue := true}
+ 
++unsafe def sameTableUnsafe (a b : ReservationTable.CellTable BuildKey StoreSnap) : Bool := ptrEq a b
++
++/--
++Whether `a` and `b` are one table object. The state is shared between threads, so a transition that
++writes a table field returns a new object. Opaque: compiled code compares the pointers.
++-/
++@[implemented_by sameTableUnsafe]
++opaque sameTable (a b : ReservationTable.CellTable BuildKey StoreSnap) : Bool
++
++/--
++Puts `table`, which a transition made from `s.table`, into the state `s`; callers hold the table's lock.
++A table that no transition wrote is not put back, since each write copies the state.
++-/
++public def keepTable (s : StoreReservationState) (table : ReservationTable.CellTable BuildKey StoreSnap) :
++    Std.AtomicT StoreReservationState BaseIO Unit := do
++  unless sameTable table s.table do set {s with table}
++
+ /-- Runs `x` on the table; callers hold the table's lock. -/
+ public def onTable (x : StateT (ReservationTable.CellTable BuildKey StoreSnap) BaseIO α) :
+     Std.AtomicT StoreReservationState BaseIO α := do
+   let s ← get
+   let (a, table) ← x.run s.table
+-  set {s with table}
++  keepTable s table
+   return a
+ 
+ /-- The end of a record's life takes its dormant task joins out of the counter; they stay for revival. -/
+@@ -721,7 +742,8 @@ def settleFast (self : StoreReservations) (work : StoreWork) : BaseIO Unit := do
+     if ← work.claimEnd retireDue then
+       let edges ← work.edges.swap []
+       work.life.modify (· + 1)
+-      self.log.modify (.finish work.id (keptEdges edges) :: ·)
++      let entry := StorePending.finish work.id (keptEdges edges)
++      self.log.modify (entry :: ·)
+   if passed.isNone then self.settleLocked work
+ 
+ public def leave (self : StoreReservations) (work : StoreWork) : BaseIO Unit := do
+@@ -818,21 +840,24 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
+   let opaqueJob := job.toOpaque
+   self.locked do
+     let s ← get
+-    let some original ← onTable (ReservationTable.TableStore.record? work.id)
+-      | return panic! "a reserved key has no record"
+-    onTable (ReservationTable.completeM key work.id jobIds)
+-    let checked ← if (← self.liveJoins.get) == 0 then
+-        pure ({value := none} : ReservationTable.Outcome (Option (List BuildKey)))
+-      else onTable (self.searchJoins s {tokens := jobIds})
+-    if checked.value.isSome then
+-      -- Failure keeps its reservation until the normal error path publishes its outcome.
+-      onTable do
+-        ReservationTable.TableStore.setFinished work.id original.finished
+-        ReservationTable.TableStore.setJob work.id original.job
+-        ReservationTable.TableStore.setLinks work.id original.links
+-        ReservationTable.TableStore.setReservation key (some work.id)
+-      discard <| self.install checked
+-      return checked.value
++    let mut checked : ReservationTable.Outcome (Option (List BuildKey)) := {value := none}
++    -- `original` is put back only after a search's cycle, and a search runs only while a join counts.
++    if (← self.liveJoins.get) != 0 then
++      let some original ← onTable (ReservationTable.TableStore.record? work.id)
++        | return panic! "a reserved key has no record"
++      onTable (ReservationTable.completeM key work.id jobIds)
++      checked ← onTable (self.searchJoins s {tokens := jobIds})
++      if checked.value.isSome then
++        -- Failure keeps its reservation until the normal error path publishes its outcome.
++        onTable do
++          ReservationTable.TableStore.setFinished work.id original.finished
++          ReservationTable.TableStore.setJob work.id original.job
++          ReservationTable.TableStore.setLinks work.id original.links
++          ReservationTable.TableStore.setReservation key (some work.id)
++        discard <| self.install checked
++        return checked.value
++    else
++      onTable (ReservationTable.completeM key work.id jobIds)
+     work.job?.set (some opaqueJob)
+     work.state.modify (· ||| StoreWork.bPublished)
+     store.modify (·.insert key job)

@@ -1,0 +1,117 @@
+# Splits of run gm-20261223t060441z-prof (5 sampled builds per arm), from /legion/scratch/tmp/impl-3839/hotpath/gate-p1/sessions/gm-20261223t060441z-prof/gcs/linux-rounds-session-k22xp-xzbvb/rounds-prof-nochange
+
+## A. registry frames by callee (fetch-split.py)
+== head: 5 sampled builds; ms a build = samples x 50 / builds
+     610  Std_DHashMap_Internal_Raw_u2080_insert
+     410  __private_Lake_Build_Reservations_0__Lake_StoreReservations_register___lam__0___boxed
+      40  Std_DHashMap_Internal_AssocList_foldlM
+     220  Std_DHashMap_Internal_Raw_u2080_insert <= libleanshared.so:lean_dec_ref_cold < libleanshared.so:lean_copy_expand_array_nonlinear
+     210  __private_Lake_Build_Reservations_0__Lake_StoreReservations_register___lam__0___boxed <= libleanshared.so:lean_st_ref_put
+     200  Std_DHashMap_Internal_Raw_u2080_insert <= libleanshared.so:lean_copy_expand_array_nonlinear
+     150  Std_DHashMap_Internal_Raw_u2080_insert <= (own code)
+      70  __private_Lake_Build_Reservations_0__Lake_StoreReservations_register___lam__0___boxed <= libc.so.6:memcpy@GLIBC_2.2.5 < libleanshared.so:lean_st_ref_put
+      50  __private_Lake_Build_Reservations_0__Lake_StoreReservations_register___lam__0___boxed <= libc.so.6:__default_morecore@GLIBC_2.2.5 < libc.so.6:__default_morecore@GLIBC_2.2.5 < libstdc++.so.6:_Znwm
+      20  __private_Lake_Build_Reservations_0__Lake_StoreReservations_register___lam__0___boxed <= libc.so.6:__default_morecore@GLIBC_2.2.5 < libstdc++.so.6:_Znwm < libleanshared.so:lean_st_ref_put
+      20  Std_DHashMap_Internal_AssocList_foldlM <= (own code)
+      10  Std_DHashMap_Internal_Raw_u2080_insert <= libleanshared.so:lean_st_ref_put
+      10  __private_Lake_Build_Reservations_0__Lake_StoreReservations_register___lam__0___boxed <= libc.so.6:__default_morecore@GLIBC_2.2.5 < libc.so.6:__default_morecore@GLIBC_2.2.5 < libleanshared.so:lean_st_ref_put
+      10  __private_Lake_Build_Reservations_0__Lake_StoreReservations_register___lam__0___boxed <= libc.so.6:__default_morecore@GLIBC_2.2.5 < libc.so.6:__default_morecore@GLIBC_2.2.5 < libc.so.6:__default_morecore@GLIBC_2.2.5
+      10  Std_DHashMap_Internal_Raw_u2080_insert <= libc.so.6:madvise < libleanshared.so:Lean_Compiler_LCNF_Simp_incInlineLocal___redArg < libleanshared.so:Lean_Compiler_LCNF_Simp_incInlineLocal___redArg
+      10  __private_Lake_Build_Reservations_0__Lake_StoreReservations_register___lam__0___boxed <= libleanshared.so:mi_theap_visit_blocks < libleanshared.so:lean_st_ref_put
+      10  Std_DHashMap_Internal_AssocList_foldlM <= libleanshared.so:lean_dec_ref_cold
+      10  __private_Lake_Build_Reservations_0__Lake_StoreReservations_register___lam__0___boxed <= libc.so.6:malloc < libstdc++.so.6:_Znwm < libleanshared.so:lean_st_ref_put
+      10  __private_Lake_Build_Reservations_0__Lake_StoreReservations_register___lam__0___boxed <= libc.so.6:__default_morecore@GLIBC_2.2.5 < libleanshared.so:lean_apply_1 < libc.so.6:__default_morecore@GLIBC_2.2.5
+      10  Std_DHashMap_Internal_Raw_u2080_insert <= libleanshared.so:lean_dec_ref_cold < libleanshared.so:lean_alloc_small_object_core < libleanshared.so:lean_copy_expand_array_nonlinear
+      10  __private_Lake_Build_Reservations_0__Lake_StoreReservations_register___lam__0___boxed <= libc.so.6:__default_morecore@GLIBC_2.2.5 < libc.so.6:pthread_key_create@GLIBC_2.2.5 < libc.so.6:__default_morecore@GLIBC_2.2.5
+      10  Std_DHashMap_Internal_AssocList_foldlM <= libleanshared.so:lean_alloc_small_object_core
+      10  Std_DHashMap_Internal_Raw_u2080_insert <= libleanshared.so:__private_Init_Data_Array_Basic_0__Array_forIn_x27Unsafe_loop < libc.so.6:clock_gettime@GLIBC_2.2.5 < libleanshared.so:__private_Init_Data_Array_Basic_0__Array_forIn_x27Unsafe_loop
+
+## B. sched_yield by site (yield-split.py)
+== base: leaf sched_yield: 40 ms a build over 5 builds
+      40  Lake_recFetch  <= lean_st_ref_get
+== head: leaf sched_yield: 380 ms a build over 5 builds
+     230  __private_Lake_Build_Reservations_0__Lake_StoreReservations_settleFast___lam__0  <= lean_st_ref_take
+     140  Lake_fetchOrReserve  <= lean_st_ref_get
+      10  __private_Lake_Build_Reservations_0__Lake_StoreReservations_holdAdmitted___lam__0  <= lean_st_ref_take
+
+## C. fetchOrReserve's own frame by address (callsite-split.py, against A' libLake fe26f404)
+== head Lake_fetchOrReserve: 300 ms a build over 5 builds
+     150  0x9b8b86  ret
+      30  0x9b9f05  ret
+      10  0x9b9f5a  ret
+      10  0x9ba679  pc
+      10  0x9b8a30  pc
+      10  0x9b8d32  ret
+      10  0x9ba34d  pc
+      10  0x9b8e63  ret
+      10  0x9ba1f2  pc
+      10  0x9b9480  pc
+      10  0x9b99b1  ret
+      10  0x9b8d54  ret
+      10  0x9b8cea  pc
+      10  0x9b8a28  pc
+call before each return address (objdump):
+  9b8b81:	call   112a370 <lean_st_ref_get@plt>
+  9b9f00:	call   112a9e0 <lean_io_promise_resolve@plt>
+  9b9f55:	call   9366b0 <l_Lake_StoreReservations_leavePublished___redArg>
+  9b8d2d:	call   112a170 <lean_dec_ref_cold@plt>
+  9b8e5e:	call   112a3f0 <lean_st_mk_ref@plt>
+  9b99ac:	call   112a150 <lean_alloc_small_object_core@plt>
+  9b8d4f:	call   112a170 <lean_dec_ref_cold@plt>
+fetchOrReserve's prologue stores its 6th argument (store : IO.Ref BuildStore) at 0x48(%rsp); the call at 9b8b81 passes 0x48(%rsp):
+  9b8991:	mov    %r9,0x48(%rsp)
+00000000009b8b7c <l_Lake_fetchOrReserve+0x1fc>:
+  9b8b7c:	mov    0x48(%rsp),%rdi
+  9b8b81:	call   112a370 <lean_st_ref_get@plt>
+
+## D. fetchOrReserve, onTable, reserve/publish lambdas by callee (fetch-split.py)
+== head: 5 sampled builds; ms a build = samples x 50 / builds
+     300  Lake_fetchOrReserve
+     180  Lake_StoreReservations_onTable___redArg
+      40  Lake_StoreReservations_publishJob___lam__2
+      30  Lake_fetchOrReserve___lam__8
+     140  Lake_fetchOrReserve <= libc.so.6:sched_yield < libleanshared.so:lean_st_ref_get
+      80  Lake_StoreReservations_onTable___redArg <= libleanshared.so:lean_dec_ref_cold
+      70  Lake_fetchOrReserve <= (own code)
+      60  Lake_StoreReservations_onTable___redArg <= libleanshared.so:lean_mark_mt < libleanshared.so:lean_st_ref_swap
+      40  Lake_StoreReservations_publishJob___lam__2 <= libleanshared.so:lean_st_ref_put
+      20  Lake_fetchOrReserve___lam__8 <= libleanshared.so:lean_dec_ref_cold
+      20  Lake_fetchOrReserve <= libleanshared.so:lean_dec_ref_cold
+      10  Lake_fetchOrReserve <= libleanshared.so:lean_task_map_core < libleanshared.so:BaseIO_chainTask___redArg
+      10  Lake_fetchOrReserve <= libleanshared.so:lean_st_ref_get
+      10  Lake_fetchOrReserve___lam__8 <= libleanshared.so:lean_alloc_object
+      10  Lake_StoreReservations_onTable___redArg <= libstdc++.so.6:_Znam < libleanshared.so:lean_mark_mt < libleanshared.so:lean_st_ref_swap
+      10  Lake_fetchOrReserve <= libleanshared.so:lean_mark_mt < libleanshared.so:lean_alloc_small_object_core < libleanshared.so:lean_io_promise_resolve
+      10  Lake_fetchOrReserve <= libleanshared.so:lean_st_mk_ref
+      10  Lake_fetchOrReserve <= libc.so.6:pthread_cond_broadcast < libleanshared.so:lean_io_promise_resolve < libleanshared.so:lean_io_promise_resolve
+      10  Lake_StoreReservations_onTable___redArg <= libleanshared.so:lean_st_ref_put < libleanshared.so:lean_alloc_small_object_core
+      10  Lake_fetchOrReserve <= libleanshared.so:lean_alloc_small_object_core
+      10  Lake_StoreReservations_onTable___redArg <= libleanshared.so:__private_Init_Data_Array_Basic_0__Array_forIn_x27Unsafe_loop
+      10  Lake_fetchOrReserve <= libc.so.6:__lll_lock_wait_private < libc.so.6:pthread_mutex_lock < libleanshared.so:lean_io_promise_resolve
+      10  Lake_StoreReservations_onTable___redArg <= (own code)
+
+## E. base recFetch by callee
+== base: 5 sampled builds; ms a build = samples x 50 / builds
+     920  Lake_recFetch
+     430  Lake_recFetch <= libc.so.6:syscall < libuv.so.1:uv_dlerror < libc.so.6:pthread_key_create@GLIBC_2.2.5
+     280  Lake_recFetch <= libc.so.6:syscall < libuv.so.1:uv_dlerror < libleanshared.so:lean_alloc_small_object_core
+      80  Lake_recFetch <= (own code)
+      40  Lake_recFetch <= libc.so.6:sched_yield < libleanshared.so:lean_st_ref_get
+      20  Lake_recFetch <= libc.so.6:free < libleanshared.so:lean_st_ref_put
+      20  Lake_recFetch <= libleanshared.so:lean_st_ref_put
+      10  Lake_recFetch <= libc.so.6:syscall < libuv.so.1:uv_dlerror
+      10  Lake_recFetch <= libleanshared.so:__private_Lean_Data_Name_0__Lean_Name_quickCmpImpl
+      10  Lake_recFetch <= libleanshared.so:lean_st_ref_get
+      10  Lake_recFetch <= libleanshared.so:lean_dec_ref_cold
+      10  Lake_recFetch <= libleanshared.so:lean_free_object
+
+## F. settleFast's admitted act at A' (objdump): calls in order
+  9361f1:	call   8d9950 <l___private_Lake_Build_Reservations_0__Lake_StoreWork_claimEnd>
+  93620f:	call   112a990 <lean_st_ref_swap@plt>
+  93621a:	call   112a3d0 <lean_st_ref_take@plt>
+  93623e:	call   112a3e0 <lean_st_ref_put@plt>
+  93624a:	call   112a3d0 <lean_st_ref_take@plt>
+  93625c:	call   92c0b0 <l_List_filterMapTR_go___at___00__private_Lake_Build_Reservations_0__Lake_StoreReservations_keptEdges_spec__0>
+  936281:	call   112a150 <lean_alloc_small_object_core@plt>
+  9362a3:	call   112a150 <lean_alloc_small_object_core@plt>
+  9362cc:	jmp    112a3e0 <lean_st_ref_put@plt>

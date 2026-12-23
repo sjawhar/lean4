@@ -1,0 +1,21 @@
+diff --git a/src/lake/Lake/Build/Reservations.lean b/src/lake/Lake/Build/Reservations.lean
+index e172170..c631c84 100644
+--- a/src/lake/Lake/Build/Reservations.lean
++++ b/src/lake/Lake/Build/Reservations.lean
+@@ -685,6 +685,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
+   let opaqueJob := job.toOpaque
+   self.state.atomically do
+     let s ← get
++    let stored ← store.get
+     let some original ← onTable (ReservationTable.TableStore.record? work.id)
+       | return panic! "a reserved key has no record"
+     onTable (ReservationTable.completeM key work.id jobIds)
+@@ -702,7 +703,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
+       return checked.value
+     work.job?.set (some opaqueJob)
+     work.state.modify (· ||| StoreWork.bPublished)
+-    store.modify (·.insert key job)
++    store.set (stored.insert key job)
+     work.creating.set false
+     discard <| self.install checked
+     return none
