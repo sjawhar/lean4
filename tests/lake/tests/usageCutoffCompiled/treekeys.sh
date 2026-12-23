@@ -37,6 +37,23 @@ tk_files() { rd_package; tk_a; tk_z "${3:-}"; tk_b "$1" "$2"; }
 # Prints B's usage-cutoff decision of the state-1 build (`usage cutoff: decision T.B: ...`, under
 # LAKE_USAGE_CUTOFF_TRACE), so that a run shows why B compiled or was kept; never fails.
 tk_reason() { grep -E 'usage cutoff: decision T\.B: ' "$(rd_log 1)" | sed 's/^/REASON /' || echo 'REASON none for T.B'; }
+# The site of B's refusal by the selection of a trie (LINUX-4034): rule `read-tree`, the provider MODULE (the first
+# module of the closure whose part of the digest changed), the part CAUSE (`tree-selection` or `tree-visited`), and
+# QUERY `query` (a query index and its stop point) or `none` (neither: no recorded query selects, or visits, the
+# module's current entries). Not checked on a toolchain without the key, nor in a removal control (`TK_CONTROL`,
+# `tk_rm_define`), whose switches move the decision to the layer it checks instead (`tk_rm_caught`).
+tk_tree_site() {
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ -n "${TK_CONTROL:-}" ] && return 0
+  local r m c q s
+  r=$(rd_site rule) m=$(rd_site module) c=$(rd_site cause) q=$(rd_site query) s=$(rd_site stop)
+  echo "SITE rule=$r module=$m cause=$c query=$q stop=$s"
+  [ "$r" = read-tree ] && [ "$m" = "$1" ] && [ "$c" = "$2" ] || return 1
+  case $3 in
+    query) [ -n "$q" ] && [ -n "$s" ] ;;
+    none) [ -z "$q" ] && [ -z "$s" ] ;;
+    *) return 1 ;;
+  esac
+}
 # The keep check of a case whose behaviour Key 2 makes new: B kept (and its messages those of a fresh build, which
 # `run_case` compares). In base mode (`TREEKEYS_BASE=1`, for a toolchain without the key, such as 020f39a96bf5), B
 # compiled instead, as the base reads the set whole.
@@ -94,18 +111,34 @@ tk_off_simp_s1() { tk_root_simponly_s1; }
 tk_off_simp_env() { echo LAKE_USAGE_KEYS_OFF=simp; }
 tk_off_simp_c_check() {
   tk_reason; rd_built && rd_message 2 && rd_message 1 || return 1
-  # the site names the switch as its cause (decision records), except on a toolchain without the key, which reads
-  # the set whole anyway
-  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = key-off ]
+  # the site names the switch as its cause and the key switched off, with the index and its tree, and no provider
+  # (decision records), except on a toolchain without the key, which reads the set whole anyway
+  [ "${TREEKEYS_BASE:-}" = 1 ] && return 0
+  echo "SITE cause=$(rd_site cause) key=$(rd_site key) extension=$(rd_site extension) tree=$(rd_site tree)" \
+    "module=$(rd_site module)"
+  [ "$(rd_site cause)" = key-off ] && [ "$(rd_site key)" = simp ] &&
+    [ "$(rd_site extension)" = Lean.Meta.simpExtension ] && [ -n "$(rd_site tree)" ] && [ -z "$(rd_site module)" ]
 }
 
 # A new simp lemma that B's query `myF (myG 3)` returns, of higher priority, rewrites to `myQ 3`: B compiles again and
-# no longer closes its goal (`tk_simp_hit`). A new structure (`mk.injEq`, `mk.sizeOf_spec`, a `SizeOf` instance) or a
-# simp lemma about a constant B never queries: B is kept (`tk_struct_other`, `tk_simp_other`); on the port, which
-# records a read of the whole simp set, B compiles again.
+# no longer closes its goal (`tk_simp_hit`), at Z's part of the selection, which B's query selects. A new structure
+# (`mk.injEq`, `mk.sizeOf_spec`, a `SizeOf` instance) or a simp lemma about a constant B never queries: B is kept
+# (`tk_struct_other`, `tk_simp_other`); on the port, which records a read of the whole simp set, B compiles again.
 tk_simp_hit_s0() { tk_files simp 'myF (myG 3) = 3'; }
 tk_simp_hit_s1() { tk_z '@[simp high] theorem myF_myG2 (n : Nat) : myF (myG n) = myQ n := rfl'; }
-tk_simp_hit_c_check() { rd_compiled && rd_message 1 0 && rd_message 2; }
+tk_simp_hit_c_check() {
+  tk_reason; rd_compiled && rd_message 1 0 && rd_message 2 && tk_tree_site T.Z tree-selection query
+}
+# A lemma that B's query `myF (myG 3)` returns, of lower priority than A's, so that simp never tries it (B uses nothing
+# of Z), removed from Z: B compiles again with the same result, at Z's part of the selection, which no recorded query
+# selects any more, as Z has no entry left (`tk_simp_removed`)
+tk_simp_removed_s0() {
+  tk_files simp 'myF (myG 3) = 3' '@[simp low] theorem myF_myG3 (n : Nat) : myF (myG n) = n := rfl'
+}
+tk_simp_removed_s1() { tk_z ''; }
+tk_simp_removed_c_check() {
+  tk_reason; rd_built && rd_message 1 0 && rd_message 1 && tk_tree_site T.Z tree-selection none
+}
 tk_simp_other_s0() { tk_files simp 'myF (myG 3) = 3'; }
 tk_simp_other_s1() { tk_z $'def zNew (n : Nat) : Nat := n\n@[simp] theorem zNew_eq (n : Nat) : zNew n = n := rfl'; }
 tk_simp_other_c_check() { tk_keep && rd_message 1; }
@@ -150,13 +183,14 @@ tk_scope_marker_s1() {
 tk_scope_marker_c_check() { rd_compiled && rd_message 2 0 && rd_message 1; }
 # The shape of the walk at the scope of spec v4: a visited node's followed children, the query's computed key, the `*`
 # child and every child at or past the query's stop point. A lemma B's query `myK (myG 1) 5` cannot return,
-# `myK _ 9`, puts a `*` child under `myK`'s node, which the walk follows: B compiles again (`tk_simp_shape`, finding 5).
+# `myK _ 9`, puts a `*` child under `myK`'s node, which the walk follows: B compiles again (`tk_simp_shape`, finding 5),
+# at Z's part of the visited nodes, which that query visits.
 tk_simp_shape_s0() {
   tk_files simp 'myK (myG 1) 5 = 1'
   printf '@[simp] theorem myK_c : myK (myG 1) 7 = myG 1 := rfl\n' >> T/A.lean
 }
 tk_simp_shape_s1() { tk_z '@[simp] theorem myK_d (x : Nat) : myK x 9 = x := rfl'; }
-tk_simp_shape_c_check() { rd_built && rd_message 2; }
+tk_simp_shape_c_check() { tk_reason; rd_built && rd_message 2 && tk_tree_site T.Z tree-visited query; }
 # A lemma under the key the query took at a node: B's query `myQ (myG 3)` stops at `myQ`'s node, whose only child is
 # `A`'s literal `0`; `myQ (myG 7)` gives it a `myG` child, which the walk follows to `7` and stops: B compiles again
 # with the same result (`tk_simp_taken`).
@@ -1020,13 +1054,13 @@ tk_rm_define() { # CASE OFF EXPECT
   eval "${c}_s1() { $1_s1; }"
   eval "${c}_env() { echo$env; }"
   if [ "$3" = stale ]; then
-    eval "${c}_c_check() { $1_c_check; }"
+    eval "${c}_c_check() { TK_CONTROL=1 $1_c_check; }"
     tk_ctl_expect[$c]=stale
   elif [[ $3 = built:* ]]; then
     eval "${c}_c_check() { tk_reason; rd_built && tk_rm_caught ${3#built:}; }"
     tk_ctl_expect[$c]=pass
   else
-    eval "${c}_c_check() { $1_c_check && tk_rm_caught $3; }"
+    eval "${c}_c_check() { TK_CONTROL=1 $1_c_check && tk_rm_caught $3; }"
     tk_ctl_expect[$c]=pass
   fi
 }
