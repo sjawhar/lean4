@@ -21,6 +21,7 @@ must be one of CAUSES (tests/lake/tests/usageKeys.causes). Each EXPECT is one of
                                   arrays; `cause`, `useKind`, `recorders`, `tables`, `tree`, `query`, `stop`, `key` as
                                   written)
   M:facts.FACT=STATUS             M's last attempt read FACT with that status (`ok`, `error`, `absent`, `notRead`)
+  M:uncovered=JSON                M's terminal `uncovered` is the object JSON (rule to count; `{}` for none)
   M:keepRejected=BY               M has a keepRejected record by BY (`keepOutputs`, `sourceChanged`)
   M:noVerdict                     M has a noVerdict record
   M:order=KIND,KIND,...           M's records of these kinds appear in this order (other kinds are skipped)
@@ -191,6 +192,8 @@ def main():
                 # the kinds, each a name component array, as compact JSON (a kind can hold a comma)
                 got = json.dumps(got, separators=(",", ":"), ensure_ascii=False)
             ok = got == want
+        elif rest.startswith("uncovered="):
+            ok = term is not None and term.get("uncovered") == json.loads(rest.split("=", 1)[1])
         elif rest.startswith("facts."):
             key, _, want = rest[6:].partition("=")
             facts = attempts[-1].get("facts", {}) if attempts else {}
