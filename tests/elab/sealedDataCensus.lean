@@ -409,10 +409,9 @@ def allowed : List (Name × String) := [
     (addImportedFn, ModPkgExt.lean:29), ModPkgExt.lean:66-67"),
   (`Lean.SimplePersistentEnvExtension.getEntries, "the module's own entries: the state's first component, which the \
     import leaves empty (EnvExtension.lean:64), EnvExtension.lean:92-94"),
-  (`Lean.MapDeclarationExtension.insert, "checks the module's own state for its own declaration (addImportedFn, \
-    EnvExtension.lean:196) and returns an environment, EnvExtension.lean:221-235"),
-  (`Lean.TagDeclarationExtension.tag, "checks the module's own state for its own declaration (addImportedFn, \
-    EnvExtension.lean:133) and returns an environment, EnvExtension.lean:147-159"),
+  (`Lean.PersistentEnvExtension.getLocalState, "the local state of a precise declaration reader's extension: raw \
+    only behind localStatePrecise, which holds only for a registration that keeps the state to the module's own \
+    entries, and otherwise through the recording getState (LINUX-2693), Environment.lean:2598-2612"),
   (`Lean.ScopedEnvExtension.popScope, "pops the extension's scope stack and returns an environment, \
     ScopedEnvExtension.lean:239-243"),
   (`Lean.registerStructure, "checks the module's own structure state (addImportedFn, Structure.lean:93) and returns \

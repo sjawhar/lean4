@@ -2596,6 +2596,22 @@ def getState {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α �
   ext.getStateRaw (ext.recordStateRead env) asyncMode asyncDecl genRecorded
 
 /--
+The local part of `ext`'s state for a precise declaration reader that looks up a declaration no import declares
+(`TagDeclarationExtension.isTagged` and `tag`, `MapDeclarationExtension.find?`, `contains` and `insert`,
+`TagAttribute.hasTag`, `ParametricAttribute.getParamFromExt?`, `EnumAttributes.getValue`): read raw when the
+registration keeps the state to the module's own entries (`localStatePrecise`), and otherwise through the recording
+`getState`, which records a read of the extension's imported state (LINUX-2693). Not inlined and not specialized: it
+is an allowed reader of the sealed set (its raw branch), which no compile may copy, and the module-usage census's
+read-site inventory stops its walk here only while this value names the guard and both reads.
+-/
+@[noinline, nospecialize]
+def getLocalState {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
+    (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous) : σ :=
+  if ext.refused then EnvExtension.refuseDescriptor ext.name default else
+  if ext.localStatePrecise then ext.getStateRaw env (asyncMode := asyncMode) (asyncDecl := asyncDecl)
+  else ext.getState env (asyncMode := asyncMode) (asyncDecl := asyncDecl)
+
+/--
 Set the current state of the given extension in the given environment.
 
 Not inlined and not specialized (LINUX-2693): its body names a private state primitive, and a copy of it in a

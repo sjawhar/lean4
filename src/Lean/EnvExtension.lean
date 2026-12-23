@@ -222,9 +222,7 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : 
     assert! env.getModuleIdxFor? declName |>.isNone -- See comment at `TagDeclarationExtension`
     -- Only the state visible on this branch, as in `MapDeclarationExtension.insert`: a tag added on
     -- the still-running branch of `declName` is missed, which only costs a superfluous log entry.
-    let st := if ext.localStatePrecise then PersistentEnvExtension.getStateRaw (asyncMode := .local) ext env
-      else PersistentEnvExtension.getState (asyncMode := .local) ext env
-    if st.2.contains declName then
+    if (PersistentEnvExtension.getLocalState (asyncMode := .local) ext env).2.contains declName then
       env
     else
       ext.addEntry (asyncDecl := declName) (log := .decl declName) env declName
@@ -237,10 +235,7 @@ def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Nam
   | some modIdx => noteUsageDecl ext.name declName <|
     (ext.getModuleEntriesRaw env modIdx).binSearchContains declName Name.quickLt
   | none        =>
-    if ext.localStatePrecise then
-      (PersistentEnvExtension.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) ext env).2.contains declName
-    else
-      (PersistentEnvExtension.getState (asyncMode := asyncMode) (asyncDecl := declName) ext env).2.contains declName
+    (PersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) ext env).2.contains declName
 
 end TagDeclarationExtension
 
@@ -306,8 +301,7 @@ def insert (ext : MapDeclarationExtension α) (env : Environment) (declName : Na
   -- write. This still catches every double write whose first write is visible here, in particular
   -- all sequential ones; it misses only a first write made on that still-running branch.
   else if !allowOverwrite &&
-      (if ext.localStatePrecise then ext.toPersistentEnvExtension.getStateRaw (asyncMode := .local) env
-       else ext.toPersistentEnvExtension.getState (asyncMode := .local) env).contains declName then
+      (ext.toPersistentEnvExtension.getLocalState (asyncMode := .local) env).contains declName then
     panic! s!"cannot insert `{declName}` into `{ext.name}`, it is already present; \
       declaration-keyed extension entries are write-once (pass `allowOverwrite := true` if this \
       update is intended)"
@@ -325,8 +319,7 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) 
     | some e => some e.2
     | none   => none
   | none =>
-    if ext.localStatePrecise then (ext.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
-    else (ext.toPersistentEnvExtension.getState (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
+    (ext.toPersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
 
 @[noinline]
 def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) (declName : Name)
@@ -336,7 +329,6 @@ def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environmen
   | some modIdx => noteUsageDecl ext.name declName <|
     (ext.getModuleEntriesRaw env modIdx).binSearchContains (declName, default) (fun a b => Name.quickLt a.1 b.1)
   | none        =>
-    if ext.localStatePrecise then (ext.getStateRaw (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
-    else (ext.toPersistentEnvExtension.getState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
+    (ext.toPersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
 
 end MapDeclarationExtension

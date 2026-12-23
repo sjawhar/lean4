@@ -1381,6 +1381,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.PersistentEnvExtensionState.importedEntries, `Lean.EnvironmentHeader.moduleData,
     `Lean.Kernel.Environment.allImportedConsts, `Lean.ModuleData.entries,
     `Lean.TagDeclarationExtension.isTagged, `Lean.MapDeclarationExtension.find?,
+    `Lean.PersistentEnvExtension.getLocalState,
     `Lean.MapDeclarationExtension.contains, `Lean.TagAttribute.hasTag,
     `Lean.ParametricAttribute.getParamFromExt?, `Lean.EnumAttributes.getValue,
     `Lean.ImportedConsts.findEntryCached?, `Lean.ImportedConsts.findEntry?,
@@ -1559,8 +1560,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.EnvExtension.modifyStateImpl]),
   (.noImportedData, "Environment.lean EnvExtension.setState replaces the entire state with a supplied value", [
     `Lean.EnvExtension.setState]),
-  (.noImportedData, "EnvExtension.lean:102,160 drops imported state at registration; tag/insert \
-      (:115-127,179-195) inspect only current-module state, never importedEntries", [
+  (.noImportedData, "EnvExtension.lean:102,160 drops imported state at registration; tag/insert inspect only \
+      current-module state, through getLocalState, which reads it raw only for a registration that keeps it to the \
+      module's own entries and otherwise records the read (LINUX-2693)", [
     `Lean.TagDeclarationExtension.tag, `Lean.MapDeclarationExtension.insert]),
   (.noImportedData, "ScopedEnvExtension.lean pushScope/popScope only copy/restore the scope stack or change \
       delimiting flags; Classical.lean brackets a local instance in those scopes, and adds it through \
@@ -1751,6 +1753,13 @@ coarse row, not a walked one. -/
 def findExtDispatchers : List (Name × Name × String) := [
   (`Lean.Compiler.LCNF.getDeclCore?, `Lean.Compiler.LCNF.getDigestedDeclCore?, "a DeclExt it is passed"),
   (`Lean.Compiler.LCNF.getSigCore?, `Lean.Compiler.LCNF.getDigestedSigCore?, "a SigExt it is passed")]
+
+/-- The local-state lookups of the precise declaration readers (`PersistentEnvExtension.getLocalState`): each reads the
+state raw only behind `localStatePrecise`, which holds only for a registration that keeps the state to the module's
+own entries, and otherwise through the recording `getState` (LINUX-2693, #50 round 1). The walk stops at each one;
+`checkReadSites` checks that its value names the guard and both reads. -/
+def localStateDispatchers : List (Name × String) := [
+  (`Lean.PersistentEnvExtension.getLocalState, "the local state of a precise reader's extension")]
 
 abbrev RefGraph := Std.HashMap Name NameSet
 
@@ -2099,7 +2108,17 @@ def checkReadSites : CoreM Unit := do
     | none => errors := errors.push s!"findExtEntryByName? dispatcher names no constant: {dispatcher}"
     if (sites.find? dispatcher).any (·.1.walked) then
       errors := errors.push s!"findExtEntryByName? dispatcher `{dispatcher}` is a walked row"
-  let stops : NameSet := (walkStops ++ reductionStops).foldl (fun s (n, _) => s.insert n) {}
+  for (dispatcher, why) in localStateDispatchers do
+    if why.isEmpty then errors := errors.push s!"local-state dispatcher has no reason: {dispatcher}"
+    match env.find? dispatcher with
+    | some ci =>
+      let used := (ci.value? (allowOpaque := true)).map (·.getUsedConstants.map normalize) |>.getD #[]
+      for n in [`Lean.PersistentEnvExtension.localStatePrecise, `Lean.PersistentEnvExtension.getStateRaw,
+          `Lean.PersistentEnvExtension.getState] do
+        unless used.contains n do
+          errors := errors.push s!"local-state dispatcher `{dispatcher}` does not name `{n}`"
+    | none => errors := errors.push s!"local-state dispatcher names no constant: {dispatcher}"
+  let stops : NameSet := (walkStops ++ reductionStops ++ localStateDispatchers).foldl (fun s (n, _) => s.insert n) {}
   -- An initialized declaration holds the value its initializer computed once, at initialization.
   let initialized : NameSet := constants.foldl (init := {}) fun s (n, _) =>
     if hasInitAttr env n then s.insert (normalize n)
