@@ -156,13 +156,12 @@ public def ModulePreSetup.withReads (self : ModulePreSetup) (reads : ModuleReads
 
 /--
 Whether the module's read record is known (`Lake.ModuleReads`): the one predicate every path asks before it keeps or
-restores the module across a changed input. A record that is not known (a lost one, or the record of a compile on the
-build service that read a file of the input root Lake did not hand it, `ModuleReads.staged`) keys the module with a
-value no other build has, so nothing keeps it: a tree in service mode sends its request again, and the service's action
-digest decides; a tree outside service mode compiles it. Its callers: the usage cutoff's keep (`Module.skipOrBuild`),
-the kept-module checker (`Module.checkOrBuild`) and the usage index (`Module.restoreFromUsageIndex?`), which keep or
-restore across a change; and the restore from the Lake cache (`fetchFromCache?`, in `Module.recBuildLean`), whose hit
-is an exact replay, outside service mode.
+restores the module across a changed input. A record that is not known (the record of a compile that observed something
+its key does not determine, or a record Lake lost or could not read) keys the module with a value no other build has,
+so nothing keeps it: a tree in service mode sends its request again, and the service's action digest decides; a tree
+outside service mode compiles it. Its callers: the usage cutoff's keep (`Module.skipOrBuildCore`) and the usage index
+(`Module.restoreFromUsageIndex?`), which keep or restore across a change; and the restore from the Lake cache
+(`fetchFromCache?`, in `Module.recBuildElabArts`), whose hit is an exact replay, outside service mode.
 -/
 public def ModulePreSetup.readsKnown (self : ModulePreSetup) : Bool :=
   self.reads.known

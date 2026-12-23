@@ -31,8 +31,8 @@ results=()
 lost_case() {  # lost_case MODE: known, missing or v99
   local mode=$1 tree="$W/$1" status b2 bf bl
   if [ "$mode" = known ]; then unset FAKE_READS_TARGET; else export FAKE_READS_TARGET="T.B:$mode"; fi
-  # The keep: with the artifact cache off, since with it on the cutoff keeps no service compile (remoteExecKeepDiag on
-  # v5: kept with the cache off, with or without an unchanged build before the edit; never with it on)
+  # The keep, with the artifact cache off (the cutoff keeps T.B with it on too); the Lake cache part below runs in a
+  # second tree with it on
   export LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$tree.cache" FAKE_CAS="$tree.cas"
   make_lost "$tree"
   remote_build "$mode-1" "$tree" T.B:elabArts || true

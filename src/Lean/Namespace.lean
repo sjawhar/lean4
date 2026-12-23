@@ -23,9 +23,11 @@ Environment extension for tracking all `namespace` declared by users.
 -/
 builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
   -- The exporter reads only SMap.map₂, which addImportedFn leaves empty. The import callback is pure: besides its
-  -- entries it reads only each effective import's `isExported`, which is `false` for every import of a non-`module`
-  -- file, the only kind the usage cutoff keeps (`importModulesCore` at the `private` level starts from
-  -- `isExported := false` and only conjoins), so nothing an import can change reaches it.
+  -- entries it reads only each effective import's `isExported`, which the headers of the importer's closure decide
+  -- (`importModulesCore`): `false` for every import of a non-`module` file (the `private` level starts from
+  -- `isExported := false` and only conjoins), and for a `module` file the usage cutoff checks every header of its
+  -- closure against the compile's record (`Lake.UsageSidecar.flatClosureMismatch?`), so nothing an import can change
+  -- without failing that check reaches it.
   registerPersistentEnvExtensionWithPolicy (exportStateImports := false)
     (usagePolicy := { namespaceKeyed := true, pureImport := some true }) (entryKey? := some id) {
     mkInitial       := pure {}
