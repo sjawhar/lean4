@@ -663,19 +663,19 @@ def ReportRow.toJson (r : ReportRow) : Json :=
     ("unchanged", r.unchanged.elim .null .str)]
 
 /-- The order in which Lean discovers the modules that the imports `roots` reach when each module's imports are
-`importsOf`, as module indices: the order of the environment's modules after a legacy file's imports. A legacy file
-imports at the private level, which visits every import of every module whatever its flags, each module after its own
-imports, which it visits in header order, and each module once, the first time it is reached (`importModulesCore`'s
-`go`, src/Lean/Environment.lean:3202-3254). The Lake test `usageImports` checks it against `Lean.importModules`
-(`discovery.lean`). -/
-public def discoveryOrder (importsOf : Nat → Array Nat) (roots : Array Nat) : Array Nat := Id.run do
-  let mut seen : Std.HashSet Nat := {}
+`importsOf`, as module indices below `n`: the order of the environment's modules after a legacy file's imports. A
+legacy file imports at the private level, which visits every import of every module whatever its flags, each module
+after its own imports, which it visits in header order, and each module once, the first time it is reached
+(`importModulesCore`'s `go`, src/Lean/Environment.lean:3202-3254). The Lake test `usageImports` checks it against
+`Lean.importModules` (`discovery.lean`). -/
+public def discoveryOrder (n : Nat) (importsOf : Nat → Array Nat) (roots : Array Nat) : Array Nat := Id.run do
+  let mut seen := Bits.zeros n
   let mut out : Array Nat := #[]
   -- Each frame is a module being visited and the position of its next import
   let mut stack : Array (Nat × Nat) := #[]
   for r in roots do
-    if seen.contains r then continue
-    seen := seen.insert r
+    if seen.get r then continue
+    seen := seen.set r
     stack := stack.push (r, 0)
     while !stack.isEmpty do
       let (m, k) := stack.back!
@@ -683,8 +683,8 @@ public def discoveryOrder (importsOf : Nat → Array Nat) (roots : Array Nat) : 
       if k < imps.size then
         stack := stack.set! (stack.size - 1) (m, k + 1)
         let d := imps[k]!
-        unless seen.contains d do
-          seen := seen.insert d
+        unless seen.get d do
+          seen := seen.set d
           stack := stack.push (d, 0)
       else
         stack := stack.pop
@@ -1082,18 +1082,22 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
           else s!"the record of {nodes[j]!.name}, which reaches it, is incomplete ({rs.incomplete})"
   -- The order in which Lean discovers the modules that the imports `roots` reach, when each module's imports are
   -- `importsOf` (`discoveryOrder`)
-  let discovery (importsOf : Nat → Array Nat) (roots : Array Nat) : Array Name :=
-    (discoveryOrder importsOf roots).map (nodes[·]!.name)
+  let discovery (importsOf : Nat → Array Nat) (roots : Array Nat) : Array Nat := discoveryOrder n importsOf roots
   let toolchainOf : Array Bool := nodes.map (·.toolchain)
   -- Whether `after` is `before` with the modules that left deleted: every module that stays keeps its place
-  let keepsOrder (before after : Array Name) : Bool :=
-    let staying : Std.HashSet Name := after.foldl (·.insert ·) {}
-    before.filter staying.contains == after
+  let keepsOrder (before after : Array Nat) : Bool := Id.run do
+    let staying := after.foldl (·.set ·) (Bits.zeros n)
+    let mut k := 0
+    for m in before do
+      if staying.get m then
+        if after[k]? != some m then return false
+        k := k + 1
+    return k == after.size
   -- The plain removals (`INTERFACE.md`, the rule, steps 1 to 5): one pass, importers first, made again after each round
   -- of the order check pins more imports. `edgePins` holds, per module, each import the order check pinned and the
   -- module whose order dropping it changed; `beforeOrders` each module's discovery order in the original graph.
   let mut edgePins : Std.HashMap Nat (Array (Nat × Nat)) := {}
-  let mut beforeOrders : Std.HashMap Nat (Array Name) := {}
+  let mut beforeOrders : Std.HashMap Nat (Array Nat) := {}
   let mut props : Array (Option Bits) := Array.replicate n none
   let mut origins : Array (Std.HashMap Nat Nat) := Array.replicate n {}
   let mut finals : Array (Array Nat) := deps
@@ -1123,6 +1127,8 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         let pinnedIdx := nodes[i]!.pins.map (index[·.1]!)
         let orderPins := (edgePins[i]?).getD #[]
         let fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x || orderPins.any (·.1 == x)
+        -- An import listed twice would leave with both its places, which the order shortcut below does not model
+        let distinct := (imps.foldl (·.set ·) (Bits.zeros n)).count == imps.size
         if frozenWhy?.isNone then
           -- Each other import, from the last to the first, against the imports still kept (against all the original
           -- ones for the removal control): dropped when the rest still reaches `req` and keeps `i`'s discovery order.
@@ -1134,7 +1140,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
             | .joint => #[]
             | .alone => suffixReach n clo imps
           let mut keptAfter := Bits.zeros n
-          let mut current? : Option (Array Name) := none
+          let mut current? : Option (Array Nat) := none
           let mut j := imps.size
           while j > 0 do
             j := j - 1
@@ -1147,6 +1153,11 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
               | .alone => pre[j]!.union suf[j + 1]!
             unless (req.diff rest).isEmpty do
               keptAfter := (keptAfter.union clo[x]!).set x
+              continue
+            -- Lean skips a header import that the imports before it already reached, so dropping such an import
+            -- leaves the discovery order as it is: no order to compute
+            if distinct && pre[j]!.get x then
+              final := final.filter (· != x)
               continue
             let base := match judge with
               | .joint => final
@@ -1225,10 +1236,10 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       let before := beforeOrders[j]!
       let after := discovery (finals[·]!) finals[j]!
       if keepsOrder before after then continue
-      let staying : Std.HashSet Name := after.foldl (·.insert ·) {}
-      let bf := before.filter staying.contains
+      let staying := after.foldl (·.set ·) (Bits.zeros n)
+      let bf := before.filter staying.get
       let first := ((List.range (max bf.size after.size)).find? fun k => bf[k]? != after[k]?).getD 0
-      let moved := (#[bf[first]?, after[first]?].filterMap id).filterMap (index[·]?)
+      let moved := #[bf[first]?, after[first]?].filterMap id
       let inClosure := (clo[j]!.set j).toArrayDesc.filter (changed[·]!)
       let dropped (k : Nat) : Array Nat := deps[k]!.filter (!finals[k]!.contains ·)
       let mut culprits : Array (Nat × Nat) := #[]

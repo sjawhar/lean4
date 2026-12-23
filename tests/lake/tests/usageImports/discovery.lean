@@ -30,7 +30,7 @@ def main (args : List String) : IO UInt32 := do
       imports := imports.push imps
       todo := todo ++ imps
     let deps := imports.map fun imps => imps.map (index[·]!)
-    let ours := (Lake.UsageImports.discoveryOrder (deps[·]!) #[index[root]!]).map (names[·]!)
+    let ours := (Lake.UsageImports.discoveryOrder names.size (deps[·]!) #[index[root]!]).map (names[·]!)
     let env ← importModules #[{ module := root }] {}
     let lean := env.header.moduleNames
     if ours == lean then
