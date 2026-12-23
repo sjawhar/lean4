@@ -801,11 +801,20 @@ def treeMatchStrict (p q : Array UInt64) : Bool := treeVisited false p q == p.si
 (`treeVisited`). -/
 def treeMatchUnify (p q : Array UInt64) : Bool := treeVisited true p q == p.size
 
+/-- Whether the test switch of layer `layer` of a keyed read's decision is set, which takes that layer out in the
+writer and in Lake's decision alike (LINUX-4034's removal controls, tests/lake/tests/usageCutoffRemovalControls): `0`
+the selection rule (`LEAN_USAGE_TREE_RULE_OFF_TEST=1`: `treeSelectedByQueries` selects nothing), `1` the shape digest
+(`LEAN_USAGE_TREE_SHAPE_OFF_TEST=1`: `treeSelectionDigest` holds no visited nodes), `2` the writer's own check
+(`LEAN_USAGE_TREE_SELF_CHECK_OFF_TEST=1`: `treeSelfCheck` finds no miss). Read once at startup
+(`src/library/usage_digest.cpp`). -/
+@[extern "lean_usage_tree_layer_off_test"]
+opaque treeLayerOffTest (layer : UInt8) : Bool
+
 /-- Whether a recorded query of the reader could have returned entry `e` of an extension of kind `kind`. A tree entry is
 tested only against the queries of its own trie (`TreeEntry.tree`), each under its retrieval's matching: a query ran on
 one trie of one extension, and saw no other's entries. -/
 def treeSelectedByQueries (idx : TreeQueryIndex) (kind : TreeKind) (e : TreeEntry) : Bool :=
-  if e.bucket == treeNoBucket then false else
+  if e.bucket == treeNoBucket || treeLayerOffTest 0 then false else
   match kind with
   | .strict | .unify =>
     match idx.tries[e.tree]? with
@@ -1053,7 +1062,7 @@ def treeSelectionDigest (idx : TreeQueryIndex) (ext : Name) (kind : TreeKind) (t
   | .strict | .unify =>
     if sel == unvouchedDigest then sel else
     let words (e : Enc) (ws : Array UInt64) : Enc := e.array ws Enc.u64
-    let rows := treeVisitedNodes idx ext trie modules (fixed.foldl (·.insert ·) {})
+    let rows := if treeLayerOffTest 1 then #[] else treeVisitedNodes idx ext trie modules (fixed.foldl (·.insert ·) {})
     (({} : Enc).digest sel |>.array rows fun e (k, q, ns) =>
       words (e.u8 k) q |>.array ns fun e (h, c, k) => e.u64 h |>.u8 c |>.u64 k).finish
 
