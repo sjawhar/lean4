@@ -330,15 +330,19 @@ def same_descr(seed, tree, module, *exts):
         assert before == after, (module, ext, before, after)
 
 
-def cutoff(tree, parts, *modules):
-    for mod in modules:
+def cutoff(tree, parts, *specs):
+    """Each SPEC `MODULE:STATE` names a module whose cutoff build's outputs and records are held, but, with STATE
+    `present`, its `.olean`, which a reader of it fetched (an importer's request or a cutoff decision) with the record's
+    bytes; with STATE `held`, no `.olean` either. Its `.usage` and `.resolved` are PARTS' parts of its pack."""
+    for spec in specs:
+        mod, state = spec.split(':')
+        assert state in ('present', 'held'), spec
         rec = trace(tree, mod)['remote']['outputs']
         assert {'olean', 'usage', 'resolved'} <= rec.keys(), (mod, rec)
         for ext, out in rec.items():
             path = local_path(tree, mod, ext)
-            if ext == 'olean' and path.exists():
-                # Fetched by a reader of it: an importer's request or a cutoff decision
-                assert digest(path.read_bytes()) == out['digest'], path
+            if ext == 'olean' and state == 'present':
+                assert path.exists() and digest(path.read_bytes()) == out['digest'], path
             else:
                 assert not path.exists() and not Path(f'{path}.hash').exists(), path
             if ext in ('usage', 'resolved'):

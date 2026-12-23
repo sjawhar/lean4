@@ -32,7 +32,7 @@ export LAKE_REMOTE_EXEC_LAZY=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=t
   test_exp "$(dep_hash "$before/I.trace")" != "$(dep_hash "$tree/$OUT/I.trace")"
   check_record_tree promote "$tree" "$LAKE_CACHE_DIR" promotion promote "${inventory[@]}"
   lazy_check promotion "$tree" "$W/promote.requests" "$W/promote.parts" T.A T.I T.W
-  lazy_check cutoff "$tree" "$W/promote.parts" T.M
+  lazy_check cutoff "$tree" "$W/promote.parts" T.M:held
   test_cmd cmp "$before/open-A.olean" "$before/T.A.olean"
 
   make_promotion "$W/reference"

@@ -14,12 +14,11 @@ cutoff_outputs() {
 
 seed_chain
 fresh_chain removed
-cutoff_outputs "$W/removed" "${chain[@]}"
+cutoff_outputs "$W/removed" T.A:present T.B:present T.C:held
 unused_edit "$W/removed"
 remote_build rebuilt-a "$W/removed" T.A
 match_text 'executed T.A' <(remote_results rebuilt-a)
-cutoff_outputs "$W/removed" T.A
-rm -f "$W/removed/$OUT/A.olean"
+cutoff_outputs "$W/removed" T.A:held
 remote_build keep-after-fetch "$W/removed" -v T.C
 match_text lib/lean/T/A.olean <(materialized keep-after-fetch)
 no_match_pat '^T\.(A|B)!?$' <(module_runs keep-after-fetch)
@@ -35,8 +34,8 @@ for label in keep-after-fetch keep-same-build; do
   match_text 'kept T.B' <(remote_results "$label" kept)
   match_text 'usage cutoff: decision T.B' "$W/$label.out"
 done
-cutoff_outputs "$W/removed" "${chain[@]}"
-cutoff_outputs "$W/same-build" "${chain[@]}"
+cutoff_outputs "$W/removed" T.A:present T.B:present T.C:present
+cutoff_outputs "$W/same-build" T.A:present T.B:present T.C:present
 
 # K-3: reuse the cache-hit and subsequent keep assertions from remoteExecUsageKeep.
 (
@@ -51,7 +50,7 @@ cutoff_outputs "$W/same-build" "${chain[@]}"
   test_cmd_eq T.A module_runs cached-edit
   test_cmd_eq $'executed T.A\nkept T.B' remote_results cached-edit
   lazy_check same-record "$W/old-B.trace" "$W/cached-keep/$OUT/B.trace" "$W/cached-edit.jsonl" T.B
-  cutoff_outputs "$W/cached-keep" T.A T.B
+  cutoff_outputs "$W/cached-keep" T.A:present T.B:present
 )
 
 # K-4: B is a non-module-system importer of M. An M edit makes B check the module-system parts.
@@ -116,5 +115,30 @@ remote_build index-hit "$W/index-fresh" -v T.B
 match_text 'usage index: restored' "$W/index-hit.out"
 match_text 'kept T.B' <(remote_results index-hit)
 test_cmd_eq '' requests index-hit run
-cutoff_outputs "$W/index-fresh" T.A T.B
+cutoff_outputs "$W/index-fresh" T.A:present T.B:present
 no_match_text quarantine "$W/index-hit.out"
+
+# K-7: K-5 with a wrong hash of a held output other than the `.olean`: the answer of T.B's first hash action gives its
+# `.ilean` another hash (FAKE_HASH_PLANT=T.B:ilean), which T.B's mapping and usage-index entry keep, and a fetch of the
+# `.ilean` then finds that hash wrong. The index restore fetches and checks only the candidate's `.olean`, so only the
+# entry's check against the noted hashes keeps it out: T.B compiles, and a checked fetch of its `.ilean` succeeds.
+(
+  export FAKE_CAS="$W/wrong-cas"
+  FAKE_HASH_PLANT=T.B:ilean fresh_chain wrong-built T.B
+  unused_edit "$W/wrong-built"
+  remote_build wrong-keep "$W/wrong-built" -v T.B
+  match_text 'kept T.B' <(remote_results wrong-keep)
+  remote_status 1 wrong-note "$W/wrong-built" +T.B:ilean
+  match_text "B.ilean: the build service's bytes do not match the digest or hash recorded for T.B" "$W/wrong-note.out"
+  test_exp -d "$LAKE_CACHE_DIR/wrong-hashes"
+  cp -r "$W/wrong-built-cache" "$W/wrong-cache"
+  export LAKE_CACHE_DIR="$W/wrong-cache"
+  rm "$LAKE_CACHE_DIR/outputs/cutoff/$(dep_hash "$W/wrong-built/$OUT/B.trace").json"
+  make_chain "$W/wrong-fresh"
+  unused_edit "$W/wrong-fresh"
+  remote_build wrong-hit "$W/wrong-fresh" -v T.B
+  match_text 'usage index: no match' "$W/wrong-hit.out"
+  match_pat '^T\.B!?$' <(module_runs wrong-hit)
+  remote_build wrong-ilean "$W/wrong-fresh" +T.B:ilean
+  test_cmd_eq "$(remote_digest "$W/wrong-fresh" T.B ilean)" lazy_check file-digest "$W/wrong-fresh/$OUT/B.ilean"
+)
