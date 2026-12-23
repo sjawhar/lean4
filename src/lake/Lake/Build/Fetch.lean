@@ -155,24 +155,25 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     FetchM (Job (BuildData key)) := .ofFn fun fetch pkg? stack store ctx log => do
   let run (x : FetchM (Job (BuildData key))) := x.toFnInline fetch pkg? stack store ctx log
   let res := ctx.storeReservations
-  if let some job := (← store.get).get? key then
+  let storeKey := StoreKey.of key
+  if let some job := (← store.get).getHashed? storeKey.hash key then
     return ← run do recordFetch key; return job
   let owner? := res.work?
   -- Made before the lock; a request that joins or finds the job stored drops them.
   let promise : IO.Promise (StoreCreationOutcome key) ← IO.Promise.new
   let fresh ← StoreWork.new 0 key promise
   let decision : Reserve key ← res.locked do
-    let stored? := (← store.get).get? key
+    let stored? := (← store.get).getHashed? storeKey.hash key
     let s ← get
-    let (u, table) ← StateT.run (m := BaseIO) (σ := ReservationTable.CellTable BuildKey StoreSnap)
-      (ReservationTable.reserveM key stored?.isSome (owner?.map (·.id))) s.table
+    let (u, table) ← StateT.run (m := BaseIO) (σ := ReservationTable.CellTable StoreKey StoreSnap)
+      (ReservationTable.reserveM storeKey stored?.isSome (owner?.map (·.id))) s.table
     match stored?, u.value with
     | some job, _ =>
       StoreReservations.keepTable s table
       return .stored job
     | none, .reserved id =>
       let work := {fresh with id}
-      let (cells, table) ← (ReservationTable.CellTable.keyCells key).run table
+      let (cells, table) ← (ReservationTable.CellTable.keyCells storeKey).run table
       cells.counts.modify fun (made, accepted) => (made + 1, accepted)
       -- Each write copies the shared state, so the reservation, its record and its key's cells go in one.
       set {s with table, works := s.works.insert id work}
@@ -188,7 +189,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
       match ← res.joinRecord key joined stack with
       | .error cycle => return .cycle cycle
       | .ok id =>
-        (← StoreReservations.onTable (ReservationTable.CellTable.keyCells key)).counts.modify
+        (← StoreReservations.onTable (ReservationTable.CellTable.keyCells storeKey)).counts.modify
           fun (made, accepted) => (made, accepted + 1)
         return .joined id promise
     | none, .stored =>
@@ -227,7 +228,7 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
     | .error e log =>
       res.locked do
         work.creating.set false
-        res.install (← StoreReservations.onTable (ReservationTable.failM key work.id))
+        res.install (← StoreReservations.onTable (ReservationTable.failM storeKey work.id))
       promise.resolve (.error (⟨e.val - start.val⟩, log.takeFrom start))
       res.leave work
       return .error e log
@@ -244,7 +245,7 @@ public def reservationCounts (key : BuildKey) : FetchM (Nat × Nat × Nat) :=
     let counts ← res.locked do
       -- The live records then include no record whose end an admitted settle queued.
       res.close
-      let some cells := (← get).table.keys[key]? | return (0, 0, 0)
+      let some cells := (← get).table.keys[StoreKey.of key]? | return (0, 0, 0)
       let (made, joined) ← cells.counts.get
       return (made, joined, ((← cells.live.get).getD []).length)
     return .ok counts log

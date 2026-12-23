@@ -91,6 +91,14 @@ public instance : Inhabited (DPHashMap κ β) := ⟨empty⟩
 @[inline] public def insert (self : DPHashMap κ β) (k : κ) (v : β k) : DPHashMap κ β :=
   ⟨self.root.insert (hash k) k v 0⟩
 
+/-- `get?` with `h`, which must be `hash k`. -/
+@[inline] public def getHashed? [LawfulBEq κ] (self : DPHashMap κ β) (h : UInt64) (k : κ) : Option (β k) :=
+  self.root.get? h k 0
+
+/-- `insert` with `h`, which must be `hash k`. -/
+@[inline] public def insertHashed (self : DPHashMap κ β) (h : UInt64) (k : κ) (v : β k) : DPHashMap κ β :=
+  ⟨self.root.insert h k v 0⟩
+
 /-- Folds `f` over the entries of the map, in an unspecified order. -/
 @[inline] public def foldl (f : σ → (k : κ) → β k → σ) (init : σ) (self : DPHashMap κ β) : σ :=
   self.root.foldl f init

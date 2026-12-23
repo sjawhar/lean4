@@ -155,6 +155,20 @@ public inductive StoreScope where
   deriving Inhabited
 
 /--
+A build key with its hash, the table's key: the table's maps hash at each lookup, so a key hashed
+before the lock lets reserve and publish hash nothing while they hold it.
+-/
+public structure StoreKey where
+  key : BuildKey
+  hash : UInt64
+
+public instance : Hashable StoreKey := ⟨StoreKey.hash⟩
+
+public instance : BEq StoreKey := ⟨fun a b => a.hash == b.hash && a.key == b.key⟩
+
+@[inline] public def StoreKey.of (key : BuildKey) : StoreKey := ⟨key, Hashable.hash key⟩
+
+/--
 A fetch edge, with the scope of the work that consed it and its mark: 0 once fetch checks count it,
 1 while it is pending, 2 once a fetch check skipped it while pending. An edge added without the lock is
 born pending, until the counter read after its cons finds no join or its own check ends.
@@ -163,20 +177,20 @@ public inductive StoreEdge where
   | key (key : BuildKey) (scope : StoreScope) (mark : IO.Ref UInt8)
   | snapshot (snap : StoreSnap) (scope : StoreScope) (mark : IO.Ref UInt8)
 
-def StoreEdge.target : StoreEdge → ReservationTable.Target BuildKey StoreSnap
-  | .key k _ _ => .key k
+def StoreEdge.target : StoreEdge → ReservationTable.Target StoreKey StoreSnap
+  | .key k _ _ => .key (.of k)
   | .snapshot snap _ _ => .snapshot snap
 
 def StoreEdge.mark : StoreEdge → IO.Ref UInt8
   | .key _ _ m | .snapshot _ _ m => m
 
 /-- The edge as the table keeps it after its life ends, when a task's work consed it. -/
-def StoreEdge.kept? : StoreEdge → Option (Nat × ReservationTable.Target BuildKey StoreSnap)
-  | .key k (.task c) _ => some (c.id, .key k)
+def StoreEdge.kept? : StoreEdge → Option (Nat × ReservationTable.Target StoreKey StoreSnap)
+  | .key k (.task c) _ => some (c.id, .key (.of k))
   | .snapshot snap (.task c) _ => some (c.id, .snapshot snap)
   | _ => none
 
-def sameKept (a b : Nat × ReservationTable.Target BuildKey StoreSnap) : Bool :=
+def sameKept (a b : Nat × ReservationTable.Target StoreKey StoreSnap) : Bool :=
   a.1 == b.1 && match a.2, b.2 with
     | .key k, .key k' => k == k'
     | .snapshot s, .snapshot s' => s.id == s'.id
@@ -196,7 +210,7 @@ public structure StoreWork where
   The `kept?` of `edges`' rows, newest first, so that a life's end takes them without walking every
   edge.
   -/
-  keptEdges : IO.Ref (List (Nat × ReservationTable.Target BuildKey StoreSnap))
+  keptEdges : IO.Ref (List (Nat × ReservationTable.Target StoreKey StoreSnap))
   job? : IO.Ref (Option OpaqueJob)
   /--
   The record's shares and life, in one word that steps outside the lock change by one atomic update
@@ -356,7 +370,7 @@ public def JoinScope.outlivesOwner : JoinScope → Bool
 /-- The table's part of an operation admitted through the gate, which a section that closes applies. -/
 public inductive StorePending where
   /-- A record's life ended: its finish, and its edges that carry a task token, for later holds. -/
-  | finish (id : ReservationTable.RecId) (kept : List (Nat × ReservationTable.Target BuildKey StoreSnap))
+  | finish (id : ReservationTable.RecId) (kept : List (Nat × ReservationTable.Target StoreKey StoreSnap))
   /--
   The links of the task `holder`, of the record `record`, to the held tasks and their records; `keep`
   when the record's present work had ended at the hold (`holdM`).
@@ -370,7 +384,7 @@ each key, record and token in cells, and a record's runtime state is in its `Sto
 update under the mutex copies one cell's value, not a map.
 -/
 public structure StoreReservationState where
-  table : ReservationTable.CellTable BuildKey StoreSnap := {}
+  table : ReservationTable.CellTable StoreKey StoreSnap := {}
   /-- Every record of this build from its reservation on; `StoreWork.inLife` says which are in a life. -/
   works : ReservationTable.IdMap StoreWork := {}
   joinScopes : Std.TreeMap ReservationTable.JoinId JoinScope := {}
@@ -547,7 +561,7 @@ fetch check, which passes the mark of the edge it checks, other fetches' pending
 -/
 public def readEdges (self : StoreReservations) (s : StoreReservationState)
     (id : ReservationTable.RecId) (fetchCheck : Option (IO.Ref UInt8) := none) :
-    BaseIO (List (ReservationTable.Target BuildKey StoreSnap × Option Nat)) := do
+    BaseIO (List (ReservationTable.Target StoreKey StoreSnap × Option Nat)) := do
   let some work ← s.inLife? id | return []
   let ownRef ← IO.mkRef (none : Option (Std.HashSet Nat))
   let own : BaseIO (Std.HashSet Nat) := do
@@ -637,25 +651,25 @@ public def subtractEnded (self : StoreReservations) (n : Nat) :
   if ← self.liveJoins.modifyGet fun c => (c - n == 0, c - n) then
     modify fun s => {s with reopenDue := true}
 
-unsafe def sameTableUnsafe (a b : ReservationTable.CellTable BuildKey StoreSnap) : Bool := ptrEq a b
+unsafe def sameTableUnsafe (a b : ReservationTable.CellTable StoreKey StoreSnap) : Bool := ptrEq a b
 
 /--
 Whether `a` and `b` are one table object. The state is shared between threads, so a transition that
 writes a table field returns a new object. Opaque: compiled code compares the pointers.
 -/
 @[implemented_by sameTableUnsafe]
-opaque sameTable (a b : ReservationTable.CellTable BuildKey StoreSnap) : Bool
+opaque sameTable (a b : ReservationTable.CellTable StoreKey StoreSnap) : Bool
 
 /--
 Puts `table`, which a transition made from `s.table`, into the state `s`; callers hold the table's lock.
 A table that no transition wrote is not put back, since each write copies the state.
 -/
-public def keepTable (s : StoreReservationState) (table : ReservationTable.CellTable BuildKey StoreSnap) :
+public def keepTable (s : StoreReservationState) (table : ReservationTable.CellTable StoreKey StoreSnap) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
   unless sameTable table s.table do set {s with table}
 
 /-- Runs `x` on the table; callers hold the table's lock. -/
-public def onTable (x : StateT (ReservationTable.CellTable BuildKey StoreSnap) BaseIO α) :
+public def onTable (x : StateT (ReservationTable.CellTable StoreKey StoreSnap) BaseIO α) :
     Std.AtomicT StoreReservationState BaseIO α := do
   let s ← get
   let (a, table) ← x.run s.table
@@ -672,11 +686,12 @@ def suspendRecordJoins (self : StoreReservations) (id : ReservationTable.RecId) 
 
 /-- The search for cycles through what `fresh` made count, with this build's readers. -/
 def searchJoins (self : StoreReservations) (s : StoreReservationState) (fresh : ReservationTable.Fresh) :
-    StateT (ReservationTable.CellTable BuildKey StoreSnap) BaseIO
-      (ReservationTable.Outcome (Option (List BuildKey))) :=
-  ReservationTable.checkJoinsM (fun r => self.readEdges s r) (fun r => claimEnded s r)
+    StateT (ReservationTable.CellTable StoreKey StoreSnap) BaseIO
+      (ReservationTable.Outcome (Option (List BuildKey))) := do
+  let o ← ReservationTable.checkJoinsM (fun r => self.readEdges s r) (fun r => claimEnded s r)
     (fun r => jobEnded s r) (fun snap => snapEnded snap) snapId snapTokens (fun j => joinLife s j)
     (fun id => self.token id) (fresh? := some fresh)
+  return {o with value := o.value.map (·.map (·.key))}
 
 /--
 Installs a transition's outcome under the lock. A search can finish records itself, so the runtime
@@ -969,6 +984,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
   -- The job's token names only cells registered before it existed, so this reads the same here.
   let jobIds ← self.ownIds job.token?
   let opaqueJob := job.toOpaque
+  let storeKey := StoreKey.of key
   self.locked do
     let s ← get
     let mut checked : ReservationTable.Outcome (Option (List BuildKey)) := {value := none}
@@ -976,7 +992,7 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
     if (← self.liveJoins.get) != 0 then
       let some original ← onTable (ReservationTable.TableStore.record? work.id)
         | return panic! "a reserved key has no record"
-      onTable (ReservationTable.completeM key work.id jobIds)
+      onTable (ReservationTable.completeM storeKey work.id jobIds)
       checked ← onTable (self.searchJoins s {tokens := jobIds})
       if checked.value.isSome then
         -- Failure keeps its reservation until the normal error path publishes its outcome.
@@ -984,14 +1000,14 @@ public def publishJob (self : StoreReservations) (key : BuildKey) (work : StoreW
           ReservationTable.TableStore.setFinished work.id original.finished
           ReservationTable.TableStore.setJob work.id original.job
           ReservationTable.TableStore.setLinks work.id original.links
-          ReservationTable.TableStore.setReservation key (some work.id)
+          ReservationTable.TableStore.setReservation storeKey (some work.id)
         discard <| self.install checked
         return checked.value
     else
-      onTable (ReservationTable.completeM key work.id jobIds)
+      onTable (ReservationTable.completeM storeKey work.id jobIds)
     work.job?.set (some opaqueJob)
     work.state.modify (· ||| StoreWork.bPublished)
-    store.modify (·.insert key job)
+    store.modify (·.insertHashed storeKey.hash key job)
     work.creating.set false
     discard <| self.install checked
     return none
@@ -1134,7 +1150,7 @@ def checkEdge (self : StoreReservations) (source : StoreWork) (edge : StoreEdge)
   -- The request gets the error and no longer waits, so its edge stops counting in this step.
   if cycle?.isSome then source.dropEdge edge
   else edge.mark.set 0
-  return cycle?
+  return cycle?.map (·.map (·.key))
 
 /--
 Adds a fetch edge from `source` and checks it. The edge is added without the lock and born pending, and
@@ -1171,13 +1187,13 @@ public def joinRecord (self : StoreReservations) (key : BuildKey) (joined : Stor
   if let some owner := owner? then owner.addEdge (self.keyEdge key)
   let j ← onTable (ReservationTable.joinM (fun r => self.readEdges s r) (fun r => claimEnded s r)
     (fun r => jobEnded s r) (fun snap => snapEnded snap) snapId snapTokens (fun j => joinLife s j)
-    (fun id => self.token id) joined.id stack (owner?.map (·.id)) (scopeTask?.map (·.id))
+    (fun id => self.token id) joined.id (stack.map .of) (owner?.map (·.id)) (scopeTask?.map (·.id))
     scope.outlivesOwner)
   match ← self.install j with
   | .error cycle =>
     -- The request gets the error and no longer waits, so its edge stops counting in this step.
     if let some owner := owner? then owner.dropEdge (self.keyEdge key)
-    return .error cycle
+    return .error (cycle.map (·.key))
   | .ok id =>
     if let some t := scopeTask? then t.joins.modify (id :: ·)
     modify fun s => {s with joinScopes := s.joinScopes.insert id scope}
