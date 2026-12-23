@@ -66,8 +66,8 @@ test_exp "$X_COPY_INODE" != "$(stat -c %i "$X_ENTRY")"
 test_exp "$EXE_COPY_INODE" != "$(stat -c %i "$EXE_ENTRY")"
 echo "\$ (preload: a rename from a .relink path fails with ESTALE; lake -v -d t build P.D hello)"
 rc=0
-out=$(env LD_PRELOAD="$PWD/fail-relink.so" "$LAKE" -v -d t build P.D hello 2>&1) || rc=$?
-printf '%s\n' "$out" > relink.out
+relinked=$(env LD_PRELOAD="$PWD/fail-relink.so" "$LAKE" -v -d t build P.D hello 2>&1) || rc=$?
+printf '%s\n' "$relinked" > relink.out
 cat relink.out
 test_exp $rc = 0
 match_pat 'could not relink .*P/X\.olean to its cache entry, keeping the file' relink.out

@@ -22,6 +22,7 @@ import Lake.Build.RemoteCache
 import Lake.Build.Target
 import Lake.Build.StampStore
 import Std.Time.DateTime.Timestamp
+import Lean.Data.PersistentHashSet
 import Init.Omega
 import Init.Data.String.Legacy
 import Std.Sync.Mutex
@@ -182,6 +183,24 @@ def Module.fetchSourceInfo (mod : Module) (mdata : IO.FS.Metadata) (start : Cloc
       setStamp mod.sourceStampFile key stamp (maySourceStamp mdata start)
   return (hash, header)
 
+/--
+Set by the resident process for each of its builds that keeps results, unset outside it: `Module.recFetchInput` gives
+it the metadata that Lake's own stat of each module's source gave, with the module's key, so that the process keeps
+the source's identity and link count without a stat of its own.
+-/
+public builtin_initialize sourceStatHook : IO.Ref (Option (BuildKey → IO.FS.Metadata → BaseIO Unit)) ← IO.mkRef none
+
+/--
+Set by the resident process for each of its builds that keeps results, unset outside it: `Module.noteOutputLinks` gives
+it, for a module whose outputs Lake stat'ed (each, and with `hashFiles` each `.hash`) and checked to be their cache
+entries (the same device and inode), the module's key, whether it stat'ed the `.hash` files, and each file that had
+more links than Lake makes for it, with its metadata and Lake's count: an output 2 (its cache entry's link), a `.hash`
+file 1. A module whose outputs matched their outputs stamp gives no record: Lake did not compare them with their
+entries.
+-/
+public builtin_initialize outputStatHook :
+    IO.Ref (Option (BuildKey → Bool → Array (FilePath × IO.FS.Metadata × UInt64) → BaseIO Unit)) ← IO.mkRef none
+
 /-- Parse the header of a Lean file from its source. -/
 def Module.recFetchInput (mod : Module) : FetchM (Job ModuleInput) := Job.async do
   let path := mod.leanFile
@@ -192,6 +211,7 @@ def Module.recFetchInput (mod : Module) : FetchM (Job ModuleInput) := Job.async 
   let mdata ← match keyMetadata? with
     | some mdata => pure mdata
     | none => path.metadata
+  if let some note ← sourceStatHook.get then note mod.key mdata
   let ident := sourceStampIdentity mdata
   let (hash, header) ← mod.fetchSourceInfo mdata start ident
   let trace := {caption := path.toString, mtime := mdata.modified, hash}
@@ -1056,12 +1076,14 @@ def removeOutputFile (file : FilePath) : IO PUnit := do
   clearFileHash file
 
 /--
-Remove all existing artifacts produced by a Lean build of the module, and their `.hash` files. Lake owns the
-usage-cutoff record paths (the pack `.usepack`, and the `.usage`, `.resolved` and `.usekey` of the layout before packs,
-`Lake.UsagePack`) and removes them also with the cutoff off, so that a rebuild never leaves an earlier build's records
-beside its outputs, or saves them to the cache with them (`cacheUsageRecords`).
+Remove all existing artifacts produced by a Lean build of the module, and their `.hash` files, after the link record's
+check (`linkCarryCheck`). Lake owns the usage-cutoff record paths (the pack `.usepack`, and the `.usage`, `.resolved`
+and `.usekey` of the layout before packs, `Lake.UsagePack`) and removes them also with the cutoff off, so that a
+rebuild never leaves an earlier build's records beside its outputs, or saves them to the cache with them
+(`cacheUsageRecords`).
 -/
 public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
+  linkCarryCheck "Module.clearOutputArtifacts"
   try
     removeStamp mod.outputsStampFile mod.name.toString
     removeOutputFile mod.ltarFile
@@ -1646,6 +1668,7 @@ def Module.packLtar
   (self : Module) (arts : ModuleOutputArtifacts)
 : JobM Artifact := do
   self.checkArchivable arts
+  linkCarryCheck "Module.packLtar"
   let arts ← id do
     if (← self.checkArtifactsExist arts.isModule arts.c?.isNone) then
       return arts
@@ -1719,12 +1742,15 @@ def ModuleLine.checkKeptSource (line? : Option ModuleLine) (mod : Module)
 
 /-- Writes the job's line `o`, unless the job wrote its line already. -/
 def ModuleLine.write (line : ModuleLine) (mod : Module) (o : RemoteOutcome) : IO Unit := do
+  if ← getCheckOnly then return
   let some log := line.log? | return
   if ← line.written.swap true then return
   let start ← match ← line.start.get with
     | some s => pure s
     | none => RemoteLogStart.now
   appendRemoteLog log "lean" mod.name.toString start o
+  -- The line belongs to the module's `elabArts` key, for the resident process's records
+  noteRemoteLine (some (.facet mod.key Module.elabArtsFacet)) "lean" mod.name.toString o
 
 /--
 Writes the line of a module job that ended before `fetchCore` wrote one: its presetup failed, so
@@ -1835,11 +1861,12 @@ structure ModuleRetraceMemo where
 
 /--
 The service and promotion state of one build (`moduleBuildState`). A later build of the same process starts with none of
-it, as a new process does: an earlier build's promotion names outputs that a later build can replace.
+it, as a new process does: an earlier build's promotion names outputs that a later build can replace. Jobs on several
+threads insert into `promotions`, so it is a persistent map (see `NativeBuildState`).
 -/
 structure ModuleBuildState where
   /-- The service outputs of the build's modules, each found or promoted once (`Module.serviceFor`). -/
-  promotions : Std.Mutex (Std.HashMap Name (IO.Promise (Except PromotionError ModuleService)))
+  promotions : Std.Mutex (PersistentHashMap Name (IO.Promise (Except PromotionError ModuleService)))
   /-- Service records of by-path compiles that are usable only by jobs in this build. -/
   untracedRecords : Std.Mutex (NameMap RemoteExec.Record)
   /-- The outputs of the modules that this build promoted (`Module.promote`), by name: they hold the service's bytes in
@@ -1864,6 +1891,15 @@ def moduleBuildState : JobM ModuleBuildState := do
       promoted := ← Std.Mutex.new {}, serviceInputHashes := ← Std.Mutex.new {}, retrace := ← Std.Mutex.new {}}
     set (some (Dynamic.mk state))
     return state
+
+/-- The modules that the build of the cell `cell?` (`BuildContext.moduleBuildState?`) promoted or that have an untraced
+service record; the resident process keeps no key of them. A build that made no module state has none. -/
+public def serviceModules (cell? : Option (Std.Mutex (Option Dynamic))) : BaseIO (Array Name) := do
+  let some cell := cell? | return #[]
+  let some state ← cell.atomically (m := BaseIO) (return (← get).bind (·.get? ModuleBuildState)) | return #[]
+  let promoted ← state.promoted.atomically (m := BaseIO) get
+  let untraced ← state.untracedRecords.atomically (m := BaseIO) get
+  return untraced.foldl (fun ns n _ => ns.push n) (promoted.foldl (fun ns n _ => ns.push n) #[])
 
 structure ModulePromotionState extends ModuleRetraceMemo where
   promoted : NameMap ModuleOutputArtifacts := {}
@@ -2327,6 +2363,7 @@ mode (`LAKE_REMOTE_EXEC` set, whether or not the service answers), it adds the a
 to that trace (`BuildMetadata.fromArchive`). Otherwise the trace stays as leantar wrote it.
 -/
 def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : JobM Unit := do
+  if ← getCheckOnly then error "check-only mode cannot unpack a module"
   -- Archive has no `depHash` (packed with `-s`); supply it via `-j -` JSON stdin.
   let input := Json.arr #[Json.mkObj [
     ("file", toJson ltar.toString),
@@ -2337,6 +2374,7 @@ def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : Job
     "-C", self.irDir.toString,
     "-x", "-j", "-"
   ]
+  linkCarryCheck "Module.unpackLtar"
   withBuildSlot <| proc (quiet := true) (input? := input.compress) (lend := true)
     {cmd := (← getLeantar).toString, args}
   unless (← getLakeEnv).remoteExec?.isSome do return
@@ -2350,9 +2388,9 @@ def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : Job
 /--
 The cached archives that this process could not unpack, as `<cache scope>/<input hash>`: a build
 that met one compiles the module and does not restore that input's archive again (see
-`Module.rejectArchive`).
+`Module.rejectArchive`). Jobs on several threads insert into it, so it is a persistent set.
 -/
-builtin_initialize rejectedArchives : Std.Mutex (Std.HashSet String) ← Std.Mutex.new {}
+builtin_initialize rejectedArchives : Std.Mutex (PersistentHashSet String) ← Std.Mutex.new {}
 
 /-- The key of `mod`'s input `inputHash` in `rejectedArchives`. -/
 def Module.archiveKey (mod : Module) (inputHash : Hash) : String :=
@@ -2363,6 +2401,12 @@ Whether this process has removed the witnesses (see `Module.rejectArchive`) that
 left in the cache's quarantine directory (see `reapWitnesses`).
 -/
 builtin_initialize witnessesReaped : IO.Ref Bool ← IO.mkRef false
+
+/-- Gives the archive verdicts of this process the values of a new process; the promotions and service records are
+each build's own (`BuildContext.moduleBuildState?`, which `Workspace.startBuild` makes). -/
+public def resetModuleState : BaseIO Unit := do
+  rejectedArchives.atomically (set ({} : PersistentHashSet String))
+  witnessesReaped.set false
 
 /-- The day of the Unix epoch of `secs` seconds, which a witness's name holds. -/
 def witnessDay (secs : Int) : Int := secs / (24 * 60 * 60)
@@ -2376,6 +2420,7 @@ removed the archive. A witness's name holds the day it was made (`witness.<day>.
 day, so a witness in use is never removed.
 -/
 def reapWitnesses (cache : Cache) : BaseIO Unit := do
+  if ← getCheckOnly then return
   if ← witnessesReaped.modifyGet (fun done => (done, true)) then
     return
   let .ok entries ← cache.quarantineDir.readDir.toBaseIO
@@ -2421,6 +2466,7 @@ def Module.rejectArchive
   (mod : Module) (inputHash : Hash) (ltar : FilePath) (witness? : Option FilePath)
   (log : Log)
 : JobM Unit := do
+  if ← getCheckOnly then error "check-only mode cannot reject an archive"
   rejectedArchives.atomically (modify (·.insert (mod.archiveKey inputHash)))
   discard <| mod.clearOutputArtifacts.toBaseIO
   discard <| (removeFileIfExists mod.traceFile).toBaseIO
@@ -3120,6 +3166,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     JobM (Except PromotionError ModuleService) := do
   let some presetup ← (← mod.presetup.fetch).wait?
     | return .error (.failed s!"{mod.name}: its setup failed")
+  -- Its restore and its materialization change the module's outputs with no `buildAction` before them
+  linkCarryCheck "Module.promote"
   let msg (what : String) := s!"promoting {mod.name}: {what}"
   let usage ← usageCutoffEnabled
   let source? ← if usage then presetup.inlineSource? else pure none
@@ -3443,7 +3491,11 @@ build's setting is the outputs'.
 def needServiceRecord (s : RemoteSession) (usage : Bool) (remote? : Option RemoteExec.Record) (fromArchive : Bool) :
     JobM Bool := do
   if remote?.isSome then return false
-  if fromArchive || usage then buildUsesService s else pure false
+  unless fromArchive || usage do return false
+  let uses ← buildUsesService s
+  -- Outputs taken without the record that a build using the service would need, for the resident process's marks
+  unless uses do noteService
+  return uses
 
 /--
 Replays a current trace or restores a local cache hit. Then the cutoff may keep a stale module whose outputs
@@ -3609,25 +3661,40 @@ def ModuleOutputDescrs.isComputed (descrs : ModuleOutputDescrs) (isModule skipIR
 /--
 The outputs stamp (`Module.outputsStampFile`) of the module's outputs that `descrs` describes, as
 their files in the build directory are now (each file's device, inode, size and modification time),
-and each file's description, path and metadata; or none if `ok` rejects a file or a file cannot be
-read. With `hashFiles`, the stamp also records each output's `.hash` file, which
-`Module.computeArtifacts` reads, with its status-change time too.
+each file's description, path and metadata, and the files that have more links than Lake makes for
+them if each output is its cache entry, with Lake's count (`Module.noteOutputLinks`); or none if
+`ok` rejects a file or a file cannot be read. With `hashFiles`, the stamp also records each output's
+`.hash` file, which `Module.computeArtifacts` reads, with its status-change time too.
 -/
 def Module.stampOutputFiles (mod : Module) (descrs : ModuleOutputDescrs)
     (ok : ArtifactDescr → IO.FS.Metadata → JobM Bool) (hashFiles := false) :
-    JobM (Option (String × Array (ArtifactDescr × FilePath × IO.FS.Metadata))) := do
+    JobM (Option (String × Array (ArtifactDescr × FilePath × IO.FS.Metadata) ×
+      Array (FilePath × IO.FS.Metadata × UInt64))) := do
   let mut stamp := ""
   let mut files := #[]
+  -- The files that have more links than Lake makes for them, for the resident process's `linked` marks
+  let mut linked : Array (FilePath × IO.FS.Metadata × UInt64) := #[]
   for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
     let .ok m ← path.metadata.toBaseIO | return none
     unless (← ok descr m) do return none
+    if m.numLinks > 2 then linked := linked.push (path, m, 2)
     stamp := stamp ++ s!"{descr.relPath} {m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec}\n"
     if hashFiles then
-      let .ok h ← (FilePath.mk (path.toString ++ ".hash")).metadata.toBaseIO | return none
+      let hashPath := FilePath.mk (path.toString ++ ".hash")
+      let .ok h ← hashPath.metadata.toBaseIO | return none
+      if h.numLinks > 1 then linked := linked.push (hashPath, h, 1)
       stamp := stamp ++ s!"{descr.relPath}.hash {h.device} {h.inode} {h.byteSize} {h.modified.sec} \
         {h.modified.nsec} {h.statusChanged.sec} {h.statusChanged.nsec}\n"
     files := files.push (descr, path, m)
-  return some (stamp, files)
+  return some (stamp, files, linked)
+
+/--
+Gives the resident process (`outputStatHook`) the files `linked` of the module's outputs
+(`Module.stampOutputFiles`), once each output is checked to be its cache entry.
+-/
+def Module.noteOutputLinks (mod : Module) (hashFiles : Bool) (linked : Array (FilePath × IO.FS.Metadata × UInt64)) :
+    BaseIO Unit := do
+  if let some note ← outputStatHook.get then note mod.key hashFiles linked
 
 /--
 Whether the `.hash` files of the outputs `files` (`Module.stampOutputFiles`), which
@@ -3649,13 +3716,15 @@ link hash to `descr.hash`. Otherwise, and on any error, `file` stays as it is; a
 verbose level.
 -/
 def linkCacheEntry (cache : Cache) (descr : ArtifactDescr) (file : FilePath) : JobM Unit := do
+  if ← getCheckOnly then return
   let entry := cache.artifactDir / descr.relPath
   unless (← (file.isSameFile entry).toBaseIO) matches .ok false do return
+  linkCarryCheck "linkCacheEntry"
   let tmp := file.addExtension "relink"
-  let link : IO Unit := do
+  let link : IO LinkMade := do
     removeFileIfExists tmp
-    IO.FS.hardLink entry tmp
-  let .ok _ ← link.toBaseIO | return
+    hardLinkRecorded entry tmp
+  let .ok made ← link.toBaseIO | return
   let hashes (path : FilePath) : BaseIO Bool := do
     return (← (computeBinFileHash path).toBaseIO).toOption == some descr.hash
   -- The link, not the entry's path: another process may replace the entry after the link
@@ -3663,7 +3732,10 @@ def linkCacheEntry (cache : Cache) (descr : ArtifactDescr) (file : FilePath) : J
     if (← hashes file) then hashes tmp else pure false
   if holds then
     match (← (IO.FS.rename tmp file).toBaseIO) with
-    | .ok _ => return
+    | .ok _ =>
+      -- The link record names the output, as the rename left it
+      made.record file
+      return
     | .error e => logVerbose s!"could not relink {file} to its cache entry, keeping the file: {e}"
   discard <| (removeFileIfExists tmp).toBaseIO
 
@@ -3695,7 +3767,8 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
   -- Outputs that a kept-module check accepted take the full path, which applies the supersede rule to them
   if descrs.keptFrom?.isSome then return none
   let stamp? ← (← getStamps).find? mod.outputsStampFile mod.name.toString
-  let some (now, files) ← mod.stampOutputFiles descrs (fun _ m => pure (m.numLinks ≥ 2)) hashFiles | return none
+  let some (now, files, linked) ← mod.stampOutputFiles descrs (fun _ m => pure (m.numLinks ≥ 2)) hashFiles
+    | return none
   let cache ← getLakeCache
   unless (← (cache.outputsFile mod.pkg.cacheScope inputHash).pathExists) do return none
   let restamp := stamp? != some now
@@ -3710,6 +3783,8 @@ def Module.unchangedOutputs? (mod : Module) (savedTrace : SavedTrace) (inputHash
   if restamp then
     unless (← getNoBuild) do
       setStamp mod.outputsStampFile mod.name.toString now
+    -- Only here are the files checked to be their cache entries: a matching stamp gives no record
+    mod.noteOutputLinks hashFiles linked
   -- The trace is current (checked above), so this replays its log
   discard <| savedTrace.replayCachedIfUpToDate inputHash
   let arts := (mod.outputArtifacts descrs fun i => files[i]?.map (·.2.2.modified) |>.getD default).1
@@ -3738,8 +3813,9 @@ def Module.stampOutputDescrs (mod : Module) (descrs : ModuleOutputDescrs) (hashF
   if hashFiles then
     for (descr, path) in (mod.outputArtifacts descrs fun _ => default).2 do
       linkCacheEntry cache descr path
-  let some (stamp, files) ← mod.stampOutputFiles descrs (fun descr m => isCacheEntry cache descr m) hashFiles
+  let some (stamp, files, linked) ← mod.stampOutputFiles descrs (fun descr m => isCacheEntry cache descr m) hashFiles
     | return
+  mod.noteOutputLinks hashFiles linked
   if hashFiles then
     unless (← hashFilesHold files) do return
   setStamp mod.outputsStampFile mod.name.toString stamp
@@ -3836,6 +3912,7 @@ where
     match hit.arts with
     | .ltar ltar records =>
       updateAction .unpack
+      linkCarryCheck "Module.recBuildElabArts.fetchFromCache?"
       -- The archive's outputs, and its trace, replace the module's: the `.hash` files of the old
       -- outputs go too, or they would describe the new ones (`fetchFileHash` trusts them)
       mod.clearOutputArtifacts
@@ -3856,7 +3933,7 @@ where
             let witness ← uniqueTmpPath (cache.quarantineDir / s!"witness.{day}")
             createParentDirs witness
             reapWitnesses cache
-            IO.FS.hardLink ltar.path witness
+            (← hardLinkRecorded ltar.path witness).record
             return witness
           pure (← make.toBaseIO).toOption
         else
@@ -4316,6 +4393,7 @@ where
     setAside
   setAside : JobM (SavedTrace × Bool) := do
     unless (← getNoBuild) do
+      linkCarryCheck "Module.recBuildElabArts.setAside"
       mod.clearOutputArtifacts
       removeFileIfExists mod.traceFile
     return (.missing, true)
@@ -4414,6 +4492,8 @@ where
   acceptKept (presetup : ModulePreSetup) (setup : ModuleSetup) (data : BuildMetadata)
     (descrs : ModuleOutputDescrs) (cacheWith? : Option Bool)
   : JobM (Option ModuleOutputArtifacts) := do
+    if ← getCheckOnly then return none
+    linkCarryCheck "Module.recBuildElabArts.acceptKept"
     writeFileHash mod.oleanFile descrs.olean.hash
     writeFileHash mod.ileanFile descrs.ilean.hash
     if let some c := descrs.c? then writeFileHash mod.cFile c.hash
@@ -4468,6 +4548,7 @@ where
   -- a partial result.
   unpackLocalLtar (inputHash : Hash) : JobM Bool := do
     let expected? ← Hash.load? (mod.ltarFile.toString ++ ".hash")
+    linkCarryCheck "Module.recBuildElabArts.unpackLocalLtar"
     unless expected? == some (← computeFileHash mod.ltarFile) do
       logWarning s!"{mod.ltarFile}: does not match the hash recorded when it was packed; rebuilding"
       removeFileIfExists mod.ltarFile
@@ -4554,6 +4635,7 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
     let depTrace := BuildTrace.nil s!"{mod.name} (leanir)"
       |>.mix (← importAllTrace elabArts) |>.mix presetup.irSigTrace
     let upToDate ← buildUnlessUpToDate? (oldTrace := presetup.srcMTime) mod.irFile depTrace mod.irTraceFile do
+      if ← getCheckOnly then error "check-only mode cannot generate module code"
       createParentDirs mod.irSetupFile
       let irSetup ← mkModuleSetup mod presetup
       IO.FS.writeFile mod.irSetupFile (toJson irSetup).pretty

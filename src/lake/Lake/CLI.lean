@@ -13,6 +13,12 @@ public import Lake.CLI.Error
 public import Lake.CLI.Help
 public import Lake.CLI.Init
 public import Lake.CLI.Main
+public import Lake.CLI.Resident.Key
+public import Lake.CLI.Resident.Dir
+public import Lake.CLI.Resident.Protocol
+public import Lake.CLI.Resident.Client
+public import Lake.CLI.Resident.Server
+public import Lake.CLI.Resident.State
 public import Lake.CLI.Serve
 public import Lake.CLI.Shake
 public import Lake.CLI.Translate

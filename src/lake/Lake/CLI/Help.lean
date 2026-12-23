@@ -248,7 +248,75 @@ The next line is `lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c>
 
 The section \"Build-Service Mode\" of Lake's README (src/lake/README.md) states the rules: the
 fallback and its re-probe, the end-of-build line, the log's fields and results, promotion, the
-archive mark, the usage cutoff and the native links."
+archive mark, the usage cutoff and the native links.
+
+RESIDENT PROCESS:       keep one Lake process for each workspace across `lake build` calls
+  LAKE_RESIDENT               0 turns the resident process off for that client (default: 1)
+  LAKE_RESIDENT_DIR           directory of the process's non-secret files (default:
+                              $XDG_RUNTIME_DIR/lake-resident, else /tmp/lake-resident-<uid>);
+                              used only under /home, /root, /run/user or /tmp (second guard;
+                              cookies live at /tmp/lake-resident-<uid>/secrets), and only where
+                              it, the secrets directory and its parent are the user's own, of
+                              mode 0700 and not links; else the build runs in its client
+  LAKE_RESIDENT_IDLE          seconds from the last build's end before exit (default: 1799);
+                              running builds, terminal sends and queued clients are protected
+  LAKE_RESIDENT_POD_MAX       resident processes the pod may hold (default: 1)
+  LAKE_RESIDENT_MAX_BUILDS    builds a process serves, its first included, before it exits at the end
+                              of the last one's keep; the next build starts a new process (default: 81)
+  LAKE_RESIDENT_POD_DIR       directory of the pod's count, `pod.lock` and `pod/<id>.json`
+                              (default: /tmp/lake-resident-<uid>); used only under a covered path,
+                              and only where it and its `pod` are the user's own, of mode 0700
+                              and not links
+  LAKE_RESIDENT_MEMORY_SHARE  percent of the memory limit at which the process exits (default: unset)
+  LAKE_RESIDENT_GUARD_PERCENT memory guard's line, percent of the limit (default: 75)
+  LAKE_RESIDENT_MEMORY_MARGIN bytes below the guard's line for the default share (default: 1 GiB)
+  LAKE_RESIDENT_MEMINFO       file read for MemTotal and AnonPages (default: /proc/meminfo)
+  LAKE_RESIDENT_MEMINFO_DELAY_MS test setting: milliseconds waited after each memory read (default: 0)
+  LAKE_RESIDENT_MEMLIMIT      file read for the memory limit (default: cgroup limit file)
+  LAKE_RESIDENT_LOG           client log file (default: <directory>/clients.log)
+  LAKE_RESIDENT_START_TIMEOUT seconds a client waits for a new process's record (default: 10)
+  LAKE_RESIDENT_START_DELAY_MS milliseconds a new process waits before its first record (default: 0)
+  LAKE_RESIDENT_HASH_PIECE_DELAY_MS test setting: milliseconds the hash of the Lake build's files
+                              sleeps after each piece of 64 KiB (default: 0)
+  LAKE_RESIDENT_TURN_DELAY_MS test setting: milliseconds a build waits once it holds the process's
+                              turn, before it starts (default: 0)
+  LAKE_RESIDENT_IDLE_LOG test setting: file to which the process appends a line at each exit that it
+                              decides: its reason (idle, cap, orphaned, memory, sigterm, changed,
+                              stores, configImport or configImports), the detail where the reason has
+                              one, and the idle deadline's origin and period and the decision's time,
+                              by the monotonic clock
+  LAKE_RESIDENT_HOLD_LOAD test setting, read from each build's environment and left out of the key: a
+                              build that loads its workspace appends a line to <file>.held once its
+                              command line is parsed, then waits until the named file exists
+  LAKE_RESIDENT_HOLD_EXIT test setting, read from the environment of the last build and left out of the
+                              key: an exit that is not an idle, cap or orphaned one waits, once its
+                              decision is in the idle log, until the named file exists; the idle
+                              deadline still ends the process
+  LAKE_RESIDENT_ENV_IGNORE    more variable names, comma-separated, left out of the key
+  LAKE_RESIDENT_SANDBOX       set by Lake's check sandbox alone: build locally and write no line
+  LAKE_RESIDENT_WATCH         0 turns the watch of the workspace and the kept results off (default: 1)
+  LAKE_RESIDENT_WATCH_LOG     file that gets one JSON object for each build: the watch's value,
+                              the named paths and each module's outcome (default: unset; refused
+                              inside a watched directory)
+  LAKE_RESIDENT_WATCH_MAX_NAMED paths named since the last build above which the next build checks
+                              every module (default: 100000)
+  LAKE_RESIDENT_WATCH_DRAIN_HOLD test setting: while the file it names exists, the watch's queue is
+                              not read
+  LAKE_RESIDENT_WATCH_NO_DTYPE test setting: 1 makes the watch's directory listing report no entry
+                              types (DT_UNKNOWN), so that its walk calls lstat on each entry
+  LAKE_RESIDENT_WATCH_HOLD_WALK test setting: wait until the named file exists before the walk, or
+                              after listing a directory with <file>:<directory>
+  LAKE_RESIDENT_WATCH_HOLD_CHECK test setting: wait until the named file exists before the check ends;
+                              nostop:<file> keeps waiting after a stop
+  LAKE_RESIDENT_WATCH_HOLD_NOTIFY test setting: wait until the named file exists after the walk
+                              publishes, before the process writes its record again
+  LAKE_RESIDENT_WATCH_HOLD_RETIRED test setting: wait until the named file exists after the walk's
+                              first read of the events of the watches that it removed
+  LAKE_RESIDENT_WATCH_HOLD_KEEP test setting: <modules|fill|links|publish>:<file> holds the keep until
+                              the file exists; builds stop these holds before checking ends
+  LAKE_LINK_CARRY_LOG         test setting: file to which each build, with the process on or off,
+                              appends one JSON line: whether the link record's check ran, the act
+                              that ran it, the check's time and the count of names flushed"
 
 def helpQuery :=
 "Build targets and output results
@@ -1029,10 +1097,12 @@ A build that uploads to such a service (`LAKE_REMOTE_CACHE_QUEUE`; see
                                    default; 0 claims every input at once, so
                                    the build that is ahead takes nearly all of
                                    them)
-  LAKE_PUSH_SHELL=<path>           the shell that starts the background push
-                                   (`/bin/bash` by default); it must close
-                                   every descriptor by number, and where it is
-                                   missing the push runs before the build ends
+  LAKE_PUSH_SHELL=<path>           the shell that starts the background push,
+                                   and the resident Lake process when a
+                                   descriptor above 9 is inherited (`/bin/bash`
+                                   by default); it must close every descriptor
+                                   by number, and where it is missing the push
+                                   runs before the build ends
 
 A mapping that a build read from the remote cache stays in the local cache.
 Once `LAKE_REMOTE_CACHE` no longer names that service, Lake reads none of its
@@ -1121,6 +1191,53 @@ USAGE:
 
 Run the language server of the Lean installation (i.e., via `lean --server`)
 with the package configuration's `moreServerArgs` field and `args`.
+"
+
+def helpResident :=
+"Inspect the resident Lake process
+
+USAGE:
+  lake resident <COMMAND>
+
+COMMANDS:
+  config                print each LAKE_RESIDENT_* setting, its value and its source
+  status [--place <file> | --hash]
+                        ask the resident process of the workspace in the current
+                        directory and of this Lake what it holds of its builds
+
+`lake resident status` prints `jobResults=<n> storeEntries=<n> builds=<n> buildCap=<n>`:
+how many jobs of the builds that the process holds have finished, and how many entries
+their build stores have; how many builds the process has served, the one it runs
+included, and its build cap (`LAKE_RESIDENT_MAX_BUILDS`): the process exits once the keep of
+the build that reaches the cap has ended, and its record gives both values too. With the
+watch off (`LAKE_RESIDENT_WATCH=0`) the process frees what a build held
+just after the build ends, so between two builds both counts are 0 once it has done so;
+with it on, they count the kept results, and a second line `watch=<value> named=<n>` gives
+the watch's state and the count of paths it named since the last build, each of at most
+100 of them on a line `named <path>` after it. The last line is
+`memoryReads=<n> memoryReadAtMs=<n> memoryReadMs=<n>`: the number of memory reads since
+the process started, the start on the monotonic clock of the read that started last of
+those that have ended, and its length, both in milliseconds, all three 0 until the first
+read has ended. The process reads once a second between builds and once after a build's
+end where no next build has started, so during a build and while the process frees what
+the build held they give the last read that started before the build. These live counts and
+times are not in the record on disk.
+`lake resident status --place <file>` prints instead, for each path of the file (one
+to a line), one line: the path, a tab and where
+the watch places an event on it: `module <module>`, `key <key>...`, `none <class>
+<reason>` or `unplaced <why>`, the fields separated by tabs. Without a process of this
+workspace and Lake it prints nothing and exits with 1. It starts, stops and waits for no
+process, loads no workspace, and writes no line to the client log.
+`lake resident status --hash` prints instead one line `hash=<state> pieces=<n>`: where the
+process is in its SHA-256 of each file of its Lake build, which its record gives once
+written, and how many reads of at most 64 KiB the hash has made. The hash starts once the
+process's first build has ended, and its state is `waiting` before that, `running` while
+it reads or its digests wait for their record write, `paused` while a build runs (it
+waits before its next read until the process is idle again), `done` once the record write
+of its digests has finished (no later write changes them), and `stopped` where that write
+failed (a later record write, at the end of a build, gives them). A file whose identity
+changed before or during the hash has no digest. Without a process of this workspace and
+Lake it prints nothing and exits with 1.
 "
 
 def helpEnv :=
@@ -1266,4 +1383,5 @@ public def help : (cmd : String) → String
 | "samply"              => helpSamply
 | "lean"                => helpLean
 | "translate-config"    => helpTranslateConfig
+| "resident"            => helpResident
 | _                     => usage

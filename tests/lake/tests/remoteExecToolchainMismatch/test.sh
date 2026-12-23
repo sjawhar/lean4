@@ -28,17 +28,17 @@ make_case baseline
 
 for when in initial later; do
   for mode in local wait fail; do
-    name="$when-$mode"
-    make_case "$name"
+    case_name="$when-$mode"
+    make_case "$case_name"
     (
-      cd "$W/$name"
+      cd "$W/$case_name"
       export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK="$mode"
-      export LAKE_REMOTE_EXEC_LOG="$W/$name.jsonl" FAKE_LOG="$W/$name.fake.log" FAKE_CAS="$W/$name.cas"
+      export LAKE_REMOTE_EXEC_LOG="$W/$case_name.jsonl" FAKE_LOG="$W/$case_name.fake.log" FAKE_CAS="$W/$case_name.cas"
       if [ "$when" = initial ]; then
         export FAKE_GITHASH="$REMOTE_GITHASH"
       else
         # The build-start hello succeeds; the bridge used for actions sees the mismatch.
-        export FAKE_UNVERIFIED_LATER="$W/$name.state"
+        export FAKE_UNVERIFIED_LATER="$W/$case_name.state"
       fi
       if [ "$mode" = local ]; then
         test_status_out 0 "2 local;" build P
@@ -49,8 +49,8 @@ for when in initial later; do
           --expect '*:result=toolchain-mismatch,action=null,outputs=null,exitCode=0,wallMs>0'
         # A replay does not compile: it adds a `local-cache` line for each module, with no service record.
         if [ "$when" = initial ]; then
-          LAKE_REMOTE_EXEC_LOG="$W/$name.replay.jsonl" test_status_out 0 "0 local;" build P
-          check_lines "$W/$name.replay.jsonl" --modules A,P --expect '*:result=local-cache,action=null,outputs=null'
+          LAKE_REMOTE_EXEC_LOG="$W/$case_name.replay.jsonl" test_status_out 0 "0 local;" build P
+          check_lines "$W/$case_name.replay.jsonl" --modules A,P --expect '*:result=local-cache,action=null,outputs=null'
         fi
       else
         test_status_out 75 "runs Lean $REMOTE_GITHASH, but this Lake uses Lean $LOCAL_GITHASH" build P
@@ -70,13 +70,13 @@ PY
 done
 
 for mode in local wait fail; do
-  name="later-same-$mode"
-  make_case "$name"
+  case_name="later-same-$mode"
+  make_case "$case_name"
   (
-    cd "$W/$name"
+    cd "$W/$case_name"
     export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK="$mode"
-    export FAKE_LOG="$W/$name.fake.log" FAKE_CAS="$W/$name.cas"
-    export FAKE_HELLO_SEQUENCE=refused-later FAKE_HELLO_STATE="$W/$name.state"
+    export FAKE_LOG="$W/$case_name.fake.log" FAKE_CAS="$W/$case_name.cas"
+    export FAKE_HELLO_SEQUENCE=refused-later FAKE_HELLO_STATE="$W/$case_name.state"
     test_status_out 1 'did not verify its toolchain' build P
     test_exp ! -e .lake/build/lib/lean/A.olean
     "$PYTHON" - "$FAKE_LOG" <<'PY'
@@ -113,12 +113,12 @@ PY
 # A's line is `error` with code `toolchain-unverified`, and P's import failed.
 for refusal in missing same; do
   for mode in local wait fail; do
-    name="unverified-$refusal-$mode"
-    make_case "$name"
+    case_name="unverified-$refusal-$mode"
+    make_case "$case_name"
     (
-      cd "$W/$name"
+      cd "$W/$case_name"
       export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK="$mode"
-      export LAKE_REMOTE_EXEC_LOG="$W/$name.jsonl" FAKE_LOG="$W/$name.fake.log" FAKE_CAS="$W/$name.cas"
+      export LAKE_REMOTE_EXEC_LOG="$W/$case_name.jsonl" FAKE_LOG="$W/$case_name.fake.log" FAKE_CAS="$W/$case_name.cas"
       if [ "$refusal" = missing ]; then export FAKE_OMIT_VERIFIED=1; else export FAKE_UNVERIFIED=1; fi
       test_status_out 1 'did not verify its toolchain' build P
       test_exp ! -e .lake/build/lib/lean/A.olean
@@ -143,15 +143,15 @@ exec "$TEST_REAL_LEAN" "$@"
 EOF
 chmod +x "$UNKNOWN_SYSROOT/bin/lean"
 for mode in fail wait local; do
-  name="unknown-local-$mode"
-  make_case "$name"
+  case_name="unknown-local-$mode"
+  make_case "$case_name"
   (
-    cd "$W/$name"
+    cd "$W/$case_name"
     export LAKE_OVERRIDE_LEAN=1 LEAN_SYSROOT="$UNKNOWN_SYSROOT"
-    export TEST_GITHASH_PROBE_LOG="$W/$name.probe.log"
+    export TEST_GITHASH_PROBE_LOG="$W/$case_name.probe.log"
     export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_FALLBACK="$mode"
-    export LAKE_REMOTE_EXEC_LOG="$W/$name.jsonl" FAKE_GITHASH="$REMOTE_GITHASH"
-    export FAKE_LOG="$W/$name.fake.log" FAKE_CAS="$W/$name.cas"
+    export LAKE_REMOTE_EXEC_LOG="$W/$case_name.jsonl" FAKE_GITHASH="$REMOTE_GITHASH"
+    export FAKE_LOG="$W/$case_name.fake.log" FAKE_CAS="$W/$case_name.cas"
     test_status_out 1 'did not verify its toolchain' build P
     no_match_text 'falling back to local compilation' produced.out
     test_exp -s "$TEST_GITHASH_PROBE_LOG"

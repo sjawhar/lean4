@@ -202,16 +202,16 @@ test_run build T
 stamp del T.B
 printf -- '-- %s\n' "$(date +%s%N)" >> V.lean
 "$LAKE" build T V > bg.out 2>&1 &
-builder=$!
+bg=$!
 seen=
-while kill -0 $builder 2> /dev/null; do
+while kill -0 $bg 2> /dev/null; do
   if stamp get T.B > /dev/null 2>&1; then seen=1; break; fi
   sleep 0.1
 done
 # seen while V still compiled
 test_exp -n "$seen"
-test_cmd kill -0 $builder
-test_cmd wait $builder
+test_cmd kill -0 $bg
+test_cmd wait $bg
 has_stamp T.B
 
 # A record that cannot be read is no record, and the next build writes a good one

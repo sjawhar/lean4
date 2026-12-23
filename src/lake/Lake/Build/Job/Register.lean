@@ -66,6 +66,25 @@ once the build is canceled, the job is canceled (`JobState.canceled`, see `isCan
     return .ok (.ofTask (.pure (.error 0 {log := jobLog, canceled}))) log
 
 /--
+Set by the resident process for each of its builds that keeps results, unset outside it. `withRegisterJob` gives it
+each job it registers, as the monitor holds it (before `Job.renew`), with the key on top of the fetch's call stack,
+which is the key whose function registers it (`noteRegistered`).
+-/
+public builtin_initialize registerHook : IO.Ref (Option (BuildKey → OpaqueJob → BaseIO Unit)) ← IO.mkRef none
+
+/-- Gives `job` to `registerHook` with the key on top of the call stack, where both are set. -/
+@[noinline] public def noteRegistered (job : OpaqueJob) : FetchM Unit :=
+  .ofFn fun _ _ stack _ _ log => do
+    if let some note ← registerHook.get then
+      if let some key := stack.head? then note key job
+    return .ok () log
+
+/-- Puts `job` into the build's queue of registered jobs, as `registerJob` does: the reuse of a kept key puts its kept
+registered jobs back through it. -/
+public def JobQueue.push (jobs : JobQueue) (job : OpaqueJob) : BaseIO Unit :=
+  jobs.modify (job :: ·)
+
+/--
 Registers the produced job for the top-level build monitor
 (e.g., the Lake CLI progress UI), assigning it `caption`.
 
@@ -75,6 +94,8 @@ Stray I/O, logs, and errors produced by `x` will be wrapped into the job.
   [OptDataKind α] (caption : String) (x : FetchM (Job α)) (optional := false)
 : FetchM (Job α) := do
   let job ← ensureJob x
+  let job := {job with caption, optional}
+  noteRegistered job.toOpaque
   registerJob caption job optional
 
 /--

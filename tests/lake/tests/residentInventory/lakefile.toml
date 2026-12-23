@@ -1,0 +1,8 @@
+name = "resident_inventory"
+defaultTargets = ["Tiny"]
+
+[[lean_lib]]
+name = "Tiny"
+
+[[lean_lib]]
+name = "CarryShapes"

@@ -4,6 +4,8 @@ defaultTargets = ["Lake", "lake"]
 
 [[lean_lib]]
 name = "Lake"
+# Every Lake module, as src/lakefile.toml.in has it, so the shared library holds modules no root imports
+globs = ["Lake.*"]
 defaultFacets = ["shared"]
 # `Lake.Check` links the export parser, which lives beside `src/lake`
 needs = ["LeanExport"]

@@ -25,6 +25,39 @@ open System (FilePath)
 
 namespace Lake
 
+/--
+The resident process's hook at the build store, set for each of its builds that holds kept results and unset outside
+the resident process: `hit` runs at a store hit of a memoized key, before the store is read again for it (it may take
+keys out of the store, which then run as misses), and `miss` runs before the function of a memoized key that the store
+does not hold.
+-/
+public structure StoreHook where
+  hit : BuildKey → BuildContext → BaseIO Unit
+  miss : BuildKey → BaseIO Unit
+
+/-- The resident process's hook at the build store (`StoreHook`), where it is set. -/
+public builtin_initialize storeHook : IO.Ref (Option StoreHook) ← IO.mkRef none
+
+/-- Calls the `miss` of `storeHook`, where it is set. -/
+@[noinline] def noteMiss (key : BuildKey) : BaseIO Unit := do
+  if let some hook ← storeHook.get then hook.miss key
+
+/-- `fetchOrCreate key create` on the build store, with `storeHook` at a hit and at a miss. -/
+@[inline] def fetchOrCreateHooked (key : BuildKey) (create : FetchM (Job (BuildData key))) :
+    FetchM (Job (BuildData key)) :=
+  .ofFn fun fetch pkg? stack store ctx log => do
+    let hook? ← storeHook.get
+    if let some job := (← store.get).get? key then
+      let some hook := hook? | return .ok job log
+      hook.hit key ctx
+      if let some job := (← store.get).get? key then return .ok job log
+    if let some hook := hook? then hook.miss key
+    match ← create.toFn fetch pkg? stack store ctx log with
+    | .ok job log =>
+      store.modify (·.insert key job)
+      return .ok job log
+    | .error e log => return .error e log
+
 /-- Recursive build function for anything in the Lake build index. -/
 def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
   match info with
@@ -32,7 +65,9 @@ def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
     if let some decl := pkg.findTargetDecl? target then
       if h : decl.kind.isAnonymous then
         let key := BuildKey.packageTarget pkg.keyName target
-        fetchOrCreate key do (decl.targetConfig h).fetchFn pkg
+        fetchOrCreate key do
+          noteMiss key
+          (decl.targetConfig h).fetchFn pkg
       else
         let kind := ⟨decl.kind, by simp [decl.target_eq_type h]⟩
         let job := Job.pure (kind := kind) <| decl.mkConfigTarget pkg
@@ -45,7 +80,7 @@ def recBuildWithIndex (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
         let recFetch := config.fetchFn <| cast (by simp [h]) data
         if config.memoize then
           let key := BuildKey.facet target facet
-          fetchOrCreate key recFetch
+          fetchOrCreateHooked key recFetch
         else
           recFetch
       else

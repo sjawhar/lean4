@@ -107,13 +107,14 @@ case_9b() {
   # The claim of `P.X` is free: t1 holds the input lock and the claim at once while it compiles
   case_dir 9b
   probe mkp P.X
-  local lock
+  local lock b1
   lock="$(lock_path "$HASH_P_X")"
   mkp t1
   claims_on start_lake t1 t1 build P.X
   wait_until 60 "t1 compiles P.X" counter_is 1 "$COUNTER"
-  wait_until 60 "t1 (pid $PID_t1) holds the claim of P.X and $lock" \
-    held_together "$HASH_P_X" "$lock" "$PID_t1"
+  b1="$(builder t1)"
+  wait_until 60 "t1 (pid $b1) holds the claim of P.X and $lock" \
+    held_together "$HASH_P_X" "$lock" "$b1"
   test_cmd jq . "$CLAIMS/$HASH_P_X"
   show_locks "$lock"
   test_cmd touch "$GO"
