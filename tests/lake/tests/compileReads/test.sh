@@ -23,11 +23,12 @@ if [ "$UNAME" != Linux ]; then
   exit 0
 fi
 mkdir -p work-roots
-# Each part runs, and the test fails at the end if any failed
+# Each part runs, and the test fails at the end if any failed. `test_out` returns `lean`'s status, and inside `||`
+# bash ignores `set -e`, so each part also tests that `lean` printed `ok`
 failed=0
-(cd work-roots && test_out "ok" env lean ../roots.lean) || failed=1
-(cd work-roots && test_out "ok" env lean ../reuse.lean) || failed=1
-(cd work-roots && test_out "ok" env lean ../recorded.lean) || failed=1
+(cd work-roots && test_out "ok" env lean ../roots.lean && match_text "ok" produced.out) || failed=1
+(cd work-roots && test_out "ok" env lean ../reuse.lean && match_text "ok" produced.out) || failed=1
+(cd work-roots && test_out "ok" env lean ../recorded.lean && match_text "ok" produced.out) || failed=1
 python3 driver.py "$@" || failed=1
 if [ $# -eq 0 ]; then
   controls=("toolchain tc-metadata-plain tc-realpath-plain tc-listing-plain" "prefix tc-dotdot-plain tc-symlink-plain")

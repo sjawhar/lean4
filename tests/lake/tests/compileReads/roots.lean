@@ -107,4 +107,5 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
     #[entry s!"{tc}/bin/g", entry s!"{tc}/lib/lean/x"]
   check (kept.isEmpty && filtered == #["libDir", "sysroot"])
     "files under the sysroot and the libDir, really under their own directories: left out"
-  if (← failures.get) == 0 then IO.println "ok"
+  let n ← failures.get
+  if n == 0 then IO.println "ok" else throw <| IO.userError s!"{n} checks failed"
