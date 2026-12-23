@@ -81,15 +81,20 @@ inductive UsageKey where
   | bodies
   /-- Closure and table digests by key. -/
   | tables
+  /-- The closure join (LINUX-4034): a module whose import closure changed (modules joined it, left it, or changed) is
+  decided by the answers its recorded questions get over the closure now, not by its closure digest. Off, a changed
+  closure compiles the module before any read is asked, as the release before the key did. -/
+  | closureJoin
 
 /-- Every finer usage key, in order. -/
 def UsageKey.all : Array UsageKey :=
-  #[.simp, .grind, .inst, .modnames, .importers, .nsconsts, .extradecl, .bodies, .tables]
+  #[.simp, .grind, .inst, .modnames, .importers, .nsconsts, .extradecl, .bodies, .tables, .closureJoin]
 
 /-- The name of a key, as `LAKE_USAGE_KEYS_OFF` and a `.usage`'s `uncovered` rows write it. -/
 def UsageKey.name : UsageKey → String
   | .simp => "simp" | .grind => "grind" | .inst => "inst" | .modnames => "modnames" | .importers => "importers"
   | .nsconsts => "nsconsts" | .extradecl => "extradecl" | .bodies => "bodies" | .tables => "tables"
+  | .closureJoin => "closure-join"
 
 scoped instance : BEq UsageKey := ⟨fun a b => a.name == b.name⟩
 

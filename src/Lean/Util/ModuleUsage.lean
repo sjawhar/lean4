@@ -715,6 +715,17 @@ def tableParts : Array Name := #[
 def tablesDigest (parts : Array Digest) : Digest :=
   (({} : Enc).array parts Enc.digest).finish
 
+/-- The table digest (`tablesDigest` of `tableDigestM`) of a module whose cross-module compiler tables hold nothing but
+its derived constants of another module's base (`foreignDerivedConsts`), from its kernel constants `kernel` (its
+`ownProvides`, sorted) and digests `own`: a module whose recorded `table` is this one adds to no table but the derived
+constants, which the compiler finds by name, so Lake's closure join (LINUX-4034) checks those against the names the
+compile resolved and leaves the module out of the tables it compares (`Lake.UsageDecide.joinTables`). -/
+def derivedOnlyTableDigest (kernel : Array Name) (own : Name → Option Digest) : Digest :=
+  let empty : TableEntries :=
+    { csimp := #[], insts := #[], reds := #[], classes := #[], passes := #[], folders := #[], hints := #[],
+      matchers := #[], metas := #[] }
+  tablesDigest <| Id.run <| tableDigestM empty kernel own (fun _ => pure none)
+
 /-- The `tableDigestM` of imported module `i`'s entries (`TableEntries.ofModule`). Private, as it reads them
 unrecorded, for the usage writer. -/
 private def tableDigest (env : Environment) (i : ModuleIdx) (kernel : Array Name)

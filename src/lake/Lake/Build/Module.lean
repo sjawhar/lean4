@@ -2867,6 +2867,10 @@ def Module.buildLean
       -- A compile that fails leaves no outputs, as before: the old ones describe sources that changed
       mod.clearOutputArtifacts
       let before? ← if usage then some <$> usekeyBefore setup.importArts hashes? else pure none
+      -- the closure join's record (LINUX-4034), taken before the compile and again for its key, which keeps it only
+      -- when the two agree
+      let joinOn ← closureJoinOn
+      let joinBefore? ← if usage && joinOn then mod.joinRecord presetup setup.importArts else pure none
       -- The usage data's test-only switches (`usageTestEnv`) go to `lean` as they are, as a test hook
       let testEnv ← usageTestEnv
       withJobBuildSlot <| compileLeanModule relSrcFile relSrcFile setup mod.setupFile outputPaths args
@@ -2938,10 +2942,13 @@ def Module.buildLean
       -- and restored with them, which the next build's key covers
       outputs := outputs.push (mod.readsFile, "reads.json", ← computeFileHash (staged mod.readsFile))
       if let some (modsysBefore, untrustedBefore) := before?.filter (fun _ => keyed) then
+        let join? ← match joinBefore? with
+          | some j => do return if (← mod.joinRecord presetup setup.importArts) == some j then some j else none
+          | none => pure none
         let key? ← mod.writeUsekey presetup setup.importArts modsysBefore untrustedBefore (staged mod.usageFile)
           (log := do return (← getLog).takeFrom logPos)
           (oleanDigest? := some (ModuleUsage.fileDigestOfBytes olean))
-          (inputHash? := some (← final.get).1.hash) (outputFile := staged)
+          (inputHash? := some (← final.get).1.hash) (outputFile := staged) (closureJoin := joinOn) (join? := join?)
         packUsageRecords key? (staged mod.usageFile) (staged mod.resolvedFile) (staged mod.usepackFile)
       -- Publication, under the lock: the trace goes first, so that no outputs that are not the ones it describes are
       -- ever next to it, then the old outputs and records
@@ -3404,6 +3411,10 @@ structure RemoteUsageInputs where
   /-- The closure's untrusted workspace modules (`usekeyBefore`), of which `Module.writeUsekey` keeps those the
   compile read (`UsageSidecar.untrustedRead?`). -/
   untrusted : Array Name
+  /-- Whether the closure join decides this build's changed closures (`closureJoinOn`), and its record of the closure
+  taken before the request (`Module.joinRecord`), which the key keeps only if the one after it agrees. -/
+  closureJoin : Bool := false
+  join? : Option JoinRecord := none
 
 inductive RemoteSourceState where
   /-- The prepared request's usage evidence and by-path retry parameters. -/
@@ -3478,9 +3489,12 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
     let some inputs := inputs? | return none
     let some oleanDigest := oleanDigest? | return none
     unless matchesDigest "usage" usageBytes do return none
+    let join? ← match inputs.join? with
+      | some j => do return if (← mod.joinRecord presetup inputs.importArts) == some j then some j else none
+      | none => pure none
     mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted mod.usageFile log
       (oleanDigest? := some oleanDigest) (inputHash? := some depTrace.hash) (usageArt? := arts.usage?.map (·.hash))
-      (usageBytes? := some usageBytes)
+      (usageBytes? := some usageBytes) (closureJoin := inputs.closureJoin) (join? := join?)
   packUsageRecords key? mod.usageFile mod.resolvedFile mod.usepackFile (records? := some (usageBytes, resolvedBytes))
   return ({arts with untraced := !traced || inputs?.isNone}, depTrace)
 
@@ -3783,8 +3797,10 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   let params := mkParams inputsJson files
   if let some source := inline? then
     let (modsys, untrusted) ← usekeyBefore serviceArts
+    let closureJoin ← closureJoinOn
+    let join? ← if closureJoin then mod.joinRecord presetup serviceArts else pure none
     let srcByPath := mkParams (srcRels.map (remoteInputByPath · presetup.srcFile) ++ inputsJson) setupFiles
-    source.state.set (.inline (some ({importArts := serviceArts, modsys, untrusted}, srcByPath)))
+    source.state.set (.inline (some ({importArts := serviceArts, modsys, untrusted, closureJoin, join?}, srcByPath)))
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 
 end

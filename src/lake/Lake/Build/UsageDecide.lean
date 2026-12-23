@@ -254,6 +254,9 @@ public structure Facts (m : Type → Type) where
   `.usekey`'s `directClosureParts`), or `none` if its records do not give them, so that a `closure-changed` decision
   names which part changed without reading the module's `.usage` (LINUX-4034). -/
   recordedClosureParts : m (Option (ModuleUsage.Digest × Array ModuleUsage.Digest))
+  /-- The closure join's record of the last compile (`JoinRecord`; Lake: the `.usekey`'s `join`), or `none` if its
+  records give none: what a decision whose closure changed checks that no `.usage` records (LINUX-4034). -/
+  recordedJoin : m (Option JoinRecord)
   /-- The last compile's `.usage`, the one the binding names, or the caller's refusal. -/
   usage : m (Except Refusal UsageSidecar)
   /-- The current record of a module of the closure, bound to its current outputs (Lake: `importUsage?`), or `none`
@@ -310,12 +313,34 @@ public structure Facts (m : Type → Type) where
 public def Facts.directModules (f : Facts m) : Array Name :=
   directModulesOf f.directImports
 
-/-- The toolchain modules that the headers of the decided module and of its closure's workspace modules name, outside
-the closure: the roots of the walk `Facts.toolchainKernel` answers for. -/
-public def Facts.toolchainRoots (f : Facts m) : Array Name :=
-  let inClosure : NameSet := f.closure.foldl (fun s c => s.insert c.name) {}
-  (f.directImports ++ f.closure.flatMap (fun c => if c.workspace then c.imports else #[]))
+/-- Whether the closure join decides a changed closure (LINUX-4034): no key read whole names `closure-join`
+(`Facts.keysOff`, `Facts.defaultOff`). -/
+public def Facts.closureJoin (f : Facts m) : Bool :=
+  !(f.keysOff ++ f.defaultOff).any (·.name == ModuleUsage.UsageKey.closureJoin.name)
+
+/-- The toolchain modules that the headers `directImports` (of the decided module) and those of the closure's
+workspace modules name, outside the closure (`closure`): the roots of the walk `Facts.toolchainKernel` answers for,
+each once, sorted by `Name.quickLt`, as the closure join records them (`JoinRecord.roots`). -/
+public def toolchainRootsOf (directImports : Array Edge) (closure : Array ClosureModule) : Array Name :=
+  let inClosure : NameSet := closure.foldl (fun s c => s.insert c.name) {}
+  (directImports ++ closure.flatMap (fun c => if c.workspace then c.imports else #[]))
     |>.filter (fun e => !e.workspace && !inClosure.contains e.module) |>.map (·.module)
+    |>.qsort Name.quickLt |>.eraseReps
+
+/-- The toolchain modules that the headers of the decided module and of its closure's workspace modules name, outside
+the closure: the roots of the walk `Facts.toolchainKernel` answers for (`toolchainRootsOf`). -/
+public def Facts.toolchainRoots (f : Facts m) : Array Name :=
+  toolchainRootsOf f.directImports f.closure
+
+/-- The cross-module compiler tables of a closure as the closure join compares them (LINUX-4034, `JoinRecord.tables`):
+`rows`, the closure's workspace modules in import order with their records, each module whose `table` is not the one
+of its derived constants alone (`UsageImport.derivedOnlyTable`) with its `table`, in that order. Only the order of
+those modules counts, so a module that adds to no table can join, leave or move without changing it; a module whose
+tables hold only derived constants of another module's base is checked by name instead (`resolvedChanges?`), as the
+compiler finds them by name. -/
+public def joinTables (rows : Array (Name × UsageImport)) : ModuleUsage.Digest :=
+  let contrib := rows.filter fun (_, imp) => imp.table != imp.derivedOnlyTable.get
+  (({} : ModuleUsage.Enc).array contrib fun e (n, imp) => e.name n |>.digest imp.table).finish
 
 /--
 `ix` with the modules of `reached`, an answer of `Facts.toolchainKernel` (a walk's modules, each with its kernel
@@ -447,12 +472,15 @@ public def loadedWithData? (usage : UsageSidecar) (flat : Bool) : Option NameSet
   if flat then usage.loadedWithData? else none
 
 /-- The first module of the closure that the compile loaded with data (`loadedWithData?`) but that carried no digests
-when Lean compiled the module (`UsageSidecar.digested`, sorted as `closure` is by `Name.quickLt`), or `none`. -/
-public def uncoveredModule? (usage : UsageSidecar) (closure : Array ClosureModule) (flat : Bool) : Option Name := Id.run do
+when Lean compiled the module (`UsageSidecar.digested`, sorted as `closure` is by `Name.quickLt`), or `none`. The
+modules `joined`, which the closure join found joined the closure since (`joinSets`), are not asked. -/
+public def uncoveredModule? (usage : UsageSidecar) (closure : Array ClosureModule) (flat : Bool)
+    (joined : NameSet := {}) : Option Name := Id.run do
   let ds := usage.digested
   let loaded? := loadedWithData? usage flat
   let mut i := 0
   for cm in closure do
+    if joined.contains cm.name then continue
     if let some loaded := loaded? then
       unless loaded.contains cm.name do continue
     while h : i < ds.size do
@@ -553,8 +581,10 @@ workspace module of the closure provides the names it provided then (`providesDi
 that its changes touch no name the compile resolved. A module-system file's provides are those of the view the decided
 module loads (`Facts.view`), which its key binds; for a closure checked row by row (`flat`) with rows, only the modules
 the compile loaded with data are asked (`loadedWithData?`). Returns the modules whose provides changed, with their
-records (their kernel constants are `kernelDuplicate?`'s), or `none` if a name may resolve elsewhere. -/
-public def resolvedChanges? (f : Facts m) (usage : UsageSidecar) (flat : Bool) :
+records (their kernel constants are `kernelDuplicate?`'s), or `none` if a name may resolve elsewhere. A module of
+`joined`, which the closure join found joined the closure (`joinSets`), and whose names `joinContributions?` held to the
+`.resolved` table, counts as one whose provides changed. -/
+public def resolvedChanges? (f : Facts m) (usage : UsageSidecar) (flat : Bool) (joined : NameSet := {}) :
     m (Option (Array (Name × UsageImport))) := do
   let mut changed := #[]
   let mut table? : Option ModuleUsage.ResolvedTable := none
@@ -566,6 +596,10 @@ public def resolvedChanges? (f : Facts m) (usage : UsageSidecar) (flat : Bool) :
     if let some loaded := loaded? then
       unless loaded.contains cm.name do continue
     let mm := cm.name
+    if joined.contains mm then
+      let some imp ← f.view mm | return none
+      changed := changed.push (mm, imp)
+      continue
     while h : i < ds.size do
       if Name.quickLt ds[i].1 mm then i := i + 1 else break
     let some (_, recorded) := ds[i]?.filter (·.1 == mm) | return none
@@ -711,6 +745,187 @@ def rowViewE (f : Facts m) (mm : Name) (what : String) : m (Except Decision (Opt
     let site : RefusalSite := {rule := "unknown-module", module? := mm}
     return .error (.compile site s!"{mm}, {what}, is neither in its import closure nor in the toolchain")
 
+/-- The registered name of the namespace table (`Lean.namespacesExt`), whose reads ask whether a namespace exists. -/
+public def namespacesExtName : Name := `Lean.namespacesExt
+
+/-- Whether the composed closure moved since the last compile (LINUX-4034, the closure join): a direct import's closure
+changed (`closureChangedFast`, `currentClosure` against `Facts.recordedClosure`), one has no current record, or an edge
+of the closure is stale (`edgesCurrent`: a module of the closure that the join kept keeps the record of its last
+compile). `false` is the join's fast path: the closure holds the modules and tables of the last compile. -/
+def closureMoved (f : Facts m) : m Bool := do
+  if ← f.closureChangedFast then return true
+  f.prefetch f.directModules
+  let some closure ← currentClosure f | return true
+  unless closure == (← f.recordedClosure) do return true
+  f.prefetch (f.closure.map (·.name))
+  return !(← edgesCurrent f)
+
+/-- The modules that joined the closure since the last compile, the workspace modules of the closure that its `.usage`
+does not list among the modules with digests (a key is written only when every module of the closure had digests,
+`Module.writeUsekey`), and those that left it, listed there and no module of the closure now: for the closure join. -/
+public def joinSets (f : Facts m) (usage : UsageSidecar) : NameSet × Array Name :=
+  let digested : NameSet := usage.digested.foldl (fun s (n, _) => s.insert n) {}
+  let inClosure : NameSet := f.closure.foldl (fun s c => s.insert c.name) {}
+  let joined := f.closure.foldl (init := ({} : NameSet)) fun s c =>
+    if c.workspace && !digested.contains c.name then s.insert c.name else s
+  (joined, usage.digested.filterMap fun (n, _) => if inClosure.contains n then none else some n)
+
+/-- `f` with each module of `departed` a workspace module outside the closure (`ModuleKind.otherWorkspace`), so that a
+row naming it refuses (`rowView`), also when the module left the workspace, which `kind` cannot tell from a toolchain
+module. -/
+def departedAware (f : Facts m) (departed : Array Name) : Facts m :=
+  if departed.isEmpty then f else
+  let gone : NameSet := departed.foldl (·.insert ·) {}
+  {f with kind := fun mm => if gone.contains mm then pure .otherWorkspace else f.kind mm}
+
+/-- Whether the toolchain roots `recorded` (`JoinRecord.roots`) and `now` (`Facts.toolchainRoots`) reach the same
+toolchain modules: at once if they are equal, else over the walk from `now` (`Facts.toolchainKernel`, each module with
+its imports), which must hold every module `recorded` reaches, and which `recorded` must reach whole. A walk that cannot
+be read answers `false`. -/
+def toolchainSame (f : Facts m) (recorded now : Array Name) : m Bool := do
+  if recorded == now then return true
+  let some reached ← f.toolchainKernel | return false
+  let edges : NameMap (Array Name) := reached.foldl (fun s (n, _, is) => s.insert n is) {}
+  let mut seen : NameSet := {}
+  let mut todo := recorded
+  while !todo.isEmpty do
+    let x := todo.back!
+    todo := todo.pop
+    if seen.contains x then continue
+    let some is := edges.find? x | return false
+    seen := seen.insert x
+    todo := todo ++ is
+  return reached.all (seen.contains ·.1)
+
+/-- A module of the closure that provides a specialization-cache key the compile looked up (`UsageSidecar.specLookups`)
+which a module before it in the closure provides too, or `none`: `specProviders` lists a key's providers by name, and
+the one that wins is the last in import order, which the closure join does not pin. -/
+def specMultiProvider? (f : Facts m) (usage : UsageSidecar) : m (Option Name) := do
+  if usage.specLookups.isEmpty then return none
+  let wanted : Std.HashSet ModuleUsage.Digest := usage.specLookups.foldl (fun s (k, _) => s.insert k) {}
+  let mut seen : Std.HashSet ModuleUsage.Digest := {}
+  for cm in f.closure do
+    let some imp ← f.view cm.name | continue
+    for (k, _) in imp.specKeys do
+      if wanted.contains k then
+        if seen.contains k then return some cm.name
+        seen := seen.insert k
+  return none
+
+/-- The reason of the closure join's `unrecorded` fallback. -/
+def joinUnrecorded : String :=
+  "its import closure changed, and its usage key does not record the closure's compiler tables and toolchain modules \
+    (`join`), so those cannot be checked"
+
+/--
+What the closure join (LINUX-4034) checks of a closure that moved (`closureMoved`) that no `.usage` records, against the
+key's `JoinRecord`, before the module's `.usage` is read: so a decision that compiles for the closure's compiler tables
+or toolchain modules reads no `.usage`, as the closure check before the join did not. `none` if all hold, else the
+refusal:
+
+- `closure-join` / `unrecorded`: the key has no `JoinRecord`, so the two checks below cannot run (the reads, and the
+  checks of the joined and departed modules, `joinContributions?`, still could);
+- `closure-join` / `toolchain`: the toolchain modules of the closure changed (`toolchainSame`), whose entries no
+  workspace record covers;
+- `no-current-record`, `closure-order`: a workspace module of the closure has no current record, or no place in the
+  import order;
+- `closure-join` / `tables`: the cross-module compiler tables changed (`joinTables`), which the compiler reads whole.
+-/
+def joinGate? (f : Facts m) : m (Option Decision) := do
+  let some rec ← f.recordedJoin
+    | return some (.compile {rule := "closure-join", cause? := "unrecorded"} joinUnrecorded)
+  unless ← toolchainSame f rec.roots f.toolchainRoots do
+    return some (.compile {rule := "closure-join", cause? := "toolchain"}
+      "the toolchain modules of its import closure changed, whose entries no workspace record covers")
+  let ws : NameSet := f.closure.foldl (fun s c => if c.workspace then s.insert c.name else s) {}
+  let mut rows := #[]
+  let mut placed : NameSet := {}
+  for mm in ← f.importOrder do
+    unless ws.contains mm do continue
+    let some imp ← f.view mm
+      | return some (.compile {rule := "no-current-record", module? := mm, artifact? := ".usage"}
+          s!"{mm}, of its import closure, has no current usage record")
+    rows := rows.push (mm, imp)
+    placed := placed.insert mm
+  if let some cm := f.closure.find? (fun c => c.workspace && !placed.contains c.name) then
+    return some (.compile {rule := "closure-order", module? := cm.name}
+      s!"the import order of {cm.name}, of its import closure, is unavailable")
+  unless joinTables rows == rec.tables do
+    return some (.compile {rule := "closure-join", cause? := "tables"}
+      "a cross-module compiler table of its import closure changed, or their order did, which the compiler reads whole")
+  return none
+
+/--
+What the closure join (LINUX-4034) checks of the modules that joined (`joined`) or left (`departed`) a closure that
+moved (`joinSets`), once `joinGate?` passed and the `.usage` is read: what they give that no read names a provider of.
+`none` if all hold, else the refusal:
+
+- `resolved-changed` / `not-keyed`: the compile read every imported name (`resolvedAll`), and a module joined or left;
+- `resolved-changed` / `joined`: a joined module provides a name the compile resolved, or looked up and missed (the
+  `.resolved` table, `providerUnchanged` with no recorded group and no used copy), or gives a non-local attribute to one
+  (`indirect`);
+- `read-decl-entry` / `map-entry`: a joined module has an entry of a declaration-keyed extension under a name whose
+  entry of that extension the compile read (`readDecls`, `readDeclsE`);
+- `resolved-changed` / `departed`: a departed module provided a name the compile resolved (its `.resolved` group);
+- `closure-join` / `spec-order`: a looked-up specialization key has two providers (`specMultiProvider?`).
+
+Every other change of the closure reaches a read, which asks its question again over the current records.
+-/
+def joinContributions? (f : Facts m) (usage : UsageSidecar) (joined : NameSet) (departed : Array Name) :
+    m (Option Decision) := do
+  if usage.resolvedAll && (!joined.isEmpty || !departed.isEmpty) then
+    return some (.compile
+        {rule := "resolved-changed", cause? := ModuleUsage.WholeCause.notKeyed.name,
+         construct? := constructsOf usage.wholeConstructs "resolved-all"}
+      "it read every imported name, and a module joined or left its import closure")
+  let mut table? : Option ModuleUsage.ResolvedTable := none
+  let readKeys : Std.HashSet (Name × Name) :=
+    usage.readDeclsE.foldl (fun s (ext, _, n, _) => s.insert (ext, n))
+      (usage.readDecls.foldl (fun s (ext, _, n, _) => s.insert (ext, n)) {})
+  for cm in f.closure do
+    unless joined.contains cm.name do continue
+    let mm := cm.name
+    let some imp ← f.view mm
+      | return some (.compile {rule := "no-current-record", module? := mm, artifact? := ".usage"}
+          s!"{mm}, which joined its import closure, has no current usage record")
+    if table?.isNone then table? ← f.resolved
+    let some table := table?
+      | return some (.compile {rule := "resolved-changed", module? := mm, cause? := "joined"}
+          s!"{mm} joined its import closure, and no record shows the names it resolved")
+    unless table.providerUnchanged mm imp.providedIds.get #[] && !imp.indirectIds.get.any table.entries.contains do
+      return some (.compile {rule := "resolved-changed", module? := mm, cause? := "joined"}
+        s!"{mm}, which joined its import closure, provides a name it looked up, whether it found it or not")
+    if let some (ext, n, _) := imp.extDecls.find? fun (ext, n, _) => readKeys.contains (ext, n) then
+      return some (.compile {rule := "read-decl-entry", module? := mm, extension? := ext, cause? := "map-entry"}
+        s!"{mm}, which joined its import closure, has an {ext} entry of {n}, which it read")
+  unless departed.isEmpty do
+    if table?.isNone then table? ← f.resolved
+    let some table := table?
+      | return some (.compile {rule := "resolved-changed", module? := departed[0]?, cause? := "departed"}
+          "a module left its import closure, and no record shows the names it resolved")
+    if let some d := departed.find? fun d => table.modules.contains (some d) then
+      return some (.compile {rule := "resolved-changed", module? := d, cause? := "departed"}
+        s!"{d}, which left its import closure, provided a name it resolved")
+  if let some mm ← specMultiProvider? f usage then
+    return some (.compile {rule := "closure-join", cause? := "spec-order", module? := mm}
+      s!"{mm} provides a specialization-cache key it looked up that another module of its closure provides too")
+  return none
+
+/-- The closure join's view of a decision, for its record: the modules that joined and left the closure. -/
+public structure JoinInfo where
+  joined : Array Name
+  departed : Array Name
+
+/-- `JoinInfo` of a decision over `f` (`joinSets`), or `none` when the closure join does not apply (the key is off, or
+the closure is checked row by row) or the closure did not move (`closureMoved`). -/
+public def joinInfo (f : Facts m) : m (Option JoinInfo) := do
+  if !f.closureJoin || flatClosure f then return none
+  if ← f.recordedFlat then return none
+  unless ← closureMoved f do return none
+  let .ok usage ← f.usage | return none
+  let (joined, departed) := joinSets f usage
+  return some {joined := (f.closure.filter (joined.contains ·.name)).map (·.name), departed}
+
 /--
 Decides a stale module from its facts: `keep` if nothing the module used changed meaning since Lean wrote its `.usage`,
 and `compile` with the site and reason of the first refusal otherwise. The checks, in order:
@@ -719,7 +934,11 @@ and `compile` with the site and reason of the first refusal otherwise. The check
   (`sealBreach?`, over the edges the caller gives);
 - the caller's `binding` and `modsys` checks;
 - its closure is checked the way the last compile's was (`flatClosure` against `Facts.recordedFlat`), and for a
-  composed one its import closure is the recorded one (`currentClosure` against `Facts.recordedClosure`);
+  composed one its import closure is the recorded one (`currentClosure` against `Facts.recordedClosure`), or, with the
+  closure join (LINUX-4034, the key `closure-join`, `Facts.closureJoin`), a closure that moved (`closureMoved`) keeps
+  the compiler tables and toolchain modules of the last compile (`joinGate?`), and the modules that joined or left it
+  give no answer a read of the `.usage` names no provider of (`joinContributions?`): every check below then asks its
+  question again over the closure now, and a row that names a departed module refuses (`departedAware`);
 - its `.usage` (the caller's `usage`) is complete (`noskip`), its compile named no reader past the seal, and it covers
   the closure (`uncoveredModule?`);
 - every workspace `extra` module is recorded, current, and unchanged (`Facts.extraOlean`, `moduleDigest`);
@@ -751,17 +970,26 @@ public def decide (f : Facts m) : m Decision := do
   unless flat == flatClosure f do
     return .compile {rule := "flat-changed"}
       "an import changed between a `module` file and a plain one, so its closure is checked another way"
+  -- The closure join (LINUX-4034): for a composed closure, a closure that changed is no refusal; the decision asks
+  -- its recorded questions again over the closure now, and checks what no `.usage` records (`joinContributions?`)
+  let join := f.closureJoin && !flat
+  let mut moved := false
   unless flat do
-    -- one site and reason whichever check finds it: the shortcut (`closureChangedFast`) may find a direct import with
-    -- no record where the fold (`currentClosure`) finds one whose closure changed, or the reverse, and a caller that
-    -- does not take the shortcut must decide the same
-    let closureSite : m RefusalSite := do
-      let (cause, tables?) ← closureCause f
-      return {rule := "closure-changed", cause? := some cause, tables? := tables?}
-    if ← f.closureChangedFast then return .compile (← closureSite) closureChanged
-    f.prefetch f.directModules
-    let some closure ← currentClosure f | return .compile (← closureSite) closureChanged
-    unless closure == (← f.recordedClosure) do return .compile (← closureSite) closureChanged
+    if join then
+      moved ← closureMoved f
+      if moved then
+        if let some d ← joinGate? f then return d
+    else
+      -- one site and reason whichever check finds it: the shortcut (`closureChangedFast`) may find a direct import
+      -- with no record where the fold (`currentClosure`) finds one whose closure changed, or the reverse, and a caller
+      -- that does not take the shortcut must decide the same
+      let closureSite : m RefusalSite := do
+        let (cause, tables?) ← closureCause f
+        return {rule := "closure-changed", cause? := some cause, tables? := tables?}
+      if ← f.closureChangedFast then return .compile (← closureSite) closureChanged
+      f.prefetch f.directModules
+      let some closure ← currentClosure f | return .compile (← closureSite) closureChanged
+      unless closure == (← f.recordedClosure) do return .compile (← closureSite) closureChanged
   let usage ← match ← f.usage with
     | .ok usage => pure usage
     | .error (site, why) => return .compile site why
@@ -772,7 +1000,13 @@ public def decide (f : Facts m) : m Decision := do
   unless usage.sealedReads.isEmpty do
     return .compile {rule := "sealed-reads"} <|
       s!"its compile read imported data past the seal ({sealedReadsText usage.sealedReads})"
-  if let some mm := uncoveredModule? usage f.closure flat then
+  let (joined, departed) := if moved then joinSets f usage else ({}, #[])
+  if moved then
+    if let some d ← joinContributions? f usage joined departed then return d
+  -- a departed module is no module of the closure, also when it left the workspace too (which `kind` cannot tell from a
+  -- toolchain module): every row that names it refuses (`left-closure`)
+  let f := departedAware f departed
+  if let some mm := uncoveredModule? usage f.closure flat joined then
     return .compile {rule := "uncovered-closure", module? := mm} <|
       s!"a module of its closure had no usage digests when it was compiled ({mm})"
   for mm in usage.extra do
@@ -802,12 +1036,14 @@ public def decide (f : Facts m) : m Decision := do
       return .compile {rule := "closure-changed", check? := "flat"} <|
         s!"its import closure changed, so a name it looked up, used or referred to may resolve elsewhere ({why})"
   else
-    unless ← edgesCurrent f do
-      return .compile {rule := "closure-edge"} "an import's closure changed after a module of its closure was compiled"
+    -- with the join, `closureMoved` asked for the edges, and a stale edge is no refusal
+    unless join do
+      unless ← edgesCurrent f do
+        return .compile {rule := "closure-edge"} "an import's closure changed after a module of its closure was compiled"
     if let some why ← flatMismatch? f usage true then
       return .compile {rule := "closure-edge", check? := "flat"} <|
         s!"a `module` file of its closure changed after a module of its closure was compiled ({why})"
-  let some changed ← resolvedChanges? f usage flat
+  let some changed ← resolvedChanges? f usage flat joined
     | return .compile
         {rule := "resolved-changed", construct? := constructsOf usage.wholeConstructs "resolved-all",
          cause? := if usage.resolvedAll then some ModuleUsage.WholeCause.notKeyed.name else none}
@@ -898,7 +1134,18 @@ public def decide (f : Facts m) : m Decision := do
     let scopeRows := ModuleUsage.addKeyedRows current (·.extScopes) (fun (e, n, d) => ((e, n), d)) <|
       usage.readScopes.foldl (fun rows (ext, ns, _) => rows.insert (ext, ns) #[]) {}
     for (ext, ns, recorded) in usage.readScopes do
-      unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
+      let rows := scopeRows.getD (ext, ns) #[]
+      unless (digest rows).vouchedEq recorded do
+        -- The closure join (LINUX-4034): a read of namespace `ns` (`Environment.isNamespace`, `registerNamespace`) asks
+        -- whether the closure has it, which a toolchain module or a workspace module answers. A non-module file's
+        -- imports are all private, so the answer is that alone: when a workspace module had a row and has one now, it
+        -- was and is `true`, whichever modules joined or left. Otherwise it compiles (`namespace-presence`): the record
+        -- does not say whether a toolchain module has `ns`.
+        if f.closureJoin && !f.isModule && ext == namespacesExtName then
+          if recorded != digest #[] && !rows.isEmpty then continue
+          return .compile
+              {rule := "read-scopes", extension? := ext, cause? := "namespace-presence", module? := rows[0]?.map (·.1)}
+            s!"its closure gained or lost the last workspace module that has namespace {ns}, which it read"
         return .compile {rule := "read-scopes", extension? := ext, cause? := ModuleUsage.WholeCause.notKeyed.name}
           s!"the {ext} entries of namespace {ns} in its closure changed"
     -- why a key is read whole, if it is: the default set first, since a caller's set may hold the default set's keys too
@@ -1049,7 +1296,8 @@ public def decidePure (f : Facts Id) : Decision := decide f
 and each module whose record (`Facts.view`) or `extra` `.olean` (`Facts.extraOlean`) it asked for. Noting never forces a
 read: a fact `decide` did not ask for stays `notRead`. `kernelDisjoint` is the kernel facts (`Facts.modsysKernel` and
 `Facts.toolchainKernel`): `error` once one could not be read, else `ok` once one was. `recordedClosure` is the recorded
-closure and its parts (`Facts.recordedClosure`, `Facts.recordedClosureParts`), which one key gives. -/
+closure and its parts (`Facts.recordedClosure`, `Facts.recordedClosureParts`) and the closure join's record
+(`Facts.recordedJoin`), which one key gives. -/
 public structure FactReads where
   scalars : Array (String × String) := #["binding", "modsys", "closureChangedFast", "recordedClosure", "recordedFlat",
     "usage", "resolved", "importOrder", "kernelDisjoint"].map (·, "notRead")
@@ -1099,6 +1347,7 @@ public def Facts.recording (f : Facts m) (note : (FactReads → FactReads) → m
     recordedFlat := do let r ← f.recordedFlat; note (·.set "recordedFlat" "ok"); return r
     recordedClosureParts := do
       let r ← f.recordedClosureParts; note (·.set "recordedClosure" "ok"); return r
+    recordedJoin := do let r ← f.recordedJoin; note (·.set "recordedClosure" "ok"); return r
     usage := do let r ← f.usage; note (·.set "usage" (status r)); return r
     resolved := do
       let r ← f.resolved
@@ -1204,6 +1453,45 @@ def closureEdges (facts : UsageFacts) (store : BuildStore) (m : Name) : JobM (Ar
   let some mod ← findModule? m | return #[]
   return (← (← fetchFrom store mod.input).await).imports.map .ofModuleImport
 
+/-- Whether the closure join decides a changed closure in this build (LINUX-4034): no setting names the key
+`closure-join` (`usageKeysOff`, which holds the release's default set). A setting that does not parse fails the
+decision itself, so here it reads as on. -/
+public def closureJoinOn : BaseIO Bool := do
+  match ← usageKeysOff with
+  | .ok ks => return !ks.any (·.name == ModuleUsage.UsageKey.closureJoin.name)
+  | .error _ => return true
+
+/--
+The closure join's record of a compile of `mod` (`JoinRecord`, LINUX-4034), read now from the closure's current records
+and headers as a decision reads them (`Module.usageFacts`): the cross-module compiler tables of the closure's workspace
+modules in import order (`UsageDecide.joinTables`) and the toolchain roots of the headers
+(`UsageDecide.toolchainRootsOf`). `none` if a workspace module of the closure has no current record or no place in the
+import order. The build takes it before the compile and after, and the key keeps it only when the two agree
+(`Module.writeUsekey`'s `join?`): another workspace can rebuild a dependency while the module compiles.
+-/
+public def Module.joinRecord (mod : Module) (presetup : ModulePreSetup) (importArts : NameMap ImportArtifacts) :
+    JobM (Option JoinRecord) := do
+  let snap ← usageFactsSnapshot
+  let store ← getBuildStoreSnapshot
+  let hashes ← ContentHashes.new
+  let mut closure : Array UsageDecide.ClosureModule := Array.emptyWithCapacity importArts.size
+  for (m, arts) in importArts do
+    let workspace ← closureFindable snap m
+    let imports ← if workspace then closureEdges snap store m else pure #[]
+    closure := closure.push
+      { name := m, isModuleFile := arts.isModuleSystem, workspace, imports, level := ImportView.of arts }
+  let ws : NameSet := closure.foldl (fun s c => if c.workspace then s.insert c.name else s) {}
+  let mut rows := #[]
+  let mut placed : NameSet := {}
+  for m in (← (← mod.transImports.fetch).await).map (·.name) do
+    unless ws.contains m do continue
+    let some (_, imp) ← importUsage? hashes importArts m | return none
+    rows := rows.push (m, imp)
+    placed := placed.insert m
+  if closure.any (fun c => c.workspace && !placed.contains c.name) then return none
+  return some {tables := UsageDecide.joinTables rows,
+    roots := UsageDecide.toolchainRootsOf (presetup.directImports.map .ofModuleImport) closure}
+
 /--
 Lake's facts for a decision of `mod` (`UsageDecide.Facts`), read from `files` in `hashes`, the module's decision
 (`ContentHashes`): its `.usekey` (read by `binding`, which later facts take, and which binds it to the module's local
@@ -1272,6 +1560,7 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     recordedClosure := return (← getKey).closure
     recordedFlat := return (← getKey).flat
     recordedClosureParts := return (← getKey).directClosureParts?
+    recordedJoin := return (← getKey).join?
     usage := do
       let some (usage, _) ← readOwnUsage files.usage (expected? := (← getKey).usage)
         | return .error (usageRefusal mod.name)
@@ -1483,6 +1772,7 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     recordedClosure := pure (key?.elim default (·.closure))
     recordedFlat := pure (key?.elim false (·.flat))
     recordedClosureParts := pure (key?.bind (·.directClosureParts?))
+    recordedJoin := pure (key?.bind (·.join?))
     usage := pure (match key?, usage? with
       | none, _ => .error (unread "usage")
       | some _, none => .error (usageRefusal mod.name)
@@ -1535,6 +1825,7 @@ def UsageDecide.Facts.noteThrows (f : UsageDecide.Facts JobM)
     recordedClosure := scalar "recordedClosure" f.recordedClosure
     recordedFlat := scalar "recordedFlat" f.recordedFlat
     recordedClosureParts := scalar "recordedClosure" f.recordedClosureParts
+    recordedJoin := scalar "recordedClosure" f.recordedJoin
     usage := scalar "usage" f.usage
     view := fun mm => guard "views" (some mm) (fun r => {r with views := r.views.insert mm false}) (f.view mm)
     viewE := fun mm => guard "viewsE" (some mm) (fun r => {r with viewsE := r.viewsE.insert mm false}) (f.viewE mm)
@@ -1557,6 +1848,7 @@ structure FactMemo where
   recordedClosure? : Option ModuleUsage.Digest := none
   recordedFlat? : Option Bool := none
   recordedClosureParts? : Option (Option (ModuleUsage.Digest × Array ModuleUsage.Digest)) := none
+  recordedJoin? : Option (Option JoinRecord) := none
   usage? : Option (Except UsageDecide.Refusal UsageSidecar) := none
   views : NameMap (Option UsageImport) := {}
   viewsE : NameMap (Option UsageImport) := {}
@@ -1582,6 +1874,7 @@ def UsageDecide.Facts.memoize (f : UsageDecide.Facts JobM) (memo : IO.Ref FactMe
     recordedClosure := noting f.recordedClosure fun m r => {m with recordedClosure? := some r}
     recordedFlat := noting f.recordedFlat fun m r => {m with recordedFlat? := some r}
     recordedClosureParts := noting f.recordedClosureParts fun m r => {m with recordedClosureParts? := some r}
+    recordedJoin := noting f.recordedJoin fun m r => {m with recordedJoin? := some r}
     usage := noting f.usage fun m r => {m with usage? := some r}
     view := fun mm => noting (f.view mm) fun m r => {m with views := m.views.insert mm r}
     viewE := fun mm => noting (f.viewE mm) fun m r => {m with viewsE := m.viewsE.insert mm r}
@@ -1639,6 +1932,7 @@ def FactMemo.factsWith {n : Type → Type} [Monad n] (memo : FactMemo) (f : Usag
       let flat ← ask "recordedFlat" memo.recordedFlat? false
       pure (flat != (mode == .flipFlat))
     recordedClosureParts := ask "recordedClosureParts" memo.recordedClosureParts? none
+    recordedJoin := ask "recordedJoin" memo.recordedJoin? none
     usage := ask "usage" memo.usage? (.error (unread "usage"))
     view := fun mm => if mode == .dropViews then pure none else ask s!"view {mm}" (memo.views.find? mm) none
     viewE := fun mm => if mode == .dropViews then pure none else ask s!"viewE {mm}" (memo.viewsE.find? mm) none
@@ -1685,13 +1979,16 @@ another's messages or outputs. Every file is read in `hashes`, the module's deci
 notes what the decision read (`UsageDecide.FactReads`) and the fact whose read threw, if one did (`Facts.noteThrows`).
 With `replay? := some mode`, also returns the decision of `decidePure` from the answers the decision's facts gave
 (`FactMemo.facts`), with the questions that replay asked that the decision did not answer (`FactMemo.unrecorded`).
+With `reads?`, also returns the closure join's view of the decision (`UsageDecide.joinInfo`: the modules that joined
+and left a closure that moved), for its record.
 Counted in `BuildContext.usageCutoffInFlight` while it runs (`countedInFlight`).
 -/
 def Module.usageDecision (mod : Module) (presetup : ModulePreSetup)
     (importArts : NameMap ImportArtifacts) (hashes : ContentHashes) (log : Log) (files : UsageFiles := mod.usageFiles)
     (reads? : Option (IO.Ref UsageDecide.FactReads × IO.Ref (Option FailedRead)) := none)
     (replay? : Option ReplayMode := none) :
-    JobM (UsageDecide.Decision × Option (UsageDecide.Decision × Array String)) := countedInFlight do
+    JobM (UsageDecide.Decision × Option (UsageDecide.Decision × Array String) × Option UsageDecide.JoinInfo) :=
+    countedInFlight do
   let facts ← mod.usageFacts presetup importArts hashes log files
   let memo ← IO.mkRef ({} : FactMemo)
   let asked := if replay?.isSome then facts.memoize memo else facts
@@ -1703,7 +2000,8 @@ def Module.usageDecision (mod : Module) (presetup : ModulePreSetup)
   let replayed? ← replay?.mapM fun mode => do
     let m ← memo.get
     return (UsageDecide.decidePure (m.facts facts mode), m.unrecorded facts mode)
-  return (decision, replayed?)
+  let join? ← if reads?.isSome then UsageDecide.joinInfo facts else pure none
+  return (decision, replayed?, join?)
 
 /--
 A usage-cutoff decision record (`LAKE_USAGE_DECISIONS`), one JSON object per line: its format version
@@ -1728,8 +2026,13 @@ none). 4 adds the refusal site's `recorders` (the body-read recorders that were 
 as a kind can hold a comma; no released toolchain wrote 4 with `construct` as one comma-joined string. 5 adds the
 refusal site's `query` (the query of a read-tree site, `treeChangeSite`) and `key` (the key switched off, for a
 `key-off` or `default-off` cause), and the causes `tree-selection` and `tree-visited` (the part of a read-tree digest
-that changed) and `tree-unvouched` (a module whose selected entries are unvouched, which never keeps the read). -/
-public def DecisionRecord.formatVersion : Nat := 5
+that changed) and `tree-unvouched` (a module whose selected entries are unvouched, which never keeps the read). 6 adds
+the closure join (LINUX-4034, the key `closure-join`): the attempt's `keepCause` (`closure-join` for a keep after the
+import closure moved, else null) and `join` (`{"joined": [...], "departed": [...]}`, the modules that joined and left a
+closure that moved, name component arrays, else null), the rule `closure-join` with the causes `unrecorded`,
+`toolchain`, `tables` and `spec-order`, the cause `namespace-presence` of `read-scopes`, `map-entry` of
+`read-decl-entry`, and `joined` and `departed` of `resolved-changed`. -/
+public def DecisionRecord.formatVersion : Nat := 6
 
 /-- The kinds of decision record. -/
 public def DecisionRecord.kinds : Array String := #["attempt", "noVerdict", "keepRejected", "mode", "terminal"]
@@ -1803,14 +2106,21 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
   let failed ← IO.mkRef (none : Option FailedRead)
   -- the verdict's time, from its start to its decision, on the monotonic clock (`verdictNs`)
   let start ← IO.monoNanosNow
-  let attempt (cls : String) (site reason : Json) : JobM Unit := do
+  let attempt (cls : String) (site reason : Json) (join? : Option UsageDecide.JoinInfo) : JobM Unit := do
     let ns := (← IO.monoNanosNow) - start
+    let names (xs : Array Name) : Json := .arr (xs.map ModuleUsage.nameToJson)
+    -- the closure join (LINUX-4034): why a keep was made, and the modules that joined and left a closure that moved
+    let keepCause : Json := if cls == "keep" && join?.isSome then toJson "closure-join" else .null
+    let joinJson : Json := match join? with
+      | some j => Json.mkObj [("joined", names j.joined), ("departed", names j.departed)]
+      | none => .null
     mod.recordDecision "attempt" [("candidate", decisionCandidateJson entry?), ("decision", toJson cls),
-      ("site", site), ("reason", reason), ("facts", (← reads.get).toJson), ("verdictNs", toJson ns)]
+      ("site", site), ("reason", reason), ("facts", (← reads.get).toJson), ("verdictNs", toJson ns),
+      ("keepCause", keepCause), ("join", joinJson)]
   let replay? ← decideReplay?
   let eagerMode? ← decideEager?
   if eagerMode? == some .poisonCache then poisonUsekeyParse files.usekey
-  let (decision, replayed?) ← id do
+  let (decision, replayed?, join?) ← id do
     try
       mod.usageDecision presetup importArts hashes log files
         (reads? := if recording then some (reads, failed) else none) (replay? := replay?)
@@ -1822,12 +2132,12 @@ public def Module.usageVerdict (mod : Module) (presetup : ModulePreSetup)
         let what := match failed? with
           | some (fact, _) => s!"its fact {fact}"
           | none => "its facts"
-        attempt "compile" (toJson site) (toJson s!"reading {what} failed")
+        attempt "compile" (toJson site) (toJson s!"reading {what} failed") none
       throw e
   if recording then
     match decision with
-    | .keep => attempt "keep" .null .null
-    | .compile site reason => attempt "compile" (toJson site) (toJson reason)
+    | .keep => attempt "keep" .null .null join?
+    | .compile site reason => attempt "compile" (toJson site) (toJson reason) join?
   let text : UsageDecide.Decision → String
     | .keep => "keep"
     | .compile site reason => s!"compile at {site.rule}: {reason}"

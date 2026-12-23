@@ -987,6 +987,12 @@ public structure UsageImport extends ModuleUsage.OwnReadDigests where
   table : ModuleUsage.Digest
   /-- The module's closure parts (`UsageSidecar.closureParts`), if its record gives them (LINUX-4034). -/
   closureParts? : Option (ModuleUsage.Digest × Array ModuleUsage.Digest) := none
+  /-- The `table` a module whose cross-module tables hold only its derived constants of another module's base would
+  have (`Lean.ModuleUsage.derivedOnlyTableDigest` of `provides` and `own`), computed once per parse as `providedIds`
+  is: the closure join leaves a module whose `table` is this one out of the tables it compares
+  (`UsageDecide.joinTables`). -/
+  derivedOnlyTable : Thunk ModuleUsage.Digest :=
+    .mk fun _ => ModuleUsage.derivedOnlyTableDigest provides.1 own.find?
   deriving TypeName
 
 /-- Reads the fields an importer checks from a view in a `.usekey` (`UsekeySidecar.importer`, `importerE?`). Its names share their prefixes (`intern`): the build keeps the
@@ -1110,6 +1116,25 @@ compile's usage records with another compile's messages, which a keep replays (`
 public def logDigest (log : Log) : ModuleUsage.Digest :=
   ModuleUsage.Digest.ofBytes (toJson (log.filter (·.level ≥ .info))).compress.toUTF8
 
+/-- What the closure join (LINUX-4034, the key `closure-join`) checks of a changed closure that no `.usage` records,
+as Lake saw it for a compile (`Module.joinRecord`), taken before the compile and again after it, and kept in the
+module's `.usekey` (`UsekeySidecar.join?`) only when the two agree: `tables`, the cross-module compiler tables of the
+closure (`UsageDecide.joinTables`), and `roots`, the toolchain modules the headers of the module and of the workspace
+modules of its closure name (`UsageDecide.toolchainRootsOf`, sorted by `Name.quickLt`), whose closure in the fixed
+toolchain is the toolchain part of the import closure. -/
+public structure JoinRecord where
+  tables : ModuleUsage.Digest
+  roots : Array Name
+  deriving BEq, Inhabited, Repr
+
+public instance : ToJson JoinRecord where
+  toJson r := Json.mkObj [("roots", Json.arr (r.roots.map ModuleUsage.nameToJson)), ("tables", toJson r.tables)]
+
+public instance : FromJson JoinRecord where
+  fromJson? j := do
+    let roots ← j.getObjValAs? (Array SidecarName) "roots"
+    return {tables := ← j.getObjValAs? ModuleUsage.Digest "tables", roots := roots.map (·.name)}
+
 /-- A module's `.usekey` sidecar: what Lake saw of the module's build when Lean wrote its `.usage`, and the parts of
 that `.usage` its importers read. -/
 structure UsekeySidecar where
@@ -1150,6 +1175,10 @@ structure UsekeySidecar where
   input? : Option Hash := none
   /-- `logDigest` of the log of the compile that wrote the key (`log`): the messages its trace replays. -/
   log : ModuleUsage.Digest
+  /-- The closure join's record of the compile (`JoinRecord`), written with the key `closure-join` on and only when the
+  closure did not change while the module compiled; `none` otherwise, and then a decision whose closure changed
+  compiles (`closure-join`, cause `unrecorded`). An optional field: a key without it has the bytes it had before. -/
+  join? : Option JoinRecord := none
   deriving TypeName
 
 instance : FromJson UsekeySidecar where
@@ -1173,12 +1202,13 @@ instance : FromJson UsekeySidecar where
       parts? := do return (← server?, ← private?)
       input? := (j.getObjValAs? Hash "input").toOption
       log := ← j.getObjValAs? ModuleUsage.Digest "log"
+      join? := (j.getObjValAs? JoinRecord "join").toOption
     }
 
 /-- The keys of a `.usekey` (`Module.writeUsekey`), each of which `FromJson UsekeySidecar` reads, or
 `parseUsageSidecar` (`version`). -/
 def usekeyKeys : Array String := #["closure", "directClosureParts", "extra", "flat", "importer", "importerE", "input",
-  "local", "log", "modsys", "olean", "pins", "private", "server", "usage", "version"]
+  "join", "local", "log", "modsys", "olean", "pins", "private", "server", "usage", "version"]
 
 instance : UsageRecordKeys UsekeySidecar where
   known j := onlyKeys usekeyKeys j && (j.getObjVal? "importer").toOption.all (onlyKeys importerKeys) &&
@@ -2739,7 +2769,7 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     (usageFile : FilePath) (log : JobM Log)
     (oleanDigest? : Option ModuleUsage.Digest := none) (inputHash? : Option Hash := none)
     (usageArt? : Option Hash := none) (usageBytes? : Option ByteArray := none)
-    (outputFile : FilePath → FilePath := id) :
+    (outputFile : FilePath → FilePath := id) (closureJoin : Bool := false) (join? : Option JoinRecord := none) :
     JobM (Option ByteArray) := countedInFlight do
   let some stamp := presetup.srcStamp?
     | refuseUsekey mod "its source has no identity stamp from before it was hashed"
@@ -2767,7 +2797,17 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     return ← refuseUsekey mod s!"{m}, of its closure, has no usage key that binds its records to its .olean"
   if let some why ← usage.flatClosureMismatch? hashes importArts (moduleFilesOnly := !flat) then
     return ← refuseUsekey mod s!"flat closure check: {why}"
+  -- With the closure join (`closureJoin`), the key's `closure` folds the closures the compile imported, as Lean computed
+  -- them from the `.olean` files it read (`importedClosures`): a direct import that a decision kept by the join keeps
+  -- the record of its last compile, whose `closure` then names that compile's closure, not the one this compile read.
+  -- The closure digests are then only the decision's fast path; what the compile read of the closure is checked by the
+  -- reads its `.usage` records and by `join?`, taken before the compile and after it (`Module.joinRecord`).
   let some closure ← if flat then closureHash hashes presetup importArts
+      else if closureJoin then do
+        readImports hashes importArts (directModules presetup)
+        foldClosureHash presetup fun m => do
+          let some _ ← importUsage? hashes importArts m | return none
+          return usage.importedClosures.find? m
       else closureHash hashes presetup importArts (importedClosures? := some usage.importedClosures)
     | refuseUsekey mod "a direct import's closure is not the one it compiled against"
   let mut extra := #[]
@@ -2806,7 +2846,8 @@ public def Module.writeUsekey (mod : Module) (presetup : ModulePreSetup)
     for m in directs do
       if let some (_, imp) ← importUsage? hashes importArts m then views := views.insert m imp
     pure ((UsageDecide.directClosureParts directs views.find?).map fun p => ("directClosureParts", toJson p)).toList
-  let fields := fields ++ parts ++ exported ++ directParts ++ [("log", toJson (logDigest (← log)))]
+  let joinField := if flat then [] else (join?.map fun j => ("join", toJson j)).toList
+  let fields := fields ++ parts ++ exported ++ directParts ++ joinField ++ [("log", toJson (logDigest (← log)))]
   let key := Json.mkObj <| fields ++ (inputHash?.map fun h => ("input", toJson h.hex)).toList
   if let some art := usageArt? then
     -- a few entries at most: `Module.indexUsage` takes each one after the module's build, unless the build fails or
