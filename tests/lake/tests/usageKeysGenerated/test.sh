@@ -80,8 +80,66 @@ run_index() {
   fi
 }
 
+# The class fallback after a miss of the writer's own check (gen_inst), in a real compile: a module whose instance
+# lookups the check finds uncovered falls back to the classes it looked up (`IndexedExtension.classReads`), so its
+# record holds each such class's `readInstances` row and no keyed read of the instance table, and a change to the
+# missed instance compiles it again. B looks up `C Bool` (which does not return `instCNat`), and in variant `miss` also
+# reports (`Lean.noteTreeReturned`) that the instance table returned `T.A`'s `instCNat`, an instance of `C` that none of
+# its queries selects: what a retrieval leaves when the rule misses an entry it returned. A then raises `instCNat`'s
+# priority. Variant `keyed`, the control, makes no report: B reads the table by key, and the same change keeps it.
+fallback_a() { # PRIORITY
+  printf 'class C (α : Type) where\n  v : Nat\ninstance instCBool : C Bool := ⟨1⟩\n' > T/A.lean
+  printf 'instance (priority := %s) instCNat : C Nat := ⟨2⟩\n' "$1" >> T/A.lean
+}
+# fallback_record VARIANT: B's usage record's `uncovered`, its `readInstances` classes and whether it reads the instance
+# table by key, as `NAME=VALUE` words
+fallback_record() {
+  usepack_part "work/fallback/$1/.lake/build/lib/lean/T/B.usepack" u | python3 -c '
+import json, sys
+u = json.load(sys.stdin)
+ext = ["Lean", "Meta", "instanceExtension"]
+print("uncovered=" + json.dumps(u["uncovered"], separators=(",", ":")))
+print("readInstances=" + json.dumps(sorted(".".join(map(str, r[0])) for r in u["readInstances"]), separators=(",", ":")))
+print("keyedRead=" + str(any(r[0] == ext for r in u["readTrees"])).lower())'
+}
+inst_fallback() {
+  local v line rec ok=1
+  # the Lake cache in the test directory, never the system cache (as the usage-cutoff harness sets it)
+  export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
+  for v in miss keyed; do
+    mkdir -p "work/fallback/$v/T"
+    line='#eval (0 : Nat)'
+    [ $v = miss ] && line='#eval Lean.noteTreeReturned (Lean.usageTreeId (Lean.usageTreeTag `Lean.Meta.instanceExtension) 0) `instCNat (0 : Nat)'
+    ( cd "work/fallback/$v" &&
+      printf 'name = "test"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nroots = ["T.A", "T.B"]\n' > lakefile.toml &&
+      fallback_a low &&
+      printf 'import Lean\nimport T.A\ndef b : Nat := (inferInstance : C Bool).v\n%s\n' "$line" > T/B.lean &&
+      LAKE_USAGE_CUTOFF=1 "$LAKE" build -v > ../$v.0.log 2>&1 ) || { echo "FAILURE: gen_inst: fallback $v: state 0 does not build"; cat "work/fallback/$v.0.log"; ok=0; continue; }
+    rec=$(fallback_record $v) || {
+      echo "FAILURE: gen_inst: fallback $v: no usage record for T.B"; tail -n 20 "work/fallback/$v.0.log"; ok=0; continue; }
+    echo "fallback $v: B's record: $(tr '\n' ' ' <<< "$rec")"
+    ( cd "work/fallback/$v" && fallback_a high &&
+      LAKE_USAGE_CUTOFF=1 LAKE_USAGE_CUTOFF_TRACE=1 "$LAKE" build -v > ../$v.1.log 2>&1 ) || { echo "FAILURE: gen_inst: fallback $v: state 1 does not build"; ok=0; continue; }
+    echo "fallback $v: $(grep -E 'usage cutoff: decision T\.B: |(Built|Replayed) T\.B( |$)' "work/fallback/$v.1.log" | tr '\n' ' ')"
+    if [ $v = miss ]; then
+      grep -qxF 'uncovered=[["inst",["T","A"],["Lean","Meta","instanceExtension"],0]]' <<< "$rec" &&
+        grep -qE '^readInstances=.*"C"' <<< "$rec" && grep -qxF 'keyedRead=false' <<< "$rec" ||
+        { echo "FAILURE: gen_inst: fallback miss: B's record does not name the miss and hold C's class read alone"; ok=0; }
+      grep -qF 'usage cutoff: decision T.B: compile: the instances of C in its closure changed' "work/fallback/$v.1.log" &&
+        grep -qE 'Built T\.B( |$)' "work/fallback/$v.1.log" ||
+        { echo "FAILURE: gen_inst: fallback miss: the change to the missed instance did not compile B by its class read"; ok=0; }
+    else
+      grep -qxF 'uncovered=[]' <<< "$rec" && grep -qxF 'keyedRead=true' <<< "$rec" ||
+        { echo "FAILURE: gen_inst: fallback keyed: B's record is not a keyed read"; ok=0; }
+      grep -qE 'Replayed T\.B( |$)' "work/fallback/$v.1.log" ||
+        { echo "FAILURE: gen_inst: fallback keyed: the change to an instance B's queries do not select compiled B"; ok=0; }
+    fi
+  done
+  if [ $ok = 0 ] && [[ " ${failed[*]} " != *" gen_inst "* ]]; then failed+=(gen_inst); fi
+}
+
 case_on gen_simp && run_index gen_simp simp
-case_on gen_inst && run_index gen_inst inst
+case_on gen_inst && { run_index gen_inst inst; inst_fallback; }
 case_on gen_grind && run_index gen_grind grind
 
 # a CASES list that names none of the cases has checked nothing
