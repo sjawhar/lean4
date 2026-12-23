@@ -4274,7 +4274,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
         (some presetup.localTrace.hash) (remote? := data.remote?)
       removeFileIfExists (mod.traceFile.addExtension "nobuild")
     return .ok arts
-  let kept? : Except String ModuleOutputArtifacts ← if !(← getNoBuild) then mod.withPublicationLock keep else
+  let kept? : Except String ModuleOutputArtifacts ← if !(← getNoBuild) || (← pure true) then mod.withPublicationLock keep else
     match ← mod.lockPublicationIfAny? with
     | some h => try keep finally discard <| h.unlock.toBaseIO
     | none =>
