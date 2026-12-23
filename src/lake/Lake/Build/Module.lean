@@ -1809,17 +1809,27 @@ def Module.missingRecordedOutputs (mod : Module) (record : RemoteExec.Record) (e
     .yield (acc.push (output, file, descrs?.bind (·.find? ext)))
 
 /-- Checks each fetched file of `files` against its record's digest and its descriptor's Lake hash before its bytes
-can be saved under an artifact-cache name; removes each that does not match, with an error. Whether all matched. -/
+can be saved under an artifact-cache name; removes each that does not match, with an error. Whether all matched.
+
+A command that builds also removes the module's trace on a mismatch: the trace keeps the descriptor's hash, so every
+later build would fetch the same bytes and fail the same way, where without it the next build sends the module again
+and takes the hash of the bytes. A reader and `--no-build` write nothing (`getNoBuild`), so they keep the trace. -/
 def Module.saveFetchedOutputs (mod : Module)
     (files : Array (RemoteExec.RecordOutput × FilePath × Option ArtifactDescr)) : JobM Bool := do
   let cache? ← if (← mod.pkg.isArtifactCacheWritable) then some <$> getLakeCache else pure none
+  let removeTrace := !(← getNoBuild)
   let mut matched := true
   for (o, file, descr?) in files do
     let some descr := descr? | continue
     if (← saveMaterializedArtifact cache? o file descr) then continue
     removeFileIfExists file
     clearFileHash file
-    logError s!"{file}: the build service's bytes do not match the digest or hash recorded for {mod.name}"
+    if removeTrace then
+      removeFileIfExists mod.traceFile
+      logError s!"{file}: the build service's bytes do not match the digest or hash recorded for {mod.name}; \
+        its trace is removed, so that the next build rebuilds it"
+    else
+      logError s!"{file}: the build service's bytes do not match the digest or hash recorded for {mod.name}"
     matched := false
   return matched
 
