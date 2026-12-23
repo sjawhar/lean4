@@ -1,5 +1,5 @@
 # The `lines` group of test.sh, which sources it: the rows of the log line's table (LAKE_REMOTE_EXEC_LOG),
-# L1-L36 with L4b, L5b, L5c, L5d, L5e, L5f, L5g, L5h and L9b, but L8 (remoteExecToolchainMismatch) and L29
+# L1-L36 with L4b, L5b, L5c, L5d, L5e, L5f, L5g, L5h, L5i and L9b, but L8 (remoteExecToolchainMismatch) and L29
 # (remoteExecSourceRace). Each row builds in directories of its own under $WORK/lines, and each build writes
 # its lines to a log of its own, which `lines_check.py` checks: one `lean` line for each module of the build,
 # every field with its type, and the row's own rules. L2, L3 and L4 build on L1's tree, Lake cache and
@@ -130,26 +130,33 @@ row_L5d() (
 )
 
 # L5i: L5d's fallback build, whose five read records are one Lake cache entry; then a service build of Rx.B alone after
-# an edit of it runs Rx.B on the service, which promotes its import Rx.A (a local compile has no service record), and
-# the promotion writes Rx.A's record anew, the service compile's (`Module.serviceReads`), as a new file: the entry is
-# read-only, so a write in place would fail the build (the removal control of the writers' unlink). The service's
-# record has the fallback's bytes, a known empty record, so the cache links it to the same entry again: Rx.M's record, which the build does not touch (Rx.B does not import it), and the
-# entry keep the fallback's record, and are still one file
+# an edit of it runs Rx.B on the service, which first promotes its import Rx.A (a local compile has no service record):
+# the fake runs Rx.A too, and Rx.A's line is its job's (a promotion writes none). The promotion writes Rx.A's record
+# anew, the service compile's (`Module.serviceReads`), as a new file: Rx.A's record is a link to the shared read-only
+# entry, so a write through it would fail the build, or past the mode change the entry and Rx.M's record. An honest
+# service record of Rx.A has the fallback's bytes, which such a write leaves as they were, so the service leaves it out
+# (FAKE_READS_TARGET, as a bridge that drops `--reads`) and the promotion writes the unknown record: Rx.A's record is a
+# file of its own with those bytes, and Rx.M's record, which the build does not touch (Rx.B does not import it), and
+# the entry keep the fallback's record, and are still one file
 row_L5i() (
   enter L5i
   export LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   log_to L5i-local
   FAKE_UNREACHABLE=1 test_run build Rx
-  local lib=.lake/build/lib/lean entry
+  local lib=.lake/build/lib/lean entry skip
   entry=$(find "$LAKE_CACHE_DIR/artifacts" -name '*.reads.json' -samefile "$lib/Rx/M.reads.json" -print -quit)
   test_exp -n "$entry"
   test_exp "$lib/Rx/A.reads.json" -ef "$entry"
   cp "$entry" "$LW/L5i.record"
   printf '\ndef b2 := b + 1\n' >> Rx/B.lean
   log_to L5i
-  test_run build Rx.B
-  # Rx.A's line is its promotion's
+  skip=$(log_lines)
+  FAKE_READS_TARGET=Rx.A:missing test_run build Rx.B
   lines L5i --modules Rx.A,Rx.B --expect 'Rx.B:result=executed'
+  # Rx.A's promotion ran on the service, and wrote the unknown record as a file of its own
+  test_cmd_eq "Rx.A Rx.B" run_targets "$skip"
+  test_cmd grep -qF '"known":false' "$lib/Rx/A.reads.json"
+  test_exp ! "$lib/Rx/A.reads.json" -ef "$entry"
   # Rx.M's record and the entry hold the fallback's record, unchanged, and are still one file
   test_cmd cmp "$LW/L5i.record" "$entry"
   test_cmd cmp "$LW/L5i.record" "$lib/Rx/M.reads.json"
