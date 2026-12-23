@@ -126,30 +126,45 @@ test_cmd cmp input.txt "cache1/artifacts/$TEXT_ENTRY"
 # first, else `lake` (`../resident-pid.sh`), and the build's own log line must name it. The section
 # has private and pod directories of its own (`resident_setup`), so that no other test's `lake`
 # retires that process before the build. The cache is emptied after that `--no-build`, so that the
-# build below writes the entry into an empty cache, as without the resident process.
+# build below writes the entry into an empty cache, as without the resident process. The process may
+# not exit at the pod's memory share between the two builds (`LAKE_RESIDENT_MEMORY_SHARE=100`), which
+# a loaded machine can reach. A handover to a new process before the load is the one way the build
+# may then run in another process: that attempt did not collide, and the section starts again, three
+# times at most; any other new process fails the test with the build's line and the old one's state.
 (
   source ../../resident-lib.sh
   resident_setup
-  mkdir -p cache4/artifacts
-  mark=$(log_mark)
-  (LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out --no-build) > warm.out 2>&1 &
-  warm=$!
-  wait $warm || true
-  builder=$(../../resident-pid.sh "$warm" "$mark")
-  rm -rf cache4 && mkdir -p cache4/artifacts
-  mark=$(log_mark)
-  (sleep 2; LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out) > planted.out 2>&1 &
-  pid=$!
-  [ "$builder" != "$warm" ] || builder=$pid
-  PLANTED="cache4/artifacts/$TEXT_ENTRY.$builder.0.tmp"
-  echo planted > "$PLANTED"
-  echo "\$ (sleep 2; lake build out) & # pid $pid, Lake $builder, with $PLANTED"
-  rc=0
-  wait $pid || rc=$?
-  cat planted.out
-  ran=$(../../resident-pid.sh "$pid" "$mark")
+  export LAKE_RESIDENT_MEMORY_SHARE=100 LAKE_RESIDENT_IDLE_LOG="$PWD/planted-idle.log"
+  for attempt in 1 2 3; do
+    rm -rf cache4 && mkdir -p cache4/artifacts
+    mark=$(log_mark)
+    (LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out --no-build) > warm.out 2>&1 &
+    warm=$!
+    wait $warm || true
+    builder=$(../../resident-pid.sh "$warm" "$mark")
+    rm -rf cache4 && mkdir -p cache4/artifacts
+    mark=$(log_mark)
+    (sleep 2; LAKE_CACHE_DIR="$PWD/cache4" exec "$LAKE" build out) > planted.out 2>&1 &
+    pid=$!
+    [ "$builder" != "$warm" ] || builder=$pid
+    PLANTED="cache4/artifacts/$TEXT_ENTRY.$builder.0.tmp"
+    echo planted > "$PLANTED"
+    echo "\$ (sleep 2; lake build out) & # attempt $attempt, pid $pid, Lake $builder, with $PLANTED"
+    rc=0
+    wait $pid || rc=$?
+    cat planted.out
+    ran=$(../../resident-pid.sh "$pid" "$mark")
+    [ "$ran" != "$builder" ] || break
+    line=$(tail -c +$((mark + 1)) "$(resident_log)" | jq -c --argjson p "$pid" 'select(.clientPid == $p)')
+    why="the build ran in Lake process $ran, not the planted name's $builder (alive: $(kill -0 "$builder" \
+      2>/dev/null && echo yes || echo no)); its line: $line; exit decisions: $(cat planted-idle.log \
+      2>/dev/null || true)"
+    jq -se 'any(.[]; .handover == "configImport")' <<<"$line" >/dev/null ||
+      fail "attempt $attempt: $why, with no handover"
+    echo "attempt $attempt: $why, after a handover"
+  done
   [ "$ran" = "$builder" ] ||
-    fail "the build ran in another Lake process than the planted name's: $ran, not $builder"
+    fail "the build ran in another Lake process than the planted name's after a handover in each of 3 attempts"
   test_exp $rc = 0
   test_cmd grep -qx planted "$PLANTED"
   test_cmd cmp input.txt "cache4/artifacts/$TEXT_ENTRY"
