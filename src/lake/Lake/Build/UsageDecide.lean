@@ -846,10 +846,10 @@ public def decide (f : Facts m) : m Decision := do
       unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
         return .compile {rule := "read-scopes", extension? := ext, cause? := ModuleUsage.WholeCause.notKeyed.name}
           s!"the {ext} entries of namespace {ns} in its closure changed"
-    -- why a key is read whole, if it is: the caller's set first, then the default set
+    -- why a key is read whole, if it is: the default set first, since a caller's set may hold the default set's keys too
     let offCause (k : ModuleUsage.UsageKey) : Option ModuleUsage.WholeCause :=
-      if f.keysOff.any (·.name == k.name) then some .keyOff
-      else if f.defaultOff.any (·.name == k.name) then some .defaultOff
+      if f.defaultOff.any (·.name == k.name) then some .defaultOff
+      else if f.keysOff.any (·.name == k.name) then some .keyOff
       else none
     let offNote : Option ModuleUsage.WholeCause → ModuleUsage.UsageKey → String
       | some .defaultOff, k => s!", and its key {k.name} is in the release's default set"
