@@ -3439,9 +3439,21 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str "restored")]
     for p in newFiles do
       nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str "restored")]
-    unless newMods.isEmpty && newFiles.isEmpty do
+    -- A module whose restored build differs from the baseline only in its message log, its other outputs the same,
+    -- is not a function of the sources in its messages alone: every proposal whose cone holds it is `invalid` (a
+    -- verdict that compared it means nothing), and the rest keep theirs. Any other difference refuses the run: the
+    -- workspace did not come back to the baseline
+    let (logOnly, fatal) := newMods.partition fun (_, ks) => ks.all (· == "log")
+    for (m, _) in logOnly do
+      let reason := s!"the message log of {m} differs between two builds of the same sources (the restored build)"
+      for r in holding m editedAll do
+        unless ((plainState[r]?).map (·.1)) == some "unverified" do
+          plainState := plainState.insert r ("invalid", reason)
+        unless ((replState[r]?).map (·.1)) == some "unverified" do
+          replState := replState.insert r ("invalid", reason)
+    unless fatal.isEmpty && newFiles.isEmpty do
       errors := errors.push { module? := none, reason := s!"the build without the proposals does not repeat after \
-        the rounds: {newMods.size} modules and {newFiles.size} other files differ from the first one" }
+        the rounds: {fatal.size} modules and {newFiles.size} other files differ from the first one" }
     -- Every file read once more: one that changed since the last snapshot was changed by no build `verify` ran, and
     -- nothing read before can be trusted. The test hook runs its command just before, as such a writer could
     if let some cmd ← IO.getEnv "USAGE_IMPORTS_TEST_BEFORE_FINAL_READ" then
