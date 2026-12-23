@@ -46,21 +46,62 @@ mkpkg() {
 ede() { printf 'def e%s : Nat := %s\n' "$2" "$2" >> "$1/P/E.lean"; }
 # stampof FILE -- the parts of FILE's stamp that a copy in place keeps: inode, size and modification time
 stampof() { stat -c '%d %i %s %.9Y' "$1"; }
-# rewrite_d DIR -- replace the bytes of DIR's `P/D.olean` in place with those of `alt`'s (`sharedValue := 3`, an
-# `.olean` of the same size), keeping its inode, size and modification time: only the status-change time shows the write
-rewrite_d() {
+# rewrite_m DIR -- replace the bytes of DIR's `P/M.olean` in place with those of `altm`'s (an `.olean` of the same
+# size), keeping its inode, size and modification time: only the status-change time shows the write
+rewrite_m() {
   local before
-  before=$(stampof "$1/$OUT/D.olean")
-  test_exp "$(stat -c %s "$1/$OUT/D.olean")" = "$(stat -c %s alt/$OUT/D.olean)"
-  test_cmd_fails cmp -s "$1/$OUT/D.olean" alt/$OUT/D.olean
-  cp -p "$1/$OUT/D.olean" d-old.olean
-  cat alt/$OUT/D.olean > "$1/$OUT/D.olean"
-  touch -r d-old.olean "$1/$OUT/D.olean"
-  test_exp "$(stampof "$1/$OUT/D.olean")" = "$before"
-  test_cmd cmp alt/$OUT/D.olean "$1/$OUT/D.olean"
+  before=$(stampof "$1/$OUT/M.olean")
+  test_exp "$(stat -c %s "$1/$OUT/M.olean")" = "$(stat -c %s altm/$OUT/M.olean)"
+  test_cmd_fails cmp -s "$1/$OUT/M.olean" altm/$OUT/M.olean
+  cp -p "$1/$OUT/M.olean" m-old.olean
+  cat altm/$OUT/M.olean > "$1/$OUT/M.olean"
+  touch -r m-old.olean "$1/$OUT/M.olean"
+  test_exp "$(stampof "$1/$OUT/M.olean")" = "$before"
+  test_cmd cmp altm/$OUT/M.olean "$1/$OUT/M.olean"
 }
-# mkalt -- `alt`, the package with `sharedValue := 3`, built: its `P/D.olean` is what `rewrite_d` writes
-mkalt() { mkpkg alt 3; test_run -d alt build P.D; }
+# mkaltm -- `altm`, the package whose `P.M` proves its theorem under another name of the same length, built: its
+# `P/M.olean` is what `rewrite_m` writes
+mkaltm() {
+  mkpkg altm
+  printf 'import P.D\nimport P.E\ntheorem held : sharedValue = 2 := rfl\n' > altm/P/M.lean
+  test_run -d altm build P.M
+}
+# logstamp DIR MOD -- the stamp that the last record of DIR's log holds for `P/MOD.olean`, as `stampnow` prints a
+# file's (a record: magic, the path's length, the path, then the stamp's fields, `DigestLog.encode`)
+logstamp() {
+  local p="P/$2.olean" at
+  local -a f
+  at=$({ grep -aboF "$p" "$1/$LOG" || true; } | tail -n 1 | cut -d: -f1)
+  [ -n "$at" ] || return 1
+  f=($(od -An -v -t u8 --endian=little -j $((at + ${#p})) -N 56 "$1/$LOG"))
+  printf '%s %s %s %s.%09d %s.%09d\n' "${f[0]}" "${f[1]}" "${f[2]}" "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]}"
+}
+# stampnow FILE -- FILE's device, inode, size, and modification and status-change times, to the nanosecond (`%y` and
+# `%z`, which print the nanoseconds as the kernel gives them; `%.9Y` can round them)
+stampnow() {
+  local -a s
+  s=($(stat -c '%d %i %s %Y %y %Z %z' "$1"))
+  echo "${s[0]} ${s[1]} ${s[2]} ${s[3]}.${s[5]##*.} ${s[7]}.${s[9]##*.}"
+}
+# reaches DIR MOD -- (premise) the last record of DIR's log for `P/MOD.olean` differs from the file's stamp only in its
+# status-change time: the next process's stamp check (`stampedDigestStamped`) alone keeps it from taking the record's
+# hash for the file's bytes. On a file system the log does not use, no record is written and no check is reached.
+reaches() {
+  local rec now
+  if [ $FINE = 0 ]; then echo "NOTE: no log on this file system: the stamp check is not reached"; return 0; fi
+  rec=$(logstamp "$1" "$2") || { echo "INVALID: $1/$LOG holds no record of P/$2.olean"; return 1; }
+  now=$(stampnow "$1/$OUT/$2.olean")
+  echo "record of P/$2.olean in $1/$LOG: $rec"
+  echo "stamp of P/$2.olean now: $now"
+  if [ "${rec% *}" != "${now% *}" ] || [ "${rec##* }" = "${now##* }" ]; then
+    echo "INVALID: the record differs from the file in more than its status-change time, or not at all: the next" \
+      "process does not reach the stamp check"
+    return 1
+  fi
+  echo "STAMP CHECK REACHED: the record of P/$2.olean differs from the file only in its status-change time"
+}
+# The reason of a decision for `P.M` that hashed `P/M.olean` and found other bytes than its key records
+OLEAN_REASON="usage cutoff: decision P.M: compile: its usage record describes another .olean"
 # replays_m DIR -- an unused edit to `P.E`; the build of `P.R` replays `P.M`
 replays_m() {
   ede "$1" "$2"
@@ -71,35 +112,38 @@ opened() { grep -E "open(at)?\(.*[\"/]$2\", O_RDONLY" "$1" || true; }
 # before_exec TRACE SRC -- the lines of TRACE before the first `execve` whose arguments name SRC
 before_exec() { awk -v s="$2" '/execve\(/ && index($0, s) { exit } { print }' "$1"; }
 
-# 1. A record of the log is never taken for other bytes than it was made from. A second process's check of `P.M`
-# hashes `P/D.olean` and records it. Then `P/D.olean` gets other bytes of the same size in place (those of
-# `sharedValue := 3`), with its modification time set back: inode, size and modification time are those of the record,
-# only the status-change time differs. A new process does not replay `P.D` on its trusted hash: it reads the file, finds
-# other bytes than `P.D`'s trace, and compiles `P.D` again from its source (Verification v44's fourth import-state
-# case), so `P.M` is decided against `P.D`'s own bytes, and its proof holds.
+# 1. A record of the log is never taken for other bytes than it was made from. A second process's decision for `P.M`
+# hashes `P/M.olean`, its own `.olean`, to bind its key, and records the hash. Then `P/M.olean` gets other bytes of the
+# same size in place (`altm`'s), with its modification time set back: device, inode, size and modification time are
+# those of the record, only the status-change time differs (`reaches`, on the log's bytes). A new process's decision
+# does not take the record's hash: it hashes the file, finds other bytes than its key records, and compiles `P.M` for
+# that reason. Its reason shows which hash it took: a keep would compile `P.M` too, as the keep's own check reads the
+# outputs (`Module.keepOutputs?`). The file is `P.M`'s own: an import's `.olean` rewritten in place is read by its own
+# module's outputs check, which compiles that module before an importer's decision asks the log (`outputsAtRest`).
 case1() {
-  mkalt
+  mkaltm
   mkpkg t
   test_run -d t build P.R
   # a hash is recorded only for a file whose status-change time lies in the past
   sleep 3
   replays_m t 1
-  log_has t "P/D.olean"
-  rewrite_d t
+  log_has t "P/M.olean"
+  rewrite_m t
   ede t 2
-  test_out "P/D.olean' does not hold the bytes its trace records" -d t build -v P.R
-  match_text "Built P.D" produced.out
-  no_match_text "P/M.lean:" produced.out
-  test_cmd cmp d-old.olean t/$OUT/D.olean
+  reaches t M
+  LAKE_USAGE_CUTOFF_TRACE=1 lake_out -d t build -v P.R
+  match_text "$OLEAN_REASON" produced.out
+  match_text "Built P.M" produced.out
+  test_cmd_fails cmp -s altm/$OUT/M.olean t/$OUT/M.olean
 }
 
 # 1b. A log cut in the middle of a record, or with bytes appended that are no record, breaks no build, and the
-# decisions it serves stay right: an unchanged `P.D` replays `P.M`, and a `P.D` rewritten in place is compiled again
-# (as in case 1), so `P.M` holds.
+# decisions it serves stay right: an unchanged `P.D` replays `P.M`, and a record of `P/M.olean` rewritten in place
+# after the damage is not taken (as in case 1), so `P.M` compiles.
 # A record whose digest is damaged is not taken either: `P.M` is replayed, not compiled against the damaged hash.
 case1b() {
   local size
-  mkalt
+  mkaltm
   for damage in cut garbage flip; do
     mkpkg $damage
     test_run -d $damage build P.R
@@ -119,12 +163,13 @@ case1b() {
         ;;
     esac
     replays_m $damage 2
-    rewrite_d $damage
+    rewrite_m $damage
     ede $damage 3
-    test_out "P/D.olean' does not hold the bytes its trace records" -d $damage build -v P.R
-    match_text "Built P.D" produced.out
-    no_match_text "P/M.lean:" produced.out
-    test_cmd cmp d-old.olean $damage/$OUT/D.olean
+    reaches $damage M
+    LAKE_USAGE_CUTOFF_TRACE=1 lake_out -d $damage build -v P.R
+    match_text "$OLEAN_REASON" produced.out
+    match_text "Built P.M" produced.out
+    test_cmd_fails cmp -s altm/$OUT/M.olean $damage/$OUT/M.olean
   done
 }
 
