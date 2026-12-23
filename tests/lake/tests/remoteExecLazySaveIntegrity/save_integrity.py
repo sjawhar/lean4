@@ -27,12 +27,14 @@ Lake waits for the writer at each race's step, so that the writer acts in time a
 thread can wake after Lake has saved the output: a library preloaded into Lake (`hold.c`) holds the rename pin's rename
 of the output (`at hash`) and the link pin's link of its private name into the cache (`at read`), and the bridge holds
 its answer after it renames the output into place (`FAKE_MATERIALIZE_HOLD`, `at materialize`), each until the writer has
-acted, at most 30 s. An attempt counts only with evidence that the writer acted in time: before Lake's save, Lake's
-warning about the output, a cache mapping that names another hash than the trace, or a trace whose hash is not that of
-the service's bytes; before Lake's hash, the warning of its check of the service's digest, or such a trace; in the lazy
-fetch, Lake's error about the fetched bytes, or a cache entry that holds the writer's bytes. An attempt without it is
-tried again in new directories, at most ATTEMPTS times; a race that is never won, as with a Lake that no longer makes
-that call at that step, fails as inconclusive.
+acted, at most 30 s, and each makes `<marker>.held` when it waits. A race passes only on an attempt where Lake waited
+and there is evidence that the writer acted in time: before Lake's save, Lake's warning about the output, a cache
+mapping that names another hash than the trace, or a trace whose hash is not that of the service's bytes; before Lake's
+hash, the warning of its check of the service's digest, or such a trace; in the lazy fetch, Lake's error about the
+fetched bytes, or a cache entry that holds the writer's bytes. It fails on any attempt that leaves other bytes than the
+service's in the cache, waited or not, since that is the fault whatever the timing (a Lake without the pins never
+waits). An attempt with neither is tried again in new directories, at most ATTEMPTS times; a race that is never decided
+fails as inconclusive.
 
 Beside the races: an intact run, a corrupt blob in the service's store that the bridge passes on unchecked (Lake's own
 digest check must refuse it), a corrupt entry already in the cache (Lake repairs it), and a cache that cannot be written
@@ -178,8 +180,8 @@ def verdict(row, problems, note=""):
 
 class Writer:
     """Changes the file `target` once, when an event of `mask` names a file of its directory that matches `trigger`;
-    then, if given, also writes `store_blob` (the service's blob of the file) with the same bytes. It then makes the file
-    `marker`, for which Lake or the bridge waits at the race's step (`hold`), also when it could not act."""
+    then, if given, also writes `store_blob` (the service's blob of the file) with the same bytes. It then makes the
+    file `marker`, for which Lake or the bridge waits at the race's step (`hold`), also when it could not act."""
 
     def __init__(self, target, trigger, mask, kind, how, bad, scratch, marker, store_blob=None):
         self.target, self.trigger, self.kind, self.how, self.bad = target, re.compile(trigger.encode()), kind, how, bad
@@ -386,27 +388,37 @@ def race(out, kind, how, at="hash", store_fault=False):
         entries = [f"{p.name}: {describe(out, p.read_bytes(), bad)}"
                    for p in cache_files(cache, "artifacts", f"*.{out.ext}")]
         moment = "Lake hashed the output" if at == "materialize" else "Lake's save"
-        if acted != "acted" or not evidence:
-            print(f"{row}, attempt {attempt}: not counted: the writer {acted}, and nothing shows that it acted "
-                  f"before {moment} ({out.label} holds {describe(out, read(tree / out.path), bad)}; the cache's "
-                  f".{out.ext} entries: {entries or 'none'}); trying again")
+        waited = (W / case / "acted.held").exists()
+        counted = acted == "acted" and waited and evidence
+        saved = []
+        check_cache(out, cache, saved, bad)
+        if not counted and not saved:
+            noticed = "Lake noticed it" if evidence else f"nothing shows that it acted before {moment}"
+            print(f"{row}, attempt {attempt}: not counted: the writer {acted}, Lake "
+                  f"{'waited' if waited else 'did not wait'} for it at its step, and {noticed} ({out.label} holds "
+                  f"{describe(out, read(tree / out.path), bad)}; the cache's .{out.ext} entries: {entries or 'none'}); "
+                  "trying again")
             continue
-        print(f"{row}, attempt {attempt}: counted: the writer acted on {name} before {moment}: "
-              f"{' | '.join(evidence)}")
-        quarantined = [describe(out, p.read_bytes(), bad) for p in cache_files(cache, "quarantine", "*")]
-        print(f"{row}: quarantine holds {quarantined or 'nothing'}; the service got "
-              f"{requests(case, 'producer', 'materialize')} materialize requests")
         problems = []
-        data = read(tree / out.path)
-        if rc == 0 and data != good[out]:
-            problems.append(f"the build succeeded with {describe(out, data, bad)} in {out.label}")
-        elif rc != 0 and "integrity error" not in text:
-            problems.append(f"the build failed (exit {rc}) without an integrity error")
-        elif rc != 0 and "error" not in results:
-            problems.append(f"the build failed, but its LAKE_REMOTE_EXEC_LOG lines have the results {results}")
-        if "could not save build-service outputs" in text:
-            problems.append("the build reported the changed output as a failed cache write")
-        check_cache(out, cache, problems, bad)
+        if counted:
+            print(f"{row}, attempt {attempt}: counted: the writer acted on {name} before {moment}: "
+                  f"{' | '.join(evidence)}")
+            quarantined = [describe(out, p.read_bytes(), bad) for p in cache_files(cache, "quarantine", "*")]
+            print(f"{row}: quarantine holds {quarantined or 'nothing'}; the service got "
+                  f"{requests(case, 'producer', 'materialize')} materialize requests")
+            data = read(tree / out.path)
+            if rc == 0 and data != good[out]:
+                problems.append(f"the build succeeded with {describe(out, data, bad)} in {out.label}")
+            elif rc != 0 and "integrity error" not in text:
+                problems.append(f"the build failed (exit {rc}) without an integrity error")
+            elif rc != 0 and "error" not in results:
+                problems.append(f"the build failed, but its LAKE_REMOTE_EXEC_LOG lines have the results {results}")
+            if "could not save build-service outputs" in text:
+                problems.append("the build reported the changed output as a failed cache write")
+        else:
+            print(f"{row}, attempt {attempt}: the writer {acted}, Lake {'waited' if waited else 'did not wait'} for it "
+                  "at its step, and the cache holds other bytes than the service's")
+        problems += saved
         consume(out, case, cache, problems, bad)
         outcome = f"the service's bytes in the tree and the cache" if rc == 0 else "an integrity error"
         verdict(row, problems, f"{outcome}; the fresh tree got the service's bytes or failed")
@@ -443,21 +455,31 @@ def lazy_race():
                     if "P.olean" in line and "do not match the digest or hash recorded" in line]
         evidence += [f"the cache's entry {p.name} holds the writer's bytes"
                      for p in cache_files(cache, "artifacts", "*.olean") if p.read_bytes() == bad]
-        if acted != "acted" or not evidence:
-            print(f"{row}, attempt {attempt}: not counted: the writer {acted}, and nothing shows that it acted before "
-                  f"Lake's checks after its read (P.olean holds {describe(OLEAN, read(tree / OLEAN.path), bad)}); "
-                  "trying again")
+        waited = (W / case / "acted.held").exists()
+        counted = acted == "acted" and waited and evidence
+        saved = []
+        check_cache(OLEAN, cache, saved, bad)
+        if not counted and not saved:
+            noticed = ("Lake noticed it" if evidence
+                       else "nothing shows that it acted before Lake's checks after its read")
+            print(f"{row}, attempt {attempt}: not counted: the writer {acted}, Lake "
+                  f"{'waited' if waited else 'did not wait'} for it at its step, and {noticed} (P.olean holds "
+                  f"{describe(OLEAN, read(tree / OLEAN.path), bad)}); trying again")
             continue
-        print(f"{row}, attempt {attempt}: counted: {' | '.join(evidence)}")
         problems = []
-        data = read(tree / OLEAN.path)
-        if rc == 0 and data != good[OLEAN]:
-            problems.append(f"the build succeeded with {describe(OLEAN, data, bad)} in P.olean")
-        elif rc != 0 and data is not None and data != good[OLEAN]:
-            problems.append(f"the build failed and left {describe(OLEAN, data, bad)} in P.olean")
-        if "could not save build-service outputs" in text:
-            problems.append("the build reported the changed output as a failed cache write")
-        check_cache(OLEAN, cache, problems, bad)
+        if counted:
+            print(f"{row}, attempt {attempt}: counted: {' | '.join(evidence)}")
+            data = read(tree / OLEAN.path)
+            if rc == 0 and data != good[OLEAN]:
+                problems.append(f"the build succeeded with {describe(OLEAN, data, bad)} in P.olean")
+            elif rc != 0 and data is not None and data != good[OLEAN]:
+                problems.append(f"the build failed and left {describe(OLEAN, data, bad)} in P.olean")
+            if "could not save build-service outputs" in text:
+                problems.append("the build reported the changed output as a failed cache write")
+        else:
+            print(f"{row}, attempt {attempt}: the writer {acted}, Lake {'waited' if waited else 'did not wait'} for it "
+                  "at its step, and the cache holds other bytes than the service's")
+        problems += saved
         consume(OLEAN, case, cache, problems, bad)
         outcome = "the service's bytes in the tree and the cache" if rc == 0 else "the fetch failed"
         verdict(row, problems, f"{outcome}; the fresh tree got the service's bytes or failed")

@@ -18,7 +18,7 @@ namespace Lake
 
 /-- The state of the build service for a build's end-of-build line (contract C5.1). -/
 public inductive RemoteState
-  /-- No job asked whether to use the service; it may still have fetched held outputs (`remoteDecisionState`). -/
+  /-- A command other than `lake build` made no decision on the service (`remoteDecisionState`). -/
   | idle
   /-- The service answered and is in use. -/
   | ok
