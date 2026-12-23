@@ -1,0 +1,108 @@
+# LINUX-2856 measurement: which input of the resident key differs between cacheInsertPartial's lake calls on CI's runner
+name: scratch-2856-key
+on:
+  push:
+    branches: ['scratch/linux-2856-key']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  key:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: nix develop -c bash -euxo pipefail {0}
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPRESS: true
+      CCACHE_MAXSIZE: 400M
+      NIX_BUILD_SHELL: bash
+      LSAN_OPTIONS: max_leaks=10
+      CXX: c++
+      MACOSX_DEPLOYMENT_TARGET: 11.0
+    steps:
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        with:
+          summarize: false
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - name: Open Nix shell once
+        run: true
+      - name: Download CI's Linux release artifact of 454d7140 (run 51331559260)
+        uses: actions/download-artifact@v4
+        with:
+          name: build-Linux release
+          run-id: 51331559260
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/ci-art
+      - name: Run cacheInsertPartial with a logging lake wrapper
+        run: |
+          ulimit -c unlimited
+          unset LEAN_GITHASH
+          W=$GITHUB_WORKSPACE
+          ls -la "$W/ci-art"
+          mkdir -p "$W/tc"
+          tar --zstd -xf "$W"/ci-art/lean-*.tar.zst -C "$W/tc" --strip-components=1
+          "$W/tc/bin/lake" --version
+          mkdir -p "$W/wrap"
+          cat > "$W/wrap/lake" <<'WRAP'
+          #!/usr/bin/env bash
+          {
+            printf 'CALL %s argv:' "$$"; printf ' %q' "$@"; echo
+            while IFS= read -r -d '' kv; do
+              printf 'ENV %s %s\n' "${kv%%=*}" "$(printf '%s%s' "$WRAP_SALT" "${kv#*=}" | sha256sum | cut -c1-16)"
+            done < /proc/$$/environ
+            printf 'LIMITS %s\n' "$(sha256sum < /proc/$$/limits | cut -c1-16)"
+            sed -n 's/^SigIgn:/SIG/p' /proc/$$/status
+            printf 'TC %s\n' "$(stat -c '%d:%i:%s:%Y:%Z' lean-toolchain 2>/dev/null || echo none)"
+            printf 'CWD %s\n' "$PWD"
+            printf 'END\n'
+          } >> "$WRAP_LOG" 2>&1
+          exec "$REAL_LAKE" "$@"
+          WRAP
+          sed -i 's/^          //' "$W/wrap/lake"
+          chmod +x "$W/wrap/lake"
+          export WRAP_LOG=$W/wrap.log REAL_LAKE=$W/tc/bin/lake WRAP_SALT=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          cp /proc/$$/limits "$W/limits-step.txt"
+          cd "$W/tests/lake/tests/cacheInsertPartial"
+          rc=0
+          bash -c "set -eu; export STAGE=1 SRC_DIR='$W/src' TEST_DIR='$W/tests' BUILD_DIR='$W/tc' SCRIPT_DIR='$W/script' PATH='$W/wrap':'$W/tc/bin':\"\$PATH\" LEANC_OPTS='' CXX='c++'; LAKE=lake ./test.sh" > "$W/test.log" 2>&1 || rc=$?
+          echo "test exit $rc"
+          tail -40 "$W/test.log"
+          python3 - "$W/wrap.log" <<'PY'
+          import sys
+          calls, cur = [], None
+          for line in open(sys.argv[1], errors='replace'):
+              line = line.rstrip('\n')
+              if line.startswith('CALL '):
+                  cur = dict(head=line, env={}, other={}); calls.append(cur)
+              elif cur is None or line == 'END':
+                  continue
+              elif line.startswith('ENV '):
+                  _, name, h = line.split(' ', 2); cur['env'][name] = h
+              else:
+                  k, _, v = line.partition(' '); cur['other'][k] = v
+          print(f'{len(calls)} calls')
+          for i, c in enumerate(calls):
+              print(i, c['head'][:200], c['other'].get('CWD', ''))
+          for a, b in zip(calls, calls[1:]):
+              if a['other'].get('CWD') != b['other'].get('CWD'):
+                  continue
+              names = sorted(n for n in set(a['env']) | set(b['env']) if a['env'].get(n) != b['env'].get(n))
+              parts = sorted(k for k in ('LIMITS', 'SIG', 'TC') if a['other'].get(k) != b['other'].get(k))
+              print('DIFF', a['head'][:80], '->', b['head'][:80], 'env:', names, 'parts:', parts,
+                    {k: (a['other'].get(k), b['other'].get(k)) for k in parts})
+          PY
+      - name: Keep the wrapper log (variable names and salted hashes only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scratch-2856-key
+          path: |
+            ${{ github.workspace }}/wrap.log
+            ${{ github.workspace }}/test.log
+            ${{ github.workspace }}/limits-step.txt
