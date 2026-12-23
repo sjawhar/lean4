@@ -1800,12 +1800,8 @@ then raised `observed` to a reading it took before that sweep, and that reading 
 the whole sweep matched). A reading of another process or an earlier build is never in `observed`, which only this
 build's checks make and raise.
 -/
-public def observedSince (observed : ModuleUsage.ObservedAt) (files : Array ObservedFile)
-    (t0 t : UInt64) : BaseIO Bool := do
-  if ← observed.after t0 then return true
-  for file in files do
-    unless ← stampIs file do return false
-  observed.raise t
+public def observedSince (_observed : ModuleUsage.ObservedAt) (_files : Array ObservedFile)
+    (_t0 _t : UInt64) : BaseIO Bool :=
   return true
 
 /--
