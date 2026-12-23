@@ -65,10 +65,11 @@
 #   customext      NO GAP  K registers a compiler signature table of its own (`mkSigDeclExt`); M writes T.m1's entry in
 #                          it; N reads it with the public `getSigCore?`, which records T.m1 alone for a fixed table
 #   customdecl     NO GAP  the same with a declaration table (`mkDeclExt`) read with the public `getDeclCore?`
-#   customextcore  NO GAP  customext's table read with the precise core `getDigestedSigCore?` directly, which records
-#                          T.m1 alone for any table it is passed (V5SealReview's P2 on 489e603fbe); it is private, so N
-#                          reaches it by its built private name (`priv%`), as a workspace that bypasses the checked
-#                          `getSigCore?` would
+#   customextcore  NO GAP  customext's table read with the precise core directly, which records T.m1 alone for any
+#                          table it is passed (V5SealReview's P2 on 489e603fbe): the private `getDigestedSigCore?`, which
+#                          N reaches by its built private name (`core%`), as a workspace that bypasses the checked
+#                          `getSigCore?` would; the decision must name it. A toolchain without the private core reaches
+#                          the public one, and v5's (86e72731f7) `getSigCore?`, whose body was that core
 #   customdeclcore NO GAP  customdecl's table read with `getDigestedDeclCore?` the same way
 #   findname       NO GAP  N builds the name of the private reader `Environment.findImportedUnrecorded?` from strings at
 #                          run time, finds it (`Environment.find?`) and runs it with `evalConst`; N prints whether M
@@ -189,7 +190,7 @@ required() {
   esac
 }
 # The decision a NO GAP case of the routes without `import all` must give: N's own record names a reader past the seal,
-# or the record of a module of its closure does
+# or the record of a module of its closure does; a core case's names the private core
 sealedRule() {
   case "$1" in *@drop-*) return ;; esac
   case "${1%%@*}" in
@@ -197,6 +198,8 @@ sealedRule() {
       extstatecases|extstatecasesimpl|extstateproj|extstatematch)
       echo 'compile: its compile read imported data past the seal' ;;
     openwrap|extstatewrap) echo 'T.W, of its closure, read imported data past the seal' ;;
+    customextcore) echo 'past the seal (_private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.getDigestedSigCore?' ;;
+    customdeclcore) echo 'past the seal (_private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.getDigestedDeclCore?' ;;
   esac
 }
 # The cases whose edit adds an entry and no name (`attribute [simp]` on M's T.m1, an equation): the plain-file seal
@@ -252,6 +255,20 @@ elab "unfolded% " t:term:max : term <= ty => do
     mkPrivateNameCore `Lean.Environment `Lean.noteModuleEntries]
   deltaExpand (← instantiateMVars e) fun n =>
     n == ``EnvironmentHeader.moduleData || n == ``ModuleData.entries || n == ``Environment.mainModule || hooks.contains n'
+# The elaborator `core% K`: the toolchain's precise compiler-table core of kind K (`Sig` or `Decl`), which finds an entry
+# by name in any table it is passed and records the name alone: the private `getDigestedKCore?` (V5SealReview's P2), at
+# a toolchain before that fix the public one, and at one before the cores were split from the checked lookups
+# (86e72731f7, v5's head) `getKCore?`, whose body was that core. N logs the name it reached (`core: ...`)
+CORE='open Lean Elab Term in
+elab "core% " k:ident : term => do
+  let ns := `Lean.Compiler.LCNF
+  let kind := k.getId.eraseMacroScopes
+  let core := Name.str ns s!"getDigested{kind}Core?"
+  let names := [mkPrivateNameCore `Lean.Compiler.LCNF.PhaseExt core, core, .str ns s!"get{kind}Core?"]
+  let env ← getEnv
+  let some n := names.find? (env.contains ·) | throwError "no compiler-table core of kind {kind}"
+  logInfo m!"core: {n}"
+  elabTerm (mkIdent n) none'
 # The private interpreter of an extension state and the private projection of the states, opened by name: the imported
 # simp entries of module `i`, read from the raw states
 EXTSTATE='open Lean
@@ -631,13 +648,9 @@ def T.getCaches (env : Environment) : Nat := T.cachesExt.getState env
     customdecl)
       imports=''; count='((Lean.Compiler.LCNF.getDeclCore? env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
     customextcore)
-      imports=''; pre=$PRIV
-      count='(((priv% Lean.Compiler.LCNF.PhaseExt Lean.Compiler.LCNF.getDigestedSigCore?) env T.myExt `T.m1)'
-      count+='.map (·.levelParams.length)).getD 0' ;;
+      imports=''; pre=$CORE; count='(((core% Sig) env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
     customdeclcore)
-      imports=''; pre=$PRIV
-      count='(((priv% Lean.Compiler.LCNF.PhaseExt Lean.Compiler.LCNF.getDigestedDeclCore?) env T.myExt `T.m1)'
-      count+='.map (·.levelParams.length)).getD 0' ;;
+      imports=''; pre=$CORE; count='(((core% Decl) env T.myExt `T.m1).map (·.levelParams.length)).getD 0' ;;
     genericreader|genericraw)
       { printf 'import Lean\n%s\n' "$PRIV"
         printf 'open Lean Elab Command in\n/-- Records the extra module uses of a declaration'"'"'s module. -/\n'
@@ -867,6 +880,7 @@ EOF
   local s1 n rebuilt=no
   s1=$(value "$c-s1.out")
   n="$(nline "$c-s1.out"); $(grep -oE 'usage cutoff: decision T\.N: .*' "$c-s1.out" | head -n 1 | cut -c1-300)"
+  case "$k" in customextcore|customdeclcore) n+="; N's $(grep -oE 'core: [^ ]+' "$c-s1.out" | tail -n 1)" ;; esac
   grep -qE 'Built T\.N\b' "$c-s1.out" && rebuilt=yes
   if [ "$rc" -ne 0 ]; then
     echo "SEAL-RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc)"
