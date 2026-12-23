@@ -4,6 +4,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura, Mac Malone
 */
+#include <cstring>
 #include "runtime/io.h"
 #include "runtime/object.h"
 #include "runtime/sstream.h"
@@ -67,8 +68,17 @@ static inline void * symbol_ptr(b_obj_arg sym) {
 
 /* Dynlib.load : System.FilePath -> IO Dynlib */
 extern "C" LEAN_EXPORT obj_res lean_dynlib_load(b_obj_arg path) {
-    // The library's file, by `Lean.loadDynlib` and `Lean.loadPlugin` alike (the object the path names when loaded)
-    lean_io_record_path(string_cstr(path), "dlopen");
+    // The library's file, by `Lean.loadDynlib` and `Lean.loadPlugin` alike (the object the path names when loaded). A
+    // name with no directory part is looked up on the loader's own search path, not in the working directory: it is
+    // recorded as given, with no object, which no key determines
+    char const * p = string_cstr(path);
+#ifdef LEAN_WINDOWS
+    bool bare = strchr(p, '/') == nullptr && strchr(p, '\\') == nullptr;
+#else
+    bool bare = strchr(p, '/') == nullptr;
+#endif
+    if (bare) lean_io_record_name(p, "dlopen", "search");
+    else lean_io_record_path(p, "dlopen");
 #ifdef LEAN_WINDOWS
     HMODULE h = LoadLibrary(string_cstr(path));
     if (!h) {
