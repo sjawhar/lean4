@@ -52,8 +52,9 @@ refused() {
 slowRunning() {
   grep -s -l -a -E 'T/Slow\.lea[n]' /proc/[0-9]*/cmdline > /dev/null
 }
-# rexpect RECORD CHECK...: each CHECK of the JSON file RECORD holds: PATH=VALUE (VALUE a string, or null), PATH~TEXT
-# (TEXT in the string), PATH#N (the number N) or PATH>0; PATH's parts are separated by `.`, a number indexing an array
+# rexpect RECORD CHECK...: each CHECK of the JSON file RECORD holds: PATH=VALUE (VALUE a string, true, false or null),
+# PATH~TEXT (TEXT in the string), PATH#N (the number N) or PATH>0; PATH's parts are separated by `.`, a number indexing
+# an array
 rexpect() {
   echo "\$ rexpect $*"
   "$PY" - "$@" <<'EOF' || exit 1
@@ -66,7 +67,8 @@ for c in sys.argv[2:]:
     for k in path.split('.'):
         v = (v[int(k)] if int(k) < len(v) else None) if isinstance(v, list) and k.isdigit() else \
             (v.get(k) if isinstance(v, dict) else None)
-    ok = (v is None if (op, want) == ('=', 'null') else v == want) if op == '=' else \
+    ok = (v is None if want == 'null' else v is (want == 'true') if want in ('true', 'false') else v == want) \
+        if op == '=' else \
         (isinstance(v, str) and want in v) if op == '~' else \
         (isinstance(v, int) and v == int(want)) if op == '#' else (isinstance(v, int) and v > 0)
     print(('ok   ' if ok else 'FAILURE: ') + f'{c} (the record has {json.dumps(v)[:300]})')
@@ -1299,6 +1301,40 @@ roots-graph-gap)
   test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=unverified'
   test_cmd grep -F 'the CI importer U.Ci' verify.json
   rexpect verify.json 'roots.outside.0.ci#1'
+  ;;
+
+# Case 92 (ReviewRoots R1): a CI graph with no modules holds neither the root nor T.Edit, so its check of T.Edit's CI
+# importers would pass on nothing. A root no graph holds is refused before any build: the graphs are not CI's graphs
+# of these roots
+roots-graph-empty)
+  base
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
+  mkdir -p U
+  printf 'import T.Edit\ndef ciVal : Nat := editVal\n' > U/Ci.lean
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf '[[lean_lib]]\nname = "U"\nglobs = ["U.+"]\n' >> lakefile.toml
+  prepare T U -- T.Base T.Edit T.Spare T.Top U.Ci
+  printf '+T.Top\n' > ../$NAME.roots
+  printf '{"schema": "lean-closure-graph/2", "modules": {}}\n' > ../$NAME.graph.json
+  refused 'which no --roots-graph holds' --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+
+# Case 93 (ReviewRoots R1): the CI graph holds the root T.Top but not T.Edit, so the importers CI builds of T.Edit are
+# unknown: its proposal is `unverified`, never verified
+roots-graph-lacks-edit)
+  base
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
+  toml
+  prepare T -- T.Base T.Edit T.Spare T.Top
+  printf '+T.Top\n' > ../$NAME.roots
+  graph ../$NAME.graph.json T.Top:
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json unverified 'T.Edit remove=unverified'
+  test_cmd grep -F 'no CI graph holds T.Edit' verify.json
+  rexpect verify.json 'roots.outside.0.inGraphs=false'
   ;;
 
 # Case 91: a roots file or graph `verify` cannot take is refused (exit 2) before any build: a line without `+`, a
