@@ -1055,12 +1055,17 @@ public def Facts.recording (f : Facts m) (note : (FactReads → FactReads) → m
 
 end UsageDecide
 
-/-- The finer usage keys (`Lean.ModuleUsage.UsageKey`) that `LAKE_USAGE_KEYS_OFF` reads whole (`Facts.keysOff`), read
-with the parser the gate shares (`UsageKey.parseList`; unset or empty: none), or the error that names one it does not
-know, which fails the build. -/
+/-- The finer usage keys (`Lean.ModuleUsage.UsageKey`) that Lake's decisions read whole (`Facts.keysOff`): those
+`LAKE_USAGE_KEYS_OFF` names, read with the parser the gate shares (`UsageKey.parseList`; unset or empty: none), with
+the release's default set (`UsageKey.releaseDefaultOff`), each once, in `UsageKey.all`'s order; or the error that names
+a name it does not know, which fails the build. The one source of the set, for the decision and the module's trace
+(`Lake.usageKeysOffTrace`), so lists that name the same keys give the same value. -/
 public def usageKeysOff : BaseIO (Except String (Array ModuleUsage.UsageKey)) := do
-  return (ModuleUsage.UsageKey.parseList ((← IO.getEnv "LAKE_USAGE_KEYS_OFF").getD "")).mapError
-    ("LAKE_USAGE_KEYS_OFF: " ++ ·)
+  match ModuleUsage.UsageKey.parseList ((← IO.getEnv "LAKE_USAGE_KEYS_OFF").getD "") with
+  | .error e => return .error ("LAKE_USAGE_KEYS_OFF: " ++ e)
+  | .ok named =>
+    let off := named ++ ModuleUsage.UsageKey.releaseDefaultOff
+    return .ok (ModuleUsage.UsageKey.all.filter fun k => off.any (·.name == k.name))
 
 /-- What a stale module's usage records say about it (`Module.usageVerdict`). -/
 public inductive UsageVerdict

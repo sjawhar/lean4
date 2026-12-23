@@ -131,16 +131,18 @@ public structure ModulePreSetup where
   traceNoReads : BuildTrace := .nil
   localNoReads : BuildTrace := .nil
   cutoffTrace : BuildTrace := .nil
+  /-- The finer usage keys read whole (`Lake.usageKeysOffTrace`), with usage cutoff on: an input of `trace` alone. -/
+  keysOffTrace? : Option BuildTrace := none
 
 /--
 The module's trace and local trace with the read-record trace `readsTrace?` (`ModuleReads.trace?`) in place of its own:
-`traceNoReads` and `localNoReads`, then `readsTrace?`, then the usage-cutoff setting, last, as
-`ModulePreSetup.localHashWithCutoff` takes it.
+`traceNoReads` and `localNoReads`, then `readsTrace?`, then the usage-cutoff setting, last in the local trace, as
+`ModulePreSetup.localHashWithCutoff` takes it; the trace then mixes in `keysOffTrace?`.
 -/
 public def ModulePreSetup.tracesWith (self : ModulePreSetup) (readsTrace? : Option BuildTrace) :
     BuildTrace × BuildTrace :=
   let f (t : BuildTrace) := (readsTrace?.elim t t.mix).mix self.cutoffTrace
-  (f self.traceNoReads, f self.localNoReads)
+  (self.keysOffTrace?.elim (f self.traceNoReads) (f self.traceNoReads).mix, f self.localNoReads)
 
 /-- The pre-setup with the read record `reads`, whose trace is `readsTrace?` (`ModuleReads.trace?`), in place of its
 own: its trace and local trace as `tracesWith` makes them. -/
