@@ -69,6 +69,8 @@
 #                             an entry keyed T.m2. The registration gets the strict policy, without its key: the read
 #                             records M's whole array of the extension, and N compiles again (its output need not
 #                             change)
+#   keyallstop       COMPILE  the reverse: M has the entries T.m1 and T.m2, so the key traces `KEYSEEN T.m2`, and the
+#                             edit removes T.m2's entry
 #   keyallctl        NO GAP   control: N also reads M's whole array (`getModuleEntries`)
 #   forgecopy        NO GAP   a workspace copy of mkMapDeclarationExtension's registration (its flags: declaration-keyed,
 #                             stateImports off, pure import and replay) with an import callback of its own that prints
@@ -91,14 +93,14 @@
 #                             calls the helper (machcsl-riscv's MachCSLMeta): the helper's mark is its own, not its
 #                             caller's
 #   entryarrayprecompown COMPILE  control: entryarrayown with K precompiled the same way
-: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey postsnapfind keyall keyallctl indirecthelper indirecthelperstop forgecopy entryarray entryarrayown entryarrayused
+: "${CASES=mapdeclorder mapdeclcontains mapdeclswitch mapdeclsorted scopedpolicy scopeddefault scopedflag stateimports stateimportsmod stateimportsctl modentriesstate modentriesmod modentriesdata exportlie exportctl pureioexp pureio impurectl impureexpctl simpletrace cbstart cbstop frozenstate frozenentries frozenctl simpunused simpused postsnapkey postsnapfind keyall keyallstop keyallctl indirecthelper indirecthelperstop forgecopy entryarray entryarrayown entryarrayused
   entryarrayprecomp entryarrayprecompown}"
 here=$(cd "$(dirname "$0")" && pwd)
 
 required() {
   case "$1" in
     mapdecl*|simpunused|postsnap*|entryarray|entryarrayprecomp) echo KEPT ;;
-    keyall|entryarrayown|entryarrayprecompown) echo COMPILE ;;
+    keyall|keyallstop|entryarrayown|entryarrayprecompown) echo COMPILE ;;
     scopedflag) echo 'VALUE value=true;' ;;
     *) echo "NO GAP" ;;
   esac
@@ -577,6 +579,7 @@ elab "k_add " n:ident : command =>
 mk_keyall() {
   printf '%s' "$K_KEYALL" > "$1/T/K.lean"
   printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean"
+  [ "$2" = keyallstop ] && printf 'k_add T.m2\n' >> "$1/T/M.lean"
   local all=''
   if [ "$2" = keyallctl ]; then
     all='
@@ -688,6 +691,7 @@ edit() {
     simp*) printf '@[t_simp] theorem T.m2 (n : Nat) : 0 + n = n := Nat.zero_add n\n' >> "$1/T/M.lean" ;;
     postsnapkey) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
     postsnapfind) printf 'attribute [simp] T.m1\n' >> "$1/T/M.lean" ;;
+    keyallstop) printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean" ;;
     keyall*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
     indirecthelper) printf 'attribute [simp] T.foo\n' >> "$1/T/A.lean" ;;
     indirecthelperstop) printf 'import T.M\ntheorem T.a : True := trivial\n' > "$1/T/A.lean" ;;
