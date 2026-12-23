@@ -562,23 +562,26 @@ func TestServiceCutoffRetracesPromotedUsageKeys(t *testing.T) {
 	files := map[string]string{
 		"P/A.lean": `import Lean
 elab "seedValue" : term => do
-  let path := (← IO.getEnv "LEAN_PATH").getD ""
-  return Lean.mkNatLit (if (path.splitOn ":").any (·.endsWith "/ordinary-seed/.lake/build/lib/lean") then 1 else 2)
+  let enabled := (← Lean.getOptions).getBool (Lean.Name.mkStr (Lean.Name.mkSimple "pp") "universes")
+  return Lean.mkNatLit (if enabled then 1 else 2)
 def a : Nat := seedValue
 `,
 		"P/I.lean": "import P.A\nelab \"reduceA\" : term => do\n  let value ← Lean.Meta.whnf (Lean.mkConst ``a)\n  return value\ndef i : Nat := reduceA\n",
 		"P/M.lean": "import P.I\nexample : i = 2 := rfl\ndef m := i\n",
 	}
-	seed := writeCacheTestTree(t, "usagesourceretrace", files)
-	root := filepath.Join(t.TempDir(), "ordinary-seed")
-	integrityOK(t, os.Rename(seed, root))
+	root := writeCacheTestTree(t, "usagesourceretrace", files)
 	stem := func(tree, mod string) string { return filepath.Join(tree, ".lake/build/lib/lean/P", mod) }
-	usageSourceBuild(t, c, root, false, nil, "+P.I")
+	withPromotionSeedOption(t, root, func() {
+		usageSourceBuild(t, c, root, false, nil, "+P.I")
+	})
 	oldTrace := readUsageSourceTrace(t, stem(root, "I"))
 	usageSourcePack(t, stem(root, "I"), oldTrace)
 	oldA, oldI := integrityRead(t, stem(root, "A")+".olean"), integrityRead(t, stem(root, "I")+".olean")
 	if len(calls()) != 0 || oldTrace.Remote.Action != "" {
 		t.Fatal("ordinary seed did not precede the service build")
+	}
+	for name, source := range files {
+		integrityEqual(t, filepath.Join(root, name), []byte(source))
 	}
 	usageSourceBuild(t, c, root, true, nil, "+P.M")
 	got := usageSourceCalls(calls())
@@ -618,6 +621,9 @@ def a : Nat := seedValue
 			if !bytes.Equal(current[tag], expected[tag]) {
 				t.Errorf("%s pack part %s differs from a clean ordinary build", mod, tag)
 			}
+		}
+		if !bytes.Equal(current["w"], expected["w"]) {
+			t.Errorf("%s pack views differ from a clean ordinary build", mod)
 		}
 		integrityEqual(t, file+".olean", integrityRead(t, ref+".olean"))
 	}

@@ -319,7 +319,10 @@ func shellReaderOutput(t *testing.T, root, wire string, pack map[string][]byte) 
 		return views
 	}
 	_, path, _ := strings.Cut(wire, "/")
-	_, rel, _ := strings.Cut(path, "/")
+	_, rel, ok := strings.Cut(path, "/")
+	if !ok || rel == "" {
+		t.Fatalf("compile output path %q is not a checkout artifact", wire)
+	}
 	for ext, part := range map[string]string{".usage": "u", ".resolved": "v"} {
 		if strings.HasSuffix(rel, ext) {
 			return pack[part]
@@ -645,10 +648,10 @@ func TestLazyPromotionReplacesLocalOutputsAndRetracesUsageKey(t *testing.T) {
 	const pkg = "promotedreaders"
 	files := map[string]string{
 		"P/A.lean": `import Lean
-/-! The ordinary and service compilers produce different values. -/
+/-! The ordinary seed enables the declared option; promoted and ordinary reference compiles do not. -/
 elab "promotionValue" : term => do
-  let path := (← IO.getEnv "LEAN_PATH").getD ""
-  return Lean.mkNatLit (if (path.splitOn ":").any (·.endsWith "/ordinary-seed/.lake/build/lib/lean") then 1 else 2)
+  let enabled := (← Lean.getOptions).getBool (Lean.Name.mkStr (Lean.Name.mkSimple "pp") "universes")
+  return Lean.mkNatLit (if enabled then 1 else 2)
 def a : Nat := promotionValue
 `,
 		"P/I.lean": `import P.A
@@ -661,13 +664,13 @@ def i : Nat := reduceA
 		"P/W.lean": "import P.I\n/-! A second ordinary dependency to promote. -/\ndef w : Nat := i\n",
 		"P/M.lean": "import P.I\nimport P.W\n/-! Promotion must use the service outputs throughout the closure. -/\nexample : i = 2 := rfl\nexample : w = 2 := rfl\ndef m : Nat := i + w\n",
 	}
-	seed := writeCacheTestTree(t, pkg, files)
-	root := filepath.Join(t.TempDir(), "ordinary-seed")
-	integrityOK(t, os.Rename(seed, root))
+	root := writeCacheTestTree(t, pkg, files)
 	env := []string{"LAKE_USAGE_CUTOFF=1", "LAKE_REMOTE_EXEC_FALLBACK=fail"}
-	if out, err := c.run(t, root, false, env, "build", "+P.W:elabArts"); err != nil {
-		t.Fatalf("ordinary seed: %v\n%s", err, out)
-	}
+	withPromotionSeedOption(t, root, func() {
+		if out, err := c.run(t, root, false, env, "build", "+P.W:elabArts"); err != nil {
+			t.Fatalf("ordinary seed: %v\n%s", err, out)
+		}
+	})
 	key := func(root, stem string, lookup ...nativeMigrationBlobLookup) string {
 		t.Helper()
 		pack := nativeMigrationPack(t, archivePromotionOutput(root, stem, "usepack"), lookup...)
@@ -697,6 +700,9 @@ def i : Nat := reduceA
 		}
 	}
 	integrityOK(t, os.Link(archivePromotionOutput(root, "A", "olean"), openA))
+	for name, source := range files {
+		integrityEqual(t, filepath.Join(root, name), []byte(source))
+	}
 	calls := observeNativeRoute(c, nil)
 	log := filepath.Join(t.TempDir(), "promoted.jsonl")
 	integrityBuild(t, c, root, append(env, "LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_LOG="+log), "+P.M:elabArts")
@@ -779,12 +785,26 @@ def i : Nat := reduceA
 				t.Errorf("P.%s usage pack part %s differs from the ordinary reference", stem, part)
 			}
 		}
+		if !bytes.Equal(pack["w"], refPack["w"]) {
+			t.Errorf("P.%s usage pack views differ from the ordinary reference", stem)
+		}
 		for _, output := range shellReaderArtifacts(actions[stem]) {
 			wire := output.GetPath()
 			d := digest.NewFromProtoUnvalidated(output.GetDigest())
 			ext := strings.TrimPrefix(filepath.Base(wire), stem+".")
 			if recorded := trace.Remote.Outputs[ext]; recorded.Digest != d.String() || recorded.Executable != output.GetIsExecutable() {
 				t.Errorf("P.%s trace output %s does not match service digest and mode: %+v", stem, wire, recorded)
+			}
+			switch wire {
+			case "usekey.part", "usage.compact", "usekey.views":
+				data, present := c.fake.CAS.Get(d)
+				if !present || digest.NewFromBlob(data) != d {
+					t.Errorf("P.%s missing or corrupt worker-only %s (%s)", stem, wire, d)
+				}
+				if wire == "usekey.views" && !bytes.Equal(pack["w"], data) {
+					t.Errorf("P.%s usage pack views differ from worker output %s", stem, d)
+				}
+				continue
 			}
 			if stem == "M" && !strings.HasSuffix(wire, ".usage") && !strings.HasSuffix(wire, ".resolved") {
 				dir, ext := "lib/lean", strings.TrimPrefix(filepath.Base(wire), "M")
@@ -797,7 +817,8 @@ def i : Nat := reduceA
 			if got := digest.NewFromBlob(shellReaderOutput(t, root, wire, pack)); got != d {
 				t.Errorf("P.%s output %s = %s, want promoted digest %s", stem, wire, got, d)
 			}
-			if d != digest.NewFromBlob(nil) && c.fake.CAS.BlobReads(d) == 0 && !(ext == "ilean" && ordinaryCache[d]) {
+			held := ext == "usage" || ext == "resolved"
+			if !held && d != digest.NewFromBlob(nil) && c.fake.CAS.BlobReads(d) == 0 && !(ext == "ilean" && ordinaryCache[d]) {
 				t.Errorf("no service retrieval or matching ordinary cache entry for %s (%s)", wire, d)
 			}
 		}
