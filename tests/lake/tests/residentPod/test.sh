@@ -40,6 +40,14 @@ source ../resident-lib.sh
 # - privateDirs: a private directory or a pod directory of mode 0777, or a link to a directory of the user's of mode
 #   0700 as either, is not used: the client builds in its own process (`reason: dir-not-covered`) and writes nothing
 #   there.
+# - privateDirSwap: a private directory or a pod directory that is a link to a directory of the user's of mode 0700 when
+#   the client reads its real path, and a directory of its own once the client checks it (`RealpathSwap.c`, preloaded,
+#   swaps the two inside `realpath`): the client uses the directory that it checked and writes nothing in the link's
+#   target.
+# - statusPodDir: `lake resident status` with a pod directory of mode 0777, or a link to a private directory of the
+#   user's, that holds an entry of this workspace and Lake build under the id of its live process (whose cookie
+#   exists), with a record that names a listener's port: the command reads no entry there and connects to no port; it
+#   prints nothing and exits 1.
 # `PRIV_B`, the second private directory of the differentDirectories* and reservationBusy cases, is the pod directory
 # itself, so each pod entry is checked to locate the record in the right private directory and to hold no secret, and
 # the registry, where the two directories coincide, to lie in its `pod` subdirectory alone. With the process off
@@ -947,7 +955,110 @@ case_privateDirs() {
   done
 }
 
+case_privateDirSwap() {
+  echo "== privateDirSwap"
+  local shim target dir id
+  mkpkg sw-a Swa
+  stop_residents
+  shim=$WORK/realpath-swap.so
+  cc -shared -fPIC -o "$shim" "$RESIDENT_TEST_DIR/RealpathSwap.c" -ldl ||
+    fail "privateDirSwap: cc could not build the preload RealpathSwap.c"
+  # The private directory: with `LAKE_RESIDENT_LOG` empty, the client log is `clients.log` of the directory that the
+  # client accepted, with the process off too
+  resident_new_dir target
+  dir=$(mktemp -u /tmp/lake-resident-swap.XXXXXX)
+  resident_track_dir "$dir"
+  ln -s "$target" "$dir"
+  inb sw-a "LD_PRELOAD=$shim" "REALPATH_SWAP=$dir" "LAKE_RESIDENT_DIR=$dir" LAKE_RESIDENT_LOG= --
+  want_exit 0
+  [ -d "$dir" ] && [ ! -L "$dir" ] || fail "privateDirSwap: the preload did not put a directory in place of the link $dir"
+  [ -z "$(ls -A "$target")" ] ||
+    fail "privateDirSwap: a client whose private directory $dir was a link wrote in its target: $(ls -A "$target" | tr '\n' ' ')"
+  RLOG=$dir/clients.log expect_resident "$RB_PID"
+  resident_on || return 0
+  id=$(id_in "$(RLOG=$dir/clients.log builder_of "$RB_PID")" "$dir")
+  pod_entry_ok "$LAKE_RESIDENT_POD_DIR" "$id" "$dir"
+  # The pod directory
+  resident_new_pod_dir target
+  dir=$(mktemp -u /tmp/lake-resident-swap.XXXXXX)
+  resident_track_pod_dir "$dir"
+  ln -s "$target" "$dir"
+  inb sw-a "LD_PRELOAD=$shim" "REALPATH_SWAP=$dir" "LAKE_RESIDENT_POD_DIR=$dir" --
+  want_exit 0
+  [ -d "$dir" ] && [ ! -L "$dir" ] || fail "privateDirSwap: the preload did not put a directory in place of the link $dir"
+  [ -z "$(ls -A "$target")" ] ||
+    fail "privateDirSwap: a client whose pod directory $dir was a link wrote in its target: $(ls -A "$target" | tr '\n' ' ')"
+  expect_resident "$RB_PID"
+  id=$(id_in "$(builder_of "$RB_PID")" "$LAKE_RESIDENT_DIR")
+  pod_entry_ok "$dir" "$id" "$LAKE_RESIDENT_DIR"
+  stop_residents
+}
+
+case_statusPodDir() {
+  echo "== statusPodDir"
+  local pid id plant listener lstart port open linked link pod out rc
+  mkpkg st-a Sta
+  stop_residents
+  inb st-a --
+  want_exit 0
+  expect_resident "$RB_PID"
+  resident_on || return 0
+  pid=$(builder_of "$RB_PID")
+  id=$(id_in "$pid" "$LAKE_RESIDENT_DIR")
+  wait_idle "$pid"
+  # The listener holds the planted record's lock and counts the connections to its port
+  resident_new_dir plant
+  "${PYTHON:-python3}" -c 'import fcntl, os, socket, sys
+lock = open(sys.argv[1], "a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(8)
+with open(sys.argv[2] + ".tmp", "w") as f:
+    f.write(str(s.getsockname()[1]))
+os.rename(sys.argv[2] + ".tmp", sys.argv[2])
+while True:
+    c, _ = s.accept()
+    with open(sys.argv[3], "a") as f:
+        f.write("connection\n")
+    c.close()' "$plant/$id.lock" "$WORK/status-listener.port" "$WORK/status-listener.connections" \
+    > "$WORK/status-listener.log" 2>&1 &
+  listener=$!
+  lstart=$(proc_start_time "$listener")
+  poll 10 test -s "$WORK/status-listener.port" ||
+    { cat "$WORK/status-listener.log"; fail "statusPodDir: the listener did not start"; }
+  port=$(cat "$WORK/status-listener.port")
+  # The planted record and entries: the live process's, with the listener's identity and port
+  jq -c --argjson pid "$listener" --argjson start "$lstart" --argjson port "$port" \
+    '.pid = $pid | .startTime = $start | .port = $port' "$LAKE_RESIDENT_DIR/$id.json" > "$plant/$id.json"
+  resident_new_pod_dir open
+  chmod 0777 "$open"
+  resident_new_pod_dir linked
+  link=$RBUILDS/status-pod-link
+  ln -s "$linked" "$link"
+  for pod in "$open" "$linked"; do
+    mkdir "$pod/pod"
+    jq -c --arg dir "$plant" --arg rec "$plant/$id.json" --argjson pid "$listener" --argjson start "$lstart" \
+      '.phase = "admitted" | .dir = $dir | .record = $rec | .server = {pid: $pid, startTime: $start}' \
+      "$LAKE_RESIDENT_POD_DIR/pod/$id.json" > "$pod/pod/$id.json"
+  done
+  for pod in "$open" "$link"; do
+    rc=0
+    out=$(cd "$WORK/st-a" && LAKE_RESIDENT_POD_DIR=$pod timeout 30 "$LAKE" resident status 2>&1) || rc=$?
+    echo "lake resident status with the pod directory $pod: exit $rc, output '$out'"
+    [ ! -s "$WORK/status-listener.connections" ] ||
+      fail "statusPodDir: lake resident status with the pod directory $pod connected to the port of the entry planted there"
+    test_exp "$rc" = 1
+    test_exp -z "$out"
+  done
+  kill "$listener"
+  wait "$listener" 2>/dev/null || true
+  stop_residents
+}
+
 case_privateDirs
+case_privateDirSwap
+case_statusPodDir
 case_idleLongest
 case_podMax2
 case_podDirDefault

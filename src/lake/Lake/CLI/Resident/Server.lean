@@ -101,11 +101,6 @@ inductive Phase where
   | freeing
   deriving BEq
 
-/-- The record's `state` of a process in phase `p`. -/
-def Phase.recordState : Phase → String
-  | .idle => "idle"
-  | _ => "building"
-
 /-- What the process does at the moment. -/
 structure Status where
   phase : Phase := .idle
@@ -115,8 +110,9 @@ structure Status where
   completedClients : Nat := 0
   /-- The last driver's return, by the monotonic clock in milliseconds; admission before the first build. -/
   idleSince : Nat
-  /-- Whether the process exits once no client is served. -/
-  exitRequested : Bool := false
+  /-- Why the process exits once no client is served, where an end of a build decided it: the first decision's
+  `reason` and detail for the idle log (`logExit`). -/
+  exitWhy? : Option (String × String) := none
   /-- Set under this lock once an exit is decided: no later build is admitted and no record write follows,
   since `shutdown` removes the record outside this lock. -/
   exiting : Bool := false
@@ -140,6 +136,12 @@ def Status.holdsHash (s : Status) : Bool := s.phase != .idle || s.waiting > 0
 connection that `greet` has not welcomed is no client: it could hold the exit for `greet`'s 10 s, again and again. -/
 def Status.protectsIdle (s : Status) : Bool :=
   s.phase == .building || s.clients > s.completedClients
+
+/-- The record's `state`: `building` while a build runs or frees what it held, and while a build client that `greet`
+counted has not had its build end (`completedClients`); else `idle`. A client that gets no answer from a stopped process
+sends it `SIGKILL` only where it does not say `building` (`buildsNothing`), which would end that client's build. -/
+def Status.recordState (s : Status) : String :=
+  if s.phase != .idle || s.clients > s.completedClients then "building" else "idle"
 
 /-- Rounds the truncated origin up so that the full period elapses before exit. -/
 public def idleDelayMs (originMs periodMs nowMs : Nat) : Nat :=
@@ -264,14 +266,24 @@ structure Server where
 
 def Server.me (st : Server) : ProcId := {pid := st.pid, startTime := st.startTime}
 
-def Server.writeRecord (st : Server) (phase : Phase) (idleSince builds : Nat) : IO Unit := do
+def Server.writeRecord (st : Server) (s : Status) : IO Unit := do
   let sha256s := (← st.hash.atomically get).sha256s
   let r : Record := {
     format, id := st.id, pid := st.pid, startTime := st.startTime, workspace := st.workspace
-    keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state := phase.recordState
-    idleSince, startedAt := st.startedAt, builds, buildCap := st.buildCap, watchSetupMs? := ← st.reuse.setupMs?
+    keyHash := st.keyHash, lakeBuild := st.lakeBuild, port := st.port, state := s.recordState
+    idleSince := s.idleSince, startedAt := st.startedAt, builds := s.builds, buildCap := st.buildCap
+    watchSetupMs? := ← st.reuse.setupMs?
   }
   Resident.writeRecord st.pfx (r.toJson sha256s (← st.memory.atomically get).reading.toJson)
+
+/-- Sets the status to `s`, and writes the record where its `state` changes (`Status.recordState`), unless an exit is
+decided. -/
+def Server.setStatus [Monad m] [MonadLiftT (ST IO.RealWorld) m] [MonadLiftT BaseIO m] (st : Server) (s : Status) :
+    Std.AtomicT Status m Unit := do
+  let prev ← get
+  set s
+  unless s.exiting || s.recordState == prev.recordState do
+    discard <| (st.writeRecord s).toBaseIO
 
 /-- The identities of `paths`. -/
 def snapshot (paths : Array FilePath) : BaseIO (Array (FilePath × Option FileId)) :=
@@ -306,32 +318,44 @@ public def shutdown (pfx : FilePath) (id : String) : IO α := do
   removeSecret id
   IO.Process.forceExit 0
 
-/-- Exits for non-idle causes once no client is served (`clients`). Marks `exiting` under the status and joins the
-background task only after releasing that lock: the task's record notification takes it too. -/
+/-- Appends an exit's decision to `LAKE_RESIDENT_IDLE_LOG`, where set: the origin and period of the idle deadline, the
+decision's time by the monotonic clock, its `reason` and, where the reason has one, its `detail`. The reason is `idle`
+(`idleLoop`), `cap` (`endBuild`), `orphaned` (`exitIfOrphaned`), or that of `exitIfDue`: `memory`, `sigterm`,
+`changed` (the detail names the change, `changed?`), or the end of a build's (`Status.exitWhy?`). -/
+def Server.logExit (st : Server) (reason : String) (origin now : Nat) (detail := "") : BaseIO Unit := do
+  if let some log := st.idleLog? then
+    appendLogLine log <| Json.mkObj <| [("pid", toJson st.pid), ("startTime", toJson st.startTime),
+      ("originMs", toJson origin), ("periodMs", toJson st.idleMs), ("decidedAtMs", toJson now),
+      ("reason", Json.str reason)] ++ (if detail.isEmpty then [] else [("detail", Json.str detail)])
+
+/-- Exits for non-idle causes once no client is served (`clients`), with its decision in the idle log (`logExit`).
+Marks `exiting` under the status and joins the background task only after releasing that lock: the task's record
+notification takes it too. -/
 def Server.exitIfDue (st : Server) (checkFiles memoryOver : Bool) : IO Unit := do
-  let due ← st.status.atomically do
+  let due? ← st.status.atomically do
     let s ← get
-    if s.exiting || s.phase != .idle || s.clients > 0 then return false
-    let due ← do
-      if s.exitRequested || memoryOver || (← st.sigterm.isResolved) then pure true
-      else if checkFiles then pure (← st.changed? (idle := true)).isSome
-      else pure false
-    if due then
-      set {s with exiting := true}
-      st.idleChanged.notifyAll
-    return due
-  if due then
+    if s.exiting || s.phase != .idle || s.clients > 0 then return none
+    let why? ← do
+      if s.exitWhy?.isSome then pure s.exitWhy?
+      else if memoryOver then pure (some ("memory", ""))
+      else if ← st.sigterm.isResolved then pure (some ("sigterm", ""))
+      else if checkFiles then pure ((← st.changed? (idle := true)).map (("changed", ·)))
+      else pure none
+    let some why := why? | return none
+    set {s with exiting := true}
+    st.idleChanged.notifyAll
+    return some (why, s.idleSince, ← IO.monoMsNow)
+  if let some ((reason, detail), origin, now) := due? then
+    st.logExit reason origin now detail
     discard st.reuse.requestStop
     st.reuse.stopBackground
     shutdown st.pfx st.id
 
-/-- Appends an exit's decision to `LAKE_RESIDENT_IDLE_LOG`, where set: the origin and period of the idle deadline, the
-decision's time by the monotonic clock, and `reason`, `idle` (`idleLoop`) or `cap` (`endBuild`). -/
-def Server.logExit (st : Server) (reason : String) (origin now : Nat) : BaseIO Unit := do
-  if let some log := st.idleLog? then
-    appendLogLine log <| Json.mkObj [("pid", toJson st.pid), ("startTime", toJson st.startTime),
-      ("originMs", toJson origin), ("periodMs", toJson st.idleMs), ("decidedAtMs", toJson now),
-      ("reason", Json.str reason)]
+/-- Has the process exit once no client is served (`exitIfDue`), for `reason` with `detail` unless an earlier decision
+gave its own. -/
+def Server.requestExit (st : Server) (reason : String) (detail := "") : BaseIO Unit :=
+  discard <| (show IO Unit from st.status.atomically do
+    modify fun s => {s with exitWhy? := s.exitWhy? <|> some (reason, detail)}).toBaseIO
 
 /-- Exits once the process has reached its cap (`Status.capped`) and no client is served: each build client that
 waited for the turn has had its `mismatch` frame. -/
@@ -370,7 +394,9 @@ def Server.exitIfOrphaned (st : Server) : IO Unit :=
     let s ← get
     unless s.phase != .idle && s.clients == 1 && (← st.sigterm.isResolved) do return
     let some alive := s.clientAlive? | return
-    unless ← alive.get do shutdown st.pfx st.id
+    unless ← alive.get do
+      st.logExit "orphaned" s.idleSince (← IO.monoMsNow)
+      shutdown st.pfx st.id
 
 /-- Reads the pod's memory (`readMemoryInto`) unless a build runs or frees what it held (`Phase`), whose jobs the read
 would compete with; whether the reading has reached the share, `false` where it does not read. No exit acts on a
@@ -385,7 +411,7 @@ end of the process's first memory read gives the record its reading so (`serve`)
 def Server.rewriteRecord (st : Server) : BaseIO Unit :=
   discard <| (show IO Unit from st.status.atomically do
     let s ← get
-    unless s.exiting do st.writeRecord s.phase s.idleSince s.builds).toBaseIO
+    unless s.exiting do st.writeRecord s).toBaseIO
 
 /-- Fixed 500 ms deadlines for the watch's drain (`Reuse.drain`) and exit checks; every second deadline reads the pod's
 memory where no build runs or frees what it held (`readMemory`). Late work never moves the following deadlines. -/
@@ -457,10 +483,10 @@ def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
   -- A build counts as a client from the step that checks the exit: the idle exit either refuses it here or waits for it
   let (part?, state) ← st.status.atomically do
     let s ← get
-    let exiting := s.exiting || s.exitRequested || (← st.sigterm.isResolved)
+    let exiting := s.exiting || s.exitWhy?.isSome || (← st.sigterm.isResolved)
     let part? := if isBuild && exiting then some "exiting" else part?
-    if isBuild && part?.isNone then set {s with clients := s.clients + 1}
-    return (part?, s.phase.recordState)
+    if isBuild && part?.isNone then st.setStatus {s with clients := s.clients + 1}
+    return (part?, (← get).recordState)
   if let some part := part? then
     conn.send (st.mismatch part)
     return none
@@ -469,7 +495,8 @@ def Server.greet (st : Server) (conn : Conn) : IO (Option Greeting) := do
   catch e =>
     if isBuild then
       st.status.atomically do
-        modify fun s => {s with clients := s.clients - 1}
+        let s ← get
+        st.setStatus {s with clients := s.clients - 1}
         st.idleChanged.notifyAll
     throw e
   return some (if isBuild then .build else .status)
@@ -551,15 +578,17 @@ def envLoadView (e : Lake.Env) : String :=
     toString e.initSharedLibPath, toString e.initPath, e.toolchain
   ]
 
-/-- The files that the load of `ws` read: each package's configuration file and manifest, the package overrides, the
-system configuration and the `--packages` files. -/
+/-- The files that a load reads and never writes: the package overrides `overrides`, the `--packages` files and the
+system configuration. -/
+def readOnlyInputs (overrides : FilePath) (opts : BuildOptions) : Array FilePath :=
+  #[overrides] ++ opts.packagesFiles ++ opts.lakeEnv.lakeConfig?.toArray
+
+/-- The files that the load of `ws` read: each package's configuration file and manifest, then `readOnlyInputs`. -/
 def loadInputFiles (ws : Workspace) (opts : BuildOptions) : Array FilePath := Id.run do
   let mut files : Array FilePath := #[]
   for pkg in ws.packages do
     files := files.push pkg.configFile |>.push pkg.manifestFile
-  files := files.push ws.packageOverridesFile ++ opts.packagesFiles
-  if let some cfg := ws.lakeEnv.lakeConfig? then files := files.push cfg
-  return files
+  return files ++ readOnlyInputs ws.packageOverridesFile opts
 
 /-- The compiled configurations of the packages (`LoadConfig.configDir`), which a load writes where it elaborates a
 configuration file. -/
@@ -577,15 +606,23 @@ def configOutputs (ws : Workspace) : BaseIO (Array FilePath) := do
 def loadFiles (ws : Workspace) (opts : BuildOptions) : BaseIO (Array FilePath) :=
   return loadInputFiles ws opts ++ (← configOutputs ws)
 
-/-- The state of each dependency that is a `git` repository, each read on a task of its own. -/
+/-- The directory of the `git` repository that `materializeGitRepo` reads for the package `pkg` of `ws`: for a package
+in the workspace's packages directory, `<packagesDir>/<name>`, whose `subDir` the package's directory can be; else the
+package's directory. -/
+def repoDir (ws : Workspace) (pkg : Package) : FilePath :=
+  let rel := ws.relPkgsDir / pkg.prettyName
+  if rel.components.isPrefixOf pkg.relDir.components then ws.dir / rel else pkg.dir
+
+/-- The state of each dependency that is a `git` repository (`repoDir`), each read on a task of its own. -/
 def gitStates (ws : Workspace) : BaseIO (Array GitState) := do
   let tasks : Array (Task (Option GitState)) ← ws.packages.filterMapM fun pkg => do
     if pkg.wsIdx == 0 then return none
     some <$> BaseIO.asTask (prio := .dedicated) do
-      let repo : GitRepo := ⟨pkg.dir⟩
+      let dir := repoDir ws pkg
+      let repo : GitRepo := ⟨dir⟩
       unless ← repo.gitExists do return none
       return some {
-        name := pkg.prettyName, dir := pkg.dir, url? := ← repo.getRemoteUrl?
+        name := pkg.prettyName, dir, url? := ← repo.getRemoteUrl?
         head? := ← repo.getHeadRevision?, dirty := ← repo.hasDiff
       }
   tasks.filterMapM IO.wait
@@ -1042,21 +1079,26 @@ def gitStateFiles (dir : FilePath) : BaseIO (Array FilePath) := do
       files := files.push (git / FilePath.mk (text.drop 5).trimAscii.toString) |>.push (git / "packed-refs")
   return files
 
-/-- The identities of the inputs of a load (`files`), and of the state files (`gitStateFiles`) of each `git` repository
-that existed then (`git`), taken before the load began (`Server.loadBefore`); each input and repository by its path with
-its links resolved (`realKey`). -/
+/-- The identities of the inputs of a load and of the state files (`gitStateFiles`) of each `git` repository that
+existed then (`git`), taken before the load began (`Server.loadBefore`): the inputs that the load only reads
+(`readOnly`, `readOnlyInputs`) by their paths, and the other inputs (`files`) and the repositories by their paths with
+their links resolved (`realKey`). -/
 structure LoadBefore where
+  readOnly : Array (FilePath × Option FileId)
   files : Array (String × Option FileId)
   git : Array (String × Array (FilePath × Option FileId))
 
-/-- Whether each of `files`, taken after the load, and the state files of each repository of `git`, read now, are as
-they were before the load began (`LoadBefore`). An input or a repository that did not exist then, and a path that no
-input before the load named, have nothing to compare: the load made them, as it makes a missing manifest or clones a
-missing package, or they are of a package that the load found in its configuration files alone. The state files are
-read after `git`, so that `git` holds no change that they miss. The working tree's changes (`dirty`) are not compared:
-they only decide a warning, which the next build takes from the state that it reads (`gitChecks`). -/
+/-- Whether the inputs that the load only reads, read again by their paths, are as they were before the load began
+(`LoadBefore`), one that was missing then missing still, and whether each of `files`, taken after the load, and the
+state files of each repository of `git`, read now, are as they were then. Of `files`, an input of a package or a
+repository that did not exist then, and a path that no input before the load named, have nothing to compare: the load
+made them, as it makes a missing manifest or clones a missing package, or they are of a package that the load found in
+its configuration files alone. The state files are read after `git`, so that `git` holds no change that they miss. The
+working tree's changes (`dirty`) are not compared: they only decide a warning, which the next build takes from the state
+that it reads (`gitChecks`). -/
 def LoadBefore.unchanged (b : LoadBefore) (files : Array (FilePath × Option FileId)) (git : Array GitState) :
     BaseIO Bool := do
+  unless (← snapshot (b.readOnly.map (·.1))) == b.readOnly do return false
   for (path, id?) in files do
     let key ← realKey path
     if let some (_, some id) := b.files.find? (·.1 == key) then
@@ -1070,10 +1112,10 @@ def LoadBefore.unchanged (b : LoadBefore) (files : Array (FilePath × Option Fil
 
 /--
 The identities of the inputs of a load of `opts` and of the state files of its `git` repositories, before the load and
-with no `git` process, as far as the files that the load reads first name them: the root's configuration file, manifest
-and package overrides, the `--packages` files and the system configuration; the inputs and repositories of the kept
-workspace's load; and the configuration file, manifest and directory of each package that the root's manifest, the
-package overrides and the `--packages` files name (`readEntries?`).
+with no `git` process, as far as the files that the load reads first name them: the inputs that it only reads
+(`readOnlyInputs`); the root's configuration file and manifest; the inputs and repositories of the kept workspace's
+load; and the configuration file and manifest of each package that the root's manifest, the package overrides and the
+`--packages` files name (`readEntries?`), with its directory, or for a `git` package its repository's (`repoDir`).
 -/
 def Server.loadBefore (st : Server) (opts : BuildOptions) : BaseIO LoadBefore := do
   let wsDir := opts.wsDir
@@ -1081,8 +1123,8 @@ def Server.loadBefore (st : Server) (opts : BuildOptions) : BaseIO LoadBefore :=
   let overrides := match k? with
     | some k => k.ws.packageOverridesFile
     | none => wsDir / defaultLakeDir / "package-overrides.json"
-  let mut files := #[wsDir / defaultManifestFile, overrides] ++ opts.packagesFiles
-  if let some cfg := opts.lakeEnv.lakeConfig? then files := files.push cfg
+  let readOnly ← snapshot (readOnlyInputs overrides opts)
+  let mut files := #[wsDir / defaultManifestFile]
   if let some root ← resolveConfig? wsDir (opts.configFile?.getD defaultConfigFile) then files := files.push root
   let mut dirs : Array FilePath := #[]
   if let some k := k? then
@@ -1093,7 +1135,7 @@ def Server.loadBefore (st : Server) (opts : BuildOptions) : BaseIO LoadBefore :=
     for name in names do
       let some entry := entries.find? name | continue
       let dir := entryDir wsDir relPkgsDir entry
-      dirs := dirs.push dir
+      dirs := dirs.push (if entry.src matches .git .. then wsDir / relPkgsDir / entry.dirName else dir)
       if let some config ← resolveConfig? dir entry.configFile then files := files.push config
       files := files.push (dir / (entry.manifestFile?.getD defaultManifestFile))
   let mut git : Array (String × Array (FilePath × Option FileId)) := #[]
@@ -1103,7 +1145,7 @@ def Server.loadBefore (st : Server) (opts : BuildOptions) : BaseIO LoadBefore :=
     let state ← snapshot (← gitStateFiles (FilePath.mk key))
     if let some (_, some _) := state[0]? then git := git.push (key, state)
   let ids ← files.mapM fun f => return (← realKey f, ← fileId? f)
-  return {files := ids, git}
+  return {readOnly, files := ids, git}
 
 /-- Keeps `ws`, which this build loaded, with the inputs of its load, unless one changed after the load began
 (`LoadBefore.unchanged`): the workspace could hold what the load read before the change, while the identities that the
@@ -1216,9 +1258,10 @@ def Server.markFreeing (st : Server) : BaseIO Unit := do
   st.status.atomically do
     let s ← get
     if s.exiting then return
-    set {s with phase := .freeing}
+    let s := {s with phase := .freeing}
+    set s
     -- The origin must be readable even if cleanup never finishes.
-    discard <| (st.writeRecord .freeing s.idleSince s.builds).toBaseIO
+    discard <| (st.writeRecord s).toBaseIO
 
 /--
 The SHA-256 of the Lake build's file `f`, given only where the file's identity just before the open and
@@ -1257,7 +1300,7 @@ def Server.writeDigests (st : Server) (sha256s : Array (Option String)) : IO Boo
   st.status.atomically do
     let s ← get
     if s.phase != .idle || s.exiting then return false
-    st.writeRecord .idle s.idleSince s.builds
+    st.writeRecord s
     return true
 
 /--
@@ -1280,14 +1323,16 @@ def Server.startHash (st : Server) : BaseIO Unit := st.status.atomically do
     st.turn.unlock
     st.hash.atomically (modify fun h => {h with state := if written matches .ok true then .done else .stopped})
 
-/-- Publishes the idle record without moving the build-end origin past reply or cleanup. -/
+/-- Moves the process to `idle` and publishes its record (`Status.recordState`) without moving the build-end origin past
+reply or cleanup. -/
 def Server.markIdle (st : Server) : BaseIO Unit := do
   st.status.atomically do
     let s ← get
     if s.exiting then return
-    set {s with phase := .idle, clientAlive? := none}
+    let s := {s with phase := .idle, clientAlive? := none}
+    set s
     st.idleChanged.notifyAll
-    discard <| (st.writeRecord .idle s.idleSince s.builds).toBaseIO
+    discard <| (st.writeRecord s).toBaseIO
   st.startHash
 
 /-- The number of entries of `store`. -/
@@ -1355,14 +1400,14 @@ def Server.endBuild (st : Server) : BaseIO Unit := do
   let stopped ← st.reuse.keepStopped
   unless stopped do resetProcessState st.stderr
   -- A refilled store's jobs may still hold the workers, which the release's tasks would wait for
-  if !left.isEmpty then st.status.atomically (modify fun s => {s with exitRequested := true})
+  if !left.isEmpty then st.requestExit "stores" s!"{left.size} stores refilled after their drop"
   else if !stopped then releasePoolMemory
   st.markIdle
   unless (← st.status.atomically get).exiting do
     st.reuse.startBackground (resetProcessState st.stderr) releasePoolMemory do
       discard <| (show IO Unit from st.status.atomically do
         let s : Status ← get
-        if s.phase == .idle && !s.exiting then st.writeRecord .idle s.idleSince s.builds).toBaseIO
+        if s.phase == .idle && !s.exiting then st.writeRecord s).toBaseIO
 
 /--
 What `lake resident status` reports of `held`: how many jobs of its stores, of its kept store and of
@@ -1449,7 +1494,7 @@ def Server.serveBuild (st : Server) (conn : Conn) (req : BuildRequest) (generati
   if let some part ← st.changed? then
     h.buf.flush (close := true)
     conn.send (st.mismatch part)
-    st.status.atomically (modify fun s => {s with exitRequested := true})
+    st.requestExit "changed" part
     return
   st.missedHandover.set false
   let check ← (do gitChecks (← st.loadInputs h.req.args)).toBaseIO
@@ -1457,18 +1502,20 @@ def Server.serveBuild (st : Server) (conn : Conn) (req : BuildRequest) (generati
     if ← st.importsAgain check then
       h.buf.flush (close := true)
       conn.send (st.mismatch "configImport" [("configImports", toJson (← importEnvMissCount))])
-      st.status.atomically (modify fun s => {s with exitRequested := true})
+      st.requestExit "configImport"
       return
   let result ← (show IO (UInt32 × Bool) from do st.runBuild h (← IO.ofExcept check)).toBaseIO
   st.reply conn h result
   -- A load that imported twice, a first load's two imports arrays or a missed handover: the process
   -- holds no copy of the imported files past this build
-  if (← importEnvMissCount) > 1 then st.status.atomically (modify fun s => {s with exitRequested := true})
+  if (← importEnvMissCount) > 1 then st.requestExit "configImports" s!"{← importEnvMissCount} imports"
 
-/-- Ends a build client's service, including its queued or completed count. -/
+/-- Ends a build client's service, including its queued or completed count, with the record's state that follows
+(`Status.recordState`). -/
 def Server.leave (st : Server) (handler : HandlerState) : BaseIO Unit :=
   st.status.atomically do
-    modify fun s => {s with
+    let s ← get
+    st.setStatus {s with
       clients := s.clients - 1
       waiting := if handler == .waiting then s.waiting - 1 else s.waiting
       completedClients := if handler == .completed then s.completedClients - 1 else s.completedClients}
@@ -1490,7 +1537,7 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
       let (generation, requestMs) ← st.awaitTurn conn handler
       st.reuse.stopBackground requestMs
       try
-        -- A test setting: a wider handoff from the turn to `building`, for the tests of what the hash does in it
+        -- A test setting: a wider handoff from the turn to `building`, for the tests of what happens in it
         if st.turnDelayMs > 0 then IO.sleep st.turnDelayMs.toUInt32
         let admitted ← st.status.atomically do
           let s ← get
@@ -1503,9 +1550,7 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
           return true
         if admitted then
           try
-            st.status.atomically do
-              let s ← get
-              st.writeRecord .building s.idleSince s.builds
+            st.status.atomically do st.writeRecord (← get)
             st.serveBuild conn req generation
           finally
             if (← st.status.atomically get).phase == .building then st.markFreeing
@@ -1526,7 +1571,7 @@ def Server.handle (st : Server) (socket : TCP.Socket) : IO Unit := do
   | _ => pure ()
   st.exitAtCap
   -- A build that ends with `AnonPages` at the share: the process exits once its clients have their answers
-  if ← st.readMemory then st.status.atomically (modify fun s => {s with exitRequested := true})
+  if ← st.readMemory then st.requestExit "memory"
   st.exitIfDue (checkFiles := false) (memoryOver := false)
 
 /-- Accepts each connection, served on a thread of its own. -/
@@ -1617,7 +1662,7 @@ public def serve (id : String) (driver : Driver) : IO UInt32 := do
     memorySettings, memory, lockHandle, signalHandler
   }
   st.watched.set (← snapshot st.watchedFiles)
-  st.writeRecord .idle now 0
+  st.writeRecord {idleSince := now}
   discard <| BaseIO.mapTask (t := firstRead) (prio := .dedicated) fun _ => st.rewriteRecord
   discard <| IO.mapTask (t := sigterm.result?) fun _ => st.exitIfOrphaned
   discard <| IO.asTask (prio := .dedicated) (st.timerLoop (now + 500))

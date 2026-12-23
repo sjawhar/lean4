@@ -1017,9 +1017,6 @@ public structure Build where
   /-- The cache paths of the module units of `prev?` in `keptStore`, once computed (`Kept.cacheOwnersIn`). -/
   moduleOwners : IO.Ref (Option (Std.HashMap String Nat))
   refetched : IO.Ref Nat
-  /-- The calls of the build's store hook at a hit and at a miss, where the test setting
-  `LAKE_RESIDENT_WATCH_COUNT_STORE_HOOK` is `1`. -/
-  hookCalls? : Option (IO.Ref (Nat × Nat)) := none
   cfg : String
   includes : UInt64
   cc? : Option Hash
@@ -1543,18 +1540,6 @@ def setRecordHooks (r? : Option BuildRecs) : BaseIO Unit := do
   outputStatHook.set <| r?.map fun r key hashes linked => r.outputs.atomically (addTo key (hashes, linked))
   serviceHook.set <| r?.map fun r key => r.service.atomically (modify (key :: ·))
 
-/-- `h`, which counts each of its calls in `calls?` (at a hit, at a miss) where that is set. -/
-def countCalls (calls? : Option (IO.Ref (Nat × Nat))) (h : StoreHook) : StoreHook :=
-  match calls? with
-  | none => h
-  | some calls => {
-      hit := fun key ctx => do
-        calls.modify fun (n, m) => (n + 1, m)
-        h.hit key ctx
-      miss := fun key => do
-        calls.modify fun (n, m) => (n, m + 1)
-        h.miss key }
-
 /-- Unsets the hooks of the start of a build, of its store, of its stamp files and of its records, as in a new
 process. -/
 public def resetKeepHooks : BaseIO Unit := do
@@ -1714,9 +1699,7 @@ def Reuse.beginLocked (r : Reuse) (w : Watch) (storeRef : IO.Ref BuildStore) (ct
       keepStopped := ← r.stoppedKeep.swap false, invocation := ← remoteInvocationId.get,
       startAt, exitAt := ← IO.mkRef 0,
       stopWaitMs := ← r.stopWaitMs.get, dropMs := ← r.dropMs.get,
-      refetched := ← IO.mkRef 0, hookCalls? := ← do
-        let some "1" ← IO.getEnv "LAKE_RESIDENT_WATCH_COUNT_STORE_HOOK" | pure none
-        some <$> IO.mkRef (0, 0)
+      refetched := ← IO.mkRef 0,
       cfg, includes, cc?, ignored, summary := ← IO.mkRef none,
       pending? := ← watchLog?.mapM (PendingLog.new · startAt)
     }
@@ -1818,7 +1801,7 @@ def Reuse.beginLocked (r : Reuse) (w : Watch) (storeRef : IO.Ref BuildStore) (ct
   let b := {b with up, dirty, classes, namedNew}
   r.build.set (some b)
   setRecordHooks (some b.recs)
-  storeHook.set (some (countCalls b.hookCalls? (r.hookFor b)))
+  storeHook.set (some (r.hookFor b))
 
 /--
 The start of a build (`buildStartHook`, before the build's job starts): its drain, the watch's roots, its fallback, or
@@ -2991,16 +2974,16 @@ def Build.keep (b : Build) (cpus : Nat) : BaseIO (Option (Kept × KeepStats)) :=
     ccInputs}, st)
 
 
-/-- The build's detailed watch-log object, computed after its exit frame, with its store hook's calls at a hit and at a
-miss where they were counted (`hookCalls?`). -/
+/-- The build's detailed watch-log object, computed after its exit frame, with whether the build ran with a store hook
+(`storeHooked`). -/
 def buildObject (b : Build) (s : Summary) (st : KeepStats) (carry : LinkRecord.Flush) (exitAt : Nat)
-    (hookCalls? : Option (Nat × Nat)) : Json :=
+    (storeHooked : Bool) : Json :=
   let named := b.named.order.map fun p =>
     Json.mkObj [("path", toJson p), ("by", Json.str (if (b.named.paths.find? p).getD false then "stat" else "watch"))]
   let fields : List (String × Json) := [
     ("kind", "build"), ("watch", toJson s.line.watch), ("named", Json.arr named),
     ("invocation", toJson b.invocation), ("startAt", toJson b.startAt), ("exitAt", toJson exitAt),
-    ("storeAtStart", toJson (DPHashMap.foldl (fun n _ _ => n + 1) 0 b.start)),
+    ("storeAtStart", toJson (DPHashMap.foldl (fun n _ _ => n + 1) 0 b.start)), ("storeHook", toJson storeHooked),
     ("stopWaitMs", toJson b.stopWaitMs), ("dropMs", toJson b.dropMs),
     ("namedCount", toJson b.named.count), ("tableMismatch", toJson st.tableMismatch),
     ("mismatches", Json.arr st.mismatches),
@@ -3013,9 +2996,7 @@ def buildObject (b : Build) (s : Summary) (st : KeepStats) (carry : LinkRecord.F
       ("counted", toJson st.reading.counted), ("notCounted", toJson st.reading.notCounted),
       ("linked", toJson st.linkedUnits)]),
     ("carryNs", toJson carry.carryNs), ("carryTrigger", toJson carry.trigger?)]
-  let calls := hookCalls?.toList.map fun (hit, miss) =>
-    ("storeHookCalls", Json.mkObj [("hit", toJson hit), ("miss", toJson miss)])
-  Json.mkObj (fields ++ calls ++ s.line.toJsonFields)
+  Json.mkObj (fields ++ s.line.toJsonFields)
 
 /--
 The keep, after the build's `exit` frame, on the freeing task: a drain at the build's end, then of the build's store
@@ -3023,6 +3004,8 @@ what the process keeps, with its units, edges and records, and the build's objec
 kept store, which the process counts as what it holds, or none where it keeps nothing.
 -/
 public def Reuse.endBuild (r : Reuse) : BaseIO (Option (IO.Ref BuildStore)) := do
+  -- The build's object reports the store hook that the build ran with, which the reset unsets
+  let storeHooked := (← storeHook.get).isSome
   resetKeepHooks
   r.keepStop.set none
   let startMs ← IO.monoMsNow
@@ -3048,7 +3031,7 @@ public def Reuse.endBuild (r : Reuse) : BaseIO (Option (IO.Ref BuildStore)) := d
       if ← b.keepGoing "publish" then
         if let some p := b.pending? then
           let summary := (← b.summary.get).getD {line := frame}
-          p.publish #[buildObject b summary stats carry (← b.exitAt.get) (← b.hookCalls?.mapM (·.get))]
+          p.publish #[buildObject b summary stats carry (← b.exitAt.get) storeHooked]
         r.kept.set (some kept)
         r.keptRef.set kept.store
         return some r.keptRef

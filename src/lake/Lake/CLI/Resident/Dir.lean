@@ -185,7 +185,7 @@ public def defaultGuardPercent : Nat := 75
 public def defaultMemoryMargin : Nat := 1073741824
 public def defaultMeminfo : FilePath := "/proc/meminfo"
 public def defaultWatchMaxNamed : Nat := 100000
-/-- The default build cap: no process serves more builds than one has been tested to serve, its first and 80 more. -/
+/-- The default build cap (`LAKE_RESIDENT_MAX_BUILDS`): the builds that one process serves, its first and 80 more. -/
 public def defaultMaxBuilds : Nat := 81
 
 public def Settings.read : BaseIO Settings := do
@@ -270,7 +270,6 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_WATCH_HOLD_NOTIFY", ""),
     ("LAKE_RESIDENT_WATCH_HOLD_RETIRED", ""),
     ("LAKE_RESIDENT_WATCH_HOLD_KEEP", ""),
-    ("LAKE_RESIDENT_WATCH_COUNT_STORE_HOOK", ""),
     ("LAKE_LINK_CARRY_LOG", "")
   ]
   let pod ← podRoot
@@ -306,13 +305,17 @@ def ensurePrivateDir (dir : FilePath) : BaseIO Bool := do
 
 /--
 The real path of the directory `dir` where it lies under `sandboxTmpfsRoots` and `dir` is a private directory
-(`ensurePrivateDir`), created where missing; `none` where not (the client then builds in its own process).
+(`ensurePrivateDir`), created where missing: the real path read once `dir` has passed that check, itself a private
+directory under those roots; `none` where not (the client then builds in its own process).
 -/
 public def resolveDir (dir : FilePath) : BaseIO (Option FilePath) := do
   let some path ← realPathOf? dir | return none
   unless isCovered path do return none
   unless ← ensurePrivateDir dir do return none
-  return some path
+  -- A link at `dir` when `path` was read can have been replaced since: `path` may name another user's directory
+  let .ok real ← (IO.FS.realPath dir).toBaseIO | return none
+  unless isCovered real && (← isPrivateDir real) do return none
+  return some real
 
 /-- The fixed root of the resident processes' secrets: `/tmp/lake-resident-<uid>/secrets`. No setting moves it. -/
 public def secretRoot : BaseIO FilePath :=

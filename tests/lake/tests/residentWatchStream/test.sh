@@ -22,7 +22,9 @@
 # Lake (LAKE_RESIDENT=0) on one Lake cache with the artifact cache on: W.A's outputs in the first tree then have a third
 # link, which the second tree's Lake recorded, so the first tree's keep reads them as candidates, with names, and only
 # W.A's unit gives candidates, so that their order does not depend on the keep's chunks. With the process off
-# (LAKE_RESIDENT=0) a case has nothing to check and passes; off Linux, where the watch is unavailable, it prints `SKIP:`.
+# (LAKE_RESIDENT=0) a case builds its trees, then its tree once more, the build that its process would run: each build
+# must run in its client, with `reason: off`, and no record may be left (`resident_end`). Off Linux, where the watch is
+# unavailable, a case prints `SKIP:`.
 ALL_CASES=(streamed stopped deadPending guard)
 if [ -z "${RESIDENT_WATCH_STREAM_CASE:-}" ]; then
   ./clean.sh
@@ -46,10 +48,6 @@ if [ "$UNAME" != Linux ]; then
 fi
 
 resident_setup
-if ! resident_on; then
-  echo "residentWatchStream $CASE: no resident process to stream from with the process off"
-  exit 0
-fi
 PYTHON=${PYTHON:-python3}
 export LAKE_RESIDENT_POD_MAX=2 LAKE_RESIDENT_IDLE=600
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -105,8 +103,9 @@ trees() {
   cd "$TREE"
 }
 
-# resident_build: `lake build` here in the case's process, which must succeed; BUILDER is its process. Where its line
-# gives `watch: unavailable`, the case prints `SKIP:` and passes.
+# resident_build: `lake build` here in the case's process (with the process off, in its client, with `reason: off`),
+# which must succeed; BUILDER is its process. Where its line gives `watch: unavailable`, the case prints `SKIP:` and
+# passes.
 resident_build() {
   build --
   cat "$RB_OUT"
@@ -117,6 +116,12 @@ resident_build() {
     echo "SKIP: residentWatchStream $CASE: the watch is unavailable"
     exit 0
   fi
+}
+
+# off_case: the case with the process off: its trees, then the build that its process would run, each in its client
+off_case() {
+  trees
+  resident_build
 }
 
 # settle: waits (at most 60 s) until the case's process reads idle, which it does once its last build's keep has ended
@@ -242,5 +247,6 @@ case_guard() {
 }
 
 echo "# residentWatchStream: $CASE"
-"case_$CASE"
+if resident_on; then "case_$CASE"; else off_case; fi
+resident_end
 echo "residentWatchStream $CASE: passed"
