@@ -1644,8 +1644,7 @@ def diffSnapshots (a b : Snapshot) (o : Owners) (root : String) (edited : Array 
         | .raw => pure true
       if counts then
         unless mods.contains m do order := order.push m
-        let label := if k == "olean" && db.isNone then "missing"
-          else if k == "log" && !(a.logs.contains p && b.logs.contains p) then "trace" else k
+        let label := if k == "olean" && db.isNone then "missing" else k
         mods := mods.insert m (((mods[m]?).getD #[]).push label)
     | none =>
       unless p.endsWith ".hash" && o.files.contains (p.take (p.length - 5)).copy do
