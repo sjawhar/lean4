@@ -8,7 +8,10 @@
 # directory, so that ctest runs the slices as separate tests; `CASES` runs a chosen subset instead, and
 # `bash cases.sh` alone runs every case. With `MODULE_FIXTURES=1` every Lean file a case writes is made a `module` file
 # (`usageCutoffCompiled/modulize.py`) after each state is written, as usageCutoffCompiled's module variants are
-# (`../usageCutoffSealedReaderModules`).
+# (`../usageCutoffSealedReaderModules`); with `CUTOFF_VIA=service` every cutoff-on build compiles through Lake's service
+# mode against the local fake service of the remoteExec tests, with no local fallback, as LINUX-2390's U1 runs its cases
+# (`../usageCutoffSealedReaderService`), and a case whose fresh cutoff-on build or state 0 did not compile N there is
+# INVALID.
 # Cases, each with the outcome it requires:
 #   direct         NO GAP  N imports K, which `import all`s Lean.Environment and Lean.ConstTrie
 #   attributes     NO GAP  K `import all`s only Lean.Attributes, a toolchain module whose own `import all` chain
@@ -177,6 +180,10 @@ fi
 sealed_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
+CUTOFF_VIA=${CUTOFF_VIA:-local}
+if [ "$CUTOFF_VIA" = service ]; then
+  unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_CLIENT LAKE_REMOTE_EXEC_FALLBACK LAKE_REMOTE_EXEC_LOG LAKE_RESTORE_ARTIFACTS
+fi
 rm -rf work && mkdir work && cd work
 
 required() {
@@ -700,6 +707,28 @@ $header"
     fi
   fi
 }
+# cutoff DIR OUT [TRACE]: `lake build -v T` in DIR with the cutoff on (its trace too with TRACE), output to OUT; the
+# exit status. With CUTOFF_VIA=service it compiles through Lake's service mode against the local fake service, with no
+# local fallback, the service's request log in OUT.requests.
+cutoff() {
+  local rc=0 w=$PWD vars=(LAKE_USAGE_CUTOFF=true)
+  [ -n "${3:-}" ] && vars+=(LAKE_USAGE_CUTOFF_TRACE=1)
+  if [ "$CUTOFF_VIA" = service ]; then
+    vars+=(LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_CLIENT="$sealed_dir/../remoteExec/fake_lean_remote.py"
+      LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
+      LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" LAKE_REMOTE_EXEC_FALLBACK=fail
+      FAKE_CAS="$w/$1.svc-cas" FAKE_LOG="$w/$2.requests" LAKE_CACHE_DIR="$w/$1.svc-cache")
+  fi
+  (cd "$1" && env "${vars[@]}" $LAKE build -v T) > "$2" 2>&1 || rc=$?
+  return $rc
+}
+# served LOG: whether the service's request log LOG holds a `run` of T.N
+served() {
+  python3 -c 'import json, os, sys
+p = sys.argv[1]
+rs = [json.loads(l) for l in open(p) if l.strip()] if os.path.exists(p) else []
+sys.exit(0 if any(r.get("method") == "run" and r.get("params", {}).get("target") == "T.N" for r in rs) else 1)' "$1"
+}
 value() { grep -oE 'entries of T\.M: [^ ]+' "$1" | tail -n 1; }
 # usepack_part PACK PART: the bytes of part PART (k, w, u or v) of the usage-cutoff pack PACK (format 3,
 # `doc/dev/usepack.md`), as common.sh's
@@ -809,9 +838,12 @@ import all Lean.Meta.Tactic.Simp.SimpTheorems
 theorem T.n (a : Nat) : a + 0 = a := by simp
 EOF
     fi
-    (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c.out" 2>&1 || rc=$?
+    cutoff "$c" "$c.out" || rc=$?
     if [ "$rc" -ne 0 ] || ! u=$(usepack_part "$c/.lake/build/lib/lean/T/N.usepack" u); then
       cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build failed (exit $rc) or N has no usage record"; return
+    fi
+    if [ "$CUTOFF_VIA" = service ] && ! served "$c.out.requests"; then
+      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the cutoff-on build did not compile N through the service"; return
     fi
     # a control whose W opens the declaration: W's record must name no reader either
     if [ -f "$c/T/W.lean" ]; then
@@ -843,9 +875,12 @@ EOF
   if [ "$c" = toolchainrecord ]; then
     mk "$c" reflect 0
     local rc=0 u sealed used
-    (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c.out" 2>&1 || rc=$?
+    cutoff "$c" "$c.out" || rc=$?
     if [ "$rc" -ne 0 ] || ! u=$(usepack_part "$c/.lake/build/lib/lean/T/N.usepack" u); then
       cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build failed (exit $rc) or N has no usage record"; return
+    fi
+    if [ "$CUTOFF_VIA" = service ] && ! served "$c.out.requests"; then
+      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the cutoff-on build did not compile N through the service"; return
     fi
     sealed=$(printf '%s' "$u" | sed -nE 's/.*"sealedReads":(.*),"specKeys":.*/\1/p')
     used=$(printf '%s' "$u" | sed -nE 's/.*"used":(.*),"version":.*/\1/p')
@@ -869,12 +904,16 @@ EOF
     eval "rcf$s=$rc"
   done
   mk "$c-r1" "$c" 1
-  rcr=0; (cd "$c-r1" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-r1.out" 2>&1 || rcr=$?
+  rcr=0; cutoff "$c-r1" "$c-r1.out" || rcr=$?
   local f0 f1 r1
   f0=$(value "$c-f0.out"); f1=$(value "$c-f1.out"); r1=$(value "$c-r1.out")
   if [ "$rcf0" -ne 0 ] || [ "$rcf1" -ne 0 ] || [ "$rcr" -ne 0 ] || [ -z "$f0" ] || [ -z "$f1" ] || [ -z "$r1" ]; then
     cat "$c-f0.out" "$c-f1.out" "$c-r1.out"
     echo "SEAL-RESULT[$c]: INVALID: fresh builds failed or printed nothing (cutoff off: state 0 exit $rcf0 '$f0', state 1 exit $rcf1 '$f1'; cutoff on: state 1 exit $rcr '$r1')"
+    return
+  fi
+  if [ "$CUTOFF_VIA" = service ] && ! served "$c-r1.out.requests"; then
+    cat "$c-r1.out"; echo "SEAL-RESULT[$c]: INVALID: the fresh cutoff-on build did not compile N through the service"
     return
   fi
   # a refused read returns nothing in any build that records reads; the red run shows the edit changes what it reads
@@ -884,10 +923,14 @@ EOF
   fi
   # State 0 with the cutoff on, the edit, state 1 with the cutoff on, in one tree
   mk "$c" "$c" 0
-  rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "$c-s0.out" 2>&1 || rc=$?
+  rc=0; cutoff "$c" "$c-s0.out" || rc=$?
   if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "SEAL-RESULT[$c]: INVALID: state 0 with the cutoff on failed"; return; fi
+  if [ "$CUTOFF_VIA" = service ] && ! served "$c-s0.out.requests"; then
+    cat "$c-s0.out"; echo "SEAL-RESULT[$c]: INVALID: state 0 with the cutoff on did not compile N through the service"
+    return
+  fi
   edit "$c" "$c"
-  rc=0; (cd "$c" && LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=1 $LAKE build -v T) > "$c-s1.out" 2>&1 || rc=$?
+  rc=0; cutoff "$c" "$c-s1.out" trace || rc=$?
   cat "$c-s1.out"
   local s1 n rebuilt=no
   s1=$(value "$c-s1.out")
