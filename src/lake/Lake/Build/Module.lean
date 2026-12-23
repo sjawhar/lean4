@@ -4315,8 +4315,9 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
       -- did not materialize it (`lazyRemoteRecord`)
       (usageBytes := match usage with
         | .held bytes => pure (some bytes)
-        | .remote d => (fun (r? : Option (ByteArray × ModuleUsage.Digest)) => r?.map (·.1)) <$>
-          fetchRecord? mod.usageFile d none)
+        | .remote d => do
+          let some (bytes, _) ← fetchRecord? mod.usageFile d none | pure none
+          pure (some bytes))
   removeFileIfExists mod.usekeyPartFile
   removeFileIfExists mod.usageCompactFile
   -- A compile with no key writes no `.usekey`, but the binding for its importers (`Module.usebindFile`), as locally
