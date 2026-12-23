@@ -964,29 +964,54 @@ func TestLazyShakeKeepsTheCheckLogAcrossImportFetch(t *testing.T) {
 	}
 }
 
-func TestOrdinaryRehashRebuildsObjectFromEditedC(t *testing.T) {
+func TestOrdinaryRehashRebuildsObjectFromRestoredC(t *testing.T) {
 	c := startCachePolicyCase(t)
 	root := lazyFaultTree(t, "")
 	cc := newNativeRouteCC(t, true)
+	delegate := cc.path
+	cc.path = filepath.Join(t.TempDir(), "capture-cc")
+	captured := filepath.Join(t.TempDir(), "A.c")
+	nativeRouteWrite(t, cc.path, `#!/bin/bash
+set -e
+args=("$@")
+for i in "${!args[@]}"; do
+  case "${args[i]}" in
+    */ir/P/A.c|ir/P/A.c) cp -- "${args[i]}" "$NATIVE_ROUTE_C_INPUT" ;;
+  esac
+done
+exec "$NATIVE_ROUTE_CC_DELEGATE" "${args[@]}"
+`, 0755)
+	env := append(slices.Clone(lazyFaultNoCache),
+		"LAKE_CC_ENV=NATIVE_ROUTE_CC_LOG,LEAN_SYSROOT,NATIVE_ROUTE_C_INPUT,NATIVE_ROUTE_CC_DELEGATE",
+		"NATIVE_ROUTE_C_INPUT="+captured, "NATIVE_ROUTE_CC_DELEGATE="+delegate)
 	const target = "+P.A:c.o.export"
-	nativeRouteOK(t, c, root, cc, false, lazyFaultNoCache, "build", target)
+	nativeRouteOK(t, c, root, cc, false, env, "build", target)
 	file := lostReaderFile(root, "A", "c")
 	object := filepath.Join(root, integrityBuildDir, "ir/P/A.c.o.export")
-	original, originalCalls := integrityRead(t, object), cc.calls(t)
-	if originalCalls == "" {
+	originalC, originalCalls := integrityRead(t, file), cc.calls(t)
+	if originalCalls == "" || len(integrityRead(t, object)) == 0 {
 		t.Fatal("the ordinary seed did not drive the local C compiler")
 	}
-	nativeRouteOK(t, c, root, cc, false, lazyFaultNoCache, "build", "--rehash", target)
+	integrityEqual(t, captured, originalC)
+	nativeRouteOK(t, c, root, cc, false, env, "build", "--rehash", target)
 	if cc.calls(t) != originalCalls {
 		t.Fatal("unchanged C bytes rebuilt the native object")
 	}
 	info := integrityStat(t, file)
-	edited := append(integrityRead(t, file), []byte("\nint lake_rehash_probe = 1;\n")...)
+	edited := append(bytes.Clone(originalC), []byte("\nint lake_rehash_probe = 1;\n")...)
 	integrityReplace(t, file, edited, false, info.ModTime())
-	out := nativeRouteOK(t, c, root, cc, false, lazyFaultNoCache, "build", "--rehash", target)
-	integrityEqual(t, file, edited)
-	if bytes.Equal(integrityRead(t, object), original) || cc.calls(t) == originalCalls || c.fake.executeCount.Load() != 0 {
-		t.Fatalf("ordinary --rehash did not rebuild the object from edited C bytes:\n%s", out)
+	// Make the compiler observe the selected C bytes, even if a recovered
+	// source could otherwise reuse the original native object.
+	integrityOK(t, os.Remove(object))
+	integrityOK(t, os.Remove(captured))
+	out := nativeRouteOK(t, c, root, cc, false, env, "build", "--rehash", target)
+	if got := integrityRead(t, captured); !bytes.Equal(got, originalC) {
+		t.Fatalf("ordinary --rehash let the native compiler adopt edited generated C: got %s, want %s",
+			digest.NewFromBlob(got), digest.NewFromBlob(originalC))
+	}
+	integrityEqual(t, file, originalC)
+	if len(integrityRead(t, object)) == 0 || cc.calls(t) == originalCalls || c.fake.executeCount.Load() != 0 {
+		t.Fatalf("ordinary --rehash did not rebuild the object locally from restored generated C:\n%s", out)
 	}
 }
 

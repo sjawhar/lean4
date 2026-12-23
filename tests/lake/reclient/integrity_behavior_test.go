@@ -550,6 +550,7 @@ func TestServiceStampAdmissionAfterLocalEdits(t *testing.T) {
 	for _, cutoff := range []string{"0", "1"} {
 		t.Run("cutoff="+cutoff, func(t *testing.T) {
 			c := startCachePolicyCase(t)
+			calls := observeNativeRoute(c, nil)
 			variant := integrityStampTree(t, "bbbb")
 			const olean = integrityBuildDir + "lib/lean/P/A.olean"
 			integrityStampBuild(t, c, variant, cutoff, nil)
@@ -567,6 +568,7 @@ func TestServiceStampAdmissionAfterLocalEdits(t *testing.T) {
 					c.cache = filepath.Join(t.TempDir(), "cache")
 					root := integrityStampTree(t, "aaaa")
 					file := filepath.Join(root, olean)
+					importer := filepath.Join(root, integrityBuildDir, "lib/lean/P/B.olean")
 					stamp := filepath.Join(root, integrityBuildDir, "outputs.stamps")
 					integrityStampBuild(t, c, root, cutoff, nil)
 					baseline := integrityStampBuild(t, c, root, cutoff, nil)
@@ -574,6 +576,7 @@ func TestServiceStampAdmissionAfterLocalEdits(t *testing.T) {
 						t.Fatalf("unchanged control failed to take the stamps: %v", baseline)
 					}
 					good, hash := integrityRead(t, file), integrityRead(t, file+".hash")
+					goodImporter := integrityRead(t, importer)
 					if len(good) != len(other) || bytes.Equal(good, other) ||
 						len(hash) != len(otherHash) || bytes.Equal(hash, otherHash) {
 						t.Fatal("variant is not a different output of the same size")
@@ -583,9 +586,12 @@ func TestServiceStampAdmissionAfterLocalEdits(t *testing.T) {
 						t.Fatal("settled output is not the verified cache inode")
 					}
 					mtime := integrityStat(t, file).ModTime()
-					wantBytes := good
 					var args []string
-					var wantStamp, importerMayChange bool
+					var wantStamp bool
+					changed := strings.HasPrefix(name, "in-place") || strings.HasPrefix(name, "replaced")
+					// The speed test has a distinct missing-entry boundary:
+					// no stamp and no hash may defer repair to the import request.
+					missingEntry := name == "in-place-missing-hash-no-stamp"
 					switch name {
 					case "deleted":
 						integrityOK(t, os.Remove(file))
@@ -619,10 +625,9 @@ func TestServiceStampAdmissionAfterLocalEdits(t *testing.T) {
 						integrityOK(t, os.Remove(file+".hash"))
 					case "replaced", "replaced-intact", "replaced-damaged-stamp":
 						integrityReplace(t, file, other, true, mtime)
-						wantBytes = other
+						// A replaced inode cannot authorize bytes different from the trace.
 						if name != "replaced-intact" {
 							integrityRewrite(t, file+".hash", otherHash)
-							importerMayChange = true
 						}
 						if name == "replaced-damaged-stamp" {
 							data := integrityRead(t, stamp)
@@ -635,27 +640,21 @@ func TestServiceStampAdmissionAfterLocalEdits(t *testing.T) {
 							integrityOK(t, os.Remove(stamp))
 						}
 						integrityRewrite(t, file, other)
-						wantBytes = other
 						switch {
 						case strings.Contains(name, "missing-hash"):
 							integrityOK(t, os.Remove(file+".hash"))
-							importerMayChange = true
 						case strings.Contains(name, "other-hash"):
 							wrongHash := []byte("0123456789abcdef")
 							if bytes.Equal(wrongHash, hash) || bytes.Equal(wrongHash, otherHash) {
 								t.Fatal("wrong-hash control matches a real output")
 							}
 							integrityRewrite(t, file+".hash", wrongHash)
-							importerMayChange = true
-						default:
-							// With all recorded metadata and the trusted .hash intact,
-							// a replay deliberately uses the existing hash.
-							wantStamp = true
 						}
 					}
 
 					readsBefore := c.fake.CAS.BlobReads(digest.NewFromBlob(good))
 					compilesBefore := c.compiles.Load()
+					before := len(calls())
 					rows := integrityStampBuild(t, c, root, cutoff, nil, args...)
 					a, b := rows["P.A"].Result, rows["P.B"].Result
 					if (a == "stamp") != wantStamp {
@@ -666,16 +665,26 @@ func TestServiceStampAdmissionAfterLocalEdits(t *testing.T) {
 							t.Errorf("P.B took a stamp under %s", name)
 						}
 					}
-					if !importerMayChange {
-						if (a != "stamp" && a != "local-cache") || (b != "stamp" && b != "local-cache") ||
-							c.compiles.Load() != compilesBefore {
-							t.Errorf("unchanged inputs did not replay locally: P.A=%s, P.B=%s", a, b)
+					if missingEntry {
+						if a != "local-cache" || (b != "executed" && b != "cached") {
+							t.Errorf("missing-entry boundary did not hand the importer to the service: P.A=%s, P.B=%s", a, b)
 						}
-					} else if cutoff == "0" && (a != "local-cache" || (b != "executed" && b != "cached")) {
-						t.Errorf("changed import did not send the importer to the service: P.A=%s, P.B=%s", a, b)
-					}
-					if !importerMayChange {
-						integrityEqual(t, file, wantBytes)
+					} else {
+						if got := integrityRead(t, file); !bytes.Equal(got, good) {
+							t.Fatalf("stamp repair adopted corrupted P.A.olean in %s: got %s, want trace-original %s",
+								name, digest.NewFromBlob(got), digest.NewFromBlob(good))
+						}
+						integrityEqual(t, file+".hash", hash)
+						integrityEqual(t, importer, goodImporter)
+						if (a != "stamp" && a != "local-cache" && !(changed && a == "cached")) ||
+							(b != "stamp" && b != "local-cache") || c.compiles.Load() != compilesBefore {
+							t.Errorf("trace-original inputs did not permit importer replay: P.A=%s, P.B=%s", a, b)
+						}
+						for _, call := range calls()[before:] {
+							if moduleAction(call.command.GetArguments(), "src/P/B.lean") {
+								t.Errorf("repair submitted P.B instead of replaying its trace: %v", call.command.GetArguments())
+							}
+						}
 					}
 					switch name {
 					case "deleted":
@@ -684,9 +693,14 @@ func TestServiceStampAdmissionAfterLocalEdits(t *testing.T) {
 						}
 					case "hash-missing-same":
 						integrityEqual(t, file+".hash", hash)
-					case "bad-entry", "replaced-intact":
+					case "bad-entry":
 						if os.SameFile(integrityStat(t, file), integrityStat(t, entry)) {
 							t.Fatal("a different output was relinked to the unverified cache entry")
+						}
+					case "replaced", "replaced-intact", "replaced-damaged-stamp":
+						integrityEqual(t, file+".replacement.link", other)
+						if os.SameFile(integrityStat(t, file), integrityStat(t, file+".replacement.link")) {
+							t.Fatal("replay took the unrelated replacement inode")
 						}
 					case "mtime-other":
 						if !os.SameFile(integrityStat(t, file), integrityStat(t, entry)) {
@@ -697,7 +711,7 @@ func TestServiceStampAdmissionAfterLocalEdits(t *testing.T) {
 							t.Fatal("output manifest is empty")
 						}
 					}
-					if importerMayChange && strings.HasPrefix(name, "in-place") {
+					if strings.HasPrefix(name, "in-place") && (strings.Contains(name, "missing-hash") || strings.Contains(name, "other-hash")) {
 						again := integrityStampBuild(t, c, root, cutoff, nil)
 						if cutoff == "0" && (again["P.B"].Result != "stamp" && again["P.B"].Result != "local-cache") {
 							t.Fatalf("settled importer did not replay: %v", again)
