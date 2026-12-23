@@ -252,10 +252,13 @@ public structure Facts (m : Type → Type) where
   is the one without it (`sealBreach?`). -/
   sealReach? : Option SealReach := none
   /-- The finer usage keys to read whole (LINUX-4034): each record of such a key is decided by the whole digest it keeps
-  beside its keyed one, as the release before the key decided it. `decide` adds the release's default set
-  (`Lean.ModuleUsage.UsageKey.releaseDefaultOff`); Lake fills this from `LAKE_USAGE_KEYS_OFF`, the gate from its own
-  setting. -/
+  beside its keyed one, as the release before the key decided it. `decide` adds the default set (`defaultOff`); Lake
+  fills this from `LAKE_USAGE_KEYS_OFF`, the gate from its own setting. -/
   keysOff : Array ModuleUsage.UsageKey := #[]
+  /-- The release's default set of keys read whole (`Lean.ModuleUsage.UsageKey.releaseDefaultOff`), which `decide` reads
+  whole beside `keysOff`, with the cause `default-off`. Lake fills it from `usageKeysDefaultOff`, where a test adds
+  keys. -/
+  defaultOff : Array ModuleUsage.UsageKey := ModuleUsage.UsageKey.releaseDefaultOff
 
 /-- The decided module's direct imports that are workspace modules (`directModulesOf`). -/
 public def Facts.directModules (f : Facts m) : Array Name :=
@@ -843,12 +846,19 @@ public def decide (f : Facts m) : m Decision := do
       unless (digest (scopeRows.getD (ext, ns) #[])).vouchedEq recorded do
         return .compile {rule := "read-scopes", extension? := ext, cause? := ModuleUsage.WholeCause.notKeyed.name}
           s!"the {ext} entries of namespace {ns} in its closure changed"
-    let off (k : ModuleUsage.UsageKey) : Bool :=
-      (f.keysOff ++ ModuleUsage.UsageKey.releaseDefaultOff).any (·.name == k.name)
+    -- why a key is read whole, if it is: the caller's set first, then the default set
+    let offCause (k : ModuleUsage.UsageKey) : Option ModuleUsage.WholeCause :=
+      if f.keysOff.any (·.name == k.name) then some .keyOff
+      else if f.defaultOff.any (·.name == k.name) then some .defaultOff
+      else none
+    let offNote : Option ModuleUsage.WholeCause → ModuleUsage.UsageKey → String
+      | some .defaultOff, k => s!", and its key {k.name} is in the release's default set"
+      | _, _ => ""
     -- Instance lookups read by key (`readTrees` of kind `unify`) record their classes too (`readInstances`), the
     -- release's per-class form: with the instance key on the queries decide, with it read whole the classes do.
     let instKeyed := usage.readTrees.any (·.kind.key.name == ModuleUsage.UsageKey.inst.name)
-    unless instKeyed && !off .inst do
+    let instOff := if instKeyed then offCause .inst else none
+    unless instKeyed && instOff.isNone do
       let instRows := ModuleUsage.addKeyedRows current (·.extInsts) id <|
         usage.readInstances.foldl (fun rows (cls, _) => rows.insert cls #[]) {}
       for (cls, recorded) in usage.readInstances do
@@ -856,12 +866,12 @@ public def decide (f : Facts m) : m Decision := do
         unless now.vouchedEq recorded do
           return .compile
               {rule := "read-instances", extension? := instanceExtensionName,
-               cause? := if instKeyed then some ModuleUsage.WholeCause.keyOff.name else cause instanceExtensionName}
-            s!"the instances of {cls} in its closure changed"
+               cause? := if instKeyed then instOff.map (·.name) else cause instanceExtensionName}
+            s!"the instances of {cls} in its closure changed{offNote instOff .inst}"
     -- Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys): a trie of an indexed extension read by key compiles
     -- the module only when the entries that its recorded queries of that trie select changed
     -- (`Lean.ModuleUsage.treeSelectionDigest`). An unchanged closure digest of the whole extension shows that at once;
-    -- a key read whole (`Facts.keysOff`, with the release's default set) is decided by that digest alone, as the
+    -- a key read whole (`Facts.keysOff`, `Facts.defaultOff`) is decided by that digest alone, as the
     -- release before the key decided it, except instances, whose classes decide (above).
     unless usage.readTrees.isEmpty do
       let treeRows := ModuleUsage.addKeyedRows current (·.extMods) id <|
@@ -869,12 +879,11 @@ public def decide (f : Facts m) : m Decision := do
       let closure := current.map fun (mm, imp) => (mm, imp.toOwnReadDigests.toImportReadDigests)
       for r in usage.readTrees do
         if (digest (treeRows.getD r.ext #[])).vouchedEq r.whole then continue
-        if off r.kind.key then
+        if let some off := offCause r.kind.key then
           if r.kind.key.name == ModuleUsage.UsageKey.inst.name then continue
           return .compile
-              {rule := "read-tree", extension? := r.ext, tree? := some r.trie.toNat,
-               cause? := ModuleUsage.WholeCause.keyOff.name}
-            s!"the {r.ext} entries of its closure changed"
+              {rule := "read-tree", extension? := r.ext, tree? := some r.trie.toNat, cause? := off.name}
+            s!"the {r.ext} entries of its closure changed{offNote (some off) r.kind.key}"
         let idx := usage.treeQueries.indexFor r.ext
         unless (ModuleUsage.treeSelectionDigest idx r.ext r.kind r.trie closure r.fixed).vouchedEq r.selection do
           return .compile {rule := "read-tree", extension? := r.ext, tree? := some r.trie.toNat}
@@ -1062,6 +1071,16 @@ public def usageKeysOff : BaseIO (Except String (Array ModuleUsage.UsageKey)) :=
   return (ModuleUsage.UsageKey.parseList ((← IO.getEnv "LAKE_USAGE_KEYS_OFF").getD "")).mapError
     ("LAKE_USAGE_KEYS_OFF: " ++ ·)
 
+/-- The release's default set of keys read whole (`Facts.defaultOff`): `Lean.ModuleUsage.UsageKey.releaseDefaultOff`
+with the keys a test adds through `LAKE_USAGE_KEYS_DEFAULT_OFF_TEST` (`UsageKey.parseList`; unset or empty: none), or
+the error that names one it does not know, which fails the build. -/
+public def usageKeysDefaultOff : BaseIO (Except String (Array ModuleUsage.UsageKey)) := do
+  let some s ← IO.getEnv "LAKE_USAGE_KEYS_DEFAULT_OFF_TEST" | return .ok ModuleUsage.UsageKey.releaseDefaultOff
+  return match ModuleUsage.UsageKey.parseList s with
+    | .ok ks => .ok <| ks.foldl (init := ModuleUsage.UsageKey.releaseDefaultOff) fun acc k =>
+      if acc.any (·.name == k.name) then acc else acc.push k
+    | .error e => .error s!"LAKE_USAGE_KEYS_DEFAULT_OFF_TEST: {e}"
+
 /-- What a stale module's usage records say about it (`Module.usageVerdict`). -/
 public inductive UsageVerdict
   /-- Nothing the module used changed meaning, and every module of its closure has a trusted usage record: its
@@ -1146,6 +1165,9 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
   let keysOff ← match ← usageKeysOff with
     | .ok ks => pure ks
     | .error e => error e
+  let defaultOff ← match ← usageKeysDefaultOff with
+    | .ok ks => pure ks
+    | .error e => error e
   let f : UsageDecide.Facts JobM := {
     module := mod.name
     eligible := mod.usageEligible
@@ -1153,6 +1175,7 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     closure
     isModule := presetup.isModule
     keysOff
+    defaultOff
     binding := do
       let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
         | return .error (bindingRefusal mod.name ".usekey" "it has no usage key")
@@ -1376,8 +1399,11 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
   let keysOff ← match ← usageKeysOff with
     | .ok ks => pure ks
     | .error e => error e
+  let defaultOff ← match ← usageKeysDefaultOff with
+    | .ok ks => pure ks
+    | .error e => error e
   return {
-    module := mod.name, eligible := mod.usageEligible, closure, isModule := presetup.isModule, keysOff
+    module := mod.name, eligible := mod.usageEligible, closure, isModule := presetup.isModule, keysOff, defaultOff
     directImports := presetup.directImports.map edge
     binding := pure binding
     modsys := pure modsys
@@ -1532,7 +1558,7 @@ def FactMemo.factsWith {n : Type → Type} [Monad n] (memo : FactMemo) (f : Usag
     {c with level := match c.level with | .exported => .private | .private => .exported | .plain => .plain}
   { module := f.module, eligible := f.eligible, closure, isModule := f.isModule != (mode == .flipModule)
     directImports := f.directImports, toolchainIndex? := f.toolchainIndex?, sealReach? := f.sealReach?
-    keysOff := f.keysOff
+    keysOff := f.keysOff, defaultOff := f.defaultOff
     binding := ask "binding" memo.binding? (.error (unread "binding"))
     modsys := ask "modsys" memo.modsys? (.error (unread "modsys"))
     closureChangedFast := ask "closureChangedFast" memo.closureChangedFast? true
