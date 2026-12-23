@@ -4855,9 +4855,15 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
   count result.cached
   let run := RemoteOutcome.ofRun result (result.outputs.filterMap fun o =>
     (outputFiles.find? (·.1 == o.rel)).map fun (_, ext, _) => (ext, o.digest))
+  -- The service's read record (`remoteReadsOutput`) names the action's input root and the times and inode numbers of
+  -- the files the compile opened, so a run past the action cache gives other bytes for it: the replay must give each
+  -- other output's bytes, and the read record's only when it is the blob to recover
+  let compared (ext : String) : Bool :=
+    ext != remoteReadsOutput.ext || (record.outputs.get? ext).any (·.digest == digest)
   unless result.exitCode == 0 && result.action == record.action &&
       result.outputs.size == record.outputs.size &&
       record.outputs.toList.all (fun (ext, expected) =>
+        !compared ext ||
         (outputFiles.find? (·.2.1 == ext)).any fun (rel, _, _) =>
           result.outputs.any fun o =>
             o.rel == rel && o.digest == expected.digest && o.executable == expected.executable) do
