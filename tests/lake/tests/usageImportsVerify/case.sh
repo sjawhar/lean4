@@ -974,6 +974,60 @@ EOF
   test_cmd_fails grep -F 'the scope does not hold T.Edit' verify.json
   ;;
 
+# Case 114 (nlk7v order 2, D2: machcsl's MachCSLMeta, `precompileModules`, has its shared library
+# libmachcsl_MachCSLMeta.so): the library T is built with its shared library (`defaultFacets`), which Lake links from
+# its modules' objects. Dropping T.Edit's unread import changes T.Edit's `.c` (its imports' initializers), so its object,
+# and so the library's binary and its `.hash`. They are T's modules' as their objects are: not compared in a round that
+# edits one of them, and T.Edit verifies (before, a file no module owns differed, and T.Edit was dropped)
+lib-binary)
+  base
+  printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf 'defaultFacets = ["leanArts", "shared"]\n' >> lakefile.toml
+  prepare T -- T.Base T.Edit T.Spare
+  ls .lake/build/lib/lib*T*.so > /dev/null || { echo "FAILURE: T's shared library was not built"; exit 1; }
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified'
+  rexpect verify.json 'errors.0=null' 'rounds.0.differ.0=null' 'rounds.0.build#0' 'rounds.1=null'
+  ;;
+
+# Case 115 (nlk7v order 2, D1: each of 18 modules was reached from CI's roots only through one import that a proposal
+# of the group removed): `--roots` with the root T.Top, as CI's run (a run without it also builds each edited module).
+# T.Top imports T.Edit, which imports T.Base and T.Spare, the only path to T.Spare; T.Spare imports T.Base and reads
+# nothing of it. The report proposes both drops. In round 1, the build exits 0 and T.Spare is not built at all
+# (`missing`): T.Edit's dropped import, not T.Spare's, took it out of the build, so T.Edit's proposal is dropped, and
+# T.Spare's verifies in round 2 (before, T.Spare blamed its own proposal, a bystander, and then T.Edit's, so both were
+# dropped)
+cut-reach)
+  base
+  printf 'import T.Base\ndef spare : Nat := 11\n' > T/Spare.lean
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
+  toml
+  test_run build +T.Top
+  MODS="T.Base T.Edit T.Spare T.Top"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.Edit,T.Spare $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  $LAKE usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json --report-only
+  "$PY" - <<'EOF'
+import json
+r = json.load(open('report.json'))
+want = {('T', 'Edit'): [['T', 'Spare']], ('T', 'Spare'): [['T', 'Base']]}
+for x in r['modules']:
+    x['remove'] = want.get(tuple(x['name']), [])
+    x['replace'] = None
+r['status'] = 'findings'
+json.dump(r, open('report.json', 'w'), indent=1)
+EOF
+  printf '+T.Top\n' > ../$NAME.roots
+  graph ../$NAME.graph.json T.Top:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:T.Base
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped' 'T.Spare remove=verified'
+  test_cmd grep -F 'round 1: T.Spare is no longer built: an import T.Edit removes is T.Spare or imports it' verify.json
+  rexpect verify.json 'errors.0=null' 'rounds.0.split=false' 'rounds.0.dropped.0.1=Edit' 'rounds.0.dropped.1=null' \
+    'rounds.1.tried.0.1=Spare' 'rounds.1.build#0' 'rounds.2=null'
+  ;;
+
 # Case 107 (SpeedLead's quality review of 1664ecc4, finding 2): T.Noisy's log differs between the baseline's two builds
 # (its first compile under `verify` logs `first`, the others `later`), so T.Edit's proposal is `invalid` and T.Noisy's
 # log, and only its log, is excepted from the later comparisons. Its fifth compile, the restored build's, also changes
