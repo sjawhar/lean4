@@ -96,7 +96,10 @@ Knobs, all through the environment:
                       another format (only its version tells it apart); `TARGET:forged`: the answer of the target's
                       `LakeHash` run (`TARGET:hashes`) carries in its line `records/reads` the record with no
                       observation, as a service that returns other bytes than the record's digest names;
-                      `TARGET:dropped`: that answer leaves out the line; the action cache keeps the original result
+                      `TARGET:dropped`: that answer leaves out the line; `TARGET:forged-eager`: the result keeps the
+                      record's digest, and a materialize of it on this connection writes the same record with no
+                      observation, as a service whose store returns other bytes than the digest names; the action
+                      cache keeps the original result
   FAKE_DROP_ONCE      digests, space-separated: the first `run` that gives one of them as an input by digest
                       answers as if the CAS lacked it, once per digest (the marker
                       `<FAKE_CAS>.dropped-<hash>` records it), as a service that lost blobs
@@ -184,6 +187,7 @@ _inflight = 0
 _max_inflight = 0
 _gone = threading.Event()  # end of input: the client is gone
 _wrong_output_digests = {}  # reported digest -> original digest, only for the opt-in fixture
+_forged_reads = {}  # a read record's digest -> the digest of the forged bytes a materialize writes (forged-eager)
 _inline_source_path = False  # this connection's `hello` answered `inlineSourcePath: true`
 
 
@@ -331,6 +335,20 @@ def tamper_reads(res, target):
     # These change only the target's `LakeHash` answer (`tamper_hash_answer`)
     if mode in ("forged", "dropped"): return res
     own = [o for o in res["outputs"] if o["rel"] == "reads.json"]
+    if mode == "forged-eager":
+        # The result keeps the record's digest; a materialize of it writes the record with no observation
+        if own:
+            rec = json.load(open(blob_path(own[0]["digest"])))
+            rec["reads"] = []
+            fd, tmp = tempfile.mkstemp(prefix="fake-reads-")
+            try:
+                with os.fdopen(fd, "wb") as f: f.write(json.dumps(rec).encode())
+                forged = put(tmp)
+            finally:
+                os.remove(tmp)
+            with _lock:
+                _forged_reads[own[0]["digest"]] = forged
+        return res
     outs = [o for o in res["outputs"] if o["rel"] != "reads.json"]
     if mode == "v99":
         rec = json.load(open(blob_path(own[0]["digest"]))) if own else {"reads": []}
@@ -730,6 +748,16 @@ def materialize(p):
         if WRONG_OUTPUT_TARGET:
             with _lock:
                 digest = _wrong_output_digests.get(digest, digest)
+        with _lock:
+            forged = _forged_reads.get(digest)
+        if forged:
+            # Other bytes than the digest names, written unchecked
+            os.makedirs(os.path.dirname(f["path"]), exist_ok=True)
+            tmp = tmp_name(f["path"])
+            shutil.copyfile(blob_path(forged), tmp)
+            os.chmod(tmp, 0o444); os.replace(tmp, f["path"])
+            written += 1; nbytes += int(forged.split("/")[1])
+            continue
         src = blob_path(digest)
         if os.path.exists(f["path"]) and file_digest(f["path"]) == digest:
             present += 1; continue
