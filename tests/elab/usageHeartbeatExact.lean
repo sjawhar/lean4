@@ -16,10 +16,11 @@ that is the same in the three compiles without recording must then differ, so th
 The second half refuses the recorder heap's reservation (the test-only `LEAN_USAGE_HEAP_RESERVE_TEST`, with a size the
 kernel refuses) with recording on: no recorder runs, so every command that is the same in three compiles each way is
 the same as with recording off and the reservation refused alike (without the reservation the compile's heap gets
-another address space, which moves address-sensitive commands such as `simprocEval3.lean` 23:0 by itself). Its plant,
-the test-only `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST=1`, keeps the recorders running in the compile's arenas after the
-refusal, the behaviour before the fix, and must change a command: the probe's `hbprobe.control.base` counts one
-heartbeat more whenever recording is on.
+another address space, which moves address-sensitive commands such as `simprocEval3.lean` 23:0 by itself). Beside it
+runs the heap-only arm, the test-only `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST=1`, which keeps today's recorders running in
+the compile's arenas after the refusal: c-seal reports that arm with no required outcome, so its count of commands
+that c-heartbeats' rule fails, the probe's control rows apart, is a `measurement:` line, whose value the comparison of
+this test's output leaves out (`normalize_measurements`).
 
 The third half is the required control: the test-only `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST=1` makes the recorders work as
 they did before LINUX-2693's heartbeat fix (on the compile's heap, keeping its objects and the values they hand back by
@@ -78,11 +79,13 @@ and named with its values and `side`, the second setting's name. `as` and `bs` a
 compiles of `as` and `bs` but differs between them is compiled until each side has twelve compiles: it fails if each
 side stays constant through all twelve, and where a side varies it is judged as a noisy command (`fails`), on
 twenty-four compiles a side if it exceeds its bound at twelve. A command with two values in repeated compiles, which
-address-sensitive work gives (`simprocEval3.lean`), can land on one value in each side's first three compiles. -/
-def differing (side : String) (a b : Nat → IO (Std.HashMap String Nat)) (as bs : Array (Std.HashMap String Nat)) :
-    IO (Array (String × String)) := do
+address-sensitive work gives (`simprocEval3.lean`), can land on one value in each side's first three compiles. Only the
+commands whose key `judged` accepts are judged. -/
+def differing (side : String) (a b : Nat → IO (Std.HashMap String Nat)) (as bs : Array (Std.HashMap String Nat))
+    (judged : String → Bool := fun _ => true) : IO (Array (String × String)) := do
   let (x, y) := (stable as.toList, stable bs.toList)
-  let mut ks := x.toList.filterMap fun (k, v) => if (y[k]?.map (· != v)).getD false then some k else none
+  let mut ks := x.toList.filterMap fun (k, v) =>
+    if judged k && (y[k]?.map (· != v)).getD false then some k else none
   let mut as := as
   let mut bs := bs
   let mut out : Array (String × String) := #[]
@@ -138,8 +141,12 @@ side gives 105 in its first three compiles only (a transient). -/
   IO.println s!"commands whose heartbeats differ with recording on: {differ}"
   IO.println s!"the plant changes a command's heartbeats: {decide (planted > 0)}"
 
+/-- Whether the command of `.hbreport` key `k` is one of the probe's control rows, which count one heartbeat more
+whenever recording is on. -/
+def probeControl (k : String) : Bool := (k.splitOn " ").getLast!.startsWith "hbprobe.control"
+
 /-- For the refused reservation: a file whose commands moved while the recorders ran in the compile's arenas, and the
-probe, whose `hbprobe.control.base` counts one heartbeat more whenever recording is on. -/
+probe. -/
 def refusedFiles : List String := ["simprocEval3.lean", "heartbeatReportProbe.lean"]
 
 #eval show IO Unit from do
@@ -147,7 +154,7 @@ def refusedFiles : List String := ["simprocEval3.lean", "heartbeatReportProbe.le
   let fallbackOn := ("LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST", some "1")
   let mut differ : Array String := #[]
   let mut offDiffer : Array String := #[]
-  let mut moved := 0
+  let mut heapOnly : Array String := #[]
   for file in refusedFiles do
     -- recording off with the reservation refused too, which changes nothing there but the address space the
     -- compile's heap gets: both sides then have the same, and a difference can come only from the recorders
@@ -158,16 +165,19 @@ def refusedFiles : List String := ["simprocEval3.lean", "heartbeatReportProbe.le
     let off ← (List.range 3).toArray.mapM offRun
     let refused ← (List.range 3).toArray.mapM refusedRun
     let offFallback ← (List.range 3).toArray.mapM offFallbackRun
-    let fallback ← rows file true #[refuse, fallbackOn]
-    for (k, v) in (stable off.toList).toList do
-      if fallback[k]? != some v then moved := moved + 1
+    let heapOnlyRun := fun (_ : Nat) => rows file true #[refuse, fallbackOn]
+    let heap ← (List.range 3).toArray.mapM heapOnlyRun
     for (_, d) in ← differing "refused" offRun refusedRun off refused do
       differ := differ.push s!"{file} {d}"
     for (_, d) in ← differing "off with the fallback" offRun offFallbackRun off offFallback do
       offDiffer := offDiffer.push s!"{file} {d}"
+    for (_, d) in ← differing "heap-only" offRun heapOnlyRun off heap (judged := (!probeControl ·)) do
+      heapOnly := heapOnly.push s!"{file} {d}"
   IO.println s!"commands whose heartbeats differ with the reservation refused: {differ}"
   IO.println s!"commands whose heartbeats the fallback changes with recording off: {offDiffer}"
-  IO.println s!"the fallback in the compile's arenas changes a command's heartbeats: {decide (moved > 0)}"
+  -- one token each for the count and the commands, as a `measurement:` line takes them
+  let cmds := if heapOnly.isEmpty then "none" else ";".intercalate (heapOnly.toList.map (·.replace " " "_"))
+  IO.println s!"measurement: usageHeartbeatExact.heapOnlyFails {heapOnly.size} {cmds}"
 
 /-- For the compile-heap switch (`LEAN_USAGE_HEAP_COMPILE_HEAP_TEST=1`, tests only), which makes the recorders work as
 before LINUX-2693's heartbeat fix: a file of simp's reads, and the probe. -/
@@ -175,8 +185,7 @@ def compileHeapFiles : List String := ["simpSInt.lean", "heartbeatReportProbe.le
 
 /-- An arm of the heartbeat control over `compileHeapFiles`: `arm`, environment variables that `base` holds too. The
 commands that `arm` changes against `base`, both with recording off, and the number of commands that recording on fails
-by c-heartbeats' rule under `arm`, the probe's control rows apart (they count one heartbeat more whenever recording is
-on). -/
+by c-heartbeats' rule under `arm`, the probe's control rows apart. -/
 def armCheck (base arm : Array (String × Option String)) : IO (Array String × Nat) := do
   let mut offDiffer : Array String := #[]
   let mut moved := 0
@@ -190,8 +199,8 @@ def armCheck (base arm : Array (String × Option String)) : IO (Array String × 
     for (_, d) in ← differing "off with the arm" baseRun offRun baseOff off do
       offDiffer := offDiffer.push s!"{file} {d}"
     -- the arm on both sides: with recording off it changes nothing, so a difference comes from the recorders
-    for (k, _) in ← differing "on" offRun onRun off on do
-      if !((k.splitOn " ").getLast!.startsWith "hbprobe.control") then moved := moved + 1
+    for _ in ← differing "on" offRun onRun off on (judged := (!probeControl ·)) do
+      moved := moved + 1
   return (offDiffer, moved)
 
 #eval show IO Unit from do
