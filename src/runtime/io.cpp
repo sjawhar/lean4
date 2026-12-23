@@ -1955,6 +1955,10 @@ extern "C" LEAN_EXPORT obj_res lean_io_remove_file(b_obj_arg filename) {
     }
 }
 
+/* IO.appPath : IO FilePath. The program's path is recorded as an existence check of its file (`exists`): for `lean`,
+   a file of the toolchain, which the record's writer leaves out (`Lean.ReadRecord.keyedByToolchain`), since the key
+   holds the toolchain by its githash and a deployment installs each toolchain at a prefix that names its githash; a
+   program elsewhere stays in the record, and gives the compile no key. */
 extern "C" LEAN_EXPORT obj_res lean_io_app_path() {
 #if defined(LEAN_WINDOWS)
     HMODULE hModule = GetModuleHandle(NULL);
@@ -1966,6 +1970,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_app_path() {
     if (pathstr.size() >= 2 && pathstr[1] == ':') {
         pathstr[0] = tolower(pathstr[0]);
     }
+    lean_io_record_path(pathstr.c_str(), "exists");
     return io_result_mk_ok(mk_string(pathstr));
 #elif defined(__APPLE__)
     char buf1[PATH_MAX];
@@ -1975,6 +1980,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_app_path() {
         return io_result_mk_error("failed to locate application");
     if (!realpath(buf1, buf2))
         return io_result_mk_error("failed to resolve symbolic links when locating application");
+    lean_io_record_path(buf2, "exists");
     return io_result_mk_ok(mk_string(buf2));
 #elif defined(LEAN_EMSCRIPTEN)
     // See https://emscripten.org/docs/api_reference/emscripten.h.html#c.EM_ASM_INT
@@ -2005,6 +2011,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_app_path() {
     if (readlink(path, dest, PATH_MAX - 1) == -1) {
         return io_result_mk_error("failed to locate application");
     } else {
+        lean_io_record_path(dest, "exists");
         return io_result_mk_ok(mk_string(dest));
     }
 #endif
