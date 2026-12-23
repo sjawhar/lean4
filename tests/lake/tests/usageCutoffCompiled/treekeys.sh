@@ -1003,3 +1003,23 @@ tk_dflt_stored_c_check() {
   grep -qE 'Built T\.B( |$)' "$log" && grep -qE '^info: \./T/B[.]lean:[0-9]+:[0-9]+: 1$' "$log" &&
     grep -qE 'usage cutoff: decision T\.B: compile: ' "$log"
 }
+# The setting only adds to the release's default set: a change that only a key of that set would refine still compiles
+# B, read whole, with the reason naming the default set, with the setting unset (`tk_dflt_body`), set but empty
+# (`tk_dflt_body_empty`) and naming another key (`tk_dflt_body_simp`). `A.a`'s body alone changes and B uses `a` in a
+# definition the kernel checks without unfolding it: a `used-body` read, which the `bodies` key would refine.
+tk_dflt_body_s0() { rd_package; printf 'def a := 3\n' > T/A.lean; printf 'import T.A\ndef b := a + 1\n' > T/B.lean; }
+tk_dflt_body_s1() { printf 'def a := 4\n' > T/A.lean; }
+tk_dflt_body_c_check() {
+  tk_reason; rd_built || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] && return 0
+  [ "$(rd_site cause)" = used-body ] &&
+    grep -qE "usage cutoff: decision T\.B: compile: a constant it used, a, changed meaning, and its key bodies is in the release's default set$" "$(rd_log 1)"
+}
+tk_dflt_body_empty_s0() { tk_dflt_body_s0; }
+tk_dflt_body_empty_s1() { tk_dflt_body_s1; }
+tk_dflt_body_empty_env() { echo LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=; }
+tk_dflt_body_empty_c_check() { tk_dflt_body_c_check; }
+tk_dflt_body_simp_s0() { tk_dflt_body_s0; }
+tk_dflt_body_simp_s1() { tk_dflt_body_s1; }
+tk_dflt_body_simp_env() { echo LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=simp; }
+tk_dflt_body_simp_c_check() { tk_dflt_body_c_check; }

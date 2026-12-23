@@ -178,3 +178,9 @@ grind usageDecide default_off_grind_keep pair
 grind usageDecide default_off_grind off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=grind
 inst usageDecide default_off_inst_keep pair
 inst usageDecide default_off_inst off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=inst
+# The setting only adds: a `bodies` change (a key of the release's default set, with no code at this head) still compiles
+# B whole, the reason naming the default set, with the setting unset, empty and naming simp
+bodies usageCutoffTreeKeys tk_dflt_body off
+bodies usageCutoffTreeKeys tk_dflt_body_empty off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=
+bodies usageCutoffTreeKeys tk_dflt_body_simp off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=simp
+bodies usageDecide default_off_partial_body off LAKE_USAGE_KEYS_DEFAULT_OFF_TEST=simp
