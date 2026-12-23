@@ -1778,17 +1778,20 @@ where
 instance : ToOutputJson ModuleOutputArtifacts := ⟨(toJson ·.descrs)⟩
 
 /--
-The artifacts of the module's outputs that `descrs` describes, each at its file in the module's
-build directory with the modification time that `mtime` gives for its position, and the
-descriptions and files in that order.
+The artifacts of the module's outputs that `descrs` describes, each at its file in the module's build directory with
+the modification time and identity (`Artifact.id?`, `Artifact.state?`) that `mtime` and `obj` give for its position,
+held (`Artifact.held?`) when `remote?` names it, and the descriptions and files in that order. The read record is
+never held.
 -/
 def Module.outputArtifacts (mod : Module) (descrs : ModuleOutputDescrs) (mtime : Nat → MTime)
-    (remote? : Option RemoteExec.Record := none) :
+    (remote? : Option RemoteExec.Record := none) (obj : Nat → Option FileObj := fun _ => none) :
     ModuleOutputArtifacts × Array (ArtifactDescr × FilePath) := Id.run do
-  let art (descr : ArtifactDescr) (path : FilePath) : StateM (Array (ArtifactDescr × FilePath)) Artifact :=
+  let art (descr : ArtifactDescr) (path : FilePath) (holdable := true) :
+      StateM (Array (ArtifactDescr × FilePath)) Artifact :=
     modifyGet fun files =>
-      ({descr, path, mtime := mtime files.size, held? := remote?.bind (·.outputs.get? descr.ext)},
-        files.push (descr, path))
+      let held? := if holdable then remote?.bind (·.outputs.get? descr.ext) else none
+      let a : Artifact := {descr, name := path.toString, path, mtime := mtime files.size, held?}
+      ({a with id? := (obj files.size).map (·.1), state? := (obj files.size).map (·.2)}, files.push (descr, path))
   StateT.run (s := #[]) do return {
     isModule := descrs.isModule
     olean := ← art descrs.olean mod.oleanFile
@@ -1804,6 +1807,7 @@ def Module.outputArtifacts (mod : Module) (descrs : ModuleOutputDescrs) (mtime :
     usage? := ← descrs.usage?.mapM (art · mod.usageFile)
     resolved? := ← descrs.resolved?.mapM (art · mod.resolvedFile)
     usekey? := ← descrs.usekey?.mapM (art · mod.usekeyFile)
+    reads? := ← descrs.reads?.mapM (art · mod.readsFile (holdable := false))
     remote?
   }
 
@@ -2403,8 +2407,8 @@ structure ModuleBuildState where
   modules : Std.Mutex (NameMap (Option Module))
   /-- Each import's rewritten request row (`importRowFor`). -/
   importRows : Std.Mutex (NameMap ImportRowEntry)
-  /-- Whether each file that a lazy request names by a record's output, an import output or a module's C source, exists
-  with other bytes or another executable bit than that output's (`importOutputDiffers`). -/
+  /-- Whether each module C source that a lazy request names by its record's output exists with other bytes or another
+  executable bit than that output's (`importOutputDiffers`). -/
   importChecks : Std.Mutex (Std.HashMap (FilePath × RemoteExec.Digest) (IO.Promise Bool))
   /-- The service record action of each import whose blob producers a request registered
   (`Module.registerServiceReplay`). -/
@@ -2434,7 +2438,7 @@ def buildFindModule? (n : Name) : JobM (Option Module) := do
   build.modules.atomically (m := BaseIO) (modify (·.insert n m?))
   return m?
 
-/-- Whether `file`, an import output or a module's C source that a request would name by `out`, exists with other bytes
+/-- Whether `file`, a module's C source that a request would name by `out` (`Module.serviceC?`), exists with other bytes
 or another executable bit than `out` gives. Each file is read at most once per build, by the first request that names
 it. -/
 def importOutputDiffers (file : FilePath) (out : RemoteExec.RecordOutput) : JobM Bool := do
@@ -2468,15 +2472,9 @@ def importRowFor (n : Name) (a : ImportArtifacts) (record? : Option RemoteExec.R
     if e.arts == a.toArrays && e.action? == action? then return e
   let some imp ← buildFindModule? n
     | error s!"import {n} of a setup is not a module of the workspace"
-  -- A file on disk goes by path, as with `LAKE_REMOTE_EXEC_LAZY=0`, unless it has the record's bytes, so that the setting
-  -- changes no action digest.
-  let record? ← record?.mapM fun record => do
-    let mut outputs := record.outputs
-    for files in a.toArrays, exts in importArtExts do
-      for file in files, ext in exts do
-        if let some out := outputs.get? ext then
-          if ← importOutputDiffers file out then outputs := outputs.erase ext
-    return {record with outputs}
+  -- Each import file that the record names goes by its digest, whatever the bytes of a file at its path, as on the speed
+  -- line before lazy outputs: no local output is an input of a service action (`Module.serviceFor` promotes an import
+  -- with no record), so `LAKE_REMOTE_EXEC_LAZY` changes no action digest
   let row := rewriteImportArt imp a record?
   let e : ImportRowEntry := {
     arts := a.toArrays, action?, row
@@ -4535,7 +4533,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     else
       mod.restorePromoted? (← mod.retrace handedOnly s) (localHashOf handedOnly)
   promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash
-    (mod.serviceRequest presetup s usage source? incompatibleSetup? (handed? := some handed)) restore?
+    (fun byPath => mod.serviceRequest presetup s usage source? incompatibleSetup? (handed? := some handed)
+      (byPath := byPath)) restore?
     (retryInvalid? := source?.map mod.retrySourceByPath) fun result => do
   checkPromotionCanceled
   if let some changed ← mod.sourceChanged? presetup then
@@ -4607,18 +4606,13 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
 that it takes by digest with its local path. An import's file whose digest is one of `byPath` goes by path; a plugin or
 dynlib of the head that the request takes by digest stays so. -/
 partial def Module.serviceRequest (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
-<<<<<<< HEAD
-    (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup)
-    (handed? : Option (IO.Ref ServiceHanded) := none) (byPath : Array RemoteExec.Digest) :
+    (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup := none)
+    (handed? : Option (IO.Ref ServiceHanded) := none) (byPath : Array RemoteExec.Digest := #[]) (concurrent := false) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   match ← remoteHead presetup s with
-  | .ok head => mod.remoteRunRequest presetup head s usage source? setup? (handed? := handed?) byPath
-=======
-    (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup := none) (concurrent := false) :
-    JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
-  match ← remoteHead presetup s with
-  | .ok head => mod.remoteRunRequest presetup head s usage source? setup? concurrent
->>>>>>> fa6e9acf
+  | .ok head =>
+    mod.remoteRunRequest presetup head s usage source? setup? (handed? := handed?) (byPath := byPath)
+      (concurrent := concurrent)
   | .error e => return .error e
 
 /--
@@ -4695,104 +4689,76 @@ partial def settleImports (importArts : NameMap ImportArtifacts) (s : RemoteSess
 
 /--
 The exact module-compile `run` request (contract C2.1): relative paths, `setup.json` inline, the toolchain as a
-<<<<<<< HEAD
 platform property, and the plugins and dynlibs of `head`. Each workspace import goes in with the outputs that its
-service record describes (`Module.serviceFor`, which promotes an import that has none first), so that no local output
-is an input: each of its files by the digest and executable bit of its output in that record, as `head` takes a
-plugin, and by path when the record holds no such output or the digest is one of `byPath` (an input that the service
-lost, `remakeLost`). The names in the input root, and so the action, are the same either way. With the usage cutoff
-(`usage`), the compile writes `.usage` and `.resolved` (`--usage`), which are declared outputs. The source goes inline,
-with its local path as `path` and, when it has one, its executable bit as `executable: true`, only while `source?` is
-inline and the client reads that `path` (`remoteInlineSourcePath`); otherwise `source?` turns by-path, so that the
-compile writes no usage key. The source is in the input root under two names when they differ, by path or inline
-alike: first `src/<Module/Path>.lean` (`remoteClientSrcPath`), by which the client finds the module's root and its
-declarations, then its path relative to the package's directory (`remoteSrcPath`), which `lean` is handed with a
-leading `./`, so that `Core.Context.fileName` is a local compile's. An inline request also saves its by-path form in the source state, using the same
-promoted inputs. Returns the request and the inputs that it takes by digest, each with its local path. It fails when
-one of its names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a module's or a
-package's name can make.
+service record describes (`Module.serviceFor`, which promotes an import that has none first; `settleImports` gets the
+imports' services first, concurrently when `concurrent`), so that no local output is an input: each of its files by the
+digest and executable bit of its output in that record, as `head` takes a plugin, and by path when the record holds no
+such output, or when the digest is one of `byPath` (an input that the service lost, `remakeLost`) and the file is on
+disk: an output that the service holds (`Artifact.held?`) stays by digest, and `rerunLostBlob` makes it again. Each
+import's row is made once per build (`importRowFor`). The names in the input root, and so the action, are the same
+either way, with `LAKE_REMOTE_EXEC_LAZY` on or off. With the usage cutoff (`usage`), the compile writes `.usage` and
+`.resolved` (`--usage`), which are declared outputs. The source goes inline, with its local path as `path` and, when it
+has one, its executable bit as `executable: true`, only while `source?` is inline and the client reads that `path`
+(`remoteInlineSourcePath`); otherwise `source?` turns by-path, so that the compile writes no usage key. The source is in
+the input root under two names when they differ, by path or inline alike: first `src/<Module/Path>.lean`
+(`remoteClientSrcPath`), by which the client finds the module's root and its declarations, then its path relative to
+the package's directory (`remoteSrcPath`), which `lean` is handed with a leading `./`, so that `Core.Context.fileName` is
+a local compile's. An inline request also saves its by-path form in the source state, using the same promoted inputs,
+and, outside `--no-build`, its usage evidence, for which it first fetches the import outputs that `untrustedBefore`
+reads. Returns the request and the inputs that it takes by digest, each with its local path. It fails when one of its
+names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a module's or a package's
+name can make.
 -/
 partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (head : RemoteHead)
     (s : RemoteSession) (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup)
-    (handed? : Option (IO.Ref ServiceHanded) := none) (byPath : Array RemoteExec.Digest) :
+    (handed? : Option (IO.Ref ServiceHanded) := none) (byPath : Array RemoteExec.Digest := #[]) (concurrent := false) :
     JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
   let setup ← timedStep mod.name "req.setup" <| setup?.getDM (mkModuleSetup mod presetup)
   noteStepCount mod.name "closure" fun _ => setup.importArts.size
-=======
-platform property, and the plugins and dynlibs of `head`. In lazy mode, recorded import artifacts go
-by digest; otherwise they go by path. An import with no service record goes as `Module.serviceFor` gives it;
-`settleImports` gets the imports' services first, concurrently when `concurrent`.
-The source goes inline, with its local path as `path` and, when it has one, its executable bit as
-`executable: true`, only while `source?` is inline and the client reads that `path` (`remoteInlineSourcePath`);
-otherwise `source?` turns by-path, so that the compile writes no usage key. An inline request also saves its by-path
-form in the source state, using the same inputs, and, outside `--no-build`, its usage evidence, for which it
-first fetches the import outputs that `usekeyBefore` reads.
-Returns the request and the inputs that it takes by digest, each with its local path. It fails
-when one of its names in the input root is absolute or has a `..` component (`checkInputRootNames`), which a
-module's or a package's name can make.
--/
-partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (head : RemoteHead)
-    (s : RemoteSession) (usage : Bool) (source? : Option InlineModuleSource) (setup? : Option ModuleSetup)
-    (concurrent : Bool) :
-    JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
-  let setup ← setup?.getDM (mkModuleSetup mod presetup)
+  let settleStart ← stepClock
   let services ← match ← settleImports setup.importArts s concurrent with
     | .ok services => pure services
     | .error e => return .error e
   checkPromotionCanceled
->>>>>>> fa6e9acf
   let mut serviceArts := setup.importArts
   -- Whether a promotion replaced an import's artifacts: the build's memo does not describe those (`memoRoots?`)
   let mut replaced := false
-  -- The output on the service of each import file, by the file's name in the input root (`rewriteImportArts`)
-  let mut serviceOutputs : Std.HashMap String RemoteExec.RecordOutput := {}
-  let settleStart ← stepClock
   for (n, a) in setup.importArts do
-<<<<<<< HEAD
-    let some imp ← findModule? n | continue
-    match ← imp.serviceFor s with
-    | .ok service =>
-      if let some arts := service.promoted? then
-        serviceArts := serviceArts.insert n (arts.importArtifacts a)
-        replaced := true
-      for ext in importArtExts.flatten do
-        if let some o := service.record.outputs.get? ext then
-          serviceOutputs := serviceOutputs.insert (remoteLibPath imp ext) o
-    | .error e => return .error e
-  noteStepSince mod.name "req.settle" settleStart
-  let (importArts, importFiles) ← timedStep mod.name "req.rewrite" <| rewriteImportArts serviceArts
-  let mut importPaths : Array (FilePath × String) := #[]
-  let mut importDigests : Array (FilePath × String × RemoteExec.RecordOutput) := #[]
-  for (path, rel) in importFiles do
-    match serviceOutputs[rel]? with
-    | some o =>
-      if byPath.contains o.digest then
-        importPaths := importPaths.push (path, rel)
-      else
-        importDigests := importDigests.push (path, rel, o)
-    | none => importPaths := importPaths.push (path, rel)
-=======
     let some service := services.find? n | continue
     if let some arts := service.promoted? then
       let some imp ← buildFindModule? n | continue
       serviceArts := serviceArts.insert n (arts.importArtifacts a)
+      replaced := true
       -- An import's record and promoted outputs stay the same for the whole build, so its producers are registered once.
       -- The action is noted only after its registration ends, so no request goes out before its imports' producers exist.
       let replays ← (← moduleBuildState).importReplays.atomically (m := BaseIO) get
       unless replays.find? n == some service.record.action do
         imp.registerServiceReplay s service.record (do (← imp.presetup.fetch).await) (arts? := some arts)
         (← moduleBuildState).importReplays.atomically (m := BaseIO) (modify (·.insert n service.record.action))
+  noteStepSince mod.name "req.settle" settleStart
+  let rewriteStart ← stepClock
   let mut importArts : NameMap ImportArtifacts := {}
+  -- Every import file with its name in the input root, by path or by digest (`ServiceHanded.imports`)
   let mut importFiles : Array (FilePath × String) := #[]
+  let mut importPaths : Array (FilePath × String) := #[]
   let mut importDigests : Array (FilePath × String × RemoteExec.RecordOutput) := #[]
   let mut importDigestJson : Array Json := #[]
   for (n, a) in serviceArts do
-    let e ← importRowFor n a (if s.cfg.lazy then (services.find? n).map (·.record) else none)
+    let e ← importRowFor n a ((services.find? n).map (·.record))
     importArts := importArts.insert n e.row.arts
-    importFiles := importFiles ++ e.row.files
-    importDigests := importDigests ++ e.row.digests
-    importDigestJson := importDigestJson ++ e.digestJson
->>>>>>> fa6e9acf
+    importFiles := importFiles ++ e.row.files ++ e.row.digests.map fun (path, rel, _) => (path, rel)
+    importPaths := importPaths ++ e.row.files
+    if byPath.isEmpty then
+      importDigests := importDigests ++ e.row.digests
+      importDigestJson := importDigestJson ++ e.digestJson
+    else
+      for (path, rel, o) in e.row.digests do
+        if byPath.contains o.digest && (← path.pathExists) then
+          importPaths := importPaths.push (path, rel)
+        else
+          importDigests := importDigests.push (path, rel, o)
+          importDigestJson := importDigestJson.push (remoteInputByDigest rel o)
+  noteStepSince mod.name "req.rewrite" rewriteStart
   let newSetup : ModuleSetup := {setup with
     importArts
     dynlibs := head.dynlibs.map FilePath.mk
@@ -4856,7 +4822,6 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     srcRels.map (presetup.srcFile, ·) ++ importPaths ++ head.inputFiles ++ needed
   let digestInputs := importDigests ++ head.digestInputs
   let names := inputs.map (·.2)
-<<<<<<< HEAD
   let names := if inline?.isSome then names ++ srcRels else names
   let names := names ++ digestInputs.map (·.2.1) ++ outs
   -- whether every name the request hands is in normal form (`ServiceHanded.plain`); `LEAN_PATH` is split as the
@@ -4865,8 +4830,9 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
       checkInputRootNames mod.name.toString (head.leanPath.splitOn ":").toArray with
     | .error e, _ | _, .error e => return .error e
     | .ok plain, .ok _ => pure plain
-  let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++
-    digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
+  -- The imports' entries by digest are made once per build (`importRowFor`)
+  let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++ importDigestJson ++
+    head.digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
   -- What the request hands the action, by its name in the input root (`Module.serviceReads`): an inline source under
   -- each of its names too
   if let some ref := handed? then
@@ -4882,15 +4848,6 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
       cutoff := usage
       plain := plain && (mod.remoteOutputFiles usage).toArray.all fun (rel, _, _) => inputRootNameKind rel == .plain
     }
-=======
-  let names := if inline?.isSome then names.push srcRel else names
-  let digestInputs := importDigests ++ head.digestInputs
-  let names := names ++ digestInputs.map (·.2.1) ++ outs ++ (head.leanPath.splitOn ":").toArray
-  if let .error e := checkInputRootNames mod.name.toString names then
-    return .error e
-  let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++ importDigestJson ++
-    head.digestInputs.map fun (_, rel, o) => remoteInputByDigest rel o
->>>>>>> fa6e9acf
   let setupFiles := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
   let files := match inline? with
     | some source =>
@@ -4921,21 +4878,16 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
     Json.mkObj (("inputs", Json.arr inputs) :: ("files", Json.arr files) :: fields)
   let params := mkParams inputsJson files
   if let some source := inline? then
-<<<<<<< HEAD
     let roots? := if replaced then none else memoRoots? presetup
-    let untrusted ← timedStep mod.name "req.untrustedBefore" <|
-      untrustedBefore serviceArts (who := mod.name) (roots? := roots?)
     let srcByPath := mkParams (srcRels.map (remoteInputByPath · presetup.srcFile) ++ inputsJson) setupFiles
-    source.state.set (.inline (some ({importArts := serviceArts, untrusted, roots?}, srcByPath)))
-  return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
-=======
-    let byPath := mkParams (#[remoteInputByPath srcRel presetup.srcFile] ++ inputsJson) setupFiles
-    -- An exact replay needs no usage key for the retried outputs, and its inputs must start no build.
+    -- An exact replay needs no usage key for the retried outputs, and its inputs must start no build. The evidence
+    -- reads the imports' `.olean` and `.usepack` files, which a held import fetches first (`fetchImportOutputs`).
     let inputs? ← if ← getNoBuild then pure none else do
       fetchImportOutputs serviceArts (readUsage := true)
-      let (modsys, untrusted?) ← usekeyBefore serviceArts
-      pure (some {importArts := serviceArts, modsys, untrusted?})
-    source.state.set (.inline (some byPath) inputs?)
+      let untrusted ← timedStep mod.name "req.untrustedBefore" <|
+        untrustedBefore serviceArts (who := mod.name) (roots? := roots?)
+      pure (some {importArts := serviceArts, untrusted, roots?})
+    source.state.set (.inline (some srcByPath) inputs?)
   return .ok (params, digestInputs.map fun (file, _, o) => (o.digest, file))
 
 /-- Remakes only the selected service result. A usage keep can retain a record of inputs that no
@@ -4956,8 +4908,8 @@ partial def Module.replayServiceRecord (mod : Module) (s : RemoteSession) (recor
     if (record.outputs.get? ext).any (·.digest == digest) then some file.toString else none
   let presetup ← setup
   let source? ← if usage && !byPath then presetup.inlineSource? else pure none
-  let request := do
-    return (← mod.serviceRequest presetup s usage source?).map fun (params, inputs) =>
+  let request (lost : Array RemoteExec.Digest) := do
+    return (← mod.serviceRequest presetup s usage source? (byPath := lost)).map fun (params, inputs) =>
       (params.setObjVal! "skipCacheLookup" (true : Json), inputs)
   let (epoch, answer) ← match ← runRetryingLost s request (retryInvalid? := source?.map mod.retrySourceByPath) with
     | .ok r => pure r
@@ -5009,7 +4961,6 @@ partial def Module.registerServiceReplay (mod : Module) (s : RemoteSession) (rec
       | none => files
   registerModuleBlobProducers files {
     action := record.action, run := fun digest => mod.replayServiceRecord s record setup byPath digest none }
->>>>>>> fa6e9acf
 
 end
 
@@ -5734,49 +5685,6 @@ inductive ModuleFetchState
 | complete (arts : ModuleOutputArtifacts)
 | incomplete (savedTrace : SavedTrace) (ltar? : Option Artifact)
 
-
-/--
-<<<<<<< HEAD
-The artifacts of the module's outputs that `descrs` describes, each at its file in the module's
-build directory with the modification time and identity (`Artifact.id?`) that `mtime` and `id` give for its position,
-and the descriptions and files in that order.
--/
-def Module.outputArtifacts (mod : Module) (descrs : ModuleOutputDescrs) (mtime : Nat → MTime)
-    (obj : Nat → Option FileObj := fun _ => none) :
-    ModuleOutputArtifacts × Array (ArtifactDescr × FilePath) := Id.run do
-  let art (descr : ArtifactDescr) (path : FilePath) : StateM (Array (ArtifactDescr × FilePath)) Artifact :=
-    modifyGet fun files =>
-      let a : Artifact := {descr, name := path.toString, path, mtime := mtime files.size}
-      ({a with id? := (obj files.size).map (·.1), state? := (obj files.size).map (·.2)}, files.push (descr, path))
-  StateT.run (s := #[]) do return {
-    isModule := descrs.isModule
-    olean := ← art descrs.olean mod.oleanFile
-    oleanServer? := ← descrs.oleanServer?.mapM (art · mod.oleanServerFile)
-    oleanPrivate? := ← descrs.oleanPrivate?.mapM (art · mod.oleanPrivateFile)
-    ilean := ← art descrs.ilean mod.ileanFile
-    irSig? := ← descrs.irSig?.mapM (art · mod.irSigFile)
-    ir? := ← descrs.ir?.mapM (art · mod.irFile)
-    c? := ← descrs.c?.mapM (art · mod.cFile)
-    bc? := ← descrs.bc?.mapM (art · mod.bcFile)
-    ltar? := ← descrs.ltar?.mapM (art · mod.ltarFile)
-    usepack? := ← descrs.usepack?.mapM (art · mod.usepackFile)
-    usage? := ← descrs.usage?.mapM (art · mod.usageFile)
-    resolved? := ← descrs.resolved?.mapM (art · mod.resolvedFile)
-    usekey? := ← descrs.usekey?.mapM (art · mod.usekeyFile)
-    reads? := ← descrs.reads?.mapM (art · mod.readsFile)
-  }
-=======
-Whether `descrs` describes the outputs that `Module.computeArtifacts` (for `isModule` and `skipIR`)
-reads from the build directory, with their `.hash` files, and no usage-cutoff record. The trace's own
-archive is not one of those outputs.
--/
-def ModuleOutputDescrs.isComputed (descrs : ModuleOutputDescrs) (isModule skipIR : Bool) : Bool :=
-  descrs.isModule == isModule &&
-  descrs.oleanServer?.isSome == isModule && descrs.oleanPrivate?.isSome == isModule &&
-  descrs.irSig?.isSome == (isModule && !skipIR) && descrs.ir?.isSome == (isModule && !skipIR) &&
-  descrs.c?.isSome == !(isModule && skipIR) && descrs.bc?.isSome == Lean.Internal.hasLLVMBackend () &&
-  descrs.usepack?.isNone && descrs.usage?.isNone && descrs.resolved?.isNone && descrs.usekey?.isNone
->>>>>>> fa6e9acf
 
 /--
 Whether `descrs` describes the outputs that `Module.computeArtifacts` (for `isModule` and `skipIR`)
