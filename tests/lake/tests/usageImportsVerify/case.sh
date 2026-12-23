@@ -76,6 +76,83 @@ for c in sys.argv[2:]:
 sys.exit(1 if bad else 0)
 EOF
 }
+# rowReason RECORD MODULE TEXT...: the reason of MODULE's row in the record holds each TEXT
+rowReason() {
+  echo "\$ rowReason $*"
+  "$PY" - "$@" <<'EOF' || exit 1
+import json, sys
+rows = {'.'.join(r['name']): r for r in json.load(open(sys.argv[1]))['rows']}
+reason = (rows.get(sys.argv[2]) or {}).get('reason') or ''
+bad = [t for t in sys.argv[3:] if t not in reason]
+print(f'FAILURE: {sys.argv[2]}: {reason!r} lacks {bad}' if bad else f'ok   {sys.argv[2]}: {reason!r}')
+sys.exit(1 if bad else 0)
+EOF
+}
+# variant RECORD OUT EDIT: OUT is RECORD with EDIT, a Python statement on `v`, the record (`ent(name, when, mods)`
+# makes a `determinism.differ` entry of a module, `fil(path, when, mods)` one of a file)
+variant() {
+  "$PY" - "$@" <<'EOF' || exit 1
+import json, sys
+v = json.load(open(sys.argv[1]))
+nm = lambda s: s.split('.')
+ent = lambda n, w, ms: {'name': nm(n), 'outputs': ['olean'], 'when': w, 'modules': [nm(m) for m in ms]}
+fil = lambda p, w, ms: {'path': p, 'when': w, 'modules': [nm(m) for m in ms]}
+exec(sys.argv[3])
+json.dump(v, open(sys.argv[2], 'w'))
+EOF
+}
+# applyRefused RECORD TEXT: `apply` refuses RECORD (exit 2) and says TEXT
+applyRefused() {
+  local out="../$NAME.apply.out" rc=0
+  echo "\$ lake usage-imports apply --verification $1"
+  $LAKE usage-imports apply --verification "$1" > "$out" 2>&1 || rc=$?
+  cat "$out"
+  if [ "$rc" != 2 ]; then echo "FAILURE: Expected apply to exit with code 2, not $rc."; exit 1; fi
+  grep -F -- "$2" "$out" > /dev/null || { echo "FAILURE: no '$2' in the output."; exit 1; }
+}
+# mkM IMPORT VAL: T.M imports Lean and T.IMPORT; n counts its compiles under `verify` (the cutoff off), in
+# ../$NAME.M.count; it defines valM := VAL (a Lean expression in n)
+mkM() {
+  "$PY" - "$PWD/../$NAME.M.count" "$1" "$2" <<'EOF'
+import sys
+cnt, imp, val = sys.argv[1:]
+open('T/M.lean', 'w').write(f'''import Lean
+import T.{imp}
+open Lean Elab Command in
+run_cmd do
+  let mut n := 0
+  if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+    let f : System.FilePath := "{cnt}"
+    if ← f.pathExists then
+      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+    n := n + 1
+    IO.FS.writeFile f (toString n)
+  elabCommand (← `(def valM : Nat := $(quote ({val}))))
+''')
+EOF
+}
+# splitLakefile: lakefile.lean whose target `splitter` writes .lake/build/extra.txt, a file no module owns, in each
+# build under `verify`: "round1" in its builds 3 and 4 (round 1's), else "base". Round 1 [T.Edit, T.Other] then
+# differs in it alone, which names no candidate: the group splits, [T.Edit] in round 2, [T.Other] in round 3
+splitLakefile() {
+  cat > lakefile.lean <<EOF
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules \`T]
+target splitter : Unit := do
+  let some m ← findModule? \`T.Base | error "no T.Base"
+  (← m.olean.fetch).mapM fun _ => do
+    if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+      let f : FilePath := "$PWD/../$NAME.split.count"
+      let mut n := 0
+      if ← f.pathExists then
+        n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+      IO.FS.writeFile f (toString (n + 1))
+      IO.FS.writeFile ("." / ".lake" / "build" / "extra.txt") (if n + 1 == 3 || n + 1 == 4 then "round1" else "base")
+EOF
+}
 # graph FILE MOD:IMPORT,IMPORT... ...: FILE is a `lean-closure-graph/2` graph (the CI inventory's form) of the modules
 # given, each with its direct imports
 graph() {
@@ -831,12 +908,12 @@ EOF
   rexpect verify.json 'errors.0=null' 'rounds.1.pass#2' 'rounds.1.tried.0.1=Other'
   ;;
 
-# Case 109 (SpeedLead's final gate on 1664ecc4, B1: a limit on the passes): T.Edit, T.Other, T.Third and T.Fourth
-# each drop T.Spare, and pass together in round 1. T.Noisy (importing T.Edit), T.Noisy2 (T.Other) and T.Noisy3
-# (T.Third) each log another message from the restored build of passes 1, 2 and 3 on (their 5th, 8th and 11th
-# compiles). Each restored build makes one more proposal invalid, and the next pass tries the others again (rounds 2
-# and 3, each passing); at the third, the pass limit, T.Fourth, which no build showed to fail and none built without
-# T.Third, is `unverified` (SpeedLead's ruling: `invalid` is a shown failure), and `apply` writes none of the rows
+# Case 109, a limit on the passes: T.Edit, T.Other, T.Third and T.Fourth each drop T.Spare, and pass together in
+# round 1. T.Noisy (importing T.Edit), T.Noisy2 (T.Other) and T.Noisy3 (T.Third) each log another message from the
+# restored build of passes 1, 2 and 3 on (their 5th, 8th and 11th compiles). Each restored build makes one more
+# proposal invalid, and the next pass tries the others again (rounds 2 and 3, each passing); at the third, the pass
+# limit, T.Fourth, which no build showed to fail and none built without T.Third, is `unverified` (`invalid` is a shown
+# failure), its reason naming the pass and the round, and `apply` writes none of the rows
 restored-log-limit)
   base
   printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
@@ -849,12 +926,12 @@ restored-log-limit)
   test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
   test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=invalid' \
     'T.Third remove=invalid' 'T.Fourth remove=unverified'
-  test_cmd grep -F 'not verified as a set: the pass limit (3) was reached after the restored build of pass 3, after round 3, made T.Third invalid' verify.json
+  rowReason verify.json T.Fourth 'not verified as a set: the pass limit (3)' 'the restored build of pass 3' \
+    'after round 3' 'made T.Third invalid'
   rexpect verify.json 'errors.0=null' 'rounds.1.pass#2' 'rounds.1.tried.2.1=Fourth' 'rounds.2.pass#3' \
     'rounds.2.tried.0.1=Third' 'rounds.2.tried.1.1=Fourth' 'rounds.2.build#0' 'rounds.3=null' \
     'determinism.differ.1.when=restored 2' 'determinism.differ.2.when=restored 3'
-  "$LAKE" usage-imports apply --verification verify.json > ../$NAME.apply.out 2>&1 || true
-  cat ../$NAME.apply.out
+  test_status 0 usage-imports apply --verification verify.json
   for m in Edit Other Third Fourth; do test_cmd grep -Fx 'import T.Spare' T/$m.lean; done
   ;;
 
@@ -928,11 +1005,10 @@ EOF
   test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
   test_cmd $FIX vexpect verify.json invalid 'T.A remove=dropped' 'T.B remove=invalid'
   rexpect verify.json 'errors.0=null' 'rounds.0.tried.1.1=B' 'rounds.1.pass#2' 'rounds.1.edited.0.1=A' \
-    'rounds.1.edited.1=null' 'rounds.1.dropped.0.1=A'
-  test_cmd grep -F 'round 2: the outputs of T.N differ' verify.json
-  "$LAKE" usage-imports apply --verification verify.json > ../$NAME.apply.out 2>&1 || true
-  cat ../$NAME.apply.out
+    'rounds.1.edited.1=null' 'rounds.1.dropped.0.1=A' 'rounds.1.differ.0.name.1=N'
+  test_status 0 usage-imports apply --verification verify.json
   test_cmd grep -Fx 'import T.P' T/A.lean
+  test_cmd grep -Fx 'import T.P' T/B.lean
   ;;
 
 # Case 112 (SpeedLead's deep review of 1664ecc4, N8): `--plant T.Edit` with case 104's T.Noisy (its log changes from
@@ -1026,6 +1102,85 @@ EOF
   test_cmd grep -F 'round 1: T.Spare is no longer built: an import T.Edit removes is T.Spare or imports it' verify.json
   rexpect verify.json 'errors.0=null' 'rounds.0.split=false' 'rounds.0.dropped.0.1=Edit' 'rounds.0.dropped.1=null' \
     'rounds.1.tried.0.1=Spare' 'rounds.1.build#0' 'rounds.2=null'
+  ;;
+
+# Case 116, a round's repeat shows an output a verified proposal compared not to repeat: T.Edit and T.Other each drop
+# T.Spare; T.M imports T.Edit (in T.Edit's cone, not T.Other's). A file no module owns differs in round 1 alone
+# (splitLakefile), so round 1 splits; round 2 verifies [T.Edit]; round 3 tries [T.Other] on it. T.M's `.olean` differs
+# between round 3's two builds (its 8th compile) and in pass 2's round 4 (its 9th). Round 3's repeat makes T.Edit, whose
+# cone holds T.M, `invalid` (it was verified), which ends the pass; pass 2 tries [T.Other] again (round 4), whose two
+# builds differ outside its cone, so it is `invalid` too; `apply` writes nothing (before, T.Edit stayed verified, and
+# `apply` wrote it)
+round-repeat-verified)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  mkM Edit 'if n == 8 || n == 9 then 1 else 0'
+  splitLakefile
+  test_run build T
+  MODS="T.Base T.Edit T.M T.Other T.Spare"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  rm -f ../$NAME.M.count ../$NAME.split.count
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=invalid'
+  rowReason verify.json T.Edit 'round 3' 'T.M' 'between two builds of the same sources'
+  rexpect verify.json 'errors.0=null' 'rounds.0.split=true' 'rounds.1.tried.0.1=Edit' 'rounds.1.build#0' \
+    'rounds.2.tried.0.1=Other' 'rounds.2.invalid.0.1=Edit' 'rounds.3.pass#2' 'rounds.3.tried.0.1=Other' \
+    'determinism.differ.0.when=round 3' 'determinism.differ.0.name.1=M' 'determinism.differ.0.modules.0.1=M'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  test_cmd grep -Fx 'import T.Spare' T/Other.lean
+  ;;
+
+# Case 117, `apply`'s cone guard: T.Top imports T.Edit, whose drop of T.Spare verifies; its row's cone is T.Edit and
+# T.Top. A record that says a module of that cone differs between two builds of the same sources, at any `when`, is
+# refused, as is one whose row lacks its cone, or whose difference stands for no module of the build graph (a module
+# the graph lacks, a file of no library). A difference of T.Spare, outside the cone (as a module none of the written
+# rows reaches), does not stop `apply`
+apply-guard)
+  base
+  printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
+  toml
+  prepare T -- T.Base T.Edit T.Spare T.Top
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  rexpect verify.json 'rows.0.cone.0.1=Edit' 'rows.0.cone.1.1=Top' 'rows.0.cone.2=null' 'determinism.differ.0=null'
+  G=../$NAME
+  variant verify.json $G.r3.json "v['determinism']['differ'].append(ent('T.Edit', 'round 3', ['T.Edit']))"
+  applyRefused $G.r3.json "(T.Edit, round 3), and the row T.Edit's cone holds it"
+  variant verify.json $G.rs.json "v['determinism']['differ'].append(ent('T.Edit', 'restored', ['T.Edit']))"
+  applyRefused $G.rs.json "(T.Edit, restored), and the row T.Edit's cone holds it"
+  variant verify.json $G.rs2.json "v['determinism']['differ'].append(ent('T.Edit', 'restored 2', ['T.Edit']))"
+  applyRefused $G.rs2.json "(T.Edit, restored 2), and the row T.Edit's cone holds it"
+  variant verify.json $G.down.json "v['determinism']['differ'].append(ent('T.Top', 'round 2', ['T.Top']))"
+  applyRefused $G.down.json "(T.Top, round 2), and the row T.Edit's cone holds it"
+  variant verify.json $G.nocone.json "del v['rows'][0]['cone']"
+  applyRefused $G.nocone.json 'gives no cone for the row T.Edit'
+  variant verify.json $G.unknown.json "v['determinism']['differ'].append(ent('X.Nope', 'round 1', []))"
+  applyRefused $G.unknown.json 'stands for no module of the build graph (X.Nope, round 1)'
+  variant verify.json $G.file.json "v['determinism']['differ'].append(fil('.lake/build/x.bin', 'round 1', []))"
+  applyRefused $G.file.json 'stands for no module of the build graph (.lake/build/x.bin, round 1)'
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  variant verify.json $G.out.json "v['determinism']['differ'].append(ent('T.Spare', 'restored', ['T.Spare']))"
+  test_status 0 usage-imports apply --verification $G.out.json
+  test_cmd_fails grep -F 'T.Spare' T/Edit.lean
+  ;;
+
+# Case 118, the round cap in a later pass: case 104's workspace with `--max-rounds 1`. Round 1 verifies T.Edit and
+# T.Other together; the restored build makes T.Edit invalid; pass 2 has no round left, so T.Other is `unverified`
+# because pass 2 did not build it again (a round of pass 1 decided it), and no patch is written
+restored-log-cap)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  noisyLog
+  restoredPrepare T.Noisy
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json --max-rounds 1 T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=unverified'
+  rowReason verify.json T.Other 'the round cap (--max-rounds 1) was reached before pass 2 built it again'
+  rexpect verify.json 'errors.0=null' 'rounds.1=null' 'determinism.differ.0.when=restored'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Other.lean
   ;;
 
 # Case 107 (SpeedLead's quality review of 1664ecc4, finding 2): T.Noisy's log differs between the baseline's two builds
