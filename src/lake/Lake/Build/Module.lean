@@ -3400,7 +3400,9 @@ def Module.withPublicationLockUntil (mod : Module) (act : BaseIO Unit → JobM �
 /--
 A test hook that only waits, as `LAKE_TEST_HOLD_DIR`'s compile hold does (`Module.buildLean`): with that directory set,
 a module whose `<dir>/<module>.<point>-hold` exists is held here (Lake writes `<dir>/<module>.<point>-held` and waits
-for `<dir>/<module>.<point>-go`). The points: `cache`, as `Module.cacheRemoteOutputs` starts.
+for `<dir>/<module>.<point>-go`). The points: `cache`, as `Module.cacheRemoteOutputs` starts; `stage`, in
+`Module.newStage` once the directory is made, before its lock; `sweep`, in `Module.removeStaleStages` once it found a
+compile directory of the module with no lock file, before it removes it.
 -/
 def Module.testHold (mod : Module) (point : String) : IO Unit := do
   let some dir := (← IO.getEnv "LAKE_TEST_HOLD_DIR").map FilePath.mk | return
@@ -3452,7 +3454,9 @@ def Module.removeStaleStages (mod : Module) (own : FilePath) : IO Unit := do
     -- With no lock file: empty, a compile between making it and its lock (`Module.newStage` makes another), or else
     -- what a late answer to a fetch wrote into a compile directory already removed (`Module.withStage`), which no
     -- compile owns: it goes with its contents
-    | .error (.noFileOrDirectory ..) => discard <| (removeDirAllIfExists e.path).toBaseIO
+    | .error (.noFileOrDirectory ..) =>
+      mod.testHold "sweep"
+      discard <| (removeDirAllIfExists e.path).toBaseIO
     | .error _ => pure ()
 
 /--
@@ -3468,6 +3472,7 @@ def Module.newStage (mod : Module) : IO (FilePath × (String × String) × IO.FS
   for _ in [0:8] do
     let stage ← uniqueTmpPath (mod.pkg.stageDir / mod.name.toString)
     IO.FS.createDir stage
+    mod.testHold "stage"
     let .ok made ← stage.metadata.toBaseIO | continue
     match ← (IO.FS.Handle.mk (stage / stageLockName) .append).toBaseIO with
     | .error (.noFileOrDirectory ..) => continue

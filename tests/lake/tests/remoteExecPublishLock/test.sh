@@ -23,12 +23,17 @@
 #                its fetch again's deadline is 60 s (the deadline's watch keeps no process alive), else LINGERS
 #   refetch-lost the same, with T.A's `.olean` blob gone from the service first: build 1 must fail with the integrity
 #                error of the fetch again (no producer rerun under the lock), and the next build must run T.A again
+#   stage-race   build 1 (on the service) is held in `Module.newStage` once its compile directory is made, before its
+#                lock (point `stage`); build 2 compiles T.A here and sweeps the module's stale compile directories under
+#                the publication lock, held if it finds one with no lock file (point `sweep`). If build 2 finds build
+#                1's directory, build 1 goes on (takes its lock, fetches into it) before build 2's sweep acts: build 1's
+#                live directory must survive and build 1 must publish T.A whole (SURVIVED), else REMOVED
 # After each case a build in service mode must succeed, so the two builds left a tree whose trace describes its
 # outputs. A line `PUBLISH-LOCK[CASE]: OK|BAD|INVALID: ...` per case; the test fails unless each is OK.
 source ../common.sh
 ./clean.sh
 trap ./clean.sh EXIT
-: "${CASES=cache-fetch hang hang-refetch refetch-exit refetch-lost}" "${HOLD_S=20}"
+: "${CASES=cache-fetch hang hang-refetch refetch-exit refetch-lost stage-race}" "${HOLD_S=20}"
 if [ -z "${CASES// /}" ]; then echo "PUBLISH-LOCK-SUMMARY: FAIL: no case to run"; exit 2; fi
 
 source ../remoteExecStamp/fixture.sh
@@ -278,6 +283,61 @@ refetch_quick() {
   fi
 }
 
+stage_race() {
+  local c=stage-race T="$W/stage-race" h1="$W/stage-race.hold1" h2="$W/stage-race.hold2" first rc1=0 rc2=0 found=0
+  export LAKE_CACHE_DIR="$W/$c.cache" FAKE_CAS="$W/$c-cas"
+  shared "$T"
+  mkdir -p "$h1" "$h2"
+  touch "$h1/T.A.stage-hold" "$h2/T.A.sweep-hold"
+  echo "\$ lake -d $R1 build T.A (on the service, held once its compile directory is made)"
+  LAKE_TEST_HOLD_DIR="$h1" FAKE_LOG="$W/$c-1.requests" "$LAKE" -d "$R1" build T.A > "$W/$c-1.out" 2>&1 &
+  first=$!
+  local n=0
+  until [ -e "$h1/T.A.stage-held" ]; do
+    if ! kill -0 "$first" 2>/dev/null || [ $n -ge 3000 ]; then break; fi
+    sleep 0.1
+    n=$((n + 1))
+  done
+  if [ ! -e "$h1/T.A.stage-held" ]; then
+    touch "$h1/T.A.stage-go"
+    wait "$first" 2>/dev/null || true
+    cat "$W/$c-1.out"
+    result "$c" "INVALID: build 1 did not reach its compile directory"
+    return
+  fi
+  echo "\$ lake -d $R2 build T.A (here, the usage cutoff on; held if its sweep finds a directory with no lock)"
+  LAKE_TEST_HOLD_DIR="$h2" env -u LAKE_REMOTE_EXEC LAKE_USAGE_CUTOFF=1 "$LAKE" -d "$R2" build T.A > "$W/$c-2.out" 2>&1 &
+  SECOND=$!
+  n=0
+  until [ -e "$h2/T.A.sweep-held" ]; do
+    if ! kill -0 "$SECOND" 2>/dev/null || [ $n -ge 600 ]; then break; fi
+    sleep 0.1
+    n=$((n + 1))
+  done
+  [ -e "$h2/T.A.sweep-held" ] && found=1
+  # Build 1 takes its lock and goes on; once its lock is in its directory, build 2's sweep acts
+  touch "$h1/T.A.stage-go"
+  n=0
+  until ls "$T"/P/.lake/build/stage/T.A.*.tmp/.lock > /dev/null 2>&1 || [ $n -ge 300 ]; do sleep 0.1; n=$((n + 1)); done
+  touch "$h2/T.A.sweep-go"
+  wait "$first" || rc1=$?
+  wait "$SECOND" || rc2=$?
+  echo "== build 1 (exit $rc1)"; cat "$W/$c-1.out"
+  echo "== build 2 (exit $rc2)"; cat "$W/$c-2.out"
+  local src=0
+  settle "$c-after" "$R1" || src=$?
+  if [ "$found" = 1 ] && [ "$rc1" -ne 0 ]; then
+    result "$c" "BAD: REMOVED: build 2's sweep took build 1's directory before its lock, and build 1 failed ($rc1)"
+  elif [ "$found" = 1 ]; then
+    result "$c" "BAD: REMOVED: build 2's sweep took build 1's directory, which had no lock yet, for a stale one"
+  elif [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
+    result "$c" "INVALID: build 1 exit $rc1, build 2 exit $rc2"
+  elif [ "$src" -ne 0 ]; then
+    result "$c" "BAD: the build after the case failed ($src)"
+  else result "$c" "OK: SURVIVED: build 2's sweep never saw build 1's directory without its lock, and build 1 published T.A"
+  fi
+}
+
 n=0
 for c in $CASES; do
   case $c in
@@ -286,6 +346,7 @@ for c in $CASES; do
     hang-refetch) hang_refetch ;;
     refetch-exit) refetch_quick refetch-exit exit ;;
     refetch-lost) refetch_quick refetch-lost lost ;;
+    stage-race) stage_race ;;
     *) result "$c" "INVALID: no such case"; continue ;;
   esac
   n=$((n + 1))
