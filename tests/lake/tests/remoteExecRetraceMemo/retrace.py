@@ -13,12 +13,14 @@ LAKE = os.environ["LAKE"]
 N = 16
 TARGETS = [f"T.A{i}" for i in range(N)] + ["T.Left", "T.Right", "T.Z", "T.Root"]
 BASE = {k: v for k, v in os.environ.items() if not k.startswith(("LAKE_REMOTE_", "FAKE_"))}
-BASE.update(LAKE_USAGE_CUTOFF="false", LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true")
+BASE.update(LAKE_USAGE_CUTOFF="false", LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true",
+            LAKE_LEAN_ENV="LAKE_TEST_PROMOTION_SIDE", LAKE_TEST_PROMOTION_SIDE="local")
 REMOTE = dict(LAKE_REMOTE_EXEC="grpc://fake:1", LAKE_REMOTE_EXEC_FALLBACK="fail",
               LAKE_REMOTE_EXEC_CLIENT=str(HERE.parent / "remoteExec" / "fake_lean_remote.py"),
               LAKE_REMOTE_EXEC_TOOLCHAIN="sha256:" + "0" * 63 + "1",
               LAKE_REMOTE_EXEC_SYSROOT=subprocess.check_output(["lean", "--print-prefix"], text=True).strip(),
-              LAKE_RETRACE_VERIFY="true", LAKE_RETRACE_TRACE="true", FAKE_CONCURRENT="1")
+              LAKE_RETRACE_VERIFY="true", LAKE_RETRACE_TRACE="true", FAKE_CONCURRENT="1",
+              FAKE_ACTION_ENV="LAKE_TEST_PROMOTION_SIDE=service")
 
 
 def run(tree, env, *args, success=True):
@@ -56,13 +58,13 @@ def seed(name, edited=True):
     tree = WORK / name
     (tree / "T").mkdir(parents=True)
     (tree / "lakefile.toml").write_text('name = "retrace"\n[[lean_lib]]\nname = "T"\n')
-    # A0 is 1 when it compiles in the tree (the seed's local build) and 2 anywhere else (on the service, in its action's
-    # input root). It tells them apart by its working directory, which neither its key nor its read record holds: a
-    # compile gets no variable of Lake's environment that `LAKE_LEAN_ENV` does not name, so `RETRACE_LOCAL` cannot reach
-    # it (`remoteExec/promotion.sh` does the same)
-    (tree / "T/A0.lean").write_text(f"""import Lean
+    # A0 is 1 when it compiles on this machine (the seed's local build) and 2 on the service. It tells them apart by
+    # `LAKE_TEST_PROMOTION_SIDE`, which `LAKE_LEAN_ENV` names (`BASE`), so its value (`local`) is in A0's key and A0
+    # keeps its key; the fake service runs every action with `service` in its place (`FAKE_ACTION_ENV` in `REMOTE`), as
+    # `remoteExec/promotion.sh` does. A read of the working directory would leave A0 with no key.
+    (tree / "T/A0.lean").write_text("""import Lean
 elab "seedValue" : term => do
-  return Lean.mkNatLit (if (← IO.currentDir) == System.FilePath.mk "{tree}" then 1 else 2)
+  return Lean.mkNatLit (if (← IO.getEnv "LAKE_TEST_PROMOTION_SIDE") != some "service" then 1 else 2)
 def a0 : Nat := seedValue
 """)
     for i in range(1, N):
@@ -71,7 +73,7 @@ def a0 : Nat := seedValue
         (tree / "T" / f"{side}.lean").write_text(f"import T.A{N - 1}\ndef {side.lower()} := a{N - 1}\n")
     (tree / "T/Z.lean").write_text("def z : Nat := 7\n")
     (tree / "T/Root.lean").write_text("import T.Left\nimport T.Right\nimport T.Z\ndef root := left + right + z\n")
-    env = dict(BASE, LAKE_CACHE_DIR=str(tree / "cache"), RETRACE_LOCAL="1")
+    env = dict(BASE, LAKE_CACHE_DIR=str(tree / "cache"))
     run(tree, env, "build", *TARGETS, "-o", str(tree / "seed.jsonl"))
     run(tree, env, "cache", "add", str(tree / "seed.jsonl"))
     expected = {key: value for key, value in artifacts(tree).items() if key.endswith(".olean")}
@@ -81,7 +83,6 @@ def a0 : Nat := seedValue
     if edited:
         with (tree / "T/Root.lean").open("a") as source:
             source.write("def edited := 2390\nexample : a0 = 2 := rfl\n")
-    env.pop("RETRACE_LOCAL")
     env.update(REMOTE, FAKE_CAS=str(tree / "cas"), FAKE_LOG=str(tree / "requests.jsonl"))
     return tree, env
 
@@ -179,7 +180,7 @@ def check_corrupt_record():
     expected = {key: value for key, value in artifacts(tree).items() if key.endswith(".olean")}
     traces = {target: json.loads((tree / f".lake/build/lib/lean/{target.replace('.', '/')}.trace").read_text())
               for target in TARGETS}
-    local = dict(BASE, LAKE_CACHE_DIR=str(tree / "cache"), RETRACE_LOCAL="1")
+    local = dict(BASE, LAKE_CACHE_DIR=str(tree / "cache"))
     run(tree, local, "cache", "add", str(tree / "seed.jsonl"))
     shutil.rmtree(tree / ".lake/build/lib")
     run(tree, local, "build", "--no-build", *TARGETS[:-1])
