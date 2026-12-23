@@ -15,15 +15,21 @@
 # locally, with T.B `theorem b_ok : a = 1 := rfl`, which a build of a tree with `a := 2` must compile and fail on:
 #   used-*   T.A's edit changes `a`: the next build must compile T.B (else GAP: kept on the old meaning of `a`)
 #   stale-*  tree X builds with `a := 1`; tree Y, with the same Lake cache, builds T.A with `a := 2`; X then edits T.A
-#            to `a := 2`, which Lake restores from the cache (it does not compile it): T.B must compile (else GAP). The
-#            row prints whether X's build directory still held the records of `a := 1` (the restore removes them)
+#            to `a := 2`, and a build of T.A restores Y's compile from the cache (it does not compile it). The restore
+#            removed X's records of `a := 1`; they are put back beside the restored `.olean`, as a restore that keeps the
+#            build directory's records leaves them: T.B must compile, the binding refusing them (else GAP)
 #   older-*  X builds T.A with `a := 1`, then with `a := 2`, and the records of `a := 1` are put back beside T.A's
 #            `.olean` (records older than the `.olean`, as a writer that lags or fails would leave them): T.B must
 #            compile, the records' binding to the handed `.olean` refusing them (else GAP: kept on the old records)
-#   kill-*   X edits T.A to `a := 2`, and its build is killed while it publishes T.A's compile, after the `.olean` and
-#            before the records (`StallPublish.c`); the next build must compile T.B (else GAP)
-# Each is NO GAP when the last build fails at T/B.lean, GAP when it succeeds, and INVALID when the case did not happen
-# (T.A compiled in stale-*, or the kill missed its point).
+#   kill-*   X and Y as in stale-*, but X's build of T.B is killed as T.A's restore of Y's compile ends, once it linked
+#            T.A's last output (`A.reads.json`) into the build directory and before T.B is decided (`StallPublish.c`;
+#            killed before that link, T.A has no read record, and the next local build compiles it). The records of
+#            `a := 1`, which the restore removed, are put back, as a restore that removes them last leaves them; the
+#            next build must compile T.B (else GAP)
+# Each is NO GAP when the last build fails at T/B.lean, GAP when it succeeds, and INVALID when the case did not happen:
+# T.A not restored from Y's compile (stale-*), a kill that missed its point or left no trace of Y's compile (kill-*), or
+# T.B not decided with the records of `a := 1` beside the `.olean` of `a := 2` (both). Lake leaves no such records
+# itself: a restore, like a publication, removes a module's records before it writes the trace of new outputs.
 
 source ../common.sh
 ./clean.sh
@@ -105,22 +111,56 @@ used_row() {  # used_row WHERE
   echo "LAYER1-RESULT[$name]: $s: $(grep -m1 'usage cutoff: decision T\.B:' "$W/$name-2.out" || true)"
   results+=("$name=$s")
 }
-stale_row() {  # stale_row WHERE
-  local name="stale-$1" x="$W/stale-$1-x" y="$W/stale-$1-y" s
-  sound_env "$name"
+# two_trees NAME WHERE: tree X (`$W/NAME-x`) builds T.B with `a := 1`, its T.A records kept as `$W/NAME.A1.usepack`;
+# tree Y (`$W/NAME-y`), with the same Lake cache, builds T.A with `a := 2`; X's T.A is then edited to `a := 2`
+two_trees() {
+  local x="$W/$1-x" y="$W/$1-y"
+  sound_env "$1"
   sound_tree "$x" 1
-  build_any "$1" "$name-x1" "$x" T.B || true
-  cp "$x/$OUT/A.usepack" "$W/$name.A1.usepack" 2>/dev/null || true
+  build_any "$2" "$1-x1" "$x" T.B || true
+  cp "$x/$OUT/A.usepack" "$W/$1.A1.usepack" 2>/dev/null || true
   sound_tree "$y" 2
-  build_any "$1" "$name-y" "$y" T.A || true
+  build_any "$2" "$1-y" "$y" T.A || true
   write_a "$x" 2
-  local rc=0
+}
+# from_y X Y: whether T.A's trace in X is a restore from the cache (`synthetic`) naming the `.olean` that T.A's trace in
+# Y names, the one Y compiled
+from_y() {
+  "$PYTHON" - "$1/$OUT/A.trace" "$2/$OUT/A.trace" <<'PY'
+import json, sys
+def olean(path):
+    try:
+        t = json.load(open(path))
+        return t.get('synthetic'), t['outputs']['o'][0]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None, None
+(synthetic, x), (_, y) = olean(sys.argv[1]), olean(sys.argv[2])
+sys.exit(0 if synthetic is True and x is not None and x == y else 1)
+PY
+}
+# put_back TREE NAME: `$W/NAME.A1.usepack`, if it was kept, as T.A's records in TREE, a new file (the old one can link a
+# cache entry)
+put_back() {
+  rm -f "$1/$OUT/A.usepack"
+  if [ -e "$W/$2.A1.usepack" ]; then cp "$W/$2.A1.usepack" "$1/$OUT/A.usepack"; fi
+}
+# held_a1 TREE NAME LABEL: whether T.A's records in TREE are still `$W/NAME.A1.usepack` after the build LABEL, which did
+# not compile T.A: no restore of `a := 2` brings them back, so T.B was decided with them
+held_a1() {
+  [ -e "$W/$2.A1.usepack" ] && cmp -s "$1/$OUT/A.usepack" "$W/$2.A1.usepack" && ! compiled_a "$3"
+}
+stale_row() {  # stale_row WHERE
+  local name="stale-$1" x="$W/stale-$1-x" y="$W/stale-$1-y" s restored=no old=no rc=0
+  two_trees "$name" "$1"
+  build_any "$1" "$name-xa" "$x" -v T.A || true
+  ! compiled_a "$name-xa" && from_y "$x" "$y" && restored=yes
+  put_back "$x" "$name"
   build_any "$1" "$name-x2" "$x" -v T.B || rc=$?
-  if compiled_a "$name-x2"; then s="INVALID (T.A compiled: no stale records)"
+  held_a1 "$x" "$name" "$name-x2" && old=yes
+  if [ $restored = no ]; then s="INVALID (T.A was not restored from Y's compile)"
+  elif [ $old = no ]; then s="INVALID (T.B was not decided with the records of a := 1)"
   else s=$(verdict "$name-x2" $rc); fi
-  local old=no
-  if [ -e "$W/$name.A1.usepack" ] && cmp -s "$x/$OUT/A.usepack" "$W/$name.A1.usepack"; then old=yes; fi
-  echo "LAYER1-RESULT[$name]: $s: X's records are those of a := 1: $old;" \
+  echo "LAYER1-RESULT[$name]: $s: T.A restored from Y's compile: $restored; X's records are those of a := 1: $old;" \
     "$(grep -m1 'usage cutoff: decision T\.B:' "$W/$name-x2.out" || true)"
   results+=("$name=$s")
 }
@@ -134,8 +174,7 @@ older_row() {  # older_row WHERE
   build_any "$1" "$name-a" "$x" T.A || true
   local put=no
   if ! cmp -s "$x/$OUT/A.usepack" "$W/$name.A1.usepack"; then
-    rm -f "$x/$OUT/A.usepack"
-    cp "$W/$name.A1.usepack" "$x/$OUT/A.usepack"
+    put_back "$x" "$name"
     put=yes
   fi
   local rc=0
@@ -149,33 +188,34 @@ older_row() {  # older_row WHERE
   results+=("$name=$s")
 }
 kill_row() {  # kill_row WHERE
-  local name="kill-$1" x="$W/kill-$1" gate="$W/kill-$1.gate" s pid env=()
-  sound_env "$name"
-  sound_tree "$x" 1
-  build_any "$1" "$name-1" "$x" T.B || true
-  write_a "$x" 2
+  local name="kill-$1" x="$W/kill-$1-x" y="$W/kill-$1-y" gate="$W/kill-$1.gate" s pid env=() hit=no left=no \
+    records=absent old=no rc=0
+  two_trees "$name" "$1"
   rm -f "$gate.ready" "$gate.go"
   if [ "$1" = service ]; then
-    env=(LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$W/$name-2.requests" LAKE_REMOTE_EXEC_LOG="$W/$name-2.jsonl")
+    env=(LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_LOG="$W/$name-x2.requests" LAKE_REMOTE_EXEC_LOG="$W/$name-x2.jsonl")
   fi
-  env "${env[@]}" LD_PRELOAD="$W/stall-publish.so" PUBLISH_GATE="$gate" PUBLISH_GATE_NAME=A.usepack \
-    "$LAKE" -d "$x" build T.B > "$W/$name-2.out" 2>&1 &
+  env "${env[@]}" LD_PRELOAD="$W/stall-publish.so" PUBLISH_GATE="$gate" PUBLISH_GATE_NAME=A.reads.json \
+    "$LAKE" -d "$x" build T.B > "$W/$name-x2.out" 2>&1 &
   pid=$!
   for _ in $(seq 1 600); do
     [ -e "$gate.ready" ] && break
     kill -0 $pid 2>/dev/null || break
     sleep 0.1
   done
-  local hit=no
   if [ -e "$gate.ready" ]; then hit=yes; kill -9 $pid 2>/dev/null || true; fi
   wait $pid 2>/dev/null || true
-  local records=absent
+  [ $hit = yes ] && from_y "$x" "$y" && left=yes
   [ -e "$x/$OUT/A.usepack" ] && records=present
-  local rc=0
-  build_any "$1" "$name-3" "$x" -v T.B || rc=$?
-  if [ $hit = no ]; then s="INVALID (the build did not stop before T.A's records)"; else s=$(verdict "$name-3" $rc); fi
-  echo "LAYER1-RESULT[$name]: $s: after the kill T.A's records were $records;" \
-    "$(grep -m1 'usage cutoff: decision T\.B:' "$W/$name-3.out" || true)"
+  put_back "$x" "$name"
+  build_any "$1" "$name-x3" "$x" -v T.B || rc=$?
+  held_a1 "$x" "$name" "$name-x3" && old=yes
+  if [ $hit = no ]; then s="INVALID (the build did not stop in T.A's restore)"
+  elif [ $left = no ]; then s="INVALID (the killed build left no trace of Y's compile of T.A)"
+  elif [ $old = no ]; then s="INVALID (T.B was not decided with the records of a := 1)"
+  else s=$(verdict "$name-x3" $rc); fi
+  echo "LAYER1-RESULT[$name]: $s: the kill left T.A's trace of Y's compile: $left, and T.A's records $records;" \
+    "X's records are those of a := 1: $old; $(grep -m1 'usage cutoff: decision T\.B:' "$W/$name-x3.out" || true)"
   results+=("$name=$s")
 }
 

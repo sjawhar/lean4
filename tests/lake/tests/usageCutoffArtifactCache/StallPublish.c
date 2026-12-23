@@ -1,7 +1,8 @@
-/* Test-only scheduling for `usageCutoffArtifactCache`: stops a Lake process while it publishes a compile's outputs, after
-   the `.olean` and before the usage-cutoff records. The gate fires on the first rename whose target is named
-   `$PUBLISH_GATE_NAME` (e.g., `A.usepack`), before the rename. It writes the target to `$PUBLISH_GATE.ready`, then waits
-   until `$PUBLISH_GATE.go` exists (at most 90 seconds), so that the test can kill the process there. It changes no file. */
+/* Test-only scheduling for `usageCutoffArtifactCache`: stops a Lake process as it ends a restore of a module from the
+   Lake cache, once it linked the module's last output into the build directory. The gate fires on the first hard link
+   whose target is named `$PUBLISH_GATE_NAME` (e.g., `A.reads.json`), after the link. It writes the target to
+   `$PUBLISH_GATE.ready`, then waits until `$PUBLISH_GATE.go` exists (at most 90 seconds), so that the test can kill the
+   process there. It changes no file. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -41,22 +42,18 @@ static void gate(const char *target) {
   errno = saved;
 }
 
-int rename(const char *from, const char *to) {
-  gate(to);
-  int (*real)(const char *, const char *) = (int (*)(const char *, const char *))dlsym(RTLD_NEXT, "rename");
-  return real(from, to);
+/* Lean's `IO.FS.hardLink` (libuv's `uv_fs_link`) calls `link`; `linkat` is libuv's call on some platforms. */
+int link(const char *from, const char *to) {
+  int (*real)(const char *, const char *) = (int (*)(const char *, const char *))dlsym(RTLD_NEXT, "link");
+  int r = real(from, to);
+  if (r == 0) gate(to);
+  return r;
 }
 
-int renameat(int fd1, const char *from, int fd2, const char *to) {
-  gate(to);
-  int (*real)(int, const char *, int, const char *) =
-    (int (*)(int, const char *, int, const char *))dlsym(RTLD_NEXT, "renameat");
-  return real(fd1, from, fd2, to);
-}
-
-int renameat2(int fd1, const char *from, int fd2, const char *to, unsigned int flags) {
-  gate(to);
-  int (*real)(int, const char *, int, const char *, unsigned int) =
-    (int (*)(int, const char *, int, const char *, unsigned int))dlsym(RTLD_NEXT, "renameat2");
-  return real(fd1, from, fd2, to, flags);
+int linkat(int fd1, const char *from, int fd2, const char *to, int flags) {
+  int (*real)(int, const char *, int, const char *, int) =
+    (int (*)(int, const char *, int, const char *, int))dlsym(RTLD_NEXT, "linkat");
+  int r = real(fd1, from, fd2, to, flags);
+  if (r == 0) gate(to);
+  return r;
 }
