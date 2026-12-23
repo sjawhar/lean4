@@ -9,10 +9,15 @@
 # (RedEnvAPI-01, -03) and RedUnsafe (postsnap); each but the controls kept a stale N on the first sealed-reads round
 # (86e72731f7).
 #
+# The edits of the cases that also run as `module` files (usageCutoffModulesExtPolicy) add no definition: there the
+# key pins the IR of the closure's `module` files (`UsageSidecar.pins`), so that a new definition in M would compile N
+# at any toolchain, and no stale keep could show.
+#
 # Cases (CASES, default all), each with the outcome it requires:
 #   mapdeclorder     KEPT     K's `mkMapDeclarationExtension` exporter writes the map in reverse order; N prints whether
-#                             `find?` finds T.b1; the edit adds 16 other declarations' entries to M. The helper sorts
-#                             what any exporter returns, so a fresh build finds T.b1 in both states and N is kept
+#                             `find?` finds T.b1; M also declares 16 other declarations, and the edit adds their
+#                             entries. The helper sorts what any exporter returns, so a fresh build finds T.b1 in both
+#                             states and N is kept
 #   mapdeclcontains  KEPT     the same through `contains`
 #   mapdeclswitch    KEPT     8 keys; an exporter that sorts a map of at most 8 entries and reverses a larger one
 #   mapdeclsorted    KEPT     control: 8 keys, the default exporter
@@ -53,8 +58,8 @@
 #                             of M's extension entries through an environment N hands it (`unsafeBaseIO`); N records a
 #                             read of the key (`noteUsageDecl`), so that the key would run only in the usage writer,
 #                             after its snapshot, where nothing it reads is recorded. The registration gets the strict
-#                             policy, without its key: N prints no key output, and the edit (a `@[simp]` theorem in M)
-#                             keeps it
+#                             policy, without its key: N prints no key output, and the edit (`attribute [simp] T.m1` in
+#                             M: new entries, no new declaration) keeps it
 #   postsnapfind     KEPT     RedUnsafe's postsnap: K's declaration-keyed generic extension has a key of its own
 #                             (`implemented_by` an `unsafeBaseIO` function), which, once N has set a flag, prints the
 #                             count of M's extension entries through the recording reader from an environment N stored;
@@ -130,13 +135,12 @@ extract() {
 # --- RedEnvAPI-01: map declaration extensions
 BS1='[`T.b1]'
 BS8='[`T.b1, `T.b2, `T.b3, `T.b4, `T.b5, `T.b6, `T.b7, `T.b8]'
-# decls_and_entries PREFIX COUNT: COUNT declarations PREFIX1 .. PREFIXCOUNT, each with an entry in T.revExt
-decls_and_entries() {
-  local p=$1 k=$2 i names=''
-  for i in $(seq 1 "$k"); do
-    printf 'def %s%s : Nat := %s\n' "$p" "$i" "$i"
-    names="$names, \`$p$i"
-  done
+# decls PREFIX COUNT: COUNT declarations PREFIX1 .. PREFIXCOUNT
+decls() { local i; for i in $(seq 1 "$2"); do printf 'def %s%s : Nat := %s\n' "$1" "$i" "$i"; done; }
+# entries PREFIX COUNT: an entry in T.revExt for each of the declarations PREFIX1 .. PREFIXCOUNT
+entries() {
+  local i names=''
+  for i in $(seq 1 "$2"); do names="$names, \`$1$i"; done
   printf 'run_cmd Lean.modifyEnv fun env => [%s].foldl (fun env n => T.revExt.insert env n 1) env\n' "${names#, }"
 }
 mk_map() {
@@ -157,7 +161,7 @@ open Lean
 initialize T.revExt : MapDeclarationExtension Nat ←
   mkMapDeclarationExtension (name := \`T.revExtension)$exporter
 EOF
-  { printf 'import T.K\n'; decls_and_entries T.b "$k"; } > "$d/T/M.lean"
+  { printf 'import T.K\n'; decls T.b "$k"; entries T.b "$k"; decls T.c 16; } > "$d/T/M.lean"
   case "$c" in
     mapdeclcontains) q='T.revExt.contains env n' ;;
     *) q='(T.revExt.find? env n).isSome' ;;
@@ -204,14 +208,28 @@ EOF
   fi
 }
 
+# The commands that add an entry (`add_t n` to T.ext, `k_add n` to T.kExt), in module KC, which imports K: in a
+# `module` file an elaborator cannot name a non-`meta` declaration of its own file, such as K's extension
+KC_ADD_T='import T.K
+open Lean Elab Command
+
+elab "add_t " n:num : command => modifyEnv (T.ext.addEntry · n.getNat)
+'
+KC_K_ADD='import T.K
+open Lean Elab Command
+
+elab "k_add " n:ident : command =>
+  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
+'
+
 # --- extstate-01..03: simple extensions with relaxed flags of their own
-# kstate POLICY: K with the simple extension `T.ext` registered under POLICY, and the command `add_t n`
+# kstate POLICY: K with the simple extension `T.ext` registered under POLICY
 kstate() {
   local reg='registerSimplePersistentEnvExtension'
   [ -n "$1" ] && reg="registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := $1)"
   cat <<EOF
 import Lean
-open Lean Elab Command
+open Lean
 
 initialize T.ext : SimplePersistentEnvExtension Nat (Array Nat) ←
   $reg {
@@ -219,8 +237,6 @@ initialize T.ext : SimplePersistentEnvExtension Nat (Array Nat) ←
     addEntryFn := fun s n => s.push n
     addImportedFn := fun es => es.foldl (· ++ ·) #[]
   }
-
-elab "add_t " n:num : command => modifyEnv (T.ext.addEntry · n.getNat)
 EOF
 }
 mk_state() {
@@ -230,7 +246,8 @@ mk_state() {
     stateimports*) kstate '{ stateImports := false }' > "$d/T/K.lean" ;;
     modentries*) kstate '{ moduleEntries := false }' > "$d/T/K.lean" ;;
   esac
-  printf 'import T.K\nadd_t 1\n' > "$d/T/M.lean"
+  printf '%s' "$KC_ADD_T" > "$d/T/KC.lean"
+  printf 'import T.KC\nadd_t 1\n' > "$d/T/M.lean"
   case "$c" in
     stateimportsmod|modentriesmod) rd='IO.println s!"value={(T.ext.getModuleEntries env i).size};"' ;;
     modentriesdata) rd='let es := (env.header.moduleData[i.toNat]!).entries
@@ -255,7 +272,7 @@ mk_export() {
   [ "$c" = exportlie ] && flag=' (exportStateImports := false)'
   cat > "$d/T/K.lean" <<EOF
 import Lean
-open Lean Elab Command
+open Lean
 
 initialize T.ext : SimplePersistentEnvExtension Nat Nat ←
   registerSimplePersistentEnvExtensionWithPolicy$flag {
@@ -264,11 +281,10 @@ initialize T.ext : SimplePersistentEnvExtension Nat Nat ←
     addImportedFn := fun es => es.foldl (fun s a => a.foldl (· + ·) s) 0
     exportEntriesFnEx? := some fun _ s _ => .uniform #[s]
   }
-
-elab "add_t " n:num : command => modifyEnv (T.ext.addEntry · n.getNat)
 EOF
-  printf 'import T.K\nadd_t 1\n' > "$d/T/M0.lean"
-  printf 'import T.M0\nadd_t 100\n' > "$d/T/M1.lean"
+  printf '%s' "$KC_ADD_T" > "$d/T/KC.lean"
+  printf 'import T.KC\nadd_t 1\n' > "$d/T/M0.lean"
+  printf 'import T.M0\nimport T.KC\nadd_t 100\n' > "$d/T/M1.lean"
   cat > "$d/T/N.lean" <<'EOF'
 import Lean
 import T.M1
@@ -286,7 +302,7 @@ EOF
 kgeneric() {
   cat <<EOF
 import Lean
-open Lean Elab Command
+open Lean
 
 namespace T
 
@@ -301,9 +317,6 @@ initialize kExt : PersistentEnvExtension Name Name (Array Name) ←
       exportEntriesFn := id }
 
 end T
-
-elab "k_add " n:ident : command =>
-  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
 EOF
 }
 # Whether the toolchain has the unforgeable mark (`Lean.mintToolchainMark`) or the policy field it replaced
@@ -315,7 +328,7 @@ kforge() {
   else policy="$policy, toolchainCallbacks := true }"; fi
   cat <<EOF
 import Lean
-open Lean Elab Command
+open Lean
 
 namespace T
 
@@ -330,13 +343,10 @@ initialize kExt : PersistentEnvExtension Name Name (Array Name) ← do
       exportEntriesFn := id }
 
 end T
-
-elab "k_add " n:ident : command =>
-  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
 EOF
 }
 KSIMPLE='import Lean
-open Lean Elab Command
+open Lean
 
 namespace T
 
@@ -348,13 +358,10 @@ initialize kExt : SimplePersistentEnvExtension Name (Array Name) ←
         dbgTrace s!"IMPORTCB entries of T.kExt: {es.foldl (fun n a => n + a.size) 0}" fun _ => #[] }
 
 end T
-
-elab "k_add " n:ident : command =>
-  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
 '
 # KSIMPLE with a fold that writes only when an imported entry is `T.loud`
 KSIMPLELOUD='import Lean
-open Lean Elab Command
+open Lean
 
 namespace T
 
@@ -366,9 +373,6 @@ initialize kExt : SimplePersistentEnvExtension Name (Array Name) ←
         if es.any (·.contains `T.loud) then dbgTrace "IMPORTCB says loud" fun _ => #[] else #[] }
 
 end T
-
-elab "k_add " n:ident : command =>
-  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
 '
 mk_cb() {
   local d=$1 c=$2
@@ -381,17 +385,18 @@ mk_cb() {
     forgecopy) kforge > "$d/T/K.lean" ;;
     cbstart|cbstop) printf '%s' "$KSIMPLELOUD" > "$d/T/K.lean" ;;
   esac
-  printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$d/T/M.lean"
+  printf '%s' "$KC_K_ADD" > "$d/T/KC.lean"
+  printf 'import T.KC\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$d/T/M.lean"
   [ "$c" = cbstop ] && printf 'k_add T.loud\n' >> "$d/T/M.lean"
   printf 'import T.K\nimport T.M\ntheorem T.n : True := T.m1\n' > "$d/T/N.lean"
 }
 
 # --- codeexec-05: a state read frozen into N's `.olean`
-# kfrozen POLICY: K with a simple extension registered under POLICY and the elaborator `c_count%`
+# kfrozen POLICY: K with a simple extension registered under POLICY
 kfrozen() {
   cat <<EOF
 import Lean
-open Lean Elab Command Term
+open Lean
 
 namespace T
 
@@ -402,15 +407,19 @@ initialize cExt : SimplePersistentEnvExtension Name (Array Name) ←
       addImportedFn := fun es => es.foldl (· ++ ·) #[] }
 
 end T
+EOF
+}
+# K's commands: `c_add n`, and the elaborator `c_count%`
+KC_FROZEN='import T.K
+open Lean Elab Command Term
 
 elab "c_add " n:ident : command =>
   modifyEnv fun env => PersistentEnvExtension.addEntry T.cExt env n.getId
 
-/-- The number of names the extension's state holds: those of every imported module, and this module's. -/
+/-- The number of names the extension'"'"'s state holds: those of every imported module, and this module'"'"'s. -/
 elab "c_count%" : term => do
   return mkNatLit (T.cExt.getState (← getEnv)).size
-EOF
-}
+'
 mk_frozen() {
   local d=$1 c=$2
   case "$c" in
@@ -418,8 +427,9 @@ mk_frozen() {
     frozenentries) kfrozen '{ moduleEntries := false }' > "$d/T/K.lean" ;;
     frozenctl) kfrozen '{}' > "$d/T/K.lean" ;;
   esac
-  printf 'import T.K\ntheorem T.m1 : True := trivial\nc_add T.m1\n' > "$d/T/M.lean"
-  printf 'import T.K\nimport T.M\ndef T.cCount : Nat := c_count%%\n#eval IO.println s!"value={T.cCount};"\n' \
+  printf '%s' "$KC_FROZEN" > "$d/T/KC.lean"
+  printf 'import T.KC\ntheorem T.m1 : True := trivial\nc_add T.m1\n' > "$d/T/M.lean"
+  printf 'import T.KC\nimport T.M\ndef T.cCount : Nat := c_count%%\n#eval IO.println s!"value={T.cCount};"\n' \
     > "$d/T/N.lean"
 }
 
@@ -443,7 +453,7 @@ EOF
 
 # --- codeexec-02: a key of the workspace's own, which the usage writer would run after its snapshot
 K_POSTSNAP='import Lean
-open Lean Elab Command
+open Lean
 
 namespace T
 
@@ -476,13 +486,11 @@ initialize kExt : SimplePersistentEnvExtension Name (Array Name) ←
       addImportedFn := fun es => es.foldl (· ++ ·) #[] }
 
 end T
-
-elab "k_add " n:ident : command =>
-  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
 '
 mk_postsnap() {
   printf '%s' "$K_POSTSNAP" > "$1/T/K.lean"
-  printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean"
+  printf '%s' "$KC_K_ADD" > "$1/T/KC.lean"
+  printf 'import T.KC\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean"
   cat > "$1/T/N.lean" <<'EOF'
 import T.K
 import T.M
@@ -556,7 +564,7 @@ EOF
 
 # --- codeexec-01: a key of the workspace's own, run over every entry of the module read
 K_KEYALL='import Lean
-open Lean Elab Command
+open Lean
 
 namespace T
 
@@ -572,13 +580,11 @@ initialize kExt : SimplePersistentEnvExtension Name (Array Name) ←
       addImportedFn := fun es => es.foldl (· ++ ·) #[] }
 
 end T
-
-elab "k_add " n:ident : command =>
-  modifyEnv fun env => PersistentEnvExtension.addEntry T.kExt env n.getId
 '
 mk_keyall() {
   printf '%s' "$K_KEYALL" > "$1/T/K.lean"
-  printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean"
+  printf '%s' "$KC_K_ADD" > "$1/T/KC.lean"
+  printf 'import T.KC\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean"
   [ "$2" = keyallstop ] && printf 'k_add T.m2\n' >> "$1/T/M.lean"
   local all=''
   if [ "$2" = keyallctl ]; then
@@ -674,24 +680,21 @@ mk() {
     indirecthelper*) mk_indirect "$1" "$2" ;;
     entryarray*) mk_entryarray "$1" "$2" ;;
   esac
-  [ "$3" = 1 ] && edit "$1" "$2"
-  return 0
 }
 
 edit() {
   case "$2" in
-    mapdecl*) decls_and_entries T.c 16 >> "$1/T/M.lean" ;;
+    mapdecl*) entries T.c 16 >> "$1/T/M.lean" ;;
     scoped*) printf 'run_cmd Lean.modifyEnv fun env => T.sext.addScopedEntry env `X 5\n' >> "$1/T/M.lean" ;;
     stateimports*|modentries*) printf 'add_t 2\n' >> "$1/T/M.lean" ;;
     export*) printf 'add_t 10\n' >> "$1/T/M0.lean" ;;
     pureio*|impure*|simpletrace|forgecopy) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
     cbstart) printf 'k_add T.loud\n' >> "$1/T/M.lean" ;;
-    cbstop) printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean" ;;
+    cbstop) printf 'import T.KC\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean" ;;
     frozen*) printf 'c_add T.m2\n' >> "$1/T/M.lean" ;;
     simp*) printf '@[t_simp] theorem T.m2 (n : Nat) : 0 + n = n := Nat.zero_add n\n' >> "$1/T/M.lean" ;;
-    postsnapkey) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
-    postsnapfind) printf 'attribute [simp] T.m1\n' >> "$1/T/M.lean" ;;
-    keyallstop) printf 'import T.K\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean" ;;
+    postsnap*) printf 'attribute [simp] T.m1\n' >> "$1/T/M.lean" ;;
+    keyallstop) printf 'import T.KC\ntheorem T.m1 : True := trivial\nk_add T.m1\n' > "$1/T/M.lean" ;;
     keyall*) printf 'k_add T.m2\n' >> "$1/T/M.lean" ;;
     indirecthelper) printf 'attribute [simp] T.foo\n' >> "$1/T/A.lean" ;;
     indirecthelperstop) printf 'import T.M\ntheorem T.a : True := trivial\n' > "$1/T/A.lean" ;;

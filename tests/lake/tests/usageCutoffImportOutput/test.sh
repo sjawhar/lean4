@@ -67,7 +67,7 @@ mk() {
   case "$2" in
     precompiled|precompiledctl)
       # the extension's module E moves to the precompiled library TK
-      mk "$1" "$([ "$2" = precompiled ] && echo dbgtrace || echo genericprint)" 0
+      mk "$1" "$([ "$2" = precompiled ] && echo dbgtrace || echo genericprint)"
       mkdir -p "$1/TK"
       sed 's/^initialize T\./initialize TK./' "$1/T/E.lean" > "$1/TK/E.lean"; rm "$1/T/E.lean"
       sed -e 's/^import T\.E$/import TK.E/' -e 's/(T\.\(g\?\)ext\.addEntry/(TK.\1ext.addEntry/' "$1/T/M.lean" > "$1/T/M.lean.tmp"
@@ -202,8 +202,6 @@ open Lean
 EOF
       ;;
   esac
-  [ "$3" = 1 ] && edit "$1" "$2"
-  return 0
 }
 
 edit() {
