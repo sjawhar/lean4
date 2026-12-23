@@ -1008,7 +1008,7 @@ public def decide (f : Facts m) : m Decision := do
       let current := (imp.extDecls.binSearch (ext, n, ⟨0, 0⟩) ModuleUsage.twoNameDigestLt).map (·.2.2)
         |>.getD ModuleUsage.absentEntryDigest
       unless current.vouchedEq recorded do
-        return .compile {rule := "read-decl-entry", check? := "exported", module? := mm} <|
+        return .compile {rule := "read-decl-entry", check? := "exported", module? := mm, extension? := ext} <|
           s!"the {ext} entry of {n} that it read changed"
   for (ext, mm, recorded) in usage.readModulesE do
     match ← rowViewE f mm s!"whose {ext} entries it read" with
@@ -1017,7 +1017,7 @@ public def decide (f : Facts m) : m Decision := do
     | .ok (some imp) =>
       let current := (imp.extMods.find? (·.1 == ext)).map (·.2) |>.getD ModuleUsage.absentEntryDigest
       unless current.vouchedEq recorded do
-        return .compile {rule := "read-module-entries", check? := "exported", module? := mm} <|
+        return .compile {rule := "read-module-entries", check? := "exported", module? := mm, extension? := ext} <|
           s!"the {ext} entries of {mm} that it read changed"
   for (mm, recorded) in usage.readHeadersE do
     match ← rowViewE f mm "whose header it read" with
