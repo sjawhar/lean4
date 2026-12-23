@@ -414,13 +414,15 @@ public inductive StorePending where
 
 /--
 The reservation table and the records of this build change together under the mutex. The table keeps
-each key, record and token in cells, and a record's runtime state is in its `StoreWork`, so that an
-update under the mutex copies one cell's value, not a map.
+each key, record and token in cells, and a record's runtime state is its `StoreWork`, which the
+record's cells hold, so that an update under the mutex sets cells, not a map.
 -/
 public structure StoreReservationState where
-  table : ReservationTable.CellTable StoreKey StoreSnap := {}
-  /-- Every record of this build from its reservation on; `StoreWork.inLife` says which are in a life. -/
-  works : ReservationTable.IdMap StoreWork := {}
+  /--
+  Every record of this build from its reservation on, with its work; `StoreWork.inLife` says which are in
+  a life.
+  -/
+  table : ReservationTable.CellTable StoreKey StoreSnap StoreWork
   joinScopes : Std.TreeMap ReservationTable.JoinId JoinScope := {}
   /-- `StoreReservations.registry`, for the readers that get only this state. -/
   registry : TaskRegistry := {}
@@ -433,7 +435,7 @@ public structure StoreReservationState where
 /-- The record `id` if it is in a life now. -/
 public def StoreReservationState.inLife? (s : StoreReservationState) (id : ReservationTable.RecId) :
     BaseIO (Option StoreWork) := do
-  let some work := s.works[id]? | return none
+  let some work ← s.table.work? id | return none
   return if StoreWork.has (← work.state.get) StoreWork.bLive then some work else none
 
 /--
@@ -522,7 +524,7 @@ public def new : BaseIO StoreReservations := do
   let registry : TaskRegistry := {
     base := ← storeIds.get
     shards := ← (Array.range registryShards).mapM fun _ => Std.Mutex.new {}}
-  let state ← Std.Mutex.new ({registry := registry} : StoreReservationState)
+  let state ← Std.Mutex.new ({table := ← ReservationTable.CellTable.empty, registry} : StoreReservationState)
   return {state, liveJoins := ← IO.mkRef 0, registry, gate := ← IO.mkRef 0, log := ← IO.mkRef []}
 
 def register (self : StoreReservations) (id : Nat) (cell : TaskCell) : BaseIO Unit := do
@@ -622,7 +624,7 @@ The `ended` reader of the table's checks, which call it right before they retire
 the end of the record's life, so a check retires only by its own update. Callers hold the mutex.
 -/
 public def claimEnded (s : StoreReservationState) (id : ReservationTable.RecId) : BaseIO Bool := do
-  let some work := s.works[id]? | return true
+  let some work ← s.table.work? id | return true
   -- A task only goes from running to finished, so this read stays true once it is.
   let taskFinished ← match ← work.job?.get with
     | some job => IO.hasFinished job.task
@@ -635,7 +637,7 @@ A reader for the table's cycle search, which counts a record only while work of 
 runs: whether that work ended, its tasks' and leases' included (`presentWorkRuns`).
 -/
 public def jobEnded (s : StoreReservationState) (id : ReservationTable.RecId) : BaseIO Bool := do
-  let some work := s.works[id]? | return true
+  let some work ← s.table.work? id | return true
   return !(← work.presentWorkRuns)
 
 public def snapEnded (snap : StoreSnap) : BaseIO Bool :=
@@ -685,25 +687,27 @@ public def subtractEnded (self : StoreReservations) (n : Nat) :
   if ← self.liveJoins.modifyGet fun c => (c - n == 0, c - n) then
     modify fun s => {s with reopenDue := true}
 
-unsafe def sameTableUnsafe (a b : ReservationTable.CellTable StoreKey StoreSnap) : Bool := ptrEq a b
+unsafe def sameTableUnsafe (a b : ReservationTable.CellTable StoreKey StoreSnap StoreWork) : Bool := ptrEq a b
 
 /--
 Whether `a` and `b` are one table object. The state is shared between threads, so a transition that
 writes a table field returns a new object. Opaque: compiled code compares the pointers.
 -/
 @[implemented_by sameTableUnsafe]
-opaque sameTable (a b : ReservationTable.CellTable StoreKey StoreSnap) : Bool
+opaque sameTable (a b : ReservationTable.CellTable StoreKey StoreSnap StoreWork) : Bool
 
 /--
 Puts `table`, which a transition made from `s.table`, into the state `s`; callers hold the table's lock.
-A table that no transition wrote is not put back, since each write copies the state.
+A transition that only set cells returns the same table, which is not put back, since each write
+copies the state.
 -/
-public def keepTable (s : StoreReservationState) (table : ReservationTable.CellTable StoreKey StoreSnap) :
+public def keepTable (s : StoreReservationState)
+    (table : ReservationTable.CellTable StoreKey StoreSnap StoreWork) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
   unless sameTable table s.table do set {s with table}
 
 /-- Runs `x` on the table; callers hold the table's lock. -/
-public def onTable (x : StateT (ReservationTable.CellTable StoreKey StoreSnap) BaseIO α) :
+public def onTable (x : StateT (ReservationTable.CellTable StoreKey StoreSnap StoreWork) BaseIO α) :
     Std.AtomicT StoreReservationState BaseIO α := do
   let s ← get
   let (a, table) ← x.run s.table
@@ -720,7 +724,7 @@ def suspendRecordJoins (self : StoreReservations) (id : ReservationTable.RecId) 
 
 /-- The search for cycles through what `fresh` made count, with this build's readers. -/
 def searchJoins (self : StoreReservations) (s : StoreReservationState) (fresh : ReservationTable.Fresh) :
-    StateT (ReservationTable.CellTable StoreKey StoreSnap) BaseIO
+    StateT (ReservationTable.CellTable StoreKey StoreSnap StoreWork) BaseIO
       (ReservationTable.Outcome (Option (List BuildKey))) := do
   let o ← ReservationTable.checkJoinsM (fun r => self.readEdges s r) (fun r => claimEnded s r)
     (fun r => jobEnded s r) (fun snap => snapEnded snap) snapId snapTokens (fun j => joinLife s j)
@@ -737,7 +741,7 @@ public def install (self : StoreReservations) (u : ReservationTable.Outcome α) 
     Std.AtomicT StoreReservationState BaseIO α := do
   self.subtractEnded u.endedJoins
   for id in u.finished do
-    if let some work := (← get).works[id]? then
+    if let some work ← (← get).table.work? id then
       work.edges.set []
       let kept ← work.keptEdges.swap []
       onTable (ReservationTable.keepEdgesM id kept)

@@ -14,6 +14,7 @@ public import Std.Data.TreeMap.Basic
 public import Std.Data.TreeSet.Basic
 public import Lean.Data.PersistentHashMap
 public import Lean.Data.PersistentArray
+import Std.Data.DHashMap.Internal.Index
 
 /-!
 # Build-store reservations
@@ -180,6 +181,110 @@ public instance : GetElem? (IdMap β) Nat β (fun m i => (m.get? i).isSome) wher
   getElem? m i := m.get? i
 
 end IdMap
+
+/-- `refs` with `n` more cells, each holding `v`. -/
+def pushRefs {γ : Type} (v : γ) (refs : Array (IO.Ref γ)) : Nat → BaseIO (Array (IO.Ref γ))
+  | 0 => return refs
+  | n + 1 => do pushRefs v (refs.push (← IO.mkRef v)) n
+
+/--
+Values by key in buckets that are cells. A value shared between threads is copied on every update, so
+in the runtime's shared state an insert adds to one bucket's cell, where a map would copy itself; only
+a rehash, once the entries pass the buckets, makes a new array. The bucket count is a power of two.
+-/
+public structure BucketMap (α : Type) (β : Type) where
+  buckets : Array (IO.Ref (List (α × β)))
+  nonempty : 0 < buckets.size
+  size : IO.Ref Nat
+
+namespace BucketMap
+
+variable {α β : Type} [BEq α] [Hashable α]
+
+/-- `count` empty buckets, or one when `count` is zero. -/
+def emptyBuckets (count : Nat) : BaseIO {a : Array (IO.Ref (List (α × β))) // 0 < a.size} := do
+  let a ← pushRefs [] (.emptyWithCapacity count) (count - 1)
+  let last ← IO.mkRef []
+  return ⟨a.push last, by rw [Array.size_push]; exact Nat.zero_lt_succ _⟩
+
+public def empty (count : Nat) : BaseIO (BucketMap α β) := do
+  let ⟨buckets, nonempty⟩ ← emptyBuckets count
+  return {buckets, nonempty, size := ← IO.mkRef 0}
+
+def bucket (m : BucketMap α β) (k : α) : IO.Ref (List (α × β)) :=
+  let i := Std.DHashMap.Internal.mkIdx m.buckets.size m.nonempty (hash k)
+  m.buckets.uget i.1 i.2
+
+public def find? (m : BucketMap α β) (k : α) : BaseIO (Option β) :=
+  return (← (m.bucket k).get).lookup k
+
+/--
+Adds `k`, which must be missing. When the entries then pass the buckets, returns a map with twice the
+buckets, which the caller puts in place of `m`.
+-/
+public def insert (m : BucketMap α β) (k : α) (v : β) : BaseIO (Option (BucketMap α β)) := do
+  let size ← m.size.modifyGet fun n => (n + 1, n + 1)
+  if size ≤ m.buckets.size then
+    (m.bucket k).modify ((k, v) :: ·)
+    return none
+  let ⟨buckets, nonempty⟩ ← emptyBuckets (2 * m.buckets.size)
+  let grown := {m with buckets, nonempty}
+  for b in m.buckets do
+    for (k', v') in ← b.get do (grown.bucket k').modify ((k', v') :: ·)
+  (grown.bucket k).modify ((k, v) :: ·)
+  return some grown
+
+public def toList (m : BucketMap α β) : BaseIO (List (α × β)) :=
+  m.buckets.foldlM (init := []) fun acc b => return (← b.get) ++ acc
+
+end BucketMap
+
+/--
+Values by the ids of a counter, such as records', in chunks of cells that are made whole, for the same
+reason as `BucketMap`: a value goes into its id's cell, and only an id past the last chunk makes a new
+array.
+-/
+public structure RefChunks (β : Type) where
+  chunkSize : Nat
+  chunks : Array (Array (IO.Ref (Option β))) := #[]
+
+namespace RefChunks
+
+variable {β : Type}
+
+def cell? (c : RefChunks β) (i : Nat) : Option (IO.Ref (Option β)) := do
+  (← c.chunks[i / c.chunkSize]?)[i % c.chunkSize]?
+
+public def get? (c : RefChunks β) (i : Nat) : BaseIO (Option β) := do
+  let some cell := c.cell? i | return none
+  cell.get
+
+/--
+Sets the value of `i`. When `i` is past the last chunk, returns the chunks up to `i`'s, which the
+caller puts in place of `c`.
+-/
+public def set (c : RefChunks β) (i : Nat) (v : β) : BaseIO (Option (RefChunks β)) := do
+  if let some cell := c.cell? i then
+    cell.set (some v)
+    return none
+  let mut chunks := c.chunks
+  for _ in List.replicate (i / c.chunkSize + 1 - c.chunks.size) () do
+    chunks := chunks.push (← pushRefs none (.emptyWithCapacity c.chunkSize) c.chunkSize)
+  let grown := {c with chunks}
+  if let some cell := grown.cell? i then cell.set (some v)
+  return some grown
+
+/-- The entries in increasing id order. -/
+public def toList (c : RefChunks β) : BaseIO (List (Nat × β)) := do
+  let mut out := #[]
+  let mut i := 0
+  for chunk in c.chunks do
+    for cell in chunk do
+      if let some v ← cell.get then out := out.push (i, v)
+      i := i + 1
+  return out.toList
+
+end RefChunks
 
 /-- Orders the links on one held task by holder, then by the holder's record. -/
 public def linkCmp (a b : Nat × RecId) : Ordering :=
@@ -361,8 +466,13 @@ public def KeyCells.new : BaseIO KeyCells := return {
   reservation := ← IO.mkRef none, live := ← IO.mkRef none, keyHolders := ← IO.mkRef none,
   counts := ← IO.mkRef (0, 0)}
 
-/-- A record's cells; its key, parent and parent's life never change. -/
-public structure RecordCells (κ : Type) where
+variable {ω : Type}
+
+/--
+A record's cells; its key, parent and parent's life never change. `work` is the runtime's work of the
+record, which no transition reads, kept here so that a reserve adds the record in one place.
+-/
+public structure RecordCells (κ : Type) (ω : Type) where
   key : κ
   parent? : Option RecId
   parentLife : Nat
@@ -370,13 +480,14 @@ public structure RecordCells (κ : Type) where
   job : IO.Ref (List Nat)
   links : IO.Ref (List (Nat × Nat))
   life : IO.Ref Nat
+  work : IO.Ref (Option ω)
 
-public def RecordCells.new (record : WorkRecord κ) : BaseIO (RecordCells κ) := return {
+public def RecordCells.new (record : WorkRecord κ) : BaseIO (RecordCells κ ω) := return {
   key := record.key, parent? := record.parent?, parentLife := record.parentLife,
   finished := ← IO.mkRef record.finished, job := ← IO.mkRef record.job, links := ← IO.mkRef record.links,
-  life := ← IO.mkRef record.life}
+  life := ← IO.mkRef record.life, work := ← IO.mkRef none}
 
-public def RecordCells.read (c : RecordCells κ) : BaseIO (WorkRecord κ) := return {
+public def RecordCells.read (c : RecordCells κ ω) : BaseIO (WorkRecord κ) := return {
   key := c.key, parent? := c.parent?, finished := ← c.finished.get, job := ← c.job.get,
   links := ← c.links.get, life := ← c.life.get, parentLife := c.parentLife}
 
@@ -390,43 +501,59 @@ public def TokenCells.new : BaseIO (TokenCells κ σ) := return {
   kept := ← IO.mkRef none, keptLinks := ← IO.mkRef none, holders := ← IO.mkRef none}
 
 /--
-The runtime's table. Each key, record and `.task` token has its own cells, so that an update under the
-runtime's lock, where no value can be updated in place, copies one cell's value and not a map. A map
-gains an entry only when a key, record or token first gets a value, and never loses one; a cell holding
-`none` is a missing entry of `Table`.
+The runtime's table. Each key, record and `.task` token has its own cells, found through maps whose
+entries are cells too, so that a write under the runtime's lock sets cells and leaves the table object
+as it was, and the runtime does not put it back into its shared state. Only a rehash of `keys` or
+`tokens`, a new chunk of `records`, and a join's `joins`, `index` and `nextJoin` make a new object. A
+map gains an entry only when a key, record or token first gets a value, and never loses one; a cell
+holding `none` is a missing entry of `Table`. `ω` is the runtime's work of a record.
 -/
-public structure CellTable (κ : Type) (σ : Type) [BEq κ] [Hashable κ] where
-  keys : PersistentMap κ KeyCells := {}
-  records : IdMap (RecordCells κ) := {}
-  tokens : Std.TreeMap Nat (TokenCells κ σ) := {}
+public structure CellTable (κ : Type) (σ : Type) (ω : Type) [BEq κ] [Hashable κ] where
+  keys : BucketMap κ KeyCells
+  records : RefChunks (RecordCells κ ω)
+  tokens : BucketMap Nat (TokenCells κ σ)
   joins : Std.TreeMap JoinId (Join κ) := {}
   index : JoinIndex κ := {}
-  nextRecord : RecId := 1
+  nextRecord : IO.Ref RecId
   nextJoin : JoinId := 0
 
 namespace CellTable
 
+/-- An empty table with `buckets`, a power of two, for keys and for tokens, and `chunk` records per chunk. -/
+public def empty (buckets : Nat := 1024) (chunk : Nat := 4096) : BaseIO (CellTable κ σ ω) := return {
+  keys := ← BucketMap.empty buckets, records := {chunkSize := chunk}, tokens := ← BucketMap.empty buckets,
+  nextRecord := ← IO.mkRef 1}
+
 /-- The key's cells, made and added at the key's first value. -/
-public def keyCells (k : κ) : StateT (CellTable κ σ) BaseIO KeyCells := do
-  if let some cells := (← get).keys[k]? then return cells
+public def keyCells (k : κ) : StateT (CellTable κ σ ω) BaseIO KeyCells := do
+  let c ← get
+  if let some cells ← c.keys.find? k then return cells
   let cells ← KeyCells.new
-  modify fun c => {c with keys := c.keys.insert k cells}
+  if let some keys ← c.keys.insert k cells then set {c with keys}
   return cells
 
-public def tokenCells (id : Nat) : StateT (CellTable κ σ) BaseIO (TokenCells κ σ) := do
-  if let some cells := (← get).tokens[id]? then return cells
+public def tokenCells (id : Nat) : StateT (CellTable κ σ ω) BaseIO (TokenCells κ σ) := do
+  let c ← get
+  if let some cells ← c.tokens.find? id then return cells
   let cells ← TokenCells.new
-  modify fun c => {c with tokens := c.tokens.insert id cells}
+  if let some tokens ← c.tokens.insert id cells then set {c with tokens}
   return cells
 
-public def empty : BaseIO (CellTable κ σ) := pure {}
+/-- The runtime's work of the record `r`. -/
+public def work? (c : CellTable κ σ ω) (r : RecId) : BaseIO (Option ω) := do
+  let some cells ← c.records.get? r | return none
+  cells.work.get
+
+/-- Sets the runtime's work of the record `r`, which the table has. -/
+public def setWork (c : CellTable κ σ ω) (r : RecId) (w : ω) : BaseIO Unit := do
+  if let some cells ← c.records.get? r then cells.work.set (some w)
 
 end CellTable
 
-/-- The runtime's store: each write sets one cell, adding a key's or token's cells at its first value. -/
-public instance : TableStore κ σ (StateT (CellTable κ σ) BaseIO) where
-  nextRecord := do return (← get).nextRecord
-  setNextRecord r := modify fun c => {c with nextRecord := r}
+/-- The runtime's store: each write sets one cell, adding a key's, record's or token's cells at its first value. -/
+public instance : TableStore κ σ (StateT (CellTable κ σ ω) BaseIO) where
+  nextRecord := do (← get).nextRecord.get
+  setNextRecord r := do (← get).nextRecord.set r
   nextJoin := do return (← get).nextJoin
   setNextJoin j := modify fun c => {c with nextJoin := j}
   joins := do return (← get).joins
@@ -434,77 +561,80 @@ public instance : TableStore κ σ (StateT (CellTable κ σ) BaseIO) where
   index := do return (← get).index
   setIndex i := modify fun c => {c with index := i}
   reservation? k := do
-    let some cells := (← get).keys[k]? | return none
+    let some cells ← (← get).keys.find? k | return none
     cells.reservation.get
   setReservation k v := do
     match v with
     | some _ => (← CellTable.keyCells k).reservation.set v
-    | none => if let some cells := (← get).keys[k]? then cells.reservation.set none
+    | none => if let some cells ← (← get).keys.find? k then cells.reservation.set none
   live? k := do
-    let some cells := (← get).keys[k]? | return none
+    let some cells ← (← get).keys.find? k | return none
     cells.live.get
   setLive k v := do
     match v with
     | some _ => (← CellTable.keyCells k).live.set v
-    | none => if let some cells := (← get).keys[k]? then cells.live.set none
+    | none => if let some cells ← (← get).keys.find? k then cells.live.set none
   keyHolders? k := do
-    let some cells := (← get).keys[k]? | return none
+    let some cells ← (← get).keys.find? k | return none
     cells.keyHolders.get
   setKeyHolders k v := do
     match v with
     | some _ => (← CellTable.keyCells k).keyHolders.set v
-    | none => if let some cells := (← get).keys[k]? then cells.keyHolders.set none
+    | none => if let some cells ← (← get).keys.find? k then cells.keyHolders.set none
   record? r := do
-    let some cells := (← get).records[r]? | return none
+    let some cells ← (← get).records.get? r | return none
     some <$> cells.read
   finished? r := do
-    let some cells := (← get).records[r]? | return none
+    let some cells ← (← get).records.get? r | return none
     some <$> cells.finished.get
-  key? r := do return (← get).records[r]?.map (·.key)
+  key? r := do return (← (← get).records.get? r).map (·.key)
   job r := do
-    let some cells := (← get).records[r]? | return []
+    let some cells ← (← get).records.get? r | return []
     cells.job.get
   links r := do
-    let some cells := (← get).records[r]? | return []
+    let some cells ← (← get).records.get? r | return []
     cells.links.get
   addRecord r record := do
-    let cells ← RecordCells.new record
-    modify fun c => {c with records := c.records.insert r cells}
+    let c ← get
+    if let some records ← c.records.set r (← RecordCells.new record) then set {c with records}
   setFinished r b := do
-    if let some cells := (← get).records[r]? then cells.finished.set b
+    if let some cells ← (← get).records.get? r then cells.finished.set b
   setJob r js := do
-    if let some cells := (← get).records[r]? then cells.job.set js
+    if let some cells ← (← get).records.get? r then cells.job.set js
   setLinks r ls := do
-    if let some cells := (← get).records[r]? then cells.links.set ls
+    if let some cells ← (← get).records.get? r then cells.links.set ls
   setLife r l := do
-    if let some cells := (← get).records[r]? then cells.life.set l
+    if let some cells ← (← get).records.get? r then cells.life.set l
   kept? id := do
-    let some cells := (← get).tokens[id]? | return none
+    let some cells ← (← get).tokens.find? id | return none
     cells.kept.get
   setKept id v := do
     match v with
     | some _ => (← CellTable.tokenCells id).kept.set v
-    | none => if let some cells := (← get).tokens[id]? then cells.kept.set none
+    | none => if let some cells ← (← get).tokens.find? id then cells.kept.set none
   keptLinks? id := do
-    let some cells := (← get).tokens[id]? | return none
+    let some cells ← (← get).tokens.find? id | return none
     cells.keptLinks.get
   setKeptLinks id v := do
     match v with
     | some _ => (← CellTable.tokenCells id).keptLinks.set v
-    | none => if let some cells := (← get).tokens[id]? then cells.keptLinks.set none
+    | none => if let some cells ← (← get).tokens.find? id then cells.keptLinks.set none
   holders? id := do
-    let some cells := (← get).tokens[id]? | return none
+    let some cells ← (← get).tokens.find? id | return none
     cells.holders.get
   setHolders id v := do
     match v with
     | some _ => (← CellTable.tokenCells id).holders.set v
-    | none => if let some cells := (← get).tokens[id]? then cells.holders.set none
+    | none => if let some cells ← (← get).tokens.find? id then cells.holders.set none
 
 namespace CellTable
 
-/-- Fresh cells holding `t`; nothing is shared with `t` or with another `CellTable`. -/
-public def ofTable (t : Table κ σ) : BaseIO (CellTable κ σ) := do
-  let fill : StateT (CellTable κ σ) BaseIO Unit := do
+/--
+Fresh cells holding `t`, with `buckets` and `chunk` as `empty` takes them; nothing is shared with `t` or
+with another `CellTable`.
+-/
+public def ofTable (t : Table κ σ) (buckets chunk : Nat) : BaseIO (CellTable κ σ ω) := do
+  let fill : StateT (CellTable κ σ ω) BaseIO Unit := do
     for (k, r) in t.reservations.toArray do TableStore.setReservation k (some r)
     for (k, rs) in t.live.toArray do TableStore.setLive k (some rs)
     for (k, hs) in t.keyHolders.toArray do TableStore.setKeyHolders k (some hs)
@@ -512,20 +642,21 @@ public def ofTable (t : Table κ σ) : BaseIO (CellTable κ σ) := do
     for (id, ts) in t.kept do TableStore.setKept id (some ts)
     for (id, ids) in t.keptLinks do TableStore.setKeptLinks id (some ids)
     for (id, hs) in t.holders do TableStore.setHolders id (some hs)
-  let ((), c) ← fill.run {}
-  return {c with joins := t.joins, index := t.index, nextRecord := t.nextRecord, nextJoin := t.nextJoin}
+  let ((), c) ← fill.run (← empty buckets chunk)
+  c.nextRecord.set t.nextRecord
+  return {c with joins := t.joins, index := t.index, nextJoin := t.nextJoin}
 
 /-- The state as a `Table`: an entry for each cell holding `some`, and every record. -/
-public def toTable (c : CellTable κ σ) : BaseIO (Table κ σ) := do
+public def toTable (c : CellTable κ σ ω) : BaseIO (Table κ σ) := do
   let mut t : Table κ σ := {
-    joins := c.joins, index := c.index, nextRecord := c.nextRecord, nextJoin := c.nextJoin}
-  for (k, cells) in c.keys.toArray do
+    joins := c.joins, index := c.index, nextRecord := ← c.nextRecord.get, nextJoin := c.nextJoin}
+  for (k, cells) in ← c.keys.toList do
     if let some r ← cells.reservation.get then t := {t with reservations := t.reservations.insert k r}
     if let some rs ← cells.live.get then t := {t with live := t.live.insert k rs}
     if let some hs ← cells.keyHolders.get then t := {t with keyHolders := t.keyHolders.insert k hs}
-  for (r, cells) in c.records.toList do
+  for (r, cells) in ← c.records.toList do
     t := {t with records := t.records.insert r (← cells.read)}
-  for (id, cells) in c.tokens do
+  for (id, cells) in ← c.tokens.toList do
     if let some ts ← cells.kept.get then t := {t with kept := t.kept.insert id ts}
     if let some ids ← cells.keptLinks.get then t := {t with keptLinks := t.keptLinks.insert id ids}
     if let some hs ← cells.holders.get then t := {t with holders := t.holders.insert id hs}

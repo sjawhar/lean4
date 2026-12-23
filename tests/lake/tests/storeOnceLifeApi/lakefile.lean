@@ -45,7 +45,7 @@ def reserve (res : StoreReservations) (key : BuildKey) (parent? : Option StoreWo
   let id? ← res.locked do
     let u ← StoreReservations.onTable (ReservationTable.reserveM (.of key) false (parent?.map (·.id)))
     let .reserved id := u.value | return none
-    modify fun s => {s with works := s.works.insert id {fresh with id}}
+    (← get).table.setWork id {fresh with id}
     return some id
   let some id := id? | throw <| IO.userError s!"{key} is already reserved"
   return {fresh with id}
