@@ -44,7 +44,7 @@ def reserve (res : StoreReservations) (key : BuildKey) (parent? : Option StoreWo
   let promise : IO.Promise (StoreCreationOutcome key) ← IO.Promise.new
   let fresh ← StoreWork.new 0 key promise
   let id? ← res.locked do
-    let u ← StoreReservations.onTable (ReservationTable.reserveM key false (parent?.map (·.id)))
+    let u ← StoreReservations.onTable (ReservationTable.reserveM (.of key) false (parent?.map (·.id)))
     let .reserved id := u.value | return none
     modify fun s => {s with works := s.works.insert id {fresh with id}}
     return some id
@@ -55,7 +55,7 @@ def reserve (res : StoreReservations) (key : BuildKey) (parent? : Option StoreWo
 def join (res : StoreReservations) (key : BuildKey) (stack : List BuildKey) :
     IO (Except (List BuildKey) Nat) := do
   let r? ← res.locked do
-    let u ← StoreReservations.onTable (ReservationTable.reserveM key false (res.work?.map (·.id)))
+    let u ← StoreReservations.onTable (ReservationTable.reserveM (.of key) false (res.work?.map (·.id)))
     let .mustJoin reserved := u.value | return none
     res.close
     let some joined ← (← get).inLife? reserved | return none
