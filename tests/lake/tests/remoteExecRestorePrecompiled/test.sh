@@ -72,22 +72,30 @@ NO_CC="$W/no-cc"
 
 # A C compiler that never answers: each call appends its own process id, that of the child it waits for and its
 # arguments to the file HUNG_CC_LOG. The child holds the call's standard output and error, so a call ends only when its
-# whole process group does.
+# whole process group does. The script names the file itself: a compiler gets no variable of Lake's environment but
+# those that LAKE_CC_ENV names.
 HUNG_CC="$W/hung-cc"
-printf '#!/bin/sh\nsleep 3599 &\necho "$$ $! $*" >> "$HUNG_CC_LOG"\nwait\n' > "$HUNG_CC"
+HUNG_CC_LOG="$W/hung-cc.calls"
+printf '#!/bin/sh\nsleep 3599 &\necho "$$ $! $*" >> "%s"\nwait\n' "$HUNG_CC_LOG" > "$HUNG_CC"
 chmod +x "$HUNG_CC"
 
-# A C compiler whose calls, with ESCAPE_CC_LOG set, each start a child in a session of its own that holds the call's
-# standard output and error and never ends, and append the call's own process id, the child's and the arguments to the
-# file ESCAPE_CC_LOG; with ESCAPE_CC_HANG set too, a call then never answers. Otherwise a call runs $W/cc, so the
-# compiler's identity does not depend on ESCAPE_CC_LOG.
+# A C compiler whose calls, while the file ESCAPE_CC_MODE exists, each start a child in a session of its own that holds
+# the call's standard output and error and never ends, and append the call's own process id, the child's and the
+# arguments to the file ESCAPE_CC_LOG; when ESCAPE_CC_MODE holds `hang`, a call then never answers. Otherwise a call
+# runs $W/cc, so the compiler's identity does not depend on ESCAPE_CC_MODE. The script names both files and the Python
+# it runs, and reads no variable: a compiler gets only PATH=/usr/local/bin:/usr/bin:/bin and the variables that
+# LAKE_CC_ENV names, whose values the key of each native output holds, so a variable that only escape_build set would
+# keep cc-escape's lookup from the plain route's entries that cc-escape-push wrote.
 ESCAPE_CC="$W/escape-cc"
+ESCAPE_CC_MODE="$W/escape-cc.mode"
+ESCAPE_CC_LOG="$W/escape-cc.calls"
 cat > "$ESCAPE_CC" <<EOF
 #!/bin/sh
-if [ -n "\${ESCAPE_CC_LOG:-}" ]; then
-  "$PYTHON" -c 'import os; os.setsid(); os.execvp("sleep", ["sleep", "3599"])' &
-  echo "\$\$ \$! \$*" >> "\$ESCAPE_CC_LOG"
-  if [ -n "\${ESCAPE_CC_HANG:-}" ]; then exec sleep 3599; fi
+if [ -f "$ESCAPE_CC_MODE" ]; then
+  "$(command -v "$PYTHON")" -c 'import os; os.setsid(); os.execvp("sleep", ["sleep", "3599"])' &
+  echo "\$\$ \$! \$*" >> "$ESCAPE_CC_LOG"
+  read -r mode < "$ESCAPE_CC_MODE"
+  if [ "\$mode" = hang ]; then exec sleep 3599; fi
 fi
 exec "$W/cc" "\$@"
 EOF
@@ -570,15 +578,16 @@ case_native_partial() {
 }
 
 # hung_build LABEL PACKAGE: a service-mode build of P's native outputs and T.B with LEAN_CC=$HUNG_CC, in a fresh tree
-# with fresh caches named LABEL. It must end within the time limit of `$W/lake-within` and pass, and leave no process
-# that a call of HUNG_CC started.
+# with fresh caches named LABEL, whose calls of HUNG_CC are then in $W/LABEL.calls. It must end within the time limit of
+# `$W/lake-within` and pass, and leave no process that a call of HUNG_CC started.
 hung_build() {
   local label=$1 pkg=$2 status=0 start=$SECONDS pid
   make_precompiled "$W/$label" "$pkg" own
-  : > "$W/$label.calls"
-  HUNG_CC_LOG="$W/$label.calls" LEAN_CC=$HUNG_CC LAKE="$W/lake-within" LAKE_CACHE_DIR="$W/$label.cache" \
+  : > "$HUNG_CC_LOG"
+  LEAN_CC=$HUNG_CC LAKE="$W/lake-within" LAKE_CACHE_DIR="$W/$label.cache" \
     FAKE_CAS="$W/$label.cas" remote_build "$label" "$W/$label" -o "$W/$label.outputs" T.B:elabArts \
     "${NATIVE_TARGETS[@]}" || status=$?
+  cp "$HUNG_CC_LOG" "$W/$label.calls"
   echo "--- $label: exit $status after $((SECONDS - start)) s (124: stopped by timeout); the calls of HUNG_CC:"
   cat "$W/$label.calls"
   test_exp "$status" = 0
@@ -587,14 +596,18 @@ hung_build() {
   done
 }
 
-# escape_build LABEL CACHES TREE TARGET...: restore_build with LEAN_CC=$ESCAPE_CC and ESCAPE_CC_LOG set, and Lake run by
-# `$W/lake-margin`. The build must pass within that time limit, and no call of ESCAPE_CC may still run; the child of
+# escape_build LABEL CACHES TREE TARGET...: restore_build with LEAN_CC=$ESCAPE_CC and the file ESCAPE_CC_MODE, which
+# holds `hang` if ESCAPE_CC_HANG is set, and Lake run by `$W/lake-margin`; the calls of ESCAPE_CC are then in
+# $W/LABEL.calls. The build must pass within that time limit, and no call of ESCAPE_CC may still run; the child of
 # each call, in a session of its own, must still run after the build. Those children are killed before any check, so
 # that a failing check leaves none.
 escape_build() {
   local label=$1 status=0 start=$SECONDS pid calls=0 alive=0
-  : > "$W/$label.calls"
-  ESCAPE_CC_LOG="$W/$label.calls" LEAN_CC=$ESCAPE_CC LAKE="$W/lake-margin" restore_build "$@" || status=$?
+  : > "$ESCAPE_CC_LOG"
+  echo "${ESCAPE_CC_HANG:+hang}" > "$ESCAPE_CC_MODE"
+  LEAN_CC=$ESCAPE_CC LAKE="$W/lake-margin" restore_build "$@" || status=$?
+  rm "$ESCAPE_CC_MODE"
+  cp "$ESCAPE_CC_LOG" "$W/$label.calls"
   echo "--- $label: exit $status after $((SECONDS - start)) s (124: stopped by timeout); the calls of ESCAPE_CC:"
   cat "$W/$label.calls"
   for pid in $(cut -d' ' -f2 "$W/$label.calls"); do
