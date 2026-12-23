@@ -42,8 +42,11 @@ Counts for a build's end-of-build line: Lean module results, and separately C-ob
 shared-library results ("other actions"). A result is `cached` (served by the service), `executed`
 (the service ran the action for this build, a compile that failed there included), or `local`
 (compiled on this machine by the fallback `local`, because the service did not answer or its
-toolchain mismatched). Each target counts once: one whose outputs the service made but could not
-deliver, and that the fallback then compiled, counts as `local`.
+toolchain mismatched). A target counts once: one whose outputs the service made but could not
+deliver, and that the fallback then compiled, counts as `local`. Two cases count more: each run of a
+module's action that Lake sends again past the service's action cache for a lost output counts, and
+in lazy mode a module whose service run was counted, by its own job or as such a run that another
+job sent, and that the fallback then compiles for an importer counts that run and `local`.
 The usage-cutoff summary also counts modules that the cutoff or kept-module checker kept instead
 of compiling.
 `unavailableFailures` (not in the line) counts unavailable-service failures under `fail` and
