@@ -17,6 +17,15 @@ test_rebuilt() {
   fi
   return $rc
 }
+# test_not_rebuilt MOD...: `lake build MOD... --no-build` succeeds, and, with the usage cutoff on, the cutoff decides on
+# none of them. Under `--no-build` the cutoff still keeps a module whose trace changed (it only writes nothing), so its
+# success alone does not show that the trace stayed as it was there.
+test_not_rebuilt() {
+  lake_out build "$@" --no-build -v || return
+  [ "$usage_cutoff" = true ] || return 0
+  local m
+  for m in "$@"; do no_match_text "usage cutoff: decision $m: " produced.out || return; done
+}
 
 ./clean.sh
 
@@ -137,7 +146,7 @@ test_rebuilt Test.Module.ImportAll
 # should trigger a rebuild for a non-module direct import
 test_rebuilt Test.NonModule.Import
 # should not trigger a rebuild on a module transitive private `import`
-test_run build Test.Module.ImportImport --no-build
+test_not_rebuilt Test.Module.ImportImport
 # should trigger a rebuild on an `import all` of a transitive private `import`
 test_rebuilt Test.Module.ImportAllImport
 # should trigger a rebuild for a non-module transitive import
@@ -157,14 +166,14 @@ new_hash=$(cat .lake/build/lib/lean/Test/Generated/Module.olean.private.hash)
 test_exp $old_pub_hash == $new_pub_hash
 test_exp $old_hash != $new_hash
 # should not trigger a rebuild on a module direct `import`
-test_run build Test.Module.Import Test.Module.PublicImport --no-build
+test_not_rebuilt Test.Module.Import Test.Module.PublicImport
 # should trigger a rebuild on a direct `import all`
 test_rebuilt Test.Module.ImportAll
 test_rebuilt Test.Module.PromoteImport
 # should trigger a rebuild for a non-module direct import
 test_rebuilt Test.NonModule.Import
 # should not trigger a rebuild on an `import all` of a transitive private `import`
-test_run build Test.Module.ImportAllImport --no-build
+test_not_rebuilt Test.Module.ImportAllImport
 # should trigger a rebuild on an `import all` of a transitive private `import all`
 test_rebuilt Test.Module.ImportAllImportAll
 test_rebuilt Test.Module.PromoteTransImport
@@ -182,7 +191,7 @@ test_out "Built Test.Generated.Module" build Test.Generated.Module -v
 new_hash=$(cat .lake/build/lib/lean/Test/Generated/Module.olean.server.hash)
 test_exp $old_hash != $new_hash
 # should not trigger a rebuild on a direct module `import`
-test_run build Test.Module.Import Test.Module.PublicImport --no-build
+test_not_rebuilt Test.Module.Import Test.Module.PublicImport
 # should trigger a rebuild on a direct `import all`
 test_rebuilt Test.Module.ImportAll
 # should trigger a rebuild for a non-module direct import
@@ -204,7 +213,7 @@ new_hash=$(cat .lake/build/lib/lean/Test/Generated/Module.ir.hash)
 test_exp $old_pub_hash == $new_pub_hash
 test_exp $old_hash != $new_hash
 # should not trigger a rebuild on a direct module `import`
-test_run build Test.Module.Import Test.Module.PublicImport --no-build
+test_not_rebuilt Test.Module.Import Test.Module.PublicImport
 # should trigger a rebuild on a direct `meta import`
 test_rebuilt Test.Module.MetaImport
 test_rebuilt Test.Module.PublicMetaImport
@@ -215,11 +224,11 @@ test_rebuilt Test.Module.MetaImportImport
 # should trigger a rebuild on module transitive import of a `public meta import`
 test_rebuilt Test.Module.ImportPublicMetaImport
 # should not trigger a rebuild on module transitive import of a private `meta import`
-test_run build Test.Module.ImportMetaImport --no-build
+test_not_rebuilt Test.Module.ImportMetaImport
 # should trigger a rebuild on a direct `import all`
 test_rebuilt Test.Module.ImportAll
 # should not trigger a rebuild on an `import all` of a transitive private `import`
-test_run build Test.Module.ImportAllImport --no-build
+test_not_rebuilt Test.Module.ImportAllImport
 # should trigger a rebuild on a `import all` of a private `meta import`
 test_rebuilt Test.Module.ImportAllMetaImport
 # should trigger a rebuild for a non-module direct import
