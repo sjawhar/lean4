@@ -1,9 +1,17 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 24, 2026-12-23.
+Revision 25, 2026-12-23.
 
 Changes:
 
+- Revision 25 (SpeedLead's gates on 932e1358: quality Q1 to Q3 and its smaller findings, deep N1 to N5, final):
+  `verify --roots` resolves the roots by the lookup `lake build +M` uses (a module no glob reaches, an executable's
+  root) and decides its build plan once; a CI graph whose two keys name one module is refused, and every module a
+  graph holds whose header the workspace read is checked against it, its importers made from the checked imports
+  (step 17); the sources a round may edit are decided once, before any round: a dependency's checkout is named as
+  such, reasons give the path in the workspace, `--plant` is checked once, and the scope's summary counts only what
+  the scope does not cover (step 6); `--coverage` names apart the proposals no round may edit (step 15); `analyze`
+  gives a stage's total only when it counts how far it is (section `analyze`, Progress).
 - Revision 24 (SpeedLead's deep review of e00e9703, M1 and m1 to m6; LINUX-2221's lead): a proposal whose source is
   generated (its path in the workspace has a `.lake` component, as LakeGen's `.lake/gen`) is `unverified`, never
   edited, in every mode (step 6); under `--roots`, no library counts as an importer outside the closure, a graph whose
@@ -450,11 +458,13 @@ every replacement.
 ### Progress
 
 `analyze` writes a line to its standard error as each stage of the analysis begins: `usage-imports analyze: stage
-NAME (TOTAL to do) at MS ms`, for reading the inputs, the manifest, the toolchain headers, the closures, the read
-sets, the record checks, the providers, the needs, the frozen modules, each round's removals and order check, the
-closures after the removals, the replacements, the closures after them, the rows, and done. Each round of the order
-check ends with `round R: the order check pinned K imports`. Every minute, a dedicated thread writes `usage-imports
-analyze: in STAGE: K of TOTAL; rss B bytes, peak B bytes at MS ms`, so that a run of hours shows where it is.
+NAME (TOTAL to do) at MS ms` for a stage that counts how far it is (the closures, the record checks, the providers,
+the needs, each round's removals and order check, the closures after the removals, the replacements, the closures
+after them), `usage-imports analyze: stage NAME at MS ms` for the others (reading the inputs, the manifest, the
+toolchain headers, the read sets, the frozen modules, the rows, done). Each round of the order check ends with `round R:
+the order check pinned K imports`. Every minute, a dedicated thread writes `usage-imports analyze: in STAGE: K of
+TOTAL; rss B bytes, peak B bytes at MS ms`, or `in STAGE: running; ...` for a stage that does not count, so that a run
+of hours shows where it is.
 
 ### Output: the report
 
@@ -574,10 +584,12 @@ verified (exit 2, naming the module, before anything is written).
    naming the variable. Then the sources are built again, and the two snapshots are compared, no header masked. What
    differs is not a function of the sources: each proposal whose cone holds a module that differs is `invalid`, and
    every proposal is `invalid` when a file outside the modules' files differs or the second build fails.
-6. The edits. A proposal whose source is generated, its path in the workspace having a `.lake` component (a target's
-   output, as `.lake/gen`), is `unverified` ("its source P is generated"), never edited, and `--plant` refuses such a
-   module: no commit holds an edit there (the record's `inputs` leave out `.lake`), and its generator writes the import
-   back. In a round, each edited module's source is changed in place: each import command that names a removed
+6. The edits. A proposal whose source is not the repository's is `unverified`, never edited, and `--plant` refuses such
+   a module: a source whose path in the workspace has a `.lake` component (a target's output, as `.lake/gen`: "its
+   source .lake/gen/G.lean is generated"), or a dependency's checkout under `.lake/packages`; no commit holds an edit
+   there (the record's `inputs` leave out `.lake`), and a generator writes the import back. The scope's and the
+   roots' summaries count only what they do not cover. In a round, each edited module's source is changed in place:
+   each import command that names a removed
    module is overwritten with spaces, so that every other byte of the file keeps its line and its column; each added
    import is written after the header's last import command, on that command's line. Every source `verify` writes is
    read back at once, and every edited source is checked in the snapshot after each build (the originals after a build
@@ -679,7 +691,8 @@ verified (exit 2, naming the module, before anything is written).
     scoped run verifies at most, if every trace clears them and every build passes), and
     `verifiableIfLibByImportOnly` (the same, but counting a library outside the scope only through a module of it
     that imports the edited module, not by holding it: a hypothetical rule, which `verify` does not apply). The file
-    also gives `modules` (of the whole graph) and `edited`. It prints one line per row, and exits 0.
+    also gives `modules` (of the whole graph) and `edited`, and names apart, in `notEditable`, the edited modules
+    whose source no round may edit (step 6), which no row counts. It prints one line per row, and exits 0.
 16. Progress and the record of a run. Each stage begins with a line, `stage <name> at <ms> ms`, and a memory line;
     a memory line also comes every `--progress-seconds <n>` (at least 1, default 60). The stages are, in order:
     `graph`; `generated sources` (when a source is missing, step 1); `traces` (with `--scope`); `inputs`;
@@ -709,13 +722,14 @@ verified (exit 2, naming the module, before anything is written).
 17. `--roots <roots.txt>` with `--roots-graph <graph.json>` (one or more) makes CI's required builds the root of the
     run, in place of every target the root package declares.
     - The roots file has one `+module` spec per line (`lake build`'s, the name as `Name.toString` writes it; blank
-      lines aside), each a module of the workspace, each once. Anything else (a line without `+`, a facet, a name
-      that is no module of the workspace, a name twice, no root at all) is refused (exit 2) before any build. Each
-      graph is CI's import graph, `{"schema": "lean-closure-graph/2", "modules": {module: [import, ...]}}` (machcsl's
-      CI inventory); another schema, or a name that does not read back, is refused, and so is a root that no graph
-      holds (the graphs are then not CI's graphs of these roots, and their importers would check nothing).
-      `--roots` excludes `--scope`, target arguments and `--coverage`, and needs at least one `--roots-graph`, which
-      needs `--roots`.
+      lines aside), each a module of the workspace by the lookup `lake build +M` uses (a module no glob reaches, or an
+      executable's root, is one), each once. Anything else (a line without `+`, a facet, a name that is no module of
+      the workspace, a name twice, no root at all) is refused (exit 2) before any build. Each graph is CI's import
+      graph, `{"schema": "lean-closure-graph/2", "modules": {module: [import, ...]}}` (machcsl's CI inventory); another
+      schema, a name that does not read back, or two keys that name one module (`T.Top` and `T.«Top»`) is refused,
+      and so is a root that no graph holds (the graphs are then not CI's graphs of these roots, and their importers
+      would check nothing). `--roots` excludes `--scope`, target arguments and `--coverage`, and needs at least one
+      `--roots-graph`, which needs `--roots`.
     - Generated sources (step 1): only a missing source in the roots' closure is generated, by a build of the targets
       its library needs, and the graph is read again, until no module of the closure is missing (a generated
       source's imports can bring more modules into it); a missing source that is still missing after that build is
@@ -728,9 +742,10 @@ verified (exit 2, naming the module, before anything is written).
       modules, the custom facets of the closure's `needs` targets and of its packages, and the cone's tops in the
       closure (step 2): a target the package declares that no root reaches is never built, so its failure does not
       stop the run.
-    - Each graph must be CI's graph of this tree: for every module of the closure that a graph holds, its imports
-      there, among the workspace's modules, must be its header's; else the run is refused (exit 2): "the
-      `--roots-graph` G is not CI's graph of this tree: M imports {…} there, and {…} in its header".
+    - Each graph must be CI's graph of this tree: for every module a graph holds whose header the workspace read (the
+      closure's and every other), its imports there, among the workspace's modules, must be its header's; else the
+      run is refused (exit 2): "the `--roots-graph` G is not CI's graph of this tree: M imports {…} there, and {…} in
+      its header". Its importers, which the fail-closed rule below walks, are made from those checked imports.
     - Coverage: every importer of an edited module inside the closure is built and compared, as step 2 says.
     - The boundary: an importer outside the closure (a module of the workspace's local graph, an executable whose
       root imports the edited one, a generated module never generated) is not built, and the record lists it under

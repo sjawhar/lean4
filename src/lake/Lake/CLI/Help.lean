@@ -507,8 +507,12 @@ USAGE:
                             --out <verify.json> [--plant <module>]
                             [--max-rounds <n>] [--scope <target>]...
                             [--log <file>] [--progress-seconds <n>]
-                            [--roots <roots.txt> --roots-graph <graph.json>...]
                             [<target>...]
+  lake usage-imports verify --manifest <manifest.json> --report <report.json>
+                            --out <verify.json> --roots <roots.txt>
+                            --roots-graph <graph.json>... [--plant <module>]
+                            [--max-rounds <n>] [--log <file>]
+                            [--progress-seconds <n>]
   lake usage-imports verify --manifest <manifest.json> --report <report.json>
                             --coverage <coverage.json> [--scope <target>]...
   lake usage-imports apply --verification <verify.json>
@@ -517,28 +521,34 @@ USAGE:
 each bound to the digests its compile's DIGESTS gives, into a read-sets file.
 `analyze` proposes over all read sets and the header graph which imports each
 analyzed legacy module can drop, and which imports replace them. It reads no
-`.olean` but the toolchain's, and runs no build. `verify` builds every target
-of the root package with and without the report's proposals, twice each,
-compares every file of the workspace, and keeps the proposals that change none
-but the edited headers. It reports each stage and its memory as it goes, every
+`.olean` but the toolchain's, and runs no build. `verify` builds, with and
+without the report's proposals, twice each, every target of the root package
+and the targets given; with --scope, the scope's closure; with --roots, the
+closure of CI's roots, whose importers outside it CI's graphs name. It compares
+every file of the workspace and keeps the proposals that change none but the
+edited headers. It reports each stage and its memory as it goes, every
 --progress-seconds (default 60) too, on its standard error and in --log, and
 writes its record at each stage, so a run that is stopped leaves one marked
-incomplete. `apply` writes the patch of each verified proposal,
-once it checks that the source is the one `verify` edited. INTERFACE.md at the
-root of the Lean repository gives the files and the rule.
+incomplete. With --coverage it builds nothing and writes, for each library
+taken as the scope, what a scoped run could verify. `apply` writes the patch of
+each verified proposal, once it checks that the source is the one `verify`
+edited. INTERFACE.md at the root of the Lean repository gives the files and the
+rule.
 
 EXIT CODES:
-  0  project: every module projected; analyze: every analyzed module is clean
-     (with --report-only, also when there are findings); verify: every
-     proposal verified; apply: every verified patch written
+  0  project, apply: done; analyze: every analyzed module is clean (with
+     --report-only, also when there are findings); verify: every proposal
+     verified, or (--coverage) the coverage written
   1  analyze: findings, some module has a removal or a replacement; verify:
-     some proposal dropped, or left unverified by --max-rounds
+     some proposal dropped, or left unverified (by --max-rounds, by --scope or
+     --roots, or as its source is generated or a dependency's)
   2  missing, invalid, stale or incomplete evidence, a bad argument, or (verify)
      a failed build without the proposals, a proposal that a build that does not
      repeat makes invalid, two rows of one module, a planted difference not
-     seen, or a run that did not end (SIGTERM; a record marked incomplete);
-     (apply) a source that is not the one `verify` edited, or a verification
-     with errors or incomplete"
+     seen or a plant on a module no round may edit, a roots file or CI graph
+     that is not CI's of this tree, or a run that did not end (SIGTERM; a record
+     marked incomplete); (apply) a source that is not the one `verify` edited,
+     or a verification with errors or incomplete"
 
 def helpComparator :=
 "Judge a solution against a challenge

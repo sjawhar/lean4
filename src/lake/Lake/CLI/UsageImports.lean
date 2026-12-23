@@ -755,9 +755,9 @@ def procMem (pid : Nat) : IO (Option ProcMem) := do
     | [] => pure ()
   return some m
 
-/-- A long analysis's progress lines, on the standard error: `usage-imports analyze: stage NAME at MS ms (TOTAL to
-do)` as each stage begins, and every `seconds` (a dedicated thread) `usage-imports analyze: in STAGE at MS ms: K of
-TOTAL; rss B bytes, peak B bytes`, so that a run of hours shows where it is (`INTERFACE.md`, section `analyze`). -/
+/-- A long analysis's progress lines on the standard error: a line as each stage begins, and every `seconds` (a
+dedicated thread) the stage, how far it is when it counts, and the memory, so that a run of hours shows where it is.
+`INTERFACE.md`, section `analyze`, Progress, gives the lines. -/
 structure AnalyzeProgress where
   t0 : Nat
   /-- The stage, how far it is, and how much it has to do. -/
@@ -773,7 +773,7 @@ def line (p : AnalyzeProgress) (msg : String) : IO Unit := do
 
 def stage (p : AnalyzeProgress) (name : String) (total : Nat := 0) : IO Unit := do
   p.state.set (name, 0, total)
-  p.line s!"stage {name} ({total} to do)"
+  p.line (if total == 0 then s!"stage {name}" else s!"stage {name} ({total} to do)")
 
 /-- How far the current stage is: `k` of its total. -/
 @[inline] def step (p : AnalyzeProgress) (k : Nat) : IO Unit :=
@@ -790,7 +790,7 @@ def start (seconds : Nat := 60) : IO AnalyzeProgress := do
       let mem := match ← procMem (← IO.Process.getPID).toNat with
         | some m => s!"; rss {m.rss} bytes, peak {m.peak} bytes"
         | none => ""
-      p.line s!"in {s}: {k} of {t}{mem}"
+      p.line s!"in {s}: {if t == 0 then "running" else s!"{k} of {t}"}{mem}"
   return p
 
 def stop (p : AnalyzeProgress) : IO Unit := p.running.set false
@@ -813,7 +813,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   let stage (name : String) (total : Nat := 0) : IO Unit := do if let some p := prog? then p.stage name total
   let step (k : Nat) : IO Unit := do if let some p := prog? then if k % 256 == 0 then p.step k
   let entries ← IO.ofExcept <| modulesOf "manifest" manifest mj
-  stage "manifest" entries.size
+  stage "manifest"
   let mut problems : Array Problem := #[]
   -- The nodes: the manifest's entries, then the toolchain modules they reach, from the sysroot
   let mut nodes : Array Node := #[]
@@ -915,7 +915,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   -- A node whose reach can change: an analyzed module, or one whose closure holds one
   let mutable : Array Bool := (Array.range n).map fun i => analyzed i || clo[i]!.meets analyzedBits
   -- The read sets
-  stage "read sets" sets.size
+  stage "read sets"
   let mut readSets : Array (Option ReadSet) := Array.replicate n none
   for (path, j) in sets do
     let rows ← IO.ofExcept <| modulesOf "read-sets file" path j
@@ -1006,6 +1006,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   let mut provScopes : Std.HashMap (Name × Name) Bits := {}
   let mut provClasses : Std.HashMap Name Bits := {}
   for i in [0:n] do
+    step i
     let some rs := readSets[i]! | continue
     for k in rs.provStates do provStates := provStates.insert k (((provStates[k]?).getD (Bits.zeros n)).set i)
     for k in rs.provScopes do provScopes := provScopes.insert k (((provScopes[k]?).getD (Bits.zeros n)).set i)
@@ -1226,7 +1227,6 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     unless changed.any id do break
     stage s!"round {round}: order check" n
     let changedBits := (Array.range n).foldl (init := Bits.zeros n) fun b j => if changed[j]! then b.set j else b
-    let mut pinned := false
     let mut pinCount := 0
     for j in [0:n] do
       step j
@@ -1253,14 +1253,14 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         let ps := (edgePins[k]?).getD #[]
         unless ps.any (·.1 == x) do
           edgePins := edgePins.insert k (ps.push (x, j))
-          pinned := true
           pinCount := pinCount + 1
     if let some p := prog? then p.line s!"round {round}: the order check pinned {pinCount} imports"
-    unless pinned do break
+    if pinCount == 0 then break
   -- Every need again, in the graph of the plain removals, whose strict closures are `clo1`
   stage "closures after the removals" n
   let mut clo1 : Array Bits := #[]
   for j in [0:n] do
+    step j
     if mutable[j]! then
       let mut c := Bits.zeros n
       for d in finals[j]! do c := (c.union clo1[d]!).set d
@@ -1320,6 +1320,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   stage "closures after the replacements" n
   let mut clo2 : Array Bits := #[]
   for j in [0:n] do
+    step j
     if mutable1[j]! then
       let mut c := Bits.zeros n
       for d in finals2[j]! do c := (c.union clo2[d]!).set d
@@ -1782,13 +1783,14 @@ partial def importCommands (stx : Syntax) : Array (Name × Nat × Nat) :=
     stx.getArgs.foldl (fun acc a => acc ++ importCommands a) #[]
 
 /-- The local build graph of the workspace: every module its libraries list, the root of every executable of the root
-package, every module of `names` it builds, and every local module those import, transitively, as Lake finds them
-(`Workspace.findModule?`); with each module's imports as its source's header gives them. A library builds its roots'
-local imports though it does not list them, so the graph holds every importer that a build of the workspace's modules
-reaches, from any library's or executable's root. A dependency's executables are left out: no build of the root
-package builds them, and a dependency cannot import the root package's modules. The third component lists the modules
-whose source does not exist (a source a build generates, before a build): their imports are unknown. -/
-def buildGraph (ws : Workspace) (names : Array Name) :
+package, the modules `roots` (Lake builds `+M` for any module it finds), every module of `names` it builds, and every
+local module those import, transitively, as Lake finds them (`Workspace.findModule?`); with each module's imports as
+its source's header gives them. A library builds its roots' local imports though it does not list them, so the graph
+holds every importer that a build of the workspace's modules reaches, from any library's or executable's root. A
+dependency's executables are left out: no build of the root package builds them, and a dependency cannot import the
+root package's modules. The third component lists the modules whose source does not exist (a source a build
+generates, before a build): their imports are unknown. -/
+def buildGraph (ws : Workspace) (names : Array Name) (roots : Array Module := #[]) :
     IO (Array Module × Std.HashMap Name (Array Name) × Array Module) := do
   let mut seen : Std.HashSet Name := {}
   let mut todo : Array Module := #[]
@@ -1802,6 +1804,10 @@ def buildGraph (ws : Workspace) (names : Array Name) :
     unless seen.contains exe.root.name do
       seen := seen.insert exe.root.name
       todo := todo.push exe.root
+  for m in roots do
+    unless seen.contains m.name do
+      seen := seen.insert m.name
+      todo := todo.push m
   for n in names do
     unless seen.contains n do
       if let some m := ws.findModule? n then
@@ -2002,7 +2008,7 @@ partial def resolveScope (ws : Workspace) (graph : Std.HashMap Name (Array Name)
       todo := todo.pop
       match item with
       | .module m =>
-        unless (ws.findModule? m).isSome do throw <| IO.userError s!"`--scope`: no module {m} in the workspace"
+        unless (ws.findTargetModule? m).isSome do throw <| IO.userError s!"`--scope`: no module {m} in the workspace"
         seeds := seeds.push m
       | .package p =>
         let some pkg := findPackage? ws p | throw <| IO.userError s!"`--scope`: no package {p} in the workspace"
@@ -2094,9 +2100,8 @@ def outsideDependents (ws : Workspace) (sc : Scope) (libMods : Array (Name × Na
     (opaques : Array Dependent) (traced : Std.HashMap String (Except String (Std.HashSet Name)))
     (e : Name) (ups : Std.HashSet Name) : Array Dependent := Id.run do
   let mut out : Array Dependent := #[]
-  for m in ups.toArray.qsort nameLt do
-    unless sc.modules.contains m do
-      out := out.push { kind := "module", display := toString m, id := [("module", nameJson m)] }
+  for m in (ups.toArray.filter (!sc.modules.contains ·)).qsort nameLt do
+    out := out.push { kind := "module", display := toString m, id := [("module", nameJson m)] }
   let reaches (m : Name) : Bool := m == e || ups.contains m
   let outside (p t : Name) : Bool := !sc.packages.contains p && !sc.targets.contains (p, t)
   for (p, t, ms) in libMods do
@@ -2267,8 +2272,24 @@ def nameOfString? (str : String) : Option Name :=
   (nameComponents (str.foldl (fun (acc : Array Char) c => acc.push c) #[]).toList).map
     (·.foldl Name.mkStr .anonymous)
 
+/-- The importers of each module of the import graph `g` (each module's imports), in `g`'s order. -/
+def reverseIndex (g : Std.HashMap Name (Array Name)) : Std.HashMap Name (Array Name) :=
+  g.fold (init := {}) fun acc m imps => imps.foldl (init := acc) fun acc i => acc.insert i (((acc[i]?).getD #[]).push m)
+
+/-- Every module that imports `e`, directly or not, in the graph whose importers are `importers`. -/
+def importersUp (importers : Std.HashMap Name (Array Name)) (e : Name) : Std.HashSet Name := Id.run do
+  let mut seen : Std.HashSet Name := {}
+  let mut todo := (importers[e]?).getD #[]
+  while !todo.isEmpty do
+    let m := todo.back!
+    todo := todo.pop
+    unless seen.contains m do
+      seen := seen.insert m
+      todo := todo ++ ((importers[m]?).getD #[])
+  return seen
+
 /-- A CI import graph (`lean-closure-graph/2`, as machcsl's CI inventory writes it): its path and digest, how many
-modules it has, each module's imports and its importers in it, by name. -/
+modules it has, each module's imports, and the importers made from those. -/
 structure CiGraph where
   path : FilePath
   digest : String
@@ -2280,13 +2301,25 @@ structure CiGraph where
 def CiGraph.holds (g : CiGraph) (m : Name) : Bool := g.imports.contains m
 
 /-- The roots of a run: the file and its digest, its `+module` specs (each the name escaped as Lake reads it back,
-`Name.toString`), by name, and the CI graphs. -/
+`Name.toString`), by name, the modules Lake builds for them, and the CI graphs. -/
 structure Roots where
   path : FilePath
   digest : String
   specs : Array String
   names : Array Name
+  modules : Array Module
   graphs : Array CiGraph
+
+/-- What every build of a `verify` run builds besides the cone's modules (`INTERFACE.md`, section `verify`), decided
+once: the whole root package; a `--scope`, its specs and their scope; or CI's `--roots`, their scope. -/
+inductive Plan where
+  | whole
+  | scope (specs : Array String) (sc : Scope)
+  | roots (rr : Roots) (sc : Scope)
+
+def Plan.scope? : Plan → Option Scope
+  | .whole => none
+  | .scope _ sc | .roots _ sc => some sc
 
 /-- The roots file `path`: one `+module` spec per line (blank lines aside), each naming a module once; anything else
 is refused. That each is a module of the workspace's build graph is checked once the graph is read. Each spec is made
@@ -2314,7 +2347,8 @@ def readRoots (path : FilePath) : IO (String × Array String × Array Name) := d
   return (fileDigestOf bytes, specs, names)
 
 /-- The CI graph `path`: `{"schema": "lean-closure-graph/2", "modules": {module: [import, ...]}}`, each name as
-`Name.toString` writes it; anything else is refused. -/
+`Name.toString` writes it; anything else is refused, and so are two keys that name one module (`T.Top` and
+`T.«Top»`). Its importers are made from the imports read, so that every check and every lookup reads one graph. -/
 def readCiGraph (path : FilePath) : IO CiGraph := do
   let bytes ← IO.FS.readBinFile path
   let bad (why : String) := IO.userError s!"the `--roots-graph` {path} is not a `lean-closure-graph/2` graph: {why}"
@@ -2327,30 +2361,21 @@ def readCiGraph (path : FilePath) : IO CiGraph := do
   let .ok (.obj kvs) := j.getObjVal? "modules" | throw (bad "no `modules` object")
   let entries := kvs.foldl (init := (#[] : Array (String × Json))) fun acc k v => acc.push (k, v)
   let mut imports : Std.HashMap Name (Array Name) := {}
-  let mut importers : Std.HashMap Name (Array Name) := {}
+  let mut keyOf : Std.HashMap Name String := {}
   for (k, v) in entries do
     let some m := nameOfString? k | throw (bad s!"`{k}` is not a module name")
-    let mut out : Array Name := #[]
+    if let some k0 := keyOf[m]? then throw (bad s!"the keys `{k0}` and `{k}` both name {m}")
+    keyOf := keyOf.insert m k
     let .ok imps := v.getArr? | throw (bad s!"the imports of {k} are not an array")
-    for i in imps do
+    let out ← imps.mapM fun i => do
       let .ok s := i.getStr? | throw (bad s!"an import of {k} is not a string")
       let some im := nameOfString? s | throw (bad s!"`{s}`, an import of {k}, is not a module name")
-      importers := importers.insert im (((importers[im]?).getD #[]).push m)
-      out := out.push im
+      pure im
     imports := imports.insert m out
-  return { path, digest := fileDigestOf bytes, modules := entries.size, imports, importers }
+  return { path, digest := fileDigestOf bytes, modules := entries.size, imports, importers := reverseIndex imports }
 
 /-- The importers of `e` in the CI graph `g`, directly or not. -/
-def CiGraph.importersOf (g : CiGraph) (e : Name) : Std.HashSet Name := Id.run do
-  let mut seen : Std.HashSet Name := {}
-  let mut todo := (g.importers[e]?).getD #[]
-  while !todo.isEmpty do
-    let m := todo.back!
-    todo := todo.pop
-    unless seen.contains m do
-      seen := seen.insert m
-      todo := todo ++ ((g.importers[m]?).getD #[])
-  return seen
+def CiGraph.importersOf (g : CiGraph) (e : Name) : Std.HashSet Name := importersUp g.importers e
 
 /-! ## The progress and the seal of a `verify` run (`INTERFACE.md`, section `verify`, Progress and the record) -/
 
@@ -2575,7 +2600,17 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         throw <| IO.userError "`--roots` needs `--roots-graph <graph.json>`, CI's graph whose importers it must cover"
       let (digest, specs, names) ← readRoots path
       let graphs ← a.rootsGraphs.mapM readCiGraph
-      pure (some { path, digest, specs, names, graphs })
+      -- Before any build: each root a module of the workspace by the lookup `lake build +M` uses (an executable's
+      -- root, or a module no glob reaches, is one), and held by a CI graph (a graph that does not hold the roots is
+      -- not CI's graph of them, and would check nothing)
+      let modules ← names.mapM fun m => do
+        let some mod := ws.findTargetModule? m
+          | throw <| IO.userError s!"the `--roots` file {path} names {m}, which is not a module of the workspace"
+        unless graphs.any (·.holds m) do
+          throw <| IO.userError s!"the `--roots` file {path} names {m}, which no --roots-graph holds: the graphs are \
+            not CI's graphs of these roots"
+        pure mod
+      pure (some { path, digest, specs, names, modules, graphs })
   mon.stage "graph"
   -- The manifest's modules, which the build graph takes besides those the libraries and executables give
   let manifestBytes ← IO.FS.readBinFile manifestPath
@@ -2620,73 +2655,63 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   -- With `--roots`, only the missing sources in the roots' closure are generated, to a fixed point (a generated
   -- source's imports can bring more into the closure); one outside it keeps unknown imports (`unread`) and is never
   -- built. Without it, every missing source is generated once
-  let (mods0, graph0, unread) ← do
-    let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt)
+  let (mods0, graph0, unread, plan) ← do
+    let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt) ((roots?.map (·.modules)).getD #[])
     match roots? with
     | none =>
-      if missing.isEmpty then
-        pure (mods, graph, #[])
-      else
+      let (mods, graph) ← if missing.isEmpty then pure (mods, graph) else do
         let needs ← generate missing
         let (mods, graph, missing) ← buildGraph ws (manifestNames.qsort nameLt)
         unless missing.isEmpty do
           throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, even after a build of the targets \
             their libraries need ({needs.toList})"
-        pure (mods, graph, #[])
+        pure (mods, graph)
+      -- The scope (`--scope`, with the targets given): every build and the build graph are its closure. Without it,
+      -- the whole local graph of the workspace
+      let plan ← if a.scope.isEmpty then pure Plan.whole else do
+        let specs := a.scope ++ a.targets
+        pure (Plan.scope specs (← resolveScope ws graph specs))
+      pure (mods, graph, #[], plan)
     | some rr =>
-      -- before any build: each root a module of the workspace (a generated one is, with its imports unknown), and
-      -- held by a CI graph (a graph that does not hold the roots is not CI's graph of them, and would check nothing)
-      for m in rr.names do
-        unless graph.contains m do
-          throw <| IO.userError s!"the `--roots` file {rr.path} names {m}, which is not a module of the workspace"
-        unless rr.graphs.any (·.holds m) do
-          throw <| IO.userError s!"the `--roots` file {rr.path} names {m}, which no --roots-graph holds: the graphs \
-            are not CI's graphs of these roots"
+      -- The roots seed the graph (Lake builds `+M` for any module it finds, whatever the globs reach); only the
+      -- missing sources in the roots' closure are generated, to a fixed point, and the scope of the last graph is the
+      -- run's
       let mut cur := (mods, graph, missing)
       let mut tried : Std.HashSet Name := {}
+      let mut sc ← resolveScope ws cur.2.1 rr.specs
       repeat
-        let sc ← resolveScope ws cur.2.1 rr.specs
         let inside := cur.2.2.filter (sc.modules.contains ·.name)
         if inside.isEmpty then break
         if let some m := inside.find? (tried.contains ·.name) then
           throw <| IO.userError s!"no source of {m.name}, even after a build of the targets its library needs"
         tried := inside.foldl (·.insert ·.name) tried
         discard <| generate inside
-        cur ← buildGraph ws (manifestNames.qsort nameLt)
-      -- Each graph must be CI's graph of this tree: its imports of each module of the roots' closure that it holds
-      -- are the module's header's, among the workspace's modules (a stale graph would check stale importers)
-      let sc ← resolveScope ws cur.2.1 rr.specs
+        cur ← buildGraph ws (manifestNames.qsort nameLt) rr.modules
+        sc ← resolveScope ws cur.2.1 rr.specs
+      -- Each graph must be CI's graph of this tree: its imports of every module it holds whose header the workspace
+      -- read are that header's, among the workspace's modules (a stale row would decide stale importers)
+      let unknown : Std.HashSet Name := cur.2.2.foldl (·.insert ·.name) {}
       let inWorkspace (xs : Array Name) : Array Name :=
         ((xs.filter cur.2.1.contains).foldl (init := ({} : Std.HashSet Name)) (·.insert ·)).toArray.qsort nameLt
       for g in rr.graphs do
-        for m in sc.modules do
-          let some there := g.imports[m]? | continue
+        for (m, there) in g.imports.toArray.qsort (nameLt ·.1 ·.1) do
+          unless cur.2.1.contains m && !unknown.contains m do continue
           let here := inWorkspace ((cur.2.1[m]?).getD #[])
           let there := inWorkspace there
           unless here == there do
             let says (xs : Array Name) := if xs.isEmpty then "nothing" else ", ".intercalate (xs.toList.map toString)
             throw <| IO.userError s!"the `--roots-graph` {g.path} is not CI's graph of this tree: {m} imports \
               {says there} there, and {says here} in its header"
-      pure (cur.1, cur.2.1, cur.2.2.map (·.name))
-  -- The scope (`--scope`, with the targets given, or the roots): every build and the build graph are its closure.
-  -- Without it, the whole local graph of the workspace
-  let scopeSpecs := match roots? with
-    | some r => r.specs
-    | none => if a.scope.isEmpty then #[] else a.scope ++ a.targets
-  let scope? ← if scopeSpecs.isEmpty then pure none else some <$> resolveScope ws graph0 scopeSpecs
+      pure (cur.1, cur.2.1, cur.2.2.map (·.name), Plan.roots rr sc)
+  let scope? := plan.scope?
   let mods := match scope? with
     | some sc => mods0.filter (sc.modules.contains ·.name)
     | none => mods0
   let graph : Std.HashMap Name (Array Name) := match scope? with
     | some sc => graph0.fold (init := {}) fun acc k v => if sc.modules.contains k then acc.insert k v else acc
     | none => graph0
-  let mut importers : Std.HashMap Name (Array Name) := {}
-  for (m, imps) in graph do
-    for i in imps do importers := importers.insert i (((importers[i]?).getD #[]).push m)
-  let mut importers0 : Std.HashMap Name (Array Name) := {}
-  if scope?.isSome then
-    for (m, imps) in graph0 do
-      for i in imps do importers0 := importers0.insert i (((importers0[i]?).getD #[]).push m)
+  let importers := reverseIndex graph
+  let importers0 := if scope?.isSome then reverseIndex graph0 else {}
   -- The edited modules and every module of the build graph whose closure holds one
   let coneOf (seeds : Array Name) : Std.HashSet Name := Id.run do
     let mut seen : Std.HashSet Name := seeds.foldl (·.insert ·) {}
@@ -2738,10 +2763,32 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     unless modOf.contains m do throw <| IO.userError s!"the build graph has no module {m}, which the report edits"
   let custom : Array (Name × Name) := ws.facetConfigs.foldl (init := #[]) fun acc k cfg =>
     if initFacetConfigs.contains k || !cfg.buildable then acc else acc.push (cfg.kind, dropNamePrefix k cfg.kind)
-  -- `--coverage`: what a run scoped to each library could verify, and nothing built
+  -- Every path `verify` compares, reads back or writes in its output, in one form (`canonPath`): the workspace's root,
+  -- each edited source, and every file a snapshot names
+  let canonCache ← IO.mkRef ({} : Std.HashMap String String)
+  let canon := canonPath canonCache
+  let root ← canon ws.root.dir
+  let rootDir : FilePath := ⟨root⟩
+  -- Why a source in the workspace (its canonical path) is not the repository's, so that no round may edit it: a
+  -- target's output under a `.lake` directory (the inputs leave `.lake` out too), or a dependency's checkout
+  let foreignSource? (c : String) : Option String := Id.run do
+    unless c.startsWith (root ++ "/") do return none
+    let rel := (c.drop (root.length + 1)).copy
+    let parts := rel.splitOn "/"
+    if parts.take 2 == [".lake", "packages"] then
+      return some s!"its source {rel} is a dependency's checkout (.lake/packages): an edit there is not this \
+        repository's"
+    if parts.contains ".lake" then
+      return some s!"its source {rel} is generated (under .lake): an edit there would not reach a checkout, and its \
+        generator writes it again"
+    return none
+  -- `--coverage`: what a run scoped to each library could verify, and nothing built; a proposal no round may edit is
+  -- named apart, as it is never verifiable
   if let some covPath := a.coverage? then
-    let cov ← coverage ws graph0 editedReport custom (if a.scope.isEmpty then #[] else a.scope ++ a.targets)
-    IO.FS.writeFile covPath (cov.compress ++ "\n")
+    let foreign ← editedReport.filterM fun m => return (foreignSource? (← canon (srcOf m))).isSome
+    let cov ← coverage ws graph0 (editedReport.filter (!foreign.contains ·)) custom
+      (if a.scope.isEmpty then #[] else a.scope ++ a.targets)
+    IO.FS.writeFile covPath ((cov.setObjVal! "notEditable" (namesJson foreign)).compress ++ "\n")
     if let .ok (.arr rs) := cov.getObjVal? "rows" then
       for r in rs do
         let get (k : String) : String := (r.getObjValD k).compress
@@ -2759,20 +2806,13 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   -- `unverified` only when its module is outside the closure, or when a CI graph names an importer of it outside
   let mut rootsOutJson : Array Json := #[]
   let mut rootsOpaque : Std.HashMap String Nat := {}
-  if let (some sc, some rr) := (scope?, roots?) then
+  if let .roots rr sc := plan then
     -- A root is a module, never a library build, so no library counts as an importer outside the closure: its
     -- modules that import `e` are listed themselves, and a module's own library would list every edited module
     for d in opaqueDependents ws sc custom do
       rootsOpaque := rootsOpaque.insert d.kind ((rootsOpaque[d.kind]?).getD 0 + 1)
     for e in editedReport do
-      let mut ups : Std.HashSet Name := {}
-      let mut stack := (importers0[e]?).getD #[]
-      while !stack.isEmpty do
-        let x := stack.back!
-        stack := stack.pop
-        unless ups.contains x do
-          ups := ups.insert x
-          stack := stack ++ (importers0[x]?).getD #[]
+      let ups := importersUp importers0 e
       -- A generated module no root reaches has unknown imports, so it may import `e`: it counts as outside (`unread`)
       let unreadOut := if sc.modules.contains e then unread.filter (!sc.modules.contains ·) else #[]
       let unreadDep (m : Name) : Dependent :=
@@ -2785,7 +2825,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       let mut ciSeen : Std.HashSet Name := {}
       for g in rr.graphs do
         for m in ((g.importersOf e).toArray.filter (!sc.modules.contains ·)).qsort nameLt do
-          unless sc.modules.contains m || ciSeen.contains m do
+          unless ciSeen.contains m do
             ciSeen := ciSeen.insert m
             ciOut := ciOut.push (m, g.path)
       if !sc.modules.contains e then
@@ -2812,10 +2852,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     mon.emit s!"roots: {rr.names.size} roots, a closure of {sc.modules.size} modules; {rootsOutJson.size} of \
       {editedReport.size} edited modules have importers outside it, {scopeOut.size} unverified for CI importers \
       outside it or for being outside it themselves"
-    if let some p := a.plant? then
-      if let some reason := scopeOut[p]? then
-        throw <| IO.userError s!"`--plant` names {p}, which the roots cannot verify: {reason}"
-  if let some sc := scope?.filter fun _ => roots?.isNone then
+  if let .scope _ sc := plan then
     let mut libMods : Array (Name × Name × Array Name) := #[]
     for pkg in ws.packages do
       for lib in pkg.leanLibs do
@@ -2912,14 +2949,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         scopeOutJson := scopeOutJson.push <| Json.mkObj [("name", nameJson e), ("count", toJson 0),
           ("first", .null), ("kinds", Json.mkObj [])]
         continue
-      let mut ups : Std.HashSet Name := {}
-      let mut stack := (importers0[e]?).getD #[]
-      while !stack.isEmpty do
-        let x := stack.back!
-        stack := stack.pop
-        unless ups.contains x do
-          ups := ups.insert x
-          stack := stack ++ (importers0[x]?).getD #[]
+      let ups := importersUp importers0 e
       let deps := outsideDependents ws sc libMods opaques traced e ups
       if let some first := deps[0]? then
         scopeOut := scopeOut.insert e s!"the {first.kind} {first.display}, outside the scope, depends on it \
@@ -2929,36 +2959,47 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         scopeOutJson := scopeOutJson.push <| Json.mkObj [("name", nameJson e), ("count", toJson deps.size),
           ("first", Json.mkObj (("kind", .str first.kind) :: first.id)),
           ("kinds", Json.mkObj ((kinds.toArray.qsort (·.1 < ·.1)).toList.map fun (k, c) => (k, toJson c)))]
-    if let some p := a.plant? then
-      if let some reason := scopeOut[p]? then
-        throw <| IO.userError s!"`--plant` names {p}, which the scope cannot verify: {reason}"
-  -- Every path `verify` compares, reads back or writes in its output, in one form (`canonPath`): the workspace's root,
-  -- each edited source, which must be in the workspace, and every file a snapshot names
-  let canonCache ← IO.mkRef ({} : Std.HashMap String String)
-  let canon := canonPath canonCache
-  let root ← canon ws.root.dir
-  let rootDir : FilePath := ⟨root⟩
-  -- A source under a `.lake` directory is a target's output (a generated source, as `.lake/gen`): an edit there is not
-  -- the repository's, and the generator writes the file again, so its proposal is `unverified`, never edited
+  -- The sources a round may edit, decided once (`INTERFACE.md`, section `verify`, step 6). A proposal the scope or the
+  -- roots do not cover (`scopeOut`), or whose source is not the repository's (`sourceOut`, `foreignSource?`), is
+  -- `unverified` and never edited. An edited source outside the workspace, or with another name, refuses the run; so
+  -- does `--plant` on a module no round may edit
+  let mut sourceOut : Std.HashMap Name String := {}
+  let mut srcCanon : Std.HashMap Name String := {}
   for m in editedReport do
     if scopeOut.contains m then continue
-    let c ← canon (srcOf m)
-    if c.startsWith (root ++ "/") && ((c.drop (root.length + 1)).copy.splitOn "/").contains ".lake" then
-      scopeOut := scopeOut.insert m s!"its source {c} is generated (under .lake): an edit there would not reach a \
-        checkout, and its generator writes it again"
-  if let some p := a.plant? then
-    if let some reason := scopeOut[p]? then
-      throw <| IO.userError s!"`--plant` names {p}, which `verify` cannot edit: {reason}"
-  let editedAll := editedReport.filter (!scopeOut.contains ·)
-  if let some sc := scope?.filter fun _ => roots?.isNone then
-    mon.emit s!"scope: {sc.modules.size} modules, {sc.targets.size} targets; \
-      {scopeOut.size} of {editedReport.size} edited modules unverified, as they have dependents outside it"
-  let srcCanon ← editedAll.foldlM (init := ({} : Std.HashMap Name String)) fun acc m => do
     let c ← canon (srcOf m)
     unless c.startsWith (root ++ "/") do
       throw <| IO.userError s!"the source {srcOf m} of {m}, which the report edits, is {c}, outside the workspace \
         {root}, whose files are all that `verify` compares"
-    return acc.insert m c
+    match foreignSource? c with
+    | some why => sourceOut := sourceOut.insert m why
+    | none => srcCanon := srcCanon.insert m c
+  let editedAll := editedReport.filter srcCanon.contains
+  -- A source a proposal edits must be one file under one name: a checkout has a file for each name, so edits that a
+  -- shared file merges would certify a tree that nobody gets
+  let srcs := mods.map (·.leanFile)
+  let statDir ← IO.FS.createTempDir
+  let stats ← try statFiles srcs (statDir / "sources.txt") finally IO.FS.removeDirAll statDir
+  let mut byInode : Std.HashMap (Nat × Nat) (Array FilePath) := {}
+  let mut statOf : Std.HashMap String (Nat × Nat × Nat) := {}
+  for (p, (d, i, n)) in srcs.zip stats do
+    byInode := byInode.insert (d, i) (((byInode[(d, i)]?).getD #[]).push p)
+    statOf := statOf.insert p.toString (d, i, n)
+  for m in editedAll do
+    let p := srcOf m
+    let some (d, i, n) := statOf[p.toString]? | throw <| IO.userError s!"no source of {m} to stat"
+    let others := ((byInode[(d, i)]?).getD #[]).filter (· != p)
+    if n > 1 || !others.isEmpty then
+      throw <| IO.userError s!"the source {p} of {m}, which a proposal edits, has another name ({n} links\
+        {if others.isEmpty then "" else s!", the sources {others.toList}"}): a checkout has a file for each name, so \
+        `verify` would certify a tree that nobody gets"
+  if let some p := a.plant? then
+    if let some reason := scopeOut[p]? <|> sourceOut[p]? then
+      throw <| IO.userError s!"`--plant` names {p}, which `verify` cannot edit: {reason}"
+  -- The scope's summary counts what the scope does not cover, not the sources no round may edit
+  if let .scope _ sc := plan then
+    mon.emit s!"scope: {sc.modules.size} modules, {sc.targets.size} targets; \
+      {scopeOut.size} of {editedReport.size} edited modules unverified, as they have dependents outside it"
   let canonSrc (m : Name) : String := (srcCanon[m]?).getD ""
   let unionCone := coneOf editedAll
   let cone := mods.filter (unionCone.contains ·.name)
@@ -2967,12 +3008,11 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   -- packages in the scope whole; the custom module facets of the cone's modules; and the cone's modules that no
   -- module of the cone imports, so that every importer of an edited module the build graph holds is built and
   -- compared, whichever library or executable reaches it
-  let mut specs := a.targets
   let str (n : Name) : String := toString n
-  match scope? with
-  | none =>
-    for d in ws.root.targetDecls do specs := specs.push s!"@/{str d.name}"
-  | some _ => specs := specs ++ (match roots? with | some r => r.specs | none => a.scope)
+  let mut specs : Array String := match plan with
+    | .whole => a.targets ++ ws.root.targetDecls.map fun d => s!"@/{str d.name}"
+    | .scope _ _ => a.targets ++ a.scope
+    | .roots rr _ => rr.specs
   for (kind, facet) in custom do
     let f := str facet
     if kind == Module.facetKind then
@@ -3147,7 +3187,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   -- and its replacement
   let mut plainState : Std.HashMap Name (String × String) := {}
   let mut replState : Std.HashMap Name (String × String) := {}
-  for (e, reason) in scopeOut do
+  for (e, reason) in scopeOut.toArray ++ sourceOut.toArray do
     plainState := markAll plainState #[e] "unverified" reason
     replState := markAll replState #[e] "unverified" reason
   -- What differed between two builds of the same sources, where
@@ -3170,23 +3210,6 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   -- Each build reported as it ends, on the standard error and the log, so that a long run shows how far it is
   let progress := mon.emit
   try
-    -- A source a proposal edits must be one file under one name: a checkout has a file for each name, so edits that
-    -- a shared file merges would certify a tree that nobody gets
-    let srcs := mods.map (·.leanFile)
-    let stats ← statFiles srcs (tmp / "sources.txt")
-    let mut byInode : Std.HashMap (Nat × Nat) (Array FilePath) := {}
-    let mut statOf : Std.HashMap String (Nat × Nat × Nat) := {}
-    for (p, (d, i, n)) in srcs.zip stats do
-      byInode := byInode.insert (d, i) (((byInode[(d, i)]?).getD #[]).push p)
-      statOf := statOf.insert p.toString (d, i, n)
-    for m in editedAll do
-      let p := srcOf m
-      let some (d, i, n) := statOf[p.toString]? | throw <| IO.userError s!"no source of {m} to stat"
-      let others := ((byInode[(d, i)]?).getD #[]).filter (· != p)
-      if n > 1 || !others.isEmpty then
-        throw <| IO.userError s!"the source {p} of {m}, which a proposal edits, has another name ({n} links\
-          {if others.isEmpty then "" else s!", the sources {others.toList}"}): a checkout has a file for each \
-          name, so `verify` would certify a tree that nobody gets"
     restore
     mon.stage "baseline build 1"
     let (rc0, b0) ← timed build
@@ -3471,16 +3494,16 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     ("version", toJson 1), ("status", .str status), ("githash", .str Lean.githash),
     ("source", sourceJson), ("toolchain", toolchainJson), ("environment", envJson), ("inputs", inputsJson),
     ("targets", .arr (a.targets.map .str)), ("specs", .arr (specs.map .str)),
-    ("scope", match scope?.filter fun _ => roots?.isNone with
-      | none => .null
-      | some sc => Json.mkObj [("specs", .arr ((a.scope ++ a.targets).map .str)),
+    ("scope", match plan with
+      | .scope specs sc => Json.mkObj [("specs", .arr (specs.map .str)),
           ("modules", toJson sc.modules.size),
           ("targets", .arr ((sc.targets.toArray.qsort fun (p, t) (q, u) => nameLt p q || (p == q && nameLt t u)).map
             fun (p, t) => Json.mkObj [("package", nameJson p), ("target", nameJson t)])),
           ("packages", .arr ((sc.packages.toArray.qsort nameLt).map nameJson)),
-          ("outside", .arr scopeOutJson), ("traces", scopeTraceJson)]),
-    ("roots", match scope?, roots? with
-      | some sc, some rr => Json.mkObj [("file", .str rr.path.toString), ("digest", .str rr.digest),
+          ("outside", .arr scopeOutJson), ("traces", scopeTraceJson)]
+      | _ => .null),
+    ("roots", match plan with
+      | .roots rr sc => Json.mkObj [("file", .str rr.path.toString), ("digest", .str rr.digest),
           ("specs", toJson rr.specs.size), ("closure", toJson sc.modules.size),
           ("targets", toJson sc.targets.size),
           ("graphs", .arr <| rr.graphs.map fun g => Json.mkObj [("file", .str g.path.toString),
@@ -3488,7 +3511,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           ("outside", .arr rootsOutJson),
           ("opaqueOutside", Json.mkObj ((rootsOpaque.toArray.qsort (·.1 < ·.1)).toList.map fun (k, c) =>
             (k, toJson c)))]
-      | _, _ => .null),
+      | _ => .null),
     ("baseline", baseJson),
     ("rounds", .arr (rounds.map (·.json))),
     ("rows", .arr rowsJson),
