@@ -191,6 +191,74 @@ private def testSettings (env : Environment) (decls : Array (Name × ConstantInf
     check ((help.splitOn "\n").any (·.startsWith s!"  {setting} test setting:"))
       s!"lakeEnv: {setting} must be documented as a test setting"
 
+private partial def exitParent (name : Name) : Name :=
+  match userName name with
+  | .str parent part =>
+    if part.startsWith "_" || part.startsWith "match_" then exitParent parent else userName name
+  | name => name
+
+private def statusProjection (fields : Array Name) (e : Expr) : Bool :=
+  match e.consumeMData with
+  | .proj name _ _ => userName name == `Lake.Resident.Status
+  | e =>
+    match e.getAppFn with
+    | .const name _ => fields.any fun field => userName name == `Lake.Resident.Status ++ field
+    | _ => false
+
+private def writesExit (fields : Array Name) (indices : Array Nat) (body : Expr) : Bool :=
+  (body.find? fun e => Id.run do
+    let .const name _ := e.getAppFn | return false
+    unless userName name == `Lake.Resident.Status.mk do return false
+    let args := e.getAppArgs
+    unless args.size == fields.size do return false
+    -- A fresh status fills the exit fields with their defaults; an update copies the other fields.
+    unless args.any (statusProjection fields) do return false
+    return indices.any fun i => !statusProjection fields args[i]!).isSome
+
+/-- Every exit-state write, idle-log writer and process shutdown has one owner or a named exception. -/
+private def exitDecision (env : Environment) (decls : Array (Name × ConstantInfo)) : IO Unit := do
+  let some (statusName, _) := decls.find? (userName ·.1 == `Lake.Resident.Status)
+    | throw <| IO.userError "exitDecision: Status is missing"
+  let fields := getStructureFieldsFlattened env statusName false
+  let oldAndNew := #[`exit, `exitWhy?, `exiting, `exitLogged, `capped]
+  let indices := fields.zipIdx.filterMap fun (field, i) => if oldAndNew.contains field then some i else none
+  check (!indices.isEmpty) "exitDecision: no exit field found in Status"
+  let mut found : Array (Name × String) := #[]
+  let mut deciders : Array Name := #[]
+  for (name, info) in decls do
+    let some i := env.getModuleIdxFor? name | continue
+    unless (`Lake.CLI.Resident).isPrefixOf env.header.moduleNames[i]! do continue
+    let .defnInfo _ := info | continue
+    let some body := info.value? (allowOpaque := true) | continue
+    let parent := exitParent name
+    if references info #[`Lake.Resident.Server.decideExit] && !deciders.contains parent then
+      deciders := deciders.push parent
+    for (kind, present) in #[
+        ("state", writesExit fields indices body),
+        ("log", references info #[`Lake.Resident.Server.logExit, `Lake.Resident.Server.idleLog?]),
+        ("shutdown", references info #[`Lake.Resident.shutdown, `IO.Process.forceExit])] do
+      if present && !found.contains (parent, kind) then found := found.push (parent, kind)
+  let writer := `Lake.Resident.Server.decideExit
+  let classes : Array (Name × String) := #[
+    (writer, "state"), (writer, "log"),
+    (`Lake.Resident.Server.logExit, "log"),
+    (`Lake.Resident.Server.requestExit, "state"),
+    (`Lake.Resident.startServe, "shutdown"),
+    (`Lake.Resident.Server.idleLoop, "shutdown"),
+    (`Lake.Resident.Server.exitOnceAnswered, "shutdown"),
+    (`Lake.Resident.shutdown, "shutdown")]
+  let mut failures : Array String := #[]
+  for (name, kind) in found do
+    unless classes.contains (name, kind) || (kind == "shutdown" && deciders.contains name) do
+      failures := failures.push s!"{name}: {kind} outside the one writer or its named class"
+  for (name, kind) in classes do
+    unless found.contains (name, kind) do failures := failures.push s!"{name}: stale class for {kind}"
+  for name in #[`Lake.Resident.Server.endBuild, `Lake.Resident.Server.serveBuild, `Lake.Resident.serve] do
+    unless deciders.contains name do failures := failures.push s!"{name}: does not call decideExit"
+  for failure in failures do IO.println s!"FAIL: exitDecision: {failure}"
+  check failures.isEmpty s!"exitDecision: {failures.size} failures"
+  IO.println s!"residentInventory exitDecision: {found.size} sites"
+
 end ResidentInventory
 
 open ResidentInventory in
@@ -204,5 +272,6 @@ def main : IO Unit := do
   fields env decls `lakeEnv `Lake.Env
     (← evalIn (Array (Name × Lake.Resident.FieldClass)) env `Lake.Resident.lakeEnvFields)
   testSettings env decls
+  exitDecision env decls
 
 end

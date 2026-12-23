@@ -259,6 +259,7 @@ public def configLines : BaseIO (Array String) := do
     ("LAKE_RESIDENT_IDLE_LOG", ""),
     ("LAKE_RESIDENT_HOLD_LOAD", ""),
     ("LAKE_RESIDENT_HOLD_EXIT", ""),
+    ("LAKE_RESIDENT_FAIL_ACCEPT", ""),
     ("LAKE_RESIDENT_ENV_IGNORE", ""),
     ("LAKE_RESIDENT_SANDBOX", ""),
     ("LAKE_RESIDENT_WATCH", "1"),
