@@ -3334,7 +3334,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           let ups := (importersUp importers d).insert d
           candidates.filter fun r => ((removedOf[r]?).getD #[]).any ups.contains
         else #[]
-      if !cut.isEmpty then (d, ks, cut)
+      if cut.size > candidates.size then (d, ks, cut)
       else if !graph.contains d then (d, ks, #[])
       else
         let cl := closureOf d
