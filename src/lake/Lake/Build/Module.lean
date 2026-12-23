@@ -2632,15 +2632,28 @@ def heldImportsUnbound (importArts : NameMap ImportArtifacts)
 
 /--
 The read record of the module's compile on the build service (`Module.serviceReadsFile`, as the service returned it), in
-Lake's terms (`ModuleReads.ofServiceRecord`), with what its request handed the action (`handed`). The service's file
-goes once read: the module's own record (`Module.readsFile`) is the one the outputs carry.
+Lake's terms (`ModuleReads.ofServiceRecord`), with what its request handed the action (`handed`). Its bytes decide the
+module's key, so Lake reads the file once and takes it only if it has the bytes that the run's record `record` names
+for it (their full SHA-256 and size, `RemoteExec.RecordOutput.matchesBytes`): other bytes, or a record that names
+none, are an unknown record, which gives the module no key, with a warning for other bytes. The service's file goes
+once read: the module's own record (`Module.readsFile`) is the one the outputs carry.
 -/
-def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleReads := do
+def Module.serviceReads (mod : Module) (handed : ServiceHanded) (record : RemoteExec.Record) : JobM ModuleReads := do
+  let bytes? ← match (← (IO.FS.readBinFile mod.serviceReadsFile).toBaseIO), record.outputs.get? remoteReadsOutput.ext with
+    | .ok bytes, some (out : RemoteExec.RecordOutput) =>
+      if out.matchesBytes bytes then pure (some bytes) else do
+        logWarning s!"{mod.name}: the build service's read record does not have the bytes its digest names \
+          ({out.digest}), so it gets no key and compiles on every build"
+        pure none
+    | _, _ => pure none
   -- The files whose raw bytes the key holds: the request's names but its declared outputs, the source's names and the
   -- imports' artifacts (keyed as imports: with the usage cutoff on, by their usage only)
-  let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile (handed.names.map (·.1)) handed.imports handed.outputs
-    handed.sysroot handed.cutoff (notRaw := handed.outputs ++ handed.sources ++ handed.imports) (plain := handed.plain)
-    (unbound := handed.unbound)
+  let reads ← match bytes? with
+    | none => pure ModuleReads.unknown
+    | some bytes =>
+      ModuleReads.ofServiceRecord mod.serviceReadsFile (handed.names.map (·.1)) handed.imports handed.outputs
+        handed.sysroot handed.cutoff (notRaw := handed.outputs ++ handed.sources ++ handed.imports) (plain := handed.plain)
+        (unbound := handed.unbound) (bytes? := some bytes)
   removeFileIfExists mod.serviceReadsFile
   -- As for a local compile (`Module.buildLean`): the first observation the key does not determine, by its spelling
   match reads.first? with
@@ -4481,11 +4494,11 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     removeFileIfExists mod.resolvedFile
   removeFileIfExists mod.usekeyFile
   removeFileIfExists mod.usebindFile
-  -- The compile's read record in Lake's terms, as `Module.buildRemote` reads it
-  let reads ← mod.serviceReads (← handed.get)
+  let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
+  -- The compile's read record in Lake's terms, checked against `record`, as `Module.buildRemote` reads it
+  let reads ← mod.serviceReads (← handed.get) record
   reads.save mod.readsFile
   let promoted := presetup.withReads reads (← reads.trace?)
-  let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   -- the trace written below keeps the log of the trace it replaces
   let (arts, depTrace) ← mod.finishRemoteArtifacts promoted s record usage inputs?
     (do return (← readTraceFile mod.traceFile).log) prior (inPromotion := true)
@@ -5233,7 +5246,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- client staged), a record that is not known, whose key no other build computes: the next build in service mode
   -- sends the request again and the service's action digest decides, a tree outside service mode compiles the module,
   -- and the outputs get no Lake cache entry (`ModulePreSetup.readsKnown`, `ModuleOutputArtifacts.cacheIfKnown`)
-  let reads ← mod.serviceReads (← handed.get)
+  let reads ← mod.serviceReads (← handed.get) record
   reads.save mod.readsFile
   let presetup := presetup.withReads reads (← reads.trace?)
   -- Each output fetched above is checked as an eager one is: all of them unless `heldOutputHashes` gave their hashes,

@@ -622,6 +622,8 @@ setup, the `needs` files), less those of `notRaw`; `imports`, the import artifac
 declared outputs, and `sysroot`, the toolchain directory the request names. A handed name is keyed by the action's
 input digests, without the identity a local compile checks; anything else the compile observed, under the input root
 or not, leaves it with no key, as locally. A missing or unreadable file, or one without a `cwd`, is an unknown record.
+With `bytes?`, the record is those bytes, which the caller read from `file` and checked (`Module.serviceReads`), and
+`file` is not read again.
 
 An import artifact that only the build service holds (a held output, which has no file here) is keyed by the digest
 that Lake's key holds for it, which the action's input digest under its name must be. `unbound` names each that the
@@ -636,9 +638,13 @@ reading them. The check of the writer (`LAKE_READS_CHECK`) takes every name too,
 or a name of a `plain` request is not in normal form.
 -/
 public def ModuleReads.ofServiceRecord (file : FilePath) (handed imports outputs : Array String) (sysroot : String)
-    (cutoff : Bool) (notRaw : Array String := #[]) (plain := false) (unbound : Array String := #[]) :
+    (cutoff : Bool) (notRaw : Array String := #[]) (plain := false) (unbound : Array String := #[])
+    (bytes? : Option ByteArray := none) :
     IO ModuleReads := do
-  let some j ← readRecordJson? file | return .unknown
+  let j? ← match bytes? with
+    | some bytes => pure ((String.fromUTF8? bytes).bind fun text => (Json.parse text).toOption)
+    | none => readRecordJson? file
+  let some j := j? | return .unknown
   let .ok (cwd : String) := j.getObjValAs? String "cwd" | return .unknown
   if let some n := unbound[0]? then return {known := false, first? := some (n, "unbound")}
   let root := normalizePath (FilePath.mk cwd)
