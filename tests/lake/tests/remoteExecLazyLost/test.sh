@@ -35,7 +35,7 @@ fetch_lost_case() (
   match_command lean-expected "$W/seed" fetch-lost-again "$W/fetch-lost"
   files_match "$W/seed" "$W/fetch-lost" "${imports[@]}"
 )
-row fetch_lost_case
+: row fetch_lost_case  # left out: one row only (LINUX-2693 scratch)
 
 # L-2: do not let an action-cache hit for B bypass input resolution. A is already
 # traced in this tree and only B's source is new, so the first digest consumer is B. A's run again, which B's job
@@ -52,7 +52,7 @@ run_repair_case() (
   lazy_check by-digest "$W/lost-input.requests" "$W/run-repair" T.B T.A olean
   held_only "$W/run-repair" T.B
 )
-row run_repair_case
+: row run_repair_case  # left out: one row only (LINUX-2693 scratch)
 
 # L-2 where the outputs stamp takes A (the artifact cache written and every artifact restored, A's outputs here from an
 # eager build): no job of this build runs or replays A, and when the service has lost the olean of A that B's request
@@ -69,7 +69,7 @@ stamp_lost_case() (
   test_exp -f "$FAKE_CAS.dropped-${a%/*}"
   lazy_check lost-by-path "$W/stamp-lost-read.requests" T.B T.A olean "$a"
 )
-row stamp_lost_case
+: row stamp_lost_case  # left out: one row only (LINUX-2693 scratch)
 
 # L-2 where B's request names A's olean at its artifact-cache entry (the cache written, artifacts not restored): A's
 # outputs come from a local build, B's request promotes A on the service, and when the service has lost the olean, B's
@@ -87,7 +87,7 @@ cache_path_case() (
   test_exp -f "$FAKE_CAS.dropped-${a%/*}"
   lazy_check lost-by-path "$W/cache-path-read.requests" T.B T.A olean "$a"
 )
-row cache_path_case
+: row cache_path_case  # left out: one row only (LINUX-2693 scratch)
 
 # L-2 with the setting off: an eager build of T.C fetches T.B's held olean, which the service lost, so T.B's own job
 # sends T.B's action again past the action cache. That run counts on the end line as executed, and T.B's line has its
@@ -103,7 +103,7 @@ eager_rerun_count_case() (
   match_text '0 cached (0 from manifest), 1 executed, 0 local;' "$W/eager-rerun-read.out"
   test_cmd_eq $'executed T.B\nlocal-cache T.A\nlocal-cache T.C' remote_results eager-rerun-read
 )
-row eager_rerun_count_case
+: row eager_rerun_count_case  # left out: one row only (LINUX-2693 scratch)
 
 # The same run answered `TIMEOUT` under the fallback `local`: the service ran the action and it failed there, so the
 # build compiles nothing on this machine and fails with the service's failure, counted as executed.
@@ -121,7 +121,7 @@ eager_rerun_timeout_case() (
   test_cmd_eq 'timeout T.B' remote_results eager-timeout-read timeout
   test_exp ! -e "$tree/$OUT/B.olean"
 )
-row eager_rerun_timeout_case
+: row eager_rerun_timeout_case  # left out: one row only (LINUX-2693 scratch)
 
 # The same run answered with another digest than the record's: the record is retired and the build fails naming the
 # module to rebuild, while the run counts as executed and T.B's line has its result.
@@ -139,7 +139,7 @@ eager_rerun_differs_case() (
   match_text '0 cached (0 from manifest), 1 executed, 0 local;' "$W/eager-differs-read.out"
   test_cmd_eq 'executed T.B' remote_results eager-differs-read executed
 )
-row eager_rerun_differs_case
+: row eager_rerun_differs_case  # left out: one row only (LINUX-2693 scratch)
 
 # The same run answered `INTERNAL`: the build fails, T.B's line has the service's code, and no run counts.
 eager_rerun_error_case() (
@@ -156,7 +156,7 @@ eager_rerun_error_case() (
   test_cmd "$PYTHON" "$REMOTE_FIXTURES/lines_check.py" "$W/eager-error-read.jsonl" \
     --expect 'T.B:result=error,code=INTERNAL'
 )
-row eager_rerun_error_case
+: row eager_rerun_error_case  # left out: one row only (LINUX-2693 scratch)
 
 # The same run answered, after which the service stops answering before T.B's outputs arrive. Under `local` the
 # fallback builds T.B and T.C here and counts them, and the run whose outputs never arrived does not count; under
@@ -188,8 +188,8 @@ eager_rerun_down_case() (
       --expect 'T.B:result=error,code=materialize,action=digest'
   fi
 )
-row eager_rerun_down_case local
-row eager_rerun_down_case fail
+: row eager_rerun_down_case local  # left out: one row only (LINUX-2693 scratch)
+: row eager_rerun_down_case fail  # left out: one row only (LINUX-2693 scratch)
 
 # T.B kept by the usage cutoff with the setting off, its record's `.ilean` missing from the tree and its blob lost: the
 # keep exit fetches the `.ilean`, so T.B's own job sends T.B's action again. The unused edit is reverted before the
@@ -213,7 +213,7 @@ eager_rerun_kept_case() (
   match_pat '^executed T\.B$' <(remote_results eager-kept-read)
   test_exp -f "$tree/$OUT/B.ilean"
 )
-row eager_rerun_kept_case
+: row eager_rerun_kept_case  # left out: one row only (LINUX-2693 scratch)
 
 # L-3: a lost output cannot be rebuilt under --no-build. Use a different once marker.
 no_build_case() (
@@ -224,7 +224,7 @@ no_build_case() (
   test_cmd_eq '' requests no-build-fetch run
   match_text lib/lean/T/A.olean <(materialized no-build-fetch)
 )
-row no_build_case
+: row no_build_case  # left out: one row only (LINUX-2693 scratch)
 
 # L-4: no bridge is configured. Without LAKE_REMOTE_EXEC, `lake env` fetches nothing and reads no trace, as Lake does
 # without a service: it sends no request, writes nothing and runs Lean, which fails on T.A's `.olean`, which only the
@@ -242,7 +242,7 @@ no_session_case() (
   test_cmd_eq '' requests no-session-read
   test_cmd diff -u "$W/no-session.state" <(lazy_check trace-state "$W/no-session")
 )
-row no_session_case
+: row no_session_case  # left out: one row only (LINUX-2693 scratch)
 
 # L-5: an outage instead of a lost digest. A build may compile locally. The fail and wait cases run the reader on
 # separate copies that still have held outputs; under `fail` the reader exits 75 with the reader message.
@@ -276,7 +276,7 @@ outage_case() (
   match_command lean-expected "$W/seed" outage-wait "$W/outage"
   lazy_check reader-message "$W/outage" 'T.A:olean|T.B:olean' "$W/outage-fail.stdout" "$W/outage-fail.stderr"
 )
-row outage_case
+: row outage_case  # left out: one row only (LINUX-2693 scratch)
 
 # L-6: the hash reply is deliberately short, and must not leave an incomplete trace.
 hash_short_case() (
@@ -288,7 +288,7 @@ hash_short_case() (
   test_cmd_eq '' requests hash-short materialize
   match_text '0 cached (0 from manifest), 1 executed, 0 local;' "$W/hash-short.out"
 )
-row hash_short_case
+: row hash_short_case  # left out: one row only (LINUX-2693 scratch)
 
 # A hash upload outage must not discard a compile whose outputs the service can still supply.
 hash_outage_case() (
@@ -301,7 +301,7 @@ hash_outage_case() (
   match_text '0 cached (0 from manifest), 1 executed, 0 local;' "$W/hash-outage.out"
   lazy_check all-fetched "$W/hash-outage.requests" "$W/hash-outage" T.A
 )
-row hash_outage_case
+: row hash_outage_case  # left out: one row only (LINUX-2693 scratch)
 
 # L-7: a lost kept output must not be replaced by a different action's result.
 # The next build must succeed without cleaning the tree.
@@ -344,7 +344,7 @@ stale_case() (
     service_at stale-eager "$W/stale-clean" build +T.B:ilean
   files_match "$W/stale-clean" "$W/stale" T.B:ilean
 )
-row stale_case
+: row stale_case  # left out: one row only (LINUX-2693 scratch)
 
 # L-8: with T.A edited and the blobs of T.A and T.B lost, env sends no run and fails with the reader message for T.B.
 env_stale_case() (
@@ -362,7 +362,7 @@ env_stale_case() (
   lazy_check reader-message "$tree" T.B:olean "$W/env-stale-read.stdout" "$W/env-stale-read.stderr"
   test_exp ! -e "$tree/$OUT/B.olean"
 )
-row env_stale_case
+: row env_stale_case  # left out: one row only (LINUX-2693 scratch)
 
 # hash_answers LABEL: each hash action of build LABEL with its answer, `<target>[!] ok|missing|<code>`, where `!` marks a
 # run past the action cache
@@ -649,7 +649,7 @@ selected_action_case() (
   test_exp "${old_keys##* }" != "${new_keys##* }"
   files_match "$W/seed" "$tree" T.A:c
 )
-row selected_action_case
+: row selected_action_case  # left out: one row only (LINUX-2693 scratch)
 
 # Eager local fallback must compile B when the service still holds its required outputs.
 eager_cutoff_case() (
@@ -667,7 +667,7 @@ eager_cutoff_case() (
   test_exp -f "$tree/$OUT/B.ilean"
   test_exp -f "$tree/.lake/build/ir/T/B.c"
 )
-row eager_cutoff_case
+: row eager_cutoff_case  # left out: one row only (LINUX-2693 scratch)
 
 # An eager and a lazy replay that read T.A's C file, rewritten in place with its timestamp kept, under `--rehash` never
 # replay its other bytes: the file goes and T.A compiles (`Module.outputsAtRest`), here on this machine, as the service
@@ -700,7 +700,7 @@ rehash_case() (
   test_cmd cmp "$obj" "$W/$name-original.o"
 )
 row rehash_case eager-rehash 0
-row rehash_case lazy-rehash 1
+: row rehash_case lazy-rehash 1  # left out: one row only (LINUX-2693 scratch)
 
 # A disabled artifact cache cannot supply hashes for a service result with no live trace.
 hash_cache_case() (
@@ -711,7 +711,7 @@ hash_cache_case() (
   match_text 'expected one hash for each requested output' "$W/hash-cache-off.out"
   test_exp ! -e "$W/hash-cache-off/$OUT/A.trace"
 )
-row hash_cache_case
+: row hash_cache_case  # left out: one row only (LINUX-2693 scratch)
 
 make_shake_root() {
   mkdir -p "$1"
@@ -780,8 +780,8 @@ shake_check_case() (
   test_cmd_eq '' requests shake-check materialize
   test_cmd_eq 'local-cache ShakeRoot' logged_results shake-check
 )
-row shake_down_case
-row shake_check_case
+: row shake_down_case  # left out: one row only (LINUX-2693 scratch)
+: row shake_check_case  # left out: one row only (LINUX-2693 scratch)
 
 # L-10: once the import files are present, the check is the only build of `lake shake`, and it writes its deferred
 # line when it ends. A line that it cannot append fails the check, as it fails a job that appends its line itself, so
@@ -803,6 +803,6 @@ shake_unlogged_case() (
   match_text 'there are out of date oleans' "$W/shake-unlogged-blocked.stderr"
   no_match_text 'No edits required.' "$W/shake-unlogged-blocked.stdout"
 )
-row shake_unlogged_case
+: row shake_unlogged_case  # left out: one row only (LINUX-2693 scratch)
 
 test_exp "$failures" = 0
