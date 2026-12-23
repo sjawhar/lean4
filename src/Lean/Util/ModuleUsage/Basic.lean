@@ -581,11 +581,11 @@ inductive WholeCause where
   /-- The module-file pin: a reader that is no module file, or that `import all`s a module-system file, reads that
   file's entries whole. -/
   | moduleFilePin
-  /-- The read's key is switched off by the caller (`LAKE_USAGE_KEYS_OFF`, the gate's setting); a decision's cause, never
-  a record's. -/
+  /-- The read's key is switched off by the caller (`LAKE_USAGE_KEYS_OFF`, the gate's setting) and is not in the
+  release's default set; a decision's cause, never a record's. -/
   | keyOff
-  /-- The read's key is in the release's default set (`UsageKey.releaseDefaultOff`) and not switched off by the caller;
-  a decision's cause, never a record's. -/
+  /-- The read's key is in the release's default set (`UsageKey.releaseDefaultOff`); a decision's cause, never a
+  record's. -/
   | defaultOff
 
 /-- The stable name of a cause, as the `.usage` and the decision records write it. -/
