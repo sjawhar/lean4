@@ -933,6 +933,26 @@ def treeQueryLt (a b : Array UInt64) : Bool := Id.run do
     if a[i]! != b[i]! then return a[i]! < b[i]!
   return a.size < b.size
 
+/-- What the usage writer records of trie `trie` of the indexed extension `ext` from the recorder's rows `rows` of that
+trie's tree (`Lean.usageTreeQueries`, each `[tree, kind, words...]`): its queries (kinds `0` strict and `1` unification,
+each sorted), its root-bucket reads (kind `2`, sorted, each once), and the hashes of the names of the entries its
+retrievals returned (kind `3`, sorted, each once), which the writer's self-check reads (`treeUncovered`). -/
+def TreeQuerySet.ofRecorded (ext : Name) (trie : UInt64) (rows : Array (Array UInt64)) :
+    TreeQuerySet × Array UInt64 := Id.run do
+  let mut s : TreeQuerySet := { ext, trie }
+  let mut returned : Array UInt64 := #[]
+  for q in rows do
+    let kind : UInt64 := q[1]?.getD 0xff
+    if kind == 0 then s := { s with strict := s.strict.push (q.extract 2) }
+    else if kind == 1 then s := { s with unify := s.unify.push (q.extract 2) }
+    else if kind == 2 then
+      if let some c := q[2]? then s := { s with buckets := s.buckets.push c }
+    else if kind == 3 then
+      if let some n := q[2]? then returned := returned.push n
+  return ({ s with
+    strict := s.strict.qsort treeQueryLt, unify := s.unify.qsort treeQueryLt
+    buckets := s.buckets.qsort (· < ·) |>.eraseReps }, returned.qsort (· < ·) |>.eraseReps)
+
 /-- One step of the hash `treeVisitedNodes` names a key path's prefix by. -/
 @[inline] private def treePrefixMix (h k : UInt64) : UInt64 :=
   let h := (h ^^^ k) * 0x100000001b3
@@ -1124,13 +1144,14 @@ def treeSelectionDigest (idx : TreeQueryIndex) (ext : Name) (kind : TreeKind) (t
     (({} : Enc).digest sel |>.array rows fun e (k, q, ns) =>
       words (e.u8 k) q |>.array ns fun e (h, c, k) => e.u64 h |>.u8 c |>.u64 k).finish
 
-/-- The usage writer's self-check of the rule (`treeSelectedByQueries`) against what retrieval returned: the modules of
-`modules`, the closure's, that hold an entry of trie `trie` of `ext` named by a hash in `returned`
-(`Lean.noteTreeReturned`), for each such name of which the recorded queries select no closure entry of the trie. A
-returned entry the rule does not select means the record missed a query: the writer then records the extension whole
-and lists the miss (`uncovered`). Sorted, each module once. -/
-def treeUncovered (idx : TreeQueryIndex) (ext : Name) (kind : TreeKind) (trie : UInt64)
-    (modules : Array (Name × ImportReadDigests)) (returned : Array UInt64) : Array Name := Id.run do
+/-- The usage writer's self-check of the rule `rule` (the writer passes `treeSelectedByQueries`) against what retrieval
+returned: the modules of `modules`, the closure's, that hold an entry of trie `trie` of `ext` named by a hash in
+`returned` (`Lean.noteTreeReturned`), for each such name of which the recorded queries select no closure entry of the
+trie. A returned entry the rule does not select means the record missed a query: the writer then records the extension
+whole and lists the miss (`uncovered`). Sorted, each module once. -/
+def treeUncovered (rule : TreeQueryIndex → TreeKind → TreeEntry → Bool) (idx : TreeQueryIndex) (ext : Name)
+    (kind : TreeKind) (trie : UInt64) (modules : Array (Name × ImportReadDigests)) (returned : Array UInt64) :
+    Array Name := Id.run do
   if returned.isEmpty then return #[]
   let want : Std.HashSet UInt64 := returned.foldl (·.insert ·) {}
   -- per returned name: the modules whose entries of the trie have it, and whether one such entry is selected
@@ -1141,7 +1162,7 @@ def treeUncovered (idx : TreeQueryIndex) (ext : Name) (kind : TreeKind) (trie : 
       unless treeEntryIn kind trie e do continue
       for n in e.names do
         if want.contains n then
-          let sel := treeSelectedByQueries idx kind e
+          let sel := rule idx kind e
           seen := seen.alter n fun o =>
             let (ms, s) := o.getD (#[], false)
             some (if ms.contains m then ms else ms.push m, s || sel)
