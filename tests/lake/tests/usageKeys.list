@@ -169,6 +169,10 @@ grind usageCutoffTreeKeys tk_cov_grind_ext_other pair
 grind usageCutoffTreeKeys tk_cov_bvdecide_trace_hit control
 grind usageCutoffTreeKeys tk_cov_bvdecide_trace_other pair
 grind usageCutoffTreeKeys tk_cov_grind_trace_whole whole
+grind usageCutoffTreeKeys tk_cov_grind_field_callback whole
+grind usageCutoffTreeKeys tk_cov_bvcheck_hit control
+grind usageCutoffTreeKeys tk_cov_bvcheck_other pair
+grind usageCutoffTreeKeys tk_cov_grind_seq_whole whole
 simp usageCutoffRemovalControls tk_rr_keyed_off control
 inst usageCutoffRemovalControls tk_rr_bykey_off control
 simp usageCutoffRemovalControls tk_rr_erased_off control

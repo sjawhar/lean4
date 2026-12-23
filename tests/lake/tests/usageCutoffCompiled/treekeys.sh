@@ -1073,10 +1073,41 @@ tk_cov_define grind_ext_hit hit grind '∀ p q : PE, p.a = q.a → p.b = q.b →
   "$tk_cov_ext"
 tk_cov_define grind_ext_other other grind '∀ p q : PE, p.a = q.a → p.b = q.b → p = q' '' \
   'attribute [grind ext] PF.ext' "$tk_cov_ext"
-# `bv_decide?` (`BVDecide.evalBvTraceTactic`) reads grind's parameters by key and their norm simp set whole
-tk_cov_define bvdecide_trace_hit hit 'bv_decide?' '∀ x : BitVec 8, x &&& 0 = 0' '' \
-  '@[grind norm] theorem gR_norm (n : Nat) : gR n = n := by unfold gR; rfl' '' 'import Std.Tactic.BVDecide'
-tk_cov_define bvdecide_trace_other other 'bv_decide?' '∀ x : BitVec 8, x &&& 0 = 0' '' \
-  '@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl' '' 'import Std.Tactic.BVDecide'
-# `grind?` reads the grind set whole (`Elab.Tactic.mkGrindParams`, `byKey := false`)
+# `bv_decide?` and `bv_check` (`BVDecide.evalBvTraceTactic`, `evalBvCheckTactic`) read grind's parameters by key and
+# their norm simp set whole; the goal closes in their normalization, so `bv_check` reads no proof file
+tk_cov_bvnorm='@[grind norm] theorem gR_norm (n : Nat) : gR n = n := by unfold gR; rfl'
+tk_cov_bvother='@[grind =] theorem gR_eq (n : Nat) : gR n = n := by unfold gR; rfl'
+tk_cov_define bvdecide_trace_hit hit 'bv_decide?' '∀ x : BitVec 8, x &&& 0 = 0' '' "$tk_cov_bvnorm" '' \
+  'import Std.Tactic.BVDecide'
+tk_cov_define bvdecide_trace_other other 'bv_decide?' '∀ x : BitVec 8, x &&& 0 = 0' '' "$tk_cov_bvother" '' \
+  'import Std.Tactic.BVDecide'
+tk_cov_define bvcheck_hit hit 'bv_check "B.lrat"' '∀ x : BitVec 8, x &&& 0 = 0' '' "$tk_cov_bvnorm" '' \
+  'import Std.Tactic.BVDecide'
+tk_cov_define bvcheck_other other 'bv_check "B.lrat"' '∀ x : BitVec 8, x &&& 0 = 0' '' "$tk_cov_bvother" '' \
+  'import Std.Tactic.BVDecide'
+# `grind?` and a grind tactic sequence (`grind => ...`, whose `Elab.Tactic.Grind.Context.params` hand the state on) read
+# the grind set whole (`Elab.Tactic.mkGrindParams`, `mkGrindParamsCore` with `byKey := false`)
 tk_cov_define grind_trace_whole whole 'grind?' '(1 : Nat) + 1 = 2' '' "$tk_cov_grindK"
+tk_cov_define grind_seq_whole whole 'grind => finish' '(1 : Nat) + 1 = 2' '' "$tk_cov_grindK"
+# grind's `field` routes (`Grind.getExtensions`, `Grind.Context.extensions`) hand on grind's running state; code outside
+# the toolchain reaches them only as a callback grind runs, here a propagator that `P`, which B imports, registers as
+# it initializes: that registration makes every key of B's compile whole (cause library-callback), so a grind theorem Z
+# adds under a symbol B never meets compiles B
+tk_cov_grind_field_callback_s0() {
+  rd_package; tk_a; tk_z ''
+  cat > T/P.lean <<'EOF'
+import Lean
+import T.A
+open Lean Meta Grind
+def myProp : Propagator := fun _ => do
+  let n := (← getExtensions).size + (← readThe Grind.Context).extensions.size
+  if n == 0 then throwError "no grind state"
+initialize registerBuiltinUpwardPropagator ``gP myProp
+EOF
+  tk_b grind 'gP 3 = 3' 'import T.P'
+}
+tk_cov_grind_field_callback_s1() { tk_z "$tk_cov_grindK"; }
+tk_cov_grind_field_callback_c_check() {
+  tk_reason; rd_built || return 1
+  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = library-callback ]
+}
