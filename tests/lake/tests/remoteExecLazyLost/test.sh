@@ -379,10 +379,10 @@ PY
 }
 # probe_answers LABEL: the hash actions past the action cache of build LABEL, with their answers
 probe_answers() { hash_answers "$1" | grep -F '!' || true; }
-# unread_fetches LABEL: the outputs of T.B that build LABEL materialized, other than its `.olean`, which its usage key
-# binds, and the records that a service compile fetches on their own (`Module.fetchRemoteRecords`)
+# unread_fetches LABEL: the outputs of T.B that build LABEL materialized, other than its `.olean`, which a cutoff
+# decision reads; a held service compile fetches no record, since its hash action carries them
 unread_fetches() {
-  materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.(olean|service-reads\.json|usekey\.part|usekey\.views)$' || true
+  materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.olean$' || true
 }
 
 # L-12: a replay whose answer has other digests than the record rejects the record. Once a run answers with the record
@@ -400,7 +400,7 @@ reproduced_case() (
   remote_build reproduced-run "$tree" T.B
   test_cmd_eq T.B module_runs reproduced-run
   test_cmd_eq $'T.B:hashes ok\nT.B:hashes! ok' hash_answers reproduced-run
-  test_cmd_eq '' materialized_outputs reproduced-run
+  test_cmd_eq '' materialized reproduced-run
   test_cmd_eq '' find "$tree/$OUT" -name 'B.trace.remote-rejected-*'
   remote_build reproduced-replay "$tree" T.B
   test_cmd_eq '' lazy_check runs "$W/reproduced-replay.requests" LeanModule
@@ -800,5 +800,57 @@ shake_unlogged_case() (
   no_match_text 'No edits required.' "$W/shake-unlogged-blocked.stdout"
 )
 row shake_unlogged_case
+
+# make_shake_pair TREE: make_shake_root's tree whose ShakeRoot imports ShakeRoot.A, both module-system files
+make_shake_pair() {
+  make_shake_root "$1"
+  mkdir -p "$1/ShakeRoot"
+  cat > "$1/ShakeRoot/A.lean" <<'LEAN'
+module
+/-! A module-system import of ShakeRoot. -/
+public def a : Nat := 1
+LEAN
+  cat > "$1/ShakeRoot.lean" <<'LEAN'
+module
+import ShakeRoot.A
+/-! A module-system default target that uses its import's `a`. -/
+public def root : Nat := a
+LEAN
+}
+
+# L-11: with the usage cutoff on, plain `lake shake`'s check of the default targets (`--no-build`) runs ShakeRoot's
+# cutoff decision once ShakeRoot.A was compiled again after a private edit, which ShakeRoot does not use. The decision
+# keeps ShakeRoot, sends no `run`, and fetches ShakeRoot's `.olean`, which the keep and Shake read.
+shake_keep_case() (
+  export LAKE_REMOTE_EXEC_FALLBACK=local LAKE_USAGE_CUTOFF=1
+  tree="$W/shake-keep"
+  make_shake_pair "$tree"
+  export LAKE_CACHE_DIR="$W/shake-keep-cache"
+  remote_build shake-keep-seed "$tree" ShakeRoot:elabArts
+  printf '\ndef unused : Nat := 0\n' >> "$tree/ShakeRoot/A.lean"
+  remote_build shake-keep-a "$tree" ShakeRoot.A
+  service_at shake-keep "$tree" shake ShakeRoot
+  test_cmd_eq '' requests shake-keep run
+  test_cmd_eq "$(remote_digest "$tree" ShakeRoot olean)" file_digest "$tree/.lake/build/lib/lean/ShakeRoot.olean"
+  match_pat '^kept ShakeRoot$' <(logged_results shake-keep)
+)
+
+# Its pair: ShakeRoot's read record is not known (FAKE_READS_TARGET=ShakeRoot:missing on its compile), so its decision
+# stops before it fetches anything; the check sends no `run`, fetches no `.olean` of ShakeRoot, and Shake does not run.
+shake_unknown_case() (
+  export LAKE_REMOTE_EXEC_FALLBACK=local LAKE_USAGE_CUTOFF=1
+  tree="$W/shake-unknown"
+  make_shake_pair "$tree"
+  export LAKE_CACHE_DIR="$W/shake-unknown-cache"
+  FAKE_READS_TARGET=ShakeRoot:missing remote_build shake-unknown-seed "$tree" ShakeRoot:elabArts
+  match_text '"known":false' "$tree/.lake/build/lib/lean/ShakeRoot.reads.json"
+  printf '\ndef unused : Nat := 0\n' >> "$tree/ShakeRoot/A.lean"
+  remote_build shake-unknown-a "$tree" ShakeRoot.A
+  status_is nonzero service_at shake-unknown "$tree" shake ShakeRoot
+  test_cmd_eq '' requests shake-unknown run
+  test_exp ! -e "$tree/.lake/build/lib/lean/ShakeRoot.olean"
+)
+row shake_keep_case
+row shake_unknown_case
 
 test_exp "$failures" = 0

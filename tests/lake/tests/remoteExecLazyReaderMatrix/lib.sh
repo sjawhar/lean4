@@ -44,7 +44,8 @@ cell_variants() {
     build-file-nobuild) if [ "$2" = F16 ]; then echo c1:rst.lost.lac-t.pac-u; fi; return ;;
   esac
   case $2 in
-    F0 | F1 | F3 | F5 | F7 | F8 | F10 | F12) echo c0 c1 ;;
+    F0 | F1 | F3 | F5 | F8 | F10 | F12) echo c0 c1 ;;
+    F7) echo c0 c1; if [ "$cmd" = env ]; then echo c1:keep; fi ;;
     F9)
       case $cmd in
         *-nobuild) echo c0 c1 ;;
@@ -106,12 +107,12 @@ cell_fixture() {
 }
 
 # start_var FAULT VARIANT: the variant of the start that a cell copies. F4's, F9's and F11's variants change only the
-# command and the builds after it, except F11's `cache`, whose start writes the Lake cache; F16's `changedentry` changes
-# only the cache entry before the recovery.
+# command and the builds after it, except F11's `cache`, whose start writes the Lake cache; F7's `keep` and F16's
+# `changedentry` change only the builds after the command.
 start_var() {
   case $1:$2 in
     F11:cache) echo cache ;;
-    F4:* | F9:* | F11:*) echo '' ;;
+    F4:* | F9:* | F11:* | F7:keep) echo '' ;;
     *) echo "${2%.changedentry}" ;;
   esac
 }
@@ -546,6 +547,13 @@ keep_build() {
 # keeps_b LABEL: the build LABEL kept T.B (its LAKE_REMOTE_EXEC_LOG) and sent no run of T.B
 keeps_b() { match_text 'kept T.B' <(remote_results "$1") && [ -z "$(module_runs "$1" T.B)" ]; }
 
+# compiles_b LABEL: the build LABEL succeeded, asked for T.B's `.olean` (its decision's fetch), kept no T.B and sent
+# exactly one run of T.B
+compiles_b() {
+  [ "$(cat "$W/$1.status")" = 0 ] && match_text 'lib/lean/T/B.olean' <(materialized "$1") &&
+    ! match_text 'kept T.B' <(remote_results "$1") && [ "$(module_runs "$1" T.B)" = T.B ]
+}
+
 # mock_mark FILE: the size of F14's mock shared cache's log (`SERVER_LOG`) in FILE; mock_window FILE DEST: the requests
 # that the log got since that mark, in DEST. F14's cells run one at a time, so that a window holds the requests of one
 # command.
@@ -902,8 +910,8 @@ assert_command() {
   done
 }
 
-# assert_builds: (d), the build of F12 and F18 with the edit kept, and the recovery of F5, F15, F16 and F17. A `*-off`
-# row, a build with the setting off, is judged by its record at c180a1e4 alone. F14's plain shake and
+# assert_builds: (d), the build of F12, F18 and F7's `keep` with the edit kept, and the recovery of F5, F15, F16 and F17.
+# A `*-off` row, a build with the setting off, is judged by its record at c180a1e4 alone. F14's plain shake and
 # `setup-file-nobuild`, whose commands run outside reader mode and restore T.A from the mock as the setting off's do, are
 # judged against the setting off's builds after that command.
 assert_builds() {
@@ -927,6 +935,13 @@ assert_builds() {
         check "(d) the build with the edit kept ($lb) keeps T.B with no run of T.B" keeps_b "$lb"
       done
     fi
+  fi
+  # F7's `keep`: the edit of T/A.lean kept, so that T.B's key still binds its local inputs and T.B's usage cutoff
+  # decision fetches its lost `.olean`; the fetch fails, and T.B compiles
+  if [ "$fault:$var" = F7:keep ]; then
+    keep_build "$L/keep" "$C/on" "$C/keep" 1
+    check "(d) the build with the edit kept fetches T.B's lost .olean for T.B's decision, then compiles T.B once" \
+      compiles_b "$L/keep"
   fi
   revert_sources "$C/on"
   after_builds "$L/on" "$tree"

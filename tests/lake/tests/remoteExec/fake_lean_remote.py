@@ -93,10 +93,10 @@ Knobs, all through the environment:
   FAKE_READS_TARGET   `TARGET:missing` or `TARGET:v99`: that target's result leaves out the compile's read record
                       (the output `reads.json`), or names in its place the compile's own record with its `version`
                       changed to 99, whose blob is in the CAS, as a bridge that drops `--reads` or a record of
-                      another format (only its version tells it apart); `TARGET:forged`: the result keeps the
-                      record's digest, and a materialize of it on this connection writes the same record with no
-                      observation, as a service that returns other bytes than its digest names; the action cache
-                      keeps the original result
+                      another format (only its version tells it apart); `TARGET:forged`: the answer of the target's
+                      `LakeHash` run (`TARGET:hashes`) carries in its line `records/reads` the record with no
+                      observation, as a service that returns other bytes than the record's digest names;
+                      `TARGET:dropped`: that answer leaves out the line; the action cache keeps the original result
   FAKE_DROP_ONCE      digests, space-separated: the first `run` that gives one of them as an input by digest
                       answers as if the CAS lacked it, once per digest (the marker
                       `<FAKE_CAS>.dropped-<hash>` records it), as a service that lost blobs
@@ -122,6 +122,10 @@ Knobs, all through the environment:
   FAKE_MATERIALIZE_UNCHECKED `1`: a `materialize` writes the store's blob as it is, without checking it
                       against the digest it was asked for, as a bridge whose store returns corrupt bytes
   FAKE_HASH_SHORT     `1`: drop the last stdout line from `LakeHash` answers, without changing the cache
+  FAKE_HASH_PLANT     `TARGET:EXT`: the answer of TARGET's `LakeHash` run (`TARGET:hashes`) carries in place of
+                      the line of the record EXT (`records/EXT`) its bytes with the first line's JSON printed with
+                      spaces after `,` and `:`, which parse to the same value, and in place of the hash of the
+                      output EXT (`<lib or ir path>.EXT`) that hash plus one, without changing the cache
   FAKE_WRONG_OUTPUT_DIGEST `TARGET:KIND`: report a wrong digest for that target's successful output
                       with extension `KIND`, but materialize its original bytes on this connection
   FAKE_SLEEP_MS       sleep this long in every `run`, standing in for the service's latency
@@ -180,7 +184,6 @@ _inflight = 0
 _max_inflight = 0
 _gone = threading.Event()  # end of input: the client is gone
 _wrong_output_digests = {}  # reported digest -> original digest, only for the opt-in fixture
-_forged_reads = {}  # a read record's digest -> the digest of the forged bytes a materialize writes (FAKE_READS_TARGET)
 _inline_source_path = False  # this connection's `hello` answered `inlineSourcePath: true`
 
 
@@ -325,22 +328,9 @@ def tamper_reads(res, target):
     """`res` as FAKE_READS_TARGET changes it for `target` (see the top); the action cache keeps the original."""
     reads_target, _, mode = (os.environ.get("FAKE_READS_TARGET") or "").rpartition(":")
     if not reads_target or reads_target != target or not res.get("outputs"): return res
+    # These change only the target's `LakeHash` answer (`tamper_hash_answer`)
+    if mode in ("forged", "dropped"): return res
     own = [o for o in res["outputs"] if o["rel"] == "reads.json"]
-    if mode == "forged":
-        # The answer keeps the record's digest, and a materialize of it writes other bytes: the same record with no
-        # observation, which a client that parses unchecked bytes would key
-        if own:
-            rec = json.load(open(blob_path(own[0]["digest"])))
-            rec["reads"] = []
-            fd, tmp = tempfile.mkstemp(prefix="fake-reads-")
-            try:
-                with os.fdopen(fd, "wb") as f: f.write(json.dumps(rec).encode())
-                forged = put(tmp)
-            finally:
-                os.remove(tmp)
-            with _lock:
-                _forged_reads[own[0]["digest"]] = forged
-        return res
     outs = [o for o in res["outputs"] if o["rel"] != "reads.json"]
     if mode == "v99":
         rec = json.load(open(blob_path(own[0]["digest"]))) if own else {"reads": []}
@@ -352,6 +342,37 @@ def tamper_reads(res, target):
         finally:
             os.remove(tmp)
     return dict(res, outputs=outs)
+
+
+def tamper_hash_answer(res, target):
+    """`res`, the answer of the `LakeHash` run `target` (`<module>:hashes`), as FAKE_READS_TARGET's `forged` and
+    `dropped` and FAKE_HASH_PLANT change it (see the top); the action cache keeps the original."""
+    module = target.removesuffix(":hashes")
+    reads_target, _, mode = (os.environ.get("FAKE_READS_TARGET") or "").rpartition(":")
+    plant_target, _, plant = (os.environ.get("FAKE_HASH_PLANT") or "").rpartition(":")
+    reads = reads_target == module and mode in ("forged", "dropped")
+    planted = bool(plant_target) and plant_target == module
+    if not (reads or planted): return res
+    lines = []
+    for line in res["stdout"].splitlines():
+        rel, _, value = line.partition("\t")
+        if reads and rel == "records/reads":
+            if mode == "dropped": continue
+            # The same record with no observation, which a client that parses unchecked bytes would key
+            rec = json.loads(bytes.fromhex(value))
+            rec["reads"] = []
+            value = json.dumps(rec).encode().hex()
+        elif planted and rel == f"records/{plant}":
+            first, sep, rest = bytes.fromhex(value).partition(b"\n")
+            value = (json.dumps(json.loads(first), separators=(", ", ": ")).encode() + sep + rest).hex()
+        elif planted and not rel.startswith("records/") and rel.endswith(f".{plant}"):
+            value = str((int(value) + 1) % 2 ** 64)
+        lines.append(f"{rel}\t{value}\n")
+    out = "".join(lines).encode()
+    res = dict(res, stdout=out.decode())
+    res.pop("stdoutDigest", None)
+    res.update(stream_digests(out, b""))
+    return res
 
 
 def wait_at_barrier(kind, mark, release, target):
@@ -539,6 +560,7 @@ def run(p, skip_cache):
         if named("FAKE_EXTRA_OUTPUT_TARGET", target): res = dict(res, outputs=(res["outputs"] or []) + [undeclared()])
         if named("FAKE_MALFORMED_TARGET", target): res = dict(res, exitCode=str(res["exitCode"]))
         res = tamper_reads(res, target)
+        if p.get("mnemonic") == "LakeHash": res = tamper_hash_answer(res, target)
         if p.get("mnemonic") == "LakeHash" and os.environ.get("FAKE_HASH_SHORT") == "1":
             out = "".join(res["stdout"].splitlines(keepends=True)[:-1]).encode()
             res = dict(res, stdout=out.decode())
@@ -708,16 +730,6 @@ def materialize(p):
         if WRONG_OUTPUT_TARGET:
             with _lock:
                 digest = _wrong_output_digests.get(digest, digest)
-        with _lock:
-            forged = _forged_reads.get(digest)
-        if forged:
-            # Other bytes than the digest names, written unchecked
-            os.makedirs(os.path.dirname(f["path"]), exist_ok=True)
-            tmp = tmp_name(f["path"])
-            shutil.copyfile(blob_path(forged), tmp)
-            os.chmod(tmp, 0o444); os.replace(tmp, f["path"])
-            written += 1; nbytes += int(forged.split("/")[1])
-            continue
         src = blob_path(digest)
         if os.path.exists(f["path"]) and file_digest(f["path"]) == digest:
             present += 1; continue

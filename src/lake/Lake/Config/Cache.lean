@@ -449,6 +449,18 @@ public def getArtifact (cache : Cache) (descr : ArtifactDescr) : EIO String Arti
 @[inline] public def outputsFile (cache : Cache) (scope : String) (inputHash : Hash) : FilePath  :=
   cache.outputsDir / scope / s!"{inputHash}.json"
 
+/-- The directory of the notes of wrong Lake hashes (`wrongHashFile`). -/
+@[inline] public def wrongHashDir (cache : Cache) : FilePath :=
+  cache.dir / "wrong-hashes"
+
+/--
+The note that a fetch found the bytes of the build service's blob `digest` not to have the Lake hash `hash` that a
+descriptor gave them (`Lake.noteWrongHash`). A mapping, a usage-index entry or a trace that gives that blob this hash
+describes other bytes, and no build that reads the cache takes it (`Lake.isWrongHash`).
+-/
+@[inline] public def wrongHashFile (cache : Cache) (digest : RemoteExec.Digest) (hash : Hash) : FilePath :=
+  cache.wrongHashDir / s!"{digest.hash}-{digest.size}-{hash}"
+
 /-- The data of the input-to-output mapping stored in `file`, if any can be read. -/
 def readOutputsData? (file : FilePath) : BaseIO (Option Json) := do
   let .ok contents ← (IO.FS.readFile file).toBaseIO | return none

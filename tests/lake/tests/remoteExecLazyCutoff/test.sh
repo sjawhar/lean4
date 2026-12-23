@@ -19,7 +19,7 @@ unused_edit "$W/removed"
 remote_build rebuilt-a "$W/removed" T.A
 match_text 'executed T.A' <(remote_results rebuilt-a)
 cutoff_outputs "$W/removed" T.A
-rm "$W/removed/$OUT/A.olean"
+rm -f "$W/removed/$OUT/A.olean"
 remote_build keep-after-fetch "$W/removed" -v T.C
 match_text lib/lean/T/A.olean <(materialized keep-after-fetch)
 no_match_pat '^T\.(A|B)!?$' <(module_runs keep-after-fetch)
@@ -73,8 +73,9 @@ files_match "$W/modsys-0" "$W/modsys-1" "${module_imports[@]}"
 
 # K-6: a cutoff-off build leaves T.A's and T.B's outputs held, with no `.olean` here. After an edit of T.A both compile
 # again with the cutoff on and the keep off, so that no decision fetches a held `.olean` first. Their traces describe
-# outputs, so they had outputs from before: their importer views come with their outputs into their packs. T.C had no
-# outputs before: it leaves its views with the service, and its pack names them by their digest.
+# outputs, so they had outputs from before: their importer views come with their outputs, in the answers of their hash
+# actions, into their packs, with the bytes of the service's blob. T.C had no outputs before: it leaves its views with
+# the service, and its pack names them by their digest.
 (
   export FAKE_CAS="$W/prior-cas"
   new_chain prior
@@ -85,12 +86,17 @@ files_match "$W/modsys-0" "$W/modsys-1" "${module_imports[@]}"
   unused_edit "$tree"
   LAKE_USAGE_CUTOFF_KEEP=0 remote_build prior-edit "$tree" T.C
   test_cmd_eq $'executed T.A\nexecuted T.B\nexecuted T.C' remote_results prior-edit executed
+  no_match_text usekey.views <(materialized prior-edit)
+  test_cmd lazy_check carries "$W/prior-edit.requests" "$tree" T.A T.B T.C
   for mod in A B; do
-    match_text "lib/lean/T/$mod.usekey.views" <(materialized prior-edit)
+    match_text records/usekey.views <(lazy_check hash-inputs "$W/prior-edit.requests" "T.$mod")
     test_cmd usepack_has "$tree/$OUT/$mod.usepack" w
     test_cmd_fails usepack_ref "$tree/$OUT/$mod.usepack" w
+    views=$(remote_digest "$tree" "T.$mod" usekey.views)
+    usepack_part "$tree/$OUT/$mod.usepack" w > "$W/prior-$mod.views"
+    test_cmd cmp "$W/prior-$mod.views" "$FAKE_CAS/${views%%/*}"
   done
-  no_match_text lib/lean/T/C.usekey.views <(materialized prior-edit)
+  no_match_text records/usekey.views <(lazy_check hash-inputs "$W/prior-edit.requests" T.C)
   test_cmd_eq "$(remote_digest "$tree" T.C usekey.views)" usepack_ref "$tree/$OUT/C.usepack" w
 )
 
