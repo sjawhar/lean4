@@ -9,7 +9,8 @@ source ../common.sh
 
 mkdir -p work && cd work
 export LAKE_CACHE_DIR="$PWD/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
-# The gates are under /tmp, which no compile's read record holds, so that they are not inputs of `P.Slow`
+# Lake does not hand `P.Slow` the gates, so its check of a gate leaves it with no key and it compiles in
+# every tree; `P.X`, whose outputs the test checks, reads no gate and keeps its key
 GATES=$(mktemp -d /tmp/lake-buildSourceEdit-XXXXXX)
 trap 'rm -rf "$GATES"' EXIT
 GO="$GATES/go"

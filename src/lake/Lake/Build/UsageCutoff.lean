@@ -3342,7 +3342,7 @@ def usekeyBytes (closure : ModuleUsage.Digest) (extra : Array Json) (flat : Bool
 /--
 Makes the module's `.usekey` from `part?`, the bytes of the part of it that its compile wrote (`UsekeyPart`,
 `--usekey`), and returns its bytes, which the caller packs with the `.usage` and the `.resolved` (`Lake.UsagePack`,
-`Module.packUsageRecords`): the bytes of a key made from the `.usage` (`usekeyVersion` 27), without reading the
+`Module.packUsageRecords`): the bytes of a key made from the `.usage` (`usekeyVersion` 28), without reading the
 `.usage`. From the part: the digest of the `.usage` bytes, the hashes of the `.olean` (and, for a `module` file, of
 its `.olean.server` and `.olean.private`), the pinned modules of the closure, whether the closure is checked row by row
 (`flat`), the views of the `.usage` importers read, and for each `extra` module the `moduleDigest` the compile imported.
