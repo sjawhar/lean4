@@ -270,26 +270,40 @@ expect_runs 0 -
 T="$W/kept"
 make_tree "$T"
 export LAKE_CACHE_DIR="$W/kept.cache"
-kept_a() {
-  printf '/-! The module that `T.B` imports. -/\ndef s : String := "aaaa"\ndef a : Nat := %s\n' "$1" > "$T/T/A.lean"
+# kept_checker_present TREE: whether this Lake has the kept-module checker (`LAKE_KEPT_CHECKER`). A Lake with it refuses
+# the variable without the usage cutoff before it builds anything ("LAKE_KEPT_CHECKER needs the usage cutoff"); a Lake
+# without it (the speed line removed it in 450af600) ignores the variable
+kept_checker_present() {
+  local out
+  out=$(cd "$1" && env -u LAKE_REMOTE_EXEC LAKE_KEPT_CHECKER=/bin/false LAKE_USAGE_CUTOFF=0 "$LAKE" build --no-build 2>&1) ||
+    true
+  case $out in *'LAKE_KEPT_CHECKER needs the usage cutoff'*) return 0 ;; *) return 1 ;; esac
 }
-kept_a '1 - 1'
-printf 'import T.A\n/-! A proof that holds again after a change to `a`. -/\ntheorem b : a = 0 := rfl\n' > "$T/T/B.lean"
-LAKE_USAGE_CUTOFF=1 build kept-seed "$T"
-kept_a '2 - 2'
-(
-  unset LAKE_REMOTE_EXEC
-  LAKE_USAGE_CUTOFF=1 LAKE_KEPT_CHECKER="$HERE/../keptCheck/stub.sh" STUB_LOG="$W/kept-stub.log" \
-    build kept-checked "$T" -v
-)
-match_text 'Checked T.B' "$W/kept-checked.out"
-test_cmd grep -q '"kf"' "$T/$OUT/B.trace"
-LAKE_USAGE_CUTOFF=1 observe kept
-not_stamp T.B
-test_exp "$OBS_EXIT" = 0
-LAKE_USAGE_CUTOFF=1 observe kept-again
-not_stamp T.B
-test_exp "$OBS_EXIT" = 0
+if ! kept_checker_present "$T"; then
+  echo "SKIP remoteExecStampSound kept: this Lake has no kept-module checker (removed by 450af600);" \
+    "usageCutoffEvalCompiles covers the module the check kept, which now compiles"
+else
+  kept_a() {
+    printf '/-! The module that `T.B` imports. -/\ndef s : String := "aaaa"\ndef a : Nat := %s\n' "$1" > "$T/T/A.lean"
+  }
+  kept_a '1 - 1'
+  printf 'import T.A\n/-! A proof that holds again after a change to `a`. -/\ntheorem b : a = 0 := rfl\n' > "$T/T/B.lean"
+  LAKE_USAGE_CUTOFF=1 build kept-seed "$T"
+  kept_a '2 - 2'
+  (
+    unset LAKE_REMOTE_EXEC
+    LAKE_USAGE_CUTOFF=1 LAKE_KEPT_CHECKER="$HERE/../keptCheck/stub.sh" STUB_LOG="$W/kept-stub.log" \
+      build kept-checked "$T" -v
+  )
+  match_text 'Checked T.B' "$W/kept-checked.out"
+  test_cmd grep -q '"kf"' "$T/$OUT/B.trace"
+  LAKE_USAGE_CUTOFF=1 observe kept
+  not_stamp T.B
+  test_exp "$OBS_EXIT" = 0
+  LAKE_USAGE_CUTOFF=1 observe kept-again
+  not_stamp T.B
+  test_exp "$OBS_EXIT" = 0
+fi
 
 # rewrite_olean NAME VARIANT: T.A's `.olean` in $T holds the bytes of the `.olean` VARIANT, written in place (the cache's
 # entry, the same file, changes with it): its inode, links, size and modification time stay
@@ -348,20 +362,55 @@ inplace() {
 
 # `.olean` bytes changed in place, with its size and modification time kept: the write moves its status-change time, so
 # Lake reads the file again, finds other bytes than its trace's, and never replays or adopts them (Verification v44's
-# betweenown row): the cache entry the file is a link of leaves the cache, and `T.A` comes from the service's action
-# cache, with its own bytes, whatever its `.hash` file holds (with none, the outputs are still checked against the
-# stamp: `Module.dropRewrittenOutputs`); `T.B`, whose import has its hash again, replays. The build after it, with no
-# change, runs nothing: a stamp recorded with a `.hash` file that does not hold the trace's hash would show there
+# betweenown row): the cache entry the file is a link of leaves the cache, and `T.A`'s `.olean` is fetched from the
+# service by the digest of `T.A`'s record, with its own bytes and no run (LINUX-2693: #28's replay of a record whose
+# output is not here, `Module.fetchRecordedOutputs?`), whatever its `.hash` file holds (with none, the outputs are still
+# checked against the stamp: `Module.dropRewrittenOutputs`); `T.B`, whose import has its hash again, replays. The build
+# after it, with no change, runs nothing: a stamp recorded with a `.hash` file that does not hold the trace's hash would
+# show there
 # repaired NAME: T.A's `.olean` in $T holds its bytes from before case NAME rewrote it
 repaired() { test_cmd cmp "$W/$1.orig.olean" "$T/$OUT/A.olean"; }
+# rewrite_found NAME: build NAME found that T.A's `.olean` in $T does not hold the bytes its trace records, and took its
+# cache entry, which the file is a link of, out of the cache
+rewrite_found() {
+  local msg="T.A: its output '$T/$OUT/A.olean' does not hold the bytes its trace records;"
+  match_text "$msg its cache entry, which it is a link of: moved it to" "$W/$1.out"
+}
+# fetched_by_record NAME [only]: build NAME fetched T.A's `.olean` from the service by the digest of T.A's record, which
+# the file then holds, and sent no run of T.A; with `only`, that file is all that the build's `materialize` requests
+# fetched
+fetched_by_record() {
+  "$PYTHON" - "$W/$1.requests" "$T/$OUT/A.trace" "$T/$OUT/A.olean" "${2:-}" <<'PY'
+import hashlib, json, sys
+log, trace, olean, only = sys.argv[1:]
+want = json.load(open(trace))['remote']['outputs']['olean']['digest']
+rows = [json.loads(l) for l in open(log) if l.strip()]
+files = [(f['path'].split('/.lake/build/', 1)[-1], f['digest']) for r in rows if r.get('method') == 'materialize'
+         for f in r['params']['files']]
+runs = [r['params']['target'] for r in rows if r.get('method') == 'run']
+data = open(olean, 'rb').read()
+assert ('lib/lean/T/A.olean', want) in files and 'T.A' not in runs, (files, runs, want)
+assert not only or files == [('lib/lean/T/A.olean', want)], (files, want)
+assert f'{hashlib.sha256(data).hexdigest()}/{len(data)}' == want, (want, olean)
+print('FETCHED BY RECORD', want)
+PY
+}
+# rewrite_fetched NAME: build NAME took T.A's rewritten `.olean` and its cache entry out (`rewrite_found`), did not take
+# T.A by its stamp, and fetched only T.A's `.olean` by its record's digest (`fetched_by_record`)
+rewrite_fetched() {
+  rewrite_found "$1"
+  not_stamp T.A
+  test_cmd fetched_by_record "$1" only
+}
 # With neither `T.A`'s record nor its `.hash` file (`missing-entry`), the entry's stored stat is all Lake has, and a
 # rewrite through its link that keeps size and modification time passes it: Verification v50's boundary 3(ii). `T.A`
 # replays, and `T.B`'s request promotes it (`Module.serviceFor`): its outputs as handed are not those of its record.
 # The promotion restores `T.A` from the Lake cache entry under the key of a compile of its handed inputs when there is
 # one (`Module.restorePromoted?`), by a link of the rewritten entry, so the file keeps the rewritten bytes for that
-# build and the next build repairs it (`runs=T.B`); when there is none, `T.A` runs on the service, whose action cache
-# holds it, and the service's bytes are materialized over the file in this build (`runs=T.A,T.B`). Either way `T.B`
-# runs on the service with `T.A`'s `.olean` handed by the digest of `T.A`'s record, not the file's bytes
+# build and the next build repairs it, as above (`runs=T.B`, then a fetch by the record's digest); when there is none,
+# `T.A` runs on the service, whose action cache holds it, and the service's bytes are materialized over the file in this
+# build (`runs=T.A,T.B`). Either way `T.B` runs on the service with `T.A`'s `.olean` handed by the digest of `T.A`'s
+# record, not the file's bytes
 # handed_by_record NAME: in build NAME, T.B's run hands T.A's `.olean` by the digest T.A's line records
 handed_by_record() {
   "$PYTHON" - "$W/$1.jsonl" "$W/$1.requests.actions" <<'PY'
@@ -383,7 +432,8 @@ for branch in stamp entry; do
         expect_line 'exit=0 runs=T.B results=T.A:local-cache,T.B:cached'
         test_cmd cmp "$VARIANT_OLEAN" "$T/$OUT/A.olean"
         observe "inplace-$how-$branch-again"
-        expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
+        expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
+        rewrite_fetched "inplace-$how-$branch-again"
       else
         expect_line 'exit=0 runs=T.A,T.B results=T.A:local-cache,T.B:cached'
         observe "inplace-$how-$branch-again"
@@ -392,7 +442,8 @@ for branch in stamp entry; do
       repaired "inplace-$how-$branch"
       continue
     fi
-    expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
+    expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
+    rewrite_fetched "inplace-$how-$branch"
     repaired "inplace-$how-$branch"
     observe "inplace-$how-$branch-again"
     expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
@@ -403,11 +454,14 @@ done
 # of the two Lakes. The cutoff's `.olean` has another size, so these cases write a variant compiled with the cutoff on
 make_variant variant-usage LAKE_USAGE_CUTOFF=1
 LAKE_USAGE_CUTOFF=1 inplace inplace-intact-stamp-usage intact stamp "$W/variant-usage.olean"
-expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
+expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
+rewrite_fetched inplace-intact-stamp-usage
 repaired inplace-intact-stamp-usage
 for how in missing other; do
   LAKE_USAGE_CUTOFF=1 inplace "inplace-$how-stamp-usage" "$how" stamp "$W/variant-usage.olean"
   test_exp "$OBS_EXIT" = 0
+  rewrite_found "inplace-$how-stamp-usage"
+  test_cmd fetched_by_record "inplace-$how-stamp-usage"
   repaired "inplace-$how-stamp-usage"
   LAKE_USAGE_CUTOFF=1 observe "inplace-$how-stamp-usage-again"
   test_exp "$OBS_EXIT" = 0
