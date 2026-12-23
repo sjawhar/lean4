@@ -665,9 +665,9 @@ the raw accessors of extension state, which the usage machinery and the precise 
 def unrecordedSeeds : List (Name × Name × String) := [
   (`Lean.Util.ModuleUsage.Basic, `Lean.ModuleUsage.objDigest,
     "the digest of any value, imported data no public function hands out included (SealedData), with no record: a \
-    native over `@& α`, whose type names no sealed type, ModuleUsage/Basic.lean:226-227"),
+    native over `@& α`, whose type names no sealed type, ModuleUsage/Basic.lean:227-228"),
   (`Lean.Util.ModuleUsage.Basic, `Lean.ModuleUsage.objDigests,
-    "objDigest of each element of an array, with no record, ModuleUsage/Basic.lean:235-236"),
+    "objDigest of each element of an array, with no record, ModuleUsage/Basic.lean:236-237"),
   (`Lean.Environment, `Lean.EnvExtension.getStateRaw,
     "an extension's state, imported data included, with no noteUsageState, Environment.lean:2121-2123"),
   (`Lean.Environment, `Lean.EnvExtension.getStateRawUnsafe, "getStateRaw's implementation, Environment.lean:2056"),
