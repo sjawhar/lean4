@@ -26,18 +26,31 @@ compile whose messages the trace replays read what its usage record says; A's me
 would be kept although a fresh build prints `Bool`. Result: GAP when that build exited 0, did not compile `T.N` and
 printed another type than the fresh build; NO GAP when it printed the fresh build's type; INVALID when a step failed.
 Neither the interposer nor this script writes any output or record of a build.
+
+With MODULE_FIXTURES=1 (the sibling test `compilePublishModules`), every Lean file of `dep` is a `module` file
+(`usageCutoffCompiled/modulize.py`), so that the builds decide under the module-file cutoff. Cases are the arguments,
+else `CASES`, else every case.
 """
-import json, os, re, shlex, subprocess, sys, tempfile, time
+import importlib.util, json, os, re, shlex, subprocess, sys, tempfile, time
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
 ROOT = Path(tempfile.mkdtemp(prefix="work-", dir=Path.cwd()))
 LAKE = shlex.split(os.environ.get("LAKE", "lake"))
 GATE_LIB = str(Path("stall-compile.so").resolve())
+MODULES = os.environ.get("MODULE_FIXTURES") == "1"
 ENV = os.environ.copy()
-for k in ["LAKE_REMOTE_EXEC", "LAKE_REMOTE_CACHE", "LD_PRELOAD", "COMPILE_GATE", "LAKE_LEAN_ENV"]:
+for k in ["LAKE_REMOTE_EXEC", "LAKE_REMOTE_CACHE", "LD_PRELOAD", "COMPILE_GATE", "LAKE_LEAN_ENV", "MODULE_FIXTURES",
+          "CASES"]:
     ENV.pop(k, None)
 ENV.update(LAKE_CACHE_DIR="", LAKE_ARTIFACT_CACHE="false", LAKE_RESTORE_ARTIFACTS="false",
            LAKE_USAGE_CUTOFF="true", LAKE_USAGE_CUTOFF_TRACE="true")
+if MODULES:
+    # loaded from the checked-in tree, which gets no `__pycache__`
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("modulize", HERE.parent / "usageCutoffCompiled/modulize.py")
+    modulize = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulize)
 N = '''import T.M
 
 example : T.b = T.b := rfl
@@ -49,7 +62,7 @@ RESULTS = []
 
 def put(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_text(modulize.convert(text, {}) if MODULES and path.suffix == ".lean" else text)
 
 
 def make(root, state, edited=False):
@@ -255,7 +268,7 @@ def race(name):
     raise Invalid(dict(reason="the last build compiled and printed another type", **detail))
 
 
-for name in sys.argv[1:] or ["control", "crash", "nocrash", "stale", "planted"]:
+for name in sys.argv[1:] or os.environ.get("CASES", "").split() or ["control", "crash", "nocrash", "stale", "planted"]:
     try:
         status, detail = {"control": control, "stale": stale, "planted": planted}.get(name, race)(name)
     except Invalid as e:
