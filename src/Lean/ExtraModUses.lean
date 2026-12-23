@@ -116,12 +116,18 @@ public def extraModUseKinds : BaseIO (Array (Name × String × Name)) := do
   return (← extraModUseKindsRef.get).toArray.qsort fun (a, k, d) (b, l, e) =>
     Name.quickLt a b || (a == b && (k < l || (k == l && Name.quickLt d e)))
 
-/-- Records why an extra module use was made (`extraModUseKindsRef`), with usage recording on, uncounted: its own
-allocations restore the heartbeat count (`recordUncounted`), and its caller builds nothing for it. -/
-@[noinline] def noteExtraModUseKind (mod : Name) (kind : String) (hint : Name) : BaseIO Unit := do
+/-- Records why an extra module use was made (`extraModUseKindsRef`), with usage recording on, as `recordUncounted` runs
+a record: uncounted, in the recorder heap, from what a recorder may keep of its arguments (`usageKeep`). Every caller
+calls it, with recording on or off, so that the lift into the caller's monad is the same work either way. -/
+@[noinline] def noteExtraModUseKind (mod : @& Name) (kind : @& String) (hint : @& Name) : BaseIO Unit := do
   if (← usageRecordingEnabled) then
     let heartbeats ← IO.getNumHeartbeats
+    usageHeapEnter
+    let mod ← usageKeep mod
+    let kind ← usageKeep kind
+    let hint ← usageKeep hint
     extraModUseKindsRef.modify (·.insert (mod, kind, hint))
+    usageHeapLeave
     IO.setNumHeartbeats heartbeats
 
 /-- Records `entry` in `extraModUsesByChecksRef` when usage recording is on (`recordUncounted`). Every caller calls it,

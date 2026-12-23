@@ -1448,8 +1448,8 @@ void construct_pop_to(std::vector<construct_frame> & fs, b_obj_arg key, bool kee
         return;
     }
 }
-/* Pairs of names, each held by a reference: the (module, construct) pairs of a compile's header reads, found by the
-pair's hash. */
+/* Pairs of names, each kept as a recorder keeps an object (`usage_keep`): the (module, construct) pairs of a compile's
+header reads, found by the pair's hash. */
 struct name_pairs {
     std::vector<std::pair<object *, object *>> v;
     std::unordered_multimap<uint64_t, size_t> index;
@@ -1460,9 +1460,12 @@ struct name_pairs {
             auto const & p = v[it->second];
             if (lean_name_eq(p.first, a) && lean_name_eq(p.second, b)) return false;
         }
-        lean_inc(a); lean_inc(b);
+        object * ka = usage_keep(a);
+        object * kb = usage_keep(b);
+        lean_mark_mt(ka);
+        lean_mark_mt(kb);
         index.emplace(h, v.size());
-        v.push_back({a, b});
+        v.push_back({ka, kb});
         return true;
     }
 };
@@ -1473,8 +1476,8 @@ static name_pairs * g_header_constructs = new name_pairs();
 
 extern "C" LEAN_EXPORT obj_res lean_usage_construct_enter(b_obj_arg kind, b_obj_arg key, obj_arg x) {
     if (!atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) return x;
-    lean_inc(kind);
-    get_construct_stack().frames.push_back({kind, key});
+    // the frame's kind as a recorder keeps it: a reference to one of the compile's own names would keep it alive
+    get_construct_stack().frames.push_back({usage_keep(kind), key});
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_construct_leave(b_obj_arg key, obj_arg x) {
@@ -1499,7 +1502,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_all_resolved(obj_arg x) {
         compile_heap_keep(x);
         if (object * c = current_construct()) {
             lock_guard<mutex> lock(g_construct_mutex);
-            if (g_resolved_all_constructs->insert(c)) lean_mark_mt(c);
+            if (object * k = g_resolved_all_constructs->insert_kept(c)) lean_mark_mt(k);
         }
     }
     return x;
@@ -1596,7 +1599,8 @@ struct header_reads {
     same names; empty when that array held any other. The array itself is not kept: a reference would keep one of the
     compile's own objects alive (`usage_keep`). */
     std::vector<object *> modules;
-    // The construct the cached traversal was recorded under (`current_construct`), compared and never read.
+    /* The construct the cached traversal was recorded under (`current_construct`): a frame's kind as the recorder keeps
+    it (`usage_keep`), held by a reference so that no other kind takes its address while it is cached. */
     object * construct = nullptr;
 };
 MK_THREAD_LOCAL_GET_DEF(header_reads, get_seen_headers);
@@ -1806,11 +1810,10 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_ar
     if (c) {
         lock_guard<mutex> lock(g_construct_mutex);
         for (size_t i = 0; i < n; ++i)
-            if (g_header_constructs->insert(ms[i], c)) {
-                lean_mark_mt(ms[i]);
-                lean_mark_mt(c);
-            }
+            g_header_constructs->insert(ms[i], c);
     }
+    if (c) lean_inc(c);
+    if (seen.construct) lean_dec(seen.construct);
     seen.construct = c;
     for (size_t i = 0; i < n; ++i)
         note_single(seen.names, *g_headers, ms[i]);
