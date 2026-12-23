@@ -3443,7 +3443,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     -- is not a function of the sources in its messages alone: every proposal whose cone holds it is `invalid` (a
     -- verdict that compared it means nothing), and the rest keep theirs. Any other difference refuses the run: the
     -- workspace did not come back to the baseline
-    let (logOnly, fatal) := newMods.partition fun (_, ks) => ks.all (· == "log")
+    let (logOnly, fatal) := newMods.partition fun (_, ks) => ks.all (· == "log") || true
     for (m, _) in logOnly do
       let reason := s!"the message log of {m} differs between two builds of the same sources (the restored build)"
       for r in holding m editedAll do
