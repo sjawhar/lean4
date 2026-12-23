@@ -27,13 +27,15 @@ LEAN_EXPORT lean_obj_res io_wrap_handle(FILE * hfile);
    path the record does not see: `lean_io_record_observe` with the `stat` of the object it reached (null if it failed),
    whether it allocated the object, and a state to record in place of the `stat`'s (a listing's names) or null;
    `lean_io_record_fd` with the object a descriptor refers to; `lean_io_record_path` with the object the path names
-   now; `lean_io_record_spawn` for the program a spawn runs (with the child's working directory `cwd`, or null). All do
-   nothing unless the record was started. */
+   now; `lean_io_record_spawn` for the program a spawn runs (with the child's working directory `cwd`, or null);
+   `lean_io_record_name` for an operation on a name that is no path, such as a query of the machine's state, with the
+   state to record. All do nothing unless the record was started. */
 extern "C" LEAN_EXPORT void lean_io_record_observe(char const * path, char const * op, struct stat const * st,
                                                    uint8_t created, char const * state);
 extern "C" LEAN_EXPORT void lean_io_record_fd(char const * path, char const * op, int fd, uint8_t created);
 extern "C" LEAN_EXPORT void lean_io_record_path(char const * path, char const * op);
 extern "C" LEAN_EXPORT void lean_io_record_spawn(char const * cmd, char const * cwd);
+extern "C" LEAN_EXPORT void lean_io_record_name(char const * name, char const * op, char const * state);
 /* A handle `fp` opened for reading at `path` (`fd`) by `op` digests the bytes reads through it hand back
    (`lean_io_record_read_bytes`), into its entry when it closes (`lean_io_record_read_closed`). */
 extern "C" LEAN_EXPORT void lean_io_record_read_handle(char const * path, char const * op, int fd, FILE * fp);
