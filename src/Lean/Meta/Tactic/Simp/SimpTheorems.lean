@@ -676,8 +676,10 @@ def SimpTheorems.addLetDeclToUnfold (d : SimpTheorems) (fvarId : FVarId) : SimpT
 def SimpTheorems.isDeclToUnfold (d : SimpTheorems) (declName : Name) : Bool :=
   noteTreeName declName (d.toUnfold.contains declName)
 
+/-- Whether the local definition `fvarId` is to unfold. Records the name it asks about, as `isDeclToUnfold` does: an
+imported `toUnfold` entry of that name would make it `true`. -/
 def SimpTheorems.isLetDeclToUnfold (d : SimpTheorems) (fvarId : FVarId) : Bool :=
-  d.toUnfold.contains fvarId.name -- See comment at `addLetDeclToUnfold`
+  noteTreeName fvarId.name (d.toUnfold.contains fvarId.name) -- See comment at `addLetDeclToUnfold`
 
 def SimpTheorems.isLemma (d : SimpTheorems) (thmId : Origin) : Bool :=
   noteTreeName thmId.key (d.lemmaNames.contains thmId)
