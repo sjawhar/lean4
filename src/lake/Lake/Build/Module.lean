@@ -3175,11 +3175,14 @@ def Module.usageIndexApplies (mod : Module) : JobM Bool := do
   usageCutoffEnabled
 
 /--
-Whether usage cutoff applies to the module: it can (`Module.usageIndexApplies`), and its artifacts exist.
+Why usage cutoff cannot apply to the module, if it cannot: the module is one the cutoff never keeps
+(`Module.usageEligible`, a module of a `precompileModules` library), the cutoff is off, or its artifacts are missing.
 -/
-def Module.usageCutoffApplies (mod : Module) (presetup : ModulePreSetup) : JobM Bool := do
-  unless (← mod.usageIndexApplies) do return false
-  mod.checkArtifactsExist presetup.isModule presetup.postponeCompile
+def Module.usageCutoffBlocker? (mod : Module) (presetup : ModulePreSetup) : JobM (Option String) := do
+  if let .error (_, why) := mod.usageEligible then return some why
+  unless ← usageCutoffEnabled do return some "the usage cutoff is off"
+  unless ← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile do return some "its outputs are missing"
+  return none
 
 /--
 The name of the usage-index file (`Cache.usageIndexFile`) of the compile whose `.usekey` record is at `path`
@@ -3262,7 +3265,7 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
     mod.recordDecision "noVerdict" [("reason", toJson reason)]
     if indexed then lookupOrBuild (.compile reason, ← mkModuleSetup mod presetup) else build none
   let .ok data := savedTrace | noVerdict "it has no trace"
-  unless (← mod.usageCutoffApplies presetup) do return ← noVerdict "its outputs are missing"
+  if let some why ← mod.usageCutoffBlocker? presetup then return ← noVerdict why
   -- The cutoff's keep holds outputs across a changed input: only for a module whose read record is known
   unless presetup.readsKnown do return ← noVerdict "its read record is not known"
   -- A trace usually names no sidecar, so a restore through it brought back none that the build directory lost: those
@@ -3311,8 +3314,8 @@ def Module.skipOrBuildCore (mod : Module) (presetup : ModulePreSetup) (savedTrac
   | .error reason => lookupOrBuild (.compile reason, setup)
 
 /--
-Skips compiling a module whose trace is stale if usage cutoff applies to it
-(`Module.usageCutoffApplies`), its verdict (`Module.usageVerdict`) is `upToDate`, and its outputs are still what
+Skips compiling a module whose trace is stale if usage cutoff applies to it (`Module.usageCutoffBlocker?` names no
+cause), its verdict (`Module.usageVerdict`) is `upToDate`, and its outputs are still what
 the saved trace describes (`Module.keepOutputs?`): replays its saved log and rewrites its trace with `depTrace`,
 which vouches for those outputs under the new input hash. Otherwise, with a writable cache that restores artifacts
 (`cacheWith? = some true`), restores a compile of the module the usage index offers that passes the same check
