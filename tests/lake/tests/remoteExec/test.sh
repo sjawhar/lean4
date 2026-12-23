@@ -571,10 +571,11 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
     setsid "$LAKE" build Rx >"$WORK/termedw.out" 2>&1 &
   lake_pid=$!
   # whether a temporary file of the write exists; a glob test, not `compgen`, which a bash built without
-  # programmable completion (Nix's, which CI's shell runs) does not have
+  # programmable completion (Nix's, which CI's shell runs) does not have. Lake fetches a result's files into the
+  # module's own compile directory before it takes the publication lock (`Module.withStage`), so the write lands there
   write_started() {
     local f
-    for f in .lake/build/lib/lean/Rx/A.olean.fake-*.tmp; do [ -e "$f" ] && return 0; done
+    for f in .lake/build/stage/Rx.A.*.tmp/lib/lean/Rx/A.olean.fake-*.tmp; do [ -e "$f" ] && return 0; done
     return 1
   }
   for _ in $(seq 1 1200); do
@@ -599,7 +600,11 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
   test_cmd lock_free .lake/build.lock
   # The build's bridge, which the pid file names, not the decision's (see `remote2`)
   test_cmd_eq 1 grep -cxF "\"end of input $bridge\"" "$WORK/termedw.exits"
-  test_cmd cmp .lake/build/lib/lean/Rx/A.olean "$WORK/local/.lake/build/lib/lean/Rx/A.olean"
+  # The write landed whole, in the killed build's compile directory, and nothing put it in the build directory: no
+  # file of a build that died stands there (the next build's sweep removes the directory, `Module.removeStaleStages`)
+  staged=(.lake/build/stage/Rx.A.*.tmp)
+  test_cmd cmp "${staged[0]}/lib/lean/Rx/A.olean" "$WORK/local/.lake/build/lib/lean/Rx/A.olean"
+  test_exp ! -e .lake/build/lib/lean/Rx/A.olean
 )
 
 # A bridge that does not exit on end of input (its daemon never closes the connection) is killed
@@ -644,9 +649,11 @@ test_exp ! -e "$WORK/wrongtc/.lake/build/lib/lean/Rx/A.olean"
   FAKE_SLOW_WRITE=lib/lean/Rx/A.olean FAKE_SLOW_WRITE_GO="$WORK/late.go" FAKE_PIDFILE="$WORK/late.pid" \
     LAKE_REMOTE_EXEC=grpc://fake:1 "$LAKE" build Rx >"$WORK/late1.out" 2>&1 &
   lake_pid=$!
+  # Lake fetches a result's files into the module's own compile directory before it takes the publication lock
+  # (`Module.withStage`), so the write lands there
   slow_write_started() {
     local f
-    for f in .lake/build/lib/lean/Rx/A.olean.fake-*.tmp; do [ -e "$f" ] && return 0; done
+    for f in .lake/build/stage/Rx.A.*.tmp/lib/lean/Rx/A.olean.fake-*.tmp; do [ -e "$f" ] && return 0; done
     return 1
   }
   for _ in $(seq 1 1200); do

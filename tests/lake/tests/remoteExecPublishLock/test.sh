@@ -175,9 +175,11 @@ hang_refetch() {
   touch "$hold/T.A.cache-hold" "$W/$c.go"
   rm -f "$W/$c.barrier.ran" "$W/$c.barrier.answer"
   echo "\$ lake -d $R1 build T.A (on the service, held as its cacheRemoteOutputs starts; its fetch again hangs)"
+  # The fake answers each request in a thread of its own (`FAKE_CONCURRENT`), as the bridge does: in order, T.C's
+  # held answer would hold every later request of the connection, T.A's own included
   LAKE_TEST_HOLD_DIR="$hold" LAKE_REMOTE_EXEC_REFETCH_TIMEOUT=5 FAKE_MATERIALIZE_HOLD="T/A.olean:$W/$c.go" \
     FAKE_ANSWER_BARRIER="$W/$c.barrier" FAKE_ANSWER_BARRIER_TARGET=T.C LAKE_REMOTE_EXEC_LOG="$W/$c-1.jsonl" \
-    FAKE_LOG="$W/$c-1.requests" "$LAKE" -d "$R1" build T.A T.C > "$W/$c-1.out" 2>&1 &
+    FAKE_CONCURRENT=1 FAKE_LOG="$W/$c-1.requests" "$LAKE" -d "$R1" build T.A T.C > "$W/$c-1.out" 2>&1 &
   first=$!
   local n=0
   until [ -e "$hold/T.A.cache-held" ] && [ -e "$W/$c.barrier.ran" ]; do
@@ -198,9 +200,15 @@ hang_refetch() {
   printf 'other bytes' > "$T/P/$OUT/A.olean.other" && mv -f "$T/P/$OUT/A.olean.other" "$T/P/$OUT/A.olean"
   second "$c-2" "$R2"
   touch "$hold/T.A.cache-go"
-  if ended "$SECOND" $((5 + HOLD_S)); then bounded=1; else bounded=0; fi
-  # T.C's run answers only now, after the fetch again's deadline passed
+  # T.C's run answers once the fetch again's deadline passed: when build 1 reports it, or 10 s after the release at
+  # the latest (twice the deadline), well inside the fake's 30 s barrier limit
+  n=0
+  until grep -q 'LAKE_REMOTE_EXEC_REFETCH_TIMEOUT' "$W/$c-1.out" 2>/dev/null || [ $n -ge 100 ]; do
+    sleep 0.1
+    n=$((n + 1))
+  done
   touch "$W/$c.barrier.answer"
+  if ended "$SECOND" $((5 + HOLD_S)); then bounded=1; else bounded=0; fi
   wait "$first" || rc1=$?
   touch "$W/$c.go"
   wait "$SECOND" || rc2=$?

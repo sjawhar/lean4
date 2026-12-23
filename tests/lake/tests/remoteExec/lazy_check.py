@@ -97,7 +97,11 @@ def materialized(log):
 
 
 def build_relative(path):
-    return ('/' + str(path)).split('/.lake/build/', 1)[-1]
+    """`path` relative to its build directory. A service result's files are fetched into the module's own compile
+    directory first (`Module.withStage`: `<build>/stage/<module>.<pid>.<n>.<random>.tmp/<rel>`), and their place in the
+    build directory is `<rel>`."""
+    rel = ('/' + str(path)).split('/.lake/build/', 1)[-1]
+    return re.sub(r'^stage/[^/]+\.tmp/', '', rel)
 
 
 def all_fetched(log, tree, *modules):
