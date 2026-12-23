@@ -707,6 +707,69 @@ def carryNeeds (n i : Nat) (req recI : Bits) (final : Array Nat) (mutable : Arra
           origins := origins.modify a (·.insert m o)
   return (props, origins, lost)
 
+/-- What `/proc/<pid>/status` (Linux) gives of a process: its name, and its resident set and peak resident set in
+bytes; `none` where there is no such file (another system, or the process ended). -/
+structure ProcMem where
+  name : String
+  rss : Nat
+  peak : Nat
+
+def procMem (pid : Nat) : IO (Option ProcMem) := do
+  let text ← try IO.FS.readFile ⟨s!"/proc/{pid}/status"⟩ catch _ => return none
+  let mut m : ProcMem := { name := "", rss := 0, peak := 0 }
+  for l in text.splitOn "\n" do
+    match l.splitOn ":" with
+    | k :: rest =>
+      let v := (":".intercalate rest).trimAscii.copy
+      let bytes := (((v.splitOn " ").headD "").toNat?.getD 0) * 1024
+      if k == "Name" then m := { m with name := v }
+      else if k == "VmRSS" then m := { m with rss := bytes }
+      else if k == "VmHWM" then m := { m with peak := bytes }
+    | [] => pure ()
+  return some m
+
+/-- A long analysis's progress lines, on the standard error: `usage-imports analyze: stage NAME at MS ms (TOTAL to
+do)` as each stage begins, and every `seconds` (a dedicated thread) `usage-imports analyze: in STAGE at MS ms: K of
+TOTAL; rss B bytes, peak B bytes`, so that a run of hours shows where it is (`INTERFACE.md`, section `analyze`). -/
+structure AnalyzeProgress where
+  t0 : Nat
+  /-- The stage, how far it is, and how much it has to do. -/
+  state : IO.Ref (String × Nat × Nat)
+  running : IO.Ref Bool
+
+namespace AnalyzeProgress
+
+def line (p : AnalyzeProgress) (msg : String) : IO Unit := do
+  let err ← IO.getStderr
+  err.putStrLn s!"usage-imports analyze: {msg} at {(← IO.monoMsNow) - p.t0} ms"
+  err.flush
+
+def stage (p : AnalyzeProgress) (name : String) (total : Nat := 0) : IO Unit := do
+  p.state.set (name, 0, total)
+  p.line s!"stage {name} ({total} to do)"
+
+/-- How far the current stage is: `k` of its total. -/
+@[inline] def step (p : AnalyzeProgress) (k : Nat) : IO Unit :=
+  p.state.modify fun (s, _, t) => (s, k, t)
+
+def start (seconds : Nat := 60) : IO AnalyzeProgress := do
+  let p : AnalyzeProgress := { t0 := ← IO.monoMsNow, state := ← IO.mkRef ("start", 0, 0), running := ← IO.mkRef true }
+  discard <| IO.asTask (prio := .dedicated) do
+    repeat
+      for _ in [0:seconds] do
+        IO.sleep 1000
+        unless ← p.running.get do return
+      let (s, k, t) ← p.state.get
+      let mem := match ← procMem (← IO.Process.getPID).toNat with
+        | some m => s!"; rss {m.rss} bytes, peak {m.peak} bytes"
+        | none => ""
+      p.line s!"in {s}: {k} of {t}{mem}"
+  return p
+
+def stop (p : AnalyzeProgress) : IO Unit := p.running.set false
+
+end AnalyzeProgress
+
 /-- How the removals of a module are judged against what its imports still reach. `joint` judges the set of all its
 removals together, the rule; `alone` judges each removal against the module's other original imports (only the
 removal control of the usageImports test uses it, to show that the test sees the difference). -/
@@ -718,9 +781,12 @@ structure Analysis where
   problems : Array Problem := #[]
 
 /-- The analysis of the manifest `mj` against the read sets `sets` (`INTERFACE.md`, section The rule). -/
-def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) (judge := Judge.joint) :
-    IO Analysis := do
+def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) (judge := Judge.joint)
+    (prog? : Option AnalyzeProgress := none) : IO Analysis := do
+  let stage (name : String) (total : Nat := 0) : IO Unit := do if let some p := prog? then p.stage name total
+  let step (k : Nat) : IO Unit := do if let some p := prog? then if k % 256 == 0 then p.step k
   let entries ← IO.ofExcept <| modulesOf "manifest" manifest mj
+  stage "manifest" entries.size
   let mut problems : Array Problem := #[]
   -- The nodes: the manifest's entries, then the toolchain modules they reach, from the sysroot
   let mut nodes : Array Node := #[]
@@ -739,6 +805,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       index := index.insert name nodes.size
       nodes := nodes.push node
     | .error err => problems := problems.push (.of name err)
+  stage "toolchain headers"
   let lib? ← toolchainLibDir?
   let headerOf (m : Name) : IO (Except String (Bool × Array Imp)) := do
     let some lib := lib? | return .error "this Lake has no toolchain sysroot to read it from"
@@ -770,6 +837,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
             (.of nodes[i]!.name s!"it imports {imp.module}, which is not in the manifest, and {e}")
   unless problems.isEmpty do return { problems }
   let n := nodes.size
+  stage "closures" n
   -- Each node's imports, as node indices, each once, in header order
   let deps0 : Array (Array Nat) := nodes.map fun nd => Id.run do
     let mut out := #[]
@@ -806,6 +874,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   -- The strict closure of each node: what its imports reach
   let mut clo : Array Bits := #[]
   for i in [0:n] do
+    step i
     let mut c := Bits.zeros n
     for d in deps[i]! do c := (c.union clo[d]!).set d
     clo := clo.push c
@@ -819,6 +888,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   -- A node whose reach can change: an analyzed module, or one whose closure holds one
   let mutable : Array Bool := (Array.range n).map fun i => analyzed i || clo[i]!.meets analyzedBits
   -- The read sets
+  stage "read sets" sets.size
   let mut readSets : Array (Option ReadSet) := Array.replicate n none
   for (path, j) in sets do
     let rows ← IO.ofExcept <| modulesOf "read-sets file" path j
@@ -864,7 +934,9 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       readSets := readSets.set! i (some rs)
   -- Rows of analyzed module-system files: unsupported
   let mut unsupported : Array Problem := #[]
+  stage "record checks" n
   for i in [0:n] do
+    step i
     let nd := nodes[i]!
     if nd.analyze && nd.isModule && !nd.toolchain then
       unsupported := unsupported.push
@@ -902,6 +974,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
           problems := problems.push (.of nd.name s!"its record observes the header of {m}, which is not in its closure")
   unless problems.isEmpty do return { problems := problems ++ unsupported }
   -- The providers of each key
+  stage "providers" n
   let mut provStates : Std.HashMap Name Bits := {}
   let mut provScopes : Std.HashMap (Name × Name) Bits := {}
   let mut provClasses : Std.HashMap Name Bits := {}
@@ -924,9 +997,11 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       attributeTargets := attributeTargets.set! i (targets.foldl (·.set ·) (Bits.zeros n))
       attributesToolchain := attributesToolchain.set! i (rs.provAttributesToolchain || outside)
   -- What each mutable legacy module read (`rec`), and what must stay in its reach (`need`)
+  stage "needs" n
   let mut recs : Array (Option Bits) := Array.replicate n none
   let mut needs : Array (Option Bits) := Array.replicate n none
   for i in [0:n] do
+    step i
     unless mutable[i]! && isLegacy i do continue
     let some rs := readSets[i]! | continue
     let c := clo[i]!
@@ -957,6 +1032,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       covered := (covered.union cl[r]!).set r
     return out
   let reachOf := reachIn clo
+  stage "frozen"
   let initIdx? := index[`Init]?
   -- The analyzed modules none of whose imports may change, with why (`INTERFACE.md`, the rule, step 3): one whose header
   -- a module of the manifest read
@@ -997,7 +1073,10 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   let mut finals : Array (Array Nat) := deps
   let mut rows : Std.HashMap Nat ReportRow := {}
   let mut internal : Array Problem := #[]
+  let mut round := 0
   repeat
+    round := round + 1
+    stage s!"round {round}: removals" n
     props := Array.replicate n none
     origins := Array.replicate n {}
     finals := deps
@@ -1006,6 +1085,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     let mut i := n
     while i > 0 do
       i := i - 1
+      step (n - i)
       let some need := needs[i]! | continue
       let req := match props[i]! with
         | some p => need.union p
@@ -1083,9 +1163,12 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     -- is pinned, and the plan made again; each round pins at least one more import, so the rounds end.
     let changed : Array Bool := (Array.range n).map fun j => finals[j]!.size != deps[j]!.size
     unless changed.any id do break
+    stage s!"round {round}: order check" n
     let changedBits := (Array.range n).foldl (init := Bits.zeros n) fun b j => if changed[j]! then b.set j else b
     let mut pinned := false
+    let mut pinCount := 0
     for j in [0:n] do
+      step j
       unless isLegacy j && (changed[j]! || clo[j]!.meets changedBits) do continue
       if !beforeOrders.contains j then
         beforeOrders := beforeOrders.insert j (discovery (deps[·]!) deps[j]!)
@@ -1110,8 +1193,11 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         unless ps.any (·.1 == x) do
           edgePins := edgePins.insert k (ps.push (x, j))
           pinned := true
+          pinCount := pinCount + 1
+    if let some p := prog? then p.line s!"round {round}: the order check pinned {pinCount} imports"
     unless pinned do break
   -- Every need again, in the graph of the plain removals, whose strict closures are `clo1`
+  stage "closures after the removals" n
   let mut clo1 : Array Bits := #[]
   for j in [0:n] do
     if mutable[j]! then
@@ -1132,9 +1218,11 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   let mutable1 : Array Bool := (Array.range n).map fun j => analyzed j || clo1[j]!.meets analyzedBits
   let mut props2 : Array (Option Bits) := Array.replicate n none
   let mut finals2 : Array (Array Nat) := plain
+  stage "replacements" n
   let mut i := n
   while i > 0 do
     i := i - 1
+    step (n - i)
     let some need := needs[i]! | continue
     let req := match props2[i]! with
       | some p => need.union p
@@ -1168,6 +1256,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       internal := internal.push
         (.of nodes[i]!.name s!"internal: no replacement import of it reaches {nodes[r]!.name}, which it needs")
   -- Every need again, in the graph of the replacements
+  stage "closures after the replacements" n
   let mut clo2 : Array Bits := #[]
   for j in [0:n] do
     if mutable1[j]! then
@@ -1183,6 +1272,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         (.of nodes[j]!.name s!"internal: the proposed replacements lose {nodes[r]!.name}, which it needs")
   unless internal.isEmpty do return { problems := internal ++ unsupported }
   -- The rows, in manifest order
+  stage "rows"
   let analyzedEntries := (Array.range n).filter (fun j => nodes[j]!.analyze && !nodes[j]!.toolchain)
     |>.qsort fun a b => nodes[a]!.entry?.getD 0 < nodes[b]!.entry?.getD 0
   let out : Array ReportRow := analyzedEntries.map fun j =>
@@ -1193,9 +1283,14 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
 /-- `lake usage-imports analyze`: exit 0 clean, 1 findings (0 with `reportOnly`), 2 invalid. -/
 def runAnalyze (manifest : FilePath) (readsets : Array FilePath) (out? : Option FilePath) (reportOnly : Bool)
     (judge := Judge.joint) : IO UInt32 := do
-  let mj ← readJsonFile "manifest" manifest
-  let sets ← readsets.mapM fun p => do return (p, ← readJsonFile "read-sets file" p)
-  let a ← analyze mj manifest sets judge
+  let prog ← AnalyzeProgress.start
+  let (mj, a) ← tryFinally (do
+      prog.stage "read the inputs"
+      let mj ← readJsonFile "manifest" manifest
+      let sets ← readsets.mapM fun p => do return (p, ← readJsonFile "read-sets file" p)
+      let a ← analyze mj manifest sets judge prog
+      prog.stage "done"
+      pure (mj, a)) prog.stop
   let status :=
     if !a.problems.isEmpty then "invalid"
     else if a.rows.any (·.status == "findings") then "findings"
@@ -2189,27 +2284,6 @@ def CiGraph.importersOf (g : CiGraph) (e : Name) : Std.HashSet Name := Id.run do
   return seen
 
 /-! ## The progress and the seal of a `verify` run (`INTERFACE.md`, section `verify`, Progress and the record) -/
-
-/-- What `/proc/<pid>/status` (Linux) gives of a process: its name, and its resident set and peak resident set in
-bytes; `none` where there is no such file (another system, or the process ended). -/
-structure ProcMem where
-  name : String
-  rss : Nat
-  peak : Nat
-
-def procMem (pid : Nat) : IO (Option ProcMem) := do
-  let text ← try IO.FS.readFile ⟨s!"/proc/{pid}/status"⟩ catch _ => return none
-  let mut m : ProcMem := { name := "", rss := 0, peak := 0 }
-  for l in text.splitOn "\n" do
-    match l.splitOn ":" with
-    | k :: rest =>
-      let v := (":".intercalate rest).trimAscii.copy
-      let bytes := (((v.splitOn " ").headD "").toNat?.getD 0) * 1024
-      if k == "Name" then m := { m with name := v }
-      else if k == "VmRSS" then m := { m with rss := bytes }
-      else if k == "VmHWM" then m := { m with peak := bytes }
-    | [] => pure ()
-  return some m
 
 /-- Every process descending from `root`, from each process's parent in `/proc/<pid>/stat` (Linux; none elsewhere). -/
 def descendants (root : Nat) : IO (Array Nat) := do
