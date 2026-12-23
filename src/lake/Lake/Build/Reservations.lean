@@ -213,14 +213,13 @@ public structure StoreWork where
   keptEdges : IO.Ref (List (Nat × ReservationTable.Target StoreKey StoreSnap))
   job? : IO.Ref (Option OpaqueJob)
   /--
-  The record's shares and life, in one word that steps outside the lock change by one atomic update
-  each, so that a step decides on its own update's result (`StoreWork.bLive` and its siblings).
+  The record's shares and lives, in one word that steps outside the lock change by one atomic update
+  each, so that a step decides on its own update's result (`StoreWork.bLive` and its siblings). The
+  lives ended so far count above the shares, so a later revival is a life of its own.
   -/
   state : IO.Ref Nat
   /-- Cleared under the table's lock when the creation returns or fails. -/
   creating : IO.Ref Bool
-  /-- Raised at each end of the record's life, so a later revival is a life of its own. -/
-  life : IO.Ref Nat
 
 namespace StoreWork
 
@@ -232,8 +231,16 @@ def bJoinable : Nat := 2
 def bPublished : Nat := 4
 /-- The job's finish map ran. -/
 def bDone : Nat := 8
-/-- One share; the shares fill the bits above the flags. -/
+/-- One share; the shares fill the bits above the flags, below `lifeUnit`. -/
 def shareUnit : Nat := 16
+/--
+One ended life; the lives fill the bits above the shares, so the claim of a life's end raises the
+count in the same update. No record holds `lifeUnit / shareUnit` shares at once.
+-/
+def lifeUnit : Nat := 2 ^ 40
+
+/-- The shares in the word `w`. -/
+public def sharesOf (w : Nat) : Nat := w % lifeUnit / shareUnit
 
 def has (w b : Nat) : Bool := w &&& b != 0
 
@@ -241,15 +248,18 @@ def clear (w b : Nat) : Nat := if has w b then w - b else w
 
 /-- No share is left, the life is on, and no published job is still waiting for its finish map. -/
 def retireDue (w : Nat) : Bool :=
-  w < shareUnit && has w bLive && !(has w bPublished && !has w bDone)
+  sharesOf w == 0 && has w bLive && !(has w bPublished && !has w bDone)
 
 /-- The new record holds its creation's share. -/
 public def new (id : ReservationTable.RecId) (key : BuildKey)
     (promise : IO.Promise (StoreCreationOutcome key)) : BaseIO StoreWork := do
   return {
     id, key, promise, edges := ← IO.mkRef [], keptEdges := ← IO.mkRef [], job? := ← IO.mkRef none,
-    state := ← IO.mkRef (shareUnit + bLive + bJoinable), creating := ← IO.mkRef true,
-    life := ← IO.mkRef 0}
+    state := ← IO.mkRef (shareUnit + bLive + bJoinable), creating := ← IO.mkRef true}
+
+/-- The lives of the record that have ended, which numbers its present or next life. -/
+public def life (work : StoreWork) : BaseIO Nat :=
+  return (← work.state.get) / lifeUnit
 
 /-- The creation's promise, as a creation of `key`. -/
 public def promiseOf? (work : StoreWork) (key : BuildKey) : Option (IO.Promise (StoreCreationOutcome key)) :=
@@ -273,25 +283,26 @@ public def creationLive (work : StoreWork) : BaseIO Bool := do
   work.jobLive
 
 /--
-Whether work of the record's present life runs: its creation until it leaves, its job, and each task
-or lease that entered that life and still holds its share. While the record is not joinable, every
-share is an entrant's that waits for `settle` and belongs to no life yet.
+Whether work of the record's present life runs, by its word `w`: its creation until it leaves, its
+job, and each task or lease that entered that life and still holds its share. While the record is not
+joinable, every share is an entrant's that waits for `settle` and belongs to no life yet.
 -/
-def presentWorkRuns (work : StoreWork) : BaseIO Bool := do
-  let w ← work.state.get
+def presentWorkRunsIn (work : StoreWork) (w : Nat) : BaseIO Bool := do
   if !has w bLive then return false
-  if w ≥ shareUnit && has w bJoinable then return true
+  if sharesOf w > 0 && has w bJoinable then return true
   work.creationLive
+
+def presentWorkRuns (work : StoreWork) : BaseIO Bool := do
+  work.presentWorkRunsIn (← work.state.get)
 
 /--
 The life that a hold by a task of this record makes its links count with: the present life while its
 work runs, else `none`, and the hold keeps its links (`holdM`'s `keep`) until its holder's entry
-moves them. The life is read first: during a hold admitted through the gate, only the claim of the
-life's end can come between the reads, and that claim clears `bLive` before it raises `life`.
+moves them. One read of the word gives both the life and whether it is on.
 -/
 def holdLife? (work : StoreWork) : BaseIO (Option Nat) := do
-  let life ← work.life.get
-  return if ← work.presentWorkRuns then some life else none
+  let w ← work.state.get
+  return if ← work.presentWorkRunsIn w then some (w / lifeUnit) else none
 
 /--
 Takes a share; true when the entrant may proceed at once. A share taken from none leaves the record
@@ -299,7 +310,7 @@ not joinable until `settle` has revived it.
 -/
 def enterUpdate (work : StoreWork) : BaseIO Bool :=
   work.state.modifyGet fun w =>
-    let w := (if w < shareUnit then clear w bJoinable else w) + shareUnit
+    let w := (if sharesOf w == 0 then clear w bJoinable else w) + shareUnit
     (has w bJoinable, w)
 
 /-- Releases a share, and with `finished` records the job's finish map; true when the retire is due. -/
@@ -316,12 +327,12 @@ def doneUpdate (work : StoreWork) : BaseIO Bool :=
     (retireDue w, w)
 
 /--
-Claims the end of the record's life when `due` holds of its word; callers hold the table's lock or
-are admitted through the gate.
+Claims the end of the record's life when `due` holds of its word, and counts that life as ended;
+callers hold the table's lock or are admitted through the gate.
 -/
 def claimEnd (work : StoreWork) (due : Nat → Bool) : BaseIO Bool :=
   work.state.modifyGet fun w =>
-    if due w then (true, clear (clear w bLive) bJoinable) else (false, w)
+    if due w then (true, clear (clear w bLive) bJoinable + lifeUnit) else (false, w)
 
 end StoreWork
 
@@ -594,7 +605,7 @@ public def claimEnded (s : StoreReservationState) (id : ReservationTable.RecId) 
     | some job => IO.hasFinished job.task
     | none => pure true
   work.claimEnd fun w =>
-    w < shareUnit && has w bLive && !(has w bPublished && !has w bDone && !taskFinished)
+    sharesOf w == 0 && has w bLive && !(has w bPublished && !has w bDone && !taskFinished)
 
 /--
 A reader for the table's cycle search, which counts a record only while work of its present life
@@ -622,7 +633,7 @@ public def joinLife (s : StoreReservationState) (id : ReservationTable.JoinId) :
   | some (.task t) => return if (← t.live s.registry) then .live else .dormant
   | some (.lease t joined life) =>
     if ← t.live s.registry then return .live
-    return if (← joined.life.get) == life then .fallback else .ended
+    return if (← joined.life) == life then .fallback else .ended
 
 /--
 The scope of a join made from this context, accepted on the record `joined`; callers hold the table's
@@ -630,7 +641,7 @@ lock. A task scope's cell, and every cell that holds it, then reach a task-scope
 -/
 public def joinScope (self : StoreReservations) (joined : StoreWork) : BaseIO JoinScope := do
   match self.scope, self.work? with
-  | .lease t, _ => return .lease t joined (← joined.life.get)
+  | .lease t, _ => return .lease t joined (← joined.life)
   | .task t, _ =>
     self.markLoop [t]
     return .task t
@@ -695,9 +706,9 @@ def searchJoins (self : StoreReservations) (s : StoreReservationState) (fresh : 
 
 /--
 Installs a transition's outcome under the lock. A search can finish records itself, so the runtime
-half of each record the transition finished ends here too: its life ends, once per life, and its
-edges go, those that carry a token into the table's kept edges, where a later hold of the token still
-reaches them.
+half of each record the transition finished ends here too, once per life, since the claim of the
+life's end counted it: its edges go, those that carry a token into the table's kept edges, where a
+later hold of the token still reaches them.
 -/
 public def install (self : StoreReservations) (u : ReservationTable.Outcome α) :
     Std.AtomicT StoreReservationState BaseIO α := do
@@ -706,7 +717,6 @@ public def install (self : StoreReservations) (u : ReservationTable.Outcome α) 
     if let some work := (← get).works[id]? then
       work.edges.set []
       let kept ← work.keptEdges.swap []
-      work.life.modify (· + 1)
       onTable (ReservationTable.keepEdgesM id kept)
     self.suspendRecordJoins id
   return u.value
@@ -794,7 +804,7 @@ def settle (self : StoreReservations) (work : StoreWork) :
     Std.AtomicT StoreReservationState BaseIO Unit := do
   if ← work.claimEnd retireDue then self.finishLife work
   let entry ← work.state.modifyGet fun w =>
-    if w ≥ shareUnit && !has w bJoinable then (some (has w bLive), w) else (none, w)
+    if sharesOf w > 0 && !has w bJoinable then (some (has w bLive), w) else (none, w)
   let some wasLive := entry | return
   if wasLive && !(← work.creationLive) then
     if ← work.claimEnd (has · bLive) then self.finishLife work
@@ -831,7 +841,6 @@ def settleFast (self : StoreReservations) (work : StoreWork) : BaseIO Unit := do
     if ← work.claimEnd retireDue then
       work.edges.set []
       let kept ← work.keptEdges.swap []
-      work.life.modify (· + 1)
       let entry := StorePending.finish work.id kept
       self.log.modify (entry :: ·)
   if passed.isNone then self.settleLocked work
@@ -1037,7 +1046,7 @@ public def withToken (self : StoreReservations) (inputs : List WorkToken)
       | some holdLife? =>
         if enter then
           self.enter work
-          if holdLife? == some (← work.life.get) then pure none
+          if holdLife? == some (← work.life) then pure none
           else self.locked do
             self.close
             self.moveLinks work cell held
@@ -1053,7 +1062,7 @@ public def withToken (self : StoreReservations) (inputs : List WorkToken)
             return cycle?
           unless enter do return none
           self.enterLocked work
-          if holdLife? == some (← work.life.get) then return none
+          if holdLife? == some (← work.life) then return none
           self.moveLinks work cell held
   return ({self with scope := .task cell}, some (.task cell.id), cycle?)
 
