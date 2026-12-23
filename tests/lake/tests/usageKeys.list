@@ -18,6 +18,9 @@ simp usageCutoffTreeKeys tk_simp_other pair
 simp usageCutoffTreeKeys tk_tree_id_keep pair
 simp usageCutoffTreeKeys tk_skip_shared pair
 simp usageCutoffTreeKeys tk_skip_budget control
+simp usageCutoffTreeKeys tk_skip_held pair
+simp usageCutoffTreeKeys tk_skip_held_inline pair
+simp usageCutoffTreeKeys tk_skip_reduced control
 simp usageCutoffTreeKeys tk_skip_mismatch control
 simp usageCutoffTreeKeys tk_skip_star control
 simp usageCutoffTreeKeys tk_skip_nokey control

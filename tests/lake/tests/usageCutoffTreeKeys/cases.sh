@@ -14,7 +14,8 @@ export SLICED_CASES="tk_root_hit tk_root_hit_pre tk_root_simponly tk_root_simpro
   tk_inst_hit tk_inst_star tk_inst_prio tk_inst_cache tk_inst_other tk_off_inst tk_inst_fvar tk_inst_default
   tk_inst_outparam tk_inst_libsimproc tk_inst_local tk_inst_local_imp tk_inst_local_use tk_inst_local_imp_use
   tk_inst_bykey_other tk_inst_bykey_hit tk_inst_index_whole tk_tree_id_keep
-  tk_skip_shared tk_skip_budget tk_skip_mismatch tk_skip_star tk_skip_nokey tk_skip_unify
+  tk_skip_shared tk_skip_budget tk_skip_held tk_skip_held_inline tk_skip_reduced tk_skip_mismatch tk_skip_star
+  tk_skip_nokey tk_skip_unify
   tk_share_hit tk_copy_hit
   tk_libsimp_grind_keep tk_libsimp_inst_keep tk_libsimp_inner_hit tk_libsimp_inner_other
   tk_seal_whole_ctx tk_seal_whole_get tk_seal_keyed_hit tk_seal_keyed_miss tk_seal_noread_keep tk_seal_name_unfold

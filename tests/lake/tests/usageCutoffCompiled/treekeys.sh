@@ -611,8 +611,18 @@ tk_tree_id_keep_c_check() { tk_reason; tk_keep && rd_message 1; }
 # slot they dropped, as a temporary the compile allocates at a freed child's address would without them) each of these
 # keeps B wrongly: the switch is their removal control, and each fails under it. `tk_skip_shared`: in the first case's
 # query, the position of `2`, dropped on the star branch, is keyed on the `myF` branch with the same content, so a lemma
-# under `myK (myF 1) (myG 5)` keeps B; `tk_skip_budget` is the same with LEAN_USAGE_TREE_ID_BUDGET_TEST=2 (a test
-# switch), past whose node budget a dropped child keeps no hash: its position stays unknown and B compiles.
+# under `myK (myF 1) (myG 5)` keeps B.
+# Held children (LINUX-4034's architect's conditions): `2` is a field of `myG 2`, a field of the query's root, which the
+# retrieval holds until the query ends (it passes the root to `Lean.noteTreeEnd`): such a child owns its address and
+# needs no content hash. `tk_skip_held` is `tk_skip_shared` with LEAN_USAGE_TREE_ID_BUDGET_TEST=2 (a test switch: past
+# this node budget a dropped child keeps no hash), and still keeps B. `tk_skip_held_inline` is the same through Z's
+# library simproc, which builds the query `myK (myF 1) (myG 2)` inline from a value read as it runs, and keeps no
+# reference to it after the retrieval: only the retrieval holds the root. LEAN_USAGE_TREE_HELD_OFF_TEST=1 (a test
+# switch: no child is held) is their removal control. A child the retrieval reaches through a reduced parent is another
+# object's field and keeps the hash: in `tk_skip_reduced` the simproc's query is `myK (myF 1) ?m` with `?m := myG 2`,
+# whose `2` the retrieval reaches by instantiating `?m`, and the hash claims its position (B kept); `tk_skip_budget` is
+# the same with LEAN_USAGE_TREE_ID_BUDGET_TEST=2, past which that child keeps no hash: its position stays unknown and B
+# compiles.
 tk_skip_shared_s0() {
   tk_files simp 'myK (myF 1) (myG 2) = 1'
   printf '%s\n' '@[simp] theorem myK_sh (n : Nat) : myK n (myH 3) = n := rfl' \
@@ -620,9 +630,42 @@ tk_skip_shared_s0() {
 }
 tk_skip_shared_s1() { tk_z '@[simp] theorem myK_fg5 : myK (myF 1) (myG 5) = myF 1 := rfl'; }
 tk_skip_shared_c_check() { tk_reason; tk_keep && rd_message 2; }
-tk_skip_budget_s0() { tk_skip_shared_s0; }
-tk_skip_budget_s1() { tk_skip_shared_s1; }
 tk_skip_budget_env() { echo LAKE_LEAN_ENV=LEAN_USAGE_TREE_ID_BUDGET_TEST LEAN_USAGE_TREE_ID_BUDGET_TEST=2; }
+tk_skip_held_s0() { tk_skip_shared_s0; }
+tk_skip_held_s1() { tk_skip_shared_s1; }
+tk_skip_held_env() { tk_skip_budget_env; }
+tk_skip_held_c_check() { tk_reason; tk_keep && rd_message 2; }
+# Z's library simproc on B's `myQ 3` (`tk_seal_s0`'s B) runs BODY, a retrieval of the simp set; A has the lemmas of
+# `tk_skip_shared`, and state 1 adds its lemma `myK_fg5` to Z.
+tk_skip_lib_s0() {
+  rd_package; tk_a
+  printf '%s\n' '@[simp] theorem myK_sh (n : Nat) : myK n (myH 3) = n := rfl' \
+    '@[simp] theorem myK_fg1 (n : Nat) : myK (myF 1) (myG n) = myF 1 := rfl' >> T/A.lean
+  tk_libsimp_z "$1" ''; tk_b simp 'myQ 3 = 3'
+}
+tk_skip_lib_s1() { tk_libsimp_z "$1" '@[simp] theorem myK_fg5 : myK (myF 1) (myG 5) = myF 1 := rfl'; }
+tk_skip_inline_body() {
+  if [ "${TREEKEYS_BASE:-}" = 1 ]; then tk_seal_whole_ctx_body; return; fi
+  printf '%s\n' '  let n := (← IO.monoNanosNow) % 1 + 2'
+  tk_seal_use '(← getMatchingSimpTheorems (mkApp2 (mkConst ``myK) (mkApp (mkConst ``myF) (mkNatLit 1))
+      (mkApp (mkConst ``myG) (mkNatLit n)))).size == 99'
+}
+tk_skip_held_inline_s0() { tk_skip_lib_s0 "$(tk_skip_inline_body)"; }
+tk_skip_held_inline_s1() { tk_skip_lib_s1 "$(tk_skip_inline_body)"; }
+tk_skip_held_inline_env() { tk_skip_budget_env; }
+tk_skip_held_inline_c_check() { tk_reason; tk_keep && rd_message 2; }
+tk_skip_reduced_body() {
+  if [ "${TREEKEYS_BASE:-}" = 1 ]; then tk_seal_whole_ctx_body; return; fi
+  printf '%s\n' '  let m ← mkFreshExprMVar (some (mkConst ``Nat))' \
+    '  m.mvarId!.assign (mkApp (mkConst ``myG) (mkNatLit 2))'
+  tk_seal_use '(← getMatchingSimpTheorems (mkApp2 (mkConst ``myK) (mkApp (mkConst ``myF) (mkNatLit 1))
+      m)).size == 99'
+}
+tk_skip_reduced_s0() { tk_skip_lib_s0 "$(tk_skip_reduced_body)"; }
+tk_skip_reduced_s1() { tk_skip_lib_s1 "$(tk_skip_reduced_body)"; }
+tk_skip_reduced_c_check() { tk_reason; tk_keep && rd_message 2; }
+tk_skip_budget_s0() { tk_skip_reduced_s0; }
+tk_skip_budget_s1() { tk_skip_reduced_s1; }
 tk_skip_budget_c_check() { tk_reason; rd_built && rd_message 2; }
 tk_skip_mismatch_s0() { tk_skip_shared_s0; }
 tk_skip_mismatch_s1() { tk_z '@[simp] theorem myK_fg2 : myK (myF 1) (myG 2) = myF 1 := rfl'; }
