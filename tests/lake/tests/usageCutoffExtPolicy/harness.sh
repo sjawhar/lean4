@@ -1,7 +1,7 @@
 # The case harness of usageCutoffExtPolicy and usageCutoffImportOutput (LINUX-2693), after the drivers of the red-team
 # lanes RedChannels and extstate. A test defines, then sources this file:
 #   CASES             the cases to run, in order
-#   mk DIR CASE STATE the package of CASE at STATE (0 or 1) in DIR: library T, root T (T.lean imports T.N)
+#   mk DIR CASE       the package of CASE at state 0 in DIR: library T, root T (T.lean imports T.N)
 #   edit DIR CASE     turns DIR, the package at state 0, into state 1 in place; it edits only modules N imports
 #   extract CASE      reads N's job block (stdin) and prints the case's value
 #   required CASE     the outcome the case requires: NO GAP, KEPT, COMPILE (NO GAP, where the edit need not change
@@ -31,6 +31,18 @@ HARNESS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # runs its cases; the cutoff-off builds stay local. A case whose fresh cutoff-on build, or whose state 0, compiled N
 # anywhere but in the service is INVALID.
 CUTOFF_VIA=${CUTOFF_VIA:-local}
+# MODULE_FIXTURES=1: every Lean file of a case's packages is made a `module` file (usageCutoffCompiled/modulize.py)
+# after state 0's files are written and again after the edit, as usageCutoffCompiled's harness does, so that a file the
+# edit does not rewrite keeps its state-0 header in the fresh state-1 builds as in the edited tree
+modulize() {
+  if [ "${MODULE_FIXTURES:-}" = 1 ]; then (cd "$1" && python3 "$HARNESS_DIR/../usageCutoffCompiled/modulize.py"); fi
+}
+
+# fixture DIR CASE STATE: the package of CASE at STATE (0 or 1) in DIR
+fixture() {
+  mk "$1" "$2"; modulize "$1"
+  if [ "$3" = 1 ]; then edit "$1" "$2"; modulize "$1"; fi
+}
 
 # pkg DIR: an empty package with library T, root T (T.lean imports T.N)
 pkg() {
@@ -93,7 +105,7 @@ sys.exit(0 if any(r.get("method") == "run" and r.get("params", {}).get("target")
 
 run_value_case() {
   local c=$1 rc=0
-  mk "$c-f0" "$c" 0; build "$c-f0" false "$c-f0.out" || rc=$?
+  fixture "$c-f0" "$c" 0; build "$c-f0" false "$c-f0.out" || rc=$?
   cat "$c-f0.out"
   if [ "$rc" -ne 0 ]; then echo "RESULT[$c]: INVALID: the build failed (exit $rc)"; return; fi
   echo "RESULT[$c]: VALUE $(value "$c-f0.out" "$c")"
@@ -105,9 +117,9 @@ run_case() {
   case "$want" in VALUE*) run_value_case "$c"; return ;; esac
   local fc=false
   declare -F fresh_cutoff > /dev/null && fc=$(fresh_cutoff "$c")
-  mk "$c-f0" "$c" 0; build "$c-f0" "$fc" "$c-f0.out" || rcf0=$?
-  mk "$c-f1" "$c" 1; build "$c-f1" "$fc" "$c-f1.out" || rcf1=$?
-  mk "$c-r1" "$c" 1; build "$c-r1" true "$c-r1.out" || rcr=$?
+  fixture "$c-f0" "$c" 0; build "$c-f0" "$fc" "$c-f0.out" || rcf0=$?
+  fixture "$c-f1" "$c" 1; build "$c-f1" "$fc" "$c-f1.out" || rcf1=$?
+  fixture "$c-r1" "$c" 1; build "$c-r1" true "$c-r1.out" || rcr=$?
   local f0 f1 r1
   f0=$(value "$c-f0.out" "$c"); f1=$(value "$c-f1.out" "$c"); r1=$(value "$c-r1.out" "$c")
   echo "--- $c: N's block, fresh state 0 (cutoff on: $fc)"; block "$c-f0.out"
@@ -138,7 +150,7 @@ run_case() {
     echo "RESULT[$c]: INVALID: the edit changes nothing N prints ('$f0' in both fresh cutoff-off builds)"
     return
   fi
-  mk "$c" "$c" 0
+  fixture "$c" "$c" 0
   build "$c" true "$c-s0.out" || rc=$?
   if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "RESULT[$c]: INVALID: state 0 with the cutoff on failed (exit $rc)"; return; fi
   if [ "$CUTOFF_VIA" = service ] && ! served "$c-s0.out.requests"; then
@@ -146,7 +158,7 @@ run_case() {
     echo "RESULT[$c]: INVALID: state 0 with the cutoff on did not compile N through the service"
     return
   fi
-  edit "$c" "$c"
+  edit "$c" "$c"; modulize "$c"
   build "$c" true "$c-s1.out" || rc=$?
   echo "--- $c: state 1 with the cutoff on, after state 0 in the same tree"; cat "$c-s1.out"
   local s1 v why
