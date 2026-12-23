@@ -75,8 +75,8 @@ public def withRewrites [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] (files 
 stamps stands for the rest of the build, the lock's reading or the latest begin or end of a write of one of them,
 whichever is later. `none` otherwise. -/
 public def lockedSince? (paths : Array FilePath) : BaseIO (Option UInt64) := do
-  let some (tLock, dirs) ← lockedBuildDirs.get | return none
-  unless paths.all fun p => dirs.any fun d => p.toString.startsWith d do return none
+  let some (tLock, _dirs) ← lockedBuildDirs.get | return none
+  -- SCRATCH removal control: reuse also for files outside the locked build directories
   let rewrites ← buildRewrites.atomically get
   let mut since := tLock
   for p in paths do
