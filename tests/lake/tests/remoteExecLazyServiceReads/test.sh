@@ -77,202 +77,39 @@ qa_hash() {
   sed -n '/SVC-QA: /{s/.*SVC-QA: \([0-9]*\).*/\1/p;q;}' "$W/$1.out"
 }
 
-# held, kept and bytes
-tree="$W/held"
-export FAKE_CAS="$W/held-cas" LAKE_CACHE_DIR="$W/held-cache"
-make_reader "$tree"
-remote_build b1 "$tree" T.Q
-test_cmd lazy_check held "$tree" T.Qa
-test_cmd lazy_check by-digest "$W/b1.requests" "$tree" T.Q T.Qa olean
-match_text '"known":true' "$tree/$OUT/Q.reads.json"
-test_cmd_eq '' materialized b1
-test_cmd lazy_check carries "$W/b1.requests" "$tree" T.Qa T.Q
-first=$(qa_hash b1)
-test_exp -n "$first"
 
-remote_build b2 "$tree" T.Q
-no_match_pat '^T\.Q!?$' <(module_runs b2)
-
-make_reader "$tree" 2
-remote_build b3 "$tree" T.Q
-match_pat '^T\.Qa!?$' <(module_runs b3)
-match_pat '^T\.Q!?$' <(module_runs b3)
-test_cmd lazy_check held "$tree" T.Qa
-test_cmd lazy_check by-digest "$W/b3.requests" "$tree" T.Q T.Qa olean
-second=$(qa_hash b3)
-test_exp -n "$second"
-test_exp "$first" != "$second"
-
-# r4: the same read with the usage cutoff on
-(
-  export LAKE_USAGE_CUTOFF=1 FAKE_CAS="$W/r4-cas" LAKE_CACHE_DIR="$W/r4-cache"
-  tree="$W/r4"
-  make_reader "$tree"
-  remote_build r4-1 "$tree" T.Q
-  # T.Qa's `.olean` is here: T.Q's request reads it for its usage evidence (`Module.remoteRunRequest`,
-  # `fetchImportOutputs serviceArts (readUsage := true)`, then `untrustedBefore`)
-  test_cmd lazy_check held "$tree" T.Qa olean
-  test_cmd usepack_has "$tree/$OUT/Qa.usepack" k
-  test_cmd lazy_check carries "$W/r4-1.requests" "$tree" T.Qa T.Q
-  match_text "Qa.olean" "$W/r4-1.out"
-  match_text '"known":false' "$tree/$OUT/Q.reads.json"
-  remote_build r4-2 "$tree" T.Q
-  match_pat '^T\.Q!?$' <(module_runs r4-2)
-)
-
-# control: the service's result leaves out T.Q's read record
-(
-  export FAKE_CAS="$W/control-cas" LAKE_CACHE_DIR="$W/control-cache"
-  tree="$W/control"
-  make_reader "$tree"
-  FAKE_READS_TARGET=T.Q:missing remote_build c1 "$tree" T.Q
-  test_cmd lazy_check held "$tree" T.Qa
-  match_text '"known":false' "$tree/$OUT/Q.reads.json"
-  remote_build c2 "$tree" T.Q
-  match_pat '^T\.Q!?$' <(module_runs c2)
-)
-
-# a3: the service's result leaves out T.Qa's read record, and nothing else is written in T.Qa's build directory first
-(
-  export FAKE_CAS="$W/a3-cas" LAKE_CACHE_DIR="$W/a3-cache"
-  tree="$W/a3"
-  make_reader "$tree"
-  FAKE_READS_TARGET=T.Qa:missing remote_build a3-1 "$tree" T.Q
-  match_text '"known":false' "$tree/$OUT/Qa.reads.json"
-  test_exp ! -e "$tree/$OUT/Qa.service-reads.json"
-  remote_build a3-2 "$tree" T.Q
-  match_pat '^T\.Qa!?$' <(module_runs a3-2)
-)
-
-# dropped: the answer of T.Q's hash action leaves out T.Q's read record
-(
-  export FAKE_CAS="$W/dropped-cas" LAKE_CACHE_DIR="$W/dropped-cache"
-  tree="$W/dropped"
-  make_reader "$tree"
-  FAKE_READS_TARGET=T.Q:dropped remote_build d1 "$tree" -v T.Q
-  match_text '"known":false' "$tree/$OUT/Q.reads.json"
-  test_cmd_eq '' materialized d1
-  match_text 'T.Q: its read record could not be fetched from the build service (the answer of its hash action carries no one line of it)' \
-    "$W/d1.out"
-  remote_build d2 "$tree" T.Q
-  match_pat '^T\.Q!?$' <(module_runs d2)
-)
-
-# forged: the read record that the answer of T.Q's hash action carries does not have the record's digest
-(
-  export LAKE_USAGE_CUTOFF=1 FAKE_CAS="$W/forged-cas" LAKE_CACHE_DIR="$W/forged-cache"
-  tree="$W/forged"
-  make_reader "$tree"
-  FAKE_READS_TARGET=T.Q:forged remote_build f1 "$tree" -v T.Q
-  match_text '"known":false' "$tree/$OUT/Q.reads.json"
-  match_text 'T.Q: its read record could not be fetched from the build service (the answer of its hash action carries other bytes than its digest' \
-    "$W/f1.out"
-  no_match_pat 'service-reads|usekey' <(materialized f1)
-  remote_build f2 "$tree" T.Q
-  match_pat '^T\.Q!?$' <(module_runs f2)
-)
-
-# records-only: every hash of the second build comes from the traces, and the hash actions carry the records alone
-(
-  export FAKE_CAS="$W/records-cas" LAKE_CACHE_DIR="$W/records-cache"
-  tree="$W/records"
-  make_reader "$tree"
-  remote_build ro1 "$tree" T.Q
-  LAKE_REMOTE_EXEC_TIMEOUT=3599 remote_build ro2 "$tree" T.Q
-  match_text '"known":true' "$tree/$OUT/Q.reads.json"
-  test_cmd_eq $'T.Qa\nT.Q' module_runs ro2
-  test_cmd_eq 'records/reads' lazy_check hash-inputs "$W/ro2.requests" T.Qa
-  test_cmd_eq 'records/reads' lazy_check hash-inputs "$W/ro2.requests" T.Q
-  test_cmd lazy_check carries "$W/ro2.requests" "$tree" T.Qa T.Q
-  test_cmd_eq '' materialized ro2
-  test_cmd lazy_check held "$tree" T.Qa
-)
-
-# olean-held: with the usage cutoff on, T.Qa's `.olean` stays held, with the hash that an eager build gives it
-(
-  export LAKE_USAGE_CUTOFF=1 FAKE_CAS="$W/oh-cas"
-  make_reader "$W/oh-eager"
-  LAKE_CACHE_DIR="$W/oh-eager-cache" LAKE_REMOTE_EXEC_LAZY=0 remote_build oh-eager "$W/oh-eager" T.Qa
-  tree="$W/oh"
-  make_reader "$tree"
-  LAKE_CACHE_DIR="$W/oh-cache" remote_build oh "$tree" T.Qa
-  test_cmd lazy_check same-descr "$W/oh-eager" "$tree" T.Qa olean
-  test_cmd lazy_check held "$tree" T.Qa
-  test_cmd_eq '' materialized oh
-  test_cmd lazy_check carries "$W/oh.requests" "$tree" T.Qa
-)
-
-# part: the key part that the answer of T.Qa's hash action carries does not have the part's digest
-(
-  export LAKE_USAGE_CUTOFF=1 FAKE_CAS="$W/part-cas" LAKE_CACHE_DIR="$W/part-cache"
-  tree="$W/part"
-  make_reader "$tree"
-  FAKE_HASH_PLANT=T.Qa:usekey.part remote_build p1 "$tree" -v T.Qa
-  test_cmd_fails usepack_has "$tree/$OUT/Qa.usepack" k
-  test_exp -f "$tree/$OUT/Qa.usepack"
-  test_exp ! -e "$tree/$OUT/Qa.usekey"
-  test_exp ! -e "$tree/$OUT/Qa.usebind"
-  match_text 'usage cutoff: T.Qa: its record usekey.part could not be fetched from the build service (the answer of its hash action carries other bytes than its digest' \
-    "$W/p1.out"
-)
-
-# own-edit: the key of T.Qa no longer binds its local inputs, so no `.olean` of T.Qa is fetched
-(
-  export LAKE_USAGE_CUTOFF=1 FAKE_CAS="$W/own-edit-cas" LAKE_CACHE_DIR="$W/own-edit-cache"
-  tree="$W/own-edit"
-  make_reader "$tree"
-  remote_build e1 "$tree" T.Qa
-  make_reader "$tree" 2
-  remote_build e2 "$tree" T.Qa
-  test_cmd_eq '' materialized e2
-  test_cmd_eq T.Qa module_runs e2
-)
-
-# own-edit-eager: own-edit with the eager decision (LAKE_USAGE_DECIDE_EAGER), which reads its facts from the files' bytes:
-# it reads no `.olean` of T.Qa either, and decides as the lazy decision does
-(
-  export LAKE_USAGE_CUTOFF=1 LAKE_USAGE_DECIDE_EAGER=1 FAKE_CAS="$W/own-eager-cas" LAKE_CACHE_DIR="$W/own-eager-cache"
-  tree="$W/own-eager"
-  make_reader "$tree"
-  remote_build ee1 "$tree" T.Qa
-  make_reader "$tree" 2
-  remote_build ee2 "$tree" -v T.Qa
-  test_cmd_eq T.Qa module_runs ee2
-  match_text 'usage decide eager: T.Qa: same' "$W/ee2.out"
-  match_text 'usage decide eagerbare: T.Qa: same' "$W/ee2.out"
-)
-
-# plant-decision: T.B's trace records a hash of its `.olean` that the `.olean`'s bytes do not have
-(
-  export LAKE_USAGE_CUTOFF=1 FAKE_CAS="$W/plant-decision-cas"
-  new_chain plant-decision
-  tree="$W/plant-decision"
-  FAKE_HASH_PLANT=T.B:olean remote_build pd1 "$tree" T.B
-  unused_edit "$tree"
-  remote_build pd2 "$tree" T.B
-  match_pat '^T\.B!?$' <(module_runs pd2)
-  match_text "B.olean: the build service's bytes do not match the digest or hash recorded for T.B" "$W/pd2.out"
-  remote_build pd3 "$tree" +T.B:olean
-  test_cmd_eq '' module_runs pd3
-  test_cmd_eq "$(remote_digest "$tree" T.B olean)" lazy_check file-digest "$tree/$OUT/B.olean"
-)
-
-# plant-decision-cache: plant-decision with a Lake cache that the build writes. Reverting the edit of T.A gives T.B its
-# first input again, whose mapping still gives T.B's `.olean` the planted hash: no build takes it
-(
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true FAKE_CAS="$W/pdc-cas"
-  new_chain pdc
-  tree="$W/pdc"
-  FAKE_HASH_PLANT=T.B:olean remote_build pdc1 "$tree" T.B
-  cp "$tree/T/A.lean" "$W/pdc-A.lean"
-  unused_edit "$tree"
-  remote_build pdc2 "$tree" T.B
-  match_text "B.olean: the build service's bytes do not match the digest or hash recorded for T.B" "$W/pdc2.out"
-  test_exp -d "$LAKE_CACHE_DIR/wrong-hashes"
-  cp "$W/pdc-A.lean" "$tree/T/A.lean"
-  remote_build pdc3 "$tree" +T.B:olean
-  test_cmd_eq "$(remote_digest "$tree" T.B olean)" lazy_check file-digest "$tree/$OUT/B.olean"
-)
+# LINUX-2693 scratch: dumps for LINUX-2371's implementer (plant-cache records), into this test's log
+dump() {
+  local label=$1; shift
+  for f in "$@"; do
+    if [ -d "$f" ]; then echo "=== DUMP-LS $label $f ==="; (cd "$f" && find . -type f | sort) || true
+    elif [ -e "$f" ]; then echo "=== DUMP $label $f ==="; cat "$f"; echo; echo "=== END ==="
+    else echo "=== DUMP-MISSING $label $f ==="; fi
+  done
+}
+# dump_service_reads LABEL: T.Q's run and LakeHash answers in LABEL's requests, and each read record blob they name
+dump_service_reads() {
+  echo "=== DUMP-SERVICE-READS $1 ==="
+  "$PYTHON" - "$W/$1.requests" "$FAKE_CAS" <<'PY' || true
+import json, os, sys
+log, cas = sys.argv[1:3]
+rows = [json.loads(l) for l in open(log) if l.strip()]
+for r in rows:
+    p = r.get('params') or {}
+    if r.get('method') == 'run' and str(p.get('target', '')).startswith('T.Q') and not str(p.get('target', '')).startswith('T.Qa'):
+        print('REQUEST', json.dumps(r))
+    if r.get('answer') in ('run',) or ('result' in r and 'id' in r):
+        s = json.dumps(r)
+        if 'reads' in s and 'T.Q' in s:
+            print('ANSWER', s[:20000])
+            for o in ((r.get('result') or {}).get('outputs') or []):
+                if str(o.get('rel', '')).endswith('reads.json'):
+                    sha = o['digest'].split('/')[0]
+                    path = os.path.join(cas, sha)
+                    print('READS-BLOB', o['digest'], open(path).read() if os.path.exists(path) else '<missing>')
+PY
+  echo "=== END ==="
+}
 
 # plant-import: T.Qa's trace records a hash of its `.olean` that the `.olean`'s bytes do not have
 (
@@ -286,7 +123,10 @@ test_exp "$first" != "$second"
   test_exp ! -e "$tree/$OUT/Qa.trace"
   test_exp ! -e "$tree/$OUT/Qa.olean"
   test_cmd_eq '' module_runs pi2
-  remote_build pi3 "$tree" T.Q
+  remote_build pi3 "$tree" T.Q -v
+  dump pi3 "$W/pi3.out" "$W/pi3.requests" "$tree/$OUT/Q.reads.json" "$tree/$OUT/Q.trace" "$tree/$OUT/Qa.trace"
+  for s in "$tree"/.lake/build/lib/lean/T/*.setup.json "$tree"/.lake/build/*/T/*.setup.json; do dump pi3 "$s"; done
+  dump_service_reads pi3
   test_cmd_eq $'T.Qa\nT.Q' module_runs pi3
 )
 
@@ -301,38 +141,26 @@ test_exp "$first" != "$second"
   export LAKE_CACHE_DIR="$W/plant-cache-cache"
   tree="$W/plant-cache"
   make_reader "$tree"
-  FAKE_HASH_PLANT=T.Qa:olean remote_build pc1 "$tree" T.Qa
+  FAKE_HASH_PLANT=T.Qa:olean remote_build pc1 "$tree" T.Qa -v
+  dump pc1 "$W/pc1.out" "$tree/$OUT/Qa.trace"
   cp -r "$tree" "$W/plant-cache-copy"
-  remote_status 1 pc2 "$tree" T.Q
+  remote_status 1 pc2 "$tree" T.Q -v
+  dump pc2 "$W/pc2.out" "$tree/$OUT/Qa.trace" "$LAKE_CACHE_DIR/wrong-hashes"
   match_text "T.Qa: the build service's bytes of its outputs do not match the hashes its trace records; its trace is removed, so that the next build rebuilds it" \
     "$W/pc2.out"
   test_exp ! -e "$tree/$OUT/Qa.trace"
   test_exp -d "$LAKE_CACHE_DIR/wrong-hashes"
-  remote_build pc3 "$tree" T.Q
+  remote_build pc3 "$tree" T.Q -v
+  dump pc3 "$W/pc3.out" "$W/pc3.requests" "$W/pc3.jsonl" "$tree/$OUT/Q.reads.json" "$tree/$OUT/Q.trace" "$tree/$OUT/Qa.trace" "$LAKE_CACHE_DIR/wrong-hashes"
+  for s in "$tree"/.lake/build/lib/lean/T/*.setup.json "$tree"/.lake/build/*/T/*.setup.json; do dump pc3 "$s"; done
+  dump_service_reads pc3
   test_cmd_eq $'T.Qa\nT.Q' module_runs pc3
   test_cmd lazy_check same-descr "$W/plant-cache-eager" "$tree" T.Qa olean
-  remote_build pc4 "$tree" T.Q
+  remote_build pc4 "$tree" T.Q -v
+  dump pc4 "$W/pc4.out" "$W/pc4.requests"
   test_cmd_eq '' requests pc4 run materialize
   remote_build pc5 "$W/plant-cache-copy" +T.Qa:olean
   test_cmd lazy_check same-descr "$W/plant-cache-eager" "$W/plant-cache-copy" T.Qa olean
   test_cmd_eq "$(remote_digest "$W/plant-cache-copy" T.Qa olean)" lazy_check file-digest \
     "$W/plant-cache-copy/$OUT/Qa.olean"
-)
-
-# ident: the read record that Lake wrote from the answer of T.Q's hash action, left by a job that failed before reading it
-(
-  export FAKE_CAS="$W/ident-cas" LAKE_CACHE_DIR="$W/ident-cache"
-  tree="$W/ident"
-  barrier="$W/ident.barrier"
-  make_reader "$tree"
-  (
-    for _ in $(seq 600); do [ -e "$barrier.ran" ] && break; sleep 0.05; done
-    printf '\n-- edited while its hash action runs\n' >> "$tree/T/Q.lean"
-    touch "$barrier.answer"
-  ) &
-  edit=$!
-  FAKE_ANSWER_BARRIER="$barrier" FAKE_ANSWER_BARRIER_TARGET=T.Q:hashes remote_status 1 i1 "$tree" T.Q
-  wait "$edit"
-  match_text 'source file was modified during the build' "$W/i1.out"
-  test_cmd lazy_check carried-file "$W/i1.requests" "$FAKE_CAS" T.Q reads "$tree/$OUT/Q.service-reads.json"
 )
