@@ -17,6 +17,15 @@ def wait_until(proc, predicate, seconds=25):
     return predicate()
 
 
+def published(trace):
+    """Whether `trace` names a service record. Lake rewrites a trace in place, so a read can find it missing, empty
+    or cut short while Lake writes it; that is not published yet."""
+    try:
+        return bool(json.loads(trace.read_text()).get("remote"))
+    except (OSError, ValueError):
+        return False
+
+
 def check_case(name, corrupt):
     tree = WORK / name
     (tree / "T").mkdir(parents=True)
@@ -66,7 +75,7 @@ def check_case(name, corrupt):
             assert wait_until(proc, lambda: held_r.with_suffix(".ready").exists()), "the public request waited on a private producer"
             held_x.with_suffix(".answer").touch()
             trace_x = tree / ".lake/build/lib/lean/T/X.trace"
-            assert wait_until(proc, lambda: bool(json.loads(trace_x.read_text()).get("remote"))), "X never published"
+            assert wait_until(proc, lambda: published(trace_x)), "X never published"
             held_r.with_suffix(".go").touch()
             assert proc.wait(timeout=120) == 0, output_path.read_text()
         finally:
