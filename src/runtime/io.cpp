@@ -87,20 +87,24 @@ obj_res io_result_mk_error(std::string const & msg) {
 
 /*
 The read record of a compile (`lean --reads=file`, `IO.startReadRecord`), format version 7: each observation that code
-running in this process makes of the file system through the runtime's primitives, one entry per distinct (spelling,
-operation, device, inode), with the phases that made it merged: the path as the primitive got it, made absolute against
-the working directory; the operation (`open`, `exists`, `metadata`, `lstat`, `realpath`, `samefile`, `readdir`, `exec`,
-`mmap`, `digest`, `stamp`, `statfs`, `dlopen`, `create`, `mktemp`, `remove`, `rmdir`, `rename`, `link`); the phases (the
+running in this process makes of the file system or of the machine's state through the runtime's primitives, one entry
+per distinct (spelling, operation, device, inode), with the phases that made it merged: the path as the primitive got
+it, made absolute against the working directory (for an entry of a name that is no path, the name as given,
+`lean_io_record_name`); the operation (`open`, `exists`, `metadata`, `lstat`, `realpath`, `samefile`, `readdir`, `exec`,
+`mmap`, `digest`, `stamp`, `statfs`, `dlopen`, `create`, `mktemp`, `remove`, `rmdir`, `rename`, `link`, `chmod`,
+`chdir`, and `system` for a query of the machine's state, named by the Lean function that makes it); the phases (the
 header's import, `h`, compile-time code, `c`; the header phase is the import loader's own work, once, in
 `Lean.importModules`); the object's state as the operation found it (`absent`, or its kind, size, and modification and
 status-change times; for `readdir`, the names the listing returned); the identity (device, inode) of the object it
 reached, from the descriptor where the operation opened one, empty if it failed; and whether this process allocated the
-object (`create` and `mktemp` only: the operation found the name absent and made it). Every primitive that opens, reads,
-stats, lists, loads, creates, removes, moves or links a path for Lean code records its operation through
-`lean_io_record_observe` after it. Lake decides from the record whether the compile gets a key (`Lake.ModuleReads`). The
-runtime records nothing until `IO.startReadRecord`. Not recorded: a raw system call (e.g., in a precompiled extern),
-what a program the compile runs does, past the program's own file, and, during the header's import only, Lean's search
-for a module on the search path (`Lean.SearchPath.withoutReadRecord`).
+object (`create` and `mktemp` only: the operation found the name absent and made it; a write, an append or a save of
+module data over a name that holds an object is a `create` that allocated nothing). Every primitive that opens, reads,
+stats, lists, loads, creates, removes, moves, links, changes the rights of or changes into a path for Lean code, or
+queries the machine's state, records its operation through `lean_io_record_observe` or `lean_io_record_name`. Lake
+decides from the record whether the compile gets a key (`Lake.ModuleReads`). The runtime records nothing until
+`IO.startReadRecord`. Not recorded: a raw system call (e.g., in a precompiled extern), what a program the compile runs
+does, past the program's own file, and, during the header's import only, Lean's search for a module on the search path
+(`Lean.SearchPath.withoutReadRecord`).
 */
 static std::atomic<bool> g_read_record_on(false);
 static mutex & read_record_mutex() { static mutex m; return m; }
@@ -116,7 +120,8 @@ struct read_record_entry {
     bool code = false;    // made by compile-time code
     bool created = false; // the operation allocated the object
     // The bytes that reads through this open handed back, from the start of the file: `<count>:<FNV-1a 64, hex>`, or
-    // `varied` when two handles of the same object read different bytes, or a handle wrote, rewound or truncated
+    // `varied` when two handles of the same object read different bytes, or a handle wrote, rewound, truncated or tried
+    // a lock that can fail (which observes other processes' locks on the object)
     std::string read;
 };
 // FNV-1a 64 over `n` bytes, from `h` (`lean_read_record_digest` computes the same for Lake)
@@ -351,7 +356,8 @@ extern "C" LEAN_EXPORT void lean_io_record_read_bytes(FILE * fp, void const * p,
     it->second.count += n;
 }
 
-/* A write, rewind or truncate through `fp`: the bytes read through it are no longer a prefix of one content. */
+/* A write, rewind or truncate through `fp`: the bytes read through it are no longer a prefix of one content; or a lock
+   it tried that can fail, whose result observes other processes' locks on the object: no key determines what it saw. */
 static void record_read_moved(FILE * fp) {
     if (!g_read_record_on.load(std::memory_order_acquire)) return;
     lock_guard<mutex> lock(read_record_mutex());
@@ -773,10 +779,17 @@ extern "C" LEAN_EXPORT obj_res lean_chmod (b_obj_arg filename, uint32_t mode) {
     if (strlen(fname) != lean_string_size(filename) - 1) {
         return mk_embedded_nul_error(filename);
     }
-    if (!chmod(fname, mode)) {
+    // Whether it succeeds observes the object at the name (its owner, its kind) or its absence, and it changes what a
+    // later `stat` of the object sees
+    struct stat st;
+    bool had = read_record_active() && stat(fname, &st) == 0;
+    int ret = chmod(fname, mode);
+    int e = errno;
+    lean_io_record_observe(fname, "chmod", had ? &st : nullptr, 0, nullptr);
+    if (ret == 0) {
         return io_result_mk_ok(box(0));
     } else {
-        return io_result_mk_error(decode_io_error(errno, filename));
+        return io_result_mk_error(decode_io_error(e, filename));
     }
 }
 
@@ -804,19 +817,27 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_mk(b_obj_arg filename, uint8 
         return mk_embedded_nul_error(filename);
     }
     int fd;
+    // Whether the name held an object before this open (write, append): then the open allocated nothing
+    bool existed = false;
     if (mode == 1 || mode == 4) {
         // write, append: exclusively first, so that the record knows whether this open allocated the file; a write to
-        // a file that exists succeeds as the same open would, and observes nothing of the file
+        // a file that exists succeeds as the same open would, and observes what is at the name: a `create` that
+        // allocated nothing, with the file it opened
         fd = open(fname, flags | O_EXCL, 0666);
-        if (fd != -1) lean_io_record_fd(fname, "create", fd, 1);
-        else if (errno == EEXIST) fd = open(fname, flags, 0666);
+        if (fd != -1) {
+            lean_io_record_fd(fname, "create", fd, 1);
+        } else if (errno == EEXIST) {
+            existed = true;
+            fd = open(fname, flags, 0666);
+            if (fd != -1) lean_io_record_fd(fname, "create", fd, 0);
+        }
     } else {
         fd = open(fname, flags, 0666);
     }
     if (fd == -1) {
         int e = errno;
-        // A failure observes the name: its absence, its kind or its rights
-        if (mode == 2 && e == EEXIST) lean_io_record_path(fname, "create");
+        // A failure observes the name: what exists there (its kind or its rights), or its absence
+        if ((mode == 2 && e == EEXIST) || existed) lean_io_record_path(fname, "create");
         else lean_io_record_observe(fname, mode == 0 || mode == 3 ? "open" : "create", nullptr, 0, nullptr);
         return io_result_mk_error(decode_io_error(e, filename));
     }
@@ -860,6 +881,8 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_lock(b_obj_arg h, uint8_t x) 
 /* Handle.tryLock : (@& Handle) → (exclusive : Bool) → IO Bool */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_try_lock(b_obj_arg h, uint8_t x) {
     OVERLAPPED o = {0};
+    // Whether it locks observes other processes' locks on the object (`record_read_moved`)
+    record_read_moved(io_get_handle(h));
     HANDLE wh = win_handle(io_get_handle(h));
     DWORD flags = (x ? LOCKFILE_EXCLUSIVE_LOCK : 0) | LOCKFILE_FAIL_IMMEDIATELY;
     if (LockFileEx(wh, flags, 0, MAXDWORD, MAXDWORD, &o)) {
@@ -914,6 +937,8 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_lock(b_obj_arg h, uint8_t x) 
 /* Handle.tryLock : (@& Handle) → (exclusive : Bool) → IO Bool */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_try_lock(b_obj_arg h, uint8_t x) {
     FILE * fp = io_get_handle(h);
+    // Whether it locks observes other processes' locks on the object (`record_read_moved`)
+    record_read_moved(fp);
     if (!flock(fileno(fp), (x ? LOCK_EX : LOCK_SH) | LOCK_NB)) {
         return io_result_mk_ok(box(1));
     } else {
