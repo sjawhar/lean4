@@ -38,7 +38,7 @@ run_index() {
     'GEN_START=$0 GEN_COUNT=$1 "$LAKE" env lean Matcher.lean > "work/$GEN_INDEX.$0.out" 2>&1; echo $? > "work/$GEN_INDEX.$0.rc"' \
     < "work/$idx.chunks"
   t1=$(date +%s)
-  out=$(awk -v idx="$idx" -v cases="$GEN_CASES" -v under="$GEN_RULE" -v secs=$((t1 - t0)) -v case="$c" '
+  out=$(awk -v idx="$idx" -v cases="$GEN_CASES" -v under="$GEN_RULE" -v secs=$((t1 - t0)) -v testcase="$c" '
     FNR == 1 { file = FILENAME; sub(/\.out$/, ".rc", file); rc = ""; getline rc < file; close(file)
                if (rc != "0") { bad = bad " " FILENAME "(exit " rc ")" } }
     $1 == "cases" { n += $2 }
@@ -55,20 +55,20 @@ run_index() {
       for (r in first) printf "%s", first[r]
       s = "coverage:"; for (i = 2; i <= ncov; i++) s = s " " order[i] "=" cov[order[i]]; print s
       printf "%s", wc
-      if (bad != "") print "FAILURE: " case ": chunks failed:" bad
-      if (done != chunks) print "FAILURE: " case ": " done " of " chunks " chunks finished"
-      if (n != cases) print "FAILURE: " case ": " n " cases ran, not " cases
-      if (json != 0) print "FAILURE: " case ": " json " recorded query sets do not read back from their JSON"
-      if (!(under in seen)) print "FAILURE: " case ": the rule under test did not run"
+      if (bad != "") print "FAILURE: " testcase ": chunks failed:" bad
+      if (done != chunks) print "FAILURE: " testcase ": " done " of " chunks " chunks finished"
+      if (n != cases) print "FAILURE: " testcase ": " n " cases ran, not " cases
+      if (json != 0) print "FAILURE: " testcase ": " json " recorded query sets do not read back from their JSON"
+      if (!(under in seen)) print "FAILURE: " testcase ": the rule under test did not run"
       for (r in seen) {
-        if (r == under && cx[r] != 0) print "FAILURE: " case ": the rule under test (" r ") misses an entry (counterexamples above)"
-        if (r != under && r != "real" && cx[r] == 0) print "FAILURE: " case ": the planted rule " r " found no counterexample"
+        if (r == under && cx[r] != 0) print "FAILURE: " testcase ": the rule under test (" r ") misses an entry (counterexamples above)"
+        if (r != under && r != "real" && cx[r] == 0) print "FAILURE: " testcase ": the planted rule " r " found no counterexample"
       }
       need = "returns drops reorders nothing-then-returns"
       if (idx != "grind") need = need " key.star key.other key.lit key.proj key.arrow stopped-queries truncated-queries"
       split(need, ks, " ")
-      for (i in ks) if (cov[ks[i]] + 0 == 0) print "FAILURE: " case ": UNKNOWN: no case covered " ks[i]
-      if (idx != "grind" && fixed != "ok") print "FAILURE: " case ": the writer'"'"'s check with P1 did not write the read whole and name the miss"
+      for (i in ks) if (cov[ks[i]] + 0 == 0) print "FAILURE: " testcase ": UNKNOWN: no case covered " ks[i]
+      if (idx != "grind" && fixed != "ok") print "FAILURE: " testcase ": the writer'"'"'s check with P1 did not write the read whole and name the miss"
     }' work/"$idx".*.out)
   echo "$out"
   if grep -q "^FAILURE: $c: " <<< "$out"; then
