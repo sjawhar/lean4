@@ -174,7 +174,7 @@ public def usageTestVars : Array String :=
 
 /-- The switches of `usageTestVars` that a module's key holds (`usageKeyedTestEnv`). -/
 public def usageKeyedTestVars : Array String :=
-  #["LEAN_USAGE_HEAP_COMPILE_HEAP_TEST", "LEAN_USAGE_SEALED_DROP_TEST"]
+  #["LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST", "LEAN_USAGE_HEAP_COMPILE_HEAP_TEST", "LEAN_USAGE_SEALED_DROP_TEST"]
 
 /--
 The variables of Lean's runtime and frontend that change what a compile does or writes, which a compile inherited
@@ -199,14 +199,16 @@ public def leanRuntimeEnv : BaseIO (Array (String × String)) :=
 /--
 The usage recorders' test-only switches that are set in Lake's environment, each with its value: a module's compile
 gets them as they are, as a test hook (see `src/runtime/mimalloc.cpp`, `src/library/usage_digest.cpp`,
-`Lean.ModuleUsage.sealedDropTest`). Those that can make a compile write other outputs or a record that the cutoff keeps
-on are in the module's key (`usageKeyedTestEnv`): the recorder heap's `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST`, which makes
-the recorders work as before LINUX-2693's heartbeat fix, and the seal's `LEAN_USAGE_SEALED_DROP_TEST`, which leaves
-readers out of the record. The heap's `LEAN_USAGE_HEAP_RESERVE_TEST` and `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST` are
-not: they refuse the heap's reservation, so the usage record names the failure and is never kept (`noskip`), which only
-makes the cutoff keep less, and the outputs are those of a compile without them (`usageCutoffReservation`'s `silent`
-case); in its key they would compile again a module that a test compiled under one of them, whose record the test
-of the failure decides its importers by.
+`Lean.ModuleUsage.sealedDropTest`). All but one are in the module's key (`usageKeyedTestEnv`), since each turns on a
+behaviour that no production compile has: the recorder heap's `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST` (recording kept on
+in the compile's arenas after a failed reservation, as before LINUX-2693's heap fix, which can change a command's
+heartbeats) and `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST` (the recorders as before the heartbeat fix), and the seal's
+`LEAN_USAGE_SEALED_DROP_TEST` (readers left out of the record). The heap's `LEAN_USAGE_HEAP_RESERVE_TEST` is not: a
+compile whose reservation fails can have other heartbeats, and so possibly other outputs, than one whose reservation
+succeeds, but the switch only forces a condition that production has without it, a real reservation failure. Lake
+never keys the reservation's outcome (the address space is a named boundary), and a module whose real reservation
+failed is replayed by its trace in the next build like any other, so leaving the switch out of the key adds no output
+that production does not already accept.
 -/
 public def usageTestEnv : BaseIO (Array (String × String)) :=
   usageTestVars.filterMapM fun name => return (← IO.getEnv name).map (name, ·)

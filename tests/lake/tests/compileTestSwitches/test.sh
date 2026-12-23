@@ -1,33 +1,54 @@
 #!/usr/bin/env bash
 # A switch that reaches a keyed compile is in its key (LINUX-2693, round 1 blocking finding 1). The usage recorders'
-# test-only switches (`usageTestEnv`: `LEAN_USAGE_HEAP_RESERVE_TEST`, `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST`,
-# `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST`, `LEAN_USAGE_SEALED_DROP_TEST`) go to every compile and can change what it writes
-# (the seal's drops readers from the record). Rows, each with the usage cutoff off and on:
-#   set-then-unset  T.A builds with `LEAN_USAGE_SEALED_DROP_TEST` set, then with it unset: the second build must compile
-#                   T.A again (else GAP: outputs built under the switch are kept under a key that does not hold it)
-#   same            the same value twice: the second build compiles nothing (else COST: the switch's key is unstable)
+# test-only switches (`usageTestEnv`) go to every compile. Three of them turn on a behaviour that no production compile
+# has and are keyed (`usageKeyedTestVars`): `LEAN_USAGE_SEALED_DROP_TEST` (readers left out of the record),
+# `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST` (recording kept on in the compile's arenas after a failed reservation) and
+# `LEAN_USAGE_HEAP_COMPILE_HEAP_TEST` (the recorders as before the heartbeat fix). `LEAN_USAGE_HEAP_RESERVE_TEST` only
+# forces a real reservation failure, whose outcome Lake never keys, and stays out of the key. Each switch gets a tree of
+# its own, built three times, with the usage cutoff off and on:
+#   same-<switch>   built twice with the switch set: the second build compiles nothing (else COST: the switch's key is
+#                   unstable)
+#   unset-<switch>  then built with the switch unset: a keyed switch's build must compile T.A again (else GAP: outputs
+#                   built under the switch are kept under a key that does not hold it); the reservation switch's must
+#                   compile nothing (else COST: a switch out of the key keyed)
+# The shared fallback acts only after a failed reservation, so its tree sets `LEAN_USAGE_HEAP_RESERVE_TEST` in all three
+# builds, and only the fallback changes.
 source ../common.sh
 ./clean.sh
 mkdir work
 results=()
+REFUSE=4611686018427387904
 tree() {
   mkdir -p "$1/T"
   printf 'name = "t"\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
   printf 'def a : Nat := 1\n' > "$1/T/A.lean"
 }
+# row NAME KEYED BASE SET: BASE is the environment of all three builds, SET what the first two add to it
+row() {
+  local name=$1 keyed=$2 base=$3 set=$4 d=work/$1-$mode
+  tree $d
+  for i in 1 2; do
+    (cd $d && env $base $set "$LAKE" build T.A) > $d-$i.log 2>&1
+    cat $d-$i.log
+  done
+  (cd $d && env -u ${set%%=*} $base "$LAKE" build T.A) > $d-3.log 2>&1
+  cat $d-3.log
+  if grep -q "Built T.A" $d-2.log; then results+=("same-$name-$mode: COST (the same switch rebuilt T.A)")
+  else results+=("same-$name-$mode: NO GAP"); fi
+  if [ $keyed = keyed ]; then
+    if grep -q "Built T.A" $d-3.log; then results+=("unset-$name-$mode: NO GAP")
+    else results+=("unset-$name-$mode: GAP (T.A kept after the switch was unset)"); fi
+  else
+    if grep -q "Built T.A" $d-3.log; then results+=("unset-$name-$mode: COST (the unkeyed switch rebuilt T.A)")
+    else results+=("unset-$name-$mode: NO GAP"); fi
+  fi
+}
 for mode in plain cutoff; do
   if [ $mode = plain ]; then export LAKE_USAGE_CUTOFF=0; else export LAKE_USAGE_CUTOFF=1; fi
-  d=work/$mode; tree $d
-  (cd $d && LEAN_USAGE_SEALED_DROP_TEST=lakeTestNoSuchReader "$LAKE" build T.A) > work/$mode-1.log 2>&1
-  cat work/$mode-1.log
-  (cd $d && LEAN_USAGE_SEALED_DROP_TEST=lakeTestNoSuchReader "$LAKE" build T.A) > work/$mode-2.log 2>&1
-  cat work/$mode-2.log
-  if grep -q "Built T.A" work/$mode-2.log; then results+=("same-$mode: COST (the same switch rebuilt T.A)")
-  else results+=("same-$mode: NO GAP"); fi
-  (cd $d && env -u LEAN_USAGE_SEALED_DROP_TEST "$LAKE" build T.A) > work/$mode-3.log 2>&1
-  cat work/$mode-3.log
-  if grep -q "Built T.A" work/$mode-3.log; then results+=("set-then-unset-$mode: NO GAP")
-  else results+=("set-then-unset-$mode: GAP (T.A kept after the switch was unset)"); fi
+  row sealed keyed "" LEAN_USAGE_SEALED_DROP_TEST=lakeTestNoSuchReader
+  row fallback keyed LEAN_USAGE_HEAP_RESERVE_TEST=$REFUSE LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST=1
+  row compileheap keyed "" LEAN_USAGE_HEAP_COMPILE_HEAP_TEST=1
+  row reserve unkeyed "" LEAN_USAGE_HEAP_RESERVE_TEST=$REFUSE
 done
 echo "LAYER1-SUMMARY: [$(printf '"%s", ' "${results[@]}" | sed 's/, $//')]"
 ok=1
