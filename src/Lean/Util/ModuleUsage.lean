@@ -2317,11 +2317,16 @@ definition-body rule (LINUX-2693, step 6b), whose own digests will cover stateme
 `recorderHeapFailure` is the error number of the recorder heap's failed reservation (`Lean.usageHeapFailure`), 0 when
 the heap had its arena. When it is not 0, the frontend recorded no reads (unless the test-only fallback
 `LEAN_USAGE_HEAP_SHARED_FALLBACK_TEST=1` ran the recorders in the compile's arenas), the record is `noskip`, and its
-`recorderHeapFailure` field is the string `"recorder heap not reserved: <errno>"` instead of `null`. -/
+`recorderHeapFailure` field is the string `"recorder heap not reserved: <errno>"` instead of `null`.
+
+`serverImports` is whether the header loaded the imports in the language server's mode (`Elab.inServer` in the options
+the header was processed with, `Elab.processHeaderCore`), which loads the server level of `module` imports: no digests
+describe it, so the record is `noskip`. `opts` are the module's final options, which a top-level `set_option` of the
+file changes after the imports loaded. -/
 @[noinline]
 def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Digest))
     (provides : Array Name × Array Name) (indirect : Array Name) (used : NameSet) (lookups : Array Expr)
-    (incrLoaded : Bool) (path : System.FilePath) (opts : Options) (workspace : NameSet := {})
+    (incrLoaded : Bool) (path : System.FilePath) (opts : Options) (serverImports : Bool) (workspace : NameSet := {})
     (recorderHeapFailure : UInt32 := 0) (part? : Option UsekeyPartRequest := none) : IO Unit := do
   -- Before any bookkeeping: none of the writer's own reads may reach the usage data.
   let snapshot ← ReadSnapshot.take
@@ -2471,10 +2476,10 @@ def writeUsage (env : Environment) (nodes : Array Node) (own : Array (Name × Di
   out := arrayJsonInto (out ++ ",\"indirect\":") indirect nameJsonInto
   out := digestJsonInto (out ++ ",\"moduleDigest\":") (moduleDigestOf own)
   let exhausted ← Core.heartbeatExhausted
-  -- A compile in the language server's mode (`Elab.inServer`) loads its imports' server level, which no digests
-  -- describe: its records never keep it.
+  -- A compile whose header loaded the imports in the language server's mode loads their server level, which no
+  -- digests describe: its records never keep it.
   let noskip := incrLoaded || !reads.complete || ownExt?.isNone || exhausted || readsE.closureRead ||
-    Elab.inServer.get opts || recorderHeapFailure != 0
+    serverImports || recorderHeapFailure != 0
   out := out ++ ",\"noskip\":" ++ toString noskip
   out := arrayJsonInto (out ++ ",\"own\":") own pair
   out := arrayJsonInto (out ++ ",\"ownTheorems\":") ownExt.ownTheorems pair

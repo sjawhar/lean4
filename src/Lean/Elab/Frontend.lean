@@ -549,8 +549,12 @@ def runFrontend
           some { path, olean, importArts := setup?.elim {} (·.importArts), compact? := usageCompactFileName?
                  views := usekeyViewsFileName?.getD (path.addExtension "views") }
         | _, _ => none
+      -- the options the header imported with (`Elab.processHeaderCore`): a top-level `set_option` of the file changes
+      -- `finalOpts`, not how its imports loaded
+      let headerOpts := snap.processedResult.get |>.elim finalOpts (·.cmdState.scopes[0]!.opts)
       ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)
-        (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts (workspace := workspace)
+        (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts
+        (serverImports := Elab.inServer.get headerOpts) (workspace := workspace)
         (recorderHeapFailure := heapFailure) (part? := part?)
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
