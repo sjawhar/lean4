@@ -86,7 +86,7 @@ obj_res io_result_mk_error(std::string const & msg) {
 }
 
 /*
-The read record of a compile (`lean --reads=file`, `IO.startReadRecord`), format version 6: each observation that code
+The read record of a compile (`lean --reads=file`, `IO.startReadRecord`), format version 7: each observation that code
 running in this process makes of the file system through the runtime's primitives, one entry per distinct (spelling,
 operation, device, inode), with the phases that made it merged: the path as the primitive got it, made absolute against
 the working directory; the operation (`open`, `exists`, `metadata`, `lstat`, `realpath`, `samefile`, `readdir`, `exec`,
@@ -266,13 +266,13 @@ static void read_record_hold(std::string const & spelling) {
 #endif
 }
 
-/* Records operation `op` on `path`: `st` is the `stat` of the object it reached (null if it failed), `created` whether
-   it allocated the object, and `state` (if not null) the state to record in place of `st`'s (a listing's names). */
-extern "C" LEAN_EXPORT void lean_io_record_observe(char const * path, char const * op, struct stat const * st,
-                                                   uint8_t created, char const * state) {
-    if (!read_record_active()) return;
+/* Records operation `op` on the spelling `spelling` (absolute, or a name that is no path: `lean_io_record_name`): `st`
+   is the `stat` of the object it reached (null if none), `created` whether it allocated the object, and `state` (if not
+   null) the state to record in place of `st`'s (a listing's names). */
+static void record_entry(std::string spelling, char const * op, struct stat const * st, uint8_t created,
+                         char const * state) {
     read_record_key k;
-    k.spelling = record_path(path);
+    k.spelling = std::move(spelling);
     k.op = op;
     if (st) {
         k.dev = std::to_string(static_cast<unsigned long long>(st->st_dev));
@@ -280,7 +280,7 @@ extern "C" LEAN_EXPORT void lean_io_record_observe(char const * path, char const
     }
     bool header = g_read_record_header > 0;
     std::string s = state ? std::string(state) : read_state(st);
-    std::string spelling = k.spelling;
+    std::string held = k.spelling;
     {
         lock_guard<mutex> lock(read_record_mutex());
         auto r = read_record().emplace(std::move(k), read_record_entry());
@@ -289,7 +289,22 @@ extern "C" LEAN_EXPORT void lean_io_record_observe(char const * path, char const
         if (header) e.header = true; else e.code = true;
         if (created) e.created = true;
     }
-    if (!read_record_holds().empty()) read_record_hold(spelling);
+    if (!read_record_holds().empty()) read_record_hold(held);
+}
+
+/* Records operation `op` on `path`: `st` is the `stat` of the object it reached (null if it failed), `created` whether
+   it allocated the object, and `state` (if not null) the state to record in place of `st`'s (a listing's names). */
+extern "C" LEAN_EXPORT void lean_io_record_observe(char const * path, char const * op, struct stat const * st,
+                                                   uint8_t created, char const * state) {
+    if (!read_record_active()) return;
+    record_entry(record_path(path), op, st, created, state);
+}
+
+/* Records operation `op` of `name`, which names no path the record makes absolute (a library name the loader looks up
+   on its own search path, a query of the machine's state), with the state `state`, and no device or inode. */
+extern "C" LEAN_EXPORT void lean_io_record_name(char const * name, char const * op, char const * state) {
+    if (!read_record_active()) return;
+    record_entry(std::string(name), op, nullptr, 0, state);
 }
 
 /* Records `op` on `path` with the object `fd` refers to (from `fstat`). */

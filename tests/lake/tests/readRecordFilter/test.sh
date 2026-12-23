@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The read record leaves out the observations that the toolchain's identity determines (`Lean.ReadRecord.filterEntries`,
-# format version 6), and Lake's verdict on the record it writes must be the verdict on the record of every observation,
+# format version 7), and Lake's verdict on the record it writes must be the verdict on the record of every observation,
 # for a local compile (`ModuleReads.ofLeanRecord`) and one on the build service (`ModuleReads.ofServiceRecord`). Each
 # module of library `T` imports `T.A`, which reads a file the library `needs`, and makes other observations: the
 # header's loads only, a read of the needed file, a listing of a directory (no key), a `metadata` of a file under the

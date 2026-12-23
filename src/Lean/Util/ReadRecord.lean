@@ -16,7 +16,7 @@ import Lean.Util.Path
 public section
 
 /-!
-The read record of a compile (`lean --reads=file`), format version 6: every observation that the compile made of the
+The read record of a compile (`lean --reads=file`), format version 7: every observation that the compile made of the
 file system through the runtime's primitives, its removals, renames and hard links included, as a dependency file
 records a compile's inputs (a C compiler's `-MD`), less those that the toolchain's identity determines
 (`keyedByToolchain`). Lake decides from it whether the compile gets a key (`Lake.ModuleReads`): an observation the key
@@ -49,10 +49,11 @@ module on the search path (`Lean.SearchPath.withoutReadRecord`).
 
 namespace Lean.ReadRecord
 
-/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 6
-leaves out the observations that the toolchain's identity determines (`keyedByToolchain`), which version 5 held, and
-holds the removals, renames and hard links (`remove`, `rmdir`, `rename`, `link`), which version 5 did not record. -/
-def version : Nat := 6
+/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 7
+holds observations that version 6 did not record, so a record of version 6 may lack an observation that leaves a
+compile with no key, and entries that name no path (`lean_io_record_name`: no device, and a spelling not made
+absolute). -/
+def version : Nat := 7
 
 /-- Starts the read record of this process; before it, the runtime records nothing. -/
 @[extern "lean_io_start_read_record"]
