@@ -109,7 +109,10 @@ def no_write(tree, *modules):
     required = {stem(Path(tree), m).with_suffix('.trace') for m in modules}
     assert required <= actual, (tree, required - actual)
     stamps = {base / f'{kind}.stamps{suffix}' for kind in ('source', 'outputs') for suffix in ('', '.lock')}
-    unexpected = actual - required - stamps
+    # Lake's own read record of each module (`Module.readsFile`), which the next build's key covers and which Lake writes
+    # for every service result, held or not (LINUX-2371's architect, 2026-12-23): no output, so no write of one
+    own_reads = {Path(f'{stem(Path(tree), m)}.reads.json') for m in modules}
+    unexpected = actual - required - stamps - own_reads
     assert all(p.suffix == '.log' for p in unexpected), (tree, unexpected)
 
 
