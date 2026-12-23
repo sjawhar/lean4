@@ -22,8 +22,10 @@ export LAKE_USAGE_CUTOFF_TRACE=1
 
 # A check takes a closure module's records from an earlier read of the same build (`Lake.readImports`) only if each file
 # they were read from has the recorded stamp after the check started. Workspaces `a` and `b` require the same path
-# dependency `dep`; each build holds only its own workspace's lock, so `b` can rewrite `dep` during a build of `a`.
+# dependency `dep`. No build can take `dep`'s build lock (a directory stands where its file would be), so `b` can
+# rewrite `dep` during a build of `a`. (With the lock, `b` waits: buildLockNested's L-1.)
 mkdir -p dep a/T b
+mkdir -p dep/.lake/build.lock
 printf 'name = "shared"\n[[lean_lib]]\nname = "D"\n' > dep/lakefile.toml
 printf 'def sharedValue : Nat := 1\n' > dep/D.lean
 for ws in a b; do
@@ -291,10 +293,16 @@ joblog() {
 }
 make_t12 t12-fill plain
 make_t12 t12-view marker
+# A row that rewrites a workspace's build directory during its build runs that build without the workspace's build lock
+# (a directory stands where the lock file would be, `unlock_ws`), as no other process may write there while a build
+# holds it: the usage cutoff then checks those files again in each decision. `relock_ws` gives the lock back.
+unlock_ws() { rm -f "$1/.lake/build.lock"; mkdir -p "$1/.lake/build.lock"; }
+relock_ws() { rmdir "$1/.lake/build.lock"; }
 (
   export LAKE_CACHE_DIR="$PWD/t12-cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   (cd t12-fill && test_run build C.N)
   (cd t12-view && LAKE_ARTIFACT_CACHE=false test_run build C.J)
+  unlock_ws t12-view
   rm -f "$t12_ready" "$t12_release"
   printf 'def tick : Nat := 0\ndef unused : Nat := 0\n' > t12-view/C/Tick.lean
   printf '%s\n' '#eval show IO Unit from do' \
@@ -429,6 +437,7 @@ cp c/.lake/build/lib/lean/C/PM.ir pm.ir.0
 printf 'def ou : Nat := 0\ndef ou2 : Nat := 0\n' > c/C/OU.lean
 { pm_waiter; printf 'def slow2 : Nat := 1\n'; } > c/C/Slow2.lean
 rm -f "$pm_ready" "$pm_release"
+unlock_ws c
 sleep 3
 touch pm-started
 (cd c && "$LAKE" build -v C.X1 C.X2) > extra.log 2>&1 &
@@ -443,6 +452,7 @@ printf 'module\npublic section\nsyntax "mkv" : term\nmacro_rules | `(mkv) => `(2
 (cd c && "$LAKE" env lean C/PM.lean -o .lake/build/lib/lean/C/PM.olean)
 touch "$pm_release"
 wait $pm_pid && rc=0 || rc=$?
+relock_ws c
 cat extra.log
 test_exp $rc != 0
 match_text "Replayed C.X1" extra.log
