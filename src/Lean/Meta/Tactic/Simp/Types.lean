@@ -213,10 +213,12 @@ def Context.simpTheorems (c : Context) : SimpTheoremsArray :=
   let s := c.simpTheoremsUnsealed
   s.foldl (fun x t => noteTreeWhole t.usageTree x) s
 
-/-- Whether `thmId` is erased in the running simp set; records the name it asks about (`SimpTheoremsArray.isErased`). -/
+/-- Whether `thmId` is erased in the running simp set; records the name it asks about (`SimpTheoremsArray.isErased`),
+except under its removal control (`readRecordOffTest`). -/
 @[noinline]
 def Context.isErased (c : Context) (thmId : Origin) : Bool :=
-  c.simpTheoremsUnsealed.isErased thmId
+  if readRecordOffTest 1 then c.simpTheoremsUnsealed.any (·.erased.contains thmId)
+  else c.simpTheoremsUnsealed.isErased thmId
 
 /-- A writer: the context with `thmId` erased from the running simp set (`SimpTheoremsArray.eraseTheorem`, which records
 the names it asks about). -/
@@ -231,10 +233,11 @@ def Context.addTheorem (c : Context) (thmId : Origin) (h : Expr) (config : Confi
   return { c with simpTheoremsRaw := .mk (← c.simpTheoremsUnsealed.addTheorem thmId h (config := config)) }
 
 /-- Whether the local definition `fvarId` is to unfold in the running simp set; records the name it asks about
-(`SimpTheoremsArray.isLetDeclToUnfold`). -/
+(`SimpTheoremsArray.isLetDeclToUnfold`), except under its removal control (`readRecordOffTest`). -/
 @[noinline]
 def Context.isLetDeclToUnfold (c : Context) (fvarId : FVarId) : Bool :=
-  c.simpTheoremsUnsealed.isLetDeclToUnfold fvarId
+  if readRecordOffTest 3 then c.simpTheoremsUnsealed.any (·.toUnfold.contains fvarId.name)
+  else c.simpTheoremsUnsealed.isLetDeclToUnfold fvarId
 
 /-- The context with `f` applied to the running simp set's first set (the one a simp call's arguments change); no
 change when the set is empty. -/
@@ -291,9 +294,12 @@ def Context.setMemoize (c : Context) (flag : Bool) : Context :=
 def Context.setZetaDeltaSet (c : Context) (zetaDeltaSet : FVarIdSet) (initUsedZetaDelta : FVarIdSet) : Context :=
   { c with zetaDeltaSet, initUsedZetaDelta }
 
+/-- Whether `declName` is to unfold in the running simp set; records the name it asks about
+(`SimpTheoremsArray.isDeclToUnfold`), except under its removal control (`readRecordOffTest`). -/
 @[noinline]
 def Context.isDeclToUnfold (ctx : Context) (declName : Name) : Bool :=
-  ctx.simpTheoremsUnsealed.isDeclToUnfold declName
+  if readRecordOffTest 2 then ctx.simpTheoremsUnsealed.any (·.toUnfold.contains declName)
+  else ctx.simpTheoremsUnsealed.isDeclToUnfold declName
 
 structure UsedSimps where
   -- We should use `PHashMap` because we backtrack the contents of `UsedSimps`
@@ -610,17 +616,20 @@ side's, as `DiscrTree.getMatchWithExtra` finds them in every set's `pre` and `po
 erased theorems left out. The recorded retrieval of LINUX-4034's seal, for code outside the toolchain that looks up the
 running set (machcsl-riscv's `regRead`): it records the keys it computes on each tree, each entry it returns for the
 usage writer's self-check, and the name it asks about whether erased, so a reader through it compiles again only when
-an entry its queries can return, or a name it asked about, changed.
+an entry its queries can return, or a name it asked about, changed. Under its removal control (`readRecordOffTest`) it
+records none of these: its queries run on tree `0`.
 -/
 @[noinline]
 def getMatchingSimpTheorems (e : Expr) : SimpM (Array (SimpTheorem × Nat)) := do
+  let off := readRecordOffTest 0
   let mut out := #[]
   for thms in (← getSimpTheoremsRaw) do
     for (tree, trie) in [(thms.pre, (0 : UInt64)), (thms.post, 1)] do
-      let usageTree := usageTreeId thms.usageTree trie
+      let usageTree := if off then 0 else usageTreeId thms.usageTree trie
       for (thm, n) in ← withSimpIndexConfig <| tree.getMatchWithExtraIn e usageTree do
         let thm := noteTreeReturned usageTree thm.origin.key thm
-        unless noteTreeName thm.origin.key (thms.erased.contains thm.origin) do
+        let erased := thms.erased.contains thm.origin
+        unless (if off then erased else noteTreeName thm.origin.key erased) do
           out := out.push (thm, n)
   return out
 
