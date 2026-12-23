@@ -173,7 +173,10 @@ def main (args : List String) : IO UInt32 := do
   let fixtures : FilePath := fixtures
   let tree : FilePath ← IO.FS.realPath tree
   let fails : IO.Ref (Array String) ← IO.mkRef #[]
-  let env ← importModules #[{ module := `Lake }, { module := `Lake.CLI.Main }] {}
+  -- The load that `placeEvents` runs reads Lake's `initialize` refs (`Lake.loadObserver`), which the interpreter has
+  -- only where the import runs the initializers
+  unsafe enableInitializersExecution
+  let env ← importModules (loadExts := true) #[{ module := `Lake }, { module := `Lake.CLI.Main }] {}
   let placer ← if env.contains `Lake.Resident.placeEvents then some <$> evalPlacer env else pure none
   check fails placer.isSome "Lake.Resident.placeEvents is missing"
   -- The oracle must reject an owned path classified as `other`, and a wrong class of a path that names nothing

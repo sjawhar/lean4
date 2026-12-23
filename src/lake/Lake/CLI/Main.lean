@@ -20,6 +20,7 @@ import Lake.Build.Target.Fetch
 import Lake.Load.Package
 import Lake.Load.Workspace
 import Lake.Load.Toml
+import Lake.Load.Record
 import Lake.Util.IO
 import Lake.Util.Git
 import Lake.Util.Proc
@@ -158,7 +159,9 @@ def LakeOptions.computeEnv (opts : LakeOptions) : EIO CliError Lake.Env := do
 
 /-- Make a `LoadConfig` from a `LakeOptions`. -/
 public def LakeOptions.mkLoadConfig (opts : LakeOptions) : EIO CliError LoadConfig := do
-  let some wsDir ← resolvePath? opts.rootDir
+  let wsDir? ← resolvePath? opts.rootDir
+  noteLoad fun _ => .realPath opts.rootDir wsDir?
+  let some wsDir := wsDir?
     | throw <| .missingRootDir opts.rootDir
   return {
     lakeArgs? := opts.args.toArray

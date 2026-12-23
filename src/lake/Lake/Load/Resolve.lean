@@ -15,6 +15,7 @@ import Lake.Config.Monad
 import Lake.Load.Materialize
 import Lake.Load.Lean.Eval
 import Lake.Load.Package
+import Lake.Load.Record
 import Init.Data.Vector.Lemmas
 import Init.Data.Range.Polymorphic.Iterators
 import Init.Data.Range.Polymorphic.Lemmas
@@ -274,7 +275,9 @@ def reuseManifest
     -- Move packages directory
     if let some oldRelPkgsDir := manifest.packagesDir? then
       let oldPkgsDir := ws.dir / oldRelPkgsDir
-      if oldRelPkgsDir.normalize != ws.relPkgsDir.normalize && (← oldPkgsDir.pathExists) then
+      let found ← oldPkgsDir.pathExists
+      noteLoad fun _ => .probe oldPkgsDir found
+      if oldRelPkgsDir.normalize != ws.relPkgsDir.normalize && found then
         logInfo s!"workspace packages directory changed; \
           renaming '{oldPkgsDir}' to '{ws.pkgsDir}'"
         let doRename : IO Unit := do
@@ -282,6 +285,8 @@ def reuseManifest
           IO.FS.rename oldPkgsDir ws.pkgsDir
         if let .error e ← doRename.toBaseIO then
           error s!"could not rename workspace packages directory: {e}"
+        noteLoad fun _ => .wrote oldPkgsDir
+        noteLoad fun _ => .wrote ws.pkgsDir
   | .error (.noFileOrDirectory ..) =>
     validateNames #[]
     logInfo s!"{rootName}: no previous manifest, creating one from scratch"
@@ -371,9 +376,11 @@ def Workspace.updateToolchain
   (ws : Workspace) (rootDeps : Array MaterializedDep)
 : LoggerIO PUnit := do
   let rootToolchainFile := ws.root.dir / toolchainFileName
+  noteLoad fun _ => .read (ws.dir / toolchainFileName)
   let rootTc? ← ToolchainVer.ofDir? ws.dir
   let s : ToolchainState := ⟨ws.root.baseName, rootTc?, #[], ws.root.fixedToolchain⟩
   let ⟨src, tc?, tcs, fixed⟩ ← rootDeps.foldlM (init := s) fun s dep => do
+    noteLoad fun _ => .read (ws.dir / dep.relPkgDir / toolchainFileName)
     let depTc? ← ToolchainVer.ofDir? (ws.dir / dep.relPkgDir)
     let some depTc := depTc?
       | return s
@@ -537,6 +544,7 @@ def Workspace.writeManifest
     packages := manifestEntries
   }
   manifest.save ws.manifestFile
+  noteLoad fun _ => .wrote ws.manifestFile
 
 /-- Run a package's `post_update` hooks. -/
 def Package.runPostUpdateHooks (pkg : Package) : LakeT LoggerIO PUnit := do

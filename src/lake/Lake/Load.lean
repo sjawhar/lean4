@@ -13,6 +13,7 @@ public import Lake.Load.Lean.Eval
 public import Lake.Load.Manifest
 public import Lake.Load.Materialize
 public import Lake.Load.Package
+public import Lake.Load.Record
 public import Lake.Load.Resolve
 public import Lake.Load.Toml
 public import Lake.Load.Workspace

@@ -116,6 +116,10 @@ public def processState : Array (Name × StateClass) := #[
     life (`configImports`): the process ends after a build that makes it pass one (`Server.serveBuild`)"),
   (`Lake.beforeImportEnv, .kept "set once the process has finished a load that imported: a later import \
     records that the check before the load missed it (`Server.importsAgain`, `missedHandover`)"),
+  (`Lake.afterImportEnv, .kept "set by each load of the resident process to its build's import hold, and unset when \
+    the load ends (`Server.importHold`, `Server.endLoad`)"),
+  (`Lake.loadObserver, .kept "set only by a build that loads, from before its driver parses the command line to the \
+    end of its load (`Server.runBuild`, `Server.endLoad`)"),
   (`Lake.buildSlots, .reset),
   (`Lake.lentSlotWaits, .reset),
   (`Lake.CacheToken.cached, .reset),
@@ -638,6 +642,71 @@ public def writeSites : Array (Name × WriteClass) := #[
     "the log of `LAKE_RESIDENT_WATCH_LOG` and the keep's pending files beside it"),
   (`Lake.Resident.PendingLog.remove, .unstamped "a keep's pending file beside the log of `LAKE_RESIDENT_WATCH_LOG`"),
   (`Lake.Resident.startServe, residentFile)
+]
+
+/--
+How a definition of Lake's load (`Lake.Load`, the CLI's `--packages` parse in `lakeLongOption` and `mkLoadConfig`) that
+reads a file, probes a path, lists a directory or starts a process stands to the load's recorder (`Lake.noteLoad`),
+whose record decides whether the resident process reuses the loaded workspace.
+-/
+public inductive LoadReadClass where
+  /-- It tells `noteLoad` what each of its `reads` reads, before the read, or the state after its own write. -/
+  | recorded (reads : Nat) (why : String)
+  /-- Each of its callers in the load tells `noteLoad` what it reads. -/
+  | byCaller (why : String)
+  /-- A lookup of the update path, whose answer the manifest that the load writes pins: the next load reads the
+  manifest, not this. -/
+  | pinnedByManifest (why : String)
+  /-- No step of the load of `lake build` calls it. -/
+  | notLoad (why : String)
+  /-- The resident process calls it before a load, with the recorder unarmed, and decides no reuse by it. -/
+  | resident (why : String)
+
+/-- Each definition of Lake's load that reads, other than through another definition of this table. -/
+public def loadReadSites : Array (Name × LoadReadClass) := #[
+  -- `CLI/Main.lean`
+  (`Lake.LakeOptions.mkLoadConfig, .recorded 1 "the workspace root's real path"),
+  -- `Load/Manifest.lean`
+  (`Lake.Manifest.load, .recorded 1 "the root manifest, and each dependency's"),
+  (`Lake.Manifest.loadEntries, .recorded 1 "a `--packages` file, and the package overrides file"),
+  -- `Load/Toml.lean`
+  (`Lake.loadLakeConfig, .recorded 1 "whether the system configuration file exists"),
+  (`Lake.loadLakeConfigCore, .recorded 1 "the system configuration file"),
+  (`Lake.loadTomlConfig, .recorded 1 "a package's TOML configuration file"),
+  -- `Load/Package.lean`
+  (`Lake.resolveConfigFile, .recorded 5 "the real path of each configuration file that it tries, and whether \
+    `lakefile.toml` is beside a `lakefile.lean`"),
+  (`Lake.configFileExists, .notLoad "whether a configuration file exists, for `lake cache stage`, `lake clean` and \
+    `lake env`"),
+  (`Lake.realConfigFile, .notLoad "the configuration file of `lake setup-file` (`Lake.setupFile`)"),
+  -- `Load/Lean/Elab.lean`
+  (`Lake.importIdentity, .byCaller "the import cache's key: `importModulesUsingCache` records each module that an \
+    import reads outside the toolchain's, which the resident process's key covers"),
+  (`Lake.importModulesUsingCache, .recorded 1 "each module of a lakefile's import outside the toolchain's, with each \
+    file that the import read for it, after the import"),
+  (`Lake.configImportCached, .resident "`Server.importsAgain`'s check before a load, which hands a build over and \
+    decides no reuse"),
+  (`Lake.elabConfigFile, .recorded 1 "the lakefile, where Lake elaborates it"),
+  (`Lake.importConfigFileCore, .byCaller "the compiled configuration, which `importConfigFile` notes before it probes \
+    it"),
+  (`Lake.importConfigFile, .recorded 7 "the lakefile, the compiled configuration and its trace before they are read, \
+    and both again after Lake writes them"),
+  -- `Load/Materialize.lean`
+  (`Lake.materializeGitRepo, .recorded 12 "the remote URL, the revision and the working tree's state that the load \
+    leaves in the repository"),
+  (`Lake.materializeGitRepo.resolveUrl, .recorded 2 "whether a URL is a local path, and its real path"),
+  (`Lake.materializeGitRepo.checkout, .byCaller "the revision that it checks out, which `materializeGitRepo` notes"),
+  (`Lake.materializeGitRepo.checkDiff, .byCaller "the working tree's state, which `materializeGitRepo` notes"),
+  (`Lake.mkPath, .recorded 3 "whether a copied dependency's directory exists, and the copy that the load makes"),
+  (`Lake.Dependency.materialize, .pinnedByManifest "Reservoir's lookups of a package and its versions"),
+  (`Lake.Dependency.materialize.materializeGit, .recorded 1 "the revision of the dependency that the update took"),
+  (`Lake.Dependency.materialize.mkDep, .recorded 1 "the dependency directory's real path"),
+  (`Lake.PackageEntry.materialize.mkDep, .recorded 1 "the dependency directory's real path"),
+  -- `Load/Resolve.lean`
+  (`Lake.reuseManifest, .recorded 1 "whether the manifest's packages directory exists, and both directories after the \
+    load renames it"),
+  (`Lake.Workspace.updateToolchain, .recorded 4 "the `lean-toolchain` files of the root and of its direct \
+    dependencies; Lake ends the build where it updates the toolchain")
 ]
 
 /--

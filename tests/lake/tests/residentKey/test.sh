@@ -351,8 +351,8 @@ case_loadInputs-packageOverrides() {
 }
 
 # A read-only input of the load that the load makes after it has read it: leanDep's changed lakefile, which the load
-# elaborates after it read the package overrides, writes them, to load leanDep from leanDepAlt. That load's workspace did
-# not read them, so the next build does not reuse it: a fresh process loads (`handed_over`), as a fresh Lake reads them.
+# elaborates after it read the package overrides, writes them, to load leanDep from leanDepAlt. That load's record holds
+# them absent, so the next build loads again, in the same process (`reloaded_same`), as a fresh Lake reads them.
 # No lakefile here is a `module`, so that leanDepAlt's gives no second imports array (`newArray`).
 case_loadInputs-overridesDuringLoad() {
   enter loadInputs-overridesDuringLoad
@@ -390,7 +390,7 @@ EOF
   test_exp "$(cat "$FRESH/depInfo")" = 'alt one'
   [ "$(cat depInfo)" = 'alt one' ] || fail "loadInputs-overridesDuringLoad: the build after a load that made the" \
     "package overrides after it read them wrote depInfo '$(cat depInfo)', a fresh Lake 'alt one'"
-  handed_over
+  reloaded_same
 }
 
 # Package overrides present before a workspace's first build, which finds no root manifest: that load updates the
@@ -445,8 +445,8 @@ case_loadInputs-packagesFile() {
 
 # The --packages file changes after the build's command line was read, before its load (held at the load,
 # LAKE_RESIDENT_HOLD_LOAD): the load applies the entries that the command line's read gave, so the next build loads
-# again, in a fresh process (`handed_over`), as a fresh Lake reads the changed file. The held build is the second load,
-# once the root has a manifest: a load with none reads no --packages file and is not kept where that file names a
+# again, in the same process (`reloaded_same`), as a fresh Lake reads the changed file. The held build is the second
+# load, once the root has a manifest: a load with none reads no --packages file and is not kept where that file names a
 # package. With the process off, the build runs before the change.
 case_loadInputs-packagesFileDuringParse() {
   local hold client
@@ -481,7 +481,7 @@ case_loadInputs-packagesFileDuringParse() {
   test_exp "$(cat "$FRESH/depInfo")" = 'alt one'
   [ "$(cat depInfo)" = 'alt one' ] || fail "$CASE: the build after a load whose --packages file changed after the" \
     "command line's read wrote depInfo '$(cat depInfo)', a fresh Lake 'alt one'"
-  handed_over
+  reloaded_same
 }
 
 case_loadInputs-packagesOption() {
@@ -520,6 +520,175 @@ case_loadInputs-depConfigChoice() {
     "dependency whose entry names no configuration file, the build wrote depInfo '$(cat depInfo)', a fresh Lake" \
     "'one lean'"
   same_builder
+}
+
+# A dependency whose package overrides entry names its configuration with no extension, and whose directory under
+# .lake/packages the first build makes with only lakefile.toml: it clones gitDep (`git`) or copies tomlDep (`path` with
+# `copy`). A lakefile.lean written there after that build makes the next build load it, as a fresh Lake does. Its
+# `module` header gives the root's imports array, which the process holds, so it loads in the same process
+# (`reloaded_same`).
+# made_dep_choice NAME FIELDS: the root manifest, then a package overrides entry of NAME with the fields FIELDS and no
+# `configFile`; the target depConfig writes the configuration file that the loaded NAME was read from
+made_dep_choice() {
+  local dir=.lake/packages/$1
+  cat >> lakefile.lean <<EOF
+
+target depConfig pkg : Unit := Job.async do
+  let some dep ← findPackageByName? \`$1 | error "residentKey: no $1"
+  IO.FS.writeFile (pkg.dir / "depConfig") dep.relConfigFile.toString
+EOF
+  timeout 60 "$LAKE" resolve-deps > resolve.out 2>&1 || { cat resolve.out; fail "resolve-deps failed"; }
+  rm -rf "$dir"
+  printf '{"version":"1.3.0","packages":[{"scope":"","name":"%s","inherited":false,%s}]}\n' "$1" "$2" \
+    > .lake/package-overrides.json
+  first -- depConfig
+  test_exp "$(cat depConfig)" = lakefile.toml
+  test_exp ! -e "$dir/lakefile.lean"
+  printf 'module\nimport Lake\nopen Lake DSL\n\npublic section\n\npackage %s\n' "$1" > "$dir/lakefile.lean"
+  against_fresh -- depConfig
+  both_exit 0
+  test_exp "$(cat "$FRESH/depConfig")" = lakefile.lean
+  [ "$(cat depConfig)" = lakefile.lean ] || fail "$CASE: after lakefile.lean was written into the directory that the" \
+    "first build made for $1, whose entry names no configuration file, the build read $(cat depConfig), a fresh" \
+    "Lake lakefile.lean"
+  reloaded_same
+}
+case_loadInputs-clonedDepConfigChoice() {
+  local rev
+  enter loadInputs-clonedDepConfigChoice
+  make_git_dep
+  made_dep_choice gitDep "\"type\":\"git\",\"url\":\"$PWD/origin\",\"rev\":\"$rev\""
+}
+case_loadInputs-copiedDepConfigChoice() {
+  enter loadInputs-copiedDepConfigChoice
+  made_dep_choice tomlDep '"type":"path","dir":"./tomlDep","copy":true'
+}
+
+# A `git` dependency whose package overrides entry names a branch, not a commit id, as its revision: each load fetches
+# that branch (`materializeGitRepo`). After the first build, origin's branch gains a commit, and the next build must
+# check that commit out and build it, as a fresh Lake does. The entry names gitDep's configuration file, so that only
+# its revision differs from the root manifest's entry.
+case_loadInputs-movingRev() {
+  local rev
+  enter loadInputs-movingRev
+  make_git_dep resident
+  cat >> lakefile.lean <<'EOF'
+
+target depData pkg : Unit := Job.async do
+  let some dep ← findPackageByName? `gitDep | error "residentKey: no gitDep"
+  IO.FS.writeFile (pkg.dir / "depData") (← IO.FS.readFile (dep.dir / "data.txt"))
+EOF
+  timeout 60 "$LAKE" resolve-deps > resolve.out 2>&1 || { cat resolve.out; fail "resolve-deps failed"; }
+  printf '{"version":"1.3.0","packages":[{"type":"git","scope":"","name":"gitDep","inherited":false,%s}]}\n' \
+    "\"url\":\"$PWD/origin\",\"rev\":\"resident\",\"configFile\":\"lakefile.toml\"" > .lake/package-overrides.json
+  first -- depData
+  test_exp "$(cat depData)" = one
+  commit_origin two
+  against_fresh -- depData
+  both_exit 0
+  test_exp "$(cat "$FRESH/depData")" = two
+  test_exp "$(git -C "$FRESH/.lake/packages/gitDep" rev-parse HEAD)" = "$(git -C origin rev-parse HEAD)"
+  [ "$(cat depData)" = two ] || fail "$CASE: after the branch that the package overrides name as gitDep's revision" \
+    "gained a commit, the build read depData '$(cat depData)', a fresh Lake 'two' from that commit"
+  test_exp "$(git -C .lake/packages/gitDep rev-parse HEAD)" = "$(git -C origin rev-parse HEAD)"
+  expect_resident "$RB_PID"
+}
+
+# The root's lakefile imports Helper, a module of the case's own on LEAN_PATH (mods/), which imports Inner; the target
+# configured writes Helper's value, which is Inner's. Each part replaces Inner's .olean alone, with a new value, while
+# Helper's stays: the next build must write the new value, as a fresh Lake does, which imports the lakefile's .olean
+# over the modules there now. `noinline` keeps each value a call into the module that defines it.
+# imported_inner DIR TEXT: compiles Inner, whose innerValue gives TEXT, and renames its .olean into DIR
+imported_inner() {
+  local tmp
+  tmp=$(mktemp -d "$PWD/inner.XXXXXX")
+  printf '@[noinline] def innerValue (_ : Unit) : String := "%s"\n' "$2" > "$tmp/Inner.lean"
+  (cd "$WORK" && timeout 60 "$LAKE" env lean -R "$tmp" -o "$tmp/Inner.olean" "$tmp/Inner.lean") \
+    > "$tmp/lean.out" 2>&1 || { cat "$tmp/lean.out"; fail "$CASE: the module Inner did not compile"; }
+  mkdir -p "$1"
+  mv "$tmp/Inner.olean" "$1/"
+}
+# imported_module_root: the root lakefile, which imports Helper, and mods/ with Inner, of value `one`, and Helper
+imported_module_root() {
+  local mods=$PWD/mods
+  cat > lakefile.lean <<'EOF'
+import Lake
+import Helper
+open Lake DSL
+
+package residentKey
+
+target configured pkg : Unit := Job.async do
+  IO.FS.writeFile (pkg.dir / "configured") (helperValue ())
+EOF
+  imported_inner "$mods" one
+  printf 'import Inner\n\n@[noinline] def helperValue (_ : Unit) : String := innerValue ()\n' > "$mods/Helper.lean"
+  (cd "$WORK" && LEAN_PATH=$mods timeout 60 "$LAKE" env lean -R "$mods" -o "$mods/Helper.olean" "$mods/Helper.lean") \
+    > helper.out 2>&1 || { cat helper.out; fail "$CASE: the module Helper did not compile"; }
+}
+# imported_module_result PART [NAME=VALUE ...]: `against_fresh` with these settings after PART: both builds exit 0 and
+# the fresh one writes `two`; where the case's build wrote another value, adds PART to DIFFERED and returns 1
+imported_module_result() {
+  local part=$1
+  shift
+  against_fresh "$@" "LEAN_PATH=$PWD/mods" -- configured
+  both_exit 0
+  test_exp "$(cat "$FRESH/configured")" = two
+  expect_resident "$RB_PID"
+  [ "$(cat configured)" = two ] && return
+  DIFFERED+=("$part, the build wrote configured '$(cat configured)', a fresh Lake 'two';")
+  return 1
+}
+# Part 1 first builds with nothing changed: the process reuses the kept workspace, whose record holds the imported
+# modules. It then replaces Inner's .olean between two builds. Part 2, in a workspace of its own, replaces it while the
+# load is held after its import has read it (the second point of LAKE_RESIDENT_HOLD_LOAD, `<file>.import`): the
+# workspace that the load keeps holds the old Inner. Each load writes the first point's line in load.go.held, which
+# counts them. With the process off, part 2's first build runs before the replace. The case collects each part's
+# difference from a fresh Lake, so that one run shows both.
+case_loadInputs-importedModule() {
+  local client hold DIFFERED=()
+  enter loadInputs-importedModule
+  imported_module_root
+  # The load records a module written less than 2 s before its import as changed (`Server.changeStepMs`)
+  sleep 2.1
+  first "LEAN_PATH=$PWD/mods" -- configured
+  test_exp "$(cat configured)" = one
+  build "LEAN_PATH=$PWD/mods" -- configured
+  want_exit 0
+  same_builder
+  if resident_on; then
+    [ "$(rfield "$RB_PID" reloaded)" = false ] || fail "$CASE: a build with nothing changed after a load that imported" \
+      "Helper and Inner loaded the workspace again"
+  fi
+  imported_inner mods two
+  imported_module_result "after Inner's .olean was replaced between two builds" || true
+  stop_residents
+  mkdir held
+  cd held
+  imported_module_root
+  hold=LAKE_RESIDENT_HOLD_LOAD=$PWD/load.go
+  GATES+=("$PWD/load.go" "$PWD/load.go.import.go")
+  touch load.go load.go.import
+  start_build "$hold" "LEAN_PATH=$PWD/mods" -- configured
+  client=$RB_PID
+  if resident_on; then
+    poll 60 test -e load.go.import.held || fail "$CASE: the load reached no hold after its import within 60 s"
+  else
+    collect "$client"
+  fi
+  imported_inner mods two
+  touch load.go.import.go
+  if resident_on; then collect "$client"; fi
+  want_exit 0
+  expect_resident "$RB_PID"
+  test_exp "$(cat configured)" = one
+  rm load.go.import
+  if imported_module_result "after Inner's .olean was replaced in the load, once its import had read it" "$hold" &&
+    resident_on; then
+    test_exp "$(wc -l < load.go.held)" = 2
+  fi
+  cd ..
+  [ ${#DIFFERED[@]} = 0 ] || fail "$CASE: ${DIFFERED[*]}"
 }
 
 # root_lakefile LIB: a root lakefile.lean of package residentKey with the library LIB and the target configured, which
@@ -570,7 +739,7 @@ EOF
 }
 
 # The same root, which requires leanDep, beside which leanDep's lakefile writes lakefile.lean while the load elaborates
-# it: that load's workspace did not read it, so the next build loads it in a fresh process (`handed_over`), as a fresh
+# it: that load's record holds it absent, so the next build loads it in the same process (`reloaded_same`), as a fresh
 # Lake does.
 case_loadInputs-rootLakefileDuringLoad() {
   enter loadInputs-rootLakefileDuringLoad
@@ -595,7 +764,7 @@ EOF
   test_exp -f lakefile.lean
   against_fresh -- configured
   lean_root_result loadInputs-rootLakefileDuringLoad 'during the load'
-  handed_over
+  reloaded_same
 }
 
 case_loadInputs-configFileOption() {
@@ -720,6 +889,12 @@ handed_over() {
   new_builder
   import_fields "${1:-}" 1
   OLD_BUILDER=$(builder_of "$RB_PID")
+}
+# reloaded_same: the case's process loaded the last build's workspace again itself (`reloaded`), with no handover
+reloaded_same() {
+  same_builder
+  if resident_on; then test_exp "$(rfield "$RB_PID" reloaded)" = true; fi
+  import_fields "" null
 }
 # same_output: the case's build printed what the fresh build printed, less job times and the fresh tree's path
 same_output() {
@@ -1403,6 +1578,7 @@ run_cases otherLakeBuild lakeBuildChangeRace lakeBuildChange \
   loadInputs-leanDep-lakefile loadInputs-tomlDep-lakefile loadInputs-lakefileOlean loadInputs-lakefileTrace \
   loadInputs-packageOverrides loadInputs-overridesDuringLoad loadInputs-overridesNoManifest loadInputs-lakeConfig \
   loadInputs-packagesFile loadInputs-packagesFileDuringParse loadInputs-packagesOption loadInputs-depConfigChoice \
+  loadInputs-clonedDepConfigChoice loadInputs-copiedDepConfigChoice loadInputs-movingRev loadInputs-importedModule \
   loadInputs-rootLakefileDuringBuild loadInputs-rootLakefileDuringLoad loadInputs-configFileOption loadInputs-R \
   loadInputs-update loadInputs-lakeEnv secondImport \
   newArray fetchedLakefile headerChanged twoArrays exitDecidedOnce waitingAfterImports exitBackstop \

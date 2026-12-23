@@ -1637,13 +1637,201 @@ private def checkOnly (env : Environment) (fails : Fails) : IO Unit := do
     service or take a field out of a stream, {guardedSites} of them in check-only mode; {rows.size} table entries"
   checkOnlyShapes env fails
 
+/-! ## `loadRecorder` -/
+
+/-
+The load's reads: each definition of `Lake.Load`, and of the CLI's `--packages` parse and `mkLoadConfig`, that reads a
+file, probes a path, lists a directory or starts a process (each `git` query among them) has a row in
+`Lake.Resident.loadReadSites`. A read is a call of a primitive below, or of a Lake definition outside that scope that
+reaches one through its calls, or of a definition of the scope that reads and has no row; a call of a definition that
+has a row is that definition's read, not its caller's. A `recorded` row calls the load's recorder (`Lake.noteLoad`)
+and gives its count of reads, so that a read added to it fails until its row says how it is recorded.
+-/
+
+private def readPrims : Array Name :=
+  #[`IO.FS.readFile, `IO.FS.readBinFile, `IO.FS.lines, `IO.FS.Handle.read, `IO.FS.Handle.readToEnd,
+    `IO.FS.Handle.readBinToEnd, `IO.FS.Handle.getLine, `Lean.readModuleData, `Lean.importModules,
+    `System.FilePath.pathExists, `System.FilePath.isDir, `System.FilePath.metadata, `System.FilePath.symlinkMetadata,
+    `IO.FS.realPath, `Lean.findOLean, `System.FilePath.readDir, `System.FilePath.walkDir, `IO.Process.spawn,
+    `IO.Process.output, `IO.Process.run]
+
+-- An open reads its file unless its mode is one that only writes
+private def writeOnlyModes : Array Name := #[`IO.FS.Mode.write, `IO.FS.Mode.writeNew, `IO.FS.Mode.append]
+
+private def loadCliDecls : Array Name := #[`Lake.lakeLongOption, `Lake.LakeOptions.mkLoadConfig]
+
+-- Where the load of `lake build` starts: the driver's parse of the command line, its `mkLoadConfig`, and the load
+private def loadStarts : Array Name := #[`Lake.lakeLongOption, `Lake.LakeOptions.mkLoadConfig, `Lake.loadWorkspace]
+
+-- Definitions that read nothing themselves but must tell the recorder: the update path's override sources
+-- (`loadWorkspace`), the manifest that the update path writes, and an entry's revision that each fresh load fetches
+-- again (`PackageEntry.materialize`)
+private def loadPins : Array Name :=
+  #[`Lake.loadWorkspace, `Lake.Workspace.writeManifest, `Lake.PackageEntry.materialize]
+
+private def loadClasses : Array String := #["recorded", "byCaller", "pinnedByManifest", "notLoad", "resident"]
+
+private def inLoadScope (env : Environment) (name : Name) : Bool :=
+  loadCliDecls.contains (ownerOf (userName name)) ||
+    (env.getModuleIdxFor? name).any fun i => (`Lake.Load).isPrefixOf env.header.moduleNames[i]!
+
+/-- The reads in `e`: each call of a primitive (an open, unless its mode only writes) or of a constant that `reads`
+holds, in the order written. -/
+private partial def readCalls (reads : Name → Bool) (e : Expr) : Array Name :=
+  match e with
+  | .app .. =>
+    let fn := e.getAppFn
+    let args := e.getAppArgs
+    let here : Array Name := match fn with
+      | .const c _ =>
+        if c == `IO.FS.Handle.mk || c == `IO.FS.withFile then
+          if args.any (fun a => match a with | .const m _ => writeOnlyModes.contains m | _ => false) then #[] else #[c]
+        else if readPrims.contains c || reads c then #[c] else #[]
+      | _ => readCalls reads fn
+    args.foldl (init := here) fun acc a => acc ++ readCalls reads a
+  | .const c _ => if readPrims.contains c || c == `IO.FS.Handle.mk || c == `IO.FS.withFile || reads c then #[c] else #[]
+  | .lam _ _ b _ => readCalls reads b
+  | .letE _ _ v b _ => readCalls reads v ++ readCalls reads b
+  | .mdata _ b | .proj _ _ b => readCalls reads b
+  | _ => #[]
+
+-- The facet tables, values whose functions a build runs, not the load (as `reachFrom` skips them)
+private def facetTable (c : Name) : Bool :=
+  let last := lastString (userName c)
+  last.endsWith "FacetConfig" || last == "initFacetConfigs"
+
+/-- The owners (`ownerOf`) of the Lake definitions that `starts` reach through their calls, not through `stop`. A
+`partial def`'s calls are those of its body (`<name>._unsafe_rec`). -/
+private def reachOwners (env : Environment) (starts : Array Name) (stop : NameSet) : NameSet := Id.run do
+  let mut reached : NameSet := {}
+  let mut seen : NameSet := {}
+  let mut todo : Array Name := #[]
+  for s in starts do
+    if let some d := findDecl? env s then todo := todo.push d
+  while !todo.isEmpty do
+    let decl := todo.back!
+    todo := todo.pop
+    if seen.contains decl then continue
+    seen := seen.insert decl
+    let owner := ownerOf (userName decl)
+    if stop.contains owner then continue
+    reached := reached.insert owner
+    let some info := env.find? decl | continue
+    let body := (#[decl.str "_unsafe_rec"].filter env.contains) ++ usedConsts info ++
+      (Lean.Compiler.getImplementedBy? env decl).toArray
+    for c in body do
+      if inLake env c && !facetTable c && !seen.contains c then todo := todo.push c
+  return reached
+
+private def loadRecorder (env : Environment) (fails : Fails) : IO Unit := do
+  let decls := lakeDecls env
+  -- The Lake definitions outside the scope that reach a primitive: those that call one, then their callers; a `partial
+  -- def`'s body (`<name>._unsafe_rec`) is its own
+  let mut callers : Std.HashMap Name (Array Name) := {}
+  let mut reaching : NameSet := {}
+  let mut todo : Array Name := #[]
+  for (n, info) in decls do
+    if inLoadScope env n || facetTable n then continue
+    let some body := info.value? (allowOpaque := true) | continue
+    if !(readCalls (fun _ => false) body).isEmpty then
+      reaching := reaching.insert n
+      todo := todo.push n
+    for c in body.getUsedConstants ++ (Lean.Compiler.getImplementedBy? env n).toArray do
+      callers := callers.insert c ((callers.getD c #[]).push n)
+    let owner := ownerOf n
+    if owner != n then callers := callers.insert n ((callers.getD n #[]).push owner)
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    for caller in callers.getD n #[] do
+      unless reaching.contains caller do
+        reaching := reaching.insert caller
+        todo := todo.push caller
+  -- The scope's bodies, by owner
+  let mut bodies : Std.HashMap Name (Array Expr) := {}
+  for (n, info) in decls do
+    unless inLoadScope env n do continue
+    let some body := bodyOf info | continue
+    let d := ownerOf (userName n)
+    bodies := bodies.insert d ((bodies.getD d #[]).push body)
+  let rows ← tableRows env fails "loadRecorder" `Lake.Resident.loadReadSites
+  let mut classes : Std.HashMap Name Cls := {}
+  for (decl, cls) in rows do
+    failIf fails (classes.contains decl) s!"loadRecorder: duplicate table entry {decl}"
+    classes := classes.insert decl cls
+    failIf fails (!loadClasses.contains cls.word)
+      s!"loadRecorder: {decl} has the class {cls.word}, none of {loadClasses.toList}"
+    let why ← textAt env cls (if cls.word == "recorded" then 1 else 0)
+    failIf fails why.trimAscii.copy.isEmpty s!"loadRecorder: {decl} is classed {cls.word} without a reason"
+  -- The sites, to a fixed point: a call of an unclassed site of the scope is a read of its caller
+  let owners := bodies.toArray.qsort fun a b => a.1.toString < b.1.toString
+  let mut sites : Std.HashMap Name (Array Name) := {}
+  let mut changed := true
+  let mut rounds := 0
+  while changed && rounds < 64 do
+    changed := false
+    rounds := rounds + 1
+    for (d, bs) in owners do
+      let isRead (c : Name) : Bool :=
+        if inLoadScope env c then
+          let u := ownerOf (userName c)
+          u != d && !classes.contains u && sites.contains u
+        else reaching.contains c
+      let calls := bs.flatMap (readCalls isRead)
+      if calls.isEmpty then continue
+      if (sites[d]?.map (·.size)) != some calls.size then
+        sites := sites.insert d calls
+        changed := true
+  failIf fails changed "loadRecorder: the sites do not settle in 64 rounds"
+  let usesRecorder (d : Name) : Bool :=
+    (bodies.getD d #[]).any fun body => body.getUsedConstants.contains `Lake.noteLoad
+  for (d, calls) in owners.filterMap (fun (d, _) => (sites[d]?).map (d, ·)) do
+    unless classes.contains d do
+      fails.modify (·.push s!"loadRecorder: {d} reads ({calls.toList.eraseDups}) outside the load recorder, and \
+        Lake.Resident.loadReadSites does not class it")
+  let loadReach := reachOwners env loadStarts {}
+  let updateFree := reachOwners env #[`Lake.loadWorkspace] (({} : NameSet).insert `Lake.Workspace.updateAndMaterialize)
+  for (d, cls) in rows do
+    let calls := sites.getD d #[]
+    if calls.isEmpty then
+      fails.modify (·.push s!"loadRecorder: stale table entry {d}: it reads nothing outside the classed definitions")
+      continue
+    match cls.word with
+    | "recorded" =>
+      failIf fails (!usesRecorder d) s!"loadRecorder: {d} is classed recorded but does not call Lake.noteLoad"
+      let n? : Option Nat ← match cls.fields[0]? with
+        | some e => do
+          try pure (some (← runMeta env (reduceEval (α := Nat) e))) catch _ => pure none
+        | none => pure none
+      failIf fails (n? != some calls.size)
+        s!"loadRecorder: {d} reads {calls.size} times ({calls.toList.eraseDups}), and its row says {n?}"
+    | "byCaller" =>
+      for (caller, bs) in owners do
+        unless caller != d && loadReach.contains caller do continue
+        unless bs.any (fun body => body.getUsedConstants.any fun c => ownerOf (userName c) == d) do continue
+        let ok := (classes[caller]?.map (·.word)).any (fun w => w == "recorded" || w == "byCaller")
+        failIf fails (!ok) s!"loadRecorder: {d} is classed byCaller, but its caller {caller}, which the load \
+          reaches, notes no read"
+    | "pinnedByManifest" =>
+      failIf fails (updateFree.contains d) s!"loadRecorder: {d} is classed pinnedByManifest, but the load reaches it \
+        outside Lake.Workspace.updateAndMaterialize"
+    | "notLoad" | "resident" =>
+      failIf fails (loadReach.contains d) s!"loadRecorder: {d} is classed {cls.word}, but the load reaches it"
+    | _ => pure ()
+  for pin in loadPins do
+    failIf fails (!usesRecorder pin) s!"loadRecorder: {pin} does not call Lake.noteLoad"
+  failIf fails sites.isEmpty "loadRecorder: empty inventory (imports or scanner are incomplete)"
+  IO.println s!"residentInventory loadRecorder: {sites.size} definitions read, {rows.size} table entries; settled in \
+    round {rounds}"
+
 end ResidentTables
 
 open ResidentTables in
 def main (args : List String) : IO UInt32 := do
   let [case] := args
     | throw <| IO.userError "usage: lean --run Tables.lean \
-        <state|buildConfig|perBuildTables|keepRows|hardLinks|checkOnly|checkOnlyShapes|carryTriggers|carryShapes>"
+        <state|buildConfig|perBuildTables|keepRows|hardLinks|checkOnly|checkOnlyShapes|carryTriggers|carryShapes|\
+        loadRecorder>"
   let fails : Fails ← IO.mkRef #[]
   if case == "carryShapes" then
     carryShapes (← importModules #[{ module := `CarryShapes }] {}) fails
@@ -1658,6 +1846,7 @@ def main (args : List String) : IO UInt32 := do
     | "checkOnly" => checkOnly env fails
     | "checkOnlyShapes" => checkOnlyShapes env fails
     | "carryTriggers" => carryTriggers env fails
+    | "loadRecorder" => loadRecorder env fails
     | _ => throw <| IO.userError s!"unknown case {case}"
   let failures ← fails.get
   for failure in failures do

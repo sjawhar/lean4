@@ -12,6 +12,7 @@ public import Lake.Config.LakefileConfig
 import Lake.Util.IO
 import Lake.Load.Lean
 import Lake.Load.Toml
+import Lake.Load.Record
 
 set_option doc.verso true
 
@@ -94,11 +95,15 @@ public def resolveConfigFile
   (name : String) (cfg : LoadConfig)
 : LogIO {cfg : LoadConfig // cfg.configLang?.isSome} := do
   if h : cfg.configLang?.isSome then
-    let some configFile ← resolvePath? cfg.configFile
+    let configFile? ← resolvePath? cfg.configFile
+    noteLoad fun _ => .realPath cfg.configFile configFile?
+    let some configFile := configFile?
       | error s!"{name}: configuration file not found: {cfg.configFile}"
     return ⟨{cfg with configFile}, h⟩
   else if let some ext := cfg.relConfigFile.extension then
-    let some configFile ← resolvePath? cfg.configFile
+    let configFile? ← resolvePath? cfg.configFile
+    noteLoad fun _ => .realPath cfg.configFile configFile?
+    let some configFile := configFile?
       | error s!"{name}: configuration file not found: {cfg.configFile}"
     match ext with
     | "lean" => return ⟨{cfg with configFile, configLang? := some .lean}, rfl⟩
@@ -109,11 +114,17 @@ public def resolveConfigFile
     let relTomlFile := cfg.relConfigFile.addExtension "toml"
     let leanFile := cfg.pkgDir / relLeanFile
     let tomlFile := cfg.pkgDir / relTomlFile
-    if let some configFile ← resolvePath? leanFile then
-      if (← tomlFile.pathExists) then
+    let leanReal? ← resolvePath? leanFile
+    noteLoad fun _ => .realPath leanFile leanReal?
+    if let some configFile := leanReal? then
+      let both ← tomlFile.pathExists
+      noteLoad fun _ => .probe tomlFile both
+      if both then
         logInfo s!"{name}: {relLeanFile} and {relTomlFile} are both present; using {relLeanFile}"
       return ⟨{cfg with configFile, relConfigFile := relLeanFile, configLang? := some .lean}, rfl⟩
-    else if let some configFile ← resolvePath? tomlFile then
+    let tomlReal? ← resolvePath? tomlFile
+    noteLoad fun _ => .realPath tomlFile tomlReal?
+    if let some configFile := tomlReal? then
       return ⟨{cfg with configFile, relConfigFile := relTomlFile, configLang? := some .toml}, rfl⟩
     else
       error s!"{name}: no configuration file with a supported extension:\n{leanFile}\n{tomlFile}"

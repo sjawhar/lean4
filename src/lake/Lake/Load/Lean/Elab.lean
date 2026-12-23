@@ -13,6 +13,7 @@ import Lake.Build.Infos
 import Lake.DSL.Extensions
 import Lake.Util.JsonObject
 import Init.System.Platform
+import Lake.Load.Record
 import Lake.DSL.AttributesCore
 
 /-! # Lean Configuration Elaborator
@@ -25,11 +26,15 @@ open System Lean
 
 namespace Lake
 
-/-- Whether each import is of a module of Lean's or Lake's own (`Init`, `Std`, `Lean` or `Lake`). -/
+/-- Whether `mod` is a module of Lean's or Lake's own (`Init`, `Std`, `Lean` or `Lake`). -/
+def coreModule (mod : Name) : Bool :=
+  match mod.getRoot with
+  | `Init | `Std | `Lean | `Lake => true
+  | _ => false
+
+/-- Whether each import is of a module of Lean's or Lake's own (`coreModule`). -/
 def coreImports (imports : Array Import) : Bool :=
-  imports.all fun imp => match imp.module.getRoot with
-    | `Init | `Std | `Lean | `Lake => true
-    | _ => false
+  imports.all (coreModule ·.module)
 
 /-
 Cache for the imported header environment of Lake configuration files, by the imports and their
@@ -51,6 +56,13 @@ finished a load that imported: the check before its loads should have handed ove
 imports again (`Lake.Resident.Server.importsAgain`), so this records that it missed one.
 -/
 public builtin_initialize beforeImportEnv : IO.Ref (BaseIO Unit) ← IO.mkRef (pure ())
+
+/--
+Runs after each import of `importModulesUsingCache`, once the import has read its modules' files and before the cache
+holds its environment. The resident Lake process sets it for each load, to the second point of the build's
+`LAKE_RESIDENT_HOLD_LOAD` (`Lake.Resident.Server.importHold`).
+-/
+public builtin_initialize afterImportEnv : IO.Ref (BaseIO Unit) ← IO.mkRef (pure ())
 
 /-- The search path, and the identity of each import's `.olean` in it. -/
 def importIdentity (imports : Array Import) : BaseIO String := do
@@ -74,8 +86,13 @@ public def importModulesUsingCache
   before
   unsafe enableInitializersExecution  -- needed for `loadExts`
   importEnvMisses.modify (· + 1)
+  noteLoad fun _ => .importStart
   let env ← importModules (loadExts := true) imports opts trustLevel
+  let after ← afterImportEnv.get
+  after
   importEnvCache.modify (·.insert key env)
+  noteLoad fun _ => .imported (env.header.moduleNames.filter (!coreModule ·))
+    (env.header.regions.map fun r => (r.filePath, r.size.toNat))
   return env
 
 /-- The imports that `importModulesUsingCache` has made in this process (`importEnvMisses`). -/
@@ -133,6 +150,7 @@ def elabConfigFile
 : LogIO Environment := do
 
   -- Read file and initialize environment
+  noteLoad fun _ => .read configFile
   let input ← IO.FS.readFile configFile
   let inputCtx := Parser.mkInputContext input configFile.toString
   let (header, parserState, messages) ← Parser.parseHeader inputCtx
@@ -297,6 +315,7 @@ public def importConfigFile (cfg : LoadConfig) : LogIO Environment := do
       h.unlock
       error <| s!"could not acquire an exclusive configuration lock; " ++
         "another process may already be reconfiguring the package"
+  noteLoad fun _ => .read cfg.configFile
   let configHash ← computeTextFileHash cfg.configFile
   let elabConfig h (lakeOpts : NameMap String) : LogIO Environment := id do
     /-
@@ -323,6 +342,9 @@ public def importConfigFile (cfg : LoadConfig) : LogIO Environment := do
       let env ← elabConfigFile
         cfg.pkgIdx cfg.pkgName cfg.pkgDir lakeOpts cfg.leanOpts cfg.configFile
       Lean.writeModule env olean
+      -- Lake's own writes, which the trace's exclusive lock keeps any other Lake from changing before `unlock`
+      noteLoad fun _ => .wrote traceFile
+      noteLoad fun _ => .wrote olean
       h.unlock
       return env
     | .error e => errorWithLog do
@@ -339,6 +361,7 @@ public def importConfigFile (cfg : LoadConfig) : LogIO Environment := do
       | .ok json =>
         match fromJson? json with
         | .ok (trace : ConfigTrace) =>
+          noteLoad fun _ => .read olean
           let upToDate := (← olean.pathExists) ∧
             trace.idx = cfg.pkgIdx ∧ trace.name = cfg.pkgName ∧  trace.configHash = configHash ∧
             trace.platform = System.Platform.target ∧  trace.leanHash = cfg.lakeEnv.leanGithash
@@ -356,6 +379,7 @@ public def importConfigFile (cfg : LoadConfig) : LogIO Environment := do
             elabConfig (← acquireTrace h) cfg.lakeOpts
       | .error _ =>
         elabConfig (← acquireTrace h) cfg.lakeOpts
+  noteLoad fun _ => .read traceFile
   if (← traceFile.pathExists) then
     validateTrace <| ← IO.FS.Handle.mk traceFile .read
   else

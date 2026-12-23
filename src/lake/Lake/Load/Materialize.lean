@@ -12,6 +12,7 @@ public import Lake.Config.Package
 import Lake.Util.Git
 import Lake.Util.IO
 import Lake.Reservoir
+import Lake.Load.Record
 
 set_option doc.verso true
 
@@ -40,6 +41,12 @@ def materializeGitRepo
   let rev := rev?.getD Git.upstreamBranch
   let remote := Git.defaultRemote
   let url ← resolveUrl url
+  -- The repository as the load leaves it: the values that the load's own commands found or set, taken with no second
+  -- query, which would see another program's change made after them
+  let noteRepo (rev : GitRev) (clean : Bool) : BaseIO Unit := do
+    noteLoad fun _ => .gitOut name repo.dir #["remote", "get-url", remote] (some url)
+    noteLoad fun _ => .gitOut name repo.dir #["rev-parse", "--verify", "--end-of-options", GitRev.head] (some rev)
+    noteLoad fun _ => .gitTest name repo.dir #["diff", "--exit-code", "HEAD"] clean
   -- # Setup repository
   if (← repo.gitExists) then
     -- The URL may be updated even without a `lake update`.
@@ -55,7 +62,7 @@ def materializeGitRepo
     -- Skip fetch if already on revision. Avoids errors when offline.
     -- https://github.com/leanprover/lake/issues/104
     if (← repo.getHeadRevision?) = some rev then
-      checkDiff
+      noteRepo rev (← checkDiff)
       return
     if rev.isFullSha1 then
       -- If missing, `findCommit?` will fetch to try and find it (on a partial clone).
@@ -64,7 +71,7 @@ def materializeGitRepo
       if (← repo.findCommit? rev).isSome then
         -- Skip revision fetch if the exact commit is already available.
         -- May still fetch objects due to the partial clone.
-        checkout rev
+        noteRepo rev (← checkout rev)
         return
   else
     logInfo s!"{name}: materializing new dependency"
@@ -79,21 +86,26 @@ def materializeGitRepo
       \nfrom the Git repository at\
       \n  {url}"
   if (← repo.getHeadRevision?) = some rev then -- e.g., new tag = old rev
-    checkDiff
+    noteRepo rev (← checkDiff)
     return
-  checkout rev
+  let clean ← checkout rev
   -- Cleanup unreachable references and objects to prevent excessive repository growth
   repo.pruneRemote remote
   repo.gcAuto
+  noteRepo rev clean
 where
   @[inline] resolveUrl url := do
-    if (← FilePath.pathExists url) then
-      let some path ← resolvePath? url
+    let found ← FilePath.pathExists url
+    noteLoad fun _ => .probe url found
+    if found then
+      let path? ← resolvePath? url
+      noteLoad fun _ => .realPath url path?
+      let some path := path?
         | error s!"{name}: failed to resolve path:\n  {url}"
       return path.toString
     else
       return url
-  @[inline] checkout rev := do
+  @[inline] checkout rev : LoggerIO Bool := do
     logInfo s!"{name}: checking out revision '{rev}'"
     repo.checkoutDetach rev
     -- Remove untracked files from tracked folders in the package.
@@ -102,9 +114,12 @@ where
     -- so stale ones from the previous revision cause incorrect trace computations.
     repo.clean
     checkDiff
-  @[inline] checkDiff := do
-    if (← repo.hasDiff) then
+  /-- Whether the working tree has no local changes; warns where it has some. -/
+  @[inline] checkDiff : LoggerIO Bool := do
+    let clean ← repo.hasNoDiff
+    unless clean do
       logWarning s!"{name}: repository has local changes:\n  {repo.dir}"
+    return clean
 
 public structure MaterializedDep where
   /-- Absolute path to the materialized package. -/
@@ -188,10 +203,13 @@ s!"{dep.fullName}: package not found on Reservoir.
     let dst := wsDir / relDst
     if update then
       removeDirAllIfExists dst
-    else if (← dst.pathExists) then
-      return relDst
+    else
+      let found ← dst.pathExists
+      noteLoad fun _ => .probe dst found
+      if found then return relDst
     let src := wsDir / relSrc
     copyDirAll src dst
+    noteLoad fun _ => .wrote dst
     return relDst
   else
     return relSrc
@@ -249,11 +267,14 @@ where
     let gitUrl := lakeEnv.pkgUrlMap.find? dep.name |>.getD gitUrl
     materializeGitRepo name repo gitUrl inputRev?
     let rev ← repo.getHeadRevision
+    noteLoad fun _ => .gitOut name repo.dir #["rev-parse", "--verify", "--end-of-options", GitRev.head] (some rev)
     let relPkgDir := if let some subDir := subDir? then relPkgDir / subDir else relPkgDir
     mkDep name relPkgDir remoteUrl <| .git gitUrl rev inputRev? subDir?
   @[inline] mkDep name relPkgDir remoteUrl src : LoggerIO MaterializedDep := do
     let pkgDir := wsDir / relPkgDir
-    let some pkgDir ← resolvePath? pkgDir
+    let pkgDir? ← resolvePath? pkgDir
+    noteLoad fun _ => .realPath pkgDir pkgDir?
+    let some pkgDir := pkgDir?
       | error s!"{name}: package directory not found: {pkgDir}"
     return {
       pkgDir, relPkgDir, remoteUrl,
@@ -276,13 +297,17 @@ public def PackageEntry.materialize
     let relGitDir := relPkgsDir / manifestEntry.dirName
     let repo := GitRepo.mk (wsDir / relGitDir)
     let url := lakeEnv.pkgUrlMap.getD manifestEntry.name url
+    -- A branch or a tag, which `materializeGitRepo` fetches again at each load
+    unless rev.isFullSha1 do noteLoad fun _ => .movingRev manifestEntry.prettyName rev
     materializeGitRepo manifestEntry.prettyName repo url rev
     let relPkgDir := match subDir? with | .some subDir => relGitDir / subDir | .none => relGitDir
     mkDep relPkgDir (Git.filterUrl? url |>.getD "")
 where
   @[inline] mkDep relPkgDir remoteUrl : LoggerIO MaterializedDep := do
     let pkgDir := wsDir / relPkgDir
-    let some pkgDir ← resolvePath? pkgDir
+    let pkgDir? ← resolvePath? pkgDir
+    noteLoad fun _ => .realPath pkgDir pkgDir?
+    let some pkgDir := pkgDir?
       | error s!"{manifestEntry.prettyName}: package directory not found: {pkgDir}"
     let manifest? ← id do
       if let some manifestFile := manifestEntry.manifestFile? then
