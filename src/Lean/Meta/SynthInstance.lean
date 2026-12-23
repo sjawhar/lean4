@@ -216,10 +216,22 @@ instance : Inhabited (SynthM α) where
     noteInstancesReturned tree (i + 1) cs'
   else cs
 
+/-- The head constant of the root key the instance index gives `type`, when it is not the class `className` itself. The
+index keys a lookup (`getUnify`), and files each instance, under `DiscrTree.reduceDT`'s root reduction, which stops before
+an unfolding into a `let` or a beta redex: a reducible alias of a class with such a body
+(`abbrev MyC (α : Type) : Type := let β := α; Add β`) keys under the alias, where `isClass?` unfolds it to the class. A
+`type` headed by `className`, the usual case, costs nothing. -/
+private def indexKeyClass? (type : Expr) (className : Name) : MetaM (Option Name) := do
+  if type.getAppFn.isConstOf className then return none
+  match (← withReducible <| DiscrTree.reduceDT type (root := true)).getAppFn with
+  | .const c _ => return if c == className then none else some c
+  | _ => return none
+
 /-- Return globals and locals instances that may unify with `type`. The instance table is read by key
 (`noteTreeKeyed`, LINUX-4034): the unification query `getUnifyIn` records, with metavariables (the outParams
-`synthInstance` replaced) as wildcards, stands for the read; the class's instances are recorded too
-(`noteUsageInstance`), the whole form a decision falls back to when the instance key is off. -/
+`synthInstance` replaced) as wildcards, stands for the read; the instances of the class, and of the alias the index keys
+`type` under when that differs (`indexKeyClass?`), are recorded too (`noteUsageInstance`), the whole form a decision falls
+back to when the instance key is off. -/
 @[noinline]
 def getInstances (type : Expr) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
@@ -229,7 +241,9 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
     match className? with
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
+      let keyClass? ← indexKeyClass? type className
       let env := noteTreeKeyed instanceExtension.ext.name (noteUsageInstance className (← getEnv))
+      let env := if let some c := keyClass? then noteUsageInstance c env else env
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
       let globalInstances := instances.discrTree
       let tree := usageTreeId (usageTreeTag instanceExtension.ext.name) 0
@@ -268,14 +282,17 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
 code that inspects the instance table without synthesis (`(← getGlobalInstancesIndex).getUnify type` returns the same
 entries). Erased instances stay in, as there. The table is read by key, as `getInstances` reads it (LINUX-4034): the
 unification query, `type`'s metavariables as wildcards, stands for the read, the entries it returns are recorded for
-the usage writer's self-check, and the class is recorded for a decision whose instance key is off. Under its removal
-control (`readRecordOffTest`) its query runs on tree `0`, which records neither it nor the entries it returns. -/
+the usage writer's self-check, and the class, with the alias the index keys `type` under when that differs
+(`indexKeyClass?`), is recorded for a decision whose instance key is off. Under its removal control
+(`readRecordOffTest`) its query runs on tree `0`, which records neither it nor the entries it returns. -/
 @[noinline]
 def _root_.Lean.Meta.getGlobalInstancesByKey (type : Expr) : MetaM (Array InstanceEntry) := do
   recordExtGenAccess instanceExtension.ext.toEnvExtension
   forallTelescopeReducing type fun _ type => do
     let some className ← isClass? type | throwError "type class instance expected{indentExpr type}"
+    let keyClass? ← indexKeyClass? type className
     let env := noteTreeKeyed instanceExtension.ext.name (noteUsageInstance className (← getEnv))
+    let env := if let some c := keyClass? then noteUsageInstance c env else env
     let tree := if readRecordOffTest 4 then 0 else usageTreeId (usageTreeTag instanceExtension.ext.name) 0
     let index := (instanceExtension.getStateRaw (genRecorded := true) env).discrTree
     return noteInstancesReturned tree 0 (← index.getUnifyIn type tree)

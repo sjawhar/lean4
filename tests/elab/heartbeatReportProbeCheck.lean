@@ -19,11 +19,14 @@ def kinds : List String := ["simp", "grind", "inst", "body"]
 (`Lean.ModuleUsage.recordedReadSites`), grind's three, probed whole before a key reads them by key, and the release's,
 one for each recording hook of `Lean.Util.UsedByChecks` that a public lookup reaches (`noteResolved`, `noteAllResolved`,
 `noteFound`, `noteUsageHeaders` with `noteFoundAll`, `noteUsageDecl`, `noteUsageState`, `noteUsageScope`,
-`noteUsageInstance`). A site of the toolchain's list without a probe fails the test (`commands missing a row`). -/
+`noteUsageInstance` of a class and, by synthesis and by `getGlobalInstancesByKey`, of the alias of a class that the
+instance index keys a lookup under). A site of the toolchain's list without a probe fails the test (`commands missing a
+row`). -/
 def sites : List String :=
   (Lean.ModuleUsage.recordedReadSites.toList ++ ["grind.ematchBySymbol", "grind.namesAsked", "lia.getStateByKey"] ++
     ["resolve.moduleOf", "resolve.all", "found.outParams", "header.moduleData", "decl.paramAttr", "state.simp",
-      "scope.isNamespace", "instance.getInstances"]).eraseDups
+      "scope.isNamespace", "instance.getInstances", "instance.getInstancesAlias",
+      "instance.getGlobalInstancesByKeyAlias"]).eraseDups
 
 /-- The twin of probe `hbprobe.<label>`: `hbprobe.control.hbprobe.<label>`, the probe's full name under
 `hbprobe.control`. -/
