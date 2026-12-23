@@ -379,8 +379,11 @@ PY
 }
 # probe_answers LABEL: the hash actions past the action cache of build LABEL, with their answers
 probe_answers() { hash_answers "$1" | grep -F '!' || true; }
-# unread_fetches LABEL: the outputs of T.B that build LABEL materialized, other than those the usage cutoff reads
-unread_fetches() { materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.(olean|usage|resolved)$' || true; }
+# unread_fetches LABEL: the outputs of T.B that build LABEL materialized, other than its `.olean`, which its usage key
+# binds, and the records that a service compile fetches on their own (`Module.fetchRemoteRecords`)
+unread_fetches() {
+  materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.(olean|service-reads\.json|usekey\.part|usekey\.views)$' || true
+}
 
 # L-12: a replay whose answer has other digests than the record rejects the record. Once a run answers with the record
 # again, a hash action past the action cache that reads every output of it ends the rejection, without fetching any of
@@ -397,7 +400,7 @@ reproduced_case() (
   remote_build reproduced-run "$tree" T.B
   test_cmd_eq T.B module_runs reproduced-run
   test_cmd_eq $'T.B:hashes ok\nT.B:hashes! ok' hash_answers reproduced-run
-  test_cmd_eq '' requests reproduced-run materialize
+  test_cmd_eq '' materialized_outputs reproduced-run
   test_cmd_eq '' find "$tree/$OUT" -name 'B.trace.remote-rejected-*'
   remote_build reproduced-replay "$tree" T.B
   test_cmd_eq '' lazy_check runs "$W/reproduced-replay.requests" LeanModule

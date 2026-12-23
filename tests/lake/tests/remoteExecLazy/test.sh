@@ -32,7 +32,7 @@ for name in cached cached-again execute; do
   test_cmd_eq "$(printf "$module_state %s\n" "${mods[@]}" | sort)" remote_results "$name"
   lazy_check records "$W/seed" "$W/$name" "${mods[@]}"
   lazy_check no-write "$W/$name" "${mods[@]}"
-  test_cmd_eq '' requests "$name" materialize
+  test_cmd_eq '' materialized_outputs "$name"
   lazy_check hash-runs "$W/$name.requests" "$W/$name" "$hash_state" "${mods[@]}"
   lazy_check by-digest "$W/$name.requests" "$W/$name" T.B T.A olean
   lazy_check by-digest "$W/$name.requests" "$W/$name" UseM M olean olean.server olean.private ir.sig ir

@@ -13,9 +13,13 @@
 #   bytes     T.Qa changes, and with it only the bytes (the digest) of the `.olean` that T.Q reads: the next build sends
 #             T.Q again, which reads the new bytes
 #   r4        with the usage cutoff on, the key holds T.Qa's usage, not its bytes, so the same read leaves T.Q with no
-#             key: the next build, with nothing changed, sends T.Q again
+#             key: the next build, with nothing changed, sends T.Q again; T.Qa's `.olean`, which its key binds, is here
 #   control   the service's result for T.Q leaves out T.Q's read record (FAKE_READS_TARGET=T.Q:missing): T.Q gets no
 #             key, and the next build, with nothing changed, sends T.Q again
+#   forged    with the usage cutoff on, the service's result keeps the digest of T.Q's read record, and its materialize
+#             writes the record with no observation (FAKE_READS_TARGET=T.Q:forged): Lake checks the bytes it fetched
+#             against the digest and drops them, so T.Q's record is not known and the next build sends T.Q again; a
+#             Lake that read the forged bytes would key T.Q and send nothing
 
 source ../common.sh
 ./clean.sh
@@ -70,7 +74,7 @@ test_exp "$first" != "$second"
   tree="$W/r4"
   make_reader "$tree"
   remote_build r4-1 "$tree" T.Q
-  test_cmd lazy_check held "$tree" T.Qa
+  test_cmd lazy_check held "$tree" T.Qa olean
   match_text "Qa.olean" "$W/r4-1.out"
   match_text '"known":false' "$tree/$OUT/Q.reads.json"
   remote_build r4-2 "$tree" T.Q
@@ -87,4 +91,16 @@ test_exp "$first" != "$second"
   match_text '"known":false' "$tree/$OUT/Q.reads.json"
   remote_build c2 "$tree" T.Q
   match_pat '^T\.Q!?$' <(module_runs c2)
+)
+
+# forged: the read record that the service's materialize writes does not have the digest of its result
+(
+  export LAKE_USAGE_CUTOFF=1 FAKE_CAS="$W/forged-cas" LAKE_CACHE_DIR="$W/forged-cache"
+  tree="$W/forged"
+  make_reader "$tree"
+  FAKE_READS_TARGET=T.Q:forged remote_build f1 "$tree" -v T.Q
+  match_text 'T.Q: its read record could not be fetched from the build service' "$W/f1.out"
+  match_text '"known":false' "$tree/$OUT/Q.reads.json"
+  remote_build f2 "$tree" T.Q
+  match_pat '^T\.Q!?$' <(module_runs f2)
 )

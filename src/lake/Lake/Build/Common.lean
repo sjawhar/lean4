@@ -754,8 +754,9 @@ write no temporary copy (which could not be linked either). Another error of a h
 system) goes on to the temporary copy, whose write reports an error that prevents it.
 
 A pinned save (`withPinnedFile`, `withLinkedFile`) passes the private name that it saves from as `file`, and the build
-output's path as `shown`, which messages name. `linkToEntry` relinks that private name: the rename pin's restore takes
-the link to the output's path, the link pin's does not.
+output's path as `shown`, which messages name. `linkToEntry` relinks that private name, and the pin passes the link on
+to the output's path: the rename pin by its restore, the link pin once its check found the path still naming the file
+it linked.
 -/
 def Cache.insertEntry
   (cache : Cache) (descr : ArtifactDescr) (file : FilePath) (bytes : ByteArray) (text : Bool)
@@ -1160,8 +1161,10 @@ that name after, also when `save` fails. A writer that replaces `file` meanwhile
 reads and links into the cache, while `file` keeps a file all along, unlike with `withPinnedFile`: another job that
 fetches the same output meanwhile neither finds the name free nor counts as a replacement, also when its rename over
 `file` makes the link lose the file it looked up (`hardLinkNamed`). Returns `none` if no file had the name, else
-`save`'s result and whether `file` still names the saved file after it. Where the build directory cannot hard-link,
-`save` runs on `file` itself.
+`save`'s result and whether `file` named the linked file when `save` ended. If it did, and `save` made the new name a
+link to another file (`Cache.insertEntry` links it to a cache entry that already has the same bytes), `file` becomes a
+link to that file too (`linkToEntry`), as `withPinnedFile`'s restore makes it. Where the build directory cannot
+hard-link, `save` runs on `file` itself.
 
 A write into the saved file, which is also the cache entry where the cache hard-links, is not stopped: one through a
 handle opened before the link, or through `file` after `save` read it.
@@ -1172,10 +1175,13 @@ def withLinkedFile (file : FilePath) (save : FilePath → LogIO α) : LogIO (Opt
   | .ok _ => pure ()
   | .error (.noFileOrDirectory ..) => return none
   | .error _ => return some (← save file, true)
+  let pinned? ← fileId? linked
   let a ← try save linked catch e => do
     discard <| (removeFileIfExists linked).toBaseIO
     throw e
-  let same := (← (file.isSameFile linked).toBaseIO) matches .ok true
+  -- Compared with the file the link took, not with the new name, which `save` may have relinked
+  let same := pinned?.isSome && (← fileId? file) == pinned?
+  if same && (← fileId? linked).any (some · != pinned?) then linkToEntry linked file
   discard <| (removeFileIfExists linked).toBaseIO
   return some (a, same)
 

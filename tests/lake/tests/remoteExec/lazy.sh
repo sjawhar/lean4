@@ -62,12 +62,15 @@ lazy_check() { "$PYTHON" "$LAZY_CHECK" "$@"; }
 requests() { lazy_check requests "$W/$1.requests" "${@:2}"; }
 module_runs() { lazy_check runs "$W/$1.requests" LeanModule "${@:2}"; }
 materialized() { lazy_check materialized "$W/$1.requests"; }
+# materialized_outputs LABEL: what build LABEL materialized but the read records of its service compiles, which a lazy
+# build fetches on their own (`Module.fetchRemoteRecords`)
+materialized_outputs() { materialized "$1" | grep -v '\.service-reads\.json$' || true; }
 remote_digest() { lazy_check digest "$1" "$2" "$3"; }
 held_only() { lazy_check held "$@"; }
 files_match() { lazy_check files "$@"; }
 
 assert_held() {
-  test_cmd_eq '' materialized "$1"
+  test_cmd_eq '' materialized_outputs "$1"
   for mod in "${@:3}"; do held_only "$2" "$mod"; done
 }
 

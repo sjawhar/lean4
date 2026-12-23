@@ -57,7 +57,7 @@ for kind in plain module; do
   make_closure "$W/$kind-held" "$kind"
   export LAKE_CACHE_DIR="$W/$kind-held-cache"
   remote_build "$kind-held" "$W/$kind-held" T.Root:elabArts
-  test_cmd_eq '' requests "$kind-held" materialize
+  test_cmd_eq '' materialized_outputs "$kind-held"
   for reader in env setup lean; do
     label="$kind-$reader"
     read -r -a args <<< "$(reader_args "$reader")"
