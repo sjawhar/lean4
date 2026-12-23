@@ -299,6 +299,9 @@ foreach(T ${LEANLAKETESTS})
     get_filename_component(T_DIR ${T} DIRECTORY)
     get_filename_component(DIR_NAME ${T_DIR} NAME)
     cmake_path(RELATIVE_PATH T BASE_DIRECTORY ${LEAN_SOURCE_DIR}/.. OUTPUT_VARIABLE T_PATH)
+    # CI runs CTest inside `nix develop`, which exports the stdenv's attributes. Unexported here, a test's own
+    # assignment to one of these names cannot reach a later `lake`, whose resident key covers the environment.
+    # tests/lake/run_test.sh, the manual route, unexports the same list: keep the two identical.
     add_test(
       NAME "${T_PATH}"
       WORKING_DIRECTORY "${T_DIR}"
@@ -307,6 +310,7 @@ foreach(T ${LEANLAKETESTS})
         "
                set -eu
                export ${TEST_VARS}
+               export -n builder out outputs name system src shell stdenv phases patches
                LAKE=lake ./test.sh"
     )
     # Each slice takes 8-11 min idle, so ctest's default 1500 s cuts it off on a loaded machine.
