@@ -2568,13 +2568,24 @@ def remoteFetchedRecord (hasKeyPart prior : Bool) (ext : String) : Bool :=
 
 /-- What Lake materializes of the outputs `found` of a module's service action, each with its extension, digest, local
 file and executable bit: all but the cutoff records that stay with the service (`lazyRemoteRecord`; `prior`: the module
-had outputs from before in this tree) and those it fetches on their own (`remoteFetchedRecord`). -/
+had outputs from before in this tree, `Module.hadPriorOutputs`) and those it fetches on their own
+(`remoteFetchedRecord`). -/
 def eagerRemoteOutputs (prior : Bool) (found : Array (String × RemoteExec.Digest × FilePath × Bool)) :
     Array (RemoteExec.Digest × FilePath × Bool) :=
   let hasKeyPart := found.any (·.1 == remoteUsekeyPartName)
   found.filterMap fun (ext, d, file, x) =>
     if lazyRemoteRecord hasKeyPart prior ext || remoteFetchedRecord hasKeyPart prior ext then none
     else some (d, file, x)
+
+/-- Whether the module had outputs from before in this tree (`prior` of `lazyRemoteRecord`), asked before its service
+compile replaces them: its `.olean` is here, or, with lazy outputs, its trace from before the compile describes outputs,
+which the service can hold with no file here (`Artifact.held?`); `savedTrace` reads that trace only in this last case.
+A trace whose outputs are gone still counts: a wrong `true` costs one fetch of the views, a wrong `false` leaves them
+for an importer's decision to fetch. -/
+def Module.hadPriorOutputs (mod : Module) (s : RemoteSession) (savedTrace : LogIO SavedTrace) : LogIO Bool := do
+  if (← mod.oleanFile.pathExists) then return true
+  unless s.cfg.lazy do return false
+  return (← savedTrace).moduleOutputDescrs?.isSome
 
 /--
 Fetches the records among the outputs `found` of a module's service action that come with the outputs
@@ -4475,8 +4486,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let inputs? ← inlineUsageInputs? source?
   -- the promotion writes the module's outputs and records: the rest of the build reads them again
   withUsageMemoDropped mod.name do
-  -- whether the module had outputs from before in this tree, whose importers are then about to be decided
-  let prior ← mod.oleanFile.pathExists
+  let prior ← mod.hadPriorOutputs s (readTraceFile mod.traceFile)
   if usage && inputs?.isNone then removeFileIfExists mod.traceFile
   let materializeEpoch ← remoteEpoch
   -- A service record of an earlier compile never stands for this one's (`Module.serviceReads`)
@@ -5177,8 +5187,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       error s!"the build service returned an unexpected output {o.rel} for {mod.name}"
   let run := RemoteOutcome.ofRun result (found.map fun (ext, d, _, _) => (ext, d))
   let inputs? ← inlineUsageInputs? source?
-  -- whether the module had outputs from before in this tree, whose importers are then about to be decided
-  let prior ← mod.oleanFile.pathExists
+  let prior ← mod.hadPriorOutputs s (pure savedTrace)
   if s.cfg.lazy || (usage && inputs?.isNone && result.exitCode == 0) then
     removeFileIfExists mod.traceFile
   mod.clearOutputArtifacts

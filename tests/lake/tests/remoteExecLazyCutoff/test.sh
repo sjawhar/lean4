@@ -71,6 +71,29 @@ for spec in "${module_imports[@]:1}"; do
 done
 files_match "$W/modsys-0" "$W/modsys-1" "${module_imports[@]}"
 
+# K-6: a cutoff-off build leaves T.A's and T.B's outputs held, with no `.olean` here. After an edit of T.A both compile
+# again with the cutoff on and the keep off, so that no decision fetches a held `.olean` first. Their traces describe
+# outputs, so they had outputs from before: their importer views come with their outputs into their packs. T.C had no
+# outputs before: it leaves its views with the service, and its pack names them by their digest.
+(
+  export FAKE_CAS="$W/prior-cas"
+  new_chain prior
+  tree="$W/prior"
+  LAKE_USAGE_CUTOFF=0 remote_build prior-held "$tree" T.B
+  test_cmd held_only "$tree" T.A
+  test_cmd held_only "$tree" T.B
+  unused_edit "$tree"
+  LAKE_USAGE_CUTOFF_KEEP=0 remote_build prior-edit "$tree" T.C
+  test_cmd_eq $'executed T.A\nexecuted T.B\nexecuted T.C' remote_results prior-edit executed
+  for mod in A B; do
+    match_text "lib/lean/T/$mod.usekey.views" <(materialized prior-edit)
+    test_cmd usepack_has "$tree/$OUT/$mod.usepack" w
+    test_cmd_fails usepack_ref "$tree/$OUT/$mod.usepack" w
+  done
+  no_match_text lib/lean/T/C.usekey.views <(materialized prior-edit)
+  test_cmd_eq "$(remote_digest "$tree" T.C usekey.views)" usepack_ref "$tree/$OUT/C.usepack" w
+)
+
 # K-5: share a cache containing the edited A. Remove only B's exact mapping to prove that
 # the third tree takes the usage-index branch, not the ordinary cache-hit branch.
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
