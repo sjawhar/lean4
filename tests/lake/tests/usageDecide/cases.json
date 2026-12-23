@@ -1206,7 +1206,7 @@
         "class": "compile",
         "reason": "Fix.q_eq of Fix.Z, whose data it used, changed",
         "site": {
-          "rule": "extra-changed",
+          "rule": "extra-decl-changed",
           "check": null,
           "module": "Fix.Z",
           "artifact": null

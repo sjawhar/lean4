@@ -657,7 +657,8 @@ tk_skip_unify_c_check() { tk_reason; rd_built && rd_message 4 0 && rd_message 3;
 # declarations' own digests, which cover each one's statement and value, not by the whole module.
 #   tk_xd_keep      Z gains a definition B never uses: B is kept (the release before compiled it, `extra-changed`);
 #   tk_xd_hit       Z's lemma keeps its statement and gets another proof (`id rfl`): its own digest changes, so B
-#                   compiles again, `extra-changed` naming the lemma;
+#                   compiles again at a site of its own, `extra-decl-changed` naming the lemma, which the whole-module
+#                   site `extra-changed` (tk_xd_off, tk_xd_indirect) never is;
 #   tk_xd_indirect  the lemma is A's, and Z gives it the simp attribute: Z is an extra module of kind `indirect`, whose
 #                   data (the attribute) no own digest covers, so the whole of Z decides and a new definition of Z
 #                   compiles B;
@@ -672,7 +673,7 @@ tk_xd_hit_s0() { tk_xd_keep_s0; }
 tk_xd_hit_s1() { tk_z '@[simp] theorem myQ_eq (n : Nat) : myQ n = n := id rfl'; }
 tk_xd_hit_c_check() {
   tk_reason; rd_built && rd_message 1 || return 1
-  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site declaration)" = myQ_eq ]
+  [ "${TREEKEYS_BASE:-}" = 1 ] || { [ "$(rd_site rule)" = extra-decl-changed ] && [ "$(rd_site declaration)" = myQ_eq ]; }
 }
 tk_xd_indirect_s0() {
   tk_files simp 'myQ 3 = 3' 'attribute [simp] myQ_eq'
@@ -697,7 +698,7 @@ tk_xd_off_s1() { tk_xd_keep_s1; }
 tk_xd_off_env() { echo LAKE_USAGE_KEYS_OFF=extradecl; }
 tk_xd_off_c_check() {
   tk_reason; rd_built && rd_message 1 || return 1
-  [ "${TREEKEYS_BASE:-}" = 1 ] || [ "$(rd_site cause)" = key-off ]
+  [ "${TREEKEYS_BASE:-}" = 1 ] || { [ "$(rd_site rule)" = extra-changed ] && [ "$(rd_site cause)" = key-off ]; }
 }
 
 # A library's simproc (Z's `myDecl`, on `myQ _`) that runs in B's keyed `simp` makes B read the simp family whole, the
