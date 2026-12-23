@@ -2087,7 +2087,8 @@ public def materializeHeldFiles? (s : RemoteSession) (target : String)
 
 /--
 The Lake hashes of `files`, outputs of `target`'s service action, each under its key, from bytes read once and checked
-against the output's digest (`serviceOutputBytes?`), and the bytes of those whose key `keep` selects. Lake tries to
+against the output's digest (`serviceOutputBytes?`), and for those whose key `keep` selects, the object that the read
+took them from where it was at rest around the read (`withFileObj`), else `none`. Lake tries to
 discard a file that does not have its output's bytes, or that it cannot read (`discardServiceOutputs`), fetches it again
 by its digest and checks it again. If the fetch fails or throws, or the check rejects it again, the job fails with an
 integrity error, after Lake tries to discard each such file still there. In a promotion (`inPromotion`) the fetch is one
@@ -2095,16 +2096,21 @@ request: a promotion holds its input's lock, under which it may wait for no othe
 -/
 public def checkServiceOutputs (s : RemoteSession) (pkg : Package) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) (keep : String → Bool := fun _ => false)
-    (inPromotion := false) : JobM (Std.TreeMap String Hash × Std.TreeMap String ByteArray) := do
+    (inPromotion := false) :
+    JobM (Std.TreeMap String Hash × Std.TreeMap String (Option FileObj)) := do
   let check (absent : String) := withBuildSlot (m := JobM) do
     let mut hashes : Std.TreeMap String Hash := {}
-    let mut kept : Std.TreeMap String ByteArray := {}
+    let mut kept : Std.TreeMap String (Option FileObj) := {}
     let mut bad : Array (FilePath × RemoteExec.RecordOutput × String) := #[]
     for (key, file, out) in files do
-      match ← (serviceOutputBytes? file out).toBaseIO with
-      | .ok (some (bytes, hash)) =>
+      let read := (serviceOutputBytes? file out).toBaseIO
+      let take : BaseIO (Except IO.Error (Option (ByteArray × Hash)) × Option FileObj) :=
+        if keep key then withFileObj file read else (·, none) <$> read
+      let (bytes?, obj?) ← take
+      match bytes? with
+      | .ok (some (_, hash)) =>
         hashes := hashes.insert key hash
-        if keep key then kept := kept.insert key bytes
+        if keep key then kept := kept.insert key obj?
       | .ok none => bad := bad.push (file, out, absent)
       | .error e => bad := bad.push (file, out, s!"but Lake could not read it: {e}")
     return (hashes, kept, bad)
@@ -2307,13 +2313,8 @@ output's digest (`checkServiceOutputs`, with `pkg`'s cache), and compute the job
 when it is the job's, as a Lean module's does (`Module.buildRemote`). Each step sets the line the job writes if it fails
 there (`outcome`).
 -/
-<<<<<<< HEAD
-def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace : BuildTrace)
-    (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) : JobM NativeBuild := do
-=======
 def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (pkg : Package) (depTrace : BuildTrace)
-    (outcome : IO.Ref RemoteOutcome) (why : IO.Ref (Option (String × Nat))) : JobM NativeBuild := do
->>>>>>> fa6e9acf
+    (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) : JobM NativeBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
   let (runEpoch, r) ← match ← runRetryingLost s (fun _ => act.serviceRequest s) with
@@ -2345,21 +2346,13 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (pkg : Pac
       error s!"the build service's run of {act.target} made no output"
   removeFileIfExists act.file
   clearFileHash act.file
-<<<<<<< HEAD
   materializeOrLeave s outcome attempt pos act.target recordRemoteNative result.cached
     #[(out.digest, act.file, out.executable)]
-  let art ← computeArtifact act.file act.kind.cacheExt
-=======
-  try
-    materializeOrLeave s outcome why pos act.target #[(out.digest, act.file, out.executable)]
-  finally
-    if (← why.get).isNone then recordRemoteNative result.cached
   let output : RemoteExec.RecordOutput := {digest := out.digest, executable := out.executable}
   let (hashes, _) ← checkServiceOutputs s pkg act.target #[(name, act.file, output)]
   let some hash := hashes.get? name
     | error s!"{act.target}: the check of the build service's output gave no hash"
   let art ← computeArtifactOfHash act.file hash act.kind.cacheExt
->>>>>>> fa6e9acf
   let record := RemoteExec.Record.ofOutputs result.action #[(name, out.digest, out.executable)]
   return {art, record, outcome := run, depTrace := ← act.retrace s depTrace}
 
@@ -2405,13 +2398,8 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
       pure true
     else useService s outcome
   if useIt then
-<<<<<<< HEAD
     let built? ← retryWhileUnavailable s outcome fun attempt =>
-      buildAction depTrace traceFile (act.buildRemote s depTrace outcome attempt) (remote? := (some ·.record))
-=======
-    let built? ← retryWhileUnavailable s outcome fun why =>
-      buildAction depTrace traceFile (act.buildRemote s pkg depTrace outcome why) (remote? := (some ·.record))
->>>>>>> fa6e9acf
+      buildAction depTrace traceFile (act.buildRemote s pkg depTrace outcome attempt) (remote? := (some ·.record))
         (finalTrace := (·.depTrace))
     if let some b := built? then
       let some out := b.record.outputs.get? name
