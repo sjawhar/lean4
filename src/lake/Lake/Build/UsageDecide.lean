@@ -752,8 +752,9 @@ public def decide (f : Facts m) : m Decision := do
     | .ok none => continue
     | .ok (some imp) =>
       -- The extradecl key (LINUX-4034): a module used only for the data of declarations it declares is decided by
-      -- their own digests (`extraDeclDigests`), which cover each one's statement and value, not by the whole module;
-      -- any other use, or a key read whole, by the whole module, as the release before the key decided it.
+      -- their own digests (`extraDeclDigests`), which cover each one's statement and value, not by the whole module,
+      -- at the rule `extra-decl-changed`, which no finer key could refine; any other use, or a key read whole, by the
+      -- whole module at `extra-changed`, as the release before the key decided it.
       let recordedDecls? ← f.extraDeclsRecorded mm
       let keyed := !f.keyOff .extradecl
       if keyed then
@@ -762,7 +763,7 @@ public def decide (f : Facts m) : m Decision := do
             if now == was then continue
             let changed := ((now.zip was).find? fun (a, b) => a != b).map (·.1.1)
             return .compile
-                {rule := "extra-changed", module? := mm, useKind? := some "declaration",
+                {rule := "extra-decl-changed", module? := mm, useKind? := some "declaration",
                  declaration? := changed <|> decl?}
               s!"{(changed <|> decl?).getD mm} of {mm}, whose data it used, changed"
       let olean ← f.extraOlean mm
