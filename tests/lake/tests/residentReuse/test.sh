@@ -302,6 +302,182 @@ compare_build 0 --rehash P
 # --rehash computes from the artifact, not the forged sidecar or the old graph.
 test_cmd cmp "$CASE_DIR/original.hash" "$hash_file"
 
+new_case editDuringLoad
+export LAKE_RESIDENT_WATCH=0
+# An edit of the lakefile while the process's load of it holds, after the load has read it: that build runs the
+# lakefile that its load read, and the next build runs the edited lakefile, as a fresh Lake does. The hold is in the
+# lakefile's elaboration, where `load.hold` exists.
+cat > "$LIVE/lakefile.lean" <<'EOF'
+import Lake
+open System Lake DSL
+
+package edit_during_load
+
+def loadValue : String := "one"
+
+-- Where `load.hold` exists, writes `load.held` and waits (at most 120 s) until `load.go` exists
+def loadHold : Unit := run_io do
+  if ← (__dir__ / "load.hold").pathExists then
+    IO.FS.writeFile (__dir__ / "load.held") ""
+    for _ in [0:1200] do
+      if ← (__dir__ / "load.go").pathExists then return
+      IO.sleep 100
+
+target loadValueOut pkg : Unit := Job.async do
+  IO.FS.writeFile (pkg.dir / "load-value.txt") loadValue
+EOF
+touch "$LIVE/load.hold"
+previous=$PWD
+cd "$LIVE"
+rbuild_bg -- loadValueOut
+cd "$previous"
+held=$RB_PID held_out=$RB_OUT
+poll 120 test -e "$LIVE/load.held" || { cat "$held_out"; fail "$CASE: the load did not reach its hold"; }
+sed 's/"one"/"two"/' "$LIVE/lakefile.lean" > "$LIVE/lakefile.lean.new"
+mv "$LIVE/lakefile.lean.new" "$LIVE/lakefile.lean"
+rm "$LIVE/load.hold"
+touch "$LIVE/load.go"
+await_client "$held" 120
+cat "$held_out"
+[ "$RB_EXIT" = 0 ] || fail "$CASE: the held build exited $RB_EXIT"
+expect_resident "$held"
+test_exp "$(cat "$LIVE/load-value.txt")" = one
+build_in "$LIVE" loadValueOut
+want_exit 0
+[ "$(cat "$LIVE/load-value.txt")" = two ] ||
+  fail "$CASE: the build after an edit of the lakefile during the load ran the lakefile from before the edit"
+
+new_case checkoutDuringLoad
+export LAKE_RESIDENT_WATCH=0
+# A `git checkout` in a dependency while the load holds in that dependency's lakefile, which the load elaborates after
+# it has read the repository's state: the next build gives the dependency the manifest's revision again, as a fresh
+# Lake does. Before that, a load that changes nothing leaves a workspace that the next build keeps. Each load here
+# elaborates the lakefiles again, since their configuration `.olean` files are gone.
+git_c() { git -c user.name=test -c user.email=test@example.com "$@"; }
+origin=$CASE_DIR/origin
+mkdir -p "$origin"
+cat > "$origin/lakefile.lean" <<EOF
+import Lake
+open System Lake DSL
+
+package gitDep
+
+-- Where dep.hold exists, writes dep.held and waits (at most 120 s) until dep.go exists
+def depHold : Unit := run_io do
+  let dir : FilePath := "$CASE_DIR"
+  if ← (dir / "dep.hold").pathExists then
+    IO.FS.writeFile (dir / "dep.held") ""
+    for _ in [0:1200] do
+      if ← (dir / "dep.go").pathExists then return
+      IO.sleep 100
+EOF
+printf 'one\n' > "$origin/data.txt"
+git_c -C "$origin" init -q
+git_c -C "$origin" add .
+git_c -C "$origin" commit -qm one
+rev1=$(git -C "$origin" rev-parse HEAD)
+printf 'two\n' > "$origin/data.txt"
+git_c -C "$origin" commit -qam two
+rev2=$(git -C "$origin" rev-parse HEAD)
+cat > "$LIVE/lakefile.lean" <<EOF
+import Lake
+open System Lake DSL
+
+package checkout_during_load
+
+require gitDep from git "$origin" @ "$rev1"
+
+target depData pkg : Unit := Job.async do
+  let some dep ← findPackageByName? \`gitDep | error "checkoutDuringLoad: no gitDep"
+  IO.FS.writeFile (pkg.dir / "dep-data.txt") (← IO.FS.readFile (dep.dir / "data.txt"))
+EOF
+dep=$LIVE/.lake/packages/gitDep
+build_in "$LIVE" depData
+want_exit 0
+test_exp "$(cat "$LIVE/dep-data.txt")" = one
+# The clone may hold no more than the manifest's revision needs; rev2 is the tip of origin's branch
+git -C "$dep" fetch -q origin
+find "$LIVE/.lake/config" -name '*.olean' -delete
+build_in "$LIVE" depData
+want_exit 0
+build_in "$LIVE" depData
+want_exit 0
+if resident_on; then
+  [ "$(rfield "$RB_PID" reloaded)" = false ] ||
+    fail "$CASE: a load that changed no input and no repository left no workspace for the next build"
+fi
+find "$LIVE/.lake/config" -name '*.olean' -delete
+touch "$CASE_DIR/dep.hold"
+previous=$PWD
+cd "$LIVE"
+rbuild_bg -- depData
+cd "$previous"
+held=$RB_PID held_out=$RB_OUT
+poll 120 test -e "$CASE_DIR/dep.held" || { cat "$held_out"; fail "$CASE: the load did not reach its hold"; }
+git -C "$dep" checkout -q --detach "$rev2"
+rm "$CASE_DIR/dep.hold"
+touch "$CASE_DIR/dep.go"
+await_client "$held" 120
+cat "$held_out"
+[ "$RB_EXIT" = 0 ] || fail "$CASE: the held build exited $RB_EXIT"
+expect_resident "$held"
+build_in "$LIVE" depData
+want_exit 0
+[ "$(git -C "$dep" rev-parse HEAD)" = "$rev1" ] && [ "$(cat "$LIVE/dep-data.txt")" = one ] ||
+  fail "$CASE: the build after a checkout in a dependency during the load left it at the checked-out revision"
+
+new_case drainHoldClient
+unset LAKE_RESIDENT_WATCH_DRAIN_HOLD
+# The drain's hold (LAKE_RESIDENT_WATCH_DRAIN_HOLD, which the key leaves out) is that of the environment of the build
+# that ran last in the process: in a process that a build without it started, after a build with it, no drain names an
+# edit made while its file exists until the file is gone; after a later build without it, a drain names an edit at once.
+drain_hold=$CASE_DIR/drain.hold
+# drain_build [NAME=VALUE ...]: a build of P in the process of LIVE (LIVE_BUILDER), with the given environment
+drain_build() {
+  local previous=$PWD
+  cd "$LIVE"
+  rbuild_bg "$@" -- P
+  await_client "$RB_PID" 120
+  cd "$previous"
+  cat "$RB_OUT"
+  [ "$RB_EXIT" = 0 ] || fail "$CASE: client $RB_PID exited $RB_EXIT"
+  if resident_on; then
+    [ "$(builder_of "$RB_PID")" = "$LIVE_BUILDER" ] || fail "$CASE: client $RB_PID built in another process"
+  fi
+}
+# a_named: `lake resident status` in LIVE names P/A.lean
+a_named() {
+  rstatus "$LIVE"
+  grep -q '^named .*/P/A\.lean$' <<<"$ST_OUT"
+}
+# edit_a VALUE: P/A.lean, edited to give A.value VALUE, once a drain that passed its hold check before has ended
+edit_a() {
+  sleep 1
+  printf 'module\n\n/-! A changed leaf value. -/\n\npublic section\n\ndef A.value : Nat := %s\n' "$1" > "$LIVE/P/A.lean"
+}
+prime P
+drain_build "LAKE_RESIDENT_WATCH_DRAIN_HOLD=$drain_hold"
+wait_watch_on "$LIVE"
+touch "$drain_hold"
+edit_a 2
+if resident_on; then
+  # Three of the timer's drains
+  sleep 1.5
+  ! a_named || fail "$CASE: a drain read an edit while the drain hold of the last build's environment existed"
+  rm "$drain_hold"
+  poll 5 a_named || fail "$CASE: no drain named the edit once the drain hold was gone"
+else
+  rm "$drain_hold"
+fi
+drain_build
+wait_watch_on "$LIVE"
+touch "$drain_hold"
+edit_a 3
+if resident_on; then
+  poll 5 a_named || fail "$CASE: the drain hold of an earlier build's environment held the drain"
+fi
+rm "$drain_hold"
+
 new_case serviceLog
 export LAKE_RESIDENT_WATCH=0
 SERVICE=1

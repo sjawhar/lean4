@@ -32,7 +32,8 @@ source ../resident-lib.sh
 # - `buildCapKeep`: with the third build's keep held at `publish`, the status gives `builds=3 buildCap=3`, the process
 #   runs on, and once the hold ends the keep publishes and the process exits. With rule 10's check held, a client that
 #   arrives while that keep is held stops it (it publishes nothing), prints no waiting line and builds in a new process;
-#   a client that arrives during the third build itself also builds in a new process.
+#   a client that arrives during the third build itself also builds in a new process, also where the process gets a
+#   SIGTERM after the third build's client has left and before that client has the process's answer.
 # and the SHA-256 of the Lake build's files, which a process computes from the end of its first build, while it is
 # idle (read with `lake resident status --hash`):
 # - `hashWaiterDies`: a client that dies while it waits for the turn holds the hash only until its handler has taken
@@ -723,12 +724,15 @@ cap_running() {
   done
 }
 cap_exited() { ! proc_alive "$CAP_PID" "$CAP_START"; }
+# cap_decided: the capped process has logged its exit decision with `reason: cap`
+cap_decided() {
+  jq -s -e --argjson pid "$CAP_PID" --argjson start "$CAP_START" \
+    'any(.[]; .pid == $pid and .startTime == $start and .reason == "cap")' "$CAP_DECISIONS" >/dev/null 2>&1
+}
 # cap_gone WHAT: the capped process exits within 30 s, and its exit decision gives `reason: cap`
 cap_gone() {
   poll 30 cap_exited || fail "$1: the capped process $CAP_PID still runs after 30 s"
-  jq -s -e --argjson pid "$CAP_PID" --argjson start "$CAP_START" \
-    'any(.[]; .pid == $pid and .startTime == $start and .reason == "cap")' "$CAP_DECISIONS" >/dev/null ||
-    fail "$1: no exit decision of process $CAP_PID gives reason cap: $(cat "$CAP_DECISIONS" 2>/dev/null)"
+  cap_decided || fail "$1: no exit decision of process $CAP_PID gives reason cap: $(cat "$CAP_DECISIONS" 2>/dev/null)"
 }
 # cap_object N: the case's N-th build object of its watch log (`kind: build`, one for each build's keep), or null
 cap_object() {
@@ -802,10 +806,14 @@ cap_keep_stopped() {
     fail "buildCapKeep: the held keep that a client stopped did not end at publish: $(cap_object 3)"
   touch keep.go
 }
-# A client that arrives during the third build itself waits for it with the waiting line, then builds in a new process
+# A client that arrives during the third build itself waits for it with the waiting line, then builds in a new process.
+# Each build waits 3 s after it takes the turn (`LAKE_RESIDENT_TURN_DELAY_MS`), so that the waiting client, which takes
+# the turn after the third build's keep, has not yet had its answer when the process gets a SIGTERM, 0.5 s after the
+# exit decision, once the third build's client has left.
 cap_during_build() {
   local third fourth fourth_out
   cap_setup buildCapDuring
+  CAP_ENVS+=(LAKE_RESIDENT_TURN_DELAY_MS=3000)
   cap_first_two
   start_build "${CAP_ENVS[@]}" -- hold
   third=$RB_PID
@@ -819,7 +827,12 @@ cap_during_build() {
   want_exit 0
   expect_resident "$third"
   test_exp "$(builder_of "$third")" = "$CAP_PID"
+  poll 30 cap_decided || fail "buildCapKeep: process $CAP_PID logged no cap decision after its third build"
+  sleep 0.5
+  resident_signal TERM "$CAP_PID" "$CAP_START"
   collect "$fourth"
+  [ "$RB_EXIT" = 0 ] || { cat "$RB_OUT"
+    fail "buildCapKeep: the client that waited for the capped process's turn got no build after a SIGTERM"; }
   cap_new "$fourth" buildCapKeep
   cap_gone buildCapKeep
 }

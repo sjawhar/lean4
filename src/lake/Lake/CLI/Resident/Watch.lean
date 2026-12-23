@@ -770,13 +770,18 @@ public structure Watch where
   /-- Whether the descriptor may still hold events of retired watches that a walk removed: a stop can park the walk
   before it has read them all, and the next walk, also one after a setup, reads the rest before it adds a watch. -/
   drainRetired : IO.Ref Bool
+  /-- The drain's hold file (`LAKE_RESIDENT_WATCH_DRAIN_HOLD`) of the environment of the build that runs or ran last.
+  The drains of the timer and of a status query read it here, not in the environment: they run beside
+  `Server.applyRequest`, whose `setenv` makes a concurrent `getenv` unsafe. -/
+  drainHold : IO.Ref (Option FilePath)
 
 /-- A new watch, where Linux's inotify is available. -/
 public def Watch.new (maxNamed : Nat) : BaseIO (Option Watch) := do
   let .ok fd := callResult (← inotifyInit1 IN_NONBLOCK_CLOEXEC) | return none
   return some {
     state := ← Std.Mutex.new {fd, maxNamed}, phase := ← IO.mkRef "setup"
-    walk := ← IO.mkRef none, retired := ← IO.mkRef [], dropped := ← IO.mkRef 0, drainRetired := ← IO.mkRef false}
+    walk := ← IO.mkRef none, retired := ← IO.mkRef [], dropped := ← IO.mkRef 0, drainRetired := ← IO.mkRef false
+    drainHold := ← IO.mkRef none}
 
 /-- The fallback reason `r`, unless the state already holds one. -/
 def Named.fall (n : Named) (r : String) : Named :=
@@ -894,9 +899,9 @@ public def Watch.setup (w : Watch) (ws : Workspace) : BaseIO Unit := do
     fd := old.fd, ws? := some ws, idx := PlaceIndex.of ws, roots := coveredRoots ws, maxNamed := old.maxNamed}
   w.state.atomically (set s)
 
-/-- Whether the drain is held (`LAKE_RESIDENT_WATCH_DRAIN_HOLD` names a file that exists). -/
-def drainHeld : BaseIO Bool := do
-  let some f ← envPath? "LAKE_RESIDENT_WATCH_DRAIN_HOLD" | return false
+/-- Whether the drain is held: the build's hold file (`Watch.drainHold`) exists. -/
+def Watch.drainHeld (w : Watch) : BaseIO Bool := do
+  let some f ← w.drainHold.get | return false
   f.pathExists
 
 /-- The root of the watch `wd`, if it is one. -/
@@ -1116,7 +1121,7 @@ workspace (`placePath`); gives what this drain placed, each cache path and direc
 for the next build. -/
 public def Watch.drain (w : Watch) (mkCtx : PlaceIndex → PlaceCtx) : BaseIO Drained := do
   if (← w.phase.get) == "setup" then return {}
-  if ← drainHeld then return {}
+  if ← w.drainHeld then return {}
   w.state.atomically do
     let s ← get
     if s.ws?.isNone then return {}
