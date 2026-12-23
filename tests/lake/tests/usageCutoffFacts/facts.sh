@@ -368,7 +368,13 @@ PY
 # `C.TCA`'s key does not cover the package's `.olean` files, as it does not cover the toolchain's, and `C.TCA` stays up
 # to date when they become unreadable.
 TC="$(mktemp -d "$PWD/tc-XXXXXX")"
-for f in "$(lean --print-prefix)"/*; do ln -s "$f" "$TC/"; done
+# The package's own files are not links: a toolchain's build directory has a `lakefile.toml` of its own (the stdlib's,
+# src/CMakeLists.txt), and a link to it would have every slice of this test, which ctest runs at once, write that one
+# file through the link, and a slice's `lake update` read it while another slice's write had emptied it.
+for f in "$(lean --print-prefix)"/*; do
+  case "${f##*/}" in lakefile.toml|lakefile.lean|lake-manifest.json|Tool.lean|Tool2.lean) continue ;; esac
+  ln -s "$f" "$TC/"
+done
 mkdir -p "$TC/.lake/build/lib/lean"
 printf 'name = "toolchain"\n' > "$TC/lakefile.toml"
 printf '\n[[require]]\nname = "toolchain"\npath = "%s"\n' "$TC" >> c/lakefile.toml
