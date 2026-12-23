@@ -5,6 +5,10 @@ defaultTargets = ["test"]
 name = "test"
 needs = ["foo", "barz"]
 
+[[lean_exe]]
+name = "untraced"
+needs = ["barz"]
+
 [[input_file]]
 name = "foo"
 path = "inputs/foo.txt"

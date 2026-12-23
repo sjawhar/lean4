@@ -15,3 +15,7 @@ filter.fileName.startsWith = "b"
 [[lean_exe]]
 name = "test"
 needs = ["foo", "barz"]
+
+[[lean_exe]]
+name = "untraced"
+needs = ["barz"]

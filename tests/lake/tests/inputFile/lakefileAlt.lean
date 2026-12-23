@@ -16,3 +16,6 @@ input_dir barz where
 @[default_target]
 lean_exe test where
   needs := #[foo, barz]
+
+lean_exe untraced where
+  needs := #[barz]

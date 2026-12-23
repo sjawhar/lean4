@@ -9,12 +9,15 @@ echo "# SETUP"
 echo "# TEST: Configuration"
 test_no_out -q resolve-deps
 
-# exe_values EXPECTED: runs `lake -q exe test`, whose values (the lines that are not the build's) must be EXPECTED. The
-# module reads `inputs/untraced.txt` and `inputs/barz/untraced.txt` with `include_str` and no declaration, which leaves it
-# with no key (LINUX-2693): the build warns, naming the first of them, and compiles the module on every build.
-exe_values() {
-  echo '$' lake -q exe test
-  if "$LAKE" -q exe test > produced.out 2>&1; then rc=0; else rc=$?; fi
+# `test` reads only files its `needs` declares, so it has a key that hashes them: it compiles again only when one
+# changes, which the `needs` checks and the `--no-build` checks below rely on. `untraced` reads `inputs/untraced.txt`
+# and `inputs/barz/untraced.txt` (which the filter of `barz` leaves out) with `include_str` and no declaration, which
+# leaves it with no key (LINUX-2693): its build warns, naming the first of them, and compiles it on every build.
+# untraced_values EXPECTED: runs `lake -q exe untraced`, whose values (the lines that are not the build's) must be
+# EXPECTED.
+untraced_values() {
+  echo '$' lake -q exe untraced
+  if "$LAKE" -q exe untraced > produced.out 2>&1; then rc=0; else rc=$?; fi
   cat produced.out
   test_exp $rc = 0
   match_text "inputs/barz/untraced.txt' (open), which its key does not determine" produced.out
@@ -24,33 +27,30 @@ exe_values() {
 
 # Validate initial directory structure
 echo "# TEST: Directory structure"
-exe_values <(cat << 'EOF'
+test_out_diff <(cat << 'EOF'
 foo
 bar
 baz
 boo
+EOF
+) -q exe test
+untraced_values <(cat << 'EOF'
 untraced
 untraced
 EOF
 )
 
-# Test Lean<->TOML equivalence: a translated configuration leaves every trace as it was, so `--no-build` reports the
-# same as with the original. (`test` is never up to date: its module reads undeclared files, so it has no key.)
-no_build() {  # no_build FILE ARG...: what `lake ARG... -q build --no-build` prints, in FILE
-  "$LAKE" "${@:2}" -q build --no-build > "$1" 2>&1 || true
-  cat "$1"
-}
-no_build produced.nobuild
+# Test Lean<->TOML equivalence: the default target `test` is up to date, and stays so with each translated
+# configuration, which leaves every trace as it was
+test_no_out -q build --no-build
 echo "# TEST: Lean->TOML translation"
 test_no_out -f lakefileAlt.lean translate-config toml lakefileAlt.produced.toml
 test_cmd diff -u --strip-trailing-cr lakefileAlt.expected.toml lakefileAlt.produced.toml
-no_build produced.nobuild.alt -f lakefileAlt.lean
-test_cmd diff -u produced.nobuild produced.nobuild.alt
+test_no_out -f lakefileAlt.lean -q build --no-build
 echo "# TEST: TOML->Lean translation"
 test_no_out translate-config lean lakefile.produced.lean
 test_cmd diff -u --strip-trailing-cr lakefile.expected.lean lakefile.produced.lean
-no_build produced.nobuild.lean -f lakefile.expected.lean
-test_cmd diff -u produced.nobuild produced.nobuild.lean
+test_no_out -f lakefile.expected.lean -q build --no-build
 
 # Test input targets
 echo "# TEST: input_file target"
@@ -82,11 +82,7 @@ test_eq "traced" exe test boo
 echo "# TEST: Undeclared dependencies"
 echo traced > inputs/untraced.txt
 echo traced > inputs/barz/untraced.txt
-exe_values <(cat << 'EOF'
-traced
-traced
-traced
-traced
+untraced_values <(cat << 'EOF'
 traced
 traced
 EOF

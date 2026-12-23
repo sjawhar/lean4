@@ -6,6 +6,8 @@ package test
 
 @[default_target] lean_exe test where needs := #[`@/foo, `@/barz]
 
+lean_exe untraced where needs := #[`@/barz]
+
 input_file foo where
   path := "inputs/foo.txt"
   text := true
