@@ -1468,6 +1468,9 @@ static constexpr unsigned g_descriptor_kinds = 3;
 static std::atomic<object *> * g_descriptors = new std::atomic<object *>[g_descriptor_kinds * g_ext_names_capacity]();
 // The extensions whose descriptor a reader refused (`lean_usage_note_refused`).
 static resolved_set * g_refused = new resolved_set();
+// Whether each persistent extension, by extension index, was registered with `Lean.usageDeclKeyedMember`
+// (`lean_usage_decl_keyed`). Initialization-only, as `g_ext_names`.
+static std::atomic<uint8_t> * g_decl_keyed = new std::atomic<uint8_t>[g_ext_names_capacity]();
 MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_found);
 struct digested_answers {
     ptr_cache yes, no;
@@ -1583,8 +1586,18 @@ extern "C" LEAN_EXPORT obj_res lean_usage_register_extension(b_obj_arg idx, b_ob
         lean_inc(n);
         lean_mark_mt(n);
         g_ext_names[i].store(n, std::memory_order_release);
+        // bit 16 is `Lean.usageDeclKeyedMember`
+        g_decl_keyed[i].store((policy & 16) != 0, std::memory_order_release);
     }
     return box(0);
+}
+/* Whether the persistent extension at state index `idx` was registered with `Lean.usageDeclKeyedMember`, so that a
+precise reader may read its state's local part raw (`Lean.PersistentEnvExtension.localStatePrecise`). It allocates
+nothing. */
+extern "C" LEAN_EXPORT uint8 lean_usage_decl_keyed(b_obj_arg idx) {
+    if (!lean_is_scalar(idx)) return false;
+    size_t i = lean_unbox(idx);
+    return i < g_ext_names_capacity && g_decl_keyed[i].load(std::memory_order_acquire);
 }
 /* Registers `d`, the descriptor object of kind `kind` that registration made for state index `idx`
 (`Lean.EnvExtension.registerUsageDescriptorNative`). The first registration of a slot holds. */

@@ -2430,6 +2430,17 @@ namespace PersistentEnvExtension
 def usagePolicy (ext : PersistentEnvExtension α β σ) : ImportReadPolicy :=
   ((importReadMetadata? ext.toEnvExtension.idx).map (·.usagePolicy)).getD {}
 
+/--
+Whether a precise declaration reader (`TagDeclarationExtension.isTagged`, `MapDeclarationExtension.find?`,
+`TagAttribute.hasTag`, ...) may read the local part of `ext`'s state raw, for a declaration no import declares: reads
+are not recorded, or `ext`'s registration keeps `declKeyed` (`usageDeclKeyedMember`), which only a registration the
+toolchain built every function of keeps, so that the state holds the module's own entries alone. Any other extension of
+the reader's type, a workspace's whose import callback puts imported entries in that state, is read through the
+recording `getState` instead (LINUX-2693). It allocates nothing.
+-/
+@[inline] def localStatePrecise (ext : PersistentEnvExtension α β σ) : Bool :=
+  !usageReadsEnabled () || usageDeclKeyed ext.toEnvExtension.idx
+
 /-- The registration's entry-key extractor (declaration keys for `declKeyed`, namespace keys for
 `namespaceKeyed`), with the entry type restored. -/
 def entryKey? (ext : PersistentEnvExtension α β σ) : Option (α → Name) :=
@@ -2734,7 +2745,8 @@ unsafe def registerPersistentEnvExtensionWithPolicyUnsafe {α β σ : Type} [Inh
   -- The wrapper hands out every module's entries whatever the policy, so its reads always record.
   unless Internal.isStage0 () do registerUsageExtensionNative ext.idx descr.name <|
     usageStateWrapper ||| (if usagePolicy.moduleEntries then usageEntriesMember else 0) |||
-      (if readsState then usageStatePublic else 0) ||| (if readsState && exportStateImports then usageStateExporter else 0)
+      (if readsState then usageStatePublic else 0) ||| (if readsState && exportStateImports then usageStateExporter else 0) |||
+      (if usagePolicy.declKeyed then usageDeclKeyedMember else 0)
   persistentEnvExtensionsRef.modify fun pExts => pExts.push (unsafeCast pExt)
   unless Internal.isStage0 () do EnvExtension.registerUsageDescriptorNative ext.idx 1 pExt
   return pExt

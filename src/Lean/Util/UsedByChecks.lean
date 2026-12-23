@@ -192,6 +192,20 @@ all-extension-entries accessor (`ModuleData.entries`), set for an extension whos
 their own there (`ImportReadPolicy.moduleEntries`). -/
 def usageEntriesMember : UInt8 := 8
 
+/-- Not a `noteUsageState` kind: the registration bit of an extension whose read policy keeps `declKeyed`, which only
+a registration the toolchain built every function of keeps (`ToolchainMark`): its state's local part holds the
+module's own entries alone, so that a precise reader may read it raw (`usageDeclKeyed`). -/
+def usageDeclKeyedMember : UInt8 := 16
+
+@[never_extract, extern "lean_usage_decl_keyed"]
+def usageDeclKeyedNative (extIdx : @& Nat) : Bool := true
+
+/-- Whether the persistent extension at state index `extIdx` was registered with `usageDeclKeyedMember`; true in
+stage0, which registers none. It allocates nothing, as `usageRegisteredDescriptor`. -/
+@[inline, never_extract]
+def usageDeclKeyed (extIdx : @& Nat) : Bool :=
+  Internal.isStage0 () || usageDeclKeyedNative extIdx
+
 @[never_extract, extern "lean_usage_note_decl"]
 def noteUsageDeclNative {α : Type u} (ext n : @& Name) (x : α) : α := x
 

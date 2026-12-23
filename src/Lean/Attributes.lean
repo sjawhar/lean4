@@ -250,7 +250,9 @@ def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
   match env.getModuleIdxFor? decl with
   | some modIdx => noteUsageDecl attr.ext.name decl <|
     (attr.ext.getModuleEntriesRaw env modIdx).binSearchContains decl Name.quickLt
-  | none        => (attr.ext.getStateRaw (asyncDecl := decl) env).contains decl
+  | none        =>
+    if attr.ext.localStatePrecise then (attr.ext.getStateRaw (asyncDecl := decl) env).contains decl
+    else (attr.ext.getState (asyncDecl := decl) env).contains decl
 
 end TagAttribute
 
@@ -345,7 +347,8 @@ def getParamFromExt? [Inhabited α]
     match entry? with
     | some (_, val) => some val
     | none          => none
-  | none        => (ext.getStateRaw env).2.find? decl
+  | none        =>
+    if ext.localStatePrecise then (ext.getStateRaw env).2.find? decl else (ext.getState env).2.find? decl
 
 def getParam? [Inhabited α] (attr : ParametricAttribute α) (env : Environment) (decl : Name) : Option α :=
   getParamFromExt? attr.ext attr.preserveOrder env decl
@@ -431,7 +434,9 @@ def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl
         (attr.ext.getModuleEntriesRaw env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1) with
     | some (_, val) => some val
     | none          => none
-  | none        => (attr.ext.getStateRaw (asyncDecl := decl) env).find? decl
+  | none        =>
+    if attr.ext.localStatePrecise then (attr.ext.getStateRaw (asyncDecl := decl) env).find? decl
+    else (attr.ext.getState (asyncDecl := decl) env).find? decl
 
 def setValue (attrs : EnumAttributes α) (env : Environment) (decl : Name) (val : α) : Except String Environment := do
   let pfx := s!"Internal error calling `{attrs.ext.name}.setValue` for `{decl}`"
