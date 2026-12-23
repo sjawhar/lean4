@@ -67,15 +67,27 @@ public structure TaskCell where
 def registryShards : Nat := 64
 
 /--
-This build's `.task` cells by id. A shard's map is shared between threads, so an insert copies it
-instead of updating it in place; a `PersistentMap` insert copies one path, a cost that does not grow
-with the shard.
+This build's `.task` cells by id, `base` being the first id after the build began: `storeIds` runs on
+across the builds of one process, so an earlier build's id misses here and no array grows with them.
+A shard's array is shared between threads, so an insert copies it instead of updating it in place; an
+`IdMap` push copies a short tail, and shards keep constructors that register at once from waiting on
+one mutex.
 -/
-public abbrev TaskRegistry := Array (Std.Mutex (ReservationTable.PersistentMap Nat TaskCell))
+public structure TaskRegistry where
+  base : Nat := 0
+  shards : Array (Std.Mutex (ReservationTable.IdMap TaskCell)) := #[]
+
+/-- The shard of `id` and its slot there. -/
+def TaskRegistry.slot? (registry : TaskRegistry) (id : Nat) :
+    Option (Std.Mutex (ReservationTable.IdMap TaskCell) × Nat) :=
+  if id < registry.base then none
+  else
+    let i := id - registry.base
+    registry.shards[i % registryShards]?.map (·, i / registryShards)
 
 def TaskRegistry.lookup (registry : TaskRegistry) (id : Nat) : BaseIO (Option TaskCell) := do
-  let some shard := registry[id % registryShards]? | return none
-  shard.atomically (return (← get)[id]?)
+  let some (shard, i) := registry.slot? id | return none
+  shard.atomically (return (← get)[i]?)
 
 /--
 The epoch of holds. Only a new hold link can make a finished cell count again, since `done` is never
@@ -363,7 +375,7 @@ public structure StoreReservationState where
   works : ReservationTable.IdMap StoreWork := {}
   joinScopes : Std.TreeMap ReservationTable.JoinId JoinScope := {}
   /-- `StoreReservations.registry`, for the readers that get only this state. -/
-  registry : TaskRegistry := #[]
+  registry : TaskRegistry := {}
   /--
   Set by a close, and by a debit that brings the counter to zero: the section's end then opens the
   gate if no join counts.
@@ -459,13 +471,19 @@ public def StoreWork.addEdge (work : StoreWork) (edge : StoreEdge) : BaseIO Unit
 namespace StoreReservations
 
 public def new : BaseIO StoreReservations := do
-  let registry : TaskRegistry ← (Array.range registryShards).mapM fun _ => Std.Mutex.new {}
+  let registry : TaskRegistry := {
+    base := ← storeIds.get
+    shards := ← (Array.range registryShards).mapM fun _ => Std.Mutex.new {}}
   let state ← Std.Mutex.new ({registry := registry} : StoreReservationState)
   return {state, liveJoins := ← IO.mkRef 0, registry, gate := ← IO.mkRef 0, log := ← IO.mkRef []}
 
 def register (self : StoreReservations) (id : Nat) (cell : TaskCell) : BaseIO Unit := do
-  let some shard := self.registry[id % registryShards]? | return
-  shard.atomically (modify (·.insert id cell))
+  let some (shard, i) := self.registry.slot? id | return
+  shard.atomically (modify (·.insert i cell))
+
+/-- The slots of this build's registry, for tests: every id since its base, registered here or not. -/
+public def registrySlots (self : StoreReservations) : BaseIO Nat :=
+  self.registry.shards.foldlM (init := 0) fun n shard => return n + (← shard.atomically get).slots.size
 
 def lookup (self : StoreReservations) (id : Nat) : BaseIO (Option TaskCell) :=
   TaskRegistry.lookup self.registry id
