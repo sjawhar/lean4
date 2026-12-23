@@ -24,17 +24,19 @@ fi
 # them. Every case runs with the usage cutoff off and on; `RESTORE_CASES` selects cases by number (`restore_selected`),
 # and `RESTORE_CUTOFFS` the cutoffs.
 
-# Module A of the make_promotion fixture (remoteExecUsagePromoted): its value is 1 when the client's environment has
-# FAKE_DOWN_FILE and 2 otherwise, so its compile on the service writes other bytes than one on this machine. B holds
-# only with the value 1.
+# Module A of the make_promotion fixture (remoteExecUsagePromoted): its value is 1 when it compiles on this machine and
+# 2 on the service, so its compile on the service writes other bytes than one on this machine. It tells them apart by
+# `LAKE_TEST_PROMOTION_SIDE`, which `LAKE_LEAN_ENV` names, so its value is in A's key and A keeps its key (case 7 sets it
+# to `local`); the fake service runs every action with `service` in its place (`FAKE_ACTION_ENV`), as
+# `../remoteExec/promotion.sh` does. B holds only with the value 1.
 make_env_dependent() {
   make_pkg "$1"
   cat > "$1/T/A.lean" <<'LEAN'
 import Lean
 /-! A dependency with intentionally different local and service outputs. -/
 elab "promotionValue" : term => do
-  let localBuild ← IO.getEnv "FAKE_DOWN_FILE"
-  return Lean.mkNatLit (if localBuild.isSome then 1 else 2)
+  let localBuild := (← IO.getEnv "LAKE_TEST_PROMOTION_SIDE") != some "service"
+  return Lean.mkNatLit (if localBuild then 1 else 2)
 def a : Nat := promotionValue
 LEAN
   printf 'import T.A\n/-! It holds only for the value of `a` that a build on this machine gives. -/\nexample : a = 1 := rfl\n' \
@@ -259,12 +261,14 @@ assert t.get("fromArchive") is True and not t.get("remote") and not t.get("fromR
   fi
 }
 
-# (7) A whose compile reads the client's environment: the plain route pushes A with the value 1. The restore and the
-# plain route build B with the cache's A, and the service gets no request for A; the base Lake compiles A on the
-# service, with the value 2, and B fails.
+# (7) A whose compile reads a variable of the client's environment: the plain route compiles A on this machine and
+# pushes it with the value 1. The restore and the plain route build B with the cache's A, and the service gets no request
+# for A; the base Lake compiles A on the service, with the value 2, and B fails.
 case_7() {
+  local -x LAKE_LEAN_ENV=LAKE_TEST_PROMOTION_SIDE LAKE_TEST_PROMOTION_SIDE=local
+  local -x FAKE_ACTION_ENV=LAKE_TEST_PROMOTION_SIDE=service
   make_env_dependent "$W/env-push-$s"
-  FAKE_DOWN_FILE="$W/no-outage" push_build "env-push-$s" "$W/env-push-$s" T.A
+  push_build "env-push-$s" "$W/env-push-$s" T.A
   test_exp -f "$(mapping_of "$W/env-push-$s" T.A)"
   make_env_dependent "$W/env-$s"
   restore_build "env-$s" "env-$s" "$W/env-$s" T.B
