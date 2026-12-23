@@ -5192,11 +5192,18 @@ where
   /-
   Records the module's archive in the `-o` outputs file, under the hash of the trace and the Lake
   cache entry that its job's service action wrote (`serviceInputHashes`), else under `jobHash`.
-  A later promotion of the module replaces the entry (`Module.promote`).
+  A later promotion of the module replaces the entry (`Module.promote`). A module whose compile has
+  no key gets no entry, as it gets no Lake cache entry (the cache step's rule, by its saved read
+  record): `jobHash` is the key every fresh tree computes, so `lake cache put` would publish outputs
+  it does not describe. `cacheSkipped` alone does not say so, since a replay or a restore of such
+  outputs computes them afresh.
   -/
   trackOutputsIfEnabled (jobHash : Hash) arts : JobM ModuleOutputArtifacts := do
-    if arts.untraced then return arts
+    if arts.untraced || arts.cacheSkipped then return arts
     if let some ref ← Internal.getOutputsRef? mod.pkg then
+      let presetup ← (← mod.presetup.fetch).await
+      let saved ← ModuleReads.load mod.readsFile (fresh := false)
+      unless saved.known || (saved.notRecorded && saved == presetup.reads) do return arts
       let inputHash := (← serviceInputHashes.atomically (m := BaseIO) (return (← get).find? mod.name)).getD
         jobHash
       let (arts, ltar) ← id do
