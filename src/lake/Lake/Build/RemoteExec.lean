@@ -865,7 +865,12 @@ public def startRemoteSession (ws : Workspace) : IO (Option (String × ExitCode)
     return none
   | _ => return none
 
-/-- The service's state for the end-of-build line (contract C5.1): `idle` when no `hello` was sent. -/
+/--
+The service's state for the end-of-build line (contract C5.1): `idle` when no job asked whether to use the service
+(`ensureDecision`, which a job runs before its first action, `useService`, and a reader before its first fetch,
+`Module.fetchHeldForReader`). A fetch of held outputs, a hash action and a lost output's run again go on the bridge's
+connection without asking, so a build whose only requests are those also ends `idle`.
+-/
 public def remoteDecisionState : BaseIO RemoteState := do
   match ← (remoteDecisionRef.atomically (getThe (Option SessionDecision)) : BaseIO _) with
   | none => return .idle

@@ -619,7 +619,6 @@ def finalizeBuild
       mctx.logger.logEntry (.warning s!"{mt.path}: failed to save module compile times: {e}")
   if bctx.workspace.lakeEnv.remoteExec?.isSome && cfg.verbosity != .quiet then
     let stats ← bctx.remoteStats.get
-    -- `ok`, `unreachable` or `off: <reason>` from this process's decision; `idle` when no `hello`.
     let state ← remoteDecisionState
     print! mctx.out s!"{({stats with state}).line}\n"
     let env := bctx.workspace.lakeEnv
