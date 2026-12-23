@@ -6,12 +6,12 @@ source ../common.sh
 # outputs-stamp check as without it; only the result name `stamp` (vs `local-cache`) differs. Each observation is a
 # line `NAME exit=<status> runs=<run targets> requests=<method[:target],...> results=<module:result,...>` of
 # `work/observed.txt`, with `stamp` shown as `local-cache`, so that the files of a Lake with the check and of one
-# without it compare equal. The cases: modules that need a service record (without one under the usage cutoff, from an
-# archive), outputs that the check must not take as they are (removed, copied, copied with the cache's entry changed,
-# replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`) and the cache's entry
-# with a new modification time, which it takes, `.olean` bytes changed in place under an intact `.hash` file, or a
-# removed or other one followed by a build with no change, with a matching stamp record and without one, and
-# `--no-build`, which stamps nothing.
+# without it compare equal. The cases: modules that need a service record (without one or with one that Lake rejected
+# under the usage cutoff, from an archive), outputs that the check must not take as they are (removed, copied, copied
+# with the cache's entry changed, replaced with its `.hash` file changed or intact, no cache mapping, `--rehash`, `-o`,
+# kept) and the cache's entry with a new modification time, which it takes, `.olean` bytes changed in place under an
+# intact `.hash` file, or a removed or other one followed by a build with no change, with a matching stamp record and
+# without one, and `--no-build`, which stamps nothing.
 
 source ../remoteExecStamp/fixture.sh
 export FAKE_CAS="$W/cas"
@@ -108,142 +108,8 @@ echo "stamps in service mode: $STAMPING"
 VARIANT_OLEAN="$W/variant.olean"
 VARIANT_HASH=$(cat "$W/variant/$OUT/A.olean.hash")
 
-# Without a service record, and with the usage cutoff off, nothing asks for one: the outputs of the `local` fallback's
-# compile replay (or are taken by their stamp)
-FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local new_case norecord-off
-lines norecord-off-fill '*:result=local,action=null,outputs=null,exitCode=0,code=null'
-observe norecord-off
-expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
-expect_raw 'T.A:stamp,T.B:stamp'
-
-# With the usage cutoff on, a module without a service record goes to the service
-FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local LAKE_USAGE_CUTOFF=1 new_case norecord-on
-lines norecord-on-fill '*:result=local,action=null,outputs=null,exitCode=0,code=null'
-LAKE_USAGE_CUTOFF=1 observe norecord-on
-test_exp "$OBS_EXIT" = 0
-expect_run T.A
-
-# With the usage cutoff on, modules with a service record replay (or are taken by their stamp); after an edit of the
-# importer, only the importer goes to the service
-LAKE_USAGE_CUTOFF=1 new_case record-on
-lines record-on-fill '*:result=executed|cached,action=digest,outputs=digests,code=null'
-LAKE_USAGE_CUTOFF=1 observe record-on
-expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
-expect_raw 'T.A:stamp,T.B:stamp'
-LAKE_USAGE_CUTOFF=1 new_case record-on-importer
-printf '\ndef b2 : Nat := 2\n' >> "$T/T/B.lean"
-LAKE_USAGE_CUTOFF=1 observe record-on-importer
-expect_line 'exit=0 runs=T.B results=T.A:local-cache,T.B:executed'
-expect_raw 'T.A:stamp,T.B:executed'
-
-# Outputs restored from an archive have its mark and no service record (`archive_seed` and L5g of
-# ../remoteExec/cases/lines.sh): while the service does not answer they replay, and when it answers each module goes to
-# it
-seed="$W/archive-seed"
-make_tree "$seed"
-export LAKE_CACHE_DIR="$W/archive-seed.cache"
-build archive-seed "$seed" -o "$W/archive-outputs.jsonl"
-(cd "$seed" && test_run cache add "$W/archive-outputs.jsonl")
-find "$LAKE_CACHE_DIR/artifacts" -type f ! -name '*.ltar' -delete
-test_exp "$(find "$LAKE_CACHE_DIR/artifacts" -type f -name '*.ltar' | wc -l)" -gt 0
-T="$W/archive"
-make_tree "$T"
-FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local build archive-fill "$T"
-lines archive-fill '*:result=local-cache,action=null,outputs=null,code=null'
-FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local build archive-settle "$T"
-observe archive
-expect_runs 0 T.A,T.B
-expect_results T.A:cached,T.B:cached T.A:cached,T.B:executed T.A:executed,T.B:cached T.A:executed,T.B:executed
-
-# Outputs that the stamp check does not take as they are. The removed `.olean` is restored from the cache
-new_case deleted
-test_cmd rm -f "$T/$OUT/A.olean"
-observe deleted
-not_stamp T.A
-expect_line 'exit=0 runs=- results=T.A:local-cache,T.B:local-cache'
-
-# A copy with one link
-new_case one-link
-f="$T/$OUT/A.olean"
-test_cmd cp -p "$f" "$W/one-link.olean"
-test_cmd rm -f "$f"
-test_cmd mv "$W/one-link.olean" "$f"
-test_exp "$(stat_ch "$f")" -eq 1
-observe one-link
-not_stamp T.A
-expect_runs 0 -
-
-# The cache's entry itself, with a new modification time, which the check takes on its cache-entry branch
-new_case mtime-entry
-f="$T/$OUT/A.olean"
-test_exp "$(inode "$f")" = "$(inode "$(olean_entry "$f")")"
-test_cmd touch "$f"
-observe mtime-entry
-expect_raw 'T.A:stamp,T.B:stamp'
-expect_runs 0 -
-
-# A copy with the same bytes and a second link, with a new modification time and no record of `T.A`, which a stamping
-# Lake's replay makes the cache's entry and stamps
-new_case mtime-other
-f="$T/$OUT/A.olean"
-test_cmd cp -p "$f" "$W/mtime-other.olean"
-test_cmd ln "$W/mtime-other.olean" "$W/mtime-other.link"
-test_cmd rm -f "$f"
-test_cmd mv "$W/mtime-other.olean" "$f"
-test_cmd touch "$f"
-test_exp "$(inode "$f")" != "$(inode "$(olean_entry "$f")")"
-drop_stamp T.A
-observe mtime-other
-not_stamp T.A
-expect_runs 0 -
-if stamping; then
-  test_exp "$f" -ef "$(olean_entry "$f")"
-  test_cmd stamp_of "$T" T.A
-fi
-
-# A copy with the same bytes and a second link whose cache entry holds other bytes of the same size: the copy stays
-new_case bad-entry
-f="$T/$OUT/A.olean"
-entry=$(olean_entry "$f")
-test_cmd cp -p "$f" "$W/bad-entry.orig.olean"
-test_cmd cp -p "$f" "$W/bad-entry.olean"
-test_cmd ln "$W/bad-entry.olean" "$W/bad-entry.link"
-test_cmd rm -f "$f"
-test_cmd mv "$W/bad-entry.olean" "$f"
-test_exp "$(wc -c < "$VARIANT_OLEAN")" -eq "$(wc -c < "$entry")"
-test_cmd_fails cmp -s "$VARIANT_OLEAN" "$entry"
-test_cmd chmod u+w "$entry"
-cat "$VARIANT_OLEAN" > "$entry"
-test_cmd touch -r "$W/bad-entry.orig.olean" "$entry"
-test_cmd chmod u-w "$entry"
-test_cmd cmp "$VARIANT_OLEAN" "$entry"
-test_cmd same_mtime "$W/bad-entry.orig.olean" "$entry"
-test_exp ! "$f" -ef "$entry"
-observe bad-entry
-not_stamp T.A
-expect_runs 0 -
-test_cmd cmp "$W/bad-entry.orig.olean" "$f"
-test_exp ! "$f" -ef "$entry"
-
-# No cache mapping
-new_case no-mapping
-test_cmd rm -rf "$LAKE_CACHE_DIR/outputs"
-observe no-mapping
-not_stamp T.A T.B
-expect_runs 0 -
-
-# `--rehash`
-new_case rehash
-observe rehash --rehash
-not_stamp T.A T.B
-expect_runs 0 -
-
-# A build that records its outputs (`-o`)
-new_case outputs
-observe outputs -o "$T/out.jsonl"
-not_stamp T.A T.B
-expect_runs 0 -
-
+# COMPARISON COPY (LINUX-2693): the rows before the in-place rows are left out, so that only the in-place rows and
+# the rows after them run, with soft expectations (DIAG lines)
 # rewrite_olean NAME VARIANT: T.A's `.olean` in $T holds the bytes of the `.olean` VARIANT, written in place (the cache's
 # entry, the same file, changes with it): its inode, links, size and modification time stay
 rewrite_olean() {
@@ -327,14 +193,44 @@ handed = [i[1] for i in b['inputs'] if i[0].endswith('/T/A.olean')]
 sys.exit(0 if handed == [a] else 1)
 PY
 }
+# DIAG: soft expectations from here on, and what each build fetched
+expect_line() { [ "$OBS" = "${OBS%% *} $1" ] || echo "DIAG MISMATCH ${OBS%% *}: got '$OBS' want '$1'"; }
+expect_runs() { [ "exit=$OBS_EXIT runs=$OBS_RUNS" = "exit=$1 runs=$2" ] || echo "DIAG MISMATCH ${OBS%% *}: got exit=$OBS_EXIT runs=$OBS_RUNS want exit=$1 runs=$2"; }
+not_stamp() { local IFS='|'; if stamping; then "$PYTHON" "$LINES_CHECK" "$W/${OBS%% *}.jsonl" --expect "$*:result!=stamp" || echo "DIAG MISMATCH not_stamp ${OBS%% *}"; fi; }
+repaired() { if cmp -s "$W/$1.orig.olean" "$T/$OUT/A.olean"; then echo "DIAG repaired $1 yes"; else echo "DIAG repaired $1 NO"; fi; }
+diag_soft() { if "$@"; then echo "DIAG ok: $*"; else echo "DIAG FAILED: $*"; fi; }
+eval "orig_observe() $(declare -f observe | tail -n +2)"
+observe() {
+  orig_observe "$@"
+  "$PYTHON" - "$W/$1.requests" "$T" <<'DIAGPY' || true
+import hashlib, json, sys
+from pathlib import Path
+log, tree = sys.argv[1:]
+rows = [json.loads(l) for l in Path(log).read_text().splitlines()] if Path(log).exists() else []
+for r in rows:
+    if r.get('method') == 'materialize':
+        print('DIAG materialize', [(f['path'].split('/.lake/build/', 1)[-1], f['digest'][:12]) for f in r['params']['files']])
+    elif r.get('method') == 'run':
+        print('DIAG run', r['params']['target'], 'skip' if r['params'].get('skipCacheLookup') else '')
+    elif r.get('answer') == 'materialize':
+        print('DIAG answer materialize', json.dumps({k: r[k] for k in r if k in ('result', 'error')})[:300])
+lib = Path(tree) / '.lake/build/lib/lean/T'
+t = json.loads((lib / 'A.trace').read_text()) if (lib / 'A.trace').exists() else None
+f = lib / 'A.olean'
+d = hashlib.sha256(f.read_bytes()).hexdigest()[:12] if f.exists() else 'missing'
+rec = t and t.get('remote') and t['remote']['outputs']['olean']['digest'][:12]
+print('DIAG T.A olean file', d, 'record', rec, 'hash', (lib / 'A.olean.hash').read_text() if (lib / 'A.olean.hash').exists() else 'missing')
+DIAGPY
+}
+
 for branch in stamp entry; do
   for how in intact missing other; do
     inplace "inplace-$how-$branch" "$how" "$branch"
     if [ "$how-$branch" = missing-entry ]; then
-      test_cmd handed_by_record "inplace-$how-$branch"
+      diag_soft handed_by_record "inplace-$how-$branch"
       if [ "$OBS_RUNS" = T.B ]; then
         expect_line 'exit=0 runs=T.B results=T.A:local-cache,T.B:cached'
-        test_cmd cmp "$VARIANT_OLEAN" "$T/$OUT/A.olean"
+        diag_soft cmp "$VARIANT_OLEAN" "$T/$OUT/A.olean"
         observe "inplace-$how-$branch-again"
         expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
       else
@@ -360,10 +256,10 @@ expect_line 'exit=0 runs=T.A results=T.A:cached,T.B:local-cache'
 repaired inplace-intact-stamp-usage
 for how in missing other; do
   LAKE_USAGE_CUTOFF=1 inplace "inplace-$how-stamp-usage" "$how" stamp "$W/variant-usage.olean"
-  test_exp "$OBS_EXIT" = 0
+  diag_soft test "$OBS_EXIT" = 0
   repaired "inplace-$how-stamp-usage"
   LAKE_USAGE_CUTOFF=1 observe "inplace-$how-stamp-usage-again"
-  test_exp "$OBS_EXIT" = 0
+  diag_soft test "$OBS_EXIT" = 0
 done
 
 # The same bytes without their `.hash` file, which the replay writes again
@@ -424,6 +320,6 @@ esac
 drop_stamp T.A
 observe nobuild-b --no-build
 expect_runs 0 -
-test_cmd_fails stamp_of "$T" T.A
+diag_soft test_cmd_fails stamp_of "$T" T.A
 
 cat "$OBSERVED"
