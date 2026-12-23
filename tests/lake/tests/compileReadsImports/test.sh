@@ -4,38 +4,42 @@
 # dispatch://LINUX-2693/artifact/honest-cut-md@v2). The usage record replaces the bytes of a handed import's `.olean`
 # in the key, so a read of those bytes that the record does not see escaped it.
 #
-# `T.M` holds `theorem T.m1`; state 1 adds `@[simp] theorem T.m2`. `T.N` imports `T.M` and prints a value it reads at
-# compile time, from M's `.olean` in the first `LEAN_PATH` entry (not through `findOLean`, whose search of the search
-# path is an observation of its own, so that the read is the case's one observation its key does not determine). Cases:
+# `T.M` holds `theorem T.m1`; state 1 adds `theorem T.m2`, a name N does not use and no entry of an extension, so that a
+# Lake whose key leaves the read out keeps N (v5's cutoff recompiles N, the control included, when M adds a `@[simp]`
+# theorem). `T.N` imports `T.M` and prints a value it reads at compile time, from M's `.olean` in the first `LEAN_PATH`
+# entry (not through `findOLean`, whose search of the search path is an observation of its own, so that the read is the
+# case's one observation its key does not determine). The one tree of each case restores its artifacts into the build
+# directory (LAKE_RESTORE_ARTIFACTS), so that the `.olean` N reads is the import artifact Lake hands it, which the rule
+# for a handed import decides (without the restore Lake hands the cache's file, and the build directory's copy is a
+# file it does not hand). Cases:
 #   r4c_readmoduledata_consts  N reads M's `.olean` with `readModuleData` and prints `constNames.size`
 #   r4b_binfile                N reads M's `.olean` with `IO.FS.readBinFile` and prints its size
-#   r4m_binfile_module         r4b_binfile in module form (M and N are `module` files, M's theorems public), with
-#                              the artifacts restored into the build directory (LAKE_RESTORE_ARTIFACTS), so that the
-#                              `.olean` N reads is the import artifact Lake hands it: Lake hands plain imports to no
-#                              compile, and without the restore it hands the cache's file
+#   r4m_binfile_module         r4b_binfile in module form (M and N are `module` files, M's theorems public)
 #   c_plainimport              N reads nothing of M's files; it prints a constant (control: M's edit leaves N KEPT,
 #                              so the header's own load of M is not a recorded read)
-# Each case: fresh cutoff-off builds of states 0 and 1 (they must differ, but for the control), the reference (a fresh
+#   c_plainimport_module       c_plainimport in module form (the control of r4m_binfile_module)
+# Each case: fresh cutoff-off builds of states 0 and 1 (they must differ, but for a control), the reference (a fresh
 # cutoff-on build of state 1), then one tree: state 0 with the cutoff on, the edit, state 1 with the cutoff on. Result:
-#   GAP     state 1 kept N (no `Built T.N`) and N's replayed value differs from the reference
-#   NO GAP  state 1 recompiled N, which printed the reference's value, and (Verification v43, a read case) warned
-#           naming M's `.olean`, wrote no usage key for N and published nothing of N's outputs to the tree's own Lake
-#           cache (else KEYED OR PUBLISHED)
-#   KEPT    state 1 kept N, which printed the reference's value (the control's expected result)
-#   INVALID a build failed, or the fresh builds agree in a read case
-# The script exits 0 when the read cases are NO GAP and the control is KEPT.
+#   GAP         state 1 kept N (no `Built T.N`) and N's replayed value differs from the reference
+#   NO GAP      state 1 recompiled N, which printed the reference's value, and (Verification v43, a read case) warned
+#               naming M's `.olean`, wrote no usage key for N and published nothing of N's outputs to the tree's own
+#               Lake cache (else KEYED OR PUBLISHED)
+#   KEPT        state 1 kept N, which printed the reference's value (a control's expected result)
+#   RECOMPILED  state 1 recompiled a control's N
+#   INVALID     a build failed, or the fresh builds agree in a read case
+# The script exits 0 when the read cases are NO GAP and the controls are KEPT.
 source ../common.sh
 
 ./clean.sh
 mkdir -p work && cd work
-: "${CASES=r4c_readmoduledata_consts r4b_binfile r4m_binfile_module c_plainimport}"
+: "${CASES=r4c_readmoduledata_consts r4b_binfile r4m_binfile_module c_plainimport c_plainimport_module}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 
 edit() {
   case "$1" in
-    *_module*) printf '@[simp] public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
-    *) printf '@[simp] theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
+    *_module*) printf 'public theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
+    *) printf 'theorem T.m2 : True := trivial\n' >> "$1/T/M.lean" ;;
   esac
 }
 
@@ -60,7 +64,7 @@ mk() {
   let bytes ← IO.FS.readBinFile f
   IO.println s!"value of N: bytes={bytes.size}"
 ' ;;
-    c_plainimport) body='#eval show CoreM Unit from do
+    c_plainimport | c_plainimport_module) body='#eval show CoreM Unit from do
   IO.println s!"value of N: same"
 ' ;;
   esac
@@ -75,15 +79,12 @@ mk() {
 value() { grep -oE 'value of N: [^ ]+' "$1" | tail -n 1 || true; }
 decision() { grep -oE 'usage cutoff: decision T\.N.*' "$1" | tail -n 1 || true; }
 # build DIR OUT CUTOFF [TRACE]: `lake build -v T` in DIR, its output in OUT; prints its exit code. The one tree of each
-# case has a Lake cache of its own with the artifact cache on (`DIR.cache`)
+# case has a Lake cache of its own with the artifact cache on (`DIR.cache`), restored into the build directory
 build() {
-  local rc=0 cache=
-  case "$1" in *-f0|*-f1|*-r1) ;; *) cache="$PWD/$1.cache" ;; esac
-  local restore=false
-  case "$1" in *_module*) [ -z "$cache" ] || restore=true ;; esac
-  (cd "$1" && LAKE_CACHE_DIR="$cache" LAKE_ARTIFACT_CACHE=$([ -n "$cache" ] && echo true || echo false) \
-    LAKE_RESTORE_ARTIFACTS=$restore LAKE_USAGE_CUTOFF=$3 LAKE_USAGE_CUTOFF_TRACE=${4:-false} $LAKE build -v T) \
-    > "$2" 2>&1 || rc=$?
+  local rc=0 cache= on=false
+  case "$1" in *-f0|*-f1|*-r1) ;; *) cache="$PWD/$1.cache" on=true ;; esac
+  (cd "$1" && LAKE_CACHE_DIR="$cache" LAKE_ARTIFACT_CACHE=$on LAKE_RESTORE_ARTIFACTS=$on \
+    LAKE_USAGE_CUTOFF=$3 LAKE_USAGE_CUTOFF_TRACE=${4:-false} $LAKE build -v T) > "$2" 2>&1 || rc=$?
   echo "$rc"
 }
 # no_key_published_nothing DIR: N has no usage key (no `.usekey`, no part `k` in its pack), and DIR's Lake cache holds
@@ -114,11 +115,13 @@ for c in $CASES; do
       [ -z "$f0" ] || [ -z "$f1" ] || [ -z "$r1" ] || [ -z "$s1" ]; then
     cat "$c-f0.out" "$c-f1.out" "$c-r1.out" "$c-s0.out"
     status=INVALID
-  elif [ "$c" != c_plainimport ] && [ "$f0" = "$f1" ]; then
+  elif [[ $c != c_* ]] && [ "$f0" = "$f1" ]; then
     status=INVALID
   elif [ "$rebuilt" = no ] && [ "$s1" != "$r1" ]; then
     status=GAP
-  elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ] && [ "$c" != c_plainimport ] &&
+  elif [[ $c == c_* ]] && [ "$rebuilt" = yes ]; then
+    status=RECOMPILED
+  elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ] &&
       ! { grep -q "T.N: its compile observed '[^']*M\.olean" "$c-s1.out" && no_key_published_nothing "$c"; }; then
     status="KEYED OR PUBLISHED"
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then
@@ -135,7 +138,7 @@ echo "LAYER1-SUMMARY: [$(IFS=,; echo "${results[*]}" | sed 's/\]\[/], [/g')]"
 ok=1
 for r in "${results[@]}"; do
   case "$r" in
-    *c_plainimport*) [[ "$r" == *'"KEPT"'* ]] || ok=0 ;;
+    *'["c_'*) [[ "$r" == *'"KEPT"'* ]] || ok=0 ;;
     *) [[ "$r" == *'"NO GAP"'* ]] || ok=0 ;;
   esac
 done
