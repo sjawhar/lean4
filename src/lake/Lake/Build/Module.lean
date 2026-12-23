@@ -2899,9 +2899,7 @@ def Module.restorePromoted? (mod : Module) (depTrace : BuildTrace) (localHash? :
     dropLogFrom e
     pure none
   let some arts := arts? | return none
-  -- A candidate: now under the module's publication lock, and only now, so that a miss makes no lock file; the entry
-  -- is read again under it, and must still have the record
-  mod.withPublicationLock do
+  id do
   let out? ← try (← getLakeCache).readOutputs? mod.pkg.cacheScope depTrace.hash catch e => do
     dropLogFrom e
     pure none
@@ -4722,9 +4720,9 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     if usage then
       let .ok trace ← mod.retraceInputs handedOnly s | return none
       -- a restore writes the module's outputs and records: the rest of the build reads them again
-      withUsageMemoDropped mod.name <| mod.restorePromoted? trace (localHashOf handedOnly)
+      withUsageMemoDropped mod.name <| mod.withPublicationLock <| mod.restorePromoted? trace (localHashOf handedOnly)
     else
-      mod.restorePromoted? (← mod.retrace handedOnly s) (localHashOf handedOnly)
+      mod.withPublicationLock <| mod.restorePromoted? (← mod.retrace handedOnly s) (localHashOf handedOnly)
   promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash
     (fun byPath => mod.serviceRequest presetup s usage source? incompatibleSetup? (handed? := some handed)
       (byPath := byPath)) restore?
