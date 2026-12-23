@@ -8,6 +8,7 @@ module
 prelude
 public import Lake.Config.Workspace
 public import Lake.Load.Manifest
+import Lake.Util.BuildLock
 import Lake.Util.IO
 import Lake.Util.Proc
 import Lake.Util.StoreInsts
@@ -418,6 +419,8 @@ def Workspace.updateToolchain
       | logInfo s!"no Elan detected; you will need to manually restart Lake"
         IO.Process.exit restartCode.toUInt8
     logInfo s!"restarting Lake via Elan"
+    -- The restarted Lake updates the workspace again, so this process gives up its build locks (`withPackageLocks`)
+    releaseAllBuildLocks
     let child ← spawnProc {
       cmd := elanInstall.elan.toString
       args := #["run", "--install", tc.toString, "lake"] ++ lakeArgs
@@ -554,9 +557,21 @@ public def Workspace.updateAndMaterialize
   (toUpdate : NameSet := {}) (leanOpts : Options := {})
   (updateToolchain := true)
 : LoggerIO Workspace := do
-  let (ws, entries) ←
-    ws.updateAndMaterializeCore toUpdate leanOpts updateToolchain
-  ws.writeManifest entries
+  -- The update removes, copies again or renames package directories that a build uses (those of the packages directory
+  -- and of the one the manifest names, which it renames to it), so it holds their build locks; the hooks run after,
+  -- since one can build (`withBuildLock`)
+  let oldPkgsDir? := match ← (Manifest.load ws.manifestFile).toBaseIO with
+    | .ok manifest => manifest.packagesDir?.map (ws.dir / ·)
+    | .error _ => none
+  let pkgLakeDirs ← (#[ws.pkgsDir] ++ oldPkgsDir?.toArray).flatMapM fun dir => do
+    match ← dir.readDir.toBaseIO with
+    | .ok entries => entries.filterMapM fun e => do
+      return if (← e.path.isDir) then some (e.path / defaultLakeDir) else none
+    | .error _ => pure #[]
+  let ws ← withPackageLocks (#[ws.root.lakeDir] ++ pkgLakeDirs) do
+    let (ws, entries) ← ws.updateAndMaterializeCore toUpdate leanOpts updateToolchain
+    ws.writeManifest entries
+    return ws
   ws.runLakeT do ws.packages.forM (·.runPostUpdateHooks)
   return ws
 
