@@ -5157,11 +5157,12 @@ failed on the service was executed there), before a result that does not hold th
 outputs are here (in lazy mode, once their hashes are known and, with the usage cutoff, the `.olean` is here), or before
 `materialize` or the `.olean`'s fetch fails for another reason; not when the fallback is about to compile the module
 instead, or the module sends its request again (`retryWhileUnavailable`). Each step sets the line the module writes if
-it fails there (`outcome`).
+it fails there (`outcome`). `prior` says whether the module had outputs from before in this tree
+(`Module.hadPriorOutputs`); the caller decides it once, before the first attempt, which removes them.
 -/
 def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSession)
     (outcome : IO.Ref RemoteOutcome) (attempt : ServiceAttempt) (usage : Bool)
-    (source? : Option InlineModuleSource) (setup? : Option ModuleSetup) (savedTrace : SavedTrace) :
+    (source? : Option InlineModuleSource) (setup? : Option ModuleSetup) (savedTrace : SavedTrace) (prior : Bool) :
     JobM RemoteBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
@@ -5190,7 +5191,6 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       error s!"the build service returned an unexpected output {o.rel} for {mod.name}"
   let run := RemoteOutcome.ofRun result (found.map fun (ext, d, _, _) => (ext, d))
   let inputs? ← inlineUsageInputs? source?
-  let prior ← mod.hadPriorOutputs s (pure savedTrace)
   if s.cfg.lazy || (usage && inputs?.isNone && result.exitCode == 0) then
     removeFileIfExists mod.traceFile
   mod.clearOutputArtifacts
@@ -5456,10 +5456,12 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     let source? ← if usage && !noBuild then timedStep mod.name "inlineSource" presetup.inlineSource? else pure none
     let localHash? := if usage then some presetup.localTrace.hash else none
     let prevAction ← if usage then JobState.action <$> getThe JobState else pure .unknown
+    -- Whether the module had outputs from before, decided before the first attempt removes them (`Module.buildRemote`)
+    let prior ← mod.hadPriorOutputs s (pure savedTrace)
     let some b ← retryWhileUnavailable s line.outcome fun attempt =>
         timedStep mod.name "buildAction" <|
         buildAction depTrace mod.traceFile
-          (mod.buildRemote presetup s line.outcome attempt usage source? setup? savedTrace)
+          (mod.buildRemote presetup s line.outcome attempt usage source? setup? savedTrace prior)
           (localHash? := localHash?) (remote? := (some ·.record)) (finalTrace := (·.depTrace))
           (finalLocalHash := fun b => localHash?.map fun _ => b.localHash)
           (saveTrace := fun b => !b.arts.untraced)
