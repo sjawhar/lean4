@@ -5235,7 +5235,12 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       let inputHash := ((← mod.retraceInputs presetup s).toOption.map (·.hash)).getD (← getTrace).hash
       match ← mod.heldOutputHashes s record usage inputHash savedTrace with
       | .ok hashes? => pure hashes?
-      | .error e => e.leave s outcome attempt pos
+      -- The service ran the module's action, so a failure of its hash action counts that run, as the fetch below does
+      | .error (.unavailable epoch msg) =>
+        remoteUnavailable s outcome attempt pos epoch msg (count := recordRemoteModule result.cached)
+      | .error (.failed msg) => do
+        recordRemoteModule result.cached
+        error msg
     else pure none
   let hashes ← match hashes? with
     | some hashes =>
