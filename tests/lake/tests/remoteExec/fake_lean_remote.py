@@ -98,6 +98,8 @@ Knobs, all through the environment:
                       (the marker `<FAKE_CAS>.mfailed-<suffix>` records it, with `/` escaped as `%2F`)
   FAKE_MATERIALIZE_DELAY_MS `SUFFIX:MS`: a `materialize` that names a path ending with SUFFIX waits MS
                       milliseconds before it writes any file, as a slow download of that file
+  FAKE_MATERIALIZE_HOLD `SUFFIX:MARKER`: after a `materialize` renames a file whose path ends with SUFFIX into
+                      place, it waits until the file MARKER exists, at most 30 s, before it goes on and answers
   FAKE_MATERIALIZE_UNCHECKED `1`: a `materialize` writes the store's blob as it is, without checking it
                       against the digest it was asked for, as a bridge whose store returns corrupt bytes
   FAKE_HASH_SHORT     `1`: drop the last stdout line from `LakeHash` answers, without changing the cache
@@ -623,6 +625,12 @@ def materialize(p):
             os.remove(tmp); raise Err("INTERNAL", "digest mismatch")
         os.chmod(tmp, 0o555 if f.get("executable") else 0o444); os.replace(tmp, f["path"])
         written += 1; nbytes += int(digest.split("/")[1])
+        hold = os.environ.get("FAKE_MATERIALIZE_HOLD")
+        if hold:
+            suffix, marker = hold.split(":", 1)
+            deadline = time.monotonic() + 30
+            while f["path"].endswith(suffix) and not os.path.exists(marker) and time.monotonic() < deadline:
+                time.sleep(0.001)
     return {"written": written, "present": present, "bytes": nbytes}
 
 

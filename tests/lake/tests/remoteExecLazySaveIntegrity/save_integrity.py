@@ -14,21 +14,25 @@ Each race's label names the moment the writer acts and, in parentheses, what in 
   rename pin: it renames the file to a private name, checks and saves that file, and links it back. A write into the
   file is caught by that check only if it lands before Lake reads the file; an attempt where it lands later does not
   count, because the cache entry is then the same file, which no pin protects.
-- `at materialize` (digest check): when the service's bridge renames the output into place, before Lake hashes it;
-  the writer stops Lake meanwhile. Lake's check of the service's digest, before any pin, must notice it.
+- `at materialize` (digest check): when the service's bridge renames the output into place, before Lake hashes it.
+  Lake's check of the service's digest, before any pin, must notice it.
 - `at read, in a lazy fetch` (link pin): after `lake build P` in lazy mode leaves P.olean on the service, `lake build
   +P:olean` fetches it. Lake saves a fetched file with the link pin: it hard-links the file to a private name, checks
-  and saves that file, and after the save checks the file that has the path then. The writer stops Lake when Lake
-  closes the file that it read for its check, and replaces P.olean. A write into the file is not tested there, for the
-  reason above. Promotions and replays, which also save with the link pin, have no race here.
+  and saves that file, and after the save checks the file that has the path then. When Lake closes the file that it
+  read for its check, the writer replaces P.olean. A write into the file is not tested there, for the reason above.
+  Promotions and replays, which also save with the link pin, have no race here.
 In one race the writer also corrupts the service's blob of P.olean, so that Lake cannot fetch it again.
 
-The writer races Lake. An attempt counts only with evidence that the writer acted in time: before Lake's save, Lake's
+Lake waits for the writer at each race's step, so that the writer acts in time also on a loaded machine, where its
+thread can wake after Lake has saved the output: a library preloaded into Lake (`hold.c`) holds the rename pin's rename
+of the output (`at hash`) and the link pin's link of its private name into the cache (`at read`), and the bridge holds
+its answer after it renames the output into place (`FAKE_MATERIALIZE_HOLD`, `at materialize`), each until the writer has
+acted, at most 30 s. An attempt counts only with evidence that the writer acted in time: before Lake's save, Lake's
 warning about the output, a cache mapping that names another hash than the trace, or a trace whose hash is not that of
 the service's bytes; before Lake's hash, the warning of its check of the service's digest, or such a trace; in the lazy
 fetch, Lake's error about the fetched bytes, or a cache entry that holds the writer's bytes. An attempt without it is
-tried again in new directories, at most ATTEMPTS times (LAZY_ATTEMPTS in the lazy fetch, whose window is shorter); a
-race that is never won fails as inconclusive.
+tried again in new directories, at most ATTEMPTS times; a race that is never won, as with a Lake that no longer makes
+that call at that step, fails as inconclusive.
 
 Beside the races: an intact run, a corrupt blob in the service's store that the bridge passes on unchecked (Lake's own
 digest check must refuse it), a corrupt entry already in the cache (Lake repairs it), and a cache that cannot be written
@@ -36,14 +40,15 @@ digest check must refuse it), a corrupt entry already in the cache (Lake repairs
 
 Usage: save_integrity.py WORK FAKE_BRIDGE LAKE
 """
-import ctypes, gc, hashlib, json, os, re, select, shutil, signal, struct, subprocess, sys, threading
+import ctypes, hashlib, json, os, re, select, shutil, struct, subprocess, sys, threading
 from pathlib import Path
 
 W, FAKE, LAKE = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 SYSROOT = os.environ["LAKE_REMOTE_EXEC_SYSROOT"]
 CC = shutil.which("cc")
 CAS = W / "cas"
-ATTEMPTS, LAZY_ATTEMPTS = 6, 12
+ATTEMPTS, HOLD_MS = 6, 30000
+HOLD = W / "hold.so"
 IN_CLOSE_WRITE, IN_CLOSE_NOWRITE, IN_MOVED_TO = 0x8, 0x10, 0x80
 verdicts = []
 
@@ -71,9 +76,9 @@ def make_tree(case):
     return tree
 
 
-def lake_build(case, label, tree, cache, args, cas=CAS, started=None, **settings):
-    """Runs `lake build ARGS` in `tree` in service mode, eager unless `settings` say otherwise, giving its process id
-    to `started`; returns its exit code, output and line results."""
+def lake_build(case, label, tree, cache, args, cas=CAS, **settings):
+    """Runs `lake build ARGS` in `tree` in service mode, eager unless `settings` say otherwise; returns its exit code,
+    output and line results."""
     log = W / case / f"{label}.jsonl"
     env = dict(os.environ, LAKE_CACHE_DIR=str(cache), LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true",
                LAKE_REMOTE_EXEC="grpc://fake:1", LAKE_REMOTE_EXEC_CLIENT=FAKE,
@@ -84,8 +89,6 @@ def lake_build(case, label, tree, cache, args, cas=CAS, started=None, **settings
     env.update(settings)
     proc = subprocess.Popen([LAKE, "build", *args], cwd=tree, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
-    if started:
-        started(proc.pid)
     out, _ = proc.communicate(timeout=600)
     p = subprocess.CompletedProcess(proc.args, proc.returncode, out, "")
     lines = log.read_text().splitlines() if log.exists() else []
@@ -175,14 +178,12 @@ def verdict(row, problems, note=""):
 
 class Writer:
     """Changes the file `target` once, when an event of `mask` names a file of its directory that matches `trigger`;
-    then, if given, also writes `store_blob` (the service's blob of the file) with the same bytes. With `pause`, it
-    stops the process `pid` while it changes the file, because Lake acts on the event's file sooner than a writer
-    without a pause can: the bridge answers right after it renames an output into place, and Lake checks the bytes
-    that it read right after it closes the file."""
+    then, if given, also writes `store_blob` (the service's blob of the file) with the same bytes. It then makes the file
+    `marker`, for which Lake or the bridge waits at the race's step (`hold`), also when it could not act."""
 
-    def __init__(self, target, trigger, mask, kind, how, bad, scratch, store_blob=None, pause=False):
+    def __init__(self, target, trigger, mask, kind, how, bad, scratch, marker, store_blob=None):
         self.target, self.trigger, self.kind, self.how, self.bad = target, re.compile(trigger.encode()), kind, how, bad
-        self.replacement, self.store_blob, self.pause, self.pid = scratch, store_blob, pause, None
+        self.replacement, self.marker, self.store_blob = scratch, marker, store_blob
         if how == "replace":
             scratch.write_bytes(bad)
         libc = ctypes.CDLL(None, use_errno=True)
@@ -190,12 +191,12 @@ class Writer:
         if self.fd < 0 or libc.inotify_add_watch(self.fd, os.fsencode(target.parent), mask) < 0:
             raise OSError(ctypes.get_errno(), f"inotify on {target.parent}")
         self.outcome = f"did not act: nothing matched {trigger}"
-        self.done = threading.Event()
+        self.stop = threading.Event()
         self.thread = threading.Thread(target=self.watch)
         self.thread.start()
 
     def watch(self):
-        while not self.done.is_set():
+        while not self.stop.is_set():
             if not select.select([self.fd], [], [], 0.1)[0]:
                 continue
             buf = os.read(self.fd, 65536)
@@ -208,8 +209,6 @@ class Writer:
                     return
 
     def change(self):
-        if self.pause and self.pid:
-            os.kill(self.pid, signal.SIGSTOP)
         try:
             if self.how == "replace":
                 os.replace(self.replacement, self.target)
@@ -232,14 +231,24 @@ class Writer:
         except OSError as e:
             self.outcome = f"could not act: {e}"
         finally:
-            if self.pause and self.pid:
-                os.kill(self.pid, signal.SIGCONT)
+            self.marker.touch()
 
     def close(self):
-        self.done.set()
+        self.stop.set()
         self.thread.join()
         os.close(self.fd)
         return self.outcome
+
+
+def hold(out, at, marker):
+    """The settings with which Lake waits for the writer's `marker` at the race's step `at`: the rename pin's rename of
+    `out` (`hash`), the link pin's link of its private name into the cache (`read`), or the bridge's answer after it
+    renames `out` into place (`materialize`)."""
+    if at == "materialize":
+        return {"FAKE_MATERIALIZE_HOLD": f"{out.path}:{marker}"}
+    return {"LD_PRELOAD": ":".join(filter(None, [str(HOLD), os.environ.get("LD_PRELOAD")])),
+            "LAKE_TEST_HOLD_CALL": "rename" if at == "hash" else "link", "LAKE_TEST_HOLD_FROM": str(out.path),
+            "LAKE_TEST_HOLD_MARKER": str(marker), "LAKE_TEST_HOLD_MS": str(HOLD_MS)}
 
 
 def seed():
@@ -338,9 +347,9 @@ def unwritable_cache():
 
 def race(out, kind, how, at="hash", store_fault=False):
     """`at` is `hash` (the writer acts when Lake closes the output's `.hash`, before its save with the rename pin) or
-    `materialize` (when the bridge renames the output into place, before Lake's digest check and hash; the writer stops
-    Lake meanwhile). With `store_fault`, the writer also corrupts the service's blob of the output, so that Lake cannot
-    fetch the service's bytes again."""
+    `materialize` (when the bridge renames the output into place, before Lake's digest check and hash). With
+    `store_fault`, the writer also corrupts the service's blob of the output, so that Lake cannot fetch the service's
+    bytes again."""
     tested = "digest check" if at == "materialize" else "rename pin"
     row = f"race {out.label}, {kind} by {how} at {at}{', then the store' if store_fault else ''} ({tested})"
     bad = good[out][:37] if kind == "truncate" else good[out][:-1] + bytes([good[out][-1] ^ 1])
@@ -355,11 +364,11 @@ def race(out, kind, how, at="hash", store_fault=False):
         store_blob = cas / hashlib.sha256(good[out]).hexdigest() if store_fault else None
         name = f"{out.path.name}.hash" if at == "hash" else out.path.name
         trigger, mask = re.escape(name), IN_CLOSE_WRITE if at == "hash" else IN_MOVED_TO
-        writer = Writer(tree / out.path, trigger, mask, kind, how, bad, W / case / "replacement", store_blob,
-                        pause=at == "materialize")
+        writer = Writer(tree / out.path, trigger, mask, kind, how, bad, W / case / "replacement", W / case / "acted",
+                        store_blob)
         try:
             rc, text, results = lake_build(case, "producer", tree, cache, out.args, cas=cas,
-                                           started=lambda pid: setattr(writer, "pid", pid))
+                                           **hold(out, at, W / case / "acted"))
         finally:
             acted = writer.close()
         # Before the hash, only the check of the service's digest can notice the writer, or else the trace's hash
@@ -407,14 +416,14 @@ def race(out, kind, how, at="hash", store_fault=False):
 
 def lazy_race():
     """After `lake build P` in lazy mode leaves P.olean on the service, `lake build +P:olean` fetches it and saves it
-    with the link pin. The writer stops Lake when Lake closes the file that it read to check the fetched bytes (the
-    private link, or P.olean itself on a Lake without the pin), and replaces P.olean with its first 37 bytes."""
+    with the link pin. When Lake closes the file that it read to check the fetched bytes (the private link, or P.olean
+    itself on a Lake without the pin), the writer replaces P.olean with its first 37 bytes."""
     row = "race P.olean, truncate by replace at read, in a lazy fetch (link pin)"
     bad = good[OLEAN][:37]
     # The bridge's own temporary names have no process number right after `P.olean.`
     trigger = r"P\.olean(\.[0-9]+\.[0-9]+\.[0-9a-f]+\.tmp)?"
     lazy = {"LAKE_REMOTE_EXEC_LAZY": "1"}
-    for attempt in range(1, LAZY_ATTEMPTS + 1):
+    for attempt in range(1, ATTEMPTS + 1):
         case = f"race-olean-lazy-{attempt}"
         tree, cache = make_tree(case), W / case / "cache"
         rc, _, _ = lake_build(case, "holder", tree, cache, OLEAN.args, **lazy)
@@ -424,10 +433,10 @@ def lazy_race():
                           "no fetch saves it"])
             return
         writer = Writer(tree / OLEAN.path, trigger, IN_CLOSE_NOWRITE, "truncate", "replace", bad,
-                        W / case / "replacement", pause=True)
+                        W / case / "replacement", W / case / "acted")
         try:
-            rc, text, _ = lake_build(case, "producer", tree, cache, ["+P:olean"],
-                                     started=lambda pid: setattr(writer, "pid", pid), **lazy)
+            rc, text, _ = lake_build(case, "producer", tree, cache, ["+P:olean"], **lazy,
+                                     **hold(OLEAN, "read", W / case / "acted"))
         finally:
             acted = writer.close()
         evidence = [line.strip() for line in text.splitlines()
@@ -453,12 +462,11 @@ def lazy_race():
         outcome = "the service's bytes in the tree and the cache" if rc == 0 else "the fetch failed"
         verdict(row, problems, f"{outcome}; the fresh tree got the service's bytes or failed")
         return
-    verdict(row, [f"inconclusive: the writer did not act in time in {LAZY_ATTEMPTS} attempts"])
+    verdict(row, [f"inconclusive: the writer did not act in time in {ATTEMPTS} attempts"])
 
 
-# A collection in the writer's thread can delay it past Lake's save.
-gc.disable()
 W.mkdir(parents=True)
+subprocess.run([CC, "-shared", "-fPIC", "-o", str(HOLD), str(Path(__file__).with_name("hold.c")), "-ldl"], check=True)
 seed()
 intact()
 broken_store()

@@ -248,7 +248,8 @@ Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> fr
 `executed` count, with the exceptions that README lists, the targets whose action the service
 answered, from its cache or by running it for this build, compiles that failed there included;
 `<m>` is always 0; `local` counts the targets that the fallback built here successfully; `<state>`
-is ok, unreachable, off: <reason>, or idle.
+is ok, unreachable, off: <reason>, or idle (no job asked whether to use the service; a build whose
+only requests fetch held outputs, hash them or send a lost output's action again also ends idle).
 The next line is `lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c> cached,
 <l> local, <k> kept`. These counts are for Lean modules; `<k>` counts the `kept` rows.
 
