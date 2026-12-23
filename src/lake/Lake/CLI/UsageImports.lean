@@ -414,6 +414,14 @@ def diff (s t : Bits) : Bits := Id.run do
     if v != 0 then d := d.set! k (v &&& ~~~(t.data.get! k))
   return ⟨d⟩
 
+/-- `s ∩ t`. -/
+def inter (s t : Bits) : Bits := Id.run do
+  let mut d := s.data
+  for k in [0:s.data.size] do
+    let v := d.get! k
+    if v != 0 then d := d.set! k (v &&& t.data.get! k)
+  return ⟨d⟩
+
 /-- Whether `s ∩ t` is not empty. -/
 def meets (s t : Bits) : Bool := Id.run do
   for k in [0:s.data.size] do
@@ -683,6 +691,23 @@ public def discoveryOrder (importsOf : Nat → Array Nat) (roots : Array Nat) : 
         out := out.push m
   return out
 
+/-- The reach of each prefix of the imports `xs` in the graph of strict closures `cl`, each import reaching itself:
+`out[j]` is what `xs[0:j]` reach. -/
+def prefixReach (n : Nat) (cl : Array Bits) (xs : Array Nat) : Array Bits := Id.run do
+  let mut out := #[Bits.zeros n]
+  for x in xs do out := out.push ((out.back!.union cl[x]!).set x)
+  return out
+
+/-- The reach of each suffix of the imports `xs` in the graph of strict closures `cl`, each import reaching itself:
+`out[j]` is what `xs[j:]` reach. -/
+def suffixReach (n : Nat) (cl : Array Bits) (xs : Array Nat) : Array Bits := Id.run do
+  let mut out := Array.replicate (xs.size + 1) (Bits.zeros n)
+  let mut j := xs.size
+  while j > 0 do
+    j := j - 1
+    out := out.set! j ((out[j + 1]!.union cl[xs[j]!]!).set xs[j]!)
+  return out
+
 /-- Carries `req`, what module `i` must reach, through its final imports `final` (`INTERFACE.md`, the rule, step 4):
 each member that is not one of them is added to the `props` of an import that reaches it in the graph of strict closures
 `cl`, one whose reach cannot change (`mutable` false) first, and `origins` records the reader each member is carried for
@@ -693,19 +718,21 @@ def carryNeeds (n i : Nat) (req recI : Bits) (final : Array Nat) (mutable : Arra
     Array (Option Bits) × Array (Std.HashMap Nat Nat) × Array Nat := Id.run do
   let mut props := props
   let mut origins := origins
-  let mut lost : Array Nat := #[]
-  let carriers := final.filter (!mutable[·]!) ++ final.filter (mutable[·]!)
-  for m in req.toArrayDesc do
-    if final.contains m then continue
-    match carriers.find? (cl[·]!.get m) with
-    | none => lost := lost.push m
-    | some a =>
-      if mutable[a]! then
-        props := props.modify a fun p? => some ((p?.getD (Bits.zeros n)).set m)
+  -- Each member but the final imports goes to the first carrier, in that order, that reaches it: one pass per carrier
+  -- over the members left, not one search of the carriers per member (a module with thousands of imports)
+  let mut left := req.diff (final.foldl (·.set ·) (Bits.zeros n))
+  for a in final.filter (!mutable[·]!) ++ final.filter (mutable[·]!) do
+    if left.isEmpty then break
+    let got := left.inter cl[a]!
+    if got.isEmpty then continue
+    left := left.diff got
+    if mutable[a]! then
+      props := props.modify a fun p? => some ((p?.getD (Bits.zeros n)).union got)
+      for m in got.toArrayDesc do
         unless toolchain[m]! || origins[a]!.contains m do
           let o := if recI.get m then i else (origins[i]![m]?).getD i
           origins := origins.modify a (·.insert m o)
-  return (props, origins, lost)
+  return (props, origins, left.toArrayDesc)
 
 /-- What `/proc/<pid>/status` (Linux) gives of a process: its name, and its resident set and peak resident set in
 bytes; `none` where there is no such file (another system, or the process ended). -/
@@ -986,7 +1013,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   -- The modules that give non-local attributes to imported declarations, with the modules that declare them; a
   -- declaring module outside the graph counts as a toolchain module's declaration does: every reader may read it
   let mut attributeGivers : Array Nat := #[]
-  let mut attributeTargets : Array Bits := Array.replicate n (Bits.zeros n)
+  let mut attributeTargets : Array (Array Nat) := Array.replicate n #[]
   let mut attributesToolchain : Array Bool := Array.replicate n false
   for i in [0:n] do
     let some rs := readSets[i]! | continue
@@ -994,7 +1021,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     let outside := rs.provAttributes.any fun m => (index[m]?).isNone
     unless targets.isEmpty && !outside && !rs.provAttributesToolchain do
       attributeGivers := attributeGivers.push i
-      attributeTargets := attributeTargets.set! i (targets.foldl (·.set ·) (Bits.zeros n))
+      attributeTargets := attributeTargets.set! i targets
       attributesToolchain := attributesToolchain.set! i (rs.provAttributesToolchain || outside)
   -- What each mutable legacy module read (`rec`), and what must stay in its reach (`need`)
   stage "needs" n
@@ -1014,7 +1041,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
     -- Each module that gives a non-local attribute to a declaration of a module it read, or to a toolchain module's
     -- declaration, stays in reach: a lookup of the declaration by name can read what it gives (`attributesOf`)
     for g in attributeGivers do
-      if c.get g && (attributesToolchain[g]! || attributeTargets[g]!.meets r) then r := r.set g
+      if c.get g && (attributesToolchain[g]! || attributeTargets[g]!.any r.get) then r := r.set g
     recs := recs.set! i (some r)
     -- What the module exports must stay in its reach as what it read does (`INTERFACE.md`, Revision 8)
     let exported := nodes[i]!.exports.foldl (init := Bits.zeros n) fun b m => b.set index[m]!
@@ -1031,7 +1058,6 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
       out := out.push r
       covered := (covered.union cl[r]!).set r
     return out
-  let reachOf := reachIn clo
   stage "frozen"
   let initIdx? := index[`Init]?
   -- The analyzed modules none of whose imports may change, with why (`INTERFACE.md`, the rule, step 3): one whose header
@@ -1099,15 +1125,33 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         let fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x || orderPins.any (·.1 == x)
         if frozenWhy?.isNone then
           -- Each other import, from the last to the first, against the imports still kept (against all the original
-          -- ones for the removal control): dropped when the rest still reaches `req` and keeps `i`'s discovery order
+          -- ones for the removal control): dropped when the rest still reaches `req` and keeps `i`'s discovery order.
+          -- What the rest reaches is what the imports before `x` reach (`pre`) and what those after it that stay reach
+          -- (`keptAfter`; all those after it, `suf`, for the removal control): one union per candidate, not one per
+          -- candidate and import (a module with thousands of imports)
+          let pre := prefixReach n clo imps
+          let suf := match judge with
+            | .joint => #[]
+            | .alone => suffixReach n clo imps
+          let mut keptAfter := Bits.zeros n
           let mut current? : Option (Array Name) := none
-          for x in imps.reverse do
-            if fixed.contains x then continue
+          let mut j := imps.size
+          while j > 0 do
+            j := j - 1
+            let x := imps[j]!
+            if fixed.contains x then
+              keptAfter := (keptAfter.union clo[x]!).set x
+              continue
+            let rest := match judge with
+              | .joint => pre[j]!.union keptAfter
+              | .alone => pre[j]!.union suf[j + 1]!
+            unless (req.diff rest).isEmpty do
+              keptAfter := (keptAfter.union clo[x]!).set x
+              continue
             let base := match judge with
               | .joint => final
               | .alone => imps
             let cand := base.filter (· != x)
-            unless (req.diff (reachOf cand)).isEmpty do continue
             if !beforeOrders.contains i then
               beforeOrders := beforeOrders.insert i (discovery (deps[·]!) deps[i]!)
             let original := beforeOrders[i]!
@@ -1115,7 +1159,9 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
               | .joint => current?.getD original
               | .alone => original
             let after := discovery (deps[·]!) cand
-            unless keepsOrder before after do continue
+            unless keepsOrder before after do
+              keptAfter := (keptAfter.union clo[x]!).set x
+              continue
             final := final.filter (· != x)
             current? := some after
         let remove := imps.filter (!final.contains ·)
@@ -1127,20 +1173,24 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
           else if (props[i]!.map (·.get r)).getD false then
             ("consumer", some nodes[(origins[i]![r]?).getD i]!.name)
           else ("unrecorded", none)
-        let keep : Array (Name × Name × String × Option Name) :=
-          (final.filter fun a => some a != initIdx? && !pinnedIdx.contains a).map fun a =>
-            let nm := nodes[a]!.name
-            if frozenWhy?.isSome then (nm, nm, "unchanged", none)
-            else if let some (_, c) := orderPins.find? (·.1 == a) then (nm, nm, "order", some nodes[c]!.name)
-            else
-              -- The member of `req` that only `a` reaches among the final imports, `a` itself first; none when `a`
-              -- stays for `i`'s own discovery order
-              let lost := req.diff (reachOf (final.filter (· != a)))
-              match (if lost.get a then some a else lost.toArrayDesc.find? (clo[a]!.get ·)) with
-              | some r =>
-                let (why, consumer?) := whyOf r
-                (nm, nodes[r]!.name, why, consumer?)
-              | none => (nm, nm, "order", some nodes[i]!.name)
+        -- What the final imports but one reach: the reach of those before it and of those after it
+        let (preF, sufF) := if frozenWhy?.isSome then (#[], #[]) else (prefixReach n clo final, suffixReach n clo final)
+        let keptIdx := (Array.range final.size).filter fun j =>
+          some final[j]! != initIdx? && !pinnedIdx.contains final[j]!
+        let keep : Array (Name × Name × String × Option Name) := keptIdx.map fun j =>
+          let a := final[j]!
+          let nm := nodes[a]!.name
+          if frozenWhy?.isSome then (nm, nm, "unchanged", none)
+          else if let some (_, c) := orderPins.find? (·.1 == a) then (nm, nm, "order", some nodes[c]!.name)
+          else
+            -- The member of `req` that only `a` reaches among the final imports, `a` itself first; none when `a`
+            -- stays for `i`'s own discovery order
+            let lost := req.diff (preF[j]!.union sufF[j + 1]!)
+            match (if lost.get a then some a else lost.toArrayDesc.find? (clo[a]!.get ·)) with
+            | some r =>
+              let (why, consumer?) := whyOf r
+              (nm, nodes[r]!.name, why, consumer?)
+            | none => (nm, nm, "order", some nodes[i]!.name)
         rows := rows.insert i {
           name := nodes[i]!.name
           status := if remove.isEmpty then "clean" else "findings"
