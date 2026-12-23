@@ -14,6 +14,11 @@
 # file it does not hand). Cases:
 #   r4c_readmoduledata_consts  N reads M's `.olean` with `readModuleData` and prints `constNames.size`
 #   r4b_binfile                N reads M's `.olean` with `IO.FS.readBinFile` and prints its size
+#   r4i_importmodules          N imports M with `importModules`, handing it that `.olean` (`arts`, so that it does not
+#                              search the search path for `T`), and prints how many constants the environment imports.
+#                              A read of an imported environment is recorded, so N's usage record also recompiles N
+#                              (it read every imported declaration): without the rule for a handed import, this case
+#                              goes stale only where the usage record misses the read, as at 22413c9152
 #   r4m_binfile_module         r4b_binfile in module form (M and N are `module` files, M's theorems public)
 #   c_plainimport              N reads nothing of M's files; it prints a constant (control: M's edit leaves N KEPT,
 #                              so the header's own load of M is not a recorded read)
@@ -32,7 +37,7 @@ source ../common.sh
 
 ./clean.sh
 mkdir -p work && cd work
-: "${CASES=r4c_readmoduledata_consts r4b_binfile r4m_binfile_module c_plainimport c_plainimport_module}"
+: "${CASES=r4c_readmoduledata_consts r4b_binfile r4i_importmodules r4m_binfile_module c_plainimport c_plainimport_module}"
 unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 
@@ -63,6 +68,12 @@ mk() {
   let f : System.FilePath := ((← IO.getEnv "LEAN_PATH").getD "" |>.splitOn ":")[0]! / "T" / "M.olean"
   let bytes ← IO.FS.readBinFile f
   IO.println s!"value of N: bytes={bytes.size}"
+' ;;
+    r4i_importmodules) body='#eval show CoreM Unit from do
+  let f : System.FilePath := ((← IO.getEnv "LEAN_PATH").getD "" |>.splitOn ":")[0]! / "T" / "M.olean"
+  let arts : NameMap ImportArtifacts := ({} : NameMap ImportArtifacts).insert `T.M (.ofArrays #[#[f]])
+  let env ← importModules #[{module := `T.M}] {} (arts := arts)
+  IO.println s!"value of N: consts={env.constants.map₁.size}"
 ' ;;
     c_plainimport | c_plainimport_module) body='#eval show CoreM Unit from do
   IO.println s!"value of N: same"
