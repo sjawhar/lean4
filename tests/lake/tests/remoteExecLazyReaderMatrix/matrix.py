@@ -457,14 +457,20 @@ def cmd_fault(kind, requests, *args):
     elif kind == 'fetched':
         ok = any('result' in a and a['result'].get('written', 0) > 0 for a in answers)
     elif kind == 'no-fetch':
-        # No output reaches the build directory. On our line the usage cutoff's records stay with the service, named in
-        # the pack, and a decision that reads one fetches it by its digest into a temporary file (`fetchRecord?`): such a
-        # `materialize` writes nothing under the tree's `.lake/build`
-        fetched = [f['path'] for r in rs if r.get('method') == 'materialize' for f in r['params']['files']]
-        into_build = [p for p in fetched if '/.lake/build/' in p]
-        ok = not into_build
-        if fetched:
-            print('materialized:', ' '.join(norm_text(p) for p in fetched))
+        # No output reaches the build directory. On our line the usage cutoff applies to module-system files too
+        # (`Module.usageEligible`), so plain shake's checkNoBuild runs T.B's decision, which asks for T.B's own `.olean`
+        # (`fetchRecordedOutputs?`), here a lost blob, before it stops; and a decision fetches a cutoff record it reads
+        # by its digest into a temporary file (`fetchRecord?`). So every `materialize` that names a file under the
+        # tree's `.lake/build` must have written none.
+        # A request and its answer pair by the fake process (connection) and the request's id
+        written = {(a.get('pid'), a.get('id')): (a.get('result') or {}).get('written', 0) for a in answers}
+        into_build = [r for r in rs if r.get('method') == 'materialize'
+                      and any('/.lake/build/' in f['path'] for f in r['params']['files'])]
+        ok = not any(written.get((r.get('pid'), r.get('id')), 0) for r in into_build)
+        for r in rs:
+            if r.get('method') == 'materialize':
+                print('materialized:', ' '.join(norm_text(f['path']) for f in r['params']['files']),
+                      f'(written {written.get((r.get("pid"), r.get("id")), "no answer")})')
     elif kind == 'no-usage-fetch':
         ok = not any(f['path'].endswith(('.usage', '.resolved'))
                      for r in rs if r.get('method') == 'materialize' for f in r['params']['files'])
