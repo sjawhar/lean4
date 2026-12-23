@@ -1,11 +1,12 @@
-# The builds-linux Job of script/usage-cutoff-chain.py (LINUX-4034): one run's phases, or one arm, in one pod.
+# The builds-linux Job of script/usage-cutoff-chain.py (LINUX-4034): one run's phases, in order, in one pod.
 # `script/usage-cutoff-chain.py render-job` fills each placeholder and stages the harness under gs://theorem-build-io/in/;
 # create the result on the MultiKueue manager after a server dry run (agent-infra legion/references/heavy-work.md).
 # Kinds: lean-usage-chain (the fixture project, minutes) and lean-usage-chain-run (a gate run of machcsl-riscv: size of
-# LINUX-2693's Job of the same work, linux2693-raw-main-cutoff-5sx8m, 210Gi and 22-32 CPUs, 43,200 s). Each kind keeps
-# the probe mark until it has three runs. Every Job of one run takes the same shape and class, so that the class picks
-# the same machine type; the harness records each Job's machine type and CPU model, and a run whose Jobs differ reads
-# UNKNOWN. Results go to gs://theorem-build-io/out/linux/LINUX-4034/chain/<role>/<run>/, one prefix per role.
+# LINUX-2693's Job of the same work, linux2693-raw-main-cutoff-5sx8m, 210Gi and 22-32 CPUs; a run's phases in 57,600 s).
+# Each kind keeps the probe mark until it has three runs. Every Job of one run takes the same shape and class, so that
+# the class picks the same machine type; the harness records each Job's machine type and CPU model, and a run whose Jobs
+# differ reads UNKNOWN. Results go to gs://theorem-build-io/out/linux/LINUX-4034/chain/<role>/<run>/, one prefix per
+# role.
 apiVersion: batch/v1
 kind: Job
 metadata:

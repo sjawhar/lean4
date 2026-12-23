@@ -3151,11 +3151,11 @@ def cmd_hbcheck(args):
 # render-job: script/usage-cutoff-chain-job.yaml filled, with this script staged under gs://theorem-build-io/in/
 
 JOB_SIZES = {
-    # kind: (CPU, memory, scratch, pod deadline in seconds, compute class). A run's scratch is its one-arm pod's
-    # measured peak (282 GiB) plus a fifth, as a shared disk quota bounds the volumes; a pod that holds more phases
-    # passes --scratch.
+    # kind: (CPU, memory, scratch, pod deadline in seconds, compute class). A run's Job runs all its phases in order,
+    # within 16 hours. Its scratch is a one-arm pod's measured peak (282 GiB) plus a fifth, as a shared disk quota
+    # bounds the volumes; a pod that needs more passes --scratch.
     'lean-usage-chain': ('4', '16Gi', '30Gi', 3600, 'spot'),
-    'lean-usage-chain-run': ('32', '210Gi', '340Gi', 43200, 'default'),
+    'lean-usage-chain-run': ('32', '210Gi', '340Gi', 57600, 'default'),
 }
 
 
