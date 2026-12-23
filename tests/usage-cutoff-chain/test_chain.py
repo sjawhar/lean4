@@ -493,9 +493,15 @@ class CauseTableTest(Case):
                            'simp'),
                           (site('read-tree', extension=GRIND, tree=1, cause='key-off'), 'grind'),
                           (site('read-tree', extension='Lean.Linter.someExtension', tree=0, cause='key-off'), None)],
+            # a change of the declarations' own digests (extra-decl-changed) is no key's; a whole read of a module
+            # used for one declaration's data, or one with key-off, is extradecl's
             'extra-changed': [(site('extra-changed', module='P', useKind=kind), key) for kind, key in (
-                ('declaration', 'extradecl'), ('indirect', 'extradecl'), ('machinery', None),
-                ('compiler-code', None), ('declarations', None), (None, None))],
+                ('declaration', 'extradecl'), ('indirect', None), ('code', None), ('machinery', None),
+                ('compiler-code', None), ('declarations', None), (None, None))]
+            + [(site('extra-changed', module='P', useKind=kind, cause='key-off'), 'extradecl')
+               for kind in ('declaration', 'declarations')],
+            'extra-decl-changed': [(site('extra-decl-changed', module='P', useKind='declaration', declaration='P.q'),
+                                    None)],
             'used-constant': [(site('used-constant', module='P', declaration='P.f', cause=cause), key)
                               for cause, key in (('used-body', 'bodies'), ('used-body-read', 'bodies'),
                                                  ('used-statement', None), ('used-unfolding', None), (None, None))],

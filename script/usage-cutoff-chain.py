@@ -264,7 +264,7 @@ CAUSE_TABLE = {
     'read-instances': ('extension', {INSTANCE_EXTENSION: 'inst'}),
     'read-tree': ('keyed', {**dict.fromkeys(SIMP_EXTENSIONS, 'simp'), **dict.fromkeys(GRIND_EXTENSIONS, 'grind'),
                             INSTANCE_EXTENSION: 'inst'}),
-    'extra-changed': ('useKind', {'declaration': 'extradecl', 'indirect': 'extradecl', 'machinery': None,
+    'extra-changed': ('useKind', {'declaration': 'extradecl', 'indirect': None, 'code': None, 'machinery': None,
                                   'compiler-code': None, 'declarations': None, None: None}),
     'read-header': ('construct', None),
     'read-module-entries': ('construct', None),
@@ -280,7 +280,7 @@ CAUSE_TABLE = {
         'kernel-duplicate', 'kernel-unread', 'no-current-record', 'left-closure', 'unknown-module', 'seal-breach',
         'noskip', 'sealed-reads', 'uncovered-closure', 'extra-unrecorded', 'closure-edge', 'sealed-reads-closure',
         'read-by-name', 'read-decl-entry', 'closure-order', 'read-scopes', 'spec-providers',
-        'untrusted-closure-module', 'exported-names', 'flat-changed', 'no-exported-view')},
+        'untrusted-closure-module', 'exported-names', 'flat-changed', 'no-exported-view', 'extra-decl-changed')},
 }
 GROUP_FIELDS = ('rule', 'extension', 'provider', 'tree', 'cause', 'useKind', 'construct', 'tables', 'recorders', 'key')
 
@@ -330,9 +330,11 @@ def site_key(reason):
     if how == 'extension':
         return rows.get(reason.get('extension'))
     if how == 'useKind':
-        if reason.get('useKind') not in rows:
-            raise Refusal(f'an {rule} site with use kind {reason.get("useKind")!r}, which the cause table does not list')
-        return rows[reason.get('useKind')]
+        # decide writes key-off only where the extradecl key, switched off, would have read the declarations' digests
+        kind = 'declaration' if cause == 'key-off' else reason.get('useKind')
+        if kind not in rows:
+            raise Refusal(f'an {rule} site with use kind {kind!r}, which the cause table does not list')
+        return rows[kind]
     if how == 'construct':
         return construct_key(reason.get('construct'))
     return None
