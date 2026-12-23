@@ -63,6 +63,41 @@ def indexedExtensions : BaseIO (Std.HashMap Name (Option IndexedExtension)) := d
   return (← indexedExtensionsRef.get).foldl (init := {}) fun m e =>
     m.insert e.name (if m.contains e.name then none else some e)
 
+set_option genSizeOf false in
+set_option genInjectivity false in
+/-- What the usage writer's self-check (`treeSelfCheck`) leaves of the extensions a reader read by key. -/
+structure TreeSelfCheck where
+  /-- The misses (`TreeUncovered`), sorted by extension, trie and module. -/
+  uncovered : Array TreeUncovered
+  /-- The extensions still read by key: those with no miss. -/
+  keyed : Array IndexedExtension
+  /-- The extensions read whole: the reader's whole reads, then each extension with a miss, unless its readers also
+  recorded the classes they looked up (`IndexedExtension.classReads`), which then stand for it. -/
+  states : Array Name
+  /-- The `treeWhole` rows of the extensions read whole for a miss, each with `WholeCause.selfCheckMiss`. -/
+  whole : Array (Name × WholeCause)
+
+/-- The usage writer's self-check of the rule `rule` (the writer passes `treeSelectedByQueries`): for each trie of an
+extension read by key (`sets`: the extension, the trie, its recorded queries and the hashes of the names of the entries
+its retrievals returned, `TreeQuerySet.ofRecorded`), the closure's modules (`imported`) with a returned entry that the
+rule selects for none of the queries `queries` (`treeUncovered`). An extension of `keyed₀`, those read by key, with a miss
+is read whole, as the reader's whole reads `states₀` are, and named with `WholeCause.selfCheckMiss`. -/
+def treeSelfCheck (rule : TreeQueryIndex → TreeKind → TreeEntry → Bool)
+    (sets : Array (IndexedExtension × UInt64 × TreeQuerySet × Array UInt64)) (queries : TreeQueries)
+    (imported : Array (Name × ImportReadDigests)) (keyed₀ : Array IndexedExtension) (states₀ : Array Name) :
+    TreeSelfCheck := Id.run do
+  let mut uncovered : Array TreeUncovered := #[]
+  for (ix, trie, (_, returned)) in sets do
+    for m in treeUncovered rule (queries.indexFor ix.name) ix.name ix.kind trie imported returned do
+      uncovered := uncovered.push { rule := ix.kind.key.name, module := m, ext := ix.name, trie }
+  let (keyed, states) := keyed₀.foldl (init := ((#[] : Array IndexedExtension), states₀)) fun (ks, ss) ix =>
+    if uncovered.any (·.ext == ix.name) then (ks, if ix.classReads then ss else ss.push ix.name) else (ks.push ix, ss)
+  return {
+    uncovered := uncovered.qsort fun a b => Name.quickLt a.ext b.ext || (a.ext == b.ext &&
+      (a.trie < b.trie || (a.trie == b.trie && Name.quickLt a.module b.module)))
+    keyed, states
+    whole := (states.filter fun e => uncovered.any (·.ext == e)).map (·, WholeCause.selfCheckMiss) }
+
 /-- Whether code outside the toolchain registered a callback that runs where an indexed extension is read by key and
 can look at its state (`noteLibraryObserver`). -/
 private builtin_initialize libraryObserverRef : IO.Ref Bool ← IO.mkRef false
