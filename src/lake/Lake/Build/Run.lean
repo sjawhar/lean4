@@ -21,6 +21,7 @@ import Lake.Build.Claim
 import Lake.Build.InputLock
 import Lake.Build.RemoteExec
 import Lake.Util.BuildLock
+import Lake.Util.LockedBuild
 
 /-! # Build Runner
 
@@ -640,35 +641,50 @@ def finalizeBuild
 /--
 Runs `act` holding an exclusive `flock` on the workspace's `.lake/build.lock`, so that two Lake
 processes never build the same workspace at once (they would delete, rewrite, and cache each
-other's outputs mid-build). The lock is released when `act` finishes, or by the OS when the
-process dies. On Unix-like systems, the processes spawned while it is held inherit it (`spawnProc`,
-which registers it in `buildLockHandles`), so if Lake is killed, the lock is held until they exit
-too: the compiler of a killed Lake cannot write into the workspace while another Lake builds it.
-A process that runs in a session of its own (the detached `lake cache push`, the cache token command) does not
-inherit it. (Windows releases the lock with the process.)
-Setting `LAKE_NO_BUILD_LOCK=1` disables it and the input lock (`acquireInputLock?`) of each module build
+other's outputs mid-build), and on the `.lake/build.lock` of each other package of the workspace, so that a Lake
+process whose workspace is another one that contains the same package (a path dependency two workspaces share, or a
+dependency built as a workspace of its own) never writes that package's build directory at the same time. The locks
+are taken in the order of their files' devices and inodes, which every Lake process follows, so two processes never
+wait for each other. A package whose lock file cannot be opened is built without it. A lock of the set that this
+process or an ancestor of it holds is not waited for, which would never end: the build fails at once and names the
+holder (`acquireBuildLocks`). The locks are released when `act` finishes, or by the OS when the process dies. On
+Unix-like systems, the processes spawned while they are held inherit them (`spawnProc`, which registers them as
+`buildLockHandles`), so if Lake is killed, the locks are held until they exit too: the compiler of a killed Lake
+cannot write into the workspace while another Lake builds it. A process that runs in a session of its own (the
+detached `lake cache push`, the cache token command) does not inherit them. (Windows releases the locks with the
+process.) Setting `LAKE_NO_BUILD_LOCK=1` disables them and the input lock (`acquireInputLock?`) of each module build
 and each promotion to the build service.
+
+No other Lake process that takes the build locks writes the build directory of a package whose lock this process took,
+until `act` ends: those are the directories that the usage cutoff's checks take an observation in for the rest of the
+build (`lockBuildDirs`, `lockedSince?`). A process with `LAKE_NO_BUILD_LOCK=1`, and a program that is not Lake, can
+still write there.
 -/
 public def Workspace.withBuildLock (ws : Workspace) (act : IO α) : IO α := do
   if (← isBuildLockDisabled) then
     return ← act
-  let lockFile := ws.root.lakeDir / "build.lock"
-  let h? ← try
+  let rootLock := ws.root.lakeDir / "build.lock"
+  try
     IO.FS.createDirAll ws.root.lakeDir
-    pure (some (← IO.FS.Handle.mk lockFile .append))
+    discard <| IO.FS.Handle.mk rootLock .append
   catch e =>
-    IO.eprintln s!"warning: could not open build lock '{lockFile}', building without it: {e}"
-    pure none
-  let some h := h? | act
-  unless (← h.tryLock) do
-    IO.eprintln s!"waiting for another Lake process building this workspace to finish \
-      (lock: {lockFile})"
-    h.lock
-  h.setInheritable true
-  buildLockHandles.set #[h]
+    IO.eprintln s!"warning: could not open build lock '{rootLock}', building without it: {e}"
+  let pkgs := ws.packages
+  let files ← openableLockFiles (pkgs.map (·.lakeDir))
+  let held ← acquireBuildLocks <| files.map fun lockFile =>
+    let what := if lockFile == rootLock then "this workspace" else
+      match pkgs.find? (·.lakeDir / "build.lock" == lockFile) with
+      | some pkg => s!"package {pkg.prettyName}"
+      | none => lockFile.toString
+    (lockFile, s!"waiting for another Lake process building {what} to finish (lock: {lockFile})")
+  for h in held do h.lock.setInheritable true
+  buildLockHandles.set (held.map (·.lock))
+  -- The packages whose lock files could be opened are those whose locks this process now holds
+  lockBuildDirs (pkgs.filter (files.contains <| ·.lakeDir / "build.lock") |>.map (·.buildDir))
   try act finally
+    clearBuildDirs
     buildLockHandles.set #[]
-    h.unlock
+    for h in held do h.release
 
 /--
 Run a build function in the Workspace's context using the provided configuration.

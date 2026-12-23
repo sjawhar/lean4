@@ -13,6 +13,7 @@ public import Lake.CLI.Shake
 public import Lake.CLI.Check
 import Lake.Version
 import Lake.Build.Run
+import Lake.Util.BuildLock
 import Lake.Build.RemoteExec
 import Lake.Build.Infos
 import Lake.Build.Targets
@@ -1135,7 +1136,8 @@ protected def unpack : CliM PUnit := do
   noArgsRem do
   let ws ← loadWorkspace (← mkLoadConfig (← getThe LakeOptions))
   let file := (FilePath.mk <$> file?).getD ws.root.buildArchiveFile
-  ws.root.unpack file
+  -- The archive's files go into the root package's build directory, which its build lock covers
+  withPackageLocks #[ws.root.lakeDir] <| ws.root.unpack file
 
 protected def upload : CliM PUnit := do
   processOptions lakeOption
@@ -1278,14 +1280,15 @@ protected def clean : CliM PUnit := do
   let config ← mkLoadConfig (← getThe LakeOptions)
   let ws ← loadWorkspace config
   let pkgSpecs ← takeArgs
+  -- A clean removes build directories that a build of the workspace takes observations in (`withBuildLock`)
   if pkgSpecs.isEmpty then
-    ws.clean
+    ws.withBuildLock ws.clean
   else
     let pkgs ← pkgSpecs.mapM fun pkgSpec =>
       match ws.findPackageByName? <| stringToLegalOrSimpleName pkgSpec with
       | none => throw <| .unknownPackage pkgSpec
       | some pkg => pure pkg
-    pkgs.forM (·.clean)
+    ws.withBuildLock <| pkgs.forM (·.clean)
 
 /-- The `lake shake` command: minimize imports in Lean source files. -/
 protected def shake : CliM PUnit := do
