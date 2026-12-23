@@ -924,6 +924,25 @@ compile whose messages a keep would replay (`UsekeySidecar.log`). -/
 def logRefusalText : String :=
   "its usage record is not from the compile whose messages its trace replays"
 
+/-- The module's `.usekey` at `file`, if it can be read, and the refusal of the checks of `binding`
+(`Module.usageFacts`) that read no other file: it has no usage key, or one that does not bind the module's local inputs
+or `log`, the log that a keep would replay. -/
+def Module.readKeyBinding (mod : Module) (presetup : ModulePreSetup) (log : Log) (file : FilePath) :
+    JobM (Option UsekeySidecar × Except UsageDecide.Refusal Unit) := do
+  let some key ← readUsageSidecar UsekeySidecar usekeyVersion file
+    | return (none, .error (bindingRefusal mod.name ".usekey" "it has no usage key"))
+  if key.localHash != presetup.localTrace.hash then
+    return (some key, .error (bindingRefusal mod.name "local-trace" "its local inputs changed"))
+  unless key.log == logDigest log do
+    return (some key, .error (bindingRefusal mod.name "log" logRefusalText))
+  return (some key, .ok ())
+
+/-- Whether the module's `.usekey` passes the checks of `binding` before its `.olean`'s (`Module.readKeyBinding`), so
+that the binding goes on to read the module's `.olean`, which the cutoff's decision fetches only then
+(`Module.skipOrBuildCore`). -/
+public def Module.keyBindsLocally (mod : Module) (presetup : ModulePreSetup) (log : Log) : JobM Bool := do
+  return (← mod.readKeyBinding presetup log mod.usageFiles.usekey).2 matches .ok _
+
 /-- The refusal of Lake's `modsys` check (`Module.usageFacts`, `Module.eagerFacts`): a part of a module-system file of
 the closure that the key pins (`UsekeySidecar.pins`, `pinsHash`) changed. -/
 def modsysRefusal (mod : Name) : UsageDecide.Refusal :=
@@ -978,13 +997,10 @@ def Module.usageFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
     closure
     isModule := presetup.isModule
     binding := do
-      let some key ← readUsageSidecar UsekeySidecar usekeyVersion files.usekey
-        | return .error (bindingRefusal mod.name ".usekey" "it has no usage key")
+      let (key?, bound) ← mod.readKeyBinding presetup log files.usekey
+      let some key := key? | return bound
       keyRef.set key
-      if key.localHash != presetup.localTrace.hash then
-        return .error (bindingRefusal mod.name "local-trace" "its local inputs changed")
-      unless key.log == logDigest log do
-        return .error (bindingRefusal mod.name "log" logRefusalText)
+      if bound matches .error _ then return bound
       unless (← contentHash hashes files.olean) == key.olean do
         return .error (bindingRefusal mod.name ".olean" "its usage record describes another .olean")
       return .ok ()
@@ -1085,22 +1101,25 @@ def Module.eagerFacts (mod : Module) (presetup : ModulePreSetup) (importArts : N
   let unread (fact : String) : UsageDecide.Refusal :=
     ({rule := "eager-unread", check? := fact, module? := mod.name}, s!"the eager read of its fact {fact} failed")
   let key? ← readUsageSidecarFresh UsekeySidecar usekeyVersion files.usekey
-  let oleanDigest ← if mode == .perturb then do
-      let bytes ← IO.FS.readBinFile files.olean
-      let last := bytes.size - 1
-      let bytes := if bytes.size > 0 then bytes.set! last (bytes.get! last ^^^ 1) else bytes.push 1
-      pure (ModuleUsage.fileDigestOfBytes bytes)
-    else ModuleUsage.fileDigest files.olean
-  let binding : Except UsageDecide.Refusal Unit := match key? with
-    | none => .error (bindingRefusal mod.name ".usekey" "it has no usage key")
+  -- The `.olean` is read only for a key that passes the checks that read no other file, as `binding` reads it
+  -- (`Module.readKeyBinding`): the cutoff's decision fetches a held `.olean` only then (`Module.skipOrBuildCore`)
+  let binding : Except UsageDecide.Refusal Unit ← match key? with
+    | none => pure (.error (bindingRefusal mod.name ".usekey" "it has no usage key"))
     | some key =>
       if key.localHash != presetup.localTrace.hash then
-        .error (bindingRefusal mod.name "local-trace" "its local inputs changed")
+        pure (.error (bindingRefusal mod.name "local-trace" "its local inputs changed"))
       else if key.log != logDigest log then
-        .error (bindingRefusal mod.name "log" logRefusalText)
-      else if oleanDigest != key.olean then
-        .error (bindingRefusal mod.name ".olean" "its usage record describes another .olean")
-      else .ok ()
+        pure (.error (bindingRefusal mod.name "log" logRefusalText))
+      else do
+        let oleanDigest ← if mode == .perturb then do
+            let bytes ← IO.FS.readBinFile files.olean
+            let last := bytes.size - 1
+            let bytes := if bytes.size > 0 then bytes.set! last (bytes.get! last ^^^ 1) else bytes.push 1
+            pure (ModuleUsage.fileDigestOfBytes bytes)
+          else ModuleUsage.fileDigest files.olean
+        pure <| if oleanDigest != key.olean then
+          .error (bindingRefusal mod.name ".olean" "its usage record describes another .olean")
+        else .ok ()
   -- the pin of the parts of the closure's module-system files that the key pins, as `pinsHash` encodes it, from their
   -- bytes
   let modsys : Except UsageDecide.Refusal Unit ← match key? with

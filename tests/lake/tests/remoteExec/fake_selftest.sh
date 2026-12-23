@@ -1100,6 +1100,45 @@ def lazy_action_results():
     check("hello skipCache executes a cached action and preserves the full stdout",
           not uncached["cached"] and uncached["stdout"] == pair[0]["stdout"], uncached)
 
+# --- FAKE_READS_TARGET forged and dropped, and FAKE_HASH_PLANT: they change only the target's `LakeHash` answer, also
+# one from the action cache
+@case
+def hash_answer_tamper():
+    rec = json.dumps({"version": 2, "cwd": "/x", "reads": [["/x/a", "open"]]}).encode()
+    part = b'{"rows":"0f","version":6}\n'
+    plain = f"records/reads\t{rec.hex()}\nrecords/usekey.part\t{part.hex()}\nlib/t/T/Q.olean\t12345\n"
+    req = sh("printf '" + plain.replace("\t", "\\t").replace("\n", "\\n") + "'", mnemonic="LakeHash",
+             target="T.Q:hashes")
+    lines = lambda res: dict(line.split("\t") for line in res["stdout"].splitlines())
+    def answer(**env):
+        b = greeted(**env)
+        res = result(b.call("run", req))
+        b.close()
+        return res
+    first = answer()
+    forged = answer(FAKE_READS_TARGET="T.Q:forged")
+    b = greeted(FAKE_READS_TARGET="T.Q:forged")
+    other = result(b.call("run", dict(req, target="T.R:hashes")))
+    b.close()
+    dropped = answer(FAKE_READS_TARGET="T.Q:dropped")
+    planted_part = answer(FAKE_HASH_PLANT="T.Q:usekey.part")
+    planted_olean = answer(FAKE_HASH_PLANT="T.Q:olean")
+    unchanged = lambda res: {k: v for k, v in lines(res).items() if k != "records/reads"}
+    check("FAKE_READS_TARGET=T:forged carries T's read record with no observation in T's cached LakeHash answer",
+          forged["cached"] and json.loads(bytes.fromhex(lines(forged)["records/reads"]))["reads"] == []
+          and unchanged(forged) == unchanged(first) and forged["stdoutDigest"] == digest_of(forged["stdout"].encode()),
+          forged)
+    check("another target's LakeHash answer keeps its lines", other["stdout"] == first["stdout"] == plain, other)
+    check("FAKE_READS_TARGET=T:dropped leaves out the read record's line",
+          "records/reads" not in lines(dropped) and unchanged(dropped) == unchanged(first), dropped)
+    p = bytes.fromhex(lines(planted_part)["records/usekey.part"])
+    check("FAKE_HASH_PLANT=T:usekey.part carries other bytes that parse to the same part",
+          p != part and p.endswith(b"\n") and json.loads(p.split(b"\n")[0]) == json.loads(part.split(b"\n")[0]),
+          planted_part)
+    check("FAKE_HASH_PLANT=T:olean gives the .olean its hash plus one",
+          lines(planted_olean)["lib/t/T/Q.olean"] == "12346" and lines(planted_olean)["records/reads"] == rec.hex(),
+          planted_olean)
+
 # --- FAKE_HELLO_DELAY_S: hello answers that much later
 @case
 def hello_delay():

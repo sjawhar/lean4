@@ -101,24 +101,38 @@ def build_relative(path):
 
 
 def all_fetched(log, tree, *modules):
-    """LOG materialized each output of the modules' service records once, with the record's digest, and nothing else
-    but records: the modules' records, each at the file Lake fetches it to with the record's digest, and the read record
-    of any other module of the tree, which a build fetches for every service result (`Module.fetchRemoteRecords`), with
-    the digest of that module's record. The build directory then holds every output of the modules and no record."""
+    """LOG materialized each output of the modules' service records once, at its file, with the record's digest, and
+    nothing else but records, each at the file Lake fetches it to, with the digest of its module's record: the modules'
+    own (an eager fetch writes the read record and the records that come with the outputs) or another module's of the
+    tree. A held result fetches no record: its hash action carries them (`Module.saveCarriedRecords`). The build
+    directory then holds every output of the modules and no record."""
     want = {build_relative(path): value for path, value in output_paths(tree, modules)}
     recs = {build_relative(path): value for path, value in record_paths(tree, modules)}
     fetched = materializations(log)
     actual = {build_relative(f['path']): f['digest'] for f in fetched}
-    reads_suffix = '.' + RECORDS['reads']
-    others = {path: value for path, value in actual.items() if path not in recs and path.endswith(reads_suffix)}
+    others = {path: other_record(tree, path) for path in actual if path not in want and path not in recs}
+    others = {path: rec for path, rec in others.items() if rec}
     got = {path: value for path, value in actual.items() if path not in recs and path not in others}
     assert want and got == want and len(actual) == len(fetched), (log, want, fetched)
     assert all(recs[path] == value for path, value in actual.items() if path in recs), (log, recs, fetched)
-    for path, value in others.items():
-        mod = path.removeprefix('lib/lean/').removesuffix(reads_suffix).replace('/', '.')
-        assert trace(tree, mod)['remote']['outputs']['reads']['digest'] == value, (log, path, value)
+    assert all(others[path] == actual[path] for path in others), (log, others, fetched)
     for mod in modules:
         held(tree, mod, *outputs(trace(tree, mod)['remote']['outputs']))
+
+
+def other_record(tree, path):
+    """The record digest that a fetch to PATH (relative to the build directory) writes, if PATH is the file Lake fetches a
+    record of a module of TREE to (`RECORDS`): that module's record's digest, or `None` for any other path."""
+    if not path.startswith('lib/lean/'):
+        return None
+    for ext, name in sorted(RECORDS.items(), key=lambda item: -len(item[1])):
+        if path.endswith('.' + name):
+            mod = path.removeprefix('lib/lean/').removesuffix('.' + name).replace('/', '.')
+            if not stem(Path(tree), mod).with_suffix('.trace').exists():
+                return None
+            out = trace(tree, mod)['remote']['outputs'].get(ext)
+            return out and out['digest']
+    return None
 
 
 def held(tree, module, *present):
@@ -173,6 +187,8 @@ def same_outputs(seed, tree, *modules):
 
 
 def no_write(tree, *modules):
+    """No output of MODULES is here, and the build directory holds only their traces, the stamps, logs, and each module's
+    read verdict (`<module>.reads.json`, `Lake.ModuleReads`), which every compile writes."""
     for mod in modules:
         held(tree, mod)
         own_reads(tree, mod)
@@ -181,11 +197,8 @@ def no_write(tree, *modules):
     required = {stem(Path(tree), m).with_suffix('.trace') for m in modules}
     assert required <= actual, (tree, required - actual)
     stamps = {base / f'{kind}.stamps{suffix}' for kind in ('source', 'outputs') for suffix in ('', '.lock')}
-    # Lake's own read record of each module (`Module.readsFile`) and its Lake hash, which the next build's key covers and
-    # which Lake writes for every service result, held or not (LINUX-2371's architect, 2026-12-23, `own_reads`): no
-    # output, so no write of one
-    reads_files = {Path(f'{stem(Path(tree), m)}.reads.json{suffix}') for m in modules for suffix in ('', '.hash')}
-    unexpected = actual - required - stamps - reads_files
+    verdicts = {stem(Path(tree), m).with_suffix(s) for m in modules for s in ('.reads.json', '.reads.json.hash')}
+    unexpected = actual - required - stamps - verdicts
     assert all(p.suffix == '.log' for p in unexpected), (tree, unexpected)
 
 
@@ -218,6 +231,9 @@ def lost_by_path(log, consumer, producer, ext, lost_digest):
 
 
 def hash_runs(log, tree, state, *modules):
+    """Each module has one `LakeHash` request in LOG, which takes each of its held outputs and, with the usage cutoff off
+    its only record, its compile's read record (`records/reads`) by the digest of its trace's service record, and whose
+    answer has a hash line for each output and for each record a line of its bytes in hex."""
     reqs = [r['params'] for r in rows(log) if r.get('method') == 'run' and r['params']['mnemonic'] == 'LakeHash']
     answers = [r for r in rows(log) if r.get('answer') == 'run']
     targets = Counter(f'{m}:hashes' for m in modules)
@@ -225,20 +241,64 @@ def hash_runs(log, tree, state, *modules):
     by_target = {r['target']: r['result'] for r in answers}
     for req in reqs:
         mod = req['target'].removesuffix(':hashes')
-        # A hash action reads the held outputs only: never a record (`Module.heldOutputHashes`)
-        want = outputs(trace(tree, mod)['remote']['outputs'])
+        # The held outputs and the records the hash action carries (`heldRecords`): with the usage cutoff off, the read
+        # record only, so every entry of the service record
+        want = trace(tree, mod)['remote']['outputs']
         assert not req['outputs'] and req['argv'][1:3] == ['--run', 'lakehash.lean'], req
         assert not req.get('env', {}).get('LEAN_PATH'), req
         assert {f['rel'] for f in req['files']} == {'lakehash.lean'}, req
         assert sorted(i['rel'] for i in req['inputs']) == sorted(req['argv'][3:]), req
-        assert len(req['inputs']) == len(want), (req, want)
-        for i in req['inputs']:
-            ext = i['rel'].rsplit(f'/{module_path(mod)}.', 1)[-1]
+        exts = [i['rel'].removeprefix('records/') if i['rel'].startswith('records/')
+                else i['rel'].rsplit(f'/{module_path(mod)}.', 1)[-1] for i in req['inputs']]
+        assert sorted(exts) == sorted(want), (req, want)
+        for ext, i in zip(exts, req['inputs']):
             assert i == dict(want[ext], rel=i['rel']), i
         res = by_target[req['target']]
         assert res['cached'] == (state == 'cached') and res['exitCode'] == 0 and res['outputs'] is None, res
         lines = [line.split('\t') for line in res['stdout'].splitlines()]
-        assert [p for p, num in lines if num.isdecimal()] == req['argv'][3:], (res, req)
+        assert [p for p, _ in lines] == req['argv'][3:], (res, req)
+        for p, value in lines:
+            if p.startswith('records/'):
+                assert digest(bytes.fromhex(value)) == want[p.removeprefix('records/')]['digest'], (p, res)
+            else:
+                assert value.isdecimal(), (p, res)
+
+
+def lake_hash_requests(log, module):
+    return [r['params'] for r in rows(log)
+            if r.get('method') == 'run' and r['params']['mnemonic'] == 'LakeHash'
+            and r['params']['target'] == f'{module}:hashes']
+
+
+def carries(log, tree, *modules):
+    """Each module's `LakeHash` requests in LOG take its compile's read record (`records/reads`), and each record they
+    take (`records/<ext>`) by the digest of that record in its trace's service record."""
+    for mod in modules:
+        want = trace(tree, mod)['remote']['outputs']
+        reqs = lake_hash_requests(log, mod)
+        assert reqs, (log, mod)
+        for req in reqs:
+            records = {i['rel'].removeprefix('records/'): i for i in req['inputs'] if i['rel'].startswith('records/')}
+            assert 'reads' in records, (mod, req['inputs'])
+            for ext, i in records.items():
+                assert i == dict(want[ext], rel=i['rel']), (mod, ext, i, want.get(ext))
+
+
+def hash_inputs(log, module):
+    """The names of the inputs of each of MODULE's `LakeHash` requests in LOG, one request a line."""
+    for req in lake_hash_requests(log, module):
+        print(' '.join(i['rel'] for i in req['inputs']))
+
+
+def carried_file(log, cas, module, ext, file):
+    """FILE holds exactly the bytes of the blob of the service's store CAS that MODULE's `LakeHash` request in LOG takes
+    as its record EXT (`records/<ext>`)."""
+    digests = {i['digest'] for req in lake_hash_requests(log, module) for i in req['inputs']
+               if i['rel'] == f'records/{ext}'}
+    d, = digests
+    want = (Path(cas) / d.split('/')[0]).read_bytes()
+    got = Path(file).read_bytes()
+    assert digest(want) == d and got == want, (file, d, len(got), len(want))
 
 
 def action_cache(tree, log, cas, *modules):
@@ -269,24 +329,9 @@ def text(file, tree, sysroot):
     sys.stdout.write(normalize(Path(file).read_text(), tree, sysroot))
 
 
-RECORD_SUFFIXES = ('.service-reads.json', '.usekey.part', '.usekey.views')
-
-
 def request_keys(log, tree, sysroot):
-    """A digest of LOG's `run` and `materialize` requests. Record fetches count one file at a time: the build's record
-    queue groups concurrent modules' records by timing (`Lake.fetchRecords`)."""
-    params = []
-    for r in rows(log):
-        if r.get('method') == 'run':
-            params.append(r['params'])
-        elif r.get('method') == 'materialize':
-            files = r['params']['files']
-            records = [f for f in files if f['path'].endswith(RECORD_SUFFIXES)]
-            others = [f for f in files if not f['path'].endswith(RECORD_SUFFIXES)]
-            if others:
-                params.append(dict(r['params'], files=others))
-            params += [dict(r['params'], files=[f]) for f in records]
-    params = sorted(normalize(json.dumps(p, sort_keys=True), tree, sysroot) for p in params)
+    params = sorted(normalize(json.dumps(r['params'], sort_keys=True), tree, sysroot)
+                    for r in rows(log) if r.get('method') in ('run', 'materialize'))
     assert params, log
     print('REQUESTS', sha('\n'.join(params) + '\n'))
 
@@ -357,33 +402,45 @@ def mappings(seed, tree, seed_cache, cache, *modules):
                 assert not (Path(cache) / 'artifacts' / descr).exists(), (mod, descr)
 
 
-def saved_artifacts(cache, tree, *specs):
-    artifacts = Path(cache) / 'artifacts'
+def output_descr(outputs, ext):
+    """The descriptor (`<Lake hash>.<ext>`) of the output EXT among a trace's module outputs."""
     olean_parts = ('olean', 'olean.server', 'olean.private')
     output_keys = {'ilean': 'i', 'ir.sig': 'rs', 'ir': 'r', 'c': 'c', 'bc': 'b',
                    'usage': 'u', 'resolved': 'v'}
+    return outputs['o'][olean_parts.index(ext)] if ext in olean_parts else outputs[output_keys[ext]]
+
+
+def saved_artifacts(cache, tree, *specs):
+    artifacts = Path(cache) / 'artifacts'
     for spec in specs:
         mod, ext = spec.split(':')
         saved = trace(tree, mod)
-        outputs = saved['outputs']
-        if ext in olean_parts:
-            descr = outputs['o'][olean_parts.index(ext)]
-        else:
-            descr = outputs[output_keys[ext]]
-        path = artifacts / descr
+        path = artifacts / output_descr(saved['outputs'], ext)
         expected = saved['remote']['outputs'][ext]['digest']
         actual = digest(path.read_bytes())
         assert actual == expected, (spec, path, expected, actual)
 
 
-def cutoff(tree, parts, *modules):
-    for mod in modules:
+def same_descr(seed, tree, module, *exts):
+    """MODULE's trace in TREE gives each output EXT the descriptor, so the Lake hash, that its trace in SEED gives."""
+    for ext in exts:
+        before, after = (output_descr(trace(t, module)['outputs'], ext) for t in (seed, tree))
+        assert before == after, (module, ext, before, after)
+
+
+def cutoff(tree, parts, *specs):
+    """Each SPEC `MODULE:STATE` names a module whose cutoff build's outputs and records are held, but, with STATE
+    `present`, its `.olean`, which a reader of it fetched (an importer's request or a cutoff decision) with the record's
+    bytes; with STATE `held`, no `.olean` either. Its `.usage` and `.resolved` are PARTS' parts of its pack."""
+    for spec in specs:
+        mod, state = spec.split(':')
+        assert state in ('present', 'held'), spec
         rec = trace(tree, mod)['remote']['outputs']
         assert {'olean', 'usage', 'resolved'} <= rec.keys(), (mod, rec)
         for ext, out in rec.items():
             path = local_path(tree, mod, ext)
-            if ext == 'olean':
-                assert digest(path.read_bytes()) == out['digest'], path
+            if ext == 'olean' and state == 'present':
+                assert path.exists() and digest(path.read_bytes()) == out['digest'], path
             else:
                 assert not path.exists() and not Path(f'{path}.hash').exists(), path
             if ext in ('usage', 'resolved'):
@@ -409,9 +466,9 @@ def service_result(log, cas, target):
 
 
 def service_outputs(log, cas, target):
-    """The outputs of the fake's action-cache result of `target`'s `run` in `log`, by their names in Lake's service
-    record (`Module.remoteOutputFiles`): the records at fixed names in the input root (`FIXED_RECORDS`) by those names,
-    every other output by its extension."""
+    """The outputs and records of the fake's action-cache result of `target`'s `run` in `log`, by their names in Lake's
+    service record (`Module.remoteOutputFiles`): the records at fixed names in the input root (`FIXED_RECORDS`) by those
+    names, every other output by its extension."""
     return {FIXED_RECORDS.get(out['rel']) or out['rel'].split(f'/{module_path(target)}.', 1)[1]: out
             for out in service_result(log, cas, target)['outputs']}
 
@@ -611,11 +668,26 @@ def trace_state(tree):
             print(path.relative_to(tree), hashlib.sha256(path.read_bytes()).hexdigest())
 
 
+def file_digest(path):
+    """The digest `<sha256>/<size>` of the file PATH."""
+    print(digest(Path(path).read_bytes()))
+
+
+def wrong_hash_note(mapping, ext):
+    """The name of the note (`Cache.wrongHashFile`) that a fetch found the hash that the Lake cache mapping MAPPING gives
+    its output EXT wrong for the bytes of the digest that its record gives EXT: `<sha256>-<size>-<hash>`, the hash as the
+    descriptor's name prints it (16 lowercase hex digits)."""
+    data = read_json(Path(mapping))
+    sha, size = data['remote']['outputs'][ext]['digest'].split('/')
+    print(f"{sha}-{size}-{output_descr(data['data'], ext).split('.', 1)[0]}")
+
+
 COMMANDS = {f.__name__.replace('_', '-'): f for f in (
     requests, runs, materialized, held, files, records, records_executed, same_outputs, no_write, by_digest, lost_by_path,
-    hash_runs, action_cache, text, request_keys, trace_keys, trace_payload, verdict, fetch_once, mappings,
-    saved_artifacts, cutoff, same_record, service_files, untraced, service_fetched, promotion, setup_paths, all_fetched,
-    sandbox_result, reader_message, run_actions, kept_runs, record_copy, lost, trace_state,
+    hash_runs, carries, hash_inputs, carried_file, action_cache, text, request_keys, trace_keys, trace_payload, verdict,
+    fetch_once, mappings, saved_artifacts, same_descr, cutoff, same_record, service_files, untraced, service_fetched,
+    promotion, setup_paths, all_fetched, sandbox_result, reader_message, run_actions, kept_runs, record_copy, lost,
+    trace_state, file_digest, wrong_hash_note,
 )}
 COMMANDS['digest'] = remote_digest
 

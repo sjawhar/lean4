@@ -22,8 +22,11 @@ source ../remoteExecLazyReaderReplay/lib.sh
 #     cache (`T.B:hashes!`) answers for every output, so the marker goes, with no fetch of T.B's outputs. (ruled-b) With
 #     the blob still lost, each build sends T.B, the hash action answers `missing` and the marker stays; at cutoff 0
 #     the reader then fails as above and the build it names remakes the blob by a replay (at cutoff 1 that build
-#     alone); within one build after it the marker goes. (probe) A hash action that answers UNAVAILABLE, TIMEOUT or one
-#     line short (FAKE_HASH_SHORT) keeps the marker until the next build. Later builds replay T.B with no `run`.
+#     alone); within one build after it the marker goes. (probe) A hash action past the action cache that answers
+#     UNAVAILABLE, TIMEOUT or one line short (FAKE_HASH_SHORT) keeps the marker until the next build. The fault also
+#     reaches the build's own hash action of T.B, which carries only T.B's records: UNAVAILABLE and TIMEOUT bring T.B's
+#     outputs by the fallback's fetch, and a short answer leaves out T.B's read record, which then is not known in that
+#     build. Later builds replay T.B with no `run`.
 export LAKE_REMOTE_EXEC_LAZY=1
 
 sticky() {
@@ -73,8 +76,9 @@ sticky() {
 row lost-blob-with-stale-import sticky lost
 row stale-import-only sticky stale
 
-# With the artifact cache on, a build of T.B takes its outputs' hashes from the Lake cache's mapping, so no ordinary
-# hash action makes the lost blob again (with it off, `T.B:hashes`' lost input reruns T.B and puts the blob back).
+# With the artifact cache on, a build of T.B takes its outputs' hashes from the Lake cache's mapping, so its own hash
+# action carries only T.B's records and makes no lost output again (with it off, that action takes the outputs, and its
+# lost input reruns T.B and puts the blob back).
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 
 # marker_of TREE: T.B's rejection markers in TREE.
@@ -105,20 +109,20 @@ for p in pending:
 PY
 }
 
-# unread_fetches LABEL: T.B's outputs that build LABEL materialized, but its read record, which a service compile
-# fetches on its own (`Module.fetchRemoteRecords`), and at cutoff 1 its `.olean`, which its usage key binds, and its
-# key's part and views.
+# unread_fetches LABEL: T.B's outputs that build LABEL materialized, but at cutoff 1 its `.olean`, which an importer's
+# request or a cutoff decision reads. A service compile whose outputs stay held fetches no record: its hash action
+# carries them.
 unread_fetches() {
   if [ "$LAKE_USAGE_CUTOFF" = 1 ]; then
-    materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.(olean|service-reads\.json|usekey\.part|usekey\.views)$' || true
+    materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.olean$' || true
   else
-    materialized "$1" | grep -F 'T/B.' | grep -Ev 'T/B\.service-reads\.json$' || true
+    materialized "$1" | grep -F 'T/B.' || true
   fi
 }
 
 # The lost output, the misreported one and the build that reads the lost output, for each cutoff: at cutoff 0, T.B's
-# olean, read by `lake build +T.B:olean` (and by the reader); at cutoff 1, where each build's cutoff-input fetch writes
-# the olean, T.B's `.ilean` (held), read by `lake build +T.B:ilean`. set_cutoff CUTOFF sets them.
+# olean, read by `lake build +T.B:olean` (and by the reader); at cutoff 1, where more steps read the olean (an importer's
+# request, a cutoff decision), T.B's `.ilean` (held), read by `lake build +T.B:ilean`. set_cutoff CUTOFF sets them.
 set_cutoff() {
   export LAKE_USAGE_CUTOFF=$1
   if [ "$1" = 0 ]; then
@@ -236,7 +240,7 @@ blob_lost() {
 }
 
 # The hash action past the action cache does not answer for every output. The blob is back in the store, and the Lake
-# cache's mapping gives the build its hashes, so the fault reaches only that action.
+# cache's mapping gives the build its hashes, so the build's own hash action takes no output (see the top).
 probe_fault() {
   local fault=$1 name=probe-$1 tree=$W/probe-$1 marker status=0
   make_marker "$name"

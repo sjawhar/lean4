@@ -62,7 +62,10 @@ source ./lib.sh
 #   F5 own blob lost: exit 1, the reader message, no run, nothing written. After (d), the build that the message names
 #      recovers alone with one run, T.B's action of today (the record's), and the command again succeeds with no run.
 #   F7 own blob lost, T/A.lean edited (reverted before (d)): F5's message. Plain shake stops at its checkNoBuild ("there
-#      are out of date oleans") with the setting off too, and fetches nothing.
+#      are out of date oleans") with the setting off too, and fetches nothing. `keep` (env; c1; F7's c1 start): (d) also
+#      runs a build of T.C with the edit kept, on a copy of the cell after the command. The edit leaves T.B's own inputs
+#      as they were, so T.B's key passes the checks that read no other file and T.B's usage cutoff decision fetches its
+#      lost `.olean`: the fetch fails, and the build compiles T.B with one run, keeps no T.B and succeeds.
 #   F8 T.A's .olean fetched to disk first, then own and T.A's blob lost: F5's message.
 #   F9 (`local`, `wait`, `fail`: the fallback) a hello whose toolchain is another Lean's: the reader message with the
 #      cause "the build service runs another Lean", exit 1 under `local` and 75 under `wait` and `fail`.

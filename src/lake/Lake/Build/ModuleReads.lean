@@ -10,6 +10,7 @@ public import Std.Data.HashSet
 public import Std.Data.HashMap
 import Lean.Data.Json
 import Lean.Util.ReadRecord
+import Lake.Util.IO
 import Init.Data.Array.QSort
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
@@ -119,12 +120,15 @@ public def ModuleReads.load (file : FilePath) (fresh : Bool) : BaseIO ModuleRead
 
 /--
 Writes the record to `file`. A file already there goes first: it can be a link to the Lake cache's copy of an earlier
-record (a restore links outputs), which writing in place would change.
+record (a restore links outputs), which writing in place would change. Its directory may not exist yet: a compile on
+the build service whose outputs the service holds, and whose read record Lake could not take, writes nothing else
+there before (`Module.buildRemote`).
 -/
 public def ModuleReads.save (self : ModuleReads) (file : FilePath) : IO Unit := do
   match ← (IO.FS.removeFile file).toBaseIO with
   | .ok _ | .error (.noFileOrDirectory ..) => pure ()
   | .error e => throw e
+  createParentDirs file
   IO.FS.writeFile file self.toJson.compress
 
 /--

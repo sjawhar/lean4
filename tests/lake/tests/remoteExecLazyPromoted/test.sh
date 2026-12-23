@@ -32,7 +32,7 @@ export LAKE_REMOTE_EXEC_LAZY=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=t
   test_exp "$(dep_hash "$before/I.trace")" != "$(dep_hash "$tree/$OUT/I.trace")"
   check_record_tree promote "$tree" "$LAKE_CACHE_DIR" promotion promote "${inventory[@]}"
   lazy_check promotion "$tree" "$W/promote.requests" "$W/promote.parts" T.A T.I T.W
-  lazy_check cutoff "$tree" "$W/promote.parts" T.M
+  lazy_check cutoff "$tree" "$W/promote.parts" T.M:held
   test_cmd cmp "$before/open-A.olean" "$before/T.A.olean"
 
   make_promotion "$W/reference"
@@ -49,7 +49,8 @@ if [ "$UNAME" != Linux ] || [ ! -d "/proc/$$/fd" ]; then
 fi
 with_toolchain
 export LAKE_REMOTE_EXEC_FALLBACK=local FAKE_CAS="$W/d13-cas" LAKE_CACHE_DIR="$W/d13-cache"
-for name in a b; do
+# d13-c and d13-d are P-3's trees, built here so that their Rx.A, like d13-b's, has no promotion yet
+for name in a b c d; do
   tree="$W/d13-$name"
   mkdir "$tree"
   cp -r "$REMOTE_FIXTURES/lakefile.toml" "$REMOTE_FIXTURES/Rx.lean" "$REMOTE_FIXTURES/Rx" "$tree/"
@@ -57,7 +58,9 @@ for name in a b; do
   FAKE_UNREACHABLE=1 service_at "d13-local-$name" "$tree" build Rx.A
 done
 check_lines() { test_cmd "$PYTHON" "$REMOTE_FIXTURES/lines_check.py" "$@"; }
-check_lines "$W/d13-local-b.jsonl" --modules Rx.A --expect 'Rx.A:result=local-cache,action=null,outputs=null'
+for name in b c d; do
+  check_lines "$W/d13-local-$name.jsonl" --modules Rx.A --expect 'Rx.A:result=local-cache,action=null,outputs=null'
+done
 dep=$(dep_hash "$W/d13-b/.lake/build/lib/lean/Rx/A.trace")
 lock=$(echo "$LAKE_CACHE_DIR"/locks/*/"$dep")
 test_exp -f "$lock"
@@ -100,3 +103,20 @@ for name in a b; do
     --expect 'Rx.A:result=stamp,action=null,outputs=null,code=null' --expect 'Rx.B:result=executed|cached'
 done
 test_cmd "$PYTHON" "$REMOTE_FIXTURES/probe_check.py" --fake "$W/d13-b.requests" "inputs=$FAKE_CAS"
+
+# P-3: a later process on the same Lake cache restores Rx.A's promotion from its mapping, every entry of which is in the
+# cache, instead of promoting Rx.A again (`Module.restorePromoted?`, d13-c). A note that a fetch found the hash that the
+# mapping gives Rx.A's `.olean` wrong for the bytes of the record's digest (`Cache.wrongHashFile`, written here by hand)
+# refuses that restore although the entry of that hash is there, which a restore takes with no fetch: Rx.A's promotion
+# runs on the service, and the build succeeds (d13-d)
+mapping=$(echo "$LAKE_CACHE_DIR"/outputs/*/"$(dep_hash "$W/d13-a/.lake/build/lib/lean/Rx/A.trace").json")
+test_exp -f "$mapping"
+service_at d13-c "$W/d13-c" build Rx.B
+test_cmd_eq '' module_runs d13-c Rx.A
+lazy_check service-files "$W/d13-c" "$W/d13-a.requests" "$FAKE_CAS" Rx.A
+note=$(lazy_check wrong-hash-note "$mapping" olean)
+test_exp -f "$LAKE_CACHE_DIR/artifacts/${note##*-}.olean"
+mkdir -p "$LAKE_CACHE_DIR/wrong-hashes"
+touch "$LAKE_CACHE_DIR/wrong-hashes/$note"
+service_at d13-d "$W/d13-d" build Rx.B
+test_cmd_eq Rx.A module_runs d13-d Rx.A
