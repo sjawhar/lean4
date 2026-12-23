@@ -155,6 +155,26 @@
 #                          M (so that N's compile does not load X and never registers T.myExt) and prints the count of
 #                          M's T.myExt entries from `ModuleData.entries`; the edit adds a second entry
 #   entriesreg     NO GAP  control: the same with plain files, whose compile of N registers T.myExt
+# A precise declaration reader reads its extension's local state raw only for a registration the toolchain's helper
+# made (`ImportReadPolicy.declKeyed`); any other extension of the reader's type is read through the recording `getState`
+# (#50 round 1, LINUX-2693 ruling 015d4b75). M adds an entry for `T.foo`, which no module declares, and N asks for it:
+#   kindbuiltintag NO GAP  `TagDeclarationExtension.isTagged` of the toolchain's `Lean.Server.codeActionProviderExt`, a
+#                          `SimplePersistentEnvExtension Name NameSet` registered by `builtin_initialize` without the
+#                          helper, whose import callback, kept pure, puts every imported entry in its state, so that
+#                          its import records nothing
+#   kindbuiltinadd NO GAP  `TagDeclarationExtension.tag` of the same, whose check of the state decides whether it adds
+#                          the entry: N prints how many local entries the extension then has
+# K registers an extension of the reader's type with `registerPersistentEnvExtension` in a workspace module, whose
+# registration gets the strict policy, so that its import records a read of its entries: no gap before the fix either,
+# and none after it:
+#   kindtag        NO GAP  `TagDeclarationExtension.isTagged` of a `SimplePersistentEnvExtension Name NameSet`
+#   kindmapfind    NO GAP  `MapDeclarationExtension.find?` of `.mk` of a persistent extension
+#   kindmapcontains NO GAP `MapDeclarationExtension.contains` of the same
+#   kindhastag     NO GAP  `TagAttribute.hasTag` of a tag attribute built on a persistent extension
+#   kindparam      NO GAP  `ParametricAttribute.getParamFromExt?` of a persistent extension
+#   kindenum       NO GAP  `EnumAttributes.getValue` of enum attributes built on a persistent extension
+#   kindhelperctl  KEPT    control: a tag extension of the toolchain's helper (`mkTagDeclarationExtension`) asked for a
+#                          name it does not hold, while the edit tags M's own `T.m1`: the read stays precise
 # The controls of the by-name routes, each the route's own shape with a declaration that reads no import data or with
 # the recording reader instead, so that the record of each file that opens names no reader past the seal (UNMARKED):
 #   openprivatectl   openprivate's `open private ... from` of `mkInitialExtensionStates`
@@ -176,7 +196,7 @@
 # (anything else); RECORDED or NOT RECORDED (toolchainrecord), MARKED or UNMARKED (the record names a reader past the
 # seal, or none: genericreader, genericraw, headerproj). The test fails unless every case gives the outcome it
 # requires, and when it ran no case.
-sealed_cases="direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast extstatecastsrv extstatecases extstatecasesimpl extstateproj extstatematch elimforms elimctl unsafecast openprivatectl openviaplainctl openwrapctl extstatectl extstatewrapctl forgemod forgestate forgemodctl forgedeclcore forgesigcore forgeexport forgeaddentry forgescoped forgeexportctl forgeaddentryctl forgescopedctl forgehides forgehidesnote entriesunreg entriesreg openprivate@direct openprivatein@direct openviaplain@direct openwrap@direct openprivctl@direct privfield@direct privfieldctl@direct unfoldbody@direct unfoldctl@direct implby@direct implbyctl@direct extstateimpl@direct extstatewrap@direct extstatecast@direct extstatecastsrv@direct extstatecases@direct extstatecasesimpl@direct extstateproj@direct extstatematch@direct elimforms@direct elimctl@direct openprivatectl@direct openviaplainctl@direct openwrapctl@direct extstatectl@direct extstatewrapctl@direct forgemod@direct forgestate@direct forgemodctl@direct forgedeclcore@direct forgesigcore@direct forgeexport@direct forgeaddentry@direct forgescoped@direct forgehides@direct forgehidesnote@direct extstatecasesimpl@drop-getStateImpl+takeApart extstatecast@drop-stateArrays extstatecastsrv@drop-stateArrays extstateimpl@drop-getStateImpl+stateArrays extstatewrap@drop-getStateImpl+stateArrays extstatecases@drop-takeApart extstateproj@drop-takeApart extstatematch@drop-takeApart"
+sealed_cases="direct attributes wrapped inlined inlinedmodule chain dependency recording unrelated reflect evalconst macro elabcode toolchainrecord openprivate openprivatein externsym recordingkept mangled ownenvstate customext customdecl customextcore customdeclcore findname objdigesthdr specalias genericreader genericraw headerproj markpriv simpimportall levels openviaplain openwrap openprivctl privfield privfieldctl unfoldbody unfoldctl implby implbyctl extstateimpl extstatewrap extstatecast extstatecastsrv extstatecases extstatecasesimpl extstateproj extstatematch elimforms elimctl unsafecast openprivatectl openviaplainctl openwrapctl extstatectl extstatewrapctl forgemod forgestate forgemodctl forgedeclcore forgesigcore forgeexport forgeaddentry forgescoped forgeexportctl forgeaddentryctl forgescopedctl forgehides forgehidesnote entriesunreg entriesreg kindbuiltintag kindbuiltinadd kindtag kindmapfind kindmapcontains kindhastag kindparam kindenum kindhelperctl openprivate@direct openprivatein@direct openviaplain@direct openwrap@direct openprivctl@direct privfield@direct privfieldctl@direct unfoldbody@direct unfoldctl@direct implby@direct implbyctl@direct extstateimpl@direct extstatewrap@direct extstatecast@direct extstatecastsrv@direct extstatecases@direct extstatecasesimpl@direct extstateproj@direct extstatematch@direct elimforms@direct elimctl@direct openprivatectl@direct openviaplainctl@direct openwrapctl@direct extstatectl@direct extstatewrapctl@direct forgemod@direct forgestate@direct forgemodctl@direct forgedeclcore@direct forgesigcore@direct forgeexport@direct forgeaddentry@direct forgescoped@direct forgehides@direct forgehidesnote@direct extstatecasesimpl@drop-getStateImpl+takeApart extstatecast@drop-stateArrays extstatecastsrv@drop-stateArrays extstateimpl@drop-getStateImpl+stateArrays extstatewrap@drop-getStateImpl+stateArrays extstatecases@drop-takeApart extstateproj@drop-takeApart extstatematch@drop-takeApart"
 : "${SLICE:=1}" "${SLICES:=1}"
 if [ -z "${CASES:-}" ]; then
   CASES= i=0
@@ -193,7 +213,7 @@ rm -rf work && mkdir work && cd work
 required() {
   case "$1" in *@drop-*) echo GAP; return ;; esac
   case "${1%%@*}" in
-    unrelated|recordingkept|ownenvstate|openprivctl|privfieldctl|unfoldctl) echo KEPT ;;
+    unrelated|recordingkept|ownenvstate|openprivctl|privfieldctl|unfoldctl|kindhelperctl) echo KEPT ;;
     mangled) echo RESOLVES ;;
     levels) echo EVERY ;;
     toolchainrecord) echo RECORDED ;;
@@ -272,6 +292,55 @@ RECORDED_SIMP='((Lean.Meta.simpExtension.ext.toEnvExtension.getState env).import
 MYEXT='initialize T.myExt : SimplePersistentEnvExtension Name (Array Name) ←
   registerSimplePersistentEnvExtension { name := `T.myExt, addEntryFn := Array.push, addImportedFn := fun _ => #[] }'
 MYEXT_ADD='run_cmd Lean.modifyEnv (T.myExt.addEntry · `T.foo)'
+# kind_k CASE: K's registration of an extension of a precise reader's type, made without the toolchain's helper, whose
+# import callback puts every imported entry in its state (or, for kindhelperctl, a tag extension of the helper)
+kind_k() {
+  case "$1" in
+    kindtag) cat <<'EOF'
+initialize T.X : SimplePersistentEnvExtension Name NameSet ← registerSimplePersistentEnvExtension {
+  addEntryFn := NameSet.insert, addImportedFn := fun es => es.foldl (fun s a => a.foldl NameSet.insert s) {} }
+EOF
+      ;;
+    kindmapfind|kindmapcontains) cat <<'EOF'
+initialize T.X : MapDeclarationExtension Nat ← MapDeclarationExtension.mk <$> registerPersistentEnvExtension {
+  mkInitial := pure {}
+  addImportedFn := fun es => pure (es.foldl (fun m a => a.foldl (fun m (n, v) => m.insert n v) m) {})
+  addEntryFn := fun m (n, v) => m.insert n v
+  exportEntriesFn := fun m => m.toList.toArray }
+EOF
+      ;;
+    kindhastag) cat <<'EOF'
+initialize T.P : PersistentEnvExtension Name Name NameSet ← registerPersistentEnvExtension {
+  mkInitial := pure {}
+  addImportedFn := fun es => pure (es.foldl (fun s a => a.foldl NameSet.insert s) {})
+  addEntryFn := NameSet.insert
+  exportEntriesFn := fun s => s.toList.toArray }
+/-- A tag attribute on `T.P`. -/
+def T.tagAttr : TagAttribute := { attr := default, ext := T.P }
+EOF
+      ;;
+    kindparam) cat <<'EOF'
+initialize T.PP : PersistentEnvExtension (Name × Nat) (Name × Nat) (List Name × NameMap Nat) ←
+  registerPersistentEnvExtension {
+    mkInitial := pure ([], {})
+    addImportedFn := fun es => pure ([], es.foldl (fun m a => a.foldl (fun m (n, v) => m.insert n v) m) {})
+    addEntryFn := fun (l, m) (n, v) => (n :: l, m.insert n v)
+    exportEntriesFn := fun (_, m) => m.toList.toArray }
+EOF
+      ;;
+    kindenum) cat <<'EOF'
+initialize T.PE : PersistentEnvExtension (Name × Nat) (Name × Nat) (NameMap Nat) ← registerPersistentEnvExtension {
+  mkInitial := pure {}
+  addImportedFn := fun es => pure (es.foldl (fun m a => a.foldl (fun m (n, v) => m.insert n v) m) {})
+  addEntryFn := fun m (n, v) => m.insert n v
+  exportEntriesFn := fun m => m.toList.toArray }
+/-- Enum attributes on `T.PE`. -/
+def T.enumAttrs : EnumAttributes Nat := { attrs := [], ext := T.PE }
+EOF
+      ;;
+    kindhelperctl) printf 'initialize T.helperTags : TagDeclarationExtension ← mkTagDeclarationExtension\n' ;;
+  esac
+}
 # forgestate's copy of the simp extension's descriptor, made with its private constructor (`priv%`)
 FORGED="/-- A copy of the simp extension's descriptor with its name replaced, made with the private constructor. -/
 def T.forged :=
@@ -292,7 +361,15 @@ edit() {
       printf 'run_cmd Lean.modifyEnv fun env => Lean.PersistentEnvExtension.addEntry (T.myExt : Lean.PersistentEnvExtension _ _ _) env { (default : Lean.Compiler.LCNF.Decl .pure) with name := `T.m1, levelParams := [`u] }\n' \
         >> "$1/T/M.lean" ;;
     entriesunreg|entriesreg) printf 'run_cmd Lean.modifyEnv (T.myExt.addEntry · `T.bar)\n' >> "$1/T/M.lean" ;;
+    kindtag) printf 'run_cmd Lean.modifyEnv (T.X.addEntry · `T.foo)\n' >> "$1/T/M.lean" ;;
+    kindmapfind|kindmapcontains) printf 'run_cmd Lean.modifyEnv (T.X.addEntry · (`T.foo, 1))\n' >> "$1/T/M.lean" ;;
+    kindhastag) printf 'run_cmd Lean.modifyEnv (T.P.addEntry · `T.foo)\n' >> "$1/T/M.lean" ;;
+    kindparam) printf 'run_cmd Lean.modifyEnv (T.PP.addEntry · (`T.foo, 1))\n' >> "$1/T/M.lean" ;;
+    kindenum) printf 'run_cmd Lean.modifyEnv (T.PE.addEntry · (`T.foo, 1))\n' >> "$1/T/M.lean" ;;
+    kindhelperctl) printf 'run_cmd Lean.modifyEnv (T.helperTags.tag · `T.m1)\n' >> "$1/T/M.lean" ;;
     specalias) printf 'def T.use (x : Nat) : Nat := T.app (fun y => y + 1) x\n' >> "$1/T/M.lean" ;;
+    kindbuiltintag|kindbuiltinadd)
+      printf 'run_cmd Lean.modifyEnv (Lean.Server.codeActionProviderExt.addEntry · `T.foo)\n' >> "$1/T/M.lean" ;;
     # an entry and no constant, so that no record of M's names (`open private ... from` reads them all) sees the edit
     extstateimpl|extstatewrap|extstatecast|extstatecastsrv|extstatecases|extstatecasesimpl|extstateproj|extstatematch|\
       unsafecast|extstatectl|extstatewrapctl|forgemod|forgestate|forgemodctl|forgeexport|forgeaddentry|forgescoped|\
@@ -329,6 +406,10 @@ import Lean" ;; esac
     entriesreg)
       printf 'import Lean\nopen Lean\n%s\n' "$MYEXT" > "$1/T/X.lean"
       printf 'import T.X\n%s\ntheorem T.m1 : True := trivial\n' "$MYEXT_ADD" > "$1/T/M.lean" ;;
+    kindtag|kindmapfind|kindmapcontains|kindhastag|kindparam|kindenum|kindhelperctl)
+      { printf 'import Lean\nopen Lean\n'; kind_k "$2"; } > "$1/T/K.lean"
+      printf 'import T.K\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
+    kindbuiltintag|kindbuiltinadd) printf 'import Lean\ntheorem T.m1 : True := trivial\n' > "$1/T/M.lean" ;;
     specalias)
       printf 'theorem T.m1 : True := trivial\n@[specialize] def T.app (f : Nat → Nat) (x : Nat) : Nat := f (f x)\n' \
         > "$1/T/M.lean" ;;
@@ -640,6 +721,18 @@ def T.both (env : Environment) (i : Nat) : IO Nat := do
   let b ← IO.lazyPure fun _ => ((Lean.Meta.simpExtension.ext.toEnvExtension.getState env).importedEntriesRaw[i]!).size
   return a + b"
       count='(← T.both env i.toNat)' ;;
+    kindtag) imports=''; count='(if Lean.TagDeclarationExtension.isTagged T.X env `T.foo then 1 else 0)' ;;
+    kindmapfind) imports=''; count='(T.X.find? env `T.foo).getD 0' ;;
+    kindmapcontains) imports=''; count='(if T.X.contains env `T.foo then 1 else 0)' ;;
+    kindhastag) imports=''; count='(if T.tagAttr.hasTag env `T.foo then 1 else 0)' ;;
+    kindparam) imports=''; count='(Lean.ParametricAttribute.getParamFromExt? T.PP false env `T.foo).getD 0' ;;
+    kindenum) imports=''; count='(T.enumAttrs.getValue env `T.foo).getD 0' ;;
+    kindhelperctl) imports=''; count='(if T.helperTags.isTagged env `T.nope then 1 else 0)' ;;
+    kindbuiltintag)
+      imports=''; count='(if Lean.TagDeclarationExtension.isTagged Lean.Server.codeActionProviderExt env `T.foo then 1 else 0)' ;;
+    kindbuiltinadd)
+      imports=''
+      count='(Lean.Server.codeActionProviderExt.getEntries (Lean.TagDeclarationExtension.tag Lean.Server.codeActionProviderExt env `T.foo)).length' ;;
     entriesunreg|entriesreg)
       imports=''
       [ "$2" = entriesunreg ] && { header='module
