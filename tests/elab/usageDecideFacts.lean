@@ -239,3 +239,29 @@ def closureSite (recorded : ModuleUsage.Digest × Array ModuleUsage.Digest) : Op
 #guard foldClosureParts #[`Fix.A] (fun _ => some (d 50, partsNow)) !=
   foldClosureParts #[`Fix.B] (fun _ => some (d 50, partsNow))
 #guard foldClosureParts #[`Fix.A] (fun _ => some (d 50, #[d 1])) == none
+
+-- a read of a tree by key (LINUX-4034): `Fix.A` exports one entry of trie 0 of `x`, which the recorded query
+-- selects, and the record's parts are those of that entry with digest `d 30`
+def treeEntry (dg : ModuleUsage.Digest) : ModuleUsage.TreeEntry :=
+  { bucket := 0x701, path := #[0x701, 0x800], names := #[], digest := dg }
+def treeQs : ModuleUsage.TreeQueries := { trees := #[{ ext := `x, trie := 0, «strict» := #[#[0x701, 0x800]] }] }
+def treeImp (dg : ModuleUsage.Digest) : UsageImport :=
+  {impA with extMods := #[(`x, dg)], extTrees := #[{ ext := `x, kind := .strict, entries := #[treeEntry dg] }]}
+def treeRow : ModuleUsage.TreeRead :=
+  let p := ModuleUsage.treeReadParts (treeQs.indexFor `x) `x .strict 0
+    #[(`Fix.A, (treeImp (d 30)).toOwnReadDigests.toImportReadDigests)] #[]
+  { ext := `x, kind := .strict, trie := 0, whole := d 99, selection := p.selection, fixed := #[],
+    selected := p.selected, selParts := ModuleUsage.treePartsHex p.selParts,
+    visitParts := ModuleUsage.treePartsHex p.visitParts }
+def treeSite (now : ModuleUsage.Digest) : Option (Option Name × Option String × Option Nat) :=
+  match decidePure {factsOf #[] .closure with
+      view := fun m => if m == `Fix.A then some (treeImp now) else none
+      usage := .ok {usageOf #[] with readTrees := #[treeRow], treeQueries := treeQs}} with
+  | .compile s _ => some (s.module?, s.cause?, s.query?)
+  | .keep => none
+-- control: the entry unchanged keeps the module
+#guard treeSite (d 30) == none
+-- the entry's digest changed: its module, the selection part and the query that selects it
+#guard treeSite (d 31) == some (some `Fix.A, some "tree-selection", some 0)
+-- the entry's digest is now unvouched, which never keeps the read: its module, with a cause of its own
+#guard treeSite ModuleUsage.unvouchedDigest == some (some `Fix.A, some "tree-unvouched", some 0)
