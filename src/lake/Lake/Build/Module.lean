@@ -3281,61 +3281,6 @@ def missingImportOutputs (imports : NameMap ImportArtifacts) (readUsage : Bool) 
     if missing || missingPack then found := found.push (n, paths, missing, missingPack)
   return found
 
-mutual
-
-partial def Module.buildHeldLocally (mod : Module) (exts : Array String)
-    (selected? : Option ModuleOutputDescrs) : JobM Unit := do
-  if (← getNoBuild) then
-    modify ({· with wantsRebuild := true})
-    error s!"{mod.name}: the build service did not answer and --no-build forbids compiling its outputs"
-  let rebuilt ← promoteOnce (← moduleBuildState).heldBuilds mod.name do
-    let presetup ← (← mod.presetup.fetch).await
-    let start ← RemoteLogStart.now
-    let trace ← getTrace
-    let arts ← try
-      let presetupTrace ← match ← remoteSession? with
-        | some s => pure (s.mixTimeout presetup.trace)
-        | none => pure presetup.trace
-      setTrace presetupTrace
-      mod.clearOutputHashes
-      mod.buildLean presetup
-    finally
-      setTrace trace
-    recordRemoteLocal
-    if let some log := (← getLakeEnv).remoteExec?.bind (·.log?) then
-      writeLocalModuleLine (← getBuildContext).deferredModuleLines log mod.name.toString start
-    return .ok arts
-  let arts ← match rebuilt with
-    | .ok arts => pure arts
-    | .error (.failed msg) | .error (.unavailable _ msg) => error msg
-  if let some selected := selected? then
-    for ext in exts do
-      unless (selected.find? ext).map (·.hash) == (arts.find? ext).map (·.hash) do
-        error s!"{mod.name}: local compilation changed its .{ext}; run `lake build {mod.name}` again"
-
-/-- Ensures the setup's import outputs are readable. Cutoff readers also restore missing local usage packs. The scan
-of the whole import closure (`missingImportOutputs`) does not wait, so the loop below, which can wait, runs only over
-the imports it finds: in a continuation-passing job monad each iteration of a waiting loop nests deeper on the
-worker's stack, whose touched pages stay resident, and every importer runs this. -/
-partial def fetchImportOutputs (imports : NameMap ImportArtifacts) (readUsage := false) : JobM Unit := do
-  unless (← getLakeEnv).remoteExec?.isSome do return
-  for (n, paths, missing, missingPack) in ← missingImportOutputs imports readUsage do
-    let some imp ← findModule? n | continue
-    let promoted? ← (← moduleBuildState).promoted.atomically (m := BaseIO) (return (← get).find? n)
-    let arts ← promoted?.getDM ((← imp.elabArts.fetch).await)
-    if missing then
-      if let some record ← imp.serviceRecordOf? arts then
-        let exts := importOutputExts paths
-        unless (← imp.fetchRecordedOutputs? record exts (some arts.descrs) (some arts)) do
-          imp.buildHeldLocally exts (some arts.descrs)
-    -- The usage pack is made by Lake, not by the service. Look up the pack of the trace
-    -- that describes this import, without putting a path-named file in the artifact cache.
-    if missingPack && paths.olean? == some imp.oleanFile then
-      let trace ← readTraceFile imp.traceFile
-      if let .ok data := trace then
-        if trace.moduleOutputDescrs?.any (·.olean.hash == arts.olean.hash) then
-          imp.restoreMissingSidecars data.depHash arts.olean.hash (packOnly := true)
-
 /--
 The directory of the package's compiles in progress (`Module.buildLean`): each compile's own directory, and each
 module's publication lock (`Module.lockPublication`).
@@ -3400,6 +3345,61 @@ def publishFile (staged final : FilePath) : IO Unit := do
     removeFileIfExists final
     IO.FS.writeBinFile final bytes
     removeFileIfExists staged
+
+mutual
+
+partial def Module.buildHeldLocally (mod : Module) (exts : Array String)
+    (selected? : Option ModuleOutputDescrs) : JobM Unit := do
+  if (← getNoBuild) then
+    modify ({· with wantsRebuild := true})
+    error s!"{mod.name}: the build service did not answer and --no-build forbids compiling its outputs"
+  let rebuilt ← promoteOnce (← moduleBuildState).heldBuilds mod.name do
+    let presetup ← (← mod.presetup.fetch).await
+    let start ← RemoteLogStart.now
+    let trace ← getTrace
+    let arts ← try
+      let presetupTrace ← match ← remoteSession? with
+        | some s => pure (s.mixTimeout presetup.trace)
+        | none => pure presetup.trace
+      setTrace presetupTrace
+      mod.clearOutputHashes
+      mod.buildLean presetup
+    finally
+      setTrace trace
+    recordRemoteLocal
+    if let some log := (← getLakeEnv).remoteExec?.bind (·.log?) then
+      writeLocalModuleLine (← getBuildContext).deferredModuleLines log mod.name.toString start
+    return .ok arts
+  let arts ← match rebuilt with
+    | .ok arts => pure arts
+    | .error (.failed msg) | .error (.unavailable _ msg) => error msg
+  if let some selected := selected? then
+    for ext in exts do
+      unless (selected.find? ext).map (·.hash) == (arts.find? ext).map (·.hash) do
+        error s!"{mod.name}: local compilation changed its .{ext}; run `lake build {mod.name}` again"
+
+/-- Ensures the setup's import outputs are readable. Cutoff readers also restore missing local usage packs. The scan
+of the whole import closure (`missingImportOutputs`) does not wait, so the loop below, which can wait, runs only over
+the imports it finds: in a continuation-passing job monad each iteration of a waiting loop nests deeper on the
+worker's stack, whose touched pages stay resident, and every importer runs this. -/
+partial def fetchImportOutputs (imports : NameMap ImportArtifacts) (readUsage := false) : JobM Unit := do
+  unless (← getLakeEnv).remoteExec?.isSome do return
+  for (n, paths, missing, missingPack) in ← missingImportOutputs imports readUsage do
+    let some imp ← findModule? n | continue
+    let promoted? ← (← moduleBuildState).promoted.atomically (m := BaseIO) (return (← get).find? n)
+    let arts ← promoted?.getDM ((← imp.elabArts.fetch).await)
+    if missing then
+      if let some record ← imp.serviceRecordOf? arts then
+        let exts := importOutputExts paths
+        unless (← imp.fetchRecordedOutputs? record exts (some arts.descrs) (some arts)) do
+          imp.buildHeldLocally exts (some arts.descrs)
+    -- The usage pack is made by Lake, not by the service. Look up the pack of the trace
+    -- that describes this import, without putting a path-named file in the artifact cache.
+    if missingPack && paths.olean? == some imp.oleanFile then
+      let trace ← readTraceFile imp.traceFile
+      if let .ok data := trace then
+        if trace.moduleOutputDescrs?.any (·.olean.hash == arts.olean.hash) then
+          imp.restoreMissingSidecars data.depHash arts.olean.hash (packOnly := true)
 
 /--
 Compiles the module. `setup?` is its `ModuleSetup` if the caller already computed it
