@@ -1458,7 +1458,8 @@ CGROUP_CPU_MAX = Path('/sys/fs/cgroup/cpu.max')
 def build_jobs():
     """How many commands a phase's Lake runs at once (LEAN_NUM_THREADS, which Lake.buildSlotCount and Lean's task pool
     read): the container's CPU limit (CGROUP_CPU_MAX, rounded up), else the processors this process may use. Lake's
-    own default is the node's processors, so under a lower limit each module's seconds would count its wait for a CPU."""
+    own default is the node's processors, so under a lower limit each module's seconds would count its wait for a
+    CPU."""
     with contextlib.suppress(OSError, ValueError):
         quota, period = CGROUP_CPU_MAX.read_text().split()[:2]
         if quota != 'max' and int(period) > 0 and int(quota) > 0:
@@ -1848,6 +1849,9 @@ def phase_identity(args, phase):
     else:
         identity['patch'] = args.patch_id or 'none'
     identity['phase'] = phase
+    if phase != 'seconds':
+        # a phase stored at another job count is built again, not reused beside this Job's phases
+        identity['build_jobs'] = build_jobs()['jobs']
     if phase.startswith('fresh-hb'):
         identity.update(heartbeats=HB_FORMAT, heartbeats_cap=args.heartbeats_cap)
     return identity
@@ -1906,6 +1910,18 @@ def same_machine(store, base_rel, phase, machine):
                       f'ran on {first.get("type")}, {first.get("cpu_model")}: resubmit it')
 
 
+def same_jobs(store, base_rel, phase, jobs):
+    """Refuses a phase, before it builds, whose Lake would run another number of commands at once than the run's stored
+    base phase did, or beside a base that recorded none: the run's seconds come from builds at one job count."""
+    data = store.read_bytes(f'{base_rel}/result.json')
+    if data is None:
+        return
+    first = (json.loads(data).get('build_jobs') or {}).get('jobs')
+    if first != jobs:
+        raise Refusal(f'{phase}: this Job runs Lake with {jobs} commands at once, and the run\'s base phase ran it '
+                      f'with {first if first is not None else "an unrecorded count"}: build the base again')
+
+
 def run_phase(args, store, sources, kind, keys_off=(), force=False):
     if kind == 'arm':
         phase = arm_phase(keys_off)
@@ -1920,7 +1936,9 @@ def run_phase(args, store, sources, kind, keys_off=(), force=False):
         return 0
     machine = machine_info()
     if kind in ('fresh', 'arm'):
-        same_machine(store, phase_rel(phase_identity(args, 'base')), phase, machine)
+        base_rel = phase_rel(phase_identity(args, 'base'))
+        same_machine(store, base_rel, phase, machine)
+        same_jobs(store, base_rel, phase, identity['build_jobs'])
     stamp(f'{phase}: start')
     work = Path(args.work).resolve()
     out = work / 'phases' / phase
@@ -2254,6 +2272,12 @@ def analyze_run(run, phases, hb_value, hb_named, out_named, read_whole, stand_in
     else:
         R['machine'] = UNKNOWN
         unknown.append(f'{run}: its phases ran on machines {sorted(map(str, kinds))}')
+    # the overhead pair's count is checked as a pair (overhead)
+    jobs = {p.name: (p.result.get('build_jobs') or {}).get('jobs') for p in phases.values()
+            if p.name != 'seconds' and not p.name.startswith('overhead-')}
+    R['build_jobs'] = jobs
+    if jobs and (None in jobs.values() or len(set(jobs.values())) > 1):
+        unknown.append(f'{run}: its phases ran Lake with {jobs} commands at once, not one recorded count')
     fresh_names = sorted(p for p in phases if p == 'fresh' or p.startswith('fresh-hb'))
     if hb_value:
         fresh_name = fresh_phase(hb_value)
@@ -2380,6 +2404,11 @@ def overhead(run, phases, stand_in, unknown):
     if phases['overhead-before'].identity.get('pair') != phases['overhead-head'].identity.get('toolchain_sha256'):
         unknown.append(f'{run}: overhead-before was not built as the pair of this overhead-head')
         return UNKNOWN
+    jobs = [(phases[n].result.get('build_jobs') or {}).get('jobs') for n in names]
+    if None in jobs or jobs[0] != jobs[1]:
+        unknown.append(f'{run}: the overhead pair ran Lake with {jobs[0]} and {jobs[1]} commands at once, not one '
+                       'recorded count')
+        return UNKNOWN
     before, head = (sum(ms for ms, _ in read_module_times(phases[n].text('module-times.tsv') or '').values()) / 1000
                     for n in names)
     if not before:
@@ -2387,7 +2416,7 @@ def overhead(run, phases, stand_in, unknown):
         return UNKNOWN
     ratio = round(head / before, 4)
     return {'before_seconds': round(before, 3), 'head_seconds': round(head, 3), 'ratio': ratio,
-            'within_1_05': ratio <= 1.05,
+            'within_1_05': ratio <= 1.05, 'build_jobs': jobs[0],
             'before_toolchain': {**phases['overhead-before'].result.get('toolchain', {}), 'stand_in_for': stand_in}}
 
 

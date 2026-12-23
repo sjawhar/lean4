@@ -226,7 +226,7 @@ class Store:
         return top / tc / patch / targets / phase
 
     def phase(self, run, phase, records=None, times=None, outputs=None, seconds=None, heartbeats=None,
-              machine=MACHINE, status='ok', base=BASE, head=HEAD, tc=TC, patch='none', pair=TC, **extra):
+              machine=MACHINE, status='ok', base=BASE, head=HEAD, tc=TC, patch='none', pair=TC, jobs=48, **extra):
         d = self.dir(run, phase, base, head, tc, patch, pair=pair)
         d.mkdir(parents=True)
         if records is not None:
@@ -245,6 +245,9 @@ class Store:
             identity['pair'] = pair
         else:
             identity['patch'] = patch
+        if phase != 'seconds' and jobs is not None:
+            identity['build_jobs'] = jobs
+            extra = {'build_jobs': {'jobs': jobs, 'from': 'cpu.max'}, **extra}
         result = {'identity': identity, 'status': status, 'exit_code': 0 if status == 'ok' else 1,
                   'start': '2026-12-21T00:00:00Z', 'end': '2026-12-21T00:01:00Z', 'machine': machine,
                   'lean_githash': 'cfbdaa8443d1fb9b103c4b7a4aefc4247a8ef840',
@@ -948,7 +951,7 @@ class ReportTest(Case):
         code, report = self.report('--before-stand-in', "LINUX-2693's speed release")
         self.assertEqual(code, 0, self.output)
         self.assertEqual(report['runs']['R1']['overhead'], {
-            'before_seconds': 1.0, 'head_seconds': 1.04, 'ratio': 1.04, 'within_1_05': True,
+            'before_seconds': 1.0, 'head_seconds': 1.04, 'ratio': 1.04, 'within_1_05': True, 'build_jobs': 48,
             'before_toolchain': {'url': 'gs://bucket/tc.tar.zst', 'sha256': 'a' * 64,
                                  'stand_in_for': "LINUX-2693's speed release"}})
         # an overhead-before built as the pair of another head toolchain
@@ -959,6 +962,28 @@ class ReportTest(Case):
         code, report = self.report(works=[other.root])
         self.assertEqual((code, report['runs']['R1']['overhead']), (3, 'UNKNOWN'), self.output)
         self.assertIn('R1: overhead-before was not built as the pair of this overhead-head', report['unknown'])
+        # a before side stored at 64 commands at once beside a head at 48, or one that recorded no count
+        for jobs in (64, None):
+            with self.subTest(before_jobs=jobs):
+                store = Store(self.tmp / f'jobs-{jobs}')
+                capture_store(store)
+                store.phase('R1', 'overhead-before', times={'Seed': (600, [])}, tc='a' * 64, jobs=jobs)
+                store.phase('R1', 'overhead-head', times={'Seed': (640, [])})
+                code, report = self.report(works=[store.root])
+                self.assertEqual((code, report['runs']['R1']['overhead']), (3, 'UNKNOWN'), self.output)
+                self.assertIn(f'R1: the overhead pair ran Lake with {jobs} and 48 commands at once, not one recorded '
+                              'count', report['unknown'])
+
+    def test_a_run_whose_phases_ran_lake_at_two_job_counts_is_unknown(self):
+        capture_store(self.store)
+        arm = self.store.dir('R1', 'arm-all') / 'result.json'
+        result = json.loads(arm.read_text())
+        result['build_jobs']['jobs'] = 64
+        arm.write_text(json.dumps(result))
+        code, report = self.report()
+        self.assertEqual(code, 3, self.output)
+        self.assertEqual(report['runs']['R1']['build_jobs'], {'base': 48, 'fresh': 48, 'arm-all': 64})
+        self.assertTrue(any(u.startswith('R1: its phases ran Lake with') for u in report['unknown']), report['unknown'])
 
     def heartbeat_store(self, heartbeats, store=None):
         """The captured run with its fresh phase stored as `fresh-hb200`, holding `heartbeats` as heartbeats.json."""
@@ -1281,6 +1306,18 @@ class PhaseTest(Case):
         self.assertIn("sets LEAN_NUM_THREADS to '64', not the harness's 48", self.output)
         self.assertEqual(self.lake.calls, [])
 
+    def test_an_arm_beside_a_base_built_at_another_job_count_is_refused_and_the_base_built_again(self):
+        self.cpu_max.write_text('6400000 100000\n')
+        self.assertEqual(self.main(*self.args('run', '--phases', 'base')), 0, self.output)
+        self.cpu_max.write_text('4750000 100000\n')
+        self.assertEqual(self.main(*self.args('run', '--phases', 'arm:simp')), 2)
+        self.assertIn('arm-simp: this Job runs Lake with 48 commands at once, and the run\'s base phase ran it with 64',
+                      self.output)
+        self.assertEqual(len(self.lake.calls), 1)
+        # the stored base's identity holds 64, so a run that lists it builds it again before the arm
+        self.assertEqual(self.main(*self.args('run', '--phases', 'base,arm:simp')), 0, self.output)
+        self.assertEqual([call['env']['LEAN_NUM_THREADS'] for call in self.lake.calls], ['64', '48', '48'])
+
     def test_run_builds_each_phase_once_and_a_second_run_skips_every_stored_phase(self):
         whatran = FIXTURES / 'whatran-50037287061-cut.jsonl'
         argv = self.args('run', '--phases', 'base,fresh,seconds,arm:', '--whatran', whatran)
@@ -1310,7 +1347,7 @@ class PhaseTest(Case):
         self.assertEqual(result['build_jobs'], {'jobs': 48, 'from': 'cpu.max'})
         self.assertEqual(result['identity'], {'role': 'implementer', 'run': 'R1', 'base': BASE, 'head': HEAD,
                                               'toolchain_sha256': self.tc_sha, 'patch': 'none',
-                                              'targets_digest': TARGETS_DIGEST, 'phase': 'arm-all'})
+                                              'targets_digest': TARGETS_DIGEST, 'phase': 'arm-all', 'build_jobs': 48})
         self.assertEqual(self.main(*argv), 0, self.output)
         self.assertEqual(len(self.lake.calls), 3)
         code, report = self.report()
