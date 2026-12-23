@@ -1466,16 +1466,17 @@ partial def walkFiles (dir : FilePath) (skip : String → Bool) (acc : Array Fil
     | _ => pure ()
   return acc
 
-/-- The digest a snapshot gives the file at `p`: of its bytes, or, for a trace Lake writes for its own targets
-(`owned`, `Owners.traces`) that is JSON with a `log` field, of that field, the messages of the build that wrote it. -/
-def snapDigest (p : FilePath) (owned := false) : IO String := do
+/-- The digest a snapshot gives the file at `p`, and whether it is of a message log: of its bytes, or, for a trace Lake
+writes for its own targets (`owned`, `Owners.traces`) that is JSON with a `log` field, of that field, the messages of
+the build that wrote it. A trace that is not such JSON is digested by its bytes, and its digest is not of a log. -/
+def snapDigest (p : FilePath) (owned := false) : IO (String × Bool) := do
   let bytes ← IO.FS.readBinFile p
   if owned then
     if let some text := String.fromUTF8? bytes then
       if let .ok j := Json.parse text then
         if let .ok log := j.getObjVal? "log" then
-          return fileDigestOf log.compress.toUTF8
-  return fileDigestOf bytes
+          return (fileDigestOf log.compress.toUTF8, true)
+  return (fileDigestOf bytes, false)
 
 /-- The SHA-256 digests, in lowercase hex, of `paths`, from one run of `sha256sum`, or `none` when it does not run or
 its output is not one digest per path. A digest line of a path with a backslash or a newline starts with `\`. -/
@@ -1520,23 +1521,35 @@ def sha256sumFiles (paths : Array FilePath) : IO (Option (Array String)) := do
 /-- Every file of a workspace but in `.git` and `.jj` directories, by its canonical path (`canonPath`: `root` must be
 canonical, and the walk follows no link), with its digest: a trace of `traces` (`Owners.traces`) by its log
 (`snapDigest`), every other file by its bytes, read by `sha256sumFiles`, or by `snapDigest` when `sha256sum` does not
-run. Each snapshot reads every file again in full. -/
-abbrev Snapshot := Std.HashMap String String
+run; and the traces whose digest is of a message log. Each snapshot reads every file again in full. -/
+structure Snapshot where
+  digests : Std.HashMap String String := {}
+  /-- The traces whose digest is of their `log` field, the trace read as JSON (`snapDigest`): only a difference of
+  such a trace in both snapshots is one of the messages alone. -/
+  logs : Std.HashSet String := {}
+
+def Snapshot.size (s : Snapshot) : Nat := s.digests.size
+
+def Snapshot.contains (s : Snapshot) (p : String) : Bool := s.digests.contains p
 
 def snapshotTree (root : FilePath) (traces : Std.HashSet String) : IO Snapshot := do
   let (owned, others) := (← walkFiles root (fun n => n == ".git" || n == ".jj")).partition
     (traces.contains <| normPath ·)
-  let mut snap : Snapshot := {}
+  let mut digests : Std.HashMap String String := {}
+  let mut logs : Std.HashSet String := {}
   for p in owned do
-    snap := snap.insert (normPath p) (← snapDigest p (owned := true))
+    let (d, isLog) ← snapDigest p (owned := true)
+    digests := digests.insert (normPath p) d
+    if isLog then logs := logs.insert (normPath p)
   match ← sha256sumFiles others with
-  | some ds => for (p, d) in others.zip ds do snap := snap.insert (normPath p) d
-  | none => for p in others do snap := snap.insert (normPath p) (← snapDigest p)
-  return snap
+  | some ds => for (p, d) in others.zip ds do digests := digests.insert (normPath p) d
+  | none => for p in others do digests := digests.insert (normPath p) (← snapDigest p).1
+  return { digests, logs }
 
 /-- The digest of a snapshot: of its paths, sorted, each with its digest, one per line. -/
 def treeDigest (s : Snapshot) : String :=
-  fileDigestOf ((s.toArray.qsort (·.1 < ·.1)).foldl (fun acc (p, d) => acc ++ p ++ " " ++ d ++ "\n") "").toUTF8
+  fileDigestOf <| ((s.digests.toArray.qsort (·.1 < ·.1)).foldl (fun acc (p, d) => acc ++ p ++ " " ++ d ++ "\n")
+    "").toUTF8
 
 /-- The files of the workspace that a module of the build graph owns, by canonical path (`canonPath`), with the module,
 the kind of the file and its rule (`moduleFiles`), and each module's files by kind; the files `verify` never compares,
@@ -1575,8 +1588,11 @@ def Owners.of (canon : FilePath → IO String) (ws : Workspace) (mods : Array Mo
     skipped := skipped.insert (← canon (ws.lakeDir / f))
   return { files, byModule, skipped, traces }
 
-/-- The differences between two snapshots: each module whose files differ, with their kinds (`missing` for an
-`.olean` of the first that the second lacks), and each other file that differs, by its path in the workspace. -/
+/-- The differences between two snapshots: each module whose files differ, with the kinds of those files (`missing` for
+an `.olean` of the first that the second lacks; `log` for a trace whose digest is of its message log in both snapshots,
+so that only the messages differ; `trace` for a trace missing from either, or not read as JSON with a `log` in either,
+whose difference is not known to be of the messages), and each other file that differs, by its path in the
+workspace. -/
 structure Diff where
   modules : Array (Name × Array String) := #[]
   files : Array String := #[]
@@ -1593,15 +1609,15 @@ are those whose source the edit changed, and `sameHeader m k` compares a `header
 def diffSnapshots (a b : Snapshot) (o : Owners) (root : String) (edited : Array Name)
     (ignore : Std.HashSet String) (sameHeader : Name → String → IO Bool) : IO Diff := do
   let mut paths : Array String := #[]
-  for (p, _) in a do paths := paths.push p
-  for (p, _) in b do unless a.contains p do paths := paths.push p
+  for (p, _) in a.digests do paths := paths.push p
+  for (p, _) in b.digests do unless a.contains p do paths := paths.push p
   let mut mods : Std.HashMap Name (Array String) := {}
   let mut order : Array Name := #[]
   let mut files : Array String := #[]
   for p in paths.qsort (· < ·) do
     if ignore.contains p || o.skipped.contains p then continue
-    let da := a[p]?
-    let db := b[p]?
+    let da := a.digests[p]?
+    let db := b.digests[p]?
     if da == db then continue
     match o.files[p]? with
     | some (m, k, rule) =>
@@ -1613,18 +1629,20 @@ def diffSnapshots (a b : Snapshot) (o : Owners) (root : String) (edited : Array 
         | .raw => pure true
       if counts then
         unless mods.contains m do order := order.push m
-        mods := mods.insert m (((mods[m]?).getD #[]).push (if k == "olean" && db.isNone then "missing" else k))
+        let label := if k == "olean" && db.isNone then "missing"
+          else if k == "log" && !(a.logs.contains p && b.logs.contains p) then "trace" else k
+        mods := mods.insert m (((mods[m]?).getD #[]).push label)
     | none =>
       unless p.endsWith ".hash" && o.files.contains (p.take (p.length - 5)).copy do
         files := files.push (relTo root p)
-  let kinds := #["missing", "olean", "ilean", "c", "olean.private", "olean.server", "ir", "ir.sig", "log", "usage",
-    "resolved", "usekey", "usepack", "c.o.export", "c.o.noexport", "bc", "bc.o", "dynlib"]
+  let kinds := #["missing", "olean", "ilean", "c", "olean.private", "olean.server", "ir", "ir.sig", "log", "trace",
+    "usage", "resolved", "usekey", "usepack", "c.o.export", "c.o.noexport", "bc", "bc.o", "dynlib"]
   let rank (k : String) : Nat := (kinds.findIdx? (· == k)).getD kinds.size
   return { modules := order.map (fun m => (m, ((mods[m]?).getD #[]).qsort fun x y => rank x < rank y)), files }
 
 /-- The files of module `m` in snapshot `s` but those its rule skips, by kind, with their digests. -/
 def outputsIn (s : Snapshot) (o : Owners) (m : Name) : Array (String × String) :=
-  ((o.byModule[m]?).getD #[]).filterMap fun (k, p, r) => if r == .skip then none else (s[p]?).map (k, ·)
+  ((o.byModule[m]?).getD #[]).filterMap fun (k, p, r) => if r == .skip then none else (s.digests[p]?).map (k, ·)
 
 /-- The variables of this process's environment, sorted by name, each with the bytes of its value: from
 `/proc/self/environ`, or else from `env -0`. -/
@@ -1905,6 +1923,8 @@ def sameButHeader (mod : Name) (k : String) (a b tmp : FilePath) : IO Bool := do
 `tried` is the group of candidates the round adds to those already verified together. -/
 structure Round where
   kind : String
+  /-- The pass the round is in: 1, and one more after each restored build that made verified proposals invalid. -/
+  pass : Nat := 1
   edited : Array Name
   tried : Array Name
   /-- The exit codes of the round's two builds. -/
@@ -1918,6 +1938,9 @@ structure Round where
   differ : Array (Name × Array String × Array Name) := #[]
   /-- Each other file that differs from the baseline, and the proposals it blamed. -/
   differFiles : Array (String × Array Name) := #[]
+  /-- Each module outside the round's cone whose outputs that differ from the baseline were all seen to differ between
+  two builds of the same sources before, or the part of them that was: not compared. -/
+  excepted : Array (Name × Array String) := #[]
   dropped : Array Name := #[]
   /-- Whether nothing named a candidate for what differs, so the group was split in halves. -/
   split : Bool := false
@@ -1927,7 +1950,7 @@ structure Round where
 def outputsJson (ds : Array (String × String)) : Json := Json.mkObj (ds.toList.map fun (k, d) => (k, .str d))
 
 def Round.json (r : Round) : Json := Json.mkObj [
-  ("kind", .str r.kind), ("edited", namesJson r.edited), ("tried", namesJson r.tried),
+  ("kind", .str r.kind), ("pass", toJson r.pass), ("edited", namesJson r.edited), ("tried", namesJson r.tried),
   ("build", toJson r.builds.1.toNat),
   ("repeat", toJson r.builds.2.toNat), ("nondeterministic", .arr r.repeatDiff.json),
   ("invalid", namesJson r.invalid),
@@ -1935,6 +1958,8 @@ def Round.json (r : Round) : Json := Json.mkObj [
   ("differ", .arr <| r.differ.map (fun (m, ks, b) =>
       Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("blamed", namesJson b)]) ++
     r.differFiles.map fun (p, b) => Json.mkObj [("path", .str p), ("blamed", namesJson b)]),
+  ("excepted", .arr <| r.excepted.map fun (m, ks) =>
+    Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str))]),
   ("dropped", namesJson r.dropped), ("split", toJson r.split),
   ("ms", Json.mkObj [("build", toJson r.ms.1), ("snapshot", toJson r.ms.2)])]
 
@@ -3138,7 +3163,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   -- Every edited source as the snapshot after a build reads it must be what `verify` wrote before that build
   let checkSources (snap : Snapshot) (expected : Std.HashMap Name ByteArray) : IO Unit := do
     for (m, bytes) in expected do
-      let d := (snap[canonSrc m]?).getD "absent"
+      let d := (snap.digests[canonSrc m]?).getD "absent"
       unless d == fileDigestOf bytes do
         throw <| IO.userError s!"the source {canonSrc m} after the build is not the edit `verify` wrote to it: it \
           reads {d}, the edit is {fileDigestOf bytes}"
@@ -3190,9 +3215,10 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   for (e, reason) in scopeOut.toArray ++ sourceOut.toArray do
     plainState := markAll plainState #[e] "unverified" reason
     replState := markAll replState #[e] "unverified" reason
-  -- What differed between two builds of the same sources, where
+  -- What differed between two builds of the same sources, where; each module's outputs that differed, by kind
+  -- (`Diff`), which later comparisons except, and each other file
   let mut nondet : Array Json := #[]
-  let mut nondetModules : Std.HashSet Name := {}
+  let mut nondetOutputs : Std.HashSet (Name × String) := {}
   let mut nondetFiles : Std.HashSet String := {}
   let mut detBuild : UInt32 := 0
   let mut baseJson := Json.null
@@ -3259,7 +3285,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     for (m, ks) in d0.modules do
       nondet := nondet.push <| Json.mkObj
         [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str "baseline")]
-      nondetModules := nondetModules.insert m
+      for k in ks do nondetOutputs := nondetOutputs.insert (m, k)
       let reason := s!"the outputs of {m} differ between two builds of the same sources \
         ({", ".intercalate ks.toList})"
       plainState := markAll plainState (holding m editedAll) "invalid" reason
@@ -3272,7 +3298,8 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       replState := markAll replState editedAll "invalid" reason
     -- Rounds: the plain removals first, then the replacements on top of those that hold. Each phase keeps the
     -- candidates verified together so far (`accepted`) and a queue of groups still to try; a round tries `accepted`
-    -- and the queue's first group
+    -- and the queue's first group. A pass is the rounds and then the restored build; a restored build that makes a
+    -- verified proposal invalid starts another pass of the others (step 10)
     let mut plainAccepted : Array Name := #[]
     let mut kind := "removals"
     let mut accepted : Array Name := #[]
@@ -3280,180 +3307,222 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     let firstPlain := (rows.filter fun r =>
       (!r.remove.isEmpty || a.plant? == some r.name) && !plainState.contains r.name).map (·.name)
     unless firstPlain.isEmpty do queue := #[firstPlain]
+    let mut pass := 1
+    let mut snap3 : Snapshot := {}
     repeat
-      if queue.isEmpty then
-        if kind == "removals" then
-          plainAccepted := accepted
-          kind := "replacements"
-          accepted := #[]
-          let firstRepl := (rows.filter fun r =>
-            r.replace.isSome && !plainState.contains r.name && !replState.contains r.name).map (·.name)
-          unless firstRepl.isEmpty do queue := #[firstRepl]
+      let roundsBefore := rounds.size
+      repeat
+        if queue.isEmpty then
+          if kind == "removals" then
+            plainAccepted := accepted
+            kind := "replacements"
+            accepted := #[]
+            let firstRepl := (rows.filter fun r =>
+              r.replace.isSome && !plainState.contains r.name && !replState.contains r.name).map (·.name)
+            unless firstRepl.isEmpty do queue := #[firstRepl]
+            continue
+          else break
+        -- The round cap: every candidate no round decided is `unverified`, the replacements not tried among them
+        if let some cap := a.maxRounds? then
+          if rounds.size ≥ cap then
+            let reason := s!"the round cap (--max-rounds {cap}) was reached before a round decided it"
+            let left := queue.foldl (· ++ ·) #[]
+            if kind == "removals" then
+              plainState := markAll plainState left "unverified" reason
+              let replLeft := (rows.filter fun r => r.replace.isSome).map (·.name)
+              replState := markAll replState replLeft "unverified" reason
+            else
+              replState := markAll replState left "unverified" reason
+            progress s!"round cap {cap} reached: {left.size} candidates unverified"
+            break
+        let group := queue[0]!
+        let (plainNow, replNow) :=
+          if kind == "removals" then (accepted ++ group, #[]) else (plainAccepted, accepted ++ group)
+        let wrote ← writeSources plainNow replNow
+        let editedNow := plainNow ++ replNow.filter (!plainNow.contains ·)
+        let coneNow := coneOf editedNow
+        let n := rounds.size + 1
+        mon.stage s!"round {n} build 1"
+        let (rc, bt) ← timed build
+        checkEnv baseEnvs s!"round {n}"
+        mon.stage s!"round {n} snapshot 1"
+        let (snap, st) ← timed (snapshotTree rootDir owners.traces)
+        checkSources snap wrote
+        mon.stage s!"round {n} build 2"
+        let (rcR, btR) ← timed build
+        checkEnv baseEnvs s!"round {n}'s second build"
+        mon.stage s!"round {n} snapshot 2"
+        let (snapR, stR) ← timed (snapshotTree rootDir owners.traces)
+        checkSources snapR wrote
+        let ms := (#[bt, btR], #[st, stR])
+        progress s!"round {n} ({kind}): {group.size} tried, {editedNow.size} edited, cone {coneNow.size} modules: \
+          builds exit {rc}/{rcR} in {bt}/{btR} ms; snapshots in {st}/{stR} ms"
+        let dR ← diffSnapshots snap snapR owners root #[] {} noHeader
+        if rc != rcR || !dR.isEmpty then
+          -- The round's two builds differ: nothing it compares means anything. The group's candidates whose cone
+          -- holds what differs are invalid (the whole group, when the exits differ, when a file no module owns
+          -- differs, or when no candidate's cone holds what differs), and the group is tried again without them
+          let mut why : Std.HashMap Name String := {}
+          if rc != rcR then
+            if detBuild == 0 then detBuild := if rcR != 0 then rcR else rc
+            for r in group do
+              unless why.contains r do
+                why := why.insert r s!"round {n}: its two builds exit {rc} and {rcR}"
+          for (m, ks) in dR.modules do
+            nondet := nondet.push <| Json.mkObj
+              [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str s!"round {n}")]
+            for k in ks do nondetOutputs := nondetOutputs.insert (m, k)
+            for r in holding m group do
+              unless why.contains r do
+                why := why.insert r s!"round {n}: the outputs of {m} differ between two builds of the same \
+                  sources ({", ".intercalate ks.toList})"
+          for p in dR.files do
+            nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str s!"round {n}")]
+            nondetFiles := nondetFiles.insert p
+            for r in group do
+              unless why.contains r do
+                why := why.insert r s!"round {n}: the file {p} differs between two builds of the same sources"
+          if why.isEmpty then
+            for r in group do why := why.insert r s!"round {n}: its two builds differ outside its candidates' cones"
+          let inv := group.filter why.contains
+          for r in inv do
+            let reason := (why[r]?).getD ""
+            if kind == "removals" then
+              plainState := markAll plainState #[r] "invalid" reason
+              replState := markAll replState #[r] "invalid" reason
+            else
+              replState := markAll replState #[r] "invalid" reason
+          let rest := group.filter (!inv.contains ·)
+          queue := if rest.isEmpty then queue.extract 1 queue.size else queue.set! 0 rest
+          progress s!"round {n}: {inv.size} invalid, as its two builds differ"
+          rounds := rounds.push
+            { kind := kind, pass := pass, edited := editedNow, tried := group, builds := (rc, rcR), repeatDiff := dR,
+              invalid := inv, ms := ms }
           continue
-        else break
-      -- The round cap: every candidate no round decided is `unverified`, the replacements not tried among them
-      if let some cap := a.maxRounds? then
-        if rounds.size ≥ cap then
-          let reason := s!"the round cap (--max-rounds {cap}) was reached before a round decided it"
-          let left := queue.foldl (· ++ ·) #[]
+        let dAll ← diffSnapshots base snap owners root editedNow ignore sameHeader
+        -- An output already seen to differ between two builds of the same sources, of a module no edited source
+        -- reaches (outside the round's cone), says nothing of the round's edits: it is excepted, and recorded so
+        let noDiff : Array (Name × Array String) := #[]
+        let (excepted, kept) := dAll.modules.foldl (init := (noDiff, noDiff)) fun (ex, kp) (m, ks) =>
+          if coneNow.contains m then (ex, kp.push (m, ks)) else
+            let (seen, fresh) := ks.partition fun k => nondetOutputs.contains (m, k)
+            (if seen.isEmpty then ex else ex.push (m, seen), if fresh.isEmpty then kp else kp.push (m, fresh))
+        let d := { dAll with modules := kept }
+        let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m =>
+          let o := outputsIn snap owners m.name
+          if o.isEmpty then none else some (m.name, o)
+        if let some p := a.plant? then
+          if plantSeen.isNone && kind == "removals" && group.contains p then
+            plantSeen := some (((d.modules.find? (·.1 == p)).map (·.2)).getD #[])
+        if rc == 0 && d.isEmpty then
+          lastPass := wrote
+          accepted := accepted ++ group
+          queue := queue.extract 1 queue.size
+          progress s!"round {n}: passed"
+          rounds := rounds.push
+            { kind := kind, pass := pass, edited := editedNow, tried := group, builds := (rc, rcR), built := built,
+              excepted := excepted, ms := ms }
+          continue
+        -- The modules of the build graph that differ blame the group's candidates of their closure (`blame`); what
+        -- no candidate is named for (a file no module owns, a module outside the graph, a failed build with nothing
+        -- that differs) splits the group in halves, each tried on its own, down to a single candidate, which it drops
+        let blamed := blame d.modules group
+        let mut drop := blamed.foldl (init := #[]) fun acc (_, _, bs) => bs.foldl (init := acc) fun acc b =>
+          if acc.contains b then acc else acc.push b
+        let blamedFiles := d.files.map (·, if drop.isEmpty then group else #[])
+        let mut split := false
+        if drop.isEmpty then
+          if group.size == 1 then drop := group
+          else split := true
+        for x in drop do
+          let reason := match blamed.find? fun (_, _, bs) => bs.contains x with
+            | some (m, ks, _) => s!"round {n}: the outputs of {m} differ ({", ".intercalate ks.toList})"
+            | none => match d.files[0]?, d.modules[0]? with
+              | some p, _ => s!"round {n}: the file {p} differs"
+              | none, some (m, ks) => s!"round {n}: the outputs of {m} differ ({", ".intercalate ks.toList})"
+              | none, none => s!"round {n}: the build failed (exit {rc}) with nothing that differs"
           if kind == "removals" then
-            plainState := markAll plainState left "unverified" reason
-            let replLeft := (rows.filter fun r => r.replace.isSome).map (·.name)
-            replState := markAll replState replLeft "unverified" reason
+            plainState := markAll plainState #[x] "dropped" reason
+            replState := markAll replState #[x] "dropped" reason
           else
-            replState := markAll replState left "unverified" reason
-          progress s!"round cap {cap} reached: {left.size} candidates unverified"
-          break
-      let group := queue[0]!
-      let (plainNow, replNow) :=
-        if kind == "removals" then (accepted ++ group, #[]) else (plainAccepted, accepted ++ group)
-      let wrote ← writeSources plainNow replNow
-      let editedNow := plainNow ++ replNow.filter (!plainNow.contains ·)
-      let coneNow := coneOf editedNow
-      let n := rounds.size + 1
-      mon.stage s!"round {n} build 1"
-      let (rc, bt) ← timed build
-      checkEnv baseEnvs s!"round {n}"
-      mon.stage s!"round {n} snapshot 1"
-      let (snap, st) ← timed (snapshotTree rootDir owners.traces)
-      checkSources snap wrote
-      mon.stage s!"round {n} build 2"
-      let (rcR, btR) ← timed build
-      checkEnv baseEnvs s!"round {n}'s second build"
-      mon.stage s!"round {n} snapshot 2"
-      let (snapR, stR) ← timed (snapshotTree rootDir owners.traces)
-      checkSources snapR wrote
-      let ms := (#[bt, btR], #[st, stR])
-      progress s!"round {n} ({kind}): {group.size} tried, {editedNow.size} edited, cone {coneNow.size} modules: \
-        builds exit {rc}/{rcR} in {bt}/{btR} ms; snapshots in {st}/{stR} ms"
-      let dR ← diffSnapshots snap snapR owners root #[] {} noHeader
-      if rc != rcR || !dR.isEmpty then
-        -- The round's two builds differ: nothing it compares means anything. The group's candidates whose cone holds
-        -- what differs are invalid (the whole group, when the exits differ, when a file no module owns differs, or
-        -- when no candidate's cone holds what differs), and the group is tried again without them
-        let mut why : Std.HashMap Name String := {}
-        if rc != rcR then
-          if detBuild == 0 then detBuild := if rcR != 0 then rcR else rc
-          for r in group do
-            unless why.contains r do
-              why := why.insert r s!"round {n}: its two builds exit {rc} and {rcR}"
-        for (m, ks) in dR.modules do
-          nondet := nondet.push <| Json.mkObj
-            [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str s!"round {n}")]
-          nondetModules := nondetModules.insert m
-          for r in holding m group do
-            unless why.contains r do
-              why := why.insert r s!"round {n}: the outputs of {m} differ between two builds of the same sources \
-                ({", ".intercalate ks.toList})"
-        for p in dR.files do
-          nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str s!"round {n}")]
-          nondetFiles := nondetFiles.insert p
-          for r in group do
-            unless why.contains r do
-              why := why.insert r s!"round {n}: the file {p} differs between two builds of the same sources"
-        if why.isEmpty then
-          for r in group do why := why.insert r s!"round {n}: its two builds differ outside its candidates' cones"
-        let inv := group.filter why.contains
-        for r in inv do
-          let reason := (why[r]?).getD ""
-          if kind == "removals" then
-            plainState := markAll plainState #[r] "invalid" reason
-            replState := markAll replState #[r] "invalid" reason
-          else
-            replState := markAll replState #[r] "invalid" reason
-        let rest := group.filter (!inv.contains ·)
-        queue := if rest.isEmpty then queue.extract 1 queue.size else queue.set! 0 rest
-        progress s!"round {n}: {inv.size} invalid, as its two builds differ"
-        rounds := rounds.push
-          { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), repeatDiff := dR, invalid := inv,
-            ms := ms }
-        continue
-      let d ← diffSnapshots base snap owners root editedNow ignore sameHeader
-      let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m =>
-        let o := outputsIn snap owners m.name
-        if o.isEmpty then none else some (m.name, o)
-      if let some p := a.plant? then
-        if plantSeen.isNone && kind == "removals" && group.contains p then
-          plantSeen := some (((d.modules.find? (·.1 == p)).map (·.2)).getD #[])
-      if rc == 0 && d.isEmpty then
-        lastPass := wrote
-        accepted := accepted ++ group
+            replState := markAll replState #[x] "dropped" reason
+        let rest := group.filter (!drop.contains ·)
         queue := queue.extract 1 queue.size
-        progress s!"round {n}: passed"
+        if split then
+          let h := group.size / 2
+          queue := #[group.extract 0 h, group.extract h group.size] ++ queue
+        else if !rest.isEmpty then
+          queue := #[rest] ++ queue
+        progress s!"round {n}: {drop.size} dropped{if split then ", the group split in halves" else ""}"
         rounds := rounds.push
-          { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), built := built, ms := ms }
-        continue
-      -- The modules of the build graph that differ blame the group's candidates of their closure (`blame`); what no
-      -- candidate is named for (a file no module owns, a module outside the graph, a failed build with nothing that
-      -- differs) splits the group in halves, each tried on its own, down to a single candidate, which it drops
-      let blamed := blame d.modules group
-      let mut drop := blamed.foldl (init := #[]) fun acc (_, _, bs) => bs.foldl (init := acc) fun acc b =>
-        if acc.contains b then acc else acc.push b
-      let blamedFiles := d.files.map (·, if drop.isEmpty then group else #[])
-      let mut split := false
-      if drop.isEmpty then
-        if group.size == 1 then drop := group
-        else split := true
-      for x in drop do
-        let reason := match blamed.find? fun (_, _, bs) => bs.contains x with
-          | some (m, ks, _) => s!"round {n}: the outputs of {m} differ ({", ".intercalate ks.toList})"
-          | none => match d.files[0]?, d.modules[0]? with
-            | some p, _ => s!"round {n}: the file {p} differs"
-            | none, some (m, ks) => s!"round {n}: the outputs of {m} differ ({", ".intercalate ks.toList})"
-            | none, none => s!"round {n}: the build failed (exit {rc}) with nothing that differs"
-        if kind == "removals" then
-          plainState := markAll plainState #[x] "dropped" reason
-          replState := markAll replState #[x] "dropped" reason
-        else
-          replState := markAll replState #[x] "dropped" reason
-      let rest := group.filter (!drop.contains ·)
-      queue := queue.extract 1 queue.size
-      if split then
-        let h := group.size / 2
-        queue := #[group.extract 0 h, group.extract h group.size] ++ queue
-      else if !rest.isEmpty then
-        queue := #[rest] ++ queue
-      progress s!"round {n}: {drop.size} dropped{if split then ", the group split in halves" else ""}"
-      rounds := rounds.push
-        { kind := kind, edited := editedNow, tried := group, builds := (rc, rcR), built := built, differ := blamed,
-          differFiles := blamedFiles, dropped := drop, split := split, ms := ms }
-    -- The original sources built again: every file as in the baseline, but those already seen to differ between two
-    -- builds of the same sources
-    restore
-    mon.stage "restored build"
-    let (rc3, b3) ← timed build
-    progress s!"restored build: exit {rc3} in {b3} ms"
-    checkEnv baseEnvs "the build of the restored sources"
-    mon.stage "restored snapshot"
-    let snap3 ← snapshotTree rootDir owners.traces
-    checkSources snap3 originals
-    let d3 ← diffSnapshots base snap3 owners root #[] {} noHeader
-    if rc3 != 0 then
-      if detBuild == 0 then detBuild := rc3
-      errors := errors.push { module? := none, reason := s!"the build without the proposals fails after the rounds \
-        (exit {rc3})" }
-    let newMods := d3.modules.filter fun (m, _) => !nondetModules.contains m
-    let newFiles := d3.files.filter (!nondetFiles.contains ·)
-    for (m, ks) in newMods do
-      nondet := nondet.push <| Json.mkObj
-        [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str "restored")]
-    for p in newFiles do
-      nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str "restored")]
-    -- A module whose restored build differs from the baseline only in its message log, its other outputs the same,
-    -- is not a function of the sources in its messages alone: every proposal whose cone holds it is `invalid` (a
-    -- verdict that compared it means nothing), and the rest keep theirs. Any other difference refuses the run: the
-    -- workspace did not come back to the baseline
-    let (logOnly, fatal) := newMods.partition fun (_, ks) => ks.all (· == "log")
-    for (m, _) in logOnly do
-      let reason := s!"the message log of {m} differs between two builds of the same sources (the restored build)"
-      for r in holding m editedAll do
-        unless ((plainState[r]?).map (·.1)) == some "unverified" do
-          plainState := plainState.insert r ("invalid", reason)
-        unless ((replState[r]?).map (·.1)) == some "unverified" do
-          replState := replState.insert r ("invalid", reason)
-    unless fatal.isEmpty && newFiles.isEmpty do
-      errors := errors.push { module? := none, reason := s!"the build without the proposals does not repeat after \
-        the rounds: {fatal.size} modules and {newFiles.size} other files differ from the first one" }
+          { kind := kind, pass := pass, edited := editedNow, tried := group, builds := (rc, rcR), built := built,
+            differ := blamed, differFiles := blamedFiles, excepted := excepted, dropped := drop, split := split,
+            ms := ms }
+      -- A pass after the first that built nothing (its candidates left to the round cap): the last restored build
+      -- stands
+      if pass != 1 && rounds.size == roundsBefore then break
+      -- The original sources built again: every file as in the baseline, but the outputs and files already seen to
+      -- differ between two builds of the same sources
+      restore
+      let tag := if pass == 1 then "restored" else s!"restored {pass}"
+      mon.stage s!"{tag} build"
+      let (rc3, b3) ← timed build
+      progress s!"{tag} build: exit {rc3} in {b3} ms"
+      checkEnv baseEnvs "the build of the restored sources"
+      mon.stage s!"{tag} snapshot"
+      snap3 ← snapshotTree rootDir owners.traces
+      checkSources snap3 originals
+      let d3 ← diffSnapshots base snap3 owners root #[] {} noHeader
+      if rc3 != 0 then
+        if detBuild == 0 then detBuild := rc3
+        errors := errors.push { module? := none, reason := s!"the build without the proposals fails after the \
+          rounds (exit {rc3})" }
+      -- Each module's outputs that differ, but those already seen to differ, by kind: a log seen to differ before
+      -- does not hide a `.olean` that differs now
+      let newMods := d3.modules.filterMap fun (m, ks) =>
+        let ks := ks.filter fun k => !nondetOutputs.contains (m, k)
+        if ks.isEmpty then none else some (m, ks)
+      let newFiles := d3.files.filter (!nondetFiles.contains ·)
+      for (m, ks) in newMods do
+        nondet := nondet.push <| Json.mkObj
+          [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str tag)]
+      for p in newFiles do
+        nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str tag)]
+      -- A module whose restored build differs from the baseline only in its message log (`log`: a trace read as a
+      -- message log in both snapshots), its other outputs the same, is not a function of the sources in its messages
+      -- alone: every proposal whose cone holds it is `invalid` (a verdict that compared it means nothing). Any other
+      -- difference refuses the run: the workspace did not come back to the baseline
+      let (logOnly, fatal) := newMods.partition fun (_, ks) => ks.all (· == "log")
+      -- The proposals verified so far: those of the last round that passed, in each phase
+      let plainAcc := if kind == "removals" then accepted else plainAccepted
+      let replAcc := if kind == "removals" then #[] else accepted
+      let mut hit : Array Name := #[]
+      for (m, _) in logOnly do
+        nondetOutputs := nondetOutputs.insert (m, "log")
+        let reason := s!"the message log of {m} differs between two builds of the same sources \
+          ({if pass == 1 then "the restored build" else s!"the restored build of pass {pass}"})"
+        for r in holding m editedAll do
+          if (plainAcc.contains r || replAcc.contains r) && !hit.contains r then hit := hit.push r
+          unless ((plainState[r]?).map (·.1)) == some "unverified" do
+            plainState := plainState.insert r ("invalid", reason)
+          unless ((replState[r]?).map (·.1)) == some "unverified" do
+            replState := replState.insert r ("invalid", reason)
+      unless fatal.isEmpty && newFiles.isEmpty do
+        errors := errors.push { module? := none, reason := s!"the build without the proposals does not repeat after \
+          the rounds: {fatal.size} modules and {newFiles.size} other files differ from the first one" }
+      -- A verified proposal made invalid here had passed in one round with the others verified: their patches alone
+      -- were never built. Unless the run is refused, the others go back to the rounds without it, as one group of
+      -- plain removals and then the replacements on them (a new pass), and the restored build runs again after them;
+      -- a patch comes only from a round that built exactly the verified proposals
+      if hit.isEmpty || !errors.isEmpty then break
+      let again := plainAcc.filter (!plainState.contains ·)
+      progress s!"{tag} build: {hit.size} verified proposals invalid; pass {pass + 1} tries the {again.size} other \
+        plain removals again without them, and then the replacements"
+      pass := pass + 1
+      kind := "removals"
+      accepted := #[]
+      plainAccepted := #[]
+      queue := if again.isEmpty then #[] else #[again]
     -- Every file read once more: one that changed since the last snapshot was changed by no build `verify` ran, and
     -- nothing read before can be trusted. The test hook runs its command just before, as such a writer could
     if let some cmd ← IO.getEnv "USAGE_IMPORTS_TEST_BEFORE_FINAL_READ" then
