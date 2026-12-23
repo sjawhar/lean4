@@ -268,6 +268,19 @@ if why=$(no_reference_lake); then
   CELLS=(${kept[@]+"${kept[@]}"})
   if [ "${#REF_NOT_RUN[@]}" -gt 0 ]; then echo "REFERENCE NOT RUN: ${#REF_NOT_RUN[@]} F16 \`rel\` cells: $why"; fi
 fi
+# F17 needs the kept-module checker (`LAKE_KEPT_CHECKER`), which the speed line removed in 450af600; where this Lake has
+# none (`kept_checker_present`), its cells are not run, and one line says so
+if ! kept_checker_present "$W/kept-probe"; then
+  kept=() checker_not_run=0
+  for cell in "${CELLS[@]}"; do
+    if [[ $cell == *:F17:* ]]; then checker_not_run=$((checker_not_run + 1)); else kept+=("$cell"); fi
+  done
+  CELLS=(${kept[@]+"${kept[@]}"})
+  if [ "$checker_not_run" -gt 0 ]; then
+    echo "SKIP remoteExecLazyReaderMatrix F17 ($checker_not_run cells): this Lake has no kept-module checker (removed by" \
+      "450af600); usageCutoffEvalCompiles covers the module the check kept, which now compiles"
+  fi
+fi
 if [ "${#CELLS[@]}" = 0 ]; then
   echo "slice ${SLICE:-1}: no cell to run (MATRIX_CELLS ${MATRIX_CELLS:-unset})"
   for cell in ${REF_NOT_RUN[@]+"${REF_NOT_RUN[@]}"}; do echo "CELL $cell: REFERENCE NOT RUN"; done

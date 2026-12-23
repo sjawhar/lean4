@@ -704,6 +704,18 @@ check_py() {
   [ "$found" = 1 ] || FAILS+=("$tag: $(tail -n 1 <<< "$out")")
 }
 
+# kept_checker_present DIR: whether this Lake has the kept-module checker (`LAKE_KEPT_CHECKER`), tried in a one-module
+# package made in DIR. A Lake with it refuses the variable without the usage cutoff before it builds anything
+# ("LAKE_KEPT_CHECKER needs the usage cutoff"); a Lake without it (the speed line removed it in 450af600) ignores it
+kept_checker_present() {
+  local out
+  mkdir -p "$1/T"
+  printf 'name = "probe"\n\n[[lean_lib]]\nname = "T"\n' > "$1/lakefile.toml"
+  printf 'def a : Nat := 1\n' > "$1/T/A.lean"
+  out=$(cd "$1" && env -u LAKE_REMOTE_EXEC LAKE_KEPT_CHECKER=/bin/false LAKE_USAGE_CUTOFF=0 "$LAKE" build --no-build 2>&1) ||
+    true
+  case $out in *'LAKE_KEPT_CHECKER needs the usage cutoff'*) return 0 ;; *) return 1 ;; esac
+}
 markers_of() { find "$1/.lake" -name '*.remote-rejected-*' 2> /dev/null | sort; }
 has_text() { grep -qF -- "$1" "$2"; }
 lacks_text() { ! grep -qF -- "$1" "$2"; }
