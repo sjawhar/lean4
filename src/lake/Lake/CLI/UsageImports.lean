@@ -1104,6 +1104,16 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
   let mut finals : Array (Array Nat) := deps
   let mut rows : Std.HashMap Nat ReportRow := {}
   let mut internal : Array Problem := #[]
+  -- A module's final imports are a function of its `props` and its order pins alone (its need, its imports, its
+  -- manifest pins and the graph do not change between rounds): a module whose two are the last round's keeps that
+  -- round's finals, and its removal loop, a discovery walk per candidate, is skipped (SpeedLead's deep review of
+  -- 1664ecc4). `USAGE_IMPORTS_TEST_NO_MEMO`, for tests only, turns this off, so that a test can compare the reports
+  let memoOn := (← IO.getEnv "USAGE_IMPORTS_TEST_NO_MEMO").isNone
+  let mut memo : Array (Option (Option Bits × Array (Nat × Nat) × Array Nat)) := Array.replicate n none
+  let sameProps (a b : Option Bits) : Bool := match a, b with
+    | none, none => true
+    | some x, some y => x.equal y
+    | _, _ => false
   let mut round := 0
   repeat
     round := round + 1
@@ -1128,7 +1138,13 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
         let pinnedIdx := nodes[i]!.pins.map (index[·.1]!)
         let orderPins := (edgePins[i]?).getD #[]
         let fixed := imps.filter fun x => some x == initIdx? || pinnedIdx.contains x || orderPins.any (·.1 == x)
-        if frozenWhy?.isNone then
+        let memoHit? : Option (Array Nat) := if !memoOn || frozenWhy?.isSome then none else
+          match memo[i]! with
+          | some (p, ps, f) => if sameProps p props[i]! && ps == orderPins then some f else none
+          | none => none
+        if let some f := memoHit? then
+          final := f
+        else if frozenWhy?.isNone then
           -- Each other import, from the last to the first, against the imports still kept (against all the original
           -- ones for the removal control): dropped when the rest still reaches `req` and keeps `i`'s discovery order.
           -- What the rest reaches is what the imports before `x` reach (`pre`) and what those after it that stay reach
@@ -1174,6 +1190,7 @@ def analyze (mj : Json) (manifest : FilePath) (sets : Array (FilePath × Json)) 
               continue
             final := final.filter (· != x)
             current? := some after
+          if memoOn then memo := memo.set! i (some (props[i]!, orderPins, final))
         let remove := imps.filter (!final.contains ·)
         let recI := recs[i]!.getD (Bits.zeros n)
         let incomplete? := readSets[i]!.bind fun rs => if rs.complete then none else some rs.incomplete

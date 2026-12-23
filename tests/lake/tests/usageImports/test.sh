@@ -725,6 +725,18 @@ test_cmd $FIX expect ord-report.json findings 2 'T.OrdM1 keep=T.OrdP/T.OrdP/orde
   'T.OrdM2 keep=T.OrdQ/T.OrdQ/order/T.OrdJ replace=-T.OrdQ'
 test_cmd grep -E '^usage-imports analyze: round 1: the order check pinned 2 imports at [0-9]+ ms$' ord.err
 test_cmd_fails grep -F 'stage round 2: order check' ord.err
+# The removal loop's memo (a module whose `props` and order pins are the last round's keeps its finals, SpeedLead's deep
+# review of 1664ecc4) changes no report: each of these fixtures' reports again without it (USAGE_IMPORTS_TEST_NO_MEMO,
+# for tests only), byte for byte. T.OrdM1 and T.OrdM2 get new pins in round 2, every other module keeps its finals
+USAGE_IMPORTS_TEST_NO_MEMO=1 test_status 0 usage-imports analyze --manifest all.json $RS --out all-nomemo.json \
+  --report-only
+test_cmd cmp all-report-only.json all-nomemo.json
+USAGE_IMPORTS_TEST_NO_MEMO=1 test_status 0 usage-imports analyze --manifest ord.json --readsets rs-ord.json \
+  --out ord-nomemo.json --report-only
+test_cmd cmp ord-report.json ord-nomemo.json
+USAGE_IMPORTS_TEST_NO_MEMO=1 test_status 0 usage-imports analyze --manifest pick2.json --readsets rs8.json \
+  --readsets rs-xy.json --readsets rs9.json --out pick2-nomemo.json --report-only
+test_cmd cmp pick2-report.json pick2-nomemo.json
 # No read is order-free (INTERFACE.md, Revision 17): T.NsUse's drop of T.NsA would reverse the providers of the
 # namespace Foo, which only a lookup reads; the order filter keeps it all the same
 test_cmd $FIX chunk chunk10.json T.NsA T.NsB T.NsUmb T.NsUse

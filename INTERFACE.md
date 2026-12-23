@@ -20,7 +20,9 @@ Changes:
   `dropped` under the log rule (N8, step 12). Not taken, S8 (bit sets over 64-bit words): Lean core has no unboxed
   array of words (`ByteArray` has no word access, and `Array UInt64` boxes each word), so it needs a new runtime
   primitive, which would end the cutoff runs' identical Lean core; it is revisited only if a profile of `analyze` at
-  56k shows the bit-set operations as its cost.
+  56k shows the bit-set operations as its cost. `analyze` skips the removal loop of a module whose `Prop` and order
+  pins are the last round's, and keeps that round's finals: the same report (the deep gate's exact speed-up; the
+  variable `USAGE_IMPORTS_TEST_NO_MEMO`, for tests only, turns it off).
 - Revision 26 (the whole run on CI's roots, Job `usage-imports-f0imports-nlk7v`, refused for one module): a module
   whose restored build differs from the baseline only in its message log (its trace's `log`; its `.olean`, `.ilean`
   and `.c` the same) makes each proposal whose cone holds it `invalid`, and the other proposals keep their verdicts;
