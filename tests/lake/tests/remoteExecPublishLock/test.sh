@@ -28,12 +28,22 @@
 #                the publication lock, held if it finds one with no lock file (point `sweep`). If build 2 finds build
 #                1's directory, build 1 goes on (takes its lock, fetches into it) before build 2's sweep acts: build 1's
 #                live directory must survive and build 1 must publish T.A whole (SURVIVED), else REMOVED
+#   nobuild-keep a local build with the usage cutoff on builds T.B, an unused edit of T.A and a build of T.A follow, and
+#                T.B's lock file is removed; then `lake build --no-build T.B` keeps T.B by its usage and publishes
+#                nothing: it must leave no `stage/T.B.lock` (LINUX-2371's architect: no build makes a module's lock
+#                file unless it publishes that module)
+#   nobuild-rejected the same, with T.B's `.ilean` changed, so that the keep's check of the outputs rejects it and the
+#                `--no-build` build fails: it must leave no `stage/T.B.lock` either
+#   promoted-miss T.A is built here (no service record) and its lock file removed; a build of T.B on the service then
+#                promotes T.A, finds no other process's promotion of it in the Lake cache (`Module.restorePromoted?`),
+#                and the promotion's materialize does not answer, so T.B compiles here: nothing publishes T.A, and the
+#                build must leave no `stage/T.A.lock`
 # After each case a build in service mode must succeed, so the two builds left a tree whose trace describes its
 # outputs. A line `PUBLISH-LOCK[CASE]: OK|BAD|INVALID: ...` per case; the test fails unless each is OK.
 source ../common.sh
 ./clean.sh
 trap ./clean.sh EXIT
-: "${CASES=cache-fetch hang hang-refetch refetch-exit refetch-lost stage-race}" "${HOLD_S=20}"
+: "${CASES=cache-fetch hang hang-refetch refetch-exit refetch-lost stage-race nobuild-keep nobuild-rejected promoted-miss}" "${HOLD_S=20}"
 if [ -z "${CASES// /}" ]; then echo "PUBLISH-LOCK-SUMMARY: FAIL: no case to run"; exit 2; fi
 
 source ../remoteExecStamp/fixture.sh
@@ -346,6 +356,72 @@ stage_race() {
   fi
 }
 
+# local_build LABEL TREE ARGS...: `lake ARGS` in TREE, here (no service), the usage cutoff on, no artifact cache (so no
+# usage index restore); returns Lake's status
+local_build() {
+  local label=$1 tree=$2 rc=0
+  shift 2
+  echo "\$ lake -d $tree $* (here, the usage cutoff on)"
+  env -u LAKE_REMOTE_EXEC LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=false "$LAKE" -d "$tree" "$@" > "$W/$label.out" 2>&1 \
+    || rc=$?
+  return $rc
+}
+
+# nobuild_keep CASE REJECT: the --no-build keep of T.B (REJECT 1: with T.B's .ilean changed, so the keep is rejected)
+nobuild_keep() {
+  local c=$1 reject=$2 T="$W/$1" rc=0
+  export LAKE_CACHE_DIR="$W/$c.cache"
+  make_tree "$T"
+  if ! local_build "$c-1" "$T" build T.B; then cat "$W/$c-1.out"; result "$c" "INVALID: the first build failed"; return; fi
+  printf '\n/-! Not used by `T.B`. -/\ndef unused : Nat := 7\n' >> "$T/T/A.lean"
+  if ! local_build "$c-2" "$T" build T.A; then cat "$W/$c-2.out"; result "$c" "INVALID: the build of T.A failed"; return; fi
+  rm -f "$T/.lake/build/stage/T.B.lock"
+  if [ "$reject" = 1 ]; then
+    # Not the .olean, whose bytes the decision binds (it would decide to compile before any keep): the keep's own check
+    # of the outputs against the trace (`Module.keepOutputs?`) rejects the changed .ilean
+    chmod u+w "$T/$OUT/B.ilean"
+    printf 'x' >> "$T/$OUT/B.ilean"
+  fi
+  local_build "$c-3" "$T" build --no-build T.B || rc=$?
+  cat "$W/$c-3.out"
+  if [ "$reject" = 0 ] && [ "$rc" -ne 0 ]; then
+    result "$c" "INVALID: the --no-build build did not keep T.B (exit $rc)"
+  elif [ "$reject" = 1 ] && [ "$rc" -eq 0 ]; then
+    result "$c" "INVALID: the --no-build build succeeded with T.B's changed .ilean"
+  elif [ -e "$T/.lake/build/stage/T.B.lock" ]; then
+    result "$c" "BAD: the --no-build build (exit $rc), which published nothing, made stage/T.B.lock"
+  else result "$c" "OK: the --no-build build (exit $rc) made no stage/T.B.lock"
+  fi
+}
+
+promoted_miss() {
+  local c=promoted-miss T="$W/promoted-miss" rc=0
+  export LAKE_CACHE_DIR="$W/$c.cache" FAKE_CAS="$W/$c-cas"
+  make_tree "$T"
+  # T.A built here, with the settings of the build after it (the usage cutoff off, the artifact cache on), so that its
+  # trace, which holds no service record, is current then and T.A is not built again
+  echo "\$ lake -d $T build T.A (here, the usage cutoff off)"
+  if ! env -u LAKE_REMOTE_EXEC LAKE_ARTIFACT_CACHE=true LAKE_USAGE_CUTOFF=0 "$LAKE" -d "$T" build T.A > "$W/$c-1.out" 2>&1; then
+    cat "$W/$c-1.out"; result "$c" "INVALID: the first build failed"; return
+  fi
+  rm -f "$T/.lake/build/stage/T.A.lock"
+  echo "\$ lake -d $T build T.B (on the service; T.A's promotion's materialize does not answer)"
+  LAKE_ARTIFACT_CACHE=true LAKE_USAGE_CUTOFF=0 LAKE_REMOTE_EXEC_FALLBACK=local \
+    FAKE_MATERIALIZE_FAIL=UNAVAILABLE:/T/A.olean FAKE_LOG="$W/$c-2.requests" \
+    "$LAKE" -d "$T" build T.B > "$W/$c-2.out" 2>&1 || rc=$?
+  cat "$W/$c-2.out"
+  if [ "$rc" -ne 0 ]; then
+    result "$c" "INVALID: the build of T.B failed ($rc)"
+  elif ! grep -q '"target": "T.A"' "$W/$c-2.requests"; then
+    result "$c" "INVALID: T.A was not promoted (no run of T.A)"
+  elif grep -q 'Built T.A' "$W/$c-2.out" || ! grep -q '0 executed, 1 local;' "$W/$c-2.out"; then
+    result "$c" "INVALID: T.A was built again (its run was its own compile, not a promotion)"
+  elif [ -e "$T/.lake/build/stage/T.A.lock" ]; then
+    result "$c" "BAD: the build, which published nothing of T.A, made stage/T.A.lock"
+  else result "$c" "OK: T.A's promotion found nothing and published nothing, and made no stage/T.A.lock"
+  fi
+}
+
 n=0
 for c in $CASES; do
   case $c in
@@ -355,6 +431,9 @@ for c in $CASES; do
     refetch-exit) refetch_quick refetch-exit exit ;;
     refetch-lost) refetch_quick refetch-lost lost ;;
     stage-race) stage_race ;;
+    nobuild-keep) nobuild_keep nobuild-keep 0 ;;
+    nobuild-rejected) nobuild_keep nobuild-rejected 1 ;;
+    promoted-miss) promoted_miss ;;
     *) result "$c" "INVALID: no such case"; continue ;;
   esac
   n=$((n + 1))
