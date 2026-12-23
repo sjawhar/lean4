@@ -2801,6 +2801,7 @@ def Module.restorePromoted? (mod : Module) (depTrace : BuildTrace) (localHash? :
   let some record := out.remote? | return none
   if (← mod.recordRejected (some record)) then return none
   let .ok descrs := ModuleOutputDescrs.fromJson? out.data | return none
+  if ← descrs.holdsWrongHash record then return none
   let exts := (mod.remoteOutputFiles false).toArray.map (·.2.1)
   let arts? ← try
     let arts ← descrs.resolve none none (remote? := some record)

@@ -558,12 +558,21 @@ def file_digest(path):
     print(digest(Path(path).read_bytes()))
 
 
+def wrong_hash_note(mapping, ext):
+    """The name of the note (`Cache.wrongHashFile`) that a fetch found the hash that the Lake cache mapping MAPPING gives
+    its output EXT wrong for the bytes of the digest that its record gives EXT: `<sha256>-<size>-<hash>`, the hash as the
+    descriptor's name prints it (16 lowercase hex digits)."""
+    data = read_json(Path(mapping))
+    sha, size = data['remote']['outputs'][ext]['digest'].split('/')
+    print(f"{sha}-{size}-{output_descr(data['data'], ext).split('.', 1)[0]}")
+
+
 COMMANDS = {f.__name__.replace('_', '-'): f for f in (
     requests, runs, materialized, held, files, records, same_outputs, no_write, by_digest,
     hash_runs, carries, hash_inputs, carried_file, action_cache, text, request_keys, trace_keys, trace_payload, verdict,
     fetch_once, mappings, saved_artifacts, same_descr, cutoff, same_record, service_files, untraced, service_fetched,
     promotion, setup_paths, all_fetched, sandbox_result, reader_message, run_actions, kept_runs, record_copy, lost,
-    trace_state, file_digest,
+    trace_state, file_digest, wrong_hash_note,
 )}
 COMMANDS['digest'] = remote_digest
 
