@@ -163,17 +163,22 @@ public def fetchOrReserve (key : BuildKey) (create : FetchM (Job (BuildData key)
   let fresh ← StoreWork.new 0 key promise
   let decision : Reserve key ← res.locked do
     let stored? := (← store.get).get? key
-    let u ← StoreReservations.onTable
-      (ReservationTable.reserveM key stored?.isSome (owner?.map (·.id)))
+    let s ← get
+    let (u, table) ← StateT.run (m := BaseIO) (σ := ReservationTable.CellTable BuildKey StoreSnap)
+      (ReservationTable.reserveM key stored?.isSome (owner?.map (·.id))) s.table
     match stored?, u.value with
-    | some job, _ => return .stored job
+    | some job, _ =>
+      StoreReservations.keepTable s table
+      return .stored job
     | none, .reserved id =>
       let work := {fresh with id}
-      modify fun s => {s with works := s.works.insert id work}
-      (← StoreReservations.onTable (ReservationTable.CellTable.keyCells key)).counts.modify
-        fun (made, accepted) => (made + 1, accepted)
+      let (cells, table) ← (ReservationTable.CellTable.keyCells key).run table
+      cells.counts.modify fun (made, accepted) => (made + 1, accepted)
+      -- Each write copies the shared state, so the reservation, its record and its key's cells go in one.
+      set {s with table, works := s.works.insert id work}
       return .reserved work promise
     | none, .mustJoin target =>
+      StoreReservations.keepTable s table
       -- A join's marks, counter rise and search must see what admitted operations queued.
       res.close
       let some joined ← (← get).inLife? target
@@ -243,6 +248,10 @@ public def reservationCounts (key : BuildKey) : FetchM (Nat × Nat × Nat) :=
       let (made, joined) ← cells.counts.get
       return (made, joined, ((← cells.live.get).getD []).length)
     return .ok counts log
+
+/-- The entries in this build's store log now (`StoreReservations.logLength`). -/
+public def storeLogLength : FetchM Nat :=
+  .ofFn fun _ _ _ _ ctx log => return .ok (← ctx.storeReservations.logLength) log
 
 /-- Fetch the result associated with the info using the Lake build index. -/
 @[inline] public def BuildInfo.fetch (self : BuildInfo) [FamilyOut BuildData self.key α] : FetchM (Job α) :=
