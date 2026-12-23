@@ -29,7 +29,7 @@ def settings(path, lake, *args):
         'LAKE_REMOTE_EXEC_SYSROOT', 'LAKE_REMOTE_EXEC_FALLBACK', 'LAKE_REMOTE_EXEC_TIMEOUT',
         'LAKE_REMOTE_EXEC_LAZY', 'LAKE_REMOTE_EXEC_SKIP_CACHE', 'LAKE_REMOTE_EXEC_LOG',
         'LAKE_REMOTE_CACHE_QUEUE', 'LAKE_REMOTE_CACHE_CLAIMS', 'LAKE_REMOTE_CACHE_ALIASES',
-        'FAKE_CAS', 'FAKE_LOG', 'LAKE_TEST_COMPILE_LOG',
+        'FAKE_CAS', 'FAKE_LOG',
     )
     env = {key: os.environ.get(key) for key in keys}
     emit(path, {'command': [lake, *args], 'environment': env,
@@ -74,7 +74,8 @@ def no_build(label, arm, server_log):
     path = Path(label + '.requests')
     rows = restore.requests(path) if path.exists() else []
     assert all(r['method'] == 'hello' for r in rows), rows
-    assert not Path(label + '.compiles').exists(), 'a no-build prefetch started a local compile'
+    compiles = Path(label + '.compiles').read_text()
+    assert compiles == '', f'a no-build prefetch started a compile: {compiles}'
     out = Path(label + '.out').read_text()
     assert 'Built ' not in out, out
     gets = Path(server_log).read_text()

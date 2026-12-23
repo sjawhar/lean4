@@ -602,23 +602,25 @@ case_service_retained_prefetch() (
   source "$HERE/../remoteExec/restore.sh"
   export LAKE_USAGE_CUTOFF=0 LAKE_REMOTE_CACHE_QUEUE=false LAKE_REMOTE_CACHE_CLAIMS=false
   export LAKE_REMOTE_CACHE_ALIASES=false
-  local check="$TEST_DIR/retained_prefetch.py" producer="$W/retained-producer"
+  local check="$TEST_DIR/retained_prefetch.py" producer="$W/retained-producer" compiles="$W/retained-compiles"
   local arm tree cache label status mapping
   local -a consumer_args
   # `REMOTE_CACHE_CASES` runs a selected case in each `run_cases` call of this file
   test_cmd rm -rf "$W"/retained-*
+  # A's and B's compiles append the module's name to `$compiles`, a path in their source, since a compile gets no
+  # variable of Lake's environment but those that LAKE_LEAN_ENV names. The file exists before every build: a write to a
+  # file that exists observes nothing of it, while one that created it would leave the module with no key.
+  : > "$compiles"
 
   retained_chain() {
     make_chain "$1"
-    cat >> "$1/T/A.lean" <<'LEAN'
-#eval show IO Unit from do
-  if let some log ← IO.getEnv "LAKE_TEST_COMPILE_LOG" then
-    IO.FS.withFile log .append fun h => h.putStrLn "T.A"
+    cat >> "$1/T/A.lean" <<LEAN
+#eval show IO Unit from
+  IO.FS.withFile r#"$compiles"# .append fun h => h.putStrLn "T.A"
 LEAN
-    cat >> "$1/T/B.lean" <<'LEAN'
-#eval show IO Unit from do
-  if let some log ← IO.getEnv "LAKE_TEST_COMPILE_LOG" then
-    IO.FS.withFile log .append fun h => h.putStrLn "T.B"
+    cat >> "$1/T/B.lean" <<LEAN
+#eval show IO Unit from
+  IO.FS.withFile r#"$compiles"# .append fun h => h.putStrLn "T.B"
 LEAN
   }
 
@@ -645,16 +647,18 @@ LEAN
     label="retained-$arm-prefetch"
     : > "$W/$label.requests"
     : > "$SERVER_LOG"
+    : > "$compiles"
     status=0
     # B is absent from the shared cache: a prefetch must restore A and leave B a genuine miss.
     if [ "$arm" != checked ]; then
-      LAKE_CACHE_DIR="$cache" LAKE_REMOTE_CACHE=ok LAKE_TEST_COMPILE_LOG="$W/$label.compiles" \
-        retained_build "$label" "$tree" --no-build --rehash -v T.B || status=$?
+      LAKE_CACHE_DIR="$cache" LAKE_REMOTE_CACHE=ok retained_build "$label" "$tree" --no-build --rehash -v T.B ||
+        status=$?
     else
-      LAKE_CACHE_DIR="$cache" LAKE_REMOTE_CACHE=ok LAKE_TEST_COMPILE_LOG="$W/$label.compiles" \
-        FAKE_CAS="$W/$label.cas" retained_service "$label" "$tree" --no-build --rehash -v T.B || status=$?
+      LAKE_CACHE_DIR="$cache" LAKE_REMOTE_CACHE=ok FAKE_CAS="$W/$label.cas" \
+        retained_service "$label" "$tree" --no-build --rehash -v T.B || status=$?
     fi
     test_cmd cp "$SERVER_LOG" "$W/$label.shared.log"
+    test_cmd cp "$compiles" "$W/$label.compiles"
     test_exp "$status" = 3
     test_cmd "$PYTHON" "$check" no-build "$W/$label" "$arm" "$W/$label.shared.log"
     test_cmd "$PYTHON" "$check" snapshot "$arm" "$tree" "$cache" "$producer" "$mapping" \
