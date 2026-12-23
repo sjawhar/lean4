@@ -537,6 +537,9 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_exepath() {
         return io_result_mk_uv_error(result);
     }
 
+    // The program's file, as `IO.appPath` records it: an existence check, which the record's writer leaves out for
+    // `lean`, a file of the toolchain
+    lean_io_record_path(buffer, "exists");
     lean_object* path = lean_mk_string(buffer);
     return lean_io_result_mk_ok(path);
 }
