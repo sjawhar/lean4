@@ -1,0 +1,308 @@
+# LINUX-2856: a branch's Lake tests on CI's runner, before the branch is pushed for CI. The branch's lake is built over
+# CI's Linux release toolchain the way the kit's arms.sh builds an arm, laid out as build/stage1, and each directory of
+# tests/lake/tests that .github/scratch-2856/tests names runs as CI's Test step runs it: `ctest`'s command and
+# variables (tests/CMakeLists.txt), in `nix develop .#oldGlibc`, with the job variables of build-template.yml.
+# run-tests.sh makes the branches this runs on; README-tests.md says what matches CI and what does not.
+name: scratch-2856-tests
+on:
+  push:
+    branches: ['scratch/linux-2856-tests-*']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: nix develop .#oldGlibc -c bash -euxo pipefail {0}
+    # build-template.yml's job variables, and no others: each one reaches the tests.
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPRESS: true
+      CCACHE_MAXSIZE: 400M
+      NIX_BUILD_SHELL: bash
+      LSAN_OPTIONS: max_leaks=10
+      CXX: c++
+      MACOSX_DEPLOYMENT_TARGET: 11.0
+    steps:
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        with:
+          summarize: false
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - name: Open Nix shell once
+        run: true
+      - name: Set up env
+        run: |
+          echo "NPROC=$(nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 4)" >> $GITHUB_ENV
+          echo "TARGET_STAGE=stage1" >> $GITHUB_ENV
+      # The toolchain: CI's run 51392145054 on #36's head 8b637630 (green). Change run-id and CI_GITHASH together.
+      - name: Download CI's Linux release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: build-Linux release
+          run-id: 51392145054
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/s2856/ci-art
+      - name: Build the branch's lake over the toolchain as build/stage1
+        env:
+          CI_GITHASH: 8b637630665efdd74b678cd954a1249cb9241242
+        run: |
+          W=$GITHUB_WORKSPACE T=$RUNNER_TEMP/s2856
+          O=$T/out
+          mkdir -p "$O"
+          echo "runner: nproc $(nproc), $(grep MemTotal /proc/meminfo), kernel $(uname -r)" | tee -a "$O/build.txt"
+          # 1. The release: CI's toolchain, refused unless its `lean --githash` is CI_GITHASH.
+          t0=$SECONDS
+          mkdir -p "$T/tc"
+          tar --zstd -xf "$T"/ci-art/lean-*.tar.zst -C "$T/tc" --strip-components=1
+          gh=$("$T/tc/bin/lean" --githash)
+          [ "$gh" = "$CI_GITHASH" ] || { echo "::error::the toolchain's lean --githash is $gh, not $CI_GITHASH"; exit 1; }
+          echo "release $(cd "$T/ci-art" && sha256sum lean-*.tar.zst) in $((SECONDS - t0)) s: githash $gh, $("$T/tc/bin/lake" --version)" | tee -a "$O/build.txt"
+          # 2. arms.sh's build: `lake build` in tests/lake with the release's bin first on PATH builds src/lake (the
+          # `lake` executable and Lake's library, with their .olean files). Unlike arms.sh, tests/lake is made a
+          # bootstrap package for the build, as stage1's `lean4` is (src/lakefile.toml.in), with the release's headers
+          # in its include directory: Lake's native symbols then carry no package prefix (`l_Lake_…`, not
+          # `lp_lake_Lake_…`), as in CI, so a program built against the .olean files links against
+          # lib/lean/libLake_shared.so. The build adds Lake's and LeanExport's static libraries, from which
+          # libLake_shared.so is linked below.
+          sed -i 's/^name = "lake"$/&\nbootstrap = true/' tests/lake/lakefile.toml
+          grep -qx 'bootstrap = true' tests/lake/lakefile.toml || { echo "::error::cannot make tests/lake a bootstrap package"; exit 1; }
+          mkdir -p tests/lake/.lake/build
+          cp -r "$T/tc/include" tests/lake/.lake/build/include
+          t0=$SECONDS
+          rc=0
+          (
+            unset ELAN_TOOLCHAIN LAKE_ARTIFACT_CACHE LAKE_CACHE_DIR LEAN_NUM_THREADS LEAN_SYSROOT LEAN LAKE_HOME LAKE_REMOTE_EXEC \
+              LAKE_USAGE_CUTOFF LAKE_RESTORE_ARTIFACTS
+            export PATH=$T/tc/bin:$PATH LAKE_CACHE_DIR=$T/cache XDG_CACHE_HOME=$T/cache.xdg
+            [ "$(command -v lake)" = "$T/tc/bin/lake" ] || { echo "lake on PATH is $(command -v lake)"; exit 1; }
+            cd "$W/tests/lake" && lake build Lake lake Lake:static Lake:static.export LeanExport:static LeanExport:static.export
+          ) > "$O/lake-build.log" 2>&1 || rc=$?
+          echo "lake build in tests/lake exit $rc in $((SECONDS - t0)) s: $(tail -1 "$O/lake-build.log")" | tee -a "$O/build.txt"
+          [ "$rc" = 0 ] || tail -80 "$O/lake-build.log"
+          gzip -f "$O/lake-build.log"
+          [ "$rc" = 0 ] || { echo "::error::lake build in tests/lake failed"; exit 1; }
+          # 3. arms.sh's archive: the built bin/lake, each file of the build's lib/lean whose path the release has and
+          # whose bytes differ, and each new file of a kind the release ships in lib/lean.
+          t0=$SECONDS
+          B=$W/tests/lake/.lake/build A=$T/arch
+          [ -x "$B/bin/lake" ] || { echo "::error::the build made no bin/lake"; exit 1; }
+          mkdir -p "$A/bin" "$A/lib/lean"
+          cp "$B/bin/lake" "$A/bin/lake" && chmod 755 "$A/bin/lake"
+          set +x
+          n=0 same=0 new=0 none=0
+          kinds=$(find "$T/tc/lib/lean" -type f -printf '%f\n' | sed -n 's/^[^.]*\(\..*\)$/\1/p' | sort -u)
+          while IFS= read -r -d '' f; do
+            rel=${f#"$B/lib/lean/"}
+            if [ -f "$T/tc/lib/lean/$rel" ]; then
+              if cmp -s "$f" "$T/tc/lib/lean/$rel"; then same=$((same + 1)); else mkdir -p "$A/lib/lean/$(dirname "$rel")" && cp "$f" "$A/lib/lean/$rel" && n=$((n + 1)); fi
+            else
+              base=${rel##*/}
+              if [ "$base" != "${base#*.}" ] && grep -qxF ".${base#*.}" <<<"$kinds"; then
+                mkdir -p "$A/lib/lean/$(dirname "$rel")" && cp "$f" "$A/lib/lean/$rel" && new=$((new + 1))
+              else none=$((none + 1)); fi
+            fi
+          done < <(find "$B/lib/lean" -type f -print0)
+          set -x
+          echo "lib/lean: $n files differ from the release and go in, $new are new files of a kind the release ships and go in, $same are the same, $none stay out" | tee -a "$O/build.txt"
+          # Lake's libraries in lib/lean as stage1 has them: libLake_shared.so linked as src/stdlib.make.in links it
+          # (Lake's static library with exports whole, LeanExport's beside it), and the static libraries the release
+          # ships. A Lake library elsewhere in lib/lean would change what `-lLake` and residentWatch's
+          # `lake_shared_lib` find, so none goes there.
+          "$T/tc/bin/leanc" -shared -o "$A/lib/lean/libLake_shared.so" \
+            -Wl,--whole-archive "$B/lib/libLake.a.export" -Wl,--no-whole-archive "$B/lib/libLeanExport.a.export" \
+            -Wl,-soname=libLake_shared.so -lleanshared -lleanshared_2 -lleanshared_1 -lInit_shared '-Wl,-rpath=$ORIGIN/..:$ORIGIN'
+          for f in libLake.a libLake.a.export libLeanExport.a libLeanExport.a.export; do
+            if [ -f "$T/tc/lib/lean/$f" ]; then cp "$B/lib/$f" "$A/lib/lean/$f"; echo "lib/lean/$f: the build's" | tee -a "$O/build.txt"; fi
+          done
+          (cd "$A" && find . -type f | LC_ALL=C sort | xargs sha256sum) > "$O/files.sha256"
+          # The arm as CI's build/stage1, so BUILD_DIR and every path the tests see is CI's. A copy, not arms.sh's
+          # hard links: no file of it shares an inode with the release.
+          mkdir -p "$W/build"
+          cp -a "$T/tc" "$W/build/stage1"
+          rm -f "$W/build/stage1/bin/lake"
+          cp -r --remove-destination "$A"/. "$W/build/stage1"/
+          echo "archive laid over the release as build/stage1 in $((SECONDS - t0)) s" | tee -a "$O/build.txt"
+          # 4. The lake that runs and Lake's library are the branch's: their SHA-256 are the build's, not the
+          # release's, the library has CI's symbol names, and the lake runs once the build's tree is gone (CI has no
+          # tests/lake/.lake).
+          built=$(sha256sum < "$B/bin/lake" | cut -c1-64) rel=$(sha256sum < "$T/tc/bin/lake" | cut -c1-64)
+          git checkout -- tests/lake/lakefile.toml
+          git clean -fdxq -- tests/lake
+          arm=$(sha256sum < "$W/build/stage1/bin/lake" | cut -c1-64)
+          v=$("$W/build/stage1/bin/lake" --version)
+          echo "commit $(git rev-parse HEAD), src/lake tree $(git rev-parse HEAD:src/lake)" | tee -a "$O/build.txt"
+          echo "build/stage1/bin/lake: sha256 $arm ($v); the build's bin/lake $built; the release's $rel" | tee -a "$O/build.txt"
+          [ "$arm" = "$built" ] && [ "$arm" != "$rel" ] || { echo "::error::build/stage1/bin/lake is not the lake the build made"; exit 1; }
+          lib=$W/build/stage1/lib/lean/libLake_shared.so
+          echo "build/stage1/lib/lean/libLake_shared.so: sha256 $(sha256sum < "$lib" | cut -c1-64); the release's $(sha256sum < "$T/tc/lib/lean/libLake_shared.so" | cut -c1-64)" | tee -a "$O/build.txt"
+          for f in "$lib" "$T/tc/lib/lean/libLake_shared.so"; do
+            echo "$f: $(nm -D --defined-only "$f" | grep -c ' l_Lake_') l_Lake_ symbols, $(nm -D --defined-only "$f" | grep -c ' lp_') lp_ symbols" | tee -a "$O/build.txt"
+            readelf -d "$f" | grep -E 'NEEDED|SONAME|RPATH|RUNPATH|FLAGS' | tee -a "$O/build.txt" || true
+          done
+          [ "$(nm -D --defined-only "$lib" | grep -c ' lp_')" = 0 ] || { echo "::error::libLake_shared.so has package-prefixed symbols"; exit 1; }
+          readelf -d "$W/build/stage1/bin/lake" | grep -E 'NEEDED|RPATH|RUNPATH' | tee -a "$O/build.txt" || true
+          # A marker: a string that the branch's Lake code has and the release's lacks.
+          if [ -f .github/scratch-2856/marker ]; then
+            m=$(cat .github/scratch-2856/marker)
+            a=$(grep -a -c -F -- "$m" "$W/build/stage1/bin/lake" || true)
+            l=$(grep -a -c -F -- "$m" "$lib" || true)
+            r=$(cat "$T/tc/bin/lake" "$T/tc/lib/lean/libLake_shared.so" | grep -a -c -F -- "$m" || true)
+            echo "marker '$m': in build/stage1/bin/lake $a times, in build/stage1/lib/lean/libLake_shared.so $l times, in the release's bin/lake and libLake_shared.so $r times" | tee -a "$O/build.txt"
+            [ "$a" -gt 0 ] && [ "$l" -gt 0 ] || { echo "::error::the lake or Lake's library in build/stage1 lacks the marker"; exit 1; }
+          fi
+          # tests/CMakeLists.txt's CXX names CI's build/llvm-host/bin/clang++ (script/prepare-llvm-linux.sh).
+          mkdir -p "$W/build/llvm-host/bin"
+          ln -s "$(command -v clang++)" "$W/build/llvm-host/bin/clang++"
+          cat "$O/build.txt" >> "$GITHUB_STEP_SUMMARY"
+      # From here, as build-template.yml's steps from "Protect Source Tree" to "Check Source Tree Clean".
+      - name: Protect Source Tree
+        run: |
+          git status --porcelain -unormal | sort > "$RUNNER_TEMP/tree-before"
+          git ls-files -z | xargs -0 chmod a-w
+      - name: Lower perf_event_paranoid for samply
+        run: command -v sudo && sudo -n sysctl -w kernel.perf_event_paranoid=1 || true
+      - name: Test
+        id: test
+        run: |
+          ulimit -c unlimited  # coredumps
+          unset LEAN_GITHASH
+          W=$GITHUB_WORKSPACE O=$RUNNER_TEMP/s2856/out
+          mapfile -t tests < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' .github/scratch-2856/tests | grep -v '^$')
+          [ "${#tests[@]}" -gt 0 ] || { echo "::error::.github/scratch-2856/tests names no test"; exit 1; }
+          # ctest's command and timeout for each test, from the branch's tests/CMakeLists.txt: its environment
+          # section (up to `set(WITH_TEST_ENV`) makes TEST_VARS, and the Lake `add_test` gives the command.
+          python3 - "$W" "$O" "${tests[@]}" <<'PY'
+          import os, re, sys
+          W, O, tests = sys.argv[1], sys.argv[2], sys.argv[3:]
+          B = W + '/build/stage1'
+          # What that section reads, as CI's Linux release configures build/stage1: LEAN_TEST_VARS is empty and
+          # CMAKE_CXX_COMPILER is llvm-host's (prepare-llvm-linux.sh), LEAN_HEADER_SNAPSHOTS is on
+          # (build-template.yml), LEANC_OPTS is src/CMakeLists.txt's.
+          var = {'CMAKE_BINARY_DIR': B, 'CMAKE_CURRENT_BINARY_DIR': B + '/tests', 'CMAKE_SOURCE_DIR': W + '/src',
+                 'CMAKE_CURRENT_SOURCE_DIR': W + '/tests', 'LEAN_SOURCE_DIR': W + '/src', 'STAGE': '1',
+                 'LEAN_TEST_VARS': '', 'LEAN_HEADER_SNAPSHOTS': 'ON', 'LEANC_OPTS': ' -I' + B + '/include -O3 -DNDEBUG',
+                 'CMAKE_CXX_COMPILER': W + '/build/llvm-host/bin/clang++'}
+          QUOTED = r'"((?:[^"\\]|\\.)*)"'
+          def fail(msg):
+              sys.exit('::error::' + msg)
+          def expand(s):  # a CMake quoted argument: its escapes and ${VAR} references
+              def ref(m):
+                  if m.group(1) is not None:
+                      return {'n': '\n', 't': '\t', 'r': '\r'}.get(m.group(1), m.group(1))
+                  if m.group(2) not in var:
+                      fail('tests/CMakeLists.txt reads the variable ' + m.group(2) + ', which this workflow does not know')
+                  return var[m.group(2)]
+              return re.sub(r'\\(.)|\$\{(\w+)\}', ref, s)
+          text = open('tests/CMakeLists.txt').read()
+          lines = text.split('\n')
+          end = next((i for i, l in enumerate(lines) if l.startswith('set(WITH_TEST_ENV')), None)
+          if end is None:
+              fail('tests/CMakeLists.txt has no set(WITH_TEST_ENV')
+          live, in_function = [True], False
+          for l in lines[:end]:
+              s = l.strip()
+              if in_function:
+                  in_function = not s.startswith('endfunction(')
+              elif s.startswith('function('):
+                  in_function = True
+              elif m := re.match(r'if\((\w+)\)$', s):
+                  live.append(live[-1] and var.get(m.group(1), '') in ('ON', '1', 'TRUE', 'YES'))
+              elif s == 'else()':
+                  live[-1] = live[-2] and not live[-1]
+              elif s == 'endif()':
+                  live.pop()
+              elif not live[-1] or s.startswith('#'):
+                  pass
+              elif m := re.match(r'(?:set|mangle_windows_path)\((\w+)\s+' + QUOTED + r'\)', s):
+                  var[m.group(1)] = expand(m.group(2))
+              elif m := re.match(r'string\(APPEND\s+(\w+)\s+' + QUOTED + r'\)', s):
+                  var[m.group(1)] = var.get(m.group(1), '') + expand(m.group(2))
+              elif 'TEST_VARS' in s:
+                  fail(f'this workflow cannot read this line of tests/CMakeLists.txt: {s}')
+          block = re.search(r'foreach\(T \$\{LEANLAKETESTS\}\)(.*?)endforeach', text, re.S)
+          cmd = block and re.search(r'WORKING_DIRECTORY\s+"\$\{T_DIR\}"\s+COMMAND\s+bash\s+-c\s+' + QUOTED, block.group(1))
+          if not cmd:
+              fail("tests/CMakeLists.txt has no Lake add_test run by `bash -c` in the test's directory")
+          block = block.group(1)
+          script = expand(cmd.group(1))
+          excluded = re.search(r'if\(NOT T MATCHES "([^"]*)"\)', block)
+          timeouts = re.findall(r'if\(T_PATH MATCHES "([^"]*)"\)\s*set_tests_properties\("\$\{T_PATH\}" PROPERTIES TIMEOUT (\d+)\)', block)
+          plan = []
+          for t in tests:
+              path = f'tests/lake/tests/{t}/test.sh'
+              if not os.path.isfile(path):
+                  fail(f'no {path}')
+              if excluded and re.search(excluded.group(1), f'{W}/{path}'):
+                  fail(f'CI registers no test for {path} (tests/CMakeLists.txt excludes it)')
+              to = 1500  # ctest's default
+              for regex, n in timeouts:
+                  if re.search(regex, path):
+                      to = int(n)
+              plan.append(f'{t} {to}')
+          open(O + '/ctest-command.txt', 'w').write(script)
+          open(O + '/plan', 'w').write('\n'.join(plan) + '\n')
+          print('ctest command:', repr(script))
+          print('\n'.join(plan))
+          PY
+          cmd=$(< "$O/ctest-command.txt")
+          mapfile -t plan < "$O/plan"
+          # ctest's command in the test's directory. The log is read through a pipe until every process that holds
+          # it has closed it, as ctest reads a test's output, for at most 60 s past the timeout; a test whose output
+          # ends past its timeout fails, as under ctest.
+          run_test() {
+            set +e
+            local t=$1 to=$2 s st
+            s=$(date +%s%N)
+            ( cd "$W/tests/lake/tests/$t" && exec timeout --foreground -k 30 "$to" bash -c "$cmd" ) < /dev/null 2>&1 |
+              timeout -k 5 $((to + 60)) cat > "$O/test-$t.log"
+            st=("${PIPESTATUS[@]}")
+            echo "$t ${st[0]} ${st[1]} $(( ($(date +%s%N) - s) / 1000000 )) $to" > "$O/status-$t"
+          }
+          # At most NPROC at once, as `ctest -j$NPROC`.
+          for p in "${plan[@]}"; do
+            while [ "$(jobs -rp | wc -l)" -ge "$NPROC" ]; do wait -n || true; done
+            run_test "${p% *}" "${p#* }" &
+          done
+          wait
+          failed=0
+          {
+            echo '| test | exit | output pipe | seconds | timeout |'
+            echo '|---|---|---|---|---|'
+            for t in "${tests[@]}"; do
+              read -r _ rc prc ms to < "$O/status-$t"
+              echo "| $t | $rc | $prc | $((ms / 1000)).$(printf '%03d' $((ms % 1000))) | $to |"
+            done
+          } | tee "$O/summary.md"
+          for t in "${tests[@]}"; do
+            read -r _ rc prc ms to < "$O/status-$t"
+            if [ "$rc" != 0 ] || [ "$prc" != 0 ] || [ "$ms" -gt $((to * 1000)) ]; then
+              failed=1
+              echo "::error::tests/lake/tests/$t: exit $rc, output pipe $prc, $ms ms of a $to s timeout"
+              tail -n 100 "$O/test-$t.log"
+            fi
+          done
+          cat "$O/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $failed
+      - name: Unprotect Source Tree
+        run: git ls-files -z | xargs -0 chmod u+w
+        if: always()
+      - name: Check Source Tree Clean
+        run: |
+          git status --porcelain -unormal | sort > "$RUNNER_TEMP/tree-after"
+          diff -u "$RUNNER_TEMP/tree-before" "$RUNNER_TEMP/tree-after" && exit 0
+          echo "::error::the test suite left files in the checked-in source tree; write them to an ignored path instead"
+          exit 1
+        if: steps.test.conclusion != 'skipped'
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scratch-2856-tests
+          path: ${{ runner.temp }}/s2856/out
