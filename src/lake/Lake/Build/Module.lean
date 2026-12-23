@@ -1123,6 +1123,18 @@ and service compiles. It is part of the input hash, so the two settings do not s
 /-- The usage-cutoff setting as a local input of a module, the last (`ModulePreSetup.localTrace`). -/
 def usageCutoffTrace (enabled : Bool) : BuildTrace := pureTrace enabled "usage cutoff"
 
+/--
+The finer usage keys a decision reads whole (`usageKeysOff`, the effective set; an unknown name fails the build), as an
+input of a module's trace with usage cutoff on. A keep is a decision under one such set, so a module whose set changes
+is stale and decided again under the new one, while a list that names the same set in another order or with repeats
+changes nothing. It is in the module's trace alone, not its local trace (`ModulePreSetup.tracesWith`): the local trace
+binds the module's usage key (`UsekeySidecar.localHash`), which a switched key leaves valid.
+-/
+def usageKeysOffTrace : JobM BuildTrace := do
+  match ← usageKeysOff with
+  | .ok ks => return pureTrace (ks.map (·.name)) "usage keys off"
+  | .error e => error e
+
 /-- The hash of the module's local trace with the usage-cutoff setting `enabled` in place of its own. -/
 def ModulePreSetup.localHashWithCutoff (self : ModulePreSetup) (enabled : Bool) : Hash :=
   let inputs := self.localTrace.inputs.pop.push (usageCutoffTrace enabled)
@@ -1242,7 +1254,9 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       pureTrace mod.weakLeanArgs "Module.weakLeanArgs",
       pureTrace (mkRelPathString (FilePath.join "." (relPathFrom mod.pkg.dir input.path))) "Module.srcPath",
       pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv"]
-    let cutoffTrace := usageCutoffTrace (← usageCutoffEnabled)
+    let cutoff ← usageCutoffEnabled
+    let cutoffTrace := usageCutoffTrace cutoff
+    let keysOffTrace? ← if cutoff then some <$> usageKeysOffTrace else pure none
     addTrace depTrace
     baseInputs.forM addTrace
     let traceNoReads ← getTrace
@@ -1258,7 +1272,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       directImports := input.imports
       directImportArts := info.directArts
       irSigTrace := info.irSigTrace
-      dynlibs, plugins, leanOptions, reads, traceNoReads, localNoReads, cutoffTrace
+      dynlibs, plugins, leanOptions, reads, traceNoReads, localNoReads, cutoffTrace, keysOffTrace?
     }
     let (trace, localTrace) := presetup.tracesWith readsTrace?
     setTrace trace
