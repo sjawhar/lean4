@@ -13,34 +13,35 @@ import Init.System.Platform
 /-!
 # Packed usage-cutoff sidecars
 
-With usage cutoff, a module has three records beside its `.olean`: the `.usage` and the `.resolved` that Lean writes
-(`Lean.ModuleUsage.writeUsage`) and the `.usekey` that Lake makes from the part of it the compile wrote
-(`Lake.Module.acceptUsekey`). Lake keeps the three in one file, the module's pack `X.usepack` (`packOf`), so that a
-build with the cutoff on writes, restores and links one file per module more than a build with it off, and no `.hash`
-file for it.
+With usage cutoff, a module has four records beside its `.olean`: the `.usage` and the `.resolved` that Lean writes
+(`Lean.ModuleUsage.writeUsage`), the `.usekey` that Lake makes from the part of it the compile wrote
+(`Lake.Module.acceptUsekey`), and the key's importer views, `.usekeyviews`, which the key names by their digest. Lake
+keeps the four in one file, the module's pack `X.usepack` (`packOf`), so that a build with the cutoff on writes,
+restores and links one file per module more than a build with it off, and no `.hash` file for it.
 
-The pack is a header line, then the parts it holds in this order: the `.usekey`, the `.usage`, the `.resolved`. The
-header is ASCII: `lake-usepack 2 k=<entry> u=<entry> v=<entry>` and a newline, where `k`, `u` and `v` name the
-`.usekey`, the `.usage` and the `.resolved`. An entry is one of:
+The pack is a header line, then the parts it holds in this order: the `.usekey`, the `.usekeyviews`, the `.usage`, the
+`.resolved`. The header is ASCII: `lake-usepack 3 k=<entry> w=<entry> u=<entry> v=<entry>` and a newline, where `k`,
+`w`, `u` and `v` name the `.usekey`, the `.usekeyviews`, the `.usage` and the `.resolved`. An entry is one of:
 
 * `<size>:<digest>`: the pack holds the part. `<size>` is its length in bytes, `<digest>` the 32 hex digits of
   `Lean.ModuleUsage.Digest.ofBytes` of its bytes (the first 128 bits of their SHA-256).
-* `<size>@<sha256>` (`u` and `v` only): the pack does not hold the part. It is the build service's blob with the 64 hex
-  digits `<sha256>` as its SHA-256 and `<size>` as its length (`Lake.RemoteExec.Digest`), which a reader fetches by that
-  digest when it reads the record; its digest is the first 32 of those hex digits.
+* `<size>@<sha256>` (`w`, `u` and `v` only): the pack does not hold the part. It is the build service's blob with the
+  64 hex digits `<sha256>` as its SHA-256 and `<size>` as its length (`Lake.RemoteExec.Digest`), which a reader fetches
+  by that digest when it reads the record; its digest is the first 32 of those hex digits.
 * `-`: the module has no such record.
 
 The `.usekey` comes first, so that an importer, which reads only the keys of its imports, reads only the start of each
 pack (`readPrefixStamped`). The specification is `doc/dev/usepack.md`.
 
-The rest of Lake names a record by the path it had as a file of its own (`X.usekey`, `X.usage`, `X.resolved`): the
-sidecar path, from which `packOf` finds the pack and `Part.ofSidecar?` the part. `readSidecar` reads a part from the
-pack if the pack exists, and otherwise the file at the sidecar path itself, the layout Lake wrote before packs, so that
-a tree built then is read as it was. A pack that is not one of this format and version, whose size is not the one its
-header records, whose part does not have the digest its header records, or which is larger than Lake reads of a record
-file (`maxWhole`), is read as `invalid`, whichever record is asked for: the module's records are then absent, so the
-cutoff never skips the module on them and its importers take it to have no usage record. A part the pack does not hold
-is read as `remote`: the caller fetches it (`Lake.readSidecarBytes?`), and a part it cannot fetch is absent.
+The rest of Lake names a record by the path it had as a file of its own (`X.usekey`, `X.usekeyviews`, `X.usage`,
+`X.resolved`): the sidecar path, from which `packOf` finds the pack and `Part.ofSidecar?` the part. `readSidecar` reads
+a part from the pack if the pack exists, and otherwise the file at the sidecar path itself, the layout Lake wrote before
+packs, so that a tree built then is read as it was. A pack that is not one of this format and version, whose size is
+not the one its header records, whose part does not have the digest its header records, or which is larger than Lake
+reads of a record file (`maxWhole`), is read as `invalid`, whichever record is asked for: the module's records are then
+absent, so the cutoff never skips the module on them and its importers take it to have no usage record. A part the
+pack does not hold is read as `remote`: the caller fetches it (`Lake.readSidecarBytes?`), and a part it cannot fetch is
+absent.
 -/
 
 open System Lean
