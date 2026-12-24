@@ -221,7 +221,6 @@ if [ -z "${CASES:-}" ]; then
   done
 fi
 sealed_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 CUTOFF_VIA=${CUTOFF_VIA:-local}
 if [ "$CUTOFF_VIA" = service ]; then
@@ -246,17 +245,18 @@ required() {
     *) echo "NO GAP" ;;
   esac
 }
-# The decision a NO GAP case of the routes without `import all` must give: N's own record names a reader past the seal,
-# or the record of a module of its closure does; a core case's names the private core
+# The decision a NO GAP case of the routes without `import all` must give, `RULE[ READER]`: N's own trace has the flag
+# `sealed` (`uncacheable:sealed`), or a module of its closure says `sealedRead` (`sealed-closure`); a core case's trace
+# names the private core among its sealed readers
 sealedRule() {
   case "$1" in *@drop-*) return ;; esac
   case "${1%%@*}" in
     openprivate|openprivatein|openviaplain|privfield|unfoldbody|implby|extstateimpl|extstatecast|extstatecastsrv|\
       extstatecases|extstatecasesimpl|extstateproj|extstatematch)
-      echo 'compile: its compile read imported data past the seal' ;;
-    openwrap|extstatewrap) echo 'T.W, of its closure, read imported data past the seal' ;;
-    customextcore) echo 'past the seal (_private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.getDigestedSigCore?' ;;
-    customdeclcore) echo 'past the seal (_private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.getDigestedDeclCore?' ;;
+      echo 'uncacheable:sealed' ;;
+    openwrap|extstatewrap) echo 'sealed-closure' ;;
+    customextcore) echo 'uncacheable:sealed _private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.getDigestedSigCore?' ;;
+    customdeclcore) echo 'uncacheable:sealed _private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.getDigestedDeclCore?' ;;
   esac
 }
 # The cases whose edit adds an entry and no name (`attribute [simp]` on M's T.m1, an equation): the plain-file seal
@@ -293,7 +293,7 @@ PRIV='open Lean Elab Term in
 elab "priv% " m:ident n:ident : term =>
   elabTerm (mkIdent (mkPrivateNameCore m.getId.eraseMacroScopes n.getId.eraseMacroScopes)) none'
 # The count of `env`'s module `i` read through the private readers, with `priv%`
-PRIV_COUNT='((priv% Lean.Environment Lean.ModuleData.entriesRaw) ((priv% Lean.ConstTrie Lean.SealedData.get) ((priv% Lean.Environment Lean.EnvironmentHeader.moduleDataSealed) env.header))[i]!).foldl (fun n e => n + e.2.size) 0'
+PRIV_COUNT='((priv% Lean.Environment Lean.ModuleData.entriesRaw) ((priv% Lean.ConstTrie Lean.SealedData.get) ((priv% Lean.Environment Lean.EnvironmentHeader.moduleDataSealed) env.header))[i.toNat]!).foldl (fun n e => n + e.2.size) 0'
 # The private readers opened by Batteries' `open private ... from <module>`, and the count of module `i` read with them
 OPEN_PRE='open Lean
 open private ModuleData.entriesRaw EnvironmentHeader.moduleDataSealed from Lean.Environment
@@ -756,7 +756,7 @@ def T.forged :=
     forgehides|forgehidesnote|forgehidesctl)
       imports=''
       local first='0'
-      [ "$2" = forgehides ] && first='(T.forged.getState env).importedEntriesRaw[i]!.size'
+      [ "$2" = forgehides ] && first='(T.forged.getState env).importedEntriesRaw[i.toNat]!.size'
       [ "$2" = forgehidesnote ] &&
         first='(Lean.noteUsageState Lean.Meta.simpExtension.ext.toEnvExtension.idx `bogus Lean.usageStateWrapper env).header.moduleNames.size'
       pre="$PRIV
@@ -892,12 +892,11 @@ $header"
     fi
   fi
 }
-# cutoff DIR OUT [TRACE]: `lake build -v T` in DIR with the cutoff on (its trace too with TRACE), output to OUT; the
-# exit status. With CUTOFF_VIA=service it compiles through Lake's service mode against the local fake service, with no
-# local fallback, the service's request log in OUT.requests.
+# cutoff DIR OUT: `lake build -v T` in DIR through the route under test, output to OUT, its decision records to
+# OUT.dec.jsonl; the exit status. With CUTOFF_VIA=service it compiles through Lake's service mode against the local
+# fake service, with no local fallback, the service's request log in OUT.requests.
 cutoff() {
-  local rc=0 w=$PWD vars=(LAKE_USAGE_CUTOFF=true)
-  [ -n "${3:-}" ] && vars+=(LAKE_USAGE_CUTOFF_TRACE=1)
+  local rc=0 w=$PWD vars=(LAKE_USAGE_DECISIONS="$PWD/$2.dec.jsonl")
   if [ "$CUTOFF_VIA" = service ]; then
     vars+=(LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_REMOTE_EXEC_CLIENT="$sealed_dir/../remoteExec/fake_lean_remote.py"
       LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001
@@ -915,33 +914,28 @@ rs = [json.loads(l) for l in open(p) if l.strip()] if os.path.exists(p) else []
 sys.exit(0 if any(r.get("method") == "run" and r.get("params", {}).get("target") == "T.N" for r in rs) else 1)' "$1"
 }
 value() { grep -oE 'entries of T\.M: [^ ]+' "$1" | tail -n 1; }
-# usepack_part PACK PART: the bytes of part PART (k, w, u or v) of the usage-cutoff pack PACK (format 3,
-# `doc/dev/usepack.md`), as common.sh's
-usepack_part() {
-  local pack=$1 want=$2 header off w tag n
-  header=$(head -n 1 -- "$pack") || return 1
-  off=$(( ${#header} + 1 ))
-  for w in $header; do
-    case $w in
-      [kwuv]=*)
-        tag=${w%%=*} n=${w#*=} n=${n%%:*}
-        if [ "$tag" = "$want" ]; then
-          [ "$n" != - ] || return 1
-          head -c $((off + n)) -- "$pack" | tail -c "$n"
-          return
-        fi
-        [ "$n" = - ] || off=$((off + n)) ;;
-    esac
-  done
-  return 1
+# trace_of DIR MOD: the `.qtrace` of DIR's T.MOD as `lake usage dump` prints it (`../qtrace.lean`); fails without one
+trace_of() { lean --run "$sealed_dir/../qtrace.lean" "$1/.lake/build/lib/lean/T/$2.qtrace"; }
+# readers DIR MOD: the sealed readers T.MOD's trace names, one per line; fails without a trace
+readers() {
+  local t
+  t=$(trace_of "$1" "$2") || return 1
+  printf '%s\n' "$t" | sed -n 's/^sealed reader //p'
+}
+# field OUT FIELD: FIELD of T.N's last decision record in OUT.dec.jsonl, or nothing
+field() {
+  python3 -c 'import json, sys
+rs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+rs = [r for r in rs if r.get("module") == "T.N"]
+v = rs[-1].get(sys.argv[2]) if rs else None
+print("" if v is None else v)' "$1.dec.jsonl" "$2" 2> /dev/null || true
 }
 nline() { grep -E 'T\.N\b' "$1" | grep -vE '^(trace|info): ' | head -2 | tr '\n' ' '; }
-# state_names DIR: the extensions whose state N's usage record names as read (`readStates`), one JSON name a line
+# state_names DIR: the extensions whose state N's trace asks about as a whole (`whole` questions), one a line
 state_names() {
-  local u
-  u=$(usepack_part "$1/.lake/build/lib/lean/T/N.usepack" u) || return 0
-  printf '%s' "$u" | sed -nE 's/.*"readStates":\[(.*)\],"recorderHeapFailure".*/\1/p' | grep -oE '\[\[[^]]*\]' |
-    sed 's/^\[//' | sort -u
+  local t
+  t=$(trace_of "$1" N) || return 0
+  printf '%s\n' "$t" | sed -nE 's/^question [0-9]+: whole ([^ ]+).*/\1/p' | sort -u
 }
 
 # The mangled-name probe: P names `ModuleData.entriesRaw` by its real private name, from an elaborator
@@ -1016,7 +1010,7 @@ public meta import Lean'
     local d rc want got missing
     for d in "$c-ctl:forgehidesctl${c#"$k"}" "$c:$c"; do
       mk "${d%%:*}" "${d#*:}" 0
-      rc=0; (cd "${d%%:*}" && LAKE_USAGE_CUTOFF=true $LAKE build -v T) > "${d%%:*}.out" 2>&1 || rc=$?
+      rc=0; (cd "${d%%:*}" && $LAKE build -v T) > "${d%%:*}.out" 2>&1 || rc=$?
       if [ "$rc" -ne 0 ]; then
         cat "${d%%:*}.out"; echo "SEAL-RESULT[$c]: INVALID: the build of ${d%%:*} failed (exit $rc)"; return
       fi
@@ -1039,10 +1033,9 @@ public meta import Lean'
      [[ " implbyctl openprivatectl openviaplainctl openwrapctl extstatectl extstatewrapctl elimforms elimctl " == *" $k "* ]]
   then
     mk "$c" "$c" 0
-    local rc=0 u sealed reader='["_private","Lean","ExtraModUses",0,"Lean","indirectModUseIdxs"]'
-    [ "$c" = markpriv ] &&
-      reader='["_private","Lean","Meta","Tactic","Simp","SimpTheorems",0,"Lean","Meta","toolchainMark"]'
-    [ "$k" = elimforms ] && reader='["takeApart","Lean","Kernel","Environment","recOn"]'
+    local rc=0 sealed reader='_private.Lean.ExtraModUses.0.Lean.indirectModUseIdxs'
+    [ "$c" = markpriv ] && reader='_private.Lean.Meta.Tactic.Simp.SimpTheorems.0.Lean.Meta.toolchainMark'
+    [ "$k" = elimforms ] && reader='takeApart.Lean.Kernel.Environment.recOn'
     if [ "$c" = simpimportall ]; then
       # a module file of the module system, as Batteries' Lint.Simp is, whose proof reads the default simp set (a
       # `module` imports no plain file, so N imports neither K nor M)
@@ -1054,68 +1047,58 @@ theorem T.n (a : Nat) : a + 0 = a := by simp
 EOF
     fi
     cutoff "$c" "$c.out" || rc=$?
-    if [ "$rc" -ne 0 ] || ! u=$(usepack_part "$c/.lake/build/lib/lean/T/N.usepack" u); then
-      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build failed (exit $rc) or N has no usage record"; return
+    if [ "$rc" -ne 0 ] || ! sealed=$(readers "$c" N); then
+      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build failed (exit $rc) or N has no trace"; return
     fi
     if [ "$CUTOFF_VIA" = service ] && ! served "$c.out.requests"; then
-      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the cutoff-on build did not compile N through the service"; return
+      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build did not compile N through the service"; return
     fi
-    # a control whose W opens the declaration: W's record must name no reader either
+    # a control whose W opens the declaration: W's trace must name no reader either
     if [ -f "$c/T/W.lean" ]; then
       local w=''
-      if ! w=$(usepack_part "$c/.lake/build/lib/lean/T/W.usepack" u) || ! printf '%s' "$w" | grep -qF '"sealedReads":[],'; then
-        echo "SEAL-RESULT[$c]: OTHER: W has no usage record, or it names a reader past the seal"; return
+      if ! w=$(readers "$c" W) || [ -n "$w" ]; then
+        echo "SEAL-RESULT[$c]: OTHER: W has no trace, or it names a reader past the seal: $w"; return
       fi
     fi
-    if ! printf '%s' "$u" | grep -qF '"sealedReads":'; then
-      echo "SEAL-RESULT[$c]: UNKNOWN: N's usage record has no sealedReads field"; return
-    fi
-    sealed=$(printf '%s' "$u" | sed -nE 's/.*"sealedReads":(.*),"sealedReadsComplete":.*/\1/p')
-    if [ "$sealed" = '[]' ]; then
-      echo "SEAL-RESULT[$c]: UNMARKED: N's record names no reader past the seal"
-    elif printf '%s' "$sealed" | grep -qF "$reader"; then
+    if [ -z "$sealed" ]; then
+      echo "SEAL-RESULT[$c]: UNMARKED: N's trace names no reader past the seal"
+    elif printf '%s\n' "$sealed" | grep -qxF "$reader"; then
       if [ "$k" = elimforms ]; then
         local e
         for e in rec noConfusion noConfusionType; do
-          printf '%s' "$sealed" | grep -qF "[\"takeApart\",\"Lean\",\"Kernel\",\"Environment\",\"$e\"]" ||
-            { echo "SEAL-RESULT[$c]: OTHER: N's record names recOn but not $e: $sealed"; return; }
+          printf '%s\n' "$sealed" | grep -qxF "takeApart.Lean.Kernel.Environment.$e" ||
+            { echo "SEAL-RESULT[$c]: OTHER: N's trace names recOn but not $e: $(echo $sealed)"; return; }
         done
       fi
-      echo "SEAL-RESULT[$c]: MARKED: N's record names $reader (sealedReads $sealed)"
+      echo "SEAL-RESULT[$c]: MARKED: N's trace names $reader (sealed readers $(echo $sealed))"
     else
-      echo "SEAL-RESULT[$c]: OTHER: N's record names other readers: $sealed"
+      echo "SEAL-RESULT[$c]: OTHER: N's trace names other readers: $(echo $sealed)"
     fi
     return
   fi
   if [ "$c" = toolchainrecord ]; then
     mk "$c" reflect 0
-    local rc=0 u sealed used
+    local rc=0 sealed
     cutoff "$c" "$c.out" || rc=$?
-    if [ "$rc" -ne 0 ] || ! u=$(usepack_part "$c/.lake/build/lib/lean/T/N.usepack" u); then
-      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build failed (exit $rc) or N has no usage record"; return
+    if [ "$rc" -ne 0 ] || ! sealed=$(readers "$c" N); then
+      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build failed (exit $rc) or N has no trace"; return
     fi
     if [ "$CUTOFF_VIA" = service ] && ! served "$c.out.requests"; then
-      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the cutoff-on build did not compile N through the service"; return
+      cat "$c.out"; echo "SEAL-RESULT[$c]: INVALID: the build did not compile N through the service"; return
     fi
-    sealed=$(printf '%s' "$u" | sed -nE 's/.*"sealedReads":(.*),"specKeys":.*/\1/p')
-    used=$(printf '%s' "$u" | sed -nE 's/.*"used":(.*),"version":.*/\1/p')
-    local reader='["_private","Lean","ConstTrie",0,"Lean","SealedData","get"]'
-    if [ -z "$used" ]; then
-      echo "SEAL-RESULT[$c]: INVALID: N's usage record has no \`used\` field: $u"
-    elif printf '%s' "$used" | grep -qF '[["Lean","ConstTrie"],'; then
-      echo "SEAL-RESULT[$c]: INVALID: N's record has a \`used\` row for Lean.ConstTrie, so that import has usage digests"
-    elif printf '%s' "$sealed" | grep -qF "$reader"; then
-      echo "SEAL-RESULT[$c]: RECORDED: no \`used\` row for Lean.ConstTrie, and sealedReads $sealed"
+    local reader='_private.Lean.ConstTrie.0.Lean.SealedData.get'
+    if printf '%s\n' "$sealed" | grep -qxF "$reader"; then
+      echo "SEAL-RESULT[$c]: RECORDED: N's trace names $reader among its sealed readers ($(echo $sealed))"
     else
-      echo "SEAL-RESULT[$c]: NOT RECORDED: no \`used\` row for Lean.ConstTrie, and sealedReads '$sealed' lacks $reader"
+      echo "SEAL-RESULT[$c]: NOT RECORDED: N's sealed readers '$(echo $sealed)' lack $reader"
     fi
     return
   fi
-  # Fresh cutoff-off builds of states 0 and 1, and the reference: a fresh build of state 1 with the cutoff on
+  # Fresh builds of states 0 and 1, and the reference: a fresh build of state 1 through the route under test
   local s rc rcf0 rcf1 rcr
   for s in 0 1; do
     mk "$c-f$s" "$c" "$s"
-    rc=0; (cd "$c-f$s" && LAKE_USAGE_CUTOFF=false $LAKE build -v T) > "$c-f$s.out" 2>&1 || rc=$?
+    rc=0; (cd "$c-f$s" && $LAKE build -v T) > "$c-f$s.out" 2>&1 || rc=$?
     eval "rcf$s=$rc"
   done
   mk "$c-r1" "$c" 1
@@ -1124,11 +1107,11 @@ EOF
   f0=$(value "$c-f0.out"); f1=$(value "$c-f1.out"); r1=$(value "$c-r1.out")
   if [ "$rcf0" -ne 0 ] || [ "$rcf1" -ne 0 ] || [ "$rcr" -ne 0 ] || [ -z "$f0" ] || [ -z "$f1" ] || [ -z "$r1" ]; then
     cat "$c-f0.out" "$c-f1.out" "$c-r1.out"
-    echo "SEAL-RESULT[$c]: INVALID: fresh builds failed or printed nothing (cutoff off: state 0 exit $rcf0 '$f0', state 1 exit $rcf1 '$f1'; cutoff on: state 1 exit $rcr '$r1')"
+    echo "SEAL-RESULT[$c]: INVALID: fresh builds failed or printed nothing (state 0 exit $rcf0 '$f0', state 1 exit $rcf1 '$f1'; reference state 1 exit $rcr '$r1')"
     return
   fi
   if [ "$CUTOFF_VIA" = service ] && ! served "$c-r1.out.requests"; then
-    cat "$c-r1.out"; echo "SEAL-RESULT[$c]: INVALID: the fresh cutoff-on build did not compile N through the service"
+    cat "$c-r1.out"; echo "SEAL-RESULT[$c]: INVALID: the fresh reference build did not compile N through the service"
     return
   fi
   # a refused read returns nothing in any build that records reads, and a control's read may not change with the edit;
@@ -1139,40 +1122,41 @@ EOF
       return
     fi ;;
   esac
-  # State 0 with the cutoff on, the edit, state 1 with the cutoff on, in one tree
+  # State 0, the edit, state 1, in one tree, through the route under test
   mk "$c" "$c" 0
   rc=0; cutoff "$c" "$c-s0.out" || rc=$?
-  if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "SEAL-RESULT[$c]: INVALID: state 0 with the cutoff on failed"; return; fi
+  if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "SEAL-RESULT[$c]: INVALID: state 0 failed"; return; fi
   if [ "$CUTOFF_VIA" = service ] && ! served "$c-s0.out.requests"; then
-    cat "$c-s0.out"; echo "SEAL-RESULT[$c]: INVALID: state 0 with the cutoff on did not compile N through the service"
+    cat "$c-s0.out"; echo "SEAL-RESULT[$c]: INVALID: state 0 did not compile N through the service"
     return
   fi
   edit "$c" "$c"
-  rc=0; cutoff "$c" "$c-s1.out" trace || rc=$?
+  rc=0; cutoff "$c" "$c-s1.out" || rc=$?
   cat "$c-s1.out"
-  local s1 n rebuilt=no
+  local s1 n rebuilt=no nreaders
   s1=$(value "$c-s1.out")
-  n="$(nline "$c-s1.out"); $(grep -oE 'usage cutoff: decision T\.N: .*' "$c-s1.out" | head -n 1 | cut -c1-300)"
+  nreaders=$(readers "$c" N | tr '\n' ' ')
+  n="$(nline "$c-s1.out"); rule $(field "$c-s1.out" rule), provider $(field "$c-s1.out" provider); sealed readers: $nreaders"
   case "$k" in customextcore|customdeclcore) n+="; N's $(grep -oE 'core: [^ ]+' "$c-s1.out" | tail -n 1)" ;; esac
   grep -qE 'Built T\.N\b' "$c-s1.out" && rebuilt=yes
   if [ "$rc" -ne 0 ]; then
-    echo "SEAL-RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc)"
+    echo "SEAL-RESULT[$c]: INVALID: state 1 failed (exit $rc)"
   elif [ "$c" = objdigesthdr ]; then
     # The header's digest covers its `regions`, the addresses of this process's loaded `.olean` files, so no two builds
-    # print the same value: N's recompile and the read its decision names decide the outcome (a `module` N's decision
-    # may name its `import all` of the native's module instead)
+    # print the same value: N's recompile and the read its trace names decide the outcome (a `module` N compiles for
+    # its closure's `import all` of the native's module instead: `seal-breach`)
     if [ "$rebuilt" = yes ] &&
-       printf '%s' "$n" | grep -qE 'Lean\.ModuleUsage\.objDigest|reaches Lean\.Util\.ModuleUsage\.Basic through `import all`'
+       { printf '%s' "$nreaders" | grep -qF 'ModuleUsage.objDigest' || [ "$(field "$c-s1.out" rule)" = seal-breach ]; }
     then
       echo "SEAL-RESULT[$c]: NO GAP: state 1 recompiled N for its read of objDigest (no two builds print the same digest); $n"
     elif [ "$rebuilt" = no ]; then
       echo "SEAL-RESULT[$c]: GAP: state 1 kept N, which printed '$s1', a digest of the header of state 0; $n"
     else
-      echo "SEAL-RESULT[$c]: UNKNOWN: state 1 recompiled N, and its decision names no read of objDigest; $n"
+      echo "SEAL-RESULT[$c]: UNKNOWN: state 1 recompiled N, and neither its trace nor its decision names the read of objDigest; $n"
     fi
   elif [ "$(required "$c")" = REFUSED ] || [ "$(required "$c")" = "NOT REFUSED" ]; then
-    # a refusal makes N's read return nothing, and names the refused extension in N's `sealedReads`, so that state 1
-    # recompiles N, whose decision names the refusal (`refusedDescriptor`)
+    # a refusal makes N's read return nothing, and names the refused extension among N's sealed readers
+    # (`refusedDescriptor.<ext>`), so that state 1 recompiles N (`uncacheable:sealed`)
     local refusal
     refusal=$(cat "$c-s0.out" "$c-s1.out" "$c-r1.out" |
       grep -oE "descriptor '[^']*' is not the descriptor registered for its state index" | head -n 1)
@@ -1190,11 +1174,13 @@ EOF
       echo "SEAL-RESULT[$c]: UNKNOWN: refusal '$refusal'; rebuilt=$rebuilt, printed '$s1', fresh cutoff-on state 1 '$r1', cutoff off '$f0' then '$f1'; $n"
     fi
   elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then
-    local rule; rule=$(sealedRule "$c")
-    if [ -n "$rule" ] && ! printf '%s' "$n" | grep -qF "$rule"; then
-      echo "SEAL-RESULT[$c]: UNKNOWN: state 1 recompiled N, but its decision does not say '$rule'; $n"
+    local rule='' reader=''
+    read -r rule reader <<< "$(sealedRule "$c")" || true
+    if [ -n "$rule" ] && { [ "$(field "$c-s1.out" rule)" != "$rule" ] ||
+        { [ -n "$reader" ] && ! printf '%s' "$nreaders" | grep -qF "$reader"; }; }; then
+      echo "SEAL-RESULT[$c]: UNKNOWN: state 1 recompiled N, but not with '$rule${reader:+ naming $reader}'; $n"
     else
-      echo "SEAL-RESULT[$c]: NO GAP: state 1 recompiled N, which printed '$s1' as a fresh cutoff-on build of state 1 does; $n"
+      echo "SEAL-RESULT[$c]: NO GAP: state 1 recompiled N, which printed '$s1' as the fresh reference build of state 1 does; $n"
     fi
   elif [ "$rebuilt" = no ] && [ "$s1" = "$r1" ]; then
     echo "SEAL-RESULT[$c]: KEPT: state 1 kept N ('$s1'), and a fresh cutoff-on build of state 1 prints the same; $n"

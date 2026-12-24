@@ -9,10 +9,6 @@
 # (RedEnvAPI-01, -03) and RedUnsafe (postsnap); each but the controls kept a stale N on the first sealed-reads round
 # (86e72731f7).
 #
-# The edits of the cases that also run as `module` files (usageCutoffModulesExtPolicy) add no definition: there the
-# key pins the IR of the closure's `module` files (`UsageSidecar.pins`), so that a new definition in M would compile N
-# at any toolchain, and no stale keep could show.
-#
 # Cases (CASES, default all), each with the outcome it requires:
 #   mapdeclorder     KEPT     K's `mkMapDeclarationExtension` exporter writes the map in reverse order; N prints whether
 #                             `find?` finds T.b1; M also declares 16 other declarations, and the edit adds their
@@ -110,9 +106,6 @@ required() {
     *) echo "NO GAP" ;;
   esac
 }
-
-# The keyall cases print what only a compile with the cutoff on runs (the registration's key over M's entries)
-fresh_cutoff() { case "$1" in keyall*) echo true ;; *) echo false ;; esac; }
 
 # Each N prints `value=<v>;`, but those of codeexec-04's cases, whose value is K's import callback's line in N's block
 extract() {
