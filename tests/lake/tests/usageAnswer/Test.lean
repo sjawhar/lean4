@@ -198,6 +198,36 @@ def views (failures : IO.Ref (Array String)) : IO Unit := do
       hasIR := true })
     "views: the IR-only import has no data"
 
+/-- Keyed entries (PC-S3-entries, R2.6.1): `entry ext k` over the stored keys of several contributors' `entries`. -/
+def keyedEntries (failures : IO.Ref (Array String)) : IO Unit := do
+  let qk := ask {kind := .entry, names := #[`ext, `k]}
+  let qj := ask {kind := .entry, names := #[`ext, `j]}
+  let under (key : Name) (d : Digest) (c : Contrib) : Contrib := {c with entries := c.entries.push (.plain, `ext, key, d)}
+  let ans (recs : Array Contrib) (roots : Array Name) (q : Question) : IO Digest :=
+    return (← answerOf recs roots q).digest
+  let a := record `A
+  let b := record `B
+  let m := record `M
+  check failures ((← ans #[a, b] #[`A, `B] qk) == Digest.absent) "keyed entries: no holder of k answers absent"
+  let k1 ← ans #[a, under `k (dig 1) b] #[`A, `B] qk
+  check failures (k1 != Digest.absent) "keyed entries: an entry under k in a contributor changes entry(ext, k)"
+  check failures ((← ans #[a, under `k (dig 1) b] #[`A, `B] qj) == Digest.absent)
+    "keyed entries: an entry under k leaves entry(ext, j)"
+  let both ← ans #[under `k (dig 1) a, under `k (dig 2) b] #[`A, `B] qk
+  check failures (both == Answer.ordered #[(`A, dig 1), (`B, dig 2)])
+    "keyed entries: a key two contributors hold answers both items, with their modules, in import order"
+  check failures ((← ans #[under `k (dig 1) a, under `k (dig 1) b] #[`A, `B] qk) !=
+      (← ans #[under `k (dig 1) a, b] #[`A, `B] qk))
+    "keyed entries: two modules holding equal entries differ from one"
+  check failures ((← ans #[under `k (dig 1) a, under `k (dig 2) b] #[`B, `A] qk) != both)
+    "keyed entries: two holders of k that swap change the answer"
+  check failures ((← ans #[under `k (dig 1) a, under `k (dig 2) b, m] #[`M, `A, `B] qk) == both &&
+      (← ans #[under `k (dig 1) a, under `k (dig 2) b, m] #[`A, `M, `B] qk) == both)
+    "keyed entries: a module with no entry under k joining or moving leaves the answer"
+  let unv ← answerOf #[a, under `k unvouchedDigest b] #[`A, `B] qk
+  check failures (!unv.holds unv.digest && !unv.holds k1)
+    "keyed entries: an unvouched entry under k makes the answer never hold"
+
 def main : IO UInt32 := do
   let failures ← IO.mkRef #[]
   for k in keyedCases do keyed failures k
@@ -384,6 +414,7 @@ def main : IO UInt32 := do
     (rootIsModule := true)
   check failures (whole.digest != ia) "modules: the whole list is another question than its `importAll` part"
   views failures
+  keyedEntries failures
   let fs ← failures.get
   if fs.isEmpty then
     IO.println "usageAnswer: all checks passed"

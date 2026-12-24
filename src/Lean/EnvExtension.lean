@@ -361,7 +361,11 @@ structure KeyedEntriesExtension (α : Type) where private mk ::
   private ext : PersistentEnvExtension (KeyedEntry α) (KeyedEntry α) (Array (KeyedEntry α))
   private entryKey : α → Name
 
-instance : Inhabited (KeyedEntriesExtension α) := ⟨⟨default, fun _ => .anonymous⟩⟩
+/-- The value `initialize` needs for its declaration (`Inhabited`), which the registration replaces before any read.
+Its descriptor is no registered one, so a recording reader refuses it (`refuseDescriptor`). -/
+def KeyedEntriesExtension.placeholder : KeyedEntriesExtension α := ⟨default, fun _ => .anonymous⟩
+
+instance : Inhabited (KeyedEntriesExtension α) := ⟨KeyedEntriesExtension.placeholder⟩
 
 /-- Registers a keyed-entries extension (`KeyedEntriesExtension`), whose `entryKey` gives each value its key when a
 command adds it. The helper builds every function the read policy vouches for (an import that builds nothing from the
