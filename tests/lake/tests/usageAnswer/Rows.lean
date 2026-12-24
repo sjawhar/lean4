@@ -81,13 +81,22 @@ def viewsOf (c : Contrib) : Array View := if c.isModule then #[.exported, .priva
 def partNames (c : Contrib) : Array String :=
   if c.isModule then #["olean", "olean.server", "olean.private", "ir.sig", "ir"] else #["olean"]
 
+/-- `xs` in a record's order: by view, then by name (`Name.quickLt`, the order of name ids). -/
+def byViewName {α : Type} [Inhabited α] (view : α → View) (name : α → Name) (xs : Array α) : Array α :=
+  xs.qsort fun a b => (view a).tag < (view b).tag || ((view a).tag == (view b).tag && Name.quickLt (name a) (name b))
+
+/-- `c` with the sections these rows fill in a record's order. -/
+def sorted (c : Contrib) : Contrib :=
+  {c with consts := byViewName (·.view) (·.name) c.consts, whole := byViewName (·.1) (·.2.1) c.whole,
+    header := c.header.qsort (·.1.tag < ·.1.tag)}
+
 /-- Writes each record's parts (bytes that move with the record's sections) and its `.qcontrib`, bound to them;
 returns the setup's import artifacts and the producers' digests. -/
 def writeRecords (dir : FilePath) (recs : Array Contrib) : IO (NameMap ImportArtifacts × NameMap Sha256) := do
   let mut arts : NameMap ImportArtifacts := {}
   let mut digests : NameMap Sha256 := {}
   for c in recs do
-    let base := c.withViews (viewsOf c)
+    let base := (sorted c).withViews (viewsOf c)
     let stem := dir / c.module.toString
     let mut outputs := #[]
     for p in partNames c do
@@ -313,7 +322,10 @@ def rows : Array Row := #[
 def main : IO UInt32 := do
   let mut failed := 0
   for r in rows do
-    match ← runRow r with
+    let result ← match ← (runRow r).toBaseIO with
+      | .ok result => pure result
+      | .error e => pure (some s!"an error: {e}")
+    match result with
     | none => IO.println s!"ok: {r.name}: {r.expect}"
     | some got =>
       IO.println s!"FAIL: {r.name}: expected {r.expect}{r.failing?.elim "" (s!" at {·.render}")}, got {got}"
