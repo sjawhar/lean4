@@ -12,6 +12,8 @@ import Init.Data.String.Search
 import Init.Data.String.TakeDrop
 import Init.Data.String.Legacy
 import Lean.Util.Path
+import Lean.Util.ToolchainDigest
+import Lean.Util.RuntimeDigest
 
 public section
 
@@ -33,7 +35,10 @@ path), `readdir`, `exec` (the program `IO.Process.spawn` runs; each `PATH` candi
 (`Lean.ModuleUsage.fileDigest`, `fileDigestStamped`, `readFileStamped`), `stamp` (`fileStamp`, `fileMode`, and
 `fileDigestStamped` and `readFileStamped`, which return the file's stamp beside its digest or bytes), `statfs`
 (`stampsFine`), `dlopen` (`Lean.loadDynlib`, `loadPlugin`; a name with no directory part, which the loader looks up on
-its own search path, not in the working directory, as given, with no object), `create` (an allocation at a fixed name:
+its own search path, not in the working directory, as given, with no object; and each object the loader mapped after
+the process started, the library and every one it pulled in or the C library loaded later, at the path it was mapped
+from, with all its bytes, `Lean.ModuleUsage.loadedObjects`, whose `mapping` entry, state `unmatched`, is such an object
+that matched no file at its path), `create` (an allocation at a fixed name:
 a write-mode open, `IO.FS.createDir`, `Lean.saveModuleData` of the name it writes, through a temporary file it renames
 there, which the record leaves out; a write, an append or a save over a name that holds an object allocates nothing),
 `mktemp` (an allocation at a random name: `IO.FS.createTempFile`, `createTempDir`), `remove` (`IO.FS.removeFile`),
@@ -43,8 +48,9 @@ there, which the record leaves out; a write, an append or a save over a name tha
 each with the object it found
 at the name before, or `system`, a query of the machine's state (`Std.Internal.UV.System.cpuInfo`, `uptime`, the memory
 queries, `osHomedir`, `osGetPasswd`, `osGetGroup`, `osGetHostname`, `osUname`, `osGetPriority`, `osSetPriority`,
-`Std.Net.interfaceAddresses`, `Std.Internal.UV.DNS.getAddrInfo` and `getNameInfo`), whose spelling is the function's
-name, or a read of the process's environment or working directory: `getenv` (`IO.getEnv`,
+`Std.Net.interfaceAddresses`, `Std.Internal.UV.DNS.getAddrInfo` and `getNameInfo`), or `tcp` and `udp`, an operation on
+a socket (`Std.Internal.UV.TCP.Socket` and `UDP.Socket`: a connect, bind, accept, send or receive, state `call`), whose
+spelling is the function's name, or a read of the process's environment or working directory: `getenv` (`IO.getEnv`,
 `Std.Internal.UV.System.osGetenv`: the variable's name, with the state `set` or `unset`, never its value), `environ`
 (`Std.Internal.UV.System.osEnviron`: the name `(environment)`, state `set`) or `cwd` (`IO.currentDir`,
 `IO.Process.getCurrentDir`, `Std.Internal.UV.System.cwd`: the working directory's path, state `dir`), each of which has
@@ -67,14 +73,13 @@ module on the search path (`Lean.SearchPath.withoutReadRecord`).
 
 namespace Lean.ReadRecord
 
-/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 7
-holds observations that version 6 did not record, so a record of version 6 may lack one that leaves a compile with no
-key: a write, an append or a save of module data over a name that holds an object (a `create` that allocated nothing),
-`chmod`, `chdir`, the queries of the machine's state (`system`), the reads of the process's environment and working
-directory (`getenv`, `environ`, `cwd`), `IO.appPath` (`exists`), the stamp of `fileDigestStamped` and `readFileStamped`
-(`stamp`), a lock attempt (a `varied` read), a bare library name (`dlopen` with no object), and a `varied` state; and it
-holds entries that name no path (`lean_io_record_name`: no device, and a spelling not made absolute). -/
-def version : Nat := 7
+/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 8
+holds observations that version 7 did not record, so a record of version 7 may lack one that leaves a compile with no
+key: a TCP or UDP operation (`tcp`, `udp`), and an object the dynamic loader mapped after the process started (a
+`dlopen` of each library a load pulled in, with its bytes, or a `mapping` that could not be matched to its file); and
+its writer keeps every observation of a toolchain path but the import loader's own loads of the files the toolchain's
+manifest lists (`keyedByToolchain`). -/
+def version : Nat := 8
 
 /-- Starts the read record of this process; before it, the runtime records nothing. -/
 @[extern "lean_io_start_read_record"]
@@ -92,10 +97,13 @@ opaque take : IO (Array (Array String))
 opaque digest (bytes : @& ByteArray) (n : USize) : UInt64
 
 /--
-The operations whose observation of a path under the toolchain Lake keys by the toolchain's identity: an existence
-check, an open, an `mmap`, a `dlopen` and an `exec`. A `metadata`, `lstat`, `realpath`, `samefile`, `stamp`, `statfs`
-or `readdir` under the toolchain stays in the record, and leaves the compile with no key: a toolchain install's
-modification times, real paths and listings differ between machines with the same toolchain.
+The operations by which the import loader's own loads (phase `h` alone) of a file of the toolchain's manifest are keyed
+by the toolchain's identity (`keyedByToolchain`): an existence check, an open, an `mmap`, a `dlopen` and an `exec`.
+Every other observation of a toolchain path stays in the record: one by compile-time code, which Lake checks against
+the file's bytes as it checks any other file's (`Lake.ReadCheck`), since the compiler's identity is of normalized bytes
+and covers no file of Lake; one of a file the manifest does not list; and a `metadata`, `lstat`, `realpath`, `samefile`,
+`stamp`, `statfs` or `readdir`, which leaves the compile with no key: a toolchain install's modification times, real
+paths and listings differ between machines with the same toolchain.
 -/
 def toolchainKeyedOps : Array String := #["exists", "open", "mmap", "dlopen", "exec"]
 
@@ -119,6 +127,15 @@ def normalizePath (path : String) : Option String := Id.run do
 /-- Whether the normalized `path` is the normalized `dir` or under it. -/
 def isUnder (dir path : String) : Bool :=
   path == dir || path.startsWith (if dir.endsWith "/" then dir else dir ++ "/")
+
+/--
+The files of the toolchain at `sysroot` that its manifest (`Lean.Toolchain.manifestFile`) lists, by their real paths
+(normalized); empty if the manifest cannot be read.
+-/
+def listedFiles (sysroot : System.FilePath) : IO (Std.HashSet String) := do
+  let some root := (← (IO.FS.realPath sysroot).toBaseIO).toOption.bind (normalizePath ·.toString) | return {}
+  let .ok m ← Lean.Toolchain.readManifest sysroot | return {}
+  return m.paths.foldl (init := {}) fun s p => s.insert (if root == "/" then "/" ++ p else root ++ "/" ++ p)
 
 /-- The normalized real path of `path`: its directory's (`IO.FS.realPath`, once per directory in `dirs`) and its own
 name, unless it is itself a link, whose target is resolved; `none` if it has none (e.g., it does not exist). -/
@@ -161,23 +178,25 @@ def underToolchain (roots : Array (String × String)) (spelled real : String) : 
 /--
 Whether the record leaves out `entry` (`#[spelling, op, phases, state, dev, ino, created, read]`): an observation that
 Lake keys by the toolchain's identity, given that the record names the toolchain Lake runs (`Lake.ModuleReads.classify`
-refuses a record that names another): an operation of `toolchainKeyedOps` that allocated nothing, of a path in the
-toolchain (`underToolchain`: its spelling, lexically normalized, under one of `roots`, the record's own `sysroot` and
-`libDir`, and its real path, that of the spelling as the compile gave it, under that directory's real path). A
-spelling that leaves the toolchain by `..` or through a link in it stays in the record, as does one whose real path is
-unknown, and one of an object the compile did not reach (no device), which has no real path: the filter does not look
-it up, so that its own lookups (which the record's test hook `LEAN_TEST_HOLD_AFTER` also sees) observe only objects
-that exist.
+refuses a record that names another): a load by the import loader alone (phase `h`), by an operation of
+`toolchainKeyedOps` that allocated nothing, of a file the toolchain's manifest lists (`listed`, by its real path), whose
+path is in the toolchain (`underToolchain`: its spelling, lexically normalized, under one of `roots`, the record's own
+`sysroot` and `libDir`, and its real path, that of the spelling as the compile gave it, under that directory's real
+path). A spelling that leaves the toolchain by `..` or through a link in it stays in the record, as does one whose real
+path is unknown, and one of an object the compile did not reach (no device), which has no real path: the filter does
+not look it up, so that its own lookups (which the record's test hook `LEAN_TEST_HOLD_AFTER` also sees) observe only
+objects that exist.
 -/
 def keyedByToolchain (roots : Array (String × String)) (dirs : IO.Ref (Std.HashMap String (Option String)))
-    (entry : Array String) : IO Bool := do
-  unless entry[6]? != some "1" && toolchainKeyedOps.contains (entry[1]?.getD "") do return false
+    (listed : Std.HashSet String) (entry : Array String) : IO Bool := do
+  unless entry[2]? == some "h" && entry[6]? != some "1" && toolchainKeyedOps.contains (entry[1]?.getD "") do
+    return false
   if (entry[4]?.getD "").isEmpty then return false
   let spelling := entry[0]?.getD ""
   let some p := normalizePath spelling | return false
   unless roots.any (isUnder ·.1 p) do return false
   let some real ← realPathVia dirs spelling | return false
-  return underToolchain roots p real
+  return underToolchain roots p real && listed.contains real
 
 /--
 Whether the record leaves out `entry` by the handed rule (`lean --reads-handed`, a compile on the build service): a load
@@ -218,14 +237,16 @@ def Plant.ofEnv (v : Option String) : Plant :=
 
 /--
 The observations `reads` of a record whose working directory is `cwd` and whose toolchain is `sysroot` and `libDir`,
-less those it leaves out (`keyedByToolchain`, and with `handed?`, the import artifacts the request handed a compile on
-the build service, `keyedAsHanded`), in their order; with a planted defect (`Plant`), less others too. With them, the
-fields under which it left observations out (`filtered`), in the order `libDir`, `sysroot`, `handed`: an observation
-under the `libDir` (its spelling, normalized) counts under the `libDir`, any other of the toolchain under the
-`sysroot`; `handed` is listed whenever `handed?` is given.
+whose manifest lists the files `listed` (`listedFiles`), less those it leaves out (`keyedByToolchain`, and with
+`handed?`, the import artifacts the request handed a compile on the build service, `keyedAsHanded`), in their order;
+with a planted defect (`Plant`), less others too. With them, the fields under which it left observations out
+(`filtered`), in the order `libDir`, `sysroot`, `handed`: an observation under the `libDir` (its spelling, normalized)
+counts under the `libDir`, any other of the toolchain under the `sysroot`; `handed` is listed whenever `handed?` is
+given.
 -/
 def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (plant := Plant.none)
-    (handed? : Option (Std.HashSet String) := none) : IO (Array (Array String) × Array String) := do
+    (handed? : Option (Std.HashSet String) := none) (listed : Std.HashSet String := {}) :
+    IO (Array (Array String) × Array String) := do
   let roots ← toolchainRoots sysroot libDir
   let lib? := normalizePath libDir
   let dirs ← IO.mkRef ({} : Std.HashMap String (Option String))
@@ -240,7 +261,7 @@ def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (
       | .toolchain => pure ((normalizePath spelling).any fun p => roots.any (isUnder ·.1 p))
       | .prefix => pure (toolchainKeyedOps.contains (e[1]?.getD "") &&
           #[sysroot, libDir].any fun (d : String) => spelling.startsWith d)
-      | _ => keyedByToolchain roots dirs e
+      | _ => keyedByToolchain roots dirs listed e
     if drop then
       if (lib?.bind fun l => (normalizePath spelling).map (isUnder l)).getD false then underLib := true
       else underSys := true
@@ -265,7 +286,9 @@ request handed, `imports` (the setup's `importArts`, `keyedAsHanded`), with the 
 so that the writer's own lookups (`getBuildDir` takes the real path of `lean`'s directory) are not among them.
 -/
 def write (file : System.FilePath) (imports : Array System.FilePath := #[]) (handed := false) : IO Unit := do
-  let reads ← take
+  -- With the objects the loader mapped after startup, which the record holds whether or not it had started when they
+  -- loaded (a plugin loads before it)
+  let reads := (← take) ++ (← ModuleUsage.loadedObjects)
   let sysroot ← getBuildDir
   let libDir ← getLibDir sysroot
   let cwd ← IO.currentDir
@@ -279,7 +302,7 @@ def write (file : System.FilePath) (imports : Array System.FilePath := #[]) (han
         | none => s
     else none
   let (reads, filtered) ← if full then pure (reads, (#[] : Array String)) else
-    filterEntries cwd.toString sysroot.toString libDir.toString reads plant handedSet?
+    filterEntries cwd.toString sysroot.toString libDir.toString reads plant handedSet? (← listedFiles sysroot)
   IO.FS.writeFile file <| Json.compress <| Json.mkObj
     [("version", toJson version), ("cwd", toJson cwd.toString), ("sysroot", toJson sysroot.toString),
      ("libDir", toJson libDir.toString), ("filtered", toJson filtered), ("reads", toJson reads)]

@@ -29,8 +29,10 @@ finds it (`STAMP_MARKER` in `script/usage/compiler-digest.py`) and overwrites it
 toolchain's `compilerDigest`. Until then it is the build's githash. A program linked from the toolchain's libraries
 (an executable that imports modules) carries it too, so it checks headers against the toolchain it was linked from,
 wherever it runs. Exported and read through `volatile` so that no compiler folds the build's value into its readers. */
-extern "C" LEAN_EXPORT char lean_olean_stamp_record[olean_stamp_marker_len + olean_stamp_len + 1] =
+extern "C" {
+LEAN_EXPORT char lean_olean_stamp_record[olean_stamp_marker_len + olean_stamp_len + 1] =
     "LEAN_OLEAN_STAMP_V1:" LEAN_GITHASH;
+}
 
 void get_olean_stamp(char (&out)[olean_stamp_len]) {
     volatile char const * p = lean_olean_stamp_record + olean_stamp_marker_len;
