@@ -36,8 +36,8 @@ public def computeLakeCache (pkg : Package) (lakeEnv : Lake.Env) : Cache :=
     lakeEnv.lakeCache?.getD ⟨pkg.lakeDir / "cache"⟩
 
 /--
-The cache root of the usage store (`Lake.Usage.Store.local`): the one every toolchain shares (`LAKE_CACHE_DIR`, else the
-user's cache directory, {lean}`Lake.Env.lakeSystemCache?`), never the per-toolchain cache that elan gives
+The cache root of the usage store ({lit}`Lake.Usage.Store.local`): the one every toolchain shares ({lit}`LAKE_CACHE_DIR`,
+else the user's cache directory, {lit}`Lake.Env.lakeSystemCache?`), never the per-toolchain cache that elan gives
 ({lit}`cacheOfToolchain?`), so that a store survives a toolchain change that keeps the compiler (task 1.16): its entries
 are bound by the compiler digest in their identity, not by where they are stored. Without a system cache, the
 workspace's own cache.
