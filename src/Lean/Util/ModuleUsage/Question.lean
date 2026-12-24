@@ -48,7 +48,8 @@ def QKind.label : QKind → String
   | .module => "module" | .modules => "modules" | .moduleIdx => "moduleIdx" | .moduleOrder => "moduleOrder"
   | .toolchainInfo => "toolchainInfo" | .modulesUnder => "modulesUnder"
 
-/-- How many names a key of this kind holds. Only `index` (any number) and `spec` (two) keys also hold words. -/
+/-- How many names a key of this kind holds with its default field. Only `index` (any number) and `spec` (two) keys
+also hold words. -/
 def QKind.keyNames : QKind → Nat
   | .const | .resolve | .ns | .header | .index | .inst | .code | .whole | .extra | .module | .moduleIdx
   | .modulesUnder => 1
@@ -56,30 +57,38 @@ def QKind.keyNames : QKind → Nat
   | .spec | .allConsts | .allResolved | .tables | .inits | .closureLoads | .modules | .toolchainInfo => 0
 
 /-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), a `modulesUnder` question of
-the closure modules under its prefix (`anyRuntimeIR`, `list`), or a `modules` question of the closure (`none`: every
-module; `importAll`: the modules whose effective import has `importAll`); every other kind asks `none`. -/
+the closure modules under its prefix (`anyRuntimeIR`, `list`), a `modules` question of the closure (`none`: every
+module; `importAll`: the modules whose effective import has `importAll`), or an `extra` question of a module (`none`:
+its whole `moduleDigest`; `decl`: one declaration's node digest, the key's second name); every other kind asks
+`none`. -/
 inductive Field where
-  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll
+  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll | decl
   deriving BEq, Hashable, Inhabited, Repr
 
 def Field.tag : Field → UInt8
   | .none => 0 | .semantic => 1 | .exact => 2 | .value => 3 | .sig => 4 | .anyRuntimeIR => 5 | .list => 6
-  | .importAll => 7
+  | .importAll => 7 | .decl => 8
 
 def Field.ofTag? : UInt8 → Option Field
   | 0 => some .none | 1 => some .semantic | 2 => some .exact | 3 => some .value | 4 => some .sig
-  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | _ => none
+  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | 8 => some .decl | _ => none
 
 def Field.label : Field → String
   | .none => "" | .semantic => "semantic" | .exact => "exact" | .value => "value" | .sig => "sig"
-  | .anyRuntimeIR => "anyRuntimeIR" | .list => "list" | .importAll => "importAll"
+  | .anyRuntimeIR => "anyRuntimeIR" | .list => "list" | .importAll => "importAll" | .decl => "decl"
 
 /-- The fields a question of kind `k` may ask. -/
 def QKind.fields : QKind → Array Field
   | .const => #[.semantic, .exact, .value, .sig]
   | .modulesUnder => #[.anyRuntimeIR, .list]
   | .modules => #[.none, .importAll]
+  | .extra => #[.none, .decl]
   | _ => #[.none]
+
+/-- How many names a key of kind `k` holds with field `f`: an `extra` question's field `decl` adds the declaration's
+name to its module's. -/
+def QKind.keyNamesOf (k : QKind) (f : Field) : Nat :=
+  if k == .extra && f == .decl then 2 else k.keyNames
 
 /-- One body of data a closure module contributes through (R6): a non-module file's only view (`plain`), a `module`
 file's `exported` view and its `private` view (what `import all` loads), and the `ir` view, the extension arrays of the
