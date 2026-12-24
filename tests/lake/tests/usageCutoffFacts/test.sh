@@ -97,6 +97,8 @@ race 'printf "def sharedValue : Nat := 1\ndef other : Nat := 0\n" > dep/D.lean; 
 test_exp $rc = 0
 no_match_text "Replayed T.M" race.log
 usage_compiled race.dec T.M binding
+test_exp "$(usage_decision race.dec T.M provider)" = D
+match_pat 'Compiling T\.M: binding: .*/D\.qcontrib' race.log
 reset_d
 
 # `D` is rewritten in another workspace after this build read it, and before `T.M` is decided: what this build read of
