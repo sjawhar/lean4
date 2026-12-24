@@ -1278,7 +1278,7 @@ public def Module.clearOutputArtifacts (mod : Module) : IO PUnit := do
     removeOutputFile mod.bcFile
     removeOutputFile mod.readsFile
     removeFileIfExists mod.qtraceFile
-    removeFileIfExists mod.qcontribFile
+    removeOutputFile mod.qcontribFile
     removeFileIfExists mod.qtimesFile
   catch e =>
     error s!"failed to remove output artifacts: {e}"
@@ -1305,8 +1305,10 @@ public def Module.clearOutputHashes (mod : Module) : IO PUnit := do
     clearFileHash mod.irFile
     clearFileHash mod.cFile
     clearFileHash mod.bcFile
-    -- The read record is an output too (`Lake.ModuleReads`), which a promotion rewrites with its marker
+    -- The read record (`Lake.ModuleReads`, which a promotion rewrites with its marker) and the contribution record are
+    -- outputs too
     clearFileHash mod.readsFile
+    clearFileHash mod.qcontribFile
   catch e =>
     error s!"failed to remove output hashes: {e}"
 
@@ -1352,6 +1354,7 @@ def ModuleOutputDescrs.resolve
     c? := ← descrs.c?.mapM resolve
     ltar? := ← descrs.ltar?.mapM resolve
     reads? := ← descrs.reads?.mapM resolve
+    qcontrib? := ← descrs.qcontrib?.mapM resolve
     contribSha256? := descrs.contribSha256?
   }
   if Lean.Internal.hasLLVMBackend () then
@@ -1423,6 +1426,7 @@ def Module.cacheOutputArtifacts
     bc? := ← cacheIf? (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
     ltar? := ← cacheIf? (← mod.ltarFile.pathExists) mod.ltarFile "ltar"
     reads? := ← cacheIf? (← mod.readsFile.pathExists) mod.readsFile "reads.json"
+    qcontrib? := ← cacheIf? (← mod.qcontribFile.pathExists) mod.qcontribFile "qcontrib"
   }
 where
   @[inline] cache file ext := do
@@ -1437,7 +1441,8 @@ against the hash recorded for it (see `recacheArtifact?`): its descriptor in `de
 trace's record of the module's outputs, or, for the module's `.ltar` (which a build trace does not
 describe), the `.hash` written when it was packed. Returns `none` if any of them does not match or
 has no recorded hash, after checking (and caching or quarantining) all. A `.ltar` without a
-recorded hash is removed instead (it is packed again when needed).
+recorded hash is removed instead (it is packed again when needed). The outputs keep the SHA-256 of the contribution
+record that `descrs` records.
 -/
 def Module.recacheOutputArtifacts?
   (mod : Module) (isModule useLocalFile postponesCompile : Bool) (descrs : ModuleOutputDescrs)
@@ -1458,6 +1463,7 @@ def Module.recacheOutputArtifacts?
       removeFileIfExists mod.ltarFile
       return some none
   let reads? ← recacheIf descrs.reads?.isSome mod.readsFile "reads.json" descrs.reads?
+  let qcontrib? ← recacheIf descrs.qcontrib?.isSome mod.qcontribFile "qcontrib" descrs.qcontrib?
   let arts? : Option ModuleOutputArtifacts := do
     return {
       isModule
@@ -1471,6 +1477,8 @@ def Module.recacheOutputArtifacts?
       bc? := ← bc?
       ltar? := ← ltar?
       reads? := ← reads?
+      qcontrib? := ← qcontrib?
+      contribSha256? := descrs.contribSha256?
     }
   return arts?
 where
@@ -1485,17 +1493,22 @@ where
       return some none
 
 /--
-Puts back the module's contribution record that outputs restored from Lake's cache recorded
-(`ModuleOutputDescrs.contribSha256?`), which the cache does not hold, from the store's blob of that SHA-256, where the
-compile that made the outputs put it (`Module.recordEntry`). Without the blob the module's `.qcontrib` is removed: its
-importers' decisions then give `binding`, as they would for a record of other bytes.
+Puts back the module's contribution record with outputs restored from Lake's cache, which recorded its SHA-256
+(`ModuleOutputDescrs.contribSha256?`): the record that travels with them (`ModuleOutputDescrs.qcontrib?`), else, where
+their mapping does not carry it, the store's blob of that SHA-256, where the compile that made the outputs put it
+(`Module.recordEntry`). A record without those bytes is removed: the module's importers' decisions then give `binding`,
+as they would for a record of other bytes. Returns `cached` with the record that is now the module's, if it travels.
 -/
-def Module.restoreContrib (mod : Module) (cached : ModuleOutputArtifacts) : JobM Unit := do
-  let some sha := cached.contribSha256? >>= Sha256.ofHex? | return
-  if ← mod.qcontribFile.pathExists then
-    if (← (sha256File mod.qcontribFile).toBaseIO).toOption == some sha then return
-  if let .error _ ← ((← getBuildContext).usage.store.restore sha mod.qcontribFile).toBaseIO then
+def Module.restoreContrib (mod : Module) (cached : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
+  let qcontrib? ← cached.qcontrib?.mapM (restoreArtifact mod.qcontribFile ·)
+  let some sha := cached.contribSha256? >>= Sha256.ofHex? | return {cached with qcontrib?}
+  let holds : JobM Bool := do return (← (sha256File mod.qcontribFile).toBaseIO).toOption == some sha
+  if ← holds then return {cached with qcontrib?}
+  removeOutputFile mod.qcontribFile
+  if let .ok _ ← ((← getBuildContext).usage.store.restore sha mod.qcontribFile).toBaseIO then
+    if ← holds then return {cached with qcontrib? := none}
     removeFileIfExists mod.qcontribFile
+  return {cached with qcontrib? := none}
 
 /--
 Some module build artifacts must be located in the build directory (e.g., ILeans, the read record, which the next
@@ -1503,14 +1516,14 @@ build's key covers, `Lake.ModuleReads`, and the contribution record, which impor
 required artifacts from the local Lake cache to the build directory and updates the data structure with the new paths.
 -/
 def Module.restoreNeededArtifacts (mod : Module) (cached : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
-  mod.restoreContrib cached
+  let cached ← mod.restoreContrib cached
   return {cached with
     ilean := ← restoreArtifact mod.ileanFile cached.ilean
     reads? := ← cached.reads?.mapM (restoreArtifact mod.readsFile ·)
   }
 
 def Module.restoreAllArtifacts (mod : Module) (cached : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
-  mod.restoreContrib cached
+  let cached ← mod.restoreContrib cached
   return {cached with
     olean := ← restoreArtifact mod.oleanFile cached.olean
     oleanServer? := ← restoreSome mod.oleanServerFile cached.oleanServer?
@@ -1686,6 +1699,7 @@ def Module.computeArtifacts
     bc? := ← computeIf (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
     ltar? := ← mod.verifiedLocalLtar?
     reads? := ← computeIf (← mod.readsFile.pathExists) mod.readsFile "reads.json"
+    qcontrib? := ← computeIf (← mod.qcontribFile.pathExists) mod.qcontribFile "qcontrib"
   }
 where
   @[inline] compute file ext := do
@@ -1732,7 +1746,8 @@ def Module.checkSourceUnchanged (mod : Module) (presetup : ModulePreSetup) : Job
 /--
 The outputs that a module's archive (`.ltar`) holds after its trace, in archive order, each with
 the base directory it is relative to: `false` for the library directory (the `.olean` parts,
-`.ilean`, IR, and the read record, `Lake.ModuleReads`), `true` for the IR directory (the `.c` and `.bc`).
+`.ilean`, IR, the read record, `Lake.ModuleReads`, and the contribution record), `true` for the IR directory (the `.c`
+and `.bc`).
 -/
 public def ModuleOutputDescrs.ltarFiles
   (descrs : ModuleOutputDescrs)
@@ -1751,6 +1766,8 @@ public def ModuleOutputDescrs.ltarFiles
       | throw "LLVM backend enabled but module outputs lack bitcode"
     files := files.push (descr, true)
   if let some descr := descrs.reads? then
+    files := files.push (descr, false)
+  if let some descr := descrs.qcontrib? then
     files := files.push (descr, false)
   return files
 
@@ -2327,7 +2344,7 @@ def Module.keepOutputs? (mod : Module) (isModule postponesCompile : Bool) (descr
   | some useLocalFile => mod.recacheOutputArtifacts? isModule useLocalFile postponesCompile descrs
   | none =>
     unless (← mod.outputMismatches isModule postponesCompile descrs).isEmpty do return none
-    return some (← mod.computeArtifacts isModule postponesCompile)
+    return some {(← mod.computeArtifacts isModule postponesCompile) with contribSha256? := descrs.contribSha256?}
 
 /--
 Unpacks `ltar`, an archive of the module's outputs, into the build directory, with the archive's trace. In service
@@ -3253,7 +3270,13 @@ def Module.buildLean
       let records ← if spec?.isSome then
           pure ((← (staged mod.qtraceFile).pathExists) && (← (staged mod.qcontribFile).pathExists))
         else pure false
-      let contribSha? ← if records then some <$> sha256File (staged mod.qcontribFile) else pure none
+      -- The contribution record is an output too, cached, restored and archived with the others, so that a machine
+      -- whose store never held it gets it with them (`Module.restoreContrib`)
+      let mut contribSha? : Option Sha256 := none
+      if records then
+        let (bytes, obj?) ← withFileObj (staged mod.qcontribFile) (IO.FS.readBinFile (staged mod.qcontribFile))
+        outputs := outputs.push (mod.qcontribFile, "qcontrib", Hash.ofByteArray bytes, obj?)
+        contribSha? := some (sha256Bytes bytes)
       if let some spec := spec? then
         if records && keyed then
           let files := (outputs.filter (Lake.Usage.outputParts.contains ·.2.1)).map fun (file, ext, _) =>
@@ -3288,7 +3311,7 @@ def Module.buildLean
         let mtime := (← getMTime file |>.toBaseIO).toOption.getD 0
         let art : Artifact := {descr := artifactWithExt hash ext, name := file.toString, path := file, mtime}
         arts := arts.push {art with id? := obj?.map (·.1), state? := obj?.map (·.2)}
-      for file in #[mod.qtraceFile, mod.qcontribFile, mod.qtimesFile] do
+      for file in #[mod.qtraceFile, mod.qtimesFile] ++ (if records then #[] else #[mod.qcontribFile]) do
         if ← (staged file).pathExists then publishFile (staged file) file
       let art? (file : FilePath) : Option Artifact := arts.find? (·.path == file)
       let some oleanArt := art? mod.oleanFile | error "unreachable: no .olean artifact"
@@ -3301,7 +3324,7 @@ def Module.buildLean
         isModule, olean := oleanArt, ilean := ileanArt
         oleanServer? := art? mod.oleanServerFile, oleanPrivate? := art? mod.oleanPrivateFile
         irSig? := art? mod.irSigFile, ir? := art? mod.irFile, c? := art? mod.cFile, bc? := art? mod.bcFile
-        reads? := art? mod.readsFile, contribSha256? := contribSha?.map (·.hex)
+        reads? := art? mod.readsFile, qcontrib? := art? mod.qcontribFile, contribSha256? := contribSha?.map (·.hex)
       }
     finally
       discard <| (removeDirAllIfExists stage).toBaseIO
@@ -3315,8 +3338,9 @@ section RemoteExec
 The outputs of the compile that just ran (`Module.buildLean`), or that an archive restored, saved to Lake's cache
 (`cacheOutputArtifacts`) only if its read record is known, as in the cache step's check: a compile with no key
 publishes nothing to Lake's cache, not even its outputs' bytes, which no build could find by its key. The saved outputs
-keep `contribSha?`, the module's contribution record SHA-256, which the cache mapping carries (`qcs`) so that a restore
-by input hash brings the record back from the store (`restoreContrib`), as `publishKept` does for a keep.
+keep `contribSha?`, the module's contribution record SHA-256, which the cache mapping carries (`qcs`) with the record
+itself, so that a restore by input hash brings the record back with those bytes (`restoreContrib`), as `publishKept`
+does for a keep.
 -/
 def Module.cacheCompiledArtifacts (mod : Module) (presetup : ModulePreSetup) (contribSha? : Option String)
     (useLocalFile : Bool) : JobM ModuleOutputArtifacts := do
@@ -3912,6 +3936,8 @@ def Module.outputArtifacts (mod : Module) (descrs : ModuleOutputDescrs) (mtime :
     bc? := ← descrs.bc?.mapM (art · mod.bcFile)
     ltar? := ← descrs.ltar?.mapM (art · mod.ltarFile)
     reads? := ← descrs.reads?.mapM (art · mod.readsFile)
+    qcontrib? := ← descrs.qcontrib?.mapM (art · mod.qcontribFile)
+    contribSha256? := descrs.contribSha256?
   }
 
 /--
@@ -4353,7 +4379,8 @@ where
         -- end up in the build directory and, if writable, the cache
         let arts ← mod.restoreAllArtifacts {arts with ltar? := some ltar}
         if (← mod.pkg.isArtifactCacheWritable) then
-          let arts ← mod.cacheOutputArtifacts presetup.isModule restoreAll presetup.postponeCompile
+          let arts := {(← mod.cacheOutputArtifacts presetup.isModule restoreAll presetup.postponeCompile) with
+            contribSha256? := arts.contribSha256?}
           -- Note: Cache service metadata is not preserved on an output update because it would
           -- result in downloading module outputs that are not available on the remote.
           unless arts.cacheSkipped do
@@ -4678,7 +4705,7 @@ where
       return false
     removeFileIfExists mod.traceFile
     for file in #[mod.oleanFile, mod.oleanServerFile, mod.oleanPrivateFile, mod.ileanFile,
-        mod.irSigFile, mod.irFile, mod.cFile, mod.bcFile] do
+        mod.irSigFile, mod.irFile, mod.cFile, mod.bcFile, mod.qcontribFile] do
       removeFileIfExists file
       clearFileHash file
     try mod.unpackLtar mod.ltarFile inputHash catch e =>
