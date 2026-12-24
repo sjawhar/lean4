@@ -26,6 +26,7 @@ Lean/EnvExtension.lean
   noteUsageDecl [loaded]
   noteUsageDecl [loaded]
   noteUsageDecl [loaded]
+  noteUsageDecl [loaded]
 Lean/Environment.lean
   noteModuleIdx [closure]
   noteModuleOrder [closure]
@@ -97,7 +98,7 @@ Lean/Util/UsedByChecks.lean
   noteFound [publicConst, privateConst, provider]
 Init/Meta/Defs.lean
   getGithash [closure]
-files read: over 1000: true, call sites: 77
+files read: over 1000: true, call sites: 78
 unannotated: 0
 selectors the writer does not ask: 0
 registered slices: []
