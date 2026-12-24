@@ -174,6 +174,7 @@ def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
   let (digest, provider?) ← match q.kind with
     | .closureLoads => pure (← a.closureLoads, none)
     | .toolchainInfo => pure (Lean.ModuleUsage.Answer.toolchainInfo a.githash, none)
+    | .ns => pure (Digest.absent, none)
     | kind =>
       if kind.ofClosure then
         pure ((Question.closureAnswer q a.closure.entries).getD Digest.absent, none)
