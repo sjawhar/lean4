@@ -3,8 +3,8 @@
 # constant's statement asks `const n sig`, an unfolding of its value asks `const n value`, and the axioms a dependent's
 # own declarations take from it ask `entry Lean.exportedAxiomsExt n`. `T.A` changes; `T.B` imports it, `T.C` imports
 # `T.B`.
-s5h_cases="sg_proof sg_stmt sg_axioms sg_unfold sg_mention sg_irreducible sg_priv sg_priv_twin sg_native sg_native_boxed
-  sg_pred"
+s5h_cases="sg_proof sg_stmt sg_axioms sg_unfold sg_mention sg_irreducible sg_attr sg_priv sg_priv_twin sg_native
+  sg_native_boxed sg_pred sg_inst_prio sg_inst_add"
 
 # `A` with the lines `$@` in namespace `T`.
 sg_a() { uf_w T/A.lean 'namespace T' "$@" 'end T'; }
@@ -64,6 +64,15 @@ sg_irreducible_s0() {
 sg_irreducible_s1() { sg_a '@[irreducible] def myI : Nat := 6'; }
 sg_irreducible_check() { uf_expect T.B keep; uf_expect T.C keep; }
 
+# A's own module makes `myK` reducible: its own entries for a declaration are in the declaration's statement, so B,
+# which names `myK` only in a statement, compiles on it.
+sg_attr_s0() {
+  SG_B='theorem bM (h : myK = 3) : myK = 3 := h' SG_C='theorem tC : True := trivial' sg_files "$sg_def0"
+}
+sg_attr_s1() { sg_a "$sg_def0" 'attribute [reducible] myK'; }
+sg_attr_check() { uf_expect T.B compile question '^const T\.myK sig( |$)'; }
+sg_attr_obs=T.B
+
 ## The controls of the gate's ruling (PC-S5h, astra round 2): a reader of a statement that can reach the value is
 ## private and sealed, and a trusted unfolding wrapper records the value before a predicate of the caller's sees it.
 # `K` imports `A` and logs a value through `$1` (or `$SG_K`).
@@ -112,3 +121,26 @@ sg_pred_s0() { sg_k_files "$sg_pred_k"; }
 sg_pred_s1() { sg_a "$sg_def1"; }
 sg_pred_check() { uf_expect T.K compile question '^const T\.myK value( |$)'; }
 sg_pred_obs=T.K
+
+## The controls of own-table entries (PC-S5h, amendment 1, round 2): A's own instance entries for `instA` are in its
+## statement, and `K` reads them through the instance readers that ask it.
+# `A` with class `Cl` and its instance `instA` under the attributes `$1`.
+sg_cls() { sg_a 'class Cl where' '  x : Nat' "$1 def instA : Cl := ⟨1⟩"; }
+sg_cls_files() { uf_lib; sg_cls "$1"; sg_k "$2"; uf_w T.lean 'import T.K'; }
+
+# The instance's priority changes; `K` logs it (`getInstancePriority?`): K compiles on the statement of `instA`.
+sg_inst_prio_s0() {
+  sg_cls_files '@[instance 100]' $'run_cmd do\n  logInfo m!"{← liftCoreM (getInstancePriority? `T.instA)}"'
+}
+sg_inst_prio_s1() { sg_cls '@[instance 200]'; }
+sg_inst_prio_check() { uf_expect T.K compile question '^const T\.instA sig( |$)'; }
+sg_inst_prio_obs=T.K
+
+# `instA` becomes an instance while its reducibility status stays instance-reducible (`@[instance]` sets it); `K` logs
+# whether it is one (`isInstance`): K compiles on the statement of `instA`.
+sg_inst_add_s0() {
+  sg_cls_files '@[instance_reducible]' $'run_cmd do\n  logInfo m!"{← liftCoreM (isInstance `T.instA)}"'
+}
+sg_inst_add_s1() { sg_cls '@[instance]'; }
+sg_inst_add_check() { uf_expect T.K compile question '^const T\.instA sig( |$)'; }
+sg_inst_add_obs=T.K

@@ -235,13 +235,23 @@ def noteFoundAll {α : Type u} (x : α) : α :=
 @[never_extract, extern "lean_usage_note_sig_in"]
 def noteSigInNative {α : Type u} {β : Type v} (root : @& α) (n : @& Name) (x : β) : β := x
 
-/-- Marks a read of `n`'s statement (C1 row 1 field `sig`: its type, universe names, kind and unfolding status) through
-the imported-constants view `root`, with that view's selector as `noteFoundIn` gives it. Only a reader whose result holds
-no value (`Environment.findConstVal?`), or one that records each read of the value with `noteBodyRead` (the kernel's
-lookups, `Meta.getUnfoldableConst?`), may call it. -/
+/-- Marks a read of `n`'s statement (C1 row 1 field `sig`: its type, universe names and kind, and its own module's
+entries for it in the own tables, its reducibility status and instance entries among them) through the
+imported-constants view `root`, with that view's selector as `noteFoundIn` gives it. Only a reader whose result holds
+no value (`Environment.findConstVal?`, a declaration's own-table entry), or one that records each read of the value with
+`noteBodyRead` (the kernel's lookups, `Meta.getUnfoldableConst?`), may call it. -/
 @[inline, never_extract]
 def noteSigIn {α : Type u} {β : Type v} (root : @& α) (n : @& Name) (x : β) : β :=
   if Internal.isStage0 () then x else noteSigInNative root n x
+
+@[never_extract, extern "lean_usage_note_sig_private"]
+def noteSigPrivateNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- `noteSigIn` for a read of `n`'s own-table entries in an extension's imported state, whatever the exporting scope:
+selector `privateConst`. -/
+@[inline, never_extract]
+def noteSigPrivate {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteSigPrivateNative n x
 
 @[never_extract, extern "lean_usage_note_sig_provider"]
 def noteSigProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
@@ -492,7 +502,7 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
 (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
 base's view, 23 `noteImportAllModules`, 33 `noteSigIn` through the public base's view, 34 through the private base's
-view, 35 through any other, 36 `noteSigProvider`. An absent key is `Name.anonymous`. -/
+view and `noteSigPrivate`, 35 through any other, 36 `noteSigProvider`. An absent key is `Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8

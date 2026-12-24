@@ -290,15 +290,24 @@ structure OwnData where
   entriesOf : Name → Array EnvExtensionEntry
   /-- The persistent extension named `e` that this process registered, for its usage policy. -/
   ext? : Name → Option (PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
+  /-- The own-table part of `sig` of each of the view's kernel constants (`sigTableDigests`), from its arrays. -/
+  sigTables : Thunk (Std.HashMap Name Digest)
 
 /-- `OwnData` of view `view` of module `module` from one part's data: a data part, or the last IR part for `ir`. -/
 def OwnData.ofModuleData (module : Name) (view : View) (d : ModuleData)
     (ext? : Name → Option (PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)) : OwnData :=
   let entries : NameMap (Array EnvExtensionEntry) := d.entries.foldl (fun m (n, es) => m.insert n es) {}
   let extra : NameHashSet := d.extraConstNames.foldl (·.insert ·) {}
+  let entriesOf (e : Name) := (entries.find? e).getD #[]
+  let find? := d.constTrie.find?
+  let sigTables := Thunk.mk fun _ =>
+    let rows := digestedOwnTables.foldl (init := #[]) fun rows e =>
+      match ext? e with
+      | some x => rows ++ sigRowsOf x (entriesOf e)
+      | none => rows
+    sigTableDigests rows (ownerOf fun c => (find? c).isSome)
   { module, view, isModule := d.isModule, imports := d.imports, constNames := d.constNames
-    extraConstNames := d.extraConstNames, find? := d.constTrie.find?, isExtra := extra.contains
-    entriesOf := fun e => (entries.find? e).getD #[], ext? }
+    extraConstNames := d.extraConstNames, find?, isExtra := extra.contains, entriesOf, ext?, sigTables }
 
 namespace OwnData
 
@@ -311,25 +320,20 @@ def constItem (d : OwnData) (n : Name) : Option Digest :=
   let owner := ownerOf (fun c => (d.find? c).isSome) n
   (d.find? owner).map localHash
 
-private unsafe def reducibilityEntriesUnsafe (es : Array EnvExtensionEntry) : Array (Name × ReducibilityStatus) :=
-  unsafeCast es
-
-/-- The view's `reducibilityCore` entries, as its exporter wrote them (sorted by name). -/
-@[implemented_by reducibilityEntriesUnsafe]
-private opaque reducibilityEntries (es : Array EnvExtensionEntry) : Array (Name × ReducibilityStatus)
-
 /-- The item of the `sig` field of `n` (C1 row 1): the `sigLocalHash` of the view's kernel constant that covers `n`,
-with the reducibility status the view's own entries give it; no Merkle edge (C1 R2). `none` when the view has none. -/
+with that constant's rows of the view's own tables (`sigTables`); no Merkle edge (C1 R2). `none` when the view has
+none. -/
 def sigItem (d : OwnData) (n : Name) : Option Digest :=
   let owner := ownerOf (fun c => (d.find? c).isSome) n
-  (d.find? owner).map fun ci =>
-    sigLocalHash ci (reducibilityIn (reducibilityEntries (d.entriesOf `reducibilityCore)) owner)
+  (d.find? owner).map fun ci => sigLocalHash ci (d.sigTables.get)[owner]?
 
-/-- The item of the `value` field of `n`: its `sigItem` with the `valueLocalHash` of the same constant. -/
+/-- The item of the `value` field of `n`: its `sigItem` with the `valueLocalHash` of the same constant; unvouched when
+its `sigItem` is (C1 R7). -/
 def valueItem (d : OwnData) (n : Name) : Option Digest := do
   let owner := ownerOf (fun c => (d.find? c).isSome) n
   let ci ← d.find? owner
   let sig ← d.sigItem n
+  if sig == unvouchedDigest then return unvouchedDigest
   return (({} : Enc).str "value" |>.digest sig |>.digest (valueLocalHash ci)).finish
 
 /-- The kind bits under which the view lists `n` (`kernelKind`, `extraKind`). -/

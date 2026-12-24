@@ -95,7 +95,7 @@ A read of `getModuleEntriesRaw` at any other level (the server's arrays) is not 
 | 1 | `const` | name, field `semantic` | the constant's meaning digest, a Merkle digest (`State.digestOf`): a reference through its compiled code takes the referenced constant's `semantic`, any other reference its `sig` | `consts` |
 | 1 | `const` | name, field `exact` | the constant's exact digest, which covers its compiled interface; entries that other modules add for the name are under `tables` | `consts` |
 | 1 | `const` | name, field `value` | digest of what an unfolding reads: the constant's `sig`, its value, and the `sig` of each constant its kernel data names | `consts` |
-| 1 | `const` | name, field `sig` | digest of the constant's statement: its type, universe names, kind, a definition's hints and safety, the reducibility status its own module gives it (an axiom, inductive, constructor, recursor or quotient: all its kernel data), closed over the `sig` of each constant its type names | `consts` |
+| 1 | `const` | name, field `sig` | digest of the constant's statement: its type, universe names, kind, a definition's hints and safety (an axiom, inductive, constructor, recursor or quotient: all its kernel data), and its own module's entries for it in the own tables that hold no compiled code (its reducibility status, instance entries, class, structure and matcher info among them), closed over the `sig` of each constant its type names | `consts` |
 | 2 | `resolve` | name | digest of (providing module, kinds byte) | names in `consts` |
 | 3 | `ns` | name | the namespace's visibility: absent, private or public | `namespaces` |
 | 4 | `entry` | extension, declaration name | ordered digest of the extension's entries for that name (docstrings, declaration ranges) | `entries` |
@@ -125,10 +125,11 @@ and a read of interpreted code records an `extra` question of each closure modul
 
 Which field of `const` a read asks: a read that gets the statement alone asks `sig`. These are the terms that name the
 constant, `Environment.findConstSig?` and `findConstVal?` (whose results hold no value), the kernel's lookups (the
-kernel reads a value only where it unfolds it), the lookup of `getUnfoldableConst?`, and the reducibility status
-`getReducibilityStatusCore` reads. A read of the value asks `value`: the kernel's unfold, and `getUnfoldableConst?` when
-it returns a constant to unfold or shows one to a caller's `canUnfold` predicate. A read that gets the whole constant
-(`find?`, `findAsync?`, `getConstInfo`, `contains`, the attribute readers) asks `exact`, and code that runs the
+kernel reads a value only where it unfolds it), the lookup of `getUnfoldableConst?`, and the readers of a
+declaration's own entries in the own tables (its reducibility status, class out-params, instance entries, structure and
+matcher info). A read of the value asks `value`: the kernel's unfold, and `getUnfoldableConst?` when it returns a
+constant to unfold or shows one to a caller's `canUnfold` predicate. A read that gets the whole constant (`find?`,
+`findAsync?`, `getConstInfo`, `contains`, the other attribute readers) asks `exact`, and code that runs the
 constant's compiled code asks `semantic`. The digests a module writes into its own `.olean` take an imported
 constant's `sig` where only a term references it, so an edited proof upstream reaches no output of a module that only
 states with it. The axioms a module's declarations take from an imported one are their own question

@@ -79,13 +79,13 @@ builtin_initialize classExtension : SimplePersistentEnvExtension ClassEntry Clas
 @[noinline]
 def isClass (env : Environment) (n : Name) : Bool :=
   -- usage selector: privateConst
-  noteFoundPrivate n <| (PersistentEnvExtension.getStateRaw classExtension env).2.outParamMap.contains n
+  noteSigPrivate n <| (PersistentEnvExtension.getStateRaw classExtension env).2.outParamMap.contains n
 
 /-- If `declName` is a class, return the position of its `outParams`. -/
 @[noinline]
 def getOutParamPositions? (env : Environment) (declName : Name) : Option (Array Nat) :=
   -- usage selector: privateConst
-  noteFoundPrivate declName <| (PersistentEnvExtension.getStateRaw classExtension env).2.outParamMap.find? declName
+  noteSigPrivate declName <| (PersistentEnvExtension.getStateRaw classExtension env).2.outParamMap.find? declName
 
 /-- Return `true` if the given `declName` is a type class with output parameters. -/
 def hasOutParams (env : Environment) (declName : Name) : Bool :=
@@ -97,7 +97,7 @@ def hasOutParams (env : Environment) (declName : Name) : Bool :=
 @[noinline]
 def getOutLevelParamPositions? (env : Environment) (declName : Name) : Option (Array Nat) :=
   -- usage selector: privateConst
-  noteFoundPrivate declName <|
+  noteSigPrivate declName <|
     (PersistentEnvExtension.getStateRaw classExtension env).2.outLevelParamMap.find? declName
 
 /--

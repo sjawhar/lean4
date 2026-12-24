@@ -15,7 +15,7 @@ import all Lean.Compiler.InitAttr  -- for `getRegularInitAttrModIdxsRaw` on snap
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
 import Lean.Util.CollectAxioms
-import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownNodes`, `localDigestsOf`)
+import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownNodes`, `localDigestsOf`, `sigTableRows`)
 import all Lean.Util.ModuleUsage.Writer  -- for `commandInfoOf`, private: it is the command table's only builder
 import all Lean.Util.ModuleUsage.ContribWriter  -- for `Contrib.ofEnvironment`, private: it reads the module's raw state
 import Lean.Util.UsedByChecks
@@ -537,13 +537,14 @@ def runFrontend
       let digests := records
       -- the digests cover the exported axioms, so both take the stored ones
       let stored := if digests then storeExportedAxioms env else env
-      let usage? := if digests then
-          let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored)
+      let usage? ← if digests then do
+          let sigRows := ModuleUsage.sigTableRows (← ModuleUsage.collectSigTables stored) .private
+          let nodes := ModuleUsage.ownNodes stored sigRows (ModuleUsage.ownConsts stored)
           let ds := ModuleUsage.localDigestsOf stored nodes
           let provides := ModuleUsage.ownProvides stored
           let indirect := ModuleUsage.ownIndirect stored
-          some (nodes, ds, provides, indirect)
-        else none
+          pure (some (nodes, ds, provides, indirect))
+        else pure none
       let (written, contrib?) ← profileitIO ".olean serialization" finalOpts do
         let commandLints := collectCommandLints snaps none #[]
         let linted ← Linter.recordLints inputCtx.fileMap stored commandLints

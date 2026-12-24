@@ -1784,6 +1784,12 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_found_in(b_obj_arg root, b_obj_ar
 extern "C" LEAN_EXPORT void lean_usage_record_found_in(b_obj_arg root, b_obj_arg n) {
     lean_usage_note_found_in(root, n, box(0));
 }
+/* Records a read of `n`'s statement through its loaded data whatever the exporting scope, such as a declaration's own
+entries in an extension's imported state (`Lean.noteSigPrivate`): selector `privateConst`. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_sig_private(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_sig_private, get_seen_sig_private_cmd().get(), read_resolved_private,
+        get_seen_resolved_private_cmd().get(), n, x);
+}
 /* Records a read of `n`'s statement through the imported-constants view `root` (`Lean.noteSigIn`), with the selector
 of the view it is, as `lean_usage_note_found_in` names it, and the lookup of its defining module through that view. */
 extern "C" LEAN_EXPORT obj_res lean_usage_note_sig_in(b_obj_arg root, b_obj_arg n, obj_arg x) {
@@ -1791,8 +1797,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_sig_in(b_obj_arg root, b_obj_arg 
         return note_found_as(read_sig_public, get_seen_sig_public_cmd().get(), read_resolved_public,
             get_seen_resolved_public_cmd().get(), n, x);
     if (root == g_private_consts.load(std::memory_order_acquire))
-        return note_found_as(read_sig_private, get_seen_sig_private_cmd().get(), read_resolved_private,
-            get_seen_resolved_private_cmd().get(), n, x);
+        return lean_usage_note_sig_private(n, x);
     return note_found_as(read_sig, get_seen_sig_cmd().get(), read_resolved, get_seen_resolved_cmd().get(), n, x);
 }
 /* Records a read of `n`'s statement through the module that provides it (`Lean.noteSigProvider`). */

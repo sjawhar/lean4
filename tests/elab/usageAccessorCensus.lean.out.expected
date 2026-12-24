@@ -3,9 +3,9 @@ Lean/Attributes.lean
   noteUsageDecl [loaded]
   noteUsageDecl [loaded]
 Lean/Class.lean
-  noteFoundPrivate [privateConst]
-  noteFoundPrivate [privateConst]
-  noteFoundPrivate [privateConst]
+  noteSigPrivate [privateConst]
+  noteSigPrivate [privateConst]
+  noteSigPrivate [privateConst]
 Lean/Compiler/IR/CompilerM.lean
   noteFoundProvider [provider]
   noteFoundProvider [provider]
@@ -66,11 +66,11 @@ Lean/Meta/GetUnfoldableConst.lean
   noteBodyRead [publicConst, privateConst]
   noteBodyRead [publicConst, privateConst]
 Lean/Meta/Instances.lean
-  noteFoundPrivate [privateConst]
-  noteFoundPrivate [privateConst]
-  noteFoundPrivate [privateConst]
+  noteSigPrivate [privateConst]
+  noteSigPrivate [privateConst]
+  noteSigPrivate [privateConst]
 Lean/Meta/Match/MatcherInfo.lean
-  noteFoundPrivate [privateConst]
+  noteSigPrivate [privateConst]
 Lean/Meta/SynthInstance.lean
   noteUsageInstance [loaded]
   noteUsageInstance [loaded]
@@ -81,7 +81,7 @@ Lean/ReducibilityAttrs.lean
 Lean/ScopedEnvExtension.lean
   noteUsageScope [loaded]
 Lean/Structure.lean
-  noteFoundProvider [provider]
+  noteSigProvider [provider]
 Lean/Util/CollectAxioms.lean
   noteUsageDecl [loaded]
 Init/Meta/Defs.lean
