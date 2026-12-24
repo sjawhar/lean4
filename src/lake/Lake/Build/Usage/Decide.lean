@@ -362,15 +362,17 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
     match ← (readCandidate spec store identity name).run with
     | .ok cand => cands := cands.push (some {cand with trace := plant cand.trace}, none)
     | .error r => cands := cands.push (none, some r)
-  -- `checkClosure` read the manifest for the closure's toolchain modules, so it is readable here
-  let exact? := ((← store.memo.toolchainExact spec.toolchainRoot).toOption).getD fun _ => none
-  let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo exact?
+  -- the answers of the readable candidates' questions; with none, no question needs an answer (and the closure
+  -- needs no index). `checkClosure` read the manifest for the closure's toolchain modules, so it is readable here
   let t0 ← IO.monoNanosNow
   let mut answers : Std.HashMap Question Answer := {}
-  for (cand?, _) in cands do
-    let some cand := cand? | continue
-    for (q, _) in cand.trace.questions do
-      unless answers.contains q do answers := answers.insert q (← answerer.answer q)
+  if cands.any (·.1.isSome) then
+    let exact? := ((← store.memo.toolchainExact spec.toolchainRoot).toOption).getD fun _ => none
+    let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo exact?
+    for (cand?, _) in cands do
+      let some cand := cand? | continue
+      for (q, _) in cand.trace.questions do
+        unless answers.contains q do answers := answers.insert q (← answerer.answer q)
   let answerNs := (← IO.monoNanosNow) - t0
   -- every question of every candidate is in the table; a lookup that misses holds nothing
   let answer (q : Question) : Answer := answers.getD q (Answer.unanswered "not computed")
