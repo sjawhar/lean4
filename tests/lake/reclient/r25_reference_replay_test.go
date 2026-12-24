@@ -2,7 +2,10 @@ package fixtureloopback
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -17,10 +20,11 @@ import (
 )
 
 const (
-	r25ReferenceLeanHash = "507b0038b984754789bc0ac558e883261635eae2"
-	r25ReferenceA        = "/-! The input to the cutoff fixture. -/\ndef a : Nat := 1\n"
-	r25ReferenceEdit     = "\ndef unused : Nat := 0\n"
-	r25ReferenceImage    = "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+	r25ReferenceLeanHash   = "507b0038b984754789bc0ac558e883261635eae2"
+	r25ReferenceLibrarySHA = "250e9dffcc6d864f2241c16f18d6889bd173256e8bbdf06e7b547f83d9008e94"
+	r25ReferenceA          = "/-! The input to the cutoff fixture. -/\ndef a : Nat := 1\n"
+	r25ReferenceEdit       = "\ndef unused : Nat := 0\n"
+	r25ReferenceImage      = "sha256:0000000000000000000000000000000000000000000000000000000000000001"
 )
 
 var r25ReferenceModules = []string{"T.A", "T.B"}
@@ -31,9 +35,9 @@ func r25ReferenceTree(t *testing.T) string {
 	integrityOK(t, os.Mkdir(filepath.Join(root, "T"), 0755))
 	for path, text := range map[string]string{
 		"lakefile.toml": "name = \"cutoff\"\n[[lean_lib]]\nname = \"T\"\n",
-		"T/A.lean":     r25ReferenceA,
-		"T/B.lean":     "import T.A\n/-! A user of `a` that emits a message during compilation. -/\ndef b : Nat := a + 1\n#eval s!\"B-eval-marker a={a}\"\n",
-		"T/C.lean":     "import T.B\n/-! A client of `B` that also uses `a` through the transitive import. -/\ndef c : Nat := b + a\n",
+		"T/A.lean":      r25ReferenceA,
+		"T/B.lean":      "import T.A\n/-! A user of `a` that emits a message during compilation. -/\ndef b : Nat := a + 1\n#eval s!\"B-eval-marker a={a}\"\n",
+		"T/C.lean":      "import T.B\n/-! A client of `B` that also uses `a` through the transitive import. -/\ndef c : Nat := b + a\n",
 	} {
 		nativeRouteWrite(t, filepath.Join(root, path), text, 0644)
 	}
@@ -128,8 +132,8 @@ func r25ReferenceStockBuild(t *testing.T, lake, sysroot, bridge, root, cas, cach
 	for {
 		var row struct {
 			Method, Answer, ToolchainGithash string
-			Reachable, ToolchainVerified    bool
-			Params                         struct{ Target string }
+			Reachable, ToolchainVerified     bool
+			Params                           struct{ Target string }
 		}
 		err := decoder.Decode(&row)
 		if err == io.EOF {
@@ -147,6 +151,35 @@ func r25ReferenceStockBuild(t *testing.T, lake, sysroot, bridge, root, cas, cach
 	}
 	t.Logf("stock bridge=%s githash=%s verified=%t materialized=%t runs=%v", bridge, r25ReferenceLeanHash, hello, materialized, runs)
 	return nativeRouteLog(t, outcomes), runs
+}
+
+var errIdenticalR25Implementations = errors.New("stock and candidate Lake implementation libraries are identical")
+
+func checkR25ReferenceLibraries(stock, candidate, candidateSHA string) error {
+	hashes := [2]digest.Digest{}
+	for i, root := range [...]string{stock, candidate} {
+		dist := filepath.Join(root, "lib")
+		implementation, err := digest.NewFromFile(filepath.Join(dist, "lean", "libLake_shared.so"))
+		if err != nil {
+			return err
+		}
+		alias, err := digest.NewFromFile(filepath.Join(dist, "libLake_shared.so"))
+		if err != nil {
+			return err
+		}
+		if implementation != alias {
+			return fmt.Errorf("%s: Lake library alias %s does not match implementation %s", root, alias, implementation)
+		}
+		hashes[i] = implementation
+	}
+	if hashes[0] == hashes[1] {
+		return errIdenticalR25Implementations
+	}
+	if hashes[0].Hash != r25ReferenceLibrarySHA || hashes[1].Hash != candidateSHA {
+		return fmt.Errorf("Lake implementation SHA-256: reference %s, want %s; candidate %s, want %s",
+			hashes[0].Hash, r25ReferenceLibrarySHA, hashes[1].Hash, candidateSHA)
+	}
+	return nil
 }
 
 func TestR25StockReleaseReferenceReplay(t *testing.T) {
@@ -173,11 +206,30 @@ func TestR25StockReleaseReferenceReplay(t *testing.T) {
 	if got := r25ReferenceDigest(t, migration.lean); got != stockLeanDigest {
 		t.Fatalf("stock compiler %s (%s) is not the matched candidate compiler %s (%s)", stockLean, stockLeanDigest, migration.lean, got)
 	}
-	stockDigest, candidateDigest := r25ReferenceDigest(t, stockLake), r25ReferenceDigest(t, migration.lake)
-	if stockDigest == candidateDigest {
-		t.Fatal("stock and candidate Lake executables are identical")
+	if err := checkR25ReferenceLibraries(sysroot, sysroot, r25ReferenceLibrarySHA); !errors.Is(err, errIdenticalR25Implementations) {
+		t.Fatalf("the planted same-library pair was not refused: %v", err)
 	}
-	t.Logf("r25.6 stock lake=%s candidate lake=%s matched compiler=%s", stockDigest, candidateDigest, stockLeanDigest)
+	candidateSysroot := filepath.Dir(filepath.Dir(migration.lean))
+	candidateSHA := os.Getenv("C_SOURCE_CANDIDATE_LIBLAKE_SHA256")
+	if candidateSHA == "" {
+		manifest := integrityRead(t, filepath.Join(candidateSysroot, "MANIFEST.sha256"))
+		for _, line := range strings.Split(string(manifest), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) != 2 || strings.TrimPrefix(strings.TrimPrefix(fields[1], "*"), "./") != "lib/lean/libLake_shared.so" {
+				continue
+			}
+			if candidateSHA != "" {
+				t.Fatal("the candidate manifest names libLake_shared.so more than once")
+			}
+			candidateSHA = fields[0]
+		}
+	}
+	if decoded, err := hex.DecodeString(candidateSHA); err != nil || len(decoded) != 32 {
+		t.Fatal("candidate implementation SHA-256 is not pinned in the installed manifest or test environment")
+	}
+	integrityOK(t, checkR25ReferenceLibraries(sysroot, candidateSysroot, candidateSHA))
+	t.Logf("r25.6 stock Lake implementation=%s, candidate implementation=%s, matched compiler=%s (planted same-library pair rejected)",
+		r25ReferenceLibrarySHA, candidateSHA, stockLeanDigest)
 
 	stock, cold, control := r25ReferenceTree(t), r25ReferenceTree(t), r25ReferenceTree(t)
 	stockCAS, stockCache := t.TempDir(), t.TempDir()
