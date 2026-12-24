@@ -925,7 +925,7 @@ extension. -/
 private def sigTableKey? (ext : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState) :
     Option (EnvExtensionEntry → Option Name) :=
   if digestedOwnTables.contains ext.name && !compiledCodeTables.contains ext.name then
-    (ext.entryKey?.map fun k e => some (k e)) <|> ownTableKey? ext.name <|> instanceKey? ext.name
+    (ext.entryKey?.map fun k e => some (k e)) <|> ownTableKey? ext.name
   else none
 
 /-- The rows `sig` folds (`sigTableDigests`) of `entries`, the entries of `ext` in one view: each declaration
