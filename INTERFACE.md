@@ -1,9 +1,21 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 34, 2026-12-24.
+Revision 35, 2026-12-24.
 
 Changes:
 
+- Revision 35 (SpeedLead's review of 2f12418a916a, findings 1 to 3 and the sampling probe): every build `verify` runs,
+  the generation of a source and the scope's traces included, is in the environment it forces, and the trace cache is
+  version 3, keyed by the toolchain too (step 2, 14). Every module of the build graph is compiled again in every
+  build and its outputs compared, so a module that reads an edited source outside its imports shows the edit, and a
+  module a cut takes out of what the builds reach is `missing` and blames that cut (steps 2, 7, 8). A difference
+  between two builds of the same sources, of any module or file, at any `when`, makes every proposal `invalid`: such a
+  module may depend on any edit through reads no trace records (steps 5, 7, 10). The restored-build passes are gone:
+  there is one restored build, and rounds record no `pass`. The record is version 3: rows carry no `cone`, differences
+  no `modules`; it adds `edits` (the whole edit set, each patch's row, file and digests), `inputs.own` and
+  `inputs.created`, `compiled` (the modules each build compiled) and `restored`. `apply` refuses any `determinism`
+  entry, an edit set that is not whole or not bound to its files (by the row's name), and a file added to the
+  workspace since `verify` read it (section `apply`).
 - Revision 34 (SpeedLead's deep gate on a81c899a33e5, findings 1 to 3): rule (a), the exception of an output whose
   round value a build of the original sources gave, is gone: every difference outside the cone is compared (step 7),
   and rounds record nothing `excepted`. The record is version 2 and names its revision; each row with a patch carries
@@ -596,22 +608,27 @@ verified (exit 2, naming the module, before anything is written).
    escaped, as `lake build` reads them) and reads the graph again; a source still missing refuses the run (exit 2).
    The cone of an edit is the module it edits (or `--plant` names) and every module of this graph whose closure holds
    it, whichever library's or executable's root reaches it.
-2. What a build builds. Every build runs one `lake build` of: the targets given; every target the root package
-   declares (`@/<name>`: its libraries, executables, external libraries, custom targets, input files and directories);
-   each buildable custom facet the workspace declares (one that is not Lake's own, `initFacetConfigs`), for every
-   module of the cone (a module facet), for the root package (a package facet), or for every root target of its kind;
-   and the modules of the cone that no other module of the cone imports. It runs with `LAKE_USAGE_CUTOFF=false` and
-   `LAKE_ARTIFACT_CACHE=false`, so that every module whose inputs changed is compiled again and nothing is restored from
-   a cache, and with `LEAN_BACKTRACE=0`, so that a panic's message carries no backtrace: its absolute addresses differ
-   from one process to the next, and a log with them would differ between two builds of the same sources (as
-   Linux.Model.Draft.ExecReceipt85's did, the whole run hfpkm). Before each build it deletes the build outputs, the
-   output hashes and the trace of every module of the cone, so every module of the cone is compiled again in every
-   build. Each build runs under a supervisor (`python3`, Linux): it makes itself the child subreaper of every process
-   the build starts (`prctl(PR_SET_CHILD_SUBREAPER)`), so a process that leaves the build's session is still its
-   descendant, and when `lake build` exits it kills every process the build left. A build that left one is refused
-   (exit 2, naming each), since it could change the workspace after `verify` reads it; so is a build that cannot be
-   contained (no `python3`, or the `prctl` fails). Lake writes the environment of each compile it runs (`env -0` under
-   the compile's settings) to `LAKE_COMPILE_ENV_DIR`, which `verify` sets for its builds.
+2. What a build builds. Every build `verify` runs (the generation of a source, step 1, the traces of the scope's opaque
+   dependents, step 14, and the baseline's, the rounds' and the restored build) runs in the environment it forces:
+   `LAKE_USAGE_CUTOFF=false` and `LAKE_ARTIFACT_CACHE=false`, so that every module whose inputs changed is compiled
+   again and nothing is restored from a cache; `LEAN_BACKTRACE=0`, so that a panic's message carries no backtrace (its
+   absolute addresses differ from one process to the next, and a log with them would differ between two builds of the
+   same sources, as Linux.Model.Draft.ExecReceipt85's did, the whole run hfpkm); and `LAKE_COMPILE_ENV_DIR`, the run's
+   directory, to which Lake writes the environment of each compile it runs (`env -0` under the compile's settings).
+   The caller's values of those variables count for none of these builds. The baseline's, the rounds' and the
+   restored build are each one `lake build` of: the targets given; every target the root package declares
+   (`@/<name>`: its libraries, executables, external libraries, custom targets, input files and directories); each
+   buildable custom facet the workspace declares (one that is not Lake's own, `initFacetConfigs`), for every module of
+   the build graph (a module facet), for the root package (a package facet), or for every root target of its kind;
+   and the modules of the build graph that no other module of it imports. Before each, `verify` deletes the build
+   outputs, the output hashes and the trace of every module of the build graph, so every module of the graph is
+   compiled again in every build: a module whose compile reads an edited source outside its imports (a read no trace
+   records) compiles again under the edit, and its outputs are compared as any other's. Each build runs under a
+   supervisor (`python3`, Linux): it makes itself the child subreaper of every process the build starts
+   (`prctl(PR_SET_CHILD_SUBREAPER)`), so a process that leaves the build's session is still its descendant, and when
+   `lake build` exits it kills every process the build left. A build that left one is refused (exit 2, naming each),
+   since it could change the workspace after `verify` reads it; so is a build that cannot be contained (no `python3`,
+   or the `prctl` fails).
 3. The snapshot. Every path `verify` compares, reads back or writes in its output has one canonical form: its real
    path (`realpath(3)`: absolute, with every symbolic link, `.` and `..` resolved), or, for a path that does not exist
    yet (an output before its first build), the real path of its parent with its last component added (`..` drops the
@@ -658,11 +675,13 @@ verified (exit 2, naming the module, before anything is written).
    one link, or the same device and inode as another source of the build graph, refuses the run (exit 2), since a
    checkout has a file for each name and edits that one file merges would certify a tree nobody gets. The original
    sources are built, and a failing build is invalid (exit 2), as is a module of the report that the workspace does
-   not have, or whose `.olean` this build did not build. Each compile's environment is recorded (`compileEnvironment`);
-   a compile in any later build whose environment differs from the same module's in this one refuses the run (exit 2),
-   naming the variable. Then the sources are built again, and the two snapshots are compared, no header masked. What
-   differs is not a function of the sources: each proposal whose cone holds a module that differs is `invalid`, and
-   every proposal is `invalid` when a file outside the modules' files differs or the second build fails.
+   not have, or whose `.olean` this build did not build. Each compile's environment is recorded (`compileEnvironment`),
+   and every module of the build graph must have one; a compile in any later build whose environment differs from the
+   same module's in this one refuses the run (exit 2), naming the variable. Then the sources are built again, and the
+   two snapshots are compared, no header masked. What differs is not a function of the sources, and such a module may
+   read an edited file, or anything else, through reads that no trace records, so no comparison can tell an edit's
+   effect on it from its noise: every proposal is `invalid` when a module or a file differs, or when the second build
+   fails, and no round is built.
 6. The edits. A proposal whose source is not the repository's is `unverified`, never edited, and `--plant` refuses such
    a module: a source whose path in the workspace has a `.lake` component (a target's output, as `.lake/gen`: "its
    source .lake/gen/G.lean is generated"), or a dependency's checkout under `.lake/packages`; no commit holds an edit
@@ -676,23 +695,16 @@ verified (exit 2, naming the module, before anything is written).
    the files held when they were built.
 7. Rounds by groups. Each phase (step 9) keeps the candidates verified together so far and a queue of groups still
    to try, at first one group of every candidate of the phase. A round writes the sources of the verified candidates
-   and of the queue's first group, and builds them twice. When the two builds' exits or snapshots differ, nothing
-   compared of what differs means anything, in this round, an earlier one or a later one: each proposal of the run
-   whose cone holds a module that differs is `invalid`, and each one when a file no module owns differs (as the
-   baseline's repeat does), the ones verified so far, the group's, and those still queued, which leave the queue. When
-   the exits differ, or when that makes no proposal newly `invalid` (what differs lies outside every cone not decided
-   yet), the group is `invalid`: in the replacements' phase, its replacements alone, since nothing names their plain
-   removals. The rest of the group is tried again. A verified proposal so made invalid ends the pass, as the restored
-   build's does (step 10): the others verified with it go back to the rounds without it, a new pass. Each output and
-   file that differed is recorded as seen to differ between two builds of the same sources. Otherwise the first build
-   is compared with the baseline (step 4, the round's edited modules masked). A module outside the round's cone (no
-   edited source in its closure by imports) is not out of the edit's reach: Lake puts a precompiled library's whole
-   shared library in the trace of each importer of any of its modules, so an edit relinks it, and such a module
-   compiles again and can see the edit (the library's digest, a source it reads). So every difference outside the
-   cone is compared as any other (step 8). An output that is not a function of the sources is not excepted: no rule on
-   one output's values can tell its noise from an edit's change to it. It is removed from the builds (a panic's
-   backtrace, by `LEAN_BACKTRACE=0`, step 2) or fixed in the module; until it is, a proposal whose round shows it is
-   dropped or split.
+   and of the queue's first group, and builds them twice. When the two builds' exits or snapshots differ, what differs
+   is not a function of the sources (step 5): every proposal of the run is `invalid`, the ones verified so far, the
+   group's and those still queued, and the rounds end. Otherwise the first build is compared with the baseline (step
+   4, the round's edited modules masked). Every module of the build graph compiled again in the round (step 2), in the
+   round's cone or not: a module outside the cone (no edited source in its closure by imports) can see the edit,
+   through a precompiled library's shared library in its trace (Lake puts a library's whole shared library in the
+   trace of each importer of any of its modules) or a source it reads. So every difference outside the cone is
+   compared as any other (step 8). An output that is not a function of the sources is not excepted: no rule on one
+   output's values can tell its noise from an edit's change to it. It is removed from the builds (a panic's backtrace,
+   by `LEAN_BACKTRACE=0`, step 2) or fixed in the module.
 8. The verdict of a round. A round passes when its build exits 0 and nothing differs: its group joins the verified
    candidates. Otherwise, of the modules of the build graph that differ, those none of whose closure differs are
    blamed on the group: such a module, when it is a candidate of the group, drops its own proposal; else every
@@ -711,47 +723,32 @@ verified (exit 2, naming the module, before anything is written).
    failing replacement is dropped, its module keeps its plain removals, and only replacements are blamed in these
    rounds (the plain removals passed without them). So a failing replacement never costs a plain removal its
    verification.
-10. The restored build. Unless a round's repeat ended the pass (step 7), the original sources are restored and built
-    again, and every file must have its baseline digest, but the outputs and files already seen to differ between two
-    builds of the same sources, each by its kind (a module whose log differed before still has its `.olean`
-    compared). A module whose remaining differences, once those are set aside, are only its message log (`log`, step
-    4) is not a function of the sources in its messages alone: every proposal whose cone holds it is `invalid` ("the
-    message log of M differs between two builds of the same sources (the restored build)"), but one left `unverified`
-    and the planted module dropped for its plant (step 12), and its log is seen to differ from then on. Any other
-    output or file that differs, `trace` included, or a failing build, is an error: invalid (exit 2). When the log rule
-    (or a round's repeat, step 7) makes a verified proposal invalid and the run has no error, the other verified
-    proposals had passed only together with it, so they are not verified yet: their set is withdrawn, and a new pass
-    tries the plain removals verified so far, without the invalid ones, as one group of the rounds (steps 7 to 9;
-    rounds record their `pass`, and round numbers count on), then the rest of the phase's queue, then the replacements,
-    and then the restored build again ("the restored build of pass n"). A later pass that builds nothing (the round cap
-    leaves its candidates `unverified`, step 13) runs no restored build: the last one stands. There are at most 3
-    passes: when the third ends so with a verified proposal R made invalid, every other proposal verified with it, and
-    every candidate not yet decided, is `unverified` ("not verified as a set: the pass limit (3) was reached after the
-    restored build of pass 3, after round N, made R invalid", or "after round N of pass 3"): no build showed it to
-    fail, and none built it without R. Those rows are `unverified`; the run is still `invalid` (exit 2), since R is.
-    Then every file is read once more: one that differs from the last restored snapshot was changed by no build
-    `verify` ran, and refuses the run (exit 2, "the workspace changed outside the build"). The environment variable
+10. The restored build. After the rounds, the original sources are restored and built again, and every file must have
+    its baseline digest: what differs is not a function of the sources (step 5), and every proposal is `invalid`
+    ("the outputs of M differ between two builds of the same sources (the restored build: log)"), but one decided
+    already (one `unverified`, the planted module dropped for its plant, step 12); an output or a file already
+    recorded as seen to differ is recorded once. A failing build is an error: invalid (exit 2). Then every file is
+    read once more: one that differs from the restored snapshot was changed by no build `verify` ran, and refuses the
+    run (exit 2, "the workspace changed outside the build"). The environment variable
     `USAGE_IMPORTS_TEST_BEFORE_FINAL_READ`, for tests only, names a command (`sh -c`) that runs just before that read.
     The sources are restored on every exit, error or not.
 11. The patches. The verified rows hold together: the sources of the last round that passed are what was built and
-    compared, and that round built exactly the verified proposals (a pass after a withdrawn set tries the survivors
-    again without those made invalid). For each verified row, `verify` derives the edit again from the original source
-    and the row (step 6) and checks that it gives those bytes (an error otherwise), and the row carries it as its
-    `patch`, with its `cone`. A pull request of the cut applies exactly these patches, all of them (`apply`); another
-    form of the cut (the import lines deleted, a subset of the patches) is not what `verify` built.
+    compared, and that round built exactly the verified proposals. For each verified row, `verify` derives the edit
+    again from the original source and the row (step 6) and checks that it gives those bytes (an error otherwise), and
+    the row carries it as its `patch`, with its `proposal`; the record's `edits` lists each patch again, by its row,
+    file and digests. A pull request of the cut applies exactly these patches, all of them (`apply`); another form of
+    the cut (the import lines deleted, a subset of the patches) is not what `verify` built.
 12. `--plant <module>`, the planted-difference control: the module's source, in every round that edits it (it is
     edited in the first round, with or without a plain removal of its own), also gets a declaration after its last
     line, `theorem usageImportsPlanted : True := trivial`. Its proposal must be dropped in that round for a difference
     in its own outputs; if it is not, the comparison could not see a difference it had to see: invalid (exit 2). The
     plant changes what the round blames, so a run with `--plant` is a control run of its own, not a verification. A
-    planted module dropped for its plant stays `dropped` when the restored build's log rule (step 10) holds it.
+    planted module dropped for its plant stays `dropped` when a later difference makes every proposal `invalid`.
 13. `--max-rounds <n>` (at least 1) bounds a run: before each round, when `n` rounds have run, every candidate still
     in the queue is `unverified`, with the reason "the round cap (--max-rounds n) was reached before a round decided
-    it" ("before pass p built it again" for a plain removal or a replacement an earlier pass verified), and so is every
-    replacement not yet tried (in the plain removals' phase, every row's replacement). The cap counts the rounds of
-    every pass. An `unverified` proposal is never dropped and carries no patch; the proposals verified so far keep
-    their patches. The restored build runs as without the cap, but for a later pass that the cap leaves without a
-    round (step 10); the final read runs as without it. Without it, the rounds end as step 8 says.
+    it", and so is every replacement not yet tried (in the plain removals' phase, every row's replacement). An
+    `unverified` proposal is never dropped and carries no patch; the proposals verified so far keep their patches. The
+    restored build and the final read run as without the cap. Without it, the rounds end as step 8 says.
 14. `--scope <target>` (repeated, each a `lake build` target spec: `+Mod`, `@pkg`, `@pkg/target`, `@/target`,
     `pkg/target` or `target`, with an optional `:facet`; the positional targets join the scope) narrows a run to the
     closure of the given targets, and never silently: what it cannot see is `unverified`.
@@ -760,10 +757,9 @@ verified (exit 2, naming the module, before anything is written).
       modules); a package given whole (`@pkg`) brings every target it declares. Its modules are those of its
       libraries, the roots of its executables, the modules given, and every local module they import; each module
       given (`+M`) seeds the build graph as `lake build +M` finds it (a module no glob reaches), and one the graph
-      lacks refuses the run. The build
-      graph and every build of the run are the scope's: its specs, the custom facets of its targets and of the
-      packages given whole, the custom module facets of the cone's modules, and the cone's tops. The scope's own
-      targets and facets are all built and compared, as without a scope.
+      lacks refuses the run. The build graph and every build of the run are the scope's: its specs, the custom facets
+      of its targets and of the packages given whole, the custom module facets of its modules, and its tops. The
+      scope's own targets and facets are all built and compared, as without a scope.
     - A dependent of an edited module is outside the scope when it is not in the closure of the given targets plus
       their facets: any module of the workspace's whole local graph (as without a scope) that imports the edited
       module, directly or not, and is not in the scope; any `lean_lib` outside the scope one of whose modules is the
@@ -772,21 +768,21 @@ verified (exit 2, naming the module, before anything is written).
       custom facet of a library, executable, external library or custom target outside the scope and every custom
       package facet of a package not given whole (the opaque dependents) — each a dependent of every edited module
       that its trace holds. An `input_file` or `input_dir` reads files, not a module's outputs, and is no dependent.
-    - The trace of an opaque dependent: before the baseline, `verify` builds it once, alone (`lake build <spec>`,
-      usage cutoff and artifact cache off, the spec's names escaped as `Name.toString` writes them, so that Lake
-      reads them back exactly), with `LAKE_FETCH_TRACE` naming a file, to which Lake appends every module one of
-      whose facets the build fetches, but for the facets of its source (`input`, `lean`, `header`, `imports`,
+    - The trace of an opaque dependent: before the baseline, `verify` builds it once, alone (`lake build <spec>`, in
+      the environment it forces, step 2, the spec's names escaped as `Name.toString` writes them, so that Lake reads
+      them back exactly), with `LAKE_FETCH_TRACE` naming a file, to which Lake appends every module one of whose
+      facets the build fetches, but for the facets of its source (`input`, `lean`, `header`, `imports`,
       `transImports`, `precompileImports`), one per line, as the JSON array of the components of its name: a name
       with a component such as `altr-juart` or `2nd` reads back as itself. A fetch of a module's outputs fetches its
       imports' in turn, so the trace holds every module whose outputs the build read. The dependent counts for an
       edited module only when its trace holds it. A build that fails, or a trace with a line that is not a JSON value
       or a name that is not a nonempty array of components, leaves it untraced, and fail-closed: a dependent of every
       edited module, its reason saying "(untraced: <why>)". Traces are cached in
-      `.lake/usage-imports/fetch-trace/<commit>-<digest>.v2.json` (version 2, `{"version": 2, "traces": {spec:
-      {"modules": [names]} or {"error": why}}}`; a file of another version, or of the name that version 1 used, is not
-      read), by the workspace's git commit and the first 16 characters of the digest of the root package's
-      configuration file, only in a checkout whose tracked files match its commit; the verification lists each trace
-      (`scope.traces`).
+      `.lake/usage-imports/fetch-trace/<commit>-<digest>-<toolchain>.v3.json` (version 3, `{"version": 3, "traces":
+      {spec: {"modules": [names]} or {"error": why}}}`; a file of another version is not read, as version 2's traces
+      ran in the caller's environment), by the workspace's git commit, the first 16 characters of the digest of the
+      root package's configuration file and the first 12 of the toolchain's commit, only in a checkout whose tracked
+      files match its commit; the verification lists each trace (`scope.traces`).
     - A proposal whose module has any dependent outside the scope, or whose module is not in the scope, is
       `unverified`, never verified: it is not edited, it carries no patch, and `apply` never writes it. Its reason
       names the first dependent and the count ("the module U.Out, outside the scope, depends on it (2 dependents
@@ -890,28 +886,28 @@ shows how far it is, besides the stage and memory lines of step 16:
 usage-imports verify: stage baseline build 1 at 1200 ms
 usage-imports verify: memory in baseline build 1 at 1210 ms: rss 412000000 bytes, peak 412000000 bytes; no child
 usage-imports verify: memory in baseline build 1 at 61210 ms: rss 415000000 bytes, peak 415000000 bytes; largest child 4242 lean rss 2100000000 bytes of 37 descendants
-usage-imports verify: baseline build 1: exit 0 in 1650000 ms; snapshot of 30214 files in 52000 ms; cone 8702 modules, 934 edited
-usage-imports verify: baseline build 2: exit 0 in 1610000 ms; snapshot of 30214 files in 51000 ms
-usage-imports verify: round 1 (removals): 934 tried, 934 edited, cone 8702 modules: builds exit 0/0 in 1600000/1590000 ms; snapshots in 52000/51000 ms
+usage-imports verify: baseline build 1: exit 0 in 1650000 ms, 9313 modules compiled; snapshot of 30214 files in 52000 ms; cone 8702 modules, 934 edited
+usage-imports verify: baseline build 2: exit 0 in 1610000 ms, 9313 modules compiled; snapshot of 30214 files in 51000 ms
+usage-imports verify: round 1 (removals): 934 tried, 934 edited, cone 8702 modules: builds exit 0/0 in 1600000/1590000 ms, 9313/9313 modules compiled; snapshots in 52000/51000 ms
 usage-imports verify: round 1: 12 dropped
-usage-imports verify: round 1 record: {"build":0,"differ":12,"differFirst":[...],"dropped":12,...,"split":false,"tried":934}
-usage-imports verify: restored build: exit 0 in 1620000 ms
+usage-imports verify: round 1 record: {"build":0,"compiled":[9313,9313],"differ":12,"differFirst":[...],"dropped":12,...,"split":false,"tried":934}
+usage-imports verify: restored build: exit 0 in 1620000 ms, 9313 modules compiled
 usage-imports verify: end: dropped in stage done at 8100000 ms
 ```
 
 A round's verdict is `passed`, `<n> invalid, as its two builds differ`, or `<n> dropped`, with `, the group split in
 halves` when nothing named a candidate (step 8). Then `round <n> record: <json>` gives the round in brief, so that a
-run can be diagnosed while it runs: its `kind`, `pass`, the sizes of its group (`tried`) and edits (`edited`), its
-two exits (`build`, `repeat`), and the count and first 20 entries of what differed between its two builds
-(`nondeterministic`, `nondeterministicFirst`), of what differed from the baseline with how many candidates each
-blamed (`differ`, `differFirst`, modules then files), made `invalid` and dropped (`invalidFirst`, `droppedFirst`), and
-whether it split (`split`). The verification is written
+run can be diagnosed while it runs: its `kind`, the sizes of its group (`tried`) and edits (`edited`), its two exits
+(`build`, `repeat`), and the count and first 20 entries of what differed between its two builds (`nondeterministic`,
+`nondeterministicFirst`), of what differed from the baseline with how many candidates each blamed (`differ`,
+`differFirst`, modules then files), made `invalid` and dropped (`invalidFirst`, `droppedFirst`), whether it split
+(`split`), and its builds' milliseconds and modules compiled (`ms`, `compiled`). The verification is written
 at the end; before it, the record of step 16.
 
 ### Output: the verification
 
 ```json
-{"version": 2, "revision": 34, "status": "dropped",
+{"version": 3, "revision": 35, "status": "dropped",
  "githash": "<the githash of the toolchain verify ran under>",
  "source": {"dir": "/src/machcsl-riscv", "commit": "<40 hex digits, or null>", "dirty": false},
  "toolchain": {"githash": "<as githash>", "sysroot": "<the sysroot>",
@@ -924,30 +920,35 @@ at the end; before it, the record of step 16.
                            {"name": "LEAN_BACKTRACE", "value": "0"}]},
  "inputs": {"manifest": {"path": "manifest.json", "digest": "<sha256>:<size>"},
             "report": {"path": "report.json", "digest": "<sha256>:<size>"},
-            "files": [{"path": "MachCSL/Foo.lean", "digest": "<sha256>:<size>"}]},
+            "files": [{"path": "MachCSL/Foo.lean", "digest": "<sha256>:<size>"}],
+            "own": ["verify.json", "verify.json.partial"], "created": []},
  "targets": [], "specs": ["@/MachCSL", "+MachCSL.Top"],
- "baseline": {"build": 0, "repeat": 0, "ms": {"build": [1650000, 41000], "snapshot": [52000, 51000]},
-              "files": 30214, "tree": "<sha256>:<size>", "modules": [
+ "baseline": {"build": 0, "repeat": 0, "ms": {"build": [1650000, 1210000], "snapshot": [52000, 51000]},
+              "compiled": [9313, 9313], "files": 30214, "tree": "<sha256>:<size>", "modules": [
    {"name": ["MachCSL", "Foo"], "outputs": {"olean": "<sha256>:<size>", "ilean": "<sha256>:<size>",
                                             "c": "<sha256>:<size>", "log": "<sha256>:<size>"}}]},
  "rounds": [
-  {"kind": "removals", "pass": 1, "edited": [["MachCSL", "Foo"], ["MachCSL", "Qux"]],
+  {"kind": "removals", "edited": [["MachCSL", "Foo"], ["MachCSL", "Qux"]],
    "tried": [["MachCSL", "Foo"], ["MachCSL", "Qux"]], "build": 0, "repeat": 0, "nondeterministic": [], "invalid": [],
    "built": [{"name": ["MachCSL", "Foo"], "outputs": {"olean": "<sha256>:<size>", "ilean": "<sha256>:<size>",
                                                       "c": "<sha256>:<size>", "log": "<sha256>:<size>"}}],
    "differ": [{"name": ["MachCSL", "Qux"], "outputs": ["olean"], "blamed": [["MachCSL", "Qux"]]}],
-   "dropped": [["MachCSL", "Qux"]], "split": false},
-  {"kind": "removals", "pass": 1, "edited": [["MachCSL", "Foo"]], "tried": [["MachCSL", "Foo"]], "build": 0,
-   "repeat": 0, "nondeterministic": [], "invalid": [], "built": [], "differ": [], "dropped": [], "split": false}],
+   "dropped": [["MachCSL", "Qux"]], "split": false,
+   "ms": {"build": [1190000, 1200000], "snapshot": [51000, 52000]}, "compiled": [9313, 9313]},
+  {"kind": "removals", "edited": [["MachCSL", "Foo"]], "tried": [["MachCSL", "Foo"]], "build": 0,
+   "repeat": 0, "nondeterministic": [], "invalid": [], "built": [], "differ": [], "dropped": [], "split": false,
+   "ms": {"build": [1180000, 1190000], "snapshot": [51000, 51000]}, "compiled": [9313, 9313]}],
+ "restored": {"build": 0, "ms": 1200000, "compiled": 9313},
  "rows": [
   {"name": ["MachCSL", "Foo"], "remove": "verified", "replace": "none", "reason": null,
    "patch": {"file": "MachCSL/Foo.lean", "before": "<sha256>:<size>", "after": "<sha256>:<size>",
              "remove": [["MachCSL", "Spare"]], "add": [],
              "lines": [{"line": 3, "before": "import MachCSL.Spare", "after": "                    "}]},
-   "cone": [["MachCSL", "Foo"], ["MachCSL", "Top"]],
    "proposal": {"remove": [["MachCSL", "Spare"]], "replace": null}},
   {"name": ["MachCSL", "Qux"], "remove": "dropped", "replace": "none",
    "reason": "round 1: the outputs of MachCSL.Qux differ (olean)", "patch": null}],
+ "edits": [{"name": ["MachCSL", "Foo"], "file": "MachCSL/Foo.lean", "before": "<sha256>:<size>",
+            "after": "<sha256>:<size>"}],
  "determinism": {"build": 0, "differ": []},
  "plant": null,
  "errors": []}
@@ -956,7 +957,7 @@ at the end; before it, the record of step 16.
 - `status`: `verified` (exit 0), `dropped` (exit 1: some proposal dropped), `unverified` (exit 1: none dropped, and
   some left `unverified` by `--max-rounds`, `--scope`, `--roots`, or a source no round may edit), or `invalid` (exit 2:
   an error, or a row with an `invalid` proposal). A record of a run that has not ended, or that an error or SIGTERM
-  ended (step 16), is `{"version": 2, "status": "incomplete", "reason": <why>, "rows": [], "errors": [{"module": null,
+  ended (step 16), is `{"version": 3, "status": "incomplete", "reason": <why>, "rows": [], "errors": [{"module": null,
   "reason": <why>}], "run": ...}` (exit 2 at its end), and `apply` refuses it.
 - `run`: `elapsedMs`, `stage` (the stage it was in; `done` in a verification), `signal` (`SIGTERM`, or `null`),
   `peakRssBytes` (`verify`'s peak resident set) and `peakChildRssBytes` and `peakChild` (the largest resident set a
@@ -992,39 +993,43 @@ at the end; before it, the record of step 16.
   sets for its builds.
 - `compileEnvironment`: the environment of the baseline's compiles (step 5): each variable and the digest of its value,
   with the number of compiles that had it.
-- `inputs`: the manifest and the report, each by its path as given and its digest; and `files`, every file of the
+- `inputs`: the manifest and the report, each by its path as given and its digest; `files`, every file of the
   workspace outside `.git`, `.jj` and `.lake` directories when `verify` began (tracked or not; not `verify`'s own
-  record and log), by its path in the workspace, with its digest.
+  record and log), by its path in the workspace, with its digest; `own`, `verify`'s record, its partial copy and its
+  log, by their paths in the workspace, when they are in it; and `created`, each file outside those directories that
+  the final read found and `files` lacks (one `verify`'s builds wrote there), by its path.
 - `targets`: the targets given; `specs`: every target spec of the builds (step 2).
 - `baseline`: the exit codes of the baseline's two builds (`build`, `repeat`), the milliseconds of each build and of
-  each snapshot after it (`ms`: `{"build": [..], "snapshot": [..]}`), the number of files of its snapshot and the
-  digest of its listing (each path and digest, sorted, one per line), and every module of the cone with the digests of
-  its files by kind (those step 4 compares).
-- `rounds[]`, in order: `kind` (`removals` or `replacements`), `pass` (1, and one more for each pass after a restored
-  build, step 10), `edited` (the modules whose source the round changed), `tried` (the group the round added to the
-  candidates verified before it), `build` and `repeat` (the exit codes of its two builds), `nondeterministic` (what
-  differed between its two builds: `{"name", "outputs"}` for a module, `{"path"}` for another file) and `invalid` (the
-  candidates that made invalid), `built` (every module of the cone with the digests of its files after the round's
-  first build), `differ` (each module that differs from the baseline, its kinds that differ, `missing` for an `.olean`
-  the build did not write, and the candidates it blamed; or each other file, by `path`, and the candidates it blamed),
-  `dropped`, `split` (whether the group was split in halves), and `ms` (as the baseline's).
+  each snapshot after it (`ms`: `{"build": [..], "snapshot": [..]}`), how many modules each build compiled
+  (`compiled`: one compile environment each, step 2), the number of files of its snapshot and the digest of its listing
+  (each path and digest, sorted, one per line), and every module of the cone with the digests of its files by kind
+  (those step 4 compares).
+- `rounds[]`, in order: `kind` (`removals` or `replacements`), `edited` (the modules whose source the round changed),
+  `tried` (the group the round added to the candidates verified before it), `build` and `repeat` (the exit codes of
+  its two builds), `nondeterministic` (what differed between its two builds: `{"name", "outputs"}` for a module,
+  `{"path"}` for another file) and `invalid` (the candidates that made invalid), `built` (every module of the cone with
+  the digests of its files after the round's first build), `differ` (each module that differs from the baseline, its
+  kinds that differ, `missing` for an `.olean` the build did not write, and the candidates it blamed; or each other
+  file, by `path`, and the candidates it blamed), `dropped`, `split` (whether the group was split in halves), and `ms`
+  and `compiled` (as the baseline's).
+- `restored`: the restored build's exit code (`build`), its milliseconds (`ms`) and how many modules it compiled
+  (`compiled`).
 - `rows[]`: one per row of the report, in its order: `remove` and `replace` are each `verified`, `dropped`, `invalid`,
   `unverified` or `none` (no such proposal); `reason` gives the first reason, or `null`; `patch` is `null` unless a
   proposal of the row is verified, and then gives the file (relative to `source.dir`), the digests of its source before
   and after the edit, the imports blanked (`remove`) and added (`add`), and each line the edit changed, before and
-  after; and a row with a patch has `cone`: the modules whose outputs its verdict compared, its own module and every
-  module of the build graph that imports it, directly or not, sorted; and `proposal`, the row's proposals as the
-  report gives them: `remove`, the plain removal's imports, and `replace`, `null` or the replacement's `remove` and
-  `add`. The patch's `remove` is the plain removal's imports when `remove` is `verified`, then the replacement's when
-  `replace` is; its `add`, the replacement's when `replace` is.
+  after. A row with a patch has `proposal`, the row's proposals as the report gives them: `remove`, the plain
+  removal's imports, and `replace`, `null` or the replacement's `remove` and `add`. The patch's `remove` is the plain
+  removal's imports when `remove` is `verified`, then the replacement's when `replace` is; its `add`, the
+  replacement's when `replace` is.
+- `edits`: the edit set `apply` writes whole: one entry per row with a patch, with its `name`, its patch's `file`, and
+  that file's digests `before` and `after` the edit.
 - `determinism`: `build`, the first nonzero exit of a build that repeated another (0 when every repeat held), and
   `differ`, each module (`name`, `outputs`) or other file (`path`) that differed between two builds of the same
-  sources, with `when`, one of exactly: `baseline`; `round <n>`, `n` the round's number, which counts on across
-  passes; `restored` (pass 1); `restored 2` and `restored 3` (the restored build of a later pass); and `modules`, the
-  modules of the build graph it stands for: a module's, that module, when the graph holds it; a file's, the modules
-  linked into the library it belongs to (step 4); else none. A round's repeat lists every output that differed between
-  its two builds; the baseline lists what differed between its two; a restored build lists only the outputs not
-  listed before, so an output that a restored build shows to differ again keeps its first entry.
+  sources, with `when`, one of exactly: `baseline`, `round <n>` (`n` the round's number) and `restored`. A round's
+  repeat lists every output that differed between its two builds; the baseline lists what differed between its two;
+  the restored build lists only the outputs and files not listed before. Each entry makes every proposal `invalid`
+  (steps 5, 7, 10).
 - `plant`: `null`, or `{"module": name, "detected": bool, "outputs": [kinds]}`.
 - `errors[]`: `{"module": name or null, "reason": text}`.
 
@@ -1032,9 +1037,12 @@ at the end; before it, the record of step 16.
 
 `lake usage-imports apply --verification <verify.json>` writes the patch of every verified row of the verification,
 and nothing else, all or none. First, every recorded input (`inputs.files`, joined with `source.dir`) must have its
-recorded digest, and each patch must check: its file must have the patch's `before` digest, the edit, derived again
-from that source and the patch's `remove` and `add` (`verify`, step 6), must give its `after` digest, and the file must
-be writable. Then a `python3` writer, for each target, creates a temporary file in the target's directory under a name
+recorded digest, and every file of the workspace outside `.git`, `.jj` and `.lake` directories must be one of
+`inputs.files`, `inputs.created` or `inputs.own`: a file added since (a new importer of an edited module, a file a
+compile reads) is a tree no build of `verify` compared. Each patch must check: its file must have the patch's `before`
+digest, the edit, derived again from that source and the patch's `remove` and `add` (`verify`, step 6), must give its
+`after` digest, and the file must be writable. Then a `python3` writer, for each target, creates a temporary file in
+the target's directory under a name
 no file has (`O_CREAT|O_EXCL|O_NOFOLLOW`: it neither replaces an existing file nor follows a link), writes the new
 bytes, gives it the target's mode and, where the user may, its owner, and syncs it. Before the first rename it writes
 a journal, `<verify.json>.journal` (exclusive create, synced): each target's original bytes, mode, owner and temporary
@@ -1044,19 +1052,20 @@ the next `apply` of that verification puts every target back to its original byt
 temporary files, removes the journal, says how many files it put back, and exits 2 without applying; the run after
 applies. Last, every target is read back and must hold its `after` bytes; if one does not, every original is put
 back. It refuses (exit 2, naming the file and leaving the tree as it was) a verification this toolchain's `verify`
-did not make: whose `version` is not 2, whose `revision` is not 34, whose `githash` or `toolchain.githash` is not this
+did not make: whose `version` is not 3, whose `revision` is not 35, whose `githash` or `toolchain.githash` is not this
 toolchain's, or whose `environment.build` is not exactly the environment this toolchain forces (step 2, its
 `LAKE_COMPILE_ENV_DIR` the run's own): a record of another toolchain certifies what that toolchain saw, so verify
-again. It refuses a verification whose `errors` is not empty; when it would write a patch, one with a patch on a row
-none of whose proposals is `verified`, or whose patch is not exactly the operations of the row's verified proposals
-(a verdict changed, absent or malformed, a `proposal` absent or changed), named by the row; one whose row of that
-patch has no `cone` or a `cone` without its own module, one with a `determinism.differ` entry (any `when`) whose
-`modules` are none or name one that is not a name, and one with an entry of a module in the `cone` of a row it would
-write (that row's verdict compared bytes that are not a function of the sources): it reads the cones, the proposals
-and the modules, and computes none; and a recorded input that changed, a file that is
-not the source `verify` edited (a patch applied already, a source edited since, or another form of the cut), an edit
-that does not give the source `verify` built, a file it cannot write, a temporary file or a rename that fails, a
-target that does not read back, and two patches of one file (by real path).
+again. It refuses a verification whose `errors` is not empty, and one with any `determinism.differ` entry (a module or
+a file not a function of the sources may depend on any edit, step 5). It refuses, by the row's name, an edit set that
+is not whole or not bound to its files: a row with a `verified` proposal but no patch; an entry of `edits` without a
+row whose patch it is, or a patch without its entry; a patch whose `file`, `before` or `after` is not its entry's;
+a patch whose file is not a source of the row's module (a path that does not end with the module's components and
+`.lean`); a patch on a row none of whose proposals is `verified`; and a patch that is not exactly the operations of
+the row's verified proposals (a verdict changed, absent or malformed, a `proposal` absent or changed). It reads these
+and computes none. And it refuses a recorded input that changed, a file added to the workspace, a file that is not
+the source `verify` edited (a patch applied already, a source edited since, or another form of the cut), an edit that
+does not give the source `verify` built, a file it cannot write, a temporary file or a rename that fails, a target
+that does not read back, and two patches of one file (by real path).
 It prints a line per file written, then the digest of the recorded environment (`environment` and
 `compileEnvironment`) for a caller to compare with its own, and exits 0.
 
@@ -1105,10 +1114,10 @@ but the edited modules' sources and the parts of their files that carry their he
 - Nondeterminism that two builds of the same sources do not show: each side is built twice, so what differs between
   them is seen, and what happens to agree twice is not. A module whose outputs agree by chance in every build of a run
   passes (VerifyRedTeam's case 09: 11 runs found it `invalid` and the twelfth verified it; over 8 cold builds its
-  outputs took one value 6 times and another 2 times).
+  outputs took one value 6 times and another 2 times). What is seen makes every proposal of the run `invalid`.
 - A message log that is not a function of the sources (a time, a counter, a panic's backtrace when `LEAN_BACKTRACE`
-  is not 0) differs between two compiles and is compared, so a proposal whose round compiles such a module again is
-  dropped or split: the module must be fixed or the noise removed from the builds.
+  is not 0) differs between two compiles, and every module compiles in every build, so it makes every proposal of
+  the run `invalid` or drops the round's group: the module must be fixed or the noise removed from the builds.
 - Its verdicts hold for builds under the environment it forces (`environment.build`: `LAKE_USAGE_CUTOFF=false`,
   `LAKE_ARTIFACT_CACHE=false`, `LAKE_COMPILE_ENV_DIR`, `LEAN_BACKTRACE=0`). A module whose elaboration reads one of
   those variables (`IO.getEnv`, `System.getEnv`, with that name or a name computed at run time) can give in an
@@ -1116,15 +1125,13 @@ but the edited modules' sources and the parts of their files that carry their he
 - A file no module owns that differs from the baseline (an executable, a custom target's output) names no candidate:
   its round is split in halves down to the single candidate that changes it (step 8), which costs about log2 of the
   group's size extra rounds per such candidate, two builds each.
-- Cost. The cutoff's state is part of every module's trace (`Lake/Build/Module.lean`, `usageCutoffTrace`), so the
-  first run of `verify` on a tree built with the usage cutoff on rebuilds every module of its builds in its first
-  baseline build; later builds compile the cone only. On F0 (machcsl-riscv a821da12, +ROOT, 9,313 modules) that first
-  baseline build took 1,462 s, after a 1,708 s cold build, and the second took 2.6 s (Job
-  `usage-imports-f0imports-wptgn`). The records `analyze` reads exist only from a build with the cutoff on, and
-  `verify` builds with it off, as a build with the cutoff on may skip relinking an executable or re-running a target
-  over a module whose interface did not change, and compare a stale output as unchanged: one full rebuild per run is
-  the price of comparing true outputs. The artifact cache stays off for every build (`LAKE_ARTIFACT_CACHE=false`): a
-  build that restored the cone from a cache would compile nothing, and the repeat builds of step 5 and step 7 would
+- Cost. Every build compiles every module of the build graph (step 2): the baseline's two, each round's two and the
+  restored build each cost a build of the whole graph, so a run of `r` rounds costs `2r + 3` such builds. The record
+  gives each build's milliseconds and the modules it compiled (`baseline`, `rounds[]`, `restored`). The records
+  `analyze` reads exist only from a build with the cutoff on, and `verify` builds with it off, as a build with the
+  cutoff on may skip relinking an executable or re-running a target over a module whose interface did not change, and
+  compare a stale output as unchanged. The artifact cache stays off for every build (`LAKE_ARTIFACT_CACHE=false`): a
+  build that restored a module from a cache would compile nothing, and the repeat builds of step 5 and step 7 would
   compare a restore with itself.
 - An edited module's `.olean` is compared by saving both again with empty imports: two files whose objects are equal
   but shared differently would compare unequal, which drops a proposal that held and never accepts one that did not.
