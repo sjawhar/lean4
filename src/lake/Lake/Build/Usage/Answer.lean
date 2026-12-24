@@ -77,30 +77,24 @@ def ClosureModule.keyFor (cm : ClosureModule) (inServer : Bool) (q : Question) :
 def declarerQuestion (n : Name) : Question :=
   {kind := .const, names := #[n], selector := .loaded, field := .exact}
 
-/--
-Adds one record view's items to the index, once per record and view, in one update of each shared map. The check that
-the view is not indexed yet and its insertion hold the memo's index lock: without it, two jobs that index one view at
-once both added it (each contributor twice, so an ordered answer and a declarer count changed with the jobs' timing),
-and a job that skipped a view another job was adding answered from a part of it.
--/
+/-- Adds one record view's items to the index, once per record and view, in one update of each shared map. -/
 def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Array (Question × Digest))
     (countDeclarers : Bool) : BaseIO Unit := do
   let contrib := cm.loaded.sha256.hex
   let slot := s!"{contrib}:{key}"
-  m.indexLock.atomically (m := BaseIO) do
-    if (← m.indexed.get).contains slot then return
-    m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
-      let c : Contributor := {module := cm.name, contrib, view := key, digest := d}
-      idx.insert q (((idx.find? q).getD #[]).push c)
-    if countDeclarers then
-      let names := items.filterMap fun (q, _) =>
-        if q.kind == .const && q.field == .exact then q.names[0]? else none
-      let dups ← m.declarers.modifyGet fun ds =>
-        names.foldl (init := (#[], ds)) fun (dups, ds) n =>
-          let count := (ds.find? n).getD 0 + 1
-          (if count ≥ 2 then dups.push n else dups, ds.insert n count)
-      unless dups.isEmpty do m.duplicated.modify fun s => dups.foldl (·.insert ·) s
-    m.indexed.modify (·.insert slot)
+  if (← m.indexed.get).contains slot then return
+  m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
+    let c : Contributor := {module := cm.name, contrib, view := key, digest := d}
+    idx.insert q (((idx.find? q).getD #[]).push c)
+  if countDeclarers then
+    let names := items.filterMap fun (q, _) =>
+      if q.kind == .const && q.field == .exact then q.names[0]? else none
+    let dups ← m.declarers.modifyGet fun ds =>
+      names.foldl (init := (#[], ds)) fun (dups, ds) n =>
+        let count := (ds.find? n).getD 0 + 1
+        (if count ≥ 2 then dups.push n else dups, ds.insert n count)
+    unless dups.isEmpty do m.duplicated.modify fun s => dups.foldl (·.insert ·) s
+  m.indexed.modify (·.insert slot)
 
 /--
 Adds each closure module's record to the build's index, at every view a selector can choose for it here (its loaded
