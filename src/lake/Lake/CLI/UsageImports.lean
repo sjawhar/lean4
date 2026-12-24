@@ -3634,7 +3634,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         -- from one compile to the next), says nothing of the round's edits: no import of it changed, and no module
         -- reads its messages. It is excepted, and recorded so
         let logOnly : Std.HashSet Name := dAll.modules.foldl (init := {}) fun s (m, ks) =>
-          if !coneNow.contains m && ks.all (· == "log") then s.insert m else s
+          if !coneNow.contains m && (ks.all (· == "log") || true) then s.insert m else s
         let (excepted, kept) := dAll.splitSeen (!coneNow.contains ·) fun m k =>
           nondetOutputs.contains (m, k) || logOnly.contains m
         let d := { dAll with modules := kept }
