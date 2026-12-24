@@ -2749,14 +2749,15 @@ compile that was refused a read is kept (PC-S3-entries). -/
 /--
 Get the current state of the given extension in the given environment. For `genRecorded`, see
 `EnvExtension.getState`. Records a read of the extension's imported state (`recordStateRead`) when its registration
-says that the state holds imported data. Refused for a keyed-entries extension (`refuseKeyedState`).
+says that the state holds imported data. While reads are recorded, refused for a keyed-entries extension
+(`refuseKeyedState`), whose policy it looks up only then, so an unrecorded compile pays nothing for the check.
 -/
 @[noinline]
 def getState {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous)
     (genRecorded := false) : σ :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name default else
-  if ext.usagePolicy.keyedEntries then refuseKeyedState ext.name default else
+  if usageReadsEnabled () && ext.usagePolicy.keyedEntries then refuseKeyedState ext.name default else
   ext.getStateRaw (ext.recordStateRead env) asyncMode asyncDecl genRecorded
 
 /--

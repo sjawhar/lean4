@@ -1271,8 +1271,9 @@ ke_getstate_imp() {
     '  let exts ← Lean.persistentEnvExtensionsRef.get' \
     '  for e in exts do' \
     '    if (toString e.name).endsWith "eciLike" then' \
-    '      let _ := e.getState (← Lean.getEnv)' \
-    '      Lean.logInfo m!"read {e.name}"'
+    '      -- the state is used (its address), so the compiler keeps the call; the message is the same in every build' \
+    '      let s := e.getState (← Lean.getEnv)' \
+    '      Lean.logInfo m!"read {e.name}: {if (unsafe ptrAddrUnsafe s) == 0 then "none" else "a state"}"'
 }
 ke_getstate_s0() { ke_files; ke_getstate_imp; }
 ke_getstate_s1() { uf_w T/Add2.lean 'import T.Reg' 'run_cmd addEci `j 2'; ke_files Add2; ke_getstate_imp; }
