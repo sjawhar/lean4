@@ -15,9 +15,10 @@ no key (a TCP or UDP operation, an object the loader mapped after startup), is u
 out only the import loader's own loads (phase `h`) of files the toolchain's manifest lists, and pairs each of its
 directories with that directory's own real path: a spelling under the `sysroot` whose real path is under the real path
 of the `libDir` only (a `libDir` that is a link out of the `sysroot`) stays in the record, and so does a load by
-compile-time code or of a file the manifest does not list. A socket operation (`tcp`, `udp`) gives no key; an object
-the loader mapped after startup with all its bytes (a plugin's dependency) is keyed with a check of those bytes, and
-one that matched no file at its path (`mapping`) gives no key.
+compile-time code or of a file the manifest does not list. A socket operation (`tcp`, `udp`) and a read of
+`LD_LIBRARY_PATH` give no key; an object the loader mapped after startup with all its bytes (a plugin's dependency) is
+keyed with a check of those bytes, and one that matched no file at its path (`mapping`) gives no key. The module's
+record carries the checks no file Lake hashes covers, and `ModuleReads.trace?` makes them.
 -/
 open Lake System Lean
 
@@ -35,15 +36,16 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
     {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom}
   return v.reads
 
-/-- The verdict on a record of the toolchain `sysroot` that holds the entries `es`. -/
-def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (ranFrom : Array String) :
-    IO ReadVerdict := do
+/-- The verdict on a record of the toolchain `sysroot` that holds the entries `es`, whose key holds the values of the
+variables `keyedEnv`. -/
+def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (ranFrom : Array String)
+    (keyedEnv : Std.HashSet String := {}) : IO ReadVerdict := do
   let file := dir / "reads.json"
   IO.FS.writeFile file <| Json.compress <| Json.mkObj
     [("version", toJson Lean.ReadRecord.version), ("cwd", toJson dir.toString), ("sysroot", toJson sysroot),
      ("libDir", toJson s!"{sysroot}/lib/lean"), ("filtered", toJson (#[] : Array String)), ("reads", toJson es)]
   ModuleReads.ofLeanRecord file
-    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom}
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom, keyedEnv}
 
 #eval show IO Unit from do
   -- Each failing check is printed, so that one run shows every check that fails
@@ -138,6 +140,15 @@ def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (r
   for (name, op) in #[("Std.Internal.UV.TCP.Socket.bind", "tcp"), ("Std.Internal.UV.UDP.Socket.recv", "udp")] do
     let v ← verdictOf dir real #[#[name, op, "c", "call", "", "", "0", ""]] ranFrom
     check (!v.reads.known && v.reads.first? == some (name, op)) s!"a {op} operation: no key"
+  -- A read of `LD_LIBRARY_PATH`, whose toolchain entry the identity leaves out, gives no key even where the key holds
+  -- the variable's value; the control: a read of another variable the key holds is keyed
+  let keyedEnv : Std.HashSet String := ({} : Std.HashSet String).insert "LD_LIBRARY_PATH" |>.insert "LEAN_MANUAL_ROOT"
+  for state in #["set", "unset"] do
+    let v ← verdictOf dir real #[#["LD_LIBRARY_PATH", "getenv", "c", state, "", "", "0", ""]] ranFrom keyedEnv
+    check (!v.reads.known && v.reads.first? == some ("LD_LIBRARY_PATH", "getenv"))
+      s!"a read of LD_LIBRARY_PATH ({state}): no key"
+  let v ← verdictOf dir real #[#["LEAN_MANUAL_ROOT", "getenv", "c", "set", "", "", "0", ""]] ranFrom keyedEnv
+  check v.reads.known "a read of a variable the key holds: keyed"
   -- An object the loader mapped after startup, outside the toolchain, with all its bytes: keyed, with the check of
   -- them; the same row without its bytes (a load by compile-time code) and an object that matched no file: no key
   let lib := (← IO.FS.realPath dir).toString ++ "/libdep.so"
