@@ -193,6 +193,34 @@ partial def matchPrefix (s : String) (t : Trie α) (i : String.Pos.Raw)
         res
   loop t i.byteIdx none
 
+/-- `matchPrefix`, with the byte index at which the walk along `s` stopped: the first byte from `i` on that no key of
+the trie continues with, or `endByte`. Every key that is a prefix of `s` from `i` ends at or before it. -/
+partial def matchPrefixWalk (s : String) (t : Trie α) (i : String.Pos.Raw)
+    (endByte := s.utf8ByteSize)
+    (endByte_valid : endByte ≤ s.utf8ByteSize := by simp) : Option α × Nat :=
+  let rec loop
+    | leaf v, i, res =>
+      (if v.isSome then v else res, i)
+    | node1 v c' t', i, res =>
+      let res := if v.isSome then v else res
+      if h : i < endByte then
+        let c := s.getUTF8Byte ⟨i⟩ (by simp [String.Pos.Raw.lt_iff]; omega)
+        if c == c'
+        then loop t' (i + 1) res
+        else (res, i)
+      else
+        (res, i)
+    | node v cs ts, i, res =>
+      let res := if v.isSome then v else res
+      if h : i < endByte then
+        let c := s.getUTF8Byte ⟨i⟩ (by simp [String.Pos.Raw.lt_iff]; omega)
+        match cs.findIdx? (· == c) with
+        | none => (res, i)
+        | some idx => loop ts[idx]! (i + 1) res
+      else
+        (res, i)
+  loop t i.byteIdx none
+
 private partial def toStringAux {α : Type} : Trie α → List Format
   | leaf _ => []
   | node1 _ c t =>

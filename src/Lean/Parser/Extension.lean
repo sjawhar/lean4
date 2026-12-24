@@ -96,9 +96,7 @@ private def ParserExtension.mkInitial : IO ParserExtension.State := do
 
 private def addTokenConfig (tokens : TokenTable) (tk : Token) : Except String TokenTable := do
   if tk == "" then throw "invalid empty symbol"
-  else match tokens.find? tk with
-    | none   => pure $ tokens.insert tk tk
-    | some _ => pure tokens
+  else pure $ tokens.insert tk tk
 
 def throwUnknownParserCategory {α} (catName : Name) : ExceptT String Id α :=
   throw s!"unknown parser category `{catName}`"

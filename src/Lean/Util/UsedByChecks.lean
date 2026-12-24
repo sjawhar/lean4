@@ -332,6 +332,43 @@ def noteUsageInstanceNative {α : Type u} (cls : @& Name) (x : α) : α := x
 def noteUsageInstance {α : Type u} (cls : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageInstanceNative cls x
 
+@[never_extract, extern "lean_usage_note_token"]
+def noteUsageTokenNative {α : Type u} (s : @& String) (start stop : USize) (x : α) : α := x
+
+/-- Records the `token` question (C1 row 25) keyed by the bytes of `s` from `start` to `stop`: the stretch of source a
+token-table walk looked at, or the string a token-table lookup asked about. The key is built only at its first
+sighting in a command, so a repeated read allocates nothing. -/
+@[inline, never_extract]
+def noteUsageToken {α : Type u} (s : @& String) (start stop : Nat) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageTokenNative s start.toUSize stop.toUSize x
+
+@[never_extract, extern "lean_usage_note_grammar"]
+def noteUsageGrammarNative {α : Type u} (cat key : @& Name) (role : UInt8) (x : α) : α := x
+
+/-- Records the `grammar` question (C1 row 26) of category `cat`, table key `key` (`Name.anonymous` for the unindexed
+parsers) and role `role` (0 leading, 1 trailing, 2 member). -/
+@[inline, never_extract]
+def noteUsageGrammar {α : Type u} (cat key : @& Name) (role : UInt8) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageGrammarNative cat key role x
+
+@[never_extract, extern "lean_usage_note_category"]
+def noteUsageCategoryNative {α : Type u} (cat : @& Name) (x : α) : α := x
+
+/-- Records the `category` question (C1 row 27): whether parser category `cat` exists, its declaration and its
+leading-identifier behaviour. -/
+@[inline, never_extract]
+def noteUsageCategory {α : Type u} (cat : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageCategoryNative cat x
+
+@[never_extract, extern "lean_usage_note_keyed"]
+def noteUsageKeyedNative {α : Type u} (table key : @& Name) (x : α) : α := x
+
+/-- Records the `keyed` question (C1 row 28): the entries of the keyed attribute table `table` (its extension's name)
+under `key`. -/
+@[inline, never_extract]
+def noteUsageKeyed {α : Type u} (table key : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageKeyedNative table key x
+
 @[never_extract, extern "lean_usage_note_module_member"]
 def noteModuleMemberNative {α : Type u} (mod : @& Name) (x : α) : α := x
 
@@ -453,7 +490,9 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
 19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
 (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
-base's view, 23 `noteImportAllModules`. An absent key is `Name.anonymous`. -/
+base's view, 23 `noteImportAllModules`; the kinds of question kinds added later take their C1 tag: 25 `noteUsageToken`
+(the key as one string component), 26 `noteUsageGrammar` (`a` the category, `b` the table key with the role as a last
+numeric component), 27 `noteUsageCategory`, 28 `noteUsageKeyed` (table, key). An absent key is `Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8

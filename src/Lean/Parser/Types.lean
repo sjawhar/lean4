@@ -9,6 +9,7 @@ prelude
 public import Lean.Data.Trie
 public import Lean.DocString.Extension
 import Init.Data.String.OrderInstances
+import Lean.Util.UsedByChecks
 
 public section
 
@@ -36,7 +37,66 @@ def minPrec  : Nat := eval_prec min
 
 abbrev Token := String
 
-abbrev TokenTable := Lean.Data.Trie Token
+/--
+The tokens a parser recognizes (`ParserContext.tokens`), a trie. Every read of it records the `token` question it asks
+of the imports (C1 row 25), keyed by the bytes it looked at and never by a source position: a parser handed a token
+table cannot read it unrecorded.
+-/
+structure TokenTable where
+  ofTrie ::
+  private trie : Lean.Data.Trie Token
+  deriving Inhabited
+
+namespace TokenTable
+
+instance : EmptyCollection TokenTable := ⟨⟨{}⟩⟩
+
+/-- Adds the token `tk`, with value `val`. -/
+def insert (t : TokenTable) (tk val : Token) : TokenTable := ⟨t.trie.insert tk val⟩
+
+/-- The end of the code point that holds byte `j` of `s`, at most `stop`. -/
+private partial def codePointEnd (s : String) (j stop : Nat) : Nat :=
+  go (j + 1)
+where
+  go (k : Nat) : Nat :=
+    if k < stop then
+      if h : k < s.utf8ByteSize then
+        if s.getUTF8Byte ⟨k⟩ h &&& 0xC0 == 0x80 then go (k + 1) else k
+      else k
+    else k
+
+/--
+The longest token that is a prefix of `s` from `i` (`Trie.matchPrefix`). Records the `token` question of the bytes the
+walk looked at: from `i` to the end of the code point that holds the first byte no token continues with (or to
+`endByte`), so that every token that is a prefix of `s` from `i` is a prefix of the key or extends it.
+-/
+def matchPrefix (s : String) (t : TokenTable) (i : String.Pos.Raw) (endByte := s.utf8ByteSize)
+    (endByte_valid : endByte ≤ s.utf8ByteSize := by simp) : Option Token :=
+  if usageReadsEnabled () then
+    let (tk, j) := t.trie.matchPrefixWalk s i endByte endByte_valid
+    let stop := if j < endByte then codePointEnd s j endByte else endByte
+    -- usage selector: loaded
+    noteUsageToken s i.byteIdx stop tk
+  else
+    t.trie.matchPrefix s i endByte endByte_valid
+
+/-- The value of the token `s`, if it is one. Records the `token` question of `s`. -/
+def find? (t : TokenTable) (s : String) : Option Token :=
+  -- usage selector: loaded
+  noteUsageToken s 0 s.utf8ByteSize (t.trie.find? s)
+
+/-- The tokens that have `pre` as a prefix, `pre` included. Records the `token` question of `pre`, whose answer holds
+the tokens that extend it. -/
+def findPrefix (t : TokenTable) (pre : String) : Array Token :=
+  -- usage selector: loaded
+  noteUsageToken pre 0 pre.utf8ByteSize (t.trie.findPrefix pre)
+
+/-- Every token. Records the `token` question of the empty string, whose answer holds every imported token. -/
+def values (t : TokenTable) : Array Token :=
+  -- usage selector: loaded
+  noteUsageToken "" 0 0 t.trie.values
+
+end TokenTable
 
 abbrev SyntaxNodeKindSet := PersistentHashMap SyntaxNodeKind Unit
 

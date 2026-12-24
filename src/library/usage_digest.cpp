@@ -1884,6 +1884,87 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_instance(b_obj_arg cls, obj_arg x
     }
     return x;
 }
+
+namespace {
+/* The attributed kinds of the parser and keyed-table reads (`Lean.noteUsageToken` and the next three), which take their
+question kinds' C1 tags, so that slices adding kinds never pick one number twice. */
+constexpr uint8_t read_token = 25, read_grammar = 26, read_category = 27, read_keyed = 28;
+struct token_keys {
+    std::unordered_set<std::string> keys;
+    void clear() { keys.clear(); }
+};
+MK_THREAD_LOCAL_GET_DEF(per_command<token_keys>, get_seen_tokens_cmd);
+struct grammar_read {
+    name cat, key;
+    uint8_t role;
+    bool operator==(grammar_read const & g) const { return role == g.role && cat == g.cat && key == g.key; }
+};
+struct grammar_read_hash {
+    size_t operator()(grammar_read const & g) const { return (g.cat.hash() * 31 + g.key.hash()) * 31 + g.role; }
+};
+using grammar_reads = std::unordered_set<grammar_read, grammar_read_hash>;
+MK_THREAD_LOCAL_GET_DEF(per_command<grammar_reads>, get_seen_grammar_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_categories_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_keyed_cmd);
+/* A name the recorder builds for a key, in the recorder heap and uncounted, as `usage_keep` copies one. */
+template<typename F> object * recorder_name(F const & build) {
+    uint64_t heartbeats = get_num_heartbeats();
+    lean_usage_heap_enter();
+    object * r = build().steal();
+    lean_usage_heap_leave();
+    set_heartbeats(heartbeats);
+    return r;
+}
+}
+/* Records the `token` question keyed by bytes `start` to `stop` of `s` (`Lean.noteUsageToken`); the key's name is built
+only at its first sighting in the thread's command. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_token(b_obj_arg s, size_t start, size_t stop, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    hb_plant();
+    compile_heap_keep(x);
+    size_t size = lean_string_size(s) - 1;
+    if (stop > size) stop = size;
+    if (start > stop) start = stop;
+    std::string key(lean_string_cstr(s) + start, stop - start);
+    if (!get_seen_tokens_cmd().get().keys.insert(key).second) return x;
+    object * n = recorder_name([&] { return name(key); });
+    note_attributed(read_token, n, nullptr);
+    lean_dec(n);
+    return x;
+}
+/* Records the `grammar` question of category `cat`, table key `key` and role `role` (`Lean.noteUsageGrammar`), the role
+as the last numeric component of the attributed read's second name. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_grammar(b_obj_arg cat, b_obj_arg key, uint8 role, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    hb_plant();
+    compile_heap_keep(x);
+    grammar_reads & seen = get_seen_grammar_cmd().get();
+    if (seen.count(grammar_read{name(cat, true), name(key, true), role})) return x;
+    grammar_read g{name(usage_keep(cat)), name(usage_keep(key)), role};
+    object * k = recorder_name([&] { return name(g.key, static_cast<unsigned>(role)); });
+    note_attributed(read_grammar, g.cat.raw(), k);
+    lean_dec(k);
+    seen.insert(std::move(g));
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_category(b_obj_arg cat, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    hb_plant();
+    compile_heap_keep(x);
+    if (object * k = get_seen_categories_cmd().get().insert_kept(cat)) note_attributed(read_category, k, nullptr);
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_keyed(b_obj_arg table, b_obj_arg key, obj_arg x) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
+    hb_plant();
+    compile_heap_keep(x);
+    read_pairs & seen = get_seen_keyed_cmd().get();
+    if (seen.count(read_pair{name(table, true), name(key, true)})) return x;
+    read_pair p{name(usage_keep(table)), name(usage_keep(key))};
+    note_attributed(read_keyed, p.ext.raw(), p.key.raw());
+    seen.insert(std::move(p));
+    return x;
+}
 extern "C" LEAN_EXPORT obj_res lean_usage_found_names() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_found->to_array();
