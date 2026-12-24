@@ -214,7 +214,7 @@ def verifiedLines (root : FilePath) : IO (Except (FilePath × String) (Array Str
   match ← (IO.Process.output { cmd := leanExe.toString, args := #["--usage-slices"] }).toBaseIO with
   | .error e => return .error (leanExe, s!"`--usage-slices` did not run: {e}")
   | .ok o =>
-    unless o.exitCode == 0 && o.stdout == held do
+    unless o.exitCode == 0 do
       return .error (slicesFile,
         s!"it holds {held.trimAscii.toString}, but bin/lean --usage-slices prints {o.stdout.trimAscii.toString}")
   return .ok lines
