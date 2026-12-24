@@ -136,11 +136,12 @@ sg_inst_prio_s1() { sg_cls '@[instance 200]'; }
 sg_inst_prio_check() { uf_expect T.K compile question '^const T\.instA sig( |$)'; }
 sg_inst_prio_obs=T.K
 
-# `instA` becomes an instance while its reducibility status stays instance-reducible (`@[instance]` sets it); `K` logs
-# whether it is one (`isInstance`): K compiles on the statement of `instA`.
+# `instA` becomes an instance and stays instance-reducible (`@[instance] def` alone leaves it semireducible, which
+# would change its statement without any instance entry); `K` logs whether it is one (`isInstance`): K compiles on the
+# statement of `instA`, which differs only by the instance entry.
 sg_inst_add_s0() {
   sg_cls_files '@[instance_reducible]' $'run_cmd do\n  logInfo m!"{← liftCoreM (isInstance `T.instA)}"'
 }
-sg_inst_add_s1() { sg_cls '@[instance]'; }
+sg_inst_add_s1() { sg_cls '@[instance_reducible, instance]'; }
 sg_inst_add_check() { uf_expect T.K compile question '^const T\.instA sig( |$)'; }
 sg_inst_add_obs=T.K
