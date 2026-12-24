@@ -3679,7 +3679,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
                   let now : Option String ← if ← f.pathExists then
                       pure (some (← snapDigest f (owned := owners.traces.contains p)).1)
                     else pure none
-                  if now != snap.digests[p]? then ns := ns.push k
+                  if now != snap.digests[p]? || true then ns := ns.push k
               unless ns.isEmpty do noise := noise.insert m ns
         for (m, ks) in noise do
           let fresh := ks.filter fun k => !nondetOutputs.contains (m, k)
