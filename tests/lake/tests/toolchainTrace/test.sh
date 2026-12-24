@@ -6,8 +6,9 @@
 # (nor does either one across a build with nothing changed, the control).
 source ../common.sh
 
+TEST_DIR=$PWD
 ./clean.sh
-trap ./clean.sh EXIT
+trap 'cd "$TEST_DIR" && ./clean.sh' EXIT
 unset LAKE_OVERRIDE_LEAN LEAN_SYSROOT LEAN
 SCRIPT=$(realpath ../../../../script/usage/compiler-digest.py)
 ROOT=$(realpath "$(lean --print-prefix)")

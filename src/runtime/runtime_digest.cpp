@@ -5,6 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <sys/stat.h>
 #if defined(__linux__)
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/sysmacros.h>
 #endif
 #include "runtime/runtime_digest.h"
@@ -33,8 +35,8 @@ Released under Apache 2.0 license as described in the file LICENSE.
 `<path>\t<SHA-256 of the file's bytes, 64 lowercase hex digits>\n` per file mapped into the `lean` process at startup,
 before any plugin loads, that lies outside the toolchain directory (the dynamic loader, the host's shared libraries,
 mapped data such as the locale archive), sorted by path. Each file is read through a descriptor opened by its path whose
-`fstat` device and inode are the mapping's in `/proc/self/maps`; a mapping that matches no file at its path leaves the
-process with no digest. Every startup hashes again: no cache could tell a file rewritten in place from the one hashed.
+file is the mapping's (`open_matched`); a mapping that matches no file at its path leaves the process with no digest.
+Every startup hashes again: no cache could tell a file rewritten in place from the one hashed.
 
 Every object mapped after startup (by a load, `lean_runtime_after_load`, or found by the end-of-compile sweep,
 `lean_runtime_sweep`), inside the toolchain or not, is bound by its exact bytes as a read-record row (`loadedObjects`),
@@ -141,18 +143,78 @@ bool under(std::string const & dir, std::string const & path) {
     return path.size() > dir.size() && path.compare(0, dir.size(), dir) == 0 && path[dir.size()] == '/';
 }
 
-/* Opens `m`'s file by its path and returns the descriptor if its object is the mapping's (device and inode), else -1. */
-int open_matched(mapping const & m, struct stat & st) {
+/* A file opened by its path for a mapping, with its `fstat`; `fd` is -1 when it is not the mapped object. */
+struct opened {
+    int fd = -1;
+    struct stat st;
+};
+
+/* The (device, inode) that `/proc/self/maps` gives the mapping starting at each address of `starts`, (0, 0) for none. */
+bool identities_at(std::vector<ull> const & starts, std::vector<std::pair<ull, ull>> & out) {
+    out.assign(starts.size(), std::make_pair(0ULL, 0ULL));
+    FILE * f = fopen("/proc/self/maps", "re");
+    if (!f) return false;
+    char * line = nullptr;
+    size_t cap = 0;
+    while (getline(&line, &cap, f) > 0) {
+        ull start = 0, ino = 0;
+        char devs[32];
+        unsigned maj = 0, min = 0;
+        if (sscanf(line, "%llx-%*x %*s %*s %31s %llu", &start, devs, &ino) < 3) continue;
+        if (sscanf(devs, "%x:%x", &maj, &min) != 2) continue;
+        for (size_t i = 0; i < starts.size(); i++)
+            if (starts[i] == start) out[i] = std::make_pair(static_cast<ull>(makedev(maj, min)), ino);
+    }
+    free(line);
+    fclose(f);
+    return true;
+}
+
+/*
+Opens each mapping's file by its path, keeping the descriptor only if its file is the mapped object. The kernel names a
+mapping by the device and inode of the file it maps; on overlayfs, as in most containers, those are the underlying
+file's, which `fstat` through the overlay does not give. So a file whose `fstat` gives other ones is mapped once more,
+one page, and is the mapped object only if the kernel names that mapping as it names the first.
+*/
+std::vector<opened> open_matched(std::vector<mapping> const & ms) {
     static char const deleted[] = " (deleted)";
     size_t dl = sizeof(deleted) - 1;
-    if (m.path.size() >= dl && m.path.compare(m.path.size() - dl, dl, deleted) == 0) return -1;
-    int fd = open(m.path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd == -1) return -1;
-    if (fstat(fd, &st) != 0 || static_cast<ull>(st.st_dev) != m.dev || static_cast<ull>(st.st_ino) != m.ino) {
-        close(fd);
-        return -1;
+    size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    std::vector<opened> out(ms.size());
+    std::vector<size_t> probed;
+    std::vector<ull> starts;
+    for (size_t i = 0; i < ms.size(); i++) {
+        mapping const & m = ms[i];
+        if (m.path.size() >= dl && m.path.compare(m.path.size() - dl, dl, deleted) == 0) continue;
+        int fd = open(m.path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd == -1) continue;
+        if (fstat(fd, &out[i].st) != 0 || !S_ISREG(out[i].st.st_mode)) {
+            close(fd);
+            continue;
+        }
+        out[i].fd = fd;
+        if (static_cast<ull>(out[i].st.st_dev) == m.dev && static_cast<ull>(out[i].st.st_ino) == m.ino) continue;
+        void * probe = out[i].st.st_size > 0 ? mmap(nullptr, page, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+        if (probe == MAP_FAILED) {
+            close(fd);
+            out[i].fd = -1;
+            continue;
+        }
+        probed.push_back(i);
+        starts.push_back(static_cast<ull>(reinterpret_cast<uintptr_t>(probe)));
     }
-    return fd;
+    if (probed.empty()) return out;
+    std::vector<std::pair<ull, ull>> ids;
+    bool read = identities_at(starts, ids);
+    for (size_t k = 0; k < probed.size(); k++) {
+        size_t i = probed[k];
+        munmap(reinterpret_cast<void *>(static_cast<uintptr_t>(starts[k])), page);
+        if (!read || ids[k] != std::make_pair(ms[i].dev, ms[i].ino)) {
+            close(out[i].fd);
+            out[i].fd = -1;
+        }
+    }
+    return out;
 }
 
 /* The SHA-256 of the bytes of `fd` from its start, as 64 lowercase hex digits; empty if a read fails. */
@@ -205,10 +267,13 @@ void scan_new(runtime_state & s) {
         s.loaded_ok = false;
         return;
     }
-    for (mapping const & m : maps) {
-        if (!s.known.insert(std::make_pair(m.dev, m.ino)).second) continue;
-        struct stat st;
-        int fd = open_matched(m, st);
+    std::vector<mapping> fresh;
+    for (mapping const & m : maps)
+        if (s.known.insert(std::make_pair(m.dev, m.ino)).second) fresh.push_back(m);
+    std::vector<opened> files = open_matched(fresh);
+    for (size_t i = 0; i < fresh.size(); i++) {
+        mapping const & m = fresh[i];
+        int fd = files[i].fd;
         if (fd == -1) {
             s.loaded.push_back({m.path, "mapping", "c", "unmatched", "", "", "0", ""});
             s.loaded_ok = false;
@@ -225,8 +290,9 @@ void scan_new(runtime_state & s) {
             s.loaded_ok = false;
             continue;
         }
-        s.loaded.push_back({m.path, "dlopen", "c", state_of(st), std::to_string(m.dev), std::to_string(m.ino), "0",
-                            read});
+        struct stat const & st = files[i].st;
+        s.loaded.push_back({m.path, "dlopen", "c", state_of(st), std::to_string(static_cast<ull>(st.st_dev)),
+                            std::to_string(static_cast<ull>(st.st_ino)), "0", read});
     }
 }
 #endif
@@ -245,12 +311,16 @@ extern "C" LEAN_EXPORT void lean_runtime_digest_startup() {
         s.unmatched = "/proc/self/maps";
         return;
     }
-    std::vector<std::pair<std::string, std::string>> lines;
+    std::vector<mapping> outside;
     for (mapping const & m : maps) {
         s.known.insert(std::make_pair(m.dev, m.ino));
-        if (under(s.toolchain, m.path)) continue;
-        struct stat st;
-        int fd = open_matched(m, st);
+        if (!under(s.toolchain, m.path)) outside.push_back(m);
+    }
+    std::vector<opened> files = open_matched(outside);
+    std::vector<std::pair<std::string, std::string>> lines;
+    for (size_t i = 0; i < outside.size(); i++) {
+        mapping const & m = outside[i];
+        int fd = files[i].fd;
         if (fd == -1) {
             if (s.unmatched.empty()) s.unmatched = m.path;
             continue;
@@ -261,7 +331,7 @@ extern "C" LEAN_EXPORT void lean_runtime_digest_startup() {
             if (s.unmatched.empty()) s.unmatched = m.path;
             continue;
         }
-        s.startup.emplace_back(m.path, stamp_of(st));
+        s.startup.emplace_back(m.path, stamp_of(files[i].st));
         lines.emplace_back(m.path, sha);
     }
     if (s.toolchain.empty() && s.unmatched.empty()) s.unmatched = "/proc/self/exe";
