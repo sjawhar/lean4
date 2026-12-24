@@ -138,7 +138,7 @@ def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : 
     let w ← setup dir
     let (v, d) ← decide w.spec w.store (plant := plant)
     let reason := match v with | .keep _ => "" | .compile r => s!" ({r.render})"
-    check failures (ruleOf v == rule && d.rule == (if rule == "keep" then none else some rule))
+    check failures (ruleOf v == rule && d.rule.map (·.label) == (if rule == "keep" then none else some rule))
       s!"{what}: {rule}, got {ruleOf v}{reason}"
     let (files, covered) ← w.corpus
     for f in covered do
