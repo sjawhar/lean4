@@ -65,7 +65,9 @@ def required (cmd opt : String) (v? : Option α) : IO α := do
 `lake decide --compile COMPILE.json [--entry ENTRY.json]… [--store DIR] --out DECISION.json`: the decision for the compile
 COMPILE.json describes, against the store at `DIR` (the `usage/v1` directory; by default the local store of the workspace
 in the current directory, `defaultStore`), with the given entries as the candidates (each put into the store's `cas/`
-first, named by its bytes) or, with none, the entries the store's index holds for the compile's identity. Writes the
+first, named by its bytes) or, with none, the entries the store's index holds for the compile's identity. It admits the
+compile's toolchain first (`Memo.admit`, with `DIR/../toolchain-verified` as the fallback for a read-only toolchain,
+as `lake build` uses its cache's), and the decision refuses without that admission (`toolchain-unverified`). Writes the
 DECISION.json line to `--out`, whatever the verdict.
 -/
 public def decideCli (args : CliArgs) (defaultStore : Option FilePath) : IO Unit := do
@@ -79,7 +81,8 @@ public def decideCli (args : CliArgs) (defaultStore : Option FilePath) : IO Unit
     let entry ← IO.ofExcept (Json.parse (← IO.FS.readFile f) >>= Entry.fromJson?)
     names := names.push (← store.putBytes entry.bytes)
   let entries? := if args.entries.isEmpty then none else some names
-  let (_, record) ← decide spec store entries?
+  let admission ← store.memo.admit spec.toolchainRoot (root / ".." / "toolchain-verified")
+  let (_, record) ← decide admission spec store entries?
   IO.FS.writeFile out (record.line ++ "\n")
 
 /-- `lake usage identity --compile COMPILE.json`: the compile identity (`compileIdentity`) as 64 hex digits. -/

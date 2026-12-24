@@ -183,23 +183,23 @@ workspace module's as its producer recorded it, a toolchain module's as the tool
 are checked as its `importArts` entry's origin says (`ClosureModule.origin`), never by whether it has an entry: a
 `workspace` module's against its record, by their SHA-256; a `toolchain` module's by where they are. Its entry must
 name each part and its record at that module's own path in the toolchain (`libRelPath`), each resolving, with its
-symbolic links, inside the toolchain's root; and the manifest must list each part, with the record's output binding
-equal to the manifest's. The bytes at those paths are the manifest's because the build's admission of the toolchain
-(C3, before any reuse route, `usageAdmission`) checked every listed file's stamp, so no part is hashed here. A link
-inside the toolchain to another module's files is refused (its record names that module, or its binding is not the
-manifest's line), and a copy of the toolchain at another path, whose paths are relative to its root, is not.
+symbolic links, inside the admitted root; the admitted manifest (`adm`, the one `Memo.admit` read under the admission,
+so admission and decision bind one manifest) must list the record with its SHA-256 and each part, and the record's
+output binding must equal the manifest's lines. No part is hashed here: the bytes at those paths are the manifest's by
+that admission, which compared every manifest-listed file's stamp with `compiler-digest.verified` before the decision
+(every caller of `decide` holds an `Admission`), and by C2's write discipline, which covers the toolchain installation
+and its files' resolved targets; PC14 r9's build-start snapshot and durable admission record are the defense in depth
+against a swap (doc/dev/usage-trace.md, "Admission for decisions"). A link inside the toolchain to another module's
+files is refused (its record names that module, or its binding is not the manifest's line), and a copy of the
+toolchain at another path, whose paths are relative to its root, is not.
 -/
-public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) (files : DecideFiles := .disk) :
-    DecideM Unit := do
-  -- the toolchain's manifest and its real root, read once for the closure's toolchain modules
-  let toolchain? ← if c.modules.any (·.origin == .toolchain) then do
-      let exact? ← match ← store.memo.toolchainExact spec.toolchainRoot with
-        | .ok exact? => pure exact?
-        | .error e => refuse {rule := .binding, detail := e}
-      let root ← match ← (files.realPath spec.toolchainRoot).toBaseIO with
-        | .ok r => pure r
-        | .error e => refuse {rule := .binding, detail := s!"{spec.toolchainRoot}: {e}"}
-      pure (some (exact?, root))
+public def checkClosure (spec : CompileSpec) (store : Store) (adm : Admission) (c : Closure)
+    (files : DecideFiles := .disk) : DecideM Unit := do
+  -- the admitted root, with its symbolic links resolved, once for the closure's toolchain modules
+  let root? ← if c.modules.any (·.origin == .toolchain) then do
+      match ← (files.realPath adm.root).toBaseIO with
+      | .ok r => pure (some r)
+      | .error e => refuse {rule := .binding, detail := s!"{adm.root}: {e}"}
     else pure none
   for cm in c.modules do
     let contrib := cm.loaded.contrib
@@ -217,7 +217,8 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) (file
         unless boundOutput? contrib part == some sha256.hex do
           fail s!"{path} is not the {part} its record binds"
     | .toolchain =>
-      let some (exact?, root) := toolchain? | fail s!"no toolchain for {cm.name}"
+      let some root := root? | fail s!"no toolchain for {cm.name}"
+      let exact? := adm.exact?
       let inside (what : String) (path : FilePath) : DecideM Unit := do
         match ← (files.realPath path).toBaseIO with
         | .ok real =>
@@ -229,6 +230,8 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) (file
           fail s!"{cm.name}'s {what} {p} is not its own file in the toolchain, {libRelPath cm.name ext}"
       if let some p := cm.arts.contrib? then own "record" p "qcontrib"
       inside "record" cm.loaded.path
+      unless exact? (toolchainRel cm.name "qcontrib") == some cm.loaded.sha256.hex do
+        fail s!"{cm.loaded.path} is not the admitted manifest's record of {cm.name}"
       for (part, d) in contrib.outputs do
         unless exact? (toolchainRel cm.name part) == some (hexOfBytes d) do
           fail s!"{cm.name}'s {part} is not the manifest's"
@@ -357,9 +360,13 @@ public def recordOf (spec : CompileSpec) (identity? : Option Sha256) (v : Verdic
 
 /--
 The decision for one candidate compile (C5), in this order, each failure a `compile` with its rule:
+0. the compile's toolchain is admitted (`admission`, which only `Memo.admit` makes, so every caller admits before it
+   decides): else `toolchain-unverified`, naming the first file that differs, or the compile's toolchain when it is not
+   the admitted root.
 1. `ctl/cutoff` disabled: `cutoff-disabled`.
 2. `precompile`: `ineligible`.
-3. every closure module's record binds the parts the compile loads, and is the one its producer recorded: `binding`.
+3. every closure module's record binds the parts the compile loads, and is the one its producer recorded, against the
+   admission's manifest (`checkClosure`): `binding`.
 4. no closure module read past the seal or recorded incompletely, and none opens a sealed internal with `import all`:
    `sealed-closure`, `incomplete-closure`, `seal-breach`.
 5. the identity's entries (`entries?`, else the store's index): each must read, its trace decode, name this identity,
@@ -371,14 +378,22 @@ The decision for one candidate compile (C5), in this order, each failure a `comp
 rewrites each candidate's trace after step 5 bound it: an offline fault of `lake usage replay --plant`, never passed by
 `lake build`.
 -/
-public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array EntryName) := none)
-    (files : DecideFiles := .disk) (plant : Trace → Trace := id) : IO (Verdict × DecisionRecord) := do
+public def decide (admission : Except (FilePath × String) Admission) (spec : CompileSpec) (store : Store)
+    (entries? : Option (Array EntryName) := none) (files : DecideFiles := .disk) (plant : Trace → Trace := id) :
+    IO (Verdict × DecisionRecord) := do
   let identity := compileIdentity spec
   let control ← store.control
   let generation := match control with | .ok c => c.generation | .error _ => 0
   -- a decision that stops before its candidates considered none and answered nothing
   let finish (v : Verdict) : IO (Verdict × DecisionRecord) :=
     return (v, recordOf spec (some identity) v 0 0 0 generation)
+  let adm ← match admission with
+    | .ok adm => pure adm
+    | .error (file, why) =>
+      return ← finish (.compile {rule := .toolchainUnverified, path? := some file.toString, detail := s!"{file}: {why}"})
+  unless adm.root == spec.toolchainRoot do
+    let detail := s!"the compile's toolchain {spec.toolchainRoot} is not the admitted toolchain {adm.root}"
+    return ← finish (.compile {rule := .toolchainUnverified, path? := some spec.toolchainRoot.toString, detail})
   match control with
   | .error e => return ← finish (.compile {rule := .storeUnreadable, detail := e})
   | .ok c =>
@@ -392,7 +407,7 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
     | .ok c => pure c
     | .error e =>
       return ← finish (.compile ((← failure.get).getD {rule := .binding, detail := toString e}))
-  if let .error r ← (checkClosure spec store closure files).run then
+  if let .error r ← (checkClosure spec store adm closure files).run then
     return ← finish (.compile r)
   if spec.runtimeDigest.isNone then
     return ← finish (.compile {rule := .uncacheable .runtime, detail := "a mapping of the runtime was not matched"})
@@ -409,12 +424,11 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
     | .ok cand => cands := cands.push (some {cand with trace := plant cand.trace}, none)
     | .error r => cands := cands.push (none, some r)
   -- the answers of the readable candidates' questions; with none, no question needs an answer (and the closure
-  -- needs no index). `checkClosure` read the manifest for the closure's toolchain modules, so it is readable here
+  -- needs no index); the outside projection is the admission's manifest's
   let t0 ← IO.monoNanosNow
   let mut answers : Std.HashMap Question Answer := {}
   if cands.any (·.1.isSome) then
-    let exact? := ((← store.memo.toolchainExact spec.toolchainRoot).toOption).getD fun _ => none
-    let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo exact?
+    let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo adm.exact?
     for (cand?, _) in cands do
       let some cand := cand? | continue
       for (q, _) in cand.trace.questions do

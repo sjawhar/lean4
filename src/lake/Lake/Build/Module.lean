@@ -2736,22 +2736,28 @@ read record is known and whose self-check holds gets an entry in the store, whic
 -/
 
 /--
-The toolchain's admission for this build (`UsageContext.admission`), checked once, before the first module of the build
-reuses outputs by any route (`Lean.Toolchain.admitVerifying`, which verifies the toolchain first where no verification
-is newer than its manifest, into the build's fallback directory when the toolchain's own is not writable): `none` when
-it is admitted, else the first file whose stamp or bytes differ, with why.
+The toolchain's admission for this build (`Lake.Usage.Memo.admit` on the build's store memo, under
+`UsageContext.admission`), made once, before the first module of the build reuses outputs by any route or is decided
+(`Lean.Toolchain.admitVerifying`, which verifies the toolchain first where no verification is newer than its manifest,
+into the build's fallback directory when the toolchain's own is not writable, then the manifest read under it): the
+`Admission` that every decision (`Module.usageDecision`) and self-check (`Module.recordEntry`) of the build takes, or
+the first file whose stamp or bytes differ, with why.
 -/
-def usageAdmission : JobM (Option (FilePath × String)) := do
+def usageAdmitted : JobM (Except (FilePath × String) Lake.Usage.Admission) := do
   let ctx ← getBuildContext
   let root ← getLeanSysroot
   (ctx.usage.admission.atomically do
-    if let some a ← get then return a
-    let a ← match ← (Lean.Toolchain.admitVerifying root ctx.usage.verifiedFallback).toBaseIO with
-      | .ok (.ok ()) => pure none
-      | .ok (.error e) => pure (some e)
-      | .error e => pure (some (root, toString e))
-    set (some a)
-    return a : IO _)
+    if (← get).isNone then
+      let a ← ctx.usage.store.memo.admit root ctx.usage.verifiedFallback
+      set (some (match a with | .ok _ => none | .error e => some e))
+    ctx.usage.store.memo.admit root ctx.usage.verifiedFallback : IO _)
+
+/-- Whether the build's toolchain is admitted (`usageAdmitted`): `none` when it is, else the first file that differs,
+with why; every reuse route asks it before it reuses anything. -/
+def usageAdmission : JobM (Option (FilePath × String)) := do
+  match ← usageAdmitted with
+  | .ok _ => return none
+  | .error e => return some e
 
 /--
 The saved trace of `mod`, `saved`, as the build's reuse routes may take it (C4): none when the toolchain is not
@@ -3042,7 +3048,8 @@ def Module.publishKept (mod : Module) (presetup : ModulePreSetup) (depTrace : Bu
 /--
 The decision of `mod` with the pre-setup `presetup` (`Lake.Usage.decide`), with its COMPILE.json when the build can make
 one and its record: rule `binding` when the build can make no compile identity (`Module.usageSpec`), and
-`toolchain-unverified` when the toolchain is not admitted (`usageAdmission`). It writes nothing.
+`toolchain-unverified` when the toolchain is not admitted: the decision takes the build's admission (`usageAdmitted`)
+and refuses without it. It writes nothing.
 -/
 def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) :
     JobM (Option Lake.Usage.CompileSpec × Lake.Usage.Verdict × Lake.Usage.DecisionRecord) := do
@@ -3054,9 +3061,7 @@ def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) :
   let spec ← match ← mod.usageSpec presetup setup with
     | .ok spec => pure spec
     | .error e => return refuse none {rule := .binding, detail := s!"no compile identity: {e}"}
-  if let some (file, why) ← usageAdmission then
-    return refuse (some spec) {rule := .toolchainUnverified, path? := some file.toString, detail := s!"{file}: {why}"}
-  let (verdict, record) ← Lake.Usage.decide spec (← getBuildContext).usage.store
+  let (verdict, record) ← Lake.Usage.decide (← usageAdmitted) spec (← getBuildContext).usage.store
   return (some spec, verdict, record)
 
 /--
@@ -3144,15 +3149,21 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
     | .error e =>
       logWarning s!"{mod.name}: its compile wrote a question trace that does not decode ({e}), so it gets no store entry"
       return
-  match ← Lake.Usage.SelfCheck.run spec store trace with
+  match ← Lake.Usage.SelfCheck.run (← usageAdmitted) spec store trace with
   | .error reason =>
     logVerbose s!"{mod.name}: no store entry: {reason.render}"
     return
   | .ok check =>
-    if let some (q, recorded, computed) := check.misses[0]? then
+    unless check.ok do
       if let some record := check.record? spec then appendDecision record
-      logWarning s!"{mod.name}: its compile recorded {recorded.text} for {q.render}, where its closure's records \
-        give {computed.text}; it gets no store entry ({check.misses.size} of {check.checked} answers differ)"
+      match check.misses[0]?, check.searchLoads[0]? with
+      | some (q, recorded, computed), _ =>
+        logWarning s!"{mod.name}: its compile recorded {recorded.text} for {q.render}, where its closure's records \
+          give {computed.text}; it gets no store entry ({check.misses.size} of {check.checked} answers differ)"
+      | none, some m =>
+        logWarning s!"{mod.name}: its compile loaded {check.searchLoads.size} modules through the search path, first \
+          {m}, where its setup names its closure; it gets no store entry"
+      | none, none => pure ()
       return
   let some tc := (← (ctx.usage.toolchain.atomically get : BaseIO _)).bind (·.toOption) | return
   if (← (ctx.usage.storeUnwritable.atomically get : BaseIO _)).isSome then return

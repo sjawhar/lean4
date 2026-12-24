@@ -45,18 +45,25 @@ public def SelfCheck.compare (trace : Trace) (answerer : Answerer) : BaseIO Self
 
 /--
 The self-check of a fresh compile of `spec` that wrote `trace`, over the closure `decide` would read for it, its parts'
-digests from `files`. A closure whose records do not bind is a reason not to write the entry either (`.error`).
+digests from `files`, against the toolchain's admission as a decision is (`admission`). A toolchain that is not
+admitted, or a closure whose records do not bind, is a reason not to write the entry either (`.error`).
 -/
-public def SelfCheck.run (spec : CompileSpec) (store : Store) (trace : Trace) (files : DecideFiles := .disk) :
-    IO (Except Reason SelfCheck) := do
+public def SelfCheck.run (admission : Except (FilePath × String) Admission) (spec : CompileSpec) (store : Store)
+    (trace : Trace) (files : DecideFiles := .disk) : IO (Except Reason SelfCheck) := do
+  let adm ← match admission with
+    | .ok adm => pure adm
+    | .error (file, why) =>
+      return .error {rule := .toolchainUnverified, path? := some file.toString, detail := s!"{file}: {why}"}
+  unless adm.root == spec.toolchainRoot do
+    let detail := s!"the compile's toolchain {spec.toolchainRoot} is not the admitted toolchain {adm.root}"
+    return .error {rule := .toolchainUnverified, path? := some spec.toolchainRoot.toString, detail}
   let failure ← IO.mkRef none
   let closure ← match ← (Closure.ofSetup spec.setup (contribSource spec store failure) spec.imports
       spec.isModule).toBaseIO with
     | .ok c => pure c
     | .error e => return .error ((← failure.get).getD {rule := .binding, detail := toString e})
-  if let .error r ← (checkClosure spec store closure files).run then return .error r
-  let exact? := ((← store.memo.toolchainExact spec.toolchainRoot).toOption).getD fun _ => none
-  let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo exact?
+  if let .error r ← (checkClosure spec store adm closure files).run then return .error r
+  let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo adm.exact?
   return .ok (← SelfCheck.compare trace answerer)
 
 /-- The record of a self-check that found a difference, a diagnostic and no decision (`record: selfCheck`, no verdict):
