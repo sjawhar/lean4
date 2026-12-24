@@ -217,3 +217,8 @@ def recorded : IO String := do
   withUsageCommand 6 noteAll
   IO.println s!"reads on, twice in command 5 and once in 6: [{← recorded}]"
   IO.println s!"command restored: {(← usageCommand) == before}"
+
+-- An unknown field tag decodes to nothing, never to field `none` (fail-closed; a bare `none` inside `Field`'s
+-- namespace once named `Field.none`, LINUX-2693).
+#guard (Field.ofTag? 200).isNone && (Field.ofTag? 255).isNone
+#guard (Field.ofTag? 0) == some .none && (Field.ofTag? 7) == some .importAll
