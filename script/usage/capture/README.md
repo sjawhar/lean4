@@ -1,0 +1,78 @@
+# Capture: a machcsl-riscv CI run built cold, with the truth of its outputs
+
+A capture builds a CI run's base and head commits of `theorem-labs/machcsl-riscv` from clean with one Lean toolchain,
+then the head a second time (the A/A build), in a builds Job. It keeps each build's records, whatever kinds the
+toolchain writes, and the digests of every module's outputs. From those it writes `truth.tsv`: which modules kept their
+source and still got other outputs (known-changed), and which compile differently twice (nondeterministic). The replay
+(`../replay/`) decides the base's records against the head's and checks every verdict against this truth: a module the
+decision keeps while it is known-changed is a wrong keep (the plan's soundness gate G2).
+
+## Run it
+
+```bash
+script/usage/capture/submit.sh --run 50703316034 --rev 764f1d7afa76 --aa
+```
+
+`--run RUN` takes the run's base and head commits and its targets from the store of the LINUX-4034 chain harness
+(`gs://theorem-build-io/out/linux/LINUX-4034/chain/tester/RUN/`), which holds runs 50703316034, 50704076149,
+50701751475, 50701174177, 50028394843 and 50037287061. Any other pair of commits is `--base SHA --head SHA` with its
+`--target`s. `--rev` is the lean4 commit whose toolchain builds; submit.sh takes the toolchain a release-integration
+build of that commit uploaded (a `main` Job's first), or `--toolchain OBJECT@GENERATION#SHA256`. The header of
+`submit.sh` lists every option. A capture of other targets than the run's own, such as a slice, is its own corpus,
+`RUN.tDIGEST`.
+
+submit.sh copies the toolchain and the two source archives into `in/linux/LINUX-2693/capture/` (a build Job reads no
+`out/` object), stages `job.sh`, `truth.py` and `inputs.json`, renders the Job (`render.py`), dry-runs it on the
+manager and creates it in `builds-linux`. It prints a run directory with `inputs.json`, `job.json` and
+`job-record.txt`. A source archive is the run's stored `git archive`, else the commit's GitHub tarball, made flat
+(`--source-from github` always takes the tarball, under a name of its own). It refuses a corpus already captured with
+that toolchain.
+
+## What the Job does
+
+`job.sh` downloads the toolchain and both sources by generation and checks their digests. Each build extracts its
+commit into one directory, `/scratch/capture/tree`, so that every build sees the same absolute paths, and runs the
+tree's own `tools/lb.sh TARGETS -v` with the toolchain first on `PATH` and every cache off: no artifact cache, no
+remote cache, no remote execution, no build service. So every module of each build is compiled in it. It then writes,
+under `gs://theorem-build-io/out/linux/LINUX-2693/capture/CORPUS/REV12/`:
+
+| Object | What it holds |
+| --- | --- |
+| `{base,head,head-aa}/records.tar.zst` | every file under the build directories with a record extension (`--exts`: `.qtrace`, `.qcontrib`, `.qtimes`, and the older `.usepack`, `.usage`, `.resolved`, `.usekey`, `.usekeyviews`, `.usebind`, `.bodyreads`, `.reads.json`), by its path in the tree |
+| `{base,head,head-aa}/outputs.json` | per module: the SHA-256 of `.olean`, `.olean.server`, `.olean.private`, `.ilean`, `.ir`, `.ir.sig`, `.c` and of its messages, its source file's path and SHA-256, and Lake's local hash |
+| `{base,head,head-aa}/result.json` | the build's exit code, times, source tree manifest and record counts read back from the archive |
+| `{base,head,head-aa}/build.log.zst`, `build-tail.log`, `module-times.tsv` | the build's log and Lake's module times |
+| `truth.tsv` | one line per module of either build (below) |
+| `summary.json` | the inputs, machine, toolchain, each build's result and the truth's figures; `status` is `ok` only when every build passed and every records archive holds records |
+| `log.txt`, `timeline.txt` | the Job's own log |
+
+Each build's objects go up as the build ends.
+
+## The truth
+
+`truth.py truth` compares each module's base outputs with its head outputs, and its head outputs with its A/A outputs:
+
+| Column | Meaning |
+| --- | --- |
+| `class` | the first of `only-base`, `only-head`, `source-changed`, `unknown` (its source was not found), `nondeterministic` (its two head builds differ), `known-changed` (same source, other head outputs), `outputs-equal` |
+| `source_changed` | whether its source file's bytes differ |
+| `own_inputs_changed` | whether Lake's local hash differs (the module's inputs other than its imports: options, the files its library `needs`, ...); `UNKNOWN` when the toolchain's trace holds none |
+| `outputs_equal`, `kinds_differ` | base against head, and the kinds that differ |
+| `aa_equal`, `aa_kinds_differ` | head against A/A; `UNKNOWN` without `--aa` |
+| `base_outputs`, `head_outputs`, `aa_outputs` | a digest of each build's outputs |
+| `base_source`, `head_source` | the source file's SHA-256 in each build |
+
+A known-changed module counts only when its source is the same, both builds compiled it and its two head builds agree;
+one whose head builds differ is nondeterministic and is never counted as a pass. `summary.json` splits the
+known-changed modules by Lake's local hash. Every figure distinguishes 0 from nothing read: a build with no module,
+a missing A/A build and a records archive that holds no record or cannot be read each read `UNKNOWN`.
+
+`truth.py selftest` builds small trees as Lake leaves them and checks each class, a planted one-byte change in one
+output (caught as known-changed), the source lookup, and the `UNKNOWN` readings.
+
+## Cost
+
+A full cold build of machcsl-riscv took 1 h 42 min on 64 vCPUs and 2 h 25 min on 48 (the LINUX-4034 tester's builds
+of run 50703316034), so a capture with its A/A build is about three of those. The default size is 60 CPUs, 240 GiB,
+a 600 GiB scratch claim and 12 h on the on-demand class. A slice of a run (`--target`) takes a smaller size and
+`--class spot`.

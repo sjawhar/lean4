@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# The capture Job of script/usage/capture (README.md): builds a machcsl-riscv CI run's base and head commits cold with
+# one toolchain, then the head again when inputs.json asks for the A/A build, each at one absolute path, and uploads
+# each build's records, outputs and log as the build ends, then truth.tsv and summary.json. It reads only the objects
+# inputs.json names, each pinned by generation and checked by digest.
+set -uo pipefail
+S=/scratch
+OUT=$S/out
+TREE=$S/capture/tree
+mkdir -p "$OUT" "$S/tmp" "$S/home" "$S/in"
+export TMPDIR=$S/tmp
+exec > >(tee -a "$OUT/log.txt") 2>&1
+
+stamp() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$OUT/timeline.txt"; }
+input() {  # KEY...: the value at that path of inputs.json (a list or an object as JSON)
+  python3 -c 'import json, sys
+v = json.load(open("/scratch/inputs.json"))
+for k in sys.argv[1:]:
+    v = v[int(k)] if isinstance(v, list) else v[k]
+print(v if isinstance(v, str) else json.dumps(v))' "$@"
+}
+quote() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
+token() {
+  curl -fsS -H 'Metadata-Flavor: Google' \
+    http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])'
+}
+get() {  # OBJECT GENERATION DEST
+  printf 'Authorization: Bearer %s\n' "$(token)" | curl -fsS --retry 5 -H @- -o "$3" \
+    "https://storage.googleapis.com/storage/v1/b/theorem-build-io/o/$(quote "$1")?alt=media&generation=$2"
+}
+put() {  # FILE OBJECT: a streamed upload (curl -T reads the file as it sends it)
+  printf 'Authorization: Bearer %s\n' "$(token)" | curl -fsS --retry 5 -H @- -X POST -T "$1" \
+    -H 'Content-Type: application/octet-stream' \
+    "https://storage.googleapis.com/upload/storage/v1/b/theorem-build-io/o?uploadType=media&name=$(quote "$2")" \
+    > /dev/null
+}
+PREFIX=$(input output_prefix)
+failed=0
+publish() {  # DIR: every file of OUT/DIR to PREFIX/DIR (OUT's own files for .)
+  local f rc=0 at=$PREFIX
+  [ "$1" = . ] || at=$PREFIX/$1
+  for f in "$OUT/$1"/*; do
+    [ -f "$f" ] || continue
+    put "$f" "$at/$(basename "$f")" || { rc=$?; echo "upload of $f failed (exit $rc)"; }
+  done
+  return "$rc"
+}
+trap 'stamp "exit"; publish . || true' EXIT
+stamp start
+python3 -c 'import json, os
+cpu = "UNKNOWN"
+for line in open("/proc/cpuinfo"):
+    if line.startswith("model name"):
+        cpu = line.split(":", 1)[1].strip()
+        break
+mem = next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemTotal:"))
+print(json.dumps({"node": os.environ.get("NODE_NAME", "UNKNOWN"), "cpu_model": cpu, "nproc": os.cpu_count(),
+                  "mem_gib": round(mem / (1 << 20))}))' > "$OUT/machine.json"
+cat "$OUT/machine.json"
+
+# The toolchain: an install tree, bin/lean at its top or one directory down
+get "$(input toolchain object)" "$(input toolchain generation)" "$S/in/toolchain.tar.zst" || exit 2
+echo "$(input toolchain sha256)  $S/in/toolchain.tar.zst" | sha256sum --check --strict || exit 2
+mkdir -p "$S/tc"
+zstd -dc -q "$S/in/toolchain.tar.zst" | tar -x -C "$S/tc" || exit 2
+rm -f "$S/in/toolchain.tar.zst"
+TC=
+for c in "$S/tc" "$S"/tc/*; do [ -x "$c/bin/lean" ] && [ -x "$c/bin/lake" ] && { TC=$c; break; }; done
+[ -n "$TC" ] || { echo "the toolchain holds no bin/lean and bin/lake"; exit 2; }
+"$TC/bin/lean" --githash > "$OUT/lean-githash.txt" && "$TC/bin/lake" --version > "$OUT/lake-version.txt" || exit 2
+stamp "toolchain $(cat "$OUT/lean-githash.txt") at $TC"
+
+# The sources: `git archive` trees as tar.zst, of the size Cloud Storage holds for their generation (zstd's frame
+# checksums then check the bytes as they unpack; a composite object has no MD5)
+for side in base head; do
+  get "$(input sources "$side" object)" "$(input sources "$side" generation)" "$S/in/$side.tar.zst" || exit 2
+  got=$(stat -c %s "$S/in/$side.tar.zst")
+  [ "$got" = "$(input sources "$side" size)" ] || { echo "$side source: $got bytes, not $(input sources "$side" size)"; exit 2; }
+done
+stamp inputs
+
+read -r -a TARGETS <<< "$(input targets | python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin)))')"
+read -r -a EXTS <<< "$(input exts | python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin)))')"
+mapfile -t BUILD_ENV < <(input build_env | python3 -c 'import json, sys
+for k, v in sorted(json.load(sys.stdin).items()):
+    print(f"{k}={v}")')
+# The environment of every build: the toolchain first on PATH, and Lake's artifact cache, remote caches, remote
+# execution and the build service off (the LINUX-4034 chain harness's cache-off idiom: LB_BENCHMARK=1 lets
+# tools/lb.sh honour LAKE_ARTIFACT_CACHE=false, and a regular file as LAKE_CACHE_DIR holds no entry), so that every
+# module of a build is compiled in it. Variables that would choose another toolchain, cache or record are cleared.
+: > "$S/lake-cache-file"
+CLEARED=(ELAN ELAN_HOME ELAN_TOOLCHAIN LAKE LAKE_HOME LEAN LEAN_GITHASH LEAN_PATH LEAN_SRC_PATH LEAN_NUM_THREADS
+  LAKE_CONFIG LAKE_CACHE_TOKEN_CMD LAKE_USAGE_DECISIONS LAKE_USAGE_KEYS_OFF LAKE_USAGE_CUTOFF_KEEP LEAN_CC
+  BUILD_REMOTE_CONFIG_DIR MACHCSL_BUILD_SERVICE LAKE_REMOTE_CACHE LAKE_REMOTE_EXEC)
+benv() {  # CMD...: CMD in the build environment
+  env "${CLEARED[@]/#/-u}" HOME="$S/home" PATH="$TC/bin:$PATH" LEAN_SYSROOT="$TC" LB_BENCHMARK=1 \
+    LAKE_ARTIFACT_CACHE=false MACHCSL_LAKE_REMOTE=off LAKE_CACHE_DIR="$S/lake-cache-file" BUILD_SLOT_PRIO=p1 \
+    ${LEAN_CC:+LEAN_CC="$LEAN_CC"} "${BUILD_ENV[@]}" "$@"
+}
+
+phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its outputs, records and log
+  local name=$1 side=$2 dir=$OUT/$1 code start found
+  mkdir -p "$dir"
+  start=$(date -u +%FT%TZ)
+  stamp "$name: start"
+  rm -rf "$TREE" && mkdir -p "$TREE" && zstd -dc -q "$S/in/$side.tar.zst" | tar -x -C "$TREE" ||
+    { echo "$name: cannot extract the $side source"; return 2; }
+  python3 "$S/truth.py" manifest "$TREE" > "$dir/manifest.json" || return 2
+  # tools/lb.sh puts these first on its PATH: the lean and lake it runs must still be the toolchain's
+  found=$(cd "$TREE" && benv bash -c 'PATH="$HOME/.elan/bin:/theorem/llvm-bin:$PATH"; command -v lean; command -v lake')
+  [ "$found" = "$TC/bin/lean"$'\n'"$TC/bin/lake" ] || { echo "$name: tools/lb.sh would run $found"; return 2; }
+  LEAN_CC=
+  if [ -f "$TREE/tools/clang/install.sh" ]; then
+    LEAN_CC=$(cd "$TREE" && benv bash tools/clang/install.sh "$S/clang/$(sha256sum < tools/clang/pin.sh | cut -c1-16)" |
+      tail -n 1) && [ -x "$LEAN_CC" ] || { echo "$name: tools/clang/install.sh failed"; return 2; }
+  fi
+  stamp "$name: build of ${TARGETS[*]} (LEAN_CC=${LEAN_CC:-none}, ${BUILD_ENV[*]})"
+  (cd "$TREE" && benv bash tools/lb.sh "${TARGETS[@]}" -v) > "$dir/build.log" 2>&1
+  code=$?
+  stamp "$name: build exit $code"
+  [ -f "$TREE/.lake/module-times.tsv" ] && cp "$TREE/.lake/module-times.tsv" "$dir/module-times.tsv"
+  python3 "$S/truth.py" outputs "$TREE" "$dir/outputs.json"
+  python3 "$S/truth.py" records "$TREE" "$dir/records.tar.zst" "${EXTS[@]}" > "$dir/records-packed.json"
+  python3 "$S/truth.py" count --json "$dir/records.tar.zst" > "$dir/records-count.json"
+  tail -n 200 "$dir/build.log" > "$dir/build-tail.log"
+  zstd -q -T0 --rm -f "$dir/build.log"
+  python3 - "$dir" "$name" "$side" "$code" "$start" "$(date -u +%FT%TZ)" <<'PY'
+import json, sys
+d, name, side, code, start, end = sys.argv[1:]
+inputs = json.load(open('/scratch/inputs.json'))
+modules = len(json.load(open(f'{d}/outputs.json'))['modules'])
+json.dump({'phase': name, 'commit': inputs[side], 'targets': inputs['targets'], 'exit_code': int(code),
+           'status': 'ok' if code == '0' else 'failed', 'start': start, 'end': end, 'modules_with_outputs': modules,
+           'source_manifest': json.load(open(f'{d}/manifest.json')),
+           'records': json.load(open(f'{d}/records-count.json'))[f'{d}/records.tar.zst']},
+          open(f'{d}/result.json', 'w'), indent=1, sort_keys=True)
+PY
+  publish "$name" || failed=1
+  stamp "$name: published"
+  rm -rf "$TREE"
+  return "$code"
+}
+
+phases=(base:base head:head)
+[ "$(input aa)" = true ] && phases+=(head-aa:head)
+for p in "${phases[@]}"; do
+  phase "${p%%:*}" "${p#*:}" || { failed=1; echo "${p%%:*}: failed"; }
+done
+
+aa_args=()
+[ -f "$OUT/head-aa/outputs.json" ] && aa_args=(--aa "$OUT/head-aa/outputs.json")
+rec_args=()
+for p in "${phases[@]}"; do rec_args+=(--records "${p%%:*}=$OUT/${p%%:*}/records.tar.zst"); done
+python3 "$S/truth.py" truth --base "$OUT/base/outputs.json" --head "$OUT/head/outputs.json" "${aa_args[@]}" \
+  "${rec_args[@]}" --tsv "$OUT/truth.tsv" --summary "$OUT/truth-summary.json" || failed=1
+python3 - "$OUT" <<'PY' || failed=1
+import json, os, sys
+out = sys.argv[1]
+inputs = json.load(open('/scratch/inputs.json'))
+summary = {'inputs': inputs, 'machine': json.load(open(f'{out}/machine.json')),
+           'lean_githash': open(f'{out}/lean-githash.txt').read().strip(),
+           'lake_version': open(f'{out}/lake-version.txt').read().strip(), 'phases': {}}
+for p in ('base', 'head', 'head-aa'):
+    if os.path.exists(f'{out}/{p}/result.json'):
+        summary['phases'][p] = json.load(open(f'{out}/{p}/result.json'))
+summary['truth'] = json.load(open(f'{out}/truth-summary.json'))
+unknown = [p for p, r in summary['phases'].items() if isinstance(r['records'], str)]
+failed = [p for p, r in summary['phases'].items() if r['status'] != 'ok']
+summary['status'] = 'failed' if failed or unknown or set(summary['phases']) != set(
+    ['base', 'head'] + (['head-aa'] if inputs['aa'] else [])) else 'ok'
+summary['failed_phases'], summary['records_unknown'] = failed, unknown
+json.dump(summary, open(f'{out}/summary.json', 'w'), indent=1, sort_keys=True)
+print('status', summary['status'], 'failed', failed, 'records unknown', unknown)
+sys.exit(0 if summary['status'] == 'ok' else 1)
+PY
+stamp "done failed=$failed"
+exit "$failed"

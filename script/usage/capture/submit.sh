@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# submit.sh (--run RUN | --base SHA --head SHA --target MODULE...) --rev REV [--aa] [OPTIONS]: creates the capture Job
+# (job.sh) of one machcsl-riscv CI run with the toolchain built from lean4 commit REV, after a server dry run. README.md
+# describes the Job, its inputs and what it uploads. Options:
+#   --target MODULE       a build target (repeat it); default with --run: the run's own targets. A capture of other
+#                         targets than the run's is the corpus RUN.tDIGEST (DIGEST: of the sorted targets)
+#   --toolchain OBJ@GEN#SHA256  the toolchain archive in the build bucket; default: the newest one a release-integration
+#                         build of REV uploaded (out/linux/release-integration/REV/build/*/*/toolchain-receipt.json)
+#   --source-from store|github  store (default): the stored `git archive` of each commit, else its GitHub tarball;
+#                         github: always the GitHub tarball, stored under a name of its own
+#   --exts 'EXT ...'      the record extensions to collect (default: every record kind, old and new)
+#   --env K=V             a variable of every build (repeat it; default LAKE_USAGE_CUTOFF=true)
+#   --cpu N --memory NGi --scratch NGi --deadline SECONDS --class default|spot  the pod's size and class
+#   --dry-run             render and dry-run the Job; create nothing
+# The session that owns the Job is CAPTURE_SESSION (default OMP_SESSION_ID), titled CAPTURE_SESSION_TITLE. Prints the
+# run directory (under CAPTURE_RUNS, default $TMPDIR/usage-capture): inputs.json, job.json and job-record.txt.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+BUCKET=theorem-build-io
+TESTER=out/linux/LINUX-4034/chain/tester
+IN=in/linux/LINUX-2693/capture
+OUTROOT=out/linux/LINUX-2693/capture
+EXTS_DEFAULT='qtrace qcontrib qtimes usepack usage resolved usekey usekeyviews usebind bodyreads reads.json'
+
+die() { echo "submit.sh: $*" >&2; exit 2; }
+run='' base='' head='' rev='' aa=false dry=false source_from=store toolchain='' exts=$EXTS_DEFAULT
+targets=() envs=()
+cpu=60 memory=240Gi scratch=600Gi deadline=43200 klass=default
+while [ $# -gt 0 ]; do
+  case $1 in
+    --aa) aa=true; shift; continue ;;
+    --dry-run) dry=true; shift; continue ;;
+  esac
+  [ $# -ge 2 ] || die "$1 takes a value"
+  case $1 in
+    --run) run=$2 ;;
+    --base) base=$2 ;;
+    --head) head=$2 ;;
+    --rev) rev=$2 ;;
+    --target) targets+=("$2") ;;
+    --toolchain) toolchain=$2 ;;
+    --source-from) source_from=$2 ;;
+    --exts) exts=$2 ;;
+    --env) envs+=("$2") ;;
+    --cpu) cpu=$2 ;;
+    --memory) memory=$2 ;;
+    --scratch) scratch=$2 ;;
+    --deadline) deadline=$2 ;;
+    --class) klass=$2 ;;
+    *) die "unknown argument '$1' (see the header of $0)" ;;
+  esac
+  shift 2
+done
+[ -n "$rev" ] || die 'give --rev REV, the lean4 commit whose toolchain builds'
+if [ -n "$run" ]; then
+  [ -z "$base$head" ] || die 'give --run RUN or --base SHA --head SHA, not both'
+  [[ $run =~ ^[0-9]+$ ]] || die "--run $run is not a run id"
+else
+  [ -n "$base" ] && [ -n "$head" ] || die 'give --run RUN, or --base SHA and --head SHA'
+  [ ${#targets[@]} -gt 0 ] || die '--base and --head need --target MODULE'
+fi
+case $source_from in store|github) ;; *) die "--source-from $source_from: store or github" ;; esac
+case $klass in default|spot) ;; *) die "--class $klass: default or spot" ;; esac
+[[ $deadline =~ ^[0-9]+$ ]] || die "--deadline $deadline is not a number of seconds"
+for e in "${envs[@]+"${envs[@]}"}"; do [[ $e == [A-Za-z_]*=* ]] || die "--env $e is not K=V"; done
+[ ${#envs[@]} -gt 0 ] || envs=(LAKE_USAGE_CUTOFF=true)
+session=${CAPTURE_SESSION:-${OMP_SESSION_ID:-}}
+[ -n "$session" ] || die 'no session owns the Job: set CAPTURE_SESSION (or OMP_SESSION_ID)'
+title=${CAPTURE_SESSION_TITLE:-LINUX-2693 usage capture}
+rev=$(git -C "$HERE" rev-parse --verify --quiet "$rev^{commit}") || die "--rev: no commit $rev in $HERE's repository"
+rev12=${rev:0:12}
+
+gs() { echo "gs://$BUCKET/$1"; }
+exists() { gcloud storage objects describe "$(gs "$1")" --format='value(name)' > /dev/null 2>&1; }
+describe() { gcloud storage objects describe "$(gs "$1")" --format="value($2)"; }
+work=$(mktemp -d "${TMPDIR:-/tmp}/usage-capture-submit.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+# The run's commits and targets: the LINUX-4034 chain harness's store holds one base-head pair per run it built, and
+# each stored base phase names the targets it built
+own_targets=false
+if [ -n "$run" ]; then
+  mapfile -t pairs < <(gcloud storage ls "$(gs "$TESTER/$run/")" 2>/dev/null |
+    sed -n 's#.*/\([0-9a-f]\{40\}-[0-9a-f]\{40\}\)/$#\1#p')
+  [ ${#pairs[@]} -eq 1 ] ||
+    die "$(gs "$TESTER/$run/") names ${#pairs[@]} base-head pairs, not one: give --base --head --target"
+  base=${pairs[0]%-*} head=${pairs[0]#*-}
+  gcloud storage ls "$(gs "$TESTER/$run/${pairs[0]}/*/*/*/base/result.json")" > "$work/results.txt" 2>/dev/null || true
+  n=0
+  while read -r url; do n=$((n + 1)); gcloud storage cat "$url" > "$work/result-$n.json"; done < "$work/results.txt"
+  python3 - "$work"/result-*.json > "$work/run-targets.txt" <<'PY' ||
+import json, os, sys
+seen = set()
+for path in sys.argv[1:]:
+    if os.path.isfile(path):
+        r = json.load(open(path))
+        seen.add((tuple(sorted(r['targets'])), tuple(sorted(r.get('base_targets') or r['targets']))))
+if len(seen) != 1:
+    sys.exit(f'{len(seen)} distinct target lists in the stored base phases')
+(t, b), = seen
+if t != b:
+    sys.exit('the stored base phase built other targets than its head')
+print('\n'.join(t))
+PY
+    die "cannot read run $run's targets from $(gs "$TESTER/$run/${pairs[0]}/"): give --target"
+  mapfile -t run_targets < "$work/run-targets.txt"
+  if [ ${#targets[@]} -eq 0 ]; then
+    targets=("${run_targets[@]}")
+  fi
+  [ "$(printf '%s\n' "${targets[@]}" | sort -u)" = "$(printf '%s\n' "${run_targets[@]}" | sort -u)" ] && own_targets=true
+fi
+for c in "$base" "$head"; do [[ $c =~ ^[0-9a-f]{40}$ ]] || die "$c is not a full commit hash"; done
+mapfile -t targets < <(printf '%s\n' "${targets[@]}" | sort -u)
+tdigest=$(printf '%s\n' "${targets[@]}" | sha256sum | cut -c1-8)
+if [ -n "$run" ]; then
+  corpus=$run
+  [ "$own_targets" = true ] || corpus=$run.t$tdigest
+else
+  corpus=${base:0:12}-${head:0:12}.t$tdigest
+fi
+prefix=$OUTROOT/$corpus/$rev12
+! exists "$prefix/summary.json" || die "$(gs "$prefix/summary.json") exists: this corpus was captured with $rev12"
+
+# The toolchain, copied into in/ (a build Job reads no out/ object). Of the toolchains release-integration builds of REV
+# uploaded, a `main` Job's (the one Lean's full suite ran on) comes first, then the newest.
+if [ -z "$toolchain" ]; then
+  gcloud storage ls "$(gs "out/linux/release-integration/$rev/build/*/*/toolchain-receipt.json")" \
+    > "$work/receipts.txt" 2>/dev/null ||
+    die "no release-integration build of $rev uploaded a toolchain: give --toolchain"
+  while read -r url; do gcloud storage cat "$url"; echo; done < "$work/receipts.txt" > "$work/receipts.jsonl"
+  toolchain=$(python3 -c 'import json, sys
+rs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+r = max(rs, key=lambda r: ("/release-integration-main-" in r["object"], int(r["generation"])))
+print(r["object"] + "@" + r["generation"] + "#" + r["sha256"])' "$work/receipts.jsonl")
+fi
+[[ $toolchain =~ ^([^@#]+)@([0-9]+)#([0-9a-f]{64})$ ]] || die "--toolchain $toolchain is not OBJECT@GENERATION#SHA256"
+tc_obj=${BASH_REMATCH[1]} tc_gen=${BASH_REMATCH[2]} tc_sha=${BASH_REMATCH[3]}
+if [[ $tc_obj != in/* ]]; then
+  copy=$IN/toolchains/$rev/${tc_sha:0:16}.tar.zst
+  exists "$copy" || gcloud storage cp -q "$(gs "$tc_obj")#$tc_gen" "$(gs "$copy")"
+  [ "$(describe "$copy" size)" = "$(gcloud storage objects describe "$(gs "$tc_obj")#$tc_gen" --format='value(size)')" ] ||
+    die "the copy $copy of $tc_obj has another size"
+  tc_obj=$copy tc_gen=$(describe "$copy" generation)
+fi
+
+# The sources: flat `git archive` trees as tar.zst under in/
+github_archive() {  # SHA OBJECT: the GitHub tarball of SHA, its top directory stripped, stored as OBJECT
+  agent-secrets GITHUB_READ --target theorem-labs/machcsl-riscv \
+    --reason "LINUX-2693 usage capture: the source archive of machcsl-riscv $1" -- \
+    sh -c 'curl -fsSL -H "Authorization: Bearer $GITHUB_READ" "https://api.github.com/repos/theorem-labs/machcsl-riscv/tarball/$1"' \
+    - "$1" |
+    python3 -c 'import sys, tarfile
+src = tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz")
+dst = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
+for m in src:
+    top, sep, rest = m.name.partition("/")
+    if not sep or not rest:
+        continue
+    m.name = rest
+    if m.islnk():
+        m.linkname = m.linkname.partition("/")[2]
+    dst.addfile(m, src.extractfile(m) if m.isfile() else None)
+dst.close()' | zstd -q -T0 -3 | gcloud storage cp -q - "$(gs "$2")"
+}
+src_obj() {  # SHA: the object of SHA's source archive under in/, stored first when missing
+  local mine=$IN/src/src-$1.tar.zst
+  [ "$source_from" = github ] && mine=$IN/src/src-$1.github.tar.zst
+  if ! exists "$mine"; then
+    if [ "$source_from" = store ] && exists "in/linux/LINUX-4034/src/src-$1.tar.zst"; then
+      gcloud storage cp -q "$(gs "in/linux/LINUX-4034/src/src-$1.tar.zst")" "$(gs "$mine")" >&2
+    else
+      github_archive "$1" "$mine" >&2 || die "cannot store the GitHub tarball of $1"
+    fi
+  fi
+  echo "$mine"
+}
+base_obj=$(src_obj "$base")
+head_obj=$(src_obj "$head")
+
+mkdir -p "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}"
+RUN_DIR=$(mktemp -d "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}/$corpus-$rev12.XXXXXX")
+printf '%s\n' "${targets[@]}" > "$work/targets.txt"
+printf '%s\n' "${envs[@]}" > "$work/envs.txt"
+env RUN="$run" CORPUS="$corpus" BASE="$base" HEAD="$head" REV="$rev" AA="$aa" EXTS="$exts" TC_OBJ="$tc_obj" \
+  TC_GEN="$tc_gen" TC_SHA="$tc_sha" BASE_OBJ="$base_obj" BASE_GEN="$(describe "$base_obj" generation)" \
+  BASE_SIZE="$(describe "$base_obj" size)" HEAD_OBJ="$head_obj" HEAD_GEN="$(describe "$head_obj" generation)" \
+  HEAD_SIZE="$(describe "$head_obj" size)" SOURCE_FROM="$source_from" PREFIX="$prefix" SESSION="$session" \
+  TITLE="$title" CPU="$cpu" MEMORY="$memory" SCRATCH="$scratch" DEADLINE="$deadline" CLASS="$klass" \
+  python3 - "$work/targets.txt" "$work/envs.txt" "$RUN_DIR/inputs.json" <<'PY'
+import json, os, sys
+e = os.environ
+targets, envs, out = sys.argv[1:]
+inputs = {
+    'purpose': "LINUX-2693 usage capture: cold builds of a machcsl-riscv run's base and head (and A/A) with one toolchain",
+    'run': e['RUN'] or None, 'corpus': e['CORPUS'], 'base': e['BASE'], 'head': e['HEAD'],
+    'targets': open(targets).read().split(), 'rev': e['REV'], 'rev12': e['REV'][:12], 'aa': e['AA'] == 'true',
+    'exts': e['EXTS'].split(),
+    'build_env': dict(line.split('=', 1) for line in open(envs).read().splitlines() if line),
+    'toolchain': {'object': e['TC_OBJ'], 'generation': e['TC_GEN'], 'sha256': e['TC_SHA']},
+    'sources': {side: {'object': e[f'{p}_OBJ'], 'generation': e[f'{p}_GEN'], 'size': e[f'{p}_SIZE']}
+                for side, p in (('base', 'BASE'), ('head', 'HEAD'))},
+    'source_from': e['SOURCE_FROM'], 'output_prefix': e['PREFIX'],
+    'session': {'id': e['SESSION'], 'title': e['TITLE']},
+    'size': {'cpu': e['CPU'], 'memory': e['MEMORY'], 'scratch': e['SCRATCH'], 'deadline': int(e['DEADLINE']),
+             'class': e['CLASS'],
+             'note': 'LINUX-4034 tester, run 50703316034: a full cold build took 1 h 42 min on 64 vCPUs, 2 h 25 min on 48'},
+}
+for side, s in inputs['sources'].items():
+    if not (s['generation'] and s['size']):
+        sys.exit(f'the {side} source {s["object"]} has no generation or size')
+json.dump(inputs, open(out, 'w'), indent=1, sort_keys=True)
+PY
+
+mkdir "$RUN_DIR/scripts"
+cp "$HERE/job.sh" "$HERE/truth.py" "$RUN_DIR/inputs.json" "$RUN_DIR/scripts/"
+tar -C "$RUN_DIR/scripts" --sort=name --mtime=1970-01-01 --owner=0 --group=0 -cf - job.sh truth.py inputs.json |
+  gzip -n > "$RUN_DIR/scripts.tar.gz"
+ssha=$(sha256sum "$RUN_DIR/scripts.tar.gz" | cut -c1-64)
+sobj=$IN/scripts/$ssha.tar.gz
+exists "$sobj" || gcloud storage cp -q "$RUN_DIR/scripts.tar.gz" "$(gs "$sobj")"
+python3 "$HERE/render.py" "$RUN_DIR/inputs.json" "$sobj" "$(describe "$sobj" generation)" "$ssha" "$RUN_DIR/job.json"
+managed=$(kubectl -n builds-linux create --dry-run=server -f "$RUN_DIR/job.json" -o jsonpath='{.spec.managedBy}')
+[ "$managed" = kueue.x-k8s.io/multikueue ] || die "the server dry run gives managedBy '$managed'"
+echo "dry run admitted (managedBy $managed)" >&2
+if [ "$dry" = true ]; then
+  echo "$RUN_DIR"
+  exit 0
+fi
+date -u +%FT%TZ > "$RUN_DIR/created-at.txt"
+kubectl -n builds-linux create -o name -f "$RUN_DIR/job.json" > "$RUN_DIR/job-record.txt"
+echo "created $(cat "$RUN_DIR/job-record.txt") in builds-linux; results under $(gs "$prefix/")" >&2
+echo "$RUN_DIR"
