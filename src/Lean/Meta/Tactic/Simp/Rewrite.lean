@@ -302,6 +302,8 @@ where
 
   -- An imported converse orientation can erase `thm`, so the name is recorded (`noteTreeName`).
   inErasedSet (thm : SimpTheorem) : Bool :=
+    -- usage precision: exact
+    -- usage selector: loaded
     noteTreeName thm.origin.key (erased.contains thm.origin)
 
 @[inline] def simpUsingDecide : Simproc := fun e => do

@@ -82,8 +82,6 @@ def keyedCases : Array KeyedCase := #[
   {q := {kind := .entry, names := #[`ext, `X]}, add := fun n c => {c with entries := #[(.plain, `ext, `X, dig n)]}},
   {q := {kind := .scope, names := #[`ext, `N]},
    add := fun n c => {c with scopedEntries := #[(.plain, `ext, `N, dig n)]}},
-  {q := {kind := .index, names := #[`ext], words := #[1, 2]},
-   add := fun n c => {c with index := #[(.plain, `ext, #[1, 2], dig n)]}},
   {q := {kind := .inst, names := #[`C]}, add := fun n c => {c with instances := #[(.plain, `C, dig n)]}},
   {q := {kind := .code, names := #[`X]}, add := fun n c => {c with code := #[(.plain, `X, dig n)]}},
   {q := {kind := .spec, words := #[5, 6]}, add := fun n c => {c with spec := #[(.plain, #[5, 6], dig n)]}},

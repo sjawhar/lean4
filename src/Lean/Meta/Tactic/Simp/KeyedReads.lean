@@ -27,7 +27,7 @@ fields (`lemmaNames`, `toUnfold`, `erased`, `pre`, `post`), or a listing of its 
 readers use `getTheorems`.
 -/
 @[noinline] private def SimpExtension.getTheoremsByKey (ext : SimpExtension) : CoreM SimpTheorems :=
-  -- usage precision: coarsePending(index, S5a)
+  -- usage precision: exact
   -- usage selector: loaded
   return noteTreeKeyed ext.ext.name (ext.getStateRaw (← getEnv))
 
@@ -41,9 +41,63 @@ namespace Simp
 /-- The default simprocs, read by key (`noteTreeKeyed`), as `SimpExtension.getTheoremsByKey` reads simp theorems: for
 the simp tactic's own context only. -/
 @[noinline] private def getSimprocsByKey : CoreM Simprocs :=
-  -- usage precision: coarsePending(index, S5a)
+  -- usage precision: exact
   -- usage selector: loaded
   return noteTreeKeyed simprocExtension.ext.name (simprocExtension.getStateRaw (← getEnv))
 
 end Simp
+
+/-! The simp sets' and the simprocs' adapters for the usage writer's `index` questions (`ModuleUsage.IndexFamily`,
+S5a): they read a state raw, as the getters above do, from the extension state the writer hands them. -/
+
+open ModuleUsage Simp
+
+/-- The state in effect of a raw scoped extension state (the top of its stack). -/
+unsafe def indexTopStateUnsafe {σ : Type} (raw : EnvExtensionState) : Option σ :=
+  match (unsafeCast raw : ScopedEnvExtension.StateStack Unit Unit σ).stateStack with
+  | top :: _ => some top.state
+  | [] => none
+
+private unsafe def simpFamilyUnsafe : IndexFamily where
+  id := 1
+  trie? raw t := (indexTopStateUnsafe (σ := SimpTheorems) raw).bind fun d =>
+    if t == 0 then some (unsafeCast d.pre) else if t == 1 then some (unsafeCast d.post) else none
+  valueEq? v := some (unsafeCast (unsafeCast v : SimpTheorem).proof)
+  valueName v :=
+    let t : SimpTheorem := unsafeCast v
+    (t.origin.key, match t.origin with | .decl _ _ inv => inv | _ => false)
+  rows e :=
+    match (unsafeCast e : ScopedEnvExtension.Entry SimpEntry) with
+    | .global se => (SimpEntry.indexRows se).map fun (kind, names, words) =>
+      match se with
+      | .thm t => { kind, names, words, target := unsafeCast t, eq? := some (unsafeCast t.proof) }
+      | _ => { kind, names, words, target := unsafeCast se }
+    | .scoped .. => #[]
+  nameFacts? := some fun raw n _ => ((indexTopStateUnsafe (σ := SimpTheorems) raw).map (·.indexNameFacts n)).getD .absent
+
+private unsafe def simprocFamilyUnsafe : IndexFamily where
+  id := 2
+  trie? raw t := (indexTopStateUnsafe (σ := Simprocs) raw).bind fun s =>
+    if t == 0 then some (unsafeCast s.pre) else if t == 1 then some (unsafeCast s.post) else none
+  valueTarget v := unsafeCast (unsafeCast v : SimprocEntry).toSimprocOLeanEntry
+  valueEq? v := some (unsafeCast (unsafeCast v : SimprocEntry).declName)
+  valueName v := ((unsafeCast v : SimprocEntry).declName, false)
+  rows e :=
+    match (unsafeCast e : ScopedEnvExtension.Entry SimprocOLeanEntry) with
+    | .global se => (SimprocOLeanEntry.indexRows se).map fun (kind, names, words) =>
+      { kind, names, words, target := unsafeCast se, eq? := some (unsafeCast se.declName) }
+    | .scoped .. => #[]
+  nameFacts? := some fun raw n _ => ((indexTopStateUnsafe (σ := Simprocs) raw).map (·.indexNameFacts n)).getD .absent
+  builtinNames := do
+    let b ← builtinSimprocDeclsRef.get
+    return b.keys.fold (init := #[]) fun acc n _ => acc.push n
+  runsCode? := some fun raw n =>
+    ((indexTopStateUnsafe (σ := Simprocs) raw).map (·.simprocNames.contains n)).getD false
+
+@[implemented_by simpFamilyUnsafe] private opaque simpFamily : IndexFamily
+@[implemented_by simprocFamilyUnsafe] private opaque simprocFamily : IndexFamily
+
+builtin_initialize
+  registerIndexFamily simpFamily
+  registerIndexFamily simprocFamily
 end Lean.Meta

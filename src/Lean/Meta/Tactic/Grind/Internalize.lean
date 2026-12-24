@@ -92,6 +92,8 @@ where
 /-- Marks `k` found. A constant found is recorded (`noteTreeSymbol`): theorems with that symbol may now activate. -/
 def updateIndicesFound (k : HeadIndex) : GoalM Unit := do
   let found := (← get).indicesFound.contains k
+  -- usage precision: exact
+  -- usage selector: loaded
   if (match k with | .const n => noteTreeSymbol n found | _ => found) then return ()
   modify fun s => { s with indicesFound := s.indicesFound.insert k }
 
@@ -304,6 +306,8 @@ private def activateTheoremsCore [TheoremLike α] (declName : Name)
         match symbols with
         | [] =>
           trace_goal[grind.debug.theorem.activate] "`{origin.key}`"
+          -- usage precision: exact
+          -- usage selector: loaded
           activateThm (noteTreeReturned tree origin.key thm)
         | _ =>
           trace_goal[grind.debug.theorem.activate] "reinsert `{origin.key}`"

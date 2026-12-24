@@ -9,3 +9,4 @@ public import Lean.Meta.WHNF
 public import Lean.Meta.DiscrTree.Basic
 public import Lean.Meta.DiscrTree.Util
 public import Lean.Meta.DiscrTree.Main
+public import Lean.Meta.DiscrTree.Recorded

@@ -278,14 +278,15 @@ opaque SealedData.get [Inhabited α] (s : SealedData α) : α
 /--
 The toolchain modules through whose `import all` a module can read imported data past the recording readers. First the
 modules whose private part reads `SealedData` (or reads natively under the seal) without a record: `Lean.ConstTrie`,
-`Lean.Environment`, `Lean.Util.ModuleUsage` and its `Basic`, `ContribWriter` and `Writer` (the record writers, which
-read after the compile's reads are taken), and `LeanIR` (its private `mkIRData` calls `ModuleData.entriesRaw`,
-src/LeanIR.lean:49, on the module data it builds from the module being compiled, but an `import all LeanIR` would reach
-that unrecorded reader). Then every toolchain module whose header `import all`s a listed module, since the loader passes
-private access along a chain of `import all` edges (`importModulesCore`, Environment.lean): `import all Lean.Attributes`
-reaches `Lean.Environment`'s private part, and through it `Lean.ConstTrie`'s. A workspace module that reaches a listed
-module through `import all` (directly, or through workspace modules that `import all` one another) is unsealed, and
-Lake never keeps a module whose import closure holds one (`Lake.UsageDecide.sealBreach?`).
+`Lean.Environment`, `Lean.Util.ModuleUsage` and its `Basic`, `ContribWriter`, `IndexWriter` and `Writer` (the record
+writers, which read after the compile's reads are taken), and `LeanIR` (its private `mkIRData` calls
+`ModuleData.entriesRaw`, src/LeanIR.lean:49, on the module data it builds from the module being compiled, but an
+`import all LeanIR` would reach that unrecorded reader). Then every toolchain module whose header `import all`s a listed
+module, since the loader passes private access along a chain of `import all` edges (`importModulesCore`,
+Environment.lean): `import all Lean.Attributes` reaches `Lean.Environment`'s private part, and through it
+`Lean.ConstTrie`'s. A workspace module that reaches a listed module through `import all` (directly, or through
+workspace modules that `import all` one another) is unsealed, and Lake never keeps a module whose import closure holds
+one (`Lake.UsageDecide.sealBreach?`).
 
 The census (`tests/elab/sealedDataCensus.lean`, over every module the toolchain ships) checks that every private
 declaration that unseals lies in a listed module, that every public declaration that calls one is an allowed reader,
@@ -294,7 +295,7 @@ that every native boundary over a sealed type is inventoried, and that the list 
 public def sealedDataModules : Array Name := #[
   -- the modules that read under the seal
   `Lean.ConstTrie, `Lean.Environment, `Lean.Util.ModuleUsage, `Lean.Util.ModuleUsage.Basic,
-  `Lean.Util.ModuleUsage.ContribWriter, `Lean.Util.ModuleUsage.Writer, `LeanIR,
+  `Lean.Util.ModuleUsage.ContribWriter, `Lean.Util.ModuleUsage.IndexWriter, `Lean.Util.ModuleUsage.Writer, `LeanIR,
   -- the modules that `import all` a listed module
   `Lean.Attributes, `Lean.Class, `Lean.Compiler.IR.CompilerM, `Lean.Compiler.InitAttr, `Lean.Compiler.LCNF.Basic,
   `Lean.Compiler.LCNF.ElimDeadBranches, `Lean.Compiler.LCNF.PhaseExt, `Lean.Compiler.LCNF.SpecInfo,
@@ -1095,11 +1096,15 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.OwnData.tablesItem),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.commandDeltas),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.importedModuleDigest?),
+  (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.indexRowsOf),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.irRows),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.localNamespaces),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.ownInits),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.ownRows),
   (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.valueDigest),
+  (`Lean.Util.ModuleUsage.IndexWriter, `Lean.ModuleUsage.IndexWriter.answer),
+  (`Lean.Util.ModuleUsage.IndexWriter, `Lean.ModuleUsage.IndexWriter.part),
+  (`Lean.Util.ModuleUsage.IndexWriter, `Lean.ModuleUsage.indexObjDigest),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.answer),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.constAnswer),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.Closure.digestsIn?),
@@ -1446,6 +1451,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_importedModuleDigest_x3f___boxed",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_commandDeltas",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_commandDeltas___boxed",
+  "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_indexRowsOf",
+  "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_indexRowsOf___boxed",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_irRows",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_irRows___boxed",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_localNamespaces",
@@ -1456,6 +1463,12 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_ownRows___boxed",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_valueDigest",
   "l___private_Lean_Util_ModuleUsage_ContribWriter_0__Lean_ModuleUsage_valueDigest___boxed",
+  "l___private_Lean_Util_ModuleUsage_IndexWriter_0__Lean_ModuleUsage_IndexWriter_answer",
+  "l___private_Lean_Util_ModuleUsage_IndexWriter_0__Lean_ModuleUsage_IndexWriter_answer___boxed",
+  "l___private_Lean_Util_ModuleUsage_IndexWriter_0__Lean_ModuleUsage_IndexWriter_part",
+  "l___private_Lean_Util_ModuleUsage_IndexWriter_0__Lean_ModuleUsage_IndexWriter_part___boxed",
+  "l___private_Lean_Util_ModuleUsage_IndexWriter_0__Lean_ModuleUsage_indexObjDigest",
+  "l___private_Lean_Util_ModuleUsage_IndexWriter_0__Lean_ModuleUsage_indexObjDigest___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_answer",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_answer___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_Closure_constAnswer",

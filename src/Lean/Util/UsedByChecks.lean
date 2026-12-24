@@ -400,8 +400,9 @@ def noteModulesUnderListNative {α : Type u} (pfx : @& Name) (x : α) : α := x
 def noteModulesUnderList {α : Type u} (pfx : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteModulesUnderListNative pfx x
 
-/-! Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys): the queries a reader makes of simp sets, simprocs, grind
-theorems and instances (`usageTreeQueries`). -/
+/-! Index reads (LINUX-4034's recorder, exact for S5a's `index` questions, C1 row 8): the queries a reader makes of
+simp sets, simprocs, grind theorems and instances, which the question trace's writer asks and answers again
+(`ModuleUsage.IndexWriter`). -/
 
 /-- The tag of the indexed extension named `ext` in its state (`SimpTheorems.usageTree`, `Simprocs.usageTree`): the
 name's hash, never `0`, which marks a tree of no indexed extension. -/
@@ -417,32 +418,32 @@ local index). A simp set's or simproc set's `pre` trie is `0`, its `post` trie `
     if h == 0 then 1 else h
 
 @[never_extract, extern "lean_usage_tree_root"]
-def noteTreeRootNative {α : Type u} (e : @& Expr) (code : UInt64) (args : @& Array Expr) (tree : UInt64) (flags : UInt8)
-    (x : α) : α := x
+def noteTreeRootNative {α : Type u} {κ : Type} (e : @& Expr) (k : @& κ) (args : @& Array Expr) (tree : UInt64)
+    (flags : UInt8) (x : α) : α := x
 
 /-- Records that a discrimination-tree retrieval on the tree `tree` (`usageTreeId`) starts at the query term `e`, whose
-root key has code `code` (`Lean.Meta.DiscrTree.Key.usageCode`) and children `args`. Every retrieval calls it, those on
-no indexed extension's tree with `tree = 0`, so that the keys it computes (`noteTreeKey`) never reach another query's
-record. `flags`: bit 1 for a unification retrieval (`getUnify`), else strict (`getMatch`). The recorder keeps no
-reference to a query's nodes: it knows a node by its address and its expression data, and a child the retrieval drops
-unkeyed (`noteTreeSkip`) keeps its position from a later node at the same address (`src/library/usage_digest.cpp`,
-`tree_id`).
+root key is `k` (a `Lean.Meta.DiscrTree.Key`, which the recorder reads exactly: its constructor and fields, keeping a
+reference to the name or literal it holds) and whose children are `args`. Every retrieval calls it, those on no indexed
+extension's tree with `tree = 0`, so that the keys it computes (`noteTreeKey`) never reach another query's record.
+`flags`: bit 1 for a unification retrieval (`getUnify`), else strict (`getMatch`). The recorder keeps no reference to a
+query's nodes: it knows a node by its address and its expression data, and a child the retrieval drops unkeyed
+(`noteTreeSkip`) keeps its position from a later node at the same address (`src/library/usage_digest.cpp`, `tree_id`).
 Not inlined: the retrieval sees one call that returns `x`, with no branch, so its code reuses the same cells and
 allocates what it allocated without the recorder. -/
 @[noinline, never_extract]
-def noteTreeRoot {α : Type u} (e : @& Expr) (code : UInt64) (args : @& Array Expr) (tree : UInt64) (flags : UInt8)
-    (x : α) : α :=
-  if Internal.isStage0 () then x else noteTreeRootNative e code args tree flags x
+def noteTreeRoot {α : Type u} {κ : Type} (e : @& Expr) (k : @& κ) (args : @& Array Expr) (tree : UInt64)
+    (flags : UInt8) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeRootNative e k args tree flags x
 
 @[never_extract, extern "lean_usage_tree_key"]
-def noteTreeKeyNative {α : Type u} (e : @& Expr) (code : UInt64) (args : @& Array Expr) (flags : UInt8) (x : α) :
-    α := x
+def noteTreeKeyNative {α : Type u} {κ : Type} (e : @& Expr) (k : @& κ) (args : @& Array Expr) (flags : UInt8)
+    (x : α) : α := x
 
-/-- Records that the retrieval begun last on this thread (`noteTreeRoot`) computed the key with code `code` and the
-children `args` for its node `e`; `flags` as for `noteTreeRoot`. Not inlined, as `noteTreeRoot`. -/
+/-- Records that the retrieval begun last on this thread (`noteTreeRoot`) computed the key `k` and the children `args`
+for its node `e`; `flags` as for `noteTreeRoot`. Not inlined, as `noteTreeRoot`. -/
 @[noinline, never_extract]
-def noteTreeKey {α : Type u} (e : @& Expr) (code : UInt64) (args : @& Array Expr) (flags : UInt8) (x : α) : α :=
-  if Internal.isStage0 () then x else noteTreeKeyNative e code args flags x
+def noteTreeKey {α : Type u} {κ : Type} (e : @& Expr) (k : @& κ) (args : @& Array Expr) (flags : UInt8) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeKeyNative e k args flags x
 
 @[never_extract, extern "lean_usage_tree_skip"]
 def noteTreeSkipNative {α : Type u} (es : @& Array Expr) (flags : UInt8) (x : α) : α := x
@@ -468,40 +469,35 @@ def noteTreeEnd {α : Type u} (e : @& Expr) (x : α) : α :=
   if Internal.isStage0 () then x else noteTreeEndNative e x
 
 @[never_extract, extern "lean_usage_tree_bucket"]
-def noteTreeBucketNative {α : Type u} (tree : UInt64) (code : UInt64) (x : α) : α := x
+def noteTreeBucketNative {α : Type u} {κ : Type} (tree : UInt64) (k : @& κ) (mode : UInt8) (x : α) : α := x
 
-/-- Records a read of the whole root bucket with key code `code` of the tree `tree` (`getMatchLiberal`,
-`getMatchWithExtra`'s root look-ups); nothing for `tree = 0`. Not inlined, as `noteTreeRoot`. -/
+/-- Records a look-up of the root key `k` (a `Lean.Meta.DiscrTree.Key`) of the tree `tree`: with `mode` 0 whether the
+root has that child (`getMatchWithExtra`'s `mayMatchPrefix`), with `mode` 1 a read of the child's whole bucket
+(`getMatchLiberal`); nothing for `tree = 0`. Not inlined, as `noteTreeRoot`. -/
 @[noinline, never_extract]
-def noteTreeBucket {α : Type u} (tree : UInt64) (code : UInt64) (x : α) : α :=
-  if Internal.isStage0 () then x else noteTreeBucketNative tree code x
+def noteTreeBucket {α : Type u} {κ : Type} (tree : UInt64) (k : @& κ) (mode : UInt8) (x : α) : α :=
+  if Internal.isStage0 () then x else noteTreeBucketNative tree k mode x
 
 @[never_extract, extern "lean_usage_tree_returned"]
-def noteTreeReturnedNative {α : Type u} (tree : UInt64) (h : UInt64) (x : α) : α := x
+def noteTreeReturnedNative {α : Type u} (tree : UInt64) (n : @& Name) (inv : UInt8) (x : α) : α := x
 
 /-- Records that a retrieval on the tree `tree` (`usageTreeId`) returned an entry named `n` (its origin's or its
-declaration's name); nothing for `tree = 0`. The self-check of reads by key: an imported entry so named that no
-recorded query of the tree selects shows a query the recorder missed. Not inlined, as `noteTreeRoot`. -/
+declaration's name), `inv` when it is a simp theorem used in the converse orientation; nothing for `tree = 0`. The
+usage writer's own check: an imported entry so named and oriented that no recorded answer of the tree returns makes the
+record of its extension whole. Not inlined, as `noteTreeRoot`. -/
 @[noinline, never_extract]
-def noteTreeReturned {α : Type u} (tree : UInt64) (n : @& Name) (x : α) : α :=
-  if Internal.isStage0 () then x else noteTreeReturnedNative tree n.hash x
-
-/-- `noteTreeReturned` by an identity `h` that the caller computes instead of a name's hash: a simp theorem's name with
-its orientation (`Meta.Origin.returnedId`), which an imported entry's names hold beside its name. Not inlined, as
-`noteTreeRoot`. -/
-@[noinline, never_extract]
-def noteTreeReturnedId {α : Type u} (tree : UInt64) (h : UInt64) (x : α) : α :=
-  if Internal.isStage0 () then x else noteTreeReturnedNative tree h x
+def noteTreeReturned {α : Type u} (tree : UInt64) (n : @& Name) (x : α) (inv : Bool := false) : α :=
+  if Internal.isStage0 () then x else noteTreeReturnedNative tree n (if inv then 1 else 0) x
 
 @[never_extract, extern "lean_usage_note_tree_keyed"]
 def noteTreeKeyedNative {α : Type u} (ext : @& Name) (x : α) : α := x
 
 /-- Records that the state of indexed extension `ext` was read by key, attributed to the reading command (read kind 24,
-`AttributedRead`): the question trace's writer asks the extension's `whole` question for it until S5a asks `index`
-questions of the reader's recorded queries, names and symbols (`ModuleUsage.treeKeyedQuestions`). Only toolchain code
-that never lists a tree or hands the state on to other code reads by key (`SimpExtension.getTheoremsByKey` and its
-siblings), so the queries are all it observes. This and the recorders below are called, not inlined, as `noteTreeKey`:
-the caller's code keeps its cell reuse. -/
+`AttributedRead`): the question trace's writer asks the `index` questions of the reader's recorded queries, names and
+symbols for it (`ModuleUsage.IndexWriter.part`), or the extension's `whole` question when the read falls back
+(`ModuleUsage.treeKeyedQuestions`). Only toolchain code that never lists a tree or hands the state on to other code reads
+by key (`SimpExtension.getTheoremsByKey` and its siblings), so the queries are all it observes. This and the recorders
+below are called, not inlined, as `noteTreeKey`: the caller's code keeps its cell reuse. -/
 @[noinline, never_extract]
 def noteTreeKeyed {α : Type u} (ext : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteTreeKeyedNative ext x
@@ -517,20 +513,20 @@ def noteTreeWhole {α : Type u} (tag : UInt64) (x : α) : α :=
   if Internal.isStage0 () || tag == 0 then x else noteTreeWholeNative tag x
 
 @[never_extract, extern "lean_usage_note_tree_name"]
-def noteTreeNameNative {α : Type u} (h : UInt64) (x : α) : α := x
+def noteTreeNameNative {α : Type u} (n : @& Name) (symbol : UInt8) (x : α) : α := x
 
-/-- Records that a reader asked an index about the name `n` (whether it is a lemma, unfolded, erased, ...). -/
+/-- Records that a reader asked an index about the name `n` (whether it is a lemma, unfolded, erased, ...), with the
+command it ran in: the usage writer asks an `index` name question of each indexed extension read by key in that
+command (C1 row 8, mode 3). The recorder keeps a reference to `n`. -/
 @[noinline, never_extract]
 def noteTreeName {α : Type u} (n : @& Name) (x : α) : α :=
-  if Internal.isStage0 () then x else noteTreeNameNative n.hash x
+  if Internal.isStage0 () then x else noteTreeNameNative n 0 x
 
-@[never_extract, extern "lean_usage_note_tree_symbol"]
-def noteTreeSymbolNative {α : Type u} (h : UInt64) (x : α) : α := x
-
-/-- Records that grind found the symbol `n`, whose theorems it may then activate. -/
+/-- Records that grind found the symbol `n`, whose theorems it may then activate: the usage writer asks an `index`
+symbol question (mode 4) of each grind extension read by key in that command. -/
 @[noinline, never_extract]
 def noteTreeSymbol {α : Type u} (n : @& Name) (x : α) : α :=
-  if Internal.isStage0 () then x else noteTreeSymbolNative n.hash x
+  if Internal.isStage0 () then x else noteTreeNameNative n 1 x
 
 @[extern "lean_usage_read_record_off_test"]
 private opaque readRecordOffTestNative (reader : UInt8) : Bool
@@ -585,29 +581,21 @@ private def usageReadHeadersNative : BaseIO (Array Name) := pure #[]
 @[inline] def usageReadHeaders : BaseIO (Array Name) :=
   if Internal.isStage0 () then pure #[] else usageReadHeadersNative
 @[extern "lean_usage_tree_queries"]
-private def usageTreeQueriesNative : BaseIO (Array (Array UInt64)) := pure #[]
-/-- The distinct queries recorded so far, in no particular order: each `[tree, kind, words...]`, with `tree` its tree
-(`usageTreeId`) and `kind` `0` for a strict query, `1` for a unification query, each with its key codes in preorder,
-`2` for a read of the root bucket of the one code that follows, and `3` for a returned entry, the hash of its name
-(`noteTreeReturned`). -/
-@[inline] def usageTreeQueries : BaseIO (Array (Array UInt64)) :=
+private def usageTreeQueriesNative : BaseIO (Array (Array UInt64 × Array Name)) := pure #[]
+/-- The distinct rows the index recorder kept so far, in no particular order, each its words and the names its words
+name: words `[cmd, tree, kind, ...]`, with `cmd` the command (`usageCommand`), `tree` the tree (`usageTreeId`, `0` for
+a name or symbol) and `kind` `0` a strict query and `1` a unification query (then the key tree in preorder, each key
+an `IndexKeyWord`), `2` a root probe and `5` a root bucket read (then one key word), `3` a returned entry (then
+`1` for the converse orientation, else `0`; its name), `6` a name a reader asked about and `7` a grind symbol found
+(its name); each key word that holds a name takes the next name, in order (`Lean.ModuleUsage.IndexKeyWord`). -/
+@[inline] def usageTreeQueries : BaseIO (Array (Array UInt64 × Array Name)) :=
   if Internal.isStage0 () then pure #[] else usageTreeQueriesNative
 @[extern "lean_usage_tree_complete"]
 private def usageTreeCompleteNative : BaseIO Bool := pure false
-/-- Whether the recorder kept every distinct query (it keeps at most 100,000). -/
+/-- Whether the recorder kept every distinct row (at most 1,000,000) and every nested query (at most 256 per thread). A
+query's nodes past its 512th stay unknown, which the writer finds when it reruns the query. -/
 @[inline] def usageTreeComplete : BaseIO Bool :=
   if Internal.isStage0 () then pure false else usageTreeCompleteNative
-@[extern "lean_usage_tree_keyed"]
-private def usageTreeKeyedNative : BaseIO (Array Name) := pure #[]
-/-- The indexed extensions read by key (`noteTreeKeyed`). -/
-@[inline] def usageTreeKeyed : BaseIO (Array Name) :=
-  if Internal.isStage0 () then pure #[] else usageTreeKeyedNative
-@[extern "lean_usage_tree_names"]
-private def usageTreeNamesNative (_symbols : UInt8) : BaseIO (Array UInt64) := pure #[]
-/-- The hashes of the names a reader asked an index about (`noteTreeName`), with `symbols := 1` those of the grind
-symbols it found (`noteTreeSymbol`). -/
-@[inline] def usageTreeNames (symbols : UInt8) : BaseIO (Array UInt64) :=
-  if Internal.isStage0 () then pure #[] else usageTreeNamesNative symbols
 @[extern "lean_usage_tree_whole_reads"]
 private def usageTreeWholeReadsNative : BaseIO (Array (UInt64 × UInt64)) := pure #[]
 /-- The whole reads of indexed extensions that a running simp set's accessors made (`noteTreeWhole`): each

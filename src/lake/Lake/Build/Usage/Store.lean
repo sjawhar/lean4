@@ -11,6 +11,7 @@ public import Lake.Build.Usage.Contracts
 public import Lean.Data.PersistentHashMap
 public import Lean.Data.PersistentHashSet
 public import Std.Sync.Mutex
+public import Lake.Build.Usage.IndexData
 import Lake.Util.IO
 
 /-!
@@ -99,12 +100,16 @@ public structure Memo where
   /-- Held while a record view is added to the index (`Memo.indexItems`): the check that it is not indexed yet and its
   insertion are one step, so two jobs never both add one view, and no job answers from a view another job is adding. -/
   indexLock : Std.Mutex Unit
+  /-- The `index` rows of every record view indexed so far (`IndexStore`), updated under `indexLock`. -/
+  indexRows : IO.Ref IndexStore
+  /-- The toolchain's builtin roots (`lib/lean/usage-builtin-roots.json`), with the root they were read under. -/
+  builtinRoots : IO.Ref (Option (String × Except String BuiltinRoots))
 
 public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
     declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
-    indexLock := ← Std.Mutex.new () }
+    indexLock := ← Std.Mutex.new (), indexRows := ← IO.mkRef {}, builtinRoots := ← IO.mkRef none }
 
 /-- The SHA-256 of the file at `path`, hashed once per build unless its stamp changes. -/
 public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do

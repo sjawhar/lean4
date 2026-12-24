@@ -102,7 +102,7 @@ A read of `getModuleEntriesRaw` at any other level (the server's arrays) is not 
 | 5 | `scope` | extension, namespace | ordered digest of the scoped entries for that namespace | `scopedEntries` |
 | 6 | `modEntries` | extension, module | digest of that module's entries | `modEntries` |
 | 7 | `header` | module | digest of the module's header | `header` |
-| 8 | `index` | extension, trie, query words | ordered digest of the entries the retrieval returned | `index` |
+| 8 | `index` | extension, table, mode (`match`, `unify`, `probe`, `name`, `symbol`, `bucket`) and the mode's key (a retrieval's exact key tree, one root key, or a name) | `match`, `unify`, `bucket`, `symbol`: ordered entry digests of what the read returned over the imported state, builtin values left out; `probe`: whether the root key is a builtin root or an imported entry's; `name`: the family's facts of the name | `index` |
 | 9 | `inst` | class | ordered digest of the class's instances | `instances` |
 | 10 | `code` | name | digest of the compiled code of the name and of what it calls | `code` |
 | 11 | `spec` | specialization key digest | ordered providers | `spec` |
@@ -120,8 +120,20 @@ A read of `getModuleEntriesRaw` at any other level (the server's arrays) is not 
 | 23 | `toolchainInfo` | none | the build githash | COMPILE.json's `toolchain_githash` |
 | 24 | `modulesUnder` | name prefix P | field `anyRuntimeIR`: whether some closure module under P (by `Name.isPrefixOf`, quoted components included) has `irPhases` other than `comptime`; field `list`: ordered digest (R3) of (module, whole effective import) over the closure modules under P, absent when none (R2) | closure membership and `irPhases`, from `importArts` |
 
-The recorder asks every kind but `sig`, `index` and `code`: an index retrieval records a `whole` question of its
-extension, and a read of interpreted code records an `extra` question of each closure module.
+The recorder asks every kind but `sig` and `code`: a read of interpreted code records an `extra` question of each
+closure module.
+
+`index` (S5a): the recorder keeps each discrimination-tree query exactly (`Lean.usageTreeQueries`: per row its command,
+tree, kind, key words and the names they hold), the names a reader asks an index about and the grind symbols it finds.
+The writer (`Lean.ModuleUsage.IndexWriter`) asks one question per query, name and symbol of each extension read by key
+in that command, and answers it by the read the compile made: `Lean.Meta.DiscrTree.retrieveMatch` and its siblings rerun
+over the recorded keys, or the family's accessor (`IndexFamily`). Lake answers it by the same retrievals over a
+per-build tree of the closure's `index` rows (`Lake.Usage.IndexAnswerer`), each node seeing only the closure's rows in
+import order, merged as `insertVal` merges them; a position the walk needs that the recorder never keyed is
+`unanswered`. A read by key stands for its questions unless it falls back to its extension's `whole` question (the
+instance table: to its class reads): the recorder overflowed, code outside the toolchain could look at keyed state
+(`libraryObserver`, a library simproc ran), a question cannot be asked or answered (a unification query whose root is
+`*`), or the writer's own check misses (an imported value a retrieval returned that no recorded answer holds).
 
 Where the module-list kinds are recorded: `getModuleIdx?` records `module`. `ModuleIdx` is opaque: its `toNat`,
 `Repr` and `ToString` record `moduleIdx` for the module at that index, and its `compare` and `<` record `moduleOrder`.
@@ -219,7 +231,9 @@ the entry (C4) and Lake's build trace hold that.
   question through it. The output binding is in no `moduleDigest`, so writing it after a stamp (C3) changes no answer.
 - The sections, each a complete row set per view, sorted by (view, key), each key once per view: `consts` (name,
   kinds byte, digests per field), `namespaces` (name, visibility), `entries`, `scopedEntries`, `modEntries`, `index`
-  (entries with discrimination-tree key paths and priorities), `instances`, `code` (rows with their IR selector),
+  (each exported entry of an indexed extension at its place in the export array: its family's row kind, key path as key
+  words and names, the family's names and words, the entry digest and the digest of what the family's `BEq` compares),
+  `instances`, `code` (rows with their IR selector),
   `spec` (a cross-module specialization cache entry is exported only in the private view), `whole`, `tables` (absent
   when empty, R2), `inits` (rows with their IR selector; absent when none), `header`.
 - `byCommand`: per command that set any key, the value-bearing delta: for each key it set in each section and view,
@@ -260,6 +274,17 @@ COMPILE.json describes one candidate compile as the module's `lean` run gets it:
 
 Lake writes it from its build; Buck writes it from `rules/lean/library.bzl` `_module_actions` and the module's
 OneGraph record (C6).
+
+The builtin roots (S5a): an `index` probe sees the entries the toolchain's own initializers put in an indexed
+extension's initial state (the builtin simprocs). `lean --usage-builtin-roots` prints, as canonical JSON with format
+version 1, each indexed extension the toolchain registers and, per table, the sorted root keys of its initial trie; the
+toolchain build writes it to `lib/lean/usage-builtin-roots.json` (`compiler-digest.py build`, step 4b), the manifest
+lists that file, and full verification (`lean --verify-toolchain`, `Toolchain.verifiedLines`) and `compiler-digest.py
+check --run-lean` refuse a toolchain whose file differs from what its `bin/lean` prints. Lake answers a probe from the
+closure's rows and that file; a missing or unreadable file, or another format version, leaves every probe
+`unanswered`. The builtin tables are sealed before a plugin's or an import's initializers run; a write after the seal,
+or a simproc set a library registers from a table, makes every keyed read fall back (`libraryObserver`), so in every
+compile whose `index` questions stand the builtin roots are a function of `bin/lean`.
 
 The compile identity is the SHA-256 of canonical JSON (keys sorted, no whitespace) of: `v` 1; the module name
 components; the source digest; the source name; `compilerDigest`; `coreContribDigest`; `runtimeDigest`; `is_module`;

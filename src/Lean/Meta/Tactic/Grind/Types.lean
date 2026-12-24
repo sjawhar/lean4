@@ -20,6 +20,7 @@ import Init.Data.Nat.Internal.Linear
 import Init.Omega
 import Lean.Util.ShareCommon
 import Lean.Util.UsedByChecks
+import Lean.Util.ModuleUsage.TreeRegistry
 public section
 namespace Lean.Meta.Grind
 export Sym (isSameExpr hashPtrExpr ExprPtr shareCommon shareCommonInc)
@@ -405,6 +406,8 @@ def getSymbolPriorities : GrindM SymbolPriorities := do
 Returns `true` if we `declName` is tagged with `funCC` modifier. Records the name (`noteTreeName`).
 -/
 def hasFunCCModifier (declName : Name) : GrindM Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   return noteTreeName declName ((← readThe Context).extensions.any fun ext => ext.funCC.contains declName)
 
 def isSplit (declName : Name) : GrindM Bool :=
@@ -414,6 +417,8 @@ def isEagerSplit (declName : Name) : GrindM Bool :=
   return (← readThe Context).extensions.any fun ext => ext.casesTypes.isEagerSplit declName
 
 def isExtTheorem (declName : Name) : GrindM Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   return noteTreeName declName ((← readThe Context).extensions.any fun ext => ext.extThms.contains declName)
 
 /--
@@ -1926,6 +1931,8 @@ Reason: We do not use any synchronization primitive to access `solverExtensionsR
 def registerSolverExtension {σ : Type} (mkInitial : IO σ) : IO (SolverExtension σ) := do
   unless (← initializing) do
     throw (IO.userError "failed to register `grind` solver, extensions can only be registered during initialization")
+  -- A solver runs inside plain `grind` and can look at its extension states, which it reads by key.
+  ModuleUsage.noteLibraryObserver
   let exts ← solverExtensionsRef.get
   let id := exts.size
   let ext : SolverExtension σ := {
@@ -1957,6 +1964,7 @@ def SolverExtension.setMethods (ext : SolverExtension σ)
     : IO Unit := do
   unless (← initializing) do
     throw (IO.userError "failed to register `grind` solver, extensions can only be registered during initialization")
+  ModuleUsage.noteLibraryObserver
   unless ext.id < (← solverExtensionsRef.get).size do
     throw (IO.userError "failed to register `grind` solver methods, invalid solver id")
   solverExtensionsRef.modify fun exts => exts.modify ext.id fun s => { s with

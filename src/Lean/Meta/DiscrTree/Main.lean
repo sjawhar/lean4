@@ -67,23 +67,6 @@ def Key.arity : Key → Nat
   | .proj _ _ a => 1 + a
   | _           => 0
 
-/--
-The code of `k` in the queries the tree recorder records (`Lean.usageTreeQueries`): `*`
-is `0`, `.other` is `0x100` and `.arrow` `0x201`; any other key is its hash with its
-arity in the low byte (`0xff` for 255 or more), moved off those three values and off the markers from
-`0xfffffffffffffc00` up. Equal keys have equal codes; unequal keys with equal codes only make the usage data select more
-entries. It allocates nothing, so a retrieval that records its keys counts the heartbeats it counted before.
--/
-def Key.usageCode (k : Key) : UInt64 :=
-  match k with
-  | .star => 0
-  | .other => 0x100
-  | .arrow => 0x201
-  | _ =>
-    let a := k.arity
-    let c := (k.hash &&& 0xffffffffffffff00) ||| (if a < 0xff then a.toUInt64 else 0xff)
-    if c ≤ 0x2ff || c ≥ 0xfffffffffffffc00 then c ^^^ 0x8000000000000000 else c
-
 /-- The discrimination tree ignores implicit arguments and proofs.
    We use the following auxiliary id as a "mark". -/
 private def tmpMVarId : MVarId := { name := `_discr_tree_tmp }
@@ -447,14 +430,18 @@ calls it in place of `getMatchKeyArgs` compiles to the stock code with another c
 code reuses, and allocates and counts the heartbeats the stock code does. -/
 @[noinline] private def getMatchKeyArgsNoted (e : Expr) : MetaM (Key × Array Expr) := do
   let r ← getKeyArgs e (isMatch := true) (root := false)
-  return noteTreeKey e r.1.usageCode r.2 0 r
+  -- usage precision: exact
+  -- usage selector: loaded
+  return noteTreeKey e r.1 r.2 0 r
 
 /-- `getMatchKeyArgs` at a query's root, which starts the usage recorder's query on the tree `tree`
 (`Lean.usageTreeId`; `0` for a tree of no indexed extension) with the key and children it reports (`noteTreeRoot`).
 Called, not inlined, as `getMatchKeyArgsNoted`. -/
 @[noinline] private def getMatchRootKeyArgsNoted (e : Expr) (tree : UInt64) : MetaM (Key × Array Expr) := do
   let r ← getKeyArgs e (isMatch := true) (root := true)
-  return noteTreeRoot e r.1.usageCode r.2 tree 0 r
+  -- usage precision: exact
+  -- usage selector: loaded
+  return noteTreeRoot e r.1 r.2 tree 0 r
 
 private abbrev getUnifyKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
   getKeyArgs e (isMatch := false) (root := root)
@@ -462,13 +449,17 @@ private abbrev getUnifyKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Ex
 /-- `getUnifyKeyArgs` below a query's root, reporting to the usage recorder as `getMatchKeyArgsNoted` does. -/
 @[noinline] private def getUnifyKeyArgsNoted (e : Expr) : MetaM (Key × Array Expr) := do
   let r ← getKeyArgs e (isMatch := false) (root := false)
-  return noteTreeKey e r.1.usageCode r.2 2 r
+  -- usage precision: exact
+  -- usage selector: loaded
+  return noteTreeKey e r.1 r.2 2 r
 
 /-- `getUnifyKeyArgs` at a query's root, starting a unification query on the tree `tree` as
 `getMatchRootKeyArgsNoted` does. -/
 @[noinline] private def getUnifyRootKeyArgsNoted (e : Expr) (tree : UInt64) : MetaM (Key × Array Expr) := do
   let r ← getKeyArgs e (isMatch := false) (root := true)
-  return noteTreeRoot e r.1.usageCode r.2 tree 2 r
+  -- usage precision: exact
+  -- usage selector: loaded
+  return noteTreeRoot e r.1 r.2 tree 2 r
 
 private def getStarResult (d : DiscrTree α) : Array α :=
   let result : Array α := .mkEmpty initCapacity
@@ -490,17 +481,23 @@ private partial def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Arr
       let (k, args) ← getMatchKeyArgsNoted e
       -- each child the walk drops unkeyed is reported first (`noteTreeSkip`), while the walk holds it
       if key == .star then
+        -- usage precision: exact
+        -- usage selector: loaded
         getMatchLoop todo child (noteTreeSkip args 0 result)
       else
         if key == k then
           getMatchLoop (todo ++ args) child result
         else
+          -- usage precision: exact
+          -- usage selector: loaded
           return noteTreeSkip todo 0 (noteTreeSkip args 0 result)
 
   | .node vs cs =>
     if todo.isEmpty then
       return result ++ vs
     else if cs.isEmpty then
+      -- usage precision: exact
+      -- usage selector: loaded
       return noteTreeSkip todo 0 result
     else
       let e     := todo.back!
@@ -520,16 +517,24 @@ private partial def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Arr
       -- `todo` where no branch takes it.
       match k with
       | .star =>
+        -- usage precision: exact
+        -- usage selector: loaded
         if first.1 == .star then getMatchLoop todo first.2 result else return noteTreeSkip todo 0 result
       | _ =>
         match findKey cs k with
         | some c => getMatchLoop (todo ++ args) c.2 (← visitStar result)
         | none   =>
+          -- usage precision: exact
+          -- usage selector: loaded
           let result := noteTreeSkip args 0 result
+          -- usage precision: exact
+          -- usage selector: loaded
           if first.1 == .star then getMatchLoop todo first.2 result else return noteTreeSkip todo 0 result
 
 private def getMatchRoot (d : DiscrTree α) (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
   match d.root.find? k with
+  -- usage precision: exact
+  -- usage selector: loaded
   | none   => return noteTreeSkip args 0 result
   | some c => getMatchLoop args c result
 
@@ -542,7 +547,11 @@ private def getMatchCore (d : DiscrTree α) (e : Expr) (tree : UInt64) : MetaM (
     let result := getStarResult d
     let (k, args) ← getMatchRootKeyArgsNoted e tree
     match k with
+    -- usage precision: exact
+    -- usage selector: loaded
     | .star  => return (k, noteTreeEnd e result)
+    -- usage precision: exact
+    -- usage selector: loaded
     | _      => return (k, noteTreeEnd e (← getMatchRoot d k args result))
 
 /--
@@ -568,10 +577,12 @@ private partial def getMatchWithExtraCore (d : DiscrTree α) (e : Expr) (tree : 
     go e.appFn! 1 result
 where
   mayMatchPrefix (k : Key) : MetaM Bool :=
-    -- Each look-up reads that root's bucket of `tree`, present or not (`noteTreeBucket`). The recorder passes `k` on,
-    -- so `find?`'s `some` cell stays the one the stock code reuses for its result.
+    -- Each look-up asks whether the root of `tree` has that child (`noteTreeBucket`, mode 0: a probe). The recorder
+    -- passes `k` on, so `find?`'s `some` cell stays the one the stock code reuses for its result.
     let cont (k : Key) : MetaM Bool :=
-      let k := noteTreeBucket tree k.usageCode k
+      -- usage precision: exact
+      -- usage selector: loaded
+      let k := noteTreeBucket tree k 0 k
       if d.root.find? k |>.isSome then
         return true
       else
@@ -642,7 +653,9 @@ private def getMatchLiberalCore (d : DiscrTree α) (e : Expr) (tree : UInt64) : 
   withReducible do
     let result := getStarResult d
     let (k, numArgs) ← getMatchKeyRootFor e
-    let numArgs := noteTreeBucket tree k.usageCode numArgs
+    -- usage precision: exact
+    -- usage selector: loaded
+    let numArgs := noteTreeBucket tree k 1 numArgs
     match k with
     | .star  => return (result, numArgs)
     | _      => return (getAllValuesForKey d k result, numArgs)
@@ -668,11 +681,17 @@ private partial def getUnifyCore (d : DiscrTree α) (e : Expr) (tree : UInt64) :
   withReducible do
     let (k, args) ← getUnifyRootKeyArgsNoted e tree
     match k with
+    -- usage precision: exact
+    -- usage selector: loaded
     | .star => return noteTreeEnd e (← d.root.foldlM (init := #[]) fun result k c => process k.arity #[] c result)
     | _ =>
       let result := getStarResult d
       match d.root.find? k with
+      -- usage precision: exact
+      -- usage selector: loaded
       | none   => return noteTreeEnd e (noteTreeSkip args 2 result)
+      -- usage precision: exact
+      -- usage selector: loaded
       | some c => return noteTreeEnd e (← process 0 args c result)
 where
   process (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
@@ -681,6 +700,8 @@ where
       process (skip + key.arity) todo child result
     | skip+1, .node _  cs =>
       if cs.isEmpty then
+        -- usage precision: exact
+        -- usage selector: loaded
         return noteTreeSkip todo 2 result
       else
         cs.foldlM (init := result) fun result ⟨k, c⟩ => process (skip + k.arity) todo c result
@@ -689,6 +710,8 @@ where
         return result ++ c.nodeValues
       let cs := c.nodeChildren
       if cs.isEmpty then
+        -- usage precision: exact
+        -- usage selector: loaded
         return noteTreeSkip todo 2 result
       else
         let e     := todo.back!
@@ -708,7 +731,11 @@ where
           match findKey cs k with
           | some c => process 0 (todo ++ args) c.2 (← visitStar result)
           | none   =>
+            -- usage precision: exact
+            -- usage selector: loaded
             let result := noteTreeSkip args 2 result
+            -- usage precision: exact
+            -- usage selector: loaded
             if first.1 == .star then process 0 todo first.2 result else return noteTreeSkip todo 2 result
 
 partial def getUnify (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=

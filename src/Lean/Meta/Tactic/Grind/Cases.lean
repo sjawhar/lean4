@@ -37,6 +37,8 @@ def isBuiltinEagerCases (declName : Name) : Bool :=
 
 /-- Returns `true` if `s` contains a `declName`. Each lookup below records the name (`noteTreeName`). -/
 def CasesTypes.contains (s : CasesTypes) (declName : Name) : Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   noteTreeName declName (s.casesMap.contains declName)
 
 /-- Removes the given declaration from `s`. -/
@@ -44,12 +46,18 @@ def CasesTypes.erase (s : CasesTypes) (declName : Name) : CasesTypes :=
   { s with casesMap := s.casesMap.erase declName }
 
 def CasesTypes.find? (s : CasesTypes) (declName : Name) : Option Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   noteTreeName declName (s.casesMap.find? declName)
 
 def CasesTypes.isEagerSplit (s : CasesTypes) (declName : Name) : Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   (noteTreeName declName (s.casesMap.find? declName) |>.getD false) || isBuiltinEagerCases declName
 
 def CasesTypes.isSplit (s : CasesTypes) (declName : Name) : Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   (noteTreeName declName (s.casesMap.find? declName) |>.isSome) || isBuiltinEagerCases declName
 
 partial def isCasesAttrCandidate? (declName : Name) (eager : Bool) : CoreM (Option Name) := do

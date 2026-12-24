@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# S5a's slice of the fault suite (`index` questions: simp, simprocs, instances, grind), sourced by `cases.sh` and run by
+# `s5a/test.sh`. Each pair: a joined entry that B's retrieval returns (B must compile, on an `index` question) and its
+# twin that the retrieval does not return (B must be kept). Then the fail-closed readers: a stored trace with a question
+# of an unknown kind, and a closure module's contribution record with a section of an unknown tag, each make B compile
+# with `binding`, naming the item; their twins keep. Uses the base package of `cases.sh` (`jr_*`).
+
+# s5a_expect_log ERE: the build `uf_at` names logged a line matching ERE (a decision's reason as `lake build -v`
+# prints it; the decision record holds the rule, not its sentence).
+s5a_expect_log() {
+  if grep -qE "$1" "$UF_OUT.$uf_cur.log"; then echo "EXPECT ok: build $uf_cur logged /$1/"
+  else uf_fail "EXPECT build $uf_cur logs /$1/"; fi
+}
+
+## simp. B's `simp` asks about `myF (myG 3)` (`jr_b_simp`). `s5a_simp_sel`: J's lemma about `myF (myG n)`, of higher
+## priority, is returned by B's query and rewrites to `myQ 3`: B compiles on an `index` question. Twins: J's lemma about
+## `myF (myQ n)` (B's query keys `myG` at that position: not returned), and one about `zNew` (another root key).
+s5a_simp_sel_s0() { jr_files "$jr_b_simp"; }
+s5a_simp_sel_s1() { jr_join 'import T.A' '@[simp high] theorem myF_myG2 (n : Nat) : myF (myG n) = myQ n := rfl'; }
+s5a_simp_sel_check() { uf_expect T.B compile question '^index '; }
+s5a_simp_sel_obs=T.B
+s5a_simp_samehead_s0() { jr_files "$jr_b_simp"; }
+s5a_simp_samehead_s1() { jr_join 'import T.A' '@[simp] theorem myF_myQ (n : Nat) : myF (myQ n) = n := rfl'; }
+s5a_simp_samehead_check() { uf_keep_bc; }
+s5a_simp_otherroot_s0() { jr_files "$jr_b_simp"; }
+s5a_simp_otherroot_s1() {
+  jr_join 'import T.A' 'def zNew (n : Nat) : Nat := n' '@[simp] theorem zNew_eq (n : Nat) : zNew n = n := rfl'
+}
+s5a_simp_otherroot_check() { uf_keep_bc; }
+
+## Instances. B synthesizes `MyC Nat` (`jr_b_inst`). `s5a_inst_prio`: J's instance `MyC Nat` of higher priority is
+## returned and taken: B compiles on an `index` question and reduces to 2. Twins: J's instance `MyC Int` (same class,
+## not unified with `MyC Nat`), and one of another class.
+s5a_inst_prio_s0() { jr_files "$jr_b_inst"; }
+s5a_inst_prio_s1() { jr_join 'import T.A' 'instance (priority := high) instJ : MyC Nat := ⟨2⟩'; }
+s5a_inst_prio_check() { uf_expect T.B compile question '^index '; }
+s5a_inst_prio_obs=T.B
+s5a_inst_othertype_s0() { jr_files "$jr_b_inst"; }
+s5a_inst_othertype_s1() { jr_join 'import T.A' 'instance (priority := high) instJInt : MyC Int := ⟨2⟩'; }
+s5a_inst_othertype_check() { uf_keep_bc; }
+s5a_inst_otherclass_s0() { jr_files "$jr_b_inst"; }
+s5a_inst_otherclass_s1() {
+  jr_join 'import T.A' 'class MyD (α : Type) where' '  d : Nat' 'instance instJD : MyD Nat := ⟨2⟩'
+}
+s5a_inst_otherclass_check() { uf_keep_bc; }
+
+## grind. A's `gQ` is irreducible, so B's `grind` proves `gQ 3 = 3` only with a theorem about `gQ`. `s5a_grind_found`:
+## J's `@[grind =]` theorem about `gQ`, a symbol B's grind finds: B's goal is now proved (1, not 2) and B compiles on an
+## `index` question. Twin: J's theorem about `zNew`, a symbol B's grind never finds: kept.
+s5a_grind_files() {
+  jr_package
+  jr_a '@[irreducible] def gQ (n : Nat) : Nat := n'
+  jr_x ''
+  jr_b $'def b0 : Nat := x0\ndef v : Nat := by\n  first | (suffices _h : gQ 3 = 3 from 1; grind) | exact 2\n#reduce v'
+  jr_c
+}
+s5a_grind_found_s0() { s5a_grind_files; }
+s5a_grind_found_s1() { jr_join 'import T.A' '@[grind =] theorem gQ_eq (n : Nat) : gQ n = n := by unfold gQ; rfl'; }
+s5a_grind_found_check() { uf_expect T.B compile question '^index '; }
+s5a_grind_found_obs=T.B
+s5a_grind_unfound_s0() { s5a_grind_files; }
+s5a_grind_unfound_s1() {
+  jr_join 'import T.A' 'def zNew (n : Nat) : Nat := n' '@[grind =] theorem zNew_eq (n : Nat) : zNew n = n := rfl'
+}
+s5a_grind_unfound_check() { uf_keep_bc; }
+
+## The root probe (`mayMatchPrefix`). B's `simp` on `myH2 3 4` probes root key `myH2/1` before it queries the prefix
+## `myH2 3`. `s5a_probe_samebucket`: A's lemma about `myH2 0` fills that bucket, and J adds one about `myH2 1`: the probe
+## still finds the bucket and the prefix query does not return J's lemma: kept. `s5a_probe_newbucket`: A has no lemma
+## in that bucket, so J's lemma about `myH2 1` makes the probe find one: B compiles on an `index` question.
+s5a_probe_b=$'def b0 : Nat := x0\ndef v : Nat := by\n  first | (suffices _h : myH2 3 4 = myH2 3 4 from 1; simp) | exact 2\n#reduce v'
+s5a_probe_files() {
+  jr_package
+  jr_a 'def myH2 (a b : Nat) : Nat := a + b' "$@"
+  jr_x ''
+  jr_b "$s5a_probe_b"
+  jr_c
+}
+s5a_probe_samebucket_s0() { s5a_probe_files '@[simp] theorem myH2_zero : myH2 0 = fun b => 0 + b := rfl'; }
+s5a_probe_samebucket_s1() { jr_join 'import T.A' '@[simp] theorem myH2_one : myH2 1 = fun b => 1 + b := rfl'; }
+s5a_probe_samebucket_check() { uf_keep_bc; }
+s5a_probe_newbucket_s0() { s5a_probe_files; }
+s5a_probe_newbucket_s1() { s5a_probe_samebucket_s1; }
+s5a_probe_newbucket_check() { uf_expect T.B compile question '^index '; }
+
+## The probe of a root that only builtin entries fill. X imports `Lean` in both states, so no toolchain module joins and
+## J can declare a simproc. B's `simp` meets `ite` applied to one argument more than its simprocs' keys, so it probes
+## root `ite/5` of the `pre` simprocs, which holds only the builtin `reduceIte` and `dreduceIte`: the probe's answer is
+## `true` in every compile, and Lake must add the toolchain's builtin roots to the closure rows to compute it.
+## `s5a_probe_builtin`: J joins with a plain declaration: kept. `s5a_probe_builtin_twin`: J's simproc under that root
+## for `ite` at type `Nat`, which B's query (at type `Nat → Nat`) does not return: the probe still finds the root: kept.
+## `s5a_probe_builtin_sel`: J's simproc for `ite` at type `Nat → Nat`, which B's prefix query returns: B compiles on an
+## `index` question.
+s5a_lean_x() { printf 'import T.A\nimport Lean\n%s\ndef x0 : Nat := 0\n' "$1" > T/X.lean; }
+s5a_pb_b=$'def b0 : Nat := x0\ndef v : Nat := by\n  first | (suffices _h : (if (3 : Nat) = 4 then myF else myG) 3 = myG 3 from 1; simp) | exact 2\n#reduce v'
+s5a_pb_files() { jr_package; jr_a; s5a_lean_x ''; jr_b "$s5a_pb_b"; jr_c; }
+s5a_pb_join() { uf_w T/J.lean 'import Lean' 'open Lean Meta Simp' "$@"; s5a_lean_x 'import T.J'; }
+# s5a_pb_questions: B's questions about the simprocs, from its `.qtrace` (`qtrace.lean`), one `QUESTION` line each.
+s5a_pb_questions() {
+  "$LAKE" env lean --run "$uf_here/qtrace.lean" .lake/build/lib/lean/T/B.qtrace 2>&1 | grep -i simproc |
+    sed 's/^/QUESTION T.B: /' | sort -u
+}
+s5a_probe_builtin_s0() { s5a_pb_files; }
+s5a_probe_builtin_s1() { s5a_pb_join 'def jPlain : Nat := 1'; }
+s5a_probe_builtin_check() { s5a_pb_questions; uf_keep_bc; }
+s5a_probe_builtin_twin_s0() { s5a_pb_files; }
+s5a_probe_builtin_twin_s1() { s5a_pb_join 'simproc ↓ jIteNat (@ite Nat _ _ _ _) := fun _ => return .continue'; }
+s5a_probe_builtin_twin_check() { s5a_pb_questions; uf_keep_bc; }
+s5a_probe_builtin_sel_s0() { s5a_pb_files; }
+s5a_probe_builtin_sel_s1() { s5a_pb_join 'simproc ↓ jIteFun (@ite (Nat → Nat) _ _ _ _) := fun _ => return .continue'; }
+s5a_probe_builtin_sel_check() { uf_expect T.B compile question '^index '; }
+
+## Fail-closed readers (PC-S5a §7). `s5a_fc_qtrace`: B's stored trace gets a question of kind tag 99 (the blob, the
+## entry naming it and the identity's index rewritten under their new SHA-256s, so only the tag is unknown), then J
+## joins: B compiles with `binding`, naming the tag. Twin: no plant: kept. `s5a_fc_qcontrib`: `A.qcontrib` gets a
+## section of tag 40 at its end: every importer compiles with `binding`, naming the section. Twin: the same plant in a
+## module outside B's closure: kept.
+s5a_fc_qtrace_s0() { jr_files "$jr_b_plain"; }
+s5a_fc_qtrace_s1() {
+  local out
+  if out=$(uf_tool retag-trace "$UF_STORE" T.B 99); then echo "PLANT $out"; else uf_fail "plant: $out"; fi
+  jr_join 'def jPlain : Nat := 1'
+}
+s5a_fc_qtrace_check() {
+  uf_expect T.B compile binding
+  s5a_expect_log 'unknown question tag 99 in entry [0-9a-f]+ \.qtrace'
+}
+s5a_fc_qtrace_twin_s0() { jr_files "$jr_b_plain"; }
+s5a_fc_qtrace_twin_s1() { jr_join 'def jPlain : Nat := 1'; }
+s5a_fc_qtrace_twin_check() { uf_keep_bc; }
+# s5a_add_section MODPATH: appends a section of tag 40 (0x28) with no rows to `.lake/build/lib/lean/MODPATH.qcontrib`.
+s5a_add_section() {
+  if printf '\x28\x00' >> ".lake/build/lib/lean/$1.qcontrib"; then
+    uf_planted "lib/lean/$1.qcontrib"
+    echo "PLANT section 40 appended to $1.qcontrib"
+  else
+    uf_fail "plant: cannot append to $1.qcontrib"
+  fi
+}
+s5a_fc_qcontrib_s0() { jr_files "$jr_b_plain"; }
+s5a_fc_qcontrib_s1() { s5a_add_section T/A; jr_join 'def jPlain : Nat := 1'; }
+s5a_fc_qcontrib_check() {
+  ib_binding T.X T.B T.C
+  s5a_expect_log 'unknown \.qcontrib section 40'
+}
+s5a_fc_qcontrib_twin_s0() { ib_edit_twin_s0; }
+s5a_fc_qcontrib_twin_s1() { s5a_add_section T/Z; jr_join 'def jPlain : Nat := 1'; }
+s5a_fc_qcontrib_twin_check() { uf_keep_bc; }
+
+s5a_cases="s5a_simp_sel s5a_simp_samehead s5a_simp_otherroot s5a_inst_prio s5a_inst_othertype s5a_inst_otherclass
+  s5a_grind_found s5a_grind_unfound s5a_probe_samebucket s5a_probe_newbucket s5a_probe_builtin s5a_probe_builtin_twin
+  s5a_probe_builtin_sel s5a_fc_qtrace s5a_fc_qtrace_twin s5a_fc_qcontrib s5a_fc_qcontrib_twin"

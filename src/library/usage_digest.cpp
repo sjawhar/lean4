@@ -31,8 +31,10 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include "runtime/object.h"
 #include "runtime/exception.h"
 #include "runtime/object_ref.h"
+#include "runtime/string_ref.h"
 #include "runtime/thread.h"
 #include "util/name.h"
+#include "util/nat.h"
 #include "kernel/expr.h"
 #define XXH_INLINE_ALL
 #include "library/xxhash.h"
@@ -2088,18 +2090,19 @@ extern "C" LEAN_EXPORT obj_res lean_usage_attributed_reads() {
     return r;
 }
 
-/* Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys): the queries a reader makes of discrimination trees
-(`Lean.noteTreeRoot`, `Lean.noteTreeKey`). A retrieval reports each key it computes with the node and its children. The
-recorder keeps no reference to them (recorders keep none of the compile's objects, LINUX-2693's heartbeat rule): it
-knows a node by its identity (`tree_id`: its address and its expression data); a child position takes the key of the
-first node of its identity computed after it, unless the retrieval dropped the child first (`tree_slot`). It writes
-the query's key tree in preorder, the children in the order the retrieval pops them (the last element of
-`args` first): a node whose key the retrieval never computed, because the walk stopped before it, is `tree_unknown`;
-after `tree_known_max` known nodes, or `tree_length_max` codes, `tree_truncated` ends the query. Each query is recorded
-with the tree it ran on (`Lean.usageTreeId`: an indexed extension's trie), so it is tested against that tree's
-entries alone. A query on a tree of no indexed extension (tree 0: a `simp only` set, a local index, any caller that
-names no tree) still opens a frame, so that the keys a nested retrieval computes never land in another query, but it
-records nothing. Distinct queries are kept once (`Lean.usageTreeQueries`).
+/* Index reads (LINUX-4034's tree recorder, made exact by S5a for the `index` questions, C1 row 8): the queries a reader
+makes of discrimination trees (`Lean.noteTreeRoot`, `Lean.noteTreeKey`). A retrieval reports each key it computes with
+the node and its children. The recorder keeps no reference to a node (recorders keep none of the compile's objects,
+LINUX-2693's heartbeat rule): it knows a node by its identity (`tree_id`: its address and its expression data); a child
+position takes the key of the first node of its identity computed after it, unless the retrieval dropped the child
+first (`tree_slot`). A key is kept exactly (`tree_key`): its key word (`Lean.ModuleUsage.IndexKeyWord`) and the object
+its word names, a constant's or projection's name or a literal's value, which the recorder keeps a reference to, as
+the name recorders keep the names they note. It writes the query's key tree in preorder, the children in the order the
+retrieval pops them (the last element of `args` first): a node whose key the retrieval never computed, because the walk
+stopped before it, is `IndexKeyWord.unknown`. Each query is recorded with the command it ran in and the tree it ran on
+(`Lean.usageTreeId`: an indexed extension's trie). A query on a tree of no indexed extension (tree 0: a `simp only`
+set, a local index, any caller that names no tree) still opens a frame, so that the keys a nested retrieval computes
+never land in another query, but it records nothing. Distinct queries are kept once per command.
 
 A query an exception ends (an `isDefEqStuck` during instance synthesis, an interrupt) leaves its frame on its thread's
 stack. It is still a query the reader made, of the keys computed until then: the next end on the thread below it,
@@ -2108,24 +2111,117 @@ writes it like any other, its unreached positions unknown. An event of one mode 
 
 Nothing here allocates a Lean object while a compile elaborates: heartbeats count small-object allocations.
 
-Bounds: a frame holds at most `tree_frame_nodes_max` nodes (later ones stay unknown, which only selects more), a stack at
-most `tree_frames_max` frames, and the process at most `tree_queries_max` distinct queries; past the last two the
-recorder overflows (`Lean.usageTreeComplete` is false). */
+Bounds: a frame holds at most `tree_frame_nodes_max` nodes (later ones stay unknown, which the writer finds when it
+reruns the query and then reads the extension whole), a stack at most `tree_frames_max` frames, and the process at most
+`tree_queries_max` distinct queries; past the last two the recorder overflows and the usage writer turns every read by
+key into a whole-state read. */
 namespace {
-constexpr uint64_t tree_unknown = 0xffffffffffffffffull;
-constexpr uint64_t tree_truncated = 0xfffffffffffffffeull;
-constexpr size_t tree_known_max = 12;
-constexpr size_t tree_length_max = 48;
-constexpr size_t tree_queries_max = 100000;
+constexpr size_t tree_queries_max = 1000000;
 constexpr size_t tree_frame_nodes_max = 512;
 constexpr size_t tree_frames_max = 256;
 // `Lean.noteTreeRoot` and `Lean.noteTreeKey` flags: bit 1 a unification retrieval (`getUnify`), else strict
 constexpr uint8 tree_flag_unify = 2;
-// the kinds of a recorded query, its second word (`Lean.usageTreeQueries`)
+// the kinds of a recorded row, its third word (`Lean.usageTreeQueries`), as the `index` modes number them where they
+// are one: a strict query, a unification query, a root probe, a returned value, a root bucket read, a name asked about,
+// a grind symbol found
 constexpr uint64_t tree_kind_strict = 0;
 constexpr uint64_t tree_kind_unify = 1;
-constexpr uint64_t tree_kind_bucket = 2;
+constexpr uint64_t tree_kind_probe = 2;
 constexpr uint64_t tree_kind_returned = 3;
+constexpr uint64_t tree_kind_bucket = 5;
+constexpr uint64_t tree_kind_name = 6;
+constexpr uint64_t tree_kind_symbol = 7;
+// the key word of a position never keyed, and of a key whose fields no key word holds (an arity past 2^24)
+constexpr uint64_t tree_word_unknown = 0;
+constexpr uint64_t tree_word_unencodable = 0xffffffffffffffffull;
+/* A key as the `index` questions name it: its key word (`IndexKeyWord`: tag, the constructor's argument count, a
+projection's field index) and, for a constant or projection, its name, for a literal, its value (a nat, scalar or
+not, or a string); null for no object. */
+struct tree_key {
+    uint64_t word = tree_word_unknown;
+    object * obj = nullptr;
+};
+bool tree_word_holds_object(uint64_t w) {
+    uint64_t t = w & 0xff;
+    return w != tree_word_unencodable && (t == 4 || t == 6 || t == 7 || t == 8);
+}
+/* A thread's representatives of the names and strings its rows hold: one per value, each with one reference the
+recorder keeps until the process ends, so that its address names that value in every row of the thread and no other
+object ever takes it. Looked up by the value's cached hash, then by pointer or structural equality: no Lean object is
+allocated. Each is marked multi-threaded (`lean_mark_mt`), since the usage writer reads it from its own thread. A nat
+literal past the scalar range keeps a reference per key (rare). */
+struct tree_interned {
+    std::unordered_map<uint64_t, std::vector<object *>> names, strings;
+};
+MK_THREAD_LOCAL_GET_DEF(tree_interned, get_tree_interned);
+object * tree_keep(object * o) {
+    lean_mark_mt(o);
+    lean_inc(o);
+    return o;
+}
+object * tree_intern_name(b_obj_arg n) {
+    if (lean_is_scalar(n)) return n;
+    auto & bucket = get_tree_interned().names[lean_name_hash(n)];
+    for (object * c : bucket)
+        if (c == n || lean_name_eq(c, n)) return c;
+    bucket.push_back(tree_keep(n));
+    return n;
+}
+object * tree_intern_string(b_obj_arg s) {
+    auto & bucket = get_tree_interned().strings[lean_string_hash(s)];
+    for (object * c : bucket)
+        if (c == s || lean_string_eq(c, s)) return c;
+    bucket.push_back(tree_keep(s));
+    return s;
+}
+/* The key `k` (`Lean.Meta.DiscrTree.Key`: `star`, `other`, `lit`, `fvar`, `const`, `arrow`, `proj` in that order) as a
+`tree_key`, reading its fields only; its object is the thread's representative (`tree_intern_name`). */
+tree_key tree_key_of(b_obj_arg k) {
+    auto small = [](object * n, uint64_t bound, uint64_t & out) {
+        if (!lean_is_scalar(n)) return false;
+        size_t v = lean_unbox(n);
+        if (v >= bound) return false;
+        out = v;
+        return true;
+    };
+    auto literal = [](object * l) -> tree_key {
+        object * v = lean_ctor_get(l, 0);
+        if (lean_ptr_tag(l) != 0) return {7, tree_intern_string(v)};
+        if (!lean_is_scalar(v)) tree_keep(v);
+        return {6, v};
+    };
+    auto keep = [](object * o) { return tree_intern_name(o); };
+    if (lean_is_scalar(k)) {
+        switch (lean_unbox(k)) {
+        case 0: return {1};
+        case 1: return {2};
+        case 5: return {3};
+        default: return {tree_word_unencodable};
+        }
+    }
+    uint64_t a = 0, i = 0;
+    switch (lean_ptr_tag(k)) {
+    case 2:
+        return literal(lean_ctor_get(k, 0));
+    case 3:
+        if (!small(lean_ctor_get(k, 1), uint64_t(1) << 24, a)) return {tree_word_unencodable};
+        return {5 | a << 8};
+    case 4:
+        if (!small(lean_ctor_get(k, 1), uint64_t(1) << 24, a)) return {tree_word_unencodable};
+        return {4 | a << 8, keep(lean_ctor_get(k, 0))};
+    case 6:
+        if (!small(lean_ctor_get(k, 1), uint64_t(1) << 32, i) || !small(lean_ctor_get(k, 2), uint64_t(1) << 24, a))
+            return {tree_word_unencodable};
+        return {8 | a << 8 | i << 32, keep(lean_ctor_get(k, 0))};
+    default:
+        return {tree_word_unencodable};
+    }
+}
+// Appends `k` to a recorded row: its word, then its object's address when its word names one.
+void tree_push_key(std::vector<uint64_t> & out, tree_key const & k) {
+    out.push_back(k.word);
+    if (tree_word_holds_object(k.word)) out.push_back(reinterpret_cast<uintptr_t>(k.obj));
+}
 /* A node's identity: its address and its expression data (`Expr.data`: hash, depth, flags). The recorder holds no
 reference to a node, so the compile may free a node during the query and allocate another at its address; the
 retrieval's skip events (`lean_usage_tree_skip`) keep a position from taking such a node's key.
@@ -2140,7 +2236,7 @@ address with equal data needs both hashes to collide (32 and 64 bits). A child p
 without a hash and never claimed. A held child (`tree_slot::held`: a field of the root, which the retrieval's caller
 holds until the query ends, or of a held child) is never freed during the query, so it needs no hash: any key event
 of its identity is its own. A key event that claims no slot makes no node: its position is another's, and its
-keys could only describe a node already written. A slot no node claimed is `tree_unknown`, so a node's key never
+keys could only describe a node already written. A slot no node claimed is unknown, so a node's key never
 stands for a position the retrieval made before the node and never reached. */
 struct tree_id {
     object * p;
@@ -2169,7 +2265,7 @@ struct tree_slot {
     uint64_t hash = 0;
 };
 struct tree_node {
-    uint64_t code;
+    tree_key key;
     std::vector<uint32_t> children;  // slots
 };
 struct tree_frame {
@@ -2178,7 +2274,8 @@ struct tree_frame {
     object * root = nullptr;
     uint8 mode = 0;  // 0 strict (`getMatch`), 1 unification (`getUnify`)
     uint64_t tree = 0;  // `Lean.usageTreeId`; 0: a tree of no indexed extension, recorded nowhere
-    uint64_t code = 0;
+    tree_key key;
+    uint64_t cmd = 0;  // the command the query ran in (`g_usage_command` at its root)
     std::vector<uint32_t> children;  // the root's slots
     std::vector<tree_slot> slots;
     std::vector<tree_node> nodes;
@@ -2312,9 +2409,9 @@ struct tree_words_hash {
         return static_cast<size_t>(h);
     }
 };
-// Each query as `[tree, kind, codes...]`, a root bucket read as `[tree, tree_kind_bucket, code]`. Guarded by
-// `g_tree_mutex`; like the mutexes below, never freed, so a thread that exits while the process ends never locks a
-// destroyed mutex.
+// Each recorded row, `[cmd, tree, kind, ...]` (`tree_record`, `lean_usage_tree_bucket`, `lean_usage_tree_returned`), a
+// key object as its address: distinct rows, once per command since the command is a word. Guarded by `g_tree_mutex`;
+// like the mutexes below, never freed, so a thread that exits while the process ends never locks a destroyed mutex.
 using tree_query_set = std::unordered_set<std::vector<uint64_t>, tree_words_hash>;
 static mutex * g_tree_mutex = new mutex();
 static tree_query_set * g_tree_queries = new tree_query_set();
@@ -2343,31 +2440,26 @@ void tree_add_query(std::vector<uint64_t> && q, bool local) {
 struct tree_writer {
     tree_frame const & f;
     std::vector<uint64_t> out;
-    size_t known = 0;
-    bool done = false;
     explicit tree_writer(tree_frame const & frame) : f(frame) {}
     void children(std::vector<uint32_t> const & cs) {
-        for (size_t k = cs.size(); k-- > 0 && !done;) node(cs[k]);
+        for (size_t k = cs.size(); k-- > 0;) node(cs[k]);
     }
     void node(uint32_t s) {
-        if (out.size() >= tree_length_max + 2) { out.push_back(tree_truncated); done = true; return; }
         int32_t n = f.slots[s].node;
-        if (n < 0) { out.push_back(tree_unknown); return; }
-        if (known >= tree_known_max) { out.push_back(tree_truncated); done = true; return; }
-        out.push_back(f.nodes[n].code);
-        known++;
+        if (n < 0) { out.push_back(tree_word_unknown); return; }
+        tree_push_key(out, f.nodes[n].key);
         children(f.nodes[n].children);
     }
 };
-// Records the query of `f`, unless its tree is no indexed extension's. Reads only the frame, so another thread may do it
-// while `f`'s is idle.
+// Records the query of `f`, unless its tree is no indexed extension's: `[cmd, tree, kind, keys...]`. Reads only the
+// frame, so another thread may do it while `f`'s is idle.
 void tree_record(tree_frame const & f, bool local) {
     if (f.tree == 0) return;
     tree_writer w(f);
+    w.out.push_back(f.cmd);
     w.out.push_back(f.tree);
     w.out.push_back(f.mode == 1 ? tree_kind_unify : tree_kind_strict);
-    w.out.push_back(f.code);
-    w.known = 1;
+    tree_push_key(w.out, f.key);
     w.children(f.children);
     tree_add_query(std::move(w.out), local);
 }
@@ -2485,7 +2577,7 @@ struct tree_stack_holder {
 MK_THREAD_LOCAL_GET_DEF(tree_stack_holder, get_tree_stack);
 }
 
-extern "C" LEAN_EXPORT obj_res lean_usage_tree_root(b_obj_arg e, uint64_t code, b_obj_arg args, uint64_t tree,
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_root(b_obj_arg e, b_obj_arg k, b_obj_arg args, uint64_t tree,
     uint8 flags, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     tree_stack & st = *get_tree_stack().s;
@@ -2501,13 +2593,16 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_root(b_obj_arg e, uint64_t code, 
     f.root = e;
     f.mode = (flags & tree_flag_unify) ? 1 : 0;
     f.tree = tree;
-    f.code = code;
+    if (tree != 0) {
+        f.key = tree_key_of(k);
+        f.cmd = g_usage_command;
+    }
     if (tree != 0) f.children = tree_slots(f, args, e, true, -1);
     tree_hold(f, e, args);
     compile_heap_keep(x);
     return x;
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_tree_key(b_obj_arg e, uint64_t code, b_obj_arg args, uint8 flags, obj_arg x) {
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_key(b_obj_arg e, b_obj_arg k, b_obj_arg args, uint8 flags, obj_arg x) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     tree_stack & st = *get_tree_stack().s;
     lock_guard<mutex> lock(st.m);
@@ -2541,7 +2636,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_key(b_obj_arg e, uint64_t code, b
     // slots stay unknown
     if (claims.empty() || f.nodes.size() >= tree_frame_nodes_max) return x;
     int32_t n = static_cast<int32_t>(f.nodes.size());
-    f.nodes.push_back({code, {}});
+    f.nodes.push_back({tree_key_of(k), {}});
     // a held slot's child owns its address: the node is that child, held through that slot
     int32_t held_via = -1;
     for (uint32_t s : claims) {
@@ -2601,19 +2696,40 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_end(b_obj_arg e, obj_arg x) {
     }
     return x;
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_tree_bucket(uint64_t tree, uint64_t code, obj_arg x) {
+/* A root look-up of tree `tree` (`Lean.noteTreeBucket`): with `mode` 0 a probe of whether the root has a child `k`
+(`getMatchWithExtra`'s `mayMatchPrefix`), else a read of that child's whole bucket (`getMatchLiberal`); recorded as
+`[cmd, tree, kind, key]`. Nothing for tree 0. */
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_bucket(uint64_t tree, b_obj_arg k, uint8 mode, obj_arg x) {
     if (tree == 0 || !atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     compile_heap_keep(x);
-    tree_add_query({tree, tree_kind_bucket, code}, true);
+    std::vector<uint64_t> q{g_usage_command, tree, mode == 0 ? tree_kind_probe : tree_kind_bucket};
+    tree_push_key(q, tree_key_of(k));
+    tree_add_query(std::move(q), true);
     return x;
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_tree_returned(uint64_t tree, uint64_t name, obj_arg x) {
+/* A value a retrieval on tree `tree` returned (`Lean.noteTreeReturned`), by its name and orientation `inv`, for the
+usage writer's own check: `[cmd, tree, 3, inv, name]`, the name the thread's representative (`tree_intern_name`).
+Nothing for tree 0. */
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_returned(uint64_t tree, b_obj_arg n, uint8 inv, obj_arg x) {
     if (tree == 0 || !atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return x;
     compile_heap_keep(x);
-    tree_add_query({tree, tree_kind_returned, name}, true);
+    tree_add_query({g_usage_command, tree, tree_kind_returned, inv, reinterpret_cast<uintptr_t>(tree_intern_name(n))},
+        true);
     return x;
 }
-// The distinct queries, root-bucket reads and returned entries recorded so far, each `[tree, kind, words...]`.
+namespace {
+// The name a recorded key's object stands for (`Lean.ModuleUsage.IndexKeyWord`): a constant's or projection's own name,
+// a nat literal's `.num .anonymous n`, a string literal's `.str .anonymous s`. Allocates: the writer calls it.
+object * tree_key_name(uint64_t word, object * o) {
+    switch (word & 0xff) {
+    case 6: return name(name(), nat(o, true)).steal();
+    case 7: return name(name(), string_ref(o, true)).steal();
+    default: lean_inc(o); return o;
+    }
+}
+}
+/* `Lean.usageTreeQueries`: the distinct rows recorded so far, each as its words (`[cmd, tree, kind, ...]`, a key
+object's address left out) and the names its keys' objects stand for, in order. */
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_queries() {
     // The frames queries left on every thread's stack, which an exception ended, recorded once and kept: their
     // references stay with their threads.
@@ -2628,9 +2744,39 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_queries() {
     std::vector<std::vector<uint64_t>> qs(g_tree_queries->begin(), g_tree_queries->end());
     object * a = lean_alloc_array(qs.size(), qs.size());
     for (size_t i = 0; i < qs.size(); ++i) {
-        object * q = lean_alloc_array(qs[i].size(), qs[i].size());
-        for (size_t k = 0; k < qs[i].size(); ++k) lean_array_set_core(q, k, lean_box_uint64(qs[i][k]));
-        lean_array_set_core(a, i, q);
+        std::vector<uint64_t> const & r = qs[i];
+        std::vector<uint64_t> words;
+        std::vector<object *> names;
+        for (size_t k = 0; k < r.size() && k < 3; ++k) words.push_back(r[k]);
+        auto name_at = [&](size_t k) {
+            object * n = reinterpret_cast<object *>(static_cast<uintptr_t>(r[k]));
+            lean_inc(n);
+            names.push_back(n);
+        };
+        if (r.size() >= 3 && r[2] == tree_kind_returned) {
+            if (r.size() == 5) {
+                words.push_back(r[3]);
+                name_at(4);
+            }
+        } else if (r.size() >= 3 && (r[2] == tree_kind_name || r[2] == tree_kind_symbol)) {
+            if (r.size() == 4) name_at(3);
+        } else {
+            for (size_t k = 3; k < r.size(); ++k) {
+                words.push_back(r[k]);
+                if (tree_word_holds_object(r[k]) && k + 1 < r.size()) {
+                    names.push_back(tree_key_name(r[k], reinterpret_cast<object *>(static_cast<uintptr_t>(r[k + 1]))));
+                    ++k;
+                }
+            }
+        }
+        object * ws = lean_alloc_array(words.size(), words.size());
+        for (size_t k = 0; k < words.size(); ++k) lean_array_set_core(ws, k, lean_box_uint64(words[k]));
+        object * ns = lean_alloc_array(names.size(), names.size());
+        for (size_t k = 0; k < names.size(); ++k) lean_array_set_core(ns, k, names[k]);
+        object * row = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(row, 0, ws);
+        lean_ctor_set(row, 1, ns);
+        lean_array_set_core(a, i, row);
     }
     return a;
 }
@@ -2639,38 +2785,21 @@ extern "C" LEAN_EXPORT uint8 lean_usage_tree_complete() {
 }
 
 /* The rest of what a reader observes of an indexed extension it reads by key: the extensions it read so
-(`Lean.noteTreeKeyed`), the hashes of the names it asked an index about (`Lean.noteTreeName`), of the grind symbols it
-found (`Lean.noteTreeSymbol`): each in a set of its own, so no
-namespace or extension name can be mistaken for one of them. A read by key is also an attributed read
-(`read_tree_keyed`), and a running simp set's accessor's whole read of an extension (`Lean.noteTreeWhole`) a
-`(command, tag)` row (`lean_usage_tree_whole_reads`): the question trace's writer asks their questions per command. */
+(`Lean.noteTreeKeyed`, an attributed read `read_tree_keyed`), and the names it asked an index about
+(`Lean.noteTreeName`) or the grind symbols it found (`Lean.noteTreeSymbol`), each a recorder row `[cmd, 0, kind, name]`
+(kind `tree_kind_name` or `tree_kind_symbol`, the name by address, with a reference the recorder keeps). A running simp
+set's accessor's whole read of an extension (`Lean.noteTreeWhole`) is a `(command, tag)` row
+(`lean_usage_tree_whole_reads`): the question trace's writer asks their questions per command. */
 static resolved_set * g_tree_keyed = new resolved_set();
-static std::unordered_set<uint64_t> * g_tree_names = new std::unordered_set<uint64_t>();
-static std::unordered_set<uint64_t> * g_tree_symbols = new std::unordered_set<uint64_t>();
 struct tree_whole_read { uint64_t cmd; uint64_t tag; };
 static std::vector<tree_whole_read> * g_tree_whole_reads = new std::vector<tree_whole_read>();
 namespace {
-struct tree_seen_names {
-    std::unordered_set<uint64_t> names, symbols;
-};
-MK_THREAD_LOCAL_GET_DEF(tree_seen_names, get_tree_seen_names);
 MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_tree_keyed_cmd);
 struct tag_set {
     std::unordered_set<uint64_t> tags;
     void clear() { tags.clear(); }
 };
 MK_THREAD_LOCAL_GET_DEF(per_command<tag_set>, get_seen_tree_whole_cmd);
-void tree_note_hash(std::unordered_set<uint64_t> & seen, std::unordered_set<uint64_t> & all, uint64_t h) {
-    if (!seen.insert(h).second) return;
-    lock_guard<mutex> lock(g_reads_mutex);
-    all.insert(h);
-}
-object * tree_hash_array(std::unordered_set<uint64_t> const & hs) {
-    object * a = lean_alloc_array(hs.size(), hs.size());
-    size_t i = 0;
-    for (uint64_t h : hs) lean_array_set_core(a, i++, lean_box_uint64(h));
-    return a;
-}
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_keyed(b_obj_arg ext, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
@@ -2679,17 +2808,12 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_keyed(b_obj_arg ext, obj_arg
     }
     return x;
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_name(uint64_t h, obj_arg x) {
+/* `Lean.noteTreeName` (`symbol` 0) and `Lean.noteTreeSymbol` (`symbol` 1). */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_name(b_obj_arg n, uint8 symbol, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        tree_note_hash(get_tree_seen_names().names, *g_tree_names, h);
         compile_heap_keep(x);
-    }
-    return x;
-}
-extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_symbol(uint64_t h, obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        tree_note_hash(get_tree_seen_names().symbols, *g_tree_symbols, h);
-        compile_heap_keep(x);
+        tree_add_query({g_usage_command, 0, symbol ? tree_kind_symbol : tree_kind_name,
+            reinterpret_cast<uintptr_t>(tree_intern_name(n))}, true);
     }
     return x;
 }
@@ -2715,14 +2839,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_whole_reads() {
         lean_array_set_core(r, i, row);
     }
     return r;
-}
-extern "C" LEAN_EXPORT obj_res lean_usage_tree_keyed() {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return g_tree_keyed->to_array();
-}
-extern "C" LEAN_EXPORT obj_res lean_usage_tree_names(uint8 symbols) {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return tree_hash_array(symbols ? *g_tree_symbols : *g_tree_names);
 }
 
 /* The removal control of a keyed reader's record (LINUX-4034), a test switch read once at startup:

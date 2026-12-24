@@ -8,9 +8,9 @@
 # parts or messages after the change than before it, so that the clean comparison can see a wrong keep of it) and, with
 # `CASE_buildfails=1`, a final build that must fail as the clean build does.
 
-# Cases whose keep needs index precision (simp, simprocs, grind and instance trees are read as `whole` until S5a): in S1
-# each requires the compile on the `whole` question, and S5a turns each back into a required keep.
-s5a_keep_cases="jr_simp_other"
+# Cases whose keep needs index precision (simp, simprocs, grind and instance trees read by key, S5a): none remain; S5a
+# turned each back into a required keep (`jr_simp_other`).
+s5a_keep_cases=""
 
 uf_w() {
   local f=$1
@@ -79,8 +79,8 @@ jr_inst_check() { uf_expect T.B compile question; }
 jr_inst_obs=T.B
 
 # J adds a simp lemma that B's simp query `myF (myG 3)` selects, of higher priority, which rewrites to `myQ 3`: B
-# compiles and no longer closes its goal. `jr_simp_other`: a simp lemma about a constant B never queries, which S1 reads
-# through the simp set's `whole` question (s5a-keep).
+# compiles and no longer closes its goal. `jr_simp_other`: a simp lemma about a constant B never queries: B's `index`
+# questions do not change, so B is kept (S5a; S1 read the simp set through its `whole` question).
 jr_simp_s0() { jr_files "$jr_b_simp"; }
 jr_simp_s1() { jr_join 'import T.A' '@[simp high] theorem myF_myG2 (n : Nat) : myF (myG n) = myQ n := rfl'; }
 jr_simp_check() { uf_expect T.B compile question; }
@@ -89,7 +89,7 @@ jr_simp_other_s0() { jr_files "$jr_b_simp"; }
 jr_simp_other_s1() {
   jr_join 'import T.A' 'def zNew (n : Nat) : Nat := n' '@[simp] theorem zNew_eq (n : Nat) : zNew n = n := rfl'
 }
-jr_simp_other_check() { uf_expect T.B compile question '^whole [^ ]*[Ss]imp'; }
+jr_simp_other_check() { uf_keep_bc; }
 
 # J adds a macro rule for the syntax B's term uses, which wins over A's: B compiles and reduces to 2.
 jr_macro_s0() {
@@ -1386,3 +1386,6 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
   hd_constnames hd_constnames_twin ke_join ke_join_twin ke_throw ke_key ke_allimp ke_irimp ke_getstate"
+
+# Each S5 slice's cases, in a file of its own, run by its slice directory (`s5a/test.sh`), not by `all_cases`.
+source "$(dirname "${BASH_SOURCE[0]}")/cases-s5a.sh"

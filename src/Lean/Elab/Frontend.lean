@@ -553,10 +553,11 @@ def runFrontend
             ModuleUsage.setLocalDigests linted own provides indirect
           | none => pure linted
         -- the contribution record's rows, whose `moduleDigest` the `.olean` carries
+        let index ← ModuleUsage.IndexWriter.current
         let contrib? := if records then
             some <| ModuleUsage.Contrib.ofEnvironment written {
               isPrelude := !snap.stx[1].isNone, writeIR, cmdEnvs := cmdRecords.map (·.startState.env)
-              recorded := heapUsable && heapFailure == 0 }
+              recorded := heapUsable && heapFailure == 0, index }
           else none
         let written := contrib?.elim written (ModuleUsage.setModuleDigests written ·)
         writeModule (writeIR := writeIR) written oleanFileName

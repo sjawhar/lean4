@@ -22,7 +22,9 @@ Usage:
   compiler-digest.py digest ROOT [--githash HEX]   print the digest computed from the files
   compiler-digest.py build ROOT --githash HEX [--run-lean] [--sources DIR ...] [--readback-lean PATH]
                                                    steps 2 to 5 of the toolchain build (below)
-  compiler-digest.py check ROOT [--githash HEX]    recompute the digest and every exact SHA-256; exit 1 on a difference
+  compiler-digest.py check ROOT [--githash HEX] [--run-lean]
+                                                   recompute the digest and every exact SHA-256; exit 1 on a difference;
+                                                   with --run-lean also compare each printed file (4b) with bin/lean
 
 The toolchain build's order, which has no cycle: (1) build the toolchain; (2) compute the digest over the normalized
 bytes and write `lib/lean/compiler-digest`; (3) stamp its first 40 hex digits into every `.olean` header and every
@@ -30,7 +32,10 @@ binary's stamp; (4) with `--sources`, write each toolchain module's `reconstruct
 its source the first `DIR/<module path>.lean` among the `--sources` directories): `lean --qcontrib-readback` reads the
 module's stamped parts and its source header back into the record, whose output binding is the SHA-256 of each stamped
 part (the core libraries are compiled by the previous stage's `lean`, which writes no record); a module with no source
-fails the build; (5) write the manifest over the final tree, then check that the digest recomputed from the stamped tree
+fails the build; (4b) with `--run-lean`, write each file `bin/lean` prints (`PRINTED_FILES`: the slice registry,
+`lib/lean/usage-slices.json`, from `lean --usage-slices`, and the builtin roots, `lib/lean/usage-builtin-roots.json`,
+from `lean --usage-builtin-roots`); (5) write the manifest over the final tree,
+then check that the digest recomputed from the stamped tree
 is unchanged, that every stamp is the digest's, that every `.qcontrib` holds the SHA-256 of each of its module's parts,
 and, with `--run-lean`, that `lean --compiler-digest` prints the digest and `lean --verify-toolchain` passes.
 """
@@ -51,8 +56,6 @@ DIGEST_HEADER = "lean-compiler-digest 1"
 DIGEST_FILE = "lib/lean/compiler-digest"
 MANIFEST_FILE = "lib/lean/compiler-digest.manifest"
 VERIFIED_FILE = "lib/lean/compiler-digest.verified"
-# C3's slice manifest: the slices of the usage plan compiled into `bin/lean` (`lean --usage-slices`), in the manifest
-SLICES_FILE = "lib/lean/usage-slices.json"
 STAMP_MARKER = b"LEAN_OLEAN_STAMP_V1:"
 STAMP_LEN = 40
 OLEAN_MAGIC = b"olean"
@@ -65,6 +68,14 @@ CORE_OUTPUT = re.compile(r"^lib/lean/(Init|Std|Lean)(/[^/]+)*\.(olean|olean\.ser
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 NOT_MANIFESTED = {MANIFEST_FILE, VERIFIED_FILE}
+# The toolchain files whose bytes are what `bin/lean` prints with a flag (C3): written in step (4b) and listed by the
+# manifest, so a build's admission check covers them; `check --run-lean` refuses to publish unless each equals what the
+# binary prints. C3's slice manifest: the slices of the usage plan compiled into `bin/lean`. The builtin roots of the
+# indexed extensions (S5a): what an `index` probe sees in every compile.
+PRINTED_FILES = (
+    ("lib/lean/usage-slices.json", "--usage-slices"),
+    ("lib/lean/usage-builtin-roots.json", "--usage-builtin-roots"),
+)
 
 
 class DigestError(Exception):
@@ -78,10 +89,13 @@ def lean_exe(root):
     raise DigestError(f"UNKNOWN: no bin/lean under {root}")
 
 
-def lean_usage_slices(root):
-    """What the toolchain's `bin/lean --usage-slices` prints: its slice registry (`Lean.ModuleUsage.usageSlicesJson`)."""
+def lean_printed(root, flag):
+    """What the toolchain's `bin/lean` prints with `flag` (a `PRINTED_FILES` flag)."""
     lean = os.path.join(root, lean_exe(root))
-    return subprocess.run([lean, "--usage-slices"], capture_output=True, text=True, check=True).stdout
+    r = subprocess.run([lean, flag], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise DigestError(f"{lean} {flag} exited {r.returncode}: {r.stderr.strip()}")
+    return r.stdout
 
 
 def toolchain_files(root):
@@ -538,13 +552,14 @@ def cmd_build(args):
         print(f"read back {readback(root, args.sources, lean)} toolchain modules' .qcontrib records")
     else:
         print("no --sources: no toolchain module's .qcontrib is written, so nothing that imports one can be kept")
-    # (4b) the slice registry (C3's slice manifest): what `bin/lean --usage-slices` prints, listed by the manifest
-    if args.run_lean:
-        slices = lean_usage_slices(root)
-        write_atomic(os.path.join(root, SLICES_FILE), slices.encode())
-        print(f"usage slices {slices.strip()} written to {SLICES_FILE}")
-    else:
-        print(f"no --run-lean: {SLICES_FILE} is not written, so `check` refuses to publish this toolchain")
+    # (4b) the files `bin/lean` prints (`PRINTED_FILES`), listed by the manifest
+    for path, flag in PRINTED_FILES:
+        if args.run_lean:
+            printed = lean_printed(root, flag)
+            write_atomic(os.path.join(root, path), printed.encode())
+            print(f"{path} written from bin/lean {flag}")
+        else:
+            print(f"no --run-lean: {path} is not written, so `check` refuses to publish this toolchain")
     contribs = contrib_parts(toolchain_files(root))
     # (5)
     files = toolchain_files(root)
@@ -608,23 +623,24 @@ def cmd_check(args):
     missing = unbound(root, contrib_parts(files))
     if missing:
         problems.append(f"{len(missing)} parts' SHA-256 missing from their .qcontrib, first {missing[0]}")
-    # publishing (`check --run-lean`): the slice file must be what the binary registers; without `--run-lean` (a
-    # toolchain whose `bin/lean` cannot run here) the file must still exist, its bytes checked against the manifest above
-    slices_path = os.path.join(root, SLICES_FILE)
-    if not os.path.isfile(slices_path):
-        problems.append(f"{SLICES_FILE} is missing")
-    elif args.run_lean:
-        try:
-            printed = lean_usage_slices(root)
-        except (OSError, subprocess.CalledProcessError, DigestError) as e:
-            problems.append(f"UNKNOWN: bin/lean --usage-slices did not run: {e}")
+    # publishing (`check --run-lean`): each printed file must be what the binary prints; without `--run-lean` (a
+    # toolchain whose `bin/lean` cannot run here) it must still exist, its bytes checked against the manifest above
+    for path, flag in PRINTED_FILES:
+        full = os.path.join(root, path)
+        if not os.path.isfile(full):
+            problems.append(f"{path} is missing")
+        elif args.run_lean:
+            try:
+                printed = lean_printed(root, flag)
+            except (OSError, subprocess.CalledProcessError, DigestError) as e:
+                problems.append(f"UNKNOWN: bin/lean {flag} did not run: {e}")
+            else:
+                with open(full, encoding="utf-8") as f:
+                    held = f.read()
+                if held != printed:
+                    problems.append(f"{path} differs from what bin/lean {flag} prints")
         else:
-            with open(slices_path, encoding="utf-8") as f:
-                held = f.read()
-            if held != printed:
-                problems.append(f"{SLICES_FILE} holds {held.strip()}, but bin/lean --usage-slices prints {printed.strip()}")
-    else:
-        print(f"no --run-lean: {SLICES_FILE} is not compared with bin/lean --usage-slices")
+            print(f"no --run-lean: {path} is not compared with bin/lean {flag}")
     for p in problems:
         print(f"check failed: {p}")
     print(f"checked {len(files)} files, {len(identity)} in the identity: digest {digest}")
@@ -648,7 +664,7 @@ def main():
     p.add_argument("root")
     p.add_argument("--githash")
     p.add_argument("--run-lean", action="store_true",
-                   help="also run ROOT/bin/lean: its --usage-slices must equal lib/lean/usage-slices.json (publishing)")
+                   help="also run ROOT/bin/lean: each file of PRINTED_FILES must equal what its flag prints (publishing)")
     args = ap.parse_args()
     try:
         return {"digest": cmd_digest, "build": cmd_build, "check": cmd_check}[args.cmd](args)

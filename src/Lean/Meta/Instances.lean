@@ -16,6 +16,7 @@ import Lean.OriginalConstKind
 import Lean.ProjFns
 import all Lean.ScopedEnvExtension  -- for the raw state reader of the instance-name readers below
 public import Lean.Util.ModuleUsage.TreeRegistry
+public import Lean.Util.ModuleUsage.Index
 public section
 
 namespace Lean.Meta
@@ -105,8 +106,41 @@ builtin_initialize instanceExtension : SimpleScopedEnvExtension InstanceEntry In
       else ⟨none, none, some e⟩
     trackGen := true
   }
-  ModuleUsage.registerIndexedExtension { name := ext.ext.name, classReads := true }
+  ModuleUsage.registerIndexedExtension { name := ext.ext.name, classReads := true, family := 3 }
   return ext
+
+/-! The instance table's adapter for the usage writer's `index` questions (`ModuleUsage.IndexFamily`, S5a): table `0`
+is the table's discrimination tree, read raw from the extension state the writer hands it. -/
+
+open ModuleUsage in
+/-- The `index` row of a global instance: table `0`, its key path, then its declaration's name (anonymous for none);
+opaque when a key word cannot hold its path (an fvar key). -/
+def InstanceEntry.indexRows (e : InstanceEntry) : Array (UInt8 × Array Name × Array UInt64) :=
+  match indexPathWords? e.keys with
+  | some (ws, ns) =>
+    if e.keys.any (· matches .fvar ..) then #[(IndexRowKind.opaqueEntry, #[], #[])]
+    else #[(IndexRowKind.inst, ns.push (e.globalName?.getD .anonymous), #[0] ++ ws)]
+  | none => #[(IndexRowKind.opaqueEntry, #[], #[])]
+
+open ModuleUsage in
+private unsafe def instanceFamilyUnsafe : IndexFamily where
+  id := 3
+  trie? raw t :=
+    match (unsafeCast raw : ScopedEnvExtension.StateStack Unit Unit Instances).stateStack with
+    | top :: _ => if t == 0 then some (unsafeCast top.state.discrTree) else none
+    | [] => none
+  valueEq? v := some (unsafeCast (unsafeCast v : InstanceEntry).val)
+  valueName v := ((unsafeCast v : InstanceEntry).globalName?.getD .anonymous, false)
+  rows e :=
+    match (unsafeCast e : ScopedEnvExtension.Entry InstanceEntry) with
+    | .global i => i.indexRows.map fun (kind, names, words) =>
+      { kind, names, words, target := unsafeCast i, eq? := some (unsafeCast i.val) }
+    | .scoped .. => #[]
+
+open ModuleUsage in
+@[implemented_by instanceFamilyUnsafe] private opaque instanceFamily : IndexFamily
+
+builtin_initialize ModuleUsage.registerIndexFamily instanceFamily
 
 private def mkInstanceKey (e : Expr) : MetaM (Array InstanceKey) := do
   let type ← inferType e

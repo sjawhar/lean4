@@ -99,6 +99,8 @@ def Theorems.insert [TheoremLike α] (s : Theorems α) (thm : α) : Theorems α 
 
 /-- Returns `true` if `s` contains a theorem with the given origin. Records the origin's name (`noteTreeName`). -/
 def Theorems.contains (s : Theorems α) (origin : Origin) : Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   noteTreeName origin.key (s.origins.contains origin)
 
 /-- Marks the theorem with the given origin as `erased` -/
@@ -107,6 +109,8 @@ def Theorems.erase (s : Theorems α) (origin : Origin) : Theorems α :=
 
 /-- Returns `true` if the theorem has been marked as erased. Records the origin's name (`noteTreeName`). -/
 def Theorems.isErased (s : Theorems α) (origin : Origin) : Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   noteTreeName origin.key (s.erased.contains origin)
 
 /--
@@ -116,6 +120,8 @@ its symbols was retrieved or found.
 -/
 @[inline]
 def Theorems.retrieve? (s : Theorems α) (sym : Name) : Option (List α × Theorems α) :=
+  -- usage precision: exact
+  -- usage selector: loaded
   if let some thms := noteTreeSymbol sym (s.smap.find? sym) then
     some (thms, { s with smap := s.smap.erase sym })
   else
@@ -125,6 +131,8 @@ def Theorems.retrieve? (s : Theorems α) (sym : Name) : Option (List α × Theor
 Returns theorems associated with the given origin. Records the origin's name (`noteTreeName`).
 -/
 def Theorems.find (s : Theorems α) (origin : Origin) : List α :=
+  -- usage precision: exact
+  -- usage selector: loaded
   if let some thms := noteTreeName origin.key (s.omap.find? origin) then
     thms
   else
@@ -209,6 +217,8 @@ def TheoremsArray.insert [TheoremLike α] (s : TheoremsArray α) (thm : α) : Th
     s.modify 0 (·.insert thm)
 
 def TheoremsArray.isErased (s : TheoremsArray α) (origin : Origin) : Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   noteTreeName origin.key (s.any fun thms => thms.erased.contains origin)
 
 def TheoremsArray.find (s : TheoremsArray α) (origin : Origin) : List α := Id.run do

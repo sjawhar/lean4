@@ -14,6 +14,7 @@ import Lean.Meta.WHNF
 public import Init.Data.Format.Macro
 import Lean.ExtraModUses
 public import Lean.Util.ModuleUsage.TreeRegistry
+public import Lean.Util.ModuleUsage.Index
 import Lean.Util.UsedByChecks
 public section
 
@@ -104,16 +105,13 @@ def Origin.converse : Origin → Option Origin
   | .decl declName phase inv => some (.decl declName phase (not inv))
   | _ => none
 
-/-- The identity under which the tree recorder notes a simp theorem that a retrieval returned (`noteOriginReturned`):
-the hash of its origin's key mixed with its orientation, so that a theorem a module adds in the converse orientation of
-an imported entry (`simp [← thm]`) is never taken for that entry, nor the reverse (LINUX-4034). -/
-def Origin.returnedId (o : Origin) : UInt64 :=
-  mixHash (hash o.key) (match o with | .decl _ _ true => 2 | _ => 1)
-
-/-- Records that a retrieval on the tree `tree` returned the theorem of origin `o`, by its identity (`returnedId`), for
-the self-check of reads by key (`noteTreeReturnedId`); nothing for `tree = 0`. -/
+/-- Records that a retrieval on the tree `tree` returned the theorem of origin `o`, by its name and orientation (a
+theorem a module adds in the converse orientation of an imported entry, `simp [← thm]`, is never taken for it, nor the
+reverse), for the usage writer's own check (`noteTreeReturned`); nothing for `tree = 0`. -/
 @[inline] def noteOriginReturned {α : Type _} (tree : UInt64) (o : Origin) (x : α) : α :=
-  noteTreeReturnedId tree o.returnedId x
+  -- usage precision: exact
+  -- usage selector: loaded
+  noteTreeReturned tree o.key x (inv := match o with | .decl _ _ true => true | _ => false)
 
 instance : BEq Origin where
   beq a b := match a, b with
@@ -630,6 +628,8 @@ structure SimpTheorems where
 /-- `noteTreeName n x` when `d` holds an extension's entries (`usageTree ≠ 0`): a set built here holds only this
 module's own entries, and the import's fold of an extension's entries is no read of the module. -/
 @[inline] private def SimpTheorems.noteEntryName {α : Type} (d : SimpTheorems) (n : Name) (x : α) : α :=
+  -- usage precision: exact
+  -- usage selector: loaded
   if d.usageTree != 0 then noteTreeName n x else x
 
 /-- Erases `thmId`, and for a declaration its equation theorems: it looks up the declaration's equation list, and
@@ -685,14 +685,20 @@ def SimpTheorems.addLetDeclToUnfold (d : SimpTheorems) (fvarId : FVarId) : SimpT
 
 /-- Return `true` if `declName` is tagged to be unfolded using `unfoldDefinition?` (i.e., without using equational theorems). -/
 def SimpTheorems.isDeclToUnfold (d : SimpTheorems) (declName : Name) : Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   noteTreeName declName (d.toUnfold.contains declName)
 
 /-- Whether the local definition `fvarId` is to unfold. Records the name it asks about, as `isDeclToUnfold` does: an
 imported `toUnfold` entry of that name would make it `true`. -/
 def SimpTheorems.isLetDeclToUnfold (d : SimpTheorems) (fvarId : FVarId) : Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   noteTreeName fvarId.name (d.toUnfold.contains fvarId.name) -- See comment at `addLetDeclToUnfold`
 
 def SimpTheorems.isLemma (d : SimpTheorems) (thmId : Origin) : Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   noteTreeName thmId.key (d.lemmaNames.contains thmId)
 
 /-- Register the equational theorems for the given definition. -/
@@ -703,6 +709,8 @@ def SimpTheorems.erase [Monad m] [MonadLog m] [AddMessageContext m] [MonadOption
     (d : SimpTheorems) (thmId : Origin) : m SimpTheorems := do
   if d.isLemma thmId ||
     match thmId with
+    -- usage precision: exact
+    -- usage selector: loaded
     | .decl declName .. => d.isDeclToUnfold declName || noteTreeName declName (d.toUnfoldThms.contains declName)
     | _ => false
   then
@@ -768,7 +776,8 @@ it keeps its precision (LINUX-2693). -/
 this module's toolchain mark (`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
 @[noinline, nospecialize]
 def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension := do
-  ModuleUsage.registerIndexedExtension { name }
+  ModuleUsage.registerIndexedExtension
+    { name, tries := #[0, 1], family := 1 }
   -- every function the import runs is this helper's own, so it passes the mark and a workspace set keeps its
   -- precision (LINUX-2693)
   registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true }) (mark? := toolchainMark) {
@@ -830,6 +839,8 @@ def SimpTheoremsArray.eraseTheorem (thmsArray : SimpTheoremsArray) (thmId : Orig
   thmsArray.map fun thms => thms.eraseCore thmId
 
 def SimpTheoremsArray.isErased (thmsArray : SimpTheoremsArray) (thmId : Origin) : Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   noteTreeName thmId.key (thmsArray.any fun thms => thms.erased.contains thmId)
 
 def SimpTheoremsArray.isDeclToUnfold (thmsArray : SimpTheoremsArray) (declName : Name) : Bool :=
@@ -837,5 +848,103 @@ def SimpTheoremsArray.isDeclToUnfold (thmsArray : SimpTheoremsArray) (declName :
 
 def SimpTheoremsArray.isLetDeclToUnfold (thmsArray : SimpTheoremsArray) (fvarId : FVarId) : Bool :=
   thmsArray.any fun thms => thms.isLetDeclToUnfold fvarId
+
+/-! The simp family's part of the usage data's `index` questions (C1 row 8, C2 `index`; S5a): an exported entry's
+rows, the facts of a name a simp set holds, and the fold that rebuilds those facts from rows. The compile reads its
+imported state with `indexNameFacts`; Lake folds the closure's rows with `ofIndexRows` and reads the result with the
+same function. -/
+
+open ModuleUsage in
+/-- The facts of name `n` that `d` holds, the answer of an `index` name question: for each of the origins
+`.decl n _ false`, `.decl n _ true` and `.other n` (`Origin`'s `BEq` ignores `post`), whether it is a lemma and whether
+it is erased; whether `n` is to unfold; its equation theorems. `Digest.absent` when every fact is false or none (R1).
+Reads the sets directly: the writer computing an answer records nothing. -/
+def SimpTheorems.indexNameFacts (d : SimpTheorems) (n : Name) : Digest :=
+  let flags := #[Origin.decl n true false, .decl n true true, .other n].map fun o =>
+    (d.lemmaNames.contains o, d.erased.contains o)
+  let unfold := d.toUnfold.contains n
+  let thms := d.toUnfoldThms.find? n
+  if flags.all (fun (a, b) => !a && !b) && !unfold && thms.isNone then .absent
+  else Answer.tagged "simpFacts" fun e =>
+    (flags.foldl (fun e (a, b) => e.bool a |>.bool b) e).bool unfold |>.opt thms fun e ts => e.array ts Enc.name
+
+open ModuleUsage in
+/-- The `index` rows of a global simp entry, each its row kind, names, words and the objects its digest and eq digest
+cover: a theorem's table (`0` pre, `1` post) and key path, then its origin (`0` declaration with its inversion bit,
+`1` other, `2` syntax, `3` fvar) and the origin's name; a definition to unfold; a definition with its equation
+theorems. A theorem whose key path a key word cannot hold (an fvar key) is opaque. -/
+def SimpEntry.indexRows (e : SimpEntry) : Array (UInt8 × Array Name × Array UInt64) :=
+  match e with
+  | .thm t =>
+    match indexPathWords? t.keys with
+    | some (ws, ns) =>
+      if t.keys.any (· matches .fvar ..) then #[(IndexRowKind.opaqueEntry, #[], #[])] else
+      let (tag, inv) : UInt64 × UInt64 := match t.origin with
+        | .decl _ _ inv => (0, if inv then 1 else 0)
+        | .other _ => (1, 0)
+        | .stx .. => (2, 0)
+        | .fvar _ => (3, 0)
+      #[(IndexRowKind.simpThm, ns.push t.origin.key, #[if t.post then 1 else 0] ++ ws ++ #[tag, inv])]
+    | none => #[(IndexRowKind.opaqueEntry, #[], #[])]
+  | .toUnfold n => #[(IndexRowKind.simpToUnfold, #[n], #[])]
+  | .toUnfoldThms n thms => #[(IndexRowKind.simpToUnfoldThms, #[n] ++ thms, #[])]
+
+open ModuleUsage in
+/-- The simp entry a row stands for in `ofIndexRows`'s fold: its origin, orientation and table as the row holds them,
+a one-key path and the origin's name as the proof, neither of which the name facts read. -/
+def SimpEntry.ofIndexRow? (r : IndexRow) : Except String SimpEntry := do
+  if r.kind == IndexRowKind.simpToUnfold then
+    let #[n] := r.names | throw "a toUnfold row holds not one name"
+    return .toUnfold n
+  if r.kind == IndexRowKind.simpToUnfoldThms then
+    let some d := r.names[0]? | throw "a toUnfoldThms row holds no name"
+    return .toUnfoldThms d (r.names.extract 1 r.names.size)
+  unless r.kind == IndexRowKind.simpThm do throw s!"row kind {r.kind} is no simp row"
+  let post := r.words[0]?.getD 0 == 1
+  let (_, wi, ni) ← decodeIndexPath r.words r.names 1 0
+  let (some tag, some inv, some key) := (r.words[wi]?, r.words[wi + 1]?, r.names[ni]?)
+    | throw "a simp theorem row lacks its origin"
+  let origin : Origin := match tag with
+    | 0 => .decl key post (inv == 1)
+    | 1 => .other key
+    | 2 => .stx key .missing
+    | _ => .fvar ⟨key⟩
+  return .thm { keys := #[.other], proof := mkConst key, origin, post, rfl := false }
+
+/-- The simp set the import builds from `rows`, in order (`addSimpEntry` on `SimpEntry.ofIndexRow?`). -/
+def SimpTheorems.ofIndexRows (rows : Array ModuleUsage.IndexRow) : Except String SimpTheorems :=
+  rows.foldlM (init := {}) fun d r => return d.addSimpEntry (← SimpEntry.ofIndexRow? r)
+
+open ModuleUsage in
+/-- The rows whose entries can change the facts of `n` (`indexNameFacts`), from `lookup` (the closure's rows that name a
+name, each with its place in import order): the least set of names holding `n` and each `d` whose equation list
+(`toUnfoldThms`) names one of them, since `eraseCore (.decl d)` erases that list; in import order, each once. A cycle
+of equation lists, which would make the import's `eraseCore` recurse without end, is refused. -/
+partial def SimpTheorems.indexFactRows (lookup : Name → Array (Nat × IndexRow)) (n : Name) :
+    Except String (Array IndexRow) := do
+  let mut names : NameSet := {}
+  let mut todo := #[n]
+  let mut rows : Std.HashMap Nat IndexRow := {}
+  while !todo.isEmpty do
+    let x := todo.back!
+    todo := todo.pop
+    if names.contains x then continue
+    names := names.insert x
+    for (k, r) in lookup x do
+      rows := rows.insert k r
+      if r.kind == IndexRowKind.simpToUnfoldThms then
+        if let some d := r.names[0]? then
+          if r.names[0]? != some x then todo := todo.push d
+  -- `eraseCore`'s recursion follows the equation lists: refuse a cycle among the rows' lists
+  let edges : Array (Name × Array Name) := rows.toArray.filterMap fun (_, r) =>
+    if r.kind == IndexRowKind.simpToUnfoldThms then r.names[0]?.map (·, r.names.extract 1 r.names.size) else none
+  let next (x : Name) : Array Name := edges.foldl (fun acc (d, ts) => if d == x then acc ++ ts else acc) #[]
+  let rec visit (path : List Name) (x : Name) (fuel : Nat) : Except String Unit := do
+    if path.contains x then throw s!"the equation lists of {x} form a cycle"
+    match fuel with
+    | 0 => throw "the equation lists are deeper than the rows"
+    | fuel + 1 => for y in next x do visit (x :: path) y fuel
+  for (d, _) in edges do visit [] d (edges.size + 1)
+  return (rows.toArray.qsort (·.1 < ·.1)).map (·.2)
 
 end Lean.Meta

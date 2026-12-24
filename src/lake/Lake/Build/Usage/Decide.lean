@@ -251,7 +251,11 @@ def readCandidate (spec : CompileSpec) (store : Store) (identity : Sha256) (name
   | none => refuse {rule := .storeUnreadable, detail := s!"trace of entry {name} is not a trace"}
   let trace ← match Trace.decode? bytes with
     | .ok t => pure t
-    | .error e => refuse {rule := .storeUnreadable, detail := s!"trace of entry {name}: {e}"}
+    | .error e =>
+      -- a trace of a later format, which this Lake never reads in part: the entry binds a reader it does not know
+      match unknownItem? e with
+      | some what => refuse {rule := .binding, detail := s!"{what} in entry {name} .qtrace"}
+      | none => refuse {rule := .storeUnreadable, detail := s!"trace of entry {name}: {e}"}
   unless hexOfBytes trace.identity == identity.hex && trace.module == spec.module do
     refuse {rule := .binding, detail := s!"the trace of entry {name} names another compile"}
   unless (trace.runtimeDigest.map hexOfBytes) == (spec.runtimeDigest.map (·.hex)) do
@@ -347,6 +351,7 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
   if cands.any (·.1.isSome) then
     let exact? := ((← store.memo.toolchainExact spec.toolchainRoot).toOption).getD fun _ => none
     let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo exact?
+      (← store.memo.builtinRootsAt spec.toolchainRoot)
     for (cand?, _) in cands do
       let some cand := cand? | continue
       for (q, _) in cand.trace.questions do

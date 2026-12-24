@@ -5,6 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 module
 prelude
 public import Lean.Util.ModuleUsage
+public import Lean.Util.ModuleUsage.IndexWriter
 import all Lean.Util.ModuleUsage
 import all Lean.Util.ModuleUsage.Basic  -- for `objDigest`
 import all Lean.Environment  -- for the raw readers of the extensions' local states
@@ -93,6 +94,29 @@ structure ContribInputs where
   cmdEnvs : Array Environment := #[]
   /-- Whether the compile recorded every read (its recorder heap was reserved). -/
   recorded : Bool := true
+  /-- The indexed extensions whose exported entries the `index` rows describe (`IndexWriter.current`). -/
+  index : IndexWriter := {}
+
+/-- The level of a module's `.olean` that view `v` describes. -/
+private def View.level : View → OLeanLevel
+  | .exported => .exported
+  | _ => .private
+
+/-- The `index` rows of view `v` (C2, S5a): each exported entry of each indexed extension of `w`, at its place in the
+view's export array (`seq`, the array `entriesOf` gives), as its family writes it (`IndexFamily.rows`), with the object
+digests of what its entry digest and eq digest cover. Sorted by (extension, seq). -/
+private def indexRowsOf (w : IndexWriter) (v : View) (entriesOf : Name → Array EnvExtensionEntry) :
+    Array IndexRow := Id.run do
+  let mut out := #[]
+  for (ext, t) in w.targets.toArray.qsort (Name.quickLt ·.1 ·.1) do
+    let es := entriesOf ext
+    for h : seq in [0:es.size] do
+      for d in t.fam.rows es[seq] do
+        let row : IndexRow :=
+          { view := v, ext, seq, kind := d.kind, names := d.names, words := d.words, digest := valueDigest d.target
+            eq := (d.eq?.map valueDigest).getD .absent }
+        out := out.push row
+  return out
 
 /-- `xs ++ ys`, two arrays sorted by `Name.quickLt`, sorted and with each name once. -/
 private def mergeNames (xs ys : Array Name) : Array Name :=
@@ -125,11 +149,12 @@ private def addedBy (envs : Array Environment) (final : Environment) (has : Envi
 private def localNamespaces (env : Environment) : Array Name :=
   ((namespacesExt.getStateRaw env).map₂.foldl (fun acc n _ => acc.push n) #[]).qsort Name.quickLt
 
-/-- The `byCommand` deltas of the `consts` and `namespaces` sections of the data views `views`: each constant with the
-command that added it (its `semantic` digest in each view the value), each namespace with the command that registered
-it. -/
+/-- The `byCommand` deltas of the `consts`, `namespaces` and `index` sections of the data views `views`: each constant
+with the command that added it (its `semantic` digest in each view the value), each namespace with the command that
+registered it, each `index` row with the command after which its extension's export array first holds its place
+(`seq`; an export array lists a module's entries in the order they were added), the row's digest the value. -/
 private def commandDeltas (env : Environment) (envs : Array Environment) (views : Array View) (consts : Array ConstRow)
-    (namespaces : Array Name) : Array CommandDelta := Id.run do
+    (namespaces : Array Name) (index : IndexWriter) (indexRows : Array IndexRow) : Array CommandDelta := Id.run do
   if envs.isEmpty then return #[]
   let mut rows : Std.HashMap Nat (Array DeltaRow) := {}
   let mut addedAt : Std.HashMap Name Nat := {}
@@ -147,9 +172,23 @@ private def commandDeltas (env : Environment) (envs : Array Environment) (views 
     for v in views do
       rows := rows.alter k fun rs? =>
         some ((rs?.getD #[]).push { sec := .namespaces, view := v, names := #[n], value := some (Answer.nsItem true) })
+  let mut counts : Std.HashMap (Name × UInt8) (Array Nat) := {}
+  for r in indexRows do
+    let some t := index.targets[r.ext]? | continue
+    let cs ← match counts[(r.ext, r.view.tag)]? with
+      | some cs => pure cs
+      | none => pure <| (Array.range envs.size).map fun k =>
+          ((t.ext.exportedEntriesForOutput (envs[k + 1]?.getD env)).get r.view.level).size
+    counts := counts.insert (r.ext, r.view.tag) cs
+    let k := (cs.findIdx? (r.seq < ·)).getD (envs.size - 1)
+    rows := rows.alter k fun rs? =>
+      let row : DeltaRow :=
+        { sec := .index, view := r.view, names := #[r.ext], words := #[r.seq.toUInt64], value := some r.digest }
+      some ((rs?.getD #[]).push row)
   let lt (a b : DeltaRow) : Bool :=
     a.sec.tag < b.sec.tag || (a.sec.tag == b.sec.tag &&
-      (a.view.tag < b.view.tag || (a.view.tag == b.view.tag && Name.quickLt a.names[0]! b.names[0]!)))
+      (a.view.tag < b.view.tag || (a.view.tag == b.view.tag && (Name.quickLt a.names[0]! b.names[0]! ||
+        (a.names[0]! == b.names[0]! && cmpArrays compare a.words b.words == .lt)))))
   return (rows.toArray.qsort (·.1 < ·.1)).map fun (idx, rs) => { idx, rows := rs.qsort lt }
 
 /-- The local data a data view of the module is computed from. -/
@@ -230,6 +269,8 @@ private def Contrib.ofEnvironment (env : Environment) (inputs : ContribInputs) :
     (if env.header.isModule && inputs.writeIR then #[irRows env] else #[])
   let views := datas.map (·.view) ++ (if env.header.isModule && inputs.writeIR then #[View.ir] else #[])
   let consts := parts.foldl (· ++ ·.consts) #[]
+  let index := datas.foldl (init := #[]) fun acc d => acc ++ indexRowsOf inputs.index d.view fun ext =>
+    ((inputs.index.targets[ext]?).map fun t => (t.ext.exportedEntriesForOutput env).get d.view.level).getD #[]
   let c : Contrib := { header with
     complete := inputs.recorded
     consts
@@ -243,7 +284,8 @@ private def Contrib.ofEnvironment (env : Environment) (inputs : ContribInputs) :
     tables := parts.foldl (· ++ ·.tables) #[]
     inits := parts.foldl (· ++ ·.inits) #[]
     header := parts.foldl (· ++ ·.header) #[]
-    byCommand := commandDeltas env inputs.cmdEnvs (datas.map (·.view)) consts namespaces }
+    index
+    byCommand := commandDeltas env inputs.cmdEnvs (datas.map (·.view)) consts namespaces inputs.index index }
   return c.withViews views
 
 /-- `env` carrying the `moduleDigest` of `c`'s data views, which `writeModule` then writes into its `.olean` parts. -/
@@ -446,9 +488,9 @@ private def ownRows (d : OwnData) (extNames : Array Name) : Contrib := Id.run do
 /-- The `reconstructed` contribution record of a toolchain module (C3 step 4) from its views' data (`OwnData`, in any
 order) and the header Lean's parser gives its source (`isModule`, `isPrelude`, `imports`): every row from the shared
 item functions, no `byCommand`, no seal names, and no output binding (`Contrib.rebind`); `extNames` are the extensions
-its parts hold entries of. -/
+its parts hold entries of, `index` the indexed extensions whose entries its `index` rows describe. -/
 private def Contrib.ofOwnData (module : Name) (isModule isPrelude : Bool) (imports : Array Import)
-    (views : Array OwnData) (extNames : Array Name) : Contrib := Id.run do
+    (views : Array OwnData) (extNames : Array Name) (index : IndexWriter) : Contrib := Id.run do
   let views := views.qsort (·.view.tag < ·.view.tag)
   let parts := views.map (ownRows · extNames)
   let c : Contrib := {
@@ -464,7 +506,9 @@ private def Contrib.ofOwnData (module : Name) (isModule isPrelude : Bool) (impor
     whole := parts.foldl (· ++ ·.whole) #[]
     tables := parts.foldl (· ++ ·.tables) #[]
     inits := parts.foldl (· ++ ·.inits) #[]
-    header := parts.foldl (· ++ ·.header) #[] }
+    header := parts.foldl (· ++ ·.header) #[]
+    index := views.foldl (init := #[]) fun acc d =>
+      if d.view == .ir then acc else acc ++ indexRowsOf index d.view d.entriesOf }
   return c.withViews (views.map (·.view))
 
 end Lean.ModuleUsage

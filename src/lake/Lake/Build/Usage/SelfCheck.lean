@@ -54,6 +54,7 @@ public def SelfCheck.run (spec : CompileSpec) (store : Store) (trace : Trace) (f
   if let .error r ← (checkClosure spec store closure files).run then return .error r
   let exact? := ((← store.memo.toolchainExact spec.toolchainRoot).toOption).getD fun _ => none
   let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo exact?
+    (← store.memo.builtinRootsAt spec.toolchainRoot)
   return .ok (← SelfCheck.compare trace answerer)
 
 /-- The record of a self-check that found a difference, a diagnostic and no decision (`record: selfCheck`, no verdict):

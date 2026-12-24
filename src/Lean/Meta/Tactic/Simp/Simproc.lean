@@ -10,6 +10,7 @@ public import Lean.Compiler.InitAttr
 public import Lean.Meta.Tactic.Simp.Types
 import Lean.Util.UsedByChecks
 import Lean.Util.ModuleUsage.TreeRegistry
+public import Lean.Util.ModuleUsage.Index
 
 public section
 
@@ -120,6 +121,15 @@ builtin_initialize builtinSimprocsRef : IO.Ref Simprocs ← IO.mkRef {}
 /-- Builtin symbolic evaluation procedures. -/
 builtin_initialize builtinSEvalprocsRef : IO.Ref Simprocs ← IO.mkRef {}
 
+-- A plugin or an imported module that writes these tables after the toolchain's registrations are sealed (for
+-- instance replacing a builtin simproc's code through `addSimprocBuiltinAttr`) makes every keyed read fall back
+-- (`Lean.registerSealedRef`, `ModuleUsage.libraryObserver`): the builtin roots (`lean --usage-builtin-roots`) are the
+-- toolchain's only while no such write ran.
+builtin_initialize
+  registerSealedRef builtinSimprocDeclsRef
+  registerSealedRef builtinSimprocsRef
+  registerSealedRef builtinSEvalprocsRef
+
 abbrev SimprocExtension := ScopedEnvExtension SimprocOLeanEntry SimprocEntry Simprocs
 
 unsafe def getSimprocFromDeclImpl (declName : Name) : ImportM (Sum Simproc DSimproc) := do
@@ -165,6 +175,9 @@ Implements attributes `builtin_simproc` and `builtin_sevalproc`.
 def addSimprocBuiltinAttrCore (ref : IO.Ref Simprocs) (declName : Name) (post : Bool) (proc : Sum Simproc DSimproc) : IO Unit := do
   let some keys := (← builtinSimprocDeclsRef.get).keys[declName]? |
     throw (IO.userError s!"Invalid `[builtin_simproc]` attribute: `{privateToUserName declName}` is not a builtin simproc")
+  -- After the toolchain's registrations are sealed, this installs a plugin's or a library's code under a builtin name,
+  -- which the simp tactic runs where it reads the simp set by key (`ModuleUsage.noteLibraryObserver`).
+  ModuleUsage.noteLibraryObserver
   ref.modify fun s => s.addCore keys declName post proc
 
 def addSimprocBuiltinAttr (declName : Name) (post : Bool) (proc : Sum Simproc DSimproc) : IO Unit :=
@@ -233,6 +246,8 @@ after the one that rewrites are recorded too, which only makes the usage data se
     (cs : Array (SimprocEntry × Nat)) : Array (SimprocEntry × Nat) :=
   if h : i < cs.size then
     let n := cs[i].1.declName
+    -- usage precision: exact
+    -- usage selector: loaded
     let cs := noteTreeReturned tree n cs
     let cs := if erased.contains n then cs else noteSimprocTried n cs
     noteSimprocsTried tree erased (i + 1) cs
@@ -305,6 +320,8 @@ def SimprocsArray.erase (ss : SimprocsArray) (declName : Name) : SimprocsArray :
   ss.map fun s => s.erase declName
 
 def SimprocsArray.isErased (ss : SimprocsArray) (declName : Name) : Bool :=
+  -- usage precision: exact
+  -- usage selector: loaded
   noteTreeName declName (ss.any fun s => s.erased.contains declName)
 
 def simprocArrayCore (post : Bool) (ss : SimprocsArray) (e : Expr) : SimpM Step := do
@@ -367,7 +384,11 @@ def userPostDSimprocs (s : SimprocsArray) : DSimproc := fun e => do
   dsimprocArrayCore (post := true) s e
 
 def mkSimprocExt (name : Name := by exact decl_name%) (ref? : Option (IO.Ref Simprocs)) : IO SimprocExtension := do
-  ModuleUsage.registerIndexedExtension { name }
+  ModuleUsage.registerIndexedExtension { name, tries := #[0, 1], family := 2 }
+  -- a set registered after the seal that starts from a table holds entries no builtin-roots file lists, and that the
+  -- registering library's code chose: its keyed reads cannot stand (`ModuleUsage.noteLibraryObserver`; nothing before
+  -- the seal, when the toolchain registers its own sets)
+  if ref?.isSome then ModuleUsage.noteLibraryObserver
   registerScopedEnvExtension {
     name          := name
     -- the tag the usage data records this set's queries with, kept by every update of the state (LINUX-4034)
@@ -474,5 +495,39 @@ def getSimprocExtension? (simprocAttrNameOrsimpAttrName : Name)
 
 def SimprocExtension.getSimprocs (ext : SimprocExtension) : CoreM Simprocs :=
   return ext.getState (← getEnv)
+
+/-! The simprocs' part of the usage data's `index` questions (C1 row 8, C2 `index`; S5a), as for simp sets
+(`SimpTheorems.indexNameFacts`). -/
+
+open ModuleUsage in
+/-- The facts of name `n` that `s` holds, the answer of an `index` name question: whether it names a simproc of the
+set and whether it is erased; `Digest.absent` when neither (R1). A builtin simproc's name is never asked: its facts
+are the toolchain's. -/
+def Simprocs.indexNameFacts (s : Simprocs) (n : Name) : Digest :=
+  let named := s.simprocNames.contains n
+  let erased := s.erased.contains n
+  if !named && !erased then .absent else Answer.tagged "simprocFacts" (·.bool named |>.bool erased)
+
+open ModuleUsage in
+/-- The `index` row of a global simproc entry: its table (`0` pre, `1` post) and key path, then its declaration's
+name; opaque when a key word cannot hold its path (an fvar key). -/
+def SimprocOLeanEntry.indexRows (e : SimprocOLeanEntry) : Array (UInt8 × Array Name × Array UInt64) :=
+  match indexPathWords? e.keys with
+  | some (ws, ns) =>
+    if e.keys.any (· matches .fvar ..) then #[(IndexRowKind.opaqueEntry, #[], #[])]
+    else #[(IndexRowKind.simproc, ns.push e.declName, #[if e.post then 1 else 0] ++ ws)]
+  | none => #[(IndexRowKind.opaqueEntry, #[], #[])]
+
+open ModuleUsage in
+/-- The simproc set the import builds from `rows`, in order (`Simprocs.addCore`, a procedure that declines in place of
+the declaration's code, which the name facts never read). -/
+def Simprocs.ofIndexRows (rows : Array IndexRow) : Except String Simprocs :=
+  rows.foldlM (init := {}) fun s r => do
+    unless r.kind == IndexRowKind.simproc do throw s!"row kind {r.kind} is no simproc row"
+    let (keys, _, ni) ← decodeIndexPath r.words r.names 1 0
+    let some declName := r.names[ni]? | throw "a simproc row lacks its declaration"
+    let proc : DSimproc := fun _ => return .continue
+    let post : Bool := r.words.getD 0 (0 : UInt64) == (1 : UInt64)
+    return s.addCore keys declName post (.inr proc)
 
 end Lean.Meta.Simp

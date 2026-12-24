@@ -39,6 +39,18 @@ def QKind.tag : QKind → UInt8
 def QKind.ofTag? (t : UInt8) : Option QKind :=
   if 1 ≤ t && t ≤ 24 then QKind.all[(t - 1).toNat]? else none
 
+/-- The marker that starts the message of a decode error about an item a reader does not know (a question kind, a
+selector, a field, a trace flag, a `.qcontrib` section or view): the record may be of a later format, which a reader
+never reads in part. -/
+def unknownItemMarker : String := "unknown item: "
+
+/-- A decode error naming an item the reader does not know (`unknownItemMarker`). -/
+def unknownItemError (what : String) : String := unknownItemMarker ++ what
+
+/-- The unknown item a decode error names, if it is one (`unknownItemError`). -/
+def unknownItem? (err : String) : Option String :=
+  if err.startsWith unknownItemMarker then some (err.drop unknownItemMarker.length).toString else none
+
 /-- The name C1 gives the kind, as `lake explain` prints it. -/
 def QKind.label : QKind → String
   | .const => "const" | .resolve => "resolve" | .ns => "ns" | .entry => "entry" | .scope => "scope"
@@ -48,12 +60,18 @@ def QKind.label : QKind → String
   | .module => "module" | .modules => "modules" | .moduleIdx => "moduleIdx" | .moduleOrder => "moduleOrder"
   | .toolchainInfo => "toolchainInfo" | .modulesUnder => "modulesUnder"
 
-/-- How many names a key of this kind holds. Only `index` (any number) and `spec` (two) keys also hold words. -/
+/-- How many names a key of this kind holds; for `index`, the least number (`QKind.keyNamesOk`). Only `index` and
+`spec` (two) keys also hold words. -/
 def QKind.keyNames : QKind → Nat
   | .const | .resolve | .ns | .header | .index | .inst | .code | .whole | .extra | .module | .moduleIdx
   | .modulesUnder => 1
   | .entry | .scope | .modEntries | .moduleOrder => 2
   | .spec | .allConsts | .allResolved | .tables | .inits | .closureLoads | .modules | .toolchainInfo => 0
+
+/-- Whether a key of kind `k` may hold `n` names: an `index` key holds its extension and then the names of its key
+words (`IndexKeyWord.holdsName`), any number; every other kind exactly `keyNames`. -/
+def QKind.keyNamesOk (k : QKind) (n : Nat) : Bool :=
+  if k == .index then n ≥ 1 else n == k.keyNames
 
 /-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), a `modulesUnder` question of
 the closure modules under its prefix (`anyRuntimeIR`, `list`), or a `modules` question of the closure (`none`: every
@@ -145,10 +163,132 @@ def NsVisibility.tag : NsVisibility → UInt8
 def NsVisibility.ofTag? : UInt8 → Option NsVisibility
   | 1 => some .private | 2 => some .public | _ => none
 
+/-! The key of an `index` question (C1 row 8, S5a): names, the extension and then the names its key words hold;
+words, the table, the mode (`IndexMode`) and the mode's words. Here only the words' shape; the keys themselves are
+`Lean.ModuleUsage.Index`'s. -/
+
+/-- What an `index` question reads, its second word: one strict retrieval (`getMatchCore`), one unification retrieval
+(`getUnify`), whether the root has a bucket (`mayMatchPrefix`), the facts of a name, the theorems under a grind
+symbol, or a root bucket's values (`getMatchLiberal`). -/
+inductive IndexMode where
+  | «match» | unify | probe | name | symbol | bucket
+  deriving BEq, Hashable, Inhabited, Repr
+
+def IndexMode.tag : IndexMode → UInt64
+  | .match => 0 | .unify => 1 | .probe => 2 | .name => 3 | .symbol => 4 | .bucket => 5
+
+def IndexMode.ofTag? : UInt64 → Option IndexMode
+  | 0 => some .match | 1 => some .unify | 2 => some .probe | 3 => some .name | 4 => some .symbol | 5 => some .bucket
+  | _ => none
+
+def IndexMode.label : IndexMode → String
+  | .match => "match" | .unify => "unify" | .probe => "probe" | .name => "name" | .symbol => "symbol"
+  | .bucket => "bucket"
+
+/-! One discrimination-tree key as one word: `tag ||| field << 8 ||| extra << 32`. Tags: `1` `*`, `2` other, `3`
+arrow, `4` const, `5` fvar (no name: no imported entry has an fvar key), `6` nat literal, `7` string literal, `8`
+projection; `field` the constructor's argument count (const, fvar, projection), `extra` a projection's field index.
+Const and projection keys hold their name, a nat literal `.num .anonymous n`, a string literal `.str .anonymous s`.
+The word `0` marks a position the retrieval never keyed, which has no children. -/
+namespace IndexKeyWord
+def unknown : UInt64 := 0
+@[inline] def tag (w : UInt64) : UInt64 := w &&& 0xff
+@[inline] def field (w : UInt64) : Nat := ((w >>> 8) &&& 0xffffff).toNat
+@[inline] def extra (w : UInt64) : Nat := (w >>> 32).toNat
+def holdsName (w : UInt64) : Bool := let t := tag w; t == 4 || t == 6 || t == 7 || t == 8
+/-- The children a key has in a key tree, as `Key.arity` counts them. -/
+def children (w : UInt64) : Nat :=
+  match tag w with
+  | 3 => 1
+  | 4 | 5 => field w
+  | 8 => 1 + field w
+  | _ => 0
+def known (w : UInt64) : Bool := 1 ≤ tag w && tag w ≤ 8
+/-- Whether `w` is a key word C1 allows: a known tag, no field or extra bits a tag does not use. -/
+def wellFormed (w : UInt64) : Bool :=
+  match tag w with
+  | 1 | 2 | 3 | 6 | 7 => w >>> 8 == 0
+  | 4 | 5 => w >>> 32 == 0
+  | 8 => true
+  | _ => false
+end IndexKeyWord
+
+/-- The end of the key tree that starts at word `wi` and name `ni`: preorder, each position one word, a known key
+followed by its `children` subtrees in the order the retrieval pops them (the last of `getKeyArgs`'s children first);
+the word and name index after it. -/
+partial def indexKeyTreeEnd (words : Array UInt64) (names : Array Name) (wi ni : Nat) : Except String (Nat × Nat) := do
+  let some w := words[wi]? | throw "the key tree ends early"
+  if w == IndexKeyWord.unknown then return (wi + 1, ni)
+  unless IndexKeyWord.wellFormed w do throw s!"unknown key word {w}"
+  let ni ← if IndexKeyWord.holdsName w then
+      if ni < names.size then pure (ni + 1) else throw "the key tree lacks a name"
+    else pure ni
+  let mut pos := (wi + 1, ni)
+  for _ in [0:IndexKeyWord.children w] do
+    pos ← indexKeyTreeEnd words names pos.1 pos.2
+  return pos
+
+/-- Why an `index` question's key is not one C1 allows, if it is not. -/
+def indexKeyMalformed? (names : Array Name) (words : Array UInt64) : Option String := Id.run do
+  if words.size < 2 then return some s!"an index question has {words.size} words, fewer than 2"
+  if words[0]! > 1 then return some s!"an index question's table is {words[0]!}"
+  let some mode := IndexMode.ofTag? words[1]! | return some s!"an index question's mode is {words[1]!}"
+  match mode with
+  | .match | .unify =>
+    match indexKeyTreeEnd words names 2 1 with
+    | .error e => return some s!"an index {mode.label} question's key tree: {e}"
+    | .ok (wi, ni) =>
+      if wi != words.size || ni != names.size then
+        return some s!"an index {mode.label} question holds more than its key tree"
+      if words[2]! == IndexKeyWord.unknown then return some s!"an index {mode.label} question's root is unknown"
+      return none
+  | .probe | .bucket =>
+    let w := words[2]?.getD IndexKeyWord.unknown
+    if words.size != 3 || !IndexKeyWord.wellFormed w then
+      return some s!"an index {mode.label} question holds not one key word"
+    if names.size != (if IndexKeyWord.holdsName w then 2 else 1) then
+      return some s!"an index {mode.label} question has {names.size} names"
+    return none
+  | .name | .symbol =>
+    if names.size != 2 || words.size != 2 then
+      return some s!"an index {mode.label} question has {names.size} names and {words.size} words, not 2 and 2"
+    return none
+
+/-- A key word for people: `*`, `◾`, `∀`, `Name/n`, `fvar/n`, a literal, `S.i/n`, or `?` for an unknown position. -/
+def indexKeyWordText (w : UInt64) (n? : Option Name) : String :=
+  let n := match n? with | some x => x.toString | none => "?"
+  match IndexKeyWord.tag w with
+  | 0 => "?" | 1 => "*" | 2 => "◾" | 3 => "∀"
+  | 4 => s!"{n}/{IndexKeyWord.field w}"
+  | 5 => s!"fvar/{IndexKeyWord.field w}"
+  | 6 => match n? with | some (.num _ k) => toString k | _ => n
+  | 7 => match n? with | some (.str _ s) => s.quote | _ => n
+  | 8 => s!"{n}.{IndexKeyWord.extra w}/{IndexKeyWord.field w}"
+  | t => s!"key{t}"
+
+/-- The key tree at word `wi` and name `ni` for people: a key, then its children in brackets (`getKeyArgs`'s order). -/
+partial def indexKeyTreeText (words : Array UInt64) (names : Array Name) (wi ni : Nat) : String × Nat × Nat :=
+  let w := words[wi]?.getD IndexKeyWord.unknown
+  if w == IndexKeyWord.unknown then ("?", wi + 1, ni) else
+  let (n?, ni) := if IndexKeyWord.holdsName w then (names[ni]?, ni + 1) else (none, ni)
+  let head := indexKeyWordText w n?
+  let k := IndexKeyWord.children w
+  if k == 0 then (head, wi + 1, ni) else Id.run do
+    let mut pos := (wi + 1, ni)
+    let mut kids : Array String := #[]
+    for _ in [0:k] do
+      let (t, wi', ni') := indexKeyTreeText words names pos.1 pos.2
+      kids := kids.push t
+      pos := (wi', ni')
+    return (s!"{head} [{", ".intercalate kids.reverse.toList}]", pos.1, pos.2)
+
+/-- The table word for people: `pre`/`post` (simp sets, simprocs), else its number. -/
+def indexTableText (t : UInt64) : String := if t == 0 then "pre" else if t == 1 then "post" else toString t
+
 /-- A question: what was asked of the imports, and through which accessor (R6). `names` and `words` are the key, as
-`QKind.keyNames` says: an `index` key is its extension and the query's words (tree, kind, key codes), a `spec` key is
-the specialization key's digest as two words (`hi`, `lo`). A `moduleOrder` key names two distinct modules in
-`Name.quickLt` order. A read through two selectors is two questions. -/
+`QKind.keyNamesOk` says: an `index` key is its extension and its keys' names, and words (table, mode, the mode's
+words; `indexKeyMalformed?`), a `spec` key is the specialization key's digest as two words (`hi`, `lo`). A
+`moduleOrder` key names two distinct modules in `Name.quickLt` order. A read through two selectors is two questions. -/
 structure Question where
   kind : QKind
   names : Array Name := #[]
@@ -179,6 +319,14 @@ instance : Ord Question := ⟨Question.cmp⟩
 is not the kind's default (`QKind.defaultSelector`), such as `resolve Demo.helper` or `const Nat.add exact
 @publicConst`. -/
 def Question.render (q : Question) : String :=
+  if q.kind == .index && q.names.size ≥ 1 && q.words.size ≥ 2 then
+    let modeText := ((IndexMode.ofTag? q.words[1]!).map (·.label)).getD (toString q.words[1]!)
+    let body := match IndexMode.ofTag? q.words[1]! with
+      | some .name | some .symbol => match q.names[1]? with | some x => x.toString | none => "?"
+      | some .probe | some .bucket => indexKeyWordText (q.words[2]?.getD 0) q.names[1]?
+      | _ => (indexKeyTreeText q.words q.names 2 1).1
+    s!"index {q.names[0]!} {indexTableText q.words[0]!} {modeText} {body}"
+  else
   let s := q.names.foldl (fun s n => s ++ " " ++ n.toString) q.kind.label
   let s := q.words.foldl (fun s w => s ++ " " ++ toString w) s
   let s := if q.field == .none then s else s ++ " " ++ q.field.label
@@ -188,7 +336,7 @@ instance : ToString Question := ⟨Question.render⟩
 
 /-- Why `q` is no question C1 allows, if it is not: its key's shape, or a field its kind does not ask. -/
 def Question.malformed? (q : Question) : Option String :=
-  if q.names.size != q.kind.keyNames then
+  if !q.kind.keyNamesOk q.names.size then
     some s!"a {q.kind.label} question has {q.names.size} names, not {q.kind.keyNames}"
   else if q.kind == .spec && q.words.size != 2 then
     some s!"a spec question has {q.words.size} words, not 2"
@@ -198,6 +346,9 @@ def Question.malformed? (q : Question) : Option String :=
     some s!"a {q.kind.label} question has field {if q.field == .none then "none" else q.field.label}"
   else if q.kind == .moduleOrder && !Name.quickLt q.names[0]! q.names[1]! then
     some "a moduleOrder question's modules are not two in Name.quickLt order"
+  else if q.kind == .index && q.selector != .loaded then
+    some s!"an index question has selector {q.selector.label}"
+  else if q.kind == .index then indexKeyMalformed? q.names q.words
   else if q.kind.ofClosure != (q.selector == .closure) then
     some s!"a {q.kind.label} question has selector {q.selector.label}"
   else none
@@ -240,6 +391,13 @@ namespace Answer
 
 /-- A Boolean answer: `Digest.absent` for `false` (nothing qualifies, R1). -/
 def ofBool (b : Bool) : Digest := if b then tagged "true" id else .absent
+
+/-- An `index` answer of mode `match`, `unify`, `bucket` or `symbol` (C1 row 8): the entry digests of the values the
+read returned, in its order; `Digest.absent` when it returned none (R1); the unvouched marker when a digest is (R7). -/
+def indexValues (ds : Array Digest) : Digest :=
+  if ds.isEmpty then .absent
+  else if ds.any (· == unvouchedDigest) then unvouchedDigest
+  else tagged "index" (·.varray ds Enc.digest)
 
 /-- The visibility of a namespace (C1 row 3). -/
 def visibility : NsVisibility → Digest
@@ -487,16 +645,16 @@ def Enc.questionKey (e : Enc) (ids : Std.HashMap Name Nat) (q : Question) : Enc 
 `size` names. The caller checks the rest of what C1 allows (`Question.malformed?`) once the names are known. -/
 def Dec.questionIds (size : Nat) : Dec (QKind × Array Nat × Array UInt64 × Selector × Field) := do
   let t ← Dec.u8
-  let some kind := QKind.ofTag? t | throw s!"unknown question kind {t}"
+  let some kind := QKind.ofTag? t | throw (unknownItemError s!"unknown question tag {t}")
   let n ← Dec.uvar
-  unless n == kind.keyNames do throw s!"a {kind.label} question has {n} names, not {kind.keyNames}"
+  unless kind.keyNamesOk n do throw s!"a {kind.label} question has {n} names, not {kind.keyNames}"
   let mut names := #[]
   for _ in [0:n] do names := names.push (← Dec.nameId size)
   let words ← Dec.words
   let s ← Dec.u8
-  let some selector := Selector.ofTag? s | throw s!"unknown selector {s}"
+  let some selector := Selector.ofTag? s | throw (unknownItemError s!"unknown selector {s}")
   let f ← Dec.u8
-  let some field := Field.ofTag? f | throw s!"unknown field {f}"
+  let some field := Field.ofTag? f | throw (unknownItemError s!"unknown field {f}")
   return (kind, names, words, selector, field)
 
 end Lean.ModuleUsage

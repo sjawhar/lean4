@@ -1,0 +1,3 @@
+match: full 600 (501 with two or more values), masked ok 981, masked refused 1419, values 1950; closure tree agrees 1026, both refused 774, values 2753; root * refused 0
+unify: full 569 (478 with two or more values), masked ok 881, masked refused 1395, values 2016; closure tree agrees 940, both refused 758, values 2847; root * refused 65
+simp name facts: 3600 checked, all equal; control without the cascade differs in 22

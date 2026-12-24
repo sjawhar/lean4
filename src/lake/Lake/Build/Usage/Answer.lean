@@ -10,6 +10,7 @@ public import Lean.Util.ModuleUsage.Contrib
 public import Lean.Util.ModuleUsage.Trace
 public import Lake.Build.Usage.Closure
 public import Lake.Build.Usage.Store
+public import Lake.Build.Usage.Kinds.Index
 import Init.Data.Array.QSort.Basic
 
 /-!
@@ -109,6 +110,7 @@ declarers in loaded views, so that `closureLoads` looks only at names that two r
 -/
 def Memo.indexClosure (m : Memo) (c : Closure) : BaseIO Unit := do
   for cm in c.modules do
+    m.indexIndexRows cm
     let contrib := cm.loaded.contrib
     m.indexItems cm (itemsKey cm.loadedView cm.isExported) (contrib.items cm.loadedView cm.isExported) true
     if let some v := cm.viewFor .publicConst then
@@ -138,12 +140,16 @@ public structure Answerer where
   answers : IO.Ref (Std.HashMap Question Answer)
   /-- The closure's `Closure.outside?`, which every answer mixes. -/
   outside? : Option Digest
+  /-- What `index` questions read (`IndexAnswerer`). -/
+  index : IndexAnswerer
 
-/-- The answerer of closure `c`, whose toolchain's manifest lists the exact SHA-256 `exact?` of each file. -/
-public def Answerer.ofClosure (c : Closure) (githash : String) (memo : Memo) (exact? : String → Option String) :
-    BaseIO Answerer := do
+/-- The answerer of closure `c`, whose toolchain's manifest lists the exact SHA-256 `exact?` of each file and whose
+builtin roots are `roots` (`Memo.builtinRootsAt`; without them every `index` probe is unanswered). -/
+public def Answerer.ofClosure (c : Closure) (githash : String) (memo : Memo) (exact? : String → Option String)
+    (roots : Except String BuiltinRoots := .error "no builtin roots were read") : BaseIO Answerer := do
   memo.indexClosure c
-  return {closure := c, githash, memo, answers := ← IO.mkRef {}, outside? := c.outside? exact?}
+  let index ← IndexAnswerer.ofClosure c (← memo.indexRows.get) roots
+  return {closure := c, githash, memo, answers := ← IO.mkRef {}, outside? := c.outside? exact?, index}
 
 /-- The holders of an item under `q` in this closure, each through the view `q`'s selector chooses, in import order. -/
 def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Digest)) := do
@@ -195,6 +201,10 @@ def Answerer.text (a : Answerer) (q : Question) (d : Digest) (provider? : Option
 def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
   let (digest, provider?) ← match q.kind with
     | .closureLoads => pure (← a.closureLoads, none)
+    | .index =>
+      match a.index.compute q with
+      | .ok r => pure r
+      | .error e => return Answer.unanswered e
     | .toolchainInfo => pure (Lean.ModuleUsage.Answer.toolchainInfo a.githash, none)
     | kind =>
       if kind.ofClosure then

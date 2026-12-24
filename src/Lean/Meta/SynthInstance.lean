@@ -211,6 +211,8 @@ instance : Inhabited (SynthM α) where
     Array InstanceEntry :=
   if h : i < cs.size then
     let cs' := match cs[i].globalName? with
+      -- usage precision: exact
+      -- usage selector: loaded
       | some n => noteTreeReturned tree n cs
       | none => cs
     noteInstancesReturned tree (i + 1) cs'
@@ -245,7 +247,7 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
       -- usage precision: exact
       -- usage selector: loaded
       let env := noteUsageInstance className (← getEnv)
-      -- usage precision: coarsePending(index, S5a)
+      -- usage precision: exact
       -- usage selector: loaded
       let env := noteTreeKeyed instanceExtension.ext.name env
       -- usage precision: exact
@@ -301,7 +303,7 @@ def _root_.Lean.Meta.getGlobalInstancesByKey (type : Expr) : MetaM (Array Instan
     -- usage precision: exact
     -- usage selector: loaded
     let env := noteUsageInstance className (← getEnv)
-    -- usage precision: coarsePending(index, S5a)
+    -- usage precision: exact
     -- usage selector: loaded
     let env := noteTreeKeyed instanceExtension.ext.name env
     -- usage precision: exact

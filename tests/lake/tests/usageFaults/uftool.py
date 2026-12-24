@@ -206,14 +206,14 @@ def cmd_misses(path):
 
 def cmd_selector_locals(dump, name):
     """Checks the local answers (C1 R4) of the `const NAME` questions in a trace as `qtrace.lean` prints it (one line per
-    command and question it asked: index, question, local answer): the first command that asked through `publicConst`
-    saw none, a later one saw the declaration's public view, and one that asked through `privateConst` (the default,
-    which the rendering leaves out) saw its private view, another digest."""
+    command and question it asked: index, question, local answer; a question no command asked, index `-`, has none): the
+    first command that asked through `publicConst` saw none, a later one saw the declaration's public view, and one that
+    asked through `privateConst` (the default, which the rendering leaves out) saw its private view, another digest."""
     try:
         lines = [l.split("\t") for l in open(dump, encoding="utf-8").read().splitlines() if l.strip()]
     except OSError as e:
         unknown(f"cannot read {dump}: {e}")
-    asks = [(int(i), q, a) for i, q, a in lines if q.split(" ")[:2] == ["const", name]]
+    asks = [(int(i), q, a) for i, q, a in lines if i != "-" and q.split(" ")[:2] == ["const", name]]
     if not asks:
         unknown(f"{dump}: no command asked a const {name} question among its {len(lines)} lines")
     public = sorted((i, a) for i, q, a in asks if q.endswith(" @publicConst"))
@@ -230,6 +230,103 @@ def cmd_selector_locals(dump, name):
         sys.exit(1)
 
 
+class TraceReader:
+    """Reads the header of a `.qtrace` (C2) as `Enc` wrote it, up to its question table."""
+
+    def __init__(self, data):
+        self.d, self.i = data, 0
+
+    def take(self, n):
+        if self.i + n > len(self.d):
+            unknown(f"the trace ends at {len(self.d)} bytes, inside its header")
+        self.i += n
+        return self.d[self.i - n:self.i]
+
+    def u8(self):
+        return self.take(1)[0]
+
+    def u64(self):
+        return int.from_bytes(self.take(8), "little")
+
+    def uvar(self):
+        v = 0
+        for k in range(10):
+            b = self.u8()
+            v |= (b & 0x7f) << (7 * k)
+            if b < 0x80:
+                return v
+        unknown("a varint of the trace's header is 2^64 or more")
+
+    def string(self):
+        return self.take(self.u64())
+
+    def name(self):
+        for _ in range(int(self.string())):
+            tag = self.u8()
+            if tag not in (1, 2):
+                unknown(f"unknown name component tag {tag} at offset {self.i - 1}")
+            self.string()
+
+    def table_start(self):
+        """The offset of the question table's first byte, the first question's kind tag; and the question count."""
+        if self.take(4) != b"QTRC":
+            unknown("not a .qtrace: wrong magic")
+        self.uvar()
+        count = self.uvar()
+        self.take(32)
+        self.name()
+        self.take(self.uvar())
+        self.string()
+        if self.u8() == 1:
+            self.take(self.uvar())
+        for _ in range(self.uvar()):
+            self.u8()
+            self.string()
+        for _ in range(self.uvar()):
+            self.name()
+        for _ in range(self.uvar()):
+            self.name()
+        return self.i, count
+
+
+def cmd_retag_trace(store, module, tag):
+    """Sets the kind tag of the first question of the trace of every entry of `module` to `tag`, and stores the result
+    as a store would have written it: the trace blob under its new SHA-256, the entry naming it under its new SHA-256,
+    and each index of the identity naming that entry instead of the old one. Only the question's kind is then wrong."""
+    found, all_blobs = entries_of(store, module)
+    cas = os.path.join(store, "cas")
+    for name, e in found:
+        old = e["trace"]
+        path = all_blobs.get(old)
+        if path is None:
+            unknown(f"entry {name} of {module} names trace {old}, which is not among the store's blobs")
+        data = bytearray(open(path, "rb").read())
+        at, count = TraceReader(bytes(data)).table_start()
+        if count == 0:
+            unknown(f"trace {old} of entry {name} asks no question, so no kind tag to change")
+        data[at] = int(tag)
+        new = hashlib.sha256(data).hexdigest()
+        open(os.path.join(cas, new), "wb").write(data)
+        entry = open(all_blobs[name], "rb").read()
+        if entry.count(old.encode()) != 1:
+            unknown(f"entry {name} names trace {old} {entry.count(old.encode())} times, not once")
+        entry = entry.replace(old.encode(), new.encode())
+        new_name = hashlib.sha256(entry).hexdigest()
+        open(os.path.join(cas, new_name), "wb").write(entry)
+        idx = os.path.join(store, "idx")
+        renamed = 0
+        for f in sorted(os.listdir(idx)) if os.path.isdir(idx) else []:
+            p = os.path.join(idx, f)
+            text = open(p, encoding="utf-8").read()
+            if name in text:
+                open(p, "w", encoding="utf-8").write(text.replace(name, new_name))
+                renamed += 1
+        if renamed == 0:
+            unknown(f"no index of {store}/idx names entry {name}")
+        print(f"trace {old} of entry {name} ({module}): question 0's kind tag at offset {at} set to {tag}; "
+              f"trace {new}, entry {new_name}, {renamed} index(es) renamed")
+
+
 def main(argv):
     cmds = {
         "decisions": (cmd_decisions, 1),
@@ -239,6 +336,7 @@ def main(argv):
         "entries": (cmd_entries, 2),
         "trunc-trace": (cmd_trunc_trace, 2),
         "edit-contrib": (cmd_edit_contrib, 4),
+        "retag-trace": (cmd_retag_trace, 3),
         "mask-identity": (cmd_mask_identity, 3),
         "misses": (cmd_misses, 1),
         "selector-locals": (cmd_selector_locals, 2),

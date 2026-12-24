@@ -185,7 +185,7 @@ private def Trace.decodeM : Dec Trace := do
   let mut flags : Array (TraceFlag × String) := #[]
   for _ in [0:(← Dec.uvar)] do
     let t ← Dec.u8
-    let some f := TraceFlag.ofTag? t | throw s!"unknown trace flag {t}"
+    let some f := TraceFlag.ofTag? t | throw (unknownItemError s!"unknown trace flag {t}")
     let s ← Dec.str
     if let some (pf, ps) := flags.back? then
       unless pf.tag < f.tag || (pf.tag == f.tag && ps < s) do throw "the flags are not in order, or one is twice"
@@ -201,7 +201,9 @@ private def Trace.decodeM : Dec Trace := do
   let mut prev? : Option (QKind × Array Nat × Array UInt64 × Selector × Field) := none
   let mut questions : Array (Question × Digest) := #[]
   for i in [0:count] do
-    let q ← tryCatch (Dec.questionIds names.size) fun e => throw s!"question {i} of {count}: {e}"
+    -- an unknown item stays the whole error (`unknownItem?`), so that a reader can refuse the record naming it
+    let q ← tryCatch (Dec.questionIds names.size) fun e =>
+      throw (if (unknownItem? e).isSome then e else s!"question {i} of {count}: {e}")
     let a ← Dec.digest
     if let some p := prev? then
       match cmpQuestionIds p q with

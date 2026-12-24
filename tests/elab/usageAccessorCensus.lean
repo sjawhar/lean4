@@ -9,7 +9,9 @@ string literals are not call sites, nor are the recorders' own definitions. -/
 open Lean ModuleUsage
 
 /-- Each recorder, with the kinds of read it records (`Lean.AttributedRead.kind`): `noteFoundIn` and `noteResolvedIn`
-record the kind of the view they are given, or their unknown-view kind. -/
+record the kind of the view they are given, or their unknown-view kind. S5a's index recorders (the tree hooks, names
+and symbols, `Lean.usageTreeQueries`) record no attributed read: their rows become `index` questions, asked through the
+loaded view as a read by key (24) is. -/
 def recorders : Array (String × Array UInt8) := #[
   ("noteFound", #[1]), ("noteFoundIn", #[18, 19, 1]), ("noteFoundPrivate", #[19]), ("noteFoundProvider", #[20]),
   ("noteResolved", #[2]), ("noteResolvedIn", #[21, 22, 2]), ("noteUsageDecl", #[3]), ("noteUsageModule", #[4]),
@@ -17,7 +19,9 @@ def recorders : Array (String × Array UInt8) := #[
   ("noteFoundAll", #[10]), ("noteAllResolved", #[11]), ("noteModuleMember", #[12]), ("noteModuleList", #[13]),
   ("noteModuleIdx", #[14]), ("noteModuleOrder", #[15]), ("noteToolchainInfo", #[16]), ("getGithash", #[16]),
   ("noteModulesUnderAnyRuntimeIR", #[17]), ("noteImportAllModules", #[23]), ("noteTreeKeyed", #[24]),
-  ("noteTreeWhole", #[6]), ("noteModulesUnderList", #[25])]
+  ("noteTreeWhole", #[6]), ("noteModulesUnderList", #[25]),
+  ("noteTreeRoot", #[24]), ("noteTreeKey", #[24]), ("noteTreeSkip", #[24]), ("noteTreeEnd", #[24]),
+  ("noteTreeBucket", #[24]), ("noteTreeReturned", #[24]), ("noteTreeName", #[24]), ("noteTreeSymbol", #[24])]
 
 def isIdentChar (c : Char) : Bool := c.isAlphanum || c == '_' || c == '.' || c == '\'' || c == '?' || c == '!'
 
@@ -76,7 +80,9 @@ def selectorNames (ks : Array UInt8) : Array String := ks.flatMap fun k => (sele
 /-- The recorders each slice of the plan adds beyond the base (C3's slice manifest), by slice. S1 adds none: the
 recorders above are its base. A slice that changes `lean` adds its recorders to `recorders`, its row here, and its
 `builtin_initialize registerUsageSlice` line. -/
-def sliceRecorders : Array (Name × Array String) := #[]
+def sliceRecorders : Array (Name × Array String) := #[
+  (`S5a, #["noteTreeRoot", "noteTreeKey", "noteTreeSkip", "noteTreeEnd", "noteTreeBucket", "noteTreeReturned",
+    "noteTreeName", "noteTreeSymbol"])]
 
 /-- The registry's issues: a registered slice with no row in `table`, a registered slice one of whose recorders has no
 call site in the source (`called`), and an unregistered slice one of whose recorders has one. -/

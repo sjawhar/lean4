@@ -3,7 +3,8 @@ import Lean.Util.ModuleUsage.Trace
 /-!
 `lean --run qtrace.lean FILE`: the question trace FILE (`.qtrace`) as the fault suite reads it, decoded by the
 toolchain's own codec: one line per command and question it asked, tab-separated: the command's index, the question
-(`Question.render`) and the command's local answer (C1 R4, `absent` when the command's local part is absent). The
+(`Question.render`) and the command's local answer (C1 R4, `absent` when the command's local part is absent); then one
+line per question asked outside any command (at import, say), with `-` for the index and the local answer. The
 decoder refuses a question id outside the question table.
 -/
 
@@ -14,6 +15,8 @@ def printTrace (t : Trace) : IO Unit := do
     for id in c.questions do
       let loc? := (c.localAnswers.find? (·.1 == id)).map (·.2.hex)
       IO.println s!"{c.idx}\t{t.questions[id]!.1.render}\t{loc?.getD "absent"}"
+  for id in t.unattributed do
+    IO.println s!"-\t{t.questions[id]!.1.render}\t-"
 
 def main : List String → IO UInt32
   | [file] => do

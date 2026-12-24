@@ -19,6 +19,7 @@ import Lean.Compiler.IR.CompilerM
 import Lean.CoreM
 import Lean.Util.ToolchainDigest
 import Lean.Util.ModuleUsage.TreeRegistry
+import all Lean.Util.ModuleUsage.IndexWriter  -- for the `index` answers over the imported state (`IndexWriter.part`)
 public section
 
 /-!
@@ -56,6 +57,10 @@ structure ReadSnapshot where
   /-- The whole reads of indexed extensions that a running simp set's accessors made, each `(command, tag)`
   (`Lean.usageTreeWholeReads`). -/
   treeWholeReads : Array (UInt64 × UInt64)
+  /-- The index recorder's rows (`Lean.usageTreeQueries`). -/
+  treeRows : Array (Array UInt64 × Array Name)
+  /-- Whether the index recorder kept every row (`Lean.usageTreeComplete`). -/
+  treeComplete : Bool
 
 /-- Takes the reads recorded so far. -/
 def ReadSnapshot.take : BaseIO ReadSnapshot := do
@@ -63,7 +68,8 @@ def ReadSnapshot.take : BaseIO ReadSnapshot := do
     reads := ← attributedReads, interpreted := ← usedNames, specLookups := ← lookedUpSpecKeys
     extraModUses := (← extraModUsesByChecks).toArray, compilerCode := ← compilerCodeSeen
     compileHints := ← Lean.compileHints, heartbeatsExhausted := ← Core.heartbeatExhausted
-    githashReadUnhooked := Lean.githashReadUnhooked (), treeWholeReads := ← usageTreeWholeReads }
+    githashReadUnhooked := Lean.githashReadUnhooked (), treeWholeReads := ← usageTreeWholeReads
+    treeRows := ← usageTreeQueries, treeComplete := ← usageTreeComplete }
 
 /-- What `writeTrace` takes beside the environment and the reads. -/
 structure TraceInputs where
@@ -128,11 +134,11 @@ def selectorsOf : UInt8 → Array Selector
   | 3 | 5 | 7 | 8 => #[.loaded]
   | _ => #[.closure]
 
-/-- The questions of a read by key of the indexed extension `extName` (`noteTreeKeyed`, read kind 24), until S5a asks
-`index` questions of the reader's recorded queries (C1 row 8): the extension's `whole` questions, those a public
-getter's read gives (`whole`), unless its readers by key also record the classes they looked up
-(`IndexedExtension.classReads`, the instance table), whose `inst` questions then stand for the read. An extension
-registered twice or not at all (`indexedExtensions`) is read whole. -/
+/-- The questions of a read by key of the indexed extension `extName` (`noteTreeKeyed`, read kind 24) that falls back
+(`IndexWriter.part`; a read that stands asks its `index` questions and reaches no `questionsOf`): the extension's
+`whole` questions, those a public getter's read gives (`whole`), unless its readers by key also record the classes they
+looked up (`IndexedExtension.classReads`, the instance table), whose `inst` questions then stand for the read. An
+extension registered twice or not at all (`indexedExtensions`) is read whole. -/
 private def treeKeyedQuestions (indexed : Std.HashMap Name (Option IndexedExtension)) (extName : Name)
     (whole : Asked → Asked) (acc : Asked) : Asked :=
   match indexed[extName]? with
@@ -587,8 +593,29 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let mut exts : NameMap ExtInfo := {}
   for x in (← persistentEnvExtensionsRef.get) do exts := exts.insert x.name { ext := x }
   let indexed ← indexedExtensions
-  let mut asked : Asked := {}
-  for r in snap.reads do asked := questionsOf env exts indexed r asked
+  -- the `index` part (S5a): the recorder's rows as questions, and which reads by key stand for theirs
+  let iw ← IndexWriter.new indexed fun n => (exts.find? n).map (·.ext)
+  let mut keyed : Std.HashMap UInt64 (Array Name) := {}
+  let mut found : Array (UInt64 × Name) := #[]
+  for r in snap.reads do
+    if r.kind == 24 then keyed := keyed.alter r.cmd fun es? => some ((es?.getD #[]).push r.a)
+    else if r.kind == 1 || r.kind == 18 || r.kind == 19 || r.kind == 20 then found := found.push (r.cmd, r.a)
+  let isToolchain (n : Name) : Bool := match env.getModuleIdxFor? n with
+    | some i => inputs.toolchainModules.contains i.module
+    | none => false
+  let ip := iw.part snap.treeRows keyed found ((inputs.cmdEnvs[0]?).getD env) env isToolchain snap.treeComplete
+    (← libraryObserver)
+  -- a read by key stands for its `index` questions unless it falls back; the instance table's class reads are its
+  -- fallback, asked only for a command whose read of it falls back
+  let stands (cmd : UInt64) (ext : Name) : Bool :=
+    ((keyed[cmd]?).any (·.contains ext)) && iw.targets.contains ext && !ip.fallback.contains (cmd, ext)
+  let classReaders := indexed.fold (init := #[]) fun acc n ix? =>
+    match ix? with | some ix => if ix.classReads then acc.push n else acc | none => acc
+  let mut asked : Asked := { questions := ip.questions, io := ip.io }
+  for r in snap.reads do
+    if r.kind == 24 && stands r.cmd r.a then continue
+    if r.kind == 7 && classReaders.any (stands r.cmd ·) then continue
+    asked := questionsOf env exts indexed r asked
   -- a running simp set's accessor's whole read names its extension by tag, a hash of the name: each extension with
   -- that tag is asked, so that all must hold
   let byTag : Std.HashMap UInt64 (Array Name) := indexed.fold (init := {}) fun m n _ =>
@@ -690,7 +717,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     | .error e => io := io.push s!"no toolchain manifest: {e}"
   let mut table : Array (Question × Digest) := #[]
   for q in questions do
-    let (d, qio) := c.answer q inputs.githash specs
+    let (d, qio) := if q.kind == .index then ((ip.answers[q]?).getD .absent, #[]) else c.answer q inputs.githash specs
     io := io ++ qio
     table := table.push (q, Answer.mixOutside d outside?)
   let ids : Std.HashMap Question Nat := questions.zipIdx.foldl (fun m (q, i) => m.insert q i) {}
@@ -705,7 +732,10 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     let mut locals : Array (Nat × Digest) := #[]
     if let some cmdEnv := inputs.cmdEnvs[cmd.idx]? then
       for i in qs do
-        if let some d ← localPart env cmdEnv cmd.idx questions[i]! entriesCache exts then
+        let q := questions[i]!
+        let d? ← if q.kind == .index then pure ((iw.answer cmdEnv q).toOption.map (·.1))
+          else localPart env cmdEnv cmd.idx q entriesCache exts
+        if let some d := d? then
           if d != .absent then locals := locals.push (i, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
   let commandCount := cmds.size.toUInt64
@@ -746,6 +776,7 @@ private def reconstructedOf (exts : NameMap ExtInfo) (module : Name) (source bas
     views := #[OwnData.ofModuleData module .plain main ext?]
   let extNames := (parts ++ irParts).foldl (fun acc (d, _) => acc ++ d.entries.map (·.1)) #[]
   let c := Contrib.ofOwnData module header.isModule (!stx.raw[1].isNone) header.imports views extNames
+    (← IndexWriter.current)
   let mut outputs := #[]
   for ext in toolchainPartExts do
     if (← (part ext).pathExists) then outputs := outputs.push (ext, sha256 (← IO.FS.readBinFile (part ext)))

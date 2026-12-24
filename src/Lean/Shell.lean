@@ -20,6 +20,7 @@ import Lean.Util.ToolchainDigest
 import Lean.Util.RuntimeDigest
 import Lean.Util.UsageSlices
 import Lean.Util.ModuleUsage.Writer
+import Lean.Util.ModuleUsage.IndexWriter
 
 /-  Lean companion to  `shell.cpp` -/
 
@@ -148,6 +149,8 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "                         record their stamps in lib/lean/compiler-digest.verified"
   out.putStrLn    "      --runtime-digest   display the digest of the host files this process mapped at startup"
   out.putStrLn    "      --usage-slices     display the slices of the usage plan compiled into this binary (JSON array)"
+  out.putStrLn    "      --usage-builtin-roots  display the root keys the indexed extensions' initial tries hold (JSON),"
+  out.putStrLn    "                         as lib/lean/usage-builtin-roots.json lists them"
   out.putStrLn    "      --run <file>       call the 'main' definition in the given file with the remaining arguments"
   out.putStrLn    "  -o, --o=oname          create olean file"
   out.putStrLn    "  -i, --i=iname          create ilean file"
@@ -520,6 +523,14 @@ def ShellOptions.process (opts : ShellOptions)
   | 'k' => -- `--usage-slices`
     IO.println (← liftIO ModuleUsage.usageSlicesJson)
     throw 0
+  | '6' => -- `--usage-builtin-roots`
+    match ← liftIO do return (← ModuleUsage.builtinRootsNow.toBaseIO) with
+    | .ok r =>
+      IO.print r.render
+      throw 0
+    | .error e =>
+      eprint s!"error: no builtin roots: {e}\n"
+      throw 1
   | _ =>
     pure ()
   eprint "Unknown command line option\n"

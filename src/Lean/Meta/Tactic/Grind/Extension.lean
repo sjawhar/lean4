@@ -7,7 +7,9 @@ module
 prelude
 public import Lean.Meta.Tactic.Grind.Theorems
 public import Lean.Util.ModuleUsage.TreeRegistry
+public import Lean.Util.ModuleUsage.Index
 import Lean.Util.UsedByChecks
+import all Lean.Meta.Tactic.Grind.Theorems  -- for the fields the usage writer's facts read unrecorded
 public section
 namespace Lean.Meta.Grind
 
@@ -204,7 +206,7 @@ it keeps its precision (LINUX-2693). -/
 this module's toolchain mark (`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
 @[noinline, nospecialize]
 def mkExtension (name : Name := by exact decl_name%) : IO Extension := do
-  ModuleUsage.registerIndexedExtension { name }
+  ModuleUsage.registerIndexedExtension { name, family := 4 }
   -- every function the import runs is this helper's own, so it passes the mark and a workspace set keeps its
   -- precision (LINUX-2693)
   registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true }) (mark? := toolchainMark) {
@@ -232,5 +234,116 @@ abbrev ExtensionStateArray := Array ExtensionState
 
 def throwNotMarkedWithGrindAttribute (declName : Name) : CoreM α :=
   throwError "`{.ofConstName declName}` is not marked with the `[grind]` attribute"
+
+/-! Grind's part of the usage data's `index` questions (C1 row 8, C2 `index`; S5a): an exported entry's rows, the
+facts of a name (mode `name`) and the theorems under a symbol (mode `symbol`) a grind set holds, and the fold that
+rebuilds them from rows. The compile reads its imported state; Lake folds the closure's rows (`IndexState`) and reads
+the result with the same functions. A theorem's digest is that of the theorem as `Theorems.insert` stores it (its
+symbols but the first), which the compile digests from the state and the row writer from the entry. -/
+
+open ModuleUsage
+
+/-- The theorem as `Theorems.insert` stores it: its first symbol, the key it is filed under, dropped. -/
+def storedTheorem [TheoremLike α] (thm : α) : α :=
+  TheoremLike.setSymbols thm (TheoremLike.getSymbols thm).tail
+
+/-- The `index` rows of a global grind entry: a theorem's origin and first symbol (`48` E-matching, `49` injectivity,
+the object its digest covers being the stored theorem); a cases type with its eager bit; an extensionality theorem; a
+`funCC` function. A theorem with no constant first symbol, which `Theorems.insert` refuses, is opaque. -/
+def Entry.indexRows (e : Entry) : Array (UInt8 × Array Name × Array UInt64) :=
+  let thmRow (kind : UInt8) (origin : Origin) (syms : List HeadIndex) :=
+    match syms with
+    | .const s :: _ => #[(kind, #[origin.key, s], #[])]
+    | _ => #[(IndexRowKind.opaqueEntry, #[], #[])]
+  match e with
+  | .ematch thm => thmRow IndexRowKind.grindEMatch thm.origin thm.symbols
+  | .inj thm => thmRow IndexRowKind.grindInj thm.origin thm.symbols
+  | .cases n eager => #[(IndexRowKind.grindCases, #[n], #[if eager then 1 else 0])]
+  | .ext n => #[(IndexRowKind.grindExt, #[n], #[])]
+  | .funCC n => #[(IndexRowKind.grindFunCC, #[n], #[])]
+
+/-- A theorem row as a theorem of `IndexState`: filed under its first symbol, known by its origin; its digest is the
+row's. -/
+instance : TheoremLike IndexRow where
+  getSymbols r := match r.names[1]? with | some s => [.const s] | none => []
+  setSymbols r _ := r
+  getOrigin r := .decl (r.names[0]?.getD .anonymous)
+  getProof _ := default
+  getLevelParams _ := #[]
+
+/-- The facts of a theorem set for the origin `.decl n`: whether it holds one, whether it is erased, and the digests
+of the theorems it holds for it, in its order. Reads the fields, not the accessors, which record a name. -/
+def theoremFacts [TheoremLike α] (s : Theorems α) (n : Name) (dig : α → Digest) : Bool × Bool × Array Digest :=
+  let o := Origin.decl n
+  (s.origins.contains o, s.erased.contains o, ((s.omap.find? o).getD []).toArray.map dig)
+
+/-- The answer of an `index` name question from a grind set's facts of `n`: its cases entry, whether it is an
+extensionality theorem and a `funCC` function, and the E-matching and injectivity theorems' facts
+(`theoremFacts`); `Digest.absent` when every fact is false, none or empty (R1); the unvouched marker when a theorem
+digest is (R7). -/
+def indexNameFactsOf (cases : Option Bool) (ext funCC : Bool) (em inj : Bool × Bool × Array Digest) : Digest :=
+  let thms (f : Bool × Bool × Array Digest) := !f.1 && !f.2.1 && f.2.2.isEmpty
+  if cases.isNone && !ext && !funCC && thms em && thms inj then .absent
+  else if (em.2.2 ++ inj.2.2).any (· == unvouchedDigest) then unvouchedDigest
+  else Answer.tagged "grindFacts" fun e =>
+    let f (e : Enc) (x : Bool × Bool × Array Digest) := e.bool x.1 |>.bool x.2.1 |>.varray x.2.2 Enc.digest
+    f (f ((e.opt cases Enc.bool).bool ext |>.bool funCC) em) inj
+
+/-- The facts of `n` in a grind set (`indexNameFactsOf`), each theorem digested by `dig`. -/
+def ExtensionState.indexNameFacts (s : ExtensionState) (n : Name) (dig : EnvExtensionEntry → Digest) : Digest :=
+  indexNameFactsOf (s.casesTypes.casesMap.find? n) (s.extThms.contains n) (s.funCC.contains n)
+    (theoremFacts s.ematch n fun (t : EMatchTheorem) => dig (unsafe unsafeCast t))
+    (theoremFacts s.inj n fun (t : InjectiveTheorem) => dig (unsafe unsafeCast t))
+
+/-- The theorems a grind set files under symbol `sym` in table `table` (`0` E-matching, `1` injectivity), each
+digested by `dig`, in its order: the answer of an `index` symbol question (`Answer.indexValues`), with their origins'
+names. Reads the field, not `Theorems.retrieve?`, which records the symbol. -/
+def ExtensionState.indexSymbolFacts (s : ExtensionState) (table : UInt64) (sym : Name)
+    (dig : EnvExtensionEntry → Digest) : Digest × Array Name :=
+  let (ds, os) : Array Digest × Array Name :=
+    if table == 0 then
+      let ts := ((s.ematch.smap.find? sym).getD []).toArray
+      (ts.map fun (t : EMatchTheorem) => dig (unsafe unsafeCast t), ts.map (·.origin.key))
+    else
+      let ts := ((s.inj.smap.find? sym).getD []).toArray
+      (ts.map fun (t : InjectiveTheorem) => dig (unsafe unsafeCast t), ts.map (·.origin.key))
+  (Answer.indexValues ds, os)
+
+/-- Whether a grind set holds a theorem of origin `.decl n` in either table (the own check's). -/
+def ExtensionState.indexHolds (s : ExtensionState) (n : Name) : Bool :=
+  s.ematch.origins.contains (.decl n) || s.inj.origins.contains (.decl n)
+
+/-- A grind set rebuilt from rows (Lake): the import's fold, theorems as their rows. -/
+structure IndexState where
+  casesTypes : CasesTypes := {}
+  extThms : ExtTheorems := {}
+  funCC : NameSet := {}
+  ematch : Theorems IndexRow := {}
+  inj : Theorems IndexRow := {}
+  deriving Inhabited
+
+/-- The grind set the import builds from `rows`, in order (`ExtensionState.addEntry`'s steps, `Theorems.insert`). -/
+def IndexState.ofRows (rows : Array IndexRow) : Except String IndexState :=
+  rows.foldlM (init := {}) fun s r => do
+    let one : Except String Name := match r.names[0]? with
+      | some n => pure n
+      | none => throw s!"a grind row of kind {r.kind} holds no name"
+    if r.kind == IndexRowKind.grindCases then
+      let eager : Bool := r.words.getD 0 (0 : UInt64) == (1 : UInt64)
+      return { s with casesTypes := s.casesTypes.insert (← one) eager }
+    if r.kind == IndexRowKind.grindExt then return { s with extThms := s.extThms.insert (← one) }
+    if r.kind == IndexRowKind.grindFunCC then return { s with funCC := s.funCC.insert (← one) }
+    unless r.names.size == 2 do throw "a grind theorem row holds not its origin and first symbol"
+    if r.kind == IndexRowKind.grindEMatch then return { s with ematch := s.ematch.insert r }
+    if r.kind == IndexRowKind.grindInj then return { s with inj := s.inj.insert r }
+    throw s!"row kind {r.kind} is no grind row"
+
+def IndexState.nameFacts (s : IndexState) (n : Name) : Digest :=
+  indexNameFactsOf (s.casesTypes.casesMap.find? n) (s.extThms.contains n) (s.funCC.contains n)
+    (theoremFacts s.ematch n (·.digest)) (theoremFacts s.inj n (·.digest))
+
+def IndexState.symbolFacts (s : IndexState) (table : UInt64) (sym : Name) : Digest :=
+  let ts := if table == 0 then s.ematch else s.inj
+  Answer.indexValues (((ts.smap.find? sym).getD []).toArray.map (·.digest))
 
 end Lean.Meta.Grind

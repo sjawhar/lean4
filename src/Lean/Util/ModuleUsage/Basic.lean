@@ -384,11 +384,6 @@ def kernelModuleReadDigest (semantic : Digest) (theorems : Array (Name × Digest
   if theorems.isEmpty then semantic else
     (({} : Enc).digest semantic |>.array theorems fun e (n, d) => e.name n |>.digest d).finish
 
-/-- Closure observations propagate unvouched providers without changing the shape of their rows. -/
-def readClosureDigest (pairs : Array (Name × Digest)) : Digest :=
-  if pairs.any (·.2 == unvouchedDigest) then unvouchedDigest else
-    (({} : Enc).array pairs fun e (n, d) => e.name n |>.digest d).finish
-
 /-- What of a binder, besides its domain, an expression digest counts. -/
 inductive BinderMode where
   /-- Nothing: exactly what `Expr.eqv` compares. -/
