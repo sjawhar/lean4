@@ -1447,7 +1447,8 @@ static mutex g_attributed_mutex;
 enum attributed_kind : uint8_t {
     read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
     read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
-    read_module_order, read_toolchain_info, read_modules_under_ir
+    read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
+    read_found_provider
 };
 
 void note_attributed(uint8_t kind, object * a, object * b) {
@@ -1557,6 +1558,14 @@ static resolved_set * g_refused = new resolved_set();
 static std::atomic<uint8_t> * g_decl_keyed = new std::atomic<uint8_t>[g_ext_names_capacity]();
 MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_cmd);
 cached_names & get_seen_found() { return get_seen_found_cmd().get(); }
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_public_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_private_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_provider_cmd);
+/* The roots of the compile's imported-constants views (`Lean.noteConstViews`): a lookup through the public base's
+serves selector `publicConst`, through the private base's `privateConst` (R6). Set once, by the compile's import, and
+kept for the process, so that no other object can take either address. */
+static std::atomic<object *> g_public_consts{nullptr};
+static std::atomic<object *> g_private_consts{nullptr};
 struct digested_answers {
     ptr_cache yes, no;
 };
@@ -1757,22 +1766,50 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     }
     return x;
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
+/* Records a by-name read of `n`'s kernel data as attributed kind `kind` (`read_found`, or one with its selector), once
+per command and thread in `seen`. */
+static obj_res note_found_as(uint8_t kind, cached_names & seen, b_obj_arg n, obj_arg x) {
     // acquire: a thread that sees reads on also sees resolved-name recording on, which is switched on first.
     // Neither is switched off, so a name already in this thread's found set was noted as resolved when added.
     if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return x;
     hb_plant();
     compile_heap_keep(n);
     compile_heap_keep(x);
-    object * k = get_seen_found().insert_kept(n);
+    object * k = seen.insert_kept(n);
     if (!k) return x;
-    note_attributed(read_found, k, nullptr);
+    note_attributed(kind, k, nullptr);
     lean_usage_note_resolved(k, box(0));
     note_all(*g_found, k);
     return x;
 }
-extern "C" LEAN_EXPORT void lean_usage_record_found(b_obj_arg n) {
-    lean_usage_note_found(n, box(0));
+extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_found, get_seen_found(), n, x);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_found_private(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_found_private, get_seen_found_private_cmd().get(), n, x);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_found_provider(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_found_provider, get_seen_found_provider_cmd().get(), n, x);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_found_in(b_obj_arg root, b_obj_arg n, obj_arg x) {
+    if (root == g_public_consts.load(std::memory_order_acquire))
+        return note_found_as(read_found_public, get_seen_found_public_cmd().get(), n, x);
+    if (root == g_private_consts.load(std::memory_order_acquire))
+        return note_found_as(read_found_private, get_seen_found_private_cmd().get(), n, x);
+    return lean_usage_note_found(n, x);
+}
+/* `lean_usage_note_found_in` for native readers of an imported-constants view (`src/library/const_cache.cpp`). */
+extern "C" LEAN_EXPORT void lean_usage_record_found_in(b_obj_arg root, b_obj_arg n) {
+    lean_usage_note_found_in(root, n, box(0));
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_const_views(b_obj_arg priv, b_obj_arg pub) {
+    if (!atomic_load_explicit(&g_reads_on, memory_order_acquire)) return box(0);
+    object * none = nullptr;
+    if (!g_private_consts.compare_exchange_strong(none, priv, std::memory_order_acq_rel)) return box(0);
+    lean_mark_mt(priv); lean_inc(priv);
+    lean_mark_mt(pub); lean_inc(pub);
+    g_public_consts.store(pub, std::memory_order_release);
+    return box(0);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found_all(obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
@@ -1787,9 +1824,10 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, 
     hb_plant();
     compile_heap_keep(n);
     compile_heap_keep(x);
-    // Publish the immutable inventory to threads that predate the recording window.
+    // Publish the immutable inventory to threads that predate the recording window. A digested extension's imported
+    // state is the loaded data, whatever the exporting scope: selector `privateConst`.
     if (atomic_load_explicit(&g_digested_ready, memory_order_acquire) && is_digested(ext))
-        return lean_usage_note_found(n, x);
+        return lean_usage_note_found_private(n, x);
     note_pair(read_decl, get_seen_decls(), *g_decls, ext, n);
     return x;
 }

@@ -1274,11 +1274,11 @@ def declDigestedCompilerTables : Array Name := #[`Lean.Compiler.LCNF.baseExt, `L
   `Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt]
 
 /--
-`findExtEntry?`, recording only `declName` (`noteFound`), whatever `findAtSorted?` and `findInState?` read: for a table
-of `declDigestedCompilerTables` only, whose entries for `declName` that declaration's usage digest covers. A table no
-declaration digest covers, such as a workspace's own `DeclExt` or `SigExt`, is read with `findExtEntry?`, which records
-the module arrays and the state it reads: the public lookups `getDeclCore?` and `getSigCore?` (`PhaseExt.lean`) check
-the table's name first and call this only for a digested one (LINUX-2693).
+`findExtEntry?`, recording only `declName` (`noteFoundProvider`), whatever `findAtSorted?` and `findInState?` read: for
+a table of `declDigestedCompilerTables` only, whose entries for `declName` that declaration's usage digest covers. A
+table no declaration digest covers, such as a workspace's own `DeclExt` or `SigExt`, is read with `findExtEntry?`,
+which records the module arrays and the state it reads: the public lookups `getDeclCore?` and `getSigCore?`
+(`PhaseExt.lean`) check the table's name first and call this only for a digested one (LINUX-2693).
 
 A read through this records only `declName`. Only the usage writer, the recording functions of this file, and these
 precise readers, which `import all` this file, may call it: `getDigestedDeclCore?`, `getDigestedSigCore?`
@@ -1289,7 +1289,8 @@ fixed search by `declName` and a fixed digested table, but for the two `PhaseExt
 @[inline] private def findExtEntryByName? [Inhabited σ] (env : Environment) (ext : PersistentEnvExtension α β σ)
     (declName : Name) (findAtSorted? : Array α → Name → Option α')
     (findInState? : σ → Name → Option α') : Option α' :=
-  noteFound declName <|
+  -- usage selector: provider
+  noteFoundProvider declName <|
     (env.getModuleIdxFor? declName).bind (fun modIdx =>
       -- non-meta defs with leanir
       findAtSorted? (ext.getModuleIREntriesRaw env modIdx) declName <|>

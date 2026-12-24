@@ -468,8 +468,8 @@ partial def findEntryAux : ImportedNode α → Array Name → Nat → Option (α
 /-- Finds the value for `n` together with the index of the first module declaring it. -/
 def findEntry? (t : ImportedConsts α) (n : Name) : Option (α × Nat) :=
   let path := prefixesOf n
-  -- usage selector: publicConst, privateConst, provider
-  noteFound n (findEntryAux t.node path path.size)
+  -- usage selector: publicConst, privateConst
+  noteFoundIn t n (findEntryAux t.node path path.size)
 
 /--
 `findEntry?` for the constants view, memoized in a lock-free cache: the one owned by a `cached`
@@ -482,7 +482,7 @@ opaque findEntryCached? (t : @& ImportedConsts ConstantInfo) (n : @& Name) :
     Option (ConstantInfo × Nat)
 
 /--
-`findEntryCached?` without its record of a by-name read (`noteFound`).
+`findEntryCached?` without its record of a by-name read (`noteFoundIn`).
 
 A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: `Environment.getKernelDeclarersIfOther?`, which records the name
@@ -564,7 +564,7 @@ hold them; clearing merely reopens their slots.
 public opaque resetCache : IO Unit
 
 /--
-`find?` without its record of a by-name read (`noteFound`).
+`find?` without its record of a by-name read (`noteFoundIn`).
 
 A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: `find?`, and `finalizeImport`, whose view resolves the entries of a
@@ -576,8 +576,8 @@ def findRaw? (t : ImportedConsts α) (n : Name) : Option α :=
 
 @[noinline]
 public def find? (t : ImportedConsts α) (n : Name) : Option α :=
-  -- usage selector: publicConst, privateConst, provider
-  noteFound n (t.findRaw? n)
+  -- usage selector: publicConst, privateConst
+  noteFoundIn t n (t.findRaw? n)
 
 public def contains (t : ImportedConsts α) (n : Name) : Bool :=
   t.find? n |>.isSome

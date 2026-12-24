@@ -14,7 +14,7 @@ namespace Lean
 
 -- The recorders below that are new in this fork take any `Type u`, so that a generic function that wraps a value of
 -- its own type parameter in one keeps the universe parameters it has without them (`ImportedConsts.foldlM`'s `σ`).
-universe u
+universe u v
 
 /-!
 Process state the usage data reads (`runFrontend`, `ModuleUsage.writeUsage`). The references are private, and the
@@ -163,10 +163,48 @@ hooks make are recorded. Never switches it off. -/
 @[never_extract, extern "lean_usage_note_found"]
 def noteFoundNative {α : Type u} (n : @& Name) (x : α) : α := x
 
-/-- Marks a declaration's kernel data as read, independently of term uses. -/
+/-- Marks a declaration's kernel data as read, independently of term uses, through an accessor the recorder cannot
+name: the trace asks it under every selector that could have served it (R6). A reader that knows its accessor calls
+`noteFoundIn`, `noteFoundPrivate` or `noteFoundProvider` instead. -/
 @[inline, never_extract]
 def noteFound {α : Type u} (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteFoundNative n x
+
+@[never_extract, extern "lean_usage_note_const_views"]
+private def noteConstViewsNative {α : Type u} (priv pub : @& α) : BaseIO Unit := pure ()
+
+/-- Registers the roots of the compile's two imported-constants views, the private base's and the public base's
+(`finalizeImport`), so that a by-name read through either is recorded with its selector (`noteFoundIn`). Only the first
+registration while imported reads are recorded counts: that is the compile's own import. -/
+@[inline] def noteConstViews {α : Type u} (priv pub : @& α) : BaseIO Unit :=
+  unless Internal.isStage0 () do noteConstViewsNative priv pub
+
+@[never_extract, extern "lean_usage_note_found_in"]
+def noteFoundInNative {α : Type u} {β : Type v} (root : @& α) (n : @& Name) (x : β) : β := x
+
+/-- `noteFound` for a lookup of `n` in the imported-constants view `root`: the selector of the view it is
+(`noteConstViews`), `publicConst` for the public base's, `privateConst` for the private base's; under every selector
+when it is neither. -/
+@[inline, never_extract]
+def noteFoundIn {α : Type u} {β : Type v} (root : @& α) (n : @& Name) (x : β) : β :=
+  if Internal.isStage0 () then x else noteFoundInNative root n x
+
+@[never_extract, extern "lean_usage_note_found_private"]
+def noteFoundPrivateNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- `noteFound` for a read of `n`'s loaded data whatever the exporting scope, such as an extension's imported state
+keyed by declaration: selector `privateConst`. -/
+@[inline, never_extract]
+def noteFoundPrivate {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteFoundPrivateNative n x
+
+@[never_extract, extern "lean_usage_note_found_provider"]
+def noteFoundProviderNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- `noteFound` for a read of `n` through the module that provides it (`getModuleIdxFor?`): selector `provider`. -/
+@[inline, never_extract]
+def noteFoundProvider {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteFoundProviderNative n x
 
 @[never_extract, extern "lean_usage_note_found_all"]
 def noteFoundAllNative {α : Type u} (x : α) : α := x
@@ -393,7 +431,9 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 `noteUsageScope` (extension, namespace), 6 `noteUsageState` and `ModuleData.entries` (extension), 7 `noteUsageInstance`,
 8 `noteUsageHeaders` (one row per module), 9 a kernel unfolding (`lean_usage_note_body_read`), 10 `noteFoundAll`, 11
 `noteAllResolved`, 12 `noteModuleMember`, 13 `noteModuleList`, 14 `noteModuleIdx`, 15 `noteModuleOrder`, 16
-`noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix). An absent key is `Name.anonymous`. -/
+`noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
+19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`. An absent key is
+`Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8
