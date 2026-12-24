@@ -1,0 +1,86 @@
+Lean/Attributes.lean
+  noteUsageDecl [loaded]
+  noteUsageDecl [loaded]
+  noteUsageDecl [loaded]
+Lean/Class.lean
+  noteFoundPrivate [privateConst]
+  noteFoundPrivate [privateConst]
+  noteFoundPrivate [privateConst]
+Lean/Compiler/IR/CompilerM.lean
+  noteFoundProvider [provider]
+  noteFoundProvider [provider]
+Lean/Compiler/LCNF/Basic.lean
+  noteFoundProvider [provider]
+Lean/Compiler/MetaAttr.lean
+  noteFoundProvider [provider]
+Lean/ConstTrie.lean
+  noteFoundIn [publicConst, privateConst]
+  noteFoundIn [publicConst, privateConst]
+  noteResolvedIn [publicConst, privateConst]
+  noteFoundAll [publicConst, privateConst, provider]
+  noteFoundAll [publicConst, privateConst, provider]
+Lean/EnvExtension.lean
+  noteUsageDecl [loaded]
+  noteUsageDecl [loaded]
+  noteUsageDecl [loaded]
+  noteUsageDecl [loaded]
+  noteUsageDecl [loaded]
+  noteUsageDecl [loaded]
+Lean/Environment.lean
+  noteModuleIdx [closure]
+  noteModuleOrder [closure]
+  noteModuleOrder [closure]
+  noteModuleList [closure]
+  noteModuleList [closure]
+  noteModuleList [closure]
+  noteModuleList [closure]
+  noteModuleMember [closure]
+  noteModulesUnderAnyRuntimeIR [closure]
+  noteModuleList [closure]
+  noteUsageHeaders [loaded]
+  noteFoundAll [loaded]
+  noteFoundAll [provider]
+  noteResolved [provider]
+  noteAllResolved [provider]
+  noteFoundProvider [provider]
+  noteModuleMember [closure]
+  noteModuleMember [closure]
+  noteUsageState [loaded]
+  noteUsageState [loaded]
+  noteResolved [provider]
+  noteAllResolved [provider]
+  noteUsageModule [loaded]
+  noteUsageModule [ir]
+  noteUsageDecl [loaded]
+  noteUsageModule [loaded]
+  noteUsageModule [loaded]
+  noteUsageState [loaded]
+  noteUsageState [loaded]
+  noteUsageState [loaded, ir]
+  noteUsageState [loaded]
+Lean/ExtraModUses.lean
+  noteResolved [provider]
+Lean/Meta/Instances.lean
+  noteFoundPrivate [privateConst]
+  noteFoundPrivate [privateConst]
+  noteFoundPrivate [privateConst]
+Lean/Meta/Match/MatcherInfo.lean
+  noteFoundPrivate [privateConst]
+Lean/Meta/SynthInstance.lean
+  noteUsageInstance [loaded]
+  noteUsageInstance [loaded]
+Lean/Namespace.lean
+  noteUsageScope [loaded]
+Lean/ReducibilityAttrs.lean
+  noteFoundProvider [provider]
+Lean/ScopedEnvExtension.lean
+  noteUsageScope [loaded]
+Lean/Structure.lean
+  noteFoundProvider [provider]
+Lean/Util/CollectAxioms.lean
+  noteFoundProvider [provider]
+Init/Meta/Defs.lean
+  getGithash [closure]
+files read: over 1000: true, call sites: 65
+unannotated: 0
+selectors the writer does not ask: 0
