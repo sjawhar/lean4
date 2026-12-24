@@ -27,14 +27,14 @@ export LAKE_REMOTE_EXEC_CC LAKE_REMOTE_EXEC_PATH="$(dirname "$lld"):/usr/bin:/bi
 export LAKE_CC_ENV=LAKE_REMOTE_EXEC_CC,LAKE_REMOTE_EXEC_SYSROOT,LAKE_REMOTE_EXEC_PATH
 MODS=Nat0,Nat0.Tac,Nat0.Use,Use2
 # The native targets of `lake build Use2 Nat0:shared`: the object of each module, the module libraries that the
-# compiles of Nat0.Use and Nat0 load, and the library that Use2's compile loads
+# compiles of Nat0.Use, Nat0 and Use2 load (Use2 loads Nat0's, D22), and the library `Nat0:shared` names
 OBJS='Nat0.Tac:c.o.export|Nat0.Use:c.o.export|Nat0:c.o.export'
-LIBS='Nat0.Tac:dynlib|Nat0.Use:dynlib|native/Nat0:shared'
+LIBS='Nat0.Tac:dynlib|Nat0.Use:dynlib|Nat0:dynlib|native/Nat0:shared'
 # Their actions, as `natives` prints them
-NATIVES='CCompile:Nat0.Tac:c.o.export CCompile:Nat0.Use:c.o.export CCompile:Nat0:c.o.export LinkShared:Nat0.Tac:dynlib LinkShared:Nat0.Use:dynlib LinkSharedLibrary:native/Nat0:shared'
+NATIVES='CCompile:Nat0.Tac:c.o.export CCompile:Nat0.Use:c.o.export CCompile:Nat0:c.o.export LinkShared:Nat0.Tac:dynlib LinkShared:Nat0.Use:dynlib LinkShared:Nat0:dynlib LinkSharedLibrary:native/Nat0:shared'
 # Their files in the tree, and the targets of `lake query` that give each one's path
-FILES='.lake/build/ir/Nat0/Tac.c.o.export .lake/build/ir/Nat0/Use.c.o.export .lake/build/ir/Nat0.c.o.export .lake/build/lib/lean/native_Nat0_Tac.so .lake/build/lib/lean/native_Nat0_Use.so .lake/build/lib/libnative_Nat0.so'
-QUERY='+Nat0.Tac:o.export +Nat0.Use:o.export +Nat0:o.export +Nat0.Tac:dynlib +Nat0.Use:dynlib Nat0:shared'
+FILES='.lake/build/ir/Nat0/Tac.c.o.export .lake/build/ir/Nat0/Use.c.o.export .lake/build/ir/Nat0.c.o.export .lake/build/lib/lean/native_Nat0_Tac.so .lake/build/lib/lean/native_Nat0_Use.so .lake/build/lib/lean/native_Nat0.so .lake/build/lib/libnative_Nat0.so'
+QUERY='+Nat0.Tac:o.export +Nat0.Use:o.export +Nat0:o.export +Nat0.Tac:dynlib +Nat0.Use:dynlib +Nat0:dynlib Nat0:shared'
 # The header of Nat0/Use.lean as the editor sends it to `lake setup-file` on standard input
 USE_HEADER='{"isModule":false,"imports":[{"module":"Nat0.Tac","isMeta":false,"isExported":true,"importAll":false}]}'
 
@@ -133,7 +133,7 @@ row_N1() (
     --expect "$OBJS:kind=c,result=executed,action=digest,outputs.o=digest,exitCode=0,code=null" \
     --expect "$LIBS:kind=shared,result=executed,action=digest,outputs.so=digest,exitCode=0,code=null" \
     --unique
-  match_text "other actions: 0 cached, 6 executed, 0 local" "$NW/N1.out"
+  match_text "other actions: 0 cached, 7 executed, 0 local" "$NW/N1.out"
 )
 
 # N2: the objects and the libraries are at the paths that Lake gives them (`Module.coExportFile`,
@@ -367,18 +367,19 @@ row_N15() (
   printf '#!/bin/sh\nexec "$LAKE_REMOTE_EXEC_CC" -g "$@" -L "$LAKE_REMOTE_EXEC_SYSROOT/lib"\n' > "$NW/N15.bin/cc"
   chmod +x "$NW/N15.bin/cc"
   # The module's compile brings the build service back from outside it: the runtime holds it at a probe under the
-  # toolchain (keyed, so that its key stays the one a fresh tree computes) while a watcher of this row removes the
+  # toolchain by path (a lookup that finds nothing, which the key holds on both routes, as `hold_probe` of
+  # usage-cutoff.sh; `IO.appPath` would leave a service compile with no key) while a watcher of this row removes the
   # fake's down file, waits until the fake answered a `hello` as reachable (at most 120 s), and 2 s more, then releases
-  # it (LINUX-2693: a compile that read or removed the down file itself would have no key)
+  # it: a compile that read or removed the down file itself would have no key
   local down gate
   down=$(mktemp -u /tmp/lake-remoteExec-N15-down-XXXXXX)
   gate=$(mktemp -u /tmp/lake-remoteExec-N15-gate-XXXXXX)
-  cat > Nat0/Slow.lean << 'EOF'
+  cat > Nat0/Slow.lean << EOF
 import Nat0.Use
 
 /-! A module whose compile the row holds while it brings the build service back. -/
 
-#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-n15").pathExists
+#eval show IO Unit from do discard (System.FilePath.pathExists r#"$LAKE_REMOTE_EXEC_SYSROOT/bin/lake-test-hold-n15"#)
 
 def slow : Nat := zero
 EOF
