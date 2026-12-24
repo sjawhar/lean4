@@ -359,9 +359,12 @@ rootsTop() {
   prepare T U -- T.Base T.Edit T.Spare T.Top U.Ci
   printf '+T.Top\n' > ../$NAME.roots
 }
-# noisyAt MODULE IMPORT FROM: T.MODULE imports T.IMPORT and logs a message that changes from its FROM-th compile under
-# `verify` (the cutoff off). Its count of compiles is ../$NAME.MODULE.count
+# noisyAt MODULE IMPORT FROM [once]: T.MODULE imports T.IMPORT and logs a message that changes from its FROM-th compile
+# under `verify` (the cutoff off), or, with `once`, in its FROM-th compile alone. Its count of compiles is
+# ../$NAME.MODULE.count
 noisyAt() {
+  local cmp='≥'
+  [ "${4:-}" = once ] && cmp='=='
   cat > T/$1.lean <<EOF
 import Lean
 import T.$2
@@ -373,14 +376,15 @@ run_cmd do
     if ← f.pathExists then
       n := (← IO.FS.readFile f).trimAscii.copy.toNat!
     IO.FS.writeFile f (toString (n + 1))
-    logInfo m!"{if n + 1 ≥ $3 then "the restored build" else "every build before it"}"
+    logInfo m!"{if n + 1 $cmp $3 then "the restored build" else "every build before it"}"
 def val$1 : Nat := 0
 EOF
 }
-# noisyLog: T.Noisy imports T.Edit and its log changes from its fifth compile under `verify`, the restored build's:
-# the baseline, its repeat and round 1's two builds agree, and the restored build differs in T.Noisy's log alone
+# noisyLog: T.Noisy imports T.Edit and its log differs in its fifth compile under `verify` alone, the restored build's:
+# the baseline, its repeat and round 1's two builds agree, the restored build differs in T.Noisy's log alone, and later
+# builds, which compile T.Noisy again (it is in the run's cone), agree with the baseline again
 noisyLog() {
-  noisyAt Noisy Edit 5
+  noisyAt Noisy Edit 5 once
 }
 # restoredPrepare MODULE...: the workspace of the restored-build cases: T.Other also drops its unread import of T.Spare;
 # the workspace (T.Base, T.Edit, T.Other, T.Spare and MODULE...) is built, T.Edit and T.Other (and ANALYZED, a comma
@@ -1017,10 +1021,10 @@ max-rounds)
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
-# Case 104: T.Noisy's log changes in the restored build alone (noisyLog). T.Edit's proposal, whose cone holds T.Noisy,
+# Case 104: T.Noisy's log differs in the restored build alone (noisyLog). T.Edit's proposal, whose cone holds T.Noisy,
 # is `invalid`; T.Other's, whose cone does not, had passed in one round with T.Edit's, so it is built again without it
-# (a second pass: round 2 tries T.Other alone, T.Noisy's log, already seen to differ, not compared), and verifies; the
-# run is not refused, and `apply` writes T.Other's patch alone: T.Noisy's difference is outside its cone
+# (a second pass: round 2 tries T.Other alone, T.Noisy compiled again with the baseline's log), and verifies; the run
+# is not refused, and `apply` writes T.Other's patch alone: T.Noisy's difference is outside its cone
 restored-log)
   base
   printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
@@ -1034,6 +1038,23 @@ restored-log)
   test_status 0 usage-imports apply --verification verify.json
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   test_cmd_fails grep -F 'T.Spare' T/Other.lean
+  ;;
+
+# Case 135, the case 104 whose noise stays: T.Noisy's log changes from its fifth compile on, the restored build's. In
+# round 2, T.Noisy, compiled again, still differs from the baseline: nothing excepts it (step 7), and it names no
+# candidate, so T.Other, a group of one, is dropped; `apply` writes nothing
+restored-log-step)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  noisyAt Noisy Edit 5
+  restoredPrepare T.Noisy
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=dropped'
+  rowReason verify.json T.Other 'round 2' 'the outputs of T.Noisy differ (log)'
+  rexpect verify.json 'errors.0=null' 'rounds.1.pass#2' 'rounds.1.tried.0.1=Other' 'rounds.1.differ.0.name.1=Noisy' \
+    'rounds.1.dropped.0.1=Other'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Other.lean
   ;;
 
 # Case 105, the control of case 104: T.Noisy's fifth compile under `verify` changes a definition, so its olean differs
@@ -1088,8 +1109,8 @@ EOF
   ;;
 
 # Case 109, a limit on the passes: T.Edit, T.Other, T.Third and T.Fourth each drop T.Spare, and pass together in
-# round 1. T.Noisy (importing T.Edit), T.Noisy2 (T.Other) and T.Noisy3 (T.Third) each log another message from the
-# restored build of passes 1, 2 and 3 on (their 5th, 8th and 11th compiles). Each restored build makes one more
+# round 1. T.Noisy (importing T.Edit), T.Noisy2 (T.Other) and T.Noisy3 (T.Third) each log another message in the
+# restored build of passes 1, 2 and 3 alone (their 5th, 8th and 11th compiles). Each restored build makes one more
 # proposal invalid, and the next pass tries the others again (rounds 2 and 3, each passing); at the third, the pass
 # limit, T.Fourth, which no build showed to fail and none built without T.Third, is `unverified` (`invalid` is a shown
 # failure), its reason naming the pass and the round, and `apply` writes none of the rows
@@ -1098,9 +1119,9 @@ restored-log-limit)
   printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
   printf 'import T.Base\nimport T.Spare\ndef thirdVal : Nat := base\n' > T/Third.lean
   printf 'import T.Base\nimport T.Spare\ndef fourthVal : Nat := base\n' > T/Fourth.lean
-  noisyAt Noisy Edit 5
-  noisyAt Noisy2 Other 8
-  noisyAt Noisy3 Third 11
+  noisyAt Noisy Edit 5 once
+  noisyAt Noisy2 Other 8 once
+  noisyAt Noisy3 Third 11 once
   ANALYZED=T.Third,T.Fourth restoredPrepare T.Noisy T.Noisy2 T.Noisy3 T.Third T.Fourth
   test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
   test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=invalid' \
@@ -1114,11 +1135,10 @@ restored-log-limit)
   for m in Edit Other Third Fourth; do test_cmd grep -Fx 'import T.Spare' T/$m.lean; done
   ;;
 
-# Case 110: T.Mx imports T.Other, and T.Edit
-# imports T.Mx and reads it. T.Mx's log differs between the baseline's two builds, so T.Other, whose cone holds it, is
-# `invalid`, and T.Mx's log is excepted from then on; from its third compile, round 1's, T.Mx's definition changes
-# too. Round 1 edits T.Edit alone, whose cone T.Mx is outside, so the round excepts T.Mx's log, but not its `.olean`:
-# T.Edit is dropped, never verified, and the restored build, whose `.olean` of T.Mx differs, refuses the run
+# Case 110: T.Mx imports T.Other, and T.Edit imports T.Mx and reads it. T.Mx's log differs between the baseline's two
+# builds, so T.Other, whose cone holds it, is `invalid`; from its third compile, round 1's, T.Mx's definition changes
+# too. Round 1 edits T.Edit alone, whose cone T.Mx is outside: nothing is excepted (step 7), T.Edit is dropped, never
+# verified, and the restored build, whose `.olean` of T.Mx differs, refuses the run
 excepted-olean)
   base
   printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
@@ -1141,8 +1161,7 @@ EOF
   test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
   test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=dropped' 'T.Other remove=invalid'
   rexpect verify.json 'determinism.differ.0.when=baseline' 'determinism.differ.0.outputs.0=log' \
-    'rounds.0.excepted.0.name.1=Mx' 'rounds.0.excepted.0.outputs.0=log' 'rounds.0.excepted.0.outputs.1=null' \
-    'errors.0.reason~the build without the proposals does not repeat after the rounds'
+    'rounds.0.excepted=null' 'errors.0.reason~the build without the proposals does not repeat after the rounds'
   rexpect verify.json 'rounds.0.dropped.0.1=Edit' 'rounds.0.dropped.1=null'
   test_status 2 usage-imports apply --verification verify.json
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
@@ -1758,10 +1777,11 @@ restored-log-cap)
   test_cmd grep -Fx 'import T.Spare' T/Other.lean
   ;;
 
-# Case 107: T.Noisy's log differs between the baseline's two builds
-# (its first compile under `verify` logs `first`, the others `later`), so T.Edit's proposal is `invalid` and T.Noisy's
-# log, and only its log, is excepted from the later comparisons. Its fifth compile, the restored build's, also changes
-# its definition: its `.olean` differs, which that exception does not cover, and the run is refused (an error)
+# Case 107: T.Noisy's log differs between the baseline's two builds (its first compile under `verify` logs `first`, the
+# others `later`), so T.Edit's proposal is `invalid`, and in round 1 T.Noisy's `later` differs from the baseline's
+# `first`: nothing is excepted (step 7), and T.Other, a group of one, is dropped. Its fifth compile, the restored
+# build's, also changes its definition: the restored build excepts only the outputs seen to differ, its log, so its
+# `.olean` refuses the run (an error)
 restored-olean-after-log)
   base
   printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
@@ -1782,7 +1802,7 @@ EOF
   test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
   rexpect verify.json 'determinism.differ.0.when=baseline' 'determinism.differ.0.outputs.0=log' \
     'errors.0.reason~the build without the proposals does not repeat after the rounds: 1 modules'
-  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=verified'
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'T.Other remove=dropped'
   test_status 2 usage-imports apply --verification verify.json
   test_cmd grep -Fx 'import T.Spare' T/Other.lean
   ;;
