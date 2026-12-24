@@ -62,6 +62,12 @@ echo "step 1: Demo.C's entry $c1"
 step 2
 compiles 2 no-entry Demo.N Demo.A
 kept 2 Demo.B Demo.C
+# Index cost guard: Demo.C's keep is the first decision of the build over a plain file's (private) views of the
+# 668-module toolchain closure, so its answer time (`answerNs`) holds that index's construction. The build's shared
+# maps once copied whole on each update: a minute for the exported views, past five minutes for the private ones.
+ans=$(usage_decision "$here/work/step2.dec" Demo.C answerNs) || :
+if [[ $ans =~ ^[0-9]+$ ]] && [ "$ans" -lt 20000000000 ]; then echo "EXPECT ok: step 2: Demo.C answerNs=$ans (< 20 s)"
+else fail "step 2: Demo.C answerNs is '$ans', not under 20 s"; fi
 
 step 3
 compiles 3 question Demo.C
