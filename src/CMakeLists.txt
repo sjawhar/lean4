@@ -272,6 +272,9 @@ endif()
 
 if(NOT MSVC)
   set(CMAKE_CXX_FLAGS "-Wall -Wextra -std=c++20 ${CMAKE_CXX_FLAGS}")
+  # The paths of this build are compiled into the toolchain (`__FILE__` in `lean_always_assert`, debug info): mapped to
+  # fixed names, two builds of one commit at different paths give one `compilerDigest` (doc/dev/usage-trace.md, C3)
+  string(APPEND CMAKE_CXX_FLAGS " -ffile-prefix-map=${CMAKE_SOURCE_DIR}=src -ffile-prefix-map=${CMAKE_BINARY_DIR}=build")
   set(CMAKE_CXX_FLAGS_DEBUG "-g3 ${CMAKE_CXX_FLAGS_DEBUG}")
   if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     # smallest+slower | -Oz .. -Os .. -O3 | largest+faster
