@@ -263,6 +263,10 @@ private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Fie
     let some v := c.view? s i | continue
     if c.own[i]!.isSome then
       let some d := c.ownIn? i v | io := io.push s!"no own data:{c.name i}:{v.label}"; continue
+      -- a view answers only for the names it lists (kernel or compiled), as its readback record's rows do
+      -- (`ownRows`): a compiled name another level of the module holds (a specialization in its private and IR
+      -- parts) folds into no owner of this view, and is absent here, as `resolve` of it is
+      if d.kinds n == 0 then continue
       let item := match f with
         | .semantic | .exact | .value => (d.constItem n).getD .absent | _ => .absent
       unless item == .absent do rows := rows.push (c.name i, item)
