@@ -136,6 +136,8 @@ KEPT (stale); a keyed row's second build, after an edit that changes nothing it 
                   printing whether it succeeded; the change makes the directory
   nokey-system    `Std.Internal.UV.System.constrainedMemory`, a query of the machine's state (libuv reads the
                   cgroup's limit from `/sys/fs/cgroup`); nothing changes
+  nokey-tcp       binds a TCP socket (`Std.Internal.UV.TCP.Socket.bind`) to a port of the loopback address, printing
+                  whether it succeeded: an operation on the network, which no key determines; nothing changes
   nokey-digeststamped, nokey-readstamped   `Lean.ModuleUsage.fileDigestStamped` and `readFileStamped` of
                   `data/sel.txt`, declared, which return its stamp (device, inode, size, times) with its bytes' digest
                   or its bytes; the change moves the file's modification time only
@@ -547,6 +549,10 @@ RULE = {
                       '      Std.Internal.UV.System.chdir "../.."\n      pure "had"\n    catch _ => pure "none"', False),
     # A query of the machine's state (libuv reads the cgroup's limit from `/sys/fs/cgroup`); nothing changes
     "nokey-system": ('do\n    discard <| Std.Internal.UV.System.constrainedMemory\n    pure "asked"', False),
+    # An operation on the network, which no key determines; nothing changes
+    "nokey-tcp": ('do\n    let s ← Std.Internal.UV.TCP.Socket.new\n    try\n'
+                  '      s.bind (.v4 {addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0})\n      pure "bound"\n'
+                  '    catch _ => pure "failed"', False),
     # `data/sel.txt`, declared, through the primitives that also return its stamp; the change moves its modification
     # time only
     "nokey-digeststamped": ('do\n    let d := (← Lean.ModuleUsage.fileDigestStamped "data/sel.txt").1\n'
@@ -595,6 +601,7 @@ RULE.update({"save-existing": (SAVE, False), "save-new": (SAVE, False)})
 TC_IMPORTS = {"tc-mmap": "import Lean.Environment\n", "tc-dlopen": "import Lean.LoadDynlib\n",
               "save-existing": "import Lean.Environment\n", "save-new": "import Lean.Environment\n",
               "nokey-uvchdir": "import Std.Internal.UV.System\n", "nokey-system": "import Std.Internal.UV.System\n",
+              "nokey-tcp": "import Std.Internal.UV.TCP\n",
               "nokey-digeststamped": "import Lean.Util.ModuleUsage.Basic\n",
               "nokey-readstamped": "import Lean.Util.ModuleUsage.Basic\n",
               "tc-bvdecide": "import Std.Tactic.BVDecide\n"
@@ -621,7 +628,8 @@ RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadat
              "save-existing": "data/snap.olean' (create)", "nokey-write-existing": "data/out.txt' (create)",
              "nokey-append-existing": "data/out.txt' (create)", "nokey-chmod": "data/flag' (chmod)",
              "nokey-chdir": "data/d' (chdir)", "nokey-uvchdir": "data/d' (chdir)",
-             "nokey-system": "constrainedMemory' (system)", "nokey-digeststamped": "data/sel.txt' (stamp)",
+             "nokey-system": "constrainedMemory' (system)", "nokey-tcp": "Socket.bind' (tcp)",
+             "nokey-digeststamped": "data/sel.txt' (stamp)",
              "nokey-readstamped": "data/sel.txt' (stamp)",
              "nokey-trylock": "data/sel.txt' (open)"}
 # The rows whose compile removes or moves what the change made: the change is made again before the fresh tree is copied

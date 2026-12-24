@@ -15,7 +15,9 @@ no key (a TCP or UDP operation, an object the loader mapped after startup), is u
 out only the import loader's own loads (phase `h`) of files the toolchain's manifest lists, and pairs each of its
 directories with that directory's own real path: a spelling under the `sysroot` whose real path is under the real path
 of the `libDir` only (a `libDir` that is a link out of the `sysroot`) stays in the record, and so does a load by
-compile-time code or of a file the manifest does not list.
+compile-time code or of a file the manifest does not list. A socket operation (`tcp`, `udp`) gives no key; an object
+the loader mapped after startup with all its bytes (a plugin's dependency) is keyed with a check of those bytes, and
+one that matched no file at its path (`mapping`) gives no key.
 -/
 open Lake System Lean
 
@@ -30,8 +32,18 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
      ("reads", toJson (obs.map fun o => #[o, "mmap", "h", "file", "", "", "", ""]))] ++
     (filtered?.map fun f => [("filtered", toJson f)]).getD []
   let v ← ModuleReads.ofLeanRecord file
-    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom}
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom}
   return v.reads
+
+/-- The verdict on a record of the toolchain `sysroot` that holds the entries `es`. -/
+def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (ranFrom : Array String) :
+    IO ReadVerdict := do
+  let file := dir / "reads.json"
+  IO.FS.writeFile file <| Json.compress <| Json.mkObj
+    [("version", toJson Lean.ReadRecord.version), ("cwd", toJson dir.toString), ("sysroot", toJson sysroot),
+     ("libDir", toJson s!"{sysroot}/lib/lean"), ("filtered", toJson (#[] : Array String)), ("reads", toJson es)]
+  ModuleReads.ofLeanRecord file
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom}
 
 #eval show IO Unit from do
   -- Each failing check is printed, so that one run shows every check that fails
@@ -85,7 +97,7 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
      ("libDir", toJson s!"{real}/lib/lean"), ("filtered", toJson (#[] : Array String)),
      ("reads", toJson (#[] : Array (Array String)))]
   let v ← ModuleReads.ofLeanRecord file
-    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom}
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom}
   check (v.reads == .unknown) "a record of version 7: unknown"
   -- The filter pairs each directory with its own real path. `pair/tc` is the sysroot, its `lib` a link to
   -- `pair/elsewhere`, so the libDir `pair/tc/lib/lean` is really `pair/elsewhere/lean`
@@ -122,4 +134,20 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
   let es := #[entry s!"{tc}/bin/g", entry s!"{tc}/lib/lean/x"]
   let (kept, filtered) ← filter es (listed := {})
   check (kept == es && filtered.isEmpty) "files the manifest does not list, loaded by the import loader: kept"
+  -- A socket operation names no object a check can read again
+  for (name, op) in #[("Std.Internal.UV.TCP.Socket.bind", "tcp"), ("Std.Internal.UV.UDP.Socket.recv", "udp")] do
+    let v ← verdictOf dir real #[#[name, op, "c", "call", "", "", "0", ""]] ranFrom
+    check (!v.reads.known && v.reads.first? == some (name, op)) s!"a {op} operation: no key"
+  -- An object the loader mapped after startup, outside the toolchain, with all its bytes: keyed, with the check of
+  -- them; the same row without its bytes (a load by compile-time code) and an object that matched no file: no key
+  let lib := (← IO.FS.realPath dir).toString ++ "/libdep.so"
+  let loadedWith (read : String) := #[lib, "dlopen", "c", "file:5:1.000000000:1.000000000", "1", "2", "0", read]
+  let loaded := loadedWith "5:0123456789abcdef"
+  let v ← verdictOf dir real #[loaded] ranFrom
+  check (v.reads.known && v.checks == #[{path := lib, op := "dlopen", expect := "bytes:5:0123456789abcdef"}])
+    s!"a loaded object with its bytes: keyed with their check, got {repr v.reads} {repr v.checks}"
+  let v ← verdictOf dir real #[loadedWith ""] ranFrom
+  check (!v.reads.known && v.reads.first? == some (lib, "dlopen")) "a dlopen without bytes: no key"
+  let v ← verdictOf dir real #[#[lib, "mapping", "c", "unmatched", "", "", "0", ""]] ranFrom
+  check (!v.reads.known && v.reads.first? == some (lib, "mapping")) "an unmatched mapping: no key"
   if (← failures.get) == 0 then IO.println "ok"
