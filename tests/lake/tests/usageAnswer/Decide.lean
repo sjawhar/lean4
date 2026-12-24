@@ -17,11 +17,15 @@ def bytesOfHex (s : String) : ByteArray := Id.run do
     out := out.push (digit cs[2 * i]! * 16 + digit cs[2 * i + 1]!)
   return out
 
+/-- `A`'s import artifacts in `dir`: its `.olean` and its record. -/
+def artsOf (dir : FilePath) : NameMap ImportArtifacts :=
+  ({} : NameMap ImportArtifacts).insert `A {toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib")}
+
 def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : CompileSpec := {
   module := `M, sourcePath := dir / "M.lean", sourceName := "./M.lean"
   source := {sha256 := sha256Bytes "source".toUTF8, size := 6}
   isModule := false, isPrelude := true, precompile := false, imports
-  setup := {name := `M, importArts := ({} : NameMap ImportArtifacts).insert `A (.ofArrays #[#[dir / "A.olean"]])}
+  setup := {name := `M, importArts := artsOf dir}
   leanPath := #[], leanFlags := #[], env := #[], plugins := #[], dynlibs := #[]
   compilerDigest := sha256Bytes "compiler".toUTF8, toolchainGithash := "g", toolchainDigest := "", release := ""
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
@@ -38,7 +42,7 @@ def mkWorld (dir : FilePath) (edit : Contrib → Contrib := id) (imports : Array
   let olean := "A olean".toUTF8
   IO.FS.writeBinFile (dir / "A.olean") olean
   let c := edit {module := `A, isModule := false, isPrelude := true, imports := #[], outputs := #[("olean", sha256 olean)]}
-  let bytes := c.withModuleDigest.encode
+  let bytes := (c.withViews #[.plain]).encode
   IO.FS.writeBinFile (dir / "A.qcontrib") bytes
   return {dir, spec := specOf dir (sha256Bytes bytes) imports, store := ← Store.ofDir (dir / "store") dir}
 
@@ -131,6 +135,11 @@ def main : IO UInt32 := do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
     return {w with spec := {w.spec with contribDigests := {}}}
+  expectRule failures "an import whose importArts names no record" "binding" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    let arts : NameMap ImportArtifacts := ({} : NameMap ImportArtifacts).insert `A (.ofArrays #[#[dir / "A.olean"]])
+    return {w with spec := {w.spec with setup := {w.spec.setup with importArts := arts}}}
   expectRule failures "an import whose compile read past the seal" "sealed-closure" fun dir => do
     let w ← mkWorld dir (fun c => {c with sealedRead := true})
     discard <| w.addEntry w.trace
@@ -188,13 +197,18 @@ def main : IO UInt32 := do
     discard <| w.addEntry w.trace (stamp := 1)
     discard <| w.addEntry {w.trace with flags := #[(.heartbeats, "command 3")]} (stamp := 2)
     return w
+  expectRule failures "a trace whose imports were loaded at the server level" "uncacheable:serverImports" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with flags := #[(.serverImports, "Elab.inServer")]}
+    return w
   expectRule failures "a question whose answer changed" "question" fun dir => do
     let w ← mkWorld dir
-    discard <| w.addEntry {w.trace with questions := #[({kind := .tables}, ⟨1, 1⟩)]}
+    discard <| w.addEntry {w.trace with questions := #[({kind := .tables, selector := .loaded}, ⟨1, 1⟩)]}
     return w
   expectRule failures "a question whose answer holds" "keep" fun dir => do
     let w ← mkWorld dir
-    discard <| w.addEntry {w.trace with questions := #[({kind := .tables}, ← w.answer {kind := .tables})]}
+    let q : Question := {kind := .tables, selector := .loaded}
+    discard <| w.addEntry {w.trace with questions := #[(q, ← w.answer q)]}
     return w
   -- the githash pair (task 1.5): a compile that read the githash compiles when only COMPILE.json's githash changes,
   -- with the same compiler digest and identity; its twin that read no githash keeps

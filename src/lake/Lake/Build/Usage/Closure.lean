@@ -12,9 +12,10 @@ public import Lake.Build.Usage.Contracts
 /-!
 # A compile's closure, from its modules' contribution records
 
-The modules a compile loads, in the order it loads them, at the level it loads each one, computed from the closure's
-`.qcontrib` records (each holds its direct imports with their flags, and `isModule`) and the parts `importArts` names:
-no `.olean` is read, and no second import graph is kept (D17).
+The modules a compile loads, in the order it loads them, each with its effective import (`Lean.EffectiveImport`, which
+chooses the views a question reads it through, C1 R6), computed from the closure's `.qcontrib` records (each holds its
+direct imports with their flags, and `isModule`) and the parts `importArts` names: no `.olean` is read, and no second
+import graph is kept (D17).
 
 The walk is `Lean.importModulesCore`'s, flag for flag: which modules a compile loads at all, and which of their imports
 it follows, depend on the module system's import levels, and a module joins the order at its first discovery, which a
@@ -39,8 +40,6 @@ public abbrev ContribSource := Name → IO LoadedContrib
 /-- A module the compile loads, with what the loader made of it (`Lean.EffectiveImport`). -/
 public structure ClosureModule where
   name : Name
-  /-- The level its data loads at; meaningless when `hasData` is false. -/
-  level : LoadLevel
   importAll : Bool
   isExported : Bool
   /-- The `meta` flag of the import that discovered it. -/
@@ -54,11 +53,35 @@ public structure ClosureModule where
   arts? : Option ImportArtifacts
   loaded : LoadedContrib
 
-/-- The closure: its modules in import order (`Lean.EnvironmentHeader.moduleNames`), with each one's position. -/
+/--
+The view the loader builds the module's constants and extension arrays from, `ImportedModule.mainModule?`
+(C1 R6): with its data, the private view of a `module` file imported with `all`, else the exported (or plain) view;
+without its data, its IR part.
+-/
+public def ClosureModule.loadedView (cm : ClosureModule) : View :=
+  if !cm.hasData then .ir
+  else if !cm.loaded.contrib.isModule then .plain
+  else if cm.importAll then .private
+  else .exported
+
+/-- The view the public constants come from, `ImportedModule.publicModule?`, for a module with an exported import. -/
+public def ClosureModule.publicView (cm : ClosureModule) : View :=
+  if !cm.hasData then .ir
+  else if cm.loaded.contrib.isModule then .exported
+  else .plain
+
+/-- The view the interpreter's IR comes from, `ImportedModule.irData?`: the IR part of a `module` file whose IR is
+loaded, else the loaded view. -/
+public def ClosureModule.irView (cm : ClosureModule) : View :=
+  if cm.hasIR && cm.loaded.contrib.isModule then .ir else cm.loadedView
+
+/-- The closure: its modules in import order (`Lean.EnvironmentHeader.moduleNames`), with each one's position, and
+whether the compile runs in the server (`Elab.inServer`, which runs every module's initializers). -/
 public structure Closure where
   root : Name
   modules : Array ClosureModule
   position : Std.HashMap Name Nat
+  inServer : Bool
 
 public def Closure.find? (c : Closure) (m : Name) : Option ClosureModule :=
   c.position[m]? >>= (c.modules[·]?)
@@ -152,12 +175,7 @@ public partial def Closure.ofSetup (setup : ModuleSetup) (contrib : ContribSourc
   let mut position := {}
   for m in s.order do
     let some v := s.visits[m]? | throw <| IO.userError s!"closure: lost the visit of {m}"
-    let level : LoadLevel :=
-      if !v.loaded.contrib.isModule then .plain
-      else if v.importAll then .private
-      else if inServer then .server
-      else .exported
-    if v.hasData && level matches .private then
+    if v.hasData && v.importAll && v.loaded.contrib.isModule then
       if let some arts := v.arts? then
         if arts.oleanPrivate?.isNone then
           throw <| IO.userError s!"closure: {m} loads with `import all`, and importArts names no .olean.private"
@@ -166,8 +184,8 @@ public partial def Closure.ofSetup (setup : ModuleSetup) (contrib : ContribSourc
       | none => v.loaded.contrib.isModule
     position := position.insert m modules.size
     modules := modules.push {
-      name := m, level, importAll := v.importAll, isExported := v.isExported, isMeta := v.isMeta
+      name := m, importAll := v.importAll, isExported := v.isExported, isMeta := v.isMeta
       irPhases := v.irPhases, hasData := v.hasData, hasIR, arts? := v.arts?, loaded := v.loaded }
-  return {root := setup.name, modules, position}
+  return {root := setup.name, modules, position, inServer}
 
 end Lake.Usage
