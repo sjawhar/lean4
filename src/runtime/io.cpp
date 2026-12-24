@@ -225,6 +225,65 @@ static bool read_record_active() {
         !(g_read_record_suspended > 0 && g_read_record_header > 0);
 }
 
+/* Strict mode's observer (`usage.strict`, `Lean.ModuleUsage.Strict`): once installed (`lean_io_set_boundary_observer`),
+   each primitive that reads a value no question of a compile's trace records reports a kind and a detail to it:
+   `clock`, `heartbeats` and `random`, with the Lean function read through; and, for each operation of the read record,
+   `getenv` with the variable's name or `(environment)`, `process` with the program a spawn runs, and `file` with the
+   path of any other operation. A read of the working directory gives no key, and a query of the machine's state or a
+   socket leaves the compile with no key, so no keep can hide one: strict mode does not judge them. The observer
+   attributes each report to the command that made it. The toolchain's own accounting reads through primitives that
+   report nothing (`lean_io_get_num_heartbeats_unobserved`, `lean_io_mono_nanos_now_unobserved`), and its own reads of a
+   path or a variable on behalf of a command inside an exemption (`lean_io_boundary_exempt_begin`), counted per
+   thread. */
+typedef void (*boundary_observer)(char const * kind, char const * detail);
+static std::atomic<boundary_observer> g_boundary_observer(nullptr);
+static thread_local unsigned g_boundary_exempt = 0;
+
+extern "C" LEAN_EXPORT void lean_io_set_boundary_observer(boundary_observer f) {
+    g_boundary_observer.store(f, std::memory_order_release);
+}
+
+static bool boundary_observing() {
+    return g_boundary_observer.load(std::memory_order_acquire) != nullptr;
+}
+
+extern "C" LEAN_EXPORT void lean_io_observe_boundary_cstr(char const * kind, char const * detail) {
+    boundary_observer f = g_boundary_observer.load(std::memory_order_acquire);
+    if (f && g_boundary_exempt == 0) f(kind, detail);
+}
+
+/* IO.observeBoundary (kind detail : @& String) : BaseIO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_observe_boundary(b_obj_arg kind, b_obj_arg detail) {
+    lean_io_observe_boundary_cstr(string_cstr(kind), string_cstr(detail));
+    return box(0);
+}
+
+/* IO.beginBoundaryExemption : BaseIO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_boundary_exempt_begin() {
+    g_boundary_exempt++;
+    return box(0);
+}
+
+/* IO.endBoundaryExemption : BaseIO Unit */
+extern "C" LEAN_EXPORT obj_res lean_io_boundary_exempt_end() {
+    if (g_boundary_exempt > 0) g_boundary_exempt--;
+    return box(0);
+}
+
+/* The kind strict mode judges an operation `op` of the read record as, or null for one it does not judge. */
+static char const * boundary_kind_of(char const * op) {
+    if (strcmp(op, "getenv") == 0 || strcmp(op, "environ") == 0) return "getenv";
+    if (strcmp(op, "exec") == 0) return "process";
+    if (strcmp(op, "cwd") == 0 || strcmp(op, "system") == 0 || strcmp(op, "tcp") == 0 || strcmp(op, "udp") == 0)
+        return nullptr;
+    return "file";
+}
+
+/* Whether a primitive reports what it observes: to the read record, or to strict mode's observer. */
+static bool observing() {
+    return read_record_active() || boundary_observing();
+}
+
 /* The test hook `LEAN_TEST_HOLD_AFTER=<spelling>=<gate>[;<spelling>=<gate>…]`: after the record holds an observation
    whose spelling (absolute, as the record spells it) is `<spelling>` or ends in `/<spelling>`, the thread blocks until
    the file `<gate>` exists, with plain `stat` calls the record does not see, and first appends its process ID and a
@@ -284,6 +343,8 @@ static void read_record_hold(std::string const & spelling) {
    null) the state to record in place of `st`'s (a listing's names). */
 static void record_entry(std::string spelling, char const * op, struct stat const * st, uint8_t created,
                          char const * state) {
+    if (char const * kind = boundary_kind_of(op)) lean_io_observe_boundary_cstr(kind, spelling.c_str());
+    if (!read_record_active()) return;
     read_record_key k;
     k.spelling = std::move(spelling);
     k.op = op;
@@ -310,20 +371,20 @@ static void record_entry(std::string spelling, char const * op, struct stat cons
    it allocated the object, and `state` (if not null) the state to record in place of `st`'s (a listing's names). */
 extern "C" LEAN_EXPORT void lean_io_record_observe(char const * path, char const * op, struct stat const * st,
                                                    uint8_t created, char const * state) {
-    if (!read_record_active()) return;
+    if (!observing()) return;
     record_entry(record_path(path), op, st, created, state);
 }
 
 /* Records operation `op` of `name`, which names no path the record makes absolute (a library name the loader looks up
    on its own search path, a query of the machine's state), with the state `state`, and no device or inode. */
 extern "C" LEAN_EXPORT void lean_io_record_name(char const * name, char const * op, char const * state) {
-    if (!read_record_active()) return;
+    if (!observing()) return;
     record_entry(std::string(name), op, nullptr, 0, state);
 }
 
 /* Records `op` on `path` with the object `fd` refers to (from `fstat`). */
 extern "C" LEAN_EXPORT void lean_io_record_fd(char const * path, char const * op, int fd, uint8_t created) {
-    if (!read_record_active()) return;
+    if (!observing()) return;
     struct stat st;
     lean_io_record_observe(path, op, fstat(fd, &st) == 0 ? &st : nullptr, created, nullptr);
 }
@@ -402,16 +463,16 @@ static bool record_lstat(char const * path, struct stat & st) {
 
 /* Records `op` on `path` with the object `path` names now (`stat`, following links); as failed if it names none. */
 extern "C" LEAN_EXPORT void lean_io_record_path(char const * path, char const * op) {
-    if (!read_record_active()) return;
+    if (!observing()) return;
     struct stat st;
     lean_io_record_observe(path, op, stat(path, &st) == 0 ? &st : nullptr, 0, nullptr);
 }
 
 /* Records the program a spawn runs: a path (relative to the child's working directory `cwd`, if given) as `exec`; a name
    as each candidate `posix_spawnp` tries on `PATH`, in order: a rejected one as a failed `exists`, the winner as
-   `exec`. */
+   `exec`. Strict mode's observer sees the program alone: the rejected candidates are the spawn's own probes. */
 extern "C" LEAN_EXPORT void lean_io_record_spawn(char const * cmd, char const * cwd) {
-    if (!read_record_active()) return;
+    if (!observing()) return;
     std::string c(cmd);
 #ifndef LEAN_WINDOWS
     if (c.find('/') != std::string::npos) {
@@ -431,7 +492,9 @@ extern "C" LEAN_EXPORT void lean_io_record_spawn(char const * cmd, char const * 
             lean_io_record_path(candidate.c_str(), "exec");
             return;
         }
+        g_boundary_exempt++;
         lean_io_record_observe(candidate.c_str(), "exists", nullptr, 0, nullptr);
+        g_boundary_exempt--;
         start = end + 1;
     }
 #else
@@ -1155,6 +1218,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_put_str(b_obj_arg h, b_obj_ar
 
 /* Std.Time.Timestamp.now : IO Timestamp */
 extern "C" LEAN_EXPORT obj_res lean_get_current_time() {
+    lean_io_observe_boundary_cstr("clock", "Std.Time.Timestamp.now");
     using namespace std::chrono;
 
     std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
@@ -1328,22 +1392,30 @@ extern "C" LEAN_EXPORT obj_res lean_get_windows_local_timezone_id_at(uint64_t tm
 
 /* monoMsNow : BaseIO Nat */
 extern "C" LEAN_EXPORT obj_res lean_io_mono_ms_now() {
+    lean_io_observe_boundary_cstr("clock", "IO.monoMsNow");
     static_assert(sizeof(std::chrono::milliseconds::rep) <= sizeof(uint64), "size of std::chrono::nanoseconds::rep may not exceed 64");
     auto now = std::chrono::steady_clock::now();
     auto tm = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
     return uint64_to_nat(tm.count());
 }
 
-/* monoNanosNow : BaseIO Nat */
-extern "C" LEAN_EXPORT obj_res lean_io_mono_nanos_now() {
+/* monoNanosNowUnobserved : BaseIO Nat */
+extern "C" LEAN_EXPORT obj_res lean_io_mono_nanos_now_unobserved() {
     static_assert(sizeof(std::chrono::nanoseconds::rep) <= sizeof(uint64), "size of std::chrono::nanoseconds::rep may not exceed 64");
     auto now = std::chrono::steady_clock::now();
     auto tm = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch());
     return uint64_to_nat(tm.count());
 }
 
+/* monoNanosNow : BaseIO Nat */
+extern "C" LEAN_EXPORT obj_res lean_io_mono_nanos_now() {
+    lean_io_observe_boundary_cstr("clock", "IO.monoNanosNow");
+    return lean_io_mono_nanos_now_unobserved();
+}
+
 /* threadCpuNanosNow : BaseIO Nat */
 extern "C" LEAN_EXPORT obj_res lean_io_thread_cpu_nanos_now() {
+    lean_io_observe_boundary_cstr("clock", "IO.threadCpuNanosNow");
 #if defined(LEAN_WINDOWS)
     FILETIME created, exited, kernel, user;
     if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return uint64_to_nat(0);
@@ -1366,6 +1438,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_thread_cpu_nanos_now() {
 
 /* getRandomBytes (nBytes : USize) : IO ByteArray */
 extern "C" LEAN_EXPORT obj_res lean_io_get_random_bytes (size_t nbytes) {
+    lean_io_observe_boundary_cstr("random", "IO.getRandomBytes");
     // Adapted from https://github.com/rust-random/getrandom/blob/30308ae845b0bf3839e5a92120559eaf56048c28/src/
 
     if (nbytes == 0) return io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
@@ -1430,6 +1503,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_get_random_bytes (size_t nbytes) {
 
 /* timeit {α : Type} (msg : @& String) (fn : IO α) : IO α */
 extern "C" LEAN_EXPORT obj_res lean_io_timeit(b_obj_arg msg, obj_arg fn) {
+    lean_io_observe_boundary_cstr("clock", "timeit");
     auto start = std::chrono::steady_clock::now();
     obj_arg w = apply_1(fn, lean_io_mk_world());
     auto end   = std::chrono::steady_clock::now();
@@ -1457,9 +1531,15 @@ extern "C" LEAN_EXPORT obj_res lean_io_allocprof(b_obj_arg msg, obj_arg fn) {
     return res;
 }
 
+/* getNumHeartbeatsUnobserved : BaseIO Nat */
+extern "C" LEAN_EXPORT obj_res lean_io_get_num_heartbeats_unobserved() {
+    return lean_uint64_to_nat(get_num_heartbeats());
+}
+
 /* getNumHeartbeats : BaseIO Nat */
 extern "C" LEAN_EXPORT obj_res lean_io_get_num_heartbeats() {
-    return lean_uint64_to_nat(get_num_heartbeats());
+    lean_io_observe_boundary_cstr("heartbeats", "IO.getNumHeartbeats");
+    return lean_io_get_num_heartbeats_unobserved();
 }
 
 /* setHeartbeats (count : Nat) : BaseIO Unit */

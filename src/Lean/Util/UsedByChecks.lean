@@ -87,7 +87,7 @@ part of a record above the counter read and the heap switch, where its allocatio
 heap. Pass a closed `record`, which the compiler allocates once, and its data as `a`.
 -/
 @[noinline] def recordUncounted {α : Type} (record : α → BaseIO Unit) (a : @& α) : BaseIO Unit := do
-  let heartbeats ← IO.getNumHeartbeats
+  let heartbeats ← IO.getNumHeartbeatsUnobserved
   usageHeapEnter
   record (← usageKeep a)
   usageHeapLeave
@@ -788,7 +788,7 @@ Not inlined, so that its work stays after the counter read and in the recorder h
 constants are kept. -/
 def recordDeclConsts (decl : @& Declaration) : BaseIO Unit := do
   if (← usageRecordingRef.get) then
-    let heartbeats ← IO.getNumHeartbeats
+    let heartbeats ← IO.getNumHeartbeatsUnobserved
     usageHeapEnter
     recordDeclConstsCore decl
     usageHeapLeave

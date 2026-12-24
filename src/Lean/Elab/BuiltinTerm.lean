@@ -434,6 +434,17 @@ private unsafe def evalFilePathUnsafe (stx : Syntax) : TermElabM System.FilePath
 @[implemented_by evalFilePathUnsafe]
 private opaque evalFilePath (stx : Syntax) : TermElabM System.FilePath
 
+/-- `path` lexically normalized (`.` dropped, each `..` cancelled against the component before it), and whether it
+stays in the directory it is relative to: a relative path that no `..` leads out of. -/
+private def normalizeIncluded (path : System.FilePath) : String × Bool := Id.run do
+  if path.isAbsolute then return (path.toString, false)
+  let mut out : Array String := #[]
+  for c in path.components do
+    if c == "" || c == "." then continue
+    if c == ".." && !out.isEmpty && out.back! != ".." then out := out.pop
+    else out := out.push c
+  return ("/".intercalate out.toList, out[0]? != some "..")
+
 @[builtin_term_elab includeStr] def elabIncludeStr : TermElab
   | `(include_str $path:term), _ => do
     let path ← evalFilePath path
@@ -443,7 +454,11 @@ private opaque evalFilePath (stx : Syntax) : TermElabM System.FilePath
     -- it runs) is in the working directory.
     let srcDir := (System.FilePath.mk ctx.fileName).parent.getD "."
     let path := srcDir / path
-    mkStrLit <$> IO.FS.readFile path
+    -- The package is the directory `lean` runs in, where Lake runs it: strict mode (`usage.strict`) forbids a file
+    -- outside it, and judges the read here, by its path, in place of the read's own observation
+    let (shown, inPackage) := normalizeIncluded path
+    unless inPackage do IO.observeBoundary "includeStr" shown
+    mkStrLit <$> IO.withoutBoundaryObservation (IO.FS.readFile path)
   | _, _ => throwUnsupportedSyntax
 
 @[builtin_term_elab Lean.Parser.Term.namedPattern] def elabNamedPatternErr : TermElab := fun stx _ =>
