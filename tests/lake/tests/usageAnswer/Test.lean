@@ -60,7 +60,7 @@ def constRow (n : Nat) (field : Field) (kinds : UInt8 := 1) : ConstRow :=
   | .exact => {level := .plain, name := `X, kinds, exact := d}
   | .value => {level := .plain, name := `X, kinds, value := d}
   | .sig => {level := .plain, name := `X, kinds, sig := d}
-  | .none => {level := .plain, name := `X, kinds}
+  | _ => {level := .plain, name := `X, kinds}
 
 def keyedCases : Array KeyedCase := #[
   {q := {kind := .const, names := #[`X], field := .semantic}, add := fun n c => {c with consts := #[constRow n .semantic]}},

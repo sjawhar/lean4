@@ -114,7 +114,10 @@ def main : IO UInt32 := do
     ("another entry of LD_LIBRARY_PATH", {base with
       env := base.env.map fun (k, v) => (k, if k == "LD_LIBRARY_PATH" then "/tc/lib/lean:/opt/lib" else v)}),
     ("a lean flag", {base with leanFlags := base.leanFlags.push "-DmaxRecDepth=1"}),
-    ("the module", {base with module := `Demo.C, setup := {base.setup with name := `Demo.C}})]
+    ("the module", {base with module := `Demo.C, setup := {base.setup with name := `Demo.C}}),
+    ("a plugin's initializer, its library's bytes the same", {base with
+      plugins := base.plugins.map fun p => {p with initFn := "initialize_Other"}}),
+    ("the source name's spelling alone", {base with sourceName := "Demo/B.lean"})]
   for (what, c) in differ do
     check failures (compileIdentity c != id0) s!"the identity changes when {what} changes"
   let fs ← failures.get

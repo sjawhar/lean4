@@ -17,7 +17,8 @@ def bytesOfHex (s : String) : ByteArray := Id.run do
   return out
 
 def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : CompileSpec := {
-  module := `M, sourcePath := dir / "M.lean", source := {sha256 := sha256Bytes "source".toUTF8, size := 6}
+  module := `M, sourcePath := dir / "M.lean", sourceName := "./M.lean"
+  source := {sha256 := sha256Bytes "source".toUTF8, size := 6}
   isModule := false, isPrelude := true, precompile := false, imports
   setup := {name := `M, importArts := ({} : NameMap ImportArtifacts).insert `A (.ofArrays #[#[dir / "A.olean"]])}
   leanPath := #[], leanFlags := #[], env := #[], plugins := #[], dynlibs := #[]
@@ -114,6 +115,10 @@ def main : IO UInt32 := do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
     return {w with spec := {w.spec with contribDigests := w.spec.contribDigests.insert `A (sha256Bytes "x".toUTF8)}}
+  expectRule failures "an import with no producer digest" "binding" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    return {w with spec := {w.spec with contribDigests := {}}}
   expectRule failures "an import whose compile read past the seal" "sealed-closure" fun dir => do
     let w ← mkWorld dir (fun c => {c with sealedRead := true})
     discard <| w.addEntry w.trace
