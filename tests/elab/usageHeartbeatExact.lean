@@ -34,7 +34,7 @@ open Lean
 
 /-- Elab tests whose commands shifted with recording on, and whose commands are each the same in repeated compiles. -/
 def files : List String :=
-  ["simpAutoUnfold.lean", "unfoldr.lean", "simpSInt.lean", "instantiateMVarsShadow.lean", "moduleUsageResolved.lean"]
+  ["simpAutoUnfold.lean", "unfoldr.lean", "simpSInt.lean", "instantiateMVarsShadow.lean", "grind_11086.lean"]
 
 /-- The `.hbreport` rows of one compile of `file`, by `line:column name`: the heartbeats used at its tightest check;
 `env` adds environment variables. -/
