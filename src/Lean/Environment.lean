@@ -3501,7 +3501,7 @@ where
       let fnames := arts.oleanParts (inServer := globalLevel ≥ .server)
       readModuleDataParts fnames
     else
-      if artsComplete then throw (notInImportArts i.module)
+      if artsComplete && i.module.isAnonymous then throw (notInImportArts i.module)
       modify fun s => { s with searchLoads := s.searchLoads.push i.module }
       readModuleDataPartsOfMod i.module
   -- .ir.sig + .ir (optional)
@@ -3511,7 +3511,7 @@ where
       -- Producer (e.g., Lake) should limit parts to the proper import level.
       readModuleDataParts arts.irParts
     else
-      if artsComplete then throw (notInImportArts i.module)
+      if artsComplete && i.module.isAnonymous then throw (notInImportArts i.module)
       modify fun s => { s with searchLoads := s.searchLoads.push i.module }
       readIRPartsOfMod i.module
 
