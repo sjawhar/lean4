@@ -2645,15 +2645,15 @@ def usageAdmission : JobM (Option (FilePath × String)) := do
 
 /--
 The saved trace `saved` as the build's reuse routes may take it (C4): none when the toolchain is not admitted
-(`usageAdmission`), so that nothing replays; none when a keep wrote it (`SavedTrace.usageKeep?`) under a control
-generation other than the one this build read, or this build could not read the control, so that the module goes to the
-decision again.
+(`usageAdmission`), so that nothing replays; none when a keep wrote it (`SavedTrace.usageKeep?`) and the control this
+build read is off, or of a generation other than the keep's, or could not be read, so that the module goes to the
+decision again. Generations of two stores can be equal, so an off control undoes a keep whatever its generation.
 -/
 def usableTrace (saved : SavedTrace) : JobM SavedTrace := do
   if (← usageAdmission).isSome then return .missing
   let some g := saved.usageKeep? | return saved
   match ← (← getBuildContext).usage.store.control with
-  | .ok c => return if c.generation == g then saved else .missing
+  | .ok c => return if c.enabled && c.generation == g then saved else .missing
   | .error _ => return .missing
 
 /--
@@ -4721,12 +4721,15 @@ where
   no key gets no entry, as it gets no Lake cache entry (the cache step's rule, by its saved read
   record): `jobHash` is the key every fresh tree computes, so `lake cache put` would publish outputs
   it does not describe. `cacheSkipped` alone does not say so, since a replay or a restore of such
-  outputs computes them afresh.
+  outputs computes them afresh. Outputs a keep restored (a trace with `usageKeep`) get no entry
+  either: a restore by input hash takes no decision, so it would keep them across a change of the
+  control's generation.
   -/
   trackOutputsIfEnabled (jobHash : Hash) arts : JobM ModuleOutputArtifacts := do
     if arts.untraced || arts.cacheSkipped then return arts
     if let some ref ← Internal.getOutputsRef? mod.pkg then
       unless (← ModuleReads.load mod.readsFile (fresh := false)).known do return arts
+      if (← readTraceFile mod.traceFile).usageKeep?.isSome then return arts
       let inputHash := (← serviceInputHashes.atomically (m := BaseIO) (return (← get).find? mod.name)).getD
         jobHash
       let (arts, ltar) ← id do
