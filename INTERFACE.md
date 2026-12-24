@@ -9,7 +9,10 @@ Changes:
   the exits differ or nothing is newly invalid, and then in the replacements' phase only its replacements (step 7).
   A missing module blames a removal of it, or of an importer of it that is not built either (step 8). The round cap
   names a later pass for replacements too (step 13). `apply` refuses a cone without its row's module and a `modules`
-  entry that is not a name (section `apply`).
+  entry that is not a name (section `apply`). A round excepts the message log of a module outside its cone when the
+  log is its only difference (step 7: the whole run hfpkm split on Linux.Model.Draft.ExecReceipt85's log, which Lake
+  compiles again once a round and which is not the same from one compile to the next); each round's record in brief
+  goes to the progress log as it ends.
 - Revision 29 (SpeedLead's deep and quality gates on fd3e1129, with the lead's cone guard): a round whose two builds
   differ makes invalid every edited proposal whose cone holds what differs, the verified ones too, and a verified one
   so made invalid ends the pass as the restored build's log rule does (step 7); one transition withdraws a verified
@@ -657,9 +660,13 @@ verified (exit 2, naming the module, before anything is written).
    removals. The rest of the group is tried again. A verified proposal so made invalid ends the pass, as the restored
    build's does (step 10): the others verified with it go back to the rounds without it, a new pass. Each output and
    file that differed is recorded as seen to differ between two builds of the same sources. Otherwise the first build
-   is compared with the baseline (step 4, the round's edited modules masked), but for the outputs of a module outside
-   the round's cone (no edited source in its closure) that were already seen to differ between two builds of the same
-   sources: those say nothing of the round's edits, and the round records them as `excepted`.
+   is compared with the baseline (step 4, the round's edited modules masked), but for two kinds of difference of a
+   module outside the round's cone (no edited source in its closure): an output already seen to differ between two
+   builds of the same sources, and a message log that is the module's only difference (`log`; its other outputs the
+   same, as when Lake compiles it again for an input outside its imports and its messages are not the same from one
+   compile to the next). Neither says anything of the round's edits: no import of the module changed, and no module
+   reads its messages. The round records them as `excepted`. Inside the cone a log difference is blamed as any other,
+   and outside it any other kind (an `.olean`, a `trace` that does not parse) is not excepted.
 8. The verdict of a round. A round passes when its build exits 0 and nothing differs: its group joins the verified
    candidates. Otherwise, of the modules of the build graph that differ, those none of whose closure differs are
    blamed on the group: such a module, when it is a candidate of the group, drops its own proposal; else every

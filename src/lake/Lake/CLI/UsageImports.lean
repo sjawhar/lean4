@@ -3628,9 +3628,15 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
             break
           continue
         let dAll ← diffSnapshots base snap owners root editedNow ignore sameHeader
-        -- An output already seen to differ between two builds of the same sources, of a module no edited source
-        -- reaches (outside the round's cone), says nothing of the round's edits: it is excepted, and recorded so
-        let (excepted, kept) := dAll.splitSeen (!coneNow.contains ·) fun m k => nondetOutputs.contains (m, k)
+        -- Of a module no edited source reaches (outside the round's cone), an output already seen to differ between two
+        -- builds of the same sources, or a message log that is its only difference (`log`, step 4: its other outputs
+        -- the same, as when Lake compiles it again for an input outside the imports and its messages are not the same
+        -- from one compile to the next), says nothing of the round's edits: no import of it changed, and no module
+        -- reads its messages. It is excepted, and recorded so
+        let logOnly : Std.HashSet Name := dAll.modules.foldl (init := {}) fun s (m, ks) =>
+          if !coneNow.contains m && ks.all (· == "log") then s.insert m else s
+        let (excepted, kept) := dAll.splitSeen (!coneNow.contains ·) fun m k =>
+          nondetOutputs.contains (m, k) || logOnly.contains m
         let d := { dAll with modules := kept }
         let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m =>
           let o := outputsIn snap owners m.name
