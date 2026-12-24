@@ -8,15 +8,16 @@ an annotation another selector, or a selector the writer does not ask changes it
 string literals are not call sites, nor are the recorders' own definitions. -/
 open Lean ModuleUsage
 
-/-- Each recorder, with the kinds of read it records (`Lean.AttributedRead.kind`): `noteFoundIn` and `noteResolvedIn`
-record the kind of the view they are given, or their unknown-view kind. -/
+/-- Each recorder, with the kinds of read it records (`Lean.AttributedRead.kind`): `noteFoundIn`, `noteResolvedIn` and
+`noteSigIn` record the kind of the view they are given, or their unknown-view kind. -/
 def recorders : Array (String × Array UInt8) := #[
   ("noteFound", #[1]), ("noteFoundIn", #[18, 19, 1]), ("noteFoundPrivate", #[19]), ("noteFoundProvider", #[20]),
   ("noteResolved", #[2]), ("noteResolvedIn", #[21, 22, 2]), ("noteUsageDecl", #[3]), ("noteUsageModule", #[4]),
   ("noteUsageScope", #[5]), ("noteUsageState", #[6]), ("noteUsageInstance", #[7]), ("noteUsageHeaders", #[8]),
   ("noteFoundAll", #[10]), ("noteAllResolved", #[11]), ("noteModuleMember", #[12]), ("noteModuleList", #[13]),
   ("noteModuleIdx", #[14]), ("noteModuleOrder", #[15]), ("noteToolchainInfo", #[16]), ("getGithash", #[16]),
-  ("noteModulesUnderAnyRuntimeIR", #[17]), ("noteImportAllModules", #[23])]
+  ("noteModulesUnderAnyRuntimeIR", #[17]), ("noteImportAllModules", #[23]), ("noteSigIn", #[33, 34, 35]),
+  ("noteSigPrivate", #[34]), ("noteSigProvider", #[36]), ("noteBodyRead", #[9])]
 
 def isIdentChar (c : Char) : Bool := c.isAlphanum || c == '_' || c == '.' || c == '\'' || c == '?' || c == '!'
 
@@ -75,7 +76,8 @@ def selectorNames (ks : Array UInt8) : Array String := ks.flatMap fun k => (sele
 /-- The recorders each slice of the plan adds beyond the base (C3's slice manifest), by slice. S1 adds none: the
 recorders above are its base. A slice that changes `lean` adds its recorders to `recorders`, its row here, and its
 `builtin_initialize registerUsageSlice` line. -/
-def sliceRecorders : Array (Name × Array String) := #[]
+def sliceRecorders : Array (Name × Array String) :=
+  #[(`S5h, #["noteSigIn", "noteSigPrivate", "noteSigProvider", "noteBodyRead"])]
 
 /-- The registry's issues: a registered slice with no row in `table`, a registered slice one of whose recorders has no
 call site in the source (`called`), and an unregistered slice one of whose recorders has one. -/

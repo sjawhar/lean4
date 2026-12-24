@@ -127,11 +127,12 @@ structure ExportedAxiomsState where
 
 instance : Inhabited ExportedAxiomsState := ⟨{}⟩
 
-/-- Look up pre-computed axioms for an imported declaration. -/
+/-- Look up pre-computed axioms for an imported declaration. The read is of `c`'s entry in its module's
+`exportedAxiomsExt` array alone (C1 row 4, `entry`): an edit of `c`'s proof that keeps its axioms changes no answer. -/
 def ExportedAxiomsState.find? (s : ExportedAxiomsState) (env : Environment)
     (c : Name) : Option (Array Name) :=
-  -- usage selector: provider
-  match noteFoundProvider c (env.getModuleIdxFor? c) with
+  -- usage selector: loaded
+  match noteUsageDecl `Lean.exportedAxiomsExt c (env.getModuleIdxFor? c) with
   | some modIdx =>
     if h : modIdx.idx < s.importedModuleEntries.size then
       match s.importedModuleEntries[modIdx.idx].binSearch (c, #[]) (fun a b => Name.quickLt a.1 b.1) with
@@ -150,7 +151,10 @@ module boundaries.
 builtin_initialize exportedAxiomsExt :
     PersistentEnvExtension (Name × Array Name) (Name × Array Name) ExportedAxiomsState ←
   -- storeExportedAxioms fills localEntries before ordinary module output.
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some true }) (exportStateImports := false) {
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some true, declKeyed := true })
+    (entryKey? := some (·.1)) (exportStateImports := false) {
+    -- the name its `entry` questions take (`ExportedAxiomsState.find?`)
+    name          := `Lean.exportedAxiomsExt
     mkInitial     := pure {}
     addImportedFn := fun importedEntries => pure { importedModuleEntries := importedEntries }
     addEntryFn    := fun s _ => s

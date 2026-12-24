@@ -368,7 +368,7 @@ def getErasedInstances : CoreM (PHashSet Name) :=
 @[noinline]
 def isInstanceCore (env : Environment) (declName : Name) : Bool :=
   -- usage selector: privateConst
-  noteFoundPrivate declName <|
+  noteSigPrivate declName <|
     Meta.instanceExtension.getStateRaw (genRecorded := true) env |>.instanceNames.contains declName
 
 def isInstance (declName : Name) : CoreM Bool :=
@@ -377,14 +377,14 @@ def isInstance (declName : Name) : CoreM Bool :=
 @[noinline]
 def getInstancePriority? (declName : Name) : CoreM (Option Nat) := do
   -- usage selector: privateConst
-  let some entry := noteFoundPrivate declName <|
+  let some entry := noteSigPrivate declName <|
     Meta.instanceExtension.getStateRaw (genRecorded := true) (← getEnv) |>.instanceNames.find? declName | return none
   return entry.priority
 
 @[noinline]
 def getInstanceAttrKind? (declName : Name) : CoreM (Option AttributeKind) := do
   -- usage selector: privateConst
-  let some entry := noteFoundPrivate declName <|
+  let some entry := noteSigPrivate declName <|
     Meta.instanceExtension.getStateRaw (genRecorded := true) (← getEnv) |>.instanceNames.find? declName | return none
   return entry.attrKind
 

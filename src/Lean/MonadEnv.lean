@@ -28,13 +28,13 @@ def withEnv [Monad m] [MonadFinally m] [MonadEnv m] (env : Environment) (x : m �
     setEnv saved
 
 def isInductiveCore (env : Environment) (declName : Name) : Bool :=
-  env.findAsync? declName matches some { kind := .induct, .. }
+  env.findConstSig? declName matches some { kind := .induct, .. }
 
 def isInductive [Monad m] [MonadEnv m] (declName : Name) : m Bool :=
   return isInductiveCore (← getEnv) declName
 
 def isRecCore (env : Environment) (declName : Name) : Bool :=
-  env.findAsync? declName matches some { kind := .recursor, .. }
+  env.findConstSig? declName matches some { kind := .recursor, .. }
 
 def isRec [Monad m] [MonadEnv m] (declName : Name) : m Bool :=
   return isRecCore (← getEnv) declName
@@ -61,23 +61,34 @@ def isRec [Monad m] [MonadEnv m] (declName : Name) : m Bool :=
     | none       => failK ()
   | _ => failK ()
 
+/-- `k` with what `sel` picks from the statement data (`ConstSig.Data`) of the constant `e` names, if it is of kind
+`kind`, else `failK`. An imported constant's lookup reads its statement alone (`findConstSig?`): a constant of another
+kind costs no read of its value. A constant of the current module, whose statement data comes with its elaboration, is
+read whole (`ofInfo`). -/
+@[inline] def matchConstSigData [Monad m] [MonadEnv m] (e : Expr) (failK : Unit → m α) (kind : ConstantKind)
+    (sel : ConstSig.Data → Option β) (ofInfo : ConstantInfo → Option β) (k : β → List Level → m α) : m α := do
+  let .const constName us := e | failK ()
+  let env ← getEnv
+  let some s := env.findConstSig? constName | failK ()
+  if s.kind != kind then failK () else
+  let v? := match s.data? with
+    | some d => sel d
+    | none => (env.find? constName).bind ofInfo
+  match v? with
+  | some v => k v us
+  | none => failK ()
+
 @[inline] def matchConstInduct [Monad m] [MonadEnv m] (e : Expr) (failK : Unit → m α) (k : InductiveVal → List Level → m α) : m α :=
-  matchConst e failK fun cinfo us =>
-    match cinfo with
-    | ConstantInfo.inductInfo val => k val us
-    | _                           => failK ()
+  matchConstSigData e failK .induct (fun | .induct val => some val | _ => none)
+    (fun | .inductInfo val => some val | _ => none) k
 
 @[inline] def matchConstCtor [Monad m] [MonadEnv m] (e : Expr) (failK : Unit → m α) (k : ConstructorVal → List Level → m α) : m α :=
-  matchConst e failK fun cinfo us =>
-    match cinfo with
-    | ConstantInfo.ctorInfo val => k val us
-    | _                         => failK ()
+  matchConstSigData e failK .ctor (fun | .ctor val => some val | _ => none)
+    (fun | .ctorInfo val => some val | _ => none) k
 
 @[inline] def matchConstRec [Monad m] [MonadEnv m] (e : Expr) (failK : Unit → m α) (k : RecursorVal → List Level → m α) : m α :=
-  matchConst e failK fun cinfo us =>
-    match cinfo with
-    | ConstantInfo.recInfo val => k val us
-    | _                        => failK ()
+  matchConstSigData e failK .recursor (fun | .recursor val => some val | _ => none)
+    (fun | .recInfo val => some val | _ => none) k
 
 def hasConst [Monad m] [MonadEnv m] (constName : Name) (skipRealize := true) : m Bool := do
   return (← getEnv).contains (skipRealize := skipRealize) constName

@@ -148,7 +148,7 @@ def getMatcherInfo? (env : Environment) (declName : Name) : Option MatcherInfo :
   let .str _ s := declName.eraseMacroScopes | none
   guard <| s.startsWith "match_"
   -- usage selector: privateConst
-  noteFoundPrivate declName <|
+  noteSigPrivate declName <|
     (PersistentEnvExtension.getStateRaw (asyncDecl := declName) extension env).2.map.find? declName
 
 end Extension

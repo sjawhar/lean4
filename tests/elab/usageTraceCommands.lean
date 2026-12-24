@@ -120,3 +120,25 @@ run_cmd do Lean.logInfo m!\"{(← Lean.getEnv).contains ``fwd.eq_1}\"
   require (!asked.isEmpty) "UNKNOWN: the run_cmd command asked nothing about fwd.eq_1"
   IO.println s!"a constant a later command realizes has no local answer for an earlier command: \
     {asked.all fun i => (c.localAnswers.find? (·.1 == i)).isNone}"
+  -- R4 for a statement: `attribute [instance] g` in a later command adds an own-table entry of `g`, so the commands
+  -- that read it (`isInstance`) before and after get different local answers of `g`'s statement
+  IO.FS.writeFile (dir / "F.lean") "import Lean
+open Lean Meta Elab Command
+class Cl where
+  x : Nat
+def g : Cl := ⟨1⟩
+run_cmd do logInfo m!\"{← liftCoreM (isInstance ``g)}\"
+attribute [instance] g
+run_cmd do logInfo m!\"{← liftCoreM (isInstance ``g)}\"
+"
+  compile dir "F" #["--qtrace=F.qtrace", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}"]
+  let t ← IO.ofExcept <| Trace.decode? (← IO.FS.readBinFile (dir / "F.qtrace"))
+  let fsrc := (← IO.FS.readFile (dir / "F.lean")).toUTF8
+  let answers := t.commands.filterMap fun c => do
+    guard <| (String.fromUTF8! (fsrc.extract c.startPos c.stopPos)).startsWith "run_cmd"
+    let i ← c.questions.find? fun i =>
+      let q := t.questions[i]!.1
+      q.kind == .const && q.names == #[`g] && q.field == .sig
+    (c.localAnswers.find? (·.1 == i)).map (·.2)
+  require (answers.size == 2) s!"UNKNOWN: {answers.size} of F's 2 run_cmd commands have a local answer of g's statement"
+  IO.println s!"a later command's own-table entry changes the local answer of a statement: {answers[0]! != answers[1]!}"

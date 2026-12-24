@@ -145,7 +145,7 @@ def getStructureInfo? (env : Environment) (structName : Name) : Option Structure
   match env.getModuleIdxFor? structName with
   | some modIdx =>
     -- usage selector: provider
-    noteFoundProvider structName <|
+    noteSigProvider structName <|
       structureExt.getModuleEntriesRaw env modIdx |>.binSearch { structName } StructureInfo.lt
   | none        => (structureState env).map.find? structName
 

@@ -97,8 +97,9 @@ def getReducibilityStatusCore (env : Environment) (declName : Name) : Reducibili
     status
   else match env.getModuleIdxFor? declName with
   | some modIdx =>
+    -- the status a declaration's own module gives it is part of its statement (C1 row 1 field `sig`)
     -- usage selector: provider
-    match noteFoundProvider declName <|
+    match noteSigProvider declName <|
         (reducibilityCoreExt.getModuleEntriesRaw env modIdx).binSearch (declName, .semireducible) (fun a b => Name.quickLt a.1 b.1) with
     | some (_, status) => status
     | none => .semireducible
