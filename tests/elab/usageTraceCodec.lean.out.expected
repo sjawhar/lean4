@@ -183,4 +183,4 @@ moduleOrder providers: question 0: a moduleOrder question has field providers
 toolchainInfo providers: question 0: a toolchainInfo question has field providers
 modulesUnder providers: question 0: a modulesUnder question has field providers
 7
-read kinds of command 7: #[24 Lean.indirectModUseExt Demo.f]
+kind-24 reads of command 7: #[24 Lean.indirectModUseExt Demo.f]

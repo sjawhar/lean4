@@ -154,6 +154,7 @@ def views (failures : IO.Ref (Array String)) : IO Unit := do
   let viewOf (recs : Array Contrib) (imports : Array Import) (q : Question) : IO Digest :=
     return (← answerIn recs imports q (rootIsModule := true)).digest
   let constX (s : Selector) : Question := {kind := .const, names := #[`X], selector := s, field := .semantic}
+  let entryX : Question := {kind := .entry, names := #[`ext, `X], selector := .loaded, field := .providers}
   -- one module reached by plain, `public`, `import all` and `meta` paths: Lean's fixed point, in any order
   let l := {modRecord `L with consts := #[constRow 3 .semantic (view := .private)]}
   let a := modRecord `A #[{module := `L, importAll := true, isExported := false}]
@@ -182,13 +183,9 @@ def views (failures : IO.Ref (Array String)) : IO Unit := do
     "views: a private-only constant is absent through publicConst"
   check failures ((← viewOf #[lp] pubAll (constX .privateConst)) == dig 1)
     "views: a private-only constant is present through privateConst for an import all importer"
-  check failures ((← viewOf #[lp] pubAll {kind := .entry, names := #[`ext, `X], selector := .loaded,
-      field := .providers}) ==
-      Lean.ModuleUsage.Answer.ordered #[(`L, dig 2)])
+  check failures ((← viewOf #[lp] pubAll entryX) == Lean.ModuleUsage.Answer.ordered #[(`L, dig 2)])
     "views: a private-only entry is present through loaded for an import all importer"
-  check failures ((← viewOf #[lp] #[{module := `L}] {kind := .entry, names := #[`ext, `X], selector := .loaded,
-      field := .providers}) ==
-      Digest.absent)
+  check failures ((← viewOf #[lp] #[{module := `L}] entryX) == Digest.absent)
     "views: a private-only entry is absent through loaded for a plain importer"
   let constY (s : Selector) : Question := {kind := .const, names := #[`Y], selector := s, field := .semantic}
   check failures ((← viewOf #[lp] pubAll (constY .privateConst)) == Digest.absent)
@@ -225,9 +222,7 @@ def views (failures : IO.Ref (Array String)) : IO Unit := do
   let lo := {modRecord `L with entries := #[(.exported, `ext, `X, dig 10), (.ir, `ext, `X, dig 11)]}
   let co := modRecord `C #[{module := `L, isMeta := true, isExported := false}]
   let irOnly : Array Import := #[{module := `C, isMeta := true}]
-  check failures ((← viewOf #[lo, co] irOnly {kind := .entry, names := #[`ext, `X], selector := .loaded,
-      field := .providers}) ==
-      Lean.ModuleUsage.Answer.ordered #[(`L, dig 11)])
+  check failures ((← viewOf #[lo, co] irOnly entryX) == Lean.ModuleUsage.Answer.ordered #[(`L, dig 11)])
     "views: an IR-only import answers loaded questions from its IR part"
   check failures ((← viewOf #[lo, co] irOnly qmL) == Lean.ModuleUsage.Answer.closureEntry {
       module := `L, importAll := false, isExported := false, isMeta := true, irPhases := .comptime, hasData := false,
