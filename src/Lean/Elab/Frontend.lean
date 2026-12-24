@@ -11,6 +11,7 @@ public import Lean.Language.Lean
 public import Lean.Server.References
 public import Lean.Util.Profiler
 import Lean.Compiler.Options
+import all Lean.Environment  -- for `EnvironmentHeader.regions`, which `--incr-save` compacts the snapshot against
 import all Lean.Compiler.InitAttr  -- for `getRegularInitAttrModIdxsRaw` on snapshot save
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
