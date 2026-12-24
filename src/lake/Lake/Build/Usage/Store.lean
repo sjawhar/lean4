@@ -63,13 +63,13 @@ public structure FileDigest where
   stamp : FileStamp
   sha256 : Sha256
 
-/-- One contributor of an item under a question: the module, the SHA-256 of the record that holds the item, the level
-the record was read at and whether with its data (else for its IR only), and the item's digest. -/
+/-- One contributor of an item under a question: the module, the SHA-256 of the record that holds the item, the view
+it was read through (`Contrib.items` at a view and an `isExported`, or `Contrib.initsItem?`, as the answerer names it),
+and the item's digest. -/
 public structure Contributor where
   module : Name
   contrib : String
-  level : LoadLevel
-  hasData : Bool
+  view : String
   digest : Digest
 
 /-- What one build shares between its decisions. -/
@@ -77,9 +77,10 @@ public structure Memo where
   files : IO.Ref (Std.HashMap String FileDigest)
   /-- Each record read, by the hex of its SHA-256. -/
   contribs : IO.Ref (Std.HashMap String Contrib)
-  /-- From each question to every contributor of an item under it, over the records indexed so far (`indexed`). -/
+  /-- From each question's item key (`Question.itemKey`) to every contributor of an item under it, over the records
+  indexed so far (`indexed`). -/
   index : IO.Ref (Std.HashMap Question (Array Contributor))
-  /-- The records already in `index`, as `<sha256>:<level tag>:<hasData>`. -/
+  /-- The record views already in `index`, as `<sha256>:<view>`. -/
   indexed : IO.Ref (Std.HashSet String)
   /-- How many indexed records declare each name. -/
   declarers : IO.Ref (Std.HashMap Name Nat)
