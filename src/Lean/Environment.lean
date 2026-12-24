@@ -87,12 +87,9 @@ opaque EnvExtensionStateSpec : (α : Type) × Inhabited α := ⟨Unit, ⟨()⟩�
 @[expose] def EnvExtensionState : Type := EnvExtensionStateSpec.fst
 instance : Inhabited EnvExtensionState := EnvExtensionStateSpec.snd
 
--- Stand-ins for interface I2 of S1U1aRecords (`Lean.Util.UsedByChecks`), with its signatures, until that unit's
--- recorders are merged; this block goes then.
-@[inline] def noteModuleMember {α : Type} (_mod : @& Name) (x : α) : α := x
-@[inline] def noteModuleList {α : Type} (x : α) : α := x
-@[inline] def noteModuleIdx {α : Type} (_mod : @& Name) (x : α) : α := x
-@[inline] def noteModuleOrder {α : Type} (_a _b : @& Name) (x : α) : α := x
+-- Stand-in for S1U1aRecords' recorder of `modulesUnder`'s `anyRuntimeIR` (`Lean.Util.UsedByChecks`), with its
+-- signature, until that unit's recorder is merged; it goes then.
+@[inline] def noteModulesUnderAnyRuntimeIR {α : Type} (_pfx : @& Name) (x : α) : α := x
 
 /--
 A handle on an imported module: its position in the import order, private, and its name. Code reads the position only
@@ -302,17 +299,16 @@ def EnvironmentHeader.importAllModules (self : EnvironmentHeader) : Array Effect
   noteModuleList self.importAllModulesRaw
 
 /-- The effective import of module `idx`. A read records a `module` question for it (`noteModuleMember`), whose answer
-is the module's level in the closure. -/
+is the module's whole effective import in the closure. -/
 def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleIdx) : EffectiveImport :=
   noteModuleMember idx.module self.modulesRaw[idx.idx]!
 
-/-- Whether some module of `modules` satisfies `p`. Records a `module` question for the first module that does, whose
-answer holds the modifiers `p` reads, so that the answer `true` holds while that module stays; for the answer `false`,
-the closure's module list (`noteModuleList`). -/
-def EnvironmentHeader.anyModule (self : EnvironmentHeader) (p : EffectiveImport → Bool) : Bool :=
-  match self.modulesRaw.find? p with
-  | some mod => noteModuleMember mod.module true
-  | none => noteModuleList false
+/-- Whether some module whose name has the prefix `pfx` (`Name.isPrefixOf`) has IR for the runtime phase
+(`irPhases != .comptime`). Records the `anyRuntimeIR` question about the modules under `pfx`
+(`noteModulesUnderAnyRuntimeIR`), so that modules under other prefixes joining or leaving change nothing. -/
+def EnvironmentHeader.anyRuntimeIRUnder (self : EnvironmentHeader) (pfx : Name) : Bool :=
+  noteModulesUnderAnyRuntimeIR pfx <|
+    self.modulesRaw.any fun mod => pfx.isPrefixOf mod.module && mod.irPhases != .comptime
 
 /-- The handle of the module at position `idx` of `modulesRaw`, for the positions the imported-constants views hold.
 Records nothing. -/
