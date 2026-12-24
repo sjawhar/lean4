@@ -248,8 +248,11 @@ structure EnvironmentHeader where
   isModule     : Bool         := false
   /-- Direct imports -/
   imports      : Array Import := #[]
-  /-- Compacted regions for all imported modules. Objects in compacted memory regions do no require any memory management. -/
-  regions      : Array CompactedRegion := #[]
+  /-- Compacted regions for all imported modules. Objects in compacted memory regions do no require any memory
+  management. Private: a region's size and file reveal its module's data, which no question of the usage trace
+  describes, so only the loader, `freeRegions`, `displayStats` and the `--incr-save` writer (`Lean.Elab.runFrontend`,
+  under `import all`) read them. -/
+  private regions : Array CompactedRegion := #[]
   /--
   Direct and transitive imports. Modules are given with their effective import modifiers, not their
   original ones. Each module is listed at most once, at the position of its `ModuleIdx`. Read through the recording
