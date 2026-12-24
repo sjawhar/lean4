@@ -277,7 +277,7 @@ public def buildServiceDir : FilePath := "/etc/theorem/build-service"
 /-- The cache service that Lake's usage-store defaults name (`remoteCacheSettings`). -/
 public def defaultRemoteCache : String := "lake-usage"
 
-/-- `s` as one word of a `sh` command: as it is when it holds only `[A-Za-z0-9_./-]`, else quoted. -/
+/-- `s` as one word of a `sh` command: as it is when it holds only letters, digits, `_`, `.`, `-` and `/`, else quoted. -/
 def shellWord (s : String) : String :=
   if !s.isEmpty && s.all fun c => c.isAlphanum || c == '_' || c == '.' || c == '/' || c == '-' then s
   else "'" ++ s.replace "'" "'\\''" ++ "'"
