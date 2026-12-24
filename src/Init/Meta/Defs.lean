@@ -41,7 +41,9 @@ opaque getGithash (u : Unit) : String
 /-- The git commit the toolchain was built from. A function, not a constant, so that every read goes through
 `getGithash` and is recorded: `never_extract` keeps a caller's compile from computing a call once as a closed term,
 and `noinline` keeps the call to `getGithash` in this function. -/
-@[never_extract, noinline] def githash (_ : Unit := ()) : String := getGithash ()
+@[never_extract, noinline] def githash (_ : Unit := ()) : String :=
+  -- usage selector: closure
+  getGithash ()
 
 /-- Whether the process read the githash before the usage recorder installed its hook (`lean_set_githash_read_hook`,
 `src/runtime/platform.cpp`), as a closed constant that a module initializer computes does. -/

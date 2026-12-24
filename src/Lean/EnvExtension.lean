@@ -232,9 +232,12 @@ def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Nam
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name false else
   match env.getModuleIdxFor? declName with
-  | some modIdx => noteUsageDecl ext.name declName <|
-    (ext.getModuleEntriesRaw env modIdx).binSearchContains declName Name.quickLt
+  | some modIdx =>
+    -- usage selector: loaded
+    noteUsageDecl ext.name declName <|
+      (ext.getModuleEntriesRaw env modIdx).binSearchContains declName Name.quickLt
   | none        =>
+    -- usage selector: loaded
     noteUsageDecl ext.name declName <|
       (PersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) ext env).2.contains declName
 
@@ -315,11 +318,13 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) 
   if ext.refused then EnvExtension.refuseDescriptor ext.name none else
   match env.getModuleIdxFor? declName with
   | some modIdx =>
+    -- usage selector: loaded
     match noteUsageDecl ext.name declName <|
         (ext.getModuleEntriesRaw (level := level) env modIdx).binSearch (declName, default) (fun a b => Name.quickLt a.1 b.1) with
     | some e => some e.2
     | none   => none
   | none =>
+    -- usage selector: loaded
     noteUsageDecl ext.name declName <|
       (ext.toPersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
 
@@ -328,9 +333,12 @@ def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environmen
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name false else
   match env.getModuleIdxFor? declName with
-  | some modIdx => noteUsageDecl ext.name declName <|
-    (ext.getModuleEntriesRaw env modIdx).binSearchContains (declName, default) (fun a b => Name.quickLt a.1 b.1)
+  | some modIdx =>
+    -- usage selector: loaded
+    noteUsageDecl ext.name declName <|
+      (ext.getModuleEntriesRaw env modIdx).binSearchContains (declName, default) (fun a b => Name.quickLt a.1 b.1)
   | none        =>
+    -- usage selector: loaded
     noteUsageDecl ext.name declName <|
       (ext.toPersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
 

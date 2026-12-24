@@ -2,8 +2,9 @@ import Lean
 open Lean
 
 /-!
-The questions that reads of the environment's module data and of the githash ask (C1 rows 19 to 23, LINUX-2693), from
-the recorder's snapshot (`Lean.Util.UsedByChecks`). Each check reads modules that no other check reads, and a check that
+The questions that reads of the environment's module data and of the githash ask (`module`, `modules`, `moduleIdx`,
+`moduleOrder`, `toolchainInfo`), from the recorder's snapshot (`Lean.Util.UsedByChecks`). Each check reads modules that
+no other check reads, and a check that
 requires the absence of a question that the recorder keeps as one flag per process (`modules`, `toolchainInfo`) runs
 before the check that asks it. Every read is an argument of an IO step that is not inlined (`now`), so that the compiler
 cannot move it past the snapshot that follows it.
