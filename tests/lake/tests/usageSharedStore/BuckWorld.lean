@@ -41,7 +41,8 @@ def main (args : List String) : IO UInt32 := do
     isModule := false, isPrelude := true, precompile := false, imports := #[{module := `A}]
     setup := {name := `M, importArts := arts}
     leanPath := #[], leanFlags := #[], env := #[], plugins := #[], dynlibs := #[]
-    compilerDigest := sha256Bytes "compiler".toUTF8, toolchainGithash := "g", toolchainDigest := "", release := ""
+    compilerDigest := sha256Bytes "compiler".toUTF8, coreContribDigest := sha256Bytes "core".toUTF8
+    toolchainGithash := "g", toolchainDigest := "", release := ""
     toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
     contribDigests := ({} : NameMap Sha256).insert `A (sha256Bytes contrib) }
   IO.FS.writeFile (dir / "COMPILE.json") (← IO.ofExcept spec.toJson).compress
