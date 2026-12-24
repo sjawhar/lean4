@@ -3,20 +3,21 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 34: Revision 23's `--scope`, `--coverage`, progress, records and `--roots`; the
-  deep review's generated sources and `--roots` checks (24); the quality, deep and final gates on 932e1358 (25); the
-  restored build's log-only rule (26), with SpeedLead's gates on 1664ecc4 (27); a library's binary owned by its linked
-  modules and a cut reach blamed on its cut (28, the whole run nlk7v order 2); the deep and quality gates on fd3e1129
-  with the lead's cone guard (29); the deep gate on 87f55b58 (30: a round's repeat names every proposal of the run
-  whose cone holds what differs, the replacement-phase fallback, a cut blamed only on a removal that took its module
-  out, the guard's own-module and name checks), with each round's brief record in the progress log; the deep gates on
-  4802c118 and 6afd112e (31, 32: noise is removed from the builds, a panic's backtrace by `LEAN_BACKTRACE=0`, not
-  excepted); the deep gate on 0215808987be (33: the guarantee's environment); the deep gate on a81c899a33e5 (34: every
-  difference outside a round's cone is compared, with no exception; `apply` writes a patch only when it is exactly
-  its row's verified proposals, from a record this toolchain's `verify` made, record version 2); and analyze's linear
-  reach checks and discovery orders in module indices (`1e00bd15b149`, `33583b608b03`). `.usage` version 21, the
-  base's.
-- Commit built: `7d73c650296c23caa91f113586a4c45ccf98d713` (sjawhar/lean4 `linux-2221/usage-imports`).
+- Implements: INTERFACE.md Revision 35: Revision 23's `--scope`, `--coverage`, progress, records and `--roots`; the
+  deep review's generated sources and `--roots` checks (24); the quality, deep and final gates on 932e1358 (25); a
+  library's binary owned by its linked modules and a cut reach blamed on its cut (28); the deep and quality gates on
+  fd3e1129 and 87f55b58 (29, 30: the replacement-phase fallback, a cut blamed only on a removal that took its module
+  out), with each round's brief record in the progress log; the deep gates on 4802c118 and 6afd112e (31, 32: noise is
+  removed from the builds, a panic's backtrace by `LEAN_BACKTRACE=0`, not excepted); the deep gate on 0215808987be
+  (33: the guarantee's environment); the deep gate on a81c899a33e5 (34: every difference outside a round's cone is
+  compared; `apply` writes a patch only when it is exactly its row's verified proposals, from a record this
+  toolchain's `verify` made); SpeedLead's review of 2f12418a916a (35: every build, the generation of a source and the
+  scope's traces included, in the forced environment; every module of the build graph compiled and compared in every
+  build; any difference between two builds of the same sources makes every proposal `invalid`, and the restored-build
+  passes of 26 to 30 are gone; `apply` takes only the whole edit set bound to its files, and no file added to the
+  workspace; record version 3); and analyze's linear reach checks and discovery orders in module indices
+  (`1e00bd15b149`, `33583b608b03`). `.usage` version 21, the base's.
+- Commit built: `c28af4c2a9360c3d44c4c0865f45924bd0ac6062` (sjawhar/lean4 `linux-2221/usage-imports`).
 - Lean core: as at the base, `59bd785f9649`; since `c7d620eb5173` only `src/lake/Lake/CLI`, ARTIFACT.md,
   INTERFACE.md and the Lake tests changed. The toolchain differs from the base's in Lake alone: `Lake.UsageSidecar`
   and its `parse?` are public; the CLI has `lake usage-imports`; `Lake.compileLeanModule` writes the environment of
@@ -24,16 +25,33 @@ toolchain replaces this record.
   `Lake.recBuildWithIndex` appends each module whose outputs a build fetches, as the JSON array of its name's
   components, to `LAKE_FETCH_TRACE` when that variable is set (`src/lake/Lake/Build/Index.lean`, `traceModuleFetch`).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  `gs://theorem-build-io/out/linux/release-integration/7d73c650296c23caa91f113586a4c45ccf98d713/toolchains/usage-imports-main-hvx8s-b5vxx.tar.zst`,
-  1,048,844,544 bytes, SHA-256 `58517363651e4deb5c4b6bb5af9b7cfcbaaed679686bd2a132c281f9e729c5da` (the Job's
-  receipt); the same bytes under `in/`, which build Jobs can read, as `toolchain-7d73c650296c-58517363651e.tar.zst`,
-  generation `1798124489173350`.
-- `lean --githash`: `7d73c650296c23caa91f113586a4c45ccf98d713`.
-- `lake --version`: `Lake version 5.0.0-src+7d73c65 (Lean version 4.36.0)`.
-- Job: `usage-imports-main-hvx8s` in `builds-linux`, 2026-12-24T14:14:49Z to 15:01:09Z: a clean build exit 0 (release
-  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (99
-  cases) exit 0. Memory peak 17,719,246,848 bytes. Result archive
-  `gs://theorem-build-io/out/linux/release-integration/7d73c650296c23caa91f113586a4c45ccf98d713/build/usage-imports-main-hvx8s-b5vxx.tar.zst`.
+  `gs://theorem-build-io/out/linux/release-integration/c28af4c2a9360c3d44c4c0865f45924bd0ac6062/toolchains/usage-imports-main-vgjt7-sqv7f.tar.zst`,
+  1,048,392,339 bytes, SHA-256 `2800d1dcff160573fba01d25702c10655ed91e04e63ae7192ef93907b01a48d0` (the Job's
+  receipt); the same bytes under `in/`, which build Jobs can read, as `toolchain-c28af4c2a936-2800d1dcff16.tar.zst`,
+  generation `1798135659970181`.
+- `lean --githash`: `c28af4c2a9360c3d44c4c0865f45924bd0ac6062`.
+- `lake --version`: `Lake version 5.0.0-src+c28af4c (Lean version 4.36.0)`.
+- Job: `usage-imports-main-vgjt7` in `builds-linux`, 2026-12-24T17:34:50Z to 18:07:16Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (98
+  cases) exit 0. Memory peak 17,998,602,240 bytes. Result archive
+  `gs://theorem-build-io/out/linux/release-integration/c28af4c2a9360c3d44c4c0865f45924bd0ac6062/build/usage-imports-main-vgjt7-sqv7f.tar.zst`.
+- Revision 35, red first (fast loop, server `12241618-e3502d`, runs `/work/jobtpl-fast/runs/srv-12241618-e3502d-N`):
+  the new cases (`09da7cd33277`, run 1 as `5574972fc426`, whose fixture still read record version 2) on
+  `2f12418a916a`'s code, `7d73c650296c`'s: `apply-ops` writes T.Edit's patch with T.Other's patch deleted (exit 0),
+  `apply-new-file` takes the record after T/NewConsumer.lean is added, `apply-guard` names the old cone guard,
+  `gen-env`'s generation sees `1 unset`, `scope-env` verifies T.Edit under a caller with `LEAN_BACKTRACE=1`, and
+  `determinism-outside`, `sampling-noise` and `sampling-reader` verify T.Edit. On the fix's tree (`fbb80fddbe98`, the
+  same as `c28af4c2a936`'s), `usageImportsVerify` passes whole, the eight with the existing cases that Revision 35
+  changed (run 10, 98 cases), and so does `usageImports` (run 8, its tests as in run 10). Controls on `c073d9e36e99`
+  (the fix's code; server `12241733-19175b`, runs
+  `/work/jobtpl-fast/runs/srv-12241733-19175b-N`), each failing its case: `scratch/ui-r35-ctl-conemods`
+  (`d69b6e810036`, each build compiles the cone's modules only; run 1: `sampling-reader` verifies T.Edit),
+  `-anylocal` (`3007614344be`, a baseline difference makes only its own module's proposal invalid; run 2:
+  `determinism-outside` builds a round), `-applydiffer` (`b0955f806f5e`, `apply` takes `determinism.differ` entries;
+  run 3: `apply-guard`'s first entry applies), `-nobind` (`f4151eec20c5`, the patches not bound to `edits`; run 4:
+  `apply-ops`' missing patch applies), `-nomember` (`69a58505eaf7`, the workspace's files not checked; run 5:
+  `apply-new-file`'s new importer applies), `-noforce` (`8be22c2c4d3c`, the generation and the traces without the
+  forced `LEAN_BACKTRACE` and compile directory; run 6: `gen-env` and `scope-env` fail).
 - Revision 34, red first (fast loop, server `12241344-584055`, runs `/work/jobtpl-fast/runs/srv-12241344-584055-N`):
   the tests (`2c7b0346c602`, `b365dc02d964`) on `a81c899a33e5`'s code, `cf88bf597059`'s, with the record version
   check of that code (`scratch/ui-r34-red-oldversion`, `559514b54398`; run 6): `apply-ops` fails at its first plant
@@ -206,24 +224,22 @@ in a generated source stays `unverified` (`generated-edit`); a CI graph that is 
 or whose two keys name one module, is refused (`roots-graph-stale`, `roots-graph-stale-outside`,
 `roots-graph-aliased`); a root no glob reaches and an executable's root are resolved as `lake build +M` resolves them
 (`roots-glob-root`, `roots-exe-root`); escaped names and generators inside the closure (`roots-unescaped`,
-`roots-gen-inside`, `roots-gen-missing`). Revisions 26 to 34 add: a restored build that differs only in a module's
-message log makes the proposals holding it `invalid`, and the others verified with them are built again without them
-in a new pass (`restored-log`, `restored-log-subset`, `restored-subset-instance`), at most 3 passes, after which they
-are `unverified` (`restored-log-limit`); a log that stays changed after the restored build drops the survivors
-(`restored-log-step`); a differing `.olean`, a missing or unreadable trace, or a later `.olean` after an earlier log
-difference still refuses the run (`restored-olean`, `restored-trace-missing`, `restored-trace-malformed`,
-`restored-olean-after-log`); a round's repeat that shows an output a proposal compared, or would compare, not to
-repeat makes it `invalid`, a verified one starting a new pass and a queued one leaving the queue
-(`round-repeat-verified`, `round-repeat-queued`), and a fallback in the replacements' phase takes the replacement
-alone (`replace-fallback`); a library's binary belongs to the modules linked into it (`lib-binary`); a module a cut
-import leaves unbuilt blames that cut, and a removed import still built blames nothing (`cut-reach`,
-`cut-bystander`); every difference outside a round's cone is compared, a log, an `.olean`, a value the original
-sources also gave (`log-outside`, `log-inside`, `olean-outside`, `rv7-orig-coincide`), and a panic's backtrace is kept
-out of the builds (`panic-outside`); each round's brief record is in the log as it ends (`round-repeat-queued`); and
-`apply` refuses a record whose difference, at any `when`, is in a written row's cone, whose row lacks its cone or has
-a cone without itself, or whose difference stands for no module of the graph or names one that is not a name
-(`apply-guard`), a patch that is not exactly its row's verified proposals, and a record whose version, revision,
-githash or build environment is not this toolchain's (`apply-ops`).
+`roots-gen-inside`, `roots-gen-missing`). Revisions 26 to 35 add: any difference between two builds of the same
+sources makes every proposal `invalid`, in the baseline (`determinism`, `determinism-outside`, `so-noise`,
+`seen-olean`, `rv7-noise-edit`, `rv7-step-olean`, `rv7-orig-coincide`, `sampling-noise`), a round's repeat
+(`round-repeat-verified`, `round-repeat-queued`, `replace-fallback`, `rv7-coincide`) or the restored build
+(`restored-log`, `restored-olean`, `restored-trace-missing`, `restored-trace-malformed`, `restored-log-plant`, where
+the planted module stays `dropped`); a library's binary belongs to the modules linked into it (`lib-binary`); a module a
+cut import leaves unbuilt blames that cut, and a removed import still built blames nothing (`cut-reach`,
+`cut-bystander`); every module of the build graph is compiled in every build, so a module that reads an edited source
+outside its imports drops the edit (`sampling-reader`); every difference outside a round's cone is compared, and one
+no later round repeats splits the group and blames nothing (`log-outside`, `log-inside`, `olean-outside`, `so-log`,
+`so-src`, `so-warn`); a panic's backtrace is kept out of the builds (`panic-outside`); every build, the generation of
+a source and the scope's traces included, is in the forced environment (`gen-env`, `scope-env`); each round's brief
+record is in the log as it ends (`round-repeat-queued`); and `apply` refuses any `determinism.differ` entry
+(`apply-guard`), a patch that is not exactly its row's verified proposals, a record whose version, revision, githash
+or build environment is not this toolchain's, and an edit set that is not whole or not bound to its files
+(`apply-ops`), and a file added to the workspace since `verify` read it (`apply-new-file`).
 
 Red first, each test against the toolchain before its change (fast-loop runs `/work/jobtpl-fast/runs/srv-12220753-128a66-N`):
 
