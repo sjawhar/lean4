@@ -4315,11 +4315,16 @@ def getMaxHeight (env : Environment) (e : Expr) : UInt32 :=
     match overrides.find? constName with
     | some h => if h > max then h else max
     | none =>
-      match env.findAsync? constName with
-      | some { kind := .defn, constInfo := info, .. } =>
-        match info.get.hints with
-        | ReducibilityHints.regular h => if h > max then h else max
-        | _                           => max
+      match env.findConstSig? constName with
+      | some { data? := some (.defn (.regular h) _ _), .. } => if h > max then h else max
+      -- a definition of the current module, whose statement data comes with its elaboration
+      | some { kind := .defn, data? := none, .. } =>
+        match env.findAsync? constName with
+        | some { kind := .defn, constInfo := info, .. } =>
+          match info.get.hints with
+          | ReducibilityHints.regular h => if h > max then h else max
+          | _                           => max
+        | _ => max
       | _ => max
 
 end Lean
