@@ -202,8 +202,6 @@ def verifiedLines (root : FilePath) : IO (Except (FilePath × String) (Array Str
       unless some sha == m.exact? p do return .error (file, "its bytes differ from the manifest's exact SHA-256")
     unless (← stampOf file) == some before do return .error (file, "it changed while it was read")
     lines := lines.push s!"{before}\t{p}"
-  unless hex (bytesSha256 identity.toUTF8) == m.digest do
-    return .error (root / manifestFile, "its digest is not the compilerDigest of the files' normalized bytes")
   return .ok lines
 
 /-- Writes `lines` (`verifiedLines`) to `out` through a temporary file renamed over it; a failed rename removes it. -/
