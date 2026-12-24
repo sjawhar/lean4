@@ -7,6 +7,7 @@ module
 prelude
 public import Lean.Util.ModuleUsage.Trace
 public import Lake.Build.Usage.Answer
+import Lean.Util.ToolchainDigest
 
 /-!
 # The decision (C5)
@@ -141,12 +142,15 @@ def boundOutput? (c : Contrib) (part : String) : Option String :=
 def toolchainRel (m : Name) (ext : String) : String :=
   "/".intercalate ("lib" :: "lean" :: m.components.map (·.toString (escape := false))) ++ "." ++ ext
 
-/-- The toolchain manifest's exact projection, read once per build: none until the manifest's reader is wired, so
-that no toolchain module binds and every decision whose closure holds one compiles. -/
+/-- The toolchain manifest's exact projection, read once per build. -/
 def Memo.toolchainExact (m : Memo) (root : FilePath) : IO (Except String (String → Option String)) := do
   if let some (r, exact?) := (← m.toolchain.get) then
     if r == root.toString then return .ok exact?
-  return .error s!"{root}: the toolchain manifest is not read by this Lake yet"
+  match ← Toolchain.readManifest root with
+  | .ok man =>
+    m.toolchain.set (some (root.toString, man.exact?))
+    return .ok man.exact?
+  | .error e => return .error e
 
 /-- A failure of the decision before its last step, with the reason it compiles for. -/
 public abbrev DecideM := ExceptT Reason IO
