@@ -1,4 +1,5 @@
 import Lake.Build.Usage.SelfCheck
+import Lean.Util.ToolchainDigest
 
 /-!
 The decisions of `usageDecide`'s rows (its `cases.json` at `764f1d7a`, which ran fixtures through the deleted decision),
@@ -126,6 +127,17 @@ def specOf (dir : FilePath) (r : Row) (arts : NameMap ImportArtifacts) (digests 
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
   contribDigests := digests }
 
+/-- A toolchain at `root` that `Memo.admit` admits: a manifest that lists no file, and a `.verified` file holding the
+manifest's stamp, written after it (as `Decide.lean`'s). -/
+def admittedToolchain (root : FilePath) : IO Unit := do
+  IO.FS.createDirAll (root / "lib" / "lean")
+  IO.FS.writeFile (root / Lean.Toolchain.manifestFile)
+    s!"{Lean.Toolchain.manifestHeader}\ngithash\t-\ndigest\t{"".pushn '0' 64}\n"
+  let some stamp ← Lean.Toolchain.stampOf (root / Lean.Toolchain.manifestFile)
+    | throw <| IO.userError "the fixture's manifest has no stamp"
+  IO.FS.writeFile (root / Lean.Toolchain.verifiedFile)
+    s!"{Lean.Toolchain.verifiedHeader}\n{stamp}\t{Lean.Toolchain.manifestFile}\n"
+
 def ruleOf : Verdict → String
   | .keep _ => "keep"
   | .compile r => r.rule.label
@@ -155,7 +167,9 @@ def runRow (r : Row) : IO (Option String) := IO.FS.withTempDir fun dir => do
   discard <| store0.write entry
   let (arts1, d1) ← writeRecords dir r.after
   let spec1 := specOf dir r arts1 d1
-  let (v, _) ← decide spec1 (← Store.ofDir (dir / "store") dir)
+  admittedToolchain spec1.toolchainRoot
+  let store1 ← Store.ofDir (dir / "store") dir
+  let (v, _) ← decide (← store1.memo.admit spec1.toolchainRoot (dir / "verified")) spec1 store1
   let got := ruleOf v
   let failingOk := match r.failing?, v with
     | some q, .compile reason => reason.question? == some q

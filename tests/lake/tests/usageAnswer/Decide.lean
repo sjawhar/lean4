@@ -1,5 +1,6 @@
 import Lake.Build.Usage.SelfCheck
 import Lake.Build.ModuleReads
+import Lean.Util.ToolchainDigest
 
 /-!
 `decide`'s steps (C5) on a synthetic workspace: a root `M` that imports `A`, with `A`'s `.olean` and record on disk,
@@ -35,14 +36,27 @@ def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : Com
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
   contribDigests := ({} : NameMap Sha256).insert `A contribSha }
 
+/-- A toolchain at `root` that `Memo.admit` admits: a manifest that lists no file, and a `.verified` file holding the
+manifest's stamp, written after it (`Lean.Toolchain.admitVerifying` takes it as it is). -/
+def admittedToolchain (root : FilePath) : IO Unit := do
+  IO.FS.createDirAll (root / "lib" / "lean")
+  IO.FS.writeFile (root / Lean.Toolchain.manifestFile)
+    s!"{Lean.Toolchain.manifestHeader}\ngithash\t-\ndigest\t{"".pushn '0' 64}\n"
+  let some stamp ← Lean.Toolchain.stampOf (root / Lean.Toolchain.manifestFile)
+    | throw <| IO.userError "the fixture's manifest has no stamp"
+  IO.FS.writeFile (root / Lean.Toolchain.verifiedFile)
+    s!"{Lean.Toolchain.verifiedHeader}\n{stamp}\t{Lean.Toolchain.manifestFile}\n"
+
 structure World where
   dir : FilePath
   spec : CompileSpec
   store : Store
 
-/-- `A`'s record, outside the module system, binding its `.olean`; `edit` changes it before it is written. -/
+/-- `A`'s record, outside the module system, binding its `.olean`; `edit` changes it before it is written. The world's
+toolchain is admitted (`admittedToolchain`). -/
 def mkWorld (dir : FilePath) (edit : Contrib → Contrib := id) (imports : Array Import := #[{module := `A}]) :
     IO World := do
+  admittedToolchain (dir / "toolchain")
   let olean := "A olean".toUTF8
   IO.FS.writeBinFile (dir / "A.olean") olean
   let c := edit {module := `A, isModule := false, isPrelude := true, imports := #[], outputs := #[("olean", sha256 olean)]}
@@ -132,20 +146,22 @@ def check (failures : IO.Ref (Array String)) (ok : Bool) (what : String) : IO Un
     IO.println s!"FAIL: {what}"
     failures.modify (·.push what)
 
-/-- Runs `setup` in a fresh directory, decides with `plant`, and checks the rule; then decides again through the
-world's corpus, the files it covers removed, and checks that the verdict is the one the files on disk gave. -/
+/-- Runs `setup` in a fresh directory, admits the toolchain at `admitRoot` (by default the compile's), decides with
+`plant`, and checks the rule; then decides again through the world's corpus, the files it covers removed, with the
+same admission, and checks that the verdict is the one the files on disk gave. -/
 def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : FilePath → IO World)
-    (plant : Trace → Trace := id) : IO Unit := do
+    (plant : Trace → Trace := id) (admitRoot : World → FilePath := (·.spec.toolchainRoot)) : IO Unit := do
   IO.FS.withTempDir fun dir => do
     let w ← setup dir
-    let (v, d) ← decide w.spec w.store (plant := plant)
+    let adm ← w.store.memo.admit (admitRoot w) (dir / "verified")
+    let (v, d) ← decide adm w.spec w.store (plant := plant)
     let reason := match v with | .keep _ => "" | .compile r => s!" ({r.render})"
     check failures (ruleOf v == rule && d.rule.map (·.label) == (if rule == "keep" then none else some rule))
       s!"{what}: {rule}, got {ruleOf v}{reason}"
     let (files, covered) ← w.corpus
     for f in covered do
       if ← f.pathExists then IO.FS.removeFile f
-    let (v', _) ← decide w.spec (← Store.ofDir w.store.root w.store.workspace) (files := files) (plant := plant)
+    let (v', _) ← decide adm w.spec (← Store.ofDir w.store.root w.store.workspace) (files := files) (plant := plant)
     check failures (sameVerdict v v') s!"{what}: through a corpus, {ruleOf v}, got {ruleOf v'}"
 
 def main : IO UInt32 := do
@@ -155,6 +171,21 @@ def main : IO UInt32 := do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
     return w
+  -- the decision takes the toolchain's admission, and refuses without it: an entry that keeps (above) compiles when the
+  -- toolchain's manifest changed after it was verified, and when the admission is of another toolchain than the
+  -- compile's
+  expectRule failures "a toolchain that is not admitted" "toolchain-unverified" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    IO.FS.writeFile (w.spec.toolchainRoot / Lean.Toolchain.manifestFile) "edited after its verification\n"
+    return w
+  expectRule failures "an admission of another toolchain" "toolchain-unverified" (admitRoot := (·.dir / "toolchain"))
+    fun dir => do
+      let w ← mkWorld dir
+      admittedToolchain (dir / "other")
+      let w := {w with spec := {w.spec with toolchainRoot := dir / "other"}}
+      discard <| w.addEntry w.trace
+      return w
   expectRule failures "the cutoff disabled" "cutoff-disabled" fun dir => do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
