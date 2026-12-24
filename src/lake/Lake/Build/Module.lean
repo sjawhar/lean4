@@ -3955,7 +3955,7 @@ where
           -- Before it compiles, a build that writes the shared remote cache claims the input.
           -- While another build holds the claim, the job waits, then fetches again. `withLock`
           -- releases the input lock before the wait: the run after it takes the lock again.
-          withLock fun savedTrace ltar? => do
+          withLock fun _ ltar? => do
             match ← claimInput mod.pkg depTrace.hash sawDone with
             | .wait wait => return .wait wait
             | .compile claim? =>
