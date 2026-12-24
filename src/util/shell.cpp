@@ -204,6 +204,10 @@ static struct option g_long_options[] = {
     {"usekey",       required_argument, 0, 'k'},
     {"usage-compact", required_argument, 0, 'y'},
     {"usekey-views", required_argument, 0, 'w'},
+    {"qtrace",       required_argument, 0, 'm'},
+    {"qcontrib",     required_argument, 0, 'n'},
+    {"qtimes",       required_argument, 0, 'z'},
+    {"qtrace-identity", required_argument, 0, 'A'},
 #ifdef LEAN_DEBUG
     {"debug",        required_argument, 0, 'B'},
 #endif

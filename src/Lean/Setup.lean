@@ -64,18 +64,28 @@ structure ModuleHeader where
 
 /--
 Module data files used for an {lit}`import` statement.
-This structure is designed for efficient JSON serialization.
+This structure is designed for efficient JSON serialization: an array of the two arrays
+{lit}`[[olean, oleanServer?, oleanPrivate?], [irSig, ir?]]`, or, when it names the module's contribution record, the
+object {lit}`{"arts": <those arrays>, "contrib": <path>}`.
 -/
 structure ImportArtifacts where
-  ofArrays ::
-    /--
-    Two nested arrays of variable size: {lit}`#[#[olean, oleanServer?, oleanPrivate?], #[irSig, ir?]]`
-    -/
-    toArrays : Array (Array System.FilePath)
+  /--
+  Two nested arrays of variable size: {lit}`#[#[olean, oleanServer?, oleanPrivate?], #[irSig, ir?]]`
+  -/
+  toArrays : Array (Array System.FilePath)
+  /-- The module's contribution record ({lit}`.qcontrib`), which a usage decision reads instead of its {lit}`.olean`. -/
+  contrib? : Option System.FilePath := none
   deriving Repr, Inhabited
 
-instance : ToJson ImportArtifacts := ⟨(toJson ·.toArrays)⟩
-instance : FromJson ImportArtifacts := ⟨(.ofArrays <$> fromJson? ·)⟩
+def ImportArtifacts.ofArrays (toArrays : Array (Array System.FilePath)) : ImportArtifacts := { toArrays }
+
+instance : ToJson ImportArtifacts := ⟨fun arts => match arts.contrib? with
+  | none => toJson arts.toArrays
+  | some c => Json.mkObj [("arts", toJson arts.toArrays), ("contrib", toJson c)]⟩
+
+instance : FromJson ImportArtifacts := ⟨fun j => match j with
+  | .arr _ => .ofArrays <$> fromJson? j
+  | _ => return { toArrays := ← j.getObjValAs? _ "arts", contrib? := some (← j.getObjValAs? _ "contrib") }⟩
 
 def ImportArtifacts.olean? (arts : ImportArtifacts) : Option System.FilePath :=
   arts.toArrays[0]?.bind (·[0]?)

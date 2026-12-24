@@ -15,12 +15,13 @@ Version 1, in `Enc`'s encoding (`Enc.uvar` for counts, ids and positions): the m
 question count; the SHA-256 of the question table's bytes (32 bytes, no length); the module's name (`Enc.name`); the
 compile identity (`Enc.bytes`, 32 bytes); the toolchain githash (`Enc.str`); the runtime digest measured at the
 compile's start (`Enc.opt` of `Enc.bytes`, 32 bytes); the flags, each its tag and detail (`Enc.str`), in that order
-and each once; the name table (`Enc.nameTable`); the question table, each question its kind tag, its key and field
-(`Enc.questionKey`) and its answer (`Enc.digest`), in `Question.cmp` order and each once; the command table, each
-command its index, the digests of its syntax and of its starting and ending states, its byte range, its flag bits
-(1 `positionRead`, 2 `nonPersistentWrite`), the ids of the questions it asked, and its local answers (id, `Enc.digest`),
-in index order; and the ids of the questions no command asked. Ids are positions in the question table, each list in
-increasing order. Nothing in it varies between two compiles of the same inputs.
+and each once; the sealed readers the compile named (`Enc.name` each, in `Name.quickLt` order, each once); the name
+table (`Enc.nameTable`); the question table, each question its kind tag, its key and field (`Enc.questionKey`) and its
+answer (`Enc.digest`), in `Question.cmp` order and each once; the command table, each command its index, the digests of
+its syntax and of its starting and ending states, its byte range, its flag bits (1 `positionRead`, 2
+`nonPersistentWrite`), the ids of the questions it asked, and its local answers (id, `Enc.digest`), in index order; and
+the ids of the questions no command asked. Ids are positions in the question table, each list in increasing order.
+Nothing in it varies between two compiles of the same inputs.
 -/
 
 namespace Lean.ModuleUsage
@@ -94,6 +95,9 @@ structure Trace where
   runtimeDigest : Option ByteArray
   /-- Each flag with a detail for people, in order of tag, then detail, each pair once. -/
   flags : Array (TraceFlag × String) := #[]
+  /-- The readers past the seal that the compile named (`sealedReadsOf`, with `refusedDescriptor.<ext>` for each
+  refused descriptor), in `Name.quickLt` order, each once; the `sealed` flag is set exactly when there is one. -/
+  sealedReaders : Array Name := #[]
   /-- Every question asked with the imported part of the answer the compile saw, in `Question.cmp` order, each once. -/
   questions : Array (Question × Digest)
   commands : Array CommandInfo := #[]
@@ -118,7 +122,7 @@ def Trace.encode (t : Trace) : ByteArray :=
     (e.u8 q.kind.tag |>.questionKey ids q).digest a).buf
   let e : Enc := ⟨(((⟨Trace.magic⟩ : Enc).uvar Trace.version).uvar t.questions.size).buf ++ sha256 table⟩
   let e := e.name t.module |>.bytes t.identity |>.str t.githash |>.opt t.runtimeDigest Enc.bytes
-    |>.varray t.flags (fun e (f, s) => e.u8 f.tag |>.str s) |>.nameTable names
+    |>.varray t.flags (fun e (f, s) => e.u8 f.tag |>.str s) |>.varray t.sealedReaders Enc.name |>.nameTable names
   let e : Enc := ⟨e.buf ++ table⟩
   let e := e.varray t.commands fun e c =>
     e.uvar c.idx |>.digest c.syntaxDigest |>.digest c.startState |>.digest c.endState |>.uvar c.startPos
@@ -128,9 +132,10 @@ def Trace.encode (t : Trace) : ByteArray :=
 
 /-- The question order of `Question.cmp`, on questions whose names are ids into a name table in `Name.quickLt`
 order. -/
-def cmpQuestionIds (a b : QKind × Array Nat × Array UInt64 × Field) : Ordering :=
+def cmpQuestionIds (a b : QKind × Array Nat × Array UInt64 × Selector × Field) : Ordering :=
   (compare a.1.tag b.1.tag).then <| (cmpArrays compare a.2.1 b.2.1).then <|
-    (cmpArrays compare a.2.2.1 b.2.2.1).then (compare a.2.2.2.tag b.2.2.2.tag)
+    (cmpArrays compare a.2.2.1 b.2.2.1).then <| (compare a.2.2.2.1.tag b.2.2.2.1.tag).then
+      (compare a.2.2.2.2.tag b.2.2.2.2.tag)
 
 /-- The version of the record `bytes`, read without decoding the rest; `none` when it does not start with `magic` or
 its version cannot be read. -/
@@ -185,9 +190,15 @@ private def Trace.decodeM : Dec Trace := do
     if let some (pf, ps) := flags.back? then
       unless pf.tag < f.tag || (pf.tag == f.tag && ps < s) do throw "the flags are not in order, or one is twice"
     flags := flags.push (f, s)
+  let mut sealedReaders : Array Name := #[]
+  for _ in [0:(← Dec.uvar)] do
+    let n ← Dec.name
+    if let some p := sealedReaders.back? then
+      unless Name.quickLt p n do throw "the sealed readers are not in Name.quickLt order, or one is twice"
+    sealedReaders := sealedReaders.push n
   let names ← Dec.nameTable
   let tableStart ← get
-  let mut prev? : Option (QKind × Array Nat × Array UInt64 × Field) := none
+  let mut prev? : Option (QKind × Array Nat × Array UInt64 × Selector × Field) := none
   let mut questions : Array (Question × Digest) := #[]
   for i in [0:count] do
     let q ← tryCatch (Dec.questionIds names.size) fun e => throw s!"question {i} of {count}: {e}"
@@ -198,8 +209,8 @@ private def Trace.decodeM : Dec Trace := do
       | .eq => throw s!"question {i} is question {i - 1} again"
       | .gt => throw s!"the question table is not in canonical order at question {i}"
     prev? := some q
-    let (kind, ns, words, field) := q
-    let question : Question := { kind, names := ns.map (names[·]!), words, field }
+    let (kind, ns, words, selector, field) := q
+    let question : Question := { kind, names := ns.map (names[·]!), words, selector, field }
     if let some why := question.malformed? then throw s!"question {i}: {why}"
     questions := questions.push (question, a)
   unless sha256 ((← read).extract tableStart (← get)) == tableDigest do
@@ -233,12 +244,34 @@ private def Trace.decodeM : Dec Trace := do
   let unattributed ← Dec.increasingIds count "the unattributed questions"
   Dec.done
   checkNamesUsed names (questions.foldl (fun acc (q, _) => acc ++ q.names) #[])
-  return { module, identity, githash, runtimeDigest, flags, questions, commands, unattributed }
+  return { module, identity, githash, runtimeDigest, flags, sealedReaders, questions, commands, unattributed }
 
 /-- Reads the bytes `Trace.encode` writes, refusing any others: another magic or version, a record over 256 MiB, a
-question table that does not match its count and digest, tables out of order or with a repeated row, a question C1
-does not allow, and trailing bytes. -/
+question table that does not match its count and digest, tables out of order or with a repeated row, sealed readers
+out of order or twice, a question C1 does not allow, and trailing bytes. -/
 def Trace.decode? (bytes : ByteArray) : Except String Trace :=
   Dec.run Trace.decodeM bytes
+
+/-- `b` as lowercase hex digits. -/
+def bytesHex (b : ByteArray) : String :=
+  let d (v : UInt8) : Char := if v < 10 then Char.ofNat (48 + v.toNat) else Char.ofNat (87 + v.toNat)
+  b.foldl (init := "") fun s x => (s.push (d (x >>> 4))).push (d (x &&& 15))
+
+/-- `t` for people (`lake usage dump`): a line per header field, flag, sealed reader, question (its id, the question
+with its selector, the answer) and command (its fields, then its question ids and local answers), and the unattributed
+question ids. -/
+def Trace.dumpLines (t : Trace) : Array String := Id.run do
+  let mut out := #[s!"qtrace version {Trace.version}", s!"module {t.module}", s!"identity {bytesHex t.identity}",
+    s!"githash {t.githash}", s!"runtimeDigest {t.runtimeDigest.elim "none" bytesHex}"]
+  for (f, d) in t.flags do out := out.push s!"flag {f.label}{if d.isEmpty then "" else s!": {d}"}"
+  for n in t.sealedReaders do out := out.push s!"sealed reader {n}"
+  for ((q, a), i) in t.questions.zipIdx do
+    out := out.push s!"question {i}: {q} [{q.selector.label}] = {(q.answerLabel? a).getD a.hex}"
+  for c in t.commands do
+    out := out.push s!"command {c.idx}: bytes {c.startPos}-{c.stopPos}, syntax {c.syntaxDigest.hex}, start {c.startState.hex}, end {c.endState.hex}, positionRead {c.positionRead}, nonPersistentWrite {c.nonPersistentWrite}"
+    out := out.push s!"  questions {c.questions}"
+    for (i, d) in c.localAnswers do out := out.push s!"  local answer of {i}: {d.hex}"
+  out := out.push s!"unattributed {t.unattributed}"
+  return out
 
 end Lean.ModuleUsage

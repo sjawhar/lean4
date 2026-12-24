@@ -10,40 +10,31 @@ public section
 
 /-!
 A module's contribution record, the `.qcontrib` record (`lean --qcontrib`; C2): what the module's own outputs give
-each question's answer, so that Lake answers questions without loading an `.olean`. A function of the module's own
-outputs only: its size grows with the module, never with its closure.
+each question's answer, per view (R6), so that Lake answers questions without loading an `.olean`. A function of the
+module's own outputs only: its size grows with the module, never with its closure.
 
-Version 1, in `Enc`'s encoding (`Enc.uvar` for counts and ids): the magic `QCTB`; the version; `moduleDigest`
-(`Enc.digest`), the digest of every byte after the output binding; the module's name (`Enc.name`); its flag bits
-(1 `isModule`, 2 `isPrelude`, 4 `sealedRead`, 8 `sealedInternals`, 16 `complete`); its direct imports in header order,
-each its module (`Enc.name`) and flag bits (1 `all`, 2 exported, 4 `meta`); the output binding, each part's name
-(`Enc.str`) and SHA-256 (`Enc.bytes`, 32 bytes) in order of name; then the name table (`Enc.nameTable`) and the
-sections in the order of `Contrib`'s fields, each sorted by its key, each key once, names as ids: `consts` (level,
-name, kinds, the `semantic`, `exact`, `value` and `sig` digests), `namespaces` (level, name, visibility), `entries`
-(extension, declaration, digest), `scopedEntries` (extension, namespace, digest), `modEntries` (extension, digest),
-`index` (extension, words, digest), `instances` (class, digest), `code` (name, digest), `spec` (two words, digest),
-`whole` (extension, digest), `tables` and `inits` (`Enc.opt` of a digest), `header` (a digest), and `byCommand`, per
-command that set any key, its index and its rows (section tag, names, words, `Enc.opt` of the new value's digest,
+Version 1, in `Enc`'s encoding (`Enc.uvar` for counts and ids): the magic `QCTB`; the version; the module's name
+(`Enc.name`); its flag bits (1 `isModule`, 2 `isPrelude`, 4 `sealedRead`, 8 `sealedInternals`, 16 `complete`); the
+sealed readers its compile named (`Enc.name` each, in `Name.quickLt` order, each once); its direct imports in header
+order, each its module (`Enc.name`) and flag bits (1 `all`, 2 exported, 4 `meta`); the output binding, each part's
+name (`Enc.str`) and SHA-256 (`Enc.bytes`, 32 bytes) in order of name; the views the record holds, each its tag and its
+`moduleDigest` (`Enc.digest`, the digest of `Contrib.viewBytes`), in order of tag, each once; then the name table
+(`Enc.nameTable`) and the sections in the order of `Contrib`'s fields, each row its view's tag first, sorted by (view
+tag, key), each key once per view, names as ids: `consts` (name, kinds, the `semantic`, `exact`, `value` and `sig`
+digests), `namespaces` (name, visibility), `entries` (extension, declaration, digest), `scopedEntries` (extension,
+namespace, digest), `modEntries` (extension, digest), `index` (extension, words, digest), `instances` (class, digest),
+`code` (name, digest), `spec` (two words, digest), `whole` (extension, digest), `tables` (a digest), `inits`
+(declaration, initializer, their digests, and `meta` as `Enc.bool`), `header` (a digest); and `byCommand`, per command
+that set any key, its index and its rows (section tag, view tag, names, words, `Enc.opt` of the new value's digest,
 `none` for a removal), in order of index and of row.
 -/
 
 namespace Lean.ModuleUsage
 
-/-- What a namespace question answers when the namespace exists (C1 row 3). -/
-inductive NsVisibility where
-  | «private» | «public»
-  deriving BEq, Hashable, Inhabited, Repr
-
-def NsVisibility.tag : NsVisibility → UInt8
-  | .private => 1 | .public => 2
-
-def NsVisibility.ofTag? : UInt8 → Option NsVisibility
-  | 1 => some .private | 2 => some .public | _ => none
-
-/-- A constant as importers at one level see it: its kinds byte, and its digest per field (`Digest.absent` when the
-level holds none). -/
+/-- A constant as a view of the module shows it: its kinds byte, and its digest per field (`Digest.absent` when the
+view holds none). -/
 structure ConstRow where
-  level : LoadLevel
+  view : View
   name : Name
   kinds : UInt8
   semantic : Digest := Digest.absent
@@ -67,22 +58,25 @@ def Section.ofTag? : UInt8 → Option Section
   | 5 => some .modEntries | 6 => some .index | 7 => some .instances | 8 => some .code | 9 => some .spec
   | 10 => some .whole | 11 => some .tables | 12 => some .inits | 13 => some .header | _ => none
 
-/-- A key a command set in one section, with the new value's digest, `none` when the command removed it (C1 R4: the
-local part of an answer is a fold of these). -/
+/-- A key a command set in one section and view, with the new value's digest, `none` when the command removed it (C1
+R4: the local part of an answer is a fold of these). -/
 structure DeltaRow where
   sec : Section
+  view : View
   names : Array Name := #[]
   words : Array UInt64 := #[]
   value : Option Digest
   deriving BEq, Inhabited, Repr
 
-/-- The keys one command set, in order of section tag, names and words, each once. -/
+/-- The keys one command set, in order of section tag, view tag, names and words, each once. -/
 structure CommandDelta where
   idx : Nat
   rows : Array DeltaRow
   deriving BEq, Inhabited, Repr
 
-/-- A module's contribution record (C2). Every section is sorted by its key, each key once. -/
+/-- A module's contribution record (C2). Every row carries its view (R6), and each view the record lists in
+`moduleDigest` has a complete row set: a key a view lacks has no row in it, whatever another view holds. Each section is
+sorted by (view tag, key), each key once per view. -/
 structure Contrib where
   module : Name
   isModule : Bool
@@ -98,31 +92,39 @@ structure Contrib where
   sealedInternals : Bool := false
   /-- The module's recording was complete. -/
   complete : Bool := true
+  /-- The readers past the seal that the compile named (`sealedReadsOf`, with `refusedDescriptor.<ext>` for each
+  refused descriptor), in `Name.quickLt` order, each once; empty unless `sealedRead`. -/
+  sealedReaders : Array Name := #[]
+  /-- The views the record holds, in order of tag, each with its `moduleDigest`: the digest of that view's rows
+  (`Contrib.viewBytes`), the answer of an `extra` question through it. -/
+  moduleDigest : Array (View × Digest) := #[]
   consts : Array ConstRow := #[]
-  namespaces : Array (LoadLevel × Name × NsVisibility) := #[]
+  namespaces : Array (View × Name × NsVisibility) := #[]
   /-- Per (extension, declaration): the digest of the module's entries for that declaration. -/
-  entries : Array (Name × Name × Digest) := #[]
+  entries : Array (View × Name × Name × Digest) := #[]
   /-- Per (extension, namespace): the digest of the module's scoped entries for that namespace. -/
-  scopedEntries : Array (Name × Name × Digest) := #[]
+  scopedEntries : Array (View × Name × Name × Digest) := #[]
   /-- Per extension: the digest of the module's entries. -/
-  modEntries : Array (Name × Digest) := #[]
+  modEntries : Array (View × Name × Digest) := #[]
   /-- Per (extension, key words): the digest of the module's entries at that index key. -/
-  index : Array (Name × Array UInt64 × Digest) := #[]
+  index : Array (View × Name × Array UInt64 × Digest) := #[]
   /-- Per class: the digest of the module's instances of it. -/
-  instances : Array (Name × Digest) := #[]
-  code : Array (Name × Digest) := #[]
+  instances : Array (View × Name × Digest) := #[]
+  code : Array (View × Name × Digest) := #[]
   /-- Per specialization key (two words): the digest of the module's entry. -/
-  spec : Array (Array UInt64 × Digest) := #[]
-  whole : Array (Name × Digest) := #[]
+  spec : Array (View × Array UInt64 × Digest) := #[]
+  whole : Array (View × Name × Digest) := #[]
   /-- The digest of the module's cross-module compiler tables, less the derived constants of its own declarations;
-  `none` when they are empty (C1 R2). -/
-  tables : Option Digest := none
-  /-- The digest of the code of the module's `[init]` declarations; `none` when it has none. -/
-  inits : Option Digest := none
-  header : Digest := Digest.absent
+  no row in a view where they are empty (C1 R2). -/
+  tables : Array (View × Digest) := #[]
+  /-- The module's `[init]` declarations, per view: each declaration with its initializer (anonymous for an `IO Unit`
+  initializer), their digests (in the `ir` view the digests of their IR declarations, in the others their node
+  digests; `Digest.absent` where there is none), and whether the declaration is `meta` (its IR phases are not
+  `runtime`), in order of declaration. -/
+  inits : Array (View × Name × Name × Digest × Digest × Bool) := #[]
+  /-- The digest of the module's header. -/
+  header : Array (View × Digest) := #[]
   byCommand : Array CommandDelta := #[]
-  /-- The digest of the encoded sections (`Contrib.sectionsBytes`), the answer of an `extra` question. -/
-  moduleDigest : Digest := Digest.absent
   deriving BEq, Inhabited
 
 def Contrib.version : Nat := 1
@@ -132,56 +134,85 @@ def Contrib.magic : ByteArray := "QCTB".toUTF8
 /-- The version of a `.qcontrib` record (`recordVersion?`). -/
 def Contrib.version? (bytes : ByteArray) : Option Nat := recordVersion? Contrib.magic bytes
 
+/-- The `moduleDigest` of view `v`, if the record holds that view. -/
+def Contrib.moduleDigest? (c : Contrib) (v : View) : Option Digest :=
+  (c.moduleDigest.find? (·.1 == v)).map (·.2)
+
 /-- Every name the sections refer to. -/
 def Contrib.sectionNames (c : Contrib) : Array Name :=
   let ns := c.consts.map (·.name) ++ c.namespaces.map (·.2.1)
-  let ns := c.entries.foldl (fun acc (x, y, _) => acc.push x |>.push y) ns
-  let ns := c.scopedEntries.foldl (fun acc (x, y, _) => acc.push x |>.push y) ns
-  let ns := ns ++ c.modEntries.map (·.1) ++ c.index.map (·.1) ++ c.instances.map (·.1) ++ c.code.map (·.1) ++
-    c.whole.map (·.1)
+  let ns := c.entries.foldl (fun acc (_, x, y, _) => acc.push x |>.push y) ns
+  let ns := c.scopedEntries.foldl (fun acc (_, x, y, _) => acc.push x |>.push y) ns
+  let ns := ns ++ c.modEntries.map (·.2.1) ++ c.index.map (·.2.1) ++ c.instances.map (·.2.1) ++ c.code.map (·.2.1) ++
+    c.whole.map (·.2.1)
+  let ns := c.inits.foldl (fun acc (_, n, f, _) => acc.push n |>.push f) ns
   c.byCommand.foldl (fun acc d => d.rows.foldl (fun acc r => acc ++ r.names) acc) ns
 
-/-- The bytes `moduleDigest` covers: the name table and the sections. -/
-def Contrib.sectionsBytes (c : Contrib) : ByteArray :=
-  let names := nameTableOf c.sectionNames
-  let ids := nameIds names
-  let nid (e : Enc) (n : Name) : Enc := e.uvar ids[n]!
-  let e := ({} : Enc).nameTable names
-    |>.varray c.consts (fun e r => (nid (e.u8 r.level.tag) r.name).u8 r.kinds |>.digest r.semantic
+/-- The bytes `moduleDigest` covers for view `v`: that view's rows of every section and of `byCommand`, in the
+sections' order, names as `Enc.name`. -/
+def Contrib.viewBytes (c : Contrib) (v : View) : ByteArray :=
+  let rows {α : Type} (xs : Array α) (view : α → View) : Array α := xs.filter (view · == v)
+  (({} : Enc).u8 v.tag
+    |>.varray (rows c.consts (·.view)) (fun e r => e.name r.name |>.u8 r.kinds |>.digest r.semantic
       |>.digest r.exact |>.digest r.value |>.digest r.sig)
-    |>.varray c.namespaces (fun e (l, n, v) => (nid (e.u8 l.tag) n).u8 v.tag)
-    |>.varray c.entries (fun e (x, y, d) => (nid (nid e x) y).digest d)
-    |>.varray c.scopedEntries (fun e (x, y, d) => (nid (nid e x) y).digest d)
-    |>.varray c.modEntries (fun e (x, d) => (nid e x).digest d)
-    |>.varray c.index (fun e (x, w, d) => (nid e x).varray w Enc.u64 |>.digest d)
-    |>.varray c.instances (fun e (x, d) => (nid e x).digest d)
-    |>.varray c.code (fun e (x, d) => (nid e x).digest d)
-    |>.varray c.spec (fun e (w, d) => e.varray w Enc.u64 |>.digest d)
-    |>.varray c.whole (fun e (x, d) => (nid e x).digest d)
-    |>.opt c.tables Enc.digest |>.opt c.inits Enc.digest |>.digest c.header
-    |>.varray c.byCommand fun e d => e.uvar d.idx |>.varray d.rows fun e r =>
-      e.u8 r.sec.tag |>.varray r.names nid |>.varray r.words Enc.u64 |>.opt r.value Enc.digest
-  e.buf
+    |>.varray (rows c.namespaces (·.1)) (fun e (_, n, vis) => e.name n |>.u8 vis.tag)
+    |>.varray (rows c.entries (·.1)) (fun e (_, x, y, d) => e.name x |>.name y |>.digest d)
+    |>.varray (rows c.scopedEntries (·.1)) (fun e (_, x, y, d) => e.name x |>.name y |>.digest d)
+    |>.varray (rows c.modEntries (·.1)) (fun e (_, x, d) => e.name x |>.digest d)
+    |>.varray (rows c.index (·.1)) (fun e (_, x, w, d) => e.name x |>.varray w Enc.u64 |>.digest d)
+    |>.varray (rows c.instances (·.1)) (fun e (_, x, d) => e.name x |>.digest d)
+    |>.varray (rows c.code (·.1)) (fun e (_, x, d) => e.name x |>.digest d)
+    |>.varray (rows c.spec (·.1)) (fun e (_, w, d) => e.varray w Enc.u64 |>.digest d)
+    |>.varray (rows c.whole (·.1)) (fun e (_, x, d) => e.name x |>.digest d)
+    |>.varray (rows c.tables (·.1)) (fun e (_, d) => e.digest d)
+    |>.varray (rows c.inits (·.1)) (fun e (_, n, f, dn, df, m) => e.name n |>.name f |>.digest dn |>.digest df |>.bool m)
+    |>.varray (rows c.header (·.1)) (fun e (_, d) => e.digest d)
+    |>.varray c.byCommand fun e d => e.uvar d.idx |>.varray (rows d.rows (·.view)) fun e r =>
+      e.u8 r.sec.tag |>.varray r.names Enc.name |>.varray r.words Enc.u64 |>.opt r.value Enc.digest).buf
 
-/-- `c` with its `moduleDigest` computed from its sections. -/
-def Contrib.withModuleDigest (c : Contrib) : Contrib :=
-  { c with moduleDigest := Digest.ofBytes c.sectionsBytes }
+/-- `c` holding views `vs`, each with its `moduleDigest` computed from its rows. -/
+def Contrib.withViews (c : Contrib) (vs : Array View) : Contrib :=
+  let c := { c with moduleDigest := #[] }
+  { c with moduleDigest := (vs.qsort (·.tag < ·.tag)).map fun v => (v, Digest.ofBytes (c.viewBytes v)) }
 
 /-- `c` bound to `outputs`, each part's name and SHA-256, put in order of name: the output binding replaced, nothing
-else, so `moduleDigest` stays as it is. -/
+else, so the views' `moduleDigest` stays as it is. -/
 def Contrib.rebind (c : Contrib) (outputs : Array (String × ByteArray)) : Contrib :=
   { c with outputs := outputs.qsort (·.1 < ·.1) }
 
-/-- The bytes of `c`. Each field is written as given: a record whose sections are not sorted and unique, or whose
-`moduleDigest` is not the digest of its sections (`withModuleDigest`), encodes to bytes `decode?` refuses. -/
+/-- The bytes of `c`. Each field is written as given: a record whose sections are not sorted and unique, whose rows
+name a view it does not list, or whose `moduleDigest` is not its views' (`withViews`), encodes to bytes `decode?`
+refuses. -/
 def Contrib.encode (c : Contrib) : ByteArray :=
   let flags : UInt8 := (if c.isModule then 1 else 0) ||| (if c.isPrelude then 2 else 0) |||
     (if c.sealedRead then 4 else 0) ||| (if c.sealedInternals then 8 else 0) ||| (if c.complete then 16 else 0)
-  let e := ((⟨Contrib.magic⟩ : Enc).uvar Contrib.version).digest c.moduleDigest |>.name c.module |>.u8 flags
+  let names := nameTableOf c.sectionNames
+  let ids := nameIds names
+  let nid (e : Enc) (n : Name) : Enc := e.uvar ids[n]!
+  let e := ((⟨Contrib.magic⟩ : Enc).uvar Contrib.version).name c.module |>.u8 flags
+    |>.varray c.sealedReaders Enc.name
     |>.varray c.imports (fun e i => e.name i.module |>.u8 ((if i.importAll then 1 else 0) |||
       (if i.isExported then 2 else 0) ||| (if i.isMeta then 4 else 0)))
     |>.varray c.outputs (fun e (p, h) => e.str p |>.bytes h)
-  e.buf ++ c.sectionsBytes
+    |>.varray c.moduleDigest (fun e (v, d) => e.u8 v.tag |>.digest d)
+    |>.nameTable names
+    |>.varray c.consts (fun e r => (nid (e.u8 r.view.tag) r.name).u8 r.kinds |>.digest r.semantic
+      |>.digest r.exact |>.digest r.value |>.digest r.sig)
+    |>.varray c.namespaces (fun e (v, n, vis) => (nid (e.u8 v.tag) n).u8 vis.tag)
+    |>.varray c.entries (fun e (v, x, y, d) => (nid (nid (e.u8 v.tag) x) y).digest d)
+    |>.varray c.scopedEntries (fun e (v, x, y, d) => (nid (nid (e.u8 v.tag) x) y).digest d)
+    |>.varray c.modEntries (fun e (v, x, d) => (nid (e.u8 v.tag) x).digest d)
+    |>.varray c.index (fun e (v, x, w, d) => (nid (e.u8 v.tag) x).varray w Enc.u64 |>.digest d)
+    |>.varray c.instances (fun e (v, x, d) => (nid (e.u8 v.tag) x).digest d)
+    |>.varray c.code (fun e (v, x, d) => (nid (e.u8 v.tag) x).digest d)
+    |>.varray c.spec (fun e (v, w, d) => (e.u8 v.tag).varray w Enc.u64 |>.digest d)
+    |>.varray c.whole (fun e (v, x, d) => (nid (e.u8 v.tag) x).digest d)
+    |>.varray c.tables (fun e (v, d) => e.u8 v.tag |>.digest d)
+    |>.varray c.inits (fun e (v, n, f, dn, df, m) => (nid (nid (e.u8 v.tag) n) f).digest dn |>.digest df |>.bool m)
+    |>.varray c.header (fun e (v, d) => e.u8 v.tag |>.digest d)
+    |>.varray c.byCommand fun e d => e.uvar d.idx |>.varray d.rows fun e r =>
+      e.u8 r.sec.tag |>.u8 r.view.tag |>.varray r.names nid |>.varray r.words Enc.u64 |>.opt r.value Enc.digest
+  e.buf
 
 /-- Reads `count` rows with `row`, refusing a row that does not come after the one before it by `cmp`; `what` names
 the section. -/
@@ -198,17 +229,24 @@ private def Dec.sortedRows {α : Type} (what : String) (cmp : α → α → Orde
     rows := rows.push r
   return rows
 
-private def Dec.level : Dec LoadLevel := do
+/-- A view tag, which must name one of `views`. -/
+private def Dec.view (views : Array View) : Dec View := do
   let t ← Dec.u8
-  let some l := LoadLevel.ofTag? t | throw s!"unknown level {t}"
-  return l
+  let some v := View.ofTag? t | throw s!"unknown view {t}"
+  unless views.contains v do throw s!"a row of view {v.label}, which the record does not list"
+  return v
 
 private def Contrib.decodeM : Dec Contrib := do
   Dec.recordStart Contrib.magic ".qcontrib" Contrib.version
-  let moduleDigest ← Dec.digest
   let module ← Dec.name
   let flags ← Dec.u8
   unless flags &&& ~~~31 == 0 do throw s!"unknown flag bits {flags}"
+  let mut sealedReaders : Array Name := #[]
+  for _ in [0:(← Dec.uvar)] do
+    let n ← Dec.name
+    if let some p := sealedReaders.back? then
+      unless Name.quickLt p n do throw "the sealed readers are not in Name.quickLt order, or one is twice"
+    sealedReaders := sealedReaders.push n
   let mut imports : Array Import := #[]
   for _ in [0:(← Dec.uvar)] do
     let m ← Dec.name
@@ -218,86 +256,193 @@ private def Contrib.decodeM : Dec Contrib := do
       { module := m, importAll := b &&& 1 != 0, isExported := b &&& 2 != 0, isMeta := b &&& 4 != 0 }
   let outputs ← Dec.sortedRows "the output binding" (fun (a b : String × ByteArray) => compare a.1 b.1) do
     return (← Dec.str, ← Dec.bytesOf 32 "an output's SHA-256")
-  let start ← get
+  let views ← Dec.sortedRows "the views" (fun (a b : View × Digest) => compare a.1.tag b.1.tag) do
+    let t ← Dec.u8
+    let some v := View.ofTag? t | throw s!"unknown view {t}"
+    return (v, ← Dec.digest)
+  let vs := views.map (·.1)
   let names ← Dec.nameTable
   let nm (i : Nat) : Name := names[i]!
   let nid := Dec.nameId names.size
+  let vw := Dec.view vs
   let consts ← Dec.sortedRows "consts"
-    (fun (a b : LoadLevel × Nat × UInt8 × Digest × Digest × Digest × Digest) =>
+    (fun (a b : View × Nat × UInt8 × Digest × Digest × Digest × Digest) =>
       (compare a.1.tag b.1.tag).then (compare a.2.1 b.2.1)) do
-    return (← Dec.level, ← nid, ← Dec.u8, ← Dec.digest, ← Dec.digest, ← Dec.digest, ← Dec.digest)
+    return (← vw, ← nid, ← Dec.u8, ← Dec.digest, ← Dec.digest, ← Dec.digest, ← Dec.digest)
   let namespaces ← Dec.sortedRows "namespaces"
-    (fun (a b : LoadLevel × Nat × NsVisibility) => (compare a.1.tag b.1.tag).then (compare a.2.1 b.2.1)) do
-    let l ← Dec.level
+    (fun (a b : View × Nat × NsVisibility) => (compare a.1.tag b.1.tag).then (compare a.2.1 b.2.1)) do
+    let v ← vw
     let n ← nid
     let t ← Dec.u8
-    let some v := NsVisibility.ofTag? t | throw s!"unknown visibility {t}"
-    return (l, n, v)
-  let pairs (what : String) : Dec (Array (Nat × Nat × Digest)) :=
-    Dec.sortedRows what (fun a b => (compare a.1 b.1).then (compare a.2.1 b.2.1)) do
-      return (← nid, ← nid, ← Dec.digest)
-  let singles (what : String) : Dec (Array (Nat × Digest)) :=
-    Dec.sortedRows what (fun a b => compare a.1 b.1) do
-      return (← nid, ← Dec.digest)
+    let some vis := NsVisibility.ofTag? t | throw s!"unknown visibility {t}"
+    return (v, n, vis)
+  let pairs (what : String) : Dec (Array (View × Nat × Nat × Digest)) :=
+    Dec.sortedRows what
+      (fun a b => (compare a.1.tag b.1.tag).then <| (compare a.2.1 b.2.1).then (compare a.2.2.1 b.2.2.1)) do
+      return (← vw, ← nid, ← nid, ← Dec.digest)
+  let singles (what : String) : Dec (Array (View × Nat × Digest)) :=
+    Dec.sortedRows what (fun a b => (compare a.1.tag b.1.tag).then (compare a.2.1 b.2.1)) do
+      return (← vw, ← nid, ← Dec.digest)
+  let perView (what : String) : Dec (Array (View × Digest)) :=
+    Dec.sortedRows what (fun a b => compare a.1.tag b.1.tag) do
+      return (← vw, ← Dec.digest)
   let entries ← pairs "entries"
   let scopedEntries ← pairs "scopedEntries"
   let modEntries ← singles "modEntries"
   let index ← Dec.sortedRows "index"
-    (fun (a b : Nat × Array UInt64 × Digest) => (compare a.1 b.1).then (cmpArrays compare a.2.1 b.2.1)) do
-    return (← nid, ← Dec.words, ← Dec.digest)
+    (fun (a b : View × Nat × Array UInt64 × Digest) =>
+      (compare a.1.tag b.1.tag).then <| (compare a.2.1 b.2.1).then (cmpArrays compare a.2.2.1 b.2.2.1)) do
+    return (← vw, ← nid, ← Dec.words, ← Dec.digest)
   let instances ← singles "instances"
   let code ← singles "code"
-  let spec ← Dec.sortedRows "spec" (fun (a b : Array UInt64 × Digest) => cmpArrays compare a.1 b.1) do
+  let spec ← Dec.sortedRows "spec"
+    (fun (a b : View × Array UInt64 × Digest) => (compare a.1.tag b.1.tag).then (cmpArrays compare a.2.1 b.2.1)) do
+    let v ← vw
     let w ← Dec.words
     unless w.size == 2 do throw s!"a spec key has {w.size} words, not 2"
-    return (w, ← Dec.digest)
+    return (v, w, ← Dec.digest)
   let whole ← singles "whole"
-  let tables ← Dec.optDigest
-  let inits ← Dec.optDigest
-  let header ← Dec.digest
+  let tables ← perView "tables"
+  let inits ← Dec.sortedRows "inits"
+    (fun (a b : View × Nat × Nat × Digest × Digest × Bool) => (compare a.1.tag b.1.tag).then (compare a.2.1 b.2.1)) do
+    let v ← vw
+    let n ← nid
+    let f ← nid
+    let dn ← Dec.digest
+    let df ← Dec.digest
+    let m ← Dec.u8
+    unless m ≤ 1 do throw s!"an inits row's meta flag is {m}"
+    return (v, n, f, dn, df, m == 1)
+  let header ← perView "header"
   let mut byCommand : Array CommandDelta := #[]
   for _ in [0:(← Dec.uvar)] do
     let idx ← Dec.uvar
     if let some p := byCommand.back? then
       unless p.idx < idx do throw "byCommand is not in order of command index"
     let rows ← Dec.sortedRows s!"command {idx}'s delta"
-      (fun (a b : Section × Array Nat × Array UInt64 × Option Digest) =>
-        (compare a.1.tag b.1.tag).then <| (cmpArrays compare a.2.1 b.2.1).then (cmpArrays compare a.2.2.1 b.2.2.1)) do
+      (fun (a b : Section × View × Array Nat × Array UInt64 × Option Digest) =>
+        (compare a.1.tag b.1.tag).then <| (compare a.2.1.tag b.2.1.tag).then <|
+          (cmpArrays compare a.2.2.1 b.2.2.1).then (cmpArrays compare a.2.2.2.1 b.2.2.2.1)) do
       let t ← Dec.u8
       let some s := Section.ofTag? t | throw s!"unknown section {t}"
+      let v ← vw
       let n ← Dec.uvar
       let mut ns := #[]
       for _ in [0:n] do ns := ns.push (← nid)
-      return (s, ns, ← Dec.words, ← Dec.optDigest)
+      return (s, v, ns, ← Dec.words, ← Dec.optDigest)
     if rows.isEmpty then throw s!"command {idx} has an empty delta"
     byCommand := byCommand.push
-      { idx, rows := rows.map fun (sec, ns, words, value) => { sec, names := ns.map nm, words, value } }
+      { idx, rows := rows.map fun (sec, view, ns, words, value) => { sec, view, names := ns.map nm, words, value } }
   Dec.done
-  let bytes ← read
-  unless Digest.ofBytes (bytes.extract start bytes.size) == moduleDigest do
-    throw "the moduleDigest is not the digest of the sections"
   let c : Contrib := {
-    module := module, imports := imports, outputs := outputs, moduleDigest := moduleDigest,
+    module, imports, outputs, moduleDigest := views, sealedReaders
     isModule := flags &&& 1 != 0, isPrelude := flags &&& 2 != 0, sealedRead := flags &&& 4 != 0,
     sealedInternals := flags &&& 8 != 0, complete := flags &&& 16 != 0,
-    consts := consts.map fun (level, n, kinds, semantic, exact, value, sig) =>
-      { level, name := nm n, kinds, semantic, exact, value, sig },
-    namespaces := namespaces.map fun (l, n, v) => (l, nm n, v),
-    entries := entries.map fun (x, y, d) => (nm x, nm y, d),
-    scopedEntries := scopedEntries.map fun (x, y, d) => (nm x, nm y, d),
-    modEntries := modEntries.map fun (x, d) => (nm x, d),
-    index := index.map fun (x, w, d) => (nm x, w, d),
-    instances := instances.map fun (x, d) => (nm x, d),
-    code := code.map fun (x, d) => (nm x, d),
-    spec := spec, tables := tables, inits := inits, header := header, byCommand := byCommand,
-    whole := whole.map fun (x, d) => (nm x, d) }
+    consts := consts.map fun (view, n, kinds, semantic, exact, value, sig) =>
+      { view, name := nm n, kinds, semantic, exact, value, sig },
+    namespaces := namespaces.map fun (v, n, vis) => (v, nm n, vis),
+    entries := entries.map fun (v, x, y, d) => (v, nm x, nm y, d),
+    scopedEntries := scopedEntries.map fun (v, x, y, d) => (v, nm x, nm y, d),
+    modEntries := modEntries.map fun (v, x, d) => (v, nm x, d),
+    index := index.map fun (v, x, w, d) => (v, nm x, w, d),
+    instances := instances.map fun (v, x, d) => (v, nm x, d),
+    code := code.map fun (v, x, d) => (v, nm x, d),
+    whole := whole.map fun (v, x, d) => (v, nm x, d),
+    inits := inits.map fun (v, n, f, dn, df, m) => (v, nm n, nm f, dn, df, m),
+    spec, tables, header, byCommand }
   checkNamesUsed names c.sectionNames
+  for (v, d) in views do
+    unless Digest.ofBytes (c.viewBytes v) == d do throw s!"the moduleDigest of view {v.label} is not its rows' digest"
   return c
 
 /-- Reads the bytes `Contrib.encode` writes, refusing any others: another magic or version, a record over 256 MiB, a
-`moduleDigest` that is not the digest of the sections, a section out of order or with a key twice, and trailing
-bytes. -/
+view's `moduleDigest` that is not the digest of its rows, a row of a view the record does not list, a section out of
+order or with a key twice in a view, sealed readers out of order or twice, and trailing bytes. -/
 def Contrib.decode? (bytes : ByteArray) : Except String Contrib :=
   Dec.run Contrib.decodeM bytes
+
+/-- `q` as `Contrib.items` keys it: its kind, key and field, whatever its selector, which chooses the view the item
+comes from (R6) rather than the item. -/
+def Question.itemKey (q : Question) : Question := { q with selector := .closure }
+
+/-- Each question view `v` of `c` holds an item under, with the item, keyed by `Question.itemKey`: what `c` gives the
+answer of each question that `Question.combine` answers (C1, R2: a view with no item under a key gives nothing, and no
+other view's row stands in for it). A constant gives its four `const` fields and its `resolve` item (`Answer.resolve`
+of this module and its kinds); a namespace its `nsItem`, which depends on whether `c`'s effective import is exported
+(`isExported`); `allConsts` and `allResolved` items cover every constant of the view, in `Name.quickLt` order;
+`extra` gives the view's `moduleDigest`. -/
+def Contrib.items (c : Contrib) (v : View) (isExported : Bool) : Array (Question × Digest) := Id.run do
+  let consts := c.consts.filter (·.view == v)
+  let mut out := #[]
+  for r in consts do
+    for (f, d) in #[(Field.semantic, r.semantic), (.exact, r.exact), (.value, r.value), (.sig, r.sig)] do
+      out := out.push ({ kind := .const, names := #[r.name], field := f }, d)
+    out := out.push ({ kind := .resolve, names := #[r.name] }, Answer.resolve c.module r.kinds)
+  for (w, n, _) in c.namespaces do
+    if w == v then out := out.push ({ kind := .ns, names := #[n] }, Answer.nsItem isExported)
+  for (w, x, y, d) in c.entries do if w == v then out := out.push ({ kind := .entry, names := #[x, y] }, d)
+  for (w, x, y, d) in c.scopedEntries do if w == v then out := out.push ({ kind := .scope, names := #[x, y] }, d)
+  for (w, x, d) in c.modEntries do
+    if w == v then out := out.push ({ kind := .modEntries, names := #[x, c.module] }, d)
+  for (w, x, ws, d) in c.index do if w == v then out := out.push ({ kind := .index, names := #[x], words := ws }, d)
+  for (w, x, d) in c.instances do if w == v then out := out.push ({ kind := .inst, names := #[x] }, d)
+  for (w, x, d) in c.code do if w == v then out := out.push ({ kind := .code, names := #[x] }, d)
+  for (w, ws, d) in c.spec do if w == v then out := out.push ({ kind := .spec, words := ws }, d)
+  for (w, x, d) in c.whole do if w == v then out := out.push ({ kind := .whole, names := #[x] }, d)
+  unless consts.isEmpty do
+    out := out.push ({ kind := .allConsts }, Answer.allConstsItem (consts.map fun r => (r.name, r.semantic, r.exact)))
+    out := out.push ({ kind := .allResolved }, Answer.allResolvedItem (consts.map fun r => (r.name, r.kinds)))
+  for (w, d) in c.tables do if w == v then out := out.push ({ kind := .tables }, d)
+  for (w, d) in c.header do if w == v then out := out.push ({ kind := .header, names := #[c.module] }, d)
+  if let some d := c.moduleDigest? v then out := out.push ({ kind := .extra, names := #[c.module] }, d)
+  return out
+
+/-- C1 row 16 for one contributor, as `runInitAttrForMod` reads its initializers (Compiler/InitAttr.lean:182-191):
+the `inits` rows of view `loadedView`, then those of view `irView` that `loadedView` lacks, keeping a row whose
+declaration is not `meta` only when `initRuntime` (`Elab.inServer` or the contributor's effective `irPhases` not
+`runtime`, :162); `none` when no row remains (R2). -/
+def Contrib.initsItem? (c : Contrib) (loadedView irView : View) (initRuntime : Bool) : Option Digest :=
+  let rows (v : View) := (c.inits.filter (·.1 == v)).map fun (_, n, f, dn, df, m) => (n, f, dn, df, m)
+  let l := rows loadedView
+  let i := if irView == loadedView then #[] else
+    (rows irView).filter fun r => !l.any fun x => x.1 == r.1 && x.2.1 == r.2.1
+  let kept := (l ++ i).filter fun r => initRuntime || r.2.2.2.2
+  if kept.isEmpty then none else some (Answer.initsItem kept)
+
+/-- The item view `v` of `c` holds under `q`'s key (`Contrib.items`), if any. -/
+def Contrib.item? (c : Contrib) (v : View) (isExported : Bool) (q : Question) : Option Digest :=
+  let k := q.itemKey
+  ((c.items v isExported).find? (·.1 == k)).map (·.2)
+
+/-- `c` for people (`lake usage dump`): a line per header field, import, output part, sealed reader and view, and a
+line per row of every section, each with its view, and per `byCommand` row. -/
+def Contrib.dumpLines (c : Contrib) : Array String := Id.run do
+  let mut out := #[s!"qcontrib version {Contrib.version}", s!"module {c.module}", s!"isModule {c.isModule}",
+    s!"isPrelude {c.isPrelude}", s!"sealedRead {c.sealedRead}", s!"sealedInternals {c.sealedInternals}",
+    s!"complete {c.complete}"]
+  for i in c.imports do out := out.push s!"import {i}"
+  for (p, h) in c.outputs do out := out.push s!"output {p} {bytesHex h}"
+  for n in c.sealedReaders do out := out.push s!"sealed reader {n}"
+  for (v, d) in c.moduleDigest do out := out.push s!"view {v.label} moduleDigest {d.hex}"
+  for r in c.consts do
+    out := out.push s!"const [{r.view.label}] {r.name} {kindsLabel r.kinds}: semantic {r.semantic.hex}, exact {r.exact.hex}, value {r.value.hex}, sig {r.sig.hex}"
+  for (v, n, vis) in c.namespaces do
+    out := out.push s!"namespace [{v.label}] {n} {if vis == .public then "public" else "private"}"
+  for (v, x, y, d) in c.entries do out := out.push s!"entry [{v.label}] {x} {y}: {d.hex}"
+  for (v, x, y, d) in c.scopedEntries do out := out.push s!"scoped [{v.label}] {x} {y}: {d.hex}"
+  for (v, x, d) in c.modEntries do out := out.push s!"modEntries [{v.label}] {x}: {d.hex}"
+  for (v, x, w, d) in c.index do out := out.push s!"index [{v.label}] {x} {w}: {d.hex}"
+  for (v, x, d) in c.instances do out := out.push s!"instances [{v.label}] {x}: {d.hex}"
+  for (v, x, d) in c.code do out := out.push s!"code [{v.label}] {x}: {d.hex}"
+  for (v, w, d) in c.spec do out := out.push s!"spec [{v.label}] {w}: {d.hex}"
+  for (v, x, d) in c.whole do out := out.push s!"whole [{v.label}] {x}: {d.hex}"
+  for (v, d) in c.tables do out := out.push s!"tables [{v.label}]: {d.hex}"
+  for (v, n, f, dn, df, m) in c.inits do
+    out := out.push s!"init [{v.label}] {n} {f}{if m then " (meta)" else ""}: {dn.hex} {df.hex}"
+  for (v, d) in c.header do out := out.push s!"header [{v.label}]: {d.hex}"
+  for d in c.byCommand do
+    for r in d.rows do
+      out := out.push s!"command {d.idx} sets [{r.view.label}] section {r.sec.tag} {r.names} {r.words}: {r.value.elim "removed" (·.hex)}"
+  return out
 
 end Lean.ModuleUsage
