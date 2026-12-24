@@ -73,8 +73,11 @@ public def T.mid : Nat := T.f + 100
 PATH_READ='open Lean Elab Command in
 run_cmd do
   let j ← IO.ofExcept <| Json.parse (← IO.FS.readFile "SETUP")
-  let .ok (.arr rows) := j.getObjVal? "importArts" >>= (·.getObjVal? "ENTRY")
+  let .ok entry := j.getObjVal? "importArts" >>= (·.getObjVal? "ENTRY")
     | throwError "KEYS-READER: the setup hands no entry ENTRY"
+  -- an entry is the parts arrays, or an object with them as `arts` beside its record and its origin
+  let .arr rows := (entry.getObjVal? "arts").toOption.getD entry
+    | throwError "KEYS-READER: the entry ENTRY holds no parts"
   let mut parts : Array String := #[]
   for row in rows do
     let .arr ps := row | throwError "KEYS-READER: a row of ENTRY is no array"
@@ -195,8 +198,10 @@ handed() {
     python3 - "$1/.lake/build/ir/L/B.irsetup.json" <<'PY'
 import json, sys
 arts = json.load(open(sys.argv[1]))['importArts']
+# an entry is the parts arrays, or an object with them as `arts` beside its record and its origin
+rows = lambda e: e['arts'] if isinstance(e, dict) else e
 exts = (('olean', 'server', 'private'), ('irsig', 'ir'))
-print(' '.join(sorted(f'{m[2:]}:{exts[i][j]}' for m in ('L.M', 'L.N') for i, row in enumerate(arts.get(m, []))
+print(' '.join(sorted(f'{m[2:]}:{exts[i][j]}' for m in ('L.M', 'L.N') for i, row in enumerate(rows(arts.get(m, [])))
                       for j, _ in enumerate(row))))
 PY
   else

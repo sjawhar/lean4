@@ -78,7 +78,9 @@ run_cmd do
   let .ok arts := j.getObjVal? "importArts" | throwError "KEYS-READER: the setup has no importArts"
   let mut parts : Array String := #[]
   for (tag, name) in ENTRIES do
-    let .ok (.arr rows) := arts.getObjVal? name | continue
+    let .ok entry := arts.getObjVal? name | continue
+    -- an entry is the parts arrays, or an object with them as `arts` beside its record and its origin
+    let .arr rows := (entry.getObjVal? "arts").toOption.getD entry | continue
     for row in rows do
       let .arr ps := row | throwError "KEYS-READER: a row of {name} is no array"
       for p in ps do
