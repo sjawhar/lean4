@@ -70,8 +70,9 @@ bytes that reads through its handle handed back, from the start of the file, as 
 lock that can fail (`tryLock`, which observes other processes' locks), and empty otherwise.
 
 Not recorded: a raw system call (e.g., in a precompiled extern), which is code written to evade the record, what a
-program the compile runs does, past the program's own file, and, during the header's import only, Lean's search for a
-module on the search path (`Lean.SearchPath.withoutReadRecord`).
+program the compile runs does, past the program's own file, during the header's import only, Lean's search for a
+module on the search path (`Lean.SearchPath.withoutReadRecord`), and what the question records' writers read once the
+compile's outputs are written (`mark`).
 -/
 
 namespace Lean.ReadRecord
@@ -278,6 +279,18 @@ def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (
   | some i => return (kept.eraseIdx! i, filtered)
   | none => return (kept, filtered)
 
+/-- The observations of the last `mark`, which `write` records in place of all of them. -/
+builtin_initialize markedReads : IO.Ref (Option (Array (Array String))) ← IO.mkRef none
+
+/--
+Ends the compile's observations: `write` records those made before the last call, and none made after it.
+`Lean.Elab.runFrontend` calls it after the last output, before the question records' writers, whose own reads are not
+the compile's (the `.qtrace` writer reads the toolchain's manifest). A call by compile-time code changes nothing: the
+frontend's call comes after it.
+-/
+def mark : IO Unit := do
+  markedReads.set (some (← take))
+
 /--
 Writes the read record so far to `file`: `{"version": version, "cwd": …, "sysroot": …, "libDir": …, "filtered":
 [field, …], "reads": [[spelling, op, phases, state, dev, ino, created, read], …]}`, with the working directory (on the
@@ -286,13 +299,15 @@ build service, the action's input root) and the toolchain directory and library 
 with `handed` (`lean --reads-handed`, a compile on the build service), the header loads of the import artifacts the
 request handed, `imports` (the setup's `importArts`, `keyedAsHanded`), with the fields of what it left out
 (`filtered`: `libDir`, `sysroot`, `handed`); with `LEAN_READ_RECORD_FULL=1`, every observation and an empty
-`filtered`, for the check that compares Lake's verdict on both (`LAKE_READS_CHECK`). The observations are taken first,
-so that the writer's own lookups (`getBuildDir` takes the real path of `lean`'s directory) are not among them.
+`filtered`, for the check that compares Lake's verdict on both (`LAKE_READS_CHECK`). The observations are those up to
+the last `mark`, else taken first, so that the writer's own lookups (`getBuildDir` takes the real path of `lean`'s
+directory) are not among them.
 -/
 def write (file : System.FilePath) (imports : Array System.FilePath := #[]) (handed := false) : IO Unit := do
   -- With the objects the loader mapped after startup, which the record holds whether or not it had started when they
   -- loaded (a plugin loads before it)
-  let reads := (← take) ++ (← ModuleUsage.loadedObjects)
+  let marked ← markedReads.get
+  let reads := (← marked.elim take pure) ++ (← ModuleUsage.loadedObjects)
   let sysroot ← getBuildDir
   let libDir ← getLibDir sysroot
   let cwd ← IO.currentDir

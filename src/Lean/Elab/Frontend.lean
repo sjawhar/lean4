@@ -20,6 +20,7 @@ import all Lean.Util.ModuleUsage.Writer  -- for `commandInfoOf`, private: it is 
 import all Lean.Util.ModuleUsage.ContribWriter  -- for `Contrib.ofEnvironment`, private: it reads the module's raw state
 import Lean.Util.UsedByChecks
 import Lean.Util.RuntimeDigest
+import Lean.Util.ReadRecord
 
 public section
 
@@ -597,6 +598,8 @@ def runFrontend
   -- the options the header imported with (`Elab.processHeaderCore`): a top-level `set_option` of the file changes
   -- `finalOpts`, not how its imports loaded
   let headerOpts := snap.processedResult.get |>.elim finalOpts (·.cmdState.scopes[0]!.opts)
+  -- The compile's read record (`lean --reads`) ends with the outputs: the records' writers read files of their own
+  ReadRecord.mark
   -- Last of the outputs: the records hold every name resolved in writing the others.
   if let (true, some oleanFileName, some (nodes, _, _, _)) := (records, oleanFileName?, usage?) then
     -- before any bookkeeping: none of the writers' own reads may reach the records
