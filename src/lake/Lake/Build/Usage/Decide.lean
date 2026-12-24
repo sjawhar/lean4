@@ -212,11 +212,12 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) : Dec
           if target.loaded.contrib.sealedInternals then
             refuse {rule := .sealBreach, provider? := importer, detail := s!"{importer} opens {i.module} with `import all`"}
 
-/-- Where `decide` reads each closure module's record: the `.qcontrib` that `importArts` names, else the toolchain's. -/
+/-- Where `decide` reads each closure module's record: the `.qcontrib` that `importArts` names (`contrib?`), else the
+toolchain's. A workspace module whose `importArts` names none has no record to bind (`binding`). -/
 public def contribSource (spec : CompileSpec) (store : Store) (failure : IO.Ref (Option Reason)) : ContribSource :=
   fun m => do
     let path := match spec.setup.importArts.find? m with
-      | some arts => arts.olean?.map (·.withExtension "qcontrib")
+      | some arts => arts.contrib?
       | none => some (modToFilePath (spec.toolchainRoot / "lib" / "lean") m "qcontrib")
     let some path := path | do
       failure.set (some {rule := .binding, provider? := m, detail := s!"importArts names no record of {m}"})

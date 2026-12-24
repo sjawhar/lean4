@@ -97,9 +97,11 @@ def writeRecords (dir : FilePath) (recs : Array Contrib) : IO (NameMap ImportArt
     let bytes := (base.rebind outputs).encode
     IO.FS.writeBinFile s!"{stem}.qcontrib" bytes
     let file (p : String) : FilePath := s!"{stem}.{p}"
-    arts := arts.insert c.module <| .ofArrays <|
-      if c.isModule then #[#[file "olean", file "olean.server", file "olean.private"], #[file "ir.sig", file "ir"]]
-      else #[#[file "olean"]]
+    arts := arts.insert c.module {
+      toArrays := if c.isModule then
+          #[#[file "olean", file "olean.server", file "olean.private"], #[file "ir.sig", file "ir"]]
+        else #[#[file "olean"]]
+      contrib? := some (file "qcontrib") }
     digests := digests.insert c.module (sha256Bytes bytes)
   return (arts, digests)
 

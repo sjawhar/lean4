@@ -21,7 +21,8 @@ def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : Com
   module := `M, sourcePath := dir / "M.lean", sourceName := "./M.lean"
   source := {sha256 := sha256Bytes "source".toUTF8, size := 6}
   isModule := false, isPrelude := true, precompile := false, imports
-  setup := {name := `M, importArts := ({} : NameMap ImportArtifacts).insert `A (.ofArrays #[#[dir / "A.olean"]])}
+  setup := {name := `M, importArts := ({} : NameMap ImportArtifacts).insert `A
+    {toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib")}}
   leanPath := #[], leanFlags := #[], env := #[], plugins := #[], dynlibs := #[]
   compilerDigest := sha256Bytes "compiler".toUTF8, toolchainGithash := "g", toolchainDigest := "", release := ""
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
@@ -131,6 +132,11 @@ def main : IO UInt32 := do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
     return {w with spec := {w.spec with contribDigests := {}}}
+  expectRule failures "an import whose importArts names no record" "binding" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    let arts : NameMap ImportArtifacts := ({} : NameMap ImportArtifacts).insert `A (.ofArrays #[#[dir / "A.olean"]])
+    return {w with spec := {w.spec with setup := {w.spec.setup with importArts := arts}}}
   expectRule failures "an import whose compile read past the seal" "sealed-closure" fun dir => do
     let w ← mkWorld dir (fun c => {c with sealedRead := true})
     discard <| w.addEntry w.trace
