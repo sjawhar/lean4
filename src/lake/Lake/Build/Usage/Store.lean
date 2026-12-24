@@ -8,6 +8,7 @@ prelude
 public import Lean.Util.ModuleUsage.Contrib
 public import Lake.Config.Cache
 public import Lake.Build.Usage.Contracts
+public import Lake.Build.Usage.Control
 import Lake.Util.IO
 
 /-!
@@ -30,33 +31,6 @@ namespace Lake.Usage
 
 /-- How many entries an identity's index keeps, newest first: what one lookup checks at most. -/
 public def indexSize : Nat := 16
-
-/-- `ctl/cutoff` (C4). Disabling sets `enabled := false` and raises `generation`; enabling raises it again. -/
-public structure Control where
-  enabled : Bool := true
-  generation : Nat := 0
-  reason : Option String := none
-  commit : Option String := none
-  toolchain : Option String := none
-  changedAt : Option String := none
-
-def controlKeys : Array String := #["at", "commit", "enabled", "generation", "reason", "toolchain"]
-
-public def Control.toJson (c : Control) : Json :=
-  Json.mkObj [("enabled", Lean.toJson c.enabled), ("generation", Lean.toJson c.generation),
-    ("reason", optJson c.reason), ("commit", optJson c.commit), ("toolchain", optJson c.toolchain),
-    ("at", optJson c.changedAt)]
-
-public def Control.fromJson? (j : Json) : Except String Control := do
-  exactKeys "ctl/cutoff" j controlKeys
-  return {
-    enabled := ← j.getObjValAs? Bool "enabled"
-    generation := ← j.getObjValAs? Nat "generation"
-    reason := ← optField j "reason"
-    commit := ← optField j "commit"
-    toolchain := ← optField j "toolchain"
-    changedAt := ← optField j "at"
-  }
 
 /-- A file's SHA-256, kept while the file's stamp is the one it was hashed under. -/
 public structure FileDigest where
