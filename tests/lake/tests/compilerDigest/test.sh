@@ -3,9 +3,10 @@
 # synthetic trees (`trees.py`): which differences move `compilerDigest` and which do not, each with a control, and the
 # toolchain build's steps 2 to 5 with their checks. On the toolchain this test runs: `lib/lean/compiler-digest` holds
 # one line of 64 hex digits, `lean --compiler-digest` prints it, the digest recomputed from the toolchain alone agrees
-# with it and with every exact SHA-256 of the manifest, `lean --verify-toolchain` passes, and every `.olean` header,
-# the toolchain's and one `lean` writes now, carries its first 40 hex digits. The toolchain this test runs is admitted
-# as its build verified it, with no new verification, and so is a copy of its build after the copy's configure runs again
+# with it and with every exact SHA-256 of the manifest, `lean --verify-toolchain` passes, every `.qcontrib` the manifest
+# lists decodes as a `reconstructed` record, and every `.olean` header, the toolchain's and one `lean` writes now,
+# carries its first 40 hex digits. The toolchain this test runs is admitted as its build verified it, with no new
+# verification, and so is a copy of its build after the copy's configure runs again
 # with no build (as a fast-loop try with only tests does, or a developer's `cmake` rerun), which writes no file of the
 # toolchain whose bytes it keeps; the rerun runs on the copy and leaves the build directory's files alone, as other tests
 # read them meanwhile. On copies of a synthetic tree, the admission of a build (`Lean.Toolchain.admitVerifying`): a
@@ -134,6 +135,41 @@ UNREAD=$(find "$ROOT/lib/lean" -name '*.olean' | while read -r o; do [ -f "${o%.
 echo "toolchain modules: $OLEANS; without a .qcontrib: $(printf '%s' "$UNREAD" | grep -c . || true)"
 test_exp "$OLEANS" -gt 100
 test_exp -z "$UNREAD"
+# Each `.qcontrib` the manifest lists decodes with `Contrib.decode?` as a `reconstructed` record (C2: step 4 wrote it
+# from the module's stamped parts). Control: a manifest listing two of those records, one with its provenance bit
+# cleared and one cut by a byte, is refused for each
+lean --run contribs.lean "$ROOT"
+mkdir -p work/qc/lib/lean/Init
+python3 - "$ROOT" work/qc <<'EOF'
+import sys
+root, qc = sys.argv[1:]
+def flags_at(b):
+    # after the magic and the version (one varint byte), the module name: its component count as a length-prefixed
+    # decimal string, then each component's tag and length-prefixed string; then the flag byte
+    def string(i):
+        n = int.from_bytes(b[i:i + 8], "little")
+        return i + 8 + n, b[i + 8:i + 8 + n]
+    i, count = string(5)
+    for _ in range(int(count)):
+        i, _ = string(i + 1)
+    return i
+lines = []
+for name in ("Init/Prelude", "Init/Core"):
+    b = bytearray(open(f"{root}/lib/lean/{name}.qcontrib", "rb").read())
+    if name == "Init/Prelude":
+        b[flags_at(b)] &= ~32
+    else:
+        b = b[:-1]
+    open(f"{qc}/lib/lean/{name}.qcontrib", "wb").write(b)
+    lines.append(f"null\t-\tlib/lean/{name}.qcontrib\n")
+with open(f"{qc}/lib/lean/compiler-digest.manifest", "w") as f:
+    f.write("lean-compiler-digest-manifest 1\ngithash\t-\ndigest\t-\n" + "".join(lines))
+EOF
+OUT=$(lean --run contribs.lean work/qc) && rc=0 || rc=$?
+echo "$OUT"
+test_exp "$rc" = 1
+grep -qF 'lib/lean/Init/Prelude.qcontrib: provenance compiled, not reconstructed' <<<"$OUT"
+grep -qF 'lib/lean/Init/Core.qcontrib: does not decode' <<<"$OUT"
 printf 'def x : Nat := 1\n' > work/X.lean
 lean -o work/X.olean work/X.lean
 test_exp "$(stamp_of work/X.olean)" = "$STAMP"
