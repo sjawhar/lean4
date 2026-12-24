@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Lean FRO. All rights reserved.
+# Released under Apache 2.0 license as described in the file LICENSE.
+source ../common.sh
+
+./clean.sh
+
+# Task 1.12's controls that need no second toolchain build (the Lake-only pair is usageLakeOnlyPair, the two build
+# directories twoDirBuild). Each row builds a small workspace, empties `.lake/build` so that the next build decides
+# from the store, and judges the decision records:
+#   runtime    a copy of the system `libm.so.6` in a directory on the compile's `LD_LIBRARY_PATH` (`LAKE_LEAN_ENV`): the
+#              runtime digest binds its bytes; one byte of its `.comment` section changed in place, path, inode, size and
+#              modification time kept: the next compile has another identity, and the entry recorded before is not kept
+#   admission  a copy of the toolchain, verified: a core `.olean` edited in place (size kept, its `.qcontrib` kept), then
+#              unchanged sources rebuilt: no module is reused by any route (trace, cache, decision), with reason
+#              `toolchain-unverified`; the same after `bin/lean` is replaced with `cp -p` of itself with one byte changed
+#   prefixes   the same toolchain copied to two directories: a module that logs `IO.getEnv "LD_LIBRARY_PATH"` compiles
+#              under both (uncacheable), and its twin that reads nothing of the environment keeps under the second
+#   verify     `lean --verify-toolchain` passes on a copy of the toolchain, and fails once one byte of a core `.qcontrib`
+#              changed
+fails=0
+fail() { echo "FAILURE: $*"; fails=$((fails + 1)); }
+mkdir -p work
+WORK=$PWD/work
+LEAN_ROOT=$(dirname "$(dirname "$(command -v lean)")")
+echo "toolchain under test: $LEAN_ROOT"
+
+pkg() {  # pkg DIR: a workspace whose module K reads nothing of its environment and whose module E logs LD_LIBRARY_PATH
+  rm -rf "$1"; mkdir -p "$1/T"
+  printf 'name = "t"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > "$1/lakefile.toml"
+  printf 'def T.k : Nat := 1\n' > "$1/T/K.lean"
+  printf 'import T.K\ndef T.k2 : Nat := T.k + 1\n' > "$1/T/K2.lean"
+  printf '#eval show IO Unit from do IO.println (((← IO.getEnv "LD_LIBRARY_PATH").getD "").length > 0)\n' > "$1/T/E.lean"
+}
+# build TOOLCHAIN DIR CACHE NAME [ENV...]: `lake build -v` with TOOLCHAIN's `lake`, decisions in WORK/NAME.dec
+build() {
+  local tc=$1 dir=$2 cache=$3 name=$4; shift 4
+  rm -f "$WORK/$name.dec"
+  (cd "$dir" && env PATH="$tc/bin:$PATH" LAKE_CACHE_DIR="$cache" LAKE_ARTIFACT_CACHE=false \
+    LAKE_USAGE_DECISIONS="$WORK/$name.dec" "$@" "$tc/bin/lake" build -v) > "$WORK/$name.log" 2>&1
+}
+verdict() { usage_decision "$WORK/$1.dec" "$2" verdict 2>/dev/null || echo none; }
+rule() { usage_decision "$WORK/$1.dec" "$2" rule 2>/dev/null || echo none; }
+expect() {  # expect NAME MODULE keep|compile [RULE]
+  local v r; v=$(verdict "$1" "$2"); r=$(rule "$1" "$2")
+  if [ "$v" = "$3" ] && { [ -z "${4:-}" ] || [ "$r" = "$4" ]; }; then echo "EXPECT ok: $1: $2 $v $r"
+  else fail "$1: $2 is '$v' ($r), not $3${4:+ ($4)}"; fi
+}
+copy_toolchain() {  # copy_toolchain TO: a copy of the toolchain, its files new (no hard link shares the original's inodes)
+  rm -rf "$1"; mkdir -p "$1"
+  cp -a "$LEAN_ROOT/bin" "$LEAN_ROOT/lib" "$1/"
+  if [ -d "$LEAN_ROOT/include" ]; then cp -a "$LEAN_ROOT/include" "$1/"; fi
+  "$1/bin/lean" --verify-toolchain > "$WORK/verify-$(basename "$1").log" 2>&1
+}
+
+echo "# ROW runtime"
+LIBM=$(ldd "$(command -v lean)" | awk '/libm\.so\.6/ {print $3}')
+if [ -z "$LIBM" ] || [ ! -f "$LIBM" ]; then fail "runtime: UNKNOWN: lean loads no libm.so.6 ($(ldd "$(command -v lean)" | tr '\n' ' '))"
+else
+  RT=$WORK/rtlib; mkdir -p "$RT"; cp "$LIBM" "$RT/libm.so.6"
+  pkg "$WORK/rt"
+  RTENV=(LAKE_LEAN_ENV=LD_LIBRARY_PATH LD_LIBRARY_PATH="$RT")
+  build "$LEAN_ROOT" "$WORK/rt" "$WORK/rt-cache" rt0 "${RTENV[@]}" || fail "runtime: the first build failed"
+  rm -rf "$WORK/rt/.lake/build"
+  build "$LEAN_ROOT" "$WORK/rt" "$WORK/rt-cache" rt1 "${RTENV[@]}" || fail "runtime: the second build failed"
+  expect rt1 T.K keep
+  # one byte of the `.comment` section ("GCC: (" becomes "GCC: ["), in place, the modification time put back
+  off=$(python3 -c 'import sys; b = open(sys.argv[1], "rb").read(); i = b.find(b"GCC: ("); print(i + 5 if i >= 0 else -1)' "$RT/libm.so.6")
+  if [ "$off" -lt 0 ]; then fail "runtime: UNKNOWN: no .comment string in the copied libm"
+  else
+    stat -c '%i %s %Y' "$RT/libm.so.6" > "$WORK/rt-before"
+    mt=$(stat -c '%y' "$RT/libm.so.6")
+    printf '[' | dd of="$RT/libm.so.6" bs=1 seek="$off" conv=notrunc status=none
+    touch -d "$mt" "$RT/libm.so.6"
+    stat -c '%i %s %Y' "$RT/libm.so.6" > "$WORK/rt-after"
+    cmp -s "$WORK/rt-before" "$WORK/rt-after" || fail "runtime: UNKNOWN: the in-place change moved the inode, size or time"
+    rm -rf "$WORK/rt/.lake/build"
+    build "$LEAN_ROOT" "$WORK/rt" "$WORK/rt-cache" rt2 "${RTENV[@]}" || fail "runtime: the build after the change failed"
+    expect rt2 T.K compile no-entry
+  fi
+fi
+
+echo "# ROW admission"
+TA=$WORK/tc-admit
+copy_toolchain "$TA" || fail "admission: the copied toolchain does not verify: $(cat "$WORK/verify-tc-admit.log")"
+pkg "$WORK/adm"
+build "$TA" "$WORK/adm" "$WORK/adm-cache" adm0 || fail "admission: the first build failed: $(tail -n 20 "$WORK/adm0.log")"
+CORE=$TA/lib/lean/Init/Core.olean
+sz=$(stat -c %s "$CORE")
+off=$((sz - 64))
+printf '\x01' | dd of="$CORE" bs=1 seek="$off" conv=notrunc status=none
+[ "$(stat -c %s "$CORE")" = "$sz" ] || fail "admission: UNKNOWN: the edit changed the size"
+build "$TA" "$WORK/adm" "$WORK/adm-cache" adm1
+if grep -qE '^(Replayed|Kept|Fetched) T\.' "$WORK/adm1.log"; then fail "admission: a module was reused after the core edit"; fi
+grep -q 'toolchain-unverified' "$WORK/adm1.log" "$WORK/adm1.dec" 2>/dev/null ||
+  fail "admission: no toolchain-unverified reason after the core edit: $(tail -n 10 "$WORK/adm1.log")"
+# bin/lean replaced by a copy with one byte changed, its time kept (`cp -p`)
+copy_toolchain "$TA" || fail "admission: the second copy does not verify"
+build "$TA" "$WORK/adm" "$WORK/adm-cache" adm2 || fail "admission: the rebuild on a fresh copy failed"
+cp -p "$TA/bin/lean" "$WORK/lean.copy"
+lsz=$(stat -c %s "$WORK/lean.copy")
+printf '\x00' | dd of="$WORK/lean.copy" bs=1 seek=$((lsz - 1)) conv=notrunc status=none
+cp -p "$WORK/lean.copy" "$TA/bin/lean"
+build "$TA" "$WORK/adm" "$WORK/adm-cache" adm3
+if grep -qE '^(Replayed|Kept|Fetched) T\.' "$WORK/adm3.log"; then fail "admission: a module was reused after bin/lean changed"; fi
+grep -q 'toolchain-unverified' "$WORK/adm3.log" "$WORK/adm3.dec" 2>/dev/null ||
+  fail "admission: no toolchain-unverified reason after bin/lean changed: $(tail -n 10 "$WORK/adm3.log")"
+
+echo "# ROW prefixes"
+P1=$WORK/tc-p1 P2=$WORK/tc-p2
+copy_toolchain "$P1" || fail "prefixes: the first copy does not verify"
+copy_toolchain "$P2" || fail "prefixes: the second copy does not verify"
+pkg "$WORK/pre1"
+build "$P1" "$WORK/pre1" "$WORK/pre-cache" pre1 || fail "prefixes: the build under the first prefix failed"
+pkg "$WORK/pre2"
+build "$P2" "$WORK/pre2" "$WORK/pre-cache" pre2 || fail "prefixes: the build under the second prefix failed"
+expect pre1 T.E compile
+expect pre2 T.E compile
+expect pre2 T.K keep
+id1=$(usage_decision "$WORK/pre1.dec" T.K identity 2>/dev/null || echo none)
+id2=$(usage_decision "$WORK/pre2.dec" T.K identity 2>/dev/null || echo none)
+echo "T.K's identity under the two prefixes: $id1 / $id2"
+[ "$id1" != none ] && [ "$id1" = "$id2" ] || fail "prefixes: T.K's identity differs between the two prefixes"
+
+echo "# ROW verify"
+TV=$WORK/tc-verify
+copy_toolchain "$TV" || fail "verify: the copy does not verify: $(cat "$WORK/verify-tc-verify.log")"
+QC=$TV/lib/lean/Init/Prelude.qcontrib
+if [ ! -f "$QC" ]; then fail "verify: UNKNOWN: no core .qcontrib ($QC)"
+else
+  printf '\xff' | dd of="$QC" bs=1 seek=8 conv=notrunc status=none
+  if "$TV/bin/lean" --verify-toolchain > "$WORK/verify-bad.log" 2>&1; then
+    fail "verify: verification passed after a core .qcontrib changed"
+  else echo "EXPECT ok: verify: refused: $(head -n 2 "$WORK/verify-bad.log")"; fi
+fi
+
+if [ $fails -gt 0 ]; then echo "FAILURE: $fails checks failed"; exit 1; fi
+echo "the toolchain controls hold"
