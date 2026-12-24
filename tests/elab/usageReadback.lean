@@ -10,8 +10,8 @@ toolchain module's record.
   `Init` variants explicitly writes the same imports as one that says nothing, and only the first reads back `prelude`.
 - The self-check of a compile whose closure is `Init.Prelude` alone (the toolchain's own), over `Init.Prelude`'s record
   (Lake's answerer, `Lake.Usage.SelfCheck.compare`), finds no miss; each planted wrong part (the exported part where the
-  private part belongs, another module's private part, a stale IR part) is caught: the reader refuses it, or the record
-  it gives makes the self-check miss. -/
+  private part belongs, another module's private part, a stale IR part) is caught: the reader refuses it, the record it
+  gives makes the self-check miss, or its output binding is not the toolchain's parts' (C5 step 3, `binding`). -/
 open Lean ModuleUsage System
 
 def require (ok : Bool) (msg : String) : IO Unit := unless ok do throw (IO.userError msg)
@@ -102,16 +102,23 @@ theorem t (a d : Nat) (h : Eq a d) : Eq (Nat.succ a) (Nat.succ d) := congrArg Na
   let ok ← selfCheck dir t imports
   IO.println s!"self-check over the record: compared {decide (ok.checked > 0)}, misses {ok.misses.size}"
   for (q, recorded, now) in ok.misses[:5] do IO.println s!"  {q}: recorded {recorded.text}, computed {now.text}"
-  -- planted wrong parts: each is caught when the reader refuses it or the record it gives makes the self-check miss
+  -- planted wrong parts: each is caught when the reader refuses it, when the record it gives makes the self-check
+  -- miss, or when the record's output binding is not the toolchain's parts' SHA-256, which the manifest's exact
+  -- projection lists and `decide` compares with before any keep (C5 step 3: `binding`); each line says which
   let planted (label : String) (d : FilePath) (privateOf : Name := `Init.Prelude)
       (privateFrom := "olean.private") (irOf : Name := `Init.Prelude) : IO Unit := do
     let base ← copyParts lib d `Init.Prelude (privateOf := privateOf) (privateFrom := privateFrom) (irOf := irOf)
     IO.FS.writeFile (d / "readback.list") s!"Init.Prelude\t{src / "Init" / "Prelude.lean"}\t{base}\n"
     let out ← IO.Process.output { cmd := "lean", cwd := d, args := #[s!"--qcontrib-readback={d / "readback.list"}"] }
-    let caught ← if out.exitCode != 0 then pure true else do
+    let how ← if out.exitCode != 0 then pure "refused by the reader" else do
       let p ← selfCheck d t imports
-      pure (decide (p.misses.size > 0))
-    IO.println s!"planted {label}: {if caught then "caught" else "NOT caught"}"
+      if p.misses.size > 0 then pure "a self-check miss" else do
+        let c ← record base
+        let mut unbound := false
+        for (part, h) in c.outputs do
+          unbound := unbound || h != sha256 (← IO.FS.readBinFile (modToFilePath lib `Init.Prelude part))
+        pure (if unbound then "the output binding (binding)" else "NOT caught")
+    IO.println s!"planted {label}: {how}"
   planted "exported part where the private part belongs" (dir / "swapped") (privateFrom := "olean")
   planted "another module's private part" (dir / "otherpriv") (privateOf := `Init.Core)
   planted "a stale IR part (Init.Core's)" (dir / "staleir") (irOf := `Init.Core)
