@@ -57,6 +57,9 @@ expect_no_decision() {  # expect_no_decision FILE MODULE: the module went to no 
   fi
   echo "EXPECT ok: $2 went to no decision"
 }
+queued() {  # queued QUEUE: the number of lines in a push queue (0 when it does not exist)
+  if [ -f "$1" ]; then grep -c . "$1" || true; else echo 0; fi
+}
 queue_line() {  # queue_line QUEUE TARGET: the queue's last line for TARGET, or nothing
   [ -f "$1" ] && grep "\"target\":\"$2\"" "$1" | tail -n 1 || true
 }
