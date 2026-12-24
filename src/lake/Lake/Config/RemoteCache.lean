@@ -84,9 +84,10 @@ remote is back costs more than all the probes of such a build (about 1,200, 7 CP
 -/
 public def remoteReadProbeSecs : Nat := 2
 
-/-- The namespace of a package's input-hash mappings in the shared remote cache. -/
-public def remoteCacheScope (githash packageScope : String) : String :=
-  s!"v1/{githash}/{System.Platform.target}/{packageScope}"
+/-- The namespace of a package's input-hash mappings in the shared remote cache, for the compiler that `stamp`
+identifies (`Env.toolchainStamp`). -/
+public def remoteCacheScope (stamp packageScope : String) : String :=
+  s!"v1/{stamp}/{System.Platform.target}/{packageScope}"
 
 /--
 The outputs of a target for one input, as a remote mapping (`RemoteCacheMapping`) and an entry of

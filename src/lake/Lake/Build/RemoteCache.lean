@@ -259,7 +259,7 @@ public def readRemoteOutputs?
     let service ← match ws.lakeConfig.findRemoteCacheService? serviceName with
       | .ok service => pure service
       | .error e => error e
-    let scope := remoteCacheScope ws.lakeEnv.leanGithash pkg.cacheScope
+    let scope := remoteCacheScope ws.lakeEnv.toolchainStamp pkg.cacheScope
     let url := service.remoteMappingUrl scope inputHash
     let tmpDir := (← getLakeCache).dir
     let cacheToken := service.sendsCacheToken url
@@ -325,7 +325,7 @@ public def queueRemotePush
     | return false
   let entry : RemotePushEntry := {
     service, inputHash, target, srcHash?, data, claimGeneration?
-    remoteScope := remoteCacheScope ws.lakeEnv.leanGithash pkg.cacheScope
+    remoteScope := remoteCacheScope ws.lakeEnv.toolchainStamp pkg.cacheScope
     -- As in the local mapping, verbose entries (which name the tree's paths) are not kept
     log := log.filter (·.level ≥ .info)
   }
@@ -353,7 +353,7 @@ public def queueRemoteAlias
   let entry : RemotePushEntry := {
     service, inputHash, target, srcHash? := some srcHash, data := Json.null, log := {}
     compiledFor? := some compiledFor
-    remoteScope := remoteCacheScope ws.lakeEnv.leanGithash pkg.cacheScope
+    remoteScope := remoteCacheScope ws.lakeEnv.toolchainStamp pkg.cacheScope
   }
   if let .error e ← (ws.lakeCache.appendPushQueue entry).toBaseIO then
     logWarning s!"could not queue the alias of `{target}` for the remote cache: {e}"
@@ -378,7 +378,7 @@ public def readRemoteAlias?
     let service ← match ws.lakeConfig.findRemoteCacheService? serviceName with
       | .ok service => pure service
       | .error e => error e
-    let scope := remoteCacheScope ws.lakeEnv.leanGithash pkg.cacheScope
+    let scope := remoteCacheScope ws.lakeEnv.toolchainStamp pkg.cacheScope
     let url := service.remoteAliasUrl scope inputHash
     let tmpDir := (← getLakeCache).dir
     let contents? ← timeRemoteRead fun transferMs => liftM <|
