@@ -136,6 +136,10 @@ Knobs, all through the environment:
                       daemon does not close the connection
   FAKE_IGNORE_EOF_HELLO_ONLY_S  the same, for a fake that got no request but `hello` (as the bridge
                       of Lake's decision); default FAKE_IGNORE_EOF_S
+  FAKE_IMAGE          a directory: the toolchain image this worker runs, named by the digest of its files
+                      (`image_digest`, printed by `fake_lean_remote.py image-digest DIR`); a `run` whose
+                      platform names another `toolchain` answers INVALID before any cache lookup, as no
+                      worker of the service runs an image other than the one its digest names
 """
 import datetime, hashlib, json, os, queue, shutil, signal, subprocess, sys, tempfile, threading, time
 
@@ -222,6 +226,25 @@ def down():
 
 def check_down():
     if down(): raise Err("UNAVAILABLE", "fake: the service is down")
+
+
+def image_digest(root):
+    """The name of the toolchain image whose files are those under `root`: `sha256:` and the SHA-256 of each regular
+    file's path relative to `root` and SHA-256, in path order, as an image's digest binds its content."""
+    files = sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs)
+    h = hashlib.sha256()
+    for rel in files:
+        with open(os.path.join(root, rel), "rb") as f:
+            h.update(f"{rel}\0{hashlib.sha256(f.read()).hexdigest()}\n".encode())
+    return "sha256:" + h.hexdigest()
+
+
+def check_image(p):
+    image = os.environ.get("FAKE_IMAGE")
+    if not image: return
+    runs, asked = image_digest(image), (p.get("platform") or {}).get("toolchain")
+    if asked != runs:
+        raise Err("INVALID", f"fake: no worker runs the toolchain image {asked}; this one runs {runs}")
 
 
 def named(var, target):
@@ -473,6 +496,7 @@ def run(p):
             if not os.path.exists(DOWN_FILE + ".tripped"):
                 open(DOWN_FILE + ".tripped", "w").close(); open(DOWN_FILE, "w").close()
     check_down()
+    check_image(p)
     check_module_inputs(p, target)
     p = apply_declaration(p)
     if named("FAKE_UNAVAILABLE_TARGET", target): raise Err("UNAVAILABLE", f"{target}: the service did not answer")
@@ -760,8 +784,10 @@ def write(resp):
 
 def main():
     args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "image-digest":
+        print(image_digest(args[1])); return 0
     if not args or args[0] != "bridge":
-        sys.stderr.write(f"usage: {sys.argv[0]} bridge [--socket S]\n"); return 2
+        sys.stderr.write(f"usage: {sys.argv[0]} bridge [--socket S] | image-digest DIR\n"); return 2
     if FIELDS not in ("today", "new"):
         sys.stderr.write(f"FAKE_FIELDS must be today or new, not {FIELDS}\n"); return 2
     for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGPIPE): signal.signal(s, signal.SIG_IGN)

@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""`setfile.py ROOT REL TEXT`: writes TEXT as the file REL under the toolchain root ROOT, a module file of Lake that no
-compile imports, through a new file renamed over any old one, and gives it its line in the toolchain's manifest
-(`lib/lean/compiler-digest.manifest`), outside the compiler's identity (`null`), with its exact SHA-256, in the
-manifest's order: a change of Lake's files alone, which a check of the toolchain passes."""
+"""`setfile.py [--exec] ROOT REL TEXT|@FILE`: writes TEXT (or the bytes of FILE) as the file REL under the toolchain root
+ROOT, executable with `--exec`, through a new file renamed over any old one, and gives it its line in the toolchain's
+manifest (`lib/lean/compiler-digest.manifest`), outside the compiler's identity (`null`), with its exact SHA-256, in
+the manifest's order: a change of a file outside the compiler alone, which a check of the toolchain passes."""
 import hashlib, os, sys
 
-root, rel, text = sys.argv[1], sys.argv[2], sys.argv[3]
-data = text.encode()
+args = sys.argv[1:]
+executable = args[:1] == ["--exec"]
+root, rel, text = args[1:] if executable else args
+data = open(text[1:], "rb").read() if text.startswith("@") else text.encode()
 
 
-def replace(path, content):
+def replace(path, content, mode=0o644):
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
         f.write(content)
+    os.chmod(tmp, mode)
     os.replace(tmp, path)
 
 
-replace(os.path.join(root, rel), data)
+replace(os.path.join(root, rel), data, 0o755 if executable else 0o644)
 manifest = os.path.join(root, "lib/lean/compiler-digest.manifest")
 lines = open(manifest, "rb").read().split(b"\n")
 assert lines[-1] == b"", "the manifest ends in a newline"

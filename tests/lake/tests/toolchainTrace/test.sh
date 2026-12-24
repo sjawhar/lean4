@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# What Lake's trace of a module holds of the toolchain beyond its stamp (C3 of doc/dev/usage-trace.md). A copy of the
-# toolchain gets changes of Lake's files alone (a file under `lib/lean/Lake/`, set with its manifest line by
-# `setfile.py`), which keep `compilerDigest`, the stamp and the toolchain's admission:
+# What Lake's trace of a module or a native artifact holds of the toolchain beyond its stamp (C3 of
+# doc/dev/usage-trace.md). A copy of the toolchain gets changes of files outside the compiler alone (each set with its
+# manifest line by `setfile.py`), which keep `compilerDigest`, the stamp and the toolchain's admission:
 # - toolchain modules outside the compiler (`Lake.addToolchainImport`): when a Lake module file is added, the module
 #   that imports a Lake module is decided again (its trace moved), and the ones that import only the compiler's modules
 #   are replayed by their traces;
 # - a toolchain file read by compile-time code (`Lake.ModuleReads.checks`, made on the trace route by
 #   `ModuleReads.trace?`): when the file it read changes, the module that read it builds again, and the one that
-#   imports only the compiler's modules does not.
+#   imports only the compiler's modules does not;
+# - the native compiler and linker (`ToolchainTraces.nativeCompile`, `nativeLink`, and `Lake.addLinkerTrace`): the copy
+#   bundles a C compiler and a linker, as a release does (`bin/clang`, `bin/ld.lld`; here scripts that run this
+#   machine's `cc`, which looks for the programs it runs beside itself as Clang does, and `ld.lld`), and the library
+#   Tn is precompiled and linked with `-fuse-ld=lld`. Only `bin/clang` replaced (other bytes, the same path and
+#   behaviour): Tn.A's object compiles and its module library links again. Only `bin/ld.lld` replaced likewise: the
+#   library links again. Only `include/lean/lean.h` changed: the object compiles again. A C compiler outside the
+#   toolchain (`LEAN_CC`) whose `ld.lld` beside it is replaced: the library links again.
 # A build with nothing changed builds nothing (the control).
 source ../common.sh
 
@@ -67,3 +74,72 @@ change ReadProbe.olean "read by compile-time code, second"
 build readchanged
 match_pat 'Built Tt\.ReadsLake' readchanged.out
 no_match_pat 'Built Tt\.Core' readchanged.out
+
+# The native rows: a workspace whose library Tn is precompiled, so that Tn.B's compile loads Tn.A's module library
+cd "$TEST_DIR"
+mkdir -p work/nws/Tn
+printf 'name = "tn"\n\n[[lean_lib]]\nname = "Tn"\nglobs = ["Tn.+"]\nprecompileModules = true\n' > work/nws/lakefile.toml
+printf 'moreLinkArgs = ["-fuse-ld=lld"]\n' >> work/nws/lakefile.toml
+printf 'def Tn.a : Nat := 1\n' > work/nws/Tn/A.lean
+printf 'import Tn.A\n\ndef Tn.b : Nat := Tn.a + 1\n' > work/nws/Tn/B.lean
+LLD=$(command -v ld.lld) || { echo "FAILURE: UNKNOWN: no ld.lld on PATH"; exit 1; }
+CC=$(command -v cc)
+LOGS=$PWD/work/logs; mkdir -p "$LOGS"
+# driver DIR VERSION: the text of a C compiler driver in DIR, which logs its arguments and runs this machine's `cc`
+# looking for programs in DIR first (`-B`); VERSION only changes its bytes
+driver() {
+  printf '#!/bin/sh\n# %s\necho "$*" >> "%s/%s.cc.log"\nexec "%s" -B"${0%%/*}/" "$@"\n' \
+    "$2" "$LOGS" "$(basename "$1")" "$CC"
+}
+# linker DIR VERSION: the text of an `ld.lld` in DIR, which logs that it ran and runs this machine's `ld.lld`
+linker() {
+  printf '#!/bin/sh\n# %s\necho run >> "%s/%s.ld.log"\nexec "%s" "$@"\n' "$2" "$LOGS" "$(basename "$1")" "$LLD"
+}
+python3 "$SETFILE" --exec "$TC" bin/clang "$(driver "$TC/bin" one)"
+python3 "$SETFILE" --exec "$TC" bin/ld.lld "$(linker "$TC/bin" one)"
+"$TC/bin/lean" --verify-toolchain
+cd work/nws
+# nbuild NAME [ENV...]: builds Tn with the copy's Lake, its output in NAME.out; with no `LEAN_CC` of the test's
+# environment, so that the copy's own compiler builds it unless ENV names one
+nbuild() {
+  local name=$1; shift
+  env -u LEAN_CC "$@" "$TC/bin/lake" build -v Tn > "$name.out" 2>&1
+  cat "$name.out"
+}
+nbuild native1
+match_pat 'Built Tn\.A:c\.o' native1.out
+match_pat 'Built Tn\.A:dynlib' native1.out
+# The bundled compiler compiled the object, and the bundled linker linked the library
+test_cmd grep -qE -- '(^| )-c( |$)' "$LOGS/bin.cc.log"
+test_exp -s "$LOGS/bin.ld.log"
+nbuild native2
+no_match_pat 'Built Tn\.' native2.out
+
+python3 "$SETFILE" --exec "$TC" bin/clang "$(driver "$TC/bin" two)"
+nbuild nativecc
+match_pat 'Built Tn\.A:c\.o' nativecc.out
+match_pat 'Built Tn\.A:dynlib' nativecc.out
+
+: > "$LOGS/bin.ld.log"
+python3 "$SETFILE" --exec "$TC" bin/ld.lld "$(linker "$TC/bin" two)"
+nbuild nativeld
+match_pat 'Built Tn\.A:dynlib' nativeld.out
+test_exp -s "$LOGS/bin.ld.log"
+
+cp "$TC/include/lean/lean.h" "$LOGS/lean.h"
+printf '/* a change of the header alone */\n' >> "$LOGS/lean.h"
+python3 "$SETFILE" "$TC" include/lean/lean.h "@$LOGS/lean.h"
+nbuild nativeheader
+match_pat 'Built Tn\.A:c\.o' nativeheader.out
+
+# A C compiler outside the toolchain, whose linker the toolchain's files do not hold
+CDRV=$LOGS/cdrv; mkdir -p "$CDRV"
+driver "$CDRV" one > "$CDRV/cc"; linker "$CDRV" one > "$CDRV/ld.lld"; chmod +x "$CDRV/cc" "$CDRV/ld.lld"
+nbuild custom1 LEAN_CC="$CDRV/cc"
+match_pat 'Built Tn\.A:dynlib' custom1.out
+test_exp -s "$LOGS/cdrv.ld.log"
+nbuild custom2 LEAN_CC="$CDRV/cc"
+no_match_pat 'Built Tn\.' custom2.out
+linker "$CDRV" two > "$CDRV/ld.lld"
+nbuild customld LEAN_CC="$CDRV/cc"
+match_pat 'Built Tn\.A:dynlib' customld.out
