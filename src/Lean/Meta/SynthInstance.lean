@@ -229,7 +229,9 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
       let keyClass? ← indexKeyClass? type className
+      -- usage selector: loaded
       let env := noteUsageInstance className (← getEnv)
+      -- usage selector: loaded
       let env := if let some c := keyClass? then noteUsageInstance c env else env
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
       let globalInstances := instances.discrTree

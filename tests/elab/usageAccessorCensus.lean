@@ -7,14 +7,15 @@ an annotation another selector, or a selector the writer does not ask changes it
 string literals are not call sites, nor are the recorders' own definitions. -/
 open Lean ModuleUsage
 
-/-- Each recorder, with the kind of read it records (`Lean.AttributedRead.kind`); `noteFoundIn` records kind 18 or 19
-by the view it is given, or 1, whose selectors cover both. -/
-def recorders : Array (String × UInt8) := #[
-  ("noteFound", 1), ("noteFoundIn", 1), ("noteFoundPrivate", 19), ("noteFoundProvider", 20), ("noteResolved", 2),
-  ("noteUsageDecl", 3), ("noteUsageModule", 4), ("noteUsageScope", 5), ("noteUsageState", 6),
-  ("noteUsageInstance", 7), ("noteUsageHeaders", 8), ("noteFoundAll", 10), ("noteAllResolved", 11),
-  ("noteModuleMember", 12), ("noteModuleList", 13), ("noteModuleIdx", 14), ("noteModuleOrder", 15),
-  ("noteToolchainInfo", 16), ("getGithash", 16), ("noteModulesUnderAnyRuntimeIR", 17)]
+/-- Each recorder, with the kinds of read it records (`Lean.AttributedRead.kind`): `noteFoundIn` and `noteResolvedIn`
+record the kind of the view they are given, or their unknown-view kind. -/
+def recorders : Array (String × Array UInt8) := #[
+  ("noteFound", #[1]), ("noteFoundIn", #[18, 19, 1]), ("noteFoundPrivate", #[19]), ("noteFoundProvider", #[20]),
+  ("noteResolved", #[2]), ("noteResolvedIn", #[21, 22, 2]), ("noteUsageDecl", #[3]), ("noteUsageModule", #[4]),
+  ("noteUsageScope", #[5]), ("noteUsageState", #[6]), ("noteUsageInstance", #[7]), ("noteUsageHeaders", #[8]),
+  ("noteFoundAll", #[10]), ("noteAllResolved", #[11]), ("noteModuleMember", #[12]), ("noteModuleList", #[13]),
+  ("noteModuleIdx", #[14]), ("noteModuleOrder", #[15]), ("noteToolchainInfo", #[16]), ("getGithash", #[16]),
+  ("noteModulesUnderAnyRuntimeIR", #[17])]
 
 def isIdentChar (c : Char) : Bool := c.isAlphanum || c == '_' || c == '.' || c == '\'' || c == '?' || c == '!'
 
@@ -57,7 +58,7 @@ def identsOf (code : String) : Array String := Id.run do
   return out
 
 /-- The recorder `ident` calls, if it names one: the recorder's own name, or a name ending in `.` and it. -/
-def recorderOf? (ident : String) : Option (String × UInt8) :=
+def recorderOf? (ident : String) : Option (String × Array UInt8) :=
   recorders.find? fun (r, _) => ident == r || ident.endsWith ("." ++ r)
 
 /-- The selectors of an annotation line, if it is one. -/
@@ -67,7 +68,8 @@ def annotation? (line : String) : Option (Array String) := do
   guard (t.startsWith pfx)
   return ((t.drop pfx.length).toString.splitOn ",").toArray.map (·.trimAscii.toString)
 
-def selectorNames (k : UInt8) : Array String := (selectorsOf k).map (·.label)
+/-- The selectors the writer asks reads of the kinds `ks` through. -/
+def selectorNames (ks : Array UInt8) : Array String := ks.flatMap fun k => (selectorsOf k).map (·.label)
 
 partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
   let mut out := #[]
@@ -108,7 +110,7 @@ partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
     unless rows.isEmpty do
       IO.println rel
       for r in rows do IO.println r
-  IO.println s!"files read: {files.size}, call sites: {sites}"
+  IO.println s!"files read: over 1000: {decide (files.size > 1000)}, call sites: {sites}"
   IO.println s!"unannotated: {unannotated.size}"
   for u in unannotated do IO.println s!"  {u}"
   IO.println s!"selectors the writer does not ask: {unasked.size}"

@@ -128,6 +128,16 @@ optimized away.
 @[never_extract, extern "lean_usage_note_resolved"]
 def noteResolved {α : Type} (n : @& Name) (x : α) : α := x
 
+@[never_extract, extern "lean_usage_note_resolved_in"]
+def noteResolvedInNative {α : Type u} {β : Type} (root : @& α) (n : @& Name) (x : β) : β := x
+
+/-- `noteResolved` for a lookup of `n` in the imported-constants view `root`, `contains`'s: recorded with the selector
+of the view it is (`noteConstViews`), `publicConst` for the public base's, `privateConst` for the private base's, and
+as `noteResolved` (`provider`) when it is neither. -/
+@[inline, never_extract]
+def noteResolvedIn {α : Type u} {β : Type} (root : @& α) (n : @& Name) (x : β) : β :=
+  if Internal.isStage0 () then x else noteResolvedInNative root n x
+
 /-- Returns `x`, recording when usage recording is on that the defining module of every name was read at once
 (`Environment.const2ModIdx`). -/
 @[never_extract, extern "lean_usage_note_all_resolved"]
@@ -432,8 +442,9 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 8 `noteUsageHeaders` (one row per module), 9 a kernel unfolding (`lean_usage_note_body_read`), 10 `noteFoundAll`, 11
 `noteAllResolved`, 12 `noteModuleMember`, 13 `noteModuleList`, 14 `noteModuleIdx`, 15 `noteModuleOrder`, 16
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
-19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`. An absent key is
-`Name.anonymous`. -/
+19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
+(and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
+base's view. An absent key is `Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8
