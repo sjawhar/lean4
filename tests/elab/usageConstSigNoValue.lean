@@ -5,14 +5,21 @@ open Lean
 (C1 row 1 field `sig`), so its result must hold no value: a metaprogram that calls it cannot name one. Each use of a
 value below fails to elaborate. -/
 
+/--
+error: Invalid field `value?`: The environment does not contain `Lean.ConstSig.value?`, so it is not possible to project the field `value?` from an expression
+  x✝
+of type `ConstSig`
+-/
+#guard_msgs in
 example (env : Environment) : Option Expr := (env.findConstSig? ``Nat.add).bind (·.value?)
 
+/--
+error: Invalid field `toConstantInfo`: The environment does not contain `Lean.ConstSig.toConstantInfo`, so it is not possible to project the field `toConstantInfo` from an expression
+  x✝
+of type `ConstSig`
+-/
+#guard_msgs in
 example (env : Environment) : Option ConstantInfo := (env.findConstSig? ``Nat.add).map (·.toConstantInfo)
-
-example (env : Environment) : Option Expr := (env.findConstSig? ``Nat.add).bind fun s =>
-  match s.data? with
-  | some (.defn _ _ _) => some s.toConstantVal.type
-  | _ => none
 
 /-- The statement it gives: the type, and a definition's hints. -/
 def statementOf (env : Environment) (n : Name) : Option (Expr × Option ReducibilityHints) :=
@@ -20,4 +27,6 @@ def statementOf (env : Environment) (n : Name) : Option (Expr × Option Reducibi
     | some (.defn hints _ _) => some hints
     | _ => none)
 
+/-- info: true -/
+#guard_msgs in
 #eval show CoreM Bool from do return (statementOf (← getEnv) ``Nat.add).isSome
