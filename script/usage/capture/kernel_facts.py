@@ -125,7 +125,16 @@ def digest(tree):
 
 
 # tools/ut/BUCK is Starlark: its calls are read with Python's parser and an evaluator of the literals they use
+# A Lean installation the BUCK text names by a call or a macro; the producer puts its own in its place
+LEAN_PREFIX = '@LEAN_PREFIX@'
+LEAN_LABELS = ('root//rules/toolchains:installation', '//rules/toolchains:installation',
+               'root//rules/toolchains:installation[portable]')
+
+
 def evaluate(node, scope):
+    """The value of a literal of the BUCK text: strings, numbers, `+`, lists, dicts, names bound to such values,
+    `read_config(section, key, default)` as Buck evaluates it when the key is unset (the producer builds the online
+    graph), `A if C else B`, and `lean_release().prefix` as LEAN_PREFIX."""
     if isinstance(node, ast.Constant) and isinstance(node.value, (str, int)):
         return node.value
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
@@ -136,11 +145,21 @@ def evaluate(node, scope):
         return {evaluate(k, scope): evaluate(v, scope) for k, v in zip(node.keys, node.values)}
     if isinstance(node, ast.Name) and node.id in scope:
         return scope[node.id]
+    if isinstance(node, ast.IfExp):
+        return evaluate(node.body if evaluate(node.test, scope) else node.orelse, scope)
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'read_config'
+            and not node.keywords and 2 <= len(node.args) <= 3):
+        return evaluate(node.args[2], scope) if len(node.args) == 3 else None
+    if (isinstance(node, ast.Attribute) and node.attr == 'prefix' and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name) and node.value.func.id == 'lean_release'
+            and not node.value.args and not node.value.keywords):
+        return LEAN_PREFIX
     raise Failure(f'{KERNEL_BUCK}:{getattr(node, "lineno", "?")}: not a literal this reader evaluates')
 
 
 def buck_calls(tree):
-    """{(rule, name): {keyword: value}} of TREE's tools/ut/BUCK top-level calls whose arguments are literals."""
+    """{(rule, name): {keyword: value}} of TREE's tools/ut/BUCK top-level calls, with each keyword whose value is a
+    literal (evaluate)."""
     body = ast.parse((Path(tree) / KERNEL_BUCK).read_text(), KERNEL_BUCK).body
     scope, calls = {}, {}
     for stmt in body:
@@ -177,16 +196,46 @@ def local(label):
     return label[1:].split('[')[0]
 
 
+def resolve(calls, name):
+    """`name`, or the target an `alias` of that name points at (one level, as tools/ut/BUCK uses it)."""
+    alias = calls.get(('alias', name))
+    return local(alias['actual']) if alias and 'actual' in alias else name
+
+
+def kernel_build_pin(calls, name):
+    """The kernel build the dump reads, in either form of tools/ut/BUCK: `checkout` (82705dbe: the script and the
+    configuration of the package, the initramfs inputs listed from the checkout) or `snapshot` (since #6306/#6366: every
+    repository input from the frozen snapshot, an archive that kernel_reference_inputs extracts, the script, the
+    configuration and the source record given as paths in it)."""
+    kernel = call(calls, 'kernel_build', name, 'script', 'archive', 'config', 'revision', 'image_revision')
+    if kernel.get('frozen_snapshot'):
+        if kernel.get('initramfs'):
+            raise Failure(f'{KERNEL_BUCK}: kernel_build(name = "{name}") gives a snapshot and initramfs paths')
+        inputs = call(calls, 'kernel_reference_inputs', local(kernel['frozen_snapshot']), 'archive')
+        out = {'mode': 'snapshot', 'snapshot_archive': f'tools/ut/{inputs["archive"]}', 'script': kernel['script'],
+               'config': kernel['config'], 'image_revision': kernel['image_revision']}
+    else:
+        if not kernel.get('initramfs'):
+            raise Failure(f'{KERNEL_BUCK}: kernel_build(name = "{name}") gives neither a snapshot nor initramfs paths')
+        config = call(calls, 'kernel_config', local(kernel['config']), 'path')
+        out = {'mode': 'checkout', 'script': f'tools/ut/{kernel["script"]}', 'config': config['path'],
+               'image_revision': kernel['image_revision'], 'initramfs': kernel['initramfs']}
+    return kernel, out
+
+
+def lean_src(srcs):
+    """The srcs keys of a genrule that name a Lean installation (LEAN_LABELS)."""
+    return sorted(k for k, v in srcs.items() if v in LEAN_LABELS)
+
+
 def pin(tree):
     """What the producer reads from tools/ut/BUCK, checked against the shape this reader replicates."""
     calls = buck_calls(tree)
     lean = call(calls, 'kernel_lean_sources', 'kernel_lean_sources', 'dump', 'records')
     dump = call(calls, 'genrule', local(lean['dump']), 'srcs', 'cmd', 'env')
     records = call(calls, 'genrule', local(lean['records']), 'srcs', 'cmd')
-    kernel = call(calls, 'kernel_build', local(dump['srcs']['vmlinux']), 'script', 'archive', 'config', 'revision',
-                  'image_revision', 'initramfs')
+    kernel, kernel_out = kernel_build_pin(calls, resolve(calls, local(dump['srcs']['vmlinux'])))
     source = call(calls, 'pinned_kernel_source', local(kernel['archive']), 'revision', 'generation', 'sha256', 'size')
-    config = call(calls, 'kernel_config', local(kernel['config']), 'path')
     wheel = call(calls, 'http_file', local(dump['srcs']['pyelftools.whl']), 'urls', 'sha256', 'out')
     provenance = call(calls, 'genrule', 'kernel_dump_provenance', 'srcs', 'cmd')
     programs = {}
@@ -195,20 +244,28 @@ def pin(tree):
         programs[local(label)] = call(calls, 'checkout_tree', local(label), 'pattern')['pattern']
     if local(kernel['revision']) != local(kernel['archive']) or local(dump['srcs']['revision']) != local(kernel['archive']):
         raise Failure(f'{KERNEL_BUCK}: the kernel build and the dump read other source pins than the archive\'s')
+    if resolve(calls, local(dump['srcs']['config'])) != resolve(calls, local(dump['srcs']['vmlinux'])):
+        raise Failure(f'{KERNEL_BUCK}: the dump reads the configuration of another kernel build than its vmlinux')
     return {
         'kernel_source': {k: source[k] for k in ('revision', 'generation', 'sha256', 'size')},
-        'kernel_build': {'script': f'tools/ut/{kernel["script"]}', 'config': config['path'],
-                         'image_revision': kernel['image_revision'], 'initramfs': kernel['initramfs']},
-        'kernel_initramfs': {'program': local(records['srcs']['program']), 'cmd': records['cmd']},
+        'kernel_build': kernel_out,
+        'kernel_initramfs': {'program': local(records['srcs']['program']), 'cmd': records['cmd'],
+                             'env': records.get('env', {}), 'lean': lean_src(records['srcs'])},
         'kernel_dump': {'script': f'tools/ut/{dump["srcs"]["script"]}', 'program': local(dump['srcs']['program']),
-                        'cmd': dump['cmd'], 'env': dump['env']},
+                        'cmd': dump['cmd'], 'env': dump['env'], 'lean': lean_src(dump['srcs'])},
         'kernel_dump_provenance': {'program': local(provenance['srcs']['program']),
                                    'records_program': local(provenance['srcs']['records_program']),
                                    'proof': local(provenance['srcs']['proof']), 'cmd': provenance['cmd'],
-                                   'env': provenance.get('env', {})},
+                                   'env': provenance.get('env', {}), 'lean': lean_src(provenance['srcs'])},
         'programs': programs,
         'wheel': {'urls': wheel['urls'], 'sha256': wheel['sha256'], 'out': wheel['out']},
     }
+
+
+def needs_lean(p):
+    """Whether an action of pin `p` runs the pinned Lean (machcsl's module writer reads headers with it)."""
+    return any(p[a]['lean'] or LEAN_PREFIX in json.dumps(p[a]) or '$(exe ' in p[a]['cmd']
+               for a in ('kernel_initramfs', 'kernel_dump', 'kernel_dump_provenance'))
 
 
 # ---- the producer Job
@@ -285,12 +342,21 @@ def action(argv, env, log, cwd):
         raise Failure(f'{argv[:3]} exited {run.returncode} (log {log})')
 
 
-def genrule(cmd, srcs, out, env, log, work):
-    """A genrule's cmd in bash, with SRCDIR holding SRCS (name -> path, linked) and OUT its output path."""
+def genrule(cmd, srcs, out, env, log, work, lean=None, lean_srcs=()):
+    """A genrule's cmd in bash, with SRCDIR holding SRCS (name -> path, linked) and OUT its output path. `lean`, the
+    Lean installation's prefix, stands for each Lean the rule names: the srcs keys `lean_srcs`, `$(exe <installation>)`
+    in the command, and LEAN_PREFIX in its environment. Any other `$(...)` macro is refused."""
+    for label in LEAN_LABELS:
+        cmd = cmd.replace(f'$(exe {label})', f'{lean}/bin/lean')
+    if re.search(r'\$\((?:exe|location|query_outputs|classpath) ', cmd):
+        raise Failure(f'a genrule command holds a Buck macro the producer does not replace: {cmd[:200]}')
+    if lean is None and (lean_srcs or any(LEAN_PREFIX in v for v in env.values()) or f'{lean}/bin/lean' in cmd):
+        raise Failure('a genrule runs the pinned Lean, and the producer has none')
     srcdir = work / 'srcs'
     srcdir.mkdir()
-    for name, path in srcs.items():
+    for name, path in {**srcs, **{k: lean for k in lean_srcs}}.items():
         (srcdir / name).symlink_to(path)
+    env = {k: v.replace(LEAN_PREFIX, str(lean)) for k, v in env.items()}
     action(['/bin/bash', '-ec', cmd], {**IMAGE_ENV, **env, 'SRCDIR': str(srcdir), 'OUT': str(out)}, log, work)
 
 
@@ -332,16 +398,38 @@ def produce(inputs_path):
         revision = inp / 'revision'
         revision.write_text('rev ' + ks['revision'] + '\n')
         stamp(log, 'inputs checked')
+        lean = None
+        if needs_lean(p):
+            # the Lean of the commit's lean-toolchain, which Buck's root//rules/toolchains:installation installs
+            tc = inp / 'lean.tar.zst'
+            if gcs_get(inputs['lean']['object'], inputs['lean']['generation'], tc) != inputs['lean']['sha256']:
+                raise Failure('the Lean toolchain archive is not the bytes the submitter named')
+            (S / 'lean').mkdir()
+            subprocess.run(f'zstd -dc -q {tc} | tar -x -C {S / "lean"}', shell=True, check=True)
+            tc.unlink()
+            lean = next((c for c in (S / 'lean', *(S / 'lean').iterdir()) if (c / 'bin/lean').is_file()), None)
+            if lean is None:
+                raise Failure('the Lean toolchain archive holds no bin/lean')
+            stamp(log, f'Lean at {lean}: {subprocess.run([lean / "bin/lean", "--githash"], capture_output=True, text=True).stdout.strip()}')
 
-        # kernel_build (tools/ut/kernel_graph.bzl, _kernel_build_impl): the initramfs inputs as a copied directory
+        # kernel_build (tools/ut/kernel_graph.bzl, _kernel_build_impl): its repository inputs from the checkout (the
+        # initramfs files as a copied directory), or all of them from the frozen snapshot, extracted as
+        # kernel_reference_inputs extracts it
         kb = p['kernel_build']
-        initramfs = work / 'initramfs_inputs'
-        for rel in kb['initramfs']:
-            (initramfs / rel).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(tree / rel, initramfs / rel)
+        if kb['mode'] == 'snapshot':
+            inputs_dir = work / 'frozen-inputs'
+            inputs_dir.mkdir()
+            subprocess.run(['tar', '-xf', str(tree / kb['snapshot_archive']), '-C', str(inputs_dir)], check=True)
+            base = inputs_dir
+        else:
+            inputs_dir = work / 'initramfs_inputs'
+            for rel in kb['initramfs']:
+                (inputs_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(tree / rel, inputs_dir / rel)
+            base = tree
         built = work / 'linux-0439'
-        action(['/bin/bash', str(tree / kb['script']), str(archive), str(tree / kb['config']), str(revision),
-                str(tree / kb['image_revision']), str(initramfs), str(built)],
+        action(['/bin/bash', str(base / kb['script']), str(archive), str(base / kb['config']), str(revision),
+                str(base / kb['image_revision']), str(inputs_dir), str(built)],
                {'LC_ALL': 'C', 'PATH': RE_PATH, 'TZ': 'UTC'}, alog, work)
         vmlinux, config = built / 'vmlinux', built / '.config'
         manifest['vmlinux_sha256'] = sha256(vmlinux)
@@ -357,13 +445,13 @@ def produce(inputs_path):
         records = work / 'InitramfsRecs.lean'
         (work / 'initramfs-action').mkdir()
         genrule(ki['cmd'], {'program': programs[ki['program']], 'vmlinux': vmlinux, 'pyelftools.whl': wheel},
-                records, {}, alog, work / 'initramfs-action')
+                records, ki['env'], alog, work / 'initramfs-action', lean, ki['lean'])
         kd = p['kernel_dump']
         dump = work / 'kernel-dump'
         (work / 'dump-action').mkdir()
         genrule(kd['cmd'], {'script': tree / kd['script'], 'program': programs[kd['program']], 'vmlinux': vmlinux,
                             'config': config, 'revision': revision, 'pyelftools.whl': wheel},
-                dump, kd['env'], alog, work / 'dump-action')
+                dump, kd['env'], alog, work / 'dump-action', lean, kd['lean'])
         stamp(log, 'records and dump written')
 
         # kernel_lean_sources: KernelData.lean and Data/ of the dump, and the records
@@ -380,7 +468,7 @@ def produce(inputs_path):
         genrule(kp['cmd'], {'dump': dump, 'sources': srcs, 'vmlinux': vmlinux,
                             'records_program': programs[kp['records_program']], 'proof': programs[kp['proof']],
                             'program': programs[kp['program']], 'pyelftools.whl': wheel},
-                work / 'kernel-dump.log', kp['env'], alog, work / 'provenance-action')
+                work / 'kernel-dump.log', kp['env'], alog, work / 'provenance-action', lean, kp['lean'])
         manifest['provenance'] = 'ok'
         stamp(log, 'kernel_dump_provenance checks passed')
 
@@ -432,6 +520,51 @@ def produce(inputs_path):
     return 0 if manifest['status'] == 'ok' and not failed else 1
 
 
+# One row per form of tools/ut/BUCK the reader evaluates (fixtures/kernel-facts/: machcsl 82705dbe, main e2f9527d with
+# the frozen snapshot, and linux-2693/s4-kernel-facts-offline ed84cadd with `-c kernel_facts.offline`): the build mode,
+# its configuration, and whether an action runs the pinned Lean
+SELFTEST_ROWS = (
+    ('old.BUCK', 'checkout', 'tools/ut/kernel.config', False),
+    ('main.BUCK', 'snapshot', 'tools/linux/image-c466f699/config', True),
+    ('offline.BUCK', 'snapshot', 'tools/linux/image-c466f699/config', True),
+)
+
+
+def selftest():
+    fixtures = Path(__file__).resolve().parent / 'fixtures' / 'kernel-facts'
+    problems = []
+    with tempfile.TemporaryDirectory(prefix='kernel-facts-selftest-') as d:
+        buck = Path(d) / KERNEL_BUCK
+        buck.parent.mkdir(parents=True)
+        for name, mode, config, lean in SELFTEST_ROWS:
+            buck.write_text((fixtures / name).read_text())
+            try:
+                p = pin(d)
+            except Failure as e:
+                problems.append(f'{name}: refused: {e}')
+                continue
+            got = (p['kernel_build']['mode'], p['kernel_build']['config'], needs_lean(p),
+                   p['kernel_source']['revision'])
+            want = (mode, config, lean, '03d32b1c954d8d3304f24ac3d60f4b43208f9116')
+            if got != want:
+                problems.append(f'{name}: read {got}, want {want}')
+        # control: a BUCK whose kernel build names no pinned source is refused, in each form
+        for name, *_ in SELFTEST_ROWS:
+            text = (fixtures / name).read_text()
+            buck.write_text(re.sub(r'(?m)^pinned_kernel_source\(\n    name = "kernel_source",',
+                                   'pinned_kernel_source(\n    name = "kernel_source_gone",', text))
+            try:
+                pin(d)
+                problems.append(f'{name} without its kernel_source pin: read, not refused')
+            except Failure as e:
+                if 'pinned_kernel_source(name = "kernel_source")' not in str(e):
+                    problems.append(f'{name} without its kernel_source pin: refused for another reason: {e}')
+    for p in problems:
+        print(f'FAIL {p}')
+    print('kernel_facts.py selftest: ' + ('FAIL' if problems else f'ok ({len(SELFTEST_ROWS)} forms, {len(SELFTEST_ROWS)} controls)'))
+    return 1 if problems else 0
+
+
 def main(argv):
     try:
         if len(argv) == 2 and argv[0] == 'names':
@@ -442,6 +575,8 @@ def main(argv):
             print(digest(argv[1]))
         elif len(argv) == 2 and argv[0] == 'pin':
             print(json.dumps(pin(argv[1]), indent=1, sort_keys=True))
+        elif argv == ['selftest']:
+            return selftest()
         elif len(argv) == 2 and argv[0] == 'produce':
             return produce(argv[1])
         else:

@@ -3,6 +3,9 @@
 # machcsl-riscv commit, after a server dry run, unless the package of the commit's kernel-input digest is under in/
 # already (README.md, "KernelFacts without the build service"). Options:
 #   --source-from store|github  as submit.sh's
+#   --toolchain OBJ@GEN#SHA256  the Lean installation archive (as submit.sh's --toolchain) of the commit's lean-toolchain,
+#                         for a tools/ut/BUCK whose actions run the pinned Lean (machcsl's module writer reads headers
+#                         with it): required then, and its object name must hold the release's short hash
 #   --cpu N --memory NGi --scratch NGi --deadline SECONDS --class default|spot  the pod's size and class
 #   --dry-run             render and dry-run the Job; create nothing
 # The session that owns the Job is CAPTURE_SESSION (default OMP_SESSION_ID). Prints the run directory (under
@@ -13,7 +16,7 @@ BUCKET=theorem-build-io
 IN=in/linux/LINUX-2693/capture
 
 die() { echo "kernel_facts_submit.sh: $*" >&2; exit 2; }
-commit='' dry=false source_from=store cpu=32 memory=64Gi scratch=100Gi deadline=14400 klass=spot
+commit='' dry=false source_from=store toolchain='' cpu=32 memory=64Gi scratch=100Gi deadline=14400 klass=spot
 while [ $# -gt 0 ]; do
   case $1 in
     --dry-run) dry=true; shift; continue ;;
@@ -22,6 +25,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     --commit) commit=$2 ;;
     --source-from) source_from=$2 ;;
+    --toolchain) toolchain=$2 ;;
     --cpu) cpu=$2 ;;
     --memory) memory=$2 ;;
     --scratch) scratch=$2 ;;
@@ -47,6 +51,25 @@ if package=$(kf_package "$kdigest"); then
   echo "the package of the kernel-input digest $kdigest exists: $package" >&2
   echo "${package%% *}"
   exit 0
+fi
+
+# The pinned Lean, when an action runs it: the given archive, copied into in/, of the release lean-toolchain names
+lean_obj='' lean_gen='' lean_sha=''
+if python3 -IB -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import kernel_facts as k
+sys.exit(0 if k.needs_lean(json.load(open(sys.argv[2]))) else 1)' "$HERE" "$work/key/pin.json"; then
+  [ -f "$work/key/lean-toolchain" ] || die "$commit: its actions run the pinned Lean, but no lean-toolchain was read"
+  release=$(tr -d '[:space:]' < "$work/key/lean-toolchain")
+  short=${release##*-}
+  [[ $short =~ ^[0-9a-f]{7,40}$ ]] || die "lean-toolchain names $release, whose last part is no commit hash"
+  [[ $toolchain =~ ^([^@#]+)@([0-9]+)#([0-9a-f]{64})$ ]] ||
+    die "$commit's actions run the pinned Lean ($release): give --toolchain OBJECT@GENERATION#SHA256"
+  lean_obj=${BASH_REMATCH[1]} lean_gen=${BASH_REMATCH[2]} lean_sha=${BASH_REMATCH[3]}
+  [[ $lean_obj == *"$short"* ]] || die "--toolchain $lean_obj does not name the release $release ($short)"
+  if [[ $lean_obj != in/* ]]; then
+    copy=$KF_IN/toolchains/${lean_sha:0:16}.tar.zst
+    exists "$copy" || gcloud storage cp -q "$(gs "$lean_obj")#$lean_gen" "$(gs "$copy")"
+    lean_obj=$copy lean_gen=$(describe "$copy" generation)
+  fi
 fi
 
 # The kernel source archive the pin names: the object tools/ut/fetch_kernel_source.py imports, copied into in/ (a build
@@ -75,6 +98,7 @@ RUN_DIR=$(mktemp -d "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}/kernel-facts
 env COMMIT="$commit" DIGEST="$kdigest" SRC="$src" SRC_GEN="$(describe "$src" generation)" SRC_SIZE="$(describe "$src" size)" \
   KOBJ="$kobj" KGEN="$(describe "$kobj" generation)" WOBJ="$wobj" WGEN="$(describe "$wobj" generation)" PREFIX="$prefix" \
   SESSION="$session" CPU="$cpu" MEMORY="$memory" SCRATCH="$scratch" DEADLINE="$deadline" CLASS="$klass" \
+  LEAN_OBJ="$lean_obj" LEAN_GEN="$lean_gen" LEAN_SHA="$lean_sha" \
   python3 - "$work/key/pin.json" "$RUN_DIR/inputs.json" <<'PY'
 import json, os, sys
 e = os.environ
@@ -86,6 +110,8 @@ inputs = {
     'source': {'object': e['SRC'], 'generation': e['SRC_GEN'], 'size': e['SRC_SIZE']},
     'kernel_source': {'object': e['KOBJ'], 'generation': e['KGEN']},
     'wheel': {'object': e['WOBJ'], 'generation': e['WGEN']},
+    'lean': ({'object': e['LEAN_OBJ'], 'generation': e['LEAN_GEN'], 'sha256': e['LEAN_SHA']}
+             if e['LEAN_OBJ'] else None),
     'output_prefix': e['PREFIX'],
     'session': {'id': e['SESSION'], 'title': f'LINUX-2693 KernelFacts package of machcsl-riscv {e["COMMIT"][:12]}'},
     'size': {'cpu': e['CPU'], 'memory': e['MEMORY'], 'scratch': e['SCRATCH'], 'deadline': int(e['DEADLINE']),
