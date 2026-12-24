@@ -264,7 +264,8 @@ LEAN
   match_text 'containing non UTF-8 data' "$W/not-utf8.out"
   match_text 'error: build failed' "$W/not-utf8.out"
   test_cmd_eq '' source_forms not-utf8 T.B "$tree"
-  assert_no_source_key T.B
+  # The failed build wrote no store entry at all, so none of B
+  test_exp ! -e "$(usage_store)/idx"
   test_exp ! -e "$tree/$OUT/B.trace"
   test_exp ! -e "$tree/$OUT/B.olean"
 )
