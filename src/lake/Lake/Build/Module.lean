@@ -2931,17 +2931,17 @@ def Module.newStage (mod : Module) : IO (FilePath × (String × String) × IO.FS
 
 /--
 Puts the file `staged` of a compile's own directory at `final`, by a rename, or else (e.g., the two are on different
-file systems) by a copy, which then removes `staged`. The copy goes to a new file: `final` can be a hard link to a
-Lake cache entry that other modules' outputs share (`Cache.insertEntry`), which a write in place would change.
+file systems) by a copy into a new temporary file beside `final`, created exclusively, renamed over it
+(`writeBinFileReplacing`), which then removes `staged`. Either way `final` gets a new inode and never a part: `final` can
+be a hard link to a Lake cache entry that other modules' outputs share (`Cache.insertEntry`), or a file an importer has
+mapped, which a write in place would change, and a removal before the write would leave without a file meanwhile.
 -/
 def publishFile (staged final : FilePath) : IO Unit := do
   createParentDirs final
   match (← (IO.FS.rename staged final).toBaseIO) with
   | .ok _ => pure ()
   | .error _ =>
-    let bytes ← IO.FS.readBinFile staged
-    removeFileIfExists final
-    IO.FS.writeBinFile final bytes
+    writeBinFileReplacing final (← IO.FS.readBinFile staged)
     removeFileIfExists staged
 
 /-! ## The decision (`Lake.Usage`)
