@@ -64,6 +64,21 @@ test_exp "$(head -n1 "$ROOT/lib/lean/compiler-digest.manifest")" = "lean-compile
 python3 "$SCRIPT" check "$ROOT"
 lean --verify-toolchain
 test_exp -f "$ROOT/lib/lean/compiler-digest.verified"
+# C3's slice manifest (task 1.19): S1 registers no slice, the toolchain build wrote what `lean --usage-slices` prints,
+# and the manifest lists the file. Control: a copy whose file lists a slice the binary does not register is refused by
+# the publish check.
+test_exp "$(lean --usage-slices)" = "[]"
+test_cmd_eq "[]" cat "$ROOT/lib/lean/usage-slices.json"
+grep -qP '\tlib/lean/usage-slices\.json$' "$ROOT/lib/lean/compiler-digest.manifest"
+SL=$(mktemp -d "$PWD/work/slices-XXXXXX")
+cp -a "$ROOT/bin" "$ROOT/lib" "$SL/"
+for d in include share; do if [ -d "$ROOT/$d" ]; then cp -a "$ROOT/$d" "$SL/"; fi; done
+printf '["S5a"]\n' > "$SL/lib/lean/usage-slices.json"
+OUT=$(python3 "$SCRIPT" check "$SL" 2>&1) && rc=0 || rc=$?
+echo "$OUT" | grep -F 'usage-slices' || true
+test_exp "$rc" = 1
+grep -qF 'lib/lean/usage-slices.json holds ["S5a"], but bin/lean --usage-slices prints []' <<<"$OUT"
+rm -rf "$SL"
 
 stamp_of() { head -c 80 "$1" | tail -c 40; }
 STAMP=${DIGEST:0:40}

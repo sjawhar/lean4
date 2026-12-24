@@ -498,7 +498,16 @@ files are what `make install` copies under `bin/`, `lib/`, `include/` and `share
 for each file of the identity projection, in the manifest's order. A reader refuses another first line, a line out of
 order, a repeated path, or a missing `githash` or `digest` line (`Lean.Toolchain.Manifest.parse`,
 `script/usage/compiler-digest.py`). `script/usage/compiler-digest.py check ROOT` recomputes the digest from the
-toolchain alone and checks every exact SHA-256, every stamp, and every core `.qcontrib` binding.
+toolchain alone and checks every exact SHA-256, every stamp, every core `.qcontrib` binding, and that
+`lib/lean/usage-slices.json` holds what `bin/lean --usage-slices` prints.
+
+`lib/lean/usage-slices.json` (the slice manifest): the slices of the plan whose code is in `bin/lean`, a JSON array of
+their names, sorted, on one line with a final newline (`[]` for a toolchain of slice 1 alone). Each slice that changes
+`lean` registers itself with one line in the module that defines its recorders,
+`builtin_initialize Lean.ModuleUsage.registerUsageSlice `<slice>``; `lean --usage-slices` prints the registry; the
+toolchain build writes its output to the file before the manifest, which lists the file with its exact SHA-256, so
+admission covers it. The accessor census (`tests/elab/usageAccessorCensus.lean`) reads the registry: a registered
+slice must have a row of recorders there with a call site each, and no recorder of an unregistered slice may have one.
 
 `lib/lean/compiler-digest.verified` (or its fallback file), UTF-8, `\n` line ends, a final newline:
 

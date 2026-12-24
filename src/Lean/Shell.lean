@@ -18,6 +18,7 @@ import Std.Async.Process
 import Lean.Util.ReadRecord
 import Lean.Util.ToolchainDigest
 import Lean.Util.RuntimeDigest
+import Lean.Util.UsageSlices
 import Lean.Util.ModuleUsage.Writer
 
 /-  Lean companion to  `shell.cpp` -/
@@ -146,6 +147,7 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "      --verify-toolchain check every file of this toolchain against its manifest's SHA-256 and"
   out.putStrLn    "                         record their stamps in lib/lean/compiler-digest.verified"
   out.putStrLn    "      --runtime-digest   display the digest of the host files this process mapped at startup"
+  out.putStrLn    "      --usage-slices     display the slices of the usage plan compiled into this binary (JSON array)"
   out.putStrLn    "      --run <file>       call the 'main' definition in the given file with the remaining arguments"
   out.putStrLn    "  -o, --o=oname          create olean file"
   out.putStrLn    "  -i, --i=iname          create ilean file"
@@ -515,6 +517,9 @@ def ShellOptions.process (opts : ShellOptions)
     | .error e =>
       eprint s!"error: no runtime digest: {e} matches no file at its path\n"
       throw 1
+  | 'k' => -- `--usage-slices`
+    IO.println (← liftIO ModuleUsage.usageSlicesJson)
+    throw 0
   | _ =>
     pure ()
   eprint "Unknown command line option\n"

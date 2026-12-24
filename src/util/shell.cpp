@@ -200,6 +200,7 @@ static struct option g_long_options[] = {
     {"compiler-digest", no_argument,    0, 'F'},
     {"verify-toolchain", no_argument,   0, 'Q'},
     {"runtime-digest", no_argument,     0, 'G'},
+    {"usage-slices", no_argument,       0, 'k'},
     {"qtrace",       required_argument, 0, 'm'},
     {"qcontrib",     required_argument, 0, 'n'},
     {"qtimes",       required_argument, 0, 'z'},
