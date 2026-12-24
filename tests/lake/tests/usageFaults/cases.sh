@@ -1217,6 +1217,28 @@ mf_type_twin_s1() { uf_w T/Q.lean 'module' 'public import T.P' 'public def q : I
 mf_type_twin_check() { uf_expect T.B compile question '^const q '; }
 mf_type_twin_obs=T.B
 
+# An indirect extra use that joins the closure (S5Lead's `xd_attr_join`, found by S5k's red pairs; LINUX-2693): B uses
+# `aUsed` (a quoted name); X gains `import T.G`, where G gives `aUsed` a non-local attribute (`simp`). A fresh compile of
+# B records G as an indirect extra use of `aUsed`, which B's `.olean` holds, so B must compile, never keep.
+ia_a() { uf_w T/A.lean 'namespace T' 'def aUsed (n : Nat) : Nat := n + 1' 'def aOther (n : Nat) : Nat := n + 2' 'end T'; }
+ia_files() {
+  uf_lib
+  ia_a
+  uf_w T/B.lean 'import T.A' 'import T.X' 'def b0 : Lean.Name := ``T.aUsed'
+  uf_w T/C.lean 'import T.B' '#check b0'
+  uf_w T.lean 'import T.C'
+}
+ia_x() { printf 'import T.A\n%s\ndef x0 : Nat := 0\n' "$1" > T/X.lean; }
+ia_attr_join_s0() { ia_files; ia_x ''; }
+ia_attr_join_s1() { uf_w T/G.lean 'import T.A' 'def gOther : Nat := 1' 'attribute [simp] T.aUsed'; ia_x 'import T.G'; }
+ia_attr_join_check() { uf_expect T.B compile; }
+ia_attr_join_obs=T.B
+# Twin: G gives the attribute to `aOther`, which B does not use; B's `.olean` records no use of G, so B keeps.
+ia_attr_join_twin_s0() { ia_files; ia_x ''; }
+ia_attr_join_twin_s1() { uf_w T/G.lean 'import T.A' 'def gOther : Nat := 1' 'attribute [simp] T.aOther'; ia_x 'import T.G'; }
+ia_attr_join_twin_check() { uf_expect T.B keep; }
+ia_attr_join_twin_obs=T.B
+
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
   lk_entry lk_entry_twin lk_spec lk_spec_gain lk_spec_twin lk_derived lk_derived_twin lk_kdup lk_kdup_twin
@@ -1234,4 +1256,5 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
-  ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin"
+  ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
+  ia_attr_join ia_attr_join_twin"
