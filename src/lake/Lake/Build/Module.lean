@@ -1073,6 +1073,71 @@ def usageReadRoots : FetchM ReadRoots :=
   return {workspace := (← getWorkspace).root.dir, toolchain := ← getLeanSysroot}
 
 /--
+The variables a module's compile gets besides `LEAN_PATH` and `PATH` (`compileLeanModule`): those `LAKE_LEAN_ENV` names,
+the usage recorders' test switches and the runtime's variables (`usageTestEnv`, `leanRuntimeEnv`), and on Linux the
+toolchain's library directory first on `LD_LIBRARY_PATH`, where the dynamic loader finds Lake's shared library for a
+plugin linked against it (`computeModuleDeps`). The compile identity drops that one entry
+(`Lake.Usage.identityEnv`).
+-/
+def compileEnv : JobM (Array (String × String)) := do
+  let env := (← getLakeEnv).leanEnv ++ (← usageTestEnv) ++ (← leanRuntimeEnv)
+  unless Platform.isLinux do return env
+  let lib := ((← getLeanSysroot) / "lib" / "lean").toString
+  if env.any (·.1 == "LD_LIBRARY_PATH") then
+    return env.map fun (n, v) => if n == "LD_LIBRARY_PATH" then (n, s!"{lib}:{v}") else (n, v)
+  return env.push ("LD_LIBRARY_PATH", lib)
+
+/--
+The toolchain facts of the build's COMPILE.json files (`UsageContext.toolchain`), made once: the compiler digest from
+the toolchain's `lib/lean/compiler-digest`, the core contribution digest from its manifest
+(`Lake.Usage.coreContribDigest`), the githash, and `lean --runtime-digest` run in the environment a compile gets, `none`
+when it matches no mapping or cannot run.
+-/
+def usageToolchain : JobM (Except String UsageToolchain) := do
+  let ctx ← getBuildContext
+  let root ← getLeanSysroot
+  let lean ← getLean
+  let githash := (← getLeanInstall).githash
+  let env := (← compileEnv).push ("PATH", leanCompilePath lean)
+  (ctx.usage.toolchain.atomically do
+    if let some t ← get then return t
+    let t ← id do
+      let digest ← match ← Lean.Toolchain.readCompilerDigest root with
+        | .ok d => pure d
+        | .error e => return .error e
+      let some compilerDigest := Sha256.ofHex? digest
+        | return .error s!"{root / Lean.Toolchain.digestFile} holds no SHA-256"
+      let coreContribDigest ← match ← Lean.Toolchain.readManifest root with
+        | .ok m => pure (Lake.Usage.coreContribDigest m.paths m.exact?)
+        | .error e => return .error e
+      let out? ← (IO.Process.output {
+        cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
+        inheritEnv := false}).toBaseIO
+      let runtimeDigest := match out? with
+        | .ok out => if out.exitCode == 0 then Sha256.ofHex? out.stdout.trimAscii.copy else none
+        | .error _ => none
+      return .ok {root, compilerDigest, coreContribDigest, githash, runtimeDigest}
+    set (some t)
+    return t : IO _)
+
+/--
+The binding of `leanir`, which runs a module's postponed code generation (`Module.recBuildIRArts`), to what decides its
+outputs besides the compiler and the module's own and imported parts: the files of `leanir` outside the compiler's
+identity (`ToolchainTraces.leanir`: `bin/leanir`, the `LeanIR` modules' parts and library, and the toolchain's shared
+libraries it loads), and the host runtime that those libraries load, as `lean --runtime-digest` measures it
+(`usageToolchain`; `unmeasured` where it cannot be measured, as on a platform with no measurement, where no compile's
+trace holds the host runtime either). The trace of every module whose code generation is postponed holds it, so that
+its Lake cache entry and its archive (the `-o` entry), which hold the generated code, are under a key that binds
+`leanir`; and so does the trace of the code generation itself. A module whose code generation is not postponed never
+runs `leanir`, and its trace holds none of it.
+-/
+def leanirTrace : JobM BuildTrace := do
+  let runtime := match ← usageToolchain with
+    | .ok {runtimeDigest := some d, ..} => d.hex
+    | _ => "unmeasured"
+  return (← getBuildContext).toolchainTraces.leanir.mix (pureTrace runtime "leanir runtime")
+
+/--
 Recursively build a module's dependencies, including:
 * Transitive local imports
 * Shared libraries (e.g., `extern_lib` targets or precompiled modules)
@@ -1171,6 +1236,9 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       pureTrace (mkRelPathString (mod.sourceName input.path)) "Module.srcPath",
       pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv"] ++ neededRaw ++
       listingTraces ++ testEnvTrace
+    -- A module whose code generation is postponed runs `leanir`, whose outputs its archive holds: its key binds it
+    let postponed := input.header.isModule && Compiler.compiler.postponeCompile.get leanOptions.toOptions
+    let baseInputs ← if postponed then do pure (baseInputs.push (← leanirTrace)) else pure baseInputs
     addTrace depTrace
     baseInputs.forM addTrace
     let traceNoReads ← getTrace
@@ -2776,54 +2844,6 @@ def usableTrace (mod : Module) (saved : SavedTrace) : JobM SavedTrace := do
   match (← getBuildContext).usage.control with
   | .ok c => return if c.generation == g then saved else .missing
   | .error _ => return .missing
-
-/--
-The variables a module's compile gets besides `LEAN_PATH` and `PATH` (`compileLeanModule`): those `LAKE_LEAN_ENV` names,
-the usage recorders' test switches and the runtime's variables (`usageTestEnv`, `leanRuntimeEnv`), and on Linux the
-toolchain's library directory first on `LD_LIBRARY_PATH`, where the dynamic loader finds Lake's shared library for a
-plugin linked against it (`computeModuleDeps`). The compile identity drops that one entry
-(`Lake.Usage.identityEnv`).
--/
-def compileEnv : JobM (Array (String × String)) := do
-  let env := (← getLakeEnv).leanEnv ++ (← usageTestEnv) ++ (← leanRuntimeEnv)
-  unless Platform.isLinux do return env
-  let lib := ((← getLeanSysroot) / "lib" / "lean").toString
-  if env.any (·.1 == "LD_LIBRARY_PATH") then
-    return env.map fun (n, v) => if n == "LD_LIBRARY_PATH" then (n, s!"{lib}:{v}") else (n, v)
-  return env.push ("LD_LIBRARY_PATH", lib)
-
-/--
-The toolchain facts of the build's COMPILE.json files (`UsageContext.toolchain`), made once: the compiler digest from
-the toolchain's `lib/lean/compiler-digest`, the core contribution digest from its manifest
-(`Lake.Usage.coreContribDigest`), the githash, and `lean --runtime-digest` run in the environment a compile gets, `none`
-when it matches no mapping or cannot run.
--/
-def usageToolchain : JobM (Except String UsageToolchain) := do
-  let ctx ← getBuildContext
-  let root ← getLeanSysroot
-  let lean ← getLean
-  let githash := (← getLeanInstall).githash
-  let env := (← compileEnv).push ("PATH", leanCompilePath lean)
-  (ctx.usage.toolchain.atomically do
-    if let some t ← get then return t
-    let t ← id do
-      let digest ← match ← Lean.Toolchain.readCompilerDigest root with
-        | .ok d => pure d
-        | .error e => return .error e
-      let some compilerDigest := Sha256.ofHex? digest
-        | return .error s!"{root / Lean.Toolchain.digestFile} holds no SHA-256"
-      let coreContribDigest ← match ← Lean.Toolchain.readManifest root with
-        | .ok m => pure (Lake.Usage.coreContribDigest m.paths m.exact?)
-        | .error e => return .error e
-      let out? ← (IO.Process.output {
-        cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
-        inheritEnv := false}).toBaseIO
-      let runtimeDigest := match out? with
-        | .ok out => if out.exitCode == 0 then Sha256.ofHex? out.stdout.trimAscii.copy else none
-        | .error _ => none
-      return .ok {root, compilerDigest, coreContribDigest, githash, runtimeDigest}
-    set (some t)
-    return t : IO _)
 
 /--
 The `lean` flags of a compile of `mod` (`Module.buildLean`, `compileLeanModule`) as its compile identity holds them
@@ -4933,7 +4953,10 @@ public def Module.ileanFacetConfig : ModuleFacetConfig ileanFacet :=
 Recursively fetch the module's code generation artifacts.
 
 Unless code generation was postponed, elaboration already produced them.
-Otherwise, `leanir` runs once elaboration (`elabArts`) has produced the `.olean`.
+Otherwise, `leanir` runs once elaboration (`elabArts`) has produced the `.olean`, under a trace of the module's parts,
+the imports that `leanir` loads (`irSigTrace`), and what runs it: the compiler and the core modules whose IR it reads
+(`BuildContext.leanTrace`), `leanir`'s own files and runtime (`leanirTrace`), and its configuration (the module's
+options and package, which its setup hands it).
 -/
 def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) := do
   withRegisterJob s!"{mod.name}:irArts" do
@@ -4951,6 +4974,9 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
       return elabArts
     let depTrace := BuildTrace.nil s!"{mod.name} (leanir)"
       |>.mix (← importAllTrace elabArts) |>.mix presetup.irSigTrace
+      |>.mix (← getBuildContext).leanTrace |>.mix (← leanirTrace)
+      |>.mix (Module.recFetchPreSetup.traceOptions presetup.leanOptions "options")
+      |>.mix (pureTrace mod.pkg.id? "Package.id?")
     let upToDate ← buildUnlessUpToDate? (oldTrace := presetup.srcMTime) mod.irFile depTrace mod.irTraceFile do
       createParentDirs mod.irSetupFile
       -- `leanir` imports at the `.exported` level whatever the options (`LeanIR`)
