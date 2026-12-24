@@ -203,8 +203,9 @@ def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
       else
         return none
 
-/-- Records each candidate in `cs` as returned by a retrieval on the tree `tree` (`noteOriginReturned`), for the usage
-writer's self-check. Called once per retrieval, so the rewriting loop stays the stock code; it allocates nothing. -/
+/-- Records each candidate in `cs` as returned by a retrieval on the tree `tree` (`noteOriginReturned`), for the
+self-check of reads by key. Called once per retrieval, so the rewriting loop stays the stock code; it allocates nothing.
+-/
 @[noinline] private partial def noteSimpReturned (tree : UInt64) (i : Nat) (cs : Array (SimpTheorem × Nat)) :
     Array (SimpTheorem × Nat) :=
   if h : i < cs.size then noteSimpReturned tree (i + 1) (noteOriginReturned tree cs[i].1.origin cs) else cs

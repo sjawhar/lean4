@@ -391,7 +391,7 @@ module under `pfx` has IR for run time. -/
 def noteModulesUnderAnyRuntimeIR {α : Type u} (pfx : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteModulesUnderAnyRuntimeIRNative pfx x
 /-! Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys): the queries a reader makes of simp sets, simprocs, grind
-theorems and instances (`ModuleUsage.TreeQueries`). -/
+theorems and instances (`usageTreeQueries`). -/
 
 /-- The tag of the indexed extension named `ext` in its state (`SimpTheorems.usageTree`, `Simprocs.usageTree`): the
 name's hash, never `0`, which marks a tree of no indexed extension. -/
@@ -470,8 +470,8 @@ def noteTreeBucket {α : Type u} (tree : UInt64) (code : UInt64) (x : α) : α :
 def noteTreeReturnedNative {α : Type u} (tree : UInt64) (h : UInt64) (x : α) : α := x
 
 /-- Records that a retrieval on the tree `tree` (`usageTreeId`) returned an entry named `n` (its origin's or its
-declaration's name); nothing for `tree = 0`. The usage writer's self-check: an imported entry so named that no recorded
-query of the tree selects makes the record of its extension whole. Not inlined, as `noteTreeRoot`. -/
+declaration's name); nothing for `tree = 0`. The self-check of reads by key: an imported entry so named that no
+recorded query of the tree selects shows a query the recorder missed. Not inlined, as `noteTreeRoot`. -/
 @[noinline, never_extract]
 def noteTreeReturned {α : Type u} (tree : UInt64) (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteTreeReturnedNative tree n.hash x

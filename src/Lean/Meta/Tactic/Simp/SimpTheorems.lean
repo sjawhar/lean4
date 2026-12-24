@@ -104,16 +104,14 @@ def Origin.converse : Origin → Option Origin
   | .decl declName phase inv => some (.decl declName phase (not inv))
   | _ => none
 
-/-- The identity under which the usage writer's own check takes a simp theorem that a retrieval returned
-(`noteOriginReturned`) for an imported entry (`ModuleUsage.treeUncovered`, which matches it against the entry's names,
-`simpEntryKeys`): the hash of its origin's key mixed with its orientation. A theorem that a module adds in the converse
-orientation of an imported entry (`simp [← thm]`) has that entry's name, and is never taken for it, nor the reverse
-(LINUX-4034). -/
+/-- The identity under which the tree recorder notes a simp theorem that a retrieval returned (`noteOriginReturned`):
+the hash of its origin's key mixed with its orientation, so that a theorem a module adds in the converse orientation of
+an imported entry (`simp [← thm]`) is never taken for that entry, nor the reverse (LINUX-4034). -/
 def Origin.returnedId (o : Origin) : UInt64 :=
   mixHash (hash o.key) (match o with | .decl _ _ true => 2 | _ => 1)
 
 /-- Records that a retrieval on the tree `tree` returned the theorem of origin `o`, by its identity (`returnedId`), for
-the usage writer's own check (`noteTreeReturnedId`); nothing for `tree = 0`. -/
+the self-check of reads by key (`noteTreeReturnedId`); nothing for `tree = 0`. -/
 @[inline] def noteOriginReturned {α : Type _} (tree : UInt64) (o : Origin) (x : α) : α :=
   noteTreeReturnedId tree o.returnedId x
 
@@ -757,35 +755,6 @@ def addSimpTheorem (ext : SimpExtension) (declName : Name) (post : Bool) (inv : 
   for simpThm in simpThms do
     ext.add (SimpEntry.thm simpThm) attrKind
 
-
-/-- The keys of an exported simp entry (`ModuleUsage.IndexedExtension`): a theorem by the codes of its key path and its
-origin's declaration, a definition to unfold by its name, an equation list by the definition and its equations. -/
-private unsafe def simpEntryKeysUnsafe (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys :=
-  match (unsafeCast e : ScopedEnvExtension.Entry SimpEntry) with
-  | .global (.thm t) => some {
-      bucket := (t.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket
-      path := t.keys.map (·.usageCode)
-      names := #[hash t.origin.key, t.origin.returnedId]
-      tree := if t.post then 1 else 0 }
-  | .global (.toUnfold n) => some { bucket := ModuleUsage.treeNoBucket, path := #[], names := #[hash n] }
-  | .global (.toUnfoldThms n thms) =>
-    some { bucket := ModuleUsage.treeNoBucket, path := #[], names := (#[n] ++ thms).map hash }
-  | .scoped .. => none
-
-@[implemented_by simpEntryKeysUnsafe]
-private opaque simpEntryKeys (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys
-
-/-- The trie and bucket `simpEntryKeys` gives an entry, without its key path. -/
-private unsafe def simpEntryBucketUnsafe (e : EnvExtensionEntry) : Option (UInt64 × UInt64) :=
-  match (unsafeCast e : ScopedEnvExtension.Entry SimpEntry) with
-  | .global (.thm t) =>
-    some (if t.post then 1 else 0, (t.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket)
-  | .global (.toUnfold _) | .global (.toUnfoldThms ..) => some (0, ModuleUsage.treeNoBucket)
-  | .scoped .. => none
-
-@[implemented_by simpEntryBucketUnsafe]
-private opaque simpEntryBucket (e : EnvExtensionEntry) : Option (UInt64 × UInt64)
-
 /-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
 sealed-data census and `Lean.sealedDataReaders` list it by a stable name (LINUX-2693). -/
 private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
@@ -795,13 +764,11 @@ every function its relaxed read-policy flags vouch for, so it passes it, and a w
 it keeps its precision (LINUX-2693). -/
 @[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
 
-/-- The extension of a simp set, registered as indexed by its entries' keys (LINUX-4034). Not inlined and not
-specialized: its body names this module's toolchain mark (`toolchainMark`), which a copy in other code would name too
-(LINUX-2693). -/
+/-- The extension of a simp set, registered as indexed (LINUX-4034). Not inlined and not specialized: its body names
+this module's toolchain mark (`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
 @[noinline, nospecialize]
 def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension := do
-  ModuleUsage.registerIndexedExtension
-    { name, kind := .strict, tries := #[0, 1], keys := simpEntryKeys, bucketOf := simpEntryBucket }
+  ModuleUsage.registerIndexedExtension { name }
   -- every function the import runs is this helper's own, so it passes the mark and a workspace set keeps its
   -- precision (LINUX-2693)
   registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true }) (mark? := toolchainMark) {

@@ -206,7 +206,7 @@ instance : Inhabited (SynthM α) where
   default := fun _ _ => default
 
 /-- Records each instance in `cs` from position `i` as returned by a retrieval on the tree `tree`
-(`noteTreeReturned`), for the usage writer's self-check. Called once per lookup; it allocates nothing. -/
+(`noteTreeReturned`), for the self-check of reads by key. Called once per lookup; it allocates nothing. -/
 @[noinline] private partial def noteInstancesReturned (tree : UInt64) (i : Nat) (cs : Array InstanceEntry) :
     Array InstanceEntry :=
   if h : i < cs.size then
@@ -229,9 +229,9 @@ private def indexKeyClass? (type : Expr) (className : Name) : MetaM (Option Name
 
 /-- Return globals and locals instances that may unify with `type`. The instance table is read by key
 (`noteTreeKeyed`, LINUX-4034): the unification query `getUnifyIn` records, with metavariables (the outParams
-`synthInstance` replaced) as wildcards, stands for the read; the instances of the class, and of the alias the index keys
-`type` under when that differs (`indexKeyClass?`), are recorded too (`noteUsageInstance`), the whole form a decision falls
-back to when the instance key is off. -/
+`synthInstance` replaced) as wildcards; the instances of the class, and of the alias the index keys `type` under when
+that differs (`indexKeyClass?`), are recorded too (`noteUsageInstance`), and their `inst` questions stand for the read
+by key (`classReads`). -/
 @[noinline]
 def getInstances (type : Expr) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
@@ -289,9 +289,9 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
 code that inspects the instance table without synthesis (`(← getGlobalInstancesIndex).getUnify type` returns the same
 entries). Erased instances stay in, as there. The table is read by key, as `getInstances` reads it (LINUX-4034): the
 unification query, `type`'s metavariables as wildcards, stands for the read, the entries it returns are recorded for
-the usage writer's self-check, and the class, with the alias the index keys `type` under when that differs
-(`indexKeyClass?`), is recorded for a decision whose instance key is off. Under its removal control
-(`readRecordOffTest`) its query runs on tree `0`, which records neither it nor the entries it returns. -/
+the self-check of reads by key, and the class, with the alias the index keys `type` under when that differs
+(`indexKeyClass?`), is recorded, and its `inst` questions stand for the read by key (`classReads`). Under its removal
+control (`readRecordOffTest`) its query runs on tree `0`, which records neither it nor the entries it returns. -/
 @[noinline]
 def _root_.Lean.Meta.getGlobalInstancesByKey (type : Expr) : MetaM (Array InstanceEntry) := do
   recordExtGenAccess instanceExtension.ext.toEnvExtension
