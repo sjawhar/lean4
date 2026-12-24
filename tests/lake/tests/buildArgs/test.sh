@@ -5,7 +5,11 @@ source ../common.sh
 
 # Test that changing any of `moreLean/Leanc/LinkArgs` and `weakLean/Leanc/LinkArgs` triggers a
 # rebuild: an artifact's key covers every argument its action is given (compile-time code reads an
-# option they set, and a C compiler or linker can change its output for any argument)
+# option they set, and a C compiler or linker can change its output for any argument). These are Lake's own keys, so
+# the decision is off (`ctl/cutoff`): else a module whose arguments return to ones an earlier compile had is kept from
+# that compile's store entry (same identity), and no rebuild shows.
+export LAKE_CACHE_DIR=
+usage_cutoff_off
 
 # Test `leanArgs`
 test_run build +Hello -R
