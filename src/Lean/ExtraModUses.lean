@@ -120,34 +120,9 @@ whose environment is then discarded (`example`, `#check`, `#eval`, `#synth`, `#r
 `getLocalExtraModUses` loses. Private: it only grows, through `recordExtraModUseCore`. -/
 builtin_initialize extraModUsesByChecksRef : IO.Ref (Std.HashSet ExtraModUse) ← IO.mkRef {}
 
-/-- The extra module uses `extraModUsesByChecks` holds. -/
+/-- The extra module uses `extraModUsesByChecksRef` holds. -/
 public def extraModUsesByChecks : BaseIO (Std.HashSet ExtraModUse) :=
   extraModUsesByChecksRef.get
-
-/-- Why each extra module use was made, while usage recording is on (LINUX-4034): the module, the kind of use
-(`machinery`: the module itself, by `recordExtraModUse`; `declaration`: the module of one declaration whose data was
-used, by `recordExtraModUseFromDecl`; `indirect`: a module that gave that declaration an attribute) and the
-declaration (anonymous for `machinery`). Private: it only grows. -/
-builtin_initialize extraModUseKindsRef : IO.Ref (Std.HashSet (Name × String × Name)) ← IO.mkRef {}
-
-/-- The extra module uses `extraModUseKindsRef` holds, sorted. -/
-public def extraModUseKinds : BaseIO (Array (Name × String × Name)) := do
-  return (← extraModUseKindsRef.get).toArray.qsort fun (a, k, d) (b, l, e) =>
-    Name.quickLt a b || (a == b && (k < l || (k == l && Name.quickLt d e)))
-
-/-- Records why an extra module use was made (`extraModUseKindsRef`), with usage recording on, as `recordUncounted` runs
-a record: uncounted, in the recorder heap, from what a recorder may keep of its arguments (`usageKeep`). Every caller
-calls it, with recording on or off, so that the lift into the caller's monad is the same work either way. -/
-@[noinline] def noteExtraModUseKind (mod : @& Name) (kind : @& String) (hint : @& Name) : BaseIO Unit := do
-  if (← usageRecordingEnabled) then
-    let heartbeats ← IO.getNumHeartbeats
-    usageHeapEnter
-    let mod ← usageKeep mod
-    let kind ← usageKeep kind
-    let hint ← usageKeep hint
-    extraModUseKindsRef.modify (·.insert (mod, kind, hint))
-    usageHeapLeave
-    IO.setNumHeartbeats heartbeats
 
 /-- Records `entry` in `extraModUsesByChecksRef` when usage recording is on (`recordUncounted`). Every caller calls it,
 with recording on or off, so that the lift into the caller's monad is the same work either way. -/
@@ -155,9 +130,8 @@ with recording on or off, so that the lift into the caller's monad is the same w
   if (← usageRecordingEnabled) then
     recordUncounted (fun e => extraModUsesByChecksRef.modify (·.insert e)) entry
 
-def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint : Name := .anonymous)
-    (kind : String := "machinery") : m Unit := do
-  (noteExtraModUseKind mod kind hint : IO Unit)
+def recordExtraModUseCore [MonadLiftT IO m] (mod : Name) (isMeta : Bool) (hint : Name := .anonymous) :
+    m Unit := do
   let entry := { module := mod, isExported := (← getEnv).isExporting, isMeta }
   if !(extraModUses.getState (asyncMode := .local) (← getEnv)).contains entry then
     trace[extraModUses] "recording {if entry.isExported then "public" else "private"} \
@@ -193,7 +167,6 @@ interpreter names the reader for the module it runs for (LINUX-2693).
   if (← usageRecordingEnabled) then
     for mod in mods do
       noteIndirectExtraModUse mod env.isExporting
-      noteExtraModUseKind mod "indirect" declName
   return mods
 
 /--
@@ -217,11 +190,11 @@ public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta
   if let some mod := env.getModuleIdxFor? declName then
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
-    recordExtraModUseCore mod.module isMeta (hint := declName) (kind := "declaration")
+    recordExtraModUseCore mod.module isMeta (hint := declName)
     -- `m` lifts `IO` only, so the reader's `BaseIO` goes through `IO`
     let indirects ← (liftM (indirectExtraModUses (← getEnv) declName) : IO (Array Name))
     for indirect in indirects do
-      recordExtraModUseCore indirect (isMeta := false) (hint := declName) (kind := "indirect")
+      recordExtraModUseCore indirect (isMeta := false) (hint := declName)
 
 builtin_initialize isExtraRevModUseExt : SimplePersistentEnvExtension Unit Unit ←
   registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { stateImports := false }) {
