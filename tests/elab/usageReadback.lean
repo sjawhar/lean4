@@ -10,7 +10,7 @@ toolchain module's record.
   `Init` variants explicitly writes the same imports as one that says nothing, and only the first reads back `prelude`.
 - The self-check of a compile whose closure is `Init.Prelude` alone, over `Init.Prelude`'s record (Lake's answerer,
   `Lake.Usage.SelfCheck.compare`), finds no miss; over the record read back with the exported part where the private part
-  belongs, it finds one. -/
+  belongs, it finds one, and over the record read back with a stale IR part (`Init.Core`'s) it finds one. -/
 open Lean ModuleUsage System
 
 def require (ok : Bool) (msg : String) : IO Unit := unless ok do throw (IO.userError msg)
@@ -21,13 +21,15 @@ def lean (dir : FilePath) (args : Array String) : IO Unit := do
   let out ← IO.Process.output { cmd := "lean", cwd := dir, env := #[("LEAN_PATH", some path)], args }
   require (out.exitCode == 0) s!"lean {args} failed ({out.exitCode}):\n{out.stdout}\n{out.stderr}"
 
-/-- Copies the parts of toolchain module `m` that the toolchain holds from `lib` to `dir`, at the same relative path. -/
-def copyParts (lib dir : FilePath) (m : Name) (privateFrom : String := "olean.private") : IO FilePath := do
+/-- Copies the parts of toolchain module `m` that the toolchain holds from `lib` to `dir`, at the same relative path;
+`privateFrom` plants another part as the private one, and `irOf` plants another module's IR parts. -/
+def copyParts (lib dir : FilePath) (m : Name) (privateFrom : String := "olean.private") (irOf : Name := m) :
+    IO FilePath := do
   let olean := modToFilePath dir m "olean"
   if let some p := olean.parent then IO.FS.createDirAll p
   for ext in toolchainPartExts do
     let fromExt := if ext == "olean.private" then privateFrom else ext
-    let src := modToFilePath lib m fromExt
+    let src := modToFilePath lib (if ext == "ir" || ext == "ir.sig" then irOf else m) fromExt
     if (← src.pathExists) then IO.FS.writeBinFile (modToFilePath dir m ext) (← IO.FS.readBinFile src)
   return olean.withExtension ""
 
@@ -53,7 +55,8 @@ def selfCheck (dir : FilePath) (t : Trace) (imports : Array Import) : IO Lake.Us
 def mainSrc : String := "prelude
 import Init.Prelude
 def b : Nat := Nat.succ Nat.zero
-theorem t (a c : Nat) (h : a = c) : Nat.succ a = Nat.succ c := congrArg Nat.succ h
+def c (n : Nat) : Nat := Nat.add n b
+theorem t (a d : Nat) (h : Eq a d) : Eq (Nat.succ a) (Nat.succ d) := congrArg Nat.succ h
 "
 
 #eval show IO Unit from IO.FS.withTempDir fun dir => do
@@ -101,3 +104,9 @@ theorem t (a c : Nat) (h : a = c) : Nat.succ a = Nat.succ c := congrArg Nat.succ
   readBack bad #[(`Init.Prelude, src / "Init" / "Prelude.lean", base)]
   let planted ← selfCheck bad t imports
   IO.println s!"self-check over the swapped record finds a miss: {decide (planted.misses.size > 0)}"
+  -- planted: Init.Prelude read back with Init.Core's IR parts as a stale IR part
+  let stale := dir / "staleir"
+  let base ← copyParts lib stale `Init.Prelude (irOf := `Init.Core)
+  readBack stale #[(`Init.Prelude, src / "Init" / "Prelude.lean", base)]
+  let planted ← selfCheck stale t imports
+  IO.println s!"self-check over the record with a stale IR part finds a miss: {decide (planted.misses.size > 0)}"

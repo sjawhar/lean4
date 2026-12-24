@@ -149,6 +149,10 @@ def main : IO UInt32 := do
     let w ← mkWorld dir (fun c => {c with complete := false})
     discard <| w.addEntry w.trace
     return w
+  expectRule failures "an import whose read-back record is incomplete (PC6)" "incomplete-closure" fun dir => do
+    let w ← mkWorld dir (fun c => {c with provenance := .reconstructed, complete := false})
+    discard <| w.addEntry w.trace
+    return w
   expectRule failures "`import all` of a sealed internal" "seal-breach" fun dir => do
     let w ← mkWorld dir (fun c => {c with sealedInternals := true}) (imports := #[{module := `A, importAll := true}])
     discard <| w.addEntry w.trace
