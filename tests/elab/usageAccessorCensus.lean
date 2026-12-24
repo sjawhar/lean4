@@ -76,7 +76,8 @@ def selectorNames (ks : Array UInt8) : Array String := ks.flatMap fun k => (sele
 /-- The recorders each slice of the plan adds beyond the base (C3's slice manifest), by slice. S1 adds none: the
 recorders above are its base. A slice that changes `lean` adds its recorders to `recorders`, its row here, and its
 `builtin_initialize registerUsageSlice` line. -/
-def sliceRecorders : Array (Name × Array String) := #[]
+def sliceRecorders : Array (Name × Array String) :=
+  #[(`S5h, #["noteSigIn", "noteSigPrivate", "noteSigProvider", "noteBodyRead"])]
 
 /-- The registry's issues: a registered slice with no row in `table`, a registered slice one of whose recorders has no
 call site in the source (`called`), and an unregistered slice one of whose recorders has one. -/

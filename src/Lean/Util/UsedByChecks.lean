@@ -9,6 +9,7 @@ public import Lean.Declaration
 public import Init.System.IO
 import Init.Meta.Defs
 import Lean.Util.FoldConsts
+import Lean.Util.UsageSlices
 public section
 namespace Lean
 
@@ -270,6 +271,8 @@ def noteBodyReadNative {α : Type u} (n : @& Name) (x : α) : α := x
 @[inline, never_extract]
 def noteBodyRead {α : Type u} (n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteBodyReadNative n x
+
+builtin_initialize ModuleUsage.registerUsageSlice `S5h
 
 /-- The `noteUsageState` kind of public access to a persistent extension's `EnvExtension` wrapper
 (`EnvExtension.getState`, `modifyState`), which hands out every module's entries: every persistent extension
