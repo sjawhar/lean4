@@ -25,11 +25,6 @@ def asked : IO Asked := do
     orders := ← usageReadModuleOrders
     toolchainInfo := ← usageToolchainInfoRead }
 
-/-- Whether the process read the githash before the recorder installed its hook, as a closed constant computed at
-startup does (`src/runtime/platform.cpp`). -/
-@[extern "lean_githash_read_unhooked"]
-opaque githashReadUnhooked : Unit → Bool
-
 /-- `x`, as an IO step that the compiler cannot inline: `x` is computed before it. -/
 @[noinline] def now (x : α) : IO α := pure x
 

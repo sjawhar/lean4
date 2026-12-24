@@ -43,6 +43,11 @@ opaque getGithash (u : Unit) : String
 and `noinline` keeps the call to `getGithash` in this function. -/
 @[never_extract, noinline] def githash (_ : Unit := ()) : String := getGithash ()
 
+/-- Whether the process read the githash before the usage recorder installed its hook (`lean_set_githash_read_hook`,
+`src/runtime/platform.cpp`), as a closed constant that a module initializer computes does. -/
+@[never_extract, extern "lean_githash_read_unhooked"]
+opaque githashReadUnhooked (u : Unit) : Bool
+
 @[extern "lean_version_get_is_release"]
 opaque version.getIsRelease (u : Unit) : Bool
 def version.isRelease : Bool := version.getIsRelease ()
