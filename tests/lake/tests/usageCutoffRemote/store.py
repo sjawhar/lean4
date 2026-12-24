@@ -5,7 +5,7 @@
                                        string) and has one SHA-256 entry, for it, whose artifact is in the store
   store.py art ROOT MOD INPUT          the store path of the archive that MOD's mapping for INPUT names
 
-ROOT is the scope's directory, e.g. `<store>/a0/v1/<githash>/<platform>/test`.
+ROOT is the scope's directory, e.g. `<store>/a0/v2/<githash>/<platform>/test`.
 """
 
 import json

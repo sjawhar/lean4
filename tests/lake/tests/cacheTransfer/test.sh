@@ -22,8 +22,8 @@ if ! curl --help all 2> /dev/null | grep -q -- '--aws-sigv4'; then
   exit 0
 fi
 
-# The cache map schema version (see `Lake.CacheMap.schemaVersion`)
-SCHEMA_VER=2026-03-17
+# The cache map schema version (see `Lake.CacheMap.schemaVersion`; the namespace a build's commit writes, PC14 r11)
+SCHEMA_VER=2026-12-24
 
 TEST_DIR="$(norm_path "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)")"
 WORK_DIR="$TEST_DIR/work"
