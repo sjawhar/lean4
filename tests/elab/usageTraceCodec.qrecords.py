@@ -364,7 +364,11 @@ def read_row(r, sec, names):
             fail(f"{sec}: a name id outside the name table")
         return names[j]
     if sec == "consts":
-        return (n(),), (), (r.u8(), r.digest(), r.digest(), r.digest(), r.digest())
+        key = (n(),)
+        kinds = r.u8()
+        if kinds & ~3:
+            fail(f"consts kinds bits {kinds}")
+        return key, (), (kinds, r.digest(), r.digest(), r.digest(), r.digest())
     if sec == "namespaces":
         key = (n(),)
         vis = r.u8()

@@ -20,13 +20,13 @@ imports in header order, each its module (`Enc.name`) and flag bits (1 `all`, 2 
 binding, each part's name (`Enc.str`) and SHA-256 (`Enc.bytes`, 32 bytes) in order of name; the views the record holds,
 each its tag and its `moduleDigest` (`Enc.digest`, the digest of `Contrib.viewBytes`), in order of tag, each once; then
 the name table (`Enc.nameTable`) and the sections in the order of `Contrib`'s fields, each row its view's tag first,
-sorted by (view tag, key), each key once per view, names as ids: `consts` (name, kinds, the `semantic`, `exact`, `value`
-and `sig` digests), `namespaces` (name, visibility), `entries` (extension, declaration, digest), `scopedEntries`
-(extension, namespace, digest), `modEntries` (extension, digest), `index` (extension, words, digest), `instances`
-(class, digest), `code` (name, digest), `spec` (two words, digest), `whole` (extension, digest), `tables` (a digest),
-`inits` (declaration, initializer, their digests, and `meta` as `Enc.bool`), `header` (a digest); and `byCommand`, per
-command that set any key, its index and its rows (section tag, view tag, names, words, `Enc.opt` of the new value's
-digest, `none` for a removal), in order of index and of row.
+sorted by (view tag, key), each key once per view, names as ids: `consts` (name, kinds bits (1 kernel constant, 2
+compiled name), the `semantic`, `exact`, `value` and `sig` digests), `namespaces` (name, visibility), `entries`
+(extension, declaration, digest), `scopedEntries` (extension, namespace, digest), `modEntries` (extension, digest),
+`index` (extension, words, digest), `instances` (class, digest), `code` (name, digest), `spec` (two words, digest),
+`whole` (extension, digest), `tables` (a digest), `inits` (declaration, initializer, their digests, and `meta` as
+`Enc.bool`), `header` (a digest); and `byCommand`, per command that set any key, its index and its rows (section tag,
+view tag, names, words, `Enc.opt` of the new value's digest, `none` for a removal), in order of index and of row.
 -/
 
 namespace Lean.ModuleUsage
@@ -298,7 +298,11 @@ private def Contrib.decodeM : Dec Contrib := do
   let consts ← Dec.sortedRows "consts"
     (fun (a b : View × Nat × UInt8 × Digest × Digest × Digest × Digest) =>
       (compare a.1.tag b.1.tag).then (compare a.2.1 b.2.1)) do
-    return (← vw, ← nid, ← Dec.u8, ← Dec.digest, ← Dec.digest, ← Dec.digest, ← Dec.digest)
+    let v ← vw
+    let n ← nid
+    let kinds ← Dec.u8
+    unless kinds &&& ~~~3 == 0 do throw s!"a consts row has unknown kind bits {kinds}"
+    return (v, n, kinds, ← Dec.digest, ← Dec.digest, ← Dec.digest, ← Dec.digest)
   let namespaces ← Dec.sortedRows "namespaces"
     (fun (a b : View × Nat × NsVisibility) => (compare a.1.tag b.1.tag).then (compare a.2.1 b.2.1)) do
     let v ← vw
@@ -388,7 +392,9 @@ private def Contrib.decodeM : Dec Contrib := do
 
 /-- Reads the bytes `Contrib.encode` writes, refusing any others: another magic or version, a record over 256 MiB, a
 view's `moduleDigest` that is not the digest of its rows, a row of a view the record does not list, a section out of
-order or with a key twice in a view, sealed readers out of order or twice, and trailing bytes. -/
+order or with a key twice in a view, sealed readers out of order or twice, a tag or flag byte the format does not
+define (a view, a visibility, a section, a name component, an option, a flag bit, a constant's kinds bit other than 1
+and 2), and trailing bytes. -/
 def Contrib.decode? (bytes : ByteArray) : Except String Contrib :=
   Dec.run Contrib.decodeM bytes
 
