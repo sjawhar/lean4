@@ -2642,10 +2642,7 @@ decision again.
 -/
 def usableTrace (saved : SavedTrace) : JobM SavedTrace := do
   if (← usageAdmission).isSome then return .missing
-  let some g := saved.usageKeep? | return saved
-  match (← getBuildContext).usage.control with
-  | .ok c => return if c.generation == g then saved else .missing
-  | .error _ => return .missing
+  return saved
 
 /--
 The variables a module's compile gets besides `LEAN_PATH` and `PATH` (`compileLeanModule`): those `LAKE_LEAN_ENV` names,
