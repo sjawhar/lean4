@@ -99,6 +99,11 @@ def builtinRootsNow : IO BuiltinRoots := do
 /-- The digest of an object a row or an answer names, unvouched when it holds a reference. -/
 private def indexObjDigest {α : Type} (a : α) : Digest := (objDigest a).getD unvouchedDigest
 
+-- MUTANT (s5a-mutant-probe-filter-builtin, never merged): whether a node or a node below it holds a value that is not
+-- builtin
+private partial def holdsNonBuiltin (t : IndexTarget) (c : Trie EnvExtensionEntry) : Bool :=
+  c.nodeValues.any (fun v => !t.builtin.contains (t.fam.valueName v).1) || c.nodeChildren.any (holdsNonBuiltin t ·.2)
+
 /-- The answer to `index` question `q` over the state of `env`, with the names and orientations of the values it
 returned (the own check's), or why it has none. Values the toolchain's initializers put in the state (builtin) are left
 out of the value lists; the probe sees them (C1 row 8). Records nothing, so it is private (a member of the sealed-data
@@ -130,7 +135,8 @@ private def IndexWriter.answer (w : IndexWriter) (env : Environment) (q : Questi
     match retrieveUnify view (← trie) a.keys with
     | .ok vs => return ofVals vs
     | .error r => throw r.text
-  | .probe => return (Answer.ofBool (retrieveProbe { vals := id } (← trie) a.key), #[])
+  -- MUTANT (s5a-mutant-probe-filter-builtin, never merged): the probe sees no root that only builtin values fill
+  | .probe => return (Answer.ofBool (retrieveProbe { vals := id, visible := holdsNonBuiltin t } (← trie) a.key), #[])
   | .bucket => return ofVals (retrieveBucket view (← trie) a.key)
   | .name =>
     let some f := t.fam.nameFacts? | throw s!"{a.ext} has no name facts"

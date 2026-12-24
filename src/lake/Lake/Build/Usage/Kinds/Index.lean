@@ -122,8 +122,8 @@ public def IndexAnswerer.compute (a : IndexAnswerer) (q : Question) : Except Str
     | .ok vs => return ofVals vs
     | .error r => throw s!"index: {r.text}"
   | .probe =>
-    let roots ← a.roots
-    return (Answer.ofBool (roots.has ask.ext ask.table ask.key || retrieveProbe a.view tree ask.key), none)
+    -- MUTANT (s5a-mutant-probe-filter-builtin, never merged): the probe leaves the toolchain's builtin roots out
+    return (Answer.ofBool (retrieveProbe a.view tree ask.key), none)
   | .bucket => return ofVals (retrieveBucket a.view tree ask.key)
   | .name => return (← a.nameFacts ask.ext ask.name, none)
   | .symbol => return ((← Grind.IndexState.ofRows (a.underSymbol ask.ext ask.name ask.table)).symbolFacts ask.table
