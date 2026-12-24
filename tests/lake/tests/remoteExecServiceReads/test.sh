@@ -248,16 +248,13 @@ if want renamed; then
   rn="$W/rn"
   make_pkg "$rn" svc
   mkdir -p "$W/rn-tmp"
-  cat > "$rn/T/Rn.lean" <<'LEAN'
-/-! Lists a directory it made after a writer outside the compile renamed an entry into it. -/
-#eval show IO Unit from do
-  let d ← IO.FS.createTempDir
-  IO.FS.writeFile (d / "mine.txt") "m"
-  discard <| System.FilePath.pathExists ((← IO.appPath).withFileName "lake-test-hold-svcrn")
-  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)
-  IO.println s!"SVC-RN: {names.toList}"
-def svcRn : Nat := 1
-LEAN
+  {
+    printf '/-! Lists a directory it made after a writer outside the compile renamed an entry into it. -/\n'
+    printf '#eval show IO Unit from do\n  let d ← IO.FS.createTempDir\n  IO.FS.writeFile (d / "mine.txt") "m"\n'
+    printf '  discard (System.FilePath.pathExists r#"%s/bin/lake-test-hold-svcrn"#)\n' "$LAKE_REMOTE_EXEC_SYSROOT"
+    printf '  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)\n  IO.println s!"SVC-RN: {names.toList}"\n'
+    printf 'def svcRn : Nat := 1\n'
+  } > "$rn/T/Rn.lean"
   printf 'e' > "$W/rn-entry.txt"
   ( for _ in $(seq 1 3000); do
       if [ -e "$W/rn-gate.waiting" ]; then
@@ -292,9 +289,11 @@ if want hook; then
     make_pkg "$W/hold$h" svc
     printf 'def held : Nat := 1\n' > "$W/hold$h/T/H.lean"
   done
-  # (with the artifact cache off: the second tree would restore T.H from the first's outputs, and send nothing)
+  # (with the artifact cache off and a store of its own for the second tree: it would restore or keep T.H from the
+  # first's outputs, and send nothing)
   LAKE_ARTIFACT_CACHE=false remote_build hold0 "$W/hold0" T.H
-  LAKE_ARTIFACT_CACHE=false LAKE_TEST_HOLD_AFTER="lake-test-hold-none=$W/no-such-gate" remote_build hold1 "$W/hold1" T.H
+  LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$W/hold1-cache" LAKE_TEST_HOLD_AFTER="lake-test-hold-none=$W/no-such-gate" \
+    remote_build hold1 "$W/hold1" T.H
   if "$PYTHON" - "$W/hold0.requests.actions" "$W/hold1.requests.actions" <<'PY'
 import json, sys
 def action(path):
