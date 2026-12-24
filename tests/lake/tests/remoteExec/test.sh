@@ -156,6 +156,10 @@ print(" ".join(sorted("%s=%s" % (l.get("target"), l.get("result")) for l in ls i
 source "$(dirname "${BASH_SOURCE[0]}")/toolchain.sh"
 
 group_base() {
+# The base group checks the service's mechanics (every module an action, the service's cache, a deleted output fetched
+# again), so the decision is off for its store (`ctl/cutoff`, C4): every stale module compiles (`cutoff-disabled`) and
+# goes to the service. The other groups have stores of their own (`$GW/<group>.cache`) and decide.
+usage_cutoff_off "$WORK/local"
 (cd "$WORK/local" && test_run build Rx)
 
 # Every module is an action on the service, and its outputs are those of a local compile.
