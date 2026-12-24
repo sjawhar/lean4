@@ -239,13 +239,14 @@ adds to, and records how the read ended (see `noteRemoteRead`).
 /--
 Whether this build may reuse outputs that carry the keep generation `g?` (`RemoteOutputs.usageKeep?`,
 `CacheOutput.usageKeep?`): outputs no keep restored, always; a keep's, only when this build read the usage control
-(C4, `ctl/cutoff`) and its generation is that one. Another generation means the cutoff was disabled or reset since the
-keep, so the module goes to the decision.
+(C4, `ctl/cutoff`), it is on, and its generation is that one. Another generation means the cutoff was disabled or reset
+since the keep, so the module goes to the decision; an off control undoes a keep whatever its generation, since two
+stores' generations can be equal.
 -/
 public def usageKeepCurrent (g? : Option Nat) : JobM Bool := do
   let some g := g? | return true
-  match (← getBuildContext).usage.control with
-  | .ok c => return c.generation == g
+  match ← (← getBuildContext).usage.store.control with
+  | .ok c => return c.enabled && c.generation == g
   | .error _ => return false
 
 /--
