@@ -73,12 +73,13 @@ for i in 0 1 2; do
   test_exp "${avx2[$i]}" != "${plain[$i]}"
 done
 
-# That build asked the compiler for `--version` and its two tools once, and for its
-# predefined macros once for each set of arguments without `-D`: the module's (with and
-# without `-DLEAN_EXPORTING`) and `ffi.o`'s
+# That build asked the compiler for `--version` once, for the commands it runs (`-###`, which
+# name its two tools) once for each set of arguments (the module's, with and without
+# `-DLEAN_EXPORTING`, and `ffi.o`'s), and for its predefined macros once for each set of
+# arguments without `-D`: the module's and `ffi.o`'s
 test_cmd cat .lake/cc/calls
 test_exp "$(grep -c -e '--version' .lake/cc/calls)" = 1
-test_exp "$(grep -c -e '-print-prog-name' .lake/cc/calls)" = 2
+test_exp "$(grep -c -e '-###' .lake/cc/calls)" = 3
 test_exp "$(grep -c -e '-dM' .lake/cc/calls)" = 2
 
 # Another assembler gives different input hashes
