@@ -44,6 +44,11 @@ structure ImportReadDigests where
   declaration's own-table entries (`digestedOwnTables`, but not its compiled code: `compiledCodeTables`) when it has
   any, exactly as importers load them. Named for its first use. -/
   ownTheorems : Array (Name × Digest) := #[]
+  /-- Each own node's `sig` digest (C1 row 1 field `sig`), sorted by name: what an importer's `sig` questions and its
+  own nodes' statement edges read. -/
+  ownSigs : Array (Name × Digest) := #[]
+  /-- Each own node's `value` digest (C1 row 1 field `value`), sorted by name. -/
+  ownValues : Array (Name × Digest) := #[]
   headerDigest : Digest := unvouchedDigest
   deriving Inhabited, BEq
 

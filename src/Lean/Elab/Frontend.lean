@@ -539,17 +539,17 @@ def runFrontend
       let stored := if digests then storeExportedAxioms env else env
       let usage? := if digests then
           let nodes := ModuleUsage.ownNodes stored (ModuleUsage.ownConsts stored)
-          let own := ModuleUsage.localDigestsOf stored nodes
+          let ds := ModuleUsage.localDigestsOf stored nodes
           let provides := ModuleUsage.ownProvides stored
           let indirect := ModuleUsage.ownIndirect stored
-          some (nodes, own, provides, indirect)
+          some (nodes, ds, provides, indirect)
         else none
       let (written, contrib?) ← profileitIO ".olean serialization" finalOpts do
         let commandLints := collectCommandLints snaps none #[]
         let linted ← Linter.recordLints inputCtx.fileMap stored commandLints
         let written ← match usage? with
-          | some (_, own, provides, indirect) =>
-            ModuleUsage.setLocalDigests linted own provides indirect
+          | some (_, ds, provides, indirect) =>
+            ModuleUsage.setLocalDigests linted ds provides indirect
           | none => pure linted
         -- the contribution record's rows, whose `moduleDigest` the `.olean` carries
         let contrib? := if records then
@@ -606,7 +606,10 @@ def runFrontend
         | some t => ModuleUsage.usedFromInfoTrees #[t] {}
         | none => pure {}
       let recordNames := ((ModuleUsage.tableExt.getStateRaw env).map (·.1.digests.map (·.1))).getD #[]
-      let outputNames := nodes.foldl (fun acc n => acc ++ n.refs) recordNames
+      -- the names the `.olean`'s digests fold the `semantic` of (code edges, the table record), and those they fold
+      -- the `sig` of (term edges)
+      let outputNames := nodes.foldl (fun acc n => acc ++ n.codeRefs) recordNames
+      let outputTermNames := nodes.foldl (fun acc n => acc ++ n.termRefs) #[]
       let usedAll := cmdUsed.foldl (fun acc u => u.foldl (·.insert ·) acc) snapshot.interpreted
       let usedAll := recordNames.foldl (·.insert ·) usedAll
       let sealedReaders := (ModuleUsage.sealedReadsOf env nodes usedAll (drop := ← ModuleUsage.sealedDropTest) ++
@@ -618,7 +621,7 @@ def runFrontend
           identity, githash := Lean.githash, runtimeDigest? := ← ModuleUsage.runtimeDigest?, runtimeSweepOk
           incrLoaded := incrLoadFileName?.isSome
           serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
-          cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames
+          cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames, outputTermNames
           toolchainModules := ← toolchainModulesOf env setup? } path
       if let (some path, some c) := (qcontribFileName?, contrib?) then
         let outputs ← outputBinding env.header.isModule oleanFileName writeIR

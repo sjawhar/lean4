@@ -50,12 +50,20 @@ private def importedModuleDigest? (env : Environment) (i : ModuleIdx) : Option D
 /-- The `const` items of the name `n` that a module provides, given its digests by node name (`digestAt`) and its
 exact rows (`exactAt`, `ImportReadDigests.ownTheorems`): the `semantic` digest of the node that covers `n` (`ownerOf`),
 and the `exact` digest, which adds that node's exact row (`kernelReadDigest`); `none` when the module has no digest for
-the node. The `value` field is the `semantic` digest, which covers the value. The compile's writer and the
-contribution writer both call it. -/
+the node. The compile's writer and the contribution writer both call it. -/
 def constItem (digestAt exactAt : Name → Option Digest) (n : Name) : Option (Digest × Digest) := do
   let owner := ownerOf (fun c => (digestAt c).isSome) n
   let sem ← digestAt owner
   return (sem, kernelReadDigest sem (exactAt owner))
+
+/-- The `sig` and `value` items (C1 row 1) of the name `n` that a module provides, given its digests by node name
+(`digestAt`) and its `sig` and `value` rows (`ImportReadDigests.ownSigs`, `ownValues`): those of the node that covers
+`n` (`ownerOf`, as `constItem`); `none` when the module has no digest for the node. The compile's writer and the
+contribution writer both call it. -/
+def constSigValue (digestAt sigAt valueAt : Name → Option Digest) (n : Name) : Option (Digest × Digest) := do
+  let owner := ownerOf (fun c => (digestAt c).isSome) n
+  _ ← digestAt owner
+  return (← sigAt owner, ← valueAt owner)
 
 /-- The digest `tableDigestM` gives a module with no entry in any cross-module table: such a view contributes nothing
 to `tables` (C1 R2). -/
@@ -101,13 +109,15 @@ private def mergeNames (xs ys : Array Name) : Array Name :=
 private def findRow (rows : Array (Name × Digest)) (n : Name) : Option Digest :=
   (rows.binSearch (n, default) nameDigestLt).map (·.2)
 
-/-- The `consts` rows of view `view`, whose digests are `own` (sorted by name), exact rows `theorems` (sorted by name)
-and provides `provides`. -/
-private def constRows (view : View) (own theorems : Array (Name × Digest)) (provides : Array Name × Array Name) :
-    Array ConstRow :=
+/-- The `consts` rows of view `view`, whose digests are `own` (sorted by name), read digests `reads` (exact, `sig` and
+`value` rows, each sorted by name) and provides `provides`. -/
+private def constRows (view : View) (own : Array (Name × Digest)) (reads : OwnReadDigests)
+    (provides : Array Name × Array Name) : Array ConstRow :=
   (mergeNames provides.1 provides.2).map fun n =>
-    let (semantic, exact) := (constItem (findRow own) (findRow theorems) n).getD (.absent, .absent)
-    { view, name := n, kinds := kindsIn provides.1 provides.2 n, semantic, exact, value := semantic }
+    let (semantic, exact) := (constItem (findRow own) (findRow reads.ownTheorems) n).getD (.absent, .absent)
+    let (sig, value) :=
+      (constSigValue (findRow own) (findRow reads.ownSigs) (findRow reads.ownValues) n).getD (.absent, .absent)
+    { view, name := n, kinds := kindsIn provides.1 provides.2 n, semantic, exact, value, sig }
 
 /-- The index of the first command whose resulting environment satisfies `has`, which holds from that command on, or
 the last command's when none does: the command that added what `has` tests. `envs` are the environments the commands
@@ -168,7 +178,7 @@ private def viewRows (env : Environment) (d : ViewData) (namespaces : Array Name
   let ownMap : Std.HashMap Name Digest := d.own.foldl (fun m (n, x) => m.insert n x) {}
   return {
     module := env.mainModule, isModule := env.header.isModule, isPrelude := false, imports := #[], outputs := #[]
-    consts := constRows v d.own d.reads.ownTheorems d.provides
+    consts := constRows v d.own d.reads d.provides
     namespaces := namespaces.map (v, ·, .public)
     entries := d.reads.extDecls.map fun (x, y, h) => (v, x, y, h)
     scopedEntries := d.reads.extScopes.map fun (x, y, h) => (v, x, y, h)

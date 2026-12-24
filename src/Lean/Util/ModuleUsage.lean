@@ -70,10 +70,12 @@ namespace Lean.ModuleUsage
 @[extern "lean_usage_register_digested"]
 private def registerDigestedTables (names : @& Array Name) : BaseIO Unit := pure ()
 
-/-- Installs only the existing own-digest inventory for precise extension lookups. -/
+/-- Installs only the existing own-digest inventory for precise extension lookups. `Lean.exportedAxiomsExt` is not in
+it: its lookups are `entry` questions of its own declaration-keyed rows (`ExportedAxiomsState.find?`), not reads of the
+declaration's digest. -/
 def prepareReadRecording : BaseIO Unit :=
   unless Internal.isStage0 () do
-    registerDigestedTables (digestedOwnTables.toArray ++ #[`Lean.exportedAxiomsExt])
+    registerDigestedTables digestedOwnTables.toArray
 
 /-- Everything of `c`'s kernel data except its own name and the meaning of the constants it refers to; its mutual
 block (`all`), which the import compares between two copies of a theorem (`subsumesInfo`), tags `c` instead of naming
@@ -101,6 +103,37 @@ def localHash (c : ConstantInfo) : Digest :=
     | .recInfo r => r.rules.foldl (init := e.u8 8 |>.names r.all |>.nat r.numParams |>.nat r.numIndices
         |>.nat r.numMotives |>.nat r.numMinors |>.bool r.k |>.bool r.isUnsafe |>.nat r.rules.length)
       fun e (rl : RecursorRule) => e.name rl.ctor |>.nat rl.nfields |>.digest (v rl.rhs)
+  e.finish
+
+/-- The byte of a reducibility status in `sigLocalHash`. -/
+def reducibilityByte : ReducibilityStatus → UInt8
+  | .reducible => 0 | .semireducible => 1 | .irreducible => 2 | .implicitReducible => 3 | .instanceReducible => 4
+
+/-- The local part of `c`'s statement (C1 row 1 field `sig`): what `localHash` encodes but a definition's, theorem's or
+opaque's value, with `status`, the reducibility status `c`'s own module gives it (`reducibilityCore`). An axiom,
+inductive, constructor, recursor or quotient has no value to leave out: the kernel's iota and projection reads read all
+of it, so it takes its whole `localHash`. -/
+def sigLocalHash (c : ConstantInfo) (status : ReducibilityStatus) : Digest :=
+  let v := exprDigest .namesInfos .eqv
+  let e := ({} : Enc).str "sig" |>.names c.levelParams |>.digest (v c.type) |>.u8 (reducibilityByte status)
+  let all (e : Enc) (ns : List Name) := ns.foldl (init := e.nat ns.length) fun e n =>
+    if n == c.name then e.u8 0 else e.u8 1 |>.name n
+  let e := match c with
+    | .defnInfo d => hintsEnc (all (e.u8 1) d.all) d.hints |> (safetyEnc · d.safety)
+    | .thmInfo t => all (e.u8 2) t.all
+    | .opaqueInfo o => all (e.u8 3) o.all |>.bool o.isUnsafe
+    | _ => e.u8 9 |>.digest (localHash c)
+  e.finish
+
+/-- The local part of `c`'s value (C1 row 1 field `value`), as `localHash` encodes it: a definition's or opaque's with
+binder names and infos, a theorem's proof without them; nothing for a constant with no value. -/
+def valueLocalHash (c : ConstantInfo) : Digest :=
+  let e := ({} : Enc).str "value"
+  let e := match c with
+    | .defnInfo d => e.u8 1 |>.digest (exprDigest .namesInfos .eqv d.value)
+    | .thmInfo t => e.u8 2 |>.digest (exprDigest .none .none t.value)
+    | .opaqueInfo o => e.u8 3 |>.digest (exprDigest .namesInfos .eqv o.value)
+    | _ => e.u8 0
   e.finish
 
 /-- The constants `c`'s kernel meaning depends on: those in its type and value, its inductive's block and
@@ -423,7 +456,34 @@ structure Node where
   /-- The nodes the node refers to (kernel references and compiled mentions, each mapped to its node), sorted,
   without the node itself. -/
   refs : Array Name
+  /-- The local part of the node's statement (`sigLocalHash`); `none` for a node with no kernel constant. -/
+  sigLocal : Option Digest := none
+  /-- The local part of its value (`valueLocalHash`); `none` for a node with no kernel constant. -/
+  valueLocal : Option Digest := none
+  /-- The nodes its statement mentions (the edges of its `sig`), sorted, without the node itself. -/
+  typeRefs : Array Name := #[]
+  /-- The nodes its kernel data mentions (the edges of its `value`), sorted, without the node itself. -/
+  valueRefs : Array Name := #[]
+  /-- The nodes of `refs` that its compiled code reaches: its compiled interface's mentions, its `implemented_by`
+  target and the derived constants it owns. Its `semantic` digest folds their `semantic` and every other ref's `sig`, so
+  that no proof, and no body a term only names, reaches another node's `semantic`. -/
+  codeRefs : Array Name := #[]
   deriving Inhabited
+
+/-- The nodes of `refs` its compiled code does not reach: those its `semantic` digest folds the `sig` of. -/
+def Node.termRefs (n : Node) : Array Name := n.refs.filter (!n.codeRefs.contains ·)
+
+/-- The constants `c`'s statement mentions: a definition's, theorem's or opaque's type; for any other kind, whose
+statement is all its kernel data (`sigLocalHash`), every constant it refers to (`refs`). -/
+def sigConsts (c : ConstantInfo) (refs : Array Name) : Array Name :=
+  match c with
+  | .defnInfo _ | .thmInfo _ | .opaqueInfo _ => exprConsts c.type
+  | _ => refs
+
+/-- The reducibility status that `entries`, a module's `reducibilityCore` entries at one level (sorted by name, as its
+exporter writes them), gives `n`. -/
+def reducibilityIn (entries : Array (Name × ReducibilityStatus)) (n : Name) : ReducibilityStatus :=
+  ((entries.binSearch (n, .semireducible) fun a b => Name.quickLt a.1 b.1).map (·.2)).getD .semireducible
 
 /-- The current module's nodes, from its kernel constants (`consts`) and the axioms `storeExportedAxioms` stored for
 them. Private: the nodes' references map caller-given names to the owners in their modules' digests. -/
@@ -431,6 +491,7 @@ private def ownNodes (env : Environment) (consts : Array (Name × ConstantInfo �
   let s := state env
   let lc := LocalCompiled.ofEnv env
   let axioms := (storedExportedAxioms? env).getD #[]
+  let statuses := (reducibilityCoreExt.exportedEntriesForOutput env).get .private
   let kernel : Std.HashMap Name (ConstantInfo × Array Name) :=
     consts.foldl (fun m (n, ci, rs) => m.insert n (ci, rs)) {}
   let mut folded : Std.HashMap Name (Array Name) := {}
@@ -457,39 +518,62 @@ private def ownNodes (env : Environment) (consts : Array (Name × ConstantInfo �
     c := c.nat fs.size
     for x in fs do
       c := compiledEnc env lc x (c.name x)
+    let nodesOf (ms : Array Name) : Array Name :=
+      (ms.foldl (init := ({} : NameSet)) fun rs m =>
+        let os := if (env.getModuleIdxFor? m).isSome then s.usedNodes env m else #[localOwner m]
+        os.foldl (fun rs o => if o == n then rs else rs.insert o) rs).toArray.qsort Name.quickLt
     -- A base of the module refers to its derived constants of the module, which no term mentions.
-    let mentions := (k?.elim #[] (·.2)).foldl (·.insert ·) ((fwd.getD n #[]).foldl (·.insert ·) c.ms)
-    let rs : NameSet := mentions.foldl (init := {}) fun rs m =>
-      let os := if (env.getModuleIdxFor? m).isSome then s.usedNodes env m else #[localOwner m]
-      os.foldl (fun rs o => if o == n then rs else rs.insert o) rs
-    { name := n, localDigest := c.e.finish, refs := rs.toArray.qsort Name.quickLt }
+    let code := (fwd.getD n #[]).foldl (·.insert ·) c.ms
+    let code := match Compiler.getImplementedBy? env n with | some t => code.insert t | none => code
+    let krefs := k?.elim #[] (·.2)
+    { name := n, localDigest := c.e.finish, refs := nodesOf (krefs ++ code.toArray)
+      sigLocal := k?.map fun (ci, _) => sigLocalHash ci (reducibilityIn statuses n)
+      valueLocal := k?.map fun (ci, _) => valueLocalHash ci
+      typeRefs := k?.elim #[] fun (ci, rs) => nodesOf (sigConsts ci rs)
+      valueRefs := nodesOf krefs, codeRefs := nodesOf code.toArray }
 
-/-- Digests of the current module's nodes: SCCs in dependency order; each SCC's digest hashes its members'
-names and local digests with the name and digest of every node outside it that they refer to, a node of another
-module with its digest from `digestOf` (tagged absent if it has none). -/
-private def computeWith (nodes : Array Node) (digestOf : Name → Option Digest) : Array (Name × Digest) := Id.run do
+/-- A module's node digests (`ownNodes`, `exportedNodes`), each sorted by name: their `semantic` digests (C1 row 1;
+the `.olean` payload), their `sig` digests and their `value` digests. -/
+structure NodeDigests where
+  semantic : Array (Name × Digest) := #[]
+  sig : Array (Name × Digest) := #[]
+  value : Array (Name × Digest) := #[]
+  deriving Inhabited
+
+/-- Digests of the current module's nodes. `sig`: the strongly connected components of the statement edges
+(`typeRefs`) in dependency order, each hashing its members' names and statements (`sigLocal`) with the name and `sig`
+of every node outside it that they mention, a node of another module with its `sig` from `sigOf` (tagged absent if it
+has none). `value`: a node's `sig`, its value (`valueLocal`) and the `sig` of every node its kernel data mentions.
+`semantic`: the components of the code edges (`codeRefs`), each hashing its members' names and local digests with each
+ref outside it, a code ref with its `semantic` (`digestOf` for another module's) and any other with its `sig`. -/
+private def computeWith (nodes : Array Node) (digestOf sigOf : Name → Option Digest) : NodeDigests := Id.run do
   let byName : Std.HashMap Name Node := nodes.foldl (fun m n => m.insert n.name n) {}
-  let sccs := SCC.scc (nodes.map (·.name)).toList fun n => byName[n]!.refs.toList.filter byName.contains
+  let names := (nodes.map (·.name)).toList
+  let mut sigs : Std.HashMap Name Digest := {}
+  for scc in SCC.scc names (fun n => byName[n]!.typeRefs.toList.filter byName.contains) do
+    let members := NameSet.ofList scc
+    let d := ({} : Enc).str "sig" |>.array (scc.toArray.qsort Name.quickLt) (fun e m =>
+      let node := byName[m]!
+      e.name m |>.opt node.sigLocal Enc.digest |>.array (node.typeRefs.filter (!members.contains ·)) fun e r =>
+        e.name r |>.opt (sigs[r]? <|> sigOf r) Enc.digest) |>.finish
+    for m in scc do sigs := sigs.insert m d
+  let sigAt (r : Name) : Option Digest := sigs[r]? <|> sigOf r
   let mut out : Std.HashMap Name Digest := {}
-  for scc in sccs do
+  for scc in SCC.scc names (fun n => byName[n]!.codeRefs.toList.filter byName.contains) do
     let members := NameSet.ofList scc
     let d := ({} : Enc).array (scc.toArray.qsort Name.quickLt) (fun e m =>
       let node := byName[m]!
       e.name m |>.digest node.localDigest |>.array (node.refs.filter (!members.contains ·)) fun e r =>
-        e.name r |>.opt (out[r]? <|> digestOf r) Enc.digest) |>.finish
+        if node.codeRefs.contains r then e.name r |>.u8 1 |>.opt (out[r]? <|> digestOf r) Enc.digest
+        else e.name r |>.u8 0 |>.opt (sigAt r) Enc.digest) |>.finish
     for m in scc do out := out.insert m d
-  return (nodes.map fun n => (n.name, out[n.name]!)).qsort fun a b => Name.quickLt a.1 b.1
-
-/-- `localDigests` of `nodes`, which the usage writer computed (`ownNodes`): private, as other nodes would read the
-digests of the imported declarations they name unrecorded. Each import's digests are those of the level the current
-module loaded it at (`State`). -/
-private def localDigestsOf (env : Environment) (nodes : Array Node) : Array (Name × Digest) :=
-  computeWith nodes ((state env).digestOf env)
-
-/-- The digests of the current module's nodes (`ownNodes`). -/
-@[noinline]
-def localDigests (env : Environment) : Array (Name × Digest) :=
-  localDigestsOf env (ownNodes env (ownConsts env))
+  let sorted (ds : Array (Name × Digest)) := ds.qsort fun a b => Name.quickLt a.1 b.1
+  return {
+    semantic := sorted (nodes.map fun n => (n.name, out[n.name]!))
+    sig := sorted (nodes.map fun n => (n.name, sigs[n.name]!))
+    value := sorted <| nodes.map fun n =>
+      (n.name, ({} : Enc).str "value" |>.name n.name |>.digest sigs[n.name]! |>.opt n.valueLocal Enc.digest
+        |>.array n.valueRefs (fun e r => e.name r |>.opt (sigAt r) Enc.digest) |>.finish) }
 
 /-- The imported constants the compiler reads by a name derived from one of `xs` when it compiles a use of it: each
 one's derived constants (`derivedSuffixes`) and the prefixes whose attributes it reads with its own
@@ -726,6 +810,33 @@ private builtin_initialize extDigestsExtE :
     addEntryFn := fun s _ => s
     exportEntriesFnEx := fun _ s => { exported := #[], server := #[], «private» := s.toArray }
   }
+
+/-- The row of `n` in `rows`, sorted by name (`nameDigestLt`). -/
+private def rowIn (rows : Array (Name × Digest)) (n : Name) : Option Digest :=
+  (rows.binSearch (n, default) nameDigestLt).map (·.2)
+
+/-- The `sig` the current module's digests fold for the imported node `c`, as `State.digestOf` gives its `semantic`:
+its defining module's, at the level the current module loaded it (`ImportReadDigests.ownSigs`), and with each other
+kernel declarer's when it has others. Private, as it reads the imports' digests unrecorded, for the usage writer. -/
+private def importedSigOf (env : Environment) (c : Name) : Option Digest :=
+  let find (i : ModuleIdx) : Option Digest :=
+    (extDigestsExt.getModuleEntriesRaw env i)[0]?.bind (rowIn ·.ownSigs c)
+  let r? := env.getModuleIdxFor? c
+  let d? := r?.bind find
+  match env.getKernelDeclarersIfOther? c r? with
+  | none => d?
+  | some ks => some (({} : Enc).str "sig" |>.opt d? Enc.digest |>.array ks fun e k => e.opt (find k) Enc.digest).finish
+
+/-- The digests of `nodes`, which the usage writer computed (`ownNodes`): private, as other nodes would read the
+digests of the imported declarations they name unrecorded. Each import's digests are those of the level the current
+module loaded it at (`State`, `ImportReadDigests`). -/
+private def localDigestsOf (env : Environment) (nodes : Array Node) : NodeDigests :=
+  computeWith nodes ((state env).digestOf env) (importedSigOf env)
+
+/-- The `semantic` digests of the current module's nodes (`ownNodes`). -/
+@[noinline]
+def localDigests (env : Environment) : Array (Name × Digest) :=
+  (localDigestsOf env (ownNodes env (ownConsts env))).semantic
 
 private def entryDigest {α : Type} (value : α) : Digest :=
   (objDigest value).getD unvouchedDigest
@@ -1000,6 +1111,7 @@ private def exportedNodes (env : Environment) (consts : Array (Name × ConstantI
     (ec : ExportedCompiled) (rows : Std.HashMap Name (Array (Name × Digest))) (whole : Array (Name × Digest))
     (extra : Array Name) (tables : Array (Array (Name × Digest))) : Array Node := Id.run do
   let axioms := (storedExportedAxioms? env).getD #[]
+  let statuses := (reducibilityCoreExt.exportedEntriesForOutput env).get .exported
   let kernel : Std.HashMap Name (ConstantInfo × Array Name) :=
     consts.foldl (fun m (n, ci, rs) => m.insert n (ci, rs)) {}
   let mut compiled : NameSet := extra.foldl (·.insert ·) {}
@@ -1032,11 +1144,18 @@ private def exportedNodes (env : Environment) (consts : Array (Name × ConstantI
     c := c.nat fs.size
     for x in fs do
       c := exportedCompiledEnc env ec rows x (c.name x)
-    let mentions := (k?.elim #[] (·.2)).foldl (·.insert ·) ((fwd.getD n #[]).foldl (·.insert ·) c.ms)
-    let rs : NameSet := mentions.foldl (init := {}) fun rs m =>
-      let os := if (env.getModuleIdxFor? m).isSome then exportedUsedNodes env tables m else #[localOwner m]
-      os.foldl (fun rs o => if o == n then rs else rs.insert o) rs
-    { name := n, localDigest := c.e.finish, refs := rs.toArray.qsort Name.quickLt }
+    let nodesOf (ms : Array Name) : Array Name :=
+      (ms.foldl (init := ({} : NameSet)) fun rs m =>
+        let os := if (env.getModuleIdxFor? m).isSome then exportedUsedNodes env tables m else #[localOwner m]
+        os.foldl (fun rs o => if o == n then rs else rs.insert o) rs).toArray.qsort Name.quickLt
+    let code := (fwd.getD n #[]).foldl (·.insert ·) c.ms
+    let code := match Compiler.getImplementedBy? env n with | some t => code.insert t | none => code
+    let krefs := k?.elim #[] (·.2)
+    { name := n, localDigest := c.e.finish, refs := nodesOf (krefs ++ code.toArray)
+      sigLocal := k?.map fun (ci, _) => sigLocalHash ci (reducibilityIn statuses n)
+      valueLocal := k?.map fun (ci, _) => valueLocalHash ci
+      typeRefs := k?.elim #[] fun (ci, rs) => nodesOf (sigConsts ci rs)
+      valueRefs := nodesOf krefs, codeRefs := nodesOf code.toArray }
 
 /-- A `module` file's ordered header at the exported level, as importers that load that level read it: as
 `ownHeaderDigest`, with its exported kernel constants (`consts`) and compiled names at that level. -/
@@ -1054,6 +1173,23 @@ private structure ExportedLocal where
   reads : OwnReadDigests
   table : TableRecord
 
+/-- The `sig` of the imported node `c` as a `module` file's exported digests fold it (as `exportedDigestOf` its
+`semantic`): each declarer's exported `sig` row (`ImportReadDigests.ownSigs` at the exported level, from `extDigestsExtE`
+for a module loaded with its private part), none for a non-module file. -/
+private def exportedSigOf (env : Environment) (c : Name) : Option Digest :=
+  let moduleData := env.header.moduleDataSealed.get
+  let find (i : ModuleIdx) : Option Digest := do
+    let imp ← env.header.modulesRaw[i.idx]?
+    guard (moduleData[i.idx]?.any (·.isModule))
+    let rows ← if imp.importAll then (extDigestsExtE.getModuleEntriesRaw env i)[0]?.map (·.ownSigs)
+      else (extDigestsExt.getModuleEntriesRaw env i)[0]?.map (·.ownSigs)
+    rowIn rows c
+  let r? := env.getModuleIdxFor? c
+  let d? := r?.bind find
+  match env.getKernelDeclarersIfOther? c r? with
+  | none => d?
+  | some ks => some (({} : Enc).str "sig" |>.opt d? Enc.digest |>.array ks fun e k => e.opt (find k) Enc.digest).finish
+
 /-- The current `module` file's `ExportedLocal`, from what `writeModule` exports at the exported level (`exports`). -/
 private def exportedLocal (env : Environment) (exports : Array ExtExport) : ExportedLocal :=
   let consts := exportedConsts env
@@ -1062,24 +1198,29 @@ private def exportedLocal (env : Environment) (exports : Array ExtExport) : Expo
   let (rows, whole) := exportedOwnRows exports
   let nodes := exportedNodes env consts (ExportedCompiled.ofEnv env) rows whole provides.2 tables
   let digestOf := exportedDigestOf env tables
-  let own := computeWith nodes digestOf
+  let ds := computeWith nodes digestOf (exportedSigOf env)
+  let own := ds.semantic
   let reads := ownReadDigestsAt env exports .exported (own.foldl (·.insert ·.1) {})
     (consts.map fun (n, ci, _) => (n, ci)) (exportedHeaderDigest env consts)
-  { own, provides, reads, table := TableRecord.ofExports env own provides.1 digestOf .exported }
+  { own, provides, reads := { reads with ownSigs := ds.sig, ownValues := ds.value }
+    table := TableRecord.ofExports env own provides.1 digestOf .exported }
 
-/-- Stores `own` (`localDigests env`), the module's `ownProvides` and the digest of those with its `ownIndirect` for
+/-- Stores `own` (`localDigestsOf`: the `semantic` digests, and the `sig` and `value` digests that the read digests
+carry), the module's `ownProvides` and the digest of those with its `ownIndirect` for
 the extensions to export, its read digests and its `TableRecord`; for a `module` file also its exported digests,
 provides, read digests and record (`ExportedLocal`), which its exported and server parts carry. Without it, the
 `.olean` carries no digests. `env` is the environment the `.olean` is written from: the records hold the entries that
 `writeModule` exports from it. Each value is a function of the module's own outputs and of digests its compile read;
 the module's `closureDigest` is not among them (`writeUsage`). -/
 @[noinline]
-def setLocalDigests (env : Environment) (own : Array (Name × Digest)) (provides : Array Name × Array Name)
+def setLocalDigests (env : Environment) (ds : NodeDigests) (provides : Array Name × Array Name)
     (indirect : Array Name) : IO Environment := do
+  let own := ds.semantic
   let exports ← collectExports env
   let s := state env
   let consts := env.checked.get.constants.foldStage2 (fun cs n ci => cs.push (n, ci)) (#[] : Array (Name × ConstantInfo))
   let reads := ownReadDigestsAt env exports .private (own.foldl (·.insert ·.1) {}) consts (ownHeaderDigest env)
+  let reads := { reads with ownSigs := ds.sig, ownValues := ds.value }
   let record := TableRecord.ofExports env own provides.1 (s.digestOf env)
   let exported? := if env.header.isModule then some (exportedLocal env exports) else none
   let payloadE := exported?.map fun x => (x.own, ({ provides := providesDigestOf x.provides indirect } : Markers))

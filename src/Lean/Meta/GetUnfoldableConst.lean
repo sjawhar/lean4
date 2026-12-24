@@ -7,6 +7,7 @@ module
 prelude
 public import Lean.Meta.Basic
 public import Lean.Meta.Match.MatchPatternAttr
+import all Lean.Environment  -- for `Environment.findAsyncSig?`
 public section
 namespace Lean.Meta
 
@@ -61,7 +62,10 @@ def canUnfold (info : ConstantInfo) : MetaM Bool := do
   let ctx ← read
   let cfg ← getConfig
   match ctx.customCanUnfoldPredicate? with
-  | some f => f cfg info
+  | some f =>
+    -- a predicate of the caller's can read the value
+    -- usage selector: publicConst, privateConst
+    f cfg (noteBodyRead info.name info)
   | none =>
     match ctx.config.canUnfoldPredicateConfig with
     | .default => canUnfoldDefault cfg info
@@ -74,22 +78,32 @@ or `none` otherwise.
 
 This is part of the implementation of `whnf`.
 External users wanting to look up names should be using `Lean.getConstInfo`.
+
+The lookup of an imported constant records a read of its statement (`Environment.findAsyncSig?`): its kind and its
+reducibility status decide. A constant it returns is unfolded, so it records a read of its value (`noteBodyRead`) then.
 -/
 def getUnfoldableConst? (constName : Name) : MetaM (Option ConstantInfo) := do
-  let some ainfo := (← getEnv).findAsync? constName | throwUnknownConstantAt (← getRef) constName
+  let some ainfo := (← getEnv).findAsyncSig? constName | throwUnknownConstantAt (← getRef) constName
   match ainfo.kind with
   | .thm => return none
-  | .defn => if (← canUnfold ainfo.toConstantInfo) then return ainfo.toConstantInfo else return none
+  | .defn =>
+    let info := ainfo.toConstantInfo
+    -- usage selector: publicConst, privateConst
+    if (← canUnfold info) then return some (noteBodyRead constName info) else return none
   | _ => return none
 
 /--
 As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 -/
 def getUnfoldableConstNoEx? (constName : Name) : MetaM (Option ConstantInfo) := do
-  match (← getEnv).find? constName with
-  | some (.thmInfo _)          => return none
-  | some (info@(.defnInfo _)) => if (← canUnfold info) then return info else return none
-  | some (.axiomInfo _)       => recordUnfoldAxiom constName; return none
-  | _                         => return none
+  let some ainfo := (← getEnv).findAsyncSig? constName | return none
+  match ainfo.kind with
+  | .thm => return none
+  | .defn =>
+    let info := ainfo.toConstantInfo
+    -- usage selector: publicConst, privateConst
+    if (← canUnfold info) then return some (noteBodyRead constName info) else return none
+  | .«axiom» => recordUnfoldAxiom constName; return none
+  | _ => return none
 
 end Meta

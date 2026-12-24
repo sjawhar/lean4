@@ -472,11 +472,18 @@ deriving Nonempty
 
 namespace Environment
 
-@[export lean_environment_find]
 def find? (env : Environment) (n : Name) : Option ConstantInfo :=
   /- Imported constants first: a local declaration of an imported name, which only an unchecked
      addition can create, does not shadow the imported one. -/
   env.constants.find?' n
+
+/-- `find?` for the kernel (`environment::find` and `environment::get`, `src/kernel/environment.cpp`), which records a
+read of the statement alone (`ConstMap.findSig?'`): every read of a constant's value the kernel makes is an unfold,
+which records itself (`type_checker::unfold_definition_core`). Lean code, which can read the value of what `find?` gives,
+calls `find?`. -/
+@[export lean_environment_find]
+private def findForKernel? (env : Environment) (n : Name) : Option ConstantInfo :=
+  env.constants.findSig?' n
 
 /--
 Returns the index of the module in which `declName` was declared, taking auxiliary code-generator
@@ -1174,13 +1181,21 @@ def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Optio
 
 /--
 Like `findAsync` but blocks on everything but the constant's body (if any), which is not accessible
-through the result.
+through the result. An imported constant's lookup records a read of its statement alone (C1 row 1 field `sig`).
 -/
 def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal := do
   -- Avoid going through `AsyncConstantInfo` for `base` access
-  if let some c := env.base.get env |>.constants.map₁.findConstCached? n then
+  if let some c := env.base.get env |>.constants.map₁.findConstSig? n then
     return c.toConstantVal
   env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
+
+/-- `findAsync?` whose lookup of an imported constant records a read of its statement alone (`findConstSig?`). Only
+these precise readers, which `import all` this file, may call it: `Meta.getUnfoldableConst?` and
+`Meta.getUnfoldableConstNoEx?`, which record a read of the value (`noteBodyRead`) before they hand the constant out. -/
+private def findAsyncSig? (env : Environment) (n : Name) (skipRealize := false) : Option AsyncConstantInfo := do
+  if let some c := env.base.get env |>.constants.map₁.findConstSig? n then
+    return .ofConstantInfo c
+  findAsyncCore? (skipRealize := skipRealize) env n
 
 /-- Like `findAsync?`, but blocks until the constant's info is fully available.  -/
 def find? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do

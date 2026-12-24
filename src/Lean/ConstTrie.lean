@@ -504,6 +504,18 @@ public def findConstCached? (t : ImportedConsts ConstantInfo) (n : Name) : Optio
   | some (c, _) => some c
   | none        => none
 
+/-- `findConstCached?` for a reader of `n`'s statement alone: records the read as `noteSigIn` (C1 row 1 field `sig`),
+not as a read of the whole constant. A read through this records no read of the value. Only these precise readers,
+which `import all` this file, may call it: `Environment.findConstVal?`, whose result holds no value, and the kernel's
+lookups and `Environment.findAsyncSig?`, which record each read of the value they make (the kernel's unfold,
+`noteBodyRead`). -/
+@[noinline]
+def findConstSig? (t : ImportedConsts ConstantInfo) (n : Name) : Option ConstantInfo :=
+  -- usage selector: publicConst, privateConst
+  noteSigIn t n <| match t.findEntryCachedRaw? n with
+    | some (c, _) => some c
+    | none        => none
+
 /--
 Like `findModIdxAux`, but only finds a first module before `bound`: nothing below a subtree of a
 single module at or after `bound` is visited.
@@ -881,6 +893,13 @@ imported constants are never overwritten.
 -/
 public def find?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
   match m.map₁.findConstCached? n with
+  | r@(some _) => r
+  | none       => m.map₂.find? n
+
+/-- `find?'` for the kernel's lookups, which record a read of the statement (`findConstSig?`): the kernel reads a
+constant's value only where it unfolds it, and that unfold records itself. -/
+def findSig?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
+  match m.map₁.findConstSig? n with
   | r@(some _) => r
   | none       => m.map₂.find? n
 
