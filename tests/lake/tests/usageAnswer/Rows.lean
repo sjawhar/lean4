@@ -331,6 +331,9 @@ def main : IO UInt32 := do
     | some got =>
       IO.println s!"FAIL: {r.name}: expected {r.expect}{r.failing?.elim "" (s!" at {·.render}")}, got {got}"
       failed := failed + 1
+  if rows.isEmpty then
+    IO.println "usageAnswer rows: UNKNOWN: the row table is empty, so nothing was decided"
+    return 1
   if failed == 0 then
     IO.println s!"usageAnswer rows: all {rows.size} rows decide as expected"
     return 0
