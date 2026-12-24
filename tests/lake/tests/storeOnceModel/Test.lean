@@ -38,6 +38,12 @@ finds a cycle as two steps, its search and its report, and lets another fetch's 
 end and a job end between them (`splitCheckMoves`). The recheck in `revalidate` then reads what they changed, and the
 report's verdict is checked on the state that it reports on.
 
+A fetch check's `countsBy` marks each cell it walked and found not counting (`CellRow.dead`), and a later walk in the
+same epoch reads a marked cell as not counting; a hold's raise clears every mark. A fetch check that finds the counter
+at zero holds the lock without closing the gate, so an admitted hold's commit takes two steps, its holder lists and its
+raise (`holdFirst`), and that check can run between them. Property 7 checks the marks' assumption at every state: no
+holder that counts lists a marked cell, outside an admitted hold's commit.
+
 The default size bound keeps the CI test below five minutes; `STORE_ONCE_MODEL_FULL=1` preserves
 the whole two-key universe and adds the bounded three-key universe and larger fixed cases.
 `STORE_ONCE_MODEL_TRACE_SYSTEMS=1` records system indices and elapsed times so a timed-out sample's
@@ -615,6 +621,11 @@ structure CellRow where
   life : Nat := 0
   /-- One more than the `lives` that its hold put its links in; 0 when the hold kept them, its record's work ended. -/
   holdLife : Nat := 0
+  /--
+  `TaskCell.deadIn` equals the present `holdEpoch`: a check's walk found the cell not counting since the last hold's
+  raise, so `countsBy` reads it as not counting without walking its holders. Only a raise clears it.
+  -/
+  dead : Bool := false
   deriving BEq, Hashable, Repr, Inhabited
 
 /--
@@ -748,10 +759,10 @@ def Pending.encode (out : ByteArray) : Pending → ByteArray
     putNat (putPairs (putNat (putNat (putNat out 1) holder) holderRecord) links) (flag keep 1)
 
 def CellRow.encode (out : ByteArray) : CellRow → ByteArray
-  | ⟨key, slot, inputs, inner, phase, hold, holders, mark, published, share, life, holdLife⟩ =>
+  | ⟨key, slot, inputs, inner, phase, hold, holders, mark, published, share, life, holdLife, dead⟩ =>
     putNat out key |> (putNat · slot) |> (putList · inputs) |> (putList · inner) |> (putNat · phase) |>
-      (putNat · hold) |> (putList · holders) |> (putNat · (flag mark 1 + flag published 2 + flag share 4)) |>
-      (putNat · life) |> (putNat · holdLife)
+      (putNat · hold) |> (putList · holders) |>
+      (putNat · (flag mark 1 + flag published 2 + flag share 4 + flag dead 8)) |> (putNat · life) |> (putNat · holdLife)
 
 /--
 A state's fingerprint in eight bytes, then the fields that `BEq State` compares as nibble codes, two to a
@@ -992,7 +1003,7 @@ def CellRow.decode (b : ByteArray) : StateM Nat CellRow := do
   let life ← readCode b
   let holdLife ← readCode b
   return ⟨key, slot, inputs, inner, phase, hold, holders, bitSet flags 1, bitSet flags 2, bitSet flags 4, life,
-    holdLife⟩
+    holdLife, bitSet flags 8⟩
 
 /--
 The fields a key encodes, read in `State.memoKey`'s order; `none` when nibbles are left over other than an
@@ -1239,6 +1250,10 @@ structure Impl where
   rehashLosesKey : Bool := false
   /-- A split check's recheck in `revalidate` reads what its search read, so that it finds every witness present. -/
   noSecondRead : Bool := false
+  /-- `holdAdmitted` raises the epoch before it lists the holder on the held cells. -/
+  epochFirst : Bool := false
+  /-- Property 7 also holds inside an admitted hold's commit, between its two writes. -/
+  strictEpoch : Bool := false
   /-- `none` checks every property; a control checks the one it must fail. -/
   propertyOnly : Option Nat := none
   deriving Repr
@@ -1307,14 +1322,17 @@ def controls : Array (Impl × String × List Nat) := #[
   ({name := "noKeptTrigger", noKeptTrigger := true}, "keptLinkHold2", [3]),
   ({name := "noLifeEndTrigger", noLifeEndTrigger := true}, "keptLinkHold2", [3]),
   ({name := "rehashLosesKey", rehashLosesKey := true}, "differentKeys", [5]),
-  ({name := "noSecondRead", noSecondRead := true}, "joinerEndsSplit", [3])]
+  ({name := "noSecondRead", noSecondRead := true}, "joinerEndsSplit", [3]),
+  ({name := "epochBeforeHolderLists", epochFirst := true}, "epochHold", [7, 3])]
 
 /--
-Controls that run for their outcome only, since no system can fail them: an inner job published after its leave
-shows only through a job's closure, and no system's records carry job tokens.
+Controls that run for their outcome only. No system can fail the first: an inner job published after its leave
+shows only through a job's closure, and no system's records carry job tokens. The second shows the head's own window:
+a cell marked before an admitted hold lists its holder reads as not counting until that hold's raise.
 -/
 def contextControls : Array (Impl × String) :=
-  #[({name := "publishAfterLeave", publishAfterLeave := true}, "holdMark")]
+  #[({name := "publishAfterLeave", publishAfterLeave := true}, "holdMark"),
+    ({name := "epochInsideCommit", strictEpoch := true}, "epochHold")]
 
 partial def stackValues (base code : Nat) : List Nat :=
   if code == 0 then [] else (code % base - 1) :: stackValues base (code / base)
@@ -1360,11 +1378,28 @@ partial def holdClosure (pairs : Array (Nat × Nat)) (live : Array Bool) : Array
   let next := pairs.foldl (fun l (h, c) => if l[h]! && !l[c]! then l.set! c true else l) live
   if next == live then live else holdClosure pairs next
 
-/-- `TaskCell.countsBy`: a cell counts while its task runs or a cell that counts holds it, by the holder lists. -/
+/-- The holder lists as pairs (holder, held), without the pairs into a cell marked `dead` when `memo`. -/
+def holderPairs (s : State) (memo : Bool) : Array (Nat × Nat) :=
+  (Array.range s.cells.size).foldl (init := (#[] : Array (Nat × Nat))) fun ps i =>
+    if memo && s.cells[i]!.dead then ps else s.cells[i]!.holders.foldl (fun ps h => ps.push (h, i)) ps
+
+/-- The hold rule on the holder lists alone, as if no walk had marked a cell. -/
+def listCounts (s : State) : Array Bool :=
+  holdClosure (holderPairs s false) (s.cells.map fun c => cellStarted s c && !cellDone s c)
+
+/--
+`TaskCell.countsBy`: a cell counts while its task runs or a cell that counts holds it, by the holder lists. A cell
+marked `dead` does not count, and no walk passes it to the cells above.
+-/
 def cellCounts (s : State) : Array Bool :=
-  let pairs := (Array.range s.cells.size).foldl (init := (#[] : Array (Nat × Nat))) fun ps i =>
-    s.cells[i]!.holders.foldl (fun ps h => ps.push (h, i)) ps
-  holdClosure pairs (s.cells.map fun c => cellStarted s c && !cellDone s c)
+  holdClosure (holderPairs s true) (s.cells.map fun c => cellStarted s c && !cellDone s c)
+
+/-- The cells that `countsLoop` walks from `todo` up the holder lists, each once; a marked cell stops the walk. -/
+partial def walkedCells (s : State) (seen : List Nat) : List Nat → List Nat
+  | [] => seen
+  | i :: rest =>
+    if seen.contains i || s.cells[i]!.dead then walkedCells s seen rest
+    else walkedCells s (i :: seen) (s.cells[i]!.holders ++ rest)
 
 /--
 The oracle's task liveness: a cell's own work runs or a live cell holds it by a hold row. It reads no holder
@@ -2220,6 +2255,21 @@ def markDue (impl : Impl) (s : State) (id : Nat) : State :=
 def setCell (s : State) (i : Nat) (c : CellRow) : State :=
   {s with cells := s.cells.set! i c}
 
+/-- A hold's raise of `holdEpoch`: every mark that a walk left goes stale. -/
+def raiseEpoch (s : State) : State :=
+  {s with cells := s.cells.map ({· with dead := false})}
+
+/--
+The cells that a check's `countsBy` calls on the cells `asked` mark: each asked cell that does not count, with every
+cell that its walk passed, none of which counts either.
+-/
+def walkedMarks (s : State) (asked : Array Nat) : List Nat :=
+  let counts := cellCounts s
+  walkedCells s [] (asked.toList.filter fun i => !counts[i]!)
+
+def setDead (s : State) (cells : List Nat) : State :=
+  cells.foldl (init := s) fun s i => setCell s i {s.cells[i]! with dead := true}
+
 /-- `reopen`, the end of every locked step: the gate opens once no join counts. -/
 def reopen (impl : Impl) (s : State) : State :=
   if !impl.noReopen && (impl.reopenEarly || s.counter == 0) then {s with closed := false} else s
@@ -2230,7 +2280,7 @@ def closeGate (impl : Impl) (s : State) : State := applyQueued impl {s with clos
 /-- The settles and holds in their admitted phase, which `State.admitted` must count. -/
 def admittedSteps (s : State) : Nat :=
   s.records.foldl (fun n r => n + if r.fast == 1 then 1 else 0) 0 +
-    s.cells.foldl (fun n c => n + if c.hold == 1 then 1 else 0) 0
+    s.cells.foldl (fun n c => n + if c.hold == 1 || c.hold == 6 then 1 else 0) 0
 
 /--
 Invariant I, where a check can decide and where a closer's transition runs: the gate is closed, no step is
@@ -2251,6 +2301,17 @@ def gateChecks (impl : Impl) (s : State) : Except Violation Unit := do
     broken 0 s!"the gate is {if s.closed then "closed" else "open"} while the lock is free and the counter is {s.counter}"
   unless s.admitted == admittedSteps s do
     broken 0 s!"the gate counts {s.admitted} admitted steps, and {admittedSteps s} are in their admitted phase"
+
+/--
+Property 7 at each state, `TaskCell.deadIn`'s assumption: a cell marked in the present epoch does not count by the
+holder lists. A hold lists its holder before its raise, so only inside an admitted hold's commit can a holder that
+counts list a marked cell, until the raise.
+-/
+def epochChecks (impl : Impl) (s : State) : Except Violation Unit := do
+  if !checking impl 7 || (!impl.strictEpoch && s.cells.any (·.hold == 6)) then return
+  let counts := listCounts s
+  if let some i := (List.range s.cells.size).find? fun i => s.cells[i]!.dead && counts[i]! then
+    broken 7 s!"cell {i} is marked in the present epoch while a holder that counts lists it"
 
 /-- `settleFast`'s queued finish: in the hold family its record's edges go, and the queue takes its `.finish`. -/
 def queueFinish (s : State) (id : Nat) : State :=
@@ -2358,14 +2419,24 @@ def holdLifeNow (s : State) (r : Nat) : Nat :=
   if record.live && actualLive s record then record.lives + 1 else 0
 
 /--
-A hold's commit with its holder lists, its queued `.hold` and its leave, and an inner job's publish, in one step:
-every section that reads the queue, the table or a holder list waits until none is admitted. The epoch's raise is
-part of it, and the model has no `deadIn` for it to make stale.
+An admitted hold's first write (kind 21): the holder in the held cells' holder lists, or under `epochFirst` the raise.
+A fetch check that finds the counter at zero holds the lock without closing the gate, so it can run between the two
+writes; every other section that reads a holder list or a `dead` flag waits until none is admitted.
+-/
+def holdFirst (impl : Impl) (s : State) (i : Nat) (start : Bool) : State :=
+  let held := heldCells s.cells[i]! start
+  let s := if held.isEmpty then s else if impl.epochFirst then raiseEpoch s else consHolder s i held
+  setCell s i {s.cells[i]! with hold := 6}
+
+/--
+An admitted hold's commit (kind 13): its second write, the raise or under `epochFirst` the holder lists, with its
+queued `.hold` and its leave, and an inner job's publish, in one step.
 -/
 def holdCommit (impl : Impl) (s : State) (i : Nat) (start : Bool) : State :=
   let c := s.cells[i]!
   let held := heldCells c start
-  let s := recordHolds (consHolder {s with admitted := s.admitted - 1} i held) i held
+  let s := if held.isEmpty then s else if impl.epochFirst then consHolder s i held else raiseEpoch s
+  let s := recordHolds {s with admitted := s.admitted - 1} i held
   let links := holdLinks s held
   let s := match cellToken? s i, recordOf? s c.key with
     | some token, some r =>
@@ -2553,6 +2624,7 @@ def holdLocked (impl : Impl) (s : State) (i : Nat) (start : Bool) : Except Viola
   let s := if deferApply then applyQueued impl s else s
   let rows := s.holdRows
   let s := recordHolds (consHolder s i held) i held
+  let s := if held.isEmpty then s else raiseEpoch s
   let s := if marked.isEmpty then s else markCells s [i]
   let s := if start then s else setCell s i {s.cells[i]! with published := true}
   let view := s
@@ -2571,10 +2643,10 @@ def holdLocked (impl : Impl) (s : State) (i : Nat) (start : Bool) : Except Viola
 
 /--
 A hold's or an inner job's gate steps: its admission with its read of the held cells' marks and, when one is
-marked, its leave, in one step (kind 12); its commit (kind 13); or, refused, its locked section. The control reads
-the marks in a step of its own before the admission, which decides on that read; another publishes the inner job in
-a step of its own after the commit's leave (kind 19). The oracle judges an admitted commit as a hold that checks
-nothing.
+marked, its leave, in one step (kind 12); its commit's first write (kind 21) and the rest of its commit (kind 13); or,
+refused, its locked section. The control reads the marks in a step of its own before the admission, which decides on
+that read; another publishes the inner job in a step of its own after the commit's leave (kind 19). The oracle judges
+an admitted commit as a hold that checks nothing.
 -/
 def holdStep (impl : Impl) (s : State) (i : Nat) (start : Bool) : Except Violation (Option Move) := do
   let c := s.cells[i]!
@@ -2588,7 +2660,8 @@ def holdStep (impl : Impl) (s : State) (i : Nat) (start : Bool) : Except Violati
   | 3 | 4 =>
     return good impl i 12 .read <| if s.closed || c.hold == 4 then setCell s i {c with hold := 2}
       else {setCell s i {c with hold := 1} with admitted := s.admitted + 1}
-  | 1 =>
+  | 1 => return good impl i 21 .read (holdFirst impl s i start)
+  | 6 =>
     let after := holdCommit impl s i start
     let (expected, steps) := oracleHold {after with holdRows := s.holdRows} after
     checkVerdict impl after (.hold steps) expected none
@@ -2769,9 +2842,60 @@ def fetchVisits (impl : Impl) (s : State) (source : Nat) (target : Target Nat Na
     R.snapTokens (viaId R.joinLife) (viaId R.token) source target R.holdersByLife
   (Id.run ((search.run (makeTable impl s)).run #[])).2
 
+/-- The cell that a `.task` token names once it is registered: a cell with no request, or a continuation's. -/
+def tokenCell? (s : State) (id : Nat) : Option Nat := do
+  let i ← (if id ≥ cellBase then pure (id - cellBase)
+    else if id < 2 then none else contCell? s ((id - (2 + id % 2)) / 2) (2 + id % 2))
+  guard (cellStarted s (← s.cells[i]?))
+  return i
+
+/-- The cell of a continuation task's join, whose `joinLife` reads that cell's `countsBy`. -/
+def joinCell? (s : State) (id : Nat) : Option Nat := do
+  let j ← s.joins[id]?
+  let q ← s.requests[j.request]?
+  guard (q.owner != 0 && q.kind >= 2)
+  let i ← contCell? s (q.owner - 1) q.kind
+  guard (cellStarted s (← s.cells[i]?))
+  return i
+
+/--
+The cells whose `countsBy` a fetch check's `readEdges` reads for record `r`: each task edge that it does not skip as
+another fetch's pending edge, once the record is in a life and its creation published or failed.
+-/
+def edgeAsks (s : State) (r : Nat) : List Nat :=
+  match s.records[r]? with
+  | none => []
+  | some record =>
+    if !record.live || !(record.stage == .success || record.stage == .failure) then [] else
+      s.edges.toList.filterMap fun e => do
+        guard (e.source == r && e.present && e.mark == 0 && e.kind >= 2)
+        let i ← contCell? s r e.kind
+        guard (cellStarted s (← s.cells[i]?))
+        return i
+
+/--
+The cells whose `countsBy` a fetch check's readers read, from a second run of the same check with readers that note
+them: its edges', tokens' and task joins' cells.
+-/
+def fetchAsks (impl : Impl) (s : State) (source : Nat) (target : Target Nat Nat) : Array Nat :=
+  let R := modelReaders impl s (fetch := !impl.countPending)
+  let edges (r : Nat) : StateT ModelTable (StateM (Array Nat)) (List (Target Nat Nat × Option Nat)) := do
+    modifyThe (Array Nat) (· ++ (edgeAsks s r).toArray)
+    return (R.edges r).run
+  let token (id : Nat) : StateT ModelTable (StateM (Array Nat)) (Option TokenView) := do
+    if let some i := tokenCell? s id then modifyThe (Array Nat) (·.push i)
+    return (R.token id).run
+  let joinLife (id : Nat) : StateT ModelTable (StateM (Array Nat)) JoinLife := do
+    if let some i := joinCell? s id then modifyThe (Array Nat) (·.push i)
+    return (R.joinLife id).run
+  let search := checkFetchM edges (viaId R.ended) (viaId R.jobEnded) (viaId R.snapEnded) snapIdentity
+    R.snapTokens joinLife token source target R.holdersByLife
+  (Id.run ((search.run (makeTable impl s)).run #[])).2
+
 /--
 A fetch's locked `check`. It skips other fetches' marked edges, reads its own, and flags the pending
-ones it read; a cycle it finds removes the request's edge in the same step, else the edge is cleared.
+ones it read; a cycle it finds removes the request's edge in the same step, else the edge is cleared. Each
+`countsBy` that it reads marks the cells it walked when it finds them not counting (`walkedMarks`).
 With `searched?`, the state of a split check's search, it is that check's report (`splitCheckMoves`).
 -/
 def fetchCheck (impl : Impl) (s : State) (id : Nat) (q : RequestRow) (emit : State → Option Move)
@@ -2785,6 +2909,8 @@ def fetchCheck (impl : Impl) (s : State) (id : Nat) (q : RequestRow) (emit : Sta
     | none => fetchVisits impl view (q.owner - 1) target
     | some before =>
       (splitReads before R (q.owner - 1) target (!impl.noSecondRead) (makeTable impl s)).2.reported.toArray
+  let marks := walkedMarks view (fetchAsks impl view (q.owner - 1) target)
+  let emit := fun s => emit (setDead s marks)
   let (s, u, t) := s.apply "checkFetch" (makeTable impl s) encodeCycle
     (nameKeysIn (Option.map (nameKeys impl s)) (R.checkFetchAfter before? (q.owner - 1) target (!impl.noSecondRead)))
   let verdictView := fetchView s q
@@ -3258,6 +3384,7 @@ def splitCheckMoves (sys : System) (impl : Impl) (s : State) (id : Nat) : Except
 
 def movesOf (sys : System) (impl : Impl) (s : State) : Except Violation (Array Move) := do
   gateChecks impl s
+  epochChecks impl s
   let mut moves : Array Move := #[]
   for q in [0:s.requests.size] do
     let pc := s.requests[q]!.pc
@@ -4450,7 +4577,16 @@ def fixed : Array System := #[
   -- holds D (`replayCases`).
   {name := "holdOwnEdgeKey2Full", programs := #[#[], #[], #[.fetch 1]],
     continuations := #[#[.fetch 2], #[.fetch 0], #[]], roots := #[0, 1, 1, 2],
-    cells := #[{key := 1, slot := 2}, {key := 2, inputs := [0]}], prune := false}]
+    cells := #[{key := 1, slot := 2}, {key := 2, inputs := [0]}], prune := false},
+  -- `epochHold`: key 1's detached task D fetches key 0, which it creates, and ends, and G, a task of key 1, holds D
+  -- through the gate. D is in no job's closure, so once key 1's creation published, D's edge counts only while D runs
+  -- or G holds it. Key 2's creation fetches key 1 while the second root request's join on key 1 counts, so its check
+  -- takes the lock after that join ended without closing the gate and can run between G's two writes, where it reads
+  -- D. Key 0's continuation then joins key 2, and the cycle that later checks must meet passes key 2's edge to key 1
+  -- and D's edge to key 0.
+  {name := "epochHold", programs := #[#[], #[.spawnDetached], #[.fetch 1]],
+    continuations := #[#[.fetch 2], #[], #[]], detached := #[#[], #[.fetch 0], #[]], roots := #[1, 1, 2],
+    cells := #[{key := 1, slot := 3}, {key := 1, inputs := [0]}], prune := false}]
 
 def programs (keys : Nat) : Array (Array Op) := Id.run do
   let ordinary := (Array.range keys).flatMap fun k => #[Op.fetch k, Op.await k]
@@ -5411,7 +5547,7 @@ def fullOnly : List String :=
     "splitJoinCut", "doubleFinish", "mutualBesideJoin", "holdMark", "holdRevive", "holdRelive", "holdKey",
     "crossKeyLease", "holdOtherRevive", "holdReadMark", "holdDrainMark", "holdMarkKey0", "keptLinkHold2", "holdOwnEdge",
     "holdOwnEdgeKey0", "holdOwnEdgeKey2", "holdOwnEdgeInner", "holdOwnEdgeDetached", "holdOwnEdgeCreated",
-    "holdOwnEdgeRevive"]
+    "holdOwnEdgeRevive", "epochHold"]
 
 /--
 Fixed systems that no tier searches: they run alone, named by `STORE_ONCE_MODEL_SYSTEMS`. No shard holds
@@ -5725,11 +5861,11 @@ def replayCases : List ReplayCase := [
      {control := "noLifeEndTrigger", property := 3, message := "a closing join or fetch missed its live join cycle"}],
    schedule := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (0, 1, .creating), (0, 1, .creating),
      (0, 1, .creating), (3, 0, .read), (1, 1, .creating), (6, 0, .read), (1, 11, .read), (1, 12, .read),
-     (1, 13, .read), (1, 15, .read), (2, 11, .read), (2, 12, .read), (3, 0, .miss), (2, 13, .read), (3, 0, .drain),
-     (3, 0, .joinCons), (3, 0, .joinScan), (6, 0, .edge), (6, 0, .counter), (1, 1, .creating), (3, 0, .promise),
-     (0, 2, .read), (0, 2, .done), (0, 4, .read), (0, 5, .read), (1, 1, .creating), (1, 17, .read), (1, 18, .read),
-     (6, 0, .check), (0, 6, .read), (0, 8, .read), (1, 2, .read), (1, 2, .done), (2, 15, .read), (2, 16, .read),
-     (3, 11, .read), (3, 12, .read)]},
+     (1, 21, .read), (1, 13, .read), (1, 15, .read), (2, 11, .read), (2, 12, .read), (3, 0, .miss), (2, 21, .read),
+     (2, 13, .read), (3, 0, .drain), (3, 0, .joinCons), (3, 0, .joinScan), (6, 0, .edge), (6, 0, .counter),
+     (1, 1, .creating), (3, 0, .promise), (0, 2, .read), (0, 2, .done), (0, 4, .read), (0, 5, .read), (1, 1, .creating),
+     (1, 17, .read), (1, 18, .read), (6, 0, .check), (0, 6, .read), (0, 8, .read), (1, 2, .read), (1, 2, .done),
+     (2, 15, .read), (2, 16, .read), (3, 11, .read), (3, 12, .read)]},
   {system := "holdOwnEdgeKey2Full", cycleAt := some 1,
    schedule := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read), (2, 0, .miss),
      (2, 0, .drain), (2, 0, .joinScan), (3, 0, .read), (3, 0, .miss), (0, 1, .creating), (0, 1, .creating),
@@ -5958,7 +6094,7 @@ def main : IO Unit := do
     IO.println s!"differential: writes per setter (hold sequences+model): {String.intercalate " " counts}"
     if let some i := (List.range setters.size).find? (writes.getD · 0 == 0) then
       throw <| IO.userError s!"differential: no sequence calls {setters[i]!}, so its cells are never compared"
-    let summary := s!"properties=1,2,3,4,5,6 systems={totals.systems} states={totals.states} transitions={totals.transitions} interleavings={totals.paths} elapsedMs={(← IO.monoMsNow) - start} peakKiB={← peakKiB} tasks={tasks} differential={totals.compared} differentialMs={totals.comparedNs / 1000000}" ++
+    let summary := s!"properties=1,2,3,4,5,6,7 systems={totals.systems} states={totals.states} transitions={totals.transitions} interleavings={totals.paths} elapsedMs={(← IO.monoMsNow) - start} peakKiB={← peakKiB} tasks={tasks} differential={totals.compared} differentialMs={totals.comparedNs / 1000000}" ++
       (if totals.bounded.isEmpty then "" else s!" bounded: {String.intercalate "; " totals.bounded.toList}")
     IO.println (if replayMismatches.isEmpty then s!"PASS {summary}" else s!"FAIL replays={replayMismatches.length} {summary}")
     failReplays replayMismatches
