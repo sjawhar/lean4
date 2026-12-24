@@ -59,7 +59,10 @@ xd_attr_join_obs=T.B
 
 # A `machinery` use of A beside the declaration use: A's `aOther` changes, and B compiles on A's whole
 # `moduleDigest`, never on `decl` alone.
-xd_machinery_s0() { xd_files "$xd_use"$'\nrun_cmd Lean.recordExtraModUse `T.A false'; }
+xd_machinery_s0() {
+  xd_files "$xd_use"
+  uf_w T/B.lean 'import T.A' 'import Lean.Elab.Command' "$xd_use" 'run_cmd Lean.recordExtraModUse `T.A false'
+}
 xd_machinery_s1() { xd_a '' '' 2; }
 xd_machinery_check() { uf_expect T.B compile question '^extra T\.A$'; }
 
