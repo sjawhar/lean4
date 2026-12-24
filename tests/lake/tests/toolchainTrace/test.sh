@@ -8,13 +8,16 @@
 # - a toolchain file read by compile-time code (`Lake.ModuleReads.checks`, made on the trace route by
 #   `ModuleReads.trace?`): when the file it read changes, the module that read it builds again, and the one that
 #   imports only the compiler's modules does not;
-# - the native compiler and linker (`ToolchainTraces.nativeCompile`, `nativeLink`, and `Lake.addLinkerTrace`): the copy
-#   bundles a C compiler and a linker, as a release does (`bin/clang`, `bin/ld.lld`; here scripts that run this
-#   machine's `cc`, which looks for the programs it runs beside itself as Clang does, and `ld.lld`), and the library
-#   Tn is precompiled and linked with `-fuse-ld=lld`. Only `bin/clang` replaced (other bytes, the same path and
-#   behaviour): Tn.A's object compiles and its module library links again. Only `bin/ld.lld` replaced likewise: the
-#   library links again. Only `include/lean/lean.h` changed: the object compiles again. A C compiler outside the
-#   toolchain (`LEAN_CC`) whose `ld.lld` beside it is replaced: the library links again.
+# - the native compiler and linker (`ToolchainTraces.nativeCompile`, `nativeLink`, `Lake.addCcTrace` and
+#   `Lake.addLinkerTrace`): the copy bundles a C compiler and a linker, as a release does (`bin/clang`, `bin/ld.lld`; here
+#   scripts that run this machine's `cc`, which looks for the programs it runs beside itself as Clang does, and
+#   `ld.lld`), and the library Tn is precompiled and linked with `-fuse-ld=lld`. Only `bin/clang` replaced (other bytes,
+#   the same path and behaviour): Tn.A's object compiles and its module library links again. Only `bin/ld.lld` replaced
+#   likewise: the library links again. Only `include/lean/lean.h` changed: the object compiles again. A C compiler
+#   outside the toolchain (`LEAN_CC`) whose `ld.lld` beside it is replaced: the library links again;
+# - the linker that a GCC specs file selects (`-specs=` with `*linker:`, which the driver's `-###` output applies): the
+#   library Ts links with this machine's `gcc` and a specs file whose linker is a script L that runs `collect2`. Only L
+#   replaced: the library links again;
 # A build with nothing changed builds nothing (the control).
 source ../common.sh
 
@@ -91,6 +94,8 @@ driver() {
   printf '#!/bin/sh\n# %s\necho "$*" >> "%s/%s.cc.log"\nexec "%s" -B"${0%%/*}/" "$@"\n' \
     "$2" "$LOGS" "$(basename "$1")" "$CC"
 }
+# compiled LOG: a driver's log holds a compile (`-c`) that is no probe of its identity (`-###`)
+compiled() { grep -qP -- '^(?!.*-###)(.* )?-c( |$)' "$1"; }
 # linker DIR VERSION: the text of an `ld.lld` in DIR, which logs that it ran and runs this machine's `ld.lld`
 linker() {
   printf '#!/bin/sh\n# %s\necho run >> "%s/%s.ld.log"\nexec "%s" "$@"\n' "$2" "$LOGS" "$(basename "$1")" "$LLD"
@@ -110,7 +115,7 @@ nbuild native1
 match_pat 'Built Tn\.A:c\.o' native1.out
 match_pat 'Built Tn\.A:dynlib' native1.out
 # The bundled compiler compiled the object, and the bundled linker linked the library
-test_cmd grep -qE -- '(^| )-c( |$)' "$LOGS/bin.cc.log"
+test_cmd compiled "$LOGS/bin.cc.log"
 test_exp -s "$LOGS/bin.ld.log"
 nbuild native2
 no_match_pat 'Built Tn\.' native2.out
@@ -143,3 +148,31 @@ no_match_pat 'Built Tn\.' custom2.out
 linker "$CDRV" two > "$CDRV/ld.lld"
 nbuild customld LEAN_CC="$CDRV/cc"
 match_pat 'Built Tn\.A:dynlib' customld.out
+
+# The linker that a specs file selects: L, a script that logs that it ran and runs `gcc`'s `collect2`
+COLLECT2=$("$CC" -print-prog-name=collect2)
+[ -x "$COLLECT2" ] || { echo "FAILURE: UNKNOWN: '$CC' names no collect2 ('$COLLECT2')"; exit 1; }
+SPECS=$LOGS/specs; mkdir -p "$SPECS"
+specld() {
+  printf '#!/bin/sh\n# %s\necho run >> "%s/specld.log"\nexec "%s" "$@"\n' "$1" "$LOGS" "$COLLECT2" > "$SPECS/L"
+  chmod +x "$SPECS/L"
+}
+specld one
+printf '*linker:\n%s\n\n' "$SPECS/L" > "$SPECS/linker.specs"
+cd "$TEST_DIR"
+mkdir -p work/sws/Ts
+printf 'name = "ts"\n\n[[lean_lib]]\nname = "Ts"\nglobs = ["Ts.+"]\nprecompileModules = true\n' > work/sws/lakefile.toml
+printf 'moreLinkArgs = ["-specs=%s"]\n' "$SPECS/linker.specs" >> work/sws/lakefile.toml
+printf 'def Ts.a : Nat := 1\n' > work/sws/Ts/A.lean
+printf 'import Ts.A\n\ndef Ts.b : Nat := Ts.a + 1\n' > work/sws/Ts/B.lean
+cd work/sws
+# spbuild NAME: builds Ts with the copy's Lake and this machine's `gcc`, its output in NAME.out
+spbuild() { env LEAN_CC="$CC" "$TC/bin/lake" build -v Ts > "$1.out" 2>&1; cat "$1.out"; }
+spbuild specs1
+match_pat 'Built Ts\.A:dynlib' specs1.out
+test_exp -s "$LOGS/specld.log"
+spbuild specs2
+no_match_pat 'Built Ts\.' specs2.out
+specld two
+spbuild specsld
+match_pat 'Built Ts\.A:dynlib' specsld.out
