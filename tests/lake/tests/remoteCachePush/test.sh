@@ -194,10 +194,15 @@ case_push_tree_changed() {
 case_push_mismatch() {
   # An artifact changed through its hard link after the build is not uploaded:
   # its entry is dropped and recorded, the artifact is quarantined, and the push
-  # succeeds. A local build then compiles the target again.
+  # succeeds. A local build then has no cached outputs to restore: it keeps the
+  # module from the usage store, whose blobs are copies the hard link does not
+  # reach (task 1.16: the store is in the cache root, so a removed `.lake/build`
+  # keeps it), through a decision that restores the bytes the build wrote; with
+  # the store's cutoff disabled, it compiles the target again.
   push_fresh
   build_a
   BASIC_INPUT="$(push_check inputs "$PUSH_QUEUE" Push.Basic)"
+  test_cmd cp "$PUSH_A/.lake/build/lib/lean/Push/Basic.olean" "$WORK_DIR/mismatch-built.olean"
   test_cmd push_check flip "$PUSH_A/.lake/build/lib/lean/Push/Basic.olean"
   on_a test_out 'changed after the build' cache push
   test_cmd_eq 0 queued
@@ -206,6 +211,14 @@ case_push_mismatch() {
   match_text "\"inputHash\":\"$BASIC_INPUT\"" "$PUSH_DROPPED"
   test_exp ! -e "$STORE_DIR/a0/$PUSH_SCOPE/in/$BASIC_INPUT.json"
   test_cmd_eq 1 count_files "$PUSH_CACHE/quarantine"
+  test_cmd rm -rf "$PUSH_A/.lake/build"
+  rm -f "$WORK_DIR/mismatch.dec"
+  LAKE_CACHE_DIR="$PUSH_CACHE" LAKE_USAGE_DECISIONS="$WORK_DIR/mismatch.dec" \
+    test_not_out 'Built Push.Basic' -v --dir "$PUSH_A" build $PUSH_TARGETS
+  test_cmd_eq keep usage_decision "$WORK_DIR/mismatch.dec" Push.Basic verdict
+  test_cmd cmp "$WORK_DIR/mismatch-built.olean" "$PUSH_A/.lake/build/lib/lean/Push/Basic.olean"
+  # The store's cutoff disabled: nothing restores it, and the build compiles it
+  LAKE_CACHE_DIR="$PUSH_CACHE" usage_cutoff_off "$PUSH_A"
   test_cmd rm -rf "$PUSH_A/.lake/build"
   LAKE_CACHE_DIR="$PUSH_CACHE" test_out 'Built Push.Basic' --dir "$PUSH_A" build $PUSH_TARGETS
 }

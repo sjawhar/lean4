@@ -581,10 +581,14 @@ usage_undecided() {
   if grep -qF "\"module\":\"$2\"" "$1"; then usage_decision_show "$1" "$2"; return 1; fi
 }
 
-# usage_store [ROOT]: the usage store (`usage/v1`) that a build of the workspace ROOT (default `.`) uses: in
-# `LAKE_CACHE_DIR` when it is set and not empty, else in the workspace's `.lake/cache`.
+# usage_store [ROOT]: the usage store (`usage/v1`) that a build of the workspace ROOT (default `.`) uses, in the cache
+# root every toolchain shares (`Lake.usageStoreCache`): `LAKE_CACHE_DIR` when it is set and not empty; when it is unset,
+# `$XDG_CACHE_HOME/lake` or `~/.cache/lake`; when it is set but empty (or no home is known), the workspace's
+# `.lake/cache`.
 usage_store() {
   if [ -n "${LAKE_CACHE_DIR:-}" ]; then printf '%s/usage/v1\n' "$LAKE_CACHE_DIR"
+  elif [ -z "${LAKE_CACHE_DIR+set}" ] && [ -n "${XDG_CACHE_HOME:-}" ]; then printf '%s/lake/usage/v1\n' "$XDG_CACHE_HOME"
+  elif [ -z "${LAKE_CACHE_DIR+set}" ] && [ -n "${HOME:-}" ]; then printf '%s/.cache/lake/usage/v1\n' "$HOME"
   else printf '%s/.lake/cache/usage/v1\n' "${1:-.}"; fi
 }
 
