@@ -2858,9 +2858,8 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
     logVerbose s!"{mod.name}: no store entry: {reason.render}"
     return
   | .ok check =>
-    unless check.ok do
+    if let some (q, recorded, computed) := check.misses[0]? then
       if let some record := check.record? spec then appendDecision record
-      let (q, recorded, computed) := check.misses[0]!
       logWarning s!"{mod.name}: its compile recorded {recorded.text} for {q.render}, where its closure's records \
         give {computed.text}; it gets no store entry ({check.misses.size} of {check.checked} answers differ)"
       return
