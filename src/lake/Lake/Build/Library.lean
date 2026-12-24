@@ -49,6 +49,10 @@ partial def LeanLib.recCollectLocalModules
     discard <| (← self.extraDep.fetch).wait
   let mut col : ModuleCollection := {}
   let roots ← self.getModuleArray
+  let roots := if roots.size < 2 || (← getLakeEnv).remoteExec?.isNone then roots else
+    -- Compare module components, not their rendered paths, so a prefix precedes its descendants.
+    (roots.map fun mod => (mod.name.components, mod)).qsort
+      (fun a b => a.1.lex b.1 Name.lt) |>.map Prod.snd
   -- `go` awaits each module's `imports` job before it walks the module's imports. Fetched first (here, and in `go`
   -- for each module's imports), the sources are read side by side instead of one after another.
   for mod in roots do discard mod.imports.fetch
