@@ -599,7 +599,7 @@ def runFrontend
         (← usageRefusedNames).map (`refusedDescriptor ++ ·)).qsort Name.quickLt |>.eraseReps
       if let (some path, some identity) := (qtraceFileName?, qtraceIdentity?) then
         ModuleUsage.writeTrace env snapshot (cmdRecords.map ModuleUsage.commandInfoOf) {
-          identity, githash := Lean.githash, runtimeDigest? := none, incrLoaded := incrLoadFileName?.isSome
+          identity, githash := s!"{Lean.githash}+{← IO.monoNanosNow}", runtimeDigest? := none, incrLoaded := incrLoadFileName?.isSome
           serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
           cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames } path
       if let (some path, some c) := (qcontribFileName?, contrib?) then
