@@ -16,11 +16,17 @@ fail() {
   fails=$((fails + 1))
 }
 
-# step N: `./demo.sh N` with its decisions in `work/stepN.dec` and its output in `work/stepN.out`; fails as it does.
+# step N: `./demo.sh N` with its decisions in `work/stepN.dec` and its output in `work/stepN.out`; fails as it does, and
+# a step that has not finished after 5 minutes fails as one (a demo step takes seconds; a hang is a defect to see)
 step() {
   local rc=0
-  (cd "$demo" && LAKE_USAGE_DECISIONS="$here/work/step$1.dec" ./demo.sh "$1") > "work/step$1.out" 2>&1 || rc=$?
+  (cd "$demo" && LAKE_USAGE_DECISIONS="$here/work/step$1.dec" timeout -k 30 300 ./demo.sh "$1") > "work/step$1.out" 2>&1 \
+    || rc=$?
   cat "work/step$1.out"
+  if [ $rc = 124 ] || [ $rc = 137 ]; then
+    fail "demo.sh $1 did not finish in 5 minutes; the last lines of its build log:"
+    tail -n 60 "$demo/work/step$1.log" 2>/dev/null || echo "(no build log)"
+  fi
   if [ $rc != 0 ]; then fail "demo.sh $1 exits $rc"; fi
 }
 # expect STEP MODULE FIELD VALUE: a field of MODULE's last decision record in step STEP.
@@ -56,10 +62,16 @@ echo "step 1: Demo.C's entry $c1"
 step 2
 compiles 2 no-entry Demo.N Demo.A
 kept 2 Demo.B Demo.C
+# Index cost guard: Demo.C's keep is the first decision of the build over a plain file's (private) views of the
+# 668-module toolchain closure, so its answer time (`answerNs`) holds that index's construction. The build's shared
+# maps once copied whole on each update: a minute for the exported views, past five minutes for the private ones.
+ans=$(usage_decision "$here/work/step2.dec" Demo.C answerNs) || :
+if [[ $ans =~ ^[0-9]+$ ]] && [ "$ans" -lt 20000000000 ]; then echo "EXPECT ok: step 2: Demo.C answerNs=$ans (< 20 s)"
+else fail "step 2: Demo.C answerNs is '$ans', not under 20 s"; fi
 
 step 3
 compiles 3 question Demo.C
-expect 3 Demo.C question 'resolve Demo.helper'
+expect 3 Demo.C question 'resolve Demo.helper @privateConst'
 expect 3 Demo.C old absent
 expect 3 Demo.C new 'Demo.N (def)'
 expect 3 Demo.C provider Demo.N
@@ -78,13 +90,29 @@ kept 5 Demo.C
 expect 5 Demo.C entry "$c1"
 same_reason 5
 
+# Every output part under the build directory, by inode, modification time (ns) and size: an audit must leave the
+# outputs it audits untouched (it compiles into a scratch directory)
+parts_stat() {
+  (cd "$demo/work/demo/.lake/build" && find . -type f \( -name '*.olean' -o -name '*.olean.server' \
+    -o -name '*.olean.private' -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' -o -name '*.c' \) \
+    -printf '%i %T@ %s %p\n' | LC_ALL=C sort)
+}
+before6=$(parts_stat)
 step 6
 audit=$(cd "$demo/work/demo" && LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false "$LAKE" usage audit sample --n 3 --json) || \
   fail "step 6: audit --json exits non-zero: $audit"
 echo "audit: $audit"
-if ! printf '%s' "$audit" | python3 -c 'import json, sys; a = json.load(sys.stdin); sys.exit(0 if a["sampled"] and a["differ"] == [] else 1)'; then
+if ! printf '%s' "$audit" | python3 -c 'import json, sys; a = json.load(sys.stdin); sys.exit(0 if a["sampled"] > 0 and a["differ"] == 0 else 1)'; then
   fail "step 6: the audit sampled nothing or found a difference"
 fi
+after6=$(parts_stat)
+if [ -z "$before6" ]; then fail "step 6: UNKNOWN: no output part under .lake/build"
+elif [ "$before6" != "$after6" ]; then
+  fail "step 6: the audit changed parts of the modules it audits:"
+  diff <(printf '%s\n' "$before6") <(printf '%s\n' "$after6") | head -n 20
+else echo "EXPECT ok: step 6: the audit left every output part untouched"; fi
+if grep -qE '^audit: Demo\.(N|A|B): ' work/step6.out; then echo "EXPECT ok: step 6: the audit sampled a module file"
+else fail "step 6: UNKNOWN: the audit sampled no module file, so it cannot show a module file's private, server or IR parts untouched"; fi
 
 step 7
 compiles 7 binding Demo.A Demo.B Demo.C

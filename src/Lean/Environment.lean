@@ -312,11 +312,12 @@ def EnvironmentHeader.moduleIdxs (self : EnvironmentHeader) : Array ModuleIdx :=
 
 /--
 The modules of `modules` for which `importAll` is `true`, in their order; in a non-`module` file, all of them. A read
-records the closure's module list (`noteModuleList`).
+records the `modules` question's `importAll` field (`noteImportAllModules`): its answer is this list, so a module joining
+or leaving without `importAll` does not change it.
 -/
 def EnvironmentHeader.importAllModules (self : EnvironmentHeader) : Array EffectiveImport :=
   -- usage selector: closure
-  noteModuleList self.importAllModulesRaw
+  noteImportAllModules self.importAllModulesRaw
 
 /-- The effective import of module `idx`. A read records a `module` question for it (`noteModuleMember`), whose answer
 is the module's whole effective import in the closure. -/

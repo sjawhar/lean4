@@ -193,6 +193,9 @@ public structure UsageContext where
   toolchain : Std.Mutex (Option (Except String UsageToolchain))
   contribs : Std.Mutex (Lean.NameMap Sha256)
   entries : Std.Mutex (Array Lake.Usage.Entry)
+  /-- The first failure to write the store (its path and why), after which the build writes no entry; reported once, at
+  the build's end (`writeUsageEntries`). A lost entry loses keeps, never soundness. -/
+  storeUnwritable : Std.Mutex (Option String)
 
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where

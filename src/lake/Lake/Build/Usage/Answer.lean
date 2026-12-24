@@ -77,22 +77,30 @@ def ClosureModule.keyFor (cm : ClosureModule) (inServer : Bool) (q : Question) :
 def declarerQuestion (n : Name) : Question :=
   {kind := .const, names := #[n], selector := .loaded, field := .exact}
 
-/-- Adds one record view's items to the index, once per record and view. -/
+/--
+Adds one record view's items to the index, once per record and view, in one update of each shared map. The check that
+the view is not indexed yet and its insertion hold the memo's index lock: without it, two jobs that index one view at
+once both added it (each contributor twice, so an ordered answer and a declarer count changed with the jobs' timing),
+and a job that skipped a view another job was adding answered from a part of it.
+-/
 def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Array (Question × Digest))
     (countDeclarers : Bool) : BaseIO Unit := do
-  let slot := s!"{cm.loaded.sha256.hex}:{key}"
-  if (← m.indexed.get).contains slot then return
-  m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
-    let c : Contributor := {module := cm.name, contrib := cm.loaded.sha256.hex, view := key, digest := d}
-    idx.insert q ((idx.getD q #[]).push c)
-  if countDeclarers then
-    for (q, _) in items do
-      if q.kind == .const && q.field == .exact then
-        let n := q.names[0]!
-        let count := ((← m.declarers.get).getD n 0) + 1
-        m.declarers.modify (·.insert n count)
-        if count ≥ 2 then m.duplicated.modify (·.insert n)
-  m.indexed.modify (·.insert slot)
+  let contrib := cm.loaded.sha256.hex
+  let slot := s!"{contrib}:{key}"
+  m.indexLock.atomically (m := BaseIO) do
+    if (← m.indexed.get).contains slot then return
+    m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
+      let c : Contributor := {module := cm.name, contrib, view := key, digest := d}
+      idx.insert q (((idx.find? q).getD #[]).push c)
+    if countDeclarers then
+      let names := items.filterMap fun (q, _) =>
+        if q.kind == .const && q.field == .exact then q.names[0]? else none
+      let dups ← m.declarers.modifyGet fun ds =>
+        names.foldl (init := (#[], ds)) fun (dups, ds) n =>
+          let count := (ds.find? n).getD 0 + 1
+          (if count ≥ 2 then dups.push n else dups, ds.insert n count)
+      unless dups.isEmpty do m.duplicated.modify fun s => dups.foldl (·.insert ·) s
+    m.indexed.modify (·.insert slot)
 
 /--
 Adds each closure module's record to the build's index, at every view a selector can choose for it here (its loaded
@@ -111,6 +119,17 @@ def Memo.indexClosure (m : Memo) (c : Closure) : BaseIO Unit := do
       (({kind := .inits} : Question).itemKey, d)
     m.indexItems cm (initsKey cm.loadedView cm.irView initRuntime) inits false
 
+/-- The closure's `Answer.outside` digest (C1 R2): its toolchain modules (no `importArts` parts) outside the compiler's
+identity (`isCompilerModule`) that the toolchain's manifest (`exact?`) lists, in import order, each with the exact
+SHA-256 it lists for each of its parts. `checkClosure` refuses a closure with a toolchain module the manifest does not
+list, so no decided closure leaves one out. -/
+public def Closure.outside? (c : Closure) (exact? : String → Option String) : Option Digest :=
+  Lean.ModuleUsage.Answer.outside <| c.modules.filterMap fun cm => do
+    guard (cm.arts?.isNone && !isCompilerModule cm.name)
+    let parts := toolchainPartExts.filterMap fun ext => (exact? (toolchainPartPath cm.name ext)).map (ext, ·)
+    guard !parts.isEmpty
+    return (cm.name, parts)
+
 /-- What answers one decision's questions over one closure. -/
 public structure Answerer where
   closure : Closure
@@ -118,14 +137,18 @@ public structure Answerer where
   githash : String
   memo : Memo
   answers : IO.Ref (Std.HashMap Question Answer)
+  /-- The closure's `Closure.outside?`, which every answer mixes. -/
+  outside? : Option Digest
 
-public def Answerer.ofClosure (c : Closure) (githash : String) (memo : Memo) : BaseIO Answerer := do
+/-- The answerer of closure `c`, whose toolchain's manifest lists the exact SHA-256 `exact?` of each file. -/
+public def Answerer.ofClosure (c : Closure) (githash : String) (memo : Memo) (exact? : String → Option String) :
+    BaseIO Answerer := do
   memo.indexClosure c
-  return {closure := c, githash, memo, answers := ← IO.mkRef {}}
+  return {closure := c, githash, memo, answers := ← IO.mkRef {}, outside? := c.outside? exact?}
 
 /-- The holders of an item under `q` in this closure, each through the view `q`'s selector chooses, in import order. -/
 def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Digest)) := do
-  let some cs := (← a.memo.index.get)[q.itemKey]? | return #[]
+  let some cs := (← a.memo.index.get).find? q.itemKey | return #[]
   let held := cs.filterMap fun c => do
     let i ← a.closure.position[c.module]?
     let cm ← a.closure.modules[i]?
@@ -146,7 +169,7 @@ with its exact digest, declarers in import order. Only names that two indexed re
 declarers. -/
 def Answerer.closureLoads (a : Answerer) : BaseIO Digest := do
   let mut rows := #[]
-  for n in (← a.memo.duplicated.get) do
+  for n in (← a.memo.duplicated.get).fold (·.push ·) #[] do
     for (m, d) in ← a.holders (declarerQuestion n) do
       let some cm := a.closure.find? m | continue
       if (cm.constRow? cm.loadedView n).any (·.kinds &&& 1 != 0) then rows := rows.push (n, m, d)
@@ -182,7 +205,8 @@ def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
       else
         let held ← a.holders q
         pure (Question.combine q held, held[0]?.map (·.1))
-  return {digest, provider?, text := a.text q digest provider?}
+  -- what people read is the answer itself; what is compared is the answer with the closure's `outside` digest mixed in
+  return {digest := Lean.ModuleUsage.Answer.mixOutside digest a.outside?, provider?, text := a.text q digest provider?}
 
 /-- The answer to `q` in this decision's closure, computed once per decision. -/
 public def Answerer.answer (a : Answerer) (q : Question) : BaseIO Answer := do

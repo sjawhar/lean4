@@ -468,6 +468,10 @@ def allowed : List (Name × String) := [
   (`Lean.ModuleUsage.writeTrace, "the trace writer: it returns `IO Unit` and its only output is the `.qtrace` file \
     (Writer.lean:550-553); the trace and its answers stay inside it (traceOf is private), and the frontend calls it \
     after it takes the recorded reads (ReadSnapshot.take, Frontend.lean:587-588)"),
+  (`Lean.ModuleUsage.writeReconstructed, "the toolchain build's readback (C3 step 4, `lean --qcontrib-readback`): it \
+    returns the number of modules it could not read back and its only outputs are their `.qcontrib` files; it reads \
+    the parts it is given from disk (Writer.lean, reconstructedOf), not an environment's import data, and no compile \
+    runs it"),
   -- the toolchain mark (LINUX-2693): the mint, the mark's eliminators, and the helpers that pass their module's mark
   (`Lean.mintToolchainMark, "builds a mark only while the process initializes and no plugin loads, which is the \
     toolchain's own builtin_initialize; any other caller gets none, Environment.lean:1786-1787"),

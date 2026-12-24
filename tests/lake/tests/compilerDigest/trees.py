@@ -96,6 +96,7 @@ def tree(name, **over):
     s = dict(SPEC, **over)
     root = os.path.join(WORK, name)
     shutil.rmtree(root, ignore_errors=True)
+    shutil.rmtree(root + "-src", ignore_errors=True)
     g = s["githash"].encode()
     stamp = MARKER + s["stamp"].encode()
     write(root, "bin/lean", mkelf(["libInit_shared.so", "libleanshared.so", "libc.so.6"], "$ORIGIN/../lib/lean",
@@ -113,7 +114,10 @@ def tree(name, **over):
         write(root, f"lib/lean/{mod}.olean", parts[mod][0])
         write(root, f"lib/lean/{mod}.ir", parts[mod][1])
         write(root, f"lib/lean/{mod}.ilean", b"{}")
-    # The output binding as the record holds it: the parts' SHA-256, 32 bytes each, among the record's other bytes
+        # the module's source, outside the toolchain, in one of the build's `--sources` directories
+        write(root + "-src" + ("/lake" if mod.startswith("Lake/") else ""), f"{mod}.lean", b"module\n")
+    # A record the module's compile wrote before stamping (its parts' SHA-256, 32 bytes each, among its other bytes),
+    # which step 4's read-back replaces
     binding = b"".join(hashlib.sha256(p).digest() for p in parts["Init/Prelude"])
     write(root, "lib/lean/Init/Prelude.qcontrib", b"QCTB" + binding + s["qcontrib"])
     write(root, "lib/lean/Init/Prelude.olean.hash", b"left out")
@@ -125,6 +129,30 @@ def tree(name, **over):
 
 def run(*args):
     return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True)
+
+
+# A stand-in for `lean --qcontrib-readback=LIST` (a synthetic tree has no `lean` to run): for each line
+# MODULE<TAB>SOURCE<TAB>BASE it writes BASE.qcontrib holding the SHA-256 of each part that exists, as the real record's
+# output binding does, after checking that the source exists
+FAKE_LEAN = os.path.join(WORK, "readback-lean")
+FAKE_LEAN_TEXT = f"""#!{sys.executable}
+import hashlib, os, sys
+(arg,) = sys.argv[1:]
+assert arg.startswith("--qcontrib-readback="), arg
+for line in open(arg.split("=", 1)[1]).read().splitlines():
+    mod, src, base = line.split("\\t")
+    assert os.path.isfile(src), src
+    parts = [base + e for e in (".olean", ".olean.server", ".olean.private", ".ir.sig", ".ir") if os.path.exists(base + e)]
+    assert parts, base
+    binding = b"".join(hashlib.sha256(open(p, "rb").read()).digest() for p in parts)
+    open(base + ".qcontrib", "wb").write(b"QCTB" + binding + b"reconstructed " + mod.encode())
+"""
+
+
+def build(root, *extra):
+    src = root + "-src"
+    return run("build", root, "--githash", G1, "--sources", src, "--sources", src + "/lake",
+               "--readback-lean", FAKE_LEAN, *extra)
 
 
 def digest(root, githash):
@@ -152,6 +180,9 @@ def pair(name, same, a, b):
 
 def main():
     os.makedirs(WORK, exist_ok=True)
+    with open(FAKE_LEAN, "w") as f:
+        f.write(FAKE_LEAN_TEXT)
+    os.chmod(FAKE_LEAN, 0o755)
     base = (tree("base"), G1)
     pair("stamp-and-githash-only", True, base, (tree("stamped", stamp=G2, githash=G2), G2))
     pair("control: a header byte outside the stamp", False, base, (tree("hdrbyte", header_byte=b"x"), G1))
@@ -173,11 +204,12 @@ def main():
     pair("control: a core qcontrib and its olean", False, base,
          (tree("qcontribolean", qcontrib=b"QCTB contribution v2", prelude=b"Init.Prelude body v2"), G1))
 
-    # The five-step order on a synthetic tree (no `bin/lean` to run): steps 2 to 5 and step 5's checks
+    # The five-step order on a synthetic tree (a stand-in `lean` reads the records back): steps 2 to 5 and step 5's checks
     root = tree("built")
     before = digest(root, G1)
-    r = run("build", root, "--githash", G1)
-    case("build", r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "; "))
+    r = build(root)
+    case("build", r.returncode == 0 and "read back 3 toolchain modules" in r.stdout,
+         (r.stdout + r.stderr).strip().replace("\n", "; "))
     with open(os.path.join(root, "lib/lean/compiler-digest"), "rb") as f:
         published = f.read()
     case("digest-file", published == (before + "\n").encode(), repr(published[:20]))
@@ -196,25 +228,40 @@ def main():
             data = f.read()
         i = data.find(MARKER)
         case(f"binary-stamped {lib}", i >= 0 and data[i + len(MARKER):i + len(MARKER) + 40] == stamp)
-    with open(os.path.join(root, "lib/lean/Init/Prelude.qcontrib"), "rb") as f:
-        contrib = f.read()
-    bound = []
-    for part in ("lib/lean/Init/Prelude.olean", "lib/lean/Init/Prelude.ir"):
-        with open(os.path.join(root, part), "rb") as f:
-            bound.append(hashlib.sha256(f.read()).digest() in contrib)
-    case("contrib-rebound-to-stamped-parts", bound == [True, True], str(bound))
+    for mod in ("Init/Prelude", "Lean/Elab", "Lake/Foo"):
+        with open(os.path.join(root, f"lib/lean/{mod}.qcontrib"), "rb") as f:
+            contrib = f.read()
+        bound = []
+        for part in (f"lib/lean/{mod}.olean", f"lib/lean/{mod}.ir"):
+            with open(os.path.join(root, part), "rb") as f:
+                bound.append(hashlib.sha256(f.read()).digest() in contrib)
+        case(f"contrib-read-back-from-stamped-parts {mod}",
+             bound == [True, True] and contrib.endswith(b"reconstructed " + mod.replace("/", ".").encode()), str(bound))
     case("digest-unchanged-by-stamping", digest(root, G1) == before)
     r = run("check", root)
     case("check", r.returncode == 0, r.stdout.strip().replace("\n", "; "))
     case("check-recomputes", f"digest {before}" in r.stdout)
-    r = run("build", root, "--githash", G1)
+    r = build(root)
     case("build-again", r.returncode == 0 and "stamped 0 files" in r.stdout, r.stdout.strip().replace("\n", "; "))
+
+    # Control of step 4: a toolchain module with no source fails the build, naming it
+    root = tree("nosource")
+    os.remove(os.path.join(root + "-src", "lake", "Lake", "Foo.lean"))
+    r = build(root)
+    case("control: a toolchain module without a source fails the build",
+         r.returncode != 0 and "have no source" in r.stderr and "lib/lean/Lake/Foo.olean" in r.stderr, r.stderr.strip())
+    # Without --sources no record is written, and the compile-written record left from before stamping no longer binds
+    # its parts, so step 5 refuses it
+    root = tree("nosources")
+    r = run("build", root, "--githash", G1)
+    case("control: a record left unread-back fails step 5",
+         r.returncode != 0 and "missing from their .qcontrib" in r.stderr, r.stderr.strip())
 
     # Controls of `check`: one byte of a core `.qcontrib`, of a core `.olean` body, and the manifest's digest line
     for rel, how in (("lib/lean/Init/Prelude.qcontrib", "qcontrib"), ("lib/lean/Init/Prelude.olean", "olean"),
                      ("lib/lean/compiler-digest.manifest", "manifest")):
         root = tree(f"tamper-{how}")
-        run("build", root, "--githash", G1)
+        build(root)
         path = os.path.join(root, rel)
         with open(path, "rb") as f:
             data = bytearray(f.read())

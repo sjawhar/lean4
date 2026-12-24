@@ -307,14 +307,14 @@ public def identityEnv (env : Array (String × String)) (toolchainRoot : FilePat
     else some (k, v)
 
 /--
-The compile identity (C3): the SHA-256 of the canonical JSON of the module's own inputs, never its imports' contents,
-any path, `LEAN_PATH`, the working directory, the githash or the release name. The `.olean` stamp holds the compiler
-digest, so an `.olean` of another toolchain build with the same compiler loads, and an entry may cross githashes; a
-compile-time read of the githash records `toolchainInfo`. The setup's package is held: it prefixes the native symbols
-of the module's C output.
+The compile identity's fields (C3), as the object whose canonical JSON `compileIdentity` hashes: the module's own
+inputs, never its imports' contents, any path, `LEAN_PATH`, the working directory, the githash or the release name. The
+`.olean` stamp holds the compiler digest, so an `.olean` of another toolchain build with the same compiler loads, and an
+entry may cross githashes; a compile-time read of the githash records `toolchainInfo`. The setup's package is held: it
+prefixes the native symbols of the module's C output.
 -/
-public def compileIdentity (c : CompileSpec) : Sha256 :=
-  let j := Json.mkObj [
+public def identityJson (c : CompileSpec) : Json :=
+  Json.mkObj [
     ("v", Lean.toJson compileVersion),
     ("module", componentsJson c.module),
     ("source", Lean.toJson c.source),
@@ -336,7 +336,10 @@ public def compileIdentity (c : CompileSpec) : Sha256 :=
     ("formats", Json.mkObj [("qtrace", Lean.toJson Lean.ModuleUsage.Trace.version),
       ("qcontrib", Lean.toJson Lean.ModuleUsage.Contrib.version),
       ("entry", Lean.toJson entryVersion), ("store", Lean.toJson storeLayout)])]
-  sha256Bytes (canonicalJson j).toUTF8
+
+/-- The compile identity (C3): the SHA-256 of the canonical JSON of `identityJson`. -/
+public def compileIdentity (c : CompileSpec) : Sha256 :=
+  sha256Bytes (canonicalJson (identityJson c)).toUTF8
 
 /-- The name of an entry: the SHA-256 of its canonical bytes. -/
 public abbrev EntryName := Sha256

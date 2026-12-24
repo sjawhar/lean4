@@ -137,7 +137,8 @@ def runRow (r : Row) : IO (Option String) := IO.FS.withTempDir fun dir => do
   let store0 ← Store.ofDir (dir / "store") dir
   let failure ← IO.mkRef none
   let closure ← Closure.ofSetup spec0.setup (contribSource spec0 store0 failure) spec0.imports spec0.isModule
-  let answerer ← Answerer.ofClosure closure spec0.toolchainGithash store0.memo
+  let exact? := ((← store0.memo.toolchainExact spec0.toolchainRoot).toOption).getD fun _ => none
+  let answerer ← Answerer.ofClosure closure spec0.toolchainGithash store0.memo exact?
   let mut asked := #[]
   for q in r.asked do asked := asked.push (q, (← answerer.answer q).digest)
   let trace : Trace := {
