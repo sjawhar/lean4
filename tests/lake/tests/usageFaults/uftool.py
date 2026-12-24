@@ -148,6 +148,28 @@ def cmd_edit_contrib(contrib, olean, name, new):
     print(f"edited {contrib}: {name} -> {new} at offset {pos}; output binding at {at} intact")
 
 
+def cmd_mask_identity(src, identity, dst):
+    """Writes `src` (a `.qtrace`) to `dst` with the 32 bytes of the compile identity `identity` (64 hex) zeroed; the
+    identity must occur exactly once."""
+    try:
+        data = bytearray(open(src, "rb").read())
+    except OSError as e:
+        unknown(f"cannot read {src}: {e}")
+    try:
+        raw = bytes.fromhex(identity)
+    except ValueError:
+        unknown(f"identity {identity!r} is not hex")
+    if len(raw) != 32:
+        unknown(f"identity {identity!r} is not 32 bytes")
+    n = data.count(raw)
+    if n != 1:
+        unknown(f"{src} holds its identity {n} times, not once")
+    at = data.find(raw)
+    data[at:at + 32] = bytes(32)
+    open(dst, "wb").write(data)
+    print(f"{src}: identity at offset {at} zeroed")
+
+
 def main(argv):
     cmds = {
         "decisions": (cmd_decisions, 1),
@@ -156,6 +178,7 @@ def main(argv):
         "entries": (cmd_entries, 2),
         "trunc-trace": (cmd_trunc_trace, 2),
         "edit-contrib": (cmd_edit_contrib, 4),
+        "mask-identity": (cmd_mask_identity, 3),
     }
     if len(argv) < 2 or argv[1] not in cmds or len(argv) - 2 != cmds[argv[1]][1]:
         unknown(f"usage: uftool.py {'|'.join(cmds)} ARGS (got {argv[1:]})")
