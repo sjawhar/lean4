@@ -10,7 +10,6 @@ public import Lean.Meta.Coe
 public import Lean.Util.CollectLevelMVars
 public import Lean.Linter.Deprecated
 import Lean.Elab.DeprecatedSyntax
-import Lean.Util.UsedByChecks
 public import Lean.Elab.Attributes
 public import Lean.Elab.Level
 public import Lean.Elab.PreDefinition.TerminationHint
@@ -1857,8 +1856,7 @@ private partial def elabTermAux (expectedType? : Option Expr) (catchExPostpone :
     checkSystem "elaborator"
     if (← read).checkDeprecated then
       checkDeprecatedSyntax stx (← read).macroStack
-    -- marks the construct for the usage records of the whole reads it makes (LINUX-4034, `noteConstructEnter`)
-    let env := noteConstructEnter (constructKind stx) stx (← getEnv)
+    let env ← getEnv
     let result ← match (← liftMacroM (expandMacroImpl? env stx)) with
     | some (decl, stxNew?) =>
       let stxNew ← liftMacroM <| liftExcept stxNew?
@@ -1884,7 +1882,7 @@ private partial def elabTermAux (expectedType? : Option Expr) (catchExPostpone :
         else
           elabUsingElabFns stx expectedType? catchExPostpone
     trace[Elab.step.result] result
-    pure (noteConstructLeave stx result)
+    pure result
 
 /-- Store in the `InfoTree` that `e` is a "dot"-completion target. `stx` should cover the entire term. -/
 def addDotCompletionInfo (stx : Syntax) (e : Expr) (expectedType? : Option Expr) : TermElabM Unit := do

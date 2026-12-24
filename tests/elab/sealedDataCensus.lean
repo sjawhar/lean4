@@ -803,8 +803,6 @@ def stateExplained : List (Name × Name × String) := [
     module's data, Environment.lean:1801-1806"),
   (`Lean.ExtraModUses, `Lean.extraModUsesByChecksRef, "the extra module uses this process recorded \
     (ExtraModUses.lean:99-102): the compile's own records, which the usage writer writes"),
-  (`Lean.ExtraModUses, `Lean.extraModUseKindsRef, "why each extra module use was made, the module, kind and \
-    declaration this process recorded (ExtraModUses.lean:108-112, LINUX-4034): the compile's own records"),
   (`Lean.Environment, `Lean.RealizationContext.realizeMapRef, "the realizations this process computed: empty when \
     made (Environment.lean:1178, 3553), filled only by realizeValue's callback (:3774-3814), whose reads of imports \
     are recorded as it runs")]
