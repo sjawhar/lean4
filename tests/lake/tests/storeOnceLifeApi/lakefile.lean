@@ -20,6 +20,8 @@ so their holds never find the record's work ended) and on routes that the store'
   publishes later, so the check of that inner job reports the cycle through the snapshot.
 * `keptLinkHold`: a hold of a task whose links its record's ended life kept makes them count again
   through the hold, so its check runs, though every record above the holder is the held task's own.
+* `manyKeys`: reserves past a rehash of the table's key cells and past its first chunk of record
+  cells; every key still finds its own record, with its work, and no two records share an id.
 -/
 
 open Lake DSL
@@ -41,12 +43,11 @@ def expect (tally : IO.Ref (Nat × Nat)) (label name : String) (ok : Bool) : IO 
 /-- A reservation of `key` from `parent?`'s work, as `fetchOrReserve` makes it. -/
 def reserve (res : StoreReservations) (key : BuildKey) (parent? : Option StoreWork := none) :
     IO StoreWork := do
-  let promise : IO.Promise (StoreCreationOutcome key) ← IO.Promise.new
-  let fresh ← StoreWork.new 0 key promise
+  let fresh ← StoreWork.new 0 key
   let id? ← res.locked do
-    let u ← StoreReservations.onTable (ReservationTable.reserveM key false (parent?.map (·.id)))
+    let u ← StoreReservations.onTable (ReservationTable.reserveM (.of key) false (parent?.map (·.id)))
     let .reserved id := u.value | return none
-    modify fun s => {s with works := s.works.insert id {fresh with id}}
+    (← get).table.setWork id {fresh with id}
     return some id
   let some id := id? | throw <| IO.userError s!"{key} is already reserved"
   return {fresh with id}
@@ -55,7 +56,7 @@ def reserve (res : StoreReservations) (key : BuildKey) (parent? : Option StoreWo
 def join (res : StoreReservations) (key : BuildKey) (stack : List BuildKey) :
     IO (Except (List BuildKey) Nat) := do
   let r? ← res.locked do
-    let u ← StoreReservations.onTable (ReservationTable.reserveM key false (res.work?.map (·.id)))
+    let u ← StoreReservations.onTable (ReservationTable.reserveM (.of key) false (res.work?.map (·.id)))
     let .mustJoin reserved := u.value | return none
     res.close
     let some joined ← (← get).inLife? reserved | return none
@@ -66,8 +67,8 @@ def join (res : StoreReservations) (key : BuildKey) (stack : List BuildKey) :
 def workEnded (res : StoreReservations) (w : StoreWork) : IO Bool :=
   res.locked do StoreReservations.jobEnded (← get) w.id
 
-/-- The shares that `w`'s state word holds, above its four flag bits. -/
-def shares (w : StoreWork) : IO Nat := return (← w.state.get) / 16
+/-- The shares that `w`'s state word holds. -/
+def shares (w : StoreWork) : IO Nat := return StoreWork.sharesOf (← w.state.get)
 
 /-- `r`'s links, `holder`'s kept links and `r`'s life in the table, read after a section that closes. -/
 def tableView (res : StoreReservations) (r holder : Nat) :
@@ -120,7 +121,7 @@ def holdWhileWorkRuns (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   expect tally label "no cycle" cycle?.isNone
   expect tally label "the links count with life 0"
     (links == [(taskId tokH, taskId tokT)] && kept.isNone && life == some 0)
-  expect tally label "the entry took a share of life 0" ((← shares wA) == 2 && (← wA.life.get) == 0)
+  expect tally label "the entry took a share of life 0" ((← shares wA) == 2 && (← wA.life) == 0)
 
 def keptThenMoved (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   let label := "keptThenMoved"
@@ -132,7 +133,7 @@ def keptThenMoved (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   let (_, tokH, cycle?) ← (withWork res wA).withToken tokT.toList (enter := true)
   let (links, kept, life) ← tableView res wA.id (taskId tokH)
   expect tally label "no cycle" cycle?.isNone
-  expect tally label "the entry revived the record into life 1" ((← wA.life.get) == 1 && life == some 1)
+  expect tally label "the entry revived the record into life 1" ((← wA.life) == 1 && life == some 1)
   expect tally label "the links moved into life 1" (links == [(taskId tokH, taskId tokT)] && kept.isNone)
   expect tally label "the holder's share is life 1's work" (!(← workEnded res wA) && (← shares wA) == 1)
 
@@ -165,7 +166,7 @@ def cycleAfterMove (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   expect tally label "the holder's own section after its entry rejects it" cycle?.isSome
   expect tally label "the entry's share is given back" ((← shares wA) == 0)
   expect tally label "the moved links are gone" (links.isEmpty && kept.isNone)
-  expect tally label "the revived life ended with the share's release" ((← wA.life.get) == 2 && life == some 1)
+  expect tally label "the revived life ended with the share's release" ((← wA.life) == 2 && life == some 1)
 
 /--
 `C`'s task C2 joins `A`, and its edge into `A` counts while `C`'s creation runs. `A`'s creation reserves
@@ -188,7 +189,7 @@ def stackLives (tally : IO.Ref (Nat × Nat)) (label : String) (revive : Bool) :
     (withWork res wA).enterWork
     let (_, _, life) ← tableView res wA.id 0
     expect tally label "A's life ended and a lease revived it, whose work runs"
-      ((← wA.life.get) == 1 && life == some 1 && !(← workEnded res wA))
+      ((← wA.life) == 1 && life == some 1 && !(← workEnded res wA))
   let j2 ← join resB1 keyC [keyC, keyB, keyA]
   if let .error cycle := j2 then IO.println s!"     {label}: cycle {cycle}"
   return j2
@@ -211,7 +212,7 @@ def wrongInputs (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   let (_, tokH, cycle?) ← (withWork res wA).withToken [.task 999999] (enter := true)
   let (links, kept, _) ← tableView res wA.id (taskId tokH)
   expect tally label "a token of no task of this build is no hold" (cycle?.isNone && links.isEmpty && kept.isNone)
-  expect tally label "the entry still revives and enters" ((← wA.life.get) == 1 && (← shares wA) == 1)
+  expect tally label "the entry still revives and enters" ((← wA.life) == 1 && (← shares wA) == 1)
   let (_, token?, cycle?) ← res.withToken [.task 999999] (enter := true)
   expect tally label "outside every record: no token and no cycle" (token?.isNone && cycle?.isNone)
 
@@ -271,7 +272,7 @@ def keptLinkHold (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   res.leave wA
   let (_, kept, life) ← tableView res wA.id (taskId tokH)
   expect tally label "A's life ended and kept H's link to T"
-    (kept == some [taskId tokT] && life == some 0 && (← wA.life.get) == 1)
+    (kept == some [taskId tokT] && life == some 0 && (← wA.life) == 1)
   let tEnded ← match resT.scope with
     | .task cell => cell.done.get
     | _ => pure false
@@ -284,10 +285,30 @@ def keptLinkHold (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   IO.println s!"     {label}: cycle {cycle?}"
   expect tally label "V's hold of H reports the cycle through H's kept link" cycle?.isSome
 
+def manyKeys (tally : IO.Ref (Nat × Nat)) : IO Unit := do
+  let label := "manyKeys"
+  let res ← StoreReservations.new
+  let fresh : ReservationTable.CellTable StoreKey StoreSnap StoreWork ← ReservationTable.CellTable.empty
+  let keys := (List.range 4200).map fun i => BuildKey.module (.mkSimple s!"M{i}")
+  let works ← keys.mapM (reserve res)
+  let ids := works.map (·.id)
+  expect tally label "no two records share an id"
+    ((ids.foldl (·.insert ·) (∅ : Std.HashSet Nat)).size == keys.length)
+  let (found, grown) ← res.locked do
+    let found ← StoreReservations.onTable <| (keys.zip ids).allM fun (key, id) => do
+      let reserved ← ReservationTable.TableStore.reservation? (StoreKey.of key)
+      let recordKey ← ReservationTable.TableStore.key? id
+      let work ← (← get).work? id
+      return reserved == some id && recordKey == some (StoreKey.of key) && work.map (·.id) == some id
+    let table := (← get).table
+    return (found, table.keys.buckets.size > fresh.keys.buckets.size && table.records.chunks.size > 1)
+  expect tally label "the key cells rehashed and the record cells began a second chunk" grown
+  expect tally label "every key finds its own record, which has its key and its work" found
+
 script lifeApi do
   let tally ← IO.mkRef (0, 0)
   for run in [presentWork, holdWhileWorkRuns, keptThenMoved, cycleBeforeEntry, cycleAfterMove,
-      stackSameLife, stackLaterLife, wrongInputs, snapshotThroughBind, keptLinkHold] do
+      stackSameLife, stackLaterLife, wrongInputs, snapshotThroughBind, keptLinkHold, manyKeys] do
     run tally
   let (passed, failed) ← tally.get
   IO.println s!"store life API: {passed + failed} checks, {failed} failed"

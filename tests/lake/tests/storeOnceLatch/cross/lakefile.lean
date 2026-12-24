@@ -269,6 +269,7 @@ def runBuild1 (ws : Workspace) (gateTask : Task (Option Unit)) :
     discard <| (← (pkg.facet `q1).fetch).await
     let queued ← waitQueued 1
     event s!"build1 end queue length={queued}"
+    event s!"build1 registry slots={← res.registrySlots}"
     let _ : OptDataKind (Job Nat × Task (Option Unit) × Nat) := .anonymous
     return Job.pure (j1, probe, cellId)
 
@@ -331,6 +332,7 @@ def runBuild2 (ws : Workspace) (j1 : Job Nat) (build1CellId : Nat) : IO Unit :=
       error s!"build2: unexpected held values: {[v1, v2, v3, v4]}"
     unless (← IO.hasFinished j1.task) && (← j1.wait?) == some 7 do
       error "build2: J1 task identity or value changed"
+    event s!"build2 registry slots={← res.registrySlots}"
     event "observation-b: build2-no-foreign-activation pass"
     return .nil
 
