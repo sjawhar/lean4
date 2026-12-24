@@ -57,36 +57,38 @@ def QKind.keyNames : QKind → Nat
 
 /-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), a `modulesUnder` question of
 the closure modules under its prefix (`anyRuntimeIR`, `list`), a `modules` question of the closure (`none`: every
-module; `importAll`: the modules whose effective import has `importAll`), or a `module` question of a module (`none`:
-its whole effective import; `isModule`: its header kind); every other kind asks `none`. `decl` is the field of an
-`extra` question about one declaration of its module, which no question asks yet: only a precision class names it
-(`PrecisionClass.coarsePending`). -/
+module; `importAll`: the modules whose effective import has `importAll`), an `entry` question of the holders of its
+key (`none`: the key's declaring module only; `providers`: every closure module, C1 row 4), or a `module` question of a
+module (`none`: its whole effective import; `isModule`: its header kind); every other kind asks `none`. `decl` is the
+field of an `extra` question about one declaration of its module, which no question asks yet: only a precision class
+names it (`PrecisionClass.coarsePending`). -/
 inductive Field where
-  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll | decl | isModule
+  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll | decl | providers | isModule
   deriving BEq, Hashable, Inhabited, Repr
 
 def Field.tag : Field → UInt8
   | .none => 0 | .semantic => 1 | .exact => 2 | .value => 3 | .sig => 4 | .anyRuntimeIR => 5 | .list => 6
-  | .importAll => 7 | .decl => 8 | .isModule => 11
+  | .importAll => 7 | .decl => 8 | .providers => 9 | .isModule => 11
 
 /-- The field of tag `t`, or nothing for a tag no field has. (`Option.none` in full: inside `Field`'s namespace a bare
 `none` is `Field.none`, which the `Option` coercion turns into `some .none`, so an unknown tag would decode as field
 `none`, failing open.) -/
 def Field.ofTag? : UInt8 → Option Field
   | 0 => some .none | 1 => some .semantic | 2 => some .exact | 3 => some .value | 4 => some .sig
-  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | 8 => some .decl | 11 => some .isModule
-  | _ => Option.none
+  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | 8 => some .decl | 9 => some .providers
+  | 11 => some .isModule | _ => Option.none
 
 def Field.label : Field → String
   | .none => "" | .semantic => "semantic" | .exact => "exact" | .value => "value" | .sig => "sig"
   | .anyRuntimeIR => "anyRuntimeIR" | .list => "list" | .importAll => "importAll" | .decl => "decl"
-  | .isModule => "isModule"
+  | .providers => "providers" | .isModule => "isModule"
 
 /-- The fields a question of kind `k` may ask. -/
 def QKind.fields : QKind → Array Field
   | .const => #[.semantic, .exact, .value, .sig]
   | .modulesUnder => #[.anyRuntimeIR, .list]
   | .modules => #[.none, .importAll]
+  | .entry => #[.none, .providers]
   | .module => #[.none, .isModule]
   | _ => #[.none]
 

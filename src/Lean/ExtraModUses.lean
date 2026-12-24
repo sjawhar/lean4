@@ -156,7 +156,8 @@ entry is built in the recorder heap, from what a recorder may keep of `mod` (`us
 
 /--
 The imported modules that gave `declName` a non-local attribute (`indirectModUseIdxs`, which reads unrecorded), by name.
-It records the lookup of `declName`'s entries, a lookup that found no module too (`noteUsageDecl`): its question's answer
+It records the lookup of `declName`'s entries in every closure module, a lookup that found none too
+(`noteUsageDeclProviders`, the `entry` question with field `providers`): its answer
 is every closure module that gives `declName` one, in import order, so that Lake compiles the caller again when such a
 module joins, leaves, moves or changes its entries for that name. With usage recording on, it also records an extra
 module use of each module it returns (`extraModUsesByChecks`), so that Lake compiles the caller again when such a module
@@ -168,7 +169,7 @@ interpreter names the reader for the module it runs for (LINUX-2693).
 @[noinline, nospecialize] public def indirectExtraModUses (env : Environment) (declName : Name) :
     BaseIO (Array Name) := do
   -- usage selector: loaded; class: exact
-  let mods := (noteUsageDecl indirectModUseExt.name declName (indirectModUseIdxs env declName)).map (·.module)
+  let mods := (noteUsageDeclProviders indirectModUseExt.name declName (indirectModUseIdxs env declName)).map (·.module)
   if (← usageRecordingEnabled) then
     for mod in mods do
       noteIndirectExtraModUse mod env.isExporting

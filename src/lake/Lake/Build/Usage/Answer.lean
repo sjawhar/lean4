@@ -186,6 +186,16 @@ def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Dige
   let held := if held.size ≥ 2 then held.qsort (fun x y => x.1 < y.1) else held
   return held.map fun (_, m, d) => (m, d)
 
+/-- The holders `held` of an `entry` question `q` that its reader read (C1 row 4): with field `providers` all of them;
+with field `none` only the key's declaring module, the module the key's `resolve` answer names (the one
+`getModuleIdxFor?` gives the compile), so that another module's entries under the key never count. -/
+def Answerer.readHolders (a : Answerer) (q : Question) (held : Array (Name × Digest)) :
+    BaseIO (Array (Name × Digest)) := do
+  if q.kind != .entry || q.field == .providers then return held
+  let some (declarer, _) := (← a.holders {kind := .resolve, names := #[q.names[1]!], selector := .provider})[0]?
+    | return #[]
+  return held.filter (·.1 == declarer)
+
 /-- The closure as `Question.closureAnswer` reads it: each module's `EffectiveImport`, in import order. -/
 public def Closure.entries (c : Closure) : Array ClosureEntry := c.modules.map (·.entry)
 
@@ -233,7 +243,7 @@ def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
       else if q.selector == .closure then
         return Answer.unanswered "an item question with no selector"
       else
-        let held ← a.holders q
+        let held ← a.readHolders q (← a.holders q)
         pure (Question.combine q held, held[0]?.map (·.1))
   -- what people read is the answer itself; what is compared is the answer with the closure's `outside` digest mixed in
   return {digest := Lean.ModuleUsage.Answer.mixOutside digest a.outside?, provider?, text := a.text q digest provider?}

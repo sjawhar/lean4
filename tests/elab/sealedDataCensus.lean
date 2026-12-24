@@ -427,7 +427,8 @@ def allowed : List (Name × String) := [
     CollectAxioms.lean:189-193"),
   (`Lean.storedExportedAxioms?, "the module's own stored entries, CollectAxioms.lean:199-200"),
   (`Lean.declMetaExportedEntries, "the module's own exported entries, MetaAttr.lean:93-94"),
-  (`Lean.indirectExtraModUses, "records the lookup of the declaration's entries (noteUsageDecl) and an extra module use \
+  (`Lean.indirectExtraModUses, "records the lookup of the declaration's entries in every closure module \
+    (noteUsageDeclProviders) and an extra module use \
     of each imported module that gave it a non-local attribute (indirectModUseIdxs), whose names it returns, \
     ExtraModUses.lean:156-175"),
   (`Lean.Environment.forceLazyImportedViews, "forces the lazy views and returns an environment, \
@@ -990,8 +991,9 @@ def refusalChecks : List Name := [`Lean.EnvExtension.refused, `Lean.PersistentEn
 /-- What a function that takes a descriptor may do only once it refused a copy of it (check 7): record a read, read or
 write the state through a raw primitive, or run one of the descriptor's functions. -/
 def guardedOps : List Name := [`Lean.noteUsageState, `Lean.noteUsageStateNative, `Lean.noteUsageStateIR,
-  `Lean.noteUsageStateIRNative, `Lean.noteUsageDecl, `Lean.noteUsageDeclNative, `Lean.noteUsageModule,
-  `Lean.noteUsageModuleNative, `Lean.noteUsageModuleIR, `Lean.noteUsageModuleIRNative, `Lean.noteUsageScope,
+  `Lean.noteUsageStateIRNative, `Lean.noteUsageDecl, `Lean.noteUsageDeclNative, `Lean.noteUsageDeclProviders,
+  `Lean.noteUsageDeclProvidersNative, `Lean.noteUsageModule, `Lean.noteUsageModuleNative, `Lean.noteUsageModuleIR,
+  `Lean.noteUsageModuleIRNative, `Lean.noteUsageScope,
   `Lean.noteUsageScopeNative, `Lean.PersistentEnvExtension.recordStateRead, `Lean.EnvExtension.getStateRaw,
   `Lean.EnvExtension.getStateRawUnsafe, `Lean.EnvExtension.modifyStateRaw, `Lean.EnvExtension.getStateImpl,
   `Lean.PersistentEnvExtension.getStateRaw, `Lean.PersistentEnvExtension.modifyStateRaw,

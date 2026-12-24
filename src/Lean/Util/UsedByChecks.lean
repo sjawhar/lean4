@@ -277,10 +277,20 @@ def usageDeclKeyed (extIdx : @& Nat) : Bool :=
 @[never_extract, extern "lean_usage_note_decl"]
 def noteUsageDeclNative {α : Type u} (ext n : @& Name) (x : α) : α := x
 
-/-- Records a declaration-extension lookup, using K1 for the own-digest tables. -/
+/-- Records a lookup of extension `ext`'s entries under key `n` that reads only the array of the module that declares
+`n` (`getModuleIdxFor?`): the `entry` question with field `none` (C1 row 4). The own-digest tables record K1 instead. -/
 @[inline, never_extract]
 def noteUsageDecl {α : Type u} (ext n : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageDeclNative ext n x
+
+@[never_extract, extern "lean_usage_note_decl_providers"]
+def noteUsageDeclProvidersNative {α : Type u} (ext n : @& Name) (x : α) : α := x
+
+/-- Records a lookup of extension `ext`'s entries under key `n` that reads every closure module's array: the `entry`
+question with field `providers` (C1 row 4), whose answer is every module that holds entries under `n`. -/
+@[inline, never_extract]
+def noteUsageDeclProviders {α : Type u} (ext n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteUsageDeclProvidersNative ext n x
 
 @[never_extract, extern "lean_usage_note_module"]
 def noteUsageModuleNative {α : Type u} (ext mod : @& Name) (x : α) : α := x
@@ -501,10 +511,10 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
 19 `noteFoundIn` through the private base's view and `noteUsageDecl` of a digested extension, 20 `noteFoundProvider`,
 21 `noteResolvedIn` (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19
-and 25) through the private base's view, 23 `noteImportAllModules`, 25 `noteFoundPrivate`, 26 `noteOwnTableProvider`,
-27 `noteAxiomsProvider`, 30 `noteUsageModuleIR` (extension, module), 31 `noteUsageStateIR` (extension), 43
-`noteModuleHeaderKind` (module). An absent key is `Name.anonymous`. Every call site of one kind has one precision class
-(`ModuleUsage.classOfRead`). -/
+and 25) through the private base's view, 23 `noteImportAllModules`, 24 `noteUsageDeclProviders` (extension, key), 25
+`noteFoundPrivate`, 26 `noteOwnTableProvider`, 27 `noteAxiomsProvider`, 30 `noteUsageModuleIR` (extension, module), 31
+`noteUsageStateIR` (extension), 43 `noteModuleHeaderKind` (module). An absent key is `Name.anonymous`. Every call site
+of one kind has one precision class (`ModuleUsage.classOfRead`). -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8

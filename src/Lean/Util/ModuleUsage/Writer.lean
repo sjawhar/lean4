@@ -127,7 +127,7 @@ def selectorsOf : UInt8 → Array Selector
   | 19 | 22 | 25 => #[.privateConst]
   | 2 | 11 | 20 | 26 | 27 => #[.provider]
   | 30 | 31 => #[.ir]
-  | 3 | 4 | 5 | 6 | 7 | 8 => #[.loaded]
+  | 3 | 4 | 5 | 6 | 7 | 8 | 24 => #[.loaded]
   | _ => #[.closure]
 
 /-- The kind and field of each question `questionsOf` asks for a read of recorder kind `k`; none for a kind it does not
@@ -231,6 +231,15 @@ private def questionsWith (env : Environment) (exts : NameMap ExtInfo) (r : Attr
   | 16 => ask acc { kind := .toolchainInfo }
   | 17 => ask acc { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR }
   | 23 => ask acc { kind := .modules, field := .importAll }
+  | 24 =>
+    -- every holder's rows must be in the records: a declaration-keyed extension's (a digested table's entries are
+    -- folded into its declarations' digests instead, which cover only the declaring module's)
+    match exts.find? r.a with
+    | none => { acc with io := acc.io.push s!"unknown extension:{r.a}" }
+    | some x =>
+      if x.ext.usagePolicy.declKeyed && x.ext.entryKey?.isSome && !digestedOwnTables.contains r.a then
+        each acc fun s => { kind := .entry, names := #[r.a, r.b], selector := s, field := .providers }
+      else { acc with io := acc.io.push s!"undigested extension:{r.a}" }
   | k => { acc with io := acc.io.push s!"unknown read kind {k}" }
 
 /-- The questions of recorded read `r`, each with the class of its recorder kind (`classOfRead`). -/
@@ -467,6 +476,8 @@ private def Closure.modEntriesIn (c : Closure) (extName : Name) (i : Nat) (v : V
     let ds ← c.reads? i
     (ds.extMods.binSearch (extName, default) nameDigestLt).map (·.2)
 
+/-- `entry` of `extName` and `decl` with field `none`: the entries of `decl`'s declaring module (`getModuleIdxFor?`), the
+one module a declaring-module reader reads (C1 row 4). -/
 private def Closure.entryAnswer (c : Closure) (extName decl : Name) : Answered := Id.run do
   let some i := (c.env.getModuleIdxFor? decl).map (·.idx) | return (.absent, #[])
   if c.own[i]!.isSome then
@@ -478,8 +489,9 @@ private def Closure.entryAnswer (c : Closure) (extName decl : Name) : Answered :
   if group.isEmpty then return (.absent, #[])
   return (Answer.ordered #[(c.name i, entryDigest (keyedEntriesValue group))], #[])
 
-/-- `entry` of `indirectModUseExt` and `decl`, as `indirectExtraModUses` reads it: every closure module that gives `decl`
-a non-local attribute (`indirectModUseIdxs`, import order, each once), with its entries for `decl` in its loaded view. -/
+/-- `entry` of `indirectModUseExt` and `decl` with field `providers`, as `indirectExtraModUses` reads it: every closure
+module that gives `decl` a non-local attribute (`indirectModUseIdxs`, import order, each once), with its entries for
+`decl` in its loaded view. -/
 private def Closure.indirectAnswer (c : Closure) (decl : Name) : Answered := Id.run do
   let extName := indirectModUseExt.name
   let some x := c.exts.find? extName | return (.absent, #[s!"unknown extension:{extName}"])
@@ -543,7 +555,10 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
     | some .private => (Answer.visibility .private, #[])
     | none => (.absent, #[])
   | .entry =>
-    if n == indirectModUseExt.name then c.indirectAnswer q.names[1]! else c.entryAnswer n q.names[1]!
+    if q.field != .providers then c.entryAnswer n q.names[1]!
+    else if n == indirectModUseExt.name then c.indirectAnswer q.names[1]!
+    -- the writer folds only `indirectModUseExt`'s providers: another extension's is unanswered, so no entry keeps
+    else (.absent, #[s!"no providers answer:{n}"])
   | .modEntries =>
     let some i := c.env.header.moduleName2Idx[q.names[1]!]? | return (.absent, #[])
     let some v := c.view? s i | return (.absent, #[])
