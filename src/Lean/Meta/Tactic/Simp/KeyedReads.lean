@@ -27,6 +27,8 @@ fields (`lemmaNames`, `toUnfold`, `erased`, `pre`, `post`), or a listing of its 
 readers use `getTheorems`.
 -/
 @[noinline] private def SimpExtension.getTheoremsByKey (ext : SimpExtension) : CoreM SimpTheorems :=
+  -- usage precision: coarsePending(index, S5a)
+  -- usage selector: loaded
   return noteTreeKeyed ext.ext.name (ext.getStateRaw (← getEnv))
 
 /-- `getSimpTheorems`, read by key (`SimpExtension.getTheoremsByKey`): for the simp tactics' own context only
@@ -39,6 +41,8 @@ namespace Simp
 /-- The default simprocs, read by key (`noteTreeKeyed`), as `SimpExtension.getTheoremsByKey` reads simp theorems: for
 the simp tactic's own context only. -/
 @[noinline] private def getSimprocsByKey : CoreM Simprocs :=
+  -- usage precision: coarsePending(index, S5a)
+  -- usage selector: loaded
   return noteTreeKeyed simprocExtension.ext.name (simprocExtension.getStateRaw (← getEnv))
 
 end Simp
