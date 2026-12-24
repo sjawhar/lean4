@@ -197,8 +197,8 @@ instance : ToString Question := ⟨Question.render⟩
 
 /-- Why `q` is no question C1 allows, if it is not: its key's shape, or a field its kind does not ask. -/
 def Question.malformed? (q : Question) : Option String :=
-  if q.names.size != q.kind.keyNames then
-    some s!"a {q.kind.label} question has {q.names.size} names, not {q.kind.keyNames}"
+  if q.names.size != q.kind.keyNamesOf q.field then
+    some s!"a {q.kind.label} question has {q.names.size} names, not {q.kind.keyNamesOf q.field}"
   else if q.kind == .spec && q.words.size != 2 then
     some s!"a spec question has {q.words.size} words, not 2"
   else if q.kind != .index && q.kind != .spec && !q.words.isEmpty then
@@ -498,7 +498,9 @@ def Dec.questionIds (size : Nat) : Dec (QKind × Array Nat × Array UInt64 × Se
   let t ← Dec.u8
   let some kind := QKind.ofTag? t | throw s!"unknown question kind {t}"
   let n ← Dec.uvar
-  unless n == kind.keyNames do throw s!"a {kind.label} question has {n} names, not {kind.keyNames}"
+  -- the field comes after the names, so a count either field allows is read, then checked against the field
+  unless n == kind.keyNames || n == kind.keyNamesOf .decl do
+    throw s!"a {kind.label} question has {n} names, not {kind.keyNames}"
   let mut names := #[]
   for _ in [0:n] do names := names.push (← Dec.nameId size)
   let words ← Dec.words
@@ -506,6 +508,7 @@ def Dec.questionIds (size : Nat) : Dec (QKind × Array Nat × Array UInt64 × Se
   let some selector := Selector.ofTag? s | throw s!"unknown selector {s}"
   let f ← Dec.u8
   let some field := Field.ofTag? f | throw s!"unknown field {f}"
+  unless n == kind.keyNamesOf field do throw s!"a {kind.label} question has {n} names, not {kind.keyNamesOf field}"
   return (kind, names, words, selector, field)
 
 end Lean.ModuleUsage
