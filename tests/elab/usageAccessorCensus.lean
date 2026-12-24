@@ -130,7 +130,7 @@ def precisionIssues (registered : Array Name) (table : Array (String × Name)) (
 /-- The recorders of C3's slice manifest that each slice adds beyond the base, by slice. S1 adds none: the
 recorders above are its base. A slice that changes `lean` adds its recorders to `recorders`, its row here, and its
 `builtin_initialize registerUsageSlice` line. -/
-def sliceRecorders : Array (Name × Array String) := #[]
+def sliceRecorders : Array (Name × Array String) := #[(`S5a, #["noteUsageInstance"])]
 
 /-- The registry's issues: a registered slice with no row in `table`, a registered slice one of whose recorders has no
 call site in the source (`called`), and an unregistered slice one of whose recorders has one. -/

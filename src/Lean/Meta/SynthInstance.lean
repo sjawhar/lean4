@@ -14,10 +14,13 @@ public import Lean.Meta.Check
 import Init.While
 import Lean.Util.CollectFVars
 import Lean.Util.UsedByChecks
+import Lean.Util.UsageSlices
 import all Lean.ScopedEnvExtension  -- for the raw state reader of `getInstances`, which records the class it reads
 
 public section
 namespace Lean.Meta
+
+builtin_initialize Lean.ModuleUsage.registerUsageSlice `S5a
 
 register_builtin_option synthInstance.maxHeartbeats : Nat := {
   defValue := 20000
