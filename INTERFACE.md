@@ -1,9 +1,15 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 31, 2026-12-24.
+Revision 32, 2026-12-24.
 
 Changes:
 
+- Revision 32 (SpeedLead's deep gate on 6afd112e, F6, A1, S-4, S-5): Revision 31's compile again on the round's
+  sources is gone: a kind that differs between two compiles may carry an edit's change too, and no rule on one
+  output's values can tell the two apart. Noise is removed instead: `verify` builds with `LEAN_BACKTRACE=0`, as the
+  only noise of the whole run hfpkm was Linux.Model.Draft.ExecReceipt85's panic backtrace (step 2). Rule (a) stays,
+  stated for what it shows: the round's bytes are bytes the original sources gave (step 7, Limits). The record's
+  `excepted` and `determinism` are documented as written.
 - Revision 31 (SpeedLead's deep gate on 4802c118, F5): Revision 30's log exception, and Revision 27's exception of
   outputs already seen to differ, rested on "no import of it changed": false, since a precompiled library's shared
   library carries an edit to importers outside the import cone. A round now excepts an out-of-cone difference only
@@ -586,14 +592,16 @@ verified (exit 2, naming the module, before anything is written).
    module of the cone (a module facet), for the root package (a package facet), or for every root target of its kind;
    and the modules of the cone that no other module of the cone imports. It runs with `LAKE_USAGE_CUTOFF=false` and
    `LAKE_ARTIFACT_CACHE=false`, so that every module whose inputs changed is compiled again and nothing is restored from
-   a cache. Before each build it deletes the build outputs, the output hashes and the trace of every module of the
-   cone, so every module of the cone is compiled again in every build. Each build runs under a supervisor (`python3`,
-   Linux): it makes itself the child subreaper of every process the build starts (`prctl(PR_SET_CHILD_SUBREAPER)`), so
-   a process that leaves the build's session is still its descendant, and when `lake build` exits it kills every
-   process the build left. A build that left one is refused (exit 2, naming each), since it could change the workspace
-   after `verify` reads it; so is a build that cannot be contained (no `python3`, or the `prctl` fails). Lake writes
-   the environment of each compile it runs (`env -0` under the compile's settings) to `LAKE_COMPILE_ENV_DIR`, which
-   `verify` sets for its builds.
+   a cache, and with `LEAN_BACKTRACE=0`, so that a panic's message carries no backtrace: its absolute addresses differ
+   from one process to the next, and a log with them would differ between two builds of the same sources (as
+   Linux.Model.Draft.ExecReceipt85's did, the whole run hfpkm). Before each build it deletes the build outputs, the
+   output hashes and the trace of every module of the cone, so every module of the cone is compiled again in every
+   build. Each build runs under a supervisor (`python3`, Linux): it makes itself the child subreaper of every process
+   the build starts (`prctl(PR_SET_CHILD_SUBREAPER)`), so a process that leaves the build's session is still its
+   descendant, and when `lake build` exits it kills every process the build left. A build that left one is refused
+   (exit 2, naming each), since it could change the workspace after `verify` reads it; so is a build that cannot be
+   contained (no `python3`, or the `prctl` fails). Lake writes the environment of each compile it runs (`env -0` under
+   the compile's settings) to `LAKE_COMPILE_ENV_DIR`, which `verify` sets for its builds.
 3. The snapshot. Every path `verify` compares, reads back or writes in its output has one canonical form: its real
    path (`realpath(3)`: absolute, with every symbolic link, `.` and `..` resolved), or, for a path that does not exist
    yet (an output before its first build), the real path of its parent with its last component added (`..` drops the
@@ -671,15 +679,13 @@ verified (exit 2, naming the module, before anything is written).
    edited source in its closure by imports) is not out of the edit's reach: Lake puts a precompiled library's whole
    shared library in the trace of each importer of any of its modules, so an edit relinks it, and such a module
    compiles again and can see the edit (the library's digest, a source it reads). So a difference of a module outside
-   the cone is excepted (`excepted`) only when it is not the edit's: an output already seen to differ between two
-   builds of the same sources whose value in the round is one that a build of the original sources (the baseline's,
-   a restored build) gave it; or, of a module whose differences from the baseline are only its message log (`log`;
-   its other outputs the same) or outputs already seen to differ, a kind that differs between the round's compile
-   and a compile again on the round's sources (its outputs deleted, `lake build +M`): that kind is not a function of
-   the sources, and is recorded as a difference between two builds of the same sources (`when` `round <n>`, with the
-   module), which makes each proposal whose cone holds the module `invalid` (those still queued leave the queue).
-   Every other difference, a kind the two compiles agree on among them, is the round's: compared as any difference
-   (step 8), as is every difference inside the cone.
+   the cone is compared as any other (step 8), but for one kind: an output already seen to differ between two builds
+   of the same sources whose value in the round is one that a build of the original sources (the baseline's, a
+   restored build) gave it is excepted (`excepted`). The bytes the round compares are then bytes the original sources
+   gave; that does not show the edit left the module alone: an edit that moves such an output among the values the
+   run sampled, or to one a later build gives, is not seen (Limits). An output that is not a function of the sources
+   is not excepted: no rule on one output's values can tell its noise from an edit's change to it. It is removed from
+   the builds (a panic's backtrace, by `LEAN_BACKTRACE=0`, step 2) or fixed in the module.
 8. The verdict of a round. A round passes when its build exits 0 and nothing differs: its group joins the verified
    candidates. Otherwise, of the modules of the build graph that differ, those none of whose closure differs are
    blamed on the group: such a module, when it is a candidate of the group, drops its own proposal; else every
@@ -906,7 +912,9 @@ at the end; before it, the record of step 16.
  "environment": {"inherited": [{"name": "HOME", "digest": "<sha256>:<size>"}],
                  "lake": [{"name": "LEAN_PATH", "value": "<as Lake sets it>"}],
                  "build": [{"name": "LAKE_USAGE_CUTOFF", "value": "false"},
-                           {"name": "LAKE_ARTIFACT_CACHE", "value": "false"}]},
+                           {"name": "LAKE_ARTIFACT_CACHE", "value": "false"},
+                           {"name": "LAKE_COMPILE_ENV_DIR", "value": "<a directory of the run>"},
+                           {"name": "LEAN_BACKTRACE", "value": "0"}]},
  "inputs": {"manifest": {"path": "manifest.json", "digest": "<sha256>:<size>"},
             "report": {"path": "report.json", "digest": "<sha256>:<size>"},
             "files": [{"path": "MachCSL/Foo.lean", "digest": "<sha256>:<size>"}]},
@@ -991,9 +999,10 @@ at the end; before it, the record of step 16.
   candidates that made invalid), `built` (every module of the cone with the digests of its files after the round's
   first build), `differ` (each module that differs from the baseline, its kinds that differ, `missing` for an `.olean`
   the build did not write, and the candidates it blamed; or each other file, by `path`, and the candidates it blamed),
-  `excepted` (each module outside the round's cone, `name`, with the kinds of its outputs that differ from the baseline
-  and differed between the round's compile and a compile again on its sources, `outputs`: not compared, step 7),
-  `dropped`, `split` (whether the group was split in halves), and `ms` (as the baseline's).
+  `excepted` (each module outside the round's cone, `name`, with the kinds of its outputs that differ from the
+  baseline, were already seen to differ between two builds of the same sources, and have in the round a value a build
+  of the original sources gave them, `outputs`: not compared, step 7), `dropped`, `split` (whether the group was split
+  in halves), and `ms` (as the baseline's).
 - `rows[]`: one per row of the report, in its order: `remove` and `replace` are each `verified`, `dropped`, `invalid`,
   `unverified` or `none` (no such proposal); `reason` gives the first reason, or `null`; `patch` is `null` unless a
   proposal of the row is verified, and then gives the file (relative to `source.dir`), the digests of its source before
@@ -1005,7 +1014,9 @@ at the end; before it, the record of step 16.
   sources, with `when`, one of exactly: `baseline`; `round <n>`, `n` the round's number, which counts on across
   passes; `restored` (pass 1); `restored 2` and `restored 3` (the restored build of a later pass); and `modules`, the
   modules of the build graph it stands for: a module's, that module, when the graph holds it; a file's, the modules
-  linked into the library it belongs to (step 4); else none.
+  linked into the library it belongs to (step 4); else none. A round's repeat lists every output that differed between
+  its two builds; the baseline lists what differed between its two; a restored build lists only the outputs not
+  listed before, so an output that a restored build shows to differ again keeps its first entry.
 - `plant`: `null`, or `{"module": name, "detected": bool, "outputs": [kinds]}`.
 - `errors[]`: `{"module": name or null, "reason": text}`.
 
@@ -1081,6 +1092,14 @@ but the edited modules' sources and the parts of their files that carry their he
   them is seen, and what happens to agree twice is not. A module whose outputs agree by chance in every build of a run
   passes (VerifyRedTeam's case 09: 11 runs found it `invalid` and the twelfth verified it; over 8 cold builds its
   outputs took one value 6 times and another 2 times).
+- An edit's change to an output of a module outside its import cone (reached through a precompiled library's shared
+  library, step 7) is not seen when that output was already seen to differ and the edit moves it to a value a build
+  of the original sources gave (rule (a), SpeedLead's `rv7-orig-coincide`, case `rv7-orig-coincide`): the bytes
+  compared are bytes the original sources gave, and a later build of the patched tree can give a value no build of
+  the run did.
+- A message log that is not a function of the sources (a time, a counter, a panic's backtrace when `LEAN_BACKTRACE`
+  is not 0) differs between two compiles and is compared, so a proposal whose round compiles such a module again is
+  dropped or split: the module must be fixed or the noise removed from the builds.
 - A file no module owns that differs from the baseline (an executable, a custom target's output) names no candidate:
   its round is split in halves down to the single candidate that changes it (step 8), which costs about log2 of the
   group's size extra rounds per such candidate, two builds each.
