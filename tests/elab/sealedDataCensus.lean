@@ -667,6 +667,13 @@ def stateExplained : List (Name × Name × String) := [
     extension it reads with that extension's entries as writeModule exports them (collectExports, ModuleUsage.lean): \
     it holds the extension's handle, which holds no state of its own (the state lives in the environment, read through \
     the extension API, whose accessors record)"),
+  (`Lean.Util.ModuleUsage.ContribWriter, `Lean.ModuleUsage.contribDigestExt, "an extension: code reads it through the \
+    extension API, whose accessors record (EnvExtension.getState, PersistentEnvExtension.getState, getModuleEntries); \
+    its raw accessors are members of S; it imports no state and has no module rows (moduleEntries false), so the trace \
+    writer flags a read of its entries (ContribWriter.lean:32-42, Writer.lean:121-126)"),
+  (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.ExtInfo.ext, "the field of ExtInfo, the trace writer's record of \
+    an extension it reads (Writer.lean:89-90): it holds the extension's handle, which holds no state of its own (the \
+    state lives in the environment, read through the extension API, whose accessors record)"),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.extE, "an extension: code reads it through the extension API, whose \
     accessors record (EnvExtension.getState, Environment.lean:2127-2130; PersistentEnvExtension.getState, \
     :2545-2548; getModuleEntries, :2450-2453); its raw accessors are members of S; a read of the usage writer's own \
