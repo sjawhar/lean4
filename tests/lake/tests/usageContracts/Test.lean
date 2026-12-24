@@ -6,9 +6,10 @@ The decision's records and the compile identity (C3, C4, C5).
 - `compile.json`, `entry.json` and `decision.json` parse and print back byte for byte (each is canonical JSON, one
   line), and a record with an unknown key, a missing key or another version is refused.
 - The identity of `compile.json`'s compile stays the same when only a path, `LEAN_PATH`, the githash, the release, the
-  toolchain's `lib/lean` entry of `LD_LIBRARY_PATH`, the producer digests of the imports' records, or the identity flag
-  changes, and changes with the source, an option, a plugin's bytes, `prelude`, an import flag, the compiler digest, the
-  runtime digest, the package, or the value of any other environment variable.
+  toolchain's `lib/lean` entry of `LD_LIBRARY_PATH`, the producer digests of the imports' records, the identity flag, or
+  the spelling of a plugin's initializer that `lean` derives to the same symbol changes, and changes with the source, an
+  option, a plugin's bytes or effective initializer, `prelude`, an import flag, the compiler digest, the runtime digest,
+  the package, or the value of any other environment variable.
 -/
 
 open Lean Lake Lake.Usage
@@ -93,7 +94,11 @@ def main : IO UInt32 := do
     ("the githash", {base with toolchainGithash := "fedcba9876543210fedcba9876543210fedcba98"}),
     ("the release line", {base with release := "4.37.0"}),
     ("the toolchain digest of the graph's header", {base with toolchainDigest := "other"}),
-    ("precompile, which decide refuses on its own", {base with precompile := true})]
+    ("precompile, which decide refuses on its own", {base with precompile := true}),
+    ("a plugin's initializer given as the symbol lean derives from its file name", {base with
+      plugins := base.plugins.map fun p => {p with initFn? := none}}),
+    ("a plugin's initializer derived from a file name with the `_shared` suffix", {base with
+      plugins := base.plugins.map fun p => {p with path := "/w/libP_shared.so", initFn? := none}})]
   for (what, c) in same do
     check failures (compileIdentity c == id0) s!"the identity stays the same when {what} changes"
   let opts : LeanOptions := ⟨base.setup.options.values.insert `maxHeartbeats (.ofNat 1)⟩
@@ -116,7 +121,9 @@ def main : IO UInt32 := do
     ("a lean flag", {base with leanFlags := base.leanFlags.push "-DmaxRecDepth=1"}),
     ("the module", {base with module := `Demo.C, setup := {base.setup with name := `Demo.C}}),
     ("a plugin's initializer, its library's bytes the same", {base with
-      plugins := base.plugins.map fun p => {p with initFn := "initialize_Other"}}),
+      plugins := base.plugins.map fun p => {p with initFn? := some "initialize_Other"}}),
+    ("the initializer lean derives, when the library's file name changes", {base with
+      plugins := base.plugins.map fun p => {p with path := "/w/libQ.so", initFn? := none}}),
     ("the source name's spelling alone", {base with sourceName := "Demo/B.lean"})]
   for (what, c) in differ do
     check failures (compileIdentity c != id0) s!"the identity changes when {what} changes"
