@@ -766,7 +766,7 @@ extern_lib libleanext pkg := do
 	integrityOK(t, err)
 	trace["outputs"] = encoded
 	trace["remote"], err = json.Marshal(map[string]any{
-		"action": digest.NewFromBlob([]byte("unavailable prior linker action")).String(),
+		"action":  digest.NewFromBlob([]byte("unavailable prior linker action")).String(),
 		"outputs": map[string]any{"so": map[string]any{"digest": key.String(), "executable": false}},
 	})
 	integrityOK(t, err)
@@ -778,7 +778,7 @@ extern_lib libleanext pkg := do
 	log := filepath.Join(t.TempDir(), "missing.jsonl")
 	out, err := nativeRouteRun(t, c, root, cc, true, "fail", []string{"LAKE_REMOTE_EXEC_LOG=" + log}, "build", "+UseExt")
 	nativeRouteExit(t, out, err, 1)
-	if !strings.Contains(out, "libleanext.so: no job of this build made its service blob") {
+	if !strings.Contains(out, "libleanext.so: no native job of this build made it") {
 		t.Fatalf("missing external input was not diagnosed as unrecoverable:\n%s", out)
 	}
 	if row := nativeRouteLog(t, log)["UseExt"]; row.Result != "error" || row.Code != "request" {

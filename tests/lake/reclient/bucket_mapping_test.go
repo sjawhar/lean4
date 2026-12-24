@@ -19,8 +19,8 @@ import (
 	"sync"
 	"testing"
 
-	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
+	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 )
 
 type sharedBucketRequest struct {
@@ -333,8 +333,29 @@ func TestServiceRestoresFromSelectedBucketWithRetainedLocalMappings(t *testing.T
 			bucketRequireBuild(t, miss, root, true, append(settings,
 				"LAKE_REMOTE_EXEC_LOG="+log, "LAKE_REMOTE_CACHE_QUEUE=true"), "build", "+P.B")
 			traffic = b.traffic()
-			if len(traffic) != 2 || miss.compiles.Load() != 2 {
-				t.Fatalf("missing mappings: %v; expected two compiles, got %d", traffic, miss.compiles.Load())
+			// The retained read-only mappings may first read their archives, which the bucket
+			// still stores; the shared mapping lookups alone decide the result.
+			archiveReads := map[string]int{}
+			for _, m := range mappings {
+				for _, sha := range m.SHA256 {
+					archiveReads["/a/"+sha+".art"] = 0
+				}
+			}
+			mappingMisses := 0
+			for _, req := range traffic {
+				if req.method == http.MethodGet && req.status == http.StatusNotFound && strings.Contains(req.path, "/in/") {
+					mappingMisses++
+					continue
+				}
+				archive := "/a/" + filepath.Base(req.path)
+				reads, retained := archiveReads[archive]
+				if req.method != http.MethodGet || req.status != http.StatusOK || !retained || reads != 0 || !strings.HasSuffix(req.path, archive) {
+					t.Fatalf("missing mappings: unexpected bucket request %v in %v", req, traffic)
+				}
+				archiveReads[archive]++
+			}
+			if mappingMisses != 2 || miss.compiles.Load() != 2 {
+				t.Fatalf("missing mappings: %v; expected two mapping misses and two compiles, got %d and %d", traffic, mappingMisses, miss.compiles.Load())
 			}
 			requireNoBucketWrites(t, miss.cache)
 			for _, m := range mappings {

@@ -29,9 +29,9 @@ var lazyFaultNoCache = []string{"LAKE_ARTIFACT_CACHE=0", "LAKE_RESTORE_ARTIFACTS
 func lazyFaultTree(t *testing.T, extraA string) string {
 	t.Helper()
 	return writeCacheTestTree(t, lazyFaultPackage, map[string]string{
-		"P/A.lean": "def a : Nat := 1\n" + extraA,
-		"P/B.lean": "import P.A\ndef b : Nat := a + 1\n#eval s!\"importer marker {a}\"\n",
-		"P/C.lean": "import P.B\ndef c : Nat := b + a\n",
+		"P/A.lean":  "def a : Nat := 1\n" + extraA,
+		"P/B.lean":  "import P.A\ndef b : Nat := a + 1\n#eval s!\"importer marker {a}\"\n",
+		"P/C.lean":  "import P.B\ndef c : Nat := b + a\n",
 		"Read.lean": "import P.B\n#eval s!\"reader marker {b + a}\"\n",
 	})
 }
@@ -71,15 +71,28 @@ func lazyFaultHashForA(cmd *repb.Command) bool {
 		slices.Contains(args[3:], "lib/"+lazyFaultPackage+"/P/A.olean")
 }
 
-func lazyFaultHeldPack(t *testing.T, root, mod string) map[string][]byte {
+// lazyFaultHeldPack checks mod's usage pack against its service record. Each output named in fetched must have the
+// service's bytes; every other output must stay held on the service.
+func lazyFaultHeldPack(t *testing.T, root, mod string, fetched ...string) map[string][]byte {
 	t.Helper()
 	trace := lazyFaultTrace(t, root, mod)
 	stem := filepath.Join(root, integrityBuildDir, "lib/lean", mod)
 	parts := nativeMigrationPack(t, stem+".usepack")
 	integrityAbsent(t, stem+".usekey")
 	integrityAbsent(t, stem+".usepack.hash")
-	for ext := range trace.Remote.Outputs {
+	for _, ext := range fetched {
+		if trace.Remote.Outputs[ext].Digest == "" {
+			t.Fatalf("%s service record has no .%s output", mod, ext)
+		}
+	}
+	for ext, output := range trace.Remote.Outputs {
 		file := filepath.Join(root, integrityBuildDir, readerOutputPath(mod, ext))
+		if slices.Contains(fetched, ext) {
+			if got := digest.NewFromBlob(integrityRead(t, file)).String(); got != output.Digest {
+				t.Errorf("%s.%s has digest %s; service returned %s", mod, ext, got, output.Digest)
+			}
+			continue
+		}
 		integrityAbsent(t, file)
 		integrityAbsent(t, file+".hash")
 	}
@@ -155,7 +168,7 @@ func TestR25LazyCutoffKeepsImporterWithRecordedInputs(t *testing.T) {
 			for _, mod := range []string{"P/A", "P/B", "P/C"} {
 				logOutcomeAssert(t, cached, strings.ReplaceAll(mod, "/", "."), "cached", "")
 				want := nativeMigrationPack(t, filepath.Join(eager, integrityBuildDir, "lib/lean", mod+".usepack"))
-				parts := lazyFaultHeldPack(t, root, mod)
+				parts := lazyFaultHeldPack(t, root, mod, "olean")
 				if len(want["k"]) == 0 || !reflect.DeepEqual(parts, want) {
 					t.Fatalf("%s lazy pack changed the eager usage key or sidecar bytes", mod)
 				}
@@ -183,7 +196,8 @@ func TestR25LazyCutoffKeepsImporterWithRecordedInputs(t *testing.T) {
 			if mode == "separate-build" {
 				_, rows := lazyFaultBuild(t, c, root, lazy, "+P.A")
 				logOutcomeAssert(t, rows, "P.A", "executed", "")
-				lazyFaultHeldPack(t, root, "P/A")
+				lazyFaultHeldPack(t, root, "P/A", "olean")
+				// The cutoff fetched the new A.olean; the next build must fetch it again from A's trace.
 				integrityOK(t, os.Remove(lostReaderFile(root, "A", "olean")))
 			}
 			// After a separate producer build, the next process must use the trace/pack, not in-memory digests.
@@ -243,7 +257,7 @@ func TestR25LazyCutoffKeepsImporterWithRecordedInputs(t *testing.T) {
 			delete(reads, key)
 			lazyFaultRequireReads(t, c, reads)
 			for _, mod := range []string{"P/A", "P/B", "P/C"} {
-				lazyFaultHeldPack(t, root, mod)
+				lazyFaultHeldPack(t, root, mod, "olean")
 			}
 		})
 	}
@@ -414,7 +428,7 @@ func TestR25LazyCutoffReadsModuleSystemInputs(t *testing.T) {
 	var wantRows map[string]nativeRouteRow
 	for _, mode := range []string{"0", "1"} {
 		root := writeCacheTestTree(t, lazyFaultPackage, map[string]string{
-			"M.lean": "module\npublic def m : Nat := 2\n",
+			"M.lean":   "module\npublic def m : Nat := 2\n",
 			"P/B.lean": "import M\ndef b : Nat := m\n",
 		})
 		config := filepath.Join(root, "lakefile.toml")
@@ -460,7 +474,7 @@ func TestR25LazyCutoffReadsModuleSystemInputs(t *testing.T) {
 				delete(reads, key)
 			}
 			lazyFaultRequireReads(t, c, reads)
-			lazyFaultHeldPack(t, root, "M")
+			lazyFaultHeldPack(t, root, "M", readerImportExts...)
 		}
 	}
 }
@@ -479,18 +493,25 @@ func TestLazyCutoffRestoresHeldOutputsFromUsageIndex(t *testing.T) {
 	want := lazyFaultTrace(t, seed, "P/B")
 	mapping := filepath.Join(c.cache, "outputs", lazyFaultPackage, want.DepHash+".json")
 	integrityOK(t, os.Remove(mapping))
-	fresh, before := lazyFaultTree(t, edit), len(calls())
+	fresh, before, executes := lazyFaultTree(t, edit), len(calls()), c.fake.executeCount.Load()
 	out, rows := lazyFaultBuild(t, c, fresh, flags, "+P.B")
 	logOutcomeAssert(t, rows, "P.B", "kept", "")
-	if !strings.Contains(out, "usage index: restored") || strings.Contains(out, "quarantine") || len(lazyFaultModuleCalls(calls()[before:])) != 0 {
-		t.Fatalf("fresh lazy checkout did not use the index instead of compiling:\n%s", out)
+	// Only the worker probe may reach Execute: no compile, replay or hash action.
+	ran := c.fake.executeCount.Load() - executes
+	for _, call := range calls()[before:] {
+		if nativeRouteProbe(call.command) {
+			ran--
+		}
+	}
+	if !strings.Contains(out, "usage index: restored") || strings.Contains(out, "quarantine") || ran != 0 {
+		t.Fatalf("fresh lazy checkout did not use the index without running an action (%d non-probe Execute requests):\n%s", ran, out)
 	}
 	got := lazyFaultTrace(t, fresh, "P/B")
 	if !reflect.DeepEqual(want.Remote, got.Remote) || got.DepHash != want.DepHash {
 		t.Fatalf("the index changed the original importer action or its current input key: got %+v, want %+v", got, want)
 	}
-	lazyFaultHeldPack(t, fresh, "P/A")
-	lazyFaultHeldPack(t, fresh, "P/B")
+	lazyFaultHeldPack(t, fresh, "P/A", "olean")
+	lazyFaultHeldPack(t, fresh, "P/B", "olean")
 }
 
 func TestLazyCutoffIsOffWhenUnset(t *testing.T) {
@@ -1029,11 +1050,30 @@ func TestLostLazyReaderMatchesEagerCommandOutput(t *testing.T) {
 	want := read(eager, eagerEnv)
 	lazy := lostReaderTree(t, lostReaderA)
 	f.mustRun(t, lazy, lostReaderEnv, "build", "+P.B")
-	integrityAbsent(t, lostReaderFile(lazy, "A", "olean"))
+	aFile := lostReaderFile(lazy, "A", "olean")
+	integrityAbsent(t, aFile)
 	a := seed[0].output(t, "olean")
+	producer, _, _ := lostReaderAction(t, lazy, "A")
+	compiles := len(f.compilesAfter(t, 0))
 	f.lose(a)
-	got := read(lazy, lostReaderEnv)
+	executes := f.buildExecutes()
+	out, err := f.run(t, lazy, true, lostReaderEnv, "env", f.lean, "P/C.lean")
+	requireLostReaderDiagnostic(t, out, err, lazy, "A", "olean")
 	f.requireMiss(t, a)
+	if ran := f.buildExecutes() - executes; ran != 0 {
+		t.Fatalf("the reader sent %d build Execute requests for the lost import", ran)
+	}
+	integrityAbsent(t, aFile)
+	f.mustRun(t, lazy, lostReaderEnv, "build", "+P.A:olean")
+	replay := f.requireCompiles(t, compiles, "A")[0]
+	if replay.action != producer || !replay.skipCache || replay.output(t, "olean") != a {
+		t.Fatalf("explicit build did not replay A's recorded action %s past the cache: %+v", producer, replay)
+	}
+	executes = f.buildExecutes()
+	got := read(lazy, lostReaderEnv)
+	if ran := f.buildExecutes() - executes; ran != 0 {
+		t.Fatalf("the reader sent %d build Execute requests after the explicit repair", ran)
+	}
 	if !strings.Contains(want, "reader result: 3") || got != want || strings.Contains(got, "unreachable") {
 		t.Fatalf("the repaired reader changed the eager command output:\neager:\n%s\nrepaired:\n%s", want, got)
 	}
@@ -1173,9 +1213,9 @@ func TestEagerCutoffOutageDoesNotPublishHeldImporterOutputs(t *testing.T) {
 	root := lazyFaultTree(t, "")
 	flags := append(slices.Clone(lazyFaultNoCache), "LAKE_USAGE_CUTOFF=1", "LAKE_USAGE_CUTOFF_KEEP=1")
 	lazyFaultBuild(t, c, root, append(slices.Clone(flags), "LAKE_REMOTE_EXEC_LAZY=1"), "+P.B")
-	lazyFaultHeldPack(t, root, "P/B")
-	trace, pack := lostReaderFile(root, "B", "trace"), lostReaderFile(root, "B", "usepack")
-	savedTrace, savedPack := integrityRead(t, trace), integrityRead(t, pack)
+	lazyFaultHeldPack(t, root, "P/B", "olean")
+	trace, pack, olean := lostReaderFile(root, "B", "trace"), lostReaderFile(root, "B", "usepack"), lostReaderFile(root, "B", "olean")
+	savedTrace, savedPack, savedOlean := integrityRead(t, trace), integrityRead(t, pack), integrityRead(t, olean)
 	reads := lazyFaultOutputReads(t, c, root, "P/B")
 	integrityOK(t, os.WriteFile(filepath.Join(root, "P/A.lean"),
 		[]byte("def a : Nat := 1\ndef unrelated : Nat := 9\n"), 0644))
@@ -1191,7 +1231,8 @@ func TestEagerCutoffOutageDoesNotPublishHeldImporterOutputs(t *testing.T) {
 	}) {
 		t.Fatalf("the worker verification did not hit the planted outage:\n%s", out)
 	}
-	for _, ext := range []string{"olean", "ilean", "c"} {
+	integrityEqual(t, olean, savedOlean)
+	for _, ext := range []string{"ilean", "c"} {
 		integrityAbsent(t, lostReaderFile(root, "B", ext))
 	}
 	lazyFaultRequireReads(t, c, reads)

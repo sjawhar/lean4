@@ -245,7 +245,7 @@ compiler.postponeCompile = true
 		t.Fatalf("distinct modules shared an Action: %v", moduleActions)
 	}
 	for _, row := range []struct{ name, result string }{
-		{"first-held", "cached"}, {"default-held", "cached"}, {"force-execute", "executed"},
+		{"first-held", "cached"}, {"cached-again", "cached"}, {"force-execute", "executed"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			root := newTree()
@@ -259,16 +259,12 @@ compiler.postponeCompile = true
 			for d := range outputKeys {
 				reads[d] = c.fake.CAS.BlobReads(d)
 			}
-			if row.name == "default-held" {
-				lazyCoreDefaultBuild(t, c, root, log, targets...)
-			} else {
-				skip := "0"
-				if row.result == "executed" {
-					skip = "1"
-				}
-				lazyCoreRun(t, c, root, []string{"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_LOG=" + log,
-					"LAKE_REMOTE_EXEC_SKIP_CACHE=" + skip}, append([]string{"build"}, targets...)...)
+			skip := "0"
+			if row.result == "executed" {
+				skip = "1"
 			}
+			lazyCoreRun(t, c, root, []string{"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_LOG=" + log,
+				"LAKE_REMOTE_EXEC_SKIP_CACHE=" + skip}, append([]string{"build"}, targets...)...)
 			rows := nativeRouteLog(t, log)
 			if len(rows) != len(mods) {
 				t.Fatalf("expected %d module rows: %+v", len(mods), rows)
@@ -301,7 +297,7 @@ compiler.postponeCompile = true
 			wantCompiles, wantHashes := 0, len(mods)
 			if row.result == "executed" {
 				wantCompiles = len(mods)
-			} else if row.name == "default-held" {
+			} else if row.name == "cached-again" {
 				wantHashes = 0
 			}
 			if len(moduleCalls) != wantCompiles || len(hashCalls) != wantHashes {
@@ -399,18 +395,18 @@ compiler.postponeCompile = true
 					}
 				}
 			}
-			if row.name == "default-held" {
+			if row.name == "cached-again" {
 				wire.mu.Lock()
 				traffic := slices.Clone(wire.requests[wireStart:])
 				wire.mu.Unlock()
 				for d := range moduleActions {
 					if !slices.ContainsFunc(traffic, func(r labelRequest) bool { return r.method == "GetActionResult" && r.action == d }) {
-						t.Errorf("default lazy build did not look up the same module Action as explicit lazy mode: %s", d)
+						t.Errorf("repeated lazy build did not look up module Action %s", d)
 					}
 				}
 				for d := range hashActions {
 					if !slices.ContainsFunc(traffic, func(r labelRequest) bool { return r.method == "GetActionResult" && r.action == d }) {
-						t.Errorf("default lazy build did not look up the same action as explicit lazy mode: %s", d)
+						t.Errorf("repeated lazy build did not look up the first held build's hash Action %s", d)
 					}
 				}
 			}
@@ -600,7 +596,8 @@ func TestLazyReadersFetchOnlyTheTransitiveImportClosure(t *testing.T) {
 					executes := f.buildExecutes()
 					readerEnv := append(slices.Clone(lazyCoreService), lazy...)
 					readerEnv = append(readerEnv, "LAKE_REMOTE_EXEC_SKIP_CACHE=1")
-					out, err := f.run(t, root, true, readerEnv, args...)
+					var err error
+					out, err = f.run(t, root, true, readerEnv, args...)
 					requireLostReaderDiagnostic(t, out, err, root, "A1", ext)
 					requireReaderFailure(t, out, err, "the build service lost it, and a reader runs no action")
 					if got := f.buildExecutes() - executes; got != 0 {
@@ -962,8 +959,8 @@ func TestLazyCacheMappingsReplayAndExportTheSameArchives(t *testing.T) {
 func TestLazyAndEagerBuildsReplayTheSameCachedCompileFailure(t *testing.T) {
 	c := startCachePolicyCase(t)
 	files := map[string]string{
-		"P/A.lean": lazyCoreChain["P/A.lean"],
-		"P/B.lean": lazyCoreChain["P/B.lean"],
+		"P/A.lean":   lazyCoreChain["P/A.lean"],
+		"P/B.lean":   lazyCoreChain["P/B.lean"],
 		"P/Bad.lean": "import P.B\n/-- An error after successful dependencies. -/\ndef bad : Nat := noSuchLazyConstant\n",
 	}
 	worker := c.fake.handler

@@ -81,7 +81,7 @@ func TestLazyServiceSettingAndEagerReplay(t *testing.T) {
 			}
 			outputs := map[string]materializedOutput{}
 			for _, mod := range []string{"A", "B", "C"} {
-				record := lazyCoreTraceAt(t, tree, "P."+mod).Remote
+				record := lazyCoreTraceAt(t, tree, "P/"+mod).Remote
 				if _, ok := record.Outputs["olean"]; !ok {
 					t.Fatalf("P.%s service trace has no olean output", mod)
 				}
