@@ -216,7 +216,8 @@ printf 'import T.RC\ninstance rp2 : RC := ⟨2⟩\n' > T/RP2.lean
 printf 'import T.RP2\nimport T.RP1\ndef rumb : Nat := 0\n' > T/RUmb.lean
 printf 'import T.RUmb\nimport T.GateY\nexample : RC.v = 1 := rfl\n' > T/ReplUse.lean
 # A build that does not repeat (the determinism control): T.Stamp, which imports the edited T.StampEdit, defines the
-# time of its compile
+# time of its compile when stamp.on exists, and 0 otherwise (every build of `verify` compiles every module of the
+# workspace, so T.Stamp is noisy only in the control's run)
 printf 'def sb : Nat := 1\n' > T/StampBase.lean
 printf 'import T.StampBase\nimport T.GateY\ndef se : Nat := sb\n' > T/StampEdit.lean
 cat > T/Stamp.lean <<'EOF'
@@ -224,7 +225,7 @@ import Lean
 import T.StampEdit
 open Lean Elab Command in
 run_cmd do
-  let t ← IO.monoNanosNow
+  let t ← if ← System.FilePath.pathExists "stamp.on" then IO.monoNanosNow else pure 0
   elabCommand (← `(def stamp : Nat := $(quote t)))
 example : se = 1 := rfl
 EOF
@@ -922,10 +923,12 @@ test_status 1 usage-imports verify --manifest unused.json --report unused-report
 test_cmd $FIX vexpect plant-verify.json dropped 'T.Unused remove=dropped' plant=detected determinism=ok
 test_cmd_fails grep -F usageImportsPlanted T/Unused.lean
 
-# The determinism control: T.Stamp's compile writes its time, so its outputs differ between two builds of the same
-# sources, and no proposal whose cone holds it can be certified
+# The determinism control: with stamp.on, T.Stamp's compile writes its time, so its outputs differ between two builds
+# of the same sources, and no proposal can be certified
+touch stamp.on
 test_status 2 usage-imports verify --manifest stamp.json --report stamp-report.json --out stamp-verify.json \
   $(targets $STAMP)
+rm stamp.on
 test_cmd $FIX vexpect stamp-verify.json invalid 'T.StampEdit remove=invalid' determinism=differs:T.Stamp
 
 # U.Mid: `verify` finds it as Lake does, and verifies dropping its unread import of T.Y
