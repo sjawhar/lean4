@@ -2634,7 +2634,7 @@ def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtens
 def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) : Array α :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name #[] else
-  -- usage selector: ir
+  -- usage selector: loaded
   let env := if usageReadsEnabled () then noteUsageModule ext.name m.module env else env
   ext.getModuleIREntriesRaw env m
 
