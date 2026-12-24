@@ -293,8 +293,9 @@ structure OwnData where
   /-- The own-table part of `sig` of each of the view's kernel constants (`sigTableDigests`), from its arrays. -/
   sigTables : Thunk (Std.HashMap Name Digest)
 
-/-- `OwnData` of view `view` of module `module` from one part's data: a data part, or the last IR part for `ir`. -/
-def OwnData.ofModuleData (module : Name) (view : View) (d : ModuleData)
+/-- `OwnData` of view `view` of module `module` from one part's data: a data part, or the last IR part for `ir`.
+Private, as its `sig` items digest the part's entries unrecorded (`sigTableDigests`), for the usage writers. -/
+private def OwnData.ofModuleData (module : Name) (view : View) (d : ModuleData)
     (ext? : Name → Option (PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)) : OwnData :=
   let entries : NameMap (Array EnvExtensionEntry) := d.entries.foldl (fun m (n, es) => m.insert n es) {}
   let extra : NameHashSet := d.extraConstNames.foldl (·.insert ·) {}
