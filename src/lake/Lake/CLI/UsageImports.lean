@@ -3414,7 +3414,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   let mut nondetOutputs : Std.HashSet (Name × String) := {}
   let mut nondetFiles : Std.HashSet String := {}
   -- Of each module output seen to differ between two builds of the original sources (the baseline's, a restored
-  -- build), every digest those builds gave it, by its path: a round's value among them is not the round's edit's
+  -- build), every digest those builds gave it, by its path (rule (a), step 7)
   let mut origDigests : Std.HashMap String (Array String) := {}
   let kindPath (m : Name) (k : String) : Option String :=
     (((owners.byModule[m]?).getD #[]).find? (·.1 == k)).map (·.2.1)
@@ -4082,7 +4082,9 @@ def runApply (path : FilePath) : IO UInt32 := do
     throw <| IO.userError s!"the verification {path} is incomplete (its run did not end), so it certifies no edit"
   unless (← ex ((field v "errors").bind (·.getArr?))).isEmpty do
     throw <| IO.userError s!"the verification {path} has errors, so it certifies no edit"
-  -- The cone guard. A difference between two builds of the same sources (any `when`: `baseline`, `round <n>`,
+  -- The verdict and cone guards. A row's patch is written only when a proposal of the row is `verified`: a patch on a
+  -- row with no verified proposal (a record edited, or written by another tool) is refused by the row's name, before
+  -- anything is written. A difference between two builds of the same sources (any `when`: `baseline`, `round <n>`,
   -- `restored`, `restored <pass>`) of a module in the cone of a row this would write means that row's verdict
   -- compared bytes that are not a function of the sources. `verify` writes each such row's cone and the modules of
   -- the build graph each difference stands for; this reads them and computes neither, so a row without its cone or
@@ -4092,6 +4094,10 @@ def runApply (path : FilePath) : IO UInt32 := do
   for r in ← ex ((field v "rows").bind (·.getArr?)) do
     if (r.getObjValD "patch").isNull then continue
     let rn ← ex ((field r "name").bind (nameOfJson ·))
+    let verdict (k : String) : String := (r.getObjValD k).getStr?.toOption.getD "absent"
+    unless verdict "remove" == "verified" || verdict "replace" == "verified" do
+      throw <| IO.userError s!"the verification {path} gives the row {rn} a patch, but no proposal of it is verified \
+        (remove {verdict "remove"}, replace {verdict "replace"}), so it certifies no edit"
     let some cone := (r.getObjValD "cone").getArr?.toOption
       | throw <| IO.userError s!"the verification {path} gives no cone for the row {rn}, so it certifies no edit"
     let names ← cone.mapM fun c => ex (nameOfJson c)

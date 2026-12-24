@@ -1,9 +1,13 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 32, 2026-12-24.
+Revision 33, 2026-12-24.
 
 Changes:
 
+- Revision 33 (SpeedLead's deep gate on 0215808987be, findings 1 to 3): `verify`'s verdicts hold for builds under the
+  environment it forces, which the record writes (`environment.build`); a module whose elaboration reads a variable
+  `verify` sets is outside the guarantee (Limits). `apply` writes a patch only on a row with a `verified` proposal,
+  and refuses any other by the row's name, writing nothing (section `apply`).
 - Revision 32 (SpeedLead's deep gate on 6afd112e, F6, A1, S-4, S-5): Revision 31's compile again on the round's
   sources is gone: a kind that differs between two compiles may carry an edit's change too, and no rule on one
   output's values can tell the two apart. Noise is removed instead: `verify` builds with `LEAN_BACKTRACE=0`, as the
@@ -1036,8 +1040,9 @@ the next `apply` of that verification puts every target back to its original byt
 temporary files, removes the journal, says how many files it put back, and exits 2 without applying; the run after
 applies. Last, every target is read back and must hold its `after` bytes; if one does not, every original is put
 back. It refuses (exit 2, naming the file and leaving the tree as it was) a verification whose `errors` is not empty;
-when it would write a patch, one whose row of that patch has no `cone` or a `cone` without its own module, one with a
-`determinism.differ` entry (any `when`) whose `modules` are none or name one that is not a name, and one with an entry
+when it would write a patch, one with a patch on a row none of whose proposals is `verified` (named by the row), one
+whose row of that patch has no `cone` or a `cone` without its own module, one with a `determinism.differ` entry (any
+`when`) whose `modules` are none or name one that is not a name, and one with an entry
 of a module in the `cone` of a row it would write (that row's verdict compared bytes that are not a function of the
 sources): it reads the cones and the modules, and computes neither; and a recorded input that changed, a file that is
 not the source `verify` edited (a patch applied already, a source edited since, or another form of the cut), an edit
@@ -1100,6 +1105,10 @@ but the edited modules' sources and the parts of their files that carry their he
 - A message log that is not a function of the sources (a time, a counter, a panic's backtrace when `LEAN_BACKTRACE`
   is not 0) differs between two compiles and is compared, so a proposal whose round compiles such a module again is
   dropped or split: the module must be fixed or the noise removed from the builds.
+- Its verdicts hold for builds under the environment it forces (`environment.build`: `LAKE_USAGE_CUTOFF=false`,
+  `LAKE_ARTIFACT_CACHE=false`, `LAKE_COMPILE_ENV_DIR`, `LEAN_BACKTRACE=0`). A module whose elaboration reads one of
+  those variables (`IO.getEnv`, `System.getEnv`, with that name or a name computed at run time) can give in an
+  ordinary build a log or output that no build of `verify` gave: it is outside the guarantee.
 - A file no module owns that differs from the baseline (an executable, a custom target's output) names no candidate:
   its round is split in halves down to the single candidate that changes it (step 8), which costs about log2 of the
   group's size extra rounds per such candidate, two builds each.
