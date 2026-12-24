@@ -24,6 +24,8 @@ source ../common.sh
 #              digests, one archive in two copies of the toolchain gives one
 #   corerecord a copy of the toolchain keeps from the store; a copy whose core `.qcontrib` was edited with its manifest
 #              line (the manifest replaced by a rename) is admitted but has another identity, and keeps nothing
+#   coreoutput a copy whose core `.olean` was edited with its manifest lines (manifest renamed) is refused by full
+#              verification (it derives compilerDigest again); with the digest rewritten too, it keeps nothing
 fails=0
 fail() { echo "FAILURE: $*"; fails=$((fails + 1)); }
 mkdir -p work
@@ -155,6 +157,16 @@ echo "T.K's identity under the two prefixes: $id1 / $id2"
 echo "# ROW verify"
 TV=$WORK/tc-verify
 copy_toolchain "$TV" || fail "verify: the copy does not verify: $(cat "$WORK/verify-tc-verify.log")"
+# The cost of each path on this toolchain: a full verification (every file hashed, the identity's files normalized and
+# compilerDigest derived again) and the stamp comparison a build runs (`admit`, no bytes read)
+t0=$(date +%s%N)
+"$TV/bin/lean" --verify-toolchain > "$WORK/verify-time.log" 2>&1 || fail "verify: a second full verification failed"
+t1=$(date +%s%N)
+lean --run ../compilerDigest/admit.lean "$TV" "$WORK/fb-verify" > "$WORK/admit-time.log" 2>&1 ||
+  fail "verify: the stamp comparison failed: $(cat "$WORK/admit-time.log")"
+t2=$(date +%s%N)
+echo "verify: $(du -sh "$TV" | cut -f1) toolchain, $(wc -l < "$TV/lib/lean/compiler-digest.manifest") manifest lines:" \
+  "full verification $(( (t1 - t0) / 1000000 )) ms, stamp comparison (lean --run, startup included) $(( (t2 - t1) / 1000000 )) ms"
 QC=$TV/lib/lean/Init/Prelude.qcontrib
 if [ ! -f "$QC" ]; then fail "verify: UNKNOWN: no core .qcontrib ($QC)"
 else
@@ -206,6 +218,79 @@ EOF
     fail "corerecord: UNKNOWN: the forged copy was not admitted, so the row shows nothing of the identity"
   fi
   expect cr2 T.K compile no-entry
+fi
+
+echo "# ROW coreoutput"
+# A copy whose core output (in compilerDigest's projection) was edited, its manifest's exact and normalized lines
+# rewritten to match and the manifest replaced by a rename: (a) with the manifest's digest kept, full verification
+# derives compilerDigest from the normalized bytes, finds another digest and refuses the copy (`toolchain-unverified`);
+# (b) with the digest line and the digest file rewritten to the new digest too, the copy is admitted but its
+# compilerDigest, and so every identity, is another, and nothing keeps. The edited file is `Std.Data.HashMap`'s `.olean`,
+# which T.K does not load, so the builds run whatever its bytes are.
+DIGEST_PY="$(cd ../../../.. && pwd)/script/usage/compiler-digest.py"
+CO=lib/lean/Std/Data/HashMap.olean
+# forge_core TOOLCHAIN PATH [digest]: one byte of PATH flipped in place (the size kept), its manifest lines rewritten,
+# with `digest` also the manifest's digest line and the digest file; the manifest replaced by a rename
+forge_core() {
+  python3 - "$DIGEST_PY" "$1" "$2" "${3:-}" <<'EOF'
+import importlib.util, os, sys
+script, root, rel, also_digest = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("compiler_digest", script)
+cd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cd)
+path = os.path.join(root, rel)
+with open(path, "r+b") as f:
+    f.seek(-1, 2)
+    b = f.read(1)
+    f.seek(-1, 2)
+    f.write(bytes([b[0] ^ 1]))
+man = os.path.join(root, cd.MANIFEST_FILE)
+lines = open(man).read().split("\n")
+githash = next(l.split("\t")[1] for l in lines if l.startswith("githash\t"))
+githash = "" if githash == "-" else githash
+norm, exact = cd.normalized_sha256(path, githash), cd.exact_sha256(path)
+identity = {}
+for i, l in enumerate(lines):
+    f = l.split("\t")
+    if len(f) == 3 and f[2] == rel:
+        assert f[0] != "null", f"{rel} is not in the compiler's identity"
+        lines[i] = "\t".join([norm, exact, rel])
+for l in lines:
+    f = l.split("\t")
+    if len(f) == 3 and f[0] != "null":
+        identity[f[2]] = f[0]
+if also_digest:
+    d = cd.digest_of(identity)
+    lines = [("digest\t" + d if l.startswith("digest\t") else l) for l in lines]
+    with open(os.path.join(root, cd.DIGEST_FILE) + ".forge", "w") as f:
+        f.write(d + "\n")
+    os.replace(os.path.join(root, cd.DIGEST_FILE) + ".forge", os.path.join(root, cd.DIGEST_FILE))
+    print(f"digest rewritten to {d[:16]}")
+open(man + ".forge", "w").write("\n".join(lines))
+os.replace(man + ".forge", man)
+print(f"forged {rel}: normalized {norm[:16]}")
+EOF
+}
+TOA=$WORK/tc-core-a TOB=$WORK/tc-core-b
+copy_toolchain "$TOA" || fail "coreoutput: copy a does not verify: $(cat "$WORK/verify-tc-core-a.log")"
+copy_toolchain "$TOB" || fail "coreoutput: copy b does not verify: $(cat "$WORK/verify-tc-core-b.log")"
+pkg "$WORK/co"
+build "$LEAN_ROOT" "$WORK/co" "$WORK/co-cache" co0 || fail "coreoutput: the first build failed"
+if [ ! -f "$TOA/$CO" ]; then fail "coreoutput: UNKNOWN: no core output $CO"
+else
+  forge_core "$TOA" "$CO" || fail "coreoutput: the forge (a) failed"
+  OUT=$("$TOA/bin/lean" --verify-toolchain 2>&1) && rc=0 || rc=$?
+  echo "verify (a): rc=$rc $OUT"
+  [ "$rc" != 0 ] && grep -q "is not the compilerDigest of the files' normalized bytes" <<<"$OUT" ||
+    fail "coreoutput: (a) verification did not refuse the forged core output: $OUT"
+  rm -rf "$WORK/co/.lake/build"
+  build "$TOA" "$WORK/co" "$WORK/co-cache" co1 || fail "coreoutput: the build with copy a failed"
+  expect co1 T.K compile toolchain-unverified
+  forge_core "$TOB" "$CO" digest || fail "coreoutput: the forge (b) failed"
+  rm -rf "$WORK/co/.lake/build"
+  build "$TOB" "$WORK/co" "$WORK/co-cache" co2 || fail "coreoutput: the build with copy b failed"
+  if grep -q 'toolchain-unverified' "$WORK/co2.log"; then fail "coreoutput: UNKNOWN: copy b was not admitted"; fi
+  expect co2 T.K compile no-entry
 fi
 
 echo "# ROW llvm"

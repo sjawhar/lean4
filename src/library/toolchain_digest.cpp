@@ -2,10 +2,15 @@
 Copyright (c) 2026 Theorem Labs. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 */
+#include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 #include <fcntl.h>
 #if defined(LEAN_WINDOWS)
 #include <io.h>
@@ -90,5 +95,190 @@ extern "C" LEAN_EXPORT obj_res lean_toolchain_file_sha256(b_obj_arg path, obj_ar
     SHA256_Final(lean_sarray_cptr(r), &ctx);
     return io_result_mk_ok(r);
 #endif
+}
+
+#ifndef LEAN_EMSCRIPTEN
+namespace {
+/* The normalization of `script/usage/compiler-digest.py` (`normalized_sha256`), which this follows step for step: the
+byte ranges that carry a stamp or an identifier the linker derives from the bytes, and the build's githash in a binary,
+are hashed as zeros, so that stamping the digest into the toolchain does not feed back into it. */
+constexpr size_t olean_header_size = 88;
+constexpr size_t olean_stamp_offset = 40;
+
+bool has_prefix(std::string const & d, char const * p, size_t n) { return d.size() >= n && memcmp(d.data(), p, n) == 0; }
+
+bool is_olean_bytes(std::string const & d) { return d.size() >= olean_header_size && has_prefix(d, "olean", 5); }
+
+bool is_binary_bytes(std::string const & d) {
+    if (has_prefix(d, "\x7f" "ELF", 4) || has_prefix(d, "!<arch>\n", 8) || has_prefix(d, "MZ", 2)) return true;
+    for (char const * m : {"\xfe\xed\xfa\xce", "\xce\xfa\xed\xfe", "\xfe\xed\xfa\xcf", "\xcf\xfa\xed\xfe", "\xca\xfe\xba\xbe"})
+        if (has_prefix(d, m, 4)) return true;
+    return false;
+}
+
+/* Every position of `needle` in `d`, overlapping ones included (`find_all`). */
+std::vector<size_t> find_all(std::string const & d, std::string const & needle) {
+    std::vector<size_t> out;
+    if (needle.empty()) return out;
+    for (size_t i = d.find(needle); i != std::string::npos; i = d.find(needle, i + 1)) out.push_back(i);
+    return out;
+}
+
+struct oob {};
+
+/* An unsigned integer of `n` bytes at `at`, in the byte order `little`; throws `oob` past the end (as `struct.error`). */
+uint64_t read_uint(std::string const & d, size_t at, size_t n, bool little) {
+    if (at + n > d.size() || at + n < at) throw oob();
+    uint64_t v = 0;
+    for (size_t k = 0; k < n; k++) {
+        uint64_t b = static_cast<unsigned char>(d[at + k]);
+        v |= little ? b << (8 * k) : b << (8 * (n - 1 - k));
+    }
+    return v;
+}
+
+/* `build_id_ranges`: the GNU build-id descriptors of an ELF file's `PT_NOTE` segments, a thin Mach-O file's `LC_UUID`;
+none when a read goes past the end. */
+std::vector<std::pair<uint64_t, uint64_t>> build_id_ranges(std::string const & d) {
+    std::vector<std::pair<uint64_t, uint64_t>> out;
+    try {
+        if (has_prefix(d, "\x7f" "ELF", 4)) {
+            if (d.size() < 6) throw oob();
+            bool wide = d[4] == 2, little = d[5] == 1;
+            uint64_t phoff = wide ? read_uint(d, 0x20, 8, little) : read_uint(d, 0x1C, 4, little);
+            uint64_t phentsize = read_uint(d, wide ? 0x36 : 0x2A, 2, little);
+            uint64_t phnum = read_uint(d, wide ? 0x38 : 0x2C, 2, little);
+            for (uint64_t k = 0; k < phnum; k++) {
+                uint64_t ph = phoff + k * phentsize;
+                if (read_uint(d, ph, 4, little) != 4) continue;  // PT_NOTE
+                uint64_t off = wide ? read_uint(d, ph + 8, 8, little) : read_uint(d, ph + 4, 4, little);
+                uint64_t size = wide ? read_uint(d, ph + 32, 8, little) : read_uint(d, ph + 16, 4, little);
+                uint64_t pos = off, end = off + size;
+                while (pos + 12 <= end) {
+                    uint64_t namesz = read_uint(d, pos, 4, little), descsz = read_uint(d, pos + 4, 4, little);
+                    uint64_t ntype = read_uint(d, pos + 8, 4, little);
+                    uint64_t name_at = pos + 12, desc_at = name_at + (namesz + 3) / 4 * 4;
+                    bool gnu = namesz == 4 && name_at + 4 <= d.size() && memcmp(d.data() + name_at, "GNU\0", 4) == 0;
+                    if (ntype == 3 && gnu) out.push_back({desc_at, desc_at + descsz});
+                    pos = desc_at + (descsz + 3) / 4 * 4;
+                }
+            }
+        } else if (has_prefix(d, "\xcf\xfa\xed\xfe", 4) || has_prefix(d, "\xce\xfa\xed\xfe", 4)) {
+            uint64_t ncmds = read_uint(d, 16, 4, true);
+            uint64_t pos = has_prefix(d, "\xcf\xfa\xed\xfe", 4) ? 32 : 28;
+            for (uint64_t k = 0; k < ncmds; k++) {
+                uint64_t cmd = read_uint(d, pos, 4, true), cmdsize = read_uint(d, pos + 4, 4, true);
+                if (cmd == 0x1B) out.push_back({pos + 8, pos + 24});  // LC_UUID
+                pos += cmdsize;
+            }
+        }
+    } catch (oob const &) {
+        return {};
+    }
+    return out;
+}
+
+/* The SHA-256 of `d` with each of `zero` (sorted) hashed as zeros, as `normalized_sha256` does: a range that starts
+before the end of the last one starts there, an empty one is skipped, and a range past the end of `d` hashes zeros
+for its whole length. */
+void normalized_hash(std::string const & d, std::vector<std::pair<uint64_t, uint64_t>> zero, unsigned char * out) {
+    std::sort(zero.begin(), zero.end());
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    uint64_t pos = 0;
+    static unsigned char const zeros[4096] = {0};
+    auto put = [&](uint64_t from, uint64_t to) {
+        from = std::min<uint64_t>(from, d.size()); to = std::min<uint64_t>(to, d.size());
+        if (to > from) SHA256_Update(&ctx, d.data() + from, to - from);
+    };
+    for (auto [start, end] : zero) {
+        start = std::max(start, pos);
+        if (end <= start) continue;
+        put(pos, start);
+        for (uint64_t n = end - start; n > 0;) {
+            size_t k = static_cast<size_t>(std::min<uint64_t>(n, sizeof(zeros)));
+            SHA256_Update(&ctx, zeros, k);
+            n -= k;
+        }
+        pos = end;
+    }
+    put(pos, d.size());
+    SHA256_Final(out, &ctx);
+}
+}
+#endif
+
+/* `Lean.Toolchain.fileDigests`: a file's exact SHA-256 and the SHA-256 of its normalized bytes (above; `githash` the
+build's, empty for none), from one read, observed as `fileSha256`'s read is. */
+extern "C" LEAN_EXPORT obj_res lean_toolchain_file_digests(b_obj_arg path, b_obj_arg githash, obj_arg) {
+#ifdef LEAN_EMSCRIPTEN
+    lean_internal_panic("lean_toolchain_file_digests requires OpenSSL");
+#else
+    char const * fname = string_cstr(path);
+    if (strlen(fname) != lean_string_size(path) - 1) return mk_embedded_nul_error(path);
+#if defined(LEAN_WINDOWS)
+    int fd = open(fname, O_RDONLY | O_BINARY | O_NOINHERIT);
+#else
+    int fd = open(fname, O_RDONLY | O_CLOEXEC);
+#endif
+    if (fd == -1) {
+        int e = errno;
+        lean_io_record_observe(fname, "digest", nullptr, 0, nullptr);
+        return io_result_mk_error(decode_io_error(e, path));
+    }
+    lean_io_record_fd(fname, "digest", fd, 0);
+    FILE * f = fdopen(fd, "rb");
+    if (f == nullptr) {
+        int e = errno;
+        close(fd);
+        return io_result_mk_error(decode_io_error(e, path));
+    }
+    lean_io_record_read_handle(fname, "digest", fd, f);
+    std::string data;
+    constexpr size_t chunk = 1 << 20;
+    std::unique_ptr<unsigned char[]> buf(new unsigned char[chunk]);
+    size_t n;
+    while ((n = fread(buf.get(), 1, chunk, f)) > 0) {
+        data.append(reinterpret_cast<char const *>(buf.get()), n);
+        lean_io_record_read_bytes(f, buf.get(), n);
+    }
+    int e = ferror(f) ? errno : 0;
+    lean_io_record_read_closed(f);
+    fclose(f);
+    if (e != 0) return io_result_mk_error(decode_io_error(e, path));
+    std::vector<std::pair<uint64_t, uint64_t>> zero;
+    bool binary = is_binary_bytes(data);
+    if (is_olean_bytes(data)) {
+        zero.push_back({olean_stamp_offset, olean_stamp_offset + olean_stamp_len});
+    } else if (binary) {
+        std::string marker(lean_olean_stamp_record, olean_stamp_marker_len);
+        for (size_t i : find_all(data, marker))
+            if (i + olean_stamp_marker_len + olean_stamp_len <= data.size())
+                zero.push_back({i + olean_stamp_marker_len, i + olean_stamp_marker_len + olean_stamp_len});
+    }
+    for (auto const & r : build_id_ranges(data)) zero.push_back(r);
+    std::string g(string_cstr(githash), lean_string_size(githash) - 1);
+    if (!g.empty() && binary)
+        for (size_t i : find_all(data, g)) zero.push_back({i, i + g.size()});
+    object * exact = lean_alloc_sarray(1, SHA256_DIGEST_LENGTH, SHA256_DIGEST_LENGTH);
+    SHA256(reinterpret_cast<unsigned char const *>(data.data()), data.size(), lean_sarray_cptr(exact));
+    object * norm = lean_alloc_sarray(1, SHA256_DIGEST_LENGTH, SHA256_DIGEST_LENGTH);
+    normalized_hash(data, zero, lean_sarray_cptr(norm));
+    object * r = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(r, 0, exact);
+    lean_ctor_set(r, 1, norm);
+    return io_result_mk_ok(r);
+#endif
+}
+
+/* `Lean.Toolchain.bytesSha256`: the SHA-256 of a byte array. */
+extern "C" LEAN_EXPORT obj_res lean_toolchain_bytes_sha256(b_obj_arg bytes) {
+    object * r = lean_alloc_sarray(1, SHA256_DIGEST_LENGTH, SHA256_DIGEST_LENGTH);
+#ifdef LEAN_EMSCRIPTEN
+    lean_internal_panic("lean_toolchain_bytes_sha256 requires OpenSSL");
+#else
+    SHA256(lean_sarray_cptr(bytes), lean_sarray_size(bytes), lean_sarray_cptr(r));
+#endif
+    return r;
 }
 }
