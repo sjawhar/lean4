@@ -1231,12 +1231,42 @@ ia_files() {
 ia_x() { printf 'import T.A\n%s\ndef x0 : Nat := 0\n' "$1" > T/X.lean; }
 ia_attr_join_s0() { ia_files; ia_x ''; }
 ia_attr_join_s1() { uf_w T/G.lean 'import T.A' 'def gOther : Nat := 1' 'attribute [simp] T.aUsed'; ia_x 'import T.G'; }
-ia_attr_join_check() { uf_expect T.B compile; }
+ia_attr_join_check() { uf_expect T.B compile question '^entry Lean\.indirectModUseExt T\.aUsed providers$'; }
 ia_attr_join_obs=T.B
 # Twin: G gives the attribute to `aOther`, which B does not use; B's `.olean` records no use of G, so B keeps.
 ia_attr_join_twin_s0() { ia_files; ia_x ''; }
 ia_attr_join_twin_s1() { uf_w T/G.lean 'import T.A' 'def gOther : Nat := 1' 'attribute [simp] T.aOther'; ia_x 'import T.G'; }
 ia_attr_join_twin_check() { uf_expect T.B keep; }
+
+# A map declaration extension's entry under a declaration that another module holds (C1 row 4's field `none`): `K`
+# registers `kExt` through `mkMapDeclarationExtension`; `A` declares `aUsed` and gives it the entry 1; B prints
+# `kExt.find? env T.aUsed`, which reads only the declaring module's array. `J` joins B's closure through `X` and adds its
+# own entry under `T.aUsed` (2) with `PersistentEnvExtension.addEntry`, which the map reader never sees: B keeps.
+ek_files() {
+  uf_lib
+  uf_w T/K.lean 'import Lean' 'namespace T' \
+    'initialize kExt : Lean.MapDeclarationExtension Nat ← Lean.mkMapDeclarationExtension' 'end T'
+  ek_a 1
+  uf_w T/B.lean 'import T.A' 'import T.X' \
+    '#eval show Lean.CoreM Unit from do Lean.logInfo s!"k: {T.kExt.find? (← Lean.getEnv) `T.aUsed}"'
+  uf_w T/C.lean 'import T.B'
+  uf_w T.lean 'import T.C'
+}
+ek_a() { uf_w T/A.lean 'import T.K' 'def T.aUsed (n : Nat) : Nat := n + 1' "run_cmd Lean.modifyEnv (T.kExt.insert · \`T.aUsed $1)"; }
+ek_x() { printf 'import T.A\n%s\ndef x0 : Nat := 0\n' "$1" > T/X.lean; }
+ek_j() {
+  uf_w T/J.lean 'import T.A' \
+    'run_cmd Lean.modifyEnv fun env => T.kExt.toPersistentEnvExtension.addEntry env (`T.aUsed, 2)'
+  ek_x 'import T.J'
+}
+ek_map_nondecl_s0() { ek_files; ek_x ''; }
+ek_map_nondecl_s1() { ek_j; }
+ek_map_nondecl_check() { uf_expect T.B keep; uf_expect T.C keep; }
+# Twin: J joins the same way and the declaring module's own entry changes (3): B prints it, so B compiles on the entry.
+ek_map_nondecl_twin_s0() { ek_files; ek_x ''; }
+ek_map_nondecl_twin_s1() { ek_j; ek_a 3; }
+ek_map_nondecl_twin_check() { uf_expect T.B compile question '^entry T\.kExt T\.aUsed$'; }
+ek_map_nondecl_twin_obs=T.B
 
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
@@ -1256,4 +1286,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
-  ia_attr_join ia_attr_join_twin"
+  ia_attr_join ia_attr_join_twin ek_map_nondecl ek_map_nondecl_twin"
