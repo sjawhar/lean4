@@ -1028,7 +1028,7 @@ def extensionGroups : List (ReadClass × String × List Name) := [
     `Lean.Elab.PartialFixpoint.eqnInfoExt, `Lean.Elab.WF.eqnInfoExt, `envLinterSnapshotExt,
     `Lean.Meta.congrKindsExt, `Lean.Meta.eqnOptionsExt, `Lean.Meta.sparseCasesOnInfoExt,
     `Lean.Meta.funIndInfoExt, `Lean.Server.userRpcProcedures,
-    `Lean.protectedExt, `Lean.Meta.completionBlackListExt, `recExt,
+    `Lean.protectedExt, `Lean.Meta.completionBlackListExt, `recExt, `Lean.ModuleUsage.Strict.strictExtensionsExt,
     `Lean.backwardDefeqAttr, `Lean.defeqAttr, `Lean.IR.UnboxResult.unboxAttr,
     `Lean.Compiler.LCNF.taggedReturnAttr, `Lean.Elab.Term.elabWithoutExpectedTypeAttr, `Lean.Elab.Term.elabAsElim,
     `Lean.Elab.ComputedFields.computedFieldAttr, `Lean.Elab.incrementalAttr,
