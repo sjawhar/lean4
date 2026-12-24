@@ -10,3 +10,6 @@ Released under Apache 2.0 license as described in the file LICENSE.
    (`lean_runtime_after_load`). */
 extern "C" LEAN_EXPORT void lean_runtime_digest_startup();
 extern "C" LEAN_EXPORT void lean_runtime_after_load(char const * path);
+/* The import loader mapped module data (an `.olean`, which the read record binds as an `mmap`) at `start` (`mapped`
+   true), or is about to unmap it (false): the end-of-compile scan leaves such a mapping out without opening its file. */
+extern "C" LEAN_EXPORT void lean_runtime_module_data(void const * start, bool mapped);

@@ -22,6 +22,7 @@ Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
 #include "runtime/hash.h"
 #include "runtime/io.h"
 #include "runtime/compact.h"
+#include "runtime/runtime_digest.h"
 #include "runtime/buffer.h"
 #include "runtime/string_ref.h"
 #include "runtime/array_ref.h"
@@ -657,6 +658,8 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
 #endif
 #endif
 
+        if (is_mmap) lean_runtime_module_data(buffer, true);
+
         // A `--incr-load` snapshot bakes the whole environment into the region, including mutable
         // `IO.Ref`s (e.g. each `RealizationContext.realizeMapRef`). Realizing on top of a loaded
         // snapshot stores freshly heap-allocated objects through such a ref; their only root is the
@@ -745,6 +748,7 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
     lean_ctor_set(region, 1, lean_box(0));
     lean_dec_ref(region);
     if (is_mmap) {
+        lean_runtime_module_data(buffer, false);
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
         __lsan_unregister_root_region(buffer, full_sz);
