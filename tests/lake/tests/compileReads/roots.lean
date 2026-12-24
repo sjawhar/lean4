@@ -10,10 +10,15 @@ left out observations under a directory that is not the toolchain Lake runs give
 under it: the check is the record's, not an observation's. A record that names no `filtered` is taken to have left out
 observations under both its directories. A wrapped `lean` (a toolchain of links whose `bin/lean` is a script running
 the real one) runs from a `sysroot` Lake does not run, but a `libDir` it does: a record that left out observations
-under the `libDir` only keeps its key. A record of format version 6, which lacks observations that leave a compile with
-no key (a write over an existing file, `chmod`, `chdir`, the machine's state), is unknown. The record's filter pairs
-each of its directories with that directory's own real path: a spelling under the `sysroot` whose real path is under
-the real path of the `libDir` only (a `libDir` that is a link out of the `sysroot`) stays in the record.
+under the `libDir` only keeps its key. A record of format version 7, which lacks observations that leave a compile with
+no key (a TCP or UDP operation, an object the loader mapped after startup), is unknown. The record's filter leaves
+out only the import loader's own loads (phase `h`) of files the toolchain's manifest lists, and pairs each of its
+directories with that directory's own real path: a spelling under the `sysroot` whose real path is under the real path
+of the `libDir` only (a `libDir` that is a link out of the `sysroot`) stays in the record, and so does a load by
+compile-time code or of a file the manifest does not list. A socket operation (`tcp`, `udp`) and a read of
+`LD_LIBRARY_PATH` give no key; an object the loader mapped after startup with all its bytes (a plugin's dependency) is
+keyed with a check of those bytes, and one that matched no file at its path (`mapping`) gives no key. The module's
+record carries the checks no file Lake hashes covers, and `ModuleReads.trace?` makes them.
 -/
 open Lake System Lean
 
@@ -28,8 +33,19 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
      ("reads", toJson (obs.map fun o => #[o, "mmap", "h", "file", "", "", "", ""]))] ++
     (filtered?.map fun f => [("filtered", toJson f)]).getD []
   let v ← ModuleReads.ofLeanRecord file
-    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom}
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom}
   return v.reads
+
+/-- The verdict on a record of the toolchain `sysroot` that holds the entries `es`, whose key holds the values of the
+variables `keyedEnv`. -/
+def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (ranFrom : Array String)
+    (keyedEnv : Std.HashSet String := {}) : IO ReadVerdict := do
+  let file := dir / "reads.json"
+  IO.FS.writeFile file <| Json.compress <| Json.mkObj
+    [("version", toJson Lean.ReadRecord.version), ("cwd", toJson dir.toString), ("sysroot", toJson sysroot),
+     ("libDir", toJson s!"{sysroot}/lib/lean"), ("filtered", toJson (#[] : Array String)), ("reads", toJson es)]
+  ModuleReads.ofLeanRecord file
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom, keyedEnv}
 
 #eval show IO Unit from do
   -- Each failing check is printed, so that one run shows every check that fails
@@ -76,15 +92,15 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
   let r ← verdict dir real #[] ranFrom (filtered? := some #["handed"])
   check (!r.known) "a local record that left out the handed loads: no key"
   check (r.first? == some ("handed", "filtered")) "the verdict names what the record left out"
-  -- A record of version 6 lacks observations that version 7 records, so Lake cannot take its verdict
-  let file := dir / "v6.json"
+  -- A record of version 7 lacks observations that version 8 records, so Lake cannot take its verdict
+  let file := dir / "v7.json"
   IO.FS.writeFile file <| Json.compress <| Json.mkObj
-    [("version", toJson (6 : Nat)), ("cwd", toJson dir.toString), ("sysroot", toJson real),
+    [("version", toJson (7 : Nat)), ("cwd", toJson dir.toString), ("sysroot", toJson real),
      ("libDir", toJson s!"{real}/lib/lean"), ("filtered", toJson (#[] : Array String)),
      ("reads", toJson (#[] : Array (Array String)))]
   let v ← ModuleReads.ofLeanRecord file
-    {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom}
-  check (v.reads == .unknown) "a record of version 6: unknown"
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom}
+  check (v.reads == .unknown) "a record of version 7: unknown"
   -- The filter pairs each directory with its own real path. `pair/tc` is the sysroot, its `lib` a link to
   -- `pair/elsewhere`, so the libDir `pair/tc/lib/lean` is really `pair/elsewhere/lean`
   let pair := dir / "pair"
@@ -97,14 +113,65 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
   ln "../elsewhere" (pair / "tc" / "lib")
   ln ((← IO.FS.realPath (pair / "elsewhere" / "lean" / "x"))) (pair / "tc" / "bin" / "f")
   let tc := (← IO.FS.realPath (pair / "tc")).toString
-  let entry (p : String) : Array String := #[p, "open", "c", "file:1:0.000000000:0.000000000", "1", "2", "0", ""]
+  let x := (← IO.FS.realPath (pair / "elsewhere" / "lean" / "x")).toString
+  let entry (p : String) (phases := "h") : Array String :=
+    #[p, "open", phases, "file:1:0.000000000:0.000000000", "1", "2", "0", ""]
+  let listed : Std.HashSet String := ({} : Std.HashSet String).insert s!"{tc}/bin/g" |>.insert x
+  let filter (es : Array (Array String)) (listed := listed) :=
+    Lean.ReadRecord.filterEntries dir.toString tc s!"{tc}/lib/lean" es (listed := listed)
   -- `bin/f` is under the sysroot as spelled, and really under the libDir's real path only: it stays
-  let (kept, filtered) ← Lean.ReadRecord.filterEntries dir.toString tc s!"{tc}/lib/lean" #[entry s!"{tc}/bin/f"]
+  let (kept, filtered) ← filter #[entry s!"{tc}/bin/f"]
   check (kept == #[entry s!"{tc}/bin/f"] && filtered.isEmpty)
     "a spelling under the sysroot whose real path is under the libDir's real path only: kept"
-  -- The controls: a file under the sysroot, and one under the libDir, each really under its own directory, are left out
-  let (kept, filtered) ← Lean.ReadRecord.filterEntries dir.toString tc s!"{tc}/lib/lean"
-    #[entry s!"{tc}/bin/g", entry s!"{tc}/lib/lean/x"]
+  -- The controls: a file under the sysroot, and one under the libDir, each really under its own directory and listed by
+  -- the manifest, loaded by the import loader, are left out
+  let (kept, filtered) ← filter #[entry s!"{tc}/bin/g", entry s!"{tc}/lib/lean/x"]
   check (kept.isEmpty && filtered == #["libDir", "sysroot"])
-    "files under the sysroot and the libDir, really under their own directories: left out"
+    "listed files under the sysroot and the libDir, loaded by the import loader: left out"
+  -- The same files observed by compile-time code, also with the import loader, or not listed: kept
+  for phases in #["c", "hc"] do
+    let es := #[entry s!"{tc}/bin/g" phases, entry s!"{tc}/lib/lean/x" phases]
+    let (kept, filtered) ← filter es
+    check (kept == es && filtered.isEmpty) s!"listed files observed in phases {phases}: kept"
+  let es := #[entry s!"{tc}/bin/g", entry s!"{tc}/lib/lean/x"]
+  let (kept, filtered) ← filter es (listed := {})
+  check (kept == es && filtered.isEmpty) "files the manifest does not list, loaded by the import loader: kept"
+  -- A socket operation names no object a check can read again
+  for (name, op) in #[("Std.Internal.UV.TCP.Socket.bind", "tcp"), ("Std.Internal.UV.UDP.Socket.recv", "udp")] do
+    let v ← verdictOf dir real #[#[name, op, "c", "call", "", "", "0", ""]] ranFrom
+    check (!v.reads.known && v.reads.first? == some (name, op)) s!"a {op} operation: no key"
+  -- A read of `LD_LIBRARY_PATH`, whose toolchain entry the identity leaves out, gives no key even where the key holds
+  -- the variable's value; the control: a read of another variable the key holds is keyed
+  let keyedEnv : Std.HashSet String := ({} : Std.HashSet String).insert "LD_LIBRARY_PATH" |>.insert "LEAN_MANUAL_ROOT"
+  for state in #["set", "unset"] do
+    let v ← verdictOf dir real #[#["LD_LIBRARY_PATH", "getenv", "c", state, "", "", "0", ""]] ranFrom keyedEnv
+    check (!v.reads.known && v.reads.first? == some ("LD_LIBRARY_PATH", "getenv"))
+      s!"a read of LD_LIBRARY_PATH ({state}): no key"
+  let v ← verdictOf dir real #[#["LEAN_MANUAL_ROOT", "getenv", "c", "set", "", "", "0", ""]] ranFrom keyedEnv
+  check v.reads.known "a read of a variable the key holds: keyed"
+  -- An object the loader mapped after startup, outside the toolchain, with all its bytes: keyed, with the check of
+  -- them; the same row without its bytes (a load by compile-time code) and an object that matched no file: no key
+  let lib := (← IO.FS.realPath dir).toString ++ "/libdep.so"
+  let loadedWith (read : String) := #[lib, "dlopen", "c", "file:5:1.000000000:1.000000000", "1", "2", "0", read]
+  let loaded := loadedWith "5:0123456789abcdef"
+  let v ← verdictOf dir real #[loaded] ranFrom
+  check (v.reads.known && v.checks == #[{path := lib, op := "dlopen", expect := "bytes:5:0123456789abcdef"}] &&
+      v.reads.checks == v.checks)
+    s!"a loaded object with its bytes: keyed with their check, also in the record, got {repr v.reads} {repr v.checks}"
+  let readBack := match ModuleReads.fromJson? v.reads.toJson with | .ok r => r == v.reads | .error _ => false
+  check readBack "the record with its checks reads back as written"
+  let v ← verdictOf dir real #[loadedWith ""] ranFrom
+  check (!v.reads.known && v.reads.first? == some (lib, "dlopen")) "a dlopen without bytes: no key"
+  let v ← verdictOf dir real #[#[lib, "mapping", "c", "unmatched", "", "", "0", ""]] ranFrom
+  check (!v.reads.known && v.reads.first? == some (lib, "mapping")) "an unmatched mapping: no key"
+  -- Every reuse route makes the record's checks first (`ModuleReads.trace?`): a check that holds adds nothing, one that
+  -- does not adds a value no build has
+  let roots : ReadRoots := {workspace := dir, toolchain := ⟨real⟩}
+  IO.FS.writeFile lib "hello"
+  let fnv := String.ofList ((Nat.toDigits 16 (Lean.ReadRecord.digest "hello".toUTF8 5).toNat).leftpad 16 '0')
+  let r : ModuleReads := {checks := #[{path := lib, op := "dlopen", expect := s!"bytes:5:{fnv}"}]}
+  check (← r.trace? roots).isNone "a record whose check holds: no trace"
+  IO.FS.writeFile lib "jello"
+  check (← r.trace? roots).isSome "a record whose check fails: a trace no build has"
+  check (← ModuleReads.unknown.trace? roots).isSome "an unknown record: a trace no build has"
   if (← failures.get) == 0 then IO.println "ok"
