@@ -3625,31 +3625,61 @@ def orderImports (imports : Array Module) : JobM (Array Module) := do
         order := order.push mod
   return order
 
-def Module.remoteNeeds (mod : Module) (trace : BuildTrace) (stagedSource? : Option FilePath := none) :
-    Except PromotionError (Array Json × Array String) := do
+/--
+The declared inputs (`needs`) of `mod`'s remote compile: each file and directory at its path below the package
+directory, and again at `src/` with its path below the library's `srcDir`, where a reader that finds them from the
+compile's file name looks: the remote source is `srcRel`, `src/<Module>.lean`. A file that is the staged source, or
+whose two paths are the same, is staged once. Two different files at one path are an error.
+-/
+def Module.remoteNeeds (mod : Module) (trace : BuildTrace) (srcRel : String)
+    (stagedSource? : Option FilePath := none) : Except PromotionError (Array Json × Array String) := do
   let root := mod.pkg.dir.normalize
+  let srcParts? : Option (List String) := do
+    let rest := (← mod.lib.srcDir.normalize.toString.dropPrefix? root.toString).toString
+    guard (rest.isEmpty || rest.startsWith "/")
+    let parts := (FilePath.mk rest).components.filter fun c => c != "" && c != "."
+    if parts.contains ".." then none else some parts
+  let alias? (rel : String) : Option String := do
+    let src ← srcParts?
+    let parts := rel.splitOn "/"
+    guard (src.isPrefixOf parts && parts.length > src.length)
+    some ("src/" ++ "/".intercalate (parts.drop src.length))
   let mut files := #[]
   let mut dirs := #[]
+  let mut staged : Std.HashMap String FilePath := {}
   let mut seen : Std.HashSet FilePath := stagedSource?.elim {} fun p => {p.normalize}
   let relPath (path : FilePath) : Except PromotionError String :=
     match pathBelow? root path.normalize with
     | some rel => .ok rel
     | none => .error (.failed s!"{mod.name}: declared input {path} is outside its package root")
-  let pushFile (path : FilePath) (executable : Bool) := do
-    let rel ← relPath path
-    pure (Json.mkObj [("rel", rel), ("path", path.normalize.toString), ("executable", toJson executable)])
+  let mut pending : Array (FilePath × Bool) := #[]
   for input in trace.stagedInputs do
     match input with
     | .file path mode =>
       unless seen.contains path.normalize do
-        files := files.push (← pushFile path mode)
+        pending := pending.push (path, mode)
         seen := seen.insert path.normalize
     | .directory path members =>
-      if path.normalize != root then dirs := dirs.push (← relPath path)
+      if path.normalize != root then
+        let rel ← relPath path
+        dirs := dirs.push rel
+        if let some a := alias? rel then
+          unless dirs.contains a do dirs := dirs.push a
       for (file, mode) in members do
         unless seen.contains file.normalize do
-          files := files.push (← pushFile file mode)
+          pending := pending.push (file, mode)
           seen := seen.insert file.normalize
+  for (path, executable) in pending do
+    let rel ← relPath path
+    for name in #[some rel, (alias? rel).filter (· != rel)] do
+      let some name := name | continue
+      if name == srcRel then continue
+      if let some other := staged[name]? then
+        if other == path.normalize then continue
+        throw (.failed s!"{mod.name}: declared inputs {other} and {path} both stage at {name}")
+      staged := staged.insert name path.normalize
+      files := files.push (Json.mkObj
+        [("rel", name), ("path", path.normalize.toString), ("executable", toJson executable)])
   return (files, dirs)
 
 /--
@@ -4034,7 +4064,7 @@ partial def Module.remoteRunRequest [Monad m] [MonadJobK m] (mod : Module) (pres
   if let .error e := checkInputRootNames mod.name.toString names then
     return .error e
   let stagedSource? := if s.cfg.compilerReads then some presetup.srcFile else none
-  let (needs, inputDirs) ← match mod.remoteNeeds presetup.needsTrace stagedSource? with
+  let (needs, inputDirs) ← match mod.remoteNeeds presetup.needsTrace srcRel stagedSource? with
     | .ok r => pure r
     | .error e => return .error e
   let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++ importInputsJson ++
