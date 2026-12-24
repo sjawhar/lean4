@@ -55,7 +55,8 @@ name another one"
 
 # A compile on the service that loads a module library its request hands it (the library of a `precompileModules`
 # import, by digest) is keyed by that library: its outputs get a key and a store entry, and the next build sends no
-# Lean module to the service again. The C compiler runs as the fake runs it, with only `LAKE_REMOTE_EXEC_PATH`, so that
+# Lean module to the service again. Loading the library maps no host library, which no key binds: it names only the
+# libraries its own code calls. The C compiler runs as the fake runs it, with only `LAKE_REMOTE_EXEC_PATH`, so that
 # the module libraries have one set of bytes here and there.
 case_precompiled() (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_CACHE_DIR="$W/precompiled.cache"
@@ -126,7 +127,7 @@ case_unadmitted() (
 )
 
 # The cases named by `USAGE_REMOTE_FIXES_CASES` (separated by commas), else all of them; each runs alone
-cases=${USAGE_REMOTE_FIXES_CASES:-case_promoted,case_unadmitted}
+cases=${USAGE_REMOTE_FIXES_CASES:-case_promoted,case_precompiled,case_unadmitted}
 for c in ${cases//,/ }; do
   echo "# ${c#case_}"
   "$c"
