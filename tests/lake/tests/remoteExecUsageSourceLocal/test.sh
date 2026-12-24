@@ -79,7 +79,9 @@ LEAN
   test_exp "$after" = "$before"
   stem="$tree/$OUT/B"
   for ext in qtrace qcontrib; do test_exp -s "$stem.$ext"; done
-  assert_no_source_key T.B
+  # Neither compile has a key: A's renamed B's link, a write of the tree, and B's read the raced source. So no build
+  # wrote an entry, and the store has no index yet
+  test_exp ! -e "$(usage_store)/idx"
   unused_edit "$tree"
   build_at link-switch-edit "$tree" -v T.B:elabArts
   match_text 'Built T.B' "$W/link-switch-edit.out"
@@ -88,4 +90,8 @@ LEAN
   copy_source_reference "$tree" "$reference"
   LAKE_CACHE_DIR="$reference.cache" build_at link-switch-reference "$reference" T.B:elabArts
   test_cmd cmp "$stem.olean" "$reference/$OUT/B.olean"
+  # The edit build compiled both again, now with keys: A's entry shows that the store read here is the build's, and
+  # B's entries hold the compile of its first source
+  usage_has_entry "$(usage_store)" T.A
+  entries_bind_olean T.B "$reference/$OUT/B.olean"
 )
