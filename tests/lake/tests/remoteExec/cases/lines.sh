@@ -361,8 +361,10 @@ row_L9() (
     > "$LW/L9-platform.lean"
   platform=$("$LAKE" env lean "$LW/L9-platform.lean")
   platform=${platform#\"}; platform=${platform%\"}
+  # The remote scope's toolchain part is the toolchain's stamp (`Env.toolchainStamp`)
+  local stamp; stamp=$("$LAKE" env lean --compiler-digest); stamp=${stamp:0:40}
   test_cmd "$PYTHON" "$TEST_DIR/../remoteCacheRead/seed_remote.py" --store "$store/a0" \
-    --scope "v1/$("$LAKE" env lean --githash)/$platform/rx" --outputs "$LW/L9-outputs.jsonl" \
+    --scope "v1/$stamp/$platform/rx" --outputs "$LW/L9-outputs.jsonl" \
     --cache "$LAKE_CACHE_DIR" --build "$LW/L9-seed-build"
   enter L9; log_to L9
   FAKE_UNREACHABLE=1 LAKE_REMOTE_CACHE=ok LAKE_REMOTE_EXEC=grpc://fake:1 test_run build Rx
