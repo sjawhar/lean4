@@ -333,6 +333,18 @@ def main : IO UInt32 := do
   let privImport ← answerIn #[modRecord `L] #[{module := `L, isExported := false}] qmL (rootIsModule := true)
   check failures (plainImport.digest != allImport.digest) "module L: `import all` changes its answer"
   check failures (plainImport.digest != privImport.digest) "module L: a private import changes its answer"
+  -- What people read of a changed `module` answer names the modifier that changed: the current answer gives the loaded
+  -- view and the modifiers, a recorded one the modifiers it answers (`Answer.ofRecorded`, found among the 96
+  -- combinations), so a private import reads as losing `exported`; any other kind's recorded answer stays its hex
+  let hasSub (s t : String) : Bool := (s.splitOn t).length > 1
+  let recPlain := (Answer.ofRecorded qmL plainImport.digest).text
+  let recPriv := (Answer.ofRecorded qmL privImport.digest).text
+  check failures (plainImport.text.endsWith recPlain && privImport.text.endsWith recPriv && recPlain != recPriv &&
+      hasSub recPlain "exported" && !hasSub recPriv "exported")
+    s!"module L: the private import's render names `exported`: recorded {recPlain} → current {privImport.text}"
+  check failures ((Answer.ofRecorded {kind := .tables} (dig 3)).text == (dig 3).hex &&
+      (Answer.ofRecorded qmL Digest.absent).text == "absent")
+    "a recorded answer of another kind reads as its hex, an absent one as absent"
   -- `modulesUnder Lean` (C1 row 24), a root `module` file whose imports are `module` files
   let recs := #[modRecord `Lean, modRecord `Lean.X, modRecord `LeanX, modRecord `Other, modRecord `Lean.Y]
   let anyIR : Question := {kind := .modulesUnder, names := #[`Lean], field := .anyRuntimeIR}
