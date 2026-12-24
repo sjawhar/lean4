@@ -2055,12 +2055,19 @@ public def fetchNativeFiles (files : Array FilePath) : JobM Unit := do
     let some native ← nativeArtifact? file | continue
     let some output := native.output? | continue
     let some descr := native.descr? | continue
-    let shared ← pure ((← native.pkg.isArtifactCacheWritable) && (← native.pkg.restoreAllArtifacts))
-    if !shared && (← file.pathExists) then continue
-    let download? ← if shared then
-        let cache ← getLakeCache
-        pure (some fun epoch => cache.materializeHeldOutput s epoch output descr file)
-      else pure none
+    let shared := (← native.pkg.isArtifactCacheWritable) && (← native.pkg.restoreAllArtifacts)
+    let cache? ← if shared then some <$> getLakeCache else pure none
+    if let some cache := cache? then
+      let restored ← cache.withServiceOutputLock output.digest.hash do
+        let entry := cache.artifactDir / descr.relPath
+        if (← (entry.isSameFile file).toBaseIO) matches .ok true then return true
+        cache.restoreServiceOutput output descr file
+      if restored then continue
+    else if ← file.pathExists then
+      continue
+    let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
+    discard <| useService s outcome
+    let download? := cache?.map fun cache epoch => cache.materializeHeldOutput s epoch output descr file
     unless ← materializeHeldFiles? s native.action.target #[(output.digest, file, output.executable)]
         (download? := download?) do
       error s!"{file}: the build service did not supply the native output"

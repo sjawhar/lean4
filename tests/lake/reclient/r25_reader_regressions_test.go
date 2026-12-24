@@ -2,6 +2,7 @@ package fixtureloopback
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -83,7 +84,13 @@ func TestR25HeldReaderVerifiesToolchainBeforeBatch(t *testing.T) {
 
 func TestR25WorkspaceLeanFetchesHeldNativePlugin(t *testing.T) {
 	c, root, cc := startCachePolicyCase(t), nativeRouteTree(t, ""), newNativeRouteCC(t, false)
-	calls := observeNativeRoute(c, nil)
+	var refuse atomic.Bool
+	calls := observeNativeRoute(c, func(cmd *repb.Command) *repb.ExecuteResponse {
+		if refuse.Load() && nativeRouteProbe(cmd) {
+			return &repb.ExecuteResponse{Result: &repb.ActionResult{ExitCode: 1}}
+		}
+		return nil
+	})
 	env := []string{"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_ARTIFACT_CACHE=0", "LAKE_RESTORE_ARTIFACTS=0"}
 	readerWrite(t, root, "Nat0/Use.lean", `import Nat0.Tac
 example : nat0% = 0 := rfl
@@ -132,4 +139,25 @@ example : nat0% = 0 := rfl
 	}
 	integrityEqual(t, file, want)
 	integrityEqual(t, marker, []byte("9385"))
+
+	// Keep the materialized imports and the plugin trace, but remove the
+	// plugin itself. This run cannot rely on an earlier module-batch probe.
+	integrityOK(t, os.Remove(file))
+	integrityOK(t, os.Remove(marker))
+	refuse.Store(true)
+	tac := filepath.Join(root, readerBuildDir, "lib/lean/Nat0/Tac.olean")
+	if len(integrityRead(t, tac)) == 0 {
+		t.Fatal("native admission control needs a warm imported module")
+	}
+	reads, before := c.fake.CAS.BlobReads(key), len(calls())
+	out, err = nativeRouteRun(t, c, root, cc, true, "fail", env, "lean", "Nat0/Use.lean")
+	if got := c.fake.CAS.BlobReads(key); got != reads {
+		t.Errorf("unverified worker supplied held native plugin %s (%d new reads)", key, got-reads)
+	}
+	requireReaderFailure(t, out, err, "did not verify its toolchain")
+	if got := calls()[before:]; len(got) != 1 || !nativeRouteProbe(got[0].command) {
+		t.Errorf("warm native reader did not send exactly a compiler admission probe: %v", got)
+	}
+	integrityAbsent(t, file)
+	integrityAbsent(t, marker)
 }
