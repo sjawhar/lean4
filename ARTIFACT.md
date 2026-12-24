@@ -3,7 +3,7 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 32: Revision 23's `--scope`, `--coverage`, progress, records and `--roots`; the
+- Implements: INTERFACE.md Revision 33: Revision 23's `--scope`, `--coverage`, progress, records and `--roots`; the
   deep review's generated sources and `--roots` checks (24); the quality, deep and final gates on 932e1358 (25); the
   restored build's log-only rule (26), with SpeedLead's gates on 1664ecc4 (27); a library's binary owned by its linked
   modules and a cut reach blamed on its cut (28, the whole run nlk7v order 2); the deep and quality gates on fd3e1129
@@ -12,9 +12,10 @@ toolchain replaces this record.
   out, the guard's own-module and name checks), with each round's brief record in the progress log; the deep gates on
   4802c118 and 6afd112e (31, 32: a difference of a module outside a round's import cone is compared, but an output
   seen to differ whose round value a build of the original sources gave it; noise is removed from the builds, a
-  panic's backtrace by `LEAN_BACKTRACE=0`, not excepted); and analyze's linear reach checks and discovery orders in
+  panic's backtrace by `LEAN_BACKTRACE=0`, not excepted); the deep gate on 0215808987be (33: `apply` writes only rows
+  with a verified proposal; the guarantee's environment); and analyze's linear reach checks and discovery orders in
   module indices (`1e00bd15b149`, `33583b608b03`). `.usage` version 21, the base's.
-- Commit built: `115d78e400f7a212766d4f02de9b109362e88830` (sjawhar/lean4 `linux-2221/usage-imports`).
+- Commit built: `cf88bf59705964f84d7d5bfb64483f1cf089d702` (sjawhar/lean4 `linux-2221/usage-imports`).
 - Lean core: as at the base, `59bd785f9649`; since `c7d620eb5173` only `src/lake/Lake/CLI`, ARTIFACT.md,
   INTERFACE.md and the Lake tests changed. The toolchain differs from the base's in Lake alone: `Lake.UsageSidecar`
   and its `parse?` are public; the CLI has `lake usage-imports`; `Lake.compileLeanModule` writes the environment of
@@ -22,16 +23,43 @@ toolchain replaces this record.
   `Lake.recBuildWithIndex` appends each module whose outputs a build fetches, as the JSON array of its name's
   components, to `LAKE_FETCH_TRACE` when that variable is set (`src/lake/Lake/Build/Index.lean`, `traceModuleFetch`).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  `gs://theorem-build-io/out/linux/release-integration/115d78e400f7a212766d4f02de9b109362e88830/toolchains/usage-imports-main-4tl4g-j2p2x.tar.zst`,
-  1,048,897,466 bytes, SHA-256 `5418ca6bc867c61652fc03241a493fbf2f89be01c5953151dc3fd1931b62841d` (the Job's
-  receipt); the same bytes under `in/`, which build Jobs can read, as `toolchain-115d78e400f7-5418ca6bc867.tar.zst`,
-  generation `1798097172929354`.
-- `lean --githash`: `115d78e400f7a212766d4f02de9b109362e88830`.
-- `lake --version`: `Lake version 5.0.0-src+115d78e (Lean version 4.36.0)`.
-- Job: `usage-imports-main-4tl4g` in `builds-linux`, 2026-12-24T06:56:40Z to 07:25:09Z: a clean build exit 0 (release
+  `gs://theorem-build-io/out/linux/release-integration/cf88bf59705964f84d7d5bfb64483f1cf089d702/toolchains/usage-imports-main-n7qdl-m9rrp.tar.zst`,
+  1,049,459,020 bytes, SHA-256 `c6de26672d4d4f2f2a4560bd1e4df2623e31d7c0c2a7424ef4d8fbd57f51b46d` (the Job's
+  receipt); the same bytes under `in/`, which build Jobs can read, as `toolchain-cf88bf597059-c6de26672d4d.tar.zst`,
+  generation `1798117969971655`.
+- `lean --githash`: `cf88bf59705964f84d7d5bfb64483f1cf089d702`.
+- `lake --version`: `Lake version 5.0.0-src+cf88bf5 (Lean version 4.36.0)`.
+- Job: `usage-imports-main-n7qdl` in `builds-linux`, 2026-12-24T12:43:26Z to 13:12:16Z: a clean build exit 0 (release
   preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (97
-  cases) exit 0. Memory peak 17,581,318,144 bytes. Result archive
-  `gs://theorem-build-io/out/linux/release-integration/115d78e400f7a212766d4f02de9b109362e88830/build/usage-imports-main-4tl4g-j2p2x.tar.zst`.
+  cases) exit 0. Memory peak 17,590,665,216 bytes. Result archive
+  `gs://theorem-build-io/out/linux/release-integration/cf88bf59705964f84d7d5bfb64483f1cf089d702/build/usage-imports-main-n7qdl-m9rrp.tar.zst`.
+- Revision 33, red first (fast loop, server `12241227-14720f`, runs `/work/jobtpl-fast/runs/srv-12241227-14720f-N`):
+  `apply-guard` at `6bf983d3574f` on `115d78e400f7`'s code (run 6): `apply` writes T.Edit's patch on its row made
+  `unverified` (SpeedLead's capped-with-patch), exit 0. On `cf88bf597059`, `apply-guard`, `restored-log-cap` and
+  `max-rounds` pass (run 5), as do `usageImports` (run 9) and `usageImportsVerify` (run 10). Controls, each failing
+  `apply-guard`: `scratch/ui-r33-ctl-noverdict` (`93c1c20fedd2`, a patch written whatever its row's verdict; run 7:
+  `apply` exits 0) and `-noenv` (`32e5cdd21c10`, the record's `environment.build` without `LEAN_BACKTRACE`; run 8).
+  The forced environment was in the record already at `115d78e400f7` (`environment.build`, the same array the builds
+  run with); `apply-guard` now pins it. The `origDigests` comment (finding 3) changes no behaviour, so no test or
+  control can tell it.
+- The census of readers of `LEAN_BACKTRACE` over the whole runs' roots (machcsl-riscv `83a956a2`, CI's 1,330 roots,
+  a closure of 56,713 modules; Jobs `usage-imports-btcensus-nblmb`, `-btclass-qjpcx`, `-btdeps-jfmhg`,
+  `-btgen-q6dx8`, `-btgen2-9l2kw`, each streaming the sources inside the Job): 0 readers.
+  - The tree (`tree-machcsl-83a956a2-8eb9a6660ad6.tar.gz`): 91,458 `.lean` files, holding 56,220 of the closure's
+    modules. `LEAN_BACKTRACE` in a `.lean` file: 0. `IO.getEnv`/`System.getEnv`: 16 calls; 14 name a literal, none
+    `LEAN_BACKTRACE`; 2 name a value computed at run time, both in CI tools that are no module of the closure:
+    `tools/axiom_olean_check.lean:107` (run by `#eval`; its `get v` is called with `AXIOM_OLEAN_LIB`,
+    `AXIOM_OLEAN_CACHE`, `AXIOM_OLEAN_STATS`, `AXIOM_OLEAN_HASH`) and `tools/ci-gate/legacy_sorry_exceptions.lean:64`
+    (run from `main`; its `path key` is called with `LEGACY_SORRY_REQUEST`, `LEGACY_SORRY_ALLOW`,
+    `LEGACY_SORRY_RECEIPT`). A bare `getEnv` with an argument: 0. In 27,643 other files, `LEAN_BACKTRACE` once: a
+    Python test that sets it for its own subprocess.
+  - The dependencies at the manifest's revisions, fetched from GitHub in the Job: Qq `6d26f8bb` (28 `.lean`), batteries
+    `4453b52d` (271) and iris-lean `be8675ea` (315): `LEAN_BACKTRACE` 0, `IO.getEnv` 2, both literal, in batteries'
+    `scripts/`, no module of the closure. They hold 490 of the 493 closure modules the tree lacks.
+  - The other 3 (`Linux.Model.Draft.ExecCtxInstJointWGen`, `Linux.UnitTest.Boot.KthRootBootGen`,
+    `Linux.UnitTest.WitnessH.Gen.HValsLaws`) are generated in the build by `tools/unittest/gen_w2.py`,
+    `gen_kthroot_boot.py` and `gen_hvals_laws.py`, whose text holds no `IO.` and no `LEAN_BACKTRACE` (its two `getEnv`
+    are Lean's environment, with no argument): covered by their generators, not by the generated text.
 - Revision 32, red first (fast loop, server `12240619-74a5db`, runs `/work/jobtpl-fast/runs/srv-12240619-74a5db-N`):
   the tests (`ea5a3774f693`, run 1 as `d36df6e66847`) on `bf9f63cb08cb`'s code: `rv7-noise-edit`, `rv7-noise-edit2`
   and `rv7-coincide` end `verified` (rule (b) excepts V.Z's log, which carries the edit's change), `rv7-step-olean`
