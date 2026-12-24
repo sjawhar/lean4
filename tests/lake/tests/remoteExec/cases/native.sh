@@ -276,17 +276,17 @@ build_N11() (
 # object's job builds it on the service (`executed`, counted), and each consumer takes the service's bytes. The
 # libraries that link the objects, and Nat0.Use and Nat0, whose compiles load those libraries, are out of date, and
 # build on the service too. Nat0.Tac replays (`local-cache`, no record), and is promoted when its object's request
-# takes its C file. Use2's request takes Nat0's library by the digest of the service's output, and the files hold the
-# service's bytes
+# takes its C file. Use2's request takes Nat0's module library (D22) by the digest of the service's output, and the
+# files hold the service's bytes
 row_N11() (
   build_N11
   state N11; export FAKE_LOG="$NW/N11.fake.log"
   check_lines "$NW/N11.jsonl" --modules "$MODS" --expect 'Nat0|Nat0.Use|Use2:result=executed' \
     --expect 'Nat0.Tac:result=local-cache,action=null,outputs=null,code=null' \
     --expect "$OBJS|$LIBS:result=executed,action=digest,outputs=digests,exitCode=0,code=null" --unique
-  match_text "other actions: 0 cached, 6 executed, 0 local" "$NW/N11.out"
+  match_text "other actions: 0 cached, 7 executed, 0 local" "$NW/N11.out"
   test_cmd_eq "$NATIVES" natives
-  test_cmd by_service_digest Use2 native/Nat0:shared
+  test_cmd by_service_digest Use2 Nat0:dynlib
   test_cmd fake_bytes $FILES
   test_cmd "$PYTHON" "$TEST_DIR/probe_check.py" --fake "$FAKE_LOG" "inputs=$FAKE_CAS"
 )

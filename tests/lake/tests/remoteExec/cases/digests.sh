@@ -299,11 +299,13 @@ row_D7() (
 
 # D8: L5's tree (compiled with service mode off) with Rx.B changed, built through the service under each fallback:
 # Rx.A, which Rx.B imports, is promoted before Rx.B's run (and Rx.M before Rx's), and no action takes a file that
-# no action of the service wrote
+# no action of the service wrote. The row checks the promotions, so the decision is off for the tree's store
+# (`ctl/cutoff`, C4): with it on, Rx.C and Rx, which do not use Rx.B's new definition, are kept and send no request
 row_D8() (
   local fb
   for fb in local fail wait; do
     enter "D8-$fb"
+    usage_cutoff_off
     (unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_LOG; test_run build Rx)
     logs "D8-$fb"
     printf '\ndef b2 := b + 1\n' >> Rx/B.lean
