@@ -10,10 +10,12 @@ left out observations under a directory that is not the toolchain Lake runs give
 under it: the check is the record's, not an observation's. A record that names no `filtered` is taken to have left out
 observations under both its directories. A wrapped `lean` (a toolchain of links whose `bin/lean` is a script running
 the real one) runs from a `sysroot` Lake does not run, but a `libDir` it does: a record that left out observations
-under the `libDir` only keeps its key. A record of format version 6, which lacks observations that leave a compile with
-no key (a write over an existing file, `chmod`, `chdir`, the machine's state), is unknown. The record's filter pairs
-each of its directories with that directory's own real path: a spelling under the `sysroot` whose real path is under
-the real path of the `libDir` only (a `libDir` that is a link out of the `sysroot`) stays in the record.
+under the `libDir` only keeps its key. A record of format version 7, which lacks observations that leave a compile with
+no key (a TCP or UDP operation, an object the loader mapped after startup), is unknown. The record's filter leaves
+out only the import loader's own loads (phase `h`) of files the toolchain's manifest lists, and pairs each of its
+directories with that directory's own real path: a spelling under the `sysroot` whose real path is under the real path
+of the `libDir` only (a `libDir` that is a link out of the `sysroot`) stays in the record, and so does a load by
+compile-time code or of a file the manifest does not list.
 -/
 open Lake System Lean
 
@@ -76,15 +78,15 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
   let r ← verdict dir real #[] ranFrom (filtered? := some #["handed"])
   check (!r.known) "a local record that left out the handed loads: no key"
   check (r.first? == some ("handed", "filtered")) "the verdict names what the record left out"
-  -- A record of version 6 lacks observations that version 7 records, so Lake cannot take its verdict
-  let file := dir / "v6.json"
+  -- A record of version 7 lacks observations that version 8 records, so Lake cannot take its verdict
+  let file := dir / "v7.json"
   IO.FS.writeFile file <| Json.compress <| Json.mkObj
-    [("version", toJson (6 : Nat)), ("cwd", toJson dir.toString), ("sysroot", toJson real),
+    [("version", toJson (7 : Nat)), ("cwd", toJson dir.toString), ("sysroot", toJson real),
      ("libDir", toJson s!"{real}/lib/lean"), ("filtered", toJson (#[] : Array String)),
      ("reads", toJson (#[] : Array (Array String)))]
   let v ← ModuleReads.ofLeanRecord file
     {stage := some (dir / "stage").toString, stageId := some ("", ""), cutoff := false, ranFrom}
-  check (v.reads == .unknown) "a record of version 6: unknown"
+  check (v.reads == .unknown) "a record of version 7: unknown"
   -- The filter pairs each directory with its own real path. `pair/tc` is the sysroot, its `lib` a link to
   -- `pair/elsewhere`, so the libDir `pair/tc/lib/lean` is really `pair/elsewhere/lean`
   let pair := dir / "pair"
@@ -97,14 +99,27 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
   ln "../elsewhere" (pair / "tc" / "lib")
   ln ((← IO.FS.realPath (pair / "elsewhere" / "lean" / "x"))) (pair / "tc" / "bin" / "f")
   let tc := (← IO.FS.realPath (pair / "tc")).toString
-  let entry (p : String) : Array String := #[p, "open", "c", "file:1:0.000000000:0.000000000", "1", "2", "0", ""]
+  let x := (← IO.FS.realPath (pair / "elsewhere" / "lean" / "x")).toString
+  let entry (p : String) (phases := "h") : Array String :=
+    #[p, "open", phases, "file:1:0.000000000:0.000000000", "1", "2", "0", ""]
+  let listed : Std.HashSet String := ({} : Std.HashSet String).insert s!"{tc}/bin/g" |>.insert x
+  let filter (es : Array (Array String)) (listed := listed) :=
+    Lean.ReadRecord.filterEntries dir.toString tc s!"{tc}/lib/lean" es (listed := listed)
   -- `bin/f` is under the sysroot as spelled, and really under the libDir's real path only: it stays
-  let (kept, filtered) ← Lean.ReadRecord.filterEntries dir.toString tc s!"{tc}/lib/lean" #[entry s!"{tc}/bin/f"]
+  let (kept, filtered) ← filter #[entry s!"{tc}/bin/f"]
   check (kept == #[entry s!"{tc}/bin/f"] && filtered.isEmpty)
     "a spelling under the sysroot whose real path is under the libDir's real path only: kept"
-  -- The controls: a file under the sysroot, and one under the libDir, each really under its own directory, are left out
-  let (kept, filtered) ← Lean.ReadRecord.filterEntries dir.toString tc s!"{tc}/lib/lean"
-    #[entry s!"{tc}/bin/g", entry s!"{tc}/lib/lean/x"]
+  -- The controls: a file under the sysroot, and one under the libDir, each really under its own directory and listed by
+  -- the manifest, loaded by the import loader, are left out
+  let (kept, filtered) ← filter #[entry s!"{tc}/bin/g", entry s!"{tc}/lib/lean/x"]
   check (kept.isEmpty && filtered == #["libDir", "sysroot"])
-    "files under the sysroot and the libDir, really under their own directories: left out"
+    "listed files under the sysroot and the libDir, loaded by the import loader: left out"
+  -- The same files observed by compile-time code, also with the import loader, or not listed: kept
+  for phases in #["c", "hc"] do
+    let es := #[entry s!"{tc}/bin/g" phases, entry s!"{tc}/lib/lean/x" phases]
+    let (kept, filtered) ← filter es
+    check (kept == es && filtered.isEmpty) s!"listed files observed in phases {phases}: kept"
+  let es := #[entry s!"{tc}/bin/g", entry s!"{tc}/lib/lean/x"]
+  let (kept, filtered) ← filter es (listed := {})
+  check (kept == es && filtered.isEmpty) "files the manifest does not list, loaded by the import loader: kept"
   if (← failures.get) == 0 then IO.println "ok"
