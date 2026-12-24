@@ -861,13 +861,19 @@ usage-imports verify: baseline build 1: exit 0 in 1650000 ms; snapshot of 30214 
 usage-imports verify: baseline build 2: exit 0 in 1610000 ms; snapshot of 30214 files in 51000 ms
 usage-imports verify: round 1 (removals): 934 tried, 934 edited, cone 8702 modules: builds exit 0/0 in 1600000/1590000 ms; snapshots in 52000/51000 ms
 usage-imports verify: round 1: 12 dropped
+usage-imports verify: round 1 record: {"build":0,"differ":12,"differFirst":[...],"dropped":12,...,"split":false,"tried":934}
 usage-imports verify: restored build: exit 0 in 1620000 ms
 usage-imports verify: end: dropped in stage done at 8100000 ms
 ```
 
 A round's verdict is `passed`, `<n> invalid, as its two builds differ`, or `<n> dropped`, with `, the group split in
-halves` when nothing named a candidate (step 8). The verification is written at the end; before it, the record of
-step 16.
+halves` when nothing named a candidate (step 8). Then `round <n> record: <json>` gives the round in brief, so that a
+run can be diagnosed while it runs: its `kind`, `pass`, the sizes of its group (`tried`) and edits (`edited`), its
+two exits (`build`, `repeat`), and the count and first 20 entries of what differed between its two builds
+(`nondeterministic`, `nondeterministicFirst`), of what differed from the baseline with how many candidates each
+blamed (`differ`, `differFirst`, modules then files), of what it excepted (`excepted`, `exceptedFirst`), made
+`invalid` and dropped (`invalidFirst`, `droppedFirst`), and whether it split (`split`). The verification is written
+at the end; before it, the record of step 16.
 
 ### Output: the verification
 

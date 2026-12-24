@@ -2021,6 +2021,27 @@ def Round.json (r : Round) : Json := Json.mkObj [
   ("dropped", namesJson r.dropped), ("split", toJson r.split),
   ("ms", Json.mkObj [("build", toJson r.ms.1), ("snapshot", toJson r.ms.2)])]
 
+/-- Round `n` in brief, for the progress log as soon as it ends (`INTERFACE.md`, Progress): its counts, and the first
+20 entries of what differed between its two builds (`nondeterministic`), of what differed from the baseline with what
+it blamed (`differ`, modules then other files), of what it excepted, and of what it made invalid or dropped. -/
+def Round.brief (r : Round) (n : Nat) : Json :=
+  let first {α : Type} (xs : Array α) : Array α := xs.extract 0 20
+  Json.mkObj [
+    ("round", toJson n), ("kind", .str r.kind), ("pass", toJson r.pass), ("tried", toJson r.tried.size),
+    ("edited", toJson r.edited.size), ("build", toJson r.builds.1.toNat), ("repeat", toJson r.builds.2.toNat),
+    ("nondeterministic", toJson (r.repeatDiff.modules.size + r.repeatDiff.files.size)),
+    ("nondeterministicFirst", .arr (first r.repeatDiff.json)),
+    ("differ", toJson (r.differ.size + r.differFiles.size)),
+    ("differFirst", .arr <| (first (r.differ.map fun ((m, ks, b) : Name × Array String × Array Name) =>
+        Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("blamed", toJson b.size)]) ++
+      r.differFiles.map fun ((p, b) : String × Array Name) =>
+        Json.mkObj [("path", .str p), ("blamed", toJson b.size)]).extract 0 20),
+    ("excepted", toJson r.excepted.size),
+    ("exceptedFirst", .arr <| (first r.excepted).map fun (m, ks) =>
+      Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str))]),
+    ("invalid", toJson r.invalid.size), ("invalidFirst", namesJson (first r.invalid)),
+    ("dropped", toJson r.dropped.size), ("droppedFirst", namesJson (first r.dropped)), ("split", toJson r.split)]
+
 /-- `st` with each of `names` that it does not hold given the state `s` and the reason `reason`. -/
 def markAll (st : Std.HashMap Name (String × String)) (names : Array Name) (s reason : String) :
     Std.HashMap Name (String × String) :=
@@ -3404,6 +3425,8 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   let msJson (builds snaps : Array Nat) : Json := Json.mkObj [("build", toJson builds), ("snapshot", toJson snaps)]
   -- Each build reported as it ends, on the standard error and the log, so that a long run shows how far it is
   let progress := mon.emit
+  -- Each round's brief record, as soon as it ends: what differed and what it blamed, readable while the run goes on
+  let roundLine (n : Nat) (r : Round) : IO Unit := progress s!"round {n} record: {(r.brief n).compress}"
   try
     restore
     mon.stage "baseline build 1"
@@ -3598,6 +3621,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           rounds := rounds.push
             { kind := kind, pass := pass, edited := editedNow, tried := group, builds := (rc, rcR), repeatDiff := dR,
               invalid := inv, ms := ms }
+          if let some r := rounds.back? then roundLine n r
           unless hitAcc.isEmpty do
             roundHit := hitAcc
             roundHitAt := n
@@ -3622,6 +3646,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           rounds := rounds.push
             { kind := kind, pass := pass, edited := editedNow, tried := group, builds := (rc, rcR), built := built,
               excepted := excepted, ms := ms }
+          if let some r := rounds.back? then roundLine n r
           continue
         -- The modules of the build graph that differ blame the group's candidates of their closure (`blame`); what
         -- no candidate is named for (a file no module owns, a module outside the graph, a failed build with nothing
@@ -3661,6 +3686,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           { kind := kind, pass := pass, edited := editedNow, tried := group, builds := (rc, rcR), built := built,
             differ := blamed, differFiles := blamedFiles, excepted := excepted, dropped := drop, split := split,
             ms := ms }
+        if let some r := rounds.back? then roundLine n r
       -- The verified proposals this pass made invalid, and where: a round's repeat (above), or the restored build
       let mut withdrawn := roundHit
       let mut withdrawnAt := s!"round {roundHitAt} of pass {pass}"
