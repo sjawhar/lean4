@@ -32,15 +32,14 @@ elab "reduceA" : term => do
   return value
 def i : Nat := reduceA
 LEAN
-  # W's compile finishes the outage from outside it: the runtime holds it at a probe under the toolchain (keyed) while
-  # `promote_watcher` snapshots I's outputs, removes the down file and waits for a successful probe (LINUX-2693: a
-  # compile that wrote the snapshot or removed the down file itself would have no key)
-  cat > "$1/T/W.lean" <<'LEAN'
-import T.I
-/-! Finish the outage only after `I` has compiled locally, then wait for a successful probe: the test holds it. -/
-#eval show IO Unit from do discard ((← IO.appPath).withFileName "lake-test-hold-promote").pathExists
-def w : Nat := i
-LEAN
+  # W's compile finishes the outage from outside it: the runtime holds it at a probe under the toolchain (`hold_probe`,
+  # keyed on both routes) while `promote_watcher` snapshots I's outputs, removes the down file and waits for a
+  # successful probe: a compile that wrote the snapshot or removed the down file itself would have no key
+  {
+    printf 'import T.I\n/-! Finish the outage only after `I` has compiled locally, then wait for a successful probe: the test holds it. -/\n'
+    hold_probe promote
+    printf 'def w : Nat := i\n'
+  } > "$1/T/W.lean"
   cat > "$1/T/M.lean" <<'LEAN'
 import T.I
 import T.W
