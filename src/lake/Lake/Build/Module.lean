@@ -3572,7 +3572,8 @@ def Module.finishRemoteArtifacts [MonadJobK m] (mod : Module) (presetup : Module
     return (← ModuleUsage.readFileStamped file).1
   let usageBytes ← readRecord "usage" mod.usageFile
   let resolvedBytes ← readRecord "resolved" mod.resolvedFile
-  if !matchesDigest "usage" usageBytes || !matchesDigest "resolved" resolvedBytes then
+  if (!kept.contains "usage" && !matchesDigest "usage" usageBytes) ||
+      (!kept.contains "resolved" && !matchesDigest "resolved" resolvedBytes) then
     mod.clearOutputArtifacts
     mod.clearOutputHashes
     error s!"{mod.name}: the build service materialized a cutoff record with the wrong digest"
