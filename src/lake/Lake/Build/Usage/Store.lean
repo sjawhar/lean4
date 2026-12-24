@@ -82,9 +82,9 @@ public structure Memo where
   index : IO.Ref (Std.HashMap Question (Array Contributor))
   /-- The record views already in `index`, as `<sha256>:<view>`. -/
   indexed : IO.Ref (Std.HashSet String)
-  /-- How many indexed records declare each name. -/
+  /-- How many indexed loaded views of records declare each name. -/
   declarers : IO.Ref (Std.HashMap Name Nat)
-  /-- The names that two or more indexed records declare: the only names `closureLoads` can list. -/
+  /-- The names that two or more indexed loaded views declare: the only names `closureLoads` can list. -/
   duplicated : IO.Ref (Std.HashSet Name)
   /-- The toolchain manifest's exact projection (path under the root to 64 hex), with the root it was read under. -/
   toolchain : IO.Ref (Option (String × (String → Option String)))

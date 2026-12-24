@@ -69,7 +69,8 @@ def itemsKey (v : View) (isExported : Bool) : String := s!"{v.tag}:{isExported}"
 
 /-- How the index names a record's `inits` item for its loaded view, its IR view and whether its non-`meta`
 initializers run. -/
-def initsKey (loaded ir : View) (initRuntime : Bool) : String := s!"inits:{loaded.tag}:{ir.tag}:{initRuntime}"
+def initsKey (loaded irView : View) (initRuntime : Bool) : String :=
+  s!"inits:{loaded.tag}:{irView.tag}:{initRuntime}"
 
 /-- The index's name for the item `cm` gives to `q`, or `none` when `cm` gives `q` nothing. -/
 def ClosureModule.keyFor (cm : ClosureModule) (inServer : Bool) (q : Question) : Option String :=
