@@ -109,6 +109,10 @@ with no warning (KEPT), else NO KEY:
   tc-bvdecide     a theorem of `T.N` proved by `bv_decide`, which finds its solver, `cadical`, beside `IO.appPath` and
                   runs it: KEPT, and its `exists` of `bin/lean` is recorded and kept as `tc-apppath`'s is, else RECORD;
                   `data/other.txt` changes
+  tc-readlean, tc-readlakever   `IO.FS.readBinFile` at compile time of `bin/lean` and of `lib/lean/Lake/Version.olean`,
+                  toolchain files whose exact bytes no key holds (the compiler's identity hashes `bin/lean` normalized,
+                  and nothing of Lake): keyed only by the check of the bytes read (KEPT), and the record keeps each
+                  observation, else RECORD; `data/other.txt` changes
   tc-metadata, tc-realpath, tc-listing   a `metadata` of `lib/lean/Init.olean`, a real path and a listing of `lib/lean`
                   under the toolchain, which no key determines (a toolchain install's modification times, real paths
                   and listings differ between machines with the same toolchain): NO KEY, and the record keeps the
@@ -117,7 +121,7 @@ with no warning (KEPT), else NO KEY:
   tc-dotdot       opens `<toolchain>/../../…/<tree>/data/other.txt`, a spelling that begins under the toolchain and leaves
                   it by `..`: an undeclared file, NO KEY, and the record keeps the observation, else RECORD;
                   `data/other.txt` changes
-  tc-symlink      builds with a copy of the toolchain (hard links) that holds a link `lib/lean/cachehit-ws-link.txt` to
+  tc-symlink      builds with a verified copy of the toolchain that holds a link `lib/lean/cachehit-ws-link.txt` to
                   the tree's `data/sel.txt`, and opens it: keyed under the toolchain's directory (KEPT), and the record
                   keeps the observation, whose real path is not the toolchain's, else RECORD; `data/other.txt` changes.
                   With `LEAN_READ_RECORD_PLANT=prefix` (a writer that tests a spelling's raw prefix only), both must fail
@@ -582,6 +586,10 @@ RULE.update({
     "tc-exists": ('do\n    ' + TC + 'pure (toString (← (tc / "lib" / "lean" / "Init.olean").pathExists))', False),
     "tc-open": ('do\n    ' + TC + 'pure (toString (← IO.FS.readBinFile (tc / "lib" / "lean" / "Init.olean")).size)',
                 False),
+    "tc-readlean": ('do\n    ' + TC + 'pure (toString (← IO.FS.readBinFile (tc / "bin" / "lean")).size)', False),
+    "tc-readlakever": ('do\n    ' + TC +
+                       'pure (toString (← IO.FS.readBinFile (tc / "lib" / "lean" / "Lake" / "Version.olean")).size)',
+                       False),
     "tc-mmap": ('do\n    ' + TC + 'discard <| Lean.readModuleData (tc / "lib" / "lean" / "Init" / "Prelude.olean")\n'
                 '    pure "read"', False),
     "tc-dlopen": ('do\n    ' + TC + 'Lean.loadDynlib (tc / "lib" / "lean" / "libLake_shared.so")\n    pure "loaded"', False),
@@ -621,13 +629,14 @@ TC_OBS = {"tc-exists": ("lib/lean/Init.olean", "exists"), "tc-open": ("lib/lean/
           "tc-exec": ("bin/lean", "exec"), "tc-metadata": ("lib/lean/Init.olean", "metadata"),
           "tc-realpath": ("lib/lean", "realpath"), "tc-listing": ("lib/lean", "readdir"),
           "tc-dotdot": ("ws:data/other.txt", "open"), "tc-symlink": ("lib/lean/cachehit-ws-link.txt", "open"),
-          "tc-apppath": ("bin/lean", "exists"), "tc-bvdecide": ("bin/lean", "exists")}
+          "tc-apppath": ("bin/lean", "exists"), "tc-bvdecide": ("bin/lean", "exists"),
+          "tc-readlean": ("bin/lean", "open"), "tc-readlakever": ("lib/lean/Lake/Version.olean", "open")}
 # The toolchain rows whose observation the record spells by the real path of its object (`/proc/self/exe`)
 TC_REAL = ("tc-apppath", "tc-bvdecide")
 # The toolchain rows whose observation the record keeps: all, as compile-time code makes each
 TC_KEEP = tuple(TC_OBS)
 KEYED_RULES = ("keyed-control", "scratch-keep", "scratchdir-keep", "tc-exists", "tc-open", "tc-mmap", "tc-dlopen",
-               "tc-exec", "tc-symlink", "tc-apppath", "tc-bvdecide", "existskind")
+               "tc-exec", "tc-symlink", "tc-apppath", "tc-bvdecide", "tc-readlean", "tc-readlakever", "existskind")
 # The part of the observed path that a no-key row's warning must name
 RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadata": "data/other.txt",
              "nokey-realpath": "data/link", "nokey-listing": "/data'", "nokey-create": "data/made.txt",
