@@ -474,7 +474,7 @@ def mkBuildContext
   remoteStats := ← IO.mkRef {}
   leanTrace := .ofHash (pureHash ws.lakeEnv.toolchainStamp)
     s!"Lean {Lean.versionStringCore}, compiler {ws.lakeEnv.toolchainStamp}"
-  toolchainModulesTrace := ← toolchainModulesTrace ws.lakeEnv.lean
+  toolchainTraces := ← toolchainTraces ws.lakeEnv.lean
   cancelTk?
   leanIncludeDirs := ← ws.packages.mapM fun pkg => do
     unless pkg.bootstrap do
