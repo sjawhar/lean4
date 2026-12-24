@@ -1731,8 +1731,32 @@ func TestServiceUsageKeepUsesItsCapturedSharedDependency(t *testing.T) {
 				wantD = 1
 			}
 			afterOutputs := usagePortTraceAt(t, dep, "D").Remote.Outputs
-			if len(traffic.requests("D")) != wantD || maps.Equal(beforeOutputs, afterOutputs) != (wantD == 1) {
-				t.Fatalf("unexpected shared output replacement: D requests=%v, outputs %v -> %v", traffic.requests("D"), beforeOutputs, afterOutputs)
+			if len(traffic.requests("D")) != wantD {
+				t.Fatalf("unexpected shared output replacement: D requests=%v", traffic.requests("D"))
+			}
+			// The second workspace changes only the body of D's definition. A module-system D keeps its public
+			// .olean and .olean.server (the body is not exported) and carries the new body in .olean.private and .ir;
+			// a plain D carries it in its .olean.
+			var wantChanged, wantKept []string
+			switch {
+			case wantD == 1:
+				if len(beforeOutputs) == 0 || !maps.Equal(beforeOutputs, afterOutputs) {
+					t.Fatalf("unchanged D's outputs changed: %v -> %v", beforeOutputs, afterOutputs)
+				}
+			case strings.HasPrefix(d, "module\n"):
+				wantChanged, wantKept = []string{"olean.private", "ir"}, []string{"olean", "olean.server"}
+			default:
+				wantChanged = []string{"olean"}
+			}
+			for _, ext := range wantChanged {
+				if beforeOutputs[ext].Digest == "" || afterOutputs[ext].Digest == "" || beforeOutputs[ext] == afterOutputs[ext] {
+					t.Fatalf("rebuilt D did not replace its .%s: %v -> %v", ext, beforeOutputs, afterOutputs)
+				}
+			}
+			for _, ext := range wantKept {
+				if beforeOutputs[ext].Digest == "" || beforeOutputs[ext] != afterOutputs[ext] {
+					t.Fatalf("rebuilt D changed its public .%s: %v -> %v", ext, beforeOutputs, afterOutputs)
+				}
 			}
 			raceCalls := calls()[before:]
 			if preparing {
