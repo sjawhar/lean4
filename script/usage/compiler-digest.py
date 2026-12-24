@@ -51,6 +51,8 @@ DIGEST_HEADER = "lean-compiler-digest 1"
 DIGEST_FILE = "lib/lean/compiler-digest"
 MANIFEST_FILE = "lib/lean/compiler-digest.manifest"
 VERIFIED_FILE = "lib/lean/compiler-digest.verified"
+# C3's slice manifest: the slices of the usage plan compiled into `bin/lean` (`lean --usage-slices`), in the manifest
+SLICES_FILE = "lib/lean/usage-slices.json"
 STAMP_MARKER = b"LEAN_OLEAN_STAMP_V1:"
 STAMP_LEN = 40
 OLEAN_MAGIC = b"olean"
@@ -74,6 +76,12 @@ def lean_exe(root):
         if os.path.isfile(os.path.join(root, name)):
             return name
     raise DigestError(f"UNKNOWN: no bin/lean under {root}")
+
+
+def lean_usage_slices(root):
+    """What the toolchain's `bin/lean --usage-slices` prints: its slice registry (`Lean.ModuleUsage.usageSlicesJson`)."""
+    lean = os.path.join(root, lean_exe(root))
+    return subprocess.run([lean, "--usage-slices"], capture_output=True, text=True, check=True).stdout
 
 
 def toolchain_files(root):
@@ -530,6 +538,13 @@ def cmd_build(args):
         print(f"read back {readback(root, args.sources, lean)} toolchain modules' .qcontrib records")
     else:
         print("no --sources: no toolchain module's .qcontrib is written, so nothing that imports one can be kept")
+    # (4b) the slice registry (C3's slice manifest): what `bin/lean --usage-slices` prints, listed by the manifest
+    if args.run_lean:
+        slices = lean_usage_slices(root)
+        write_atomic(os.path.join(root, SLICES_FILE), slices.encode())
+        print(f"usage slices {slices.strip()} written to {SLICES_FILE}")
+    else:
+        print(f"no --run-lean: {SLICES_FILE} is not written, so `check` refuses to publish this toolchain")
     contribs = contrib_parts(toolchain_files(root))
     # (5)
     files = toolchain_files(root)
@@ -593,6 +608,20 @@ def cmd_check(args):
     missing = unbound(root, contrib_parts(files))
     if missing:
         problems.append(f"{len(missing)} parts' SHA-256 missing from their .qcontrib, first {missing[0]}")
+    # publishing: the slice file must be what the binary registers
+    slices_path = os.path.join(root, SLICES_FILE)
+    if not os.path.isfile(slices_path):
+        problems.append(f"{SLICES_FILE} is missing")
+    else:
+        try:
+            printed = lean_usage_slices(root)
+        except (OSError, subprocess.CalledProcessError, DigestError) as e:
+            problems.append(f"UNKNOWN: bin/lean --usage-slices did not run: {e}")
+        else:
+            with open(slices_path, encoding="utf-8") as f:
+                held = f.read()
+            if held != printed:
+                problems.append(f"{SLICES_FILE} holds {held.strip()}, but bin/lean --usage-slices prints {printed.strip()}")
     for p in problems:
         print(f"check failed: {p}")
     print(f"checked {len(files)} files, {len(identity)} in the identity: digest {digest}")
