@@ -3374,8 +3374,12 @@ def Module.noteServiceRecords (mod : Module) (presetup : ModulePreSetup) (setup?
     JobM ModuleOutputArtifacts := do
   let contribSha? : Option Sha256 ←
     if ← mod.qcontribFile.pathExists then some <$> sha256File mod.qcontribFile else pure none
+  -- The module's output parts only: the service's read record (`serviceReadsFile`) is consumed and removed by
+  -- `Module.serviceReads` before this runs. A part is hashed only if it exists.
   let mismatch? ← served.findM? fun (d, file) => do
-    return !(← file.pathExists) || (← sha256File file).hex != d.hash
+    if file == mod.serviceReadsFile then return false
+    unless ← file.pathExists do return true
+    return (← sha256File file).hex != d.hash
   if let some (d, file) := mismatch? then
     logVerbose s!"{mod.name}: no store entry: {file} does not hold the bytes of the service's digest {d.hash}"
   else if !reads.known then
