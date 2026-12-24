@@ -271,6 +271,19 @@ def main : IO UInt32 := do
   let a0 ← answerOf #[{a with consts := #[constRow 0 .semantic]}, b] #[`A, `B] qa
   let a1 ← answerOf #[{a with consts := #[constRow 1 .semantic]}, b] #[`A, `B] qa
   check failures (a0.digest != a1.digest) "allConsts: changes with a constant of any closure module"
+  -- a constant's statement apart from its value: an edit of the value alone holds the `sig` answer and changes the
+  -- `value` one, from the same row
+  let qs := ask {kind := .const, names := #[`X], field := .sig}
+  let qv := ask {kind := .const, names := #[`X], field := .value}
+  let row (v : Nat) : ConstRow :=
+    {view := .plain, name := `X, kinds := 1, semantic := dig (10 + v), exact := dig (20 + v), value := dig (30 + v),
+     sig := dig 40}
+  let s0 ← answerOf #[{a with consts := #[row 0]}, b] #[`A, `B] qs
+  let s1 ← answerOf #[{a with consts := #[row 1]}, b] #[`A, `B] qs
+  let v0 ← answerOf #[{a with consts := #[row 0]}, b] #[`A, `B] qv
+  let v1 ← answerOf #[{a with consts := #[row 1]}, b] #[`A, `B] qv
+  check failures (s1.holds s0.digest && s0.digest == dig 40 && !v1.holds v0.digest)
+    "const sig and value: a value edit holds the sig answer and changes the value answer"
   -- an item question with no selector cannot be answered, so it holds nothing
   let bare ← answerOf #[a, b] #[`A, `B] {kind := .tables}
   check failures (!bare.holds Digest.absent) "an item question with the closure selector holds no recorded answer"

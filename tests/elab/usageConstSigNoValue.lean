@@ -20,4 +20,4 @@ def statementOf (env : Environment) (n : Name) : Option (Expr × Option Reducibi
     | some (.defn hints _ _) => some hints
     | _ => none)
 
-#eval (statementOf (← getEnv) ``Nat.add).isSome
+#eval show CoreM Bool from do return (statementOf (← getEnv) ``Nat.add).isSome

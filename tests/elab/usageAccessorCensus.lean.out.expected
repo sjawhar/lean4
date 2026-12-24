@@ -15,6 +15,7 @@ Lean/Compiler/MetaAttr.lean
   noteFoundProvider [provider]
 Lean/ConstTrie.lean
   noteFoundIn [publicConst, privateConst]
+  noteSigIn [publicConst, privateConst]
   noteFoundIn [publicConst, privateConst]
   noteResolvedIn [publicConst, privateConst]
   noteFoundAll [publicConst, privateConst, provider]
@@ -60,6 +61,10 @@ Lean/Environment.lean
   noteUsageState [loaded]
 Lean/ExtraModUses.lean
   noteResolved [provider]
+Lean/Meta/GetUnfoldableConst.lean
+  noteBodyRead [publicConst, privateConst]
+  noteBodyRead [publicConst, privateConst]
+  noteBodyRead [publicConst, privateConst]
 Lean/Meta/Instances.lean
   noteFoundPrivate [privateConst]
   noteFoundPrivate [privateConst]
@@ -72,16 +77,16 @@ Lean/Meta/SynthInstance.lean
 Lean/Namespace.lean
   noteUsageScope [loaded]
 Lean/ReducibilityAttrs.lean
-  noteFoundProvider [provider]
+  noteSigProvider [provider]
 Lean/ScopedEnvExtension.lean
   noteUsageScope [loaded]
 Lean/Structure.lean
   noteFoundProvider [provider]
 Lean/Util/CollectAxioms.lean
-  noteFoundProvider [provider]
+  noteUsageDecl [loaded]
 Init/Meta/Defs.lean
   getGithash [closure]
-files read: over 1000: true, call sites: 65
+files read: over 1000: true, call sites: 69
 unannotated: 0
 selectors the writer does not ask: 0
 registered slices: []

@@ -153,6 +153,8 @@ builtin_initialize exportedAxiomsExt :
   -- storeExportedAxioms fills localEntries before ordinary module output.
   registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some true, declKeyed := true })
     (entryKey? := some (·.1)) (exportStateImports := false) {
+    -- the name its `entry` questions take (`ExportedAxiomsState.find?`)
+    name          := `Lean.exportedAxiomsExt
     mkInitial     := pure {}
     addImportedFn := fun importedEntries => pure { importedModuleEntries := importedEntries }
     addEntryFn    := fun s _ => s

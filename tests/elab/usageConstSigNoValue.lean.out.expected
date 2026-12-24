@@ -1,0 +1,7 @@
+usageConstSigNoValue.lean:8:83-8:89: error(lean.invalidField): Invalid field `value?`: The environment does not contain `Lean.ConstSig.value?`, so it is not possible to project the field `value?` from an expression
+  x✝
+of type `ConstSig`
+usageConstSigNoValue.lean:10:90-10:104: error(lean.invalidField): Invalid field `toConstantInfo`: The environment does not contain `Lean.ConstSig.toConstantInfo`, so it is not possible to project the field `toConstantInfo` from an expression
+  x✝
+of type `ConstSig`
+true
