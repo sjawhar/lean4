@@ -9,6 +9,7 @@ prelude
 public import Lake.Util.Log
 import Lake.Util.IO
 import Lake.Util.Proc
+import Lake.Util.TrustedFile
 import Std.Sync.Mutex
 import Init.Data.String.TakeDrop
 
@@ -16,7 +17,8 @@ import Init.Data.String.TakeDrop
 
 An OAuth bearer token for a remote cache service that accepts no other credential
 (e.g., a Cloud Storage bucket without HMAC keys). The shell command in `LAKE_CACHE_TOKEN_CMD`
-prints the token, in the manner of Git credential helpers or the AWS `credential_process`.
+prints the token, in the manner of Git credential helpers or the AWS `credential_process`; without
+it, the token script of Lake's usage-store defaults does, if they apply (`Lake.remoteCacheSettings`).
 
 Lake runs the command only when a request that needs the token is about to be sent, never at
 startup, stops it if it has not ended within 60 seconds, and reuses its token for at most 45
@@ -86,7 +88,8 @@ inductive RunError
 | timedOut (message : String)
 
 /--
-Runs the token command `cmd` with `sh -c` and returns the token it printed
+Runs the token command (the program `prog` with `args`: `sh -c <command>`, or a default token script under `/bin/bash`)
+and returns the token it printed
 (its standard output, trimmed). Its standard error goes to Lake's standard error,
 and it reads no standard input, so a command that asks a question fails instead of waiting.
 The command runs in a session of its own: if it has not ended after 60 seconds (`timeLimitMs`),
@@ -99,10 +102,10 @@ Errors name `cmdVar`, but never include what the command printed.
 The run gives up on a process that left the command's process group and still holds its standard
 output: the thread that reads that output then stays blocked until the process closes it.
 -/
-def run (cmd : String) : BaseIO (Except RunError String) := do
+def run (prog : String) (args : Array String) : BaseIO (Except RunError String) := do
   let act : IO (Option (String × UInt32)) := do
     let child ← spawnProc (inheritBuildLock := false) {
-      cmd := "sh", args := #["-c", cmd]
+      cmd := prog, args
       stdin := .null, stdout := .piped, stderr := .inherit
       setsid := true
     }
@@ -134,7 +137,22 @@ def run (cmd : String) : BaseIO (Except RunError String) := do
     return .ok token
 
 /--
-Returns the token of this Lake process, or `none` if `LAKE_CACHE_TOKEN_CMD` is unset or empty.
+The command that prints the token, as a program and its arguments: `LAKE_CACHE_TOKEN_CMD` under `sh -c` when it is set
+and not blank; else the token script of Lake's usage-store defaults (`Lake.getDefaultTokenScript?`) under
+`/bin/bash --noprofile --norc`, once it passes its trust check again (`Lake.checkTrustedFile`), which Lake runs
+immediately before each run of the script; else none. `--noprofile --norc` do not stop `bash` from reading `BASH_ENV`:
+they are no sanitized environment, since the caller's environment stays trusted by design.
+-/
+def command? : BaseIO (Option (Except String (String × Array String))) := do
+  if let some cmd ← IO.getEnv cmdVar then
+    unless cmd.trimAscii.isEmpty do return some (.ok ("sh", #["-c", cmd]))
+  let some script ← getDefaultTokenScript? | return none
+  match ← checkTrustedFile script.path script.roots with
+  | .ok () => return some (.ok ("/bin/bash", #["--noprofile", "--norc", script.path.toString]))
+  | .error why => return some (.error s!"the token script of Lake's usage-store defaults is not trusted now: {why}")
+
+/--
+Returns the token of this Lake process, or `none` if there is no token command (`command?`).
 
 The first call runs the command; later calls reuse its token until it is 45 minutes old.
 Concurrent calls run the command at most once. If the command fails, calls in the next 60 seconds
@@ -143,9 +161,7 @@ a build whose many downloads all need the token fails once instead of waiting fo
 once per download.
 -/
 public def get? : LogIO (Option String) := do
-  let some cmd ← IO.getEnv cmdVar
-    | return none
-  if cmd.trimAscii.isEmpty then
+  if (← IO.getEnv cmdVar).all (·.trimAscii.isEmpty) && (← getDefaultTokenScript?).isNone then
     return none
   let r : Except String String ← cached.atomically do
     let now ← IO.monoMsNow
@@ -156,7 +172,11 @@ public def get? : LogIO (Option String) := do
     if let some f := s.failure? then
       if now - f.endedAt < f.ageMs then
         return .error f.message
-    match (← run cmd) with
+    let some cmd ← command? | return .error s!"no token command"
+    let result ← match cmd with
+      | .ok (prog, args) => run prog args
+      | .error why => pure (.error (.failed why))
+    match result with
     | .ok token =>
       set ({token? := some {token, startedAt := now}} : State)
       return .ok token
