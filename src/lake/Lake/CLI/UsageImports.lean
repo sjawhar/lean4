@@ -3656,7 +3656,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
             | some dg => ((origDigests[p]?).getD #[]).contains dg
             | none => false
           | none => false
-        let (excepted, kept) := dAll.splitSeen (!coneNow.contains ·) fromOriginal
+        let (excepted, kept) := dAll.splitSeen (!coneNow.contains ·) fun m k => fromOriginal m k || k == "log"
         let d := { dAll with modules := kept }
         let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m =>
           let o := outputsIn snap owners m.name
