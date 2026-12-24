@@ -53,17 +53,37 @@ and will be rebuilt on different host platforms.
 @[inline] public def addLeanTrace : JobM PUnit := do
   addTrace (← getLeanTrace)
 
-/-- Mixes the toolchain's files that a native compile of a Lean C file can read and Lean's trace does not cover
-(`ToolchainTraces.nativeCompile`: its headers, and its bundled C compiler with what it loads) into the current job's
-trace. -/
+/-- Mixes the toolchain's native-tool bundle (`ToolchainTraces.nativeCompile`: the files of the toolchain that a native
+compile can run or read and Lean's trace does not cover, its headers, its bundled C compiler, linker and archiver with
+what they run and load) into the current job's trace. -/
 @[inline] public def addNativeCompileTrace : JobM PUnit := do
   addTrace (← getBuildContext).toolchainTraces.nativeCompile
 
 /-- Mixes the toolchain's files that a native link with Lean's flags can read and Lean's trace does not cover
-(`ToolchainTraces.nativeLink`: those of `addNativeCompileTrace`, its bundled linker, and its libraries) into the
-current job's trace. -/
+(`ToolchainTraces.nativeLink`: those of `addNativeCompileTrace`, and the libraries of `lib/lean`) into the current job's
+trace. -/
 @[inline] public def addNativeLinkTrace : JobM PUnit := do
   addTrace (← getBuildContext).toolchainTraces.nativeLink
+
+/--
+**For internal use only.**
+Whether a native step whose tools are `tools` (the files that `addCcTrace`, `addLinkerTrace` or `addArchiverTrace`
+return) may reuse its output: when each one is a file of the admitted toolchain's native-tool bundle
+(`ToolchainTraces.bundle`), which admission checked against the manifest and whose files the native traces hold
+(`addNativeCompileTrace`). A step run by any other tool (a compiler outside the toolchain, a wrapper) refuses reuse, and
+logs why: Lake cannot key what such a tool runs or loads in turn, so its output is always built
+(`buildArtifactUnlessUpToDate` with `reuse := false`). No package and no build is exempt: Lean's own stage build, whose
+C compiler is not in the previous stage's bundle, builds its C objects on every build.
+-/
+public def Internal.nativeReuse (tools : Array FilePath) : JobM Bool := do
+  let bundle := (← getBuildContext).toolchainTraces.bundle
+  for tool in tools do
+    let real := ((← (IO.FS.realPath tool).toBaseIO).toOption.getD tool).toString
+    unless bundle.contains real do
+      logInfo s!"always built: '{tool}' is outside the toolchain's native-tool bundle, so no trace can hold what it \
+        runs or loads in turn"
+      return false
+  return true
 
 /-- The trace of a pure value. -/
 @[inline] public def pureTrace
@@ -1535,16 +1555,24 @@ If `platformIndependent := true`, the artifact will be included in
 platform-independent caches.
 
 If `remoteRead := false`, the shared remote cache is not read (see `getArtifacts?`).
+
+With `reuse := false` (a native step whose tools are outside the toolchain's native-tool bundle,
+`Internal.nativeReuse`), the artifact is always built: no saved trace replays it, no cache entry
+restores it, and its build writes no cache entry and no `-o` mapping.
 -/
 public def buildArtifactUnlessUpToDate
   (file : FilePath) (build : JobM PUnit)
   (text := false) (ext := "art") (restore := false) (exe := false)
-  (platformIndependent := false) (remoteRead := true)
+  (platformIndependent := false) (remoteRead := true) (reuse := true)
 : JobM Artifact := do
   -- Whether this call completes a build action (not a job it continues)
   let builtHere ← trackBuilds
   let depTrace ← getTrace
   let traceFile := FilePath.mk <| file.toString ++ ".trace"
+  unless reuse do
+    let art ← doBuild depTrace traceFile
+    setTrace art.trace
+    return ← Internal.withTraceMTime art traceFile
   let savedTrace ← readTraceFile traceFile
   if let some pkg ← getCurrPackage? then
     let inputHash := depTrace.hash
@@ -1820,14 +1848,16 @@ which will be computed in the resulting `Job` before building.
   (extraDepTrace : JobM _ := pure BuildTrace.nil)
 : SpawnM (Job FilePath) := do
   let args := weakArgs ++ traceArgs
-  (← withCcIdentity compiler args srcJob).mapM fun srcFile => do
+  let sysroot := (← getLeanInstall).sysroot
+  (← withCcIdentity compiler args sysroot srcJob).mapM fun srcFile => do
     addPlatformTrace -- object files are platform-dependent artifacts
+    addNativeCompileTrace
     addPureTrace traceArgs "traceArgs"
     addPureTrace weakArgs "weakArgs"
     addCcEnvTrace
-    addCcTrace compiler args (ccLanguage compiler srcFile)
+    let tools ← addCcTrace compiler args (ccLanguage compiler srcFile) sysroot
     addTrace (← extraDepTrace)
-    let art ← buildArtifactUnlessUpToDate oFile (ext := "o") do
+    let art ← buildArtifactUnlessUpToDate oFile (ext := "o") (reuse := ← Internal.nativeReuse tools) do
       compileO oFile srcFile args compiler
     return art.path
 
@@ -1918,10 +1948,10 @@ public def Internal.buildLeanO
 : SpawnM (Job FilePath) := do
   let lean ← getLeanInstall
   let args := Internal.leanOArgs lean weakArgs traceArgs leanIncludeDir?
-  (← withCcIdentity lean.cc args srcJob).mapM fun srcFile => do
+  (← withCcIdentity lean.cc args lean.sysroot srcJob).mapM fun srcFile => do
     Internal.addLeanOTrace weakArgs traceArgs leanIncludeDir?
-    addCcTrace lean.cc args (ccLanguage lean.cc srcFile)
-    let art ← buildArtifactUnlessUpToDate oFile (ext := "o") do
+    let tools ← addCcTrace lean.cc args (ccLanguage lean.cc srcFile) lean.sysroot
+    let art ← buildArtifactUnlessUpToDate oFile (ext := "o") (reuse := ← Internal.nativeReuse tools) do
       Internal.compileLeanO oFile srcFile args srcName?
     return art.path
 
@@ -1944,8 +1974,9 @@ public def buildStaticLib
     addCcEnvTrace
     addNativeCompileTrace
     let ar ← getLeanAr
-    addArchiverTrace ar
-    let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) do
+    let tools ← addArchiverTrace ar
+    let reuse ← Internal.nativeReuse tools
+    let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) (reuse := reuse) do
       compileStaticLib libFile oFiles ar thin
     return art.path
 
@@ -2032,14 +2063,16 @@ public def buildSharedLibSync
   addPlatformTrace
   addCcEnvTrace
   let linkArgs := (← mkLinkArgs linkObjs linkLibs linkDeps) ++ args
-  addLinkerTrace linker (#["-shared"] ++ args) (← getLean)
+  addNativeLinkTrace
+  let tools ← addLinkerTrace linker (#["-shared"] ++ args) (← getLean) (← getLeanInstall).sysroot
   let macosxDeploymentTarget? :=
     macosxDeploymentTarget? <|> (← getMacOSXDeploymentTarget?)
   if let some ver := macosxDeploymentTarget? then
     addPureTrace ver "MACOSX_DEPLOYMENT_TARGET"
   -- Lean plugins are required to have a specific name
   -- and thus need to restored from the cache with that name
-  let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) do
+  let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true)
+      (reuse := ← Internal.nativeReuse tools) do
     compileSharedLib libFile linkArgs linker macosxDeploymentTarget?
   return {name := libName, path := art.path, deps := linkLibs, plugin}
 
@@ -2092,9 +2125,10 @@ arguments `args` into the current job's trace (`addLinkerTrace`, with the link's
 Lean's flags, but not its objects and libraries).
 -/
 public def Internal.addLeanSharedLibLinkerTrace (args : Array String) (linkDeps := Platform.isWindows) :
-    JobM PUnit := do
+    JobM (Array FilePath) := do
   addLinkerTrace (← getLeanCc) (#["-shared"] ++ (← mkLeanLinkArgs #[] #[] args linkDeps (sharedLean := true)))
-    (← getLean)
+    (← getLean) (← getLeanInstall).sysroot
+
 /--
 **For internal use only.**
 Links the shared library `libFile` with the Lean toolchain's linker (see `buildLeanSharedLibSync`).
@@ -2127,10 +2161,11 @@ public def buildLeanSharedLibSync
   (macosxDeploymentTarget? : Option String := none)
 : JobM Dynlib := do
   Internal.addLeanSharedLibTrace
-  Internal.addLeanSharedLibLinkerTrace args linkDeps
+  let tools ← Internal.addLeanSharedLibLinkerTrace args linkDeps
   -- Lean plugins are required to have a specific name
   -- and thus need to restored from the cache with that name
-  let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) do
+  let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true)
+      (reuse := ← Internal.nativeReuse tools) do
     Internal.linkLeanSharedLib libFile linkObjs linkLibs args linkDeps macosxDeploymentTarget?
   return {name := libName, path := art.path, deps := linkLibs, plugin}
 
@@ -2186,12 +2221,14 @@ public def buildLeanExeSync
   addPlatformTrace
   addCcEnvTrace
   let linkArgs ← mkLeanLinkArgs linkObjs linkLibs args (linkDeps := true) sharedLean
-  addLinkerTrace (← getLeanCc) (← mkLeanLinkArgs #[] #[] args (linkDeps := true) sharedLean) (← getLean)
+  let tools ← addLinkerTrace (← getLeanCc) (← mkLeanLinkArgs #[] #[] args (linkDeps := true) sharedLean)
+    (← getLean) (← getLeanInstall).sysroot
   let macosxDeploymentTarget? :=
     macosxDeploymentTarget? <|> (← getMacOSXDeploymentTarget?)
   if let some ver := macosxDeploymentTarget? then
     addPureTrace ver "MACOSX_DEPLOYMENT_TARGET"
-  let art ← buildArtifactUnlessUpToDate exeFile (ext := FilePath.exeExtension) (exe := true) (restore := true) do
+  let art ← buildArtifactUnlessUpToDate exeFile (ext := FilePath.exeExtension) (exe := true) (restore := true)
+      (reuse := ← Internal.nativeReuse tools) do
     compileExe exeFile linkArgs (← getLeanCc) macosxDeploymentTarget?
   return art.path
 

@@ -1795,7 +1795,7 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
   return {art, record, outcome := run, depTrace := ← act.retrace s depTrace}
 
 /-- The job of `buildNativeArtifact` but its line: returns the artifact and its entry of `nativeArtifacts`. -/
-def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build localTools : JobM PUnit)
+def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PUnit) (localTools : JobM (Array FilePath))
     (outcome : IO.Ref RemoteOutcome) : JobM (Artifact × NativeArtifact) := do
   -- The job's trace before the service's rules: the fallback `local` mixes this machine's tools into it instead
   let baseTrace ← getTrace
@@ -1845,11 +1845,12 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build localTool
   -- A local build that fails gives the line no exit code; under `--no-build`, a file that is not up to date fails
   outcome.set (if noBuild then .error "no-build" else {result})
   setTrace baseTrace
-  localTools
+  let tools ← localTools
   let localHash := (← getTrace).hash
+  let reuse ← Internal.nativeReuse tools
   let built ← trackBuilds
   -- Native outputs are always at their path, which a link's request names
-  let art ← buildArtifactUnlessUpToDate file build (ext := ext) (restore := true) (remoteRead := false)
+  let art ← buildArtifactUnlessUpToDate file build (ext := ext) (restore := true) (remoteRead := false) (reuse := reuse)
   if (← built) then
     recordRemoteNativeLocal
     outcome.set {result, exitCode? := some 0}
@@ -1878,7 +1879,8 @@ action that takes it as an input promotes it (`NativeArtifact.serviceOutput`). U
 the rules of a Lean module (`useService`, `retryWhileUnavailable`). The job writes one line to `LAKE_REMOTE_EXEC_LOG`,
 also when it fails (`withRemoteLine`), and registers the artifact (`nativeArtifacts`).
 -/
-public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build localTools : JobM PUnit) :
+public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build : JobM PUnit)
+    (localTools : JobM (Array FilePath)) :
     JobM Artifact := do
   let start ← RemoteLogStart.now
   let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
@@ -1908,9 +1910,11 @@ public def buildModuleO (mod : Module) (facet : String) (oFile : FilePath) (cJob
   cJob.mapM fun cFile => do
     Internal.addLeanOTrace weakArgs traceArgs leanIncludeDir?
     let compile := Internal.compileLeanO oFile cFile args srcName?
-    let localTools := addCcTrace lean.cc args (ccLanguage lean.cc cFile)
+    let localTools := addCcTrace lean.cc args (ccLanguage lean.cc cFile) lean.sysroot
     let art ← match ← remoteSession? with
-      | none => localTools *> buildArtifactUnlessUpToDate oFile compile (ext := "o")
+      | none => do
+        let tools ← localTools
+        buildArtifactUnlessUpToDate oFile compile (ext := "o") (reuse := ← Internal.nativeReuse tools)
       | some s =>
         let act : NativeAction := {
           kind := .cCompile, target := s!"{mod.name}:{facet}", file := oFile, rel := remoteIrPath mod facet

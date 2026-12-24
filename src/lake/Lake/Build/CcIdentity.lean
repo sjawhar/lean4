@@ -11,6 +11,7 @@ import Init.While
 import Init.Data.Array.QSort
 import Init.Data.String.Search
 import Init.Data.String.TakeDrop
+import Init.Data.String.Legacy
 import Std.Data.HashMap
 import Lake.Util.Proc
 import Lake.Util.BuildSlots
@@ -27,19 +28,26 @@ target (`__AVX2__`, `__OPTIMIZE__`, ...). Likewise the trace of a link includes 
 links it: the driver's `--version` text and bytes, and the bytes of every program the driver runs
 for the link, with, for `gcc`'s `collect2`, every linker that `collect2` can run.
 
-The driver itself says which programs it runs: its `-###` output prints each command it would run,
-with its specs files (`-specs=`), configuration files (Clang's `--config`, and the ones it reads by
-default), `-B`, a target and any other option applied, and runs none of them (`driverCommands`).
-Lake hashes the file of each command's program and of each plugin it loads (`commandHash`). A
-program or plugin whose file Lake cannot tell (a bare name on Windows, where the spawn searches
-other directories before `PATH`, or a file that does not exist) fails the identity, and so the
-build: no trace holds a tool by its name alone. An identity does not depend on where the compiler is
-installed or on the name it is run by. The trace of a static library includes the bytes of the
-archiver that builds it (`addArchiverTrace`).
+The driver itself says which programs it runs, and with which arguments: its `-###` output prints
+each command it would run, with its specs files (`-specs=`), configuration files (Clang's `--config`,
+and the ones it reads by default), `-B`, a target and any other option applied, and runs none of them
+(`driverCommands`). Lake hashes the file of each command's program and of each plugin it loads, and
+the command's arguments (`commandHash`), so that a specs file that keeps the programs and changes a
+flag changes the identity. The arguments are the effective ones but for three kinds of path, which
+are normalized (`normalizeProbeArgs`): the probe's temporary files and working directory (the probe
+runs in a directory of its own, which is its temporary directory too, so every such path is under
+it: `probeDir`), the file that stands for a link's inputs, and the toolchain's directory, which no
+trace holds (the toolchain's files are in the trace by their bytes). A driver, program or plugin
+whose file Lake cannot tell (a bare name on Windows, where the spawn searches other directories
+before `PATH`, a name on no directory of `PATH`, or a file that does not exist) fails the identity,
+and so the build: no trace holds a tool by its name alone. An identity does not depend on where the
+compiler is installed or on the name it is run by. The trace of a static library includes the bytes
+of the archiver that builds it (`addArchiverTrace`).
 
-A Lake process computes a compiler's identity once per compiler, language and set of arguments, the
-macros once per set of arguments without the macro arguments, a linker's once per driver and set of
-link options, and the hash of each program file once.
+A Lake process computes a compiler's identity once per compiler, language, set of arguments and
+toolchain directory, the macros once per set of arguments without the macro arguments, a linker's
+once per driver, set of link options and toolchain directory, a driver's version and bytes once, and
+the hash of each program file once.
 -/
 
 open System
@@ -124,12 +132,18 @@ def hashExecutable (file : FilePath) : ExceptT String BaseIO Hash := do
 /--
 Runs the compiler `cc` with `args` (with no standard input) and returns its output. As every C
 compiler command of a build, it runs in a build slot (`withBuildSlot`), and with a native action's
-environment (`nativeSpawnArgs`), so that the identity is the compiler's as a compile runs it.
+environment (`nativeSpawnArgs`), so that the identity is the compiler's as a compile runs it. With
+`probeDir?`, it runs in that directory, which is its temporary directory too (`TMPDIR`, `TMP`,
+`TEMP`), so that every temporary file and working-directory path a `-###` output names is under it
+(`probeDir`, `normalizeProbeArgs`).
 -/
 def runCompiler
-  (cc : FilePath) (args : Array String)
+  (cc : FilePath) (args : Array String) (probeDir? : Option FilePath := none)
 : BaseIO (Except IO.Error IO.Process.Output) := do
-  let spawnArgs ← nativeSpawnArgs {cmd := cc.toString, args}
+  let more := match probeDir? with
+    | some d => #[("TMPDIR", some d.toString), ("TMP", some d.toString), ("TEMP", some d.toString)]
+    | none => #[]
+  let spawnArgs ← nativeSpawnArgs {cmd := cc.toString, args, cwd := probeDir?} more
   withBuildSlot (do
     if (← lendingWorkers.get) then outputLending spawnArgs else outputProc spawnArgs) |>.toBaseIO
 
@@ -194,15 +208,100 @@ public def parseDriverCommands (out : String) : Array (Array String) := Id.run d
       cmds := cmds.push argv
   return cmds
 
+builtin_initialize probeDirRef : IO.Ref (Option FilePath) ← IO.mkRef none
+
+/--
+The directory of the driver's `-###` probes (`driverCommands`): `lake-cc-probe` in the system's temporary directory
+(`TMPDIR`, else `TEMP`, else `TMP`, else `/tmp`), made once per Lake process. A probe writes no file into it; it only
+names files there.
+-/
+def probeDir : ExceptT String BaseIO FilePath := do
+  if let some d ← probeDirRef.get then return d
+  let base := (← IO.getEnv "TMPDIR").getD <| (← IO.getEnv "TEMP").getD <| (← IO.getEnv "TMP").getD "/tmp"
+  let dir := FilePath.mk base / "lake-cc-probe"
+  match ← (IO.FS.createDirAll dir).toBaseIO with
+  | .ok _ => probeDirRef.set (some dir); return dir
+  | .error e => throw s!"failed to make the directory of the C compiler's probes '{dir}': {e}"
+
+/-- Whether `c` can be part of a temporary file's name that a driver makes. -/
+def isTempNameChar (c : Char) : Bool :=
+  c.isAlphanum || c == '.' || c == '_' || c == '-' || c == '+'
+
+/-- The state of `splitTempName` after a prefix of the text that follows the probe directory. -/
+structure TempNameState where
+  name : String := ""
+  rest : String := ""
+  inName : Bool := true
+  first : Bool := true
+
+/--
+The text `part` that follows the probe directory in an argument, split after its separator into the temporary file's
+name (the longest run of `isTempNameChar`) and the rest of the argument.
+-/
+def splitTempName (part : String) : String × String :=
+  let s := part.foldl (init := ({} : TempNameState)) fun s c =>
+    if s.first then {s with first := false}
+    else if s.inName && isTempNameChar c then {s with name := s.name.push c}
+    else {s with rest := s.rest.push c, inName := false}
+  (s.name, s.rest)
+
+/--
+`s` with each path under the probe directory `dir` (`probeDir`) replaced by `<tmp>/N`, `N` the index of that path in
+`seen` (a path met for the first time is added), and `dir` alone (the working directory) by `<tmp>`: the names of a
+probe's temporary files differ from one run to the next, and its directory from one machine to the next, but which
+arguments name the same temporary file is kept.
+-/
+def normalizeTempPaths (dir : String) (seen : Array String) (s : String) : String × Array String := Id.run do
+  let parts := s.splitOn dir
+  let some first := parts.head?
+    | return (s, seen)
+  let mut out := first
+  let mut seen := seen
+  for part in parts.drop 1 do
+    if part.startsWith "/" || part.startsWith "\\" then
+      let (name, rest) := splitTempName part
+      let idx := match seen.idxOf? name with
+        | some i => i
+        | none => seen.size
+      if idx == seen.size then
+        seen := seen.push name
+      out := out ++ s!"<tmp>/{idx}" ++ rest
+    else
+      out := out ++ "<tmp>" ++ part
+  return (out, seen)
+
+/--
+The commands `cmds` of a probe's `-###` output, each with its arguments but the program normalized: every path under
+the probe's directory `dir` made `<tmp>` (`normalizeTempPaths`), then every occurrence of each `(path, name)` of
+`roots` made `name`, in their order (the file that stands for a link's inputs, then the toolchain's directory).
+Nothing else is changed.
+-/
+def normalizeProbeArgs (dir : String) (roots : Array (String × String)) (cmds : Array (Array String)) :
+    Array (Array String × Array String) := Id.run do
+  let mut seen : Array String := #[]
+  let mut out := #[]
+  for argv in cmds do
+    let mut args := #[]
+    for arg in argv.extract 1 argv.size do
+      let (arg, seen') := normalizeTempPaths dir seen arg
+      seen := seen'
+      args := args.push (roots.foldl (fun a (path, name) => if path.isEmpty then a else a.replace path name) arg)
+    out := out.push (argv, args)
+  return out
+
 /--
 The commands that the C compiler driver `cc` runs with the arguments `args`, from its `-###`
 output, which applies its specs and configuration files and every option, and runs no command.
-Fails if the driver fails or prints no command.
+The driver runs in the probe's directory, which is its temporary directory too (`probeDir`). Each
+command as its arguments and its arguments but the program normalized (`normalizeProbeArgs` with
+`roots`). Fails if the driver fails or prints no command.
 -/
-def driverCommands (cc : FilePath) (args : Array String) : ExceptT String BaseIO (Array (Array String)) := do
+def driverCommands (cc : FilePath) (args : Array String) (roots : Array (String × String)) :
+    ExceptT String BaseIO (Array (Array String × Array String)) := do
+  let dir ← probeDir
   let args := #["-###"] ++ args
   let cmd := " ".intercalate (cc.toString :: args.toList)
-  match (← runCompiler cc args) with
+  match (← runCompiler cc args (some dir)) with
   | .error e => throw s!"failed to execute '{cmd}': {e}"
   | .ok out =>
     unless out.exitCode == 0 do
@@ -210,11 +309,11 @@ def driverCommands (cc : FilePath) (args : Array String) : ExceptT String BaseIO
     let cmds := parseDriverCommands (out.stdout ++ "\n" ++ out.stderr)
     if cmds.isEmpty then
       throw s!"'{cmd}' printed no command"
-    return cmds
+    return normalizeProbeArgs dir.toString roots cmds
 
 /-- A table of results that each Lake process computes once per key. -/
-abbrev IdentityMemo (κ : Type) [BEq κ] [Hashable κ] :=
-  IO.Ref (Std.HashMap κ (Task (Except String Hash)))
+abbrev IdentityMemo (κ : Type) [BEq κ] [Hashable κ] (α : Type := Hash) :=
+  IO.Ref (Std.HashMap κ (Task (Except String α)))
 
 /--
 The task of the memoized result for `key`. The first caller of a missing key starts `compute` on a
@@ -223,8 +322,8 @@ manager start another worker, and every C object job of a build can ask before t
 computation ends.
 -/
 def IdentityMemo.task [BEq κ] [Hashable κ]
-  (memo : IdentityMemo κ) (key : κ) (compute : ExceptT String BaseIO Hash)
-: BaseIO (Task (Except String Hash)) := do
+  (memo : IdentityMemo κ α) (key : κ) (compute : ExceptT String BaseIO α)
+: BaseIO (Task (Except String α)) := do
   if let some task := (← memo.get)[key]? then
     return task
   let promise ← IO.Promise.new
@@ -272,14 +371,19 @@ def pluginArgs (argv : Array String) : Array String × Array String := Id.run do
   return (plugins, opts)
 
 /--
-The hash of the command `argv` of a driver's `-###` output: the bytes of its program
-(`resolveDriverProgram`) and of each plugin it loads (`pluginArgs`; a plugin's path must name a
-file, and an absolute `-plugin-opt=` value is hashed when it names a file).
+The hash of the command `argv` of a driver's `-###` output, with its arguments but the program
+normalized as `args` (`normalizeProbeArgs`): the bytes of its program (`resolveDriverProgram`), the
+arguments, and the bytes of each plugin it loads (`pluginArgs`; a plugin's path must name a file,
+and an absolute `-plugin-opt=` value is hashed when it names a file). With the files it hashed: the
+tools of the command, which a native step's reuse checks against the toolchain's bundle.
 -/
-def commandHash (argv : Array String) : ExceptT String BaseIO Hash := do
+def commandHash (argv args : Array String) : ExceptT String BaseIO (Hash × Array FilePath) := do
   let some prog := argv[0]?
     | throw "an empty command"
-  let mut hash ← programHash (← resolveDriverProgram prog)
+  let progFile ← resolveDriverProgram prog
+  let mut hash ← programHash progFile
+  let mut tools := #[progFile]
+  hash := hash.mix (.ofString ("\n".intercalate args.toList))
   let (plugins, opts) := pluginArgs argv
   for plugin in plugins do
     let path : FilePath := plugin
@@ -288,10 +392,12 @@ def commandHash (argv : Array String) : ExceptT String BaseIO Hash := do
     let some file ← findFile? #[path]
       | throw s!"'{prog}' loads the plugin '{plugin}', which does not exist"
     hash := hash.mix (← programHash file)
+    tools := tools.push file
   for opt in opts do
     if let some file ← findFile? #[FilePath.mk opt] then
       hash := hash.mix (← programHash file)
-  return hash
+      tools := tools.push file
+  return (hash, tools)
 
 /--
 The file that a `gcc`-style driver runs as `tool` (`-print-prog-name`), given its option arguments
@@ -371,46 +477,66 @@ def normalizeVersion (cc : FilePath) (version : String) : String :=
     | none => line
   "\n".intercalate lines.toList
 
-/-- The hash of the `--version` text of the driver `cc` and of its file, where Lake can tell it (`findProgram?`). -/
-def computeDriverHash (cc : FilePath) : ExceptT String BaseIO Hash := do
+/--
+The hash of the `--version` text of the driver `cc` and of its file (`findProgram?`), with that file.
+Fails when Lake cannot tell the file (a bare name on Windows, a name on no directory of Lake's `PATH`,
+no such file), as it fails for a program the driver runs: no identity holds a driver by its version
+text alone.
+-/
+def computeDriverHash (cc : FilePath) : ExceptT String BaseIO (Hash × Array FilePath) := do
   let version ← captureCompiler cc #["--version"]
   let hash := Hash.ofString (normalizeVersion cc version)
   match ← findProgram? cc with
-  | some file => return hash.mix (← programHash file)
-  | none => return hash
+  | some file => return (hash.mix (← programHash file), #[file])
+  | none => throw s!"cannot tell which file the driver '{cc}' runs"
 
-builtin_initialize driverMemo : IdentityMemo String ← IO.mkRef {}
+builtin_initialize driverMemo : IdentityMemo String (Hash × Array FilePath) ← IO.mkRef {}
 
 /-- `computeDriverHash`, once per Lake process and driver. -/
-def driverHash (cc : FilePath) : ExceptT String BaseIO Hash := do
+def driverHash (cc : FilePath) : ExceptT String BaseIO (Hash × Array FilePath) := do
   ExceptT.mk <| IO.wait (← driverMemo.task cc.toString (computeDriverHash cc))
 
 /--
 The hash of the compiler `cc` for a source of language `lang` compiled with `args` (all of them but
 the input and output files): the driver's (`driverHash`), and that of each command the driver runs
-for the compile (`commandHash`), as its `-###` output gives them for the source on standard input.
+for the compile (`commandHash`), as its `-###` output gives them for the source on standard input,
+with the toolchain's directory `sysroot` normalized (`normalizeProbeArgs`); with the tools it hashed.
 -/
-def computeCompilerHash (cc : FilePath) (lang : String) (args : Array String) : ExceptT String BaseIO Hash := do
-  let mut hash ← driverHash cc
-  for cmd in ← driverCommands cc (args ++ #["-x", lang, "-c", "-"]) do
-    hash := hash.mix (← commandHash cmd)
-  return hash
+def computeCompilerHash (cc : FilePath) (lang : String) (args : Array String) (sysroot : FilePath) :
+    ExceptT String BaseIO (Hash × Array FilePath) := do
+  let (driver, driverFiles) ← driverHash cc
+  let mut hash := driver
+  let mut tools := driverFiles
+  let roots := #[(sysroot.toString, "<sysroot>")]
+  for (argv, cmdArgs) in ← driverCommands cc (args ++ #["-x", lang, "-c", "-"]) roots do
+    let (h, files) ← commandHash argv cmdArgs
+    hash := hash.mix h
+    tools := tools ++ files
+  return (hash, tools)
 
 /--
 The hash of what the C compiler driver `cc` runs to link with the options `opts` (all of the link's
 arguments but its inputs and output file), for the input `input`, a file that stands for the link's
 inputs in the driver's `-###` output (which names no output file): the driver's (`driverHash`), that
-of each command the driver runs (`commandHash`), and, for `gcc`'s `collect2`, the bytes of every
-linker it can run (`collect2Linkers`).
+of each command the driver runs (`commandHash`, with `input` and the toolchain's directory `sysroot`
+normalized), and, for `gcc`'s `collect2`, the bytes of every linker it can run (`collect2Linkers`);
+with the tools it hashed.
 -/
-def computeLinkerHash (cc : FilePath) (opts : Array String) (input : FilePath) : ExceptT String BaseIO Hash := do
-  let mut hash ← driverHash cc
-  for cmd in ← driverCommands cc (opts.push input.toString) do
-    hash := hash.mix (← commandHash cmd)
-    if isCollect2 cmd then
-      for (role, file) in ← collect2Linkers cc opts cmd do
+def computeLinkerHash (cc : FilePath) (opts : Array String) (input sysroot : FilePath) :
+    ExceptT String BaseIO (Hash × Array FilePath) := do
+  let (driver, driverFiles) ← driverHash cc
+  let mut hash := driver
+  let mut tools := driverFiles
+  let roots := #[(input.toString, "<input>"), (sysroot.toString, "<sysroot>")]
+  for (argv, cmdArgs) in ← driverCommands cc (opts.push input.toString) roots do
+    let (h, files) ← commandHash argv cmdArgs
+    hash := hash.mix h
+    tools := tools ++ files
+    if isCollect2 argv then
+      for (role, file) in ← collect2Linkers cc opts argv do
         hash := hash.mix (.ofString role) |>.mix (← programHash file)
-  return hash
+        tools := tools.push file
+  return (hash, tools)
 
 /--
 Removes the macro definitions and removals (`-D`, `-U`) from compiler arguments.
@@ -437,11 +563,13 @@ def computeMacrosHash
   let lines := out.crlfToLf.split '\n' |>.filter (!·.isEmpty) |>.toStringArray
   return .ofString ("\n".intercalate (lines.qsort (· < ·)).toList)
 
-builtin_initialize compilerMemo : IdentityMemo (String × String × Array String) ← IO.mkRef {}
+builtin_initialize compilerMemo : IdentityMemo (String × String × Array String × String) (Hash × Array FilePath) ←
+  IO.mkRef {}
 
 builtin_initialize macrosMemo : IdentityMemo (String × String × Array String) ← IO.mkRef {}
 
-builtin_initialize linkerMemo : IdentityMemo (String × Array String × String) ← IO.mkRef {}
+builtin_initialize linkerMemo : IdentityMemo (String × Array String × String × String) (Hash × Array FilePath) ←
+  IO.mkRef {}
 
 /--
 The language (`-x`) in which the C compiler driver `cc` compiles `srcFile`, among C, C++,
@@ -462,16 +590,20 @@ public def ccLanguage (cc srcFile : FilePath) : String :=
 
 /--
 The task of the identity of the C compiler `cc` run with `args` on a source of language `lang`
-(see the module docstring), computed once per Lake process.
+(see the module docstring), with the toolchain's directory `sysroot` normalized in the commands'
+arguments, and the tools it hashed, computed once per Lake process.
 -/
 def ccIdentityTask
-  (cc : FilePath) (args : Array String) (lang : String)
-: BaseIO (Task (Except String Hash)) := do
-  let compiler ← compilerMemo.task (cc.toString, lang, args) (computeCompilerHash cc lang args)
+  (cc : FilePath) (args : Array String) (lang : String) (sysroot : FilePath)
+: BaseIO (Task (Except String (Hash × Array FilePath))) := do
+  let compiler ← compilerMemo.task (cc.toString, lang, args, sysroot.toString)
+    (computeCompilerHash cc lang args sysroot)
   let args := withoutMacroArgs args
   let macros ← macrosMemo.task (cc.toString, lang, args) (computeMacrosHash cc lang args)
   return compiler.bind (sync := true) fun c =>
-    macros.map (sync := true) fun m => return (← c).mix (← m)
+    macros.map (sync := true) fun m => do
+      let (h, tools) ← c
+      return (h.mix (← m), tools)
 
 /--
 **For internal use only.**
@@ -480,51 +612,69 @@ def ccIdentityTask
 `addCcTrace` in a job that continues it does not wait. Its result, state and trace are `job`'s.
 -/
 public def withCcIdentity
-  (cc : FilePath) (args : Array String) (job : Job FilePath)
+  (cc : FilePath) (args : Array String) (sysroot : FilePath) (job : Job FilePath)
 : BaseIO (Job FilePath) := do
   let task ← BaseIO.bindTask (sync := true) job.task fun r => do
     let .ok srcFile _ := r | return .pure r
-    return (← ccIdentityTask cc args (ccLanguage cc srcFile)).map (sync := true) fun _ => r
+    return (← ccIdentityTask cc args (ccLanguage cc srcFile) sysroot).map (sync := true) fun _ => r
   return {job with task}
 
 /--
 Mixes the identity of the C compiler `cc` into the current job's trace, for a compile of a source
 of language `lang` (see `ccLanguage`) with the arguments `args` (all of them but the input and
-output files). The identity covers the programs the driver runs for those arguments, and the effect
-of `args` on the compiler's predefined macros (other than those `-D` and `-U` name), not their text,
-so an argument kept out of the trace (e.g., a weak one) changes the trace only if it changes those
-programs or macros, as `-march`, `-O0` or `-specs=` can. The build fails if the compiler cannot
-report its version, its commands and its predefined macros, or runs a program whose file Lake cannot
-tell. The job should continue one made by `withCcIdentity`: then the identity is known and this does
+output files), with the toolchain's directory `sysroot`, and returns the tools it holds (the driver,
+the programs it runs, their plugins), whose reuse the toolchain's native-tool bundle decides
+(`Internal.nativeReuse`). The identity covers the programs the driver runs for those arguments and
+their effective arguments (the driver's `-###` output, with only the probe's temporary and
+working-directory paths and the toolchain's directory normalized: `normalizeProbeArgs`), and the
+effect of `args` on the compiler's predefined macros (other than those `-D` and `-U` name), so an
+argument kept out of the trace (e.g., a weak one) changes the trace when it changes those, as
+`-march`, `-O0` or `-specs=` can. The build fails if the compiler cannot report its version, its
+commands and its predefined macros, or if Lake cannot tell the file of the driver or of a program it
+runs. The job should continue one made by `withCcIdentity`: then the identity is known and this does
 not wait. Otherwise it waits for the identity on its thread.
 -/
-public def addCcTrace (cc : FilePath) (args : Array String) (lang : String) : JobM PUnit := do
-  match (← IO.wait (← ccIdentityTask cc args lang)) with
-  | .ok hash => addTrace <| .ofHash hash s!"C compiler: {cc}"
+public def addCcTrace (cc : FilePath) (args : Array String) (lang : String) (sysroot : FilePath) :
+    JobM (Array FilePath) := do
+  match (← IO.wait (← ccIdentityTask cc args lang sysroot)) with
+  | .ok (hash, tools) =>
+    addTrace (.ofHash hash s!"C compiler: {cc}")
+    return tools
   | .error e => error s!"failed to identify the C compiler: {e}"
 
 /--
 Mixes the identity of what the C compiler driver `cc` runs to link with the options `opts` into the
-current job's trace (see `computeLinkerHash`): every argument of the link but its inputs (objects and
-libraries) and its output file, `-shared` included for a shared library. `input` is any file that
-exists, which stands for the link's inputs in the driver's probe: the link's own inputs need not
-exist when the job replays its output. The build fails if the driver cannot report its version and
-commands, or runs a program whose file Lake cannot tell, or `collect2` finds no linker.
+current job's trace (see `computeLinkerHash`), and returns the tools it holds (the driver, the
+programs it runs and their plugins, `collect2`'s linkers). `opts` is every argument of the link but
+its inputs (objects and libraries) and its output file, `-shared` included for a shared library.
+`input` is any file that exists, which stands for the link's inputs in the driver's probe: the link's
+own inputs need not exist when the job replays its output. The identity holds the effective arguments
+of each command the driver runs, with `input`, the toolchain's directory `sysroot` and the probe's
+temporary paths normalized (`normalizeProbeArgs`): a specs file that changes a linker flag alone
+changes it. The build fails if the driver cannot report its version and commands, or if Lake cannot
+tell the file of the driver or of a program it runs, or `collect2` finds no linker.
 -/
-public def addLinkerTrace (cc : FilePath) (opts : Array String) (input : FilePath) : JobM PUnit := do
-  let task ← linkerMemo.task (cc.toString, opts, input.toString) (computeLinkerHash cc opts input)
+public def addLinkerTrace (cc : FilePath) (opts : Array String) (input sysroot : FilePath) :
+    JobM (Array FilePath) := do
+  let task ← linkerMemo.task (cc.toString, opts, input.toString, sysroot.toString)
+    (computeLinkerHash cc opts input sysroot)
   match (← IO.wait task) with
-  | .ok hash => addTrace <| .ofHash hash s!"linker: {cc}"
+  | .ok (hash, tools) =>
+    addTrace (.ofHash hash s!"linker: {cc}")
+    return tools
   | .error e => error s!"failed to identify the linker: {e}"
 
 /--
-Mixes the bytes of the archiver `ar` into the current job's trace: the file that the spawn of a
-static library's archive runs for it (`findProgram?`). The build fails if Lake cannot tell that file
-(a bare name on Windows, or no such file), so that no trace holds an archiver by its name alone.
+Mixes the bytes of the archiver `ar` into the current job's trace, and returns its file: the file
+that the spawn of a static library's archive runs for it (`findProgram?`). The build fails if Lake
+cannot tell that file (a bare name on Windows, or no such file), so that no trace holds an archiver
+by its name alone.
 -/
-public def addArchiverTrace (ar : FilePath) : JobM PUnit := do
+public def addArchiverTrace (ar : FilePath) : JobM (Array FilePath) := do
   let some file ← findProgram? ar
     | error s!"failed to identify the archiver: cannot tell which file '{ar}' runs"
   match ← (programHash file).run with
-  | .ok hash => addTrace <| .ofHash hash s!"archiver: {ar}"
+  | .ok hash =>
+    addTrace (.ofHash hash s!"archiver: {ar}")
+    return #[file]
   | .error e => error s!"failed to identify the archiver: {e}"
