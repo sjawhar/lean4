@@ -17,9 +17,12 @@ script/usage/capture/submit.sh --run 50703316034 --rev 764f1d7afa76 --aa
 (`gs://theorem-build-io/out/linux/LINUX-4034/chain/tester/RUN/`), which holds runs 50703316034, 50704076149,
 50701751475, 50701174177, 50028394843 and 50037287061. Any other pair of commits is `--base SHA --head SHA` with its
 `--target`s. `--rev` is the lean4 commit whose toolchain builds; submit.sh takes the toolchain a release-integration
-build of that commit uploaded (a `main` Job's first), or `--toolchain OBJECT@GENERATION#SHA256`. The header of
-`submit.sh` lists every option. A capture of other targets than the run's own, such as a slice, is its own corpus,
-`RUN.tDIGEST`.
+build of that commit uploaded (a `main` Job's first), or `--toolchain OBJECT@GENERATION#SHA256`; `--toolchain-from tree`
+falls back to the commit's newest fast-loop tree, an incremental build of stage 1, when no release-integration build
+uploaded one. `--patch DIR=FILE` applies a patch to a directory of every build's tree after Lake fetched the
+dependencies: machcsl's batteries pin 4453b52d does not compile against S1's opaque `ModuleIdx`, so an S1 capture
+passes `--patch .lake/packages/batteries=FILE`. The header of `submit.sh` lists every option. A capture of other
+targets than the run's own, such as a slice, is its own corpus, `RUN.tDIGEST`, and one with patches is `CORPUS.pDIGEST`.
 
 submit.sh copies the toolchain and the two source archives into `in/linux/LINUX-2693/capture/` (a build Job reads no
 `out/` object), stages `job.sh`, `truth.py` and `inputs.json`, renders the Job (`render.py`), dry-runs it on the
