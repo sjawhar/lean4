@@ -1468,15 +1468,19 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
   return .ok (act.request s ins skipCacheLookup, ins.byDigest)
 
 /--
-Recover each missing service input from verified checkout or local cache bytes. If neither supplies a lost input,
-replay its original producer. reclient names only the first missing input that a request takes by digest, so each
-other input taken by digest that verified local bytes supply goes by path too: the one retry then uploads every lost
-blob that this machine has. A recovered upload keeps the same neutral path and digest.
+Recover each lost service input that `lost` names from verified checkout or local cache bytes; if neither supplies it,
+replay its original producer. With `others`, each other input taken by digest (`byDigest`) that verified local bytes
+supply goes by path too: reclient names only the first missing input of a launch, so its upload then restores every
+lost blob that this machine has. `pinned` are the inputs that earlier rounds of the same request recovered by path,
+and the result adds this round's to them. A recovered upload keeps the same neutral path and digest.
 -/
 partial def remakeLost (s : RemoteSession) (lost byDigest : Array (RemoteExec.Digest × FilePath))
+    (pinned : Array (RemoteExec.Digest × FilePath × FilePath)) (others : Bool)
     (build : Array (RemoteExec.Digest × FilePath) →
       JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
-    (pins : FilePath) : JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))) := do
+    (pins : FilePath) : JobM (Except PromotionError
+      (Json × Array (RemoteExec.Digest × FilePath) × Array (RemoteExec.Digest × FilePath × FilePath))) := do
+  IO.FS.createDirAll pins
   let pinLocal (i : Nat) (digest : RemoteExec.Digest) (file : FilePath) : JobM (Option FilePath) := do
     if (← nativeArtifact? file).isSome then return none
     if let some pin ← pinLostInput digest file (pins / s!"lost-input-{i}-checkout") then return some pin
@@ -1486,22 +1490,25 @@ partial def remakeLost (s : RemoteSession) (lost byDigest : Array (RemoteExec.Di
     let entry := (← getLakeCache).artifactDir / descr.relPath
     if entry == file then return none
     pinLostInput digest entry (pins / s!"lost-input-{i}-cache")
-  let mut byPath : Array (RemoteExec.Digest × FilePath × FilePath) := #[]
+  let mut byPath := pinned
   for (digest, file) in lost, i in [:lost.size] do
     if let some pin ← pinLocal i digest file then
       byPath := byPath.push (digest, file, pin)
     else if let .error pe ← rerunLostBlob s digest file then
       return .error pe
-  for (digest, file) in byDigest, i in [lost.size:lost.size + byDigest.size] do
-    unless lost.any (·.1 == digest) || byPath.any (·.1 == digest) do
-      if let some pin ← pinLocal i digest file then
-        byPath := byPath.push (digest, file, pin)
-  let r ← build (byPath.map fun (digest, _, path) => (digest, path))
-  let .ok (_, byDigest) := r | return r
-  for (digest, file, _) in byPath do
-    if lost.any (·.1 == digest) && byDigest.any (·.1 == digest) then
+  if others then
+    for (digest, file) in byDigest, i in [lost.size:lost.size + byDigest.size] do
+      unless lost.any (·.1 == digest) || byPath.any (·.1 == digest) do
+        if let some pin ← pinLocal i digest file then
+          byPath := byPath.push (digest, file, pin)
+  let (params, byDigest) ← match ← build (byPath.map fun (digest, _, path) => (digest, path)) with
+    | .ok r => pure r
+    | .error e => return .error e
+  -- A pinned lost input that the request could not take by path needs its producer
+  for (digest, file) in lost do
+    if byDigest.any (·.1 == digest) && byPath.any (·.1 == digest) then
       if let .error pe ← rerunLostBlob s digest file then return .error pe
-  return r
+  return .ok (params, byDigest, byPath)
 
 /-- Runs the producer of a lost blob past the action cache: a module's action once in this build, whichever of its
 outputs was lost, and a native action once per blob. -/
@@ -1523,8 +1530,9 @@ promotion with `finish` on the run's result: a request that failed, or a run tha
 promotion's error, with the message that `msg` makes. Where `pkg` writes the artifact cache, the run and `finish` hold
 the input lock (`acquireInputLock?`), under which `found?` first looks for another process's promotion of the input:
 what it finds ends the promotion with no request. So that no promotion waits for a lock while it holds one, the lock
-is taken after `build`, which promotes the request's inputs, and released while a lost input is made again
-(`remakeLost`), which can promote it; then it is taken again and `found?` looks again.
+is taken after `build`, which promotes the request's inputs, and released while lost inputs are made again
+(`remakeLost`), which can promote them; then it is taken again and `found?` looks again. The rounds that make the
+request again are those of `runRetryingLost`.
 -/
 public partial def promotionRun (s : RemoteSession) (msg : String → String) (pkg : Package) (inputHash : Hash)
     (build : Array (RemoteExec.Digest × FilePath) →
@@ -1561,14 +1569,28 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
     if lost.isEmpty then return ← finishAnswer firstEpoch firstAnswer
     unlock
     IO.FS.withTempDir fun pins => do
-      let (params, byDigest) ← match ← remakeLost s lost byDigest build pins with
-        | .ok r => pure r
-        | .error e => return .error e
-      if let some a ← lock then return .ok a
-      let (nextEpoch, nextAnswer) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid?
-      unless (lostInputs nextAnswer byDigest).isEmpty do
-        return .error (.failed (msg "the build service still lacks a requested input after rebuilding it"))
-      finishAnswer nextEpoch nextAnswer
+      let mut lost := lost
+      let mut byDigest := byDigest
+      let mut pinned : Array (RemoteExec.Digest × FilePath × FilePath) := #[]
+      let mut recovered : Array RemoteExec.Digest := #[]
+      let mut message := ""
+      for round in [:byDigest.size] do
+        recovered := recovered ++ lost.map (·.1)
+        let (params, next, nowPinned) ←
+          match ← remakeLost s lost byDigest pinned (round == 0) build (pins / toString round) with
+          | .ok r => pure r
+          | .error e => return .error e
+        if let some a ← lock then return .ok a
+        let (epoch, answer) ← runPreparedAction s params (next.map (·.1)) retryInvalid?
+        let named := lostInputs answer next
+        if named.isEmpty then return ← finishAnswer epoch answer
+        if let .error e := answer then message := e.message
+        if named.any (recovered.contains ·.1) then break
+        unlock
+        lost := named
+        byDigest := next
+        pinned := nowPinned
+      return .error (.failed (msg s!"the build service still lacks a requested input after rebuilding it: {message}"))
   finally
     unlock
 
@@ -1637,10 +1659,12 @@ that it takes by digest with its local path: a native artifact of this build, an
 dynlib that no native job of this build made, by its trace's record (`nativeServiceOutput`)), and returns the answer
 with `remoteEpoch`, read before the request was sent. When the answer is `UNAVAILABLE` with `missing` naming one of
 those digests, the service lost that blob (contract C5.1), and `build` makes the request again (`remakeLost`): after
-the producer of such a blob runs once more past the action cache, or with such an import's output by path, and with
-each other input taken by digest that verified local bytes supply by path too, since reclient names only the first
-missing one; that request is sent once more, and its answer is the result, unless it names a lost input again, which
-fails the request.
+the producer of such a blob runs once more past the action cache, or with such an import's output by path, and, in
+the first round, with each other input taken by digest that verified local bytes supply by path too. reclient names
+only the first missing input of a launch, so the answer to that request can name another lost input: while each
+answer names only lost inputs that no earlier round of this request recovered, the request is made and sent again,
+at most once for each input that the first request took by digest. An answer that names a recovered input again, or
+the last round's, fails the request with the service's error.
 A lost input that no job of this build made fails the request (`rerunLostBlob`). `build` runs here in this function's
 monad, so that in a `JobK` caller its waits hold no worker, and in `JobM` when `remakeLost` prepares the request again.
 With `noteOutage` false, an unavailable result does not change the session's decision.
@@ -1657,13 +1681,26 @@ public def runRetryingLost [MonadJobK m] (s : RemoteSession)
   let lost := lostInputs r byDigest
   if lost.isEmpty then return .ok (epoch, r)
   JobK.lift <| IO.FS.withTempDir fun pins => do
-    let (params, byDigest) ← match ← remakeLost s lost byDigest build pins with
-      | .ok r => pure r
-      | .error e => return .error e
-    let (epoch, result) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid? noteOutage
-    unless (lostInputs result byDigest).isEmpty do
-      return .error (.failed "the build service still lacks a requested input after rebuilding it")
-    return .ok (epoch, result)
+    let mut lost := lost
+    let mut byDigest := byDigest
+    let mut pinned : Array (RemoteExec.Digest × FilePath × FilePath) := #[]
+    let mut recovered : Array RemoteExec.Digest := #[]
+    let mut message := ""
+    for round in [:byDigest.size] do
+      recovered := recovered ++ lost.map (·.1)
+      let (params, next, nowPinned) ←
+        match ← remakeLost s lost byDigest pinned (round == 0) build (pins / toString round) with
+        | .ok r => pure r
+        | .error e => return .error e
+      let (epoch, answer) ← runPreparedAction s params (next.map (·.1)) retryInvalid? noteOutage
+      let named := lostInputs answer next
+      if named.isEmpty then return .ok (epoch, answer)
+      if let .error e := answer then message := e.message
+      if named.any (recovered.contains ·.1) then break
+      lost := named
+      byDigest := next
+      pinned := nowPinned
+    return .error (.failed s!"the build service still lacks a requested input after rebuilding it: {message}")
 
 /-- Fetches a batch of requested outputs, retrying once if their producers can remake lost blobs.
 `replay?` selects this reader's retry instead of using a registered producer. `lost?` is an answer that names lost
