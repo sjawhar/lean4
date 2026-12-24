@@ -65,7 +65,7 @@ def canUnfold (info : ConstantInfo) : MetaM Bool := do
   | some f =>
     -- a predicate of the caller's can read the value
     -- usage selector: publicConst, privateConst
-    f cfg (noteBodyRead info.name info)
+    f cfg info
   | none =>
     match ctx.config.canUnfoldPredicateConfig with
     | .default => canUnfoldDefault cfg info
