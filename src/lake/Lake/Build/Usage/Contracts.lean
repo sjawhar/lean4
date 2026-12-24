@@ -116,12 +116,7 @@ which `loadPlugin` refuses. -/
 public def effectiveInitFn (p : Plugin) : Option String := do
   if let some fn := p.initFn? then return fn
   let stem ← p.path.fileStem
-  let cs := stem.toList
-  let cs := if cs.take 3 == "lib".toList then cs.drop 3 else cs
-  let suffix := "_shared".toList
-  let cs := if cs.length ≥ suffix.length && cs.drop (cs.length - suffix.length) == suffix then
-    cs.take (cs.length - suffix.length) else cs
-  return "initialize_" ++ String.ofList cs
+  return s!"initialize_{stem.dropPrefix "lib" |>.dropSuffix "_shared"}"
 
 /--
 COMPILE.json (C3): one candidate compile as its `lean` run gets it. Paths (`sourcePath`, `leanPath`, the setup's
