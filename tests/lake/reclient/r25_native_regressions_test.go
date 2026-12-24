@@ -93,7 +93,7 @@ globs = ["Nat0", "Nat0.Tac"]
 	out, err := nativeRouteRun(t, c, root, cc, true, "fail", append(slices.Clone(bucket.settings),
 		"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR="+clientLog), "build", "Nat0:shared")
 	if err != nil {
-		fresh := nativeRouteAction(t, calls(), held.wire)
+		fresh := shellReaderActionWriting(t, calls(), held.wire) // A lakehash reader also names the path.
 		key := fresh.output(t, held.wire)
 		integrityAbsent(t, heldFile)
 		if c.fake.CAS.BlobReads(key) == 0 && len(launches()) == 0 &&
@@ -218,9 +218,10 @@ func TestR25NativeObjectReplayRejectsChangedDigest(t *testing.T) {
 				t.Fatal("no original native consumer was launched")
 			}
 			wantInput := "path=w/" + object.wire + ",digest=" + key.String()
+			// Not fatal: an accepted changed replay must also report the refusal and publication checks below.
 			for _, log := range logs {
 				if got := strings.Fields(string(nativeRouteRead(t, log))); !slices.Equal(got, []string{wantInput}) {
-					t.Fatalf("consumer launched with %v, want unchanged %s", got, wantInput)
+					t.Errorf("consumer launched with %v, want unchanged %s", got, wantInput)
 				}
 			}
 			if cc.calls(t) != "" {

@@ -105,7 +105,7 @@ example : nat0% = 0 := rfl
 	if !strings.Contains(setup, filepath.Base(file)) {
 		t.Fatalf("workspace setup did not select %s:\n%s", file, setup)
 	}
-	link := nativeRouteAction(t, calls(), plugin.wire)
+	link := shellReaderActionWriting(t, calls(), plugin.wire) // A lakehash reader also names the path.
 	key := link.output(t, plugin.wire)
 	want, ok := c.fake.CAS.Get(key)
 	if !ok || digest.NewFromBlob(want) != key {

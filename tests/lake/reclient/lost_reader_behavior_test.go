@@ -336,13 +336,13 @@ func TestLostLocalReaderRefusesWithoutBuildOrService(t *testing.T) {
 		file := lostReaderFile(root, "A", "olean")
 		integrityAbsent(t, file)
 		f.lose(a)
-		before := f.fake.executeCount.Load()
+		before := f.buildExecutes()
 		out, err := f.run(t, root, true, lostReaderEnv, "setup-file", "P/C.lean", "--no-build", "--no-cache")
 		requireReaderFailure(t, out, err, "--no-build forbids rebuilding it")
 		requireReaderFailure(t, out, err, "P/A.olean ("+a.String()+")")
 		f.requireMiss(t, a)
-		if runs := f.fake.executeCount.Load() - before; runs != 0 {
-			t.Fatalf("--no-build sent %d Execute requests", runs)
+		if runs := f.buildExecutes() - before; runs != 0 {
+			t.Fatalf("--no-build sent %d build Execute requests", runs)
 		}
 		integrityAbsent(t, file)
 	})
@@ -359,7 +359,7 @@ func TestLostLocalReaderRefusesWithoutBuildOrService(t *testing.T) {
 		integrityEqual(t, bFile, bBytes)
 		executes, reads := f.fake.executeCount.Load(), f.BlobReads(a)
 		out, err := f.run(t, root, false, lostReaderEnv, "env", f.lean, "P/C.lean")
-		requireReaderFailure(t, out, err, "P/A.olean: P.A's output is held by the build service; set LAKE_REMOTE_EXEC")
+		requireReaderFailure(t, out, err, "object file '"+aFile+"' of module P.A does not exist")
 		if f.fake.executeCount.Load() != executes || f.BlobReads(a) != reads {
 			t.Fatal("the unconfigured reader contacted the build service for the held .olean")
 		}

@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
+	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/grpc/codes"
 )
 
@@ -380,11 +380,22 @@ func TestLazyUntracedRetraceQuarantinesServiceResult(t *testing.T) {
 	if _, ok := mappings[mapping]; !ok || len(mappings) != 1 {
 		t.Fatalf("want only M's cache mapping %s, got %v", mapping, mappings)
 	}
-	var mKey struct{ Local string }
-	integrityOK(t, json.Unmarshal(nativeMigrationPack(t, stem("M")+".usepack")["k"], &mKey))
+	// The usage index leaves out module-system modules such as M and N. A plain
+	// module built the same way afterwards must be the index's only entry.
+	readerWrite(t, root, "Ctl.lean", "/-! A plain module, which the usage index records. -/\ndef ctl : Nat := 4\n")
+	readerWrite(t, root, "lakefile.toml", string(integrityRead(t, filepath.Join(root, "lakefile.toml")))+"[[lean_lib]]\nname = \"Ctl\"\n")
+	integrityBuild(t, c, root, env, "+Ctl:elabArts")
+	control := nativeRouteAction(t, shellReaderCompileCalls(calls()), "src/Ctl.lean")
+	var ctlKey struct{ Local string }
+	integrityOK(t, json.Unmarshal(nativeMigrationPack(t, stem("Ctl")+".usepack")["k"], &ctlKey))
 	index := integrityFiles(t, filepath.Join(c.cache, "usage-index"), ".json")
-	if mKey.Local == "" || len(index) != 1 || filepath.Base(filepath.Dir(index[0])) != mKey.Local {
-		t.Fatalf("want only M's usage-index entry for %q, got %v", mKey.Local, index)
+	if ctlKey.Local == "" || len(index) != 1 || filepath.Base(filepath.Dir(index[0])) != ctlKey.Local {
+		t.Fatalf("want only the plain control's usage-index entry for %q, got %v", ctlKey.Local, index)
+	}
+	var entry struct{ Remote nativeMigrationRecord }
+	integrityOK(t, json.Unmarshal(integrityRead(t, index[0]), &entry))
+	if entry.Remote.Action != control.id.String() {
+		t.Fatalf("usage-index entry %s names Action %q, want the control's %s", index[0], entry.Remote.Action, control.id)
 	}
 	for _, ext := range []string{"olean", "olean.server", "olean.private", "ilean", "ir.sig", "ir", "usage", "resolved"} {
 		importer.output(t, lib+"N."+ext)
@@ -774,7 +785,7 @@ def a : Nat := promotionValue
 		"P/I.lean": `import P.A
 /-! The importer's cutoff key must bind the promoted value of A. -/
 elab "reduceA" : term => do
-  let value ← Lean.Meta.whnf (Lean.mkConst `+"``a"+`)
+  let value ← Lean.Meta.whnf (Lean.mkConst ` + "``a" + `)
   return value
 def i : Nat := reduceA
 `,
@@ -848,10 +859,12 @@ def i : Nat := reduceA
 	if rows["P.M"].Result != "executed" || key(root, "I") == oldKey {
 		t.Fatalf("importer did not execute, or I reused its ordinary input key: %+v", rows)
 	}
-	// The new service record invalidates the ordinary bytes. Only the archive
-	// readers below should bring the promoted outputs back into this checkout.
+	// Promotion writes the worker's bytes in place of the ordinary ones, and the
+	// usage cutoff fetches the importer's olean. The open link keeps A's old bytes.
 	for _, stem := range []string{"A", "I", "W", "M"} {
-		integrityAbsent(t, archivePromotionOutput(root, stem, "olean"))
+		if got := digest.NewFromBlob(integrityRead(t, archivePromotionOutput(root, stem, "olean"))); got != oleans[stem] {
+			t.Errorf("P.%s olean = %s, want the worker's digest %s", stem, got, oleans[stem])
+		}
 	}
 	integrityEqual(t, openA, oldA)
 	before := c.compiles.Load()
@@ -904,7 +917,7 @@ def i : Nat := reduceA
 			if recorded := trace.Remote.Outputs[ext]; recorded.Digest != d.String() || recorded.Executable != output.GetIsExecutable() {
 				t.Errorf("P.%s trace output %s does not match service digest and mode: %+v", stem, wire, recorded)
 			}
-			if stem == "M" && !strings.HasSuffix(wire, ".usage") && !strings.HasSuffix(wire, ".resolved") {
+			if stem == "M" && !slices.Contains([]string{"olean", "usage", "resolved"}, ext) {
 				dir, ext := "lib/lean", strings.TrimPrefix(filepath.Base(wire), "M")
 				if strings.HasPrefix(wire, "ir/") {
 					dir = "ir"

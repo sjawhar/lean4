@@ -44,20 +44,26 @@ func r25LostMarkers(t *testing.T, root, module string) []string {
 	return markers
 }
 
+// Reproxy's Execute retrier is the SDK default, RetryTransient: retry.Attempts(6),
+// and retry.TransientOnly retries INTERNAL (remote-apis-sdks 7804cbc610af, as
+// pinned by reclient release/2026-12-21.1: go/pkg/client/client.go and
+// go/pkg/retry/retry.go). A done Operation with status INTERNAL is sent six times.
+const reproxyTransientExecuteAttempts = 6
+
 // An eager replay belongs to the producer's own job. Count a worker run,
 // including a deadline or a completed run followed by a failed download,
 // but not an INTERNAL request failure.
 func TestR25EagerLostOutputReplayAccounting(t *testing.T) {
 	for _, tc := range []struct {
 		name, policy, result, code, diagnostic string
-		exit, executed                         int
+		exit, executed, replays                int
 	}{
-		{name: "recovered", policy: "fail", result: "executed", executed: 1},
-		{name: "deadline-fail", policy: "fail", result: "timeout", diagnostic: "the build service's run of P.B failed", exit: 1, executed: 1},
-		{name: "deadline-wait", policy: "wait", result: "timeout", diagnostic: "the build service's run of P.B failed", exit: 1, executed: 1},
-		{name: "different-digest", policy: "fail", result: "executed", diagnostic: "P.B: cannot recover", exit: 1, executed: 1},
-		{name: "internal", policy: "fail", result: "error", code: "INTERNAL", diagnostic: "rebuilding P.B on the build service failed", exit: 1},
-		{name: "outage-after-replay", policy: "fail", result: "error", code: "materialize", diagnostic: "materializing P.B from the build service failed", exit: 75, executed: 1},
+		{name: "recovered", policy: "fail", result: "executed", executed: 1, replays: 1},
+		{name: "deadline-fail", policy: "fail", result: "timeout", diagnostic: "the build service's run of P.B failed", exit: 1, executed: 1, replays: 1},
+		{name: "deadline-wait", policy: "wait", result: "timeout", diagnostic: "the build service's run of P.B failed", exit: 1, executed: 1, replays: 1},
+		{name: "different-digest", policy: "fail", result: "executed", diagnostic: "P.B: cannot recover", exit: 1, executed: 1, replays: 1},
+		{name: "internal", policy: "fail", result: "error", code: "INTERNAL", diagnostic: "rebuilding P.B on the build service failed", exit: 1, replays: reproxyTransientExecuteAttempts},
+		{name: "outage-after-replay", policy: "fail", result: "error", code: "materialize", diagnostic: "materializing P.B from the build service failed", exit: 75, executed: 1, replays: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := startLostReaderCase(t)
@@ -119,6 +125,7 @@ func TestR25EagerLostOutputReplayAccounting(t *testing.T) {
 			}
 
 			log := filepath.Join(t.TempDir(), "replay.jsonl")
+			workerCompiles := f.cachePolicyCase.compiles.Load()
 			out, err := runSessionBuild(t, f.cachePolicyCase, root, t.TempDir(), tc.policy,
 				[]string{"LAKE_REMOTE_EXEC_LOG=" + log}, "+P.C")
 			if tc.exit == 0 {
@@ -132,8 +139,11 @@ func TestR25EagerLostOutputReplayAccounting(t *testing.T) {
 			requireSessionLaunches(t, out, "P.A", 0)
 			requireSessionLaunches(t, out, "P.C", 0)
 			f.requireMiss(t, b)
-			if replays.Load() != 1 {
-				t.Fatalf("got %d Execute requests for the original P.B action, want one\n%s", replays.Load(), out)
+			if replays.Load() != int32(tc.replays) {
+				t.Fatalf("got %d Execute requests for the original P.B action, want %d\n%s", replays.Load(), tc.replays, out)
+			}
+			if n := f.cachePolicyCase.compiles.Load() - workerCompiles; tc.code == "INTERNAL" && n != 0 {
+				t.Fatalf("the refused replay ran %d worker compiles, want none\n%s", n, out)
 			}
 			if tc.diagnostic != "" && !strings.Contains(out, tc.diagnostic) {
 				t.Fatalf("missing %q:\n%s", tc.diagnostic, out)
@@ -142,6 +152,9 @@ func TestR25EagerLostOutputReplayAccounting(t *testing.T) {
 			rows := nativeRouteLog(t, log)
 			logOutcomeAssert(t, rows, "P.A", "local-cache", "")
 			row := logOutcomeAssert(t, rows, "P.B", tc.result, tc.code)
+			if tc.code == "INTERNAL" && len(row.Outputs) != 0 {
+				t.Fatalf("the refused replay reported outputs %v", row.Outputs)
+			}
 			if tc.result == "executed" || tc.code == "materialize" {
 				r25LostRowAction(t, row, seed[1].action)
 			}
@@ -460,7 +473,7 @@ func TestR25LostKeptSetupFileUsesOnlyVerifiedEnabledCache(t *testing.T) {
 			before, reads := f.buildExecutes(), f.BlobReads(b)
 			if tc.remove {
 				out, err := f.run(t, root, true, flags, "setup-file", "P/C.lean", "--no-build", "--no-cache")
-				nativeRouteExit(t, out, err, 3)
+				nativeRouteExit(t, out, err, 1)
 				requireReaderFailure(t, out, err, file+" ("+b.String()+") is missing from the build service; --no-build forbids rebuilding it")
 				if f.buildExecutes() != before || len(r25LostMarkers(t, root, "B")) != 0 {
 					t.Fatal("the no-build refusal sent an action or rejected the record")
