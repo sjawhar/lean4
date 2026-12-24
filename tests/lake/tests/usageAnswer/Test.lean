@@ -308,6 +308,12 @@ def main : IO UInt32 := do
     {module := `Lake.M}] qtab (exact? := manifest `Lake.M h)).digest
   check failures ((← withLake "00") != (← withLake "11"))
     "outside: another exact SHA-256 of a Lake module's part changes the answer, absent included"
+  let lakeRecord (h : String) : IO Digest := return (← answerIn #[a, record `Lake.M] #[{module := `A},
+    {module := `Lake.M}] qtab (exact? := fun p =>
+      if p == toolchainPartPath `Lake.M "olean" then some "00"
+      else if p == toolchainPartPath `Lake.M "qcontrib" then some h else none)).digest
+  check failures ((← lakeRecord "aa") != (← lakeRecord "bb"))
+    "outside: another exact SHA-256 of a Lake module's contribution record changes the answer, its parts the same"
   let initOnly (h : String) : IO Digest := return (← answerIn #[a, record `Init.M] #[{module := `A},
     {module := `Init.M}] qtab (exact? := manifest `Init.M h)).digest
   check failures ((← initOnly "00") == (← initOnly "11") && (← initOnly "00") == Digest.absent)
