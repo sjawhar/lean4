@@ -144,10 +144,23 @@ def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (r
   let loadedWith (read : String) := #[lib, "dlopen", "c", "file:5:1.000000000:1.000000000", "1", "2", "0", read]
   let loaded := loadedWith "5:0123456789abcdef"
   let v ← verdictOf dir real #[loaded] ranFrom
-  check (v.reads.known && v.checks == #[{path := lib, op := "dlopen", expect := "bytes:5:0123456789abcdef"}])
-    s!"a loaded object with its bytes: keyed with their check, got {repr v.reads} {repr v.checks}"
+  check (v.reads.known && v.checks == #[{path := lib, op := "dlopen", expect := "bytes:5:0123456789abcdef"}] &&
+      v.reads.checks == v.checks)
+    s!"a loaded object with its bytes: keyed with their check, also in the record, got {repr v.reads} {repr v.checks}"
+  let readBack := match ModuleReads.fromJson? v.reads.toJson with | .ok r => r == v.reads | .error _ => false
+  check readBack "the record with its checks reads back as written"
   let v ← verdictOf dir real #[loadedWith ""] ranFrom
   check (!v.reads.known && v.reads.first? == some (lib, "dlopen")) "a dlopen without bytes: no key"
   let v ← verdictOf dir real #[#[lib, "mapping", "c", "unmatched", "", "", "0", ""]] ranFrom
   check (!v.reads.known && v.reads.first? == some (lib, "mapping")) "an unmatched mapping: no key"
+  -- Every reuse route makes the record's checks first (`ModuleReads.trace?`): a check that holds adds nothing, one that
+  -- does not adds a value no build has
+  let roots : ReadRoots := {workspace := dir, toolchain := ⟨real⟩}
+  IO.FS.writeFile lib "hello"
+  let fnv := String.ofList ((Nat.toDigits 16 (Lean.ReadRecord.digest "hello".toUTF8 5).toNat).leftpad 16 '0')
+  let r : ModuleReads := {checks := #[{path := lib, op := "dlopen", expect := s!"bytes:5:{fnv}"}]}
+  check (← r.trace? roots).isNone "a record whose check holds: no trace"
+  IO.FS.writeFile lib "jello"
+  check (← r.trace? roots).isSome "a record whose check fails: a trace no build has"
+  check (← ModuleReads.unknown.trace? roots).isSome "an unknown record: a trace no build has"
   if (← failures.get) == 0 then IO.println "ok"
