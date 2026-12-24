@@ -38,7 +38,7 @@ pkg() {  # pkg DIR: a workspace whose module K reads nothing of its environment 
   printf 'name = "t"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > "$1/lakefile.toml"
   printf 'def T.k : Nat := 1\n' > "$1/T/K.lean"
   printf 'import T.K\ndef T.k2 : Nat := T.k + 1\n' > "$1/T/K2.lean"
-  printf '#eval show IO Unit from do IO.println (((← IO.getEnv "LD_LIBRARY_PATH").getD "").length > 0)\n' > "$1/T/E.lean"
+  printf '#eval show IO Unit from do IO.println (((← IO.getEnv "LD_LIBRARY_PATH").getD "").length != 0)\n' > "$1/T/E.lean"
 }
 # build TOOLCHAIN DIR CACHE NAME [ENV...]: `lake build -v` with TOOLCHAIN's `lake`, decisions in WORK/NAME.dec
 build() {
@@ -57,8 +57,13 @@ expect() {  # expect NAME MODULE keep|compile [RULE]
 copy_toolchain() {  # copy_toolchain TO: a copy of the toolchain, its files new (no hard link shares the original's inodes)
   rm -rf "$1"; mkdir -p "$1"
   cp -a "$LEAN_ROOT/bin" "$LEAN_ROOT/lib" "$1/"
-  if [ -d "$LEAN_ROOT/include" ]; then cp -a "$LEAN_ROOT/include" "$1/"; fi
+  for d in include share; do if [ -d "$LEAN_ROOT/$d" ]; then cp -a "$LEAN_ROOT/$d" "$1/"; fi; done
   "$1/bin/lean" --verify-toolchain > "$WORK/verify-$(basename "$1").log" 2>&1
+}
+# unloaded_byte FILE: the offset of a byte of the ELF file FILE that the dynamic loader never reads, the last letter of
+# the section-header string table's own name (`.shstrtab`, in no loaded segment); -1 when FILE has none
+unloaded_byte() {
+  python3 -c 'import sys; b = open(sys.argv[1], "rb").read(); i = b.find(b".shstrtab\0"); print(i + 8 if i >= 0 else -1)' "$1"
 }
 
 echo "# ROW runtime"
@@ -72,9 +77,9 @@ else
   rm -rf "$WORK/rt/.lake/build"
   build "$LEAN_ROOT" "$WORK/rt" "$WORK/rt-cache" rt1 "${RTENV[@]}" || fail "runtime: the second build failed"
   expect rt1 T.K keep
-  # one byte of the `.comment` section ("GCC: (" becomes "GCC: ["), in place, the modification time put back
-  off=$(python3 -c 'import sys; b = open(sys.argv[1], "rb").read(); i = b.find(b"GCC: ("); print(i + 5 if i >= 0 else -1)' "$RT/libm.so.6")
-  if [ "$off" -lt 0 ]; then fail "runtime: UNKNOWN: no .comment string in the copied libm"
+  # one byte the loader never reads (`unloaded_byte`), changed in place, the modification time put back
+  off=$(unloaded_byte "$RT/libm.so.6")
+  if [ "$off" -lt 0 ]; then fail "runtime: UNKNOWN: no section-header string table in the copied libm"
   else
     stat -c '%i %s %Y' "$RT/libm.so.6" > "$WORK/rt-before"
     mt=$(stat -c '%y' "$RT/libm.so.6")
@@ -95,8 +100,8 @@ echo "# ROW interposer"
 if [ -z "$LIBM" ] || [ ! -f "$LIBM" ]; then fail "interposer: UNKNOWN: lean loads no libm.so.6"
 else
   IP=$WORK/iplib; mkdir -p "$IP"; cp "$LIBM" "$IP/libm.so.6"
-  off=$(python3 -c 'import sys; b = open(sys.argv[1], "rb").read(); i = b.find(b"GCC: ("); print(i + 5 if i >= 0 else -1)' "$IP/libm.so.6")
-  if [ "$off" -lt 0 ]; then fail "interposer: UNKNOWN: no .comment string in the copied libm"
+  off=$(unloaded_byte "$IP/libm.so.6")
+  if [ "$off" -lt 0 ]; then fail "interposer: UNKNOWN: no section-header string table in the copied libm"
   else
     printf '[' | dd of="$IP/libm.so.6" bs=1 seek="$off" conv=notrunc status=none
     cmp -s "$LIBM" "$IP/libm.so.6" && fail "interposer: UNKNOWN: the copy has the system library's bytes"
