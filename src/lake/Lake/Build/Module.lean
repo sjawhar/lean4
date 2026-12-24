@@ -18,6 +18,7 @@ import Lake.Build.Common
 import Lake.Build.InputLock
 import Lake.Build.RemoteExec
 import Lake.Build.RemoteCache
+import Lake.Build.ToolchainTrace
 import Lake.Build.Target
 import Lake.Build.StampStore
 import Std.Time.DateTime.Timestamp
@@ -701,7 +702,8 @@ def fetchImportInfo
           logWarning s!"{fileName}: imports `{imp.module}` from package \
             `{mod.pkg.prettyName}`, which is designed for use with the module \
             system; consider adding `module` to the start of this file"
-    let .some mods hpos := provider | return (s, pending)
+    let .some mods hpos := provider
+      | return (← addToolchainImport s imp, pending)
     let n := mods.size
     if n = 1 then -- common fast path
       let mod := mods[0]

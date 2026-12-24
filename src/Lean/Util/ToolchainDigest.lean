@@ -1,0 +1,193 @@
+/-
+Copyright (c) 2026 Theorem Labs. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Init
+public import Std.Data.HashMap.Basic
+
+public section
+
+/-!
+The identity of a built toolchain (`doc/dev/usage-trace.md`, C3), as the toolchain build writes it
+(`script/usage/compiler-digest.py`), and the admission of the toolchain a build runs:
+
+* `lib/lean/compiler-digest`: `compilerDigest`, one line of 64 lowercase hex digits. The first 40 are the stamp of every
+  `.olean` header of the toolchain and of every binary built from it (`oleanStamp`).
+* `lib/lean/compiler-digest.manifest`: every file of the toolchain (less itself and the `.verified` file), each with
+  its SHA-256 after normalization if it is in the compiler's identity (else `null`) and its exact SHA-256.
+* `lib/lean/compiler-digest.verified`: this machine's stamp (device, inode, size, modification and status-change
+  times) of every listed file and of the manifest, written by `verify` once each file's bytes matched the manifest's
+  exact SHA-256. `admit` compares the stamps: no write through the file system keeps all of them, so a file edited
+  since is found without reading any bytes.
+-/
+
+namespace Lean.Toolchain
+
+open System
+
+/-- The file that holds `compilerDigest`, under the toolchain's root. -/
+def digestFile : FilePath := "lib/lean/compiler-digest"
+/-- The toolchain's manifest, under its root. -/
+def manifestFile : FilePath := "lib/lean/compiler-digest.manifest"
+/-- This machine's stamps of the toolchain's files, under its root. -/
+def verifiedFile : FilePath := "lib/lean/compiler-digest.verified"
+/-- The first line of a manifest of format 1; a reader refuses any other. -/
+def manifestHeader : String := "lean-compiler-digest-manifest 1"
+/-- The first line of a `.verified` file of format 1; `admit` refuses any other. -/
+def verifiedHeader : String := "lean-compiler-digest-verified 1"
+
+/-- The stamp this process writes into `.olean` headers and expects there: the first 40 hex digits of the toolchain's
+`compilerDigest` once the toolchain build stamped the binary, else the build's githash. -/
+@[extern "lean_toolchain_olean_stamp"]
+opaque oleanStamp : IO String
+
+/-- The SHA-256 of the file's bytes (32 bytes). Compile-time code that calls it observes the file (`digest` in the
+read record), as with `IO.FS.readBinFile`. -/
+@[extern "lean_toolchain_file_sha256"]
+opaque fileSha256 (path : @& FilePath) : IO ByteArray
+
+/-- `bytes` as lowercase hex digits. -/
+def hex (bytes : ByteArray) : String :=
+  bytes.foldl (init := "") fun s b =>
+    let d (n : UInt8) := Nat.digitChar n.toNat
+    (s.push (d (b / 16))).push (d (b % 16))
+
+/-- Whether `s` is `n` lowercase hex digits. -/
+def isHex (n : Nat) (s : String) : Bool :=
+  s.length == n && s.toList.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
+
+/-- The `.olean` stamp of a toolchain whose `compilerDigest` is `digest`: its first 40 hex digits. -/
+def stampOfDigest (digest : String) : String :=
+  String.ofList (digest.toList.take 40)
+
+/-- A toolchain's manifest (`manifestFile`). -/
+structure Manifest where
+  /-- The githash the normalization zeroed in binaries; empty if the build had none. -/
+  githash : String
+  /-- `compilerDigest`, 64 hex digits. -/
+  digest : String
+  /-- Each listed file, `/`-separated under the root, in the manifest's order (by bytes). -/
+  paths : Array String
+  /-- Each listed file's SHA-256 after normalization (`none` outside the compiler's identity) and exact SHA-256. -/
+  entries : Std.HashMap String (Option String × String)
+
+/-- The exact SHA-256 (64 hex digits) the manifest lists for `rel`, a `/`-separated path under the root. -/
+def Manifest.exact? (m : Manifest) (rel : String) : Option String :=
+  (m.entries.get? rel).map (·.2)
+
+/-- The normalized SHA-256 the manifest lists for `rel`; `none` if `rel` is not in the compiler's identity. -/
+def Manifest.normalized? (m : Manifest) (rel : String) : Option String :=
+  (m.entries.get? rel).bind (·.1)
+
+/-- Parses a manifest of format 1. -/
+def Manifest.parse (text : String) : Except String Manifest := do
+  let lines := text.splitOn "\n"
+  unless lines.head? == some manifestHeader do throw "not a manifest of format 1"
+  unless lines.getLast? == some "" do throw "the manifest does not end in a newline"
+  let mut githash? : Option String := none
+  let mut digest? : Option String := none
+  let mut paths := #[]
+  let mut entries : Std.HashMap String (Option String × String) := {}
+  for line in (lines.drop 1).dropLast do
+    match line.splitOn "\t" with
+    | ["githash", g] =>
+      unless githash?.isNone && (g == "-" || isHex 40 g) do throw s!"malformed githash line {line}"
+      githash? := some (if g == "-" then "" else g)
+    | ["digest", d] =>
+      unless digest?.isNone && isHex 64 d do throw s!"malformed digest line {line}"
+      digest? := some d
+    | [n, x, p] =>
+      unless (n == "null" || isHex 64 n) && isHex 64 x && !p.isEmpty && !entries.contains p do
+        throw s!"malformed line {line}"
+      if let some last := paths.back? then
+        unless compare last p == .lt do throw s!"line {line} is out of order"
+      paths := paths.push p
+      entries := entries.insert p (if n == "null" then none else some n, x)
+    | _ => throw s!"malformed line {line}"
+  let some githash := githash? | throw "no githash line"
+  let some digest := digest? | throw "no digest line"
+  return {githash, digest, paths, entries}
+
+/-- The manifest of the toolchain at `root`. -/
+def readManifest (root : FilePath) : IO (Except String Manifest) := do
+  match ← (IO.FS.readFile (root / manifestFile)).toBaseIO with
+  | .ok text => return (Manifest.parse text).mapError (s!"{root / manifestFile}: " ++ ·)
+  | .error e => return .error s!"{root / manifestFile}: {e}"
+
+/-- The `compilerDigest` of the toolchain at `root`: its `digestFile`, which must be exactly one line of 64 lowercase
+hex digits. -/
+def readCompilerDigest (root : FilePath) : IO (Except String String) := do
+  match ← (IO.FS.readFile (root / digestFile)).toBaseIO with
+  | .ok text =>
+    match text.splitOn "\n" with
+    | [d, ""] => if isHex 64 d then return .ok d else return .error s!"{root / digestFile}: not 64 hex digits"
+    | _ => return .error s!"{root / digestFile} does not hold one line"
+  | .error e => return .error s!"{root / digestFile}: {e}"
+
+/-- A time as a stamp writes it: seconds, a dot and nine digits of nanoseconds. -/
+private def stampTime (t : IO.FS.SystemTime) : String :=
+  let ns := toString t.nsec
+  s!"{t.sec}.{"".pushn '0' (9 - ns.length)}{ns}"
+
+/-- The stamp of `file` now (`device`, `inode`, size, modification and status-change times, tab-separated), following
+links; `none` if it has none. -/
+def stampOf (file : FilePath) : BaseIO (Option String) := do
+  match ← file.metadata.toBaseIO with
+  | .ok m =>
+    return some s!"{m.device}\t{m.inode}\t{m.byteSize}\t{stampTime m.modified}\t{stampTime m.statusChanged}"
+  | .error _ => return none
+
+/--
+Hashes every file the manifest of the toolchain at `root` lists and compares it with the manifest's exact SHA-256,
+checks that `digestFile` holds the manifest's digest, and then writes `verifiedFile` with the stamp each file had while
+it was read and the manifest's own stamp. The first file that differs, is missing or changed while it was read is the
+error.
+-/
+def verify (root : FilePath) : IO (Except (FilePath × String) Unit) := do
+  let m ← match ← readManifest root with
+    | .ok m => pure m
+    | .error e => return .error (root / manifestFile, e)
+  let some manifestStamp ← stampOf (root / manifestFile) | return .error (root / manifestFile, "missing")
+  match ← readCompilerDigest root with
+  | .ok d => unless d == m.digest do return .error (root / digestFile, "it does not hold the manifest's digest")
+  | .error e => return .error (root / digestFile, e)
+  let mut lines := #[verifiedHeader, s!"{manifestStamp}\t{manifestFile}"]
+  for p in m.paths do
+    let file := root / p
+    let some before ← stampOf file | return .error (file, "missing")
+    let sha ← match ← (fileSha256 file).toBaseIO with
+      | .ok b => pure (hex b)
+      | .error e => return .error (file, toString e)
+    unless some sha == m.exact? p do return .error (file, "its bytes differ from the manifest's exact SHA-256")
+    unless (← stampOf file) == some before do return .error (file, "it changed while it was read")
+    lines := lines.push s!"{before}\t{p}"
+  let tmp := (root / verifiedFile).addExtension s!"tmp.{← IO.Process.getPID}"
+  let write := IO.FS.writeFile tmp ("\n".intercalate lines.toList ++ "\n") *> IO.FS.rename tmp (root / verifiedFile)
+  match ← write.toBaseIO with
+  | .ok _ => return .ok ()
+  | .error e => return .error (root / verifiedFile, s!"could not write it: {e}")
+
+/--
+Admits the toolchain at `root` for reuse in this build: every file `verifiedFile` names, the manifest included, still
+has the stamp it had when `verify` read it. The error names the first file that differs (or `verifiedFile` itself when
+it is missing or malformed).
+-/
+def admit (root : FilePath) : IO (Except (FilePath × String) Unit) := do
+  let text ← match ← (IO.FS.readFile (root / verifiedFile)).toBaseIO with
+    | .ok t => pure t
+    | .error e => return .error (root / verifiedFile, toString e)
+  let lines := text.splitOn "\n"
+  unless lines.head? == some verifiedHeader && lines.getLast? == some "" && lines.length > 2 do
+    return .error (root / verifiedFile, "not a file of format 1")
+  for line in (lines.drop 1).dropLast do
+    let fields := line.splitOn "\t"
+    unless fields.length == 6 do return .error (root / verifiedFile, s!"malformed line {line}")
+    let file := root / fields.getLast!
+    unless (← stampOf file) == some ("\t".intercalate (fields.take 5)) do
+      return .error (file, "its stamp differs from the one verified")
+  return .ok ()
+
+end Lean.Toolchain

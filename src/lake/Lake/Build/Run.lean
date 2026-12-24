@@ -21,6 +21,7 @@ import Lake.Build.Claim
 import Lake.Build.InputLock
 import Lake.Build.RemoteExec
 import Lake.Build.Common
+import Lake.Build.ToolchainTrace
 
 /-! # Build Runner
 
@@ -455,8 +456,9 @@ def mkBuildContext
   decisionSink? := ← mkDecisionSink?
   importIds := ← Std.Mutex.new {}
   remoteStats := ← IO.mkRef {}
-  leanTrace := .ofHash (pureHash ws.lakeEnv.leanGithash)
-    s!"Lean {Lean.versionStringCore}, commit {ws.lakeEnv.leanGithash}"
+  leanTrace := .ofHash (pureHash ws.lakeEnv.toolchainStamp)
+    s!"Lean {Lean.versionStringCore}, compiler {ws.lakeEnv.toolchainStamp}"
+  toolchainModulesTrace := ← toolchainModulesTrace ws.lakeEnv.lean
   cancelTk?
   leanIncludeDirs := ← ws.packages.mapM fun pkg => do
     unless pkg.bootstrap do

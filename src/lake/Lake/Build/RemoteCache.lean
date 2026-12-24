@@ -259,7 +259,7 @@ public def readRemoteOutputs?
     let service ← match ws.lakeConfig.findRemoteCacheService? serviceName with
       | .ok service => pure service
       | .error e => error e
-    let scope := remoteCacheScope ws.lakeEnv.leanGithash pkg.cacheScope
+    let scope := remoteCacheScope ws.lakeEnv.toolchainStamp pkg.cacheScope
     let url := service.remoteMappingUrl scope inputHash
     let tmpDir := (← getLakeCache).dir
     let cacheToken := service.sendsCacheToken url
@@ -318,7 +318,7 @@ public def queueRemotePush
     | return false
   let entry : RemotePushEntry := {
     service, inputHash, target, srcHash?, data, claimGeneration?
-    remoteScope := remoteCacheScope ws.lakeEnv.leanGithash pkg.cacheScope
+    remoteScope := remoteCacheScope ws.lakeEnv.toolchainStamp pkg.cacheScope
     -- As in the local mapping, verbose entries (which name the tree's paths) are not kept
     log := log.filter (·.level ≥ .info)
   }

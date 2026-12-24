@@ -169,6 +169,9 @@ public structure DecisionSink where
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where
   leanTrace : BuildTrace
+  /-- The trace of the toolchain's modules outside the compiler (`Lake.toolchainModulesTrace`), which the import
+  traces of a module that imports one hold (`Lake.addToolchainImport`). -/
+  toolchainModulesTrace : BuildTrace
   leanIncludeDirs : Array (Option (FilePath × BuildTrace))
   registeredJobs : JobQueue
   /-- Read-through failures that `finalizeBuild` writes to `remote-status-read.json`. -/
