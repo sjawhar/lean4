@@ -1147,9 +1147,18 @@ ref_a() {
     "  Lean.modifyEnv (refMap.insert · \`aRef (some r))"
 }
 ref_b_reads=$'def b0 : Nat := 0\nrun_cmd do\n  match refMap.find? (← Lean.getEnv) `aRef with\n  | some (some r) => Lean.logInfo m!"ref: {← r.get}"\n  | _ => Lean.logInfo "no ref"'
+# ref_unvouched M: M's decision names the unvouched marker as the answer its compile recorded (`old`). With the
+# harness's self-check count (0 misses at every build), it shows that the compile and Lake both gave the marker and the
+# self-check counted no miss for that agreement (it compares digests exactly), while the decision still compiles.
+ref_unvouched() {
+  local o
+  o=$(usage_decision "$UF_OUT.$uf_cur.dec" "$1" old) || :
+  if [ "$o" = ffffffffffffffffffffffffffffffff ]; then echo "EXPECT ok: $1@$uf_cur recorded the unvouched marker"
+  else uf_fail "EXPECT $1@$uf_cur recorded the unvouched marker: old=$o"; fi
+}
 ref_entry_s0() { ref_files "$ref_b_reads"; }
 ref_entry_s1() { ref_a 24; }
-ref_entry_check() { uf_expect T.B compile question; }
+ref_entry_check() { uf_expect T.B compile question; ref_unvouched T.B; }
 ref_entry_obs=T.B
 ref_entry_twin_s0() { ref_files 'def b0 : Nat := 0'; }
 ref_entry_twin_s1() { ref_a 24; }
@@ -1161,7 +1170,7 @@ ref_entry_twin_check() { uf_expect T.B keep; uf_expect T.C keep; }
 ref_b_extra=$'def b0 : Nat := 0\nrun_cmd Lean.recordExtraModUse `T.A false'
 ref_extra_s0() { ref_files "$ref_b_extra"; }
 ref_extra_s1() { ref_a 24; }
-ref_extra_check() { uf_expect T.B compile question '^extra T\.A'; }
+ref_extra_check() { uf_expect T.B compile question '^extra T\.A'; ref_unvouched T.B; }
 ref_extra_twin_s0() { ref_files 'def b0 : Nat := 0'; }
 ref_extra_twin_s1() { ref_a 24; }
 ref_extra_twin_check() { uf_expect T.B keep; uf_expect T.C keep; }
