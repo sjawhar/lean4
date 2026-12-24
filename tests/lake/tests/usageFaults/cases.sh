@@ -1287,16 +1287,19 @@ ke_join_twin_check() { uf_expect T.Imp keep; }
 # extensions and reads its whole state: the read is refused (a panic and a refusal record in `Imp`'s `sealedReads`), so
 # `Imp` is not kept, and `T`, which imports it, compiles with `sealed-closure` naming `T.Imp`. Without the refusal the
 # read would only record the whole state, and `T` would be kept. The refusal's panic prints a backtrace whose addresses
-# differ from build to build; with no backtrace the final and clean builds' messages compare equal.
-export LEAN_BACKTRACE=0
+# differ from build to build (and the usage build starts `lean` with a cleared environment, so `LEAN_BACKTRACE` cannot
+# turn it off): the reader runs the read inside `IO.FS.withIsolatedStreams` and drops what it printed.
 ke_getstate_imp() {
   uf_w T/Imp.lean 'import T.Mid' \
     '#eval show Lean.CoreM Unit from do' \
     '  let exts ← Lean.persistentEnvExtensionsRef.get' \
+    '  let env ← Lean.getEnv' \
     '  for e in exts do' \
     '    if (toString e.name).endsWith "eciLike" then' \
-    '      -- the state is used (its address), so the compiler keeps the call; the message is the same in every build' \
-    '      let s := e.getState (← Lean.getEnv)' \
+    '      -- the read runs inside the isolation (`lazyPure`); the state is used (its address), so the compiler keeps' \
+    '      -- the call; the message is the same in every build' \
+    '      let (_, s) ← (IO.FS.withIsolatedStreams (IO.lazyPure fun _ => e.getState env) :' \
+    '        IO (String × Lean.EnvExtensionState))' \
     '      Lean.logInfo m!"read {e.name}: {if (unsafe ptrAddrUnsafe s) == 0 then "none" else "a state"}"'
 }
 ke_getstate_s0() { ke_files; ke_getstate_imp; }
@@ -1364,9 +1367,11 @@ ke_key_obs=T.Impk
 # (d) Contributors an ordinary scan of the direct imports misses. `ke_allimp`: `Add2` is reached only through `Imp`'s
 # `import all T.Mid`, which `import`s `Add2` without `public` (module files); it gains an entry under `k`: `Imp` compiles
 # on `entry eciLike k`. `ke_irimp`: `Add2` is loaded without its data (`Imp` `meta import`s `Mid`, which imports `Add2`
-# without `public`), so `Imp` sees none of its entries (a module loaded without data holds no extension entries); it
-# gains an entry under `k`: `Imp`'s answer does not change and it is kept (PC-S3-entries' (d) expected a change there,
-# which cannot happen). Each module that runs `Reg`'s code at compile time (`run_cmd`, `#eval`) `meta import`s it.
+# without `public`), so `Imp` loads only `Add2`'s IR part, and a keyed-entries extension exports no entries through IR
+# (its entries are not IR exports, although an IR part does carry IR-exported extension arrays); it gains an entry under
+# `k`: `Imp` sees none of `Add2`'s entries, its answer does not change and it is kept, as a fresh compile would see
+# none either (PC-S3-entries' (d) expected a change there). Each module that runs `Reg`'s code at compile time
+# (`run_cmd`, `#eval`) `meta import`s it.
 ke_mod_files() {
   uf_lib
   vw_w Reg 'public import Lean' \
