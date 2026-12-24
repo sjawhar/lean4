@@ -526,35 +526,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_obj_digests(b_obj_arg values) {
 #endif
 }
 
-#ifndef LEAN_EMSCRIPTEN
-namespace {
-/* `Lean.ModuleUsage.Enc.name`'s components, root first: tag 1 and `Enc.str` for a string, tag 2 and `Enc.nat` for a
-number. */
-void enc_name_components(hasher & h, name const & n) {
-    if (n.is_anonymous()) return;
-    enc_name_components(h, n.get_prefix());
-    if (n.is_string()) h.u8(1).str(n.get_string().data(), n.get_string().num_bytes());
-    else h.u8(2).enc_nat(n.get_numeral());
-}
-}
-#endif
-
-/* `Lean.ModuleUsage.resolvedId`: the digest `Enc.finish` gives `Enc.name n` on an empty `Enc`, hashed as it is encoded
-instead of from a buffer. */
-extern "C" LEAN_EXPORT obj_res lean_usage_resolved_id(b_obj_arg n) {
-#ifdef LEAN_EMSCRIPTEN
-    lean_internal_panic("usage digests require OpenSSL");
-#else
-    name const & nm = TO_REF(name, n);
-    uint64_t parts = 0;
-    for (name const * p = &nm; !p->is_anonymous(); p = &p->get_prefix()) parts++;
-    hasher h;
-    h.enc_nat(parts);
-    enc_name_components(h, nm);
-    return mk_digest_obj(h.finish());
-#endif
-}
-
 extern "C" LEAN_EXPORT obj_res lean_usage_expr_digest(uint8 mode, uint8 mdata, b_obj_arg e) {
 #ifdef LEAN_EMSCRIPTEN
     lean_internal_panic("usage digests require OpenSSL");
@@ -1932,10 +1903,6 @@ extern "C" LEAN_EXPORT void lean_usage_note_body_read(b_obj_arg n) {
     hb_plant();
     compile_heap_keep(n);
     note_single(read_body, get_seen_body_reads(), *g_body_reads, n);
-}
-extern "C" LEAN_EXPORT obj_res lean_usage_body_reads() {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return g_body_reads->to_array();
 }
 extern "C" LEAN_EXPORT uint8 lean_usage_found_all() { return atomic_load_explicit(&g_found_all, memory_order_relaxed); }
 extern "C" LEAN_EXPORT obj_res lean_usage_read_states() {
