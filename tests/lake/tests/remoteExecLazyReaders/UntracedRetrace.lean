@@ -1,14 +1,14 @@
 module
 import Lake
 import all Lake.Build.Module
+import Lake.Build.RemoteExec
 import Lake.Load.Workspace
 open System Lake
 
 /-!
-The fixture of `remoteExecLazyReaders`' untraced-retrace row: a service result whose inputs Lake cannot retrace. It
-builds `N`, a service importer of `M`, through the build's own jobs. After the build service ran `N`'s action and
-before it answers (`FAKE_ANSWER_BARRIER`), it publishes a promotion of `M` whose outputs name no `.olean.server`. `N`'s
-retrace (`Module.retraceInputs`) then cannot make `M`'s export info again, so the result of `N` is untraced.
+Builds an importer `N` whose successful service result Lake cannot retrace. The worker writes `.ran` after running
+`N` but waits for `.answer` before returning the result. In between, this driver publishes a promotion of `M` that
+does not name an `.olean.server`, so `Module.retraceInputs` cannot recover `M`'s export info.
 -/
 
 def fixture : FetchM (Job Unit) := withRegisterJob "untraced retrace fixture" <| Job.async do
@@ -32,10 +32,13 @@ public def main (args : List String) : IO UInt32 := do
   let tree ← IO.FS.realPath tree
   let (elan?, lean?, lake?) ← findInstall?
   let some lean := lean? | throw <| IO.userError "Lean installation not found"
-  let some lake := lake? | throw <| IO.userError "Lake installation not found"
-  let lakeEnv ← Env.compute lake lean elan? |>.toIO IO.userError
+  -- The shared-library driver may live outside the paired Lean and Lake installation.
+  let lakeEnv ← Env.compute (lake?.getD (LakeInstall.ofLean lean)) lean elan? |>.toIO IO.userError
   let some ws ← (loadWorkspace {lakeEnv, wsDir := tree, updateToolchain := false}).toBaseIO
     | throw <| IO.userError "could not load the fixture workspace"
   IO.Process.setCurrentDir tree
-  ws.runBuild fixture {verbosity := .verbose, outLv := .trace}
-  return 0
+  try
+    ws.runBuild fixture {verbosity := .verbose, outLv := .trace}
+    return 0
+  finally
+    shutdownRemote
