@@ -4466,8 +4466,9 @@ where
     line.outcome.set (.error "setup")
     let savedTrace ← usableTrace (← readTraceFile mod.traceFile)
     -- A toolchain that is not admitted turns off every reuse route, the service's action cache included: the module
-    -- compiles here
-    if (← usageAdmission).isNone then
+    -- compiles here, where the fallback allows it (`localUnadmitted`)
+    match ← usageAdmission with
+    | none =>
       let stamps ← usesOutputsStamp
       if stamps then
         -- A replay that fails did not bring the outputs into the tree
@@ -4479,6 +4480,10 @@ where
           (fun t needRecord other? => fromLocalCache presetup line t needRecord other?)
           (fun descrs => do if stamps then mod.stampOutputDescrs descrs (hashFiles := true)) mod.outputsAtRest then
         return .done arts
+    | some (file, why) =>
+      unless (← getNoBuild) do
+        localUnadmitted s line.outcome s!"{mod.name}: the toolchain is not admitted ({file}: {why}): no cache and \
+          no build service may give its outputs, and LAKE_REMOTE_EXEC_FALLBACK does not let it compile on this machine"
     let result ← fallbackResult
     -- A fallback compile that fails gives the line no exit code
     line.outcome.set {result}
