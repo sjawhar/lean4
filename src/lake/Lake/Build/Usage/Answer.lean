@@ -119,13 +119,13 @@ def Memo.indexClosure (m : Memo) (c : Closure) : BaseIO Unit := do
       (({kind := .inits} : Question).itemKey, d)
     m.indexItems cm (initsKey cm.loadedView cm.irView initRuntime) inits false
 
-/-- The closure's `Answer.outside` digest (C1 R2): its toolchain modules (no `importArts` parts) outside the compiler's
+/-- The closure's `Answer.outside` digest (C1 R2): its toolchain modules (origin `toolchain`) outside the compiler's
 identity (`isCompilerModule`) that the toolchain's manifest (`exact?`) lists, in import order, each with the exact
 SHA-256 it lists for each of its parts. `checkClosure` refuses a closure with a toolchain module the manifest does not
 list, so no decided closure leaves one out. -/
 public def Closure.outside? (c : Closure) (exact? : String → Option String) : Option Digest :=
   Lean.ModuleUsage.Answer.outside <| c.modules.filterMap fun cm => do
-    guard (cm.arts?.isNone && !isCompilerModule cm.name)
+    guard (cm.origin == .toolchain && !isCompilerModule cm.name)
     let parts := toolchainPartExts.filterMap fun ext => (exact? (toolchainPartPath cm.name ext)).map (ext, ·)
     guard !parts.isEmpty
     return (cm.name, parts)

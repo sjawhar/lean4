@@ -34,6 +34,12 @@ public structure ModuleOutputDescrs where
   (`Lake.Usage.CompileSpec.contribDigests`).
   -/
   contribSha256? : Option String := none
+  /--
+  The SHA-256 (hex) of the module's question trace (`<module>.qtrace`, `Lean.ModuleUsage.Trace`) as the compile or keep
+  that made these outputs wrote it, whose blob the usage store holds: a restore of these outputs reuses them only if
+  that trace has `searchFree` (`Lake.Usage.searchFreeRefusal?`). None in an entry that stores no trace.
+  -/
+  qtraceSha256? : Option String := none
 
 public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array ArtifactDescr := Id.run do
   let mut descrs := #[self.olean]
@@ -62,6 +68,8 @@ public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Jso
     obj := obj.insert "rd" reads
   if let some contrib := self.contribSha256? then
     obj := obj.insert "qcs" contrib
+  if let some qtrace := self.qtraceSha256? then
+    obj := obj.insert "qts" qtrace
   return obj
 
 public instance : ToJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.toJson⟩
@@ -84,6 +92,7 @@ public protected def ModuleOutputDescrs.fromJson? (val : Json) : Except String M
     ltar? := ← obj.get? "l"
     reads? := ← obj.get? "rd"
     contribSha256? := ← obj.get? "qcs"
+    qtraceSha256? := ← obj.get? "qts"
   }
 
 public instance : FromJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.fromJson?⟩
@@ -109,6 +118,8 @@ public structure ModuleOutputArtifacts where
   reads? : Option Artifact := none
   /-- The SHA-256 of the module's contribution record (`ModuleOutputDescrs.contribSha256?`). -/
   contribSha256? : Option String := none
+  /-- The SHA-256 of the module's question trace (`ModuleOutputDescrs.qtraceSha256?`). -/
+  qtraceSha256? : Option String := none
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
@@ -124,6 +135,7 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   ltar? := arts.ltar?.map (·.descr)
   reads? := arts.reads?.map (·.descr)
   contribSha256? := arts.contribSha256?
+  qtraceSha256? := arts.qtraceSha256?
 
 /--
 Whether Lake was to save any of the artifacts in its local cache but did not (see

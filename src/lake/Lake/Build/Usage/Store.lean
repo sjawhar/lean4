@@ -75,6 +75,16 @@ public structure Contributor where
   view : String
   digest : Digest
 
+/-- A toolchain module as a setup names it (`Memo.toolchainModule?`), each path relative to the toolchain's
+`lib/lean`. -/
+public structure ToolchainModule where
+  /-- `ImportArtifacts.toArrays`: the `.olean` parts, then the IR parts if it has any. -/
+  arts : Array (Array FilePath)
+  /-- Its contribution record. -/
+  contrib : FilePath
+  /-- Its direct imports, as its contribution record lists them. -/
+  imports : Array Import
+
 /--
 What one build shares between its decisions. Every module job of the build reads and updates these maps, so each is a
 persistent map: an update copies only the path to its entry. (A value a reference shares between threads is never
@@ -96,6 +106,8 @@ public structure Memo where
   duplicated : IO.Ref (PersistentHashSet Name)
   /-- The toolchain manifest's exact projection (path under the root to 64 hex), with the root it was read under. -/
   toolchain : IO.Ref (Option (String × (String → Option String)))
+  /-- Each toolchain module a setup named (`Memo.toolchainModule?`), by its library directory and name. -/
+  toolchainModules : IO.Ref (PersistentHashMap (String × Name) (Option ToolchainModule))
   /-- Held while a record view is added to the index (`Memo.indexItems`): the check that it is not indexed yet and its
   insertion are one step, so two jobs never both add one view, and no job answers from a view another job is adding. -/
   indexLock : Std.Mutex Unit
@@ -104,7 +116,50 @@ public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
     declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
-    indexLock := ← Std.Mutex.new () }
+    toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new () }
+
+/-- The path of `mod`'s file with extension `ext` relative to a toolchain's `lib/lean`, `/`-separated. -/
+public def libRelPath (mod : Name) (ext : String) : FilePath :=
+  "/".intercalate (mod.components.map (·.toString (escape := false))) ++ "." ++ ext
+
+/-- The first `n` bytes of the file at `path`, or all of them if it is shorter. -/
+public def readFileHead (path : FilePath) (n : USize := 65536) : IO ByteArray := do
+  (← IO.FS.Handle.mk path .read).read n
+
+/-- A record's first bytes that hold its header: a head of the file (`readFileHead`), or the whole file when `decode`
+cannot read the header from that head and the file is longer. -/
+public def decodeFileHead {α : Type} (path : FilePath) (decode : ByteArray → Except String α) : IO (Except String α) := do
+  let head ← readFileHead path
+  match decode head with
+  | .ok a => return .ok a
+  | .error e => if head.size < 65536 then return .error e else return decode (← IO.FS.readBinFile path)
+
+/--
+The toolchain module `mod` under the toolchain library directory `libDir`, read once per build
+(`ToolchainModule`): the `.olean` parts and IR parts it has there, which the loader would find through the search path
+(`Lean.readModuleDataPartsOfFile` reads the server and private parts beside a `module` file's `.olean`,
+`Lean.readIRPartsOfMod` the `.ir` beside an `.ir.sig`), and its imports from its contribution record; `none` when it
+has no `.olean` or its record cannot be read.
+-/
+public def Memo.toolchainModule? (m : Memo) (libDir : FilePath) (mod : Name) : IO (Option ToolchainModule) := do
+  let key := (libDir.toString, mod)
+  if let some r := (← m.toolchainModules.get).find? key then return r
+  let has (ext : String) : IO Bool := (libDir / libRelPath mod ext).pathExists
+  let r ← id do
+    unless ← has "olean" do return none
+    let contrib := libRelPath mod "qcontrib"
+    let read ← (decodeFileHead (libDir / contrib) Contrib.decodeImports?).toBaseIO
+    let .ok (.ok (name, imports)) := read | return none
+    unless name == mod do return none
+    let mut data := #[libRelPath mod "olean"]
+    if (← has "olean.server") && (← has "olean.private") then
+      data := data ++ #[libRelPath mod "olean.server", libRelPath mod "olean.private"]
+    let mut ir := #[]
+    if ← has "ir.sig" then
+      ir := #[libRelPath mod "ir.sig"] ++ (if ← has "ir" then #[libRelPath mod "ir"] else #[])
+    return some {arts := if ir.isEmpty then #[data] else #[data, ir], contrib, imports}
+  m.toolchainModules.modify (·.insert key r)
+  return r
 
 /-- The SHA-256 of the file at `path`, hashed once per build unless its stamp changes. -/
 public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do
