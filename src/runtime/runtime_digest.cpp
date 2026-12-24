@@ -62,6 +62,8 @@ struct mapping {
     std::string path;
     ull dev;
     ull ino;
+    /* The start address of the file's first mapping. */
+    ull start;
 };
 
 struct file_stamp {
@@ -88,6 +90,9 @@ struct runtime_state {
     bool loaded_ok = true;
     /* The objects the loader has listed so far (`dl_iterate_phdr`), by name and load address. */
     std::set<std::pair<std::string, uintptr_t>> objects;
+    /* The start addresses of the module data the import loader mapped and has not unmapped
+       (`lean_runtime_module_data`). */
+    std::set<ull> module_starts;
 };
 
 mutex & state_mutex() { static mutex m; return m; }
@@ -125,16 +130,17 @@ bool read_maps(std::vector<mapping> & out) {
     std::set<std::tuple<ull, ull, std::string>> seen;
     while (getline(&line, &cap, f) > 0) {
         char devs[32];
-        ull ino = 0;
+        ull start = 0, ino = 0;
         int pos = 0;
-        if (sscanf(line, "%*s %*s %*s %31s %llu %n", devs, &ino, &pos) < 2 || ino == 0 || pos <= 0) continue;
+        if (sscanf(line, "%llx-%*s %*s %*s %31s %llu %n", &start, devs, &ino, &pos) < 3 || ino == 0 || pos <= 0)
+            continue;
         std::string path(line + pos);
         while (!path.empty() && (path.back() == '\n' || path.back() == ' ')) path.pop_back();
         if (path.empty() || path[0] != '/') continue;
         unsigned maj = 0, min = 0;
         if (sscanf(devs, "%x:%x", &maj, &min) != 2) continue;
         ull dev = static_cast<ull>(makedev(maj, min));
-        if (seen.insert(std::make_tuple(dev, ino, path)).second) out.push_back(mapping{path, dev, ino});
+        if (seen.insert(std::make_tuple(dev, ino, path)).second) out.push_back(mapping{path, dev, ino, start});
     }
     free(line);
     fclose(f);
@@ -648,9 +654,10 @@ void scan_new(runtime_state & s, char const * requested) {
         s.loaded_ok = false;
         return;
     }
+    // Module data the import loader mapped is known without opening its file: the read record binds it as an `mmap`
     std::vector<mapping> fresh;
     for (mapping const & m : maps)
-        if (s.known.insert(std::make_pair(m.dev, m.ino)).second) fresh.push_back(m);
+        if (s.known.insert(std::make_pair(m.dev, m.ino)).second && !s.module_starts.count(m.start)) fresh.push_back(m);
     std::vector<opened> files = open_matched(fresh);
     std::map<std::pair<ull, ull>, std::string> bytes;
     for (size_t i = 0; i < fresh.size(); i++) {
@@ -737,6 +744,13 @@ extern "C" LEAN_EXPORT void lean_runtime_after_load(char const * path) {
     lock_guard<mutex> lock(state_mutex());
     if (state().measured) scan_new(state(), path);
 #endif
+}
+
+extern "C" LEAN_EXPORT void lean_runtime_module_data(void const * start, bool mapped) {
+    lock_guard<mutex> lock(state_mutex());
+    ull a = static_cast<ull>(reinterpret_cast<uintptr_t>(start));
+    if (mapped) state().module_starts.insert(a);
+    else state().module_starts.erase(a);
 }
 
 /* `Lean.ModuleUsage.runtimeDigestOrUnmatched : IO (Except String ByteArray)`: the digest measured at startup, or the
