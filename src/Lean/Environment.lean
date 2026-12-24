@@ -2737,16 +2737,26 @@ private def getStateRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExt
   (ext.toEnvExtension.getStateRaw (asyncMode := asyncMode) (asyncDecl := asyncDecl)
     (genRecorded := genRecorded) env).state
 
+/-- The refusal of `getState` on a keyed-entries extension (`ImportReadPolicy.keyedEntries`): such an extension's
+entries are read only by key (`KeyedEntriesExtension.findEntries`), and a read of the whole state would be recorded as
+no question describes it. A panic, `fallback` for the read, and a record of the refusal (`noteUsageRefused`), so that no
+compile that was refused a read is kept (PC-S3-entries). -/
+@[noinline] def refuseKeyedState {α : Type} (name : Name) (fallback : α) : α :=
+  have : Inhabited α := ⟨fallback⟩
+  noteUsageRefused name <| panic! s!"environment extension '{name}' holds keyed entries: read them by key \
+    (`KeyedEntriesExtension.findEntries`); `getState` is refused"
+
 /--
 Get the current state of the given extension in the given environment. For `genRecorded`, see
 `EnvExtension.getState`. Records a read of the extension's imported state (`recordStateRead`) when its registration
-says that the state holds imported data.
+says that the state holds imported data. Refused for a keyed-entries extension (`refuseKeyedState`).
 -/
 @[noinline]
 def getState {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous)
     (genRecorded := false) : σ :=
   if ext.refused then EnvExtension.refuseDescriptor ext.name default else
+  if ext.usagePolicy.keyedEntries then refuseKeyedState ext.name default else
   ext.getStateRaw (ext.recordStateRead env) asyncMode asyncDecl genRecorded
 
 /--
