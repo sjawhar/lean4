@@ -3364,14 +3364,21 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
 /--
 The question records of a service compile, as a local compile's (`Module.buildLean`): the SHA-256 of the contribution
 record it returned, which an importer's decision takes the record with, goes into `arts`; and a compile whose read
-record `reads` is known gets a store entry with the log `log` (`Module.recordEntry`). Used by the module's own service
-compile (`Module.buildRemote`) and by its promotion (`Module.promote`), whose outputs replace the module's.
+record `reads` is known gets a store entry with the log `log` (`Module.recordEntry`), only if each materialized output
+holds the bytes the service's digest names (`served`): else the entry would bind files the service did not certify.
+Used by the module's own service compile (`Module.buildRemote`) and by its promotion (`Module.promote`), whose outputs
+replace the module's.
 -/
 def Module.noteServiceRecords (mod : Module) (presetup : ModulePreSetup) (setup? : Option ModuleSetup)
-    (reads : ModuleReads) (log : Log) (arts : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
+    (reads : ModuleReads) (log : Log) (served : Array (RemoteExec.Digest × FilePath)) (arts : ModuleOutputArtifacts) :
+    JobM ModuleOutputArtifacts := do
   let contribSha? : Option Sha256 ←
     if ← mod.qcontribFile.pathExists then some <$> sha256File mod.qcontribFile else pure none
-  if reads.known && contribSha?.isSome && (← mod.qtraceFile.pathExists) then
+  let mismatch? ← served.findM? fun (d, file) => do
+    return !(← file.pathExists) || (← sha256File file).hex != d.hash
+  if let some (d, file) := mismatch? then
+    logVerbose s!"{mod.name}: no store entry: {file} does not hold the bytes of the service's digest {d.hash}"
+  else if reads.known && contribSha?.isSome && (← mod.qtraceFile.pathExists) then
     if let .ok spec ← mod.usageSpec presetup (← setup?.getDM (mkModuleSetup mod presetup)) then
       let files ← Lake.Usage.outputParts.filterMapM fun part => do
         let some file := mod.outputPartFile? part | return none
@@ -3465,7 +3472,8 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let promoted := presetup.withReads reads (← reads.trace? (← usageReadRoots))
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let (arts, depTrace) ← mod.finishRemoteArtifacts promoted s
-  let arts ← mod.noteServiceRecords promoted incompatibleSetup? reads oldLog (arts.cacheIfKnown reads)
+  let arts ← mod.noteServiceRecords promoted incompatibleSetup? reads oldLog (found.map fun (_, d, file, _) => (d, file))
+    (arts.cacheIfKnown reads)
   let arts ← if arts.untraced then pure arts else do
     writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) oldLog
       (remote? := some record)
@@ -3742,7 +3750,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let presetup := presetup.withReads reads (← reads.trace? (← usageReadRoots))
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s
-  let arts ← mod.noteServiceRecords presetup setup? reads ((← getLog).takeFrom pos) arts
+  let arts ← mod.noteServiceRecords presetup setup? reads ((← getLog).takeFrom pos)
+    (found.map fun (_, d, file, _) => (d, file)) arts
   return {arts := arts.cacheIfKnown reads, record, outcome := run, depTrace}
 
 /--
