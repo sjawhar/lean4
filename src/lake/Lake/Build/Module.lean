@@ -2896,8 +2896,10 @@ public def Module.explain (mod : Module) : FetchM (Job (Lake.Usage.Verdict × La
 
 /--
 Compiles `mod` again into the directory `dir` (`lake usage audit sample`), with the setup, arguments and environment
-of the compile `lake build` runs, writing nothing of the module's own: each output part (`Lake.Usage.outputParts`)
-of the module that this compile or the module's build wrote, with this compile's file and the module's.
+of the compile `lake build` runs, the question trace and contribution record flags included (the contribution writer
+writes digests into the `.olean` parts), writing nothing of the module's own: every output part goes to `dir`. Gives
+each output part (`Lake.Usage.outputParts`) of the module that this compile or the module's build wrote, with this
+compile's file and the module's.
 -/
 public def Module.recompileInto (mod : Module) (dir : FilePath) :
     FetchM (Job (Array (String × FilePath × FilePath))) := do
@@ -2906,13 +2908,20 @@ public def Module.recompileInto (mod : Module) (dir : FilePath) :
     let finals := mod.mkArtifacts presetup.srcFile presetup.isModule
     let place (f : FilePath) : FilePath := dir / (f.fileName.getD f.toString)
     let outputs : ModuleArtifacts := {finals with
-      olean? := finals.olean?.map place, ilean? := finals.ilean?.map place, c? := finals.c?.map place
+      olean? := finals.olean?.map place, oleanServer? := finals.oleanServer?.map place
+      oleanPrivate? := finals.oleanPrivate?.map place, ilean? := finals.ilean?.map place
+      irSig? := finals.irSig?.map place, ir? := finals.ir?.map place, c? := finals.c?.map place
       bc? := finals.bc?.map place}
     IO.FS.createDirAll dir
     let srcName := mod.sourceName presetup.srcFile
+    let usageArgs := match (← mod.usageSpec presetup setup).toOption with
+      | some spec => #[s!"--qtrace={place mod.qtraceFile}", s!"--qcontrib={place mod.qcontribFile}",
+          s!"--qtimes={place mod.qtimesFile}", s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
+      | none => #[]
     withJobBuildSlot do
-      compileLeanModule srcName srcName setup (dir / "setup.json") outputs (mod.weakLeanArgs ++ mod.leanArgs)
-        (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir) (leanEnv := ← compileEnv)
+      compileLeanModule srcName srcName setup (dir / "setup.json") outputs
+        (mod.weakLeanArgs ++ mod.leanArgs ++ usageArgs) (← getLeanPath) (← getLean) (takeSlot := false)
+        (cwd? := some mod.pkg.dir) (leanEnv := ← compileEnv)
     let parts := Lake.Usage.outputParts.filterMap fun part => (part, ·) <$> mod.outputPartFile? part
     parts.filterMapM fun (part, file) => do
       let fresh := place file
