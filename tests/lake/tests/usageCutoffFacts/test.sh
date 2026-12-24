@@ -209,7 +209,8 @@ usage_kept fail.dec G.H
 printf 'import G.A\ndef gf : Nat := ga\n' > a/G/F.lean
 lake_v fixed a G
 test_exp $rc = 0
-match_text "Built G.F" fixed.log
+# the fixed source is the first one again, whose compile's entry the store holds: `G.F` is kept from it
+usage_kept fixed.dec G.F
 match_text "Replayed G.G" fixed.log
 usage_kept fixed.dec G.G
 printf 'import G.A\ndef gf : Nat := ga + 1\n' > a/G/F.lean
