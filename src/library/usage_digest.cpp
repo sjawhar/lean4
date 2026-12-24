@@ -1416,8 +1416,8 @@ enum attributed_kind : uint8_t {
     read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
     read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
     read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
-    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules, read_own_table_private,
-    read_own_table_provider, read_axioms_provider
+    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules,
+    read_own_table_private = 25, read_own_table_provider, read_axioms_provider
 };
 
 void note_attributed(uint8_t kind, object * a, object * b) {

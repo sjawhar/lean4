@@ -123,8 +123,8 @@ def selectorsOf : UInt8 → Array Selector
   | 9 => #[.publicConst, .privateConst]
   | 10 => #[.publicConst, .privateConst, .provider, .loaded]
   | 18 | 21 => #[.publicConst]
-  | 19 | 22 | 24 => #[.privateConst]
-  | 2 | 11 | 20 | 25 | 26 => #[.provider]
+  | 19 | 22 | 25 => #[.privateConst]
+  | 2 | 11 | 20 | 26 | 27 => #[.provider]
   | 4 | 6 => #[.loaded, .ir]
   | 3 | 5 | 7 | 8 => #[.loaded]
   | _ => #[.closure]
@@ -132,7 +132,7 @@ def selectorsOf : UInt8 → Array Selector
 /-- The kind and field of each question `questionsOf` asks for a read of recorder kind `k`; none for a kind it does not
 know. The census checks an `exact` site against the slice that delivers what it records. -/
 def readShapes : UInt8 → Array (QKind × Field)
-  | 1 | 18 | 19 | 20 | 24 | 25 | 26 => #[(.const, .exact)]
+  | 1 | 18 | 19 | 20 | 25 | 26 | 27 => #[(.const, .exact)]
   | 2 | 21 | 22 => #[(.resolve, .none)]
   | 3 => #[(.entry, .none), (.modEntries, .none)]
   | 4 => #[(.modEntries, .none)]
@@ -169,9 +169,9 @@ def classOfRead : UInt8 → Option PrecisionClass
   | 9 => some (.coarsePending .const .value `S5h)
   -- own-table readers (Class, Instances, MatcherInfo through private state; Structure and the reducibility status
   -- through the provider), whose tables S5h folds into `sig`
-  | 24 | 25 => some (.coarsePending .const .sig `S5h)
+  | 25 | 26 => some (.coarsePending .const .sig `S5h)
   -- a declaration's stored axioms, which S5h asks as `entry Lean.exportedAxiomsExt`
-  | 26 => some (.coarsePending .entry .none `S5h)
+  | 27 => some (.coarsePending .entry .none `S5h)
   | _ => none
 
 /-- The questions of recorded read `r`, each with `cls`, the class of its recorder kind. `exts` gives each persistent
@@ -189,7 +189,7 @@ private def questionsWith (env : Environment) (exts : NameMap ExtInfo) (r : Attr
         else some { acc with io := acc.io.push s!"no module rows:{extName}" }
       | none => some { acc with io := acc.io.push s!"unknown extension:{extName}" }
   match r.kind with
-  | 1 | 18 | 19 | 20 | 24 | 25 | 26 =>
+  | 1 | 18 | 19 | 20 | 25 | 26 | 27 =>
     each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .exact }
   | 2 | 21 | 22 => each acc fun s => { kind := .resolve, names := #[r.a], selector := s }
   | 3 =>
@@ -674,7 +674,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let mut foundVia : Std.HashMap (Attribution × Name) (Array Selector) := {}
   for r in snap.reads do
     let sels : Array Selector := match r.kind with
-      | 1 => #[.publicConst, .privateConst] | 18 => #[.publicConst] | 19 | 20 | 24 | 25 | 26 => #[.privateConst]
+      | 1 => #[.publicConst, .privateConst] | 18 => #[.publicConst] | 19 | 20 | 25 | 26 | 27 => #[.privateConst]
       | _ => #[]
     unless sels.isEmpty do
       foundVia := foundVia.alter (r.cmd, r.a) fun ss? => some (sels.foldl (fun ss s =>
