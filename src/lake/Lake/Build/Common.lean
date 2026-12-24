@@ -1487,7 +1487,9 @@ public def restoreArtifact
   let mut copied? : Option (UInt64 × UInt64) := none
   if let .error e ← (IO.FS.hardLink art.path file).toBaseIO then
     logVerbose s!"could not hard link artifact, copying from cache instead; error: {e}"
-    copyFile art.path file
+    -- A new temporary file beside `file`, created exclusively, renamed over it: another restore of the same output may
+    -- have published `file` since the check above, and an importer may map it, so the copy never writes it in place
+    writeBinFileReplacing file (← IO.FS.readBinFile art.path)
     let (bytes, fid?) ← withFileId file (IO.FS.readBinFile file)
     copied? := if hashBytes? bytes text == some art.hash then fid? else none
     -- make the local file unwritable where possible to discourage users from
