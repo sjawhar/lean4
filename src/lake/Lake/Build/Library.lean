@@ -83,6 +83,12 @@ public def LeanLib.irArtsFacetConfig : LibraryFacetConfig irArtsFacet :=
 public def LeanLib.leanArtsFacetConfig : LibraryFacetConfig leanArtsFacet :=
   mkFacetJobConfig (memoize := false) (·.irArts.fetch)
 
+/--
+Builds the static library of the library's modules' objects (and its `moreLinkObjs`), with the archiver of the Lean
+installation (`getLeanAr`), or, for the Lean core build on macOS, `libtool`. The trace holds the objects' traces, the
+environment of the native action (`addCcEnvTrace`), the toolchain's native files (`addNativeCompileTrace`, its bundled
+archiver among them) and the bytes of the archiver that runs (`addArchiverTrace`).
+-/
 @[specialize] def LeanLib.recBuildStatic
   (self : LeanLib) (shouldExport : Bool) : FetchM (Job FilePath)
 := do
@@ -99,6 +105,10 @@ public def LeanLib.leanArtsFacetConfig : LibraryFacetConfig leanArtsFacet :=
   let libFile := if shouldExport then self.staticExportLibFile else self.staticLibFile
   let bootstrap := self.pkg.bootstrap
   (Job.collectArray (oJobs ++ moreOJobs) "objs").mapM fun oFiles => do
+    addCcEnvTrace
+    addNativeCompileTrace
+    let ar ← getLeanAr
+    addArchiverTrace (if bootstrap && System.Platform.isOSX then "libtool" else ar)
     let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) do
       if bootstrap then
         -- The Lean core build is not built with the bundled `llvm-ar`,
@@ -115,12 +125,12 @@ public def LeanLib.leanArtsFacetConfig : LibraryFacetConfig leanArtsFacet :=
         else if System.Platform.isWindows then
           -- The Lean core build requires a thin static library
           -- with exported symbols as part of its build process on Windows.
-          compileStaticLib libFile oFiles (← getLeanAr) (thin := shouldExport)
+          compileStaticLib libFile oFiles ar (thin := shouldExport)
         else
           -- The normal build process currently works fine on Linux.
-          compileStaticLib libFile oFiles (← getLeanAr)
+          compileStaticLib libFile oFiles ar
       else
-        compileStaticLib libFile oFiles (← getLeanAr)
+        compileStaticLib libFile oFiles ar
     return art.path
 
 /-- The `LibraryFacetConfig` for the builtin `staticFacet`. -/
