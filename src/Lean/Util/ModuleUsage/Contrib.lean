@@ -176,33 +176,10 @@ def Contrib.viewBytes (c : Contrib) (v : View) : ByteArray :=
     |>.varray (rows c.inits (·.1)) (fun e (_, n, f, dn, df, m) => e.name n |>.name f |>.digest dn |>.digest df |>.bool m)
     |>.varray (rows c.header (·.1)) (fun e (_, d) => e.digest d)).buf
 
-/-- Every digest of view `v`'s rows, in `viewBytes`'s order. -/
-def Contrib.viewDigests (c : Contrib) (v : View) : Array Digest := Id.run do
-  let mut ds : Array Digest := #[]
-  for r in c.consts do if r.view == v then ds := ds.push r.semantic |>.push r.exact |>.push r.value |>.push r.sig
-  for (w, _, _, d) in c.entries do if w == v then ds := ds.push d
-  for (w, _, _, d) in c.scopedEntries do if w == v then ds := ds.push d
-  for (w, _, d) in c.modEntries do if w == v then ds := ds.push d
-  for (w, _, _, d) in c.index do if w == v then ds := ds.push d
-  for (w, _, d) in c.instances do if w == v then ds := ds.push d
-  for (w, _, d) in c.code do if w == v then ds := ds.push d
-  for (w, _, d) in c.spec do if w == v then ds := ds.push d
-  for (w, _, d) in c.whole do if w == v then ds := ds.push d
-  for (w, d) in c.tables do if w == v then ds := ds.push d
-  for (w, _, _, dn, df, _) in c.inits do if w == v then ds := ds.push dn |>.push df
-  for (w, d) in c.header do if w == v then ds := ds.push d
-  return ds
-
-/-- View `v`'s `moduleDigest`: the digest of its rows (`viewBytes`), or the unvouched marker when any of its rows'
-digests is (a value that holds a reference, which `objDigest` cannot see into): the default `extra` item and every
-answer built from it then never holds, as an unvouched row's own answers never do. -/
-def Contrib.viewDigest (c : Contrib) (v : View) : Digest :=
-  if Answer.anyUnvouched (c.viewDigests v) then unvouchedDigest else Digest.ofBytes (c.viewBytes v)
-
-/-- `c` holding views `vs`, each with its `moduleDigest` computed from its rows (`viewDigest`). -/
+/-- `c` holding views `vs`, each with its `moduleDigest` computed from its rows. -/
 def Contrib.withViews (c : Contrib) (vs : Array View) : Contrib :=
   let c := { c with moduleDigest := #[] }
-  { c with moduleDigest := (vs.qsort (·.tag < ·.tag)).map fun v => (v, c.viewDigest v) }
+  { c with moduleDigest := (vs.qsort (·.tag < ·.tag)).map fun v => (v, Digest.ofBytes (c.viewBytes v)) }
 
 /-- `c` bound to `outputs`, each part's name and SHA-256, put in order of name: the output binding replaced, nothing
 else, so the views' `moduleDigest` stays as it is. -/
@@ -383,7 +360,7 @@ private def Contrib.decodeM : Dec Contrib := do
     spec, tables, header, byCommand }
   checkNamesUsed names c.sectionNames
   for (v, d) in views do
-    unless c.viewDigest v == d do throw s!"the moduleDigest of view {v.label} is not its rows' digest"
+    unless Digest.ofBytes (c.viewBytes v) == d do throw s!"the moduleDigest of view {v.label} is not its rows' digest"
   return c
 
 /-- Reads the bytes `Contrib.encode` writes, refusing any others: another magic or version, a record over 256 MiB, a
