@@ -3761,7 +3761,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     else
       mod.restorePromoted? (← mod.retrace presetup s) localHash? s.cfg.lazy
   promotionRun s msg mod.pkg (s.mixTimeout presetup.trace).hash
-    (mod.serviceRequest presetup s usage source? incompatibleSetup? (concurrent := false)) restore?
+    (fun lost => mod.serviceRequest presetup s usage source? incompatibleSetup? (byPath := lost)) restore?
     (retryInvalid? := source?.map mod.retrySourceByPath) fun result => do
   checkPromotionCanceled
   if let some changed ← mod.sourceChanged? presetup then
@@ -4370,7 +4370,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     JobK ρ RemoteBuild := do
   let pos ← getLogPos
   outcome.set (.error "request")
-  let (runEpoch, r) ← match ← runRetryingLost s (mod.serviceRequest presetup s usage source? setup? (concurrent := true))
+  let (runEpoch, r) ← match ← runRetryingLost s
+      (fun lost => mod.serviceRequest presetup s usage source? setup? (concurrent := true) (byPath := lost))
       (retryInvalid? := source?.map mod.retrySourceByPath) with
     | .ok r => pure r
     | .error e => e.leave s outcome attempt pos
