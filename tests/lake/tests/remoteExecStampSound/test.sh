@@ -131,10 +131,12 @@ expect_raw 'T.A:stamp,T.B:executed'
 
 # Outputs restored from an archive have its mark and no service record (`archive_seed` and L5g of
 # ../remoteExec/cases/lines.sh): while the service does not answer they replay, and when it answers each module goes to
-# it
+# it. As there, the decision is off for the seed's store (`ctl/cutoff`, C4), which the tree shares: its entries would
+# keep each module before it goes to the service
 seed="$W/archive-seed"
 make_tree "$seed"
 export LAKE_CACHE_DIR="$W/archive-seed.cache"
+usage_cutoff_off
 build archive-seed "$seed" -o "$W/archive-outputs.jsonl"
 (cd "$seed" && test_run cache add "$W/archive-outputs.jsonl")
 find "$LAKE_CACHE_DIR/artifacts" -type f ! -name '*.ltar' -delete
