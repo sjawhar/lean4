@@ -498,11 +498,11 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
       -- a declaration's node digest in the module's loaded view, absent where that view provides no such name, as
       -- `Contrib.items` gives it from the view's `consts` rows
       let d := q.names[1]!
-      let some (digestAt, exactAt) := c.digestsIn? i (c.loaded i)
+      let some (digestAt, sigAt, valueAt) := c.sigsIn? i (c.loaded i)
         | return (.absent, #[s!"no digests:{n}:{(c.loaded i).label}"])
       let (kernel, extra) := importedOwnProvides c.env (c.idx i)
       if kindsIn kernel extra d == 0 then return (.absent, #[])
-      return ((constItem digestAt exactAt d).elim .absent fun (sem, _) => Answer.first #[(n, sem)], #[])
+      return ((constSigValue digestAt sigAt valueAt d).elim .absent fun (_, value) => Answer.first #[(n, value)], #[])
     match importedModuleDigest? c.env (c.idx i) with
     | some d => return (Answer.first #[(n, d)], #[])
     | none => return (.absent, #[s!"no moduleDigest:{n}"])

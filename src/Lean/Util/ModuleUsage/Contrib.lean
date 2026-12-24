@@ -432,8 +432,8 @@ def Contrib.items (c : Contrib) (v : View) (isExported : Bool) : Array (Question
   for (w, d) in c.header do if w == v then out := out.push ({ kind := .header, names := #[c.module] }, d)
   if c.provenance == .compiled then
     if let some d := c.moduleDigest? v then out := out.push ({ kind := .extra, names := #[c.module] }, d)
-    for r in withDigests do
-      out := out.push ({ kind := .extra, names := #[c.module, r.name], field := .decl }, r.semantic)
+    for r in consts.filter (·.value != .absent) do
+      out := out.push ({ kind := .extra, names := #[c.module, r.name], field := .decl }, r.value)
   return out
 
 /-- C1 row 16 for one contributor, as `runInitAttrForMod` reads its initializers (Compiler/InitAttr.lean:182-191):
