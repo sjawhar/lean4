@@ -47,31 +47,26 @@ fi
 "$B/bin/lean" --verify-toolchain
 echo "one digest from two build directories, and the second toolchain verifies"
 
-# Task 1.12's LLVM archive row: a build dependency chosen outside the source tree (the release's LLVM archive, here the
-# C and C++ compiler) binds the toolchain through the bytes it builds. The same sources, configured in a third build
-# directory with another compiler than the first build's (`CMAKE_C_COMPILER`/`CMAKE_CXX_COMPILER` of its CMakeCache),
-# give another compilerDigest. UNKNOWN when the image has no second compiler.
-CC_A=$(sed -n 's/^CMAKE_C_COMPILER:[A-Z]*=//p' "$SRC/build/release/CMakeCache.txt" | head -1)
-CXX_A=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' "$SRC/build/release/CMakeCache.txt" | head -1)
-echo "first build's compilers: ${CC_A:-?} / ${CXX_A:-?}"
-CC_C= CXX_C=
-for pair in "gcc g++" "clang clang++"; do
-  set -- $pair
-  c=$(command -v "$1" || true) cxx=$(command -v "$2" || true)
-  [ -n "$c" ] && [ -n "$cxx" ] || continue
-  [ "$(readlink -f "$cxx")" = "$(readlink -f "${CXX_A:-/nonexistent}")" ] && continue
-  CC_C=$c CXX_C=$cxx; break
-done
-if [ -z "$CXX_C" ]; then echo "FAILURE: UNKNOWN: the image has no C++ compiler other than ${CXX_A:-?}"; exit 1; fi
-echo "third build's compilers: $CC_C / $CXX_C"
-"${build_env[@]}" cmake -S . -B out/compiler-build -G "Unix Makefiles" -DSTRIP_BINARIES=OFF -DUSE_LAKE_CACHE=OFF \
-  -DCMAKE_C_COMPILER="$CC_C" -DCMAKE_CXX_COMPILER="$CXX_C" ${TARGET:+-DLEAN_PLATFORM_TARGET=$TARGET} \
+# Task 1.12's row "another compiler configuration" (the plan's two LLVM archives; the image has one C/C++ compiler): a
+# build input chosen outside the source tree, here the C++ compiler's configuration, binds the toolchain through the
+# bytes it builds. The same sources, configured in a third build directory with one more C++ flag than the second build
+# (`LEAN_EXTRA_CXX_FLAGS=-fno-inline`), must build other bytes (else UNKNOWN: the configuration changed nothing) and
+# give another compilerDigest.
+EXTRA=-fno-inline
+"${build_env[@]}" cmake -S . -B out/config-build -G "Unix Makefiles" -DSTRIP_BINARIES=OFF -DUSE_LAKE_CACHE=OFF \
+  -DLEAN_EXTRA_CXX_FLAGS="$EXTRA" ${TARGET:+-DLEAN_PLATFORM_TARGET=$TARGET} \
   > "$ROOT/configure-c.log" 2>&1 || { tail -n 60 "$ROOT/configure-c.log"; exit 1; }
 start=$(date +%s)
-"${build_env[@]}" make -j"$(nproc)" -C out/compiler-build > "$ROOT/build-c.log" 2>&1 ||
+"${build_env[@]}" make -j"$(nproc)" -C out/config-build > "$ROOT/build-c.log" 2>&1 ||
   { tail -n 80 "$ROOT/build-c.log"; exit 1; }
-echo "third build: $(( $(date +%s) - start )) s"
-DC=$("$ALT/out/compiler-build/stage1/bin/lean" --compiler-digest)
-echo "digest with $CXX_C: $DC"
-if [ "$DC" = "$DA" ]; then echo "FAILURE: another compiler gives the same compiler digest"; exit 1; fi
-echo "another compiler builds another compiler digest"
+echo "third build ($EXTRA): $(( $(date +%s) - start )) s"
+LIB=lib/lean/libleanshared.so
+if cmp -s "$B/$LIB" "$ALT/out/config-build/stage1/$LIB"; then
+  echo "FAILURE: UNKNOWN: $LIB has the same bytes with $EXTRA, so this configuration changed nothing the row can see"
+  exit 1
+fi
+echo "$LIB differs between the second build and the third ($EXTRA)"
+DC=$("$ALT/out/config-build/stage1/bin/lean" --compiler-digest)
+echo "digest with $EXTRA: $DC"
+if [ "$DC" = "$DA" ]; then echo "FAILURE: another compiler configuration gives the same compiler digest"; exit 1; fi
+echo "another compiler configuration builds another compiler digest"
