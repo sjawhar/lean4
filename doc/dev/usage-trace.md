@@ -50,9 +50,12 @@ Rules for every kind:
   of its own written data only, with no Merkle edges: each constant's `localHash`, each entry array's object digest,
   computed by one shared function both by the toolchain build's readback (C3 step 4) and by an importer's writer. For
   `Init`, `Std`, `Lean` and their submodules every byte of that data is bound by `compilerDigest`, which is in the
-  identity. For every other toolchain module (`Lake`, `LeanChecker`, `LeanExport`, `LeanIR`, `Leanc`) each answer also
-  mixes the exact SHA-256 (the manifest's exact projection) of the `.olean` parts, `.ir` and `.ir.sig` of every such
-  module in the importer's closure, so a change to one changes all their answers.
+  identity, and their contribution records by `coreContribDigest` (C3). For every other toolchain module (`Lake`,
+  `LeanChecker`, `LeanExport`, `LeanIR`, `Leanc`) each answer also mixes the exact SHA-256 (the manifest's exact
+  projection) of the `.olean` parts, `.ir`, `.ir.sig` and `.qcontrib` of every such module in the importer's closure
+  (`Lean.ModuleUsage.outsideRow?`), so a change to one changes all their answers. The `.qcontrib` is in the mix because
+  a decision answers from it: its output binding names the parts, but nothing derives its items from them again, so a
+  record edited with its manifest line would otherwise give the answers of data that no part holds.
 - R3, relative order: an ordered answer is the digest of the matching items in the import order of their providers,
   never an absolute position.
 - R4, provenance: each answer has two parts. The imported part is the same for every command of a compile. The local
@@ -465,7 +468,7 @@ builds whose sources differ only in `src/lake`.
 | the toolchain directory after install (a file edited in place) | the build's admission check of every file's stamp against `compiler-digest.verified`, before any reuse route | toolchain-build control: in a warm workspace, a core `.olean` edited in place with its `.qcontrib` kept, then a rebuild of unchanged sources: nothing is reused (`toolchain-unverified`); `bin/lean` replaced with `cp -p`: the same |
 | Lake's shared library | found by the loader through the toolchain's `lib/lean` on `LD_LIBRARY_PATH`; bound by the post-load `dlopen` observation of its exact bytes when it loads | toolchain-build control, across a Lake-only pair: plugin A → B → `libLake_shared`: same identity, not kept; its twin A → B without Lake: same identity, kept |
 | core module outputs (`.olean` parts, `.ir`, `.ir.sig`) | `compilerDigest`, stamp fields zeroed | `tests/lake/tests/compilerDigest`: a core body change gives another digest, a stamp-only change the same, and the five-step order passes |
-| the `.qcontrib` of every closure module | its output binding to the stamped files, and its own SHA-256 against its producer's record (C5 step 3) | `usageFaults`: a stale contribution gives `binding`, and an edited contribution with an intact output binding gives `binding`; toolchain-build control: the core binding check after stamping passes |
+| the `.qcontrib` of every closure module | its output binding to the stamped files, and its own SHA-256 against its producer's record (C5 step 3); a toolchain module's also by its exact SHA-256 in the identity (`coreContribDigest`, for `Init`, `Std` and `Lean`) or in every answer (the outside mix, R2, for every other toolchain module) | `usageFaults`: a stale contribution gives `binding`, and an edited contribution with an intact output binding gives `binding`; `tests/lake/tests/usageToolchainControls` rows `corerecord` and `outsiderecord`: a toolchain copy whose core or Lake record was edited with its manifest line is admitted and keeps nothing; toolchain-build control: the core binding check after stamping passes |
 | `stage0`, build dependencies chosen outside the tree, the version description, the manual root | their effect on the hashed bytes | toolchain-build control: a `stage0` change only to generated Lake code gives the same digest; a `stage0` change that changes the compiler gives another; a change only to the version description gives another |
 | the githash | `toolchainInfo` on every compile-time read (C1 row 23) | `usageContracts`: a trace whose command read `Lean.githash` compiles when `toolchain_githash` changes with the same `compilerDigest`, and its twin keeps; toolchain-build control: a native githash reader recompiles across a Lake-only pair |
 | raw reads of toolchain files by compile-time code | exact-byte `io` checks | toolchain-build control: a command that exports the SHA-256 of `IO.FS.readBinFile "bin/lean"` recompiles across a Lake-only pair; read-record cases: a read of `lib/lean/Lake/Version.olean` gets an `io` check |
