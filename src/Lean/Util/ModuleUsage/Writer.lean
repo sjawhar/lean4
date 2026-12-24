@@ -454,7 +454,7 @@ output), with its command table `cmds` (`CommandInfo.questions` and `localAnswer
 becomes its questions (`questionsOf`), with the constants each command's terms name, the names the module's outputs
 depend on and their derived names, the extra module uses, the specialization lookups, and the questions every compile
 asks (`tables`, `inits`, `closureLoads`). Each answer is the environment's (`Closure.answer`). -/
-def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array CommandInfo) (inputs : TraceInputs) :
+private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array CommandInfo) (inputs : TraceInputs) :
     IO Trace := do
   let mut exts : NameMap ExtInfo := {}
   for x in (← persistentEnvExtensionsRef.get) do exts := exts.insert x.name { ext := x }
@@ -547,8 +547,8 @@ def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array CommandInfo)
     runtimeDigest := inputs.runtimeDigest?, flags := traceFlags snap inputs (io.qsort (· < ·)).eraseReps
     sealedReaders := inputs.sealedReaders, questions := table, commands, unattributed }
 
-/-- Writes `traceOf env snap cmds inputs` to `path` (`Trace.encode`). -/
-def writeTrace (env : Environment) (snap : ReadSnapshot) (cmds : Array CommandInfo) (inputs : TraceInputs)
+/-- Writes `traceOf env snap cmds inputs` to `path` (`Trace.encode`). Its only output is the file. -/
+@[noinline] def writeTrace (env : Environment) (snap : ReadSnapshot) (cmds : Array CommandInfo) (inputs : TraceInputs)
     (path : System.FilePath) : IO Unit := do
   writeFileReplacing path (← traceOf env snap cmds inputs).encode
 
@@ -572,7 +572,7 @@ private def commandStateDigest (s : Elab.Command.State) : Digest :=
 
 /-- The command table row of a recorded command (`Language.Lean.UsageCommandRecord`), its questions to be filled by
 `traceOf`. `positionRead` and `nonPersistentWrite` are set, as no recorder tells them apart yet. -/
-def commandInfoOf (r : Language.Lean.UsageCommandRecord) : CommandInfo where
+private def commandInfoOf (r : Language.Lean.UsageCommandRecord) : CommandInfo where
   idx := r.idx
   syntaxDigest := (syntaxEnc {} r.stx).finish
   startState := commandStateDigest r.startState
