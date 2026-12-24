@@ -2833,7 +2833,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) (tmp : FilePath)
       throw <| IO.userError s!"no source of {(missing.map (·.name)).toList}, and their libraries need no target \
         that could generate one"
     mon.stage "generated sources"
-    let rc ← lakeBuild needs #[] .inherit
+    let rc ← lakeBuild needs #[("LEAN_BACKTRACE", none), ("LAKE_COMPILE_ENV_DIR", none)] .inherit
     if rc != 0 then
       throw <| IO.userError s!"the build that generates the sources of {(missing.map (·.name)).toList} fails \
         (exit {rc})"
@@ -3112,7 +3112,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) (tmp : FilePath)
         | none => do
           let file := traceDir / s!"{i}.txt"
           IO.FS.writeFile file ""
-          let rc ← lakeBuild #[spec] #[("LAKE_FETCH_TRACE", some file.toString)] .null
+          let rc ← lakeBuild #[spec] #[("LAKE_FETCH_TRACE", some file.toString), ("LEAN_BACKTRACE", none)] .null
           if rc != 0 then pure (Json.mkObj [("error", .str "its build failed")], false) else
           let lines := ((← IO.FS.readFile file).splitOn "\n").filter (!·.isEmpty)
           let mut names : Array Json := #[]
