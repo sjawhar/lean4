@@ -1,10 +1,12 @@
 import Lean.Util.ModuleUsage.Contrib
+import Lean.Util.UsedByChecks
 /-! The `.qtrace` and `.qcontrib` records, version 1 (C2 of `doc/dev/usage-trace.md`): a trace with three commands
 and one question of each kind (all four `const` fields) and a contribution record with every section round-trip
-byte for byte, and their bytes are the golden hex below. `decode?` refuses wrong magic, version 2, a table out of
-order, a row twice, trailing bytes, a wrong question count, a wrong question-table digest (for a contribution record,
-a `moduleDigest` that is not its sections'), and a record over 256 MiB; a record of exactly 256 MiB is refused for
-its bytes, not its size. `version?` reads the version alone. -/
+byte for byte, and their bytes are the golden hex of `usageTraceCodec.lean.out.expected`. `decode?` refuses wrong
+magic, version 2, a table out of order, a row twice, trailing bytes, a wrong question count, a wrong question-table
+digest (for a contribution record, a `moduleDigest` that is not its sections'), and a record over 256 MiB; a record
+of exactly 256 MiB is refused for its bytes, not its size. `version?` reads the version alone. The recorders of C1
+rows 19 to 23 record nothing before imported-read recording is on, and what they are given after. -/
 open Lean ModuleUsage
 
 def hex (b : ByteArray) : String :=
@@ -68,7 +70,7 @@ def trace : Trace := {
   module := `Demo.C, identity := b32 0x11, githash := "0123456789abcdef0123456789abcdef01234567",
   runtimeDigest := some (b32 0x22),
   flags := #[(.sealed, "refusedDescriptor.Lean.docStringExt"), (.io, "noskip:compilerCode")],
-  questions,
+  questions := questions,
   commands := #[
     cmd 0 #[{ kind := .resolve, names := #[`Demo.helper] }, { kind := .ns, names := #[`Demo] }] #[],
     cmd 1 #[docF, { kind := .const, names := #[`Nat.add], field := .semantic }] #[(docF, dg 401)],
@@ -92,14 +94,16 @@ def refusal {α : Type} : Except String α → String
   let q := trace.questions
   IO.println s!"wrong magic: {refusal (Trace.decode? (b.set! 0 0x58))}, version? {Trace.version? (b.set! 0 0x58)}"
   IO.println s!"version 2: {refusal (Trace.decode? (b.set! 4 2))}, version? {Trace.version? (b.set! 4 2)}"
-  IO.println s!"table out of order: {refusal (Trace.decode? (Trace.encode { trace with questions := q.swapIfInBounds 0 1 }))}"
-  IO.println s!"question twice: {refusal (Trace.decode? (Trace.encode { trace with questions := #[q[0]!] ++ q }))}"
+  let unsorted : Trace := { trace with questions := q.swapIfInBounds 0 1 }
+  let twice : Trace := { trace with questions := #[q[0]!] ++ q }
+  IO.println s!"table out of order: {refusal (Trace.decode? unsorted.encode)}"
+  IO.println s!"question twice: {refusal (Trace.decode? twice.encode)}"
   IO.println s!"trailing bytes: {refusal (Trace.decode? (b.push 0))}"
   IO.println s!"question count + 1: {refusal (Trace.decode? (b.set! 5 (b[5]! + 1)))}"
   IO.println s!"question count - 1: {refusal (Trace.decode? (b.set! 5 (b[5]! - 1)))}"
   IO.println s!"table digest: {refusal (Trace.decode? (b.set! 6 (b[6]! ^^^ 1)))}"
 
-def sortedBy {α : Type} (key : α → Name) (xs : Array α) : Array α := xs.qsort (Name.quickLt (key ·) (key ·))
+def sortedBy {α : Type} (key : α → Name) (xs : Array α) : Array α := xs.qsort fun a b => Name.quickLt (key a) (key b)
 
 def contrib : Contrib := Contrib.withModuleDigest {
   module := `Demo.N, isModule := true, isPrelude := false,
@@ -141,10 +145,13 @@ def contrib : Contrib := Contrib.withModuleDigest {
   let cs := contrib.consts
   IO.println s!"wrong magic: {refusal (Contrib.decode? (b.set! 0 0x58))}"
   IO.println s!"version 2: {refusal (Contrib.decode? (b.set! 4 2))}"
-  IO.println s!"section out of order: {refusal (Contrib.decode? (Contrib.withModuleDigest { contrib with consts := cs.swapIfInBounds 0 1 }).encode)}"
-  IO.println s!"row twice: {refusal (Contrib.decode? (Contrib.withModuleDigest { contrib with consts := #[cs[0]!] ++ cs }).encode)}"
+  let unsorted := Contrib.withModuleDigest { contrib with consts := cs.swapIfInBounds 0 1 }
+  let twice := Contrib.withModuleDigest { contrib with consts := #[cs[0]!] ++ cs }
+  let wrongDigest : Contrib := { contrib with moduleDigest := dg 99 }
+  IO.println s!"section out of order: {refusal (Contrib.decode? unsorted.encode)}"
+  IO.println s!"row twice: {refusal (Contrib.decode? twice.encode)}"
   IO.println s!"trailing bytes: {refusal (Contrib.decode? (b.push 0))}"
-  IO.println s!"moduleDigest not the sections': {refusal (Contrib.decode? (Contrib.encode { contrib with moduleDigest := dg 99 }))}"
+  IO.println s!"moduleDigest not the sections': {refusal (Contrib.decode? wrongDigest.encode)}"
 
 /-- `n` zero bytes, made by doubling, so that the interpreter runs no loop per byte. -/
 def zeros (n : Nat) : ByteArray := Id.run do
@@ -159,3 +166,19 @@ def zeros (n : Nat) : ByteArray := Id.run do
   IO.println s!"exactly 256 MiB ({b.size} bytes): trace {refusal (Trace.decode? b)}, contribution {refusal (Contrib.decode? b)}"
   let b := zeros (maxRecordSize + 1)
   IO.println s!"over 256 MiB ({b.size} bytes): trace {refusal (Trace.decode? b)}, contribution {refusal (Contrib.decode? b)}"
+
+/-- Calls each recorder of C1 rows 19 to 23 once; their results are printed, so no call is dead code. -/
+def noteAll : IO Unit :=
+  IO.println s!"{noteModuleMember `Demo.X (1 : Nat)} {noteModuleList (2 : Nat)} {noteModuleIdx `Demo.Y (3 : Nat)} \
+    {noteModuleOrder `Demo.B `Demo.A (4 : Nat)} {noteToolchainInfo (5 : Nat)}"
+
+def recorded : IO String :=
+  return s!"members {← usageReadModuleMembers}, list {← usageModuleListRead}, idxs {← usageReadModuleIdxs}, \
+    orders {← usageReadModuleOrders}, toolchainInfo {← usageToolchainInfoRead}"
+
+#eval show IO Unit from do
+  noteAll
+  IO.println s!"reads off: {← recorded}"
+  enableUsageReads
+  noteAll
+  IO.println s!"reads on: {← recorded}"

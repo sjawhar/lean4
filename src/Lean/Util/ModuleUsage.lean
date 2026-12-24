@@ -11,6 +11,7 @@ public import Lean.Util.UsedByChecks
 public import Lean.Util.ModuleUsage.Basic
 import all Lean.Util.ModuleUsage.Basic  -- for `objDigest` and `objDigests`
 public import Lean.Util.ModuleUsage.Compiled
+public import Lean.Util.ModuleUsage.Contrib
 import Lean.ExtraModUses
 import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.ExternAttr
