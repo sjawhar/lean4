@@ -1917,6 +1917,10 @@ structure ImportReadPolicy where
   constants. Any other replay receives the imported state and can decide from it which entries the module keeps and
   exports, so running it records a read of the extension's imported entries (`replayConsts.replayKernel`). -/
   pureReplay : Bool := false
+  /-- Whether each entry is stored with its key (`KeyedEntry`), which a command computed when it added the entry, and
+  every read is by key (`KeyedEntriesExtension.findEntries`): a read of key `k` depends only on the closure modules'
+  entries stored under `k`, from any module (PC-S3-entries). -/
+  keyedEntries : Bool := false
   deriving Inhabited
 
 /--

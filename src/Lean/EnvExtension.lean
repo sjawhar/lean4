@@ -343,3 +343,70 @@ def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environmen
       (ext.toPersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
 
 end MapDeclarationExtension
+
+/-! ## Keyed-entries extensions (LINUX-2693, PC-S3-entries) -/
+
+/-- An entry of a keyed-entries extension: the key its registration's function gave the value when a command added it
+(`KeyedEntriesExtension.add`), and the value. -/
+abbrev KeyedEntry (α : Type) := Name × α
+
+/--
+An extension whose imported state is only its entries, each stored with the key its registration's function gave it
+when a command added it; a key may hold entries of many modules (machcsl's ECI registries). The only read path is
+`findEntries`, which records the `entry` question of the extension and the key (C1 row 4). The fields are private, so
+no reader reaches the state (a raw read would bypass the key) or runs the key function: after the adding command only
+stored keys are read, by the importer, the contribution writer and Lake (PC-S3-entries).
+-/
+structure KeyedEntriesExtension (α : Type) where private mk ::
+  private ext : PersistentEnvExtension (KeyedEntry α) (KeyedEntry α) (Array (KeyedEntry α))
+  private entryKey : α → Name
+
+instance : Inhabited (KeyedEntriesExtension α) := ⟨⟨default, fun _ => .anonymous⟩⟩
+
+/-- Registers a keyed-entries extension (`KeyedEntriesExtension`), whose `entryKey` gives each value its key when a
+command adds it. The helper builds every function the read policy vouches for (an import that builds nothing from the
+imported entries, which stay in the raw arrays; the export of the module's own entries in add order; the projection of
+the stored key), so it passes this module's mark (`ToolchainMark`) and a workspace registration keeps its precision.
+Not inlined and not specialized: its body names this module's toolchain mark (`toolchainMark`), which a copy in other
+code would name too. -/
+@[noinline, nospecialize]
+def registerKeyedEntriesExtension {α : Type} (entryKey : α → Name) (name : Name := by exact decl_name%) :
+    IO (KeyedEntriesExtension α) := do
+  let ext ← registerPersistentEnvExtensionWithPolicy (mark? := toolchainMark)
+    (usagePolicy := { keyedEntries := true, stateImports := false, pureImport := some true })
+    (entryKey? := some Prod.fst) {
+      name
+      mkInitial := pure #[]
+      addImportedFn := fun _ => pure #[]
+      addEntryFn := fun s e => s.push e
+      exportEntriesFnEx := fun _ s => .uniform s }
+  return ⟨ext, entryKey⟩
+
+namespace KeyedEntriesExtension
+
+/-- Adds `a` under the key the registration's function gives it, computed here, in the adding command, and stored with
+the entry. -/
+@[noinline]
+def add {α : Type} (ext : KeyedEntriesExtension α) (env : Environment) (a : α) : Environment :=
+  if ext.ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else
+  ext.ext.addEntry env (ext.entryKey a, a)
+
+/-- The entries stored under `key`, each with the module that added it: every closure module's, in import order and,
+within a module, in add order (the array the import built for it), then the module's own, in add order (named
+`env.mainModule`). Records the `entry` question of the extension and `key` (C1 row 4), whose answer is those items over
+the closure: a module with no entry under `key` adds nothing, and no entry at all answers `absent`. -/
+@[noinline]
+def findEntries {α : Type} (ext : KeyedEntriesExtension α) (env : Environment) (key : Name) : Array (Name × α) :=
+  if ext.ext.refused then EnvExtension.refuseDescriptor ext.ext.name #[] else
+  -- usage precision: exact
+  -- usage selector: loaded
+  noteUsageDecl ext.ext.name key <| Id.run do
+    let mut out := #[]
+    for i in env.header.moduleIdxsRaw do
+      for (k, a) in ext.ext.getModuleEntriesRaw env i do
+        if k == key then out := out.push (i.module, a)
+    for (k, a) in ext.ext.getStateRaw env do
+      if k == key then out := out.push (env.mainModule, a)
+    return out
+
+end KeyedEntriesExtension
