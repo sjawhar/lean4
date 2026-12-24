@@ -49,8 +49,8 @@ jr_b_plain=$'def b0 : Nat := x0 + myF 1\n#check (myF 1 : Nat)'
 jr_b_inst=$'def b0 : Nat := x0 + MyC.v (α := Nat)\n#reduce (MyC.v (α := Nat) : Nat)'
 jr_b_simp=$'def b0 : Nat := x0\ndef v : Nat := by\n  first | (suffices _h : myF (myG 3) = 3 from 1; (simp); done) | exact 2\n#reduce v'
 
-## JoinRule's closure-join cases, with their verdicts. The two key-off arms keep theirs (compile) through the local
-## store's `ctl/cutoff` turned off, since no switch is read by `lake build`.
+## Joins, departures and reorders of the closure (`jr_*`). Two cases turn the cutoff off and require the compile:
+## through the local store's `ctl/cutoff`, since no switch is read by `lake build`.
 
 # `J` declares a name in a namespace of its own, which nothing reads: B and C are kept. Off: B compiles.
 jr_unrelated_s0() { jr_files "$jr_b_plain"; }
@@ -164,7 +164,7 @@ jr_scoped_s1() {
 jr_scoped_check() { uf_expect T.B compile question; }
 jr_scoped_obs=T.B
 
-## Cases JoinRule lacks.
+## Map entries, specialization keys, derived constants, kernel duplicates, default instances and unification hints.
 
 # A joined module's map entry under a name B read: B prints whether `T.docName` has a docstring, and J declares it
 # with one. Twin: J declares another name with a docstring.
@@ -276,7 +276,8 @@ lk_uhint_twin_s0() { lk_uhint_s0; }
 lk_uhint_twin_s1() { jr_join 'import T.A' 'def jPlain : Nat := 3'; }
 lk_uhint_twin_check() { uf_keep_bc; }
 
-## IdealCritic's list.
+## Reads a closure change reaches: name resolution, instances, macros, tokens, initializers, attributes, scoped entries,
+## files, all constants, heartbeats, load order, aliases, dot notation and generated names.
 
 # An identifier made ambiguous under `open`: B names `gg` with `Foo` open, and J declares a root `gg`, so a clean B
 # fails. Twin: J declares another root name.
@@ -490,7 +491,7 @@ ic_aux_twin_s0() { ic_aux_s0; }
 ic_aux_twin_s1() { jr_join 'def bar.match_1 : Nat := 0'; }
 ic_aux_twin_check() { uf_keep_bc; }
 
-## Module membership, index shift and reorder.
+## Module membership, index shift, namespace visibility, module prefixes, private resolution and reorder.
 
 # B has `assert_not_imported T.Bad`; X starts to import `T.Bad`: B compiles (`module T.Bad: absent → plain`). Twin: X
 # starts to import `T.Good`.
@@ -539,6 +540,57 @@ ns_join_twin_s0() { ns_join_s0; }
 ns_join_twin_s1() { jr_join 'def Qux.x : Nat := 1'; }
 ns_join_twin_check() { uf_keep_bc; }
 
+# `modulesUnder Lean` (`anyRuntimeIR`), which every compile that emits C asks (`usesModuleFrom`, to choose between
+# `lean_initialize` and `lean_initialize_runtime_module`): the first module under `Lean` with runtime IR (the workspace
+# module `Lean.Mine`) joins B's closure, so B's C file initializes otherwise: B compiles. Twin: `Leanx.Mine`, a module
+# under another prefix, joins.
+mu_s0() {
+  jr_files "$jr_b_plain"
+  uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[lean_lib]]' 'name = "T"' \
+    '[[lean_lib]]' 'name = "Ext"' 'roots = ["Lean.Mine", "Leanx.Mine"]'
+  uf_w Lean/Mine.lean 'def leanMine : Nat := 1'
+  uf_w Leanx/Mine.lean 'def leanxMine : Nat := 1'
+}
+mu_lean_join_s0() { mu_s0; }
+mu_lean_join_s1() { jr_x 'import Lean.Mine'; }
+mu_lean_join_check() { uf_expect T.B compile question '^modulesUnder Lean( |$)'; }
+mu_lean_join_obs=T.B
+mu_lean_join_twin_s0() { mu_s0; }
+mu_lean_join_twin_s1() { jr_x 'import Leanx.Mine'; }
+mu_lean_join_twin_check() { uf_keep_bc; }
+
+# Private resolution across prefixes (`modules`, which `resolvePrivateName` reads whole: a module of any prefix can
+# declare a private name in any namespace). The `module` file `T.M` `import all`s `T.K`, whose `import all`s of
+# `Foreign.*` modules forward private access, and M's `v` is the private `Ns.foo` that a module so reached declares (0
+# when none resolves). `pr_join`: `Foreign.Provider`, which declares `private Ns.foo`, joins: M compiles. `pr_leave`: of
+# two such providers, `Foreign.Other` leaves: M compiles. Twins: a provider already reached gains a public declaration.
+pr_k() { { echo module; for m in "$@"; do echo "import all Foreign.$m"; done; echo 'public def k0 : Nat := 0'; } > T/K.lean; }
+pr_files() {
+  uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[lean_lib]]' 'name = "T"' \
+    '[[lean_lib]]' 'name = "Foreign"' 'globs = ["Foreign.+"]'
+  uf_w Foreign/Provider.lean 'module' 'namespace Ns' 'private def foo : Nat := 5' 'end Ns'
+  uf_w Foreign/Other.lean 'module' 'namespace Ns' 'private def foo : Nat := 7' 'end Ns'
+  uf_w Foreign/Zed.lean 'module' 'namespace Ns' 'private def zed : Nat := 9' 'end Ns'
+  uf_w Foreign/Plain.lean 'module' 'public def plainThing : Nat := 1'
+  uf_w T/M.lean 'module' 'import all T.K' 'def v : Nat := by first | exact Ns.foo | exact 0' '#reduce v'
+  uf_w T.lean 'module' 'import T.M'
+  pr_k "$@"
+}
+pr_join_s0() { pr_files Plain; }
+pr_join_s1() { pr_k Plain Provider; }
+pr_join_check() { uf_expect T.M compile question '^modules( |$)'; }
+pr_join_obs=T.M
+pr_join_twin_s0() { pr_files Plain Zed; }
+pr_join_twin_s1() { uf_w Foreign/Zed.lean 'module' 'namespace Ns' 'private def zed : Nat := 9' 'end Ns' 'public def zedPlus : Nat := 1'; }
+pr_join_twin_check() { uf_expect T.M keep; }
+pr_leave_s0() { pr_files Other Provider; }
+pr_leave_s1() { pr_k Provider; }
+pr_leave_check() { uf_expect T.M compile question; }
+pr_leave_obs=T.M
+pr_leave_twin_s0() { pr_files Other Provider; }
+pr_leave_twin_s1() { uf_w Foreign/Other.lean 'module' 'namespace Ns' 'private def foo : Nat := 7' 'end Ns' 'public def otherPlus : Nat := 1'; }
+pr_leave_twin_check() { uf_expect T.M keep; }
+
 # Reorder only. `ro_order`: `P` and `Q` each declare an instance of `MyC Nat` at one priority, so the one loaded last
 # wins, and they swap: B compiles and reduces to the other value. `ro_none`: two modules with no entry a recorded query
 # matches swap: kept.
@@ -557,8 +609,8 @@ ro_none_s0() { ro_files; }
 ro_none_s1() { tie_x P Q E2 E1; }
 ro_none_check() { uf_keep_bc; }
 
-## The five rows of C1's fork-comment table: Environment.lean:162 is `jr_csimp` and `lk_uhint`, Environment.lean:1747
-## is `ic_attr_red`; the other three follow.
+## The fork's comments that relied on the closure check: Environment.lean:162 is `jr_csimp` and `lk_uhint`,
+## Environment.lean:1747 is `ic_attr_red`; the other three follow.
 
 # Environment.lean:3083 (an impure import callback): `E` registers an environment extension (registered outside the
 # toolchain, so its import callback is not pure) and B prints its imported state; J joins with an entry of it. Twin: J
@@ -807,6 +859,7 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
   mm_assert mm_assert_twin idx_shift idx_shift_twin ns_join ns_join_twin ro_order ro_none
+  mu_lean_join mu_lean_join_twin pr_join pr_join_twin pr_leave pr_leave_twin
   fk_impure fk_impure_twin fk_replay fk_replay_twin fk_ns_vis fk_ns_vis_twin
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
