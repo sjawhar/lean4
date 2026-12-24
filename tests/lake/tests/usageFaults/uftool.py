@@ -179,6 +179,43 @@ def cmd_mask_identity(src, identity, dst):
     print(f"{src}: identity at offset {at} zeroed")
 
 
+def cmd_misses(path):
+    """`misses=N of M records`, then each record of rule `selfCheckMiss` (a compile whose recorded answers its closure's
+    records do not give)."""
+    records = read_decisions(path)
+    if not records:
+        unknown(f"{path} holds no decision record")
+    misses = [r for r in records if r.get("rule") == "selfCheckMiss"]
+    print(f"misses={len(misses)} of {len(records)} records" + "".join(
+        f"; {r.get('module')}: {r.get('question')} recorded {r.get('old')}, computed {r.get('new')}" for r in misses))
+
+
+def cmd_selector_locals(dump, name):
+    """Checks the local answers (C1 R4) of the `const NAME` questions in a trace as `qtrace.lean` prints it (one line per
+    command and question it asked: index, question, local answer): the first command that asked through `publicConst`
+    saw none, a later one saw the declaration's public view, and one that asked through `privateConst` (the default,
+    which the rendering leaves out) saw its private view, another digest."""
+    try:
+        lines = [l.split("\t") for l in open(dump, encoding="utf-8").read().splitlines() if l.strip()]
+    except OSError as e:
+        unknown(f"cannot read {dump}: {e}")
+    asks = [(int(i), q, a) for i, q, a in lines if q.split(" ")[:2] == ["const", name]]
+    if not asks:
+        unknown(f"{dump}: no command asked a const {name} question among its {len(lines)} lines")
+    public = sorted((i, a) for i, q, a in asks if q.endswith(" @publicConst"))
+    private = sorted((i, a) for i, q, a in asks if " @" not in q)
+    if len(public) < 2 or not private:
+        unknown(f"{dump}: const {name} asked through publicConst by {len(public)} commands and through "
+                f"privateConst by {len(private)}; the case needs two and one: {asks}")
+    first, last = public[0], public[-1]
+    between = [p for p in private if first[0] < p[0] < last[0]]
+    ok = first[1] == "absent" and last[1] != "absent" and between and all(
+        a not in ("absent", last[1]) for _, a in between)
+    print(f"publicConst {public}, privateConst {private}")
+    if not ok:
+        sys.exit(1)
+
+
 def main(argv):
     cmds = {
         "decisions": (cmd_decisions, 1),
@@ -189,6 +226,8 @@ def main(argv):
         "trunc-trace": (cmd_trunc_trace, 2),
         "edit-contrib": (cmd_edit_contrib, 4),
         "mask-identity": (cmd_mask_identity, 3),
+        "misses": (cmd_misses, 1),
+        "selector-locals": (cmd_selector_locals, 2),
     }
     if len(argv) < 2 or argv[1] not in cmds or len(argv) - 2 != cmds[argv[1]][1]:
         unknown(f"usage: uftool.py {'|'.join(cmds)} ARGS (got {argv[1:]})")

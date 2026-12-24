@@ -110,6 +110,34 @@ uf_plant_saved() {
 # A build-tree file the case planted: left out of the comparison with the clean build, whose copy is the real one.
 uf_planted() { echo ".lake/build/$1" >> "$UF_OUT.planted"; }
 
+# uf_expect_saved same | differs PATH: the build-tree file `.lake/build/PATH` has the bytes `uf_save` copied, or other
+# bytes. A case states its premise with it, such as "the change leaves the exported `.olean` alone", so that a fixture
+# whose change reaches other parts than the case claims fails instead of testing something else.
+uf_expect_saved() {
+  local want=$1 p=$2 got
+  if [ ! -e "$UF_OUT.saved/$p" ] || [ ! -e ".lake/build/$p" ]; then
+    uf_fail "fixture: $p is $want since state 0: UNKNOWN, no saved copy or no current file"
+    return
+  fi
+  if cmp -s "$UF_OUT.saved/$p" ".lake/build/$p"; then got=same; else got=differs; fi
+  if [ $got = "$want" ]; then echo "PREMISE ok: $p $got since state 0"
+  else uf_fail "fixture: $p $got since state 0; the case needs it $want"; fi
+}
+
+# uf_selector_locals MODULE NAME: in MODULE's `.qtrace` (decoded by `qtrace.lean` with the toolchain's own codec), the
+# commands that asked a `const NAME` question got the local answer (C1 R4) of the selector each asked through: the first
+# `publicConst` asker saw no local declaration, a later one saw the declaration's public view, and a `privateConst`
+# asker saw its private view, a digest other than the public view's.
+uf_selector_locals() {
+  local m=$1 out
+  if out=$("$LAKE" env lean --run "$uf_here/qtrace.lean" ".lake/build/lib/lean/${m//./\/}.qtrace" > "$UF_OUT.qtrace.txt" 2>&1 &&
+      uf_tool selector-locals "$UF_OUT.qtrace.txt" "$2"); then
+    echo "EXPECT ok: $m's local answers for $2: $out"
+  else
+    uf_fail "EXPECT $m's local answers for $2 follow each command's selector: $out $(tail -n 3 "$UF_OUT.qtrace.txt")"
+  fi
+}
+
 # uf_edit_contrib MODPATH NAME NEW: changes a name of an answer section of `.lake/build/lib/lean/MODPATH.qcontrib`,
 # keeping its output binding.
 uf_edit_contrib() {
@@ -279,6 +307,18 @@ run_case() {
   if ! diff -u "$UF_OUT.clean.obs" "$UF_OUT.obs"; then
     uf_fail "the final build's outcome or messages (above as +++) differ from the clean build's (---)"
   fi
+  # The self-check (D8) of every compile of every build: a recorded answer that the closure's records do not give is a
+  # fault of the writer or the answerer, whatever the verdicts, so a case with a `selfCheckMiss` record fails.
+  local dec misses
+  for dec in "$UF_OUT".*.dec; do
+    [ -e "$dec" ] || continue
+    if misses=$(uf_tool misses "$dec"); then
+      if [[ $misses == "misses=0 "* ]]; then echo "SELFCHECK ${dec##*/}: $misses"
+      else uf_fail "self-check misses in ${dec##*/}: $misses"; fi
+    else
+      echo "SELFCHECK ${dec##*/}: $misses"
+    fi
+  done
   # Every output the final build left must be the clean build's. An output only the final tree holds is no keep (a
   # deleted or shadowed module's leftover, which no build reads); one only the clean tree holds is a part the final
   # build did not make, so it fails when both builds succeed.

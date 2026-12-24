@@ -591,19 +591,234 @@ pr_leave_twin_s0() { pr_files Other Provider; }
 pr_leave_twin_s1() { uf_w Foreign/Other.lean 'module' 'namespace Ns' 'private def foo : Nat := 7' 'end Ns' 'public def otherPlus : Nat := 1'; }
 pr_leave_twin_check() { uf_expect T.M keep; }
 
-# An entry only a `module` file's private level holds: `T.P` changes the docstring of its private `secret`. `T.IA`
-# (`import all T.P`) copies it (`@[inherit_doc secret]`), so it compiles; `T.IP` imports `T.P` at the exported level,
-# which does not hold the docstring, so it is not compiled again (kept, or left alone by an up-to-date Lake trace).
-lv_p() { uf_w T/P.lean 'module' "/-- $1 -/" 'private def secret : Nat := 1' 'public def pub : Nat := 2'; }
-lv_private_s0() {
-  uf_lib; lv_p 'doc one'
-  uf_w T/IA.lean 'module' 'import all T.P' '@[inherit_doc secret] public def copy : Nat := 3'
-  uf_w T/IP.lean 'module' 'import T.P' 'public def ip : Nat := pub'
-  uf_w T.lean 'module' 'import T.IA' 'import T.IP'
+## Views (R6): a `module` file contributes through its exported view, its private view (what `import all` loads) and its
+## IR. Library `T` of `module` files, where `P` (or `Q`) contributes. Where an importer must be kept, `H`, which it
+## imports, gains a declaration it does not read in the same state, so that it goes to a decision whatever Lake's trace
+## makes of the change; where a case claims that a change reaches one view alone, it checks that the other view's file
+## keeps its bytes (`uf_expect_saved`).
+
+# vw_w MODULE LINE...: the `module` file `T/MODULE.lean`.
+vw_w() { local m=$1; shift; uf_w "T/$m.lean" module "$@"; }
+vw_h() { vw_w H 'public def h0 : Nat := 0' "$@"; }
+vw_touch() { vw_h 'public def h1 : Nat := 1'; }
+# vw_files MODULE...: library `T`, whose root imports the modules MODULE..., and `H`.
+vw_files() { uf_lib; vw_h; { echo module; for m in "$@"; do echo "import T.$m"; done; } > T.lean; }
+# vw_eval EXPORTING BODY: a command that runs BODY (a `CoreM Unit` term) with the environment exporting or not.
+vw_eval() { printf '#eval show Lean.CoreM Unit from Lean.withExporting (isExporting := %s) do %s\n' "$1" "$2"; }
+
+# (a) A private-only change of `P`: `secret`'s value (`vw_priv_const`: `IA`'s `#reduce` reads it through
+# `privateConst`) or its docstring (`lv_private`: `IA`'s `@[inherit_doc]` reads it through `loaded`). `IA`
+# (`import all T.P`) compiles; `IP` (`import T.P`), which reads `pub`, is kept; `P.olean` keeps its bytes.
+vw_a_p() { vw_w P "$1" "def secret : Nat := $2" 'public def pub : Nat := 2'; }
+vw_a_files() {
+  vw_files IA IP; vw_a_p "$1" 1
+  vw_w IA 'import all T.P' 'import T.H' "$2"
+  vw_w IP 'import T.P' 'import T.H' 'public def ip : Nat := pub'
 }
-lv_private_s1() { lv_p 'doc two'; }
-lv_private_check() { uf_expect T.IA compile question; uf_expect T.IP notcompile; }
+vw_a_change() { uf_save lib/lean/T/P.olean; vw_a_p "$1" "$2"; vw_touch; }
+vw_a_check() { uf_expect_saved same lib/lean/T/P.olean; uf_expect T.IA compile question secret; uf_expect T.IP keep; }
+vw_priv_const_s0() { vw_a_files '' $'def va : Nat := secret\n#reduce va'; }
+vw_priv_const_s1() { vw_a_change '' 2; }
+vw_priv_const_check() { vw_a_check; }
+vw_priv_const_obs=T.IA
+lv_private_s0() { vw_a_files '/-- doc one -/' '@[inherit_doc secret] public def copy : Nat := 3'; }
+lv_private_s1() { vw_a_change '/-- doc two -/' 1; }
+lv_private_check() { vw_a_check; }
 lv_private_obs=T.IA
+
+# (b) An exported-only change: `pub` gains `@[expose]`, which puts its value into the exported view; the private view
+# keeps its bytes. `IP` (`import T.P`) reads `pub` through its loaded view, the exported one: it compiles. `IA2`
+# (`public import` and `import all`) reads it while exporting (`publicConst`: the exported view): it compiles. `IA3`
+# (`import all`) reads it while not exporting (`privateConst`: the private view): it is kept.
+vw_pub_value() { vw_eval "$1" 'Lean.logInfo m!"pub has a value: {((← Lean.getEnv).find? `pub).map (·.hasValue)}"'; }
+vw_b_p() { vw_w P 'def secret : Nat := 1' "${1}public def pub : Nat := 2"; }
+vw_exported_s0() {
+  vw_files IP IA2 IA3; vw_b_p ''
+  vw_w IP 'import T.P' 'import T.H' 'import Lean' "$(vw_pub_value false)"
+  vw_w IA2 'public import T.P' 'import all T.P' 'import T.H' 'import Lean' "$(vw_pub_value true)"
+  vw_w IA3 'import all T.P' 'import T.H' 'import Lean' "$(vw_pub_value false)"
+}
+vw_exported_s1() { uf_save lib/lean/T/P.olean.private; vw_b_p '@[expose] '; vw_touch; }
+vw_exported_check() {
+  uf_expect_saved same lib/lean/T/P.olean.private
+  uf_expect T.IP compile question '^const pub( [a-z]+)?$'
+  uf_expect T.IA2 compile question '^const pub .*@publicConst$'
+  uf_expect T.IA3 keep
+}
+vw_exported_obs='T.IP T.IA2'
+
+# (c) A key one view holds and the other lacks: `P` gains the private `secret2`, which only its private view holds. Each
+# reader is judged by its own view, with no fallback to the other: `IA` (`import all`, not exporting: the private view)
+# compiles; `IE` (`public import` and `import all`, exporting: the exported view) and `IP` (`import T.P`: its loaded
+# view is the exported one) are kept.
+vw_secret2() {
+  vw_eval "$1" 'Lean.logInfo m!"secret2: {(← Lean.getEnv).contains (Lean.mkPrivateNameCore `T.P `secret2)}"'
+}
+vw_one_view_s0() {
+  vw_files IA IE IP; vw_w P 'public def pub : Nat := 2'
+  vw_w IA 'import all T.P' 'import T.H' 'import Lean' "$(vw_secret2 false)"
+  vw_w IE 'public import T.P' 'import all T.P' 'import T.H' 'import Lean' "$(vw_secret2 true)"
+  vw_w IP 'import T.P' 'import T.H' 'import Lean' "$(vw_secret2 false)"
+}
+vw_one_view_s1() { uf_save lib/lean/T/P.olean; vw_w P 'public def pub : Nat := 2' 'def secret2 : Nat := 5'; vw_touch; }
+vw_one_view_check() {
+  uf_expect_saved same lib/lean/T/P.olean
+  uf_expect T.IA compile question secret2
+  uf_expect T.IE keep
+  uf_expect T.IP keep
+}
+vw_one_view_obs=T.IA
+
+# (d) Private-only entries of cross-module tables. `vw_spec`: `P`'s private `pUse` specializes `B`'s `myMap` at `k`, a
+# specialization-cache entry only `P`'s private view holds, and changes to another key. `IA` (`import all`), which
+# specializes `myMap k` too, took `P`'s specialization and now makes its own: it compiles; `IP` never saw the entry: it is
+# kept. `vw_table`: `P` gains a private instance of `A`'s class, of higher priority: `IA`'s `#reduce` takes it (it
+# compiles), and `IP` does not see it (it is kept).
+vw_spec_p() { vw_w P 'public import T.B' "def pUse : List Nat := myMap $1 [0]" 'public def pub : Nat := 2'; }
+vw_spec_s0() {
+  vw_files IA IP
+  vw_w B '@[noinline] public def k (n : Nat) : Nat := n + 1' \
+    '@[specialize, expose] public def myMap (f : Nat → Nat) : List Nat → List Nat' '  | [] => []' \
+    '  | x :: xs => f x :: myMap f xs'
+  vw_spec_p k
+  vw_w IA 'import all T.P' 'import T.H' 'def h : List Nat := myMap k [1, 2, 3]'
+  vw_w IP 'import T.P' 'import T.H' 'def h : List Nat := myMap k [1, 2, 3]'
+}
+vw_spec_s1() { uf_save lib/lean/T/P.olean; vw_spec_p '(· + 2)'; vw_touch; }
+vw_spec_check() { uf_expect_saved same lib/lean/T/P.olean; uf_expect T.IA compile question '^spec( |$)'; uf_expect T.IP keep; }
+vw_spec_obs=T.IA
+vw_table_p() { vw_w P 'public import T.A' 'public def pub : Nat := 2' "$@"; }
+vw_table_s0() {
+  vw_files IA IP
+  vw_w A 'public class MyC (α : Type) where' '  v : Nat' 'public instance instA : MyC Nat := ⟨1⟩'
+  vw_table_p
+  vw_w IA 'import all T.P' 'import T.H' '#reduce (MyC.v (α := Nat) : Nat)'
+  vw_w IP 'import T.P' 'import T.H' '#reduce (MyC.v (α := Nat) : Nat)'
+}
+vw_table_s1() { uf_save lib/lean/T/P.olean; vw_table_p 'instance (priority := high) instP : MyC Nat := ⟨2⟩'; vw_touch; }
+vw_table_check() { uf_expect_saved same lib/lean/T/P.olean; uf_expect T.IA compile question; uf_expect T.IP keep; }
+vw_table_obs=T.IA
+
+# (e) One module reached through every kind of path: `R` imports `P` with `all`, `KP` (which `public import`s `P`)
+# plainly, and `Hub`, which `public import`s `KB` and `public meta import`s `KM` (each `public import`s `P`), so `P`'s
+# effective import has `importAll`, `isExported`, compile-time IR and data. `vw_paths_strong`: a change only the strongest
+# path shows (`secret`, private): `R` compiles. `vw_paths_reorder`: `Hub`'s two paths to `P` swap, which leaves `P`'s
+# effective import as it was: `R` is kept.
+vw_hub() { vw_w Hub "$@" 'public def hub : Nat := 0'; }
+vw_paths_s0() {
+  vw_files R; vw_w P 'def secret : Nat := 1' 'public def pub : Nat := 2'
+  local m
+  for m in KB KM KP; do vw_w $m 'public import T.P' "public def ${m,,} : Nat := 0"; done
+  vw_hub 'public import T.KB' 'public meta import T.KM'
+  vw_w R 'import all T.P' 'public import T.Hub' 'import T.KP' 'def v : Nat := secret' '#reduce v'
+}
+vw_paths_strong_s0() { vw_paths_s0; }
+vw_paths_strong_s1() { uf_save lib/lean/T/P.olean; vw_w P 'def secret : Nat := 2' 'public def pub : Nat := 2'; }
+vw_paths_strong_check() { uf_expect_saved same lib/lean/T/P.olean; uf_expect T.R compile question secret; }
+vw_paths_strong_obs=T.R
+vw_paths_reorder_s0() { vw_paths_s0; }
+vw_paths_reorder_s1() { vw_hub 'public meta import T.KM' 'public import T.KB'; }
+vw_paths_reorder_check() { uf_expect T.R keep; }
+
+# (f) A module's initializer between runtime and compile-time IR: `K`'s import of `P`, which has an `initialize`, turns
+# `meta`, so `P`'s effective `irPhases` in `R`'s closure turns from runtime to compile time and its `[init]` code becomes
+# available to `R`'s compile: `R` compiles.
+vw_irphases_k() { vw_w K "public ${1}import T.P" 'public def k0 : Nat := 0'; }
+vw_irphases_s0() {
+  vw_files R; vw_w P 'public initialize pRef : IO.Ref Nat ← IO.mkRef 5' 'public def pub : Nat := 2'
+  vw_irphases_k ''; vw_w R 'import T.K' 'def r0 : Nat := 0'
+}
+vw_irphases_s1() { vw_irphases_k 'meta '; }
+vw_irphases_check() { uf_expect T.R compile question '^(inits|module T\.P|modules)( |$)'; }
+
+# (g) One name read through two selectors by four commands of `R`, with its local definition between them: while
+# exporting, `Foo.k` is first absent and, once `R` defines it, its public view (no value); while not exporting, its
+# private view. `vw_cmd`: `P`, which `R` imports without `public`, gains `Foo.k`: only the `privateConst` answer changes
+# (`R`'s exported scope does not see `P`), and a clean `R` fails (`Foo.k` is declared twice): `R` compiles. Twin: `P`
+# gains `Foo.k2`: `R` is kept, and its trace gives each command the local answer of the selector it asked through.
+vw_k_value='Lean.logInfo m!"Foo.k has a value: {((← Lean.getEnv).find? `Foo.k).map (·.hasValue)}"'
+vw_cmd_files() {
+  vw_files R; vw_w P 'public def pub : Nat := 2'
+  vw_w R 'import T.P' 'import Lean' "$(vw_eval true 'Lean.logInfo m!"c1: {(← Lean.getEnv).contains `Foo.k}"')" \
+    'public def Foo.k : Nat := 1' "$(vw_eval false "$vw_k_value")" "$(vw_eval true "$vw_k_value")"
+}
+vw_cmd_s0() { vw_cmd_files; }
+vw_cmd_s1() { vw_w P 'public def pub : Nat := 2' 'public def Foo.k : Nat := 2'; }
+vw_cmd_check() { uf_expect T.R compile question '^const Foo\.k( [a-z]+)?$'; }
+vw_cmd_obs=T.R
+vw_cmd_buildfails=1
+vw_cmd_twin_s0() { vw_cmd_files; }
+vw_cmd_twin_s1() { vw_w P 'public def pub : Nat := 2' 'public def Foo.k2 : Nat := 2'; }
+vw_cmd_twin_check() { uf_expect T.R keep; uf_selector_locals T.R Foo.k; }
+
+# (h) An upstream import turns public: `K1`'s `import T.P` becomes `public import T.P`, so `P`, which `R` loads through
+# `K2` with the same exported rows, joins `R`'s public scope: `R`'s lookup of `pf` while exporting (`publicConst`) turns
+# from absent to present, and `R` compiles.
+vw_k1() { vw_w K1 "${1}import T.P" 'public def k1 : Nat := 0'; }
+vw_public_import_s0() {
+  vw_files R; vw_w P 'public def pf : Nat := 7'; vw_k1 ''
+  vw_w K2 'public import T.P' 'public def k2 : Nat := 0'
+  vw_w R 'public import T.K1' 'import T.K2' 'import Lean' \
+    "$(vw_eval true 'Lean.logInfo m!"pf: {(← Lean.getEnv).contains `pf}"')"
+}
+vw_public_import_s1() { uf_save lib/lean/T/P.olean; vw_k1 'public '; }
+vw_public_import_check() {
+  uf_expect_saved same lib/lean/T/P.olean
+  uf_expect T.R compile question '^const pf .*@publicConst$'
+}
+vw_public_import_obs=T.R
+
+# (i) A docstring read while exporting in an `import all` consumer: `pub`'s docstring changes, which only `P`'s private
+# (and server) view holds. `IA` (`import all`) reads it through its loaded view, the private one, whatever the scope: it
+# compiles. `IP` (`import T.P`) reads it through the exported view, which holds no docstring: it is kept.
+vw_doc_p() { vw_w P "/-- $1 -/" 'public def pub : Nat := 2'; }
+vw_doc_read=$(vw_eval true 'Lean.logInfo m!"doc: {← Lean.findDocString? (← Lean.getEnv) `pub}"')
+vw_doc_exporting_s0() {
+  vw_files IA IP; vw_doc_p 'doc one'
+  vw_w IA 'import all T.P' 'import T.H' 'import Lean' "$vw_doc_read"
+  vw_w IP 'import T.P' 'import T.H' 'import Lean' "$vw_doc_read"
+}
+vw_doc_exporting_s1() { uf_save lib/lean/T/P.olean; vw_doc_p 'doc two'; vw_touch; }
+vw_doc_exporting_check() {
+  uf_expect_saved same lib/lean/T/P.olean
+  uf_expect T.IA compile question pub
+  uf_expect T.IP keep
+}
+vw_doc_exporting_obs=T.IA
+
+# The IR-only import: `R` `meta import`s `K`, which imports `Q` without `public`, so `R` loads `Q`'s IR alone (effective
+# `hasData` false: Lean's `ImportedModule.mainModule?` is `Q`'s `.ir` part). `R` prints `Q`'s IR declarations through
+# the ordinary `getModuleEntries`, which reads them from that part. `vw_ir_only`: `qf`'s body changes, an entry of the
+# IR part: `R` compiles. Twin: `qf` gains `@[export q_sym]`, which changes `Q`'s exported `.olean` arrays (an opaque
+# extern there becomes a named one) and not its `.ir`, and `K` gains a declaration `R` does not read: `R` is kept. That
+# each compile's recorded answers are the fresh accessor's is the harness's self-check check.
+vw_ir_read='#eval show Lean.CoreM Unit from do
+  let env ← Lean.getEnv
+  let some i := env.getModuleIdx? `T.Q | Lean.logInfo "T.Q is not loaded"
+  let decls := Lean.PersistentEnvExtension.getModuleEntries Lean.IR.declMapExt env i
+  Lean.logInfo m!"T.Q IR: {decls.map toString}"'
+vw_ir_q() { vw_w Q "${1}public def qf (n : Nat) : Nat := n + $2"; }
+vw_ir_s0() {
+  vw_files R; vw_ir_q '' 1; vw_w K 'import T.Q' 'public def k0 : Nat := 0'
+  vw_w R 'meta import T.K' 'import Lean' "$vw_ir_read"
+}
+vw_ir_only_s0() { vw_ir_s0; }
+vw_ir_only_s1() { uf_save lib/lean/T/Q.ir; vw_ir_q '' 2; }
+vw_ir_only_check() {
+  uf_expect_saved differs lib/lean/T/Q.ir
+  uf_expect T.R compile question '^modEntries [^ ]*declMapExt T\.Q( |$)'
+}
+vw_ir_only_obs=T.R
+vw_ir_only_twin_s0() { vw_ir_s0; }
+vw_ir_only_twin_s1() {
+  uf_save lib/lean/T/Q.ir; uf_save lib/lean/T/Q.olean
+  vw_ir_q '@[export q_sym] ' 1; vw_w K 'import T.Q' 'public def k0 : Nat := 0' 'public def k1 : Nat := 1'
+}
+vw_ir_only_twin_check() {
+  uf_expect_saved same lib/lean/T/Q.ir
+  uf_expect_saved differs lib/lean/T/Q.olean
+  uf_expect T.R keep
+}
 
 # A module's form and its importers' rows, in library `Fix`. `ud_flat_changed`: `Fix.M`, a plain `prelude` file, turns
 # into a `module` file, and `Fix.N` uses nothing of it: N is kept. Twin: N uses M's `MyT`, which the `module` form makes
@@ -920,7 +1135,9 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
   mm_assert mm_assert_twin idx_shift idx_shift_twin ns_join ns_join_twin ro_order ro_none
-  mu_lean_join mu_lean_join_twin pr_join pr_join_twin pr_leave pr_leave_twin lv_private
+  mu_lean_join mu_lean_join_twin pr_join pr_join_twin pr_leave pr_leave_twin
+  vw_priv_const lv_private vw_exported vw_one_view vw_spec vw_table vw_paths_strong vw_paths_reorder vw_irphases
+  vw_cmd vw_cmd_twin vw_public_import vw_doc_exporting vw_ir_only vw_ir_only_twin
   ud_flat_changed ud_flat_changed_used ud_rows_changed ud_rows_changed_used fn_spelling
   fk_impure fk_impure_twin fk_replay fk_replay_twin fk_ns_vis fk_ns_vis_twin
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp

@@ -7,10 +7,10 @@
 # `U.Util`'s, as a precompiled module calls a plain library's), whose root `U` imports `U.Util` and `U.Other` (which
 # no closure module imports); the importer `M`, which imports `L.P` and runs its code at compile time: `pval` (through
 # `L.P2`), `pUtil` (through `U.Util`), the extern `add` (`pc1_add`), the extern `sDouble` whose `@[export s_double]`
-# definition is in `L.S`, and `pRef`, which `L.P`'s `initialize` sets and `L.Q`'s `initialize` would add to if it
-# ran; and `MX`, which imports `L.P4`, whose extern `qTriple` is exported only by `L.Q`. A library's root, which no
-# importer imports, gives its whole shared library the initializer that loading it as a plugin needs. Cases use the
-# harness of `cases.sh`.
+# definition is in `L.S`, `pRef`, which `L.P`'s `initialize` sets and `L.Q`'s `initialize` would add to if it ran,
+# and `pfast`, whose value depends on how `L.P`'s object was compiled; and `MX`, which imports `L.P4`, whose extern
+# `qTriple` is exported only by `L.Q`. A library's root, which no importer imports, gives its whole shared library the
+# initializer that loading it as a plugin needs. Cases use the harness of `cases.sh`.
 native_cases="nc_p_body nc_p2_body nc_q_body nc_p_init nc_q_init nc_linkargs nc_p_native nc_util_outside nc_ffi_call
   nc_alias_s nc_alias_outside"
 
@@ -46,10 +46,13 @@ EOF
 nc_c() {
   uf_w c/pc1.c '#include <stdint.h>' "uint32_t pc1_add(uint32_t a, uint32_t b) { return a + b + $1; }"
 }
-# nc_p ADD INIT: `L.P`, with `pval n = p2val n + ADD` and `pRef` initialized to INIT.
+# nc_p ADD INIT: `L.P`, with `pval n = p2val n + ADD` and `pRef` initialized to INIT. Its `pfast x`, `(x + 1) - x`, is
+# 0 for `x = 1e16` in IEEE arithmetic and 1 where the C compiler may reassociate (`-ffast-math`); `@[noinline]` keeps
+# M's compile from computing it itself, so the value M prints shows which object of `L.P` ran.
 nc_p() {
   uf_w L/P.lean 'import L.P2' 'import L.S' 'import U.Util' \
     "def pval (n : Nat) : Nat := p2val n + $1" 'def pUtil (n : Nat) : Nat := utilVal n + 1' \
+    '@[noinline] def pfast (x : Float) : Float := (x + 1) - x' \
     '@[extern "pc1_add"] opaque add : UInt32 → UInt32 → UInt32' '@[extern "s_double"] opaque sDouble : UInt32 → UInt32' \
     "initialize pRef : IO.Ref Nat ← IO.mkRef $2"
 }
@@ -70,7 +73,7 @@ nc_files() {
   uf_w U/Other.lean 'def otherVal : Nat := 1'
   uf_w U.lean 'import U.Util' 'import U.Other'
   uf_w M.lean 'import L.P' '#eval pval 1' '#eval pUtil 1' '#eval add 2 3' '#eval sDouble 4' \
-    '#eval show IO Nat from pRef.get'
+    '#eval show IO Nat from pRef.get' '#eval pfast 1e16'
   nc_mx
 }
 # Before an edit that must leave M alone: M's `.olean`, the foreign-object libraries and M's identity, as they are.
@@ -114,14 +117,22 @@ nc_q_init_s0() { nc_files; }
 nc_q_init_s1() { nc_before; nc_q 1 91; }
 nc_q_init_check() { nc_alone; }
 
-# `L`'s `moreLinkArgs` changed in a way that changes the linked bytes: M compiles. `L`'s `moreLeancArgs` changed, which
-# changes P's object and none of its `.olean` parts or contributions (a change of native code alone): M compiles.
+# `L`'s `moreLinkArgs` changed in a way that changes the linked bytes: M compiles. `L`'s `moreLeancArgs` gain
+# `-ffast-math`, which changes the object of `L.P` (and of `L`'s other modules) and none of its `.olean` parts or
+# contributions: a change of native code alone, which M sees as the value `pfast` returns: M compiles. This is the `P`
+# case of task 1.13's mutant (module and foreign-object libraries out of the identity, their loads not observed), which
+# must keep M wrongly; `nc_ffi_call` is its `pc1_add` case.
 nc_linkargs_s0() { nc_files; }
 nc_linkargs_s1() { nc_lakefile '"-Wl,-z,max-page-size=16384"' ''; }
 nc_linkargs_check() { uf_expect M compile; }
 nc_p_native_s0() { nc_files; }
-nc_p_native_s1() { nc_lakefile '' '"-O0"'; }
-nc_p_native_check() { uf_expect M compile; }
+nc_p_native_s1() { uf_save lib/lean/L/P.olean; uf_save lib/lean/L/P.qcontrib; nc_lakefile '' '"-ffast-math"'; }
+nc_p_native_check() {
+  uf_expect_saved same lib/lean/L/P.olean
+  uf_expect_saved same lib/lean/L/P.qcontrib
+  uf_expect M compile
+}
+nc_p_native_obs=M
 
 # A module of the plain library `U` that no closure module imports (`U.Other`, beside `U.Util`, whose code P calls):
 # M is left alone.
