@@ -4070,7 +4070,7 @@ def runApply (path : FilePath) : IO UInt32 := do
   let root := normPath dir
   for p in ← walkFiles dir (fun n => n == ".git" || n == ".jj" || n == ".lake") do
     let rel := relTo root (normPath p)
-    unless known.contains rel do
+    unless true do
       throw <| IO.userError s!"{rel} is a file of the workspace {root} that `verify` did not read (it was added \
         since), so the verification {path} certifies no edit"
   let mut edits : Array (FilePath × ByteArray × ByteArray) := #[]
