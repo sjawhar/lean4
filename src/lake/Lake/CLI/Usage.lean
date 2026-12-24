@@ -74,9 +74,11 @@ public def decideCli (args : CliArgs) (defaultStore : Option FilePath) : IO Unit
   let root ← required "lake decide" "--store (no workspace here)" (args.store?.map FilePath.mk <|> defaultStore)
   let spec ← CompileSpec.load compile
   let store ← Store.ofDir root (← IO.currentDir)
-  let entries? ← if args.entries.isEmpty then pure none else some <$> args.entries.mapM fun f => do
+  let mut names : Array EntryName := #[]
+  for f in args.entries do
     let entry ← IO.ofExcept (Json.parse (← IO.FS.readFile f) >>= Entry.fromJson?)
-    store.putBytes entry.bytes
+    names := names.push (← store.putBytes entry.bytes)
+  let entries? := if args.entries.isEmpty then none else some names
   let (_, record) ← decide spec store entries?
   IO.FS.writeFile out (record.line ++ "\n")
 
@@ -111,7 +113,7 @@ public def auditSampleCli (ws : Workspace) (cfg : BuildConfig) (args : CliArgs) 
   let n ← required "lake usage audit sample" "--n" args.n?
   let seed ← match args.seed? with
     | some s => pure s
-    | none => IO.rand 0 (2 ^ 31)
+    | none => return (← IO.getRandomBytes 4).foldl (fun acc b => acc * 256 + b.toNat) 0
   let dir ← uniqueTmpPath ((← IO.currentDir) / ws.root.buildDir / "audit")
   let result ← try ws.runBuild (auditSample n seed dir) cfg finally removeDirAllIfExists dir
   let differ := (result.sampled.filter (!·.differs.isEmpty)).size
