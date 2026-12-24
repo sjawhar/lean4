@@ -126,4 +126,17 @@ test_cmd usage_compiled "$WORK_DIR/index3.decisions.jsonl" Test.B question
 test_cmd_eq 1 markers '"B-eval-marker a=3"' "$WORK_DIR/index3.out"
 no_match_text "Built Test.X" "$WORK_DIR/index3.out"
 
+# 5. Repair: X's record in the tree is replaced by bytes its producer did not write (A's record). X's trace names its
+# record, so the next build finds the record changed and puts back the one the trace records, from the Lake cache; with
+# an edit of A that B does not use, B's decision then takes X's restored record and keeps B. Without the repair the
+# planted record would give B `binding`.
+rm -f "$T2/$OUT/X.qcontrib"
+cp "$T2/$OUT/A.qcontrib" "$T2/$OUT/X.qcontrib"
+printf 'def a := 2\ndef a2 := 1\n' > "$T2/Test/A.lean"
+build_r index2-repair "$T2"
+no_match_text "Built Test.X" "$WORK_DIR/index2-repair.out"
+test_cmd contrib_restored "$T2" Test.X
+test_cmd usage_kept "$WORK_DIR/index2-repair.decisions.jsonl" Test.B
+no_match_text "Built Test.B" "$WORK_DIR/index2-repair.out"
+
 rm -f produced.out
