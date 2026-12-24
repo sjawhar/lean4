@@ -57,6 +57,15 @@ keeps neither that module nor any importer of it.
    module the interpreter runs for would be marked although it reads nothing unrecorded. For a declaration with an
    `@[implemented_by]` target, the target is checked: a call compiles to it. Eliminators (auxiliary recursors), which
    compile to case splits, and natives are exempt.
+8. **Every public reader of the imports' data records.** The fields of the structures that carry the imports' data
+   (`dataStructures`: `Kernel.Environment`, `Environment`, `EnvironmentHeader`) are each classified (`fieldClasses`):
+   imported (the header's module lists, the regions), closed (a sealed value, or a type whose public readers record, as
+   `ImportedConsts`), or the compile's own. Every public declaration with code, in any shipped module, that reads an
+   imported field (its projection, a raw projection, an eliminator or a matcher), itself or through private and
+   auxiliary helpers, must apply a recorder itself or through what it calls (a native `lean_usage_note_…` or
+   `lean_usage_record_…`), be allowed for check 2 with its reason, or be allowed here (`check8Allowed`). A field with no
+   row fails, so a new field is classified when it is added. And every allowed reader whose reason says it records
+   ("records …") must apply a recorder.
 
 The shipped lists equal S and its symbols (the symbol stem, the boxed stem, and the export and extern names of each
 member), and every seed exists.
@@ -237,6 +246,21 @@ private def noRecordImpl (env : Environment) : Nat :=
 @[implemented_by noRecordImpl]
 opaque noRecordPublic : Environment → Nat
 
+/-- A public reader of an imported field with no record (check 8's planted failure). -/
+def plantedHeaderNames (h : EnvironmentHeader) : Array Name :=
+  (priv% Lean.Environment Lean.EnvironmentHeader.moduleNamesRaw) h
+/-- A private helper that reads an imported field, for `plantedHeaderViaHelper`. -/
+private def plantedHeaderHelper (h : EnvironmentHeader) : Nat :=
+  ((priv% Lean.Environment Lean.EnvironmentHeader.modulesRaw) h).size
+/-- A public reader of an imported field through a private helper, with no record (check 8's planted failure through a
+helper). -/
+def plantedHeaderViaHelper (h : EnvironmentHeader) : Nat := plantedHeaderHelper h
+/-- The read of `plantedHeaderNames` with its record (check 8's control). -/
+def plantedHeaderNamesRecorded (h : EnvironmentHeader) : Array Name :=
+  noteModuleList ((priv% Lean.Environment Lean.EnvironmentHeader.moduleNamesRaw) h)
+/-- An allowed reader whose reason says it records and whose code records nothing (check 8's planted false claim). -/
+def plantedClaimsRecord (h : EnvironmentHeader) : Nat := h.imports.size
+
 -- census:shared:begin (the scan copies this part into each subprocess)
 /-- The reason a helper that passes its module's toolchain mark is an allowed reader: it builds every function the
 registration's relaxed flags vouch for, reads its mark only to pass it, and is not inlined (`ToolchainMark`). -/
@@ -253,6 +277,7 @@ a defect to fix, not an entry here.
 -/
 def allowed : List (Name × String) := [
   -- recording readers
+  (`plantedClaimsRecord, "records noteModuleList (check 8's planted false claim: it records nothing)"),
   (`Lean.EnvironmentHeader.moduleData, "records noteUsageHeaders and noteFoundAll, Environment.lean:237-238"),
   (`Lean.ModuleData.entries, "records noteModuleEntries, Environment.lean:169-170"),
   (`Lean.Environment.allImportedConsts, "records noteFoundAll, Environment.lean:338-339"),
@@ -1152,6 +1177,182 @@ def stateInventory (env : Environment) (mods : Array Name) : Array String :=
       | none => acc
     else acc
 
+/-- The structures whose values carry the imports' data (check 8). Each of their fields is classified in
+`fieldClasses`; a field with no row fails the check, so a new field is classified when it is added. -/
+def dataStructures : List Name := [`Lean.Kernel.Environment, `Lean.Environment, `Lean.EnvironmentHeader]
+
+/-- How a field of a structure of `dataStructures` holds the imports' data (check 8). -/
+inductive FieldClass where
+  /-- The imports' data, with no seal of its own: a public reader of it must record its read. -/
+  | imported
+  /-- A value of a type whose public readers record what they read, or that is sealed (`ImportedConsts`, `ConstMap`,
+  `SealedData`, a structure of `dataStructures`): reaching the value reads nothing. -/
+  | closed
+  /-- The compile's own data, or a setting, which no import's change alters. -/
+  | own
+deriving BEq
+
+/-- Each field of the structures of `dataStructures`, with its class and why. -/
+def fieldClasses : List (Name × Name × FieldClass × String) := [
+  (`Lean.Kernel.Environment, `constants, .closed, "a ConstMap: its imported part is an ImportedConsts view, whose \
+    public readers record (ConstTrie.lean)"),
+  (`Lean.Kernel.Environment, `quotInit, .own, "set at import from whether the module's own header imports anything \
+    (importModules: `!imports.isEmpty`), or by the module's own init_quot"),
+  (`Lean.Kernel.Environment, `diagnostics, .own, "the kernel's counters of this compile"),
+  (`Lean.Kernel.Environment, `allImportedConstsRaw, .closed, "an ImportedConsts view, whose public readers record"),
+  (`Lean.Kernel.Environment, `importedExtraConsts, .closed, "an ImportedConsts view, whose public readers record"),
+  (`Lean.Kernel.Environment, `extensions, .closed, "raw extension states: sealed (holdsRawStates), so every reader is \
+    in S or allowed (checks 1 and 2)"),
+  (`Lean.Kernel.Environment, `irBaseExts, .closed, "raw extension states: sealed (holdsRawStates)"),
+  (`Lean.Kernel.Environment, `extGens, .own, "the generations of this branch's extensions"),
+  (`Lean.Kernel.Environment, `trackedGen, .own, "a counter of this branch's writes"),
+  (`Lean.Kernel.Environment, `header, .closed, "an EnvironmentHeader, whose fields are classified here"),
+  (`Lean.Environment, `base, .closed, "kernel environments (classified here) holding raw extension states: sealed \
+    (holdsRawStates)"),
+  (`Lean.Environment, `serverBaseExts, .closed, "raw extension states: sealed (holdsRawStates)"),
+  (`Lean.Environment, `checked, .closed, "a task of a kernel environment, whose fields are classified here"),
+  (`Lean.Environment, `asyncConstsMap, .own, "the declarations this compile elaborates asynchronously"),
+  (`Lean.Environment, `asyncCtx?, .own, "this compile's asynchronous branch"),
+  (`Lean.Environment, `importRealizationCtx?, .own, "the values this compile realizes for imported declarations; \
+    realizeConst replays what they add through replayConsts, which records (allowed above)"),
+  (`Lean.Environment, `localRealizationCtxMap, .own, "the realization contexts of the module's own declarations"),
+  (`Lean.Environment, `allRealizations, .own, "the constants this compile realized"),
+  (`Lean.Environment, `isExporting, .own, "a setting of the compile"),
+  (`Lean.Environment, `isRecordingDeps, .own, "a setting of the compile"),
+  (`Lean.Environment, `synthCacheRaw?, .own, "this compile's instance results, whose reads were recorded when \
+    computed"),
+  (`Lean.Environment, `declChangeLog, .own, "this compile's log of its own writes"),
+  (`Lean.Environment, `recordingConstGen, .own, "a counter of this compile"),
+  (`Lean.Environment, `constAddedGens, .own, "a counter of this compile per constant it added"),
+  (`Lean.Environment, `constGen, .own, "a counter of this compile"),
+  (`Lean.EnvironmentHeader, `trustLevel, .own, "a setting of the compile"),
+  (`Lean.EnvironmentHeader, `mainModule, .own, "the module's own name"),
+  (`Lean.EnvironmentHeader, `isModule, .own, "whether the module's own file is a module file"),
+  (`Lean.EnvironmentHeader, `imports, .own, "the module's own header: its direct imports"),
+  (`Lean.EnvironmentHeader, `regions, .imported, "a compacted region per imported module"),
+  (`Lean.EnvironmentHeader, `modulesRaw, .imported, "the closure's modules"),
+  (`Lean.EnvironmentHeader, `moduleNamesRaw, .imported, "the closure's module names"),
+  (`Lean.EnvironmentHeader, `moduleName2Idx, .imported, "the closure's positions by name"),
+  (`Lean.EnvironmentHeader, `importAllModulesRaw, .imported, "the closure's modules loaded with import all"),
+  (`Lean.EnvironmentHeader, `moduleDataSealed, .closed, "sealed (SealedData)")]
+
+/-- The natives whose call records a read (Lean's usage recorders, `src/library/usage_digest.cpp`): an extern name
+`lean_usage_note_…` or `lean_usage_record_…`. -/
+def isRecorderHook (env : Environment) (n : Name) : Bool :=
+  match getExternAttrData? env n with
+  | some d => d.entries.any fun e => match e with
+    | .standard _ f => f.startsWith "lean_usage_note" || f.startsWith "lean_usage_record"
+    | _ => false
+  | none => false
+
+/-- The value whose code runs for `n`: its `implemented_by` target's, if it has one. -/
+def codeOf? (env : Environment) (n : Name) : Option Expr := do
+  let t := (Compiler.getImplementedBy? env n).getD n
+  valueOf? (← env.find? t)
+
+/-- The fields of `dataStructures` that check 8 finds unclassified (`struct field`), and the rows of `fieldClasses`
+that name no field (`stale struct field`). -/
+def fieldClassGaps (env : Environment) : Array String := Id.run do
+  let mut out := #[]
+  for st in dataStructures do
+    unless isStructure env st do continue
+    let fields := getStructureFields env st
+    for f in fields do
+      unless fieldClasses.any fun (s, g, _, _) => s == st && g == f do out := out.push s!"{st} {f}"
+    for (s, g, _, _) in fieldClasses do
+      if s == st && !fields.contains g then out := out.push s!"stale {st} {g}"
+  return out
+
+/-- The projection functions of the imported fields (`fieldClasses`), and those fields as `(structure, index)`, which a
+raw projection (`Expr.proj`) names. -/
+def importedFieldForms (env : Environment) : NameSet × Array (Name × Nat) := Id.run do
+  let mut fns : NameSet := {}
+  let mut raws := #[]
+  for (st, f, c, _) in fieldClasses do
+    unless c == .imported && isStructure env st do continue
+    if let some p := getProjFnForField? env st f then fns := fns.insert p
+    if let some i := (getStructureFields env st).findIdx? (· == f) then raws := raws.push (st, i)
+  return (fns, raws)
+
+/-- Whether `v` reads an imported field itself: it names one of its projection functions, projects one raw, or takes a
+structure of `dataStructures` apart (an eliminator or a matcher); a field that `v` only copies into a new value of its
+structure is moved, not read (`readsOf`). -/
+def readsImportedField (env : Environment) (forms : NameSet × Array (Name × Nat)) (v : Expr) : Bool :=
+  let v := dropFieldCopies env v
+  let takesDataApart (c : Name) : Bool := match c with
+    | .str s _ => dataStructures.contains s && (isAuxRecursor env c || isRecCore env c)
+    | _ => false
+  v.getUsedConstants.any (fun c => forms.1.contains c || takesDataApart c ||
+      (Lean.Meta.isMatcherCore env c && ((env.find? c).bind valueOf?).any fun m => m.getUsedConstants.any takesDataApart)) ||
+    (v.find? fun e => match e with
+      | .proj t i _ => forms.2.contains (t, i)
+      | _ => false).isSome
+
+/-- Whether `n` is a helper check 8 follows into rather than reports: a private declaration, or an auxiliary one (a
+name component that starts with `_`, a matcher). -/
+def isHelper (env : Environment) (n : Name) : Bool :=
+  isPrivateName n || n.isInternal || Lean.Meta.isMatcherCore env n
+
+/-- The public declarations check 8 lets read an imported field without a record, each with why. -/
+def check8Allowed : List (Name × String) := [
+  (`Lean.Environment.freeRegions, "frees the imports' regions and returns IO Unit: no data reaches its caller, \
+    Environment.lean"),
+  (`Lean.Environment.setMainModule, "copies the header with another main module: every other field moves into the \
+    new header unread, Environment.lean")]
+
+/-- Whether `n`'s code applies a recorder (`isRecorderHook`), itself or through what it calls, within 12 calls. -/
+def recordsRead (env : Environment) (n : Name) : Bool := Id.run do
+  let mut stack : Array (Name × Nat) := #[(n, 0)]
+  let mut seen : NameSet := {}
+  while !stack.isEmpty do
+    let (m, d) := stack.back!
+    stack := stack.pop
+    if seen.contains m then continue
+    seen := seen.insert m
+    if isRecorderHook env m then return true
+    if d ≥ 12 then continue
+    if let some v := codeOf? env m then
+      for c in v.getUsedConstants do
+        unless seen.contains c do stack := stack.push (c, d + 1)
+  return false
+
+/-- Check 8: the public declarations with code that read an imported field (`readsImportedField`), themselves or
+through helpers (`isHelper`), and record no read: neither they nor anything they call applies a recorder
+(`recordsRead`). A declaration sealed by its form (`sealedByForm`), allowed for check 2 (`isAllowed`, with its reason)
+or allowed here (`check8Allowed`) passes. -/
+def check8 (env : Environment) : Array (Name × Name) := Id.run do
+  let forms := importedFieldForms env
+  if forms.1.isEmpty && forms.2.isEmpty then return #[]
+  -- the helpers that read an imported field, themselves or through other helpers
+  let helpers := env.constants.fold (init := #[]) fun acc n ci =>
+    if isHelper env n && hasCode ci then acc.push n else acc
+  let mut reading : NameSet := helpers.foldl (init := {}) fun s n =>
+    if (codeOf? env n).any (readsImportedField env forms) then s.insert n else s
+  let mut changed := true
+  while changed do
+    changed := false
+    for n in helpers do
+      if reading.contains n then continue
+      if (codeOf? env n).any fun v => v.getUsedConstants.any reading.contains then
+        reading := reading.insert n
+        changed := true
+  let consts := env.constants.fold (init := #[]) fun acc n ci => acc.push (n, ci)
+  let mut out := #[]
+  for (n, ci) in consts do
+    if isHelper env n || !hasCode ci || sealedByForm env n || isNoConfusion env n ||
+        n matches .str _ "noConfusionType" || isAllowed env n || check8Allowed.any (·.1 == n) then
+      continue
+    unless (codeOf? env n).any fun v => readsImportedField env forms v || v.getUsedConstants.any reading.contains do
+      continue
+    unless recordsRead env n do out := out.push (n, modOf env n)
+  return out
+
+/-- Check 8's second half: the allowed readers (`allowed`, `writers`) whose reason says they record ("records …") and
+whose code applies no recorder (`recordsRead`). -/
+def check8Claims (env : Environment) : Array Name :=
+  (allowed ++ writers).foldl (init := #[]) fun acc (n, why) =>
+    if why.startsWith "records" && env.contains n && !recordsRead env n then acc.push n else acc
+
 /-- The census lines of the environment `env`: one per finding of checks 1, 2 and 4 (and of check 1 without
 `Lean.Util.ModuleUsage` in the list), one per loaded module and one per `import all` edge of a loaded module's header. -/
 def report (env : Environment) : IO Unit := do
@@ -1173,6 +1374,9 @@ def report (env : Environment) : IO Unit := do
   for x in fmt (check4 env) do IO.println s!"C4 {x}"
   for x in check6 env s (check6Names env) do IO.println s!"C6 {x}"
   for x in fmt (check7 env) do IO.println s!"C7 {x}"
+  for x in fmt (check8 env) do IO.println s!"C8 {x}"
+  for x in fieldClassGaps env do IO.println s!"FIELD {x}"
+  for n in check8Claims env do IO.println s!"CLAIM {n}"
   for n in staleAllowed env s do IO.println s!"STALE {n}"
   for n in s do
     let m := modOf env n
@@ -1319,6 +1523,14 @@ run_cmd do
     reported: {c7.any (·.1 == `plantedNoteFirst)}; planted plantedNoRefusal reported: \
     {c7.any (·.1 == `plantedNoRefusal)}; control plantedRefusesFirst reported: {c7.any (·.1 == `plantedRefusesFirst)}; \
     others: {(dedup (o.get "C7")).toList}"
+  let c8 := check8 env
+  IO.println s!"check 8 (every public reader of an imported field records): planted plantedHeaderNames reported: \
+    {c8.any (·.1 == `plantedHeaderNames)}; planted plantedHeaderViaHelper reported: \
+    {c8.any (·.1 == `plantedHeaderViaHelper)}; control plantedHeaderNamesRecorded reported: \
+    {c8.any (·.1 == `plantedHeaderNamesRecorded)}; fields of dataStructures not classified: \
+    {(dedup (o.get "FIELD")).toList}; others: {(dedup (o.get "C8")).toList}"
+  IO.println s!"check 8 (an allowed reader that says it records records): planted plantedClaimsRecord reported: \
+    {(check8Claims env).contains `plantedClaimsRecord}; others: {(dedup (o.get "CLAIM")).toList}"
   IO.println s!"allowed entries whose code names no member of S: {(o.get "STALE").toList}"
   IO.println s!"constructor of PlantedBox in S: \
     {s.toList.any fun n => (privateToUserName? n).getD n == `PlantedBox.mk}"
