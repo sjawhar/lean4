@@ -336,15 +336,18 @@ row_S11() (
 )
 
 # S12: once a probe finds the service answering again, every module that starts after its answer goes to the
-# service. The decision finds the service down; the first probe finds it answering, while Rx.Q1 (8 s) compiles
-# locally
+# service. The decision finds the service down; the first probe finds it answering, about when Rx.Q1 (8 s) starts:
+# Rx.Q1's usage decision (`Module.decideModule`) runs before its route is chosen (`useService`), so Rx.Q1 compiles
+# locally if its route came before the probe's answer, else on the service. Either is a compile of Rx.Q1, so the row
+# accepts both for it and requires the service of Rx.Q2 and Rx.Q3, which start after Rx.Q1 ends
 row_S12() (
   enter_row S12; bridges
   printf 'export FAKE_UNREACHABLE=1\n' > "$B/1.env"
   slow Q1 8000; slow Q2 0 Rx.Q1; slow Q3 0 Rx.Q2
   lbuild Rx.Q3
   pcheck service after
-  lines --modules Rx.Q1,Rx.Q2,Rx.Q3 --expect 'Rx.Q1:result=local' --expect 'Rx.Q2|Rx.Q3:result=executed|cached'
+  lines --modules Rx.Q1,Rx.Q2,Rx.Q3 --expect 'Rx.Q1:result=local|executed,exitCode=0' \
+    --expect 'Rx.Q2|Rx.Q3:result=executed|cached'
 )
 
 # k5 (S1, S4, S5, S8 and S12 on `chain/`, ten modules in a chain, each 10 s): the service is down when the build

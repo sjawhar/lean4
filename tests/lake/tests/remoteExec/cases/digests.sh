@@ -189,12 +189,13 @@ build_D2() (
 )
 
 # D2: a request names each library that its compile loads by the digest and executable bit of the library's
-# output on the service, not by its path: Nat0.Use the module library of Nat0.Tac, Use2 the library of Nat0
+# output on the service, not by its path: Nat0.Use the module library of Nat0.Tac, Use2 the module library of Nat0
+# (D22)
 row_D2() (
   build_D2
   export FAKE_LOG="$DW/D2.fake.log" FAKE_CAS="$DW/D2.cas"
   test_cmd by_digest Nat0.Use Nat0.Tac:dynlib
-  test_cmd by_digest Use2 native/Nat0:shared
+  test_cmd by_digest Use2 Nat0:dynlib
 )
 
 # D3: a fresh tree on the Lake cache of a first build (artifact cache on) restores Nat0.Tac and its module library,
