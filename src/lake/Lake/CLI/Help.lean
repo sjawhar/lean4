@@ -43,6 +43,9 @@ COMMANDS:
   script                manage and run workspace scripts
   scripts               shorthand for `lake script list`
   run <script>          shorthand for `lake script run`
+  explain <module>      print the decision `lake build` makes for a module
+  decide                decide one compile from its COMPILE.json
+  usage                 read and audit the decision's records
   translate-config      change language of the package configuration
   serve                 start the Lean language server
 
@@ -140,6 +143,8 @@ LIBRARY FACETS:         build the library's ...
   irArts (default)      compilation artifacts (*.ir, *.ir.sig, *.c files)
   static                static artifact (*.a file)
   shared                shared artifact (*.so, *.dll, or *.dylib file)
+  foreignShared         its `moreLinkObjs` linked alone (lib<name>-foreign.so),
+                        which each of its modules' shared libraries loads
 
 MODULE FACETS:          build the module's ...
   deps                  dependencies (e.g., imports, shared libraries, etc.)
@@ -177,6 +182,14 @@ from the covered targets. Other targets in the package will not be tracked.
 ENVIRONMENT:
   LAKE_NO_BUILD_LOCK    if true (e.g., `1`), take neither the workspace's
                         `.lake/build.lock` nor the input lock
+  LAKE_USAGE_DECISIONS  append one DECISION.json line to this file for each
+                        decision the build makes (see `lake help explain`)
+
+  A module whose trace is stale goes to the decision first: Lake keeps an
+  earlier compile's outputs from the store in its cache directory
+  (`usage/v1`) when every question that compile asked of its inputs still
+  gets the same answer, and compiles it otherwise. `-v` prints
+  `Kept <M> (<N> questions hold)` or `Compiling <M>: <reason>` for each.
 
   The artifact cache is writable for a package that sets
   `enableArtifactCache = true`, or that leaves it unset in a workspace that
@@ -228,10 +241,9 @@ of `lake build` finds the refusal, or the mismatch under `wait` or `fail`, it ex
 target's result, never a reason to fall back. In service mode nothing is queued for
 LAKE_REMOTE_CACHE.
 
-The usage cutoff applies to local and service compiles. With the cutoff on, Lake can keep a module
-before sending its action. The `result` of a line of LAKE_REMOTE_EXEC_LOG is cached, executed,
-local-cache, stamp, kept, local, toolchain-mismatch, bucket, import-failed, timeout, oom,
-disk-limit or error.
+The decision applies to local and service compiles: Lake can keep a module before sending its action.
+The `result` of a line of LAKE_REMOTE_EXEC_LOG is cached, executed, local-cache, stamp, kept, local,
+toolchain-mismatch, bucket, import-failed, timeout, oom, disk-limit or error.
 
 Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> from manifest),
 <e> executed, <l> local; other actions: …` (C objects and shared libraries). `cached` and
@@ -239,8 +251,8 @@ Unless -q is set, the build ends with `lake: remote: <state>; <c> cached (<m> fr
 answered, from its cache or by running it for this build, compiles that failed there included;
 `<m>` is always 0; `local` counts the targets that the fallback built here successfully; `<state>`
 is ok, unreachable, off: <reason>, or idle.
-The next line is `lake: usage cutoff: <on|off>, keep <on|off>; <e> executed, <c> cached,
-<l> local, <k> kept`. These counts are for Lean modules; `<k>` counts the `kept` rows.
+The next line is `lake: usage: <e> executed, <c> cached, <l> local, <k> kept`. These counts are
+for Lean modules; `<k>` counts the `kept` rows.
 Before the completion or failure report, Lake also prints `lake: retries: <r>`, which counts job
 restarts of build-service actions after the service did not answer, Lean modules and other actions
 together (one job starting its action three times counts 2). Promotions and lost-input recovery
@@ -251,7 +263,59 @@ retry line leaves the count unknown, not 0.
 
 The section \"Build-Service Mode\" of Lake's README (src/lake/README.md) states the rules: the
 fallback and its re-probe, the end-of-build line, the log's fields and results, promotion, the
-archive mark, the usage cutoff and the native links."
+archive mark, the decision and the native links."
+
+def helpExplain :=
+"Print the decision `lake build` makes for a module
+
+USAGE:
+  lake explain <module> [--json]
+
+Builds the module's imports as `lake build` does, describes the module's
+compile (COMPILE.json), and decides, whatever the module's trace says. It
+writes nothing of the module. Prints `Kept <module> (<N> questions hold)` or
+`Compiling <module>: <reason>`; with `--json`, the decision's DECISION.json
+line. Exits 0 whatever the verdict.
+
+DECISION.json is one line of JSON: `v`, `module`, `identity`, `verdict`
+(`keep` or `compile`), `rule`, `question`, `old`, `new`, `provider`, `entry`,
+`candidates`, `questions`, `answerNs`, `generation`. `lake build` appends one
+line to the file LAKE_USAGE_DECISIONS names for each decision it makes."
+
+def helpDecide :=
+"Decide one compile from its COMPILE.json
+
+USAGE:
+  lake decide --compile <COMPILE.json> [--entry <ENTRY.json>]...
+              [--store <dir>] --out <DECISION.json>
+
+Decides the compile COMPILE.json describes, as `lake build` decides a module:
+against the store at <dir> (a `usage/v1` directory; by default the local
+store of the workspace in the current directory), with the given entries as
+its candidates (each put into the store's `cas/` first) or, with none, the
+entries the store's index holds for the compile's identity. Writes the
+DECISION.json line to <DECISION.json> whatever the verdict."
+
+def helpUsage :=
+"Read and audit the decision's records
+
+USAGE:
+  lake usage dump <file>
+  lake usage identity --compile <COMPILE.json>
+  lake usage audit sample --n <N> [--seed <S>] [--json]
+
+dump       prints a question trace (.qtrace), a contribution record
+           (.qcontrib) or an ENTRY.json for people
+identity   prints the compile identity of a COMPILE.json (64 hex digits)
+audit sample
+           compiles N kept modules of the workspace again in a scratch
+           directory and compares every output part with the kept one;
+           prints `audit: <module>: same` or `audit: <module>: differs:
+           <parts>` for each, then `audit: sampled <K> of <M> kept modules;
+           <D> differ` (with --json, one object with `seed`, `kept`,
+           `sampled` and `differ`). Exits 0 when none differs, 1 when one
+           does, and 2, printing `audit: UNKNOWN: no kept module to sample`,
+           when the workspace has no kept module."
 
 def helpQuery :=
 "Build targets and output results
@@ -1334,5 +1398,8 @@ public def help : (cmd : String) → String
 | "usage-config"        => helpUsageConfig
 | "usage-toolchain"     => helpUsageToolchain
 | "usage-setup"         => helpUsageSetup
+| "explain"             => helpExplain
+| "decide"              => helpDecide
+| "usage"               => helpUsage
 | "usage-setup-file"    => helpUsageSetupFile
 | _                     => usage

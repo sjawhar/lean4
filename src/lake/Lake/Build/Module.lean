@@ -29,7 +29,7 @@ import Init.Data.String.Search
 import Lean.ConstTrie
 import Init.Data.Iterators.Consumers
 import Lake.Util.Sha256
-import Lake.Build.Usage.Decide
+public import Lake.Build.Usage.Decide
 import Lake.Build.Usage.SelfCheck
 import Lean.Util.ToolchainDigest
 
@@ -3106,7 +3106,7 @@ def Module.buildLean
       let reads := if changed?.isSome then {verdict.reads with known := false} else verdict.reads
       let keyed := reads.known
       unless keyed do
-        if let some nonce ← ModuleReads.unknown.trace? then
+        if let some nonce ← ModuleReads.unknown.trace? (← usageReadRoots) then
           final.set (depTrace.mix nonce, some (presetup.localTrace.mix nonce).hash)
       -- A keyed compile is saved as the next build computes it from the record this compile writes (a module whose last
       -- compile observed only what its key determines), whatever the record before it said (e.g., none, lost with the
