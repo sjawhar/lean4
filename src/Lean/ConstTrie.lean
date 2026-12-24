@@ -512,7 +512,7 @@ whose result holds no value, and the kernel's lookups and `Environment.findAsync
 value they make (the kernel's unfold, `noteBodyRead`). Not inlined and never extracted, so that no caller holds a copy
 of its unrecorded body read. -/
 @[noinline, never_extract]
-private def findConstSig? (t : ImportedConsts ConstantInfo) (n : Name) : Option ConstantInfo :=
+def findConstSig? (t : ImportedConsts ConstantInfo) (n : Name) : Option ConstantInfo :=
   -- usage selector: publicConst, privateConst
   noteSigIn t n <| match t.findEntryCachedRaw? n with
     | some (c, _) => some c
@@ -901,7 +901,7 @@ public def find?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
 /-- `find?'` for the kernel's lookups, which record a read of the statement (`findConstSig?`): the kernel reads a
 constant's value only where it unfolds it, and that unfold records itself. A member of the sealed set S. -/
 @[noinline, never_extract]
-private def findSig?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
+def findSig?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
   match m.map₁.findConstSig? n with
   | r@(some _) => r
   | none       => m.map₂.find? n
