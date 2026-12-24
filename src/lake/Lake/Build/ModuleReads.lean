@@ -784,7 +784,10 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
             | some c =>
               checks := checks.push c
               pure true
-            | none => pure false
+            -- On the build service the input root holds the bytes of the action's input digests, and its paths name no
+            -- file here that a check could read: a handed name is keyed as it is, such as a library the compile loaded
+            -- (a `dlopen`, which reads no bytes through a handle)
+            | none => pure !inp.identity
           else if let some hashed := inp.imports.get? p then
             if phases.contains 'c' then pure false
             else do
