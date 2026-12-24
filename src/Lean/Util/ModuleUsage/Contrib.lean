@@ -14,19 +14,19 @@ each question's answer, per view (R6), so that Lake answers questions without lo
 module's own outputs only: its size grows with the module, never with its closure.
 
 Version 1, in `Enc`'s encoding (`Enc.uvar` for counts and ids): the magic `QCTB`; the version; the module's name
-(`Enc.name`); its flag bits (1 `isModule`, 2 `isPrelude`, 4 `sealedRead`, 8 `sealedInternals`, 16 `complete`); the
-sealed readers its compile named (`Enc.name` each, in `Name.quickLt` order, each once); its direct imports in header
-order, each its module (`Enc.name`) and flag bits (1 `all`, 2 exported, 4 `meta`); the output binding, each part's
-name (`Enc.str`) and SHA-256 (`Enc.bytes`, 32 bytes) in order of name; the views the record holds, each its tag and its
-`moduleDigest` (`Enc.digest`, the digest of `Contrib.viewBytes`), in order of tag, each once; then the name table
-(`Enc.nameTable`) and the sections in the order of `Contrib`'s fields, each row its view's tag first, sorted by (view
-tag, key), each key once per view, names as ids: `consts` (name, kinds, the `semantic`, `exact`, `value` and `sig`
-digests), `namespaces` (name, visibility), `entries` (extension, declaration, digest), `scopedEntries` (extension,
-namespace, digest), `modEntries` (extension, digest), `index` (extension, words, digest), `instances` (class, digest),
-`code` (name, digest), `spec` (two words, digest), `whole` (extension, digest), `tables` (a digest), `inits`
-(declaration, initializer, their digests, and `meta` as `Enc.bool`), `header` (a digest); and `byCommand`, per command
-that set any key, its index and its rows (section tag, view tag, names, words, `Enc.opt` of the new value's digest,
-`none` for a removal), in order of index and of row.
+(`Enc.name`); its flag bits (1 `isModule`, 2 `isPrelude`, 4 `sealedRead`, 8 `sealedInternals`, 16 `complete`, 32
+`reconstructed`); the sealed readers its compile named (`Enc.name` each, in `Name.quickLt` order, each once); its direct
+imports in header order, each its module (`Enc.name`) and flag bits (1 `all`, 2 exported, 4 `meta`); the output
+binding, each part's name (`Enc.str`) and SHA-256 (`Enc.bytes`, 32 bytes) in order of name; the views the record holds,
+each its tag and its `moduleDigest` (`Enc.digest`, the digest of `Contrib.viewBytes`), in order of tag, each once; then
+the name table (`Enc.nameTable`) and the sections in the order of `Contrib`'s fields, each row its view's tag first,
+sorted by (view tag, key), each key once per view, names as ids: `consts` (name, kinds, the `semantic`, `exact`, `value`
+and `sig` digests), `namespaces` (name, visibility), `entries` (extension, declaration, digest), `scopedEntries`
+(extension, namespace, digest), `modEntries` (extension, digest), `index` (extension, words, digest), `instances`
+(class, digest), `code` (name, digest), `spec` (two words, digest), `whole` (extension, digest), `tables` (a digest),
+`inits` (declaration, initializer, their digests, and `meta` as `Enc.bool`), `header` (a digest); and `byCommand`, per
+command that set any key, its index and its rows (section tag, view tag, names, words, `Enc.opt` of the new value's
+digest, `none` for a removal), in order of index and of row.
 -/
 
 namespace Lean.ModuleUsage
@@ -74,11 +74,18 @@ structure CommandDelta where
   rows : Array DeltaRow
   deriving BEq, Inhabited, Repr
 
+/-- How a contribution record was written: by the module's own compile, or by the toolchain build's readback of the
+module's written parts and source header (C3 step 4), for a toolchain module, which stage 0's `lean` compiles. -/
+inductive Provenance where
+  | compiled | reconstructed
+  deriving BEq, Inhabited, Repr
+
 /-- A module's contribution record (C2). Every row carries its view (R6), and each view the record lists in
 `moduleDigest` has a complete row set: a key a view lacks has no row in it, whatever another view holds. Each section is
 sorted by (view tag, key), each key once per view. -/
 structure Contrib where
   module : Name
+  provenance : Provenance := .compiled
   isModule : Bool
   isPrelude : Bool
   /-- The direct imports in header order, as Lean's header parse gives them, the implicit `Init` included. -/
@@ -95,7 +102,7 @@ structure Contrib where
   /-- The readers past the seal that the compile named (`sealedReadsOf`, with `refusedDescriptor.<ext>` for each
   refused descriptor), in `Name.quickLt` order, each once; empty unless `sealedRead`. -/
   sealedReaders : Array Name := #[]
-  /-- The views the record holds, in order of tag, each with its `moduleDigest`: the digest of that view's rows
+  /-- The views the record holds, in order of tag, each with its `moduleDigest`: the digest of that view's section rows
   (`Contrib.viewBytes`), the answer of an `extra` question through it. -/
   moduleDigest : Array (View × Digest) := #[]
   consts : Array ConstRow := #[]
@@ -148,8 +155,9 @@ def Contrib.sectionNames (c : Contrib) : Array Name :=
   let ns := c.inits.foldl (fun acc (_, n, f, _) => acc.push n |>.push f) ns
   c.byCommand.foldl (fun acc d => d.rows.foldl (fun acc r => acc ++ r.names) acc) ns
 
-/-- The bytes `moduleDigest` covers for view `v`: that view's rows of every section and of `byCommand`, in the
-sections' order, names as `Enc.name`. -/
+/-- The bytes `moduleDigest` covers for view `v`: that view's rows of every section, in the sections' order, names as
+`Enc.name`. Not `byCommand`, whose command indices move with every command added before them in any view, and which no
+importer reads (R4): an exported view's digest must not move with a private declaration's command. -/
 def Contrib.viewBytes (c : Contrib) (v : View) : ByteArray :=
   let rows {α : Type} (xs : Array α) (view : α → View) : Array α := xs.filter (view · == v)
   (({} : Enc).u8 v.tag
@@ -166,9 +174,7 @@ def Contrib.viewBytes (c : Contrib) (v : View) : ByteArray :=
     |>.varray (rows c.whole (·.1)) (fun e (_, x, d) => e.name x |>.digest d)
     |>.varray (rows c.tables (·.1)) (fun e (_, d) => e.digest d)
     |>.varray (rows c.inits (·.1)) (fun e (_, n, f, dn, df, m) => e.name n |>.name f |>.digest dn |>.digest df |>.bool m)
-    |>.varray (rows c.header (·.1)) (fun e (_, d) => e.digest d)
-    |>.varray c.byCommand fun e d => e.uvar d.idx |>.varray (rows d.rows (·.view)) fun e r =>
-      e.u8 r.sec.tag |>.varray r.names Enc.name |>.varray r.words Enc.u64 |>.opt r.value Enc.digest).buf
+    |>.varray (rows c.header (·.1)) (fun e (_, d) => e.digest d)).buf
 
 /-- `c` holding views `vs`, each with its `moduleDigest` computed from its rows. -/
 def Contrib.withViews (c : Contrib) (vs : Array View) : Contrib :=
@@ -185,7 +191,8 @@ name a view it does not list, or whose `moduleDigest` is not its views' (`withVi
 refuses. -/
 def Contrib.encode (c : Contrib) : ByteArray :=
   let flags : UInt8 := (if c.isModule then 1 else 0) ||| (if c.isPrelude then 2 else 0) |||
-    (if c.sealedRead then 4 else 0) ||| (if c.sealedInternals then 8 else 0) ||| (if c.complete then 16 else 0)
+    (if c.sealedRead then 4 else 0) ||| (if c.sealedInternals then 8 else 0) ||| (if c.complete then 16 else 0) |||
+    (if c.provenance == .reconstructed then 32 else 0)
   let names := nameTableOf c.sectionNames
   let ids := nameIds names
   let nid (e : Enc) (n : Name) : Enc := e.uvar ids[n]!
@@ -240,7 +247,7 @@ private def Contrib.decodeM : Dec Contrib := do
   Dec.recordStart Contrib.magic ".qcontrib" Contrib.version
   let module ← Dec.name
   let flags ← Dec.u8
-  unless flags &&& ~~~31 == 0 do throw s!"unknown flag bits {flags}"
+  unless flags &&& ~~~63 == 0 do throw s!"unknown flag bits {flags}"
   let mut sealedReaders : Array Name := #[]
   for _ in [0:(← Dec.uvar)] do
     let n ← Dec.name
@@ -338,6 +345,7 @@ private def Contrib.decodeM : Dec Contrib := do
     module, imports, outputs, moduleDigest := views, sealedReaders
     isModule := flags &&& 1 != 0, isPrelude := flags &&& 2 != 0, sealedRead := flags &&& 4 != 0,
     sealedInternals := flags &&& 8 != 0, complete := flags &&& 16 != 0,
+    provenance := if flags &&& 32 != 0 then .reconstructed else .compiled,
     consts := consts.map fun (view, n, kinds, semantic, exact, value, sig) =>
       { view, name := nm n, kinds, semantic, exact, value, sig },
     namespaces := namespaces.map fun (v, n, vis) => (v, nm n, vis),
@@ -367,16 +375,17 @@ def Question.itemKey (q : Question) : Question := { q with selector := .closure 
 
 /-- Each question view `v` of `c` holds an item under, with the item, keyed by `Question.itemKey`: what `c` gives the
 answer of each question that `Question.combine` answers (C1, R2: a view with no item under a key gives nothing, and no
-other view's row stands in for it). A constant gives its four `const` fields and its `resolve` item (`Answer.resolve`
-of this module and its kinds); a namespace its `nsItem`, which depends on whether `c`'s effective import is exported
-(`isExported`); `allConsts` and `allResolved` items cover every constant of the view, in `Name.quickLt` order;
-`extra` gives the view's `moduleDigest`. -/
+other view's row stands in for it). A constant gives each `const` field whose digest it holds and its `resolve` item
+(`Answer.resolve` of this module and its kinds); a namespace its `nsItem`, which depends on whether `c`'s effective
+import is exported (`isExported`); the `allConsts` item covers every constant of the view with a `semantic` digest and
+the `allResolved` item every constant of the view, in `Name.quickLt` order; `extra` gives the view's `moduleDigest` of a
+`compiled` record, while a `reconstructed` record's module is bound by the compile identity or by `Answer.outside`. -/
 def Contrib.items (c : Contrib) (v : View) (isExported : Bool) : Array (Question × Digest) := Id.run do
   let consts := c.consts.filter (·.view == v)
   let mut out := #[]
   for r in consts do
     for (f, d) in #[(Field.semantic, r.semantic), (.exact, r.exact), (.value, r.value), (.sig, r.sig)] do
-      out := out.push ({ kind := .const, names := #[r.name], field := f }, d)
+      unless d == .absent do out := out.push ({ kind := .const, names := #[r.name], field := f }, d)
     out := out.push ({ kind := .resolve, names := #[r.name] }, Answer.resolve c.module r.kinds)
   for (w, n, _) in c.namespaces do
     if w == v then out := out.push ({ kind := .ns, names := #[n] }, Answer.nsItem isExported)
@@ -389,12 +398,16 @@ def Contrib.items (c : Contrib) (v : View) (isExported : Bool) : Array (Question
   for (w, x, d) in c.code do if w == v then out := out.push ({ kind := .code, names := #[x] }, d)
   for (w, ws, d) in c.spec do if w == v then out := out.push ({ kind := .spec, words := ws }, d)
   for (w, x, d) in c.whole do if w == v then out := out.push ({ kind := .whole, names := #[x] }, d)
+  let withDigests := consts.filter (·.semantic != .absent)
+  unless withDigests.isEmpty do
+    out := out.push ({ kind := .allConsts },
+      Answer.allConstsItem (withDigests.map fun r => (r.name, r.semantic, r.exact)))
   unless consts.isEmpty do
-    out := out.push ({ kind := .allConsts }, Answer.allConstsItem (consts.map fun r => (r.name, r.semantic, r.exact)))
     out := out.push ({ kind := .allResolved }, Answer.allResolvedItem (consts.map fun r => (r.name, r.kinds)))
   for (w, d) in c.tables do if w == v then out := out.push ({ kind := .tables }, d)
   for (w, d) in c.header do if w == v then out := out.push ({ kind := .header, names := #[c.module] }, d)
-  if let some d := c.moduleDigest? v then out := out.push ({ kind := .extra, names := #[c.module] }, d)
+  if c.provenance == .compiled then
+    if let some d := c.moduleDigest? v then out := out.push ({ kind := .extra, names := #[c.module] }, d)
   return out
 
 /-- C1 row 16 for one contributor, as `runInitAttrForMod` reads its initializers (Compiler/InitAttr.lean:182-191):
@@ -417,7 +430,8 @@ def Contrib.item? (c : Contrib) (v : View) (isExported : Bool) (q : Question) : 
 /-- `c` for people (`lake usage dump`): a line per header field, import, output part, sealed reader and view, and a
 line per row of every section, each with its view, and per `byCommand` row. -/
 def Contrib.dumpLines (c : Contrib) : Array String := Id.run do
-  let mut out := #[s!"qcontrib version {Contrib.version}", s!"module {c.module}", s!"isModule {c.isModule}",
+  let mut out := #[s!"qcontrib version {Contrib.version}", s!"module {c.module}",
+    s!"provenance {if c.provenance == .reconstructed then "reconstructed" else "compiled"}", s!"isModule {c.isModule}",
     s!"isPrelude {c.isPrelude}", s!"sealedRead {c.sealedRead}", s!"sealedInternals {c.sealedInternals}",
     s!"complete {c.complete}"]
   for i in c.imports do out := out.push s!"import {i}"

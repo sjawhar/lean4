@@ -20,17 +20,19 @@ recomputes the digest from the toolchain alone (`check`).
 
 Usage:
   compiler-digest.py digest ROOT [--githash HEX]   print the digest computed from the files
-  compiler-digest.py build ROOT --githash HEX [--run-lean]
+  compiler-digest.py build ROOT --githash HEX [--run-lean] [--sources DIR ...] [--readback-lean PATH]
                                                    steps 2 to 5 of the toolchain build (below)
   compiler-digest.py check ROOT [--githash HEX]    recompute the digest and every exact SHA-256; exit 1 on a difference
 
 The toolchain build's order, which has no cycle: (1) build the toolchain; (2) compute the digest over the normalized
 bytes and write `lib/lean/compiler-digest`; (3) stamp its first 40 hex digits into every `.olean` header and every
-binary's stamp; (4) rewrite each module's `.qcontrib` output binding (the SHA-256 of each of its parts, 32 bytes each,
-which the record holds as raw bytes) from the stamped files: each part's SHA-256 before stamping is replaced by its
-SHA-256 after; (5) write the manifest over the final tree, then check that the digest recomputed from the stamped tree is
-unchanged, that every stamp is the digest's, that every `.qcontrib` holds the SHA-256 of each of its module's parts, and,
-with `--run-lean`, that `lean --compiler-digest` prints the digest and `lean --verify-toolchain` passes.
+binary's stamp; (4) with `--sources`, write each toolchain module's `reconstructed` `.qcontrib` (each `lib/lean/**.olean`,
+its source the first `DIR/<module path>.lean` among the `--sources` directories): `lean --qcontrib-readback` reads the
+module's stamped parts and its source header back into the record, whose output binding is the SHA-256 of each stamped
+part (the core libraries are compiled by the previous stage's `lean`, which writes no record); a module with no source
+fails the build; (5) write the manifest over the final tree, then check that the digest recomputed from the stamped tree
+is unchanged, that every stamp is the digest's, that every `.qcontrib` holds the SHA-256 of each of its module's parts,
+and, with `--run-lean`, that `lean --compiler-digest` prints the digest and `lean --verify-toolchain` passes.
 """
 
 import argparse
@@ -42,6 +44,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 
 MANIFEST_HEADER = "lean-compiler-digest-manifest 1"
 DIGEST_HEADER = "lean-compiler-digest 1"
@@ -453,25 +456,31 @@ def part_hashes(root, contribs):
     return dict(zip(parts, pool_map(lambda p: bytes.fromhex(exact_sha256(os.path.join(root, p))), parts)))
 
 
-def rebind(root, contribs, before, after):
-    """Step 4: in each `.qcontrib`, each part's SHA-256 before stamping replaced by its SHA-256 after."""
-    changed = 0
-    for c, parts in contribs.items():
-        path = os.path.join(root, c)
-        with open(path, "rb") as f:
-            data = f.read()
-        new = data
-        for p in parts:
-            if before[p] == after[p]:
-                continue
-            n = new.count(before[p])
-            if n != 1:
-                raise DigestError(f"{c}: the SHA-256 {before[p].hex()} of {p} before stamping occurs {n} times")
-            new = new.replace(before[p], after[p])
-        if new != data:
-            write_atomic(path, new, like=os.stat(path))
-            changed += 1
-    return changed
+def readback(root, sources, lean):
+    """Step 4: `lean --qcontrib-readback` over every toolchain module (`lib/lean/**.olean`) with its source; the number of
+    modules read back."""
+    lines, missing = [], []
+    for f in toolchain_files(root):
+        if not (f.startswith("lib/lean/") and f.endswith(".olean")):
+            continue
+        rel = f[len("lib/lean/"):-len(".olean")]
+        src = next((s for s in (os.path.join(d, rel + ".lean") for d in sources) if os.path.isfile(s)), None)
+        if src is None:
+            missing.append(f)
+        else:
+            lines.append(f"{rel.replace('/', '.')}\t{os.path.abspath(src)}\t{os.path.join(os.path.abspath(root), f[:-len('.olean')])}\n")
+    if missing:
+        raise DigestError(f"{len(missing)} toolchain modules have no source under {sources}, first {missing[0]}")
+    if not lines:
+        raise DigestError(f"UNKNOWN: no toolchain module (lib/lean/**.olean) under {root} to read back")
+    with tempfile.NamedTemporaryFile("w", suffix=".readback", delete=False) as f:
+        f.writelines(lines)
+        listing = f.name
+    try:
+        subprocess.run([lean, f"--qcontrib-readback={listing}"], check=True)
+    finally:
+        os.unlink(listing)
+    return len(lines)
 
 
 def unbound(root, contribs):
@@ -513,13 +522,15 @@ def cmd_build(args):
     # (3)
     stamp = digest[:STAMP_LEN].encode()
     files = toolchain_files(root)
-    contribs = contrib_parts(files)
-    before = part_hashes(root, contribs)
     changed = sum(pool_map(lambda p: stamp_file(os.path.join(root, p), stamp), files))
     print(f"stamped {changed} files")
     # (4)
-    rebound = rebind(root, contribs, before, part_hashes(root, contribs))
-    print(f"rebound {rebound} of {len(contribs)} .qcontrib files")
+    if args.sources:
+        lean = args.readback_lean or os.path.join(root, lean_exe(root))
+        print(f"read back {readback(root, args.sources, lean)} toolchain modules' .qcontrib records")
+    else:
+        print("no --sources: no toolchain module's .qcontrib is written, so nothing that imports one can be kept")
+    contribs = contrib_parts(toolchain_files(root))
     # (5)
     files = toolchain_files(root)
     after = compute_identity(root, files, githash)
@@ -598,6 +609,9 @@ def main():
     p.add_argument("root")
     p.add_argument("--githash", required=True)
     p.add_argument("--run-lean", action="store_true")
+    p.add_argument("--sources", action="append", default=[], metavar="DIR",
+                   help="a directory of toolchain module sources (repeat in search order); enables step 4")
+    p.add_argument("--readback-lean", metavar="PATH", help="the `lean` that reads records back (default ROOT/bin/lean)")
     p = sub.add_parser("check")
     p.add_argument("root")
     p.add_argument("--githash")

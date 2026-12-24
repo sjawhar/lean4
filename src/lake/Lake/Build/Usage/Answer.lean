@@ -111,6 +111,17 @@ def Memo.indexClosure (m : Memo) (c : Closure) : BaseIO Unit := do
       (({kind := .inits} : Question).itemKey, d)
     m.indexItems cm (initsKey cm.loadedView cm.irView initRuntime) inits false
 
+/-- The closure's `Answer.outside` digest (C1 R2): its toolchain modules (no `importArts` parts) outside the compiler's
+identity (`isCompilerModule`) that the toolchain's manifest (`exact?`) lists, in import order, each with the exact
+SHA-256 it lists for each of its parts. `checkClosure` refuses a closure with a toolchain module the manifest does not
+list, so no decided closure leaves one out. -/
+public def Closure.outside? (c : Closure) (exact? : String → Option String) : Option Digest :=
+  Lean.ModuleUsage.Answer.outside <| c.modules.filterMap fun cm => do
+    guard (cm.arts?.isNone && !isCompilerModule cm.name)
+    let parts := toolchainPartExts.filterMap fun ext => (exact? (toolchainPartPath cm.name ext)).map (ext, ·)
+    guard !parts.isEmpty
+    return (cm.name, parts)
+
 /-- What answers one decision's questions over one closure. -/
 public structure Answerer where
   closure : Closure
@@ -118,10 +129,14 @@ public structure Answerer where
   githash : String
   memo : Memo
   answers : IO.Ref (Std.HashMap Question Answer)
+  /-- The closure's `Closure.outside?`, which every answer mixes. -/
+  outside? : Option Digest
 
-public def Answerer.ofClosure (c : Closure) (githash : String) (memo : Memo) : BaseIO Answerer := do
+/-- The answerer of closure `c`, whose toolchain's manifest lists the exact SHA-256 `exact?` of each file. -/
+public def Answerer.ofClosure (c : Closure) (githash : String) (memo : Memo) (exact? : String → Option String) :
+    BaseIO Answerer := do
   memo.indexClosure c
-  return {closure := c, githash, memo, answers := ← IO.mkRef {}}
+  return {closure := c, githash, memo, answers := ← IO.mkRef {}, outside? := c.outside? exact?}
 
 /-- The holders of an item under `q` in this closure, each through the view `q`'s selector chooses, in import order. -/
 def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Digest)) := do
@@ -182,7 +197,8 @@ def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
       else
         let held ← a.holders q
         pure (Question.combine q held, held[0]?.map (·.1))
-  return {digest, provider?, text := a.text q digest provider?}
+  -- what people read is the answer itself; what is compared is the answer with the closure's `outside` digest mixed in
+  return {digest := Lean.ModuleUsage.Answer.mixOutside digest a.outside?, provider?, text := a.text q digest provider?}
 
 /-- The answer to `q` in this decision's closure, computed once per decision. -/
 public def Answerer.answer (a : Answerer) (q : Question) : BaseIO Answer := do

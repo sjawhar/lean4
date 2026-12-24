@@ -57,7 +57,8 @@ def World.trace (w : World) : Trace := {
 def World.answer (w : World) (q : Question) : IO Digest := do
   let failure ← IO.mkRef none
   let closure ← Closure.ofSetup w.spec.setup (contribSource w.spec w.store failure) w.spec.imports w.spec.isModule
-  let a ← Answerer.ofClosure closure w.spec.toolchainGithash w.store.memo
+  let exact? := ((← w.store.memo.toolchainExact w.spec.toolchainRoot).toOption).getD fun _ => none
+  let a ← Answerer.ofClosure closure w.spec.toolchainGithash w.store.memo exact?
   return (← a.answer q).digest
 
 /-- Writes an entry of `w`'s compile whose trace has the bytes `traceBytes` (by default `t`'s); `stamp` keeps
@@ -190,6 +191,10 @@ def main : IO UInt32 := do
     return w
   expectRule failures "an import whose record is incomplete" "incomplete-closure" fun dir => do
     let w ← mkWorld dir (fun c => {c with complete := false})
+    discard <| w.addEntry w.trace
+    return w
+  expectRule failures "an import whose read-back record is incomplete (PC6)" "incomplete-closure" fun dir => do
+    let w ← mkWorld dir (fun c => {c with provenance := .reconstructed, complete := false})
     discard <| w.addEntry w.trace
     return w
   expectRule failures "`import all` of a sealed internal" "seal-breach" fun dir => do

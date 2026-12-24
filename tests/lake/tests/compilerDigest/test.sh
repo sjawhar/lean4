@@ -56,6 +56,12 @@ stamp_of() { head -c 80 "$1" | tail -c 40; }
 STAMP=${DIGEST:0:40}
 test_exp "$(stamp_of "$ROOT/lib/lean/Init/Prelude.olean")" = "$STAMP"
 test_exp "$(stamp_of "$ROOT/lib/lean/Lake.olean")" = "$STAMP"
+# Step 4 read every toolchain module back: each `.olean` has its `.qcontrib` (a count over nothing is no pass)
+OLEANS=$(find "$ROOT/lib/lean" -name '*.olean' | wc -l)
+UNREAD=$(find "$ROOT/lib/lean" -name '*.olean' | while read -r o; do [ -f "${o%.olean}.qcontrib" ] || echo "$o"; done)
+echo "toolchain modules: $OLEANS; without a .qcontrib: $(printf '%s' "$UNREAD" | grep -c . || true)"
+test_exp "$OLEANS" -gt 100
+test_exp -z "$UNREAD"
 printf 'def x : Nat := 1\n' > work/X.lean
 lean -o work/X.olean work/X.lean
 test_exp "$(stamp_of work/X.olean)" = "$STAMP"

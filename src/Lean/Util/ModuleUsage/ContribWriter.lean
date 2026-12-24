@@ -11,7 +11,8 @@ import all Lean.Environment  -- for the raw readers of the extensions' local sta
 import all Lean.Namespace
 import all Lean.Compiler.IR.CompilerM  -- for `exportIREntries`, the arrays of the module's IR part
 import Lean.Compiler.InitAttr
-import Lean.Compiler.MetaAttr
+import all Lean.Compiler.MetaAttr  -- for `metaExt`, whose entries mark a toolchain module's `meta` declarations
+import all Lean.Compiler.LCNF.Specialize  -- for `specCacheExt`'s name
 import Lean.ConstTrie
 public section
 
@@ -249,5 +250,217 @@ private def Contrib.ofEnvironment (env : Environment) (inputs : ContribInputs) :
 def setModuleDigests (env : Environment) (c : Contrib) : Environment :=
   let priv := c.moduleDigest? (if env.header.isModule then .private else .plain)
   contribDigestExt.setState env (priv.map (·, c.moduleDigest? .exported))
+
+/-! ## A toolchain module's items (C1 R2)
+
+Stage 0's `lean` compiles the toolchain's modules, so their `.olean` files carry no usage digests. A toolchain module's
+items are functions of its own written data, with no Merkle edge: each constant's `localHash`, each entry array's object
+digest. The toolchain build's readback of the module's parts (`Contrib.ofOwnData`, C3 step 4) and an importer's trace
+writer over the data it loaded both compute them with these functions, so that Lake's self-check compares like with like
+(D8). Inside the compiler's identity (`isCompilerModule`) `compilerDigest` binds every byte of that data; outside it every
+answer mixes `Answer.outside`, so the rows that depend on an extension's usage policy (`OwnData.keyed`), which a process
+knows only for the extensions it registered, are only those of a compiler module, whose extensions the toolchain binary
+registers in every process. -/
+
+/-- One view of a toolchain module's written data: as an importer loaded it, or as the toolchain build read it back from
+its parts. -/
+structure OwnData where
+  module : Name
+  view : View
+  isModule : Bool
+  imports : Array Import
+  /-- The view's kernel constants and compiled names, in the order its data lists them. -/
+  constNames : Array Name
+  extraConstNames : Array Name
+  /-- The view's kernel constant named `n`. -/
+  find? : Name → Option ConstantInfo
+  /-- Whether the view lists `n` among its compiled names. -/
+  isExtra : Name → Bool
+  /-- The view's entries of the extension named `e`, empty when it has none. -/
+  entriesOf : Name → Array EnvExtensionEntry
+  /-- The persistent extension named `e` that this process registered, for its usage policy. -/
+  ext? : Name → Option (PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
+
+/-- `OwnData` of view `view` of module `module` from one part's data: a data part, or the last IR part for `ir`. -/
+def OwnData.ofModuleData (module : Name) (view : View) (d : ModuleData)
+    (ext? : Name → Option (PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)) : OwnData :=
+  let entries : NameMap (Array EnvExtensionEntry) := d.entries.foldl (fun m (n, es) => m.insert n es) {}
+  let extra : NameHashSet := d.extraConstNames.foldl (·.insert ·) {}
+  { module, view, isModule := d.isModule, imports := d.imports, constNames := d.constNames
+    extraConstNames := d.extraConstNames, find? := d.constTrie.find?, isExtra := extra.contains
+    entriesOf := fun e => (entries.find? e).getD #[], ext? }
+
+namespace OwnData
+
+/-- Whether the view gives the rows that depend on an extension's usage policy: a compiler module's. -/
+def keyed (d : OwnData) : Bool := isCompilerModule d.module
+
+/-- The item of each `const` field of `n` but `sig`: the `localHash` of the view's kernel constant that covers `n`
+(`ownerOf`); `none` when the view has none. -/
+def constItem (d : OwnData) (n : Name) : Option Digest :=
+  let owner := ownerOf (fun c => (d.find? c).isSome) n
+  (d.find? owner).map localHash
+
+/-- The kind bits under which the view lists `n` (`kernelKind`, `extraKind`). -/
+def kinds (d : OwnData) (n : Name) : UInt8 :=
+  (if (d.find? n).isSome then kernelKind else 0) ||| (if d.isExtra n then extraKind else 0)
+
+/-- The view's `header` item: whether it is a `module` file, its imports with their flags, its kernel constants and its
+compiled names. -/
+def headerItem (d : OwnData) : Digest :=
+  (({} : Enc).str "ownHeader" |>.bool d.isModule |>.array d.imports (fun e imp =>
+    e.name imp.module |>.bool imp.importAll |>.bool imp.isExported |>.bool imp.isMeta)
+    |>.array d.constNames Enc.name |>.array d.extraConstNames Enc.name).finish
+
+/-- The namespaces the view registers (`namespacesExt`'s entries), sorted, each once. -/
+def namespaces (d : OwnData) : Array Name :=
+  if d.view == .ir then #[] else
+  let ns : Array Name := unsafe unsafeCast (d.entriesOf namespacesExt.name)
+  ns.qsort Name.quickLt |>.eraseReps
+
+/-- The specialization-cache keys of the view's entries (`specKeysOf`), sorted by key. -/
+def specKeys (d : OwnData) : Array (Digest × Name) :=
+  if d.view == .ir then #[] else
+  let es : Array Compiler.LCNF.Specialize.CacheEntry :=
+    unsafe unsafeCast (d.entriesOf (PersistentEnvExtension.name Compiler.LCNF.Specialize.specCacheExt))
+  (specKeysOf (es.map fun e => (e.key, e.declName))).qsort (·.1.lt ·.1)
+
+/-- The `entry` item of extension `ext` and declaration `decl`: the digest of the view's entries for `decl`, as a
+workspace module's record digests them (`ownReadDigestsAt`). -/
+private def entryItem (d : OwnData) (ext decl : Name) : Option Digest := do
+  guard (d.keyed && d.view != .ir)
+  let x ← d.ext? ext
+  guard x.usagePolicy.declKeyed
+  let key ← x.entryKey?
+  let group := (d.entriesOf ext).filter (key · == decl)
+  if group.isEmpty then none else some (entryDigest (keyedEntriesValue group))
+
+/-- Every `entry` row of extension `ext` (`entryItem` of each declaration it has entries for), sorted by declaration. -/
+private def entryRows (d : OwnData) (ext : Name) : Array (Name × Digest) := Id.run do
+  unless d.keyed && d.view != .ir do return #[]
+  let some x := d.ext? ext | return #[]
+  unless x.usagePolicy.declKeyed do return #[]
+  let some key := x.entryKey? | return #[]
+  let (indices, groups) := keyedGroups (d.entriesOf ext) fun e => some (key e)
+  let rows := indices.foldl (init := #[]) fun acc n i => acc.push (n, entryDigest (keyedEntriesValue groups[i]!))
+  return rows.qsort (Name.quickLt ·.1 ·.1)
+
+/-- Every `scope` row of extension `ext`: per namespace, the digest of the view's entries keyed by it, as a workspace
+module's record digests them (`ownReadDigestsAt`); sorted by namespace, each once. -/
+private def scopeRows (d : OwnData) (ext : Name) : Array (Name × Digest) := Id.run do
+  unless d.keyed && d.view != .ir do return #[]
+  let some x := d.ext? ext | return #[]
+  let p := x.usagePolicy
+  let es := d.entriesOf ext
+  unless p.moduleEntries && !es.isEmpty do return #[]
+  let mut out : Array (Name × Digest) := #[]
+  if p.namespaceKeyed then
+    if let some key := x.entryKey? then
+      let (indices, groups) := keyedGroups es fun e => some (key e)
+      out := indices.foldl (init := out) fun acc ns i => acc.push (ns, entryDigest (keyedEntriesValue groups[i]!))
+  if p.scoped then
+    for (ns, g) in scopeGroups es do
+      unless out.any (·.1 == ns) do out := out.push (ns, valueDigest g)
+  return out.qsort (Name.quickLt ·.1 ·.1)
+
+/-- The `modEntries` (and `whole`) item of extension `ext`: the object digest of the view's entries. -/
+private def modEntriesItem (d : OwnData) (ext : Name) : Option Digest := do
+  guard d.keyed
+  let x ← d.ext? ext
+  guard x.usagePolicy.moduleEntries
+  let es := d.entriesOf ext
+  if es.isEmpty then none else some (valueDigest es)
+
+private unsafe def instanceGroupsUnsafe (es : Array EnvExtensionEntry) : Array (Name × NonScalar) :=
+  let es : Array (ScopedEnvExtension.Entry Meta.InstanceEntry) := unsafeCast es
+  let (indices, groups) := keyedGroups es fun
+    | .global a | .scoped _ a => if let some (Meta.DiscrTree.Key.const cls _) := a.keys[0]? then some cls else none
+  indices.foldl (init := #[]) fun rows cls i => rows.push (cls, unsafeCast groups[i]!)
+
+/-- The view's instance entries grouped by class (the first key of each), each group in entry order. -/
+@[implemented_by instanceGroupsUnsafe]
+private opaque instanceGroups (es : Array EnvExtensionEntry) : Array (Name × NonScalar)
+
+/-- Every `inst` row: per class, the digest of the view's instances of it; sorted by class. -/
+private def instRows (d : OwnData) : Array (Name × Digest) :=
+  if !d.keyed || d.view == .ir then #[] else
+  (instanceGroups (d.entriesOf Meta.instanceExtension.ext.name)).map (fun (cls, g) => (cls, valueDigest g))
+    |>.qsort (Name.quickLt ·.1 ·.1)
+
+/-- The `tables` item: the object digests of the view's entries in the cross-module compiler tables
+(`digestedCrossTables`), in that order; `none` when it has none (R2). -/
+private def tablesItem (d : OwnData) : Option Digest :=
+  if !d.keyed || d.view == .ir then none else
+  let arrays := digestedCrossTables.toArray.map d.entriesOf
+  if arrays.all (·.isEmpty) then none else
+    some <| Answer.tagged "ownTables" (·.varray arrays fun e es => e.digest (valueDigest es))
+
+/-- The `inits` rows (`initRows`): each `[init]` declaration of the view with its initializer, their `const` items (in
+the `ir` view the object digests of their IR declarations) and whether the view marks the declaration `meta`. -/
+private def initRowsOwn (d : OwnData) : Array (Name × Name × Digest × Digest × Bool) :=
+  if !d.keyed then #[] else
+  let entries : Array (Name × Name) := unsafe unsafeCast (d.entriesOf regularInitAttr.ext.name)
+  if entries.isEmpty then #[] else
+  let metas : Array Name := unsafe unsafeCast (d.entriesOf (PersistentEnvExtension.name metaExt))
+  let digestAt : Name → Option Digest :=
+    if d.view == .ir then
+      let decls : Array IR.Decl := unsafe unsafeCast (d.entriesOf (PersistentEnvExtension.name IR.declMapExt))
+      fun n => if n.isAnonymous then none else (decls.find? (·.name == n)).map valueDigest
+    else d.constItem
+  initRows entries digestAt metas.contains
+
+/-- Those of the extensions `names` the view holds entries of, sorted, each once. -/
+private def extNames (d : OwnData) (names : Array Name) : Array Name :=
+  (names.filter fun n => !(d.entriesOf n).isEmpty).qsort Name.quickLt |>.eraseReps
+
+end OwnData
+
+/-- The rows of one view of a toolchain module (`OwnData`); `extNames` are the extensions its parts hold entries of. -/
+private def ownRows (d : OwnData) (extNames : Array Name) : Contrib := Id.run do
+  let v := d.view
+  let names := mergeNames (d.constNames.qsort Name.quickLt) (d.extraConstNames.qsort Name.quickLt)
+  let mut entries : Array (View × Name × Name × Digest) := #[]
+  let mut scopes : Array (View × Name × Name × Digest) := #[]
+  let mut mods : Array (View × Name × Digest) := #[]
+  for x in d.extNames extNames do
+    entries := entries ++ (d.entryRows x).map fun (n, h) => (v, x, n, h)
+    scopes := scopes ++ (d.scopeRows x).map fun (ns, h) => (v, x, ns, h)
+    if let some h := d.modEntriesItem x then mods := mods.push (v, x, h)
+  return {
+    module := d.module, isModule := d.isModule, isPrelude := false, imports := #[], outputs := #[]
+    consts := names.map fun n =>
+      let item := (d.constItem n).getD .absent
+      { view := v, name := n, kinds := d.kinds n, semantic := item, exact := item, value := item }
+    namespaces := d.namespaces.map (v, ·, .public)
+    entries, scopedEntries := scopes, modEntries := mods, whole := mods
+    instances := d.instRows.map fun (cls, h) => (v, cls, h)
+    spec := d.specKeys.map fun (k, n) => (v, #[k.hi, k.lo], Answer.specItem n)
+    tables := (d.tablesItem.map (v, ·)).toArray
+    inits := d.initRowsOwn.map fun (n, f, dn, df, m) => (v, n, f, dn, df, m)
+    header := if v == .ir then #[] else #[(v, d.headerItem)] }
+
+/-- The `reconstructed` contribution record of a toolchain module (C3 step 4) from its views' data (`OwnData`, in any
+order) and the header Lean's parser gives its source (`isModule`, `isPrelude`, `imports`): every row from the shared
+item functions, no `byCommand`, no seal names, and no output binding (`Contrib.rebind`); `extNames` are the extensions
+its parts hold entries of. -/
+private def Contrib.ofOwnData (module : Name) (isModule isPrelude : Bool) (imports : Array Import)
+    (views : Array OwnData) (extNames : Array Name) : Contrib := Id.run do
+  let views := views.qsort (·.view.tag < ·.view.tag)
+  let parts := views.map (ownRows · extNames)
+  let c : Contrib := {
+    module, provenance := .reconstructed, isModule, isPrelude, imports, outputs := #[]
+    sealedInternals := sealedDataReaders.any (·.1 == module)
+    consts := parts.foldl (· ++ ·.consts) #[]
+    namespaces := parts.foldl (· ++ ·.namespaces) #[]
+    entries := parts.foldl (· ++ ·.entries) #[]
+    scopedEntries := parts.foldl (· ++ ·.scopedEntries) #[]
+    modEntries := parts.foldl (· ++ ·.modEntries) #[]
+    instances := parts.foldl (· ++ ·.instances) #[]
+    spec := parts.foldl (· ++ ·.spec) #[]
+    whole := parts.foldl (· ++ ·.whole) #[]
+    tables := parts.foldl (· ++ ·.tables) #[]
+    inits := parts.foldl (· ++ ·.inits) #[]
+    header := parts.foldl (· ++ ·.header) #[] }
+  return c.withViews (views.map (·.view))
 
 end Lean.ModuleUsage

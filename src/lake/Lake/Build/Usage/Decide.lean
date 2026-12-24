@@ -159,7 +159,7 @@ def toolchainRel (m : Name) (ext : String) : String :=
   "/".intercalate ("lib" :: "lean" :: m.components.map (·.toString (escape := false))) ++ "." ++ ext
 
 /-- The toolchain manifest's exact projection, read once per build. -/
-def Memo.toolchainExact (m : Memo) (root : FilePath) : IO (Except String (String → Option String)) := do
+public def Memo.toolchainExact (m : Memo) (root : FilePath) : IO (Except String (String → Option String)) := do
   if let some (r, exact?) := (← m.toolchain.get) then
     if r == root.toString then return .ok exact?
   match ← Toolchain.readManifest root with
@@ -362,7 +362,9 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
     match ← (readCandidate spec store identity name).run with
     | .ok cand => cands := cands.push (some {cand with trace := plant cand.trace}, none)
     | .error r => cands := cands.push (none, some r)
-  let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo
+  -- `checkClosure` read the manifest for the closure's toolchain modules, so it is readable here
+  let exact? := ((← store.memo.toolchainExact spec.toolchainRoot).toOption).getD fun _ => none
+  let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo exact?
   let t0 ← IO.monoNanosNow
   let mut answers : Std.HashMap Question Answer := {}
   for (cand?, _) in cands do

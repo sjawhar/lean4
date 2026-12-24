@@ -1191,9 +1191,10 @@ if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
 endif()
 
 # Steps 2 to 5 of the toolchain's identity (`script/usage/compiler-digest.py`, `doc/dev/usage-trace.md` C3): the digest
-# of the built compiler, the stamp of every `.olean` header and binary, the core output bindings, and the manifest. They
-# run after every other target that writes the toolchain's `bin/` or `lib/`, as the digest covers those files and the
-# stamp changes them. Off Linux the toolchain keeps its githash stamp when no Python is found.
+# of the built compiler, the stamp of every `.olean` header and binary, the toolchain modules' `.qcontrib` records read
+# back from their stamped parts and source headers, and the manifest. They run after every other target that writes the
+# toolchain's `bin/` or `lib/`, as the digest covers those files and the stamp changes them. Off Linux the toolchain
+# keeps its githash stamp when no Python is found.
 if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
   if(CMAKE_SYSTEM_NAME MATCHES "Linux")
     find_program(LEAN_PYTHON3 NAMES python3 REQUIRED)
@@ -1204,7 +1205,8 @@ if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     if(CMAKE_CROSSCOMPILING)
       set(COMPILER_DIGEST_RUN_LEAN "")
     else()
-      set(COMPILER_DIGEST_RUN_LEAN "--run-lean")
+      # step 4 runs this stage's `lean` over each toolchain module's stamped parts and source header
+      set(COMPILER_DIGEST_RUN_LEAN "--run-lean" --sources "${LEAN_SOURCE_DIR}" --sources "${LEAN_SOURCE_DIR}/lake")
     endif()
     add_custom_target(
       compiler_digest
