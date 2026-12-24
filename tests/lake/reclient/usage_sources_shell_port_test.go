@@ -117,8 +117,11 @@ needs = ["sourceA"]
 		requireUsageSourceNode(t, c, producer, "src/P/A.lean", a, false)
 		requireUsageSourceNode(t, c, consumer, "src/Reader.lean", reader, executable)
 		requireUsageSourceNode(t, c, consumer, "P/A.lean", a, false)
-		if usageSourceNode(t, c, consumer, "src/P/A.lean") != nil || strings.Contains(consumer.command.String(), root) {
-			t.Fatal("declaring an import source leaked checkout-specific paths or an undeclared alias")
+		// The declared need P/A.lean is below Reader's srcDir ("."), so it is also staged at src/P/A.lean, where a
+		// module that finds it from its own file name looks.
+		requireUsageSourceNode(t, c, consumer, "src/P/A.lean", a, false)
+		if strings.Contains(consumer.command.String(), root) {
+			t.Fatal("declaring an import source leaked checkout-specific paths")
 		}
 		nativeRouteInput(t, c, consumer, "lib/usagesources/P/A.olean", producer.output(t, "lib/usagesources/P/A.olean"))
 		if len(nativeMigrationPack(t, filepath.Join(root, ".lake/build/lib/lean/Reader.usepack"))["k"]) == 0 {
