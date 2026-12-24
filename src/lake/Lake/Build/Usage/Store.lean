@@ -10,6 +10,7 @@ public import Lake.Config.Cache
 public import Lake.Build.Usage.Contracts
 public import Lean.Data.PersistentHashMap
 public import Lean.Data.PersistentHashSet
+public import Std.Sync.Mutex
 import Lake.Util.IO
 
 /-!
@@ -95,11 +96,15 @@ public structure Memo where
   duplicated : IO.Ref (PersistentHashSet Name)
   /-- The toolchain manifest's exact projection (path under the root to 64 hex), with the root it was read under. -/
   toolchain : IO.Ref (Option (String × (String → Option String)))
+  /-- Held while a record view is added to the index (`Memo.indexItems`): the check that it is not indexed yet and its
+  insertion are one step, so two jobs never both add one view, and no job answers from a view another job is adding. -/
+  indexLock : Std.Mutex Unit
 
 public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
-    declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none }
+    declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
+    indexLock := ← Std.Mutex.new () }
 
 /-- The SHA-256 of the file at `path`, hashed once per build unless its stamp changes. -/
 public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do
