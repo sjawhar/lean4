@@ -499,14 +499,14 @@ ic_aux_twin_check() { uf_keep_bc; }
 
 ## Module membership, index shift, namespace visibility, module prefixes, private resolution and reorder.
 
-# B has `assert_not_imported T.Bad`; X starts to import `T.Bad`: B compiles (`module T.Bad: absent → plain`). Twin: X
-# starts to import `T.Good`.
+# B has `assert_not_imported T.Bad`; X starts to import `T.Bad`: B compiles (`module T.Bad: absent → plain (all, data,
+# all phases)`, the loaded view and the effective import). Twin: X starts to import `T.Good`.
 mm_assert_s0() { jr_files $'assert_not_imported T.Bad\ndef b0 : Nat := x0'; }
 mm_assert_s1() { uf_w T/Bad.lean '-- no declarations'; jr_x 'import T.Bad'; }
 mm_assert_check() {
   uf_expect T.B compile question '^module T\.Bad( |$)'
   uf_expect_field T.B old absent
-  uf_expect_field T.B new plain
+  uf_expect_field T.B new 'plain (all, data, all phases)'
 }
 mm_assert_obs=T.B
 mm_assert_twin_s0() { mm_assert_s0; }
