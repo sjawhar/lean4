@@ -61,6 +61,9 @@ Lean/Environment.lean
   noteUsageState [loaded]
 Lean/ExtraModUses.lean
   noteResolved [provider]
+  noteExtraModUseCause [loaded]
+  noteExtraModUseCause [loaded]
+  noteExtraModUseCause [loaded]
 Lean/Meta/GetUnfoldableConst.lean
   noteBodyRead [publicConst, privateConst]
   noteBodyRead [publicConst, privateConst]
@@ -86,10 +89,10 @@ Lean/Util/CollectAxioms.lean
   noteUsageDecl [loaded]
 Init/Meta/Defs.lean
   getGithash [closure]
-files read: over 1000: true, call sites: 69
+files read: over 1000: true, call sites: 72
 unannotated: 0
 selectors the writer does not ask: 0
-registered slices: ["S5h"]
+registered slices: ["S5h","S5k"]
 slice registry issues: 0
 control: a registration whose recorder sites are absent is an issue: true
 control: an unregistered slice's recorder with call sites is an issue: true
