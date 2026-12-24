@@ -95,7 +95,7 @@ def View.tag : View → UInt8
   | .plain => 0 | .exported => 1 | .private => 2 | .ir => 3
 
 def View.ofTag? : UInt8 → Option View
-  | 0 => some .plain | 1 => some .exported | 2 => some .private | 3 => some .ir | _ => none
+  | 0 => some .plain | 1 => some .exported | 2 => some .private | 3 | 4 => some .ir | _ => none
 
 def View.label : View → String
   | .plain => "plain" | .exported => "exported" | .private => "private" | .ir => "ir"
