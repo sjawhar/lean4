@@ -70,6 +70,8 @@ structure ImportReadDigests where
 /-- A module's own read digests, with the digests of its declaration-keyed entries (`extDecls`), from which the
 contribution writer fills its `.qcontrib`'s `entries` rows. -/
 structure OwnReadDigests extends ImportReadDigests where
+  /-- The module's `entry` rows: per extension and key (a declaration of a declaration-keyed extension, or a stored
+  key of a keyed-entries one), the digest of its entries under that key. -/
   extDecls : Array (Name × Name × Digest) := #[]
   deriving Inhabited, BEq
 
