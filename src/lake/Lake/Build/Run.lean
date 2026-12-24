@@ -440,7 +440,7 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
   return {
     store, control, admission := ← Std.Mutex.new none, toolchain := ← Std.Mutex.new none
     verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"
-    contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[]
+    contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[], storeUnwritable := ← Std.Mutex.new none
   }
 
 def mkBuildContext
@@ -555,17 +555,26 @@ def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO
 /--
 Writes the entries of the build's compiles to the store (`Lake.Usage.Store.write`: each after its blobs, which the
 compile put there), once the toolchain is admitted again (`Lean.Toolchain.admitVerifying`): a toolchain file whose
-stamp changed during the build discards them all, with a warning.
+stamp changed during the build discards them all, with a warning. A store that cannot be written
+(`UsageContext.storeUnwritable`, or a failed write here) fails no build: one warning names its path and why, and the
+build writes no further entry.
 -/
 def writeUsageEntries (bctx : BuildContext) (logger : MonadLog BaseIO) : BaseIO Unit := do
   let entries ← bctx.usage.entries.atomically (modifyGet fun es => (es, #[]))
+  let unwritable (why : String) :=
+    logger.logEntry (.warning s!"the usage store cannot be written ({why}), so this build writes no store entry: no \
+      later build keeps a module from this build's compiles")
+  if let some why ← bctx.usage.storeUnwritable.atomically get then
+    unwritable why
+    return
   if entries.isEmpty then return
   let some (.ok tc) ← bctx.usage.toolchain.atomically get | return
   match ← (Lean.Toolchain.admitVerifying tc.root bctx.usage.verifiedFallback).toBaseIO with
   | .ok (.ok ()) =>
     for e in entries do
       if let .error err ← (bctx.usage.store.write e).toBaseIO then
-        logger.logEntry (.warning s!"could not write the store entry of {e.module}: {err}")
+        unwritable s!"{bctx.usage.store.root}: {err}"
+        return
   | .ok (.error (file, why)) =>
     logger.logEntry (.warning s!"{file}: {why}: the toolchain changed during the build, so its \
       {entries.size} store entries are not written")
