@@ -2614,6 +2614,19 @@ def usageAdmission : JobM (Option (FilePath × String)) := do
     return a : IO _)
 
 /--
+The saved trace `saved` as the build's reuse routes may take it (C4): none when the toolchain is not admitted
+(`usageAdmission`), so that nothing replays; none when a keep wrote it (`SavedTrace.usageKeep?`) under a control
+generation other than the one this build read, or this build could not read the control, so that the module goes to the
+decision again.
+-/
+def usableTrace (saved : SavedTrace) : JobM SavedTrace := do
+  if (← usageAdmission).isSome then return .missing
+  let some g := saved.usageKeep? | return saved
+  match (← getBuildContext).usage.control with
+  | .ok c => return if c.generation == g then saved else .missing
+  | .error _ => return .missing
+
+/--
 The variables a module's compile gets besides `LEAN_PATH` and `PATH` (`compileLeanModule`): those `LAKE_LEAN_ENV` names,
 the usage recorders' test switches and the runtime's variables (`usageTestEnv`, `leanRuntimeEnv`), and on Linux the
 toolchain's library directory first on `LD_LIBRARY_PATH`, where the dynamic loader finds Lake's shared library for a
@@ -4049,6 +4062,8 @@ where
       (remoteRead := true) (needRecord : Option RemoteExec.Record → Bool → JobM Bool := fun _ _ => pure false) :
       JobM ModuleFetchState := do
     let inputHash := inputHash?.getD (← getTrace).hash
+    -- A toolchain that is not admitted turns off every reuse route (`usageAdmission`)
+    if (← usageAdmission).isSome then return .incomplete savedTrace none
     -- An entry's key covers every input of its compile, so a hit is an exact replay. Outside service mode (`line?`
     -- none), a module whose read record is not known restores nothing: such a record is lost, or the record of a
     -- service compile that read files the client staged, which no tree receives without the service deciding. In
@@ -4192,18 +4207,21 @@ where
   fetchService (presetup : ModulePreSetup) (sawDone : Bool) (s : RemoteSession) (line : ModuleLine) :
       JobM (ClaimLoop ModuleOutputArtifacts) := do
     line.outcome.set (.error "setup")
-    let savedTrace ← readTraceFile mod.traceFile
-    let stamps ← usesOutputsStamp
-    if stamps then
-      -- A replay that fails did not bring the outputs into the tree
-      line.outcome.set (.error "materialize")
-      if let some arts ← stampedOutputs? presetup s savedTrace then
-        line.outcome.set (.ofRecord "stamp" savedTrace.remote?)
+    let savedTrace ← usableTrace (← readTraceFile mod.traceFile)
+    -- A toolchain that is not admitted turns off every reuse route, the service's action cache included: the module
+    -- compiles here
+    if (← usageAdmission).isNone then
+      let stamps ← usesOutputsStamp
+      if stamps then
+        -- A replay that fails did not bring the outputs into the tree
+        line.outcome.set (.error "materialize")
+        if let some arts ← stampedOutputs? presetup s savedTrace then
+          line.outcome.set (.ofRecord "stamp" savedTrace.remote?)
+          return .done arts
+      if let some arts ← mod.fetchRemote presetup s line savedTrace
+          (fun t needRecord other? => fromLocalCache presetup line t needRecord other?)
+          (fun descrs => do if stamps then mod.stampOutputDescrs descrs (hashFiles := true)) mod.outputsAtRest then
         return .done arts
-    if let some arts ← mod.fetchRemote presetup s line savedTrace
-        (fun t needRecord other? => fromLocalCache presetup line t needRecord other?)
-        (fun descrs => do if stamps then mod.stampOutputDescrs descrs (hashFiles := true)) mod.outputsAtRest then
-      return .done arts
     let result ← fallbackResult
     -- A fallback compile that fails gives the line no exit code
     line.outcome.set {result}
@@ -4242,7 +4260,7 @@ where
     let depTrace ← getTrace
     have : GetMTime Module := ⟨(·.getMTime presetup.isModule presetup.postponeCompile)⟩
     have : CheckExists Module := ⟨(·.checkExists presetup.isModule presetup.postponeCompile)⟩
-    let savedTrace ← readTraceFile mod.traceFile
+    let savedTrace ← usableTrace (← readTraceFile mod.traceFile)
     if (← mod.pkg.isArtifactCacheWritable) then
       let restore ← mod.pkg.restoreAllArtifacts
       if restore then
@@ -4331,6 +4349,9 @@ where
               let some arts ← mod.keepOutputs? presetup.isModule presetup.postponeCompile
                   savedTrace.moduleOutputDescrs? (cacheWith? := some restore)
                 | return none
+              -- Outputs a keep restored get no Lake cache mapping: only a compile's outputs are found by input hash,
+              -- so that no cache route reuses them without the decision
+              if savedTrace.usageKeep?.isSome then return some (.done {arts with ltar? := arts.ltar? <|> ltar?})
               some <$> cacheOutputs arts ltar? none
             if let some r := kept? then return r
           -- The unpack or rebuild and the caching count as a running compile (`withClaim`); the
