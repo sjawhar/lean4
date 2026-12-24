@@ -3973,7 +3973,7 @@ def runApply (path : FilePath) : IO UInt32 := do
       this toolchain's verify forces ({build.compress}), so it certifies no edit"
   -- The determinism guard: a module or a file that differs between two builds of the same sources (any `when`) is
   -- not a function of the sources, and may depend on any edit through reads that no trace records
-  if let some d := (← ex ((field v "determinism").bind (field · "differ") |>.bind (·.getArr?)))[0]? then
+  if let some d := ((← ex ((field v "determinism").bind (field · "differ") |>.bind (·.getArr?))).extract 0 0)[0]? then
     let what := match (d.getObjValD "name").getArr?, (d.getObjValD "path").getStr? with
       | .ok n, _ => ".".intercalate (n.toList.map fun (c : Json) => (c.getStr?.toOption.getD c.compress))
       | _, .ok p => p
