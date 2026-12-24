@@ -167,10 +167,14 @@ PY
   test_cmd_eq 'kept T.B' remote_results "index-$mode-hit" kept
   assert_kept "index-$mode-hit" "$fresh" T.B "$seed/$OUT/B.olean"
   if [ "$mode" = local ]; then
+    # A third tree with the same edit restores B by input hash from the mapping the fresh tree's keep published (task
+    # 1.14), with the seed's bytes and the keep's generation, and so needs no decision of B
     make_chain "$W/index-local-control"
     unused_edit "$W/index-local-control"
     build_at index-local-control "$W/index-local-control" -v T.B
-    assert_kept index-local-control "$W/index-local-control" T.B "$seed/$OUT/B.olean"
+    test_cmd usage_undecided "$(decisions index-local-control)" T.B
+    test_cmd cmp "$seed/$OUT/B.olean" "$W/index-local-control/$OUT/B.olean"
+    test_cmd usage_trace_kept "$W/index-local-control/$OUT/B.trace"
   fi
   clean_compare "index-$mode" "$fresh" T.B
   kept_mapping "$LAKE_CACHE_DIR" "$fresh" T.B
