@@ -145,7 +145,8 @@ fi
 
 # The sources: flat `git archive` trees as tar.zst under in/
 github_archive() {  # SHA OBJECT: the GitHub tarball of SHA, its top directory stripped, stored as OBJECT
-  # streamed through this machine and stored under a name of its own first: a failed stream leaves no OBJECT behind
+  # streamed through this machine and stored under a name of its own first: a failed stream leaves no OBJECT behind.
+  # A long path is a pax `path` record, which tarfile writes over a member's new name: the records go with the prefix.
   local partial=$2.partial.$$
   if agent-secrets GITHUB_READ --target theorem-labs/machcsl-riscv \
     --reason "LINUX-2693 usage capture: the source archive of machcsl-riscv $1" -- \
@@ -159,8 +160,10 @@ for m in src:
     if not sep or not rest:
         continue
     m.name = rest
+    m.pax_headers.pop("path", None)
     if m.islnk():
         m.linkname = m.linkname.partition("/")[2]
+        m.pax_headers.pop("linkpath", None)
     dst.addfile(m, src.extractfile(m) if m.isfile() else None)
 dst.close()' | zstd -q -T0 -3 | gcloud storage cp -q - "$(gs "$partial")"; then
     gcloud storage mv -q "$(gs "$partial")" "$(gs "$2")"
