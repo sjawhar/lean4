@@ -7,7 +7,7 @@
 # `U.Util`'s, as a precompiled module calls a plain library's), whose root `U` imports `U.Util` and `U.Other` (which
 # no closure module imports); the importer `M`, which imports `L.P` and runs its code at compile time: `pval` (through
 # `L.P2`), `pUtil` (through `U.Util`), the extern `add` (`pc1_add`), the extern `sDouble` whose `@[export s_double]`
-# definition is in `L.S`, and `pRef`, which `L.P`'s `initialize` sets and `L.Q`'s `initialize` would overwrite if it
+# definition is in `L.S`, and `pRef`, which `L.P`'s `initialize` sets and `L.Q`'s `initialize` would add to if it
 # ran; and `MX`, which imports `L.P4`, whose extern `qTriple` is exported only by `L.Q`. A library's root, which no
 # importer imports, gives its whole shared library the initializer that loading it as a plugin needs. Cases use the
 # harness of `cases.sh`.
@@ -55,15 +55,15 @@ nc_p() {
 }
 nc_p2() { uf_w L/P2.lean "def p2val (n : Nat) : Nat := n + $1"; }
 nc_s() { uf_w L/S.lean "@[export s_double] def sDoubleImpl (x : UInt32) : UInt32 := x * $1"; }
-# nc_q QVAL SET: `L.Q`, with `qval = QVAL` and an `initialize` that sets `pRef` to SET.
+# nc_q QVAL ADD: `L.Q`, with `qval = QVAL` and an `initialize` that adds ADD to `pRef`.
 nc_q() {
   uf_w L/Q.lean 'import L.P' "def qval : Nat := $1" \
-    '@[export q_triple] def qTripleImpl (x : UInt32) : UInt32 := x * 3' "initialize pRef.set $2"
+    '@[export q_triple] def qTripleImpl (x : UInt32) : UInt32 := x * 3' "initialize pRef.modify (· + $2)"
 }
 nc_mx() { uf_w MX.lean 'import L.P4' 'def mx : Nat := 0' "$@"; }
 nc_files() {
   nc_lakefile '' ''
-  nc_c 0; nc_p 1 5; nc_p2 2; nc_s 2; nc_q 1 98
+  nc_c 0; nc_p 1 5; nc_p2 2; nc_s 2; nc_q 1 90
   uf_w L/P4.lean '@[extern "q_triple"] opaque qTriple : UInt32 → UInt32'
   uf_w L.lean 'import L.P' 'import L.Q' 'import L.P4'
   uf_w U/Util.lean 'def utilVal (n : Nat) : Nat := n * 3'
@@ -101,17 +101,17 @@ nc_p2_body_obs=M
 # foreign-object library keeps its bytes. This is the "only Q edited" control of the module libraries, the foreign
 # object and the export alias at once.
 nc_q_body_s0() { nc_files; }
-nc_q_body_s1() { nc_before; nc_q 2 98; }
+nc_q_body_s1() { nc_before; nc_q 2 90; }
 nc_q_body_check() { nc_alone; }
 
-# P's `initialize` (M prints `pRef`): M compiles. Only Q's `initialize`, which would set `pRef` if it ran: M is left
+# P's `initialize` (M prints `pRef`): M compiles. Only Q's `initialize`, which would add to `pRef` if it ran: M is left
 # alone.
 nc_p_init_s0() { nc_files; }
 nc_p_init_s1() { nc_p 1 6; }
 nc_p_init_check() { uf_expect M compile; }
 nc_p_init_obs=M
 nc_q_init_s0() { nc_files; }
-nc_q_init_s1() { nc_before; nc_q 1 99; }
+nc_q_init_s1() { nc_before; nc_q 1 91; }
 nc_q_init_check() { nc_alone; }
 
 # `L`'s `moreLinkArgs` changed in a way that changes the linked bytes: M compiles. `L`'s `moreLeancArgs` changed, which

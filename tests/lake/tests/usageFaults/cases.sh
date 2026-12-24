@@ -605,6 +605,53 @@ lv_private_s1() { lv_p 'doc two'; }
 lv_private_check() { uf_expect T.IA compile question; uf_expect T.IP notcompile; }
 lv_private_obs=T.IA
 
+# A module's form and its importers' rows, in library `Fix`. `ud_flat_changed`: `Fix.M`, a plain `prelude` file, turns
+# into a `module` file, and `Fix.N` uses nothing of it: N is kept. Twin: N uses M's `MyT`, which the `module` form makes
+# private, so a clean N fails. `ud_rows_changed`: `Fix.L` gains `public import Fix.M`, and `Fix.P` uses only `Fix.k`:
+# P is kept. Twin: P takes M's `m` where it resolves (it does once L exports M) and `Fix.k` otherwise.
+ud_lib() { uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["Fix"]' '[[lean_lib]]' 'name = "Fix"' 'globs = ["Fix.+"]'; }
+ud_flat_m() { uf_w Fix/M.lean "$@" 'prelude' 'inductive MyT where' '  | a'; }
+ud_flat_changed_s0() { ud_lib; ud_flat_m; uf_w Fix/N.lean 'import Fix.M' 'def Fix.n : Nat := 0'; }
+ud_flat_changed_s1() { ud_flat_m module; }
+ud_flat_changed_check() { uf_expect Fix.N keep; }
+ud_flat_changed_used_s0() { ud_lib; ud_flat_m; uf_w Fix/N.lean 'import Fix.M' 'def Fix.n : MyT := MyT.a'; }
+ud_flat_changed_used_s1() { ud_flat_m module; }
+ud_flat_changed_used_check() { uf_expect Fix.N compile; }
+ud_flat_changed_used_obs=Fix.N
+ud_flat_changed_used_buildfails=1
+ud_rows_files() {
+  ud_lib
+  uf_w Fix/M.lean 'module' 'public def m : Nat := 5'
+  uf_w Fix/K.lean 'module' 'import Fix.M' 'public def Fix.k : Nat := 1'
+  uf_w Fix/L.lean 'module' 'public def Fix.l : Nat := 0'
+  uf_w Fix/P.lean 'module' 'public import Fix.K' 'public meta import Fix.K' 'public import Fix.L' "$@"
+}
+ud_rows_l() { uf_w Fix/L.lean 'module' 'public import Fix.M' 'public def Fix.l : Nat := 0'; }
+ud_rows_changed_s0() { ud_rows_files 'public def Fix.p : Nat := Fix.k'; }
+ud_rows_changed_s1() { ud_rows_l; }
+ud_rows_changed_check() { uf_expect Fix.P keep; }
+ud_rows_changed_used_s0() { ud_rows_files 'public def Fix.p : Nat := by first | exact m | exact Fix.k' '#reduce Fix.p'; }
+ud_rows_changed_used_s1() { ud_rows_l; }
+ud_rows_changed_used_check() { uf_expect Fix.P compile; }
+ud_rows_changed_used_obs=Fix.P
+
+# The source name, which `getFileName` returns and the compile identity holds: B embeds it in a definition, and the
+# library's sources move under `src/` (`srcDir`), so the name `lean` is given changes spelling while every source byte
+# stays: B compiles (an entry under the old spelling is never kept).
+fn_spelling_s0() {
+  uf_lib
+  uf_w T/A.lean 'def a0 : Nat := 0'
+  uf_w T/B.lean 'import T.A' 'import Lean' 'open Lean Elab Term in' \
+    'elab "fileName%" : term => return mkStrLit (← getFileName)' 'def fname : String := fileName%'
+  uf_w T.lean 'import T.B'
+}
+fn_spelling_s1() {
+  mkdir src && mv T T.lean src/
+  uf_w lakefile.toml 'name = "test"' 'srcDir = "src"' 'defaultTargets = ["T"]' '[[lean_lib]]' 'name = "T"'
+}
+fn_spelling_check() { uf_expect T.B compile; }
+fn_spelling_obs=T.B
+
 # Reorder only. `ro_order`: `P` and `Q` each declare an instance of `MyC Nat` at one priority, so the one loaded last
 # wins, and they swap: B compiles and reduces to the other value. `ro_none`: two modules with no entry a recorded query
 # matches swap: kept.
@@ -874,6 +921,7 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
   mm_assert mm_assert_twin idx_shift idx_shift_twin ns_join ns_join_twin ro_order ro_none
   mu_lean_join mu_lean_join_twin pr_join pr_join_twin pr_leave pr_leave_twin lv_private
+  ud_flat_changed ud_flat_changed_used ud_rows_changed ud_rows_changed_used fn_spelling
   fk_impure fk_impure_twin fk_replay fk_replay_twin fk_ns_vis fk_ns_vis_twin
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
