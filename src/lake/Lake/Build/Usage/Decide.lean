@@ -339,7 +339,8 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
   let io : IoCheck := fun n => ios.getD n.hex (.changed n.hex "not observed")
   let valid := cands.filterMap (·.1) |>.map fun c => (c.name, c.entry, c.trace)
   -- a candidate that could not be read is reported when it is newer than every candidate that was
-  let (verdict, reported?) := match decidePure valid answer io, cands[0]? with
+  let (verdict, reported?) : Verdict × Option (EntryName × Entry × Trace) :=
+    match decidePure valid answer io, cands[0]? with
     | .compile _, some (none, some r) => (.compile r, none)
     | .keep name, _ => (.keep name, valid.find? (·.1 == name))
     | v, _ => (v, valid[0]?)
