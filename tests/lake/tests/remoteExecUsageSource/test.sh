@@ -8,9 +8,9 @@ source ../remoteExec/usage-cutoff.sh
 source ../remoteExec/usage-source.sh
 
 # Hold B's run before the fake reads its inputs and again before Lake
-# receives the answer. The bytes and mtime are back in place by the second release.
+# receives the answer. The bytes and mtime are back in place by the second release. Exits with the build's status.
 barrier_race() (
-  local label=$1 tree=$2 barrier="$W/$1.barrier" pid
+  local label=$1 tree=$2 barrier="$W/$1.barrier" pid rc=0
   shift 2
   FAKE_INPUT_BARRIER="$barrier" FAKE_INPUT_BARRIER_TARGET=T.B \
     FAKE_ANSWER_BARRIER="$barrier" FAKE_ANSWER_BARRIER_TARGET=T.B \
@@ -23,8 +23,9 @@ barrier_race() (
   await_marker "$pid" "$label" test -e "$barrier.ran"
   cp -p "$tree/B.first" "$tree/T/B.lean"
   touch "$barrier.answer"
-  wait "$pid"
+  wait "$pid" || rc=$?
   trap - EXIT
+  exit "$rc"
 )
 
 # Report the source form of each run of the target, including requests the fake refused. The source is under both of
@@ -100,34 +101,36 @@ compare_fresh_b() {
   entries_bind_olean T.B "$reference/$OUT/B.olean"
 }
 
-# The fake compiles the replacement it reads by path. The raced compile gets no usage store entry, and the race leaves
-# B's source identity as it was: an unused edit of A then compiles B again, against its first source.
+# The fake compiles the replacement it reads by path, and the first source is put back with `cp -p` (same bytes and
+# modification time) before Lake reads the answer. Lake finds the source's stamp moved (`Module.sourceChanged?`
+# compares the whole stamp), discards the outputs and fails the build, as a local compile does: the raced compile gets
+# no usage store entry, and the race leaves B's source identity as it was, so an unused edit of A then compiles B
+# again, against its first source, and no entry of B holds the raced bytes.
 (
   echo 'race of a source sent by path, compared with the release Lake'
   export LAKE_CACHE_DIR="$W/race.cache" FAKE_CAS="$W/race.cas"
   tree="$W/race"
   make_source_race "$tree"
-  barrier_race race "$tree" T.B:elabArts
+  status=0
+  barrier_race race "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
   test_cmd_eq path source_forms race T.B "$tree"
   match_text 'compiled rewritten B' "$W/race.out"
+  match_text 'T/B.lean: source file was modified during the build' "$W/race.out"
   if [ -z "${C_SOURCE_REFERENCE_LAKE:-}" ]; then
     echo 'REFERENCE NOT RUN: the comparison of the race requires C_SOURCE_REFERENCE_LAKE (release Lake)'
   else
+    # The requests are the release Lake's, and A's outputs too (B's outputs are discarded here)
     test_exp -x "$C_SOURCE_REFERENCE_LAKE"
     release="$W/race-release"
     make_source_race "$release"
     LAKE="$C_SOURCE_REFERENCE_LAKE" LAKE_CACHE_DIR="$release.cache" FAKE_CAS="$release.cas" \
       barrier_race race-release "$release" T.B:elabArts
     test_cmd_eq path source_forms race-release T.B "$release"
-    check_lines race --modules T.A,T.B --expect '*:result=executed,action=digest,outputs=digests' \
-      --same-as "$W/race-release.jsonl:action,outputs"
-    for mod in A B; do
-      for ext in olean ilean; do
-        test_cmd cmp "$tree/$OUT/$mod.$ext" "$release/$OUT/$mod.$ext"
-      done
-      test_cmd cmp "$tree/.lake/build/ir/T/$mod.c" "$release/.lake/build/ir/T/$mod.c"
-    done
-    echo 'compiler outputs and action digests match the release Lake'
+    check_lines race --modules T.A,T.B --same-as "$W/race-release.jsonl:action"
+    for ext in olean ilean; do test_cmd cmp "$tree/$OUT/A.$ext" "$release/$OUT/A.$ext"; done
+    test_cmd cmp "$tree/.lake/build/ir/T/A.c" "$release/.lake/build/ir/T/A.c"
+    echo 'action digests and the outputs of A match the release Lake'
   fi
   assert_no_source_key T.B
   check_preserved_source "$tree"
