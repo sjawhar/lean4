@@ -352,12 +352,13 @@ row_N14() (
 # hash from before a promotion stays: it is a valid compile of inputs that this tree no longer holds, and no check
 # reads it. `--no-build` builds nothing, the next build sends no request, and the build's mappings serve a fresh tree:
 # a copy of the sources and a new Lake cache that holds only the artifacts that the mappings name, which `lake cache
-# add` installs. With service mode off, the fresh tree restores every target with no compile or link, but the objects,
-# with the bytes that the row's tree holds: on this tree an object's trace with service mode off also holds the local
-# C compiler's identity (`addCcTrace`), which a trace of service mode does not, so the objects compile again here. They
-# compile with the service's compiler as the fake runs it (LAKE_REMOTE_EXEC_CC with LAKE_REMOTE_EXEC_PATH as its whole
-# environment), so with the service's bytes, and no link needs to run again; Lake's own compiler (the toolchain's
-# `bin/clang` and its internal flags, where the toolchain has one, as CI's does) would give other bytes.
+# add` installs. With service mode off, the fresh tree restores every target with no compile or link, but the objects
+# and libraries, with the bytes that the row's tree holds: on this tree an object's or a library's trace with service
+# mode off also holds the local C compiler's and linker's identity (`addCcTrace`, `addLinkerTrace`), which a trace of
+# service mode does not (it holds the service's tools), so the objects compile and the libraries link again here. They
+# do so with the service's compiler and linker as the fake runs them (LAKE_REMOTE_EXEC_CC with LAKE_REMOTE_EXEC_PATH as
+# its whole environment), so with the service's bytes; Lake's own compiler (the toolchain's `bin/clang` and its internal
+# flags, where the toolchain has one, as CI's does) would give other bytes.
 row_N15() (
   local f fresh="$NW/N15-fresh"
   local -a promoted=(Nat0.Tac Nat0.Use Nat0.Slow)
@@ -447,7 +448,7 @@ for _, v in [json.loads(l) for l in open(sys.argv[1]) if l.strip()][1:]:
     test_cmd "$PYTHON" -c 'import re, sys
 built = re.findall(r"Built (\S+)", open("produced.out").read())
 print(built)
-sys.exit(1 if [t for t in built if not re.search(r":c\.o(\.export)?$", t)] else 0)'
+sys.exit(1 if [t for t in built if not re.search(r":(c\.o(\.export)?|dynlib|shared)$", t)] else 0)'
   )
   for f in $FILES .lake/build/ir/Nat0/Slow.c.o.export .lake/build/lib/lean/Nat0.olean \
       .lake/build/lib/lean/Nat0/{Tac,Use,Slow}.olean .lake/build/lib/lean/Use2.olean; do
