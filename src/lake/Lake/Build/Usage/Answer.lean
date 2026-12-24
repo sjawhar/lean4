@@ -103,6 +103,10 @@ public def Closure.entries (c : Closure) : Array ClosureEntry :=
     module := m.name, importAll := m.importAll, isExported := m.isExported, isMeta := m.isMeta
     irPhases := m.irPhases, hasData := m.hasData, hasIR := m.hasIR }
 
+/-- A closure module's constant rows that its load level sees (`LoadLevel.sees`). -/
+def ClosureModule.visibleConsts (cm : ClosureModule) : Array ConstRow :=
+  visibleRows cm.level cm.loaded.contrib.consts (·.level) (·.name)
+
 /-- C1 row 18 (`Answer.closureLoadsOf`): each declaration of a kernel constant by a closure module with data, with
 its exact digest, declarers in import order. Only names that two indexed records declare can have two declarers. -/
 def Answerer.closureLoads (a : Answerer) : BaseIO Digest := do
@@ -110,7 +114,7 @@ def Answerer.closureLoads (a : Answerer) : BaseIO Digest := do
   for n in (← a.memo.duplicated.get) do
     for (m, d) in ← a.holders (declarerQuestion n) do
       let some cm := a.closure.find? m | continue
-      let kernel := (cm.loaded.contrib.visibleRows cm.level).any fun r => r.name == n && r.kinds &&& 1 != 0
+      let kernel := cm.visibleConsts.any fun r => r.name == n && r.kinds &&& 1 != 0
       if kernel then rows := rows.push (n, m, d)
   return Lean.ModuleUsage.Answer.closureLoadsOf rows
 
@@ -125,7 +129,7 @@ def Answerer.text (a : Answerer) (q : Question) (d : Digest) (provider? : Option
   match q.kind, provider? with
   | .resolve, some m =>
     let some cm := a.closure.find? m | return m.toString
-    let row? := (cm.loaded.contrib.visibleRows cm.level).find? (·.name == q.names[0]!)
+    let row? := cm.visibleConsts.find? (·.name == q.names[0]!)
     return row?.elim m.toString fun r => s!"{m} ({kindsLabel r.kinds})"
   | .module, _ => return (a.closure.find? q.names[0]!).elim d.hex fun cm => loadText cm.level cm.hasData
   | .moduleIdx, _ => return (a.closure.position[q.names[0]!]?).elim d.hex toString

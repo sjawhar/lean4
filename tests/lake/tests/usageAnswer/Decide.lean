@@ -210,7 +210,7 @@ def main : IO UInt32 := do
     check failures ((← w.store.readBlob h) matches .error _) "a blob with other bytes does not read"
   let fs ← failures.get
   if fs.isEmpty then
-    IO.println "usageContracts decide: all checks passed"
+    IO.println "usageAnswer decide: all checks passed"
     return 0
-  IO.println s!"usageContracts decide: {fs.size} checks failed"
+  IO.println s!"usageAnswer decide: {fs.size} checks failed"
   return 1

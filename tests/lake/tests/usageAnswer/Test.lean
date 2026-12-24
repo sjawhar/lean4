@@ -120,6 +120,13 @@ def main : IO UInt32 := do
   check failures (joinedDecl.digest == alone.digest && joinedDecl.digest != Digest.absent)
     "resolve X: a joined declarer's answer"
   check failures (joinedDecl.provider? == some `J) "resolve X: the joined declarer gives the answer"
+  -- R1: "absent" is an answer, so a recorded absent that a joined declarer now answers is a change
+  let absentTrace : Trace := {
+    module := `Root, identity := .empty, githash := "g", runtimeDigest := none, questions := #[(qr, missing.digest)] }
+  check failures ((firstChanged absentTrace fun _ => joinedDecl).isSome)
+    "resolve X: a recorded absent answer that a joined declarer now answers is a change (R1)"
+  check failures ((firstChanged absentTrace fun _ => missing).isNone)
+    "resolve X: a recorded absent answer that is still absent holds"
   -- `ns` stays public when a second module registers the namespace
   let qn : Question := {kind := .ns, names := #[`N]}
   let pubA := {a with namespaces := #[(.plain, `N, .public)]}
