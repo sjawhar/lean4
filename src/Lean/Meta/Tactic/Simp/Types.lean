@@ -515,6 +515,12 @@ structure SimprocEntry extends SimprocOLeanEntry where
   Given `SimprocOLeanEntry.declName`, we convert it into a `Simproc` by using the unsafe function `evalConstCheck`.
   -/
   proc : Sum Simproc DSimproc
+  /--
+  For an entry that an import of a toolchain set made without evaluating its declaration
+  (`Lean.Meta.Simp.toSimprocEntryLazy`), the declaration's procedure, or the error evaluating it, computed where simp
+  first runs the entry (`SimprocEntry.getProc`); `proc` then runs it as a `Simproc`.
+  -/
+  lazy? : Option (Thunk (Except String (Sum Simproc DSimproc))) := none
 
 abbrev SimprocTree := DiscrTree SimprocEntry
 

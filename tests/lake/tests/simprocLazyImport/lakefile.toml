@@ -1,0 +1,19 @@
+name = "test"
+
+[[lean_lib]]
+name = "Bad"
+
+[[lean_lib]]
+name = "UseNoSimp"
+
+[[lean_lib]]
+name = "UseSimp"
+
+[[lean_lib]]
+name = "LibSet"
+
+[[lean_lib]]
+name = "LibBad"
+
+[[lean_lib]]
+name = "LibUse"

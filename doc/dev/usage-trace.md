@@ -67,7 +67,11 @@ Rules for every kind:
 - R5, import time: an extension whose import callback is declared pure (`ImportReadPolicy.pureImport`) records nothing
   at import; any other records a `whole` question for that extension when the callback runs. A registration made
   outside the toolchain's own initialization has no `ToolchainMark`, gets `ImportReadPolicy.strict`, and so its
-  callback is not pure.
+  callback is not pure. The simproc sets the toolchain registers (`simprocExtension`, `simprocSEvalExtension`) are
+  pure: their import evaluates no entry (`toSimprocEntryLazy`). The first simp that runs an entry looks up its
+  declaration and evaluates its code, and records the declaration's read (`noteSimprocTried`, `const` field `exact`),
+  so a malformed entry fails that command instead of the import. A simproc set a library registers keeps the eager
+  import, whose error fails the import, and the strict policy.
 - R6, views: each contributor's view is chosen first, for the whole answer, by the accessor the read went through (its
   selector), never by the question's kind or the exporting scope alone. Its rows under the key are then looked up in
   that view's complete row set only: a key the chosen view lacks contributes nothing (R2), or is absent (R1) for a

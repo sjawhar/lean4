@@ -132,23 +132,46 @@ builtin_initialize
 
 abbrev SimprocExtension := ScopedEnvExtension SimprocOLeanEntry SimprocEntry Simprocs
 
-unsafe def getSimprocFromDeclImpl (declName : Name) : ImportM (Sum Simproc DSimproc) := do
-  let ctx ← read
-  match ctx.env.find? declName with
-  | none      => throw <| IO.userError ("Unknown constant `" ++ toString declName ++ "`")
+/-- The procedure that the declaration `declName` evaluates to in `env`, or the error `getSimprocFromDecl` throws. -/
+unsafe def evalSimprocDecl (env : Environment) (opts : Options) (declName : Name) :
+    Except String (Sum Simproc DSimproc) :=
+  match env.find? declName with
+  | none      => throw ("Unknown constant `" ++ toString declName ++ "`")
   | some info =>
     match info.type with
-    | .const ``Simproc _ =>
-      return .inl (← IO.ofExcept <| ctx.env.evalConst Simproc ctx.opts declName)
-    | .const ``DSimproc _ =>
-      return .inr (← IO.ofExcept <| ctx.env.evalConst DSimproc ctx.opts declName)
-    | _ => throw <| IO.userError s!"Simproc `{privateToUserName declName}` has an unexpected type: Expected `Simproc` or `DSimproc`, but found `{info.type}`"
+    | .const ``Simproc _ => .inl <$> env.evalConst Simproc opts declName
+    | .const ``DSimproc _ => .inr <$> env.evalConst DSimproc opts declName
+    | _ => throw s!"Simproc `{privateToUserName declName}` has an unexpected type: Expected `Simproc` or `DSimproc`, but found `{info.type}`"
+
+unsafe def getSimprocFromDeclImpl (declName : Name) : ImportM (Sum Simproc DSimproc) := do
+  let ctx ← read
+  IO.ofExcept (evalSimprocDecl ctx.env ctx.opts declName)
 
 @[implemented_by getSimprocFromDeclImpl]
 opaque getSimprocFromDecl (declName: Name) : ImportM (Sum Simproc DSimproc)
 
 def toSimprocEntry (e : SimprocOLeanEntry) : ImportM SimprocEntry := do
   return { toSimprocOLeanEntry := e, proc := (← getSimprocFromDecl e.declName) }
+
+/--
+The entry the import of a toolchain set makes of `e` (`mkSimprocExt`). Unlike `toSimprocEntry` it reads and evaluates
+nothing, so it throws nothing: the declaration is looked up and its code evaluated where simp first runs the entry
+(`SimprocEntry.lazy?`, `SimprocEntry.getProc`), and an error `toSimprocEntry` would throw at the import is thrown
+there. Simp records the read of the declaration for each candidate it tries, before it runs any
+(`noteSimprocTried`), so the import callback is pure (`ImportReadPolicy.pureImport`).
+-/
+unsafe def toSimprocEntryLazyImpl (e : SimprocOLeanEntry) : ImportM SimprocEntry := do
+  let ctx ← read
+  let t : Thunk (Except String (Sum Simproc DSimproc)) := .mk fun _ => evalSimprocDecl ctx.env ctx.opts e.declName
+  let run : Simproc := fun x => do
+    match t.get with
+    | .ok (.inl p) => p x
+    | .ok (.inr p) => return (← p x).toStep
+    | .error err => throwError err
+  return { toSimprocOLeanEntry := e, proc := .inl run, lazy? := some t }
+
+@[implemented_by toSimprocEntryLazyImpl]
+opaque toSimprocEntryLazy (e : SimprocOLeanEntry) : ImportM SimprocEntry
 
 def eraseSimprocAttr (ext : SimprocExtension) (declName : Name) : AttrM Unit := do
   let s := ext.getState (← getEnv)
@@ -162,12 +185,13 @@ def addSimprocAttrCore (ext : SimprocExtension) (declName : Name) (kind : Attrib
     throwError "Invalid `[simproc]` attribute: `{.ofConstName declName}` is not a simproc"
   ext.add { declName, post, keys, proc } kind
 
-def Simprocs.addCore (s : Simprocs) (keys : Array SimpTheoremKey) (declName : Name) (post : Bool) (proc : Sum Simproc DSimproc) : Simprocs :=
+def Simprocs.addCore (s : Simprocs) (keys : Array SimpTheoremKey) (declName : Name) (post : Bool) (proc : Sum Simproc DSimproc)
+    (lazy? : Option (Thunk (Except String (Sum Simproc DSimproc))) := none) : Simprocs :=
   let s := { s with simprocNames := s.simprocNames.insert declName, erased := s.erased.erase declName }
   if post then
-    { s with post := s.post.insertKeyValue keys { declName, keys, post, proc } }
+    { s with post := s.post.insertKeyValue keys { declName, keys, post, proc, lazy? } }
   else
-    { s with pre := s.pre.insertKeyValue keys { declName, keys, post, proc } }
+    { s with pre := s.pre.insertKeyValue keys { declName, keys, post, proc, lazy? } }
 
 /--
 Implements attributes `builtin_simproc` and `builtin_sevalproc`.
@@ -223,6 +247,17 @@ def SimprocEntry.try (s : SimprocEntry) (numExtraArgs : Nat) (e : Expr) : SimpM 
     let s ← proc e
     s.toStep.addExtraArgs extraArgs
 
+/--
+The procedure of `s`: `proc`, or for an entry an import made lazily (`lazy?`), the one its declaration evaluates to,
+evaluated at the first call. An error evaluating it is thrown here.
+-/
+def SimprocEntry.getProc (s : SimprocEntry) : MetaM (Sum Simproc DSimproc) :=
+  match s.lazy? with
+  | none => return s.proc
+  | some t => match t.get with
+    | .ok p => return p
+    | .error err => throwError err
+
 /-- Similar to `try`, but only consider `DSimproc` case. That is, if `s.proc` is a `Simproc`, treat it as a `.continue`. -/
 def SimprocEntry.tryD (s : SimprocEntry) (numExtraArgs : Nat) (e : Expr) : SimpM DStep := do
   let mut extraArgs := #[]
@@ -231,7 +266,7 @@ def SimprocEntry.tryD (s : SimprocEntry) (numExtraArgs : Nat) (e : Expr) : SimpM
     extraArgs := extraArgs.push e.appArg!
     e := e.appFn!
   extraArgs := extraArgs.reverse
-  match s.proc with
+  match ← s.getProc with
   | .inl _ => return .continue
   | .inr proc => return (← proc e).addExtraArgs extraArgs
 
@@ -389,7 +424,11 @@ def mkSimprocExt (name : Name := by exact decl_name%) (ref? : Option (IO.Ref Sim
   -- registering library's code chose: its keyed reads cannot stand (`ModuleUsage.noteLibraryObserver`; nothing before
   -- the seal, when the toolchain registers its own sets)
   if ref?.isSome then ModuleUsage.noteLibraryObserver
-  registerScopedEnvExtension {
+  -- A set the toolchain registers imports its entries lazily (`toSimprocEntryLazy`), so its import callback is pure. A
+  -- set a library registers keeps the eager import, whose errors on an entry fail the import, and the strict policy
+  -- that records it (`ToolchainMark`): laziness there would buy no precision.
+  let lazy := (← mintToolchainMark).isSome
+  registerScopedEnvExtensionWithPolicy (usagePolicy := { pureImport := some lazy }) {
     name          := name
     -- the tag the usage data records this set's queries with, kept by every update of the state (LINUX-4034)
     mkInitial     :=
@@ -397,9 +436,9 @@ def mkSimprocExt (name : Name := by exact decl_name%) (ref? : Option (IO.Ref Sim
         return { (← ref.get) with usageTree := usageTreeTag name }
       else
         return { usageTree := usageTreeTag name }
-    ofOLeanEntry  := fun _ => toSimprocEntry
+    ofOLeanEntry  := fun _ => if lazy then toSimprocEntryLazy else toSimprocEntry
     toOLeanEntry  := fun e => e.toSimprocOLeanEntry
-    addEntry      := fun s e => s.addCore e.keys e.declName e.post e.proc
+    addEntry      := fun s e => s.addCore e.keys e.declName e.post e.proc e.lazy?
   }
 
 def addSimprocAttr (attrName : Name) (ext : SimprocExtension) (declName : Name) (stx : Syntax) (attrKind : AttributeKind) : AttrM Unit := do

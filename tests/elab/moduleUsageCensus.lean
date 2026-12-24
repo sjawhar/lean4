@@ -1131,9 +1131,8 @@ def impureImports : List Name := [
   `Lean.PrettyPrinter.formatterAttribute, `Lean.PrettyPrinter.parenthesizerAttribute,
   `Lean.PrettyPrinter.categoryParenthesizerAttribute, `Lean.PrettyPrinter.Delaborator.delabAttribute,
   `Lean.PrettyPrinter.Delaborator.appUnexpanderAttribute, `Lean.Elab.Tactic.VCGen.frameProcExt, `cbvSimprocExt,
-  `Lean.Meta.Simp.simprocExtension, `Lean.Meta.Simp.simprocSEvalExtension, `Lean.Parser.parserExtension,
-  `Lean.attributeExtension, `Lean.Linter.MissingDocs.missingDocsExt, `Lean.Linter.unusedVariablesIgnoreFnsExt,
-  `Lean.CodeAction.holeCodeActionExt, `Lean.CodeAction.cmdCodeActionExt]
+  `Lean.Parser.parserExtension, `Lean.attributeExtension, `Lean.Linter.MissingDocs.missingDocsExt,
+  `Lean.Linter.unusedVariablesIgnoreFnsExt, `Lean.CodeAction.holeCodeActionExt, `Lean.CodeAction.cmdCodeActionExt]
 
 /-- Extensions with a `replay?` function that is not declared pure (`ImportReadPolicy.pureReplay`): the specialization
 cache's filters on the imported cache, and the constant folders' table is a whole cross-module table, which the

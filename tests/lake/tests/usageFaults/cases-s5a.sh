@@ -110,6 +110,34 @@ s5a_probe_builtin_sel_s0() { s5a_pb_files; }
 s5a_probe_builtin_sel_s1() { s5a_pb_join 'simproc ↓ jIteFun (@ite (Nat → Nat) _ _ _ _) := fun _ => return .continue'; }
 s5a_probe_builtin_sel_check() { uf_expect T.B compile question '^index '; }
 
+## A simproc's declaration is read where simp tries it (`noteSimprocTried`: `const`, field `exact`, which covers its
+## code), never at the import: the toolchain's sets import their entries lazily (`toSimprocEntryLazy`). J declares the
+## same simproc in both states, and state 1 edits only its body. `s5a_simproc_code`: J's `jIteFun`, which B's simp
+## tries: B compiles on `const jIteFun`. `s5a_simproc_code_twin`: J's `jIteNat`, which B's query never returns: kept.
+s5a_sp_v0='fun _ => return .continue'
+s5a_sp_v1='fun e => if e.isApp then return .continue else return .continue'
+s5a_simproc_code_s0() { s5a_pb_files; s5a_pb_join "simproc ↓ jIteFun (@ite (Nat → Nat) _ _ _ _) := $s5a_sp_v0"; }
+s5a_simproc_code_s1() { s5a_pb_join "simproc ↓ jIteFun (@ite (Nat → Nat) _ _ _ _) := $s5a_sp_v1"; }
+s5a_simproc_code_check() { uf_expect T.B compile question '^const jIteFun( |$)'; }
+s5a_simproc_code_twin_s0() { s5a_pb_files; s5a_pb_join "simproc ↓ jIteNat (@ite Nat _ _ _ _) := $s5a_sp_v0"; }
+s5a_simproc_code_twin_s1() { s5a_pb_join "simproc ↓ jIteNat (@ite Nat _ _ _ _) := $s5a_sp_v1"; }
+s5a_simproc_code_twin_check() { uf_keep_bc; }
+
+## A simproc set a library registers keeps the eager import (`toSimprocEntry`), which throws on an entry whose
+## declaration does not evaluate, and the strict policy, so its import asks the set's `whole` question (R5). L registers
+## `s5aSet`, and X imports L in both states; in state 1, J adds a simproc to it. B runs no simp, and compiles on that
+## `whole` question.
+s5a_libset_files() {
+  jr_package; jr_a; uf_w T/L.lean 'import Lean' 'register_simp_attr s5aSet'; s5a_lean_x 'import T.L'
+  jr_b "$jr_b_plain"; jr_c
+}
+s5a_libset_join_s0() { s5a_libset_files; }
+s5a_libset_join_s1() {
+  uf_w T/J.lean 'import T.A' 'import T.L' 'open Lean Meta Simp' 'simproc [s5aSet] jLib (myG _) := fun _ => return .continue'
+  s5a_lean_x $'import T.L\nimport T.J'
+}
+s5a_libset_join_check() { uf_expect T.B compile question '^whole '; }
+
 ## Fail-closed readers (PC-S5a §7). `s5a_fc_qtrace`: B's stored trace gets a question of kind tag 99 (the blob, the
 ## entry naming it and the identity's index rewritten under their new SHA-256s, so only the tag is unknown), then J
 ## joins: B compiles with `binding`, naming the tag. Twin: no plant: kept. `s5a_fc_qcontrib`: `A.qcontrib` gets a
@@ -149,4 +177,5 @@ s5a_fc_qcontrib_twin_check() { uf_keep_bc; }
 
 s5a_cases="s5a_simp_sel s5a_simp_samehead s5a_simp_otherroot s5a_inst_prio s5a_inst_othertype s5a_inst_otherclass
   s5a_grind_found s5a_grind_unfound s5a_probe_samebucket s5a_probe_newbucket s5a_probe_builtin s5a_probe_builtin_twin
-  s5a_probe_builtin_sel s5a_fc_qtrace s5a_fc_qtrace_twin s5a_fc_qcontrib s5a_fc_qcontrib_twin"
+  s5a_probe_builtin_sel s5a_simproc_code s5a_simproc_code_twin s5a_libset_join s5a_fc_qtrace s5a_fc_qtrace_twin
+  s5a_fc_qcontrib s5a_fc_qcontrib_twin"
