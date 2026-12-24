@@ -1181,6 +1181,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       srcFile := input.path
       srcMTime := input.trace.mtime
       srcHash := input.trace.hash
+      srcStamp? := ← Lean.Toolchain.stampOf input.path
       isModule := input.header.isModule
       directImports := input.imports
       irSigTrace := info.irSigTrace
@@ -1710,9 +1711,12 @@ read it: the input hash covers the source as read then, while `lean` reads it ag
 -/
 def Module.sourceChanged? (mod : Module) (presetup : ModulePreSetup) : JobM (Option String) := do
   -- A rewrite can keep the modification time (`cp -p`, `rsync -a`, or a read part-way through one
-  -- in-place `write`), so compare the contents too.
+  -- in-place `write`), so compare the contents too; and a rewrite put back (other bytes read by a compile, then the
+  -- first bytes again with their modification time, `cp -p`) moves the status-change time, so compare the whole stamp
+  -- the setup recorded: a service compile reads the source by path and has no read record that would see it
   if (← getMTime presetup.srcFile) != presetup.srcMTime ||
-      Hash.ofText (← IO.FS.readFile presetup.srcFile) != presetup.srcHash then
+      Hash.ofText (← IO.FS.readFile presetup.srcFile) != presetup.srcHash ||
+      (presetup.srcStamp?.isSome && (← Lean.Toolchain.stampOf presetup.srcFile) != presetup.srcStamp?) then
     let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
     return some s!"{relSrcFile}: source file was modified during the build"
   return none
