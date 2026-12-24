@@ -573,7 +573,8 @@ def runFrontend
       decls
       : Lean.Server.Ilean
     }
-    IO.FS.writeFile ileanFileName $ Json.compress $ toJson ilean
+    -- A new file renamed over the name, as for every output an importer or Lake reads: no write changes a file in place
+    ModuleUsage.writeFileReplacing ileanFileName (Json.compress (toJson ilean)).toUTF8
 
   codegen env
 
@@ -622,7 +623,8 @@ def runFrontend
           toolchainModules := ← toolchainModulesOf env setup? } path
       if let (some path, some c) := (qcontribFileName?, contrib?) then
         let outputs ← outputBinding env.header.isModule oleanFileName writeIR
-        IO.FS.writeBinFile path { c.rebind outputs with sealedRead := !sealedReaders.isEmpty, sealedReaders }.encode
+        ModuleUsage.writeFileReplacing path
+          { c.rebind outputs with sealedRead := !sealedReaders.isEmpty, sealedReaders }.encode
       if let some path := qtimesFileName? then
         writeCommandTimes path
 
