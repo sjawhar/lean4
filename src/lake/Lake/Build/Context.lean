@@ -215,6 +215,10 @@ public structure ToolchainTraces where
   parts and library, and the toolchain's shared libraries it loads. The trace of every module whose code generation is
   postponed holds it, and so does the trace of that code generation (`Lake.leanirTrace`). -/
   leanir : BuildTrace
+  /-- The real paths of the files of the toolchain's native-tool bundle (`Lake.nativeCompileFile`) that lie inside the
+  toolchain's directory, which admission verified against the manifest: a native step reuses its output only when
+  every tool it runs is one of them (`Lake.Internal.nativeReuse`). Empty for a toolchain without a readable manifest. -/
+  bundle : Array String
 
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where

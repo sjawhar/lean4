@@ -108,8 +108,9 @@ archiver among them) and the bytes of the archiver that runs (`addArchiverTrace`
     addCcEnvTrace
     addNativeCompileTrace
     let ar ← getLeanAr
-    addArchiverTrace (if bootstrap && System.Platform.isOSX then "libtool" else ar)
-    let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) do
+    let tools ← addArchiverTrace (if bootstrap && System.Platform.isOSX then "libtool" else ar)
+    let reuse ← Internal.nativeReuse tools
+    let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) (reuse := reuse) do
       if bootstrap then
         -- The Lean core build is not built with the bundled `llvm-ar`,
         -- so it must be special-cased to resolve issues with the system `ar`.
