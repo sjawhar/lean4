@@ -204,6 +204,19 @@ def verifiedLines (root : FilePath) : IO (Except (FilePath × String) (Array Str
     lines := lines.push s!"{before}\t{p}"
   unless hex (bytesSha256 identity.toUTF8) == m.digest do
     return .error (root / manifestFile, "its digest is not the compilerDigest of the files' normalized bytes")
+  -- C3's slice manifest: the file must be what the toolchain's own `lean` registers (`lean --usage-slices`), so that a
+  -- copy whose file and manifest line were rewritten together cannot hide or add a slice
+  let slicesFile := root / "lib" / "lean" / "usage-slices.json"
+  let held ← match ← (IO.FS.readFile slicesFile).toBaseIO with
+    | .ok s => pure s
+    | .error e => return .error (slicesFile, s!"it cannot be read: {e}")
+  let leanExe := root / "bin" / (if System.Platform.isWindows then "lean.exe" else "lean")
+  match ← (IO.Process.output { cmd := leanExe.toString, args := #["--usage-slices"] }).toBaseIO with
+  | .error e => return .error (leanExe, s!"`--usage-slices` did not run: {e}")
+  | .ok o =>
+    unless o.exitCode == 0 && o.stdout == held do
+      return .error (slicesFile,
+        s!"it holds {held.trimAscii.toString}, but bin/lean --usage-slices prints {o.stdout.trimAscii.toString}")
   return .ok lines
 
 /-- Writes `lines` (`verifiedLines`) to `out` through a temporary file renamed over it; a failed rename removes it. -/
