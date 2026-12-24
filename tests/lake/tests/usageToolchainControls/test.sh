@@ -22,6 +22,7 @@ source ../common.sh
 #              changed
 #   corerecord a copy of the toolchain keeps from the store; a copy whose core `.qcontrib` was edited with its manifest
 #              line (the manifest replaced by a rename) is admitted but has another identity, and keeps nothing
+#   lakeimport a module that imports a Lake module has a key, and keeps after an unrelated edit
 #   outsiderecord  a copy whose `.qcontrib` of a toolchain module outside the compiler (Lake's) was edited with its
 #              manifest line is admitted with the same identity, and its importer keeps nothing: every answer mixes it
 #   coreoutput a copy whose core `.olean` was edited with its manifest lines (manifest renamed) is refused by full
@@ -236,6 +237,22 @@ else
   fi
   expect cr2 T.K compile no-entry
 fi
+
+echo "# ROW lakeimport"
+# A module that imports a Lake module (T.L) has a key and keeps after an unrelated edit (T.K2's source), its outputs
+# emptied so that the build decides: the trace writer reads the toolchain's manifest for the outside mix (C1 R2), and
+# that read is the writer's, not the compile's (`Lean.ReadRecord.mark`), so it leaves no observation without a key.
+pkg "$WORK/li"
+printf 'import Lake.Util.Error\ndef T.l : Nat := 1\n' > "$WORK/li/T/L.lean"
+build "$LEAN_ROOT" "$WORK/li" "$WORK/li-cache" li0 || fail "lakeimport: the first build failed: $(tail -n 20 "$WORK/li0.log")"
+if grep -q 'T.L: its compile observed' "$WORK/li0.log"; then
+  fail "lakeimport: T.L's compile observed what its key does not determine: $(grep -m1 'T.L: its compile observed' "$WORK/li0.log")"
+fi
+rm -rf "$WORK/li/.lake/build"
+printf 'import T.K\ndef T.k2 : Nat := T.k + 2\n' > "$WORK/li/T/K2.lean"
+build "$LEAN_ROOT" "$WORK/li" "$WORK/li-cache" li1 || fail "lakeimport: the build after the edit failed"
+expect li1 T.L keep
+expect li1 T.K2 compile
 
 echo "# ROW outsiderecord"
 # A copy whose contribution record of a toolchain module outside the compiler's identity (`Lake.Util.Error`) was edited,
