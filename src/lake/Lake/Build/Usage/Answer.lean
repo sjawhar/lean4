@@ -80,17 +80,19 @@ def declarerQuestion (n : Name) : Question :=
 /-- Adds one record view's items to the index, once per record and view. -/
 def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Array (Question × Digest))
     (countDeclarers : Bool) : BaseIO Unit := do
-  let slot := s!"{cm.loaded.sha256.hex}:{key}"
+  let contrib := cm.loaded.sha256.hex
+  let slot := s!"{contrib}:{key}"
   if (← m.indexed.get).contains slot then return
   m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
-    let c : Contributor := {module := cm.name, contrib := cm.loaded.sha256.hex, view := key, digest := d}
-    idx.insert q ((idx.getD q #[]).push c)
+    let c : Contributor := {module := cm.name, contrib, view := key, digest := d}
+    idx.alter q fun cs? => some ((cs?.getD #[]).push c)
   if countDeclarers then
     for (q, _) in items do
       if q.kind == .const && q.field == .exact then
         let n := q.names[0]!
-        let count := ((← m.declarers.get).getD n 0) + 1
-        m.declarers.modify (·.insert n count)
+        let count ← m.declarers.modifyGet fun ds =>
+          let c := ds.getD n 0 + 1
+          (c, ds.insert n c)
         if count ≥ 2 then m.duplicated.modify (·.insert n)
   m.indexed.modify (·.insert slot)
 
