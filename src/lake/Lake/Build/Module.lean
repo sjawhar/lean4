@@ -1235,10 +1235,11 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (hand : UsagePlan.I
   -- other file), whose parts `importArts` and the trace cover. `leanir` imports at `.exported` whatever its options,
   -- and a compile that keeps no output (`.server`) may import at any level.
   -- Each workspace module's contribution record beside its outputs, which the decision reads (`Lake.Usage.contribSource`)
-  let importArts ← importArts.foldM (init := importArts) fun acc n arts => do
-    match ← findModule? n with
-    | some m => return acc.insert n {arts with contrib? := some m.qcontribFile}
-    | none => return acc
+  let mut withContribs := importArts
+  for (n, arts) in importArts do
+    if let some m ← findModule? n then
+      withContribs := withContribs.insert n {arts with contrib? := some m.qcontribFile}
+  let importArts := withContribs
   let s : UsagePlan.StaticSetup := {name := mod.name, level, package? := mod.pkg.id?, options := presetup.leanOptions}
   return s.toSetup importArts (presetup.dynlibs.map (·.path)) (presetup.plugins.map (·.path))
 
@@ -3639,7 +3640,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
         return if ← file.pathExists then some (part, file) else none
       let qtimes? := if ← mod.qtimesFile.pathExists then some mod.qtimesFile else none
       mod.recordEntry spec files ((← getLog).takeFrom pos) mod.qtraceFile mod.qcontribFile qtimes? reads.checks
-  let arts := {arts with contribSha256? := contribSha?.map (·.hex)}
+  let arts := {arts with contribSha256? := contribSha?.map Sha256.hex}
   return {arts := arts.cacheIfKnown reads, record, outcome := run, depTrace}
 
 /--
