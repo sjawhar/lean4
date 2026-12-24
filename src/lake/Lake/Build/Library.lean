@@ -163,20 +163,35 @@ public def LeanLib.sharedFacetConfig : LibraryFacetConfig sharedFacet :=
   mkFacetJobConfig LeanLib.recBuildShared
 
 /--
-Build the library's foreign-object shared library: the objects of its `moreLinkObjs` alone, which its whole shared
-library links in and its modules' shared libraries leave out (`Module.recBuildDynlib`), with the libraries they may
-need (`moreLinkLibs`, the package's external libraries) as dependencies. A compile loads it, before the library's
-module libraries, instead of the whole library, so a change to a module of the library outside the compile's import
-closure changes nothing the compile loads.
+The linker arguments that keep every member of the static libraries among `objs`: a shared library linked from
+archives alone has no undefined symbol that would pull a member in, so without them it holds none of their code.
+-/
+def wholeArchiveArgs (objs : Array FilePath) : Array String :=
+  if Platform.isOSX then
+    objs.flatMap fun o => if o.extension == some "a" then #["-Wl,-force_load", o.toString] else #[o.toString]
+  else
+    #["-Wl,--whole-archive"] ++ objs.map (·.toString) ++ #["-Wl,--no-whole-archive"]
+
+/--
+Build the library's foreign-object shared library: the objects of its `moreLinkObjs` alone, every member of a static
+library among them included (`wholeArchiveArgs`), which its whole shared library links in and its modules' shared
+libraries leave out (`Module.recBuildDynlib`), with the libraries they may need (`moreLinkLibs`, the package's external
+libraries) as dependencies. A compile loads it, before the library's module libraries, instead of the whole library, so
+a change to a module of the library outside the compile's import closure changes nothing the compile loads. It is
+always linked on this machine: a library's `moreLinkObjs` are no native artifacts a build-service request can carry
+(`buildNativeSharedLib`).
 -/
 def LeanLib.recBuildForeignShared (self : LeanLib) : FetchM (Job Dynlib) := do
   withRegisterJob s!"{self.name}:foreignShared" <| withCurrPackage self.pkg do
   let objJobs ← self.moreLinkObjs.mapM (·.fetchIn self.pkg)
   let libJobs ← self.moreLinkLibs.mapM (·.fetchIn self.pkg)
   let libJobs ← self.pkg.externLibs.foldlM (·.push <$> ·.dynlib.fetch) libJobs
-  buildNativeSharedLib .linkSharedLibrary s!"{self.pkg.prettyName}/{self.name}:foreignShared"
-    (remoteBuildPath self.pkg self.foreignSharedLibFile) self.foreignLibName self.foreignSharedLibFile objJobs libJobs
-    self.weakLinkArgs self.linkArgs (plugin := false)
+  (Job.collectArray objJobs "linkObjs").bindM (sync := true) fun objs => do
+  (Job.collectArray libJobs "linkLibs").mapM fun libs => do
+    addPureTrace self.linkArgs "traceArgs"
+    addPureTrace self.weakLinkArgs "weakArgs"
+    buildLeanSharedLibSync self.foreignLibName self.foreignSharedLibFile #[] libs
+      (wholeArchiveArgs objs ++ self.weakLinkArgs ++ self.linkArgs) (plugin := false)
 
 /-- The `LibraryFacetConfig` for the builtin `foreignSharedFacet`. -/
 public def LeanLib.foreignSharedFacetConfig : LibraryFacetConfig foreignSharedFacet :=
