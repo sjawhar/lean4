@@ -42,7 +42,8 @@ test_exp $rc = 0
 ID=$(usage_decision "$W/base.dec" T.K identity)
 test_exp -n "$ID"
 test_exp -f "$OUT.qtrace"
-"$LAKE" usage dump "$OUT.qtrace" | grep -qx 'searchFree true' || fail "flagless: UNKNOWN: Lake's own compile has no searchFree"
+"$LAKE" usage dump "$OUT.qtrace" > "$W/base.dump" 2>&1 || true
+grep -qx 'searchFree true' "$W/base.dump" || fail "flagless: UNKNOWN: Lake's own compile has no searchFree"
 python3 - "$W/ws/.lake/build/ir/T/K.setup.json" "$W/flagless.setup.json" <<'EOF'
 import json, sys
 s = json.load(open(sys.argv[1]))
@@ -108,7 +109,8 @@ if [ "$(usage_decision "$W/flagless.dec" T.K rule)" = binding ] &&
   echo "EXPECT ok: flagless: the decision refuses it with binding, naming searchFree, and T.K compiles"
 else fail "flagless: the decision did not refuse it with binding naming searchFree: $(usage_decision_show "$W/flagless.dec" T.K)"; fi
 if grep -qE '^(Replayed|Kept|Fetched) T\.K' "$W/flagless.log"; then fail "flagless: T.K was reused"; fi
-"$LAKE" usage dump "$OUT.qtrace" | grep -qx 'searchFree true' && echo "EXPECT ok: flagless: T.K's new trace has searchFree" ||
+"$LAKE" usage dump "$OUT.qtrace" > "$W/after.dump" 2>&1 || true
+grep -qx 'searchFree true' "$W/after.dump" && echo "EXPECT ok: flagless: T.K's new trace has searchFree" ||
   fail "flagless: T.K's new trace has no searchFree"
 
 echo "# ROW prechange"

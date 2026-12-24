@@ -526,8 +526,9 @@ read -r flag ents recs <<<"$(setup_flag "$WORK/nr" T/K)"
 if [ "$flag" = True ] && [ "$ents" -gt 0 ] && [ "$recs" = 0 ]; then
   echo "EXPECT ok: norecords: T.K's setup sets importArtsComplete and names $ents toolchain modules, none with a record"
 else fail "norecords: T.K's setup: importArtsComplete $flag, $ents toolchain entries, $recs with a record"; fi
-"$TN/bin/lake" usage dump "$WORK/nr/.lake/build/lib/lean/T/K.qtrace" | grep -qx 'searchFree true' &&
-  echo "EXPECT ok: norecords: T.K's trace has searchFree" || fail "norecords: T.K's trace has no searchFree"
+"$TN/bin/lake" usage dump "$WORK/nr/.lake/build/lib/lean/T/K.qtrace" > "$WORK/nr0.dump" 2>&1 || true
+grep -qx 'searchFree true' "$WORK/nr0.dump" && echo "EXPECT ok: norecords: T.K's trace has searchFree" ||
+  fail "norecords: T.K's trace has no searchFree: $(head -n 6 "$WORK/nr0.dump")"
 build "$TN" "$WORK/nr" "$WORK/nr-cache" nr1 || fail "norecords: the unchanged build failed"
 if grep -qE '^(Compiling|Kept) T\.K' "$WORK/nr1.log" || grep -q 'T.K: its outputs are not reused' "$WORK/nr1.log"; then
   fail "norecords: the unchanged build did not reuse T.K's outputs: $(grep -m2 'T\.K' "$WORK/nr1.log")"

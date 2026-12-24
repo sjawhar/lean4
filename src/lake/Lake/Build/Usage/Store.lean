@@ -168,9 +168,9 @@ where
   importsOf : IO (Option (Array Import × Option FilePath)) := do
     let contrib := libRelPath mod "qcontrib"
     if ← (libDir / contrib).pathExists then
-      let .ok (.ok (name, imports)) ← (decodeFileHead (libDir / contrib) Contrib.decodeImports?).toBaseIO
+      -- a record of another module still names the closure; the decision refuses it, naming `mod` (`checkClosure`)
+      let .ok (.ok (_, imports)) ← (decodeFileHead (libDir / contrib) Contrib.decodeImports?).toBaseIO
         | return none
-      if name != mod then return none
       return some (imports, some contrib)
     let olean := libRelPath mod "olean"
     let some expected := exact? s!"lib/lean/{olean}" | return none

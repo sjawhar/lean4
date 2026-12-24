@@ -58,6 +58,8 @@ build control
 test_exp $rc = 0
 cp "$OUT.olean" "$W/control.olean"
 cp "$IR" "$W/control.c"
+# the setup of the control's compile, for the unlisted row (a later keep writes none)
+cp "$W/ws/.lake/build/ir/T/K.setup.json" "$W/control.setup.json"
 
 fails=0
 SH=$W/dep/.lake/build/lib/lean/Init
@@ -133,8 +135,9 @@ else echo "FAILURE: reorder: T.K not kept"; fails=$((fails + 1)); fi
 same reorder
 
 # unlisted: `lean` on Lake's setup of `T.K`, whole (it compiles) and without the entry of `Init.Prelude` (it fails,
-# naming the module); both from `ws`, with the workspace's library directories on `LEAN_PATH` as a build has them
-SETUP=$W/ws/.lake/build/ir/T/K.setup.json
+# naming the module); both from `ws`, with the workspace's library directories on `LEAN_PATH` as a build has them;
+# the setup is the control compile's
+SETUP=$W/control.setup.json
 test_exp -f "$SETUP"
 python3 - "$SETUP" "$W/unlisted.setup.json" <<'EOF'
 import json, sys
