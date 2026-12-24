@@ -3840,10 +3840,11 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- The decision runs before the request (`Module.decideModule`): a kept module sends none
   unless (← getNoBuild) do
     match ← mod.decideModule presetup depTrace with
-    | .kept arts .. =>
+    | .kept arts generation parts =>
       line.outcome.set (.ofRecord "kept" none)
       recordRemoteKept
-      return some arts
+      -- A keep publishes its outputs by input hash, with its generation, in service mode too (`Module.publishKept`)
+      return some (← mod.publishKept presetup depTrace arts generation parts)
     | .compile spec? => line.compileDecided.set (some spec?)
   -- `buildAction` fails before any request under `--no-build`.
   if (← getNoBuild) then
