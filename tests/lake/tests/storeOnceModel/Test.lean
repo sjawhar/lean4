@@ -33,6 +33,11 @@ from a stack key, a holder's key or a task's own record counts only while the li
 present one and its work runs (`stackRecords`, `holderCounts`, `TrailEdge.life`); a holder's links move into the life
 that its entry joins in its own locked step, with the hold's check (`moveLinks`).
 
+A split system (`System.splitCheck`), which no tier searches, runs each fetch's locked check and each join's scan that
+finds a cycle as two steps, its search and its report, and lets another fetch's mark be set, an unmarked continuation
+end and a job end between them (`splitCheckMoves`). The recheck in `revalidate` then reads what they changed, and the
+report's verdict is checked on the state that it reports on.
+
 The default size bound keeps the CI test below five minutes; `STORE_ONCE_MODEL_FULL=1` preserves
 the whole two-key universe and adds the bounded three-key universe and larger fixed cases.
 `STORE_ONCE_MODEL_TRACE_SYSTEMS=1` records system indices and elapsed times so a timed-out sample's
@@ -105,6 +110,13 @@ structure System where
   cells : Array CellSpec := #[]
   /-- Whether each move drops the history that can no longer count (`canonicalize`); the hold family keeps it. -/
   prune : Bool := true
+  /--
+  Whether each fetch's locked check and each join's scan run as two steps, their search and their report
+  (`splitCheckMoves`), with the steps of `betweenMoves` free to run between them, so that the recheck in `revalidate`
+  reads what they changed. No tier searches a system with it, so that no tier's count depends on it: it runs where
+  `STORE_ONCE_MODEL_SYSTEMS` names it.
+  -/
+  splitCheck : Bool := false
   deriving Repr
 
 def System.detachedOf (s : System) (key : Nat) : Array Op := s.detached[key]?.getD #[]
@@ -1225,6 +1237,8 @@ structure Impl where
   noLifeEndTrigger : Bool := false
   /-- The runtime table's rehash of its key cells loses a bucket (`keyWrite`). -/
   rehashLosesKey : Bool := false
+  /-- A split check's recheck in `revalidate` reads what its search read, so that it finds every witness present. -/
+  noSecondRead : Bool := false
   /-- `none` checks every property; a control checks the one it must fail. -/
   propertyOnly : Option Nat := none
   deriving Repr
@@ -1292,7 +1306,8 @@ def controls : Array (Impl × String × List Nat) := #[
   ({name := "holdSkipsPending", holdSkipsPending := true}, "holdKey", [3]),
   ({name := "noKeptTrigger", noKeptTrigger := true}, "keptLinkHold2", [3]),
   ({name := "noLifeEndTrigger", noLifeEndTrigger := true}, "keptLinkHold2", [3]),
-  ({name := "rehashLosesKey", rehashLosesKey := true}, "differentKeys", [5])]
+  ({name := "rehashLosesKey", rehashLosesKey := true}, "differentKeys", [5]),
+  ({name := "noSecondRead", noSecondRead := true}, "joinerEndsSplit", [3])]
 
 /--
 Controls that run for their outcome only, since no system can fail them: an inner job published after its leave
@@ -1725,6 +1740,116 @@ def IdReaders.join {n : Type → Type} [Monad n] [TableStore Nat Nat n] (R : IdR
   joinM (viaId R.edges) (viaId R.ended) (viaId R.jobEnded) (viaId R.snapEnded) snapIdentity
     R.snapTokens (viaId R.joinLife) (viaId R.token) target stack owner? scope? outlivesOwner stackLives?
     R.holdersByLife
+
+/--
+What a split check (`System.splitCheck`) has read: each record whose edges and each token it read, and whether it
+reads the report step's state yet. It reads the search step's state until it reads a record's edges or a token again,
+as `revalidate`'s recheck through `edgesNow` and `tokenNow` does, and the report step's state from then on; no step
+between the two changes the table. `searched` and `reported` are the records whose edges it read from each state.
+-/
+structure SplitReads where
+  report : Bool := false
+  edgesRead : List Nat := []
+  tokensRead : List Nat := []
+  searched : List Nat := []
+  reported : List Nat := []
+
+instance {n : Type → Type} [Monad n] [TableStore Nat Nat n] : TableStore Nat Nat (StateT SplitReads n) where
+  nextRecord := monadLift (TableStore.nextRecord (m := n))
+  setNextRecord r := monadLift (TableStore.setNextRecord (m := n) r)
+  nextJoin := monadLift (TableStore.nextJoin (m := n))
+  setNextJoin id := monadLift (TableStore.setNextJoin (m := n) id)
+  joins := monadLift (TableStore.joins (m := n))
+  setJoins joins := monadLift (TableStore.setJoins (m := n) joins)
+  index := monadLift (TableStore.index (m := n))
+  setIndex index := monadLift (TableStore.setIndex (m := n) index)
+  reservation? k := monadLift (TableStore.reservation? (m := n) k)
+  setReservation k v := monadLift (TableStore.setReservation (m := n) k v)
+  live? k := monadLift (TableStore.live? (m := n) k)
+  setLive k v := monadLift (TableStore.setLive (m := n) k v)
+  keyHolders? k := monadLift (TableStore.keyHolders? (m := n) k)
+  setKeyHolders k v := monadLift (TableStore.setKeyHolders (m := n) k v)
+  record? r := monadLift (TableStore.record? (m := n) r)
+  finished? r := monadLift (TableStore.finished? (m := n) r)
+  key? r := monadLift (TableStore.key? (m := n) r)
+  job r := monadLift (TableStore.job (m := n) r)
+  links r := monadLift (TableStore.links (m := n) r)
+  addRecord r w := monadLift (TableStore.addRecord (m := n) r w)
+  setFinished r v := monadLift (TableStore.setFinished (m := n) r v)
+  setJob r v := monadLift (TableStore.setJob (m := n) r v)
+  setLinks r v := monadLift (TableStore.setLinks (m := n) r v)
+  setLife r v := monadLift (TableStore.setLife (m := n) r v)
+  kept? t := monadLift (TableStore.kept? (m := n) t)
+  setKept t v := monadLift (TableStore.setKept (m := n) t v)
+  keptLinks? t := monadLift (TableStore.keptLinks? (m := n) t)
+  setKeptLinks t v := monadLift (TableStore.setKeptLinks (m := n) t v)
+  holders? t := monadLift (TableStore.holders? (m := n) t)
+  setHolders t v := monadLift (TableStore.setHolders (m := n) t v)
+
+/-- `read` of `before` until the split check reads the report step's state, and of `after` from then on. -/
+def splitRead {n : Type → Type} [Monad n] {α β : Type} (before after : IdReaders)
+    (read : IdReaders → α → Id β) (a : α) : StateT SplitReads n β := do
+  let reads ← get
+  return (read (if reads.report then after else before) a).run
+
+/--
+The edges of `r` for a split check (`SplitReads`): `before`'s until the check reads a record's edges again, which
+switches it to `after`'s; without `recheck`, a read again is `before`'s and switches nothing (`Impl.noSecondRead`).
+-/
+def splitEdges {n : Type → Type} [Monad n] (before after : IdReaders) (recheck : Bool) (r : Nat) :
+    StateT SplitReads n (List (Target Nat Nat × Option Nat)) := do
+  let reads ← get
+  let report := reads.report || recheck && reads.edgesRead.contains r
+  set {reads with
+    report := report
+    edgesRead := r :: reads.edgesRead
+    searched := if report then reads.searched else r :: reads.searched
+    reported := if report then r :: reads.reported else reads.reported}
+  return ((if report then after else before).edges r).run
+
+/-- The token `id` for a split check, read as `splitEdges` reads edges. -/
+def splitToken {n : Type → Type} [Monad n] (before after : IdReaders) (recheck : Bool) (id : Nat) :
+    StateT SplitReads n (Option TokenView) := do
+  let reads ← get
+  let report := reads.report || recheck && reads.tokensRead.contains id
+  set {reads with report := report, tokensRead := id :: reads.tokensRead}
+  return ((if report then after else before).token id).run
+
+/-- `checkFetchM` on a split check's readers. -/
+def IdReaders.splitCheckFetch {n : Type → Type} [Monad n] [TableStore Nat Nat n] (before after : IdReaders)
+    (source : Nat) (target : Target Nat Nat) (recheck : Bool) : StateT SplitReads n (Outcome (Option (List Nat))) :=
+  checkFetchM (splitEdges before after recheck) (splitRead before after (·.ended))
+    (splitRead before after (·.jobEnded)) (splitRead before after (·.snapEnded)) snapIdentity before.snapTokens
+    (splitRead before after (·.joinLife)) (splitToken before after recheck) source target before.holdersByLife
+
+/-- `joinM` on a split scan's readers. -/
+def IdReaders.splitJoin {n : Type → Type} [Monad n] [TableStore Nat Nat n] (before after : IdReaders)
+    (recheck : Bool) (target : Nat) (stack : List Nat) (owner? scope? : Option Nat) (outlivesOwner : Bool)
+    (stackLives? : Option (List (Nat × Nat))) : StateT SplitReads n (Outcome (Except (List Nat) JoinId)) :=
+  joinM (splitEdges before after recheck) (splitRead before after (·.ended)) (splitRead before after (·.jobEnded))
+    (splitRead before after (·.snapEnded)) snapIdentity before.snapTokens (splitRead before after (·.joinLife))
+    (splitToken before after recheck) target stack owner? scope? outlivesOwner stackLives? before.holdersByLife
+
+/-- `R`'s check, or with `before?` a split check's report, which reads `before` until its recheck. -/
+def IdReaders.checkFetchAfter {n : Type → Type} [Monad n] [TableStore Nat Nat n] (R : IdReaders)
+    (before? : Option IdReaders) (source : Nat) (target : Target Nat Nat) (recheck : Bool) :
+    n (Outcome (Option (List Nat))) :=
+  match before? with
+  | none => R.checkFetch source target
+  | some before => (before.splitCheckFetch R source target recheck).run' {}
+
+/-- `R`'s join, or with `before?` a split scan's report, which reads `before` until its recheck. -/
+def IdReaders.joinAfter {n : Type → Type} [Monad n] [TableStore Nat Nat n] (R : IdReaders)
+    (before? : Option IdReaders) (recheck : Bool) (target : Nat) (stack : List Nat) (owner? scope? : Option Nat)
+    (outlivesOwner : Bool) (stackLives? : Option (List (Nat × Nat))) : n (Outcome (Except (List Nat) JoinId)) :=
+  match before? with
+  | none => R.join target stack owner? scope? outlivesOwner stackLives?
+  | some before => (before.splitJoin R recheck target stack owner? scope? outlivesOwner stackLives?).run' {}
+
+/-- A split check's outcome and reads, from `before` to `after`, on `table`. -/
+def splitReads (before after : IdReaders) (source : Nat) (target : Target Nat Nat) (recheck : Bool)
+    (table : ModelTable) : Outcome (Option (List Nat)) × SplitReads :=
+  (((IdReaders.splitCheckFetch (n := StateT ModelTable Id) before after source target recheck).run {}).run' table).run
 
 /-- The readers of a fetch check (`fetch`) skip marked edges; a join's count them. -/
 def modelReaders (impl : Impl) (s : State) (fetch := false) : IdReaders :=
@@ -2622,15 +2747,21 @@ def fetchVisits (impl : Impl) (s : State) (source : Nat) (target : Target Nat Na
 /--
 A fetch's locked `check`. It skips other fetches' marked edges, reads its own, and flags the pending
 ones it read; a cycle it finds removes the request's edge in the same step, else the edge is cleared.
+With `searched?`, the state of a split check's search, it is that check's report (`splitCheckMoves`).
 -/
-def fetchCheck (impl : Impl) (s : State) (id : Nat) (q : RequestRow) (emit : State → Option Move) :
-    Except Violation (Option Move) := do
+def fetchCheck (impl : Impl) (s : State) (id : Nat) (q : RequestRow) (emit : State → Option Move)
+    (searched? : Option State := none) : Except Violation (Option Move) := do
   let target : Target Nat Nat := .key (if impl.attemptsAsKeys then q.target else q.key)
   let view := if impl.countPending then s else settleEdge s q
-  let visited := if impl.countPending then #[] else fetchVisits impl view (q.owner - 1) target
+  let R := modelReaders impl view (fetch := !impl.countPending)
+  let before? := searched?.map fun s =>
+    modelReaders impl (if impl.countPending then s else settleEdge s q) (fetch := !impl.countPending)
+  let visited := if impl.countPending then #[] else match before? with
+    | none => fetchVisits impl view (q.owner - 1) target
+    | some before =>
+      (splitReads before R (q.owner - 1) target (!impl.noSecondRead) (makeTable impl s)).2.reported.toArray
   let (s, u, t) := s.apply "checkFetch" (makeTable impl s) encodeCycle
-    (nameKeysIn (Option.map (nameKeys impl s))
-      ((modelReaders impl view (fetch := !impl.countPending)).checkFetch (q.owner - 1) target))
+    (nameKeysIn (Option.map (nameKeys impl s)) (R.checkFetchAfter before? (q.owner - 1) target (!impl.noSecondRead)))
   let verdictView := fetchView s q
   let found := oracleFetch verdictView q
   checkVerdict impl verdictView (checkedFetch s q) found u.value
@@ -2644,6 +2775,45 @@ def fetchCheck (impl : Impl) (s : State) (id : Nat) (q : RequestRow) (emit : Sta
         {r with stage := .aborting, creationError := 2}}
     return emit (completeRequest s id 2)
   return emit (returnJob impl (setRequest (settleEdge s q) id {q with edgeAdded := false}) id)
+
+/-- `q`'s join from its scan on `s`, or with `before?` its split scan's report on `s` (`IdReaders.joinAfter`). -/
+def requestJoin {n : Type → Type} [Monad n] [TableStore Nat Nat n] (impl : Impl) (s : State) (q : RequestRow)
+    (before? : Option IdReaders) : n (Outcome (Except (List Nat) JoinId)) :=
+  (modelReaders impl s).joinAfter before? (!impl.noSecondRead) q.target (searchStack impl s q)
+    (if q.owner == 0 then none else some (q.owner - 1))
+    (if q.owner == 0 then none else taskToken (q.owner - 1) q.kind) (q.owner != 0 && q.kind >= 2)
+    (if impl.stackAcrossLives || impl.allStackKeys then some []
+      else if impl.stampAtJoin then some ((stackRecords s q).map fun (r, _) => (r, s.records[r]!.lives))
+      else none)
+
+/--
+A join's locked scan, the end of its section. With `searched?`, the state of a split scan's search, it is that scan's
+report (`splitCheckMoves`).
+-/
+def joinScan (impl : Impl) (s : State) (id : Nat) (q : RequestRow) (emit : State → Option Move)
+    (searched? : Option State := none) : Except Violation (Option Move) := do
+  let s := if impl.closeAfterDrain then {s with closed := true} else s
+  invariantI impl s "a join's scan"
+  let (s, u, t) := s.apply "join" (makeTable impl s) encodeJoin
+    (nameKeysIn (Except.mapError (nameKeys impl s)) (requestJoin impl s q (searched?.map (modelReaders impl ·))))
+  let found := oracleJoin s q
+  checkVerdict impl s (if q.owner == 0 then .rootJoin q.key else .join (joinChains s q)) found
+    (match u.value with | .error keys => some keys | .ok _ => none)
+  let s := if found then stopTrail s q else s
+  let s := installFinished impl (claimRetired (applyTable impl s t u.endedJoins id) u.finished) u.finished
+  let s := {s with lock := 0}
+  match u.value with
+  | .error _ => return emit (reopen impl (completeRequest (if impl.edgeKept then s else dropEdge s q) id 2))
+  | .ok jid =>
+    let fact : FactRow :=
+      {request := id, key := q.key, stack := q.stack, owner := q.owner, kind := q.kind, target := q.target, life := q.life}
+    -- The oracle's own verdict rejects the join, whatever the store returned.
+    let facts := if found || s.facts.contains fact then s.facts else
+      let i := (s.facts.findIdx? (fact.code < ·.code)).getD s.facts.size
+      s.facts.insertIdx! i fact
+    let s := if impl.debitAtScan then {s with counter := s.counter - 1} else s
+    return emit <| reopen impl <|
+      setRequest (markTaskJoin {s with facts := facts} q 2) id {q with pc := .promise, joinId := jid, edgeAdded := false}
 
 def requestStep (sys : System) (impl : Impl) (s : State) (id : Nat) :
     Except Violation (Option Move) := do
@@ -2708,35 +2878,7 @@ def requestStep (sys : System) (impl : Impl) (s : State) (id : Nat) :
     let s := if impl.closeAfterDrain then {s with closed := true} else s
     let (s, added) := consEdge impl s q 0
     return emit (setRequest (recordTrail s q) id {q with pc := .joinScan, edgeAdded := added})
-  | .joinScan =>
-    let s := if impl.closeAfterDrain then {s with closed := true} else s
-    invariantI impl s "a join's scan"
-    let (s, u, t) := s.apply "join" (makeTable impl s) encodeJoin
-      (nameKeysIn (Except.mapError (nameKeys impl s))
-        ((modelReaders impl s).join q.target (searchStack impl s q)
-          (if q.owner == 0 then none else some (q.owner - 1))
-          (if q.owner == 0 then none else taskToken (q.owner - 1) q.kind) (q.owner != 0 && q.kind >= 2)
-          (stackLives? := if impl.stackAcrossLives || impl.allStackKeys then some []
-            else if impl.stampAtJoin then some ((stackRecords s q).map fun (r, _) => (r, s.records[r]!.lives))
-            else none)))
-    let found := oracleJoin s q
-    checkVerdict impl s (if q.owner == 0 then .rootJoin q.key else .join (joinChains s q)) found
-      (match u.value with | .error keys => some keys | .ok _ => none)
-    let s := if found then stopTrail s q else s
-    let s := installFinished impl (claimRetired (applyTable impl s t u.endedJoins id) u.finished) u.finished
-    let s := {s with lock := 0}
-    match u.value with
-    | .error _ => return emit (reopen impl (completeRequest (if impl.edgeKept then s else dropEdge s q) id 2))
-    | .ok jid =>
-      let fact : FactRow :=
-        {request := id, key := q.key, stack := q.stack, owner := q.owner, kind := q.kind, target := q.target, life := q.life}
-      -- The oracle's own verdict rejects the join, whatever the store returned.
-      let facts := if found || s.facts.contains fact then s.facts else
-        let i := (s.facts.findIdx? (fact.code < ·.code)).getD s.facts.size
-        s.facts.insertIdx! i fact
-      let s := if impl.debitAtScan then {s with counter := s.counter - 1} else s
-      return emit <| reopen impl <|
-        setRequest (markTaskJoin {s with facts := facts} q 2) id {q with pc := .promise, joinId := jid, edgeAdded := false}
+  | .joinScan => joinScan impl s id q emit
   | .promise =>
     let r := s.records[q.target]!
     if !r.published then return none
@@ -3006,11 +3148,96 @@ structure Counterexample where
   state : State
   deriving Repr
 
+/--
+The steps that may run between a split check's search and its report, while that check holds the lock: another fetch's
+compare-and-set of its mark, an unmarked continuation's end and its share's release, and a job's end.
+-/
+def betweenMoves (sys : System) (impl : Impl) (s : State) (id : Nat) : Except Violation (Array Move) := do
+  let mut moves : Array Move := #[]
+  for r in [0:s.requests.size] do
+    if r != id && s.requests[r]!.pc == .mark then
+      if let some move ← requestStep sys impl s r then moves := moves.push move
+  for r in [0:s.records.size] do
+    for detached in [false, true] do
+      -- A move of kind 0 is a request that the task issues; the task's own moves are its end and its release.
+      if let some move ← continuationStep sys impl s r detached then
+        if move.1.kind != 0 then moves := moves.push move
+    if let some move := backgroundStep impl s r then
+      if move.1.kind == 4 then moves := moves.push move
+  return moves
+
+/-- The states that `betweenMoves` reach from `start`, breadth first, each with the steps of its first path. -/
+def betweenStates (sys : System) (impl : Impl) (id : Nat) (start : State) :
+    Except Violation (Array (State × List Step)) := do
+  let mut seen : Array (State × List Step) := #[(start, [])]
+  let mut keys : Array MemoKey := #[start.memoKey]
+  let mut i := 0
+  for _ in [0:4097] do
+    if i ≥ seen.size then return seen
+    let (s, steps) := seen[i]!
+    i := i + 1
+    for (step, t) in ← betweenMoves sys impl s id do
+      let key := t.memoKey
+      unless keys.contains key do
+        keys := keys.push key
+        seen := seen.push (t, steps ++ [step])
+  throw {property := 0, message := s!"split check of request {id}: over 4096 states between its search and report"}
+
+/-- A split check's move after steps between its search and its report has kind `splitKind` plus its index. -/
+def splitKind : Nat := 100
+
+/-- One move for each state that steps of `betweenMoves` reach from `start`: `report` on it, with that move's kind. -/
+def splitReports (sys : System) (impl : Impl) (id : Nat) (start : State)
+    (report : Nat → State → Except Violation (Option Move)) : Except Violation (Array Move) := do
+  let mut moves : Array Move := #[]
+  for ((after, steps), i) in (← betweenStates sys impl id start).toList.zipIdx do
+    match report (if i == 0 then 0 else splitKind + i) after with
+    | .error v =>
+      throw <| if steps.isEmpty then v else
+        {v with message := s!"{v.message}; steps between the split check's search and its report: {reprStr steps}"}
+    | .ok none => pure ()
+    | .ok (some move) => moves := moves.push move
+  return moves
+
+/--
+Request `id`'s fetch check or join scan on a split system (`System.splitCheck`). Its search reads `s`. A search that
+finds a cycle and claims no life's end stops there, holding the lock, and each state that steps of `betweenMoves` then
+reach gives one move: the report on that state (`fetchCheck` or `joinScan` with `searched?`), whose recheck reads that
+state. The move with no step between is the unsplit one's. A search that finds no cycle has no recheck, so it stays one
+step.
+-/
+def splitCheckMoves (sys : System) (impl : Impl) (s : State) (id : Nat) : Except Violation (Array Move) := do
+  let q := s.requests[id]!
+  if q.pc == .joinScan then
+    let emit (kind : Nat) : State → Option Move := good impl id kind .joinScan
+    let u := ((requestJoin (n := StateT ModelTable Id) impl s q none).run' (makeTable impl s)).run
+    let found := match u.value with
+      | .error _ => true
+      | .ok _ => false
+    if !found || !u.finished.isEmpty then
+      let some move ← joinScan impl s id q (emit 0) | return #[]
+      return #[move]
+    return ← splitReports sys impl id s fun kind after => joinScan impl after id q (emit kind) (some s)
+  if s.lock != 0 then return #[]
+  if s.counter > 0 then invariantI impl s "a fetch's check"
+  let emit (kind : Nat) : State → Option Move := good impl id kind .check ∘ reopen impl
+  let target : Target Nat Nat := .key (if impl.attemptsAsKeys then q.target else q.key)
+  let R := modelReaders impl (if impl.countPending then s else settleEdge s q) (fetch := !impl.countPending)
+  let (u, reads) := splitReads R R (q.owner - 1) target (!impl.noSecondRead) (makeTable impl s)
+  if u.value.isNone || !u.finished.isEmpty then
+    let some move ← fetchCheck impl s id q (emit 0) | return #[]
+    return #[move]
+  let searched := if impl.countPending then s else flagVisited s reads.searched.toArray
+  splitReports sys impl id (finalizeState {searched with lock := id + 1}) fun kind after =>
+    fetchCheck impl {after with lock := 0} id q (emit kind) (some s)
+
 def movesOf (sys : System) (impl : Impl) (s : State) : Except Violation (Array Move) := do
   gateChecks impl s
   let mut moves : Array Move := #[]
   for q in [0:s.requests.size] do
-    if let some move ← requestStep sys impl s q then moves := moves.push move
+    let pc := s.requests[q]!.pc
+    if sys.splitCheck && (pc == .check || pc == .joinScan) then moves := moves ++ (← splitCheckMoves sys impl s q)
+    else if let some move ← requestStep sys impl s q then moves := moves.push move
   for id in [0:s.records.size] do
     if let some move ← recordStep sys impl s id then moves := moves.push move
     if let some move ← continuationStep sys impl s id false then moves := moves.push move
@@ -4086,6 +4313,17 @@ def fixed : Array System := #[
     continuations := #[#[], #[.fetch 2], #[.fetch 0]], roots := #[0, 2, 0]},
   {name := "finishMapOrder", programs := #[#[.fetch 1], #[]],
     continuations := #[#[], #[.fetch 0]], roots := #[0, 1, 0]},
+  -- `joinerEndsSplit`: `joinerEnds` with split checks. Key 1's continuation's check can find the cycle through key 0's
+  -- continuation's edge into key 1 while key 0's job runs, and that job can end before the check's report, so the
+  -- recheck finds the edge gone.
+  {name := "joinerEndsSplit", programs := #[#[], #[]], continuations := #[#[.fetch 1], #[.fetch 0]],
+    roots := #[0, 1, 0], splitCheck := true},
+  -- `secondCycleSplit`: key 0's detached task D and its continuation C both fetch key 1, so key 1's continuation's
+  -- fetch of key 0 can close two cycles at once, and so can its join on key 0's record while that record is inserted
+  -- and not yet published. D's edge stops counting at D's end, which can come between the search and the report; C
+  -- awaits key 1's job, so its edge still counts when the walk after the recheck runs.
+  {name := "secondCycleSplit", programs := #[#[.spawnDetached], #[]], continuations := #[#[.await 1], #[.fetch 0]],
+    detached := #[#[.fetch 1], #[]], roots := #[0, 1, 0], splitCheck := true},
   {name := "reentry", programs := #[#[.spawn], #[.fetch 0, .spawn], #[.spawn], #[.spawn]],
     continuations := #[#[.fetch 2], #[], #[.fetch 3, .fetch 1], #[.fetch 2]], roots := #[0, 1, 2, 3]},
   {name := "reNoRoot2", programs := #[#[.spawn], #[.fetch 0, .spawn], #[.spawn], #[.spawn]],
@@ -5494,8 +5732,8 @@ def main : IO Unit := do
   let outlier := fun (sys : System) => selection?.isNone && run.isEmpty && full && fullOnlyHere shardI shardN sys.name
   let searched := fun (sys : System) => match selection? with
     | some names => names.contains sys.name
-    | none => !fullOnly.contains sys.name && !namedOnly.contains sys.name && !modelSystems.any (·.1 == sys.name) ||
-      modelSystems.any fun (name, index) => name == sys.name && run.contains (2, index)
+    | none => !fullOnly.contains sys.name && !namedOnly.contains sys.name && !sys.splitCheck &&
+      !modelSystems.any (·.1 == sys.name) || modelSystems.any fun (name, index) => name == sys.name && run.contains (2, index)
   let fixedCount := (fixed.filter fun sys => outlier sys || searched sys).size
   let initialFixedCount := (fixed.filter searched).size
   let sweepSystems := if !run.isEmpty then run.size else
