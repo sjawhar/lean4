@@ -2908,9 +2908,7 @@ public def Module.recompileInto (mod : Module) (dir : FilePath) :
     let finals := mod.mkArtifacts presetup.srcFile presetup.isModule
     let place (f : FilePath) : FilePath := dir / (f.fileName.getD f.toString)
     let outputs : ModuleArtifacts := {finals with
-      olean? := finals.olean?.map place, oleanServer? := finals.oleanServer?.map place
-      oleanPrivate? := finals.oleanPrivate?.map place, ilean? := finals.ilean?.map place
-      irSig? := finals.irSig?.map place, ir? := finals.ir?.map place, c? := finals.c?.map place
+      olean? := finals.olean?.map place, ilean? := finals.ilean?.map place, c? := finals.c?.map place
       bc? := finals.bc?.map place}
     IO.FS.createDirAll dir
     let srcName := mod.sourceName presetup.srcFile
