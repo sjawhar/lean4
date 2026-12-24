@@ -287,6 +287,7 @@ def helpDecide :=
 
 USAGE:
   lake decide --compile <COMPILE.json> [--entry <ENTRY.json>]...
+              [--graph-record <record>] [--part-digests <file>]
               [--store <dir>|<url>] --out <DECISION.json>
 
 Decides the compile COMPILE.json describes, as `lake build` decides a module:
@@ -296,20 +297,39 @@ store of the workspace in the current directory, read through to the shared
 store (see `lake cache help usage-entries`). Its candidates are the given
 entries (each put into the store's `cas/` first) or, with none, the entries
 the store's index holds for the compile's identity. With `--store`, it reads
-no workspace configuration. Writes the DECISION.json line to <DECISION.json>
-whatever the verdict."
+no workspace configuration; a store given so that has no `ctl/cutoff` naming
+its identity keeps nothing (`store-unreadable`).
+
+--graph-record: the module's OneGraph record (its line of lean-graph.jsonl).
+A record of another `version` compiles with rule `version`; one whose `name`,
+`components`, `is_module`, `prelude`, `precompile` or `imports` differ from
+COMPILE.json's, or whose `source` is not COMPILE.json's and the digest of the
+bytes at `source_path`, compiles with rule `binding`.
+
+--part-digests: a JSON object from each part path COMPILE.json's
+`importArts` names to its digest (`<sha256 hex>` or `<sha256 hex>:<size>`),
+which the binding check takes instead of hashing that part.
+
+Writes the DECISION.json line to <DECISION.json> whatever the verdict."
 
 def helpUsage :=
-"Read and audit the decision's records, and turn the cutoff off
+"Read and audit the decision's records, and turn the cutoff off and on
 
 USAGE:
   lake usage dump <file>
   lake usage identity --compile <COMPILE.json>
   lake usage audit sample --n <N> [--seed <S>] [--json]
+  lake usage audit clean --commit <SHA> --manifest <M>... [--json]
+    [--clean-manifest <file> [--confirm-manifest <file> --confirm-manifest <file>]]
+    [--audit-run <ID> --target <dir>|<url> --staging <dir>|<url> [--attempt <N>]]
+    [--store <dir>|<url>]
+  lake usage audit ingest --evidence <file> --commit <SHA> --run <RUN>
+    --attempt <N> [--json] [--store <dir>|<url>]
   lake usage control show [--json] [--store <dir>|<url>]
   lake usage control init [--store-id <ID>] [--json] [--store <dir>|<url>]
   lake usage control disable --reason <R> [--commit <SHA>] [--toolchain <githash>]
     [--generation <G>] [--store-id <ID>] [--json] [--store <dir>|<url>]
+  lake usage control enable --audit-run <ID> [--json] [--store <dir>|<url>]
 
 dump       prints a question trace (.qtrace), a contribution record
            (.qcontrib) or an ENTRY.json for people
@@ -323,6 +343,31 @@ audit sample
            `sampled` and `differ`). Exits 0 when none differs, 1 when one
            does, and 2, printing `audit: UNKNOWN: no kept module to sample`,
            when the workspace has no kept module.
+audit clean
+           compares each module a cutoff build of <SHA> kept (each --manifest:
+           a manifest file or a shared store's manifest URL) with a clean
+           compile of the same identity: a clean `lake build` of the workspace,
+           which must be at <SHA> and have no build directory, with the cutoff
+           and every cache off; or --clean-manifest, an external builder's clean
+           build. A mismatch is compiled twice more (in Lake mode by Lake; else
+           the two --confirm-manifest files): when the two agree with each other
+           and differ from the kept outputs, it is confirmed and the cutoff is
+           disabled; when they differ from each other, the module is
+           nondeterministic. Prints one line per mismatch, nondeterministic or
+           not comparable module, then `usage audit: <N> kept modules
+           recompiled, <D> differ`. With --audit-run, each --manifest is the
+           builder whose manifest of <SHA> the --staging store holds, and the
+           audit records its result as `ctl/audits/<ID>` in the --target store,
+           once. Exits 0, 1 (confirmed; disabled), 2 (`UNKNOWN`: nothing could be
+           compared), 3 (mismatches wait for --confirm-manifest: `usage audit:
+           needs confirmation: <module>`) or 4 (a record of the run is there).
+audit ingest
+           the merge-queue sample's evidence, made by a job that ran the merge
+           group's code: refused whole (exit 4) unless its run, attempt and
+           commit are the given ones and its control generation is the store's
+           now; each module's kept entry is read from the store itself, and only
+           a mismatch its two fresh compiles agree on disables the cutoff. Lines
+           and exits as `audit clean`.
 control show
            prints the store's `ctl/cutoff`: `usage control: enabled,
            generation <G>` or `usage control: disabled, generation <G>: <reason>
@@ -342,6 +387,14 @@ control disable
            goes to the decision again. The write is conditional on the control
            it read; with --generation, it is made only while the control's
            generation is <G>.
+control enable
+           turns the cutoff on again, one generation later, on the clean audit
+           recorded as `ctl/audits/<ID>`: the record must be of this store, of
+           the disable now in force (its generation and time), of a run made with
+           the cutoff on in a staging store of its own on a toolchain other than
+           the one the disable names, later than the disable, and pass by its
+           counts (it kept something, compared every kept module, and found none
+           differing, nondeterministic or not comparable).
 
 Every write keeps the store identity it reads: one given with --store-id that
 differs is refused before any write. The commands exit 0 when the control is as
