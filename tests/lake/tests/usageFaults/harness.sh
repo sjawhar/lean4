@@ -353,7 +353,7 @@ run_case() {
   if [ -s "$UF_OUT.fails" ]; then
     echo "-- the builds of $c:"
     for l in $(seq 0 $last) clean; do
-      grep -E '(Built|Replayed|Kept|Compiling|error)' "$UF_OUT.$l.log" | sed "s/^/[$l] /" || true
+      grep -E '(Built|Replayed|Kept|Compiling|error|warning)' "$UF_OUT.$l.log" | sed "s/^/[$l] /" || true
     done
     return 1
   fi
