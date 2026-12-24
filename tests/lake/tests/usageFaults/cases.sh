@@ -1153,6 +1153,17 @@ ref_entry_obs=T.B
 ref_entry_twin_s0() { ref_files 'def b0 : Nat := 0'; }
 ref_entry_twin_s1() { ref_a 24; }
 ref_entry_twin_check() { uf_expect T.B keep; uf_expect T.C keep; }
+# The same entry behind A's default `extra` item (its view's `moduleDigest`, C1 row 17): B reads nothing of the
+# extension but records A as an extra module use, its one dependency on A beyond the import; A's view has an unvouched
+# row, so its `moduleDigest` is the unvouched marker and B's `extra` answer never holds: B compiles when the referenced
+# value changes. Twin: B records no extra use (its extra answer about A is never asked): kept.
+ref_b_extra=$'def b0 : Nat := 0\nrun_cmd Lean.recordExtraModUse `T.A false'
+ref_extra_s0() { ref_files "$ref_b_extra"; }
+ref_extra_s1() { ref_a 24; }
+ref_extra_check() { uf_expect T.B compile question '^extra T\.A'; }
+ref_extra_twin_s0() { ref_files 'def b0 : Nat := 0'; }
+ref_extra_twin_s1() { ref_a 24; }
+ref_extra_twin_check() { uf_expect T.B keep; uf_expect T.C keep; }
 
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
@@ -1171,4 +1182,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
-  ref_entry ref_entry_twin"
+  ref_entry ref_entry_twin ref_extra ref_extra_twin"
