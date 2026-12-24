@@ -179,7 +179,7 @@ def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
     | .ok b => pure b
     | .error e => refuse {rule := .binding, detail := s!"{path}: {e}"}
   let sha256 := sha256Bytes bytes
-  if let some contrib := (← m.contribs.get)[sha256.hex]? then return {contrib, sha256, path}
+  if let some contrib := (← m.contribs.get).find? sha256.hex then return {contrib, sha256, path}
   match Contrib.version? bytes with
   | some v => unless v == Contrib.version do refuse {rule := .version, detail := s!"{path}: version {v}"}
   | none => refuse {rule := .binding, detail := s!"{path} is not a contribution record"}

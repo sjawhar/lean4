@@ -77,7 +77,7 @@ def ClosureModule.keyFor (cm : ClosureModule) (inServer : Bool) (q : Question) :
 def declarerQuestion (n : Name) : Question :=
   {kind := .const, names := #[n], selector := .loaded, field := .exact}
 
-/-- Adds one record view's items to the index, once per record and view. -/
+/-- Adds one record view's items to the index, once per record and view, in one update of each shared map. -/
 def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Array (Question × Digest))
     (countDeclarers : Bool) : BaseIO Unit := do
   let contrib := cm.loaded.sha256.hex
@@ -85,15 +85,15 @@ def Memo.indexItems (m : Memo) (cm : ClosureModule) (key : String) (items : Arra
   if (← m.indexed.get).contains slot then return
   m.index.modify fun idx => items.foldl (init := idx) fun idx (q, d) =>
     let c : Contributor := {module := cm.name, contrib, view := key, digest := d}
-    idx.alter q fun cs? => some ((cs?.getD #[]).push c)
+    idx.insert q (((idx.find? q).getD #[]).push c)
   if countDeclarers then
-    for (q, _) in items do
-      if q.kind == .const && q.field == .exact then
-        let n := q.names[0]!
-        let count ← m.declarers.modifyGet fun ds =>
-          let c := ds.getD n 0 + 1
-          (c, ds.insert n c)
-        if count ≥ 2 then m.duplicated.modify (·.insert n)
+    let names := items.filterMap fun (q, _) =>
+      if q.kind == .const && q.field == .exact then q.names[0]? else none
+    let dups ← m.declarers.modifyGet fun ds =>
+      names.foldl (init := (#[], ds)) fun (dups, ds) n =>
+        let count := (ds.find? n).getD 0 + 1
+        (if count ≥ 2 then dups.push n else dups, ds.insert n count)
+    unless dups.isEmpty do m.duplicated.modify fun s => dups.foldl (·.insert ·) s
   m.indexed.modify (·.insert slot)
 
 /--
@@ -142,7 +142,7 @@ public def Answerer.ofClosure (c : Closure) (githash : String) (memo : Memo) (ex
 
 /-- The holders of an item under `q` in this closure, each through the view `q`'s selector chooses, in import order. -/
 def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Digest)) := do
-  let some cs := (← a.memo.index.get)[q.itemKey]? | return #[]
+  let some cs := (← a.memo.index.get).find? q.itemKey | return #[]
   let held := cs.filterMap fun c => do
     let i ← a.closure.position[c.module]?
     let cm ← a.closure.modules[i]?
@@ -163,7 +163,7 @@ with its exact digest, declarers in import order. Only names that two indexed re
 declarers. -/
 def Answerer.closureLoads (a : Answerer) : BaseIO Digest := do
   let mut rows := #[]
-  for n in (← a.memo.duplicated.get) do
+  for n in (← a.memo.duplicated.get).fold (·.push ·) #[] do
     for (m, d) in ← a.holders (declarerQuestion n) do
       let some cm := a.closure.find? m | continue
       if (cm.constRow? cm.loadedView n).any (·.kinds &&& 1 != 0) then rows := rows.push (n, m, d)

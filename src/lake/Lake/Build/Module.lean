@@ -1014,9 +1014,10 @@ def LeanLib.neededInputFiles (self : LeanLib) : FetchM (Array (FilePath × Bool)
 
 /--
 The hashes this process took of the files it hands compiles (`handedFileHash`), each with the object it read the bytes
-from at rest (`withFileObj`).
+from at rest (`withFileObj`). A persistent map: every module job updates it, and a value shared between threads is
+never updated in place, so an array-backed map would be copied whole on every update.
 -/
-builtin_initialize handedHashes : IO.Ref (Std.HashMap String (FileObj × Hash)) ← IO.mkRef {}
+builtin_initialize handedHashes : IO.Ref (Lean.PersistentHashMap String (FileObj × Hash)) ← IO.mkRef {}
 
 /--
 The hash of the bytes of `p`, a file Lake hands a compile (`ModulePreSetup.neededFiles`, `ModulePreSetup.libFiles`), or
@@ -1026,7 +1027,7 @@ files and a shared dynlib once per build.
 -/
 def handedFileHash (p : FilePath) : BaseIO (Option Hash) := do
   if let some obj ← fileObj? p then
-    if let some (o, h) := (← handedHashes.get).get? p.toString then
+    if let some (o, h) := (← handedHashes.get).find? p.toString then
       if o == obj then return some h
   let (h?, obj?) ← withFileObj p (computeBinFileHash p).toBaseIO
   let .ok h := h? | return none

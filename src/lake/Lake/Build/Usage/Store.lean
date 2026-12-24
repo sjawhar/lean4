@@ -8,6 +8,8 @@ prelude
 public import Lean.Util.ModuleUsage.Contrib
 public import Lake.Config.Cache
 public import Lake.Build.Usage.Contracts
+public import Lean.Data.PersistentHashMap
+public import Lean.Data.PersistentHashSet
 import Lake.Util.IO
 
 /-!
@@ -72,20 +74,25 @@ public structure Contributor where
   view : String
   digest : Digest
 
-/-- What one build shares between its decisions. -/
+/--
+What one build shares between its decisions. Every module job of the build reads and updates these maps, so each is a
+persistent map: an update copies only the path to its entry. (A value a reference shares between threads is never
+updated in place, so an array-backed map copied all its buckets on every update: a toolchain closure of 668 records
+took about a minute to index.)
+-/
 public structure Memo where
-  files : IO.Ref (Std.HashMap String FileDigest)
+  files : IO.Ref (PersistentHashMap String FileDigest)
   /-- Each record read, by the hex of its SHA-256. -/
-  contribs : IO.Ref (Std.HashMap String Contrib)
+  contribs : IO.Ref (PersistentHashMap String Contrib)
   /-- From each question's item key (`Question.itemKey`) to every contributor of an item under it, over the records
   indexed so far (`indexed`). -/
-  index : IO.Ref (Std.HashMap Question (Array Contributor))
+  index : IO.Ref (PersistentHashMap Question (Array Contributor))
   /-- The record views already in `index`, as `<sha256>:<view>`. -/
-  indexed : IO.Ref (Std.HashSet String)
+  indexed : IO.Ref (PersistentHashSet String)
   /-- How many indexed loaded views of records declare each name. -/
-  declarers : IO.Ref (Std.HashMap Name Nat)
+  declarers : IO.Ref (PersistentHashMap Name Nat)
   /-- The names that two or more indexed loaded views declare: the only names `closureLoads` can list. -/
-  duplicated : IO.Ref (Std.HashSet Name)
+  duplicated : IO.Ref (PersistentHashSet Name)
   /-- The toolchain manifest's exact projection (path under the root to 64 hex), with the root it was read under. -/
   toolchain : IO.Ref (Option (String × (String → Option String)))
 
@@ -99,7 +106,7 @@ public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do
   let key := path.toString
   let stamp? ← fileStamp path
   if let some stamp := stamp? then
-    if let some d := (← m.files.get)[key]? then
+    if let some d := (← m.files.get).find? key then
       if d.stamp == stamp then return d.sha256
   let sha256 ← Lake.sha256File path
   if let some stamp := stamp? then
