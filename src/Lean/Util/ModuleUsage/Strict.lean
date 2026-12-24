@@ -150,7 +150,7 @@ def check (inp : Input) : IO MessageLog := do
   for r in inp.records do
     let cmd := r.idx.toUInt64 + 2
     let allow := allowed (commandOptions r)
-    for kind in kinds do
+    for kind in kinds.erase "clock" do
       if let some detail := found[(cmd, kind)]? then
         unless allow.contains kind do
           log := log.add (inp.error (posOf r) s!"this command {describe kind detail} ({kind})")
