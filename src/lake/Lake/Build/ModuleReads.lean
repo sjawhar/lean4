@@ -605,7 +605,7 @@ observation is, in this order:
   outside the compile's own objects, every `system` entry, a query of the machine's state with no object, every `tcp`
   and `udp` entry, an operation on a socket, every `mapping` entry, an object the loader mapped that matched no file at
   its path, and every `dlsearch` entry of a search the record could not bind (`unbound`), and on the build service,
-  every `dlsearch` entry.
+  every `dlsearch` entry but the file the loader found at a handed name, which is keyed as that name's `dlopen` is.
 
 A `remove`, `rmdir`, `rename` or `link` (whose success or failure observes what is at the name) is scratch only in a
 scratch directory, or where the compile allocated that object (device and inode) at that very name: it frees or moves
@@ -730,11 +730,14 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
       else
         continue
     if dev == "" && inScratchDir then continue
-    -- A place the loader's search for a library a load pulled in looked at: keyed locally with a check of what it saw
-    -- there, where the path names it; on the build service the paths are the service's. A file Lake handed the compile
-    -- (`ReadInputs.raw`, a dynlib or plugin it loaded) is in its key, or left out of its trace on purpose
-    -- (`platformIndependent`), so its check is not one of those Lake's trace route makes (`ModuleReads.checks`)
+    -- A place the loader's search for a library a load pulled in looked at, or the file the loader opened a new object
+    -- at: keyed locally with a check of what it saw there, where the path names it; on the build service the paths are
+    -- the service's, and only a handed name where the loader found a file is keyed, as its `dlopen` is: the input root
+    -- holds the bytes of the action's input digests. A file Lake handed the compile (`ReadInputs.raw`, a dynlib or
+    -- plugin it loaded) is in its key, or left out of its trace on purpose (`platformIndependent`), so its check is not
+    -- one of those Lake's trace route makes (`ModuleReads.checks`)
     if op == "dlsearch" then
+      if !inp.identity && dev != "" && read != "varied" && p?.any inp.raw.contains then continue
       match p?.bind fun p => if inp.identity then searchCheck p state dev read else none with
       | some c =>
         checks := checks.push c
