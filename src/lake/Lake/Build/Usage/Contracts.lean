@@ -10,6 +10,7 @@ public import Lean.Data.Json
 public import Lake.Util.Sha256
 public import Lean.Util.ModuleUsage.Trace
 public import Lean.Util.ModuleUsage.Contrib
+import Lean.LoadDynlib
 import Init.Data.String.Legacy
 import Init.Data.String.TakeDrop
 import Init.While
@@ -95,28 +96,19 @@ public instance : FromJson LoadedFile := ⟨fun j => do
   exactKeys "loaded file" j #["path", "sha256"]
   return {path := ← j.getObjValAs? FilePath "path", sha256 := ← j.getObjValAs? Sha256 "sha256"}⟩
 
-/-- A plugin the compile loads: its library's bytes and the initializer symbol it runs, two of which one library can
-export with different effects. -/
+/-- A plugin the compile loads: its library's bytes and the initializer `lean` gets for it (`Plugin.initFn?`). -/
 public structure PluginFile where
   path : FilePath
-  initFn : String
+  initFn? : Option String
   sha256 : Sha256
 
 public instance : ToJson PluginFile := ⟨fun f =>
-  Json.mkObj [("path", toJson f.path), ("initFn", toJson f.initFn), ("sha256", toJson f.sha256)]⟩
+  Json.mkObj [("path", toJson f.path), ("initFn", optJson f.initFn?), ("sha256", toJson f.sha256)]⟩
 public instance : FromJson PluginFile := ⟨fun j => do
   exactKeys "plugin" j #["initFn", "path", "sha256"]
   return {
-    path := ← j.getObjValAs? FilePath "path", initFn := ← j.getObjValAs? String "initFn"
+    path := ← j.getObjValAs? FilePath "path", initFn? := ← optField j "initFn"
     sha256 := ← j.getObjValAs? Sha256 "sha256" }⟩
-
-/-- The initializer symbol `Lean.loadPlugin` runs for `p`: its `initFn?`, else `initialize_` and the library's file
-stem without a `lib` prefix and a `_shared` suffix (`src/Lean/LoadDynlib.lean`); `none` for a file with no stem,
-which `loadPlugin` refuses. -/
-public def effectiveInitFn (p : Plugin) : Option String := do
-  if let some fn := p.initFn? then return fn
-  let stem ← p.path.fileStem
-  return s!"initialize_{stem.dropPrefix "lib" |>.dropSuffix "_shared"}"
 
 /--
 COMPILE.json (C3): one candidate compile as its `lean` run gets it. Paths (`sourcePath`, `leanPath`, the setup's
@@ -334,8 +326,9 @@ public def compileIdentity (c : CompileSpec) : Sha256 :=
     ("imports", Lean.toJson c.imports),
     ("options", Lean.toJson c.setup.options),
     ("package", optJson c.setup.package?),
+    -- one library can export two initializers with different effects
     ("plugins", .arr <| c.plugins.map fun p =>
-      Json.mkObj [("initFn", Lean.toJson p.initFn), ("sha256", Lean.toJson p.sha256)]),
+      Json.mkObj [("initFn", optJson (pluginInitFnName p.path p.initFn?)), ("sha256", Lean.toJson p.sha256)]),
     ("dynlibs", Lean.toJson (c.dynlibs.map (·.sha256))),
     ("lean_flags", Lean.toJson (normalizeFlags c.leanFlags #[c.sourcePath.toString, c.sourceName])),
     ("env", envJson (identityEnv c.env c.toolchainRoot)),

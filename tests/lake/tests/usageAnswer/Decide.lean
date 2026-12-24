@@ -1,4 +1,5 @@
 import Lake.Build.Usage.SelfCheck
+import Lake.Build.ModuleReads
 
 /-!
 `decide`'s steps (C5) on a synthetic workspace: a root `M` that imports `A`, with `A`'s `.olean` and record on disk,
@@ -39,7 +40,7 @@ def mkWorld (dir : FilePath) (edit : Contrib → Contrib := id) (imports : Array
   let c := edit {module := `A, isModule := false, isPrelude := true, imports := #[], outputs := #[("olean", sha256 olean)]}
   let bytes := c.withModuleDigest.encode
   IO.FS.writeBinFile (dir / "A.qcontrib") bytes
-  return {dir, spec := specOf dir (sha256Bytes bytes) imports, store := ← Store.ofDir (dir / "store")}
+  return {dir, spec := specOf dir (sha256Bytes bytes) imports, store := ← Store.ofDir (dir / "store") dir}
 
 /-- The trace of `w`'s compile, with no question. -/
 def World.trace (w : World) : Trace := {
@@ -65,6 +66,17 @@ def World.addEntry (w : World) (t : Trace) (stamp : Nat := 0) (traceBytes? : Opt
     toolchain := "g", compiler := w.spec.compilerDigest, writer := "lake", commit := none
     createdAt := s!"2026-12-24T00:00:{stamp}Z" }
   w.store.write entry
+
+/-- Puts `checks` into the store as an entry's `reads` blob (`ReadCheck.toJsonSet`). -/
+def World.putChecks (w : World) (checks : Array ReadCheck) : IO Sha256 :=
+  w.store.putBytes (canonicalJson (ReadCheck.toJsonSet checks)).toUTF8
+
+/-- Writes `bytes` at `rel` under `dir`, and returns the check that the bytes there are these. -/
+def checkedFile (dir : FilePath) (root rel : String) (bytes : String) : IO ReadCheck := do
+  let path := dir / rel
+  if let some p := path.parent then IO.FS.createDirAll p
+  IO.FS.writeFile path bytes
+  return {path := s!"{root}:{rel}", op := "read", expect := s!"sha256:{(sha256Bytes bytes.toUTF8).hex}"}
 
 def ruleOf : Verdict → String
   | .keep _ => "keep"
@@ -198,6 +210,56 @@ def main : IO UInt32 := do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
     return {w with spec := {w.spec with toolchainGithash := "h"}}
+  -- file checks (`ReadCheck`): re-observed before a keep, rooted at the workspace (`ws:`) and the toolchain (`tc:`)
+  expectRule failures "an entry whose workspace file check holds" "keep" fun dir => do
+    let w ← mkWorld dir
+    let c ← checkedFile dir "ws" "data/in.txt" "input"
+    discard <| w.addEntry w.trace (reads := some (← w.putChecks #[c]))
+    return w
+  expectRule failures "an entry whose workspace file changed" "io" fun dir => do
+    let w ← mkWorld dir
+    let c ← checkedFile dir "ws" "data/in.txt" "input"
+    discard <| w.addEntry w.trace (reads := some (← w.putChecks #[c]))
+    IO.FS.writeFile (dir / "data/in.txt") "inpuT"
+    return w
+  expectRule failures "an entry whose workspace file is gone" "io" fun dir => do
+    let w ← mkWorld dir
+    let c ← checkedFile dir "ws" "data/in.txt" "input"
+    discard <| w.addEntry w.trace (reads := some (← w.putChecks #[c]))
+    IO.FS.removeFile (dir / "data/in.txt")
+    return w
+  expectRule failures "an entry whose looked-up file now exists" "io" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace (reads := some (← w.putChecks #[{path := "ws:opt.txt", op := "stat", expect := "absent"}]))
+    IO.FS.writeFile (dir / "opt.txt") ""
+    return w
+  expectRule failures "an entry whose toolchain file check holds" "keep" fun dir => do
+    let w ← mkWorld dir
+    let c ← checkedFile (dir / "toolchain") "tc" "lib/lean/Lake/Version.olean" "lake version"
+    discard <| w.addEntry w.trace (reads := some (← w.putChecks #[c]))
+    return w
+  expectRule failures "an entry whose toolchain file changed" "io" fun dir => do
+    let w ← mkWorld dir
+    let c ← checkedFile (dir / "toolchain") "tc" "lib/lean/Lake/Version.olean" "lake version"
+    discard <| w.addEntry w.trace (reads := some (← w.putChecks #[c]))
+    IO.FS.writeFile (dir / "toolchain/lib/lean/Lake/Version.olean") "lake version 2"
+    return w
+  expectRule failures "the newest entry's file changed and an older one's checks hold" "keep" fun dir => do
+    let w ← mkWorld dir
+    let old ← checkedFile dir "ws" "a.txt" "a"
+    discard <| w.addEntry w.trace (stamp := 1) (reads := some (← w.putChecks #[old]))
+    let new ← checkedFile dir "ws" "b.txt" "b"
+    discard <| w.addEntry w.trace (stamp := 2) (reads := some (← w.putChecks #[new]))
+    IO.FS.writeFile (dir / "b.txt") "B"
+    return w
+  expectRule failures "an entry whose read checks are missing from the store" "store-unreadable" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace (reads := some (sha256Bytes "never stored".toUTF8))
+    return w
+  expectRule failures "an entry whose read checks are of another version" "store-unreadable" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace (reads := some (← w.store.putBytes "{\"checks\":[],\"v\":2}".toUTF8))
+    return w
   -- the index keeps the newest `indexSize` entries, newest first
   IO.FS.withTempDir fun dir => do
     let w ← mkWorld dir

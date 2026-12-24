@@ -7,6 +7,7 @@ module
 prelude
 public import Lean.Util.ModuleUsage.Trace
 public import Lake.Build.Usage.Answer
+public import Lake.Build.ModuleReads
 import Lean.Util.ToolchainDigest
 
 /-!
@@ -226,11 +227,17 @@ public def contribSource (spec : CompileSpec) (store : Store) (failure : IO.Ref 
       failure.set (some {r with provider? := r.provider?.getD m})
       throw <| IO.userError r.render
 
-/-- One stored candidate, read and bound to this compile (C5 step 5). -/
+/-- The roots of the file checks of `spec`'s entries in `store` (`ReadCheck.rooted` when an entry is written,
+`ReadCheck.check` when one is decided): the store's workspace and the compile's toolchain. -/
+public def Store.readRoots (store : Store) (spec : CompileSpec) : ReadRoots :=
+  {workspace := store.workspace, toolchain := spec.toolchainRoot}
+
+/-- One stored candidate, read and bound to this compile (C5 step 5), with its file checks. -/
 structure Candidate where
   name : EntryName
   entry : Entry
   trace : Trace
+  checks : Array ReadCheck
 
 /-- Reads and binds candidate `name` (C5 step 5). -/
 def readCandidate (spec : CompileSpec) (store : Store) (identity : Sha256) (name : EntryName) :
@@ -254,14 +261,25 @@ def readCandidate (spec : CompileSpec) (store : Store) (identity : Sha256) (name
     refuse {rule := .binding, detail := s!"the trace of entry {name} names another compile"}
   unless (trace.runtimeDigest.map hexOfBytes) == (spec.runtimeDigest.map (·.hex)) do
     refuse {rule := .binding, detail := s!"the trace of entry {name} ran under another runtime"}
-  return {name, entry, trace}
+  let checks ← match entry.reads with
+    | none => pure #[]
+    | some h =>
+      let text ← match ← store.readBlob h with
+        | .ok b => pure (String.fromUTF8? b)
+        | .error e => refuse {rule := .storeUnreadable, detail := s!"file checks of entry {name}: {e}"}
+      match (text.elim (.error "not UTF-8") Json.parse) >>= ReadCheck.fromJsonSet? with
+      | .ok cs => pure cs
+      | .error e => refuse {rule := .storeUnreadable, detail := s!"file checks of entry {name}: {e}"}
+  return {name, entry, trace, checks}
 
-/-- Observes an entry's file checks again (its `reads` blob): none holds until their reader is wired, so an entry
-with any is not kept. -/
-def observe (c : Candidate) : IO IoResult := do
-  match c.entry.reads with
-  | none => return .holds
-  | some h => return .changed s!"reads:{h}" "this Lake does not observe file checks yet"
+/-- Observes a candidate's file checks again: the first that does not hold, with what differs. -/
+def observe (roots : ReadRoots) (c : Candidate) : IO IoResult := do
+  for chk in c.checks do
+    match ← (chk.check roots).toBaseIO with
+    | .ok none => pure ()
+    | .ok (some what) => return .changed chk.path what
+    | .error e => return .changed chk.path s!"cannot be checked: {e}"
+  return .holds
 
 /-- The record of a decision. -/
 def recordOf (spec : CompileSpec) (identity? : Option Sha256) (v : Verdict) (candidates questions answerNs
@@ -282,9 +300,9 @@ The decision for one candidate compile (C5), in this order, each failure a `comp
 3. every closure module's record binds the parts the compile loads, and is the one its producer recorded: `binding`.
 4. no closure module read past the seal or recorded incompletely, and none opens a sealed internal with `import all`:
    `sealed-closure`, `incomplete-closure`, `seal-breach`.
-5. the identity's entries (`entries?`, else the store's index): each must read, and its trace decode, name this
-   identity and carry this runtime: else `binding`, `store-unreadable` or `version`.
-6. `decidePure`.
+5. the identity's entries (`entries?`, else the store's index): each must read, its trace decode, name this identity
+   and carry this runtime, and its file checks read: else `binding`, `store-unreadable` or `version`.
+6. `decidePure`, whose file checks are observed again under `Store.readRoots`.
 -/
 public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array EntryName) := none) :
     IO (Verdict × DecisionRecord) := do
@@ -331,11 +349,15 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
     for (q, _) in cand.trace.questions do
       unless answers.contains q do answers := answers.insert q (← answerer.answer q)
   let answerNs := (← IO.monoNanosNow) - t0
-  let mut ios : Std.HashMap String IoResult := {}
-  for (cand?, _) in cands do
-    if let some cand := cand? then ios := ios.insert cand.name.hex (← observe cand)
   -- every question of every candidate is in the table; a lookup that misses holds nothing
   let answer (q : Question) : Answer := answers.getD q (Answer.unanswered "not computed")
+  -- a candidate's files are observed only when nothing before them refuses it (`candidateFailure`'s order)
+  let roots := store.readRoots spec
+  let mut ios : Std.HashMap String IoResult := {}
+  for (cand?, _) in cands do
+    let some cand := cand? | continue
+    if cand.trace.flags.isEmpty && (firstChanged cand.trace answer).isNone then
+      ios := ios.insert cand.name.hex (← observe roots cand)
   let io : IoCheck := fun n => ios.getD n.hex (.changed n.hex "not observed")
   let valid := cands.filterMap (·.1) |>.map fun c => (c.name, c.entry, c.trace)
   -- a candidate that could not be read is reported when it is newer than every candidate that was
