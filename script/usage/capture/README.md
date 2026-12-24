@@ -39,12 +39,14 @@ under `gs://theorem-build-io/out/linux/LINUX-2693/capture/CORPUS/REV12/`:
 
 | Object | What it holds |
 | --- | --- |
-| `{base,head,head-aa}/records.tar.zst` | every file under the build directories with a record extension (`--exts`: `.qtrace`, `.qcontrib`, `.qtimes`, and the older `.usepack`, `.usage`, `.resolved`, `.usekey`, `.usekeyviews`, `.usebind`, `.bodyreads`, `.reads.json`), by its path in the tree |
+| `{base,head,head-aa}/records.tar.zst` | every file under the build directories with a record extension (`--exts`: `.qtrace`, `.qcontrib`, `.qtimes`, `.setup.json`, `.compile.json`, and the older `.usepack`, `.usage`, `.resolved`, `.usekey`, `.usekeyviews`, `.usebind`, `.bodyreads`, `.reads.json`), by its path in the tree |
+| `{base,head,head-aa}/store.tar.zst` | the build's usage store (`LAKE_CACHE_DIR/usage/v1`, a new directory per build) without output blobs: `idx/`, `ctl/`, the entries the indexes name and the records each entry names |
+| `{base,head,head-aa}/decisions.jsonl.zst` | the build's decision records (`LAKE_USAGE_DECISIONS`) |
 | `{base,head,head-aa}/outputs.json` | per module: the SHA-256 of `.olean`, `.olean.server`, `.olean.private`, `.ilean`, `.ir`, `.ir.sig`, `.c` and of its messages, its source file's path and SHA-256, and Lake's local hash |
-| `{base,head,head-aa}/result.json` | the build's exit code, times, source tree manifest, record counts read back from the archive, and the pod's memory peak so far |
+| `{base,head,head-aa}/result.json` | the build's exit code, times, source tree manifest, the pod's memory peak so far, and the counts of its records (read back from the archive), its store and its decisions |
 | `{base,head,head-aa}/build.log.zst`, `build-tail.log`, `module-times.tsv` | the build's log and Lake's module times |
 | `truth.tsv` | one line per module of either build (below) |
-| `summary.json` | the inputs, machine, toolchain, each build's result and the truth's figures; `status` is `ok` only when every build passed and every records archive holds records |
+| `summary.json` | the inputs, machine, toolchain, each build's result and the truth's figures; `status` is `ok` only when every build passed, every records archive holds records and no build kept a module |
 | `log.txt`, `timeline.txt` | the Job's own log |
 
 Each build's objects go up as the build ends.

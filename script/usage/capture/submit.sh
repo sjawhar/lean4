@@ -20,7 +20,8 @@ BUCKET=theorem-build-io
 TESTER=out/linux/LINUX-4034/chain/tester
 IN=in/linux/LINUX-2693/capture
 OUTROOT=out/linux/LINUX-2693/capture
-EXTS_DEFAULT='qtrace qcontrib qtimes usepack usage resolved usekey usekeyviews usebind bodyreads reads.json'
+EXTS_DEFAULT='qtrace qcontrib qtimes setup.json compile.json usepack usage resolved usekey usekeyviews usebind bodyreads
+  reads.json'
 
 die() { echo "submit.sh: $*" >&2; exit 2; }
 run='' base='' head='' rev='' aa=false dry=false source_from=store toolchain='' exts=$EXTS_DEFAULT

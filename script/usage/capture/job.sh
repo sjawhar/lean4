@@ -87,19 +87,21 @@ for k, v in sorted(json.load(sys.stdin).items()):
     print(f"{k}={v}")')
 # The environment of every build: the toolchain first on PATH, and Lake's artifact cache, remote caches, remote
 # execution and the build service off (the LINUX-4034 chain harness's cache-off idiom: LB_BENCHMARK=1 lets
-# tools/lb.sh honour LAKE_ARTIFACT_CACHE=false, and a regular file as LAKE_CACHE_DIR holds no entry), so that every
-# module of a build is compiled in it. Variables that would choose another toolchain, cache or record are cleared.
-: > "$S/lake-cache-file"
+# tools/lb.sh honour LAKE_ARTIFACT_CACHE=false), so that every module of a build is compiled in it. LAKE_CACHE_DIR is a
+# new empty directory per build: the usage store (`usage/v1`) is written there, and no build reads another's entries.
+# Variables that would choose another toolchain, cache or record are cleared.
 CLEARED=(ELAN ELAN_HOME ELAN_TOOLCHAIN LAKE LAKE_HOME LEAN LEAN_GITHASH LEAN_PATH LEAN_SRC_PATH LEAN_NUM_THREADS
   LAKE_CONFIG LAKE_CACHE_TOKEN_CMD LAKE_USAGE_DECISIONS LAKE_USAGE_KEYS_OFF LAKE_USAGE_CUTOFF_KEEP LEAN_CC
   BUILD_REMOTE_CONFIG_DIR MACHCSL_BUILD_SERVICE LAKE_REMOTE_CACHE LAKE_REMOTE_EXEC)
 # Lake's pool is sized by the pod's CPU limit (tools/lb.sh's LB_JOBS), not by the node's CPUs, which nproc shows: each
 # `lean` maps its imports' .olean files, so one process per node CPU can pass the pod's memory limit.
 JOBS=$(input size cpu)
+CACHE=
+DECISIONS=
 benv() {  # CMD...: CMD in the build environment
   env "${CLEARED[@]/#/-u}" HOME="$S/home" PATH="$TC/bin:$PATH" LEAN_SYSROOT="$TC" LB_BENCHMARK=1 \
-    LAKE_ARTIFACT_CACHE=false MACHCSL_LAKE_REMOTE=off LAKE_CACHE_DIR="$S/lake-cache-file" BUILD_SLOT_PRIO=p1 \
-    LB_JOBS="$JOBS" ${LEAN_CC:+LEAN_CC="$LEAN_CC"} "${BUILD_ENV[@]}" "$@"
+    LAKE_ARTIFACT_CACHE=false MACHCSL_LAKE_REMOTE=off LAKE_CACHE_DIR="$CACHE" BUILD_SLOT_PRIO=p1 LB_JOBS="$JOBS" \
+    ${DECISIONS:+LAKE_USAGE_DECISIONS="$DECISIONS"} ${LEAN_CC:+LEAN_CC="$LEAN_CC"} "${BUILD_ENV[@]}" "$@"
 }
 
 phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its outputs, records and log
@@ -107,7 +109,8 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   mkdir -p "$dir"
   start=$(date -u +%FT%TZ)
   stamp "$name: start"
-  rm -rf "$TREE" && mkdir -p "$TREE" && zstd -dc -q "$S/in/$side.tar.zst" | tar -x -C "$TREE" ||
+  CACHE=$S/lake-cache/$name DECISIONS=
+  rm -rf "$TREE" "$CACHE" && mkdir -p "$TREE" "$CACHE" && zstd -dc -q "$S/in/$side.tar.zst" | tar -x -C "$TREE" ||
     { echo "$name: cannot extract the $side source"; return 2; }
   python3 "$S/truth.py" manifest "$TREE" > "$dir/manifest.json" || return 2
   # tools/lb.sh puts these first on its PATH: the lean and lake it runs must still be the toolchain's
@@ -119,13 +122,16 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
       tail -n 1) && [ -x "$LEAN_CC" ] || { echo "$name: tools/clang/install.sh failed"; return 2; }
   fi
   stamp "$name: build of ${TARGETS[*]} (LEAN_CC=${LEAN_CC:-none}, ${BUILD_ENV[*]})"
-  (cd "$TREE" && benv bash tools/lb.sh "${TARGETS[@]}" -v) > "$dir/build.log" 2>&1
+  (cd "$TREE" && DECISIONS=$dir/decisions.jsonl benv bash tools/lb.sh "${TARGETS[@]}" -v) > "$dir/build.log" 2>&1
   code=$?
   stamp "$name: build exit $code"
   [ -f "$TREE/.lake/module-times.tsv" ] && cp "$TREE/.lake/module-times.tsv" "$dir/module-times.tsv"
   python3 "$S/truth.py" outputs "$TREE" "$dir/outputs.json"
   python3 "$S/truth.py" records "$TREE" "$dir/records.tar.zst" "${EXTS[@]}" > "$dir/records-packed.json"
   python3 "$S/truth.py" count --json "$dir/records.tar.zst" > "$dir/records-count.json"
+  python3 "$S/truth.py" store "$CACHE/usage/v1" "$dir/store.tar.zst" > "$dir/store-count.json"
+  python3 "$S/truth.py" decisions "$dir/decisions.jsonl" > "$dir/decisions-count.json"
+  [ -f "$dir/decisions.jsonl" ] && zstd -q -T0 --rm -f "$dir/decisions.jsonl"
   tail -n 200 "$dir/build.log" > "$dir/build-tail.log"
   zstd -q -T0 --rm -f "$dir/build.log"
   python3 - "$dir" "$name" "$side" "$code" "$start" "$(date -u +%FT%TZ)" <<'PY'
@@ -139,12 +145,14 @@ if os.path.exists('/sys/fs/cgroup/memory.peak'):
 json.dump({'phase': name, 'commit': inputs[side], 'targets': inputs['targets'], 'exit_code': int(code),
            'status': 'ok' if code == '0' else 'failed', 'start': start, 'end': end, 'modules_with_outputs': modules,
            'source_manifest': json.load(open(f'{d}/manifest.json')), 'pod_memory_peak_bytes': peak,
-           'records': json.load(open(f'{d}/records-count.json'))[f'{d}/records.tar.zst']},
+           'records': json.load(open(f'{d}/records-count.json'))[f'{d}/records.tar.zst'],
+           'store': json.load(open(f'{d}/store-count.json')),
+           'decisions': json.load(open(f'{d}/decisions-count.json'))},
           open(f'{d}/result.json', 'w'), indent=1, sort_keys=True)
 PY
   publish "$name" || failed=1
   stamp "$name: published"
-  rm -rf "$TREE"
+  rm -rf "$TREE" "$CACHE"
   return "$code"
 }
 
@@ -173,11 +181,13 @@ for p in ('base', 'head', 'head-aa'):
 summary['truth'] = json.load(open(f'{out}/truth-summary.json'))
 unknown = [p for p, r in summary['phases'].items() if isinstance(r['records'], str)]
 failed = [p for p, r in summary['phases'].items() if r['status'] != 'ok']
-summary['status'] = 'failed' if failed or unknown or set(summary['phases']) != set(
+# every module of a capture's build must be a fresh compile: a keep makes its outputs no truth
+kept = [p for p, r in summary['phases'].items() if isinstance(r['decisions'], dict) and r['decisions']['keep']]
+summary['status'] = 'failed' if failed or unknown or kept or set(summary['phases']) != set(
     ['base', 'head'] + (['head-aa'] if inputs['aa'] else [])) else 'ok'
-summary['failed_phases'], summary['records_unknown'] = failed, unknown
+summary['failed_phases'], summary['records_unknown'], summary['phases_with_keeps'] = failed, unknown, kept
 json.dump(summary, open(f'{out}/summary.json', 'w'), indent=1, sort_keys=True)
-print('status', summary['status'], 'failed', failed, 'records unknown', unknown)
+print('status', summary['status'], 'failed', failed, 'records unknown', unknown, 'phases with keeps', kept)
 sys.exit(0 if summary['status'] == 'ok' else 1)
 PY
 stamp "done failed=$failed"

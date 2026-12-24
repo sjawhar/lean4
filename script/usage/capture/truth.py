@@ -7,6 +7,8 @@ Usage:
   truth.py records TREE OUT.tar.zst EXT...
   truth.py count [--json] ARCHIVE...
   truth.py manifest TREE
+  truth.py store STORE_ROOT OUT.tar.zst
+  truth.py decisions DECISIONS.jsonl
   truth.py truth --base OUTPUTS --head OUTPUTS [--aa OUTPUTS] [--records PHASE=ARCHIVE]... --tsv OUT --summary OUT
   truth.py selftest
 
@@ -21,6 +23,11 @@ zstd-compressed tar (paths relative to TREE), so one capture collects whatever r
 reads archives back and counts their records by extension; an archive that holds no record, or cannot be read, reads
 UNKNOWN. `manifest` prints the SHA-256 and file count of a source tree as extracted.
 
+`store` packs a usage store (`usage/v1`: `idx/`, `ctl/`, `cas/`) without its output blobs: the index and control
+files, the entries the indexes name, and the records each entry names (trace, contrib, reads, times, commands). It
+reads UNKNOWN when there is no store. `decisions` counts a build's decision records (`LAKE_USAGE_DECISIONS`) that keep
+and that compile; it reads UNKNOWN when there is no file.
+
 `truth` compares the base build's outputs with the head build's, and the head build's with its second build (the A/A
 build) when given, and writes one line per module of either build (TSV, header first) and a summary (JSON). A module's
 class is the first that applies:
@@ -34,12 +41,14 @@ Without an A/A build no module is nondeterministic, and each figure that needs o
 known-changed modules by whether the A/A build agrees or is missing (`known_changed_aa`) and by Lake's local hash
 (`known_changed_own_inputs`). When the base or the head build holds no module, every figure reads UNKNOWN.
 
-Exit: 0; 1 when `selftest` fails; 2 when an input is refused; 3 when `count` reads an archive as UNKNOWN or `truth`
-compares builds of which one holds no module.
+Exit: 0; 1 when `selftest` fails; 2 when an input is refused; 3 when `count`, `store` or `decisions` reads UNKNOWN, or
+`truth` compares builds of which one holds no module.
 """
+import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -272,6 +281,108 @@ def cmd_count(args):
         for p, r in results.items():
             print(r if isinstance(r, str) else f'{p}: {sum(r.values())} records ({", ".join(f"{k} {v}" for k, v in sorted(r.items()))})')
     return 3 if any(isinstance(r, str) for r in results.values()) else 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the usage store and the decision records
+
+HEX64 = re.compile(r'[0-9a-f]{64}')
+ENTRY_RECORDS = ('trace', 'contrib', 'reads', 'times', 'commands')
+# The older decision records' terminal results (Lake.DecisionRecord at 764f1d7a): a fresh compile, or outputs reused
+OLD_COMPILED = ('compiled', 'compileFailed')
+OLD_REUSED = ('kept', 'traceReuse', 'inputHashRestore', 'archiveUnpack', 'serviceHit', 'indexRestore')
+
+
+@contextlib.contextmanager
+def zstd_members(path):
+    """The names of the files of a zstd-compressed tar."""
+    proc = subprocess.Popen(['zstd', '-dc', '-q', str(path)], stdout=subprocess.PIPE)
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
+            yield (m.name for m in tar if m.isfile())
+    finally:
+        proc.stdout.close()
+        proc.wait()
+
+
+def pack_store(root, out):
+    """A store's (`usage/v1`) index, control, entries and the records its entries name, without the output blobs, as a
+    zstd-compressed tar (paths relative to `root`); the counts, or why it reads UNKNOWN."""
+    root = Path(root)
+    if not root.is_dir():
+        return f'{UNKNOWN}: {root}: no usage store'
+    idx = sorted(p for p in (root / 'idx').glob('*') if p.is_file())
+    ctl = sorted(p for p in (root / 'ctl').glob('*') if p.is_file())
+    cas = {p.name for p in (root / 'cas').glob('*') if p.is_file()}
+    entries, records, outputs = set(), set(), set()
+    try:
+        for p in idx:
+            names = json.loads(p.read_bytes())
+            if not (isinstance(names, list) and all(isinstance(n, str) and HEX64.fullmatch(n) for n in names)):
+                return f'{UNKNOWN}: {p}: not a list of entry names'
+            entries.update(names)
+        for name in sorted(entries & cas):
+            entry = json.loads((root / 'cas' / name).read_bytes())
+            for key in ENTRY_RECORDS:
+                if isinstance(entry.get(key), str):
+                    records.add(entry[key])
+            outputs.update(v for v in (entry.get('outputs') or {}).values() if isinstance(v, str))
+    except (ValueError, AttributeError) as e:
+        return f'{UNKNOWN}: {root}: an index or entry does not parse ({e})'
+    kept = sorted(entries & cas) + sorted((records - entries) & cas)
+    with open(out, 'wb') as sink:
+        proc = subprocess.Popen(['zstd', '-q', '-T0', '-3', '-c'], stdin=subprocess.PIPE, stdout=sink)
+        with tarfile.open(fileobj=proc.stdin, mode='w|') as tar:
+            for p in idx + ctl + [root / 'cas' / n for n in kept]:
+                tar.add(str(p), arcname=str(p.relative_to(root)))
+        proc.stdin.close()
+        if proc.wait():
+            raise Refusal('zstd failed packing the store')
+    return {'idx': len(idx), 'ctl': len(ctl), 'entries': len(entries & cas),
+            'record_blobs': len((records - entries) & cas),
+            'missing_blobs': len((entries | records) - cas),
+            'output_blobs_left_out': len((outputs - records - entries) & cas),
+            'other_blobs_left_out': len(cas - entries - records - outputs)}
+
+
+def count_decisions(path):
+    """Keeps and compiles in a decision-record file: S1's DECISION.json lines by `verdict`, the older records by a
+    terminal record's `result` (OLD_COMPILED is a compile, OLD_REUSED a keep or a restore, any other `other`)."""
+    counts = {'records': 0, 'keep': 0, 'compile': 0, 'other': 0}
+    try:
+        with open(path) as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                counts['records'] += 1
+                if 'verdict' in r:
+                    kind = r['verdict'] if r['verdict'] in ('keep', 'compile') else 'other'
+                elif r.get('kind') == 'terminal':
+                    result = r.get('result')
+                    kind = 'compile' if result in OLD_COMPILED else 'keep' if result in OLD_REUSED else 'other'
+                else:
+                    kind = 'other'
+                counts[kind] += 1
+    except FileNotFoundError:
+        return f'{UNKNOWN}: {path}: no decision records'
+    except (ValueError, AttributeError) as e:
+        return f'{UNKNOWN}: {path}: unreadable ({e})'
+    return counts
+
+
+def cmd_store(args):
+    root, out = args
+    counts = pack_store(root, out)
+    print(json.dumps(counts, sort_keys=True))
+    return 3 if isinstance(counts, str) else 0
+
+
+def cmd_decisions(args):
+    (path,) = args
+    counts = count_decisions(path)
+    print(json.dumps(counts, sort_keys=True))
+    return 3 if isinstance(counts, str) else 0
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -538,6 +649,42 @@ def selftest():
         m1, m2 = manifest(trees['base']), manifest(trees['head'])
         check('manifest differs between different trees', m1['sha256'] != m2['sha256'] and m1['files'] > 0)
         check('manifest is stable', manifest(trees['base']) == m1)
+
+        # the usage store, packed without output blobs
+        root = work / 'cache/usage/v1'
+        (root / 'cas').mkdir(parents=True)
+        (root / 'idx').mkdir()
+        (root / 'ctl').mkdir()
+        (root / 'ctl/cutoff').write_text('{"enabled":true,"generation":0}')
+        def blob(data):
+            h = hashlib.sha256(data).hexdigest()
+            (root / 'cas' / h).write_bytes(data)
+            return h
+        tr, co, rd, out, stray = (blob(x) for x in (b'trace', b'contrib', b'reads', b'olean bytes', b'stray'))
+        entry = blob(json.dumps({'v': 1, 'module': 'P.M', 'trace': tr, 'contrib': co, 'reads': rd, 'times': None,
+                                 'commands': None, 'outputs': {'olean': out, 'ilean': None}}).encode())
+        (root / 'idx' / ('ab' * 32)).write_text(json.dumps([entry]))
+        store = work / 'store.tar.zst'
+        scount = pack_store(root, store)
+        names = set()
+        with zstd_members(store) as members:
+            names = {m for m in members}
+        check('the store keeps index, control, entries and the records they name, no output blob',
+              names == {f'idx/{"ab" * 32}', 'ctl/cutoff', f'cas/{entry}', f'cas/{tr}', f'cas/{co}', f'cas/{rd}'}
+              and scount == {'idx': 1, 'ctl': 1, 'entries': 1, 'record_blobs': 3, 'missing_blobs': 0,
+                             'output_blobs_left_out': 1, 'other_blobs_left_out': 1})
+        check('no store directory reads UNKNOWN', str(pack_store(work / 'none/usage/v1', work / 's2.tar.zst'))
+              .startswith(UNKNOWN))
+
+        # decision records: S1's `verdict`, the older records' terminal `result`
+        dec = work / 'decisions.jsonl'
+        dec.write_text('\n'.join(json.dumps(r) for r in (
+            {'verdict': 'compile'}, {'verdict': 'keep'}, {'kind': 'terminal', 'result': 'compiled'},
+            {'kind': 'attempt', 'decision': 'compile'}, {'kind': 'terminal', 'result': 'kept'},
+            {'kind': 'terminal', 'result': 'indexRestore'}, {'kind': 'terminal', 'result': 'blocked'})) + '\n')
+        check('decisions: keeps (restores too) and compiles of both formats', count_decisions(dec) == {
+            'records': 7, 'keep': 3, 'compile': 2, 'other': 2})
+        check('no decisions file reads UNKNOWN', str(count_decisions(work / 'none.jsonl')).startswith(UNKNOWN))
     finally:
         shutil.rmtree(work)
     print(f'selftest: {len(failures)} failed' if failures else 'selftest: all passed')
@@ -546,7 +693,7 @@ def selftest():
 
 def main(argv):
     commands = {'outputs': cmd_outputs, 'records': cmd_records, 'count': cmd_count, 'manifest': cmd_manifest,
-                'truth': cmd_truth, 'selftest': lambda a: selftest()}
+                'store': cmd_store, 'decisions': cmd_decisions, 'truth': cmd_truth, 'selftest': lambda a: selftest()}
     if not argv or argv[0] not in commands:
         print(__doc__, file=sys.stderr)
         return 2
