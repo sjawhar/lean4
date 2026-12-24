@@ -127,16 +127,17 @@ def specOf (dir : FilePath) (r : Row) (arts : NameMap ImportArtifacts) (digests 
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
   contribDigests := digests }
 
-/-- A toolchain at `root` that `Memo.admit` admits: a manifest that lists no file, and a `.verified` file holding the
-manifest's stamp, written after it (as `Decide.lean`'s). -/
+/-- A toolchain at `root` that `Memo.admit` admits: a manifest that lists no file, and a `.verified` file (format 2)
+holding the manifest's stamp and the SHA-256 of its bytes, written after it (as `Decide.lean`'s). -/
 def admittedToolchain (root : FilePath) : IO Unit := do
   IO.FS.createDirAll (root / "lib" / "lean")
-  IO.FS.writeFile (root / Lean.Toolchain.manifestFile)
-    s!"{Lean.Toolchain.manifestHeader}\ngithash\t-\ndigest\t{"".pushn '0' 64}\n"
+  let manifest := s!"{Lean.Toolchain.manifestHeader}\ngithash\t-\ndigest\t{"".pushn '0' 64}\n"
+  IO.FS.writeFile (root / Lean.Toolchain.manifestFile) manifest
   let some stamp ← Lean.Toolchain.stampOf (root / Lean.Toolchain.manifestFile)
     | throw <| IO.userError "the fixture's manifest has no stamp"
+  let sha := Lean.Toolchain.hex (Lean.Toolchain.bytesSha256 manifest.toUTF8)
   IO.FS.writeFile (root / Lean.Toolchain.verifiedFile)
-    s!"{Lean.Toolchain.verifiedHeader}\n{stamp}\t{Lean.Toolchain.manifestFile}\n"
+    s!"{Lean.Toolchain.verifiedHeader}\n{stamp}\t{Lean.Toolchain.manifestFile}\t{sha}\n"
 
 def ruleOf : Verdict → String
   | .keep _ => "keep"
