@@ -267,6 +267,9 @@ def main():
     for how, change, extra in (
             ("a toolchain file touched", lambda: os.utime(os.path.join(root, "lib/lean/Lake/Foo.olean")), ()),
             ("a readback source touched", lambda: os.utime(os.path.join(root + "-src", "Init/Prelude.lean")), ()),
+            ("a toolchain file added", lambda: open(os.path.join(root, "lib/lean/extra.txt"), "w").close(), ()),
+            # A pruned output (the fast loop's prune_stale): the manifest must stop listing it
+            ("a toolchain file deleted", lambda: os.remove(os.path.join(root, "lib/lean/extra.txt")), ()),
             ("another argument", lambda: None, ("--sources", root + "-src"))):
         change()
         r = build(root, *extra)
