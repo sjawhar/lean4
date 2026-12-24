@@ -38,7 +38,7 @@ public import Lake.CLI.BuiltinLint
 import Lake.CLI.Samply
 import Lake.CLI.UsageHeader
 import Lake.CLI.UsageSetup
-public import Lake.CLI.Usage
+public import Lake.CLI.UsageStore
 import Lake.Config.UsageConfig
 import Init.Data.String.Modify
 
@@ -116,6 +116,8 @@ public structure LakeOptions where
   samplyNoServe : Bool := false
   /-- The options of `lake decide`, `lake usage identity` and `lake usage audit sample`. -/
   usage : Lake.Usage.CliArgs := {}
+  /-- The options of `lake cache usage-*` beside those of `lake decide`. -/
+  usageStore : Lake.Usage.StoreCliArgs := {}
   /-- Whether the process exits after this command (`main`), so a build may leave its context allocated
   (`BuildConfig.forgetContext`). -/
   oneShot : Bool := false
@@ -183,6 +185,7 @@ def LakeOptions.mkBuildConfig
   outputsFile? := opts.outputsFile?.filter fun _ => outputsPackage?.isSome
   outputsIdx := outputsPackage?.elim 0 (·.wsIdx)
   out; showSuccess
+  offline := opts.offline
 
 export LakeOptions (mkLoadConfig mkBuildConfig)
 
@@ -443,8 +446,8 @@ def lakeLongOption : (opt : String) → CliM PUnit
   let file ← takeOptArg "--entry" "ENTRY.json path"
   modifyThe LakeOptions fun opts => {opts with usage.entries := opts.usage.entries.push file}
 | "--store" => do
-  let dir ← takeOptArg "--store" "store directory"
-  modifyThe LakeOptions ({· with usage.store? := some dir})
+  let store ← takeOptArg "--store" "store directory or URL"
+  modifyThe LakeOptions ({· with usage.store? := some store})
 | "--out" => do
   let file ← takeOptArg "--out" "DECISION.json path"
   modifyThe LakeOptions ({· with usage.out? := some file})
@@ -456,6 +459,28 @@ def lakeLongOption : (opt : String) → CliM PUnit
   let some seed ← (·.toNat?) <$> takeOptArg "--seed" "seed"
     | error "argument to `--seed` should be a natural number"
   modifyThe LakeOptions ({· with usage.seed? := some seed})
+-- Store options (`lake cache usage-*`)
+| "--outputs" => do
+  let dir ← takeOptArg "--outputs" "directory of a compile's outputs"
+  modifyThe LakeOptions ({· with usageStore.outputs? := some dir})
+| "--batch" => do
+  let file ← takeOptArg "--batch" "file of compiles"
+  modifyThe LakeOptions ({· with usageStore.batch? := some file})
+| "--into" => do
+  let dir ← takeOptArg "--into" "directory"
+  modifyThe LakeOptions ({· with usageStore.into? := some dir})
+| "--commit" => do
+  let commit ← takeOptArg "--commit" "commit"
+  modifyThe LakeOptions ({· with usageStore.commit? := some commit})
+| "--writer" => do
+  let writer ← takeOptArg "--writer" "`lake` or `buck`"
+  modifyThe LakeOptions ({· with usageStore.writer := writer})
+| "--builder" => do
+  let builder ← takeOptArg "--builder" "builder"
+  modifyThe LakeOptions ({· with usageStore.builder? := some builder})
+| "--manifest" => do
+  let commit ← takeOptArg "--manifest" "commit"
+  modifyThe LakeOptions ({· with usageStore.manifest? := some commit})
 -- Shared options
 | "--force" => modifyThe LakeOptions ({· with shake.force := true})
 -- Shake options
@@ -546,6 +571,24 @@ def parseTemplateLangSpec (spec : String) : Except CliError (InitTemplate × Con
   | [tmp, lang] => return (← parseTemplateSpec tmp, ← parseLangSpec lang)
   | [tmp] => return (← parseTemplateSpec tmp, default)
   | _ => return default
+
+/-- The local store (`Lake.Usage.Store.local`) of the workspace in the current directory, if it has a configuration. -/
+def localStoreRoot? (opts : LakeOptions) : CliStateM (Option System.FilePath) := do
+  let cfg ← mkLoadConfig opts
+  if (← configFileExists cfg.configFile) then
+    return some ((← loadWorkspaceRoot cfg).lakeCache.dir / "usage" / "v1")
+  return none
+
+/--
+What `lake decide` and `lake cache usage-*` select their store with (`Lake.Usage.StoreSelection`). Given `--store`, it
+reads no configuration and loads no workspace, since a Buck action runs in a project root whose configuration is not its
+own; unless the command reads the workspace's local store itself (`localStore`: `usage-record --entry`).
+-/
+def usageStoreSelection (opts : LakeOptions) (localStore := false) : CliStateM Lake.Usage.StoreSelection := do
+  let env ← opts.computeEnv
+  if opts.usage.store?.isSome && !localStore then
+    return {env, cfg? := none, localRoot? := none, offline := opts.offline}
+  return {env, cfg? := some (← loadLakeConfig env), localRoot? := ← localStoreRoot? opts, offline := opts.offline}
 
 /-! ## Commands -/
 
@@ -984,6 +1027,38 @@ protected def clean : CliM PUnit := do
 protected def help : CliM PUnit := do
   IO.println <| helpCache <| ← takeArgD ""
 
+protected def usageEntries : CliM PUnit := do
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  noArgsRem do
+  let json := match opts.outFormat with | .json => true | _ => false
+  exit <| ← Lake.Usage.entriesCli (← usageStoreSelection opts) opts.usage opts.usageStore json
+
+protected def usageRecord : CliM PUnit := do
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  noArgsRem do
+  let json := match opts.outFormat with | .json => true | _ => false
+  let sel ← usageStoreSelection opts (localStore := !opts.usage.entries.isEmpty)
+  exit <| ← Lake.Usage.recordCli sel opts.usage opts.usageStore json
+
+protected def usageFetch : CliM PUnit := do
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  noArgsRem do
+  exit <| ← Lake.Usage.fetchCli (← usageStoreSelection opts) opts.usage opts.usageStore
+
+protected def usageManifest : CliM PUnit := do
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  noArgsRem do
+  -- `--file` is Lake's option for the configuration file; this command takes the manifest's path from it, and finds
+  -- the workspace's configuration at the default path
+  if opts.configFile == defaultConfigFile then
+    error "lake cache usage-manifest: missing option --file"
+  let sel ← usageStoreSelection {opts with configFile := defaultConfigFile}
+  exit <| ← Lake.Usage.manifestCli sel opts.usage opts.usageStore opts.configFile
+
 end cache
 
 def cacheCli : (cmd : String) → CliM PUnit
@@ -997,6 +1072,10 @@ def cacheCli : (cmd : String) → CliM PUnit
 | "services"    => cache.services
 | "push"        => cache.push
 | "help"        => cache.help
+| "usage-entries"  => cache.usageEntries
+| "usage-record"   => cache.usageRecord
+| "usage-fetch"    => cache.usageFetch
+| "usage-manifest" => cache.usageManifest
 | cmd           => throw <| CliError.unknownCommand cmd
 
 /-! ### `lake script` CLI -/
@@ -1247,18 +1326,11 @@ protected def explain : CliM PUnit := do
   let json := match opts.outFormat with | .json => true | _ => false
   Lake.Usage.explain ws (mkBuildConfig opts) mod json
 
-/-- The local store (`Lake.Usage.Store.local`) of the workspace in the current directory, if it has a configuration. -/
-def localStoreRoot? (opts : LakeOptions) : CliStateM (Option System.FilePath) := do
-  let cfg ← mkLoadConfig opts
-  if (← configFileExists cfg.configFile) then
-    return some ((← loadWorkspaceRoot cfg).lakeCache.dir / "usage" / "v1")
-  return none
-
 protected def decide : CliM PUnit := do
   processOptions lakeOption
   let opts ← getThe LakeOptions
   noArgsRem do
-  Lake.Usage.decideCli opts.usage (← localStoreRoot? opts)
+  Lake.Usage.decideCli opts.usage (← usageStoreSelection opts)
 
 protected def usage : CliM PUnit := do
   let some cmd ← takeArg? | throw CliError.missingCommand

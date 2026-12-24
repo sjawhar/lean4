@@ -535,6 +535,8 @@ def loadLakeConfigCore (path : FilePath) (lakeEnv : Lake.Env) : LogIO LoadedLake
           let revisionEndpoint ← validateUrl cfg.name "revisionEndpoint" cfg.revisionEndpoint
           let service : CacheService :=
             .downloadService artifactEndpoint revisionEndpoint (some (.ofString cfg.name))
+          let service ← if cfg.usageEndpoint.isEmpty then pure service else
+            service.withUsageEndpoint <$> validateUrl cfg.name "usageEndpoint" cfg.usageEndpoint
           let service :=
             if lakeEnv.cacheTokenService? == some cfg.name then service.withCacheToken else service
           return map.insert (.mkSimple cfg.name) service

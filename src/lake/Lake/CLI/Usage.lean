@@ -46,7 +46,7 @@ public structure CliArgs where
   compile? : Option String := none
   /-- `--entry`, each time it is given: an ENTRY.json. -/
   entries : Array String := #[]
-  /-- `--store`: a store's `usage/v1` directory. -/
+  /-- `--store`: a store's `usage/v1` directory, or a shared store's URL. -/
   store? : Option String := none
   /-- `--out`: where DECISION.json goes. -/
   out? : Option String := none
@@ -62,25 +62,25 @@ def required (cmd opt : String) (v? : Option α) : IO α := do
   return v
 
 /--
-`lake decide --compile COMPILE.json [--entry ENTRY.json]… [--store DIR] --out DECISION.json`: the decision for the compile
-COMPILE.json describes, against the store at `DIR` (the `usage/v1` directory; by default the local store of the workspace
-in the current directory, `defaultStore`), with the given entries as the candidates (each put into the store's `cas/`
-first, named by its bytes) or, with none, the entries the store's index holds for the compile's identity. Writes the
-DECISION.json line to `--out`, whatever the verdict.
+`lake decide --compile COMPILE.json [--entry ENTRY.json]… [--store URL|DIR] --out DECISION.json`: the decision for the
+compile COMPILE.json describes, against the store `--store` names (`StoreSelection.withStore`: a `usage/v1` directory
+alone, or a shared store read through the local one; by default the local store of the workspace in the current
+directory, read through to the shared store Lake's configuration names), with the given entries as the candidates
+(each put into the store's `cas/` first, named by its bytes) or, with none, the entries the store's index holds for the
+compile's identity. Writes the DECISION.json line to `--out`, whatever the verdict.
 -/
-public def decideCli (args : CliArgs) (defaultStore : Option FilePath) : IO Unit := do
+public def decideCli (args : CliArgs) (sel : StoreSelection) : IO Unit := do
   let compile ← required "lake decide" "--compile" args.compile?
   let out ← required "lake decide" "--out" args.out?
-  let root ← required "lake decide" "--store (no workspace here)" (args.store?.map FilePath.mk <|> defaultStore)
   let spec ← CompileSpec.load compile
-  let store ← Store.ofDir root (← IO.currentDir)
-  let mut names : Array EntryName := #[]
-  for f in args.entries do
-    let entry ← IO.ofExcept (Json.parse (← IO.FS.readFile f) >>= Entry.fromJson?)
-    names := names.push (← store.putBytes entry.bytes)
-  let entries? := if args.entries.isEmpty then none else some names
-  let (_, record) ← decide spec store entries?
-  IO.FS.writeFile out (record.line ++ "\n")
+  sel.withStore args.store? fun store => do
+    let mut names : Array EntryName := #[]
+    for f in args.entries do
+      let entry ← IO.ofExcept (Json.parse (← IO.FS.readFile f) >>= Entry.fromJson?)
+      names := names.push (← store.putBytes entry.bytes)
+    let entries? := if args.entries.isEmpty then none else some names
+    let (_, record) ← decide spec store entries?
+    IO.FS.writeFile out (record.line ++ "\n")
 
 /-- `lake usage identity --compile COMPILE.json`: the compile identity (`compileIdentity`) as 64 hex digits. -/
 public def identityCli (args : CliArgs) : IO Unit := do

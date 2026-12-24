@@ -242,8 +242,8 @@ not a loopback one (see `isCredentialSafe`).
 public def cacheTokenFor? (url : String) : LogIO (Option String) := do
   unless isCredentialSafe url do
     error s!"refusing to send the token of `{CacheToken.cmdVar}` to \
-      {(urlOrigin? url).getD url} over unencrypted HTTP; the artifact endpoint of the service \
-      that `LAKE_REMOTE_CACHE` names must use HTTPS (or a loopback host)"
+      {(urlOrigin? url).getD url} over unencrypted HTTP; the artifact and usage endpoints of the \
+      service that `LAKE_REMOTE_CACHE` names must use HTTPS (or a loopback host)"
   CacheToken.get?
 
 /--

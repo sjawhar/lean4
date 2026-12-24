@@ -675,7 +675,9 @@ structure CacheServiceImpl where
     key : String := ""
     artifactEndpoint : String := ""
     revisionEndpoint : String := ""
-    /-- Whether requests to the host of the artifact endpoint carry the cache token. -/
+    /-- Where the usage store lives (`remoteUsageRootUrl`); empty: the service holds none. -/
+    usageEndpoint : String := ""
+    /-- Whether requests to the hosts of the artifact and usage endpoints carry the cache token. -/
     cacheToken : Bool := false
     /- Reservoir -/
     isReservoir : Bool := false
@@ -733,11 +735,22 @@ namespace CacheService
 
 /--
 Reconfigures the cache service to send the cache token (see `CacheToken.get?`) with its requests
-to the host of its artifact endpoint. Lake does so for the `s3` service that `LAKE_REMOTE_CACHE`
-names when `LAKE_CACHE_TOKEN_CMD` is set.
+to the hosts of its artifact and usage endpoints. Lake does so for the `s3` service that
+`LAKE_REMOTE_CACHE` names when `LAKE_CACHE_TOKEN_CMD` is set.
 -/
 @[inline] public def withCacheToken (service : CacheService) : CacheService :=
   .mk {service.impl with cacheToken := true}
+
+/--
+Reconfigures the cache service to hold a usage store (`remoteUsageRootUrl`) under `usageEndpoint`. A service without
+one holds no usage store: a bucket that every writer of the artifacts may write is never one.
+-/
+@[inline] public def withUsageEndpoint (service : CacheService) (usageEndpoint : String) : CacheService :=
+  .mk {service.impl with usageEndpoint}
+
+/-- The service's usage endpoint (`withUsageEndpoint`), if it holds a usage store. -/
+@[inline] public def usageEndpoint? (service : CacheService) : Option String :=
+  if service.impl.usageEndpoint.isEmpty then none else some service.impl.usageEndpoint
 
 /-- Returns whether the service sends the cache token (see `withCacheToken`). -/
 @[inline] public def usesCacheToken (service : CacheService) : Bool :=
@@ -745,13 +758,16 @@ names when `LAKE_CACHE_TOKEN_CMD` is set.
 
 /--
 Returns whether a request of the service to `url` carries the cache token: only if the service
-uses it, and only if `url` is on the host (and port) of the service's artifact endpoint.
+uses it, and only if `url` is on the host (and port) of the service's artifact endpoint or of its
+usage endpoint (see `withUsageEndpoint`).
 -/
 public def sendsCacheToken (service : CacheService) (url : String) : Bool :=
   service.usesCacheToken &&
-    match urlOrigin? url, urlOrigin? service.impl.artifactEndpoint with
-    | some origin, some endpointOrigin => origin == endpointOrigin
-    | _, _ => false
+    match urlOrigin? url with
+    | some origin =>
+      urlOrigin? service.impl.artifactEndpoint == some origin ||
+        (!service.impl.usageEndpoint.isEmpty && urlOrigin? service.impl.usageEndpoint == some origin)
+    | none => false
 
 /--
 The error of an upload to `dest` that can neither carry the cache token nor be signed with a key.
@@ -759,7 +775,8 @@ The error of an upload to `dest` that can neither carry the cache token nor be s
 public def uploadCredentialError (dest : String) : String :=
   s!"uploading to {dest} requires an authentication key configured through `LAKE_CACHE_KEY` \
     (or, for the service that `LAKE_REMOTE_CACHE` names, a token command configured through \
-    `LAKE_CACHE_TOKEN_CMD`, whose token goes only to the host of that service's artifact endpoint)"
+    `LAKE_CACHE_TOKEN_CMD`, whose token goes only to the hosts of that service's artifact and usage \
+    endpoints)"
 
 /--
 Uploads `file` to `url` with the cache token if the request carries it (see `sendsCacheToken`),
@@ -798,6 +815,30 @@ public def remoteArtifactUrl (service : CacheService) (scope : String) (sha256 :
 /-- The URL of the claim of an input hash (see `remoteClaimScope`). -/
 public def remoteClaimUrl (service : CacheService) (scope : String) (inputHash : Hash) : String :=
   service.remoteObjectUrl (remoteClaimScope scope) inputHash.toString
+
+/--
+The URL of the usage store (`Lake.Usage.Store`, layout `usage/v1`, `Lake.Usage.storeLayout`) below the
+service's usage endpoint (`withUsageEndpoint`, `usageEndpoint?`): the shared backend of a store keeps
+`cas/`, `idx/`, `ctl/` and `manifests/` there.
+-/
+public def remoteUsageRootUrl (service : CacheService) : String :=
+  s!"{service.impl.usageEndpoint}/usage/v1"
+
+/-- The URL of `path`, `/`-separated, under the usage store of the service (`remoteUsageRootUrl`). -/
+public def remoteUsageUrl (service : CacheService) (path : String) : String :=
+  s!"{service.remoteUsageRootUrl}/{path}"
+
+/-- The URL of the usage store's blob of SHA-256 `sha256` (`cas/<sha256>`). -/
+public def remoteUsageBlobUrl (service : CacheService) (sha256 : Sha256) : String :=
+  service.remoteUsageUrl s!"cas/{sha256}"
+
+/-- The URL of the usage store's index of the compile identity `identity` (`idx/<identity>`). -/
+public def remoteUsageIndexUrl (service : CacheService) (identity : Sha256) : String :=
+  service.remoteUsageUrl s!"idx/{identity}"
+
+/-- The URL of the usage store's control (`ctl/cutoff`). -/
+public def remoteUsageControlUrl (service : CacheService) : String :=
+  service.remoteUsageUrl "ctl/cutoff"
 
 /--
 The answer to a request for an object of the shared remote cache that the request reads the

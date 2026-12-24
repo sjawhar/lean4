@@ -287,14 +287,17 @@ def helpDecide :=
 
 USAGE:
   lake decide --compile <COMPILE.json> [--entry <ENTRY.json>]...
-              [--store <dir>] --out <DECISION.json>
+              [--store <dir>|<url>] --out <DECISION.json>
 
 Decides the compile COMPILE.json describes, as `lake build` decides a module:
-against the store at <dir> (a `usage/v1` directory; by default the local
-store of the workspace in the current directory), with the given entries as
-its candidates (each put into the store's `cas/` first) or, with none, the
-entries the store's index holds for the compile's identity. Writes the
-DECISION.json line to <DECISION.json> whatever the verdict."
+against the store <dir> (a `usage/v1` directory, alone) or <url> (a shared
+store's `usage/v1` URL, read through the local store); by default the local
+store of the workspace in the current directory, read through to the shared
+store (see `lake cache help usage-entries`). Its candidates are the given
+entries (each put into the store's `cas/` first) or, with none, the entries
+the store's index holds for the compile's identity. With `--store`, it reads
+no workspace configuration. Writes the DECISION.json line to <DECISION.json>
+whatever the verdict."
 
 def helpUsage :=
 "Read and audit the decision's records
@@ -730,6 +733,12 @@ COMMANDS:
   clean                 removes ALL from the local Lake cache
   services              print configured remote cache services
 
+STORE COMMANDS (the usage store, `usage/v1`):
+  usage-entries         list a compile's entries, or a build manifest's
+  usage-record          record compiles in the shared store
+  usage-fetch           fetch an entry's blobs into a directory
+  usage-manifest        upload a build's manifest to the shared store
+
 STAGING COMMANDS:
   stage <map> <dir>     copy build outputs from the cache to a directory
   unstage <dir>         cache build outputs from a staging directory
@@ -1014,6 +1023,83 @@ Deletes the configured Lake cache directory. If a workspace configuration
 exists, this will delete the cache directory it uses. Otherwise, it will
 delete the default Lake cache directory for the system."
 
+def helpCacheUsageEntries :=
+"List the usage store's entries of a compile, or of a build's manifest
+
+USAGE:
+  lake cache usage-entries --compile <COMPILE.json> [--store <dir>|<url>]
+                           [--json]
+  lake cache usage-entries --manifest <commit> [--builder <name>]
+                           [--store <dir>|<url>] --out <file>
+
+The usage store (`usage/v1`) holds the entries that `lake decide` and `lake
+build` keep modules from. Its local backend is in the workspace's Lake cache;
+its shared backend is below the `usageEndpoint` of the `s3` service that
+`LAKE_REMOTE_CACHE` names (a service without one has no shared backend), and
+requests to it carry the token of `LAKE_CACHE_TOKEN_CMD`. `--store` names a
+store instead: a `usage/v1` directory alone, or a shared store's `usage/v1` URL
+read through the local store. `--offline` reads the local backend only.
+
+With `--compile`, prints the names of the entries of the compile's identity,
+local then shared, one per line (or a JSON object with `--json`).
+
+With `--manifest`, reads `manifests/<commit>/<name>.json` (the builder
+defaults to `buck`) and writes one `usage-gate-entries/1` JSON line per module
+whose row names an entry: the entry's bytes, the digests (`<sha256>:<size>`)
+of the blobs it names, and its file checks' bytes. A row whose bytes do not
+hash to its digests is left out and named on stderr.
+
+Prints `UNKNOWN` and why, and exits 2, when it could not read what it lists."
+
+def helpCacheUsageRecord :=
+"Record compiles in the shared usage store
+
+USAGE:
+  lake cache usage-record --compile <COMPILE.json> --outputs <dir>
+                          [--commit <sha>] [--writer lake|buck]
+                          [--store <dir>|<url>] [--json]
+  lake cache usage-record --batch <file> [--commit <sha>] [--writer lake|buck]
+                          [--store <dir>|<url>] [--json]
+  lake cache usage-record --entry <sha256>... [--store <url>] [--json]
+
+Records the compile COMPILE.json describes, whose outputs are the files of
+<dir>: one per part (`olean`, `olean.server`, `olean.private`, `ilean`,
+`ir.sig`, `ir`, `c`, `bc`, `log`), its records `qtrace`, `qcontrib` and
+`qtimes`, its read record `reads.json`, and for a Buck compile `handed.json`.
+It refuses a <dir> without `olean` and `ilean`, and for a `module` file
+without `olean.server` and `olean.private`. Its question trace must name this
+compile, and each answer it recorded must be the one its closure's records
+give. With `--batch`, each line of <file> is `{\"compile\": <COMPILE.json>,
+\"outputs\": <dir>}`; a <file> that lists none is `UNKNOWN` (exit 2). With
+`--entry`, records entries of the workspace's local store that `lake build`
+wrote.
+
+Puts the blobs the shared store lacks, then the entry, then the entry's name
+first in its identity's index. Prints each entry's name (with `--json`, a line
+with its manifest row). A write that the store refuses (an identity that may
+not write it gets HTTP 403) fails: nothing is written elsewhere instead."
+
+def helpCacheUsageFetch :=
+"Fetch an entry's blobs from the usage store
+
+USAGE:
+  lake cache usage-fetch --entry <sha256> --into <dir> [--store <dir>|<url>]
+
+Writes the entry's blobs into <dir> in the layout `usage-record` reads, and
+the entry itself as `ENTRY.json`. Each blob's SHA-256 is checked."
+
+def helpCacheUsageManifest :=
+"Upload a build's manifest to the shared usage store
+
+USAGE:
+  lake cache usage-manifest --commit <sha> --builder <name> --file <manifest>
+                            [--store <dir>|<url>]
+
+Uploads <manifest> as `manifests/<sha>/<name>.json`: what one build of the
+commit made of each module (`{\"v\":1, \"commit\", \"builder\", \"modules\"}`),
+once each row's inline entry and file checks hash to its digests. A manifest
+that another run put there first is left as it is."
+
 def helpCacheServices :=
 "Print configured remote cache services
 
@@ -1035,6 +1121,11 @@ The configuration of the system cache could look something like the following:
   kind = \"s3\"
   artifactEndpoint = \"https://my-s3.com/a0\"
   revisionEndpoint = \"https://my-s3.com/r0\"
+  usageEndpoint = \"https://my-s3.com/u0\"
+
+An `s3` service's optional `usageEndpoint` is where its usage store lives
+(`lake cache help usage-entries`); a service without it holds no usage store,
+since every writer of its artifacts could write one there.
 
 If no `cache.defaultService` is configured, Lake will use Reservoir by default.
 
@@ -1057,10 +1148,11 @@ with every process it started, and fails. If the command fails, Lake reports
 the same error for 60 seconds without running it again (for 5 minutes if it
 was stopped after 60 seconds).
 
-The token goes only to the host of the service's artifact endpoint, as
-`Authorization: Bearer <token>`, and only through a temporary file that `curl`
-reads: never on a command line. That endpoint must use HTTPS, unless its host
-is a loopback address (`localhost`, `127.x.x.x`, `[::1]`). A request that
+The token goes only to the hosts of the service's artifact endpoint and of
+its `usageEndpoint` (if it has one), as `Authorization: Bearer <token>`, and
+only through a temporary file that `curl` reads: never on a command line.
+Those endpoints must use HTTPS, unless their host is a loopback address
+(`localhost`, `127.x.x.x`, `[::1]`). A request that
 carries the token follows no redirect (a redirect is an error) and ignores
 the user's `.curlrc`. A process Lake starts does not get the token, though
 it inherits both variables from Lake's environment.
@@ -1364,6 +1456,10 @@ public def helpCache : (cmd : String) → String
 | "clean"               => helpCacheClean
 | "push"                => helpCachePush
 | "services"            => helpCacheServices
+| "usage-entries"       => helpCacheUsageEntries
+| "usage-record"        => helpCacheUsageRecord
+| "usage-fetch"         => helpCacheUsageFetch
+| "usage-manifest"      => helpCacheUsageManifest
 | _                     => helpCacheCli
 
 public def help : (cmd : String) → String
