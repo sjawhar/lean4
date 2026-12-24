@@ -429,8 +429,9 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
     discard <| (IO.eprintln s!"LAKE_USAGE_DECISIONS: cannot open {path}: {e}").toBaseIO
     return none
 
-/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, and the
-control it holds now. -/
+/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, the control it
+holds now, and the directory beside the store where the toolchain's verification goes when the toolchain's own
+directory is not writable. -/
 def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
   let store ← Lake.Usage.Store.local ws.lakeCache ws.root.dir
   let control ← match ← store.control.toBaseIO with
@@ -438,6 +439,7 @@ def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
     | .error e => pure (.error (toString e))
   return {
     store, control, admission := ← Std.Mutex.new none, toolchain := ← Std.Mutex.new none
+    verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"
     contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[]
   }
 
@@ -552,14 +554,14 @@ def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO
 
 /--
 Writes the entries of the build's compiles to the store (`Lake.Usage.Store.write`: each after its blobs, which the
-compile put there), once the toolchain is admitted again (`Lean.Toolchain.admit`): a toolchain file whose stamp changed
-during the build discards them all, with a warning.
+compile put there), once the toolchain is admitted again (`Lean.Toolchain.admitVerifying`): a toolchain file whose
+stamp changed during the build discards them all, with a warning.
 -/
 def writeUsageEntries (bctx : BuildContext) (logger : MonadLog BaseIO) : BaseIO Unit := do
   let entries ← bctx.usage.entries.atomically (modifyGet fun es => (es, #[]))
   if entries.isEmpty then return
   let some (.ok tc) ← bctx.usage.toolchain.atomically get | return
-  match ← (Lean.Toolchain.admit tc.root).toBaseIO with
+  match ← (Lean.Toolchain.admitVerifying tc.root bctx.usage.verifiedFallback).toBaseIO with
   | .ok (.ok ()) =>
     for e in entries do
       if let .error err ← (bctx.usage.store.write e).toBaseIO then

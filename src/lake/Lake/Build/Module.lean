@@ -2589,33 +2589,19 @@ read record is known and whose self-check holds gets an entry in the store, whic
 -/
 
 /--
-Admits the toolchain at `root` for reuse (`Lean.Toolchain.admit`), verifying it first (`Lean.Toolchain.verify`, as
-`lean --verify-toolchain` does) where its `compiler-digest.verified` is missing or older than its manifest: `none` when it
-is admitted, else the first file whose stamp or bytes differ, with why.
--/
-def admitToolchain (root : FilePath) : IO (Option (FilePath × String)) := do
-  let stale ← match ← (root / Lean.Toolchain.verifiedFile).metadata.toBaseIO,
-      ← (root / Lean.Toolchain.manifestFile).metadata.toBaseIO with
-    | .ok v, .ok m => pure (compare v.modified m.modified == .lt)
-    | .error _, _ => pure true
-    | .ok _, .error _ => pure false
-  if stale then
-    if let .error e ← Lean.Toolchain.verify root then return some e
-  match ← Lean.Toolchain.admit root with
-  | .ok () => return none
-  | .error e => return some e
-
-/--
 The toolchain's admission for this build (`UsageContext.admission`), checked once, before the first module of the build
-reuses outputs by any route: `none` when it is admitted, else the first file whose stamp differs, with why.
+reuses outputs by any route (`Lean.Toolchain.admitVerifying`, which verifies the toolchain first where no verification
+is newer than its manifest, into the build's fallback directory when the toolchain's own is not writable): `none` when
+it is admitted, else the first file whose stamp or bytes differ, with why.
 -/
 def usageAdmission : JobM (Option (FilePath × String)) := do
   let ctx ← getBuildContext
   let root ← getLeanSysroot
   (ctx.usage.admission.atomically do
     if let some a ← get then return a
-    let a ← match ← (admitToolchain root).toBaseIO with
-      | .ok a => pure a
+    let a ← match ← (Lean.Toolchain.admitVerifying root ctx.usage.verifiedFallback).toBaseIO with
+      | .ok (.ok ()) => pure none
+      | .ok (.error e) => pure (some e)
       | .error e => pure (some (root, toString e))
     set (some a)
     return a : IO _)
