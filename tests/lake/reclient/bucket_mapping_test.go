@@ -77,7 +77,7 @@ func startSharedBucket(t *testing.T) *sharedBucket {
 	}
 	b.settings = []string{"LAKE_CONFIG=" + config, "LAKE_REMOTE_CACHE=test", "LAKE_CACHE_TOKEN_CMD=echo test-token",
 		"LAKE_REMOTE_CACHE_CLAIMS=false", "LAKE_REMOTE_CACHE_QUEUE=false", "LAKE_REMOTE_CACHE_ALIASES=false",
-		"LAKE_REMOTE_EXEC_LAZY=", "LAKE_REMOTE_EXEC_SKIP_CACHE=0"}
+		"LAKE_REMOTE_EXEC_SKIP_CACHE=0"}
 	return b
 }
 

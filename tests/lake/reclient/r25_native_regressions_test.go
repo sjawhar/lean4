@@ -220,7 +220,7 @@ func TestR25NativeObjectReplayRejectsChangedDigest(t *testing.T) {
 			wantInput := "path=w/" + object.wire + ",digest=" + key.String()
 			for _, log := range logs {
 				if got := strings.Fields(string(nativeRouteRead(t, log))); !slices.Equal(got, []string{wantInput}) {
-					t.Errorf("consumer launched with %v, want unchanged %s", got, wantInput)
+					t.Fatalf("consumer launched with %v, want unchanged %s", got, wantInput)
 				}
 			}
 			if cc.calls(t) != "" {
