@@ -340,20 +340,47 @@ def fetchImportLibs
       return (libs, jobs)
   return Job.collectArray jobs "import dynlibs"
 
+def neutralLoadPath (packages : Array Package) (sysroot localSysroot localSysrootReal lakeLib : FilePath)
+    (lib : Dynlib) : Option (String × Bool) := Id.run do
+  let p := lib.path
+  if let some rel := (pathBelow? localSysroot p).orElse fun _ => pathBelow? localSysrootReal p then
+    return some (s!"{sysroot}/{rel}", false)
+  if p == lakeLib then
+    return some (s!"{sysroot}/lib/lean/libLake_shared.so", false)
+  for pkg in packages do
+    if (remoteBuildPath pkg p).isSome then
+      if lib.plugin && p.fileName == some s!"{lib.name}.so" then
+        return some (s!"native/{remotePackageName pkg}/module/{lib.name}.so", true)
+      return some (remoteLibraryPath pkg lib.name, true)
+  return none
+
+def getNeutralLoadPath (sysroot? : Option FilePath) :
+    FetchM (Dynlib → Option (String × Bool)) := do
+  let ws ← getWorkspace
+  let localSysroot := (← getLeanInstall).sysroot
+  let localReal ← (IO.FS.realPath localSysroot).catchExceptions fun _ => pure localSysroot
+  let lakeLib := (← getLakeInstall).sharedDynlib.path
+  return neutralLoadPath ws.packages (sysroot?.getD localReal) localSysroot localReal lakeLib
+
 /--
-Topologically sorts the library dependency tree by name.
-Libraries come *after* their dependencies.
+Sorts load dependencies before their dependents. Service builds visit siblings in action-path order.
 -/
-partial def mkLoadOrder (libs : Array Dynlib) (neutral := false) : FetchM (Array Dynlib) := do
-  let libs := if neutral then libs.qsort (fun a b => a.path.toString < b.path.toString) else libs
+partial def mkLoadOrder (libs : Array Dynlib) (neutralKey? : Option (Dynlib → String) := none) :
+    FetchM (Array Dynlib) := do
+  let libs := sort libs
   let r := libs.foldlM (m := Except (Cycle String)) (init := ({}, #[])) fun (v, o) lib =>
     go lib [] v o
   match r with
   | .ok (_, order) => pure order
   | .error cycle => error s!"library dependency cycle:\n{formatCycle cycle}"
 where
+  sort (libs : Array Dynlib) :=
+    if libs.size < 2 then libs else
+    match neutralKey? with
+    | some key => (libs.map fun lib => (key lib, lib)).qsort (fun a b => a.1 < b.1) |>.map Prod.snd
+    | none => libs
   go lib (ps : List String) (v : Std.TreeSet String compare) (o : Array Dynlib) := do
-    let key := if neutral then lib.path.toString else lib.name
+    let key := if neutralKey?.isSome then lib.path.toString else lib.name
     if ps.contains key then
       throw (key :: ps)
     if v.contains key then
@@ -362,8 +389,8 @@ where
     let v := v.insert key
     let step := fun (v, o) lib =>
       go lib ps v o
-    let (v, o) ← if neutral then
-        (lib.deps ++ lib.runtimeOnlyDeps).qsort (fun a b => a.path.toString < b.path.toString) |>.foldlM step (v, o)
+    let (v, o) ← if neutralKey?.isSome then
+        (sort (lib.deps ++ lib.runtimeOnlyDeps)).foldlM step (v, o)
       else do
         let state ← lib.deps.foldlM step (v, o)
         lib.runtimeOnlyDeps.foldlM step state
@@ -387,7 +414,11 @@ def computeModuleDeps
     Everything else loads fine with just the augmented library path.
   * Linux needs the augmented path to resolve nested dependencies in dynlibs.
   -/
-  let impLibs ← mkLoadOrder impLibs (neutral := (← getLakeEnv).remoteExec?.isSome)
+  let neutralKey? ← if impLibs.isEmpty then pure none else
+    (← getLakeEnv).remoteExec?.mapM fun cfg => do
+      let path ← getNeutralLoadPath cfg.sysroot?
+      return fun lib => (path lib).map Prod.fst |>.getD lib.path.toString
+  let impLibs ← mkLoadOrder impLibs neutralKey?
   let mut dynlibs := externLibs ++ dynlibs
   let mut plugins := plugins
   for impLib in impLibs do
@@ -2128,24 +2159,12 @@ def Module.writeUnwrittenLine (mod : Module) (line : ModuleLine) (job : Job Modu
 /-- Rewrite native load paths to the neutral action layout. Toolchain libraries stay in its
 sysroot; checked plain-route restores have no service record and go by path. -/
 def remoteHead (presetup : ModulePreSetup) (s : RemoteSession) : JobM (Except PromotionError RemoteHead) := do
-  let ws ← getWorkspace
+  let actionPath ← JobM.runFetchM (getNeutralLoadPath (some s.sysroot))
   let sysrootStr := s.sysroot.toString
-  let localSysroot := (← getLeanInstall).sysroot
-  let localSysrootReal ← (IO.FS.realPath localSysroot).catchExceptions fun _ => pure localSysroot
-  -- The file's name in the action, and whether it is the workspace's
   let classify (isPlugin : Bool) (lib : Dynlib) : JobM (String × Bool) := do
-    let p := lib.path
-    if let some rel := (pathBelow? localSysroot p).orElse fun _ => pathBelow? localSysrootReal p then
-      return (s!"{sysrootStr}/{rel}", false)
-    if p == (← getLakeInstall).sharedDynlib.path then
-      return (s!"{sysrootStr}/lib/lean/libLake_shared.so", false)
-    for pkg in ws.packages do
-      if (remoteBuildPath pkg p).isSome then
-        if p.fileName == some s!"{lib.name}.so" && lib.plugin then
-          return (s!"native/{remotePackageName pkg}/module/{lib.name}.so", true)
-        return (remoteLibraryPath pkg lib.name, true)
+    if let some result := actionPath lib then return result
     let kind := if isPlugin then "plugin" else "dynlib"
-    error s!"{kind} {p} has no path in the action's input root"
+    error s!"{kind} {lib.path} has no path in the action's input root"
   let mut plugins := #[]
   let mut dynlibs := #[]
   let mut inputFiles := #[]
