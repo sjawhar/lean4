@@ -11,9 +11,9 @@ public import Lake.Build.Usage.Contracts
 public import Lean.Data.PersistentHashMap
 public import Lean.Data.PersistentHashSet
 public import Std.Sync.Mutex
+public import Lean.Util.ToolchainDigest
 import Lake.Util.IO
 import Lean.Environment
-import Lean.Util.ToolchainDigest
 
 /-!
 # The store (C4), local backend
@@ -88,10 +88,11 @@ public structure ToolchainModule where
   imports : Array Import
 
 /--
-A toolchain admitted for decisions (C3): its root, which `Lean.Toolchain.admitVerifying` admitted, and the exact
-projection of the manifest read under that admission. Only `Memo.admit` makes one (its constructor is private), so a
-decision (`Lake.Usage.decide`, which takes one) runs only after its toolchain was admitted, and it checks a closure
-against the manifest the admission bound, never against another read of it.
+A toolchain admitted for decisions (C3): its root, and the exact projection of the manifest that the one admission of
+the build (or of `lake decide`) read once and checked (`Lean.Toolchain.admitPinned`, PC14 r11). Only `Admission.ofStart`
+makes one (its constructor is private), so a decision (`Lake.Usage.decide`, which takes one) runs only after its
+toolchain was admitted, and it checks a closure against the manifest the admission bound, never against another read
+of it.
 -/
 public structure Admission where
   private mk ::
@@ -99,6 +100,16 @@ public structure Admission where
   root : FilePath
   /-- The exact SHA-256 (64 hex) the admitted manifest lists for a path under the root. -/
   exact? : String → Option String
+
+/--
+The admission for decisions of the toolchain at `root` from `start`, the one admission that a build or a `lake decide`
+took (`Lean.Toolchain.admitPinned`, PC14 r11): the `Admission` holds the manifest that admission read once and checked
+against the SHA-256 its `.verified` file binds, and nothing reads the manifest again; else the first file that differs,
+or the manifest when its bytes are not the verified ones.
+-/
+public def Admission.ofStart (root : FilePath) (start : Except (FilePath × String) Lean.Toolchain.Pin) :
+    Except (FilePath × String) Admission :=
+  start.map fun pin => Admission.mk root pin.manifest.exact?
 
 /--
 What one build shares between its decisions. Every module job of the build reads and updates these maps, so each is a
@@ -121,8 +132,6 @@ public structure Memo where
   duplicated : IO.Ref (PersistentHashSet Name)
   /-- The toolchain manifest's exact projection (path under the root to 64 hex), with the root it was read under. -/
   toolchain : IO.Ref (Option (String × (String → Option String)))
-  /-- The toolchain's admission (`Memo.admit`), with the root it was made for. -/
-  admission : IO.Ref (Option (String × Except (FilePath × String) Admission))
   /-- Each toolchain module a setup named (`Memo.toolchainModule?`), by its library directory and name. -/
   toolchainModules : IO.Ref (PersistentHashMap (String × Name) (Option ToolchainModule))
   /-- Held while a record view is added to the index (`Memo.indexItems`): the check that it is not indexed yet and its
@@ -133,25 +142,7 @@ public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
     declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
-    admission := ← IO.mkRef none, toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new () }
-
-/--
-The admission of the toolchain at `root` for this memo's decisions, made once per root: `Lean.Toolchain.admitVerifying
-root fallback` compares the stamp of every file its `.verified` file lists, the manifest included, with that file
-(verifying the toolchain first when no `.verified` file of its format is newer than the manifest, into `fallback` when
-the toolchain's own cannot be written), then reads the manifest's bytes once and requires the SHA-256 the `.verified`
-file binds; the `Admission` holds the manifest parsed from those bytes, and nothing reads the manifest again. The error
-names the first file that differs, or the manifest when its bytes are not the verified ones.
--/
-public def Memo.admit (m : Memo) (root fallback : FilePath) : IO (Except (FilePath × String) Admission) := do
-  if let some (r, a) := (← m.admission.get) then
-    if r == root.toString then return a
-  let a ← match ← (Lean.Toolchain.admitVerifying root fallback).toBaseIO with
-    | .ok (.ok man) => pure (.ok (Admission.mk root man.exact?))
-    | .ok (.error e) => pure (.error e)
-    | .error e => pure (.error (root, toString e))
-  m.admission.set (some (root.toString, a))
-  return a
+    toolchainModules := ← IO.mkRef {}, indexLock := ← Std.Mutex.new () }
 
 /-- The path of `mod`'s file with extension `ext` relative to a toolchain's `lib/lean`, `/`-separated. -/
 public def libRelPath (mod : Name) (ext : String) : FilePath :=

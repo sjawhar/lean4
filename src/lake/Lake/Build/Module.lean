@@ -2512,9 +2512,11 @@ def Module.keepOutputs? (mod : Module) (isModule postponesCompile : Bool) (descr
     return some {(← mod.computeArtifacts isModule postponesCompile) with contribSha256? := descrs.contribSha256?}
 
 /--
-Unpacks `ltar`, an archive of the module's outputs, into the build directory, with the archive's trace. In service
-mode (`LAKE_REMOTE_EXEC` set, whether or not the service answers), it adds the archive mark, the one key `fromArchive`,
-to that trace (`BuildMetadata.fromArchive`). Otherwise the trace stays as leantar wrote it.
+Unpacks `ltar`, an archive of the module's outputs, into the build directory, with the archive's trace. Lake adds the
+restore's commit (`commit`, `TraceCommit.restored`) to that trace: an archive comes from what only a committed build
+publishes, so the trace counts at once (`traceCommitted`). In service mode (`LAKE_REMOTE_EXEC` set, whether or not the
+service answers), it also adds the archive mark, the key `fromArchive`, to that trace (`BuildMetadata.fromArchive`).
+Otherwise the trace has leantar's keys and the commit only.
 -/
 def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : JobM Unit := do
   -- Archive has no `depHash` (packed with `-s`); supply it via `-j -` JSON stdin.
@@ -2529,13 +2531,17 @@ def Module.unpackLtar (self : Module) (ltar : FilePath) (inputHash : Hash) : Job
   ]
   withBuildSlot <| proc (quiet := true) (input? := input.compress) (lend := true)
     {cmd := (← getLeantar).toString, args}
-  unless (← getLakeEnv).remoteExec?.isSome do return
-  -- Only the one key changes, not through `BuildMetadata.writeFile`: its `toJson` always adds `inputs` and `synthetic`,
+  -- A result of the running build, which a failed check of the toolchain retracts (`commitCheckpoint`)
+  recordTraceWrite self.traceFile
+  let marked := (← getLakeEnv).remoteExec?.isSome
+  -- Only these keys change, not through `BuildMetadata.writeFile`: its `toJson` always adds `inputs` and `synthetic`,
   -- whose absence a reader outside Lake takes as an archive restore. A trace that is no JSON object is left as it is,
   -- for its reader to report
   if let .ok contents ← (IO.FS.readFile self.traceFile).toBaseIO then
     if let .ok trace@(.obj _) := Json.parse contents then
-      IO.FS.writeFile self.traceFile (trace.setObjVal! "fromArchive" true).pretty
+      let trace := trace.setObjVal! "commit" (TraceCommit.restored.toJson)
+      let trace := if marked then trace.setObjVal! "fromArchive" true else trace
+      IO.FS.writeFile self.traceFile trace.pretty
 
 /--
 The cached archives that this process could not unpack, as `<cache scope>/<input hash>`: a build
@@ -2799,26 +2805,23 @@ def publishFile (staged final : FilePath) : IO Unit := do
 A module whose Lake trace is stale goes to the decision (`Lake.Usage.decide`) before it compiles: the decision keeps an
 earlier compile's outputs from the store when every question that compile asked of its inputs still gets the same
 answer. Every compile writes its question trace and contribution record (`--qtrace`, `--qcontrib`), and a compile whose
-read record is known and whose self-check holds gets an entry in the store, which the build writes at its end
-(`writeUsageEntries`).
+read record is known and whose self-check holds gets an entry in the store, which the build writes at its next
+checkpoint whose check of the toolchain against the build's start pin passes (`commitCheckpoint`).
 -/
 
 /--
-The toolchain's admission for this build (`Lake.Usage.Memo.admit` on the build's store memo, under
-`UsageContext.admission`), made once, before the first module of the build reuses outputs by any route or is decided
-(`Lean.Toolchain.admitVerifying`, which verifies the toolchain first where no verification is newer than its manifest,
-into the build's fallback directory when the toolchain's own is not writable, then the manifest read under it): the
-`Admission` that every decision (`Module.usageDecision`) and self-check (`Module.recordEntry`) of the build takes, or
-the first file whose stamp or bytes differ, with why.
+The toolchain's admission for this build (PC14 r11): the one admission the build took when it started
+(`UsageContext.start`, `Lean.Toolchain.admitPinned`, which verifies the toolchain first where no verification is newer
+than its manifest, into the build's fallback directory when the toolchain's own is not writable, then reads the
+manifest once under it), as the `Admission` that every decision (`Module.usageDecision`) and self-check
+(`Module.recordEntry`) of the build takes (`Lake.Usage.Admission.ofStart`), or the first file whose stamp or bytes
+differ, with why. A toolchain without `compilerDigest` has no admission: its manifest is missing.
 -/
 def usageAdmitted : JobM (Except (FilePath × String) Lake.Usage.Admission) := do
-  let ctx ← getBuildContext
   let root ← getLeanSysroot
-  (ctx.usage.admission.atomically do
-    if (← get).isNone then
-      let a ← ctx.usage.store.memo.admit root ctx.usage.verifiedFallback
-      set (some (match a with | .ok _ => none | .error e => some e))
-    ctx.usage.store.memo.admit root ctx.usage.verifiedFallback : IO _)
+  match (← getBuildContext).usage.start with
+  | some start => return Lake.Usage.Admission.ofStart root start
+  | none => return .error (root / Lean.Toolchain.manifestFile, "the toolchain has no compilerDigest")
 
 /-- Whether the build's toolchain is admitted (`usageAdmitted`): `none` when it is, else the first file that differs,
 with why; every reuse route asks it before it reuses anything. -/
@@ -3061,8 +3064,9 @@ def Module.publishKept (mod : Module) (presetup : ModulePreSetup) (depTrace : Bu
   let current ← readTraceFile mod.traceFile
   queueCompiledOutputs none mod.pkg depTrace.hash mod.name.toString (some presetup.srcHash)
     (toJson {cached.descrs with ltar? := none}) current.log (usageKeep? := some generation)
-  (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash cached.descrs (log := current.log)
-    (usageKeep? := some generation)
+  publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+    (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash cached.descrs (log := current.log)
+      (usageKeep? := some generation)
   return cached
 
 /--
@@ -3187,8 +3191,8 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
       return
   let some tc := (← (ctx.usage.toolchain.atomically get : BaseIO _)).bind (·.toOption) | return
   if (← (ctx.usage.storeUnwritable.atomically get : BaseIO _)).isSome then return
-  -- A store that cannot be written fails no compile: its first failure is kept for the build's one warning
-  -- (`writeUsageEntries`), and no entry is written from then on
+  -- A store that cannot be written fails no compile: its first failure is kept for the build's one warning at its end
+  -- (`settleBuild`), and no entry is written from then on (`writeUsageEntries`, from each checkpoint)
   let put : IO Lake.Usage.Entry := do
     let outputs ← Lake.Usage.outputParts.mapM fun part => do
       if part == "log" then
@@ -3518,7 +3522,8 @@ def Module.cacheCompiledArtifacts (mod : Module) (presetup : ModulePreSetup) (co
 def Module.writeServiceOutputs (mod : Module) (inputHash : Hash) (arts : ModuleOutputArtifacts) (log : Log)
     (remote? : Option RemoteExec.Record) : JobM Unit := do
   unless arts.cacheSkipped do
-    (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (log := log) (remote? := remote?)
+    publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+      (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (log := log) (remote? := remote?)
 
 def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputHash : Hash)
     (arts : ModuleOutputArtifacts) (record : RemoteExec.Record) : JobM ModuleOutputArtifacts := do
@@ -3532,8 +3537,9 @@ def Module.cacheRemoteOutputs (mod : Module) (presetup : ModulePreSetup) (inputH
       mod.cacheOutputArtifacts presetup.isModule restore presetup.postponeCompile
     let cached := {cached with contribSha256? := arts.contribSha256?, qtraceSha256? := arts.qtraceSha256?}
     unless cached.cacheSkipped do
-      (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash cached.descrs
-        (log := (← readTraceFile mod.traceFile).log) (remote? := some record)
+      publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+        (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash cached.descrs
+          (log := (← readTraceFile mod.traceFile).log) (remote? := some record)
     return cached
   catch e =>
     let log ← takeLogFrom e
@@ -4566,8 +4572,9 @@ where
           -- Note: Cache service metadata is not preserved on an output update because it would
           -- result in downloading module outputs that are not available on the remote.
           unless arts.cacheSkipped do
-            (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs
-              (log := savedTrace.log) (overwrite := true) (fromArchive := savedTrace.fromArchive)
+            publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+              (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs
+                (log := savedTrace.log) (overwrite := true) (fromArchive := savedTrace.fromArchive)
           return .complete arts
         else
           return .complete arts
@@ -4625,8 +4632,9 @@ where
       let arts := {arts with ltar? := some ltar}
       if writable then
         unless arts.cacheSkipped do
-          (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (log := data.log)
-            (fromArchive := data.fromArchive)
+          publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+            (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (log := data.log)
+              (fromArchive := data.fromArchive)
       return some arts
     | .incomplete _ none => return none
   /- In service mode (`line?`), fetches through the service, and writes the job's line when the job is
@@ -4757,8 +4765,9 @@ where
               -- `lake cache push` packs the per-file outputs into the archive it uploads
               queueCompiledOutputs claim? mod.pkg depTrace.hash mod.name.toString
                 (some presetup.srcHash) (toJson {arts.descrs with ltar? := none}) log
-            (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash arts.descrs (log := log)
-              (fromArchive := current.fromArchive)
+            publishAfterAdmission s!"the cache mapping of {mod.name}" <|
+              (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash arts.descrs (log := log)
+                (fromArchive := current.fromArchive)
           return .done arts
         let uncacheable (ltar? : Option Artifact) : JobM (ClaimLoop ModuleOutputArtifacts) := do
           let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile

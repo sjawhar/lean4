@@ -66,9 +66,9 @@ def required (cmd opt : String) (v? : Option α) : IO α := do
 COMPILE.json describes, against the store at `DIR` (the `usage/v1` directory; by default the local store of the workspace
 in the current directory, `defaultStore`), with the given entries as the candidates (each put into the store's `cas/`
 first, named by its bytes) or, with none, the entries the store's index holds for the compile's identity. It admits the
-compile's toolchain first (`Memo.admit`, with `DIR/../toolchain-verified` as the fallback for a read-only toolchain,
-as `lake build` uses its cache's), and the decision refuses without that admission (`toolchain-unverified`). Writes the
-DECISION.json line to `--out`, whatever the verdict.
+compile's toolchain first, once (`Lean.Toolchain.admitPinned`, with `DIR/../toolchain-verified` as the fallback for a
+read-only toolchain, as `lake build` uses its cache's; `Admission.ofStart`), and the decision refuses without that
+admission (`toolchain-unverified`). Writes the DECISION.json line to `--out`, whatever the verdict.
 -/
 public def decideCli (args : CliArgs) (defaultStore : Option FilePath) : IO Unit := do
   let compile ← required "lake decide" "--compile" args.compile?
@@ -81,7 +81,10 @@ public def decideCli (args : CliArgs) (defaultStore : Option FilePath) : IO Unit
     let entry ← IO.ofExcept (Json.parse (← IO.FS.readFile f) >>= Entry.fromJson?)
     names := names.push (← store.putBytes entry.bytes)
   let entries? := if args.entries.isEmpty then none else some names
-  let admission ← store.memo.admit spec.toolchainRoot (root / ".." / "toolchain-verified")
+  let start ← match ← (Lean.Toolchain.admitPinned spec.toolchainRoot (root / ".." / "toolchain-verified")).toBaseIO with
+    | .ok r => pure r
+    | .error e => pure (.error (spec.toolchainRoot, toString e))
+  let admission := Admission.ofStart spec.toolchainRoot start
   let (_, record) ← decide admission spec store entries?
   IO.FS.writeFile out (record.line ++ "\n")
 

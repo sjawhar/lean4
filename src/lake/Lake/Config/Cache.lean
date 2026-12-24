@@ -47,18 +47,24 @@ public abbrev CacheMap := Std.HashMap Hash CacheMap.Entry
 
 namespace CacheMap
 
-/-- The current version of the input-to-output mappings file format. -/
-public def schemaVersion : Date := {year := 2026, month := 3, day := 17}
+/--
+The current version of the input-to-output mappings file format. Its mappings are of the namespace that only a build's
+commit writes (PC14 r11): a file of an older version holds mappings that no commit vouches for, which Lake never reads.
+-/
+public def schemaVersion : Date := {year := 2026, month := 12, day := 24}
+
+/-- Whether `line`, line 1 of a mappings file, names this format version or a later one (`schemaVersion`). -/
+def isCurrentSchema (line : String) : Bool :=
+  match Json.parse line >>= fromJson? with
+  | .ok (ver : Date) => !(ver < schemaVersion)
+  | .error _ => false
 
 def checkSchemaVersion (inputName : String) (line : String) : LogIO Unit := do
   if line.isEmpty then
     error s!"{inputName}: expected schema version on line 1"
-  match Json.parse line >>= fromJson? with
-  | .ok (ver : Date) =>
-    if ver < schemaVersion then
-      logWarning s!"{inputName}: unknown schema version '{ver}'; may not parse correctly"
-  | .error e =>
-    logWarning s!"{inputName}: invalid header on line 1: {e}"
+  unless isCurrentSchema line do
+    error s!"{inputName}: its mappings are of format {line}, which a Lake before the build commit (PC14 r11) wrote; \
+      Lake reads only format {(toJson schemaVersion).compress} and later: build again to write them"
 
 def parseCacheEntry [Monad m] [MonadLog m]
   (inputName : String) (lineNo : Nat) (cache : CacheMap) (line : String)
@@ -335,8 +341,11 @@ end CacheServiceScope
 
 /-! ## Cache Output -/
 
-/-- The current version of the output file format. -/
-public def CacheOutput.schemaVersion : String := "2026-02-25"
+/--
+The current version of the output file format. Its mappings are of the namespace that only a build's commit writes
+(PC14 r11): a mapping of an older version, or of the format with no version, is no mapping (`CacheOutput.fromJson?`).
+-/
+public def CacheOutput.schemaVersion : String := "2026-12-24"
 
 public structure CacheOutput where
   private mk ::
@@ -376,32 +385,41 @@ public protected def toJson (out : CacheOutput) : Json := Id.run do
 
 public instance : ToJson CacheOutput := ⟨CacheOutput.toJson⟩
 
+/-- Whether `json` is a mapping of format `schemaVersion` or a later one, so of the current namespace (PC14 r11). -/
+public def isCurrent (json : Json) : Bool :=
+  match json.getObjValAs? String "schemaVersion" with
+  | .ok ver => !(ver < schemaVersion)
+  | .error _ => false
+
+/--
+The mapping `json`, if it is of format `schemaVersion` or a later one. A mapping of an older version, or of the format
+with no version (the data alone), is of an older namespace, which no build's commit vouches for: it is an error, and
+`Cache.readOutputs?` reads it as no mapping.
+-/
 public protected def fromJson? (json : Json) : Except String CacheOutput := do
-  if let .obj obj := json then
-    let obj := JsonObject.mk obj
-    if obj.contains "schemaVersion" then
-      -- presumably the new format
-      -- (the edge case of a custom output with a `schemaVersion` is not worth covering)
-      let data ← obj.get "data"
-      let service? ← obj.get? "service"
-      let repo? : Option String ← obj.get? "repo"
-      let scope? ← id do
-        if let some repo := repo? then
-          return some (.ofRepo repo)
-        else if let some scope ← obj.get? "scope" then
-          return some (.ofString scope)
-        else
-          return none
-      let log? ← obj.get? "log"
-      let sha256? ← obj.get? "sha256"
-      -- A record that does not parse is no record: the entry still names its outputs
-      let remote? : Option RemoteExec.Record := (obj.get? "remote").toOption.join
-      let fromArchive ← obj.getD "fromArchive" false
-      -- A keep's mark that does not parse makes the mapping unreadable: it is no mapping
-      let usageKeep? ← usageKeepOfJson? json
-      return {data, service?, scope?, log?, sha256?, remote?, fromArchive, usageKeep?}
-  -- old format: just the data
-  return .ofData json
+  unless isCurrent json do
+    throw s!"a mapping of format {(json.getObjValD "schemaVersion").compress}, not {schemaVersion} or later: a Lake \
+      before the build commit (PC14 r11) wrote it"
+  let .obj obj := json | throw "a mapping is a JSON object"
+  let obj := JsonObject.mk obj
+  let data ← obj.get "data"
+  let service? ← obj.get? "service"
+  let repo? : Option String ← obj.get? "repo"
+  let scope? ← id do
+    if let some repo := repo? then
+      return some (.ofRepo repo)
+    else if let some scope ← obj.get? "scope" then
+      return some (.ofString scope)
+    else
+      return none
+  let log? ← obj.get? "log"
+  let sha256? ← obj.get? "sha256"
+  -- A record that does not parse is no record: the entry still names its outputs
+  let remote? : Option RemoteExec.Record := (obj.get? "remote").toOption.join
+  let fromArchive ← obj.getD "fromArchive" false
+  -- A keep's mark that does not parse makes the mapping unreadable: it is no mapping
+  let usageKeep? ← usageKeepOfJson? json
+  return {data, service?, scope?, log?, sha256?, remote?, fromArchive, usageKeep?}
 
 public instance : FromJson CacheOutput := ⟨CacheOutput.fromJson?⟩
 
@@ -471,7 +489,8 @@ def cachedLog? (log : Log) : Option Log :=
 /--
 Cache the outputs corresponding to the given input for the package. With `overwrite`, the new mapping replaces any
 old one through a new temporary file that is renamed over it (see `writeFileAtomic`), so two processes that write the
-same mapping at once leave one of their two whole mappings, never a mix of both.
+same mapping at once leave one of their two whole mappings, never a mix of both. Without it, a mapping of an older
+namespace (`CacheOutput.fromJson?`), which is no mapping, is replaced the same way.
 -/
 def writeOutputsCore
   (cache : Cache) (scope : String) (inputHash : Hash) (out : Json)
@@ -485,6 +504,8 @@ def writeOutputsCore
     {service?, scope? := remoteScope?, data := out, log? := cachedLog? log, sha256?, remote?, fromArchive, usageKeep?}
   let contents := (toJson out).pretty
   if overwrite then
+    writeFileAtomic file contents
+  else if (← file.pathExists) && (← readOutputsData? file).isNone then
     writeFileAtomic file contents
   else
     writeFileIfNew file contents
@@ -510,14 +531,23 @@ public def writeMap
   (overwrite := true)
 : IO Unit := map.forM fun i e => cache.writeOutputsCore scope i e.out service? remoteScope? {} none overwrite
 
-/-- Retrieve the cached outputs corresponding to the given input for the package (if any). -/
+/--
+Retrieve the cached outputs corresponding to the given input for the package (if any). A mapping of an older namespace,
+which a Lake before the build commit (PC14 r11) wrote, is no mapping: the read is a miss.
+-/
 public def readOutputs? (cache : Cache) (scope : String) (inputHash : Hash) : LogIO (Option CacheOutput) := do
   let path := cache.outputsFile scope inputHash
   match (← IO.FS.readFile path |>.toBaseIO) with
   | .ok contents =>
-    match Json.parse contents >>= fromJson? with
-    | .ok out =>
-      return some out
+    match Json.parse contents with
+    | .ok json =>
+      match fromJson? json with
+      | .ok out => return some out
+      | .error e =>
+        unless CacheOutput.isCurrent json do
+          logVerbose s!"{path}: not read: {e}"
+          return none
+        error s!"{path}: invalid mapping: {e}"
     | .error e =>
       error s!"{path}: invalid JSON: {e}"
   | .error (.noFileOrDirectory ..) => return none
@@ -1650,6 +1680,11 @@ public def revisionUrl
   else
     service.s3RevisionUrl rev scope platform toolchain
 
+/--
+Downloads (unless already downloaded) and loads the mappings of package revision `rev`. Mappings of an older format,
+which a Lake before the build commit (PC14 r11) wrote, are of an older namespace: the revision then has no mappings, with
+a warning.
+-/
 public def downloadRevisionOutputs?
   (rev : GitRev) (cache : Cache) (service : CacheService)
   (localScope : String) (remoteScope : CacheServiceScope)
@@ -1657,8 +1692,15 @@ public def downloadRevisionOutputs?
 : LoggerIO (Option CacheMap) := do
   -- TODO: toolchain-scoped revision paths for system cache?
   let path := cache.revisionPath localScope rev
+  let loadCurrent : LoggerIO (Option CacheMap) := do
+    let line ← (← IO.FS.Handle.mk path .read).getLine
+    unless CacheMap.isCurrentSchema line do
+      logWarning s!"{localScope}: the build outputs for revision {rev} are of format {line.trimAscii.copy}, which a \
+        Lake before the build commit (PC14 r11) wrote; Lake uses none of them\n  local path: {path}"
+      return none
+    some <$> CacheMap.load path platform.isNone
   if (← path.pathExists) && !force then
-    return ← CacheMap.load path platform.isNone
+    return ← loadCurrent
   let url := service.revisionUrl rev remoteScope platform toolchain
   logInfo s!"\
     {localScope}: downloading build outputs for revision {rev}\
@@ -1673,7 +1715,7 @@ public def downloadRevisionOutputs?
     | return none
   createParentDirs path
   IO.FS.writeFile path contents
-  CacheMap.load path platform.isNone
+  loadCurrent
 
 public def uploadRevisionOutputs
   (rev : GitRev) (outputs : FilePath) (service : CacheService) (scope : CacheServiceScope)
