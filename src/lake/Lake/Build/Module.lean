@@ -3625,7 +3625,8 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s
   -- Its question records, as a local compile's (`Module.buildLean`): an importer's decision takes the contribution
   -- record only with the SHA-256 recorded here, and a compile whose key covers its reads gets a store entry
-  let contribSha? ← if ← mod.qcontribFile.pathExists then some <$> sha256File mod.qcontribFile else pure none
+  let contribSha? : Option Sha256 ←
+    if ← mod.qcontribFile.pathExists then some <$> sha256File mod.qcontribFile else pure none
   if reads.known && contribSha?.isSome && (← mod.qtraceFile.pathExists) then
     if let .ok spec ← mod.usageSpec presetup (← setup?.getDM (mkModuleSetup mod presetup)) then
       let files ← Lake.Usage.outputParts.filterMapM fun part => do
