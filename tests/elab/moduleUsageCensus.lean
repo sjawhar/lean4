@@ -1466,7 +1466,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Parser.Term.Doc.getRecommendedSpellingsForName, `Lean.Elab.Term.Doc.allRecommendedSpellings,
     `Lean.Elab.Tactic.Doc.firstTacticTokens, `Lean.Elab.Tactic.Doc.allTacticDocs,
     `Lean.getSuggestions, `Lean.getStoredSuggestions,
-    `Lake.OrderedTagAttribute.getAllEntries]),
+    `Lake.OrderedTagAttribute.getAllEntries,
+    -- lake shake's whole-state read of indirectModUseExt, through the recording getState (ExtraModUses.lean:61-65)
+    `Lean.allIndirectModUseIdxs]),
   (.noImportedData, "a state writer that hands no caller's code the current state: addEntry gives it to the \
       registration's own addEntryFn, the setStates replace it, and modifyStateCore applies the transformer of its \
       callers; getState, synthesis per class and the exporter record each later observation of the next state \
@@ -1531,18 +1533,22 @@ def siteGroups : List (SiteClass × String × List Name) := [
   (.usageInternal, "the question-trace and contribution writers (src/Lean/Util/ModuleUsage/Writer.lean, \
       ContribWriter.lean, Contrib.lean, Closure.lean): after the compile they read the imported and own data to write \
       `.qtrace` and `.qcontrib` (the answers the compile saw, its own items, the closure's digests); the records are \
-      the recording's output, not a module's input, and runFrontend reads the table records' names only to hand them \
-      to the writer", [
+      the recording's output, not a module's input", [
     `Lean.ModuleUsage.Contrib.ofEnvironment, `Lean.ModuleUsage.Closure.digestsIn?, `Lean.ModuleUsage.Closure.answer,
     `Lean.ModuleUsage.Closure.initRowsIn, `Lean.ModuleUsage.Closure.entriesIn, `Lean.ModuleUsage.Closure.reads?,
     `Lean.ModuleUsage.OwnData.ofModuleData, `Lean.ModuleUsage.OwnData.instRows, `Lean.ModuleUsage.OwnData.initRowsOwn,
     `Lean.ModuleUsage.OwnData.specKeys, `Lean.ModuleUsage.importedModuleDigest?, `Lean.ModuleUsage.setModuleDigests,
     `Lean.ModuleUsage.localNamespaces, `Lean.ModuleUsage.ownTableNames, `Lean.ModuleUsage.irRows,
-    `Lean.ModuleUsage.commandDeltas, `Lean.ModuleUsage.reconstructedOf, `Lean.ModuleUsage.ownInits,
-    `Lean.ModuleUsage.localPart, `Lean.ModuleUsage.traceOf, `Lean.Elab.runFrontend]),
-  (.passesExtension, "lake shake's whole-state read of indirectModUseExt through the recording getState \
-      (src/Lean/ExtraModUses.lean:61-65); its only caller is lake shake (src/lake/Lake/CLI/Shake.lean:189)", [
-    `Lean.allIndirectModUseIdxs]),
+    `Lean.ModuleUsage.commandDeltas, `Lean.ModuleUsage.ownInits, `Lean.ModuleUsage.localPart,
+    `Lean.ModuleUsage.traceOf]),
+  (.outputCallbacks, "runFrontend drives the compile and then its outputs: after the last command it hands the \
+      environment to the `.olean`, `.qtrace` and `.qcontrib` writers (the table records' names among them); the \
+      compile's own reads happen in the commands it elaborates, each recorded at its site", [
+    `Lean.Elab.runFrontend]),
+  (.importMachinery, "the trace writer's reconstruction of a toolchain module's record parses that module's header \
+      (`Lean.Parser.parseHeader`) to find its imports, as the header import does; it runs after the compile, with \
+      recording done, and its output is a record, not a module's input", [
+    `Lean.ModuleUsage.reconstructedOf]),
   (.importMachinery, "header import/setup builds the environment every module starts from; imported-read recording \
       is on from before the imports load, so the hooks it runs record their reads, and finalizePersistentExtensions \
       records runInitAttrs' choice of initializers as a read of the init attribute's whole state", [
