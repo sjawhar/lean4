@@ -18,6 +18,7 @@ import Lean.Compiler.MetaAttr
 import Lean.Compiler.IR.CompilerM
 import Lean.CoreM
 import Lean.Util.ToolchainDigest
+import Lean.Util.ModuleUsage.TreeRegistry
 public section
 
 /-!
@@ -52,6 +53,9 @@ structure ReadSnapshot where
   /-- Whether the process read the githash before the recorder's hook was installed (`Lean.githashReadUnhooked`), as
   a closed constant that a module initializer computes does: such a value can reach any command. -/
   githashReadUnhooked : Bool
+  /-- The whole reads of indexed extensions that a running simp set's accessors made, each `(command, tag)`
+  (`Lean.usageTreeWholeReads`). -/
+  treeWholeReads : Array (UInt64 × UInt64)
 
 /-- Takes the reads recorded so far. -/
 def ReadSnapshot.take : BaseIO ReadSnapshot := do
@@ -59,7 +63,7 @@ def ReadSnapshot.take : BaseIO ReadSnapshot := do
     reads := ← attributedReads, interpreted := ← usedNames, specLookups := ← lookedUpSpecKeys
     extraModUses := (← extraModUsesByChecks).toArray, compilerCode := ← compilerCodeSeen
     compileHints := ← Lean.compileHints, heartbeatsExhausted := ← Core.heartbeatExhausted
-    githashReadUnhooked := Lean.githashReadUnhooked () }
+    githashReadUnhooked := Lean.githashReadUnhooked (), treeWholeReads := ← usageTreeWholeReads }
 
 /-- What `writeTrace` takes beside the environment and the reads. -/
 structure TraceInputs where
@@ -120,12 +124,25 @@ def selectorsOf : UInt8 → Array Selector
   | 18 | 21 => #[.publicConst]
   | 19 | 22 => #[.privateConst]
   | 2 | 11 | 20 => #[.provider]
-  | 4 | 6 => #[.loaded, .ir]
+  | 4 | 6 | 24 => #[.loaded, .ir]
   | 3 | 5 | 7 | 8 => #[.loaded]
   | _ => #[.closure]
 
-/-- The questions of recorded read `r`. `exts` gives each persistent extension by name. -/
-private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : AttributedRead) (acc : Asked) : Asked :=
+/-- The questions of a read by key of the indexed extension `extName` (`noteTreeKeyed`, read kind 24), until S5a asks
+`index` questions of the reader's recorded queries (C1 row 8): the extension's `whole` questions, those a public
+getter's read gives (`whole`), unless its readers by key also record the classes they looked up
+(`IndexedExtension.classReads`, the instance table), whose `inst` questions then stand for the read. An extension
+registered twice or not at all (`indexedExtensions`) is read whole. -/
+private def treeKeyedQuestions (indexed : Std.HashMap Name (Option IndexedExtension)) (extName : Name)
+    (whole : Asked → Asked) (acc : Asked) : Asked :=
+  match indexed[extName]? with
+  | some (some ix) => if ix.classReads then acc else whole acc
+  | _ => whole acc
+
+/-- The questions of recorded read `r`. `exts` gives each persistent extension by name, `indexed` each indexed
+extension (`indexedExtensions`). -/
+private def questionsOf (env : Environment) (exts : NameMap ExtInfo)
+    (indexed : Std.HashMap Name (Option IndexedExtension)) (r : AttributedRead) (acc : Asked) : Asked :=
   let by_ := r.cmd
   let sels := selectorsOf r.kind
   let each (acc : Asked) (mk : Selector → Question) : Asked := sels.foldl (fun acc s => acc.ask (mk s) by_) acc
@@ -135,6 +152,8 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
       | some x => if x.ext.usagePolicy.moduleEntries then none
         else some { acc with io := acc.io.push s!"no module rows:{extName}" }
       | none => some { acc with io := acc.io.push s!"unknown extension:{extName}" }
+  let wholeOf (acc : Asked) : Asked :=
+    each ((moduleRowsOf acc r.a).getD acc) fun s => { kind := .whole, names := #[r.a], selector := s }
   match r.kind with
   | 1 | 18 | 19 | 20 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .exact }
   | 2 | 21 | 22 => each acc fun s => { kind := .resolve, names := #[r.a], selector := s }
@@ -156,9 +175,7 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
   | 5 =>
     if r.a == namespacesExt.name then each acc fun s => { kind := .ns, names := #[r.b], selector := s }
     else each acc fun s => { kind := .scope, names := #[r.a, r.b], selector := s }
-  | 6 =>
-    let acc := (moduleRowsOf acc r.a).getD acc
-    each acc fun s => { kind := .whole, names := #[r.a], selector := s }
+  | 6 => wholeOf acc
   | 7 => each acc fun s => { kind := .inst, names := #[r.a], selector := s }
   | 8 => each acc fun s => { kind := .header, names := #[r.a], selector := s }
   | 9 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .value }
@@ -173,6 +190,7 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
   | 16 => acc.ask { kind := .toolchainInfo } by_
   | 17 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR } by_
   | 23 => acc.ask { kind := .modules, field := .importAll } by_
+  | 24 => treeKeyedQuestions indexed r.a wholeOf acc
   | k => { acc with io := acc.io.push s!"unknown read kind {k}" }
 
 /-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:
@@ -541,8 +559,18 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     IO Trace := do
   let mut exts : NameMap ExtInfo := {}
   for x in (← persistentEnvExtensionsRef.get) do exts := exts.insert x.name { ext := x }
+  let indexed ← indexedExtensions
   let mut asked : Asked := {}
-  for r in snap.reads do asked := questionsOf env exts r asked
+  for r in snap.reads do asked := questionsOf env exts indexed r asked
+  -- a running simp set's accessor's whole read names its extension by tag, a hash of the name: each extension with
+  -- that tag is asked, so that all must hold
+  let byTag : Std.HashMap UInt64 (Array Name) := indexed.fold (init := {}) fun m n _ =>
+    m.alter (usageTreeTag n) fun ns? => some ((ns?.getD #[]).push n)
+  for (cmd, tag) in snap.treeWholeReads do
+    match byTag[tag]? with
+    | some ns =>
+      for n in ns do asked := questionsOf env exts indexed { cmd, kind := 6, a := n, b := .anonymous } asked
+    | none => asked := { asked with io := asked.io.push s!"unknown tree tag:{tag}" }
   -- the constants each command's terms name, through the views the command found them in (a `provider` read gives the
   -- loaded view, as `privateConst` does); through either constant map when it recorded no lookup of the name
   let mut foundVia : Std.HashMap (Attribution × Name) (Array Selector) := {}
