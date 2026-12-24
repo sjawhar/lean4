@@ -1935,15 +1935,18 @@ using the Lean toolchain's C compiler.
 : SpawnM (Job FilePath) := Internal.buildLeanO oFile srcJob weakArgs traceArgs
 
 /-- Build a static library from object file jobs using the Lean toolchain's `ar`. The trace holds the toolchain's
-native files (`addNativeCompileTrace`), its bundled archiver among them. -/
+native files (`addNativeCompileTrace`), its bundled archiver among them, and the bytes of the archiver that runs
+(`addArchiverTrace`), also when `LEAN_AR` or `AR` names another. -/
 public def buildStaticLib
   (libFile : FilePath) (oFileJobs : Array (Job FilePath)) (thin :=  false)
 : SpawnM (Job FilePath) :=
   (Job.collectArray oFileJobs "objs").mapM fun oFiles => do
     addCcEnvTrace
     addNativeCompileTrace
+    let ar ← getLeanAr
+    addArchiverTrace ar
     let art ← buildArtifactUnlessUpToDate libFile (ext := "a") (restore := true) do
-      compileStaticLib libFile oFiles (← getLeanAr) thin
+      compileStaticLib libFile oFiles ar thin
     return art.path
 
 /--
@@ -2029,7 +2032,7 @@ public def buildSharedLibSync
   addPlatformTrace
   addCcEnvTrace
   let linkArgs := (← mkLinkArgs linkObjs linkLibs linkDeps) ++ args
-  addLinkerTrace linker linkArgs
+  addLinkerTrace linker (#["-shared"] ++ args) (← getLean)
   let macosxDeploymentTarget? :=
     macosxDeploymentTarget? <|> (← getMacOSXDeploymentTarget?)
   if let some ver := macosxDeploymentTarget? then
@@ -2073,8 +2076,8 @@ public def buildSharedLib
 /--
 **For internal use only.**
 Mixes the trace of a shared library that `buildLeanSharedLibSync` links into the current job's trace, but for the
-identity of the linker (`addLinkerTrace`), which `buildLeanSharedLibSync` adds: the build service links with its own
-(`RemoteSession.mixNativeTools`).
+identity of the linker (`Internal.addLeanSharedLibLinkerTrace`), which `buildLeanSharedLibSync` adds: the build
+service links with its own (`RemoteSession.mixNativeTools`).
 -/
 public def Internal.addLeanSharedLibTrace : JobM PUnit := do
   addLeanTrace
@@ -2082,6 +2085,16 @@ public def Internal.addLeanSharedLibTrace : JobM PUnit := do
   addPlatformTrace -- shared libraries are platform-dependent artifacts
   addCcEnvTrace
 
+/--
+**For internal use only.**
+Mixes the identity of the Lean toolchain's linker for a shared library that `buildLeanSharedLibSync` links with the
+arguments `args` into the current job's trace (`addLinkerTrace`, with the link's options: `-shared`, `args` and
+Lean's flags, but not its objects and libraries).
+-/
+public def Internal.addLeanSharedLibLinkerTrace (args : Array String) (linkDeps := Platform.isWindows) :
+    JobM PUnit := do
+  addLinkerTrace (← getLeanCc) (#["-shared"] ++ (← mkLeanLinkArgs #[] #[] args linkDeps (sharedLean := true)))
+    (← getLean)
 /--
 **For internal use only.**
 Links the shared library `libFile` with the Lean toolchain's linker (see `buildLeanSharedLibSync`).
@@ -2114,7 +2127,7 @@ public def buildLeanSharedLibSync
   (macosxDeploymentTarget? : Option String := none)
 : JobM Dynlib := do
   Internal.addLeanSharedLibTrace
-  addLinkerTrace (← getLeanCc) (← mkLeanLinkArgs linkObjs linkLibs args linkDeps (sharedLean := true))
+  Internal.addLeanSharedLibLinkerTrace args linkDeps
   -- Lean plugins are required to have a specific name
   -- and thus need to restored from the cache with that name
   let art ← buildArtifactUnlessUpToDate libFile (ext := sharedLibExt) (restore := true) do
@@ -2173,7 +2186,7 @@ public def buildLeanExeSync
   addPlatformTrace
   addCcEnvTrace
   let linkArgs ← mkLeanLinkArgs linkObjs linkLibs args (linkDeps := true) sharedLean
-  addLinkerTrace (← getLeanCc) linkArgs
+  addLinkerTrace (← getLeanCc) (← mkLeanLinkArgs #[] #[] args (linkDeps := true) sharedLean) (← getLean)
   let macosxDeploymentTarget? :=
     macosxDeploymentTarget? <|> (← getMacOSXDeploymentTarget?)
   if let some ver := macosxDeploymentTarget? then
