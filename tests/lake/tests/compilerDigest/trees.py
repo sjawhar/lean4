@@ -24,28 +24,41 @@ G2 = hashlib.sha1(b"second build").hexdigest()
 MARKER = b"LEAN_OLEAN_STAMP_V1:"
 
 
-def mkelf(needed=(), runpath=None, payload=b""):
-    """A minimal 64-bit little-endian ELF object: one `PT_LOAD` over the whole file at address 0 and a `PT_DYNAMIC`."""
+def mkelf(needed=(), runpath=None, payload=b"", build_id=None, note_name=b"GNU\0"):
+    """A minimal 64-bit little-endian ELF object: one `PT_LOAD` over the whole file at address 0, a `PT_DYNAMIC`, and,
+    with `build_id`, a `PT_NOTE` holding a build-id note (`NT_GNU_BUILD_ID`) whose name is `note_name`."""
+    nph = 2 if build_id is None else 3
+    strtab_off = 64 + nph * 56
     strtab = b"\0"
     offsets = []
     for n in list(needed) + ([runpath] if runpath else []):
         offsets.append(len(strtab))
         strtab += n.encode() + b"\0"
-    dyn_off = 64 + 2 * 56 + len(strtab)
+    dyn_off = strtab_off + len(strtab)
     dyn_off += (-dyn_off) % 8
     entries = [(1, o) for o in offsets[:len(needed)]]
     if runpath:
         entries.append((29, offsets[-1]))
-    entries += [(5, 64 + 2 * 56), (0, 0)]
+    entries += [(5, strtab_off), (0, 0)]
     dyn = b"".join(struct.pack("<qQ", t, v) for t, v in entries)
-    end = dyn_off + len(dyn) + len(payload)
-    ehdr = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8 + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 64, 0, 0, 64, 56, 2,
-                                                                      64, 0, 0)
-    load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, end, end, 0x1000)
-    dynamic = struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dyn), len(dyn), 8)
-    body = ehdr + load + dynamic + strtab
+    note = b""
+    if build_id is not None:
+        note = struct.pack("<III", len(note_name), len(build_id), 3) + note_name + b"\0" * ((-len(note_name)) % 4)
+        note += build_id + b"\0" * ((-len(build_id)) % 4)
+    note_off = dyn_off + len(dyn) + len(payload)
+    note_off += (-note_off) % 4
+    end = note_off + len(note)
+    ehdr = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8 + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 64, 0, 0, 64, 56,
+                                                                      nph, 64, 0, 0)
+    phdrs = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, end, end, 0x1000)
+    phdrs += struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dyn), len(dyn), 8)
+    if build_id is not None:
+        phdrs += struct.pack("<IIQQQQQQ", 4, 4, note_off, note_off, note_off, len(note), len(note), 4)
+    body = ehdr + phdrs + strtab
     body += b"\0" * (dyn_off - len(body))
-    return body + dyn + payload
+    body += dyn + payload
+    body += b"\0" * (note_off - len(body))
+    return body + note
 
 
 def olean(stamp, body, version_byte=3):
@@ -66,6 +79,9 @@ SPEC = {
     "lake_shared": b"Lake shared v1",
     "qcontrib": b"QCTB contribution v1",
     "header_byte": b"\0",
+    # the identifier the linker derives from the bytes it wrote, githash included
+    "build_id": hashlib.sha1(b"build id of the first build").digest(),
+    "note_name": b"GNU\0",
 }
 
 
@@ -83,8 +99,9 @@ def tree(name, **over):
     g = s["githash"].encode()
     stamp = MARKER + s["stamp"].encode()
     write(root, "bin/lean", mkelf(["libInit_shared.so", "libleanshared.so", "libc.so.6"], "$ORIGIN/../lib/lean",
-                                  s["desc"] + b"\0" + g + b"\0"))
-    write(root, "lib/lean/libleanshared.so", mkelf(["libInit_shared.so"], "$ORIGIN", s["leanshared"] + g + stamp))
+                                  s["desc"] + b"\0" + g + b"\0", s["build_id"], s["note_name"]))
+    write(root, "lib/lean/libleanshared.so", mkelf(["libInit_shared.so"], "$ORIGIN", s["leanshared"] + g + stamp,
+                                                   s["build_id"], s["note_name"]))
     write(root, "lib/lean/libInit_shared.so", mkelf([], None, s["init_shared"]))
     write(root, "lib/lean/libleancpp.a", b"!<arch>\n" + stamp + b"rest of the archive")
     write(root, "lib/lean/libLake_shared.so", mkelf(["libleanshared.so"], "$ORIGIN", s["lake_shared"] + g))
@@ -139,6 +156,11 @@ def main():
     pair("stamp-and-githash-only", True, base, (tree("stamped", stamp=G2, githash=G2), G2))
     pair("control: a header byte outside the stamp", False, base, (tree("hdrbyte", header_byte=b"x"), G1))
     pair("control: the githash not given for normalization", False, base, (tree("unnormalized", githash=G2), G1))
+    # Each commit's githash moves the build-id the linker derives from the bytes it wrote
+    other_id = hashlib.sha1(b"build id of the second build").digest()
+    pair("githash-and-build-id-only", True, base, (tree("buildid", githash=G2, build_id=other_id), G2))
+    pair("control: a note other than the GNU build-id", False, (tree("othernote", note_name=b"GNX\0"), G1),
+         (tree("othernote2", note_name=b"GNX\0", build_id=other_id), G1))
     pair("lake-only", True, base, (tree("lake", lake_olean=b"Lake.Foo v2", lake_bin=b"lake v2",
                                         lake_shared=b"Lake shared v2"), G1))
     pair("control: lake and a core module", False, base,

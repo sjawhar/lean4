@@ -8,8 +8,10 @@ and the outputs a compile loads of the core modules `Init`, `Std` and `Lean` (`.
 `.olean.private`, `.ir`, `.ir.sig`). Normalization zeroes, in every file that starts with the `.olean` header, the
 header's 40-byte stamp field (bytes 40 to 80), and in every binary (ELF, `ar` archive, Mach-O or PE), each occurrence
 of the build's 40-hex githash and the 40 bytes after each occurrence of `STAMP_MARKER` (the stamp a binary carries for
-the `.olean` header check, `lean_olean_stamp_record` in `src/library/toolchain_digest.cpp`). So stamping the digest into
-the toolchain does not feed back into it, and a commit that changes no compiler byte (a change to Lake only) keeps it.
+the `.olean` header check, `lean_olean_stamp_record` in `src/library/toolchain_digest.cpp`), and the identifier the
+linker derives from the bytes it wrote, githash included (an ELF file's GNU build-id note, a Mach-O file's
+`LC_UUID`). So stamping the digest into the toolchain does not feed back into it, and a commit that changes no
+compiler byte (a change to Lake only) keeps it.
 
 `lib/lean/compiler-digest.manifest` lists every file of the toolchain (`bin/`, `lib/`, `include/` and `share/` as
 `make install` copies them, less this manifest and the machine's own `lib/lean/compiler-digest.verified`), each with
@@ -141,9 +143,56 @@ def stamp_ranges(data):
     return []
 
 
+def build_id_ranges(data):
+    """The byte ranges of the identifier a linker derives from the bytes it wrote: the descriptor of each GNU build-id
+    note (`NT_GNU_BUILD_ID`) in an ELF file's `PT_NOTE` segments, and a thin Mach-O file's `LC_UUID`."""
+    head = bytes(data[:4])
+    out = []
+    try:
+        if head == b"\x7fELF":
+            wide, little = data[4] == 2, data[5] == 1
+            e = "<" if little else ">"
+            if wide:
+                phoff, = struct.unpack_from(e + "Q", data, 0x20)
+                phentsize, phnum = struct.unpack_from(e + "HH", data, 0x36)
+            else:
+                phoff, = struct.unpack_from(e + "I", data, 0x1C)
+                phentsize, phnum = struct.unpack_from(e + "HH", data, 0x2A)
+            for k in range(phnum):
+                ph = phoff + k * phentsize
+                ptype, = struct.unpack_from(e + "I", data, ph)
+                if ptype != 4:  # PT_NOTE
+                    continue
+                if wide:
+                    off, = struct.unpack_from(e + "Q", data, ph + 8)
+                    size, = struct.unpack_from(e + "Q", data, ph + 32)
+                else:
+                    off, = struct.unpack_from(e + "I", data, ph + 4)
+                    size, = struct.unpack_from(e + "I", data, ph + 16)
+                pos, end = off, off + size
+                while pos + 12 <= end:
+                    namesz, descsz, ntype = struct.unpack_from(e + "III", data, pos)
+                    name_at = pos + 12
+                    desc_at = name_at + (namesz + 3) // 4 * 4
+                    if ntype == 3 and bytes(data[name_at:name_at + namesz]) == b"GNU\0":
+                        out.append((desc_at, desc_at + descsz))
+                    pos = desc_at + (descsz + 3) // 4 * 4
+        elif head in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
+            ncmds, = struct.unpack_from("<I", data, 16)
+            pos = 32 if head == b"\xcf\xfa\xed\xfe" else 28
+            for _ in range(ncmds):
+                cmd, cmdsize = struct.unpack_from("<II", data, pos)
+                if cmd == 0x1B:  # LC_UUID
+                    out.append((pos + 8, pos + 24))
+                pos += cmdsize
+    except (struct.error, IndexError):
+        return []
+    return out
+
+
 def normalized_sha256(path, githash):
     data = read_map(path)
-    zero = list(stamp_ranges(data))
+    zero = list(stamp_ranges(data)) + build_id_ranges(data)
     if githash and is_binary(data):
         zero += [(i, i + len(githash)) for i in find_all(data, githash.encode())]
     zero.sort()
