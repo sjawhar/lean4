@@ -59,7 +59,8 @@ def main : IO UInt32 := do
     "\"module\":\"Demo.C\"") (CompileSpec.fromJson? · *> pure ())
   refused failures "COMPILE.json with a source size spelled with a leading zero" (edit compile ":120\"" ":0120\"")
     (CompileSpec.fromJson? · *> pure ())
-  refused failures "ENTRY.json of version 2" (edit entry "\"v\":1," "\"v\":2,") (Entry.fromJson? · *> pure ())
+  refused failures "ENTRY.json of version 1, which a Lake before the build commit wrote" (edit entry "\"v\":2,"
+    "\"v\":1,") (Entry.fromJson? · *> pure ())
   refused failures "ENTRY.json without the output `log`" (edit entry "\"log\":null," "") (Entry.fromJson? · *> pure ())
   refused failures "ENTRY.json of an unknown writer" (edit entry "\"writer\":\"lake\"" "\"writer\":\"make\"")
     (Entry.fromJson? · *> pure ())

@@ -238,15 +238,11 @@ def verify (root : FilePath) (out : FilePath := root / verifiedFile) : IO (Excep
   | .error e => return .error (out, s!"could not write it: {e}")
 
 /--
-Admits the toolchain at `root` for reuse in this build: every file the `.verified` file `verified` names, the manifest
-included, still has the stamp it had when `verify` read it. The error names the first file that differs (or
-`verified` itself when it is missing or malformed).
+Checks the toolchain at `root` against `text`, the contents of the `.verified` file `verified`: every file it names, the
+manifest included, still has the stamp it had when `verify` read it. The error names the first file that differs (or
+`verified` itself when the text is malformed).
 -/
-def admit (root : FilePath) (verified : FilePath := root / verifiedFile) :
-    IO (Except (FilePath × String) Unit) := do
-  let text ← match ← (IO.FS.readFile verified).toBaseIO with
-    | .ok t => pure t
-    | .error e => return .error (verified, toString e)
+def admitText (root verified : FilePath) (text : String) : IO (Except (FilePath × String) Unit) := do
   let lines := text.splitOn "\n"
   unless lines.head? == some verifiedHeader && lines.getLast? == some "" && lines.length > 2 do
     return .error (verified, "not a file of format 1")
@@ -257,6 +253,28 @@ def admit (root : FilePath) (verified : FilePath := root / verifiedFile) :
     unless (← stampOf file) == some ("\t".intercalate (fields.take 5)) do
       return .error (file, "its stamp differs from the one verified")
   return .ok ()
+
+/--
+Admits the toolchain at `root` for reuse in this build: every file the `.verified` file `verified` names, the manifest
+included, still has the stamp it had when `verify` read it. The error names the first file that differs (or
+`verified` itself when it is missing or malformed).
+-/
+def admit (root : FilePath) (verified : FilePath := root / verifiedFile) :
+    IO (Except (FilePath × String) Unit) := do
+  match ← (IO.FS.readFile verified).toBaseIO with
+  | .ok text => admitText root verified text
+  | .error e => return .error (verified, toString e)
+
+/--
+What a build admitted when it started (`admitPinned`): the manifest's `compilerDigest`, and the `.verified` file it
+compared the toolchain against with that file's text. Every later check of the build compares with this (`admitAgainst`),
+never with a `.verified` file written since, which could describe another installation.
+-/
+structure Pin where
+  digest : String
+  verified : FilePath
+  text : String
+  deriving Inhabited
 
 /-- Whether the `.verified` file `verified` describes these files: its manifest line names the device and inode the
 toolchain's manifest has now. A copy of a toolchain (`cp -a`, an unpacked archive, a restored image) carries the
@@ -275,20 +293,30 @@ written since its manifest, as a new install has none, or only one that another 
 toolchain's own (`verifiedFile`), else, for a toolchain whose own cannot be written (a read-only install), the one in
 the directory `fallback` named by the hash of the toolchain's real path. A file of these files written since the
 manifest whose stamps no longer hold is not verified again: a toolchain edited in place since it was verified (its
-manifest keeps its inode) stays unverified until `lean --verify-toolchain` runs, as an install does.
+manifest keeps its inode) stays unverified until `lean --verify-toolchain` runs, as an install does. Returns what it
+admitted (`Pin`): the manifest's `compilerDigest` and the text of the `.verified` file it compared against, read before
+the comparison.
 -/
-def admitVerifying (root fallback : FilePath) : IO (Except (FilePath × String) Unit) := do
+def admitPinned (root fallback : FilePath) : IO (Except (FilePath × String) Pin) := do
   let own := root / verifiedFile
   let real := (← (IO.FS.realPath root).toBaseIO).toOption.getD root
   let alt := fallback / s!"{hash real.toString}.verified"
   let manifestTime? := (← (root / manifestFile).metadata.toBaseIO).toOption.map (·.modified)
+  let pinned (file : FilePath) : IO (Except (FilePath × String) Pin) := do
+    let text ← match ← (IO.FS.readFile file).toBaseIO with
+      | .ok t => pure t
+      | .error e => return .error (file, toString e)
+    if let .error e ← admitText root file text then return .error e
+    match ← readCompilerDigest root with
+    | .ok digest => return .ok {digest, verified := file, text}
+    | .error e => return .error (root / digestFile, e)
   for file in [own, alt] do
     let .ok m ← file.metadata.toBaseIO | continue
     unless m.type == .file do continue
     if let some t := manifestTime? then
       if compare m.modified t == .lt then continue
     unless (← verifiedOfThisCopy root file) do continue
-    return (← admit root file)
+    return (← pinned file)
   let lines ← match ← verifiedLines root with
     | .ok lines => pure lines
     | .error e => return .error e
@@ -298,6 +326,24 @@ def admitVerifying (root fallback : FilePath) : IO (Except (FilePath × String) 
       match ← (IO.FS.createDirAll fallback *> writeVerified lines alt).toBaseIO with
       | .ok _ => pure alt
       | .error e => return .error (alt, s!"could not write it: {e}")
-  admit root written
+  pinned written
+
+/-- `admitPinned`, for a caller that needs no pin. -/
+def admitVerifying (root fallback : FilePath) : IO (Except (FilePath × String) Unit) := do
+  return (← admitPinned root fallback).map fun _ => ()
+
+/--
+Checks the toolchain at `root` against what the build admitted when it started (`pin`), and never against a `.verified`
+file written since: the `compilerDigest` is the pinned one, and every file the pinned text names still has its pinned
+stamp. A toolchain replaced during the build fails, even a consistent replacement of the manifest and its files that
+`verify` would admit, and so does a file put back since (any write or rename sets its status-change time).
+-/
+def admitAgainst (root : FilePath) (pin : Pin) : IO (Except (FilePath × String) Unit) := do
+  match ← readCompilerDigest root with
+  | .ok digest =>
+    unless digest == pin.digest do
+      return .error (root / digestFile, s!"its compilerDigest is {digest}, not {pin.digest}, which the build admitted")
+  | .error e => return .error (root / digestFile, e)
+  admitText root pin.verified pin.text
 
 end Lean.Toolchain

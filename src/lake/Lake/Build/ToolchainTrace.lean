@@ -99,9 +99,9 @@ The toolchain's traces of the files its stamp does not cover (`ToolchainTraces`)
 toolchain's manifest lists for each file outside the compiler's identity, in the manifest's order: of the files an
 import of a module outside the compiler loads, of those a native compile can read (`nativeCompileFile`: the
 native-tool bundle), of those a native link can read (`nativeLinkFile`), and of those of `leanir` (`leanirFile`); and
-the real paths of the bundle's files that lie inside the toolchain's directory (`ToolchainTraces.bundle`), which a
-native step's tools must be among to reuse its output (`Lake.Internal.nativeReuse`). A bundle file that is a symbolic
-link resolving outside the toolchain is not a member: admission binds the toolchain's files, not what a link names. A
+the real paths of the bundle's files (`ToolchainTraces.bundle`), which a native step's tools must be among to reuse its
+output (`Lake.Internal.nativeReuse`). A bundle file that is a symbolic link (a toolchain copy made of links) counts by
+the file it names: admission hashes a listed file's bytes through any link, so that file is bound as a plain one is. A
 toolchain without `compilerDigest` has the githash as its stamp: then each trace is nil. A toolchain whose manifest
 cannot be read or names another digest: each trace is its githash, which every commit moves. Neither has a bundle.
 -/
@@ -125,7 +125,6 @@ public def toolchainTraces (lean : LeanInstall) : BaseIO ToolchainTraces := do
   match ← (Lean.Toolchain.readManifest lean.sysroot).toBaseIO with
   | .ok (.ok m) =>
     unless m.digest == lean.compilerDigest do return fallbacks
-    let root := ((← (IO.FS.realPath lean.sysroot).toBaseIO).toOption.getD lean.sysroot).toString ++ "/"
     let mut modules := Hash.nil
     let mut compile := Hash.nil
     let mut link := Hash.nil
@@ -139,9 +138,7 @@ public def toolchainTraces (lean : LeanInstall) : BaseIO ToolchainTraces := do
       if nativeCompileFile p then
         compile := compile.mix line
         let file := lean.sysroot / p
-        if let .ok real ← (IO.FS.realPath file).toBaseIO then
-          if real.toString.startsWith root then
-            bundle := bundle.push real.toString
+        bundle := bundle.push ((← (IO.FS.realPath file).toBaseIO).toOption.getD file).toString
       if nativeLinkFile p then
         link := link.mix line
       if leanirFile p then
