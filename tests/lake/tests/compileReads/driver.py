@@ -21,10 +21,10 @@ keeps it. Sub-cases, by how it reads:
   changed    reads `data/sel.txt`, declared (`a`); then the runtime holds the compile (`LEAN_TEST_HOLD_AFTER`, at a
              keyed probe beside `lean`) while the test writes `b` into the file (same size): a compile whose keyed file
              changed while it ran gets no key, and the build names the file; the next build, with nothing else
-             changed, must compile `T.N` again and print `b` (GAP if that build replays `a`). Plain way only.
+             changed, must compile `T.N` again and print `b` (GAP if that build replays `a`). Trace way only.
   symlink    reads `link/sel.txt`, where `link` is a link in the workspace to a directory outside it (beside the
              tree, not under the toolchain or /tmp): an undeclared file, so the compile gets no key (state 1 changes
-             the file outside). Plain way only.
+             the file outside). Trace way only.
   dotdot     reads `link/../T/N.lean`, where `link` is a link in the workspace to `subdir` of a directory outside it:
              the read reaches that directory's `T/N.lean`, not the module's source, whose name the path spells once
              `..` is cancelled without the filesystem (state 1 changes the outside file only)
@@ -67,16 +67,16 @@ keeps it. Sub-cases, by how it reads:
              writes the source with CRLF line endings, state 1 with LF, so only its line endings change (Lake's source
              hash, which leaves line endings out on purpose, does not): the compile-time read of the source gives no
              key
-  declkeep   (cutoff way only) `T.N` uses `T.a` of its import `T.M` and holds `include_str "../data/sel.txt"`, a file
+  declkeep   (decide way only) `T.N` uses `T.a` of its import `T.M` and holds `include_str "../data/sel.txt"`, a file
              the library declares through `needs`; state 1 adds an unrelated declaration to `T.M` and changes nothing
-             else, so the cutoff must keep `T.N`: NO GAP if the state-1 build kept it, RECOMPILED if it compiled it
+             else, so the decision must keep `T.N`: NO GAP if the state-1 build kept it, RECOMPILED if it compiled it
              (a precision control: the declared file, in the read record and in `needs`, must not stop the keep)
 Rule rows (`rule_case`, c-seal's layer-1 cases), each one tree built twice, in both ways, with only the path the row
 observes changed between the builds (`rule_change`): a no-key row's second build must compile `T.N` again, warn that
-the key does not determine the observation, naming the path, and print the value a fresh build prints, with no usage key
-for `T.N` and nothing of its outputs in the row's own Lake cache (NO KEY; KEYED OR PUBLISHED if it wrote either), else
-KEPT (stale); a keyed row's second build, after an edit that changes nothing it reads, must keep `T.N` with no warning
-(KEPT), else NO KEY:
+the key does not determine the observation, naming the path, and print the value a fresh build prints, with no store
+entry of `T.N` and nothing of its outputs in the row's own Lake cache (NO KEY; KEYED OR PUBLISHED if it wrote
+either), else KEPT (stale); a keyed row's second build, after an edit that changes nothing it reads, must keep `T.N`
+with no warning (KEPT), else NO KEY:
   nokey-read      reads `data/other.txt`, which nothing declares; it changes
   nokey-tmp       reads a file at a fixed name under /tmp, which the test makes before the compile; it changes
   nokey-metadata  the metadata (size) of `data/other.txt`; its size changes
@@ -136,6 +136,8 @@ KEPT (stale); a keyed row's second build, after an edit that changes nothing it 
                   printing whether it succeeded; the change makes the directory
   nokey-system    `Std.Internal.UV.System.constrainedMemory`, a query of the machine's state (libuv reads the
                   cgroup's limit from `/sys/fs/cgroup`); nothing changes
+  nokey-tcp       binds a TCP socket (`Std.Internal.UV.TCP.Socket.bind`) to a port of the loopback address, printing
+                  whether it succeeded: an operation on the network, which no key determines; nothing changes
   nokey-digeststamped, nokey-readstamped   `Lean.ModuleUsage.fileDigestStamped` and `readFileStamped` of
                   `data/sel.txt`, declared, which return its stamp (device, inode, size, times) with its bytes' digest
                   or its bytes; the change moves the file's modification time only
@@ -151,12 +153,13 @@ again and prints `a` (NO GAP), else GAP (the read digest catches a rewrite the h
 `listedtwice`, which lists `pairs`, a declared `input_dir`, twice, while the test adds a file between the listings and
 removes it after the second: the next build must compile `T.N` again (NO GAP), else GAP (a record that keeps the first
 listing only, which matches the key).
-and `hadkey` (cutoff way): `T.N` reads `data/sel.txt`, declared, and is kept across an unused edit of `T.M`; then it
+and `hadkey` (decide way): `T.N` reads `data/sel.txt`, declared, and is kept across an unused edit of `T.M`; then it
 also reads `data/other.txt`, undeclared, and builds; after one more unused edit of `T.M` it must compile again
 (NO GAP), not be kept by its earlier key (GAP).
 
-Each runs in the way `plain` (usage cutoff off) and the way `cutoff` (usage cutoff on; the state-1 edit also adds an
-unrelated declaration to `T.M`, which `T.N` imports, so that the cutoff decides).
+Each runs in the way `trace` (state 1 changes what the case observes, so Lake's trace of `T.N` decides) and the way
+`decide` (state 1 also adds an unrelated declaration to `T.M`, which `T.N` imports, so that `T.N`'s trace is stale and
+the decision from the store decides). Every build has a Lake cache of its own tree, which holds the store.
 
 Each case builds state 0 and state 1 from scratch in trees of their own (the fresh values), then state 0 and state 1
 one after the other in one tree. Its result is:
@@ -174,10 +177,9 @@ from pathlib import Path
 ROOT = Path(tempfile.mkdtemp(prefix="work-", dir=Path.cwd()))
 LAKE = shlex.split(os.environ.get("LAKE", "lake"))
 ENV = os.environ.copy()
-for k in ["LAKE_USAGE_CUTOFF", "LAKE_USAGE_CUTOFF_KEEP", "LAKE_USAGE_CUTOFF_TRACE", "LAKE_REMOTE_EXEC",
-          "LAKE_REMOTE_CACHE", "LAKE_LEAN_ENV"]:
+for k in ["LAKE_REMOTE_EXEC", "LAKE_REMOTE_CACHE", "LAKE_LEAN_ENV", "LAKE_USAGE_DECISIONS"]:
     ENV.pop(k, None)
-ENV.update(LAKE_CACHE_DIR="", LAKE_ARTIFACT_CACHE="false", LAKE_RESTORE_ARTIFACTS="false")
+ENV.update(LAKE_ARTIFACT_CACHE="false", LAKE_RESTORE_ARTIFACTS="false")
 RESULTS = []
 PATH_PROGRAM = f"layer1-reads-{uuid.uuid4().hex[:12]}"
 # Where `spawnpath` puts its program, and the environment its builds add (`choose_path_dir`)
@@ -292,7 +294,7 @@ def write_state(p, case, way, state):
             'lean_lib T where\n  needs := #[capt]\n')
     else:
         put(p / "lakefile.toml", 'name = "layer1"\n' + libs)
-    put(p / "T/M.lean", 'def T.a : Nat := 1\n' + ('def T.unrelated : Nat := 2\n' if way == "cutoff" and state else ''))
+    put(p / "T/M.lean", 'def T.a : Nat := 1\n' + ('def T.unrelated : Nat := 2\n' if way == "decide" and state else ''))
     # The outside directory of `tmpdotdot` and `tmplinkdotdot`, one per case and way: its `missing/flag` appears in state 1
     ext = p.parent / f"{case}-{way}-ext"
     if case == "tmpalias":
@@ -385,12 +387,24 @@ def show(out):
     """Prints a build's lines that decide a row (its values, warnings, errors and which modules it built); the whole
     output is in the build's log, whose tail the driver prints for a row that fails (ctest keeps only so much)."""
     for line in out.splitlines():
-        if re.search(r'LAYER1-VALUE|warning:|error:|Built T\.|Replayed T\.|its key|usage cutoff: decision', line):
+        if re.search(r'LAYER1-VALUE|warning:|error:|Built T\.|Replayed T\.|Kept T\.|Compiling T\.|its key', line):
             print(line[:400], flush=True)
 
 
-def run(p, label, cutoff, extra=None, lake=None):
-    env = ENV | {"LAKE_USAGE_CUTOFF": "true" if cutoff else "false", "LAKE_USAGE_CUTOFF_TRACE": "true"} | (extra or {})
+def build_env(p, extra=None):
+    """The environment of a build of tree `p`: a Lake cache of the tree's own, which holds the store its decisions
+    keep modules from (`usage/v1/`), unless `extra` names another."""
+    return ENV | {"LAKE_CACHE_DIR": f"{p}.lakecache"} | (extra or {})
+
+
+def compiled(out):
+    """Whether a build's output says it compiled `T.N`: it built the module and the decision did not keep it."""
+    return re.search(r'\bBuilt T\.N(?:\s|$)', out) is not None and re.search(r'\bKept T\.N\b', out) is None
+
+
+
+def run(p, label, extra=None, lake=None):
+    env = build_env(p, extra)
     # The record writer's planted defect (`LEAN_READ_RECORD_PLANT`), for the toolchain rows' control: a compile gets
     # it only through `LAKE_LEAN_ENV`
     plant = os.environ.get("LEAN_READ_RECORD_PLANT")
@@ -398,14 +412,14 @@ def run(p, label, cutoff, extra=None, lake=None):
         names = [n for n in env.get("LAKE_LEAN_ENV", "").split(",") if n] + ["LEAN_READ_RECORD_PLANT"]
         env |= {"LEAN_READ_RECORD_PLANT": plant, "LAKE_LEAN_ENV": ",".join(names)}
     cmd = (lake or LAKE) + ["build", "-v", "T.N"]
-    shown = {k: env[k] for k in ("LAKE_USAGE_CUTOFF", "LAKE_LEAN_ENV", "PATH") if k in (extra or {}) or k == "LAKE_USAGE_CUTOFF"}
+    shown = {k: env[k] for k in ("LAKE_CACHE_DIR", "LAKE_LEAN_ENV", "PATH") if k in (extra or {})}
     print("COMMAND:", p, " ".join(cmd), json.dumps(shown), flush=True)
     r = subprocess.run(cmd, cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     (ROOT / (label + ".log")).write_text(r.stdout)
     show(r.stdout)
     print("EXIT:", label, r.returncode, flush=True)
     vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', r.stdout)
-    built = re.search(r'\bBuilt T\.N(?:\s|$)', r.stdout) is not None
+    built = compiled(r.stdout)
     return dict(exit=r.returncode, value=vals[-1] if vals else None, built=built)
 
 
@@ -414,8 +428,7 @@ def run_changing(p, label):
     holds it, writes `b` into the file, then lets the compile go on."""
     for f in ("go.waiting", "go"):
         (GATES / f).unlink(missing_ok=True)
-    env = ENV | {"LAKE_USAGE_CUTOFF": "false", "LAKE_USAGE_CUTOFF_TRACE": "true",
-                 "LAKE_TEST_HOLD_AFTER": f"lake-test-hold-changed={GATES}/go"}
+    env = build_env(p, {"LAKE_TEST_HOLD_AFTER": f"lake-test-hold-changed={GATES}/go"})
     cmd = LAKE + ["build", "-v", "T.N"]
     print("COMMAND:", p, " ".join(cmd), "(changes data/sel.txt during the compile)", flush=True)
     proc = subprocess.Popen(cmd, cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -436,31 +449,30 @@ def run_changing(p, label):
     # The build says why the compile has no key: the file it read is not the one its key holds
     named = re.search(r"data/sel\.txt', which is not the file its key holds", out) is not None
     return dict(exit=proc.returncode if changed else 1, value=vals[-1] if vals else None,
-                built=re.search(r'\bBuilt T\.N(?:\s|$)', out) is not None, named=named)
+                built=compiled(out), named=named)
 
 
 def case(case, way):
     name = f"{case}-{way}"
-    cutoff = way == "cutoff"
     where = choose_path_dir() if case == "spawnpath" else None
     extra = PATH_ENV if case == "spawnpath" else None
     try:
         f0, f1, inc = [ROOT / f"{name}-{s}" for s in ("f0", "f1", "inc")]
         write_state(f0, case, way, 0)
         write_state(inc, case, way, 0)
-        b0 = run(f0, name + "-f0", False, extra)
+        b0 = run(f0, name + "-f0", extra)
         if case == "changed":
             s0 = run_changing(inc, name + "-s0")
         else:
-            s0 = run(inc, name + "-s0", cutoff, extra)
+            s0 = run(inc, name + "-s0", extra)
         write_state(f1, case, way, 1)
         if case != "changed":
             write_state(inc, case, way, 1)
         if case == "spawnpath":
             set_path_program(1)
-        b1 = run(f1, name + "-f1", False, extra)
-        s1 = run(inc, name + "-s1", cutoff, extra)
-        again = run(inc, name + "-again", cutoff) if case in ("declared", "tmpdel", "tmpdirdel") else None
+        b1 = run(f1, name + "-f1", extra)
+        s1 = run(inc, name + "-s1", extra)
+        again = run(inc, name + "-again") if case in ("declared", "tmpdel", "tmpdirdel") else None
     finally:
         if case == "spawnpath":
             (PATH_DIR / PATH_PROGRAM).unlink(missing_ok=True)
@@ -547,6 +559,10 @@ RULE = {
                       '      Std.Internal.UV.System.chdir "../.."\n      pure "had"\n    catch _ => pure "none"', False),
     # A query of the machine's state (libuv reads the cgroup's limit from `/sys/fs/cgroup`); nothing changes
     "nokey-system": ('do\n    discard <| Std.Internal.UV.System.constrainedMemory\n    pure "asked"', False),
+    # An operation on the network, which no key determines; nothing changes
+    "nokey-tcp": ('do\n    let s ← Std.Internal.UV.TCP.Socket.new\n    try\n'
+                  '      s.bind (.v4 {addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0})\n      pure "bound"\n'
+                  '    catch _ => pure "failed"', False),
     # `data/sel.txt`, declared, through the primitives that also return its stamp; the change moves its modification
     # time only
     "nokey-digeststamped": ('do\n    let d := (← Lean.ModuleUsage.fileDigestStamped "data/sel.txt").1\n'
@@ -595,6 +611,7 @@ RULE.update({"save-existing": (SAVE, False), "save-new": (SAVE, False)})
 TC_IMPORTS = {"tc-mmap": "import Lean.Environment\n", "tc-dlopen": "import Lean.LoadDynlib\n",
               "save-existing": "import Lean.Environment\n", "save-new": "import Lean.Environment\n",
               "nokey-uvchdir": "import Std.Internal.UV.System\n", "nokey-system": "import Std.Internal.UV.System\n",
+              "nokey-tcp": "import Std.Internal.UV.TCP\n",
               "nokey-digeststamped": "import Lean.Util.ModuleUsage.Basic\n",
               "nokey-readstamped": "import Lean.Util.ModuleUsage.Basic\n",
               "tc-bvdecide": "import Std.Tactic.BVDecide\n"
@@ -621,7 +638,8 @@ RULE_PATH = {"nokey-read": "data/other.txt", "nokey-tmp": "/tmp", "nokey-metadat
              "save-existing": "data/snap.olean' (create)", "nokey-write-existing": "data/out.txt' (create)",
              "nokey-append-existing": "data/out.txt' (create)", "nokey-chmod": "data/flag' (chmod)",
              "nokey-chdir": "data/d' (chdir)", "nokey-uvchdir": "data/d' (chdir)",
-             "nokey-system": "constrainedMemory' (system)", "nokey-digeststamped": "data/sel.txt' (stamp)",
+             "nokey-system": "constrainedMemory' (system)", "nokey-tcp": "Socket.bind' (tcp)",
+             "nokey-digeststamped": "data/sel.txt' (stamp)",
              "nokey-readstamped": "data/sel.txt' (stamp)",
              "nokey-trylock": "data/sel.txt' (open)"}
 # The rows whose compile removes or moves what the change made: the change is made again before the fresh tree is copied
@@ -661,19 +679,20 @@ def tc_copy(t):
     return [str(copy / "bin/lake")]
 
 
-def no_usekey(t):
-    """Whether `T.N` has no usage key: no `.usekey` and no part `k` in its pack (`Lake.UsagePack`'s header line)."""
-    lib = t / ".lake/build/lib/lean/T"
-    if (lib / "N.usekey").exists():
-        print(f"USEKEY: {lib / 'N.usekey'} exists", flush=True)
-        return False
-    pack = lib / "N.usepack"
-    if not pack.exists():
-        return True
-    header = pack.read_bytes().split(b"\n", 1)[0].decode()
-    if "k=-" not in header.split():
-        print(f"USEKEY: {pack} holds a key: {header}", flush=True)
-        return False
+def no_entry(cache):
+    """Whether the store in Lake's cache `cache` (`usage/v1/`) holds no entry of `T.N`: no entry an index (`idx/`) names
+    whose `module` is `T.N`. An index or entry that cannot be read counts as one of `T.N`."""
+    store = cache / "usage" / "v1"
+    for idx in sorted((store / "idx").glob("*")) if (store / "idx").exists() else []:
+        try:
+            names = json.loads(idx.read_text())
+            modules = [json.loads((store / "cas" / n).read_text()).get("module") for n in names]
+        except (OSError, ValueError) as e:
+            print(f"ENTRY: {idx} cannot be read: {e}", flush=True)
+            return False
+        if "T.N" in modules or ["T", "N"] in modules:
+            print(f"ENTRY: {idx} names an entry of T.N", flush=True)
+            return False
     return True
 
 
@@ -744,12 +763,18 @@ def rule_tree(p, body, declared, extra="", imports=""):
     put(p / "data/other.txt", "a\n")
 
 
+def decide_edit(p, way):
+    """In the `decide` way, adds to `T.M` a declaration `T.N` does not use, so that `T.N`'s trace is stale and the
+    decision, not Lake's trace, decides whether its next build keeps it."""
+    if way == "decide":
+        put(p / "T/M.lean", 'def T.a : Nat := 1\ndef T.unrelated : Nat := 2\n')
+
+
 def warned(label):
     return WARNING in (ROOT / (label + ".log")).read_text()
 
 
 def rule_case(name, way):
-    cutoff = way == "cutoff"
     body, declared = RULE[name]
     t = ROOT / f"{name}-{way}"
     tmpfile = GATES / f"tmp-{t.name}.txt"
@@ -761,23 +786,24 @@ def rule_case(name, way):
     if name in ("nokey-write-existing", "nokey-append-existing"):
         put(t / "data/out.txt", "old\n")
     (t / "data/link").symlink_to("sel.txt")
-    # A no-key row's builds use a Lake cache of their own, which must stay without the module's outputs
+    # A no-key row's builds use a Lake cache of their own, which must stay without the module's outputs and entries
     cache = ROOT / f"{name}-{way}-cache"
     cached = {} if name in KEYED_RULES else {"LAKE_CACHE_DIR": str(cache), "LAKE_ARTIFACT_CACHE": "true"}
     lake = tc_copy(t) if name == "tc-symlink" else None
-    r0 = run(t, f"{name}-{way}-0", cutoff, cached, lake=lake)
+    r0 = run(t, f"{name}-{way}-0", cached, lake=lake)
     # A toolchain row's observation, in the record the writer writes and in the record of every observation
     real = name in TC_REAL
     in_record = record_holds(t, *TC_OBS[name], lake=lake, real=real) if name in TC_OBS else None
     in_full = record_holds(t, *TC_OBS[name], lake=lake, full=True, real=real) if name in TC_OBS else None
     rule_change(name, t)
-    r1 = run(t, f"{name}-{way}-1", cutoff, cached, lake=lake)
+    decide_edit(t, way)
+    r1 = run(t, f"{name}-{way}-1", cached, lake=lake)
     if name in DESTRUCTIVE_RULES:
         rule_change(name, t)
     # The fresh value after the change: a tree of the second state built from scratch
     fresh_t = ROOT / f"{name}-{way}-fresh"
     shutil.copytree(t, fresh_t, symlinks=True, ignore=shutil.ignore_patterns(".lake"))
-    fresh = run(fresh_t, f"{name}-{way}-fresh", cutoff, lake=lake)
+    fresh = run(fresh_t, f"{name}-{way}-fresh", lake=lake)
     keyed = name in KEYED_RULES
     label = f"{name}-{way}-1"
     if r0["exit"] or r1["exit"] or fresh["exit"] or r0["value"] is None:
@@ -791,7 +817,7 @@ def rule_case(name, way):
     elif keyed:
         status = "KEPT" if not r1["built"] and not warned(label) else "NO KEY"
     elif r1["built"] and warned(label) and r1["value"] == fresh["value"] and names_path(label, RULE_PATH[name]):
-        status = "NO KEY" if no_usekey(t) and published_nothing(t, cache) else "KEYED OR PUBLISHED"
+        status = "NO KEY" if no_entry(cache) and published_nothing(t, cache) else "KEYED OR PUBLISHED"
     elif not r1["built"]:
         status = "KEPT"
     else:
@@ -804,7 +830,7 @@ def rule_case(name, way):
     print(f"LAYER1-RESULT[{name}-{way}]: {status}: {json.dumps(row)}", flush=True)
 
 
-def run_held(p, label, cutoff, holds, extra=None):
+def run_held(p, label, holds, extra=None):
     """A build of `T.N` whose compile the runtime holds at each of `holds` in turn (`(name, action)`: at the probe
     `lake-test-hold-<name>`), running `action` while it is held."""
     import time
@@ -813,8 +839,7 @@ def run_held(p, label, cutoff, holds, extra=None):
         for f in (g, g.with_name(g.name + ".waiting")):
             f.unlink(missing_ok=True)
     hold = ";".join(f"lake-test-hold-{name}={g}" for name, g in gates.items())
-    env = ENV | {"LAKE_USAGE_CUTOFF": "true" if cutoff else "false", "LAKE_USAGE_CUTOFF_TRACE": "true",
-                 "LAKE_TEST_HOLD_AFTER": hold} | (extra or {})
+    env = build_env(p, {"LAKE_TEST_HOLD_AFTER": hold} | (extra or {}))
     cmd = LAKE + ["build", "-v", "T.N"]
     print("COMMAND:", p, " ".join(cmd), "(held at", ", ".join(gates), ")", flush=True)
     proc = subprocess.Popen(cmd, cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -835,7 +860,7 @@ def run_held(p, label, cutoff, holds, extra=None):
     print("EXIT:", label, proc.returncode, "held at every probe:", held_all, flush=True)
     vals = re.findall(r'LAYER1-VALUE: ([^\r\n]+)', out)
     return dict(exit=proc.returncode if held_all else 1, value=vals[-1] if vals else None,
-                built=re.search(r'\bBuilt T\.N(?:\s|$)', out) is not None)
+                built=compiled(out))
 
 
 def hold_probe(name):
@@ -843,7 +868,6 @@ def hold_probe(name):
 
 
 def renamed_case(way):
-    cutoff = way == "cutoff"
     t = ROOT / f"renamed-{way}"
     tmpdir = GATES / f"tmpdir-{way}"
     tmpdir.mkdir()
@@ -864,10 +888,11 @@ def renamed_case(way):
     cache = ROOT / f"renamed-{way}-cache"
     extra = {"LAKE_LEAN_ENV": "TMPDIR", "TMPDIR": str(tmpdir), "LAKE_CACHE_DIR": str(cache),
              "LAKE_ARTIFACT_CACHE": "true"}
-    r0 = run_held(t, f"renamed-{way}-0", cutoff, [("renamed", rename_in)], extra)
-    # The first build's compile listed the renamed entry, so it has no key: no usage key, nothing in the cache
-    clean0 = no_usekey(t) and published_nothing(t, cache)
-    r1 = run(t, f"renamed-{way}-1", cutoff, extra)
+    r0 = run_held(t, f"renamed-{way}-0", [("renamed", rename_in)], extra)
+    # The first build's compile listed the renamed entry, so it has no key: no store entry, nothing in the cache
+    clean0 = no_entry(cache) and published_nothing(t, cache)
+    decide_edit(t, way)
+    r1 = run(t, f"renamed-{way}-1", extra)
     # The first build's compile listed the renamed entry: no key, which it names; the second build compiles again
     label = f"renamed-{way}-0"
     if r0["exit"] or r1["exit"] or "entry.txt" not in (r0["value"] or ""):
@@ -885,16 +910,16 @@ def renamed_case(way):
 
 
 def restored_case(way):
-    cutoff = way == "cutoff"
     t = ROOT / f"restored-{way}"
     rule_tree(t, '"unused"', True)
     put(t / "T/N.lean", 'import T.M\ndef T.n : Nat := T.a\n#eval show IO Unit from do\n'
         f'  {hold_probe("before")}\n  let v ← IO.FS.readFile "data/sel.txt"\n  {hold_probe("after")}\n'
         '  IO.println s!"LAYER1-VALUE: {v.trimAscii.copy}"\n')
     sel = t / "data/sel.txt"
-    r0 = run_held(t, f"restored-{way}-0", cutoff,
+    r0 = run_held(t, f"restored-{way}-0",
                   [("before", lambda: sel.write_text("b\n")), ("after", lambda: sel.write_text("a\n"))])
-    r1 = run(t, f"restored-{way}-1", cutoff)
+    decide_edit(t, way)
+    r1 = run(t, f"restored-{way}-1")
     if r0["exit"] or r1["exit"] or r0["value"] != "b":
         status = "INVALID"
     elif r1["built"] and r1["value"] == "a":
@@ -916,7 +941,6 @@ def listed_twice_case(way):
     found, and the writer removes the file before the compile ends. Its record must not keep only the first listing,
     which matches the key: the next build, with nothing changed, must compile `T.N` again and print 1 (NO GAP), not
     keep it (GAP)."""
-    cutoff = way == "cutoff"
     t = ROOT / f"listedtwice-{way}"
     rule_tree(t, '"unused"', False)
     put(t / "lakefile.toml", 'name = "layer1"\n[[input_dir]]\nname = "pairs"\npath = "pairs"\n'
@@ -929,9 +953,10 @@ def listed_twice_case(way):
         f'  {hold_probe("relisted")}\n'
         '  IO.println s!"LAYER1-VALUE: {n}"\n')
     added = t / "pairs/b.txt"
-    r0 = run_held(t, f"listedtwice-{way}-0", cutoff,
+    r0 = run_held(t, f"listedtwice-{way}-0",
                   [("listed", lambda: put(added, "b\n")), ("relisted", lambda: added.unlink())])
-    r1 = run(t, f"listedtwice-{way}-1", cutoff)
+    decide_edit(t, way)
+    r1 = run(t, f"listedtwice-{way}-1")
     if r0["exit"] or r1["exit"] or r0["value"] != "2":
         status = "INVALID"
     elif r1["built"] and r1["value"] == "1":
@@ -948,29 +973,29 @@ def listed_twice_case(way):
 
 
 def hadkey_case():
-    # `include_str`, not `#eval`, which reads the whole imported environment, so that the cutoff can keep `T.N`
+    # `include_str`, not `#eval`, which asks about the whole imported environment, so that the decision can keep `T.N`
     def tree(other, unused):
         rule_tree(t, '"a"', True, extra="".join(f"def T.u{i} : Nat := {i}\n" for i in range(unused)))
         put(t / "T/N.lean", 'import T.M\ndef T.n : Nat := T.a\ndef T.s : String := include_str "../data/sel.txt"\n' +
             ('def T.o : String := include_str "../data/other.txt"\n' if other else ''))
-    t = ROOT / "hadkey-cutoff"
+    t = ROOT / "hadkey-decide"
     tree(False, 0)
-    a = run(t, "hadkey-0", True)
+    a = run(t, "hadkey-0")
     tree(False, 1)
-    kept = run(t, "hadkey-1", True)
+    kept = run(t, "hadkey-1")
     tree(True, 1)
-    nokey = run(t, "hadkey-2", True)
+    nokey = run(t, "hadkey-2")
     tree(True, 2)
-    last = run(t, "hadkey-3", True)
+    last = run(t, "hadkey-3")
     if any(x["exit"] for x in (a, kept, nokey, last)) or kept["built"] or not nokey["built"]:
         status = "INVALID"
     else:
         status = "NO GAP" if last["built"] else "GAP"
-    row = dict(name="hadkey-cutoff", control_kept=not kept["built"], gained_built=nokey["built"],
+    row = dict(name="hadkey-decide", control_kept=not kept["built"], gained_built=nokey["built"],
                last_built=last["built"], status=status, expect="NO GAP")
     row["ok"] = status == "NO GAP"
     RESULTS.append(row)
-    print(f"LAYER1-RESULT[hadkey-cutoff]: {status}: {json.dumps(row)}", flush=True)
+    print(f"LAYER1-RESULT[hadkey-decide]: {status}: {json.dumps(row)}", flush=True)
 
 
 names = sys.argv[1:] or [f"{c}-{w}" for c in
@@ -979,9 +1004,9 @@ names = sys.argv[1:] or [f"{c}-{w}" for c in
                           "tmplinkdotdot", "tmpdel", "tmpdirdel", "aliashanded", "aliassetup", "tmpalias",
                           "readfilestamped", "filedigest", "filedigeststamped", "filestamp", "filemode", "stampsfine",
                           "loaddynlib", "crlf")
-                         for w in ("plain", "cutoff")] + ["changed-plain", "symlink-plain", "declkeep-cutoff"]
+                         for w in ("trace", "decide")] + ["changed-trace", "symlink-trace", "declkeep-decide"]
 names = (names if sys.argv[1:] else [f"{r}-{w}" for r in list(RULE) + ["renamed", "restored", "listedtwice"]
-                                     for w in ("plain", "cutoff")] + ["hadkey-cutoff"] + names)
+                                     for w in ("trace", "decide")] + ["hadkey-decide"] + names)
 for n in names:
     c, w = n.rsplit("-", 1)
     if c in RULE:
