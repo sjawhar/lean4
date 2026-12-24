@@ -1237,7 +1237,6 @@ ia_attr_join_obs=T.B
 ia_attr_join_twin_s0() { ia_files; ia_x ''; }
 ia_attr_join_twin_s1() { uf_w T/G.lean 'import T.A' 'def gOther : Nat := 1' 'attribute [simp] T.aOther'; ia_x 'import T.G'; }
 ia_attr_join_twin_check() { uf_expect T.B keep; }
-ia_attr_join_twin_obs=T.B
 
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
