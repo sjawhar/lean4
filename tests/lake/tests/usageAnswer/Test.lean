@@ -21,18 +21,25 @@ def dig (n : Nat) : Digest := ⟨0x5eed, n.toUInt64 + 1⟩
 def record (m : Name) (imports : Array Name := #[]) : Contrib :=
   {module := m, isModule := false, isPrelude := true, imports := imports.map ({module := ·}), outputs := #[]}
 
-/-- The answer to `q` for a root that imports `roots` (with `importAll` where `all`), over the records `recs`. -/
-def answerOf (recs : Array Contrib) (roots : Array Name) (q : Question) (githash := "g") (rootIsModule := false)
-    (all : Array Name := #[]) : IO Answer := do
+/-- The answer to `q` for a root that imports `imports`, over the records `recs`. -/
+def answerIn (recs : Array Contrib) (imports : Array Import) (q : Question) (githash := "g")
+    (rootIsModule := false) : IO Answer := do
   let memo ← Memo.new
   let src : ContribSource := fun m => do
     let some c := recs.find? (·.module == m) | throw <| IO.userError s!"no record of {m}"
     let c := c.withModuleDigest
     return {contrib := c, sha256 := sha256Bytes c.encode, path := s!"{m}.qcontrib"}
-  let imports := roots.map fun m => ({module := m, importAll := all.contains m} : Import)
   let closure ← Closure.ofSetup {name := `Root} src imports rootIsModule
   let a ← Answerer.ofClosure closure githash memo
   a.answer q
+
+/-- The answer to `q` for a root that imports `roots` (with `importAll` where `all`), over the records `recs`. -/
+def answerOf (recs : Array Contrib) (roots : Array Name) (q : Question) (githash := "g") (rootIsModule := false)
+    (all : Array Name := #[]) : IO Answer :=
+  answerIn recs (roots.map fun m => ({module := m, importAll := all.contains m} : Import)) q githash rootIsModule
+
+/-- The record of the `module` file `m`, importing nothing. -/
+def modRecord (m : Name) : Contrib := {record m with isModule := true}
 
 def check (failures : IO.Ref (Array String)) (ok : Bool) (what : String) : IO Unit := do
   if ok then IO.println s!"ok: {what}" else
@@ -188,6 +195,52 @@ def main : IO UInt32 := do
   let exported ← answerOf #[lvl] #[`L] qx (rootIsModule := true)
   let priv ← answerOf #[lvl] #[`L] qx (rootIsModule := true) (all := #[`L])
   check failures (exported.digest != priv.digest) "a module file: `import all` reads its private rows"
+  -- `module` answers the whole `EffectiveImport` (C1 row 19): a modifier change of the module changes it
+  let qmL : Question := {kind := .module, names := #[`L]}
+  let plainImport ← answerIn #[modRecord `L] #[{module := `L}] qmL (rootIsModule := true)
+  let allImport ← answerIn #[modRecord `L] #[{module := `L, importAll := true}] qmL (rootIsModule := true)
+  let privImport ← answerIn #[modRecord `L] #[{module := `L, isExported := false}] qmL (rootIsModule := true)
+  check failures (plainImport.digest != allImport.digest) "module L: `import all` changes its answer"
+  check failures (plainImport.digest != privImport.digest) "module L: a private import changes its answer"
+  -- `modulesUnder Lean` (C1 row 24), a root `module` file whose imports are `module` files
+  let recs := #[modRecord `Lean, modRecord `Lean.X, modRecord `LeanX, modRecord `Other, modRecord `Lean.Y]
+  let anyIR : Question := {kind := .modulesUnder, names := #[`Lean], field := .anyRuntimeIR}
+  let list : Question := {kind := .modulesUnder, names := #[`Lean], field := .list}
+  let rt (m : Name) : Import := {module := m}
+  let ct (m : Name) : Import := {module := m, isMeta := true}
+  let under (q : Question) (imports : Array Import) : IO Digest :=
+    return (← answerIn recs imports q (rootIsModule := true)).digest
+  let none0 ← under anyIR #[rt `Other]
+  check failures ((← under anyIR #[rt `Other, rt `LeanX]) == none0)
+    "modulesUnder Lean anyRuntimeIR: a module of another prefix (LeanX) joining keeps it"
+  check failures ((← under anyIR #[rt `Other, ct `Lean.X]) == none0)
+    "modulesUnder Lean anyRuntimeIR: a comptime-only module under Lean joining keeps it"
+  let first ← under anyIR #[rt `Other, rt `Lean.X]
+  check failures (first != none0) "modulesUnder Lean anyRuntimeIR: the first module with runtime IR joining changes it"
+  check failures ((← under anyIR #[rt `Other, rt `Lean]) == first)
+    "modulesUnder Lean anyRuntimeIR: `Lean` itself is under `Lean`"
+  check failures ((← under anyIR #[rt `Other, rt `Lean.X, rt `Lean.Y]) == first)
+    "modulesUnder Lean anyRuntimeIR: removing one of two qualifying modules keeps it"
+  check failures ((← under anyIR #[rt `Other, ct `Lean.X]) != first)
+    "modulesUnder Lean anyRuntimeIR: the last qualifying module becoming comptime-only changes it"
+  let l0 ← under list #[rt `Other, rt `LeanX]
+  check failures (l0 == Digest.absent) "modulesUnder Lean list: absent when no module is under Lean"
+  let l1 ← under list #[rt `Other, rt `Lean.X, rt `Lean.Y]
+  check failures (l1 != l0) "modulesUnder Lean list: a module under Lean joining changes it"
+  check failures ((← under list #[rt `Lean.X, rt `Other, rt `LeanX, rt `Lean.Y]) == l1)
+    "modulesUnder Lean list: unrelated joins and reorders keep it"
+  check failures ((← under list #[rt `Other, rt `Lean.Y, rt `Lean.X]) != l1)
+    "modulesUnder Lean list: two matching modules that swap change it"
+  check failures ((← under list #[rt `Other, ct `Lean.X, rt `Lean.Y]) != l1)
+    "modulesUnder Lean list: a matching module's modifier change changes it"
+  -- prefixes compare by `Name.isPrefixOf`, quoted components included
+  let dotted := Name.mkSimple "a.b"
+  let qq : Question := {kind := .modulesUnder, names := #[dotted], field := .list}
+  let qrecs := #[modRecord `a.b, modRecord (dotted.str "c")]
+  let unquoted ← answerIn qrecs #[{module := `a.b}] qq (rootIsModule := true)
+  let quoted ← answerIn qrecs #[{module := dotted.str "c"}] qq (rootIsModule := true)
+  check failures (unquoted.digest == Digest.absent) "modulesUnder «a.b»: `a.b` (two components) is not under it"
+  check failures (quoted.digest != Digest.absent) "modulesUnder «a.b»: «a.b».c is under it"
   let fs ← failures.get
   if fs.isEmpty then
     IO.println "usageAnswer: all checks passed"

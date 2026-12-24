@@ -36,13 +36,20 @@ public structure LoadedContrib where
 /-- Where a decision gets each closure module's record: `importArts` for a workspace module, the toolchain otherwise. -/
 public abbrev ContribSource := Name → IO LoadedContrib
 
-/-- A module the compile loads. -/
+/-- A module the compile loads, with what the loader made of it (`Lean.EffectiveImport`). -/
 public structure ClosureModule where
   name : Name
   /-- The level its data loads at; meaningless when `hasData` is false. -/
   level : LoadLevel
+  importAll : Bool
+  isExported : Bool
+  /-- The `meta` flag of the import that discovered it. -/
+  isMeta : Bool
+  irPhases : IRPhases
   /-- Whether the loader read its `.olean` data, rather than only its IR (`meta` imports). -/
   hasData : Bool
+  /-- Whether the loader read its `.ir.sig`/`.ir` parts. -/
+  hasIR : Bool
   /-- The parts `importArts` names, or `none` for a toolchain module. -/
   arts? : Option ImportArtifacts
   loaded : LoadedContrib
@@ -63,6 +70,7 @@ loaded, and its record. -/
 structure Visit where
   importAll : Bool
   isExported : Bool
+  isMeta : Bool
   hasData : Bool
   needsIRTrans : Bool
   irPhases : IRPhases
@@ -135,7 +143,8 @@ public partial def Closure.ofSetup (setup : ModuleSetup) (contrib : ContribSourc
       let arts? := setup.importArts.find? i.module
       let loaded ← contrib i.module
       let v : Visit := {
-        importAll, isExported, hasData := needsData, needsIRTrans, irPhases, irLoaded := needsIR, loaded, arts? }
+        importAll, isExported, isMeta := i.isMeta, hasData := needsData, needsIRTrans, irPhases, irLoaded := needsIR
+        loaded, arts? }
       goRec v
       modify fun s => {s with visits := s.visits.insert i.module v, order := s.order.push i.module}
   let ((), s) ← (go imports true isModule true false).run {}
@@ -152,8 +161,13 @@ public partial def Closure.ofSetup (setup : ModuleSetup) (contrib : ContribSourc
       if let some arts := v.arts? then
         if arts.oleanPrivate?.isNone then
           throw <| IO.userError s!"closure: {m} loads with `import all`, and importArts names no .olean.private"
+    let hasIR := v.irLoaded && match v.arts? with
+      | some arts => !arts.irParts.isEmpty
+      | none => v.loaded.contrib.isModule
     position := position.insert m modules.size
-    modules := modules.push {name := m, level, hasData := v.hasData, arts? := v.arts?, loaded := v.loaded}
+    modules := modules.push {
+      name := m, level, importAll := v.importAll, isExported := v.isExported, isMeta := v.isMeta
+      irPhases := v.irPhases, hasData := v.hasData, hasIR, arts? := v.arts?, loaded := v.loaded }
   return {root := setup.name, modules, position}
 
 /-- The modules of the closure in import order, each with its level: what `module`, `modules`, `moduleIdx` and
