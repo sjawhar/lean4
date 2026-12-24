@@ -1065,6 +1065,13 @@ def Module.sourceName (mod : Module) (srcFile : FilePath) : FilePath :=
   FilePath.join "." (relPathFrom mod.pkg.dir srcFile)
 
 /--
+The directories a read record's checks are rooted under (`ReadCheck.rooted`, `ModuleReads.trace?`): the workspace's,
+which is the local store's (`Lake.Usage.Store.readRoots`), and the toolchain's.
+-/
+def usageReadRoots : FetchM ReadRoots :=
+  return {workspace := (← getWorkspace).root.dir, toolchain := ← getLeanSysroot}
+
+/--
 Recursively build a module's dependencies, including:
 * Transitive local imports
 * Shared libraries (e.g., `extern_lib` targets or precompiled modules)
@@ -1137,7 +1144,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     -- that, the key under which a cache entry of such a compile is found; a built one with no record is unknown
     let fresh := !(← mod.traceFile.pathExists) && !(← mod.readsFile.pathExists)
     let reads ← ModuleReads.load mod.readsFile fresh
-    let readsTrace? ← reads.trace?
+    let readsTrace? ← reads.trace? (← usageReadRoots)
     let neededFiles ← (← mod.lib.neededInputFiles).mapM fun (p, _) => return (p, ← handedFileHash p)
     let neededRaw := neededFiles.map fun (p, h?) =>
       let rel := mkRelPathString (relPathFrom mod.pkg.dir p)
@@ -1995,7 +2002,7 @@ def Module.serviceReads (mod : Module) (handed : ServiceHanded) : JobM ModuleRea
   -- The files whose raw bytes the key holds: the request's names but its declared outputs, the source's names and the
   -- imports' artifacts
   let reads ← ModuleReads.ofServiceRecord mod.serviceReadsFile (handed.names.map (·.1)) handed.imports handed.outputs
-    handed.sysroot true (keyedEnvNames (← getLakeEnv).leanEnv)
+    handed.sysroot (keyedEnvNames (← getLakeEnv).leanEnv)
     (notRaw := handed.outputs ++ handed.sources ++ handed.imports) (plain := handed.plain)
   removeFileIfExists mod.serviceReadsFile
   -- As for a local compile (`Module.buildLean`): the first observation the key does not determine, by its spelling
@@ -2697,7 +2704,7 @@ def Module.compileSpec (mod : Module) (presetup : ModulePreSetup) (setup : Modul
   let sha256 ← memo.sha256File presetup.srcFile
   let size := (← presetup.srcFile.metadata).byteSize.toNat
   let plugins ← setup.plugins.mapM fun p => do
-    return ({path := p.path, initFn := (Lake.Usage.effectiveInitFn p).getD "", sha256 := ← memo.sha256File p.path} :
+    return ({path := p.path, initFn? := p.initFn?, sha256 := ← memo.sha256File p.path} :
       Lake.Usage.PluginFile)
   let dynlibs ← setup.dynlibs.mapM fun p => do
     return ({path := p, sha256 := ← memo.sha256File p} : Lake.Usage.LoadedFile)
@@ -2770,27 +2777,43 @@ def Module.keepFromStore (mod : Module) (presetup : ModulePreSetup) (depTrace : 
     removeFileIfExists mod.traceFile
     mod.clearOutputArtifacts
     mod.clearOutputHashes
-    let restore : IO Lake.Log := do
+    let roots ← usageReadRoots
+    let restore : IO (Lake.Log × ModuleReads) := do
       for (part, h?) in entry.outputs do
         if let (some file, some h) := (mod.outputPartFile? part, h?) then store.restore h file
       store.restore entry.trace mod.qtraceFile
       store.restore entry.contrib mod.qcontribFile
-      ({} : ModuleReads).save mod.readsFile
-      let some h := entry.output? "log" | return {}
+      -- The module's read record holds the entry's checks, so that Lake's trace reuse makes them again
+      -- (`ModuleReads.trace?`)
+      let checks ← match entry.reads with
+        | none => pure #[]
+        | some h =>
+          let bytes ← IO.ofExcept (← store.readBlob h)
+          let some text := String.fromUTF8? bytes | throw <| IO.userError s!"reads blob {h} is not UTF-8"
+          let checks ← IO.ofExcept (Json.parse text >>= ReadCheck.fromJsonSet?)
+          pure (checks.map fun c => {c with path := (c.file roots).toString})
+      let reads : ModuleReads := {checks}
+      reads.save mod.readsFile
+      let some h := entry.output? "log" | return ({}, reads)
       match ← store.readBlob h with
       | .ok bytes =>
         let some text := String.fromUTF8? bytes | throw <| IO.userError s!"log blob {h} is not UTF-8"
-        IO.ofExcept (Json.parse text >>= fromJson? (α := Lake.Log))
+        return (← IO.ofExcept (Json.parse text >>= fromJson? (α := Lake.Log)), reads)
       | .error e => throw <| IO.userError e
     match ← restore.toBaseIO with
-    | .ok log =>
+    | .ok (log, reads) =>
       mod.checkSourceUnchanged presetup
       let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
       let arts := {arts with contribSha256? := some entry.contrib.hex}
       updateAction .replay
       log.replay
-      writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) log
-        (localHash? := some presetup.localTrace.hash) (usageKeep? := some generation)
+      -- Saved as the next build computes the trace from the record restored here, as a compile's (`Module.buildLean`)
+      let (trace, localHash) := if depTrace.hash == presetup.trace.hash then
+          let kept := presetup.withReads reads none
+          (kept.trace, kept.localTrace.hash)
+        else (depTrace, presetup.localTrace.hash)
+      writeBuildTrace mod.traceFile trace (toJson arts.descrs) log
+        (localHash? := some localHash) (usageKeep? := some generation)
       return some arts
     | .error e =>
       mod.clearOutputArtifacts
@@ -2843,10 +2866,12 @@ The entry of a fresh compile of `spec` whose outputs, records and log are the fi
 `qcontrib`: each blob goes into the store's `cas/` now, and the entry to the build's list (`UsageContext.entries`),
 which the build writes at its end, after it admits the toolchain again. First the self-check (`Lake.Usage.SelfCheck`):
 a compile whose recorded answers the closure's records do not give writes no entry, and its record (rule
-`selfCheckMiss`) goes to `LAKE_USAGE_DECISIONS`. `reads?` is the file of the compile's file checks, if it made any.
+`selfCheckMiss`) goes to `LAKE_USAGE_DECISIONS`. `checks` are the checks of the files the compile read that its
+identity does not hold (`ReadVerdict.checks`), stored rooted (`Lake.Usage.Store.readRoots`) so that they hold on a
+machine with the same files at another place; an entry with none stores no `reads` blob.
 -/
 def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : Array (String × FilePath))
-    (qtrace qcontrib : FilePath) (qtimes? reads? : Option FilePath) : JobM Unit := do
+    (qtrace qcontrib : FilePath) (qtimes? : Option FilePath) (checks : Array ReadCheck) : JobM Unit := do
   let ctx ← getBuildContext
   let store := ctx.usage.store
   let bytes ← IO.FS.readBinFile qtrace
@@ -2873,7 +2898,9 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
   let entry : Lake.Usage.Entry := {
     module := mod.name, identity := Lake.Usage.compileIdentity spec
     trace := ← store.putBytes bytes, contrib := ← store.putFile qcontrib
-    reads := ← reads?.mapM (fun f => (store.putFile f : IO _))
+    reads := ← (if checks.isEmpty then pure none else some <$> store.putBytes
+      (Lake.Usage.canonicalJson (ReadCheck.toJsonSet (checks.map (·.rooted (store.readRoots spec))))).toUTF8 :
+      IO (Option Sha256))
     times := ← qtimes?.mapM (fun f => (store.putFile f : IO _)), commands := none
     outputs, toolchain := tc.githash, compiler := tc.compilerDigest, writer := "lake", commit := none
     createdAt := ← utcNowText
@@ -3000,11 +3027,9 @@ def Module.buildLean
         (FilePath.mk l).parent.bind (·.parent) |>.map (·.toString)
       let ranFrom := #[leanSysroot?, ← real (FilePath.mk sysroot / "lib" / "lean")].filterMap id
       let listings := presetup.neededListings.foldl (init := {}) fun m (d, names?) => m.insert (abs d) names?
-      -- The decision keeps outputs across a change of an import's bytes, so a compile-time read of an import's artifact
-      -- is no key (`ReadInputs.cutoff`): only the import loader's header loads are
       let inputs : ReadInputs := {
         raw := rawFiles.foldl (·.insert ·) {}, absent, imports, importHashes, roots, stage := some (abs stage),
-        stageId := some stageId, cutoff := true, ranFrom, listings,
+        stageId := some stageId, ranFrom, listings,
         keyedEnv := keyedEnvNames (← getLakeEnv).leanEnv}
       -- Test hooks, which only wait, so neither hides an observation nor enters the key: with `LAKE_TEST_HOLD_DIR`, a
       -- module whose `<dir>/<module>.hold` exists has its compile held in its build slot before `lean` starts (Lake
@@ -3091,8 +3116,8 @@ def Module.buildLean
       outputs := outputs.push (mod.readsFile, "reads.json", readsHash, readsObj?)
       -- The compile's question records: an importer's decision takes the contribution record only with the SHA-256
       -- recorded here (`ModuleOutputDescrs.contribSha256?`), and a compile whose key covers its reads gets a store entry
-      -- (`Module.recordEntry`). Until the read record lists its file checks, an entry names it as such whenever the
-      -- library `needs` files, so that the decision does not keep the module across a change of one.
+      -- (`Module.recordEntry`) with the checks of the files it read that its identity does not hold
+      -- (`ReadVerdict.checks`), which the decision makes again before it keeps the entry.
       let records ← if spec?.isSome then
           pure ((← (staged mod.qtraceFile).pathExists) && (← (staged mod.qcontribFile).pathExists))
         else pure false
@@ -3103,11 +3128,9 @@ def Module.buildLean
           IO.FS.writeFile logFile (toJson ((← getLog).takeFrom logPos |>.filter (·.level ≥ .info))).compress
           let files := (outputs.filter (Lake.Usage.outputParts.contains ·.2.1)).map fun (file, ext, _) =>
             (ext, staged file)
-          let reads? := if presetup.neededFiles.isEmpty && presetup.neededListings.isEmpty then none
-            else some (staged mod.readsFile)
           let qtimes? := if ← (staged mod.qtimesFile).pathExists then some (staged mod.qtimesFile) else none
           mod.recordEntry spec (files.push ("log", logFile)) (staged mod.qtraceFile) (staged mod.qcontribFile)
-            qtimes? reads?
+            qtimes? verdict.checks
       -- Test hook, which only waits: with `LAKE_TEST_HOLD_PUBLISH`, a module whose `<dir>/<module>.hold` exists is held
       -- after its outputs are hashed and before they are published (Lake writes the staged `.olean`'s path to
       -- `<dir>/<module>.staged` and waits for `<dir>/<module>.go`)
@@ -3140,8 +3163,10 @@ def Module.buildLean
       let art? (file : FilePath) : Option Artifact := arts.find? (·.path == file)
       let some oleanArt := art? mod.oleanFile | error "unreachable: no .olean artifact"
       let some ileanArt := art? mod.ileanFile | error "unreachable: no .ilean artifact"
-      -- Outputs whose key does not cover the compile's reads get no cache entry (`ModuleOutputArtifacts.cacheSkipped`)
-      let oleanArt := if keyed then oleanArt else {oleanArt with cacheSkipped := true}
+      -- Outputs whose key does not cover the compile's reads get no cache entry (`ModuleOutputArtifacts.cacheSkipped`),
+      -- nor do outputs whose reads hold only while checks Lake's key does not cover hold (`ModuleReads.checks`): a
+      -- restore by key cannot make them first
+      let oleanArt := if keyed && reads.checks.isEmpty then oleanArt else {oleanArt with cacheSkipped := true}
       return {
         isModule, olean := oleanArt, ilean := ileanArt
         oleanServer? := art? mod.oleanServerFile, oleanPrivate? := art? mod.oleanPrivateFile
@@ -3284,7 +3309,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   -- The compile's read record in Lake's terms, as `Module.buildRemote` reads it
   let reads ← mod.withHandedUnchanged presetup changedBefore? (← mod.serviceReads (← handed.get)) (libs := false)
   reads.save mod.readsFile
-  let promoted := presetup.withReads reads (← reads.trace?)
+  let promoted := presetup.withReads reads (← reads.trace? (← usageReadRoots))
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let (arts, depTrace) ← mod.finishRemoteArtifacts promoted s
   let arts := arts.cacheIfKnown reads
@@ -3543,7 +3568,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- and the outputs get no Lake cache entry (`ModulePreSetup.readsKnown`, `ModuleOutputArtifacts.cacheIfKnown`)
   let reads ← mod.withHandedUnchanged presetup changedBefore? (← mod.serviceReads (← handed.get))
   reads.save mod.readsFile
-  let presetup := presetup.withReads reads (← reads.trace?)
+  let presetup := presetup.withReads reads (← reads.trace? (← usageReadRoots))
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s
   return {arts := arts.cacheIfKnown reads, record, outcome := run, depTrace}

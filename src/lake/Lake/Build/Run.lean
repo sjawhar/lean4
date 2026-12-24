@@ -432,7 +432,7 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
 /-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, and the
 control it holds now. -/
 def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
-  let store ← Lake.Usage.Store.local ws.lakeCache
+  let store ← Lake.Usage.Store.local ws.lakeCache ws.root.dir
   let control ← match ← store.control.toBaseIO with
     | .ok c => pure c
     | .error e => pure (.error (toString e))
