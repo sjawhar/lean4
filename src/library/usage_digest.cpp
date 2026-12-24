@@ -1655,8 +1655,11 @@ object * pairs_array(read_pairs const & ps) {
 extern "C" LEAN_EXPORT uint8 lean_usage_reads_enabled(obj_arg) {
     return atomic_load_explicit(&g_reads_on, memory_order_relaxed);
 }
+extern "C" void lean_set_githash_read_hook(void (*hook)(void));
+static void githash_read_hook() { note_flag(read_toolchain_info); }
 extern "C" LEAN_EXPORT obj_res lean_usage_enable_reads() {
     g_reads_on.store(true);
+    lean_set_githash_read_hook(githash_read_hook);
     return box(0);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_register_digested(b_obj_arg ns) {

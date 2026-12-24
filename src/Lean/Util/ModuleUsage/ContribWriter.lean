@@ -43,7 +43,7 @@ private builtin_initialize contribDigestExt : PersistentEnvExtension Digest Dige
 
 /-- Imported module `i`'s `moduleDigest` in the view the current module loaded it at, from its `.olean`; `none` if it
 carries none. -/
-def importedModuleDigest? (env : Environment) (i : ModuleIdx) : Option Digest :=
+private def importedModuleDigest? (env : Environment) (i : ModuleIdx) : Option Digest :=
   (contribDigestExt.getModuleEntriesRaw env i)[0]?
 
 /-- The `const` items of the name `n` that a module provides, given its digests by node name (`digestAt`) and its
@@ -203,7 +203,7 @@ private def ownInits (env : Environment) (level : OLeanLevel) : Array (Name × N
 without its output binding and seal status (`Contrib.rebind`, then the caller's): its views (`plain`, or `exported` and
 `private`, and `ir` for a `module` file that writes IR parts) with their rows and `moduleDigest`. Without the digests
 `setLocalDigests` stores, it holds no view and is not `complete`. -/
-def Contrib.ofEnvironment (env : Environment) (inputs : ContribInputs) : Contrib := Id.run do
+private def Contrib.ofEnvironment (env : Environment) (inputs : ContribInputs) : Contrib := Id.run do
   let header : Contrib := {
     module := env.mainModule, isModule := env.header.isModule, isPrelude := inputs.isPrelude
     imports := env.header.imports, outputs := #[]
