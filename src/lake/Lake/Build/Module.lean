@@ -303,30 +303,26 @@ public def Module.precompileImportsFacetConfig : ModuleFacetConfig precompileImp
   mkFacetJobConfig recComputePrecompileImports (buildable := false)
 
 /--
-Computes the transitive dynamic libraries of a module's imports (`UsagePlan.importLibs`).
-Modules from the same library are loaded individually, while modules
-from other libraries are loaded as part of the whole library.
+The shared libraries of the imports among `imps` whose code the module loads (`UsagePlan.importLibs`): each import's
+own module library, which brings its imports' and its library's foreign-object library as dependencies.
 -/
 def Module.fetchImportLibs
   (self : Module) (imps : Array Module)
   (precompileModules : Bool) (precompileImports : Bool)
 : FetchM (Array (Job Dynlib)) := do
-  let libs := UsagePlan.importLibs (some self.lib.name) imps (·.lib.name) (·.lib.shouldPrecompile)
+  let imps := UsagePlan.importLibs (some self.lib.name) imps (·.lib.name) (·.lib.shouldPrecompile)
     precompileModules precompileImports
-  libs.mapM fun
-    | .module imp => imp.dynlib.fetch
-    | .library imp => imp.lib.shared.fetch
+  imps.mapM (·.dynlib.fetch)
 
 /--
-Fetches the library dynlibs of a list of non-local imports (`UsagePlan.importLibs`).
-Modules are loaded as part of their whole library.
+The shared libraries of the precompiled modules among the non-local imports `mods` (`UsagePlan.importLibs`), each its
+own module library.
 -/
 def fetchImportLibs
   (mods : Array Module) : FetchM (Job (Array Dynlib))
 := do
-  let libs := UsagePlan.importLibs none mods (·.lib.name) (·.lib.shouldPrecompile) false false
-  let jobs ← libs.mapM fun
-    | .module imp | .library imp => imp.lib.shared.fetch
+  let mods := UsagePlan.importLibs none mods (·.lib.name) (·.lib.shouldPrecompile) false false
+  let jobs ← mods.mapM (·.dynlib.fetch)
   return Job.collectArray jobs "import dynlibs"
 
 /--
@@ -948,10 +944,6 @@ structure ModuleLibJobs where
   dynlibs : String × Array (Job Dynlib)
   plugins : String × Array (Job Dynlib)
 
-/-- The groups in the order in which `recFetchPreSetup` mixes their traces into the module's library trace. -/
-def ModuleLibJobs.groups (jobs : ModuleLibJobs) : Array (String × Array (Job Dynlib)) :=
-  #[jobs.importLibs, jobs.externLibs, jobs.dynlibs, jobs.plugins]
-
 /-- The jobs of the shared libraries that the module loads, given the imports whose libraries it loads (`imps`,
 `Module.fetchPrecompileImports`). -/
 def Module.fetchLibJobs (mod : Module) (imps : Array Module) : FetchM ModuleLibJobs :=
@@ -962,6 +954,18 @@ def Module.fetchLibJobs (mod : Module) (imps : Array Module) : FetchM ModuleLibJ
     dynlibs := ("module dynlibs", ← mod.dynlibs.mapM (·.fetchIn mod.pkg))
     plugins := ("module plugins", ← mod.plugins.mapM (·.fetchIn mod.pkg))
   }
+
+/--
+The module's library trace (`recFetchPreSetup`): the hash of the bytes of each shared library and plugin its compile
+loads (`ModulePreSetup.libFiles`), in load order, the dependencies of its imports' libraries included, so that the
+trace holds exactly what the compile can execute.
+-/
+def loadedLibsTrace (libFiles : Array (FilePath × Option Hash)) : BuildTrace :=
+  libFiles.foldl (init := .nil "libs") fun t (p, h?) =>
+    let name := p.fileName.getD p.toString
+    t.mix <| match h? with
+      | some h => .ofHash h name
+      | none => pureTrace "absent" name
 
 /-- The `input_dir`s among the library's `needs`, by their declarations: a compile's listing of one is keyed by the
 names it held (`ModulePreSetup.neededListings`). -/
@@ -1108,25 +1112,19 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
   externLibsJob.bindM (sync := true) fun externLibs => do
   dynlibsJob.bindM (sync := true) fun dynlibs => do
   pluginsJob.mapM fun plugins => do
-    let libTrace ← takeTrace
+    discard takeTrace
     let extra := (← getLeanOptOverrides).find? mod.pkg.baseName |>.getD {}
     let leanOptions := UsagePlan.setupOptions {module := mod.leanOptions, overrides := extra}
     let atServer := UsagePlan.importsAtServerLevel input.header.isModule leanOptions (mod.weakLeanArgs ++ mod.leanArgs)
     let trace := BuildTrace.nil "deps"
     let depTrace := trace.mix extraDepJob.getTrace |>.mix (info.importsTrace atServer)
     setTraceCaption s!"{mod.name.toString}"
-    let libTrace := libTrace.withCaption "libs"
-    let nilLibTrace :=
-      BuildTrace.nil "libs"
-      |>.mix (.nil "import dynlibs")
-      |>.mix (.nil "package external libraries")
-      |>.mix (.nil "module dynlibs")
-      |>.mix (.nil "module plugins")
-    let libTraces := match mod.platformIndependent with
-      | none => #[libTrace]
-      | some false => #[libTrace, platformTrace]
-      | some true => #[nilLibTrace]
     let {dynlibs, plugins} ← computeModuleDeps impLibs externLibs dynlibs plugins
+    let libFiles ← (dynlibs.map (·.path) ++ plugins.map (·.path)).mapM fun p => return (p, ← handedFileHash p)
+    let libTraces := match mod.platformIndependent with
+      | none => #[loadedLibsTrace libFiles]
+      | some false => #[loadedLibsTrace libFiles, platformTrace]
+      | some true => #[BuildTrace.nil "libs"]
     -- Every input of the module's trace except `depTrace` (the imports' `info.importsTrace` and `extraDepJob`'s trace,
     -- which `localTrace` mixes in separately). These are all the compile is given (`Module.buildLean`): its arguments,
     -- weak ones included (a weak option is read through `getOptions` like any other), the path of its source as it is
@@ -1141,7 +1139,6 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     let reads ← ModuleReads.load mod.readsFile fresh
     let readsTrace? ← reads.trace?
     let neededFiles ← (← mod.lib.neededInputFiles).mapM fun (p, _) => return (p, ← handedFileHash p)
-    let libFiles ← (dynlibs.map (·.path) ++ plugins.map (·.path)).mapM fun p => return (p, ← handedFileHash p)
     let neededRaw := neededFiles.map fun (p, h?) =>
       let rel := mkRelPathString (relPathFrom mod.pkg.dir p)
       pureTrace s!"{rel} {(h?.map toString).getD "absent"}" s!"raw: {rel}"
@@ -2176,34 +2173,26 @@ partial def promotedImportInfo? (promoted : NameMap ModuleOutputArtifacts) (modN
 end
 
 /--
-The module's library trace (the first of its local inputs, `recFetchPreSetup`) mixed again from the same jobs
-(`Module.fetchLibJobs`) with the hash of the service's output for each plugin or dynlib that this process promoted
-(`NativeArtifact.promotedHash?`); `none` when the module loads none that it promoted, or its trace takes no library
-trace (`platformIndependent`). Its error says why when those jobs do not give the library trace of the module's setup.
+The module's library trace (the first of its local inputs, `recFetchPreSetup`, `loadedLibsTrace`) mixed again from the
+libraries its setup loads (`ModulePreSetup.libFiles`) with the hash of the service's output for each that this process
+promoted (`NativeArtifact.promotedHash?`); `none` when the module loads none that it promoted, or its trace takes no
+library trace (`platformIndependent`). Its error says why when those files do not give the library trace of the
+module's setup.
 -/
 def Module.promotedLibTrace? (mod : Module) (presetup : ModulePreSetup) : ExceptT String JobM (Option BuildTrace) := do
   if mod.platformIndependent == some true then return none
-  let promoted ← (presetup.plugins ++ presetup.dynlibs).anyM fun lib =>
-    return (← nativeArtifact? lib.path).any (·.promotedHash?.isSome)
+  let mut promoted := false
+  let mut libFiles := #[]
+  for (p, h?) in presetup.libFiles do
+    match (← nativeArtifact? p).bind (·.promotedHash?) with
+    | some h =>
+      promoted := true
+      libFiles := libFiles.push (p, some h)
+    | none => libFiles := libFiles.push (p, h?)
   unless promoted do return none
-  let imps ← awaitBuilt mod.name.toString (← mod.fetchPrecompileImports)
-  let mut built := BuildTrace.nil "libs"
-  let mut libTrace := BuildTrace.nil "libs"
-  for (caption, jobs) in (← mod.fetchLibJobs imps).groups do
-    let mut builtGroup := BuildTrace.nil caption
-    let mut group := BuildTrace.nil caption
-    for job in jobs do
-      let lib ← awaitBuilt caption job
-      let trace := job.getTrace
-      builtGroup := builtGroup.mix trace
-      group := group.mix <| match (← nativeArtifact? lib.path).bind (·.promotedHash?) with
-        | some hash => {trace with hash}
-        | none => trace
-    built := built.mix builtGroup
-    libTrace := libTrace.mix group
-  unless presetup.trace.inputs[1]?.map (·.hash) == some built.hash do
+  unless presetup.trace.inputs[1]?.map (·.hash) == some (loadedLibsTrace presetup.libFiles).hash do
     throwThe String "its library trace is not the one that its setup made"
-  return some libTrace
+  return some (loadedLibsTrace libFiles)
 
 /--
 The trace of the module's action as the next build computes it from the files, with the timeout rule
@@ -4756,16 +4745,17 @@ def Module.recBuildDynlib (mod : Module) : FetchM (Job Dynlib) :=
   /-
   Fetch the module's object files.
 
-  NOTE: The `moreLinkObjs` of the module's library are not included
-  here because they would then be linked to the dynlib of each module of the library.
-  On Windows, were module dynlibs must be linked with those of their imports, this would
-  result in duplicate symbols when one library module imports another of the same library.
+  NOTE: The `moreLinkObjs` of the module's library are not included here, since every module library of the library
+  would then hold a copy (on Windows, where module libraries link those of their imports, duplicate symbols). They are
+  the library's foreign-object library (`LeanLib.foreignShared`), a dependency of each of its module libraries.
   -/
   let objJobs ← (mod.nativeFacets true).mapM (·.fetch mod)
   -- Fetch dependencies' dynlibs
   let libJobs ← id do
     let imps ← (← mod.imports.fetch).await
     let libJobs ← mod.fetchImportLibs imps true true
+    let libJobs ← if mod.lib.moreLinkObjs.isEmpty then pure libJobs
+      else libJobs.push <$> mod.lib.foreignShared.fetch
     let libJobs ← mod.lib.moreLinkLibs.foldlM
       (·.push <$> ·.fetchIn mod.pkg) libJobs
     let libJobs ← mod.pkg.externLibs.foldlM
