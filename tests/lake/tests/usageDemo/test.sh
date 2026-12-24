@@ -84,13 +84,29 @@ kept 5 Demo.C
 expect 5 Demo.C entry "$c1"
 same_reason 5
 
+# Every output part under the build directory, by inode, modification time (ns) and size: an audit must leave the
+# outputs it audits untouched (it compiles into a scratch directory)
+parts_stat() {
+  (cd "$demo/work/demo/.lake/build" && find . -type f \( -name '*.olean' -o -name '*.olean.server' \
+    -o -name '*.olean.private' -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' -o -name '*.c' \) \
+    -printf '%i %T@ %s %p\n' | LC_ALL=C sort)
+}
+before6=$(parts_stat)
 step 6
 audit=$(cd "$demo/work/demo" && LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false "$LAKE" usage audit sample --n 3 --json) || \
   fail "step 6: audit --json exits non-zero: $audit"
 echo "audit: $audit"
-if ! printf '%s' "$audit" | python3 -c 'import json, sys; a = json.load(sys.stdin); sys.exit(0 if a["sampled"] and a["differ"] == [] else 1)'; then
+if ! printf '%s' "$audit" | python3 -c 'import json, sys; a = json.load(sys.stdin); sys.exit(0 if a["sampled"] > 0 and a["differ"] == 0 else 1)'; then
   fail "step 6: the audit sampled nothing or found a difference"
 fi
+after6=$(parts_stat)
+if [ -z "$before6" ]; then fail "step 6: UNKNOWN: no output part under .lake/build"
+elif [ "$before6" != "$after6" ]; then
+  fail "step 6: the audit changed parts of the modules it audits:"
+  diff <(printf '%s\n' "$before6") <(printf '%s\n' "$after6") | head -n 20
+else echo "EXPECT ok: step 6: the audit left every output part untouched"; fi
+if grep -qE '^audit: Demo\.(N|A|B): ' work/step6.out; then echo "EXPECT ok: step 6: the audit sampled a module file"
+else fail "step 6: UNKNOWN: the audit sampled no module file, so it cannot show a module file's private, server or IR parts untouched"; fi
 
 step 7
 compiles 7 binding Demo.A Demo.B Demo.C
