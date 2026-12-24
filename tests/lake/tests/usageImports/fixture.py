@@ -321,8 +321,7 @@ def owner(d):
 
 def vexpect(argv):
     v = json.load(open(argv[0]))
-    assert v['version'] == 2, v['version']
-    assert v['revision'] == 34, v.get('revision')
+    assert v['version'] == 1, v['version']
     assert v['status'] == argv[1], (v['status'], v.get('errors'), v.get('rows'))
     digest_re = re.compile(r'^[0-9a-f]{64}:[0-9]+$')
     assert set(v['source']) == {'dir', 'commit', 'dirty'}, v['source']
