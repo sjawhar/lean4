@@ -5,11 +5,8 @@ Released under Apache 2.0 license as described in the file LICENSE.
 module
 
 prelude
-public import Init.System.IO
+public import Init
 public import Std.Data.HashMap.Basic
-import Init.Data.String.Search
-import Init.Data.String.TakeDrop
-import Init.Data.String.Legacy
 
 public section
 

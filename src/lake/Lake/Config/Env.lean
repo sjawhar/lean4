@@ -461,10 +461,10 @@ public def cacheTokenService? (env : Env) : Option String :=
 
 /--
 The name of the cache service whose write-back queue builds append to, if any: the one
-`LAKE_REMOTE_CACHE` names, if `LAKE_REMOTE_CACHE_QUEUE` is set, and only while the githash that
-names the remote scope (`leanGithash`) is that of the `lean` Lake runs. A `LEAN_GITHASH` that
-names another Lean would publish this Lean's outputs in that Lean's scope. (Lake passes the true
-githash to the processes it starts, so a build under `lake env` still queues.) In build-service mode
+`LAKE_REMOTE_CACHE` names, if `LAKE_REMOTE_CACHE_QUEUE` is set, and only while no `LEAN_GITHASH` names
+another Lean than the one Lake runs: it would publish this Lean's outputs in that Lean's scope
+(`toolchainStamp`). (Lake passes the true githash to the processes it starts, so a build under
+`lake env` still queues.) In build-service mode
 (`LAKE_REMOTE_EXEC`) builds queue nothing, the local fallback included: the fallback publishes
 nothing (`RemoteFallback.compileLocally`), and neither claims nor pushes follow.
 -/
@@ -498,6 +498,18 @@ custom builds of Lean.
 -/
 public def leanGithash (env : Env) : String :=
   if env.githashOverride.isEmpty then env.lean.githash else env.githashOverride
+
+/--
+The string that identifies the compiler in Lake's traces (`BuildContext.leanTrace`) and in the remote cache's scope
+(`remoteCacheScope`): the first 40 hex digits of the toolchain's `compilerDigest`, which every `.olean` header of the
+toolchain carries, so that a change to Lake alone keeps every key that only the compiler determines; else (a toolchain
+without `lib/lean/compiler-digest`) the githash. A `LEAN_GITHASH` that names another Lean replaces it, as it replaces
+`leanGithash`.
+-/
+public def toolchainStamp (env : Env) : String :=
+  if !env.githashOverride.isEmpty && env.githashOverride != env.lean.githash then env.githashOverride
+  else if env.lean.compilerDigest.isEmpty then env.lean.githash
+  else String.ofList (env.lean.compilerDigest.toList.take 40)
 
 /--
 The binary search path of the environment (i.e., `PATH`).
