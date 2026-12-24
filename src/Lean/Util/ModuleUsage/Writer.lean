@@ -471,8 +471,10 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
   | _ => ((q.closureAnswer c.entries).getD .absent, #[])
 
 /-- The local part (C1 R4) of `q`'s answer for command `k`, which started from `env`, in the current module's own data;
-`none` where it is absent or not computed. Computed for constants, their providers, namespaces and declaration
-entries. -/
+`none` where it is absent or not computed. Computed over the commands before `k` (R4): constants that `env` holds
+(their digests, which the final environment keeps unchanged once a constant exists, as its type and value do), the
+providers `env` records, namespaces and declaration entries. A constant a later command adds (a derived constant
+realized after `k`, e.g. an equation lemma of an earlier definition) has no local part for `k`. -/
 private def localPart (final env : Environment) (k : Nat) (q : Question)
     (entriesCache : IO.Ref (Std.HashMap (Name × Nat) (Array EnvExtensionEntry))) (exts : NameMap ExtInfo) :
     BaseIO (Option Digest) := do
@@ -490,10 +492,11 @@ private def localPart (final env : Environment) (k : Nat) (q : Question)
   match q.kind with
   | .const | .resolve =>
     if (final.getModuleIdxFor? n).isSome then return none
-    unless env.checked.get.constants.contains (ownerOf env.checked.get.constants.contains n) do return none
+    -- the constant itself, not only its owner, must exist when the command starts
+    unless env.checked.get.constants.contains n do return none
     let some own := ownDigests? | return none
     if q.kind == .resolve then
-      let some (kernel, extra) := providesExt.getStateRaw final |>.map (·.1) | return none
+      let some (kernel, extra) := providesExt.getStateRaw env |>.map (·.1) | return none
       let kinds := kindsIn kernel extra n
       return if kinds == 0 then none else some (Answer.resolve final.mainModule kinds)
     let some (sem, ex) := constItem (findRow own) (findRow theorems) n | return none
