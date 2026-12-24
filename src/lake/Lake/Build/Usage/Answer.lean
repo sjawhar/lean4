@@ -53,13 +53,6 @@ public def Answer.holds (now : Answer) (recorded : Digest) : Bool := now.digest.
 public def Answer.unanswered (why : String) : Answer :=
   {digest := unvouchedDigest, text := s!"unanswered ({why})"}
 
-/-- The view of `cm` that a read through `s` sees (C1 R6), or `none` when `cm` gives that read nothing. -/
-public def ClosureModule.viewFor (cm : ClosureModule) : Selector → Option View
-  | .publicConst => if cm.isExported then some cm.publicView else none
-  | .privateConst | .provider | .loaded => some cm.loadedView
-  | .ir => some cm.irView
-  | .closure => none
-
 /-- Whether `cm` runs the initializers of its non-`meta` declarations (`runInitAttrForMod`'s `initRuntime`). -/
 def ClosureModule.initRuntime (cm : ClosureModule) (inServer : Bool) : Bool :=
   inServer || cm.irPhases != .runtime
@@ -110,8 +103,8 @@ def Memo.indexClosure (m : Memo) (c : Closure) : BaseIO Unit := do
   for cm in c.modules do
     let contrib := cm.loaded.contrib
     m.indexItems cm (itemsKey cm.loadedView cm.isExported) (contrib.items cm.loadedView cm.isExported) true
-    if cm.isExported then
-      m.indexItems cm (itemsKey cm.publicView true) (contrib.items cm.publicView true) false
+    if let some v := cm.viewFor .publicConst then
+      m.indexItems cm (itemsKey v cm.isExported) (contrib.items v cm.isExported) false
     m.indexItems cm (itemsKey cm.irView cm.isExported) (contrib.items cm.irView cm.isExported) false
     let initRuntime := cm.initRuntime c.inServer
     let inits := (contrib.initsItem? cm.loadedView cm.irView initRuntime).toArray.map fun d =>
@@ -142,10 +135,7 @@ def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Dige
   return held.map fun (_, m, d) => (m, d)
 
 /-- The closure as `Question.closureAnswer` reads it: each module's `EffectiveImport`, in import order. -/
-public def Closure.entries (c : Closure) : Array ClosureEntry :=
-  c.modules.map fun m => {
-    module := m.name, importAll := m.importAll, isExported := m.isExported, isMeta := m.isMeta
-    irPhases := m.irPhases, hasData := m.hasData, hasIR := m.hasIR }
+public def Closure.entries (c : Closure) : Array ClosureEntry := c.modules.map (·.entry)
 
 /-- `cm`'s constant row of `n` in view `v`, if that view has one. -/
 def ClosureModule.constRow? (cm : ClosureModule) (v : View) (n : Name) : Option ConstRow :=

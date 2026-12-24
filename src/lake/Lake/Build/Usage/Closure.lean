@@ -53,27 +53,20 @@ public structure ClosureModule where
   arts? : Option ImportArtifacts
   loaded : LoadedContrib
 
-/--
-The view the loader builds the module's constants and extension arrays from, `ImportedModule.mainModule?`
-(C1 R6): with its data, the private view of a `module` file imported with `all`, else the exported (or plain) view;
-without its data, its IR part.
--/
-public def ClosureModule.loadedView (cm : ClosureModule) : View :=
-  if !cm.hasData then .ir
-  else if !cm.loaded.contrib.isModule then .plain
-  else if cm.importAll then .private
-  else .exported
+/-- `cm`'s effective import, as the compile's environment holds it (`Lean.EffectiveImport`). -/
+public def ClosureModule.entry (cm : ClosureModule) : ClosureEntry := {
+  module := cm.name, importAll := cm.importAll, isExported := cm.isExported, isMeta := cm.isMeta
+  irPhases := cm.irPhases, hasData := cm.hasData, hasIR := cm.hasIR }
 
-/-- The view the public constants come from, `ImportedModule.publicModule?`, for a module with an exported import. -/
-public def ClosureModule.publicView (cm : ClosureModule) : View :=
-  if !cm.hasData then .ir
-  else if cm.loaded.contrib.isModule then .exported
-  else .plain
+/-- The view of `cm` that a read through `s` sees (C1 R6, `Selector.view?`), or `none` when `cm` serves no such read. -/
+public def ClosureModule.viewFor (cm : ClosureModule) (s : Selector) : Option View :=
+  s.view? cm.loaded.contrib.isModule cm.entry
 
-/-- The view the interpreter's IR comes from, `ImportedModule.irData?`: the IR part of a `module` file whose IR is
-loaded, else the loaded view. -/
-public def ClosureModule.irView (cm : ClosureModule) : View :=
-  if cm.hasIR && cm.loaded.contrib.isModule then .ir else cm.loadedView
+/-- The view the loader builds `cm`'s constants and extension arrays from (`ImportedModule.mainModule?`). -/
+public def ClosureModule.loadedView (cm : ClosureModule) : View := (cm.viewFor .loaded).getD .ir
+
+/-- The view the interpreter reads `cm`'s IR from (`ImportedModule.irData?`). -/
+public def ClosureModule.irView (cm : ClosureModule) : View := (cm.viewFor .ir).getD cm.loadedView
 
 /-- The closure: its modules in import order (`Lean.EnvironmentHeader.moduleNames`), with each one's position, and
 whether the compile runs in the server (`Elab.inServer`, which runs every module's initializers). -/
