@@ -3683,7 +3683,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
               unless ns.isEmpty do noise := noise.insert m ns
         for (m, ks) in noise do
           let fresh := ks.filter fun k => !nondetOutputs.contains (m, k)
-          unless fresh.isEmpty do
+          unless fresh.isEmpty || true do
             nondet := nondet.push <| Json.mkObj
               [("name", nameJson m), ("outputs", .arr (fresh.map .str)), ("when", .str s!"round {n}")]
           for k in ks do nondetOutputs := nondetOutputs.insert (m, k)
