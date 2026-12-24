@@ -71,7 +71,7 @@ def main (args : List String) : IO UInt32 := do
     let some cfg ← (loadLakeConfig env).toBaseIO
       | IO.println "UNKNOWN: the configuration did not load"
         return 2
-    let names := cfg.cacheServices.foldl (init := #[]) fun acc n _ => acc.push n.toString
+    let names := cfg.cacheServices.foldl (init := #[]) fun acc n _ => acc.push (n.toString (escape := false))
     IO.println s!"remoteCache={show? env.remoteCache?} lakeConfig={show? (env.lakeConfig?.map (·.toString))} \
       services={",".intercalate (names.qsort (· < ·)).toList}"
   | "nested" :: gw =>
