@@ -7,7 +7,7 @@ module
 
 prelude
 public import Lake.Config.LeanLib
-import Lake.Config.UsagePlan
+public import Init.Data.Array.QSort
 public import Lean.Compiler.Options
 
 namespace Lake
@@ -57,12 +57,24 @@ public def LeanLib.findModuleBySrc? (path : FilePath) (self : LeanLib) : Option 
   self.findModule? modName
 
 /--
+The library that owns the module `mod` among a package's declarations `decls`, in declaration order: the last
+declaration that is a library (`lib?`) that makes `mod` buildable (`buildable`), given with `mod` to `mk`. A later
+library takes a module from an earlier one. Only the owner reaches `mk`.
+-/
+@[inline] public def ownerOf? (mod : Name) (decls : Array δ) (lib? : δ → Option κ)
+    (buildable : κ → Name → Bool) (mk : κ → Name → ρ) : Option ρ :=
+  decls.findSomeRev? fun d =>
+    match lib? d with
+    | some l => if buildable l mod then some (mk l mod) else none
+    | none => none
+
+/--
 Locate the named, buildable, importable, local module in the package: the module of the last library that can build
-it (`UsagePlan.ownerOf?`). Makes a `LeanLib` only for each library declaration it tests, where `leanLibs` would make one
+it (`ownerOf?`). Makes a `LeanLib` only for each library declaration it tests, where `leanLibs` would make one
 for each library, on each call.
 -/
 public def Package.findModule? (mod : Name) (self : Package) : Option Module :=
-  UsagePlan.ownerOf? mod self.targetDecls (buildable := fun lib mod => LeanLib.isBuildableModule mod lib)
+  ownerOf? mod self.targetDecls (buildable := fun lib mod => LeanLib.isBuildableModule mod lib)
     (mk := fun lib name => ({lib, name} : Module)) fun t =>
       let {name := n, kind := k, config, pkg_eq, ..} := t
       if kind_eq : k = LeanLib.configKind then
@@ -71,11 +83,26 @@ public def Package.findModule? (mod : Name) (self : Package) : Option Module :=
         none
 
 /--
+The modules of a library, as its globs give them (`LeanLib.getModuleArray`): glob by glob, a glob's module itself
+(`.one`, `.andSubmodules`), then its submodules in name order. `submodulesOf n` gives the submodules found under `n`'s
+directory, in any order. The order is by name, never the order in which a directory lists its entries, so that it is
+the same on every machine.
+-/
+@[inline] public def libraryModules [Monad m] (globs : Array Glob) (submodulesOf : Name → m (Array Name)) :
+    m (Array Name) :=
+  let sorted (ns : Array Name) := ns.qsort fun a b => Name.cmp a b == .lt
+  globs.foldlM (init := #[]) fun out glob => do
+    match glob with
+    | .one n => return out.push n
+    | .submodules n => return out ++ sorted (← submodulesOf n)
+    | .andSubmodules n => return out.push n ++ sorted (← submodulesOf n)
+
+/--
 Get an `Array` of the library's modules (as specified by its globs), each glob's submodules in name order
-(`UsagePlan.libraryModules`), not in the order the directory lists them.
+(`libraryModules`), not in the order the directory lists them.
 -/
 public def LeanLib.getModuleArray (self : LeanLib) : IO (Array Module) := do
-  let names ← UsagePlan.libraryModules self.config.globs fun n =>
+  let names ← libraryModules self.config.globs fun n =>
     (·.2) <$> StateT.run (s := #[]) do
       Lean.forEachModuleInDir (Lean.modToFilePath self.srcDir n "") fun mod =>
         modify (m := StateT (Array Name) IO) (·.push (n ++ mod))

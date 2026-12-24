@@ -221,7 +221,7 @@ mkdir -p c/C
 printf 'name = "c"\n[[lean_lib]]\nname = "C"\n' > c/lakefile.toml
 
 # The setup of a non-`module` importer comes from the slot walk over the build's cells of its closure
-# (`fetchCellImportArts`, `UsagePlan.walkSlots`): each module at the private level, also those a `module` file imports
+# (`fetchCellImportArts`, `walkSlots`): each module at the private level, also those a `module` file imports
 # privately or with `meta`, and those only one of two imports reaches.
 printf 'module\npublic def qv : Nat := 1\n' > c/C/Q.lean
 printf 'module\npublic def rv : Nat := 1\n' > c/C/R.lean
