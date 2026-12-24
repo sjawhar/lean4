@@ -1725,7 +1725,7 @@ def lake : CliM PUnit := do
       else
         throw <| CliError.missingCommand
 
-private def stopRemoteOn (signal : Std.Async.Signal) : IO Std.Async.Signal.Waiter := do
+def stopRemoteOn (signal : Std.Async.Signal) : IO Std.Async.Signal.Waiter := do
   let waiter ← Std.Async.Signal.Waiter.mk signal false
   let wake ← waiter.wait
   discard <| Std.Async.AsyncTask.mapIO (x := wake) (prio := .dedicated) fun n =>

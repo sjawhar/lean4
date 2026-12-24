@@ -1842,7 +1842,7 @@ If `text := true`, `file` is handled as a text file rather than a binary file.
 
 /-! ## Common Builds -/
 
-private def noteStagedFile (path : FilePath) : JobM Unit := do
+def noteStagedFile (path : FilePath) : JobM Unit := do
   if (← getLakeEnv).remoteExec?.isSome then
     let mode := (← Lean.ModuleUsage.fileMode path).getD 0
     let executable := (mode &&& 0x49) != 0

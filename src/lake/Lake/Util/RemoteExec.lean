@@ -27,11 +27,6 @@ public def ErrorCode.toString : ErrorCode → String
   | .invalid => "INVALID" | .unauthenticated => "UNAUTHENTICATED"
   | .permissionDenied => "PERMISSION_DENIED" | .internal => "INTERNAL"
 
-/-- Whether an answer with this code says that the service ran the action and it failed there (contract C5.1): it is
-the result of the action's target, counted as executed, and no reason to fall back. -/
-public def ErrorCode.ranAndFailed (c : ErrorCode) : Bool :=
-  c == .oom || c == .timeout || c == .diskLimit
-
 public structure Error where
   code : ErrorCode
   codeText : String := code.toString
@@ -86,10 +81,10 @@ public def MaterializeResult.ofJson? (j : Json) : Except String MaterializeResul
     bytes := ← o.getD "bytes" 0
   }
 
-private builtin_initialize proxyRef : Std.Mutex (Option Reclient) ← Std.Mutex.new none
-private builtin_initialize proxyInterrupted : IO.Ref Bool ← IO.mkRef false
+builtin_initialize proxyRef : Std.Mutex (Option Reclient) ← Std.Mutex.new none
+builtin_initialize proxyInterrupted : IO.Ref Bool ← IO.mkRef false
 
-private def start (cfg : ClientConfig) : IO Reclient :=
+def start (cfg : ClientConfig) : IO Reclient :=
   proxyRef.atomically do
     if ← proxyInterrupted.get then throw (IO.userError "the Lake command was interrupted")
     if let some proxy ← get then return proxy
@@ -108,7 +103,7 @@ public def interrupt (code : UInt8) : IO Unit := interruptProcess code do
   proxyInterrupted.set true
   shutdown
 
-private def errorCode (message : String) : ErrorCode :=
+def errorCode (message : String) : ErrorCode :=
   if message.contains "Unauthenticated" then .unauthenticated
   else if message.contains "PermissionDenied" then .permissionDenied
   else if message.contains "DeadlineExceeded" then .timeout
@@ -117,7 +112,7 @@ private def errorCode (message : String) : ErrorCode :=
   else if message.contains "InvalidArgument" || message.contains "FailedPrecondition" then .invalid
   else .internal
 
-private def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error RunResult) := do
+def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error RunResult) := do
   let r ← proxy.run action
   let log ← match r.actionLog with
     | .ok j => pure j
@@ -157,7 +152,7 @@ private def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error 
     outputs := log.outputs.map fun o => {rel := o.rel, digest := o.digest, executable := o.executable}
   }
 
-private def clientIO (action : IO (Except Error α)) : BaseIO (Except Error α) := do
+def clientIO (action : IO (Except Error α)) : BaseIO (Except Error α) := do
   match ← action.toBaseIO with
   | .ok x => return x
   | .error e => return .error {code := .invalid, message := toString e}
@@ -185,11 +180,11 @@ public def probe (cfg : ClientConfig) : BaseIO (Except Error Json) :=
       return .ok <| Json.mkObj [
         ("reachable", toJson true), ("toolchainGithash", toJson hash), ("toolchainVerified", toJson verified)]
 
-private def readPairs (o : JsonObject) (name : String) : Except String (Array (String × String)) := do
+def readPairs (o : JsonObject) (name : String) : Except String (Array (String × String)) := do
   let pairs ← o.getAs JsonObject name
   pairs.toArray.mapM fun (k, v) => do return (k, ← v.getStr?)
 
-private def makeAction (cfg : ClientConfig) (data : Json) : Except String ReclientAction := do
+def makeAction (cfg : ClientConfig) (data : Json) : Except String ReclientAction := do
   let o ← JsonObject.fromJson? data
   let inputs ← (← o.getAs (Array JsonObject) "inputs").mapM fun i => do
     let rel ← i.get "rel"
@@ -233,8 +228,8 @@ public def execute (cfg : ClientConfig) (params : Json) : BaseIO (Except Error R
           if discardOutputs.contains metadata.rel then
             if let some ordinary := r.outputs.find? (fun o =>
                 o.digest == metadata.digest && !discardOutputs.contains o.rel) then
-              throw {code := .invalid, action? := some r.action,
-                message := s!"metadata output {metadata.rel} aliases {ordinary.rel} at {metadata.digest}"}
+              let message := s!"metadata output {metadata.rel} aliases {ordinary.rel} at {metadata.digest}"
+              throw {code := .invalid, action? := some r.action, message}
         return {r with outputs := r.outputs.filter (!discardOutputs.contains ·.rel)}
 
 public def materialize (cfg : ClientConfig) (files : Array (Digest × FilePath × Bool)) :

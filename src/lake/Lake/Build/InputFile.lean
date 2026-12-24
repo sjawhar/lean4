@@ -20,7 +20,7 @@ open System (FilePath)
 namespace Lake
 
 /-- Keep the configured path and staging descriptor when registering the input job. -/
-private def addInputPathTrace (path : FilePath) : JobM PUnit := do
+def addInputPathTrace (path : FilePath) : JobM PUnit := do
   modifyTrace fun trace => {trace with stagedInput? := trace.inputs.back?.bind (·.stagedInput?)}
   addPureTrace #[path.toString] "path"
 

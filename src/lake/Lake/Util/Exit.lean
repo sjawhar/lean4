@@ -29,7 +29,7 @@ public instance [MonadLift m n] [MonadExit m] : MonadExit n where
   if rc != 0 then exit rc else pure ()
 
 -- A one-shot command can receive a signal while another thread is returning or exiting.
-private builtin_initialize processExitGate : Std.Mutex Bool ← Std.Mutex.new false
+builtin_initialize processExitGate : Std.Mutex Bool ← Std.Mutex.new false
 
 public def finishProcess : BaseIO Unit :=
   processExitGate.atomically (m := BaseIO) (set true)
