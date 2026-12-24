@@ -130,7 +130,7 @@ instance : Inhabited ExportedAxiomsState := ⟨{}⟩
 /-- Look up pre-computed axioms for an imported declaration. -/
 def ExportedAxiomsState.find? (s : ExportedAxiomsState) (env : Environment)
     (c : Name) : Option (Array Name) :=
-  -- usage selector: provider; class: coarsePending(entry, S5h)
+  -- usage selector: provider
   match noteAxiomsProvider c (env.getModuleIdxFor? c) with
   | some modIdx =>
     if h : modIdx.idx < s.importedModuleEntries.size then
