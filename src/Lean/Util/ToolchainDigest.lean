@@ -61,6 +61,14 @@ opaque fileDigests (path : @& FilePath) (githash : @& String) : IO (ByteArray ×
 @[extern "lean_toolchain_bytes_sha256"]
 opaque bytesSha256 (bytes : @& ByteArray) : ByteArray
 
+/-- For each of `rels` (`/`-separated paths under the toolchain's root), the exact SHA-256 (64 hex digits) the manifest
+file `manifest` lists for it, `none` where it lists none; `none` for all when the file cannot be read or is no manifest
+`Manifest.parse` accepts. It reads the file once and builds no map of its lines: what a compile's read record asks
+about its own loads costs a fraction of a full parse (`readManifest`). Compile-time code that calls it observes the file
+(`open` in the read record), as with `IO.FS.readFile`. -/
+@[extern "lean_toolchain_manifest_exact"]
+opaque manifestExact? (manifest : @& FilePath) (rels : @& Array String) : IO (Option (Array (Option String)))
+
 /-- `bytes` as lowercase hex digits. -/
 def hex (bytes : ByteArray) : String :=
   bytes.foldl (init := "") fun s b =>

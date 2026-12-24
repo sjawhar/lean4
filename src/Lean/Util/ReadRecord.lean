@@ -181,6 +181,22 @@ def underToolchain (roots : Array (String × String)) (spelled real : String) : 
   roots.any fun (s, r) => isUnder s spelled && isUnder r real
 
 /--
+The real path (normalized) of `entry` (`#[spelling, op, phases, state, dev, ino, created, read]`) when the record leaves
+it out if the toolchain's manifest lists that path (`keyedByToolchain`), `none` when it keeps it whatever the manifest
+lists.
+-/
+def toolchainCandidate? (roots : Array (String × String)) (dirs : IO.Ref (Std.HashMap String (Option String)))
+    (entry : Array String) : IO (Option String) := do
+  unless entry[2]? == some "h" && entry[6]? != some "1" && toolchainKeyedOps.contains (entry[1]?.getD "") do
+    return none
+  if (entry[4]?.getD "").isEmpty then return none
+  let spelling := entry[0]?.getD ""
+  let some p := normalizePath spelling | return none
+  unless roots.any (isUnder ·.1 p) do return none
+  let some real ← realPathVia dirs spelling | return none
+  return if underToolchain roots p real then some real else none
+
+/--
 Whether the record leaves out `entry` (`#[spelling, op, phases, state, dev, ino, created, read]`): an observation that
 Lake keys by the toolchain's identity, given that the record names the toolchain Lake runs (`Lake.ModuleReads.classify`
 refuses a record that names another): a load by the import loader alone (phase `h`), by an operation of
@@ -194,14 +210,7 @@ objects that exist.
 -/
 def keyedByToolchain (roots : Array (String × String)) (dirs : IO.Ref (Std.HashMap String (Option String)))
     (listed : Std.HashSet String) (entry : Array String) : IO Bool := do
-  unless entry[2]? == some "h" && entry[6]? != some "1" && toolchainKeyedOps.contains (entry[1]?.getD "") do
-    return false
-  if (entry[4]?.getD "").isEmpty then return false
-  let spelling := entry[0]?.getD ""
-  let some p := normalizePath spelling | return false
-  unless roots.any (isUnder ·.1 p) do return false
-  let some real ← realPathVia dirs spelling | return false
-  return underToolchain roots p real && listed.contains real
+  return (← toolchainCandidate? roots dirs entry).any listed.contains
 
 /--
 Whether the record leaves out `entry` by the handed rule (`lean --reads-handed`, a compile on the build service): a load
@@ -279,6 +288,28 @@ def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (
   | some i => return (kept.eraseIdx! i, filtered)
   | none => return (kept, filtered)
 
+/--
+The part of `listedFiles sysroot` that `filterEntries` consults for `reads`: the real paths of the observations whose
+leaving out depends on the manifest (`toolchainCandidate?`) that it lists, asked of the manifest in one read
+(`Lean.Toolchain.manifestExact?`) rather than parsed into a set of every listed file; empty if the manifest cannot be
+read, as `listedFiles` is.
+-/
+def listedAmong (sysroot : System.FilePath) (libDir : String) (reads : Array (Array String)) :
+    IO (Std.HashSet String) := do
+  let some root := (← (IO.FS.realPath sysroot).toBaseIO).toOption.bind (normalizePath ·.toString) | return {}
+  let roots ← toolchainRoots sysroot.toString libDir
+  let dirs ← IO.mkRef ({} : Std.HashMap String (Option String))
+  let mut reals : Array String := #[]
+  let mut rels : Array String := #[]
+  for e in reads do
+    let some real ← toolchainCandidate? roots dirs e | continue
+    unless isUnder root real && real != root do continue
+    reals := reals.push real
+    rels := rels.push (if root == "/" then (real.drop 1).toString else (real.drop (root.length + 1)).toString)
+  if rels.isEmpty then return {}
+  let some exact ← Lean.Toolchain.manifestExact? (sysroot / Lean.Toolchain.manifestFile) rels | return {}
+  return (reals.zip exact).foldl (init := {}) fun s (real, x?) => if x?.isSome then s.insert real else s
+
 /-- The observations of the last `mark`, which `write` records in place of all of them. -/
 builtin_initialize markedReads : IO.Ref (Option (Array (Array String))) ← IO.mkRef none
 
@@ -321,7 +352,8 @@ def write (file : System.FilePath) (imports : Array System.FilePath := #[]) (han
         | none => s
     else none
   let (reads, filtered) ← if full then pure (reads, (#[] : Array String)) else
-    filterEntries cwd.toString sysroot.toString libDir.toString reads plant handedSet? (← listedFiles sysroot)
+    filterEntries cwd.toString sysroot.toString libDir.toString reads plant handedSet?
+      (← listedAmong sysroot libDir.toString reads)
   IO.FS.writeFile file <| Json.compress <| Json.mkObj
     [("version", toJson version), ("cwd", toJson cwd.toString), ("sysroot", toJson sysroot.toString),
      ("libDir", toJson libDir.toString), ("filtered", toJson filtered), ("reads", toJson reads)]

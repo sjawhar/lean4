@@ -170,6 +170,12 @@ echo "$OUT"
 test_exp "$rc" = 1
 grep -qF 'lib/lean/Init/Prelude.qcontrib: provenance compiled, not reconstructed' <<<"$OUT"
 grep -qF 'lib/lean/Init/Core.qcontrib: does not decode' <<<"$OUT"
+# The read record's lookup of the manifest (`Lean.Toolchain.manifestExact?`, one read with no map of every line) gives
+# what the full parse (`readManifest`) gives, for every listed path and for unlisted ones, and refuses each manifest the
+# full parse refuses; the unchanged copy is accepted by both, the control that the changed copies are refused for
+# their change
+mkdir -p work/manifests
+lean --run manifest.lean "$ROOT" work/manifests
 printf 'def x : Nat := 1\n' > work/X.lean
 lean -o work/X.olean work/X.lean
 test_exp "$(stamp_of work/X.olean)" = "$STAMP"
