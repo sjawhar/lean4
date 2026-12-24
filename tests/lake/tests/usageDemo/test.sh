@@ -16,11 +16,14 @@ fail() {
   fails=$((fails + 1))
 }
 
-# step N: `./demo.sh N` with its decisions in `work/stepN.dec` and its output in `work/stepN.out`; fails as it does.
+# step N: `./demo.sh N` with its decisions in `work/stepN.dec` and its output in `work/stepN.out`; fails as it does, and
+# a step that has not finished after 15 minutes fails as one (a demo step takes seconds; a hang is a defect to see)
 step() {
   local rc=0
-  (cd "$demo" && LAKE_USAGE_DECISIONS="$here/work/step$1.dec" ./demo.sh "$1") > "work/step$1.out" 2>&1 || rc=$?
+  (cd "$demo" && LAKE_USAGE_DECISIONS="$here/work/step$1.dec" timeout -k 30 900 ./demo.sh "$1") > "work/step$1.out" 2>&1 \
+    || rc=$?
   cat "work/step$1.out"
+  if [ $rc = 124 ]; then fail "demo.sh $1 did not finish in 15 minutes"; fi
   if [ $rc != 0 ]; then fail "demo.sh $1 exits $rc"; fi
 }
 # expect STEP MODULE FIELD VALUE: a field of MODULE's last decision record in step STEP.
@@ -59,7 +62,7 @@ kept 2 Demo.B Demo.C
 
 step 3
 compiles 3 question Demo.C
-expect 3 Demo.C question 'resolve Demo.helper'
+expect 3 Demo.C question 'resolve Demo.helper @privateConst'
 expect 3 Demo.C old absent
 expect 3 Demo.C new 'Demo.N (def)'
 expect 3 Demo.C provider Demo.N

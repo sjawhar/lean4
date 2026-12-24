@@ -8,9 +8,10 @@ toolchain module's record.
   each part it read, and `sealedInternals` exactly for a module of `Lean.sealedDataReaders` (`Lean.Environment`).
 - `prelude` comes from the source header, not from the written imports: a fixture that says `prelude` and imports both
   `Init` variants explicitly writes the same imports as one that says nothing, and only the first reads back `prelude`.
-- The self-check of a compile whose closure is `Init.Prelude` alone, over `Init.Prelude`'s record (Lake's answerer,
-  `Lake.Usage.SelfCheck.compare`), finds no miss; over the record read back with the exported part where the private part
-  belongs, it finds one, and over the record read back with a stale IR part (`Init.Core`'s) it finds one. -/
+- The self-check of a compile whose closure is `Init.Prelude` alone (the toolchain's own), over `Init.Prelude`'s record
+  (Lake's answerer, `Lake.Usage.SelfCheck.compare`), finds no miss; each planted wrong part (the exported part where the
+  private part belongs, another module's private part, a stale IR part) is caught: the reader refuses it, or the record
+  it gives makes the self-check miss. -/
 open Lean ModuleUsage System
 
 def require (ok : Bool) (msg : String) : IO Unit := unless ok do throw (IO.userError msg)
@@ -22,14 +23,14 @@ def lean (dir : FilePath) (args : Array String) : IO Unit := do
   require (out.exitCode == 0) s!"lean {args} failed ({out.exitCode}):\n{out.stdout}\n{out.stderr}"
 
 /-- Copies the parts of toolchain module `m` that the toolchain holds from `lib` to `dir`, at the same relative path;
-`privateFrom` plants another part as the private one, and `irOf` plants another module's IR parts. -/
-def copyParts (lib dir : FilePath) (m : Name) (privateFrom : String := "olean.private") (irOf : Name := m) :
-    IO FilePath := do
+`privateOf`/`privateFrom` plant another part as the private one, and `irOf` plants another module's IR parts. -/
+def copyParts (lib dir : FilePath) (m : Name) (privateOf : Name := m) (privateFrom : String := "olean.private")
+    (irOf : Name := m) : IO FilePath := do
   let olean := modToFilePath dir m "olean"
   if let some p := olean.parent then IO.FS.createDirAll p
   for ext in toolchainPartExts do
-    let fromExt := if ext == "olean.private" then privateFrom else ext
-    let src := modToFilePath lib (if ext == "ir" || ext == "ir.sig" then irOf else m) fromExt
+    let src := if ext == "olean.private" then modToFilePath lib privateOf privateFrom
+      else modToFilePath lib (if ext == "ir" || ext == "ir.sig" then irOf else m) ext
     if (← src.pathExists) then IO.FS.writeBinFile (modToFilePath dir m ext) (← IO.FS.readBinFile src)
   return olean.withExtension ""
 
@@ -88,25 +89,29 @@ theorem t (a d : Nat) (h : Eq a d) : Eq (Nat.succ a) (Nat.succ d) := congrArg Na
   let f1 ← record (dir / "F1")
   let f2 ← record (dir / "F2")
   IO.println s!"F1 and F2 import alike: {f1.imports == f2.imports}"
-  -- the self-check over Init.Prelude's record
-  IO.FS.writeFile (dir / "B.lean") mainSrc
-  lean dir #["-o", "B.olean", s!"--qtrace=B.qtrace", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}",
+  -- the self-check over Init.Prelude's record, for a compile that loads the toolchain's own Init.Prelude (its own
+  -- directory, so that the copies above are not on its search path)
+  let bdir := dir / "b"
+  IO.FS.createDirAll bdir
+  IO.FS.writeFile (bdir / "B.lean") mainSrc
+  lean bdir #["-o", "B.olean", s!"--qtrace=B.qtrace", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}",
     "B.lean"]
-  let t ← IO.ofExcept <| Trace.decode? (← IO.FS.readBinFile (dir / "B.qtrace"))
+  let t ← IO.ofExcept <| Trace.decode? (← IO.FS.readBinFile (bdir / "B.qtrace"))
   IO.println s!"B's trace flags: {t.flags.map fun (f, d) => s!"{f.label} {d}"}"
   let imports := #[{ module := `Init.Prelude : Import }]
   let ok ← selfCheck dir t imports
-  IO.println s!"self-check over the record: compared {ok.checked}, misses {ok.misses.size}"
+  IO.println s!"self-check over the record: compared {decide (ok.checked > 0)}, misses {ok.misses.size}"
   for (q, recorded, now) in ok.misses[:5] do IO.println s!"  {q}: recorded {recorded.text}, computed {now.text}"
-  -- planted: Init.Prelude read back with its exported part where its private part belongs
-  let bad := dir / "swapped"
-  let base ← copyParts lib bad `Init.Prelude (privateFrom := "olean")
-  readBack bad #[(`Init.Prelude, src / "Init" / "Prelude.lean", base)]
-  let planted ← selfCheck bad t imports
-  IO.println s!"self-check over the swapped record finds a miss: {decide (planted.misses.size > 0)}"
-  -- planted: Init.Prelude read back with Init.Core's IR parts as a stale IR part
-  let stale := dir / "staleir"
-  let base ← copyParts lib stale `Init.Prelude (irOf := `Init.Core)
-  readBack stale #[(`Init.Prelude, src / "Init" / "Prelude.lean", base)]
-  let planted ← selfCheck stale t imports
-  IO.println s!"self-check over the record with a stale IR part finds a miss: {decide (planted.misses.size > 0)}"
+  -- planted wrong parts: each is caught when the reader refuses it or the record it gives makes the self-check miss
+  let planted (label : String) (d : FilePath) (privateOf : Name := `Init.Prelude)
+      (privateFrom := "olean.private") (irOf : Name := `Init.Prelude) : IO Unit := do
+    let base ← copyParts lib d `Init.Prelude (privateOf := privateOf) (privateFrom := privateFrom) (irOf := irOf)
+    IO.FS.writeFile (d / "readback.list") s!"Init.Prelude\t{src / "Init" / "Prelude.lean"}\t{base}\n"
+    let out ← IO.Process.output { cmd := "lean", cwd := d, args := #[s!"--qcontrib-readback={d / "readback.list"}"] }
+    let caught ← if out.exitCode != 0 then pure true else do
+      let p ← selfCheck d t imports
+      pure (decide (p.misses.size > 0))
+    IO.println s!"planted {label}: {if caught then "caught" else "NOT caught"}"
+  planted "exported part where the private part belongs" (dir / "swapped") (privateFrom := "olean")
+  planted "another module's private part" (dir / "otherpriv") (privateOf := `Init.Core)
+  planted "a stale IR part (Init.Core's)" (dir / "staleir") (irOf := `Init.Core)
