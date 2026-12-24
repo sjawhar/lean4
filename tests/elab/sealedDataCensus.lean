@@ -559,20 +559,7 @@ def writers : List (Name × String) := [
   (`Lean.Meta.Simp.Context.erase, "erases a name from the first set (SimpTheorems.erase, which records the name it \
     asks about), Simp/Types.lean:267-270"),
   (`Lean.Meta.Simp.Context.pushSimpTheorems, "adds a set, read through its extension's own getter, \
-    Simp/Types.lean:274-275"),
-  -- the context's other writers: a structure update copies the sealed value into the new context unread
-  (`Lean.Meta.Simp.Context.setConfig, "Simp/Types.lean:192-197"),
-  (`Lean.Meta.Simp.Context.setLctxInitIndices, "Simp/Types.lean:278-279"),
-  (`Lean.Meta.Simp.Context.setAutoUnfold, "Simp/Types.lean:282-283"),
-  (`Lean.Meta.Simp.Context.setFailIfUnchanged, "Simp/Types.lean:286-287"),
-  (`Lean.Meta.Simp.Context.setMemoize, "Simp/Types.lean:290-291"),
-  (`Lean.Meta.Simp.Context.setZetaDeltaSet, "Simp/Types.lean:294-295"),
-  -- the writers under simp's own combinators (`withIncDischargeDepth`, `withInDSimp`, `withUserConfig`,
-  -- `withParent`), which inline over them and so name no member of S
-  (`Lean.Meta.Simp.Context.incDischargeDepth, "Simp/Types.lean:364-365"),
-  (`Lean.Meta.Simp.Context.setInDSimp, "Simp/Types.lean:375-376"),
-  (`Lean.Meta.Simp.Context.modifyUserConfig, "Simp/Types.lean:588-589"),
-  (`Lean.Meta.Simp.Context.setParent, "Simp/Types.lean:596-597")]
+    Simp/Types.lean:274-275")]
 
 def allowedNames : NameSet := (allowed ++ writers).foldl (fun s (n, _) => s.insert n) {}
 
