@@ -11,6 +11,8 @@ source ../common.sh
 #   runtime    a copy of the system `libm.so.6` in a directory on the compile's `LD_LIBRARY_PATH` (`LAKE_LEAN_ENV`): the
 #              runtime digest binds its bytes; one byte of its `.comment` section changed in place, path, inode, size and
 #              modification time kept: the next compile has another identity, and the entry recorded before is not kept
+#   interposer an entry recorded with the system `libm.so.6`, then another `libm.so.6` (other bytes, same soname) first
+#              on `LD_LIBRARY_PATH`: another identity, the entry not kept; without it again, the entry kept
 #   admission  a copy of the toolchain, verified: a core `.olean` edited in place (size kept, its `.qcontrib` kept), then
 #              unchanged sources rebuilt: no module is reused by any route (trace, cache, decision), with reason
 #              `toolchain-unverified`; the same after `bin/lean` is replaced with `cp -p` of itself with one byte changed
@@ -77,6 +79,30 @@ else
     rm -rf "$WORK/rt/.lake/build"
     build "$LEAN_ROOT" "$WORK/rt" "$WORK/rt-cache" rt2 "${RTENV[@]}" || fail "runtime: the build after the change failed"
     expect rt2 T.K compile no-entry
+  fi
+fi
+
+echo "# ROW interposer"
+# An entry recorded with the system `libm.so.6`; then the same workspace, emptied, built with another `libm.so.6`
+# (other bytes, the same soname) first on the compile's `LD_LIBRARY_PATH`: another runtime digest, so another identity,
+# and the entry is not kept. Control: emptied again and built without it, the entry is kept.
+if [ -z "$LIBM" ] || [ ! -f "$LIBM" ]; then fail "interposer: UNKNOWN: lean loads no libm.so.6"
+else
+  IP=$WORK/iplib; mkdir -p "$IP"; cp "$LIBM" "$IP/libm.so.6"
+  off=$(python3 -c 'import sys; b = open(sys.argv[1], "rb").read(); i = b.find(b"GCC: ("); print(i + 5 if i >= 0 else -1)' "$IP/libm.so.6")
+  if [ "$off" -lt 0 ]; then fail "interposer: UNKNOWN: no .comment string in the copied libm"
+  else
+    printf '[' | dd of="$IP/libm.so.6" bs=1 seek="$off" conv=notrunc status=none
+    cmp -s "$LIBM" "$IP/libm.so.6" && fail "interposer: UNKNOWN: the copy has the system library's bytes"
+    pkg "$WORK/ip"
+    build "$LEAN_ROOT" "$WORK/ip" "$WORK/ip-cache" ip0 || fail "interposer: the first build failed"
+    rm -rf "$WORK/ip/.lake/build"
+    build "$LEAN_ROOT" "$WORK/ip" "$WORK/ip-cache" ip1 LAKE_LEAN_ENV=LD_LIBRARY_PATH LD_LIBRARY_PATH="$IP" ||
+      fail "interposer: the build with the other libm failed"
+    expect ip1 T.K compile no-entry
+    rm -rf "$WORK/ip/.lake/build"
+    build "$LEAN_ROOT" "$WORK/ip" "$WORK/ip-cache" ip2 || fail "interposer: the build without it failed"
+    expect ip2 T.K keep
   fi
 fi
 
