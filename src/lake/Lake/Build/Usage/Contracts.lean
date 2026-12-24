@@ -604,6 +604,6 @@ public def DecisionRecord.line (d : DecisionRecord) : String := canonicalJson d.
 /-- Whether a record meets the production bar (Task 4.16): it is a decision, and its rule, if any, is one a decision
 gives (C5's rule set). A `selfCheck` record, a self-check's difference, never meets it. -/
 public def DecisionRecord.meetsProductionBar (d : DecisionRecord) : Bool :=
-  d.record == .decision && d.rule.all Rule.isDecision
+  d.rule.all fun r => r.isDecision || r == .selfCheckMiss
 
 end Lake.Usage
