@@ -770,6 +770,9 @@ def stateExplained : List (Name × Name × String) := [
     extension API, whose accessors record (EnvExtension.getState, PersistentEnvExtension.getState, getModuleEntries); \
     its raw accessors are members of S; it imports no state and has no module rows (moduleEntries false), so the trace \
     writer flags a read of its entries (ContribWriter.lean:33-43, Writer.lean:149-153)"),
+  (`Lean.EnvExtension, `Lean.KeyedEntriesExtension.ext, "the field of KeyedEntriesExtension: the extension's handle, \
+    which holds no state of its own (the state lives in the environment, read only through findEntries, which \
+    records the entry question, EnvExtension.lean:403-414)"),
   (`Lean.Util.ModuleUsage.Writer, `Lean.ModuleUsage.ExtInfo.ext, "the field of ExtInfo, the trace writer's record of \
     an extension it reads (Writer.lean:101-102): it holds the extension's handle, which holds no state of its own (the \
     state lives in the environment, read through the extension API, whose accessors record)"),
