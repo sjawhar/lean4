@@ -787,7 +787,9 @@ make_module_chain() {
     test_cmd entry_binds "$(usage_store)" "$W/module-service" "T.$m"
     test_cmd entry_binds "$W/module-local-cache/usage/v1" "$W/module-local" "T.$m"
   done
-  # an edit to `MA` that `MB` does not read: `MA` runs, `MB` and `MC` are kept
+  # an edit to `MA` that `MB` does not read: `MA` runs, `MB` and `MC` are kept. RED in both modes until an S1 src
+  # defect is fixed: no build answers `MB`'s read of `MK`'s IR (`uncacheable:io: no digests:T.MK:ir`), though C2's
+  # `.qcontrib` holds a complete row set per view, the `ir` view included, so `MB` always compiles (a liveness gap)
   for tree in "$W/module-service" "$W/module-local"; do make_module_chain "$tree" 1 $'public theorem unused : True := trivial\n'; done
   remote_build module-unused "$W/module-service" -v T.MC
   test_cmd_eq T.MA run_targets module-unused
