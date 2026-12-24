@@ -731,12 +731,14 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
         continue
     if dev == "" && inScratchDir then continue
     -- A place the loader's search for a library a load pulled in looked at: keyed locally with a check of what it saw
-    -- there, where the path names it; on the build service the paths are the service's
+    -- there, where the path names it; on the build service the paths are the service's. A file Lake handed the compile
+    -- (`ReadInputs.raw`, a dynlib or plugin it loaded) is in its key, or left out of its trace on purpose
+    -- (`platformIndependent`), so its check is not one of those Lake's trace route makes (`ModuleReads.checks`)
     if op == "dlsearch" then
       match p?.bind fun p => if inp.identity then searchCheck p state dev read else none with
       | some c =>
         checks := checks.push c
-        unhashed := unhashed.push c
+        unless inp.raw.contains c.path do unhashed := unhashed.push c
       | none => if first?.isNone then first? := some (spelling, op)
       continue
     -- Keyed

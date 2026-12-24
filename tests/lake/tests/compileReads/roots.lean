@@ -39,15 +39,15 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
   return v.reads
 
 /-- The verdict on a record of the toolchain `sysroot` that holds the entries `es`, whose key holds the values of the
-variables `keyedEnv`. -/
+variables `keyedEnv` and the files `raw` Lake handed the compile. -/
 def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (ranFrom : Array String)
-    (keyedEnv : Std.HashSet String := {}) : IO ReadVerdict := do
+    (keyedEnv : Std.HashSet String := {}) (raw : Std.HashSet String := {}) : IO ReadVerdict := do
   let file := dir / "reads.json"
   IO.FS.writeFile file <| Json.compress <| Json.mkObj
     [("version", toJson Lean.ReadRecord.version), ("cwd", toJson dir.toString), ("sysroot", toJson sysroot),
      ("libDir", toJson s!"{sysroot}/lib/lean"), ("filtered", toJson (#[] : Array String)), ("reads", toJson es)]
   ModuleReads.ofLeanRecord file
-    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom, keyedEnv}
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom, keyedEnv, raw}
 
 #eval show IO Unit from do
   -- Each failing check is printed, so that one run shows every check that fails
@@ -186,6 +186,13 @@ def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (r
   check (!v.reads.known && v.reads.first? == some ("libdep.so", "dlsearch")) "an unbound search: no key"
   let v ← verdictOf dir real #[#[lib, "dlsearch", "c", "file:5:1.000000000:1.000000000", "1", "2", "0", ""]] ranFrom
   check (!v.reads.known && v.reads.first? == some (lib, "dlsearch")) "a searched file without its bytes: no key"
+  -- A file Lake handed the compile (a dynlib it loads) found by the search: keyed with the check of its bytes, which
+  -- Lake's trace route does not make (the file is in the module's trace, or left out of it by `platformIndependent`)
+  let handed := #[lib, "dlsearch", "c", "file:5:1.000000000:1.000000000", "1", "2", "0", "5:0123456789abcdef"]
+  let v ← verdictOf dir real #[handed] ranFrom (raw := ({} : Std.HashSet String).insert lib)
+  check (v.reads.known && v.checks == #[{path := lib, op := "dlsearch", expect := "bytes:5:0123456789abcdef"}] &&
+      v.reads.checks.isEmpty)
+    s!"a handed file the search found: keyed, its check not in the record's, got {repr v.reads} {repr v.checks}"
   -- Every reuse route makes the record's checks first (`ModuleReads.trace?`): a check that holds adds nothing, one that
   -- does not adds a value no build has
   let roots : ReadRoots := {workspace := dir, toolchain := ⟨real⟩}
