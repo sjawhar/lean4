@@ -237,8 +237,10 @@ test_cmd_eq 'executed T.B' remote_results mtime-edited executed
 # E has compiled against D, then Slow holds the request before M's decision.
 # The second workspace changes D before Lake checks whether to keep M's proof. A service request takes an import by
 # the digest of its record, so M's compile reads the D that the first build replayed and hashed, never the one the
-# second workspace wrote: with the used edit the race build succeeds with an M compiled against the old D, and the
-# next build sees D changed, compiles M again and fails, as a fresh build of the new D does.
+# second workspace wrote. With the unused edit, D's contribution record on disk is no longer the one this build's
+# producer recorded, so M's decision compiles it on `binding`, naming D (C5 step 3), against the old D: its `.olean`
+# is the seed's. With the used edit the race build succeeds with an M compiled against the old D, and the next build
+# sees D changed, compiles M again and fails, as a fresh build of the new D does.
 for edit in unused used; do (
   shared="$W/race-$edit"
   export FAKE_CAS="$shared-cas" LAKE_CACHE_DIR="$shared.cache"
@@ -248,7 +250,6 @@ for edit in unused used; do (
   printf 'import T.Slow\nimport D\n/-! A proof that depends on the shared value. -/\ntheorem m : sharedValue = 1 := rfl\n' > "$shared/first/T/M.lean"
   remote_build "race-seed-$edit" "$shared/first" T.M
   cp "$shared/first/$OUT/M.olean" "$W/race-$edit-M.olean"
-  cp "$shared/first/$OUT/M.qtrace" "$W/race-$edit-M.qtrace"
   printf 'def otherE : Nat := 1\n' >> "$shared/first/T/E.lean"
   printf 'def otherPause : Nat := 1\n' >> "$shared/first/T/Slow.lean"
   barrier="$W/race-$edit.input"
@@ -272,10 +273,10 @@ for edit in unused used; do (
   trap - EXIT
   if [ "$edit" = unused ]; then
     test_exp "$status" = 0
-    test_cmd_eq $'T.E\nT.Slow' run_targets race-unused
-    test_cmd_eq 'kept T.M' remote_results race-unused kept
+    test_cmd_eq $'T.E\nT.Slow\nT.M' run_targets race-unused
+    test_cmd usage_compiled "$(decisions race-unused)" T.M binding
+    test_cmd_eq D usage_decision "$(decisions race-unused)" T.M provider
     test_cmd cmp "$W/race-unused-M.olean" "$shared/first/$OUT/M.olean"
-    test_cmd cmp "$W/race-unused-M.qtrace" "$shared/first/$OUT/M.qtrace"
   else
     test_exp "$status" = 0
     test_cmd_eq $'T.E\nT.Slow\nT.M' run_targets race-used
