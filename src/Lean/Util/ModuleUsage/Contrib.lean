@@ -402,7 +402,9 @@ other view's row stands in for it). A constant gives each `const` field whose di
 (`Answer.resolve` of this module and its kinds); a namespace its `nsItem`, which depends on whether `c`'s effective
 import is exported (`isExported`); the `allConsts` item covers every constant of the view with a `semantic` digest and
 the `allResolved` item every constant of the view, in `Name.quickLt` order; `extra` gives the view's `moduleDigest` of a
-`compiled` record, while a `reconstructed` record's module is bound by the compile identity or by `Answer.outside`. -/
+`compiled` record, while a `reconstructed` record's module is bound by the compile identity or by `Answer.outside`. A
+kernel constant that is the module's own private name of `P` gives the `private P` item (`Answer.privateRow`), which the
+`private` answer of each name with the prefix `P` looks up. -/
 def Contrib.items (c : Contrib) (v : View) (isExported : Bool) : Array (Question × Digest) := Id.run do
   let consts := c.consts.filter (·.view == v)
   let mut out := #[]
@@ -410,6 +412,10 @@ def Contrib.items (c : Contrib) (v : View) (isExported : Bool) : Array (Question
     for (f, d) in #[(Field.semantic, r.semantic), (.exact, r.exact), (.value, r.value), (.sig, r.sig)] do
       unless d == .absent do out := out.push ({ kind := .const, names := #[r.name], field := f }, d)
     out := out.push ({ kind := .resolve, names := #[r.name] }, Answer.resolve c.module r.kinds)
+    if r.kinds &&& 1 != 0 && isPrivateName r.name then
+      let p := privateToUserName r.name
+      if mkPrivateNameCore c.module p == r.name then
+        out := out.push ({ kind := .private, names := #[p] }, Answer.privateRow)
   for (w, n, _) in c.namespaces do
     if w == v then out := out.push ({ kind := .ns, names := #[n] }, Answer.nsItem isExported)
   for (w, x, y, d) in c.entries do if w == v then out := out.push ({ kind := .entry, names := #[x, y] }, d)

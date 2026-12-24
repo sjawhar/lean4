@@ -6,6 +6,8 @@ module
 prelude
 public import Lean.Util.ModuleUsage.Basic
 public import Lean.Setup
+public import Lean.PrivateName
+public import Lean.Data.Name
 public import Std.Data.HashMap.Basic
 public section
 
@@ -22,22 +24,23 @@ write, so a tag never changes meaning. -/
 inductive QKind where
   | const | resolve | ns | entry | scope | modEntries | header | index | inst | code | spec | whole | allConsts
   | allResolved | tables | inits | extra | closureLoads | module | modules | moduleIdx | moduleOrder | toolchainInfo
-  | modulesUnder
+  | modulesUnder | «private» | privateIn
   deriving BEq, Hashable, Inhabited, Repr
 
 /-- Every kind, in tag order. -/
 def QKind.all : Array QKind := #[.const, .resolve, .ns, .entry, .scope, .modEntries, .header, .index, .inst, .code,
   .spec, .whole, .allConsts, .allResolved, .tables, .inits, .extra, .closureLoads, .module, .modules, .moduleIdx,
-  .moduleOrder, .toolchainInfo, .modulesUnder]
+  .moduleOrder, .toolchainInfo, .modulesUnder, .private, .privateIn]
 
 def QKind.tag : QKind → UInt8
   | .const => 1 | .resolve => 2 | .ns => 3 | .entry => 4 | .scope => 5 | .modEntries => 6 | .header => 7
   | .index => 8 | .inst => 9 | .code => 10 | .spec => 11 | .whole => 12 | .allConsts => 13 | .allResolved => 14
   | .tables => 15 | .inits => 16 | .extra => 17 | .closureLoads => 18 | .module => 19 | .modules => 20
-  | .moduleIdx => 21 | .moduleOrder => 22 | .toolchainInfo => 23 | .modulesUnder => 24
+  | .moduleIdx => 21 | .moduleOrder => 22 | .toolchainInfo => 23 | .modulesUnder => 24 | .private => 30
+  | .privateIn => 32
 
 def QKind.ofTag? (t : UInt8) : Option QKind :=
-  if 1 ≤ t && t ≤ 24 then QKind.all[(t - 1).toNat]? else none
+  QKind.all.find? (·.tag == t)
 
 /-- The name C1 gives the kind, as `lake explain` prints it. -/
 def QKind.label : QKind → String
@@ -46,13 +49,14 @@ def QKind.label : QKind → String
   | .spec => "spec" | .whole => "whole" | .allConsts => "allConsts" | .allResolved => "allResolved"
   | .tables => "tables" | .inits => "inits" | .extra => "extra" | .closureLoads => "closureLoads"
   | .module => "module" | .modules => "modules" | .moduleIdx => "moduleIdx" | .moduleOrder => "moduleOrder"
-  | .toolchainInfo => "toolchainInfo" | .modulesUnder => "modulesUnder"
+  | .toolchainInfo => "toolchainInfo" | .modulesUnder => "modulesUnder" | .private => "private"
+  | .privateIn => "privateIn"
 
 /-- How many names a key of this kind holds. Only `index` (any number) and `spec` (two) keys also hold words. -/
 def QKind.keyNames : QKind → Nat
   | .const | .resolve | .ns | .header | .index | .inst | .code | .whole | .extra | .module | .moduleIdx
-  | .modulesUnder => 1
-  | .entry | .scope | .modEntries | .moduleOrder => 2
+  | .modulesUnder | .private => 1
+  | .entry | .scope | .modEntries | .moduleOrder | .privateIn => 2
   | .spec | .allConsts | .allResolved | .tables | .inits | .closureLoads | .modules | .toolchainInfo => 0
 
 /-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), a `modulesUnder` question of
@@ -130,7 +134,7 @@ when it is another. -/
 def QKind.defaultSelector (k : QKind) : Selector :=
   if k.ofClosure then .closure else match k with
     | .const => .privateConst
-    | .resolve => .provider
+    | .resolve | .private | .privateIn => .provider
     | .code | .inits => .ir
     | _ => .loaded
 
@@ -341,6 +345,33 @@ every answer. -/
 def mixOutside (d : Digest) : Option Digest → Digest
   | none => d
   | some o => if d == unvouchedDigest then d else tagged "mixOutside" (·.digest d |>.digest o)
+
+/-- The item a view gives a `private P` key (`Contrib.items`): the module declares its own private name of `P`
+(`mkPrivateNameCore`) with the kernel bit. The `private` answer of a name looks it up for each of its `privateKeys`. -/
+def privateRow : Digest := tagged "private.row" id
+
+/-- A holder's item in the `private` answer of a name (C1 row 30): which of the name's `privateKeys` the holder
+declares under its own private prefix, in that order. -/
+def privateItem (held : Array Name) : Digest := tagged "private" (·.varray held Enc.name)
+
+/-- The `private` answer of `n` (C1 row 30): `importAll` holds the closure modules whose effective import has
+`importAll`, in import order, and `holds m p` whether module `m` declares `mkPrivateNameCore m p` with the kernel bit in
+its loaded view. The modules that hold none of `n`'s `privateKeys` give nothing (R2). -/
+def privateHolders (n : Name) (importAll : Array Name) (holds : Name → Name → Bool) : Digest :=
+  ordered <| importAll.filterMap fun m =>
+    let held := (privateKeys n).filter (holds m)
+    if held.isEmpty then none else some (m, privateItem held)
+
+/-- The private names among `names` (a module's provided names, in one view) with the suffix `sfx`, all of them for
+`sfx` anonymous, in `Name.quickLt` order, each once: what a `privateIn` question of that module and suffix lists. -/
+def privateNamesWith (names : Array Name) (sfx : Name) : Array Name :=
+  ((names.filter fun c => isPrivateName c && sfx.isSuffixOf c).qsort Name.quickLt).foldl (init := #[]) fun acc c =>
+    if acc.back? == some c then acc else acc.push c
+
+/-- The `privateIn` answer (C1 row 32) of a module whose private names with the suffix asked are `names`
+(`privateNamesWith`); absent when there is none (R1). -/
+def privateNames (names : Array Name) : Digest :=
+  if names.isEmpty then .absent else tagged "privateIn" (·.varray names Enc.name)
 
 end Answer
 

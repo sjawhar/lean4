@@ -119,7 +119,7 @@ def selectorsOf : UInt8 → Array Selector
   | 10 => #[.publicConst, .privateConst, .provider, .loaded]
   | 18 | 21 => #[.publicConst]
   | 19 | 22 => #[.privateConst]
-  | 2 | 11 | 20 => #[.provider]
+  | 2 | 11 | 20 | 30 | 32 => #[.provider]
   | 4 | 6 => #[.loaded, .ir]
   | 3 | 5 | 7 | 8 => #[.loaded]
   | _ => #[.closure]
@@ -173,6 +173,8 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
   | 16 => acc.ask { kind := .toolchainInfo } by_
   | 17 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR } by_
   | 23 => acc.ask { kind := .modules, field := .importAll } by_
+  | 30 => acc.ask { kind := .private, names := #[r.a], selector := .provider } by_
+  | 32 => acc.ask { kind := .privateIn, names := #[r.a, r.b], selector := .provider } by_
   | k => { acc with io := acc.io.push s!"unknown read kind {k}" }
 
 /-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:
@@ -296,6 +298,30 @@ private def Closure.resolveAnswer (c : Closure) (n : Name) (s : Selector) : Answ
     let k := kindsIn kernel extra n
     if k != 0 then rows := rows.push (c.name i, Answer.resolve (c.name i) k)
   return (Answer.first rows, io)
+
+/-- C1 row 30: the `private` answer of `n` over the closure's `import all` modules (`importAllModulesRaw`), each with
+the names of `privateKeys n` it declares under its own private prefix with the kernel bit, in its loaded view (the
+`provider` selector's): its provides for a workspace module, its own data for a toolchain module. -/
+private def Closure.privateAnswer (c : Closure) (n : Name) : Digest :=
+  Answer.privateHolders n (c.env.header.importAllModulesRaw.map (·.module)) fun m p => Id.run do
+    let some i := c.env.header.moduleName2Idx[m]? | return false
+    let x := mkPrivateNameCore m p
+    if c.own[i]!.isSome then
+      return ((c.ownIn? i (c.loaded i)).map (·.kinds x)).getD 0 &&& kernelKind != 0
+    return (importedOwnProvides c.env (c.idx i)).1.binSearchContains x Name.quickLt
+
+/-- C1 row 32: the `privateIn` answer of module `m` and suffix `sfx`, over `m`'s kernel constants and compiled names in
+its loaded view. -/
+private def Closure.privateInAnswer (c : Closure) (m sfx : Name) : Answered := Id.run do
+  let some i := c.env.header.moduleName2Idx[m]? | return (.absent, #[])
+  let mut names : Array Name := #[]
+  if c.own[i]!.isSome then
+    let some d := c.ownIn? i (c.loaded i) | return (.absent, #[s!"no own data:{m}:{(c.loaded i).label}"])
+    names := d.constNames ++ d.extraConstNames
+  else
+    let (kernel, extra) := importedOwnProvides c.env (c.idx i)
+    names := kernel ++ extra
+  return (Answer.privateNames (Answer.privateNamesWith names sfx), #[])
 
 /-- Module `i`'s module-entry digest of extension `extName` in view `v`: the stored row of a data view, the digest of
 the IR arrays in the `ir` view; `none` when it has no entry there. -/
@@ -471,6 +497,8 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
       if ds.size ≥ 2 then dups := dups.push (x, ds)
     return (Answer.closureLoads (dups.qsort fun a b => Name.quickLt a.1 b.1), io)
   | .toolchainInfo => (Answer.toolchainInfo githash, #[])
+  | .private => (c.privateAnswer n, #[])
+  | .privateIn => c.privateInAnswer n q.names[1]!
   | .index | .code => (.absent, #[s!"unrecorded kind:{q.kind.label}"])
   | _ => ((q.closureAnswer c.entries).getD .absent, #[])
 

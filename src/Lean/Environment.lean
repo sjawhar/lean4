@@ -1260,6 +1260,25 @@ def const2ModIdx (env : Environment) : Std.HashMap Name ModuleIdx :=
   noteAllResolved <| const2ModIdxMemo base.allImportedConstsRaw
     ⟨fun _ => mkConst2ModIdx base.header base.allImportedConstsRaw base.importedExtraConsts⟩
 
+/--
+The private names (`isPrivateName`) whose module in `const2ModIdx` is the imported module `mod` and that have the suffix
+`sfx` (`Name.isSuffixOf`; all of them for `sfx` anonymous), in `Name.quickLt` order: the part of `const2ModIdx` that a
+search of `mod`'s private names by suffix reads, as Batteries' `open private ... from mod` makes. The read records the
+`privateIn` question of `mod` and `sfx` (`notePrivateIn`), whose answer is the private names with that suffix that
+`mod`'s own data lists, and the module of each of them (`getModuleIdxFor?`), so that a module joining or leaving the
+closure changes nothing unless it provides one of those names first.
+-/
+@[noinline]
+def privateNamesIn (env : Environment) (mod sfx : Name) : Array Name :=
+  let own : Array Name :=
+    -- usage selector: provider
+    notePrivateIn mod sfx <| match env.header.moduleName2Idx[mod]? >>= (env.header.moduleDataSealed.get[·]?) with
+    | none => #[]
+    | some d =>
+      let cs := (d.constNames ++ d.extraConstNames).filter fun c => isPrivateName c && sfx.isSuffixOf c
+      (cs.qsort Name.quickLt).foldl (init := #[]) fun acc c => if acc.back? == some c then acc else acc.push c
+  own.filter fun c => (env.getModuleIdxFor? c).any (·.module == mod)
+
 def isImportedConst (env : Environment) (declName : Name) : Bool :=
   env.getModuleIdxFor? declName |>.isSome
 
@@ -1613,22 +1632,22 @@ def containsLocally (env : Environment) (n : Name) : Bool :=
     || (env.base.get env).constants.map₂.contains n
 
 /--
-Checks whether module `mod` declares `n`, consulting only that module's own data. Sound as a
-containment check for `mod`'s private names, which only `mod` itself can declare; auto-generated
-auxiliary theorems about another module's private declaration (`congr_simp` etc.) are persisted
-by the generating module instead but remain reachable as reserved names, which callers must check
-separately. The read records a by-name read of `n` (`noteFoundProvider`), as a lookup in the imported view
-does: name resolution under `import all` asks it for every identifier, so a record of all imported
-data would refuse every such module's skip.
+The imported modules whose private name of `n` a name resolution may take (`ResolveName.resolvePrivateName`): each
+module whose effective import has `importAll`, in import order, whose own data declares the private name
+(`mkPrivateNameCore`) of `n` or of a prefix of `n` (`privateKeys`), with whether it declares `n`'s own. A reserved
+name comes from a declaration under one of its prefixes (`isReservedName`), and a constant realized for a module's
+private declaration extends that declaration's name, so a module that declares none of them gives `n` no private name.
+The read records the `private` question of `n` (`notePrivate`), whose answer is this list.
 -/
 @[noinline]
-def moduleDeclares (env : Environment) (mod : Name) (n : Name) : Bool :=
+def privateDeclarers (env : Environment) (n : Name) : Array (Name × Bool) :=
   -- usage selector: provider
-  noteFoundProvider n <|
-    -- usage selector: closure
-    noteModuleMember mod <| match env.header.moduleName2Idx[mod]? with
-  | some idx => env.header.moduleDataSealed.get[idx]?.any fun d => d.constTrie.find? n |>.isSome
-  | none     => false
+  notePrivate n <| env.header.importAllModulesRaw.filterMap fun i => do
+    let idx ← env.header.moduleName2Idx[i.module]?
+    let d ← env.header.moduleDataSealed.get[idx]?
+    let held := (privateKeys n).filter fun p => (d.constTrie.find? (mkPrivateNameCore i.module p)).isSome
+    guard !held.isEmpty
+    return (i.module, held[0]? == some n)
 
 /--
 Returns the constants added in the current module, in elaboration tree pre-order: the top-level

@@ -71,4 +71,19 @@ def privatePrefix? (n : Name) : Option Name :=
   if isPrivateName n then privatePrefixAux n
   else none
 
+private def privateKeysAux (n : Name) (acc : Array Name) : Array Name :=
+  match n with
+  | .str p s => privateKeysAux p (acc.push (.str p s))
+  | .num p i => privateKeysAux p (acc.push (.num p i))
+  | .anonymous => acc
+
+/--
+The names under a module's private prefix that decide whether a resolution of the private name `n` takes that module's
+(`Lean.Environment.privateDeclarers`): `n` and each prefix of `n` that is not anonymous, longest first. Lean makes a
+module's private name of `n`, or reserves it, only from a declaration under one of them: `n`'s own, or one under a
+prefix of `n` that makes `n`'s a reserved name (`Lean.isReservedName`, such as `foo.congr_simp` from `foo`).
+-/
+def privateKeys (n : Name) : Array Name :=
+  privateKeysAux n (Array.emptyWithCapacity 4)
+
 end Lean
