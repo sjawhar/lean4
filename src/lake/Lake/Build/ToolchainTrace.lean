@@ -48,7 +48,7 @@ public def toolchainModulesTrace (lean : LeanInstall) : BaseIO BuildTrace := do
     unless m.digest == lean.compilerDigest do return fallback
     let mut h := Hash.nil
     for p in m.paths do
-      if p.startsWith "lib/lean/" && importedExtensions.any p.endsWith && (m.normalized? p).isNone then
+      if p.startsWith "lib/lean/" && importedExtensions.any (p.endsWith ·) && (m.normalized? p).isNone then
         h := h.mix (Hash.ofString s!"{p}\t{(m.exact? p).getD ""}")
     return .ofHash h "toolchain modules outside the compiler"
   | _ => return fallback

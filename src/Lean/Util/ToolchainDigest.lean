@@ -59,6 +59,10 @@ def hex (bytes : ByteArray) : String :=
 def isHex (n : Nat) (s : String) : Bool :=
   s.length == n && s.toList.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
 
+/-- The `.olean` stamp of a toolchain whose `compilerDigest` is `digest`: its first 40 hex digits. -/
+def stampOfDigest (digest : String) : String :=
+  String.ofList (digest.toList.take 40)
+
 /-- A toolchain's manifest (`manifestFile`). -/
 structure Manifest where
   /-- The githash the normalization zeroed in binaries; empty if the build had none. -/

@@ -12,6 +12,7 @@ import Init.System.Platform
 import Init.Data.String.Legacy
 import Init.Data.Array.QSort
 import Init.Data.List.Basic
+import Lean.Util.ToolchainDigest
 
 open System
 open Lean hiding SearchPath
@@ -509,7 +510,7 @@ without `lib/lean/compiler-digest`) the githash. A `LEAN_GITHASH` that names ano
 public def toolchainStamp (env : Env) : String :=
   if !env.githashOverride.isEmpty && env.githashOverride != env.lean.githash then env.githashOverride
   else if env.lean.compilerDigest.isEmpty then env.lean.githash
-  else String.ofList (env.lean.compilerDigest.toList.take 40)
+  else Lean.Toolchain.stampOfDigest env.lean.compilerDigest
 
 /--
 The binary search path of the environment (i.e., `PATH`).
