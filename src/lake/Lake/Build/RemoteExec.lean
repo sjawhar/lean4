@@ -102,10 +102,10 @@ def mkRemoteInvocationId : IO String := do
 /-- A fresh reclient invocation identifier for this Lake process. -/
 builtin_initialize remoteInvocationId : String ← mkRemoteInvocationId
 
-private def remotePlatformFlag (toolchain : String) : String :=
+def remotePlatformFlag (toolchain : String) : String :=
   s!"OSFamily=Linux,arch=x86_64,memory=std,os=linux,toolchain={toolchain}"
 
-private def mkRemoteClient (cfg : RemoteExecConfig) (sysroot : FilePath)
+def mkRemoteClient (cfg : RemoteExecConfig) (sysroot : FilePath)
     (toolchain leanGithash : String) : RemoteExec.ClientConfig := {
   reclient := {
     endpoint := cfg.endpoint, instanceName := cfg.instanceName, binDir := cfg.reclientDir
@@ -697,7 +697,7 @@ public def rewriteImportArt (imp : Module) (a : ImportArtifacts) (record? : Opti
 /-! ## Typed `run` and `materialize` -/
 
 /-- Do not let an outage from an older request overwrite a newer successful probe. -/
-private def noteClientError (s : RemoteSession) (epoch : Nat)
+def noteClientError (s : RemoteSession) (epoch : Nat)
     (lost : Array RemoteExec.Digest) (r : Except RemoteExec.Error α) : BaseIO Unit := do
   let .error e := r | return
   unless e.code == .unavailable && s.cfg.fallback != .wait && !e.missing.any lost.contains do return
@@ -1344,7 +1344,7 @@ def main (args : List String) : IO Unit := do
     IO.println s!"{rel}\t{hash bytes}\t{(Lean.ModuleUsage.fileDigestOfBytes bytes).hex}"
 "#
 
-private def heldHashRequest (s : RemoteSession) (target : String)
+def heldHashRequest (s : RemoteSession) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) : Json :=
   Json.mkObj [
     ("argv", toJson (#[s!"{s.sysroot}/bin/lean", "--run", "lakehash.lean"] ++ files.map (·.1))),
@@ -1357,7 +1357,7 @@ private def heldHashRequest (s : RemoteSession) (target : String)
     ("timeoutSecs", toJson s.cfg.timeoutSecs),
     ("target", s!"{target}:hashes")]
 
-private def decodeHeldHashes (target : String) (rels : Array String) (result : RemoteExec.RunResult) :
+def decodeHeldHashes (target : String) (rels : Array String) (result : RemoteExec.RunResult) :
     Except PromotionError (Array (Hash × ModuleUsage.Digest)) := do
   let bad (detail : String) := PromotionError.failed s!"hashing {target} on the build service failed: {detail}"
   unless result.exitCode == 0 && result.outputs.isEmpty do
@@ -1378,7 +1378,7 @@ private def decodeHeldHashes (target : String) (rels : Array String) (result : R
     hashes := hashes.push (Hash.ofHashable n.toUInt64, d)
   return hashes
 
-private def NativeAction.heldOutput (act : NativeAction) (s : RemoteSession)
+def NativeAction.heldOutput (act : NativeAction) (s : RemoteSession)
     (output : RemoteExec.RecordOutput) : JobM (Except PromotionError Artifact) := do
   let epoch ← remoteEpoch
   match ← runAction s epoch (heldHashRequest s act.target #[(act.rel, act.file, output)])
@@ -1391,7 +1391,7 @@ private def NativeAction.heldOutput (act : NativeAction) (s : RemoteSession)
 
 -- Keep a private name for a lost input before checking its digest. Cache reclamation
 -- can unlink the original path, but not the new link or copy.
-private def pinLostInput (digest : RemoteExec.Digest) (file pin : FilePath) :
+def pinLostInput (digest : RemoteExec.Digest) (file pin : FilePath) :
     IO (Option FilePath) := do
   let copy : IO Bool := do
     match ← (copyFile file pin).toBaseIO with
