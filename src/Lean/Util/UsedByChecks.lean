@@ -473,8 +473,8 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
 19 `noteFoundIn` through the private base's view and `noteUsageDecl` of a digested extension, 20 `noteFoundProvider`,
 21 `noteResolvedIn` (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19
-and 24) through the private base's view, 23 `noteImportAllModules`, 24 `noteFoundPrivate`, 25 `noteOwnTableProvider`,
-26 `noteAxiomsProvider`. An absent key is `Name.anonymous`. Every call site of one kind has one precision class
+and 25) through the private base's view, 23 `noteImportAllModules`, 25 `noteFoundPrivate`, 26 `noteOwnTableProvider`,
+27 `noteAxiomsProvider`. An absent key is `Name.anonymous`. Every call site of one kind has one precision class
 (`ModuleUsage.classOfRead`). -/
 structure AttributedRead where
   cmd : UInt64
