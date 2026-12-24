@@ -6,13 +6,12 @@
 s5k_cases="xd_unused xd_used xd_ref xd_attr xd_attr_join xd_machinery xd_compiler"
 
 # `A`, with `aRef`'s body `$1` (default `n + 1`), `aUsed`'s body `$2` (default `aRef n`) and `aOther`'s `$3` (default
-# `1`). `aRef` is not inlined, so `aUsed`'s compiled code calls it (a code edge as well as a term edge).
+# `1`). `aRef` is not inlined, so `aUsed`'s compiled code calls it (a code edge as well as a term edge). `aRfl` is an
+# rfl lemma about `aUsed`.
 xd_a() {
   uf_w T/A.lean 'namespace T' "@[noinline] def aRef (n : Nat) : Nat := ${1:-n + 1}" \
     "def aUsed (n : Nat) : Nat := ${2:-aRef n}" "def aOther : Nat := ${3:-1}" \
-    'def tokStr (_ : Unit) : String := "aused!"' \
-    "@[term_parser] def aUsedP : Lean.ParserDescr := Lean.ParserDescr.node \`T.aUsedP 1024 (Lean.ParserDescr.symbol (tokStr ()))" \
-    'macro_rules | `(aused!) => `(7)' 'end T'
+    'theorem aRfl (n : Nat) : aUsed n = aRef n := rfl' 'end T'
 }
 # B's declaration use of `aUsed`: a quoted name (`doubleQuotedName`, Elab/BuiltinTerm.lean:258-263).
 xd_use='def b0 : Lean.Name := ``T.aUsed'
@@ -74,28 +73,25 @@ xd_compiler_s0() { xd_files "$xd_use"$'\ndef b1 : Nat := 1' 'P N'; xd_p; uf_w T/
 xd_compiler_s1() { uf_w T/N.lean 'def nOther : Nat := 2'; }
 xd_compiler_check() { uf_expect T.B compile question '^extra T\.N$'; }
 
-# Spike probe (not a verdict case): the questions B asks about A for four use sites of `aUsed`'s data, before and after
-# `aRef` and `tokStr` change: a quoted name (B), a syntax kind of A's whose parser `aUsedP` references `tokStr` (B2), a
-# `dsimp only` with B3's rfl lemma about `aUsed` (B4), and `simp` with it from B3's simp set (B5).
+# Spike probe (not a verdict case): the questions each use site of A's declarations asks about A, after `aRef`'s body
+# changes: a quoted name of `aUsed` (B), `dsimp only` with `aRfl` (B4), `simp [T.aRfl]` (B5), a local attribute given
+# to `aUsed` (B6, Elab/Declaration.lean:330-333) and `aUsed` as a deprecation target (B7, Linter/Deprecated.lean:84-87).
 xd_probe_s0() {
   xd_files "$xd_use"
-  uf_w T/B2.lean 'import T.A' 'def b2 : Nat := aused!'
-  uf_w T/B3.lean 'import T.A' 'namespace T' '@[simp] theorem aRfl (n : Nat) : aUsed n = aRef n := rfl' 'end T'
-  uf_w T/B4.lean 'import T.B3' 'example : T.aUsed 1 = T.aRef 1 := by dsimp only [T.aRfl]'
-  uf_w T/B5.lean 'import T.B3' 'example : T.aUsed 1 = T.aRef 1 := by simp'
-  uf_w T.lean 'import T.C' 'import T.B2' 'import T.B4' 'import T.B5'
+  uf_w T/B4.lean 'import T.A' 'example : T.aUsed 1 = T.aRef 1 := by dsimp only [T.aRfl]'
+  uf_w T/B5.lean 'import T.A' 'example : T.aUsed 1 = T.aRef 1 := by simp [T.aRfl]'
+  uf_w T/B6.lean 'import T.A' 'attribute [local simp] T.aUsed' 'def b6 : Nat := 0'
+  uf_w T/B7.lean 'import T.A' '@[deprecated T.aUsed (since := "2026-01-01")] def b7 : Nat := 0'
+  uf_w T.lean 'import T.C' 'import T.B4' 'import T.B5' 'import T.B6' 'import T.B7'
 }
-xd_probe_s1() {
-  xd_a 'n + 2'
-  sed -i 's/"aused!"/"aus" ++ "ed!"/' T/A.lean
-}
+xd_probe_s1() { xd_a 'n + 2'; }
 xd_probe_check() {
   local m f
-  for m in B B2 B4 B5; do
+  for m in B B4 B5 B6 B7; do
     f=.lake/build/lib/lean/T/$m.qtrace
     echo "PROBE T.$m questions about T.A (build 1):"
     if [ -e "$f" ]; then
-      qtrace_dump "$f" | grep -E 'T\.(A|aUsed|aRef|aRfl|tokStr|aUsedP|aOther)( |\]|$)' | sed 's/^/PROBE   /' || echo "PROBE   none"
+      qtrace_dump "$f" | grep -E 'T\.(A|aUsed|aRef|aRfl|aOther)( |\]|$)' | sed 's/^/PROBE   /' || echo "PROBE   none"
     else
       echo "PROBE   UNKNOWN: no $f"
     fi
