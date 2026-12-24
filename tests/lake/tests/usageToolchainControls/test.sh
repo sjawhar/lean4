@@ -25,6 +25,8 @@ source ../common.sh
 #   coreoutput a copy whose core `.olean` was edited with its manifest lines (manifest renamed) is refused by full
 #              verification (it derives compilerDigest again); with the digest rewritten too but not the digest file's
 #              own manifest line, it is refused on that file; with that line too, it is admitted and keeps nothing
+#   slices     a copy whose slice file lists a slice its `lean` does not register, with its manifest line (manifest
+#              renamed), is refused by copy admission's full verification
 # The LLVM archive row of task 1.12 (another compiler builds another compilerDigest) is in twoDirBuild: the archive
 # binds the toolchain through the bytes it builds, which only a second build shows.
 fails=0
@@ -326,6 +328,40 @@ else
   fi
   expect co3 T.K compile no-entry
 fi
+
+echo "# ROW slices"
+# A copy whose `lib/lean/usage-slices.json` lists a slice its `bin/lean` does not register, the file's manifest line
+# rewritten to match and the manifest replaced by a rename: copy admission verifies it again (another inode), and full
+# verification compares the file with `bin/lean --usage-slices`, so the copy is refused (`toolchain-unverified`) where
+# the pristine copy (row corerecord) is admitted.
+TS=$WORK/tc-slices
+copy_toolchain "$TS" || fail "slices: the copy does not verify: $(cat "$WORK/verify-tc-slices.log")"
+printf '["S5a"]\n' > "$TS/lib/lean/usage-slices.json.forge"
+mv -f "$TS/lib/lean/usage-slices.json.forge" "$TS/lib/lean/usage-slices.json"
+python3 - "$TS" <<'EOF' || fail "slices: the manifest edit failed"
+import hashlib, os, sys
+root = sys.argv[1]
+rel = "lib/lean/usage-slices.json"
+man = os.path.join(root, "lib/lean/compiler-digest.manifest")
+sha = hashlib.sha256(open(os.path.join(root, rel), "rb").read()).hexdigest()
+lines = open(man).read().split("\n")
+n = 0
+for i, l in enumerate(lines):
+    f = l.split("\t")
+    if len(f) == 3 and f[2] == rel:
+        lines[i] = "\t".join([f[0], sha, f[2]])
+        n += 1
+assert n == 1, f"{n} manifest lines name {rel}"
+open(man + ".forge", "w").write("\n".join(lines))
+os.replace(man + ".forge", man)
+EOF
+OUT=$("$TS/bin/lean" --verify-toolchain 2>&1) && rc=0 || rc=$?
+echo "verify (slices): rc=$rc $OUT"
+[ "$rc" != 0 ] && grep -qF 'usage-slices.json: it holds ["S5a"], but bin/lean --usage-slices prints []' <<<"$OUT" ||
+  fail "slices: verification did not refuse the forged slice file: $OUT"
+pkg "$WORK/sl"
+build "$TS" "$WORK/sl" "$WORK/sl-cache" sl1 || fail "slices: the build with the forged copy failed"
+expect sl1 T.K compile toolchain-unverified
 
 if [ $fails -gt 0 ]; then echo "FAILURE: $fails checks failed"; exit 1; fi
 echo "the toolchain controls hold"
