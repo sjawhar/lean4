@@ -380,6 +380,8 @@ structure SetupImportsResult where
   trustLevel : UInt32 := 0
   /-- Pre-resolved artifacts of transitively imported modules. -/
   importArts : NameMap ImportArtifacts := {}
+  /-- Whether `importArts` names every module the import loads (`ModuleSetup.importArtsComplete`). -/
+  importArtsComplete : Bool := false
   /-- Lean plugins to load as part of the environment setup. -/
   plugins : Array Plugin := #[]
 
@@ -653,7 +655,7 @@ where
       let (headerEnv, msgLog) ← withUsageCommand 1 <| Elab.processHeaderCore (leakEnv := true)
         stx.startPos setup.imports setup.isModule setup.opts .empty ctx.toInputContext
         setup.trustLevel setup.plugins setup.mainModuleName setup.package? setup.importArts
-        (headerStx? := stx) (origHeaderStx? := origStx)
+        (artsComplete := setup.importArtsComplete) (headerStx? := stx) (origHeaderStx? := origStx)
       let stopTime := (← IO.monoNanosNow).toFloat / 1000000000
       let diagnostics := (← Snapshot.Diagnostics.ofMessageLog msgLog)
       if msgLog.hasErrors then

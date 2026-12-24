@@ -3288,6 +3288,9 @@ private def ImportedModule.irData? (self : ImportedModule) (loadIRSig : Bool := 
 structure ImportState where
   private moduleNameMap : Std.HashMap Name ImportedModule := {}
   private moduleNames   : Array Name := #[]
+  /-- Each module whose files the walk found through the search path (`findOLean`) because `importArts` named no
+  files of it, in the order it did. -/
+  searchLoads : Array Name := #[]
 deriving Inhabited
 
 /-- Bumps all modules' `isExported` flag to true, intended for use in `shake` only. -/
@@ -3345,12 +3348,34 @@ private def readIRPartsOfMod (mod : Name) : IO (Array (ModuleData × CompactedRe
   let ir ← unsafe CompactedRegion.read (α := ModuleData) irFile #[irSig.2]
   return #[irSig, ir]
 
+/-- The search loads of the header phase (`headerSearchLoads?`): `none` until the process's first `importModules`. -/
+private builtin_initialize headerSearchLoadsRef : IO.Ref (Option (Array Name)) ← IO.mkRef none
+
+/--
+Each module whose `.olean` or IR parts the header phase's import loader (the process's first `importModules`, which
+imports the module's header) found through the search path (`findOLean`) because `importArts` named no files of it, in
+the order it did; `none` if the process ran no import. A module the setup's `importArts` names never appears: its files
+come from there. A later `importModules`, by compile-time code, is not the header phase: its file reads are the read
+record's to observe.
+-/
+def headerSearchLoads? : BaseIO (Option (Array Name)) := headerSearchLoadsRef.get
+
+/--
+The error of a load the setup forbids: under `ModuleSetup.importArtsComplete`, `importArts` names every module the
+compile loads, so a module it does not name is never looked for on the search path.
+-/
+private def notInImportArts (mod : Name) : IO.Error :=
+  IO.userError s!"module {mod} is not in the setup's importArts, which names every module the compile loads \
+    (importArtsComplete): it is not looked for on the search path"
+
 partial def importModulesCore
     (imports : Array Import) (globalLevel : OLeanLevel := .private)
     (arts : NameMap ImportArtifacts := {}) (isExported : Bool := globalLevel < .private)
     -- leanir: ensure (at least) `.ir.sig` is loaded for every module with data; also ignore `meta`
     -- on imports
-    (loadIRSig : Bool := false) :
+    (loadIRSig : Bool := false)
+    -- `ModuleSetup.importArtsComplete`: every module the walk loads must be in `arts`
+    (artsComplete : Bool := false) :
     ImportStateM Unit := do
   go imports (importAll := true) (isExported := isExported) (needsData := true) (needsIRTrans := false)
   if globalLevel < .private then
@@ -3476,6 +3501,8 @@ where
       let fnames := arts.oleanParts (inServer := globalLevel ≥ .server)
       readModuleDataParts fnames
     else
+      if artsComplete then throw (notInImportArts i.module)
+      modify fun s => { s with searchLoads := s.searchLoads.push i.module }
       readModuleDataPartsOfMod i.module
   -- .ir.sig + .ir (optional)
   loadIR i := do
@@ -3484,6 +3511,8 @@ where
       -- Producer (e.g., Lake) should limit parts to the proper import level.
       readModuleDataParts arts.irParts
     else
+      if artsComplete then throw (notInImportArts i.module)
+      modify fun s => { s with searchLoads := s.searchLoads.push i.module }
       readIRPartsOfMod i.module
 
 /--
@@ -3777,6 +3806,8 @@ as if no `module` annotations were present in the imports.
 def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32 := 0)
     (plugins : Array Plugin := #[]) (leakEnv := false) (loadExts := false)
     (level := OLeanLevel.private) (arts : NameMap ImportArtifacts := {})
+    -- `ModuleSetup.importArtsComplete`: `arts` names every module, and nothing is found through the search path
+    (artsComplete := false)
     : IO Environment := profileitIO "import" opts do
   for imp in imports do
     if imp.module matches .anonymous then
@@ -3788,7 +3819,11 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
     -- happens once per process and ends here, before any imported code runs (initializers and extensions' import
     -- functions, in `finalizeImport`), which the record observes as it does compile-time code.
     beginReadRecordHeader
-    let (_, s) ← try importModulesCore (globalLevel := level) imports arts |>.run finally endReadRecordHeader
+    -- the header phase is this process's first import, also when it fails (`headerSearchLoads?`)
+    let header ← headerSearchLoadsRef.modifyGet fun r => (r.isNone, r <|> some #[])
+    let (_, s) ← try importModulesCore (globalLevel := level) (artsComplete := artsComplete) imports arts |>.run
+      finally endReadRecordHeader
+    if header then headerSearchLoadsRef.set (some s.searchLoads)
     finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
       s imports opts trustLevel
 

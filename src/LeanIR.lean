@@ -76,7 +76,8 @@ public def main (args : List String) : IO UInt32 := do
     IO.println s!"usage: leanir <setup.json> <output.ir> <output.c> [--stat] <-Dopt=val>..."
     return 1
 
-  let setup ← ModuleSetup.load setupFile
+  -- a toolchain entry of the setup's `importArts` names its files under this toolchain's own `lib/lean`
+  let setup ← IO.ofExcept <| (← ModuleSetup.load setupFile).resolveToolchainArts (← getLibDir (← getBuildDir))
   let modName := setup.name
 
   let mut printStats := false
@@ -95,7 +96,7 @@ public def main (args : List String) : IO UInt32 := do
     -- `importAll` so we have access to all private data
     let imports := #[{ module := modName, importAll := true : Import }]
     let (_, s) ← importModulesCore (globalLevel := .exported) (loadIRSig := true)
-      (arts := setup.importArts) imports |>.run
+      (arts := setup.importArts) (artsComplete := setup.importArtsComplete) imports |>.run
     let s := { s with moduleNameMap := s.moduleNameMap.modify modName fun m => { m with irPhases := .runtime } }
     -- level exported because otherwise we would try to load the current module's `.ir`
     finalizeImport (leakEnv := true) (loadExts := false) (level := .exported) (loadIRSig := true) s imports opts

@@ -392,6 +392,24 @@ order or with a key twice in a view, sealed readers out of order or twice, and t
 def Contrib.decode? (bytes : ByteArray) : Except String Contrib :=
   Dec.run Contrib.decodeM bytes
 
+/-- The module and the direct imports a contribution record names, read from the start of its bytes, where
+`Contrib.encode` writes them, so that a prefix of the record that holds them is enough: how Lake finds the toolchain
+modules a compile loads without reading an `.olean`. -/
+def Contrib.decodeImports? (bytes : ByteArray) : Except String (Name × Array Import) := Dec.run (do
+  Dec.recordStart Contrib.magic ".qcontrib" Contrib.version
+  let module ← Dec.name
+  let flags ← Dec.u8
+  unless flags &&& ~~~63 == 0 do throw s!"unknown flag bits {flags}"
+  for _ in [0:(← Dec.uvar)] do discard Dec.name
+  let mut imports : Array Import := #[]
+  for _ in [0:(← Dec.uvar)] do
+    let m ← Dec.name
+    let b ← Dec.u8
+    unless b &&& ~~~7 == 0 do throw s!"the import of {m} has unknown flag bits {b}"
+    imports := imports.push
+      { module := m, importAll := b &&& 1 != 0, isExported := b &&& 2 != 0, isMeta := b &&& 4 != 0 }
+  return (module, imports)) bytes
+
 /-- `q` as `Contrib.items` keys it: its kind, key and field, whatever its selector, which chooses the view the item
 comes from (R6) rather than the item. -/
 def Question.itemKey (q : Question) : Question := { q with selector := .closure }

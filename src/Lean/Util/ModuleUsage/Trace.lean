@@ -11,17 +11,19 @@ public section
 A compile's question trace, the `.qtrace` record (`lean --qtrace`; C2): every question the compile asked of its
 imports with the answer it saw, and which command asked it.
 
-Version 1, in `Enc`'s encoding (`Enc.uvar` for counts, ids and positions): the magic `QTRC`; the version; the
+Version 2, in `Enc`'s encoding (`Enc.uvar` for counts, ids and positions): the magic `QTRC`; the version; the
 question count; the SHA-256 of the question table's bytes (32 bytes, no length); the module's name (`Enc.name`); the
 compile identity (`Enc.bytes`, 32 bytes); the toolchain githash (`Enc.str`); the runtime digest measured at the
-compile's start (`Enc.opt` of `Enc.bytes`, 32 bytes); the flags, each its tag and detail (`Enc.str`), in that order
-and each once; the sealed readers the compile named (`Enc.name` each, in `Name.quickLt` order, each once); the name
-table (`Enc.nameTable`); the question table, each question its kind tag, its key and field (`Enc.questionKey`) and its
-answer (`Enc.digest`), in `Question.cmp` order and each once; the command table, each command its index, the digests of
-its syntax and of its starting and ending states, its byte range, its flag bits (1 `positionRead`, 2
+compile's start (`Enc.opt` of `Enc.bytes`, 32 bytes); `searchFree` (`Enc.bool`) and the search loads (`Enc.name` each,
+in `Name.quickLt` order, each once, none when `searchFree`); the flags, each its tag and detail (`Enc.str`), in that
+order and each once; the sealed readers the compile named (`Enc.name` each, in `Name.quickLt` order, each once); the
+name table (`Enc.nameTable`); the question table, each question its kind tag, its key and field (`Enc.questionKey`) and
+its answer (`Enc.digest`), in `Question.cmp` order and each once; the command table, each command its index, the digests
+of its syntax and of its starting and ending states, its byte range, its flag bits (1 `positionRead`, 2
 `nonPersistentWrite`), the ids of the questions it asked, and its local answers (id, `Enc.digest`), in index order; and
 the ids of the questions no command asked. Ids are positions in the question table, each list in increasing order.
-Nothing in it varies between two compiles of the same inputs.
+Nothing in it varies between two compiles of the same inputs. The header, up to the search loads, reads alone
+(`Trace.decodeHead?`).
 -/
 
 namespace Lean.ModuleUsage
@@ -93,6 +95,13 @@ structure Trace where
   /-- The digest of the process's mappings outside the toolchain at the compile's start (C3), 32 bytes; `none` when a
   mapping could not be matched, which sets the `runtime` flag. -/
   runtimeDigest : Option ByteArray
+  /-- Whether the compile loaded every module of its closure from its setup's `importArts`, none through the search
+  path: the compiler sets it only when it ran with `importArtsComplete` and `searchLoads` stayed empty. Every reuse
+  route requires it of the stored trace, so that no result a search path could have changed is ever reused. -/
+  searchFree : Bool := false
+  /-- Each module whose files the compile's header phase found through the search path (`findOLean`) because its setup's
+  `importArts` named none, in `Name.quickLt` order, each once; empty when `searchFree`. -/
+  searchLoads : Array Name := #[]
   /-- Each flag with a detail for people, in order of tag, then detail, each pair once. -/
   flags : Array (TraceFlag × String) := #[]
   /-- The readers past the seal that the compile named (`sealedReadsOf`, with `refusedDescriptor.<ext>` for each
@@ -109,7 +118,7 @@ structure Trace where
 does not. -/
 def Trace.attributionComplete (t : Trace) : Bool := t.unattributed.isEmpty
 
-def Trace.version : Nat := 1
+def Trace.version : Nat := 2
 
 def Trace.magic : ByteArray := "QTRC".toUTF8
 
@@ -122,6 +131,7 @@ def Trace.encode (t : Trace) : ByteArray :=
     (e.u8 q.kind.tag |>.questionKey ids q).digest a).buf
   let e : Enc := ⟨(((⟨Trace.magic⟩ : Enc).uvar Trace.version).uvar t.questions.size).buf ++ sha256 table⟩
   let e := e.name t.module |>.bytes t.identity |>.str t.githash |>.opt t.runtimeDigest Enc.bytes
+    |>.bool t.searchFree |>.varray t.searchLoads Enc.name
     |>.varray t.flags (fun e (f, s) => e.u8 f.tag |>.str s) |>.varray t.sealedReaders Enc.name |>.nameTable names
   let e : Enc := ⟨e.buf ++ table⟩
   let e := e.varray t.commands fun e c =>
@@ -169,7 +179,17 @@ def Dec.increasingIds (count : Nat) (what : String) : Dec (Array Nat) := do
     ids := ids.push i
   return ids
 
-private def Trace.decodeM : Dec Trace := do
+/-- A trace's header (`Trace.decodeHead?`): what a reuse route reads of a stored trace without its tables. -/
+structure TraceHead where
+  module : Name
+  identity : ByteArray
+  githash : String
+  runtimeDigest : Option ByteArray
+  searchFree : Bool
+  searchLoads : Array Name
+
+/-- Reads a trace's header, up to its search loads, with its question count and the SHA-256 of its question table. -/
+private def Trace.decodeHeadM : Dec (Nat × ByteArray × TraceHead) := do
   Dec.recordStart Trace.magic ".qtrace" Trace.version
   let count ← Dec.uvar
   let digestAt ← Dec.need 32
@@ -182,6 +202,27 @@ private def Trace.decodeM : Dec Trace := do
     | 0 => pure none
     | 1 => some <$> Dec.bytesOf 32 "the runtime digest"
     | t => throw s!"unknown option tag {t}"
+  let searchFree ← match ← Dec.u8 with
+    | 0 => pure false
+    | 1 => pure true
+    | b => throw s!"searchFree is the byte {b}, not a Boolean"
+  let mut searchLoads : Array Name := #[]
+  for _ in [0:(← Dec.uvar)] do
+    let n ← Dec.name
+    if let some p := searchLoads.back? then
+      unless Name.quickLt p n do throw "the search loads are not in Name.quickLt order, or one is twice"
+    searchLoads := searchLoads.push n
+  if searchFree && !searchLoads.isEmpty then throw "searchFree is set beside search loads"
+  return (count, tableDigest, { module, identity, githash, runtimeDigest, searchFree, searchLoads })
+
+/-- Reads the header of the trace whose first bytes are `bytes` (`TraceHead`), refusing what `decode?` refuses there;
+the bytes after the search loads are not read, so a prefix of the record that holds its header is enough. -/
+def Trace.decodeHead? (bytes : ByteArray) : Except String TraceHead :=
+  Dec.run (return (← Trace.decodeHeadM).2.2) bytes
+
+private def Trace.decodeM : Dec Trace := do
+  let (count, tableDigest, head) ← Trace.decodeHeadM
+  let ⟨module, identity, githash, runtimeDigest, searchFree, searchLoads⟩ := head
   let mut flags : Array (TraceFlag × String) := #[]
   for _ in [0:(← Dec.uvar)] do
     let t ← Dec.u8
@@ -244,11 +285,13 @@ private def Trace.decodeM : Dec Trace := do
   let unattributed ← Dec.increasingIds count "the unattributed questions"
   Dec.done
   checkNamesUsed names (questions.foldl (fun acc (q, _) => acc ++ q.names) #[])
-  return { module, identity, githash, runtimeDigest, flags, sealedReaders, questions, commands, unattributed }
+  return { module, identity, githash, runtimeDigest, searchFree, searchLoads, flags, sealedReaders, questions,
+           commands, unattributed }
 
 /-- Reads the bytes `Trace.encode` writes, refusing any others: another magic or version, a record over 256 MiB, a
 question table that does not match its count and digest, tables out of order or with a repeated row, sealed readers
-out of order or twice, a question C1 does not allow, and trailing bytes. -/
+or search loads out of order or twice, search loads beside `searchFree`, a question C1 does not allow, and trailing
+bytes. -/
 def Trace.decode? (bytes : ByteArray) : Except String Trace :=
   Dec.run Trace.decodeM bytes
 
@@ -257,12 +300,13 @@ def bytesHex (b : ByteArray) : String :=
   let d (v : UInt8) : Char := if v < 10 then Char.ofNat (48 + v.toNat) else Char.ofNat (87 + v.toNat)
   b.foldl (init := "") fun s x => (s.push (d (x >>> 4))).push (d (x &&& 15))
 
-/-- `t` for people (`lake usage dump`): a line per header field, flag, sealed reader, question (its id, the question
-with its selector, the answer) and command (its fields, then its question ids and local answers), and the unattributed
-question ids. -/
+/-- `t` for people (`lake usage dump`): a line per header field, search load, flag, sealed reader, question (its id,
+the question with its selector, the answer) and command (its fields, then its question ids and local answers), and
+the unattributed question ids. -/
 def Trace.dumpLines (t : Trace) : Array String := Id.run do
   let mut out := #[s!"qtrace version {Trace.version}", s!"module {t.module}", s!"identity {bytesHex t.identity}",
-    s!"githash {t.githash}", s!"runtimeDigest {t.runtimeDigest.elim "none" bytesHex}"]
+    s!"githash {t.githash}", s!"runtimeDigest {t.runtimeDigest.elim "none" bytesHex}", s!"searchFree {t.searchFree}"]
+  for n in t.searchLoads do out := out.push s!"search load {n}"
   for (f, d) in t.flags do out := out.push s!"flag {f.label}{if d.isEmpty then "" else s!": {d}"}"
   for n in t.sealedReaders do out := out.push s!"sealed reader {n}"
   for ((q, a), i) in t.questions.zipIdx do
