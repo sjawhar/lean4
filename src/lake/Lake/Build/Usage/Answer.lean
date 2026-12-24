@@ -47,7 +47,8 @@ public def Answer.ofDigest (d : Digest) : Answer :=
   {digest := d, text := if d == Digest.absent then "absent" else d.hex}
 
 /-- Whether a current answer holds a recorded one. The unvouched marker never holds, on either side. -/
-public def Answer.holds (now : Answer) (recorded : Digest) : Bool := now.digest.vouchedEq recorded
+public def Answer.holds (now : Answer) (recorded : Digest) : Bool :=
+  recorded == Lean.ModuleUsage.Digest.absent || now.digest.vouchedEq recorded
 
 /-- An answer this Lake cannot compute: it holds no recorded answer. -/
 public def Answer.unanswered (why : String) : Answer :=
