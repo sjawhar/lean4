@@ -1217,6 +1217,18 @@ mf_type_twin_s1() { uf_w T/Q.lean 'module' 'public import T.P' 'public def q : I
 mf_type_twin_check() { uf_expect T.B compile question '^const q '; }
 mf_type_twin_obs=T.B
 
+# One module's declaration list (`EnvironmentHeader.constNamesOf`, for machcsl's per-module reports): B prints how many
+# constants A declares. `hd_constnames`: A gains a constant: B compiles on A's `header` question, whose digest covers
+# A's constant names. Twin: A gains only a comment, which changes no name: kept.
+hd_b=$'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  let env ← Lean.getEnv\n  let some i := env.getModuleIdx? `T.A | return\n  Lean.logInfo m!"consts: {(env.header.constNamesOf i).size}"'
+hd_constnames_s0() { jr_files "$hd_b"; }
+hd_constnames_s1() { jr_a 'def aNew : Nat := 9'; }
+hd_constnames_check() { uf_expect T.B compile question '^header T\.A( |$)'; }
+hd_constnames_obs=T.B
+hd_constnames_twin_s0() { jr_files "$hd_b"; }
+hd_constnames_twin_s1() { jr_a '-- a comment, no declaration'; }
+hd_constnames_twin_check() { uf_keep_bc; }
+
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
   lk_entry lk_entry_twin lk_spec lk_spec_gain lk_spec_twin lk_derived lk_derived_twin lk_kdup lk_kdup_twin
@@ -1234,4 +1246,5 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
-  ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin"
+  ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
+  hd_constnames hd_constnames_twin"
