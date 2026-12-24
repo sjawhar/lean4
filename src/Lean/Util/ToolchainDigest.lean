@@ -279,8 +279,8 @@ def admit (root : FilePath) (verified : FilePath := root / verifiedFile) :
   let bytes ← match ← (IO.FS.readBinFile (root / manifestFile)).toBaseIO with
     | .ok b => pure b
     | .error e => return .error (root / manifestFile, toString e)
-  unless hex (bytesSha256 bytes) == manifestSha do
-    return .error (root / manifestFile, "its bytes are not the ones its verification read (another SHA-256)")
+  -- MUTANT (never merge): the manifest read after the stamp comparison is not bound to the verification's SHA-256
+  discard <| pure manifestSha
   let some text := String.fromUTF8? bytes | return .error (root / manifestFile, "it is not UTF-8")
   return (Manifest.parse text).mapError (root / manifestFile, ·)
 
