@@ -42,9 +42,15 @@ private opaque observationsNative : BaseIO (Array (UInt64 × String × String))
 private def observations : BaseIO (Array (UInt64 × String × String)) :=
   if Internal.isStage0 () then pure #[] else observationsNative
 
-/-- Whether a compile whose options are `opts` is strict. -/
+/-- Whether a compile whose options are `opts` is strict. Before the header's reparse
+(`Language.Lean.reparseOptions`) the compile's options can name the option `weak.usage.strict`, and the command line
+leaves the value of an option it does not know as a string. -/
 def enabled (opts : Options) : Bool :=
-  usage.strict.get opts
+  #[usage.strict.name, `weak ++ usage.strict.name].any fun n =>
+    match opts.find? n with
+    | some (.ofBool b) => b
+    | some (.ofString s) => s == "true"
+    | _ => false
 
 /-- `opts` with the strict-mode options that the `set_option … in` chain wrapping command `stx` sets. A `set_option`
 node holds its keyword, the option's identifier, the identifier's optional trailing part and the value. -/

@@ -106,22 +106,29 @@ def fileOnlySrc : String := "set_option usage.strict true
 #eval show IO Unit from do discard <| IO.monoMsNow
 "
 
-/-- `lean` on `mod` in the package root `pkg`, where Lake runs it: the exit code and every error line, with `pkg`
-written as `<pkg>`. -/
-def compile (pkg : System.FilePath) (mod : String) (strict : Bool) : IO (UInt32 × Array String) := do
+/-- A clock read in a module compiled with `-Dweak.usage.strict=true`, the form a package uses until its toolchain has
+the option. -/
+def weakSrc : String := "#eval show IO Unit from do discard <| IO.monoMsNow
+"
+
+/-- `lean` on `mod` in the package root `pkg`, where Lake runs it, with the options `opts`: the exit code and every
+error line, with `pkg` written as `<pkg>`. -/
+def compile (pkg : System.FilePath) (mod : String) (opts : Array String) : IO (UInt32 × Array String) := do
   let inherited := (← IO.getEnv "LEAN_PATH").getD ""
   let path := System.SearchPath.toString ([pkg] ++ System.SearchPath.parse inherited)
   let out ← IO.Process.output {
     cmd := "lean", cwd := pkg, env := #[("LEAN_PATH", some path)]
-    args := (if strict then #["-Dusage.strict=true"] else #[]) ++ #["-o", s!"{mod}.olean", s!"{mod}.lean"] }
+    args := opts ++ #["-o", s!"{mod}.olean", s!"{mod}.lean"] }
   let lines := (out.stdout ++ out.stderr).splitOn "\n" |>.filter (·.contains "error")
   return (out.exitCode, lines.toArray.map (·.replace pkg.toString "<pkg>"))
 
-def report (pkg : System.FilePath) (mod : String) (strict : Bool) : IO Unit := do
-  let (code, lines) ← compile pkg mod strict
-  IO.println s!"{mod}{if strict then " (strict)" else ""}: exit {code}, .olean written: \
-    {← (pkg / s!"{mod}.olean").pathExists}"
+def report (pkg : System.FilePath) (mod : String) (opts : Array String := #[]) : IO Unit := do
+  let (code, lines) ← compile pkg mod opts
+  let label := if opts.isEmpty then mod else s!"{mod} ({opts[0]!})"
+  IO.println s!"{label}: exit {code}, .olean written: {← (pkg / s!"{mod}.olean").pathExists}"
   for l in lines do IO.println s!"  {l}"
+
+def strict : Array String := #["-Dusage.strict=true"]
 
 #eval show IO Unit from IO.FS.withTempDir fun dir => do
   let pkg := dir / "pkg"
@@ -131,12 +138,13 @@ def report (pkg : System.FilePath) (mod : String) (strict : Bool) : IO Unit := d
   IO.FS.writeFile (pkg / "tool.sh") "#!/bin/sh\nexit 0\n"
   IO.setAccessRights (pkg / "tool.sh") { user := { read := true, write := true, execution := true } }
   for (mod, src) in [("Lib", libSrc), ("StrictLib", strictLibSrc), ("Inits", initSrc), ("Main", mainSrc),
-      ("FileOnly", fileOnlySrc)] do
+      ("FileOnly", fileOnlySrc), ("Weak", weakSrc)] do
     IO.FS.writeFile (pkg / s!"{mod}.lean") src
-  report pkg "Lib" false
-  report pkg "StrictLib" true
-  report pkg "Inits" true
-  report pkg "Inits" false
-  report pkg "Main" true
-  report pkg "Main" false
-  report pkg "FileOnly" false
+  report pkg "Lib"
+  report pkg "StrictLib" strict
+  report pkg "Inits" strict
+  report pkg "Inits"
+  report pkg "Main" strict
+  report pkg "Main"
+  report pkg "FileOnly"
+  report pkg "Weak" #["-Dweak.usage.strict=true"]

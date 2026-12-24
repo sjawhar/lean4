@@ -2,7 +2,8 @@
 # Strict mode through `lake build` of a package whose `leanOptions` set `usage.strict` (task 3.3 of the question-traces
 # plan): the owner's `#eval` that folds every constant fails the build with the `allConsts` error, a new
 # `initialize … : IO.Ref` fails it with the `ioRef` error, and the same module with the read allowed for its command
-# (`usage.strictAllow`) and the cell gone builds.
+# (`usage.strictAllow`) and the cell gone builds. With `-Kweak` the package sets `weak.usage.strict`, the form a package
+# uses until its toolchain has the option, which is the compile's option as well.
 source ../common.sh
 
 ./clean.sh
@@ -27,3 +28,9 @@ def double (n : Nat) : Nat := 2 * n
 EOF
 test_run build
 test_exp -f .lake/build/lib/lean/Strict.olean
+
+cat > Strict.lean <<'EOF'
+import Lean
+#eval do let env ← Lean.getEnv; return env.constants.fold (fun n _ _ => n + 1) 0
+EOF
+test_err "error: ./Strict.lean:2:0: usage.strict: this command reads every imported constant (allConsts)" -R -Kweak=1 build
