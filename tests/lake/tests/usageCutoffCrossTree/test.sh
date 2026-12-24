@@ -182,7 +182,8 @@ case4() {
     jobhas Test.B "Built Test.B"
     usage_compiled t-$round.dec Test.B store-unreadable
     test_cmd cmp good.tmp t-$round/.lake/build/$([ $round = c ] && echo ir/Test/B.c || echo lib/lean/Test/B.olean)
-    echo "the damaged blob after the compile: $(cmp -s good.tmp "$b" && echo repaired || echo 'still damaged')"
+    # the compile's put replaces the damaged blob (`Store.putBytes`), so the next keep restores it
+    test_cmd cmp good.tmp "$b"
   done
 }
 
