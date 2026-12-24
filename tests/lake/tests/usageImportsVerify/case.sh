@@ -1617,14 +1617,76 @@ rv7-step-olean)
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
-# Case 133, the limit of rule (a) (INTERFACE.md, Limits; SpeedLead's rv7-orig-coincide): V.W (rv7W `orig`) in the run's
-# cone gives "A" and "B" in the baseline (seen to differ, V.W `invalid`), then "A" with T's original library and "B"
-# with the edited one. Round 1's "B" is the edit's, and a build of the original sources gave it: rule (a) excepts it,
-# and T.Edit verifies. This case pins that behaviour; it is not a guarantee that the edit left V.W alone
+# Case 133, an edit that moves a noisy output to a value the original sources also gave (SpeedLead's
+# rv7-orig-coincide): V.W (rv7W `orig`) in the run's cone gives "A" and "B" in the baseline (seen to differ, V.W
+# `invalid`), then "A" with T's original library and "B" with the edited one. Round 1's "B" is the edit's: compared as
+# any difference outside the cone, it names no candidate, and T.Edit, a group of one, is dropped; `apply` writes nothing
 rv7-orig-coincide)
   rv7WCase orig
-  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=verified' 'V.W remove=invalid'
-  rexpect verify.json 'rounds.0.excepted.0.name.1=W' 'rounds.0.excepted.0.outputs.0=olean' 'rounds.0.differ.0=null'
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=dropped' 'V.W remove=invalid'
+  rexpect verify.json 'rounds.0.excepted=null' 'rounds.0.differ.0.name.1=W' 'rounds.0.differ.0.outputs.0=olean' \
+    'rounds.0.dropped.0.1=Edit'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+
+# Case 134, what `apply` accepts (SpeedLead's apply plants on a81c899a): T.Edit drops T.Spare (its plain removal) and
+# T.Spare2 (its replacement), T.Other drops T.Spare; all three verify. A record whose T.Edit row keeps its patch but
+# says its replacement is `dropped`, has no `replace`, or gives it an object, is refused naming T.Edit, as is one whose
+# `proposal` lacks or changes the replacement, or whose patch drops an import no verified proposal drops: the patch must
+# be exactly the row's verified proposals. A record whose `version`, `revision` or `githash` (or the toolchain's) is not
+# this `apply`'s, or whose `environment.build` is not the environment this toolchain forces (`LEAN_BACKTRACE=1`, the
+# array deleted, a variable added or missing), was not made by this toolchain's `verify`, and is refused. Nothing is
+# written by any of these; the genuine record writes both
+apply-ops)
+  base
+  printf 'def spare2 : Nat := 13\n' > T/Spare2.lean
+  printf 'import Lean\nimport T.Base\nimport T.Spare\nimport T.Spare2\ndef editVal : Nat := base\n' > T/Edit.lean
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  toml
+  test_run build T
+  MODS="T.Base T.Edit T.Other T.Spare T.Spare2"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  $LAKE usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json --report-only || true
+  "$PY" - <<'EOF'
+import json
+r = json.load(open('report.json'))
+for x in r['modules']:
+    n = tuple(x['name'])
+    x['remove'] = [['T', 'Spare']] if n in (('T', 'Edit'), ('T', 'Other')) else []
+    x['replace'] = {'remove': [['T', 'Spare2']], 'add': []} if n == ('T', 'Edit') else None
+r['status'] = 'findings'
+json.dump(r, open('report.json', 'w'), indent=1)
+EOF
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified replace=verified' 'T.Other remove=verified'
+  G=../$NAME
+  E="e = [x for x in v['rows'] if x['name'] == nm('T.Edit')][0]"
+  for plant in "e['replace'] = 'dropped'" "del e['replace']" "e['replace'] = {'verdict': 'verified'}" \
+      "e['proposal']['replace'] = None" "del e['proposal']" \
+      "e['proposal']['replace']['remove'] = [nm('T.Base')]" "e['patch']['remove'] = e['patch']['remove'][:1]"; do
+    variant verify.json $G.ops.json "$E; $plant"
+    applyRefused $G.ops.json "the row T.Edit"
+  done
+  for plant in "v['version'] = 1" "v['revision'] = v['revision'] - 1" "v['githash'] = '0' * 40" \
+      "v['toolchain']['githash'] = '0' * 40" "del v['revision']"; do
+    variant verify.json $G.rec.json "$plant"
+    applyRefused $G.rec.json "was not made by this toolchain's verify"
+  done
+  B="b = [x for x in v['environment']['build'] if x['name'] == 'LEAN_BACKTRACE'][0]"
+  for plant in "$B; b['value'] = '1'" "del v['environment']['build']" "v['environment']['build'].pop()" \
+      "v['environment']['build'].append({'name': 'EXTRA', 'value': '1'})"; do
+    variant verify.json $G.env.json "$plant"
+    applyRefused $G.env.json "the environment this toolchain's verify forces"
+  done
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  test_cmd grep -Fx 'import T.Spare2' T/Edit.lean
+  test_cmd grep -Fx 'import T.Spare' T/Other.lean
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd_fails grep -F 'T.Spare' T/Edit.lean
+  test_cmd_fails grep -F 'T.Spare' T/Other.lean
   ;;
 
 # Case 117, `apply`'s cone guard: T.Top imports T.Edit, whose drop of T.Spare verifies; its row's cone is T.Edit and

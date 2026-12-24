@@ -42,7 +42,8 @@ Module names are written as Lean writes them: dotted, with `«»` around a compo
       replace), `-C` drops C and `+X<C+D` adds X in place of C and D, and a carried C or a WHY `*` accepts any.
       Lists compare as sets.
   fixture.py vexpect VERIFICATION STATUS [ROW...]
-      Checks the output of `verify`: its version and status, that every digest in it is `<sha256>:<size>`, that it
+      Checks the output of `verify`: its version (2) and INTERFACE.md revision (34) and status, that every digest in
+      it is `<sha256>:<size>`, that it
       records the environment and the inputs, that its rounds of removals come before its rounds of replacements, and
       each ROW: `MODULE remove=R replace=P` (each `verified`, `dropped`, `invalid`, `unverified` or `none`; absent
       means `none`; a verified edit carries its patch, a dropped, invalid or unverified one a reason), `plant=detected`,
@@ -320,7 +321,8 @@ def owner(d):
 
 def vexpect(argv):
     v = json.load(open(argv[0]))
-    assert v['version'] == 1, v['version']
+    assert v['version'] == 2, v['version']
+    assert v['revision'] == 34, v.get('revision')
     assert v['status'] == argv[1], (v['status'], v.get('errors'), v.get('rows'))
     digest_re = re.compile(r'^[0-9a-f]{64}:[0-9]+$')
     assert set(v['source']) == {'dir', 'commit', 'dirty'}, v['source']
