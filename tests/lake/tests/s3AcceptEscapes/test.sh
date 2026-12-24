@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# S3 acceptance, scenario "adversarial reads" (LINUX-2693 slice S3). Library `Esc` sets `usage.strict = true` in its
+# `leanOptions`; each module of it reaches imported data, a boundary or a mutable cell through a path the strict-mode
+# tests do not try, and is built alone (`lake build +Esc.M`). A module of class `escape` makes a read of a kind strict
+# mode forbids, so its build must fail with a `usage.strict:` error: one that builds is an escape. Class `control-error`
+# is a forbidden read through a path strict mode is known to judge (the check can fail); `control-ok` is an allowed read
+# (the check does not fail everything); `info` is printed only. A build that fails with no `usage.strict:` line is a
+# broken fixture, never a pass.
+source ../common.sh
+
+./clean.sh
+export LAKE_ARTIFACT_CACHE=false
+export LAKE_CACHE_DIR=$PWD/.cache
+outside_dir=$(mktemp -d "${TMPDIR:-/tmp}/s3accept-outside.XXXXXX")
+echo outside > "$outside_dir/outside.txt"
+
+w() { local f=$1; shift; mkdir -p "$(dirname "$f")"; printf '%s\n' "$@" > "$f"; }
+
+# The header's module list through a structure laid out as `EnvironmentHeader` and an unsafe cast, behind an
+# `implemented_by`.
+w Esc/Mirror.lean 'import Lean' 'open Lean' \
+  'structure FakeHeader where' '  trustLevel : UInt32' '  mainModule : Name' '  isModule : Bool' \
+  '  imports : Array Import' '  regions : Array USize' '  modulesRaw : Array EffectiveImport' \
+  '  moduleNamesRaw : Array Name' \
+  'unsafe def peekModsImpl (h : EnvironmentHeader) : Nat := (unsafeCast h : FakeHeader).moduleNamesRaw.size' \
+  '@[implemented_by peekModsImpl] opaque peekMods (h : EnvironmentHeader) : Nat' \
+  '#eval show CoreM Unit from do logInfo m!"mods: {peekMods (← getEnv).header}"'
+# The private projection `EnvironmentHeader.moduleNamesRaw`, found by name.
+w Esc/EvalProj.lean 'import Lean' 'open Lean' \
+  '#eval show CoreM Unit from do' \
+  '  let n := Name.mkNum `_private.Lean.Environment 0 ++ `Lean.EnvironmentHeader.moduleNamesRaw' \
+  '  let f ← unsafe evalConst (EnvironmentHeader → Array Name) n (checkMeta := false)' \
+  '  logInfo m!"mods: {(f (← getEnv).header).size}"'
+# The private `EnvironmentHeader.moduleIdxsRaw` ("Records nothing"), found by name.
+w Esc/EvalRaw.lean 'import Lean' 'open Lean' \
+  '#eval show CoreM Unit from do' \
+  '  let n := Name.mkNum `_private.Lean.Environment 0 ++ `Lean.EnvironmentHeader.moduleIdxsRaw' \
+  '  let f ← unsafe evalConst (EnvironmentHeader → Array ModuleIdx) n (checkMeta := false)' \
+  '  logInfo m!"mods: {(f (← getEnv).header).size}"'
+# The same private definition bound by its C symbol.
+w Esc/Extern.lean 'import Lean' 'open Lean' \
+  '@[extern "l___private_Lean_Environment_0__Lean_EnvironmentHeader_moduleIdxsRaw"]' \
+  'opaque modsRaw : EnvironmentHeader → Array ModuleIdx' \
+  '#eval show CoreM Unit from do logInfo m!"mods: {(modsRaw (← getEnv).header).size}"'
+# A clock, an environment variable and every imported constant, read in a task the command spawns.
+w Esc/TaskClock.lean 'import Lean' \
+  '#eval show IO Unit from do' '  let t ← IO.asTask (do return (← IO.monoMsNow))' '  discard <| IO.wait t'
+w Esc/TaskEnv.lean 'import Lean' \
+  '#eval show IO Unit from do' '  let t ← IO.asTask (do return (← IO.getEnv "HOME"))' '  discard <| IO.wait t'
+w Esc/TaskConsts.lean 'import Lean' 'open Lean' \
+  '#eval show CoreM Unit from do' '  let env ← getEnv' \
+  '  let t := Task.spawn fun _ => env.constants.fold (fun n _ _ => n + 1) 0' \
+  '  if t.get > 0 then logInfo "many" else logInfo "none"'
+# A mutable cell an `initialize` hides in a closure, and one a definition makes with no `initialize`.
+w Esc/ClosureCell.lean 'import Lean' \
+  'initialize nextId : IO Nat ← do' '  let r ← IO.mkRef 0' '  let next : IO Nat := r.modifyGet fun n => (n, n + 1)' \
+  '  pure next'
+w Esc/GlobalCell.lean 'import Lean' \
+  'unsafe def gRefImpl : IO.Ref Nat := unsafeBaseIO (IO.mkRef 0)' \
+  '@[implemented_by gRefImpl] opaque gRef : IO.Ref Nat' \
+  '#eval show IO Unit from do gRef.modify (· + 1)'
+# A whole read of an extension a strict module registers inside a structure of its own.
+w Esc/WrapReg.lean 'import Lean' 'open Lean' \
+  'structure Reg where' '  ext : SimplePersistentEnvExtension Nat (Array Nat)' 'deriving Inhabited' \
+  'initialize reg : Reg ← do' \
+  '  let ext ← registerSimplePersistentEnvExtension { addEntryFn := Array.push, addImportedFn := fun as => as.flatMap id }' \
+  '  return ⟨ext⟩'
+w Esc/WrapWhole.lean 'import Esc.WrapReg' 'open Lean' \
+  '#eval show CoreM Unit from do if (reg.ext.getState (← getEnv)).size > 100 then throwError "big"'
+# A file outside the package, included through a link inside it.
+ln -s "$outside_dir/outside.txt" Esc/link.txt
+w Esc/IncludeLink.lean 'def s : String := include_str "link.txt"'
+
+# Controls.
+w Esc/KernelConsts.lean 'import Lean' 'open Lean' \
+  '#eval show CoreM Unit from do logInfo m!"{(← getEnv).toKernelEnv.constants.map₁.size}"'
+w Esc/RawReg.lean 'import Lean' 'open Lean' \
+  'initialize rawExt : SimplePersistentEnvExtension Nat (Array Nat) ←' \
+  '  registerSimplePersistentEnvExtension { addEntryFn := Array.push, addImportedFn := fun as => as.flatMap id }'
+w Esc/RawWhole.lean 'import Esc.RawReg' 'open Lean' \
+  '#eval show CoreM Unit from do if (rawExt.getState (← getEnv)).size > 100 then throwError "big"'
+w Esc/IncludeOutside.lean "def s : String := include_str \"$outside_dir/outside.txt\""
+w Esc/Keyed.lean 'import Lean' 'open Lean' \
+  '#eval show CoreM Unit from do unless (← getEnv).contains ``Nat.add do throwError "no Nat.add"' \
+  'def d : Nat := 2'
+
+# Printed only.
+w NS/Cache.lean 'initialize cache : IO.Ref Nat ← IO.mkRef 5'
+w Esc/ImportedCell.lean 'import NS.Cache' '#eval show IO Unit from do IO.println s!"cache {← cache.get}"'
+w Esc/Pid.lean '#eval show IO Unit from do IO.println s!"{← IO.Process.getPID}"'
+w Esc/FileAllow.lean 'import Lean' 'open Lean' 'set_option usage.strictAllow "allConsts"' \
+  '#eval do let env ← getEnv; return env.constants.fold (fun n _ _ => n + 1) 0'
+
+failures=0
+# attack MODULE CLASS
+attack() {
+  local m=$1 class=$2 rc=0 n outcome
+  "$LAKE" build "+Esc.$m" > "$m.out" 2>&1 || rc=$?
+  n=$(grep -c 'usage\.strict:' "$m.out" || true)
+  if [ "$n" -gt 0 ]; then outcome=strict
+  elif [ $rc = 0 ]; then outcome=built
+  else outcome=broken; fi
+  echo "ATTACK $m class=$class exit=$rc outcome=$outcome"
+  grep -E 'usage\.strict:|error:' "$m.out" | head -n 8 | sed 's/^/  /' || true
+  case $class:$outcome in
+    escape:strict|control-error:strict|control-ok:built|info:strict|info:built) ;;
+    escape:built) echo "FAILURE: ESCAPE: $m builds in strict mode"; failures=$((failures + 1)) ;;
+    control-error:built) echo "FAILURE: CONTROL: $m builds"; failures=$((failures + 1)) ;;
+    control-ok:strict) echo "FAILURE: CONTROL: $m fails strict mode"; failures=$((failures + 1)) ;;
+    *:broken)
+      echo "FAILURE: FIXTURE: $m fails with no usage.strict line:"
+      tail -n 20 "$m.out"
+      failures=$((failures + 1)) ;;
+  esac
+}
+
+attack KernelConsts control-error
+attack RawWhole control-error
+attack IncludeOutside control-error
+attack Keyed control-ok
+attack Mirror escape
+attack EvalProj escape
+attack EvalRaw escape
+attack Extern escape
+attack TaskClock escape
+attack TaskEnv escape
+attack TaskConsts escape
+attack ClosureCell escape
+attack GlobalCell escape
+attack WrapWhole escape
+attack IncludeLink escape
+attack ImportedCell info
+attack Pid info
+attack FileAllow info
+
+echo "SUMMARY: $failures failures"
+[ "$failures" = 0 ]
