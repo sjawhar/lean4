@@ -39,8 +39,10 @@ times).
 opaque runtimeSweepOk : IO Bool
 
 /-- The read-record rows of the objects mapped after startup (`#[path, "dlopen", "c", state, dev, ino, "0",
-"<count>:<fnv>"]`, or `#[path, "mapping", "c", "unmatched", "", "", "0", ""]` for one that matched no file), after binding
-any mapped since the last load. -/
+"<count>:<fnv>"]`, or `#[path, "mapping", "c", "unmatched", "", "", "0", ""]` for one that matched no file) and of the
+loader's searches that found them (`#[path, "dlsearch", "c", state, dev, ino, "0", read]` for each place it looked at,
+or `#[name, "dlsearch", "c", "unbound", "", "", "0", ""]` for a search that cannot be bound; `Lean.ReadRecord`), after
+binding any mapped since the last load. -/
 @[extern "lean_runtime_loaded_objects"]
 opaque loadedObjects : IO (Array (Array String))
 

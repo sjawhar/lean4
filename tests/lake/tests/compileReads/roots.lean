@@ -17,8 +17,10 @@ directories with that directory's own real path: a spelling under the `sysroot` 
 of the `libDir` only (a `libDir` that is a link out of the `sysroot`) stays in the record, and so does a load by
 compile-time code or of a file the manifest does not list. A socket operation (`tcp`, `udp`) and a read of
 `LD_LIBRARY_PATH` give no key; an object the loader mapped after startup with all its bytes (a plugin's dependency) is
-keyed with a check of those bytes, and one that matched no file at its path (`mapping`) gives no key. The module's
-record carries the checks no file Lake hashes covers, and `ModuleReads.trace?` makes them.
+keyed with a check of those bytes, and one that matched no file at its path (`mapping`) gives no key; each place the
+loader's search for such an object looked at (`dlsearch`) is keyed with a check of what it saw there, and a search the
+record could not bind gives no key. The module's record carries the checks no file Lake hashes covers, and
+`ModuleReads.trace?` makes them: a library put where the search found nothing fails its check.
 -/
 open Lake System Lean
 
@@ -37,15 +39,15 @@ def verdict (dir : FilePath) (sysroot : String) (obs : Array String) (ranFrom : 
   return v.reads
 
 /-- The verdict on a record of the toolchain `sysroot` that holds the entries `es`, whose key holds the values of the
-variables `keyedEnv`. -/
+variables `keyedEnv` and the files `raw` Lake handed the compile. -/
 def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (ranFrom : Array String)
-    (keyedEnv : Std.HashSet String := {}) : IO ReadVerdict := do
+    (keyedEnv : Std.HashSet String := {}) (raw : Std.HashSet String := {}) : IO ReadVerdict := do
   let file := dir / "reads.json"
   IO.FS.writeFile file <| Json.compress <| Json.mkObj
     [("version", toJson Lean.ReadRecord.version), ("cwd", toJson dir.toString), ("sysroot", toJson sysroot),
      ("libDir", toJson s!"{sysroot}/lib/lean"), ("filtered", toJson (#[] : Array String)), ("reads", toJson es)]
   ModuleReads.ofLeanRecord file
-    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom, keyedEnv}
+    {stage := some (dir / "stage").toString, stageId := some ("", ""), ranFrom, keyedEnv, raw}
 
 #eval show IO Unit from do
   -- Each failing check is printed, so that one run shows every check that fails
@@ -164,6 +166,33 @@ def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (r
   check (!v.reads.known && v.reads.first? == some (lib, "dlopen")) "a dlopen without bytes: no key"
   let v ← verdictOf dir real #[#[lib, "mapping", "c", "unmatched", "", "", "0", ""]] ranFrom
   check (!v.reads.known && v.reads.first? == some (lib, "mapping")) "an unmatched mapping: no key"
+  -- The loader's search for a library a load pulled in (`dlsearch`): each place it looked at is keyed with a check of
+  -- what it saw there (nothing, a `glibc-hwcaps` listing, a directory, the file it took); a search the record could not
+  -- bind, and a file seen without its bytes, give no key
+  let d1 := (← IO.FS.realPath dir).toString ++ "/d1"
+  let searched := #[
+    #[s!"{d1}/libdep.so", "dlsearch", "c", "absent", "", "", "0", ""],
+    #[s!"{d1}/glibc-hwcaps", "dlsearch", "c", "list:x86-64-v2/x86-64-v3", "1", "3", "0", ""],
+    #[s!"{d1}/sub", "dlsearch", "c", "dir:4096:1.000000000:1.000000000", "1", "4", "0", ""],
+    #[lib, "dlsearch", "c", "file:5:1.000000000:1.000000000", "1", "2", "0", "5:0123456789abcdef"]]
+  let v ← verdictOf dir real searched ranFrom
+  let want : Array ReadCheck := #[{path := s!"{d1}/libdep.so", op := "dlsearch", expect := "absent"},
+    {path := s!"{d1}/glibc-hwcaps", op := "dlsearch", expect := "names:x86-64-v2/x86-64-v3"},
+    {path := s!"{d1}/sub", op := "dlsearch", expect := "kind:dir"},
+    {path := lib, op := "dlsearch", expect := "bytes:5:0123456789abcdef"}]
+  check (v.reads.known && v.checks == ReadCheck.canonical want && v.reads.checks == v.checks)
+    s!"a bound search: keyed with a check of each place, also in the record, got {repr v.reads} {repr v.checks}"
+  let v ← verdictOf dir real #[#["libdep.so", "dlsearch", "c", "unbound", "", "", "0", ""]] ranFrom
+  check (!v.reads.known && v.reads.first? == some ("libdep.so", "dlsearch")) "an unbound search: no key"
+  let v ← verdictOf dir real #[#[lib, "dlsearch", "c", "file:5:1.000000000:1.000000000", "1", "2", "0", ""]] ranFrom
+  check (!v.reads.known && v.reads.first? == some (lib, "dlsearch")) "a searched file without its bytes: no key"
+  -- A file Lake handed the compile (a dynlib it loads) found by the search: keyed with the check of its bytes, which
+  -- Lake's trace route does not make (the file is in the module's trace, or left out of it by `platformIndependent`)
+  let handed := #[lib, "dlsearch", "c", "file:5:1.000000000:1.000000000", "1", "2", "0", "5:0123456789abcdef"]
+  let v ← verdictOf dir real #[handed] ranFrom (raw := ({} : Std.HashSet String).insert lib)
+  check (v.reads.known && v.checks == #[{path := lib, op := "dlsearch", expect := "bytes:5:0123456789abcdef"}] &&
+      v.reads.checks.isEmpty)
+    s!"a handed file the search found: keyed, its check not in the record's, got {repr v.reads} {repr v.checks}"
   -- Every reuse route makes the record's checks first (`ModuleReads.trace?`): a check that holds adds nothing, one that
   -- does not adds a value no build has
   let roots : ReadRoots := {workspace := dir, toolchain := ⟨real⟩}
@@ -174,4 +203,10 @@ def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (r
   IO.FS.writeFile lib "jello"
   check (← r.trace? roots).isSome "a record whose check fails: a trace no build has"
   check (← ModuleReads.unknown.trace? roots).isSome "an unknown record: a trace no build has"
+  -- A library put where the loader's search found nothing
+  let empty : ModuleReads := {checks := #[{path := s!"{d1}/libdep.so", op := "dlsearch", expect := "absent"}]}
+  check (← empty.trace? roots).isNone "a search's place still empty: no trace"
+  IO.FS.createDirAll d1
+  IO.FS.writeFile (System.FilePath.mk d1 / "libdep.so") "planted"
+  check (← empty.trace? roots).isSome "a library put where the search found nothing: a trace no build has"
   if (← failures.get) == 0 then IO.println "ok"
