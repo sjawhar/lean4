@@ -30,18 +30,14 @@ def extraQuestions (mods : Array Name) (causes : Array (Name × ExtraUseCause ×
   let default (m : Name) : Question := { kind := .extra, names := #[m], selector := extraSelector }
   if compileWide then return closure.map default
   let mut decls : Std.HashMap Name (Array Name) := {}
-  let mut coarse : NameSet := {}
   for (m, c, d) in causes do
     if c == .declaration && !d.isAnonymous then decls := decls.alter m fun ds? => some ((ds?.getD #[]).push d)
-    else coarse := coarse.insert m
   let mut out := #[]
   for m in (mods.qsort Name.quickLt).eraseReps do
     match decls[m]? with
     | some ds =>
-      if coarse.contains m then out := out.push (default m)
-      else
-        for d in (ds.qsort Name.quickLt).eraseReps do
-          out := out.push { kind := .extra, names := #[m, d], selector := extraSelector, field := .decl }
+      for d in (ds.qsort Name.quickLt).eraseReps do
+        out := out.push { kind := .extra, names := #[m, d], selector := extraSelector, field := .decl }
     | none => out := out.push (default m)
   return out
 
