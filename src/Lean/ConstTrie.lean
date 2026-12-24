@@ -468,6 +468,7 @@ partial def findEntryAux : ImportedNode α → Array Name → Nat → Option (α
 /-- Finds the value for `n` together with the index of the first module declaring it. -/
 def findEntry? (t : ImportedConsts α) (n : Name) : Option (α × Nat) :=
   let path := prefixesOf n
+  -- usage selector: publicConst, privateConst, provider
   noteFound n (findEntryAux t.node path path.size)
 
 /--
@@ -575,6 +576,7 @@ def findRaw? (t : ImportedConsts α) (n : Name) : Option α :=
 
 @[noinline]
 public def find? (t : ImportedConsts α) (n : Name) : Option α :=
+  -- usage selector: publicConst, privateConst, provider
   noteFound n (t.findRaw? n)
 
 public def contains (t : ImportedConsts α) (n : Name) : Bool :=
@@ -583,6 +585,7 @@ public def contains (t : ImportedConsts α) (n : Name) : Bool :=
 /-- `containsResolved` in Lean, run where the compiler has no native code for `lean_imported_consts_contains`. -/
 def containsResolvedImpl (t : @& ImportedConsts α) (n : @& Name) : Bool :=
   let path := prefixesOf n
+  -- usage selector: publicConst, privateConst
   noteResolved n (findModIdxAux t.node path path.size).isSome
 
 -- borrowed, as `lean_imported_consts_contains` takes them: an owned argument would leak a reference per call
@@ -774,6 +777,7 @@ partial def foldlMAux [Monad m] (t : ImportedNode α) (f : σ → Name → α �
 
 @[noinline, nospecialize]
 public def foldlM [Monad m] (t : ImportedConsts α) (f : σ → Name → α → m σ) (init : σ) : m σ :=
+  -- usage selector: publicConst, privateConst, provider
   foldlMAux t.node f (noteFoundAll init)
 
 public def foldl (t : ImportedConsts α) (f : σ → Name → α → σ) (init : σ) : σ :=
@@ -809,6 +813,7 @@ def foldlEntriesMRaw [Monad m] (t : ImportedConsts α) (f : σ → Name → α �
 /-- Like `foldlM`, but also passing the index of the first module declaring each name. -/
 def foldlEntriesM [Monad m] (t : ImportedConsts α) (f : σ → Name → α × Nat → m σ) (init : σ) :
     m σ :=
+  -- usage selector: publicConst, privateConst, provider
   foldlEntriesMAux t.node f (noteFoundAll init)
 
 public def forM [Monad m] (t : ImportedConsts α) (f : Name → α → m PUnit) : m PUnit :=
@@ -957,12 +962,12 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.EnvExtension.getStateRaw),
   (`Lean.Environment, `Lean.EnvExtension.getStateRawUnsafe),
   (`Lean.Environment, `Lean.EnvExtension.modifyStateCore),
-  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_8),
-  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_11),
-  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_14),
-  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_impl_9),
-  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_impl_12),
-  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_impl_15),
+  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_6),
+  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_9),
+  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_12),
+  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_impl_7),
+  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_impl_10),
+  (`Lean.Environment, `Lean.EnvExtension.modifyStateCore.unsafe_impl_13),
   (`Lean.Environment, `Lean.EnvExtension.modifyStateRaw),
   (`Lean.Environment, `Lean.EnvExtension.registerUsageDescriptorNative),
   (`Lean.Environment, `Lean.registerUsageExtensionNative),
@@ -1152,18 +1157,18 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_EnvExtension_getStateRaw___boxed",
   "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore",
   "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore___boxed",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__8",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__8___boxed",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__11",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__11___boxed",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__14",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__14___boxed",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__9",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__9___boxed",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__12",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__12___boxed",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__15",
-  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__15___boxed",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__6",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__6___boxed",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__9",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__9___boxed",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__12",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__12___boxed",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__7",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__7___boxed",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__10",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__10___boxed",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__13",
+  "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateCore_unsafe__impl__13___boxed",
   "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateRaw",
   "l___private_Lean_Environment_0__Lean_EnvExtension_modifyStateRaw___boxed",
   "l___private_Lean_Environment_0__Lean_EnvironmentHeader_mk___flat__ctor",

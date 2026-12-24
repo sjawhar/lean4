@@ -10,8 +10,8 @@ These regression tests for LINUX-2693 assert rejection of unsupported reads, not
 
 open Lean
 
-def nameOf (env : Environment) (idx? : Option Nat) : Option Name :=
-  idx?.map (env.header.moduleNames[·]!)
+def nameOf (idx? : Option ModuleIdx) : Option Name :=
+  idx?.map (·.module)
 
 /-! The supported read and the value-only API. -/
 
@@ -19,8 +19,8 @@ def nameOf (env : Environment) (idx? : Option Nat) : Option Name :=
 #guard_msgs in
 #eval show CoreM _ from do
   let env ← getEnv
-  return (nameOf env (env.getModuleIdxFor? ``Nat.add),
-    nameOf env (env.toKernelEnv.getModuleIdxFor? ``Nat.add))
+  return (nameOf (env.getModuleIdxFor? ``Nat.add),
+    nameOf (env.toKernelEnv.getModuleIdxFor? ``Nat.add))
 
 /-- info: (true, true, true, true) -/
 #guard_msgs in

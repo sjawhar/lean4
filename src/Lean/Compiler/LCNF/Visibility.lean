@@ -80,16 +80,16 @@ where go (isMeta isPublic : Bool) (decl : Decl pu) : StateT NameSet CompilerM Un
       if isMeta && isPublic then
         if let some modIdx := env.getModuleIdxFor? ref then
           if isMarkedMeta env ref then
-            if env.header.modules[modIdx]?.any (!·.isExported) then
+            if !(env.header.importOf modIdx).isExported then
               throwError "Invalid public `meta` definition `{.ofConstName origDecl.name}`, \
                 `{.ofConstName ref}` is not accessible here; consider adding \
-                `public import {env.header.moduleNames[modIdx]!}`"
+                `public import {modIdx.module}`"
           else
             -- TODO: does not account for `public import` + `meta import`, which is not the same
-            if env.header.modules[modIdx]?.any (!·.isExported) then
+            if !(env.header.importOf modIdx).isExported then
               throwError "Invalid public `meta` definition `{.ofConstName origDecl.name}`, \
                 `{.ofConstName ref}` is not accessible here; consider adding \
-                `public meta import {env.header.moduleNames[modIdx]!}`"
+                `public meta import {modIdx.module}`"
       let relaxedCheck := compiler.relaxedMetaCheck.get (← getOptions) && !env.isImportedConst ref
       let irPhases := getIRPhases env ref
       if !relaxedCheck && irPhases == .runtime && isMeta then
@@ -98,7 +98,7 @@ where go (isMeta isPublic : Bool) (decl : Decl pu) : StateT NameSet CompilerM Un
           -- visibility is only clear at the end of the file.
           throwError "Invalid `meta` definition `{.ofConstName origDecl.name}`, \
         `{.ofConstName ref}` is not accessible here; consider adding \
-        `public meta import {env.header.moduleNames[modIdx]!}`"
+        `public meta import {modIdx.module}`"
         else
           throwError "Invalid `meta` definition `{.ofConstName origDecl.name}`, \
         `{.ofConstName ref}` not marked `meta`"
@@ -107,7 +107,7 @@ where go (isMeta isPublic : Bool) (decl : Decl pu) : StateT NameSet CompilerM Un
           if !isMarkedMeta env ref then
             throwError "Invalid definition `{.ofConstName origDecl.name}`, may not access \
               declaration `{.ofConstName ref}` imported as `meta`; consider adding \
-              `import {env.header.moduleNames[modIdx]!}`"
+              `import {modIdx.module}`"
         throwError "Invalid definition `{.ofConstName origDecl.name}`, may not access \
           declaration `{.ofConstName ref}` marked as `meta`"
 
@@ -148,10 +148,10 @@ where go (origDecl decl : Decl .pure) : StateT NameSet CompilerM Unit := do
         if isPrivateName localDecl.name && (← localDecl.isTemplateLike) then
           go origDecl localDecl
       else if let some modIdx := (← getEnv).getModuleIdxFor? ref then
-        if (← getEnv).header.modules[modIdx]?.any (!·.isExported) then
+        if !((← getEnv).header.importOf modIdx).isExported then
           if !(← compiler.inLeanIR.getM) then
             throwError "Cannot compile inline/specializing declaration `{.ofConstName origDecl.name}` as \
-              it uses `{.ofConstName ref}` of module `{(← getEnv).header.moduleNames[modIdx]!}` \
+              it uses `{.ofConstName ref}` of module `{modIdx.module}` \
               which must be imported publicly. This limitation may be lifted in the future."
         else
           -- record as public meta use

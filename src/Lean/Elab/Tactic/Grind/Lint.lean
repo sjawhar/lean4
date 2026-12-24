@@ -169,8 +169,7 @@ def getTheorems (prefixes? : Option (Array Name)) (inModule : Bool) : CoreM (Lis
     let some prefixes := prefixes? | return some declName
     if inModule then
       let some modIdx := env.getModuleIdxFor? declName | return none
-      let modName := env.header.moduleNames[modIdx]!
-      if prefixes.any fun pre => pre.isPrefixOf modName then
+      if prefixes.any fun pre => pre.isPrefixOf modIdx.module then
         return some declName
       else
         return none
