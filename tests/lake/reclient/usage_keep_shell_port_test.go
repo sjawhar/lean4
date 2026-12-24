@@ -1437,6 +1437,18 @@ func usagePortCheckSharedInputRetries(t *testing.T, dir, target string, want map
 	}
 }
 
+// Every file of the module's output stem (outputs, hashes, usage records, trace) with its bytes.
+func usagePortModuleFiles(t *testing.T, stem string) map[string][]byte {
+	t.Helper()
+	files, err := filepath.Glob(stem + ".*")
+	integrityOK(t, err)
+	got := make(map[string][]byte, len(files))
+	for _, file := range files {
+		got[file] = integrityRead(t, file)
+	}
+	return got
+}
+
 type usagePortLostInputs struct {
 	byPath   map[string]string
 	writes   map[digest.Digest]int64
@@ -1671,6 +1683,15 @@ func TestServiceUsageKeepUsesItsCapturedSharedDependency(t *testing.T) {
 				}
 				nativeRouteWrite(t, filepath.Join(first, "P/M.lean"), proof+"\n/- held recovery -/\n", 0644)
 			}
+			var seedFiles map[string][]byte
+			if arm == "staged-digest-mismatch" {
+				seedFiles = usagePortModuleFiles(t, stem)
+				for _, ext := range []string{"olean", "usepack", "trace"} {
+					if _, ok := seedFiles[stem+"."+ext]; !ok {
+						t.Fatalf("seed build left no %s.%s to compare", stem, ext)
+					}
+				}
+			}
 			before := len(calls())
 			logfile := filepath.Join(t.TempDir(), "lake.jsonl")
 			out, err := c.run(t, first, true, append(slices.Clone(flags), "LAKE_REMOTE_EXEC_LOG="+logfile), "build", "-v", "+P.M")
@@ -1678,7 +1699,9 @@ func TestServiceUsageKeepUsesItsCapturedSharedDependency(t *testing.T) {
 			reported := maps.Clone(lost.reported)
 			eviction = nil
 			mu.Unlock()
-			// A staging exception can end the job before it publishes a service row.
+			// A staging exception ends the job before it publishes a service row. As stock r25.6 does after a
+			// request error (src/lake/Lake/Build/Module.lean:4296-4314 at 0fd72ffa), Lake keeps the module's earlier
+			// outputs, usage records and trace; the failed attempt must publish nothing.
 			if arm == "staged-digest-mismatch" {
 				nativeRouteExit(t, out, err, 1)
 				integrityStat(t, marker)
@@ -1687,8 +1710,8 @@ func TestServiceUsageKeepUsesItsCapturedSharedDependency(t *testing.T) {
 					!strings.Contains(out, "staged input lib/shared/D.olean does not match "+beforeD) {
 					t.Fatalf("corrupted pin must fail expectedDigest before rewrapper or Execute:\n%s", out)
 				}
-				for _, ext := range []string{"olean", "usage", "resolved", "usekey", "usepack"} {
-					integrityAbsent(t, stem+"."+ext)
+				if after := usagePortModuleFiles(t, stem); !maps.EqualFunc(seedFiles, after, bytes.Equal) {
+					t.Fatalf("the failed attempt changed P.M's outputs: seed %v, after %v", slices.Sorted(maps.Keys(seedFiles)), slices.Sorted(maps.Keys(after)))
 				}
 				return
 			}
