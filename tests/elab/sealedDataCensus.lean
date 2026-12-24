@@ -280,6 +280,8 @@ def allowed : List (Name × String) := [
   (`plantedClaimsRecord, "records noteModuleList (check 8's planted false claim: it records nothing)"),
   (`Lean.EnvironmentHeader.moduleData, "records noteUsageHeaders and noteFoundAll, Environment.lean:237-238"),
   (`Lean.EnvironmentHeader.importsOf, "records noteUsageHeaders for the one module it reads, Environment.lean:334-337"),
+  (`Lean.EnvironmentHeader.constNamesOf, "records noteUsageHeaders for the one module it reads, \
+    Environment.lean:342-345"),
   (`Lean.ModuleData.entries, "records noteModuleEntries, Environment.lean:169-170"),
   (`Lean.Environment.allImportedConsts, "records noteFoundAll, Environment.lean:338-339"),
   (`Lean.Environment.const2ModIdx, "records noteAllResolved, Environment.lean:1141-1144"),

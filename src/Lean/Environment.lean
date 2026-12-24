@@ -336,6 +336,14 @@ def EnvironmentHeader.importsOf (self : EnvironmentHeader) (idx : ModuleIdx) : A
   -- usage selector: loaded
   noteUsageHeaders #[idx.module] (self.moduleDataSealed.get[idx.idx]!).imports
 
+/-- The names of the constants module `idx` declares, in its order. A read records a `header` question for that module
+(`noteUsageHeaders`), whose answer covers its constant names: the header digest hashes the module's private-level
+constant names in this order, of which the names at a lower level are the exported subset sorted by name. -/
+def EnvironmentHeader.constNamesOf (self : EnvironmentHeader) (idx : ModuleIdx) : Array Name :=
+  -- usage precision: exact
+  -- usage selector: loaded
+  noteUsageHeaders #[idx.module] (self.moduleDataSealed.get[idx.idx]!).constNames
+
 /-- Whether some module whose name has the prefix `pfx` (`Name.isPrefixOf`) has IR for the runtime phase
 (`irPhases != .comptime`). Records the `anyRuntimeIR` question about the modules under `pfx`
 (`noteModulesUnderAnyRuntimeIR`), so that modules under other prefixes joining or leaving change nothing. -/
