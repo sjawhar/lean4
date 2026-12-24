@@ -212,10 +212,10 @@ def found (c : Case) : Found Nat Nat where
   closing? := some c.closing
   checked? := c.checked?
 
-/-- The name, through the same `stack` argument that the store's checks pass. -/
+/-- The name, through the same `stack` and fallback arguments that the store's checks pass. -/
 def named (c : Case) : List Nat := Id.run do
   let (stack, _) ← joinStack c.readers c.join c.fallback
-  cycleKeys c.readers c.join stack c.found c.closing
+  cycleKeys c.readers c.join stack c.found c.closing c.fallback
 
 def liveKey (c : Case) (k : Nat) : Bool :=
   k == c.reserved || (c.keys.contains k && !c.finished.contains k) || (c.fallback && c.own? == some k)
