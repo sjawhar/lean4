@@ -633,9 +633,9 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     | .ok m =>
       let mut rows := #[]
       for mod in outsideMods do
-        let parts := toolchainPartExts.filterMap fun ext => (m.exact? (toolchainPartPath mod ext)).map (ext, ·)
-        if parts.isEmpty then io := io.push s!"not in the toolchain manifest: {mod}"
-        else rows := rows.push (mod, parts)
+        match outsideRow? m.exact? mod with
+        | some row => rows := rows.push row
+        | none => io := io.push s!"not in the toolchain manifest: {mod}"
       outside? := Answer.outside rows
     | .error e => io := io.push s!"no toolchain manifest: {e}"
   let mut table : Array (Question × Digest) := #[]
