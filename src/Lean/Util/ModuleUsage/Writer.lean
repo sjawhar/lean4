@@ -616,7 +616,6 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         if keys.isEmpty then none else some (i, keys)
     else #[]
   let mut io := asked.io
-  if env.header.isModule then io := io.push "module views of the compile's own scope"
   -- the toolchain modules outside the compiler's identity, whose exact bytes every answer then mixes (C1 R2)
   let outsideMods := env.header.moduleNamesRaw.filter fun m => inputs.toolchainModules.contains m && !isCompilerModule m
   let mut outside? : Option Digest := none
