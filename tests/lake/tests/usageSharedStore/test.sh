@@ -330,6 +330,10 @@ dir_store=$work/buck-dir/usage/v1
 d_entry=$( (cd "$bw" && env LAKE_CACHE_DIR="$work/buck7.cache" "$LAKE" cache usage-record --compile COMPILE.json \
   --outputs out --writer buck --store "$dir_store") 2> "$work/buck7.err") ||
   fail "usage-record --store DIR beside a broken lakefile: $(cat "$work/buck7.err")"
+# A store a command is handed keeps nothing without a control that names its identity (I5: the gate's store directory
+# holds the control CI read); give it one.
+(cd "$bw" && env LAKE_CACHE_DIR="$work/buck8.cache" "$LAKE" usage control init --store "$dir_store") \
+  > "$work/buck8-init.out" 2>&1 || fail "init of $dir_store: $(cat "$work/buck8-init.out")"
 (cd "$bw" && env LAKE_CACHE_DIR="$work/buck8.cache" "$LAKE" decide --compile COMPILE.json --store "$dir_store" \
   --out "$work/buck8.dec") > "$work/buck8.out" 2>&1 ||
   fail "lake decide --store DIR beside a broken lakefile: $(cat "$work/buck8.out")"

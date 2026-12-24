@@ -384,7 +384,9 @@ public def SharedStore.record (s : SharedStore) (entry : Entry) (blobs : Array (
 /--
 A store: its local root (`…/usage/v1`), the workspace root that its entries' file checks name files under (`ws:`
 paths, `Lake.ReadCheck`), the build's memo, and its shared backend, if any. `sharedError?` says why the shared backend
-that the configuration names could not be set up: every decision then compiles, with that reason.
+that the configuration names could not be set up: every decision then compiles, with that reason. `createsControl`:
+the store is a workspace's own local store, whose `ctl/cutoff` Lake creates on first use (`Store.readControl`); a
+store a command is handed (`--store DIR`, a Buck action's) gets none that way, so without one it keeps nothing.
 -/
 public structure Store where
   root : FilePath
@@ -392,16 +394,18 @@ public structure Store where
   memo : Memo
   shared? : Option SharedStore := none
   sharedError? : Option String := none
+  createsControl : Bool := false
 
 public def Store.ofDir (root workspace : FilePath) (shared? : Option SharedStore := none)
-    (sharedError? : Option String := none) : BaseIO Store :=
-  return {root, workspace, memo := ← Memo.new, shared?, sharedError?}
+    (sharedError? : Option String := none) (createsControl := false) : BaseIO Store :=
+  return {root, workspace, memo := ← Memo.new, shared?, sharedError?, createsControl}
 
 /-- The local backend in the cache root `cache` (`Lake.usageStoreCache`: the one every toolchain shares), for the
-workspace at `workspace`, read through to `shared?`. -/
+workspace at `workspace`, read through to `shared?`: the workspace's own store, whose control Lake creates on first
+use. -/
 public def Store.local (cache : Cache) (workspace : FilePath) (shared? : Option SharedStore := none)
     (sharedError? : Option String := none) : BaseIO Store :=
-  Store.ofDir (cache.dir / "usage" / "v1") workspace shared? sharedError?
+  Store.ofDir (cache.dir / "usage" / "v1") workspace shared? sharedError? (createsControl := true)
 
 /--
 What a command (`lake decide`, `lake cache usage-*`) selects its store with (`StoreSelection.withStore`): Lake's
@@ -431,7 +435,7 @@ public def StoreSelection.withStore (sel : StoreSelection) (arg? : Option String
     | none, some cfg => IO.ofExcept (sharedStore? sel.env cfg none sel.offline)
     | none, none => pure none
   if let some root := sel.localRoot? <|> sel.env.lakeCache?.map (·.dir / "usage" / "v1") then
-    return ← f (← Store.ofDir root workspace shared?)
+    return ← f (← Store.ofDir root workspace shared? (createsControl := true))
   if shared?.isSome then
     return ← IO.FS.withTempDir fun dir => do f (← Store.ofDir (dir / "usage" / "v1") workspace shared?)
   throw <| IO.userError
@@ -602,9 +606,10 @@ public def Store.createLocalControl (s : Store) (c : Control) : IO Bool := do
     discard <| (removeFileIfExists tmp).toBaseIO
 
 /--
-The control as the store reads it now: the shared backend's when the store has one, else the local file. A local
-store with none gets one on this first use, enabled at generation 0 with a fresh identity (`createLocalControl`); a
-writer that created one first wins, and its identity is the one read.
+The control as the store reads it now: the shared backend's when the store has one, else the local file. A
+workspace's own local store with none (`createsControl`) gets one on this first use, enabled at generation 0 with a
+fresh identity (`createLocalControl`); a writer that created one first wins, and its identity is the one read. Any
+other store with none reads as `{}`, which names no store identity, so it keeps nothing.
 -/
 def Store.readControl (s : Store) : IO (Except String Control) := do
   if let some e := s.sharedError? then return .error e
@@ -617,6 +622,7 @@ def Store.readControl (s : Store) : IO (Except String Control) := do
     | .ok text => return some text
   let text? ← match ← (do
       if let some text ← read then return some text
+      unless s.createsControl do return some (canonicalJson ({} : Control).toJson)
       let c : Control := {store := some (← freshStoreId)}
       if ← s.createLocalControl c then return some (canonicalJson c.toJson)
       read).toBaseIO with

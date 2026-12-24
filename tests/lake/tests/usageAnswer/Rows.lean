@@ -155,7 +155,7 @@ def runRow (r : Row) : IO (Option String) := IO.FS.withTempDir fun dir => do
   discard <| store0.write entry
   let (arts1, d1) ← writeRecords dir r.after
   let spec1 := specOf dir r arts1 d1
-  let (v, _) ← decide spec1 (← Store.ofDir (dir / "store") dir)
+  let (v, _) ← decide spec1 (← Store.ofDir (dir / "store") dir (createsControl := true))
   let got := ruleOf v
   let failingOk := match r.failing?, v with
     | some q, .compile reason => reason.question? == some q

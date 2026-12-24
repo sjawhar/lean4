@@ -47,7 +47,8 @@ def mkWorld (dir : FilePath) (edit : Contrib → Contrib := id) (imports : Array
   let c := edit {module := `A, isModule := false, isPrelude := true, imports := #[], outputs := #[("olean", sha256 olean)]}
   let bytes := (c.withViews #[.plain]).encode
   IO.FS.writeBinFile (dir / "A.qcontrib") bytes
-  return {dir, spec := specOf dir (sha256Bytes bytes) imports, store := ← Store.ofDir (dir / "store") dir}
+  return {dir, spec := specOf dir (sha256Bytes bytes) imports,
+    store := ← Store.ofDir (dir / "store") dir (createsControl := true)}
 
 /-- The trace of `w`'s compile, with no question. -/
 def World.trace (w : World) : Trace := {
@@ -143,7 +144,8 @@ def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : 
     let (files, covered) ← w.corpus
     for f in covered do
       if ← f.pathExists then IO.FS.removeFile f
-    let (v', _) ← decide w.spec (← Store.ofDir w.store.root w.store.workspace) (files := files) (plant := plant)
+    let (v', _) ← decide w.spec (← Store.ofDir w.store.root w.store.workspace (createsControl := true)) (files := files)
+      (plant := plant)
     check failures (sameVerdict v v') s!"{what}: through a corpus, {ruleOf v}, got {ruleOf v'}"
 
 def main : IO UInt32 := do
