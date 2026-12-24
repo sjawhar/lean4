@@ -53,7 +53,9 @@ def questions : Array (Question × Digest) :=
     ({ kind := .modules }, dg 23),
     ({ kind := .moduleIdx, names := #[`Demo.Foo] }, dg 24),
     ({ kind := .moduleOrder, names := ordered `Demo.A `Demo.B }, dg 25),
-    ({ kind := .toolchainInfo }, dg 26)]
+    ({ kind := .toolchainInfo }, dg 26),
+    ({ kind := .modulesUnder, names := #[`Lean], field := .anyRuntimeIR }, Answer.ofBool true),
+    ({ kind := .modulesUnder, names := #[`Lean], field := .list }, dg 28)]
   qs.qsort (compare ·.1 ·.1 == .lt)
 
 def idOf (q : Question) : Nat := (questions.findIdx? (·.1 == q)).getD 999
@@ -115,15 +117,15 @@ def contrib : Contrib := Contrib.withModuleDigest {
       { level := .exported, name := `Demo.N.x, kinds := 3, semantic := dg 4, exact := dg 5, sig := dg 6 }] ++
     #[{ level := .private, name := `Demo.N.secret, kinds := 1, semantic := dg 7, exact := dg 8, value := dg 9 }],
   namespaces := #[(.exported, `Demo, .public), (.private, `Demo.N, .private)],
-  entries := #[(`Lean.docStringExt, `Demo.helper, dg 10)],
-  scopedEntries := #[(`Lean.Meta.simpExtension, `Demo, dg 11)],
-  modEntries := #[(`Lean.Meta.instanceExtension, dg 12)],
+  entries := #[(.exported, `Lean.docStringExt, `Demo.helper, dg 10), (.private, `Lean.docStringExt, `Demo.helper, dg 22)],
+  scopedEntries := #[(.exported, `Lean.Meta.simpExtension, `Demo, dg 11)],
+  modEntries := #[(.exported, `Lean.Meta.instanceExtension, dg 12)],
   index := #[(`Lean.Meta.simpExtension, #[0, 1, 42], dg 13)],
-  instances := #[(`Inhabited, dg 14)],
+  instances := #[(.exported, `Inhabited, dg 14)],
   code := #[(`Demo.helper, dg 15)],
   spec := #[(#[1, 2], dg 16)],
-  whole := #[(`Lean.Meta.simpExtension, dg 17)],
-  tables := some (dg 18), header := dg 19,
+  whole := #[(.exported, `Lean.Meta.simpExtension, dg 17)],
+  tables := some (dg 18), header := #[(.exported, dg 19), (.private, dg 23)],
   byCommand := #[
     { idx := 0, rows := #[{ sec := .consts, names := #[`Demo.helper], words := #[1, 1], value := some (dg 20) }] },
     { idx := 2, rows := #[
@@ -167,18 +169,21 @@ def zeros (n : Nat) : ByteArray := Id.run do
   let b := zeros (maxRecordSize + 1)
   IO.println s!"over 256 MiB ({b.size} bytes): trace {refusal (Trace.decode? b)}, contribution {refusal (Contrib.decode? b)}"
 
-/-- Calls each recorder of C1 rows 19 to 23 once; their results are printed, so no call is dead code. -/
+/-- Calls each recorder of C1 rows 19 to 24 once; their results are printed, so no call is dead code. -/
 def noteAll : IO Unit :=
   IO.println s!"{noteModuleMember `Demo.X (1 : Nat)} {noteModuleList (2 : Nat)} {noteModuleIdx `Demo.Y (3 : Nat)} \
-    {noteModuleOrder `Demo.B `Demo.A (4 : Nat)} {noteToolchainInfo (5 : Nat)}"
+    {noteModuleOrder `Demo.B `Demo.A (4 : Nat)} {noteToolchainInfo (5 : Nat)} {noteModulesUnderAnyRuntimeIR `Lean (6 : Nat)}"
 
-def recorded : IO String :=
-  return s!"members {← usageReadModuleMembers}, list {← usageModuleListRead}, idxs {← usageReadModuleIdxs}, \
-    orders {← usageReadModuleOrders}, toolchainInfo {← usageToolchainInfoRead}"
+/-- The reads of those recorders (kinds 12 to 17) attributed to commands 5 and 6, as recorded. -/
+def recorded : IO String := do
+  let rows := (← attributedReads).filter fun r => r.kind ≥ 12 && (r.cmd == 5 || r.cmd == 6)
+  return ", ".intercalate (rows.map fun r => s!"{r.cmd}/{r.kind} {r.a} {r.b}").toList
 
 #eval show IO Unit from do
-  noteAll
-  IO.println s!"reads off: {← recorded}"
+  withUsageCommand 5 noteAll
+  IO.println s!"reads off: [{← recorded}]"
   enableUsageReads
-  noteAll
-  IO.println s!"reads on: {← recorded}"
+  withUsageCommand 5 (noteAll *> noteAll)
+  withUsageCommand 6 noteAll
+  IO.println s!"reads on, twice in command 5 and once in 6: [{← recorded}]"
+  IO.println s!"command after: {← usageCommand}"

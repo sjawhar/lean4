@@ -16,6 +16,7 @@ public import Lean.Language.Lean.Types
 public import Lean.Language.Lean.PosShift
 public import Lean.Language.Lean.Util
 public import Lean.Elab.Import
+import Lean.Util.UsedByChecks
 
 public section
 
@@ -627,7 +628,7 @@ where
       let startTime := (← IO.monoNanosNow).toFloat / 1000000000
       let mut opts := setup.opts
       -- allows `headerEnv` to be leaked, which would live until the end of the process anyway
-      let (headerEnv, msgLog) ← Elab.processHeaderCore (leakEnv := true)
+      let (headerEnv, msgLog) ← withUsageCommand 1 <| Elab.processHeaderCore (leakEnv := true)
         stx.startPos setup.imports setup.isModule setup.opts .empty ctx.toInputContext
         setup.trustLevel setup.plugins setup.mainModuleName setup.package? setup.importArts
         (headerStx? := stx) (origHeaderStx? := origStx)
@@ -1016,7 +1017,8 @@ where
       Elab.Command.elabCommandTopLevel stx
       if Parser.isTerminalCommand stx then
         Elab.Command.runModuleLintersAsync revCmds.reverse.toArray
-    let (output, _) ←
+    -- the reads the command makes are the command's, at its index among the module's commands (`usageCommand`)
+    let (output, _) ← withUsageCommand (revCmds.length.toUInt64 + 2) <|
       IO.FS.withIsolatedStreams (isolateStderr := Core.stderrAsMessages.get scope.opts) do
         EIO.toBaseIO do
           withLoggingExceptions act cmdCtx cmdStateRef

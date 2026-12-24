@@ -11,6 +11,7 @@ public import Lean.Elab.Binders
 public import Lean.Elab.Command.Scope
 public import Lean.Elab.SetOption
 import Lean.Elab.DeprecatedSyntax
+import Lean.Util.UsedByChecks
 public import Lean.Linter.PersistentLintLog
 public meta import Lean.Parser.Command
 
@@ -493,7 +494,8 @@ def wrapAsync {α β : Type} (act : α → CommandElabM β) (cancelTk? : Option 
   setDeclNGen parentDeclNGen
   let st ← get
   let st := { st with auxDeclNGen := childDeclNGen, ngen := childNGen }
-  return (act · |>.run ctx |>.run' st)
+  let cmd ← usageCommand
+  return fun a => withUsageCommand cmd (act a |>.run ctx |>.run' st)
 
 open Language in
 @[inherit_doc Core.wrapAsyncAsSnapshot]

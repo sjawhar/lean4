@@ -1,0 +1,67 @@
+import Lean.Util.ModuleUsage.Trace
+/-! Per-command attribution in the `.qtrace` record (task 1.2 of the question-traces plan): `lean --qtrace` on a
+module whose commands each read a different name of an imported module lists each name's questions under the command
+that read it, including a theorem whose proof elaborates asynchronously (`Elab.async`, on for a compile) and the read
+that a linter registered by the imported module makes in each command's asynchronous linter task, and no question
+without a command. A local declaration's docstring read by one command, replaced by a later command
+(`addDocStringCore`) and read again shows two different local answers, under the two reading commands. -/
+open Lean ModuleUsage
+
+def libSrc : String := "import Lean
+open Lean Elab Command
+def A.one : Nat := 1
+def A.two : Nat := 2
+theorem A.three : A.one + A.two = 3 := rfl
+def A.four : Nat := 4
+initialize addLinter { name := `A.readsFour, run := fun _ => discard <| getConstInfo ``A.four }
+"
+
+def mainSrc : String := "import Lean
+import A
+open Lean Elab Command
+def b1 : Nat := A.one
+def b2 : Nat := A.two
+theorem b3 : A.one + A.two = 3 := by exact A.three
+/-- first -/ def loc : Nat := 0
+run_cmd do logInfo m!\"{(← findDocString? (← getEnv) ``loc).getD \"\"}\"
+run_cmd addDocStringCore ``loc \"second\"
+run_cmd do logInfo m!\"{(← findDocString? (← getEnv) ``loc).getD \"\"}\"
+"
+
+def require (ok : Bool) (msg : String) : IO Unit := unless ok do throw (IO.userError msg)
+
+def compile (dir : System.FilePath) (mod : String) (extra : Array String) : IO Unit := do
+  let inherited := (← IO.getEnv "LEAN_PATH").getD ""
+  let path := System.SearchPath.toString ([dir] ++ System.SearchPath.parse inherited)
+  let out ← IO.Process.output {
+    cmd := "lean", cwd := dir, env := #[("LEAN_PATH", some path)]
+    args := #[s!"--root={dir}", "-o", s!"{mod}.olean"] ++ extra ++ #[s!"{mod}.lean"] }
+  require (out.exitCode == 0) s!"lean {mod} failed ({out.exitCode}):\n{out.stdout}\n{out.stderr}"
+
+/-- Whether `q` names a declaration of `A` or the local `loc`: the reads the commands above make on purpose. -/
+def ofInterest (q : Question) : Bool :=
+  q.names.any fun n => n.getRoot == `A || n == `loc
+
+#eval show IO Unit from IO.FS.withTempDir fun dir => do
+  IO.FS.writeFile (dir / "A.lean") libSrc
+  compile dir "A" #[]
+  IO.FS.writeFile (dir / "B.lean") mainSrc
+  compile dir "B" #["--qtrace=B.qtrace", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}"]
+  let t ← IO.ofExcept <| Trace.decode? (← IO.FS.readBinFile (dir / "B.qtrace"))
+  let src := mainSrc.toUTF8
+  -- each distinct local answer of a question of interest, numbered in order of first appearance
+  let mut locals : Array Digest := #[]
+  for c in t.commands do
+    let line := (String.fromUTF8! (src.extract c.startPos c.stopPos)).splitOn "\n" |>.head!
+    IO.println s!"command {c.idx}: {line}"
+    for i in c.questions do
+      let (q, _) := t.questions[i]!
+      unless ofInterest q do continue
+      let mut row := s!"  {q}"
+      if let some (_, d) := c.localAnswers.find? (·.1 == i) then
+        unless locals.contains d do locals := locals.push d
+        row := row ++ s!" (local answer L{locals.idxOf d + 1})"
+      IO.println row
+  IO.println s!"unattributed questions: {t.unattributed.size}"
+  for i in t.unattributed[:5] do
+    IO.println s!"  {t.questions[i]!.1}"
