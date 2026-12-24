@@ -407,6 +407,13 @@ def attributedReads : BaseIO (Array AttributedRead) := do
   if Internal.isStage0 () then return #[]
   return (← attributedReadsNative).map fun (cmd, kind, a, b) => { cmd, kind, a, b }
 
+@[extern "lean_usage_command_times"]
+private opaque usageCommandTimesNative : BaseIO (Array (UInt64 × UInt64 × UInt64))
+/-- Per command (`usageCommand`'s value) that any thread worked under: the thread CPU nanoseconds and the heartbeats its
+threads spent while it was theirs, in order of command; for measurement only (`.qtimes`). -/
+def usageCommandTimes : BaseIO (Array (UInt64 × UInt64 × UInt64)) :=
+  if Internal.isStage0 () then pure #[] else usageCommandTimesNative
+
 /-- See `recordCompilerCode`. -/
 private builtin_initialize compilerCodeRef : IO.Ref Bool ← IO.mkRef false
 

@@ -1,12 +1,16 @@
 import Lean.Util.ModuleUsage.Contrib
 import Lean.Util.UsedByChecks
 /-! The `.qtrace` and `.qcontrib` records, version 1 (C2 of `doc/dev/usage-trace.md`): a trace with three commands
-and one question of each kind (all four `const` fields) and a contribution record with every section round-trip
-byte for byte, and their bytes are the golden hex of `usageTraceCodec.lean.out.expected`. `decode?` refuses wrong
-magic, version 2, a table out of order, a row twice, trailing bytes, a wrong question count, a wrong question-table
-digest (for a contribution record, a `moduleDigest` that is not its sections'), and a record over 256 MiB; a record
-of exactly 256 MiB is refused for its bytes, not its size. `version?` reads the version alone. The recorders of C1
-rows 19 to 23 record nothing before imported-read recording is on, and what they are given after. -/
+and one question of each kind (all four `const` fields, each through its kind's default selector, and one `const`
+question through another, R6) and a `module` file's contribution record with three views and every section
+round-trip byte for byte, and their bytes are the golden hex of `usageTraceCodec.lean.out.expected`. A key one view
+lacks gives no item through it (no view stands in for another), and the `inits` item combines the loaded view's rows
+with the IR view's as the initializer runner reads them. `decode?` refuses wrong magic, version 2, a table out of
+order, a row twice, sealed readers out of order or twice, trailing bytes, a wrong question count, a wrong
+question-table digest (for a contribution record, a view's `moduleDigest` that is not its rows' digest, and a row of a
+view it does not list), and a record over 256 MiB; a record of exactly 256 MiB is refused for its bytes, not its size.
+`version?` reads the version alone. The recorders of C1 rows 19 to 24 record nothing before imported-read recording is
+on, and what they are given after, attributed to the command that read. -/
 open Lean ModuleUsage
 
 def hex (b : ByteArray) : String :=
@@ -25,9 +29,14 @@ def b32 (k : UInt8) : ByteArray := ⟨Array.replicate 32 k⟩
 
 def ordered (a b : Name) : Array Name := if Name.quickLt a b then #[a, b] else #[b, a]
 
-/-- One question of each kind, all four fields of `const`, in canonical order. -/
+/-- `q` through its kind's default selector (R6). -/
+def dflt (q : Question) : Question := { q with selector := q.kind.defaultSelector }
+
+/-- One question of each kind through its default selector, all four fields of `const`, and one `const` question
+through another selector, in canonical order. -/
 def questions : Array (Question × Digest) :=
   let qs : Array (Question × Digest) := #[
+    ({ kind := .const, names := #[`Nat.add], selector := .publicConst, field := .exact }, dg 29),
     ({ kind := .const, names := #[`Nat.add], field := .semantic }, dg 1),
     ({ kind := .const, names := #[`Nat.add], field := .exact }, dg 2),
     ({ kind := .const, names := #[`Nat.add], field := .value }, dg 3),
@@ -56,9 +65,9 @@ def questions : Array (Question × Digest) :=
     ({ kind := .toolchainInfo }, dg 26),
     ({ kind := .modulesUnder, names := #[`Lean], field := .anyRuntimeIR }, Answer.ofBool true),
     ({ kind := .modulesUnder, names := #[`Lean], field := .list }, dg 28)]
-  qs.qsort (compare ·.1 ·.1 == .lt)
+  (qs.map fun (q, d) => (if q.selector == .closure then dflt q else q, d)).qsort (compare ·.1 ·.1 == .lt)
 
-def idOf (q : Question) : Nat := (questions.findIdx? (·.1 == q)).getD 999
+def idOf (q : Question) : Nat := (questions.findIdx? (·.1 == dflt q)).getD 999
 
 def cmd (i : Nat) (asked : Array Question) (locals : Array (Question × Digest)) : CommandInfo :=
   { idx := i, syntaxDigest := dg (100 + i), startState := dg (200 + i), endState := dg (300 + i),
@@ -72,6 +81,7 @@ def trace : Trace := {
   module := `Demo.C, identity := b32 0x11, githash := "0123456789abcdef0123456789abcdef01234567",
   runtimeDigest := some (b32 0x22),
   flags := #[(.sealed, "refusedDescriptor.Lean.docStringExt"), (.io, "noskip:compilerCode")],
+  sealedReaders := #[`refusedDescriptor.Lean.docStringExt, `Lean.Environment.foo].qsort Name.quickLt,
   questions := questions,
   commands := #[
     cmd 0 #[{ kind := .resolve, names := #[`Demo.helper] }, { kind := .ns, names := #[`Demo] }] #[],
@@ -104,33 +114,43 @@ def refusal {α : Type} : Except String α → String
   IO.println s!"question count + 1: {refusal (Trace.decode? (b.set! 5 (b[5]! + 1)))}"
   IO.println s!"question count - 1: {refusal (Trace.decode? (b.set! 5 (b[5]! - 1)))}"
   IO.println s!"table digest: {refusal (Trace.decode? (b.set! 6 (b[6]! ^^^ 1)))}"
+  let readersTwice : Trace := { trace with sealedReaders := trace.sealedReaders ++ trace.sealedReaders }
+  IO.println s!"sealed readers twice: {refusal (Trace.decode? readersTwice.encode)}"
 
 def sortedBy {α : Type} (key : α → Name) (xs : Array α) : Array α := xs.qsort fun a b => Name.quickLt (key a) (key b)
 
-def contrib : Contrib := Contrib.withModuleDigest {
+/-- A `module` file's record with its three views, one row of every section, an `ir` view with its IR rows, and a
+key one view lacks (`Demo.N.secret` is in the private view only). -/
+def contrib : Contrib := Contrib.withViews (vs := #[.exported, .private, .ir]) {
   module := `Demo.N, isModule := true, isPrelude := false,
   imports := #[{ module := `Init }, { module := `Demo.A, importAll := true, isExported := false, isMeta := true }],
   outputs := #[("ir", b32 1), ("ir.sig", b32 2), ("olean", b32 3), ("olean.private", b32 4), ("olean.server", b32 5)],
-  sealedInternals := true,
+  sealedRead := true, sealedInternals := true,
+  sealedReaders := #[`takeApart.Lean.Foo, `extern.lean_foo].qsort Name.quickLt,
   consts := sortedBy (·.name) #[
-      { level := .exported, name := `Demo.helper, kinds := 1, semantic := dg 1, exact := dg 2, value := dg 3 },
-      { level := .exported, name := `Demo.N.x, kinds := 3, semantic := dg 4, exact := dg 5, sig := dg 6 }] ++
-    #[{ level := .private, name := `Demo.N.secret, kinds := 1, semantic := dg 7, exact := dg 8, value := dg 9 }],
-  namespaces := #[(.exported, `Demo, .public), (.private, `Demo.N, .private)],
+      { view := .exported, name := `Demo.helper, kinds := 1, semantic := dg 1, exact := dg 2, value := dg 3 },
+      { view := .exported, name := `Demo.N.x, kinds := 3, semantic := dg 4, exact := dg 5, sig := dg 6 }] ++
+    sortedBy (·.name) #[
+      { view := .private, name := `Demo.helper, kinds := 1, semantic := dg 31, exact := dg 32, value := dg 33 },
+      { view := .private, name := `Demo.N.secret, kinds := 1, semantic := dg 7, exact := dg 8, value := dg 9 }],
+  namespaces := #[(.exported, `Demo, .public), (.private, `Demo, .public)],
   entries := #[(.exported, `Lean.docStringExt, `Demo.helper, dg 10), (.private, `Lean.docStringExt, `Demo.helper, dg 22)],
-  scopedEntries := #[(.exported, `Lean.Meta.simpExtension, `Demo, dg 11)],
-  modEntries := #[(.exported, `Lean.Meta.instanceExtension, dg 12)],
-  index := #[(`Lean.Meta.simpExtension, #[0, 1, 42], dg 13)],
+  scopedEntries := #[(.private, `Lean.Meta.simpExtension, `Demo, dg 11)],
+  modEntries := #[(.private, `Lean.Meta.instanceExtension, dg 12), (.ir, `Lean.IR.declMapExt, dg 23)],
+  index := #[(.private, `Lean.Meta.simpExtension, #[0, 1, 42], dg 13)],
   instances := #[(.exported, `Inhabited, dg 14)],
-  code := #[(`Demo.helper, dg 15)],
-  spec := #[(#[1, 2], dg 16)],
-  whole := #[(.exported, `Lean.Meta.simpExtension, dg 17)],
-  tables := some (dg 18), header := #[(.exported, dg 19), (.private, dg 23)],
+  code := #[(.ir, `Demo.helper, dg 15)],
+  spec := #[(.private, #[1, 2], dg 16)],
+  whole := #[(.private, `Lean.Meta.simpExtension, dg 17)],
+  tables := #[(.private, dg 18)],
+  inits := #[(.private, `Demo.init, `Demo.initFn, dg 24, dg 25, false), (.ir, `Demo.init, `Demo.initFn, dg 26, dg 27, true)],
+  header := #[(.exported, dg 19), (.private, dg 30)],
   byCommand := #[
-    { idx := 0, rows := #[{ sec := .consts, names := #[`Demo.helper], words := #[1, 1], value := some (dg 20) }] },
+    { idx := 0, rows := #[
+      { sec := .consts, view := .private, names := #[`Demo.helper], words := #[1, 1], value := some (dg 20) }] },
     { idx := 2, rows := #[
-      { sec := .entries, names := #[`Lean.docStringExt, `Demo.helper], value := some (dg 21) },
-      { sec := .tables, value := none }] }] }
+      { sec := .entries, view := .exported, names := #[`Lean.docStringExt, `Demo.helper], value := some (dg 21) },
+      { sec := .tables, view := .private, value := none }] }] }
 
 #eval show IO Unit from do
   let b := contrib.encode
@@ -141,19 +161,27 @@ def contrib : Contrib := Contrib.withModuleDigest {
   | .ok c => IO.println s!"decodes to the record: {c == contrib}, encodes back byte for byte: {c.encode == b}"
   let rebound := contrib.rebind #[("olean", b32 9), ("ir", b32 8)]
   IO.println s!"rebind keeps moduleDigest: {rebound.moduleDigest == contrib.moduleDigest}, decodes: {refusal (Contrib.decode? rebound.encode)}"
+  -- R6: no view stands in for another
+  let secret : Question := { kind := .const, names := #[`Demo.N.secret], field := .semantic }
+  IO.println s!"secret through exported: {(contrib.item? .exported false secret).isSome}, through private: {(contrib.item? .private false secret).isSome}"
+  IO.println s!"inits, loaded private and ir, runtime: {(contrib.initsItem? .private .ir true).isSome}, meta only: {contrib.initsItem? .private .ir false == contrib.initsItem? .ir .ir false}"
 
 #eval show IO Unit from do
   let b := contrib.encode
   let cs := contrib.consts
   IO.println s!"wrong magic: {refusal (Contrib.decode? (b.set! 0 0x58))}"
   IO.println s!"version 2: {refusal (Contrib.decode? (b.set! 4 2))}"
-  let unsorted := Contrib.withModuleDigest { contrib with consts := cs.swapIfInBounds 0 1 }
-  let twice := Contrib.withModuleDigest { contrib with consts := #[cs[0]!] ++ cs }
-  let wrongDigest : Contrib := { contrib with moduleDigest := dg 99 }
+  let unsorted := Contrib.withViews { contrib with consts := cs.swapIfInBounds 0 1 } #[.exported, .private, .ir]
+  let twice := Contrib.withViews { contrib with consts := #[cs[0]!] ++ cs } #[.exported, .private, .ir]
+  let wrongDigest : Contrib := { contrib with moduleDigest := contrib.moduleDigest.modify 0 fun (v, _) => (v, dg 99) }
+  let unlisted := Contrib.withViews contrib #[.exported, .private]
   IO.println s!"section out of order: {refusal (Contrib.decode? unsorted.encode)}"
   IO.println s!"row twice: {refusal (Contrib.decode? twice.encode)}"
   IO.println s!"trailing bytes: {refusal (Contrib.decode? (b.push 0))}"
-  IO.println s!"moduleDigest not the sections': {refusal (Contrib.decode? wrongDigest.encode)}"
+  IO.println s!"moduleDigest not the view's rows': {refusal (Contrib.decode? wrongDigest.encode)}"
+  IO.println s!"a row of an unlisted view: {refusal (Contrib.decode? unlisted.encode)}"
+  let readersTwice : Contrib := { contrib with sealedReaders := contrib.sealedReaders ++ contrib.sealedReaders }
+  IO.println s!"sealed readers twice: {refusal (Contrib.decode? readersTwice.encode)}"
 
 /-- `n` zero bytes, made by doubling, so that the interpreter runs no loop per byte. -/
 def zeros (n : Nat) : ByteArray := Id.run do
@@ -180,10 +208,11 @@ def recorded : IO String := do
   return ", ".intercalate (rows.map fun r => s!"{r.cmd}/{r.kind} {r.a} {r.b}").toList
 
 #eval show IO Unit from do
+  let before ← usageCommand
   withUsageCommand 5 noteAll
   IO.println s!"reads off: [{← recorded}]"
   enableUsageReads
   withUsageCommand 5 (noteAll *> noteAll)
   withUsageCommand 6 noteAll
   IO.println s!"reads on, twice in command 5 and once in 6: [{← recorded}]"
-  IO.println s!"command after: {← usageCommand}"
+  IO.println s!"command restored: {(← usageCommand) == before}"

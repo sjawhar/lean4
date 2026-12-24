@@ -110,8 +110,10 @@ def shortVersionString : String :=
   else
     versionStringCore
 
-/-- The full Lean version header (i.e, what is printed by `lean --version`). -/
-def versionHeader : String := Id.run do
+/-- The full Lean version header (i.e, what is printed by `lean --version`). A function, so that no closed term reads
+the githash at initialization, where no command asked for it. -/
+@[never_extract, noinline]
+def versionHeader (_ : Unit := ()) : String := Id.run do
   let mut ver := shortVersionString
   if Platform.target ≠ "" then
     ver := s!"{ver}, {Platform.target}"
@@ -132,7 +134,7 @@ def featuresString :=
 /-- Print the Lean CLI help message. -/
 def displayHelp (useStderr : Bool) : IO Unit := do
   let out ← if useStderr then IO.getStderr else IO.getStdout
-  out.putStrLn    versionHeader
+  out.putStrLn    (versionHeader ())
   out.putStrLn    "Miscellaneous"
   out.putStrLn    "  -h, --help             display this message"
   out.putStrLn    "      --features         display features compiler provides (eg. LLVM support)"
@@ -150,6 +152,12 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "      --usekey=file      with -o and --usage, write the compile's part of its usage key to file"
   out.putStrLn    "      --usage-compact=file  with --usekey, write the compact record of the usage sidecar to file"
   out.putStrLn    "      --usekey-views=file  with --usekey, write the importer views of the usage key to file"
+  out.putStrLn    "      --qtrace=file      with -o and --qtrace-identity, write the questions the compile asked of its imports"
+  out.putStrLn    "                         with their answers (the .qtrace record) to file"
+  out.putStrLn    "      --qcontrib=file    with -o, write what the module's outputs answer its importers' questions (the"
+  out.putStrLn    "                         .qcontrib record) to file"
+  out.putStrLn    "      --qtimes=file      with -o, write each command's elaboration time (JSON lines) to file"
+  out.putStrLn    "      --qtrace-identity=hex  the compile identity (64 hex digits) the .qtrace record names"
   out.putStrLn    "      --reads=file       write the paths the compile read through Lean's file functions to file"
   out.putStrLn    "      --reads-handed     with --reads and --setup, on a build service: leave out the header's loads"
   out.putStrLn    "                         of the setup's import artifacts, which the action's input digests hold"
@@ -247,6 +255,10 @@ structure ShellOptions where
   usekeyFileName? : Option System.FilePath := none
   usageCompactFileName? : Option System.FilePath := none
   usekeyViewsFileName? : Option System.FilePath := none
+  qtraceFileName? : Option System.FilePath := none
+  qcontribFileName? : Option System.FilePath := none
+  qtimesFileName? : Option System.FilePath := none
+  qtraceIdentity? : Option ByteArray := none
   readsFileName? : Option System.FilePath := none
   readsHanded : Bool := false
   ileanFileName? : Option System.FilePath := none
@@ -280,6 +292,23 @@ def checkOptArg (optName : String) (optArg? : Option String) : IO String := do
     return arg
   else
     throw <| .userError s!"argument missing for option '-{optName}'"
+
+/-- The value of the lowercase hex digit whose ASCII code is `b`. -/
+def hexDigit? (b : UInt8) : Option UInt8 :=
+  if 48 ≤ b && b ≤ 57 then some (b - 48)
+  else if 97 ≤ b && b ≤ 102 then some (b - 87)
+  else none
+
+/-- The `n` bytes that the `2 * n` lowercase hex digits `s` spell, if it is that. -/
+def hexBytes? (s : String) (n : Nat) : Option ByteArray := Id.run do
+  let b := s.toUTF8
+  unless b.size == 2 * n do return none
+  let mut out := ByteArray.emptyWithCapacity n
+  for i in [0:n] do
+    let some hi := hexDigit? b[2 * i]! | return none
+    let some lo := hexDigit? b[2 * i + 1]! | return none
+    out := out.push ((hi <<< 4) ||| lo)
+  return some out
 
 def setConfigOption (opts : Options) (arg : String) : IO Options := do
   let pos := arg.find '='
@@ -319,7 +348,7 @@ def ShellOptions.process (opts : ShellOptions)
     else
       throwTooLarge "j"
   | 'v' => --- `-v, --version`
-    IO.println Lean.versionHeader
+    IO.println (Lean.versionHeader ())
     throw 0
   | 'V' => --- `-V, --short-version`
     IO.println Lean.shortVersionString
@@ -368,6 +397,17 @@ def ShellOptions.process (opts : ShellOptions)
     return {opts with usageCompactFileName? := ← checkOptArg "y" optArg?}
   | 'w' => -- `--usekey-views=file`
     return {opts with usekeyViewsFileName? := ← checkOptArg "w" optArg?}
+  | 'm' => -- `--qtrace=file`
+    return {opts with qtraceFileName? := ← checkOptArg "qtrace" optArg?}
+  | 'n' => -- `--qcontrib=file`
+    return {opts with qcontribFileName? := ← checkOptArg "qcontrib" optArg?}
+  | 'z' => -- `--qtimes=file`
+    return {opts with qtimesFileName? := ← checkOptArg "qtimes" optArg?}
+  | 'A' => -- `--qtrace-identity=hex`
+    let arg ← checkOptArg "qtrace-identity" optArg?
+    let some identity := hexBytes? arg 32
+      | do eprint "error: --qtrace-identity takes 64 lowercase hex digits\n"; throw 1
+    return {opts with qtraceIdentity? := some identity}
   | 'K' => -- `--reads=file`
     return {opts with readsFileName? := ← checkOptArg "K" optArg?}
   | 'X' => -- `--reads-handed`
@@ -540,6 +580,13 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
   if opts.usekeyViewsFileName?.isSome && opts.usekeyFileName?.isNone then
     IO.eprintln "error: --usekey-views requires --usekey"
     return 1
+  if (opts.qtraceFileName?.isSome || opts.qcontribFileName?.isSome || opts.qtimesFileName?.isSome) &&
+      opts.oleanFileName?.isNone then
+    IO.eprintln "error: --qtrace, --qcontrib and --qtimes require -o"
+    return 1
+  if opts.qtraceFileName?.isSome != opts.qtraceIdentity?.isSome then
+    IO.eprintln "error: --qtrace and --qtrace-identity go together"
+    return 1
   if opts.onlyDeps && opts.depsJson then
     let fns ←
       if opts.useStdin then
@@ -630,6 +677,10 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     (usekeyFileName? := opts.usekeyFileName?)
     (usageCompactFileName? := opts.usageCompactFileName?)
     (usekeyViewsFileName? := opts.usekeyViewsFileName?)
+    (qtraceFileName? := opts.qtraceFileName?)
+    (qcontribFileName? := opts.qcontribFileName?)
+    (qtimesFileName? := opts.qtimesFileName?)
+    (qtraceIdentity? := opts.qtraceIdentity?)
     (codegen := codegen)
   if let some readsFileName := opts.readsFileName? then
     -- The import artifacts the setup names: on a build service (`--reads-handed`), the names the request handed

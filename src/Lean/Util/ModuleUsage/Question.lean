@@ -78,26 +78,58 @@ def QKind.fields : QKind → Array Field
   | .modulesUnder => #[.anyRuntimeIR, .list]
   | _ => #[.none]
 
-/-- Which parts of a closure module's `.olean` an importer loads, as its import artifacts say: a file outside the
-module system (`plain`), a `module` file at its exported level, with its server data, or with its private data
-(`import all`). Each `module` level holds the ones before it in `exported`, `server`, `private`. -/
-inductive LoadLevel where
-  | plain | exported | «private» | server
+/-- One body of data a closure module contributes through (R6): a non-module file's only view (`plain`), a `module`
+file's `exported` view and its `private` view (what `import all` loads), and the `ir` view, the extension arrays of the
+module's last IR part. A `.qcontrib` holds a complete row set per view: no view's row stands in for another's. -/
+inductive View where
+  | plain | exported | «private» | ir
   deriving BEq, Hashable, Inhabited, Repr
 
-def LoadLevel.tag : LoadLevel → UInt8
-  | .plain => 0 | .exported => 1 | .private => 2 | .server => 3
+def View.tag : View → UInt8
+  | .plain => 0 | .exported => 1 | .private => 2 | .ir => 3
 
-def LoadLevel.ofTag? : UInt8 → Option LoadLevel
-  | 0 => some .plain | 1 => some .exported | 2 => some .private | 3 => some .server | _ => none
+def View.ofTag? : UInt8 → Option View
+  | 0 => some .plain | 1 => some .exported | 2 => some .private | 3 => some .ir | _ => none
 
-/-- The order in which `module` levels hold each other: `exported`, then `server`, then `private`. -/
-def LoadLevel.rank : LoadLevel → Nat
-  | .plain => 0 | .exported => 1 | .server => 2 | .private => 3
+def View.label : View → String
+  | .plain => "plain" | .exported => "exported" | .private => "private" | .ir => "ir"
 
-/-- Whether an importer that loads a module at level `load` sees what the module's record holds at level `row`. -/
-def LoadLevel.sees (load row : LoadLevel) : Bool :=
-  if load == .plain || row == .plain then load == row else row.rank ≤ load.rank
+/-- The accessor a read went through (R6), which chooses each contributor's view: `publicConst`, a constant lookup
+while exporting (the public base, modules whose effective import is exported, through their exported view);
+`privateConst`, one while not exporting (the private base, every module through its loaded view); `provider`, which
+module provides a name (`getModuleIdxFor?`, loaded view); `loaded`, the extension arrays and states built from each
+module's loaded data (`getModuleEntriesRaw`); `ir`, the IR arrays (`getModuleIREntriesRaw`, initializers). `closure`
+marks the kinds answered from the closure itself (C1 rows 19 to 24), which read no contributor's rows. -/
+inductive Selector where
+  | closure | publicConst | privateConst | provider | loaded | ir
+  deriving BEq, Hashable, Inhabited, Repr
+
+def Selector.tag : Selector → UInt8
+  | .closure => 0 | .publicConst => 1 | .privateConst => 2 | .provider => 3 | .loaded => 4 | .ir => 5
+
+def Selector.ofTag? : UInt8 → Option Selector
+  | 0 => some .closure | 1 => some .publicConst | 2 => some .privateConst | 3 => some .provider | 4 => some .loaded
+  | 5 => some .ir | _ => none
+
+def Selector.label : Selector → String
+  | .closure => "closure" | .publicConst => "publicConst" | .privateConst => "privateConst"
+  | .provider => "provider" | .loaded => "loaded" | .ir => "ir"
+
+/-- Whether questions of kind `k` are answered from the closure itself (C1 rows 18 to 24), not through one accessor:
+their selector is `closure`, and every other kind's is not. `closureLoads` reads each declarer through its loaded
+view. -/
+def QKind.ofClosure : QKind → Bool
+  | .closureLoads | .module | .modules | .moduleIdx | .moduleOrder | .toolchainInfo | .modulesUnder => true
+  | _ => false
+
+/-- The selector a question of kind `k` is most often read through: `Question.render` names a question's selector only
+when it is another. -/
+def QKind.defaultSelector (k : QKind) : Selector :=
+  if k.ofClosure then .closure else match k with
+    | .const => .privateConst
+    | .resolve => .provider
+    | .code | .inits => .ir
+    | _ => .loaded
 
 /-- What a namespace question answers when the namespace exists (C1 row 3). -/
 inductive NsVisibility where
@@ -110,13 +142,15 @@ def NsVisibility.tag : NsVisibility → UInt8
 def NsVisibility.ofTag? : UInt8 → Option NsVisibility
   | 1 => some .private | 2 => some .public | _ => none
 
-/-- A question: what was asked of the imports. `names` and `words` are the key, as `QKind.keyNames` says: an
-`index` key is its extension and the query's words (tree, kind, key codes), a `spec` key is the specialization key's
-digest as two words (`hi`, `lo`). A `moduleOrder` key names two distinct modules in `Name.quickLt` order. -/
+/-- A question: what was asked of the imports, and through which accessor (R6). `names` and `words` are the key, as
+`QKind.keyNames` says: an `index` key is its extension and the query's words (tree, kind, key codes), a `spec` key is
+the specialization key's digest as two words (`hi`, `lo`). A `moduleOrder` key names two distinct modules in
+`Name.quickLt` order. A read through two selectors is two questions. -/
 structure Question where
   kind : QKind
   names : Array Name := #[]
   words : Array UInt64 := #[]
+  selector : Selector := .closure
   field : Field := .none
   deriving BEq, Hashable, Inhabited, Repr
 
@@ -129,19 +163,23 @@ structure Question where
   return compare a.size b.size
 
 /-- The canonical order of questions, the order of a trace's question table (C2): by kind tag, then the key's names
-by `Name.quickCmp` (the order of their ids in the name table), then the key's words, then the field. -/
+by `Name.quickCmp` (the order of their ids in the name table), then the key's words, then the selector, then the
+field. -/
 def Question.cmp (a b : Question) : Ordering :=
   (compare a.kind.tag b.kind.tag).then <| (cmpArrays Name.quickCmp a.names b.names).then <|
-    (cmpArrays compare a.words b.words).then (compare a.field.tag b.field.tag)
+    (cmpArrays compare a.words b.words).then <| (compare a.selector.tag b.selector.tag).then
+      (compare a.field.tag b.field.tag)
 
 instance : Ord Question := ⟨Question.cmp⟩
 
-/-- The question as `lake explain` names it: its kind, its key's names and words, and its field, such as
-`resolve Demo.helper` or `const Nat.add exact`. -/
+/-- The question as `lake explain` names it: its kind, its key's names and words, its field, and its selector when it
+is not the kind's default (`QKind.defaultSelector`), such as `resolve Demo.helper` or `const Nat.add exact
+@publicConst`. -/
 def Question.render (q : Question) : String :=
   let s := q.names.foldl (fun s n => s ++ " " ++ n.toString) q.kind.label
   let s := q.words.foldl (fun s w => s ++ " " ++ toString w) s
-  if q.field == .none then s else s ++ " " ++ q.field.label
+  let s := if q.field == .none then s else s ++ " " ++ q.field.label
+  if q.selector == q.kind.defaultSelector then s else s ++ s!" @{q.selector.label}"
 
 instance : ToString Question := ⟨Question.render⟩
 
@@ -157,6 +195,8 @@ def Question.malformed? (q : Question) : Option String :=
     some s!"a {q.kind.label} question has field {if q.field == .none then "none" else q.field.label}"
   else if q.kind == .moduleOrder && !Name.quickLt q.names[0]! q.names[1]! then
     some "a moduleOrder question's modules are not two in Name.quickLt order"
+  else if q.kind.ofClosure != (q.selector == .closure) then
+    some s!"a {q.kind.label} question has selector {q.selector.label}"
   else none
 
 /-- How the closure holds one module (C1 rows 19, 20 and 24): Lean's `EffectiveImport` of it, which the compile reads
@@ -174,6 +214,20 @@ structure ClosureEntry where
 def irPhasesTag : IRPhases → UInt8
   | .runtime => 0 | .comptime => 1 | .all => 2
 
+/-- The view through which a contributor serves a read of selector `s` (R6), given its effective import (`e`) and
+whether it is a `module` file: `none` when it serves no such read (`publicConst` takes only contributors whose effective
+import is exported; `closure` reads no contributor). The loaded view is `ImportedModule.mainModule?`'s: with data, the
+`private` view of a `module` file imported with `all`, else its `exported` view, `plain` for a non-module file;
+without data, the `ir` view. -/
+def Selector.view? (s : Selector) (isModule : Bool) (e : ClosureEntry) : Option View :=
+  let loaded : View :=
+    if !e.hasData then .ir else if !isModule then .plain else if e.importAll then .private else .exported
+  match s with
+  | .closure => none
+  | .publicConst => if e.isExported && e.hasData then some (if isModule then .exported else .plain) else none
+  | .privateConst | .provider | .loaded => some loaded
+  | .ir => some (if isModule && e.hasIR then .ir else loaded)
+
 /-! The answers of C1, one definition each, which the compile's writer and Lake's answerer both compute. Every answer
 other than `Digest.absent` is the digest of an `Enc` that starts with its kind's tag, so that answers of different
 kinds never coincide. -/
@@ -188,6 +242,10 @@ def ofBool (b : Bool) : Digest := if b then tagged "true" id else .absent
 def visibility : NsVisibility → Digest
   | .private => tagged "ns.private" id
   | .public => tagged "ns.public" id
+
+/-- A contributor's `ns` item: the visibility Lean's namespace table gives a namespace a module registers, `public`
+when the module's effective import is exported, else `private` (`namespacesExt`'s import callback). -/
+def nsItem (isExported : Bool) : Digest := visibility (if isExported then .public else .private)
 
 /-- The provider of a name and the kinds under which it provides it (C1 row 2). -/
 def resolve (module : Name) (kinds : UInt8) : Digest := tagged "resolve" (·.name module |>.u8 kinds)
@@ -223,8 +281,8 @@ def closureLoads (dups : Array (Name × Array (Name × Digest))) : Digest :=
     tagged "closureLoads" (·.varray dups fun e (n, ds) => e.name n |>.varray ds fun e (m, d) => e.name m |>.digest d)
 
 /-- C1 row 18's answer from `declarations`: each kernel constant a closure module declares, as (name, module, its
-`const exact` digest), the modules in import order (a module declares a name when the row an importer sees of it,
-`visibleRows`, has the kernel kind bit). Keeps the names two or more modules declare. -/
+`const exact` digest), the modules in import order (a module declares a name when its row in the view the importer
+loads has the kernel kind bit). Keeps the names two or more modules declare. -/
 def closureLoadsOf (declarations : Array (Name × Name × Digest)) : Digest := Id.run do
   let mut byName : Std.HashMap Name (Array (Name × Digest)) := {}
   for (n, m, d) in declarations do
@@ -232,12 +290,30 @@ def closureLoadsOf (declarations : Array (Name × Name × Digest)) : Digest := I
   let dups := byName.toArray.filter (·.2.size ≥ 2) |>.qsort fun a b => Name.quickLt a.1 b.1
   return closureLoads dups
 
-/-- The visibility a namespace question answers from its contributors' items: `public` if any module makes it public,
-else `private` if any declares it, else absent. -/
+/-- The visibility a namespace question answers from its contributors' items (`nsItem`): `public` if any gives
+`public`, else `private` if any declares it, else absent. -/
 def strongestVisibility (rows : Array (Name × Digest)) : Digest :=
   if rows.any (·.2 == visibility .public) then visibility .public
   else if rows.any (·.2 == visibility .private) then visibility .private
   else .absent
+
+/-- A module's `allConsts` item (C1 row 13): each constant it shows, in `Name.quickLt` order, with its `semantic` and
+`exact` digests. -/
+def allConstsItem (consts : Array (Name × Digest × Digest)) : Digest :=
+  tagged "allConsts" (·.varray consts fun e (n, s, x) => e.name n |>.digest s |>.digest x)
+
+/-- A module's `allResolved` item (C1 row 14): each name it provides, in `Name.quickLt` order, with its kinds. -/
+def allResolvedItem (names : Array (Name × UInt8)) : Digest :=
+  tagged "allResolved" (·.varray names fun e (n, k) => e.name n |>.u8 k)
+
+/-- A module's `spec` item (C1 row 11): the specialization its cache entry gives the key, the one the cache keeps. -/
+def specItem (specialization : Name) : Digest := tagged "spec" (·.name specialization)
+
+/-- A contributor's `inits` item (C1 row 16): the `[init]` declarations its initializer runner reads
+(`Contrib.initsItem?`), in that order, each with its initializer (anonymous for an `IO Unit` initializer), their
+digests and whether the declaration is `meta`. -/
+def initsItem (inits : Array (Name × Name × Digest × Digest × Bool)) : Digest :=
+  tagged "inits" (·.varray inits fun e (n, f, dn, df, m) => e.name n |>.name f |>.digest dn |>.digest df |>.bool m)
 
 end Answer
 
@@ -344,14 +420,15 @@ def Dec.optDigest : Dec (Option Digest) := do
   | 1 => return some (← Dec.digest)
   | t => throw s!"unknown option tag {t}"
 
-/-- A question's key and field after its kind tag: the key's names (`Enc.uvar` count, then ids), its words
-(`Enc.uvar` count, then `Enc.u64` each), and the field tag. -/
+/-- A question's key, selector and field after its kind tag: the key's names (`Enc.uvar` count, then ids), its words
+(`Enc.uvar` count, then `Enc.u64` each), the selector tag and the field tag. -/
 def Enc.questionKey (e : Enc) (ids : Std.HashMap Name Nat) (q : Question) : Enc :=
-  (q.names.foldl (fun e n => e.uvar ids[n]!) (e.uvar q.names.size) |>.varray q.words Enc.u64).u8 q.field.tag
+  (q.names.foldl (fun e n => e.uvar ids[n]!) (e.uvar q.names.size) |>.varray q.words Enc.u64).u8 q.selector.tag
+    |>.u8 q.field.tag
 
 /-- A question as `Enc.u8` of its kind tag and `Enc.questionKey` wrote it, with its names as ids into a name table of
 `size` names. The caller checks the rest of what C1 allows (`Question.malformed?`) once the names are known. -/
-def Dec.questionIds (size : Nat) : Dec (QKind × Array Nat × Array UInt64 × Field) := do
+def Dec.questionIds (size : Nat) : Dec (QKind × Array Nat × Array UInt64 × Selector × Field) := do
   let t ← Dec.u8
   let some kind := QKind.ofTag? t | throw s!"unknown question kind {t}"
   let n ← Dec.uvar
@@ -359,8 +436,10 @@ def Dec.questionIds (size : Nat) : Dec (QKind × Array Nat × Array UInt64 × Fi
   let mut names := #[]
   for _ in [0:n] do names := names.push (← Dec.nameId size)
   let words ← Dec.words
+  let s ← Dec.u8
+  let some selector := Selector.ofTag? s | throw s!"unknown selector {s}"
   let f ← Dec.u8
   let some field := Field.ofTag? f | throw s!"unknown field {f}"
-  return (kind, names, words, field)
+  return (kind, names, words, selector, field)
 
 end Lean.ModuleUsage

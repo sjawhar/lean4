@@ -1957,12 +1957,71 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_modules_under_any_runtime_ir(b_ob
     return x;
 }
 
+namespace {
+/* Per command (`Lean.usageCommand`'s value), the thread CPU nanoseconds and heartbeats that threads spent while it was
+their command: `lean_usage_set_command` charges each switch to the command it ends. Read only by measurement
+(`.qtimes`). */
+struct command_time { uint64_t cpu_ns = 0; uint64_t heartbeats = 0; };
+static std::unordered_map<uint64_t, command_time> * g_command_times = new std::unordered_map<uint64_t, command_time>();
+static mutex g_command_times_mutex;
+LEAN_THREAD_VALUE(uint64_t, g_usage_command_cpu_since, 0);
+LEAN_THREAD_VALUE(uint64_t, g_usage_command_heartbeats_since, 0);
+
+uint64_t thread_cpu_ns() {
+#if defined(LEAN_WINDOWS) || defined(LEAN_EMSCRIPTEN)
+    return 0;
+#else
+    timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
+    return uint64_t(ts.tv_sec) * 1000000000u + uint64_t(ts.tv_nsec);
+#endif
+}
+
+/* Charges the calling thread's time and heartbeats since its last switch to its current command. */
+void charge_command() {
+    uint64_t cpu = thread_cpu_ns();
+    uint64_t heartbeats = get_num_heartbeats();
+    if (g_usage_command != 0) {
+        lock_guard<mutex> lock(g_command_times_mutex);
+        command_time & t = (*g_command_times)[g_usage_command];
+        t.cpu_ns += cpu - g_usage_command_cpu_since;
+        // the elaborator resets a thread's heartbeat count (`IO.setNumHeartbeats`), so a count can go down
+        t.heartbeats += heartbeats >= g_usage_command_heartbeats_since ? heartbeats - g_usage_command_heartbeats_since : heartbeats;
+    }
+    g_usage_command_cpu_since = cpu;
+    g_usage_command_heartbeats_since = heartbeats;
+}
+}
+
 /* `Lean.usageCommand`. */
 extern "C" LEAN_EXPORT uint64_t lean_usage_command() { return g_usage_command; }
 /* `Lean.usageSetCommand`. */
 extern "C" LEAN_EXPORT obj_res lean_usage_set_command(uint64_t cmd) {
+    charge_command();
     g_usage_command = cmd;
     return box(0);
+}
+/* `Lean.usageCommandTimes`: per command with any charge, `(command, thread CPU nanoseconds, heartbeats)`, in order of
+command, after charging the calling thread's current command. */
+extern "C" LEAN_EXPORT obj_res lean_usage_command_times() {
+    charge_command();
+    std::vector<std::pair<uint64_t, command_time>> rows;
+    {
+        lock_guard<mutex> lock(g_command_times_mutex);
+        rows.assign(g_command_times->begin(), g_command_times->end());
+    }
+    std::sort(rows.begin(), rows.end(), [](auto const & a, auto const & b) { return a.first < b.first; });
+    object * r = lean_alloc_array(rows.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); i++) {
+        object * times = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(times, 0, lean_box_uint64(rows[i].second.cpu_ns));
+        lean_ctor_set(times, 1, lean_box_uint64(rows[i].second.heartbeats));
+        object * row = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(row, 0, lean_box_uint64(rows[i].first));
+        lean_ctor_set(row, 1, times);
+        lean_array_set_core(r, i, row);
+    }
+    return r;
 }
 /* `Lean.attributedReads`: each attributed read as `(command, kind, a, b)`, `b` anonymous for a read with one key and
 both for one with none, in the order recorded. */
