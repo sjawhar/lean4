@@ -1,0 +1,16 @@
+NS               NAME                                       OWNER       CREATED                PHASE
+builds-linux     pod-1   Job         2026-12-22T18:08:28Z   Running
+gke-gmp-system   collector-xkrvh                            DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      anetd-7chp7                                DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      csi-secrets-store-gke-lrhdl                DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      csi-secrets-store-provider-gke-r9s5v       DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      filestore-node-72sr6                       DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      fluentbit-gke-big-l86sd                    DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      gcsfusecsi-node-qwpt7                      DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      gke-metadata-server-9vwxt                  DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      gke-metrics-agent-j69rf                    DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      ip-masq-agent-xc4z2                        DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      netd-tgvlw                                 DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      node-local-dns-m5lz7                       DaemonSet   2026-12-22T15:12:11Z   Running
+kube-system      pdcsi-node-vdxc6                           DaemonSet   2026-12-22T15:12:11Z   Running
+2026-12-22T21:14:39Z

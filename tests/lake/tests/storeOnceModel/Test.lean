@@ -36,7 +36,8 @@ that its entry joins in its own locked step, with the hold's check (`moveLinks`)
 The default size bound keeps the CI test below five minutes; `STORE_ONCE_MODEL_FULL=1` preserves
 the whole two-key universe and adds the bounded three-key universe and larger fixed cases.
 `STORE_ONCE_MODEL_TRACE_SYSTEMS=1` records system indices and elapsed times so a timed-out sample's
-unfinished system can be isolated without changing the checked programs.
+unfinished system can be isolated without changing the checked programs, and the parallel search's states and end
+states below each rank (`parallel-rank`).
 `STORE_ONCE_MODEL_DECODE_CHECK=1` decodes the key of every state the memo stores and stops at a state whose
 key does not decode to the fields that `BEq State` compares.
 `STORE_ONCE_MODEL_SYSTEMS=a,b` searches only the named fixed systems and their controls, and fails unless
@@ -51,30 +52,24 @@ or repeated name, or a run name that is not set aside, stops the run, and every 
 the set-aside list hold each sweep system once (`checkSetAside`).
 `STORE_ONCE_MODEL_SEARCH=layered` searches in rank order and holds only the ranks still open
 (`exploreLayered`): it checks what the depth-first search checks, prints each rank's size, and traces a
-violation from per-rank fingerprint files under `$TMPDIR`. `STORE_ONCE_MODEL_SEARCH=parallel` searches a shard's
-sweep system across all tasks in rank order (`exploreParallel`) when it is the only system that the shard runs after
-the fixed phase, with the depth-first search's checks and counts; there the decode check also re-encodes each state
-that it rebuilds from its key. Everything else keeps the depth-first search. Every run first replays `replayCases`,
-and fails after its search if a replay did not end as recorded; `STORE_ONCE_MODEL_REPLAY=1` stops after the replays.
-The parallel search keeps a path count in three 64-bit limbs and a larger one in a side table;
-`STORE_ONCE_MODEL_COUNT_LIMBS=1` or `2` keeps fewer limbs, so that small systems use the side table too.
-`STORE_ONCE_MODEL_CLASSES=1` makes a named Job's parallel search a class search: it keeps one canonical image
-(`State.canonical`) of each class of states that differ only by exchanging root requests of one key, and counts each
-class's states; fixed systems and controls keep the full search.
-`STORE_ONCE_MODEL_CLASS_CHECK=1` adds the exchange check at each state it expands (`exchangeCheck`), and
-`STORE_ONCE_MODEL_CLASS_CHECK_RANK=r` adds it only at each expanded state of rank at most `r`: states above `r` are
-still reduced to their classes, but no check confirms the exchange there, except at the fixed fraction of them, end
-states included, that `STORE_ONCE_MODEL_CLASS_SAMPLE_PPM=n` (parts per million) takes by the sampling hash of the
-canonical key with the seed `STORE_ONCE_MODEL_CLASS_SAMPLE_SEED` (`sampleHash`); a sampled state gets the exchange check
-and has its canonical forms found both ways. With `STORE_ONCE_MODEL_CLASS_CHECK_RANK_TYPE=t`, the bound `r` holds only
-on a node of machine type `t` (`nodeMachineType`), and 2,220 (`checkRankFloor`) holds on any other or where no source
-gives the type. `sweep-start` and `sweep-done` print the bound taken, the type read and its source, the fraction and the
-seed, and `sweep-done` counts the states checked, unchecked and sampled. `STORE_ONCE_MODEL_CLASS_CONTROL=factsKept`,
-`placeholderRenamed` or `lockKept` breaks the renaming as that check's negative controls.
-`STORE_ONCE_MODEL_CANONICAL_CHECK=1` also finds each canonical image by building and encoding every image
-(`State.canonicalByKeys`) and fails where that differs. Each class search prints a `class-rank` line at every rank
-with its open states, largest rank, classes, open classes and elapsed time, and its progress lines count states as
-the full search does.
+violation from per-rank fingerprint files under `$TMPDIR`. A named Job, and with `STORE_ONCE_MODEL_SEARCH=parallel` a
+shard whose only system after the fixed phase is one sweep system, search that system across all tasks in rank order
+(`exploreParallel`), with the depth-first search's checks and counts; there the decode check also re-encodes each state
+that it rebuilds from its key. Everything else keeps the depth-first search, except the model systems below. Every run
+first replays `replayCases`, and fails after its search if a replay did not end as recorded;
+`STORE_ONCE_MODEL_REPLAY=1` stops after the replays. The parallel search keeps a path count in three 64-bit limbs and a
+larger one in a side table; `STORE_ONCE_MODEL_COUNT_LIMBS=1` or `2` keeps fewer limbs, so that small systems use the
+side table too.
+Sweep systems 26752 and 26756 are too large for a full search with their three root requests, all on key 0. Each has a
+model system (`modelSystems`), the same system with one of those requests left out, which only its named Job
+(`STORE_ONCE_MODEL_RUN`) searches, or `STORE_ONCE_MODEL_SYSTEMS` when it names that model system: in full, after the
+other fixed systems, across all tasks (depth-first with one task). The named Job then searches the three-root form
+bounded: up to the end of the rank at which 80,000 s have passed since the test started (`test.sh` sets
+`STORE_ONCE_MODEL_TEST_START_MS`) or the highest memory charge that `monitor` read during that rank is at least 80% of
+the limit (`boundedStop`). A `bounded` line and the PASS line give R, the highest rank all of whose states it checked,
+the cause with its reading, its states and end states up to R, and which of properties 2 and 6, which only end states
+judge, it judged on no three-root state; the run's count of interleavings leaves the bounded search out. For the small
+cases alone, `STORE_ONCE_MODEL_TEST_STOP_SECONDS` and `STORE_ONCE_MODEL_TEST_STOP_PERCENT` lower the two thresholds.
 -/
 
 open Lake.ReservationTable
@@ -2989,6 +2984,8 @@ structure LayeredFigures where
   parallel : Bool := false
   /-- The parallel search's states searched so far whose path count was in a rank's side table (`OpenRank.wide`). -/
   wideCounts : Nat := 0
+  /-- A bounded search's stop: R, the highest rank all of whose states it checked, and the cause with its reading. -/
+  stopped? : Option (Nat × String) := none
   deriving Repr
 
 structure Stats where
@@ -3001,24 +2998,7 @@ structure Stats where
   comparedNs : Nat := 0
   writes : Array Nat := Array.replicate setters.size 0
   layered? : Option LayeredFigures := none
-  /-- The class search's expanded classes by size (`State.canonical`): entry `n` counts the classes of `n` states. -/
-  classSizes : Array Nat := #[]
-  /-- The exchange check's count of the states at which each site that reads a root's index met a renamed one. -/
-  exchangeSites : Array Nat := #[]
-  /-- The class search's expanded states (canonical images) at which the exchange check ran, and those above its rank bound. -/
-  checkedStates : Nat := 0
-  uncheckedStates : Nat := 0
-  /--
-  Of the unchecked states, those that the sample took (`ClassSearch.samples`) and their end states, and `exchangeSites`
-  over them alone.
-  -/
-  sampledStates : Nat := 0
-  sampledEndStates : Nat := 0
-  sampledSites : Array Nat := #[]
   deriving Repr, Inhabited
-
-def addCounts (a b : Array Nat) : Array Nat :=
-  (Array.range (max a.size b.size)).map fun i => a.getD i 0 + b.getD i 0
 
 structure Counterexample where
   violation : Violation
@@ -3041,227 +3021,6 @@ def movesOf (sys : System) (impl : Impl) (s : State) : Except Violation (Array M
   for i in [0:s.cells.size] do
     if let some move ← cellSteps impl s i then moves := moves.push move
   return moves
-
-/-- The root permutations that keep each root's key, the identity first: `perm[i]` is where root `i` goes. -/
-def rootExchanges (sys : System) : Array (Array Nat) := Id.run do
-  let n := sys.roots.size
-  let mut perms : Array (Array Nat) := #[#[]]
-  for i in [0:n] do
-    let mut longer := #[]
-    for p in perms do
-      for j in [0:n] do
-        if !p.contains j && sys.roots[j]! == sys.roots[i]! then longer := longer.push (p.push j)
-    perms := longer
-  return perms
-
-/--
-How a renaming departs from the class search's exchange, for the exchange check's negative controls: `FactRow.request`
-left unrenamed, an inactive join's placeholder renamed, or the lock left unrenamed.
--/
-inductive ExchangeControl where
-  | sound | factsKept | placeholderRenamed | lockKept
-  deriving BEq
-
-/--
-`s` with root `i`'s request moved to `perm[i]` and each field that names a root's request renamed with it: a record's
-and an active join's `request`, a fact's `request`, and the lock. An inactive join's `request` is a placeholder 0, not a
-name, so it stays. The facts are sorted again (`FactRow.code`) and the fingerprint made again.
--/
-def State.exchange (sys : System) (perm : Array Nat) (control : ExchangeControl) (s : State) : State :=
-  let n := sys.roots.size
-  let rename := fun (i : Nat) => if i < n then perm[i]! else i
-  let back := (Array.range n).map fun j => ((Array.range n).find? (perm[·]! == j)).getD j
-  let requests := (Array.range s.requests.size).map fun j => s.requests[if j < n then back[j]! else j]!
-  let records := s.records.map fun r => {r with request := rename r.request}
-  let joins := s.joins.map fun j =>
-    if j.active || control == .placeholderRenamed then {j with request := rename j.request} else j
-  let facts := if control == .factsKept then s.facts else
-    (s.facts.map fun f => {f with request := rename f.request}).qsort (·.code < ·.code)
-  let lock := if s.lock == 0 || control == .lockKept then s.lock else rename (s.lock - 1) + 1
-  finalizeState {s with requests, records, joins, facts, lock, log := #[]}
-
-/-- Whether `a` comes before `b` from byte `i` on, bytes compared as unsigned numbers and a prefix first. -/
-partial def bytesBefore (a b : ByteArray) (i : Nat) : Bool :=
-  if i ≥ b.size then false
-  else if i ≥ a.size then true
-  else if a.get! i != b.get! i then a.get! i < b.get! i
-  else bytesBefore a b (i + 1)
-
-def movedBy (perm : Array Nat) (v : Nat) : Bool := v < perm.size && perm[v]! != v
-
-/--
-The image of `s` under `perms` (`State.exchange`) whose memo key is least, that key, and how many of the exchanges give
-that image: the class holds `perms.size / fixes` states. This is the reference form: it builds and encodes each image.
--/
-def State.canonicalByKeys (sys : System) (perms : Array (Array Nat)) (control : ExchangeControl) (s : State) :
-    State × MemoKey × Nat :=
-  let n := sys.roots.size
-  let images := perms.map fun perm =>
-    let t := if perm == Array.range n then s else s.exchange sys perm control
-    (t, t.memoKey)
-  let best := images.foldl (fun b image => if bytesBefore image.2.bytes b.2.bytes 0 then image else b) (s, s.memoKey)
-  (best.1, best.2, images.foldl (fun c image => if image.2 == best.2 then c + 1 else c) 0)
-
-/-- `fp` with its bytes reversed, so that fingerprints compare as the memo keys that begin with them (`pushU64`). -/
-def keyOrder (fp : UInt64) : UInt64 := Id.run do
-  let mut out : UInt64 := 0
-  for i in [0:8] do out := out <<< 8 ||| (fp >>> (8 * i).toUInt64) &&& 0xff
-  return out
-
-/--
-`State.canonicalByKeys`'s result, found from each image's fingerprint: a memo key begins with its state's
-fingerprint, so only the images whose fingerprint comes first can hold the least key or share it, and only those are
-built and encoded. An image's fingerprint is `finalizeState`'s, made from `s`'s row hashes, of which only the rows
-that the exchange renames are hashed again.
--/
-def State.canonical (sys : System) (perms : Array (Array Nat)) (control : ExchangeControl) (s : State) :
-    State × MemoKey × Nat := Id.run do
-  let n := sys.roots.size
-  let recordHashes := s.records.map hash
-  let requestHashes := s.requests.map hash
-  let joinHashes := s.joins.map hash
-  let factsHash := hash (if control == .factsKept then s.facts else s.facts.qsort (·.code < ·.code))
-  let (hEdges, hTrail, hStore, hTableData, hGate, hCounter) :=
-    (hash s.edges, hash s.trail, hash s.store, hash s.tableData, gateHash s, hash s.counter)
-  let fingerprints := perms.map fun perm => Id.run do
-    if perm == Array.range n then return s.fingerprint
-    let rename := fun (i : Nat) => if i < n then perm[i]! else i
-    let back := (Array.range n).map fun j => ((Array.range n).find? (perm[·]! == j)).getD j
-    let mut hRecords : UInt64 := 7
-    for i in [0:s.records.size] do
-      let r := s.records[i]!
-      hRecords := mixHash hRecords <|
-        if movedBy perm r.request then hash {r with request := rename r.request} else recordHashes[i]!
-    let mut hRequests : UInt64 := 7
-    for j in [0:s.requests.size] do
-      hRequests := mixHash hRequests requestHashes[if j < n then back[j]! else j]!
-    let mut hJoins : UInt64 := 7
-    for i in [0:s.joins.size] do
-      let j := s.joins[i]!
-      hJoins := mixHash hJoins <|
-        if (j.active || control == .placeholderRenamed) && movedBy perm j.request then
-          hash {j with request := rename j.request}
-        else joinHashes[i]!
-    let hFacts := if control != .factsKept && s.facts.any (movedBy perm ·.request) then
-        hash ((s.facts.map fun f => {f with request := rename f.request}).qsort (·.code < ·.code))
-      else factsHash
-    let lock := if s.lock == 0 || control == .lockKept then s.lock else rename (s.lock - 1) + 1
-    return mixHash hRecords <| mixHash hRequests <| mixHash hEdges <| mixHash hJoins <| mixHash hFacts <|
-      mixHash hTrail <| mixHash hStore <| mixHash hTableData <| mixHash hGate <| mixHash hCounter (hash lock)
-  let least := fingerprints.foldl (fun l fp => min l (keyOrder fp)) (keyOrder fingerprints[0]!)
-  let firsts := (Array.range perms.size).filter (keyOrder fingerprints[·]! == least)
-  let image := fun (i : Nat) => if perms[i]! == Array.range n then s else s.exchange sys perms[i]! control
-  let t := image firsts[0]!
-  let mut best := (t, t.memoKey)
-  let mut fixes := 1
-  for i in firsts[1:] do
-    let t := image i
-    let key := t.memoKey
-    if bytesBefore key.bytes best.2.bytes 0 then
-      best := (t, key)
-      fixes := 1
-    else if key == best.2 then fixes := fixes + 1
-  return (best.1, best.2, fixes)
-
-/--
-The class search's exchanges (`rootExchanges`), whether it runs the exchange check and up to which rank
-(`STORE_ONCE_MODEL_CLASS_CHECK_RANK`), its renaming, and whether it computes each canonical form both ways
-(`STORE_ONCE_MODEL_CANONICAL_CHECK`).
--/
-structure ClassSearch where
-  perms : Array (Array Nat)
-  check : Bool
-  checkRank? : Option Nat
-  /--
-  Parts per million of the states above `checkRank?` that the sample checks (`STORE_ONCE_MODEL_CLASS_SAMPLE_PPM`), and
-  the seed of its hash (`STORE_ONCE_MODEL_CLASS_SAMPLE_SEED`).
-  -/
-  samplePpm : Nat := 0
-  sampleSeed : Nat := 0
-  control : ExchangeControl
-  compareForms : Bool
-
-/-- Whether the exchange check runs at a state of rank `rank`. -/
-def ClassSearch.checks (c : ClassSearch) (rank : Nat) : Bool := c.check && c.checkRank?.all (rank ≤ ·)
-
-/--
-The sampling hash: the hash of the whole canonical key's bytes, mixed with the seed. A state's merger is its
-fingerprint (the key's first eight bytes) modulo the mergers (`expandRange`), and its expanding task is whichever task
-claims its run (`expandWorker`), so neither placement is this hash, and a seed fixes the sample in advance.
--/
-def sampleHash (seed : Nat) (key : MemoKey) : UInt64 := mixHash (hash key.bytes) seed.toUInt64
-
-/-- Whether the sample takes the state of canonical key `key`. -/
-def ClassSearch.samples (c : ClassSearch) (key : MemoKey) : Bool :=
-  c.samplePpm > 0 && (sampleHash c.sampleSeed key).toNat % 1000000 < c.samplePpm
-
-/-- `s`'s canonical form (`State.canonical`), which must be the reference form's when `compareForms` asks. -/
-def ClassSearch.canonical (c : ClassSearch) (sys : System) (s : State) : Except String (State × MemoKey × Nat) := do
-  let form := s.canonical sys c.perms c.control
-  if c.compareForms then
-    let reference := s.canonicalByKeys sys c.perms c.control
-    unless form.1 == reference.1 && form.2.1 == reference.2.1 && form.2.2 == reference.2.2 do
-      throw s!"canonical form check: the fingerprint form gives fixes {form.2.2} and the reference form {reference.2.2}, or other images, at {reprStr s}"
-  return form
-
-/-- Whether two moves' transitions are alike: name, outcome, and the tables before and after (`divergence`'s fields). -/
-def sameLog (a b : Array Applied) : Bool :=
-  a.size == b.size && (a.zip b).all fun (x, y) =>
-    x.name == y.name && x.outcome == y.outcome &&
-      encodeTable x.before == encodeTable y.before && encodeRest x.before == encodeRest y.before &&
-      encodeTable x.after == encodeTable y.after && encodeRest x.after == encodeRest y.after
-
-/--
-Where image `t` of exchange `perm`, whose moves are `tMoves`, hands a renamed index to a site that reads a root's index:
-`modelJoinLife` and `applyTable` an active join's (the latter where a move runs a transition), the end of a join
-(`.endJoin`) its own index among the facts, a creation's end (`completeRequest`) its record's `request`, `waitFor` a
-fact's `request` while some request waits, and the lock's tests the lock. A root never waits (`awaitJob` is false for
-it), so `waitFor` compares a renamed `request` only against another request's index.
--/
-def renamedSites (perm : Array Nat) (t : State) (tMoves : Array Move) : Array Bool :=
-  let roots := Array.range (min perm.size t.requests.size)
-  let joined := t.joins.any fun j => j.active && movedBy perm j.request
-  #[joined,
-    joined && tMoves.any fun (_, next) => !next.log.isEmpty,
-    roots.any fun i => movedBy perm i && t.requests[i]!.pc == .endJoin,
-    t.records.any fun r => movedBy perm r.request && (r.stage == .success || r.stage == .failure) && !r.creationLeft,
-    t.requests.any (·.pc == .waiting) && t.facts.any fun f => movedBy perm f.request,
-    t.lock != 0 && movedBy perm (t.lock - 1)]
-
-/--
-The exchange check at `s`, whose moves are `moves` and whose canonical key is `key`. For each exchange, the image's
-moves are the exchanged moves, matched by step, with the exchanged successors' keys and alike transitions (`sameLog`);
-an end state's verdicts stay; and the image's canonical key is `key`. Returns, for each site of `renamedSites`, 1 where
-some exchange handed it a renamed index.
--/
-def exchangeCheck (sys : System) (impl : Impl) (c : ClassSearch) (s : State)
-    (moves : Array Move) (key : MemoKey) : Except String (Array Nat) := do
-  let n := sys.roots.size
-  let mut sites := Array.replicate 6 false
-  for perm in c.perms do
-    if perm == Array.range n then continue
-    let rename := fun (i : Nat) => if i < n then perm[i]! else i
-    let t := s.exchange sys perm c.control
-    let tMoves ← match movesOf sys impl t with
-      | .ok tMoves => pure tMoves
-      | .error v => throw s!"exchange check: exchange {perm} gives an image whose moves fail property {v.property}: {v.message}"
-    unless tMoves.size == moves.size do
-      throw s!"exchange check: exchange {perm} turns {moves.size} moves into {tMoves.size}"
-    for (step, next) in moves do
-      let want : Step := if step.kind == 0 then {step with actor := rename step.actor} else step
-      let some (_, image) := tMoves.find? (·.1 == want) |
-        throw s!"exchange check: exchange {perm} has no move {reprStr want}"
-      unless image.memoKey == (next.exchange sys perm c.control).memoKey do
-        throw s!"exchange check: under exchange {perm}, {reprStr want} reaches another state"
-      unless sameLog next.log image.log do
-        throw s!"exchange check: under exchange {perm}, {reprStr want}'s transitions differ"
-    if moves.isEmpty && !(isComplete t == isComplete s && allowedUnfinished t == allowedUnfinished s &&
-        unendedLife t == unendedLife s) then
-      throw s!"exchange check: exchange {perm} changes the end state's verdicts"
-    unless (← c.canonical sys t).2.1 == key do
-      throw s!"exchange check: exchange {perm} gives an image of another class"
-    sites := (sites.zip (renamedSites perm t tMoves)).map fun (a, b) => a || b
-  return sites.map fun b => if b then 1 else 0
 
 /-- A done root has ended; a done slot of a record's work waits for its next request, so it ranks lowest. -/
 def pcRank (q : RequestRow) : Nat :=
@@ -3307,22 +3066,19 @@ def State.rank (s : State) : Nat :=
 /--
 What the search checks at a state it meets for the first time, and the moves it found there. A violation
 comes with the move it names: the one whose transitions diverged, or the one that did not raise the rank.
-The state stands for `weight` states, its class's in the class search, which also runs the exchange check at it when
-`classes?` asks.
 -/
 def checkState (sys : System) (impl : Impl) (decodeCheck rankCheck : Bool) (s : State) (key : MemoKey)
-    (stats : Stats) (pulse? : Option (IO.Ref Stats)) (weight : Nat := 1) (classes? : Option ClassSearch := none) :
-    IO (Except (Violation × Option Step) (Array Move × Stats)) := do
+    (stats : Stats) (pulse? : Option (IO.Ref Stats)) : IO (Except (Violation × Option Step) (Array Move × Stats)) := do
   if decodeCheck && key.decode != some s.keyFields then
     return .error ({property := 0, message := "memo key decode check: the key does not decode to this state's compared fields"}, none)
   let s := {s with log := #[]}
-  let mut stats := {stats with states := stats.states + weight}
-  if stats.states / 4096 != (stats.states - weight) / 4096 then
+  let mut stats := {stats with states := stats.states + 1}
+  if stats.states % 4096 == 0 then
     if let some pulse := pulse? then pulse.set stats
   let moves ← match movesOf sys impl s with
     | .error violation => return .error (violation, none)
     | .ok moves => pure moves
-  stats := {stats with transitions := stats.transitions + weight * moves.size}
+  stats := {stats with transitions := stats.transitions + moves.size}
   if rankCheck then
     let rank := s.rank
     if let some (step, next) := moves.find? (·.2.rank ≤ rank) then
@@ -3347,30 +3103,8 @@ def checkState (sys : System) (impl : Impl) (decodeCheck rankCheck : Bool) (s : 
       if let some id := unendedLife s then
         let r := s.records[id]!
         return .error ({property := 6, message := s!"record {id}'s life did not end with its work: live={r.live} count={r.count}"}, none)
-    stats := if complete then {stats with completeEnds := stats.completeEnds + weight}
-      else {stats with stuckEnds := stats.stuckEnds + weight}
-  if let some c := classes? then
-    if c.checks s.rank then
-      match exchangeCheck sys impl c s moves key with
-      | .error message => return .error ({property := 0, message}, none)
-      | .ok sites =>
-        stats := {stats with exchangeSites := addCounts stats.exchangeSites sites, checkedStates := stats.checkedStates + 1}
-    else if c.check then
-      stats := {stats with uncheckedStates := stats.uncheckedStates + 1}
-      if c.samples key then
-        -- A sampled state also has each canonical form found both ways (`ClassSearch.canonical`), its own included.
-        let both := {c with compareForms := true}
-        match both.canonical sys s with
-        | .error message => return .error ({property := 0, message := s!"sampled {message}"}, none)
-        | .ok (_, own, _) =>
-          unless own == key do
-            return .error ({property := 0, message := "sampled canonical form check: a stored state is not its own canonical image"}, none)
-        match exchangeCheck sys impl both s moves key with
-        | .error message => return .error ({property := 0, message := s!"sampled {message}"}, none)
-        | .ok sites =>
-          stats := {stats with
-            sampledSites := addCounts stats.sampledSites sites, sampledStates := stats.sampledStates + 1,
-            sampledEndStates := stats.sampledEndStates + if moves.isEmpty then 1 else 0}
+    stats := if complete then {stats with completeEnds := stats.completeEnds + 1}
+      else {stats with stuckEnds := stats.stuckEnds + 1}
   return .ok (moves, stats)
 
 mutual
@@ -3685,8 +3419,7 @@ A merger's open states of one rank in `exploreParallel`. Each key's codes after 
 behind their length (LEB128), and a key's place is its chunk's index times `chunkSpan` plus its offset. `places`
 holds each entry's fingerprint and its key's place, and each slot a fingerprint and 1 + an entry (0 when empty), in
 raw bytes as in `Memo`. An entry's blob holds its representative's `packRest` bytes behind their length, then its
-route (`pushIndex`). Its path count is in `counts` and `wide` (`countAt`), and its class's size, one state but in the
-class search, is its byte of `classes`; `weight` sums them.
+route (`pushIndex`). Its path count is in `counts` and `wide` (`countAt`).
 -/
 structure OpenRank where
   slots : ByteArray := .empty
@@ -3696,15 +3429,11 @@ structure OpenRank where
   blobs : Array ByteArray := #[]
   counts : ByteArray := .empty
   wide : Std.HashMap Nat Nat := {}
-  classes : ByteArray := .empty
-  weight : Nat := 0
   deriving Inhabited
 
 def OpenRank.size (o : OpenRank) : Nat := o.counts.size / 24
 
 def OpenRank.count (o : OpenRank) (entry : Nat) : Count := countAt o.counts o.wide entry
-
-def OpenRank.classSize (o : OpenRank) (entry : Nat) : Nat := (o.classes.get! entry).toNat
 
 def OpenRank.place (o : OpenRank) (entry : Nat) : Nat := (readU64 o.places (16 * entry + 8)).toNat
 
@@ -3762,21 +3491,21 @@ partial def OpenRank.probe (o : OpenRank) (fp : UInt64) (b : ByteArray) (start l
   else o.probe fp b start length ((slot + 1) % (o.slots.size / 16))
 
 def OpenRank.grow : OpenRank → OpenRank
-  | ⟨_, bits, chunks, places, blobs, counts, wide, classes, weight⟩ => Id.run do
+  | ⟨_, bits, chunks, places, blobs, counts, wide⟩ => Id.run do
     let bits := if bits == 0 then 4 else bits + 1
     let mut slots := zeroSlots bits
     for entry in [0:counts.size / 24] do
       let fp := readU64 places (16 * entry)
       let slot := freeSlot slots (homeSlot bits fp)
       slots := writeU64 (writeU64 slots (16 * slot) fp) (16 * slot + 8) (entry.toUInt64 + 1)
-    return ⟨slots, bits, chunks, places, blobs, counts, wide, classes, weight⟩
+    return ⟨slots, bits, chunks, places, blobs, counts, wide⟩
 
 /--
-Adds `count` paths through one move to the state whose key is the `length` bytes of `b` from `start`, of a class of
-`size` states. A new state takes the move's table fields and route, `b`'s bytes at `restAt` and `routeAt`; a known one
-takes them when the move's route comes first, since the depth-first search keeps the state that it meets first.
+Adds `count` paths through one move to the state whose key is the `length` bytes of `b` from `start`. A new state takes
+the move's table fields and route, `b`'s bytes at `restAt` and `routeAt`; a known one takes them when the move's route
+comes first, since the depth-first search keeps the state that it meets first.
 -/
-def OpenRank.offer (o : OpenRank) (b : ByteArray) (start length limbs : Nat) (count : Count) (size : Nat)
+def OpenRank.offer (o : OpenRank) (b : ByteArray) (start length limbs : Nat) (count : Count)
     (restAt restLength routeAt routeLength : Nat) : OpenRank :=
   let o := if 4 * (o.size + 1) > 3 * (o.slots.size / 16) then o.grow else o
   let fp := readU64 b start
@@ -3786,13 +3515,13 @@ def OpenRank.offer (o : OpenRank) (b : ByteArray) (start length limbs : Nat) (co
     let earlier := routeBeforeAt b routeAt (routeAt + routeLength) known (routeStart known) known.size
     let sum := (o.count entry).add limbs count
     match o with
-    | ⟨slots, bits, chunks, places, blobs, counts, wide, classes, weight⟩ =>
+    | ⟨slots, bits, chunks, places, blobs, counts, wide⟩ =>
       let (counts, wide) := storeCount counts wide entry sum
       let blobs := if earlier then blobs.set! entry (makeBlob b restAt restLength b routeAt routeLength) else blobs
-      ⟨slots, bits, chunks, places, blobs, counts, wide, classes, weight⟩
+      ⟨slots, bits, chunks, places, blobs, counts, wide⟩
   | (slot, none) =>
     match o with
-    | ⟨slots, bits, chunks, places, blobs, counts, wide, classes, weight⟩ =>
+    | ⟨slots, bits, chunks, places, blobs, counts, wide⟩ =>
       let body := length - 8
       let chunks :=
         if chunks.size > 0 && chunks[chunks.size - 1]!.size + body + 5 ≤ chunkLimit (chunks.size - 1) then chunks
@@ -3808,15 +3537,15 @@ def OpenRank.offer (o : OpenRank) (b : ByteArray) (start length limbs : Nat) (co
         | none => wide
       ⟨writeU64 (writeU64 slots (16 * slot) fp) (16 * slot + 8) (entry.toUInt64 + 1), bits, chunks,
         pushU64 (pushU64 places fp) place.toUInt64, blobs.push (makeBlob b restAt restLength b routeAt routeLength),
-        pushU64 (pushU64 (pushU64 counts count.l0) count.l1) count.l2, wide, classes.push size.toUInt8, weight + size⟩
+        pushU64 (pushU64 (pushU64 counts count.l0) count.l1) count.l2, wide⟩
 
 /--
-A move's record for `Shard.merge`: the next state's rank and key, its `packRest` bytes, its route, its paths and its
-class's size, so that a merger reads nothing else. `paths` holds the count's LEB128 bytes, which all of a state's moves
-share, since a count is often too large for one machine word.
+A move's record for `Shard.merge`: the next state's rank and key, its `packRest` bytes, its route and its paths, so
+that a merger reads nothing else. `paths` holds the count's LEB128 bytes, which all of a state's moves share, since a
+count is often too large for one machine word.
 -/
 def pushRecord (out : ByteArray) (rank : Nat) (key : MemoKey) (rest : ByteArray) (restAt restLength : Nat)
-    (route : ByteArray) (routeAt routeLength : Nat) (index? : Option Nat) (paths : ByteArray) (size : Nat) : ByteArray :=
+    (route : ByteArray) (routeAt routeLength : Nat) (index? : Option Nat) (paths : ByteArray) : ByteArray :=
   let out := putLEB (putLEB out rank) key.bytes.size
   let out := key.bytes.copySlice 0 out out.size key.bytes.size (exact := false)
   let out := putLEB out restLength
@@ -3829,7 +3558,7 @@ def pushRecord (out : ByteArray) (rank : Nat) (key : MemoKey) (rest : ByteArray)
   let out := match index? with
     | none => out
     | some index => pushIndex out index
-  (paths.copySlice 0 out out.size paths.size (exact := false)).push size.toUInt8
+  paths.copySlice 0 out out.size paths.size (exact := false)
 
 /-- A run of expanded entries: each merger's records, the paths of the run's end states, its violations by part and entry. -/
 structure Expanded where
@@ -3840,12 +3569,10 @@ structure Expanded where
 /--
 Expands entries `first` to `stop` of part `part`: checks each state rebuilt from its key and blob as the depth-first
 search checks the state it meets, and records each move for the merger of its next state. The decode check also
-re-encodes each rebuilt state and decodes each move's key. With `classes?`, each entry stands for its class, and each
-move's record holds its next state's canonical image (`State.canonical`) and that class's size.
+re-encodes each rebuilt state and decodes each move's key.
 -/
 def expandRange (sys : System) (impl : Impl) (decodeCheck : Bool) (mergers : Nat) (parts : Array OpenRank)
-    (part first stop : Nat) (stats : Stats) (pulse? : Option (IO.Ref Stats)) (classes? : Option ClassSearch) :
-    IO (Expanded × Stats) := do
+    (part first stop : Nat) (stats : Stats) (pulse? : Option (IO.Ref Stats)) : IO (Expanded × Stats) := do
   let o := parts[part]!
   let mut outs : Array ByteArray := Array.replicate mergers .empty
   let mut ends := 0
@@ -3864,38 +3591,28 @@ def expandRange (sys : System) (impl : Impl) (decodeCheck : Bool) (mergers : Nat
         violations := violations.push (part, entry,
           {property := 0, message := "parallel search rebuild check: a state rebuilt from its key and blob encodes to other fields"}, none)
       else
-        let size := o.classSize entry
-        match ← checkState sys impl false true s key stats pulse? size classes? with
+        match ← checkState sys impl false true s key stats pulse? with
         | .error (violation, step?) => violations := violations.push (part, entry, violation, step?)
         | .ok (moves, checked) =>
-          stats := if classes?.isSome then
-              {checked with classSizes := addCounts checked.classSizes ((Array.replicate (size + 1) 0).set! size 1)}
-            else checked
+          stats := checked
           let count := o.count entry
           let pathBytes := count.leb
           if moves.isEmpty then ends := ends + count.toNat
           let routeAt := restAt + restLength
           let mut index := 0
-          for (step, moved) in moves do
-            let form : Except String (State × MemoKey × Nat) := match classes? with
-              | some c => (c.canonical sys moved).map fun form => (form.1, form.2.1, c.perms.size / form.2.2)
-              | none => .ok (moved, moved.memoKey, 1)
-            match form with
-            | .error message =>
-              violations := violations.push (part, entry, {property := 0, message}, some step)
+          for (step, next) in moves do
+            let nextKey := next.memoKey
+            if decodeCheck && nextKey.decode != some next.keyFields then
+              violations := violations.push (part, entry,
+                {property := 0, message := "memo key decode check: the key does not decode to this state's compared fields"}, some step)
               break
-            | .ok (next, nextKey, nextSize) =>
-              if decodeCheck && nextKey.decode != some next.keyFields then
-                violations := violations.push (part, entry,
-                  {property := 0, message := "memo key decode check: the key does not decode to this state's compared fields"}, some step)
-                break
-              let shard := (next.fingerprint % mergers.toUInt64).toNat
-              outs := if sameTable next.table s.table then
-                  outs.modify shard (pushRecord · next.rank nextKey blob restAt restLength blob routeAt (blob.size - routeAt) (some index) pathBytes nextSize)
-                else
-                  let packed := packRest next.table
-                  outs.modify shard (pushRecord · next.rank nextKey packed 0 packed.size blob routeAt (blob.size - routeAt) (some index) pathBytes nextSize)
-              index := index + 1
+            let shard := (next.fingerprint % mergers.toUInt64).toNat
+            outs := if sameTable next.table s.table then
+                outs.modify shard (pushRecord · next.rank nextKey blob restAt restLength blob routeAt (blob.size - routeAt) (some index) pathBytes)
+              else
+                let packed := packRest next.table
+                outs.modify shard (pushRecord · next.rank nextKey packed 0 packed.size blob routeAt (blob.size - routeAt) (some index) pathBytes)
+            index := index + 1
   return ({outs, ends, violations}, stats)
 
 def deliver (inboxes : Array (IO.Ref (Array ByteArray))) (outs : Array ByteArray) : IO Unit := do
@@ -3913,7 +3630,7 @@ merger has more than `backlog` runs waiting so that a slow merge does not pile t
 -/
 def expandWorker (sys : System) (impl : Impl) (decodeCheck : Bool) (mergers : Nat) (parts : Array OpenRank)
     (runs : Array (Nat × Nat × Nat)) (claim : IO.Ref Nat) (inboxes : Array (IO.Ref (Array ByteArray))) (backlog : Nat)
-    (stats : Stats) (pulse : IO.Ref Stats) (classes? : Option ClassSearch) :
+    (stats : Stats) (pulse : IO.Ref Stats) :
     IO (Stats × Nat × Array (Nat × Nat × Violation × Option Step)) := do
   let mut stats := stats
   let mut ends := 0
@@ -3926,7 +3643,7 @@ def expandWorker (sys : System) (impl : Impl) (decodeCheck : Bool) (mergers : Na
       match runs[i]? with
       | none => break
       | some (part, first, stop) =>
-        let (expanded, checked) ← expandRange sys impl decodeCheck mergers parts part first stop stats (some pulse) classes?
+        let (expanded, checked) ← expandRange sys impl decodeCheck mergers parts part first stop stats (some pulse)
         stats := checked
         ends := ends + expanded.ends
         violations := violations ++ expanded.violations
@@ -3955,13 +3672,12 @@ def Shard.merge : Shard → ByteArray → Shard
       let (restLength, restAt) := readLEBAt out (start + length) 0 0
       let (routeLength, routeAt) := readLEBAt out (restAt + restLength) 0 0
       let (count, next) := readCountAt out limbs (routeAt + routeLength) (routeAt + routeLength) 0 0 0 0
-      let size := (out.get! next).toNat
       if rank ≥ layers.size then
         layers := layers ++ Array.replicate (rank + 1 - layers.size) {}
       let before := layers[rank]!.size
-      layers := layers.modify rank (·.offer out start length limbs count size restAt restLength routeAt routeLength)
-      if layers[rank]!.size > before then held := held + size
-      pos := next + 1
+      layers := layers.modify rank (·.offer out start length limbs count restAt restLength routeAt routeLength)
+      if layers[rank]!.size > before then held := held + 1
+      pos := next
     return ⟨layers, held, limbs⟩
 
 /-- Takes rank `rank`'s states out of the shard. -/
@@ -3969,16 +3685,12 @@ def Shard.take (rank : Nat) : Shard → OpenRank × Shard
   | ⟨layers, held, limbs⟩ =>
     let part := layers.getD rank {}
     let layers := if rank < layers.size then layers.set! rank {} else layers
-    (part, ⟨layers, held - part.weight, limbs⟩)
+    (part, ⟨layers, held - part.size, limbs⟩)
 
-/--
-A merger's answer to a call: its part of the rank called, the open states that it held before handing it over, and
-the entries of its open ranks.
--/
+/-- A merger's answer to a call: its part of the rank called, and the open states that it held before handing it over. -/
 structure Handover where
   part : OpenRank
   held : Nat
-  entries : Nat := 0
   deriving Inhabited
 
 /-- A call to a merger: hand over rank `rank?`'s part, or, with `none`, stop. -/
@@ -4008,10 +3720,9 @@ def merger (limbs : Nat) (inbox : IO.Ref (Array ByteArray)) (calls : IO.Ref (Opt
           break
         | some rank =>
           let held := shard.held
-          let entries := shard.layers.foldl (· + ·.size) 0
           let (part, rest) := shard.take rank
           shard := rest
-          call.reply.resolve ({part, held, entries} : Handover)
+          call.reply.resolve ({part, held} : Handover)
 
 /-- Calls every merger with `rank?` and waits for their answers. -/
 def callMergers (calls : Array (IO.Ref (Option MergerCall))) (rank? : Option Nat) : IO (Array Handover) := do
@@ -4043,29 +3754,18 @@ def addStats (a b : Stats) : Stats :=
   {a with
     states := a.states + b.states, transitions := a.transitions + b.transitions,
     completeEnds := a.completeEnds + b.completeEnds, stuckEnds := a.stuckEnds + b.stuckEnds,
-    compared := a.compared + b.compared, comparedNs := a.comparedNs + b.comparedNs, writes := addWrites a.writes b.writes,
-    classSizes := addCounts a.classSizes b.classSizes, exchangeSites := addCounts a.exchangeSites b.exchangeSites,
-    checkedStates := a.checkedStates + b.checkedStates, uncheckedStates := a.uncheckedStates + b.uncheckedStates,
-    sampledStates := a.sampledStates + b.sampledStates, sampledEndStates := a.sampledEndStates + b.sampledEndStates,
-    sampledSites := addCounts a.sampledSites b.sampledSites}
+    compared := a.compared + b.compared, comparedNs := a.comparedNs + b.comparedNs, writes := addWrites a.writes b.writes}
 
-/--
-The steps of the route in `blob` from `pos` on, taken from `s`, and the state that they reach. With `classes?`, the
-search stored each state's canonical image, so each step is taken from the canonical image of the state before it.
--/
-partial def replayRoute (sys : System) (impl : Impl) (classes? : Option ClassSearch) (blob : ByteArray) (pos : Nat)
-    (steps : Array Step) (s : State) : Option (List Step × State) :=
+/-- The steps of the route in `blob` from `pos` on, taken from `s`, and the state that they reach. -/
+partial def replayRoute (sys : System) (impl : Impl) (blob : ByteArray) (pos : Nat) (steps : Array Step) (s : State) :
+    Option (List Step × State) :=
   if pos ≥ blob.size then some (steps.toList, s)
   else
     let (index, pos) := readIndex blob pos
     match movesOf sys impl s with
     | .ok moves =>
       match moves[index]? with
-      | some (step, next) =>
-        let next := match classes? with
-          | some c => (next.canonical sys c.perms c.control).1
-          | none => next
-        replayRoute sys impl classes? blob pos (steps.push step) {next with log := #[]}
+      | some (step, next) => replayRoute sys impl blob pos (steps.push step) {next with log := #[]}
       | none => none
     | .error _ => none
 
@@ -4077,15 +3777,12 @@ def earlierViolation (parts : Array OpenRank) (a b : Nat × Nat × Violation × 
   if routeBeforeAt blobB (routeStart blobB) blobB.size blobA (routeStart blobA) blobA.size then b else a
 
 /-- The counterexample at `found`'s state, with the steps of its route from the initial state (`replayRoute`). -/
-def parallelCounterexample (sys : System) (impl : Impl) (classes? : Option ClassSearch) (parts : Array OpenRank)
+def parallelCounterexample (sys : System) (impl : Impl) (parts : Array OpenRank)
     (found : Nat × Nat × Violation × Option Step) : Counterexample :=
   let (part, entry, violation, step?) := found
   let o := parts[part]!
   let blob := o.blobs[entry]!
-  let start := match classes? with
-    | some c => (((initial sys).canonical sys c.perms c.control).1)
-    | none => initial sys
-  match replayRoute sys impl classes? blob (routeStart blob) #[] {start with log := #[]} with
+  match replayRoute sys impl blob (routeStart blob) #[] {initial sys with log := #[]} with
   | some (steps, s) =>
     if s.memoKey == o.key entry then {violation, trace := steps ++ step?.toList, state := s}
     else
@@ -4095,15 +3792,6 @@ def parallelCounterexample (sys : System) (impl : Impl) (classes? : Option Class
     {violation := {property := 0, message := s!"parallel search: the route to a violation takes a move that is not there: {violation.message}"},
      trace := [], state := initial sys}
 
-/-- `STORE_ONCE_MODEL_CLASS_CHECK_RANK`: the highest rank at which the class search's exchange check runs. -/
-def classCheckRank : IO (Option Nat) := do
-  let some text ← IO.getEnv "STORE_ONCE_MODEL_CLASS_CHECK_RANK" | return none
-  let some rank := text.toNat? | throw <| IO.userError "STORE_ONCE_MODEL_CLASS_CHECK_RANK must be a rank"
-  return some rank
-
-/-- The rank up to which the class search runs its exchange check on any node. -/
-def checkRankFloor : Nat := 2220
-
 /-- The trimmed output of `cmd args`, or "" when it fails. -/
 def commandOutput (cmd : String) (args : Array String) : IO String := do
   try
@@ -4111,106 +3799,118 @@ def commandOutput (cmd : String) (args : Array String) : IO String := do
     return if out.exitCode == 0 then out.stdout.trimAscii.toString else ""
   catch _ => return ""
 
-/-- The value after the colon of the first line of `path` that starts with `field`, trimmed, or "". -/
-def fileField (path field : String) : IO String := do
+def statField (path key : String) : IO Nat := do
   try
-    let lines := (← IO.FS.readFile path).splitOn "\n"
-    return ((lines.find? (·.startsWith field)).map fun line =>
-      (String.intercalate ":" ((line.splitOn ":").drop 1)).trimAscii.toString).getD ""
-  catch _ => return ""
+    let text ← IO.FS.readFile path
+    return ((text.splitOn "\n").findSome? fun line =>
+      match line.splitOn " " with
+      | [k, v] => if k == key then v.trimAscii.toString.toNat? else none
+      | _ => none).getD 0
+  catch _ => return 0
 
-/-- The Node object's `node.kubernetes.io/instance-type` label, read with the pod's service account token, or "". -/
-def nodeLabelType : IO String := do
-  let tokenPath := "/var/run/secrets/kubernetes.io/serviceaccount/token"
-  let some node ← IO.getEnv "POOL_NODE" | return ""
-  unless (← System.FilePath.pathExists tokenPath) do return ""
-  let token := (← IO.FS.readFile tokenPath).trimAscii.toString
-  let json ← commandOutput "curl" #["-fsS", "-m", "5", "--cacert", "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
-    "-H", s!"Authorization: Bearer {token}", s!"https://kubernetes.default.svc/api/v1/nodes/{node}"]
-  return (((json.splitOn "\"node.kubernetes.io/instance-type\"")[1]?).bind fun rest => (rest.splitOn "\"")[1]?).getD ""
-
-/--
-The node's machine type and its source, from the first of three that answers: the metadata server's
-`instance/machine-type`, the Node object's label (`nodeLabelType`), or the CPU model with the node's CPU count and
-memory per CPU (the gate's pods run on the host kernel, so `/proc/cpuinfo`, `/sys` and `/proc/meminfo` show the node).
-Prints each source's answer.
--/
-def nodeMachineType : IO (String × String) := do
-  let metadata := ((← commandOutput "curl" #["-fsS", "-m", "5", "-H", "Metadata-Flavor: Google",
-    "http://metadata.google.internal/computeMetadata/v1/instance/machine-type"]).splitOn "/").getLast!
-  let label ← nodeLabelType
-  let model ← fileField "/proc/cpuinfo" "model name"
-  let present ← commandOutput "cat" #["/sys/devices/system/cpu/present"]
-  let cpus := (((present.splitOn "-").getLast!.toNat?).map (· + 1)).getD 0
-  let memKb := (((← fileField "/proc/meminfo" "MemTotal").splitOn " ")[0]?.bind String.toNat?).getD 0
-  let family := if (model.splitOn "9B45").length > 1 then "c4d" else if (model.splitOn "9B14").length > 1 then "c3d"
-    else if (model.splitOn "7B13").length > 1 then "c2d" else ""
-  let band := if memKb ≥ 7 * 1048576 * cpus then "highmem" else if memKb ≥ 3 * 1048576 * cpus then "standard" else "highcpu"
-  let byCpu := if family.isEmpty || cpus == 0 then "" else s!"{family}-{band}-{cpus}"
-  IO.println s!"node-type-sources metadata={metadata} node-label={label} cpu-model={model} host-cpus={cpus} mem-total-kb={memKb} by-cpu={byCpu}"
-  return if !metadata.isEmpty then (metadata, "metadata") else if !label.isEmpty then (label, "node-label")
-    else if !byCpu.isEmpty then (byCpu, "cpu-model") else ("", "none")
+structure CgroupMemory where
+  limit : Nat
+  current : Nat
+  file : Nat
+  shmem : Nat
+  dirty : Nat
+  writeback : Nat
 
 /--
-The check's rank bound on this node: `STORE_ONCE_MODEL_CLASS_CHECK_RANK`, or, when
-`STORE_ONCE_MODEL_CLASS_CHECK_RANK_TYPE` names a machine type, that rank only on a node of that type and
-`checkRankFloor` on any other or where no source gives the type; with the words for `sweep-start` and `sweep-done`.
+Clean file pages are reclaimed before a kill, so they are left out; tmpfs (`shmem`), dirty and writeback
+pages cannot be dropped at once, so they stay in the charge.
 -/
-def classCheckRankChoice : IO (Option (Nat × String)) := do
-  let some rank ← classCheckRank | return none
-  let some wanted ← IO.getEnv "STORE_ONCE_MODEL_CLASS_CHECK_RANK_TYPE" | return some (rank, s!" class-check-rank={rank}")
-  let (type, source) ← nodeMachineType
-  let taken := if type == wanted then rank else checkRankFloor
-  return some (taken, s!" class-check-rank={taken} class-check-rank-type={wanted} node-type={if type.isEmpty then "unread" else type} node-type-source={source}")
-
-/-- `STORE_ONCE_MODEL_CLASS_SAMPLE_PPM`: the parts per million of the states above the check's rank bound that it samples. -/
-def classSamplePpm : IO (Option Nat) := do
-  let some text ← IO.getEnv "STORE_ONCE_MODEL_CLASS_SAMPLE_PPM" | return none
-  let some ppm := text.toNat? | throw <| IO.userError "STORE_ONCE_MODEL_CLASS_SAMPLE_PPM must be parts per million"
-  unless 0 < ppm && ppm ≤ 1000000 do
-    throw <| IO.userError "STORE_ONCE_MODEL_CLASS_SAMPLE_PPM must be above 0 and at most 1000000"
-  return some ppm
-
-/-- `STORE_ONCE_MODEL_CLASS_SAMPLE_SEED`: the seed of the sampling hash (`sampleHash`), 0 when unset. -/
-def classSampleSeed : IO (Option Nat) := do
-  let some text ← IO.getEnv "STORE_ONCE_MODEL_CLASS_SAMPLE_SEED" | return none
-  let some seed := text.toNat? | throw <| IO.userError "STORE_ONCE_MODEL_CLASS_SAMPLE_SEED must be a natural number"
-  return some seed
+def CgroupMemory.charge (m : CgroupMemory) : Nat :=
+  m.current - (m.file - m.shmem - m.dirty - m.writeback)
 
 /--
-The class search that `STORE_ONCE_MODEL_CLASSES=1` asks for, with the exchange check that
-`STORE_ONCE_MODEL_CLASS_CHECK=1` adds at every state, or, with the rank bound `checkRank?` (`classCheckRankChoice`), at
-each state of rank at most that bound and at the states above it that `STORE_ONCE_MODEL_CLASS_SAMPLE_PPM` samples, and
-the renaming that `STORE_ONCE_MODEL_CLASS_CONTROL` names (`ExchangeControl`).
+The limit and charge come from the cgroup files that the kernel's memory kill acts on, so a sandbox's
+own charge counts too (cgroup v2, else v1).
 -/
-def classSearchOf (sys : System) (checkRank? : Option Nat) : IO (Option ClassSearch) := do
-  if (← IO.getEnv "STORE_ONCE_MODEL_CLASSES") != some "1" then return none
-  let control : ExchangeControl ← match ← IO.getEnv "STORE_ONCE_MODEL_CLASS_CONTROL" with
-    | none => pure ExchangeControl.sound
-    | some "factsKept" => pure .factsKept
-    | some "placeholderRenamed" => pure .placeholderRenamed
-    | some "lockKept" => pure .lockKept
-    | some other =>
-      throw <| IO.userError s!"STORE_ONCE_MODEL_CLASS_CONTROL must be factsKept, placeholderRenamed or lockKept, not {other}"
-  let check := checkRank?.isSome || (← IO.getEnv "STORE_ONCE_MODEL_CLASS_CHECK") == some "1"
-  let compareForms := (← IO.getEnv "STORE_ONCE_MODEL_CANONICAL_CHECK") == some "1"
-  let samplePpm := (← classSamplePpm).getD 0
-  let sampleSeed := (← classSampleSeed).getD 0
-  return some {perms := rootExchanges sys, check, checkRank?, samplePpm, sampleSeed, control, compareForms}
+def cgroupMemory : IO (Option CgroupMemory) := do
+  for (dir, limitFile, currentFile, keys) in
+      [("/sys/fs/cgroup/", "memory.max", "memory.current", ("file", "shmem", "file_dirty", "file_writeback")),
+       ("/sys/fs/cgroup/memory/", "memory.limit_in_bytes", "memory.usage_in_bytes",
+         ("total_cache", "total_shmem", "total_dirty", "total_writeback"))] do
+    try
+      if let some limit := (← IO.FS.readFile (dir ++ limitFile)).trimAscii.toString.toNat? then
+        if let some current := (← IO.FS.readFile (dir ++ currentFile)).trimAscii.toString.toNat? then
+          let stat := dir ++ "memory.stat"
+          let file ← statField stat keys.1
+          let shmem ← statField stat keys.2.1
+          let dirty ← statField stat keys.2.2.1
+          let writeback ← statField stat keys.2.2.2
+          return some {limit, current, file, shmem, dirty, writeback}
+    catch _ => pure ()
+  return none
+
+/-- The bounded search's time stop in seconds since the test started, which leaves room before its 84,000 s timeout. -/
+def stopSeconds : Nat := 80000
+
+/-- The bounded search's memory stop in percent of the limit, which leaves room below `monitor`'s 85% guard. -/
+def stopPercent : Nat := 80
+
+/-- The test-only settings that lower `stopSeconds` and `stopPercent` for the small cases. -/
+def loweringSettings : List String := ["STORE_ONCE_MODEL_TEST_STOP_SECONDS", "STORE_ONCE_MODEL_TEST_STOP_PERCENT"]
+
+/-- `threshold`, or the value of the test-only setting `name`, which may only lower it. -/
+def lowered (name : String) (threshold : Nat) : IO Nat := do
+  let some text ← IO.getEnv name | return threshold
+  let some value := text.toNat? | throw <| IO.userError s!"{name} must be a whole number"
+  unless 0 < value && value < threshold do
+    throw <| IO.userError s!"{name} may only lower its threshold, so it must be above 0 and below {threshold}"
+  return value
+
+/--
+A bounded search's stop rule (`boundedStop`): its seconds and percent, the test's start on `IO.monoMsNow`'s clock, and
+the highest memory charge with its limit that `monitor` read since the last rank ended.
+-/
+structure Bound where
+  seconds : Nat
+  percent : Nat
+  testStart : Nat
+  charge : IO.Ref (Nat × Nat)
+
+/--
+The bounded search's stop rule, with the test's start from `STORE_ONCE_MODEL_TEST_START_MS` (the wall-clock milliseconds
+at which `test.sh` began, since the test's timeout counts from there) moved onto `IO.monoMsNow`'s clock.
+-/
+def boundOf (charge : IO.Ref (Nat × Nat)) : IO Bound := do
+  let seconds ← lowered "STORE_ONCE_MODEL_TEST_STOP_SECONDS" stopSeconds
+  let percent ← lowered "STORE_ONCE_MODEL_TEST_STOP_PERCENT" stopPercent
+  let some began := (← IO.getEnv "STORE_ONCE_MODEL_TEST_START_MS").bind String.toNat? |
+    throw <| IO.userError "the bounded search counts from the test's start, which test.sh sets in STORE_ONCE_MODEL_TEST_START_MS"
+  let some wall := (← commandOutput "date" #["+%s%3N"]).toNat? |
+    throw <| IO.userError "the bounded search needs the wall clock's milliseconds, and date gave none"
+  IO.println s!"bounded-search seconds={seconds} percent={percent} test-start-ms={began} read-at-ms={wall}"
+  (← IO.getStdout).flush
+  return {seconds, percent, testStart := (← IO.monoMsNow) - (wall - began), charge}
+
+/--
+Why a bounded search stops at the end of a rank, with the cause's reading: `seconds` have passed since the test
+started, or the highest charge that `monitor` read during that rank, as its 85% guard reads it, is at least `percent`
+of the limit. The reading starts again for the next rank.
+-/
+def boundedStop (b : Bound) : IO (Option String) := do
+  let (charge, limit) ← b.charge.modifyGet fun (charge, limit) => ((charge, limit), (0, limit))
+  let seconds := ((← IO.monoMsNow) - b.testStart) / 1000
+  if seconds ≥ b.seconds then return some s!"time seconds-since-test-start={seconds}"
+  if 0 < limit && charge * 100 ≥ limit * b.percent then return some s!"memory highest-charge={charge} limit={limit}"
+  return none
 
 /--
 The layered search (`exploreLayered`) on packed ranks, across the tasks whose pulses are `pulses`: the tasks expand
 each rank's states, rebuilt from their keys and blobs (`rebuild`), while the mergers add their moves to the higher
 ranks, each merger the states of its shard of fingerprints. Each state keeps its first route in move order, which makes
 its representative, and so its checks and counts, those of the depth-first search; a violation's trace replays that
-route. The class search (`classSearchOf`) keeps one canonical image of each class of states that differ only by
-exchanging root requests of one key, counts each class's states, and prints each rank's open states, the largest rank
-so far in states, as the full search counts them, the open classes, and the milliseconds since the search began,
-before it expands the rank.
+route. With `bound?`, a bounded search stops before a rank where `boundedStop` gives a cause, which is the end of the
+rank before it: each state of a lower rank was reached from states of lower ranks still, all of them expanded, so each
+was checked.
 -/
 def exploreParallel (sys : System) (impl : Impl) (decodeCheck : Bool) (pulses : Array (IO.Ref Stats))
-    (checkRank? : Option Nat) : IO (Except Counterexample Stats) := do
+    (bound? : Option Bound := none) : IO (Except Counterexample Stats) := do
   let started ← IO.monoMsNow
+  if let some b := bound? then b.charge.modify fun (_, limit) => (0, limit)
   let first := initial sys
   let firstKey := first.memoKey
   if decodeCheck && firstKey.decode != some first.keyFields then
@@ -4221,12 +3921,7 @@ def exploreParallel (sys : System) (impl : Impl) (decodeCheck : Bool) (pulses : 
   let mergers := mergerCount tasks
   let limbs := ((← IO.getEnv "STORE_ONCE_MODEL_COUNT_LIMBS").getD "3").toNat?.getD 0
   unless 1 ≤ limbs && limbs ≤ 3 do throw <| IO.userError "STORE_ONCE_MODEL_COUNT_LIMBS must be 1, 2 or 3"
-  let classes? ← classSearchOf sys checkRank?
-  let (first, firstKey, firstSize) ← match classes? with
-    | some c => do
-      let (image, imageKey, fixes) ← IO.ofExcept (c.canonical sys first)
-      pure (image, imageKey, c.perms.size / fixes)
-    | none => pure (first, firstKey, 1)
+  let trace := (← IO.getEnv "STORE_ONCE_MODEL_TRACE_SYSTEMS") == some "1"
   let inboxes ← (Array.range mergers).mapM fun _ => IO.mkRef (#[] : Array ByteArray)
   let calls ← (Array.range mergers).mapM fun _ => IO.mkRef (none : Option MergerCall)
   let mut running := #[]
@@ -4234,7 +3929,7 @@ def exploreParallel (sys : System) (impl : Impl) (decodeCheck : Bool) (pulses : 
     running := running.push (← IO.asTask (prio := .dedicated) (merger limbs inbox call))
   let firstRest := packRest first.table
   deliver inboxes <| (Array.replicate mergers ByteArray.empty).set! (first.fingerprint % mergers.toUInt64).toNat
-    (pushRecord .empty first.rank firstKey firstRest 0 firstRest.size .empty 0 0 none (putLEB .empty 1) firstSize)
+    (pushRecord .empty first.rank firstKey firstRest 0 firstRest.size .empty 0 0 none (putLEB .empty 1))
   let mut taskStats : Array Stats := Array.replicate tasks {}
   let mut paths := 0
   let mut peak := 1
@@ -4244,6 +3939,8 @@ def exploreParallel (sys : System) (impl : Impl) (decodeCheck : Bool) (pulses : 
   let mut ranksDone := 0
   let mut rank := first.rank
   let mut found? : Option Counterexample := none
+  let mut stopped? : Option (Nat × String) := none
+  let mut left := 0
   try
     repeat
       let handovers ← callMergers calls (some rank)
@@ -4253,12 +3950,18 @@ def exploreParallel (sys : System) (impl : Impl) (decodeCheck : Bool) (pulses : 
       peak := max peak (held + previous)
       let parts := handovers.map (·.part)
       let size := parts.foldl (fun n p => n + p.size) 0
-      let weight := parts.foldl (fun n p => n + p.weight) 0
       wideCounts := wideCounts + parts.foldl (fun n p => n + p.wide.size) 0
       if size > 0 then
-        largest := max largest weight
-        if classes?.isSome then
-          IO.println s!"class-rank rank={rank} open-states={held} largest-rank={largest} classes={size} open-classes={handovers.foldl (· + ·.entries) 0} elapsedMs={(← IO.monoMsNow) - started}"
+        -- A bounded search's counts up to R are checked against these lines of a search that does not stop.
+        if trace then
+          let done := taskStats.foldl addStats {}
+          IO.println s!"parallel-rank rank={rank} states-below={done.states} end-states-below={done.completeEnds + done.stuckEnds} open-states={held} elapsedMs={(← IO.monoMsNow) - started}"
+        if let some b := bound? then
+          if let some cause ← boundedStop b then
+            stopped? := some (rank - 1, cause)
+            left := held
+            break
+        largest := max largest size
         let figures : LayeredFigures :=
           {rank, ranksDone, openStates := held, peakOpenStates := peak, largestOpenRank := largest, parallel := true,
            wideCounts}
@@ -4268,7 +3971,7 @@ def exploreParallel (sys : System) (impl : Impl) (decodeCheck : Bool) (pulses : 
         if tasks ≤ 1 || size ≤ inlineStates then
           let mut stats := taskStats[0]!
           for (part, start, stop) in runs do
-            let (expanded, checked) ← expandRange sys impl decodeCheck mergers parts part start stop stats pulses[0]? classes?
+            let (expanded, checked) ← expandRange sys impl decodeCheck mergers parts part start stop stats pulses[0]?
             stats := checked
             paths := paths + expanded.ends
             violations := violations ++ expanded.violations
@@ -4282,7 +3985,7 @@ def exploreParallel (sys : System) (impl : Impl) (decodeCheck : Bool) (pulses : 
           for t in [0:max 1 (pulses.size - mergers)] do
             if let some pulse := pulses[t]? then
               workers := workers.push (← IO.asTask (prio := .dedicated)
-                (expandWorker sys impl decodeCheck mergers parts runs claim inboxes (4 * tasks) taskStats[t]! pulse classes?))
+                (expandWorker sys impl decodeCheck mergers parts runs claim inboxes (4 * tasks) taskStats[t]! pulse))
           let mut results := #[]
           for worker in workers do
             let (stats, ends, found) ← IO.ofExcept (← IO.wait worker)
@@ -4292,9 +3995,9 @@ def exploreParallel (sys : System) (impl : Impl) (decodeCheck : Bool) (pulses : 
           taskStats := results
         ranksDone := ranksDone + 1
         if let some found := violations[0]? then
-          found? := some (parallelCounterexample sys impl classes? parts (violations.foldl (earlierViolation parts) found))
+          found? := some (parallelCounterexample sys impl parts (violations.foldl (earlierViolation parts) found))
           break
-      previous := weight
+      previous := size
       rank := rank + 1
   finally
     discard <| callMergers calls none
@@ -4302,8 +4005,8 @@ def exploreParallel (sys : System) (impl : Impl) (decodeCheck : Bool) (pulses : 
   if let some e := found? then return .error e
   let stats := taskStats.foldl addStats {}
   let figures : LayeredFigures :=
-    {rank, ranksDone, openStates := 0, peakOpenStates := peak, largestOpenRank := largest, parallel := true,
-     wideCounts}
+    {rank, ranksDone, openStates := left, peakOpenStates := peak, largestOpenRank := largest, parallel := true,
+     wideCounts, stopped?}
   return .ok {stats with paths, layered? := some figures}
 
 structure RunResult where
@@ -4314,28 +4017,16 @@ structure RunResult where
   deriving Repr
 
 /--
-The class search's figures for its `sweep-done` line: entry `n` of `class-sizes` counts the classes of `n` states that
-it expanded, `exchange-sites` counts, for each site of `renamedSites`, the states at which the exchange check handed
-that site's input a renamed root index (states, not executions of the site), `checked-states` and `unchecked-states`
-count the expanded states at which the check ran and those above its rank bound, and `sampled-states`,
-`sampled-end-states` and `sampled-sites` count the unchecked states that the sample checked, as the other figures do.
--/
-def classFigures (stats : Stats) : String :=
-  if stats.classSizes.isEmpty then "" else
-    s!" class-sizes={stats.classSizes} exchange-sites={stats.exchangeSites} checked-states={stats.checkedStates} unchecked-states={stats.uncheckedStates} sampled-states={stats.sampledStates} sampled-end-states={stats.sampledEndStates} sampled-sites={stats.sampledSites}"
-
-/--
-With pulses in `parallel`, those tasks search the system together (`exploreParallel`), with the class search's check
-bound `checkRank?`; with none, one thread searches it as `STORE_ONCE_MODEL_SEARCH` says, where `parallel` means the
-depth-first search.
+With pulses in `parallel`, those tasks search the system together (`exploreParallel`), bounded by `bound?`; with none,
+one thread searches it as `STORE_ONCE_MODEL_SEARCH` says, where `parallel` means the depth-first search.
 -/
 def runSystem (sys : System) (impl : Impl) (pulse? : Option (IO.Ref Stats) := none)
-    (parallel : Array (IO.Ref Stats) := #[]) (checkRank? : Option Nat := none) : IO RunResult := do
+    (parallel : Array (IO.Ref Stats) := #[]) (bound? : Option Bound := none) : IO RunResult := do
   if let some pulse := pulse? then pulse.set {}
   for pulse in parallel do pulse.set {}
   let decodeCheck := (← IO.getEnv "STORE_ONCE_MODEL_DECODE_CHECK") == some "1"
   let search ← IO.getEnv "STORE_ONCE_MODEL_SEARCH"
-  let result ← if !parallel.isEmpty then exploreParallel sys impl decodeCheck parallel checkRank? else
+  let result ← if !parallel.isEmpty then exploreParallel sys impl decodeCheck parallel bound? else
     match search with
     | some "layered" => exploreLayered sys impl decodeCheck pulse?
     | none | some "parallel" => do
@@ -4402,6 +4093,12 @@ def fixed : Array System := #[
   {name := "tworepeat", programs := #[#[.spawn], #[.fetch 0, .spawn], #[.spawn], #[.spawn], #[.spawn], #[.spawn]],
     continuations := #[#[.fetch 2], #[], #[.fetch 3, .fetch 1], #[.fetch 4, .fetch 5], #[.fetch 3], #[.fetch 2]],
     roots := #[0, 1, 4, 5]},
+  -- The model systems of sweep systems 26752 and 26756 (`modelSystems`), whose three-root forms only a bounded
+  -- search reaches (`boundedStop`).
+  {name := "model26752", programs := #[#[.spawn, .fetch 1], #[.spawn, .await 0]],
+    continuations := #[#[.await 1], #[.fetch 0]], roots := #[0, 0]},
+  {name := "model26756", programs := #[#[.spawn, .fetch 1], #[.spawn, .await 0]],
+    continuations := #[#[.await 1], #[.await 0]], roots := #[0, 0]},
   -- The hold family. `holdMark` holds a fast hold beside a locked mark propagation at a counter of zero: key 0's
   -- continuation M, marked by a join that does not count; key 1's bind task H, whose inner job is M's; U, which holds
   -- H; and V, a later task of key 0 that holds U and revives its record. M then joins key 1, whose continuation's
@@ -4606,6 +4303,51 @@ def rootMultisets (keys : Nat) : Array (Array Nat) := Id.run do
       for c in [b:keys] do out := out.push #[a, b, c]
   return out
 
+/-- Two-key sweep system `index` for the bound `twoBound`, in `runSweep`'s order. -/
+def twoKeySweepSystem (twoBound index : Nat) : Option System := Id.run do
+  let opts := options 2
+  let buckets := (Array.range 4).map fun size => opts.filter fun p => p.1.size + p.2.size == size
+  let mut next := 0
+  for size in (List.range (twoBound + 1)).reverse do
+    for first in [0:4] do
+      for second in [0:4] do
+        if first + second != size then continue
+        for a in buckets[first]! do
+          for b in buckets[second]! do
+            for roots in rootMultisets 2 do
+              let sys : System := {programs := #[a.1, b.1], continuations := #[a.2, b.2], roots := roots}
+              if !canonical sys then continue
+              if next == index then return some sys
+              next := next + 1
+  return none
+
+/--
+Each model system with its sweep system's index among two-key systems. A sweep system whose three root requests make
+it too large for a full search is searched in full with one of those requests left out; the named Job of that sweep
+system (`STORE_ONCE_MODEL_RUN`) searches the model system after its other fixed systems, so that the bounded search of
+the three-root form, which stops on the Job's time and memory, comes after it and takes only what it leaves.
+-/
+def modelSystems : List (String × Nat) := [("model26752", 26752), ("model26756", 26756)]
+
+/--
+Whether sweep system `index` of `keys` keys is a three-root form that `modelSystems` lists: its indices are in the
+order of the two-key bound 6, under which the sweep holds those systems.
+-/
+def boundedForm (twoBound keys index : Nat) : Bool := keys == 2 && twoBound == 6 && modelSystems.any (·.2 == index)
+
+/--
+Each model system is its sweep system, in the full sweep's order, with one of its three root requests on key 0 left
+out and nothing else changed; the check ties the name to the index, so that a change of order cannot move either.
+-/
+def checkModelSystems : IO Unit := do
+  for (name, index) in modelSystems do
+    let some sys := twoKeySweepSystem 6 index | throw <| IO.userError s!"{name}: no sweep system 2:{index}"
+    let some model := fixed.find? (·.name == name) | throw <| IO.userError s!"{name} is not a fixed system"
+    unless sys.roots == #[0, 0, 0] && model.roots == #[0, 0] &&
+        reprStr {model with name := sys.name, roots := sys.roots} == reprStr sys do
+      throw <| IO.userError s!"{name} is not sweep system 2:{index} with a root request on key 0 left out"
+    IO.println s!"model-system {name} roots={model.roots} sweep-system=2:{index} roots={sys.roots}"
+
 def printCounterexample (name : String) (sys : System) (e : Counterexample) : IO Unit := do
   IO.println s!"system={sys.name} {name}: property {e.violation.property}: {e.violation.message}"
   IO.println s!"system={reprStr sys}"
@@ -4621,6 +4363,8 @@ structure Totals where
   compared : Nat := 0
   comparedNs : Nat := 0
   writes : Array Nat := Array.replicate setters.size 0
+  /-- Each bounded search's figures (`runSweep`), for the PASS line. -/
+  bounded : Array String := #[]
   deriving Inhabited, Repr
 
 def mergeTotals (a b : Totals) : Totals := {
@@ -4630,7 +4374,8 @@ def mergeTotals (a b : Totals) : Totals := {
   paths := a.paths + b.paths
   compared := a.compared + b.compared
   comparedNs := a.comparedNs + b.comparedNs
-  writes := addWrites a.writes b.writes}
+  writes := addWrites a.writes b.writes
+  bounded := a.bounded ++ b.bounded}
 
 def Totals.add (t : Totals) (s : Stats) : Totals :=
   mergeTotals t {
@@ -5328,9 +5073,11 @@ def fixedItems (select : System → Bool) : Array FixedItem := Id.run do
       if sys.name == designated then items := items.push {sys := sys, impl := impl, context := true}
   return items
 
-def runFixedItem (item : FixedItem) (pulse : IO.Ref Stats) : IO (Except String Stats) := do
+/-- With pulses in `parallel`, those tasks search the item's system together (`runSystem`). -/
+def runFixedItem (item : FixedItem) (pulse : IO.Ref Stats) (parallel : Array (IO.Ref Stats) := #[]) :
+    IO (Except String Stats) := do
   let start ← IO.monoMsNow
-  let result ← runSystem item.sys item.impl (some pulse)
+  let result ← runSystem item.sys item.impl (some pulse) parallel
   if item.context then
     match result.counterexample? with
     | some e => printCounterexample s!"context control {item.impl.name}" item.sys e
@@ -5342,7 +5089,9 @@ def runFixedItem (item : FixedItem) (pulse : IO.Ref Stats) : IO (Except String S
     if let some e := result.counterexample? then
       printCounterexample repaired.name item.sys e
       return .error s!"reservation model violates its contract on {item.sys.name}"
-    IO.println s!"fixed {item.sys.name}: states={result.stats.states} transitions={result.stats.transitions} interleavings={result.stats.paths} elapsedMs={(← IO.monoMsNow) - start} differential={result.stats.compared} differentialMs={result.stats.comparedNs / 1000000}"
+    let figures := if parallel.isEmpty then "" else
+      (result.stats.layered?.map fun f => s!" search={result.search} ranks={f.ranksDone} peak-open-states={f.peakOpenStates}").getD ""
+    IO.println s!"fixed {item.sys.name}: states={result.stats.states} transitions={result.stats.transitions} interleavings={result.stats.paths} elapsedMs={(← IO.monoMsNow) - start} differential={result.stats.compared} differentialMs={result.stats.comparedNs / 1000000}{figures}"
     (← IO.getStdout).flush
     return .ok result.stats
   match result.counterexample? with
@@ -5381,14 +5130,12 @@ def stepBoundEstimates : List (Nat × Nat × Nat) := [(3, 63429, 65126), (4, 835
 /--
 Searches the sweep systems that `selects` (key count, index) picks. Dynamic claim across workers keeps straggler
 systems from idling the rest of the pool. With pulses in `parallel`, one worker searches each system across those tasks.
+A three-root form that `modelSystems` lists (`boundedForm`) is searched only bounded (`boundedStop`), with `bound?`
+and across the tasks of `parallel`, as its named Job runs it.
 -/
 def runSweep (full : Bool) (twoBound bound : Nat) (selects : Nat → Nat → Bool) (worker : Nat) (traceSystems : Bool)
-    (claim : IO.Ref Nat) (progress : IO.Ref Totals) (pulse : IO.Ref Stats) (parallel : Array (IO.Ref Stats) := #[]) :
-    IO Unit := do
-  let choice ← classCheckRankChoice
-  let checkBound := (choice.map (·.2)).getD "" ++
-    ((← classSamplePpm).map fun n => s!" class-sample-ppm={n}").getD "" ++
-    ((← classSampleSeed).map fun n => s!" class-sample-seed={n}").getD ""
+    (claim : IO.Ref Nat) (progress : IO.Ref Totals) (pulse : IO.Ref Stats) (parallel : Array (IO.Ref Stats) := #[])
+    (bound? : Option Bound := none) : IO Unit := do
   let buckets := fun keys =>
     let opts := options keys
     (Array.range 4).map fun size => opts.filter fun p => p.1.size + p.2.size == size
@@ -5427,11 +5174,15 @@ def runSweep (full : Bool) (twoBound bound : Nat) (selects : Nat → Nat → Boo
                     nextClaim ← claim.get
                     continue
                   nextClaim := mine + 1
+                  let formBound? := if boundedForm twoBound keys index then bound? else none
+                  if boundedForm twoBound keys index && (parallel.isEmpty || bound?.isNone) then
+                    throw <| IO.userError s!"the three-root form of {keys}:{index} is searched only bounded, across the tasks of its named Job (STORE_ONCE_MODEL_RUN)"
+                  let boundWords := (formBound?.map fun b => s!" bounded-seconds={b.seconds} bounded-percent={b.percent}").getD ""
                   let started ← if traceSystems then IO.monoMsNow else pure 0
                   if traceSystems then
-                    IO.println s!"sweep-start keys={keys} index={index} size={size}{checkBound} system={reprStr sys}"
+                    IO.println s!"sweep-start keys={keys} index={index} size={size}{boundWords} system={reprStr sys}"
                     (← IO.getStdout).flush
-                  let result ← runSystem sys repaired (some pulse) parallel (choice.map (·.1))
+                  let result ← runSystem sys repaired (some pulse) parallel formBound?
                   if let some e := result.counterexample? then
                     printCounterexample repaired.name sys e
                     throw <| IO.userError "reservation model violates its contract"
@@ -5440,9 +5191,21 @@ def runSweep (full : Bool) (twoBound bound : Nat) (selects : Nat → Nat → Boo
                       | some f => s!" ranks={f.ranksDone} peak-open-states={f.peakOpenStates}" ++
                         (if f.parallel then s!" wide-counts={f.wideCounts}" else "")
                       | none => ""
-                    IO.println s!"sweep-done keys={keys} index={index} states={result.stats.states} transitions={result.stats.transitions} elapsedMs={(← IO.monoMsNow) - started} search={result.search} interleavings={result.stats.paths}{figures}{classFigures result.stats}{checkBound}"
+                    IO.println s!"sweep-done keys={keys} index={index} states={result.stats.states} transitions={result.stats.transitions} elapsedMs={(← IO.monoMsNow) - started} search={result.search} interleavings={result.stats.paths}{figures}{boundWords}"
                     (← IO.getStdout).flush
-                  progress.modify (·.add result.stats)
+                  match formBound? with
+                  | none => progress.modify (·.add result.stats)
+                  | some b =>
+                    let stop := result.stats.layered?.bind (·.stopped?)
+                    let ends := result.stats.completeEnds + result.stats.stuckEnds
+                    let unjudged := [2, 6].filter fun p => !checking repaired p || ends == 0
+                    let figures := s!"keys={keys} index={index} R={(stop.map (·.1.repr)).getD "all"} stop={(stop.map (·.2)).getD "none"} states={result.stats.states} end-states={ends} judged-on-no-three-root-state={if unjudged.isEmpty then "none" else String.intercalate "," (unjudged.map toString)}"
+                    IO.println s!"bounded {figures} seconds={b.seconds} percent={b.percent} complete-ends={result.stats.completeEnds} stuck-ends={result.stats.stuckEnds} open-states-left={(result.stats.layered?.map (·.openStates)).getD 0}"
+                    (← IO.getStdout).flush
+                    -- A bounded search's path counts stop at R, so the run's count of interleavings leaves them out.
+                    progress.modify fun t =>
+                      let added := t.add {result.stats with paths := 0}
+                      {added with bounded := added.bounded.push figures}
     let after ← progress.get
     if worker == 0 then
       IO.println s!"sweep-size size={size} worker0-systems={after.systems - before.systems} worker0-states={after.states - before.states} elapsedMs={(← IO.monoMsNow) - sizeStart}"
@@ -5478,60 +5241,16 @@ def reportProgress (start tasks expected : Nat) (source : String)
   IO.println s!"progress tasks={tasks} task-source={source} systems-done={totals.systems}/{expected} states={totals.states} states-per-second={totals.states * 1000 / elapsed} transitions={totals.transitions} interleavings={totals.paths} peakKiB={← peakKiB}{← layeredFigures pulses}"
   (← IO.getStdout).flush
 
-def statField (path key : String) : IO Nat := do
-  try
-    let text ← IO.FS.readFile path
-    return ((text.splitOn "\n").findSome? fun line =>
-      match line.splitOn " " with
-      | [k, v] => if k == key then v.trimAscii.toString.toNat? else none
-      | _ => none).getD 0
-  catch _ => return 0
-
-structure CgroupMemory where
-  limit : Nat
-  current : Nat
-  file : Nat
-  shmem : Nat
-  dirty : Nat
-  writeback : Nat
-
-/--
-Clean file pages are reclaimed before a kill, so they are left out; tmpfs (`shmem`), dirty and writeback
-pages cannot be dropped at once, so they stay in the charge.
--/
-def CgroupMemory.charge (m : CgroupMemory) : Nat :=
-  m.current - (m.file - m.shmem - m.dirty - m.writeback)
-
-/--
-The limit and charge come from the cgroup files that the kernel's memory kill acts on, so a sandbox's
-own charge counts too (cgroup v2, else v1).
--/
-def cgroupMemory : IO (Option CgroupMemory) := do
-  for (dir, limitFile, currentFile, keys) in
-      [("/sys/fs/cgroup/", "memory.max", "memory.current", ("file", "shmem", "file_dirty", "file_writeback")),
-       ("/sys/fs/cgroup/memory/", "memory.limit_in_bytes", "memory.usage_in_bytes",
-         ("total_cache", "total_shmem", "total_dirty", "total_writeback"))] do
-    try
-      if let some limit := (← IO.FS.readFile (dir ++ limitFile)).trimAscii.toString.toNat? then
-        if let some current := (← IO.FS.readFile (dir ++ currentFile)).trimAscii.toString.toNat? then
-          let stat := dir ++ "memory.stat"
-          let file ← statField stat keys.1
-          let shmem ← statField stat keys.2.1
-          let dirty ← statField stat keys.2.2.1
-          let writeback ← statField stat keys.2.2.2
-          return some {limit, current, file, shmem, dirty, writeback}
-    catch _ => pure ()
-  return none
-
 def endedOnMemoryExit : UInt8 := 3
 
 partial def monitor (start tasks expected : Nat) (source : String) (refs : Array (IO.Ref Totals))
-    (pulses : Array (IO.Ref Stats)) (done : IO.Ref Bool) (last : Nat) : IO Unit := do
+    (pulses : Array (IO.Ref Stats)) (charge : IO.Ref (Nat × Nat)) (done : IO.Ref Bool) (last : Nat) : IO Unit := do
   IO.sleep 250
   if ← done.get then return
   -- A search that the cgroup kills leaves no record; stopping first leaves the count that sizes the next Job.
   -- 85% leaves room for growth between reads and for reclaim that lags behind the charge.
   if let some m ← cgroupMemory then
+    charge.modify fun (highest, _) => (max highest m.charge, m.limit)
     if m.charge * 20 ≥ m.limit * 17 then
       let totals ← currentTotals refs pulses
       let elapsed := max 1 ((← IO.monoMsNow) - start)
@@ -5543,7 +5262,7 @@ partial def monitor (start tasks expected : Nat) (source : String) (refs : Array
       reportProgress start tasks expected source refs pulses
       pure now
     else pure last
-  monitor start tasks expected source refs pulses done last
+  monitor start tasks expected source refs pulses charge done last
 
 /-- A control's violation at the state that the whole schedule reaches. -/
 structure ReplayFailure where
@@ -5733,6 +5452,7 @@ def main : IO Unit := do
   checkKeptLinks
   checkHeldKeys
   checkSweepNames
+  checkModelSystems
   let holdWrites ← checkHoldSequences
   let full := (← IO.getEnv "STORE_ONCE_MODEL_FULL") == some "1"
   let twoBoundEnv ← IO.getEnv "STORE_ONCE_MODEL_TWO_BOUND"
@@ -5750,7 +5470,7 @@ def main : IO Unit := do
       universeSize 2 6 == 64800 && universeSize 3 9 == 149880640 do
     throw <| IO.userError "finite-universe count disagrees with the plan"
   let selection? := (← IO.getEnv "STORE_ONCE_MODEL_SYSTEMS").map fun s => (s.splitOn ",").filter (· != "")
-  for name in selection?.getD (fullOnly ++ namedOnly) do
+  for name in selection?.getD (fullOnly ++ namedOnly ++ modelSystems.map (·.1)) do
     unless (fixed.filter (·.name == name)).size == 1 do
       throw <| IO.userError s!"{name} names no single fixed system"
   let universeOf := fun (keys : Nat) =>
@@ -5758,17 +5478,12 @@ def main : IO Unit := do
   let setAside ← IO.ofExcept <|
     parseSweepNames "STORE_ONCE_MODEL_SET_ASIDE" ((← IO.getEnv "STORE_ONCE_MODEL_SET_ASIDE").getD "") universeOf
   let run ← IO.ofExcept <| parseSweepNames "STORE_ONCE_MODEL_RUN" ((← IO.getEnv "STORE_ONCE_MODEL_RUN").getD "") universeOf
-  let classes := (← IO.getEnv "STORE_ONCE_MODEL_CLASSES") == some "1"
-  if classes && run.isEmpty then
-    throw <| IO.userError "STORE_ONCE_MODEL_CLASSES searches only the named sweep systems of STORE_ONCE_MODEL_RUN"
-  if !classes && (← classCheckRank).isSome then
-    throw <| IO.userError "STORE_ONCE_MODEL_CLASS_CHECK_RANK bounds the class search's check, so it needs STORE_ONCE_MODEL_CLASSES=1"
-  if (← IO.getEnv "STORE_ONCE_MODEL_CLASS_CHECK_RANK_TYPE").isSome && (← classCheckRank).isNone then
-    throw <| IO.userError "STORE_ONCE_MODEL_CLASS_CHECK_RANK_TYPE names the node type of STORE_ONCE_MODEL_CLASS_CHECK_RANK, so it needs that setting"
-  if (← classSamplePpm).isSome && !(classes && (← classCheckRank).isSome) then
-    throw <| IO.userError "STORE_ONCE_MODEL_CLASS_SAMPLE_PPM samples the states above the class search's check bound, so it needs STORE_ONCE_MODEL_CLASSES=1 and STORE_ONCE_MODEL_CLASS_CHECK_RANK"
-  if (← classSampleSeed).isSome && (← classSamplePpm).isNone then
-    throw <| IO.userError "STORE_ONCE_MODEL_CLASS_SAMPLE_SEED seeds the sample, so it needs STORE_ONCE_MODEL_CLASS_SAMPLE_PPM"
+  let charge ← IO.mkRef ((0, 0) : Nat × Nat)
+  let bound? ← if run.any (fun (keys, index) => boundedForm twoBound keys index) then some <$> boundOf charge else do
+    for name in loweringSettings do
+      if (← IO.getEnv name).isSome then
+        throw <| IO.userError s!"{name} lowers a threshold of the bounded search, which only the named Job of a three-root form in modelSystems runs"
+    pure none
   IO.ofExcept <| checkRun setAside run
   unless run.isEmpty do
     if (← IO.getEnv "STORE_ONCE_MODEL_SHARD").isSome || selection?.isSome then
@@ -5779,7 +5494,8 @@ def main : IO Unit := do
   let outlier := fun (sys : System) => selection?.isNone && run.isEmpty && full && fullOnlyHere shardI shardN sys.name
   let searched := fun (sys : System) => match selection? with
     | some names => names.contains sys.name
-    | none => !fullOnly.contains sys.name && !namedOnly.contains sys.name
+    | none => !fullOnly.contains sys.name && !namedOnly.contains sys.name && !modelSystems.any (·.1 == sys.name) ||
+      modelSystems.any fun (name, index) => name == sys.name && run.contains (2, index)
   let fixedCount := (fixed.filter fun sys => outlier sys || searched sys).size
   let initialFixedCount := (fixed.filter searched).size
   let sweepSystems := if !run.isEmpty then run.size else
@@ -5801,17 +5517,26 @@ def main : IO Unit := do
   let refs := inputs.map (fun (_, progress, _) => progress)
   let pulses := inputs.map (fun (_, _, pulse) => pulse)
   let done ← IO.mkRef false
-  let reporter ← IO.asTask (prio := .dedicated) <| monitor start tasks expected source refs pulses done start
+  let reporter ← IO.asTask (prio := .dedicated) <| monitor start tasks expected source refs pulses charge done start
   try
-    let items := fixedItems searched
+    let all := fixedItems searched
+    let isModel := fun (item : FixedItem) => modelSystems.any (·.1 == item.sys.name)
+    let items := all.filter (!isModel ·)
     let next ← IO.mkRef 0
     let failures ← IO.mkRef ([] : List String)
     let fixedWorkers ← inputs.mapM fun (_, progress, pulse) =>
       IO.asTask (prio := .dedicated) <| fixedWorker items next progress pulse failures
     for worker in fixedWorkers do IO.ofExcept (← IO.wait worker)
+    -- One task is too slow for a model system's full search, so it runs after the others across all of them; with one
+    -- task it runs depth-first, the search that the parallel one must agree with.
+    if let some (_, progress, pulse) := inputs[0]? then
+      for item in all.filter isModel do
+        match ← runFixedItem item pulse (if pulses.size > 1 then pulses else #[]) with
+        | .ok stats => progress.modify (·.add stats)
+        | .error message => failures.modify (message :: ·)
     let failed ← failures.get
     unless failed.isEmpty do throw <| IO.userError (String.intercalate "; " failed)
-    IO.println s!"fixed phase: {initialFixedCount} systems and {items.size - initialFixedCount} control runs done elapsedMs={(← IO.monoMsNow) - start}"
+    IO.println s!"fixed phase: {initialFixedCount} systems and {all.size - initialFixedCount} control runs done elapsedMs={(← IO.monoMsNow) - start}"
     (← IO.getStdout).flush
     if selection?.isNone then
       let claim ← IO.mkRef 0
@@ -5821,7 +5546,7 @@ def main : IO Unit := do
       -- systems are set aside because one task is too slow for each of them.
       if !run.isEmpty || (parallelSearch && outliers.isEmpty && sweepSystems == 1) then
         if let some (worker, progress, pulse) := inputs[0]? then
-          runSweep full twoBound bound selects worker traceSystems claim progress pulse pulses
+          runSweep full twoBound bound selects worker traceSystems claim progress pulse pulses bound?
       else
         let workers ← inputs.mapM fun (worker, progress, pulse) => IO.asTask (prio := .dedicated) do
           fixedWorker outliers next progress pulse failures
@@ -5840,7 +5565,8 @@ def main : IO Unit := do
     IO.println s!"differential: writes per setter (hold sequences+model): {String.intercalate " " counts}"
     if let some i := (List.range setters.size).find? (writes.getD · 0 == 0) then
       throw <| IO.userError s!"differential: no sequence calls {setters[i]!}, so its cells are never compared"
-    let summary := s!"properties=1,2,3,4,5,6 systems={totals.systems} states={totals.states} transitions={totals.transitions} interleavings={totals.paths} elapsedMs={(← IO.monoMsNow) - start} peakKiB={← peakKiB} tasks={tasks} differential={totals.compared} differentialMs={totals.comparedNs / 1000000}"
+    let summary := s!"properties=1,2,3,4,5,6 systems={totals.systems} states={totals.states} transitions={totals.transitions} interleavings={totals.paths} elapsedMs={(← IO.monoMsNow) - start} peakKiB={← peakKiB} tasks={tasks} differential={totals.compared} differentialMs={totals.comparedNs / 1000000}" ++
+      (if totals.bounded.isEmpty then "" else s!" bounded: {String.intercalate "; " totals.bounded.toList}")
     IO.println (if replayMismatches.isEmpty then s!"PASS {summary}" else s!"FAIL replays={replayMismatches.length} {summary}")
     failReplays replayMismatches
   finally

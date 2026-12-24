@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "run": "lbp-l22-laketests-full-20261222t151004z-fcd4ac",
+  "gate": "l22-laketests",
+  "smoke": false,
+  "args": [],
+  "lbp": {
+    "commit": "17d9df1bd9a52660f54953f1215e3210fdbe7d86",
+    "dirty": false,
+    "sha256": "b8537a137ef1f63d97c8c3e265a50937ff223d7459e0b8e224fa0381004bed47",
+    "bytes": 39638648,
+    "job_template_sha256": "00727c7bc9bebb4bac95a37831d39bcca3b2908b47b35997d399a2adb905e372"
+  },
+  "pod": "lbp-gate-82xst-sxpr7",
+  "node": "node-1",
+  "identity": "builds-linux-jobs@example-project.iam.gserviceaccount.com",
+  "exit": 1,
+  "start": "2026-12-22T15:14:47Z",
+  "end": "2026-12-22T18:16:16Z",
+  "wall_s": 10889.4,
+  "cpu_s": 949168.6,
+  "memory_peak_bytes": 143965184000,
+  "memory_anon_peak_bytes": 110389313536,
+  "memory_limit_bytes": 942745321472,
+  "scratch_peak_used_bytes": 12639178752,
+  "work_peak_used_bytes": 0,
+  "nproc": 110,
+  "cpu_model": "AMD EPYC 9B14",
+  "record": "record.tar.zst",
+  "files": [
+    "image-trees-allocation.tsv",
+    "image-trees.tsv",
+    "lake-build.log",
+    "listed-bad.txt",
+    "mountinfo.txt",
+    "patches.tsv",
+    "pod-facts.txt",
+    "results.tsv",
+    "route-lake.out",
+    "run.json",
+    "summary.txt"
+  ]
+}

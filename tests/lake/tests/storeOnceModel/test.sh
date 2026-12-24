@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# A bounded search's time stop counts from here, where the test's timeout starts, not from after the compile.
+export STORE_ONCE_MODEL_TEST_START_MS="$(date +%s%3N)"
 source ../common.sh
 
 mkdir -p work/lean/Lake/Build

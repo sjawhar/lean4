@@ -1,0 +1,16 @@
+== 2026-12-22T15:13:58Z node node-1
+c3d-highmem-180 cpu=179480m memory=1483209388Ki
+NS               NAME                                   OWNER       CPU            MEM                    PHASE
+builds-linux     lbp-gate-82xst-sxpr7                   Job         110            878Gi                  Pending
+== 2026-12-22T16:14:10Z node node-1
+c3d-highmem-180 cpu=179480m memory=1483209388Ki
+NS               NAME                                   OWNER       CPU            MEM                    PHASE
+builds-linux     lbp-gate-82xst-sxpr7                   Job         110            878Gi                  Running
+== 2026-12-22T16:32:53Z node node-1
+c3d-highmem-180 cpu=179480m memory=1483209388Ki
+NS               NAME                                   OWNER       CPU            MEM                    PHASE
+builds-linux     lbp-gate-82xst-sxpr7                   Job         110            878Gi                  Running
+== 2026-12-22T17:32:53Z node node-1
+c3d-highmem-180 cpu=179480m memory=1483209388Ki
+NS               NAME                                   OWNER       CPU            MEM                    PHASE
+builds-linux     lbp-gate-82xst-sxpr7                   Job         110            878Gi                  Running

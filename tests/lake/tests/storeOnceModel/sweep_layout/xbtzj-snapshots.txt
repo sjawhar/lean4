@@ -1,0 +1,17 @@
+== 2026-12-22T19:48:46Z node node-4
+c3d-highmem-180 cpu=179480m memory=1483209440Ki
+NS               NAME                                    OWNER       CPU            MEM                    PHASE
+builds-bet       pod-4   Job         3              14Gi                   Succeeded
+builds-linux     lbp-gate-xbtzj-pl6rb                    Job         110            1410Gi                 Running
+== 2026-12-22T20:48:47Z node node-4
+c3d-highmem-180 cpu=179480m memory=1483209440Ki
+NS               NAME                                   OWNER       CPU            MEM                    PHASE
+builds-linux     lbp-gate-xbtzj-pl6rb                   Job         110            1410Gi                 Running
+== 2026-12-22T21:48:47Z node node-4
+c3d-highmem-180 cpu=179480m memory=1483209440Ki
+NS               NAME                                   OWNER       CPU            MEM                    PHASE
+builds-linux     lbp-gate-xbtzj-pl6rb                   Job         110            1410Gi                 Running
+== 2026-12-22T22:48:48Z node node-4
+c3d-highmem-180 cpu=179480m memory=1483209440Ki
+NS               NAME                                   OWNER       CPU            MEM                    PHASE
+builds-linux     lbp-gate-xbtzj-pl6rb                   Job         110            1410Gi                 Running

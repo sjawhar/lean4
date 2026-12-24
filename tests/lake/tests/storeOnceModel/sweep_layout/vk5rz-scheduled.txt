@@ -1,0 +1,14 @@
+2026-12-22T09:51:17Z	builds-linux	lbp-gate-vk5rz-9fjz9	Successfully assigned builds-linux/lbp-gate-vk5rz-9fjz9 to node-2
+2026-12-22T09:50:32Z	kube-system	gcsfusecsi-node-sc7n7	Successfully assigned kube-system/gcsfusecsi-node-sc7n7 to node-2
+2026-12-22T09:50:32Z	kube-system	netd-xmm2r	Successfully assigned kube-system/netd-xmm2r to node-2
+2026-12-22T09:50:32Z	kube-system	csi-secrets-store-gke-w8vxg	Successfully assigned kube-system/csi-secrets-store-gke-w8vxg to node-2
+2026-12-22T09:50:32Z	kube-system	gke-metrics-agent-fmxq9	Successfully assigned kube-system/gke-metrics-agent-fmxq9 to node-2
+2026-12-22T09:50:32Z	kube-system	anetd-pht92	Successfully assigned kube-system/anetd-pht92 to node-2
+2026-12-22T09:50:32Z	kube-system	node-local-dns-d4hbh	Successfully assigned kube-system/node-local-dns-d4hbh to node-2
+2026-12-22T09:50:32Z	kube-system	pdcsi-node-szfgh	Successfully assigned kube-system/pdcsi-node-szfgh to node-2
+2026-12-22T09:50:32Z	gke-gmp-system	collector-fx2x4	Successfully assigned gke-gmp-system/collector-fx2x4 to node-2
+2026-12-22T09:50:32Z	kube-system	fluentbit-gke-big-khdk2	Successfully assigned kube-system/fluentbit-gke-big-khdk2 to node-2
+2026-12-22T09:50:32Z	kube-system	filestore-node-pnmkl	Successfully assigned kube-system/filestore-node-pnmkl to node-2
+2026-12-22T09:50:32Z	kube-system	csi-secrets-store-provider-gke-9ss2l	Successfully assigned kube-system/csi-secrets-store-provider-gke-9ss2l to node-2
+2026-12-22T09:50:32Z	kube-system	gke-metadata-server-q67z9	Successfully assigned kube-system/gke-metadata-server-q67z9 to node-2
+2026-12-22T09:50:32Z	kube-system	ip-masq-agent-tgk4n	Successfully assigned kube-system/ip-masq-agent-tgk4n to node-2

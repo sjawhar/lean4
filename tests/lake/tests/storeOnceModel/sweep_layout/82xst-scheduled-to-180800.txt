@@ -1,0 +1,14 @@
+2026-12-22T15:13:28Z	builds-linux	lbp-gate-82xst-sxpr7	Successfully assigned builds-linux/lbp-gate-82xst-sxpr7 to node-1
+2026-12-22T15:12:11Z	kube-system	gke-metadata-server-9vwxt	Successfully assigned kube-system/gke-metadata-server-9vwxt to node-1
+2026-12-22T15:12:11Z	kube-system	ip-masq-agent-xc4z2	Successfully assigned kube-system/ip-masq-agent-xc4z2 to node-1
+2026-12-22T15:12:11Z	kube-system	filestore-node-72sr6	Successfully assigned kube-system/filestore-node-72sr6 to node-1
+2026-12-22T15:12:11Z	kube-system	fluentbit-gke-big-l86sd	Successfully assigned kube-system/fluentbit-gke-big-l86sd to node-1
+2026-12-22T15:12:11Z	kube-system	csi-secrets-store-provider-gke-r9s5v	Successfully assigned kube-system/csi-secrets-store-provider-gke-r9s5v to node-1
+2026-12-22T15:12:11Z	kube-system	gcsfusecsi-node-qwpt7	Successfully assigned kube-system/gcsfusecsi-node-qwpt7 to node-1
+2026-12-22T15:12:11Z	kube-system	netd-tgvlw	Successfully assigned kube-system/netd-tgvlw to node-1
+2026-12-22T15:12:11Z	kube-system	csi-secrets-store-gke-lrhdl	Successfully assigned kube-system/csi-secrets-store-gke-lrhdl to node-1
+2026-12-22T15:12:11Z	kube-system	gke-metrics-agent-j69rf	Successfully assigned kube-system/gke-metrics-agent-j69rf to node-1
+2026-12-22T15:12:11Z	kube-system	node-local-dns-m5lz7	Successfully assigned kube-system/node-local-dns-m5lz7 to node-1
+2026-12-22T15:12:11Z	kube-system	anetd-7chp7	Successfully assigned kube-system/anetd-7chp7 to node-1
+2026-12-22T15:12:11Z	kube-system	pdcsi-node-vdxc6	Successfully assigned kube-system/pdcsi-node-vdxc6 to node-1
+2026-12-22T15:12:11Z	gke-gmp-system	collector-xkrvh	Successfully assigned gke-gmp-system/collector-xkrvh to node-1

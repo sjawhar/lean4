@@ -1,0 +1,15 @@
+== 2026-12-22T18:22:53Z node node-1
+c3d-highmem-180 cpu=179480m memory=1483209388Ki
+NS               NAME                                       OWNER       CPU            MEM                    PHASE
+builds-linux     lbp-gate-kjz2q-zdv4n                       Job         110            878Gi                  Running
+builds-linux     pod-1   Job         32             210Gi                  Running
+== 2026-12-22T18:24:29Z node node-1
+c3d-highmem-180 cpu=179480m memory=1483209388Ki
+NS               NAME                                       OWNER       CPU            MEM                    PHASE
+builds-linux     lbp-gate-kjz2q-zdv4n                       Job         110            878Gi                  Running
+builds-linux     pod-1   Job         32             210Gi                  Running
+== 2026-12-22T18:25:47Z node node-1
+c3d-highmem-180 cpu=179480m memory=1483209388Ki
+NS               NAME                                       OWNER       CPU            MEM                    PHASE
+builds-linux     lbp-gate-kjz2q-zdv4n                       Job         110            878Gi                  Running
+builds-linux     pod-1   Job         32             210Gi                  Running
