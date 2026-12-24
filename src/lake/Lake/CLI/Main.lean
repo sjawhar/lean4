@@ -36,10 +36,7 @@ import Lake.CLI.Translate
 import Lake.CLI.Serve
 public import Lake.CLI.BuiltinLint
 import Lake.CLI.Samply
-import Lake.CLI.UsageHeader
-import Lake.CLI.UsageSetup
 public import Lake.CLI.Usage
-import Lake.Config.UsageConfig
 import Init.Data.String.Modify
 
 -- # CLI
@@ -1196,46 +1193,6 @@ protected def setupFile : CliM PUnit := do
     | .error e => error s!"failed to parse header JSON: {e}"
   exit <| ← setupFile loadConfig filePath header buildConfig
 
-protected def usageHeader : CliM PUnit := do
-  let outDir ← takeArg "output directory"
-  let files ← takeArgs
-  writeUsageHeaders outDir files.toArray
-
-protected def usageConfig : CliM PUnit := do
-  processOptions lakeOption
-  let opts ← getThe LakeOptions
-  let config := {(← mkLoadConfig opts) with readOnly := true}
-  noArgsRem do
-  let ws ← loadWorkspace config
-  IO.println (← UsagePlan.ConfigRecord.ofWorkspace ws config.lakeOpts).toJson.compress
-
-protected def usageToolchain : CliM PUnit := do
-  processOptions lakeOption
-  let config ← mkLoadConfig (← getThe LakeOptions)
-  noArgsRem do
-  IO.println (← usageToolchain config.lakeEnv).toJson.compress
-
-protected def usageSetup : CliM PUnit := do
-  let config ← takeArg "config record"
-  let inventory ← takeArg "toolchain inventory"
-  let manifest ← takeArg "source manifest"
-  let headerDir ← takeArg "header record directory"
-  let summaryDir ← takeArg "summary directory"
-  let libraryDir ← takeArg "library record directory"
-  let outDir ← takeArg "output directory"
-  let planOnly? ← takeArg?
-  noArgsRem do
-  writeUsageSetup config inventory manifest headerDir summaryDir libraryDir outDir (planOnly?.map FilePath.mk)
-
-protected def usageSetupFile : CliM PUnit := do
-  processOptions lakeOption
-  let loadConfig ← mkLoadConfig (← getThe LakeOptions)
-  let plan ← takeArg "module plan"
-  let bindings ← takeArg "setup bindings"
-  let out ← takeArg "output file"
-  noArgsRem do
-  writeUsageSetupFile loadConfig.lakeEnv.leanGithash plan bindings out
-
 protected def explain : CliM PUnit := do
   processOptions lakeOption
   let opts ← getThe LakeOptions
@@ -1625,11 +1582,6 @@ def lakeCli : (cmd : String) → CliM PUnit
 | "upload"              => lake.upload
 | "cache"               => lake.cache
 | "setup-file"          => lake.setupFile
-| "usage-header"        => lake.usageHeader
-| "usage-config"        => lake.usageConfig
-| "usage-toolchain"     => lake.usageToolchain
-| "usage-setup"         => lake.usageSetup
-| "usage-setup-file"    => lake.usageSetupFile
 | "explain"             => lake.explain
 | "decide"              => lake.decide
 | "usage"               => lake.usage

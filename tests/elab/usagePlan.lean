@@ -1,6 +1,6 @@
 import Lake
 /-! The rules of a module's setup (`Lake.UsagePlan`), on records: the owning library and the provider order, the right
-bias of a setup's options, the slot template, eligibility for the usage cutoff, and the slot walk at each importer level.
+bias of a setup's options, the slot template, and the slot walk at each importer level.
 -/
 open Lean Lake Lake.UsagePlan
 
@@ -34,10 +34,7 @@ def optA (v : Nat) : LeanOptions := {values := ({} : NameMap LeanOptionValue).in
 #guard slotKind ((SlotFiles.module "o" "s" "p" "g" "i").slot false) == SlotKind.module
 #guard slotKind ((SlotFiles.module "o" "s" "p" "g" "i").slot true) == SlotKind.all
 
--- eligibility for the usage cutoff: any module outside a `precompileModules` library, a module-system file at any level
--- too (the rule takes no level)
-#guard usageEligible false
-#guard !usageEligible true
+-- the importer level
 #guard importerLevel true == ImporterLevel.module && importerLevel false == ImporterLevel.legacy
 -- the `.server` level: only a module-system file, with `Elab.inServer` from the options, else from the arguments' last
 -- `-D`

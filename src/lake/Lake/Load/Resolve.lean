@@ -33,7 +33,7 @@ namespace Lake
 /-- Returns the load configuration of a materialized dependency. -/
 @[inline] def mkDepLoadConfig
   (ws : Workspace) (dep : MaterializedDep)
-  (lakeOpts : NameMap String) (leanOpts : Options) (reconfigure : Bool) (readOnly := false)
+  (lakeOpts : NameMap String) (leanOpts : Options) (reconfigure : Bool)
 : LoadConfig where
   lakeEnv := ws.lakeEnv
   wsDir := ws.dir
@@ -43,7 +43,7 @@ namespace Lake
   relPkgDir := dep.relPkgDir
   relConfigFile := dep.relConfigFile
   relManifestFile := dep.relManifestFile
-  lakeOpts; leanOpts; reconfigure; readOnly
+  lakeOpts; leanOpts; reconfigure
   scope := dep.scope
   remoteUrl := dep.remoteUrl
 
@@ -64,10 +64,10 @@ Adds the package and the facets defined within it to the `Workspace`.
 -/
 def Workspace.addDepPackage'
   (ws : Workspace) (dep : MaterializedDep)
-  (lakeOpts : NameMap String) (leanOpts : Options) (reconfigure : Bool) (readOnly := false)
+  (lakeOpts : NameMap String) (leanOpts : Options) (reconfigure : Bool)
 : LogIO {ws' : Workspace // ws'.packages.size = ws.packages.size + 1} := do
   let wsIdx := ws.packages.size
-  let loadCfg := mkDepLoadConfig ws dep lakeOpts leanOpts reconfigure readOnly
+  let loadCfg := mkDepLoadConfig ws dep lakeOpts leanOpts reconfigure
   let ⟨loadCfg, h⟩ ← resolveConfigFile dep.prettyName loadCfg
   let fileCfg ← loadConfigFile loadCfg h
   let pkg := mkPackage loadCfg fileCfg wsIdx
@@ -153,11 +153,11 @@ namespace ResolveState
 
 @[inline] def newDep
   (s : ResolveState n) (dep : MaterializedDep)
-  (lakeOpts : NameMap String) (leanOpts : Options) (reconfigure : Bool) (readOnly := false)
+  (lakeOpts : NameMap String) (leanOpts : Options) (reconfigure : Bool)
 : LogIO (ResolveState n) := do
   let {ws, depIdxs, lt_of_mem, start_le} := s
   let wsIdx := ws.packages.size
-  let ⟨ws', h⟩ ← ws.addDepPackage' dep lakeOpts leanOpts reconfigure readOnly
+  let ⟨ws', h⟩ ← ws.addDepPackage' dep lakeOpts leanOpts reconfigure
   have lt_of_mem := by
     intro i i_mem
     cases Array.mem_push.mp i_mem with
@@ -198,7 +198,7 @@ See `Workspace.updateAndMaterializeCore` for more details.
   (resolve : Package → Dependency → Workspace → m MaterializedDep)
   (root : Nat) (root_lt : root < ws.packages.size)
   (next := ws.packages.size) (next_lt : root < next)
-  (leanOpts : Options := {}) (reconfigure := true) (readOnly := false)
+  (leanOpts : Options := {}) (reconfigure := true)
 : m Workspace := do
   (·.updateDepPkgs) <$> go ws root root_lt next next_lt
 where
@@ -216,7 +216,7 @@ where
       if pkg.baseName = dep.name then
         error s!"{pkg.prettyName}: package requires itself (or a package with the same name)"
       let matDep ← resolve pkg dep s.ws
-      s.newDep matDep dep.opts leanOpts reconfigure readOnly
+      s.newDep matDep dep.opts leanOpts reconfigure
     let ws := ws.setDepIdxs pkg depIdxs (Nat.lt_of_lt_of_le lt_start start_le) lt_of_mem
     have start_le : start ≤ ws.packages.size := Nat.le_trans start_le (by simp [ws])
     -- Recursively load the dependencies' dependencies
@@ -584,12 +584,11 @@ def validateManifest
 /--
 Resolving a workspace's dependencies using a manifest,
 downloading and/or updating them as necessary.
-With `readOnly`, nothing is downloaded, updated or written (`PackageEntry.materialize`, `LoadConfig.readOnly`).
 -/
 public def Workspace.materializeDeps
   (ws : Workspace) (manifest : Manifest)
   (leanOpts : Options := {}) (reconfigure := false)
-  (overrides : Array PackageEntry := #[]) (readOnly := false)
+  (overrides : Array PackageEntry := #[])
 : LoggerIO Workspace := do
   -- Load locked dependencies
   if !manifest.packages.isEmpty && manifest.packagesDir? != some (mkRelPathString ws.relPkgsDir) then
@@ -612,7 +611,7 @@ public def Workspace.materializeDeps
   -- Materialize all dependencies
   let materialize pkg dep ws := do
     if let some entry := pkgEntries.find? dep.name then
-      entry.materialize ws.lakeEnv ws.dir relPkgsDir readOnly
+      entry.materialize ws.lakeEnv ws.dir relPkgsDir
     else
       if pkg.isRoot then
         error <|
@@ -626,4 +625,4 @@ public def Workspace.materializeDeps
           (warning: this will update ALL workspace dependencies)"
   ws.resolveDepsCore materialize
     ws.root.wsIdx ws.wsIdx_root_lt ws.packages.size ws.wsIdx_root_lt
-    leanOpts reconfigure readOnly
+    leanOpts reconfigure

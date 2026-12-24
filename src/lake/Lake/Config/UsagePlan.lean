@@ -25,13 +25,10 @@ import Lean.Data.Json.Printer
 
 The rules by which Lake's build decides what goes into a module's `setup.json` (`ModuleSetup`): which library owns a
 module and which provider an import takes, the level at which a module imports, the slot of each module it imports and
-the artifacts that slot names, the setup's other fields, whether the usage cutoff can apply to the module, and how the
-setup is written.
+the artifacts that slot names, the shared libraries it loads, the setup's other fields, and how the setup is written.
 
-The functions take no workspace. `walkSlots` waits only through the callbacks its caller gives it, and `writeSetupFile`
-writes a file. A tool that plans a build from records can call the same rules on its records and get the setup the build
-would write, except the shared libraries and plugins the module loads (`ModuleSetup.dynlibs` and `plugins`), which the
-build still computes itself (`computeModuleDeps`).
+The functions take no workspace: `walkSlots` waits only through the callbacks its caller gives it, and `writeSetupFile`
+writes a file.
 -/
 
 open System (FilePath)
@@ -53,8 +50,8 @@ configuration.
 /--
 The modules of a library, as its globs give them (`LeanLib.getModuleArray`): glob by glob, a glob's module itself
 (`.one`, `.andSubmodules`), then its submodules in name order. `submodulesOf n` gives the submodules found under `n`'s
-directory, in any order: the build lists the files, a planner its source manifest. The order is by name, never the
-order in which a directory lists its entries, so that it is the same on every machine.
+directory, in any order. The order is by name, never the order in which a directory lists its entries, so that it is
+the same on every machine.
 -/
 @[inline] public def libraryModules [Monad m] (globs : Array Glob) (submodulesOf : Name → m (Array Name)) :
     m (Array Name) :=
@@ -569,7 +566,7 @@ caller's walk calls its own functions directly.
 
 The build computes, for each module, the shared libraries that its compile loads (`ModuleSetup.dynlibs` and
 `plugins`): its precompiled imports' libraries, sorted so that each comes after the libraries it depends on, then
-split by kind. A planner computes the same lists from records with these functions.
+split by kind.
 -/
 
 /--
@@ -629,26 +626,6 @@ where
     let (v, o) ← (runtimeOnlyDeps lib).foldlM step (v, o)
     return (v, o.push lib)
 
-/--
-The shared libraries and plugins of a module that the planner of a build without Lake (`Lake.Config.UsageSetup`) gives
-it, from its import libraries in load order (`impLibs`, `loadOrder`), its package's external libraries, and its declared
-shared libraries and plugins: the import libraries that are plugins (`isPlugin`) go with the plugins, the others with
-the shared libraries. When anything loads, Lake's own shared library (`lakeShared?`) goes first among the plugins.
--/
-@[inline] public def moduleLoadLists (impLibs externLibs dynlibs plugins : Array δ) (isPlugin : δ → Bool)
-    (lakeShared? : Option δ) : Array δ × Array δ := Id.run do
-  let mut dynlibs := externLibs ++ dynlibs
-  let mut plugins := plugins
-  for impLib in impLibs do
-    if isPlugin impLib then
-      plugins := plugins.push impLib
-    else
-      dynlibs := dynlibs.push impLib
-  if let some lakeShared := lakeShared? then
-    if !(plugins.isEmpty && dynlibs.isEmpty) then
-      plugins := plugins.insertIdx 0 lakeShared
-  return (dynlibs, plugins)
-
 /-! ## The setup's other fields, and the setup itself -/
 
 /-- The two layers of a module's options in its setup. -/
@@ -683,13 +660,6 @@ left out. Its imports are its header's (`imports? := none`).
     (dynlibs : Array FilePath) (plugins : Array Plugin) : ModuleSetup :=
   {name := s.name, package? := s.package?, isModule := s.level.isModule, imports? := none, importArts, dynlibs, plugins,
     options := s.options}
-
-/--
-Whether a module can be kept by the decision: it is not part of a `precompileModules` library (`shouldPrecompile`).
-A module-system file is eligible, at any level.
--/
-@[macro_inline, expose] public def usageEligible (shouldPrecompile : Bool) : Bool :=
-  !shouldPrecompile
 
 /-- Writes the setup to `path`, in place, as `lean --setup` reads it. The directory of `path` must exist. -/
 public def writeSetupFile (setup : ModuleSetup) (path : FilePath) : IO Unit :=
