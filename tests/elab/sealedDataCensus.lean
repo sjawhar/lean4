@@ -383,6 +383,8 @@ def allowed : List (Name × String) := [
     module's own state (addImportedFn, EnvExtension.lean:272), EnvExtension.lean:316-329"),
   (`Lean.MapDeclarationExtension.contains, "records noteUsageDecl for an imported declaration; otherwise reads the \
     module's own state (addImportedFn, EnvExtension.lean:272), EnvExtension.lean:332-343"),
+  (`Lean.KeyedEntriesExtension.findEntries, "records noteUsageDecl for the extension and the key, the entry question \
+    over the closure, before it reads every module's entries and the module's own, EnvExtension.lean:403-414"),
   (`Lean.Compiler.LCNF.getDeclCore?, "calls the private precise core getDigestedDeclCore? only for a table of \
     declDigestedCompilerTables, and findExtEntry?, which records the module arrays and the state, for any other, \
     PhaseExt.lean:190-195; it is not inlined"),
@@ -557,6 +559,7 @@ def allowed : List (Name × String) := [
   (`Lean.mkTagDeclarationExtension, markedHelper "EnvExtension.lean:193"),
   (`Lean.mkTagDeclarationExtensionExportingPrivate, markedHelper "EnvExtension.lean:204"),
   (`Lean.mkMapDeclarationExtension, markedHelper "EnvExtension.lean:254"),
+  (`Lean.registerKeyedEntriesExtension, markedHelper "EnvExtension.lean:377"),
   (`Lean.Compiler.LCNF.mkDeclExt, markedHelper "LCNF/PhaseExt.lean:99"),
   (`Lean.Compiler.LCNF.mkSigDeclExt, markedHelper "LCNF/PhaseExt.lean:147"),
   (`Lean.mkLabelExt, markedHelper "LabelAttribute.lean:56"),
