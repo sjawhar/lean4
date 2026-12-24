@@ -106,3 +106,4 @@ D command 1: def d2 : Nat := C.hid
   const C.hid._unsafe_rec exact
 D command 2: 
 C.hid (a private body's lookup) through publicConst: false; C.pub (a public signature's lookup) through publicConst: true
+def g := f: local answers about f: #[const f semantic, const f exact]; the same when a later command makes f irreducible: true

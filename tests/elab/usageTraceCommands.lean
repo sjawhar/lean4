@@ -9,7 +9,11 @@ module's own compile writes its `.qcontrib` (one `plain` view holding its consta
 
 Each constant lookup is asked through the view it went through (R6): in a `module` file, a public signature's lookup
 goes through the public base (`publicConst`) and a private body's through the private base (`privateConst`), never
-both; in a non-module file every lookup goes through the private base. -/
+both; in a non-module file every lookup goes through the private base.
+
+A local answer is computed over the commands before the asking one (C1 R4): a later command that changes what the
+module's outputs say of a local declaration (an `attribute [irreducible]`, which its exact row covers) leaves an
+earlier command's local answers as they are. -/
 open Lean ModuleUsage
 
 def libSrc : String := "import Lean
@@ -104,3 +108,22 @@ def ofInterest (q : Question) : Bool :=
     t.questions.any fun (q, _) => q.kind == .const && q.names == #[n] && q.selector == s
   IO.println s!"C.hid (a private body's lookup) through publicConst: {through `C.hid .publicConst}; \
     C.pub (a public signature's lookup) through publicConst: {through `C.pub .publicConst}"
+
+/-- A module whose second command reads the local `f`; with `later`, a third command makes `f` irreducible. -/
+def fwdSrc (later : Bool) : String :=
+  "def f : Nat := 1\ndef g : Nat := f\n" ++ if later then "attribute [irreducible] f\n" else ""
+
+#eval show IO Unit from IO.FS.withTempDir fun dir => do
+  let localAnswersOfG (sub : String) (later : Bool) : IO (Array (Question × Digest)) := do
+    IO.FS.createDirAll (dir / sub)
+    IO.FS.writeFile (dir / sub / "F.lean") (fwdSrc later)
+    compile (dir / sub) "F" #["--qtrace=F.qtrace", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}"]
+    let t ← IO.ofExcept <| Trace.decode? (← IO.FS.readBinFile (dir / sub / "F.qtrace"))
+    let g := t.commands[1]!
+    return g.localAnswers.filterMap fun (i, d) =>
+      let q := t.questions[i]!.1
+      if q.kind == .const && q.names == #[`f] then some (q, d) else none
+  let without ← localAnswersOfG "without" false
+  let with_ ← localAnswersOfG "with" true
+  IO.println s!"def g := f: local answers about f: {without.map (·.1)}; the same when a later command makes f \
+    irreducible: {without == with_}"
