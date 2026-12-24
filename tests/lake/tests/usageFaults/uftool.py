@@ -96,6 +96,13 @@ def entries_of(store, module):
     return found, all_blobs
 
 
+def cmd_entries(store, module):
+    """The names of the entries of `module` in the store, one a line."""
+    found, _ = entries_of(store, module)
+    for name, _ in found:
+        print(name)
+
+
 def cmd_trunc_trace(store, module):
     """Cuts the bytes of the trace blob of every entry of `module`, keeping the blob's name: a truncated trace."""
     found, all_blobs = entries_of(store, module)
@@ -146,6 +153,7 @@ def main(argv):
         "decisions": (cmd_decisions, 1),
         "verdicts": (cmd_verdicts, 1),
         "ctl": (cmd_ctl, 4),
+        "entries": (cmd_entries, 2),
         "trunc-trace": (cmd_trunc_trace, 2),
         "edit-contrib": (cmd_edit_contrib, 4),
     }
