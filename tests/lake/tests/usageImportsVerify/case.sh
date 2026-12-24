@@ -1191,7 +1191,16 @@ round-repeat-queued)
   test_status 0 usage-imports project --manifest chunk.json --out readsets.json
   test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
   rm -f ../$NAME.M.count ../$NAME.split.count
-  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --log ../$NAME.vlog T
+  # Each round's brief record is in the log as soon as the round ends: round 2's names T.M and what it made invalid
+  # (the record's keys in their order)
+  test_cmd grep -F 'round 2 record: ' ../$NAME.vlog
+  test_cmd grep -E '^usage-imports verify: round 2 record: .*"invalidFirst":\[\["T","Other"\]\]' ../$NAME.vlog
+  test_cmd grep -E \
+    '^usage-imports verify: round 2 record: .*"nondeterministic":1,"nondeterministicFirst":\[\{"name":\["T","M"\]' \
+    ../$NAME.vlog
+  test_cmd grep -E '^usage-imports verify: round 1 record: .*"split":true' ../$NAME.vlog
   test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=verified' 'T.Other remove=invalid' \
     'T.Third remove=verified'
   rowReason verify.json T.Other 'round 2' 'T.M' 'between two builds of the same sources'
