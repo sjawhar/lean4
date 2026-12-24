@@ -1219,14 +1219,18 @@ mf_type_twin_obs=T.B
 
 # One module's declaration list (`EnvironmentHeader.constNamesOf`, for machcsl's per-module reports): B prints how many
 # constants A declares. `hd_constnames`: A gains a constant: B compiles on A's `header` question, whose digest covers
-# A's constant names. Twin: A gains only a comment, which changes no name: kept.
+# A's constant names. Twin: the body of A's `myQ`, which B never reads, changes, and no name does: kept.
 hd_b=$'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  let env ← Lean.getEnv\n  let some i := env.getModuleIdx? `T.A | return\n  Lean.logInfo m!"consts: {(env.header.constNamesOf i).size}"'
 hd_constnames_s0() { jr_files "$hd_b"; }
 hd_constnames_s1() { jr_a 'def aNew : Nat := 9'; }
 hd_constnames_check() { uf_expect T.B compile question '^header T\.A( |$)'; }
 hd_constnames_obs=T.B
 hd_constnames_twin_s0() { jr_files "$hd_b"; }
-hd_constnames_twin_s1() { jr_a '-- a comment, no declaration'; }
+hd_constnames_twin_s1() {
+  uf_w T/A.lean 'class MyC (α : Type) where' '  v : Nat' 'instance instA : MyC Nat := ⟨1⟩' \
+    'def myF (n : Nat) : Nat := n' 'def myG (n : Nat) : Nat := n' 'def myQ (n : Nat) : Nat := n + 0' \
+    '@[simp] theorem myF_myG (n : Nat) : myF (myG n) = n := rfl' 'namespace Foo' 'def f : Nat := 1' 'end Foo'
+}
 hd_constnames_twin_check() { uf_keep_bc; }
 
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
