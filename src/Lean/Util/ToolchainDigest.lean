@@ -20,8 +20,9 @@ The identity of a built toolchain (`doc/dev/usage-trace.md`, C3), as the toolcha
   its SHA-256 after normalization if it is in the compiler's identity (else `null`) and its exact SHA-256.
 * `lib/lean/compiler-digest.verified`: this machine's stamp (device, inode, size, modification and status-change
   times) of every listed file and of the manifest, written by `verify` once each file's bytes matched the manifest's
-  exact SHA-256. `admit` compares the stamps: no write through the file system keeps all of them, so a file edited
-  since is found without reading any bytes.
+  exact SHA-256 (for a toolchain this user cannot write, in a directory of the caller's, `admitVerifying`). `admit`
+  compares the stamps: no write through the file system keeps all of them, so a file edited since is found without
+  reading any bytes.
 -/
 
 namespace Lean.Toolchain
@@ -141,12 +142,12 @@ def stampOf (file : FilePath) : BaseIO (Option String) := do
   | .error _ => return none
 
 /--
-Hashes every file the manifest of the toolchain at `root` lists and compares it with the manifest's exact SHA-256,
-checks that `digestFile` holds the manifest's digest, and then writes `verifiedFile` with the stamp each file had while
-it was read and the manifest's own stamp. The first file that differs, is missing or changed while it was read is the
-error.
+The lines of a `.verified` file of the toolchain at `root`: hashes every file its manifest lists and compares it with
+the manifest's exact SHA-256, checks that `digestFile` holds the manifest's digest, and gives the stamp each file had
+while it was read and the manifest's own stamp. The first file that differs, is missing or changed while it was read is
+the error.
 -/
-def verify (root : FilePath) : IO (Except (FilePath × String) Unit) := do
+def verifiedLines (root : FilePath) : IO (Except (FilePath × String) (Array String)) := do
   let m ← match ← readManifest root with
     | .ok m => pure m
     | .error e => return .error (root / manifestFile, e)
@@ -164,30 +165,74 @@ def verify (root : FilePath) : IO (Except (FilePath × String) Unit) := do
     unless some sha == m.exact? p do return .error (file, "its bytes differ from the manifest's exact SHA-256")
     unless (← stampOf file) == some before do return .error (file, "it changed while it was read")
     lines := lines.push s!"{before}\t{p}"
-  let tmp := (root / verifiedFile).addExtension s!"tmp.{← IO.Process.getPID}"
-  let write := IO.FS.writeFile tmp ("\n".intercalate lines.toList ++ "\n") *> IO.FS.rename tmp (root / verifiedFile)
-  match ← write.toBaseIO with
+  return .ok lines
+
+/-- Writes `lines` (`verifiedLines`) to `out` through a temporary file renamed over it; a failed rename removes it. -/
+def writeVerified (lines : Array String) (out : FilePath) : IO Unit := do
+  let tmp := out.addExtension s!"tmp.{← IO.Process.getPID}"
+  IO.FS.writeFile tmp ("\n".intercalate lines.toList ++ "\n")
+  try IO.FS.rename tmp out
+  catch e =>
+    discard <| (IO.FS.removeFile tmp).toBaseIO
+    throw e
+
+/-- Verifies the toolchain at `root` (`verifiedLines`) and writes the `.verified` file `out`. -/
+def verify (root : FilePath) (out : FilePath := root / verifiedFile) : IO (Except (FilePath × String) Unit) := do
+  let lines ← match ← verifiedLines root with
+    | .ok lines => pure lines
+    | .error e => return .error e
+  match ← (writeVerified lines out).toBaseIO with
   | .ok _ => return .ok ()
-  | .error e => return .error (root / verifiedFile, s!"could not write it: {e}")
+  | .error e => return .error (out, s!"could not write it: {e}")
 
 /--
-Admits the toolchain at `root` for reuse in this build: every file `verifiedFile` names, the manifest included, still
-has the stamp it had when `verify` read it. The error names the first file that differs (or `verifiedFile` itself when
-it is missing or malformed).
+Admits the toolchain at `root` for reuse in this build: every file the `.verified` file `verified` names, the manifest
+included, still has the stamp it had when `verify` read it. The error names the first file that differs (or
+`verified` itself when it is missing or malformed).
 -/
-def admit (root : FilePath) : IO (Except (FilePath × String) Unit) := do
-  let text ← match ← (IO.FS.readFile (root / verifiedFile)).toBaseIO with
+def admit (root : FilePath) (verified : FilePath := root / verifiedFile) :
+    IO (Except (FilePath × String) Unit) := do
+  let text ← match ← (IO.FS.readFile verified).toBaseIO with
     | .ok t => pure t
-    | .error e => return .error (root / verifiedFile, toString e)
+    | .error e => return .error (verified, toString e)
   let lines := text.splitOn "\n"
   unless lines.head? == some verifiedHeader && lines.getLast? == some "" && lines.length > 2 do
-    return .error (root / verifiedFile, "not a file of format 1")
+    return .error (verified, "not a file of format 1")
   for line in (lines.drop 1).dropLast do
     let fields := line.splitOn "\t"
-    unless fields.length == 6 do return .error (root / verifiedFile, s!"malformed line {line}")
+    unless fields.length == 6 do return .error (verified, s!"malformed line {line}")
     let file := root / fields.getLast!
     unless (← stampOf file) == some ("\t".intercalate (fields.take 5)) do
       return .error (file, "its stamp differs from the one verified")
   return .ok ()
+
+/--
+Admits the toolchain at `root` (`admit`) against its `.verified` file, after verifying it (`verify`) when it has none
+written since its manifest, as a new install has none. That file is the toolchain's own (`verifiedFile`), else, for a
+toolchain whose own cannot be written (a read-only install), the one in the directory `fallback` named by the hash of
+the toolchain's real path. A file written since the manifest whose stamps no longer hold is not verified again: a
+toolchain edited since it was verified stays unverified until `lean --verify-toolchain` runs, as an install does.
+-/
+def admitVerifying (root fallback : FilePath) : IO (Except (FilePath × String) Unit) := do
+  let own := root / verifiedFile
+  let real := (← (IO.FS.realPath root).toBaseIO).toOption.getD root
+  let alt := fallback / s!"{hash real.toString}.verified"
+  let manifestTime? := (← (root / manifestFile).metadata.toBaseIO).toOption.map (·.modified)
+  for file in [own, alt] do
+    let .ok m ← file.metadata.toBaseIO | continue
+    unless m.type == .file do continue
+    if let some t := manifestTime? then
+      if compare m.modified t == .lt then continue
+    return (← admit root file)
+  let lines ← match ← verifiedLines root with
+    | .ok lines => pure lines
+    | .error e => return .error e
+  let written ← match ← (writeVerified lines own).toBaseIO with
+    | .ok _ => pure own
+    | .error _ =>
+      match ← (IO.FS.createDirAll fallback *> writeVerified lines alt).toBaseIO with
+      | .ok _ => pure alt
+      | .error e => return .error (alt, s!"could not write it: {e}")
+  admit root written
 
 end Lean.Toolchain

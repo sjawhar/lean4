@@ -13,8 +13,9 @@
 # - a startup file whose stamp moves during the compile makes the sweep fail.
 source ../common.sh
 
+TEST_DIR=$PWD
 ./clean.sh
-trap ./clean.sh EXIT
+trap 'cd "$TEST_DIR" && ./clean.sh' EXIT
 if [ "$UNAME" != Linux ]; then
   echo "SKIPPED: the runtime digest reads /proc/self/maps (Linux only)"
   exit 0

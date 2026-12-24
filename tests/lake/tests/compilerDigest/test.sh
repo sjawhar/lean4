@@ -4,7 +4,11 @@
 # toolchain build's steps 2 to 5 with their checks. On the toolchain this test runs: `lib/lean/compiler-digest` holds
 # one line of 64 hex digits, `lean --compiler-digest` prints it, the digest recomputed from the toolchain alone agrees
 # with it and with every exact SHA-256 of the manifest, `lean --verify-toolchain` passes, and every `.olean` header,
-# the toolchain's and one `lean` writes now, carries its first 40 hex digits.
+# the toolchain's and one `lean` writes now, carries its first 40 hex digits. On copies of a synthetic tree, the
+# admission of a build (`Lean.Toolchain.admitVerifying`): a toolchain whose own `.verified` file cannot be written is
+# verified into the fallback directory and admitted, admitted again from that file, and not admitted once a listed
+# file is edited in place with its size and modification time kept; a writable one gets its own file and none in the
+# fallback directory, and a manifest newer than its `.verified` file is verified again.
 source ../common.sh
 
 ./clean.sh
@@ -34,3 +38,39 @@ mkdir -p work
 printf 'def x : Nat := 1\n' > work/X.lean
 lean -o work/X.olean work/X.lean
 test_exp "$(stamp_of work/X.olean)" = "$STAMP"
+
+# Admission on copies of the synthetic tree `trees.py` built (`work/built`)
+admit() { lean --run admit.lean "$1" "$2"; }
+ino() { stat -c %i "$1"; }
+cp -a work/built work/ro
+# The toolchain's own `.verified` cannot be written, by root either: a directory holds its name
+mkdir -p work/ro/lib/lean/compiler-digest.verified/x
+test_exp "$(admit work/ro work/fb-ro)" = admitted
+FALLBACK=$(ls work/fb-ro/*.verified)
+test_exp "$(ls work/fb-ro | wc -l)" = 1
+BEFORE=$(ino "$FALLBACK")
+test_exp "$(admit work/ro work/fb-ro)" = admitted
+test_exp "$(ino "$FALLBACK")" = "$BEFORE"
+python3 - work/ro/lib/lean/Init/Prelude.olean <<'EOF'
+import os, sys
+p = sys.argv[1]
+st = os.stat(p)
+with open(p, "r+b") as f:
+    f.seek(-1, 2)
+    b = f.read(1)
+    f.seek(-1, 2)
+    f.write(bytes([b[0] ^ 1]))
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+EOF
+OUT=$(admit work/ro work/fb-ro) && rc=0 || rc=$?
+echo "$OUT"
+test_exp "$rc" = 1
+grep -q 'Init/Prelude.olean: its stamp differs' <<<"$OUT"
+cp -a work/built work/rw
+test_exp "$(admit work/rw work/fb-rw)" = admitted
+test_exp -f work/rw/lib/lean/compiler-digest.verified
+test_exp ! -e work/fb-rw
+OWN=$(ino work/rw/lib/lean/compiler-digest.verified)
+touch work/rw/lib/lean/compiler-digest.manifest
+test_exp "$(admit work/rw work/fb-rw)" = admitted
+test_exp "$(ino work/rw/lib/lean/compiler-digest.verified)" != "$OWN"

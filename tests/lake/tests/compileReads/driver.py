@@ -669,12 +669,15 @@ def record_holds(t, rel, op, lake=None, full=False, real=False):
 
 
 def tc_copy(t):
-    """A copy of the toolchain `lean` runs from, by hard links, beside tree `t`, with a link
-    `lib/lean/cachehit-ws-link.txt` to `t`'s `data/sel.txt`: the `lake` command that runs it."""
+    """A copy of the toolchain `lean` runs from, beside tree `t`, with a link `lib/lean/cachehit-ws-link.txt` to `t`'s
+    `data/sel.txt`, verified as an install is (`lean --verify-toolchain`): the `lake` command that runs it. Not by hard
+    links: a link moves the status-change time of every file it links, which the admission of the toolchain the other
+    tests run compares (`compiler-digest.verified`)."""
     prefix = subprocess.run(LAKE + ["env", "lean", "--print-prefix"], cwd=t, env=ENV, stdout=subprocess.PIPE,
                             text=True).stdout.strip()
     copy = t.parent / f"{t.name}-toolchain"
-    subprocess.run(["cp", "-al", os.path.realpath(prefix), str(copy)], check=True)
+    subprocess.run(["cp", "-a", os.path.realpath(prefix), str(copy)], check=True)
+    subprocess.run([str(copy / "bin/lean"), "--verify-toolchain"], check=True)
     (copy / "lib/lean/cachehit-ws-link.txt").symlink_to(t / "data/sel.txt")
     return [str(copy / "bin/lake")]
 
