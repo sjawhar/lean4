@@ -196,7 +196,7 @@ private def cancellationCheck (beforeSeal : Bool) : FetchM (Job Unit) := withReg
     IO.sleep 500
     if ← IO.hasFinished waiter.task then error "waiter did not wait on the held promotion"
     IO.FS.writeFile "release-promotion" ""
-    unless (← owner.wait) matches .ok (.ok _) _ do error "the promotion owner failed"
+    unless (← owner.wait) matches .ok (.ok _, _) _ do error "the promotion owner failed"
     unless (← waiter.wait).isCanceled do error "a waiter sealed after cancellation"
     unless (← moduleRetraceView).promoted.contains a0.name do error "the owner did not promote A0"
   else
