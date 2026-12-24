@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# `runtimeDigest` (C3 of doc/dev/usage-trace.md): what runs a compile from outside the toolchain. `lean --runtime-digest`
+# prints the SHA-256 of every file the process mapped at startup outside the toolchain, each read through a descriptor
+# whose device and inode are the mapping's; objects mapped later are bound by their bytes in the read record. Checked,
+# each beside a control:
+# - two runs in one environment print one digest, and an `LD_LIBRARY_PATH` of an empty directory changes nothing;
+# - a copy of the host's `libm.so.6` that `LD_LIBRARY_PATH` makes the loader map gives another digest, and the copy's
+#   bytes changed in place, with its path, inode, size and modification time kept, another again;
+# - a plugin A whose `DT_NEEDED` dependency B the loader pulls in: the record holds a `dlopen` of each with all its
+#   bytes; B rebuilt with other bytes changes B's row only; a library A's initializer loads past any recorded load
+#   (`RUNTIME_TEST_LAZY`) is found by the end-of-compile sweep with its bytes, and one it loads and then removes
+#   (`RUNTIME_TEST_GONE`) is a `mapping` that matched no file, after which the sweep fails;
+# - a startup file whose stamp moves during the compile makes the sweep fail.
+source ../common.sh
+
+./clean.sh
+trap ./clean.sh EXIT
+if [ "$UNAME" != Linux ]; then
+  echo "SKIPPED: the runtime digest reads /proc/self/maps (Linux only)"
+  exit 0
+fi
+mkdir -p work/lib work/empty
+cd work
+
+# The digests below compare loader environments this test sets, from none
+unset LD_LIBRARY_PATH LD_PRELOAD
+digest() { lean --runtime-digest; }
+D1=$(digest)
+echo "runtimeDigest $D1"
+grep -qxE '[0-9a-f]{64}' <<<"$D1"
+test_exp "$(digest)" = "$D1"
+test_exp "$(LD_LIBRARY_PATH=$PWD/empty digest)" = "$D1"
+
+# The host's libm, as the loader resolves it for `lean`
+LIBM=$(ldd "$(lean --print-prefix)/bin/lean" | awk '$1 == "libm.so.6" {print $3}')
+echo "libm: $LIBM"
+test_exp -f "$LIBM"
+cp "$LIBM" lib/libm.so.6
+D2=$(LD_LIBRARY_PATH=$PWD/lib digest)
+echo "with the copy: $D2"
+test_exp "$D2" != "$D1"
+test_exp "$(LD_LIBRARY_PATH=$PWD/lib digest)" = "$D2"
+# The copy is mapped, by its real path, only under that `LD_LIBRARY_PATH`
+printf '#eval show IO Unit from do\n  IO.println s!"MAPPED {((← IO.FS.readFile "/proc/self/maps").splitOn "%s").length != 1}"\n' \
+  "$(realpath lib/libm.so.6)" > Maps.lean
+test_exp "$(LD_LIBRARY_PATH=$PWD/lib lean Maps.lean)" = "MAPPED true"
+test_exp "$(lean Maps.lean)" = "MAPPED false"
+python3 ../inplace.py lib/libm.so.6
+D3=$(LD_LIBRARY_PATH=$PWD/lib digest)
+echo "after the change in place: $D3"
+test_exp "$D3" != "$D2"
+test_exp "$D3" != "$D1"
+
+# A file of the startup digest whose stamp moves during the compile
+cat > Stamp.lean <<'EOF'
+import Lean.Util.RuntimeDigest
+#eval show IO Unit from do
+  if (← IO.getEnv "RUNTIME_TEST_TOUCH").isSome then
+    discard <| IO.Process.run {cmd := "touch", args := #["lib/libm.so.6"]}
+  IO.println s!"SWEEP {← Lean.ModuleUsage.runtimeSweepOk}"
+EOF
+test_exp "$(LD_LIBRARY_PATH=$PWD/lib lean Stamp.lean)" = "SWEEP true"
+test_exp "$(LD_LIBRARY_PATH=$PWD/lib RUNTIME_TEST_TOUCH=1 lean Stamp.lean)" = "SWEEP false"
+
+# A plugin, its dependency, and the libraries its initializer loads
+INCLUDE="$(lean --print-prefix)/include"
+build_dep() { cc -shared -fPIC -o lib/libdep.so -DDEP_VALUE="$1" ../Dep.c; }
+build_dep 1
+cc -shared -fPIC -I"$INCLUDE" -o lib/libplugin.so ../Plugin.c -Llib -ldep -Wl,-rpath,'$ORIGIN' -ldl
+cc -shared -fPIC -o lib/liblazy.so -DDEP_VALUE=2 ../Dep.c
+cat > Load.lean <<'EOF'
+import Lean.Util.RuntimeDigest
+#eval show IO Unit from do
+  IO.println s!"SWEEP {← Lean.ModuleUsage.runtimeSweepOk}"
+  IO.println s!"NANOS {← Lean.ModuleUsage.runtimeDigestNanos}"
+EOF
+load() {  # load NAME [VAR=VALUE...]: compiles Load.lean with the plugin, writing the record NAME.json and NAME.out
+  local name=$1
+  shift
+  env LEAN_READ_RECORD_FULL=1 "$@" lean --plugin=lib/libplugin.so --reads="$name.json" Load.lean > "$name.out"
+  cat "$name.out"
+}
+load base
+cp lib/libdep.so dep1.so
+cp lib/liblazy.so lib/libgone.so
+load lazy RUNTIME_TEST_LAZY="$PWD/lib/liblazy.so" RUNTIME_TEST_GONE="$PWD/lib/libgone.so"
+test_exp ! -e lib/libgone.so
+build_dep 3
+load changed
+python3 ../rows.py "$PWD"
