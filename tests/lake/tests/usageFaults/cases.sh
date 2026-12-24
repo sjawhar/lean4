@@ -1324,16 +1324,22 @@ ek_a() { uf_w T/A.lean 'import T.K' 'def T.aUsed (n : Nat) : Nat := n + 1' "run_
 ek_x() { printf 'import T.A\n%s\ndef x0 : Nat := 0\n' "$1" > T/X.lean; }
 ek_j() {
   uf_w T/J.lean 'import T.A' \
-    'run_cmd Lean.modifyEnv fun env => T.kExt.toPersistentEnvExtension.addEntry env (`T.aUsed, 2)'
+    'run_cmd Lean.modifyEnv fun env => T.kExt.toPersistentEnvExtension.addEntry (asyncDecl := `T.aUsed) env (`T.aUsed, 2)'
   ek_x 'import T.J'
+}
+# The premise: J's contribution record holds its entry under `T.aUsed`, a declaration it does not declare.
+ek_j_holds() {
+  if "$LAKE" usage dump .lake/build/lib/lean/T/J.qcontrib | grep -q '^entry \[plain\] T\.kExt T\.aUsed: '; then
+    echo "PREMISE ok: J's record holds an entry under T.aUsed"
+  else uf_fail "fixture: J's record holds no entry under T.aUsed"; fi
 }
 ek_map_nondecl_s0() { ek_files; ek_x ''; }
 ek_map_nondecl_s1() { ek_j; }
-ek_map_nondecl_check() { uf_expect T.B keep; uf_expect T.C keep; }
+ek_map_nondecl_check() { ek_j_holds; uf_expect T.B keep; uf_expect T.C keep; }
 # Twin: J joins the same way and the declaring module's own entry changes (3): B prints it, so B compiles on the entry.
 ek_map_nondecl_twin_s0() { ek_files; ek_x ''; }
 ek_map_nondecl_twin_s1() { ek_j; ek_a 3; }
-ek_map_nondecl_twin_check() { uf_expect T.B compile question '^entry T\.kExt T\.aUsed$'; }
+ek_map_nondecl_twin_check() { ek_j_holds; uf_expect T.B compile question '^entry T\.kExt T\.aUsed$'; }
 ek_map_nondecl_twin_obs=T.B
 
 # A module read only for its IR (S1PortsRX's remoteExecUsageKeep `module` rows; LINUX-2693): MJ imports MK privately,
