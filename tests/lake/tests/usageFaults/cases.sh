@@ -379,11 +379,16 @@ ic_scoped_twin_s0() { ic_scoped_s0; }
 ic_scoped_twin_s1() { jr_a 'def aPlain : Nat := 5'; }
 ic_scoped_twin_check() { uf_keep_bc; }
 
-# `include_str` of a changed file. B holds `T/data.txt`. `ic_incstr`: J joins and the file changes: B compiles on its
-# `io` check. Twin: J joins and another file, `T/other.txt`, changes. `ic_incstr_alone`: only the file changes: B must
-# not be kept (its build trace or its `io` check sees the change).
+# `include_str` of a changed file. B holds `T/data.txt`, which the library declares through `needs` (an `input_file`;
+# a read of an undeclared file leaves the compile with no key, so no entry). `ic_incstr`: J joins and the file changes:
+# B compiles on its `io` check. Twin: J joins and another declared file, `T/other.txt`, changes. `ic_incstr_alone`: only
+# the file changes: B must not be kept (its build trace or its `io` check sees the change).
 ic_incstr_s0() {
   jr_package; jr_a; jr_x ''; jr_b $'def b0 : Nat := x0\ndef s : String := include_str "data.txt"'; jr_c
+  uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' \
+    '[[input_file]]' 'name = "data"' 'path = "T/data.txt"' 'text = true' \
+    '[[input_file]]' 'name = "other"' 'path = "T/other.txt"' 'text = true' \
+    '[[lean_lib]]' 'name = "T"' 'needs = ["data", "other"]'
   uf_w T/data.txt one; uf_w T/other.txt x
 }
 ic_incstr_s1() { jr_join 'def jPlain : Nat := 1'; uf_w T/data.txt two; }
