@@ -17,12 +17,15 @@ def bytesOfHex (s : String) : ByteArray := Id.run do
     out := out.push (digit cs[2 * i]! * 16 + digit cs[2 * i + 1]!)
   return out
 
+/-- `A`'s import artifacts in `dir`: its `.olean` and its record. -/
+def artsOf (dir : FilePath) : NameMap ImportArtifacts :=
+  ({} : NameMap ImportArtifacts).insert `A {toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib")}
+
 def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : CompileSpec := {
   module := `M, sourcePath := dir / "M.lean", sourceName := "./M.lean"
   source := {sha256 := sha256Bytes "source".toUTF8, size := 6}
   isModule := false, isPrelude := true, precompile := false, imports
-  setup := {name := `M, importArts := ({} : NameMap ImportArtifacts).insert `A
-    ({toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib")} : ImportArtifacts)}
+  setup := {name := `M, importArts := artsOf dir}
   leanPath := #[], leanFlags := #[], env := #[], plugins := #[], dynlibs := #[]
   compilerDigest := sha256Bytes "compiler".toUTF8, toolchainGithash := "g", toolchainDigest := "", release := ""
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
