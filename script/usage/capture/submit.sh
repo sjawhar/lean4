@@ -15,6 +15,9 @@
 #   --exts 'EXT ...'      the record extensions to collect (default: every record kind, old and new)
 #   --env K=V             a variable of every build (repeat it; default LAKE_USAGE_CUTOFF=true)
 #   --cpu N --memory NGi --scratch NGi --deadline SECONDS --class default|spot  the pod's size and class
+#   --kernel-facts        each build installs the KernelFacts package of its commit's kernel-input digest and builds
+#                         KernelFacts offline (README.md, "KernelFacts without the build service"); the corpus is
+#                         CORPUS.kf. Refused when no producer Job (kernel_facts_submit.sh) made the package
 #   --dry-run             render and dry-run the Job; create nothing
 # The session that owns the Job is CAPTURE_SESSION (default OMP_SESSION_ID), titled CAPTURE_SESSION_TITLE. Prints the
 # run directory (under CAPTURE_RUNS, default $TMPDIR/usage-capture): inputs.json, job.json and job-record.txt.
@@ -29,12 +32,14 @@ EXTS_DEFAULT='qtrace qcontrib qtimes setup.json compile.json usepack usage resol
 
 die() { echo "submit.sh: $*" >&2; exit 2; }
 run='' base='' head='' rev='' aa=false dry=false source_from=store toolchain='' toolchain_from=release exts=$EXTS_DEFAULT
+kernel_facts=false
 targets=() envs=() patches=()
 cpu=60 memory=240Gi scratch=600Gi deadline=43200 klass=default
 while [ $# -gt 0 ]; do
   case $1 in
     --aa) aa=true; shift; continue ;;
     --dry-run) dry=true; shift; continue ;;
+    --kernel-facts) kernel_facts=true; shift; continue ;;
   esac
   [ $# -ge 2 ] || die "$1 takes a value"
   case $1 in
@@ -82,9 +87,7 @@ title=${CAPTURE_SESSION_TITLE:-LINUX-2693 usage capture}
 rev=$(git -C "$HERE" rev-parse --verify --quiet "$rev^{commit}") || die "--rev: no commit $rev in $HERE's repository"
 rev12=${rev:0:12}
 
-gs() { echo "gs://$BUCKET/$1"; }
-exists() { gcloud storage objects describe "$(gs "$1")" --format='value(name)' > /dev/null 2>&1; }
-describe() { gcloud storage objects describe "$(gs "$1")" --format="value($2)"; }
+. "$HERE/lib.sh"
 work=$(mktemp -d "${TMPDIR:-/tmp}/usage-capture-submit.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -139,6 +142,7 @@ for p in "${patches[@]+"${patches[@]}"}"; do
   printf '%s\t%s\t%s\t%s\n' "${p%%=*}" "$pobj" "$(describe "$pobj" generation)" "$psha" >> "$work/patches.tsv"
 done
 [ ! -s "$work/patches.tsv" ] || corpus=$corpus.p$(cut -f1,4 "$work/patches.tsv" | sort | sha256sum | cut -c1-8)
+[ "$kernel_facts" = false ] || corpus=$corpus.kf
 prefix=$OUTROOT/$corpus/$rev12
 ! exists "$prefix/summary.json" || die "$(gs "$prefix/summary.json") exists: this corpus was captured with $rev12"
 
@@ -173,49 +177,22 @@ if [[ $tc_obj != in/* ]]; then
   tc_obj=$copy tc_gen=$(describe "$copy" generation)
 fi
 
-# The sources: flat `git archive` trees as tar.zst under in/
-github_archive() {  # SHA OBJECT: the GitHub tarball of SHA, its top directory stripped, stored as OBJECT
-  # streamed through this machine and stored under a name of its own first: a failed stream leaves no OBJECT behind.
-  # A long path is a pax `path` record, which tarfile writes over a member's new name: the records go with the prefix.
-  local partial=$2.partial.$$
-  if agent-secrets GITHUB_READ --target theorem-labs/machcsl-riscv \
-    --reason "LINUX-2693 usage capture: the source archive of machcsl-riscv $1" -- \
-    sh -c 'curl -fsSL -H "Authorization: Bearer $GITHUB_READ" "https://api.github.com/repos/theorem-labs/machcsl-riscv/tarball/$1"' \
-    - "$1" |
-    python3 -c 'import sys, tarfile
-src = tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz")
-dst = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
-for m in src:
-    top, sep, rest = m.name.partition("/")
-    if not sep or not rest:
-        continue
-    m.name = rest
-    m.pax_headers.pop("path", None)
-    if m.islnk():
-        m.linkname = m.linkname.partition("/")[2]
-        m.pax_headers.pop("linkpath", None)
-    dst.addfile(m, src.extractfile(m) if m.isfile() else None)
-dst.close()' | zstd -q -T0 -3 | gcloud storage cp -q - "$(gs "$partial")"; then
-    gcloud storage mv -q "$(gs "$partial")" "$(gs "$2")"
-  else
-    gcloud storage rm -q "$(gs "$partial")" 2> /dev/null
-    return 1
-  fi
-}
-src_obj() {  # SHA: the object of SHA's source archive under in/, stored first when missing
-  local mine=$IN/src/src-$1.tar.zst
-  [ "$source_from" = github ] && mine=$IN/src/src-$1.github.tar.zst
-  if ! exists "$mine"; then
-    if [ "$source_from" = store ] && exists "in/linux/LINUX-4034/src/src-$1.tar.zst"; then
-      gcloud storage cp -q "$(gs "in/linux/LINUX-4034/src/src-$1.tar.zst")" "$(gs "$mine")" >&2
-    else
-      github_archive "$1" "$mine" >&2 || die "cannot store the GitHub tarball of $1"
-    fi
-  fi
-  echo "$mine"
-}
 base_obj=$(src_obj "$base")
 head_obj=$(src_obj "$head")
+
+# The KernelFacts package of each side's kernel-input digest, under in/ (kernel_facts.py)
+: > "$work/kernel-facts.tsv"
+if [ "$kernel_facts" = true ]; then
+  for side in base head; do
+    obj=$base_obj sha=$base
+    [ "$side" = head ] && obj=$head_obj sha=$head
+    kf_key "$obj" "$work/kf-$side"
+    kdigest=$(cat "$work/kf-$side/digest")
+    package=$(kf_package "$kdigest") ||
+      die "no KernelFacts package for the kernel-input digest $kdigest of $sha: run kernel_facts_submit.sh --commit $sha"
+    printf '%s\t%s\t%s\n' "$side" "$kdigest" "$package" | tr ' ' '\t' >> "$work/kernel-facts.tsv"
+  done
+fi
 
 mkdir -p "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}"
 RUN_DIR=$(mktemp -d "${CAPTURE_RUNS:-${TMPDIR:-/tmp}/usage-capture}/$corpus-$rev12.XXXXXX")
@@ -226,10 +203,10 @@ env RUN="$run" CORPUS="$corpus" BASE="$base" HEAD="$head" REV="$rev" AA="$aa" EX
   BASE_SIZE="$(describe "$base_obj" size)" HEAD_OBJ="$head_obj" HEAD_GEN="$(describe "$head_obj" generation)" \
   HEAD_SIZE="$(describe "$head_obj" size)" SOURCE_FROM="$source_from" PREFIX="$prefix" SESSION="$session" \
   TITLE="$title" CPU="$cpu" MEMORY="$memory" SCRATCH="$scratch" DEADLINE="$deadline" CLASS="$klass" TC_KIND="$tc_kind" \
-  python3 - "$work/targets.txt" "$work/envs.txt" "$work/patches.tsv" "$RUN_DIR/inputs.json" <<'PY'
+  python3 - "$work/targets.txt" "$work/envs.txt" "$work/patches.tsv" "$work/kernel-facts.tsv" "$RUN_DIR/inputs.json" <<'PY'
 import json, os, sys
 e = os.environ
-targets, envs, patches, out = sys.argv[1:]
+targets, envs, patches, kernel_facts, out = sys.argv[1:]
 inputs = {
     'purpose': "LINUX-2693 usage capture: cold builds of a machcsl-riscv run's base and head (and A/A) with one toolchain",
     'run': e['RUN'] or None, 'corpus': e['CORPUS'], 'base': e['BASE'], 'head': e['HEAD'],
@@ -242,6 +219,8 @@ inputs = {
     'sources': {side: {'object': e[f'{p}_OBJ'], 'generation': e[f'{p}_GEN'], 'size': e[f'{p}_SIZE']}
                 for side, p in (('base', 'BASE'), ('head', 'HEAD'))},
     'source_from': e['SOURCE_FROM'], 'output_prefix': e['PREFIX'],
+    'kernel_facts': {line.split('\t')[0]: dict(zip(('digest', 'object', 'generation', 'sha256'), line.split('\t')[1:]))
+                     for line in open(kernel_facts).read().splitlines() if line},
     'session': {'id': e['SESSION'], 'title': e['TITLE']},
     'size': {'cpu': e['CPU'], 'memory': e['MEMORY'], 'scratch': e['SCRATCH'], 'deadline': int(e['DEADLINE']),
              'class': e['CLASS'],
@@ -254,9 +233,9 @@ json.dump(inputs, open(out, 'w'), indent=1, sort_keys=True)
 PY
 
 mkdir "$RUN_DIR/scripts"
-cp "$HERE/job.sh" "$HERE/truth.py" "$RUN_DIR/inputs.json" "$RUN_DIR/scripts/"
-tar -C "$RUN_DIR/scripts" --sort=name --mtime=1970-01-01 --owner=0 --group=0 -cf - job.sh truth.py inputs.json |
-  gzip -n > "$RUN_DIR/scripts.tar.gz"
+cp "$HERE/job.sh" "$HERE/truth.py" "$HERE/kernel_facts.py" "$RUN_DIR/inputs.json" "$RUN_DIR/scripts/"
+tar -C "$RUN_DIR/scripts" --sort=name --mtime=1970-01-01 --owner=0 --group=0 -cf - job.sh truth.py kernel_facts.py \
+  inputs.json | gzip -n > "$RUN_DIR/scripts.tar.gz"
 ssha=$(sha256sum "$RUN_DIR/scripts.tar.gz" | cut -c1-64)
 sobj=$IN/scripts/$ssha.tar.gz
 exists "$sobj" || gcloud storage cp -q "$RUN_DIR/scripts.tar.gz" "$(gs "$sobj")"

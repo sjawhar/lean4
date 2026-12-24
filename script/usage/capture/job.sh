@@ -86,6 +86,14 @@ for i in $(seq 0 $((npatches - 1))); do
   get "$(input patches "$i" object)" "$(input patches "$i" generation)" "$S/in/patch-$i.diff" || exit 2
   echo "$(input patches "$i" sha256)  $S/in/patch-$i.diff" | sha256sum --check --strict || exit 2
 done
+# The KernelFacts packages (kernel_facts.py): one per side whose inputs name one, checked by SHA-256
+for side in base head; do
+  [ "$(input kernel_facts | python3 -c 'import json, sys; print(sys.argv[1] in json.load(sys.stdin))' "$side")" = True ] ||
+    continue
+  get "$(input kernel_facts "$side" object)" "$(input kernel_facts "$side" generation)" "$S/in/kernel-facts-$side.tar" ||
+    exit 2
+  echo "$(input kernel_facts "$side" sha256)  $S/in/kernel-facts-$side.tar" | sha256sum --check --strict || exit 2
+done
 stamp inputs
 
 read -r -a TARGETS <<< "$(input targets | python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin)))')"
@@ -100,16 +108,18 @@ for k, v in sorted(json.load(sys.stdin).items()):
 # Variables that would choose another toolchain, cache or record are cleared.
 CLEARED=(ELAN ELAN_HOME ELAN_TOOLCHAIN LAKE LAKE_HOME LEAN LEAN_GITHASH LEAN_PATH LEAN_SRC_PATH LEAN_NUM_THREADS
   LAKE_CONFIG LAKE_CACHE_TOKEN_CMD LAKE_USAGE_DECISIONS LAKE_USAGE_KEYS_OFF LAKE_USAGE_CUTOFF_KEEP LEAN_CC
-  BUILD_REMOTE_CONFIG_DIR MACHCSL_BUILD_SERVICE LAKE_REMOTE_CACHE LAKE_REMOTE_EXEC)
+  BUILD_REMOTE_CONFIG_DIR MACHCSL_BUILD_SERVICE LAKE_REMOTE_CACHE LAKE_REMOTE_EXEC MACHCSL_KERNEL_FACTS_OFFLINE)
 # Lake's pool is sized by the pod's CPU limit (tools/lb.sh's LB_JOBS), not by the node's CPUs, which nproc shows: each
 # `lean` maps its imports' .olean files, so one process per node CPU can pass the pod's memory limit.
 JOBS=$(input size cpu)
 CACHE=
 DECISIONS=
+KF_OFFLINE=
 benv() {  # CMD...: CMD in the build environment
   env "${CLEARED[@]/#/-u}" HOME="$S/home" PATH="$TC/bin:$PATH" LEAN_SYSROOT="$TC" LB_BENCHMARK=1 \
     LAKE_ARTIFACT_CACHE=false MACHCSL_LAKE_REMOTE=off LAKE_CACHE_DIR="$CACHE" BUILD_SLOT_PRIO=p1 LB_JOBS="$JOBS" \
-    ${DECISIONS:+LAKE_USAGE_DECISIONS="$DECISIONS"} ${LEAN_CC:+LEAN_CC="$LEAN_CC"} "${BUILD_ENV[@]}" "$@"
+    ${DECISIONS:+LAKE_USAGE_DECISIONS="$DECISIONS"} ${LEAN_CC:+LEAN_CC="$LEAN_CC"} \
+    ${KF_OFFLINE:+MACHCSL_KERNEL_FACTS_OFFLINE=1} "${BUILD_ENV[@]}" "$@"
 }
 
 phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its outputs, records and log
@@ -121,6 +131,18 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   rm -rf "$TREE" "$CACHE" && mkdir -p "$TREE" "$CACHE" && zstd -dc -q "$S/in/$side.tar.zst" | tar -x -C "$TREE" ||
     { echo "$name: cannot extract the $side source"; return 2; }
   python3 "$S/truth.py" manifest "$TREE" > "$dir/manifest.json" || return 2
+  # machcsl's gen_KernelFacts builds online through the build service, which this Job's account cannot reach: with a
+  # package of the side's kernel-input digest it installs that package instead (MACHCSL_KERNEL_FACTS_OFFLINE=1, whose
+  # installer checks every file against the package's SHA256.json)
+  KF_OFFLINE=
+  if [ -f "$S/in/kernel-facts-$side.tar" ]; then
+    found=$(python3 -IB "$S/kernel_facts.py" digest "$TREE") &&
+      [ "$found" = "$(input kernel_facts "$side" digest)" ] ||
+      { echo "$name: the tree's kernel-input digest is ${found:-UNKNOWN}, not the package's $(input kernel_facts "$side" digest)"; return 2; }
+    tar -x -C "$TREE" -f "$S/in/kernel-facts-$side.tar" || { echo "$name: cannot extract the KernelFacts package"; return 2; }
+    KF_OFFLINE=1
+    stamp "$name: KernelFacts package of digest $found installed"
+  fi
   # tools/lb.sh puts these first on its PATH: the lean and lake it runs must still be the toolchain's
   found=$(cd "$TREE" && benv bash -c 'PATH="$HOME/.elan/bin:/theorem/llvm-bin:$PATH"; command -v lean; command -v lake')
   [ "$found" = "$TC/bin/lean"$'\n'"$TC/bin/lake" ] || { echo "$name: tools/lb.sh would run $found"; return 2; }
