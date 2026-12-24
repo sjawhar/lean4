@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# With the usage cutoff on, a compile-time read of an import's build output through the file layer is part of the
-# importer's key (LINUX-2693, layer 1, class 4; ported from seal-routes red cases r4c and r4b,
-# dispatch://LINUX-2693/artifact/honest-cut-md@v2). The usage record replaces the bytes of a handed import's `.olean`
-# in the key, so a read of those bytes that the record does not see escaped it.
+# A compile-time read of an import's build output through the file layer is part of the importer's key (LINUX-2693,
+# layer 1, class 4; ported from seal-routes red cases r4c and r4b, dispatch://LINUX-2693/artifact/honest-cut-md@v2).
+# The decision answers questions about a handed import's `.olean` from its contribution record, not from its bytes, so
+# a read of those bytes that no question sees would escape it.
 #
 # `T.M` holds `theorem T.m1`; state 1 adds `theorem T.m2`, a name N does not use and no entry of an extension, so that a
-# Lake whose key leaves the read out keeps N (v5's cutoff recompiles N, the control included, when M adds a `@[simp]`
+# Lake whose key leaves the read out keeps N (v5's cutoff recompiled N, the control included, when M added a `@[simp]`
 # theorem). `T.N` imports `T.M` and prints a value it reads at compile time, from M's `.olean` in the first `LEAN_PATH`
 # entry (not through `findOLean`, whose search of the search path is an observation of its own, so that the read is the
 # case's one observation its key does not determine). The one tree of each case restores its artifacts into the build
@@ -16,29 +16,29 @@
 #   r4b_binfile                N reads M's `.olean` with `IO.FS.readBinFile` and prints its size
 #   r4i_importmodules          N imports M with `importModules`, handing it that `.olean` (`arts`, so that it does not
 #                              search the search path for `T`), and prints how many constants the environment imports.
-#                              A read of an imported environment is recorded, so N's usage record also recompiles N
+#                              A read of an imported environment is recorded, so N's question trace also recompiles N
 #                              (it read every imported declaration): without the rule for a handed import, this case
-#                              goes stale only where the usage record misses the read, as at 22413c9152
+#                              goes stale only where the question trace misses the read, as at 22413c9152
 #   r4m_binfile_module         r4b_binfile in module form (M and N are `module` files, M's theorems public)
 #   c_plainimport              N reads nothing of M's files; it prints a constant (control: M's edit leaves N KEPT,
 #                              so the header's own load of M is not a recorded read)
 #   c_plainimport_module       c_plainimport in module form (the control of r4m_binfile_module)
-# Each case: fresh cutoff-off builds of states 0 and 1 (they must differ, but for a control), the reference (a fresh
-# cutoff-on build of state 1), then one tree: state 0 with the cutoff on, the edit, state 1 with the cutoff on. Result:
-#   GAP         state 1 kept N (no `Built T.N`) and N's replayed value differs from the reference
-#   NO GAP      state 1 recompiled N, which printed the reference's value, and (Verification v43, a read case) warned
-#               naming M's `.olean`, wrote no usage key for N and published nothing of N's outputs to the tree's own
-#               Lake cache (else KEYED OR PUBLISHED)
-#   KEPT        state 1 kept N, which printed the reference's value (a control's expected result)
+# Each case: fresh builds of states 0 and 1, each in a tree with a usage store of its own (they must differ, but for a
+# control), then one tree: state 0, the edit, state 1. Each build writes its decisions (`OUT.dec.jsonl`). Result:
+#   GAP         state 1 did not compile N (no `Built T.N`) and N's replayed value differs from the fresh state 1's
+#   NO GAP      state 1 recompiled N, which printed the fresh value, and (Verification v43, a read case) warned naming
+#               M's `.olean`, wrote no usage store entry for N and published nothing of N's outputs to the tree's own
+#               Lake cache, the store included (else KEYED OR PUBLISHED)
+#   KEPT        the decision kept N, which printed the fresh value (a control's expected result)
 #   RECOMPILED  state 1 recompiled a control's N
-#   INVALID     a build failed, or the fresh builds agree in a read case
+#   INVALID     a build failed, the fresh builds agree in a read case, or a control's N was neither compiled nor kept
 # The script exits 0 when the read cases are NO GAP and the controls are KEPT.
 source ../common.sh
 
 ./clean.sh
 mkdir -p work && cd work
 : "${CASES=r4c_readmoduledata_consts r4b_binfile r4i_importmodules r4m_binfile_module c_plainimport c_plainimport_module}"
-unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE
+unset LAKE_REMOTE_EXEC LAKE_REMOTE_CACHE LAKE_USAGE_DECISIONS
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 
 edit() {
@@ -88,23 +88,29 @@ mk() {
 # (`common.sh` runs this script with `set -euo pipefail`: a lookup that finds nothing, or a build that fails, must not
 # end it, so each is guarded)
 value() { grep -oE 'value of N: [^ ]+' "$1" | tail -n 1 || true; }
-decision() { grep -oE 'usage cutoff: decision T\.N.*' "$1" | tail -n 1 || true; }
-# build DIR OUT CUTOFF [TRACE]: `lake build -v T` in DIR, its output in OUT; prints its exit code. The one tree of each
-# case has a Lake cache of its own with the artifact cache on (`DIR.cache`), restored into the build directory
+# decision OUT: N's decision in the build whose output is OUT (`verdict rule question`), or why there is none
+decision() {
+  local v r q
+  v=$(usage_decision "$1.dec.jsonl" T.N verdict) || { echo "$v"; return 0; }
+  r=$(usage_decision "$1.dec.jsonl" T.N rule) || r=?
+  q=$(usage_decision "$1.dec.jsonl" T.N question) || q=?
+  echo "$v $r $q"
+}
+# build DIR OUT: `lake build -v T` in DIR, its output in OUT and its decisions in OUT.dec.jsonl; prints its exit code.
+# A fresh tree (`-f0`, `-f1`) has the usage store of its own `.lake/cache`; the one tree of each case has a Lake cache
+# of its own with the artifact cache on (`DIR.cache`), restored into the build directory
 build() {
-  local rc=0 cache= on=false
-  case "$1" in *-f0|*-f1|*-r1) ;; *) cache="$PWD/$1.cache" on=true ;; esac
-  (cd "$1" && LAKE_CACHE_DIR="$cache" LAKE_ARTIFACT_CACHE=$on LAKE_RESTORE_ARTIFACTS=$on \
-    LAKE_USAGE_CUTOFF=$3 LAKE_USAGE_CUTOFF_TRACE=${4:-false} $LAKE build -v T) > "$2" 2>&1 || rc=$?
+  local rc=0 cache= on=false dec="$PWD/$2.dec.jsonl"
+  case "$1" in *-f0|*-f1) ;; *) cache="$PWD/$1.cache" on=true ;; esac
+  (cd "$1" && LAKE_CACHE_DIR="$cache" LAKE_ARTIFACT_CACHE=$on LAKE_RESTORE_ARTIFACTS=$on LAKE_USAGE_DECISIONS="$dec" \
+    $LAKE build -v T) > "$2" 2>&1 || rc=$?
   echo "$rc"
 }
-# no_key_published_nothing DIR: N has no usage key (no `.usekey`, no part `k` in its pack), and DIR's Lake cache holds
-# no file with the bytes of its `.olean`
+# no_key_published_nothing DIR: the usage store of DIR's Lake cache holds no entry of N, and no file of that cache (the
+# store's blobs included) has the bytes of N's `.olean`
 no_key_published_nothing() {
   local lib="$1/.lake/build/lib/lean/T" f
-  if [ -e "$lib/N.usekey" ]; then echo "USEKEY: $lib/N.usekey exists"; return 1; fi
-  if usepack_has "$lib/N.usepack" k; then echo "USEKEY: $lib/N.usepack holds a key"; return 1; fi
-  [ -d "$1.cache" ] || return 0
+  usage_no_entry "$PWD/$1.cache/usage/v1" T.N || return 1
   while IFS= read -r -d '' f; do
     if cmp -s "$f" "$lib/N.olean"; then echo "PUBLISHED: $f has the bytes of N.olean"; return 1; fi
   done < <(find "$1.cache" -type f -print0)
@@ -112,37 +118,36 @@ no_key_published_nothing() {
 
 results=()
 for c in $CASES; do
-  mk "$c-f0" "$c" 0; rcf0=$(build "$c-f0" "$c-f0.out" false)
-  mk "$c-f1" "$c" 1; rcf1=$(build "$c-f1" "$c-f1.out" false)
-  mk "$c-r1" "$c" 1; rcr=$(build "$c-r1" "$c-r1.out" true)
-  f0=$(value "$c-f0.out"); f1=$(value "$c-f1.out"); r1=$(value "$c-r1.out")
-  mk "$c" "$c" 0; rc0=$(build "$c" "$c-s0.out" true)
+  mk "$c-f0" "$c" 0; rcf0=$(build "$c-f0" "$c-f0.out")
+  mk "$c-f1" "$c" 1; rcf1=$(build "$c-f1" "$c-f1.out")
+  f0=$(value "$c-f0.out"); f1=$(value "$c-f1.out")
+  mk "$c" "$c" 0; rc0=$(build "$c" "$c-s0.out")
   edit "$c"
-  rc1=$(build "$c" "$c-s1.out" true true)
+  rc1=$(build "$c" "$c-s1.out")
   cat "$c-s1.out"
   s1=$(value "$c-s1.out"); d=$(decision "$c-s1.out"); rebuilt=no
   if grep -qE 'Built T\.N\b' "$c-s1.out"; then rebuilt=yes; fi
-  if [ "$rcf0" -ne 0 ] || [ "$rcf1" -ne 0 ] || [ "$rcr" -ne 0 ] || [ "$rc0" -ne 0 ] || [ "$rc1" -ne 0 ] ||
-      [ -z "$f0" ] || [ -z "$f1" ] || [ -z "$r1" ] || [ -z "$s1" ]; then
-    cat "$c-f0.out" "$c-f1.out" "$c-r1.out" "$c-s0.out"
+  if [ "$rcf0" -ne 0 ] || [ "$rcf1" -ne 0 ] || [ "$rc0" -ne 0 ] || [ "$rc1" -ne 0 ] ||
+      [ -z "$f0" ] || [ -z "$f1" ] || [ -z "$s1" ]; then
+    cat "$c-f0.out" "$c-f1.out" "$c-s0.out"
     status=INVALID
   elif [[ $c != c_* ]] && [ "$f0" = "$f1" ]; then
     status=INVALID
-  elif [ "$rebuilt" = no ] && [ "$s1" != "$r1" ]; then
+  elif [ "$rebuilt" = no ] && [ "$s1" != "$f1" ]; then
     status=GAP
   elif [[ $c == c_* ]] && [ "$rebuilt" = yes ]; then
     status=RECOMPILED
-  elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ] &&
+  elif [ "$rebuilt" = yes ] && [ "$s1" = "$f1" ] &&
       ! { grep -q "T.N: its compile observed '[^']*M\.olean" "$c-s1.out" && no_key_published_nothing "$c"; }; then
     status="KEYED OR PUBLISHED"
-  elif [ "$rebuilt" = yes ] && [ "$s1" = "$r1" ]; then
+  elif [ "$rebuilt" = yes ] && [ "$s1" = "$f1" ]; then
     status="NO GAP"
-  elif [ "$rebuilt" = no ]; then
+  elif [ "$rebuilt" = no ] && usage_kept "$c-s1.out.dec.jsonl" T.N; then
     status=KEPT
   else
     status=INVALID
   fi
-  echo "LAYER1-RESULT[$c]: $status: state 1 printed '$s1' (rebuilt=$rebuilt), reference '$r1', cutoff off '$f0' then '$f1'; decision '${d:-none logged}'"
+  echo "LAYER1-RESULT[$c]: $status: state 1 printed '$s1' (rebuilt=$rebuilt), fresh '$f0' then '$f1'; decision '$d'"
   results+=("[\"$c\", \"$status\"]")
 done
 echo "LAYER1-SUMMARY: [$(IFS=,; echo "${results[*]}" | sed 's/\]\[/], [/g')]"
