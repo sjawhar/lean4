@@ -45,13 +45,13 @@ fetches() {
   "$PYTHON" "$RECORD_CHECK" fetches "$W/$1.requests" "$2" "${mods[@]}"
 }
 
-# no_fetches LABEL TREE MOD...: the build LABEL materialized no record of any MOD: no file at a `.qtrace` or `.qcontrib`
-# path of MOD, and none with the bytes of a record of MOD: the one in the tree, or, where the tree has none (a restore
-# from Lake's cache puts back no `.qtrace`), those of MOD's entries in the usage store
+# no_fetches LABEL TREE STORE MOD...: the build LABEL materialized no record of any MOD: no file at a `.qtrace` or
+# `.qcontrib` path of MOD, and none with the bytes of a record of MOD: the one in the tree, or, where the tree has none
+# (a restore from Lake's cache puts back no `.qtrace`), those of MOD's entries in the usage store STORE
 no_fetches() {
-  local label=$1 tree=$2
-  shift 2
-  test_cmd "$PYTHON" - "$W/$label.requests" "$tree" "$(usage_store)" "$@" <<'PY'
+  local label=$1 tree=$2 store=$3
+  shift 3
+  test_cmd "$PYTHON" - "$W/$label.requests" "$tree" "$store" "$@" <<'PY'
 import hashlib, json, os, sys
 log, tree, store, mods = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 files = [f for row in map(json.loads, open(log).read().splitlines()) if row.get('method') == 'materialize'
@@ -116,7 +116,7 @@ if want b; then
   test_cmd_eq 'executed T.A' remote_results cached-edit executed
   test_cmd_eq 'kept T.B' remote_results cached-edit kept
   test_cmd_eq T.A run_targets cached-edit
-  no_fetches cached-edit "$W/cached" T.B T.C M
+  no_fetches cached-edit "$W/cached" "$W/cached-cache/usage/v1" T.B T.C M
   assert_kept cached-edit "$W/cached" T.B "$W/cached-B.olean"
   clean_compare cached-edit "$W/cached" T.B
 fi
@@ -176,7 +176,7 @@ if want d; then
   LAKE_CACHE_DIR="$W/restored-cache" remote_build restored-edit "$W/restored" -v "${targets[@]}"
   compiled restored-edit T.A
   test_cmd_eq 'kept T.B' remote_results restored-edit kept
-  no_fetches restored-edit "$W/restored" T.B T.C M
+  no_fetches restored-edit "$W/restored" "$W/restored-cache/usage/v1" T.B T.C M
   assert_kept restored-edit "$W/restored" T.B "$W/cached-B.olean"
   clean_compare restored-edit "$W/restored" T.B
 fi
