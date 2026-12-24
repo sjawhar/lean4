@@ -38,9 +38,10 @@ public import Lean.Setup
 public section
 
 /-!
-Usage data for Lake's usage cutoff: meaning digests of a module's declarations (written into its `.olean`
-when Lean runs with `--usage`), and the `.usage` sidecar recording, per imported module, the digests of
-the declarations the module used, from which Lake decides whether the module must be compiled again.
+Usage data for Lake's usage decision: meaning digests of a module's declarations, written into its `.olean` when Lean
+writes it with `--qtrace` or `--qcontrib`, from which the trace writer (`ModuleUsage/Writer.lean`) answers the
+questions an importer's compile asks and the contribution writer (`ModuleUsage/ContribWriter.lean`) fills the module's
+`.qcontrib`.
 
 A digest covers a declaration's kernel data, the axioms its module exports for it (`storedExportedAxioms?`, from which
 importers compute their own) and its compiled interface (`compiledEnc`), Merkle-closed over the declarations these
@@ -48,10 +49,9 @@ refer to. Compiler-only names (`f._redArg`, `g._at_.h.spec_0`, ...) fold into an
 module (`ownerOf`), whose digest covers them.
 
 Code run during compilation also records imported kernel and extension reads. Extension digests
-are separate from declaration and closure digests: an unread docstring or attribute does not
+are separate from declaration digests: an unread docstring or attribute does not
 invalidate a module. Public state callbacks and deferred values remain recorded during output. The kernel records each
-constant whose value it unfolds; `writeUsage` lists the imported ones in the `.bodyreads` sidecar, whose layout its
-docstring gives.
+constant whose value it unfolds.
 
 Exact, non-Merkle digests (`ownTheorems`) of each theorem's kernel data, with proof binders and metadata, and of each
 declaration's entries in the own tables but its compiled code (`compiledCodeTables`), which public readers return whole
@@ -61,8 +61,7 @@ row alone: `used` covers the semantic digest, which leaves out what the observer
 
 Every digest the `.olean` carries is a function of the module's own outputs and of the imported data its compile read
 (the digests of its `used` nodes): a build that keeps a module whose reads are unchanged then holds the `.olean` a
-fresh compile writes. The closure digest (`closureDigest`), which covers the compiler tables of modules the compile
-need not have read, is computed when the usage data is written and recorded in the `.usage` alone.
+fresh compile writes.
 -/
 
 namespace Lean.ModuleUsage
@@ -214,8 +213,7 @@ def addInternalPrefixes (ps : NameHashSet) (x : Name) : NameHashSet := Id.run do
 
 /-- The entry that opens a module's digest payload in its `.olean`, before the module's digests sorted by name
 (`Markers.entries`). Its name is never looked up, so no user constant can collide with it. Like the digests, it is a
-function of the module's own outputs; the closure digest, which covers other modules' tables, is in the `.usage` alone
-(`writeUsage`). -/
+function of the module's own outputs. -/
 structure Markers where
   /-- The digest of the names the module provides to importers' resolvers and of the imported declarations it gives
   a non-local attribute (`providesDigestOf`). -/
@@ -235,7 +233,7 @@ def Markers.ofPayload? (payload : Array (Name × Digest)) : Option Markers := do
 
 structure State where
   /-- Per imported module, its digest payload at the level the current module loaded it: empty if its `.olean` carries
-  no digests (written without `lean --usage`, or by a toolchain without this extension); otherwise its
+  no digests (written without `--qtrace` and `--qcontrib`, or by a toolchain without this extension); otherwise its
   `Markers.entries`, then its digests sorted by name. For a `module` file loaded at the exported level these are its
   exported digests (E), for one loaded with its private part (`import all`, or a non-module importer) its private
   digests (P). -/
@@ -265,7 +263,7 @@ def State.digestOf (s : State) (env : Environment) (c : Name) : Option Digest :=
 def State.hasEntries (s : State) (i : ModuleIdx) : Bool :=
   !(s.importedModuleEntries[i.idx]?.getD #[]).isEmpty
 
-/-- A module's `moduleDigest`: a digest of its digests (`own`, sorted by name), as its `.usage` records it. -/
+/-- A module's `moduleDigest`: a digest of its digests (`own`, sorted by name). -/
 def moduleDigestOf (own : Array (Name × Digest)) : Digest :=
   (({} : Enc).array own fun e (n, d) => e.name n |>.digest d).finish
 
@@ -376,8 +374,7 @@ importer that records an extra module use of one of them (`recordExtraModUseFrom
 def ownIndirect (env : Environment) : Array Name :=
   ((indirectModUseExt.getEntries env).toArray.map (·.declName)).qsort Name.quickLt |>.eraseReps
 
-/-- A digest of a module's `ownProvides` and `ownIndirect`, which its `.olean` carries (`Markers.provides`) and its
-`.usage` records. -/
+/-- A digest of a module's `ownProvides` and `ownIndirect`, which its `.olean` carries (`Markers.provides`). -/
 def providesDigestOf (provides : Array Name × Array Name) (indirect : Array Name) : Digest :=
   (({} : Enc).array provides.1 Enc.name |>.array provides.2 Enc.name |>.array indirect Enc.name).finish
 
@@ -670,8 +667,7 @@ structure TableRecord where
 
 /-- The current module's `TableRecord` at `level`: from its entries exported at that level
 (`TableEntries.ofExports`), its kernel constants `kernel` and digests `own` at that level, answering `digestOf` (for
-the private level, as the module's own `closureDigest` does, `State.closureDigestOf`). Private: it reads import data
-without a record, and only the usage writer calls it. -/
+the private level). Private: it reads import data without a record, and only the usage writer calls it. -/
 private def TableRecord.ofExports (env : Environment) (own : Array (Name × Digest)) (kernel : Array Name)
     (digestOf : Name → Option Digest) (level : OLeanLevel := .private) : TableRecord :=
   let ownMap : Std.HashMap Name Digest := own.foldl (fun m (n, d) => m.insert n d) {}
@@ -1071,8 +1067,7 @@ private def exportedLocal (env : Environment) (exports : Array ExtExport) : Expo
 the extensions to export, its read digests and its `TableRecord`; for a `module` file also its exported digests,
 provides, read digests and record (`ExportedLocal`), which its exported and server parts carry. Without it, the
 `.olean` carries no digests. `env` is the environment the `.olean` is written from: the records hold the entries that
-`writeModule` exports from it. Each value is a function of the module's own outputs and of digests its compile read;
-the module's `closureDigest` is not among them (`writeUsage`). -/
+`writeModule` exports from it. Each value is a function of the module's own outputs and of digests its compile read. -/
 @[noinline]
 def setLocalDigests (env : Environment) (own : Array (Name × Digest)) (provides : Array Name × Array Name)
     (indirect : Array Name) : IO Environment := do
@@ -1116,25 +1111,8 @@ def specKeysOf (entries : Array (Expr × Name)) : Array (Digest × Name) :=
   let last : Std.HashMap Digest Name := entries.foldl (fun m (k, n) => m.insert (specKeyDigest k) n) {}
   last.toArray
 
-/-- For each key identity in `keys`, a digest of its providers: the modules in `modules`, given with their
-`specKeys` (`specKeysOf`), that map the key, each with the specialization it maps the key to, listed by module
-name. The provider that wins is the last one in import order, which `closureDigest` pins, so an unchanged digest
-resolves the key to the same specialization. Lean computes these when it writes a module's `.usage`
-(`specLookups`) and Lake recomputes them from the closure's `.usage` files (`UsageSidecar.specProvidersUnchanged`),
-so both sides group providers alike. -/
-def specProviders (keys : Array Digest) (modules : Array (Name × Array (Digest × Name))) :
-    Array (Digest × Digest) := Id.run do
-  let wanted : Std.HashSet Digest := keys.foldl (·.insert ·) {}
-  let mut providers : Std.HashMap Digest (Array (Name × Name)) := {}
-  for (m, ks) in modules do
-    for (k, n) in ks do
-      if wanted.contains k then providers := providers.alter k fun o => some ((o.getD #[]).push (m, n))
-  return keys.map fun k =>
-    let ps := (providers.getD k #[]).qsort (Name.quickLt ·.1 ·.1)
-    (k, (({} : Enc).array ps fun e (m, n) => e.name m |>.name n).finish)
-
-/-- The specialization-cache keys the current module created (its own cache entries, `specKeysOf`), sorted: what
-importers' `specLookups` are checked against. -/
+/-- The specialization-cache keys the current module created (its own cache entries, `specKeysOf`), sorted: the `spec`
+rows of its contribution record's private view. -/
 private def ownSpecKeys (env : Environment) : Array (Digest × Name) :=
   (specKeysOf (specCacheEntries env none)).qsort (·.1.lt ·.1)
 

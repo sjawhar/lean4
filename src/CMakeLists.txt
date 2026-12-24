@@ -1267,7 +1267,6 @@ install(
   PATTERN "*.rsp" EXCLUDE
   PATTERN "*.filelist" EXCLUDE
   PATTERN "*.usage" EXCLUDE
-  PATTERN "*.usekey" EXCLUDE
   PATTERN "compiler-digest.verified" EXCLUDE
 )
 

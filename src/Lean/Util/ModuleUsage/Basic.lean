@@ -47,8 +47,8 @@ structure ImportReadDigests where
   headerDigest : Digest := unvouchedDigest
   deriving Inhabited, BEq
 
-/-- Own imported-read metadata in a usage sidecar. Declaration entries can be looked up in the
-olean itself by Lean, so only Lake needs their digests serialized separately. -/
+/-- A module's own read digests, with the digests of its declaration-keyed entries (`extDecls`), from which the
+contribution writer fills its `.qcontrib`'s `entries` rows. -/
 structure OwnReadDigests extends ImportReadDigests where
   extDecls : Array (Name × Name × Digest) := #[]
   deriving Inhabited, BEq
