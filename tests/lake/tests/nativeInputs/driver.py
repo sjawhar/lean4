@@ -40,7 +40,7 @@ package p
 
 target sel.o pkg : FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "sel.c"
-  buildO (pkg.buildDir / "sel.o") srcJob #[@WEAK@] #[] "cc"
+  buildO (pkg.buildDir / "sel.o") srcJob #[@WEAK@] #[] (← getLeanCc)
 '''
 
 
