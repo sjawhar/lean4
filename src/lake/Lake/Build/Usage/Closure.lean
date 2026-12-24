@@ -170,9 +170,4 @@ public partial def Closure.ofSetup (setup : ModuleSetup) (contrib : ContribSourc
       irPhases := v.irPhases, hasData := v.hasData, hasIR, arts? := v.arts?, loaded := v.loaded }
   return {root := setup.name, modules, position}
 
-/-- The modules of the closure in import order, each with its level: what `module`, `modules`, `moduleIdx` and
-`moduleOrder` answer from (`Question.closureAnswer`). -/
-public def Closure.order (c : Closure) : Array (Name × LoadLevel) :=
-  c.modules.map fun m => (m.name, m.level)
-
 end Lake.Usage
