@@ -41,6 +41,9 @@ extern "C" LEAN_EXPORT void lean_io_record_name(char const * name, char const * 
 extern "C" LEAN_EXPORT void lean_io_record_read_handle(char const * path, char const * op, int fd, FILE * fp);
 extern "C" LEAN_EXPORT void lean_io_record_read_bytes(FILE * fp, void const * p, size_t n);
 extern "C" LEAN_EXPORT void lean_io_record_read_closed(FILE * fp);
+/* Reports a read of kind `kind` (`clock`, `heartbeats`, `random`, `getenv`, `file`, `process`) with its detail to strict
+   mode's observer, if one is installed and the thread is not in an exemption (see io.cpp). */
+extern "C" LEAN_EXPORT void lean_io_observe_boundary_cstr(char const * kind, char const * detail);
 void initialize_io();
 void finalize_io();
 }

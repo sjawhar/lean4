@@ -441,6 +441,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_uv_os_uname() {
 
 // Std.Internal.UV.System.hrtime : IO UInt64
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_hrtime() {
+    lean_io_observe_boundary_cstr("clock", "Std.Internal.UV.System.hrtime");
     uint64_t time = uv_hrtime();
     return lean_io_result_mk_ok(lean_box_uint64(time));
 }
