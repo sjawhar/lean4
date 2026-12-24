@@ -511,3 +511,33 @@ usepack_hold() {
   usepack_write "$pack" "${files[@]}"
   rm -rf -- "$t"
 }
+
+# usage_decision FILE MODULE FIELD: FIELD of the last decision record (DECISION.json, one line per decision, the file
+# `LAKE_USAGE_DECISIONS` names) in FILE whose `module` is MODULE, on stdout: a string as it is, any other value as
+# compact JSON (`null` for null). Prints UNKNOWN and fails when FILE cannot be read, holds no record for MODULE or the
+# record has no FIELD, so that a check cannot pass on a decision that was never written.
+usage_decision() {
+  python3 - "$1" "$2" "$3" <<'EOF'
+import json, sys
+path, module, field = sys.argv[1:4]
+try:
+    with open(path, encoding="utf-8") as f:
+        lines = [l for l in f.read().splitlines() if l.strip()]
+except OSError as e:
+    print(f"UNKNOWN: cannot read {path}: {e}")
+    sys.exit(1)
+found = None
+for line in lines:
+    record = json.loads(line)
+    if record.get("module") == module:
+        found = record
+if found is None:
+    print(f"UNKNOWN: no decision for {module} among the {len(lines)} records of {path}")
+    sys.exit(1)
+if field not in found:
+    print(f"UNKNOWN: the decision for {module} in {path} has no field {field}")
+    sys.exit(1)
+value = found[field]
+print(value if isinstance(value, str) else json.dumps(value, separators=(",", ":"), sort_keys=True))
+EOF
+}
