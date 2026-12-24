@@ -10,6 +10,9 @@ public import Lean.Data.Json
 public import Lake.Util.Sha256
 public import Lean.Util.ModuleUsage.Trace
 public import Lean.Util.ModuleUsage.Contrib
+import Init.Data.String.Legacy
+import Init.Data.String.TakeDrop
+import Init.While
 
 /-!
 # The decision's records: COMPILE, ENTRY, DECISION, and the compile identity
@@ -65,7 +68,7 @@ public structure SourceDigest where
   size : Nat
   deriving BEq
 
-public def SourceDigest.toString (d : SourceDigest) : String := s!"sha256:{d.sha256.hex}:{d.size}"
+public def SourceDigest.text (d : SourceDigest) : String := s!"sha256:{d.sha256.hex}:{d.size}"
 
 public def SourceDigest.ofString? (s : String) : Option SourceDigest :=
   match s.splitOn ":" with
@@ -73,11 +76,11 @@ public def SourceDigest.ofString? (s : String) : Option SourceDigest :=
     let sha256 ← Sha256.ofHex? hex
     let n ← size.toNat?
     -- `toNat?` accepts `_` separators and leading zeros, which would give one digest two spellings
-    guard (toString n == size)
+    guard (Nat.repr n == size)
     return {sha256, size := n}
   | _ => none
 
-public instance : ToJson SourceDigest := ⟨(.str ·.toString)⟩
+public instance : ToJson SourceDigest := ⟨(.str ·.text)⟩
 public instance : FromJson SourceDigest := ⟨fun j => do
   let s ← j.getStr?
   (SourceDigest.ofString? s).elim (throw s!"expected sha256:<64 hex>:<size>, got {s.quote}") pure⟩
@@ -182,7 +185,7 @@ public def CompileSpec.fromJson? (j : Json) : Except String CompileSpec := do
   let contribDigests ← digests.foldlM (init := {}) fun (m : NameMap Sha256) k v => do
     let n := k.toName
     if n.isAnonymous then throw s!"COMPILE.json: contrib_digests: bad module name {k.quote}"
-    return m.insert n (← fromJson? v)
+    return m.insert n (← Lean.fromJson? v)
   return {
     module, contribDigests
     sourcePath := ← j.getObjValAs? FilePath "source_path"

@@ -10,6 +10,7 @@ public import Lean.Util.ModuleUsage.Contrib
 public import Lean.Util.ModuleUsage.Trace
 public import Lake.Build.Usage.Closure
 public import Lake.Build.Usage.Store
+import Init.Data.Array.QSort.Basic
 
 /-!
 # Answers from contribution records
