@@ -1230,7 +1230,7 @@ private builtin_initialize const2ModIdxCacheRef :
   -- The memo is shared by all threads, and which of them computes the map depends on scheduling, so
   -- neither the computation nor the memo's upkeep counts as heartbeats of the calling thread (see
   -- `ImportedConsts.forceShared`).
-  let heartbeats ← IO.getNumHeartbeats
+  let heartbeats ← IO.getNumHeartbeatsUnobserved
   let m ← match (← const2ModIdxCacheRef.get).find? (ptrEq ·.1 consts) with
     | some (_, m) => pure m
     | none =>
@@ -3986,7 +3986,7 @@ def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forCo
     (realize : Environment → Options → BaseIO Dynamic) : IO Dynamic := do
   -- the following code is inherently non-deterministic in number of heartbeats, reset them at the
   -- end
-  let heartbeats ← IO.getNumHeartbeats
+  let heartbeats ← IO.getNumHeartbeatsUnobserved
   -- find `RealizationContext` for `forConst` in `importRealizationCtx?` or `localRealizationCtxMap`
   let ctx ← if env.isImportedConst forConst then
     env.importRealizationCtx?.getDM <|
