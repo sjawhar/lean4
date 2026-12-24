@@ -206,6 +206,11 @@ def main : IO UInt32 := do
   let exported ← answerOf #[lvl] #[`L] qx (rootIsModule := true)
   let priv ← answerOf #[lvl] #[`L] qx (rootIsModule := true) (all := #[`L])
   check failures (exported.digest != priv.digest) "a module file: `import all` reads its private rows"
+  let lvlEntries := {modRecord `L with entries := #[(.exported, `ext, `X, dig 0), (.private, `ext, `X, dig 1)]}
+  let qent : Question := {kind := .entry, names := #[`ext, `X]}
+  let entExported ← answerOf #[lvlEntries] #[`L] qent (rootIsModule := true)
+  let entPriv ← answerOf #[lvlEntries] #[`L] qent (rootIsModule := true) (all := #[`L])
+  check failures (entExported.digest != entPriv.digest) "a module file: `import all` reads its private entries"
   -- `module` answers the whole `EffectiveImport` (C1 row 19): a modifier change of the module changes it
   let qmL : Question := {kind := .module, names := #[`L]}
   let plainImport ← answerIn #[modRecord `L] #[{module := `L}] qmL (rootIsModule := true)
