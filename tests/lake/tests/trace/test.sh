@@ -15,12 +15,15 @@ test_exp -f .lake/build/lib/lean/Foo.trace
 # Tests that a proper trace prevents a rebuild
 test_run build --no-build
 
-# Tests that Lake accepts pure numerical traces
+# Tests that Lake refuses a pure numerical trace (the oldest format): it carries no commit (PC14 r9, `traceCommitted`),
+# so it is absent, `--no-build` reports the module out of date, and a build compiles it again
 if command -v jq > /dev/null; then # skip if no jq found
   jq -r '.depHash' .lake/build/lib/lean/Foo.trace > .lake/build/lib/lean/Foo.trace.hash
   test_cmd cat .lake/build/lib/lean/Foo.trace.hash
   perl -le "print hex('$(cat .lake/build/lib/lean/Foo.trace.hash)')" > .lake/build/lib/lean/Foo.trace
   test_cmd cat .lake/build/lib/lean/Foo.trace
+  test_status 3 build --no-build
+  test_out "Built Foo" build
   test_run build --no-build
 fi
 
