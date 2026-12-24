@@ -1,0 +1,7 @@
+whole Lean.Meta.simpExtension: #[wholeRead]
+const f value: #[coarsePending(const value, S5h)]
+inst Inhabited: #[coarsePending(index, S5a)]
+tables: #[coarsePending(tables, S5g)]
+inits: #[coarsePending(inits, S5i)]
+const f semantic: #[exact, coarsePending(const sig, S5h)]
+every question has its classes: true

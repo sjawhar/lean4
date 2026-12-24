@@ -248,7 +248,7 @@ partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
   let pendingSites := all.filter fun s => match s.cls with | .coarsePending _ _ sl => sl == `S5a | _ => false
   if pendingSites.isEmpty then IO.println "UNKNOWN: no site is pending on S5a"; return
   let withS5a := precisionIssues (registered.push `S5a) finerKinds all
-  IO.println s!"control: S5a registered while {pendingSites.size} sites stay pending on it is an issue: \
+  IO.println s!"control: S5a registered is an issue at each site pending on it (sites: {pendingSites.size}): \
     {withS5a.size == precision.size + pendingSites.size}"
   let exactIndex : Site := { name := "control", shapes := #[(.index, .none)], cls := .exact }
   IO.println s!"control: an exact index site with S5a unregistered is an issue: \
