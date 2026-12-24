@@ -18,12 +18,12 @@ import Lean.Util.RuntimeDigest
 public section
 
 /-!
-The read record of a compile (`lean --reads=file`), format version 7: every observation that the compile made of the
-file system or of the machine's state through the runtime's primitives, its removals, renames, hard links, rights and
-working directory changes included, as a dependency file records a compile's inputs (a C compiler's `-MD`), less those
-that the toolchain's identity determines (`keyedByToolchain`). Lake decides from it whether the compile gets a key
-(`Lake.ModuleReads`): an observation the key determines is keyed, one of an object the compile itself allocated is
-scratch, and any other leaves the module with no key.
+The read record of a compile (`lean --reads=file`), format version 9 (`version`): every observation that the compile
+made of the file system or of the machine's state through the runtime's primitives, its removals, renames, hard links,
+rights and working directory changes included, as a dependency file records a compile's inputs (a C compiler's `-MD`),
+less those that the toolchain's identity determines (`keyedByToolchain`). Lake decides from it whether the compile gets
+a key (`Lake.ModuleReads`): an observation the key determines is keyed, one of an object the compile itself allocated
+is scratch, and any other leaves the module with no key.
 
 Each entry is one distinct (spelling, operation, device, inode), with the phases that made it merged: the path as the
 primitive got it, made absolute against the working directory; the operation: `open` (`IO.FS.Handle.mk` for reading),
@@ -38,7 +38,10 @@ path), `readdir`, `exec` (the program `IO.Process.spawn` runs; each `PATH` candi
 its own search path, not in the working directory, as given, with no object; and each object the loader mapped after
 the process started, the library and every one it pulled in or the C library loaded later, at the path it was mapped
 from, with all its bytes, `Lean.ModuleUsage.loadedObjects`, whose `mapping` entry, state `unmatched`, is such an object
-that matched no file at its path), `create` (an allocation at a fixed name:
+that matched no file at its path), `dlsearch` (each place the loader's search for such an object looked at, up to the
+file it took, and that file at the path the loader opened it by, `Lean.ModuleUsage.loadedObjects`: state `absent`, a
+`glibc-hwcaps` directory's entries as `list:` and its names, an object's kind, or a file with all its bytes; or, with
+state `unbound` and the library's name, a search it could not bind), `create` (an allocation at a fixed name:
 a write-mode open, `IO.FS.createDir`, `Lean.saveModuleData` of the name it writes, through a temporary file it renames
 there, which the record leaves out; a write, an append or a save over a name that holds an object allocates nothing),
 `mktemp` (an allocation at a random name: `IO.FS.createTempFile`, `createTempDir`), `remove` (`IO.FS.removeFile`),
@@ -73,13 +76,14 @@ module on the search path (`Lean.SearchPath.withoutReadRecord`).
 
 namespace Lean.ReadRecord
 
-/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 8
-holds observations that version 7 did not record, so a record of version 7 may lack one that leaves a compile with no
-key: a TCP or UDP operation (`tcp`, `udp`), and an object the dynamic loader mapped after the process started (a
-`dlopen` of each library a load pulled in, with its bytes, or a `mapping` that could not be matched to its file); and
-its writer keeps every observation of a toolchain path but the import loader's own loads of the files the toolchain's
-manifest lists (`keyedByToolchain`). -/
-def version : Nat := 8
+/-- The format version of a read record file; Lake reads a record of any other version, or none, as unknown. Version 9
+holds the loader's searches for the objects it mapped after the process started (`dlsearch`), which version 8 did not,
+so a record of version 8 may keep a compile whose plugin's dependency a library put earlier on the loader's search path
+would replace. Version 8 held observations that version 7 did not record: a TCP or UDP operation (`tcp`, `udp`), and
+an object the dynamic loader mapped after the process started (a `dlopen` of each library a load pulled in, with its
+bytes, or a `mapping` that could not be matched to its file); and its writer keeps every observation of a toolchain
+path but the import loader's own loads of the files the toolchain's manifest lists (`keyedByToolchain`). -/
+def version : Nat := 9
 
 /-- Starts the read record of this process; before it, the runtime records nothing. -/
 @[extern "lean_io_start_read_record"]
