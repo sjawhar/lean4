@@ -418,6 +418,11 @@ def userPostDSimprocs (s : SimprocsArray) : DSimproc := fun e => do
   unless simprocs.get (← getOptions) do return .continue
   dsimprocArrayCore (post := true) s e
 
+-- MUTANT (s5a-mutant-libset-pure, never merged): this module's toolchain mark, minted at its initialization and passed
+-- for every simproc set, so that a set a library registers keeps `pureImport`
+private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
+@[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
+
 def mkSimprocExt (name : Name := by exact decl_name%) (ref? : Option (IO.Ref Simprocs)) : IO SimprocExtension := do
   ModuleUsage.registerIndexedExtension { name, tries := #[0, 1], family := 2 }
   -- a set registered after the seal that starts from a table holds entries no builtin-roots file lists, and that the
@@ -427,8 +432,9 @@ def mkSimprocExt (name : Name := by exact decl_name%) (ref? : Option (IO.Ref Sim
   -- A set the toolchain registers imports its entries lazily (`toSimprocEntryLazy`), so its import callback is pure. A
   -- set a library registers keeps the eager import, whose errors on an entry fail the import, and the strict policy
   -- that records it (`ToolchainMark`): laziness there would buy no precision.
-  let lazy := (← mintToolchainMark).isSome
-  registerScopedEnvExtensionWithPolicy (usagePolicy := { pureImport := some lazy }) {
+  -- MUTANT (s5a-mutant-libset-pure, never merged): every set is treated as the toolchain's
+  let lazy := true
+  registerScopedEnvExtensionWithPolicy (usagePolicy := { pureImport := some lazy }) (mark? := toolchainMark) {
     name          := name
     -- the tag the usage data records this set's queries with, kept by every update of the state (LINUX-4034)
     mkInitial     :=
