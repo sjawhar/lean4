@@ -3,18 +3,18 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 31: Revision 23's `--scope`, `--coverage`, progress, records and `--roots`; the
+- Implements: INTERFACE.md Revision 32: Revision 23's `--scope`, `--coverage`, progress, records and `--roots`; the
   deep review's generated sources and `--roots` checks (24); the quality, deep and final gates on 932e1358 (25); the
   restored build's log-only rule (26), with SpeedLead's gates on 1664ecc4 (27); a library's binary owned by its linked
   modules and a cut reach blamed on its cut (28, the whole run nlk7v order 2); the deep and quality gates on fd3e1129
   with the lead's cone guard (29); the deep gate on 87f55b58 (30: a round's repeat names every proposal of the run
   whose cone holds what differs, the replacement-phase fallback, a cut blamed only on a removal that took its module
-  out, the guard's own-module and name checks), with each round's brief record in the progress log; and the deep gate
-  on 4802c118 (31: a difference of a module outside a round's import cone is excepted only when it is not the edit's,
-  by the values builds of the original sources gave it, or by a compile again on the round's sources, recorded as a
-  difference between two builds of the same sources); and analyze's linear reach checks and discovery orders in module
-  indices (`1e00bd15b149`, `33583b608b03`). `.usage` version 21, the base's.
-- Commit built: `bf9f63cb08cb9fe7c274b24b90de6fad72a17bff` (sjawhar/lean4 `linux-2221/usage-imports`).
+  out, the guard's own-module and name checks), with each round's brief record in the progress log; the deep gates on
+  4802c118 and 6afd112e (31, 32: a difference of a module outside a round's import cone is compared, but an output
+  seen to differ whose round value a build of the original sources gave it; noise is removed from the builds, a
+  panic's backtrace by `LEAN_BACKTRACE=0`, not excepted); and analyze's linear reach checks and discovery orders in
+  module indices (`1e00bd15b149`, `33583b608b03`). `.usage` version 21, the base's.
+- Commit built: `115d78e400f7a212766d4f02de9b109362e88830` (sjawhar/lean4 `linux-2221/usage-imports`).
 - Lean core: as at the base, `59bd785f9649`; since `c7d620eb5173` only `src/lake/Lake/CLI`, ARTIFACT.md,
   INTERFACE.md and the Lake tests changed. The toolchain differs from the base's in Lake alone: `Lake.UsageSidecar`
   and its `parse?` are public; the CLI has `lake usage-imports`; `Lake.compileLeanModule` writes the environment of
@@ -22,16 +22,31 @@ toolchain replaces this record.
   `Lake.recBuildWithIndex` appends each module whose outputs a build fetches, as the JSON array of its name's
   components, to `LAKE_FETCH_TRACE` when that variable is set (`src/lake/Lake/Build/Index.lean`, `traceModuleFetch`).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  `gs://theorem-build-io/out/linux/release-integration/bf9f63cb08cb9fe7c274b24b90de6fad72a17bff/toolchains/usage-imports-main-znpcx-x5t5v.tar.zst`,
-  1,049,571,566 bytes, SHA-256 `15b77119cda993ce4375bda563f18a58ab2171662e067608b1d899ff63c2fc13` (the Job's
-  receipt); the same bytes under `in/`, which build Jobs can read, as `toolchain-bf9f63cb08cb-15b77119cda9.tar.zst`,
-  generation `1798089321960685`.
-- `lean --githash`: `bf9f63cb08cb9fe7c274b24b90de6fad72a17bff`.
-- `lake --version`: `Lake version 5.0.0-src+bf9f63c (Lean version 4.36.0)`.
-- Job: `usage-imports-main-znpcx` in `builds-linux`, 2026-12-24T04:45:35Z to 05:14:25Z: a clean build exit 0 (release
-  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (91
-  cases) exit 0. Memory peak 17,830,952,960 bytes. Result archive
-  `gs://theorem-build-io/out/linux/release-integration/bf9f63cb08cb9fe7c274b24b90de6fad72a17bff/build/usage-imports-main-znpcx-x5t5v.tar.zst`.
+  `gs://theorem-build-io/out/linux/release-integration/115d78e400f7a212766d4f02de9b109362e88830/toolchains/usage-imports-main-4tl4g-j2p2x.tar.zst`,
+  1,048,897,466 bytes, SHA-256 `5418ca6bc867c61652fc03241a493fbf2f89be01c5953151dc3fd1931b62841d` (the Job's
+  receipt); the same bytes under `in/`, which build Jobs can read, as `toolchain-115d78e400f7-5418ca6bc867.tar.zst`,
+  generation `1798097172929354`.
+- `lean --githash`: `115d78e400f7a212766d4f02de9b109362e88830`.
+- `lake --version`: `Lake version 5.0.0-src+115d78e (Lean version 4.36.0)`.
+- Job: `usage-imports-main-4tl4g` in `builds-linux`, 2026-12-24T06:56:40Z to 07:25:09Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (97
+  cases) exit 0. Memory peak 17,581,318,144 bytes. Result archive
+  `gs://theorem-build-io/out/linux/release-integration/115d78e400f7a212766d4f02de9b109362e88830/build/usage-imports-main-4tl4g-j2p2x.tar.zst`.
+- Revision 32, red first (fast loop, server `12240619-74a5db`, runs `/work/jobtpl-fast/runs/srv-12240619-74a5db-N`):
+  the tests (`ea5a3774f693`, run 1 as `d36df6e66847`) on `bf9f63cb08cb`'s code: `rv7-noise-edit`, `rv7-noise-edit2`
+  and `rv7-coincide` end `verified` (rule (b) excepts V.Z's log, which carries the edit's change), `rv7-step-olean`
+  verifies T.Edit, `panic-outside` excepts V.Z's log and records it at `round 1` (its panic's backtrace differs from
+  one compile to the next), and `so-noise` and `log-outside` verify; `rv7-orig-coincide` passes (rule (a)'s limit,
+  pinned). On `115d78e400f7`, all fourteen of those and the related cases pass (run 6), and so do `usageImports`
+  (run 9) and `usageImportsVerify` (run 10). Controls, each failing its case: `scratch/ui-r32-ctl-noback`
+  (`8e65a9585571`, no `LEAN_BACKTRACE=0`; run 7: `panic-outside` drops T.Edit for V.Z's log), `-logexcept`
+  (`378085cbf225`, an out-of-cone log excepted as rule (b) did; run 8: the three rv7 log cases verify T.Edit).
+- The cause of Revision 32, from hfpkm's `verify.log` (Lake's output, Jobs `usage-imports-er85log-ktrdq` and
+  `-mjgs9`): Linux.Model.Draft.ExecReceipt85's three compiles (baseline build 1, round 1's first build, the restored
+  build) give logs of 206 lines that differ in 200, and are equal once each backtrace frame's absolute address
+  (`[0x…]`) is masked: a panic at its line 133 (`Iris.ProofMode.Hyps.remove`, "variable not found", LINUX-2266),
+  printed twice with a backtrace. `lean_panic_fn` prints no backtrace when `LEAN_BACKTRACE=0`
+  (`src/runtime/object.cpp` 180-184).
 - Revision 31, red first (fast loop, server `12240418-ac546a`, runs `/work/jobtpl-fast/runs/srv-12240418-ac546a-N`):
   `7e819267e9f5` on `da99ba2a05da`'s code (run 1): `so-log`, `so-src` and `so-warn` end `verified` (V.Z's log, which
   the edit changed through T's shared library, excepted), `seen-olean` verifies T.Edit (V.W's `.olean`, seen to differ
