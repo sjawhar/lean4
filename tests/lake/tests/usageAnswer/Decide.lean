@@ -4,7 +4,9 @@ import Lake.Build.ModuleReads
 /-!
 `decide`'s steps (C5) on a synthetic workspace: a root `M` that imports `A`, with `A`'s `.olean` and record on disk,
 and a local store. Each case changes one thing and checks the rule the decision gives, so that every rule is seen to
-fire and the case it guards against is seen to keep without the change.
+fire and the case it guards against is seen to keep without the change. Each case decides a second time through a
+corpus (`World.corpus`) with the files it covers removed, as the replay decides, and checks that the verdict is the
+same.
 -/
 
 open Lean Lean.ModuleUsage Lake Lake.Usage System
@@ -82,23 +84,65 @@ def checkedFile (dir : FilePath) (root rel : String) (bytes : String) : IO ReadC
   IO.FS.writeFile path bytes
   return {path := s!"{root}:{rel}", op := "read", expect := s!"sha256:{(sha256Bytes bytes.toUTF8).hex}"}
 
+/-- The digest of every part `importArts` names in `w`, and the outcome of every file check of every entry of `w`'s
+identity, read from disk now, as a replay's corpus holds them; with the files it covers. -/
+def World.corpus (w : World) : IO (DecideFiles × Array FilePath) := do
+  let mut parts : Std.HashMap String Sha256 := {}
+  let mut covered := #[]
+  for (_, arts) in w.spec.setup.importArts do
+    for f? in #[arts.olean?, arts.oleanServer?, arts.oleanPrivate?, arts.irSig?, arts.ir?] do
+      let some f := f? | continue
+      if ← f.pathExists then
+        parts := parts.insert f.toString (← sha256File f)
+        covered := covered.push f
+  let roots := w.store.readRoots w.spec
+  let mut seen : Std.HashMap String (Option String) := {}
+  let names := match ← w.store.lookup (compileIdentity w.spec) with | .ok ns => ns | .error _ => #[]
+  for name in names do
+    let .ok entry ← w.store.readEntry name | continue
+    let some h := entry.reads | continue
+    let .ok bytes ← w.store.readBlob h | continue
+    let .ok checks := (String.fromUTF8? bytes).elim (.error "not UTF-8") Json.parse >>= ReadCheck.fromJsonSet?
+      | continue
+    for c in checks do
+      seen := seen.insert s!"{c.path} {c.op} {c.expect}" (← c.check roots)
+      covered := covered.push (c.file roots)
+  let files : DecideFiles := {
+    partSha256 := fun _ path => match parts[path.toString]? with
+      | some h => pure h
+      | none => throw <| IO.userError s!"{path} is not in the corpus"
+    check := fun _ c => pure (seen.getD s!"{c.path} {c.op} {c.expect}" (some "not in the corpus")) }
+  return (files, covered)
+
 def ruleOf : Verdict → String
   | .keep _ => "keep"
   | .compile r => r.rule.toString
+
+def sameVerdict : Verdict → Verdict → Bool
+  | .keep a, .keep b => a == b
+  | .compile a, .compile b => a.rule == b.rule
+  | _, _ => false
 
 def check (failures : IO.Ref (Array String)) (ok : Bool) (what : String) : IO Unit := do
   if ok then IO.println s!"ok: {what}" else
     IO.println s!"FAIL: {what}"
     failures.modify (·.push what)
 
-/-- Runs `setup` in a fresh directory, decides, and checks the rule. -/
-def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : FilePath → IO World) : IO Unit := do
+/-- Runs `setup` in a fresh directory, decides with `plant`, and checks the rule; then decides again through the
+world's corpus, the files it covers removed, and checks that the verdict is the one the files on disk gave. -/
+def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : FilePath → IO World)
+    (plant : Trace → Trace := id) : IO Unit := do
   IO.FS.withTempDir fun dir => do
     let w ← setup dir
-    let (v, d) ← decide w.spec w.store
+    let (v, d) ← decide w.spec w.store (plant := plant)
     let reason := match v with | .keep _ => "" | .compile r => s!" ({r.render})"
     check failures (ruleOf v == rule && d.rule == (if rule == "keep" then none else some rule))
       s!"{what}: {rule}, got {ruleOf v}{reason}"
+    let (files, covered) ← w.corpus
+    for f in covered do
+      if ← f.pathExists then IO.FS.removeFile f
+    let (v', _) ← decide w.spec (← Store.ofDir w.store.root w.store.workspace) (files := files) (plant := plant)
+    check failures (sameVerdict v v') s!"{what}: through a corpus, {ruleOf v}, got {ruleOf v'}"
 
 def main : IO UInt32 := do
   let failures ← IO.mkRef #[]
@@ -202,6 +246,18 @@ def main : IO UInt32 := do
     discard <| w.addEntry {w.trace with flags := #[(.serverImports, "Elab.inServer")]}
     return w
   expectRule failures "a question whose answer changed" "question" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with questions := #[({kind := .tables, selector := .loaded}, ⟨1, 1⟩)]}
+    return w
+  -- a plant (`lake usage replay --plant KIND`) drops its kind's questions from each candidate: the changed answer of
+  -- that kind no longer counts, and a plant of another kind leaves it counting
+  expectRule failures "a question whose answer changed, its kind planted" "keep"
+      (plant := fun t => {t with questions := t.questions.filter (·.1.kind != .tables)}) fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with questions := #[({kind := .tables, selector := .loaded}, ⟨1, 1⟩)]}
+    return w
+  expectRule failures "a question whose answer changed, another kind planted" "question"
+      (plant := fun t => {t with questions := t.questions.filter (·.1.kind != .resolve)}) fun dir => do
     let w ← mkWorld dir
     discard <| w.addEntry {w.trace with questions := #[({kind := .tables, selector := .loaded}, ⟨1, 1⟩)]}
     return w
