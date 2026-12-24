@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Imported-data reads (LINUX-2693, plan 3.2), selected by usageCutoffReads rather than all_cases.
-# Keep fixtures outside the module system: modsysHash would otherwise bypass the usage cutoff.
+# Fixtures stay outside the module system unless `MODULE_FIXTURES=1` (usageCutoffModulesReads) makes them `module` files.
 
 rd_package() {
   printf 'name = "test"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\n' > lakefile.toml
@@ -10,6 +10,8 @@ rd_package() {
 
 # run_case calls checks in cut/NAME or cut/NAME_cache, before its clean rebuild.
 rd_log() { printf '../%s.%s.log\n' "${PWD##*/}" "$1"; }
+# rd_dec N: the decision records (DECISION.json lines) of the build of state N, for `usage_kept`/`usage_compiled`
+rd_dec() { printf '../%s.%s.dec.jsonl\n' "${PWD##*/}" "$1"; }
 rd_message() {
   grep -qE "^info: \./T/${3:-B}[.]lean:[0-9]+:[0-9]+: $1$" "$(rd_log "${2:-1}")"
 }
@@ -875,7 +877,7 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
-  let names := env.header.moduleData[i]!.constNames
+  let names := env.header.moduleData[i.toNat]!.constNames
   logInfo m!"names: {names.size}: {names}"
 EOF
 }
@@ -905,7 +907,7 @@ open Lean
 unsafe def showModuleEntries : CoreM Unit := do
   let env ← getEnv
   let some i := env.getModuleIdx? `T.A | throwError "missing T.A"
-  let some (_, entries) := env.header.moduleData[i]!.entries.find? (·.1 == myMap.name)
+  let some (_, entries) := env.header.moduleData[i.toNat]!.entries.find? (·.1 == myMap.name)
     | throwError "missing myMap entries"
   let entries : Array (Name × Nat) := entries.map (unsafeCast ·)
   logInfo m!"raw entries: {entries.foldl (fun sum e => sum + e.2) 0}"
@@ -1000,8 +1002,8 @@ rd_moddata_other_c_check() { rd_kept && rd_message 'names: 2: .*'; }
 rd_trace_s0() { rd_doc_s0; }
 rd_trace_s1() { rd_doc_s1; }
 rd_trace_c_check() {
-  rd_compiled && rd_message 'doc: "new"' &&
-    grep -qE 'usage cutoff: decision T\.B: compile: .*docStringExt.*f' "$(rd_log 1)"
+  rd_compiled && rd_message 'doc: "new"' && usage_compiled "$(rd_dec 1)" T.B question entry &&
+    usage_decision "$(rd_dec 1)" T.B question | grep -qE 'docStringExt.* f$'
 }
 
 rd_doc_other_s0() {
@@ -1239,7 +1241,7 @@ rd_dotted_backtrack_c_check() { rd_kept; }
 # `Lake.ModuleReads.classify`), so those writes give T.B no key, whether or not the files existed before
 # (`rd_dotted_snapshot_new` checks that), and its keep cannot show the property (LINUX-2693, blocking finding 8). The
 # check instead compiles `T/B.lean` twice through `lake env lean` into a directory of its own, without and with
-# `--incr-save`, and requires the same usage record from both: a lookup that the save forced is a read of `T.A`'s
+# `--incr-save`, and requires the same questions in both traces: a lookup that the save forced is a read of `T.A`'s
 # names that only the second would hold.
 rd_snapshot_lib() { printf '[[lean_lib]]\nname = "T.B"\nmoreLeanArgs = ["--incr-save=B.snap"]\n' >> lakefile.toml; }
 rd_snapshot_show() {
@@ -1247,20 +1249,23 @@ rd_snapshot_show() {
   for i in 0 1; do echo "${PWD##*/}: T.B in the build of state $i:"; grep 'T\.B' "$(rd_log $i)" | sed 's/^/  /'; done
   false
 }
-# rd_snapshot_reads_same [EXTRA]: T.B's usage record is the same with the snapshot's save as without it; with EXTRA,
-# a line appended to `T/B.lean` for the second compile only (the check's control: a read the first does not make)
+# rd_snapshot_reads_same [EXTRA]: T.B's trace asks the same questions with the snapshot's save as without it; with
+# EXTRA, a line appended to `T/B.lean` for the second compile only (the check's control: a read the first does not make)
 rd_snapshot_reads_same() {
-  local d rc=0
+  local d rc=0 id
   d=$(mktemp -d)
+  id=$(printf '%064d' 0)
   cp T/B.lean "$d/B.lean.orig"
-  "$LAKE" env lean -o "$d/B.olean" --usage="$d/B.usage" T/B.lean > "$d/plain.out" 2>&1 &&
-    mv "$d/B.usage" "$d/plain.usage" && rm -f "$d/B.olean" &&
+  "$LAKE" env lean -o "$d/B.olean" --qtrace="$d/plain.qtrace" --qtrace-identity="$id" T/B.lean > "$d/plain.out" 2>&1 &&
+    rm -f "$d/B.olean" &&
     { if [ -n "${1:-}" ]; then printf '%s\n' "$1" >> T/B.lean; fi; } &&
-    "$LAKE" env lean -o "$d/B.olean" --usage="$d/B.usage" --incr-save="$d/B.snap" T/B.lean > "$d/snap.out" 2>&1 &&
-    test -s "$d/B.snap" && test -s "$d/plain.usage" && cmp "$d/plain.usage" "$d/B.usage" || rc=1
+    "$LAKE" env lean -o "$d/B.olean" --qtrace="$d/snap.qtrace" --qtrace-identity="$id" --incr-save="$d/B.snap" \
+      T/B.lean > "$d/snap.out" 2>&1 &&
+    test -s "$d/B.snap" && qtrace_dump "$d/plain.qtrace" > "$d/plain.q" && qtrace_dump "$d/snap.qtrace" > "$d/snap.q" &&
+    test -s "$d/plain.q" && diff <(grep '^question ' "$d/plain.q") <(grep '^question ' "$d/snap.q") || rc=1
   cp "$d/B.lean.orig" T/B.lean
   if [ $rc != 0 ]; then
-    echo "${PWD##*/}: the usage records of T.B without and with --incr-save differ, or a compile failed:"
+    echo "${PWD##*/}: the questions of T.B's traces without and with --incr-save differ, or a compile failed:"
     ls -la "$d" | sed 's/^/  /'; cat "$d/plain.out" "$d/snap.out" 2>/dev/null | sed 's/^/  /'
   fi
   rm -rf "$d"
@@ -1454,7 +1459,7 @@ EOF
 rd_ref_alias_s1() { rd_ref_a 'IO.mkRef 0'; }
 rd_ref_alias_c_check() {
   rd_compiled && rd_message 'alias: 1' 0 && rd_message 'alias: 0' &&
-    usepack_part .lake/build/lib/lean/T/B.usepack u | grep -q '"noskip":true'
+    qtrace_dump .lake/build/lib/lean/T/B.qtrace | grep -qE '^flag io(:|$)'
 }
 rd_ref_unread_s0() {
   rd_package; rd_ref_attr; rd_ref_a 'pure first'
@@ -1468,8 +1473,9 @@ EOF
 }
 rd_ref_unread_s1() { rd_ref_alias_s1; }
 rd_ref_unread_c_check() {
-  rd_kept && rd_message 'ref-free: 7' &&
-    usepack_part .lake/build/lib/lean/T/B.usepack u | grep -q '"noskip":false'
+  local q
+  rd_kept && rd_message 'ref-free: 7' && q=$(qtrace_dump .lake/build/lib/lean/T/B.qtrace) &&
+    ! printf '%s\n' "$q" | grep -q '^flag '
 }
 
 rd_header_a() {
@@ -1538,45 +1544,52 @@ rd_axioms_through_control_s0() { rd_axioms_through_s0; }
 rd_axioms_through_control_s1() { rd_axioms_a unused; }
 rd_axioms_through_control_c_check() { rd_axioms_direct_control_c_check; }
 
-## Refusals (LINUX-2693 step 2), selected by usageCutoffRefusals: the cutoff never keeps a module whose records cannot
-## vouch for what it read, nor one whose closure lost a module it names, nor one a new declaration shadows a name for.
+## Refusals (LINUX-2693 step 2), selected by usageCutoffRefusals: the decision never keeps a module whose store entry
+## cannot vouch for what it read, nor one whose closure lost a module it names, nor one a new declaration shadows a
+## name for.
 
 rf_lib=.lake/build/lib/lean/T
-# rf_ext PART: the file extension of usage-cutoff record PART (`common.sh`'s pack parts).
-rf_ext() { case $1 in k) echo usekey ;; u) echo usage ;; v) echo resolved ;; esac; }
-# rf_get MOD PART FILE: MOD's record PART, from its pack or a file of its own, into FILE; fails if MOD has none.
-rf_get() {
-  if [ -f "$rf_lib/$1.usepack" ]; then usepack_part "$rf_lib/$1.usepack" "$2" > "$3"
-  else cp "$rf_lib/$1.$(rf_ext "$2")" "$3"; fi
+# The cut tree's store (`usage_store`: `run_case` builds the refusal cases with `LAKE_CACHE_DIR=`).
+rf_store() { usage_store .; }
+# rf_built_tree: whether this tree has had its state-0 build (the fresh tree runs `CASE_s1` before its only build).
+rf_built_tree() { [ -e "$(rd_dec 0)" ]; }
+# rf_id MOD: T.MOD's compile identity, as its decision in the state-0 build names it.
+rf_id() { usage_decision "$(rd_dec 0)" "T.$1" identity; }
+# rf_entry MOD: the name of T.MOD's newest store entry (the first its index names, C4).
+rf_entry() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[0])' "$(rf_store)/idx/$(rf_id "$1")"; }
+# rf_blob MOD FIELD: the file of blob FIELD (`trace`, `contrib`) of T.MOD's newest entry.
+rf_blob() {
+  local e
+  e=$(rf_entry "$1") &&
+    printf '%s/cas/%s\n' "$(rf_store)" \
+      "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$(rf_store)/cas/$e" "$2")"
 }
-# rf_set PART FILE: B's record PART replaced by the bytes of FILE, or removed for FILE `-`, in its pack or as a file of
-# its own. Nothing in a tree that has not been built (the fresh tree runs `CASE_s1` before its only build).
-rf_set() {
-  local loose
-  loose=$rf_lib/B.$(rf_ext "$1")
-  if [ -f "$rf_lib/B.usepack" ]; then usepack_set "$rf_lib/B.usepack" "$1" "$2"
-  elif [ -f "$loose" ]; then
-    if [ "$2" = - ]; then rm -f -- "$loose"; else cp --remove-destination -- "$2" "$loose"; fi
-  fi
+# rf_replace FILE SOURCE: FILE now holds the bytes of SOURCE (a new file: store blobs can be read-only); both must exist.
+# Notes the damage in the case's evidence (`rf_note`).
+rf_replace() {
+  if [ ! -f "$1" ] || [ ! -f "$2" ]; then rf_note "damage: missing $1 or $2"; return 1; fi
+  rm -f -- "$1" && cp -- "$2" "$1" && rf_note "damage: ${1#"$(rf_store)/"} now holds ${2#"$(rf_store)/"}"
 }
-# rf_swap PART: B's record PART replaced by A's, which is well formed but describes another module's compile.
-rf_swap() {
-  [ -d "$rf_lib" ] || return 0
-  local t
-  t=$(mktemp)
-  rf_get A "$1" "$t"
-  rf_set "$1" "$t"
-  rm -f -- "$t"
+# rf_remove FILE: FILE removed, which must exist; noted in the evidence.
+rf_remove() {
+  if [ ! -f "$1" ]; then rf_note "damage: missing $1"; return 1; fi
+  rm -f -- "$1" && rf_note "damage: ${1#"$(rf_store)/"} removed"
 }
-# rf_noskip VALUE: B's `.usage` says `"noskip":VALUE`.
-rf_noskip() {
-  local t rc=0
-  t=$(mktemp)
-  rf_get B u "$t" && grep -q "\"noskip\":$1" "$t" || rc=1
-  rm -f -- "$t"
-  return $rc
+# rf_damaged: the state-1 edit damaged the store as its case says (`rf_replace`, `rf_remove`).
+rf_damaged() {
+  local e="../${PWD##*/}.evidence"
+  grep -q '^damage: ' "$e" && ! grep -q '^damage: missing ' "$e"
 }
-# B was compiled again in the cutoff tree and failed, as the fresh build does.
+# rf_rule RULE [QUESTION]: B's decision in the state-1 build compiles with RULE (and a question that starts with
+# QUESTION): this names the check that refused B.
+rf_rule() { usage_compiled "$(rd_dec 1)" T.B "$@"; }
+# rf_flag FLAG: B's trace (`.qtrace` beside its `.olean`) has the flag FLAG (C1, "Trace flags"); `-`: it has none.
+rf_flag() {
+  local q
+  q=$(qtrace_dump "$rf_lib/B.qtrace") || return 1
+  if [ "$1" = - ]; then ! printf '%s\n' "$q" | grep -q '^flag '; else printf '%s\n' "$q" | grep -qE "^flag $1(:|\$)"; fi
+}
+# B was compiled again in the cut tree and failed, as the fresh build does.
 rf_failed_b() {
   local n=${PWD##*/}
   grep -q '^build: failed$' "../$n.obs" && grep -qE 'error: .*T/B\.lean:[0-9]+:[0-9]+:' "$(rd_log 1)" &&
@@ -1584,7 +1597,7 @@ rf_failed_b() {
 }
 
 # B proves a fact of A's `f` (no code runs); state 1 adds a declaration to A that B does not read. That alone keeps B
-# (`rf_control`). Each other case also damages one of B's records after the state-0 build, and B must compile.
+# (`rf_control`). Each other case also damages B's store entry after the state-0 build, and B must compile.
 rf_files() {
   rd_package
   printf 'def f : Nat := 1\n' > T/A.lean
@@ -1594,37 +1607,43 @@ rf_add() { printf 'def unrelatedA : Nat := 0\n' >> T/A.lean; }
 rf_control_s0() { rf_files; }
 rf_control_s1() { rf_add; }
 rf_control_c_check() { rd_kept; }
-# A record missing: B's `.usage`, `.resolved` or `.usekey`.
-rf_no_usage_s0() { rf_files; }
-rf_no_usage_s1() { rf_add; rf_set u -; }
-rf_no_usage_c_check() { rd_built; }
-rf_no_resolved_s0() { rf_files; }
-rf_no_resolved_s1() { rf_add; rf_set v -; }
-rf_no_resolved_c_check() { rd_built; }
-rf_no_usekey_s0() { rf_files; }
-rf_no_usekey_s1() { rf_add; rf_set k -; }
-rf_no_usekey_c_check() { rd_built; }
-# A record not bound to B's current outputs: A's well-formed record in place of B's, or B's `.olean` with other bytes
-# than its `.usekey` records.
-rf_foreign_usage_s0() { rf_files; }
-rf_foreign_usage_s1() { rf_add; rf_swap u; }
-rf_foreign_usage_c_check() { rd_built; }
-rf_foreign_resolved_s0() { rf_files; }
-rf_foreign_resolved_s1() { rf_add; rf_swap v; }
-rf_foreign_resolved_c_check() { rd_built; }
-rf_foreign_usekey_s0() { rf_files; }
-rf_foreign_usekey_s1() { rf_add; rf_swap k; }
-rf_foreign_usekey_c_check() { rd_built; }
+# A part of B's entry missing: its trace's blob (the entry cannot be read), its index (no entry names B's identity),
+# or its contribution record's blob (the keep cannot restore it).
+rf_no_trace_s0() { rf_files; }
+rf_no_trace_s1() { rf_add; ! rf_built_tree || rf_remove "$(rf_blob B trace)"; }
+rf_no_trace_c_check() { rf_damaged && rd_built && rf_rule store-unreadable; }
+rf_no_index_s0() { rf_files; }
+rf_no_index_s1() { rf_add; ! rf_built_tree || rf_remove "$(rf_store)/idx/$(rf_id B)"; }
+rf_no_index_c_check() { rf_damaged && rd_built && rf_rule no-entry; }
+rf_no_contrib_s0() { rf_files; }
+rf_no_contrib_s1() { rf_add; ! rf_built_tree || rf_remove "$(rf_blob B contrib)"; }
+rf_no_contrib_c_check() { rf_damaged && rd_built; }
+# Another module's entry in place of B's: B's trace's blob holds A's trace (the blob is not the one the entry names),
+# or B's index names A's entry (an entry of another identity). And A's `.olean` in place of B's, at rest: B ends with
+# its own `.olean`, kept from its entry or compiled, never A's.
+rf_foreign_trace_s0() { rf_files; }
+rf_foreign_trace_s1() { rf_add; ! rf_built_tree || rf_replace "$(rf_blob B trace)" "$(rf_blob A trace)"; }
+rf_foreign_trace_c_check() { rf_damaged && rd_built && rf_rule store-unreadable; }
+rf_foreign_entry_s0() { rf_files; }
+rf_foreign_entry_s1() {
+  rf_add; ! rf_built_tree || rf_replace "$(rf_store)/idx/$(rf_id B)" "$(rf_store)/idx/$(rf_id A)"
+}
+rf_foreign_entry_c_check() { rf_damaged && rd_built && rf_rule binding; }
 rf_foreign_olean_s0() { rf_files; }
 rf_foreign_olean_s1() {
   rf_add
-  if [ -f "$rf_lib/B.olean" ]; then cp --remove-destination -- "$rf_lib/A.olean" "$rf_lib/B.olean"; fi
+  if [ -f "$rf_lib/B.olean" ]; then
+    cp -- "$rf_lib/A.olean" "../${PWD##*/}.foreign.olean"
+    cp --remove-destination -- "$rf_lib/A.olean" "$rf_lib/B.olean"
+  fi
 }
-rf_foreign_olean_c_check() { rd_built; }
+rf_foreign_olean_c_check() {
+  { rd_kept || rd_built; } && [ -f "../${PWD##*/}.foreign.olean" ] && ! cmp -s "../${PWD##*/}.foreign.olean" "$rf_lib/B.olean"
+}
 
-# `noskip`: B reads A's `refEntries` entry of `g`, which holds a reference that no digest can vouch for, so its
-# `.usage` says `noskip`; state 1 adds a docstring to A's `f`, which B does not read. B must compile. Control: B reads
-# the entry of `f`, which holds none, and is kept after the same edit.
+# A reference no digest can vouch for: B reads A's `refEntries` entry of `g`, which holds one, so B's trace has the
+# flag `io`; state 1 adds a docstring to A's `f`, which B does not read. B must compile (`uncacheable:io`). Control: B
+# reads the entry of `f`, which holds none, and is kept after the same edit.
 rf_ref_a() {
   cat > T/A.lean <<EOF
 import T.Attr
@@ -1649,41 +1668,16 @@ EOF
 }
 rf_noskip_s0() { rd_package; rd_ref_attr; rf_ref_a ''; rf_ref_b g; }
 rf_noskip_s1() { rf_ref_a '/-- f -/'; }
-rf_noskip_c_check() { rd_built && rd_message 'value: 7' && rf_noskip true; }
+rf_noskip_c_check() { rd_built && rd_message 'value: 7' && rf_flag io && rf_rule uncacheable:io; }
 rf_noskip_control_s0() { rd_package; rd_ref_attr; rf_ref_a ''; rf_ref_b f; }
 rf_noskip_control_s1() { rf_noskip_s1; }
-rf_noskip_control_c_check() { rd_kept && rf_noskip false; }
-
-# `noskip` alone: B's `.usage` holds only vouched reads; after the state-0 build its `"noskip":false` is rewritten to
-# `"noskip": true` (the case) or to `"noskip": false` (the control), and B's `.usekey` is rebound to the rewritten
-# bytes, so that every other check of B's records holds. With the same edit of A as `rf_control`, B must compile in
-# the case and be kept in the control: the only difference between the two records is the flag.
-rf_digest=$PWD/usagedigest.lean
-rf_flip() {
-  [ -d "$rf_lib" ] || return 0
-  local t d
-  t=$(mktemp -d)
-  rf_get B u "$t/u"
-  rf_get B k "$t/k"
-  sed 's/"noskip":false/"noskip": '"$1"'/' "$t/u" > "$t/u2"
-  d=$("$LAKE" env lean --run "$rf_digest" "$t/u2")
-  sed 's/"usage":"[0-9a-f]\{32\}"/"usage":"'"$d"'"/' "$t/k" > "$t/k2"
-  rf_set u "$t/u2"
-  rf_set k "$t/k2"
-  rm -rf -- "$t"
-}
-rf_noskip_only_s0() { rf_files; }
-rf_noskip_only_s1() { rf_add; rf_flip true; }
-rf_noskip_only_c_check() { rd_built; }
-rf_noskip_only_control_s0() { rf_files; }
-rf_noskip_only_control_s1() { rf_add; rf_flip false; }
-rf_noskip_only_control_c_check() { rd_kept; }
+rf_noskip_control_c_check() { rd_kept && rf_flag -; }
 
 # A heartbeat limit exceeded during B's compile, the exception caught, and B compiling anyway: B synthesizes `ToString`
 # of 200 nested products with `synthInstance.maxHeartbeats` set to 1 around that call alone, catches the timeout and
-# checks that it did. B's `.usage` then says `noskip`, so after an edit of A that B does not read (`rf_add`, which
-# `rf_control` keeps) B must compile again. Control: the same B with a limit the synthesis stays within, which must stay
-# keepable.
+# checks that it did. B's trace then has the flag `heartbeats`, so after an edit of A that B does not read (`rf_add`,
+# which `rf_control` keeps) B must compile again (`uncacheable:heartbeats`). Control: the same B with a limit the
+# synthesis stays within, which must stay keepable.
 rf_hb_b() {
   cat > T/B.lean <<EOF
 import T.A
@@ -1703,10 +1697,10 @@ EOF
 rf_hb_files() { rd_package; printf 'def f : Nat := 1\n' > T/A.lean; rf_hb_b "$@"; }
 rf_hb_caught_s0() { rf_hb_files 1 true; }
 rf_hb_caught_s1() { rf_add; }
-rf_hb_caught_c_check() { rd_built && rf_noskip true; }
+rf_hb_caught_c_check() { rd_built && rf_flag heartbeats && rf_rule uncacheable:heartbeats; }
 rf_hb_caught_control_s0() { rf_hb_files 200000 false; }
 rf_hb_caught_control_s1() { rf_add; }
-rf_hb_caught_control_c_check() { rd_kept && rf_noskip false; }
+rf_hb_caught_control_c_check() { rd_kept && rf_flag -; }
 
 # Closure loss: A stops importing Q, and B names `Q.q`, which no module of its closure then provides. A fresh build
 # fails at B; B must compile again and fail too.
@@ -2232,9 +2226,9 @@ EOF
 rf_worker_read_s1() { printf 'def f : Nat := 2\n' > T/A.lean; }
 rf_worker_read_c_check() { rf_failed_b; }
 
-# The closure digest's import order: two `@[csimp]` replacements of `f` in Q1 and Q2, of which the last one A imports
-# wins, and B compiles a call of `f`. State 1 swaps A's imports, so a fresh compile of B calls the other replacement
-# and B must compile. Control: a new declaration in A keeps B.
+# The import order of cross-module tables: two `@[csimp]` replacements of `f` in Q1 and Q2, of which the last one A
+# imports wins, and B compiles a call of `f`. State 1 swaps A's imports, so a fresh compile of B calls the other
+# replacement and B must compile, on the `tables` question (C1 R3). Control: a new declaration in A keeps B.
 rf_closure_order_files() {
   rd_package
   printf 'def f (n : Nat) : Nat := n\ndef g (n : Nat) : Nat := n\ndef h (n : Nat) : Nat := n\n' > T/Q0.lean
@@ -2245,7 +2239,7 @@ rf_closure_order_files() {
 }
 rf_closure_order_s0() { rf_closure_order_files; }
 rf_closure_order_s1() { printf 'import T.Q2\nimport T.Q1\n' > T/A.lean; }
-rf_closure_order_c_check() { rd_built; }
+rf_closure_order_c_check() { rd_built && rf_rule question tables; }
 rf_closure_order_control_s0() { rf_closure_order_files; }
 rf_closure_order_control_s1() { printf 'import T.Q1\nimport T.Q2\ndef unrelated : Nat := 0\n' > T/A.lean; }
 rf_closure_order_control_c_check() { rd_kept; }
@@ -2256,96 +2250,63 @@ rf_closure_order_control_c_check() { rd_kept; }
 rf_sum() { if [ -f "$1" ]; then sha256sum < "$1" | cut -c1-32; else echo none; fi; }
 # rf_note LINE: LINE appended to the case's evidence (`cut/NAME.evidence`), which `rf_show` prints.
 rf_note() { printf '%s\n' "$1" >> "../${PWD##*/}.evidence"; }
-# The case's evidence, the verdicts the state-1 build logged for B and how it built the modules of the cases below.
+# The case's evidence, B's decisions and how the state-1 build built the modules of the cases below.
 rf_show() {
   sed 's/^/evidence: /' "../${PWD##*/}.evidence" 2>/dev/null
-  grep -E 'usage cutoff: decision T\.B|(Built|Replayed|Reused|Restored|Unpacked) T\.[ABMS]( |$)' "$(rd_log 1)" |
-    sed 's/^/state 1: /'
+  usage_decision_show "$(rd_dec 1)" T.B | sed 's/^/state 1: /'
+  grep -E '(Built|Replayed|Reused|Restored|Unpacked) T\.[ABMS]( |$)' "$(rd_log 1)" | sed 's/^/state 1: /'
   return 0
 }
-# rf_decision REASON: B's verdict in the state-1 build was `compile: REASON`, where the build logged verdicts
-# (LAKE_USAGE_CUTOFF_TRACE with `-v`, which run_case passes); this names the check that refused B.
-rf_decision() {
-  local log
-  log=$(rd_log 1)
-  grep -q 'usage cutoff: decision ' "$log" || return 0
-  grep -qF "usage cutoff: decision T.B: compile: $1" "$log"
-}
 
-# A closure module's row missing from the importer's record (#4840: a missing transitive closure row). B reaches A only
-# through M and uses A's `a`. After the state-0 build, A's row is removed from B's `.usage` `digested` (each module of
-# the closure Lean compiled B against, with its provides digest) and B's `.usekey` is rebound to the rewritten bytes,
-# so that the key takes the record (`readOwnUsage`) and only the row is missing. Lake walks B's closure from its own
-# import graph (`importArts`), not from a record, and refuses a record that misses a module of it (`coversClosure`).
-# `rf_closure_row`: state 1 changes `a`, so a fresh compile of B fails and B must compile again and fail.
-# `rf_closure_row_unread`: state 1 adds a declaration to A that B does not read, and B must compile;
-# `rf_closure_row_control`: the same edit and rewrite, dropping no row, keeps B.
+# A closure module's contribution record missing (#4840: a missing transitive closure row). B reaches A only through
+# M and uses A's `a`. In state 1 A's new source is built alone (`+T.A`) and its `.qcontrib` is removed from beside its
+# new `.olean`; the state-1 build takes A by its trace and decides B, every one of whose closure modules must have a
+# contribution record bound to the outputs `importArts` names (C5 step 3): B compiles with `binding`.
+# `rf_closure_row`: `a` changes, so a fresh compile of B fails and B must compile again and fail.
+# `rf_closure_row_unread`: a declaration B does not read is added to A, and B must compile;
+# `rf_closure_row_control`: the same edit and separate build, with A's `.qcontrib` in place, keeps B.
 rf_row_files() {
   rd_package
   printf 'def a : Nat := 1\n' > T/A.lean
   printf 'import T.A\ndef m : Nat := 0\n' > T/M.lean
   printf 'import T.M\ntheorem b : a = 1 := rfl\n' > T/B.lean
 }
-# rf_drop_row MOD: B's `.usage` without MOD's row of `digested` (or as it is, for `-`), and B's `.usekey` rebound to
-# it; notes B's `.usage` before and after, and its `digested` rows before and after. The field after `digested` is
-# `extDecls`, or for a `module` file its `exported` view.
-rf_drop_row() {
-  [ -d "$rf_lib" ] || return 0
-  local t u pre rest seg seg0 seg1 next post d
-  t=$(mktemp -d)
-  rf_get B u "$t/u"
-  rf_get B k "$t/k"
-  u=$(cat "$t/u"; printf x)
-  u=${u%x}
-  pre=${u%%'"digested":['*}
-  rest=${u#*'"digested":['}
-  next='],"extDecls":'
-  seg0=${rest%%'],"extDecls":'*}
-  seg1=${rest%%'],"exported":'*}
-  if [ ${#seg1} -lt ${#seg0} ]; then seg0=$seg1; next='],"exported":'; fi
-  post=${rest#*"$next"}
-  seg=$seg0
-  if [ "$1" != - ]; then
-    seg=$(printf '%s' "$seg0" | sed -E 's/\[\["T","'"$1"'"\],"[0-9a-f]{32}"\]//; s/^,//; s/,$//; s/,,/,/')
-  fi
-  printf '%s"digested":[%s%s%s' "$pre" "$seg" "$next" "$post" > "$t/u2"
-  d=$("$LAKE" env lean --run "$rf_digest" "$t/u2")
-  sed 's/"usage":"[0-9a-f]\{32\}"/"usage":"'"$d"'"/' "$t/k" > "$t/k2"
-  rf_note "B.usage: was $(rf_sum "$t/u"), now $(rf_sum "$t/u2")"
-  rf_note "B.usage digested was: [$seg0]"
-  rf_note "B.usage digested now: [$seg]"
-  rf_set u "$t/u2"
-  rf_set k "$t/k2"
-  rm -rf -- "$t"
+# rf_drop_contrib SOURCE drop|keep: A's source SOURCE; in a built tree, A built alone, then its `.qcontrib` removed
+# (`drop`) or left (`keep`); notes A's `.qcontrib` after the separate build and as it is left.
+rf_drop_contrib() {
+  printf '%s' "$1" > T/A.lean
+  rf_built_tree || return 0
+  if ! "$LAKE" build -v +T.A > "../${PWD##*/}.1a.log" 2>&1; then rf_note "the separate build of A failed"; fi
+  rf_note "A.qcontrib after the separate build: $(rf_sum "$rf_lib/A.qcontrib")"
+  if [ "$2" = drop ]; then rm -f -- "$rf_lib/A.qcontrib"; fi
+  rf_note "A.qcontrib now: $(rf_sum "$rf_lib/A.qcontrib")"
 }
-# B's `.usage` lost A's row (`$1` = dropped) or is unchanged (`$1` = same), by the notes of `rf_drop_row`.
+# A had a `.qcontrib` after its separate build, which is gone (`$1` = dropped) or still there (`$1` = same), and the
+# state-1 build did not build A again.
 rf_row_check() {
   local e="../${PWD##*/}.evidence"
-  grep -q '^B\.usage digested was: .*\[\["T","A"\],' "$e" || return 1
+  grep -qE '^A\.qcontrib after the separate build: [0-9a-f]+$' "$e" || return 1
   case $1 in
-    dropped) grep -qE '^B\.usage: was ([0-9a-f]+), now ' "$e" && ! grep -qE '^B\.usage: was ([0-9a-f]+), now \1$' "$e" &&
-      ! grep -q '^B\.usage digested now: .*\[\["T","A"\],' "$e" ;;
-    same) grep -qE '^B\.usage: was ([0-9a-f]+), now \1$' "$e" ;;
-  esac
+    dropped) grep -qx 'A.qcontrib now: none' "$e" ;;
+    same) grep -qE '^A\.qcontrib now: [0-9a-f]+$' "$e" ;;
+  esac && ! grep -qE 'Built T\.A( |$)' "$(rd_log 1)"
 }
-rf_row_reason='a module of its closure had no usage digests when it was compiled'
 rf_closure_row_s0() { rf_row_files; }
-rf_closure_row_s1() { printf 'def a : Nat := 2\n' > T/A.lean; rf_drop_row A; }
-rf_closure_row_c_check() { rf_show; rf_failed_b && rf_decision "$rf_row_reason" && rf_row_check dropped; }
+rf_closure_row_s1() { rf_drop_contrib $'def a : Nat := 2\n' drop; }
+rf_closure_row_c_check() { rf_show; rf_failed_b && rf_rule binding && rf_row_check dropped; }
 rf_closure_row_unread_s0() { rf_row_files; }
-rf_closure_row_unread_s1() { rf_add; rf_drop_row A; }
-rf_closure_row_unread_c_check() { rf_show; rd_built && rf_decision "$rf_row_reason" && rf_row_check dropped; }
+rf_closure_row_unread_s1() { rf_drop_contrib $'def a : Nat := 1\ndef unrelatedA : Nat := 0\n' drop; }
+rf_closure_row_unread_c_check() { rf_show; rd_built && rf_rule binding && rf_row_check dropped; }
 rf_closure_row_control_s0() { rf_row_files; }
-rf_closure_row_control_s1() { rf_add; rf_drop_row -; }
+rf_closure_row_control_s1() { rf_drop_contrib $'def a : Nat := 1\ndef unrelatedA : Nat := 0\n' keep; }
 rf_closure_row_control_c_check() { rf_show; rd_kept && rf_row_check same; }
 
-# A sibling's records in place of B's (#4840: a sibling module's record accepted under another module's identity). S
-# imports A as B does and uses nothing of it; B uses A's `f`. After the state-0 build, S's `.usekey`, `.usage` and
-# `.resolved`, which agree with each other, replace B's (`rf_sibling_record`); and S's `.olean` replaces B's too, so that
-# the key's `olean` holds (`rf_sibling_record_olean`); or the key's `local` is set to B's own, so that its local hash
-# holds (`rf_sibling_record_local`). State 1 changes `f`, so a fresh compile of B fails and B must compile again and
-# fail. The key names its compile's module by the local hash (`ModulePreSetup.localTrace`: the module's name, source,
-# options and arguments) and its `.olean` by content, and each refuses the swap alone.
+# A sibling's entry in place of B's (#4840: a sibling module's record accepted under another module's identity). S
+# imports A as B does and uses nothing of it; B uses A's `f`. After the state-0 build, B's index names S's entry
+# (`rf_sibling_record`); and S's `.olean` replaces B's too (`rf_sibling_record_olean`); or B's index names a copy of
+# S's entry whose `identity` is B's, named by its own bytes (`rf_sibling_record_identity`), so that only the trace, which
+# names S's identity, tells. State 1 changes `f`, so a fresh compile of B fails and B must compile again and fail, each
+# time with `binding` (C5 step 5: an entry names its identity, and its trace names the entry's).
 rf_sib_files() {
   rd_package
   printf 'import T.S\n' >> T.lean
@@ -2353,67 +2314,70 @@ rf_sib_files() {
   printf 'import T.A\ntheorem b : f = 1 := rfl\n' > T/B.lean
   printf 'import T.A\ntheorem s : True := trivial\n' > T/S.lean
 }
-# rf_sib_swap [olean|local]: S's records in place of B's, as above; notes each of B's files before and after.
+# rf_sib_swap [olean|identity]: S's entry in place of B's, as above; notes B's and S's identities and what B's index
+# holds before and after.
 rf_sib_swap() {
-  [ -d "$rf_lib" ] || return 0
-  local t p own sib
-  t=$(mktemp -d)
-  for p in k u v; do rf_get S $p "$t/s$p"; cp -- "$t/s$p" "$t/$p"; rf_get B $p "$t/b$p"; done
-  if [ "${1:-}" = local ]; then
-    own=$(sed -n 's/.*"local":"\([0-9a-f]*\)".*/\1/p' "$t/bk")
-    sib=$(sed -n 's/.*"local":"\([0-9a-f]*\)".*/\1/p' "$t/sk")
-    sed 's/"local":"[0-9a-f]*"/"local":"'"$own"'"/' "$t/sk" > "$t/k"
-    rf_note "B.usekey local: B's $own, S's $sib"
-  fi
-  for p in k u v; do
-    rf_set $p "$t/$p"
-    rf_get B $p "$t/n$p"
-    rf_note "B.$(rf_ext $p): was $(rf_sum "$t/b$p"), now $(rf_sum "$t/n$p"), S's $(rf_sum "$t/s$p")"
-  done
-  if [ "${1:-}" = olean ]; then
-    cp -- "$rf_lib/B.olean" "$t/bo"
-    cp --remove-destination -- "$rf_lib/S.olean" "$rf_lib/B.olean"
-    rf_note "B.olean: was $(rf_sum "$t/bo"), now $(rf_sum "$rf_lib/B.olean"), S's $(rf_sum "$rf_lib/S.olean")"
-  fi
-  rm -rf -- "$t"
-}
-# Each of B's files that `rf_sib_swap` noted now holds S's bytes (`now` = `S's`), which differ from B's (`was`), but for
-# the key of `rf_sibling_record_local`, which differs from both.
-rf_sib_check() {
-  local e="../${PWD##*/}.evidence"
-  [ "$(grep -cE '^B\.[a-z]+: was ' "$e")" -ge 3 ] || return 1
-  ! grep -qE '^B\.[a-z]+: was ([0-9a-f]+), now \1,' "$e" || return 1
-  if [ "${1:-}" = local ]; then
-    grep -qE '^B\.usekey: was [0-9a-f]+, now ([0-9a-f]+), S.s \1$' "$e" && return 1
-    grep -cE '^B\.(usage|resolved): was [0-9a-f]+, now ([0-9a-f]+), S.s \2$' "$e" | grep -qx 2
+  rf_built_tree || return 0
+  local store b s t name
+  store=$(rf_store) b=$(rf_id B) s=$(rf_id S)
+  rf_note "identities: B $b, S $s"
+  rf_note "B's index was: $(rf_sum "$store/idx/$b")"
+  if [ "${1:-}" = identity ]; then
+    t=$(mktemp -d)
+    python3 - "$store/cas/$(rf_entry S)" "$b" "$t/entry" <<'EOF'
+import json, sys
+entry = json.load(open(sys.argv[1]))
+entry["identity"] = sys.argv[2]
+open(sys.argv[3], "w").write(json.dumps(entry, sort_keys=True, separators=(",", ":")))
+EOF
+    name=$(sha256sum < "$t/entry" | cut -c1-64)
+    [ -e "$store/cas/$name" ] || cp -- "$t/entry" "$store/cas/$name"
+    printf '["%s"]' "$name" > "$t/idx"
+    rf_replace "$store/idx/$b" "$t/idx"
+    rm -rf -- "$t"
   else
-    ! grep -E '^B\.[a-z]+: was ' "$e" | grep -vqE ', now ([0-9a-f]+), S.s \1$'
+    rf_replace "$store/idx/$b" "$store/idx/$s"
   fi
+  rf_note "B's index now: $(rf_sum "$store/idx/$b"), S's $(rf_sum "$store/idx/$s")"
+  if [ "${1:-}" = olean ]; then
+    cp --remove-destination -- "$rf_lib/S.olean" "$rf_lib/B.olean"
+    rf_note "B.olean now holds S.olean: $(rf_sum "$rf_lib/B.olean")"
+  fi
+}
+# B's and S's identities differ, B's index changed, and it now holds S's, or for `identity` a third one.
+rf_sib_check() {
+  local e="../${PWD##*/}.evidence" was
+  was=$(sed -n "s/^B's index was: //p" "$e")
+  rf_damaged && ! grep -qE '^identities: B ([0-9a-f]+), S \1$' "$e" && [ -n "$was" ] &&
+    ! grep -qF "B's index now: $was," "$e" &&
+    if [ "${1:-}" = identity ]; then
+      grep -qE "^B's index now: [0-9a-f]+, S's [0-9a-f]+\$" "$e" && ! grep -qE "^B's index now: ([0-9a-f]+), S's \\1\$" "$e"
+    else
+      grep -qE "^B's index now: ([0-9a-f]+), S's \\1\$" "$e"
+    fi
 }
 rf_sibling_record_s0() { rf_sib_files; }
 rf_sibling_record_s1() { printf 'def f : Nat := 2\n' > T/A.lean; rf_sib_swap; }
-rf_sibling_record_c_check() { rf_show; rf_failed_b && rf_decision 'its local inputs changed' && rf_sib_check; }
+rf_sibling_record_c_check() { rf_show; rf_failed_b && rf_rule binding && rf_sib_check; }
 rf_sibling_record_olean_s0() { rf_sib_files; }
 rf_sibling_record_olean_s1() { printf 'def f : Nat := 2\n' > T/A.lean; rf_sib_swap olean; }
-rf_sibling_record_olean_c_check() { rf_show; rf_failed_b && rf_decision 'its local inputs changed' && rf_sib_check; }
-rf_sibling_record_local_s0() { rf_sib_files; }
-rf_sibling_record_local_s1() { printf 'def f : Nat := 2\n' > T/A.lean; rf_sib_swap local; }
-rf_sibling_record_local_c_check() {
-  rf_show; rf_failed_b && rf_decision 'its usage record describes another .olean' && rf_sib_check local
-}
+rf_sibling_record_olean_c_check() { rf_show; rf_failed_b && rf_rule binding && rf_sib_check; }
+rf_sibling_record_identity_s0() { rf_sib_files; }
+rf_sibling_record_identity_s1() { printf 'def f : Nat := 2\n' > T/A.lean; rf_sib_swap identity; }
+rf_sibling_record_identity_c_check() { rf_show; rf_failed_b && rf_rule binding && rf_sib_check identity; }
 
-# A stale importer view of an import (#4840: a stale `.ifc`, Buck's copy of what importers read of a closure module's
-# `.usage`). Lake's importer view of A is the `importer` copy in A's `.usekey`, which the key binds to A's `.olean` by
-# content (`readImportUsage?`). B uses A's `f` (`rf_files`). In state 1, A's new source is built alone, and A's records
-# of the state-0 build are put back beside its new `.olean`; the state-1 build replays A by its trace and decides B.
+# A stale contribution record of an import (#4840: a stale `.ifc`, Buck's copy of what importers read of a closure
+# module). An importer's answers come from A's `.qcontrib`, which C5 step 3 binds to A's outputs by digest. B uses A's
+# `f` (`rf_files`). In state 1, A's new source is built alone, and A's `.qcontrib` of the state-0 build is put back
+# beside its new `.olean`; the state-1 build takes A by its trace and decides B, with `binding`.
 # `rf_stale_iface`: state 1 changes `f`, so a fresh compile of B fails and B must compile again and fail.
 # `rf_stale_iface_unread`: state 1 adds a declaration to A that B does not read, and B must compile;
-# `rf_stale_iface_control`: the same edit and separate build, with A's records of that build put back, keeps B.
-rf_stale_parts='A.usepack A.usage A.resolved A.usekey'
-# rf_stale SOURCE OLD: A's source SOURCE; in a built tree, A built alone, then its records of the state-0 build (OLD =
-# old) or of that build (OLD = new) put back; notes A's `.olean` and records of each state and as they are left.
+# `rf_stale_iface_control`: the same edit and separate build, with A's `.qcontrib` of that build put back, keeps B.
+rf_stale_parts='A.qcontrib'
+# rf_stale SOURCE OLD: A's source SOURCE; in a built tree, A built alone, then its `.qcontrib` of the state-0 build (OLD
+# = old) or of that build (OLD = new) put back; notes A's `.olean` and `.qcontrib` of each state and as they are left.
 rf_stale() {
-  if [ ! -d "$rf_lib" ]; then printf '%s' "$1" > T/A.lean; return 0; fi
+  if ! rf_built_tree; then printf '%s' "$1" > T/A.lean; return 0; fi
   local t f s=0
   t=$(mktemp -d)
   for f in A.olean $rf_stale_parts; do if [ -f "$rf_lib/$f" ]; then cp -- "$rf_lib/$f" "$t/0.$f"; fi; done
@@ -2431,26 +2395,23 @@ rf_stale() {
   done
   rm -rf -- "$t"
 }
-# A's `.olean` is of state 1 and differs from state 0's; its records are those of state 0 (`$1` = old) or 1 (`$1` = new)
-# as noted by `rf_stale`, and differ between the two; the state-1 build did not build A again.
+# A's `.olean` is of state 1 and differs from state 0's; its `.qcontrib` is that of state 0 (`$1` = old) or 1 (`$1` =
+# new) as noted by `rf_stale`, and differs between the two; the state-1 build did not build A again.
 rf_stale_check() {
   local e="../${PWD##*/}.evidence" i
   if [ "$1" = old ]; then i=1; else i=2; fi
   grep -qE '^A\.olean: state 0 ([0-9a-f]+), state 1 ([0-9a-f]+), now \2$' "$e" &&
     ! grep -qE '^A\.olean: state 0 ([0-9a-f]+), state 1 \1,' "$e" &&
-    grep -qE '^A\.(usepack|usekey): state 0 ([0-9a-f]+), state 1 ([0-9a-f]+), now ' "$e" &&
-    ! grep -E '^A\.(usepack|usage|resolved|usekey): ' "$e" |
-      grep -vqE "^A\.[a-z]+: state 0 ([0-9a-f]+), state 1 ([0-9a-f]+), now \\$i\$" &&
-    ! grep -qE '^A\.(usepack|usekey): state 0 ([0-9a-f]+), state 1 \2,' "$e" &&
+    grep -qE "^A\\.qcontrib: state 0 ([0-9a-f]+), state 1 ([0-9a-f]+), now \\$i\$" "$e" &&
+    ! grep -qE '^A\.qcontrib: state 0 ([0-9a-f]+), state 1 \1,' "$e" &&
     ! grep -qE 'Built T\.A( |$)' "$(rd_log 1)"
 }
-rf_stale_reason='its import closure changed, or a direct import has no usage record that shows its closure, so a name it looked up, used or referred to may resolve elsewhere'
 rf_stale_iface_s0() { rf_files; }
 rf_stale_iface_s1() { rf_stale $'def f : Nat := 2\n' old; }
-rf_stale_iface_c_check() { rf_show; rf_failed_b && rf_decision "$rf_stale_reason" && rf_stale_check old; }
+rf_stale_iface_c_check() { rf_show; rf_failed_b && rf_rule binding && rf_stale_check old; }
 rf_stale_iface_unread_s0() { rf_files; }
 rf_stale_iface_unread_s1() { rf_stale $'def f : Nat := 1\ndef unrelatedA : Nat := 0\n' old; }
-rf_stale_iface_unread_c_check() { rf_show; rd_built && rf_decision "$rf_stale_reason" && rf_stale_check old; }
+rf_stale_iface_unread_c_check() { rf_show; rd_built && rf_rule binding && rf_stale_check old; }
 rf_stale_iface_control_s0() { rf_files; }
 rf_stale_iface_control_s1() { rf_stale $'def f : Nat := 1\ndef unrelatedA : Nat := 0\n' new; }
 rf_stale_iface_control_c_check() { rf_show; rd_kept && rf_stale_check new; }
@@ -2495,7 +2456,7 @@ EOF
 }
 rf_resource_rename_s1() { rf_res_rename; rf_res_lakefile "$(rf_res_input Q)" "$(rf_res_args Q)"; }
 rf_resource_rename_c_check() {
-  rf_show; rd_built && rd_message 'resource res/Q[.]txt: hello' && rf_res_renamed && rf_decision 'its local inputs changed'
+  rf_show; rd_built && rd_message 'resource res/Q[.]txt: hello' && rf_res_renamed && rf_rule no-entry
 }
 rf_res_path_a() { printf 'def resPath : System.FilePath := "../res/%s.txt"\n' "$1" > T/A.lean; }
 rf_resource_rename_import_s0() {

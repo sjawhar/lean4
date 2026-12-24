@@ -541,3 +541,58 @@ value = found[field]
 print(value if isinstance(value, str) else json.dumps(value, separators=(",", ":"), sort_keys=True))
 EOF
 }
+
+# usage_kept FILE MODULE: MODULE's last decision in FILE (`usage_decision`) keeps an entry. Prints the record otherwise.
+usage_kept() {
+  echo "? usage_kept $2 ($1)"
+  if [ "$(usage_decision "$1" "$2" verdict)" = keep ]; then return 0; fi
+  usage_decision_show "$1" "$2"
+  return 1
+}
+
+# usage_compiled FILE MODULE [RULE [QUESTION]]: MODULE's last decision in FILE compiles, with rule RULE if given (such as
+# `question`, `binding`, `uncacheable:sealed`), and a question that starts with QUESTION if given (such as
+# `resolve T.f`, `const T.a`, `tables`). Prints the record otherwise.
+usage_compiled() {
+  echo "? usage_compiled $2 ${3:-} ${4:-} ($1)"
+  local verdict rule question
+  verdict=$(usage_decision "$1" "$2" verdict) || verdict=
+  rule=$(usage_decision "$1" "$2" rule) || rule=
+  question=$(usage_decision "$1" "$2" question) || question=
+  if [ "$verdict" = compile ] && { [ -z "${3:-}" ] || [ "$rule" = "$3" ]; } &&
+      { [ -z "${4:-}" ] || [[ $question == "$4"* ]]; }; then
+    return 0
+  fi
+  usage_decision_show "$1" "$2"
+  return 1
+}
+
+# usage_decision_show FILE MODULE: every decision record of MODULE in FILE, for a failed check's output.
+usage_decision_show() {
+  echo "decision records of $2 in $1:"
+  grep -F "\"module\":\"$2\"" "$1" 2> /dev/null || echo "  (none)"
+}
+
+# usage_store [ROOT]: the usage store (`usage/v1`) that a build of the workspace ROOT (default `.`) uses: in
+# `LAKE_CACHE_DIR` when it is set and not empty, else in the workspace's `.lake/cache`.
+usage_store() {
+  if [ -n "${LAKE_CACHE_DIR:-}" ]; then printf '%s/usage/v1\n' "$LAKE_CACHE_DIR"
+  else printf '%s/.lake/cache/usage/v1\n' "${1:-.}"; fi
+}
+
+# usage_cutoff_off [ROOT]: turns the decision off for the store of ROOT (`usage_store`), as `ctl/cutoff` with
+# `enabled: false` does (C4): every stale module then compiles with rule `cutoff-disabled`, so that a build checks Lake's
+# own trace alone.
+usage_cutoff_off() {
+  local store
+  store=$(usage_store "${1:-.}")
+  mkdir -p "$store/ctl"
+  printf '{"at":null,"commit":null,"enabled":false,"generation":1,"reason":"test","toolchain":null}\n' > "$store/ctl/cutoff"
+}
+
+# The directory of this file, for the tools beside it.
+LAKE_TESTS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# qtrace_dump FILE: the `.qtrace` FILE as `lake usage dump` prints it (`qtrace.lean`): `flag <flag>[: <detail>]`,
+# `sealed reader <name>`, `question <id>: <question> [<selector>] = <answer>`. Fails when FILE cannot be read or decoded.
+qtrace_dump() { lean --run "$LAKE_TESTS_DIR/qtrace.lean" "$1"; }
