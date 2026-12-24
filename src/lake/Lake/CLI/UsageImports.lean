@@ -3237,8 +3237,8 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) (tmp : FilePath)
             for d in pkg.targetDecls do
               if d.kind == kind && sc.targets.contains (pkg.baseName, d.name) then
                 specs := specs.push s!"@{str pkg.baseName}/{str d.name}:{f}"
-  for m in mods do
-    if ((importers[m.name]?).getD #[]).isEmpty then specs := specs.push s!"+{m.name}"
+  for m in cone do
+    unless ((importers[m.name]?).getD #[]).any unionCone.contains do specs := specs.push s!"+{m.name}"
   let mut originals : Std.HashMap Name ByteArray := {}
   for m in editedAll do originals := originals.insert m (← IO.FS.readBinFile (srcOf m))
   -- What the verification is of, for a pull request of a cut to cite: the workspace's commit, whether its tracked
@@ -3280,7 +3280,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) (tmp : FilePath)
   -- every build, so one whose compile reads an edited source outside its imports (which no trace records) shows the
   -- edit, and its outputs are compared as any other's
   let build : IO UInt32 := do
-    for m in mods do
+    for m in cone do
       removeFileIfExists m.traceFile
       m.clearOutputArtifacts
       m.clearOutputHashes
@@ -3439,7 +3439,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) (tmp : FilePath)
     if rc0 != 0 then throw <| IO.userError s!"the build without the proposals fails (exit {rc0})"
     let c0 ← compiled
     let baseEnvs ← moduleEnvs
-    for m in mods do
+    for m in cone do
       unless baseEnvs.contains m.name do
         throw <| IO.userError s!"no record of the environment of the compile of {m.name} (`env -0` in Lake's \
           compiles, `LAKE_COMPILE_ENV_DIR`)"
