@@ -328,6 +328,14 @@ def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleIdx) : Ef
   -- usage selector: closure
   noteModuleMember idx.module self.modulesRaw[idx.idx]!
 
+/-- The direct imports of module `idx`, as its header lists them. A read records a `header` question for that module
+(`noteUsageHeaders`), whose answer is the digest of its header, so another module's header changing changes nothing
+this read asked. -/
+def EnvironmentHeader.importsOf (self : EnvironmentHeader) (idx : ModuleIdx) : Array Import :=
+  -- usage precision: exact
+  -- usage selector: loaded
+  noteUsageHeaders #[idx.module] (self.moduleDataSealed.get[idx.idx]!).imports
+
 /-- Whether some module whose name has the prefix `pfx` (`Name.isPrefixOf`) has IR for the runtime phase
 (`irPhases != .comptime`). Records the `anyRuntimeIR` question about the modules under `pfx`
 (`noteModulesUnderAnyRuntimeIR`), so that modules under other prefixes joining or leaving change nothing. -/
