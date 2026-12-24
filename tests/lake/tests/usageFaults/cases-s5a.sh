@@ -140,9 +140,10 @@ s5a_libset_join_check() { uf_expect T.B compile question '^whole '; }
 
 ## Fail-closed readers (PC-S5a §7). `s5a_fc_qtrace`: B's stored trace gets a question of kind tag 99 (the blob, the
 ## entry naming it and the identity's index rewritten under their new SHA-256s, so only the tag is unknown), then J
-## joins: B compiles with `binding`, naming the tag. Twin: no plant: kept. `s5a_fc_qcontrib`: `A.qcontrib` gets a
-## section of tag 40 at its end: every importer compiles with `binding`, naming the section. Twin: the same plant in a
-## module outside B's closure: kept.
+## joins: B compiles with `binding`, naming the tag. Twin: no plant: kept. `s5a_fc_qcontrib`: A is built alone in state
+## 0 and its `A.qcontrib` gets a section of tag 40 at its end, as the record A's compile wrote; every importer is built
+## on it, and once J joins every importer compiles with `binding`, naming the section. Twin: the same plant in a module
+## outside B's closure: kept.
 s5a_fc_qtrace_s0() { jr_files "$jr_b_plain"; }
 s5a_fc_qtrace_s1() {
   local out
@@ -156,23 +157,33 @@ s5a_fc_qtrace_check() {
 s5a_fc_qtrace_twin_s0() { jr_files "$jr_b_plain"; }
 s5a_fc_qtrace_twin_s1() { jr_join 'def jPlain : Nat := 1'; }
 s5a_fc_qtrace_twin_check() { uf_keep_bc; }
-# s5a_add_section MODPATH: appends a section of tag 40 (0x28) with no rows to `.lake/build/lib/lean/MODPATH.qcontrib`.
+# s5a_add_section MODPATH: builds T.MODPATH alone (label `0a`), then plants its `.qcontrib` with a section of tag 40
+# (0x28) and no rows appended, as the record its compile wrote: its trace (`qc`), the `.hash` file and the record's
+# SHA-256 its trace gives (`qcs`) name the planted bytes (`plant-produced`). A record of other bytes than its producer's
+# is refused before it is decoded (`binding`, "not what its producer wrote"), so only this plant reaches the decoder.
 s5a_add_section() {
-  if printf '\x28\x00' >> ".lake/build/lib/lean/$1.qcontrib"; then
-    uf_planted "lib/lean/$1.qcontrib"
-    echo "PLANT section 40 appended to $1.qcontrib"
+  local p=lib/lean/$1.qcontrib out
+  uf_lake 0a "${1//\//.}" || { uf_fail "the build of $1 alone fails"; return; }
+  mkdir -p "$UF_OUT.saved"
+  cp ".lake/build/$p" "$UF_OUT.saved/sectioned.qcontrib" && printf '\x28\x00' >> "$UF_OUT.saved/sectioned.qcontrib"
+  if out=$(uf_tool plant-produced ".lake/build/lib/lean/$1.trace" ".lake/build/$p" "$UF_OUT.saved/sectioned.qcontrib")
+  then
+    uf_planted "$p"
+    mkdir -p "$(dirname "$UF_OUT.plantedbytes/$p")"
+    cp ".lake/build/$p" "$UF_OUT.plantedbytes/$p"
+    echo "PLANT $out"
   else
-    uf_fail "plant: cannot append to $1.qcontrib"
+    uf_fail "plant: $out"
   fi
 }
-s5a_fc_qcontrib_s0() { jr_files "$jr_b_plain"; }
-s5a_fc_qcontrib_s1() { s5a_add_section T/A; jr_join 'def jPlain : Nat := 1'; }
+s5a_fc_qcontrib_s0() { jr_files "$jr_b_plain"; s5a_add_section T/A; }
+s5a_fc_qcontrib_s1() { jr_join 'def jPlain : Nat := 1'; }
 s5a_fc_qcontrib_check() {
   ib_binding T.X T.B T.C
   s5a_expect_log 'unknown \.qcontrib section 40'
 }
-s5a_fc_qcontrib_twin_s0() { ib_edit_twin_s0; }
-s5a_fc_qcontrib_twin_s1() { s5a_add_section T/Z; jr_join 'def jPlain : Nat := 1'; }
+s5a_fc_qcontrib_twin_s0() { ib_edit_twin_s0; s5a_add_section T/Z; }
+s5a_fc_qcontrib_twin_s1() { jr_join 'def jPlain : Nat := 1'; }
 s5a_fc_qcontrib_twin_check() { uf_keep_bc; }
 
 s5a_cases="s5a_simp_sel s5a_simp_samehead s5a_simp_otherroot s5a_inst_prio s5a_inst_othertype s5a_inst_otherclass

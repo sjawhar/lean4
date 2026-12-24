@@ -231,6 +231,19 @@ def cmd_plant_traced(trace, key, path, src):
     print(f"planted {src} at {path} as output {key} of {trace}: {traced} -> {planted}")
 
 
+def cmd_plant_produced(trace, path, src):
+    """`plant-traced TRACE qc PATH SRC`, and the record's SHA-256 the trace gives (`qcs`) named the planted bytes too: the
+    record is the one the module's compile wrote, as far as every reader can tell, so that the importers' decisions
+    decode it instead of refusing it as another record than its producer's."""
+    cmd_plant_traced(trace, "qc", path, src)
+    t = json.load(open(trace, encoding="utf-8"))
+    if not isinstance(t["outputs"].get("qcs"), str):
+        unknown(f"{trace} gives no SHA-256 of the record (outputs.qcs)")
+    t["outputs"]["qcs"] = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    json.dump(t, open(trace, "w", encoding="utf-8"))
+    print(f"and its producer's SHA-256 of it, {t['outputs']['qcs']}")
+
+
 def cmd_mask_identity(src, identity, dst):
     """Writes `src` (a `.qtrace`) to `dst` with the 32 bytes of the compile identity `identity` (64 hex) zeroed; the
     identity must occur exactly once."""
@@ -400,6 +413,7 @@ def main(argv):
         "trunc-trace": (cmd_trunc_trace, 2),
         "edit-contrib": (cmd_edit_contrib, 5),
         "plant-traced": (cmd_plant_traced, 4),
+        "plant-produced": (cmd_plant_produced, 3),
         "retag-trace": (cmd_retag_trace, 3),
         "mask-identity": (cmd_mask_identity, 3),
         "misses": (cmd_misses, 1),
