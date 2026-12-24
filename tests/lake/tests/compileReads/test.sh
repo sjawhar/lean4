@@ -37,7 +37,7 @@ lean_part ../reuse.lean || failed=1
 lean_part ../recorded.lean || failed=1
 python3 driver.py "$@" || failed=1
 if [ $# -eq 0 ]; then
-  controls=("toolchain tc-metadata-plain tc-realpath-plain tc-listing-plain" "prefix tc-dotdot-plain tc-symlink-plain")
+  controls=("toolchain tc-metadata-trace tc-realpath-trace tc-listing-trace" "prefix tc-dotdot-trace tc-symlink-trace")
   for control in "${controls[@]}"; do
     set -- $control
     plant=$1
