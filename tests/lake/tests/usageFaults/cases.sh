@@ -1233,6 +1233,34 @@ hd_constnames_twin_s1() {
 }
 hd_constnames_twin_check() { uf_keep_bc; }
 
+## Keyed entries (PC-S3-entries, R2.6.2), machcsl-shaped: `Reg` registers `eciLike`, a keyed-entries extension keyed
+## by its values' first component; `Add1` adds an entry under `k`; `Mid` imports `Add1`; `Imp` imports `Mid` only and
+## prints the entries `findEntries eciLike k` gives, so it asks `entry eciLike k`.
+
+# ke_files MID_IMPORTS...: the package, with `Mid` importing `T.Add1` and the modules MID_IMPORTS.
+ke_files() {
+  uf_lib
+  uf_w T/Reg.lean 'import Lean' \
+    'initialize eciLike : Lean.KeyedEntriesExtension (Lean.Name × Nat) ← Lean.registerKeyedEntriesExtension (·.1)' \
+    'def addEci (k : Lean.Name) (v : Nat) : Lean.Elab.Command.CommandElabM Unit :=' \
+    '  Lean.modifyEnv fun env => eciLike.add env (k, v)'
+  uf_w T/Add1.lean 'import T.Reg' 'run_cmd addEci `k 1'
+  { echo 'import T.Add1'; for m in "$@"; do echo "import T.$m"; done; echo 'def mid0 : Nat := 0'; } > T/Mid.lean
+  uf_w T/Imp.lean 'import T.Mid' \
+    '#eval show Lean.CoreM Unit from do' \
+    '  Lean.logInfo m!"k: {(eciLike.findEntries (← Lean.getEnv) `k).map fun (m, (_, v)) => (m, v)}"'
+  uf_w T.lean 'import T.Imp'
+}
+# (a) `Add2`, which `Imp` reaches only through `Mid`, joins with an entry under `k`: `Imp` compiles on `entry eciLike k`
+# and prints both entries. Twin: `Add2` adds its entry under `j`: `Imp` is kept.
+ke_join_s0() { ke_files; }
+ke_join_s1() { uf_w T/Add2.lean 'import T.Reg' 'run_cmd addEci `k 2'; ke_files Add2; }
+ke_join_check() { uf_expect T.Imp compile question '^entry [^ ]*eciLike k( |$)'; }
+ke_join_obs=T.Imp
+ke_join_twin_s0() { ke_files; }
+ke_join_twin_s1() { uf_w T/Add2.lean 'import T.Reg' 'run_cmd addEci `j 2'; ke_files Add2; }
+ke_join_twin_check() { uf_expect T.Imp keep; }
+
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
   lk_entry lk_entry_twin lk_spec lk_spec_gain lk_spec_twin lk_derived lk_derived_twin lk_kdup lk_kdup_twin
@@ -1251,4 +1279,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
-  hd_constnames hd_constnames_twin"
+  hd_constnames hd_constnames_twin ke_join ke_join_twin"
