@@ -3325,9 +3325,17 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   -- `recCollectLocalModules`): each of those owns it
   let rootMods : Std.HashSet Name :=
     mods.foldl (fun s m => if m.pkg.baseName == ws.root.baseName then s.insert m.name else s) {}
-  let linked (roots : Array Name) : Array Name :=
-    let all := roots.foldl (fun s r => (closureOf r).fold (fun s m => s.insert m) (s.insert r)) ({} : Std.HashSet Name)
-    all.toArray.filter rootMods.contains
+  let linked (roots : Array Name) : Array Name := Id.run do
+    let mut seen : Std.HashSet Name := roots.foldl (·.insert ·) {}
+    let mut todo := roots
+    while !todo.isEmpty do
+      let m := todo.back!
+      todo := todo.pop
+      for i in (graph[m]?).getD #[] do
+        unless seen.contains i do
+          seen := seen.insert i
+          todo := todo.push i
+    return seen.toArray.filter rootMods.contains
   let owners := { owners0 with skipped := own.fold (·.insert ·) owners0.skipped,
                                libs := owners0.libs.map fun _ roots => linked roots }
   let ignore : Std.HashSet String := editedAll.foldl (fun s m => s.insert (canonSrc m)) {}
@@ -3335,21 +3343,31 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     ((((owners.byModule[m]?).getD #[]).find? (·.1 == k)).map (·.2.1)).getD ""
   let sameHeader (m : Name) (k : String) : IO Bool := sameButHeader m k (tmp / "base" / s!"{m}.{k}") (fileOf m k) tmp
   let noHeader (_ : Name) (_ : String) : IO Bool := pure false
-  -- Each row's removed imports, of its plain removals and of its replacement
+  -- Each row's removed imports, of its plain removals and of its replacement; the rows with plain removals (or the
+  -- planted module, edited in the plain removals' phase), and those with a replacement
   let removedOf : Std.HashMap Name (Array Name) := rows.foldl (init := {}) fun acc r =>
     acc.insert r.name (r.remove ++ ((r.replace.map (·.1)).getD #[]))
+  let plainRows : Std.HashSet Name := rows.foldl (init := {}) fun s r =>
+    if !r.remove.isEmpty || a.plant? == some r.name then s.insert r.name else s
+  let replRows : Std.HashSet Name := rows.foldl (init := {}) fun s r => if r.replace.isSome then s.insert r.name else s
+  let hasPlain (r : Name) : Bool := plainRows.contains r
+  let hasRepl (r : Name) : Bool := replRows.contains r
   -- Of the modules that differ, those none of whose closure differs: each blames itself, when it is one of the
   -- candidates, else the candidates of its closure; a module outside the build graph blames none. A module that a
   -- build exiting 0 (`built`) left without its `.olean` (`missing`) was not built at all: an edit took it out of what
-  -- the build reaches, so it blames the candidates whose removed imports are it or import it, the edits that cut
-  -- that reach (as an umbrella's import that is the only path from the build's roots to a module)
+  -- the build reaches, so it blames the candidates one of whose removed imports is it, or imports it and is itself not
+  -- built in that round: the edits that cut that reach (as an umbrella's import that is the only path from the
+  -- build's roots to a module). A removed import still built took nothing out of the build
   let blame (differ : Array (Name × Array String)) (candidates : Array Name) (built : Bool) :
       Array (Name × Array String × Array Name) :=
     let differing := differ.map (·.1)
+    let unbuilt : Std.HashSet Name :=
+      differ.foldl (fun s (e, eks) => if eks.contains "missing" then s.insert e else s) {}
     differ.map fun (d, ks) =>
       let cut := if built && ks.contains "missing" then
-          let ups := (importersUp importers d).insert d
-          candidates.filter fun r => ((removedOf[r]?).getD #[]).any ups.contains
+          let ups := importersUp importers d
+          candidates.filter fun r =>
+            ((removedOf[r]?).getD #[]).any fun y => y == d || (ups.contains y && unbuilt.contains y)
         else #[]
       if !cut.isEmpty then (d, ks, cut)
       else if !graph.contains d then (d, ks, #[])
@@ -3468,8 +3486,9 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     -- The verified proposals a round's repeat made invalid, and that round: the pass ends with it
     let mut roundHit : Array Name := #[]
     let mut roundHitAt := 0
-    -- The plain removals an earlier pass verified, which this pass tries again
+    -- The plain removals and the replacements an earlier pass verified, which this pass tries again
     let mut carried : Std.HashSet Name := {}
+    let mut carriedRepl : Std.HashSet Name := {}
     repeat
       repeat
         if queue.isEmpty then
@@ -3492,8 +3511,10 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
               plainState := markAll plainState (left.filter carried.contains) "unverified" again
               plainState := markAll plainState left "unverified" reason
               let replLeft := (rows.filter fun r => r.replace.isSome).map (·.name)
+              replState := markAll replState (replLeft.filter carriedRepl.contains) "unverified" again
               replState := markAll replState replLeft "unverified" reason
             else
+              replState := markAll replState (left.filter carriedRepl.contains) "unverified" again
               replState := markAll replState left "unverified" reason
             progress s!"round cap {cap} reached: {left.size} candidates unverified"
             break
@@ -3522,46 +3543,57 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           builds exit {rc}/{rcR} in {bt}/{btR} ms; snapshots in {st}/{stR} ms"
         let dR ← diffSnapshots snap snapR owners root #[] {} noHeader
         if rc != rcR || !dR.isEmpty then
-          -- The round's two builds differ: nothing compared of what differs means anything, in this round or in an
-          -- earlier one. Each edited proposal (the group's, and those verified so far) whose cone holds a module that
-          -- differs is invalid, and each one when a file no module owns differs; the whole group when the exits
-          -- differ, or when nothing names a proposal. A verified proposal made invalid ends the pass: the others
-          -- verified with it go back to the rounds without it (a new pass, below)
-          let mut why : Std.HashMap Name String := {}
-          if rc != rcR then
-            if detBuild == 0 then detBuild := if rcR != 0 then rcR else rc
-            for r in group do
-              unless why.contains r do
-                why := why.insert r s!"round {n}: its two builds exit {rc} and {rcR}"
+          -- The round's two builds differ: nothing compared of what differs means anything, in this round, an earlier
+          -- one or a later one. Each proposal of the run whose cone holds a module that differs is invalid, and each
+          -- one when a file no module owns differs, as the baseline's repeat does: the verified ones, the group's,
+          -- and those still queued, which leave the queue. When the exits differ, or when that makes no proposal
+          -- newly invalid (what differs lies outside every cone not decided yet), the group is: its replacements
+          -- alone in the replacements' phase, since nothing names their plain removals. A verified proposal made
+          -- invalid ends the pass: the others verified with it go back to the rounds without it (a new pass, below)
+          let mut named : Std.HashMap Name String := {}
           for (m, ks) in dR.modules do
             nondet := nondet.push <| Json.mkObj
               [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str s!"round {n}")]
             for k in ks do nondetOutputs := nondetOutputs.insert (m, k)
-            for r in holding m editedNow do
-              unless why.contains r do
-                why := why.insert r s!"round {n}: the outputs of {m} differ between two builds of the same \
+            for r in holding m editedAll do
+              unless named.contains r do
+                named := named.insert r s!"round {n}: the outputs of {m} differ between two builds of the same \
                   sources ({", ".intercalate ks.toList})"
           for p in dR.files do
             nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str s!"round {n}")]
             nondetFiles := nondetFiles.insert p
-            for r in editedNow do
-              unless why.contains r do
-                why := why.insert r s!"round {n}: the file {p} differs between two builds of the same sources"
-          if why.isEmpty then
-            for r in group do why := why.insert r s!"round {n}: its two builds differ outside its candidates' cones"
-          let inv := editedNow.filter why.contains
+            for r in editedAll do
+              unless named.contains r do
+                named := named.insert r s!"round {n}: the file {p} differs between two builds of the same sources"
+          -- `markAll` keeps every earlier decision; a proposal is newly invalid when one of its proposals not decided
+          -- before is now
+          let mut inv : Array Name := #[]
+          for r in editedAll do
+            let some reason := named[r]? | continue
+            let (p0, q0) := (plainState.contains r, replState.contains r)
+            plainState := markAll plainState #[r] "invalid" reason
+            replState := markAll replState #[r] "invalid" reason
+            if (hasPlain r && !p0) || (hasRepl r && !q0) then inv := inv.push r
+          if rc != rcR || inv.isEmpty then
+            if rc != rcR && detBuild == 0 then detBuild := if rcR != 0 then rcR else rc
+            let reason := if rc != rcR then s!"round {n}: its two builds exit {rc} and {rcR}"
+              else s!"round {n}: its two builds differ outside its candidates' cones"
+            for r in group do
+              if kind == "removals" then
+                unless plainState.contains r do
+                  plainState := plainState.insert r ("invalid", reason)
+                  replState := markAll replState #[r] "invalid" reason
+                  unless inv.contains r do inv := inv.push r
+              else unless replState.contains r do
+                replState := replState.insert r ("invalid", reason)
+                unless inv.contains r do inv := inv.push r
           -- The verified proposals among them: plain removals verified so far, and replacements in their phase
-          let accNow := if kind == "removals" then accepted else plainAccepted ++ accepted
-          let hitAcc := inv.filter accNow.contains
-          for r in inv do
-            let reason := (why[r]?).getD ""
-            if kind == "removals" || plainAccepted.contains r then
-              plainState := markAll plainState #[r] "invalid" reason
-              replState := markAll replState #[r] "invalid" reason
-            else
-              replState := markAll replState #[r] "invalid" reason
-          let rest := group.filter (!inv.contains ·)
-          queue := if rest.isEmpty then queue.extract 1 queue.size else queue.set! 0 rest
+          let plainAccNow := if kind == "removals" then accepted else plainAccepted
+          let replAccNow := if kind == "removals" then #[] else accepted
+          let hitAcc := plainAccNow.filter plainState.contains ++
+            replAccNow.filter fun r => replState.contains r && !plainAccNow.contains r
+          let decided (r : Name) : Bool := if kind == "removals" then plainState.contains r else replState.contains r
+          queue := (queue.map (·.filter (!decided ·))).filter (!·.isEmpty)
           progress s!"round {n}: {inv.size} invalid, as its two builds differ"
           rounds := rounds.push
             { kind := kind, pass := pass, edited := editedNow, tried := group, builds := (rc, rcR), repeatDiff := dR,
@@ -3721,6 +3753,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       pass := pass + 1
       kind := "removals"
       carried := again.foldl (·.insert ·) {}
+      carriedRepl := (replAcc.filter (!replState.contains ·)).foldl (·.insert ·) {}
       queue := (if again.isEmpty then #[] else #[again]) ++ pending
     -- Every file read once more: one that changed since the last snapshot was changed by no build `verify` ran, and
     -- nothing read before can be trusted. The test hook runs its command just before, as such a writer could
@@ -3990,15 +4023,20 @@ def runApply (path : FilePath) : IO UInt32 := do
   -- The cone guard. A difference between two builds of the same sources (any `when`: `baseline`, `round <n>`,
   -- `restored`, `restored <pass>`) of a module in the cone of a row this would write means that row's verdict
   -- compared bytes that are not a function of the sources. `verify` writes each such row's cone and the modules of
-  -- the build graph each difference stands for; this reads them and computes neither, so a row without its cone, or a
-  -- difference that stands for no module of the graph (a module the graph lacks, a file of no library), is refused
+  -- the build graph each difference stands for; this reads them and computes neither, so a row without its cone or
+  -- with a cone that does not hold its own module, a difference that stands for no module of the graph (a module the
+  -- graph lacks, a file of no library), and a name that is not a name are refused
   let mut inCone : Std.HashMap Name Name := {}
   for r in ← ex ((field v "rows").bind (·.getArr?)) do
     if (r.getObjValD "patch").isNull then continue
     let rn ← ex ((field r "name").bind (nameOfJson ·))
     let some cone := (r.getObjValD "cone").getArr?.toOption
       | throw <| IO.userError s!"the verification {path} gives no cone for the row {rn}, so it certifies no edit"
-    for c in cone do inCone := inCone.insert (← ex (nameOfJson c)) rn
+    let names ← cone.mapM fun c => ex (nameOfJson c)
+    unless names.contains rn do
+      throw <| IO.userError s!"the verification {path} gives the row {rn} a cone that does not hold {rn}, so it \
+        certifies no edit"
+    for c in names do inCone := inCone.insert c rn
   unless inCone.isEmpty do
     for d in ← ex ((field v "determinism").bind (field · "differ") |>.bind (·.getArr?)) do
       let w := (d.getObjValD "when").getStr?.toOption.getD ""
@@ -4006,7 +4044,11 @@ def runApply (path : FilePath) : IO UInt32 := do
         | .ok n, _ => ".".intercalate (n.toList.map fun (c : Json) => (c.getStr?.toOption.getD c.compress))
         | _, .ok p => p
         | _, _ => d.compress
-      let ms := ((d.getObjValD "modules").getArr?.toOption.getD #[]).filterMap fun j => (nameOfJson j).toOption
+      let raw := (d.getObjValD "modules").getArr?.toOption.getD #[]
+      let ms := raw.filterMap fun j => (nameOfJson j).toOption
+      if ms.size != raw.size then
+        throw <| IO.userError s!"the verification {path} records a difference between two builds of the same \
+          sources that names a module that is not a name ({what}, {w}), so it certifies no edit"
       if ms.isEmpty then
         throw <| IO.userError s!"the verification {path} records a difference between two builds of the same \
           sources that stands for no module of the build graph ({what}, {w}), so it certifies no edit"

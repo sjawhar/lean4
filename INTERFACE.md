@@ -1,9 +1,15 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 29, 2026-12-23.
+Revision 30, 2026-12-24.
 
 Changes:
 
+- Revision 30 (SpeedLead's deep gate on 87f55b58): a round's repeat makes invalid every proposal of the run whose
+  cone holds what differs, those still queued too, which leave the queue; the group falls back to `invalid` only when
+  the exits differ or nothing is newly invalid, and then in the replacements' phase only its replacements (step 7).
+  A missing module blames a removal of it, or of an importer of it that is not built either (step 8). The round cap
+  names a later pass for replacements too (step 13). `apply` refuses a cone without its row's module and a `modules`
+  entry that is not a name (section `apply`).
 - Revision 29 (SpeedLead's deep and quality gates on fd3e1129, with the lead's cone guard): a round whose two builds
   differ makes invalid every edited proposal whose cone holds what differs, the verified ones too, and a verified one
   so made invalid ends the pass as the restored build's log rule does (step 7); one transition withdraws a verified
@@ -643,27 +649,30 @@ verified (exit 2, naming the module, before anything is written).
 7. Rounds by groups. Each phase (step 9) keeps the candidates verified together so far and a queue of groups still
    to try, at first one group of every candidate of the phase. A round writes the sources of the verified candidates
    and of the queue's first group, and builds them twice. When the two builds' exits or snapshots differ, nothing
-   compared of what differs means anything, in this round or in an earlier one: each edited proposal (the group's and
-   each one verified so far) whose cone holds a module that differs is `invalid`, and each one when a file no module
-   owns differs; the whole group when the exits differ or when nothing names a proposal; and the group is tried again
-   without them. A verified proposal so made invalid ends the pass, as the restored build's does (step 10): the others
-   verified with it go back to the rounds without it, a new pass. Each output and file that differed is recorded as
-   seen to differ between two builds of the same sources. Otherwise the first build is compared with the baseline
-   (step 4, the round's edited modules masked), but for the outputs of a module outside the round's cone (no edited
-   source in its closure) that were already seen to differ between two builds of the same sources: those say nothing
-   of the round's edits, and the round records them as `excepted`.
+   compared of what differs means anything, in this round, an earlier one or a later one: each proposal of the run
+   whose cone holds a module that differs is `invalid`, and each one when a file no module owns differs (as the
+   baseline's repeat does), the ones verified so far, the group's, and those still queued, which leave the queue. When
+   the exits differ, or when that makes no proposal newly `invalid` (what differs lies outside every cone not decided
+   yet), the group is `invalid`: in the replacements' phase, its replacements alone, since nothing names their plain
+   removals. The rest of the group is tried again. A verified proposal so made invalid ends the pass, as the restored
+   build's does (step 10): the others verified with it go back to the rounds without it, a new pass. Each output and
+   file that differed is recorded as seen to differ between two builds of the same sources. Otherwise the first build
+   is compared with the baseline (step 4, the round's edited modules masked), but for the outputs of a module outside
+   the round's cone (no edited source in its closure) that were already seen to differ between two builds of the same
+   sources: those say nothing of the round's edits, and the round records them as `excepted`.
 8. The verdict of a round. A round passes when its build exits 0 and nothing differs: its group joins the verified
    candidates. Otherwise, of the modules of the build graph that differ, those none of whose closure differs are
    blamed on the group: such a module, when it is a candidate of the group, drops its own proposal; else every
    candidate of the group in its closure (by the build graph) drops its proposal; and the group is tried again without
    them. A module that a build exiting 0 did not build at all (`missing`) was taken out of what the build reaches: it
-   blames first the candidates of the group one of whose removed imports is the module or imports it ("M is no longer
-   built: an import R removes is M or imports it"), as a root package's umbrella that was the only path from the
-   targets to M. When nothing names a candidate of the group (a file no module owns differs, such as an executable or
-   a custom target's output, or a module outside the build graph, or the build failed with nothing that differs), the
-   group is split in halves, each tried on its own in turn, down to a single candidate, which is then dropped. So one
-   proposal that changes an executable costs about log2 of the group's size rounds, and the others in its group
-   verify. Each round that does not pass drops, invalidates or splits, and groups only shrink, so the rounds end.
+   blames first the candidates of the group one of whose removed imports is the module, or imports it and is itself
+   not built in that round ("M is no longer built: an import R removes is M or imports it"), as a root package's
+   umbrella that was the only path from the targets to M; a removed import still built took nothing out of the build.
+   When nothing names a candidate of the group (a file no module owns differs, such as an executable or a custom
+   target's output, or a module outside the build graph, or the build failed with nothing that differs), the group is
+   split in halves, each tried on its own in turn, down to a single candidate, which is then dropped. So one proposal
+   that changes an executable costs about log2 of the group's size rounds, and the others in its group verify. Each
+   round that does not pass drops, invalidates or splits, and groups only shrink, so the rounds end.
 9. Plain removals first. The first phase tries each row's `remove`. When its queue is empty, the second phase tries,
    on top of the plain removals verified, each `replace` of a row whose plain removals were not dropped or invalid; a
    failing replacement is dropped, its module keeps its plain removals, and only replacements are blamed in these
@@ -705,11 +714,11 @@ verified (exit 2, naming the module, before anything is written).
     planted module dropped for its plant stays `dropped` when the restored build's log rule (step 10) holds it.
 13. `--max-rounds <n>` (at least 1) bounds a run: before each round, when `n` rounds have run, every candidate still
     in the queue is `unverified`, with the reason "the round cap (--max-rounds n) was reached before a round decided
-    it" ("before pass p built it again" for one an earlier pass verified), and so is every replacement not yet tried
-    (in the plain removals' phase, every row's replacement). The cap counts the rounds of every pass. An `unverified`
-    proposal is never dropped and carries no patch; the proposals verified so far keep their patches. The restored
-    build runs as without the cap, but for a later pass that the cap leaves without a round (step 10); the final read
-    runs as without it. Without it, the rounds end as step 8 says.
+    it" ("before pass p built it again" for a plain removal or a replacement an earlier pass verified), and so is every
+    replacement not yet tried (in the plain removals' phase, every row's replacement). The cap counts the rounds of
+    every pass. An `unverified` proposal is never dropped and carries no patch; the proposals verified so far keep
+    their patches. The restored build runs as without the cap, but for a later pass that the cap leaves without a
+    round (step 10); the final read runs as without it. Without it, the rounds end as step 8 says.
 14. `--scope <target>` (repeated, each a `lake build` target spec: `+Mod`, `@pkg`, `@pkg/target`, `@/target`,
     `pkg/target` or `target`, with an optional `:facet`; the positional targets join the scope) narrows a run to the
     closure of the given targets, and never silently: what it cannot see is `unverified`.
@@ -990,13 +999,13 @@ the next `apply` of that verification puts every target back to its original byt
 temporary files, removes the journal, says how many files it put back, and exits 2 without applying; the run after
 applies. Last, every target is read back and must hold its `after` bytes; if one does not, every original is put
 back. It refuses (exit 2, naming the file and leaving the tree as it was) a verification whose `errors` is not empty;
-when it would write a patch, one whose row of that patch has no `cone`, one with a `determinism.differ` entry (any
-`when`) whose `modules` are none, and one with an entry of a module in the `cone` of a row it would write (that row's
-verdict compared bytes that are not a function of the sources): it reads the cones and the modules, and computes
-neither; and a recorded input that changed, a file that is not the source `verify` edited (a patch applied already, a
-source edited since, or another form of the cut), an edit that does not give the source `verify` built, a file it
-cannot write, a temporary file or a rename that fails, a target that does not read back, and two patches of one file
-(by real path).
+when it would write a patch, one whose row of that patch has no `cone` or a `cone` without its own module, one with a
+`determinism.differ` entry (any `when`) whose `modules` are none or name one that is not a name, and one with an entry
+of a module in the `cone` of a row it would write (that row's verdict compared bytes that are not a function of the
+sources): it reads the cones and the modules, and computes neither; and a recorded input that changed, a file that is
+not the source `verify` edited (a patch applied already, a source edited since, or another form of the cut), an edit
+that does not give the source `verify` built, a file it cannot write, a temporary file or a rename that fails, a
+target that does not read back, and two patches of one file (by real path).
 It prints a line per file written, then the digest of the recorded environment (`environment` and
 `compileEnvironment`) for a caller to compare with its own, and exits 0.
 
