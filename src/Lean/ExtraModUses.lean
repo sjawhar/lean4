@@ -11,6 +11,7 @@ public import Lean.Compiler.MetaAttr  -- TODO: public because of specializations
 import Init.Data.Range.Polymorphic.Stream
 public import Lean.Util.UsedByChecks  -- public: `recordExtraModUse*` are specialized at their callers
 import all Lean.Environment  -- for the raw state reader of `indirectModUseIdxs` below
+import Lean.Util.UsageSlices
 
 /-!
 Infrastructure for recording extra import dependencies not implied by the environment constants for
@@ -253,3 +254,5 @@ public def recordExtraRevUseOfCurrentModule : m Unit := do
 
 builtin_initialize
   registerTraceClass `extraModUses
+
+builtin_initialize ModuleUsage.registerUsageSlice `S5k
