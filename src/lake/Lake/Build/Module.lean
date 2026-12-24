@@ -1350,6 +1350,7 @@ def ModuleOutputDescrs.resolve
     c? := ← descrs.c?.mapM resolve
     ltar? := ← descrs.ltar?.mapM resolve
     reads? := ← descrs.reads?.mapM resolve
+    contribSha256? := descrs.contribSha256?
   }
   if Lean.Internal.hasLLVMBackend () then
     let some descr := descrs.bc?
@@ -1482,17 +1483,32 @@ where
       return some none
 
 /--
-Some module build artifacts must be located in the build directory (e.g., ILeans, and the read record, which the next
-build's key covers, `Lake.ModuleReads`). This copies the required artifacts from the local Lake cache to the build
-directory and updates the data structure with the new paths.
+Puts back the module's contribution record that outputs restored from Lake's cache recorded
+(`ModuleOutputDescrs.contribSha256?`), which the cache does not hold, from the store's blob of that SHA-256, where the
+compile that made the outputs put it (`Module.recordEntry`). Without the blob the module's `.qcontrib` is removed: its
+importers' decisions then give `binding`, as they would for a record of other bytes.
+-/
+def Module.restoreContrib (mod : Module) (cached : ModuleOutputArtifacts) : JobM Unit := do
+  let some sha := cached.contribSha256? >>= Sha256.ofHex? | return
+  if ← mod.qcontribFile.pathExists then
+    if (← (sha256File mod.qcontribFile).toBaseIO).toOption == some sha then return
+  if let .error _ ← ((← getBuildContext).usage.store.restore sha mod.qcontribFile).toBaseIO then
+    removeFileIfExists mod.qcontribFile
+
+/--
+Some module build artifacts must be located in the build directory (e.g., ILeans, the read record, which the next
+build's key covers, `Lake.ModuleReads`, and the contribution record, which importers' decisions read). This copies the
+required artifacts from the local Lake cache to the build directory and updates the data structure with the new paths.
 -/
 def Module.restoreNeededArtifacts (mod : Module) (cached : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
+  mod.restoreContrib cached
   return {cached with
     ilean := ← restoreArtifact mod.ileanFile cached.ilean
     reads? := ← cached.reads?.mapM (restoreArtifact mod.readsFile ·)
   }
 
 def Module.restoreAllArtifacts (mod : Module) (cached : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
+  mod.restoreContrib cached
   return {cached with
     olean := ← restoreArtifact mod.oleanFile cached.olean
     oleanServer? := ← restoreSome mod.oleanServerFile cached.oleanServer?
@@ -1796,11 +1812,14 @@ structure ModuleLine where
   /-- When the job's work started. -/
   start : IO.Ref (Option RemoteLogStart)
   written : IO.Ref Bool
+  /-- The COMPILE.json of the job's decision when it said `compile` (`Module.fetchRemote`), so that the fallback's local
+  build compiles on that decision instead of deciding again. -/
+  compileDecided : IO.Ref (Option (Option Lake.Usage.CompileSpec))
 
 def ModuleLine.new (log? : Option FilePath) : BaseIO ModuleLine :=
   return {
     log?, outcome := ← IO.mkRef (.error "setup"), found := ← IO.mkRef none, start := ← IO.mkRef none
-    written := ← IO.mkRef false }
+    written := ← IO.mkRef false, compileDecided := ← IO.mkRef none }
 
 /-- Notes outputs found without a compile (`ModuleLine.found`): `bucket` when the shared remote cache's
 mapping named them, which is not the service, so with no record; else `local-cache` with `record?`. -/
@@ -3267,6 +3286,25 @@ def Module.finishRemoteArtifacts (mod : Module) (presetup : ModulePreSetup) (s :
   let arts ← withBuildSlot do mod.computeArtifacts presetup.isModule presetup.postponeCompile
   return (arts, ← mod.retrace presetup s)
 
+/--
+The question records of a service compile, as a local compile's (`Module.buildLean`): the SHA-256 of the contribution
+record it returned, which an importer's decision takes the record with, goes into `arts`; and a compile whose read
+record `reads` is known gets a store entry with the log `log` (`Module.recordEntry`). Used by the module's own service
+compile (`Module.buildRemote`) and by its promotion (`Module.promote`), whose outputs replace the module's.
+-/
+def Module.noteServiceRecords (mod : Module) (presetup : ModulePreSetup) (setup? : Option ModuleSetup)
+    (reads : ModuleReads) (log : Log) (arts : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
+  let contribSha? : Option Sha256 ←
+    if ← mod.qcontribFile.pathExists then some <$> sha256File mod.qcontribFile else pure none
+  if reads.known && contribSha?.isSome && (← mod.qtraceFile.pathExists) then
+    if let .ok spec ← mod.usageSpec presetup (← setup?.getDM (mkModuleSetup mod presetup)) then
+      let files ← Lake.Usage.outputParts.filterMapM fun part => do
+        let some file := mod.outputPartFile? part | return none
+        return if ← file.pathExists then some (part, file) else none
+      let qtimes? := if ← mod.qtimesFile.pathExists then some mod.qtimesFile else none
+      mod.recordEntry spec files log mod.qtraceFile mod.qcontribFile qtimes? reads.checks
+  return {arts with contribSha256? := contribSha?.map Sha256.hex}
+
 mutual
 
 /--
@@ -3352,7 +3390,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
   let promoted := presetup.withReads reads (← reads.trace? (← usageReadRoots))
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let (arts, depTrace) ← mod.finishRemoteArtifacts promoted s
-  let arts := arts.cacheIfKnown reads
+  let arts ← mod.noteServiceRecords promoted incompatibleSetup? reads oldLog (arts.cacheIfKnown reads)
   let arts ← if arts.untraced then pure arts else do
     writeBuildTrace mod.traceFile depTrace (toJson arts.descrs) oldLog
       (remote? := some record)
@@ -3629,18 +3667,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let presetup := presetup.withReads reads (← reads.trace? (← usageReadRoots))
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s
-  -- Its question records, as a local compile's (`Module.buildLean`): an importer's decision takes the contribution
-  -- record only with the SHA-256 recorded here, and a compile whose key covers its reads gets a store entry
-  let contribSha? : Option Sha256 ←
-    if ← mod.qcontribFile.pathExists then some <$> sha256File mod.qcontribFile else pure none
-  if reads.known && contribSha?.isSome && (← mod.qtraceFile.pathExists) then
-    if let .ok spec ← mod.usageSpec presetup (← setup?.getDM (mkModuleSetup mod presetup)) then
-      let files ← Lake.Usage.outputParts.filterMapM fun part => do
-        let some file := mod.outputPartFile? part | return none
-        return if ← file.pathExists then some (part, file) else none
-      let qtimes? := if ← mod.qtimesFile.pathExists then some mod.qtimesFile else none
-      mod.recordEntry spec files ((← getLog).takeFrom pos) mod.qtraceFile mod.qcontribFile qtimes? reads.checks
-  let arts := {arts with contribSha256? := contribSha?.map Sha256.hex}
+  let arts ← mod.noteServiceRecords presetup setup? reads ((← getLog).takeFrom pos) arts
   return {arts := arts.cacheIfKnown reads, record, outcome := run, depTrace}
 
 /--
@@ -3722,10 +3749,12 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     if let some arts ← restore then return some arts
   -- The decision runs before the request (`Module.decideModule`): a kept module sends none
   unless (← getNoBuild) do
-    if let .kept arts ← mod.decideModule presetup depTrace then
+    match ← mod.decideModule presetup depTrace with
+    | .kept arts =>
       line.outcome.set (.ofRecord "kept" none)
       recordRemoteKept
       return some arts
+    | .compile spec? => line.compileDecided.set (some spec?)
   -- `buildAction` fails before any request under `--no-build`.
   if (← getNoBuild) then
     line.outcome.set (.error "no-build")
@@ -4508,6 +4537,8 @@ where
   decideLocal (presetup : ModulePreSetup) (depTrace : BuildTrace) (line? : Option ModuleLine) :
       JobM DecideOutcome := do
     if (← getNoBuild) then return .compile none
+    if let some line := line? then
+      if let some spec? ← line.compileDecided.get then return .compile spec?
     let outcome ← mod.decideModule presetup depTrace
     if outcome matches .kept _ then ModuleLine.noteKept line? none
     return outcome

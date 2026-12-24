@@ -258,7 +258,7 @@ restarts of build-service actions after the service did not answer, Lean modules
 together (one job starting its action three times counts 2). Promotions and lost-input recovery
 within one attempt do not count as job restarts. A clean run prints `lake: retries: 0`. The retry
 line is separate from the `lake: remote:` line and adds no line between the report and that line.
-Read it from Lake's own output; -q omits the retry, remote and usage-cutoff lines, and a missing
+Read it from Lake's own output; -q omits the retry, remote and usage lines, and a missing
 retry line leaves the count unknown, not 0.
 
 The section \"Build-Service Mode\" of Lake's README (src/lake/README.md) states the rules: the
@@ -1278,7 +1278,7 @@ Translation is lossy. It does not preserve comments or formatting and
 non-declarative configuration will be discarded."
 
 def helpUsageHeader :=
-"Write the header records of Lean sources, for the usage cutoff's planner
+"Write the header records of Lean sources, for Buck's compile planner
 
 USAGE:
   lake usage-header <out-dir> <file>...
@@ -1292,7 +1292,7 @@ any record is written: a file that cannot be read or parsed is an error, and
 then nothing is written."
 
 def helpUsageConfig :=
-"Print the workspace's config record, for the usage cutoff's planner
+"Print the workspace's config record, for Buck's compile planner
 
 USAGE:
   lake usage-config [-K key=value]...
@@ -1307,7 +1307,7 @@ and compile arguments, as Lake computes them, with the SHA-256 digest of
 each file the load read."
 
 def helpUsageToolchain :=
-"Print the toolchain inventory, for the usage cutoff's planner
+"Print the toolchain inventory, for Buck's compile planner
 
 USAGE:
   lake usage-toolchain
@@ -1317,7 +1317,7 @@ Prints, as one line of JSON, the toolchain's Git hash and the module of each
 workspace."
 
 def helpUsageSetup :=
-"Plan the setups of one planning unit's modules, for the usage cutoff
+"Plan the setups of one planning unit's modules, for Buck's compile planner
 
 USAGE:
   lake usage-setup <config> <inventory> <manifest> <headers> <summaries>
@@ -1336,7 +1336,7 @@ line, only those modules are planned. A unit that cannot be planned is an
 error, and nothing is written."
 
 def helpUsageSetupFile :=
-"Write one module's compile setup from its plan, for the usage cutoff
+"Write one module's compile setup from its plan, for Buck's compile planner
 
 USAGE:
   lake usage-setup-file <plan> <bindings> <out>

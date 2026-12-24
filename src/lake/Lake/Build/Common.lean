@@ -595,8 +595,8 @@ public def buildFileUnlessUpToDate'
 
 /--
 Sets the access rights of `file` to `rights` unless its permission bits already are those: a `chmod`, even to the same
-bits, changes the file's status-change time, and with it the stamp under which the usage cutoff's digest log keeps the
-file's records (`Lean.ModuleUsage.fileDigestStamped`).
+bits, changes the file's status-change time, which the stamps of a compile's read record and of the outputs stamp
+compare, so a needless one makes Lake hash the file again (`ReadVerdict.restat`).
 -/
 def setAccessRightsIfChanged (file : FilePath) (rights : IO.FileRight) : IO Unit := do
   if (← Lean.ModuleUsage.fileMode file) != some rights.flags then

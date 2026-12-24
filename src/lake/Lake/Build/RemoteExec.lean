@@ -132,8 +132,7 @@ public inductive SessionDecision
   /-- The service answered with a different Lean githash. Only `local` may fall back. -/
   | toolchainMismatch (message : String)
   /-- The service must not be used, whatever the fallback: the client cannot run, the daemon refuses
-  the protocol, it did not verify that its toolchain runs this Lake's Lean, or a later connection's
-  client does not read the `path` of an inline source that this process's requests carry (`admitHello`). -/
+  the protocol, or it did not verify that its toolchain runs this Lake's Lean (`admitHello`). -/
   | refused (message : String)
 
 /-- This process's decision: `none` until the first `hello`. -/
@@ -848,7 +847,7 @@ public def recordRemoteModule (cached : Bool) : JobM Unit := do
 public def recordRemoteLocal : JobM Unit := do
   (← getRemoteStats).modify (·.addLeanLocal)
 
-/-- Records one Lean module that the usage cutoff kept (`kept` line). -/
+/-- Records one Lean module that the decision kept (`kept` line). -/
 public def recordRemoteKept : JobM Unit := do
   (← getRemoteStats).modify (·.addKept)
 
