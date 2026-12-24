@@ -326,7 +326,6 @@ public def identityJson (c : CompileSpec) : Json :=
     ("source", Lean.toJson c.source),
     ("source_name", Lean.toJson c.sourceName),
     ("compilerDigest", Lean.toJson c.compilerDigest),
-    ("coreContribDigest", Lean.toJson c.coreContribDigest),
     ("runtimeDigest", optJson c.runtimeDigest),
     ("is_module", Lean.toJson c.isModule),
     ("prelude", Lean.toJson c.isPrelude),
