@@ -483,8 +483,8 @@ row_N16() (
 # root. `lake build Nat0:shared` links it here with LEAN_CC, a script that logs its arguments and runs the service's C
 # compiler with the toolchain's library directory: no request is `LinkSharedLibrary`, the link writes no line, and the
 # end-of-build line counts the objects and module libraries only. Nat0's modules compile on the service. Then `lake
-# build Use2`, whose compile loads that library, sends no request: Use2 fails with the code `request`, and the
-# message names the library's file
+# build Use2`: no compile loads a library's whole shared library (D22), so Use2's compile loads Nat0's module library,
+# which is below the build directory: Use2 compiles on the service, and its request names no file of that library
 row_N17() (
   local lines='Nat0.Tac:c.o.export=executed Nat0.Tac:dynlib=executed Nat0.Use:c.o.export=executed'
   lines="$lines Nat0.Use:dynlib=executed Nat0:c.o.export=executed"
@@ -499,7 +499,7 @@ row_N17() (
   export LEAN_CC="$NW/N17.bin/cc"
   lake_out build Nat0:shared
   cp produced.out "$NW/N17.out"
-  test_cmd_eq "${NATIVES% LinkSharedLibrary:native/Nat0:shared}" natives
+  test_cmd_eq "${NATIVES% LinkShared:Nat0:dynlib LinkSharedLibrary:native/Nat0:shared}" natives
   test_cmd_eq "$lines" native_lines "$NW/N17.jsonl"
   check_lines "$NW/N17.jsonl" --modules Nat0,Nat0.Tac,Nat0.Use \
     --expect 'Nat0|Nat0.Tac|Nat0.Use:kind=lean,result=executed'
@@ -507,15 +507,17 @@ row_N17() (
   test_exp -f .lake/lib/libnative_Nat0.so
   match_text "-shared -o $PWD/.lake/build/../lib/libnative_Nat0.so " "$NW/N17.cc.log"
   logs N17-use
-  test_err "$PWD/.lake/build/../lib/libnative_Nat0.so has no path in the action's input root" build Use2
-  test_cmd_eq 0 count_method run
-  check_lines "$NW/N17-use.jsonl" --modules "$MODS" --expect 'Use2:kind=lean,result=error,code=request' \
+  test_run build Use2
+  test_cmd_eq "" run_rels Use2 libnative_Nat0.so
+  test_cmd by_service_digest Use2 Nat0:dynlib
+  check_lines "$NW/N17-use.jsonl" --modules "$MODS" --expect 'Use2:kind=lean,result=executed' \
     --expect 'Nat0|Nat0.Tac|Nat0.Use:kind=lean,result=local-cache,action=digest'
 )
 
-# N18: with `nativeLibDir = "./lib"`, the name of Nat0's library in the input root has no `.` component: the
-# `LinkSharedLibrary` request's output and Use2's input for that file are the same name. Use2's request takes the file
-# by the digest of the service's output, and the file holds the fake's bytes
+# N18: with `nativeLibDir = "./lib"`, the name of Nat0's library in the input root has no `.` component, which the
+# `LinkSharedLibrary` request's output has. No compile loads a library's whole shared library (D22): Use2's request
+# takes Nat0's module library by the digest of the service's output and names no file of Nat0's library, and that
+# library's file holds the fake's bytes
 row_N18() (
   local rel=native/native.0/lib/libnative_Nat0.so
   enter N18 native; logs N18
@@ -523,15 +525,15 @@ row_N18() (
   test_run build Use2 Nat0:shared
   test_cmd_eq "$NATIVES" natives
   test_cmd_eq "$rel" run_rels native/Nat0:shared libnative_Nat0.so
-  test_cmd_eq "$rel" run_rels Use2 libnative_Nat0.so
-  test_cmd by_service_digest Use2 native/Nat0:shared
+  test_cmd_eq "" run_rels Use2 libnative_Nat0.so
+  test_cmd by_service_digest Use2 Nat0:dynlib
   test_cmd fake_bytes .lake/build/lib/libnative_Nat0.so
 )
 
 # N19: with `nativeLibDir` and `leanLibDir` both `../lib`, Nat0's library is below the `leanLibDir`, which Lake names
-# as a whole, so it has a path in the input root: the `LinkSharedLibrary` request runs on the service, its output and
-# Use2's input for that file are the same name, Use2's request takes the file by the digest of the service's output,
-# and the file holds the fake's bytes
+# as a whole, so it has a path in the input root: the `LinkSharedLibrary` request runs on the service with that name as
+# its output. Use2's request takes Nat0's module library by the digest of the service's output and names no file of
+# Nat0's library (D22), and that library's file holds the fake's bytes
 row_N19() (
   local rel=lib/native.0/libnative_Nat0.so
   enter N19 native; logs N19
@@ -539,8 +541,8 @@ row_N19() (
   test_run build Use2 Nat0:shared
   test_cmd_eq "$NATIVES" natives
   test_cmd_eq "$rel" run_rels native/Nat0:shared libnative_Nat0.so
-  test_cmd_eq "$rel" run_rels Use2 libnative_Nat0.so
-  test_cmd by_service_digest Use2 native/Nat0:shared
+  test_cmd_eq "" run_rels Use2 libnative_Nat0.so
+  test_cmd by_service_digest Use2 Nat0:dynlib
   FAKE_BYTES_LIB=.lake/lib test_cmd fake_bytes .lake/lib/libnative_Nat0.so
 )
 

@@ -366,10 +366,12 @@ row_D10() (
 )
 
 # D11: the fallback builds the tree, then a change of Rx.A that Rx.B does not use keeps Rx.B (the decision). Then Rx.C
-# changed and built through the service: each module goes to the service in its own job, Rx.A first, and each importer
-# takes the service's outputs. The build leaves the tree up to date: `--no-build` builds nothing, each line has the
-# service's record, and the next build sends no request. The second part checks Lake's routing, so the decision is off
-# for it (`ctl/cutoff`, C4): with it on, Rx, which does not use Rx.C's new definition, is kept and sends no request
+# changed and built through the service: Rx.A first, then each module goes to the service in its own job, and each
+# importer takes the service's outputs. Rx.A and Rx.M, which replay with no service record, are promoted when the
+# requests of Rx.B and Rx take them, so their lines are `local-cache` with no record, as in D10. The build leaves the
+# tree up to date: `--no-build` builds nothing, each line has the service's record, and the next build sends no request.
+# The second part checks Lake's routing, so the decision is off for it (`ctl/cutoff`, C4): with it on, Rx, which does
+# not use Rx.C's new definition, is kept and sends no request
 row_D11() (
   enter D11; logs D11-local
   FAKE_UNREACHABLE=1 test_run build Rx
@@ -381,7 +383,10 @@ row_D11() (
   printf '\ndef c2 := c + 1\n' >> Rx/C.lean
   test_run build Rx
   test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B LeanModule:Rx.C" run_seq Rx.A Rx.B Rx.C
-  check_lines "$DW/D11.jsonl" --modules "$RX_MODS" --expect '*:result=executed,action=digest,outputs=digests,exitCode=0'
+  test_cmd_eq "LeanModule:Rx.M LeanModule:Rx" run_seq Rx.M Rx
+  check_lines "$DW/D11.jsonl" --modules "$RX_MODS" \
+    --expect 'Rx.A|Rx.M:result=local-cache,action=null,outputs=null,code=null' \
+    --expect 'Rx.B|Rx.C|Rx:result=executed,action=digest,outputs=digests,exitCode=0'
   logs D11-no-build
   test_run build --no-build Rx
   test_cmd_eq 0 count_method run
