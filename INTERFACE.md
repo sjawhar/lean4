@@ -1,9 +1,16 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 30, 2026-12-24.
+Revision 31, 2026-12-24.
 
 Changes:
 
+- Revision 31 (SpeedLead's deep gate on 4802c118, F5): Revision 30's log exception, and Revision 27's exception of
+  outputs already seen to differ, rested on "no import of it changed": false, since a precompiled library's shared
+  library carries an edit to importers outside the import cone. A round now excepts an out-of-cone difference only
+  when it is not the edit's: a seen-to-differ output whose round value a build of the original sources gave it, or a
+  kind that differs between the round's compile and a compile again on its own sources, recorded as a difference
+  between two builds of the same sources with the module (step 7). The round cap's reason names every proposal an
+  earlier pass verified and none has decided since (step 13).
 - Revision 30 (SpeedLead's deep gate on 87f55b58): a round's repeat makes invalid every proposal of the run whose
   cone holds what differs, those still queued too, which leave the queue; the group falls back to `invalid` only when
   the exits differ or nothing is newly invalid, and then in the replacements' phase only its replacements (step 7).
@@ -660,13 +667,19 @@ verified (exit 2, naming the module, before anything is written).
    removals. The rest of the group is tried again. A verified proposal so made invalid ends the pass, as the restored
    build's does (step 10): the others verified with it go back to the rounds without it, a new pass. Each output and
    file that differed is recorded as seen to differ between two builds of the same sources. Otherwise the first build
-   is compared with the baseline (step 4, the round's edited modules masked), but for two kinds of difference of a
-   module outside the round's cone (no edited source in its closure): an output already seen to differ between two
-   builds of the same sources, and a message log that is the module's only difference (`log`; its other outputs the
-   same, as when Lake compiles it again for an input outside its imports and its messages are not the same from one
-   compile to the next). Neither says anything of the round's edits: no import of the module changed, and no module
-   reads its messages. The round records them as `excepted`. Inside the cone a log difference is blamed as any other,
-   and outside it any other kind (an `.olean`, a `trace` that does not parse) is not excepted.
+   is compared with the baseline (step 4, the round's edited modules masked). A module outside the round's cone (no
+   edited source in its closure by imports) is not out of the edit's reach: Lake puts a precompiled library's whole
+   shared library in the trace of each importer of any of its modules, so an edit relinks it, and such a module
+   compiles again and can see the edit (the library's digest, a source it reads). So a difference of a module outside
+   the cone is excepted (`excepted`) only when it is not the edit's: an output already seen to differ between two
+   builds of the same sources whose value in the round is one that a build of the original sources (the baseline's,
+   a restored build) gave it; or, of a module whose differences from the baseline are only its message log (`log`;
+   its other outputs the same) or outputs already seen to differ, a kind that differs between the round's compile
+   and a compile again on the round's sources (its outputs deleted, `lake build +M`): that kind is not a function of
+   the sources, and is recorded as a difference between two builds of the same sources (`when` `round <n>`, with the
+   module), which makes each proposal whose cone holds the module `invalid` (those still queued leave the queue).
+   Every other difference, a kind the two compiles agree on among them, is the round's: compared as any difference
+   (step 8), as is every difference inside the cone.
 8. The verdict of a round. A round passes when its build exits 0 and nothing differs: its group joins the verified
    candidates. Otherwise, of the modules of the build graph that differ, those none of whose closure differs are
    blamed on the group: such a module, when it is a candidate of the group, drops its own proposal; else every
@@ -979,8 +992,8 @@ at the end; before it, the record of step 16.
   first build), `differ` (each module that differs from the baseline, its kinds that differ, `missing` for an `.olean`
   the build did not write, and the candidates it blamed; or each other file, by `path`, and the candidates it blamed),
   `excepted` (each module outside the round's cone, `name`, with the kinds of its outputs that differ from the baseline
-  but were seen to differ between two builds of the same sources before, `outputs`: not compared, step 7), `dropped`,
-  `split` (whether the group was split in halves), and `ms` (as the baseline's).
+  and differed between the round's compile and a compile again on its sources, `outputs`: not compared, step 7),
+  `dropped`, `split` (whether the group was split in halves), and `ms` (as the baseline's).
 - `rows[]`: one per row of the report, in its order: `remove` and `replace` are each `verified`, `dropped`, `invalid`,
   `unverified` or `none` (no such proposal); `reason` gives the first reason, or `null`; `patch` is `null` unless a
   proposal of the row is verified, and then gives the file (relative to `source.dir`), the digests of its source before

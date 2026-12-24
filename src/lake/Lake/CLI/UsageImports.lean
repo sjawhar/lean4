@@ -1996,8 +1996,8 @@ structure Round where
   differ : Array (Name × Array String × Array Name) := #[]
   /-- Each other file that differs from the baseline, and the proposals it blamed. -/
   differFiles : Array (String × Array Name) := #[]
-  /-- Each module outside the round's cone whose outputs that differ from the baseline were all seen to differ between
-  two builds of the same sources before, or the part of them that was: not compared. -/
+  /-- Each module outside the round's cone with the kinds of its outputs that differ from the baseline and differed
+  between the round's compile of it and a compile again on the round's sources (step 7): not compared. -/
   excepted : Array (Name × Array String) := #[]
   dropped : Array Name := #[]
   /-- Whether nothing named a candidate for what differs, so the group was split in halves. -/
@@ -3259,17 +3259,18 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     ("manifest", fileJson manifestPath.toString (fileDigestOf manifestBytes)),
     ("report", fileJson reportPath.toString (fileDigestOf reportBytes)),
     ("files", .arr <| (inputFiles.qsort (·.1 < ·.1)).map fun (p, d) => fileJson p d)]
-  -- One build of `specs`, the cone's modules deleted first, with `buildEnv`, under `containScript`: a build that leaves
-  -- a process running is refused, as that process could change the workspace after `verify` reads it
+  -- One build of `targets`, the modules of `clear` deleted first, with `buildEnv`, under `containScript`: a build that
+  -- leaves a process running is refused, as that process could change the workspace after `verify` reads it. `build`
+  -- is of `specs`, the cone's modules deleted first
   let leftFile := tmp / "left.txt"
-  let build : IO UInt32 := do
-    for m in cone do
+  let buildOf (clear : Array Module) (targets : Array String) : IO UInt32 := do
+    for m in clear do
       removeFileIfExists m.traceFile
       m.clearOutputArtifacts
       m.clearOutputHashes
     if ← envDir.isDir then IO.FS.removeDirAll envDir
     removeFileIfExists leftFile
-    let args := #["-c", containScript, leftFile.toString, lake.toString, "build"] ++ specs
+    let args := #["-c", containScript, leftFile.toString, lake.toString, "build"] ++ targets
     let spawn := IO.Process.spawn { cmd := "python3", args := args, cwd := some ws.root.dir, env := buildEnv }
     let child ← match ← spawn.toBaseIO with
       | .ok c => pure c
@@ -3289,6 +3290,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         `verify` reads it (they were killed): \
         {", ".intercalate ((left.trimAscii.copy.splitOn "\n").map (·.trimAscii.copy))}"
     return rc
+  let build : IO UInt32 := buildOf cone specs
   -- The sources with the plain removals of `plain` and, on top of them, the replacements of `repl`, each read back:
   -- what is certified is what the file holds, not what was written to it
   let readBack (expected : Std.HashMap Name ByteArray) (when : String) : IO Unit := do
@@ -3410,6 +3412,11 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   let mut nondet : Array Json := #[]
   let mut nondetOutputs : Std.HashSet (Name × String) := {}
   let mut nondetFiles : Std.HashSet String := {}
+  -- Of each module output seen to differ between two builds of the original sources (the baseline's, a restored
+  -- build), every digest those builds gave it, by its path: a round's value among them is not the round's edit's
+  let mut origDigests : Std.HashMap String (Array String) := {}
+  let kindPath (m : Name) (k : String) : Option String :=
+    (((owners.byModule[m]?).getD #[]).find? (·.1 == k)).map (·.2.1)
   let mut detBuild : UInt32 := 0
   let mut baseJson := Json.null
   let mut plantSeen : Option (Array String) := none
@@ -3477,7 +3484,12 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     for (m, ks) in d0.modules do
       nondet := nondet.push <| Json.mkObj
         [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str "baseline")]
-      for k in ks do nondetOutputs := nondetOutputs.insert (m, k)
+      for k in ks do
+        nondetOutputs := nondetOutputs.insert (m, k)
+        if let some p := kindPath m k then
+          for dg in #[base.digests[p]?, base2.digests[p]?].filterMap id do
+            unless ((origDigests[p]?).getD #[]).contains dg do
+              origDigests := origDigests.insert p (((origDigests[p]?).getD #[]).push dg)
       let reason := s!"the outputs of {m} differ between two builds of the same sources \
         ({", ".intercalate ks.toList})"
       plainState := markAll plainState (holding m editedAll) "invalid" reason
@@ -3628,15 +3640,63 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
             break
           continue
         let dAll ← diffSnapshots base snap owners root editedNow ignore sameHeader
-        -- Of a module no edited source reaches (outside the round's cone), an output already seen to differ between two
-        -- builds of the same sources, or a message log that is its only difference (`log`, step 4: its other outputs
-        -- the same, as when Lake compiles it again for an input outside the imports and its messages are not the same
-        -- from one compile to the next), says nothing of the round's edits: no import of it changed, and no module
-        -- reads its messages. It is excepted, and recorded so
-        let logOnly : Std.HashSet Name := dAll.modules.foldl (init := {}) fun s (m, ks) =>
-          if !coneNow.contains m && ks.all (· == "log") then s.insert m else s
+        -- A module outside the round's cone (no edited source in its closure by imports) is not out of the edit's
+        -- reach: Lake puts a precompiled library's whole shared library in the trace of each importer of any of its
+        -- modules (`Module.fetchImportLibs`), so an edit relinks it, and such a module compiles again and can see the
+        -- edit (the library's digest, a source it reads). So a difference of such a module is excepted only when it is
+        -- not the edit's: an output seen to differ between two builds of the same sources whose value in the round is
+        -- one that a build of the original sources gave it (`origDigests`); or, of a module whose differences are only
+        -- its message log or such outputs, a kind that differs between the round's compile and a compile again on the
+        -- round's sources, which is recorded as a difference between two builds of the same sources (`when` `round
+        -- <n>`, with its module, for the guard and the later rounds) and makes each proposal whose cone holds the
+        -- module invalid. Every other difference, a kind the two compiles agree on among them, is the round's
+        let fromOriginal (m : Name) (k : String) : Bool := nondetOutputs.contains (m, k) &&
+          match kindPath m k with
+          | some p => match snap.digests[p]? with
+            | some dg => ((origDigests[p]?).getD #[]).contains dg
+            | none => false
+          | none => false
+        let outsideAgain := dAll.modules.filterMap fun (m, ks) =>
+          if coneNow.contains m || !ks.all (fun k => k == "log" || nondetOutputs.contains (m, k)) then none
+          else
+            let rest := ks.filter (!fromOriginal m ·)
+            if rest.isEmpty then none else some (m, rest)
+        let mut noise : Std.HashMap Name (Array String) := {}
+        if rc == 0 && !outsideAgain.isEmpty then
+          let againMods := mods.filter fun m => outsideAgain.any (·.1 == m.name)
+          mon.stage s!"round {n} compile again"
+          let (rcA, btA) ← timed (buildOf againMods (againMods.map fun m => s!"+{m.name}"))
+          checkEnv baseEnvs s!"round {n}'s compile again"
+          progress s!"round {n}: {againMods.size} modules outside its cone compiled again on its sources in {btA} ms, \
+            exit {rcA}"
+          if rcA == 0 then
+            for (m, ks) in outsideAgain do
+              let files := (owners.byModule[m]?).getD #[]
+              let mut ns : Array String := #[]
+              for k in ks do
+                if let some (_, p, _) := files.find? (·.1 == k) then
+                  let f : FilePath := ⟨p⟩
+                  let now : Option String ← if ← f.pathExists then
+                      pure (some (← snapDigest f (owned := owners.traces.contains p)).1)
+                    else pure none
+                  if now != snap.digests[p]? then ns := ns.push k
+              unless ns.isEmpty do noise := noise.insert m ns
+        for (m, ks) in noise do
+          let fresh := ks.filter fun k => !nondetOutputs.contains (m, k)
+          unless fresh.isEmpty do
+            nondet := nondet.push <| Json.mkObj
+              [("name", nameJson m), ("outputs", .arr (fresh.map .str)), ("when", .str s!"round {n}")]
+          for k in ks do nondetOutputs := nondetOutputs.insert (m, k)
+          let reason := s!"round {n}: the outputs of {m} differ between two builds of the same sources \
+            ({", ".intercalate ks.toList})"
+          for r in holding m editedAll do
+            plainState := markAll plainState #[r] "invalid" reason
+            replState := markAll replState #[r] "invalid" reason
+        unless noise.isEmpty do
+          let decided (r : Name) : Bool := if kind == "removals" then plainState.contains r else replState.contains r
+          queue := (queue.map (·.filter (!decided ·))).filter (!·.isEmpty)
         let (excepted, kept) := dAll.splitSeen (!coneNow.contains ·) fun m k =>
-          nondetOutputs.contains (m, k) || logOnly.contains m
+          fromOriginal m k || ((noise[m]?).getD #[]).contains k
         let d := { dAll with modules := kept }
         let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m =>
           let o := outputsIn snap owners m.name
@@ -3721,6 +3781,13 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         -- `.olean` that differs now
         let (_, newMods) := d3.splitSeen (fun _ => true) fun m k => nondetOutputs.contains (m, k)
         let newFiles := d3.files.filter (!nondetFiles.contains ·)
+        -- Every module output that differs here was given by two builds of the original sources
+        for (m, ks) in d3.modules do
+          for k in ks do
+            if let some p := kindPath m k then
+              for dg in #[base.digests[p]?, snap3.digests[p]?].filterMap id do
+                unless ((origDigests[p]?).getD #[]).contains dg do
+                  origDigests := origDigests.insert p (((origDigests[p]?).getD #[]).push dg)
         for (m, ks) in newMods do
           nondet := nondet.push <| Json.mkObj
             [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str tag)]
@@ -3784,8 +3851,11 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         {pass + 1} tries the {again.size} other plain removals again without them, and then the replacements"
       pass := pass + 1
       kind := "removals"
-      carried := again.foldl (·.insert ·) {}
-      carriedRepl := (replAcc.filter (!replState.contains ·)).foldl (·.insert ·) {}
+      -- Every proposal an earlier pass verified and none has decided since, accumulated over the passes
+      carried := (again.foldl (·.insert ·) carried).toArray.foldl (init := {}) fun s r =>
+        if plainState.contains r then s else s.insert r
+      carriedRepl := (replAcc.foldl (·.insert ·) carriedRepl).toArray.foldl (init := {}) fun s r =>
+        if replState.contains r then s else s.insert r
       queue := (if again.isEmpty then #[] else #[again]) ++ pending
     -- Every file read once more: one that changed since the last snapshot was changed by no build `verify` ran, and
     -- nothing read before can be trusted. The test hook runs its command just before, as such a writer could
