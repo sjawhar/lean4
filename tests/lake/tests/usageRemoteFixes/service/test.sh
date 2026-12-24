@@ -125,9 +125,32 @@ case_unadmitted() (
     test_cmd_eq '' run_targets "$label"
   done
 )
+# A module whose service route falls back to this machine is decided once: the fallback's local build compiles on the
+# decision made before the request (`ModuleLine.compileDecided`), so each module writes one decision record; deciding
+# again in the fallback wrote a second.
+case_fallback_once() (
+  local tree="$W/fallback" mod n
+  make_pkg "$tree"
+  write_a "$tree"
+  printf 'import T.A\n/-! An importer of `A`. -/\ndef p : Nat := a + 1\n' > "$tree/T/P.lean"
+  touch "$W/fallback.down"
+  FAKE_DOWN_FILE="$W/fallback.down" LAKE_REMOTE_EXEC_FALLBACK=local LAKE_CACHE_DIR="$W/fallback.cache" \
+    remote_build fallback "$tree" T.P
+  test_cmd_eq $'local T.A\nlocal T.P' remote_results fallback
+  for mod in T.A T.P; do
+    n=$("$PYTHON" - "$(decisions fallback)" "$mod" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+print(sum(1 for r in rows if r.get("record") == "decision" and r.get("module") == sys.argv[2]))
+PY
+)
+    echo "decision records of $mod after the fallback: $n"
+    test_exp "$n" = 1
+  done
+)
 
 # The cases named by `USAGE_REMOTE_FIXES_CASES` (separated by commas), else all of them; each runs alone
-cases=${USAGE_REMOTE_FIXES_CASES:-case_promoted,case_precompiled,case_unadmitted}
+cases=${USAGE_REMOTE_FIXES_CASES:-case_promoted,case_precompiled,case_unadmitted,case_fallback_once}
 for c in ${cases//,/ }; do
   echo "# ${c#case_}"
   "$c"
