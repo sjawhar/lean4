@@ -1667,22 +1667,30 @@ def Module.verifiedLocalLtar? (mod : Module) : JobM (Option Artifact) := do
   clearFileHash mod.ltarFile
   return none
 
+/-- The parts of `Lake.Usage.outputParts` that a module's build makes (`Module.computeArtifacts`), and so the parts a keep
+must restore. -/
+def computedParts (isModule skipIR : Bool) : Array String :=
+  #["olean", "ilean"] ++ (if isModule then #["olean.server", "olean.private"] else #[]) ++
+    (if isModule && !skipIR then #["ir.sig", "ir"] else #[]) ++ (if isModule && skipIR then #[] else #["c"]) ++
+    (if Lean.Internal.hasLLVMBackend () then #["bc"] else #[])
+
 def Module.computeArtifacts
   (mod : Module) (isModule : Bool) (skipIR : Bool) (oleanHash? : Option Hash := none)
   (oleanObj? : Option FileObj := none)
-: FetchM ModuleOutputArtifacts :=
+: FetchM ModuleOutputArtifacts := do
+  let parts := computedParts isModule skipIR
   return {
     isModule
     olean := ← match oleanHash? with
       | some hash => computeArtifactOfHash mod.oleanFile hash "olean" oleanObj?
       | none => compute mod.oleanFile "olean"
-    oleanServer? := ← computeIf isModule mod.oleanServerFile "olean.server"
-    oleanPrivate? := ← computeIf isModule mod.oleanPrivateFile "olean.private"
+    oleanServer? := ← computeIf (parts.contains "olean.server") mod.oleanServerFile "olean.server"
+    oleanPrivate? := ← computeIf (parts.contains "olean.private") mod.oleanPrivateFile "olean.private"
     ilean := ← compute mod.ileanFile "ilean"
-    irSig? := ← computeIf (isModule && !skipIR) mod.irSigFile "ir.sig"
-    ir? := ← computeIf (isModule && !skipIR) mod.irFile "ir"
-    c? := ← computeIf (!(isModule && skipIR)) mod.cFile "c"
-    bc? := ← computeIf (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
+    irSig? := ← computeIf (parts.contains "ir.sig") mod.irSigFile "ir.sig"
+    ir? := ← computeIf (parts.contains "ir") mod.irFile "ir"
+    c? := ← computeIf (parts.contains "c") mod.cFile "c"
+    bc? := ← computeIf (parts.contains "bc") mod.bcFile "bc"
     ltar? := ← mod.verifiedLocalLtar?
     reads? := ← computeIf (← mod.readsFile.pathExists) mod.readsFile "reads.json"
   }
@@ -2772,12 +2780,6 @@ def Module.outputPartFile? (mod : Module) : String → Option FilePath
   | "c" => some mod.cFile
   | "bc" => some mod.bcFile
   | _ => none
-
-/-- The parts of `Lake.Usage.outputParts` that `Module.computeArtifacts` computes for a module, as it decides them. -/
-def computedParts (isModule skipIR : Bool) : Array String :=
-  #["olean", "ilean"] ++ (if isModule then #["olean.server", "olean.private"] else #[]) ++
-    (if isModule && !skipIR then #["ir.sig", "ir"] else #[]) ++ (if isModule && skipIR then #[] else #["c"]) ++
-    (if Lean.Internal.hasLLVMBackend () then #["bc"] else #[])
 
 /--
 Keeps the outputs of the entry `name` (`Lake.Usage.Verdict.keep`): under the module's publication lock, as a compile

@@ -6,6 +6,7 @@ module
 
 prelude
 public import Lake.Build.Usage.Manifest
+public import Lake.Build.Usage.Gc
 public import Lake.Build.Usage.SelfCheck
 public import Lake.CLI.Usage
 import Lake.Build.Actions
@@ -18,12 +19,12 @@ import Init.Data.Array.QSort.Basic
 /-!
 # The store's commands (`lake cache usage-*`)
 
-`usage-entries`, `usage-record`, `usage-fetch` and `usage-manifest` read and write the store (C4) for the programs
-that do not build with Lake: Buck's gate takes each module's candidate from a build's manifest
-(`usage-entries --manifest`), and main's post-merge job records each compile and uploads the build's manifest. Each
-one's `--store` names the store, a `usage/v1` directory or a shared store's URL; without it, the workspace's local store
-read through to the shared one (`StoreSelection.withStore`). Every command that lists what it read prints `UNKNOWN`,
-and exits 2, when it could not read it.
+`usage-entries`, `usage-record`, `usage-fetch`, `usage-manifest` and `usage-gc` read and write the store (C4) for the
+programs that do not build with Lake: Buck's gate takes each module's candidate from a build's manifest
+(`usage-entries --manifest`), main's post-merge job records each compile and uploads the build's manifest, and a daily
+workflow collects what nothing references. Each one's `--store` names the store, a `usage/v1` directory or a shared
+store's URL; without it, the workspace's local store read through to the shared one (`StoreSelection.withStore`).
+Every command that lists what it read prints `UNKNOWN`, and exits 2, when it could not read it.
 -/
 
 open Lean Lean.ModuleUsage System
@@ -46,12 +47,26 @@ public structure StoreCliArgs where
   builder? : Option String := none
   /-- `--manifest`: the commit whose manifest `usage-entries` reads. -/
   manifest? : Option String := none
+  /-- `--unreferenced-for`: how long a blob nothing references stays (`usage-gc`), as `<n>d`, `<n>h`, `<n>m` or
+  `<n>s`. -/
+  unreferencedFor? : Option String := none
+  /-- `--now`: the time a collection takes as now, in seconds since the epoch (`usage-gc`). -/
+  now? : Option String := none
+  /-- `--local`: collect the local store (`usage-gc`). -/
+  localStore : Bool := false
+  /-- `--hold`: a file a collection waits for between its reads and its changes (`usage-gc`). -/
+  hold? : Option String := none
   deriving Inhabited
 
 /-- The value `v?` of the option `opt`; an error naming the command `cmd` if it is missing. -/
 def need (cmd opt : String) (v? : Option α) : IO α := do
   let some v := v? | throw <| IO.userError s!"{cmd}: missing option {opt}"
   return v
+
+/-- The error of a command that needs a shared store and has none. -/
+def noSharedStore (cmd : String) : String :=
+  s!"{cmd}: no shared store: give `--store URL`, or set `LAKE_REMOTE_CACHE` and `LAKE_CACHE_TOKEN_CMD` to an `s3` cache \
+    service with a `usageEndpoint` (`lake cache help services`)"
 
 /-- A commit or a builder as one component of a store path (`isPathComponent`), else an error naming `opt`. -/
 def pathComponent (cmd opt value : String) : IO String := do
@@ -280,11 +295,11 @@ def recordDir (store : Store) (spec : CompileSpec) (dir scratch : FilePath) (wri
     parts }}
 
 /--
-Records `r` in `store`: in its shared backend when it has one (`SharedStore.record`), else in its local backend (a
-`--store DIR`).
+Records `r` in `store`: in its shared backend when it has one (`SharedStore.record`, which refreshes the blobs of
+`marked` it reuses), else in its local backend (a `--store DIR`).
 -/
-def storeRecorded (store : Store) (r : Recorded) : IO (Except String EntryName) := do
-  if let some sh := store.shared? then return ← sh.record r.entry r.blobs
+def storeRecorded (store : Store) (r : Recorded) (marked : Std.HashSet String) : IO (Except String EntryName) := do
+  if let some sh := store.shared? then return ← sh.record r.entry r.blobs marked
   for (_, f) in r.blobs do discard <| store.putFile f
   return .ok (← store.write r.entry)
 
@@ -347,8 +362,12 @@ public def recordCli (sel : StoreSelection) (args : CliArgs) (sargs : StoreCliAr
   let commit? ← sargs.commit?.mapM (pathComponent cmd "--commit")
   sel.withStore args.store? fun store => do
     if store.shared?.isNone && (args.store?.isNone || !args.entries.isEmpty) then
-      throw <| IO.userError s!"{cmd}: no shared store to record in (`--store URL`, or `LAKE_REMOTE_CACHE` with \
-        `LAKE_CACHE_TOKEN_CMD`)"
+      throw <| IO.userError (noSharedStore cmd)
+    let marked ← match store.shared? with
+      | some sh => match ← sh.marked with
+        | .ok m => pure m
+        | .error e => throw <| IO.userError s!"{cmd}: the blobs a collection marked: {e}"
+      | none => pure {}
     if !args.entries.isEmpty then
       -- the workspace's local store, without the shared backend: an entry recorded here is one this machine wrote
       let source ← Store.ofDir store.root store.workspace
@@ -360,7 +379,7 @@ public def recordCli (sel : StoreSelection) (args : CliArgs) (sargs : StoreCliAr
           IO.eprintln s!"usage-record: entry {name}: {e}; not recorded"
           failed := failed + 1
         | .ok r =>
-          match ← storeRecorded store r with
+          match ← storeRecorded store r marked with
           | .ok n => printRecorded json true n r
           | .error e =>
             IO.eprintln s!"usage-record: entry {name}: {e}"
@@ -384,7 +403,7 @@ public def recordCli (sel : StoreSelection) (args : CliArgs) (sargs : StoreCliAr
           IO.eprintln s!"usage-record: {spec.module}: {e}; not recorded"
           failed := failed + 1
         | .ok r =>
-          match ← storeRecorded store r with
+          match ← storeRecorded store r marked with
           | .ok n => printRecorded json sargs.batch?.isSome n r
           | .error e =>
             IO.eprintln s!"usage-record: {spec.module}: {e}"
@@ -450,12 +469,20 @@ public def manifestCli (sel : StoreSelection) (args : CliArgs) (sargs : StoreCli
   let path := manifestPath commit builder
   sel.withStore args.store? fun store => do
     let some sh := store.shared? | do
-      if args.store?.isNone then
-        throw <| IO.userError s!"{cmd}: no shared store (`--store URL`, or `LAKE_REMOTE_CACHE`)"
+      if args.store?.isNone then throw <| IO.userError (noSharedStore cmd)
       createParentDirs (store.root / path)
       writeBinFileReplacing (store.root / path) m.bytes
       IO.println s!"usage-manifest: {path} ({m.modules.size} modules, {withEntry} with an entry) in {store.root}"
       return 0
+    -- each blob the manifest names that a collection marked is refreshed before the manifest names it, as a writer
+    -- refreshes each blob it reuses (`SharedStore.refresh`); one a collection deleted already stays named: its readers
+    -- find it missing and compile
+    let marked ← match ← sh.marked with
+      | .ok m => pure m
+      | .error e => throw <| IO.userError s!"{cmd}: the blobs a collection marked: {e}"
+    for (_, row) in m.rows do
+      for h in row.blobs do
+        if let .error e ← sh.refresh #[h] marked then IO.eprintln s!"usage-manifest: {e}"
     match ← sh.putObject path m.bytes with
     | .ok true =>
       IO.println s!"usage-manifest: {path} ({m.modules.size} modules, {withEntry} with an entry) in {sh.root}"
@@ -463,6 +490,60 @@ public def manifestCli (sel : StoreSelection) (args : CliArgs) (sargs : StoreCli
       IO.println s!"usage-manifest: {sh.root}/{path} was there already with other bytes; it is left as it is"
     | .error e => throw <| IO.userError s!"{cmd}: {path}: {e}"
     return 0
+
+/-! ## `usage-gc` -/
+
+/-- A duration, `<n>d`, `<n>h`, `<n>m` or `<n>s`, in seconds. -/
+def parseDuration? (s : String) : Option Int := do
+  let unit ← s.back?
+  let n ← (s.dropEnd 1).toString.toNat?
+  let secs : Nat ← match unit with
+    | 'd' => some 86400 | 'h' => some 3600 | 'm' => some 60 | 's' => some 1 | _ => none
+  return ((n * secs : Nat) : Int)
+
+/--
+`lake cache usage-gc [--unreferenced-for 7d] [--local] [--store URL|DIR] [--now SECS] [--hold FILE]`: one collection of
+the shared store (`SharedStore.backend`), or with `--local` or `--store DIR` of a local store (`localBackend`, under its
+collection lock), that deletes the blobs nothing has referenced since longer than `--unreferenced-for` and the
+manifests older than 30 days (`collect`). Prints what it did (`GcReport.line`); exits 2, printing `UNKNOWN`, when it
+listed no blob, and 1 when it stopped on an error.
+-/
+public def gcCli (sel : StoreSelection) (args : CliArgs) (sargs : StoreCliArgs) : IO UInt32 := do
+  let cmd := "lake cache usage-gc"
+  let unreferencedFor ← match sargs.unreferencedFor? with
+    | none => pure defaultUnreferencedFor
+    | some s => match parseDuration? s with
+      | some d => pure d
+      | none => throw <| IO.userError s!"{cmd}: --unreferenced-for {s.quote} is not `<n>d`, `<n>h`, `<n>m` or `<n>s`"
+  let now ← match sargs.now? with
+    | none => wallClockSecs
+    | some s => match s.toInt? with
+      | some t => pure t
+      | none => throw <| IO.userError s!"{cmd}: --now {s.quote} is not seconds since the epoch"
+  if sargs.localStore && args.store?.any isStoreUrl then
+    throw <| IO.userError s!"{cmd}: --local collects a local store, which --store names by its directory"
+  let isLocal := sargs.localStore || args.store?.any (!isStoreUrl ·)
+  let hold? := sargs.hold?.map FilePath.mk
+  sel.withStore args.store? fun store => do
+    let (place, result) ← if isLocal then
+        pure (store.root.toString,
+          (← withCollectionLock store.root (wait := true) (collect (localBackend store.root) now unreferencedFor hold?)))
+      else match store.shared? with
+        | some sh => pure (sh.root, some (← collect sh.backend now unreferencedFor hold?))
+        | none => throw <| IO.userError (noSharedStore cmd)
+    match result with
+    | some (.ok r) =>
+      IO.println r.line
+      if r.listed == 0 then
+        IO.println s!"UNKNOWN: {place}/cas/ lists no blob"
+        return 2
+      return 0
+    | some (.error e) =>
+      IO.eprintln s!"usage-gc: {place}: {e}"
+      return 1
+    | none =>
+      IO.eprintln s!"usage-gc: {place}: another collection holds the store"
+      return 1
 
 /-- `lake cache usage-entries`, by `--manifest` or `--compile`. -/
 public def entriesCli (sel : StoreSelection) (args : CliArgs) (sargs : StoreCliArgs) (json : Bool) : IO UInt32 :=

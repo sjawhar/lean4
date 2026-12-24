@@ -23,6 +23,7 @@ import Lake.Build.RemoteExec
 import Lake.Build.Common
 import Lake.Build.ToolchainTrace
 import Lean.Util.ToolchainDigest
+import Lake.Build.Usage.Gc
 
 /-! # Build Runner
 
@@ -432,12 +433,14 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
 /-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, read through to
 the shared store Lake's configuration names (`Lake.Usage.sharedStore?`; none under `offline`), which reads nothing until
 a decision or a kept module's trace needs it, and the directory beside the store where the toolchain's verification goes
-when the toolchain's own directory is not writable. -/
+when the toolchain's own directory is not writable. The local store's daily collection runs first
+(`Lake.Usage.dailyLocalCollection`). -/
 def mkUsageContext (ws : Workspace) (offline : Bool) : BaseIO UsageContext := do
   let (shared?, sharedError?) := match Lake.Usage.sharedStore? ws.lakeEnv ws.lakeConfig (offline := offline) with
     | .ok shared? => (shared?, none)
     | .error e => (none, some e)
   let store ← Lake.Usage.Store.local ws.lakeCache ws.root.dir shared? sharedError?
+  Lake.Usage.dailyLocalCollection store.root
   return {
     store, admission := ← Std.Mutex.new none, toolchain := ← Std.Mutex.new none
     verifiedFallback := ws.lakeCache.dir / "usage" / "toolchain-verified"

@@ -738,6 +738,7 @@ STORE COMMANDS (the usage store, `usage/v1`):
   usage-record          record compiles in the shared store
   usage-fetch           fetch an entry's blobs into a directory
   usage-manifest        upload a build's manifest to the shared store
+  usage-gc              delete the blobs nothing has referenced for 7 days
 
 STAGING COMMANDS:
   stage <map> <dir>     copy build outputs from the cache to a directory
@@ -1100,6 +1101,30 @@ commit made of each module (`{\"v\":1, \"commit\", \"builder\", \"modules\"}`),
 once each row's inline entry and file checks hash to its digests. A manifest
 that another run put there first is left as it is."
 
+def helpCacheUsageGc :=
+"Delete the usage store's blobs that nothing has referenced for a while
+
+USAGE:
+  lake cache usage-gc [--unreferenced-for <n>d|h|m|s] [--local]
+                      [--store <dir>|<url>]
+
+A blob is referenced when an index (`idx/`) names it as an entry, when such
+an entry names it, or when a manifest (`manifests/`) younger than 30 days names
+it. The collection lists `cas/`, reads every index and manifest, and marks each
+blob nothing references (`gc/unreferenced/<sha256>`) with the time it first
+saw it so. It deletes a blob only once its mark is older than
+`--unreferenced-for` (default 7d), and only if the blob is still the one it
+listed (its generation and metageneration; in a local store, its inode and
+modification time): a writer that reuses a marked blob rewrites it first. It
+removes the mark of a blob that is referenced again or rewritten, and deletes
+each manifest older than 30 days. An index, manifest or entry it cannot read
+stops it before it deletes anything.
+
+Without `--local` or a <dir>, it collects the shared store; with them, the
+local one (the workspace's, or <dir>), under its collection lock. Lake also
+collects the local store at a build's start, at most once a day. Prints what
+it did, and `UNKNOWN` (exit 2) when it listed no blob."
+
 def helpCacheServices :=
 "Print configured remote cache services
 
@@ -1460,6 +1485,7 @@ public def helpCache : (cmd : String) → String
 | "usage-record"        => helpCacheUsageRecord
 | "usage-fetch"         => helpCacheUsageFetch
 | "usage-manifest"      => helpCacheUsageManifest
+| "usage-gc"            => helpCacheUsageGc
 | _                     => helpCacheCli
 
 public def help : (cmd : String) → String

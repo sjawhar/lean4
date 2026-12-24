@@ -14,6 +14,7 @@ public import Lake.Build.Usage.Control
 public import Lean.Data.PersistentHashMap
 public import Lean.Data.PersistentHashSet
 public import Std.Sync.Mutex
+public import Std.Data.HashSet
 import Lake.Build.Trace
 import Lake.Util.IO
 import Lake.Util.Proc
@@ -174,7 +175,7 @@ def failureOf (log : Log) (default : String) : String :=
   if msgs.isEmpty then default else "; ".intercalate msgs.toList
 
 /-- Runs `act`: its result, or why it failed. -/
-def tryLog (act : LogIO α) : BaseIO (Except String α) := do
+public def tryLog (act : LogIO α) : BaseIO (Except String α) := do
   match ← act.run? {} with
   | (some a, _) => return .ok a
   | (none, log) => return .error (failureOf log "the request failed")
@@ -185,7 +186,7 @@ GETs `url` into `dest` through a temporary file next to it, which `check` vets b
 that still fails after `curl`'s retries of a transient failure (`TransferLimits`), is an error. The body goes to the
 file as it arrives, never to memory.
 -/
-def SharedStore.getFile (s : SharedStore) (url : String) (dest : FilePath) (check : FilePath → LogIO Unit) :
+public def SharedStore.getFile (s : SharedStore) (url : String) (dest : FilePath) (check : FilePath → LogIO Unit) :
     LogIO Bool := do
   createParentDirs dest
   let tmp ← uniqueTmpPath dest
@@ -330,15 +331,39 @@ def SharedStore.addToIndex (s : SharedStore) (identity : Sha256) (name : EntryNa
 public def Entry.blobNames (e : Entry) : Array Sha256 :=
   #[e.trace, e.contrib] ++ #[e.reads, e.times, e.commands].filterMap id ++ e.outputs.filterMap (·.2)
 
+/-- The source of a rewrite of the object at `url` onto itself: its path after the origin, `<bucket>/<name>`. -/
+def objectSource (url : String) : String :=
+  match urlOrigin? url with
+  | some origin => (url.drop (origin.length + 1)).toString
+  | none => url
+
+/--
+Rewrites each blob of `names` that a collection marked as referenced by nothing (`marked`, the names below
+`gc/unreferenced/`) onto itself, a new generation, so that the collection's deletion, whose precondition is the
+generation it listed, keeps it: what a writer does to each blob it reuses before it writes the index or manifest that
+names it (`Lake.Usage.collect`). A blob a collection deleted already is an error naming it.
+-/
+public def SharedStore.refresh (s : SharedStore) (names : Array Sha256) (marked : Std.HashSet String) :
+    IO (Except String Unit) := do
+  for h in names do
+    unless marked.contains h.hex do continue
+    let url := s.service.remoteUsageBlobUrl h
+    match ← tryLog (s.service.rewriteRemoteObject url (objectSource url)) with
+    | .ok r =>
+      unless r.code == 200 do return .error s!"{url}: its refresh got HTTP {r.code}"
+    | .error e => return .error e
+  return .ok ()
+
 /--
 Records `entry` in the shared store (C4): first each blob it names that the shared `cas/` lacks, from the files of
 `blobs` (each SHA-256 with a file of those bytes), then the entry, then its name first in `idx/<identity>`
-(`addToIndex`). Each step starts only once the one before succeeded, so the index never names an entry whose blobs
-are not all there. An identity the shared store does not let write gets an error (HTTP 403); nothing falls back.
-Returns the entry's name.
+(`addToIndex`); before the index, each of them and the entry that a collection marked (`marked`) is refreshed
+(`refresh`). Each step starts only once the one before succeeded, so the index never names an entry whose blobs are
+not all there. An identity the shared store does not let write gets an error (HTTP 403); nothing falls back. Returns
+the entry's name.
 -/
-public def SharedStore.record (s : SharedStore) (entry : Entry) (blobs : Array (Sha256 × FilePath)) :
-    IO (Except String EntryName) := do
+public def SharedStore.record (s : SharedStore) (entry : Entry) (blobs : Array (Sha256 × FilePath))
+    (marked : Std.HashSet String := {}) : IO (Except String EntryName) := do
   let mut uploads := #[]
   for h in entry.blobNames do
     let some (_, file) := blobs.find? (·.1 == h) | return .error s!"no file holds blob {h} of the entry"
@@ -349,6 +374,7 @@ public def SharedStore.record (s : SharedStore) (entry : Entry) (blobs : Array (
     h.write entry.bytes
     h.flush
     if let .error e ← s.putFiles #[(tmp, s.service.remoteUsageBlobUrl name)] "usage entry" then return .error e
+    if let .error e ← s.refresh (entry.blobNames.push name) marked then return .error e
     if let .error e ← s.addToIndex entry.identity name then return .error e
     return .ok name
 
@@ -421,7 +447,7 @@ def Store.noteSharedRead (s : Store) (r : Except String α) : BaseIO Unit :=
 
 /-- Writes `bytes` to `path` through a temporary file renamed onto it, named by the process and 8 random bytes so
 that no other writer, thread or process, picks it. -/
-def writeBinAtomic (path : FilePath) (bytes : ByteArray) : IO Unit := do
+public def writeBinAtomic (path : FilePath) (bytes : ByteArray) : IO Unit := do
   createParentDirs path
   let salt := (← IO.getRandomBytes 8).foldl (init := []) fun s b => s ++ (Nat.toDigits 16 (b.toNat + 256)).drop 1
   let tmp : FilePath := s!"{path}.tmp.{← IO.Process.getPID}.{String.ofList salt}"
@@ -451,11 +477,14 @@ public def Store.readBlob (s : Store) (h : Sha256) : IO (Except String ByteArray
     if sha256Bytes bytes == h then return .ok bytes
     else return .error s!"blob {h} does not have that SHA-256"
 
-/-- Puts `bytes` into `cas/`, unless a blob of their SHA-256 is there; returns that SHA-256. -/
+/--
+Puts `bytes` into `cas/` and returns their SHA-256. A blob of that SHA-256 already there is written again, a new file
+under its name: that refreshes it, so a collection that listed the old file and finds it gone or changed keeps it
+(`Lake.Usage.collect`).
+-/
 public def Store.putBytes (s : Store) (bytes : ByteArray) : IO Sha256 := do
   let h := sha256Bytes bytes
-  let path := s.casPath h
-  unless (← path.pathExists) do writeBinAtomic path bytes
+  writeBinAtomic (s.casPath h) bytes
   return h
 
 /-- Puts a copy of the file at `path` into `cas/`; returns its SHA-256. -/

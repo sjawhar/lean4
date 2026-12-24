@@ -481,6 +481,16 @@ def lakeLongOption : (opt : String) → CliM PUnit
 | "--manifest" => do
   let commit ← takeOptArg "--manifest" "commit"
   modifyThe LakeOptions ({· with usageStore.manifest? := some commit})
+| "--unreferenced-for" => do
+  let d ← takeOptArg "--unreferenced-for" "duration"
+  modifyThe LakeOptions ({· with usageStore.unreferencedFor? := some d})
+| "--now" => do
+  let t ← takeOptArg "--now" "seconds since the epoch"
+  modifyThe LakeOptions ({· with usageStore.now? := some t})
+| "--local" => modifyThe LakeOptions ({· with usageStore.localStore := true})
+| "--hold" => do
+  let file ← takeOptArg "--hold" "file"
+  modifyThe LakeOptions ({· with usageStore.hold? := some file})
 -- Shared options
 | "--force" => modifyThe LakeOptions ({· with shake.force := true})
 -- Shake options
@@ -1059,6 +1069,12 @@ protected def usageManifest : CliM PUnit := do
   let sel ← usageStoreSelection {opts with configFile := defaultConfigFile}
   exit <| ← Lake.Usage.manifestCli sel opts.usage opts.usageStore opts.configFile
 
+protected def usageGc : CliM PUnit := do
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  noArgsRem do
+  exit <| ← Lake.Usage.gcCli (← usageStoreSelection opts) opts.usage opts.usageStore
+
 end cache
 
 def cacheCli : (cmd : String) → CliM PUnit
@@ -1076,6 +1092,7 @@ def cacheCli : (cmd : String) → CliM PUnit
 | "usage-record"   => cache.usageRecord
 | "usage-fetch"    => cache.usageFetch
 | "usage-manifest" => cache.usageManifest
+| "usage-gc"       => cache.usageGc
 | cmd           => throw <| CliError.unknownCommand cmd
 
 /-! ### `lake script` CLI -/

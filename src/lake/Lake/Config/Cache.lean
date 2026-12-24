@@ -1001,6 +1001,32 @@ public def putRemoteObjectIf
   error s!"could not tell whether the write of {url} happened: its second send got 412, and the \
     read of the object got HTTP {current.code}"
 
+/--
+Deletes the object at `url` (with the cache token; see `requestRemoteObject`), with `preconditions?`, if given, its
+generation and metageneration (`x-goog-if-generation-match`, `x-goog-if-metageneration-match`), so that an object that
+changed since they were read stays. The answer has code 204 (or 200) if the object was deleted, 412 if it changed, and
+404 if there is none.
+-/
+public def deleteRemoteObjectIf
+  (service : CacheService) (url : String) (preconditions? : Option (String × String))
+: LogIO RemoteObjectResponse :=
+  let headers := match preconditions? with
+    | some (generation, metageneration) =>
+      #["-H", s!"x-goog-if-generation-match: {generation}", "-H", s!"x-goog-if-metageneration-match: {metageneration}"]
+    | none => #[]
+  service.requestRemoteObject url (#["-X", "DELETE"] ++ headers) (read := false)
+
+/--
+Rewrites the object at `url` onto itself (with the cache token; see `requestRemoteObject`): a copy whose source,
+`source`, is the object itself as `<bucket>/<name>`, which keeps its bytes and gives it a new generation. The answer has
+code 200 if it did, and 404 if there is no such object.
+-/
+public def rewriteRemoteObject (service : CacheService) (url source : String) : LogIO RemoteObjectResponse :=
+  service.requestRemoteObject url (read := false) #[
+    "-X", "PUT", "--data-binary", "", "-H", "Content-Type: application/octet-stream",
+    "-H", s!"x-goog-copy-source: {source}", "-H", "x-goog-metadata-directive: REPLACE"
+  ]
+
 def s3ArtifactUrl (contentHash : Hash) (service : CacheService) (scope : CacheServiceScope) : String :=
   let endpoint :=
     match scope.impl with
