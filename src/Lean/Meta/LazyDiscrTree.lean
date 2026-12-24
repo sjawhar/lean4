@@ -9,6 +9,7 @@ prelude
 public import Lean.Meta.CompletionName
 public import Lean.Meta.DiscrTree
 import Init.Omega
+import Lean.Util.UsedByChecks
 
 public section
 
@@ -1010,6 +1011,7 @@ def createImportedDiscrTree [Monad m] [MonadLog m] [AddMessageContext m] [MonadO
     (constantsPerTask : Nat := 1000) :
     m (LazyDiscrTree α) := do
   let n := env.header.moduleData.size
+  let cmd ← (usageCommand : BaseIO UInt64)
   let rec
     /-- Allocate constants to tasks according to `constantsPerTask`. -/
     go ngen tasks start cnt idx := do
@@ -1018,14 +1020,15 @@ def createImportedDiscrTree [Monad m] [MonadLog m] [AddMessageContext m] [MonadO
         let cnt := cnt + mdata.constants.size
         if cnt > constantsPerTask then
           let (childNGen, ngen) := ngen.mkChild
-          let t ← liftM <| createImportedEnvironmentSeq cctx childNGen env act start (idx+1) |>.asTask
+          let t ← liftM <| (withUsageCommand cmd <|
+            createImportedEnvironmentSeq cctx childNGen env act start (idx+1)).asTask
           go ngen (tasks.push t) (idx+1) 0 (idx+1)
         else
           go ngen tasks start cnt (idx+1)
       else
         if start < n then
           let (childNGen, _) := ngen.mkChild
-          let t ← (createImportedEnvironmentSeq cctx childNGen env act start n).asTask
+          let t ← (withUsageCommand cmd <| createImportedEnvironmentSeq cctx childNGen env act start n).asTask
           pure (tasks.push t)
         else
           pure tasks
