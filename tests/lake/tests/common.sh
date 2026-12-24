@@ -10,6 +10,17 @@ echo "ELAN=$ELAN"
 LAKE=${LAKE:-lake}
 echo "LAKE=$LAKE"
 
+# A suite that leaves `LAKE_CACHE_DIR` unset gets a default cache root of its own (`$XDG_CACHE_HOME/lake`), so that
+# suites running at once never keep from each other's usage store entries or restore each other's artifacts: an
+# identity holds no path, so two suites' identical fixture modules would share entries in `~/.cache/lake`. The
+# workspaces of one suite share it, as they shared the user's, and a script the suite runs that sources this file again
+# keeps it.
+if [ -z "${LAKE_CACHE_DIR+set}" ] && [[ "${XDG_CACHE_HOME:-}" != */lake-test-cache.* ]]; then
+  XDG_CACHE_HOME=$(mktemp -d "${TMPDIR:-/tmp}/lake-test-cache.XXXXXX")
+  export XDG_CACHE_HOME
+fi
+echo "XDG_CACHE_HOME=${XDG_CACHE_HOME:-}"
+
 # Platform-specific configuration
 
 OS="${OS:-}"
