@@ -127,8 +127,9 @@ def specOf (dir : FilePath) (r : Row) (arts : NameMap ImportArtifacts) (digests 
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
   contribDigests := digests }
 
-/-- A toolchain at `root` that `Memo.admit` admits: a manifest that lists no file, and a `.verified` file (format 2)
-holding the manifest's stamp and the SHA-256 of its bytes, written after it (as `Decide.lean`'s). -/
+/-- A toolchain at `root` that the one admission (`admitPinned`, `Admission.ofStart`) admits: a manifest that lists no
+file, and a `.verified` file (format 2) holding the manifest's stamp and the SHA-256 of its bytes, written after it (as
+`Decide.lean`'s). -/
 def admittedToolchain (root : FilePath) : IO Unit := do
   IO.FS.createDirAll (root / "lib" / "lean")
   let manifest := s!"{Lean.Toolchain.manifestHeader}\ngithash\t-\ndigest\t{"".pushn '0' 64}\n"
