@@ -457,25 +457,26 @@ sys.exit(1 if [t for t in built if not re.search(r":(c\.o(\.export)?|dynlib|shar
   rm -f "$down" "$gate" "$gate.waiting"
 )
 
-# N16: the shared library of `ext/`'s library Ext0, whose package has an `extern_lib`, is an action of the service
-# (`LinkSharedLibrary`), as any other library's: on Linux its link takes no library as an argument, the external
-# library neither. The `extern_lib` and its object build here and write no line. UseExt, which precompiles its
-# imports, compiles on the service too: its request takes that library by the digest of the service's output, and its
-# compile loads it and the external library and runs the external function (`native_decide`). The package's
-# `lakefile.lean` imports Lake, so the row's toolchain has the `.olean` files of the test's Lake (`own_toolchain`)
+# N16: the module library of `ext/`'s library Ext0 (`Ext0:dynlib`, D22), whose package has an `extern_lib`, is an
+# action of the service (`LinkShared`), as any other module library: on Linux its link takes no library as an argument,
+# the external library neither. The `extern_lib` and its object build here and write no line. UseExt, which
+# precompiles its imports, compiles on the service too: its request takes that module library by the digest of the
+# service's output, and its compile loads it and the external library and runs the external function
+# (`native_decide`). The package's `lakefile.lean` imports Lake, so the row's toolchain has the `.olean` files of the
+# test's Lake (`own_toolchain`)
 row_N16() (
   own_toolchain "$NW/N16.tc"
   export LAKE="$NW/N16.tc/bin/lake"
   enter N16 ext; logs N16
   test_run build UseExt
-  test_cmd_eq 'CCompile:Ext0:c.o.export LinkSharedLibrary:ext/Ext0:shared' natives
+  test_cmd_eq 'CCompile:Ext0:c.o.export LinkShared:Ext0:dynlib' natives
   check_lines "$NW/N16.jsonl" --modules Ext0,UseExt --expect 'Ext0|UseExt:kind=lean,result=executed' \
     --expect 'Ext0:c.o.export:kind=c,result=executed,action=digest,outputs.o=digest,exitCode=0,code=null' \
-    --expect 'ext/Ext0:shared:kind=shared,result=executed,action=digest,outputs.so=digest,exitCode=0,code=null' \
+    --expect 'Ext0:dynlib:kind=shared,result=executed,action=digest,outputs.so=digest,exitCode=0,code=null' \
     --unique
-  test_cmd_eq 'Ext0:c.o.export=executed ext/Ext0:shared=executed' native_lines "$NW/N16.jsonl"
-  test_cmd by_service_digest UseExt ext/Ext0:shared
-  test_cmd fake_bytes .lake/build/lib/libext_Ext0.so
+  test_cmd_eq 'Ext0:c.o.export=executed Ext0:dynlib=executed' native_lines "$NW/N16.jsonl"
+  test_cmd by_service_digest UseExt Ext0:dynlib
+  test_cmd fake_bytes .lake/build/lib/lean/ext_Ext0.so
 )
 
 # N17: with `nativeLibDir = "../lib"`, Nat0's library is outside the build directory and has no path in the input
