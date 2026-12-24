@@ -411,7 +411,7 @@ private def initRowsOwn (d : OwnData) : Array (Name × Name × Digest × Digest 
 
 /-- Those of the extensions `names` the view holds entries of, sorted, each once. -/
 private def extNames (d : OwnData) (names : Array Name) : Array Name :=
-  (names.filter (!(d.entriesOf ·).isEmpty)).qsort Name.quickLt |>.eraseReps
+  (names.filter fun n => !(d.entriesOf n).isEmpty).qsort Name.quickLt |>.eraseReps
 
 end OwnData
 
@@ -420,11 +420,11 @@ private def ownRows (d : OwnData) (extNames : Array Name) : Contrib := Id.run do
   let v := d.view
   let names := mergeNames (d.constNames.qsort Name.quickLt) (d.extraConstNames.qsort Name.quickLt)
   let mut entries : Array (View × Name × Name × Digest) := #[]
-  let mut scoped : Array (View × Name × Name × Digest) := #[]
+  let mut scopes : Array (View × Name × Name × Digest) := #[]
   let mut mods : Array (View × Name × Digest) := #[]
   for x in d.extNames extNames do
     entries := entries ++ (d.entryRows x).map fun (n, h) => (v, x, n, h)
-    scoped := scoped ++ (d.scopeRows x).map fun (ns, h) => (v, x, ns, h)
+    scopes := scopes ++ (d.scopeRows x).map fun (ns, h) => (v, x, ns, h)
     if let some h := d.modEntriesItem x then mods := mods.push (v, x, h)
   return {
     module := d.module, isModule := d.isModule, isPrelude := false, imports := #[], outputs := #[]
@@ -432,7 +432,7 @@ private def ownRows (d : OwnData) (extNames : Array Name) : Contrib := Id.run do
       let item := (d.constItem n).getD .absent
       { view := v, name := n, kinds := d.kinds n, semantic := item, exact := item, value := item }
     namespaces := d.namespaces.map (v, ·, .public)
-    entries, scopedEntries := scoped, modEntries := mods, whole := mods
+    entries, scopedEntries := scopes, modEntries := mods, whole := mods
     instances := d.instRows.map fun (cls, h) => (v, cls, h)
     spec := d.specKeys.map fun (k, n) => (v, #[k.hi, k.lo], Answer.specItem n)
     tables := (d.tablesItem.map (v, ·)).toArray
