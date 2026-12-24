@@ -3489,8 +3489,8 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) (tmp : FilePath)
         nondetOutputs := nondetOutputs.insert (m, k)
       let reason := s!"the outputs of {m} differ between two builds of the same sources \
         ({", ".intercalate ks.toList})"
-      plainState := markAll plainState editedAll "invalid" reason
-      replState := markAll replState editedAll "invalid" reason
+      plainState := markAll plainState (editedAll.filter (· == m)) "invalid" reason
+      replState := markAll replState (editedAll.filter (· == m)) "invalid" reason
     for p in d0.files do
       nondet := nondet.push <| Json.mkObj [("path", .str p), ("when", .str "baseline")]
       nondetFiles := nondetFiles.insert p
