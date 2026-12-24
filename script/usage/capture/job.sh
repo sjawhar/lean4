@@ -2,7 +2,7 @@
 # The capture Job of script/usage/capture (README.md): builds a machcsl-riscv CI run's base and head commits cold with
 # one toolchain, then the head again when inputs.json asks for the A/A build, each at one absolute path, and uploads
 # each build's records, outputs and log as the build ends, then truth.tsv and summary.json. It reads only the objects
-# inputs.json names, each pinned by generation and checked by digest.
+# inputs.json names, each at its generation.
 set -uo pipefail
 S=/scratch
 OUT=$S/out
