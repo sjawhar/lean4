@@ -78,9 +78,20 @@ set(
   CACHE STRING
   "Additional flags used by the C++ compiler. Unlike `CMAKE_CXX_FLAGS`, these will not be used to build e.g. cadical."
 )
+# A native-tool bundle for a toolchain that `script/prepare-llvm-*.sh` does not build (a development or test build): an
+# LLVM installation (e.g., `/usr/lib/llvm-21`) whose `clang`, `ld.lld` and `llvm-ar` the `llvm_bundle` target copies
+# into the toolchain, as a release's toolchain bundles them. Lake reuses a native step's output only when every tool it
+# runs is in the toolchain's bundle (`Lake.Internal.nativeReuse`), so with the bundle the tests' compiler is the
+# bundled `clang`. Linux only.
+set(LEAN_LLVM_BUNDLE_ROOT "" CACHE PATH "LLVM installation whose clang, ld.lld and llvm-ar the toolchain bundles")
+if(LEAN_LLVM_BUNDLE_ROOT)
+  set(LEAN_TEST_CC "${CMAKE_BINARY_DIR}/bin/clang")
+else()
+  set(LEAN_TEST_CC "${CMAKE_C_COMPILER}")
+endif()
 set(
   LEAN_TEST_VARS
-  "LEAN_CC=${CMAKE_C_COMPILER}"
+  "LEAN_CC=${LEAN_TEST_CC}"
   CACHE STRING
   "Additional environment variables used when running tests"
 )
@@ -1190,6 +1201,42 @@ if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
   )
 endif()
 
+# The native-tool bundle of `LEAN_LLVM_BUNDLE_ROOT` (above): `clang`, `ld.lld` and `llvm-ar` as real files in `bin/`,
+# the `libLLVM` and `libclang-cpp` libraries they load in `lib/` (their run path is `$ORIGIN/../lib`), clang's resource
+# directory in `lib/clang/`, and `bin/clang.cfg`, which clang reads beside itself, so that the bundled clang links with
+# the bundled `ld.lld`. Every file is in the manifest (`script/usage/compiler-digest.py`), outside `compilerDigest`, and
+# Lake's native traces hold their exact SHA-256 (`Lake.ToolchainTraces.nativeCompile`).
+if(LEAN_LLVM_BUNDLE_ROOT AND STAGE GREATER 0)
+  if(NOT CMAKE_SYSTEM_NAME MATCHES "Linux")
+    message(FATAL_ERROR "LEAN_LLVM_BUNDLE_ROOT is supported on Linux only")
+  endif()
+  set(_bundle_cmds)
+  foreach(_tool clang ld.lld llvm-ar)
+    if(NOT EXISTS "${LEAN_LLVM_BUNDLE_ROOT}/bin/${_tool}")
+      message(FATAL_ERROR "LEAN_LLVM_BUNDLE_ROOT: there is no ${LEAN_LLVM_BUNDLE_ROOT}/bin/${_tool}")
+    endif()
+    list(APPEND _bundle_cmds COMMAND cp -uL "${LEAN_LLVM_BUNDLE_ROOT}/bin/${_tool}" "${CMAKE_BINARY_DIR}/bin/${_tool}")
+  endforeach()
+  file(GLOB _bundle_libs "${LEAN_LLVM_BUNDLE_ROOT}/lib/libLLVM.so.*" "${LEAN_LLVM_BUNDLE_ROOT}/lib/libclang-cpp.so.*")
+  foreach(_lib ${_bundle_libs})
+    get_filename_component(_name "${_lib}" NAME)
+    list(APPEND _bundle_cmds COMMAND cp -uL "${_lib}" "${CMAKE_BINARY_DIR}/lib/${_name}")
+  endforeach()
+  # Written beside the build, and copied into the toolchain only when it differs: a configure run after the toolchain's
+  # admission (a later `make`, `make install`) must not move the toolchain file's stamp
+  file(WRITE "${CMAKE_BINARY_DIR}/llvm-bundle/clang.cfg" "-fuse-ld=lld\n")
+  add_custom_target(
+    llvm_bundle
+    ALL
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin" "${CMAKE_BINARY_DIR}/lib"
+    ${_bundle_cmds}
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_BINARY_DIR}/llvm-bundle/clang.cfg"
+      "${CMAKE_BINARY_DIR}/bin/clang.cfg"
+    COMMAND cp -ruL "${LEAN_LLVM_BUNDLE_ROOT}/lib/clang" "${CMAKE_BINARY_DIR}/lib/"
+    VERBATIM
+  )
+endif()
+
 # Steps 2 to 5 of the toolchain's identity (`script/usage/compiler-digest.py`, `doc/dev/usage-trace.md` C3): the digest
 # of the built compiler, the stamp of every `.olean` header and binary, the toolchain modules' `.qcontrib` records read
 # back from their stamped parts and source headers, and the manifest. They run after every other target that writes the
@@ -1219,7 +1266,7 @@ if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     foreach(
       T
       make_stdlib lean leanshared Init_shared lake_shared lake leanchecker leanir leanexport leanc leancpp leanrt
-      copy-cadical copy-cadical-lib copy-leantar lean-headers
+      copy-cadical copy-cadical-lib copy-leantar lean-headers llvm_bundle
     )
       if(TARGET ${T})
         get_target_property(_imported ${T} IMPORTED)
