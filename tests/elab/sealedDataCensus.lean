@@ -427,9 +427,9 @@ def allowed : List (Name × String) := [
     CollectAxioms.lean:189-193"),
   (`Lean.storedExportedAxioms?, "the module's own stored entries, CollectAxioms.lean:199-200"),
   (`Lean.declMetaExportedEntries, "the module's own exported entries, MetaAttr.lean:93-94"),
-  (`Lean.indirectExtraModUses, "records the declaration as resolved (noteResolved) and an extra module use of each \
-    imported module that gave it a non-local attribute (indirectModUseIdxs), whose names it returns, \
-    ExtraModUses.lean:42-46, 129-136"),
+  (`Lean.indirectExtraModUses, "records the lookup of the declaration's entries (noteUsageDecl) and an extra module use \
+    of each imported module that gave it a non-local attribute (indirectModUseIdxs), whose names it returns, \
+    ExtraModUses.lean:156-175"),
   (`Lean.Environment.forceLazyImportedViews, "forces the lazy views and returns an environment, \
     Environment.lean:1561-1574"),
   (`Lean.ModuleUsage.localDigests, "the digests of the module's own declarations (ownNodes), \

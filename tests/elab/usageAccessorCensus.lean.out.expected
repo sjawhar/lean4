@@ -62,7 +62,7 @@ Lean/Environment.lean
   noteModuleHeaderKind [closure] exact
   noteUsageState [loaded] wholeRead
 Lean/ExtraModUses.lean
-  noteResolved [provider] exact
+  noteUsageDecl [loaded] exact
 Lean/Meta/Instances.lean
   noteFoundPrivate [privateConst] coarsePending(const sig, S5h)
   noteFoundPrivate [privateConst] coarsePending(const sig, S5h)

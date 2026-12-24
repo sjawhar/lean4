@@ -36,8 +36,11 @@ public def IndirectModUseIdxs.empty : IndirectModUseIdxs := ⟨{}⟩
 
 public instance : Inhabited IndirectModUseIdxs := ⟨.empty⟩
 
+/-- Keyed by declaration (`declName`), so that each module's contribution record lists its entries per declaration,
+from which Lake answers the question `indirectExtraModUses` records: every closure module that gives the name one. -/
 public builtin_initialize indirectModUseExt : SimplePersistentEnvExtension IndirectModUse IndirectModUseIdxs ←
-  registerSimplePersistentEnvExtension {
+  registerSimplePersistentEnvExtensionWithPolicy (usagePolicy := { declKeyed := true })
+      (entryKey? := some (·.declName)) {
     addEntryFn s _ := s
     addImportedFn es := Id.run do
       let mut s : Std.HashMap Name (Array Nat) := {}
@@ -51,9 +54,9 @@ public builtin_initialize indirectModUseExt : SimplePersistentEnvExtension Indir
 public def getIndirectModUses (env : Environment) (modIdx : ModuleIdx) : Array IndirectModUse :=
   indirectModUseExt.getModuleEntries env modIdx
 
-/-- The imported modules that gave `declName` a non-local attribute (`recordIndirectModUse`), read unrecorded: its
-only caller, `indirectExtraModUses`, records the lookup, and the extra module use recorded for each is the read's only
-effect. -/
+/-- The imported modules that gave `declName` a non-local attribute (`recordIndirectModUse`), in import order, a module
+once per entry it has for `declName`; read unrecorded. Its callers: `indirectExtraModUses`, which records the lookup, and
+the usage writer, which answers that record's question from it. -/
 @[noinline] def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleIdx :=
   ((PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2.positions[declName]?.getD
     #[]).map env.header.moduleIdxAt!
@@ -153,18 +156,19 @@ entry is built in the recorder heap, from what a recorder may keep of `mod` (`us
 
 /--
 The imported modules that gave `declName` a non-local attribute (`indirectModUseIdxs`, which reads unrecorded), by name.
-It records `declName` as resolved, a lookup that found no module too (`noteResolved`), so that Lake compiles the caller
-again when a module of its closure starts to give that name one; and, with usage recording on, an extra module use of
-each module it returns (`extraModUsesByChecks`), so that Lake compiles the caller again when such a module changes, as
-it does when it stops giving that name one. A recording reader: monomorphic, not inlined and not specialized, so that
+It records the lookup of `declName`'s entries, a lookup that found no module too (`noteUsageDecl`): its question's answer
+is every closure module that gives `declName` one, in import order, so that Lake compiles the caller again when such a
+module joins, leaves, moves or changes its entries for that name. With usage recording on, it also records an extra
+module use of each module it returns (`extraModUsesByChecks`), so that Lake compiles the caller again when such a module
+changes. A recording reader: monomorphic, not inlined and not specialized, so that
 no other code, the toolchain's or a workspace's, gets a copy of the unrecorded read in it. `recordExtraModUseFromDecl`
 is generic and its callers specialize it, so a copy of that read in it would sit in the caller's own code, where the
 interpreter names the reader for the module it runs for (LINUX-2693).
 -/
 @[noinline, nospecialize] public def indirectExtraModUses (env : Environment) (declName : Name) :
     BaseIO (Array Name) := do
-  -- usage selector: provider; class: exact
-  let mods := (noteResolved declName (indirectModUseIdxs env declName)).map (·.module)
+  -- usage selector: loaded; class: exact
+  let mods := (noteUsageDecl indirectModUseExt.name declName (indirectModUseIdxs env declName)).map (·.module)
   if (← usageRecordingEnabled) then
     for mod in mods do
       noteIndirectExtraModUse mod env.isExporting

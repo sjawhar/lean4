@@ -7,6 +7,7 @@ prelude
 public import Lean.Util.ModuleUsage.ContribWriter
 import all Lean.Util.ModuleUsage.ContribWriter  -- for `valueDigest` and the toolchain modules' items (`OwnData`)
 public import Lean.ExtraModUses
+import all Lean.ExtraModUses  -- for `indirectModUseIdxs`, the providers the indirect lookup reads
 public import Lean.Language.Lean
 import all Lean.Util.ModuleUsage
 import all Lean.Util.ModuleUsage.Basic  -- for `objDigest`
@@ -477,6 +478,21 @@ private def Closure.entryAnswer (c : Closure) (extName decl : Name) : Answered :
   if group.isEmpty then return (.absent, #[])
   return (Answer.ordered #[(c.name i, entryDigest (keyedEntriesValue group))], #[])
 
+/-- `entry` of `indirectModUseExt` and `decl`, as `indirectExtraModUses` reads it: every closure module that gives `decl`
+a non-local attribute (`indirectModUseIdxs`, import order, each once), with its entries for `decl` in its loaded view. -/
+private def Closure.indirectAnswer (c : Closure) (decl : Name) : Answered := Id.run do
+  let extName := indirectModUseExt.name
+  let some x := c.exts.find? extName | return (.absent, #[s!"unknown extension:{extName}"])
+  let some key := x.ext.entryKey? | return (.absent, #[s!"unkeyed extension:{extName}"])
+  let mut rows := #[]
+  for i in ((indirectModUseIdxs c.env decl).map (·.idx)).eraseReps do
+    if c.own[i]!.isSome then
+      if let some h := (c.ownIn? i (c.loaded i)).bind (·.entryItem extName decl) then rows := rows.push (c.name i, h)
+      continue
+    let group := (c.entriesIn x i (c.loaded i)).filter (key · == decl)
+    unless group.isEmpty do rows := rows.push (c.name i, entryDigest (keyedEntriesValue group))
+  return (Answer.ordered rows, #[])
+
 /-- `ordered` over every closure module that has an item under the key in the view `s` chooses: `item i v`. -/
 private def Closure.fold (c : Closure) (s : Selector) (item : Nat → View → Option Digest) : Digest := Id.run do
   let mut rows := #[]
@@ -526,7 +542,8 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
     | some .public => (Answer.visibility .public, #[])
     | some .private => (Answer.visibility .private, #[])
     | none => (.absent, #[])
-  | .entry => c.entryAnswer n q.names[1]!
+  | .entry =>
+    if n == indirectModUseExt.name then c.indirectAnswer q.names[1]! else c.entryAnswer n q.names[1]!
   | .modEntries =>
     let some i := c.env.header.moduleName2Idx[q.names[1]!]? | return (.absent, #[])
     let some v := c.view? s i | return (.absent, #[])
