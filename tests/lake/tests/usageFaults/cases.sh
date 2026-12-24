@@ -1258,6 +1258,7 @@ cl_files() {
 cl_parser_s0() { cl_files; }
 cl_probe_snap() {
   cat > P.lean <<'EOF'
+import Lean
 import T.A
 open Lean Compiler LCNF
 #eval show CoreM Unit from do
