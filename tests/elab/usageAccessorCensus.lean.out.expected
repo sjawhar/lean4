@@ -68,7 +68,18 @@ Lean/Meta/Match/MatcherInfo.lean
   noteFoundPrivate [privateConst]
 Lean/Meta/SynthInstance.lean
   noteUsageInstance [loaded]
+  noteTreeKeyed [loaded]
   noteUsageInstance [loaded]
+  noteUsageInstance [loaded]
+  noteTreeKeyed [loaded]
+  noteUsageInstance [loaded]
+Lean/Meta/Tactic/Grind/KeyedReads.lean
+  noteTreeKeyed [loaded]
+Lean/Meta/Tactic/Simp/KeyedReads.lean
+  noteTreeKeyed [loaded]
+  noteTreeKeyed [loaded]
+Lean/Meta/Tactic/Simp/Types.lean
+  noteTreeWhole [loaded]
 Lean/Namespace.lean
   noteUsageScope [loaded]
 Lean/ReducibilityAttrs.lean
@@ -79,8 +90,10 @@ Lean/Structure.lean
   noteFoundProvider [provider]
 Lean/Util/CollectAxioms.lean
   noteFoundProvider [provider]
+Lean/Util/UsedByChecks.lean
+  noteFound [publicConst, privateConst, provider]
 Init/Meta/Defs.lean
   getGithash [closure]
-files read: over 1000: true, call sites: 65
+files read: over 1000: true, call sites: 74
 unannotated: 0
 selectors the writer does not ask: 0
