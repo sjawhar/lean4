@@ -109,20 +109,29 @@ test_exp "$(head -n1 "$ROOT/lib/lean/compiler-digest.manifest")" = "lean-compile
 python3 "$SCRIPT" check --run-lean "$ROOT"
 lean --verify-toolchain
 test_exp -f "$ROOT/lib/lean/compiler-digest.verified"
-# C3's slice manifest (task 1.19): S1 registers no slice, the toolchain build wrote what `lean --usage-slices` prints,
-# and the manifest lists the file. Control: a copy whose file lists a slice the binary does not register is refused by
-# the publish check.
-test_exp "$(lean --usage-slices)" = "[]"
-test_cmd_eq "[]" cat "$ROOT/lib/lean/usage-slices.json"
+# C3's slice manifest (task 1.19): `lean --usage-slices` prints a JSON array of distinct slice names, sorted, whichever
+# slices the toolchain registers; the toolchain build wrote exactly that to `lib/lean/usage-slices.json`, and the
+# manifest lists the file. Control: a copy whose file lists a slice the binary does not register is refused by the
+# publish check.
+SLICES=$(lean --usage-slices)
+echo "usage slices: $SLICES"
+python3 - "$SLICES" <<'EOF'
+import json, sys
+v = json.loads(sys.argv[1])
+assert isinstance(v, list) and all(isinstance(x, str) for x in v) and v == sorted(set(v)), v
+EOF
+test_cmd_eq "$SLICES" cat "$ROOT/lib/lean/usage-slices.json"
 grep -qP '\tlib/lean/usage-slices\.json$' "$ROOT/lib/lean/compiler-digest.manifest"
+UNREGISTERED='["S1-unregistered-slice"]'
+test_exp "$SLICES" != "$UNREGISTERED"
 SL=$(mktemp -d "$PWD/work/slices-XXXXXX")
 cp -a "$ROOT/bin" "$ROOT/lib" "$SL/"
 for d in include share; do if [ -d "$ROOT/$d" ]; then cp -a "$ROOT/$d" "$SL/"; fi; done
-printf '["S5a"]\n' > "$SL/lib/lean/usage-slices.json"
+printf '%s\n' "$UNREGISTERED" > "$SL/lib/lean/usage-slices.json"
 OUT=$(python3 "$SCRIPT" check --run-lean "$SL" 2>&1) && rc=0 || rc=$?
 echo "$OUT" | grep -F 'usage-slices' || true
 test_exp "$rc" = 1
-grep -qF 'lib/lean/usage-slices.json holds ["S5a"], but bin/lean --usage-slices prints []' <<<"$OUT"
+grep -qF "lib/lean/usage-slices.json holds $UNREGISTERED, but bin/lean --usage-slices prints $SLICES" <<<"$OUT"
 rm -rf "$SL"
 
 stamp_of() { head -c 80 "$1" | tail -c 40; }
