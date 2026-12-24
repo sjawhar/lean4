@@ -1,125 +1,81 @@
-import Lean
-open Lean
-
+import Lean.Util.ModuleUsage.Trace
 /-!
 The questions that reads of the environment's module data and of the githash ask (`module`, `modules`, `moduleIdx`,
-`moduleOrder`, `toolchainInfo`), from the recorder's snapshot (`Lean.Util.UsedByChecks`). Each check reads modules that
-no other check reads, and a check that
-requires the absence of a question that the recorder keeps as one flag per process (`modules`, `toolchainInfo`) runs
-before the check that asks it. Every read is an argument of an IO step that is not inlined (`now`), so that the compiler
-cannot move it past the snapshot that follows it.
+`moduleOrder`, `modulesUnder`, `toolchainInfo`), from the `.qtrace` record that `lean --qtrace` writes for a module
+whose commands each make one such read: each read's questions are listed under the command that made it, and a read
+that must ask nothing more asks nothing more.
 -/
+open Lean ModuleUsage
 
-/-- The questions recorded so far. -/
-structure Asked where
-  members : Array Name
-  moduleList : Bool
-  idxs : Array Name
-  orders : Array (Name × Name)
-  toolchainInfo : Bool
-
-def asked : IO Asked := do
-  return {
-    members := ← usageReadModuleMembers
-    moduleList := ← usageModuleListRead
-    idxs := ← usageReadModuleIdxs
-    orders := ← usageReadModuleOrders
-    toolchainInfo := ← usageToolchainInfoRead }
-
-/-- `x`, as an IO step that the compiler cannot inline: `x` is computed before it. -/
-@[noinline] def now (x : α) : IO α := pure x
-
-def asksOrder (o : Asked) (a b : Name) : Bool :=
-  o.orders.any fun (x, y) => x == a && y == b || x == b && y == a
-
-#eval show IO Unit from do
-  enableUsageRecording
-  enableUsageReads
-
-/-! A handle's position read as a number asks `module` and `moduleIdx`; a membership test alone asks no `moduleIdx`. -/
-
-/-- info: module: true, moduleIdx: true -/
-#guard_msgs in
+def mainSrc : String := "import Lean
+open Lean
+#eval show CoreM Unit from do logInfo m!\"idx {((← getEnv).getModuleIdx? `Lean.Data.Trie).map (·.toNat)}\"
+#eval show CoreM Unit from do logInfo m!\"member {((← getEnv).getModuleIdx? `Lean.Data.RBMap).isSome}\"
+#eval show CoreM Unit from do logInfo m!\"absent {((← getEnv).getModuleIdx? `Absent.Module).isNone}\"
 #eval show CoreM Unit from do
   let env ← getEnv
-  let n? ← now ((env.getModuleIdx? `Lean.Data.Trie).map (·.toNat))
-  let a ← asked
-  logInfo m!"module: {a.members.contains `Lean.Data.Trie}, moduleIdx: {n?.isSome && a.idxs.contains `Lean.Data.Trie}"
-
-/-- info: module: true, moduleIdx: false -/
-#guard_msgs in
+  let some a := env.getModuleIdx? `Lean.Data.Position | throwError \"no Position\"
+  let some b := env.getModuleIdx? `Lean.Data.Json.Basic | throwError \"no Json.Basic\"
+  logInfo m!\"order {compare a b != .eq}\"
 #eval show CoreM Unit from do
   let env ← getEnv
-  let found ← now <| (env.getModuleIdx? `Lean.Data.RBMap).isSome
-  let a ← asked
-  logInfo m!"module: {found && a.members.contains `Lean.Data.RBMap}, moduleIdx: {a.idxs.contains `Lean.Data.RBMap}"
+  let some a := env.getModuleIdx? `Lean.Data.Lsp.Basic | throwError \"no Lsp.Basic\"
+  let some b := env.getModuleIdx? `Lean.Data.PersistentHashMap | throwError \"no PersistentHashMap\"
+  let m : Std.HashMap ModuleIdx Nat := ({} : Std.HashMap ModuleIdx Nat).insert a 1 |>.insert b 2
+  logInfo m!\"map {m.fold (init := #[]) fun acc i _ => acc.push i.module} {a == a && !(a == b)}\"
+#eval show CoreM Unit from do logInfo m!\"list {!(← getEnv).header.moduleNames.isEmpty}\"
+#eval show CoreM Unit from do logInfo m!\"under {Lean.Compiler.LCNF.usesModuleFrom (← getEnv) `Lean}\"
+#eval show CoreM Unit from do logInfo m!\"githash {!Lean.githash.isEmpty}\"
+"
 
-/-- info: module: true, moduleIdx: false -/
+def require (ok : Bool) (msg : String) : IO Unit := unless ok do throw (IO.userError msg)
+
+/-- The kinds the reads above ask. -/
+def envKinds : Array QKind := #[.module, .modules, .moduleIdx, .moduleOrder, .modulesUnder, .toolchainInfo]
+
+def has (qs : Array Question) (kind : QKind) (names : Array Name := #[]) (field : Field := .none) : Bool :=
+  qs.any fun q => q.kind == kind && q.field == field && names.all q.names.contains
+
+/-- The word a command's message starts with (`logInfo m!"<word> …"`), or `""` for a command with no message. -/
+def wordOf (text : String) : String :=
+  ((text.splitOn "logInfo m!\"")[1]?.bind (·.splitOn " " |>.head?)).getD ""
+
+/-- info: commands found: true
+position read: module true, moduleIdx true
+membership: module true, moduleIdx false
+absent: module true, moduleIdx false
+compare: moduleOrder true, moduleIdx false
+map keys: moduleIdx or moduleOrder false, modules false
+list: modules true
+usesModuleFrom: modulesUnder Lean anyRuntimeIR true, modules false
+githash: toolchainInfo true, in another command false, unattributed false -/
 #guard_msgs in
-#eval show CoreM Unit from do
-  let env ← getEnv
-  let absent ← now <| (env.getModuleIdx? `UsageTraceEnvReads.NoSuchModule).isNone
-  let a ← asked
-  logInfo m!"module: {absent && a.members.contains `UsageTraceEnvReads.NoSuchModule}, \
-    moduleIdx: {a.idxs.contains `UsageTraceEnvReads.NoSuchModule}"
-
-/-! Comparing two handles asks `moduleOrder` and no `moduleIdx`; equality and use as map keys ask nothing. -/
-
-/-- info: compare: true, lt: true, moduleIdx: false -/
-#guard_msgs in
-#eval show CoreM Unit from do
-  let env ← getEnv
-  let some a := env.getModuleIdx? `Lean.Data.Position | throwError "not imported"
-  let some b := env.getModuleIdx? `Lean.Data.Json.Basic | throwError "not imported"
-  let some c := env.getModuleIdx? `Lean.Data.Format | throwError "not imported"
-  let some d := env.getModuleIdx? `Lean.Data.SMap | throwError "not imported"
-  let ord ← now <| compare a b
-  let afterCompare ← asked
-  let _ ← now <| decide (c < d)
-  let afterLt ← asked
-  let compareAsked := ord != .eq && asksOrder afterCompare `Lean.Data.Position `Lean.Data.Json.Basic &&
-    !asksOrder afterCompare `Lean.Data.Format `Lean.Data.SMap
-  let ltAsked := asksOrder afterLt `Lean.Data.Format `Lean.Data.SMap
-  let idxAsked := [`Lean.Data.Position, `Lean.Data.Json.Basic, `Lean.Data.Format, `Lean.Data.SMap].any
-    afterLt.idxs.contains
-  logInfo m!"compare: {compareAsked}, lt: {ltAsked}, moduleIdx: {idxAsked}"
-
-/-- info: nothing asked: true -/
-#guard_msgs in
-#eval show CoreM Unit from do
-  let env ← getEnv
-  let some a := env.getModuleIdx? `Lean.Data.Lsp.Basic | throwError "not imported"
-  let some b := env.getModuleIdx? `Init.Data.Array.QSort | throwError "not imported"
-  let some c := env.getModuleIdx? `Lean.Data.PersistentHashMap | throwError "not imported"
-  let before ← asked
-  let (names, same) ← now <|
-    let m : Std.HashMap ModuleIdx Nat := ({} : Std.HashMap ModuleIdx Nat).insert a 1 |>.insert b 2 |>.insert c 3
-    (m.fold (init := #[]) fun acc i _ => acc.push i.module, a == a && !(a == b) && m.contains c)
-  let after ← asked
-  let nothing := same && names.size == 3 && after.idxs.size == before.idxs.size &&
-    after.orders.size == before.orders.size && !after.moduleList
-  logInfo m!"nothing asked: {nothing}"
-
-/-! A read that reveals the module list asks `modules`. -/
-
-/-- info: modules before: false, modules after: true -/
-#guard_msgs in
-#eval show CoreM Unit from do
-  let env ← getEnv
-  let before := (← asked).moduleList
-  let n ← now <| env.header.moduleNames.size
-  let after := (← asked).moduleList
-  logInfo m!"modules before: {before}, modules after: {n > 0 && after}"
-
-/-! No read of the githash so far, at startup or since, asks nothing; a read of `Lean.githash` asks `toolchainInfo`. -/
-
-/-- info: read before the hook: false, toolchainInfo: false -/
-#guard_msgs in
-#eval show CoreM Unit from do
-  logInfo m!"read before the hook: {githashReadUnhooked ()}, toolchainInfo: {(← asked).toolchainInfo}"
-
-/-- info: toolchainInfo: true -/
-#guard_msgs in
-#eval show CoreM Unit from do
-  let h ← now <| Lean.githash
-  logInfo m!"toolchainInfo: {!h.isEmpty && (← asked).toolchainInfo}"
+#eval show IO Unit from IO.FS.withTempDir fun dir => do
+  IO.FS.writeFile (dir / "B.lean") mainSrc
+  let out ← IO.Process.output {
+    cmd := "lean", cwd := dir
+    args := #[s!"--root={dir}", "-o", "B.olean", "--qtrace=B.qtrace",
+      s!"--qtrace-identity={String.mk (List.replicate 64 '0')}", "B.lean"] }
+  require (out.exitCode == 0) s!"lean B failed ({out.exitCode}):\n{out.stdout}\n{out.stderr}"
+  let t ← IO.ofExcept <| Trace.decode? (← IO.FS.readBinFile (dir / "B.qtrace"))
+  let src := mainSrc.toUTF8
+  let cmds := t.commands.map fun c =>
+    (wordOf (String.fromUTF8! (src.extract c.startPos c.stopPos)),
+      c.questions.filterMap fun i => let q := t.questions[i]!.1; if envKinds.contains q.kind then some q else none)
+  let at_ (w : String) : Array Question := (cmds.find? (·.1 == w)).elim #[] (·.2)
+  let words := ["idx", "member", "absent", "order", "map", "list", "under", "githash"]
+  let mapped := #[`Lean.Data.Lsp.Basic, `Lean.Data.PersistentHashMap]
+  let ordered := #[`Lean.Data.Position, `Lean.Data.Json.Basic]
+  let mapPositions := (at_ "map").any fun q =>
+    (q.kind == .moduleIdx || q.kind == .moduleOrder) && q.names.any mapped.contains
+  let githashElsewhere := cmds.any fun (w, qs) => w != "githash" && has qs .toolchainInfo
+  let unattributed := t.unattributed.any fun i => t.questions[i]!.1.kind == .toolchainInfo
+  IO.println s!"commands found: {words.all fun w => cmds.any (·.1 == w)}
+position read: module {has (at_ "idx") .module #[`Lean.Data.Trie]}, moduleIdx {has (at_ "idx") .moduleIdx #[`Lean.Data.Trie]}
+membership: module {has (at_ "member") .module #[`Lean.Data.RBMap]}, moduleIdx {has (at_ "member") .moduleIdx #[`Lean.Data.RBMap]}
+absent: module {has (at_ "absent") .module #[`Absent.Module]}, moduleIdx {has (at_ "absent") .moduleIdx #[`Absent.Module]}
+compare: moduleOrder {has (at_ "order") .moduleOrder ordered}, moduleIdx {(at_ "order").any (·.kind == .moduleIdx)}
+map keys: moduleIdx or moduleOrder {mapPositions}, modules {has (at_ "map") .modules}
+list: modules {has (at_ "list") .modules}
+usesModuleFrom: modulesUnder Lean anyRuntimeIR {has (at_ "under") .modulesUnder #[`Lean] .anyRuntimeIR}, modules {has (at_ "under") .modules}
+githash: toolchainInfo {has (at_ "githash") .toolchainInfo}, in another command {githashElsewhere}, unattributed {unattributed}"
