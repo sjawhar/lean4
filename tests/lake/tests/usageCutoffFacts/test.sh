@@ -238,7 +238,9 @@ python3 - c/.lake/build/ir/C/M.setup.json > setup.out <<'EOF'
 import json, sys
 arts = json.load(open(sys.argv[1]))["importArts"]
 for m in sorted(arts):
-    print(m, sum(len(part) for part in arts[m]))
+    # an entry is the parts' arrays, or an object with them as `arts` beside the contribution record `contrib`
+    parts = arts[m]["arts"] if isinstance(arts[m], dict) else arts[m]
+    print(m, sum(len(part) for part in parts))
 EOF
 cat setup.out
 test_cmd_eq "C.N 1
