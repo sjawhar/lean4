@@ -76,8 +76,8 @@ func TestR25EagerLostOutputReplayAccounting(t *testing.T) {
 
 			var replays, outageReads atomic.Int32
 			var replayAnswered atomic.Bool
-			read := f.CAS.byteStreamFault
-			f.CAS.byteStreamFault = func(d digest.Digest) error {
+			read := f.fake.CAS.byteStreamFault
+			f.fake.CAS.byteStreamFault = func(d digest.Digest) error {
 				if tc.name == "outage-after-replay" && replayAnswered.Load() && d == b {
 					outageReads.Add(1)
 					return status.Error(codes.Unavailable, "fixture lost contact after the producer answered")
@@ -841,7 +841,7 @@ func TestR25NoBuildCannotReplaceHeldOutputDuringOutage(t *testing.T) {
 	state := lostReaderTraceState(t, root)
 	before := f.buildExecutes()
 	var faults atomic.Int32
-	f.CAS.byteStreamFault = func(d digest.Digest) error {
+	f.fake.CAS.byteStreamFault = func(d digest.Digest) error {
 		if d == a {
 			faults.Add(1)
 			f.probeUnavailable.Store(true)
