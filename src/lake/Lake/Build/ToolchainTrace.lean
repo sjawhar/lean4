@@ -27,7 +27,8 @@ runtime's objects and libraries, and the libraries of `lib/lean` that Lean's lin
 `ToolchainTraces.nativeCompile` or `ToolchainTraces.nativeLink`, the exact SHA-256 of each such file. So does a
 postponed code generation, which runs `leanir`: its trace holds `ToolchainTraces.leanir`, the exact SHA-256 of the files
 of `leanir` (`leanirFile`). Every trace takes the manifest's lines: the build's admission checks every listed file
-against them before any reuse route.
+against them before any reuse route. A native step reuses its output only when every tool it runs is one of the
+bundle's files (`ToolchainTraces.bundle`), which admission bound: no tool outside the admitted toolchain is keyed.
 -/
 
 open System Lean
@@ -47,13 +48,14 @@ def leanPrograms : Array String :=
   #["cadical", "lake", "lean", "leanc", "leanchecker", "leanexport", "leanir", "leanmake", "leantar"]
 
 /--
-Whether a native compile of a Lean C file can read the toolchain file `rel` (a path of the manifest): a header
-(`include/`), a program of `bin/` but Lean's own (`leanPrograms`), which leaves the bundled C compiler, linker and
-archiver, or a file of `lib/` outside `lib/lean/`: the libraries those programs load, the compiler's resource directory,
-and the C runtime's objects and libraries.
+Whether the toolchain file `rel` (a path of the manifest) is part of the native-tool bundle that a native compile of a
+Lean C file can run or read: a header (`include/`), a program of `bin/` but Lean's own (`leanPrograms`), which leaves
+the bundled C compiler, linker and archiver, a file of `libexec/` (the programs those run in turn, such as a bundled
+`gcc`'s `cc1`, `collect2` and `lto1`), or a file of `lib/` outside `lib/lean/`: the libraries those programs load, the
+compiler's resource directory, and the C runtime's objects and libraries.
 -/
 public def nativeCompileFile (rel : String) : Bool :=
-  if rel.startsWith "include/" then true
+  if rel.startsWith "include/" || rel.startsWith "libexec/" then true
   else if rel.startsWith "lib/" then !rel.startsWith "lib/lean/"
   else match rel.dropPrefix? "bin/" with
     | some name =>
@@ -95,10 +97,13 @@ public def leanirFile (rel : String) : Bool :=
 /--
 The toolchain's traces of the files its stamp does not cover (`ToolchainTraces`), from the exact SHA-256 that the
 toolchain's manifest lists for each file outside the compiler's identity, in the manifest's order: of the files an
-import of a module outside the compiler loads, of those a native compile can read (`nativeCompileFile`), of those a
-native link can read (`nativeLinkFile`), and of those of `leanir` (`leanirFile`). A toolchain without `compilerDigest`
-has the githash as its stamp: then each is nil. A toolchain whose manifest cannot be read or names another digest:
-each is its githash, which every commit moves.
+import of a module outside the compiler loads, of those a native compile can read (`nativeCompileFile`: the
+native-tool bundle), of those a native link can read (`nativeLinkFile`), and of those of `leanir` (`leanirFile`); and
+the real paths of the bundle's files that lie inside the toolchain's directory (`ToolchainTraces.bundle`), which a
+native step's tools must be among to reuse its output (`Lake.Internal.nativeReuse`). A bundle file that is a symbolic
+link resolving outside the toolchain is not a member: admission binds the toolchain's files, not what a link names. A
+toolchain without `compilerDigest` has the githash as its stamp: then each trace is nil. A toolchain whose manifest
+cannot be read or names another digest: each trace is its githash, which every commit moves. Neither has a bundle.
 -/
 public def toolchainTraces (lean : LeanInstall) : BaseIO ToolchainTraces := do
   if lean.compilerDigest.isEmpty then
@@ -107,6 +112,7 @@ public def toolchainTraces (lean : LeanInstall) : BaseIO ToolchainTraces := do
       nativeCompile := .nil "toolchain native files"
       nativeLink := .nil "toolchain native files"
       leanir := .nil "toolchain leanir files"
+      bundle := #[]
     }
   let fallback (what : String) := BuildTrace.ofHash (pureHash lean.githash) s!"{what}, commit {lean.githash}"
   let fallbacks : ToolchainTraces := {
@@ -114,14 +120,17 @@ public def toolchainTraces (lean : LeanInstall) : BaseIO ToolchainTraces := do
     nativeCompile := fallback "toolchain native files"
     nativeLink := fallback "toolchain native files"
     leanir := fallback "toolchain leanir files"
+    bundle := #[]
   }
   match ← (Lean.Toolchain.readManifest lean.sysroot).toBaseIO with
   | .ok (.ok m) =>
     unless m.digest == lean.compilerDigest do return fallbacks
+    let root := ((← (IO.FS.realPath lean.sysroot).toBaseIO).toOption.getD lean.sysroot).toString ++ "/"
     let mut modules := Hash.nil
     let mut compile := Hash.nil
     let mut link := Hash.nil
     let mut leanir := Hash.nil
+    let mut bundle := #[]
     for p in m.paths do
       if (m.normalized? p).isSome then continue
       let line := Hash.ofString s!"{p}\t{(m.exact? p).getD ""}"
@@ -129,6 +138,10 @@ public def toolchainTraces (lean : LeanInstall) : BaseIO ToolchainTraces := do
         modules := modules.mix line
       if nativeCompileFile p then
         compile := compile.mix line
+        let file := lean.sysroot / p
+        if let .ok real ← (IO.FS.realPath file).toBaseIO then
+          if real.toString.startsWith root then
+            bundle := bundle.push real.toString
       if nativeLinkFile p then
         link := link.mix line
       if leanirFile p then
@@ -138,6 +151,7 @@ public def toolchainTraces (lean : LeanInstall) : BaseIO ToolchainTraces := do
       nativeCompile := .ofHash compile "toolchain files of a native compile"
       nativeLink := .ofHash link "toolchain files of a native link"
       leanir := .ofHash leanir "toolchain files of leanir"
+      bundle
     }
   | _ => return fallbacks
 
