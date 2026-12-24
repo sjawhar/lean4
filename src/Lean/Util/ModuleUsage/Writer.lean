@@ -161,7 +161,7 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo)
     match exts.find? r.a with
     | none => { acc with io := acc.io.push s!"unknown extension:{r.a}" }
     | some x =>
-      if x.ext.usagePolicy.declKeyed && x.ext.entryKey?.isSome then
+      if (x.ext.usagePolicy.declKeyed || x.ext.usagePolicy.keyedEntries) && x.ext.entryKey?.isSome then
         each acc fun s => { kind := .entry, names := #[r.a, r.b], selector := s }
       else if x.ext.usagePolicy.moduleEntries then
         match env.getModuleIdxFor? r.b with

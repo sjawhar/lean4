@@ -325,12 +325,13 @@ def specKeys (d : OwnData) : Array (Digest × Name) :=
     unsafe unsafeCast (d.entriesOf (PersistentEnvExtension.name Compiler.LCNF.Specialize.specCacheExt))
   (specKeysOf (es.map fun e => (e.key, e.declName))).qsort (·.1.lt ·.1)
 
-/-- The `entry` item of extension `ext` and declaration `decl`: the digest of the view's entries for `decl`, as a
-workspace module's record digests them (`ownReadDigestsAt`). -/
+/-- The `entry` item of extension `ext` and key `decl`: the digest of the view's entries under `decl` (a declaration of
+a declaration-keyed extension, or a stored key of a keyed-entries one), as a workspace module's record digests them
+(`ownReadDigestsAt`). -/
 private def entryItem (d : OwnData) (ext decl : Name) : Option Digest := do
   guard (d.keyed && d.view != .ir)
   let x ← d.ext? ext
-  guard x.usagePolicy.declKeyed
+  guard (x.usagePolicy.declKeyed || x.usagePolicy.keyedEntries)
   let key ← x.entryKey?
   let group := (d.entriesOf ext).filter (key · == decl)
   if group.isEmpty then none else some (entryDigest (keyedEntriesValue group))
@@ -339,7 +340,7 @@ private def entryItem (d : OwnData) (ext decl : Name) : Option Digest := do
 private def entryRows (d : OwnData) (ext : Name) : Array (Name × Digest) := Id.run do
   unless d.keyed && d.view != .ir do return #[]
   let some x := d.ext? ext | return #[]
-  unless x.usagePolicy.declKeyed do return #[]
+  unless x.usagePolicy.declKeyed || x.usagePolicy.keyedEntries do return #[]
   let some key := x.entryKey? | return #[]
   let (indices, groups) := keyedGroups (d.entriesOf ext) fun e => some (key e)
   let rows := indices.foldl (init := #[]) fun acc n i => acc.push (n, entryDigest (keyedEntriesValue groups[i]!))
