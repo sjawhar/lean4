@@ -2798,7 +2798,7 @@ def Module.usageSpec (mod : Module) (presetup : ModulePreSetup) (setup : ModuleS
   | .error e => return .error e
 
 /-- Where a part of an entry's outputs (`Lake.Usage.outputParts`) goes in the module's build directory. -/
-def Module.outputPartFile? (mod : Module) : String → Option FilePath
+public def Module.outputPartFile? (mod : Module) : String → Option FilePath
   | "olean" => some mod.oleanFile
   | "olean.server" => some mod.oleanServerFile
   | "olean.private" => some mod.oleanPrivateFile

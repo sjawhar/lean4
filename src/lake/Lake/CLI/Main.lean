@@ -469,6 +469,34 @@ def lakeLongOption : (opt : String) → CliM PUnit
 | "--graph-record" => do
   let file ← takeOptArg "--graph-record" "OneGraph record path"
   modifyThe LakeOptions ({· with usage.graphRecord? := some file})
+| "--part-digests" => do
+  let file ← takeOptArg "--part-digests" "part digests path"
+  modifyThe LakeOptions ({· with usage.partDigests? := some file})
+| "--clean-manifest" => do
+  let file ← takeOptArg "--clean-manifest" "manifest"
+  modifyThe LakeOptions ({· with usage.cleanManifest? := some file})
+| "--confirm-manifest" => do
+  let file ← takeOptArg "--confirm-manifest" "manifest"
+  modifyThe LakeOptions fun opts => {opts with usage.confirmManifests := opts.usage.confirmManifests.push file}
+| "--audit-run" => do
+  let id ← takeOptArg "--audit-run" "audit run"
+  modifyThe LakeOptions ({· with usage.auditRun? := some id})
+| "--attempt" => do
+  let some n ← (·.toNat?) <$> takeOptArg "--attempt" "run attempt"
+    | error "argument to `--attempt` should be a natural number"
+  modifyThe LakeOptions ({· with usage.attempt? := some n})
+| "--run" => do
+  let id ← takeOptArg "--run" "workflow run"
+  modifyThe LakeOptions ({· with usage.run? := some id})
+| "--target" => do
+  let store ← takeOptArg "--target" "store directory or URL"
+  modifyThe LakeOptions ({· with usage.target? := some store})
+| "--staging" => do
+  let store ← takeOptArg "--staging" "store directory or URL"
+  modifyThe LakeOptions ({· with usage.staging? := some store})
+| "--evidence" => do
+  let file ← takeOptArg "--evidence" "evidence file"
+  modifyThe LakeOptions ({· with usage.evidence? := some file})
 -- Store options (`lake cache usage-*`)
 | "--outputs" => do
   let dir ← takeOptArg "--outputs" "directory of a compile's outputs"
@@ -489,8 +517,9 @@ def lakeLongOption : (opt : String) → CliM PUnit
   let builder ← takeOptArg "--builder" "builder"
   modifyThe LakeOptions ({· with usageStore.builder? := some builder})
 | "--manifest" => do
-  let commit ← takeOptArg "--manifest" "commit"
-  modifyThe LakeOptions ({· with usageStore.manifest? := some commit})
+  let m ← takeOptArg "--manifest" "commit, manifest or builder"
+  modifyThe LakeOptions fun opts =>
+    {opts with usageStore.manifest? := some m, usage.manifests := opts.usage.manifests.push m}
 | "--unreferenced-for" => do
   let d ← takeOptArg "--unreferenced-for" "duration"
   modifyThe LakeOptions ({· with usageStore.unreferencedFor? := some d})
@@ -1331,11 +1360,21 @@ protected def usage : CliM PUnit := do
   | "identity" => noArgsRem do Lake.Usage.identityCli opts.usage
   | "audit" =>
     let sub ← takeArg "audit command"
-    unless sub == "sample" do throw <| CliError.unknownCommand s!"usage audit {sub}"
     noArgsRem do
-    let ws ← loadWorkspace (← mkLoadConfig opts)
     let json := match opts.outFormat with | .json => true | _ => false
-    exit <| ← Lake.Usage.auditSampleCli ws (mkBuildConfig opts) opts.usage json
+    match sub with
+    | "sample" =>
+      let ws ← loadWorkspace (← mkLoadConfig opts)
+      exit <| ← Lake.Usage.auditSampleCli ws (mkBuildConfig opts) opts.usage json
+    | "clean" =>
+      let sel ← usageStoreSelection opts
+      let lakeMode? ← if opts.usage.cleanManifest?.isSome then pure none else do
+        let ws ← loadWorkspace (← mkLoadConfig opts)
+        pure (some ({ws, cfg := mkBuildConfig opts, lake := ← IO.appPath} : Lake.Usage.CleanLakeMode))
+      exit <| ← Lake.Usage.auditCleanCli sel opts.usage opts.usageStore.commit? json lakeMode?
+    | "ingest" =>
+      exit <| ← Lake.Usage.auditIngestCli (← usageStoreSelection opts) opts.usage opts.usageStore.commit? json
+    | _ => throw <| CliError.unknownCommand s!"usage audit {sub}"
   | "control" =>
     let sub ← takeArg "control command"
     noArgsRem do
@@ -1344,6 +1383,7 @@ protected def usage : CliM PUnit := do
     match sub with
     | "show" => exit <| ← Lake.Usage.controlShowCli sel opts.usage json
     | "init" => exit <| ← Lake.Usage.controlInitCli sel opts.usage json
+    | "enable" => exit <| ← Lake.Usage.controlEnableCli sel opts.usage json
     | "disable" =>
       exit <| ← Lake.Usage.controlDisableCli sel opts.usage opts.usageStore.commit? sel.env.leanGithash json
     | _ => throw <| CliError.unknownCommand s!"usage control {sub}"

@@ -6,6 +6,7 @@ module
 
 prelude
 public import Lake.Build.Module
+public import Lake.Build.Usage.Manifest
 import Lake.Build.Common
 import Lake.Util.Sha256
 import Init.Data.Random
@@ -220,5 +221,227 @@ public def ControlUpdate.report : ControlUpdate → String × UInt32
   | .stale why => (s!"usage control: stale: {why}", 3)
   | .refused why => (s!"usage control: refused: {why}", 4)
   | .unreadable why => (s!"usage control: UNKNOWN: {why}", 2)
+
+/--
+Re-enables the cutoff (`Control.enable`) on the audit `r` of run `run`, through `updateControl`: only while
+`AuditRecord.enableRefusal?` finds nothing against the control read there (the store at `target`, whose shared store's
+root is `shared?`), which the write is conditional on.
+-/
+public def enableControl (s : Store) (r : AuditRecord) (run target : String) (shared? : Option String) :
+    IO (Except String ControlUpdate) := do
+  let now := rfc3339OfSecs (← wallClockSecs).toNat
+  updateControl s none fun c _ =>
+    match r.enableRefusal? run target shared? c with
+    | some why => .error (.refused s!"ctl/audits/{run}: {why}; nothing written")
+    | none => .ok (c.enable run r.commit r.toolchain now)
+
+/-! ## Objects under the store's root -/
+
+/-- The root of `s` as an audit record names it (`AuditRecord.target`, `staging`): the shared store's URL root when `s`
+has a shared backend, else its local directory. -/
+public def Store.rootName (s : Store) : String :=
+  match s.shared? with
+  | some sh => sh.root
+  | none => s.root.toString
+
+/-- Creates the object `path` under the store's root with `bytes` only if there is none (`x-goog-if-generation-match:
+0`, or a link of a file of its own locally, which fails if the name exists): `false`, writing nothing, when one is
+there. -/
+public def Store.createObject (s : Store) (path : String) (bytes : ByteArray) : IO (Except String Bool) := do
+  if let some sh := s.shared? then
+    let url := sh.service.remoteUsageUrl path
+    let some text := String.fromUTF8? bytes | return .error s!"{url}: not UTF-8"
+    return ← tryLog do
+      let r ← sh.service.putRemoteObjectIf url text "0"
+      if r.code == 200 || r.code == 201 then return true
+      if r.code == 412 then return false
+      error s!"{url}: the write got HTTP {r.code}"
+  let file := s.root / path
+  let create : IO Bool := do
+    createParentDirs file
+    let tmp : FilePath := s!"{file}.new.{← IO.Process.getPID}.{(← IO.getRandomBytes 8).foldl (· * 256 + ·.toNat) 0}"
+    try
+      IO.FS.writeBinFile tmp bytes
+      match ← (IO.FS.hardLink tmp file).toBaseIO with
+      | .ok () => return true
+      | .error (.alreadyExists ..) => return false
+      | .error e => throw e
+    finally
+      discard <| (removeFileIfExists tmp).toBaseIO
+  match ← create.toBaseIO with
+  | .ok b => return .ok b
+  | .error e => return .error s!"{file}: {e}"
+
+/-- The manifest that a command's argument names: a shared store's object (`<root>/usage/v1/<path>`, read with that
+store's token), or a file. With its bytes, which `AuditRecord.manifestSha256` names. -/
+public def loadManifestArg (arg : String) : IO (Manifest × ByteArray) := do
+  let bytes ← if isStoreUrl arg then
+      match arg.splitOn ("/" ++ storeLayout ++ "/") with
+      | [pre, path] =>
+        let sh ← IO.ofExcept (SharedStore.ofUrl (pre ++ "/" ++ storeLayout))
+        match ← sh.getObject? path with
+        | .ok (some b) => pure b
+        | .ok none => throw <| IO.userError s!"{arg}: there is no such manifest"
+        | .error e => throw <| IO.userError s!"{arg}: {e}"
+      | _ => throw <| IO.userError s!"{arg}: a manifest URL names an object under a store's `/{storeLayout}/`"
+    else IO.FS.readBinFile arg
+  match Manifest.ofBytes? bytes with
+  | .ok m => return (m, bytes)
+  | .error e => throw <| IO.userError s!"{arg}: {e}"
+
+/-! ## The clean audit, and the ingestion of the merge-queue sample -/
+
+/-- One compile of a module as an audit compares it: the compile identity it is of, if known, and each output part with
+its SHA-256 (`none`: the compile did not make it). -/
+public structure CompileParts where
+  identity : Option Sha256
+  parts : Array (String × Option Sha256)
+
+public def CompileParts.ofManifest (m : ManifestModule) : CompileParts :=
+  {identity := some m.identity, parts := m.parts.map fun (p, d?) => (p, d?.map (·.sha256))}
+
+def partOf (parts : Array (String × Option Sha256)) (p : String) : Option Sha256 :=
+  (parts.findSome? fun (q, d?) => if q == p then some d? else none).join
+
+/-- The parts among `among` on which `a` and `b` differ: made by one and not the other, or with other bytes. -/
+public def partsDiffering (among : Array String) (a b : Array (String × Option Sha256)) : Array String :=
+  among.filter fun p => partOf a p != partOf b p
+
+/-- What an audit found for one kept module (`CleanModule`). -/
+public inductive CleanOutcome where
+  /-- Its clean compile made what the cutoff build kept. -/
+  | same
+  /-- Its clean compile is of another identity, or there is none, as `why` says: nothing to compare. -/
+  | notComparable (why : String)
+  /-- Its clean compile differs on `parts`; no fresh compiles were given to confirm it. -/
+  | needsConfirmation (parts : Array String)
+  /-- Two more fresh compiles agree with each other and differ from the kept outputs on `parts`: a wrong keep. -/
+  | confirmed (parts : Array String)
+  /-- Fresh compiles of it differ from each other on `parts` (or agree with the kept outputs where the clean one did
+  not): the compile is not deterministic, so its keep is neither confirmed nor cleared. -/
+  | nondeterministic (parts : Array String)
+
+/-- One kept module of a cutoff build (`source` names its manifest) and what the audit found. -/
+public structure CleanModule where
+  module : Name
+  source : String
+  outcome : CleanOutcome
+
+/--
+The first step for one kept module: its clean compile `clean?` against what the cutoff build in `source` kept (`kept`),
+over the parts `among`: `.error why` when there is nothing to compare (no clean compile, an unknown or another
+identity), else the parts that differ (none: the same).
+-/
+public def compareClean (kept : CompileParts) (clean? : Option CompileParts) (among : Array String) (source : String) :
+    Except String (Array String) :=
+  match clean? with
+  | none => .error "it has no clean compile"
+  | some c =>
+    match c.identity, kept.identity with
+    | some ci, some ki =>
+      if ci != ki then .error s!"identity {ci} here, {ki} in {source}" else .ok (partsDiffering among kept.parts c.parts)
+    | _, _ => .error "its compile identity is not known"
+
+/-- The outcome of a kept module whose clean compile differs on `differs`, given two more fresh compiles of it. -/
+public def confirmMismatch (kept : CompileParts) (differs : Array String) (f1 f2 : CompileParts) (among : Array String) :
+    CleanOutcome :=
+  if f1.identity != kept.identity || f2.identity != kept.identity then
+    .notComparable "a fresh compile is of another identity"
+  else
+    let d12 := partsDiffering among f1.parts f2.parts
+    if !d12.isEmpty then .nondeterministic d12
+    else
+      let dk := partsDiffering among kept.parts f1.parts
+      if dk.isEmpty then .nondeterministic differs else .confirmed dk
+
+/--
+The clean audit's comparison (task 4.6): each kept module (`kept`, with the name of the manifest that says so) against
+its clean compile (`clean`), over the parts `among`; each mismatch against two more fresh compiles (`confirm`, which
+gives `.error why` when they cannot be had for the module), or, without `confirm`, left for confirmation.
+-/
+public def auditKept (kept : Array (String × Name × CompileParts)) (clean : Name → IO (Option CompileParts))
+    (confirm? : Option (Name → IO (Except String (CompileParts × CompileParts)))) (among : Array String) :
+    IO (Array CleanModule) :=
+  kept.mapM fun (source, module, k) => do
+    let outcome ← match compareClean k (← clean module) among source with
+      | .error why => pure (.notComparable why)
+      | .ok differs =>
+        if differs.isEmpty then pure .same
+        else match confirm? with
+          | none => pure (.needsConfirmation differs)
+          | some confirm =>
+            match ← confirm module with
+            | .ok (f1, f2) => pure (confirmMismatch k differs f1 f2 among)
+            | .error why => pure (.notComparable s!"its fresh compiles: {why}")
+    return {module, source, outcome}
+
+/-- An audit's counts: kept modules, those compared (identity equal), not comparable, confirmed mismatches and
+nondeterministic modules, and those left for confirmation. -/
+public structure CleanCounts where
+  kept : Nat
+  compared : Nat
+  notComparable : Nat
+  differ : Nat
+  nondeterministic : Nat
+  confirm : Array Name
+
+public def CleanCounts.of (ms : Array CleanModule) : CleanCounts :=
+  ms.foldl (init := {kept := ms.size, compared := 0, notComparable := 0, differ := 0, nondeterministic := 0,
+    confirm := #[]}) fun c m =>
+    match m.outcome with
+    | .same => {c with compared := c.compared + 1}
+    | .notComparable _ => {c with notComparable := c.notComparable + 1}
+    | .needsConfirmation _ => {c with compared := c.compared + 1, confirm := c.confirm.push m.module}
+    | .confirmed _ => {c with compared := c.compared + 1, differ := c.differ + 1}
+    | .nondeterministic _ => {c with compared := c.compared + 1, nondeterministic := c.nondeterministic + 1}
+
+/-- The lines an audit prints: one per kept module that is not the same, then
+`usage audit: <N> kept modules recompiled, <D> differ`, or `UNKNOWN` when it compared nothing. -/
+public def CleanCounts.lines (c : CleanCounts) (ms : Array CleanModule) : Array String := Id.run do
+  let mut out := #[]
+  for m in ms do
+    match m.outcome with
+    | .same => pure ()
+    | .notComparable why => out := out.push s!"usage audit: not comparable: {m.module} ({m.source}): {why}"
+    | .needsConfirmation ps =>
+      out := out.push s!"usage audit: needs confirmation: {m.module} ({m.source}): {", ".intercalate ps.toList}"
+    | .confirmed ps => out := out.push s!"usage audit: differs: {m.module} ({m.source}): {", ".intercalate ps.toList} (confirmed)"
+    | .nondeterministic ps =>
+      out := out.push s!"usage audit: nondeterministic: {m.module} ({m.source}): {", ".intercalate ps.toList}"
+  if c.compared == 0 then
+    out := out.push s!"usage audit: UNKNOWN: no kept module could be compared ({c.kept} kept, {c.notComparable} not \
+      comparable)"
+  else
+    out := out.push s!"usage audit: {c.compared} kept modules recompiled, {c.differ} differ"
+  return out
+
+/-- The audit as one JSON object (`--json`). -/
+public def CleanCounts.json (c : CleanCounts) (ms : Array CleanModule) : Json :=
+  let outcomeJson (o : CleanOutcome) : String × Json := match o with
+    | .same => ("same", .null)
+    | .notComparable why => ("notComparable", .str why)
+    | .needsConfirmation ps => ("needsConfirmation", Lean.toJson ps)
+    | .confirmed ps => ("confirmed", Lean.toJson ps)
+    | .nondeterministic ps => ("nondeterministic", Lean.toJson ps)
+  Json.mkObj [("kept", Lean.toJson c.kept), ("compared", Lean.toJson c.compared),
+    ("notComparable", Lean.toJson c.notComparable), ("differ", Lean.toJson c.differ),
+    ("nondeterministic", Lean.toJson c.nondeterministic), ("confirm", Lean.toJson (c.confirm.map (·.toString))),
+    ("modules", Lean.toJson <| ms.map fun m =>
+      let (o, detail) := outcomeJson m.outcome
+      Json.mkObj [("module", .str m.module.toString), ("source", .str m.source), ("outcome", .str o),
+        ("detail", detail)])]
+
+/-- The exit code of an audit: 2 when it compared nothing, 1 on a confirmed mismatch, 3 when mismatches wait for
+confirmation, else 0. -/
+public def CleanCounts.exitCode (c : CleanCounts) : UInt32 :=
+  if c.compared == 0 then 2 else if c.differ > 0 then 1 else if !c.confirm.isEmpty then 3 else 0
+
+/-- The reason a disable gives for the confirmed mismatches of `ms`, found by `what` (an audit of a commit, or an
+ingested sample). -/
+public def confirmedReason (what : String) (ms : Array CleanModule) : String :=
+  let confirmed := ms.filterMap fun m => match m.outcome with
+    | .confirmed ps => some s!"{m.module} ({", ".intercalate ps.toList})"
+    | _ => none
+  s!"{what}: {confirmed.size} kept module(s) differ from two fresh compiles that agree: {", ".intercalate confirmed.toList}"
 
 end Lake.Usage
