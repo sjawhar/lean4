@@ -17,8 +17,10 @@ directories with that directory's own real path: a spelling under the `sysroot` 
 of the `libDir` only (a `libDir` that is a link out of the `sysroot`) stays in the record, and so does a load by
 compile-time code or of a file the manifest does not list. A socket operation (`tcp`, `udp`) and a read of
 `LD_LIBRARY_PATH` give no key; an object the loader mapped after startup with all its bytes (a plugin's dependency) is
-keyed with a check of those bytes, and one that matched no file at its path (`mapping`) gives no key. The module's
-record carries the checks no file Lake hashes covers, and `ModuleReads.trace?` makes them.
+keyed with a check of those bytes, and one that matched no file at its path (`mapping`) gives no key; each place the
+loader's search for such an object looked at (`dlsearch`) is keyed with a check of what it saw there, and a search the
+record could not bind gives no key. The module's record carries the checks no file Lake hashes covers, and
+`ModuleReads.trace?` makes them: a library put where the search found nothing fails its check.
 -/
 open Lake System Lean
 
@@ -164,6 +166,26 @@ def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (r
   check (!v.reads.known && v.reads.first? == some (lib, "dlopen")) "a dlopen without bytes: no key"
   let v ← verdictOf dir real #[#[lib, "mapping", "c", "unmatched", "", "", "0", ""]] ranFrom
   check (!v.reads.known && v.reads.first? == some (lib, "mapping")) "an unmatched mapping: no key"
+  -- The loader's search for a library a load pulled in (`dlsearch`): each place it looked at is keyed with a check of
+  -- what it saw there (nothing, a `glibc-hwcaps` listing, a directory, the file it took); a search the record could not
+  -- bind, and a file seen without its bytes, give no key
+  let d1 := (← IO.FS.realPath dir).toString ++ "/d1"
+  let searched := #[
+    #[s!"{d1}/libdep.so", "dlsearch", "c", "absent", "", "", "0", ""],
+    #[s!"{d1}/glibc-hwcaps", "dlsearch", "c", "list:x86-64-v2/x86-64-v3", "1", "3", "0", ""],
+    #[s!"{d1}/sub", "dlsearch", "c", "dir:4096:1.000000000:1.000000000", "1", "4", "0", ""],
+    #[lib, "dlsearch", "c", "file:5:1.000000000:1.000000000", "1", "2", "0", "5:0123456789abcdef"]]
+  let v ← verdictOf dir real searched ranFrom
+  let want : Array ReadCheck := #[{path := s!"{d1}/libdep.so", op := "dlsearch", expect := "absent"},
+    {path := s!"{d1}/glibc-hwcaps", op := "dlsearch", expect := "names:x86-64-v2/x86-64-v3"},
+    {path := s!"{d1}/sub", op := "dlsearch", expect := "kind:dir"},
+    {path := lib, op := "dlsearch", expect := "bytes:5:0123456789abcdef"}]
+  check (v.reads.known && v.checks == ReadCheck.canonical want && v.reads.checks == v.checks)
+    s!"a bound search: keyed with a check of each place, also in the record, got {repr v.reads} {repr v.checks}"
+  let v ← verdictOf dir real #[#["libdep.so", "dlsearch", "c", "unbound", "", "", "0", ""]] ranFrom
+  check (!v.reads.known && v.reads.first? == some ("libdep.so", "dlsearch")) "an unbound search: no key"
+  let v ← verdictOf dir real #[#[lib, "dlsearch", "c", "file:5:1.000000000:1.000000000", "1", "2", "0", ""]] ranFrom
+  check (!v.reads.known && v.reads.first? == some (lib, "dlsearch")) "a searched file without its bytes: no key"
   -- Every reuse route makes the record's checks first (`ModuleReads.trace?`): a check that holds adds nothing, one that
   -- does not adds a value no build has
   let roots : ReadRoots := {workspace := dir, toolchain := ⟨real⟩}
@@ -174,4 +196,10 @@ def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (r
   IO.FS.writeFile lib "jello"
   check (← r.trace? roots).isSome "a record whose check fails: a trace no build has"
   check (← ModuleReads.unknown.trace? roots).isSome "an unknown record: a trace no build has"
+  -- A library put where the loader's search found nothing
+  let empty : ModuleReads := {checks := #[{path := s!"{d1}/libdep.so", op := "dlsearch", expect := "absent"}]}
+  check (← empty.trace? roots).isNone "a search's place still empty: no trace"
+  IO.FS.createDirAll d1
+  IO.FS.writeFile (System.FilePath.mk d1 / "libdep.so") "planted"
+  check (← empty.trace? roots).isSome "a library put where the search found nothing: a trace no build has"
   if (← failures.get) == 0 then IO.println "ok"
