@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# The harness of the fault suite (`cases.sh`). Each case is a package built in state 0, changed to state 1 and built
+# again; a case with `CASE_s2` changes once more and builds a third time. A state may also plant a fault: a file in the
+# build tree, a blob of the local store (`<cache>/usage/v1`) or its `ctl/cutoff`. Verdicts are judged from the
+# DECISION.json lines that `LAKE_USAGE_DECISIONS` collects (`verdict`, `rule`, `question`, read with `usage_decision`),
+# never from the log. Then the final tree is compared with a clean build of the same sources at the same path with an
+# empty store: whether the build succeeds, the messages of every module, and every `.olean`, `.olean.server`,
+# `.olean.private`, `.ilean`, `.ir`, `.ir.sig` and C file must agree, so a wrong keep fails even where the case's own
+# expectations would not see it.
+source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
+uf_here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+uf_tool() { python3 "$uf_here/uftool.py" "$@"; }
+
+# With the artifact cache off, every reuse past an up-to-date Lake trace is a `decide` keep, never a cache restore.
+export LAKE_ARTIFACT_CACHE=false
+unset LAKE_USAGE_DECISIONS LAKE_CACHE_DIR
+
+rm -rf work
+mkdir -p work
+cd work
+uf_work=$PWD
+
+# The case's files: its package `work/CASE`, and beside it `CASE.LABEL.log` and `CASE.LABEL.dec` for each build (labels
+# 0, 1, 2; a state may build a part under a label of its own), its store's cache `CASE.cache`, the copies its plants
+# save (`CASE.saved`), the build-tree files it planted (`CASE.planted`) and its failures (`CASE.fails`).
+
+# uf_lake LABEL [TARGET...]: `lake build -v` in the current package, with the case's store and decision file.
+uf_lake() {
+  local label=$1
+  shift
+  LAKE_CACHE_DIR="$UF_CACHE" LAKE_USAGE_DECISIONS="$UF_OUT.$label.dec" "$LAKE" build -v "$@" > "$UF_OUT.$label.log" 2>&1
+}
+
+uf_fail() {
+  echo "FAILURE: $UF_CASE: $*"
+  echo "$*" >> "$UF_OUT.fails"
+}
+
+# The build whose decisions `uf_expect` and `uf_expect_field` read (default 1).
+uf_at() { uf_cur=$1; }
+
+# uf_expect MODULE keep | compile [RULE [QUESTION-ERE]] | none | notkeep: the decision record of MODULE in the build
+# `uf_at` names. `none`: no record (an up-to-date Lake trace decides nothing). `notkeep`: no keep record (a compile, no
+# record, or no decision file: the clean comparison then shows whether the module was built again). A question is
+# matched against the record's `question` (`<kind> <names> [<words>] [<field>]`) as a POSIX ERE.
+uf_expect() {
+  local m=$1 want=$2 rule=${3:-} re=${4:-}
+  local f="$UF_OUT.$uf_cur.dec" v r q ok=1
+  v=$(usage_decision "$f" "$m" verdict) || :
+  r=$(usage_decision "$f" "$m" rule) || :
+  q=$(usage_decision "$f" "$m" question) || :
+  case $want in
+    keep) [ "$v" = keep ] || ok=0 ;;
+    compile)
+      [ "$v" = compile ] || ok=0
+      if [ -n "$rule" ] && [ "$r" != "$rule" ]; then ok=0; fi
+      if [ -n "$re" ] && ! [[ $q =~ $re ]]; then ok=0; fi ;;
+    none)
+      if [ ! -s "$f" ]; then
+        v="UNKNOWN: $f holds no decision record"
+        ok=0
+      elif [[ $v != "UNKNOWN: no decision for "* ]]; then
+        ok=0
+      fi ;;
+    notkeep) [ "$v" != keep ] || ok=0 ;;
+    *) v="no such expectation: $want"; ok=0 ;;
+  esac
+  local line="$m@$uf_cur expects $want${rule:+ $rule}${re:+ /$re/}: verdict=$v rule=$r question=$q"
+  if [ $ok = 1 ]; then echo "EXPECT ok: $line"; else uf_fail "EXPECT $line"; fi
+}
+
+# uf_expect_field MODULE FIELD VALUE: a field of MODULE's decision record in the build `uf_at` names.
+uf_expect_field() {
+  local got
+  got=$(usage_decision "$UF_OUT.$uf_cur.dec" "$1" "$2") || :
+  if [ "$got" = "$3" ]; then echo "EXPECT ok: $1@$uf_cur $2=$3"; else uf_fail "EXPECT $1@$uf_cur $2=$3: got $got"; fi
+}
+
+# uf_ctl ENABLED GENERATION: the local store's `ctl/cutoff`.
+uf_ctl() {
+  local out
+  if out=$(uf_tool ctl "$UF_STORE" "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"); then echo "PLANT $out"
+  else uf_fail "plant: $out"; fi
+}
+
+# uf_trunc_trace MODULE: cuts the trace blob of every entry of MODULE in the local store.
+uf_trunc_trace() {
+  local out
+  if out=$(uf_tool trunc-trace "$UF_STORE" "$1"); then echo "PLANT $out"; else uf_fail "plant: $out"; fi
+}
+
+# uf_save PATH / uf_plant_saved PATH: copy a file of the build tree (`.lake/build/PATH`) aside, and later back over the
+# file a build wrote since.
+uf_save() {
+  mkdir -p "$(dirname "$UF_OUT.saved/$1")"
+  if cp ".lake/build/$1" "$UF_OUT.saved/$1"; then echo "SAVED $1"; else uf_fail "plant: cannot save $1"; fi
+}
+uf_plant_saved() {
+  if cmp -s "$UF_OUT.saved/$1" ".lake/build/$1"; then
+    uf_fail "plant: the saved $1 equals the current one, so planting it changes nothing"
+  elif cp "$UF_OUT.saved/$1" ".lake/build/$1"; then
+    uf_planted "$1"
+    echo "PLANT the saved $1"
+  else
+    uf_fail "plant: cannot plant $1"
+  fi
+}
+# A build-tree file the case planted: left out of the comparison with the clean build, whose copy is the real one.
+uf_planted() { echo ".lake/build/$1" >> "$UF_OUT.planted"; }
+
+# uf_edit_contrib MODPATH NAME NEW: changes a name of an answer section of `.lake/build/lib/lean/MODPATH.qcontrib`,
+# keeping its output binding.
+uf_edit_contrib() {
+  local out
+  if out=$(uf_tool edit-contrib ".lake/build/lib/lean/$1.qcontrib" ".lake/build/lib/lean/$1.olean" "$2" "$3"); then
+    echo "PLANT $out"
+  else
+    uf_fail "plant: $out"
+  fi
+}
+
+# The build's outcome and the messages its modules logged (`info:`, `warning:` and `error:` lines with a position), from
+# the build's exit code (first argument) and log (second).
+uf_observe() {
+  if [ "$1" = 0 ]; then echo "build: ok"; else echo "build: failed"; fi
+  echo "messages:"
+  grep -E '^(info|warning|error): [^ ]+\.lean:[0-9]+:[0-9]+: ' "$2" | LC_ALL=C sort || true
+}
+
+# The outputs below every build directory of the package in the current directory.
+uf_outputs() {
+  find . -path '*/.lake/build/*' -type f \( -name '*.olean' -o -name '*.olean.server' -o -name '*.olean.private' \
+    -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' -o -name '*.c' \) | LC_ALL=C sort
+}
+
+# The parts and messages of the observed modules `CASE_obs` (dotted names) after a build, into directory `$1`.
+uf_obs_snap() {
+  local dir=$1 log=$2 m p ext
+  mkdir -p "$dir"
+  for m in $UF_OBS; do
+    p=${m//./\/}
+    for ext in olean olean.server olean.private ilean ir ir.sig; do
+      if [ -e "$UF_DIR/.lake/build/lib/lean/$p.$ext" ]; then cp "$UF_DIR/.lake/build/lib/lean/$p.$ext" "$dir/$m.$ext"; fi
+    done
+    if [ -e "$UF_DIR/.lake/build/ir/$p.c" ]; then cp "$UF_DIR/.lake/build/ir/$p.c" "$dir/$m.c"; fi
+    grep -F "$p.lean:" "$log" | grep -E '^(info|warning|error): ' | LC_ALL=C sort > "$dir/$m.msgs" || true
+  done
+}
+
+# The observed modules' control: each must differ, after the clean build of the final state, from what state 0 built.
+# One that does not is a fixture whose change no output shows, so the comparison could not see a wrong keep of it.
+uf_obs_check() {
+  local m ext diffs
+  for m in $UF_OBS; do
+    diffs=
+    for ext in olean olean.server olean.private ilean ir ir.sig c msgs; do
+      if [ -e "$UF_OUT.s0obs/$m.$ext" ] || [ -e "$UF_OUT.s1obs/$m.$ext" ]; then
+        cmp -s "$UF_OUT.s0obs/$m.$ext" "$UF_OUT.s1obs/$m.$ext" 2> /dev/null || diffs+=" $ext"
+      fi
+    done
+    if [ -n "$diffs" ]; then echo "OBSERVABLE $m:$diffs"
+    else uf_fail "fixture: $m builds the same parts and messages in state 0 and in a clean build of the final state"; fi
+  done
+}
+
+# Runs case `$1`. Returns 0 when every check passes, 2 when state 0 does not build and 1 otherwise.
+run_case() {
+  local c=$1 rc last=1 lastrc
+  export UF_CASE=$c UF_DIR=$uf_work/$c UF_OUT=$uf_work/$c UF_CACHE=$uf_work/$c.cache
+  export UF_STORE=$UF_CACHE/usage/v1
+  local obs_var="${c}_obs" fails_var="${c}_buildfails"
+  UF_OBS=${!obs_var:-}
+  echo "=== $c"
+  mkdir -p "$UF_DIR"
+  : > "$UF_OUT.fails"
+  : > "$UF_OUT.planted"
+  if [[ " $s5a_keep_cases " == *" $c "* ]]; then
+    echo "TAG s5a-keep: this case's keep needs index precision (S5a); S1 requires the compile it checks"
+  fi
+  rc=0
+  (cd "$UF_DIR" && "${c}_s0" && uf_lake 0) || rc=$?
+  if [ $rc != 0 ]; then
+    cat "$UF_OUT.0.log"
+    echo "FAILURE: $c: state 0 does not build"
+    return 2
+  fi
+  uf_obs_snap "$UF_OUT.s0obs" "$UF_OUT.0.log"
+  (cd "$UF_DIR" && "${c}_s1") || uf_fail "state 1's edit or plant failed"
+  rc=0
+  (cd "$UF_DIR" && uf_lake 1) || rc=$?
+  lastrc=$rc
+  if declare -F "${c}_s2" > /dev/null; then
+    (cd "$UF_DIR" && "${c}_s2") || uf_fail "state 2's edit or plant failed"
+    rc=0
+    (cd "$UF_DIR" && uf_lake 2) || rc=$?
+    lastrc=$rc
+    last=2
+  fi
+  local l
+  for l in $(seq 0 $last); do
+    echo "-- decisions of build $l (exit $(if [ $l = $last ]; then echo $lastrc; else echo -; fi)):"
+    uf_tool decisions "$UF_OUT.$l.dec" || true
+  done
+  if [ "${!fails_var:-}" = 1 ]; then
+    if [ $lastrc = 0 ]; then uf_fail "the final build succeeds; the case requires it to fail"; fi
+  elif [ $lastrc != 0 ]; then
+    uf_fail "the final build fails (exit $lastrc); the case requires it to succeed"
+  fi
+  uf_cur=1
+  (cd "$UF_DIR" && "${c}_check") || uf_fail "${c}_check failed"
+  # The clean build of the final sources, in the same directory, with an empty store.
+  rm -rf "$UF_OUT.kept"
+  cp -a "$UF_DIR" "$UF_OUT.kept"
+  (cd "$UF_OUT.kept" && uf_observe $lastrc "$UF_OUT.$last.log") > "$UF_OUT.obs"
+  find "$UF_DIR" -type d -path '*/.lake/build' -prune -exec rm -rf {} +
+  rc=0
+  (cd "$UF_DIR" && LAKE_CACHE_DIR="$UF_OUT.clean.cache" LAKE_USAGE_DECISIONS="$UF_OUT.clean.dec" \
+    "$LAKE" build -v > "$UF_OUT.clean.log" 2>&1) || rc=$?
+  (cd "$UF_DIR" && uf_observe $rc "$UF_OUT.clean.log") > "$UF_OUT.clean.obs"
+  # The comparison's own control: the clean build decided its modules and kept none.
+  local vc
+  if vc=$(uf_tool verdicts "$UF_OUT.clean.dec") && [[ $vc == *" keep=0 "* ]]; then echo "CLEAN $vc"
+  else uf_fail "the clean build is no clean build: $vc"; fi
+  if ! diff -u "$UF_OUT.clean.obs" "$UF_OUT.obs"; then
+    uf_fail "the final build's outcome or messages (above as +++) differ from the clean build's (---)"
+  fi
+  # Every output the final build left must be the clean build's. An output only the final tree holds is no keep (a
+  # deleted or shadowed module's leftover, which no build reads); one only the clean tree holds is a part the final
+  # build did not make, so it fails when both builds succeed.
+  local f
+  for f in $( (cd "$UF_DIR" && uf_outputs; cd "$UF_OUT.kept" && uf_outputs) | LC_ALL=C sort -u); do
+    if grep -qxF "${f#./}" "$UF_OUT.planted"; then
+      echo "SKIP ${f#./}: planted by the case"
+    elif [ ! -e "$UF_DIR/$f" ]; then
+      echo "SKIP ${f#./}: only the final tree holds it (left over; the clean build makes no such part)"
+    elif [ ! -e "$UF_OUT.kept/$f" ]; then
+      if [ $lastrc = 0 ] && [ $rc = 0 ]; then uf_fail "${f#./} is made by the clean build only"; fi
+    elif ! cmp -s "$UF_OUT.kept/$f" "$UF_DIR/$f"; then
+      uf_fail "${f#./} differs from the clean build's: $(cmp "$UF_OUT.kept/$f" "$UF_DIR/$f" 2>&1 || true)"
+    fi
+  done
+  uf_obs_snap "$UF_OUT.s1obs" "$UF_OUT.clean.log"
+  uf_obs_check
+  rm -rf "$UF_OUT.kept"
+  if [ -s "$UF_OUT.fails" ]; then
+    echo "-- the builds of $c:"
+    for l in $(seq 0 $last) clean; do
+      grep -E '(Built|Replayed|Kept|Compiling|error)' "$UF_OUT.$l.log" | sed "s/^/[$l] /" || true
+    done
+    return 1
+  fi
+}
+
+cases=${CASES:-}
+if [ -z "$cases" ]; then
+  i=0
+  for c in $all_cases; do
+    if [ -z "${SLICE:-}" ] || [ $((i % SLICES)) = $((SLICE - 1)) ]; then cases+=" $c"; fi
+    i=$((i + 1))
+  done
+fi
+# Each case ends with one line `CASE NAME: PASS` or `CASE NAME: FAIL`.
+failed=()
+ran=0
+for c in $cases; do
+  ran=$((ran + 1))
+  rc=0
+  run_case "$c" || rc=$?
+  if [ $rc = 0 ]; then echo "CASE $c: PASS"; else failed+=("$c"); echo "CASE $c: FAIL"; fi
+done
+if [ $ran = 0 ]; then
+  echo "UNKNOWN: no case ran (SLICE=${SLICE:-} SLICES=${SLICES:-} CASES=${CASES:-})"
+  exit 1
+fi
+echo "SUMMARY: $((ran - ${#failed[@]})) of $ran cases pass"
+if [ ${#failed[@]} -gt 0 ]; then
+  echo "FAILURE: failing cases: ${failed[*]}"
+  exit 1
+fi

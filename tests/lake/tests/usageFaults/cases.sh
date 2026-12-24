@@ -1,0 +1,798 @@
+#!/usr/bin/env bash
+# The fault suite of question traces (G1). A module keeps its earlier outputs exactly when every question its compile
+# asked of its inputs still gets the same answer, so each case is one member of a pair: a change that a recorded
+# question sees (the observer must compile, with the rule and, where it is fixed, the question that changed) or its
+# unrelated twin (the observer must be kept). `harness.sh` builds each case in its states, judges the verdicts from the
+# decision records and compares the final tree with a clean build. A case names its states `CASE_s0`, `CASE_s1` (and
+# `CASE_s2` for a third build), its expectations `CASE_check`, its observed modules `CASE_obs` (each must build other
+# parts or messages after the change than before it, so that the clean comparison can see a wrong keep of it) and, with
+# `CASE_buildfails=1`, a final build that must fail as the clean build does.
+
+# Cases whose keep needs index precision (simp, simprocs, grind and instance trees are read as `whole` until S5a): in S1
+# each requires the compile on the `whole` question, and S5a turns each back into a required keep.
+s5a_keep_cases="jr_simp_other"
+
+uf_w() {
+  local f=$1
+  shift
+  mkdir -p "$(dirname "$f")"
+  printf '%s\n' "$@" > "$f"
+}
+# A package with one library `T`.
+uf_lib() { uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[lean_lib]]' 'name = "T"'; mkdir -p T; }
+
+## The base package: `A` (a class, an instance, simp lemmas, namespace `Foo`), `X` (imports `A`; in state 1 often also
+## a joined module `J`), the observer `B` (imports `X`) and `C` (imports `B`), so that `B` and `C` gain `J` through `X`.
+
+# The package: library `T`, whose root imports `C` and the modules `$@`.
+jr_package() {
+  uf_lib
+  { echo 'import T.C'; for m in "$@"; do echo "import T.$m"; done; } > T.lean
+}
+# `A`, with the lines `$@` after its own.
+jr_a() {
+  uf_w T/A.lean 'class MyC (α : Type) where' '  v : Nat' 'instance instA : MyC Nat := ⟨1⟩' \
+    'def myF (n : Nat) : Nat := n' 'def myG (n : Nat) : Nat := n' 'def myQ (n : Nat) : Nat := n' \
+    '@[simp] theorem myF_myG (n : Nat) : myF (myG n) = n := rfl' 'namespace Foo' 'def f : Nat := 1' 'end Foo' "$@"
+}
+# `X`: imports `A`, then the import lines `$1`.
+jr_x() { printf 'import T.A\n%s\ndef x0 : Nat := 0\n' "$1" > T/X.lean; }
+# `B` with body `$1`, which defines `b0`; `C` reads `b0`.
+jr_b() { printf 'import T.X\n%s\n' "$1" > T/B.lean; }
+jr_c() { printf 'import T.B\n#check (b0 : Nat)\n' > T/C.lean; }
+jr_files() { jr_package; jr_a; jr_x ''; jr_b "$1"; jr_c; }
+# State 1 of a join: `J` holds the lines `$@`, and `X` imports it.
+jr_join() { uf_w T/J.lean "$@"; jr_x 'import T.J'; }
+uf_keep_bc() { uf_expect T.B keep; uf_expect T.C keep; }
+
+jr_b_plain=$'def b0 : Nat := x0 + myF 1\n#check (myF 1 : Nat)'
+jr_b_inst=$'def b0 : Nat := x0 + MyC.v (α := Nat)\n#reduce (MyC.v (α := Nat) : Nat)'
+jr_b_simp=$'def b0 : Nat := x0\ndef v : Nat := by\n  first | (suffices _h : myF (myG 3) = 3 from 1; (simp); done) | exact 2\n#reduce v'
+
+## JoinRule's closure-join cases, with their verdicts. The two key-off arms keep theirs (compile) through the local
+## store's `ctl/cutoff` turned off, since no switch is read by `lake build`.
+
+# `J` declares a name in a namespace of its own, which nothing reads: B and C are kept. Off: B compiles.
+jr_unrelated_s0() { jr_files "$jr_b_plain"; }
+jr_unrelated_s1() { jr_join 'namespace JNew' 'def jUnrelated : Nat := 7' 'end JNew'; }
+jr_unrelated_check() { uf_keep_bc; }
+jr_unrelated_off_s0() { jr_unrelated_s0; }
+jr_unrelated_off_s1() { jr_unrelated_s1; uf_ctl false 1; }
+jr_unrelated_off_check() { uf_expect T.B compile cutoff-disabled; uf_expect T.C compile cutoff-disabled; }
+
+# B resolves `Foo.f` inside namespace `Bar` (so it asks for `Bar.Foo.f` first and misses) and `f` through `open Foo`,
+# and reads namespace `Foo`. `jr_ns_keep`: J declares another name of namespace `Foo`: kept. `jr_ns_miss`: J declares
+# `Bar.Foo.f`, the name B asked for and did not find: B compiles and now names `Bar.Foo.f`.
+jr_b_ns=$'def b0 : Nat := x0 + Foo.f\nnamespace Bar\n#check (Foo.f : Nat)\nend Bar\nopen Foo in\n#check (f : Nat)'
+jr_ns_keep_s0() { jr_files "$jr_b_ns"; }
+jr_ns_keep_s1() { jr_join 'namespace Foo' 'def zzOther : Nat := 2' 'end Foo'; }
+jr_ns_keep_check() { uf_keep_bc; }
+jr_ns_miss_s0() { jr_files "$jr_b_ns"; }
+jr_ns_miss_s1() { jr_join 'def Bar.Foo.f : Nat := 9'; }
+jr_ns_miss_check() { uf_expect T.B compile question '^(const|resolve) Bar\.Foo\.f( |$)'; }
+jr_ns_miss_obs=T.B
+
+# J adds an instance of the class B synthesizes, of higher priority: B compiles and reduces to 2.
+jr_inst_s0() { jr_files "$jr_b_inst"; }
+jr_inst_s1() { jr_join 'import T.A' 'instance (priority := high) instJ : MyC Nat := ⟨2⟩'; }
+jr_inst_check() { uf_expect T.B compile question; }
+jr_inst_obs=T.B
+
+# J adds a simp lemma that B's simp query `myF (myG 3)` selects, of higher priority, which rewrites to `myQ 3`: B
+# compiles and no longer closes its goal. `jr_simp_other`: a simp lemma about a constant B never queries, which S1 reads
+# through the simp set's `whole` question (s5a-keep).
+jr_simp_s0() { jr_files "$jr_b_simp"; }
+jr_simp_s1() { jr_join 'import T.A' '@[simp high] theorem myF_myG2 (n : Nat) : myF (myG n) = myQ n := rfl'; }
+jr_simp_check() { uf_expect T.B compile question; }
+jr_simp_obs=T.B
+jr_simp_other_s0() { jr_files "$jr_b_simp"; }
+jr_simp_other_s1() {
+  jr_join 'import T.A' 'def zNew (n : Nat) : Nat := n' '@[simp] theorem zNew_eq (n : Nat) : zNew n = n := rfl'
+}
+jr_simp_other_check() { uf_expect T.B compile question '^whole [^ ]*[Ss]imp'; }
+
+# J adds a macro rule for the syntax B's term uses, which wins over A's: B compiles and reduces to 2.
+jr_macro_s0() {
+  jr_package; jr_a 'syntax "myterm" : term' 'macro_rules | `(myterm) => `(1)'; jr_x ''
+  jr_b $'def b0 : Nat := x0\n#reduce (myterm : Nat)'; jr_c
+}
+jr_macro_s1() { jr_join 'import T.A' 'macro_rules | `(myterm) => `(2)'; }
+jr_macro_check() { uf_expect T.B compile question; }
+jr_macro_obs=T.B
+
+# A module leaves the closure: X stops importing `D`, which the root still builds. `jr_depart_keep`: B used nothing of
+# D: kept (off: compiled). `jr_depart_used`: D's instance, of higher priority, was the one B synthesized: B compiles
+# and reduces to A's 1.
+jr_depart_keep_s0() {
+  jr_package D; jr_a; uf_w T/D.lean 'def dUnused : Nat := 1'; jr_x 'import T.D'; jr_b "$jr_b_plain"; jr_c
+}
+jr_depart_keep_s1() { jr_x ''; }
+jr_depart_keep_check() { uf_keep_bc; }
+jr_depart_keep_off_s0() { jr_depart_keep_s0; }
+jr_depart_keep_off_s1() { jr_depart_keep_s1; uf_ctl false 1; }
+jr_depart_keep_off_check() { uf_expect T.B compile cutoff-disabled; }
+jr_depart_used_s0() {
+  jr_package D; jr_a; uf_w T/D.lean 'import T.A' 'instance (priority := high) instD : MyC Nat := ⟨5⟩'
+  jr_x 'import T.D'; jr_b "$jr_b_inst"; jr_c
+}
+jr_depart_used_s1() { jr_x ''; }
+jr_depart_used_check() { uf_expect T.B compile question; }
+jr_depart_used_obs=T.B
+
+# A changed module, nothing joined or left: X imports `E` before `A` in state 0 and after it in state 1, which changes
+# no answer B's compile recorded: kept. `jr_reorder_macro`: the same reorder between two modules that each add a macro
+# rule for B's syntax, so the last one wins: B compiles.
+jr_reorder_s0() {
+  jr_files "$jr_b_plain"; uf_w T/E.lean 'def eThing : Nat := 3'
+  uf_w T/X.lean 'import T.E' 'import T.A' 'def x0 : Nat := 0'
+}
+jr_reorder_s1() { uf_w T/X.lean 'import T.A' 'import T.E' 'def x0 : Nat := 0'; }
+jr_reorder_check() { uf_keep_bc; }
+jr_reorder_macro_s0() {
+  jr_package; jr_a; jr_b $'def b0 : Nat := x0\n#reduce (myterm : Nat)'; jr_c
+  uf_w T/S.lean 'syntax "myterm" : term'
+  uf_w T/P.lean 'import T.S' 'macro_rules | `(myterm) => `(1)'
+  uf_w T/Q.lean 'import T.S' 'macro_rules | `(myterm) => `(2)'
+  uf_w T/X.lean 'import T.A' 'import T.P' 'import T.Q' 'def x0 : Nat := 0'
+}
+jr_reorder_macro_s1() { uf_w T/X.lean 'import T.A' 'import T.Q' 'import T.P' 'def x0 : Nat := 0'; }
+jr_reorder_macro_check() { uf_expect T.B compile question; }
+jr_reorder_macro_obs=T.B
+
+# A joined module with a compiler-table entry (`@[csimp]`, read by the compiler with no record), for `myF`, which B's
+# code calls: B compiles (fork comment Environment.lean:162, `ModuleData.entries`: the `tables` question).
+jr_csimp_s0() { jr_files "$jr_b_plain"; }
+jr_csimp_s1() {
+  jr_join 'import T.A' 'def myF2 (n : Nat) : Nat := n' '@[csimp] theorem myF_eq_myF2 : @myF = @myF2 := rfl'
+}
+jr_csimp_check() { uf_expect T.B compile question; }
+
+# The toolchain part of the closure. `jr_tc_new`: J imports a toolchain module the closure did not hold: B compiles.
+# `jr_tc_same`: J imports a toolchain module the closure held already (through `Init`): kept.
+jr_tc_new_s0() { jr_files "$jr_b_plain"; }
+jr_tc_new_s1() { jr_join 'import Std.Data.HashMap' 'def jMap : Std.HashMap Nat Nat := {}'; }
+jr_tc_new_check() { uf_expect T.B compile question; }
+jr_tc_same_s0() { jr_files "$jr_b_plain"; }
+jr_tc_same_s1() { jr_join 'import Init.Data.Nat.Basic' 'def jNat : Nat := 4'; }
+jr_tc_same_check() { uf_keep_bc; }
+
+# A joined module with a scoped instance in namespace `Foo`, which B opens: B compiles and reduces to 3.
+jr_scoped_s0() { jr_files $'def b0 : Nat := x0\nopen Foo in\n#reduce (MyC.v (α := Nat) : Nat)'; }
+jr_scoped_s1() {
+  jr_join 'import T.A' 'namespace Foo' 'scoped instance (priority := high) instJS : MyC Nat := ⟨3⟩' 'end Foo'
+}
+jr_scoped_check() { uf_expect T.B compile question; }
+jr_scoped_obs=T.B
+
+## Cases JoinRule lacks.
+
+# A joined module's map entry under a name B read: B prints whether `T.docName` has a docstring, and J declares it
+# with one. Twin: J declares another name with a docstring.
+lk_entry_s0() {
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"doc: {(← Lean.findDocString? (← Lean.getEnv) `T.docName).isSome}"'
+}
+lk_entry_s1() { jr_join '/-- A docstring. -/' 'def T.docName : Nat := 1'; }
+lk_entry_check() { uf_expect T.B compile question '^((const|resolve) T\.docName|entry [^ ]+ T\.docName)( |$)'; }
+lk_entry_obs=T.B
+lk_entry_twin_s0() { lk_entry_s0; }
+lk_entry_twin_s1() { jr_join '/-- A docstring. -/' 'def T.otherName : Nat := 1'; }
+lk_entry_twin_check() { uf_keep_bc; }
+
+# Specialization keys. `M` specializes `myMap k`; `P`, which `M` imports, imports `Y` and in state 1 also `Y2`.
+# `lk_spec`: `Y` provides the key and `Y2` joins as a second provider. `lk_spec_gain`: the key gains its first provider,
+# so a fresh `M` calls `Y2`'s specialization instead of its own. Twin: `Y2` provides another key.
+spec_y() { uf_w "T/$1.lean" 'import T.B' 'namespace T' "def ${1,,}0 : Nat := 0" "$2" 'end T'; }
+spec_files() {
+  uf_lib
+  uf_w T/B.lean 'namespace T' '@[noinline] def k (n : Nat) : Nat := n + 1' \
+    '@[specialize] def myMap (f : Nat → Nat) : List Nat → List Nat' '  | [] => []' '  | x :: xs => f x :: myMap f xs' \
+    'end T'
+  spec_y Y "$1"
+  uf_w T/P.lean 'import T.Y'
+  uf_w T/M.lean 'import T.B' 'import T.P' 'namespace T' 'def h : List Nat := myMap k [1, 2, 3]' 'end T'
+  uf_w T.lean 'import T.M'
+}
+spec_join() { spec_y Y2 "$1"; uf_w T/P.lean 'import T.Y' 'import T.Y2'; }
+lk_spec_s0() { spec_files 'def y : List Nat := myMap k [0]'; }
+lk_spec_s1() { spec_join 'def y2 : List Nat := myMap k [5]'; }
+lk_spec_check() { uf_expect T.M compile question; }
+lk_spec_gain_s0() { spec_files ''; }
+lk_spec_gain_s1() { spec_join 'def y2 : List Nat := myMap k [5]'; }
+lk_spec_gain_check() { uf_expect T.M compile question; }
+lk_spec_gain_obs=T.M
+lk_spec_twin_s0() { spec_files 'def y : List Nat := myMap k [0]'; }
+lk_spec_twin_s1() { spec_join 'def y2 : List Nat := myMap (· + 1) [5]'; }
+lk_spec_twin_check() { uf_expect T.M keep; }
+
+# Derived constants of another module's base: `B` gains a `noncomputable` `T.f._unsafe_rec`, whose value compiling
+# `M`'s own `T.f` uses as its code. Twin: the derived name of a base `M` does not have.
+derived_files() {
+  uf_lib; uf_w T/B.lean 'namespace T' 'def b : Nat := 0' 'end T'
+  uf_w T/M.lean 'import T.B' 'namespace T' 'def f (n : Nat) : Nat := n + 1' 'end T'; uf_w T.lean 'import T.M'
+}
+lk_derived_s0() { derived_files; }
+lk_derived_s1() {
+  uf_w T/B.lean 'namespace T' 'def b : Nat := 0' 'noncomputable def f._unsafe_rec (n : Nat) : Nat := n + 100' 'end T'
+}
+lk_derived_check() { uf_expect T.M compile question '^(const|resolve) T\.f\._unsafe_rec( |$)'; }
+lk_derived_obs=T.M
+lk_derived_twin_s0() { derived_files; }
+lk_derived_twin_s1() {
+  uf_w T/B.lean 'namespace T' 'def b : Nat := 0' 'noncomputable def g._unsafe_rec (n : Nat) : Nat := n + 100' 'end T'
+}
+lk_derived_twin_check() { uf_expect T.M keep; }
+
+# Kernel duplicates: `D` imports `R` and `K` and uses nothing of either. `lk_kdup`: `K` starts to declare `R`'s theorem
+# `t` with the same statement, which the import merges (`closureLoads`). `lk_kconflict`: `R` and `K` both declare `t`,
+# and `K`'s copy changes its statement, so a clean import of D fails. Twins: `K` adds an unrelated declaration.
+kd_files() {
+  uf_lib; uf_w T/R.lean "$1"; uf_w T/K.lean 'def other : Nat := 0'
+  uf_w T/D.lean 'import T.R' 'import T.K' 'def d : Nat := 0'; uf_w T.lean 'import T.D' 'def e : Nat := d'
+}
+lk_kdup_s0() { kd_files 'theorem t : True := trivial'; }
+lk_kdup_s1() { uf_w T/K.lean 'def other : Nat := 0' 'theorem t : True := trivial'; }
+lk_kdup_check() { uf_expect T.D compile question; }
+lk_kdup_twin_s0() { lk_kdup_s0; }
+lk_kdup_twin_s1() { uf_w T/K.lean 'def other : Nat := 0' 'theorem t2 : True := trivial'; }
+lk_kdup_twin_check() { uf_expect T.D keep; }
+lk_kconflict_s0() { kd_files 'theorem t : True := trivial'; uf_w T/K.lean 'def other : Nat := 0' 'theorem t : True := trivial'; }
+lk_kconflict_s1() { uf_w T/K.lean 'def other : Nat := 0' 'theorem t : True ∧ True := ⟨trivial, trivial⟩'; }
+lk_kconflict_check() { uf_expect T.D compile question; }
+lk_kconflict_obs=T.D
+lk_kconflict_buildfails=1
+lk_kconflict_twin_s0() { lk_kconflict_s0; }
+lk_kconflict_twin_s1() {
+  uf_w T/K.lean 'def other : Nat := 0' 'theorem t : True := trivial' 'def other2 : Nat := 1'
+}
+lk_kconflict_twin_check() { uf_expect T.D keep; }
+
+# A joined default instance: B's `MyD.d` has no type until a default instance gives it one, so B's `v` is 0 before J
+# joins and the length of the default's printed value after. Twin: J joins with a plain declaration.
+lk_definst_b=$'def b0 : Nat := x0\ndef v : Nat := by first | exact (toString (MyD.d)).length | exact 0\n#reduce v'
+lk_definst_s0() {
+  jr_package; jr_a 'class MyD (α : Type) where' '  d : α' 'instance instMyDNat : MyD Nat := ⟨1⟩'; jr_x ''
+  jr_b "$lk_definst_b"; jr_c
+}
+lk_definst_s1() { jr_join 'import T.A' '@[default_instance] instance instJD : MyD Nat := ⟨42⟩'; }
+lk_definst_check() { uf_expect T.B compile question; }
+lk_definst_obs=T.B
+lk_definst_twin_s0() { lk_definst_s0; }
+lk_definst_twin_s1() { jr_join 'import T.A' 'def jPlain : Nat := 3'; }
+lk_definst_twin_check() { uf_keep_bc; }
+
+# A joined unification hint (fork comment Environment.lean:162): B's `mmul (1 : Nat) 2` elaborates only once a hint
+# solves `?s.α =?= Nat`, so B's `v` is 0 before J joins and 3 after. Twin: J joins with a plain declaration.
+lk_uhint_s0() {
+  jr_package
+  jr_a 'structure Magma where' '  α : Type' '  mul : α → α → α' 'def natMagma : Magma := ⟨Nat, Nat.add⟩' \
+    'def mmul {s : Magma} (x y : s.α) : s.α := s.mul x y'
+  jr_x ''; jr_b $'def b0 : Nat := x0\ndef v : Nat := by first | exact (mmul (1 : Nat) 2) | exact 0\n#reduce v'; jr_c
+}
+lk_uhint_s1() { jr_join 'import T.A' 'unif_hint (s : Magma) where' '  s =?= natMagma ⊢ Magma.α s =?= Nat'; }
+lk_uhint_check() { uf_expect T.B compile question; }
+lk_uhint_obs=T.B
+lk_uhint_twin_s0() { lk_uhint_s0; }
+lk_uhint_twin_s1() { jr_join 'import T.A' 'def jPlain : Nat := 3'; }
+lk_uhint_twin_check() { uf_keep_bc; }
+
+## IdealCritic's list.
+
+# An identifier made ambiguous under `open`: B names `gg` with `Foo` open, and J declares a root `gg`, so a clean B
+# fails. Twin: J declares another root name.
+ic_ambig_s0() {
+  jr_package; jr_a 'namespace Foo' 'def gg : Nat := 1' 'end Foo'; jr_x ''
+  jr_b $'def b0 : Nat := x0\nopen Foo in\n#check (gg : Nat)'; jr_c
+}
+ic_ambig_s1() { jr_join 'def gg : Nat := 2'; }
+ic_ambig_check() { uf_expect T.B compile question '^(const|resolve) gg( |$)'; }
+ic_ambig_obs=T.B
+ic_ambig_buildfails=1
+ic_ambig_twin_s0() { ic_ambig_s0; }
+ic_ambig_twin_s1() { jr_join 'def ggOther : Nat := 2'; }
+ic_ambig_twin_check() { uf_keep_bc; }
+
+# A higher-priority instance added to a module of the closure (not joined): B compiles and reduces to 2. Twin: A gains
+# a plain declaration.
+ic_prio_s0() { jr_files "$jr_b_inst"; }
+ic_prio_s1() { jr_a 'instance (priority := high) instA2 : MyC Nat := ⟨2⟩'; }
+ic_prio_check() { uf_expect T.B compile question; }
+ic_prio_obs=T.B
+ic_prio_twin_s0() { ic_prio_s0; }
+ic_prio_twin_s1() { jr_a 'def aPlain : Nat := 5'; }
+ic_prio_twin_check() { uf_keep_bc; }
+
+# A macro rule for an existing syntax kind, added to the module that declares it: B compiles and reduces to 2. Twin: A
+# gains a plain declaration.
+ic_macro_a() { jr_a 'syntax "myterm" : term' 'macro_rules | `(myterm) => `(1)' "$@"; }
+ic_macro_s0() { jr_package; ic_macro_a; jr_x ''; jr_b $'def b0 : Nat := x0\n#reduce (myterm : Nat)'; jr_c; }
+ic_macro_s1() { ic_macro_a 'macro_rules | `(myterm) => `(2)'; }
+ic_macro_check() { uf_expect T.B compile question; }
+ic_macro_obs=T.B
+ic_macro_twin_s0() { ic_macro_s0; }
+ic_macro_twin_s1() { ic_macro_a 'def aPlain : Nat := 5'; }
+ic_macro_twin_check() { uf_keep_bc; }
+
+# A new token: J declares the keyword `wombat`, which B uses as an identifier, so a clean B no longer parses. Twin: J
+# joins with a plain declaration.
+ic_token_s0() { jr_files $'def b0 : Nat := x0\ndef wombat : Nat := 1\n#check (wombat : Nat)'; }
+ic_token_s1() { jr_join 'syntax "wombat" : term'; }
+ic_token_check() { uf_expect T.B compile question; }
+ic_token_obs=T.B
+ic_token_buildfails=1
+ic_token_twin_s0() { ic_token_s0; }
+ic_token_twin_s1() { jr_join 'def jPlain : Nat := 1'; }
+ic_token_twin_check() { uf_keep_bc; }
+
+# An initializer that registers a linter: J joins with an `initialize` that adds a linter warning on every command
+# (`inits`). X imports `Lean` in both states, so no toolchain module joins. Twin: J joins with a plain declaration.
+ic_linter_x() { printf 'import T.A\nimport Lean\n%s\ndef x0 : Nat := 0\n' "$1" > T/X.lean; }
+ic_linter_s0() { jr_package; jr_a; ic_linter_x ''; jr_b "$jr_b_plain"; jr_c; }
+ic_linter_s1() {
+  uf_w T/J.lean 'import Lean' \
+    'initialize Lean.Elab.Command.addLinter { run := fun _ => Lean.logWarning "J linter", name := `jLinter }'
+  ic_linter_x 'import T.J'
+}
+ic_linter_check() { uf_expect T.B compile question; }
+ic_linter_twin_s0() { ic_linter_s0; }
+ic_linter_twin_s1() { uf_w T/J.lean 'import Lean' 'def jPlain : Nat := 1'; ic_linter_x 'import T.J'; }
+ic_linter_twin_check() { uf_keep_bc; }
+
+# `attribute [simp]` on an existing declaration: J marks A's `myQ_eq`, which closes B's goal `myQ 3 = 3`. Twin: J adds a
+# theorem with no attribute.
+ic_attr_simp_s0() {
+  jr_package; jr_a 'theorem myQ_eq (n : Nat) : myQ n = n := rfl'; jr_x ''
+  jr_b $'def b0 : Nat := x0\ndef v : Nat := by\n  first | (suffices _h : myQ 3 = 3 from 1; (simp); done) | exact 2\n#reduce v'
+  jr_c
+}
+ic_attr_simp_s1() { jr_join 'import T.A' 'attribute [simp] myQ_eq'; }
+ic_attr_simp_check() { uf_expect T.B compile question; }
+ic_attr_simp_obs=T.B
+ic_attr_simp_twin_s0() { ic_attr_simp_s0; }
+ic_attr_simp_twin_s1() { jr_join 'import T.A' 'theorem jThm (n : Nat) : n + 0 = n := rfl'; }
+ic_attr_simp_twin_check() { uf_keep_bc; }
+
+# `attribute [reducible]` on an existing declaration (fork comment Environment.lean:1747, `moduleEntries := false`): J
+# makes A's `myR` reducible, so B's `with_reducible rfl` proves `myR 3 = 3`. Twin: J joins with a plain declaration.
+ic_attr_red_s0() {
+  jr_package; jr_a 'def myR (n : Nat) : Nat := n'; jr_x ''
+  jr_b $'def b0 : Nat := x0\ndef w : Nat := by\n  first | (suffices _h : myR 3 = 3 from 1; (with_reducible rfl)) | exact 2\n#reduce w'
+  jr_c
+}
+ic_attr_red_s1() {
+  jr_join 'import T.A' 'set_option allowUnsafeReducibility true in' 'attribute [reducible] myR'
+}
+ic_attr_red_check() { uf_expect T.B compile question; }
+ic_attr_red_obs=T.B
+ic_attr_red_twin_s0() { ic_attr_red_s0; }
+ic_attr_red_twin_s1() { jr_join 'import T.A' 'def jPlain : Nat := 1'; }
+ic_attr_red_twin_check() { uf_keep_bc; }
+
+# A scoped entry added to a module of the closure: A gains a scoped instance in namespace `Foo`, which B opens: B
+# compiles and reduces to 3. Twin: A gains a plain declaration.
+ic_scoped_s0() { jr_files $'def b0 : Nat := x0\nopen Foo in\n#reduce (MyC.v (α := Nat) : Nat)'; }
+ic_scoped_s1() { jr_a 'namespace Foo' 'scoped instance (priority := high) instAS : MyC Nat := ⟨3⟩' 'end Foo'; }
+ic_scoped_check() { uf_expect T.B compile question; }
+ic_scoped_obs=T.B
+ic_scoped_twin_s0() { ic_scoped_s0; }
+ic_scoped_twin_s1() { jr_a 'def aPlain : Nat := 5'; }
+ic_scoped_twin_check() { uf_keep_bc; }
+
+# `include_str` of a changed file. B holds `T/data.txt`. `ic_incstr`: J joins and the file changes: B compiles on its
+# `io` check. Twin: J joins and another file, `T/other.txt`, changes. `ic_incstr_alone`: only the file changes: B must
+# not be kept (its build trace or its `io` check sees the change).
+ic_incstr_s0() {
+  jr_package; jr_a; jr_x ''; jr_b $'def b0 : Nat := x0\ndef s : String := include_str "data.txt"'; jr_c
+  uf_w T/data.txt one; uf_w T/other.txt x
+}
+ic_incstr_s1() { jr_join 'def jPlain : Nat := 1'; uf_w T/data.txt two; }
+ic_incstr_check() { uf_expect T.B compile io '^io .*data\.txt'; }
+ic_incstr_obs=T.B
+ic_incstr_twin_s0() { ic_incstr_s0; }
+ic_incstr_twin_s1() { jr_join 'def jPlain : Nat := 1'; uf_w T/other.txt y; }
+ic_incstr_twin_check() { uf_keep_bc; }
+ic_incstr_alone_s0() { ic_incstr_s0; }
+ic_incstr_alone_s1() { uf_w T/data.txt two; }
+ic_incstr_alone_check() { uf_expect T.B notkeep; }
+ic_incstr_alone_obs=T.B
+
+# A metaprogram that folds over all constants: B prints their count. J joins with a constant: B compiles. Twin: J joins
+# with no declaration, so the count stays.
+ic_allconsts_s0() {
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"consts: {(← Lean.getEnv).constants.fold (fun n _ _ => n + 1) 0}"'
+}
+ic_allconsts_s1() { jr_join 'def jC : Nat := 1'; }
+ic_allconsts_check() { uf_expect T.B compile question '^allConsts( |$)'; }
+ic_allconsts_obs=T.B
+ic_allconsts_twin_s0() { ic_allconsts_s0; }
+ic_allconsts_twin_s1() { jr_join '-- no declarations'; }
+ic_allconsts_twin_check() { uf_keep_bc; }
+
+# A heartbeat overflow: B's compile synthesizes `ToString` of 200 nested products with `synthInstance.maxHeartbeats`
+# set to 1 around that call alone, catches the timeout and checks that it did; its entry is then uncacheable, so after J
+# joins B compiles. Twin: the same B with a limit the synthesis stays within.
+ic_hb_b() {
+  cat > T/B.lean <<EOF
+import T.X
+import Lean
+open Lean Meta
+run_meta do
+  let ty := (List.range 200).foldl (fun acc _ => mkApp2 (mkConst \`\`Prod [0, 0]) (mkConst \`\`Nat) acc) (mkConst \`\`Nat)
+  let caught ← try
+      withOptions (synthInstance.maxHeartbeats.set · $1) do
+        discard <| synthInstance (mkApp (mkConst \`\`ToString [0]) ty)
+      pure false
+    catch e => pure (((← e.toMessageData.toString).splitOn "heartbeats").length > 1)
+  unless caught == $2 do throwError "heartbeat timeout caught: {caught}"
+def b0 : Nat := x0
+EOF
+}
+ic_heartbeat_s0() { jr_package; jr_a; jr_x ''; ic_hb_b 1 true; jr_c; }
+ic_heartbeat_s1() { jr_join 'def jPlain : Nat := 1'; }
+ic_heartbeat_check() { uf_expect T.B compile uncacheable:heartbeats; }
+ic_heartbeat_twin_s0() { jr_package; jr_a; jr_x ''; ic_hb_b 200000 false; jr_c; }
+ic_heartbeat_twin_s1() { jr_join 'def jPlain : Nat := 1'; }
+ic_heartbeat_twin_check() { uf_keep_bc; }
+
+# A tie broken by load order: `P` and `Q` each declare a default instance of `MyD`, at one priority, and the one loaded
+# last is tried first, so swapping them in X's imports changes the type B's `MyD.d` gets (and the length of its printed
+# value). Twin: two modules with no entries swap instead.
+tie_x() { { echo 'import T.A'; for m in "$@"; do echo "import T.$m"; done; echo 'def x0 : Nat := 0'; } > T/X.lean; }
+ic_tie_s0() {
+  jr_package; jr_a 'class MyD (α : Type) where' '  d : α'
+  uf_w T/P.lean 'import T.A' '@[default_instance] instance instPD : MyD Nat := ⟨7⟩'
+  uf_w T/Q.lean 'import T.A' '@[default_instance] instance instQD : MyD Int := ⟨-123⟩'
+  uf_w T/E1.lean 'def e1 : Nat := 1'; uf_w T/E2.lean 'def e2 : Nat := 2'
+  tie_x P Q E1 E2; jr_b "$lk_definst_b"; jr_c
+}
+ic_tie_s1() { tie_x Q P E1 E2; }
+ic_tie_check() { uf_expect T.B compile question; }
+ic_tie_obs=T.B
+ic_tie_twin_s0() { ic_tie_s0; }
+ic_tie_twin_s1() { tie_x P Q E2 E1; }
+ic_tie_twin_check() { uf_keep_bc; }
+
+# An `export` alias: J exports `Qux.hh` at the root, so B's `hh` under `open Bar` has a second interpretation and a clean
+# B fails. Twin: J exports an alias of another name.
+ic_export_s0() {
+  jr_package; jr_a 'namespace Bar' 'def hh : Nat := 1' 'end Bar'; jr_x ''
+  jr_b $'def b0 : Nat := x0\nopen Bar in\n#check (hh : Nat)'; jr_c
+}
+ic_export_s1() { jr_join 'namespace Qux' 'def hh : Nat := 2' 'end Qux' 'export Qux (hh)'; }
+ic_export_check() { uf_expect T.B compile question; }
+ic_export_obs=T.B
+ic_export_buildfails=1
+ic_export_twin_s0() { ic_export_s0; }
+ic_export_twin_s1() { jr_join 'namespace Qux' 'def zz : Nat := 2' 'end Qux' 'export Qux (zz)'; }
+ic_export_twin_check() { uf_keep_bc; }
+
+# Dot notation through a parent structure: B's `s.val` finds `P0.val` through `S0`'s parent until J declares `S0.val`.
+# Twin: J declares another name in namespace `S0`.
+ic_dot_s0() {
+  jr_package
+  jr_a 'structure P0 where' '  x : Nat' 'structure S0 extends P0' 'def P0.val (p : P0) : Nat := p.x'; jr_x ''
+  jr_b $'def b0 : Nat := x0\ndef s : S0 := { x := 1 }\n#reduce s.val'; jr_c
+}
+ic_dot_s1() { jr_join 'import T.A' 'def S0.val (_ : S0) : Nat := 42'; }
+ic_dot_check() { uf_expect T.B compile question '^(const|resolve) S0\.val( |$)'; }
+ic_dot_obs=T.B
+ic_dot_twin_s0() { ic_dot_s0; }
+ic_dot_twin_s1() { jr_join 'import T.A' 'def S0.other (_ : S0) : Nat := 42'; }
+ic_dot_twin_check() { uf_keep_bc; }
+
+# A colliding generated auxiliary name: J declares `foo.match_1`, the name B's `match` would get, so a clean B names
+# its matcher otherwise. Twin: J declares `bar.match_1`.
+ic_aux_s0() { jr_files $'def b0 : Nat := x0\ndef foo (n : Nat) : Nat := match n with\n  | 0 => 1\n  | _ => 2'; }
+ic_aux_s1() { jr_join 'def foo.match_1 : Nat := 0'; }
+ic_aux_check() { uf_expect T.B compile question '^(const|resolve) foo\.match_1( |$)'; }
+ic_aux_obs=T.B
+ic_aux_twin_s0() { ic_aux_s0; }
+ic_aux_twin_s1() { jr_join 'def bar.match_1 : Nat := 0'; }
+ic_aux_twin_check() { uf_keep_bc; }
+
+## Module membership, index shift and reorder.
+
+# B has `assert_not_imported T.Bad`; X starts to import `T.Bad`: B compiles (`module T.Bad: absent → plain`). Twin: X
+# starts to import `T.Good`.
+mm_assert_s0() { jr_files $'assert_not_imported T.Bad\ndef b0 : Nat := x0'; }
+mm_assert_s1() { uf_w T/Bad.lean '-- no declarations'; jr_x 'import T.Bad'; }
+mm_assert_check() {
+  uf_expect T.B compile question '^module T\.Bad( |$)'
+  uf_expect_field T.B old absent
+  uf_expect_field T.B new plain
+}
+mm_assert_obs=T.B
+mm_assert_twin_s0() { mm_assert_s0; }
+mm_assert_twin_s1() { uf_w T/Good.lean '-- no declarations'; jr_x 'import T.Good'; }
+mm_assert_twin_check() { uf_keep_bc; }
+
+# An empty module `E` joins before `A` in B's import order. B logs `A`'s index: it compiles (`moduleIdx T.A`). Twin: B
+# logs only whether `A` is imported.
+idx_b() {
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"idx: {repr ((← Lean.getEnv).getModuleIdx? `T.A |>.map (·.toNat))}"'
+  uf_w T/E.lean '-- no declarations'
+}
+idx_shift_s0() { idx_b; }
+idx_shift_s1() { uf_w T/X.lean 'import T.E' 'import T.A' 'def x0 : Nat := 0'; }
+idx_shift_check() { uf_expect T.B compile question '^moduleIdx T\.A( |$)'; }
+idx_shift_obs=T.B
+idx_shift_twin_s0() {
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"imported: {((← Lean.getEnv).getModuleIdx? `T.A).isSome}"'
+  uf_w T/E.lean '-- no declarations'
+}
+idx_shift_twin_s1() { idx_shift_s1; }
+idx_shift_twin_check() { uf_keep_bc; }
+
+# Reorder only. `ro_order`: `P` and `Q` each declare an instance of `MyC Nat` at one priority, so the one loaded last
+# wins, and they swap: B compiles and reduces to the other value. `ro_none`: two modules with no entry a recorded query
+# matches swap: kept.
+ro_files() {
+  jr_package; jr_a
+  uf_w T/P.lean 'import T.A' 'instance instP : MyC Nat := ⟨10⟩'
+  uf_w T/Q.lean 'import T.A' 'instance instQ : MyC Nat := ⟨20⟩'
+  uf_w T/E1.lean 'def e1 : Nat := 1'; uf_w T/E2.lean 'def e2 : Nat := 2'
+  tie_x P Q E1 E2; jr_b "$jr_b_inst"; jr_c
+}
+ro_order_s0() { ro_files; }
+ro_order_s1() { tie_x Q P E1 E2; }
+ro_order_check() { uf_expect T.B compile question; }
+ro_order_obs=T.B
+ro_none_s0() { ro_files; }
+ro_none_s1() { tie_x P Q E2 E1; }
+ro_none_check() { uf_keep_bc; }
+
+## The five rows of C1's fork-comment table: Environment.lean:162 is `jr_csimp` and `lk_uhint`, Environment.lean:1747
+## is `ic_attr_red`; the other three follow.
+
+# Environment.lean:3083 (an impure import callback): `E` registers an environment extension (registered outside the
+# toolchain, so its import callback is not pure) and B prints its imported state; J joins with an entry of it. Twin: J
+# imports `E` and adds no entry.
+fk_e() {
+  cat > T/E.lean <<'EOF'
+import Lean
+open Lean
+initialize myExt : SimplePersistentEnvExtension Nat (List Nat) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun s n => n :: s
+    addImportedFn := fun as => as.foldl (fun s a => s ++ a.toList) []
+  }
+EOF
+}
+fk_impure_x() { printf 'import T.A\nimport T.E\n%s\ndef x0 : Nat := 0\n' "$1" > T/X.lean; }
+fk_impure_s0() {
+  jr_package; jr_a; fk_e; fk_impure_x ''
+  jr_b $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"myExt: {repr (myExt.getState (← Lean.getEnv))}"'
+  jr_c
+}
+fk_impure_s1() { uf_w T/J.lean 'import T.E' 'open Lean in' 'run_cmd modifyEnv (myExt.addEntry · 5)'; fk_impure_x 'import T.J'; }
+fk_impure_check() { uf_expect T.B compile question; }
+fk_impure_obs=T.B
+fk_impure_twin_s0() { fk_impure_s0; }
+fk_impure_twin_s1() { uf_w T/J.lean 'import T.E' 'def jPlain : Nat := 1'; fk_impure_x 'import T.J'; }
+fk_impure_twin_check() { uf_keep_bc; }
+
+# Environment.lean:3797 (an impure `replay?`): B realizes `b0.real` (`realizeConst`) as the value of `MyC.v` at `Nat`,
+# computed inside the realization, and J joins with an instance of higher priority. Twin: J joins with a plain
+# declaration.
+fk_replay_s0() {
+  jr_files "import Lean
+open Lean Meta
+def b0 : Nat := x0
+run_meta realizeConst \`\`b0 \`b0.real do
+  let v ← reduce (← mkAppOptM \`\`MyC.v #[mkConst \`\`Nat, none])
+  addDecl <| .defnDecl { name := \`b0.real, levelParams := [], type := mkConst \`\`Nat, value := v,
+    hints := .abbrev, safety := .safe }
+#reduce b0.real"
+}
+fk_replay_s1() { jr_join 'import T.A' 'instance (priority := high) instJ : MyC Nat := ⟨2⟩'; }
+fk_replay_check() { uf_expect T.B compile question; }
+fk_replay_obs=T.B
+fk_replay_twin_s0() { fk_replay_s0; }
+fk_replay_twin_s1() { jr_join 'import T.A' 'def jPlain : Nat := 1'; }
+fk_replay_twin_check() { uf_keep_bc; }
+
+# Namespace.lean:26-30 (the namespace callback reads each import's `isExported`): in `module` files, `K` imports `P`,
+# which provides namespace `Foo`, privately; it changes to `public import`, so B (which imports `K`) can open `Foo`. Twin:
+# `K`'s import of `Q`, which provides no namespace B reads, becomes public.
+fk_ns_k() { uf_w T/K.lean 'module' "${1}import T.P" "${2}import T.Q" 'public def k0 : Nat := 0'; }
+fk_ns_s0() {
+  uf_lib
+  uf_w T/P.lean 'module' 'namespace Foo' 'public def pf : Nat := 1' 'end Foo'
+  uf_w T/Q.lean 'module' 'public def qq : Nat := 3'
+  fk_ns_k '' ''
+  uf_w T/B.lean 'module' 'import T.K' 'def v : Nat := by first | exact (open Foo in pf) | exact 0' '#reduce v'
+  uf_w T.lean 'module' 'import T.B'
+}
+fk_ns_vis_s0() { fk_ns_s0; }
+fk_ns_vis_s1() { fk_ns_k 'public ' ''; }
+fk_ns_vis_check() { uf_expect T.B compile question; }
+fk_ns_vis_obs=T.B
+fk_ns_vis_twin_s0() { fk_ns_s0; }
+fk_ns_vis_twin_s1() { fk_ns_k '' 'public '; }
+fk_ns_vis_twin_check() { uf_expect T.B keep; }
+
+## Departed and shadowed providers, and unrelated joins.
+
+# A departed module both un-imported and with its file deleted: D's instance, of higher priority, was the one B
+# synthesized, so B compiles. Twin: D, which B used nothing of, leaves the same way.
+dp_deleted_s0() {
+  jr_package D; jr_a; uf_w T/D.lean 'import T.A' 'instance (priority := high) instD : MyC Nat := ⟨5⟩'
+  jr_x 'import T.D'; jr_b "$jr_b_inst"; jr_c
+}
+dp_deleted_s1() { jr_package; jr_x ''; rm T/D.lean; }
+dp_deleted_check() { uf_expect T.B compile question; }
+dp_deleted_obs=T.B
+dp_deleted_twin_s0() {
+  jr_package D; jr_a; uf_w T/D.lean 'def dUnused : Nat := 1'; jr_x 'import T.D'; jr_b "$jr_b_plain"; jr_c
+}
+dp_deleted_twin_s1() { dp_deleted_s1; }
+dp_deleted_twin_check() { uf_keep_bc; }
+
+# Shadow: two path packages `p1` and `p2` offer module `Sh`, the one required last wins, and the requires swap. B reads
+# `Sh.shv`, which differs between the two: B compiles. Twin: the two `Sh` declare the same `shv`, and `p2`'s also
+# declares a name B does not read.
+sh_lakefile() {
+  uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[require]]' "name = \"$1\"" "path = \"$1\"" \
+    '[[require]]' "name = \"$2\"" "path = \"$2\"" '[[lean_lib]]' 'name = "T"'
+}
+sh_files() {
+  sh_lakefile p1 p2
+  uf_w p1/lakefile.toml 'name = "p1"' '[[lean_lib]]' 'name = "Sh"'
+  uf_w p2/lakefile.toml 'name = "p2"' '[[lean_lib]]' 'name = "Sh"'
+  uf_w p1/Sh.lean "$1"
+  uf_w p2/Sh.lean "$2"
+  uf_w T/B.lean 'import Sh' 'def b0 : Nat := shv' '#reduce shv'
+  uf_w T.lean 'import T.B'
+}
+sh_swap_s0() { sh_files 'def shv : Nat := 1' 'def shv : Nat := 2'; }
+sh_swap_s1() { sh_lakefile p2 p1; rm -f lake-manifest.json; }
+sh_swap_check() { uf_expect T.B compile question; }
+sh_swap_obs=T.B
+sh_swap_twin_s0() { sh_files 'def shv : Nat := 1' $'def shv : Nat := 1\ndef other : Nat := 5'; }
+sh_swap_twin_s1() { sh_swap_s1; }
+sh_swap_twin_check() { uf_expect T.B keep; }
+
+# The unrelated join with an empty `tables` contribution keeps; one with `@[csimp]` (for `myG`, which B's code does not
+# call) compiles.
+uj_empty_s0() { jr_files "$jr_b_plain"; }
+uj_empty_s1() { jr_join 'def jPlainA : Nat := 1' 'def jPlainB : Nat := 2'; }
+uj_empty_check() { uf_keep_bc; }
+uj_csimp_s0() { jr_files "$jr_b_plain"; }
+uj_csimp_s1() {
+  jr_join 'import T.A' 'def myG2 (n : Nat) : Nat := n' '@[csimp] theorem myG_eq_myG2 : @myG = @myG2 := rfl'
+}
+uj_csimp_check() { uf_expect T.B compile question; }
+
+## Import binding, the seal, the store and the control generation.
+
+# Import binding. `ib_contrib`: A changes and is built alone, and state 0's `A.qcontrib` is planted beside the fresh
+# `A.olean`: every importer compiles with `binding`. `ib_irsig`: the same with a stale `A.ir.sig` beside the fresh
+# `A.olean` of a `module` file. `ib_edit`: one name of an answer section of `A.qcontrib` is changed, its output binding
+# intact, and J joins. Twins: no plant (`ib_none`, `ib_irsig_twin`), or the edited record is of a module outside B's
+# closure (`ib_edit_twin`).
+ib_binding() { local m; for m in "$@"; do uf_expect "$m" compile binding; uf_expect_field "$m" provider T.A; done; }
+ib_contrib_s0() { jr_files "$jr_b_plain"; }
+ib_contrib_s1() {
+  uf_save lib/lean/T/A.qcontrib
+  jr_a 'def aNew : Nat := 9'
+  uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
+  uf_plant_saved lib/lean/T/A.qcontrib
+}
+ib_contrib_check() { ib_binding T.X T.B T.C; }
+ib_none_s0() { ib_contrib_s0; }
+ib_none_s1() { jr_a 'def aNew : Nat := 9'; uf_lake 1a T.A || uf_fail "the build of T.A alone fails"; }
+ib_none_check() { uf_expect T.X keep; uf_keep_bc; }
+ib_m_files() {
+  uf_lib; uf_w T/A.lean 'module' 'public def aa : Nat := 1'
+  uf_w T/X.lean 'module' 'public import T.A' 'public def x0 : Nat := aa'
+  uf_w T/B.lean 'module' 'import T.X' 'public def b0 : Nat := x0'
+  uf_w T.lean 'module' 'import T.B'
+}
+ib_irsig_s0() { ib_m_files; }
+ib_irsig_s1() {
+  uf_save lib/lean/T/A.ir.sig
+  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aNew : Nat := 9'
+  uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
+  uf_plant_saved lib/lean/T/A.ir.sig
+}
+ib_irsig_check() { ib_binding T.X T.B; }
+ib_irsig_twin_s0() { ib_m_files; }
+ib_irsig_twin_s1() {
+  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aNew : Nat := 9'
+  uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
+}
+ib_irsig_twin_check() { uf_expect T.X keep; uf_expect T.B keep; }
+ib_edit_s0() { jr_files "$jr_b_plain"; }
+ib_edit_s1() { uf_edit_contrib T/A myQ myZ; jr_join 'def jPlain : Nat := 1'; }
+ib_edit_check() { ib_binding T.X T.B T.C; }
+ib_edit_twin_s0() { jr_package Z; jr_a; jr_x ''; jr_b "$jr_b_plain"; jr_c; uf_w T/Z.lean 'def zedValue : Nat := 1'; }
+ib_edit_twin_s1() { uf_edit_contrib T/Z zedValue zedVblue; jr_join 'def jPlain : Nat := 1'; }
+ib_edit_twin_check() { uf_keep_bc; }
+
+# The seal. `seal_read`: B imports `K`, whose own compile ran the reader `ModuleData.entriesRaw` past the seal, by a name
+# built at run time: after J joins, B compiles with `sealed-closure`. Twin: `K` reads through the recording reader.
+# `seal_breach`: B imports the `module` file `IA`, which `import all`s the sealed internal `Lean.Environment`:
+# `seal-breach`. Twin: `IB` imports it without `all`.
+seal_k() {
+  printf 'import Lean\nopen Lean Elab Command Meta\n%s\n' "$1" > T/K.lean
+}
+seal_read_k='def T.entriesRawName : Name := mkPrivateNameCore (`Lean ++ `Environment) (`Lean ++ `ModuleData ++ `entriesRaw)
+run_cmd do
+  let env ← getEnv
+  let f ← unsafe evalConst (ModuleData → Array (Name × Array EnvExtensionEntry)) T.entriesRawName
+  logInfo m!"{(f env.header.moduleData[0]!).size}"'
+seal_rec_k='run_cmd do
+  let env ← getEnv
+  logInfo m!"{(env.header.moduleData[0]!).entries.size}"'
+seal_read_s0() { jr_package; jr_a; jr_x ''; seal_k "$seal_read_k"; jr_b $'import T.K\ndef b0 : Nat := x0'; jr_c; }
+seal_read_s1() { jr_join 'def jPlain : Nat := 1'; }
+seal_read_check() { uf_expect T.B compile sealed-closure; uf_expect_field T.B provider T.K; }
+seal_read_twin_s0() { jr_package; jr_a; jr_x ''; seal_k "$seal_rec_k"; jr_b $'import T.K\ndef b0 : Nat := x0'; jr_c; }
+seal_read_twin_s1() { seal_read_s1; }
+seal_read_twin_check() { uf_keep_bc; }
+seal_breach_s0() {
+  jr_package; jr_a; jr_x ''
+  uf_w T/IA.lean 'module' 'public import Lean' 'import all Lean.Environment' 'open Lean' \
+    'def ia (md : ModuleData) : Nat := md.entriesRaw.size'
+  jr_b $'import T.IA\ndef b0 : Nat := x0'; jr_c
+}
+seal_breach_s1() { jr_join 'def jPlain : Nat := 1'; }
+seal_breach_check() { uf_expect T.B compile seal-breach; uf_expect_field T.B provider T.IA; }
+seal_breach_twin_s0() {
+  jr_package; jr_a; jr_x ''
+  uf_w T/IB.lean 'module' 'public import Lean' 'import Lean.Environment' 'public def ib : Nat := 1'
+  jr_b $'import T.IB\ndef b0 : Nat := x0'; jr_c
+}
+seal_breach_twin_s1() { seal_breach_s1; }
+seal_breach_twin_check() { uf_keep_bc; }
+
+# A truncated trace in the local store (bytes cut, name not recomputed): B's trace, so B compiles with
+# `store-unreadable` after J joins. Twin: A's trace, which no decision of this build reads.
+st_trunc_s0() { jr_files "$jr_b_plain"; }
+st_trunc_s1() { uf_trunc_trace T.B; jr_join 'def jPlain : Nat := 1'; }
+st_trunc_check() { uf_expect T.B compile store-unreadable; }
+st_trunc_twin_s0() { st_trunc_s0; }
+st_trunc_twin_s1() { uf_trunc_trace T.A; jr_join 'def jPlain : Nat := 1'; }
+st_trunc_twin_check() { uf_keep_bc; }
+
+# The control generation. B and C are kept when J joins (build 1); then the local `ctl/cutoff` changes and nothing else
+# does (build 2). `cg_disable`: the cutoff is turned off, raising the generation: the kept B and C compile
+# (`cutoff-disabled`), and X and J, compiled fresh, are replayed with no decision. `cg_raise`: only the generation rises:
+# B and C go to the decision again and are kept under the new generation.
+cg_s0() { jr_files "$jr_b_plain"; }
+cg_s1() { jr_join 'def jPlain : Nat := 1'; }
+cg_disable_s0() { cg_s0; }
+cg_disable_s1() { cg_s1; }
+cg_disable_s2() { uf_ctl false 1; }
+cg_disable_check() {
+  uf_keep_bc
+  uf_at 2
+  uf_expect T.B compile cutoff-disabled
+  uf_expect T.C compile cutoff-disabled
+  uf_expect T.X none
+  uf_expect T.J none
+}
+cg_raise_s0() { cg_s0; }
+cg_raise_s1() { cg_s1; }
+cg_raise_s2() { uf_ctl true 1; }
+cg_raise_check() {
+  uf_keep_bc
+  uf_at 2
+  uf_keep_bc
+  uf_expect_field T.B generation 1
+  uf_expect T.X none
+  uf_expect T.J none
+}
+
+all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
+  jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
+  lk_entry lk_entry_twin lk_spec lk_spec_gain lk_spec_twin lk_derived lk_derived_twin lk_kdup lk_kdup_twin
+  lk_kconflict lk_kconflict_twin lk_definst lk_definst_twin lk_uhint lk_uhint_twin
+  ic_ambig ic_ambig_twin ic_prio ic_prio_twin ic_macro ic_macro_twin ic_token ic_token_twin ic_linter ic_linter_twin
+  ic_attr_simp ic_attr_simp_twin ic_attr_red ic_attr_red_twin ic_scoped ic_scoped_twin
+  ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
+  ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
+  mm_assert mm_assert_twin idx_shift idx_shift_twin ro_order ro_none
+  fk_impure fk_impure_twin fk_replay fk_replay_twin fk_ns_vis fk_ns_vis_twin
+  dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
+  ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
+  seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise"
