@@ -278,31 +278,31 @@ a defect to fix, not an entry here.
 def allowed : List (Name × String) := [
   -- recording readers
   (`plantedClaimsRecord, "records noteModuleList (check 8's planted false claim: it records nothing)"),
-  (`Lean.EnvironmentHeader.moduleData, "records noteUsageHeaders and noteFoundAll, Environment.lean:359-365"),
+  (`Lean.EnvironmentHeader.moduleData, "records noteUsageHeaders and noteFoundAll, Environment.lean:369-375"),
   (`Lean.EnvironmentHeader.importsOf, "records noteUsageHeaders for the one module it reads, Environment.lean:334-337"),
   (`Lean.EnvironmentHeader.constNamesOf, "records noteUsageHeaders for the one module it reads, \
     Environment.lean:342-345"),
   (`Lean.ModuleData.entries, "records noteModuleEntries, Environment.lean:219-220"),
-  (`Lean.Environment.allImportedConsts, "records noteFoundAll, Environment.lean:467-469"),
-  (`Lean.Environment.const2ModIdx, "records noteAllResolved, Environment.lean:1276-1280"),
-  (`Lean.Environment.getKernelDeclarersIfOther?, "records noteResolved, Environment.lean:2387-2397"),
+  (`Lean.Environment.allImportedConsts, "records noteFoundAll, Environment.lean:477-479"),
+  (`Lean.Environment.const2ModIdx, "records noteAllResolved, Environment.lean:1286-1290"),
+  (`Lean.Environment.getKernelDeclarersIfOther?, "records noteResolved, Environment.lean:2397-2407"),
   (`Lean.Environment.replayConsts, "runs replayConsts.replayKernel, which reads an extension's imported state (getStateImpl) \
     only to pass it to the extension's replay, and records the read first unless the replay is declared pure or the \
-    extension has no per-module entries, Environment.lean:3942-3952"),
+    extension has no per-module entries, Environment.lean:3952-3962"),
   (`Lean.Environment.realizeConst, "replays the realized constants through replayConsts.replayKernel, which records as \
-    in replayConsts, Environment.lean:4112-4115"),
+    in replayConsts, Environment.lean:4122-4125"),
   -- the writers and movers of the raw extension states (`Array EnvExtensionState`)
   (`Lean.EnvExtension.modifyState, "records noteUsageState before modifyStateRaw passes the state to f, \
-    Environment.lean:2205-2211"),
+    Environment.lean:2215-2221"),
   (`Lean.EnvExtension.setState, "passes modifyStateRaw a constant function: replaces the state and reads none, \
-    Environment.lean:2224"),
+    Environment.lean:2234"),
   (`Lean.EnvExtension.asyncMayModify, "tests only whether an async constant reported states (exts?.isNone), \
-    Environment.lean:2111"),
+    Environment.lean:2121"),
   (`Lean.PersistentEnvExtension.addEntry, "applies the extension's addEntryFn to the state alone (s.state), so no \
-    imported entry reaches a caller, Environment.lean:2700-2703"),
+    imported entry reaches a caller, Environment.lean:2710-2713"),
   (`Lean.PersistentEnvExtension.setState, "replaces the state and keeps the imported entries unread, \
-    Environment.lean:2764"),
-  (`Lean.PersistentEnvExtension.modifyState, "records recordStateRead before modifyStateRaw, Environment.lean:2795"),
+    Environment.lean:2774"),
+  (`Lean.PersistentEnvExtension.modifyState, "records recordStateRead before modifyStateRaw, Environment.lean:2805"),
   (`Lean.SimplePersistentEnvExtension.setState, "replaces the state, keeping only the local-entry list, \
     EnvExtension.lean:145-147"),
   (`Lean.ScopedEnvExtension.addLocalEntry, "adds the entry through the extension's own addEntry and hands no caller \
@@ -312,21 +312,21 @@ def allowed : List (Name × String) := [
   (`Lean.ScopedEnvExtension.setDelimitsLocal, "moves where later local entries go through modifyScopes and hands no \
     caller the state, ScopedEnvExtension.lean:263-272"),
   (`Lean.Environment.addConstAsync, "hands the branch's states to the new constant's exts?, which only getStateRaw's \
-    async lookup reads, and reads none, Environment.lean:1473-1476"),
+    async lookup reads, and reads none, Environment.lean:1483-1486"),
   (`Lean.Environment.AddConstAsyncResult.commitConst, "moves the branch's states into the constant's promise \
-    (ConstPromiseVal.exts) and reads none, Environment.lean:1565"),
+    (ConstPromiseVal.exts) and reads none, Environment.lean:1575"),
   (`Lean.Environment.displayStats, "reads only the number of states (extensions.size), and each state through the \
-    recording getState, Environment.lean:3856, 3863"),
+    recording getState, Environment.lean:3866, 3873"),
   (`Lean.Environment.ofKernelEnv, "copies the kernel environment's states into serverBaseExts (its default) and \
-    reads none, Environment.lean:942-943"),
+    reads none, Environment.lean:952-953"),
   (`Lean.mkEmptyEnvironment, "builds an environment from the initial states (mkInitialExtensionStates), which hold no \
-    import data, Environment.lean:2428-2438"),
+    import data, Environment.lean:2438-2448"),
   -- registration: each registers the descriptor object it built, for a state index no other registration has
   (`Lean.registerEnvExtension, "registers the EnvExtension it builds for a new state index \
-    (EnvExtension.registerUsageDescriptorNative), and reads nothing, Environment.lean:2349-2370"),
+    (EnvExtension.registerUsageDescriptorNative), and reads nothing, Environment.lean:2359-2380"),
   (`Lean.registerPersistentEnvExtensionWithPolicyUnsafe, "registers the PersistentEnvExtension it builds and its read \
     policy for a new state index (registerUsageExtensionNative, EnvExtension.registerUsageDescriptorNative), and \
-    reads nothing, Environment.lean:2857-2907"),
+    reads nothing, Environment.lean:2867-2917"),
   (`Lean.registerScopedEnvExtensionWithPolicyUnsafe, "registers the ScopedEnvExtension it builds for the new state \
     index of its persistent extension (EnvExtension.registerUsageDescriptorNative), and reads nothing, \
     ScopedEnvExtension.lean:176-205"),
@@ -335,8 +335,8 @@ def allowed : List (Name × String) := [
   (`Lean.ImportedConsts.containsResolvedNative, "native (ConstTrie.lean:600-601), which records lean_usage_note_resolved before the lookup, const_cache.cpp:526-527"),
   (`Lean.ImportedConsts.containsResolved, "is containsResolvedNative or containsResolvedImpl, both recording noteResolved, ConstTrie.lean:609-611 and 586"),
   (`Lean.ImportedConsts.findConstCached?, "calls findEntryCached? (ConstTrie.lean:507-508), whose native records lean_usage_record_found before the lookup, const_cache.cpp:514-515"),
-  (`Lean.Environment.findImportedRaw?, "calls findEntryCached? (Environment.lean:2421-2422), whose native records lean_usage_record_found before the lookup, const_cache.cpp:514-515"),
-  (`Lean.Kernel.Environment.getModuleIdxFor?, "records noteResolved around modIdxCached?, Environment.lean:507-510"),
+  (`Lean.Environment.findImportedRaw?, "calls findEntryCached? (Environment.lean:2431-2432), whose native records lean_usage_record_found before the lookup, const_cache.cpp:514-515"),
+  (`Lean.Kernel.Environment.getModuleIdxFor?, "records noteResolved around modIdxCached?, Environment.lean:517-520"),
   -- public natives over a sealed type (check 4)
   (`Lean.ImportedConsts.dropCache, "native (ConstTrie.lean:405-406): empties the root's cache field in place and returns Unit, reading nothing, const_cache.cpp:605-611"),
   (`Lean.Environment.moduleDeclares, "records noteFound of the name it asks one module's tree for, whether the tree has \
@@ -346,7 +346,7 @@ def allowed : List (Name × String) := [
     module-declares-unrecorded"),
   -- builders and transformers: they read nothing out of the seal
   (`Lean.SealedData.mk, "seals a value, ConstTrie.lean:259-260"),
-  (`Lean.finalizeImport, "the loader: seals the loaded module data (`moduleDataSealed := .mk moduleData`), Environment.lean:3688"),
+  (`Lean.finalizeImport, "the loader: seals the loaded module data (`moduleDataSealed := .mk moduleData`), Environment.lean:3698"),
   (`Lean.ImportedConsts.mkMerged, "builds a view from views, ConstTrie.lean:390"),
   (`Lean.ImportedConsts.withCache, "wraps a view's root in a cached root, ConstTrie.lean:397"),
   (`Lean.ImportedConsts.modifyAt, "replaces a subview, returning a view, ConstTrie.lean:748"),
@@ -358,17 +358,17 @@ def allowed : List (Name × String) := [
   (`Lean.ImportedConsts.recOn, "eliminator of ImportedConsts (ConstTrie.lean:354): root stays sealed"),
   -- recording readers (public callers of the raw accessors)
   (`Lean.EnvExtension.getState, "implemented by getStateUnsafe, which records noteUsageState before the raw read, \
-    Environment.lean:2318-2320, 2297-2302"),
-  (`Lean.PersistentEnvExtension.getState, "records recordStateRead, Environment.lean:2732-2736"),
-  (`Lean.PersistentEnvExtension.exportedEntries, "records recordStateRead, Environment.lean:3030-3033"),
-  (`Lean.PersistentEnvExtension.exportedEntriesForOutput, "records recordStateRead, Environment.lean:3038-3041"),
+    Environment.lean:2328-2330, 2307-2312"),
+  (`Lean.PersistentEnvExtension.getState, "records recordStateRead, Environment.lean:2742-2746"),
+  (`Lean.PersistentEnvExtension.exportedEntries, "records recordStateRead, Environment.lean:3040-3043"),
+  (`Lean.PersistentEnvExtension.exportedEntriesForOutput, "records recordStateRead, Environment.lean:3048-3051"),
   (`Lean.PersistentEnvExtension.getModuleEntries, "records noteUsageModule while usage reads are on, \
-    Environment.lean:2633-2638"),
-  (`Lean.PersistentEnvExtension.getModuleIREntries, "records noteUsageModule while usage reads are on, \
     Environment.lean:2643-2648"),
+  (`Lean.PersistentEnvExtension.getModuleIREntries, "records noteUsageModule while usage reads are on, \
+    Environment.lean:2653-2658"),
   (`Lean.PersistentEnvExtension.findModuleEntries, "records noteUsageDecl or noteUsageModule while usage reads are \
-    on, Environment.lean:2661-2679"),
-  (`Lean.Environment.getImportedKernelDuplicates, "records noteAllResolved, Environment.lean:2414-2416"),
+    on, Environment.lean:2671-2689"),
+  (`Lean.Environment.getImportedKernelDuplicates, "records noteAllResolved, Environment.lean:2424-2426"),
   (`Lean.Environment.isNamespace, "records noteNamespaceRead, Namespace.lean:75-76"),
   (`Lean.Environment.registerNamespace, "records noteNamespaceRead before it reads, Namespace.lean:67-68"),
   (`Lean.TagAttribute.hasTag, "records noteUsageDecl for an imported declaration; otherwise reads the module's own \
@@ -471,17 +471,17 @@ def allowed : List (Name × String) := [
   (`Lean.isDeclMeta, "records noteFound for an imported declaration; otherwise reads the module's own state \
     (addImportedFn, MetaAttr.lean:41), MetaAttr.lean:52-67"),
   (`Lean.declMetaEntries, "reads module i's entries through getModuleEntries, which records \
-    (Environment.lean:2633-2638); otherwise the module's own state (addImportedFn, MetaAttr.lean:41), \
+    (Environment.lean:2643-2648); otherwise the module's own state (addImportedFn, MetaAttr.lean:41), \
     MetaAttr.lean:78-81"),
   (`Lean.collectAxioms, "looks each imported declaration up through ExportedAxiomsState.find?, which records \
     noteFoundProvider, CollectAxioms.lean:131-134, 205-210"),
   (`Lean.ScopedEnvExtension.activateScoped, "records noteUsageScope when the extension's module arrays need records \
     (usagePolicy.moduleEntries), ScopedEnvExtension.lean:347-352; the others are whole cross-module tables, which \
-    the closure digest covers (Environment.lean:1885-1888); returns an environment"),
+    the closure digest covers (Environment.lean:1895-1898); returns an environment"),
   (`Lean.getReducibilityStatusCore, "records noteFound for an imported declaration's core status, \
     ReducibilityAttrs.lean:94-105; reducibilityExtraExt, whose state it reads unrecorded, is a whole cross-module table \
     (moduleEntries := false, ReducibilityAttrs.lean:81-84), which the closure digest covers \
-    (Environment.lean:1885-1888; ModuleUsage.lean:581), ReducibilityAttrs.lean:94-105"),
+    (Environment.lean:1895-1898; ModuleUsage.lean:581), ReducibilityAttrs.lean:94-105"),
   -- readers of the module's own data, or of nothing: they hand no imported data to the caller (public callers of the raw accessors)
   (`Lean.Environment.getModulePackage?, "the module's own package: the import gives the extension its initial state \
     (addImportedFn, ModPkgExt.lean:29), ModPkgExt.lean:66-67"),
@@ -489,7 +489,7 @@ def allowed : List (Name × String) := [
     import leaves empty (EnvExtension.lean:65), EnvExtension.lean:125-128"),
   (`Lean.PersistentEnvExtension.getLocalState, "the local state of a precise declaration reader's extension: raw \
     only behind localStatePrecise, which holds only for a registration that keeps the state to the module's own \
-    entries, and otherwise through the recording getState (LINUX-2693), Environment.lean:2738-2752"),
+    entries, and otherwise through the recording getState (LINUX-2693), Environment.lean:2748-2762"),
   (`Lean.ScopedEnvExtension.popScope, "pops the extension's scope stack and returns an environment, \
     ScopedEnvExtension.lean:251-256"),
   (`Lean.registerStructure, "checks the module's own structure state (addImportedFn, Structure.lean:93) and returns \
@@ -504,7 +504,7 @@ def allowed : List (Name × String) := [
     imported module that gave it a non-local attribute (indirectModUseIdxs), whose names it returns, \
     ExtraModUses.lean:57-59, 163-170"),
   (`Lean.Environment.forceLazyImportedViews, "forces the lazy views and returns an environment, \
-    Environment.lean:1706-1722"),
+    Environment.lean:1716-1732"),
   (`Lean.ModuleUsage.localDigests, "the digests of the module's own declarations (ownNodes), \
     ModuleUsage.lean:491-494"),
   (`Lean.ModuleUsage.setLocalDigests, "stores the module's own digests and table records for the usage writer and \
@@ -527,19 +527,19 @@ def allowed : List (Name × String) := [
     the module's own declarations for the usage writer (Frontend.lean:541-542), and hands neither to elaborated code"),
   (`Lean.runInitAttrsForModules, "returns IO Unit: it runs the imported modules' initializers for an --incr-load \
     snapshot, InitAttr.lean:215-221"),
-  (`Lean.readModuleData, "reads an .olean file, not the environment's imports, Environment.lean:2980-2981 (a direct \
+  (`Lean.readModuleData, "reads an .olean file, not the environment's imports, Environment.lean:2990-2991 (a direct \
     read of an .olean is outside the cutoff's guarantee)"),
-  (`Lean.readModuleDataParts, "reads .olean files, not the environment's imports, Environment.lean:2965-2973 (a \
+  (`Lean.readModuleDataParts, "reads .olean files, not the environment's imports, Environment.lean:2975-2983 (a \
     direct read of an .olean is outside the cutoff's guarantee)"),
-  (`Lean.readModuleDataPartsOfFile, "reads .olean files, not the environment's imports, Environment.lean:3335-3345 \
+  (`Lean.readModuleDataPartsOfFile, "reads .olean files, not the environment's imports, Environment.lean:3345-3355 \
     (a direct read of an .olean is outside the cutoff's guarantee)"),
-  (`Lean.saveModuleData, "writes an .olean file and returns IO Unit, Environment.lean:2976-2977"),
-  (`Lean.saveModuleDataParts, "writes .olean files and returns IO Unit, Environment.lean:2949-2958"),
+  (`Lean.saveModuleData, "writes an .olean file and returns IO Unit, Environment.lean:2986-2987"),
+  (`Lean.saveModuleDataParts, "writes .olean files and returns IO Unit, Environment.lean:2959-2968"),
   (`Lean.writeModule, "writes the module's .olean files and returns IO Unit; mkIRData, which it calls, reads the \
-    module's own IR entries (exportIREntries, a native alias of IR.exportIREntries), Environment.lean:3108-3122"),
+    module's own IR entries (exportIREntries, a native alias of IR.exportIREntries), Environment.lean:3118-3132"),
   -- the usage writer itself
   (`Lean.ModuleUsage.writeTrace, "the trace writer: it returns `IO Unit` and its only output is the `.qtrace` file \
-    (Writer.lean:693-696); the trace and its answers stay inside it (traceOf is private), and the frontend calls it \
+    (Writer.lean:694-697); the trace and its answers stay inside it (traceOf is private), and the frontend calls it \
     after it takes the recorded reads (ReadSnapshot.take, Frontend.lean:599)"),
   (`Lean.ModuleUsage.writeReconstructed, "the toolchain build's readback (C3 step 4, `lean --qcontrib-readback`): it \
     returns the number of modules it could not read back and its only outputs are their `.qcontrib` files; it reads \
@@ -547,9 +547,9 @@ def allowed : List (Name × String) := [
     runs it"),
   -- the toolchain mark (LINUX-2693): the mint, the mark's eliminators, and the helpers that pass their module's mark
   (`Lean.mintToolchainMark, "builds a mark only while the process initializes and no plugin loads, which is the \
-    toolchain's own builtin_initialize; any other caller gets none, Environment.lean:1934-1935"),
-  (`Lean.ToolchainMark.casesOn, "the eliminator of a mark: it takes a mark and builds none, Environment.lean:1927"),
-  (`Lean.ToolchainMark.recOn, "the eliminator of a mark: it takes a mark and builds none, Environment.lean:1927"),
+    toolchain's own builtin_initialize; any other caller gets none, Environment.lean:1944-1945"),
+  (`Lean.ToolchainMark.casesOn, "the eliminator of a mark: it takes a mark and builds none, Environment.lean:1937"),
+  (`Lean.ToolchainMark.recOn, "the eliminator of a mark: it takes a mark and builds none, Environment.lean:1937"),
   (`Lean.registerTagAttribute, markedHelper "Attributes.lean:193"),
   (`Lean.registerParametricAttributeExt, markedHelper "Attributes.lean:290"),
   (`Lean.registerEnumAttributes, markedHelper "Attributes.lean:384"),
@@ -567,9 +567,9 @@ def allowed : List (Name × String) := [
   -- registration (LINUX-2693): each registers the read policy and the descriptor objects it built, for a fresh state
   -- index, while the process initializes
   (`Lean.registerEnvExtension, "registers the EnvExtension it built for a fresh index (registerUsageDescriptorNative), \
-    Environment.lean:2370"),
+    Environment.lean:2380"),
   (`Lean.registerPersistentEnvExtensionWithPolicyUnsafe, "registers the read policy and the PersistentEnvExtension it \
-    built for a fresh index (registerUsageExtensionNative, registerUsageDescriptorNative), Environment.lean:2902-2907"),
+    built for a fresh index (registerUsageExtensionNative, registerUsageDescriptorNative), Environment.lean:2912-2917"),
   (`Lean.registerScopedEnvExtensionWithPolicyUnsafe, "registers the ScopedEnvExtension it built for the fresh index of \
     its persistent extension (registerUsageDescriptorNative), ScopedEnvExtension.lean:205")]
 
@@ -684,32 +684,32 @@ def unrecordedSeeds : List (Name × Name × String) := [
   (`Lean.Util.ModuleUsage.Basic, `Lean.ModuleUsage.objDigests,
     "objDigest of each element of an array, with no record, ModuleUsage/Basic.lean:99-100"),
   (`Lean.Environment, `Lean.EnvExtension.getStateRaw,
-    "an extension's state, imported data included, with no noteUsageState, Environment.lean:2291-2293"),
-  (`Lean.Environment, `Lean.EnvExtension.getStateRawUnsafe, "getStateRaw's implementation, Environment.lean:2227-2229"),
+    "an extension's state, imported data included, with no noteUsageState, Environment.lean:2301-2303"),
+  (`Lean.Environment, `Lean.EnvExtension.getStateRawUnsafe, "getStateRaw's implementation, Environment.lean:2237-2239"),
   (`Lean.Environment, `Lean.EnvExtension.getStateImpl,
     "the state of an extension, imported data included, cast from a raw state array with no record; a non-module \
     file reaches it and the private projection `Kernel.Environment.extensions` by name (`open private`), \
-    Environment.lean:2075-2079"),
+    Environment.lean:2085-2089"),
   (`Lean.Environment, `Lean.PersistentEnvExtension.getStateRaw,
-    "a persistent extension's state with no recordStateRead, Environment.lean:2720-2724"),
+    "a persistent extension's state with no recordStateRead, Environment.lean:2730-2734"),
   (`Lean.Environment, `Lean.PersistentEnvExtension.getModuleEntriesRaw,
-    "an imported module's entries (importedEntriesRaw), Environment.lean:2599-2605"),
+    "an imported module's entries (importedEntriesRaw), Environment.lean:2609-2615"),
   (`Lean.Environment, `Lean.PersistentEnvExtension.getModuleIREntriesRaw,
-    "an imported module's IR entries, Environment.lean:2614-2618"),
+    "an imported module's IR entries, Environment.lean:2624-2628"),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw,
-    "the imported kernel constants several modules declare, Environment.lean:2405-2408"),
+    "the imported kernel constants several modules declare, Environment.lean:2415-2418"),
   (`Lean.Environment, `Lean.PersistentEnvExtension.exportedEntriesRaw,
-    "a persistent extension's exported entries with no record, Environment.lean:3021-3026"),
+    "a persistent extension's exported entries with no record, Environment.lean:3031-3036"),
   (`Lean.ScopedEnvExtension, `Lean.ScopedEnvExtension.getStateRaw,
     "a scoped extension's state with no record, ScopedEnvExtension.lean:339"),
   (`Lean.Environment, `Lean.Environment.const2ModIdxCacheRef,
-    "the cached module map of the imported constants, read with no noteAllResolved, Environment.lean:1240-1241"),
+    "the cached module map of the imported constants, read with no noteAllResolved, Environment.lean:1250-1251"),
   (`Lean.Environment, `Lean.EnvExtension.registerUsageDescriptorNative,
     "registers the descriptor object that readers accept for a state index (`EnvExtension.refused`): a compile that \
-    calls it could have them accept a copy, Environment.lean:2008"),
+    calls it could have them accept a copy, Environment.lean:2018"),
   (`Lean.Environment, `Lean.registerUsageExtensionNative,
     "sets the read policy of an extension, which decides what a read of it records: a compile that calls it could \
-    switch an extension's records off, Environment.lean:2854")]
+    switch an extension's records off, Environment.lean:2864")]
 
 /-- The type heads of extension and reference declarations: their state can hold import data (check 5). -/
 def stateTypes : List Name := [`Lean.EnvExtension, `Lean.PersistentEnvExtension, `Lean.SimplePersistentEnvExtension,
@@ -729,36 +729,36 @@ def stateExplained : List (Name × Name × String) := [
   (`Lean.Compiler.LCNF.PhaseExt, `Lean.Compiler.LCNF.getTransparencyExt, "selects one of the three extensions above, \
     PhaseExt.lean:38-41"),
   (`Lean.Compiler.LCNF.Specialize, `Lean.Compiler.LCNF.Specialize.specCacheExt, "an extension: code reads it through \
-    the extension API, whose accessors record (EnvExtension.getState, Environment.lean:2297-2302; \
-    PersistentEnvExtension.getState, :2732-2736; getModuleEntries, :2633-2638); its raw accessors are members of S"),
+    the extension API, whose accessors record (EnvExtension.getState, Environment.lean:2307-2312; \
+    PersistentEnvExtension.getState, :2742-2746; getModuleEntries, :2643-2648); its raw accessors are members of S"),
   (`Lean.Compiler.MetaAttr, `Lean.declMetaExt, "an extension: code reads it through the extension API, whose \
-    accessors record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, \
-    :2732-2736; getModuleEntries, :2633-2638); its raw accessors are members of S"),
+    accessors record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, \
+    :2742-2746; getModuleEntries, :2643-2648); its raw accessors are members of S"),
   (`Lean.Compiler.MetaAttr, `Lean.metaExt, "an extension: code reads it through the extension API, whose accessors \
-    record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, :2732-2736; \
-    getModuleEntries, :2633-2638); its raw accessors are members of S"),
+    record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, :2742-2746; \
+    getModuleEntries, :2643-2648); its raw accessors are members of S"),
   (`Lean.Environment, `Lean.kernelDeclarersExt, "an extension: code reads it through the extension API, whose \
-    accessors record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, \
-    :2732-2736; getModuleEntries, :2633-2638); its raw accessors are members of S"),
+    accessors record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, \
+    :2742-2746; getModuleEntries, :2643-2648); its raw accessors are members of S"),
   (`Lean.ExtraModUses, `Lean.extraModUses, "an extension: code reads it through the extension API, whose accessors \
-    record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, :2732-2736; \
-    getModuleEntries, :2633-2638); its raw accessors are members of S"),
+    record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, :2742-2746; \
+    getModuleEntries, :2643-2648); its raw accessors are members of S"),
   (`Lean.ExtraModUses, `Lean.isExtraRevModUseExt, "an extension: code reads it through the extension API, whose \
-    accessors record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, \
-    :2732-2736; getModuleEntries, :2633-2638); its raw accessors are members of S"),
+    accessors record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, \
+    :2742-2746; getModuleEntries, :2643-2648); its raw accessors are members of S"),
   (`Lean.Namespace, `Lean.namespacesExt, "an extension: code reads it through the extension API, whose accessors \
-    record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, :2732-2736; \
-    getModuleEntries, :2633-2638); its raw accessors are members of S"),
+    record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, :2742-2746; \
+    getModuleEntries, :2643-2648); its raw accessors are members of S"),
   (`Lean.Structure, `Lean.structureExt, "an extension: code reads it through the extension API, whose accessors \
-    record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, :2732-2736; \
-    getModuleEntries, :2633-2638); its raw accessors are members of S"),
+    record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, :2742-2746; \
+    getModuleEntries, :2643-2648); its raw accessors are members of S"),
   (`Lean.Util.CollectAxioms, `Lean.exportedAxiomsExt, "an extension: code reads it through the extension API, whose \
-    accessors record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, \
-    :2732-2736; getModuleEntries, :2633-2638); its raw accessors are members of S"),
+    accessors record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, \
+    :2742-2746; getModuleEntries, :2643-2648); its raw accessors are members of S"),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ext, "an extension: code reads it through the extension API, whose \
-    accessors record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, \
-    :2732-2736; getModuleEntries, :2633-2638); its raw accessors are members of S; a read of the usage writer's own \
-    tables is marked unvouched (Environment.lean:1887-1890)"),
+    accessors record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, \
+    :2742-2746; getModuleEntries, :2643-2648); its raw accessors are members of S; a read of the usage writer's own \
+    tables is marked unvouched (Environment.lean:1897-1900)"),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ExtExport.ext, "the field of ExtExport, the usage writer's record of an \
     extension it reads with that extension's entries as writeModule exports them (collectExports, ModuleUsage.lean): \
     it holds the extension's handle, which holds no state of its own (the state lives in the environment, read through \
@@ -771,25 +771,25 @@ def stateExplained : List (Name × Name × String) := [
     an extension it reads (Writer.lean:101-102): it holds the extension's handle, which holds no state of its own (the \
     state lives in the environment, read through the extension API, whose accessors record)"),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.extE, "an extension: code reads it through the extension API, whose \
-    accessors record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, \
-    :2732-2736; getModuleEntries, :2633-2638); its raw accessors are members of S; a read of the usage writer's own \
-    tables is marked unvouched (Environment.lean:1887-1890)"),
+    accessors record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, \
+    :2742-2746; getModuleEntries, :2643-2648); its raw accessors are members of S; a read of the usage writer's own \
+    tables is marked unvouched (Environment.lean:1897-1900)"),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.extDigestsExtE, "an extension: code reads it through the extension API, whose \
-    accessors record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, \
-    :2732-2736; getModuleEntries, :2633-2638); its raw accessors are members of S; a read of the usage writer's own \
-    tables is marked unvouched (Environment.lean:1887-1890)"),
+    accessors record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, \
+    :2742-2746; getModuleEntries, :2643-2648); its raw accessors are members of S; a read of the usage writer's own \
+    tables is marked unvouched (Environment.lean:1897-1900)"),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.extDigestsExt, "an extension: code reads it through the extension API, \
-    whose accessors record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, \
-    :2732-2736; getModuleEntries, :2633-2638); its raw accessors are members of S; a read of the usage writer's own \
-    tables is marked unvouched (Environment.lean:1887-1890)"),
+    whose accessors record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, \
+    :2742-2746; getModuleEntries, :2643-2648); its raw accessors are members of S; a read of the usage writer's own \
+    tables is marked unvouched (Environment.lean:1897-1900)"),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.providesExt, "an extension: code reads it through the extension API, \
-    whose accessors record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, \
-    :2732-2736; getModuleEntries, :2633-2638); its raw accessors are members of S; a read of the usage writer's own \
-    tables is marked unvouched (Environment.lean:1887-1890)"),
+    whose accessors record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, \
+    :2742-2746; getModuleEntries, :2643-2648); its raw accessors are members of S; a read of the usage writer's own \
+    tables is marked unvouched (Environment.lean:1897-1900)"),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.tableExt, "an extension: code reads it through the extension API, whose \
-    accessors record (EnvExtension.getState, Environment.lean:2297-2302; PersistentEnvExtension.getState, \
-    :2732-2736; getModuleEntries, :2633-2638); its raw accessors are members of S; a read of the usage writer's own \
-    tables is marked unvouched (Environment.lean:1887-1890)"),
+    accessors record (EnvExtension.getState, Environment.lean:2307-2312; PersistentEnvExtension.getState, \
+    :2742-2746; getModuleEntries, :2643-2648); its raw accessors are members of S; a read of the usage writer's own \
+    tables is marked unvouched (Environment.lean:1897-1900)"),
   (`Lean.Environment, `Lean.EnvExtension.mk, "the constructor of an extension, which holds no state of its own (the \
     state lives in the environment)"),
   (`Lean.Environment, `Lean.EnvExtension.mk._flat_ctor, "the constructor of an extension, which holds no state of \
@@ -799,15 +799,15 @@ def stateExplained : List (Name × Name × String) := [
   (`Lean.Environment, `Lean.registerEnvExtension.unsafe_impl_5, "registerEnvExtension's implementation: it builds an \
     extension at initialization"),
   (`Lean.Environment, `Lean.EnvExtension.envExtensionsRef, "the extensions registered at initialization: no module's \
-    data, Environment.lean:1998"),
+    data, Environment.lean:2008"),
   (`Lean.Environment, `Lean.EnvExtension.numTrackedExtsRef, "the number of generation-tracked extensions registered \
-    at initialization, Environment.lean:1999"),
+    at initialization, Environment.lean:2009"),
   (`Lean.Environment, `Lean.importReadMetadataRef, "each registered extension's read policy, set at registration: no \
-    module's data, Environment.lean:1944-1949"),
+    module's data, Environment.lean:1954-1959"),
   (`Lean.ExtraModUses, `Lean.extraModUsesByChecksRef, "the extra module uses this process recorded \
     (ExtraModUses.lean:118-121): the compile's own records, which the usage writer writes"),
   (`Lean.Environment, `Lean.RealizationContext.realizeMapRef, "the realizations this process computed: empty when \
-    made (Environment.lean:1314, 3771), filled only by realizeValue's callback (:4031-4040), whose reads of imports \
+    made (Environment.lean:1324, 3781), filled only by realizeValue's callback (:4041-4050), whose reads of imports \
     are recorded as it runs")]
 
 /-- The recorders of a read of an environment: a call to one records the read and returns its argument
