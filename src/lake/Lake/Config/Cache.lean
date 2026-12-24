@@ -15,7 +15,6 @@ public import Lake.Config.RemoteCache
 public import Lake.Util.Sha256
 public import Lake.Util.ReadBroker
 public import Lake.Util.RemoteRecord
-public import Lake.Build.UsagePack
 import Lake.Config.InstallPath
 import Lake.Build.Actions
 import Lake.Util.Url
@@ -519,106 +518,6 @@ public def readOutputs? (cache : Cache) (scope : String) (inputHash : Hash) : Lo
   | .error (.noFileOrDirectory ..) => return none
   | .error e => error s!"{path}: read failed: {e}"
 
-/--
-The directory of the usage index for a package's modules (`scope`) whose local inputs (`ModulePreSetup.localTrace`)
-have the hash `localHash`: one file per dependency state of such a module that a compile recorded, named by the hash
-of its `.usekey` without the key's `input` (`Module.indexUsage`, `writeUsageIndex`). A build that misses the cache by
-input hash reads them for an earlier compile whose outputs pass the usage cutoff's check against its current imports.
--/
-@[inline] public def usageIndexDir (cache : Cache) (scope : String) (localHash : Hash) : FilePath :=
-  cache.dir / "usage-index" / scope / localHash.toString
-
-/-- The usage-index file (`usageIndexDir`) named `name`, the hash of a compile's dependency state. -/
-@[inline] public def usageIndexFile (cache : Cache) (scope : String) (localHash name : Hash) : FilePath :=
-  cache.usageIndexDir scope localHash / s!"{name}.json"
-
-/--
-The compact record of the `.usage` of the compile that the usage-index file `file` records (`writeUsageIndex`), which
-a lookup's pre-filter reads instead of parsing the `.usage` (`Lake.PrefilterUsage`), beside it: the record's bytes, or
-the line that names a record the build service holds by its digest (`Lake.UsagePack.compactFileBytes`).
--/
-@[inline] public def usageIndexCompactFile (file : FilePath) : FilePath :=
-  file.withExtension "pre"
-
-/--
-How many compiles of a module with one set of local inputs the usage index keeps, the most recently written: a
-lookup checks at most these. Trees that share one cache write compiles of other states in turn, so the compile a
-tree needs again can be well past the newest few. The cap bounds what a lookup that finds no match costs, which must
-stay under 1% of the build's CPU per compiled module: most rejected candidates cost a read of their record's header
-(`Module.lookupUsageIndex`), not a pre-filter.
--/
-public def usageIndexSize : Nat := 16
-
-/--
-The files in a usage-index directory (`usageIndexDir`) whose names `select` takes, with their modification times, most
-recently written first (ties by name). A file another process removes while they are listed is left out.
--/
-def usageIndexFiles (dir : FilePath) (select : String → Bool) : IO (Array (FilePath × IO.FS.SystemTime)) := do
-  let entries ← match (← dir.readDir.toBaseIO) with
-    | .ok entries => pure entries
-    | .error (.noFileOrDirectory ..) => return #[]
-    | .error e => throw e
-  let mut files := #[]
-  for entry in entries do
-    unless select entry.fileName do continue
-    match (← entry.path.metadata.toBaseIO) with
-    | .ok md => files := files.push (entry.path, md.modified)
-    | .error (.noFileOrDirectory ..) => pure ()
-    | .error e => throw e
-  return files.qsort fun (p, t) (q, u) =>
-    match compare t u with
-    | .gt => true
-    | .lt => false
-    | .eq => p.toString < q.toString
-
-/--
-Records a compile in the usage index (`usageIndexDir`): `out`, its outputs entry, with the service record of those
-outputs (`remote?`), if any, and the cached build `log` (`cachedLog?`), which a restore replays. The entry's `name`
-is the hash of its dependency state (`Module.indexUsage`). It names no cache service, so it resolves only against
-this cache. `compact?`, if given, is its compact usage record (`usageIndexCompactFile`), held or named by the build
-service's digest (`Lake.UsagePack.compactFileBytes`), written first so a lookup that finds the entry finds the record
-too. Each file is written under a temporary name and renamed onto its own.
-A reader sees the old complete file or the new one, and two writers of one name write the outputs of compiles of the
-same dependency state, either of which is valid. A rewrite makes the file recent again. Then removes the files beyond
-the `usageIndexSize` most recently written with their records, temporary files an hour older than this one (left by
-a writer that stopped), and records as old whose file is gone. Two writers that trim at once can remove more than
-needed, which loses a candidate or its record (the lookup then reads the `.usage`) and never adds one. Nothing else
-removes them: a file whose artifacts were pruned from the cache no longer resolves and ages out.
--/
-public def writeUsageIndex (cache : Cache) (scope : String) (localHash name : Hash) (out : Json)
-    (log : Log := {}) (compact? : Option UsagePack.PartData := none) (remote? : Option RemoteExec.Record := none) :
-    IO Unit := do
-  let dir := cache.usageIndexDir scope localHash
-  IO.FS.createDirAll dir
-  let file := cache.usageIndexFile scope localHash name
-  let tmp (ext : String) : IO FilePath :=
-    return dir / s!"{name}.{ext}.tmp-{← IO.Process.getPID}-{← IO.monoNanosNow}"
-  if let some compact := compact? then
-    let t ← tmp "pre"
-    IO.FS.writeBinFile t (UsagePack.compactFileBytes compact)
-    IO.FS.rename t (usageIndexCompactFile file)
-  let t ← tmp "json"
-  IO.FS.writeFile t (toJson {data := out, log? := cachedLog? log, remote? : CacheOutput}).pretty
-  IO.FS.rename t file
-  let files ← usageIndexFiles dir (·.endsWith ".json")
-  for (old, _) in files.extract usageIndexSize files.size do
-    removeFileIfExists old
-    removeFileIfExists (usageIndexCompactFile old)
-  let .ok written ← file.metadata.toBaseIO | return
-  for (stale, mtime) in ← usageIndexFiles dir (!·.endsWith ".json") do
-    if written.modified.sec - mtime.sec > 3600 then
-      if stale.extension == some "pre" && (← (stale.withExtension "json").pathExists) then continue
-      removeFileIfExists stale
-
-/--
-The compiles that the usage index (`usageIndexDir`) records for a package's modules (`scope`) whose local inputs
-have the hash `localHash`, most recently written first, at most `usageIndexSize`: the files `writeUsageIndex` wrote,
-none if it wrote none.
--/
-public def usageCandidates (cache : Cache) (scope : String) (localHash : Hash) : IO (Array FilePath) := do
-  let files ← usageIndexFiles (cache.usageIndexDir scope localHash) (·.endsWith ".json")
-  return (files.extract 0 usageIndexSize).map (·.1)
-
 /-- The directory where input-to-output mappings of downloaded package revisions are cached. -/
 @[inline] public def revisionDir (cache : Cache) : FilePath :=
   cache.dir / "revisions"
@@ -891,10 +790,6 @@ public def remoteObjectUrl (service : CacheService) (scope object : String) : St
 /-- The remote mapping URL for an input hash. -/
 public def remoteMappingUrl (service : CacheService) (scope : String) (inputHash : Hash) : String :=
   service.remoteObjectUrl scope s!"in/{inputHash}.json"
-
-/-- The remote alias URL for an input hash (see `RemoteAlias`). -/
-public def remoteAliasUrl (service : CacheService) (scope : String) (inputHash : Hash) : String :=
-  service.remoteObjectUrl scope s!"kept/{inputHash}.json"
 
 /-- The remote artifact URL for a SHA-256 digest. -/
 public def remoteArtifactUrl (service : CacheService) (scope : String) (sha256 : Sha256) : String :=

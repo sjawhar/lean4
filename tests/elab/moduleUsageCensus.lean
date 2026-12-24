@@ -1020,7 +1020,7 @@ def extensionGroups : List (ReadClass × String × List Name) := [
       data EnvironmentHeader.moduleData records, so ModuleData.entries needs no record of it, and a generic read of it \
       is unvouched (ModuleUsage.readDigests)", [
     `Lean.ModuleUsage.ext, `Lean.ModuleUsage.extE, `Lean.ModuleUsage.providesExt, `Lean.ModuleUsage.tableExt,
-    `Lean.ModuleUsage.extDigestsExt, `Lean.ModuleUsage.extDigestsExtE]),
+    `Lean.ModuleUsage.extDigestsExt, `Lean.ModuleUsage.extDigestsExtE, `Lean.ModuleUsage.contribDigestExt]),
   (.declKeyed, "generic declaration-keyed registration: extDecls and extMods, including absent reads", [
     `Lean.declRangeExt, `Lean.docStringExt, `Lean.inheritDocStringExt, `Lean.versoDocStringExt,
     `Lean.Elab.PartialFixpoint.eqnInfoExt, `Lean.Elab.WF.eqnInfoExt, `envLinterSnapshotExt,
@@ -1180,7 +1180,8 @@ def checkExtensions : CoreM Unit := do
           stateImports={actual.stateImports}, moduleEntries={actual.moduleEntries}, pureImport={actual.pureImport}, \
           pureReplay={actual.pureReplay}"
     -- The recording readers: nothing records in this test, whose process writes no usage data.
-    for (moduleName, i) in env.header.moduleNames.zipIdx do
+    for i in env.header.moduleIdxs do
+      let moduleName := i.module
       if (censusObjDigest (e.getModuleEntries (level := .private) env i)).isNone then
         errors := errors.push s!"reference-bearing imported extension entry: {e.name} in {moduleName}"
       if (censusObjDigest (e.getModuleIREntries env i)).isNone then
@@ -1905,7 +1906,7 @@ def referenceGraph (env : Environment) (constants : List (Name × ConstantInfo))
     | none => m) {}
   let projections := rawProjections env constants
   let mut compiled : Array (Name × NameSet) := #[]
-  for i in [:env.header.moduleNames.size] do
+  for i in env.header.moduleIdxs do
     for d in IR.declMapExt.getModuleEntries env i ++ IR.declMapExt.getModuleIREntries env i do
       compiled := compiled.push (d.name, NameSet.ofArray (IR.collectUsedDecls env [d]))
     for d in Compiler.LCNF.baseExt.getModuleEntries env i ++ Compiler.LCNF.baseExt.getModuleIREntries env i ++

@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Helpers of the fault suite's harness (`harness.sh`): the decision records a build wrote, and the faults it plants
+in the local store (`<cache>/usage/v1`) and in a build tree. Each command that finds nothing to read prints
+`UNKNOWN: ...`, naming what it could not read, and exits 1, so that no check passes on records that were never
+written."""
+import hashlib
+import json
+import os
+import sys
+
+
+def unknown(msg):
+    print(f"UNKNOWN: {msg}")
+    sys.exit(1)
+
+
+def read_decisions(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [l for l in f.read().splitlines() if l.strip()]
+    except OSError as e:
+        unknown(f"cannot read {path}: {e}")
+    return [json.loads(l) for l in lines]
+
+
+def cmd_decisions(path):
+    """One line per decision record, for the log."""
+    records = read_decisions(path)
+    if not records:
+        unknown(f"{path} holds no decision record")
+    for r in records:
+        parts = [f"DECISION {r.get('module')} {r.get('verdict')}"]
+        for k in ("rule", "question", "old", "new", "provider", "generation"):
+            if r.get(k) is not None:
+                parts.append(f"{k}={r[k]}")
+        print(" ".join(parts))
+
+
+def cmd_verdicts(path):
+    """`lines=N keep=K compile=C`: the clean build's own control (it must keep nothing and decide something)."""
+    records = read_decisions(path)
+    if not records:
+        unknown(f"{path} holds no decision record")
+    keep = sum(1 for r in records if r.get("verdict") == "keep")
+    comp = sum(1 for r in records if r.get("verdict") == "compile")
+    print(f"lines={len(records)} keep={keep} compile={comp}")
+
+
+def cmd_has_v1(path):
+    """Exits 0 when the file holds a DECISION.json record of version 1, so that "no record for a module" is read from
+    a file the build wrote in that format, not from one of another format or none."""
+    records = read_decisions(path)
+    if not any(r.get("v") == 1 and "verdict" in r for r in records):
+        unknown(f"{path} holds no DECISION.json version 1 record among its {len(records)} records")
+    print(f"{path}: version 1 records")
+
+
+def cmd_ctl(store, enabled, generation, at):
+    """Writes the store's `ctl/cutoff` (C4) as canonical JSON."""
+    if enabled not in ("true", "false"):
+        unknown(f"enabled must be true or false, not {enabled}")
+    d = os.path.join(store, "ctl")
+    os.makedirs(d, exist_ok=True)
+    body = {"at": at, "commit": None, "enabled": enabled == "true", "generation": int(generation),
+            "reason": "usageFaults plant", "toolchain": None}
+    with open(os.path.join(d, "cutoff"), "w", encoding="utf-8") as f:
+        f.write(json.dumps(body, sort_keys=True, separators=(",", ":")))
+    print(f"ctl/cutoff: enabled={enabled} generation={generation}")
+
+
+def blobs(store):
+    cas = os.path.join(store, "cas")
+    if not os.path.isdir(cas):
+        unknown(f"no blob directory {cas}")
+    out = {}
+    for root, _, files in os.walk(cas):
+        for name in files:
+            out[name] = os.path.join(root, name)
+    if not out:
+        unknown(f"{cas} holds no blob")
+    return out
+
+
+def entries_of(store, module):
+    """The entries (ENTRY.json, C4) of `module` among the store's blobs, as (blob name, entry)."""
+    found = []
+    all_blobs = blobs(store)
+    for name, path in sorted(all_blobs.items()):
+        if os.path.getsize(path) > (1 << 20):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                e = json.load(f)
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(e, dict) or e.get("v") != 1 or "trace" not in e:
+            continue
+        m = e.get("module")
+        if isinstance(m, list):
+            m = ".".join(str(c) for c in m)
+        if m == module:
+            found.append((name, e))
+    if not found:
+        unknown(f"no entry of {module} among the {len(all_blobs)} blobs of {store}/cas")
+    return found, all_blobs
+
+
+def cmd_entries(store, module):
+    """The names of the entries of `module` in the store, one a line."""
+    found, _ = entries_of(store, module)
+    for name, _ in found:
+        print(name)
+
+
+def cmd_trunc_trace(store, module):
+    """Cuts the bytes of the trace blob of every entry of `module`, keeping the blob's name: a truncated trace."""
+    found, all_blobs = entries_of(store, module)
+    for name, e in found:
+        t = e["trace"]
+        path = all_blobs.get(t)
+        if path is None:
+            unknown(f"entry {name} of {module} names trace {t}, which is not among the store's blobs")
+        size = os.path.getsize(path)
+        if size < 2:
+            unknown(f"trace blob {t} has {size} bytes, too few to cut")
+        with open(path, "r+b") as f:
+            f.truncate(size // 2)
+        print(f"truncated trace {t} of entry {name} ({module}) from {size} to {size // 2} bytes")
+
+
+def cmd_edit_contrib(contrib, olean, name, new):
+    """Changes the first occurrence of the name component `name` that follows the output binding in a `.qcontrib`
+    to `new` (same length): one answer section changes, and the output binding, which holds `olean`'s SHA-256, stays
+    intact."""
+    if len(name) != len(new) or name == new:
+        unknown("the new name must differ and have the old one's length")
+    try:
+        data = bytearray(open(contrib, "rb").read())
+        digest = hashlib.sha256(open(olean, "rb").read())
+    except OSError as e:
+        unknown(f"cannot read the record or its .olean: {e}")
+    raw, hexd = digest.digest(), digest.hexdigest().encode()
+    at = data.find(raw)
+    width = len(raw)
+    if at < 0:
+        at, width = data.find(hexd), len(hexd)
+    if at < 0:
+        unknown(f"{contrib} holds no SHA-256 of {olean}: no output binding found")
+    start = at + width
+    pos = data.find(name.encode(), start)
+    if pos < 0:
+        unknown(f"{contrib} holds no name component {name} after its output binding (offset {start})")
+    data[pos:pos + len(name)] = new.encode()
+    open(contrib, "wb").write(data)
+    if data.find(raw if width == len(raw) else hexd) != at:
+        unknown("the output binding moved")
+    print(f"edited {contrib}: {name} -> {new} at offset {pos}; output binding at {at} intact")
+
+
+def cmd_mask_identity(src, identity, dst):
+    """Writes `src` (a `.qtrace`) to `dst` with the 32 bytes of the compile identity `identity` (64 hex) zeroed; the
+    identity must occur exactly once."""
+    try:
+        data = bytearray(open(src, "rb").read())
+    except OSError as e:
+        unknown(f"cannot read {src}: {e}")
+    try:
+        raw = bytes.fromhex(identity)
+    except ValueError:
+        unknown(f"identity {identity!r} is not hex")
+    if len(raw) != 32:
+        unknown(f"identity {identity!r} is not 32 bytes")
+    n = data.count(raw)
+    if n != 1:
+        unknown(f"{src} holds its identity {n} times, not once")
+    at = data.find(raw)
+    data[at:at + 32] = bytes(32)
+    open(dst, "wb").write(data)
+    print(f"{src}: identity at offset {at} zeroed")
+
+
+def cmd_misses(path):
+    """`misses=N of M records`, then each record of rule `selfCheckMiss` (a compile whose recorded answers its closure's
+    records do not give), among the file's DECISION.json version 1 records."""
+    records = [r for r in read_decisions(path) if r.get("v") == 1 and "verdict" in r]
+    if not records:
+        unknown(f"{path} holds no DECISION.json version 1 record")
+    misses = [r for r in records if r.get("rule") == "selfCheckMiss"]
+    print(f"misses={len(misses)} of {len(records)} records" + "".join(
+        f"; {r.get('module')}: {r.get('question')} recorded {r.get('old')}, computed {r.get('new')}" for r in misses))
+
+
+def cmd_selector_locals(dump, name):
+    """Checks the local answers (C1 R4) of the `const NAME` questions in a trace as `qtrace.lean` prints it (one line per
+    command and question it asked: index, question, local answer): the first command that asked through `publicConst`
+    saw none, a later one saw the declaration's public view, and one that asked through `privateConst` (the default,
+    which the rendering leaves out) saw its private view, another digest."""
+    try:
+        lines = [l.split("\t") for l in open(dump, encoding="utf-8").read().splitlines() if l.strip()]
+    except OSError as e:
+        unknown(f"cannot read {dump}: {e}")
+    asks = [(int(i), q, a) for i, q, a in lines if q.split(" ")[:2] == ["const", name]]
+    if not asks:
+        unknown(f"{dump}: no command asked a const {name} question among its {len(lines)} lines")
+    public = sorted((i, a) for i, q, a in asks if q.endswith(" @publicConst"))
+    private = sorted((i, a) for i, q, a in asks if " @" not in q)
+    if len(public) < 2 or not private:
+        unknown(f"{dump}: const {name} asked through publicConst by {len(public)} commands and through "
+                f"privateConst by {len(private)}; the case needs two and one: {asks}")
+    first, last = public[0], public[-1]
+    between = [p for p in private if first[0] < p[0] < last[0]]
+    ok = first[1] == "absent" and last[1] != "absent" and between and all(
+        a not in ("absent", last[1]) for _, a in between)
+    print(f"publicConst {public}, privateConst {private}")
+    if not ok:
+        sys.exit(1)
+
+
+def main(argv):
+    cmds = {
+        "decisions": (cmd_decisions, 1),
+        "verdicts": (cmd_verdicts, 1),
+        "has-v1": (cmd_has_v1, 1),
+        "ctl": (cmd_ctl, 4),
+        "entries": (cmd_entries, 2),
+        "trunc-trace": (cmd_trunc_trace, 2),
+        "edit-contrib": (cmd_edit_contrib, 4),
+        "mask-identity": (cmd_mask_identity, 3),
+        "misses": (cmd_misses, 1),
+        "selector-locals": (cmd_selector_locals, 2),
+    }
+    if len(argv) < 2 or argv[1] not in cmds or len(argv) - 2 != cmds[argv[1]][1]:
+        unknown(f"usage: uftool.py {'|'.join(cmds)} ARGS (got {argv[1:]})")
+    fn, _ = cmds[argv[1]]
+    fn(*argv[2:])
+
+
+if __name__ == "__main__":
+    main(sys.argv)

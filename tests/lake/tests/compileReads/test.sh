@@ -23,14 +23,21 @@ if [ "$UNAME" != Linux ]; then
   exit 0
 fi
 mkdir -p work-roots
-# Each part runs, and the test fails at the end if any failed
+# Each part runs, and the test fails at the end if any failed. A Lean part fails when it exits with an error, prints a
+# `failed:` line, or does not print the line `ok`
+lean_part() {
+  local out rc=0
+  out=$(cd work-roots && "$LAKE" env lean "$1" 2>&1) || rc=$?
+  printf '%s\n' "$out"
+  [ "$rc" -eq 0 ] && ! grep -q '^failed:' <<<"$out" && grep -qx 'ok' <<<"$out"
+}
 failed=0
-(cd work-roots && test_out "ok" env lean ../roots.lean) || failed=1
-(cd work-roots && test_out "ok" env lean ../reuse.lean) || failed=1
-(cd work-roots && test_out "ok" env lean ../recorded.lean) || failed=1
+lean_part ../roots.lean || failed=1
+lean_part ../reuse.lean || failed=1
+lean_part ../recorded.lean || failed=1
 python3 driver.py "$@" || failed=1
 if [ $# -eq 0 ]; then
-  controls=("toolchain tc-metadata-plain tc-realpath-plain tc-listing-plain" "prefix tc-dotdot-plain tc-symlink-plain")
+  controls=("toolchain tc-metadata-trace tc-realpath-trace tc-listing-trace" "prefix tc-dotdot-trace tc-symlink-trace")
   for control in "${controls[@]}"; do
     set -- $control
     plant=$1

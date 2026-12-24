@@ -32,5 +32,4 @@ if [ -z "${CASES:-}" ]; then
   done
 fi
 export CASES
-export LAKE_USAGE_CUTOFF_TRACE=1
 source "$(dirname "${BASH_SOURCE[0]}")/../usageCutoffCompiled/harness.sh"
