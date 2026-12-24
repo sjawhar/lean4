@@ -276,7 +276,8 @@ usage_kept t9b.dec C.T9
 # to the files of the toolchain the test runs, in the test's own directory, with the package's files beside them, which
 # the builds of this block run as their toolchain (`LAKE_OVERRIDE_LEAN`, `LEAN_SYSROOT`). `Tool` and `Tool2` are
 # compiled by hand (`lean -o`, no question trace or contribution record), and `C.TCA` imports them; once their `.olean`
-# files are emptied, `C.TCEarly`, which imports `C.TCA`, is not kept: it compiles, and its import of them fails.
+# files are emptied, `C.TCA`'s trace changes and its decision finds no record of `Tool` (`binding`): it compiles, and
+# its import of them fails, as from scratch; nothing above it (`C.TCEarly`, `C.TCB`) is kept or replayed.
 TC="$(mktemp -d "$PWD/tc-XXXXXX")"
 # The package's own files are not links: a toolchain's build directory has a `lakefile.toml` of its own (the stdlib's,
 # src/CMakeLists.txt), which a link would have this test write through.
@@ -306,11 +307,14 @@ sleep 3
 LAKE_OVERRIDE_LEAN=true LEAN_SYSROOT="$TC" lake_v t10 c C.TCB
 for t in Tool Tool2; do test_cmd cp "$TC/$t.good" "$TC/.lake/build/lib/lean/$t.olean"; done
 test_exp $rc != 0
-match_text "Building C.TCEarly" t10.log
-no_match_text "Built C.TCB" t10.log
-no_match_text "Replayed C.TCEarly" t10.log
-no_match_text "Replayed C.TCB" t10.log
-usage_compiled t10.dec C.TCEarly
+match_text "Building C.TCA" t10.log
+match_text "Tool.olean', invalid header" t10.log
+usage_compiled t10.dec C.TCA binding
+for m in C.TCEarly C.TCB; do
+  no_match_text "Built $m" t10.log
+  no_match_text "Replayed $m" t10.log
+  no_match_text "Kept $m" t10.log
+done
 
 # Two closure modules that declare one constant: `C.DP` gains a constant that `Std.Data.HashMap` declares too. `C.DN`
 # reaches `Std.Data.HashMap` through `C.DA` and compiles, failing at the import, as from scratch; `C.DO` does not reach
