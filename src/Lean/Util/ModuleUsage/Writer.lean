@@ -328,7 +328,28 @@ private def Closure.modEntriesIn (c : Closure) (extName : Name) (i : Nat) (v : V
     let ds ← c.reads? i
     (ds.extMods.binSearch (extName, default) nameDigestLt).map (·.2)
 
-private def Closure.entryAnswer (c : Closure) (extName decl : Name) : Answered := Id.run do
+/-- Module `i`'s `entry` item of keyed-entries extension `x` (`extName`) and key `decl` in view `v`: the digest of its
+entries stored under `decl`, as the contribution writer files them (`entryItem`); `none` when it has none. -/
+private def Closure.keyedEntryItemIn (c : Closure) (x : ExtInfo) (extName decl : Name) (i : Nat) (v : View) :
+    Option Digest := do
+  if c.own[i]!.isSome then (c.ownIn? i v).bind (·.entryItem extName decl) else
+  let key ← x.ext.entryKey?
+  let group := (c.entriesIn x i v).filter (key · == decl)
+  if group.isEmpty then none else some (entryDigest (keyedEntriesValue group))
+
+/-- The `entry` answer of extension `extName` and key `decl` (C1 row 4). A declaration-keyed extension holds `decl`'s
+entries only in its declaring module. A keyed-entries extension (`ImportReadPolicy.keyedEntries`) may hold entries
+under any key in every closure module, so its answer is `ordered` over the modules, in the view `s` chooses, that hold
+entries under `decl` (PC-S3-entries). -/
+private def Closure.entryAnswer (c : Closure) (s : Selector) (extName decl : Name) : Answered := Id.run do
+  if let some x := c.exts.find? extName then
+    if x.ext.usagePolicy.keyedEntries && x.ext.entryKey?.isSome then
+      let mut rows := #[]
+      for i in [0:c.entries.size] do
+        let some v := c.view? s i | continue
+        if v == .ir then continue
+        if let some d := c.keyedEntryItemIn x extName decl i v then rows := rows.push (c.name i, d)
+      return (Answer.ordered rows, #[])
   let some i := (c.env.getModuleIdxFor? decl).map (·.idx) | return (.absent, #[])
   if c.own[i]!.isSome then
     let some h := (c.ownIn? i (c.loaded i)).bind (·.entryItem extName decl) | return (.absent, #[])
@@ -388,7 +409,7 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
     | some .public => (Answer.visibility .public, #[])
     | some .private => (Answer.visibility .private, #[])
     | none => (.absent, #[])
-  | .entry => c.entryAnswer n q.names[1]!
+  | .entry => c.entryAnswer s n q.names[1]!
   | .modEntries =>
     let some i := c.env.header.moduleName2Idx[q.names[1]!]? | return (.absent, #[])
     let some v := c.view? s i | return (.absent, #[])
