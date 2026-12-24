@@ -3246,7 +3246,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   let envJson := Json.mkObj [
     ("inherited", .arr <| (← processEnv).map fun (k, v) =>
       Json.mkObj [("name", .str k), ("digest", .str (fileDigestOf v))]),
-    ("lake", varsJson ws.augmentedEnvVars), ("build", varsJson buildEnv)]
+    ("lake", varsJson ws.augmentedEnvVars), ("build", varsJson (buildEnv.filter (·.1 != "LEAN_BACKTRACE")))]
   -- The inputs: the manifest, the report, and every file of the workspace outside `.git`, `.jj` and `.lake`
   let fileJson (p d : String) : Json := Json.mkObj [("path", .str p), ("digest", .str d)]
   let mut inputFiles : Array (String × String) := #[]
