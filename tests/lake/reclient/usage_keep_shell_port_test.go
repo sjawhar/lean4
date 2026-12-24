@@ -1646,6 +1646,8 @@ func TestServiceUsageKeepUsesItsCapturedSharedDependency(t *testing.T) {
 			initialKey := usagePortPacked(t, stem)["k"]
 			usagePortKey(t, initialKey)
 			beforeD := usagePortTraceAt(t, dep, "D").Remote.Outputs["olean"].Digest
+			// A module-system D keeps its .olean when only a definition body changes; compare every output.
+			beforeOutputs := usagePortTraceAt(t, dep, "D").Remote.Outputs
 			capture := usagePortWatchSharedInputs(t, c)
 			lost := usagePortLoseSharedInputs(t, c, dep)
 			targets := []string{barrier}
@@ -1728,9 +1730,9 @@ func TestServiceUsageKeepUsesItsCapturedSharedDependency(t *testing.T) {
 			if arm == "unchanged-control" {
 				wantD = 1
 			}
-			afterD := usagePortTraceAt(t, dep, "D").Remote.Outputs["olean"].Digest
-			if len(traffic.requests("D")) != wantD || (afterD == beforeD) != (wantD == 1) {
-				t.Fatalf("unexpected shared output replacement: D requests=%v, digest %s -> %s", traffic.requests("D"), beforeD, afterD)
+			afterOutputs := usagePortTraceAt(t, dep, "D").Remote.Outputs
+			if len(traffic.requests("D")) != wantD || maps.Equal(beforeOutputs, afterOutputs) != (wantD == 1) {
+				t.Fatalf("unexpected shared output replacement: D requests=%v, outputs %v -> %v", traffic.requests("D"), beforeOutputs, afterOutputs)
 			}
 			raceCalls := calls()[before:]
 			if preparing {

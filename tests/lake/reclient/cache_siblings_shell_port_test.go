@@ -937,7 +937,18 @@ elab "suppliedString" : term => return Lean.mkStrLit (← IO.FS.readFile "value.
 			rebuilt := inputBridgeModuleCalls(followup())
 			producer := nativeRouteAction(t, rebuilt, "src/P/X.lean")
 			consumer := nativeRouteAction(t, rebuilt, "src/P/Root.lean")
-			nativeRouteInput(t, c, producer, "value.txt", digest.NewFromBlob([]byte("two")))
+			// A declared input below the library's srcDir (here ".") is also staged below src/, where a module that finds
+			// it from its own file name looks; both names must hold the new bytes, and no third name may.
+			producerInputs, err := archivePromotionInputs(c, producer.action.GetInputRootDigest(), producer.command.GetWorkingDirectory())
+			integrityOK(t, err)
+			for rel, d := range producerInputs {
+				if filepath.Base(rel) == "value.txt" && (rel != "value.txt" && rel != "src/value.txt" || d != digest.NewFromBlob([]byte("two"))) {
+					t.Errorf("the rebuilt producer stages %s as %s, want value.txt and src/value.txt with the new bytes", rel, d)
+				}
+			}
+			if producerInputs["value.txt"] != digest.NewFromBlob([]byte("two")) || producerInputs["src/value.txt"] != digest.NewFromBlob([]byte("two")) {
+				t.Fatalf("the rebuilt producer did not stage the new value.txt at both of its names: %v", producerInputs)
+			}
 			const xOlean = "lib/retrace/P/X.olean"
 			nativeRouteInput(t, c, consumer, xOlean, producer.output(t, xOlean))
 			before := c.fake.executeCount.Load()

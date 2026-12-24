@@ -420,12 +420,19 @@ func TestLazyUntracedRetraceQuarantinesServiceResult(t *testing.T) {
 	if len(reads) == 0 {
 		t.Fatal("the worker returned no importer-specific output digests")
 	}
-	executes := c.fake.executeCount.Load()
+	executes, before := c.fake.executeCount.Load(), len(calls())
 	if out, err := c.run(t, root, true, env, "env", c.lean, "Read.lean"); err != nil {
 		t.Fatalf("reading the traced producer and untraced importer: %v\n%s", err, out)
 	}
-	if c.fake.executeCount.Load() != executes {
-		t.Fatal("the later reader contacted the worker")
+	// A held reader verifies the worker's toolchain (`lean --githash`) before it fetches; any other Execute is an action.
+	ran := c.fake.executeCount.Load() - executes
+	for _, call := range calls()[before:] {
+		if nativeRouteProbe(call.command) {
+			ran--
+		}
+	}
+	if ran != 0 {
+		t.Fatalf("the later reader sent %d non-probe Execute requests", ran)
 	}
 	for d, before := range reads {
 		if c.fake.CAS.BlobReads(d) != before {
