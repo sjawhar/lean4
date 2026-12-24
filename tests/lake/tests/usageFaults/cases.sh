@@ -523,6 +523,22 @@ idx_shift_twin_s0() {
 idx_shift_twin_s1() { idx_shift_s1; }
 idx_shift_twin_check() { uf_keep_bc; }
 
+# A namespace's visibility alone (`ns`): B asks whether `Bar` is a namespace, and J joins declaring `Bar.x`, which B
+# never names, so only the `ns` answer changes (`absent` → `public`). Twin: J declares `Qux.x`.
+ns_join_s0() {
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"Bar is a namespace: {Lean.isNamespace (← Lean.getEnv) `Bar}"'
+}
+ns_join_s1() { jr_join 'def Bar.x : Nat := 1'; }
+ns_join_check() {
+  uf_expect T.B compile question '^ns Bar( |$)'
+  uf_expect_field T.B old absent
+  uf_expect_field T.B new public
+}
+ns_join_obs=T.B
+ns_join_twin_s0() { ns_join_s0; }
+ns_join_twin_s1() { jr_join 'def Qux.x : Nat := 1'; }
+ns_join_twin_check() { uf_keep_bc; }
+
 # Reorder only. `ro_order`: `P` and `Q` each declare an instance of `MyC Nat` at one priority, so the one loaded last
 # wins, and they swap: B compiles and reduces to the other value. `ro_none`: two modules with no entry a recorded query
 # matches swap: kept.
@@ -790,7 +806,7 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_attr_simp ic_attr_simp_twin ic_attr_red ic_attr_red_twin ic_scoped ic_scoped_twin
   ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
-  mm_assert mm_assert_twin idx_shift idx_shift_twin ro_order ro_none
+  mm_assert mm_assert_twin idx_shift idx_shift_twin ns_join ns_join_twin ro_order ro_none
   fk_impure fk_impure_twin fk_replay fk_replay_twin fk_ns_vis fk_ns_vis_twin
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
