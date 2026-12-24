@@ -158,7 +158,7 @@ def declareBuiltin (forDecl : Name) (value : Expr) : CoreM Unit :=
     IO.ofExcept (setBuiltinInitAttr (← getEnv) name) >>= setEnv
 
 private unsafe def runInitAttrForMod
-    (env : Environment) (opts : Options) (mod : EffectiveImport) (modIdx : Nat) : IO Unit := do
+    (env : Environment) (opts : Options) (mod : EffectiveImport) (modIdx : ModuleIdx) : IO Unit := do
   let initRuntime := Elab.inServer.get opts || mod.irPhases != .runtime
 
   -- any native Lean code reachable by the interpreter (i.e. from shared
@@ -200,7 +200,8 @@ private unsafe def runInitAttrForMod
 private unsafe def runInitAttrs (env : Environment) (opts : Options) : IO Unit := do
   if !(← isInitializerExecutionEnabled) then
     throw <| IO.userError "`enableInitializersExecution` must be run before calling `importModules (loadExts := true)`"
-  for mod in env.header.modules, modIdx in 0...* do
+  -- the `inits` question of every compile covers what this runs, so its walk of the modules records nothing
+  for mod in env.header.modulesRaw, modIdx in env.header.moduleIdxsRaw do
     runInitAttrForMod env opts mod modIdx
 
 /--
@@ -216,8 +217,8 @@ unsafe def runInitAttrsForModules
   if !(← isInitializerExecutionEnabled) then
     throw <| IO.userError "`enableInitializersExecution` must be run before reusing a `--incr-load` snapshot"
   for modIdx in modIdxs do
-    if h : modIdx < env.header.modules.size then
-      runInitAttrForMod env opts env.header.modules[modIdx] modIdx
+    if h : modIdx < env.header.modulesRaw.size then
+      runInitAttrForMod env opts env.header.modulesRaw[modIdx] (env.header.moduleIdxAt! modIdx)
 
 /--
 `getRegularInitAttrModIdxs` without its record of a read of each module's entries (`noteUsageModule`), for the
@@ -227,23 +228,25 @@ A read through this records nothing. Only the usage writer, the recording functi
 readers, which `import all` this file, may call it: the snapshot writer of `runFrontend` (`Elab/Frontend.lean`).
 -/
 private def getRegularInitAttrModIdxsRaw (env : Environment) : Array Nat := Id.run do
-  let mut idxs := Array.emptyWithCapacity env.header.modules.size
-  for modIdx in 0...env.header.modules.size do
+  let mut idxs := Array.emptyWithCapacity env.header.moduleIdxsRaw.size
+  for modIdx in env.header.moduleIdxsRaw do
     if !(regularInitAttr.ext.getModuleEntriesRaw env modIdx).isEmpty
         || !(regularInitAttr.ext.getModuleIREntriesRaw env modIdx).isEmpty then
-      idxs := idxs.push modIdx
+      idxs := idxs.push modIdx.idx
   idxs
 
 /--
-Returns the indices of modules in `env.header.modules` whose `regularInitAttr` has non-empty
-entries. These reads are recorded; the snapshot writer uses `getRegularInitAttrModIdxsRaw`.
+Returns the positions of the modules in `env.header.modules` whose `regularInitAttr` has non-empty
+entries. These reads are recorded, the module list's with them (`EnvironmentHeader.moduleIdxs`); the snapshot writer
+uses `getRegularInitAttrModIdxsRaw`.
 -/
 def getRegularInitAttrModIdxs (env : Environment) : Array Nat := Id.run do
-  let mut idxs := Array.emptyWithCapacity env.header.modules.size
-  for modIdx in 0...env.header.modules.size do
+  let modIdxs := env.header.moduleIdxs
+  let mut idxs := Array.emptyWithCapacity modIdxs.size
+  for modIdx in modIdxs do
     if !(regularInitAttr.ext.getModuleEntries env modIdx).isEmpty
         || !(regularInitAttr.ext.getModuleIREntries env modIdx).isEmpty then
-      idxs := idxs.push modIdx
+      idxs := idxs.push modIdx.toNat
   idxs
 
 end Lean

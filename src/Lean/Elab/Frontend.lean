@@ -16,7 +16,8 @@ import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
 import Lean.Util.CollectAxioms
 import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownNodes`, `localDigestsOf`)
-import Lean.Util.ModuleUsage.Writer
+import all Lean.Util.ModuleUsage.Writer  -- for `commandInfoOf`, private: it is the command table's only builder
+import all Lean.Util.ModuleUsage.ContribWriter  -- for `Contrib.ofEnvironment`, private: it reads the module's raw state
 import Lean.Util.UsedByChecks
 
 public section

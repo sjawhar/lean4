@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# The eight steps of the question-trace demo (`tests/lake/examples/usageDemo/demo.sh`), run as the owner runs them and
+# checked: each step's verdicts are judged from its decision records (`LAKE_USAGE_DECISIONS`, read with
+# `usage_decision`), `lake explain Demo.C` must give the reason the build printed, and step 7 is the planted case.
+source ../common.sh
+here=$(pwd)
+rm -rf work
+mkdir -p work
+cp -r ../../examples/usageDemo work/usageDemo
+rm -rf work/usageDemo/work
+demo=$here/work/usageDemo
+store=$demo/work/demo/.lake/cache/usage/v1
+fails=0
+fail() {
+  echo "FAILURE: $*"
+  fails=$((fails + 1))
+}
+
+# step N: `./demo.sh N` with its decisions in `work/stepN.dec` and its output in `work/stepN.out`; fails as it does.
+step() {
+  local rc=0
+  (cd "$demo" && LAKE_USAGE_DECISIONS="$here/work/step$1.dec" ./demo.sh "$1") > "work/step$1.out" 2>&1 || rc=$?
+  cat "work/step$1.out"
+  if [ $rc != 0 ]; then fail "demo.sh $1 exits $rc"; fi
+}
+# expect STEP MODULE FIELD VALUE: a field of MODULE's last decision record in step STEP.
+expect() {
+  local got
+  got=$(usage_decision "$here/work/step$1.dec" "$2" "$3") || :
+  if [ "$got" = "$4" ]; then echo "EXPECT ok: step $1: $2 $3=$4"; else fail "step $1: $2 $3 is '$got', not '$4'"; fi
+}
+# expect_re STEP MODULE FIELD ERE
+expect_re() {
+  local got
+  got=$(usage_decision "$here/work/step$1.dec" "$2" "$3") || :
+  if [[ $got =~ $4 ]]; then echo "EXPECT ok: step $1: $2 $3=$got"; else fail "step $1: $2 $3 is '$got', not /$4/"; fi
+}
+compiles() { local s=$1 r=$2 m; shift 2; for m in "$@"; do expect "$s" "$m" verdict compile; expect "$s" "$m" rule "$r"; done; }
+kept() { local s=$1 m; shift; for m in "$@"; do expect "$s" "$m" verdict keep; done; }
+# The line the step's build printed for Demo.C and the line `lake explain Demo.C` printed must be one.
+same_reason() {
+  local b e
+  b=$(grep -E '^(Kept|Compiling) Demo\.C( |:)' "work/step$1.out" | tail -n 1) || :
+  e=$(sed -n '/^lake explain Demo.C:$/{n;p;}' "work/step$1.out")
+  if [ -n "$b" ] && [ "$b" = "$e" ]; then echo "EXPECT ok: step $1: build and explain say '$b'"
+  else fail "step $1: the build says '$b', lake explain says '$e'"; fi
+}
+# C's messages (`c` and `d`) in step N's output.
+c_msgs() { grep -E '^info: [^ ]*C\.lean:[0-9]+:[0-9]+: ' "work/step$1.out" | sed -E 's/^info: [^ ]+: //' | tr '\n' ' '; }
+
+step 1
+compiles 1 no-entry Demo.A Demo.B Demo.C
+c1=$(python3 ../usageFaults/uftool.py entries "$store" Demo.C) || fail "step 1: Demo.C's entry: $c1"
+echo "step 1: Demo.C's entry $c1"
+
+step 2
+compiles 2 no-entry Demo.N Demo.A
+kept 2 Demo.B Demo.C
+
+step 3
+compiles 3 question Demo.C
+expect 3 Demo.C question 'resolve Demo.helper'
+expect 3 Demo.C old absent
+expect 3 Demo.C new 'Demo.N (def)'
+expect 3 Demo.C provider Demo.N
+kept 3 Demo.A Demo.B
+same_reason 3
+if [ "$(c_msgs 1)" = "$(c_msgs 3)" ]; then fail "step 3: C's messages did not change: $(c_msgs 3)"; fi
+
+step 4
+compiles 4 question Demo.C
+expect_re 4 Demo.C question '^whole [^ ]*[Ss]imp'
+same_reason 4
+if [ "$(c_msgs 3)" = "$(c_msgs 4)" ]; then fail "step 4: C's messages did not change: $(c_msgs 4)"; fi
+
+step 5
+kept 5 Demo.C
+expect 5 Demo.C entry "$c1"
+same_reason 5
+
+step 6
+audit=$(cd "$demo/work/demo" && LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false "$LAKE" usage audit sample --n 3 --json) || \
+  fail "step 6: audit --json exits non-zero: $audit"
+echo "audit: $audit"
+if ! printf '%s' "$audit" | python3 -c 'import json, sys; a = json.load(sys.stdin); sys.exit(0 if a["sampled"] and a["differ"] == [] else 1)'; then
+  fail "step 6: the audit sampled nothing or found a difference"
+fi
+
+step 7
+compiles 7 binding Demo.A Demo.B Demo.C
+expect 7 Demo.C provider Demo.N
+same_reason 7
+
+step 8
+kept 8 Demo.N Demo.A Demo.B Demo.C
+
+if [ $fails -gt 0 ]; then
+  echo "FAILURE: $fails checks of the demo failed"
+  exit 1
+fi
+echo "the demo's eight steps hold"

@@ -117,7 +117,7 @@ def mkUnknownIdentifierMessageCore [Monad m] [MonadEnv m] [MonadError m] (msg : 
       | none     =>
         msg ++ .note m!"A private declaration `{c}` (from the current module) exists but would need to be public to access here."
       | some idx =>
-        let mod := env.header.moduleNames[idx]!
+        let mod := idx.module
         if isPrivateName declHint then
           msg ++ .note m!"A private declaration `{c}` (from `{mod}`) exists but would need to be public to access here."
         else
