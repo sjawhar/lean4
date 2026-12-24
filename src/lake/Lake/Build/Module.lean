@@ -2095,7 +2095,9 @@ inputs (`Module.retrace`): the trace of a `--no-build` run goes. When the output
 the last step that can fail, `serviceInputHashes` takes `depTrace`'s hash, the module's `-o` entry, which its job wrote
 before any promotion of the module (`trackOutputsIfEnabled`), becomes `depTrace`'s hash mapped to that archive, and
 `promotedModules` notes the outputs. Untraced outputs (`ModuleOutputArtifacts.untraced`) have no archive: the module
-leaves `serviceInputHashes`, and its `-o` entry is removed instead. Returns the outputs.
+leaves `serviceInputHashes`, and its `-o` entry is removed instead. The importers' decisions and records then take the
+promoted contribution record's SHA-256 (`UsageContext.contribs`), or none where the service returned no record: the
+module's files are the service's now. Returns the outputs.
 -/
 def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (hadLtar : Bool)
     (arts : ModuleOutputArtifacts) : JobM ModuleOutputArtifacts := do
@@ -2118,6 +2120,9 @@ def Module.notePromoted (mod : Module) (depTrace : BuildTrace) (hadLtar : Bool)
       if let (some ref, some ltar) := (outputsRef?, arts.ltar?) then
         ref.replace oldHash depTrace.hash ltar.descr (mod.platformIndependent.getD false)
     promotedModules.atomically (m := BaseIO) (modify (·.insert mod.name arts))
+  let contrib? := arts.contribSha256? >>= Sha256.ofHex?
+  ((← getBuildContext).usage.contribs.atomically
+    (modify fun m => match contrib? with | some sha => m.insert mod.name sha | none => m.erase mod.name) : BaseIO Unit)
   return arts
 
 /--
