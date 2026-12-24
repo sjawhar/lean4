@@ -20,6 +20,8 @@ source ../common.sh
 #              under both (uncacheable), and its twin that reads nothing of the environment keeps under the second
 #   verify     `lean --verify-toolchain` passes on a copy of the toolchain, and fails once one byte of a core `.qcontrib`
 #              changed
+#   llvm       the files of a `lean-llvm` archive at the release paths: two archives with other bytes give two compiler
+#              digests, one archive in two copies of the toolchain gives one
 fails=0
 fail() { echo "FAILURE: $*"; fails=$((fails + 1)); }
 mkdir -p work
@@ -159,6 +161,33 @@ else
     fail "verify: verification passed after a core .qcontrib changed"
   else echo "EXPECT ok: verify: refused: $(head -n 2 "$WORK/verify-bad.log")"; fi
 fi
+
+echo "# ROW llvm"
+# A release toolchain holds the files of a `lean-llvm` archive (script/prepare-llvm-linux.sh copies clang, ld.lld,
+# llvm-ar, libLLVM and clang's headers into stage1's bin, lib and include). Two such archives with other bytes unpacked
+# at the same paths give two compiler digests (the digest every stamp is, `compiler-digest.py digest` over the tree);
+# the same archive unpacked into a second copy of the toolchain gives the first one's digest (the control).
+DIGEST="$(cd ../../../.. && pwd)/script/usage/compiler-digest.py"
+llvm_unpack() {  # llvm_unpack TOOLCHAIN VALUE: the files of an archive whose bytes VALUE sets, at the release paths
+  mkdir -p "$1/bin" "$1/lib" "$1/include/clang"
+  for f in bin/clang bin/ld.lld bin/llvm-ar lib/libLLVM.so.23.1 include/clang/stddef.h; do
+    printf 'lean-llvm archive %s: %s\n' "$2" "$f" > "$1/$f"
+  done
+  chmod +x "$1/bin/clang" "$1/bin/ld.lld" "$1/bin/llvm-ar"
+}
+TL1=$WORK/tc-llvm1 TL2=$WORK/tc-llvm2
+copy_toolchain "$TL1" || true
+copy_toolchain "$TL2" || true
+llvm_unpack "$TL1" a; llvm_unpack "$TL2" a
+la=$(python3 "$DIGEST" digest "$TL1" 2>&1) || fail "llvm: digest failed: $la"
+la2=$(python3 "$DIGEST" digest "$TL2" 2>&1) || fail "llvm: digest failed: $la2"
+llvm_unpack "$TL1" b
+lb=$(python3 "$DIGEST" digest "$TL1" 2>&1) || fail "llvm: digest failed: $lb"
+echo "llvm: archive a ${la:0:16} (second copy ${la2:0:16}), archive b at the same paths ${lb:0:16}"
+if [ "$la" = "$la2" ]; then echo "EXPECT ok: llvm: one archive in two copies gives one digest"
+else fail "llvm: one archive in two copies gives two digests"; fi
+if [ "$la" != "$lb" ]; then echo "EXPECT ok: llvm: two archives at the same paths give two digests"
+else fail "llvm: two archives at the same paths give one digest"; fi
 
 if [ $fails -gt 0 ]; then echo "FAILURE: $fails checks failed"; exit 1; fi
 echo "the toolchain controls hold"
