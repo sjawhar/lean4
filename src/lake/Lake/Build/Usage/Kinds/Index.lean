@@ -111,7 +111,9 @@ public def IndexAnswerer.compute (a : IndexAnswerer) (q : Question) : Except Str
   if let some why := a.opaqueExts[ask.ext]? then throw why
   let tree := (a.store.trees.find? (ask.ext, ask.table)).getD {}
   let first (vs : Array IndexVal) : Option Name := vs[0]? >>= fun v => a.slotModule[v.slot]?
-  let ofVals (vs : Array IndexVal) : Digest × Option Name := (Answer.indexValues (vs.map (·.digest)), first vs)
+  -- MUTANT (s5a-mutant-first-only, never merged): only the first value a retrieval returns counts
+  let ofVals (vs : Array IndexVal) : Digest × Option Name :=
+    (Answer.indexValues ((vs.extract 0 1).map (·.digest)), first vs)
   match ask.mode with
   | .match =>
     match retrieveMatch a.view tree ask.keys with
