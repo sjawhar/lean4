@@ -4,12 +4,15 @@ import Lake.Build.Usage.SelfCheck
 The decision's records and the compile identity (C3, C4, C5).
 
 - `compile.json`, `entry.json` and `decision.json` parse and print back byte for byte (each is canonical JSON, one
-  line), and a record with an unknown key, a missing key or another version is refused.
+  line), and a record with an unknown key, a missing key or another version is refused. COMPILE.json's setup names
+  every closure module (`importArtsComplete`), each entry with its origin, and a toolchain module's record by the
+  digest the toolchain's manifest lists in `contrib_digests`; a setup without the flag's key, or an entry without its
+  origin under the flag, is refused.
 - The identity of `compile.json`'s compile stays the same when only a path, `LEAN_PATH`, the githash, the release, the
-  toolchain's `lib/lean` entry of `LD_LIBRARY_PATH`, the producer digests of the imports' records, the identity flag, or
-  the spelling of a plugin's initializer that `lean` derives to the same symbol changes, and changes with the source, an
-  option, a plugin's bytes or effective initializer, `prelude`, an import flag, the compiler digest, the runtime digest,
-  the package, or the value of any other environment variable.
+  toolchain's `lib/lean` entry of `LD_LIBRARY_PATH`, the producer digests of the imports' records (a toolchain module's
+  included), the identity flag, or the spelling of a plugin's initializer that `lean` derives to the same symbol
+  changes, and changes with the source, an option, a plugin's bytes or effective initializer, `prelude`, an import
+  flag, the compiler digest, the runtime digest, the package, or the value of any other environment variable.
 -/
 
 open Lean Lake Lake.Usage
@@ -50,8 +53,15 @@ def main : IO UInt32 := do
     return canonicalJson (← c.toJson)
   roundTrip failures "ENTRY.json" entry fun j => return canonicalJson (← Entry.fromJson? j).toJson
   roundTrip failures "DECISION.json" decision fun j => return (← DecisionRecord.fromJson? j).line
-  refused failures "COMPILE.json of version 2" (edit compile "\"v\":1}" "\"v\":2}") (CompileSpec.fromJson? · *> pure ())
-  refused failures "COMPILE.json with an unknown key" (edit compile "\"v\":1}" "\"v\":1,\"w\":0}")
+  refused failures "COMPILE.json of version 1" (edit compile "\"v\":2}" "\"v\":1}") (CompileSpec.fromJson? · *> pure ())
+  refused failures "COMPILE.json of version 3" (edit compile "\"v\":2}" "\"v\":3}") (CompileSpec.fromJson? · *> pure ())
+  refused failures "COMPILE.json whose setup has no importArtsComplete" (edit compile "\"importArtsComplete\":true," "")
+    (CompileSpec.fromJson? · *> pure ())
+  refused failures "COMPILE.json with an importArts entry without its origin under importArtsComplete"
+    (edit compile ",\"origin\":\"workspace\"" "") (CompileSpec.fromJson? · *> pure ())
+  refused failures "COMPILE.json with a key in an importArts entry this Lake does not read"
+    (edit compile "\"origin\":\"toolchain\"" "\"origin\":\"toolchain\",\"w\":0") (CompileSpec.fromJson? · *> pure ())
+  refused failures "COMPILE.json with an unknown key" (edit compile "\"v\":2}" "\"v\":2,\"w\":0}")
     (CompileSpec.fromJson? · *> pure ())
   refused failures "COMPILE.json without `platform`" (edit compile "\"platform\":\"x86_64-unknown-linux-gnu\"," "")
     (CompileSpec.fromJson? · *> pure ())
@@ -71,6 +81,12 @@ def main : IO UInt32 := do
   | .error e => check failures false s!"ENTRY.json parses: {e}"
   let .ok base := Json.parse compile >>= CompileSpec.fromJson?
     | check failures false "COMPILE.json parses"; return 1
+  -- the toolchain entry: its files relative to the toolchain's `lib/lean`, its record by the manifest's digest
+  check failures ((base.setup.importArts.find? `Init).any (·.origin? == some .toolchain) &&
+      (base.setup.importArts.find? `Demo.A).any (·.origin? == some .workspace) && base.setup.importArtsComplete)
+    "COMPILE.json's setup names a workspace and a toolchain entry, each with its origin, and importArtsComplete"
+  check failures (base.contribDigests.find? `Init == Sha256.ofHex? ("".pushn '9' 64))
+    "COMPILE.json's contrib_digests names the toolchain module's record by the manifest's digest"
   let id0 := compileIdentity base
   let sha (c : Char) := sha256Bytes s!"{c}".toUTF8
   let otherArts : NameMap ImportArtifacts := {}
@@ -79,6 +95,7 @@ def main : IO UInt32 := do
     ("an importArts path", {base with setup := {base.setup with importArts := otherArts}}),
     ("a producer digest of an import's record",
       {base with contribDigests := base.contribDigests.insert `Demo.A (sha '9')}),
+    ("a toolchain module's record digest", {base with contribDigests := base.contribDigests.insert `Init (sha '4')}),
     ("LEAN_PATH", {base with
       leanPath := #["/elsewhere"], env := base.env.map fun (k, v) => (k, if k == "LEAN_PATH" then "/elsewhere" else v)}),
     ("PATH", {base with env := base.env.map fun (k, v) => (k, if k == "PATH" then "/bin" else v)}),
