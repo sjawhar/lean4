@@ -93,10 +93,13 @@ for k, v in sorted(json.load(sys.stdin).items()):
 CLEARED=(ELAN ELAN_HOME ELAN_TOOLCHAIN LAKE LAKE_HOME LEAN LEAN_GITHASH LEAN_PATH LEAN_SRC_PATH LEAN_NUM_THREADS
   LAKE_CONFIG LAKE_CACHE_TOKEN_CMD LAKE_USAGE_DECISIONS LAKE_USAGE_KEYS_OFF LAKE_USAGE_CUTOFF_KEEP LEAN_CC
   BUILD_REMOTE_CONFIG_DIR MACHCSL_BUILD_SERVICE LAKE_REMOTE_CACHE LAKE_REMOTE_EXEC)
+# Lake's pool is sized by the pod's CPU limit (tools/lb.sh's LB_JOBS), not by the node's CPUs, which nproc shows: each
+# `lean` maps its imports' .olean files, so one process per node CPU can pass the pod's memory limit.
+JOBS=$(input size cpu)
 benv() {  # CMD...: CMD in the build environment
   env "${CLEARED[@]/#/-u}" HOME="$S/home" PATH="$TC/bin:$PATH" LEAN_SYSROOT="$TC" LB_BENCHMARK=1 \
     LAKE_ARTIFACT_CACHE=false MACHCSL_LAKE_REMOTE=off LAKE_CACHE_DIR="$S/lake-cache-file" BUILD_SLOT_PRIO=p1 \
-    ${LEAN_CC:+LEAN_CC="$LEAN_CC"} "${BUILD_ENV[@]}" "$@"
+    LB_JOBS="$JOBS" ${LEAN_CC:+LEAN_CC="$LEAN_CC"} "${BUILD_ENV[@]}" "$@"
 }
 
 phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its outputs, records and log

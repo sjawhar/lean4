@@ -145,7 +145,9 @@ fi
 
 # The sources: flat `git archive` trees as tar.zst under in/
 github_archive() {  # SHA OBJECT: the GitHub tarball of SHA, its top directory stripped, stored as OBJECT
-  agent-secrets GITHUB_READ --target theorem-labs/machcsl-riscv \
+  # streamed through this machine and stored under a name of its own first: a failed stream leaves no OBJECT behind
+  local partial=$2.partial.$$
+  if agent-secrets GITHUB_READ --target theorem-labs/machcsl-riscv \
     --reason "LINUX-2693 usage capture: the source archive of machcsl-riscv $1" -- \
     sh -c 'curl -fsSL -H "Authorization: Bearer $GITHUB_READ" "https://api.github.com/repos/theorem-labs/machcsl-riscv/tarball/$1"' \
     - "$1" |
@@ -160,7 +162,12 @@ for m in src:
     if m.islnk():
         m.linkname = m.linkname.partition("/")[2]
     dst.addfile(m, src.extractfile(m) if m.isfile() else None)
-dst.close()' | zstd -q -T0 -3 | gcloud storage cp -q - "$(gs "$2")"
+dst.close()' | zstd -q -T0 -3 | gcloud storage cp -q - "$(gs "$partial")"; then
+    gcloud storage mv -q "$(gs "$partial")" "$(gs "$2")"
+  else
+    gcloud storage rm -q "$(gs "$partial")" 2> /dev/null
+    return 1
+  fi
 }
 src_obj() {  # SHA: the object of SHA's source archive under in/, stored first when missing
   local mine=$IN/src/src-$1.tar.zst
