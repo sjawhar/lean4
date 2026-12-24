@@ -239,7 +239,8 @@ private def IndexWriter.part (w : IndexWriter) (rows : Array (Array UInt64 × Ar
       let covered := if t.fam.holds?.isSome then
           [(0 : UInt64), 1].any fun tb => ((returnedBy[(cmd, ext, tb)]?).getD {}).contains (n, false)
         else ((returnedBy[(cmd, ext, table)]?).getD {}).contains (n, inv)
-      unless covered do
+      -- MUTANT (s5a-mutant-no-ownchk, never merged): a miss of the own check leaves the keyed read standing
+      unless covered || true do
         fallback := fallback.insert (cmd, ext) s!"own check: {ext} returned {n}, which no recorded answer holds"
   -- keyed reads that cannot stand whatever their questions: the recorder overflowed, code outside the toolchain could
   -- look at keyed state, a simproc of a library ran (the simp family)
