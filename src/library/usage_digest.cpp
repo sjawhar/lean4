@@ -482,6 +482,20 @@ extern "C" LEAN_EXPORT obj_res lean_usage_digest_bytes(b_obj_arg bytes) {
 #endif
 }
 
+/* `Lean.ModuleUsage.sha256`: all 32 bytes. */
+extern "C" LEAN_EXPORT obj_res lean_usage_sha256(b_obj_arg bytes) {
+#ifdef LEAN_EMSCRIPTEN
+    lean_internal_panic("usage digests require OpenSSL");
+#else
+    object * r = lean_alloc_sarray(1, SHA256_DIGEST_LENGTH, SHA256_DIGEST_LENGTH);
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    SHA256_Update(&ctx, lean_sarray_cptr(bytes), lean_sarray_size(bytes));
+    SHA256_Final(lean_sarray_cptr(r), &ctx);
+    return r;
+#endif
+}
+
 extern "C" LEAN_EXPORT obj_res lean_usage_obj_digest(b_obj_arg o) {
 #ifdef LEAN_EMSCRIPTEN
     lean_internal_panic("usage digests require OpenSSL");
@@ -1792,4 +1806,65 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_headers() {
     lock_guard<mutex> lock(g_reads_mutex);
     return g_headers->to_array();
 }
+
+namespace {
+// The modules whose closure membership and level (`module`), position (`moduleIdx`) or relative order
+// (`moduleOrder`) a compile read, and whether it read the closure's module list (`modules`) or the toolchain's githash
+// (`toolchainInfo`): C1 rows 19 to 23.
+static resolved_set * g_module_members = new resolved_set();
+static resolved_set * g_module_idxs = new resolved_set();
+static read_pairs * g_module_orders = new read_pairs();
+static atomic<bool> g_module_list(false);
+static atomic<bool> g_toolchain_info(false);
+MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_module_members);
+MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_module_idxs);
+MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_module_orders);
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_member(b_obj_arg mod, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_single(get_seen_module_members(), *g_module_members, mod);
+        compile_heap_keep(mod);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_list(obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { g_module_list.store(true); compile_heap_keep(x); }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_idx(b_obj_arg mod, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_single(get_seen_module_idxs(), *g_module_idxs, mod);
+        compile_heap_keep(mod);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_module_order(b_obj_arg a, b_obj_arg b, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_pair(get_seen_module_orders(), *g_module_orders, a, b);
+        compile_heap_keep(x);
+    }
+    return x;
+}
+/* `Lean.noteToolchainInfo`, and the entry for native code that reads the githash: records the `toolchainInfo`
+question. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_toolchain_info(obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { g_toolchain_info.store(true); compile_heap_keep(x); }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_read_module_members() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return g_module_members->to_array();
+}
+extern "C" LEAN_EXPORT uint8 lean_usage_module_list_read() { return g_module_list.load(); }
+extern "C" LEAN_EXPORT obj_res lean_usage_read_module_idxs() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return g_module_idxs->to_array();
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_read_module_orders() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    return pairs_array(*g_module_orders);
+}
+extern "C" LEAN_EXPORT uint8 lean_usage_toolchain_info_read() { return g_toolchain_info.load(); }
 }
