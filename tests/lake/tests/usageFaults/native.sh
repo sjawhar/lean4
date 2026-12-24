@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # The native code of imports (slice s9): a compile loads, and its identity binds, the module shared library of each
 # module in its native import closure and each closure library's foreign-object shared library, never a whole
-# library's shared library. The package: library `L` (`precompileModules`) of `L.P` (imports `L.P2`, `L.S` and
-# `U.Util`), `L.P2`, `L.Q` (imports `L.P`; it is in no importer's closure), `L.S` and `L.P4`, whose `moreLinkObjs` hold
-# one C object defining `pc1_add`; library `U` (not precompiled: `L.P`'s code calls `U.Util`'s, as a precompiled module
-# calls a plain library's), whose root `U` imports `U.Util` and `U.Other` (which no closure module imports); the
-# importer `M`, which imports `L.P` and runs its code at compile time: `pval` (through `L.P2`), `pUtil` (through
-# `U.Util`), the extern `add` (`pc1_add`), the extern `sDouble` whose `@[export s_double]` definition is in `L.S`, and
-# `pRef`, which `L.P`'s `initialize` sets and `L.Q`'s `initialize` would overwrite if it ran; and `MX`, which imports
-# `L.P4`, whose extern `qTriple` is exported only by `L.Q`. Cases use the harness of `cases.sh`.
+# library's shared library. The package: library `L` (`precompileModules`), whose root `L` imports `L.P` (which
+# imports `L.P2`, `L.S` and `U.Util`), `L.Q` (which imports `L.P`; no importer's closure holds it) and `L.P4`, and
+# whose `moreLinkObjs` hold one C object defining `pc1_add`; library `U` (not precompiled: `L.P`'s code calls
+# `U.Util`'s, as a precompiled module calls a plain library's), whose root `U` imports `U.Util` and `U.Other` (which
+# no closure module imports); the importer `M`, which imports `L.P` and runs its code at compile time: `pval` (through
+# `L.P2`), `pUtil` (through `U.Util`), the extern `add` (`pc1_add`), the extern `sDouble` whose `@[export s_double]`
+# definition is in `L.S`, and `pRef`, which `L.P`'s `initialize` sets and `L.Q`'s `initialize` would overwrite if it
+# ran; and `MX`, which imports `L.P4`, whose extern `qTriple` is exported only by `L.Q`. A library's root, which no
+# importer imports, gives its whole shared library the initializer that loading it as a plugin needs. Cases use the
+# harness of `cases.sh`.
 native_cases="nc_p_body nc_p2_body nc_q_body nc_p_init nc_q_init nc_linkargs nc_p_native nc_util_outside nc_ffi_call
   nc_alias_s nc_alias_outside"
 
@@ -28,7 +30,6 @@ target libpc1 pkg : FilePath := do
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "pc1") #[← pc1.o.fetch]
 
 @[default_target] lean_lib L where
-  globs := #[.submodules \`L]
   precompileModules := true
   moreLinkObjs := #[libpc1]
   moreLinkArgs := #[$1]
@@ -64,6 +65,7 @@ nc_files() {
   nc_lakefile '' ''
   nc_c 0; nc_p 1 5; nc_p2 2; nc_s 2; nc_q 1 98
   uf_w L/P4.lean '@[extern "q_triple"] opaque qTriple : UInt32 → UInt32'
+  uf_w L.lean 'import L.P' 'import L.Q' 'import L.P4'
   uf_w U/Util.lean 'def utilVal (n : Nat) : Nat := n * 3'
   uf_w U/Other.lean 'def otherVal : Nat := 1'
   uf_w U.lean 'import U.Util' 'import U.Other'
