@@ -314,7 +314,7 @@ printf 'def nx := 0\ndef nx2 := 0\n' > Test/NX.lean
 lake_out build -v Test.IA Test.NB
 match_text "Built Test.IA" produced.out
 no_match_text "Built Test.NB" produced.out
-# a module of a `precompileModules` library is never kept either (`UsagePlan.usageEligible`): the cutoff does not decide
+# a module of a `precompileModules` library is never kept either (`decide`'s rule `ineligible`): the cutoff does not decide
 # PP when its import PY gains an unused constant. PP compiles again in any case, since PY's shared library is in its
 # trace, so the case reads the cutoff's decision lines. Control: PQ, a module of a library that is not precompiled, with
 # the same import, is decided and kept
