@@ -1024,10 +1024,9 @@ restored-log-plant)
   rexpect verify.json 'errors.0=null' 'determinism.differ.0.when=restored'
   ;;
 
-# Case 113: `--scope +T.Hidden`, a module no glob
-# reaches (case 101's workspace). The scope's graph is seeded with it as `lake build +T.Hidden` finds it, so the scope
-# holds T.Hidden and T.Edit; T.Edit's importer T, outside the scope, leaves it `unverified` for that reason (before,
-# the scope was empty, and T.Edit `unverified` as "the scope does not hold T.Edit")
+# Case 113: `--scope +T.Hidden`, a module no glob reaches (case 101's workspace). The scope's graph is seeded with it
+# as `lake build +T.Hidden` finds it, so the scope holds T.Hidden and T.Edit; T.Edit's importer T, outside the scope,
+# leaves it `unverified` for that reason
 scope-hidden)
   base
   printf 'import T.Edit\n' > T.lean
@@ -1049,10 +1048,10 @@ EOF
   test_cmd_fails grep -F 'the scope does not hold T.Edit' verify.json
   ;;
 
-# Case 114: the library T is built with its shared library (`defaultFacets`), which Lake links from
-# its modules' objects. Dropping T.Edit's unread import changes T.Edit's `.c` (its imports' initializers), so its object,
-# and so the library's binary and its `.hash`. They are T's modules' as their objects are: not compared in a round that
-# edits one of them, and T.Edit verifies (before, a file no module owns differed, and T.Edit was dropped)
+# Case 114: the library T is built with its shared library (`defaultFacets`), which Lake links from its modules'
+# objects. Dropping T.Edit's unread import changes T.Edit's `.c` (its imports' initializers), so its object, and so the
+# library's binary and the files beside it. They are T's modules' as their objects are: not compared in a round that
+# edits one of them, and T.Edit verifies
 lib-binary)
   base
   printf 'name = "p"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
@@ -1068,8 +1067,7 @@ lib-binary)
 # T.Top imports T.Edit, which imports T.Base and T.Spare, the only path to T.Spare; T.Spare imports T.Base and reads
 # nothing of it. The report proposes both drops. In round 1, the build exits 0 and T.Spare is not built at all
 # (`missing`): T.Edit's dropped import, not T.Spare's, took it out of the build, so T.Edit's proposal is dropped, and
-# T.Spare's verifies in round 2 (before, T.Spare blamed its own proposal, a bystander, and then T.Edit's, so both were
-# dropped)
+# T.Spare's verifies in round 2
 cut-reach)
   base
   printf 'import T.Base\ndef spare : Nat := 11\n' > T/Spare.lean
@@ -1096,9 +1094,54 @@ EOF
   test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
   test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped' 'T.Spare remove=verified'
-  test_cmd grep -F 'round 1: T.Spare is no longer built: an import T.Edit removes is T.Spare or imports it' verify.json
+  rowReason verify.json T.Edit 'round 1' 'T.Spare is no longer built' 'an import T.Edit removes'
+  rexpect verify.json 'rounds.0.differ.0.name.1=Spare' 'rounds.0.differ.0.outputs.0=missing' \
+    'rounds.0.differ.0.blamed.0.1=Edit' 'rounds.0.differ.0.blamed.1=null'
   rexpect verify.json 'errors.0=null' 'rounds.0.split=false' 'rounds.0.dropped.0.1=Edit' 'rounds.0.dropped.1=null' \
     'rounds.1.tried.0.1=Spare' 'rounds.1.build#0' 'rounds.2=null'
+  ;;
+
+# Case 120, a removal that leaves its import built takes nothing out of the build: `--roots` with the root T.Top.
+# T.Top imports T.R; T.R imports T.Y and T.Z; T.Z imports T.Y; T.Y imports T.D, the only path to it; T.D imports
+# T.Base and T.Spare. T.Y drops T.D, T.Z drops T.Y (T.Y stays built through T.R), and T.D drops T.Spare. In round 1,
+# T.D is not built: T.Y's removal took it out of the build, and is dropped; T.Z's, whose removed import T.Y is still
+# built, is not, and T.Z and T.D verify in round 2
+cut-bystander)
+  mkdir -p T
+  printf 'def base : Nat := 7\n' > T/Base.lean
+  printf 'def spare : Nat := 11\n' > T/Spare.lean
+  printf 'import T.Base\nimport T.Spare\ndef d : Nat := base\n' > T/D.lean
+  printf 'import T.D\ndef y : Nat := 2\n' > T/Y.lean
+  printf 'import T.Y\ndef z : Nat := 3\n' > T/Z.lean
+  printf 'import T.Y\nimport T.Z\ndef r : Nat := y + z\n' > T/R.lean
+  printf 'import T.R\ndef topVal : Nat := r\n' > T/Top.lean
+  toml
+  test_run build +T.Top
+  MODS="T.Base T.D T.R T.Spare T.Top T.Y T.Z"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.D,T.Y,T.Z $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  $LAKE usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json --report-only || true
+  "$PY" - <<'EOF'
+import json
+r = json.load(open('report.json'))
+want = {('T', 'D'): [['T', 'Spare']], ('T', 'Y'): [['T', 'D']], ('T', 'Z'): [['T', 'Y']]}
+for x in r['modules']:
+    x['remove'] = want.get(tuple(x['name']), [])
+    x['replace'] = None
+r['status'] = 'findings'
+json.dump(r, open('report.json', 'w'), indent=1)
+EOF
+  printf '+T.Top\n' > ../$NAME.roots
+  graph ../$NAME.graph.json T.Top:T.R T.R:T.Y,T.Z T.Z:T.Y T.Y:T.D T.D:T.Base,T.Spare T.Base: T.Spare:
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json dropped 'T.Y remove=dropped' 'T.Z remove=verified' 'T.D remove=verified'
+  rowReason verify.json T.Y 'round 1' 'T.D is no longer built' 'an import T.Y removes'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.D' T/Y.lean
+  test_cmd_fails grep -F 'T.Y' T/Z.lean
+  test_cmd_fails grep -F 'T.Spare' T/D.lean
   ;;
 
 # Case 116, a round's repeat shows an output a verified proposal compared not to repeat: T.Edit and T.Other each drop
@@ -1106,8 +1149,7 @@ EOF
 # (splitLakefile), so round 1 splits; round 2 verifies [T.Edit]; round 3 tries [T.Other] on it. T.M's `.olean` differs
 # between round 3's two builds (its 8th compile) and in pass 2's round 4 (its 9th). Round 3's repeat makes T.Edit, whose
 # cone holds T.M, `invalid` (it was verified), which ends the pass; pass 2 tries [T.Other] again (round 4), whose two
-# builds differ outside its cone, so it is `invalid` too; `apply` writes nothing (before, T.Edit stayed verified, and
-# `apply` wrote it)
+# builds differ outside every cone that is not decided yet, so it is `invalid` too; `apply` writes nothing
 round-repeat-verified)
   base
   printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
@@ -1131,11 +1173,83 @@ round-repeat-verified)
   test_cmd grep -Fx 'import T.Spare' T/Other.lean
   ;;
 
+# Case 119, a round's repeat shows an output that a proposal still queued would compare: T.Edit, T.Other and T.Third
+# each drop T.Spare; T.M imports T.Other (in T.Other's cone alone). Round 1 splits (splitLakefile) into [T.Edit] and
+# [T.Other, T.Third]; round 2 tries [T.Edit], and T.M's `.olean` differs between its two builds (its 6th compile).
+# T.Other, whose cone holds T.M, is `invalid` though no source of it was edited in that round, and leaves the queue;
+# T.Edit, which nothing names, is tried again and verifies, and so does T.Third; `apply` writes their patches
+round-repeat-queued)
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  printf 'import T.Base\nimport T.Spare\ndef thirdVal : Nat := base\n' > T/Third.lean
+  mkM Other 'if n == 6 then 1 else 0'
+  splitLakefile
+  test_run build T
+  MODS="T.Base T.Edit T.M T.Other T.Spare T.Third"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other,T.Third $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  rm -f ../$NAME.M.count ../$NAME.split.count
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=verified' 'T.Other remove=invalid' \
+    'T.Third remove=verified'
+  rowReason verify.json T.Other 'round 2' 'T.M' 'between two builds of the same sources'
+  rexpect verify.json 'errors.0=null' 'rounds.1.tried.0.1=Edit' 'rounds.1.invalid.0.1=Other' 'rounds.1.invalid.1=null' \
+    'rounds.2.tried.0.1=Edit' 'determinism.differ.0.when=round 2' 'determinism.differ.0.name.1=M'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd_fails grep -F 'T.Spare' T/Edit.lean
+  test_cmd_fails grep -F 'T.Spare' T/Third.lean
+  test_cmd grep -Fx 'import T.Spare' T/Other.lean
+  ;;
+
+# Case 121, a replacement that only the fallback names: T.Edit's plain removal drops T.Spare, and its replacement drops
+# T.Spare2 on top of it; T.Other's removal drops T.Base, which it reads, so round 1's build fails and drops it; round 2
+# verifies T.Edit's plain removal. T.M imports T.Other, and its `.olean` differs between the replacement round's two
+# builds (its 6th compile; it is not compiled while T.Other fails). No proposal not yet decided holds T.M, so the
+# round's group, T.Edit's replacement, is `invalid`, and that alone: T.Edit's plain removal stays verified, and `apply`
+# writes it
+replace-fallback)
+  mkdir -p T
+  printf 'def base : Nat := 7\n' > T/Base.lean
+  printf 'def spare : Nat := 11\n' > T/Spare.lean
+  printf 'def spare2 : Nat := 13\n' > T/Spare2.lean
+  printf 'import T.Base\nimport T.Spare\nimport T.Spare2\ndef editVal : Nat := base\n' > T/Edit.lean
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  mkM Other 'if n == 6 then 1 else 0'
+  toml
+  test_run build T
+  MODS="T.Base T.Edit T.M T.Other T.Spare T.Spare2"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  $LAKE usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json --report-only || true
+  "$PY" - <<'EOF'
+import json
+r = json.load(open('report.json'))
+for x in r['modules']:
+    n = tuple(x['name'])
+    x['remove'] = [['T', 'Spare']] if n == ('T', 'Edit') else [['T', 'Base']] if n == ('T', 'Other') else []
+    x['replace'] = {'remove': [['T', 'Spare2']], 'add': []} if n == ('T', 'Edit') else None
+r['status'] = 'findings'
+json.dump(r, open('report.json', 'w'), indent=1)
+EOF
+  rm -f ../$NAME.M.count
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=verified replace=invalid' 'T.Other remove=dropped'
+  rowReason verify.json T.Edit 'its two builds differ outside'
+  rexpect verify.json 'errors.0=null' 'rounds.2.kind=replacements' 'rounds.2.invalid.0.1=Edit' 'rounds.3=null'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd_fails grep -Fx 'import T.Spare' T/Edit.lean
+  test_cmd grep -Fx 'import T.Spare2' T/Edit.lean
+  ;;
+
 # Case 117, `apply`'s cone guard: T.Top imports T.Edit, whose drop of T.Spare verifies; its row's cone is T.Edit and
-# T.Top. A record that says a module of that cone differs between two builds of the same sources, at any `when`, is
-# refused, as is one whose row lacks its cone, or whose difference stands for no module of the build graph (a module
-# the graph lacks, a file of no library). A difference of T.Spare, outside the cone (as a module none of the written
-# rows reaches), does not stop `apply`
+# T.Top. A record that says a module of that cone differs between two builds of the same sources, at every `when`
+# (`baseline`, `round <n>`, `restored`, `restored 2`, `restored 3`), of T.Edit or of the downstream T.Top, is refused,
+# as is one whose row lacks its cone or has a cone without its own module, or whose difference stands for no module of
+# the build graph (a module the graph lacks, a file of no library) or names one that is not a name. A difference of
+# T.Spare, outside the cone (as a module none of the written rows reaches), does not stop `apply`
 apply-guard)
   base
   printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
@@ -1144,20 +1258,25 @@ apply-guard)
   test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
   rexpect verify.json 'rows.0.cone.0.1=Edit' 'rows.0.cone.1.1=Top' 'rows.0.cone.2=null' 'determinism.differ.0=null'
   G=../$NAME
-  variant verify.json $G.r3.json "v['determinism']['differ'].append(ent('T.Edit', 'round 3', ['T.Edit']))"
-  applyRefused $G.r3.json "(T.Edit, round 3), and the row T.Edit's cone holds it"
-  variant verify.json $G.rs.json "v['determinism']['differ'].append(ent('T.Edit', 'restored', ['T.Edit']))"
-  applyRefused $G.rs.json "(T.Edit, restored), and the row T.Edit's cone holds it"
-  variant verify.json $G.rs2.json "v['determinism']['differ'].append(ent('T.Edit', 'restored 2', ['T.Edit']))"
-  applyRefused $G.rs2.json "(T.Edit, restored 2), and the row T.Edit's cone holds it"
-  variant verify.json $G.down.json "v['determinism']['differ'].append(ent('T.Top', 'round 2', ['T.Top']))"
-  applyRefused $G.down.json "(T.Top, round 2), and the row T.Edit's cone holds it"
+  for m in T.Edit T.Top; do
+    for w in baseline 'round 1' 'round 3' restored 'restored 2' 'restored 3'; do
+      variant verify.json $G.in.json "v['determinism']['differ'].append(ent('$m', '$w', ['$m']))"
+      applyRefused $G.in.json "($m, $w), and the row T.Edit's cone holds it"
+    done
+  done
   variant verify.json $G.nocone.json "del v['rows'][0]['cone']"
   applyRefused $G.nocone.json 'gives no cone for the row T.Edit'
+  variant verify.json $G.empty.json "v['rows'][0]['cone'] = []"
+  applyRefused $G.empty.json 'gives the row T.Edit a cone that does not hold T.Edit'
+  variant verify.json $G.notown.json "v['rows'][0]['cone'] = [nm('T.Top')]"
+  applyRefused $G.notown.json 'gives the row T.Edit a cone that does not hold T.Edit'
   variant verify.json $G.unknown.json "v['determinism']['differ'].append(ent('X.Nope', 'round 1', []))"
   applyRefused $G.unknown.json 'stands for no module of the build graph (X.Nope, round 1)'
   variant verify.json $G.file.json "v['determinism']['differ'].append(fil('.lake/build/x.bin', 'round 1', []))"
   applyRefused $G.file.json 'stands for no module of the build graph (.lake/build/x.bin, round 1)'
+  variant verify.json $G.badname.json \
+    "v['determinism']['differ'].append(dict(ent('T.Spare', 'round 1', []), modules=[nm('T.Spare'), 'T.Spare']))"
+  applyRefused $G.badname.json 'names a module that is not a name (T.Spare, round 1)'
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   variant verify.json $G.out.json "v['determinism']['differ'].append(ent('T.Spare', 'restored', ['T.Spare']))"
   test_status 0 usage-imports apply --verification $G.out.json

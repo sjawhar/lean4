@@ -24,7 +24,7 @@ ALL="$ALL roots-graph-stale-outside roots-graph-aliased roots-glob-root roots-ex
 ALL="$ALL restored-log restored-olean restored-log-subset restored-olean-after-log restored-trace-missing"
 ALL="$ALL restored-trace-malformed restored-log-limit"
 ALL="$ALL excepted-olean restored-subset-instance restored-log-plant scope-hidden lib-binary cut-reach"
-ALL="$ALL round-repeat-verified apply-guard restored-log-cap"
+ALL="$ALL round-repeat-verified apply-guard restored-log-cap round-repeat-queued cut-bystander replace-fallback"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do
