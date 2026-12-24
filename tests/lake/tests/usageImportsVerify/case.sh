@@ -153,6 +153,52 @@ target splitter : Unit := do
       IO.FS.writeFile ("." / ".lake" / "build" / "extra.txt") (if n + 1 == 3 || n + 1 == 4 then "round1" else "base")
 EOF
 }
+# tamperCase IMPORT KIND: T.Edit and T.Other each drop T.Spare; T.Noisy imports T.IMPORT, logs a message, and is
+# changed by the lakefile's target `tamper` right after its build in verify's builds 3 and 4 (round 1's): KIND `log`
+# empties the log in its trace (its other outputs the same), KIND `olean` overwrites its `.olean`. Runs verify into
+# verify.json and leaves the exit to the case
+tamperCase() {
+  base
+  printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
+  printf 'import Lean\nimport T.%s\nopen Lean Elab Command in\nrun_cmd logInfo "noisy"\ndef noisyVal : Nat := 3\n' \
+    "$1" > T/Noisy.lean
+  local action
+  if [ "$2" = log ]; then
+    action='match Lean.Json.parse (← IO.FS.readFile m.traceFile) with
+          | .ok j => IO.FS.writeFile m.traceFile (j.setObjVal! "log" (Lean.Json.arr #[])).compress
+          | .error e => error e'
+  else
+    action='IO.FS.writeFile m.oleanFile "not an olean"'
+  fi
+  cat > lakefile.lean <<EOF
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules \`T]
+target tamper : Unit := do
+  let some m ← findModule? \`T.Noisy | error "no T.Noisy"
+  (← m.olean.fetch).mapM fun _ => do
+    if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+      let f : FilePath := "$PWD/../$NAME.tamper.count"
+      let mut n := 0
+      if ← f.pathExists then
+        n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+      IO.FS.writeFile f (toString (n + 1))
+      if n + 1 == 3 || n + 1 == 4 then
+        $action
+EOF
+  test_run build T
+  MODS="T.Base T.Edit T.Noisy T.Other T.Spare"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.Edit,T.Other $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  rm -f ../$NAME.tamper.count
+  echo "\$ lake usage-imports verify --manifest manifest.json --report report.json --out verify.json T"
+  $LAKE usage-imports verify --manifest manifest.json --report report.json --out verify.json T || true
+}
+
 # graph FILE MOD:IMPORT,IMPORT... ...: FILE is a `lean-closure-graph/2` graph (the CI inventory's form) of the modules
 # given, each with its direct imports
 graph() {
@@ -1251,6 +1297,39 @@ EOF
   test_status 0 usage-imports apply --verification verify.json
   test_cmd_fails grep -Fx 'import T.Spare' T/Edit.lean
   test_cmd grep -Fx 'import T.Spare2' T/Edit.lean
+  ;;
+
+# Case 122, a module outside the round's cone whose message log alone differs from the baseline: T.Noisy imports T.Base
+# alone, and round 1's first build leaves it with another log (as Lake does when it compiles a module outside the cone
+# again, and its log is not the same from one compile to the next). No edit of the round reaches it, and no module
+# reads its messages: the round excepts its log, and both proposals verify; the restored build's difference of it is
+# in no cone, so `apply` writes both
+log-outside)
+  tamperCase Base log
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' 'T.Other remove=verified'
+  rexpect verify.json 'errors.0=null' 'rounds.0.excepted.0.name.1=Noisy' 'rounds.0.excepted.0.outputs.0=log' \
+    'rounds.0.split=false' 'rounds.1=null'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd_fails grep -F 'T.Spare' T/Edit.lean
+  test_cmd_fails grep -F 'T.Spare' T/Other.lean
+  ;;
+
+# Case 123, the control of case 122 inside a cone: T.Noisy imports T.Edit, so round 1's edit reaches it, and its other
+# log is blamed on T.Edit, which is dropped; T.Other verifies in round 2
+log-inside)
+  tamperCase Edit log
+  test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped' 'T.Other remove=verified'
+  rexpect verify.json 'rounds.0.excepted.0=null' 'rounds.0.differ.0.name.1=Noisy' 'rounds.0.differ.0.outputs.0=log' \
+    'rounds.0.differ.0.blamed.0.1=Edit' 'rounds.0.dropped.0.1=Edit'
+  ;;
+
+# Case 124, the control of case 122 for another kind: T.Noisy imports T.Base alone, and round 1's builds leave its
+# `.olean` overwritten. A difference outside the cone other than the log is not excepted: no candidate is named, and
+# the group is split
+olean-outside)
+  tamperCase Base olean
+  rexpect verify.json 'rounds.0.excepted.0=null' 'rounds.0.differ.0.name.1=Noisy' 'rounds.0.differ.0.outputs.0=olean' \
+    'rounds.0.differ.0.blamed.0=null' 'rounds.0.split=true'
   ;;
 
 # Case 117, `apply`'s cone guard: T.Top imports T.Edit, whose drop of T.Spare verifies; its row's cone is T.Edit and
