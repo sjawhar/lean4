@@ -61,7 +61,8 @@ def isDeclMeta (env : Environment) (declName : Name) : Bool :=
       | n               => n
     -- Check both imported entries and local state (same pattern as `LCNF.findExtEntryByName?`):
     -- `setDeclMeta` adds to local state, which must be visible even for imported decls (in `leanir`).
-    (noteFound inferFor (env.getModuleIdxFor? declName) |>.bind fun idx =>
+    -- usage selector: provider
+    (noteFoundProvider inferFor (env.getModuleIdxFor? declName) |>.bind fun idx =>
       guard <| declMetaExt.getModuleEntriesRaw env idx |>.binSearchContains inferFor Name.quickLt).isSome ||
     (PersistentEnvExtension.getStateRaw declMetaExt env).2.contains inferFor
 
@@ -107,7 +108,7 @@ def getIRPhases (env : Environment) (declName : Name) : IRPhases := Id.run do
     if isMarkedMeta env declName then
       .comptime
     else
-      env.header.modules[idx]?.map (·.irPhases) |>.get!
+      (env.header.importOf idx).irPhases
   | none =>
     if env.find? declName |>.all (·.isCtor) then
       -- Do not check ctors (trivial) or decls not in env (compiler-generated)

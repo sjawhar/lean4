@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""`script/usage/compiler-digest.py` on synthetic toolchain trees (C3 of doc/dev/usage-trace.md).
+
+Each tree is a toolchain in miniature: a `bin/lean` that is an ELF executable whose `DT_NEEDED` names
+`libleanshared.so` and `libInit_shared.so` and whose `DT_RUNPATH` is `$ORIGIN/../lib/lean`, those libraries, Lake's
+(`bin/lake`, `libLake_shared.so`, `lib/lean/Lake/**`), core module outputs that carry the `.olean` header, a core
+`.qcontrib`, and files `make install` leaves out. Each case compares the digests of two trees that differ in one way,
+and each case whose trees must give one digest has a control: a twin difference that must change it, so that the
+comparison can fail.
+"""
+
+import hashlib
+import os
+import shutil
+import struct
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.normpath(os.path.join(HERE, "..", "..", "..", "..", "script", "usage", "compiler-digest.py"))
+WORK = os.path.join(HERE, "work")
+G1 = hashlib.sha1(b"first build").hexdigest()
+G2 = hashlib.sha1(b"second build").hexdigest()
+MARKER = b"LEAN_OLEAN_STAMP_V1:"
+
+
+def mkelf(needed=(), runpath=None, payload=b"", build_id=None, note_name=b"GNU\0"):
+    """A minimal 64-bit little-endian ELF object: one `PT_LOAD` over the whole file at address 0, a `PT_DYNAMIC`, and,
+    with `build_id`, a `PT_NOTE` holding a build-id note (`NT_GNU_BUILD_ID`) whose name is `note_name`."""
+    nph = 2 if build_id is None else 3
+    strtab_off = 64 + nph * 56
+    strtab = b"\0"
+    offsets = []
+    for n in list(needed) + ([runpath] if runpath else []):
+        offsets.append(len(strtab))
+        strtab += n.encode() + b"\0"
+    dyn_off = strtab_off + len(strtab)
+    dyn_off += (-dyn_off) % 8
+    entries = [(1, o) for o in offsets[:len(needed)]]
+    if runpath:
+        entries.append((29, offsets[-1]))
+    entries += [(5, strtab_off), (0, 0)]
+    dyn = b"".join(struct.pack("<qQ", t, v) for t, v in entries)
+    note = b""
+    if build_id is not None:
+        note = struct.pack("<III", len(note_name), len(build_id), 3) + note_name + b"\0" * ((-len(note_name)) % 4)
+        note += build_id + b"\0" * ((-len(build_id)) % 4)
+    note_off = dyn_off + len(dyn) + len(payload)
+    note_off += (-note_off) % 4
+    end = note_off + len(note)
+    ehdr = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8 + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 64, 0, 0, 64, 56,
+                                                                      nph, 64, 0, 0)
+    phdrs = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, end, end, 0x1000)
+    phdrs += struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dyn), len(dyn), 8)
+    if build_id is not None:
+        phdrs += struct.pack("<IIQQQQQQ", 4, 4, note_off, note_off, note_off, len(note), len(note), 4)
+    body = ehdr + phdrs + strtab
+    body += b"\0" * (dyn_off - len(body))
+    body += dyn + payload
+    body += b"\0" * (note_off - len(body))
+    return body + note
+
+
+def olean(stamp, body, version_byte=3):
+    lean_version = b"4.36.0-pre+consttrie".ljust(33, b"\0")
+    return b"olean" + bytes([version_byte, 1]) + lean_version + stamp.encode().ljust(40, b"\0") + b"\0" * 8 + body
+
+
+SPEC = {
+    "githash": G1,
+    "stamp": G1,
+    "desc": b"Lean (version 4.36.0-pre)",
+    "leanshared": b"leanshared code v1",
+    "init_shared": b"init shared v1",
+    "prelude": b"Init.Prelude body v1",
+    "elab": b"Lean.Elab body v1",
+    "lake_olean": b"Lake.Foo v1",
+    "lake_bin": b"lake v1",
+    "lake_shared": b"Lake shared v1",
+    "qcontrib": b"QCTB contribution v1",
+    "header_byte": b"\0",
+    # the identifier the linker derives from the bytes it wrote, githash included
+    "build_id": hashlib.sha1(b"build id of the first build").digest(),
+    "note_name": b"GNU\0",
+}
+
+
+def write(root, rel, data):
+    path = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def tree(name, **over):
+    s = dict(SPEC, **over)
+    root = os.path.join(WORK, name)
+    shutil.rmtree(root, ignore_errors=True)
+    g = s["githash"].encode()
+    stamp = MARKER + s["stamp"].encode()
+    write(root, "bin/lean", mkelf(["libInit_shared.so", "libleanshared.so", "libc.so.6"], "$ORIGIN/../lib/lean",
+                                  s["desc"] + b"\0" + g + b"\0", s["build_id"], s["note_name"]))
+    write(root, "lib/lean/libleanshared.so", mkelf(["libInit_shared.so"], "$ORIGIN", s["leanshared"] + g + stamp,
+                                                   s["build_id"], s["note_name"]))
+    write(root, "lib/lean/libInit_shared.so", mkelf([], None, s["init_shared"]))
+    write(root, "lib/lean/libleancpp.a", b"!<arch>\n" + stamp + b"rest of the archive")
+    write(root, "lib/lean/libLake_shared.so", mkelf(["libleanshared.so"], "$ORIGIN", s["lake_shared"] + g))
+    write(root, "bin/lake", mkelf(["libLake_shared.so"], "$ORIGIN/../lib/lean", s["lake_bin"] + g))
+    parts = {}
+    for mod, body in (("Init/Prelude", s["prelude"]), ("Lean/Elab", s["elab"]), ("Lake/Foo", s["lake_olean"])):
+        o = olean(s["stamp"], body)
+        parts[mod] = [o[:39] + s["header_byte"] + o[40:], olean(s["stamp"], body + b" ir")]
+        write(root, f"lib/lean/{mod}.olean", parts[mod][0])
+        write(root, f"lib/lean/{mod}.ir", parts[mod][1])
+        write(root, f"lib/lean/{mod}.ilean", b"{}")
+    # The output binding as the record holds it: the parts' SHA-256, 32 bytes each, among the record's other bytes
+    binding = b"".join(hashlib.sha256(p).digest() for p in parts["Init/Prelude"])
+    write(root, "lib/lean/Init/Prelude.qcontrib", b"QCTB" + binding + s["qcontrib"])
+    write(root, "lib/lean/Init/Prelude.olean.hash", b"left out")
+    write(root, "lib/temp/Init/Prelude.c", b"left out")
+    write(root, "include/lean/lean.h", b"/* header */")
+    write(root, "share/lean/lean.mk", b"# make")
+    return root
+
+
+def run(*args):
+    return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True)
+
+
+def digest(root, githash):
+    r = run("digest", root, "--githash", githash)
+    if r.returncode != 0:
+        raise SystemExit(f"digest of {root} failed: {r.stderr}")
+    return r.stdout.strip()
+
+
+failures = 0
+
+
+def case(name, ok, detail=""):
+    global failures
+    print(f"CASE {name}: {'ok' if ok else 'FAILED'} {detail}".rstrip())
+    if not ok:
+        failures += 1
+
+
+def pair(name, same, a, b):
+    """Two trees `a` and `b` (each `(root, githash)`), which must give one digest if `same`, else two."""
+    da, db = digest(*a), digest(*b)
+    case(name, (da == db) == same, f"{da[:12]} {'==' if da == db else '!='} {db[:12]}")
+
+
+def main():
+    os.makedirs(WORK, exist_ok=True)
+    base = (tree("base"), G1)
+    pair("stamp-and-githash-only", True, base, (tree("stamped", stamp=G2, githash=G2), G2))
+    pair("control: a header byte outside the stamp", False, base, (tree("hdrbyte", header_byte=b"x"), G1))
+    pair("control: the githash not given for normalization", False, base, (tree("unnormalized", githash=G2), G1))
+    # Each commit's githash moves the build-id the linker derives from the bytes it wrote
+    other_id = hashlib.sha1(b"build id of the second build").digest()
+    pair("githash-and-build-id-only", True, base, (tree("buildid", githash=G2, build_id=other_id), G2))
+    pair("control: a note other than the GNU build-id", False, (tree("othernote", note_name=b"GNX\0"), G1),
+         (tree("othernote2", note_name=b"GNX\0", build_id=other_id), G1))
+    pair("lake-only", True, base, (tree("lake", lake_olean=b"Lake.Foo v2", lake_bin=b"lake v2",
+                                        lake_shared=b"Lake shared v2"), G1))
+    pair("control: lake and a core module", False, base,
+         (tree("lakecore", lake_olean=b"Lake.Foo v2", prelude=b"Init.Prelude body v2"), G1))
+    pair("core-olean-body", False, base, (tree("core", prelude=b"Init.Prelude body v2"), G1))
+    pair("core-olean-body-elab", False, base, (tree("coreelab", elab=b"Lean.Elab body v2"), G1))
+    pair("toolchain-library-payload", False, base, (tree("payload", init_shared=b"init shared v2"), G1))
+    pair("version-description", False, base, (tree("desc", desc=b"Lean (version 4.36.0-nightly-x)"), G1))
+    pair("core-qcontrib", True, base, (tree("qcontrib", qcontrib=b"QCTB contribution v2"), G1))
+    pair("control: a core qcontrib and its olean", False, base,
+         (tree("qcontribolean", qcontrib=b"QCTB contribution v2", prelude=b"Init.Prelude body v2"), G1))
+
+    # The five-step order on a synthetic tree (no `bin/lean` to run): steps 2 to 5 and step 5's checks
+    root = tree("built")
+    before = digest(root, G1)
+    r = run("build", root, "--githash", G1)
+    case("build", r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "; "))
+    with open(os.path.join(root, "lib/lean/compiler-digest"), "rb") as f:
+        published = f.read()
+    case("digest-file", published == (before + "\n").encode(), repr(published[:20]))
+    with open(os.path.join(root, "lib/lean/compiler-digest.manifest"), encoding="utf-8") as f:
+        manifest = f.read()
+    case("manifest-version-line", manifest.split("\n")[0] == "lean-compiler-digest-manifest 1")
+    listed = [l.split("\t")[2] for l in manifest.split("\n")[3:] if l]
+    case("manifest-lists-install-set", "lib/lean/Init/Prelude.olean.hash" not in listed and
+         "lib/temp/Init/Prelude.c" not in listed and "lib/lean/Init/Prelude.qcontrib" in listed and
+         "lib/lean/compiler-digest" in listed and "lib/lean/compiler-digest.manifest" not in listed, f"{len(listed)}")
+    stamp = before[:40].encode()
+    with open(os.path.join(root, "lib/lean/Lake/Foo.olean"), "rb") as f:
+        case("olean-stamped", f.read()[40:80] == stamp)
+    for lib in ("lib/lean/libleanshared.so", "lib/lean/libleancpp.a"):
+        with open(os.path.join(root, lib), "rb") as f:
+            data = f.read()
+        i = data.find(MARKER)
+        case(f"binary-stamped {lib}", i >= 0 and data[i + len(MARKER):i + len(MARKER) + 40] == stamp)
+    with open(os.path.join(root, "lib/lean/Init/Prelude.qcontrib"), "rb") as f:
+        contrib = f.read()
+    bound = []
+    for part in ("lib/lean/Init/Prelude.olean", "lib/lean/Init/Prelude.ir"):
+        with open(os.path.join(root, part), "rb") as f:
+            bound.append(hashlib.sha256(f.read()).digest() in contrib)
+    case("contrib-rebound-to-stamped-parts", bound == [True, True], str(bound))
+    case("digest-unchanged-by-stamping", digest(root, G1) == before)
+    r = run("check", root)
+    case("check", r.returncode == 0, r.stdout.strip().replace("\n", "; "))
+    case("check-recomputes", f"digest {before}" in r.stdout)
+    r = run("build", root, "--githash", G1)
+    case("build-again", r.returncode == 0 and "stamped 0 files" in r.stdout, r.stdout.strip().replace("\n", "; "))
+
+    # Controls of `check`: one byte of a core `.qcontrib`, of a core `.olean` body, and the manifest's digest line
+    for rel, how in (("lib/lean/Init/Prelude.qcontrib", "qcontrib"), ("lib/lean/Init/Prelude.olean", "olean"),
+                     ("lib/lean/compiler-digest.manifest", "manifest")):
+        root = tree(f"tamper-{how}")
+        run("build", root, "--githash", G1)
+        path = os.path.join(root, rel)
+        with open(path, "rb") as f:
+            data = bytearray(f.read())
+        if how == "manifest":
+            i = data.find(b"digest\t") + len(b"digest\t")
+            data[i:i + 1] = b"0" if data[i:i + 1] != b"0" else b"1"
+        else:
+            data[-1] ^= 1
+        with open(path, "wb") as f:
+            f.write(data)
+        r = run("check", root)
+        case(f"control: check fails on a changed {how}", r.returncode != 0, r.stdout.strip().split("\n")[0])
+
+    # An empty directory is no toolchain: UNKNOWN, not a digest
+    empty = os.path.join(WORK, "empty")
+    os.makedirs(empty, exist_ok=True)
+    r = run("digest", empty, "--githash", G1)
+    case("empty-tree-unknown", r.returncode != 0 and "UNKNOWN" in r.stderr, r.stderr.strip())
+
+    print(f"{failures} of the cases failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

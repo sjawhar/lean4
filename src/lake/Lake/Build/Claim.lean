@@ -638,7 +638,7 @@ public def claimInput (pkg : Package) (inputHash : Hash) (sawDone := false) : Jo
     return .compile none
   let .ok service := ws.lakeConfig.findRemoteCacheService? name
     | return .compile none -- the read through the service records the unknown name
-  let url := service.remoteClaimUrl (remoteCacheScope ws.lakeEnv.leanGithash pkg.cacheScope) inputHash
+  let url := service.remoteClaimUrl (remoteCacheScope ws.lakeEnv.toolchainStamp pkg.cacheScope) inputHash
   -- Claims are only for the service that accepts the cache token (a Cloud Storage bucket)
   unless service.sendsCacheToken url do
     return .compile none

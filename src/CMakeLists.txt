@@ -1162,6 +1162,45 @@ if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
   )
 endif()
 
+# Steps 2 to 5 of the toolchain's identity (`script/usage/compiler-digest.py`, `doc/dev/usage-trace.md` C3): the digest
+# of the built compiler, the stamp of every `.olean` header and binary, the core output bindings, and the manifest. They
+# run after every other target that writes the toolchain's `bin/` or `lib/`, as the digest covers those files and the
+# stamp changes them. Off Linux the toolchain keeps its githash stamp when no Python is found.
+if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
+  if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+    find_program(LEAN_PYTHON3 NAMES python3 REQUIRED)
+  else()
+    find_program(LEAN_PYTHON3 NAMES python3)
+  endif()
+  if(LEAN_PYTHON3)
+    if(CMAKE_CROSSCOMPILING)
+      set(COMPILER_DIGEST_RUN_LEAN "")
+    else()
+      set(COMPILER_DIGEST_RUN_LEAN "--run-lean")
+    endif()
+    add_custom_target(
+      compiler_digest
+      ALL
+      COMMAND
+        "${LEAN_PYTHON3}" "${LEAN_SOURCE_DIR}/../script/usage/compiler-digest.py" build "${CMAKE_BINARY_DIR}"
+        --githash "${GIT_SHA1}" ${COMPILER_DIGEST_RUN_LEAN}
+      VERBATIM
+    )
+    foreach(
+      T
+      make_stdlib lean leanshared Init_shared lake_shared lake leanchecker leanir leanexport leanc leancpp leanrt
+      copy-cadical copy-cadical-lib copy-leantar lean-headers
+    )
+      if(TARGET ${T})
+        get_target_property(_imported ${T} IMPORTED)
+        if(NOT _imported)
+          add_dependencies(compiler_digest ${T})
+        endif()
+      endif()
+    endforeach()
+  endif()
+endif()
+
 file(COPY ${LEAN_SOURCE_DIR}/bin/leanmake DESTINATION ${CMAKE_BINARY_DIR}/bin)
 
 install(DIRECTORY "${CMAKE_BINARY_DIR}/bin/" USE_SOURCE_PERMISSIONS DESTINATION bin)
@@ -1199,6 +1238,7 @@ install(
   PATTERN "*.filelist" EXCLUDE
   PATTERN "*.usage" EXCLUDE
   PATTERN "*.usekey" EXCLUDE
+  PATTERN "compiler-digest.verified" EXCLUDE
 )
 
 # symlink source into expected installation location for go-to-definition, if file system allows it

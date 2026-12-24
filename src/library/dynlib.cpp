@@ -9,6 +9,7 @@ Author: Leonardo de Moura, Mac Malone
 #include "runtime/object.h"
 #include "runtime/sstream.h"
 #include "runtime/exception.h"
+#include "runtime/runtime_digest.h"
 #include "library/dynlib.h"
 
 #ifdef LEAN_WINDOWS
@@ -98,6 +99,8 @@ extern "C" LEAN_EXPORT obj_res lean_dynlib_load(b_obj_arg path) {
         return io_result_mk_error((sstream()
             << "error loading library, " << dlerror()).str());
     }
+    // Binds each object the loader mapped for it, the library and what it pulled in, by its bytes
+    lean_runtime_after_load();
     return io_result_mk_ok(wrap_dynlib(h));
 #endif
 }

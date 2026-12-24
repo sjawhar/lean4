@@ -39,6 +39,7 @@ Author: Leonardo de Moura
 #include "library/print.h"
 #include "initialize/init.h"
 #include "library/ir_interpreter.h"
+#include "runtime/runtime_digest.h"
 #ifdef _MSC_VER
 #include <io.h>
 #define STDOUT_FILENO 1
@@ -197,9 +198,16 @@ static struct option g_long_options[] = {
     {"incr-save",    required_argument, 0, 'Y'},
     {"incr-load",    required_argument, 0, 'Z'},
     {"incr-header-save", required_argument, 0, 'H'},
+    {"compiler-digest", no_argument,    0, 'F'},
+    {"verify-toolchain", no_argument,   0, 'Q'},
+    {"runtime-digest", no_argument,     0, 'G'},
     {"usekey",       required_argument, 0, 'k'},
     {"usage-compact", required_argument, 0, 'y'},
     {"usekey-views", required_argument, 0, 'w'},
+    {"qtrace",       required_argument, 0, 'm'},
+    {"qcontrib",     required_argument, 0, 'n'},
+    {"qtimes",       required_argument, 0, 'z'},
+    {"qtrace-identity", required_argument, 0, 'A'},
 #ifdef LEAN_DEBUG
     {"debug",        required_argument, 0, 'B'},
 #endif
@@ -320,6 +328,8 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
     // The usage recorders' heap: reserved here, in the `lean` executable alone, with recording on or off alike, so that a
     // compile's heap gets the same address space either way (`runtime/mimalloc.cpp`)
     lean_usage_heap_init();
+    // Before any plugin loads (option processing loads them): what runs the compile from outside the toolchain
+    lean_runtime_digest_startup();
 
     try {
         // Remark: This currently runs under `IO.initializing = true`.

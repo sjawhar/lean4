@@ -316,7 +316,7 @@ builtin_initialize registerBuiltinAttribute {
 /-- Elaborate `register_try?_tactic` command -/
 @[builtin_command_elab registerTryTactic]
 def elabRegisterTryTactic : Command.CommandElab := fun stx => do
-  if `Lean.Elab.Tactic.Try ∉ (← getEnv).header.moduleNames then
+  if ((← getEnv).getModuleIdx? `Lean.Elab.Tactic.Try).isNone then
     logWarning "Add `import Lean.Elab.Tactic.Try` before using the `register_try?_tactic` command."
     return
   -- stx[0]: optional docComment, stx[1]: "register_try?_tactic",

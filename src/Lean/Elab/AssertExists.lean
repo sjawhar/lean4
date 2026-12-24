@@ -85,8 +85,7 @@ Lean.Init,
 ```
 if `env` is an `Environment` and `idx` is the module index of `Lean.Init`. -/
 def importPathMessage (env : Environment) (idx : ModuleIdx) : MessageData :=
-  let modNames := env.header.moduleNames
-  let msg := (env.importPath modNames[idx]!).foldl (init := m!"{modNames[idx]!},")
+  let msg := (env.importPath idx.module).foldl (init := m!"{idx.module},")
     (· ++ m!"\n  which is imported by {·},")
   msg ++ m!"\n  which is imported by this file."
 
@@ -185,13 +184,12 @@ def elabCheckAssertions : CommandElab := fun stx => do
   let env ← getEnv
   let entries := getSortedAssertExists env
   if entries.isEmpty && tk.isNone then logInfo "No assertions made." else
-  let allMods := env.allImportedModuleNames
   let mut msgs : Array MessageData := #[m!""]
   let mut outcome := m!""
   let mut allExist? := true
   for d in entries do
     let type := if d.isDecl then "declaration" else "module"
-    let cond := if d.isDecl then env.contains d.givenName else allMods.contains d.givenName
+    let cond := if d.isDecl then env.contains d.givenName else (env.getModuleIdx? d.givenName).isSome
     outcome := if cond then m!"{checkEmoji}" else m!"{crossEmoji}"
     allExist? := allExist? && cond
     if tk.isNone || !cond then

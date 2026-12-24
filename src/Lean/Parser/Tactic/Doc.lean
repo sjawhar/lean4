@@ -321,10 +321,7 @@ builtin_initialize
         if !(isTactic (← getEnv) decl) then
           throwErrorAt stx m!"`{.ofConstName decl}` is not a tactic"
         if let some idx := (← getEnv).getModuleIdxFor? decl then
-          if let some mod := (← getEnv).allImportedModuleNames[idx]? then
-            throwErrorAt stx m!"`{.ofConstName decl}` is defined in `{mod}`, but custom names can only be added in the tactic's defining module."
-          else
-            throwErrorAt stx m!"`{.ofConstName decl}` is defined in an imported module, but custom names can only be added in the tactic's defining module."
+          throwErrorAt stx m!"`{.ofConstName decl}` is defined in `{idx.module}`, but custom names can only be added in the tactic's defining module."
 
       if let some tgt' := alternativeOfTactic (← getEnv) decl then
         throwErrorAt stx "`{.ofConstName decl}` is an alternative form of `{.ofConstName tgt'}`"

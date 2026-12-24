@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The usage cutoff for `module` files (LINUX-2693 follow-up, the design's T1-T23), selected by usageCutoffModules
-# rather than all_cases. Every fixture is a `module` file unless its case says otherwise. Each case's state-1 build
-# with the cutoff on is compared with a fresh cutoff-off build and with a clean cutoff-on build (`run_case`); its
-# `_c_check` asserts which modules compiled and which the cutoff kept, and its `_xfail_check`, if any, the one of those
-# its named expected failure (`_xfail`) fails.
+# Usage decisions for `module` files (LINUX-2693 follow-up, the design's T1-T23), selected by usageCutoffModules
+# rather than all_cases. Every fixture is a `module` file unless its case says otherwise. Each case's state-1 build in
+# the cut tree is compared with a fresh build and with a clean build (`run_case`); its `_c_check` asserts which
+# modules compiled and which the decision kept, and its `_xfail_check`, if any, the one of those its named expected
+# failure (`_xfail`) fails.
 
 # md_package ROOTIMPORTS...: a library `T` whose root module publicly imports ROOTIMPORTS (default T.N)
 md_package() {
@@ -11,23 +11,25 @@ md_package() {
   mkdir_t
   { printf 'module\n'; for m in "${@:-T.N}"; do printf 'public import %s\n' "$m"; done; } > T.lean
 }
-# md_log STATE: the build log of state STATE (0 or 1) of the case whose cutoff tree is the current directory
+# md_log STATE: the build log of state STATE (0 or 1) of the case whose cut tree is the current directory
 md_log() { printf '../%s.%s.log\n' "${PWD##*/}" "$1"; }
+# md_dec STATE: the decision records (DECISION.json lines) of that build
+md_dec() { printf '../%s.%s.dec.jsonl\n' "${PWD##*/}" "$1"; }
 # md_built MOD: state 1 compiled T.MOD (its elaboration) and did not keep it
 md_built() {
   grep -qE "Built T\\.$1( |\$)" "$(md_log 1)" &&
     ! grep -qE "(Replayed|Reused|Restored|Unpacked) T\\.$1( |\$)" "$(md_log 1)"
 }
-# md_kept MOD: state 1 kept T.MOD (the usage cutoff skipped its compile)
+# md_kept MOD: state 1 kept T.MOD (the decision kept an entry instead of compiling it)
 md_kept() {
   local status=Replayed
   if [[ ${PWD##*/} = *_cache ]]; then status='(Replayed|Reused|Restored|Unpacked)'; fi
   grep -qE "$status T\\.$1( |\$)" "$(md_log 1)" && ! grep -qE "(Building|Built) T\\.$1( |\$)" "$(md_log 1)"
 }
-# md_undecided MOD: state 1 neither compiled T.MOD nor asked the usage cutoff about it (its trace did not change)
+# md_undecided MOD: state 1 neither compiled T.MOD nor decided on it (its trace did not change)
 md_undecided() {
   ! grep -qE "(Building|Built) T\\.$1( |\$)" "$(md_log 1)" &&
-    ! grep -qE "usage cutoff: decision T\\.$1:" "$(md_log 1)"
+    ! usage_decision "$(md_dec 1)" "T.$1" verdict > /dev/null
 }
 # md_failed MOD: state 1 reported an error in T/MOD.lean and did not keep T.MOD
 md_failed() {
@@ -40,10 +42,10 @@ md_save_olean() {
 }
 # md_same_olean MOD: T.MOD's `.olean` has the bytes it had after state 0
 md_same_olean() { cmp ".lake/build/lib/lean/T/$1.olean" "../${PWD##*/}.$1.olean0"; }
-# md_usage MOD: the `.usage` of T.MOD's last compile (its pack's `u` part)
-md_usage() { usepack_part ".lake/build/lib/lean/T/$1.usepack" u; }
-# md_decision MOD: the cutoff's decision on T.MOD in state 1, printed whether or not the case passes
-md_decision() { grep -F "usage cutoff: decision T.$1: " "$(md_log 1)" || echo "no decision on T.$1"; }
+# md_qtrace MOD: the `.qtrace` of T.MOD's last compile or keep, one line per flag and question (`qtrace_dump`)
+md_qtrace() { qtrace_dump ".lake/build/lib/lean/T/$1.qtrace"; }
+# md_decision MOD: the decision on T.MOD in state 1, printed whether or not the case passes
+md_decision() { usage_decision_show "$(md_dec 1)" "T.$1"; }
 
 ## T1, T2: a statement edit in M that the importers do not read
 
@@ -158,15 +160,10 @@ md_t7_ctl_s0() { md_t7_importall_s0; }
 md_t7_ctl_s1() { md_t7_m 3 'Eq.refl 1'; }
 md_t7_ctl_c_check() { md_built M && { md_kept N || { md_refusal N; false; }; }; }
 
-# md_refusal MOD: what in T.MOD's `.usage` can refuse a keep (`noskip`, `foundAll`, unvouched rows), to show a failed keep
+# md_refusal MOD: why T.MOD was not kept: its decision and its trace's flags, to show a failed keep
 md_refusal() {
-  md_usage "$1" | python3 -c '
-import json, sys
-u = json.load(sys.stdin)
-unv = "f" * 32
-rows = [k for k, v in u.items() if isinstance(v, list) and unv in json.dumps(v)]
-print("usage of", sys.argv[1], "noskip", u.get("noskip"), "foundAll", u.get("foundAll"), "rows with unvouched digests", rows)
-' "$1" || true
+  md_decision "$1"
+  md_qtrace "$1" | grep '^flag ' || true
 }
 
 ## T8: `meta import`
@@ -316,7 +313,7 @@ md_t15_expose_s1() {
 md_t15_expose_c_check() {
   local now=../${PWD##*/}.probe1
   # which check compiled N2 (the exported-view reads of an `import all` reader, or another)
-  grep -F 'usage cutoff: decision T.N2: ' "$(md_log 1)" || true
+  md_decision N2
   "$LAKE" env lean ProbeE.lean > "$now" 2>&1 || return 1
   md_failed N && md_failed N2 &&
     # E changes, P does not
@@ -328,10 +325,9 @@ md_t15_expose_c_check() {
 ## T18: read-elision across views
 
 # N loads L with `import all` and K (which reaches L's `x` through its exposed `k`) publicly; N reads `x` by name in
-# the private view (`#print x`). The read must stay whole in N's `.usage`, whatever path of K's exported digests
-# reaches `x`, and an edit to `x`'s private body compiles N. The elision rule, which never elides a by-name read of a
-# `module` file, is the check of this case (control `elide-across-views`). The definitions are `noncomputable`, so the
-# IR pins cannot fire (T9).
+# the private view (`#print x`). N's trace must ask a `const` question of `x`, whatever path of K's exported digests
+# reaches `x`, and an edit to `x`'s private body compiles N. The definitions are `noncomputable`, so no IR of theirs
+# exists (T9).
 md_t18_elision_s0() {
   md_package T.N; md_t10_l 1
   printf 'module\npublic import T.L\n@[expose] public noncomputable def k : Nat := x\n' > T/K.lean
@@ -340,12 +336,7 @@ md_t18_elision_s0() {
 md_t18_elision_s1() { md_t10_l 2; }
 md_t18_elision_c_check() {
   md_decision N
-  md_built N && md_usage N | python3 -c '
-import json, sys
-u = json.load(sys.stdin)
-rows = u.get("found", []) + u.get("foundE", [])
-ok = any(r[0] == ["T", "L"] and r[1] == ["x"] for r in rows)
-sys.exit(0 if ok else 1)'
+  md_built N && md_qtrace N | grep -qE '^question [0-9]+: const x '
 }
 
 ## T19: server mode records are refused
@@ -358,7 +349,11 @@ md_t19_server_s0() {
   printf 'module\npublic import T.M\npublic def n : Nat := m\n' > T/N.lean
 }
 md_t19_server_s1() { printf 'module\npublic def m : Nat := 0\npublic theorem z : 1 = 1 := rfl\n' > T/M.lean; }
-md_t19_server_c_check() { md_built N && md_usage N | grep -qF '"noskip":true'; }
+md_t19_server_c_check() {
+  md_decision N
+  md_built N && md_qtrace N | grep -qE '^flag serverImports(:|$)' &&
+    usage_compiled "$(md_dec 1)" T.N uncacheable:serverImports
+}
 
 ## T20: `leanir` keeps its complete trace: a kept elaboration does not keep IR and C
 
@@ -745,7 +740,7 @@ md_t45b_kind_to_module_s0() {
 md_t45b_kind_to_module_s1() { printf 'module\nprelude\n' > T/M.lean; }
 md_t45b_kind_to_module_c_check() { md_decision N; md_built N; }
 
-## T46, T47: `import all` and the seal (`Module.sealBreach?`)
+## T46, T47: `import all` and the seal (rule `seal-breach`)
 
 # T46: N `import all`s `Init.Data.String.Defs` (a toolchain module, as Batteries does for proofs), which holds no sealed
 # data, and T.M, whose unread theorem changes: N is kept, as in T7's control.
@@ -758,20 +753,21 @@ md_t46_string_defs_s1() { md_t46_m 'Eq.refl 1'; }
 md_t46_string_defs_c_check() { md_decision N; md_kept N; }
 # T47: N `import all`s T.W, which `import all`s Lean.Environment; N's own header does not name a sealed module, but the
 # `import all` chain gives N W's and Lean.Environment's private names. The same unread edit to T.M compiles N, with the
-# seal's reason. T47b: N imports such a W only publicly (part 2 of the seal, in module form): N compiles too.
+# seal's rule. T47b: N imports such a W only publicly (part 2 of the seal: a module of N's closure `import all`s a
+# module with sealed internals): N compiles with it too.
 md_t47_w() { printf 'module\npublic import Lean\nimport all Lean.Environment\npublic def w : Nat := 0\n' > T/W.lean; }
 md_t47_chain_s0() {
   md_package T.N; md_t46_m rfl; md_t47_w
   printf 'module\nimport all T.W\nimport all T.M\npublic def nx : Nat := x + w\n' > T/N.lean
 }
 md_t47_chain_s1() { md_t46_m 'Eq.refl 1'; }
-md_t47_chain_c_check() { md_decision N; md_built N && grep -qF 'can read imported data past the seal' "$(md_log 1)"; }
+md_t47_chain_c_check() { md_decision N; md_built N && usage_compiled "$(md_dec 1)" T.N seal-breach; }
 md_t47b_public_s0() {
   md_package T.N; md_t46_m rfl; md_t47_w
   printf 'module\npublic import T.W\nimport all T.M\npublic def nx : Nat := x + w\n' > T/N.lean
 }
 md_t47b_public_s1() { md_t46_m 'Eq.refl 1'; }
-md_t47b_public_c_check() { md_decision N; md_built N; }
+md_t47b_public_c_check() { md_decision N; md_built N && usage_compiled "$(md_dec 1)" T.N seal-breach; }
 
 ## T48, T48b: a private name of an `import all` module that resolution finds or misses (`Environment.moduleDeclares`)
 
@@ -793,17 +789,17 @@ md_t48b_present_s0() { md_package T.N; md_t48_m 'noncomputable def Foo.x : Nat :
 md_t48b_present_s1() { md_t48_m ''; }
 md_t48b_present_c_check() { md_decision N; md_failed N; }
 
-## T49: a module whose compile read imported data past the seal through no `import all` (round 2's record,
-## `sealedReads`, for `module` files)
+## T49: a module whose compile read imported data past the seal through no `import all` (the trace flag `sealed`, for
+## `module` files)
 
 # R binds an `@[extern]` declaration of its own to the toolchain's raw, unrecorded lookup of an imported constant
 # (`lean_imported_consts_find_entry_cached_raw`, a member of `Lean.sealedDataSymbols`); its header has no `import all`,
-# so the seal walk (`Module.sealBreach?`) finds nothing, and only the record names the reader: R's `.usage` lists
-# `extern.lean_imported_consts_find_entry_cached_raw` in `sealedReads`, and is complete. M's names are at the root, so
-# that the edit, which adds `m2`, changes no namespace R or N reads. T49: N imports R publicly and T.M, whose edit N does
-# not read: R compiles for its own record, and N for R's (a module of its closure whose record names a reader). T49's
-# control: R instead prints whether M declares `m2` through the recording readers, in an `#eval`: R compiles (its
-# recorded read changed), and N is kept.
+# so no closure module is a seal breach, and only R's own records name the reader: R's trace has the flag `sealed`,
+# naming `lean_imported_consts_find_entry_cached_raw`. M's names are at the root, so that the edit, which adds `m2`,
+# changes no namespace R or N reads. T49: N imports R publicly and T.M, whose edit N does not read: R compiles for its
+# own flag (`uncacheable:sealed`), and N for R's (`sealed-closure`, a module of its closure whose contribution record
+# says `sealedRead`). T49's control: R instead prints whether M declares `m2` through the recording readers, in an
+# `#eval`: R compiles (its recorded read changed), and N is kept.
 md_t49_m() { printf 'module\npublic theorem m1 : True := trivial\n%b' "$1" > T/M.lean; }
 # md_t49_r IMPORT FACT: R, which imports IMPORT for its `#eval` and prints FACT, whether M declares `m2`
 md_t49_r() {
@@ -825,13 +821,11 @@ md_t49_sealed_s0() {
 md_t49_sealed_s1() { md_t49_m 'public theorem m2 : True := trivial\n'; }
 md_t49_sealed_c_check() {
   md_decision R; md_decision N
-  local u
-  u=$(md_usage R) &&
-    printf '%s' "$u" | grep -qF '"sealedReads":[["extern","lean_imported_consts_find_entry_cached_raw"]]' &&
-    printf '%s' "$u" | grep -qF '"sealedReadsComplete":true' &&
+  md_qtrace R | grep -qE '^flag sealed(:|$)' && md_qtrace R | grep -q '^sealed reader .*lean_imported_consts_find_entry_cached_raw' &&
     md_built R && md_built N &&
-    grep -qF 'usage cutoff: decision T.R: compile: its compile read imported data past the seal (extern.lean_imported_consts_find_entry_cached_raw)' "$(md_log 1)" &&
-    grep -qF 'usage cutoff: decision T.N: compile: T.R, of its closure, read imported data past the seal (extern.lean_imported_consts_find_entry_cached_raw)' "$(md_log 1)"
+    usage_compiled "$(md_dec 1)" T.R uncacheable:sealed &&
+    usage_compiled "$(md_dec 1)" T.N sealed-closure &&
+    [ "$(usage_decision "$(md_dec 1)" T.N provider)" = T.R ]
 }
 md_t49_ctl_s0() {
   md_package T.N; md_t49_m ''

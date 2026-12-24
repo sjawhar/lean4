@@ -32,7 +32,7 @@ Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
 #include "library/constants.h"
 #include "library/time_task.h"
 #include "library/util.h"
-#include "githash.h"
+#include "library/toolchain_digest.h"
 
 #ifdef LEAN_WINDOWS
 #include <windows.h>
@@ -127,7 +127,8 @@ struct olean_header {
     // Not necessarily null-terminated.
     char lean_version[33];
     // 81b008650766442a0dfa9faa796e4588c9d7d3a1
-    // 40 bytes: build githash, padded with `\0` to the right
+    // 40 bytes: the stamp (`get_olean_stamp`): the first 40 hex digits of the toolchain's `compilerDigest`, or the
+    // build githash in a toolchain that is not stamped yet, padded with `\0` to the right
     char githash[40];
     // address at which the beginning of the file (including header) is attempted to be mmapped
     size_t base_addr;
@@ -343,7 +344,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
             header.version = 2;
             header.base_addr = reinterpret_cast<size_t>(compactor.base_addr()) + file_offset;
             set_lean_version(header);
-            strncpy(header.githash, LEAN_GITHASH, sizeof(header.githash));
+            get_olean_stamp(header.githash);
             out.write(reinterpret_cast<char *>(&header), sizeof(header));
 
             compactor(odata);
@@ -364,7 +365,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
             header.version = 3;
             header.base_addr = reinterpret_cast<size_t>(compactor.base_addr()) + file_offset;
             set_lean_version(header);
-            strncpy(header.githash, LEAN_GITHASH, sizeof(header.githash));
+            get_olean_stamp(header.githash);
             out.write(reinterpret_cast<char *>(&header), sizeof(header));
 
             // `data_size`: reserve its slot now so the data lands at the right buffer offset (and
@@ -529,11 +530,14 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
             || memcmp(header.marker, default_header.marker, sizeof(header.marker)) != 0) {
             return io_result_mk_error((sstream() << "failed to read file '" << olean_fn << "', invalid header").str());
         }
-        if ((header.version != 2 && header.version != 3) || header.flags != default_header.flags
 #ifdef LEAN_CHECK_OLEAN_VERSION
-            || strncmp(header.githash, LEAN_GITHASH, sizeof(header.githash)) != 0
+        char stamp[olean_stamp_len];
+        get_olean_stamp(stamp);
+        bool stamp_ok = strncmp(header.githash, stamp, sizeof(header.githash)) == 0;
+#else
+        bool stamp_ok = true;
 #endif
-        ) {
+        if ((header.version != 2 && header.version != 3) || header.flags != default_header.flags || !stamp_ok) {
             return io_result_mk_error((sstream() << "failed to read file '" << olean_fn << "', incompatible header").str());
         }
         size_t version_len = strnlen(header.lean_version, sizeof(header.lean_version));

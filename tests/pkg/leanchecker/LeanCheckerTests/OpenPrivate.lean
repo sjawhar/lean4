@@ -24,13 +24,11 @@ def Meta.collectPrivateIn [Monad m] [MonadEnv m] [MonadError m]
 
 /-- Get the module index given a module name. -/
 def Environment.moduleIdxForModule? (env : Environment) (mod : Name) : Option ModuleIdx :=
-  env.allImportedModuleNames.idxOf? mod
-
-instance : DecidableEq ModuleIdx := instDecidableEqNat
+  env.getModuleIdx? mod
 
 /-- Get the list of declarations in a module (referenced by index). -/
 def Environment.declsInModuleIdx (env : Environment) (idx : ModuleIdx) : List Name :=
-  env.header.moduleData[idx]?.map (·.constNames.toList) |>.getD []
+  env.header.moduleData[idx.toNat]?.map (·.constNames.toList) |>.getD []
 
 /-- Add info to the info tree corresponding to a module name. -/
 def Elab.addModuleInfo [Monad m] [MonadInfoTree m] (stx : Ident) : m Unit := do

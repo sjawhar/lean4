@@ -25,6 +25,8 @@ The cases:
                      its temporary file
   system-<query>     each of libuv's queries of the machine's state (`Std.Internal.UV.System`, `Std.Net`, DNS): a
                      `system` entry that names the query
+  tcp-<op>, udp-<op> each operation on a TCP or UDP socket (`Std.Internal.UV.TCP.Socket`, `UDP.Socket`): a `tcp` or
+                     `udp` entry that names the function, whether or not the operation succeeds
   apppath, exepath   `IO.appPath` and `Std.Internal.UV.System.exePath`: an `exists` of the program, `bin/lean`
   digest-stamped     `Lean.ModuleUsage.fileDigestStamped`, which returns the file's stamp: a `stamp` of the file
   read-stamped       `Lean.ModuleUsage.readFileStamped`: the same
@@ -161,6 +163,30 @@ SYSTEM = [
 for query, imp, call in SYSTEM:
     CASES.append((f"system-{query.rsplit('.', 1)[1]}", imp, f'try discard <| {call} catch _ => pure ()', None,
                   (lambda q: lambda r, d: entries(r, "system", q, dev=False))(query)))
+# Operations on sockets, each a `tcp` or `udp` entry named by the function; a fresh socket each, so that most fail
+ADDR = "(.v4 {addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0})"
+TCP, UDP = "(← Std.Internal.UV.TCP.Socket.new)", "(← Std.Internal.UV.UDP.Socket.new)"
+NET = [
+    ("tcp", "connect", f"{TCP}.connect {ADDR}"),
+    ("tcp", "send", f"{TCP}.send #[ByteArray.empty]"),
+    ("tcp", "recv?", f"{TCP}.recv? 1"),
+    ("tcp", "waitReadable", f"{TCP}.waitReadable"),
+    ("tcp", "bind", f"{TCP}.bind {ADDR}"),
+    ("tcp", "listen", f"{TCP}.listen 1"),
+    ("tcp", "accept", f"{TCP}.accept"),
+    ("tcp", "tryAccept", f"{TCP}.tryAccept"),
+    ("tcp", "waitAcceptable", f"{TCP}.waitAcceptable"),
+    ("udp", "bind", f"{UDP}.bind {ADDR}"),
+    ("udp", "connect", f"{UDP}.connect {ADDR}"),
+    ("udp", "send", f"{UDP}.send #[ByteArray.empty] (some {ADDR})"),
+    ("udp", "recv", f"{UDP}.recv 1"),
+    ("udp", "waitReadable", f"{UDP}.waitReadable"),
+]
+for op, fn, call in NET:
+    CASES.append((f"{op}-{fn.rstrip('?')}", f"import Std.Internal.UV.{op.upper()}",
+                  f'try discard <| {call} catch _ => pure ()', None,
+                  (lambda o, q: lambda r, d: entries(r, o, q, dev=False, state="call"))(
+                      op, f"Std.Internal.UV.{op.upper()}.Socket.{fn}")))
 
 
 def record(d, imports, call):
