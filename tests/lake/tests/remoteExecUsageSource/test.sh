@@ -97,19 +97,7 @@ compare_fresh_b() {
   copy_source_reference "$tree" "$reference"
   LAKE_CACHE_DIR="$reference.cache" FAKE_CAS="$reference.cas" remote_build "$label-reference" "$reference" T.B:elabArts
   test_cmd cmp "$tree/$OUT/B.olean" "$reference/$OUT/B.olean"
-  test_cmd "$PYTHON" - "$(usage_store)" "$reference/$OUT/B.olean" <<'PY'
-import hashlib, json, os, sys
-store, olean = sys.argv[1:]
-want = hashlib.sha256(open(olean, 'rb').read()).hexdigest()
-idx = os.path.join(store, 'idx')
-for listing in (os.listdir(idx) if os.path.isdir(idx) else []):
-    if '.tmp.' in listing:
-        continue
-    for name in json.load(open(os.path.join(idx, listing))):
-        e = json.load(open(os.path.join(store, 'cas', name)))
-        assert e['module'] != 'T.B' or e['outputs']['olean'] == want, ('an entry of T.B binds another .olean', name, e)
-print('every entry of T.B binds the fresh compile of its first source')
-PY
+  entries_bind_olean T.B "$reference/$OUT/B.olean"
 }
 
 # The fake compiles the replacement it reads by path. The raced compile gets no usage store entry, and the race leaves
