@@ -1415,7 +1415,7 @@ enum attributed_kind : uint8_t {
     read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
     read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
     read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
-    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules
+    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules, read_tree_keyed
 };
 
 void note_attributed(uint8_t kind, object * a, object * b) {
@@ -2746,18 +2746,25 @@ extern "C" LEAN_EXPORT uint8 lean_usage_tree_complete() {
 /* The rest of what a reader observes of an indexed extension it reads by key: the extensions it read so
 (`Lean.noteTreeKeyed`), the hashes of the names it asked an index about (`Lean.noteTreeName`), of the grind symbols it
 found (`Lean.noteTreeSymbol`): each in a set of its own, so no
-namespace or extension name can be mistaken for one of them. */
+namespace or extension name can be mistaken for one of them. A read by key is also an attributed read
+(`read_tree_keyed`), and a running simp set's accessor's whole read of an extension (`Lean.noteTreeWhole`) a
+`(command, tag)` row (`lean_usage_tree_whole_reads`): the question trace's writer asks their questions per command. */
 static resolved_set * g_tree_keyed = new resolved_set();
 static std::unordered_set<uint64_t> * g_tree_names = new std::unordered_set<uint64_t>();
 static std::unordered_set<uint64_t> * g_tree_symbols = new std::unordered_set<uint64_t>();
-// the tags of the extensions a running simp set's accessor read whole (`Lean.noteTreeWhole`, LINUX-4034's seal)
-static std::unordered_set<uint64_t> * g_tree_whole = new std::unordered_set<uint64_t>();
+struct tree_whole_read { uint64_t cmd; uint64_t tag; };
+static std::vector<tree_whole_read> * g_tree_whole_reads = new std::vector<tree_whole_read>();
 namespace {
 struct tree_seen_names {
-    resolved_set keyed;
-    std::unordered_set<uint64_t> names, symbols, whole;
+    std::unordered_set<uint64_t> names, symbols;
 };
 MK_THREAD_LOCAL_GET_DEF(tree_seen_names, get_tree_seen_names);
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_tree_keyed_cmd);
+struct tag_set {
+    std::unordered_set<uint64_t> tags;
+    void clear() { tags.clear(); }
+};
+MK_THREAD_LOCAL_GET_DEF(per_command<tag_set>, get_seen_tree_whole_cmd);
 void tree_note_hash(std::unordered_set<uint64_t> & seen, std::unordered_set<uint64_t> & all, uint64_t h) {
     if (!seen.insert(h).second) return;
     lock_guard<mutex> lock(g_reads_mutex);
@@ -2772,7 +2779,7 @@ object * tree_hash_array(std::unordered_set<uint64_t> const & hs) {
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_keyed(b_obj_arg ext, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_single(get_tree_seen_names().keyed, *g_tree_keyed, ext);
+        note_single(read_tree_keyed, get_seen_tree_keyed_cmd().get(), *g_tree_keyed, ext);
         compile_heap_keep(x);
     }
     return x;
@@ -2793,10 +2800,26 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_symbol(uint64_t h, obj_arg x
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_tree_whole(uint64_t tag, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        tree_note_hash(get_tree_seen_names().whole, *g_tree_whole, tag);
+        if (get_seen_tree_whole_cmd().get().tags.insert(tag).second) {
+            lock_guard<mutex> lock(g_reads_mutex);
+            g_tree_whole_reads->push_back({g_usage_command, tag});
+        }
         compile_heap_keep(x);
     }
     return x;
+}
+/* `Lean.usageTreeWholeReads`: each `(command, tag)` row of `lean_usage_note_tree_whole`, in the order recorded. */
+extern "C" LEAN_EXPORT obj_res lean_usage_tree_whole_reads() {
+    lock_guard<mutex> lock(g_reads_mutex);
+    size_t n = g_tree_whole_reads->size();
+    object * r = lean_alloc_array(n, n);
+    for (size_t i = 0; i < n; ++i) {
+        object * row = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(row, 0, lean_box_uint64((*g_tree_whole_reads)[i].cmd));
+        lean_ctor_set(row, 1, lean_box_uint64((*g_tree_whole_reads)[i].tag));
+        lean_array_set_core(r, i, row);
+    }
+    return r;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_keyed() {
     lock_guard<mutex> lock(g_reads_mutex);
@@ -2804,7 +2827,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_keyed() {
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_tree_names(uint8 symbols) {
     lock_guard<mutex> lock(g_reads_mutex);
-    return tree_hash_array(symbols == 2 ? *g_tree_whole : symbols ? *g_tree_symbols : *g_tree_names);
+    return tree_hash_array(symbols ? *g_tree_symbols : *g_tree_names);
 }
 
 /* The removal controls of the index keys (LINUX-4034, tests/lake/tests/usageCutoffRemovalControls), test switches read

@@ -242,8 +242,13 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
       let keyClass? ← indexKeyClass? type className
+      -- usage precision: exact
       -- usage selector: loaded
-      let env := noteTreeKeyed instanceExtension.ext.name (noteUsageInstance className (← getEnv))
+      let env := noteUsageInstance className (← getEnv)
+      -- usage precision: coarsePending(index, S5a)
+      -- usage selector: loaded
+      let env := noteTreeKeyed instanceExtension.ext.name env
+      -- usage precision: exact
       -- usage selector: loaded
       let env := if let some c := keyClass? then noteUsageInstance c env else env
       let instances := instanceExtension.getStateRaw (genRecorded := true) env
@@ -293,7 +298,14 @@ def _root_.Lean.Meta.getGlobalInstancesByKey (type : Expr) : MetaM (Array Instan
   forallTelescopeReducing type fun _ type => do
     let some className ← isClass? type | throwError "type class instance expected{indentExpr type}"
     let keyClass? ← indexKeyClass? type className
-    let env := noteTreeKeyed instanceExtension.ext.name (noteUsageInstance className (← getEnv))
+    -- usage precision: exact
+    -- usage selector: loaded
+    let env := noteUsageInstance className (← getEnv)
+    -- usage precision: coarsePending(index, S5a)
+    -- usage selector: loaded
+    let env := noteTreeKeyed instanceExtension.ext.name env
+    -- usage precision: exact
+    -- usage selector: loaded
     let env := if let some c := keyClass? then noteUsageInstance c env else env
     let tree := if readRecordOffTest 4 then 0 else usageTreeId (usageTreeTag instanceExtension.ext.name) 0
     let index := (instanceExtension.getStateRaw (genRecorded := true) env).discrTree

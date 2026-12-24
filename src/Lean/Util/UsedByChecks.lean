@@ -545,10 +545,12 @@ def noteTreeReturnedId {α : Type u} (tree : UInt64) (h : UInt64) (x : α) : α 
 @[never_extract, extern "lean_usage_note_tree_keyed"]
 def noteTreeKeyedNative {α : Type u} (ext : @& Name) (x : α) : α := x
 
-/-- Records that the state of indexed extension `ext` was read by key: the reader's queries, names and symbols stand
-for it, unless the module also read the state whole. Only toolchain code that never lists a tree or hands the state on
-to other code reads by key (`SimpExtension.getTheoremsByKey` and its siblings), so the queries are all it observes.
-This and the recorders below are called, not inlined, as `noteTreeKey`: the caller's code keeps its cell reuse. -/
+/-- Records that the state of indexed extension `ext` was read by key, attributed to the reading command (read kind 24,
+`AttributedRead`): the question trace's writer asks the extension's `whole` question for it until S5a asks `index`
+questions of the reader's recorded queries, names and symbols (`ModuleUsage.treeKeyedQuestions`). Only toolchain code
+that never lists a tree or hands the state on to other code reads by key (`SimpExtension.getTheoremsByKey` and its
+siblings), so the queries are all it observes. This and the recorders below are called, not inlined, as `noteTreeKey`:
+the caller's code keeps its cell reuse. -/
 @[noinline, never_extract]
 def noteTreeKeyed {α : Type u} (ext : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteTreeKeyedNative ext x
@@ -595,6 +597,8 @@ when it declines. A simproc reads the running simp set only through its recorded
 run records nothing else. One call, not inlined, so the simp loop that tries simprocs keeps its code. -/
 @[noinline, never_extract]
 def noteSimprocTried {α : Type u} (decl : @& Name) (x : α) : α :=
+  -- usage precision: exact
+  -- usage selector: publicConst, privateConst, provider
   noteFound decl x
 
 @[extern "lean_usage_found_names"]
@@ -639,8 +643,7 @@ private def usageTreeQueriesNative : BaseIO (Array (Array UInt64)) := pure #[]
   if Internal.isStage0 () then pure #[] else usageTreeQueriesNative
 @[extern "lean_usage_tree_complete"]
 private def usageTreeCompleteNative : BaseIO Bool := pure false
-/-- Whether the recorder kept every distinct query (it keeps at most 100,000; past that, every read by key is written
-as a whole-state read). -/
+/-- Whether the recorder kept every distinct query (it keeps at most 100,000). -/
 @[inline] def usageTreeComplete : BaseIO Bool :=
   if Internal.isStage0 () then pure false else usageTreeCompleteNative
 @[extern "lean_usage_tree_keyed"]
@@ -651,10 +654,15 @@ private def usageTreeKeyedNative : BaseIO (Array Name) := pure #[]
 @[extern "lean_usage_tree_names"]
 private def usageTreeNamesNative (_symbols : UInt8) : BaseIO (Array UInt64) := pure #[]
 /-- The hashes of the names a reader asked an index about (`noteTreeName`), with `symbols := 1` those of the grind
-symbols it found (`noteTreeSymbol`), and with `symbols := 2` the tags of the extensions a running simp set's accessor
-read whole (`noteTreeWhole`). -/
+symbols it found (`noteTreeSymbol`). -/
 @[inline] def usageTreeNames (symbols : UInt8) : BaseIO (Array UInt64) :=
   if Internal.isStage0 () then pure #[] else usageTreeNamesNative symbols
+@[extern "lean_usage_tree_whole_reads"]
+private def usageTreeWholeReadsNative : BaseIO (Array (UInt64 × UInt64)) := pure #[]
+/-- The whole reads of indexed extensions that a running simp set's accessors made (`noteTreeWhole`): each
+`(command, tag)` (`usageCommand`, `usageTreeTag`), once per thread and command, in the order recorded. -/
+@[inline] def usageTreeWholeReads : BaseIO (Array (UInt64 × UInt64)) :=
+  if Internal.isStage0 () then pure #[] else usageTreeWholeReadsNative
 
 @[extern "lean_usage_command"]
 private opaque usageCommandNative : BaseIO UInt64
@@ -685,7 +693,8 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
 19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
 (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
-base's view, 23 `noteImportAllModules`. An absent key is `Name.anonymous`. -/
+base's view, 23 `noteImportAllModules`, 24 `noteTreeKeyed` (the indexed extension). An absent key is
+`Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8
