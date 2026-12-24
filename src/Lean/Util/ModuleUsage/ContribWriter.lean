@@ -388,15 +388,12 @@ private def instRows (d : OwnData) : Array (Name × Digest) :=
     |>.qsort (Name.quickLt ·.1 ·.1)
 
 /-- The `tables` item: the object digests of the view's entries in the cross-module compiler tables
-(`digestedCrossTables`), in that order; `none` when it has none (R2); the unvouched marker when an array holds a
-reference (`Answer.anyUnvouched`). -/
+(`digestedCrossTables`), in that order; `none` when it has none (R2). -/
 private def tablesItem (d : OwnData) : Option Digest :=
   if !d.keyed || d.view == .ir then none else
   let arrays := digestedCrossTables.toArray.map d.entriesOf
   if arrays.all (·.isEmpty) then none else
-  let digests := arrays.map valueDigest
-  if Answer.anyUnvouched digests then some unvouchedDigest else
-    some <| Answer.tagged "ownTables" (·.varray digests fun e d => e.digest d)
+    some <| Answer.tagged "ownTables" (·.varray arrays fun e es => e.digest (valueDigest es))
 
 /-- The `inits` rows (`initRows`): each `[init]` declaration of the view with its initializer, their `const` items (in
 the `ir` view the object digests of their IR declarations) and whether the view marks the declaration `meta`. -/
