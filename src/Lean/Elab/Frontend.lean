@@ -611,6 +611,7 @@ def runFrontend
       let outputNames := nodes.foldl (fun acc n => acc ++ n.codeRefs) recordNames
       let outputTermNames := nodes.foldl (fun acc n => acc ++ n.termRefs) #[]
       let usedAll := cmdUsed.foldl (fun acc u => u.foldl (·.insert ·) acc) snapshot.interpreted
+      let usedAll := snapshot.declConsts.foldl (·.insert ·) usedAll
       let usedAll := recordNames.foldl (·.insert ·) usedAll
       let sealedReaders := (ModuleUsage.sealedReadsOf env nodes usedAll (drop := ← ModuleUsage.sealedDropTest) ++
         (← usageRefusedNames).map (`refusedDescriptor ++ ·)).qsort Name.quickLt |>.eraseReps

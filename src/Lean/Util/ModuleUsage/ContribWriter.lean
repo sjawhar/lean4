@@ -305,11 +305,32 @@ namespace OwnData
 /-- Whether the view gives the rows that depend on an extension's usage policy: a compiler module's. -/
 def keyed (d : OwnData) : Bool := isCompilerModule d.module
 
-/-- The item of each `const` field of `n` but `sig`: the `localHash` of the view's kernel constant that covers `n`
+/-- The item of the `semantic` and `exact` fields of `n`: the `localHash` of the view's kernel constant that covers `n`
 (`ownerOf`); `none` when the view has none. -/
 def constItem (d : OwnData) (n : Name) : Option Digest :=
   let owner := ownerOf (fun c => (d.find? c).isSome) n
   (d.find? owner).map localHash
+
+private unsafe def reducibilityEntriesUnsafe (es : Array EnvExtensionEntry) : Array (Name × ReducibilityStatus) :=
+  unsafeCast es
+
+/-- The view's `reducibilityCore` entries, as its exporter wrote them (sorted by name). -/
+@[implemented_by reducibilityEntriesUnsafe]
+private opaque reducibilityEntries (es : Array EnvExtensionEntry) : Array (Name × ReducibilityStatus)
+
+/-- The item of the `sig` field of `n` (C1 row 1): the `sigLocalHash` of the view's kernel constant that covers `n`,
+with the reducibility status the view's own entries give it; no Merkle edge (C1 R2). `none` when the view has none. -/
+def sigItem (d : OwnData) (n : Name) : Option Digest :=
+  let owner := ownerOf (fun c => (d.find? c).isSome) n
+  (d.find? owner).map fun ci =>
+    sigLocalHash ci (reducibilityIn (reducibilityEntries (d.entriesOf `reducibilityCore)) owner)
+
+/-- The item of the `value` field of `n`: its `sigItem` with the `valueLocalHash` of the same constant. -/
+def valueItem (d : OwnData) (n : Name) : Option Digest := do
+  let owner := ownerOf (fun c => (d.find? c).isSome) n
+  let ci ← d.find? owner
+  let sig ← d.sigItem n
+  return (({} : Enc).str "value" |>.digest sig |>.digest (valueLocalHash ci)).finish
 
 /-- The kind bits under which the view lists `n` (`kernelKind`, `extraKind`). -/
 def kinds (d : OwnData) (n : Name) : UInt8 :=
@@ -443,7 +464,8 @@ private def ownRows (d : OwnData) (extNames : Array Name) : Contrib := Id.run do
     module := d.module, isModule := d.isModule, isPrelude := false, imports := #[], outputs := #[]
     consts := names.map fun n =>
       let item := (d.constItem n).getD .absent
-      { view := v, name := n, kinds := d.kinds n, semantic := item, exact := item, value := item }
+      { view := v, name := n, kinds := d.kinds n, semantic := item, exact := item
+        value := (d.valueItem n).getD .absent, sig := (d.sigItem n).getD .absent }
     namespaces := d.namespaces.map (v, ·, .public)
     entries, scopedEntries := scopes, modEntries := mods, whole := mods
     instances := d.instRows.map fun (cls, h) => (v, cls, h)

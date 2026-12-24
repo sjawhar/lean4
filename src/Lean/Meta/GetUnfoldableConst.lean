@@ -79,9 +79,12 @@ or `none` otherwise.
 This is part of the implementation of `whnf`.
 External users wanting to look up names should be using `Lean.getConstInfo`.
 
-The lookup of an imported constant records a read of its statement (`Environment.findAsyncSig?`): its kind and its
-reducibility status decide. A constant it returns is unfolded, so it records a read of its value (`noteBodyRead`) then.
+The lookup of an imported constant records a read of its statement (`Environment.findAsyncSig?`, a member of the sealed
+set S): its kind and its reducibility status decide. A constant it returns is unfolded, so it records a read of its value
+(`noteBodyRead`) before it returns it, as `canUnfold` does before a caller's predicate sees it. Not inlined, so that no
+caller holds a copy of the call of `findAsyncSig?`.
 -/
+@[noinline]
 def getUnfoldableConst? (constName : Name) : MetaM (Option ConstantInfo) := do
   let some ainfo := (← getEnv).findAsyncSig? constName | throwUnknownConstantAt (← getRef) constName
   match ainfo.kind with
@@ -95,6 +98,7 @@ def getUnfoldableConst? (constName : Name) : MetaM (Option ConstantInfo) := do
 /--
 As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 -/
+@[noinline]
 def getUnfoldableConstNoEx? (constName : Name) : MetaM (Option ConstantInfo) := do
   let some ainfo := (← getEnv).findAsyncSig? constName | return none
   match ainfo.kind with

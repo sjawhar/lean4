@@ -300,7 +300,8 @@ public def sealedDataModules : Array Name := #[
   `Lean.Compiler.LCNF.ElimDeadBranches, `Lean.Compiler.LCNF.PhaseExt, `Lean.Compiler.LCNF.SpecInfo,
   `Lean.Compiler.LCNF.Specialize, `Lean.Compiler.MetaAttr, `Lean.Compiler.ModPkgExt, `Lean.Elab.Frontend,
   `Lean.EnvExtension, `Lean.ExtraModUses, `Lean.Meta.Basic, `Lean.Meta.Instances, `Lean.Meta.Match.MatcherInfo,
-  `Lean.Meta.SynthInstance, `Lean.Namespace, `Lean.ReducibilityAttrs, `Lean.ScopedEnvExtension, `Lean.Structure,
+  `Lean.Meta.SynthInstance, `Lean.Meta.GetUnfoldableConst, `Lean.Namespace, `Lean.ReducibilityAttrs,
+  `Lean.ScopedEnvExtension, `Lean.Structure,
   `Lean.Util.CollectAxioms, `Lean.Util.ModuleUsage.Compiled]
 
 -- `Thunk` fields have no `sizeOf` theorems
@@ -505,12 +506,13 @@ public def findConstCached? (t : ImportedConsts ConstantInfo) (n : Name) : Optio
   | none        => none
 
 /-- `findConstCached?` for a reader of `n`'s statement alone: records the read as `noteSigIn` (C1 row 1 field `sig`),
-not as a read of the whole constant. A read through this records no read of the value. Only these precise readers,
-which `import all` this file, may call it: `Environment.findConstVal?`, whose result holds no value, and the kernel's
-lookups and `Environment.findAsyncSig?`, which record each read of the value they make (the kernel's unfold,
-`noteBodyRead`). -/
-@[noinline]
-def findConstSig? (t : ImportedConsts ConstantInfo) (n : Name) : Option ConstantInfo :=
+not as a read of the whole constant, though the constant it returns holds the value. A member of the sealed set S
+(`sealedDataReaders`): only these precise readers, which `import all` this file, may call it: `Environment.findConstSig?`,
+whose result holds no value, and the kernel's lookups and `Environment.findAsyncSig?`, which record each read of the
+value they make (the kernel's unfold, `noteBodyRead`). Not inlined and never extracted, so that no caller holds a copy
+of its unrecorded body read. -/
+@[noinline, never_extract]
+private def findConstSig? (t : ImportedConsts ConstantInfo) (n : Name) : Option ConstantInfo :=
   -- usage selector: publicConst, privateConst
   noteSigIn t n <| match t.findEntryCachedRaw? n with
     | some (c, _) => some c
@@ -897,8 +899,9 @@ public def find?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
   | none       => m.map₂.find? n
 
 /-- `find?'` for the kernel's lookups, which record a read of the statement (`findConstSig?`): the kernel reads a
-constant's value only where it unfolds it, and that unfold records itself. -/
-def findSig?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
+constant's value only where it unfolds it, and that unfold records itself. A member of the sealed set S. -/
+@[noinline, never_extract]
+private def findSig?' (m : ConstMap) (n : Name) : Option ConstantInfo :=
   match m.map₁.findConstSig? n with
   | r@(some _) => r
   | none       => m.map₂.find? n
@@ -961,7 +964,9 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Compiler.LCNF.Specialize, `Lean.Compiler.LCNF.Specialize.specCacheEntries),
   (`Lean.Compiler.MetaAttr, `Lean.declMetaEntriesRaw),
   (`Lean.Compiler.ModPkgExt, `Lean.Environment.getModulePackageByIdxRaw?),
+  (`Lean.ConstTrie, `Lean.ConstMap.findSig?'),
   (`Lean.ConstTrie, `Lean.ImportedConsts.containsResolvedImpl),
+  (`Lean.ConstTrie, `Lean.ImportedConsts.findConstSig?),
   (`Lean.ConstTrie, `Lean.ImportedConsts.findEntry?),
   (`Lean.ConstTrie, `Lean.ImportedConsts.findEntryCached?),
   (`Lean.ConstTrie, `Lean.ImportedConsts.findEntryCachedRaw?),
@@ -997,6 +1002,7 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.Environment.const2ModIdxCacheRef),
   (`Lean.Environment, `Lean.Environment.const2ModIdxMemo),
   (`Lean.Environment, `Lean.Environment.const2ModIdxMemoUnsafe),
+  (`Lean.Environment, `Lean.Environment.findAsyncSig?),
   (`Lean.Environment, `Lean.Environment.forceLazyImportedViews.unsafe_impl_2),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw.unsafe_1),
@@ -1013,6 +1019,7 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.EnvironmentHeader.mk.noConfusion),
   (`Lean.Environment, `Lean.EnvironmentHeader.moduleDataSealed),
   (`Lean.Environment, `Lean.EnvironmentHeader.moduleDataSealed._default),
+  (`Lean.Environment, `Lean.Kernel.Environment.findForKernel?),
   (`Lean.Environment, `Lean.Kernel.Environment.extensions),
   (`Lean.Environment, `Lean.Kernel.Environment.irBaseExts),
   (`Lean.Environment, `Lean.ModuleData.entriesRaw),
@@ -1153,8 +1160,12 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Compiler_MetaAttr_0__Lean_declMetaEntriesRaw___boxed",
   "l___private_Lean_Compiler_ModPkgExt_0__Lean_Environment_getModulePackageByIdxRaw_x3f",
   "l___private_Lean_Compiler_ModPkgExt_0__Lean_Environment_getModulePackageByIdxRaw_x3f___boxed",
+  "l___private_Lean_ConstTrie_0__Lean_ConstMap_findSig_x3f_x27",
+  "l___private_Lean_ConstTrie_0__Lean_ConstMap_findSig_x3f_x27___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_containsResolvedImpl",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_containsResolvedImpl___boxed",
+  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_findConstSig_x3f",
+  "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_findConstSig_x3f___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_findEntryCachedRaw_x3f",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_findEntryCachedRaw_x3f___boxed",
   "l___private_Lean_ConstTrie_0__Lean_ImportedConsts_findEntryCached_x3f",
@@ -1230,6 +1241,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxMemo___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_forceLazyImportedViews_unsafe__impl__2",
   "l___private_Lean_Environment_0__Lean_Environment_forceLazyImportedViews_unsafe__impl__2___boxed",
+  "l___private_Lean_Environment_0__Lean_Environment_findAsyncSig_x3f",
+  "l___private_Lean_Environment_0__Lean_Environment_findAsyncSig_x3f___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_getImportedKernelDuplicatesRaw",
   "l___private_Lean_Environment_0__Lean_Environment_getImportedKernelDuplicatesRaw___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_getImportedKernelDuplicatesRaw_unsafe__1",
@@ -1252,6 +1265,8 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_Environment_serverBaseExts___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_serverBaseExts___default",
   "l___private_Lean_Environment_0__Lean_Environment_serverBaseExts___default___boxed",
+  "l___private_Lean_Environment_0__Lean_Kernel_Environment_findForKernel_x3f",
+  "l___private_Lean_Environment_0__Lean_Kernel_Environment_findForKernel_x3f___boxed",
   "l___private_Lean_Environment_0__Lean_Kernel_Environment_extensions",
   "l___private_Lean_Environment_0__Lean_Kernel_Environment_extensions___boxed",
   "l___private_Lean_Environment_0__Lean_Kernel_Environment_irBaseExts",
@@ -1453,7 +1468,7 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_reconstructedOf___boxed",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_traceOf",
   "l___private_Lean_Util_ModuleUsage_Writer_0__Lean_ModuleUsage_traceOf___boxed",
-  "lean_imported_consts_find_entry_cached", "lean_imported_consts_find_entry_cached_raw",
+  "lean_environment_find_sig", "lean_imported_consts_find_entry_cached", "lean_imported_consts_find_entry_cached_raw",
   "lean_imported_consts_find_mod_idx_cached", "lean_ir_export_entries", "lean_ir_find_env_decl",
   "lean_ir_find_env_decl_boxed", "lean_run_init_attrs", "lean_spec_cache_entries",
   "lean_usage_obj_digest",

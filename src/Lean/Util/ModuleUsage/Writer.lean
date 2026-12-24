@@ -37,8 +37,12 @@ the trace. -/
 structure ReadSnapshot where
   /-- The reads the recorders attributed to commands (`Lean.attributedReads`). -/
   reads : Array AttributedRead
-  /-- The declarations the interpreter ran (`Lean.usedNames`). -/
+  /-- The declarations the interpreter ran, and the names the specialization cache and `@[csimp]` gave the compiler
+  (`Lean.usedNames`): their compiled code, whose `semantic` digest they ask. -/
   interpreted : NameSet
+  /-- The constants of the declarations given to `addDecl` (`Lean.declConstNames`): terms that name them, which ask
+  their `sig`. -/
+  declConsts : NameSet
   /-- The specialization-cache keys looked up (`Lean.lookedUpSpecKeys`). -/
   specLookups : Array Expr
   /-- The extra module uses of commands whose environment was discarded (`Lean.extraModUsesByChecks`). -/
@@ -56,7 +60,8 @@ structure ReadSnapshot where
 /-- Takes the reads recorded so far. -/
 def ReadSnapshot.take : BaseIO ReadSnapshot := do
   return {
-    reads := ← attributedReads, interpreted := ← usedNames, specLookups := ← lookedUpSpecKeys
+    reads := ← attributedReads, interpreted := ← usedNames, declConsts := ← declConstNames
+    specLookups := ← lookedUpSpecKeys
     extraModUses := (← extraModUsesByChecks).toArray, compilerCode := ← compilerCodeSeen
     compileHints := ← Lean.compileHints, heartbeatsExhausted := ← Core.heartbeatExhausted
     githashReadUnhooked := Lean.githashReadUnhooked () }
@@ -83,9 +88,12 @@ structure TraceInputs where
   cmdUsed : Array NameSet := #[]
   /-- Per command, the environment it started from. -/
   cmdEnvs : Array Environment := #[]
-  /-- The imported names the module's outputs depend on beside its commands' reads: the references of its digest
-  nodes and the names its table record asked about. -/
+  /-- The imported names whose `semantic` digest the module's outputs depend on beside its commands' reads: the code
+  references of its digest nodes (`Node.codeRefs`) and the names its table record asked about. -/
   outputNames : Array Name := #[]
+  /-- The imported names whose `sig` digest the module's outputs depend on: the other references of its digest nodes
+  (`Node.termRefs`). -/
+  outputTermNames : Array Name := #[]
   /-- The closure's toolchain modules (`OwnData`): those the setup gave no artifacts of, or without a setup those
   whose `.olean` is in the toolchain's `lib/lean`. -/
   toolchainModules : NameSet := {}
@@ -111,15 +119,16 @@ private def Asked.ask (a : Asked) (q : Question) (by_ : Attribution) : Asked :=
 
 /-- The selectors a recorder kind's reads go through (R6): the union of the selectors of the accessors that call the
 kind's recorder (`tests/elab/usageAccessorCensus.lean` checks every call site against it). A read whose accessor the
-recorder cannot tell becomes a question under each of them: a by-name read through an unknown view (`noteFound`, 1),
-a kernel unfolding (9), whose kernel environment's base the recorder does not see, and the all-at-once reads. -/
+recorder cannot tell becomes a question under each of them: a by-name read through an unknown view (`noteFound`, 1,
+and `noteSigIn`, 35), a read of a value (9), whose kernel environment's base the recorder does not see, and the
+all-at-once reads. -/
 def selectorsOf : UInt8 → Array Selector
-  | 1 => #[.publicConst, .privateConst, .provider]
+  | 1 | 35 => #[.publicConst, .privateConst, .provider]
   | 9 => #[.publicConst, .privateConst]
   | 10 => #[.publicConst, .privateConst, .provider, .loaded]
-  | 18 | 21 => #[.publicConst]
-  | 19 | 22 => #[.privateConst]
-  | 2 | 11 | 20 => #[.provider]
+  | 18 | 21 | 33 => #[.publicConst]
+  | 19 | 22 | 34 => #[.privateConst]
+  | 2 | 11 | 20 | 36 => #[.provider]
   | 4 | 6 => #[.loaded, .ir]
   | 3 | 5 | 7 | 8 => #[.loaded]
   | _ => #[.closure]
@@ -162,6 +171,7 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
   | 7 => each acc fun s => { kind := .inst, names := #[r.a], selector := s }
   | 8 => each acc fun s => { kind := .header, names := #[r.a], selector := s }
   | 9 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .value }
+  | 33 | 34 | 35 | 36 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .sig }
   | 10 => each acc fun s => { kind := .allConsts, selector := s }
   | 11 => each acc fun s => { kind := .allResolved, selector := s }
   | 12 => acc.ask { kind := .module, names := #[r.a] } by_
@@ -229,6 +239,23 @@ private def Closure.digestsIn? (c : Closure) (i : Nat) (v : View) :
     return (findIn? payload, exact ds.ownTheorems)
   else none
 
+/-- Module `i`'s digests by node name and its `sig` and `value` rows (`ImportReadDigests.ownSigs`, `ownValues`) in view
+`v`, from the data `digestsIn?` reads. -/
+private def Closure.sigsIn? (c : Closure) (i : Nat) (v : View) :
+    Option ((Name → Option Digest) × (Name → Option Digest) × (Name → Option Digest)) := do
+  let row (rows : Array (Name × Digest)) (n : Name) : Option Digest :=
+    (rows.binSearch (n, default) nameDigestLt).map (·.2)
+  if v == c.loaded i && v != .ir then
+    guard (c.s.hasEntries (c.idx i))
+    let ds ← c.reads? i
+    return (c.s.findAt? (c.idx i), row ds.ownSigs, row ds.ownValues)
+  else if v == .exported && c.loaded i == .private then
+    let payload ← (extE.getStateRaw (asyncMode := .mainOnly) c.env).importedModuleEntries[i]?
+    guard (payload.size > Markers.count)
+    let ds ← (extDigestsExtE.getModuleEntriesRaw c.env (c.idx i))[0]?
+    return (findIn? payload, row ds.ownSigs, row ds.ownValues)
+  else none
+
 /-- The candidates for a name's `const` and `resolve` questions: the module the resolver gives it and every other
 kernel declarer, in import order. -/
 private def Closure.declarers (c : Closure) (n : Name) : Array Nat :=
@@ -268,13 +295,23 @@ private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Fie
       -- parts) folds into no owner of this view, and is absent here, as `resolve` of it is
       if d.kinds n == 0 then continue
       let item := match f with
-        | .semantic | .exact | .value => (d.constItem n).getD .absent | _ => .absent
+        | .semantic | .exact => (d.constItem n).getD .absent
+        | .sig => (d.sigItem n).getD .absent
+        | .value => (d.valueItem n).getD .absent
+        | _ => .absent
       unless item == .absent do rows := rows.push (c.name i, item)
       continue
-    let some (digestAt, exactAt) := c.digestsIn? i v
-      | io := io.push s!"no digests:{c.name i}:{v.label}"; continue
-    let some (sem, exact) := constItem digestAt exactAt n | continue
-    let item := match f with | .semantic | .value => sem | .exact => exact | _ => Digest.absent
+    let mut item := Digest.absent
+    if f == .sig || f == .value then
+      let some (digestAt, sigAt, valueAt) := c.sigsIn? i v
+        | io := io.push s!"no digests:{c.name i}:{v.label}"; continue
+      let some (sig, value) := constSigValue digestAt sigAt valueAt n | continue
+      item := if f == .sig then sig else value
+    else
+      let some (digestAt, exactAt) := c.digestsIn? i v
+        | io := io.push s!"no digests:{c.name i}:{v.label}"; continue
+      let some (sem, exact) := constItem digestAt exactAt n | continue
+      item := match f with | .semantic => sem | .exact => exact | _ => Digest.absent
     -- R2: a field the module holds no digest of gives no item (`Contrib.items`)
     unless item == .absent do rows := rows.push (c.name i, item)
   return (Answer.first rows, io)
@@ -488,11 +525,12 @@ private def localPart (final env : Environment) (k : Nat) (q : Question)
   let ownDigests? : Option (Array (Name × Digest)) :=
     if q.selector == .publicConst && final.header.isModule then st.localExported?.map (·.1)
     else st.localDigests?.map (·.1)
-  let theorems : Array (Name × Digest) :=
+  let reads? : Option ImportReadDigests :=
     match extDigestsExt.getStateRaw final with
-    | some (r, rE?) => if q.selector == .publicConst && final.header.isModule then (rE?.getD {}).ownTheorems
-      else r.ownTheorems
-    | none => #[]
+    | some (r, rE?) => if q.selector == .publicConst && final.header.isModule then rE?.map (·.toImportReadDigests)
+      else some r.toImportReadDigests
+    | none => none
+  let theorems := (reads?.map (·.ownTheorems)).getD #[]
   let findRow (rows : Array (Name × Digest)) (x : Name) := (rows.binSearch (x, default) nameDigestLt).map (·.2)
   match q.kind with
   | .const | .resolve =>
@@ -504,8 +542,12 @@ private def localPart (final env : Environment) (k : Nat) (q : Question)
       let some (kernel, extra) := providesExt.getStateRaw final |>.map (·.1) | return none
       let kinds := kindsIn kernel extra n
       return if kinds == 0 then none else some (Answer.resolve final.mainModule kinds)
+    if q.field == .sig || q.field == .value then
+      let some r := reads? | return none
+      let some (sig, value) := constSigValue (findRow own) (findRow r.ownSigs) (findRow r.ownValues) n | return none
+      return some (if q.field == .sig then sig else value)
     let some (sem, ex) := constItem (findRow own) (findRow theorems) n | return none
-    return some (match q.field with | .semantic | .value => sem | .exact => ex | _ => .absent)
+    return some (match q.field with | .semantic => sem | .exact => ex | _ => .absent)
   | .ns =>
     return if (namespacesExt.getStateRaw env).map₂.contains n then some (Answer.nsItem true) else none
   | .entry =>
@@ -553,30 +595,44 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let mut foundVia : Std.HashMap (Attribution × Name) (Array Selector) := {}
   for r in snap.reads do
     let sels : Array Selector := match r.kind with
-      | 1 => #[.publicConst, .privateConst] | 18 => #[.publicConst] | 19 | 20 => #[.privateConst] | _ => #[]
+      | 1 | 35 => #[.publicConst, .privateConst] | 18 | 33 => #[.publicConst] | 19 | 20 | 34 | 36 => #[.privateConst]
+      | _ => #[]
     unless sels.isEmpty do
       foundVia := foundVia.alter (r.cmd, r.a) fun ss? => some (sels.foldl (fun ss s =>
         if ss.contains s then ss else ss.push s) (ss?.getD #[]))
+  -- a term that names a constant reads its statement (C1 row 1 field `sig`): a read of its value records itself
   for (used, k) in inputs.cmdUsed.zipIdx do
     let by_ := k.toUInt64 + 2
     for n in used.toArray do
       for s in (foundVia[(by_, n)]?).getD #[.publicConst, .privateConst] do
-        asked := asked.ask { kind := .const, names := #[n], selector := s, field := .semantic } by_
-  -- what the module's outputs and its interpreted code depend on, and the derived names the compiler reads with them
-  let mut roots : Std.HashSet Name := {}
-  for n in snap.interpreted.toArray do roots := roots.insert n
-  for n in inputs.outputNames do roots := roots.insert n
-  for used in inputs.cmdUsed do for n in used.toArray do roots := roots.insert n
-  let mut derived : NameHashSet := {}
-  for x in roots.toArray do
-    for sfx in derivedSuffixes do derived := derived.insert (x.str sfx)
-    derived := addInternalPrefixes derived x
-  for n in snap.interpreted.toArray ++ inputs.outputNames do
+        asked := asked.ask { kind := .const, names := #[n], selector := s, field := .sig } by_
+  -- what the module's outputs and its code depend on, and the derived names the compiler reads with them: the code
+  -- roots (the code the compile ran or compiled, the outputs' code references) ask `semantic`, the term roots (the
+  -- constants the declarations and the outputs' other references name) ask `sig`
+  let mut codeRoots : Std.HashSet Name := {}
+  for n in snap.interpreted.toArray do codeRoots := codeRoots.insert n
+  for n in inputs.outputNames do codeRoots := codeRoots.insert n
+  let mut outputTerms : Std.HashSet Name := {}
+  for n in snap.declConsts.toArray ++ inputs.outputTermNames do
+    unless codeRoots.contains n do outputTerms := outputTerms.insert n
+  let mut termRoots := outputTerms
+  for used in inputs.cmdUsed do
+    for n in used.toArray do
+      unless codeRoots.contains n do termRoots := termRoots.insert n
+  let derivedOf (roots : Std.HashSet Name) : NameHashSet := roots.fold (init := {}) fun ds x =>
+    addInternalPrefixes (derivedSuffixes.foldl (fun ds sfx => ds.insert (x.str sfx)) ds) x
+  let codeDerived := derivedOf codeRoots
+  let termDerived := derivedOf termRoots
+  for n in codeRoots.toArray do
     asked := asked.ask { kind := .const, names := #[n], selector := .privateConst, field := .semantic } 1
-  for d in (derived : Std.HashSet Name).toArray do
-    asked := asked.ask { kind := .resolve, names := #[d], selector := .provider } 1
-    if (env.getModuleIdxFor? d).isSome then
-      asked := asked.ask { kind := .const, names := #[d], selector := .privateConst, field := .semantic } 1
+  for n in outputTerms.toArray do
+    asked := asked.ask { kind := .const, names := #[n], selector := .privateConst, field := .sig } 1
+  for (ds, field) in #[(codeDerived, Field.semantic), (termDerived, Field.sig)] do
+    for d in (ds : Std.HashSet Name).toArray do
+      if field == .sig && (codeDerived : Std.HashSet Name).contains d then continue
+      asked := asked.ask { kind := .resolve, names := #[d], selector := .provider } 1
+      if (env.getModuleIdxFor? d).isSome then
+        asked := asked.ask { kind := .const, names := #[d], selector := .privateConst, field } 1
   -- extra module uses: every closure module when the compile ran code no used name covers
   let s := state env
   let importedHint := snap.compileHints.toList.any fun n =>

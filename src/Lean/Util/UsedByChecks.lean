@@ -25,9 +25,13 @@ it is elaborated cannot clear or switch off what its usage data will say.
 /-- Whether this process records usage: switched on by `runFrontend` when it will write an `.olean` and its question
 trace or contribution record (`--qtrace`, `--qcontrib`), never off. Off in the language server, which writes neither. -/
 private builtin_initialize usageRecordingRef : IO.Ref Bool ← IO.mkRef false
-/-- Constants of every declaration given to `addDecl` in this process, including those elaborated in an
-environment that is then discarded (`example`, `#eval`, `#guard`), and the names `recordUsedName` adds. -/
+/-- The names `recordUsedName` adds: names that reach compiled code or elaboration through code run or code compiled
+(the interpreter, the specialization cache, `@[csimp]`). -/
 private builtin_initialize usedByChecksRef : IO.Ref NameSet ← IO.mkRef {}
+/-- Constants of every declaration given to `addDecl` in this process, including those elaborated in an environment
+that is then discarded (`example`, `#eval`, `#guard`): terms that name them, whose reads ask their statement (C1 row 1
+field `sig`). -/
+private builtin_initialize declConstsRef : IO.Ref NameSet ← IO.mkRef {}
 /-- The keys looked up in the specialization cache while recording is on (`recordSpecLookup`), the latest first.
 A `List`: the value of a persistent reference is never exclusive, so an `Array` push would copy every key recorded
 before it. -/
@@ -106,6 +110,10 @@ def recordUsedName (n : Name) : BaseIO Unit := do
 /-- The names recorded as used so far. -/
 def usedNames : BaseIO NameSet :=
   usedByChecksRef.get
+
+/-- The constants of the declarations given to `addDecl` so far (`recordDeclConsts`). -/
+def declConstNames : BaseIO NameSet :=
+  declConstsRef.get
 
 /--
 Records a lookup of `key` in the specialization cache when recording is on: whether an imported module provides
@@ -572,7 +580,7 @@ Not inlined, so that its work stays after the counter read and in the recorder h
   let names : Array Name := Id.run <| decl.foldExprM (fun acc e => pure (acc ++ exprConsts e)) #[]
   for n in names do
     let n ← usageKeep n
-    usedByChecksRef.modify (·.insert n)
+    declConstsRef.modify (·.insert n)
 
 /-- When recording is on, records the constants of `decl` as used, uncounted and in the recorder heap, as
 `recordUncounted` runs a record: a copy of `decl`, which `recordUncounted` would keep, is not needed, as only its

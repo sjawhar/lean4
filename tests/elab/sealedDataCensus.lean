@@ -309,6 +309,13 @@ def allowed : List (Name × String) := [
   (`Lean.ImportedConsts.findConstCached?, "calls findEntryCached? (ConstTrie.lean:498-499), whose native records lean_usage_record_found before the lookup, const_cache.cpp:514-515"),
   (`Lean.Environment.findImportedRaw?, "calls findEntryCached? (Environment.lean:2245-2246), whose native records lean_usage_record_found before the lookup, const_cache.cpp:514-515"),
   (`Lean.Kernel.Environment.getModuleIdxFor?, "records noteResolved around modIdxCached?, Environment.lean:377-378"),
+  (`Lean.Environment.findConstSig?, "returns a ConstSig, which holds no value, built from what the private \
+    ImportedConsts.findConstSig? gives after it records noteSigIn (C1 row 1 field sig), ConstTrie.lean, Environment.lean"),
+  (`Lean.Meta.getUnfoldableConst?, "calls the private Environment.findAsyncSig? (records noteSigIn), and records \
+    noteBodyRead (field value) before it returns a constant to unfold or canUnfold shows it to a caller's predicate, \
+    Meta/GetUnfoldableConst.lean"),
+  (`Lean.Meta.getUnfoldableConstNoEx?, "as getUnfoldableConst?: records noteSigIn at the lookup and noteBodyRead before \
+    it returns a constant or a caller's predicate sees it, Meta/GetUnfoldableConst.lean"),
   -- public natives over a sealed type (check 4)
   (`Lean.ImportedConsts.dropCache, "native (ConstTrie.lean:397-398): empties the root's cache field in place and returns Unit, reading nothing, const_cache.cpp:605-611"),
   (`Lean.Environment.moduleDeclares, "records noteFound of the name it asks one module's tree for, whether the tree has \
