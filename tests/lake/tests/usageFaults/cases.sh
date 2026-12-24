@@ -1193,6 +1193,23 @@ mf_unused_twin_s0() { mf_files 'public def q : Nat := p'; }
 mf_unused_twin_s1() { uf_w T/Q.lean 'module' 'public import T.P' 'public def q : Nat := p + 0'; }
 mf_unused_twin_check() { uf_expect T.B compile question; }
 mf_unused_twin_obs=T.B
+# CacheBase e4 (usageCutoffCacheBase, S1PortsUC): a non-`module` B that only elaborates against `q`'s type (no
+# unfolding) keeps after an unused definition joins `Q`, and compiles on `const q semantic` when `q`'s type changes.
+mf_type_files() {
+  uf_lib
+  uf_w T/P.lean 'module' 'public def p : Nat := 1'
+  uf_w T/Q.lean 'module' 'public import T.P' "$@"
+  uf_w T/B.lean 'import T.Q' 'def b := q + 2'
+  uf_w T/C.lean 'import T.B' '#check b'
+  uf_w T.lean 'import T.C'
+}
+mf_type_s0() { mf_type_files 'public def q : Nat := 1'; }
+mf_type_s1() { uf_w T/Q.lean 'module' 'public import T.P' 'public def q : Nat := 1' 'public def qUnused : Nat := 0'; }
+mf_type_check() { uf_expect T.B keep; uf_expect T.C keep; }
+mf_type_twin_s0() { mf_type_files 'public def q : Nat := 1'; }
+mf_type_twin_s1() { uf_w T/Q.lean 'module' 'public import T.P' 'public def q : Int := 1'; }
+mf_type_twin_check() { uf_expect T.B compile question '^const q '; }
+mf_type_twin_obs=T.B
 
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
@@ -1211,4 +1228,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
-  ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin"
+  ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin"
