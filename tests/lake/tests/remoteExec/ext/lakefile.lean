@@ -17,7 +17,8 @@ lean_lib UseExt where
 
 target ext.o pkg : FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "ext.c"
-  buildO (pkg.buildDir / "c" / "ext.o") srcJob #["-I", (← getLeanIncludeDir).toString] #["-fPIC"] "cc" getLeanTrace
+  buildO (pkg.buildDir / "c" / "ext.o") srcJob #["-I", (← getLeanIncludeDir).toString] #["-fPIC"] (← getLeanCc)
+    getLeanTrace
 
 extern_lib libleanext pkg := do
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanext") #[← ext.o.fetch]
