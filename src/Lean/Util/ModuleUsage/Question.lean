@@ -71,7 +71,7 @@ def Field.tag : Field → UInt8
 `none`, failing open.) -/
 def Field.ofTag? : UInt8 → Option Field
   | 0 => some .none | 1 => some .semantic | 2 => some .exact | 3 => some .value | 4 => some .sig
-  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | _ => Option.none
+  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | _ => none
 
 def Field.label : Field → String
   | .none => "" | .semantic => "semantic" | .exact => "exact" | .value => "value" | .sig => "sig"
