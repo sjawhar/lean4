@@ -4,8 +4,8 @@ A capture builds a CI run's base and head commits of `theorem-labs/machcsl-riscv
 then the head a second time (the A/A build), in a builds Job. It keeps each build's records, whatever kinds the
 toolchain writes, and the digests of every module's outputs. From those it writes `truth.tsv`: which modules kept their
 source and still got other outputs (known-changed), and which compile differently twice (nondeterministic). The replay
-(`../replay/`) decides the base's records against the head's and checks every verdict against this truth: a module the
-decision keeps while it is known-changed is a wrong keep (the plan's soundness gate G2).
+(`lake usage replay`, task 2.2) decides the base's records against the head's and checks every verdict against this
+truth: a module the decision keeps while it is known-changed is a wrong keep (the plan's soundness gate G2).
 
 ## Run it
 
@@ -30,7 +30,8 @@ that toolchain.
 
 ## What the Job does
 
-`job.sh` downloads the toolchain and both sources by generation and checks their digests. Each build extracts its
+`job.sh` downloads the toolchain and both sources by generation, and checks the toolchain's SHA-256 and each source's
+size (zstd's frame checksums check the source bytes as they unpack). Each build extracts its
 commit into one directory, `/scratch/capture/tree`, so that every build sees the same absolute paths, and runs the
 tree's own `tools/lb.sh TARGETS -v` with the toolchain first on `PATH` and every cache off: no artifact cache, no
 remote cache, no remote execution, no build service. So every module of each build is compiled in it. It then writes,
@@ -40,7 +41,7 @@ under `gs://theorem-build-io/out/linux/LINUX-2693/capture/CORPUS/REV12/`:
 | --- | --- |
 | `{base,head,head-aa}/records.tar.zst` | every file under the build directories with a record extension (`--exts`: `.qtrace`, `.qcontrib`, `.qtimes`, and the older `.usepack`, `.usage`, `.resolved`, `.usekey`, `.usekeyviews`, `.usebind`, `.bodyreads`, `.reads.json`), by its path in the tree |
 | `{base,head,head-aa}/outputs.json` | per module: the SHA-256 of `.olean`, `.olean.server`, `.olean.private`, `.ilean`, `.ir`, `.ir.sig`, `.c` and of its messages, its source file's path and SHA-256, and Lake's local hash |
-| `{base,head,head-aa}/result.json` | the build's exit code, times, source tree manifest and record counts read back from the archive |
+| `{base,head,head-aa}/result.json` | the build's exit code, times, source tree manifest, record counts read back from the archive, and the pod's memory peak so far |
 | `{base,head,head-aa}/build.log.zst`, `build-tail.log`, `module-times.tsv` | the build's log and Lake's module times |
 | `truth.tsv` | one line per module of either build (below) |
 | `summary.json` | the inputs, machine, toolchain, each build's result and the truth's figures; `status` is `ok` only when every build passed and every records archive holds records |
