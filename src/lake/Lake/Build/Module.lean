@@ -3533,7 +3533,8 @@ def Module.finishRemoteArtifacts [MonadJobK m] (mod : Module) (presetup : Module
       (record.outputs.get? ext).map fun out => (ext, file, out)
   let files := if verifyBlobs then files.filter (fun (ext, _, _) => checkPresent.contains ext) else files
   let checks : Std.TreeMap String Hash × Std.TreeMap String ByteArray ← if files.isEmpty then pure ({}, {}) else
-    checkServiceOutputs s mod.pkg mod.name.toString files (keep := fun ext => usage && ext == "olean")
+    checkServiceOutputs s mod.pkg mod.name.toString files
+      (keep := fun ext => usage && (ext == "olean" || ext == "usage" || ext == "resolved"))
       (inPromotion := inPromotion)
   let (checked, kept) := checks
   if !usage then
@@ -3566,9 +3567,12 @@ def Module.finishRemoteArtifacts [MonadJobK m] (mod : Module) (presetup : Module
       logVerbose s!"{mod.name}: not tracing its service outputs: {why}"
       removeFileIfExists mod.traceFile
       pure (s.mixTimeout presetup.trace, false)
-  let (usageBytes, _) ← ModuleUsage.readFileStamped mod.usageFile
-  let (resolvedBytes, _) ← ModuleUsage.readFileStamped mod.resolvedFile
-  if verifyBlobs && (!matchesDigest "usage" usageBytes || !matchesDigest "resolved" resolvedBytes) then
+  let readRecord (ext : String) (file : FilePath) : IO ByteArray := do
+    if let some bytes := kept.get? ext then return bytes
+    return (← ModuleUsage.readFileStamped file).1
+  let usageBytes ← readRecord "usage" mod.usageFile
+  let resolvedBytes ← readRecord "resolved" mod.resolvedFile
+  if !matchesDigest "usage" usageBytes || !matchesDigest "resolved" resolvedBytes then
     mod.clearOutputArtifacts
     mod.clearOutputHashes
     error s!"{mod.name}: the build service materialized a cutoff record with the wrong digest"
@@ -3576,7 +3580,6 @@ def Module.finishRemoteArtifacts [MonadJobK m] (mod : Module) (presetup : Module
     unless traced do return none
     let some inputs := inputs? | return none
     let some oleanDigest := oleanDigest? | return none
-    unless verifyBlobs || matchesDigest "usage" usageBytes do return none
     mod.writeUsekey presetup inputs.importArts inputs.modsys inputs.untrusted? (some oleanDigest)
       (inputHash? := some depTrace.hash) (usageArt? := arts.usage?.map fun (a : Artifact) => a.hash)
       (usageBytes? := some usageBytes)
@@ -3639,15 +3642,13 @@ def Module.remoteNeeds (mod : Module) (trace : BuildTrace) (stagedSource? : Opti
   return (files, dirs)
 
 /--
-The Lake hashes of the outputs of `record` that the module leaves on the build service, with `record` holding their
-usage-cutoff file digests (`RemoteExec.RecordOutput.fileDigest?`) where the hash action gave them: a Lake hash comes from
-the module's Lake cache entry or saved trace when its record names the same digest, which keeps no file digest, else from
-the service's hash action (`hashHeldFiles`), which gives both. With the usage cutoff on (`usage`), the caller fetches the
-`.usage` and `.resolved`. `none` if the service does not answer the hash action.
+The Lake hashes of held service outputs, from a trace or cache descriptor naming the
+same digest, or from `hashHeldFiles`. The r25 cutoff reads its `.olean`, `.usage` and
+`.resolved` during finalization. `none` if the service does not answer the hash action.
 -/
 def Module.heldOutputHashes [MonadJobK m] (mod : Module) (s : RemoteSession) (record : RemoteExec.Record)
     (usage : Bool) (inputHash : Hash) (savedTrace : SavedTrace) (rerunLost := true) :
-    m (Except PromotionError (Option (Std.TreeMap String Hash × RemoteExec.Record))) := ofJobK do
+    m (Except PromotionError (Option (Std.TreeMap String Hash))) := ofJobK do
   let cached? ← if (← mod.pkg.isArtifactCacheReadable) then
       try (← getLakeCache).readOutputs? mod.pkg.cacheScope inputHash catch e => do
         dropLogFrom e
@@ -3659,22 +3660,20 @@ def Module.heldOutputHashes [MonadJobK m] (mod : Module) (s : RemoteSession) (re
   let tracedDescrs? := savedTrace.moduleOutputDescrs?
   let tracedRecord? := savedTrace.remote?
   let matched (ds : Option ModuleOutputDescrs) (r : Option RemoteExec.Record) ext digest :
-      Option (Hash × Option ModuleUsage.Digest) := do
+      Option Hash := do
     let o ← r >>= (·.outputs.get? ext)
     guard (o.digest == digest)
     let d ← ds >>= (·.find? ext)
     guard (d.ext == ext)
-    return (d.hash, o.fileDigest?)
+    return d.hash
   let mut missing := #[]
   let mut hashes : Std.TreeMap String Hash := {}
-  let mut record := record
   for (rel, ext, file) in mod.remoteOutputFiles usage do
-    if usage && (#["usage", "resolved"] : Array String).contains ext then continue
+    if usage && (#["olean", "usage", "resolved"] : Array String).contains ext then continue
     let some o := record.outputs.get? ext | continue
-    if let some (h, digest?) := matched cachedDescrs? cachedRecord? ext o.digest <|>
+    if let some h := matched cachedDescrs? cachedRecord? ext o.digest <|>
         matched tracedDescrs? tracedRecord? ext o.digest then
       hashes := hashes.insert ext h
-      record := record.withFileDigest ext digest?
     else
       missing := missing.push (rel, ext, file, o)
   let result? ← match ← hashHeldFiles s mod.name.toString (missing.map fun (rel, _, file, o) => (rel, file, o))
@@ -3683,20 +3682,8 @@ def Module.heldOutputHashes [MonadJobK m] (mod : Module) (s : RemoteSession) (re
     | .error e => return .error e
   let some result := result? | return .ok none
   for i in [0:missing.size] do
-    let ext := missing[i]!.2.1
-    let (h, digest) := result[i]!
-    hashes := hashes.insert ext h
-    record := record.withFileDigest ext (some digest)
-  return .ok (some (hashes, record))
-
-/-- Records the usage-cutoff file digest of each import file of `arts` that the build service holds (`holdFileDigest`),
-from the service's record (`Artifact.held?`), so that a digest-only reader of an importer (`fetchImportOutputs`) takes
-it without asking the module's job. -/
-def ModuleOutputArtifacts.holdHeldDigests (arts : ModuleOutputArtifacts) : BaseIO Unit := do
-  for art? in [some arts.olean, arts.oleanServer?, arts.oleanPrivate?, arts.irSig?, arts.ir?] do
-    if let some art := art? then
-      if let some digest := art.held?.bind (·.fileDigest?) then
-        holdFileDigest art.path digest
+    hashes := hashes.insert missing[i]!.2.1 result[i]!
+  return .ok (some hashes)
 
 mutual
 
@@ -3790,7 +3777,7 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
       return .error (.failed (msg s!"the build service did not return output {rel}"))
   let inputs? ← inlineUsageInputs? source?
   let savedTrace ← readTraceFile mod.traceFile
-  let mut record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
+  let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let mut hashes := {}
   if s.cfg.lazy then
     let trace ← if usage then
@@ -3802,13 +3789,12 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
     match ← mod.heldOutputHashes s record usage trace.hash savedTrace (rerunLost := false) with
     | .error e => return .error e
     | .ok none => return .error (.unavailable epoch (msg "could not hash the held outputs"))
-    | .ok (some (h, r)) =>
-      hashes := h
-      record := r
+    | .ok (some h) => hashes := h
     mod.clearOutputArtifacts
     if usage then
-      unless ← mod.fetchRecordedOutputs? record #["usage", "resolved"] (rerunLost := false) do
-        return .error (.unavailable epoch (msg "could not fetch usage records"))
+      unless ← mod.fetchRecordedOutputs? record #["olean", "usage", "resolved"]
+          (rerunLost := false) (inPromotion := true) do
+        return .error (.unavailable epoch (msg "could not fetch cutoff inputs"))
   else
     let epoch ← remoteEpoch
     let materialized ← materializeFiles s epoch (found.map fun (_, d, file, x) => (d, file, x))
@@ -3830,7 +3816,6 @@ partial def Module.promote (mod : Module) (s : RemoteSession) (incompatibleSetup
       (localHash? := localHash?) (remote? := some record)
     mod.cacheRemoteOutputs presetup depTrace.hash arts record usage (inPromotion := true)
   let arts ← mod.notePromoted depTrace arts
-  arts.holdHeldDigests
   mod.registerServiceReplay s record (pure presetup) (byPath := inputs?.isNone)
   return .ok {record, promoted? := some arts}
 
@@ -4296,7 +4281,7 @@ partial def Module.fetchHeldForReader (mod : Module) (record : RemoteExec.Record
 /-- `Module.fetchOutputs` of the outputs `exts` that `record` holds with the descriptors `descrs`
 (`Module.recordedOutputs?`), whose first request takes `lost?`, an answer that named lost blobs of these outputs
 (`materializeHeldFiles?`). A reader's run never replays a producer; its error names each file
-still missing, with the cause. Other builds use the service retry policy.
+still missing, with the cause. Other builds use the service retry policy. -/
 def Module.fetchHeldOutputs (mod : Module) (record : RemoteExec.Record) (descrs : ModuleOutputDescrs)
     (exts : Array String) (arts? : Option ModuleOutputArtifacts) (lost? : Option RemoteExec.Error) : JobM Unit := do
   if (← getHeldReader) then
@@ -4440,7 +4425,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     if usage then
       if let some rel := mod.missingRemoteUsage? result then
         error s!"the build service did not return output {rel} for {mod.name}"
-    let mut record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
+    let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
     if let some (ext, _) := required.find? (fun (ext, _) => !record.outputs.contains ext) then
       error s!"the build service did not return .{ext} for {mod.name}"
     if record.action.isEmpty || record.outputs.size != found.size then
@@ -4458,8 +4443,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
       | .ok hashes? => pure hashes?
       | .error e => e.leave s outcome attempt pos
     else pure none
-    let hashes ← if let some (hashes, withDigests) := hashed? then do
-      record := withDigests
+    let hashes ← if let some hashes := hashed? then do
       pure (retainedExts.foldl (fun hashes ext => hashes.erase ext) hashes)
     else do
       try
@@ -6167,7 +6151,10 @@ public def fetchModuleOutputs (modules : Array (Module × Array String × Option
     readers := readers.push reader
   (Job.mixArray readers).await
   let reader ← getHeldReader
-  let session? ← if held.size > 1 then remoteSession? else pure none
+  let session? ← if held.size > 1 then do
+      let some s ← remoteSession? | pure none
+      if (← sessionDecision s) matches .active then pure (some s) else pure none
+    else pure none
   let lost : Array (Option RemoteExec.Error) ← match session? with
     | none => pure (held.map fun _ => none)
     | some s => materializeTogether s (held.map (·.files.map fun (o, file, _) => (o.digest, file, o.executable)))
@@ -6340,6 +6327,7 @@ public def prepareLeanCommand
     setupJob.mapM (sync := !fetchImports) fun setup => do
       if fetchImports then
         fetchSetupImportFiles (← (← mod.transImports.fetch).await)
+        fetchNativeFiles (setup.dynlibs ++ setup.plugins.map (·.path))
       mkSpawnArgs path setup mod.leanArgs
   else
     let header ← Lean.parseImports' (← IO.FS.readFile path) leanFile.toString

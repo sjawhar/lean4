@@ -1148,18 +1148,13 @@ def NativeArtifact.restorePromoted? (a : NativeArtifact) (depTrace : BuildTrace)
 public inductive NativeRequestInputs
   /-- `CCompile`'s C file, by digest when `output?` is present and by path otherwise. -/
   | source (file : FilePath) (rel : String) (output? : Option RemoteExec.RecordOutput)
-  /-- A link's objects by their service digest: each one's path in the input root, its output on the service and its
-  local path. -/
-  | objects (objs : Array (String × RemoteExec.RecordOutput × FilePath))
-  /-- A link that takes a checked restore (`NativeArtifact.restored`), which has no output on the service: each object's
-  path in the input root and its local path. The request takes all of them by path. -/
-  | objectsByPath (objs : Array (String × FilePath))
+  /-- Each link input is either a checked local file or a recorded service output. -/
+  | objects (objs : Array (String × Option RemoteExec.RecordOutput × FilePath))
 
 /-- The inputs that the request takes by digest, each with the local path of the native artifact that made it. -/
 public def NativeRequestInputs.byDigest : NativeRequestInputs → Array (RemoteExec.Digest × FilePath)
   | .source file _ o? => o?.toArray.map fun o => (o.digest, file)
-  | .objects objs => objs.map fun (_, o, file) => (o.digest, file)
-  | .objectsByPath .. => #[]
+  | .objects objs => objs.filterMap fun (_, o?, file) => o?.map fun o => (o.digest, file)
 
 /-- The input digests that the answer identifies as lost. -/
 def lostInputs (r : Except RemoteExec.Error RemoteExec.RunResult) (byDigest : Array (RemoteExec.Digest × FilePath)) :
@@ -1202,9 +1197,7 @@ public def NativeAction.request (act : NativeAction) (s : RemoteSession) (ins : 
         Lean.Compiler.FFI.getCFlags' ++ #["-Wno-unused-command-line-argument"] ++ act.args
       (argv, #[output?.elim (remoteInputByPath rel file) (remoteInputByDigest rel)], #[])
     | .objects objs =>
-      link (objs.map fun (rel, o, _) => (rel, remoteInputByDigest rel o))
-    | .objectsByPath objs =>
-      link (objs.map fun (rel, file) => (rel, remoteInputByPath rel file))
+      link (objs.map fun (rel, o?, file) => (rel, o?.elim (remoteInputByPath rel file) (remoteInputByDigest rel)))
   let params : List (String × Json) := [
     ("argv", toJson argv),
     ("env", Json.mkObj [("PATH", s.cfg.path)]),
@@ -1335,13 +1328,13 @@ def saveNativeServiceOutput [MonadJobK m] (pkg : Package) (inputHash : Hash) (ta
       discardServiceOutputs pkg target #[(file, s!"expected {should}, {found}")] (next := "failing the job")
     failOutputIntegrity target #[(file, should)] "they still differ after Lake fetched them again"
 
-/-- The worker reports each output's path, Lake hash, and usage file digest. -/
-def lakeHashScript : String := r#"import Lean.Util.ModuleUsage.Basic
+/-- The worker reports each output's path and Lake hash. -/
+def lakeHashScript : String := r#"import Init
 
 def main (args : List String) : IO Unit := do
   for rel in args do
     let bytes ← IO.FS.readBinFile (System.FilePath.mk rel)
-    IO.println s!"{rel}\t{hash bytes}\t{(Lean.ModuleUsage.fileDigestOfBytes bytes).hex}"
+    IO.println s!"{rel}\t{hash bytes}"
 "#
 
 def heldHashRequest (s : RemoteSession) (target : String)
@@ -1358,7 +1351,7 @@ def heldHashRequest (s : RemoteSession) (target : String)
     ("target", s!"{target}:hashes")]
 
 def decodeHeldHashes (target : String) (rels : Array String) (result : RemoteExec.RunResult) :
-    Except PromotionError (Array (Hash × ModuleUsage.Digest)) := do
+    Except PromotionError (Array Hash) := do
   let bad (detail : String) := PromotionError.failed s!"hashing {target} on the build service failed: {detail}"
   unless result.exitCode == 0 && result.outputs.isEmpty do
     throw (bad s!"unexpected hash action result (exit code {result.exitCode})")
@@ -1367,15 +1360,13 @@ def decodeHeldHashes (target : String) (rels : Array String) (result : RemoteExe
   unless lines.length == rels.size do throw (bad "expected one hash for each requested output")
   let mut hashes := #[]
   for (rel, line) in rels.toList.zip lines do
-    let [actual, value, digest] := line.split '\t' |>.toList
+    let [actual, value] := line.split '\t' |>.toList
       | throw (bad s!"malformed hash line for {rel}")
     let some n := if value.all Char.isDigit then value.toNat? else none
       | throw (bad s!"invalid hash for {rel}")
-    let some d := ModuleUsage.Digest.ofHex? digest.copy
-      | throw (bad s!"invalid file digest for {rel}")
     unless actual == rel.toSlice && n < 2^64 do
       throw (bad s!"unexpected hash line for {rel}")
-    hashes := hashes.push (Hash.ofHashable n.toUInt64, d)
+    hashes := hashes.push (Hash.ofHashable n.toUInt64)
   return hashes
 
 def NativeAction.heldOutput (act : NativeAction) (s : RemoteSession)
@@ -1385,9 +1376,8 @@ def NativeAction.heldOutput (act : NativeAction) (s : RemoteSession)
       #[output.digest] (noteOutage := false) with
   | .error e => return .error (.ofError e epoch s!"hashing {act.target} on the build service failed: {e.message}")
   | .ok result => return (decodeHeldHashes act.target #[act.rel] result).map fun hashes =>
-    let (hash, digest) := hashes[0]!
-    {descr := artifactWithExt hash act.kind.cacheExt, path := act.file, mtime := 0,
-      held? := some {output with fileDigest? := some digest}}
+    {descr := artifactWithExt hashes[0]! act.kind.cacheExt, path := act.file, mtime := 0,
+      held? := some output}
 
 -- Keep a private name for a lost input before checking its digest. Cache reclamation
 -- can unlink the original path, but not the new link or copy.
@@ -1441,8 +1431,7 @@ partial def NativeArtifact.serviceOutput (a : NativeArtifact) (s : RemoteSession
 /--
 The inputs of a native action as its request takes them: a `CCompile`'s C file once its module has a service record,
 and a link's objects by their output on the service (`NativeArtifact.serviceOutput`), each promoted first if it has no
-record; a link that takes a checked restore, which has no output on the service, takes each of its objects by path, the
-others promoted first, so that no promotion writes a file that the request reads.
+record; a checked plain-cache object is supplied by path without changing the rest of the link's inputs.
 -/
 public partial def NativeAction.serviceInputs (act : NativeAction) (s : RemoteSession) :
     JobM (Except PromotionError NativeRequestInputs) := do
@@ -1461,9 +1450,7 @@ public partial def NativeAction.serviceInputs (act : NativeAction) (s : RemoteSe
       match ← a.serviceOutput s with
       | .ok o => objs := objs.push (a.action.rel, some o, file)
       | .error e => return .error e
-    return .ok <| match objs.mapM fun (rel, o?, file) => o?.map (rel, ·, file) with
-      | some objs => .objects objs
-      | none => .objectsByPath (objs.map fun (rel, _, file) => (rel, file))
+    return .ok (.objects objs)
 
 /-- The `run` request of a native action with its inputs (`NativeAction.serviceInputs`, `NativeAction.request`), and
 each input that it takes by digest with its local path. It fails when one of its names in the input root is absolute
@@ -1476,7 +1463,6 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
   let names := match ins with
     | .source _ rel _ => #[act.rel, rel]
     | .objects objs => #[act.rel] ++ objs.map (·.1)
-    | .objectsByPath objs => #[act.rel] ++ objs.map (·.1)
   if let .error e := checkInputRootNames act.target names then
     return .error e
   return .ok (act.request s ins skipCacheLookup, ins.byDigest)
@@ -1523,7 +1509,7 @@ public partial def rerunLostBlob (s : RemoteSession) (digest : RemoteExec.Digest
   let some a ← nativeArtifact? file
     | return .error (.failed s!"{file}: no native job of this build made it")
   return (← promoteOnce (← nativeBuildState).lostBlobRuns (.native digest) do
-    return (← a.action.promote s (skipCacheLookup := true)).map fun _ => ()).1
+    return (← a.action.promote s (skipCacheLookup := true) (expectedDigest? := some digest)).map fun _ => ()).1
 
 /--
 Runs the action of a promotion of the input `inputHash` of `pkg` with the request that `build` makes, and ends the
@@ -1593,7 +1579,8 @@ and the writes hold the input lock of the artifact's input under the hash from b
 restored instead, with no request, and leaves the same records (`NativeArtifact.restorePromoted?`), but not with
 `skipCacheLookup`, whose run puts a lost blob back on the service. Returns the output.
 -/
-public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession) (skipCacheLookup := false) :
+public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession) (skipCacheLookup := false)
+    (expectedDigest? : Option RemoteExec.Digest := none) :
     JobM (Except PromotionError RemoteExec.RecordOutput) := do
   let some a ← nativeArtifact? act.file
     | return .error (.failed s!"{act.target}: no native job of this build made it")
@@ -1603,6 +1590,9 @@ public partial def NativeAction.promote (act : NativeAction) (s : RemoteSession)
   promotionRun s msg a.pkg a.depTrace.hash (fun _ => act.serviceRequest s skipCacheLookup) found? fun result => do
   let some out := result.outputs.find? (·.rel == act.rel)
     | return .error (.failed (msg "the build service's run made no output"))
+  if let some expected := expectedDigest? then
+    unless out.digest == expected && a.output?.all (·.executable == out.executable) do
+      return .error (.failed (msg s!"replayed output {out.digest} does not match recorded output {expected}"))
   let record := RemoteExec.Record.ofOutputs result.action #[(act.kind.outputName, out.digest, out.executable)]
   let output : RemoteExec.RecordOutput := {digest := out.digest, executable := out.executable}
   let depTrace ← act.retrace s a.depTrace
@@ -1835,7 +1825,7 @@ public def materializeTogether (s : RemoteSession) (groups : Array (Array (Remot
 holds its input lock. A past-cache probe must never replay a lost output itself. -/
 public def hashHeldFiles [MonadJobK m] (s : RemoteSession) (target : String)
     (files : Array (String × FilePath × RemoteExec.RecordOutput)) (skipCacheLookup := false) (rerunLost := true) :
-    m (Except PromotionError (Option (Array (Hash × ModuleUsage.Digest)))) := ofJobK do
+    m (Except PromotionError (Option (Array Hash))) := ofJobK do
   if files.isEmpty then return .ok (some #[])
   let rels := files.map (·.1)
   let params := heldHashRequest s target files
