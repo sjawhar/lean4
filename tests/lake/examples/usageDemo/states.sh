@@ -26,13 +26,16 @@ demo_a_imports_n() {
   demo_w Demo/A.lean 'module' 'public import Demo.N' 'public def Demo.twice (n : Nat) : Nat := n + n'
 }
 
-# Step 3: N declares `Demo.helper`, the name C's `helper` looked up and did not find.
+# Step 3: N declares `Demo.helper`, the name C's `helper` looked up and did not find. Its body is exposed so that step
+# 4's exported theorem can unfold it; step 4 then differs from step 3 by the theorem alone.
 demo_n_helper() {
-  demo_w Demo/N.lean 'module' 'public def Demo.unrelated : Nat := 7' 'public def Demo.helper : String := "from N"'
+  demo_w Demo/N.lean 'module' 'public def Demo.unrelated : Nat := 7' \
+    '@[expose] public def Demo.helper : String := "from N"'
 }
 
 # Step 4: N adds a simp lemma that C's `simp` selects.
 demo_n_simp() {
-  demo_w Demo/N.lean 'module' 'public def Demo.unrelated : Nat := 7' 'public def Demo.helper : String := "from N"' \
+  demo_w Demo/N.lean 'module' 'public def Demo.unrelated : Nat := 7' \
+    '@[expose] public def Demo.helper : String := "from N"' \
     '@[simp] public theorem Demo.helper_eq : Demo.helper = "from N" := rfl'
 }
