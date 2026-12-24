@@ -90,11 +90,13 @@ reset_d() {
   (cd b && test_run build D)
 }
 
-# A control: `D` is rewritten with the same `sharedValue`, and `T.M` is kept.
+# A control: `D` is rewritten in another workspace during the build, with the same `sharedValue`. Its record is then
+# not the one this build's job for `D` handed the decision (C5 step 3), so `T.M` compiles (`binding`) rather than keep
+# over a record no producer of this build wrote, and the build succeeds.
 race 'printf "def sharedValue : Nat := 1\ndef other : Nat := 0\n" > dep/D.lean; (cd b && test_run build D)'
 test_exp $rc = 0
-match_text "Replayed T.M" race.log
-usage_kept race.dec T.M
+no_match_text "Replayed T.M" race.log
+usage_compiled race.dec T.M binding
 reset_d
 
 # `D` is rewritten in another workspace after this build read it, and before `T.M` is decided: what this build read of
