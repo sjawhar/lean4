@@ -1,0 +1,161 @@
+import Lean.Util.ModuleUsage.Contrib
+/-! The `.qtrace` and `.qcontrib` records, version 1 (C2 of `doc/dev/usage-trace.md`): a trace with three commands
+and one question of each kind (all four `const` fields) and a contribution record with every section round-trip
+byte for byte, and their bytes are the golden hex below. `decode?` refuses wrong magic, version 2, a table out of
+order, a row twice, trailing bytes, a wrong question count, a wrong question-table digest (for a contribution record,
+a `moduleDigest` that is not its sections'), and a record over 256 MiB; a record of exactly 256 MiB is refused for
+its bytes, not its size. `version?` reads the version alone. -/
+open Lean ModuleUsage
+
+def hex (b : ByteArray) : String :=
+  let d (v : UInt8) : Char := if v < 10 then Char.ofNat (48 + v.toNat) else Char.ofNat (87 + v.toNat)
+  b.foldl (init := "") fun s x => (s.push (d (x >>> 4))).push (d (x &&& 15))
+
+def printHex (b : ByteArray) : IO Unit := do
+  let mut i := 0
+  while i < b.size do
+    IO.println (hex (b.extract i (i + 32)))
+    i := i + 32
+
+def dg (n : Nat) : Digest := ⟨(n * 0x9E3779B97F4A7C15).toUInt64, (n + 1).toUInt64⟩
+
+def b32 (k : UInt8) : ByteArray := ⟨Array.replicate 32 k⟩
+
+def ordered (a b : Name) : Array Name := if Name.quickLt a b then #[a, b] else #[b, a]
+
+/-- One question of each kind, all four fields of `const`, in canonical order. -/
+def questions : Array (Question × Digest) :=
+  let qs : Array (Question × Digest) := #[
+    ({ kind := .const, names := #[`Nat.add], field := .semantic }, dg 1),
+    ({ kind := .const, names := #[`Nat.add], field := .exact }, dg 2),
+    ({ kind := .const, names := #[`Nat.add], field := .value }, dg 3),
+    ({ kind := .const, names := #[`Nat.succ], field := .sig }, dg 4),
+    ({ kind := .resolve, names := #[`Demo.helper] }, Digest.absent),
+    ({ kind := .ns, names := #[`Demo] }, dg 6),
+    ({ kind := .entry, names := #[`Lean.docStringExt, `Demo.f] }, dg 7),
+    ({ kind := .scope, names := #[`Lean.Meta.simpExtension, `Demo] }, dg 8),
+    ({ kind := .modEntries, names := #[`Lean.Meta.instanceExtension, `Demo.A] }, dg 9),
+    ({ kind := .header, names := #[`Demo.A] }, dg 10),
+    ({ kind := .index, names := #[`Lean.Meta.simpExtension], words := #[1, 0, 42, 0xffffffffffffffff] }, dg 11),
+    ({ kind := .inst, names := #[`Inhabited] }, dg 12),
+    ({ kind := .code, names := #[`Demo.f] }, dg 13),
+    ({ kind := .spec, words := #[0x0123456789abcdef, 0xfedcba9876543210] }, dg 14),
+    ({ kind := .whole, names := #[`Lean.Meta.simpExtension] }, dg 15),
+    ({ kind := .allConsts }, dg 16),
+    ({ kind := .allResolved }, dg 17),
+    ({ kind := .tables }, dg 18),
+    ({ kind := .inits }, Digest.absent),
+    ({ kind := .extra, names := #[`Demo.B] }, dg 20),
+    ({ kind := .closureLoads }, dg 21),
+    ({ kind := .module, names := #[`Demo.Bad] }, Digest.absent),
+    ({ kind := .modules }, dg 23),
+    ({ kind := .moduleIdx, names := #[`Demo.Foo] }, dg 24),
+    ({ kind := .moduleOrder, names := ordered `Demo.A `Demo.B }, dg 25),
+    ({ kind := .toolchainInfo }, dg 26)]
+  qs.qsort (compare ·.1 ·.1 == .lt)
+
+def idOf (q : Question) : Nat := (questions.findIdx? (·.1 == q)).getD 999
+
+def cmd (i : Nat) (asked : Array Question) (locals : Array (Question × Digest)) : CommandInfo :=
+  { idx := i, syntaxDigest := dg (100 + i), startState := dg (200 + i), endState := dg (300 + i),
+    startPos := 10 * i, stopPos := 10 * i + 9, positionRead := i == 1, nonPersistentWrite := i == 2,
+    questions := (asked.map idOf).qsort (· < ·),
+    localAnswers := (locals.map fun (q, d) => (idOf q, d)).qsort (·.1 < ·.1) }
+
+def docF : Question := { kind := .entry, names := #[`Lean.docStringExt, `Demo.f] }
+
+def trace : Trace := {
+  module := `Demo.C, identity := b32 0x11, githash := "0123456789abcdef0123456789abcdef01234567",
+  runtimeDigest := some (b32 0x22),
+  flags := #[(.sealed, "refusedDescriptor.Lean.docStringExt"), (.io, "noskip:compilerCode")],
+  questions,
+  commands := #[
+    cmd 0 #[{ kind := .resolve, names := #[`Demo.helper] }, { kind := .ns, names := #[`Demo] }] #[],
+    cmd 1 #[docF, { kind := .const, names := #[`Nat.add], field := .semantic }] #[(docF, dg 401)],
+    cmd 2 #[docF, { kind := .inst, names := #[`Inhabited] }] #[(docF, dg 402)]],
+  unattributed := #[idOf { kind := .allConsts }] }
+
+def refusal {α : Type} : Except String α → String
+  | .ok _ => "accepted"
+  | .error e => e
+
+#eval show IO Unit from do
+  let b := trace.encode
+  IO.println s!"trace: {b.size} bytes, version? {Trace.version? b}"
+  printHex b
+  match Trace.decode? b with
+  | .error e => IO.println s!"decode failed: {e}"
+  | .ok t => IO.println s!"decodes to the trace: {t == trace}, encodes back byte for byte: {t.encode == b}"
+
+#eval show IO Unit from do
+  let b := trace.encode
+  let q := trace.questions
+  IO.println s!"wrong magic: {refusal (Trace.decode? (b.set! 0 0x58))}, version? {Trace.version? (b.set! 0 0x58)}"
+  IO.println s!"version 2: {refusal (Trace.decode? (b.set! 4 2))}, version? {Trace.version? (b.set! 4 2)}"
+  IO.println s!"table out of order: {refusal (Trace.decode? (Trace.encode { trace with questions := q.swapIfInBounds 0 1 }))}"
+  IO.println s!"question twice: {refusal (Trace.decode? (Trace.encode { trace with questions := #[q[0]!] ++ q }))}"
+  IO.println s!"trailing bytes: {refusal (Trace.decode? (b.push 0))}"
+  IO.println s!"question count + 1: {refusal (Trace.decode? (b.set! 5 (b[5]! + 1)))}"
+  IO.println s!"question count - 1: {refusal (Trace.decode? (b.set! 5 (b[5]! - 1)))}"
+  IO.println s!"table digest: {refusal (Trace.decode? (b.set! 6 (b[6]! ^^^ 1)))}"
+
+def sortedBy {α : Type} (key : α → Name) (xs : Array α) : Array α := xs.qsort (Name.quickLt (key ·) (key ·))
+
+def contrib : Contrib := Contrib.withModuleDigest {
+  module := `Demo.N, isModule := true, isPrelude := false,
+  imports := #[{ module := `Init }, { module := `Demo.A, importAll := true, isExported := false, isMeta := true }],
+  outputs := #[("ir", b32 1), ("ir.sig", b32 2), ("olean", b32 3), ("olean.private", b32 4), ("olean.server", b32 5)],
+  sealedInternals := true,
+  consts := sortedBy (·.name) #[
+      { level := .exported, name := `Demo.helper, kinds := 1, semantic := dg 1, exact := dg 2, value := dg 3 },
+      { level := .exported, name := `Demo.N.x, kinds := 3, semantic := dg 4, exact := dg 5, sig := dg 6 }] ++
+    #[{ level := .private, name := `Demo.N.secret, kinds := 1, semantic := dg 7, exact := dg 8, value := dg 9 }],
+  namespaces := #[(.exported, `Demo, .public), (.private, `Demo.N, .private)],
+  entries := #[(`Lean.docStringExt, `Demo.helper, dg 10)],
+  scopedEntries := #[(`Lean.Meta.simpExtension, `Demo, dg 11)],
+  modEntries := #[(`Lean.Meta.instanceExtension, dg 12)],
+  index := #[(`Lean.Meta.simpExtension, #[0, 1, 42], dg 13)],
+  instances := #[(`Inhabited, dg 14)],
+  code := #[(`Demo.helper, dg 15)],
+  spec := #[(#[1, 2], dg 16)],
+  whole := #[(`Lean.Meta.simpExtension, dg 17)],
+  tables := some (dg 18), header := dg 19,
+  byCommand := #[
+    { idx := 0, rows := #[{ sec := .consts, names := #[`Demo.helper], words := #[1, 1], value := some (dg 20) }] },
+    { idx := 2, rows := #[
+      { sec := .entries, names := #[`Lean.docStringExt, `Demo.helper], value := some (dg 21) },
+      { sec := .tables, value := none }] }] }
+
+#eval show IO Unit from do
+  let b := contrib.encode
+  IO.println s!"contribution: {b.size} bytes, version? {Contrib.version? b}"
+  printHex b
+  match Contrib.decode? b with
+  | .error e => IO.println s!"decode failed: {e}"
+  | .ok c => IO.println s!"decodes to the record: {c == contrib}, encodes back byte for byte: {c.encode == b}"
+  let rebound := contrib.rebind #[("olean", b32 9), ("ir", b32 8)]
+  IO.println s!"rebind keeps moduleDigest: {rebound.moduleDigest == contrib.moduleDigest}, decodes: {refusal (Contrib.decode? rebound.encode)}"
+
+#eval show IO Unit from do
+  let b := contrib.encode
+  let cs := contrib.consts
+  IO.println s!"wrong magic: {refusal (Contrib.decode? (b.set! 0 0x58))}"
+  IO.println s!"version 2: {refusal (Contrib.decode? (b.set! 4 2))}"
+  IO.println s!"section out of order: {refusal (Contrib.decode? (Contrib.withModuleDigest { contrib with consts := cs.swapIfInBounds 0 1 }).encode)}"
+  IO.println s!"row twice: {refusal (Contrib.decode? (Contrib.withModuleDigest { contrib with consts := #[cs[0]!] ++ cs }).encode)}"
+  IO.println s!"trailing bytes: {refusal (Contrib.decode? (b.push 0))}"
+  IO.println s!"moduleDigest not the sections': {refusal (Contrib.decode? (Contrib.encode { contrib with moduleDigest := dg 99 }))}"
+
+/-- `n` zero bytes, made by doubling, so that the interpreter runs no loop per byte. -/
+def zeros (n : Nat) : ByteArray := Id.run do
+  let mut half : ByteArray := ⟨#[0]⟩
+  while 2 * half.size ≤ n / 2 do half := half ++ half
+  let mut b := ByteArray.emptyWithCapacity n
+  while b.size + half.size ≤ n do b := b ++ half
+  return b ++ ⟨Array.replicate (n - b.size) 0⟩
+
+#eval show IO Unit from do
+  let b := zeros maxRecordSize
+  IO.println s!"exactly 256 MiB ({b.size} bytes): trace {refusal (Trace.decode? b)}, contribution {refusal (Contrib.decode? b)}"
+  let b := zeros (maxRecordSize + 1)
+  IO.println s!"over 256 MiB ({b.size} bytes): trace {refusal (Trace.decode? b)}, contribution {refusal (Contrib.decode? b)}"
