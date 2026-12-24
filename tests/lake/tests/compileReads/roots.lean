@@ -120,7 +120,7 @@ def verdictOf (dir : FilePath) (sysroot : String) (es : Array (Array String)) (r
     #[p, "open", phases, "file:1:0.000000000:0.000000000", "1", "2", "0", ""]
   let listed : Std.HashSet String := ({} : Std.HashSet String).insert s!"{tc}/bin/g" |>.insert x
   let filter (es : Array (Array String)) (listed := listed) :=
-    Lean.ReadRecord.filterEntries dir.toString tc s!"{tc}/lib/lean" es (listed := listed)
+    Lean.ReadRecord.filterEntries dir.toString tc s!"{tc}/lib/lean" es (listed? := some listed)
   -- `bin/f` is under the sysroot as spelled, and really under the libDir's real path only: it stays
   let (kept, filtered) ← filter #[entry s!"{tc}/bin/f"]
   check (kept == #[entry s!"{tc}/bin/f"] && filtered.isEmpty)
