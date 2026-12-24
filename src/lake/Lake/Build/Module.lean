@@ -3378,8 +3378,14 @@ def Module.noteServiceRecords (mod : Module) (presetup : ModulePreSetup) (setup?
     return !(← file.pathExists) || (← sha256File file).hex != d.hash
   if let some (d, file) := mismatch? then
     logVerbose s!"{mod.name}: no store entry: {file} does not hold the bytes of the service's digest {d.hash}"
-  else if reads.known && contribSha?.isSome && (← mod.qtraceFile.pathExists) then
-    if let .ok spec ← mod.usageSpec presetup (← setup?.getDM (mkModuleSetup mod presetup)) then
+  else if !reads.known then
+    logVerbose s!"{mod.name}: no store entry: the service compile's read record is not known"
+  else if contribSha?.isNone || !(← mod.qtraceFile.pathExists) then
+    logVerbose s!"{mod.name}: no store entry: the service returned no question trace or contribution record"
+  else
+    match ← mod.usageSpec presetup (← setup?.getDM (mkModuleSetup mod presetup)) with
+    | .error e => logVerbose s!"{mod.name}: no store entry: {e}"
+    | .ok spec =>
       let files ← Lake.Usage.outputParts.filterMapM fun part => do
         let some file := mod.outputPartFile? part | return none
         return if ← file.pathExists then some (part, file) else none
