@@ -87,10 +87,6 @@ opaque EnvExtensionStateSpec : (α : Type) × Inhabited α := ⟨Unit, ⟨()⟩�
 @[expose] def EnvExtensionState : Type := EnvExtensionStateSpec.fst
 instance : Inhabited EnvExtensionState := EnvExtensionStateSpec.snd
 
--- Stand-in for S1U1aRecords' recorder of `modulesUnder`'s `anyRuntimeIR` (`Lean.Util.UsedByChecks`), with its
--- signature, until that unit's recorder is merged; it goes then.
-@[inline] def noteModulesUnderAnyRuntimeIR {α : Type} (_pfx : @& Name) (x : α) : α := x
-
 /--
 A handle on an imported module: its position in the import order, private, and its name. Code reads the position only
 through `toNat`, `ToString` and `Repr`, which record a `moduleIdx` question for the module, and the order of two handles

@@ -816,7 +816,7 @@ private def isAccessiblePrivateName (env : Environment) (declName : Name) : Bool
     match env.getModuleIdxFor? declName with
     | some modIdx =>
       -- Imported private: accessible only in module system with `import all`
-      env.header.isModule && env.header.modules[modIdx]?.any (·.importAll)
+      env.header.isModule && (env.header.importOf modIdx).importAll
     | none =>
       -- Local private: always accessible
       true
