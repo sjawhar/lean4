@@ -152,10 +152,11 @@ def run (proxy : Reclient) (action : ReclientAction) : IO (Except Error RunResul
     outputs := log.outputs.map fun o => {rel := o.rel, digest := o.digest, executable := o.executable}
   }
 
-def clientIO (action : IO (Except Error α)) (code := ErrorCode.invalid) : BaseIO (Except Error α) := do
+def clientIO (action : IO (Except Error α)) (failure : String → Error := ({code := .invalid, message := ·})) :
+    BaseIO (Except Error α) := do
   match ← action.toBaseIO with
   | .ok x => return x
-  | .error e => return .error {code, message := toString e}
+  | .error e => return .error (failure (toString e))
 
 /-- Verify the compiler on the selected worker before trusting its module outputs. -/
 public def probe (cfg : ClientConfig) : BaseIO (Except Error Json) :=
@@ -213,10 +214,11 @@ def makeAction (cfg : ClientConfig) (data : Json) : Except String ReclientAction
     target := ← o.get "target"
   }
 
-/-- A local failure, such as staged bytes that do not match their digest, is `INTERNAL`: it is not the service's
-refusal (`INVALID`), which a caller can answer by sending the source by path. -/
+/-- An exception while Lake stages or sends the request, such as staged bytes that do not match their digest, is
+`INTERNAL` with the log code `request`: it is not the service's refusal (`INVALID`), which a caller can answer by
+sending the source by path. -/
 public def execute (cfg : ClientConfig) (params : Json) : BaseIO (Except Error RunResult) :=
-  clientIO (code := .internal) do
+  clientIO (failure := ({code := .internal, codeText := "request", message := ·})) do
     let request : Except String (ReclientAction × Array String) := do
       let fields ← JsonObject.fromJson? params
       return (← makeAction cfg params, ← fields.getD "discardOutputs" #[])

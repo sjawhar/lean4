@@ -14,6 +14,7 @@ public import Lake.Config.Monad
 public import Lake.Config.Module
 public import Lean.Setup
 import Init.Data.Iterators.Consumers.Collect
+import Init.Data.String.Legacy
 import Init.Data.String.Search
 import Lake.Build.CcIdentity
 import Lake.Build.InputLock
@@ -1404,6 +1405,14 @@ def pinLostInput (digest : RemoteExec.Digest) (file pin : FilePath) :
   unless info.byteSize == digest.size.toUInt64 do return none
   return if (← sha256File pin).hex == digest.hash then some pin else none
 
+/-- The module output group of `file`: its directory and the file name before the first `.`. One action makes all of a
+module's outputs (`M.olean`, `M.olean.server`, `M.ilean`, `M.ir`, ...). -/
+def moduleOutputGroup (file : FilePath) : String :=
+  let stem := match (file.fileName.getD "").splitOn "." with
+    | stem :: _ => stem
+    | [] => ""
+  s!"{(file.parent.map toString).getD ""}/{stem}"
+
 mutual
 
 /--
@@ -1469,13 +1478,14 @@ partial def NativeAction.serviceRequest (act : NativeAction) (s : RemoteSession)
 
 /--
 Recover each lost service input that `lost` names from verified checkout or local cache bytes; if neither supplies it,
-replay its original producer. With `others`, each other input taken by digest (`byDigest`) that verified local bytes
-supply goes by path too: reclient names only the first missing input of a launch, so its upload then restores every
-lost blob that this machine has. `pinned` are the inputs that earlier rounds of the same request recovered by path,
-and the result adds this round's to them. A recovered upload keeps the same neutral path and digest.
+replay its original producer. reclient names only the first missing input of a launch, and one action makes all of a
+module's outputs, so each other input taken by digest (`byDigest`) of the same module output group as a lost one
+(`moduleOutputGroup`) also goes by path where verified local bytes supply it: one upload then restores that module's
+lost blobs. `pinned` are the inputs that earlier rounds of the same request recovered by path, and the result adds
+this round's to them. A recovered upload keeps the same neutral path and digest.
 -/
 partial def remakeLost (s : RemoteSession) (lost byDigest : Array (RemoteExec.Digest × FilePath))
-    (pinned : Array (RemoteExec.Digest × FilePath × FilePath)) (others : Bool)
+    (pinned : Array (RemoteExec.Digest × FilePath × FilePath))
     (build : Array (RemoteExec.Digest × FilePath) →
       JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
     (pins : FilePath) : JobM (Except PromotionError
@@ -1496,11 +1506,11 @@ partial def remakeLost (s : RemoteSession) (lost byDigest : Array (RemoteExec.Di
       byPath := byPath.push (digest, file, pin)
     else if let .error pe ← rerunLostBlob s digest file then
       return .error pe
-  if others then
-    for (digest, file) in byDigest, i in [lost.size:lost.size + byDigest.size] do
-      unless lost.any (·.1 == digest) || byPath.any (·.1 == digest) do
-        if let some pin ← pinLocal i digest file then
-          byPath := byPath.push (digest, file, pin)
+  let groups := lost.map (moduleOutputGroup ·.2)
+  for (digest, file) in byDigest, i in [lost.size:lost.size + byDigest.size] do
+    if groups.contains (moduleOutputGroup file) && !lost.any (·.1 == digest) && !byPath.any (·.1 == digest) then
+      if let some pin ← pinLocal i digest file then
+        byPath := byPath.push (digest, file, pin)
   let (params, byDigest) ← match ← build (byPath.map fun (digest, _, path) => (digest, path)) with
     | .ok r => pure r
     | .error e => return .error e
@@ -1577,7 +1587,7 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
       for round in [:byDigest.size] do
         recovered := recovered ++ lost.map (·.1)
         let (params, next, nowPinned) ←
-          match ← remakeLost s lost byDigest pinned (round == 0) build (pins / toString round) with
+          match ← remakeLost s lost byDigest pinned build (pins / toString round) with
           | .ok r => pure r
           | .error e => return .error e
         if let some a ← lock then return .ok a
@@ -1659,12 +1669,12 @@ that it takes by digest with its local path: a native artifact of this build, an
 dynlib that no native job of this build made, by its trace's record (`nativeServiceOutput`)), and returns the answer
 with `remoteEpoch`, read before the request was sent. When the answer is `UNAVAILABLE` with `missing` naming one of
 those digests, the service lost that blob (contract C5.1), and `build` makes the request again (`remakeLost`): after
-the producer of such a blob runs once more past the action cache, or with such an import's output by path, and, in
-the first round, with each other input taken by digest that verified local bytes supply by path too. reclient names
-only the first missing input of a launch, so the answer to that request can name another lost input: while each
-answer names only lost inputs that no earlier round of this request recovered, the request is made and sent again,
-at most once for each input that the first request took by digest. An answer that names a recovered input again, or
-the last round's, fails the request with the service's error.
+the producer of such a blob runs once more past the action cache, or with such an import's output by path, and with
+each other output of the same module that the request takes by digest and that verified local bytes supply by path
+too (`moduleOutputGroup`). reclient names only the first missing input of a launch, so the answer to that request can
+name another lost input: while each answer names only lost inputs that no earlier round of this request recovered, the
+request is made and sent again, at most once for each input that the first request took by digest. An answer that
+names a recovered input again, or the last round's, fails the request with the service's error.
 A lost input that no job of this build made fails the request (`rerunLostBlob`). `build` runs here in this function's
 monad, so that in a `JobK` caller its waits hold no worker, and in `JobM` when `remakeLost` prepares the request again.
 With `noteOutage` false, an unavailable result does not change the session's decision.
@@ -1689,7 +1699,7 @@ public def runRetryingLost [MonadJobK m] (s : RemoteSession)
     for round in [:byDigest.size] do
       recovered := recovered ++ lost.map (·.1)
       let (params, next, nowPinned) ←
-        match ← remakeLost s lost byDigest pinned (round == 0) build (pins / toString round) with
+        match ← remakeLost s lost byDigest pinned build (pins / toString round) with
         | .ok r => pure r
         | .error e => return .error e
       let (epoch, answer) ← runPreparedAction s params (next.map (·.1)) retryInvalid? noteOutage
