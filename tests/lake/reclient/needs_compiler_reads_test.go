@@ -15,21 +15,24 @@ import (
 )
 
 // With the compiler's reads recorded, the module's source is staged at src/Q/R.lean and, as an alias, at Q/R.lean,
-// the path the compiler is handed. A declared input naming that source by another spelling (srcDir "." spells the
-// source <pkg>/././Q/R.lean, the need <pkg>/Q/R.lean) must not be staged at Q/R.lean again: reclient staging refuses
-// a path staged twice before it launches rewrapper, with "duplicate reclient input path: Q/R.lean". The loopback
-// worker's compiler has no --reads, so the request is captured and refused unexecuted.
+// the path the compiler is handed. A declared input naming that source by another spelling must not be staged at
+// Q/R.lean again: reclient staging refuses a path staged twice before it launches rewrapper, with "duplicate reclient
+// input path: Q/R.lean". Lake's join drops a srcDir of "." but keeps "./", so srcDir "./" spells the source
+// <pkg>/.//Q/R.lean against the need's <pkg>/Q/R.lean, and a need path "./Q/R.lean" spells the need <pkg>/./Q/R.lean
+// against the source's <pkg>/Q/R.lean. The loopback worker's compiler has no --reads, so the request is captured and
+// refused unexecuted.
 func TestRemoteNeedsStageTheSourceOnceWhenTheCompilerRecordsReads(t *testing.T) {
 	const source = "def sourceReadsNeed : Nat := 9385\n"
 	const captured = "captured the module request; no compile executed"
-	for _, tc := range []struct{ name, need string }{
-		{"input-file", "[[input_file]]\nname = \"own\"\npath = \"Q/R.lean\"\n"},
-		{"input-dir", "[[input_dir]]\nname = \"own\"\npath = \"Q\"\n"},
+	for _, tc := range []struct{ name, srcDir, need string }{
+		{"input-file", "./", "[[input_file]]\nname = \"own\"\npath = \"Q/R.lean\"\n"},
+		{"input-dir", "./", "[[input_dir]]\nname = \"own\"\npath = \"Q\"\n"},
+		{"dotted-input-file", ".", "[[input_file]]\nname = \"own\"\npath = \"./Q/R.lean\"\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := startCachePolicyCase(t)
 			root := writeCacheTestTree(t, "needsReads", map[string]string{"Q/R.lean": source})
-			config := "name = \"needsReads\"\nsrcDir = \".\"\n" + tc.need +
+			config := "name = \"needsReads\"\nsrcDir = \"" + tc.srcDir + "\"\n" + tc.need +
 				"[[lean_lib]]\nname = \"L\"\nroots = [\"Q.R\"]\nneeds = [\"own\"]\n"
 			integrityOK(t, os.WriteFile(filepath.Join(root, "lakefile.toml"), []byte(config), 0644))
 			install := readRecordToolchain(t, c.lean)
