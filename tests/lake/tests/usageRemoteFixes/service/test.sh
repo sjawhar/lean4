@@ -126,7 +126,7 @@ case_unadmitted() (
 )
 
 # The cases named by `USAGE_REMOTE_FIXES_CASES` (separated by commas), else all of them; each runs alone
-cases=${USAGE_REMOTE_FIXES_CASES:-case_promoted}
+cases=${USAGE_REMOTE_FIXES_CASES:-case_promoted,case_unadmitted}
 for c in ${cases//,/ }; do
   echo "# ${c#case_}"
   "$c"

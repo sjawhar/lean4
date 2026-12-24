@@ -772,6 +772,25 @@ public def useService (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) : Job
       return true
 
 /--
+The fallback for a job whose module needs a compile while the toolchain is not admitted (`Lake.usageAdmission`): every
+reuse route is off then, the service's action cache included, so the module can compile only on this machine, which
+only the fallback `local` allows. A refused service fails the job whatever the fallback, and a confirmed toolchain
+mismatch fails it under `wait` or `fail`, as in `useService`; any other decision fails it under `wait` or `fail` with
+code `toolchain-unverified` and the message `msg`. A failure puts its code in `outcome`; under `local` the job goes on
+to compile here.
+-/
+public def localUnadmitted (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (msg : String) : JobM Unit := do
+  match ← ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback with
+  | .refused refusal => failRefused s outcome refusal
+  | .toolchainMismatch mismatch =>
+    if s.cfg.fallback != .compileLocally then failMismatch s outcome mismatch
+    warnToolchainMismatch mismatch
+  | .active | .unreachable _ =>
+    unless s.cfg.fallback == .compileLocally do
+      outcome.set (.error "toolchain-unverified")
+      error msg
+
+/--
 Whether the build uses the service: not `--no-build`, which sends no request, and the service answers by this process's
 decision (`ensureDecision`, as `useService` reads it), so that `useService` would answer `true` at once, with no wait
 for the service and no failure of the job. `NativeAction.fetch` and `Module.fetchRemote` read it to decide whether a
