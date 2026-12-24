@@ -359,7 +359,10 @@ run_case() {
   fi
 }
 
+# CASES: the cases to run, separated by spaces or commas (a value that `TEST_ENV` carries has no space); unset, this
+# slice's share of `all_cases`
 cases=${CASES:-}
+cases=${cases//,/ }
 if [ -z "$cases" ]; then
   i=0
   for c in $all_cases; do
