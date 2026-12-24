@@ -118,7 +118,10 @@ public structure Env where
   If `none`, no suitable system directory for the cache exists.
   -/
   lakeSystemCache? : Option Cache := none
-  /-- The path to the system Lake configuration (i.e., `LAKE_CONFIG`). -/
+  /--
+  The path to the system Lake configuration (i.e., `LAKE_CONFIG`; else the usage-store default of
+  `remoteCacheSettings`, else `~/.lake/config.toml`).
+  -/
   lakeConfig? : Option FilePath
   /-- The authentication key for cache uploads (i.e., `LAKE_CACHE_KEY`). -/
   cacheKey? : Option String
@@ -130,7 +133,8 @@ public structure Env where
   cacheService? : Option CacheServiceName
   /--
   The shell command that prints the bearer token of the remote cache service
-  (i.e., `LAKE_CACHE_TOKEN_CMD`; see `CacheToken.get?`).
+  (i.e., `LAKE_CACHE_TOKEN_CMD`, else the usage-store default of `remoteCacheSettings`; see
+  `CacheToken.get?`).
   Lake does not add it to `baseVars`; a process Lake starts inherits it from Lake's own
   environment, as it does `LAKE_CACHE_KEY`. The token itself is never passed on. The command runs
   in a session of its own (so a Ctrl-C that stops Lake does not stop it), and Lake kills it after
@@ -138,7 +142,8 @@ public structure Env where
   -/
   cacheTokenCmd? : Option String := none
   /--
-  The name of the `s3` cache service that the cache token is sent to (i.e., `LAKE_REMOTE_CACHE`).
+  The name of the `s3` cache service that the cache token is sent to (i.e., `LAKE_REMOTE_CACHE`,
+  else the usage-store default of `remoteCacheSettings`).
   Lake does not add it to `baseVars`; a process Lake starts inherits it from Lake's own
   environment.
   -/
@@ -255,6 +260,51 @@ def ElanInstall.lakeToolchainCache (elan : ElanInstall) (toolchain : String) : C
   else
     some (elan.lakeToolchainCache toolchain)
 
+/--
+The directory of the build service's client settings, from which Lake takes its usage-store
+defaults (`remoteCacheSettings`): `lake-usage.toml`, the configuration of the `lake-usage` cache
+service, and `storage-token.sh`, which prints its token.
+-/
+public def buildServiceDir : FilePath := "/etc/theorem/build-service"
+
+/-- The cache service that Lake's usage-store defaults name (`remoteCacheSettings`). -/
+public def defaultRemoteCache : String := "lake-usage"
+
+/-- `s` as one word of a `sh` command: as it is when it holds only `[A-Za-z0-9_./-]`, else quoted. -/
+def shellWord (s : String) : String :=
+  if !s.isEmpty && s.all fun c => c.isAlphanum || c == '_' || c == '.' || c == '/' || c == '-' then s
+  else "'" ++ s.replace "'" "'\\''" ++ "'"
+
+/--
+The remote cache service, the Lake configuration and the token command of a Lake process, from the
+values of `LAKE_REMOTE_CACHE` (`remoteCache`), `LAKE_CONFIG` (`lakeConfig`) and
+`LAKE_CACHE_TOKEN_CMD` (`tokenCmd`) in its environment, with Lake's usage-store defaults from the
+directory `dir` (`buildServiceDir`). The defaults apply when `LAKE_REMOTE_CACHE` is unset or blank,
+`LAKE_CONFIG` is unset or names `dir/lake-usage.toml` itself (as a Lake process that took these
+defaults passes it to the processes it starts, through `baseVars`), and `dir/lake-usage.toml` and
+`dir/storage-token.sh` are both regular files: then the service is `lake-usage`, the configuration
+`dir/lake-usage.toml`, and the token command `dir/storage-token.sh`, unless `LAKE_CACHE_TOKEN_CMD`
+is set and not blank. Otherwise each is what its variable says, as before: an unset or blank
+`LAKE_REMOTE_CACHE` or `LAKE_CACHE_TOKEN_CMD` is none, and an unset `LAKE_CONFIG` is
+`~/.lake/config.toml`, while an empty `LAKE_CONFIG` is set and names no configuration file.
+-/
+public def remoteCacheSettings (dir : FilePath) (userHome? : Option FilePath)
+    (remoteCache lakeConfig tokenCmd : Option String) :
+    BaseIO (Option String × Option FilePath × Option String) := do
+  let remoteCache? := remoteCache.map (·.trimAscii.copy) |>.filter (!·.isEmpty)
+  let tokenCmd? := tokenCmd.filter (!·.trimAscii.isEmpty)
+  let config := dir / "lake-usage.toml"
+  let token := dir / "storage-token.sh"
+  let isFile (p : FilePath) : BaseIO Bool := do
+    return match ← p.metadata.toBaseIO with
+      | .ok m => m.type matches .file
+      | .error _ => false
+  if remoteCache?.isNone && (lakeConfig.isNone || lakeConfig == some config.toString) then
+    if (← isFile config) && (← isFile token) then
+      return (some defaultRemoteCache, some config, tokenCmd? <|> some (shellWord token.toString))
+  let lakeConfig? := (lakeConfig.map FilePath.mk) <|> userHome?.map (· / ".lake" / "config.toml")
+  return (remoteCache?, lakeConfig?, tokenCmd?)
+
 namespace Env
 
 /-- Compute the Lean toolchain string used by Lake from the process environment. -/
@@ -290,15 +340,18 @@ public def computeCache? (elan? : Option ElanInstall) (toolchain : String) : Bas
 
 /--
 Compute a `Lake.Env` object from the given installs
-and the set environment variables.
+and the set environment variables. `settingsDir` is the directory of Lake's usage-store defaults
+(`remoteCacheSettings`); only a test gives another than `buildServiceDir`.
 -/
 public def compute
   (lake : LakeInstall) (lean : LeanInstall) (elan? : Option ElanInstall)
-  (noCache : Option Bool := none)
+  (noCache : Option Bool := none) (settingsDir : FilePath := buildServiceDir)
 : EIO String Env := do
   let reservoirBaseUrl ← getUrlD "RESERVOIR_API_BASE_URL" "https://reservoir.lean-lang.org/api"
   let toolchain ← computeToolchain
   let userHome? ← getUserHome?
+  let (remoteCache?, lakeConfig?, cacheTokenCmd?) ← remoteCacheSettings settingsDir userHome?
+    (← IO.getEnv "LAKE_REMOTE_CACHE") (← IO.getEnv "LAKE_CONFIG") (← IO.getEnv "LAKE_CACHE_TOKEN_CMD")
   addCacheDirs userHome? toolchain {
     lake, lean, elan?,
     pkgUrlMap := ← computePkgUrlMap
@@ -307,13 +360,13 @@ public def compute
     enableArtifactCache? := (← IO.getEnv "LAKE_ARTIFACT_CACHE").bind envToBool?
     restoreAllArtifacts? := (← IO.getEnv "LAKE_RESTORE_ARTIFACTS").bind envToBool?
     leanEnv := ← computeLeanEnv
-    lakeConfig? := (← IO.getEnv "LAKE_CONFIG") <|> userHome?.map (· / ".lake" / "config.toml" |>.toString)
+    lakeConfig?
     cacheKey? := (← IO.getEnv "LAKE_CACHE_KEY").map (·.trimAscii.copy)
     cacheArtifactEndpoint? := (← IO.getEnv "LAKE_CACHE_ARTIFACT_ENDPOINT").map normalizeUrl
     cacheRevisionEndpoint? := (← IO.getEnv "LAKE_CACHE_REVISION_ENDPOINT").map normalizeUrl
     cacheService? := (← IO.getEnv "LAKE_CACHE_SERVICE").map (.ofString ·.trimAscii.copy)
-    cacheTokenCmd? := (← IO.getEnv "LAKE_CACHE_TOKEN_CMD").filter (!·.trimAscii.isEmpty)
-    remoteCache? := (← IO.getEnv "LAKE_REMOTE_CACHE").map (·.trimAscii.copy) |>.filter (!·.isEmpty)
+    cacheTokenCmd?
+    remoteCache?
     remoteExec? := ← computeRemoteExec
     remoteCacheQueue := ((← IO.getEnv "LAKE_REMOTE_CACHE_QUEUE").bind envToBool?).getD false
     remoteCacheClaims := ((← IO.getEnv "LAKE_REMOTE_CACHE_CLAIMS").bind envToBool?).getD true

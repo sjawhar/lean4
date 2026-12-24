@@ -1730,6 +1730,95 @@ extern "C" LEAN_EXPORT obj_res lean_io_symlink_metadata(b_obj_arg filename) {
 #endif
 }
 
+#ifndef LEAN_WINDOWS
+/* Why `st` fails Lake's trust check (`lean_io_check_trusted_file`): owned by neither root nor `owner`, or writable by its
+   group or others; empty if it passes. */
+static std::string trust_failure(struct stat const & st, uint32 owner) {
+    if (st.st_uid != 0 && st.st_uid != owner)
+        return "owned by uid " + std::to_string(st.st_uid) + ", not by root";
+    if (st.st_mode & (S_IWGRP | S_IWOTH)) {
+        std::ostringstream out;
+        out << "writable by its group or others (mode " << std::oct << (st.st_mode & 07777) << ")";
+        return out.str();
+    }
+    return "";
+}
+#endif
+
+/*
+  Lake's trust check of a settings file (`Lake.checkTrustedFile`): whether the absolute path `filename`, opened without
+  following a symbolic link (`O_NOFOLLOW`, then `fstat` on the opened file), is a regular file owned by root and not
+  writable by its group or others, and whether each directory above it, read with `lstat` (so a symbolic link is no
+  directory) from its parent up to `top` (`/`; another only in tests), is too. `owner` is a uid that counts as root
+  (0; another only in tests, which cannot own files as root). Returns `none` when the file passes, else
+  `some "<path>: <why>"` for the first path that fails. Only Lake calls it, outside any compile, so a read record
+  does not observe it.
+*/
+extern "C" LEAN_EXPORT obj_res lean_io_check_trusted_file(b_obj_arg filename, uint32 owner, b_obj_arg top_name) {
+    auto fail = [](std::string const & path, std::string const & why) {
+        return io_result_mk_ok(mk_option_some(mk_string(path + ": " + why)));
+    };
+#ifdef LEAN_WINDOWS
+    (void)owner; (void)top_name;
+    return fail(string_cstr(filename), "Windows has no owner check");
+#else
+    const char* fname = string_cstr(filename);
+    if (strlen(fname) != lean_string_size(filename) - 1) return mk_embedded_nul_error(filename);
+    const char* tname = string_cstr(top_name);
+    if (strlen(tname) != lean_string_size(top_name) - 1) return mk_embedded_nul_error(top_name);
+    // the path's components, which must be plain names
+    std::vector<std::string> parts;
+    {
+        std::string raw(fname);
+        if (raw.empty() || raw[0] != '/') return fail(raw, "not an absolute path");
+        size_t i = 0;
+        while (i < raw.size()) {
+            size_t j = raw.find('/', i);
+            if (j == std::string::npos) j = raw.size();
+            std::string part = raw.substr(i, j - i);
+            if (part == "." || part == "..") return fail(raw, "not a normal path");
+            if (!part.empty()) parts.push_back(part);
+            i = j + 1;
+        }
+        if (parts.empty()) return fail(raw, "not a file");
+    }
+    auto join = [&](size_t n) {
+        std::string p;
+        for (size_t k = 0; k < n; k++) p += "/" + parts[k];
+        return p.empty() ? std::string("/") : p;
+    };
+    std::string path = join(parts.size());
+    std::string top(tname);
+    while (top.size() > 1 && top.back() == '/') top.pop_back();
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        return fail(path, e == ELOOP ? std::string("a symbolic link") : std::string(strerror(e)));
+    }
+    struct stat st;
+    int r = fstat(fd, &st);
+    int e = errno;
+    close(fd);
+    if (r != 0) return fail(path, strerror(e));
+    if (!S_ISREG(st.st_mode)) return fail(path, "not a regular file");
+    std::string why = trust_failure(st, owner);
+    if (!why.empty()) return fail(path, why);
+    bool reached_top = false;
+    for (size_t n = parts.size(); n-- > 0 && !reached_top;) {
+        std::string dir = join(n);
+        struct stat ds;
+        if (lstat(dir.c_str(), &ds) != 0) return fail(dir, strerror(errno));
+        if (S_ISLNK(ds.st_mode)) return fail(dir, "a symbolic link");
+        if (!S_ISDIR(ds.st_mode)) return fail(dir, "not a directory");
+        why = trust_failure(ds, owner);
+        if (!why.empty()) return fail(dir, why);
+        reached_top = dir == top;
+    }
+    if (!reached_top) return fail(path, top + " is not one of its directories");
+    return io_result_mk_ok(mk_option_none());
+#endif
+}
+
 /* System.FilePath.isSameFile : (@& FilePath) → (@& FilePath) → IO Bool */
 extern "C" LEAN_EXPORT obj_res lean_io_is_same_file(b_obj_arg p1, b_obj_arg p2) {
     uv_stat_t st[2];
