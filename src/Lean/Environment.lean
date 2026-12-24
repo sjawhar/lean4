@@ -1731,7 +1731,7 @@ def mainModule (env : Environment) : Name :=
   env.header.mainModule
 
 def isConstructor (env : Environment) (declName : Name) : Bool :=
-  env.findAsync? declName |>.any (·.kind == .ctor)
+  env.findConstSig? declName |>.any (·.kind == .ctor)
 
 def isSafeDefinition (env : Environment) (declName : Name) : Bool :=
   match env.findAsync? declName with

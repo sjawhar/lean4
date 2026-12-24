@@ -28,13 +28,13 @@ def withEnv [Monad m] [MonadFinally m] [MonadEnv m] (env : Environment) (x : m �
     setEnv saved
 
 def isInductiveCore (env : Environment) (declName : Name) : Bool :=
-  env.findAsync? declName matches some { kind := .induct, .. }
+  env.findConstSig? declName matches some { kind := .induct, .. }
 
 def isInductive [Monad m] [MonadEnv m] (declName : Name) : m Bool :=
   return isInductiveCore (← getEnv) declName
 
 def isRecCore (env : Environment) (declName : Name) : Bool :=
-  env.findAsync? declName matches some { kind := .recursor, .. }
+  env.findConstSig? declName matches some { kind := .recursor, .. }
 
 def isRec [Monad m] [MonadEnv m] (declName : Name) : m Bool :=
   return isRecCore (← getEnv) declName
