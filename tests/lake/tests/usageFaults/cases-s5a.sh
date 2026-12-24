@@ -147,7 +147,7 @@ s5a_libset_join_check() { uf_expect T.B compile question '^whole '; }
 ## `myG _`) runs in B's `simp`: code outside the toolchain ran on the simp set. Mutants that drop each fallback
 ## (`linux-2693/s5a-mutant-no-ownchk`, `linux-2693/s5a-mutant-no-libsimp`) keep B, and the case fails (EXPECT=fail).
 s5a_zjoin=('import T.A' 'def zNew (n : Nat) : Nat := n' '@[simp] theorem zNew_eq (n : Nat) : zNew n = n := rfl')
-s5a_ownchk_b=$'def b0 : Nat := x0\nattribute [local irreducible] myW\ndef v : Nat := by\n  first | (suffices _h : myW 3 = 3 from 1; (simp [myW_eq]); done) | exact 2\n#reduce v'
+s5a_ownchk_b=$'def b0 : Nat := x0\nset_option allowUnsafeReducibility true in\nattribute [local irreducible] myW\ndef v : Nat := by\n  first | (suffices _h : myW 3 = 3 from 1; (simp [myW_eq]); done) | exact 2\n#reduce v'
 s5a_ownchk_s0() {
   jr_package
   jr_a 'def myR (n : Nat) : Nat := n' '@[reducible] def myW (n : Nat) : Nat := myR n' \
