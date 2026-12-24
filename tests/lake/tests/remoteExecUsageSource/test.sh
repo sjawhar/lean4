@@ -203,7 +203,9 @@ PY
 )
 
 # Use the outage ordering of remoteExecUsagePromoted and of `row_N15` in remoteExec/cases/native.sh. W imports B,
-# so B has already built locally when W brings the fake back. C's service action requires promotions.
+# so B has already built locally when W brings the fake back. C's service action requires promotions, and the
+# promotion of B reads the replacement and finds B's source stamp moved: it writes nothing and fails the build, so no
+# module takes the raced B, which keeps the outputs and the entry of its local compile of the first source.
 (
   echo 'race B during a promotion for C'
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC_FALLBACK=local
@@ -237,10 +239,13 @@ example : b = 2 := rfl
 def c : Nat := b + w
 LEAN
   touch "$FAKE_DOWN_FILE"
-  barrier_race race-promotion "$tree" T.C:elabArts
+  status=0
+  barrier_race race-promotion "$tree" T.C:elabArts || status=$?
+  test_exp "$status" = 1
+  match_text 'promoting T.B: T/B.lean: source file was modified during the build' "$W/race-promotion.out"
   check_preserved_source "$tree"
-  test_cmd_eq $'executed T.C\nlocal T.A\nlocal T.B\nlocal T.W' remote_results race-promotion
-  test_cmd_eq $'T.A\nT.B\nT.W\nT.C' run_targets race-promotion
+  match_pat '^local T\.B$' <(remote_results race-promotion)
+  match_pat '^T\.B$' <(run_targets race-promotion)
   test_cmd_eq path source_forms race-promotion T.B "$tree"
   compare_fresh_b "$tree" race-promotion
 )
