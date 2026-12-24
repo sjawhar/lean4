@@ -62,7 +62,7 @@ structure ModuleHeader where
   isModule : Bool
   deriving Repr, Inhabited, ToJson, FromJson
 
-/-- Where the files of an {name}`ImportArtifacts` entry are. -/
+/-- Where the files of an import's {lit}`ImportArtifacts` entry are. -/
 inductive ImportOrigin where
   /-- Files of the build, each at its own path. -/
   | workspace
@@ -265,7 +265,7 @@ structure ModuleSetup where
   options : LeanOptions := {}
   /--
   Whether {lit}`importArts` names every module the compile loads: the transitive closure of its imports, the
-  toolchain's modules and {lit}`Init`'s implicit import included, each entry with its {name}`ImportArtifacts.origin?`.
+  toolchain's modules and {lit}`Init`'s implicit import included, each entry with its {lit}`origin?`.
   Then a module it does not name fails the compile, where without it the loader finds that module through the search
   path ({lit}`LEAN_PATH`, which a build's library directories can shadow).
   -/
@@ -290,8 +290,8 @@ instance : FromJson ModuleSetup := ⟨fun j => do
     importArtsComplete := complete.getD false }⟩
 
 /--
-The setup {lit}`s` with the paths of its {name}`ImportOrigin.toolchain` entries put under {lit}`libDir`, the
-{lit}`lib/lean` of the toolchain that loads them ({name}`ImportArtifacts.resolveToolchain`).
+The setup {lit}`s` with the paths of its {lit}`toolchain` entries put under {lit}`libDir`, the {lit}`lib/lean` of the
+toolchain that loads them ({lit}`ImportArtifacts.resolveToolchain`).
 -/
 def ModuleSetup.resolveToolchainArts (libDir : System.FilePath) (s : ModuleSetup) : Except String ModuleSetup := do
   let mut arts : NameMap ImportArtifacts := {}
