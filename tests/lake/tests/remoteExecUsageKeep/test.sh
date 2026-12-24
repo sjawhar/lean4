@@ -92,7 +92,8 @@ import hashlib, json, os, sys
 from pathlib import Path
 
 log, tree, out = map(Path, sys.argv[1:])
-req, = (r['params'] for r in map(json.loads, log.read_text().splitlines()) if r.get('method') == 'run')
+req, = (r['params'] for r in map(json.loads, log.read_text().splitlines())
+        if r.get('method') == 'run' and r['params'].get('target') == 'T.C')
 imp, = (i for i in req['inputs'] if i['rel'] == 'lib/cutoff.0/T/B.olean')
 data = (tree / out / 'B.olean').read_bytes()
 if 'path' in imp:
