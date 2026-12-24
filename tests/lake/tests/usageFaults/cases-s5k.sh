@@ -20,7 +20,7 @@ xd_use='def b0 : Lean.Name := ``T.aUsed'
 xd_files() {
   uf_lib
   xd_a
-  { echo 'import T.A'; for m in $2; do echo "import T.$m"; done; printf '%s\n' "$1"; } > T/B.lean
+  { echo 'import T.A'; for m in ${2:-}; do echo "import T.$m"; done; printf '%s\n' "$1"; } > T/B.lean
   uf_w T/C.lean 'import T.B' '#check b0'
   uf_w T.lean 'import T.C'
 }
