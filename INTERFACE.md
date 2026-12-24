@@ -1,9 +1,15 @@
 # `lake usage-imports`: an import minimizer from usage-cutoff records
 
-Revision 33, 2026-12-24.
+Revision 34, 2026-12-24.
 
 Changes:
 
+- Revision 34 (SpeedLead's deep gate on a81c899a33e5, findings 1 to 3): rule (a), the exception of an output whose
+  round value a build of the original sources gave, is gone: every difference outside the cone is compared (step 7),
+  and rounds record nothing `excepted`. The record is version 2 and names its revision; each row with a patch carries
+  its `proposal`. `apply` writes a patch only when it is exactly the row's verified proposals' operations, and takes
+  only a record this toolchain's `verify` made: its version, revision and githash, and the environment this toolchain
+  forces (section `apply`).
 - Revision 33 (SpeedLead's deep gate on 0215808987be, findings 1 to 3): `verify`'s verdicts hold for builds under the
   environment it forces, which the record writes (`environment.build`); a module whose elaboration reads a variable
   `verify` sets is outside the guarantee (Limits). `apply` writes a patch only on a row with a `verified` proposal,
@@ -682,14 +688,11 @@ verified (exit 2, naming the module, before anything is written).
    is compared with the baseline (step 4, the round's edited modules masked). A module outside the round's cone (no
    edited source in its closure by imports) is not out of the edit's reach: Lake puts a precompiled library's whole
    shared library in the trace of each importer of any of its modules, so an edit relinks it, and such a module
-   compiles again and can see the edit (the library's digest, a source it reads). So a difference of a module outside
-   the cone is compared as any other (step 8), but for one kind: an output already seen to differ between two builds
-   of the same sources whose value in the round is one that a build of the original sources (the baseline's, a
-   restored build) gave it is excepted (`excepted`). The bytes the round compares are then bytes the original sources
-   gave; that does not show the edit left the module alone: an edit that moves such an output among the values the
-   run sampled, or to one a later build gives, is not seen (Limits). An output that is not a function of the sources
-   is not excepted: no rule on one output's values can tell its noise from an edit's change to it. It is removed from
-   the builds (a panic's backtrace, by `LEAN_BACKTRACE=0`, step 2) or fixed in the module.
+   compiles again and can see the edit (the library's digest, a source it reads). So every difference outside the
+   cone is compared as any other (step 8). An output that is not a function of the sources is not excepted: no rule on
+   one output's values can tell its noise from an edit's change to it. It is removed from the builds (a panic's
+   backtrace, by `LEAN_BACKTRACE=0`, step 2) or fixed in the module; until it is, a proposal whose round shows it is
+   dropped or split.
 8. The verdict of a round. A round passes when its build exits 0 and nothing differs: its group joins the verified
    candidates. Otherwise, of the modules of the build graph that differ, those none of whose closure differs are
    blamed on the group: such a module, when it is a candidate of the group, drops its own proposal; else every
@@ -901,14 +904,14 @@ halves` when nothing named a candidate (step 8). Then `round <n> record: <json>`
 run can be diagnosed while it runs: its `kind`, `pass`, the sizes of its group (`tried`) and edits (`edited`), its
 two exits (`build`, `repeat`), and the count and first 20 entries of what differed between its two builds
 (`nondeterministic`, `nondeterministicFirst`), of what differed from the baseline with how many candidates each
-blamed (`differ`, `differFirst`, modules then files), of what it excepted (`excepted`, `exceptedFirst`), made
-`invalid` and dropped (`invalidFirst`, `droppedFirst`), and whether it split (`split`). The verification is written
+blamed (`differ`, `differFirst`, modules then files), made `invalid` and dropped (`invalidFirst`, `droppedFirst`), and
+whether it split (`split`). The verification is written
 at the end; before it, the record of step 16.
 
 ### Output: the verification
 
 ```json
-{"version": 1, "status": "dropped",
+{"version": 2, "revision": 34, "status": "dropped",
  "githash": "<the githash of the toolchain verify ran under>",
  "source": {"dir": "/src/machcsl-riscv", "commit": "<40 hex digits, or null>", "dirty": false},
  "toolchain": {"githash": "<as githash>", "sysroot": "<the sysroot>",
@@ -932,16 +935,17 @@ at the end; before it, the record of step 16.
    "tried": [["MachCSL", "Foo"], ["MachCSL", "Qux"]], "build": 0, "repeat": 0, "nondeterministic": [], "invalid": [],
    "built": [{"name": ["MachCSL", "Foo"], "outputs": {"olean": "<sha256>:<size>", "ilean": "<sha256>:<size>",
                                                       "c": "<sha256>:<size>", "log": "<sha256>:<size>"}}],
-   "differ": [{"name": ["MachCSL", "Qux"], "outputs": ["olean"], "blamed": [["MachCSL", "Qux"]]}], "excepted": [],
+   "differ": [{"name": ["MachCSL", "Qux"], "outputs": ["olean"], "blamed": [["MachCSL", "Qux"]]}],
    "dropped": [["MachCSL", "Qux"]], "split": false},
   {"kind": "removals", "pass": 1, "edited": [["MachCSL", "Foo"]], "tried": [["MachCSL", "Foo"]], "build": 0,
-   "repeat": 0, "nondeterministic": [], "invalid": [], "built": [], "differ": [], "excepted": [], "dropped": [],
-   "split": false}],
+   "repeat": 0, "nondeterministic": [], "invalid": [], "built": [], "differ": [], "dropped": [], "split": false}],
  "rows": [
   {"name": ["MachCSL", "Foo"], "remove": "verified", "replace": "none", "reason": null,
    "patch": {"file": "MachCSL/Foo.lean", "before": "<sha256>:<size>", "after": "<sha256>:<size>",
              "remove": [["MachCSL", "Spare"]], "add": [],
-             "lines": [{"line": 3, "before": "import MachCSL.Spare", "after": "                    "}]}},
+             "lines": [{"line": 3, "before": "import MachCSL.Spare", "after": "                    "}]},
+   "cone": [["MachCSL", "Foo"], ["MachCSL", "Top"]],
+   "proposal": {"remove": [["MachCSL", "Spare"]], "replace": null}},
   {"name": ["MachCSL", "Qux"], "remove": "dropped", "replace": "none",
    "reason": "round 1: the outputs of MachCSL.Qux differ (olean)", "patch": null}],
  "determinism": {"build": 0, "differ": []},
@@ -952,7 +956,7 @@ at the end; before it, the record of step 16.
 - `status`: `verified` (exit 0), `dropped` (exit 1: some proposal dropped), `unverified` (exit 1: none dropped, and
   some left `unverified` by `--max-rounds`, `--scope`, `--roots`, or a source no round may edit), or `invalid` (exit 2:
   an error, or a row with an `invalid` proposal). A record of a run that has not ended, or that an error or SIGTERM
-  ended (step 16), is `{"version": 1, "status": "incomplete", "reason": <why>, "rows": [], "errors": [{"module": null,
+  ended (step 16), is `{"version": 2, "status": "incomplete", "reason": <why>, "rows": [], "errors": [{"module": null,
   "reason": <why>}], "run": ...}` (exit 2 at its end), and `apply` refuses it.
 - `run`: `elapsedMs`, `stage` (the stage it was in; `done` in a verification), `signal` (`SIGTERM`, or `null`),
   `peakRssBytes` (`verify`'s peak resident set) and `peakChildRssBytes` and `peakChild` (the largest resident set a
@@ -1003,16 +1007,16 @@ at the end; before it, the record of step 16.
   candidates that made invalid), `built` (every module of the cone with the digests of its files after the round's
   first build), `differ` (each module that differs from the baseline, its kinds that differ, `missing` for an `.olean`
   the build did not write, and the candidates it blamed; or each other file, by `path`, and the candidates it blamed),
-  `excepted` (each module outside the round's cone, `name`, with the kinds of its outputs that differ from the
-  baseline, were already seen to differ between two builds of the same sources, and have in the round a value a build
-  of the original sources gave them, `outputs`: not compared, step 7), `dropped`, `split` (whether the group was split
-  in halves), and `ms` (as the baseline's).
+  `dropped`, `split` (whether the group was split in halves), and `ms` (as the baseline's).
 - `rows[]`: one per row of the report, in its order: `remove` and `replace` are each `verified`, `dropped`, `invalid`,
   `unverified` or `none` (no such proposal); `reason` gives the first reason, or `null`; `patch` is `null` unless a
   proposal of the row is verified, and then gives the file (relative to `source.dir`), the digests of its source before
   and after the edit, the imports blanked (`remove`) and added (`add`), and each line the edit changed, before and
   after; and a row with a patch has `cone`: the modules whose outputs its verdict compared, its own module and every
-  module of the build graph that imports it, directly or not, sorted.
+  module of the build graph that imports it, directly or not, sorted; and `proposal`, the row's proposals as the
+  report gives them: `remove`, the plain removal's imports, and `replace`, `null` or the replacement's `remove` and
+  `add`. The patch's `remove` is the plain removal's imports when `remove` is `verified`, then the replacement's when
+  `replace` is; its `add`, the replacement's when `replace` is.
 - `determinism`: `build`, the first nonzero exit of a build that repeated another (0 when every repeat held), and
   `differ`, each module (`name`, `outputs`) or other file (`path`) that differed between two builds of the same
   sources, with `when`, one of exactly: `baseline`; `round <n>`, `n` the round's number, which counts on across
@@ -1039,12 +1043,17 @@ rename puts every original back at once. An apply stopped between its renames (k
 the next `apply` of that verification puts every target back to its original bytes, mode and owner, removes the
 temporary files, removes the journal, says how many files it put back, and exits 2 without applying; the run after
 applies. Last, every target is read back and must hold its `after` bytes; if one does not, every original is put
-back. It refuses (exit 2, naming the file and leaving the tree as it was) a verification whose `errors` is not empty;
-when it would write a patch, one with a patch on a row none of whose proposals is `verified` (named by the row), one
-whose row of that patch has no `cone` or a `cone` without its own module, one with a `determinism.differ` entry (any
-`when`) whose `modules` are none or name one that is not a name, and one with an entry
-of a module in the `cone` of a row it would write (that row's verdict compared bytes that are not a function of the
-sources): it reads the cones and the modules, and computes neither; and a recorded input that changed, a file that is
+back. It refuses (exit 2, naming the file and leaving the tree as it was) a verification this toolchain's `verify`
+did not make: whose `version` is not 2, whose `revision` is not 34, whose `githash` or `toolchain.githash` is not this
+toolchain's, or whose `environment.build` is not exactly the environment this toolchain forces (step 2, its
+`LAKE_COMPILE_ENV_DIR` the run's own): a record of another toolchain certifies what that toolchain saw, so verify
+again. It refuses a verification whose `errors` is not empty; when it would write a patch, one with a patch on a row
+none of whose proposals is `verified`, or whose patch is not exactly the operations of the row's verified proposals
+(a verdict changed, absent or malformed, a `proposal` absent or changed), named by the row; one whose row of that
+patch has no `cone` or a `cone` without its own module, one with a `determinism.differ` entry (any `when`) whose
+`modules` are none or name one that is not a name, and one with an entry of a module in the `cone` of a row it would
+write (that row's verdict compared bytes that are not a function of the sources): it reads the cones, the proposals
+and the modules, and computes none; and a recorded input that changed, a file that is
 not the source `verify` edited (a patch applied already, a source edited since, or another form of the cut), an edit
 that does not give the source `verify` built, a file it cannot write, a temporary file or a rename that fails, a
 target that does not read back, and two patches of one file (by real path).
@@ -1097,11 +1106,6 @@ but the edited modules' sources and the parts of their files that carry their he
   them is seen, and what happens to agree twice is not. A module whose outputs agree by chance in every build of a run
   passes (VerifyRedTeam's case 09: 11 runs found it `invalid` and the twelfth verified it; over 8 cold builds its
   outputs took one value 6 times and another 2 times).
-- An edit's change to an output of a module outside its import cone (reached through a precompiled library's shared
-  library, step 7) is not seen when that output was already seen to differ and the edit moves it to a value a build
-  of the original sources gave (rule (a), SpeedLead's `rv7-orig-coincide`, case `rv7-orig-coincide`): the bytes
-  compared are bytes the original sources gave, and a later build of the patched tree can give a value no build of
-  the run did.
 - A message log that is not a function of the sources (a time, a counter, a panic's backtrace when `LEAN_BACKTRACE`
   is not 0) differs between two compiles and is compared, so a proposal whose round compiles such a module again is
   dropped or split: the module must be fixed or the noise removed from the builds.

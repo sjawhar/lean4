@@ -1996,10 +1996,6 @@ structure Round where
   differ : Array (Name × Array String × Array Name) := #[]
   /-- Each other file that differs from the baseline, and the proposals it blamed. -/
   differFiles : Array (String × Array Name) := #[]
-  /-- Each module outside the round's cone with the kinds of its outputs that differ from the baseline, already seen to
-  differ between two builds of the same sources, whose value in the round a build of the original sources gave it
-  (step 7): not compared. -/
-  excepted : Array (Name × Array String) := #[]
   dropped : Array Name := #[]
   /-- Whether nothing named a candidate for what differs, so the group was split in halves. -/
   split : Bool := false
@@ -2017,14 +2013,12 @@ def Round.json (r : Round) : Json := Json.mkObj [
   ("differ", .arr <| r.differ.map (fun (m, ks, b) =>
       Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("blamed", namesJson b)]) ++
     r.differFiles.map fun (p, b) => Json.mkObj [("path", .str p), ("blamed", namesJson b)]),
-  ("excepted", .arr <| r.excepted.map fun (m, ks) =>
-    Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str))]),
   ("dropped", namesJson r.dropped), ("split", toJson r.split),
   ("ms", Json.mkObj [("build", toJson r.ms.1), ("snapshot", toJson r.ms.2)])]
 
 /-- Round `n` in brief, for the progress log as soon as it ends (`INTERFACE.md`, Progress): its counts, and the first
 20 entries of what differed between its two builds (`nondeterministic`), of what differed from the baseline with what
-it blamed (`differ`, modules then other files), of what it excepted, and of what it made invalid or dropped. -/
+it blamed (`differ`, modules then other files), and of what it made invalid or dropped. -/
 def Round.brief (r : Round) (n : Nat) : Json :=
   let first {α : Type} (xs : Array α) : Array α := xs.extract 0 20
   Json.mkObj [
@@ -2037,9 +2031,6 @@ def Round.brief (r : Round) (n : Nat) : Json :=
         Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("blamed", toJson b.size)]) ++
       r.differFiles.map fun ((p, b) : String × Array Name) =>
         Json.mkObj [("path", .str p), ("blamed", toJson b.size)]).extract 0 20),
-    ("excepted", toJson r.excepted.size),
-    ("exceptedFirst", .arr <| (first r.excepted).map fun (m, ks) =>
-      Json.mkObj [("name", nameJson m), ("outputs", .arr (ks.map .str))]),
     ("invalid", toJson r.invalid.size), ("invalidFirst", namesJson (first r.invalid)),
     ("dropped", toJson r.dropped.size), ("droppedFirst", namesJson (first r.dropped)), ("split", toJson r.split)]
 
@@ -2574,6 +2565,24 @@ structure Monitor where
   running : IO.Ref Bool
   sigterm : Std.Internal.UV.Signal
 
+/-- The format of the record `verify` writes (INTERFACE.md, The record); `apply` takes no other. -/
+def recordVersion : Nat := 2
+
+/-- The INTERFACE.md revision this code implements, which each record names; `apply` takes a record of no other. -/
+def interfaceRevision : Nat := 34
+
+/-- The variables `verify` sets for its builds, `LAKE_COMPILE_ENV_DIR` its run's directory: no usage cutoff, no
+artifact cache, where Lake records each compile's environment, and no backtrace in a panic's message
+(`LEAN_BACKTRACE=0`, read by `lean_panic_fn`, `src/runtime/object.cpp`), whose absolute addresses differ from one
+process to the next. The verdicts hold for builds under it; `apply` takes a record of no other. -/
+def forcedBuildEnv (envDir : String) : Array (String × Option String) :=
+  #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false"),
+    ("LAKE_COMPILE_ENV_DIR", some envDir), ("LEAN_BACKTRACE", some "0")]
+
+/-- Variables as the record writes them: each name with its value, or `null`. -/
+def envVarsJson (vs : Array (String × Option String)) : Json :=
+  .arr <| vs.map fun (k, v) => Json.mkObj [("name", .str k), ("value", v.elim .null .str)]
+
 namespace Monitor
 
 def locked {α : Type} (mon : Monitor) (act : IO α) : IO α := do
@@ -2645,7 +2654,7 @@ def writeLocked (mon : Monitor) (body : Array (String × Json)) : IO Unit := do
 
 /-- A record of a run that has not ended well: no rows, and one error, `reason`, so that `apply` takes nothing. -/
 def incomplete (reason : String) : Array (String × Json) :=
-  #[("version", toJson 1), ("status", .str "incomplete"), ("reason", .str reason), ("rows", .arr #[]),
+  #[("version", toJson recordVersion), ("status", .str "incomplete"), ("reason", .str reason), ("rows", .arr #[]),
     ("errors", .arr #[Json.mkObj [("module", .null), ("reason", .str reason)]])]
 
 /-- The stage `name` begins: SIGTERM, if received, stops the run here; else the stage line, the memory line, and the
@@ -3233,20 +3242,13 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     ("files", .arr <| toolchainFiles.map fun (p, d) => Json.mkObj [("path", .str p), ("digest", .str d)])]
   let tmp ← IO.FS.createTempDir
   -- The environment the builds run in: this process's variables, each by the digest of its value; those Lake gives
-  -- the processes it starts; and those `verify` sets for its builds: no usage cutoff, no artifact cache, where Lake
-  -- records each compile's environment, and no backtrace in a panic's message (`LEAN_BACKTRACE=0`, read by
-  -- `lean_panic_fn`, `src/runtime/object.cpp`): its absolute addresses differ from one process to the next, so a log
-  -- with one would differ between two builds of the same sources
+  -- the processes it starts; and those `verify` sets for its builds (`forcedBuildEnv`)
   let envDir := tmp / "compile-env"
-  let buildEnv : Array (String × Option String) :=
-    #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false"),
-      ("LAKE_COMPILE_ENV_DIR", some envDir.toString), ("LEAN_BACKTRACE", some "0")]
-  let varsJson (vs : Array (String × Option String)) : Json :=
-    .arr <| vs.map fun (k, v) => Json.mkObj [("name", .str k), ("value", v.elim .null .str)]
+  let buildEnv := forcedBuildEnv envDir.toString
   let envJson := Json.mkObj [
     ("inherited", .arr <| (← processEnv).map fun (k, v) =>
       Json.mkObj [("name", .str k), ("digest", .str (fileDigestOf v))]),
-    ("lake", varsJson ws.augmentedEnvVars), ("build", varsJson buildEnv)]
+    ("lake", envVarsJson ws.augmentedEnvVars), ("build", envVarsJson buildEnv)]
   -- The inputs: the manifest, the report, and every file of the workspace outside `.git`, `.jj` and `.lake`
   let fileJson (p d : String) : Json := Json.mkObj [("path", .str p), ("digest", .str d)]
   let mut inputFiles : Array (String × String) := #[]
@@ -3413,11 +3415,6 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   let mut nondet : Array Json := #[]
   let mut nondetOutputs : Std.HashSet (Name × String) := {}
   let mut nondetFiles : Std.HashSet String := {}
-  -- Of each module output seen to differ between two builds of the original sources (the baseline's, a restored
-  -- build), every digest those builds gave it, by its path (rule (a), step 7)
-  let mut origDigests : Std.HashMap String (Array String) := {}
-  let kindPath (m : Name) (k : String) : Option String :=
-    (((owners.byModule[m]?).getD #[]).find? (·.1 == k)).map (·.2.1)
   let mut detBuild : UInt32 := 0
   let mut baseJson := Json.null
   let mut plantSeen : Option (Array String) := none
@@ -3487,10 +3484,6 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str "baseline")]
       for k in ks do
         nondetOutputs := nondetOutputs.insert (m, k)
-        if let some p := kindPath m k then
-          for dg in #[base.digests[p]?, base2.digests[p]?].filterMap id do
-            unless ((origDigests[p]?).getD #[]).contains dg do
-              origDigests := origDigests.insert p (((origDigests[p]?).getD #[]).push dg)
       let reason := s!"the outputs of {m} differ between two builds of the same sources \
         ({", ".intercalate ks.toList})"
       plainState := markAll plainState (holding m editedAll) "invalid" reason
@@ -3640,24 +3633,13 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
             roundHitAt := n
             break
           continue
-        let dAll ← diffSnapshots base snap owners root editedNow ignore sameHeader
+        let d ← diffSnapshots base snap owners root editedNow ignore sameHeader
         -- A module outside the round's cone (no edited source in its closure by imports) is not out of the edit's
         -- reach: Lake puts a precompiled library's whole shared library in the trace of each importer of any of its
         -- modules (`Module.fetchImportLibs`), so an edit relinks it, and such a module compiles again and can see the
-        -- edit. Its difference is excepted only when its value in the round is one a build of the original sources
-        -- gave it, an output already seen to differ between two builds of the same sources (`origDigests`): the bytes
-        -- the round compares are bytes the original sources gave. That does not show the edit left the module alone
-        -- (INTERFACE.md, Limits). Every other difference is compared: an output that is not a function of the sources
+        -- edit. So every difference is compared, in the cone or not: an output that is not a function of the sources
         -- is removed from the builds (`LEAN_BACKTRACE=0`), not excepted, as no rule on its values can tell its noise
         -- from the edit's change
-        let fromOriginal (m : Name) (k : String) : Bool := nondetOutputs.contains (m, k) &&
-          match kindPath m k with
-          | some p => match snap.digests[p]? with
-            | some dg => ((origDigests[p]?).getD #[]).contains dg
-            | none => false
-          | none => false
-        let (excepted, kept) := dAll.splitSeen (!coneNow.contains ·) fromOriginal
-        let d := { dAll with modules := kept }
         let built := (mods.filter (coneNow.contains ·.name)).filterMap fun m =>
           let o := outputsIn snap owners m.name
           if o.isEmpty then none else some (m.name, o)
@@ -3671,7 +3653,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           progress s!"round {n}: passed"
           rounds := rounds.push
             { kind := kind, pass := pass, edited := editedNow, tried := group, builds := (rc, rcR), built := built,
-              excepted := excepted, ms := ms }
+              ms := ms }
           if let some r := rounds.back? then roundLine n r
           continue
         -- The modules of the build graph that differ blame the group's candidates of their closure (`blame`); what
@@ -3710,7 +3692,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         progress s!"round {n}: {drop.size} dropped{if split then ", the group split in halves" else ""}"
         rounds := rounds.push
           { kind := kind, pass := pass, edited := editedNow, tried := group, builds := (rc, rcR), built := built,
-            differ := blamed, differFiles := blamedFiles, excepted := excepted, dropped := drop, split := split,
+            differ := blamed, differFiles := blamedFiles, dropped := drop, split := split,
             ms := ms }
         if let some r := rounds.back? then roundLine n r
       -- The verified proposals this pass made invalid, and where: a round's repeat (above), or the restored build
@@ -3741,13 +3723,6 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         -- `.olean` that differs now
         let (_, newMods) := d3.splitSeen (fun _ => true) fun m k => nondetOutputs.contains (m, k)
         let newFiles := d3.files.filter (!nondetFiles.contains ·)
-        -- Every module output that differs here was given by two builds of the original sources
-        for (m, ks) in d3.modules do
-          for k in ks do
-            if let some p := kindPath m k then
-              for dg in #[base.digests[p]?, snap3.digests[p]?].filterMap id do
-                unless ((origDigests[p]?).getD #[]).contains dg do
-                  origDigests := origDigests.insert p (((origDigests[p]?).getD #[]).push dg)
         for (m, ks) in newMods do
           nondet := nondet.push <| Json.mkObj
             [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str tag)]
@@ -3853,11 +3828,15 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
           errors := errors.push (.of r.name "its verified edit is not the source the round whose builds held built")
         else patch := patchJson (relTo root (canonSrc r.name)) orig built rm adds
     -- A row with a patch carries its cone: the modules whose outputs its verdict compared, its own and every module
-    -- of the build graph that imports it, directly or not (`coneOf`); `apply` reads it, and computes none
-    let cone := if patch.isNull then [] else
-      [("cone", .arr (((coneOf #[r.name]).toArray.qsort nameLt).map nameJson))]
+    -- of the build graph that imports it, directly or not (`coneOf`); and its proposals, of which the patch holds
+    -- exactly the verified ones' operations. `apply` reads both, and computes neither
+    let withPatch : List (String × Json) := if patch.isNull then [] else
+      [("cone", .arr (((coneOf #[r.name]).toArray.qsort nameLt).map nameJson)),
+       ("proposal", Json.mkObj [("remove", namesJson r.remove), ("replace", match r.replace with
+         | some (rm, add) => Json.mkObj [("remove", namesJson rm), ("add", namesJson add)]
+         | none => .null)])]
     rowsJson := rowsJson.push <| Json.mkObj <| [("name", nameJson r.name), ("remove", .str remove),
-      ("replace", .str replace), ("reason", reason.elim .null .str), ("patch", patch)] ++ cone
+      ("replace", .str replace), ("reason", reason.elim .null .str), ("patch", patch)] ++ withPatch
   -- Each difference between two builds of the same sources, with the modules of the build graph it stands for: a
   -- module's, that module, when the graph holds it; a file's, the modules linked into the library it belongs to
   -- (`Owners.libOf?`); else none, which `apply` refuses
@@ -3881,7 +3860,8 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
     else if states.contains "dropped" then "dropped"
     else if states.contains "unverified" then "unverified" else "verified"
   let fields : Array (String × Json) := #[
-    ("version", toJson 1), ("status", .str status), ("githash", .str Lean.githash),
+    ("version", toJson recordVersion), ("revision", toJson interfaceRevision), ("status", .str status),
+    ("githash", .str Lean.githash),
     ("source", sourceJson), ("toolchain", toolchainJson), ("environment", envJson), ("inputs", inputsJson),
     ("targets", .arr (a.targets.map .str)), ("specs", .arr (specs.map .str)),
     ("scope", match plan with
@@ -4076,28 +4056,67 @@ def runApply (path : FilePath) : IO UInt32 := do
       {o.stdout.trimAscii.copy} files back to their originals, so the tree is as `verify` read it; run apply again"
   let v ← readJsonFile "verification" path
   let ex {α : Type} (e : Except String α) : IO α := IO.ofExcept e
-  unless (← ex ((field v "version").bind (·.getNat?))) == 1 do
-    throw <| IO.userError s!"{path} is not a version 1 verification"
+  -- A record this toolchain's `verify` made: its format, its INTERFACE.md revision, its toolchain, and the environment
+  -- its builds ran in, which this toolchain forces. A record of another (an older `verify`, a build in another
+  -- environment) certifies what that toolchain saw: verify again
+  let notOurs (what : String) : IO Unit := throw <| IO.userError s!"the verification {path} was not made by this \
+    toolchain's verify ({what}), so it certifies no edit: verify again with this toolchain"
+  let version := (v.getObjValD "version").getNat?.toOption
+  unless version == some recordVersion do
+    notOurs s!"its version is {version}, this toolchain's {recordVersion}"
   if (v.getObjValD "status").getStr?.toOption == some "incomplete" then
     throw <| IO.userError s!"the verification {path} is incomplete (its run did not end), so it certifies no edit"
   unless (← ex ((field v "errors").bind (·.getArr?))).isEmpty do
     throw <| IO.userError s!"the verification {path} has errors, so it certifies no edit"
-  -- The verdict and cone guards. A row's patch is written only when a proposal of the row is `verified`: a patch on a
-  -- row with no verified proposal (a record edited, or written by another tool) is refused by the row's name, before
-  -- anything is written. A difference between two builds of the same sources (any `when`: `baseline`, `round <n>`,
-  -- `restored`, `restored <pass>`) of a module in the cone of a row this would write means that row's verdict
-  -- compared bytes that are not a function of the sources. `verify` writes each such row's cone and the modules of
-  -- the build graph each difference stands for; this reads them and computes neither, so a row without its cone or
-  -- with a cone that does not hold its own module, a difference that stands for no module of the graph (a module the
-  -- graph lacks, a file of no library), and a name that is not a name are refused
+  let revision := (v.getObjValD "revision").getNat?.toOption
+  unless revision == some interfaceRevision do
+    notOurs s!"its INTERFACE.md revision is {revision}, this toolchain's {interfaceRevision}"
+  for (what, h) in [("githash", (v.getObjValD "githash").getStr?.toOption),
+      ("toolchain githash", ((v.getObjValD "toolchain").getObjValD "githash").getStr?.toOption)] do
+    unless h == some Lean.githash do notOurs s!"its {what} is {h}, this toolchain's {Lean.githash}"
+  let build := (v.getObjValD "environment").getObjValD "build"
+  let dir := ((build.getArr?.toOption.getD #[]).find? fun e =>
+    (e.getObjValD "name").getStr?.toOption == some "LAKE_COMPILE_ENV_DIR").bind
+    fun e => (e.getObjValD "value").getStr?.toOption
+  unless dir.isSome && build.compress == (envVarsJson (forcedBuildEnv (dir.getD ""))).compress do
+    throw <| IO.userError s!"the verification {path} records builds in an environment that is not the environment \
+      this toolchain's verify forces ({build.compress}), so it certifies no edit"
+  -- The verdict, operation and cone guards. A row's patch is written only when it holds exactly the operations of
+  -- the row's verified proposals, as `verify` writes it: the plain removal's when `remove` is `verified`, the
+  -- replacement's when `replace` is; a patch with any other (a verdict changed, absent or malformed, a proposal
+  -- changed) is refused by the row's name, before anything is written. A difference between two builds of the same
+  -- sources (any `when`: `baseline`, `round <n>`, `restored`, `restored <pass>`) of a module in the cone of a row this
+  -- would write means that row's verdict compared bytes that are not a function of the sources. `verify` writes each
+  -- such row's cone and proposals and the modules of the build graph each difference stands for; this reads them and
+  -- computes neither, so a row without its cone or with a cone that does not hold its own module, a difference that
+  -- stands for no module of the graph (a module the graph lacks, a file of no library), and a name that is not a name
+  -- are refused
   let mut inCone : Std.HashMap Name Name := {}
   for r in ← ex ((field v "rows").bind (·.getArr?)) do
-    if (r.getObjValD "patch").isNull then continue
+    let p := r.getObjValD "patch"
+    if p.isNull then continue
     let rn ← ex ((field r "name").bind (nameOfJson ·))
     let verdict (k : String) : String := (r.getObjValD k).getStr?.toOption.getD "absent"
     unless verdict "remove" == "verified" || verdict "replace" == "verified" do
       throw <| IO.userError s!"the verification {path} gives the row {rn} a patch, but no proposal of it is verified \
         (remove {verdict "remove"}, replace {verdict "replace"}), so it certifies no edit"
+    let prop := r.getObjValD "proposal"
+    if prop.isNull then
+      throw <| IO.userError s!"the verification {path} gives no proposal for the row {rn}, so it certifies no edit"
+    let plain ← ex ((field prop "remove").bind namesOfJson)
+    let repl := prop.getObjValD "replace"
+    let (replRemove, replAdd) ← if repl.isNull then pure (#[], #[]) else
+      pure (← ex ((field repl "remove").bind namesOfJson), ← ex ((field repl "add").bind namesOfJson))
+    let plainOk := verdict "remove" == "verified"
+    let replOk := verdict "replace" == "verified"
+    let rm := (if plainOk then plain else #[]) ++ (if replOk then replRemove else #[])
+    let adds := if replOk then replAdd else #[]
+    let patchRm ← ex ((field p "remove").bind namesOfJson)
+    let patchAdd ← ex ((field p "add").bind namesOfJson)
+    unless patchRm == rm && patchAdd == adds && (!plainOk || !plain.isEmpty) && (!replOk || !repl.isNull) do
+      throw <| IO.userError s!"the verification {path} gives the row {rn} a patch whose operations (remove \
+        {patchRm}, add {patchAdd}) are not exactly its verified proposals' (remove {verdict "remove"}, replace \
+        {verdict "replace"}: remove {rm}, add {adds}), so it certifies no edit"
     let some cone := (r.getObjValD "cone").getArr?.toOption
       | throw <| IO.userError s!"the verification {path} gives no cone for the row {rn}, so it certifies no edit"
     let names ← cone.mapM fun c => ex (nameOfJson c)
