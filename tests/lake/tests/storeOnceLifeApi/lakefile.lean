@@ -20,6 +20,16 @@ so their holds never find the record's work ended) and on routes that the store'
   publishes later, so the check of that inner job reports the cycle through the snapshot.
 * `keptLinkHold`: a hold of a task whose links its record's ended life kept makes them count again
   through the hold, so its check runs, though every record above the holder is the held task's own.
+* `olderAttempt`: an edge into a key reaches every record of the key whose work runs, so a cycle
+  passes a failed attempt's running task while the key's newer record has ended.
+* `admittedHoldEpoch`: a hold through the open gate makes a task that a check found not counting
+  count again, so a later join's check counts that task's edge.
+* `holdForeignCycle`: a hold's check leaves a cycle that passes none of its links, here one through
+  another fetch's edge whose own check has not run, to that check.
+* `holdThroughPending`: a hold's check counts another fetch's pending edge, so it reports a cycle
+  through its own link and that edge, and leaves the edge's mark alone.
+* `entrantOnlyRecord`: a search does not visit a record whose only share is an entrant's that waits
+  for its settle.
 * `manyKeys`: reserves past a rehash of the table's key cells and past its first chunk of record
   cells; every key still finds its own record, with its work, and no two records share an id.
 -/
@@ -34,6 +44,12 @@ def keyC : BuildKey := .module `C
 def keyK : BuildKey := .module `K
 def keyY : BuildKey := .module `Y
 def keyD : BuildKey := .module `D
+def keyG : BuildKey := .module `G
+def keyL : BuildKey := .module `L
+def keyR : BuildKey := .module `R
+def keyW : BuildKey := .module `W
+def keyX : BuildKey := .module `X
+def keyZ : BuildKey := .module `Z
 
 /-- Prints one check of the case `label` and counts it in `tally` (passed, failed). -/
 def expect (tally : IO.Ref (Nat × Nat)) (label name : String) (ok : Bool) : IO Unit := do
@@ -95,6 +111,42 @@ def endWork (w : StoreWork) : IO Unit := do
 
 def withWork (res : StoreReservations) (w : StoreWork) : StoreReservations :=
   {res with work? := some w}
+
+/--
+The failure of `w`'s creation as `fetchOrReserve` records it: the reservation goes, and the tasks that
+the creation started keep running in its life.
+-/
+def failCreation (res : StoreReservations) (w : StoreWork) (key : BuildKey) : IO Unit := do
+  res.locked do
+    w.creating.set false
+    res.install (← StoreReservations.onTable (ReservationTable.failM (.of key) w.id))
+  res.leave w
+
+/-- The end of `w`'s creation with no job, its reservation released as a publish releases it. -/
+def completeCreation (res : StoreReservations) (w : StoreWork) (key : BuildKey) : IO Unit := do
+  res.locked do
+    StoreReservations.onTable (ReservationTable.completeM (.of key) w.id)
+    w.creating.set false
+  res.leave w
+
+/-- A store hit of `key` from the context `ctx`, whose work is `source`, as `recordFetch` records it. -/
+def hit (res ctx : StoreReservations) (source : StoreWork) (key : BuildKey) :
+    IO (Option (List BuildKey)) :=
+  res.recordEdge source fun mark => .key key ctx.scope mark
+
+/-- The records of `key` in a life, read after a section that closes. -/
+def liveRecords (res : StoreReservations) (key : BuildKey) : IO (List Nat) :=
+  res.locked do
+    res.close
+    StoreReservations.onTable do return (← ReservationTable.TableStore.live? (.of key)).getD []
+
+/-- Polls `w`'s state word until `p` holds of it; false after ten seconds. -/
+def awaitWord (w : StoreWork) (p : Nat → Bool) : BaseIO Bool := do
+  let start ← IO.monoMsNow
+  while !p (← w.state.get) do
+    if (← IO.monoMsNow) - start ≥ 10000 then return false
+    IO.sleep 1
+  return true
 
 def presentWork (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   let label := "presentWork"
@@ -285,6 +337,153 @@ def keptLinkHold (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   IO.println s!"     {label}: cycle {cycle?}"
   expect tally label "V's hold of H reports the cycle through H's kept link" cycle?.isSome
 
+/--
+K's first record K1 fails while its task J runs, and K's second record K2 ends. A's creation hits K, J hits W's stored
+job, and W's task T joins A. The cycle `A → K → W → A` passes K1, which is not K's newest record, and no stack of the
+join holds K, so only the visit of each record of K whose work runs finds it.
+-/
+def olderAttempt (tally : IO.Ref (Nat × Nat)) : IO Unit := do
+  let label := "olderAttempt"
+  let res ← StoreReservations.new
+  let wK1 ← reserve res keyK
+  let (resJ, _, _) ← (withWork res wK1).withToken [] (enter := true)
+  failCreation res wK1 keyK
+  let wK2 ← reserve res keyK
+  completeCreation res wK2 keyK
+  let wW ← reserve res keyW
+  let (resT, _, _) ← (withWork res wW).withToken [] (enter := true)
+  completeCreation res wW keyW
+  let wA ← reserve res keyA
+  let atA ← hit res (withWork res wA) wA keyK
+  let atJ ← hit res resJ wK1 keyW
+  expect tally label "A's hit of K and J's hit of W close nothing while no join counts"
+    (atA.isNone && atJ.isNone)
+  expect tally label "K2 has ended, and K1 is K's one record in a life" ((← liveRecords res keyK) == [wK1.id])
+  let j ← join resT keyA [keyA, keyW]
+  if let .error cycle := j then IO.println s!"     {label}: cycle {cycle}"
+  expect tally label "T's join of A closes the cycle through K1's task J" (j matches .error _)
+
+/--
+U, a task of C, hits Y's stored job and ends, while another task of C keeps C's life. X's creation hits C. A root join
+of X walks C's edges and finds U counting no more; the join ends and the gate opens. H, a task of R, then holds U
+through the gate, and T, a task of Y, joins X: H's hold makes U's edge into Y count, which closes `X → C → Y → X`.
+-/
+def admittedHoldEpoch (tally : IO.Ref (Nat × Nat)) : IO Unit := do
+  let label := "admittedHoldEpoch"
+  let res ← StoreReservations.new
+  let wY ← reserve res keyY
+  let (resT, _, _) ← (withWork res wY).withToken [] (enter := true)
+  let wC ← reserve res keyC
+  let (resU, tokU, _) ← (withWork res wC).withToken [] (enter := true)
+  let _ ← (withWork res wC).withToken [] (enter := true)
+  let wX ← reserve res keyX
+  let wR ← reserve res keyR
+  let atU ← hit res resU wC keyY
+  resU.finishWork
+  completeCreation res wC keyC
+  let atX ← hit res (withWork res wX) wX keyC
+  expect tally label "U's hit of Y and X's hit of C close nothing while no join counts"
+    (atU.isNone && atX.isNone)
+  let j0 ← join res keyX [keyX]
+  expect tally label "the root join of X is accepted" (j0 matches .ok _)
+  if let .ok id := j0 then
+    res.locked do res.install (← StoreReservations.onTable (ReservationTable.endJoinM id))
+  expect tally label "the root join's end opens the gate" ((← res.liveJoins.get) == 0 && (← res.gate.get) == 0)
+  let logged ← res.logLength
+  let (_, _, atH) ← (withWork res wR).withToken tokU.toList (enter := true)
+  expect tally label "H's hold of U passes the open gate" (atH.isNone && (← res.logLength) == logged + 1)
+  let j ← join resT keyX [keyX, keyY]
+  if let .error cycle := j then IO.println s!"     {label}: cycle {cycle}"
+  expect tally label "T's join of X closes the cycle through U's edge, which H's hold makes count"
+    (j matches .error _)
+
+/--
+T, a task of B, joins A. V, a task of A, has ended. A's creation conses an edge into B, as a store hit conses it before
+its counter read, and that edge's own check has not run: the edge and T's join make the cycle `B → A → B`, which that
+check reports. H, a task of L, then holds V; H's check meets that cycle, which passes none of H's links.
+-/
+def holdForeignCycle (tally : IO.Ref (Nat × Nat)) : IO Unit := do
+  let label := "holdForeignCycle"
+  let res ← StoreReservations.new
+  let wA ← reserve res keyA
+  let wB ← reserve res keyB
+  let wL ← reserve res keyL
+  let (resV, tokV, _) ← (withWork res wA).withToken [] (enter := true)
+  resV.finishWork
+  let (resT, _, _) ← (withWork res wB).withToken [] (enter := true)
+  let j ← join resT keyA [keyA, keyB]
+  expect tally label "T's join of A is accepted" (j matches .ok _)
+  wA.addEdge (.key keyB .creation (← IO.mkRef (1 : UInt8)))
+  let (_, _, cycle?) ← (withWork res wL).withToken tokV.toList (enter := true)
+  IO.println s!"     {label}: cycle {cycle?}"
+  expect tally label "H's hold is accepted: the cycle through A's unchecked edge passes none of its links"
+    cycle?.isNone
+
+/--
+T, a task of B, joins A. A's creation conses an edge into L whose own check has not run. H, a task of L, then holds T,
+so T's join counts from L. H's check counts the pending edge, so it reports `A → L`, which closes the cycle through
+H's own link, to H, and it leaves the edge's mark for the edge's own check.
+-/
+def holdThroughPending (tally : IO.Ref (Nat × Nat)) : IO Unit := do
+  let label := "holdThroughPending"
+  let res ← StoreReservations.new
+  let wA ← reserve res keyA
+  let wB ← reserve res keyB
+  let wL ← reserve res keyL
+  let (resT, tokT, _) ← (withWork res wB).withToken [] (enter := true)
+  let j ← join resT keyA [keyA, keyB]
+  expect tally label "T's join of A is accepted" (j matches .ok _)
+  let mark ← IO.mkRef (1 : UInt8)
+  wA.addEdge (.key keyL .creation mark)
+  let (_, _, cycle?) ← (withWork res wL).withToken tokT.toList (enter := true)
+  IO.println s!"     {label}: cycle {cycle?}"
+  expect tally label "H's hold reports the cycle through its link and A's pending edge" cycle?.isSome
+  expect tally label "the hold's check leaves A's edge pending and unflagged" ((← mark.get) == 1)
+
+/--
+X's creation hits R. U, a task of R, hits Y's stored job; H, a task of G, holds U; U ends, so U's edge into Y counts
+through H. A root join of Z keeps the gate closed. While the table's lock is held, R's creation gives up its last
+share, whose settle then waits for the lock, and an entrant takes a share from none and waits for its settle too. In
+that section T, a task of Y, joins X: R is in a life but no work of it runs, so the search does not visit R and does
+not follow U's edge from there.
+-/
+def entrantOnlyRecord (tally : IO.Ref (Nat × Nat)) : IO Unit := do
+  let label := "entrantOnlyRecord"
+  let res ← StoreReservations.new
+  let _ ← reserve res keyZ
+  let wY ← reserve res keyY
+  let (resT, _, _) ← (withWork res wY).withToken [] (enter := true)
+  let wX ← reserve res keyX
+  let wR ← reserve res keyR
+  let wG ← reserve res keyG
+  let (resU, tokU, _) ← (withWork res wR).withToken [] (enter := true)
+  let j0 ← join res keyZ [keyZ]
+  expect tally label "the root join of Z is accepted" (j0 matches .ok _)
+  let atX ← hit res (withWork res wX) wX keyR
+  let atU ← hit res resU wR keyY
+  let (_, _, atH) ← (withWork res wG).withToken tokU.toList (enter := true)
+  resU.finishWork
+  expect tally label "the hits and H's hold of U close nothing" (atX.isNone && atU.isNone && atH.isNone)
+  res.locked do
+    StoreReservations.onTable (ReservationTable.completeM (.of keyR) wR.id)
+    wR.creating.set false
+  let (entrant, j, leaver, enterer) ← res.locked do
+    let leaver ← IO.asTask (prio := .dedicated) do res.leave wR
+    let left ← awaitWord wR fun w => StoreWork.sharesOf w == 0
+    let enterer ← IO.asTask (prio := .dedicated) do (withWork res wR).enterWork
+    -- One share, in a life, not joinable: the entrant's, before its settle.
+    let entered ← awaitWord wR fun w => StoreWork.sharesOf w == 1 && (w &&& 3) == 1
+    res.close
+    let j ← resT.joinRecord keyX wX [keyX, keyY]
+    return (left && entered, j, leaver, enterer)
+  discard <| IO.wait leaver
+  discard <| IO.wait enterer
+  expect tally label "R's creation gave up its last share and an entrant took one from none" entrant
+  if let .error cycle := j then IO.println s!"     {label}: cycle {cycle}"
+  expect tally label "T's join of X is accepted: the search does not visit R" (j matches .ok _)
+  expect tally label "the settles ended R's life and revived it for the entrant"
+    ((← wR.life) == 1 && (← shares wR) == 1)
+
 def manyKeys (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   let label := "manyKeys"
   let res ← StoreReservations.new
@@ -308,7 +507,8 @@ def manyKeys (tally : IO.Ref (Nat × Nat)) : IO Unit := do
 script lifeApi do
   let tally ← IO.mkRef (0, 0)
   for run in [presentWork, holdWhileWorkRuns, keptThenMoved, cycleBeforeEntry, cycleAfterMove,
-      stackSameLife, stackLaterLife, wrongInputs, snapshotThroughBind, keptLinkHold, manyKeys] do
+      stackSameLife, stackLaterLife, wrongInputs, snapshotThroughBind, keptLinkHold, olderAttempt,
+      admittedHoldEpoch, holdForeignCycle, holdThroughPending, entrantOnlyRecord, manyKeys] do
     run tally
   let (passed, failed) ← tally.get
   IO.println s!"store life API: {passed + failed} checks, {failed} failed"
