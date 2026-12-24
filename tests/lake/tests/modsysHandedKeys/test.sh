@@ -253,6 +253,8 @@ run() {
     build "$d" "$d-0k.out" || rc0=$?
     if grep -qE 'Built (N\.N|L\.B)\b' "$d-0k.out"; then
       echo "KEYS-KEYED[$c/$e]: BAD: a build with no change compiled the importer again: it has no key"
+      # why: the build's own lines about the importer (its decision, a reuse route's refusal, an unkeyed read)
+      grep -E 'N\.N|L\.B' "$d-0k.out" | head -n 12 | sed "s/^/  KEYS-WHY[$c\/$e]: /"
       failed+=("$c/$e:keyed")
     else
       echo "KEYS-KEYED[$c/$e]: OK: a build with no change kept the importer"
