@@ -18,6 +18,9 @@
 # - the linker that a GCC specs file selects (`-specs=` with `*linker:`, which the driver's `-###` output applies): the
 #   library Ts links with this machine's `gcc` and a specs file whose linker is a script L that runs `collect2`. Only L
 #   replaced: the library links again;
+# - the archiver (`Lake.addArchiverTrace`): Tn's static library with an archiver outside the toolchain (`LEAN_AR`), a
+#   script that runs this machine's `ar`, so that its `--version` text is `ar`'s whatever its bytes. Only the script
+#   replaced: the library is archived again;
 # A build with nothing changed builds nothing (the control).
 source ../common.sh
 
@@ -176,3 +179,23 @@ no_match_pat 'Built Ts\.' specs2.out
 specld two
 spbuild specsld
 match_pat 'Built Ts\.A:dynlib' specsld.out
+
+# The archiver: a script that logs that it ran and runs this machine's `ar`
+cd "$TEST_DIR/work/nws"
+AR_REAL=$(command -v ar) || { echo "FAILURE: UNKNOWN: no ar on PATH"; exit 1; }
+ARD=$LOGS/ard; mkdir -p "$ARD"
+archiver() {
+  printf '#!/bin/sh\n# %s\necho run >> "%s/ar.log"\nexec "%s" "$@"\n' "$1" "$LOGS" "$AR_REAL" > "$ARD/ar"
+  chmod +x "$ARD/ar"
+}
+# sbuild NAME: builds Tn's static library with the copy's Lake and its compiler, and the archiver script
+sbuild() { env -u LEAN_CC LEAN_AR="$ARD/ar" "$TC/bin/lake" build -v Tn:static > "$1.out" 2>&1; cat "$1.out"; }
+archiver one
+sbuild archive1
+test_exp -s "$LOGS/ar.log"
+: > "$LOGS/ar.log"
+sbuild archive2
+test_exp ! -s "$LOGS/ar.log"
+archiver two
+sbuild archiver
+test_exp -s "$LOGS/ar.log"
