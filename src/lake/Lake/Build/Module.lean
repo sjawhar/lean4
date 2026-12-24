@@ -2684,7 +2684,7 @@ def usageToolchain : JobM (Except String UsageToolchain) := do
       let some compilerDigest := Sha256.ofHex? digest
         | return .error s!"{root / Lean.Toolchain.digestFile} holds no SHA-256"
       let coreContribDigest ← match ← Lean.Toolchain.readManifest root with
-        | .ok m => pure (Lake.Usage.coreContribDigest m)
+        | .ok m => pure (Lake.Usage.coreContribDigest m.paths m.exact?)
         | .error e => return .error e
       let out? ← (IO.Process.output {
         cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
