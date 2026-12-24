@@ -59,11 +59,10 @@ effect. -/
     #[]).map env.header.moduleIdxAt!
 
 /-- For each declaration, the imported modules that gave it a non-local attribute (`recordIndirectModUse`), for
-`lake shake`. A read records that the module of every imported name was read (`noteAllResolved`), as
-`indirectExtraModUses` records the module of one name. -/
-@[noinline] public def allIndirectModUseIdxs (env : Environment) : Std.HashMap Name (Array ModuleIdx) :=
-  noteAllResolved <| (PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2.positions.fold
-    (init := {}) fun m n is => m.insert n (is.map env.header.moduleIdxAt!)
+`lake shake`. Read through the recording `getState`. -/
+public def allIndirectModUseIdxs (env : Environment) : Std.HashMap Name (Array ModuleIdx) :=
+  (indirectModUseExt.getState env).positions.fold (init := {}) fun m n is =>
+    m.insert n (is.map env.header.moduleIdxAt!)
 
 variable [Monad m] [MonadEnv m] [MonadTrace m] [MonadOptions m] [MonadRef m] [AddMessageContext m]
 

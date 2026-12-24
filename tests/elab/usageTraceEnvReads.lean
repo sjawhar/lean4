@@ -18,8 +18,12 @@ structure Asked where
   toolchainInfo : Bool
 
 def asked : IO Asked := do
-  return { members := ← usageReadModuleMembers, moduleList := ← usageModuleListRead,
-    idxs := ← usageReadModuleIdxs, orders := ← usageReadModuleOrders, toolchainInfo := ← usageToolchainInfoRead }
+  return {
+    members := ← usageReadModuleMembers
+    moduleList := ← usageModuleListRead
+    idxs := ← usageReadModuleIdxs
+    orders := ← usageReadModuleOrders
+    toolchainInfo := ← usageToolchainInfoRead }
 
 /-- Whether the process read the githash before the recorder installed its hook, as a closed constant computed at
 startup does (`src/runtime/platform.cpp`). -/
@@ -75,13 +79,14 @@ def asksOrder (o : Asked) (a b : Name) : Bool :=
   let some d := env.getModuleIdx? `Lean.Data.SMap | throwError "not imported"
   let ord ← now <| compare a b
   let afterCompare ← asked
-  let lt ← now <| decide (c < d)
+  let _ ← now <| decide (c < d)
   let afterLt ← asked
-  logInfo m!"compare: {ord != .eq && asksOrder afterCompare `Lean.Data.Position `Lean.Data.Json.Basic && \
-      !asksOrder afterCompare `Lean.Data.Format `Lean.Data.SMap}, \
-    lt: {(lt || true) && asksOrder afterLt `Lean.Data.Format `Lean.Data.SMap}, \
-    moduleIdx: {[`Lean.Data.Position, `Lean.Data.Json.Basic, `Lean.Data.Format, `Lean.Data.SMap].any
-      afterLt.idxs.contains}"
+  let compareAsked := ord != .eq && asksOrder afterCompare `Lean.Data.Position `Lean.Data.Json.Basic &&
+    !asksOrder afterCompare `Lean.Data.Format `Lean.Data.SMap
+  let ltAsked := asksOrder afterLt `Lean.Data.Format `Lean.Data.SMap
+  let idxAsked := [`Lean.Data.Position, `Lean.Data.Json.Basic, `Lean.Data.Format, `Lean.Data.SMap].any
+    afterLt.idxs.contains
+  logInfo m!"compare: {compareAsked}, lt: {ltAsked}, moduleIdx: {idxAsked}"
 
 /-- info: nothing asked: true -/
 #guard_msgs in
@@ -95,8 +100,9 @@ def asksOrder (o : Asked) (a b : Name) : Bool :=
     let m : Std.HashMap ModuleIdx Nat := ({} : Std.HashMap ModuleIdx Nat).insert a 1 |>.insert b 2 |>.insert c 3
     (m.fold (init := #[]) fun acc i _ => acc.push i.module, a == a && !(a == b) && m.contains c)
   let after ← asked
-  logInfo m!"nothing asked: {same && names.size == 3 && after.idxs.size == before.idxs.size && \
-    after.orders.size == before.orders.size && !after.moduleList}"
+  let nothing := same && names.size == 3 && after.idxs.size == before.idxs.size &&
+    after.orders.size == before.orders.size && !after.moduleList
+  logInfo m!"nothing asked: {nothing}"
 
 /-! A read that reveals the module list asks `modules`. -/
 
