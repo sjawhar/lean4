@@ -160,11 +160,12 @@ public def Store.readBlob (s : Store) (h : Sha256) : IO (Except String ByteArray
     if sha256Bytes bytes == h then return .ok bytes
     else return .error s!"blob {h} does not have that SHA-256"
 
-/-- Puts `bytes` into `cas/`, unless a blob of their SHA-256 is there; returns that SHA-256. -/
+/-- Puts `bytes` into `cas/`, unless a blob of their SHA-256 with those bytes is there; returns that SHA-256. A blob
+that is there with other bytes (damaged) is replaced: else every later keep of an entry that names it would fail to
+restore it (`store-unreadable`) and compile, and the compile's own put would leave it damaged. -/
 public def Store.putBytes (s : Store) (bytes : ByteArray) : IO Sha256 := do
   let h := sha256Bytes bytes
-  let path := s.casPath h
-  unless (← path.pathExists) do writeBinAtomic path bytes
+  unless (← s.readBlob h) matches .ok _ do writeBinAtomic (s.casPath h) bytes
   return h
 
 /-- Puts a copy of the file at `path` into `cas/`; returns its SHA-256. -/
