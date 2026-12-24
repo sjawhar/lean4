@@ -186,9 +186,10 @@ echo "# ROW corerecord"
 # A copy of the toolchain keeps from the store the toolchain filled (it is verified again and has the same identity);
 # a copy whose core contribution record was edited, its manifest line edited with it and the manifest replaced by a
 # rename, is admitted (verification checks the files against that manifest) but has another compile identity
-# (`coreContribDigest`), so nothing keeps. The edit changes the exact digest of one constant of `Init.Data.Float`, which
-# T.K does not ask about, so that without the identity field the decision's answers would hold and it would keep.
-TP=$WORK/tc-pristine TF=$WORK/tc-forged REC=lib/lean/Init/Data/Float.qcontrib
+# (`coreContribDigest`), so nothing keeps. The edit changes the exact digest of one constant of `Lean.Data.NameMap.Basic`
+# (a core record with digested rows), which T.K does not import, so that without the identity field the decision's
+# answers would hold and it would keep.
+TP=$WORK/tc-pristine TF=$WORK/tc-forged REC=lib/lean/Lean/Data/NameMap/Basic.qcontrib
 copy_toolchain "$TP" || fail "corerecord: the pristine copy does not verify: $(cat "$WORK/verify-tc-pristine.log")"
 copy_toolchain "$TF" || fail "corerecord: the copy to forge does not verify: $(cat "$WORK/verify-tc-forged.log")"
 pkg "$WORK/cr"

@@ -150,5 +150,6 @@ partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
   let withTest ← usageSlices
   let absent := sliceIssues withTest (sliceRecorders.push (`S1TestOnly, #["noteS1TestOnlyRecorder"])) called
   IO.println s!"control: a registration whose recorder sites are absent is an issue: {absent.size == issues.size + 1}"
-  let unregistered := sliceIssues registered (sliceRecorders.push (`S1TestUnregistered, #["noteFound"])) called
+  let some calledOne := called[0]? | IO.println "UNKNOWN: no recorder has a call site"; return
+  let unregistered := sliceIssues registered (sliceRecorders.push (`S1TestUnregistered, #[calledOne])) called
   IO.println s!"control: an unregistered slice's recorder with call sites is an issue: {unregistered.size == issues.size + 1}"

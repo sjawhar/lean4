@@ -61,7 +61,7 @@ DIGEST=$(cat "$DIGEST_FILE")
 echo "compilerDigest $DIGEST"
 test_exp "$(lean --compiler-digest)" = "$DIGEST"
 test_exp "$(head -n1 "$ROOT/lib/lean/compiler-digest.manifest")" = "lean-compiler-digest-manifest 1"
-python3 "$SCRIPT" check "$ROOT"
+python3 "$SCRIPT" check --run-lean "$ROOT"
 lean --verify-toolchain
 test_exp -f "$ROOT/lib/lean/compiler-digest.verified"
 # C3's slice manifest (task 1.19): S1 registers no slice, the toolchain build wrote what `lean --usage-slices` prints,
@@ -74,7 +74,7 @@ SL=$(mktemp -d "$PWD/work/slices-XXXXXX")
 cp -a "$ROOT/bin" "$ROOT/lib" "$SL/"
 for d in include share; do if [ -d "$ROOT/$d" ]; then cp -a "$ROOT/$d" "$SL/"; fi; done
 printf '["S5a"]\n' > "$SL/lib/lean/usage-slices.json"
-OUT=$(python3 "$SCRIPT" check "$SL" 2>&1) && rc=0 || rc=$?
+OUT=$(python3 "$SCRIPT" check --run-lean "$SL" 2>&1) && rc=0 || rc=$?
 echo "$OUT" | grep -F 'usage-slices' || true
 test_exp "$rc" = 1
 grep -qF 'lib/lean/usage-slices.json holds ["S5a"], but bin/lean --usage-slices prints []' <<<"$OUT"

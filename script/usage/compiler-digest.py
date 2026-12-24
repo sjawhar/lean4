@@ -608,11 +608,12 @@ def cmd_check(args):
     missing = unbound(root, contrib_parts(files))
     if missing:
         problems.append(f"{len(missing)} parts' SHA-256 missing from their .qcontrib, first {missing[0]}")
-    # publishing: the slice file must be what the binary registers
+    # publishing (`check --run-lean`): the slice file must be what the binary registers; without `--run-lean` (a
+    # toolchain whose `bin/lean` cannot run here) the file must still exist, its bytes checked against the manifest above
     slices_path = os.path.join(root, SLICES_FILE)
     if not os.path.isfile(slices_path):
         problems.append(f"{SLICES_FILE} is missing")
-    else:
+    elif args.run_lean:
         try:
             printed = lean_usage_slices(root)
         except (OSError, subprocess.CalledProcessError, DigestError) as e:
@@ -622,6 +623,8 @@ def cmd_check(args):
                 held = f.read()
             if held != printed:
                 problems.append(f"{SLICES_FILE} holds {held.strip()}, but bin/lean --usage-slices prints {printed.strip()}")
+    else:
+        print(f"no --run-lean: {SLICES_FILE} is not compared with bin/lean --usage-slices")
     for p in problems:
         print(f"check failed: {p}")
     print(f"checked {len(files)} files, {len(identity)} in the identity: digest {digest}")
@@ -644,6 +647,8 @@ def main():
     p = sub.add_parser("check")
     p.add_argument("root")
     p.add_argument("--githash")
+    p.add_argument("--run-lean", action="store_true",
+                   help="also run ROOT/bin/lean: its --usage-slices must equal lib/lean/usage-slices.json (publishing)")
     args = ap.parse_args()
     try:
         return {"digest": cmd_digest, "build": cmd_build, "check": cmd_check}[args.cmd](args)

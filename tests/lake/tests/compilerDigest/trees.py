@@ -124,6 +124,8 @@ def tree(name, **over):
     write(root, "lib/temp/Init/Prelude.c", b"left out")
     write(root, "include/lean/lean.h", b"/* header */")
     write(root, "share/lean/lean.mk", b"# make")
+    # the slice manifest a real build writes from `bin/lean --usage-slices` (a synthetic `lean` cannot run)
+    write(root, "lib/lean/usage-slices.json", b"[]\n")
     return root
 
 
