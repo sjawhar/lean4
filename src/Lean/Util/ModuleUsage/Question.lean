@@ -174,7 +174,7 @@ structure ClosureEntry where
 def irPhasesTag : IRPhases → UInt8
   | .runtime => 0 | .comptime => 1 | .all => 2
 
-/-- The answers of C1, one definition each, which the compile's writer and Lake's answerer both compute. Every answer
+/-! The answers of C1, one definition each, which the compile's writer and Lake's answerer both compute. Every answer
 other than `Digest.absent` is the digest of an `Enc` that starts with its kind's tag, so that answers of different
 kinds never coincide. -/
 namespace Answer
@@ -221,6 +221,16 @@ import order; the names in `Name.quickLt` order; `Digest.absent` when no name ha
 def closureLoads (dups : Array (Name × Array (Name × Digest))) : Digest :=
   if dups.isEmpty then .absent else
     tagged "closureLoads" (·.varray dups fun e (n, ds) => e.name n |>.varray ds fun e (m, d) => e.name m |>.digest d)
+
+/-- C1 row 18's answer from `declarations`: each kernel constant a closure module declares, as (name, module, its
+`const exact` digest), the modules in import order (a module declares a name when the row an importer sees of it,
+`visibleRows`, has the kernel kind bit). Keeps the names two or more modules declare. -/
+def closureLoadsOf (declarations : Array (Name × Name × Digest)) : Digest := Id.run do
+  let mut byName : Std.HashMap Name (Array (Name × Digest)) := {}
+  for (n, m, d) in declarations do
+    byName := byName.alter n fun ds? => some ((ds?.getD #[]).push (m, d))
+  let dups := byName.toArray.filter (·.2.size ≥ 2) |>.qsort fun a b => Name.quickLt a.1 b.1
+  return closureLoads dups
 
 /-- The visibility a namespace question answers from its contributors' items: `public` if any module makes it public,
 else `private` if any declares it, else absent. -/

@@ -117,15 +117,15 @@ def contrib : Contrib := Contrib.withModuleDigest {
       { level := .exported, name := `Demo.N.x, kinds := 3, semantic := dg 4, exact := dg 5, sig := dg 6 }] ++
     #[{ level := .private, name := `Demo.N.secret, kinds := 1, semantic := dg 7, exact := dg 8, value := dg 9 }],
   namespaces := #[(.exported, `Demo, .public), (.private, `Demo.N, .private)],
-  entries := #[(`Lean.docStringExt, `Demo.helper, dg 10)],
-  scopedEntries := #[(`Lean.Meta.simpExtension, `Demo, dg 11)],
-  modEntries := #[(`Lean.Meta.instanceExtension, dg 12)],
+  entries := #[(.exported, `Lean.docStringExt, `Demo.helper, dg 10), (.private, `Lean.docStringExt, `Demo.helper, dg 22)],
+  scopedEntries := #[(.exported, `Lean.Meta.simpExtension, `Demo, dg 11)],
+  modEntries := #[(.exported, `Lean.Meta.instanceExtension, dg 12)],
   index := #[(`Lean.Meta.simpExtension, #[0, 1, 42], dg 13)],
-  instances := #[(`Inhabited, dg 14)],
+  instances := #[(.exported, `Inhabited, dg 14)],
   code := #[(`Demo.helper, dg 15)],
   spec := #[(#[1, 2], dg 16)],
-  whole := #[(`Lean.Meta.simpExtension, dg 17)],
-  tables := some (dg 18), header := dg 19,
+  whole := #[(.exported, `Lean.Meta.simpExtension, dg 17)],
+  tables := some (dg 18), header := #[(.exported, dg 19), (.private, dg 23)],
   byCommand := #[
     { idx := 0, rows := #[{ sec := .consts, names := #[`Demo.helper], words := #[1, 1], value := some (dg 20) }] },
     { idx := 2, rows := #[
