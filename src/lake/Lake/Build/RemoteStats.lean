@@ -49,7 +49,7 @@ unavailable-service attempts, for Lean modules and other actions together (`retr
 It does not count the individual requests within an attempt: promotions and lost-input recovery
 (`runRetryingLost`, `rerunLostBlob`) can send requests again without restarting the job's action.
 A `hello` that only asks whether the service answers is not counted.
-The usage-cutoff summary also counts modules that the cutoff kept instead of compiling.
+The `lake: usage:` line also counts modules that the decision kept instead of compiling.
 `unavailableFailures` (not in the line) counts unavailable-service failures under `fail` and
 toolchain-mismatch failures under `wait` or `fail`. The line's `(0 from manifest)` is always 0: it
 stays only to keep the line's format.

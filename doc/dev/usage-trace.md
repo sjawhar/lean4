@@ -19,17 +19,26 @@ change is up to date, and Lake makes no decision for it.
 
 ## C1. The question vocabulary
 
-A question is a kind, a key and, for the kind `const`, a field. Its answer is a `Lean.ModuleUsage.Digest`: 16 bytes,
-the first 128 bits of a SHA-256 (`src/Lean/Util/ModuleUsage/Basic.lean`). Terms used below:
+A question is a kind, a key, a selector and, for the kinds `const` and `modulesUnder`, a field. Its answer is a
+`Lean.ModuleUsage.Digest`: 16 bytes, the first 128 bits of a SHA-256 (`src/Lean/Util/ModuleUsage/Basic.lean`). The
+kinds, fields, views and selectors are defined once, in `src/Lean/Util/ModuleUsage/Question.lean`, for the compile's
+writer and for Lake's answerer. Terms used below:
 
 - The closure of a module: every module it imports, directly or through other imports. The setup file that Lake or
-  Buck gives `lean` (`--setup`, `Lean.ModuleSetup`) lists the closure in `importArts`: each closure module's files, by
-  the level at which the compile loads it.
-- A level: which parts of a module an importer loads. The levels are plain, exported, private (`import all`) and
-  server.
+  Buck gives `lean` (`--setup`, `Lean.ModuleSetup`) lists the closure in `importArts`: each closure module's files.
+- The effective import of a closure module (`ClosureEntry`): `importAll`, `isExported`, `isMeta`, `irPhases`, `hasData`
+  and `hasIR`, the fixed point of Lean's `importModulesCore` over every import path that reaches the module (plain,
+  `public`, `import all`, `meta`). Lake's answerer computes it from the contribution records' direct imports.
 - The import order: the order in which Lean's `importModulesCore` loads the closure, each module after its imports, at
   its first discovery.
-- A contributor to a key: a closure module that has an item under that key.
+- A view (`View`): one body of data a closure module contributes. A non-module file has one view, `plain`; a `module`
+  file has its `exported` view and its `private` view (what `import all` loads); a module with an IR part also has the
+  `ir` view, the extension arrays of its last IR part.
+- The loaded view of a contributor: the module data Lean's import builds its extension arrays and kernel constants
+  from (`ImportedModule.mainModule?`). With `hasData`, the `private` view when the module is a `module` file whose
+  effective import has `importAll`, else the `exported` view (`plain` for a non-module file); without `hasData` (an
+  import that loads only IR), the `ir` view.
+- A contributor to a key: a closure module that has an item under that key in the view its selector chooses.
 
 Rules for every kind:
 
@@ -37,7 +46,13 @@ Rules for every kind:
   question with this answer, so a module that later provides the thing changes the answer.
 - R2, sparse: a module with no item under a key contributes nothing to that key's answer. A union answer folds, in the
   import order, only the contributors to the key, plus the toolchain modules' contributions. So a module that joins or
-  leaves the closure with nothing under the key leaves the answer unchanged.
+  leaves the closure with nothing under the key leaves the answer unchanged. A toolchain module's items are functions
+  of its own written data only, with no Merkle edges: each constant's `localHash`, each entry array's object digest,
+  computed by one shared function both by the toolchain build's readback (C3 step 4) and by an importer's writer. For
+  `Init`, `Std`, `Lean` and their submodules every byte of that data is bound by `compilerDigest`, which is in the
+  identity. For every other toolchain module (`Lake`, `LeanChecker`, `LeanExport`, `LeanIR`, `Leanc`) each answer also
+  mixes the exact SHA-256 (the manifest's exact projection) of the `.olean` parts, `.ir` and `.ir.sig` of every such
+  module in the importer's closure, so a change to one changes all their answers.
 - R3, relative order: an ordered answer is the digest of the matching items in the import order of their providers,
   never an absolute position.
 - R4, provenance: each answer has two parts. The imported part is the same for every command of a compile. The local
@@ -50,6 +65,27 @@ Rules for every kind:
   at import; any other records a `whole` question for that extension when the callback runs. A registration made
   outside the toolchain's own initialization has no `ToolchainMark`, gets `ImportReadPolicy.strict`, and so its
   callback is not pure.
+- R6, views: each contributor's view is chosen first, for the whole answer, by the accessor the read went through (its
+  selector), never by the question's kind or the exporting scope alone. Its rows under the key are then looked up in
+  that view's complete row set only: a key the chosen view lacks contributes nothing (R2), or is absent (R1) for a
+  single-provider kind, and no row of another view stands in for it. The writer tags every recorded read with its
+  accessor's selector, at the read. A question read through two selectors is two questions; where a recorder cannot
+  tell which selector served a read, the writer records the question under every selector that could have, so all must
+  hold. `tests/elab/usageAccessorCensus.lean` lists every recorder call site in `src/Lean` with its selector and fails
+  on a site with none. The self-check (C5) compares every recorded answer with the answerer's, so a selector or view
+  that differs from what Lean served shows as a self-check miss, never as a keep.
+
+| Selector | Accessors | Contributors and rows |
+| --- | --- | --- |
+| `publicConst` | `Environment.find?`, `contains` and `findAsync?` while the environment is exporting (the public base, `publicImported`) | closure modules whose effective import has `isExported`, each through its exported view; `isExported` is part of the answer |
+| `privateConst` | the same accessors while not exporting (the private base, `privImported`) | every closure module through its loaded view |
+| `provider` | `getModuleIdxFor?` and `const2ModIdx`, which module provides a name | every closure module through its loaded view, whatever the exporting scope |
+| `loaded` | `getModuleEntriesRaw` at level `exported` and the extensions' imported states (map and tag declaration extensions, docstrings, declaration ranges, scoped entries, instances, tables, the specialization cache, whole states, headers) | each contributor through its loaded view: a docstring that only the private view has is present for an `import all` reader even while exporting; an IR-only import gives its IR part's entries |
+| `ir` | `getModuleIREntriesRaw` and `runInitAttrForMod` | rows by IR selector (phase `runtime` or `comptime`), contributors by effective `irPhases`, `hasData` and `hasIR`, as the loader combines them |
+| `closure` | the kinds answered from the closure itself (rows 18 to 24) | no contributor's rows; `closureLoads` reads each declarer through its loaded view |
+
+A read of `getModuleEntriesRaw` at any other level (the server's arrays) is not answered: it sets the trace flag
+`serverImports`, and the entry is uncacheable.
 
 | Tag | Kind | Key | Answer | Answered from (`.qcontrib` section) |
 | --- | --- | --- | --- | --- |
@@ -60,7 +96,7 @@ Rules for every kind:
 | 2 | `resolve` | name | digest of (providing module, kinds byte) | names in `consts` |
 | 3 | `ns` | name | the namespace's visibility: absent, private or public | `namespaces` |
 | 4 | `entry` | extension, declaration name | ordered digest of the extension's entries for that name (docstrings, declaration ranges) | `entries` |
-| 5 | `scope` | extension, namespace | ordered digest of the scoped entries for that namespace | `scoped` |
+| 5 | `scope` | extension, namespace | ordered digest of the scoped entries for that namespace | `scopedEntries` |
 | 6 | `modEntries` | extension, module | digest of that module's entries | `modEntries` |
 | 7 | `header` | module | digest of the module's header | `header` |
 | 8 | `index` | extension, trie, query words | ordered digest of the entries the retrieval returned | `index` |
@@ -71,14 +107,15 @@ Rules for every kind:
 | 13 | `allConsts` | none | ordered digest of every closure module's `consts` digest | `consts` |
 | 14 | `allResolved` | none | ordered digest of every closure module's provided names | names in `consts` |
 | 15 | `tables` | none; every compile asks it | ordered list of (module, digest) over the closure modules whose cross-module compiler tables, less the derived constants of their own declarations, are not empty (R2) | `tables` |
-| 16 | `inits` | none; every compile asks it | ordered list of (module, digest of the code of its `[init]` declarations) over the closure modules that have any | `inits` |
-| 17 | `extra` | module | the module's `moduleDigest` | `moduleDigest` |
+| 16 | `inits` | none; every compile asks it | ordered list of (module, digest of the code of the `[init]` declarations that the module's effective `irPhases`, `hasData` and `hasIR` make available, read through `ir`) over the closure modules that have any | `inits` |
+| 17 | `extra` | module, selector | the module's `moduleDigest` in the view its selector chooses | `moduleDigest` |
 | 18 | `closureLoads` | none; every compile asks it | ordered digest, per kernel name that two or more closure modules declare, of every declarer's (module, exact digest: type, universe names, kind, value of a definition) | `consts` |
-| 19 | `module` | module name | the module's level in the closure, or absent | closure membership, from `importArts` |
-| 20 | `modules` | none | ordered digest of the closure's module names with their levels | the closure |
+| 19 | `module` | module name | the module's whole effective import in the closure, or absent; its position and its order against other modules are rows 21 and 22 | closure membership, from `importArts` |
+| 20 | `modules` | none | ordered digest of the closure's module names, each with its whole effective import | the closure |
 | 21 | `moduleIdx` | module name | the module's position in the import order, as a number | the import order |
 | 22 | `moduleOrder` | two module names | which of the two comes first in the import order | the import order |
 | 23 | `toolchainInfo` | none | the build githash | COMPILE.json's `toolchain_githash` |
+| 24 | `modulesUnder` | name prefix P | field `anyRuntimeIR`: whether some closure module under P (by `Name.isPrefixOf`, quoted components included) has `irPhases` other than `comptime`; field `list`: ordered digest (R3) of (module, whole effective import) over the closure modules under P, absent when none (R2) | closure membership and `irPhases`, from `importArts` |
 
 The recorder asks every kind but `sig`, `index` and `code`: an index retrieval records a `whole` question of its
 extension, and a read of interpreted code records an `extra` question of each closure module.
@@ -88,9 +125,12 @@ Where the module-list kinds are recorded: `getModuleIdx?` records `module`. `Mod
 Comparing two `ModuleIdx` handles for equality, or using them as map keys, records nothing: `Hashable ModuleIdx`
 hashes the module's name, so a map keyed by handles iterates in an order that does not depend on positions.
 `allImportedModuleNames` and the accessors that replace the private `EnvironmentHeader` fields `modules`,
-`moduleNames` and `importAllModules` record `modules`. `Lean.githash`, `versionString` and `toolchain` are uncached
+`moduleNames` and `importAllModules` record `modules`; `resolvePrivateName` reads that whole list, since a module of
+any prefix can declare a private name in any namespace. `usesModuleFrom env P`, which every compile that emits C runs
+for `Lean`, records `modulesUnder` with the field `anyRuntimeIR`. `Lean.githash` and `versionString` are uncached
 functions (`(_ : Unit := ())`, `@[never_extract, noinline]`) whose extern records `toolchainInfo` on every read; every
 other C++ use of `LEAN_GITHASH` goes through that extern, or is the `.olean` stamp or the `--githash` flag.
+`Lean.toolchain` reads only bytes of `bin/lean` that `compilerDigest` binds, so it is neither recorded nor uncached.
 
 Files and the process environment are not C1 questions. The read record (`lean --reads`, `src/Lean/Util/ReadRecord.lean`)
 lists every observation that code in a compile makes of files, sockets, processes and the environment. Lake's classifier
@@ -116,7 +156,10 @@ Trace flags. Each flag makes the entry uncacheable, and the decision's reason na
   the readers of imported data that record no question; a compile that names one, by `open private` for example, is
   never kept. `Lean.refuseDescriptor` refuses an extension descriptor that is not the one registered for its state
   index.
+- `treeIncomplete`: the index recorder dropped a query.
 - `io`: the compile's reads cannot be reconstructed (metadata unavailable), or it made sealed reads (`sealedReads`).
+- `runtime`: a mapping of the compile's process could not be matched to its file, so the compile has no
+  `runtimeDigest` (C3); the rule is `uncacheable:runtime`.
 
 `attributionComplete` (false when a read happened outside every command) is no refusal for module reuse; only a reuse
 of single commands needs it.
@@ -126,49 +169,61 @@ of single commands needs it.
 `lean` writes three records, with the flags `--qtrace=FILE`, `--qcontrib=FILE`, `--qtimes=FILE` and
 `--qtrace-identity=HEX` (the compile identity, C3, as 64 hex digits). The two binary records use
 `Lean.ModuleUsage.Enc` (`src/Lean/Util/ModuleUsage/Basic.lean`): little-endian integers, varint lengths, names as
-`Enc.name` components. Both are canonical: two compiles of the same inputs write the same bytes (G5).
+`Enc.name` components. Both are canonical: two compiles of the same inputs write the same bytes (G5). The byte order of
+each record's fields is in the module documentation of `src/Lean/Util/ModuleUsage/Trace.lean` and `Contrib.lean`;
+this section says what each holds.
 
-`.qtrace`, version 1, in this order:
+`.qtrace`, version 1 (magic `QTRC`):
 
-1. Magic `QTRC` and the version.
-2. Header: the module name; the compile identity (32 bytes, from `--qtrace-identity`); the toolchain githash; the
-   `runtimeDigest` (C3) measured at the compile's start; the trace flags (C1); the question count; the SHA-256 of the
-   question table. The decoder refuses a trace whose question table does not match its count or its digest.
-3. The name table: each name once, sorted by `Name.quickLt`.
-4. The question table: per question, its kind tag, its key (name ids, then words), its field and its answer digest;
-   sorted by (tag, key bytes, field), with no duplicate.
-5. The command table, per command: its index; the digest of its syntax with positions stripped; the digest of its
-   starting state, over every replayed field of `Command.State` (`scopes` with their options, `usedQuotCtxts`,
-   `nextMacroScope`, `maxRecDepth`, `ngen`, `auxDeclNGen`, and the stateful linters' states by object digest); the
-   digest of its ending state over the same fields; its byte range; the flags `positionRead` (it read positions outside
-   the rebased paths) and `nonPersistentWrite` (it changed a non-persistent extension's state); the sorted ids of the
-   questions it asked; and its local answers (R4): (question id, local part) for each question whose local part is not
-   absent for that command.
-6. The ids of the unattributed questions, those asked outside every command.
+- The header: the module name; the compile identity (32 bytes, from `--qtrace-identity`); the toolchain githash; the
+  `runtimeDigest` (C3) measured at the compile's start, or none; the trace flags (C1), each with its detail; the
+  sealed readers behind the `sealed` flag (`refusedDescriptor.<ext>` names included), sorted by `Name.quickLt`, each
+  once, so that traversal order, thread order and duplicates never reach the bytes; the question count and the SHA-256
+  of the question table. The decoder refuses a trace whose question table does not match its count or its digest.
+- The name table: each name once, sorted by `Name.quickLt`.
+- The question table: per question, its kind tag, its key (name ids, then words), its selector (R6), its field and its
+  answer digest; sorted by (tag, key bytes, selector, field), with no duplicate.
+- The command table, per command: its index; the digest of its syntax with positions stripped; the digest of its
+  starting state, over every replayed field of `Command.State` (`scopes` with their options, `usedQuotCtxts`,
+  `nextMacroScope`, `maxRecDepth`, `ngen`, `auxDeclNGen`, and the stateful linters' states by object digest); the
+  digest of its ending state over the same fields; its byte range; the flags `positionRead` (it read positions outside
+  the rebased paths) and `nonPersistentWrite` (it changed a non-persistent extension's state); the sorted ids of the
+  questions it asked; and its local answers (R4): (question id, local part) for each question whose local part is not
+  absent for that command.
+- The ids of the unattributed questions, those asked outside every command.
 
 The trace holds nothing that varies between two compiles of the same inputs. How a compile was produced is not in it;
 the entry (C4) and Lake's build trace hold that.
 
-`.qcontrib`, version 1, in this order:
+`.qcontrib`, version 1 (magic `QCTB`):
 
-1. Magic `QCTB`, the version, the module name, `isModule`, `prelude`.
-2. The direct imports in header order with their flags (`all`, `exported`, `meta`), exactly as Lean's header parse
-   gives them, the implicit `Init` pair included.
-3. The output binding: the SHA-256 of every part an importer loads (`.olean`, `.olean.server`, `.olean.private`,
-   `.ir.sig`, `.ir`, the parts of `Lean.ImportArtifacts` in `src/Lean/Setup.lean`). The compile writes each part before
-   this record, and writes `.qcontrib` last.
-4. The seal status: `sealedRead` (its compile read past the seal or was refused a descriptor) and `sealedInternals` (the
-   module is one of the sealed set's internals; set for toolchain modules).
-5. `complete`: false when the module's recording was incomplete (the `recorderHeap` flag, or digests unavailable).
-6. The sections, in this order, each sorted by key: `consts` (per level: name, kinds byte, digests per field),
-   `namespaces` (per level: name, visibility), `entries`, `scoped`, `modEntries`, `index` (entries with
-   discrimination-tree key paths and priorities), `instances`, `code`, `spec`, `whole`, `tables` (absent when empty,
-   R2), `inits` (absent when none), `header`, `moduleDigest` (a digest over every section, not over the output binding),
-   and `byCommand` (per command, the value-bearing delta: for each key it set in each section, the new value's digest
-   or a removal mark; R4's local parts are folds of these deltas).
+- The module name; `provenance`: `compiled` when the module's own compile wrote it, `reconstructed` when the toolchain
+  build's readback wrote it from the written parts (C3 step 4); `isModule`; `prelude`.
+- The direct imports in header order with their flags (`all`, `exported`, `meta`), exactly as Lean's header parse
+  gives them, the implicit `Init` pair included. A reconstructed record takes them from the module's source header, never
+  from the written imports, which do not tell the implicit `Init` pair from an explicit one.
+- The output binding: the SHA-256 of every part an importer loads (`.olean`, `.olean.server`, `.olean.private`,
+  `.ir.sig`, `.ir`, the parts of `Lean.ImportArtifacts` in `src/Lean/Setup.lean`). The compile writes each part before
+  this record, and writes `.qcontrib` last.
+- The seal status: `sealedRead` (its compile read past the seal or was refused a descriptor) with the sealed readers'
+  names as in `.qtrace`, and `sealedInternals` (the module is one of the sealed set's internals,
+  `Lean.sealedDataReaders`; set for toolchain modules from that static list).
+- `complete`: false when the module's recording was incomplete (the `recorderHeap` flag, or digests unavailable). A
+  reconstructed record has no sealed-reader names and makes no claim about a recording, which exists only in the
+  compiling process; its `complete` means only that the readback read every part and rebuilt every section.
+- The views the record holds (R6: `exported` and `private` for a `module` file, `plain` for any other, and `ir` for a
+  module with an IR part), each with its `moduleDigest`, the digest of that view's rows and the answer of an `extra`
+  question through it. The output binding is in no `moduleDigest`, so writing it after a stamp (C3) changes no answer.
+- The sections, each a complete row set per view, sorted by (view, key), each key once per view: `consts` (name,
+  kinds byte, digests per field), `namespaces` (name, visibility), `entries`, `scopedEntries`, `modEntries`, `index`
+  (entries with discrimination-tree key paths and priorities), `instances`, `code` (rows with their IR selector),
+  `spec` (a cross-module specialization cache entry is exported only in the private view), `whole`, `tables` (absent
+  when empty, R2), `inits` (rows with their IR selector; absent when none), `header`.
+- `byCommand`: per command that set any key, the value-bearing delta: for each key it set in each section and view,
+  the new value's digest or a removal mark. R4's local parts are folds of these deltas, per selector. A reconstructed
+  record's `byCommand` is empty: only a recompiled module's own deltas are ever read.
 
 A `.qcontrib` is a function of the module's own outputs only: its size grows with the module, never with its closure.
-Because `moduleDigest` leaves out the output binding, writing the binding after a stamp (C3) changes no answer.
 
 `.qtimes` is JSON lines, not canonical, read only by measurement: per command, its index, the thread CPU nanoseconds of
 its elaboration thread and attributed tasks, and its heartbeats.
@@ -252,8 +307,10 @@ The toolchain build makes the digest, the stamp and the bindings in this order, 
 1. Build the toolchain.
 2. Compute `compilerDigest` over the normalized bytes, and write `lib/lean/compiler-digest`.
 3. Stamp the digest's first 40 hex digits into every stamp field.
-4. Write each core module's `.qcontrib` output binding from the stamped files' exact SHA-256. `moduleDigest` leaves the
-   binding out, so the answers do not change.
+4. For every toolchain module, run stage 1's `lean` over the module's stamped written parts and its source header, and
+   write its `reconstructed` `.qcontrib` (C2) with the shared item function (R2), an empty `byCommand`, and its output
+   binding from the stamped files' exact SHA-256. The core libraries are compiled by stage 0's `lean`, which writes no
+   contribution record. The `.qcontrib` files stay out of `compilerDigest`, and `moduleDigest` leaves the binding out.
 5. Write the manifest's exact projection over the final tree. Then check that every core binding matches its stamped
    files, that `lean --verify-toolchain` passes against the published manifest, and that `compilerDigest` recomputed
    from the stamped tree is unchanged.
@@ -467,9 +524,9 @@ decision and keep-bind actions change with it and no cached decision survives a 
 
 The decision code is in `src/lake/Lake/Build/Usage/`, namespace `Lake.Usage`:
 
-- `Closure.ofSetup`: the closure's modules (the keys of `importArts`) with their levels (which parts `importArts`
-  names), and the import order, computed from the contribs' direct imports only for an ordered question with two or
-  more contributors.
+- `Closure.ofSetup`: the closure's modules (the keys of `importArts`), each with its effective import (C1), and the
+  import order, computed from the contribs' direct imports only for an ordered question with two or more contributors.
+  Which parts `importArts` names must agree with the effective import, else `binding`.
 - `Answerer.ofClosure` and `Answerer.answer`: the answer to a question from the closure's contribs and the toolchain's,
   memoized per decision.
 - `firstChanged`: a trace's first question whose answer differs, with the old and new answers.
@@ -483,7 +540,7 @@ The decision code is in `src/lake/Lake/Build/Usage/`, namespace `Lake.Usage`:
 | 1 | `ctl/cutoff` says enabled | `cutoff-disabled`, with the file's reason |
 | 2 | the module is not `precompile` | `ineligible` |
 | 3 | before any keep, for every closure module: its `.qcontrib` output binding equals the digests of every part of that module that `importArts` names (`olean`, `olean.server`, `olean.private`, `ir.sig`, `ir`; Lake hashes them, Buck has them bound by digest), and the `.qcontrib`'s own SHA-256 equals its producer's digest in COMPILE.json's `contrib_digests` (C3); a closure module with no expected digest, or one that differs, fails | `binding` |
-| 4 | no closure module has `sealedRead` or `complete = false`, and no closure module imports with `all` a module whose contrib has `sealedInternals` | `sealed-closure`, `incomplete-closure`, `seal-breach` |
+| 4 | no `compiled` closure module has `sealedRead` or `complete = false`; no `reconstructed` closure module has `complete = false` (its items are rebuilt from bytes that `compilerDigest` or the manifest's exact projection binds, so its absent seal names keep nothing); and no closure module imports with `all` a module whose contrib has `sealedInternals` | `sealed-closure`, `incomplete-closure`, `seal-breach` |
 | 5 | the identity's entries are looked up (local store, then shared); each entry's trace decodes (version, count, table digest), names the entry's identity and carries its `runtimeDigest` | `binding` or `store-unreadable` |
 | 6 | `decidePure`: the newest candidate with no flag whose questions all hold and whose `io` checks hold gives `keep` | the newest candidate's first failure: `uncacheable`, `question` or `io`; with no candidate, `no-entry` |
 
