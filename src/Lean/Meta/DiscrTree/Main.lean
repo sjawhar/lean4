@@ -68,8 +68,8 @@ def Key.arity : Key → Nat
   | _           => 0
 
 /--
-The code of `k` in the usage data's index keys (`Lean.ModuleUsage.TreeQueries`, `Lean.ModuleUsage.treeSelected`): `*`
-is `0` (`Lean.ModuleUsage.treeStar`), `.other` is `0x100` and `.arrow` `0x201`; any other key is its hash with its
+The code of `k` in the queries the tree recorder records (`Lean.usageTreeQueries`): `*`
+is `0`, `.other` is `0x100` and `.arrow` `0x201`; any other key is its hash with its
 arity in the low byte (`0xff` for 255 or more), moved off those three values and off the markers from
 `0xfffffffffffffc00` up. Equal keys have equal codes; unequal keys with equal codes only make the usage data select more
 entries. It allocates nothing, so a retrieval that records its keys counts the heartbeats it counted before.

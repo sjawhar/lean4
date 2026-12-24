@@ -616,10 +616,10 @@ private def getSimpTheoremsRaw : SimpM SimpTheoremsArray :=
 The theorems of the running simp set that `e` matches, each with the number of arguments of `e` past its left-hand
 side's, as `DiscrTree.getMatchWithExtra` finds them in every set's `pre` and `post` trees (`withSimpIndexConfig`),
 erased theorems left out. The recorded retrieval of LINUX-4034's seal, for code outside the toolchain that looks up the
-running set (machcsl-riscv's `regRead`): it records the keys it computes on each tree, each entry it returns for the
-usage writer's self-check, and the name it asks about whether erased, so a reader through it compiles again only when
-an entry its queries can return, or a name it asked about, changed. Under its removal control (`readRecordOffTest`) it
-records none of these: its queries run on tree `0`.
+running set (machcsl-riscv's `regRead`): it records the keys it computes on each tree, each entry it returns and the
+name it asks about whether erased: the queries, returned entries and names that an `index` question of the trace is
+built from (C1 row 8). Under its removal control (`readRecordOffTest`) it records none of these: its queries run on
+tree `0`.
 -/
 @[noinline]
 def getMatchingSimpTheorems (e : Expr) : SimpM (Array (SimpTheorem × Nat)) := do

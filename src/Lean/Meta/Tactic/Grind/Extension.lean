@@ -191,29 +191,6 @@ def ExtensionState.addEntry (s : ExtensionState) (e : Entry) : ExtensionState :=
   | .ematch thm => { s with ematch := s.ematch.insert thm }
   | .inj thm => { s with inj := s.inj.insert thm }
 
-/-- The keys of a list of grind symbols: the hashes of its constants. Grind activates a theorem only once each of its
-symbols is found; other symbols are left out, which only selects more. -/
-private def symbolKeys (syms : List HeadIndex) : Array UInt64 :=
-  syms.foldl (init := #[]) fun acc s => match s with | .const n => acc.push (hash n) | _ => acc
-
-/-- The keys of an exported grind entry (`ModuleUsage.IndexedExtension`): an E-matching or injectivity theorem by its
-first symbol (the bucket `Theorems.insert` files it under, always a constant), all its constant symbols and its origin;
-a cases type, `funCC` function or extensionality theorem by its name. -/
-private unsafe def entryKeysUnsafe (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys :=
-  let thmKeys (syms : List HeadIndex) (origin : Origin) : ModuleUsage.TreeEntryKeys :=
-    let path := symbolKeys syms
-    { bucket := (match syms with | .const n :: _ => hash n | _ => ModuleUsage.treeNoBucket), path
-      names := #[hash origin.key] }
-  match (unsafeCast e : ScopedEnvExtension.Entry Entry) with
-  | .global (.ematch thm) => some (thmKeys thm.symbols thm.origin)
-  | .global (.inj thm) => some (thmKeys thm.symbols thm.origin)
-  | .global (.ext n) | .global (.funCC n) | .global (.cases n _) =>
-    some { bucket := ModuleUsage.treeNoBucket, path := #[], names := #[hash n] }
-  | .scoped .. => none
-
-@[implemented_by entryKeysUnsafe]
-private opaque entryKeys (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys
-
 /-- Mints this module's toolchain mark (`toolchainMark`), once, while the toolchain initializes. Named, so that the
 sealed-data census and `Lean.sealedDataReaders` list it by a stable name (LINUX-2693). -/
 private def mintMark : IO (Option ToolchainMark) := mintToolchainMark
@@ -223,11 +200,11 @@ every function its relaxed read-policy flags vouch for, so it passes it, and a w
 it keeps its precision (LINUX-2693). -/
 @[builtin_init mintMark] private opaque toolchainMark : Option ToolchainMark
 
-/-- The extension of a grind set, registered as indexed by symbols (LINUX-4034). Not inlined and not specialized: its
-body names this module's toolchain mark (`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
+/-- The extension of a grind set, registered as indexed (LINUX-4034). Not inlined and not specialized: its body names
+this module's toolchain mark (`toolchainMark`), which a copy in other code would name too (LINUX-2693). -/
 @[noinline, nospecialize]
 def mkExtension (name : Name := by exact decl_name%) : IO Extension := do
-  ModuleUsage.registerIndexedExtension { name, kind := .symbols, keys := entryKeys }
+  ModuleUsage.registerIndexedExtension { name }
   -- every function the import runs is this helper's own, so it passes the mark and a workspace set keeps its
   -- precision (LINUX-2693)
   registerSimpleScopedEnvExtensionWithPolicy (usagePolicy := { «scoped» := true }) (mark? := toolchainMark) {

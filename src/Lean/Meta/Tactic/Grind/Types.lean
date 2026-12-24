@@ -20,7 +20,6 @@ import Init.Data.Nat.Internal.Linear
 import Init.Omega
 import Lean.Util.ShareCommon
 import Lean.Util.UsedByChecks
-import Lean.Util.ModuleUsage.TreeRegistry
 public section
 namespace Lean.Meta.Grind
 export Sym (isSameExpr hashPtrExpr ExprPtr shareCommon shareCommonInc)
@@ -1927,8 +1926,6 @@ Reason: We do not use any synchronization primitive to access `solverExtensionsR
 def registerSolverExtension {σ : Type} (mkInitial : IO σ) : IO (SolverExtension σ) := do
   unless (← initializing) do
     throw (IO.userError "failed to register `grind` solver, extensions can only be registered during initialization")
-  -- A solver runs inside plain `grind` and can look at its extension states, which it reads by key.
-  ModuleUsage.noteLibraryObserver
   let exts ← solverExtensionsRef.get
   let id := exts.size
   let ext : SolverExtension σ := {
@@ -1960,7 +1957,6 @@ def SolverExtension.setMethods (ext : SolverExtension σ)
     : IO Unit := do
   unless (← initializing) do
     throw (IO.userError "failed to register `grind` solver, extensions can only be registered during initialization")
-  ModuleUsage.noteLibraryObserver
   unless ext.id < (← solverExtensionsRef.get).size do
     throw (IO.userError "failed to register `grind` solver methods, invalid solver id")
   solverExtensionsRef.modify fun exts => exts.modify ext.id fun s => { s with

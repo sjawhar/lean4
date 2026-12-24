@@ -120,14 +120,6 @@ builtin_initialize builtinSimprocsRef : IO.Ref Simprocs ← IO.mkRef {}
 /-- Builtin symbolic evaluation procedures. -/
 builtin_initialize builtinSEvalprocsRef : IO.Ref Simprocs ← IO.mkRef {}
 
--- A plugin or an imported module that writes these tables after the toolchain's registrations are sealed (for
--- instance replacing a builtin simproc's code through `addSimprocBuiltinAttr`) makes the usage writer read every keyed
--- extension whole (`Lean.registerSealedRef`, `ModuleUsage.libraryObserver`).
-builtin_initialize
-  registerSealedRef builtinSimprocDeclsRef
-  registerSealedRef builtinSimprocsRef
-  registerSealedRef builtinSEvalprocsRef
-
 abbrev SimprocExtension := ScopedEnvExtension SimprocOLeanEntry SimprocEntry Simprocs
 
 unsafe def getSimprocFromDeclImpl (declName : Name) : ImportM (Sum Simproc DSimproc) := do
@@ -173,9 +165,6 @@ Implements attributes `builtin_simproc` and `builtin_sevalproc`.
 def addSimprocBuiltinAttrCore (ref : IO.Ref Simprocs) (declName : Name) (post : Bool) (proc : Sum Simproc DSimproc) : IO Unit := do
   let some keys := (← builtinSimprocDeclsRef.get).keys[declName]? |
     throw (IO.userError s!"Invalid `[builtin_simproc]` attribute: `{privateToUserName declName}` is not a builtin simproc")
-  -- After the toolchain's registrations are sealed, this installs a plugin's or a library's code under a builtin name,
-  -- which the simp tactic runs where it reads the simp set by key (`ModuleUsage.noteLibraryObserver`).
-  ModuleUsage.noteLibraryObserver
   ref.modify fun s => s.addCore keys declName post proc
 
 def addSimprocBuiltinAttr (declName : Name) (post : Bool) (proc : Sum Simproc DSimproc) : IO Unit :=
@@ -235,7 +224,7 @@ def SimprocEntry.tryD (s : SimprocEntry) (numExtraArgs : Nat) (e : Expr) : SimpM
 
 /--
 Records each candidate in `cs` from position `i` as returned by a retrieval on the tree `tree` (`noteTreeReturned`,
-for the usage writer's self-check), and each one that `erased` does not hold as a simproc that runs
+for the self-check of reads by key), and each one that `erased` does not hold as a simproc that runs
 (`noteSimprocTried`): its code decides the step even when it declines, and may read the simp context. The candidates
 after the one that rewrites are recorded too, which only makes the usage data select more. Called once per retrieval
 (`simprocCore`, `dsimprocCore`), so their loops stay the stock code with the stock cell reuse; it allocates nothing.
@@ -377,32 +366,8 @@ def userPostDSimprocs (s : SimprocsArray) : DSimproc := fun e => do
   unless simprocs.get (← getOptions) do return .continue
   dsimprocArrayCore (post := true) s e
 
-/-- The keys of an exported simproc entry (`ModuleUsage.IndexedExtension`): the codes of its key path and its
-declaration. -/
-private unsafe def simprocEntryKeysUnsafe (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys :=
-  match (unsafeCast e : ScopedEnvExtension.Entry SimprocOLeanEntry) with
-  | .global s => some {
-      bucket := (s.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket
-      path := s.keys.map (·.usageCode)
-      names := #[hash s.declName]
-      tree := if s.post then 1 else 0 }
-  | .scoped .. => none
-
-@[implemented_by simprocEntryKeysUnsafe]
-private opaque simprocEntryKeys (e : EnvExtensionEntry) : Option ModuleUsage.TreeEntryKeys
-
-/-- The trie and bucket `simprocEntryKeys` gives an entry, without its key path. -/
-private unsafe def simprocEntryBucketUnsafe (e : EnvExtensionEntry) : Option (UInt64 × UInt64) :=
-  match (unsafeCast e : ScopedEnvExtension.Entry SimprocOLeanEntry) with
-  | .global s => some (if s.post then 1 else 0, (s.keys[0]?.map (·.usageCode)).getD ModuleUsage.treeNoBucket)
-  | .scoped .. => none
-
-@[implemented_by simprocEntryBucketUnsafe]
-private opaque simprocEntryBucket (e : EnvExtensionEntry) : Option (UInt64 × UInt64)
-
 def mkSimprocExt (name : Name := by exact decl_name%) (ref? : Option (IO.Ref Simprocs)) : IO SimprocExtension := do
-  ModuleUsage.registerIndexedExtension
-    { name, kind := .strict, tries := #[0, 1], keys := simprocEntryKeys, bucketOf := simprocEntryBucket }
+  ModuleUsage.registerIndexedExtension { name }
   registerScopedEnvExtension {
     name          := name
     -- the tag the usage data records this set's queries with, kept by every update of the state (LINUX-4034)
