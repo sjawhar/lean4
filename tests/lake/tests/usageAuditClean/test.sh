@@ -249,9 +249,12 @@ if [ $rc = 0 ] && [ "$(ctl "$T" enabled)" = true ] && [ "$(ctl "$T" generation)"
     [ "$(ctl "$T" store)" = "$id" ] && [ "$(ctl "$T" reason)" = "audit run r1 passed" ]
 then ok "en1: the qualifying record re-enables: generation $((g + 1)), the store identity kept"
 else fail "en1: exit $rc: $(cat "$work/en1.out"); ctl/cutoff: $(cat "$T/ctl/cutoff")"; fi
-# A record that predates the disable in force (r1 answered generation $g; a new disable raises it) refuses.
+# A record that answers an earlier disable (r1 answered generation $g; a new disable raises it) refuses, also when it was
+# written after the new disable, so that only the generation check can refuse it.
 run t-off2 "$work" usage control disable --reason again --toolchain $t0 --store "$T"
-enable_refused e3 r1 "disableGeneration:"
+sleep 1
+plant e3 "m['at'] = '$(date -u +%Y-%m-%dT%H:%M:%SZ)'"
+enable_refused e3 e3 "disableGeneration:"
 
 ## Ingestion of the merge-queue sample
 
