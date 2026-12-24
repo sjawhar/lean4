@@ -256,7 +256,8 @@ private def IndexWriter.part (w : IndexWriter) (rows : Array (Array UInt64 × Ar
     for ext in exts do
       if !complete then fallback := fallback.insert (cmd, ext) "the index recorder overflowed"
       else if observer then fallback := fallback.insert (cmd, ext) "code outside the toolchain observes keyed state"
-      else if libSimprocCmds.contains cmd then
+      -- MUTANT (s5a-mutant-no-libsimp, never merged): a simproc outside the toolchain leaves the keyed read standing
+      else if libSimprocCmds.contains cmd && false then
         if let some t := w.targets[ext]? then
           if t.ix.family == 1 || t.ix.family == 2 then
             fallback := fallback.insert (cmd, ext) "a simproc outside the toolchain ran"
