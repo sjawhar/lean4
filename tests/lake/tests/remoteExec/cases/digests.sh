@@ -398,9 +398,11 @@ row_D11() (
 )
 
 # D12: the fallback builds the tree, and its compiles fill a Lake cache (artifact cache on) with no service record. A
-# fresh tree on that cache, built through the service, sends each module to the service in its own job, as on a cache
-# miss. The build leaves the tree up to date: `--no-build` builds nothing and takes each module by its stamp (the
-# build left each output the cache's entry and stamped it), each line has the service's record, and the next build
+# fresh tree on that cache, built through the service, restores each module from its entry, which is no archive, as
+# `local-cache` with no record, and sends no request: Lake uses a module with no service record and no archive mark as
+# it is, and promotes it only when a service action takes it ("Inputs of Service Actions", src/lake/README.md), which
+# no action of this build does. The build leaves the tree up to date: `--no-build` builds nothing and takes each module
+# by its stamp (the restore left each output the cache's entry and stamped it), with no record, and the next build
 # sends no request
 row_D12() (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -408,12 +410,13 @@ row_D12() (
   FAKE_UNREACHABLE=1 test_run build Rx
   enter D12; export LAKE_CACHE_DIR="$DW/D12-local.cache"; logs D12
   test_run build Rx
-  check_lines "$DW/D12.jsonl" --modules "$RX_MODS" --expect '*:result=executed|cached,action=digest,outputs=digests'
+  test_cmd_eq 0 count_method run
+  check_lines "$DW/D12.jsonl" --modules "$RX_MODS" --expect '*:result=local-cache,action=null,outputs=null,code=null'
   logs D12-no-build
   test_run build --no-build Rx
   test_cmd_eq 0 count_method run
   check_lines "$DW/D12-no-build.jsonl" --modules "$RX_MODS" \
-    --expect '*:result=stamp,action=digest,outputs=digests,code=null'
+    --expect '*:result=stamp,action=null,outputs=null,code=null'
   logs D12-again
   test_run build Rx
   test_cmd_eq 0 count_method run
