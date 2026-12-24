@@ -86,9 +86,10 @@ def byViewName {α : Type} [Inhabited α] (view : α → View) (name : α → Na
   xs.qsort fun a b => (view a).tag < (view b).tag || ((view a).tag == (view b).tag && Name.quickLt (name a) (name b))
 
 /-- `c` with the sections these rows fill in a record's order. -/
-def sorted (c : Contrib) : Contrib :=
-  {c with consts := byViewName (·.view) (·.name) c.consts, whole := byViewName (·.1) (·.2.1) c.whole,
-    header := c.header.qsort (·.1.tag < ·.1.tag)}
+def sorted (c : Contrib) : Contrib := {c with
+  consts := byViewName (·.view) (·.name) c.consts
+  whole := byViewName (·.1) (·.2.1) c.whole
+  header := c.header.qsort (·.1.tag < ·.1.tag) }
 
 /-- Writes each record's parts (bytes that move with the record's sections) and its `.qcontrib`, bound to them;
 returns the setup's import artifacts and the producers' digests. -/
