@@ -65,7 +65,7 @@ for c in $controls; do
     elif ! [ -f "$b1" ] || ! grep -qE 'Replayed T\.B( |$)' "$b1" || grep -qE '(Building|Built) T\.B( |$)' "$b1"; then
       echo "CONTROL $c: FAIL: the case failed, but B was not kept ($b1)"
       bad=1
-    elif ! grep -qE "^FAILURE: $c: .*(differs from a fresh build|differs from the fresh build's|differs from the clean cutoff-on build's)" "$log"; then
+    elif ! grep -qE "^FAILURE: $c: .*(differs from a fresh build|differs from the fresh build's|differs from the clean build's)" "$log"; then
       echo "CONTROL $c: FAIL: B was kept, but its outputs equal a fresh compile's"
       bad=1
     else

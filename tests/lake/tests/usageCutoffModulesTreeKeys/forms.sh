@@ -77,5 +77,12 @@ tk_code_only_c_check() {
 # that no retrieval of B's returns keeps B in the `all` form as in the others (LINUX-4034's rule `exported-names`,
 # which compiled B in that form for each name Z exports, has no question in the question traces).
 
-export MODULE_FIXTURES=1 MODULE_IMPORTERS=T.B
+if [ -z "${CASES:-}" ]; then
+  CASES= tk_i=0
+  for tk_c in $SLICED_CASES; do
+    if [ $((tk_i % SLICES)) = $((SLICE - 1)) ]; then CASES+=" $tk_c"; fi
+    tk_i=$((tk_i + 1))
+  done
+fi
+export CASES MODULE_FIXTURES=1 MODULE_IMPORTERS=T.B
 source "$(dirname "${BASH_SOURCE[0]}")/../usageCutoffCompiled/harness.sh"
