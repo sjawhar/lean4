@@ -390,6 +390,16 @@ module under `pfx` has IR for run time. -/
 @[inline, never_extract]
 def noteModulesUnderAnyRuntimeIR {α : Type u} (pfx : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteModulesUnderAnyRuntimeIRNative pfx x
+
+@[never_extract, extern "lean_usage_note_modules_under_list"]
+def noteModulesUnderListNative {α : Type u} (pfx : @& Name) (x : α) : α := x
+
+/-- Records the `modulesUnder` question of prefix `pfx` with field `list` (C1 row 24): the closure modules under
+`pfx`, in order, with their whole effective imports. -/
+@[inline, never_extract]
+def noteModulesUnderList {α : Type u} (pfx : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModulesUnderListNative pfx x
+
 /-! Index keys (LINUX-4034, Key 2 of LINUX-2693's finer keys): the queries a reader makes of simp sets, simprocs, grind
 theorems and instances (`usageTreeQueries`). -/
 
@@ -634,8 +644,8 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
 19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
 (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
-base's view, 23 `noteImportAllModules`, 24 `noteTreeKeyed` (the indexed extension). An absent key is
-`Name.anonymous`. -/
+base's view, 23 `noteImportAllModules`, 24 `noteTreeKeyed` (the indexed extension), 25 `noteModulesUnderList` (the
+prefix). An absent key is `Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8
