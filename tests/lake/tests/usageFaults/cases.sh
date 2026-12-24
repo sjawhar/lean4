@@ -1264,7 +1264,9 @@ ke_join_twin_check() { uf_expect T.Imp keep; }
 # Control: `getState` on a keyed-entries extension is refused. `Imp` finds `eciLike` in the registry of persistent
 # extensions and reads its whole state: the read is refused (a panic and a refusal record in `Imp`'s `sealedReads`), so
 # `Imp` is not kept, and `T`, which imports it, compiles with `sealed-closure` naming `T.Imp`. Without the refusal the
-# read would only record the whole state, and `T` would be kept.
+# read would only record the whole state, and `T` would be kept. The refusal's panic prints a backtrace whose addresses
+# differ from build to build; with no backtrace the final and clean builds' messages compare equal.
+export LEAN_BACKTRACE=0
 ke_getstate_imp() {
   uf_w T/Imp.lean 'import T.Mid' \
     '#eval show Lean.CoreM Unit from do' \
@@ -1338,11 +1340,12 @@ ke_key_check() {
 }
 ke_key_obs=T.Impk
 
-# (d) Contributors an ordinary scan of the direct imports misses. `ke_allimp`: `Add2` is reached only through `Mid`'s
-# `import all` (module files); it gains an entry under `k`: `Imp` compiles on `entry eciLike k`. `ke_irimp`: `Add2` is
-# loaded without its data (`Imp` `meta import`s `Mid`, which imports `Add2` without `public`); it gains an entry under
-# `k`: whatever `Imp` then sees of `Add2`, its outputs must equal a clean build's, which the harness compares. Each
-# module that runs `Reg`'s code at compile time (`run_cmd`, `#eval`) `meta import`s it.
+# (d) Contributors an ordinary scan of the direct imports misses. `ke_allimp`: `Add2` is reached only through `Imp`'s
+# `import all T.Mid`, which `import`s `Add2` without `public` (module files); it gains an entry under `k`: `Imp` compiles
+# on `entry eciLike k`. `ke_irimp`: `Add2` is loaded without its data (`Imp` `meta import`s `Mid`, which imports `Add2`
+# without `public`), so `Imp` sees none of its entries (a module loaded without data holds no extension entries); it
+# gains an entry under `k`: `Imp`'s answer does not change and it is kept (PC-S3-entries' (d) expected a change there,
+# which cannot happen). Each module that runs `Reg`'s code at compile time (`run_cmd`, `#eval`) `meta import`s it.
 ke_mod_files() {
   uf_lib
   vw_w Reg 'public import Lean' \
@@ -1356,16 +1359,15 @@ ke_mod_files() {
     '  Lean.logInfo m!"k: {(eciLike.findEntries (← Lean.getEnv) `k).map fun (m, (_, v)) => (m, v)}"'
   { echo module; echo 'import T.Imp'; } > T.lean
 }
-ke_allimp_s0() { ke_mod_files 'public def a2 : Nat := 0' 'import all T.Add2' 'import T.Mid'; }
-ke_allimp_s1() { ke_mod_files 'run_cmd addEci `k 2' 'import all T.Add2' 'import T.Mid'; }
+ke_allimp_s0() { ke_mod_files 'public def a2 : Nat := 0' 'import T.Add2' 'import all T.Mid'; }
+ke_allimp_s1() { ke_mod_files 'run_cmd addEci `k 2' 'import T.Add2' 'import all T.Mid'; }
 ke_allimp_check() { uf_expect T.Imp compile question '^entry [^ ]*eciLike k( |$)'; }
 ke_allimp_obs=T.Imp
 ke_irimp_s0() {
   ke_mod_files 'public def a2 : Nat := 0' 'import T.Add2' 'meta import T.Mid'
 }
 ke_irimp_s1() { ke_mod_files 'run_cmd addEci `k 2' 'import T.Add2' 'meta import T.Mid'; }
-ke_irimp_check() { :; }
-ke_irimp_obs=T.Imp
+ke_irimp_check() { uf_expect T.Imp keep; }
 
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
