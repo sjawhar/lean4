@@ -232,10 +232,10 @@ row_D4() (
 )
 
 # D5: Nat0.Tac's module library is built here while the service does not answer (`shared` `local`). Once it
-# answers, Nat0.Tac's object, up to date with no service record, is built on the service by its own job, which first
-# promotes Nat0.Tac for its C file, and the library, whose input changed, is built there too: Nat0.Tac's compile, its
-# object and the library run on the service, before Nat0.Use's run; Nat0.Use's request names the library's digest,
-# and the library's file holds the service's bytes
+# answers, Nat0.Tac's object, which a local build made under its local key (no service record), is built on the service
+# by its own job, which first promotes Nat0.Tac for its C file, and the library, whose input changed, is built there
+# too: Nat0.Tac's compile, its object and the library run on the service, before Nat0.Use's run; Nat0.Use's request
+# names the library's digest, and the library's file holds the service's bytes
 row_D5() (
   local lib
   enter D5 native; logs D5-local
