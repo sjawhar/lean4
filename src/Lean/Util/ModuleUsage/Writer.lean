@@ -166,7 +166,7 @@ def classOfRead : UInt8 → Option PrecisionClass
   -- instance synthesis reads a class's instances whole; S5a's retrieval records `index`
   | 7 => some (.coarsePending .index .none `S5a)
   -- the kernel's unfold records `value`, answered by the meaning digest until S5h's value item
-  | 9 => some (.coarsePending .const .value `S5h)
+  | 9 => some .exact
   -- own-table readers (Class, Instances, MatcherInfo through private state; Structure and the reducibility status
   -- through the provider), whose tables S5h folds into `sig`
   | 24 | 25 => some (.coarsePending .const .sig `S5h)
