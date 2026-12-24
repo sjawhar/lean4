@@ -170,7 +170,7 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
     each acc fun s => { kind := .whole, names := #[r.a], selector := s }
   | 7 => each acc fun s => { kind := .inst, names := #[r.a], selector := s }
   | 8 => each acc fun s => { kind := .header, names := #[r.a], selector := s }
-  | 9 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .value }
+  | 9 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .sig }
   | 33 | 34 | 35 | 36 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .sig }
   | 10 => each acc fun s => { kind := .allConsts, selector := s }
   | 11 => each acc fun s => { kind := .allResolved, selector := s }
