@@ -1,1 +1,1 @@
-rm -rf work s*/work
+rm -rf work

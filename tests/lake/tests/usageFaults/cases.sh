@@ -1174,6 +1174,25 @@ ref_extra_check() { uf_expect T.B compile question '^extra T\.A'; ref_unvouched 
 ref_extra_twin_s0() { ref_files 'def b0 : Nat := 0'; }
 ref_extra_twin_s1() { ref_a 24; }
 ref_extra_twin_check() { uf_expect T.B keep; uf_expect T.C keep; }
+# A non-`module` importer of a `module` file (usageCutoffFacts' T9 row): B loads `Q` with its private part and its IR.
+# `mf_unused`: `Q` gains a public definition B does not use, which changes `Q`'s parts (its IR among them) but no
+# answer B's compile asked: kept (at 764f1d7a it compiled, since its key pinned `Q`'s IR). Twin: the body of the `q` B
+# unfolds changes (the theorem still holds): B compiles on that question.
+mf_files() {
+  uf_lib
+  uf_w T/P.lean 'module' 'public def p : Nat := 1'
+  uf_w T/Q.lean 'module' 'public import T.P' "$@"
+  uf_w T/B.lean 'import T.Q' 'theorem t : q = 1 := rfl'
+  uf_w T/C.lean 'import T.B' '#check t'
+  uf_w T.lean 'import T.C'
+}
+mf_unused_s0() { mf_files 'public def q : Nat := p'; }
+mf_unused_s1() { uf_w T/Q.lean 'module' 'public import T.P' 'public def q : Nat := p' 'public def qUnused : Nat := 0'; }
+mf_unused_check() { uf_expect T.B keep; uf_expect T.C keep; }
+mf_unused_twin_s0() { mf_files 'public def q : Nat := p'; }
+mf_unused_twin_s1() { uf_w T/Q.lean 'module' 'public import T.P' 'public def q : Nat := p + 0'; }
+mf_unused_twin_check() { uf_expect T.B compile question; }
+mf_unused_twin_obs=T.B
 
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
@@ -1192,4 +1211,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
-  ref_entry ref_entry_twin ref_extra ref_extra_twin"
+  ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin"
