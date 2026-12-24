@@ -3034,7 +3034,8 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
       if let some record := check.record? spec then appendDecision record
       logWarning s!"{mod.name}: its compile recorded {recorded.text} for {q.render}, where its closure's records \
         give {computed.text}; it gets no store entry ({check.misses.size} of {check.checked} answers differ)"
-      return
+      -- mutant: the miss is logged and recorded, and the entry is written anyway
+      pure ()
   let some tc := (← (ctx.usage.toolchain.atomically get : BaseIO _)).bind (·.toOption) | return
   if (← (ctx.usage.storeUnwritable.atomically get : BaseIO _)).isSome then return
   -- A store that cannot be written fails no compile: its first failure is kept for the build's one warning
