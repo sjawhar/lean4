@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Strict mode through `lake build` of a package whose `leanOptions` set `usage.strict` (task 3.3 of the question-traces
+# plan): the owner's `#eval` that folds every constant fails the build with the `allConsts` error, a new
+# `initialize … : IO.Ref` fails it with the `ioRef` error, and the same module with the read allowed for its command
+# (`usage.strictAllow`) and the cell gone builds.
+source ../common.sh
+
+./clean.sh
+
+cat > Strict.lean <<'EOF'
+import Lean
+#eval do let env ← Lean.getEnv; return env.constants.fold (fun n _ _ => n + 1) 0
+EOF
+test_err "error: ./Strict.lean:2:0: usage.strict: this command reads every imported constant (allConsts)" build
+
+cat > Strict.lean <<'EOF'
+import Lean
+initialize cache : IO.Ref Nat ← IO.mkRef 0
+EOF
+test_err "error: ./Strict.lean:2:0: usage.strict: this command declares cache, an initialize whose value holds a mutable cell (ioRef)" build
+
+cat > Strict.lean <<'EOF'
+import Lean
+set_option usage.strictAllow "allConsts" in
+#eval do let env ← Lean.getEnv; return env.constants.fold (fun n _ _ => n + 1) 0
+def double (n : Nat) : Nat := 2 * n
+EOF
+test_run build
+test_exp -f .lake/build/lib/lean/Strict.olean
