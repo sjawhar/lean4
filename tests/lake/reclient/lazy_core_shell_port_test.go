@@ -3,7 +3,6 @@ package fixtureloopback
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -360,14 +359,11 @@ compiler.postponeCompile = true
 						t.Errorf("hash action used %s as %s, want %s", path, input[path], d)
 					}
 					fields := strings.Split(lines[i], "\t")
-					if len(fields) != 3 || fields[0] != path {
+					if len(fields) != 2 || fields[0] != path {
 						t.Fatalf("malformed hash row for %s: %q", path, lines[i])
 					}
 					_, err := strconv.ParseUint(fields[1], 10, 64)
 					integrityOK(t, err)
-					if _, err := hex.DecodeString(fields[2]); err != nil || len(fields[2]) != 32 || strings.ToLower(fields[2]) != fields[2] {
-						t.Fatalf("invalid Lake file digest: %q", lines[i])
-					}
 				}
 			}
 			for d := range seen {

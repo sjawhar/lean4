@@ -81,7 +81,7 @@ func TestR25LazyKeysUseRecordedImportUnderIntactHash(t *testing.T) {
 				integrityAbsent(t, file)
 				build(t, root, "0", "+P.A:olean")
 				hash := integrityRead(t, file+".hash")
-				producer := lazyCoreTraceAt(t, root, "P.A")
+				producer := lazyCoreTraceAt(t, root, "P/A")
 				recorded := producer.Remote.Outputs["olean"]
 				key, err := digest.NewFromString(recorded.Digest)
 				integrityOK(t, err)
@@ -133,7 +133,7 @@ func TestR25LazyKeysUseRecordedImportUnderIntactHash(t *testing.T) {
 				if node == nil || node.GetIsExecutable() != want.executable {
 					t.Fatalf("lazy=%s: staged A.olean = %v, want executable=%t", mode, node, want.executable)
 				}
-				if got := lazyCoreTraceAt(t, root, "P.A"); got.DepHash != producer.DepHash ||
+				if got := lazyCoreTraceAt(t, root, "P/A"); got.DepHash != producer.DepHash ||
 					got.Remote.Action != producer.Remote.Action || got.Remote.Outputs["olean"] != recorded {
 					t.Fatalf("lazy=%s: producer trace changed after the importer's compile: %+v", mode, got)
 				}

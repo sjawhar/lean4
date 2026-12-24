@@ -362,17 +362,25 @@ func r25ReferenceCandidateTrace(t *testing.T, root, mod string, calls []nativeRo
 	if trace.Remote.Action != call.id.String() || call.id.Size <= 0 {
 		t.Fatalf("%s: candidate trace Action %q does not name the actual REAPI Execute %s", mod, trace.Remote.Action, call.id)
 	}
+	files := 0
 	for _, output := range call.reply.GetResult().GetOutputFiles() {
 		_, ext, ok := strings.Cut(output.GetPath(), source+".")
 		if !ok {
 			t.Fatalf("%s: unexpected worker output %s", mod, output.GetPath())
 		}
+		if ext == "messages" || ext == "digests.json" {
+			if _, kept := trace.Remote.Outputs[ext]; kept {
+				t.Fatalf("%s: launcher metadata %s was persisted as a compiled output", mod, output.GetPath())
+			}
+			continue
+		}
+		files++
 		if recorded := trace.Remote.Outputs[ext]; recorded.Digest != digest.NewFromProtoUnvalidated(output.Digest).String() || recorded.Executable != output.IsExecutable {
 			t.Fatalf("%s: worker output %s does not match the REAPI trace: %+v", mod, output.GetPath(), recorded)
 		}
 	}
-	if got := len(call.reply.GetResult().GetOutputFiles()); got != len(trace.Remote.Outputs) {
-		t.Fatalf("%s: worker returned %d files, trace records %d", mod, got, len(trace.Remote.Outputs))
+	if files != len(trace.Remote.Outputs) {
+		t.Fatalf("%s: worker returned %d ordinary files, trace records %d", mod, files, len(trace.Remote.Outputs))
 	}
 	t.Logf("candidate %s REAPI Action=%s .usage=%s .resolved=%s usekey=%t", mod, call.id,
 		trace.Remote.Outputs["usage"].Digest, trace.Remote.Outputs["resolved"].Digest, len(trace.pack["k"]) != 0)

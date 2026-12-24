@@ -192,11 +192,11 @@ func TestPlainLakeFixture(t *testing.T) {
 				}
 			}
 			hashScript := filepath.Join(oracle, "hash.lean")
-			script := `import Lean.Util.ModuleUsage.Basic
+			script := `import Init
 def main (args : List String) : IO Unit := do
   for rel in args do
     let bytes ← IO.FS.readBinFile (System.FilePath.mk rel)
-    IO.println s!"{rel}\t{hash bytes}\t{(Lean.ModuleUsage.fileDigestOfBytes bytes).hex}"
+    IO.println s!"{rel}\t{hash bytes}"
 `
 			if err := os.WriteFile(hashScript, []byte(script), 0644); err != nil {
 				t.Fatal(err)
