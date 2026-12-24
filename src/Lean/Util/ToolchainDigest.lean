@@ -206,24 +206,12 @@ def admit (root : FilePath) (verified : FilePath := root / verifiedFile) :
       return .error (file, "its stamp differs from the one verified")
   return .ok ()
 
-/-- Whether the `.verified` file `verified` describes these files: its manifest line names the device and inode the
-toolchain's manifest has now. A copy of a toolchain (`cp -a`, an unpacked archive, a restored image) carries the
-`.verified` file of the files it was copied from, whose inodes it does not have. -/
-def verifiedOfThisCopy (root verified : FilePath) : IO Bool := do
-  let .ok text ← (IO.FS.readFile verified).toBaseIO | return true
-  let some line := (text.splitOn "\n")[1]? | return true
-  let fields := line.splitOn "\t"
-  let .ok m ← (root / manifestFile).metadata.toBaseIO | return true
-  return fields.take 2 == [toString m.device, toString m.inode]
-
 /--
 Admits the toolchain at `root` (`admit`) against its `.verified` file, after verifying it (`verify`) when it has none
-written since its manifest, as a new install has none, or only one that another copy of the toolchain wrote
-(`verifiedOfThisCopy`): a copy is verified as an install is, every file hashed against the manifest. That file is the
-toolchain's own (`verifiedFile`), else, for a toolchain whose own cannot be written (a read-only install), the one in
-the directory `fallback` named by the hash of the toolchain's real path. A file of these files written since the
-manifest whose stamps no longer hold is not verified again: a toolchain edited in place since it was verified (its
-manifest keeps its inode) stays unverified until `lean --verify-toolchain` runs, as an install does.
+written since its manifest, as a new install has none. That file is the toolchain's own (`verifiedFile`), else, for a
+toolchain whose own cannot be written (a read-only install), the one in the directory `fallback` named by the hash of
+the toolchain's real path. A file written since the manifest whose stamps no longer hold is not verified again: a
+toolchain edited since it was verified stays unverified until `lean --verify-toolchain` runs, as an install does.
 -/
 def admitVerifying (root fallback : FilePath) : IO (Except (FilePath × String) Unit) := do
   let own := root / verifiedFile
@@ -235,7 +223,6 @@ def admitVerifying (root fallback : FilePath) : IO (Except (FilePath × String) 
     unless m.type == .file do continue
     if let some t := manifestTime? then
       if compare m.modified t == .lt then continue
-    unless (← verifiedOfThisCopy root file) do continue
     return (← admit root file)
   let lines ← match ← verifiedLines root with
     | .ok lines => pure lines
