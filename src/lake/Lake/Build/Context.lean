@@ -14,6 +14,7 @@ public import Std.Sync.Mutex
 public import Lean.Data.PersistentHashMap
 public import Lake.Build.RemoteStats
 public import Lake.Build.StampStore
+public import Lake.Build.Usage.Store
 
 open System
 namespace Lake
@@ -166,6 +167,31 @@ public def RemoteReadStatus.add (message : String) (status : RemoteReadStatus) :
 public structure DecisionSink where
   handle : Std.Mutex IO.FS.Handle
 
+/-- The toolchain as every COMPILE.json of the build holds it (`Lake.Usage.CompileSpec`). -/
+public structure UsageToolchain where
+  /-- The toolchain directory (the sysroot of the `lean` that compiles). -/
+  root : FilePath
+  compilerDigest : Sha256
+  githash : String
+  /-- `lean --runtime-digest` in this machine's runtime; `none` if it could not match a mapping. -/
+  runtimeDigest : Option Sha256
+
+/--
+What a build's decisions share (`Lake.Usage.decide`): the local store, which holds the build's memo; the control
+generation the build read (`Lake.Usage.Control`), or why it could not; the toolchain's admission, checked once before any
+module reuses outputs (`Lean.Toolchain.admit`: `none` when admitted, else the first file whose stamp differs); the
+toolchain facts (`UsageToolchain`, made on first use); the SHA-256 of each module's `.qcontrib` as the job that made or
+kept its outputs recorded it; and the entries of the build's compiles, which the build writes at its end, after it
+admits the toolchain again.
+-/
+public structure UsageContext where
+  store : Lake.Usage.Store
+  control : Except String Lake.Usage.Control
+  admission : Std.Mutex (Option (Option (FilePath × String)))
+  toolchain : Std.Mutex (Option (Except String UsageToolchain))
+  contribs : Std.Mutex (Lean.NameMap Sha256)
+  entries : Std.Mutex (Array Lake.Usage.Entry)
+
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where
   leanTrace : BuildTrace
@@ -205,6 +231,8 @@ public structure BuildContext extends BuildConfig, Context where
   moduleCells : Std.Mutex (Lean.PHashMap Lean.Name Dynamic)
   /-- The sink of the decision records, if `LAKE_USAGE_DECISIONS` names a file. -/
   decisionSink? : Option DecisionSink
+  /-- What the build's decisions share (`UsageContext`). -/
+  usage : UsageContext
   /--
   The hash of each file this build hands compiles as an import artifact, by its absolute normalized path, with the
   object (device, inode and state, `Lake.stateOf`) that Lake stored with that hash (`Lake.recordImportIds`): taken

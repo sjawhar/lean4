@@ -22,6 +22,7 @@ import Lake.Build.InputLock
 import Lake.Build.RemoteExec
 import Lake.Build.Common
 import Lake.Build.ToolchainTrace
+import Lean.Util.ToolchainDigest
 
 /-! # Build Runner
 
@@ -428,6 +429,18 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
     discard <| (IO.eprintln s!"LAKE_USAGE_DECISIONS: cannot open {path}: {e}").toBaseIO
     return none
 
+/-- The decision's per-build state (`BuildContext.usage`): the local store in the workspace's Lake cache, and the
+control it holds now. -/
+def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
+  let store ← Lake.Usage.Store.local ws.lakeCache
+  let control ← match ← store.control.toBaseIO with
+    | .ok c => pure c
+    | .error e => pure (.error (toString e))
+  return {
+    store, control, admission := ← Std.Mutex.new none, toolchain := ← Std.Mutex.new none
+    contribs := ← Std.Mutex.new {}, entries := ← Std.Mutex.new #[]
+  }
+
 def mkBuildContext
   (ws : Workspace) (cfg : BuildConfig) (jobs : JobQueue)
   (cancelTk? : Option IO.CancelToken := none) (moduleTimes? : Option ModuleTimes := none)
@@ -454,6 +467,7 @@ def mkBuildContext
   moduleCells := ← Std.Mutex.new {}
   remoteReadStatus := ← IO.mkRef {}
   decisionSink? := ← mkDecisionSink?
+  usage := ← mkUsageContext ws
   importIds := ← Std.Mutex.new {}
   remoteStats := ← IO.mkRef {}
   leanTrace := .ofHash (pureHash ws.lakeEnv.toolchainStamp)
@@ -536,6 +550,27 @@ def failedOnlyForService (bctx : BuildContext) (result : MonitorResult) : BaseIO
   if rcfg.fallback == .compileLocally then return false
   return result.failures.size > 0 && result.failures.size == (← bctx.remoteStats.get).unavailableFailures
 
+/--
+Writes the entries of the build's compiles to the store (`Lake.Usage.Store.write`: each after its blobs, which the
+compile put there), once the toolchain is admitted again (`Lean.Toolchain.admit`): a toolchain file whose stamp changed
+during the build discards them all, with a warning.
+-/
+def writeUsageEntries (bctx : BuildContext) (logger : MonadLog BaseIO) : BaseIO Unit := do
+  let entries ← bctx.usage.entries.atomically (modifyGet fun es => (es, #[]))
+  if entries.isEmpty then return
+  let some (.ok tc) ← bctx.usage.toolchain.atomically get | return
+  match ← (Lean.Toolchain.admit tc.root).toBaseIO with
+  | .ok (.ok ()) =>
+    for e in entries do
+      if let .error err ← (bctx.usage.store.write e).toBaseIO then
+        logger.logEntry (.warning s!"could not write the store entry of {e.module}: {err}")
+  | .ok (.error (file, why)) =>
+    logger.logEntry (.warning s!"{file}: {why}: the toolchain changed during the build, so its \
+      {entries.size} store entries are not written")
+  | .error err =>
+    logger.logEntry (.warning s!"could not admit the toolchain at {tc.root} ({err}), so the build's \
+      {entries.size} store entries are not written")
+
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
@@ -547,6 +582,7 @@ def finalizeBuild
     print! mctx.out s!"lake: retries: {stats.retried}\n"
   reportResult cfg mctx.out result
   writeStamps
+  writeUsageEntries bctx mctx.logger
   -- The stats of the cache entries the build saved, read at rest now that their tick has passed
   storePendingEntryStats
   if let some mt := bctx.moduleTimes? then

@@ -643,26 +643,6 @@ where
     let (v, o) ← (runtimeOnlyDeps lib).foldlM step (v, o)
     return (v, o.push lib)
 
-/--
-A module's shared libraries and plugins (`computeModuleDeps`), from its import libraries in load order (`impLibs`,
-`loadOrder`), its package's external libraries, and its declared shared libraries and plugins: the import libraries
-that are plugins (`isPlugin`) go with the plugins, the others with the shared libraries. When anything loads, Lake's
-own shared library (`lakeShared?`, given on Linux and macOS) goes first among the plugins.
--/
-@[inline] public def moduleLoadLists (impLibs externLibs dynlibs plugins : Array δ) (isPlugin : δ → Bool)
-    (lakeShared? : Option δ) : Array δ × Array δ := Id.run do
-  let mut dynlibs := externLibs ++ dynlibs
-  let mut plugins := plugins
-  for impLib in impLibs do
-    if isPlugin impLib then
-      plugins := plugins.push impLib
-    else
-      dynlibs := dynlibs.push impLib
-  if let some lakeShared := lakeShared? then
-    if !(plugins.isEmpty && dynlibs.isEmpty) then
-      plugins := plugins.insertIdx 0 lakeShared
-  return (dynlibs, plugins)
-
 /-! ## The setup's other fields, and the setup itself -/
 
 /-- The two layers of a module's options in its setup. -/

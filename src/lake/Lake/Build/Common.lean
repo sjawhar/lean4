@@ -92,6 +92,12 @@ public structure BuildMetadata where
   of `outputs?` too, and an archive does not keep it.
   -/
   fromArchive : Bool := false
+  /--
+  For a module whose outputs the decision kept from the store (`Lake.Usage.decide`): the control generation of the build
+  that kept them (`usageKeep`). A build whose generation is another one takes the trace as stale, so the module goes to
+  the decision again. A compile writes none. It is kept out of `outputs?` too.
+  -/
+  usageKeep? : Option Nat := none
 
 /-- The current version of the trace file format. -/
 def BuildMetadata.schemaVersion : String := "2025-09-10"
@@ -107,6 +113,7 @@ public protected def BuildMetadata.toJson (self : BuildMetadata) : Json :=
     |>.insertSome "localHash" self.localHash?
     |>.insertSome "remote" self.remote?
     |>.insertSome "fromArchive" (if self.fromArchive then some true else none)
+    |>.insertSome "usageKeep" (self.usageKeep?.map fun g => Json.mkObj [("generation", toJson g)])
 
 public instance : ToJson BuildMetadata := ⟨BuildMetadata.toJson⟩
 
@@ -132,7 +139,11 @@ public def BuildMetadata.fromJsonObject? (obj : JsonObject) : Except String Buil
   -- A record that does not parse is no record: the trace still describes its outputs
   let remote? : Option RemoteExec.Record := (obj.get? "remote").toOption.join
   let fromArchive ← obj.getD "fromArchive" false
-  return {depHash, inputs, outputs?, log, synthetic, localHash?, remote?, fromArchive}
+  -- A keep's mark that does not parse makes the trace unreadable, so the module goes to the decision again
+  let usageKeep? ← match obj.getJson? "usageKeep" with
+    | none => pure none
+    | some j => some <$> j.getObjValAs? Nat "generation"
+  return {depHash, inputs, outputs?, log, synthetic, localHash?, remote?, fromArchive, usageKeep?}
 
 public protected def BuildMetadata.fromJson? (json : Json) : Except String BuildMetadata := do
   match json with
@@ -178,7 +189,7 @@ partial def serializeInputs (inputs : Array BuildTrace) : Array (String × Json)
 
 def BuildMetadata.ofBuildCore
   (depTrace : BuildTrace) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
-  (remote? : Option RemoteExec.Record := none)
+  (remote? : Option RemoteExec.Record := none) (usageKeep? : Option Nat := none)
 : BuildMetadata where
   inputs := serializeInputs depTrace.inputs
   depHash := depTrace.hash
@@ -187,12 +198,13 @@ def BuildMetadata.ofBuildCore
   log
   localHash?
   remote?
+  usageKeep?
 
 /-- Construct trace file contents from a build's trace, outputs, and log. -/
 @[inline] public def BuildMetadata.ofBuild
    [ToJson α]  (depTrace : BuildTrace) (outputs : α) (log : Log) (localHash? : Option Hash := none)
-   (remote? : Option RemoteExec.Record := none)
-:= BuildMetadata.ofBuildCore depTrace (toJson outputs) log localHash? remote?
+   (remote? : Option RemoteExec.Record := none) (usageKeep? : Option Nat := none)
+:= BuildMetadata.ofBuildCore depTrace (toJson outputs) log localHash? remote? usageKeep?
 
 /-- The state of the trace file data saved on the file system. -/
 public inductive SavedTrace
@@ -214,6 +226,11 @@ public def SavedTrace.remote? : SavedTrace → Option RemoteExec.Record
 public def SavedTrace.fromArchive : SavedTrace → Bool
 | .ok data => data.fromArchive
 | _ => false
+
+/-- The control generation of the keep that wrote the saved trace (`BuildMetadata.usageKeep?`), if a keep wrote it. -/
+public def SavedTrace.usageKeep? : SavedTrace → Option Nat
+| .ok data => data.usageKeep?
+| _ => none
 
 /--
 Try to read data from a trace file.
@@ -265,8 +282,8 @@ public def writeFetchTrace
 /-- Write a trace file containing metadata about a build. -/
 @[inline] public def writeBuildTrace
   [ToJson α] (path : FilePath) (depTrace : BuildTrace) (outputs : α) (log : Log)
-  (localHash? : Option Hash := none) (remote? : Option RemoteExec.Record := none)
-: IO Unit := BuildMetadata.writeFile path (.ofBuild depTrace outputs log localHash? remote?)
+  (localHash? : Option Hash := none) (remote? : Option RemoteExec.Record := none) (usageKeep? : Option Nat := none)
+: IO Unit := BuildMetadata.writeFile path (.ofBuild depTrace outputs log localHash? remote? usageKeep?)
 
 /-- Indicator of whether a build's output(s) are up-to-date. -/
 public inductive OutputStatus

@@ -28,6 +28,12 @@ public structure ModuleOutputDescrs where
   /-- The module's read record (`<module>.reads.json`, `Lake.ModuleReads`): every compile writes one, a known empty
   one included, and it is cached and restored with the other outputs. None in an entry written before it was. -/
   reads? : Option ArtifactDescr := none
+  /--
+  The SHA-256 (hex) of the module's contribution record (`<module>.qcontrib`) as the compile or keep that made these
+  outputs recorded it: an importer's decision takes the record only if it still has these bytes
+  (`Lake.Usage.CompileSpec.contribDigests`).
+  -/
+  contribSha256? : Option String := none
 
 public def ModuleOutputDescrs.oleanParts (self : ModuleOutputDescrs) : Array ArtifactDescr := Id.run do
   let mut descrs := #[self.olean]
@@ -54,6 +60,8 @@ public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Jso
     obj := obj.insert "l" ltar
   if let some reads := self.reads? then
     obj := obj.insert "rd" reads
+  if let some contrib := self.contribSha256? then
+    obj := obj.insert "qcs" contrib
   return obj
 
 public instance : ToJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.toJson⟩
@@ -75,6 +83,7 @@ public protected def ModuleOutputDescrs.fromJson? (val : Json) : Except String M
     bc? := ← obj.get? "b"
     ltar? := ← obj.get? "l"
     reads? := ← obj.get? "rd"
+    contribSha256? := ← obj.get? "qcs"
   }
 
 public instance : FromJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.fromJson?⟩
@@ -98,6 +107,8 @@ public structure ModuleOutputArtifacts where
   untraced : Bool := false
   /-- The module's read record (`ModuleOutputDescrs.reads?`). -/
   reads? : Option Artifact := none
+  /-- The SHA-256 of the module's contribution record (`ModuleOutputDescrs.contribSha256?`). -/
+  contribSha256? : Option String := none
 
 /-- Content hashes of the artifacts. -/
 public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleOutputDescrs where
@@ -112,6 +123,7 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   bc? := arts.bc?.map (·.descr)
   ltar? := arts.ltar?.map (·.descr)
   reads? := arts.reads?.map (·.descr)
+  contribSha256? := arts.contribSha256?
 
 /--
 Whether Lake was to save any of the artifacts in its local cache but did not (see

@@ -275,7 +275,7 @@ def remoteProbeMaxDelayMs : UInt32 := 30000
 def remoteWaitNoticeMs : Nat := 60000
 
 /-- The current time in UTC as ISO 8601 text, e.g. `2026-11-02T17:40:01Z`. -/
-def utcNowText : BaseIO String := do
+public def utcNowText : BaseIO String := do
   match ← Std.Time.Timestamp.now.toBaseIO with
   | .ok now => return (Std.Time.DateTime.ofTimestampWithZone now .UTC).toISO8601String
   | .error _ => return "an unknown time"

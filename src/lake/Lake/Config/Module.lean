@@ -132,6 +132,18 @@ and removes it.
 @[inline] public def serviceReadsFile (self : Module) : FilePath :=
   self.leanLibPath "service-reads.json"
 
+/-- The module's question trace (`.qtrace`, `Lean.ModuleUsage.Trace`): what its compile asked of its inputs. -/
+@[inline] public def qtraceFile (self : Module) : FilePath :=
+  self.leanLibPath "qtrace"
+
+/-- The module's contribution record (`.qcontrib`, `Lean.ModuleUsage.Contrib`): what its outputs answer importers. -/
+@[inline] public def qcontribFile (self : Module) : FilePath :=
+  self.leanLibPath "qcontrib"
+
+/-- The per-command times of the module's compile (`.qtimes`), read only by measurements. -/
+@[inline] public def qtimesFile (self : Module) : FilePath :=
+  self.leanLibPath "qtimes"
+
 @[inline] public def oleanServerFile (self : Module) : FilePath :=
   self.leanLibPath "olean.server"
 
