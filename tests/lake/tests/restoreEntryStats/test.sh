@@ -10,7 +10,7 @@ source ../common.sh
 ./clean.sh
 if [ "$(uname)" != Linux ]; then echo "SKIPPED: the control kills a build by its process group"; exit 0; fi
 mkdir work
-export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_USAGE_CUTOFF=0
+export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 results=()
 
 tree() {  # tree DIR [HOLD]: 20 modules in a chain; with HOLD, M20's compile waits 120 s

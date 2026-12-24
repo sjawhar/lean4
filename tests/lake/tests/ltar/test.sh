@@ -34,9 +34,9 @@ rm -rf .lake/build
 test_not_out "leantar" build +Test --no-build -v
 test_exp -f .lake/build/ir/Test.ltar
 
-# Test unpacking the archive from the cache (the usage-cutoff pack `.usepack`, which holds the module's `.usekey`,
-# `.usage` and `.resolved`, stays: the archive does not include it, and an entry whose pack is missing is a miss)
-rm -rf .lake/build .lake/cache/artifacts/*.[!lu]*
+# Test unpacking the archive from the cache (every cached artifact but the `.ltar` is removed; `--no-build` makes no
+# decision, so the usage store does not restore the module instead)
+rm -rf .lake/build .lake/cache/artifacts/*.[!l]*
 test_out "leantar" build +Test --no-build -v
 
 # Test caching an `ltar` through `-o` (with `restoreAllArtifacts = true`)
