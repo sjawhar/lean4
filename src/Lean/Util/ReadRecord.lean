@@ -21,7 +21,7 @@ public section
 The read record of a compile (`lean --reads=file`), format version 9 (`version`): every observation that the compile
 made of the file system or of the machine's state through the runtime's primitives, its removals, renames, hard links,
 rights and working directory changes included, as a dependency file records a compile's inputs (a C compiler's `-MD`),
-less those that the toolchain's identity determines (`keyedByToolchain`). Lake decides from it whether the compile gets
+less those that the toolchain's identity determines (`filterEntries`). Lake decides from it whether the compile gets
 a key (`Lake.ModuleReads`): an observation the key determines is keyed, one of an object the compile itself allocated
 is scratch, and any other leaves the module with no key.
 
@@ -83,7 +83,7 @@ so a record of version 8 may keep a compile whose plugin's dependency a library 
 would replace. Version 8 held observations that version 7 did not record: a TCP or UDP operation (`tcp`, `udp`), and
 an object the dynamic loader mapped after the process started (a `dlopen` of each library a load pulled in, with its
 bytes, or a `mapping` that could not be matched to its file); and its writer keeps every observation of a toolchain
-path but the import loader's own loads of the files the toolchain's manifest lists (`keyedByToolchain`). -/
+path but the import loader's own loads of the files the toolchain's manifest lists (`filterEntries`). -/
 def version : Nat := 9
 
 /-- Starts the read record of this process; before it, the runtime records nothing. -/
@@ -103,7 +103,7 @@ opaque digest (bytes : @& ByteArray) (n : USize) : UInt64
 
 /--
 The operations by which the import loader's own loads (phase `h` alone) of a file of the toolchain's manifest are keyed
-by the toolchain's identity (`keyedByToolchain`): an existence check, an open, an `mmap`, a `dlopen` and an `exec`.
+by the toolchain's identity (`toolchainLoad`): an existence check, an open, an `mmap`, a `dlopen` and an `exec`.
 Every other observation of a toolchain path stays in the record: one by compile-time code, which Lake checks against
 the file's bytes as it checks any other file's (`Lake.ReadCheck`), since the compiler's identity is of normalized bytes
 and covers no file of Lake; one of a file the manifest does not list; and a `metadata`, `lstat`, `realpath`, `samefile`,
@@ -181,36 +181,50 @@ def underToolchain (roots : Array (String × String)) (spelled real : String) : 
   roots.any fun (s, r) => isUnder s spelled && isUnder r real
 
 /--
-The real path (normalized) of `entry` (`#[spelling, op, phases, state, dev, ino, created, read]`) when the record leaves
-it out if the toolchain's manifest lists that path (`keyedByToolchain`), `none` when it keeps it whatever the manifest
-lists.
+Whether `entry` (`#[spelling, op, phases, state, dev, ino, created, read]`) is a load that the record leaves out when its
+spelling's real path is one the toolchain's manifest lists (`toolchainReal?`, `filterEntries`): an observation that
+Lake keys by the toolchain's identity, given that the record names the toolchain Lake runs (`Lake.ModuleReads.classify`
+refuses a record that names another): a load by the import loader alone (phase `h`), by an operation of
+`toolchainKeyedOps` that allocated nothing, of an object the compile reached (a device: one it did not reach has no real
+path, and the filter does not look it up, so that its own lookups, which the record's test hook `LEAN_TEST_HOLD_AFTER`
+also sees, observe only objects that exist).
 -/
-def toolchainCandidate? (roots : Array (String × String)) (dirs : IO.Ref (Std.HashMap String (Option String)))
-    (entry : Array String) : IO (Option String) := do
-  unless entry[2]? == some "h" && entry[6]? != some "1" && toolchainKeyedOps.contains (entry[1]?.getD "") do
-    return none
-  if (entry[4]?.getD "").isEmpty then return none
-  let spelling := entry[0]?.getD ""
+def toolchainLoad (entry : Array String) : Bool :=
+  entry[2]? == some "h" && entry[6]? != some "1" && toolchainKeyedOps.contains (entry[1]?.getD "") &&
+    !(entry[4]?.getD "").isEmpty
+
+/--
+For the spelling of a `toolchainLoad`, the real path (normalized) that the toolchain's manifest must list for the record
+to leave the load out, or `none` when the record keeps it whatever the manifest lists: its path must be in the toolchain
+(`underToolchain`: its spelling, lexically normalized, under one of `roots`, the record's own `sysroot` and `libDir`, and
+its real path, that of the spelling as the compile gave it, under that directory's real path). A spelling that leaves the
+toolchain by `..` or through a link in it stays in the record, as does one whose real path is unknown.
+-/
+def toolchainReal? (roots : Array (String × String)) (dirs : IO.Ref (Std.HashMap String (Option String)))
+    (spelling : String) : IO (Option String) := do
   let some p := normalizePath spelling | return none
   unless roots.any (isUnder ·.1 p) do return none
   let some real ← realPathVia dirs spelling | return none
   return if underToolchain roots p real then some real else none
 
 /--
-Whether the record leaves out `entry` (`#[spelling, op, phases, state, dev, ino, created, read]`): an observation that
-Lake keys by the toolchain's identity, given that the record names the toolchain Lake runs (`Lake.ModuleReads.classify`
-refuses a record that names another): a load by the import loader alone (phase `h`), by an operation of
-`toolchainKeyedOps` that allocated nothing, of a file the toolchain's manifest lists (`listed`, by its real path), whose
-path is in the toolchain (`underToolchain`: its spelling, lexically normalized, under one of `roots`, the record's own
-`sysroot` and `libDir`, and its real path, that of the spelling as the compile gave it, under that directory's real
-path). A spelling that leaves the toolchain by `..` or through a link in it stays in the record, as does one whose real
-path is unknown, and one of an object the compile did not reach (no device), which has no real path: the filter does
-not look it up, so that its own lookups (which the record's test hook `LEAN_TEST_HOLD_AFTER` also sees) observe only
-objects that exist.
+Of `reals` (normalized real paths), those that the manifest of the toolchain at `sysroot` lists, as `listedFiles` gives
+them (each the toolchain's normalized real path, then `/` and a listed path), asked of the manifest in one read with no
+set of every listed file (`Lean.Toolchain.manifestExact?`); none if the manifest cannot be read.
 -/
-def keyedByToolchain (roots : Array (String × String)) (dirs : IO.Ref (Std.HashMap String (Option String)))
-    (listed : Std.HashSet String) (entry : Array String) : IO Bool := do
-  return (← toolchainCandidate? roots dirs entry).any listed.contains
+def listedOf (sysroot : String) (reals : Array String) : IO (Std.HashSet String) := do
+  if reals.isEmpty then return {}
+  let sysroot : System.FilePath := sysroot
+  let some root := (← (IO.FS.realPath sysroot).toBaseIO).toOption.bind (normalizePath ·.toString) | return {}
+  let mut asked : Array String := #[]
+  let mut rels : Array String := #[]
+  for real in reals do
+    unless isUnder root real && real != root do continue
+    asked := asked.push real
+    rels := rels.push (if root == "/" then (real.drop 1).toString else (real.drop (root.length + 1)).toString)
+  if rels.isEmpty then return {}
+  let some exact ← Lean.Toolchain.manifestExact? (sysroot / Lean.Toolchain.manifestFile) rels | return {}
+  return (asked.zip exact).foldl (init := {}) fun s (real, x?) => if x?.isSome then s.insert real else s
 
 /--
 Whether the record leaves out `entry` by the handed rule (`lean --reads-handed`, a compile on the build service): a load
@@ -251,31 +265,47 @@ def Plant.ofEnv (v : Option String) : Plant :=
 
 /--
 The observations `reads` of a record whose working directory is `cwd` and whose toolchain is `sysroot` and `libDir`,
-whose manifest lists the files `listed` (`listedFiles`), less those it leaves out (`keyedByToolchain`, and with
-`handed?`, the import artifacts the request handed a compile on the build service, `keyedAsHanded`), in their order;
-with a planted defect (`Plant`), less others too. With them, the fields under which it left observations out
-(`filtered`), in the order `libDir`, `sysroot`, `handed`: an observation under the `libDir` (its spelling, normalized)
-counts under the `libDir`, any other of the toolchain under the `sysroot`; `handed` is listed whenever `handed?` is
-given.
+less those it leaves out, in their order: each `toolchainLoad` whose real path (`toolchainReal?`, once per spelling) the
+toolchain's manifest lists (`listed?`, by default asked of the manifest for those paths alone, `listedOf`), and with
+`handed?`, the import artifacts the request handed a compile on the build service (`keyedAsHanded`); with a planted
+defect (`Plant`), less others too. With them, the fields under which it left observations out (`filtered`), in the order
+`libDir`, `sysroot`, `handed`: an observation under the `libDir` (its spelling, normalized) counts under the `libDir`,
+any other of the toolchain under the `sysroot`; `handed` is listed whenever `handed?` is given.
 -/
 def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (plant := Plant.none)
-    (handed? : Option (Std.HashSet String) := none) (listed : Std.HashSet String := {}) :
+    (handed? : Option (Std.HashSet String) := none) (listed? : Option (Std.HashSet String) := none) :
     IO (Array (Array String) × Array String) := do
   let roots ← toolchainRoots sysroot libDir
   let lib? := normalizePath libDir
   let dirs ← IO.mkRef ({} : Std.HashMap String (Option String))
+  let mut memo : Std.HashMap String (Option String) := {}
+  let mut reals : Array (Option String) := Array.emptyWithCapacity reads.size
+  for e in reads do
+    let spelling := e[0]?.getD ""
+    if plant == .toolchain || plant == .prefix || !toolchainLoad e || handed?.any (keyedAsHanded · e) then
+      reals := reals.push none
+      continue
+    match memo[spelling]? with
+    | some r => reals := reals.push r
+    | none =>
+      let r ← toolchainReal? roots dirs spelling
+      memo := memo.insert spelling r
+      reals := reals.push r
+  let listed ← match listed? with
+    | some l => pure l
+    | none => listedOf sysroot (memo.fold (init := #[]) fun acc _ r => r.elim acc acc.push)
   let mut kept := #[]
   let mut underLib := false
   let mut underSys := false
-  for e in reads do
+  for (e, real?) in reads.zip reals do
     let spelling := e[0]?.getD ""
     if let some handed := handed? then
       if keyedAsHanded handed e then continue
-    let drop ← match plant with
-      | .toolchain => pure ((normalizePath spelling).any fun p => roots.any (isUnder ·.1 p))
-      | .prefix => pure (toolchainKeyedOps.contains (e[1]?.getD "") &&
-          #[sysroot, libDir].any fun (d : String) => spelling.startsWith d)
-      | _ => keyedByToolchain roots dirs listed e
+    let drop := match plant with
+      | .toolchain => (normalizePath spelling).any fun p => roots.any (isUnder ·.1 p)
+      | .prefix => toolchainKeyedOps.contains (e[1]?.getD "") &&
+          #[sysroot, libDir].any fun (d : String) => spelling.startsWith d
+      | _ => real?.any listed.contains
     if drop then
       if (lib?.bind fun l => (normalizePath spelling).map (isUnder l)).getD false then underLib := true
       else underSys := true
@@ -287,28 +317,6 @@ def filterEntries (cwd sysroot libDir : String) (reads : Array (Array String)) (
   match kept.findIdx? fun e => (normalizePath (e[0]?.getD "")).any (isUnder root ·) with
   | some i => return (kept.eraseIdx! i, filtered)
   | none => return (kept, filtered)
-
-/--
-The part of `listedFiles sysroot` that `filterEntries` consults for `reads`: the real paths of the observations whose
-leaving out depends on the manifest (`toolchainCandidate?`) that it lists, asked of the manifest in one read
-(`Lean.Toolchain.manifestExact?`) rather than parsed into a set of every listed file; empty if the manifest cannot be
-read, as `listedFiles` is.
--/
-def listedAmong (sysroot : System.FilePath) (libDir : String) (reads : Array (Array String)) :
-    IO (Std.HashSet String) := do
-  let some root := (← (IO.FS.realPath sysroot).toBaseIO).toOption.bind (normalizePath ·.toString) | return {}
-  let roots ← toolchainRoots sysroot.toString libDir
-  let dirs ← IO.mkRef ({} : Std.HashMap String (Option String))
-  let mut reals : Array String := #[]
-  let mut rels : Array String := #[]
-  for e in reads do
-    let some real ← toolchainCandidate? roots dirs e | continue
-    unless isUnder root real && real != root do continue
-    reals := reals.push real
-    rels := rels.push (if root == "/" then (real.drop 1).toString else (real.drop (root.length + 1)).toString)
-  if rels.isEmpty then return {}
-  let some exact ← Lean.Toolchain.manifestExact? (sysroot / Lean.Toolchain.manifestFile) rels | return {}
-  return (reals.zip exact).foldl (init := {}) fun s (real, x?) => if x?.isSome then s.insert real else s
 
 /-- The observations of the last `mark`, which `write` records in place of all of them. -/
 builtin_initialize markedReads : IO.Ref (Option (Array (Array String))) ← IO.mkRef none
@@ -353,7 +361,6 @@ def write (file : System.FilePath) (imports : Array System.FilePath := #[]) (han
     else none
   let (reads, filtered) ← if full then pure (reads, (#[] : Array String)) else
     filterEntries cwd.toString sysroot.toString libDir.toString reads plant handedSet?
-      (← listedAmong sysroot libDir.toString reads)
   IO.FS.writeFile file <| Json.compress <| Json.mkObj
     [("version", toJson version), ("cwd", toJson cwd.toString), ("sysroot", toJson sysroot.toString),
      ("libDir", toJson libDir.toString), ("filtered", toJson filtered), ("reads", toJson reads)]

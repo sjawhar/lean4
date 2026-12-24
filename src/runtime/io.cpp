@@ -1980,7 +1980,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_remove_file(b_obj_arg filename) {
 }
 
 /* IO.appPath : IO FilePath. The program's path is recorded as an existence check of its file (`exists`): for `lean`,
-   a file of the toolchain, which the record's writer leaves out (`Lean.ReadRecord.keyedByToolchain`), since the key
+   a file of the toolchain, which the record's writer leaves out (`Lean.ReadRecord.filterEntries`), since the key
    holds the toolchain by its githash and a deployment installs each toolchain at a prefix that names its githash; a
    program elsewhere stays in the record, and gives the compile no key. */
 extern "C" LEAN_EXPORT obj_res lean_io_app_path() {
