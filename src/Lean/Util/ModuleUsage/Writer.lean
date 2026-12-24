@@ -516,19 +516,27 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
 (their digests and providers, which the final environment holds once a constant exists, as its type and value do:
 the module's digests and provides are stored only at its end, `setLocalDigests`, so they are read from `final`),
 namespaces and declaration entries. A constant a later command adds (a derived constant realized after `k`, e.g. an
-equation lemma of an earlier definition) has no local part for `k`. -/
+equation lemma of an earlier definition) has no local part for `k`. The `sig` and `value` of a constant also take its
+own-table entries that `env` holds (`sigTableRows`): a later command can add or change them (`attribute [reducible]
+f`, an instance priority), and `k` read those of `env`. -/
 private def localPart (final env : Environment) (k : Nat) (q : Question)
-    (entriesCache : IO.Ref (Std.HashMap (Name × Nat) (Array EnvExtensionEntry))) (exts : NameMap ExtInfo) :
-    BaseIO (Option Digest) := do
+    (entriesCache : IO.Ref (Std.HashMap (Name × Nat) (OLeanEntries (Array EnvExtensionEntry))))
+    (exts : NameMap ExtInfo) : BaseIO (Option Digest) := do
   let n := q.names[0]?.getD .anonymous
+  -- each extension's entries as `writeModule` would export them from `env`, computed once per command
+  let entriesAt (x : ExtInfo) (level : OLeanLevel) : BaseIO (Array EnvExtensionEntry) := do
+    let ck := (x.ext.name, k)
+    if let some es := (← entriesCache.get)[ck]? then return es.get level
+    let es := x.ext.exportedEntriesForOutput env
+    entriesCache.modify (·.insert ck es)
+    return es.get level
+  let exported := q.selector == .publicConst && final.header.isModule
   let st := ext.getStateRaw (asyncMode := .mainOnly) final
   let ownDigests? : Option (Array (Name × Digest)) :=
-    if q.selector == .publicConst && final.header.isModule then st.localExported?.map (·.1)
-    else st.localDigests?.map (·.1)
+    if exported then st.localExported?.map (·.1) else st.localDigests?.map (·.1)
   let reads? : Option ImportReadDigests :=
     match extDigestsExt.getStateRaw final with
-    | some (r, rE?) => if q.selector == .publicConst && final.header.isModule then rE?.map (·.toImportReadDigests)
-      else some r.toImportReadDigests
+    | some (r, rE?) => if exported then rE?.map (·.toImportReadDigests) else some r.toImportReadDigests
     | none => none
   let theorems := (reads?.map (·.ownTheorems)).getD #[]
   let findRow (rows : Array (Name × Digest)) (x : Name) := (rows.binSearch (x, default) nameDigestLt).map (·.2)
@@ -545,7 +553,17 @@ private def localPart (final env : Environment) (k : Nat) (q : Question)
     if q.field == .sig || q.field == .value then
       let some r := reads? | return none
       let some (sig, value) := constSigValue (findRow own) (findRow r.ownSigs) (findRow r.ownValues) n | return none
-      return some (if q.field == .sig then sig else value)
+      let isNode (c : Name) := (findRow own c).isSome
+      let owner := ownerOf isNode n
+      let mut rows := #[]
+      for e in digestedOwnTables do
+        let some x := exts.find? e | continue
+        let es ← entriesAt x (if exported then .exported else .private)
+        rows := rows ++ (sigRowsOf x.ext es).filter (ownerOf isNode ·.2.1 == owner)
+      let atStart := (sigTableDigests rows (ownerOf isNode))[owner]?
+      let d := if q.field == .sig then sig else value
+      return some <| if d == unvouchedDigest || atStart == some unvouchedDigest then unvouchedDigest
+        else (({} : Enc).str "localSig" |>.digest d |>.opt atStart Enc.digest).finish
     let some (sem, ex) := constItem (findRow own) (findRow theorems) n | return none
     return some (match q.field with | .semantic => sem | .exact => ex | _ => .absent)
   | .ns =>
@@ -553,13 +571,7 @@ private def localPart (final env : Environment) (k : Nat) (q : Question)
   | .entry =>
     let some x := exts.find? n | return none
     let some key := x.ext.entryKey? | return none
-    let ck := (n, k)
-    let all ← match (← entriesCache.get)[ck]? with
-      | some es => pure es
-      | none => do
-        let es := (x.ext.exportedEntriesForOutput env).get .private
-        entriesCache.modify (·.insert ck es)
-        pure es
+    let all ← entriesAt x .private
     let group := all.filter (key · == q.names[1]!)
     return if group.isEmpty then none else some (entryDigest (keyedEntriesValue group))
   | _ => return none
