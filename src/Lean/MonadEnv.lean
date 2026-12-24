@@ -83,8 +83,8 @@ read whole (`ofInfo`). -/
     (fun | .inductInfo val => some val | _ => none) k
 
 @[inline] def matchConstCtor [Monad m] [MonadEnv m] (e : Expr) (failK : Unit → m α) (k : ConstructorVal → List Level → m α) : m α :=
-  matchConstSigData e failK .ctor (fun | .ctor val => some val | _ => none)
-    (fun | .ctorInfo val => some val | _ => none) k
+  matchConst e failK fun cinfo us => match cinfo with | .ctorInfo val => k val us | _ => failK ()
+
 
 @[inline] def matchConstRec [Monad m] [MonadEnv m] (e : Expr) (failK : Unit → m α) (k : RecursorVal → List Level → m α) : m α :=
   matchConstSigData e failK .recursor (fun | .recursor val => some val | _ => none)
