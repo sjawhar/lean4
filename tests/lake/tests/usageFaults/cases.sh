@@ -765,7 +765,8 @@ vw_public_import_s0() {
 vw_public_import_s1() { uf_save lib/lean/T/P.olean; vw_k1 'public '; }
 vw_public_import_check() {
   uf_expect_saved same lib/lean/T/P.olean
-  uf_expect T.R compile question '^const pf .*@publicConst$'
+  # the first failing question is `R`'s lookup of `pf` while exporting: its `resolve`, or its `const` items
+  uf_expect T.R compile question '^(resolve|const) pf .*@publicConst$'
 }
 vw_public_import_obs=T.R
 
