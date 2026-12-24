@@ -10,6 +10,12 @@
 #            `Init/Prelude.ir` with other bytes beside it: binding
 #   reorder  a second dependency whose library directory holds no toolchain-named file, required first, so the search
 #            path's order changes and nothing shadows: kept
+# and, guarding every reuse route, not only the decision (PC17 r2, `resolveSearchLoads`):
+#   warm     the shadow planted beside a warm build directory (`T.K`'s outputs and trace in place): not replayed
+#   restore  the shadow planted, `T.K`'s outputs in Lake's artifact cache by input hash: not restored
+#   rootmiss the dependency's library directory holds an `Init` directory without `Prelude.olean`: `lean` takes that
+#            root for every `Init` module (the first root holding the package wins) and finds no file there, so the
+#            module resolves nowhere: binding
 source ../common.sh
 
 ./clean.sh
@@ -78,6 +84,45 @@ printf 'x' >> "$SH/Prelude.ir"
 fresh shadowir
 row shadowir binding
 rm -rf "$SH"
+
+# rootmiss: an `Init` directory in the dependency's library directory, without `Prelude.olean`
+mkdir -p "$SH"
+printf 'not a module\n' > "$SH/README"
+fresh rootmiss
+row rootmiss binding
+rm -rf "$SH"
+
+# not_reused NAME: the build of NAME neither replayed, restored nor kept `T.K`
+not_reused() {
+  if grep -qE '(Replayed|Restored|Unpacked|Fetched|Kept) T\.K\b' "$W/$1.log" || usage_kept "$W/$1.dec" T.K 2>/dev/null; then
+    echo "FAILURE: $1: T.K was reused over the shadow: $(grep -E '(Replayed|Restored|Unpacked|Fetched|Kept) T\.K\b' "$W/$1.log" | head -n 1)"
+    fails=$((fails + 1))
+  else echo "EXPECT ok: $1: T.K not reused"; fi
+}
+# warm: `T.K` built (outputs and trace in place), then the shadow planted
+rm -rf "$W/ws/.lake/build"
+(cd "$W/ws" && test_run build T.K)
+mkdir -p "$SH"
+cp "$PRELUDE.olean" "$SH/Prelude.olean"
+printf 'x' >> "$SH/Prelude.olean"
+rc=0
+(cd "$W/ws" && LAKE_USAGE_DECISIONS="$W/warm.dec" "$LAKE" build -v T.K) > "$W/warm.log" 2>&1 || rc=$?
+cat "$W/warm.log"
+not_reused warm
+rm -rf "$SH"
+
+# restore: `T.K`'s outputs in Lake's artifact cache by input hash (a build with the cache on), then the shadow planted
+# and the build directory emptied, with the cache on and restoring
+export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+rm -rf "$W/ws/.lake/build"
+(cd "$W/ws" && test_run build T.K)
+mkdir -p "$SH"
+cp "$PRELUDE.olean" "$SH/Prelude.olean"
+printf 'x' >> "$SH/Prelude.olean"
+fresh restore
+not_reused restore
+rm -rf "$SH"
+export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 
 ws_lakefile dep2 dep
 (cd "$W/ws" && test_run update)
