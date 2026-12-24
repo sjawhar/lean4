@@ -40,7 +40,10 @@ put_token() {
 
 # settings ROW [OWNER] [MODE] -- [VAR=VALUE...]: Defaults.lean's line in `work/ROW.out` and its standard error in
 # `work/ROW.err`, with LAKE_REMOTE_CACHE, LAKE_CONFIG and LAKE_CACHE_TOKEN_CMD unset but for the given ones, and HOME at
-# `work/home`
+# `work/home`. Lake's library runs as a plugin of `lean`, so that its initializers and compiled code run (the
+# interpreter alone cannot run the runtime's trust check). MODE may be several words.
+plugin=$(lean --print-prefix)/lib/lean/libLake_shared.so
+[ -f "$plugin" ] || { echo "UNKNOWN: no $plugin"; exit 1; }
 settings() {
   local row=$1 owner=$me mode=
   shift
@@ -48,7 +51,8 @@ settings() {
   if [ "${1:-}" != -- ]; then mode=$1; shift; fi
   shift
   "$LAKE" env env -u LAKE_REMOTE_CACHE -u LAKE_CONFIG -u LAKE_CACHE_TOKEN_CMD HOME="$work/home" "$@" \
-    lean --run Defaults.lean "$dir" "$owner" "$top" $mode > "$work/$row.out" 2> "$work/$row.err" || true
+    lean --plugin="$plugin" --run Defaults.lean "$dir" "$owner" "$top" $mode > "$work/$row.out" 2> "$work/$row.err" ||
+    true
 }
 expect() {
   local row=$1 want=$2 got
@@ -158,6 +162,27 @@ config_text https://storage.example/usage-swapped > "$config.swap"
 chmod 0644 "$config.swap"
 settings swap "$me" swap --
 expect swap "usageEndpoint=https://storage.example/usage-checked"
+put_config
+
+# A Lake started by a Lake that took the defaults (with `Env.baseVars`, so `LAKE_CONFIG` names the default
+# configuration and `LAKE_REMOTE_CACHE` is not passed on) takes them too, with the `lake-usage` service of the file.
+settings nested "$me" nested --
+want="remoteCache=lake-usage lakeConfig=$config services=lake-usage,reservoir"
+got=$(grep -v '^child-err: ' "$work/nested.out")
+if [ "$got" = "$want" ] && ! grep -q 'usage-store defaults are off' "$work/nested.out"; then ok "nested: $got"
+else fail "nested: '$(cat "$work/nested.out")', not '$want'"; fi
+# The same, with the default configuration made writable by its group after the parent's check: the child builds
+# without the store, its one line names that path, and it does not read the file at all, not even as the file
+# `LAKE_CONFIG` names (the file's `lake-usage` service would show among its services)
+settings nested-gw "$me" "nested gw" --
+want="remoteCache=- lakeConfig=- services=reservoir"
+got=$(grep -v '^child-err: ' "$work/nested-gw.out")
+if [ "$got" = "$want" ]; then ok "nested-gw: $got"; else fail "nested-gw: '$got', not '$want'"; fi
+n=$(grep -c "^child-err: warning: Lake's usage-store defaults are off: $config: writable by its group or others" \
+  "$work/nested-gw.out")
+if [ "$n" = 1 ] && [ "$(grep -c 'usage-store defaults are off' "$work/nested-gw.out")" = 1 ]; then
+  ok "nested-gw: one line names $config"
+else fail "nested-gw: the child's lines: $(grep '^child-err: ' "$work/nested-gw.out")"; fi
 put_config
 
 # The token script: run as `/bin/bash --noprofile --norc`, not a `bash` or `sh` of the caller's PATH, and a script that

@@ -599,7 +599,7 @@ def finalizeBuild
   writeStamps
   writeUsageEntries bctx mctx.logger
   if cfg.verbosity != .quiet then
-    if let some line ← bctx.usage.store.sharedSummary? then
+    if let some line ← bctx.usage.store.sharedSummary? (noStore := cfg.verbosity == .verbose) then
       print! mctx.out s!"{line}\n"
   -- The stats of the cache entries the build saved, read at rest now that their tick has passed
   storePendingEntryStats

@@ -71,12 +71,12 @@ build() {
 who=("${as_reader[@]}")
 kept() { local n=$1 m; shift; for m in "$@"; do usage_kept "$work/$n.dec" "$m" || fail "$n: $m not kept"; done; }
 compiled() { usage_compiled "$work/$1.dec" "$2" "${3:-}" "${4:-}" || fail "$1: $2 not compiled ${3:-}"; }
-# summary NAME N: the build's last line about the shared store is `Kept N from the shared store`.
+# summary NAME N [SUFFIX]: the build's last line about the shared store is `Kept N from the shared store[ SUFFIX]`.
 summary() {
-  local line
+  local line want="Kept $2 from the shared store${3:+ $3}"
   line=$(grep -E '^Kept [0-9]+ from the shared store' "$work/$1.out" | tail -n 1) || line=
-  if [ "$line" = "Kept $2 from the shared store" ]; then ok "$1: $line"
-  else fail "$1: the summary is '${line:-(none)}', not 'Kept $2 from the shared store'"; fi
+  if [ "$line" = "$want" ]; then ok "$1: $line"
+  else fail "$1: the summary is '${line:-(none)}', not '$want'"; fi
 }
 reads_only() {
   if grep -qE '^(PUT|DELETE|PATCH) ' "$work/$1.requests"; then fail "$1: a build wrote the shared store"
@@ -208,7 +208,7 @@ cp "$work/c-ilean.blob" "$shared/cas/$c_ilean"
 tree "$work/w6"
 build w6 "$work/w6" --offline || fail "w6: the build failed (work/w6.out)"
 compiled w6 Demo.N no-entry; compiled w6 Demo.A no-entry; compiled w6 Demo.B no-entry; compiled w6 Demo.C no-entry
-if grep -q 'from the shared store' "$work/w6.out"; then fail "w6: an offline build printed a shared-store summary"; fi
+summary w6 '0' '(no shared store)'
 if [ -s "$work/w6.requests" ]; then fail "w6: an offline build made $(wc -l < "$work/w6.requests") requests"
 else ok "w6: --offline made no request of the shared store"; fi
 
@@ -383,9 +383,10 @@ tree "$work/w12"
 build w12 "$work/w12" || fail "w12: the build failed (work/w12.out)"
 for m in Demo.N Demo.A Demo.B Demo.C; do compiled w12 $m no-entry; done
 if ! grep -q '/usage/v1/' "$work/w2.requests"; then fail "w12: UNKNOWN: W2 made no request of a usage store"
-elif grep -q '/usage/v1/' "$work/w12.requests" || grep -q 'from the shared store' "$work/w12.out"; then
+elif grep -q '/usage/v1/' "$work/w12.requests"; then
   fail "w12: a service without usageEndpoint was read as a usage store"
-else ok "a service without usageEndpoint holds no usage store: no request of it, nothing kept, no summary"; fi
+else ok "a service without usageEndpoint holds no usage store: no request of it, nothing kept"; fi
+summary w12 '0' '(no shared store)'
 
 # The shared control and failed shared reads: a disabled `ctl/cutoff` in the shared store gives `cutoff-disabled`; a
 # control answered 503 and an index answered 403 each give `store-unreadable`, and the summary says `UNKNOWN`.

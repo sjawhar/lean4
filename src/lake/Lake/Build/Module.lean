@@ -2888,6 +2888,7 @@ restored compiles, recorded as `store-unreadable`.
 -/
 def Module.decideModule (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace) : JobM DecideOutcome := do
   let (spec?, verdict, record) ← mod.usageDecision presetup
+  (← getBuildContext).usage.store.memo.decisions.modify (· + 1)
   match verdict with
   | .keep name =>
     if let some arts ← mod.keepFromStore presetup depTrace name record.generation then

@@ -4,15 +4,20 @@ import Lake.Load.Toml
 import Lake.Util.CacheToken
 
 /-!
-`lean --run Defaults.lean DIR OWNER TOP [MODE]`: what `Lake.Env.compute` makes of this process's environment with Lake's
-usage-store defaults read from the directory `DIR`, trusting uid `OWNER` as root and ending the trust check's walk at
-`TOP` (the test-only `settingsDir` and `settingsRoots` of `Env.compute`). It computes the environment twice, as Lake
-may, and prints one line on standard output:
+`lean --plugin=<libLake_shared> --run Defaults.lean DIR OWNER TOP [MODE]`: what `Lake.Env.compute` makes of this
+process's environment with Lake's usage-store defaults read from the directory `DIR`, trusting uid `OWNER` as root and
+ending the trust check's walk at `TOP` (the test-only `settingsDir` and `settingsRoots` of `Env.compute`). Lake's own
+library is loaded as a plugin, so that its initializers run and its compiled code (the runtime's trust check) is
+called. It computes the environment twice, as Lake may, and prints one line on standard output:
 - no MODE: `remoteCache=<v> lakeConfig=<v> tokenCmd=<v> configBytes=<yes|no>` (`-` for none);
 - `swap`: then renames `DIR/lake-usage.toml.swap` over `DIR/lake-usage.toml` and loads the Lake configuration
   (`loadLakeConfig`): `usageEndpoint=<the lake-usage service's usageEndpoint>`;
 - `token`: then gets the token (`CacheToken.get?`): `token=<token>`, or `token-error=<message>`;
-- `token-recheck`: then makes `DIR/storage-token.sh` writable by others and gets the token, as `token`.
+- `token-recheck`: then makes `DIR/storage-token.sh` writable by others and gets the token, as `token`;
+- `child`: then loads the Lake configuration: `remoteCache=<v> lakeConfig=<v> services=<names, sorted>`;
+- `nested [gw]`: then (with `gw`, after making `DIR/lake-usage.toml` writable by its group) runs itself in `child` mode
+  as a Lake process starts another, with the environment `Env.baseVars` gives it, and prints the child's standard
+  output and then each line of its standard error, prefixed `child-err: `.
 -/
 
 open Lake System
@@ -62,6 +67,24 @@ def main (args : List String) : IO UInt32 := do
       group := {read := true, execution := true}
       other := {read := true, write := true, execution := true} }
     token
+  | ["child"] =>
+    let some cfg ← (loadLakeConfig env).toBaseIO
+      | IO.println "UNKNOWN: the configuration did not load"
+        return 2
+    let names := cfg.cacheServices.foldl (init := #[]) fun acc n _ => acc.push n.toString
+    IO.println s!"remoteCache={show? env.remoteCache?} lakeConfig={show? (env.lakeConfig?.map (·.toString))} \
+      services={",".intercalate (names.qsort (· < ·)).toList}"
+  | "nested" :: gw =>
+    if gw == ["gw"] then
+      IO.setAccessRights (FilePath.mk dir / "lake-usage.toml") {
+        user := {read := true, write := true}, group := {read := true, write := true}, other := {read := true} }
+    let out ← IO.Process.output {
+      cmd := (← IO.appPath).toString
+      args := #[s!"--plugin={lake.sharedDynlib.path}", "--run", "Defaults.lean", dir, toString owner, top, "child"]
+      env := env.baseVars }
+    IO.print out.stdout
+    for line in out.stderr.splitOn "\n" do
+      unless line.isEmpty do IO.println s!"child-err: {line}"
   | _ =>
     IO.eprintln s!"bad MODE {rest}"
     return 2

@@ -96,13 +96,15 @@ public structure Memo where
   /-- How many reads of the shared backend (index reads and blob fetches) the build made, how many failed, and the first
   failure's reason (`Store.noteSharedRead`). -/
   sharedReads : IO.Ref (Nat × Nat × Option String)
+  /-- How many decisions of modules the build made with this store (`Lake.Module.decideModule`). -/
+  decisions : IO.Ref Nat
 
 public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
     declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none
     indexLock := ← Std.Mutex.new (), control := ← Std.Mutex.new none, sharedOnly := ← IO.mkRef {}
-    keptShared := ← IO.mkRef 0, sharedReads := ← IO.mkRef (0, 0, none) }
+    keptShared := ← IO.mkRef 0, sharedReads := ← IO.mkRef (0, 0, none), decisions := ← IO.mkRef 0 }
 
 /-- The SHA-256 of the file at `path`, hashed once per build unless its stamp changes. -/
 public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do
@@ -612,10 +614,14 @@ public def Store.readObject? (s : Store) (path : String) : IO (Except String (Op
 The line a build whose store has a shared backend prints at its end, once a decision read that backend: `Kept <N> from
 the shared store`, N the keeps of entries that only the shared index named (`noteKept`), with what it could not read
 there: `UNKNOWN` when it read nothing of the shared backend, so that a 0 from a store it never read is not taken for a 0
-from one it read. `none` when the store has no shared backend, or no decision read it.
+from one it read. `none` when no decision read it. A build with no shared backend that made a decision gives
+`Kept 0 from the shared store (no shared store)` when `noStore` (a `-v` build), so that a check of a host without the
+store reads an explicit zero; else `none`.
 -/
-public def Store.sharedSummary? (s : Store) : BaseIO (Option String) := do
-  if s.shared?.isNone && s.sharedError?.isNone then return none
+public def Store.sharedSummary? (s : Store) (noStore : Bool) : BaseIO (Option String) := do
+  if s.shared?.isNone && s.sharedError?.isNone then
+    if noStore && (← s.memo.decisions.get) > 0 then return some "Kept 0 from the shared store (no shared store)"
+    return none
   let line := s!"Kept {← s.memo.keptShared.get} from the shared store"
   if let some (.error e) ← s.memo.control.atomically get then return some s!"{line} (UNKNOWN: {e})"
   if s.shared?.isNone then return none

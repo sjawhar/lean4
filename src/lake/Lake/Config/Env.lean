@@ -311,7 +311,9 @@ Lake's trust check (`readTrustedFile`, with `roots`, which only tests change): t
 unless `LAKE_CACHE_TOKEN_CMD` is set and not blank, the token script `dir/storage-token.sh`, which
 `CacheToken.get?` checks again before each run. When either file is there but a file fails the
 check, the defaults are off and `untrusted?` says which path failed and why; a host with neither
-file has no defaults and nothing to say.
+file has no defaults and nothing to say. A `LAKE_CONFIG` that names `dir/lake-usage.toml` while the
+defaults are off for a failed check names no configuration: Lake never parses a file that failed
+the check, by this route or any other.
 
 Otherwise each is what its variable says, as before: an unset or blank `LAKE_REMOTE_CACHE` or
 `LAKE_CACHE_TOKEN_CMD` is none, and an unset `LAKE_CONFIG` is `~/.lake/config.toml`, while an empty
@@ -329,11 +331,15 @@ public def remoteCacheSettings (dir : FilePath) (roots : TrustRoots) (userHome? 
   unless remoteCache?.isNone && (lakeConfig.isNone || lakeConfig == some config.toString) do
     return today
   let present (p : FilePath) : BaseIO Bool := do return (← p.symlinkMetadata.toBaseIO) matches .ok _
-  unless (← present config) || (← present token) do return today
+  -- the default configuration is read only through its check: a `LAKE_CONFIG` naming it does not read it by path
+  let unchecked : RemoteCacheSettings :=
+    if lakeConfig == some config.toString then {today with lakeConfig? := none} else today
+  unless (← present config) || (← present token) do return unchecked
+  let off (why : String) : RemoteCacheSettings := {unchecked with untrusted? := some why}
   let bytes ← match ← readTrustedFile config roots with
     | .ok bytes => pure bytes
-    | .error why => return {today with untrusted? := some why}
-  if let .error why ← checkTrustedFile token roots then return {today with untrusted? := some why}
+    | .error why => return off why
+  if let .error why ← checkTrustedFile token roots then return off why
   return {
     remoteCache? := some defaultRemoteCache, lakeConfig? := some config, lakeConfigBytes? := some bytes
     cacheTokenCmd? := tokenCmd? <|> some s!"/bin/bash --noprofile --norc {shellWord token.toString}"
