@@ -5,7 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 module
 prelude
 public import Lean.Util.ModuleUsage.ContribWriter
-import all Lean.Util.ModuleUsage.ContribWriter  -- for `valueDigest`
+import all Lean.Util.ModuleUsage.ContribWriter  -- for `valueDigest` and the toolchain modules' items (`OwnData`)
 public import Lean.ExtraModUses
 public import Lean.Language.Lean
 import all Lean.Util.ModuleUsage
@@ -17,6 +17,7 @@ import Lean.Compiler.InitAttr
 import Lean.Compiler.MetaAttr
 import Lean.Compiler.IR.CompilerM
 import Lean.CoreM
+import Lean.Util.ToolchainDigest
 public section
 
 /-!
@@ -85,6 +86,9 @@ structure TraceInputs where
   /-- The imported names the module's outputs depend on beside its commands' reads: the references of its digest
   nodes and the names its table record asked about. -/
   outputNames : Array Name := #[]
+  /-- The closure's toolchain modules (`OwnData`): those the setup gave no artifacts of, or without a setup those
+  whose `.olean` is in the toolchain's `lib/lean`. -/
+  toolchainModules : NameSet := {}
 
 /-- How a recorded read attributes the questions it asks (`Lean.usageCommand`): 0 to no command, 1 to the compile
 outside its commands, `k + 2` to command `k`. -/
@@ -170,8 +174,15 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
   | 17 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR } by_
   | k => { acc with io := acc.io.push s!"unknown read kind {k}" }
 
+/-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:
+its instances by class and its scoped rows of the extensions `scope` questions name. -/
+private structure OwnLoaded where
+  data : OwnData
+  insts : Thunk (Array (Name × Digest))
+  scopes : Thunk (NameMap (Array (Name × Digest)))
+
 /-- The compile's environment as the answers read it: the closure, each module's effective import and whether it is a
-`module` file, and the imported digests. -/
+`module` file, and the imported digests; for each toolchain module, its loaded view's own data. -/
 private structure Closure where
   env : Environment
   s : State
@@ -179,6 +190,8 @@ private structure Closure where
   isModule : Array Bool
   exts : NameMap ExtInfo
   inServer : Bool
+  /-- Per closure module, its loaded view's own data if it is a toolchain module. -/
+  own : Array (Option (Thunk OwnLoaded))
 
 private def Closure.name (c : Closure) (i : Nat) : Name := c.env.header.moduleNamesRaw[i]!
 
@@ -222,6 +235,23 @@ private def Closure.declarers (c : Closure) (n : Name) : Array Nat :=
   let ks := (c.env.getKernelDeclarersIfOther? n r?).getD #[]
   ((r?.toArray ++ ks).map (·.idx)).qsort (· < ·) |>.eraseReps
 
+/-- An extension by name, with its entries of module `i` in the view `v` serves (the `ir` view's arrays come from the
+IR part when the module has one, else from its main data). -/
+private def Closure.entriesIn (c : Closure) (x : ExtInfo) (i : Nat) (v : View) : Array EnvExtensionEntry :=
+  if v == .ir && c.loaded i != .ir then x.ext.getModuleIREntriesRaw c.env (c.idx i)
+  else x.ext.getModuleEntriesRaw c.env (c.idx i)
+
+/-- Toolchain module `i`'s own data in view `v` (`OwnData`): its loaded view, or its `ir` view from the IR arrays the
+compile loaded; `none` for a workspace module or a view the compile's environment does not hold. -/
+private def Closure.ownIn? (c : Closure) (i : Nat) (v : View) : Option OwnData := do
+  let o ← c.own[i]!
+  let d := o.get.data
+  if v == c.loaded i then return d
+  guard (v == .ir)
+  return { d with
+    view := .ir, constNames := #[], extraConstNames := #[], find? := fun _ => none, isExtra := fun _ => false
+    entriesOf := fun e => match c.exts.find? e with | some x => c.entriesIn x i .ir | none => #[] }
+
 /-- An answer and the details of any `io` flag it needs (a view the compile's environment does not hold). -/
 private abbrev Answered := Digest × Array String
 
@@ -230,11 +260,18 @@ private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Fie
   let mut io := #[]
   for i in c.declarers n do
     let some v := c.view? s i | continue
+    if c.own[i]!.isSome then
+      let some d := c.ownIn? i v | io := io.push s!"no own data:{c.name i}:{v.label}"; continue
+      let item := match f with
+        | .semantic | .exact | .value => (d.constItem n).getD .absent | _ => .absent
+      unless item == .absent do rows := rows.push (c.name i, item)
+      continue
     let some (digestAt, exactAt) := c.digestsIn? i v
       | io := io.push s!"no digests:{c.name i}:{v.label}"; continue
     let some (sem, exact) := constItem digestAt exactAt n | continue
-    rows := rows.push (c.name i, match f with
-      | .semantic | .value => sem | .exact => exact | _ => Digest.absent)
+    let item := match f with | .semantic | .value => sem | .exact => exact | _ => Digest.absent
+    -- R2: a field the module holds no digest of gives no item (`Contrib.items`)
+    unless item == .absent do rows := rows.push (c.name i, item)
   return (Answer.first rows, io)
 
 /-- `resolve` of `n` through selector `s`: each declarer that serves `s` (R6) with its kinds in that view, which the
@@ -244,31 +281,34 @@ private def Closure.resolveAnswer (c : Closure) (n : Name) (s : Selector) : Answ
   let mut io := #[]
   for i in c.declarers n do
     let some v := c.view? s i | continue
+    if c.own[i]!.isSome then
+      let some d := c.ownIn? i v | io := io.push s!"no own data:{c.name i}:{v.label}"; continue
+      let k := d.kinds n
+      if k != 0 then rows := rows.push (c.name i, Answer.resolve (c.name i) k)
+      continue
     unless v == c.loaded i do io := io.push s!"no provides:{c.name i}:{v.label}"; continue
     let (kernel, extra) := importedOwnProvides c.env (c.idx i)
     let k := kindsIn kernel extra n
     if k != 0 then rows := rows.push (c.name i, Answer.resolve (c.name i) k)
   return (Answer.first rows, io)
 
-/-- An extension by name, with its entries of module `i` in the view `v` serves (the `ir` view's arrays come from the
-IR part when the module has one, else from its main data). -/
-private def Closure.entriesIn (c : Closure) (x : ExtInfo) (i : Nat) (v : View) : Array EnvExtensionEntry :=
-  if v == .ir && c.loaded i != .ir then x.ext.getModuleIREntriesRaw c.env (c.idx i)
-  else x.ext.getModuleEntriesRaw c.env (c.idx i)
-
 /-- Module `i`'s module-entry digest of extension `extName` in view `v`: the stored row of a data view, the digest of
 the IR arrays in the `ir` view; `none` when it has no entry there. -/
-private def Closure.modEntriesIn (c : Closure) (extName : Name) (i : Nat) (v : View) : Option Digest := do
-  if v == .ir then
+private def Closure.modEntriesIn (c : Closure) (extName : Name) (i : Nat) (v : View) : Option Digest :=
+  if c.own[i]!.isSome then (c.ownIn? i v).bind (·.modEntriesItem extName)
+  else if v == .ir then do
     let x ← c.exts.find? extName
     let es := c.entriesIn x i .ir
     if es.isEmpty then none else some (valueDigest es)
-  else
+  else do
     let ds ← c.reads? i
     (ds.extMods.binSearch (extName, default) nameDigestLt).map (·.2)
 
 private def Closure.entryAnswer (c : Closure) (extName decl : Name) : Answered := Id.run do
   let some i := (c.env.getModuleIdxFor? decl).map (·.idx) | return (.absent, #[])
+  if c.own[i]!.isSome then
+    let some h := (c.ownIn? i (c.loaded i)).bind (·.entryItem extName decl) | return (.absent, #[])
+    return (Answer.ordered #[(c.name i, h)], #[])
   let some x := c.exts.find? extName | return (.absent, #[s!"unknown extension:{extName}"])
   let some key := x.ext.entryKey? | return (.absent, #[s!"unkeyed extension:{extName}"])
   let group := (c.entriesIn x i (c.loaded i)).filter (key · == decl)
@@ -285,6 +325,7 @@ private def Closure.fold (c : Closure) (s : Selector) (item : Nat → View → O
 
 /-- Module `i`'s `[init]` rows in view `v`, as the contribution writer writes them (`initRows`). -/
 private def Closure.initRowsIn (c : Closure) (i : Nat) (v : View) : Array (Name × Name × Digest × Digest × Bool) :=
+  if c.own[i]!.isSome then ((c.ownIn? i v).map (·.initRowsOwn)).getD #[] else
   let entries : Array (Name × Name) :=
     if v == .ir && c.loaded i != .ir then regularInitAttr.ext.getModuleIREntriesRaw c.env (c.idx i)
     else regularInitAttr.ext.getModuleEntriesRaw c.env (c.idx i)
@@ -331,18 +372,30 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
   | .whole => (c.fold s fun i v => c.modEntriesIn n i v, #[])
   | .scope =>
     let key := q.names[1]!
-    (c.fold s fun i v => if v == .ir then none else do
-      let ds ← c.reads? i
-      let k := (n, key, (default : Digest))
-      (ds.extScopes.binSearch k twoNameDigestLt).map (·.2.2), #[])
+    (c.fold s fun i v => if v == .ir then none else
+      if let some o := c.own[i]! then do
+        guard (v == c.loaded i)
+        let rows ← o.get.scopes.get.find? n
+        (rows.binSearch (key, default) nameDigestLt).map (·.2)
+      else do
+        let ds ← c.reads? i
+        let k := (n, key, (default : Digest))
+        (ds.extScopes.binSearch k twoNameDigestLt).map (·.2.2), #[])
   | .inst =>
-    (c.fold s fun i v => if v == .ir then none else do
-      let ds ← c.reads? i
-      (ds.extInsts.find? (·.1 == n)).map (·.2), #[])
+    (c.fold s fun i v => if v == .ir then none else
+      if let some o := c.own[i]! then do
+        guard (v == c.loaded i)
+        (o.get.insts.get.binSearch (n, default) nameDigestLt).map (·.2)
+      else do
+        let ds ← c.reads? i
+        (ds.extInsts.find? (·.1 == n)).map (·.2), #[])
   | .header =>
     let some i := c.env.header.moduleName2Idx[n]? | return (.absent, #[])
     let some v := c.view? s i | return (.absent, #[])
     if v == .ir then return (.absent, #[])
+    if c.own[i]!.isSome then
+      let some d := c.ownIn? i v | return (.absent, #[s!"no own data:{n}:{v.label}"])
+      return (Answer.first #[(n, d.headerItem)], #[])
     let some ds := c.reads? i | return (.absent, #[s!"no digests:{n}"])
     return (Answer.first #[(n, ds.headerDigest)], #[])
   | .spec =>
@@ -356,6 +409,12 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
     let mut rows := #[]
     for i in [0:c.entries.size] do
       let some v := c.view? s i | continue
+      if c.own[i]!.isSome then
+        let some d := c.ownIn? i v | io := io.push s!"no own data:{c.name i}:{v.label}"; continue
+        let names := (d.constNames ++ d.extraConstNames).qsort Name.quickLt |>.eraseReps
+        let consts := names.filterMap fun x => (d.constItem x).map fun h => (x, h, h)
+        unless consts.isEmpty do rows := rows.push (c.name i, Answer.allConstsItem consts)
+        continue
       let some (digestAt, exactAt) := c.digestsIn? i v | io := io.push s!"no digests:{c.name i}:{v.label}"; continue
       let (kernel, extra) := importedOwnProvides c.env (c.idx i)
       let names := (kernel ++ extra).qsort Name.quickLt |>.eraseReps
@@ -365,13 +424,20 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
   | .allResolved =>
     let mut rows := #[]
     for i in [0:c.entries.size] do
+      if let some d := c.ownIn? i (c.loaded i) then
+        let names := (d.constNames ++ d.extraConstNames).qsort Name.quickLt |>.eraseReps
+        unless names.isEmpty do
+          rows := rows.push (c.name i, Answer.allResolvedItem (names.map fun x => (x, d.kinds x)))
+        continue
       let (kernel, extra) := importedOwnProvides c.env (c.idx i)
       let names := (kernel ++ extra).qsort Name.quickLt |>.eraseReps
       unless names.isEmpty do
         rows := rows.push (c.name i, Answer.allResolvedItem (names.map fun x => (x, kindsIn kernel extra x)))
     return (Answer.ordered rows, #[])
   | .tables =>
-    (c.fold s fun i v => if v == .ir then none else (tableRecord? c.env (c.idx i)).bind tablesItem?, #[])
+    (c.fold s fun i v => if v == .ir then none
+      else if c.own[i]!.isSome then (c.ownIn? i v).bind (·.tablesItem)
+      else (tableRecord? c.env (c.idx i)).bind tablesItem?, #[])
   | .inits =>
     let mut rows := #[]
     for i in [0:c.entries.size] do
@@ -379,6 +445,8 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
     return (Answer.ordered rows, #[])
   | .extra =>
     let some i := c.env.header.moduleName2Idx[n]? | return (.absent, #[])
+    -- a toolchain module's record gives no `extra` item: the compile identity or `Answer.outside` binds it
+    if c.own[i]!.isSome then return (.absent, #[])
     if c.loaded i == .ir then return (.absent, #[s!"no moduleDigest:{n}:ir"])
     match importedModuleDigest? c.env (c.idx i) with
     | some d => return (Answer.first #[(n, d)], #[])
@@ -390,6 +458,9 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
       let mut ds := #[]
       for i in mods do
         let i := i.idx
+        if c.own[i]!.isSome then
+          if let some ex := (c.ownIn? i (c.loaded i)).bind (·.constItem x) then ds := ds.push (c.name i, ex)
+          continue
         let some (digestAt, exactAt) := c.digestsIn? i (c.loaded i) | io := io.push s!"no digests:{c.name i}"; continue
         if let some (_, ex) := constItem digestAt exactAt x then ds := ds.push (c.name i, ex)
       if ds.size ≥ 2 then dups := dups.push (x, ds)
@@ -505,7 +576,8 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let extraMods : Array Name := if snap.compilerCode || importedHint then env.header.moduleNamesRaw
     else ((getLocalExtraModUses env) ++ snap.extraModUses).map (·.module)
   for m in extraMods do
-    if env.header.moduleName2Idx.contains m then
+    -- a compiler module's every byte is in the compile identity (`compilerDigest`)
+    if env.header.moduleName2Idx.contains m && !(inputs.toolchainModules.contains m && isCompilerModule m) then
       asked := asked.ask { kind := .extra, names := #[m], selector := .loaded } 1
   for key in snap.specLookups do
     let d := specKeyDigest key
@@ -521,12 +593,22 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     byQuestion := byQuestion.alter q fun as? => some ((as?.getD #[]).push a)
   let questions := byQuestion.toArray.map (·.1) |>.qsort (Question.cmp · · == .lt)
   let moduleData := env.header.moduleDataSealed.get
-  let c : Closure := {
-    env, s, exts, inServer := inputs.serverImports
-    entries := env.header.modulesRaw.map fun m => {
-      module := m.module, importAll := m.importAll, isExported := m.isExported, isMeta := m.isMeta
-      irPhases := m.irPhases, hasData := m.hasData, hasIR := m.hasIR }
-    isModule := env.header.modulesRaw.mapIdx fun i _ => moduleData[i]?.any (·.isModule) }
+  let entries : Array ClosureEntry := env.header.modulesRaw.map fun m => {
+    module := m.module, importAll := m.importAll, isExported := m.isExported, isMeta := m.isMeta
+    irPhases := m.irPhases, hasData := m.hasData, hasIR := m.hasIR }
+  let isModule := env.header.modulesRaw.mapIdx fun i _ => moduleData[i]?.any (·.isModule)
+  -- the toolchain modules' loaded views, each read once and only when a question reaches it
+  let extOf (e : Name) := (exts.find? e).map (·.ext)
+  let scopeExts := (questions.filterMap fun q => if q.kind == .scope then q.names[0]? else none).qsort Name.quickLt
+    |>.eraseReps
+  let own : Array (Option (Thunk OwnLoaded)) := env.header.moduleNamesRaw.mapIdx fun i m =>
+    if !inputs.toolchainModules.contains m then none else
+      some <| Thunk.mk fun _ =>
+        let view := (Selector.view? .loaded isModule[i]! entries[i]!).getD .plain
+        let data := OwnData.ofModuleData m view moduleData[i]! extOf
+        { data, insts := Thunk.mk fun _ => data.instRows
+          scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {} }
+  let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own }
   let specs : Array (Nat × Array (Digest × Name)) :=
     if questions.any (·.kind == .spec) then
       (Array.range c.entries.size).filterMap fun i =>
@@ -535,11 +617,24 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     else #[]
   let mut io := asked.io
   if env.header.isModule then io := io.push "module views of the compile's own scope"
+  -- the toolchain modules outside the compiler's identity, whose exact bytes every answer then mixes (C1 R2)
+  let outsideMods := env.header.moduleNamesRaw.filter fun m => inputs.toolchainModules.contains m && !isCompilerModule m
+  let mut outside? : Option Digest := none
+  unless outsideMods.isEmpty do
+    match ← Toolchain.readManifest (← getBuildDir) with
+    | .ok m =>
+      let mut rows := #[]
+      for mod in outsideMods do
+        let parts := toolchainPartExts.filterMap fun ext => (m.exact? (toolchainPartPath mod ext)).map (ext, ·)
+        if parts.isEmpty then io := io.push s!"not in the toolchain manifest: {mod}"
+        else rows := rows.push (mod, parts)
+      outside? := Answer.outside rows
+    | .error e => io := io.push s!"no toolchain manifest: {e}"
   let mut table : Array (Question × Digest) := #[]
   for q in questions do
     let (d, qio) := c.answer q inputs.githash specs
     io := io ++ qio
-    table := table.push (q, d)
+    table := table.push (q, Answer.mixOutside d outside?)
   let ids : Std.HashMap Question Nat := questions.zipIdx.foldl (fun m (q, i) => m.insert q i) {}
   let mut byAttribution : Std.HashMap Attribution (Array Nat) := {}
   for (q, as) in byQuestion.toArray do
@@ -568,6 +663,56 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
 @[noinline] def writeTrace (env : Environment) (snap : ReadSnapshot) (cmds : Array CommandInfo) (inputs : TraceInputs)
     (path : System.FilePath) : IO Unit := do
   writeFileReplacing path (← traceOf env snap cmds inputs).encode
+
+/-- The `reconstructed` contribution record of toolchain module `module` from its source header (`source`, as Lean's
+parser gives it) and its parts `base.<ext>` (`toolchainPartExts`, those that exist, as an import reads them), with its
+output binding: the SHA-256 of each part it read. -/
+private def reconstructedOf (exts : NameMap ExtInfo) (module : Name) (source base : System.FilePath) :
+    IO Contrib := do
+  let input ← IO.FS.readFile source
+  let (stx, _, msgs) ← Parser.parseHeader (Parser.mkInputContext input source.toString)
+  if msgs.hasErrors then
+    throw <| IO.userError s!"{source}: the header does not parse: {← msgs.toList.mapM (·.toString)}"
+  let header : Elab.HeaderSyntax := stx
+  let part (ext : String) : System.FilePath := ⟨base.toString ++ "." ++ ext⟩
+  let parts ← readModuleDataPartsOfFile (part "olean")
+  let irParts ← if (← (part "ir.sig").pathExists) then readModuleDataParts #[part "ir.sig", part "ir"] else pure #[]
+  let ext? (e : Name) := (exts.find? e).map (·.ext)
+  let mut views : Array OwnData := #[]
+  let some (main, _) := parts[0]? | throw <| IO.userError s!"{part "olean"}: no module data"
+  if main.isModule then
+    let some (priv, _) := parts[2]? | throw <| IO.userError s!"{part "olean.private"}: no module data"
+    views := #[OwnData.ofModuleData module .exported main ext?, OwnData.ofModuleData module .private priv ext?]
+    if let some (ir, _) := irParts.back? then views := views.push (OwnData.ofModuleData module .ir ir ext?)
+  else
+    views := #[OwnData.ofModuleData module .plain main ext?]
+  let extNames := (parts ++ irParts).foldl (fun acc (d, _) => acc ++ d.entries.map (·.1)) #[]
+  let c := Contrib.ofOwnData module header.isModule (!stx.raw[1].isNone) header.imports views extNames
+  let mut outputs := #[]
+  for ext in toolchainPartExts do
+    if (← (part ext).pathExists) then outputs := outputs.push (ext, sha256 (← IO.FS.readBinFile (part ext)))
+  return c.rebind outputs
+
+/-- Writes the `reconstructed` contribution record (`BASE.qcontrib`) of each toolchain module `list` names, one line
+`MODULE<TAB>SOURCE<TAB>BASE` each, from its source header and its parts (C3 step 4: run by stage 1's `lean` over the
+stamped toolchain, as stage 0's `lean`, which compiles the core libraries, writes no record). The modules are read back
+in parallel. Returns the number of modules not read back, each printed with why. -/
+@[noinline] def writeReconstructed (list : System.FilePath) : IO Nat := do
+  let mut exts : NameMap ExtInfo := {}
+  for x in (← persistentEnvExtensionsRef.get) do exts := exts.insert x.name { ext := x }
+  let lines := ((← IO.FS.readFile list).splitOn "\n").filter (!·.isEmpty)
+  let tasks ← lines.toArray.mapM fun line => IO.asTask do
+    let [mod, source, base] := line.splitOn "\t"
+      | throw <| IO.userError s!"{list}: not MODULE<TAB>SOURCE<TAB>BASE: {line}"
+    let base : System.FilePath := base
+    let c ← reconstructedOf exts mod.toName source base
+    writeFileReplacing ⟨base.toString ++ ".qcontrib"⟩ c.encode
+  let mut failed := 0
+  for t in tasks do
+    if let .error e := t.get then
+      IO.eprintln s!"error: {e}"
+      failed := failed + 1
+  return failed
 
 private def preresolvedEnc (e : Enc) : Syntax.Preresolved → Enc
   | .namespace ns => e.u8 0 |>.name ns

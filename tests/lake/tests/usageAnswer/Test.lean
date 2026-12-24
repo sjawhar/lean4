@@ -33,16 +33,17 @@ def modRecord (m : Name) (imports : Array Import := #[]) : Contrib :=
 part. -/
 def viewsOf (c : Contrib) : Array View := if c.isModule then #[.exported, .private, .ir] else #[.plain]
 
-/-- The answer to `q` for a root that imports `imports`, over the records `recs`. -/
+/-- The answer to `q` for a root that imports `imports`, over the records `recs`; no module has artifacts, so each is a
+toolchain module, whose manifest lists the exact SHA-256 `exact?` of each file. -/
 def answerIn (recs : Array Contrib) (imports : Array Import) (q : Question) (githash := "g")
-    (rootIsModule := false) : IO Answer := do
+    (rootIsModule := false) (exact? : String → Option String := fun _ => none) : IO Answer := do
   let memo ← Memo.new
   let src : ContribSource := fun m => do
     let some c := recs.find? (·.module == m) | throw <| IO.userError s!"no record of {m}"
     let c := c.withViews (viewsOf c)
     return {contrib := c, sha256 := sha256Bytes c.encode, path := s!"{m}.qcontrib"}
   let closure ← Closure.ofSetup {name := `Root} src imports rootIsModule
-  let a ← Answerer.ofClosure closure githash memo
+  let a ← Answerer.ofClosure closure githash memo exact?
   a.answer q
 
 /-- The answer to `q` for a root that imports `roots` (with `importAll` where `all`), over the records `recs`. -/
@@ -299,6 +300,18 @@ def main : IO UInt32 := do
   let qt : Question := {kind := .toolchainInfo}
   let t0 ← answerOf #[a] #[`A] qt (githash := "0123")
   let t1 ← answerOf #[a] #[`A] qt (githash := "4567")
+  -- C1 R2: a toolchain module outside the compiler's identity mixes the exact SHA-256 of its parts into every answer
+  let manifest (m : Name) (h : String) : String → Option String := fun p =>
+    if p == toolchainPartPath m "olean" then some h else none
+  let qtab := ask {kind := .tables}
+  let withLake (h : String) : IO Digest := return (← answerIn #[a, record `Lake.M] #[{module := `A},
+    {module := `Lake.M}] qtab (exact? := manifest `Lake.M h)).digest
+  check failures ((← withLake "00") != (← withLake "11"))
+    "outside: another exact SHA-256 of a Lake module's part changes the answer, absent included"
+  let initOnly (h : String) : IO Digest := return (← answerIn #[a, record `Init.M] #[{module := `A},
+    {module := `Init.M}] qtab (exact? := manifest `Init.M h)).digest
+  check failures ((← initOnly "00") == (← initOnly "11") && (← initOnly "00") == Digest.absent)
+    "outside: another exact SHA-256 of an Init module's part leaves the answer (compilerDigest binds it)"
   check failures (t0.digest != t1.digest) "toolchainInfo: the githash"
   -- `module` answers the whole `EffectiveImport` (C1 row 19): a modifier change of the module changes it
   let qmL : Question := {kind := .module, names := #[`L]}

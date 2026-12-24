@@ -18,6 +18,7 @@ import Std.Async.Process
 import Lean.Util.ReadRecord
 import Lean.Util.ToolchainDigest
 import Lean.Util.RuntimeDigest
+import Lean.Util.ModuleUsage.Writer
 
 /-  Lean companion to  `shell.cpp` -/
 
@@ -158,6 +159,8 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "                         .qcontrib record) to file"
   out.putStrLn    "      --qtimes=file      with -o, write each command's elaboration time (JSON lines) to file"
   out.putStrLn    "      --qtrace-identity=hex  the compile identity (64 hex digits) the .qtrace record names"
+  out.putStrLn    "      --qcontrib-readback=list  for each line MODULE<TAB>SOURCE<TAB>BASE of list, read the toolchain"
+  out.putStrLn    "                         module's parts BASE.olean... back into its .qcontrib record BASE.qcontrib"
   out.putStrLn    "      --reads=file       write the paths the compile read through Lean's file functions to file"
   out.putStrLn    "      --reads-handed     with --reads and --setup, on a build service: leave out the header's loads"
   out.putStrLn    "                         of the setup's import artifacts, which the action's input digests hold"
@@ -259,6 +262,7 @@ structure ShellOptions where
   qcontribFileName? : Option System.FilePath := none
   qtimesFileName? : Option System.FilePath := none
   qtraceIdentity? : Option ByteArray := none
+  qcontribReadback? : Option System.FilePath := none
   readsFileName? : Option System.FilePath := none
   readsHanded : Bool := false
   ileanFileName? : Option System.FilePath := none
@@ -408,6 +412,8 @@ def ShellOptions.process (opts : ShellOptions)
     let some identity := hexBytes? arg 32
       | do eprint "error: --qtrace-identity takes 64 lowercase hex digits\n"; throw 1
     return {opts with qtraceIdentity? := some identity}
+  | '5' => -- `--qcontrib-readback=list`
+    return {opts with qcontribReadback? := ← checkOptArg "qcontrib-readback" optArg?}
   | 'K' => -- `--reads=file`
     return {opts with readsFileName? := ← checkOptArg "K" optArg?}
   | 'X' => -- `--reads-handed`
@@ -571,6 +577,8 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     return ← Server.Watchdog.watchdogMain opts.forwardedArgs.toList
   | .worker =>
     return ← Server.FileWorker.workerMain opts.leanOpts
+  if let some list := opts.qcontribReadback? then
+    return if (← ModuleUsage.writeReconstructed list) == 0 then 0 else 1
   if opts.usekeyFileName?.isSome && (opts.oleanFileName?.isNone || opts.usageFileName?.isNone) then
     IO.eprintln "error: --usekey requires -o and --usage"
     return 1

@@ -360,6 +360,19 @@ private def outputBinding (isModule : Bool) (olean : System.FilePath) (writeIR :
       parts := parts ++ #[("ir.sig", olean.withExtension "ir.sig"), ("ir", olean.withExtension "ir")]
   parts.mapM fun (p, f) => return (p, ModuleUsage.sha256 (← IO.FS.readBinFile f))
 
+/-- The closure modules of `env` that the toolchain provides, whose usage items are their own data (`OwnData`): those
+the setup gives no artifacts of, as Lake decides (it passes the artifacts of every workspace module); without a setup,
+those whose `.olean` the search path finds in the toolchain's `lib/lean`. -/
+private def toolchainModulesOf (env : Environment) (setup? : Option ModuleSetup) : IO NameSet := do
+  let mods := env.header.moduleNames
+  match setup? with
+  | some s => return mods.foldl (fun acc m => if s.importArts.contains m then acc else acc.insert m) {}
+  | none =>
+    let libDir := (← getLibDir (← getBuildDir)).toString
+    mods.foldlM (init := {}) fun acc m => do
+      let olean := (← findOLean m).toString
+      return if olean.startsWith (libDir ++ System.FilePath.pathSeparator.toString) then acc.insert m else acc
+
 /-- Writes the `.qtimes` record (C2) to `path`: per command, as JSON lines, the thread CPU nanoseconds and heartbeats
 its threads spent while it was theirs (`usageCommandTimes`), and the same for the compile's work outside its commands. -/
 private def writeCommandTimes (path : System.FilePath) : IO Unit := do
@@ -606,7 +619,8 @@ def runFrontend
           identity, githash := Lean.githash, runtimeDigest? := ← ModuleUsage.runtimeDigest?, runtimeSweepOk
           incrLoaded := incrLoadFileName?.isSome
           serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
-          cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames } path
+          cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames
+          toolchainModules := ← toolchainModulesOf env setup? } path
       if let (some path, some c) := (qcontribFileName?, contrib?) then
         let outputs ← outputBinding env.header.isModule oleanFileName writeIR
         IO.FS.writeBinFile path { c.rebind outputs with sealedRead := !sealedReaders.isEmpty, sealedReaders }.encode

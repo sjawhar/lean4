@@ -315,7 +315,36 @@ digests and whether the declaration is `meta`. -/
 def initsItem (inits : Array (Name × Name × Digest × Digest × Bool)) : Digest :=
   tagged "inits" (·.varray inits fun e (n, f, dn, df, m) => e.name n |>.name f |>.digest dn |>.digest df |>.bool m)
 
+/-- The digest of the toolchain modules outside the compiler's identity that a closure holds (C1 R2): each such module
+(`isCompilerModule` false), in the importer's import order, with the exact SHA-256 (64 hex digits) the toolchain's
+manifest lists for each of its parts (`toolchainPartExts`, those the manifest lists); `none` when it holds none. -/
+def outside (modules : Array (Name × Array (String × String))) : Option Digest :=
+  if modules.isEmpty then none else
+    some <| tagged "outside" (·.varray modules fun e (m, parts) => e.name m |>.varray parts fun e (p, h) => e.str p |>.str h)
+
+/-- An answer with a closure's `outside` digest mixed in. Every answer of a compile whose closure holds a toolchain module
+outside the compiler's identity takes it, the absent answer included, so that any change to one such module changes
+every answer. -/
+def mixOutside (d : Digest) : Option Digest → Digest
+  | none => d
+  | some o => tagged "mixOutside" (·.digest d |>.digest o)
+
 end Answer
+
+/-- Whether `mod` is one of the compiler's modules, which `compilerDigest` (in the compile identity) binds byte for
+byte (C3's identity projection): `Init`, `Std`, `Lean` and their submodules. Every other toolchain module (`Lake`,
+`LeanChecker`, `LeanExport`, `LeanIR`, `Leanc`) is bound through `Answer.outside`. -/
+def isCompilerModule (mod : Name) : Bool :=
+  let root := mod.getRoot
+  root == `Init || root == `Std || root == `Lean
+
+/-- The parts of a module that an import loads (`ImportArtifacts`), by the extension of their files. -/
+def toolchainPartExts : Array String := #["olean", "olean.server", "olean.private", "ir.sig", "ir"]
+
+/-- The path of part `ext` of toolchain module `mod` under the toolchain's root, `/`-separated, as its manifest names
+it. -/
+def toolchainPartPath (mod : Name) (ext : String) : String :=
+  "/".intercalate ("lib" :: "lean" :: mod.components.map (·.toString (escape := false))) ++ "." ++ ext
 
 /-- Whether questions of this kind are answered from the items the closure modules contribute (`Question.combine`),
 rather than from the closure itself (`Question.closureAnswer`). -/

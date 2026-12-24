@@ -48,7 +48,8 @@ public def SelfCheck.run (spec : CompileSpec) (store : Store) (trace : Trace) : 
     | .ok c => pure c
     | .error e => return .error ((← failure.get).getD {rule := .binding, detail := toString e})
   if let .error r ← (checkClosure spec store closure).run then return .error r
-  let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo
+  let exact? := ((← store.memo.toolchainExact spec.toolchainRoot).toOption).getD fun _ => none
+  let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo exact?
   return .ok (← SelfCheck.compare trace answerer)
 
 /-- The decision record of a self-check that found a difference: rule `selfCheckMiss`, its first question with the
