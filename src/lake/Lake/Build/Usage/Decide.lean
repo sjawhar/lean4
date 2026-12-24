@@ -179,8 +179,7 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) : Dec
       let some recorded := spec.contribDigests.find? cm.name
         | refuse {rule := .binding, provider? := cm.name, detail := s!"no producer recorded {cm.name}'s record"}
       unless recorded == cm.loaded.sha256 do
-        refuse {rule := .binding, provider? := cm.name,
-          detail := s!"{cm.loaded.path} is not the record its producer wrote"}
+        refuse {rule := .binding, provider? := cm.name, detail := s!"{cm.loaded.path} is not what its producer wrote"}
       for (part, path) in importParts arts do
         let sha256 ← store.memo.sha256File path
         unless boundOutput? contrib part == some sha256.hex do
@@ -190,12 +189,10 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) : Dec
         | .ok exact? => pure exact?
         | .error e => refuse {rule := .binding, provider? := cm.name, detail := e}
       unless exact? (toolchainRel cm.name "qcontrib") == some cm.loaded.sha256.hex do
-        refuse {rule := .binding, provider? := cm.name,
-          detail := s!"{cm.loaded.path} is not the record the toolchain's manifest lists"}
+        refuse {rule := .binding, provider? := cm.name, detail := s!"{cm.loaded.path} is not the manifest's record"}
       for (part, d) in contrib.outputs do
         unless exact? (toolchainRel cm.name part) == some (hexOfBytes d) do
-          refuse {rule := .binding, provider? := cm.name,
-            detail := s!"{cm.name}'s {part} is not the one the toolchain's manifest lists"}
+          refuse {rule := .binding, provider? := cm.name, detail := s!"{cm.name}'s {part} is not the manifest's"}
   for cm in c.modules do
     if cm.loaded.contrib.sealedRead then
       refuse {rule := .sealedClosure, provider? := cm.name, detail := s!"{cm.name}'s compile read past the seal"}
@@ -208,8 +205,7 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) : Dec
       if i.importAll then
         if let some target := c.find? i.module then
           if target.loaded.contrib.sealedInternals then
-            refuse {rule := .sealBreach, provider? := importer,
-              detail := s!"{importer} opens the sealed internal {i.module} with `import all`"}
+            refuse {rule := .sealBreach, provider? := importer, detail := s!"{importer} opens {i.module} with `import all`"}
 
 /-- Where `decide` reads each closure module's record: the `.qcontrib` that `importArts` names, else the toolchain's. -/
 public def contribSource (spec : CompileSpec) (store : Store) (failure : IO.Ref (Option Reason)) : ContribSource :=
@@ -266,8 +262,8 @@ def observe (c : Candidate) : IO IoResult := do
 /-- The record of a decision. -/
 def recordOf (spec : CompileSpec) (identity? : Option Sha256) (v : Verdict) (candidates questions answerNs
     generation : Nat) : DecisionRecord :=
-  let base : DecisionRecord := {module := spec.module, identity := identity?, verdict := "keep", candidates,
-    questions, answerNs, generation}
+  let base : DecisionRecord := {
+    module := spec.module, identity := identity?, verdict := "keep", candidates, questions, answerNs, generation }
   match v with
   | .keep name => {base with entry := some name}
   | .compile r => {base with

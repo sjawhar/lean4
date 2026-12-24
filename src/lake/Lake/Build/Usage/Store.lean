@@ -59,7 +59,7 @@ public def Control.fromJson? (j : Json) : Except String Control := do
   }
 
 /-- A file's SHA-256, kept while the file's stamp is the one it was hashed under. -/
-structure FileDigest where
+public structure FileDigest where
   stamp : FileStamp
   sha256 : Sha256
 
@@ -84,8 +84,9 @@ public structure Memo where
   toolchain : IO.Ref (Option (String × (String → Option String)))
 
 public def Memo.new : BaseIO Memo := do
-  return {files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {},
-    toolchain := ← IO.mkRef none}
+  return {
+    files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
+    toolchain := ← IO.mkRef none }
 
 /-- The SHA-256 of the file at `path`, hashed once per build unless its stamp changes. -/
 public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do

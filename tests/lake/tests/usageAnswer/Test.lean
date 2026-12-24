@@ -181,9 +181,9 @@ def main : IO UInt32 := do
   let t1 ← answerOf #[a] #[`A] qt (githash := "4567")
   check failures (t0.digest != t1.digest) "toolchainInfo: the githash"
   -- a `module` file's rows at the level the root loads it
-  let lvl := {record `L with isModule := true,
-    consts := #[{level := .exported, name := `X, kinds := 1, semantic := dig 0},
-      {level := .private, name := `X, kinds := 1, semantic := dig 1}]}
+  let rows : Array ConstRow := #[{level := .exported, name := `X, kinds := 1, semantic := dig 0},
+    {level := .private, name := `X, kinds := 1, semantic := dig 1}]
+  let lvl := {record `L with isModule := true, consts := rows}
   let qx : Question := {kind := .const, names := #[`X], field := .semantic}
   let exported ← answerOf #[lvl] #[`L] qx (rootIsModule := true)
   let priv ← answerOf #[lvl] #[`L] qx (rootIsModule := true) (all := #[`L])

@@ -55,8 +55,9 @@ public def SelfCheck.run (spec : CompileSpec) (store : Store) (trace : Trace) : 
 recorded (`old`) and the computed (`new`) answer; `none` if it found none. -/
 public def SelfCheck.record? (s : SelfCheck) (spec : CompileSpec) : Option DecisionRecord := do
   let (q, recorded, computed) ← s.misses[0]?
-  return {module := s.module, identity := some (compileIdentity spec), verdict := "compile",
-    rule := some Rule.selfCheckMiss.toString, question := some q.render, old := some recorded.text,
-    new := some computed.text, provider := computed.provider?, questions := s.checked}
+  return {
+    module := s.module, identity := some (compileIdentity spec), verdict := "compile"
+    rule := some Rule.selfCheckMiss.toString, question := some q.render, old := some recorded.text
+    new := some computed.text, provider := computed.provider?, questions := s.checked }
 
 end Lake.Usage

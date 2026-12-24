@@ -134,8 +134,8 @@ public partial def Closure.ofSetup (setup : ModuleSetup) (contrib : ContribSourc
         continue
       let arts? := setup.importArts.find? i.module
       let loaded ← contrib i.module
-      let v : Visit := {importAll, isExported, hasData := needsData, needsIRTrans, irPhases, irLoaded := needsIR,
-        loaded, arts?}
+      let v : Visit := {
+        importAll, isExported, hasData := needsData, needsIRTrans, irPhases, irLoaded := needsIR, loaded, arts? }
       goRec v
       modify fun s => {s with visits := s.visits.insert i.module v, order := s.order.push i.module}
   let ((), s) ← (go imports true isModule true false).run {}
