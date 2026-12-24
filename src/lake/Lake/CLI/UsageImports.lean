@@ -3367,7 +3367,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
       let cut := if built && ks.contains "missing" then
           let ups := importersUp importers d
           candidates.filter fun r =>
-            ((removedOf[r]?).getD #[]).any fun y => y == d || (ups.contains y && unbuilt.contains y)
+            ((removedOf[r]?).getD #[]).any fun y => y == d || (ups.contains y && (unbuilt.contains y || true))
         else #[]
       if !cut.isEmpty then (d, ks, cut)
       else if !graph.contains d then (d, ks, #[])
