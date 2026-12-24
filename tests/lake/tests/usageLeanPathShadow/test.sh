@@ -27,14 +27,14 @@ PRELUDE=$TC/lib/lean/Init/Prelude
 test_exp -f "$PRELUDE.olean"
 
 mkdir -p "$W/dep/D" "$W/dep2/E" "$W/ws/T"
-printf 'name = "dep"\n[[lean_lib]]\nname = "D"\n' > "$W/dep/lakefile.toml"
+printf 'name = "dep"\n[[lean_lib]]\nname = "D"\nglobs = ["D.+"]\n' > "$W/dep/lakefile.toml"
 printf 'def D.d : Nat := 1\n' > "$W/dep/D/X.lean"
-printf 'name = "dep2"\n[[lean_lib]]\nname = "E"\n' > "$W/dep2/lakefile.toml"
+printf 'name = "dep2"\n[[lean_lib]]\nname = "E"\nglobs = ["E.+"]\n' > "$W/dep2/lakefile.toml"
 printf 'def E.e : Nat := 1\n' > "$W/dep2/E/Y.lean"
 ws_lakefile() {  # ws_lakefile DEP...: the workspace requiring DEP... in that order
   { printf 'name = "ws"\ndefaultTargets = ["T"]\n'
     for d in "$@"; do printf '[[require]]\nname = "%s"\npath = "../%s"\n' "$d" "$d"; done
-    printf '[[lean_lib]]\nname = "T"\n'; } > "$W/ws/lakefile.toml"
+    printf '[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n'; } > "$W/ws/lakefile.toml"
 }
 ws_lakefile dep
 printf 'def T.k : Nat := 2 + 3\ntheorem T.kk : T.k = 5 := rfl\n#eval T.k\n' > "$W/ws/T/K.lean"
