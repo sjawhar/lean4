@@ -1302,17 +1302,22 @@ ke_getstate_check() { uf_expect T.Imp notkeep; uf_expect T compile sealed-closur
 
 # (b) Throwing-callback control: `Thr` registers `thrExt` the ordinary way (`registerPersistentEnvExtension`, its own
 # import callback, which throws on an entry of value 13); `Add2` joins with such an entry. The callback's import-time
-# read of the entries makes every importer depend on them: `Imp`, which also imports `Thr`, compiles. The keyed twin
-# is `ke_join_twin`, which keeps.
+# read of the entries makes every importer depend on them: `Imp`, which also imports `Thr`, is compiled again (and its
+# import fails, as a clean build's does), never kept. The keyed twin is `ke_join_twin`, which keeps.
 ke_throw_files() {
   ke_files "$@"
   uf_w T/Thr.lean 'import Lean' \
     'initialize thrExt : Lean.PersistentEnvExtension Nat Nat (Array Nat) ←' \
-    '  Lean.registerPersistentEnvExtension { mkInitial := pure #[], addEntryFn := fun s n => s.push n,' \
-    '    exportEntriesFnEx := fun _ s => .uniform s,' \
-    '    addImportedFn := fun ass => do' \
-    '      for as in ass do for a in as do if a == 13 then throw (IO.userError "marker entry")' \
-    '      return #[] }'
+    '  Lean.registerPersistentEnvExtension {' \
+    '    mkInitial := pure #[]' \
+    '    addEntryFn := fun s n => s.push n' \
+    '    exportEntriesFnEx := fun _ s => .uniform s' \
+    '    addImportedFn := fun mods => do' \
+    '      for es in mods do' \
+    '        for n in es do' \
+    '          if n == 13 then throw (IO.userError "marker entry")' \
+    '      return #[]' \
+    '  }'
   { echo 'import T.Thr'; echo 'import T.Mid'; tail -n +2 T/Imp.lean; } > T/Imp.lean.new && mv T/Imp.lean.new T/Imp.lean
 }
 ke_throw_s0() { ke_throw_files; }
@@ -1322,14 +1327,18 @@ ke_throw_s1() {
 }
 ke_throw_check() { uf_expect T.Imp notkeep; }
 ke_throw_obs=T.Imp
+# the marker entry makes `Thr`'s import callback throw in `Imp`'s import, as in the clean build
+ke_throw_buildfails=1
 
-# (c) The key function only: `Reg`'s key function changes so that `Add1`'s unchanged raw entry `(j, 1)` moves from `j`
-# to `k`. `Add1` compiles (its compile ran the key function), its new record files the entry under `k`, and `Imp`
-# (reading `k`) compiles on `entry eciLike k`. `ImpM`, which reads the unrelated key `m`, is kept.
+# (c) The key function only: `Reg`'s key function `eciKey` changes so that `Add1`'s unchanged raw entry `(j, 1)` moves
+# from `j` to `k`. `Add1` compiles (its compile ran the key function), its new record files the entry under `k`, and
+# `Impk` (reading `k`) compiles on `entry eciLike k`. `Impm`, which reads the unrelated key `m`, is kept: a reader runs
+# no key function, so it asks nothing of `eciKey`.
 ke_key_files() {
   uf_lib
   uf_w T/Reg.lean 'import Lean' \
-    "initialize eciLike : Lean.KeyedEntriesExtension (Lean.Name × Nat) ← Lean.registerKeyedEntriesExtension $1" \
+    "def eciKey (p : Lean.Name × Nat) : Lean.Name := $1" \
+    'initialize eciLike : Lean.KeyedEntriesExtension (Lean.Name × Nat) ← Lean.registerKeyedEntriesExtension eciKey' \
     'def addEci (k : Lean.Name) (v : Nat) : Lean.Elab.Command.CommandElabM Unit :=' \
     '  Lean.modifyEnv fun env => eciLike.add env (k, v)'
   uf_w T/Add1.lean 'import T.Reg' 'run_cmd addEci `j 1'
@@ -1341,8 +1350,8 @@ ke_key_files() {
   done
   uf_w T.lean 'import T.Impk' 'import T.Impm'
 }
-ke_key_s0() { ke_key_files '(·.1)'; }
-ke_key_s1() { ke_key_files '(fun p => if p.2 == 1 then `k else p.1)'; }
+ke_key_s0() { ke_key_files 'p.1'; }
+ke_key_s1() { ke_key_files 'if p.2 == 1 then `k else p.1'; }
 ke_key_check() {
   uf_expect T.Add1 compile
   uf_expect T.Impk compile question '^entry [^ ]*eciLike k( |$)'
@@ -1352,17 +1361,18 @@ ke_key_obs=T.Impk
 
 # (d) Contributors an ordinary scan of the direct imports misses. `ke_allimp`: `Add2` is reached only through `Mid`'s
 # `import all` (module files); it gains an entry under `k`: `Imp` compiles on `entry eciLike k`. `ke_irimp`: `Add2` is
-# loaded without its data (`Imp` `meta import`s `K`, which imports `Add2` without `public`); it gains an entry under
-# `k`: whatever `Imp` then sees of `Add2`, its outputs must equal a clean build's, which the harness compares.
+# loaded without its data (`Imp` `meta import`s `Mid`, which imports `Add2` without `public`); it gains an entry under
+# `k`: whatever `Imp` then sees of `Add2`, its outputs must equal a clean build's, which the harness compares. Each
+# module that runs `Reg`'s code at compile time (`run_cmd`, `#eval`) `meta import`s it.
 ke_mod_files() {
   uf_lib
   vw_w Reg 'public import Lean' \
     'public initialize eciLike : Lean.KeyedEntriesExtension (Lean.Name × Nat) ← Lean.registerKeyedEntriesExtension (·.1)' \
     'public def addEci (k : Lean.Name) (v : Nat) : Lean.Elab.Command.CommandElabM Unit :=' \
     '  Lean.modifyEnv fun env => eciLike.add env (k, v)'
-  vw_w Add2 'import T.Reg' "$1"
+  vw_w Add2 'public meta import T.Reg' "$1"
   vw_w Mid "$2" 'public def mid0 : Nat := 0'
-  vw_w Imp "$3" 'import T.Reg' 'import Lean' \
+  vw_w Imp "$3" 'public meta import T.Reg' 'import Lean' \
     '#eval show Lean.CoreM Unit from do' \
     '  Lean.logInfo m!"k: {(eciLike.findEntries (← Lean.getEnv) `k).map fun (m, (_, v)) => (m, v)}"'
   { echo module; echo 'import T.Imp'; } > T.lean
