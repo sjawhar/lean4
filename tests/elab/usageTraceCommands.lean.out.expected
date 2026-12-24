@@ -7,7 +7,7 @@ command 0: open Lean Elab Command
   modEntries _private.Lean.Compiler.ModPkgExt.0.Lean.modPkgExt A @ir
 command 1: def b1 : Nat := A.one
   const A.four exact
-  const A.one._unsafe_rec sig
+  const A.one._unsafe_rec exact
   const A.one exact
   const A.one sig
   const A.one exact @provider
@@ -21,7 +21,7 @@ command 1: def b1 : Nat := A.one
   entry Lean.Elab.Term.elabAsElim A.one
 command 2: def b2 : Nat := A.two
   const A.four exact
-  const A.two._unsafe_rec sig
+  const A.two._unsafe_rec exact
   const A.two exact
   const A.two sig
   const A.two exact @provider
@@ -90,13 +90,12 @@ command 8:
 unattributed questions: 0
 D command 0: public def d1 (_ : Fin C.pub) : Nat := 0
   const C.pub sig @publicConst
-  const C.pub exact
   const C.pub sig
 D command 1: def d2 : Nat := C.hid
   const C.hid exact
   const C.hid sig
   const C.hid exact @provider
-  const C.hid._unsafe_rec sig
+  const C.hid._unsafe_rec exact
 D command 2: 
 C.hid (a private body's lookup) through publicConst: false; C.pub (a public signature's lookup) through publicConst: true
 a constant a later command realizes has no local answer for an earlier command: true
