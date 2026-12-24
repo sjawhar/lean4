@@ -90,8 +90,18 @@ globs = ["Nat0", "Nat0.Tac"]
 
 	launches := r25WatchNativeLinkInputs(t, c, nativeRouteShared)
 	clientLog := t.TempDir()
-	nativeRouteOK(t, c, root, cc, true, append(slices.Clone(bucket.settings),
+	out, err := nativeRouteRun(t, c, root, cc, true, "fail", append(slices.Clone(bucket.settings),
 		"LAKE_REMOTE_EXEC_LAZY=1", "LAKE_REMOTE_EXEC_RECLIENT_LOG_DIR="+clientLog), "build", "Nat0:shared")
+	if err != nil {
+		fresh := nativeRouteAction(t, calls(), held.wire)
+		key := fresh.output(t, held.wire)
+		integrityAbsent(t, heldFile)
+		if c.fake.CAS.BlobReads(key) == 0 && len(launches()) == 0 &&
+			strings.Contains(out, heldFile) && strings.Contains(strings.ToLower(out), "no such file") {
+			t.Fatalf("mixed native link tried to stage service-held object by checkout path %s (verified worker digest %s):\n%s", heldFile, key, out)
+		}
+		t.Fatalf("mixed native link failed outside held-input staging: %v\n%s", err, out)
+	}
 	got := calls()
 	var native []nativeRouteCall
 	for _, call := range got {
@@ -231,6 +241,7 @@ func TestR25NativeObjectReplayRejectsChangedDigest(t *testing.T) {
 			if blob, ok := c.fake.CAS.Get(replayedKey); !ok || replayedKey == key || digest.NewFromBlob(blob) != replayedKey {
 				t.Fatalf("fault did not return different, content-addressed object bytes: original=%s replay=%s", key, replayedKey)
 			}
+			t.Logf("planted native replay: original=%s replayed=%s consumer_virtual_input=%s", key, replayedKey, wantInput)
 			if err == nil || !strings.Contains(out, "replayed output "+replayedKey.String()+" does not match recorded output "+key.String()) {
 				t.Errorf("Lake did not refuse the changed replay at the digest check: %v\n%s", err, out)
 			}
