@@ -3586,6 +3586,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
                   unless inv.contains r do inv := inv.push r
               else unless replState.contains r do
                 replState := replState.insert r ("invalid", reason)
+                plainState := markAll plainState #[r] "invalid" reason
                 unless inv.contains r do inv := inv.push r
           -- The verified proposals among them: plain removals verified so far, and replacements in their phase
           let plainAccNow := if kind == "removals" then accepted else plainAccepted
