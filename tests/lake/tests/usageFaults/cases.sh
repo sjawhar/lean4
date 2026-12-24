@@ -6,7 +6,8 @@
 # decision records and compares the final tree with a clean build. A case names its states `CASE_s0`, `CASE_s1` (and
 # `CASE_s2` for a third build), its expectations `CASE_check`, its observed modules `CASE_obs` (each must build other
 # parts or messages after the change than before it, so that the clean comparison can see a wrong keep of it) and, with
-# `CASE_buildfails=1`, a final build that must fail as the clean build does.
+# `CASE_buildfails=1`, a final build that must fail as the clean build does; with `CASE_s0fails=1`, state 0's build must
+# fail too.
 
 # Cases whose keep needs index precision (simp, simprocs, grind and instance trees are read as `whole` until S5a): in S1
 # each requires the compile on the `whole` question, and S5a turns each back into a required keep.
