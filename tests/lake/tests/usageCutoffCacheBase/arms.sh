@@ -3,19 +3,19 @@
 # fresh tree of the same sources whose base is restored wholly from a cache: through `service`, the build service's
 # action cache (the fake service of the remoteExec tests); through `cache`, Lake's own artifact cache
 # (`LAKE_ARTIFACT_CACHE`, `LAKE_RESTORE_ARTIFACTS`), as a pod restores. Each arm then takes the same five edits. After
-# each, arm A keeps exactly the modules arm B keeps and compiles the rest: the two builds log the same usage-cutoff
-# decisions, with the same reasons, and the same jobs, and leave the same outputs. Each arm has its own copy of the
-# cache as it stood after arm B's base, so neither arm's edits reach the other's cache.
+# each, arm A keeps exactly the modules arm B keeps and compiles the rest: the two builds make the same decisions, with
+# the same rules and questions, and the same jobs, and leave the same outputs. Each arm has its own copy of the cache as
+# it stood after arm B's base, so neither arm's edits reach the other's cache; through `service`, each arm has a usage
+# store of its own, which arm A's base fills only from the service's answers.
 source ../common.sh
 source ../remoteExec/usage-cutoff.sh
 ROUTE=$1
 R="$W/$ROUTE"
 mkdir -p "$R"
-export LAKE_USAGE_CUTOFF=1 LAKE_USAGE_CUTOFF_TRACE=1
 
 # T.A, a plain file, holds `a`, which T.B reads, and `a2`, which T.U reads alone; T.C reads `b`, and `a` only through
 # it. T.X, a module-system file, holds `x`, which T.Y (a module-system file) and T.P (a plain file) read. A plain file
-# loads the IR of the module-system files it imports, so its key pins their `.ir.sig` and `.ir` (`UsageSidecar.pins`).
+# loads the IR of the module-system files it imports.
 make_tree() {
   make_pkg "$1"
   printf '/-! The edited plain file. -/\ndef a : Nat := 1\ndef a2 : Nat := 2\n' > "$1/T/A.lean"
@@ -52,20 +52,24 @@ arm_build() {
   fi
 }
 
-# summary LABEL ARM: the build's usage-cutoff decisions with their reasons, its jobs of the fixture's modules, the
+# summary LABEL ARM: the build's decisions with their rules and questions, its jobs of the fixture's modules, the
 # service's result for each module (through `service`), and the hash of each output of the fixture's modules
 summary() {
   local results=/dev/null
   if [ "$ROUTE" = service ]; then results="$W/$1.jsonl"; fi
-  "$PYTHON" - "$W/$1.out" "$results" "$R/$2" <<'PY'
+  "$PYTHON" - "$W/$1.out" "$results" "$R/$2" "$(decisions "$1")" <<'PY'
 import hashlib, json, pathlib, re, sys
-out, results, tree = sys.argv[1:]
+out, results, tree, decisions = sys.argv[1:]
 rows = []
+for line in pathlib.Path(decisions).read_text().splitlines():
+    d = json.loads(line)
+    if d.get('record') == 'decision' and d['module'].startswith('T.'):
+        if d['verdict'] == 'keep':
+            rows.append(f"decision {d['module']}: keep")
+        else:
+            rows.append(f"decision {d['module']}: compile {d['rule']} {d.get('question')}")
 for line in pathlib.Path(out).read_text().splitlines():
     line = line.replace(tree, 'TREE')
-    m = re.search(r'usage cutoff: decision (T\.\w+): (upToDate|compile: .*)$', line)
-    if m:
-        rows.append(f'decision {m.group(1)}: {m.group(2)}')
     m = re.search(r'\[\d+/\d+\] (\S+) (T\.\w+)(?: \([0-9.]+m?s\))?$', line)
     if m:
         # An up-to-date trace that a cache restore wrote is synthetic with an empty log, and its replay is captioned
@@ -84,15 +88,25 @@ print('\n'.join(sorted(rows)))
 PY
 }
 
-# records ARM: for each module, whether its usage pack holds a usage record and a key (diagnostics only)
-records() {
-  local mod stem
+# entries ARM: for each module, whether the arm's usage store holds an entry of it (diagnostics only)
+entries() {
+  local mod store
+  if [ "$ROUTE" = service ]; then store="$R/lake-cache-$1/usage/v1"; else store="$R/cache-$1/usage/v1"; fi
   for mod in A B C U X Y P; do
-    stem="$R/$1/$OUT/$mod"
-    printf 'records T.%s: usage %s, key %s\n' "$mod" \
-      "$(usepack_has "$stem.usepack" u && echo yes || echo no)" \
-      "$(usepack_has "$stem.usepack" k && echo yes || echo no)"
+    printf 'entries T.%s: %s\n' "$mod" "$(usage_entries "$store" T.$mod | tr '\n' ' ')"
   done
+}
+
+# same_parts TREE1 TREE2 MOD: the trees hold the same output files of module MOD (`T/MOD`), with the same bytes
+same_parts() {
+  local f n=0
+  for f in lib/lean/T/$3.olean lib/lean/T/$3.ilean lib/lean/T/$3.ir lib/lean/T/$3.ir.sig ir/T/$3.c; do
+    if [ -e "$1/.lake/build/$f" ] || [ -e "$2/.lake/build/$f" ]; then
+      test_cmd cmp "$1/.lake/build/$f" "$2/.lake/build/$f"
+      n=$((n + 1))
+    fi
+  done
+  test_exp $n -ge 2
 }
 
 make_tree "$R/b"
@@ -116,7 +130,7 @@ else
   no_match_text "Built T." "$W/$ROUTE-a-base.out"
 fi
 test_cmd_eq "$(grep '^output ' "$R/b-base.sum")" grep '^output ' "$R/a-base.sum"
-records a
+entries a
 
 for n in 1 2 3 4 5; do
   edit "$n" "$R/b"
@@ -129,21 +143,31 @@ for n in 1 2 3 4 5; do
   cat "$R/b-e$n.sum"
   # Arm A keeps exactly what arm B keeps, for the same reasons, and compiles the rest to the same outputs
   test_cmd_eq "$(cat "$R/b-e$n.sum")" cat "$R/a-e$n.sum"
+  if [ $n = 4 ]; then
+    # T.P is kept after a change to T.X's IR that T.P does not read: its kept outputs are a clean build's, in a fresh
+    # tree with the same sources and a usage store of its own, built locally
+    make_tree "$R/fresh-e4"
+    cp "$R/b/T/"*.lean "$R/fresh-e4/T/"
+    LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR="$R/fresh-e4-cache" build_at "$ROUTE-fresh-e4" "$R/fresh-e4" "${targets[@]}"
+    match_text "Built T.P" "$W/$ROUTE-fresh-e4.out"
+    same_parts "$R/b" "$R/fresh-e4" P
+    same_parts "$R/a" "$R/fresh-e4" P
+  fi
 done
 
-# What the edits decide, the same in both arms: the edit nobody reads keeps T.B and T.U; the read one compiles T.B and
-# keeps T.U; the module-system file's unread theorem keeps T.Y and T.P (the module-file cutoff); its unread definition
-# keeps T.Y and compiles T.P, whose key pins T.X's IR; its read change compiles both
+# What the edits decide, the same in both arms: the edit nobody reads keeps T.B and T.U; the read one compiles T.B (the
+# question of `a`) and keeps T.U; the module-system file's unread theorem keeps T.Y and T.P, and so does its unread
+# definition, which changes T.X's IR but no part of it that T.P's compile read; its read change compiles both (the
+# question of `x`)
 for arm in a b; do
-  match_text 'decision T.B: upToDate' "$R/$arm-e1.sum"
-  match_text 'decision T.U: upToDate' "$R/$arm-e1.sum"
-  match_text 'decision T.B: compile: ' "$R/$arm-e2.sum"
-  match_text 'decision T.U: upToDate' "$R/$arm-e2.sum"
-  match_text 'decision T.Y: upToDate' "$R/$arm-e3.sum"
-  match_text 'decision T.P: upToDate' "$R/$arm-e3.sum"
-  match_text 'decision T.Y: upToDate' "$R/$arm-e4.sum"
-  match_text 'decision T.P: compile: a part of a `module` file of its closure that its key pins changed' \
-    "$R/$arm-e4.sum"
-  match_text 'decision T.Y: compile: ' "$R/$arm-e5.sum"
-  match_text 'decision T.P: compile: ' "$R/$arm-e5.sum"
+  match_text 'decision T.B: keep' "$R/$arm-e1.sum"
+  match_text 'decision T.U: keep' "$R/$arm-e1.sum"
+  match_text 'decision T.B: compile question const a' "$R/$arm-e2.sum"
+  match_text 'decision T.U: keep' "$R/$arm-e2.sum"
+  match_text 'decision T.Y: keep' "$R/$arm-e3.sum"
+  match_text 'decision T.P: keep' "$R/$arm-e3.sum"
+  match_text 'decision T.Y: keep' "$R/$arm-e4.sum"
+  match_text 'decision T.P: keep' "$R/$arm-e4.sum"
+  match_text 'decision T.Y: compile question const x' "$R/$arm-e5.sum"
+  match_text 'decision T.P: compile question const x' "$R/$arm-e5.sum"
 done
