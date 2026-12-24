@@ -68,15 +68,18 @@ public abbrev IoCheck := EntryName → IoResult
 
 /--
 Where a decision reads the files it checks beside the records: the SHA-256 of each part `importArts` names (C5 step 3),
-and each file check of a candidate entry, observed again (step 6): `none` if it holds, else what differs.
+the path of each toolchain part with every symbolic link resolved, and each file check of a candidate entry, observed
+again (step 6): `none` if it holds, else what differs.
 -/
 public structure DecideFiles where
   partSha256 : Memo → FilePath → IO Sha256
+  realPath : FilePath → IO FilePath
   check : ReadRoots → ReadCheck → IO (Option String)
 
 /-- The files on disk, each part hashed once per build (`Memo.sha256File`). -/
 public def DecideFiles.disk : DecideFiles where
   partSha256 m path := m.sha256File path
+  realPath path := IO.FS.realPath path
   check roots c := c.check roots
 
 /-- The first reason a candidate cannot be kept: a trace flag, then a changed answer, then a changed file. -/
@@ -118,7 +121,7 @@ def boundOutput? (c : Contrib) (part : String) : Option String :=
   c.outputs.findSome? fun (p, d) => if p == part then some (hexOfBytes d) else none
 
 /-- A toolchain file's path under the toolchain root, `/`-separated, as the manifest names it. -/
-def toolchainRel (m : Name) (ext : String) : String :=
+public def toolchainRel (m : Name) (ext : String) : String :=
   "/".intercalate ("lib" :: "lean" :: m.components.map (·.toString (escape := false))) ++ "." ++ ext
 
 /-- The toolchain manifest's exact projection, read once per build. -/
@@ -167,38 +170,70 @@ def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
     return {contrib, sha256, path}
   | .error e => refuse {rule := .binding, detail := s!"{path}: {e}"}
 
-/-- C5 steps 3 and 4 over a closure: each module's record binds the parts the compile loads and is the record its
-producer wrote, and no module read past the seal, recorded incompletely, or opens a sealed internal with `import all`. -/
+/-- The file of a toolchain entry's path `p` under `spec`'s toolchain, whose `lib/lean` it is relative to; `none` for
+an absolute path, which names no file of the toolchain. -/
+def toolchainFile? (spec : CompileSpec) (p : FilePath) : Option FilePath :=
+  if p.isAbsolute then none else some (spec.toolchainRoot / "lib" / "lean" / p)
+
+/--
+C5 steps 3 and 4 over a closure: each module's record binds the parts the compile loads and is the record its
+producer wrote, and no module read past the seal, recorded incompletely, or opens a sealed internal with `import all`.
+Each record is checked against its digest in COMPILE.json's `contrib_digests` (`CompileSpec.contribDigests`): a
+workspace module's as its producer recorded it, a toolchain module's as the toolchain's manifest lists it. Its parts
+are checked as its `importArts` entry's origin says (`ClosureModule.origin`), never by whether it has an entry: a
+`workspace` module's against its record; a `toolchain` module's, each path with its symbolic links resolved inside the
+toolchain's root, against the exact SHA-256 the toolchain's manifest binds for that module's own path, so that a link
+inside the toolchain to another module's files, however coherent, is refused, and a copy of the toolchain at another
+path, whose paths are relative to its root, is not.
+-/
 public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) (files : DecideFiles := .disk) :
     DecideM Unit := do
   for cm in c.modules do
     let contrib := cm.loaded.contrib
-    match cm.arts? with
-    | some arts =>
-      let some recorded := spec.contribDigests.find? cm.name
-        | refuse {rule := .binding, provider? := cm.name, detail := s!"no producer recorded {cm.name}'s record"}
-      unless recorded == cm.loaded.sha256 do
-        refuse {rule := .binding, provider? := cm.name, detail := s!"{cm.loaded.path} is not what its producer wrote"}
-      for (part, path) in importParts arts do
+    let fail (detail : String) : DecideM Unit := refuse {rule := .binding, provider? := cm.name, detail}
+    unless contrib.module == cm.name do
+      fail s!"{cm.loaded.path} is the record of {contrib.module}, not of {cm.name}"
+    let some recorded := spec.contribDigests.find? cm.name
+      | fail s!"no producer recorded {cm.name}'s record"
+    unless recorded == cm.loaded.sha256 do
+      fail s!"{cm.loaded.path} is not what its producer wrote"
+    match cm.origin with
+    | .workspace =>
+      for (part, path) in importParts cm.arts do
         let sha256 ← files.partSha256 store.memo path
         unless boundOutput? contrib part == some sha256.hex do
-          refuse {rule := .binding, provider? := cm.name, detail := s!"{path} is not the {part} its record binds"}
-    | none =>
+          fail s!"{path} is not the {part} its record binds"
+    | .toolchain =>
       let exact? ← match ← store.memo.toolchainExact spec.toolchainRoot with
         | .ok exact? => pure exact?
         | .error e => refuse {rule := .binding, provider? := cm.name, detail := e}
-      unless exact? (toolchainRel cm.name "qcontrib") == some cm.loaded.sha256.hex do
-        refuse {rule := .binding, provider? := cm.name, detail := s!"{cm.loaded.path} is not the manifest's record"}
+      let root ← match ← (files.realPath spec.toolchainRoot).toBaseIO with
+        | .ok r => pure r
+        | .error e => refuse {rule := .binding, provider? := cm.name, detail := s!"{spec.toolchainRoot}: {e}"}
+      let inside (what : String) (path : FilePath) : DecideM Unit := do
+        match ← (files.realPath path).toBaseIO with
+        | .ok real =>
+          unless real.toString.startsWith (root.toString ++ System.FilePath.pathSeparator.toString) do
+            fail s!"{cm.name}'s {what} {path} is {real}, outside the admitted toolchain {root}"
+        | .error e => fail s!"{cm.name}'s {what} {path}: {e}"
+      inside "record" cm.loaded.path
       for (part, d) in contrib.outputs do
         unless exact? (toolchainRel cm.name part) == some (hexOfBytes d) do
-          refuse {rule := .binding, provider? := cm.name, detail := s!"{cm.name}'s {part} is not the manifest's"}
+          fail s!"{cm.name}'s {part} is not the manifest's"
+      for (part, p) in importParts cm.arts do
+        let some path := toolchainFile? spec p
+          | fail s!"{cm.name}'s {part} {p} is not relative to the toolchain's lib/lean"
+        inside part path
+        let sha256 ← files.partSha256 store.memo path
+        unless exact? (toolchainRel cm.name part) == some sha256.hex do
+          fail s!"{path} is not the {part} the toolchain's manifest binds for {cm.name}"
   for cm in c.modules do
     if cm.loaded.contrib.sealedRead then
       refuse {rule := .sealedClosure, provider? := cm.name, detail := s!"{cm.name}'s compile read past the seal"}
     unless cm.loaded.contrib.complete do
       refuse {rule := .incompleteClosure, provider? := cm.name, detail := s!"{cm.name}'s record is incomplete"}
   let importers := #[(spec.module, spec.imports)] ++
-    (c.modules.filter (·.arts?.isSome)).map fun cm => (cm.name, cm.loaded.contrib.imports)
+    (c.modules.filter (·.origin == .workspace)).map fun cm => (cm.name, cm.loaded.contrib.imports)
   for (importer, imports) in importers do
     for i in imports do
       if i.importAll then
@@ -206,26 +241,45 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) (file
           if target.loaded.contrib.sealedInternals then
             refuse {rule := .sealBreach, provider? := importer, detail := s!"{importer} opens {i.module} with `import all`"}
 
-/-- Where `decide` reads each closure module's record: the `.qcontrib` that `importArts` names (`contrib?`), else the
-toolchain's. A workspace module whose `importArts` names none has no record to bind (`binding`). -/
+/-- Where `decide` reads each closure module's record: the `.qcontrib` its `importArts` entry names (`contrib?`), a
+`toolchain` entry's under the toolchain's `lib/lean`. A module with no entry, or a workspace module whose entry names no
+record, has none to bind (`binding`). A toolchain module whose entry names none (a toolchain built without records)
+gives `incomplete-closure` (C1 R2): no question about it can be answered, so none holds and nothing is kept over it,
+where taking it as contributing nothing would let a question it answers hold. -/
 public def contribSource (spec : CompileSpec) (store : Store) (failure : IO.Ref (Option Reason)) : ContribSource :=
   fun m => do
-    let path := match spec.setup.importArts.find? m with
-      | some arts => arts.contrib?
-      | none => some (modToFilePath (spec.toolchainRoot / "lib" / "lean") m "qcontrib")
-    let some path := path | do
-      failure.set (some {rule := .binding, provider? := m, detail := s!"importArts names no record of {m}"})
-      throw <| IO.userError s!"importArts names no record of {m}"
+    let refuseWith (r : Reason) : IO LoadedContrib := do
+      failure.set (some r)
+      throw <| IO.userError r.render
+    let some arts := spec.setup.importArts.find? m
+      | refuseWith {rule := .binding, provider? := m, detail := s!"importArts names no record of {m}"}
+    let path? := arts.contrib?.bind fun c => if arts.origin? == some .toolchain then toolchainFile? spec c else some c
+    let some path := path? | refuseWith <| if arts.origin? == some .toolchain && arts.contrib?.isNone then
+        {rule := .incompleteClosure, provider? := m,
+         detail := s!"the toolchain has no contribution record of {m}, so no question about it can hold"}
+      else {rule := .binding, provider? := m, detail := s!"importArts names no record of {m}"}
     match ← (store.memo.loadContrib path).run with
     | .ok loaded => return loaded
-    | .error r =>
-      failure.set (some {r with provider? := r.provider?.getD m})
-      throw <| IO.userError r.render
+    | .error r => refuseWith {r with provider? := r.provider?.getD m}
 
 /-- The roots of the file checks of `spec`'s entries in `store` (`ReadCheck.rooted` when an entry is written,
 `ReadCheck.check` when one is decided): the store's workspace and the compile's toolchain. -/
 public def Store.readRoots (store : Store) (spec : CompileSpec) : ReadRoots :=
   {workspace := store.workspace, toolchain := spec.toolchainRoot}
+
+/--
+Why outputs cannot be reused whose stored trace (`what`) has `searchFree` and `searchLoads`: its compile did not write
+`searchFree` (`Lean.ModuleUsage.Trace.searchFree`), so it ran without `importArtsComplete` or loaded an import through
+the search path, which a library directory of a build can shadow. Every reuse route asks it of the trace stored with
+the outputs it would reuse, never of the current setup or COMPILE.json, which say how a compile would load now, not how
+that one did.
+-/
+public def searchFreeRefusal? (what : String) (searchFree : Bool) (searchLoads : Array Name) : Option Reason :=
+  if searchFree then none else
+    let how := match searchLoads[0]? with
+      | some m => s!"loaded {searchLoads.size} modules through the search path, first {m}"
+      | none => "ran without importArtsComplete"
+    some {rule := .binding, detail := s!"{what} has no searchFree: its compile {how}"}
 
 /-- One stored candidate, read and bound to this compile (C5 step 5), with its file checks. -/
 structure Candidate where
@@ -256,6 +310,7 @@ def readCandidate (spec : CompileSpec) (store : Store) (identity : Sha256) (name
     refuse {rule := .binding, detail := s!"the trace of entry {name} names another compile"}
   unless (trace.runtimeDigest.map hexOfBytes) == (spec.runtimeDigest.map (·.hex)) do
     refuse {rule := .binding, detail := s!"the trace of entry {name} ran under another runtime"}
+  if let some r := searchFreeRefusal? s!"the trace of entry {name}" trace.searchFree trace.searchLoads then refuse r
   let checks ← match entry.reads with
     | none => pure #[]
     | some h =>
@@ -295,8 +350,9 @@ The decision for one candidate compile (C5), in this order, each failure a `comp
 3. every closure module's record binds the parts the compile loads, and is the one its producer recorded: `binding`.
 4. no closure module read past the seal or recorded incompletely, and none opens a sealed internal with `import all`:
    `sealed-closure`, `incomplete-closure`, `seal-breach`.
-5. the identity's entries (`entries?`, else the store's index): each must read, its trace decode, name this identity
-   and carry this runtime, and its file checks read: else `binding`, `store-unreadable` or `version`.
+5. the identity's entries (`entries?`, else the store's index): each must read, its trace decode, name this identity,
+   carry this runtime and have `searchFree` (`searchFreeRefusal?`), and its file checks read: else `binding`,
+   `store-unreadable` or `version`.
 6. `decidePure`, whose file checks are observed again under `Store.readRoots`.
 
 `files` gives the parts' digests and the file checks' observations (`DecideFiles.disk` for a build). `plant`
