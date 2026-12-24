@@ -266,10 +266,11 @@ public instance [Inhabited α] : Inhabited (SealedData α) := ⟨.mk default⟩
 /--
 The value that `s` seals.
 
-A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+A read through this records nothing. Only the usage writers, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: the module-data and extension-entry readers of `Lean.Environment`
-(`EnvironmentHeader.moduleData`, `ModuleData.entriesRaw`), and the usage writer's `ModuleUsage.specLookups` and
-`ModuleUsage.importClosures`, after the writer's snapshot of the recorded reads.
+(`EnvironmentHeader.moduleData`, `ModuleData.entriesRaw`), and the trace writer (`Lean.Util.ModuleUsage.Writer`) and
+the contribution writer's exported view (`ModuleUsage.exportedTables`), after the trace writer's snapshot of the
+recorded reads.
 -/
 @[implemented_by SealedData.getUnsafe]
 opaque SealedData.get [Inhabited α] (s : SealedData α) : α
@@ -486,9 +487,9 @@ opaque findEntryCached? (t : @& ImportedConsts ConstantInfo) (n : @& Name) :
 /--
 `findEntryCached?` without its record of a by-name read (`noteFoundIn`).
 
-A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+A read through this records nothing. Only the usage writers, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: `Environment.getKernelDeclarersIfOther?`, which records the name
-as resolved (`noteResolved`), and `Environment.findImportedUnrecorded?`, for the usage writer's reference walk.
+as resolved (`noteResolved`).
 -/
 @[extern "lean_imported_consts_find_entry_cached_raw"]
 def findEntryCachedRaw? (t : @& ImportedConsts ConstantInfo) (n : @& Name) :
@@ -977,7 +978,6 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.Environment.const2ModIdxCacheRef),
   (`Lean.Environment, `Lean.Environment.const2ModIdxMemo),
   (`Lean.Environment, `Lean.Environment.const2ModIdxMemoUnsafe),
-  (`Lean.Environment, `Lean.Environment.findImportedUnrecorded?),
   (`Lean.Environment, `Lean.Environment.forceLazyImportedViews.unsafe_impl_2),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw.unsafe_1),
@@ -1209,8 +1209,6 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxMemoUnsafe",
   "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxMemoUnsafe___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxMemo___boxed",
-  "l___private_Lean_Environment_0__Lean_Environment_findImportedUnrecorded_x3f",
-  "l___private_Lean_Environment_0__Lean_Environment_findImportedUnrecorded_x3f___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_forceLazyImportedViews_unsafe__impl__2",
   "l___private_Lean_Environment_0__Lean_Environment_forceLazyImportedViews_unsafe__impl__2___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_getImportedKernelDuplicatesRaw",

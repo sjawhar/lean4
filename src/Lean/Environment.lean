@@ -274,8 +274,8 @@ structure EnvironmentHeader where
   -/
   private importAllModulesRaw : Array EffectiveImport := modulesRaw.filter (·.importAll)
   /-- Module data for all imported modules. Sealed (`SealedData`), so that its only public reader is the recording
-  `EnvironmentHeader.moduleData`; the usage writer reads it unrecorded after its snapshot (`ModuleUsage.specLookups`,
-  `ModuleUsage.importClosures`). -/
+  `EnvironmentHeader.moduleData`; the usage writers read it unrecorded after their snapshot (`ModuleUsage.writeTrace`,
+  `ModuleUsage.exportedTables`). -/
   private moduleDataSealed : SealedData (Array ModuleData) := .mk #[]
   deriving Nonempty
 
@@ -1865,10 +1865,10 @@ structure ImportReadPolicy where
   stateImports : Bool := true
   /-- Whether the extension's module arrays need records of their own: each module writes a row of them
   (`ModuleUsage.ownReadDigests`), and `ModuleData.entries` and `activateScoped` record them. False only for a whole
-  cross-module table, which the closure digest covers for every reader, and for the usage writer's own tables, a
+  cross-module table, which the `tables` question covers for every reader, and for the usage writers' own tables, a
   function of the module data that `EnvironmentHeader.moduleData` records. The generic accessors (`getModuleEntries`,
-  `EnvExtension.getState`) record a read whatever this says; the usage writer marks such a read of one of its own
-  tables unvouched (`ModuleUsage.readDigests`). -/
+  `EnvExtension.getState`) record a read whatever this says; the contribution record answers such a read of one of
+  those tables with the unvouched marker, which never holds. -/
   moduleEntries : Bool := true
   /-- Whether the extension's import callback (its `addImportedFn`, and a scoped extension's `ofOLeanEntry` and
   `finalizeImport`) only builds the extension's own state from its entries and from the toolchain's own tables: it
@@ -2380,8 +2380,8 @@ def Environment.getKernelDeclarersIfOther? (env : Environment) (declName : Name)
 /--
 `getImportedKernelDuplicates` without its record of a read of every imported name's module (`noteAllResolved`).
 
-A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
-readers, which `import all` this file, may call it: the usage writer (`ModuleUsage.moduleUsed`, `ModuleUsage.writeUsage`).
+A read through this records nothing. Only the usage writers, the recording functions of this file, and these precise
+readers, which `import all` this file, may call it: the trace writer (`ModuleUsage.writeTrace`), for `closureLoads`.
 -/
 private def Environment.getImportedKernelDuplicatesRaw (env : Environment) : Array (Name × Array ModuleIdx) :=
   -- safety: as in `getKernelDeclarersIfOther?`
@@ -2401,17 +2401,6 @@ records `n` as found through the private base's view (`noteFoundIn`, selector `p
 @[noinline]
 def Environment.findImportedRaw? (env : Environment) (n : Name) : Option (ConstantInfo × ModuleIdx) :=
   (env.base.private.allImportedConstsRaw.findEntryCached? n).map fun (c, i) => (c, env.header.moduleIdxAt! i)
-
-/--
-`findImportedRaw?` without its record of a by-name read (`noteFoundIn`), which also records the name as resolved.
-
-A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
-readers, which `import all` this file, may call it: the usage writer's walk of kernel references
-(`ModuleUsage.reachedByRefs`), whose walked names must not reach the `.resolved` data it writes after the walk.
--/
-private def Environment.findImportedUnrecorded? (env : Environment) (n : Name) :
-    Option (ConstantInfo × ModuleIdx) :=
-  (env.base.private.allImportedConstsRaw.findEntryCachedRaw? n).map fun (c, i) => (c, env.header.moduleIdxAt! i)
 
 @[noinline]
 def mkEmptyEnvironment (trustLevel : UInt32 := 0) : IO Environment := do
@@ -2585,8 +2574,8 @@ readers, which `import all` this file, may call it: `TagAttribute.hasTag`, `Para
 `getReducibilityStatusCore`, `getStructureInfo?`, `isDeclMeta`, `declMetaEntriesRaw`, `IR.findInterpDecl` and
 `IR.findInterpDeclBoxed`, `Compiler.LCNF.findExtEntryByName?`, `Compiler.LCNF.Specialize.specCacheEntries`,
 `Environment.getModulePackageByIdxRaw?`, the init-attribute runner (`runInitAttrForMod`,
-`getRegularInitAttrModIdxsRaw`), the usage writer (`ModuleUsage.importedOwnProvides`, `.importedKernel`,
-`.tableRecord?`, `.TableEntries.ofModule`, `.readDigests`), and `leanir`'s import of IR entries (`LeanIR.lean`).
+`getRegularInitAttrModIdxsRaw`), the usage writers (`ModuleUsage.importedOwnProvides`, `.tableRecord?`,
+`.TableEntries.ofModule`), and `leanir`'s import of IR entries (`LeanIR.lean`).
 -/
 private def getModuleEntriesRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
@@ -2618,8 +2607,8 @@ made for its state index (`EnvExtension.refused`). A copy that keeps the registe
 /--
 The entries of `ext` that imported module `m` exports, at `level` (see `getModuleEntriesRaw`). Records a read of `m`'s
 array (`noteUsageModule`) whatever the registration's read policy says: `ImportReadPolicy.moduleEntries` decides only
-whether `ModuleData.entries`, which records more beside it, needs that record. The usage writer marks a read of one of
-its own tables unvouched (`ModuleUsage.readDigests`), as no module row describes them.
+whether `ModuleData.entries`, which records more beside it, needs that record. The contribution record answers a read
+of one of the usage writers' own tables with the unvouched marker, as no module row describes them.
 -/
 @[noinline]
 def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
@@ -2706,8 +2695,8 @@ readers, which `import all` this file, may call it: `TagAttribute.hasTag`, `Para
 `Environment.getModulePackage?`, `IR.exportIREntries`, `IR.findInterpDecl` and `IR.findInterpDeclBoxed`,
 `Compiler.LCNF.findExtEntryByName?`, `Compiler.LCNF.Specialize.findSpecCache?`, `exportedAxiomsState` (`CollectAxioms.lean`),
 `Meta.Match.Extension.getMatcherInfo?`, `ScopedEnvExtension.popScope`, `.activateScoped` and its private `getStateRaw`,
-`indirectModUseIdxs` (`ExtraModUses.lean`), and the usage writer (`ModuleUsage.state`, `.TableEntries.ofModule`,
-`.writeUsage`; `ModuleUsage.LocalCompiled.ofEnv`, `.attrsEnc`, `.compiledNames`, `.entriesEnc`).
+`indirectModUseIdxs` (`ExtraModUses.lean`), and the usage writers (`ModuleUsage.state`, `.TableEntries.ofModule`;
+`ModuleUsage.LocalCompiled.ofEnv`, `.attrsEnc`, `.compiledNames`, `.entriesEnc`).
 -/
 private def getStateRaw {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment)
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous)

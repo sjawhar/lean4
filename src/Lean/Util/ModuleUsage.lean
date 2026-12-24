@@ -517,12 +517,6 @@ a walk under another `mctx` (by pointer) begins. -/
 @[extern "lean_usage_const_walker_walk"]
 private opaque ConstWalker.walk (w : @& ConstWalker) (mctx : @& MetavarContext) (e : @& Expr) : BaseIO Unit
 
-/-- `walk` for a term without metavariables, on a walker that `walk` never ran on, while the walks of `w` have visited
-fewer than `limit` subterms in all: `false` if it stopped on reaching `limit` with subterms of `e` left to look at,
-else `true`. The constants of the subterms it visited are met. -/
-@[extern "lean_usage_const_walker_walk_within"]
-private opaque ConstWalker.walkWithin (w : @& ConstWalker) (e : @& Expr) (limit : @& Nat) : BaseIO Bool
-
 /-- The constants the walks met after the first `start` of them, in the order they were met. -/
 @[extern "lean_usage_const_walker_names_from"]
 private opaque ConstWalker.namesFrom (w : @& ConstWalker) (start : @& Nat) : BaseIO (Array Name)

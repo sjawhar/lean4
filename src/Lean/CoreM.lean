@@ -648,8 +648,9 @@ private def noteHeartbeatExhaustedNative : BaseIO Unit := pure ()
 private def heartbeatExhaustedNative : BaseIO Bool := pure false
 
 /-- Whether a heartbeat limit was exceeded in this process, in the kernel or the elaborator, caught or not
-(`src/runtime/interrupt.cpp`). A compile after that may differ from one that stayed within the limits, so the usage
-writer marks the module `noskip` (`ModuleUsage.writeUsage`). In stage0 it is always `true`. -/
+(`src/runtime/interrupt.cpp`). A compile after that may differ from one that stayed within the limits, so the trace
+writer gives its question trace the flag `heartbeats`, which no decision keeps (`ModuleUsage.writeTrace`). In
+stage0 it is always `true`. -/
 @[inline] def heartbeatExhausted : BaseIO Bool :=
   if Internal.isStage0 () then pure true else heartbeatExhaustedNative
 

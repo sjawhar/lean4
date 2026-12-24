@@ -1142,12 +1142,6 @@ extern "C" LEAN_EXPORT obj_res lean_usage_const_walker_walk(b_obj_arg w, b_obj_a
     return box(0);
 }
 
-// `walk` without a metavariable context, for a walker that `walk` with one never ran on: kernel terms. A `limit` that
-// is not a scalar is no limit.
-extern "C" LEAN_EXPORT uint8 lean_usage_const_walker_walk_within(b_obj_arg w, b_obj_arg e, b_obj_arg limit) {
-    return to_const_walker(w).walk(e, lean_is_scalar(limit) ? lean_unbox(limit) : SIZE_MAX);
-}
-
 extern "C" LEAN_EXPORT obj_res lean_usage_const_walker_names_from(b_obj_arg w, b_obj_arg start) {
     return to_const_walker(w).names(lean_usize_of_nat(start));
 }
