@@ -6,9 +6,9 @@ reuses none, has the flag too, while the changed file built without the snapshot
 open Lean ModuleUsage
 
 def incrLoadedOf (dir : System.FilePath) (args : Array String) : IO Bool := do
-  let out ← IO.Process.output { cmd := "lean", args := #[s!"--root={dir}"] ++ args ++
-    #["-o", "A.olean", "--qtrace=A.qtrace", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}", "A.lean"],
-    cwd := dir }
+  let args := #[s!"--root={dir}"] ++ args ++
+    #["-o", "A.olean", "--qtrace=A.qtrace", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}", "A.lean"]
+  let out ← IO.Process.output { cmd := "lean", args, cwd := dir }
   unless out.exitCode = 0 do
     throw <| IO.userError s!"lean {args} failed ({out.exitCode}):\n{out.stdout}\n{out.stderr}"
   let t ← IO.ofExcept <| Trace.decode? (← IO.FS.readBinFile (dir / "A.qtrace"))
