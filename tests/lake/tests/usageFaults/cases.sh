@@ -526,7 +526,7 @@ idx_shift_twin_check() { uf_keep_bc; }
 # A namespace's visibility alone (`ns`): B asks whether `Bar` is a namespace, and J joins declaring `Bar.x`, which B
 # never names, so only the `ns` answer changes (`absent` → `public`). Twin: J declares `Qux.x`.
 ns_join_s0() {
-  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"Bar is a namespace: {Lean.isNamespace (← Lean.getEnv) `Bar}"'
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"Bar is a namespace: {(← Lean.getEnv).isNamespace `Bar}"'
 }
 ns_join_s1() { jr_join 'def Bar.x : Nat := 1'; }
 ns_join_check() {
