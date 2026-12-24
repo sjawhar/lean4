@@ -11,7 +11,8 @@
 # toolchain whose own `.verified` file cannot be written is verified into the fallback directory and admitted, admitted
 # again from that file, and not admitted once a listed file is edited in place with its size and modification time
 # kept; a writable one gets its own file and none in the fallback directory, and a manifest newer than its `.verified`
-# file is verified again.
+# file is verified again; a copy of a verified toolchain (other inodes) is verified again and admitted, and a copy one of
+# whose files differs from the manifest is not.
 source ../common.sh
 
 ./clean.sh
@@ -22,9 +23,21 @@ ROOT=$(lean --print-prefix)
 VERIFIED=$ROOT/lib/lean/compiler-digest.verified
 admit() { lean --run admit.lean "$1" "$2"; }
 ino() { stat -c %i "$1"; }
-# admitted_as_built: the toolchain is admitted from the `.verified` file its build wrote, which stays as it was
+# of_this_copy: the `.verified` file's manifest line names the device and inode the manifest has now (the build that
+# verified it wrote these files; a restored or copied tree has other inodes)
+of_this_copy() {
+  [ "$(sed -n 2p "$VERIFIED" | cut -f1,2 | tr '\t' ' ')" = "$(stat -L -c '%d %i' "$ROOT/lib/lean/compiler-digest.manifest")" ]
+}
+# admitted_as_built: the toolchain is admitted from the `.verified` file its build wrote, which stays as it was; on a
+# tree restored or copied since (another inode of every file), the first admission verifies it again, and the file it
+# writes then stays
 admitted_as_built() {
   local before
+  if ! of_this_copy; then
+    echo "the toolchain's .verified file is another copy's: the first admission verifies it again"
+    test_exp "$(admit "$ROOT" work/fb-tc)" = admitted
+    of_this_copy || { echo "FAILURE: the admission did not verify the copy again"; exit 1; }
+  fi
   before=$(ino "$VERIFIED")
   test_exp "$(admit "$ROOT" work/fb-tc)" = admitted
   test_exp "$(ino "$VERIFIED")" = "$before"
@@ -99,3 +112,28 @@ OWN=$(ino work/rw/lib/lean/compiler-digest.verified)
 touch work/rw/lib/lean/compiler-digest.manifest
 test_exp "$(admit work/rw work/fb-rw)" = admitted
 test_exp "$(ino work/rw/lib/lean/compiler-digest.verified)" != "$OWN"
+# A copy of a verified toolchain (`cp -a`, as an unpacked archive or a restored image is) carries the `.verified` file
+# of the files it was copied from, with their inodes: it is verified again, as an install is, and admitted (before,
+# it stayed `unverified` on the manifest's stamp until `lean --verify-toolchain` ran). A copy whose file differs from
+# the manifest is not admitted, on its bytes; an edit in place of a verified copy is not, on its stamp (above).
+cp -a work/rw work/rw-copy
+COPIED=$(ino work/rw-copy/lib/lean/compiler-digest.verified)
+test_exp "$(admit work/rw-copy work/fb-copy)" = admitted
+test_exp "$(ino work/rw-copy/lib/lean/compiler-digest.verified)" != "$COPIED"
+test_exp "$(admit work/rw-copy work/fb-copy)" = admitted
+cp -a work/rw work/rw-bad
+python3 - work/rw-bad/lib/lean/Init/Prelude.olean <<'EOF'
+import os, sys
+p = sys.argv[1]
+st = os.stat(p)
+with open(p, "r+b") as f:
+    f.seek(-1, 2)
+    b = f.read(1)
+    f.seek(-1, 2)
+    f.write(bytes([b[0] ^ 1]))
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+EOF
+OUT=$(admit work/rw-bad work/fb-bad) && rc=0 || rc=$?
+echo "$OUT"
+test_exp "$rc" = 1
+grep -q "Init/Prelude.olean: its bytes differ from the manifest's exact SHA-256" <<<"$OUT"
