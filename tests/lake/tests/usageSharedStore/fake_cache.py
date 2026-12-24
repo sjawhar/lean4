@@ -4,28 +4,36 @@
 
 """A fake Cloud Storage bucket for the shared usage store (`usage/v1`) of `test.sh`.
 
-Serves the objects under `--root` by their URL paths, with Cloud Storage's
-XML API semantics that Lake's shared store relies on, in the style of
-`../cacheTransfer/server.py`:
+Serves the objects under `--root` by their URL paths (`/<bucket>/<name>`), with
+the parts of Cloud Storage's XML API that Lake's shared store relies on, in the
+style of `../cacheTransfer/server.py`:
 
-- Each object has a generation, which every write gives a new value, and a
+- Each object has a generation, which every write gives a new value, a
   metageneration, which a write sets to 1 and a metadata-only update (`PATCH`)
-  raises. `GET` and `PUT` answers carry both (`x-goog-generation`,
-  `x-goog-metageneration`).
+  raises, and the time of its last write. `GET` and `PUT` answers carry the two
+  generations (`x-goog-generation`, `x-goog-metageneration`).
 - A `PUT` or `DELETE` with `x-goog-if-generation-match: G` acts only if the
   object has generation G (0: the object does not exist), and one with
   `x-goog-if-metageneration-match: M` only if it has metageneration M;
   otherwise the answer is 412 and nothing changes.
+- A `PUT` with `x-goog-copy-source: <bucket>/<name>` copies that object (a
+  rewrite onto itself gives the object a new generation and keeps its bytes).
+- `GET /<bucket>?prefix=P&marker=M` lists the objects whose names start with P
+  and sort after M, as `ListBucketResult` XML with each object's `Key`,
+  `Generation`, `MetaGeneration`, `Size` and `LastModified`, at most 1000 (the
+  fault `pageSize` sets fewer) a page, with `IsTruncated` and `NextMarker`.
 - Every request is checked against `--policy`, a JSON file read on each request:
   `{"tokens": {TOKEN: IDENTITY}, "anonymous": IDENTITY}`, where an IDENTITY is
   `{"name": N, "read": [PREFIX...], "write": [PREFIX...], "delete": [PREFIX...]}`
-  (prefixes of object paths, without the leading `/`). A bearer token the policy
-  does not list gets 401; an identity that may not act on the path gets 403.
+  (prefixes of object paths `<bucket>/<name>`, without the leading `/`; a
+  listing needs `read` on `<bucket>/<prefix>`). A bearer token the policy does
+  not list gets 401; an identity that may not act on the path gets 403.
 - `--faults`, a JSON file read on each request, injects faults:
   `{"race": {PATH: [NAME, COUNT]}}` makes each of the next COUNT conditional
   `PUT`s of the index PATH lose a race: another writer first puts NAME first in
-  the index (a JSON array of names), so the precondition fails with 412.
-  `{"status": {PATH: CODE}}` answers each request for PATH with CODE.
+  the index (a JSON array of names), so the precondition fails with 412;
+  `{"status": {PATH: CODE}}` answers each request for PATH with CODE;
+  `{"pageSize": N}` lists at most N objects a page.
 
 Each request is logged to stdout as `<METHOD> <path> -> <status> who=<name>`.
 The port it listens on (on 127.0.0.1) is written to `--port-file`.
@@ -36,15 +44,17 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
+from xml.sax.saxutils import escape
 
 ROOT = "."
 POLICY = None
 FAULTS = None
 LOCK = threading.Lock()
 LOG_LOCK = threading.Lock()
-# path -> [generation, metageneration]
+# path -> [generation, metageneration, time of the last write]
 META = {}
 LAST_GENERATION = [1792925620545348]
 
@@ -65,10 +75,19 @@ def new_generation():
 
 
 def meta(path):
-    """The generation and metageneration of the object at `path` (which exists); the caller holds `LOCK`."""
+    """The generations and write time of the object at `path` (which exists); the caller holds `LOCK`."""
     if path not in META:
-        META[path] = [new_generation(), 1]
+        META[path] = [new_generation(), 1, time.time()]
     return META[path]
+
+
+def written(path):
+    """Records a write of the object at `path`; the caller holds `LOCK`."""
+    META[path] = [new_generation(), 1, time.time()]
+
+
+def utc(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%03dZ" % int((t % 1) * 1000)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -115,29 +134,27 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         return self.rfile.read(n) if n else b""
 
-    def prelude(self, action):
-        """Checks the path, the identity and the faults: the object path if the request goes on, else `None`."""
+    def prelude(self, action, path):
+        """Checks the identity and the faults of an action on `path`: whether the request goes on."""
         self.who = "-"
-        path = self.object_path()
-        if action in ("write", "patch"):
-            self.body()
         if path is None:
             self.respond(400)
-            return None
+            return False
         ident = self.identity()
         if ident is None:
             self.who = "invalid"
             self.respond(401)
-            return None
+            return False
         self.who = ident.get("name", "?")
         code = read_json(FAULTS, {}).get("status", {}).get(path)
         if code is not None:
             self.respond(int(code))
-            return None
-        if not self.allowed(ident, "write" if action == "patch" else action, path):
+            return False
+        if not self.allowed(ident, action, path):
             self.respond(403, b"<Error><Code>AccessDenied</Code></Error>")
-            return None
-        return path
+            return False
+        self.ident = ident
+        return True
 
     def preconditions(self, path, exists):
         """Whether the request's generation and metageneration preconditions hold; the caller holds `LOCK`."""
@@ -171,15 +188,54 @@ class Handler(BaseHTTPRequestHandler):
         os.makedirs(os.path.dirname(file), exist_ok=True)
         with open(file, "w") as f:
             json.dump(names[:16], f, separators=(",", ":"))
-        META[path] = [new_generation(), 1]
+        written(path)
 
     def headers_of(self, path):
-        g, m = meta(path)
+        g, m, _ = meta(path)
         return {"x-goog-generation": str(g), "x-goog-metageneration": str(m)}
 
+    def list_objects(self, bucket, query):
+        """A page of the listing of `bucket` (`GET /<bucket>?prefix=…`)."""
+        prefix = query.get("prefix", [""])[0]
+        marker = query.get("marker", [""])[0]
+        if not self.prelude("read", "%s/%s" % (bucket, prefix)):
+            return
+        size = int(read_json(FAULTS, {}).get("pageSize", 1000))
+        base = os.path.join(ROOT, bucket)
+        keys = []
+        for dirpath, _, files in os.walk(base):
+            for f in files:
+                key = os.path.relpath(os.path.join(dirpath, f), base)
+                if key.startswith(prefix) and key > marker and ".tmp" not in f:
+                    keys.append(key)
+        keys.sort()
+        page, truncated = keys[:size], len(keys) > size
+        items = []
+        with LOCK:
+            for key in page:
+                path = "%s/%s" % (bucket, key)
+                try:
+                    st = os.stat(os.path.join(base, key))
+                except FileNotFoundError:
+                    continue
+                g, m, t = meta(path)
+                items.append(
+                    "<Contents><Key>%s</Key><Generation>%d</Generation><MetaGeneration>%d</MetaGeneration>"
+                    "<LastModified>%s</LastModified><Size>%d</Size></Contents>" % (escape(key), g, m, utc(t), st.st_size))
+        xml = ("<?xml version='1.0' encoding='UTF-8'?><ListBucketResult><Name>%s</Name><Prefix>%s</Prefix>"
+               "<Marker>%s</Marker><IsTruncated>%s</IsTruncated>%s%s</ListBucketResult>") % (
+            escape(bucket), escape(prefix), escape(marker), "true" if truncated else "false",
+            "<NextMarker>%s</NextMarker>" % escape(page[-1]) if truncated and page else "", "".join(items))
+        self.respond(200, xml.encode(), {"Content-Type": "application/xml"})
+
     def do_GET(self):
-        path = self.prelude("read")
-        if path is None:
+        self.who = "-"
+        url = urlparse(self.path)
+        query = parse_qs(url.query)
+        path = self.object_path()
+        if path is not None and "/" not in path and "prefix" in query:
+            return self.list_objects(path, query)
+        if not self.prelude("read", path):
             return
         file = os.path.join(ROOT, path)
         with LOCK:
@@ -194,44 +250,43 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200, data, headers)
 
     def do_PUT(self):
-        self.who = "-"
         path = self.object_path()
         data = self.body()
-        if path is None:
-            self.respond(400)
-            return
-        ident = self.identity()
-        if ident is None:
-            self.who = "invalid"
-            self.respond(401)
-            return
-        self.who = ident.get("name", "?")
-        code = read_json(FAULTS, {}).get("status", {}).get(path)
-        if code is not None:
-            self.respond(int(code))
-            return
-        if not self.allowed(ident, "write", path):
-            self.respond(403, b"<Error><Code>AccessDenied</Code></Error>")
+        if not self.prelude("write", path):
             return
         file = os.path.join(ROOT, path)
+        source = self.headers.get("x-goog-copy-source")
+        if source is not None:
+            source = unquote(source).lstrip("/")
+            if not self.allowed(self.ident, "read", source):
+                self.respond(403, b"<Error><Code>AccessDenied</Code></Error>")
+                return
         with LOCK:
             self.lose_race(path, file)
             exists = os.path.isfile(file)
             if not self.preconditions(path, exists):
                 self.respond(412, b"<Error><Code>PreconditionFailed</Code></Error>")
                 return
+            if source is not None:
+                try:
+                    with open(os.path.join(ROOT, source), "rb") as f:
+                        data = f.read()
+                except FileNotFoundError:
+                    self.respond(404, b"<Error><Code>NoSuchKey</Code></Error>")
+                    return
             os.makedirs(os.path.dirname(file), exist_ok=True)
             tmp = "%s.%d.tmp" % (file, threading.get_ident())
             with open(tmp, "wb") as f:
                 f.write(data)
             os.replace(tmp, file)
-            META[path] = [new_generation(), 1]
+            written(path)
             headers = self.headers_of(path)
-        self.respond(200, b"", headers)
+        self.respond(200, b"<CopyObjectResult/>" if source is not None else b"", headers)
 
     def do_PATCH(self):
-        path = self.prelude("patch")
-        if path is None:
+        path = self.object_path()
+        self.body()
+        if not self.prelude("write", path):
             return
         file = os.path.join(ROOT, path)
         with LOCK:
@@ -246,13 +301,12 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200, b"", headers)
 
     def do_DELETE(self):
-        path = self.prelude("delete")
-        if path is None:
+        path = self.object_path()
+        if not self.prelude("delete", path):
             return
         file = os.path.join(ROOT, path)
         with LOCK:
-            exists = os.path.isfile(file)
-            if not exists:
+            if not os.path.isfile(file):
                 self.respond(404)
                 return
             if not self.preconditions(path, True):

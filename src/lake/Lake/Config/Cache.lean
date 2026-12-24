@@ -1002,18 +1002,17 @@ public def putRemoteObjectIf
     read of the object got HTTP {current.code}"
 
 /--
-Deletes the object at `url` (with the cache token; see `requestRemoteObject`), with `preconditions?`, if given, its
-generation and metageneration (`x-goog-if-generation-match`, `x-goog-if-metageneration-match`), so that an object that
-changed since they were read stays. The answer has code 204 (or 200) if the object was deleted, 412 if it changed, and
-404 if there is none.
+Deletes the object at `url` (with the cache token; see `requestRemoteObject`) only if it still has the generation
+`generation?` and the metageneration `metageneration?`, where given (`x-goog-if-generation-match`,
+`x-goog-if-metageneration-match`), so that an object that changed since they were read stays. The answer has code 204
+(or 200) if the object was deleted, 412 if it changed, and 404 if there is none.
 -/
 public def deleteRemoteObjectIf
-  (service : CacheService) (url : String) (preconditions? : Option (String × String))
+  (service : CacheService) (url : String) (generation? metageneration? : Option String)
 : LogIO RemoteObjectResponse :=
-  let headers := match preconditions? with
-    | some (generation, metageneration) =>
-      #["-H", s!"x-goog-if-generation-match: {generation}", "-H", s!"x-goog-if-metageneration-match: {metageneration}"]
-    | none => #[]
+  let headers :=
+    (generation?.map fun g => #["-H", s!"x-goog-if-generation-match: {g}"]).getD #[] ++
+    (metageneration?.map fun m => #["-H", s!"x-goog-if-metageneration-match: {m}"]).getD #[]
   service.requestRemoteObject url (#["-X", "DELETE"] ++ headers) (read := false)
 
 /--

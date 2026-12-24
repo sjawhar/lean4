@@ -283,11 +283,11 @@ public def SharedStore.backend (s : SharedStore) : Backend where
     unless r.code == 200 || r.code == 201 || r.code == 412 do error s!"{url}: HTTP {r.code}"
   removeMark name := do return ← tryLog do
     let url := s.service.remoteUsageUrl s!"gc/unreferenced/{name}"
-    let r ← s.service.deleteRemoteObjectIf url none
+    let r ← s.service.deleteRemoteObjectIf url none none
     unless r.code == 200 || r.code == 204 || r.code == 404 do error s!"{url}: HTTP {r.code}"
   delete path listed := do return ← tryLog do
     let url := s.service.remoteUsageUrl path
-    let r ← s.service.deleteRemoteObjectIf url (some (listed.generation, listed.metageneration))
+    let r ← s.service.deleteRemoteObjectIf url (some listed.generation) (some listed.metageneration)
     if r.code == 200 || r.code == 204 then return true
     if r.code == 412 || r.code == 404 then return false
     error s!"{url}: HTTP {r.code}"

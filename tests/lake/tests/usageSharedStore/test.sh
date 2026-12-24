@@ -412,6 +412,9 @@ build w15 "$work/w15" || fail "w15: the build failed (work/w15.out)"
 for m in Demo.N Demo.A Demo.B Demo.C; do compiled w15 $m store-unreadable; done
 unknown_summary w15 'each of its [0-9]+ reads failed: .*403'
 
+# Store retention: `usage-gc` on the shared and the local store, and the collector's permission rows (`gc_rows.sh`).
+source gc_rows.sh
+
 if [ $fails -gt 0 ]; then
   echo "$fails checks failed"
   exit 1
