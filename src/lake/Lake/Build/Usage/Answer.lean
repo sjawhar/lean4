@@ -153,6 +153,14 @@ def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Dige
     let cm ← a.closure.modules[i]?
     guard (cm.loaded.sha256.hex == c.contrib && cm.keyFor a.closure.inServer q == some c.view)
     return (i, c.module, c.digest)
+  -- mutant: a `tables` answer folds every closure module, an empty contribution for one with no item (not R2 sparse)
+  let held := if q.kind == .tables then
+      let holding := held.map (·.2.1)
+      held ++ ((List.range a.closure.modules.size).toArray.filterMap fun i => do
+        let cm ← a.closure.modules[i]?
+        guard (!holding.contains cm.name)
+        return (i, cm.name, Digest.absent))
+    else held
   let held := if held.size ≥ 2 then held.qsort (fun x y => x.1 < y.1) else held
   return held.map fun (_, m, d) => (m, d)
 
