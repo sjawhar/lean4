@@ -90,9 +90,13 @@ fails. machcsl also builds them offline, from a package `.kernel-facts/{SHA256.j
 before it installs them). `submit.sh --kernel-facts` gives each build that package:
 
 ```bash
-script/usage/capture/kernel_facts_submit.sh --commit SHA   # once per kernel-input digest
+script/usage/capture/kernel_facts_submit.sh --commit SHA [--toolchain OBJ@GEN#SHA256]   # once per kernel-input digest
 script/usage/capture/submit.sh --base SHA --head SHA --target ... --rev REV --kernel-facts
 ```
+
+`--toolchain` is the Lean installation of the commit's `lean-toolchain` (the release whose short hash its object name
+must hold), required when an action the producer runs uses the pinned Lean: since machcsl #6360 the dump and its
+provenance check write and read Lean files through the module writer, which reads headers with it.
 
 A package is keyed by the commit's kernel-input digest, the commit's own `tools/ut/materialize_kernel_lean.py`
 `input_trace()`, so one package serves every commit with the same inputs. Both scripts read it from the files of the
@@ -108,6 +112,11 @@ also says whether the vmlinux it built is the reference image's (`tools/linux/im
 `out/linux/LINUX-2693/kernel-facts/DIGEST/COMMIT12-TIME/`; `submit.sh` copies a package whose manifest says `ok` to
 `in/linux/LINUX-2693/kernel-facts/DIGEST/kernel-facts.tar` and refuses `--kernel-facts` for a commit whose digest has
 none. A capture with `--kernel-facts` is the corpus `CORPUS.kf`.
+
+`kernel_facts.py pin` reads `tools/ut/BUCK` with Python's parser in each form machcsl has used: the kernel build of the
+checkout (82705dbe), the build from the frozen snapshot behind the alias `kernel` (#6306, #6366), and the online graph of
+a BUCK with `-c kernel_facts.offline` (`read_config` at its default); anything else it refuses. `kernel_facts.py
+selftest` reads the three fixtures under `fixtures/kernel-facts/` and checks that each without its source pin is refused.
 
 ## The truth
 
