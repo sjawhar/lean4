@@ -6,6 +6,7 @@ Author: Leonardo de Moura
 */
 #include "util/macros.h"
 #include "runtime/object.h"
+#include <atomic>
 #include "githash.h"
 
 namespace lean {
@@ -49,7 +50,19 @@ extern "C" LEAN_EXPORT uint8 lean_system_platform_emscripten(obj_arg) {
 #endif
 }
 
-extern "C" object * lean_get_githash(obj_arg) { return lean_mk_string(LEAN_GITHASH); }
+/* The usage recorder (src/library/usage_digest.cpp) installs a hook that records a read of the build githash
+   (`toolchainInfo`) for the usage trace. A hook, not a call: in a static link libleanrt is resolved after
+   libleancpp, so it cannot reference a recorder there. */
+static std::atomic<void (*)(void)> g_githash_read_hook{nullptr};
+
+extern "C" LEAN_EXPORT void lean_set_githash_read_hook(void (*hook)(void)) {
+    g_githash_read_hook.store(hook, std::memory_order_release);
+}
+
+extern "C" LEAN_EXPORT object * lean_get_githash(obj_arg) {
+    if (void (*hook)(void) = g_githash_read_hook.load(std::memory_order_acquire)) hook();
+    return lean_mk_string(LEAN_GITHASH);
+}
 
 extern "C" LEAN_EXPORT uint8 lean_internal_has_llvm_backend(obj_arg) {
 #ifdef LEAN_LLVM
