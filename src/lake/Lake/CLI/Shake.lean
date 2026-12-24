@@ -186,7 +186,7 @@ structure State where
         m := m.insert c
     return m
   indirectModUses : Std.HashMap Name (Array ModuleIdx) :=
-    indirectModUseExt.getState env
+    allIndirectModUseIdxs env
   modNames : Array Name :=
     env.header.moduleNames
   modIdxs : Array ModuleIdx :=

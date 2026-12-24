@@ -255,15 +255,19 @@ structure EnvironmentHeader where
   Direct and transitive imports. Modules are given with their effective import modifiers, not their
   original ones. Each module is listed at most once, at the position of its `ModuleIdx`. Read through the recording
   `modules` and `importOf`.
+
+  The fields keep the order and the runtime types they had while `ModuleIdx` was `Nat`, and hold no handles: the
+  stage-1 build interprets stage-1 code over environments that the stage-0 compiler made.
   -/
   private modulesRaw : Array EffectiveImport := #[]
-  /-- The handle of each module of `modulesRaw`, at the same position. -/
-  private moduleIdxsRaw : Array ModuleIdx := modulesRaw.mapIdx fun idx mod => ⟨idx, mod.module⟩
   /-- The name of each module of `modulesRaw`, at the same position. Read through the recording `moduleNames`. -/
   private moduleNamesRaw : Array Name := modulesRaw.map (·.module)
-  /-- For `getModuleIdx?` -/
-  private moduleName2Idx : Std.HashMap Name ModuleIdx :=
-    moduleIdxsRaw.foldl (init := {}) fun m idx => m.insert idx.module idx
+  /-- The position of each module of `modulesRaw`, for `getModuleIdx?`. -/
+  private moduleName2Idx : Std.HashMap Name Nat := Id.run do
+    let mut m := {}
+    for _h : idx in [0:modulesRaw.size] do
+      m := m.insert modulesRaw[idx].module idx
+    return m
   /--
   Subset of `modulesRaw` for which `importAll` is `true`. This is assumed to be a much smaller set so
   we precompute it instead of iterating over all of `modulesRaw` multiple times. However, note that
@@ -275,6 +279,19 @@ structure EnvironmentHeader where
   `ModuleUsage.importClosures`). -/
   private moduleDataSealed : SealedData (Array ModuleData) := .mk #[]
   deriving Nonempty
+
+/-- The handle of the module at position `idx` of `modulesRaw`, for the positions the imported-constants views hold.
+Records nothing. -/
+private def EnvironmentHeader.moduleIdxAt! (self : EnvironmentHeader) (idx : Nat) : ModuleIdx :=
+  ⟨idx, self.moduleNamesRaw[idx]!⟩
+
+/-- The handles of `modulesRaw`, at the same positions. Records nothing. -/
+private def EnvironmentHeader.moduleIdxsRaw (self : EnvironmentHeader) : Array ModuleIdx :=
+  self.moduleNamesRaw.mapIdx fun idx mod => ⟨idx, mod⟩
+
+/-- The handle of the imported module `mod`, if the closure has it. Records nothing. -/
+private def EnvironmentHeader.moduleIdxRaw? (self : EnvironmentHeader) (mod : Name) : Option ModuleIdx :=
+  self.moduleName2Idx[mod]?.map (⟨·, mod⟩)
 
 /--
 Direct and transitive imports, each at the position of its `ModuleIdx`, with their effective import modifiers. A read
@@ -309,11 +326,6 @@ def EnvironmentHeader.importOf (self : EnvironmentHeader) (idx : ModuleIdx) : Ef
 def EnvironmentHeader.anyRuntimeIRUnder (self : EnvironmentHeader) (pfx : Name) : Bool :=
   noteModulesUnderAnyRuntimeIR pfx <|
     self.modulesRaw.any fun mod => pfx.isPrefixOf mod.module && mod.irPhases != .comptime
-
-/-- The handle of the module at position `idx` of `modulesRaw`, for the positions the imported-constants views hold.
-Records nothing. -/
-private def EnvironmentHeader.moduleIdxAt! (self : EnvironmentHeader) (idx : Nat) : ModuleIdx :=
-  self.moduleIdxsRaw[idx]!
 
 /-- The module-data array exposes imported declarations and ordered module headers, so a read records all imported
 kernel data (`noteFoundAll`), the headers (`noteUsageHeaders`) and the closure's module list (`noteModuleList`); each
@@ -1597,7 +1609,7 @@ data would refuse every such module's skip.
 @[noinline]
 def moduleDeclares (env : Environment) (mod : Name) (n : Name) : Bool :=
   noteFound n <| noteModuleMember mod <| match env.header.moduleName2Idx[mod]? with
-  | some idx => env.header.moduleDataSealed.get[idx.idx]?.any fun d => d.constTrie.find? n |>.isSome
+  | some idx => env.header.moduleDataSealed.get[idx]?.any fun d => d.constTrie.find? n |>.isSome
   | none     => false
 
 /--
@@ -1682,9 +1694,9 @@ def dropImportedLookupCaches (env : Environment) : BaseIO Unit := do
     kenv.allImportedConstsRaw.dropCache
 
 /-- The handle of the imported module `moduleName`, if the closure has it. Records a `module` question for it
-(`noteModuleMember`), whose answer is the module's level in the closure or its absence. -/
+(`noteModuleMember`), whose answer is the module's whole effective import in the closure, or its absence. -/
 def getModuleIdx? (env : Environment) (moduleName : Name) : Option ModuleIdx :=
-  noteModuleMember moduleName env.header.moduleName2Idx[moduleName]?
+  noteModuleMember moduleName (env.header.moduleIdxRaw? moduleName)
 
 end Environment
 
@@ -2320,10 +2332,10 @@ def registerEnvExtension {σ : Type} (mkInitial : IO σ)
 
 private def mkInitialExtensionStates : IO (Array EnvExtensionState) := EnvExtension.mkInitialExtStates
 
-/-- For each imported kernel constant that several modules declare, those modules in import order
+/-- For each imported kernel constant that several modules declare, the positions of those modules in import order
 (`ImportedConsts.collectDuplicates` over the private trees, on first use): the import keeps a copy chosen from all of
 theirs (`resolveImportedEntry`). Set by `finalizeImport`. -/
-private builtin_initialize kernelDeclarersExt : EnvExtension (Thunk (Std.HashMap Name (Array ModuleIdx))) ←
+private builtin_initialize kernelDeclarersExt : EnvExtension (Thunk (Std.HashMap Name (Array Nat))) ←
   registerEnvExtension (pure (.pure {})) (asyncMode := .local)
 
 /-- The modules that declare the imported kernel constant `declName`, in import order, when that is not just
@@ -2338,7 +2350,7 @@ def Environment.getKernelDeclarersIfOther? (env : Environment) (declName : Name)
   -- safety: `kernelDeclarersExt` is private and its state is of type `σ`; it is fixed at import, so its reads need no
   -- dependency recording
   match (ImportedConsts.forceShared (unsafe kernelDeclarersExt.getStateImpl env.base.private.extensions))[declName]? with
-  | some ks => some ks
+  | some ks => some (ks.map env.header.moduleIdxAt!)
   | none => do
     let (_, i₀) ← env.base.private.allImportedConstsRaw.findEntryCachedRaw? declName
     if resolved.any (·.idx == i₀) then none else some #[env.header.moduleIdxAt! i₀]
@@ -2351,7 +2363,8 @@ readers, which `import all` this file, may call it: the usage writer (`ModuleUsa
 -/
 private def Environment.getImportedKernelDuplicatesRaw (env : Environment) : Array (Name × Array ModuleIdx) :=
   -- safety: as in `getKernelDeclarersIfOther?`
-  (ImportedConsts.forceShared (unsafe kernelDeclarersExt.getStateImpl env.base.private.extensions)).toArray
+  (ImportedConsts.forceShared (unsafe kernelDeclarersExt.getStateImpl env.base.private.extensions)).toArray.map
+    fun (n, ks) => (n, ks.map env.header.moduleIdxAt!)
 
 /-- The imported kernel constants that several modules declare, each with those modules in import order: the import
 keeps a copy chosen from all of theirs. A read records that the module of every imported name was read
@@ -3650,12 +3663,10 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
     ImportedConsts.mergeModuleTreesLazy publicTrees (resolveImportedEntry publicFind?)
 
   let exts ← mkInitialExtensionStates
-  let moduleIdxsRaw := modules.mapIdx fun idx mod => ModuleIdx.mk idx mod.module
   -- the kernel constants several modules declare, from all private trees (no `covered` mask: the usage data needs
   -- every such name, not only those `checkImportConflicts` has not certified already)
-  let kernelDeclarers : Thunk (Std.HashMap Name (Array ModuleIdx)) := .mk fun _ =>
-    (ImportedConsts.collectDuplicates privTrees #[]).foldl (init := {}) fun m d =>
-      m.insert d.name (d.entries.map (moduleIdxsRaw[·.2]!))
+  let kernelDeclarers : Thunk (Std.HashMap Name (Array Nat)) := .mk fun _ =>
+    (ImportedConsts.collectDuplicates privTrees #[]).foldl (init := {}) fun m d => m.insert d.name (d.entries.map (·.2))
   -- safety: as in `modifyState`
   let exts := unsafe kernelDeclarersExt.setStateImpl exts kernelDeclarers
   let privateBase : Kernel.Environment := {
@@ -3669,7 +3680,6 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
     header     := {
       trustLevel, imports, moduleDataSealed := .mk moduleData, isModule
       modulesRaw   := modules.map fun m => { m.toEffectiveImport with hasIR := !m.irParts.isEmpty }
-      moduleIdxsRaw
       regions      := modules.flatMap (·.parts.map (·.2)) ++ modules.flatMap (·.irParts.map (·.2))
     }
   }

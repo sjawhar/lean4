@@ -24,21 +24,27 @@ public structure IndirectModUse where
   declName : Name
 deriving BEq
 
-public builtin_initialize indirectModUseExt : SimplePersistentEnvExtension IndirectModUse (Std.HashMap Name (Array ModuleIdx)) ←
-  -- A simple extension's registration, with an import callback that also reads the module handles, to key its state:
-  -- the callback is still pure, as a handle's position is read only through its recording readers (`ModuleIdx.toNat`).
-  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some true }) (exportStateImports := false) {
-    mkInitial := pure ([], {})
-    addImportedFn es := do
-      let modIdxs := (← read).env.header.moduleIdxsRaw
-      let mut s : Std.HashMap Name (Array ModuleIdx) := {}
-      for es in es, modIdx in modIdxs do
+/-- For each declaration, the positions of the imported modules that gave it a non-local attribute
+(`recordIndirectModUse`), in import order. Private, so that code gets them only as handles (`indirectModUseIdxs`):
+positions, not handles, as the stage-1 build interprets this file's code over the state the stage-0 compiler made. -/
+public structure IndirectModUseIdxs where
+  private mk ::
+  private positions : Std.HashMap Name (Array Nat)
+
+/-- No declaration with an indirect module use. -/
+public def IndirectModUseIdxs.empty : IndirectModUseIdxs := ⟨{}⟩
+
+public instance : Inhabited IndirectModUseIdxs := ⟨.empty⟩
+
+public builtin_initialize indirectModUseExt : SimplePersistentEnvExtension IndirectModUse IndirectModUseIdxs ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn s _ := s
+    addImportedFn es := Id.run do
+      let mut s : Std.HashMap Name (Array Nat) := {}
+      for es in es, modIdx in 0...* do
         for e in es do
           s := s.alter e.declName (·.getD #[] |>.push modIdx)
-      return ([], s)
-    addEntryFn := fun (entries, s) e => (e :: entries, s)
-    exportEntriesFnEx _ s := .uniform s.1.reverse.toArray
-    statsFn s := format "number of local entries: " ++ format s.1.length
+      return ⟨s⟩
     asyncMode := .sync
   }
 
@@ -49,7 +55,15 @@ public def getIndirectModUses (env : Environment) (modIdx : ModuleIdx) : Array I
 only caller, `indirectExtraModUses`, records the lookup, and the extra module use recorded for each is the read's only
 effect. -/
 @[noinline] def indirectModUseIdxs (env : Environment) (declName : Name) : Array ModuleIdx :=
-  (PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2[declName]?.getD #[]
+  ((PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2.positions[declName]?.getD
+    #[]).map env.header.moduleIdxAt!
+
+/-- For each declaration, the imported modules that gave it a non-local attribute (`recordIndirectModUse`), for
+`lake shake`. A read records that the module of every imported name was read (`noteAllResolved`), as
+`indirectExtraModUses` records the module of one name. -/
+@[noinline] public def allIndirectModUseIdxs (env : Environment) : Std.HashMap Name (Array ModuleIdx) :=
+  noteAllResolved <| (PersistentEnvExtension.getStateRaw (asyncMode := .local) indirectModUseExt env).2.positions.fold
+    (init := {}) fun m n is => m.insert n (is.map env.header.moduleIdxAt!)
 
 variable [Monad m] [MonadEnv m] [MonadTrace m] [MonadOptions m] [MonadRef m] [AddMessageContext m]
 

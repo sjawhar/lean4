@@ -218,7 +218,7 @@ unsafe def runInitAttrsForModules
     throw <| IO.userError "`enableInitializersExecution` must be run before reusing a `--incr-load` snapshot"
   for modIdx in modIdxs do
     if h : modIdx < env.header.modulesRaw.size then
-      runInitAttrForMod env opts env.header.modulesRaw[modIdx] env.header.moduleIdxsRaw[modIdx]!
+      runInitAttrForMod env opts env.header.modulesRaw[modIdx] (env.header.moduleIdxAt! modIdx)
 
 /--
 `getRegularInitAttrModIdxs` without its record of a read of each module's entries (`noteUsageModule`), for the
