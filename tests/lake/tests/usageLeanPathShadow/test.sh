@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# A closure module that the compile's setup does not name (a toolchain module) is loaded through the search path, where
-# `lean` puts the toolchain's `lib/lean` last (PC17). A workspace library directory that holds a toolchain-named file
-# therefore shadows the toolchain's module, and the decision must not keep over it: it compiles on `binding`, naming
-# the module. Rows, each on an empty build directory of the workspace `ws`, whose module `T.K` has a store entry:
-#   control  nothing shadows: kept
-#   shadow   the dependency's library directory holds `Init/Prelude.olean` with other bytes (the toolchain's, one byte
-#            changed): binding (the decision is what is checked; the compile over it may fail)
-#   shadowir the dependency's library directory holds `Init/Prelude.olean` with the toolchain's bytes and an
-#            `Init/Prelude.ir` with other bytes beside it: binding
-#   reorder  a second dependency whose library directory holds no toolchain-named file, required first, so the search
-#            path's order changes and nothing shadows: kept
-# and, guarding every reuse route, not only the decision (PC17 r2, `resolveSearchLoads`):
-#   warm     the shadow planted beside a warm build directory (`T.K`'s outputs and trace in place): not replayed
-#   restore  the shadow planted, `T.K`'s outputs in Lake's artifact cache by input hash: not restored
-#   rootmiss the dependency's library directory holds an `Init` directory without `Prelude.olean`: `lean` takes that
-#            root for every `Init` module (the first root holding the package wins) and finds no file there, so the
-#            module resolves nowhere: binding
+# PC17 (r4): a closure module the compile's setup does not name used to be loaded through the search path, where `lean`
+# puts the toolchain's `lib/lean` last, so a workspace library directory holding a toolchain-named file shadowed the
+# toolchain's module (for the compile, and for every reuse of its outputs). With `importArtsComplete`, the setup names
+# every closure module, toolchain modules at their admitted paths, and a compile never reads a shadow. Each row plants a
+# shadow in the library directory of `ws`'s dependency `dep` and requires what the shadow cannot change: a compile with
+# it present (the decision off, so it compiles) gives `T.K` the outputs of the unshadowed control compile, and a reuse
+# with it present leaves those outputs.
+#   shadow    `Init/Prelude.olean` with other bytes (the toolchain's, one byte changed)
+#   shadowir  `Init/Prelude.olean` with the toolchain's bytes and an `Init/Prelude.ir` with other bytes beside it
+#   rootmiss  an `Init` directory without `Prelude.olean`: the search path's first root holding a package wins, so
+#             a load through it would find no file
+#   warm      the shadow (other bytes) planted beside a warm build directory, then a build: the outputs stay the
+#             control's
+#   restore   the shadow planted, the build directory emptied, Lake's artifact cache on and restoring: the outputs are the
+#             control's
+#   reorder   a second dependency, which holds no toolchain-named file, required first (the search path's order changes
+#             and nothing shadows): the decision keeps
 source ../common.sh
 
 ./clean.sh
@@ -37,97 +37,88 @@ ws_lakefile() {  # ws_lakefile DEP...: the workspace requiring DEP... in that or
     printf '[[lean_lib]]\nname = "T"\n'; } > "$W/ws/lakefile.toml"
 }
 ws_lakefile dep
-printf 'def T.k : Nat := 2 + 3\ntheorem T.kk : T.k = 5 := rfl\n' > "$W/ws/T/K.lean"
-(cd "$W/ws" && test_run build T.K)
+printf 'def T.k : Nat := 2 + 3\ntheorem T.kk : T.k = 5 := rfl\n#eval T.k\n' > "$W/ws/T/K.lean"
 (cd "$W/dep" && test_run build D)
 (cd "$W/dep2" && test_run build E)
+OUT=$W/ws/.lake/build/lib/lean/T/K
+IR=$W/ws/.lake/build/ir/T/K.c
 
-# fresh NAME: an empty build directory of `ws`, then `lake build -v T.K`, its decisions in NAME.dec; sets `rc`
-fresh() {
-  rm -rf "$W/ws/.lake/build"
+# build NAME [ARGS...]: `lake build -v T.K ARGS` in `ws`, its output in NAME.log and its decisions in NAME.dec; sets `rc`
+build() {
+  local name=$1; shift
   rc=0
-  (cd "$W/ws" && LAKE_USAGE_DECISIONS="$W/$1.dec" "$LAKE" build -v T.K) > "$W/$1.log" 2>&1 || rc=$?
-  cat "$W/$1.log"
+  (cd "$W/ws" && LAKE_USAGE_DECISIONS="$W/$name.dec" "$LAKE" build -v T.K "$@") > "$W/$name.log" 2>&1 || rc=$?
+  cat "$W/$name.log"
 }
+# The control: the compile with nothing shadowing, its outputs kept for the rows
+build control
+test_exp $rc = 0
+cp "$OUT.olean" "$W/control.olean"
+cp "$IR" "$W/control.c"
+
 fails=0
-row() {  # row NAME keep|binding
-  if [ "$2" = keep ]; then
-    if usage_kept "$W/$1.dec" T.K; then echo "EXPECT ok: $1: T.K kept"; else echo "FAILURE: $1: T.K not kept"; fails=$((fails + 1)); fi
+SH=$W/dep/.lake/build/lib/lean/Init
+plant() {  # plant KIND: the shadow of row KIND
+  rm -rf "$SH"; mkdir -p "$SH"
+  case $1 in
+    other) cp "$PRELUDE.olean" "$SH/Prelude.olean"; printf 'x' >> "$SH/Prelude.olean" ;;
+    ir) cp "$PRELUDE.olean" "$SH/Prelude.olean"
+      if [ -f "$PRELUDE.ir" ]; then cp "$PRELUDE.ir" "$SH/Prelude.ir"; fi
+      printf 'x' >> "$SH/Prelude.ir" ;;
+    rootmiss) printf 'not a module\n' > "$SH/README" ;;
+  esac
+}
+# same NAME: the build of NAME succeeded and left `T.K` with the control's outputs
+same() {
+  if [ "$rc" = 0 ] && cmp -s "$W/control.olean" "$OUT.olean" && cmp -s "$W/control.c" "$IR"; then
+    echo "EXPECT ok: $1: T.K has the control's outputs"
   else
-    if usage_compiled "$W/$1.dec" T.K binding; then echo "EXPECT ok: $1: T.K compiles on binding"
-    else echo "FAILURE: $1: T.K does not compile on binding: $(usage_decision "$W/$1.dec" T.K verdict) $(usage_decision "$W/$1.dec" T.K rule)"; fails=$((fails + 1)); fi
+    echo "FAILURE: $1: exit $rc; T.K's outputs are not the control's: $(cmp "$W/control.olean" "$OUT.olean" 2>&1 | head -n 1)"
+    fails=$((fails + 1))
   fi
 }
-
-SH=$W/dep/.lake/build/lib/lean/Init
-fresh control
-row control keep
-
-mkdir -p "$SH"
-cp "$PRELUDE.olean" "$SH/Prelude.olean"
-python3 - "$SH/Prelude.olean" <<'EOF'
-import sys
-p = sys.argv[1]
-b = bytearray(open(p, "rb").read())
-b[-1] ^= 1
-open(p, "wb").write(bytes(b))
-EOF
-cmp -s "$PRELUDE.olean" "$SH/Prelude.olean" && { echo "FAILURE: UNKNOWN: the shadow has the toolchain's bytes"; exit 1; }
-fresh shadow
-row shadow binding
-rm -rf "$SH"
-
-mkdir -p "$SH"
-cp "$PRELUDE.olean" "$SH/Prelude.olean"
-if [ -f "$PRELUDE.ir" ]; then cp "$PRELUDE.ir" "$SH/Prelude.ir"; else printf 'x' > "$SH/Prelude.ir"; fi
-printf 'x' >> "$SH/Prelude.ir"
-fresh shadowir
-row shadowir binding
-rm -rf "$SH"
-
-# rootmiss: an `Init` directory in the dependency's library directory, without `Prelude.olean`
-mkdir -p "$SH"
-printf 'not a module\n' > "$SH/README"
-fresh rootmiss
-row rootmiss binding
-rm -rf "$SH"
-
-# not_reused NAME: the build of NAME neither replayed, restored nor kept `T.K`
-not_reused() {
-  if grep -qE '(Replayed|Restored|Unpacked|Fetched|Kept) T\.K\b' "$W/$1.log" || usage_kept "$W/$1.dec" T.K 2>/dev/null; then
-    echo "FAILURE: $1: T.K was reused over the shadow: $(grep -E '(Replayed|Restored|Unpacked|Fetched|Kept) T\.K\b' "$W/$1.log" | head -n 1)"
-    fails=$((fails + 1))
-  else echo "EXPECT ok: $1: T.K not reused"; fi
+# compiled NAME: a compile with the shadow present, the decision off and the build directory empty
+compiled() {
+  rm -rf "$W/ws/.lake/build"
+  usage_cutoff_off "$W/ws"
+  build "$1"
+  rm -f "$(usage_store "$W/ws")/ctl/cutoff"
+  same "$1"
 }
-# warm: `T.K` built (outputs and trace in place), then the shadow planted
-rm -rf "$W/ws/.lake/build"
-(cd "$W/ws" && test_run build T.K)
-mkdir -p "$SH"
-cp "$PRELUDE.olean" "$SH/Prelude.olean"
-printf 'x' >> "$SH/Prelude.olean"
-rc=0
-(cd "$W/ws" && LAKE_USAGE_DECISIONS="$W/warm.dec" "$LAKE" build -v T.K) > "$W/warm.log" 2>&1 || rc=$?
-cat "$W/warm.log"
-not_reused warm
+
+for kind in other ir rootmiss; do
+  plant $kind
+  compiled "shadow-$kind"
+done
 rm -rf "$SH"
 
-# restore: `T.K`'s outputs in Lake's artifact cache by input hash (a build with the cache on), then the shadow planted
-# and the build directory emptied, with the cache on and restoring
+# warm: the control's build directory in place, then the shadow, then a build
+rm -rf "$W/ws/.lake/build"
+build warm-base
+plant other
+build warm
+same warm
+rm -rf "$SH"
+
+# restore: the outputs in Lake's artifact cache by input hash, then the shadow and an empty build directory
 export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
 rm -rf "$W/ws/.lake/build"
-(cd "$W/ws" && test_run build T.K)
-mkdir -p "$SH"
-cp "$PRELUDE.olean" "$SH/Prelude.olean"
-printf 'x' >> "$SH/Prelude.olean"
-fresh restore
-not_reused restore
+build restore-base
+plant other
+rm -rf "$W/ws/.lake/build"
+build restore
+same restore
 rm -rf "$SH"
 export LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
 
+# reorder: nothing shadows, the search path's order changes
 ws_lakefile dep2 dep
 (cd "$W/ws" && test_run update)
-fresh reorder
-row reorder keep
+rm -rf "$W/ws/.lake/build"
+build reorder
+if usage_kept "$W/reorder.dec" T.K; then echo "EXPECT ok: reorder: T.K kept"
+else echo "FAILURE: reorder: T.K not kept"; fails=$((fails + 1)); fi
+same reorder
 
 if [ $fails -gt 0 ]; then echo "FAILURE: $fails rows failed"; exit 1; fi
-echo "a shadowed toolchain module is never kept over, and a reorder that shadows nothing keeps"
+echo "no compile and no reuse depends on a shadow of a toolchain module"
