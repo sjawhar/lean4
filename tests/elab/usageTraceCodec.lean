@@ -10,7 +10,8 @@ order, a row twice, sealed readers out of order or twice, trailing bytes, a wron
 question-table digest (for a contribution record, a view's `moduleDigest` that is not its rows' digest, and a row of a
 view it does not list), and a record over 256 MiB; a record of exactly 256 MiB is refused for its bytes, not its size.
 `version?` reads the version alone. The recorders of C1 rows 19 to 24 record nothing before imported-read recording is
-on, and what they are given after, attributed to the command that read. -/
+on, and what they are given after, attributed to the command that read. An independent reader of the layout checks the
+golden hex against the values below: `python3 tests/elab/usageTraceCodec.qrecords.py`. -/
 open Lean ModuleUsage
 
 def hex (b : ByteArray) : String :=
