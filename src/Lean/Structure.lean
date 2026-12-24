@@ -143,8 +143,10 @@ def setStructureParents [Monad m] [MonadEnv m] [MonadError m] (structName : Name
 @[noinline]
 def getStructureInfo? (env : Environment) (structName : Name) : Option StructureInfo :=
   match env.getModuleIdxFor? structName with
-  | some modIdx => noteFound structName <|
-    structureExt.getModuleEntriesRaw env modIdx |>.binSearch { structName } StructureInfo.lt
+  | some modIdx =>
+    -- usage selector: provider
+    noteFoundProvider structName <|
+      structureExt.getModuleEntriesRaw env modIdx |>.binSearch { structName } StructureInfo.lt
   | none        => (structureState env).map.find? structName
 
 /--

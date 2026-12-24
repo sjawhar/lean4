@@ -5,7 +5,11 @@ that read it, including a theorem whose proof elaborates asynchronously (`Elab.a
 that a linter registered by the imported module makes in each command's asynchronous linter task, and no question
 without a command. A local declaration's docstring read by one command, replaced by a later command
 (`addDocStringCore`) and read again shows two different local answers, under the two reading commands. The imported
-module's own compile writes its `.qcontrib` (one `plain` view holding its constants) and its `.qtimes`. -/
+module's own compile writes its `.qcontrib` (one `plain` view holding its constants) and its `.qtimes`.
+
+Each constant lookup is asked through the view it went through (R6): in a `module` file, a public signature's lookup
+goes through the public base (`publicConst`) and a private body's through the private base (`privateConst`), never
+both; in a non-module file every lookup goes through the private base. -/
 open Lean ModuleUsage
 
 def libSrc : String := "import Lean
@@ -29,6 +33,17 @@ run_cmd addDocStringCore ``loc \"second\"
 run_cmd do logInfo m!\"{(← findDocString? (← getEnv) ``loc).getD \"\"}\"
 "
 
+def modLibSrc : String := "module
+public def C.pub : Nat := 1
+public def C.hid : Nat := 2
+"
+
+def modMainSrc : String := "module
+public import C
+public def d1 (_ : Fin C.pub) : Nat := 0
+def d2 : Nat := C.hid
+"
+
 def require (ok : Bool) (msg : String) : IO Unit := unless ok do throw (IO.userError msg)
 
 def compile (dir : System.FilePath) (mod : String) (extra : Array String) : IO Unit := do
@@ -39,9 +54,9 @@ def compile (dir : System.FilePath) (mod : String) (extra : Array String) : IO U
     args := #[s!"--root={dir}", "-o", s!"{mod}.olean"] ++ extra ++ #[s!"{mod}.lean"] }
   require (out.exitCode == 0) s!"lean {mod} failed ({out.exitCode}):\n{out.stdout}\n{out.stderr}"
 
-/-- Whether `q` names a declaration of `A` or the local `loc`: the reads the commands above make on purpose. -/
+/-- Whether `q` names a declaration of `A`, `C` or the local `loc`: the reads the commands above make on purpose. -/
 def ofInterest (q : Question) : Bool :=
-  q.names.any fun n => n.getRoot == `A || n == `loc
+  q.names.any fun n => n.getRoot == `A || n.getRoot == `C || n == `loc
 
 #eval show IO Unit from IO.FS.withTempDir fun dir => do
   IO.FS.writeFile (dir / "A.lean") libSrc
@@ -72,3 +87,20 @@ def ofInterest (q : Question) : Bool :=
   IO.println s!"unattributed questions: {t.unattributed.size}"
   for i in t.unattributed[:5] do
     IO.println s!"  {t.questions[i]!.1}"
+  -- the module files: each lookup through the view it went through
+  IO.FS.writeFile (dir / "C.lean") modLibSrc
+  compile dir "C" #[]
+  IO.FS.writeFile (dir / "D.lean") modMainSrc
+  compile dir "D" #["--qtrace=D.qtrace", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}"]
+  let t ← IO.ofExcept <| Trace.decode? (← IO.FS.readBinFile (dir / "D.qtrace"))
+  let src := modMainSrc.toUTF8
+  for c in t.commands do
+    let line := (String.fromUTF8! (src.extract c.startPos c.stopPos)).splitOn "\n" |>.head!
+    IO.println s!"D command {c.idx}: {line}"
+    for i in c.questions do
+      let (q, _) := t.questions[i]!
+      if ofInterest q && q.kind == .const then IO.println s!"  {q}"
+  let through (n : Name) (s : Selector) : Bool :=
+    t.questions.any fun (q, _) => q.kind == .const && q.names == #[n] && q.selector == s
+  IO.println s!"C.hid (a private body's lookup) through publicConst: {through `C.hid .publicConst}; \
+    C.pub (a public signature's lookup) through publicConst: {through `C.pub .publicConst}"

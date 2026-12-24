@@ -107,12 +107,15 @@ private def Asked.ask (a : Asked) (q : Question) (by_ : Attribution) : Asked :=
 
 /-- The selectors a recorder kind's reads go through (R6): the union of the selectors of the accessors that call the
 kind's recorder (`tests/elab/usageAccessorCensus.lean` checks every call site against it). A read whose accessor the
-recorder cannot tell becomes a question under each of them. -/
+recorder cannot tell becomes a question under each of them: a by-name read through an unknown view (`noteFound`, 1),
+a kernel unfolding (9), whose kernel environment's base the recorder does not see, and the all-at-once reads. -/
 def selectorsOf : UInt8 → Array Selector
   | 1 => #[.publicConst, .privateConst, .provider]
   | 9 => #[.publicConst, .privateConst]
   | 10 => #[.publicConst, .privateConst, .provider, .loaded]
-  | 2 | 11 => #[.provider]
+  | 18 => #[.publicConst]
+  | 19 => #[.privateConst]
+  | 2 | 11 | 20 => #[.provider]
   | 4 | 6 => #[.loaded, .ir]
   | 3 | 5 | 7 | 8 => #[.loaded]
   | _ => #[.closure]
@@ -129,7 +132,7 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
         else some { acc with io := acc.io.push s!"no module rows:{extName}" }
       | none => some { acc with io := acc.io.push s!"unknown extension:{extName}" }
   match r.kind with
-  | 1 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .exact }
+  | 1 | 18 | 19 | 20 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .exact }
   | 2 => each acc fun s => { kind := .resolve, names := #[r.a], selector := s }
   | 3 =>
     match exts.find? r.a with
@@ -460,11 +463,20 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   for x in (← persistentEnvExtensionsRef.get) do exts := exts.insert x.name { ext := x }
   let mut asked : Asked := {}
   for r in snap.reads do asked := questionsOf env exts r asked
-  -- the constants each command's terms name, read through either constant map
+  -- the constants each command's terms name, through the views the command found them in (a `provider` read gives the
+  -- loaded view, as `privateConst` does); through either constant map when it recorded no lookup of the name
+  let mut foundVia : Std.HashMap (Attribution × Name) (Array Selector) := {}
+  for r in snap.reads do
+    let sels : Array Selector := match r.kind with
+      | 1 => #[.publicConst, .privateConst] | 18 => #[.publicConst] | 19 | 20 => #[.privateConst] | _ => #[]
+    unless sels.isEmpty do
+      foundVia := foundVia.alter (r.cmd, r.a) fun ss? => some (sels.foldl (fun ss s =>
+        if ss.contains s then ss else ss.push s) (ss?.getD #[]))
   for (used, k) in inputs.cmdUsed.zipIdx do
+    let by_ := k.toUInt64 + 2
     for n in used.toArray do
-      for s in #[Selector.publicConst, .privateConst] do
-        asked := asked.ask { kind := .const, names := #[n], selector := s, field := .semantic } (k.toUInt64 + 2)
+      for s in (foundVia[(by_, n)]?).getD #[.publicConst, .privateConst] do
+        asked := asked.ask { kind := .const, names := #[n], selector := s, field := .semantic } by_
   -- what the module's outputs and its interpreted code depend on, and the derived names the compiler reads with them
   let mut roots : Std.HashSet Name := {}
   for n in snap.interpreted.toArray do roots := roots.insert n

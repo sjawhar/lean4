@@ -1616,14 +1616,14 @@ Checks whether module `mod` declares `n`, consulting only that module's own data
 containment check for `mod`'s private names, which only `mod` itself can declare; auto-generated
 auxiliary theorems about another module's private declaration (`congr_simp` etc.) are persisted
 by the generating module instead but remain reachable as reserved names, which callers must check
-separately. The read records a by-name read of `n` (`noteFound`), as a lookup in the imported view
+separately. The read records a by-name read of `n` (`noteFoundProvider`), as a lookup in the imported view
 does: name resolution under `import all` asks it for every identifier, so a record of all imported
 data would refuse every such module's skip.
 -/
 @[noinline]
 def moduleDeclares (env : Environment) (mod : Name) (n : Name) : Bool :=
   -- usage selector: provider
-  noteFound n <|
+  noteFoundProvider n <|
     -- usage selector: closure
     noteModuleMember mod <| match env.header.moduleName2Idx[mod]? with
   | some idx => env.header.moduleDataSealed.get[idx]?.any fun d => d.constTrie.find? n |>.isSome
@@ -2396,13 +2396,13 @@ def Environment.getImportedKernelDuplicates (env : Environment) : Array (Name ×
   noteAllResolved env.getImportedKernelDuplicatesRaw
 
 /-- The kernel data of the imported constant `n` with the first module declaring it. Despite its name, the read
-records `n` as found (`noteFound`), as `Environment.find?` does. -/
+records `n` as found through the private base's view (`noteFoundIn`, selector `privateConst`). -/
 @[noinline]
 def Environment.findImportedRaw? (env : Environment) (n : Name) : Option (ConstantInfo × ModuleIdx) :=
   (env.base.private.allImportedConstsRaw.findEntryCached? n).map fun (c, i) => (c, env.header.moduleIdxAt! i)
 
 /--
-`findImportedRaw?` without its record of a by-name read (`noteFound`), which also records the name as resolved.
+`findImportedRaw?` without its record of a by-name read (`noteFoundIn`), which also records the name as resolved.
 
 A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: the usage writer's walk of kernel references
@@ -3691,6 +3691,7 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
   let publicFind? := (ImportedConsts.mergeModuleTreesLazy publicTrees).findRaw?
   let publicImported ← withCache <|
     ImportedConsts.mergeModuleTreesLazy publicTrees (resolveImportedEntry publicFind?)
+  noteConstViews privImported publicImported
 
   let exts ← mkInitialExtensionStates
   -- the kernel constants several modules declare, from all private trees (no `covered` mask: the usage data needs

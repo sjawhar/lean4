@@ -508,11 +508,11 @@ static __attribute__((noinline)) lean_obj_res find_cached(b_lean_obj_arg root, b
     return find_cached_in<false>(g_global_cache, root, n, e_out);
 }
 
-extern "C" void lean_usage_record_found(b_lean_obj_arg n);
+extern "C" void lean_usage_record_found_in(b_lean_obj_arg root, b_lean_obj_arg n);
 extern "C" lean_obj_res lean_usage_note_resolved(b_lean_obj_arg n, lean_obj_arg x);
 
 extern "C" LEAN_EXPORT lean_obj_res lean_imported_consts_find_entry_cached(b_lean_obj_arg root, b_lean_obj_arg n) {
-    lean_usage_record_found(n);
+    lean_usage_record_found_in(root, n);
     entry * e;
     return find_cached(root, n, &e);
 }
