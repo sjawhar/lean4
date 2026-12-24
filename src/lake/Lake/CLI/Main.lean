@@ -1248,7 +1248,7 @@ protected def explain : CliM PUnit := do
   Lake.Usage.explain ws (mkBuildConfig opts) mod json
 
 /-- The local store (`Lake.Usage.Store.local`) of the workspace in the current directory, if it has a configuration. -/
-def localStoreRoot? (opts : LakeOptions) : CliM (Option System.FilePath) := do
+def localStoreRoot? (opts : LakeOptions) : CliStateM (Option System.FilePath) := do
   let cfg ← mkLoadConfig opts
   if (← configFileExists cfg.configFile) then
     return some ((← loadWorkspaceRoot cfg).lakeCache.dir / "usage" / "v1")
