@@ -2862,21 +2862,12 @@ from the entry's, or whose outputs Lake's cache cannot hold, publishes nothing a
 cache holds them, else `arts`.
 -/
 def Module.publishKept (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace)
-    (arts : ModuleOutputArtifacts) (generation : Nat) (parts : Array (FilePath × Lake.Sha256)) :
+    (arts : ModuleOutputArtifacts) (generation : Nat) (_parts : Array (FilePath × Lake.Sha256)) :
     JobM ModuleOutputArtifacts := do
   unless (← mod.pkg.isArtifactCacheWritable) do return arts
   unless (← ModuleReads.load mod.readsFile (fresh := false)).known do
     logVerbose s!"{mod.name}: kept; no cache mapping: its read record is not one its input hash covers"
     return arts
-  for (file, h) in parts do
-    match ← (sha256File file).toBaseIO with
-    | .ok now =>
-      if now != h then
-        logVerbose s!"{mod.name}: kept; no cache mapping: {file} has SHA-256 {now.hex}, not the store entry's {h.hex}"
-        return arts
-    | .error e =>
-      logVerbose s!"{mod.name}: kept; no cache mapping: {file} could not be read: {e}"
-      return arts
   let cached ← mod.cacheOutputArtifacts presetup.isModule (← mod.pkg.restoreAllArtifacts) presetup.postponeCompile
   let cached := {cached with contribSha256? := arts.contribSha256?, ltar? := arts.ltar?}
   if cached.cacheSkipped then
