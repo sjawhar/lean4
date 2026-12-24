@@ -3633,7 +3633,8 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
             roundHitAt := n
             break
           continue
-        let d ← diffSnapshots base snap owners root editedNow ignore sameHeader
+        let d0 ← diffSnapshots base snap owners root editedNow ignore sameHeader
+        let d := { d0 with modules := (d0.splitSeen (!coneNow.contains ·) fun m k => nondetOutputs.contains (m, k)).2 }
         -- A module outside the round's cone (no edited source in its closure by imports) is not out of the edit's
         -- reach: Lake puts a precompiled library's whole shared library in the trace of each importer of any of its
         -- modules (`Module.fetchImportLibs`), so an edit relinks it, and such a module compiles again and can see the
