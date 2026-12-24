@@ -3628,12 +3628,13 @@ def orderImports (imports : Array Module) : JobM (Array Module) := do
 /--
 The declared inputs (`needs`) of `mod`'s remote compile: each file and directory at its path below the package
 directory, and again at `src/` with its path below the library's `srcDir`, where a reader that finds them from the
-compile's file name looks: the remote source `srcFile` is at `srcRel`, `src/<Module>.lean`. A file that is the staged
-source, or whose two paths are the same, is staged once. Two different files at one path are an error, the source's
-path included.
+compile's file name looks: the remote source `srcFile` is at `srcRel`, `src/<Module>.lean`, and with
+`compilerReads` also at its own path below the package, where the compiler reads it. A file that is the source, or
+whose two paths are the same, is staged once. Two different files at one path are an error, the source's paths
+included.
 -/
 def Module.remoteNeeds (mod : Module) (trace : BuildTrace) (srcRel : String) (srcFile : FilePath)
-    (stagedSource? : Option FilePath := none) : Except PromotionError (Array Json × Array String) := do
+    (compilerReads := false) : Except PromotionError (Array Json × Array String) := do
   let root := mod.pkg.dir.normalize
   let srcParts? : Option (List String) := do
     let rest := (← mod.lib.srcDir.normalize.toString.dropPrefix? root.toString).toString
@@ -3648,9 +3649,11 @@ def Module.remoteNeeds (mod : Module) (trace : BuildTrace) (srcRel : String) (sr
   let mut files := #[]
   let mut dirs := #[]
   -- Each staged name and its file's canonical path below the package (`pathBelow?`), so `./` spellings compare equal.
-  let mut staged : Std.HashMap String String :=
-    ({} : Std.HashMap String String).insert srcRel ((pathBelow? root srcFile.normalize).getD srcFile.toString)
-  let mut seen : Std.HashSet FilePath := stagedSource?.elim {} fun p => {p.normalize}
+  let srcPath := (pathBelow? root srcFile.normalize).getD srcFile.toString
+  let mut staged : Std.HashMap String String := ({} : Std.HashMap String String).insert srcRel srcPath
+  if compilerReads then
+    staged := staged.insert srcPath srcPath
+  let mut seen : Std.HashSet FilePath := {}
   let relPath (path : FilePath) : Except PromotionError String :=
     match pathBelow? root path.normalize with
     | some rel => .ok rel
@@ -3678,7 +3681,8 @@ def Module.remoteNeeds (mod : Module) (trace : BuildTrace) (srcRel : String) (sr
       let some name := name | continue
       if let some other := staged[name]? then
         if other == rel then continue
-        throw (.failed s!"{mod.name}: declared inputs {other} and {rel} both stage at {name}")
+        let what := if other == srcPath then s!"the module's source {other}" else s!"declared input {other}"
+        throw (.failed s!"{mod.name}: declared input {rel} and {what} both stage at {name}")
       staged := staged.insert name rel
       files := files.push (Json.mkObj
         [("rel", name), ("path", path.normalize.toString), ("executable", toJson executable)])
@@ -4065,8 +4069,7 @@ partial def Module.remoteRunRequest [Monad m] [MonadJobK m] (mod : Module) (pres
   let names := names ++ recoveredNames ++ digestInputs.map (·.2.1) ++ aliases.map (·.1) ++ outs
   if let .error e := checkInputRootNames mod.name.toString names then
     return .error e
-  let stagedSource? := if s.cfg.compilerReads then some presetup.srcFile else none
-  let (needs, inputDirs) ← match mod.remoteNeeds presetup.needsTrace srcRel presetup.srcFile stagedSource? with
+  let (needs, inputDirs) ← match mod.remoteNeeds presetup.needsTrace srcRel presetup.srcFile s.cfg.compilerReads with
     | .ok r => pure r
     | .error e => return .error e
   let inputsJson := inputs.map (fun (path, rel) => remoteInputByPath rel path) ++ importInputsJson ++
