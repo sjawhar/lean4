@@ -29,6 +29,9 @@ import Init.Data.String.Search
 import Lean.ConstTrie
 import Init.Data.Iterators.Consumers
 import Lake.Util.Sha256
+import Lake.Build.Usage.Decide
+import Lake.Build.Usage.SelfCheck
+import Lean.Util.ToolchainDigest
 
 /-! # Module Build Definitions -/
 
@@ -1049,6 +1052,15 @@ def Module.withHandedUnchanged (mod : Module) (presetup : ModulePreSetup) (befor
   return {reads with known := false}
 
 /--
+The file name `lean` gets for the source of `mod` (`Module.buildLean`, which runs it in the package's directory): `./`
+and the source's path relative to the package's directory. Elaboration receives it (`Core.Context.fileName`), so the
+module's trace (`Module.srcPath`) and its compile identity (`source_name`) hold it. `FilePath.join`, because Lake's
+scoped `/` removes a leading `.`.
+-/
+def Module.sourceName (mod : Module) (srcFile : FilePath) : FilePath :=
+  FilePath.join "." (relPathFrom mod.pkg.dir srcFile)
+
+/--
 Recursively build a module's dependencies, including:
 * Transitive local imports
 * Shared libraries (e.g., `extern_lib` targets or precompiled modules)
@@ -1151,7 +1163,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
       pureTrace input.header.isModule "isModule", pureTrace mod.name "Module.name",
       pureTrace mod.pkg.id? "Package.id?", pureTrace mod.leanArgs "Module.leanArgs",
       pureTrace mod.weakLeanArgs "Module.weakLeanArgs",
-      pureTrace (mkRelPathString (FilePath.join "." (relPathFrom mod.pkg.dir input.path))) "Module.srcPath",
+      pureTrace (mkRelPathString (mod.sourceName input.path)) "Module.srcPath",
       pureTrace ((← getLakeEnv).leanEnv.map fun (n, v) => s!"{n}={v}") "Lake.Env.leanEnv"] ++ neededRaw ++
       listingTraces ++ testEnvTrace
     addTrace depTrace
@@ -2646,8 +2658,9 @@ def usageToolchain : JobM (Except String UsageToolchain) := do
         | .error e => return .error e
       let some compilerDigest := Sha256.ofHex? digest
         | return .error s!"{root / Lean.Toolchain.digestFile} holds no SHA-256"
-      let out? ← (IO.Process.output {cmd := lean.toString, args := #["--runtime-digest"],
-        env := env.map fun (n, v) => (n, some v), inheritEnv := false}).toBaseIO
+      let out? ← (IO.Process.output {
+        cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
+        inheritEnv := false}).toBaseIO
       let runtimeDigest := match out? with
         | .ok out => if out.exitCode == 0 then Sha256.ofHex? out.stdout.trimAscii.copy else none
         | .error _ => none
@@ -2669,19 +2682,23 @@ def Module.compileFlags (mod : Module) (presetup : ModulePreSetup) (srcArg : Str
 
 /--
 The COMPILE.json of the compile of `mod` that `lake build` runs (`Module.buildLean`) with the setup `setup`: its source
-as `lean` is handed it and the source's bytes, its header's imports verbatim, its flags and environment, the files it
-loads by digest, the toolchain `tc`, and the SHA-256 of each workspace module's `.qcontrib` in its closure as the job that
-made or kept that module recorded it (`UsageContext.contribs`).
+as `lean` is handed it and the source's bytes, its header's imports verbatim, its flags and environment, the plugins
+(each with the initializer `Lean.loadPlugin` runs) and shared libraries of the setup by digest in load order, the
+toolchain `tc`, and the SHA-256 of each workspace module's `.qcontrib` in its closure as the job that made or kept that
+module recorded it (`UsageContext.contribs`).
 -/
 def Module.compileSpec (mod : Module) (presetup : ModulePreSetup) (setup : ModuleSetup) (tc : UsageToolchain) :
     JobM Lake.Usage.CompileSpec := do
   let ctx ← getBuildContext
   let memo := ctx.usage.store.memo
-  let srcArg := (FilePath.join "." (relPathFrom mod.pkg.dir presetup.srcFile)).toString
+  let sourceName := (mod.sourceName presetup.srcFile).toString
   let sha256 ← memo.sha256File presetup.srcFile
   let size := (← presetup.srcFile.metadata).byteSize.toNat
-  let loaded (libs : Array Dynlib) : JobM (Array Lake.Usage.LoadedFile) :=
-    libs.mapM fun l => return {path := l.path, sha256 := ← memo.sha256File l.path}
+  let plugins ← setup.plugins.mapM fun p => do
+    return ({path := p.path, initFn := (Lake.Usage.effectiveInitFn p).getD "", sha256 := ← memo.sha256File p.path} :
+      Lake.Usage.PluginFile)
+  let dynlibs ← setup.dynlibs.mapM fun p => do
+    return ({path := p, sha256 := ← memo.sha256File p} : Lake.Usage.LoadedFile)
   let contribs ← (ctx.usage.contribs.atomically get : BaseIO _)
   let contribDigests := setup.importArts.foldl (init := {}) fun m n _ =>
     match contribs.find? n with
@@ -2691,12 +2708,13 @@ def Module.compileSpec (mod : Module) (presetup : ModulePreSetup) (setup : Modul
   let env := (← compileEnv) ++ #[("LEAN_PATH", leanPath.toString), ("PATH", leanCompilePath (← getLean))]
   let imports := presetup.directImports.map (·.toImport)
   return {
-    module := mod.name, sourcePath := srcArg, source := {sha256, size}, isModule := presetup.isModule
+    module := mod.name, sourcePath := handedName (← IO.currentDir) presetup.srcFile, sourceName
+    source := {sha256, size}, isModule := presetup.isModule
     isPrelude := !(imports[0]? == some {module := `Init} && imports[1]? == some {module := `Init, isMeta := true})
     precompile := mod.shouldPrecompile, imports, setup, leanPath := leanPath.toArray
-    leanFlags := mod.compileFlags presetup srcArg
+    leanFlags := mod.compileFlags presetup sourceName
     env := env.qsort (·.1 < ·.1)
-    plugins := ← loaded presetup.plugins, dynlibs := ← loaded presetup.dynlibs
+    plugins, dynlibs
     compilerDigest := tc.compilerDigest, toolchainGithash := tc.githash, toolchainDigest := tc.compilerDigest.hex
     release := Lean.versionStringCore, toolchainRoot := tc.root, runtimeDigest := tc.runtimeDigest
     platform := System.Platform.target, contribDigests
@@ -2793,7 +2811,8 @@ The decision of a module whose Lake trace is stale (`Lake.Usage.decide`): its re
 -/
 def Module.decideModule (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace) : JobM DecideOutcome := do
   let compileFor (rule : Lake.Usage.Rule) (detail : String) (spec? : Option Lake.Usage.CompileSpec) := do
-    appendDecision {module := mod.name, identity := spec?.map Lake.Usage.compileIdentity, verdict := "compile",
+    appendDecision {
+      module := mod.name, identity := spec?.map Lake.Usage.compileIdentity, verdict := "compile"
       rule := some rule.toString}
     logVerbose s!"Compiling {mod.name}: {rule}: {detail}"
     return DecideOutcome.compile spec?
@@ -2853,7 +2872,8 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
   let entry : Lake.Usage.Entry := {
     module := mod.name, identity := Lake.Usage.compileIdentity spec
     trace := ← store.putBytes bytes, contrib := ← store.putFile qcontrib
-    reads := ← reads?.mapM store.putFile, times := ← qtimes?.mapM store.putFile, commands := none
+    reads := ← reads?.mapM (fun f => (store.putFile f : IO _))
+    times := ← qtimes?.mapM (fun f => (store.putFile f : IO _)), commands := none
     outputs, toolchain := tc.githash, compiler := tc.compilerDigest, writer := "lake", commit := none
     createdAt := ← utcNowText
   }
@@ -2910,9 +2930,8 @@ def Module.buildLean
       -- The compile's dependency file (`Lean.ReadRecord`)
       let leanReads := stage / "reads.lean.json"
       let args := args.push s!"--reads={leanReads}"
-      -- The `./` package-relative source name is `Core.Context.fileName` and part of the key
-      -- (`Module.srcPath`). Use `FilePath.join`: Lake's scoped `/` removes a leading `.`.
-      let relSrcFile := FilePath.join "." (relPathFrom mod.pkg.dir presetup.srcFile)
+      -- The source's name is `Core.Context.fileName` and part of the key (`Module.sourceName`)
+      let relSrcFile := mod.sourceName presetup.srcFile
       let setup ← setup?.getDM (mkModuleSetup mod presetup)
       -- Every compile writes its question trace and contribution record, bound to its compile identity
       -- (`Lake.Usage.compileIdentity`); one whose COMPILE.json the build cannot make writes none
@@ -3504,7 +3523,7 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
     exitCode := (if result.exitCode < 0 then 255 else result.exitCode.toNat).toUInt32
     stdout := result.stdout, stderr := result.stderr}
   try
-    withLogErrorPos <| logLeanOutput out (FilePath.join "." (relPathFrom mod.pkg.dir presetup.srcFile))
+    withLogErrorPos <| logLeanOutput out (mod.sourceName presetup.srcFile)
   catch e =>
     recordRemoteModule result.cached
     outcome.set run
