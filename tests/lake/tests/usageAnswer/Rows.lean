@@ -128,12 +128,12 @@ def runRow (r : Row) : IO (Option String) := IO.FS.withTempDir fun dir => do
   let failure ← IO.mkRef none
   let closure ← Closure.ofSetup spec0.setup (contribSource spec0 store0 failure) spec0.imports spec0.isModule
   let answerer ← Answerer.ofClosure closure spec0.toolchainGithash store0.memo
-  let mut questions := #[]
-  for q in r.asked do questions := questions.push (q, (← answerer.answer q).digest)
-  let questions := questions.qsort fun x y => compare x.1 y.1 == .lt
+  let mut asked := #[]
+  for q in r.asked do asked := asked.push (q, (← answerer.answer q).digest)
   let trace : Trace := {
     module := r.root, identity := bytesOfHex (compileIdentity spec0).hex, githash := "g"
-    runtimeDigest := spec0.runtimeDigest.map (bytesOfHex ·.hex), questions, flags := r.flags }
+    runtimeDigest := spec0.runtimeDigest.map (bytesOfHex ·.hex), flags := r.flags
+    questions := asked.qsort fun x y => compare x.1 y.1 == .lt }
   let entry : Entry := {
     module := r.root, identity := compileIdentity spec0, trace := ← store0.putBytes trace.encode
     contrib := ← store0.putBytes "root record".toUTF8, reads := none, times := none, commands := none
