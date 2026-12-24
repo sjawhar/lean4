@@ -129,13 +129,16 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   tail -n 200 "$dir/build.log" > "$dir/build-tail.log"
   zstd -q -T0 --rm -f "$dir/build.log"
   python3 - "$dir" "$name" "$side" "$code" "$start" "$(date -u +%FT%TZ)" <<'PY'
-import json, sys
+import json, os, sys
 d, name, side, code, start, end = sys.argv[1:]
 inputs = json.load(open('/scratch/inputs.json'))
 modules = len(json.load(open(f'{d}/outputs.json'))['modules'])
+peak = 'UNKNOWN: no /sys/fs/cgroup/memory.peak'
+if os.path.exists('/sys/fs/cgroup/memory.peak'):
+    peak = int(open('/sys/fs/cgroup/memory.peak').read())
 json.dump({'phase': name, 'commit': inputs[side], 'targets': inputs['targets'], 'exit_code': int(code),
            'status': 'ok' if code == '0' else 'failed', 'start': start, 'end': end, 'modules_with_outputs': modules,
-           'source_manifest': json.load(open(f'{d}/manifest.json')),
+           'source_manifest': json.load(open(f'{d}/manifest.json')), 'pod_memory_peak_bytes': peak,
            'records': json.load(open(f'{d}/records-count.json'))[f'{d}/records.tar.zst']},
           open(f'{d}/result.json', 'w'), indent=1, sort_keys=True)
 PY
