@@ -351,6 +351,8 @@ public structure CacheOutput where
     remote? : Option RemoteExec.Record := none
     /-- The archive mark of the outputs (`fromArchive`, see `Lake.BuildMetadata.fromArchive`). -/
     fromArchive : Bool := false
+    /-- For outputs a keep restored from the usage store: the keep's control generation (`RemoteOutputs.usageKeep?`). -/
+    usageKeep? : Option Nat := none
     deriving Inhabited
 
 namespace CacheOutput
@@ -369,6 +371,7 @@ public protected def toJson (out : CacheOutput) : Json := Id.run do
   obj := obj.insertSome "sha256" out.sha256?
   obj := obj.insertSome "remote" out.remote?
   obj := obj.insertSome "fromArchive" (if out.fromArchive then some true else none)
+  obj := obj.insertSome "usageKeep" (out.usageKeep?.map usageKeepJson)
   return obj.insert "data" out.data
 
 public instance : ToJson CacheOutput := ⟨CacheOutput.toJson⟩
@@ -394,7 +397,9 @@ public protected def fromJson? (json : Json) : Except String CacheOutput := do
       -- A record that does not parse is no record: the entry still names its outputs
       let remote? : Option RemoteExec.Record := (obj.get? "remote").toOption.join
       let fromArchive ← obj.getD "fromArchive" false
-      return {data, service?, scope?, log?, sha256?, remote?, fromArchive}
+      -- A keep's mark that does not parse makes the mapping unreadable: it is no mapping
+      let usageKeep? ← usageKeepOfJson? json
+      return {data, service?, scope?, log?, sha256?, remote?, fromArchive, usageKeep?}
   -- old format: just the data
   return .ofData json
 
@@ -472,12 +477,12 @@ def writeOutputsCore
   (cache : Cache) (scope : String) (inputHash : Hash) (out : Json)
   (service? : Option CacheServiceName) (remoteScope? : Option CacheServiceScope)
   (log : Log) (sha256? : Option Sha256Map) (overwrite : Bool) (remote? : Option RemoteExec.Record := none)
-  (fromArchive := false)
+  (fromArchive := false) (usageKeep? : Option Nat := none)
 : IO Unit := do
   let file := cache.outputsFile scope inputHash
   createParentDirs file
   let out : CacheOutput :=
-    {service?, scope? := remoteScope?, data := out, log? := cachedLog? log, sha256?, remote?, fromArchive}
+    {service?, scope? := remoteScope?, data := out, log? := cachedLog? log, sha256?, remote?, fromArchive, usageKeep?}
   let contents := (toJson out).pretty
   if overwrite then
     writeFileAtomic file contents
@@ -486,17 +491,17 @@ def writeOutputsCore
 
 /--
 Cache the outputs corresponding to the given input for the package,
-along with the log of the build that produced them, the build service's record `remote?` and the archive mark
-`fromArchive` (`CacheOutput`).
+along with the log of the build that produced them, the build service's record `remote?`, the archive mark
+`fromArchive` and the generation of the keep that restored them `usageKeep?` (`CacheOutput`).
 -/
 public def writeOutputs
   [ToJson α] (cache : Cache) (scope : String) (inputHash : Hash) (outputs : α)
   (service? : Option CacheServiceName := none) (remoteScope? : Option CacheServiceScope := none)
   (log : Log := {}) (sha256? : Option Sha256Map := none) (overwrite := true)
-  (remote? : Option RemoteExec.Record := none) (fromArchive := false)
+  (remote? : Option RemoteExec.Record := none) (fromArchive := false) (usageKeep? : Option Nat := none)
 : IO Unit :=
   cache.writeOutputsCore scope inputHash (toJson outputs) service? remoteScope? log sha256? overwrite remote?
-    fromArchive
+    fromArchive usageKeep?
 
 /-- Cache the input-to-outputs mappings from a `CacheMap`.  -/
 public def writeMap

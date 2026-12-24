@@ -50,6 +50,7 @@ public protected def toJson (entry : RemotePushEntry) : Json :=
   |>.insert "data" entry.data
   |>.insert "log" entry.log
   |>.insertSome "claimGeneration" entry.claimGeneration?
+  |>.insertSome "usageKeep" (entry.usageKeep?.map usageKeepJson)
 
 public instance : ToJson RemotePushEntry := ⟨RemotePushEntry.toJson⟩
 
@@ -64,6 +65,7 @@ public protected def fromJson? (json : Json) : Except String RemotePushEntry := 
     data := ← obj.get "data"
     log := ← obj.get "log"
     claimGeneration? := ← obj.get? "claimGeneration"
+    usageKeep? := ← usageKeepOfJson? json
   }
 
 public instance : FromJson RemotePushEntry := ⟨RemotePushEntry.fromJson?⟩

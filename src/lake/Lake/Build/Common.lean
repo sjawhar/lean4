@@ -268,14 +268,15 @@ def BuildMetadata.replayCached (data : BuildMetadata) : JobM Unit := do
 
 /--
 Write a trace file containing metadata on an artifact fetched from a cache,
-including the log of its build stored in the cache (and the cache entry's service record and archive mark), and replay
+including the log of its build stored in the cache (and the cache entry's service record, archive mark and, for a keep's
+entry, its control generation `usageKeep?`, so that a build of another generation takes the trace as stale), and replay
 that log.
 -/
 public def writeFetchTrace
   (path : FilePath) (inputHash : Hash) (outputs : Json) (log : Log) (localHash? : Option Hash := none)
-  (remote? : Option RemoteExec.Record := none) (fromArchive := false)
+  (remote? : Option RemoteExec.Record := none) (fromArchive := false) (usageKeep? : Option Nat := none)
 : JobM Unit := do
-  let data := BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive
+  let data := {BuildMetadata.ofFetch inputHash outputs log localHash? remote? fromArchive with usageKeep?}
   data.writeFile path
   data.replayCached
 
@@ -1158,6 +1159,8 @@ public structure CacheHit (α : Type) where
   remote? : Option RemoteExec.Record := none
   fromArchive : Bool := false
   fromRemoteCache : Bool := false
+  /-- For an entry a keep published, the keep's control generation (`CacheOutput.usageKeep?`), which this build's is. -/
+  usageKeep? : Option Nat := none
 
 open ResolveOutputs in
 /--
@@ -1183,11 +1186,17 @@ nothing unless `LAKE_REMOTE_CACHE` names a service) and replaces the local one.
     -- TODO: Figure out a way to split cache and build failures
     logVerbose msg
   let resolve (out : CacheOutput) (fromRemoteCache : Bool) : JobM (Option (CacheHit α)) := do
+    -- A mapping a keep wrote under another control generation is stale (C4): the module goes to the decision
+    unless ← usageKeepCurrent out.usageKeep? do
+      logVerbose s!"input '{inputHash.toString.take 7}': the cached mapping is stale: a keep under control generation \
+        {out.usageKeep?.getD 0} wrote it"
+      return none
     try
       let localOut := if remoteRead || out.service?.isNone then out else CacheOutput.ofData out.data
       let arts ← resolveOutputs localOut
       let hit : CacheHit α :=
-        {arts, log := out.log?.getD {}, remote? := out.remote?, fromArchive := out.fromArchive, fromRemoteCache}
+        {arts, log := out.log?.getD {}, remote? := out.remote?, fromArchive := out.fromArchive, fromRemoteCache,
+          usageKeep? := out.usageKeep?}
       return some hit
     catch e =>
       reportIssue e
