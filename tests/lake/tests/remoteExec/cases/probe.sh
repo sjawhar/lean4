@@ -369,12 +369,11 @@ row_k5() (
   pcheck "promoted=${pairs#,}"
 )
 
-# qb_midway: Rx.W (25 s) and Rx.QB, which imports Rx.QA and Rx.W, then `lake build Rx.QB` with the usage cutoff on,
-# the service not answering when the build starts and answering again 10 s later, while Rx.W compiles here: so Rx.QB
-# goes to the service, whose request promotes the modules that it imports
+# qb_midway: Rx.W (25 s) and Rx.QB, which imports Rx.QA and Rx.W, then `lake build Rx.QB`, the service not answering
+# when the build starts and answering again 10 s later, while Rx.W compiles here: so Rx.QB goes to the service, whose
+# request promotes the modules that it imports
 qb_midway() {
   local up_pid
-  export LAKE_USAGE_CUTOFF=1
   slow W 25000
   printf 'import Rx.QA\nimport Rx.W\n\ndef qb := qa + w\n' > Rx/QB.lean
   touch "$D/down"
@@ -415,10 +414,10 @@ row_P2() (
   test_run build --no-build Rx.QB
 )
 
-# qa_chain: Rx.QA0, Rx.QA (which imports it), Rx.W (25 s) and Rx.QB (which imports Rx.QA and Rx.W), with the usage
-# cutoff and the artifact cache on
+# qa_chain: Rx.QA0, Rx.QA (which imports it), Rx.W (25 s) and Rx.QB (which imports Rx.QA and Rx.W), with the artifact
+# cache on
 qa_chain() {
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true
+  export LAKE_ARTIFACT_CACHE=true
   printf 'def qa0 := 1\n' > Rx/QA0.lean
   printf 'import Rx.QA0\n\ndef qa := qa0\n' > Rx/QA.lean
   slow W 25000

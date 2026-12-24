@@ -573,6 +573,14 @@ usage_decision_show() {
   grep -F "\"module\":\"$2\"" "$1" 2> /dev/null || echo "  (none)"
 }
 
+# usage_undecided FILE MODULE: FILE, a decision log the build opened (`LAKE_USAGE_DECISIONS`), holds no record of MODULE
+# (its build ended before its decision, as when an import failed). Fails, printing UNKNOWN, when FILE does not exist.
+usage_undecided() {
+  echo "? usage_undecided $2 ($1)"
+  if [ ! -f "$1" ]; then echo "UNKNOWN: no decision log $1"; return 1; fi
+  if grep -qF "\"module\":\"$2\"" "$1"; then usage_decision_show "$1" "$2"; return 1; fi
+}
+
 # usage_store [ROOT]: the usage store (`usage/v1`) that a build of the workspace ROOT (default `.`) uses: in
 # `LAKE_CACHE_DIR` when it is set and not empty, else in the workspace's `.lake/cache`.
 usage_store() {
@@ -588,6 +596,55 @@ usage_cutoff_off() {
   store=$(usage_store "${1:-.}")
   mkdir -p "$store/ctl"
   printf '{"at":null,"commit":null,"enabled":false,"generation":1,"reason":"test","toolchain":null}\n' > "$store/ctl/cutoff"
+}
+
+# usage_entries STORE MODULE: the names of MODULE's entries (ENTRY.json, C4) in the usage store STORE, one per line:
+# each name that an `idx/<identity>` file lists and whose entry in `cas/` names MODULE. Prints UNKNOWN and fails when
+# STORE has no `idx` directory or a listed entry cannot be read, so that "no entry" cannot pass on a store that no build
+# wrote or on a wrong path.
+usage_entries() {
+  python3 - "$1" "$2" <<'EOF'
+import json, os, sys
+store, module = sys.argv[1:3]
+idx = os.path.join(store, "idx")
+if not os.path.isdir(idx):
+    print(f"UNKNOWN: {store} has no idx directory: no build wrote an entry there")
+    sys.exit(1)
+for ident in sorted(os.listdir(idx)):
+    if ".tmp." in ident:
+        continue
+    try:
+        with open(os.path.join(idx, ident), encoding="utf-8") as f:
+            names = json.load(f)
+        for name in names:
+            with open(os.path.join(store, "cas", name), encoding="utf-8") as f:
+                if json.load(f).get("module") == module:
+                    print(name)
+    except (OSError, ValueError) as e:
+        print(f"UNKNOWN: cannot read the entries of identity {ident} in {store}: {e}")
+        sys.exit(1)
+EOF
+}
+
+# usage_no_entry STORE MODULE: STORE holds no entry of MODULE (`usage_entries`; fails on a store no build wrote).
+usage_no_entry() {
+  local entries
+  echo "? usage_no_entry $2 ($1)"
+  entries=$(usage_entries "$1" "$2") || { echo "$entries"; return 1; }
+  if [ -n "$entries" ]; then echo "FAILURE: $1 holds entries of $2: $entries"; return 1; fi
+}
+
+# usage_has_entry STORE MODULE: STORE holds an entry of MODULE (`usage_entries`).
+usage_has_entry() {
+  local entries
+  echo "? usage_has_entry $2 ($1)"
+  entries=$(usage_entries "$1" "$2") || { echo "$entries"; return 1; }
+  if [ -z "$entries" ]; then echo "FAILURE: $1 holds no entry of $2"; return 1; fi
+}
+
+# usage_trace_kept TRACE: the Lake trace file TRACE was written by a keep (its `usageKeep` field, C4).
+usage_trace_kept() {
+  python3 -c 'import json, sys; sys.exit(0 if "usageKeep" in json.load(open(sys.argv[1])) else 1)' "$1"
 }
 
 # The directory of this file, for the tools beside it.
