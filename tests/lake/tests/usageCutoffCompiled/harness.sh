@@ -5,6 +5,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/../common.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/reads.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/modules.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/treekeys.sh"
 # With `MODULE_FIXTURES=1` every Lean file a case writes is made a `module` file (`modulize.py`) right after the case
 # writes a state's files, the cases `module-exceptions.txt` lists are skipped, and those `module-xfail.txt` lists are
 # expected to fail.
@@ -28,7 +29,8 @@ cd work
 # (`perkey_unrelated_spec`). A case may also check the build itself with `CASE_c_check`, run in the cut tree, where
 # each build's decision records are `../CASE.N.dec.jsonl` (N = 0, 0r, 1, 2; `usage_decision`).
 # A case writes its state-0 files with `CASE_s0` and the files state 1 changes with `CASE_s1`, both in the
-# package directory.
+# package directory. A case that defines `CASE_env` (printing `NAME=VALUE` words) builds its cut tree with those
+# variables set, the test switches of a removal control, say; its fresh and clean builds run without them.
 
 # Store the Lake cache, and with it the usage store (`.lake/cache/usage/v1`), in each package's directory, never the
 # system cache.
@@ -76,6 +78,11 @@ run_case() {
   local -a env=()
   if [ "$mode" = cache ]; then
     env=(LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true "LAKE_CACHE_DIR=$PWD/cut/$n.cache")
+  fi
+  if declare -F "${c}_env" > /dev/null; then
+    local -a case_env
+    read -r -a case_env <<< "$("${c}_env")"
+    env+=("${case_env[@]}")
   fi
   if ! (cd "$cut" && "${c}_s0" && modulize &&
       env "${env[@]}" LAKE_USAGE_DECISIONS="$PWD/../$n.0.dec.jsonl" "$LAKE" build -v > ../$n.0.log 2>&1); then
