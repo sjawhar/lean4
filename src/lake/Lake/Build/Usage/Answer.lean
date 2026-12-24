@@ -195,6 +195,7 @@ public def Answerer.answer (a : Answerer) (q : Question) : BaseIO Answer := do
 recorded and the current answer. -/
 public def firstChanged (t : Trace) (answer : Question → Answer) : Option (Question × Answer × Answer) :=
   t.questions.findSome? fun (q, d) =>
+    if d == Digest.absent then none else
     let new := answer q
     if new.holds d then none else some (q, Answer.ofDigest d, new)
 
