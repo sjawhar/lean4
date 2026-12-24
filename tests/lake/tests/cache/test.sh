@@ -314,7 +314,7 @@ test_exp ! -d "$CACHE_DIR"
 rm -rf "$CACHE_DIR"
 mkdir -p "$CACHE_DIR/artifacts"
 hsh=0123456789abcdef
-schema_ver=2026-03-17 # cache map schema version
+schema_ver=2026-12-24 # cache map schema version (the namespace a build's commit writes, PC14 r11)
 echo "arbitrary artifact contents" > "$CACHE_DIR/artifacts/$hsh.o"
 # An already-cached artifact is not re-downloaded
 cat <<EOF > .lake/dummy-outputs.jsonl

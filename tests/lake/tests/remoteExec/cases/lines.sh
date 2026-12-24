@@ -192,9 +192,10 @@ archive_seed() {
 
 # archive_traces NAME MARK: each module's trace in this tree is the one that a direct unpack (`leantar -x -j -`) of its
 # archive in NAME's seed (`archive_seed`, whose cache is this tree's) under the trace's hash writes in
-# $LW/NAME-direct/MODULE: with MARK `marked`, plus the one key `fromArchive` (true), and with `plain`, byte for byte;
-# either way it has no `inputs` and no `synthetic`. The Lake cache entry under that hash has `fromArchive` (true) with
-# `marked`, and no `fromArchive` with `plain`
+# $LW/NAME-direct/MODULE, plus the key `commit`, a restore's (`{"restored": true}`, PC14 r11: a mapping of the Lake
+# cache named the archive), and with MARK `marked` the key `fromArchive` (true); no other key differs. Either way it has
+# no `inputs` and no `synthetic`. The Lake cache entry under that hash has `fromArchive` (true) with `marked`, and no
+# `fromArchive` with `plain`
 archive_traces() {
   rm -rf "$LW/$1-direct"
   test_cmd "$PYTHON" -c 'import glob, json, os, subprocess, sys
@@ -213,15 +214,14 @@ for mod in mods.split(","):
     subprocess.run([leantar, "-C", lib, "-C", ir, "-x", "-j", "-"], input=spec, text=True, check=True)
     plain = open(os.path.join(lib, rel.rsplit("/", 1)[-1] + ".trace"), "rb").read()
     keys, want = sorted(trace), sorted(json.loads(plain))
-    if mark == "marked":
-        rest = {k: v for k, v in trace.items() if k != "fromArchive"}
-        ok = keys == sorted(want + ["fromArchive"]) and trace.get("fromArchive") is True and rest == json.loads(plain)
-    else:
-        ok = raw == plain
+    added = ["commit", "fromArchive"] if mark == "marked" else ["commit"]
+    rest = {k: v for k, v in trace.items() if k not in added}
+    ok = (keys == sorted(want + added) and trace.get("commit") == {"restored": True}
+          and (mark != "marked" or trace.get("fromArchive") is True) and rest == json.loads(plain))
     if not ok or {"inputs", "synthetic"} & set(keys):
-        bad.append("%s: its trace has the keys %s (fromArchive %r); the direct unpack writes %s, and the row wants %s"
-                   % (mod, keys, trace.get("fromArchive"), want, "those and fromArchive (true)" if mark == "marked"
-                      else "its bytes"))
+        bad.append("%s: its trace has the keys %s (commit %r, fromArchive %r); the direct unpack writes %s, and the row "
+                   "wants those and %s" % (mod, keys, trace.get("commit"), trace.get("fromArchive"), want,
+                                           " and ".join(added)))
     found = glob.glob(os.path.join(cache, "outputs", "*", dep + ".json"))
     if len(found) != 1:
         bad.append("%s: the Lake cache has %d entries under %s" % (mod, len(found), dep))
@@ -359,7 +359,7 @@ row_L9() (
   enter L9-seed
   LAKE_ARTIFACT_CACHE=true test_run build Rx -o "$LW/L9-outputs.jsonl"
   cp -r .lake/build "$LW/L9-seed-build"
-  # The scope of the package's mappings, as ../remoteCache/lib.sh's `remote_scope` gives it
+  # The scope of the package's mappings, as ../remoteCache/lib.sh's `remote_scope` gives it (namespace `v2`, PC14 r11)
   printf '/-! Prints the platform part of a remote cache scope. -/\n\n#eval System.Platform.target\n' \
     > "$LW/L9-platform.lean"
   platform=$("$LAKE" env lean "$LW/L9-platform.lean")
@@ -367,7 +367,7 @@ row_L9() (
   # The remote scope's toolchain part is the toolchain's stamp (`Env.toolchainStamp`)
   local stamp; stamp=$("$LAKE" env lean --compiler-digest); stamp=${stamp:0:40}
   test_cmd "$PYTHON" "$TEST_DIR/../remoteCacheRead/seed_remote.py" --store "$store/a0" \
-    --scope "v1/$stamp/$platform/rx" --outputs "$LW/L9-outputs.jsonl" \
+    --scope "v2/$stamp/$platform/rx" --outputs "$LW/L9-outputs.jsonl" \
     --cache "$LAKE_CACHE_DIR" --build "$LW/L9-seed-build"
   enter L9; log_to L9
   FAKE_UNREACHABLE=1 LAKE_REMOTE_CACHE=ok LAKE_REMOTE_EXEC=grpc://fake:1 test_run build Rx
