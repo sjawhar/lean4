@@ -3555,7 +3555,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
             nondet := nondet.push <| Json.mkObj
               [("name", nameJson m), ("outputs", .arr (ks.map .str)), ("when", .str s!"round {n}")]
             for k in ks do nondetOutputs := nondetOutputs.insert (m, k)
-            for r in holding m editedAll do
+            for r in holding m editedNow do
               unless named.contains r do
                 named := named.insert r s!"round {n}: the outputs of {m} differ between two builds of the same \
                   sources ({", ".intercalate ks.toList})"
