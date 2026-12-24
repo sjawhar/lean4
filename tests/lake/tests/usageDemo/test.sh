@@ -118,6 +118,12 @@ step 7
 compiles 7 binding Demo.A Demo.B Demo.C
 expect 7 Demo.C provider Demo.N
 same_reason 7
+# The planted record must still be N's after the build, else no decision saw it and the step shows nothing
+if cmp -s "$demo/work/N.qcontrib.step2" "$demo/work/demo/.lake/build/lib/lean/Demo/N.qcontrib"; then
+  echo "EXPECT ok: step 7: the planted record is still N's"
+else
+  fail "step 7: UNKNOWN: N's planted record was replaced during the build, so no decision saw it"
+fi
 
 step 8
 kept 8 Demo.N Demo.A Demo.B Demo.C

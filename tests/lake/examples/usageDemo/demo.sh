@@ -9,7 +9,8 @@
 #   4  add a simp lemma to N that C's `simp` selects: C compiles on the simp set's `whole` question
 #   5  revert N to step 2: C is kept from its first entry
 #   6  `lake usage audit sample --n 3`: 0 differ
-#   7  planted: N's `.qcontrib` replaced with step 2's copy while N's `.olean` is step 3's: C compiles with `binding`
+#   7  planted: N's `.qcontrib` replaced with step 2's copy while N's `.olean` is step 3's, and N's trace naming the
+#      planted bytes as its record, so that N's own replay keeps them: C compiles with `binding`
 #   8  `rm -rf .lake/build && lake build`: every module is kept from the local store, and every restored part equals a
 #      clean build's
 set -euo pipefail
@@ -35,6 +36,28 @@ build() {
 }
 explain() { echo "lake explain Demo.C:"; (cd "$demo" && "$LAKE" explain Demo.C); }
 
+# Puts step 2's contribution record of N beside step 3's outputs where no repair reaches it. N's trace and the record's
+# `.hash` file name the planted bytes as N's record, so N's replay takes them as its outputs (a record other than the
+# one its trace names is removed, and N compiles again); the record's SHA-256 that the trace gives (`qcs`, what N's
+# compile wrote) stays, and only the importers' decisions, which check the record against it, can refuse it.
+plant_n_record() {
+  local lib=$demo/.lake/build/lib/lean/Demo
+  if [ ! -s "$work/N.qcontrib.hash.step2" ]; then
+    echo "UNKNOWN: step 2 left no hash of N's record ($work/N.qcontrib.hash.step2), so nothing can be planted"
+    exit 1
+  fi
+  rm -f "$lib/N.qcontrib" "$lib/N.qcontrib.hash"
+  cp "$work/N.qcontrib.step2" "$lib/N.qcontrib"
+  cp "$work/N.qcontrib.hash.step2" "$lib/N.qcontrib.hash"
+  python3 - "$lib/N.trace" "$(cat "$work/N.qcontrib.hash.step2")" <<'PY'
+import json, sys
+path, h = sys.argv[1:]
+trace = json.load(open(path))
+trace['outputs']['qc'] = f'{h}.qcontrib'
+json.dump(trace, open(path, 'w'))
+PY
+}
+
 # The parts of every module below build directory `$1`.
 parts() { (cd "$1" && find . -type f \( -name '*.olean' -o -name '*.olean.server' -o -name '*.olean.private' \
   -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' -o -name '*.c' \) | LC_ALL=C sort); }
@@ -49,15 +72,16 @@ case $step in
   2)
     (cd "$demo" && demo_n_unrelated && demo_a_imports_n)
     build
-    cp "$demo/.lake/build/lib/lean/Demo/N.qcontrib" "$work/N.qcontrib.step2" ;;
+    cp "$demo/.lake/build/lib/lean/Demo/N.qcontrib" "$work/N.qcontrib.step2"
+    cp "$demo/.lake/build/lib/lean/Demo/N.qcontrib.hash" "$work/N.qcontrib.hash.step2" ;;
   3) (cd "$demo" && demo_n_helper); build; explain ;;
   4) (cd "$demo" && demo_n_simp); build; explain ;;
   5) (cd "$demo" && demo_n_unrelated); build; explain ;;
   6) (cd "$demo" && "$LAKE" usage audit sample --n 3) ;;
   7)
     (cd "$demo" && demo_n_helper && "$LAKE" build Demo.N > "$work/step7.N.log" 2>&1)
-    cp "$work/N.qcontrib.step2" "$demo/.lake/build/lib/lean/Demo/N.qcontrib"
-    echo "planted: step 2's Demo/N.qcontrib beside step 3's Demo/N.olean"
+    plant_n_record
+    echo "planted: step 2's Demo/N.qcontrib beside step 3's Demo/N.olean, which N's trace names as its record"
     build
     explain ;;
   8)
