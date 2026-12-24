@@ -19,6 +19,7 @@ import all Lean.Util.ModuleUsage  -- for the usage writer's private steps (`ownN
 import all Lean.Util.ModuleUsage.Writer  -- for `commandInfoOf`, private: it is the command table's only builder
 import all Lean.Util.ModuleUsage.ContribWriter  -- for `Contrib.ofEnvironment`, private: it reads the module's raw state
 import Lean.Util.UsedByChecks
+import Lean.Util.RuntimeDigest
 
 public section
 
@@ -599,8 +600,11 @@ def runFrontend
       let sealedReaders := (ModuleUsage.sealedReadsOf env nodes usedAll (drop := ← ModuleUsage.sealedDropTest) ++
         (← usageRefusedNames).map (`refusedDescriptor ++ ·)).qsort Name.quickLt |>.eraseReps
       if let (some path, some identity) := (qtraceFileName?, qtraceIdentity?) then
+        -- the sweep binds what mapped since the last load, so it runs after every other output
+        let runtimeSweepOk ← ModuleUsage.runtimeSweepOk
         ModuleUsage.writeTrace env snapshot (cmdRecords.map ModuleUsage.commandInfoOf) {
-          identity, githash := Lean.githash, runtimeDigest? := none, incrLoaded := incrLoadFileName?.isSome
+          identity, githash := Lean.githash, runtimeDigest? := ← ModuleUsage.runtimeDigest?, runtimeSweepOk
+          incrLoaded := incrLoadFileName?.isSome
           serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
           cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames } path
       if let (some path, some c) := (qcontribFileName?, contrib?) then
