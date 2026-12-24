@@ -32,7 +32,8 @@ def extraQuestions (mods : Array Name) (causes : Array (Name × ExtraUseCause ×
   let mut decls : Std.HashMap Name (Array Name) := {}
   let mut coarse : NameSet := {}
   for (m, c, d) in causes do
-    if c == .declaration && !d.isAnonymous then decls := decls.alter m fun ds? => some ((ds?.getD #[]).push d)
+    if (c == .declaration || c == .indirect) && !d.isAnonymous then
+      decls := decls.alter m fun ds? => some ((ds?.getD #[]).push d)
     else coarse := coarse.insert m
   let mut out := #[]
   for m in (mods.qsort Name.quickLt).eraseReps do
