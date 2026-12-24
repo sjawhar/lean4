@@ -1631,16 +1631,30 @@ rv7-orig-coincide)
 # T.Top. A record that says a module of that cone differs between two builds of the same sources, at every `when`
 # (`baseline`, `round <n>`, `restored`, `restored 2`, `restored 3`), of T.Edit or of the downstream T.Top, is refused,
 # as is one whose row lacks its cone or has a cone without its own module, or whose difference stands for no module of
-# the build graph (a module the graph lacks, a file of no library) or names one that is not a name. A difference of
-# T.Spare, outside the cone (as a module none of the written rows reaches), does not stop `apply`
+# the build graph (a module the graph lacks, a file of no library) or names one that is not a name. A patch on a row
+# none of whose proposals is `verified` (the reviewer's capped-with-patch: `unverified`, and `dropped`, `invalid`,
+# `none`) is refused by the row's name, and nothing is written, not even another row's verified patch. A difference of
+# T.Spare, outside the cone (as a module none of the written rows reaches), does not stop `apply`. The record names the
+# environment `verify` forced on its builds, under which its verdicts hold (`environment.build`)
 apply-guard)
   base
   printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
   toml
   prepare T -- T.Base T.Edit T.Spare T.Top
   test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
-  rexpect verify.json 'rows.0.cone.0.1=Edit' 'rows.0.cone.1.1=Top' 'rows.0.cone.2=null' 'determinism.differ.0=null'
+  rexpect verify.json 'rows.0.cone.0.1=Edit' 'rows.0.cone.1.1=Top' 'rows.0.cone.2=null' 'determinism.differ.0=null' \
+    'environment.build.0.name=LAKE_USAGE_CUTOFF' 'environment.build.0.value~false' \
+    'environment.build.1.name=LAKE_ARTIFACT_CACHE' 'environment.build.1.value~false' \
+    'environment.build.3.name=LEAN_BACKTRACE' 'environment.build.3.value~0' 'environment.build.4=null'
   G=../$NAME
+  for verdict in unverified dropped invalid none; do
+    variant verify.json $G.verdict.json "v['rows'][0]['remove'] = '$verdict'"
+    applyRefused $G.verdict.json "gives the row T.Edit a patch, but no proposal of it is verified (remove $verdict"
+  done
+  variant verify.json $G.second.json \
+    "v['rows'].append(dict(v['rows'][0], name=nm('T.Top'), remove='unverified', replace='none'))"
+  applyRefused $G.second.json 'gives the row T.Top a patch, but no proposal of it is verified (remove unverified'
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   for m in T.Edit T.Top; do
     for w in baseline 'round 1' 'round 3' restored 'restored 2' 'restored 3'; do
       variant verify.json $G.in.json "v['determinism']['differ'].append(ent('$m', '$w', ['$m']))"
