@@ -9,8 +9,14 @@
 #        module library links again on the service (`executed`), with the new `cc`
 #   NT2  a new image with only `ld.lld` replaced likewise: the module library links again on the service, with the new
 #        `ld.lld`
-# Each row first checks that the service's compile and link ran the image's `cc` and `ld.lld`, so that a replacement of
-# either is a replacement of what the actions run.
+#   NT3  the fallback `local` (`NativeAction.fetch`): while the service does not answer, Nt's object and module library
+#        build here with a local C compiler driver and linker (`LEAN_CC`: scripts as the image's, in their own
+#        directory), under the trace of those tools, not the service's key. Only the local driver replaced: the object
+#        compiles and the library links here again (`local`); only the local `ld.lld` replaced: the library links here
+#        again. Then, with the service answering, both run on the service (`executed`), and each file's trace has the
+#        service's record: no file of the local builds replays under the service's key
+# Each of NT1 and NT2 first checks that the service's compile and link ran the image's `cc` and `ld.lld`, so that a
+# replacement of either is a replacement of what the actions run; NT3 checks the same of its local tools.
 
 export LAKE_REMOTE_EXEC=grpc://fake:1
 unset LAKE_REMOTE_EXEC_TIMEOUT LAKE_REMOTE_EXEC_FALLBACK LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS
@@ -80,4 +86,58 @@ row_NT2() (
   test_exp -s "$GW/ld.log"
 )
 
-run_rows NT1 NT2
+# compiled LOG: a driver's log holds a compile (`-c`) that is no probe of its identity (`-###`)
+compiled() { grep -qP -- '^(?!.*-###)(.* )?-c( |$)' "$1"; }
+
+# local_tools CC_VERSION LD_VERSION: the local driver and `ld.lld` of NT3, in $GW/NT3.local, logging to $GW/lcc.log
+# and $GW/lld.log
+local_tools() {
+  local d="$GW/NT3.local"
+  mkdir -p "$d"
+  printf '#!/bin/sh\n# %s\necho "$*" >> "%s/lcc.log"\nexec "%s" -B"${0%%/*}/" "$@"\n' "$1" "$GW" "$CC_REAL" > "$d/cc"
+  printf '#!/bin/sh\n# %s\necho run >> "%s/lld.log"\nexec "%s" "$@"\n' "$2" "$GW" "$LLD_REAL" > "$d/ld.lld"
+  chmod +x "$d/cc" "$d/ld.lld"
+}
+
+# has_record FILE...: each native file's trace has a service record
+has_record() {
+  "$PYTHON" -c 'import json, sys
+bad = [f for f in sys.argv[1:] if not json.load(open(f + ".trace")).get("remote")]
+print("no service record:", bad) if bad else None
+sys.exit(1 if bad else 0)' "$@"
+}
+
+row_NT3() (
+  local obj=.lake/build/ir/Nt/A.c.o.export lib
+  nt_enter NT3
+  image one one
+  rm -f "$GW/lcc.log" "$GW/lld.log"
+  local_tools one one
+  export LEAN_CC="$GW/NT3.local/cc"
+  logs NT3a
+  FAKE_UNREACHABLE=1 test_run build Nt
+  expect_native "$GW/NT3a.jsonl" Nt.A:c.o.export=local Nt.A:dynlib=local
+  test_cmd compiled "$GW/lcc.log"
+  test_exp -s "$GW/lld.log"
+  logs NT3b
+  FAKE_UNREACHABLE=1 test_run build Nt
+  expect_native "$GW/NT3b.jsonl" Nt.A:c.o.export=local-cache Nt.A:dynlib=local-cache
+  local_tools two one
+  logs NT3c
+  FAKE_UNREACHABLE=1 test_run build Nt
+  expect_native "$GW/NT3c.jsonl" Nt.A:c.o.export=local Nt.A:dynlib=local
+  : > "$GW/lld.log"
+  local_tools two two
+  logs NT3d
+  FAKE_UNREACHABLE=1 test_run build Nt
+  expect_native "$GW/NT3d.jsonl" Nt.A:c.o.export=local-cache Nt.A:dynlib=local
+  test_exp -s "$GW/lld.log"
+  logs NT3e
+  test_run build Nt
+  expect_native "$GW/NT3e.jsonl" Nt.A:c.o.export=executed Nt.A:dynlib=executed
+  lib=$(find .lake/build/lib -name '*Nt_A.so' -print -quit)
+  test_exp -n "$lib"
+  test_cmd has_record "$obj" "$lib"
+)
+
+run_rows NT1 NT2 NT3

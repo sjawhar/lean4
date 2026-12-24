@@ -237,7 +237,8 @@ build_N10() (
   touch "$NW/N10.built"
 )
 
-# N10: an object or library whose trace is up to date replays in every mode, also with no service record. On N10's
+# N10: an object or library whose trace is up to date replays in every mode, also with no service record (a local
+# build's, under its local key). On N10's
 # tree, `--no-build` builds nothing and sends no request, and each line is `local-cache` with no record; the editor's
 # `lake setup-file --no-build --no-cache` of Nat0.Use (its absolute path, its header on standard input), whose compile
 # loads Nat0.Tac's module library, succeeds and names that library
@@ -272,7 +273,8 @@ build_N11() (
   touch "$NW/N11.built"
 )
 
-# N11: in N11's second build the objects are up to date with no service record, and the service answers: so each
+# N11: in N11's second build the objects have no service record (a local build made them under its local key, with
+# its compiler), and the service answers: so each
 # object's job builds it on the service (`executed`, counted), and each consumer takes the service's bytes. The
 # libraries that link the objects, and Nat0.Use and Nat0, whose compiles load those libraries, are out of date, and
 # build on the service too. Nat0.Tac replays (`local-cache`, no record), and is promoted when its object's request
