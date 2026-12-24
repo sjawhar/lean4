@@ -60,7 +60,7 @@ OLEAN_STAMP_OFFSET = 40
 OLEAN_HEADER_SIZE = 88
 TOP_DIRS = ("bin", "lib", "include", "share")
 # `install(DIRECTORY lib/ ... PATTERN ... EXCLUDE)` in src/CMakeLists.txt, which match a file's or directory's name
-LIB_EXCLUDED = re.compile(r"^(temp|.*\.(export|hash|trace|rsp|filelist|usage|usekey))$")
+LIB_EXCLUDED = re.compile(r"^(temp|.*\.(export|hash|trace|rsp|filelist|usage))$")
 CORE_OUTPUT = re.compile(r"^lib/lean/(Init|Std|Lean)(/[^/]+)*\.(olean|olean\.server|olean\.private|ir|ir\.sig)$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")

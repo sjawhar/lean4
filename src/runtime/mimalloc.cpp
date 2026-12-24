@@ -54,7 +54,7 @@ extern "C" LEAN_EXPORT LEAN_ATTR_MALLOC lean_object * lean_alloc_small_object_co
     return o;
 }
 
-/* The usage recorder's heap (`lean --usage`, LINUX-2693 and LINUX-4034's c-heartbeats): between
+/* The usage recorder's heap (`lean --qtrace`/`--qcontrib`, LINUX-2693 and LINUX-4034's c-heartbeats): between
    `lean_usage_heap_enter` and `lean_usage_heap_leave`, this thread's Lean objects, small and large,
    come from its theap of this heap instead of its default theap. The recorders allocate there and
    keep there what they record, so a compile with recording on hands its own objects the same
