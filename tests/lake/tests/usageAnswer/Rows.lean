@@ -170,7 +170,9 @@ def runRow (r : Row) : IO (Option String) := IO.FS.withTempDir fun dir => do
   let spec1 := specOf dir r arts1 d1
   admittedToolchain spec1.toolchainRoot
   let store1 ← Store.ofDir (dir / "store") dir
-  let (v, _) ← decide (← store1.memo.admit spec1.toolchainRoot (dir / "verified")) spec1 store1
+  let adm := Admission.ofStart spec1.toolchainRoot
+    (← Lean.Toolchain.admitPinned spec1.toolchainRoot (dir / "verified"))
+  let (v, _) ← decide adm spec1 store1
   let got := ruleOf v
   let failingOk := match r.failing?, v with
     | some q, .compile reason => reason.question? == some q

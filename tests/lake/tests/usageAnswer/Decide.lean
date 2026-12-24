@@ -36,9 +36,9 @@ def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : Com
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
   contribDigests := ({} : NameMap Sha256).insert `A contribSha }
 
-/-- A toolchain at `root` that `Memo.admit` admits: a manifest that lists no file, and a `.verified` file (format 2)
-holding the manifest's stamp and the SHA-256 of its bytes, written after it (`Lean.Toolchain.admitVerifying` takes it
-as it is). -/
+/-- A toolchain at `root` that the one admission (`Lean.Toolchain.admitPinned`, `Admission.ofStart`) admits: a manifest
+that lists no file, and a `.verified` file (format 2) holding the manifest's stamp and the SHA-256 of its bytes,
+written after it (`admitPinned` takes it as it is). -/
 def admittedToolchain (root : FilePath) : IO Unit := do
   IO.FS.createDirAll (root / "lib" / "lean")
   let manifest := s!"{Lean.Toolchain.manifestHeader}\ngithash\t-\ndigest\t{"".pushn '0' 64}\n"
@@ -155,7 +155,7 @@ def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : 
     (plant : Trace → Trace := id) (admitRoot : World → FilePath := (·.spec.toolchainRoot)) : IO Unit := do
   IO.FS.withTempDir fun dir => do
     let w ← setup dir
-    let adm ← w.store.memo.admit (admitRoot w) (dir / "verified")
+    let adm := Admission.ofStart (admitRoot w) (← Lean.Toolchain.admitPinned (admitRoot w) (dir / "verified"))
     let (v, d) ← decide adm w.spec w.store (plant := plant)
     let reason := match v with | .keep _ => "" | .compile r => s!" ({r.render})"
     check failures (ruleOf v == rule && d.rule.map (·.label) == (if rule == "keep" then none else some rule))
