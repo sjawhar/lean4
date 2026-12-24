@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# The control (C4, plan task 4.5): `lake usage control show|disable` on a local and a shared store, and the control
+# generation in a build. A workspace whose modules were kept under generation G recompiles every kept module, with rule
+# `cutoff-disabled`, once a disable raises G, and replays every module it compiled; no Lake cache route keeps a module
+# across that change; a control that is off undoes keeps whatever its generation. Verdicts are read from the decision
+# records (`LAKE_USAGE_DECISIONS`), never from the log.
+source ../common.sh
+here=$(pwd)
+work=$here/work
+rm -rf "$work"
+mkdir -p "$work"
+fails=0
+fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
+ok() { echo "EXPECT ok: $*"; }
+export LAKE_ARTIFACT_CACHE=false
+unset LAKE_USAGE_DECISIONS LAKE_CACHE_DIR LAKE_REMOTE_CACHE LAKE_CACHE_TOKEN_CMD
+
+# tree DIR: four `prelude` modules that import no toolchain module, so each compile passes the self-check and records
+# an entry: A; B and C, which import A; D, which imports B and C.
+tree() {
+  mkdir -p "$1"
+  cat > "$1/lakefile.toml" <<'EOF'
+name = "control"
+defaultTargets = ["D"]
+
+[[lean_lib]]
+name = "A"
+
+[[lean_lib]]
+name = "B"
+
+[[lean_lib]]
+name = "C"
+
+[[lean_lib]]
+name = "D"
+EOF
+  printf 'prelude\ninductive TA where\n  | a\n  | b\n' > "$1/A.lean"
+  printf 'prelude\nimport A\ndef tb : TA := TA.a\n' > "$1/B.lean"
+  printf 'prelude\nimport A\ndef tc : TA := TA.b\n' > "$1/C.lean"
+  printf 'prelude\nimport B\nimport C\ndef td : TA := tb\n' > "$1/D.lean"
+}
+# A change to A that neither B nor C reads: after it, the decision keeps both.
+edit_a() { printf 'def aUnrelated : TA := TA.b\n' >> "$1/A.lean"; }
+
+# build NAME DIR ARGS...: `lake build -v ARGS` in DIR with the Lake cache `work/NAME.cache` unless `LAKE_CACHE_DIR` is
+# set, its decisions in `work/NAME.dec` and its output in `work/NAME.out`.
+build() {
+  local name=$1 dir=$2 rc=0
+  shift 2
+  : > "$work/$name.dec"
+  (cd "$dir" && LAKE_CACHE_DIR="${LAKE_CACHE_DIR:-$work/$name.cache}" LAKE_USAGE_DECISIONS="$work/$name.dec" \
+    "$LAKE" build -v "$@") > "$work/$name.out" 2>&1 || rc=$?
+  return $rc
+}
+# lake_in DIR CACHE ARGS...: `lake ARGS` in DIR with the Lake cache CACHE; its output in `work/last.out`, its exit code
+# the function's.
+lake_in() {
+  local dir=$1 cache=$2 rc=0
+  shift 2
+  (cd "$dir" && LAKE_CACHE_DIR="$cache" "$LAKE" "$@") > "$work/last.out" 2>&1 || rc=$?
+  return $rc
+}
+kept() { local f=$1 m; shift; for m in "$@"; do usage_kept "$work/$f.dec" "$m" || fail "$f: $m not kept"; done; }
+compiled() { usage_compiled "$work/$1.dec" "$2" "${3:-}" || fail "$1: $2 not compiled ${3:-}"; }
+# no_record NAME MODULE: the build decided nothing for MODULE (its Lake trace replayed it, or a cache restored it).
+no_record() {
+  if grep -qF "\"module\":\"$2\"" "$work/$1.dec"; then fail "$1: a decision record for $2: $(grep -F "\"module\":\"$2\"" "$work/$1.dec")"
+  else ok "$1: no decision for $2"; fi
+}
+# count NAME VERDICT [RULE]: how many decision records of the build have VERDICT (and RULE).
+count() {
+  python3 - "$work/$1.dec" "$2" "${3:-}" <<'EOF'
+import json, sys
+path, verdict, rule = sys.argv[1:4]
+n = 0
+for line in open(path, encoding="utf-8"):
+    if line.strip():
+        r = json.loads(line)
+        if r.get("record", "decision") == "decision" and r["verdict"] == verdict and (not rule or r.get("rule") == rule):
+            n += 1
+print(n)
+EOF
+}
+# field JSON KEY: the value of KEY in the one-line JSON object JSON (strings bare, others as JSON).
+field() {
+  python3 -c 'import json, sys; v = json.loads(sys.argv[1])[sys.argv[2]]; print(v if isinstance(v, str) else json.dumps(v))' \
+    "$1" "$2"
+}
+stamp() { if [ -e "$1" ]; then stat -c '%i %Y.%y' "$1"; else echo missing; fi; }
+digest() { if [ -e "$1" ]; then sha256sum < "$1" | cut -c1-64; else echo missing; fi; }
+githash=$(lean --githash)
+
+## The commands on a local store
+
+w=$work/w
+tree "$w"
+cache=$work/w.cache
+store=$cache/usage/v1
+export LAKE_CACHE_DIR=$cache
+
+lake_in "$w" "$cache" usage control show --json && rc=0 || rc=$?
+out=$(cat "$work/last.out")
+if [ $rc = 0 ] && [ "$out" = '{"at":null,"commit":null,"enabled":true,"generation":0,"reason":null,"toolchain":null}' ]
+then ok "show --json of a store with no ctl/cutoff: enabled, generation 0"
+else fail "show --json with no ctl/cutoff: exit $rc: $out"; fi
+lake_in "$w" "$cache" usage control show && rc=0 || rc=$?
+[ $rc = 0 ] && [ "$(cat "$work/last.out")" = "usage control: enabled, generation 0" ] &&
+  ok "show of a store with no ctl/cutoff" || fail "show with no ctl/cutoff: exit $rc: $(cat "$work/last.out")"
+
+# Build 1 compiles all four and records them; after A's change, build 2 keeps B, C and D (whose imports' traces
+# changed with A's, though their outputs did not).
+build b1 "$w" || fail "b1: the build failed (work/b1.out)"
+for m in A B C D; do compiled b1 $m no-entry; done
+edit_a "$w"
+build b2 "$w" || fail "b2: the build failed (work/b2.out)"
+compiled b2 A no-entry
+kept b2 B C D
+nkept=$(count b2 keep)
+[ "$nkept" = 3 ] && ok "b2 kept 3 modules" || fail "b2 kept $nkept modules, not 3"
+a_before=$(stamp "$w/.lake/build/lib/lean/A.olean")
+
+# A disable that names another generation than the store's changes nothing (a stale or replayed claim).
+lake_in "$w" "$cache" usage control disable --reason stale --generation 7 && rc=0 || rc=$?
+if [ $rc = 3 ] && grep -q 'stale: the generation is 0' "$work/last.out" && [ ! -e "$store/ctl/cutoff" ]
+then ok "disable --generation 7 at generation 0: exit 3, nothing written"
+else fail "disable with a stale generation: exit $rc: $(cat "$work/last.out"); ctl/cutoff: $(digest "$store/ctl/cutoff")"; fi
+
+# The disable: off, generation 1, with its reason, commit, this Lake's toolchain and its time; read back.
+lake_in "$w" "$cache" usage control disable --reason 'planted: B' --commit c0ffee --generation 0 && rc=0 || rc=$?
+[ $rc = 0 ] && grep -q '^usage control: disabled, generation 1: planted: B' "$work/last.out" &&
+  ok "disable at generation 0: disabled, generation 1" || fail "disable: exit $rc: $(cat "$work/last.out")"
+lake_in "$w" "$cache" usage control show --json || fail "show after the disable: $(cat "$work/last.out")"
+ctl=$(cat "$work/last.out")
+if [ "$(field "$ctl" enabled)" = false ] && [ "$(field "$ctl" generation)" = 1 ] &&
+    [ "$(field "$ctl" reason)" = "planted: B" ] && [ "$(field "$ctl" commit)" = c0ffee ] &&
+    [ "$(field "$ctl" toolchain)" = "$githash" ] &&
+    [[ $(field "$ctl" at) =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] &&
+    [ "$(cat "$store/ctl/cutoff")" = "$ctl" ]
+then ok "ctl/cutoff read back: $ctl"
+else fail "ctl/cutoff after the disable: $ctl (file: $(cat "$store/ctl/cutoff" 2> /dev/null))"; fi
+before=$(digest "$store/ctl/cutoff")
+lake_in "$w" "$cache" usage control disable --reason again && rc=0 || rc=$?
+[ $rc = 0 ] && grep -q '^usage control: already disabled, generation 1: planted: B' "$work/last.out" &&
+  [ "$(digest "$store/ctl/cutoff")" = "$before" ] && ok "a second disable writes nothing" ||
+  fail "second disable: exit $rc: $(cat "$work/last.out")"
+
+# With the cutoff off, `lake decide` gives `cutoff-disabled` before it reads anything of the compile; the control row
+# shows the same COMPILE.json gives another rule while the cutoff is on.
+lake_in "$w" "$cache" decide --compile "$here/../usageContracts/compile.json" --out "$work/decide-off.json" ||
+  fail "lake decide: $(cat "$work/last.out")"
+[ "$(field "$(cat "$work/decide-off.json")" rule)" = cutoff-disabled ] && ok "lake decide: cutoff-disabled" ||
+  fail "lake decide with the cutoff off: $(cat "$work/decide-off.json")"
+mkdir -p "$work/on/usage/v1"
+lake_in "$w" "$cache" decide --compile "$here/../usageContracts/compile.json" --store "$work/on/usage/v1" \
+  --out "$work/decide-on.json" || fail "lake decide (on): $(cat "$work/last.out")"
+[ "$(field "$(cat "$work/decide-on.json")" rule)" != cutoff-disabled ] &&
+  ok "control: with the cutoff on, lake decide gives $(field "$(cat "$work/decide-on.json")" rule)" ||
+  fail "lake decide with the cutoff on: $(cat "$work/decide-on.json")"
+
+# Build 3, the same workspace, nothing else changed: every kept module goes to the decision and compiles with
+# `cutoff-disabled` (as many as build 2 kept); A, which build 2 compiled, replays with no decision.
+build b3 "$w" || fail "b3: the build failed (work/b3.out)"
+for m in B C D; do compiled b3 $m cutoff-disabled; done
+n=$(count b3 compile cutoff-disabled)
+[ "$n" = "$nkept" ] && ok "b3 recompiled $n modules, the $nkept that b2 kept" || fail "b3 recompiled $n, b2 kept $nkept"
+no_record b3 A
+[ "$(stamp "$w/.lake/build/lib/lean/A.olean")" = "$a_before" ] && ok "b3 replayed A: its .olean is untouched" ||
+  fail "b3 wrote A's .olean"
+# Modules compiled with the cutoff off carry no generation: build 4 replays all of them.
+build b4 "$w" || fail "b4: the build failed (work/b4.out)"
+[ "$(count b4 compile)" = 0 ] && [ "$(count b4 keep)" = 0 ] && ok "b4 decided nothing" ||
+  fail "b4 decided: $(cat "$work/b4.dec")"
+
+# A control that is off undoes keeps also at the generation they were made under: one written by hand, off at
+# generation 0, after B and C were kept under generation 0.
+w5=$work/w5
+tree "$w5"
+export LAKE_CACHE_DIR=$work/w5.cache
+build g1 "$w5" || fail "g1: the build failed"
+edit_a "$w5"
+build g2 "$w5" || fail "g2: the build failed"
+kept g2 B C D
+mkdir -p "$LAKE_CACHE_DIR/usage/v1/ctl"
+printf '{"at":null,"commit":null,"enabled":false,"generation":0,"reason":"hand","toolchain":null}' \
+  > "$LAKE_CACHE_DIR/usage/v1/ctl/cutoff"
+build g3 "$w5" || fail "g3: the build failed"
+for m in B C D; do compiled g3 $m cutoff-disabled; done
+
+# A control that cannot be read: show and disable say UNKNOWN, exit 2, and write nothing.
+printf '{' > "$LAKE_CACHE_DIR/usage/v1/ctl/cutoff"
+lake_in "$w5" "$LAKE_CACHE_DIR" usage control show --json && rc=0 || rc=$?
+[ $rc = 2 ] && grep -q '^usage control: UNKNOWN: ' "$work/last.out" && ok "show of an unreadable ctl/cutoff: UNKNOWN, 2" ||
+  fail "show of an unreadable ctl/cutoff: exit $rc: $(cat "$work/last.out")"
+lake_in "$w5" "$LAKE_CACHE_DIR" usage control disable --reason r && rc=0 || rc=$?
+[ $rc = 2 ] && grep -q '^usage control: UNKNOWN: ' "$work/last.out" && [ "$(cat "$LAKE_CACHE_DIR/usage/v1/ctl/cutoff")" = '{' ] &&
+  ok "disable of an unreadable ctl/cutoff: UNKNOWN, 2, nothing written" ||
+  fail "disable of an unreadable ctl/cutoff: exit $rc: $(cat "$work/last.out")"
+
+## No Lake cache route keeps a module across a generation change. With the artifact cache on, build 2 keeps B and C and
+## writes its outputs file (`-o`), whose mappings `lake cache add` puts in the cache; after the disable, an empty tree
+## that shares the cache must decide B and C (`cutoff-disabled`), never restore them by input hash. A, which build 2
+## compiled, may come from the cache.
+
+export LAKE_ARTIFACT_CACHE=true
+export LAKE_CACHE_DIR=$work/w6.cache
+w6=$work/w6
+tree "$w6"
+build c1 "$w6" || fail "c1: the build failed"
+edit_a "$w6"
+build c2 "$w6" -o "$work/c2.outputs.jsonl" || fail "c2: the build failed (work/c2.out)"
+kept c2 B C D
+lake_in "$w6" "$LAKE_CACHE_DIR" cache add "$work/c2.outputs.jsonl" || fail "lake cache add: $(cat "$work/last.out")"
+lake_in "$w6" "$LAKE_CACHE_DIR" usage control disable --reason r || fail "disable: $(cat "$work/last.out")"
+w7=$work/w7
+tree "$w7"
+edit_a "$w7"
+build c3 "$w7" || fail "c3: the build failed (work/c3.out)"
+for m in B C D; do compiled c3 $m cutoff-disabled; done
+export LAKE_ARTIFACT_CACHE=false
+
+## The commands on a shared store (a fake Cloud Storage bucket, `../usageSharedStore/fake_cache.py`): `auditor` may
+## write `ctl/`, `reader` may only read. The write is conditional on the control's object generation.
+
+bucket=$work/bucket
+mkdir -p "$bucket"
+cat > "$work/policy.json" <<'EOF'
+{"tokens": {
+  "auditor-token": {"name": "auditor", "read": ["lake-usage/"], "write": ["lake-usage/usage/v1/ctl/"]},
+  "reader-token": {"name": "reader", "read": ["lake-usage/"]}},
+ "anonymous": {"name": "anonymous", "read": []}}
+EOF
+echo '{}' > "$work/faults.json"
+python3 ../usageSharedStore/fake_cache.py --root "$bucket" --port-file "$work/port" --policy "$work/policy.json" \
+  --faults "$work/faults.json" > "$work/requests.log" 2>&1 &
+server=$!
+trap 'kill $server 2> /dev/null || true' EXIT
+for _ in $(seq 100); do [ -s "$work/port" ] && break; sleep 0.1; done
+url=http://127.0.0.1:$(cat "$work/port")/lake-usage/usage/v1
+shared=$bucket/lake-usage/usage/v1
+as() { local who=$1; shift; (cd "$work" && LAKE_CACHE_TOKEN_CMD="echo $who-token" "$LAKE" "$@") > "$work/last.out" 2>&1; }
+
+as reader usage control show --json --store "$url" && rc=0 || rc=$?
+[ $rc = 0 ] && [ "$(field "$(cat "$work/last.out")" generation)" = 0 ] && ok "shared: show with no ctl/cutoff" ||
+  fail "shared: show: exit $rc: $(cat "$work/last.out")"
+as reader usage control disable --reason r --store "$url" && rc=0 || rc=$?
+[ $rc = 1 ] && [ ! -e "$shared/ctl/cutoff" ] && ok "shared: a reader's disable fails (exit 1) and writes nothing" ||
+  fail "shared: a reader's disable: exit $rc: $(cat "$work/last.out")"
+as auditor usage control disable --reason planted --commit c1 --generation 0 --store "$url" && rc=0 || rc=$?
+if [ $rc = 0 ] && [ "$(field "$(cat "$shared/ctl/cutoff")" generation)" = 1 ] &&
+    [ "$(field "$(cat "$shared/ctl/cutoff")" enabled)" = false ]
+then ok "shared: the auditor's disable: generation 1, read back from the bucket"
+else fail "shared: the auditor's disable: exit $rc: $(cat "$work/last.out"); bucket: $(cat "$shared/ctl/cutoff" 2> /dev/null)"; fi
+grep -q 'PUT /lake-usage/usage/v1/ctl/cutoff -> 20[01] who=auditor' "$work/requests.log" &&
+  ok "shared: the write went to the bucket as the auditor" || fail "shared: no auditor PUT of ctl/cutoff in the log"
+as auditor usage control disable --reason replayed --generation 0 --store "$url" && rc=0 || rc=$?
+[ $rc = 3 ] && [ "$(field "$(cat "$shared/ctl/cutoff")" reason)" = planted ] &&
+  ok "shared: a disable that names generation 0 after the disable: exit 3, nothing written" ||
+  fail "shared: stale disable: exit $rc: $(cat "$work/last.out")"
+# Another writer changes ctl/cutoff between this read and this write: the conditional write gets 412, exit 3.
+rm "$shared/ctl/cutoff"
+printf '{"race": {"lake-usage/usage/v1/ctl/cutoff": ["other", 1]}}' > "$work/faults.json"
+as auditor usage control disable --reason lost --store "$url" && rc=0 || rc=$?
+[ $rc = 3 ] && grep -q 'another writer changed ctl/cutoff' "$work/last.out" && [ "$(cat "$shared/ctl/cutoff")" = '["other"]' ] &&
+  ok "shared: a disable that loses the race writes nothing: exit 3" ||
+  fail "shared: race: exit $rc: $(cat "$work/last.out"); bucket: $(cat "$shared/ctl/cutoff" 2> /dev/null)"
+echo '{}' > "$work/faults.json"
+
+if [ $fails -gt 0 ]; then
+  echo "$fails checks failed"
+  exit 1
+fi
+echo "all checks passed"

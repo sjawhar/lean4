@@ -364,11 +364,11 @@ def lakeLongOption : (opt : String) → CliM PUnit
     error "invalid platform; platform is expected to be at most 100 characters long"
   modifyThe LakeOptions ({· with platform? := some <| .ofString platform})
 | "--toolchain" => do
-  let toolchain ← takeOptArg "--toolchain" "cache toolchain"
-  let toolchain := if toolchain.isEmpty then .none else .ofString toolchain
+  let raw ← takeOptArg "--toolchain" "cache toolchain"
+  let toolchain := if raw.isEmpty then .none else .ofString raw
   if toolchain.length > 256 then
     error "invalid toolchain version; toolchain is expected to be at most 256 characters long"
-  modifyThe LakeOptions ({· with toolchain? := some toolchain})
+  modifyThe LakeOptions ({· with toolchain? := some toolchain, usage.toolchain? := some raw})
 | "--rev" => do
   let rev ← takeOptArg "--rev" "Git revision"
   modifyThe LakeOptions ({· with rev? := some rev})
@@ -456,6 +456,13 @@ def lakeLongOption : (opt : String) → CliM PUnit
   let some seed ← (·.toNat?) <$> takeOptArg "--seed" "seed"
     | error "argument to `--seed` should be a natural number"
   modifyThe LakeOptions ({· with usage.seed? := some seed})
+| "--reason" => do
+  let reason ← takeOptArg "--reason" "reason"
+  modifyThe LakeOptions ({· with usage.reason? := some reason})
+| "--generation" => do
+  let some g ← (·.toNat?) <$> takeOptArg "--generation" "control generation"
+    | error "argument to `--generation` should be a natural number"
+  modifyThe LakeOptions ({· with usage.generation? := some g})
 -- Store options (`lake cache usage-*`)
 | "--outputs" => do
   let dir ← takeOptArg "--outputs" "directory of a compile's outputs"
@@ -1322,6 +1329,15 @@ protected def usage : CliM PUnit := do
     let ws ← loadWorkspace (← mkLoadConfig opts)
     let json := match opts.outFormat with | .json => true | _ => false
     exit <| ← Lake.Usage.auditSampleCli ws (mkBuildConfig opts) opts.usage json
+  | "control" =>
+    let sub ← takeArg "control command"
+    noArgsRem do
+    let json := match opts.outFormat with | .json => true | _ => false
+    let sel ← usageStoreSelection opts
+    match sub with
+    | "show" => exit <| ← Lake.Usage.controlShowCli sel opts.usage json
+    | "disable" => exit <| ← Lake.Usage.controlDisableCli sel opts.usage opts.usageStore.commit? sel.env.leanGithash
+    | _ => throw <| CliError.unknownCommand s!"usage control {sub}"
   | cmd => throw <| CliError.unknownCommand s!"usage {cmd}"
 
 protected def test : CliM PUnit := do

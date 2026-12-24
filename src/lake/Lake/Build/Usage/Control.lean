@@ -42,4 +42,67 @@ public def Control.fromJson? (j : Json) : Except String Control := do
     changedAt := ← optField j "at"
   }
 
+/--
+The control after a disable at time `changedAt` (I2): off, one generation later, so that every trace a keep wrote under
+the old generation is stale; `toolchain` is the githash of the toolchain whose keep was wrong, which a re-enable must
+not share (`AuditRecord.enableRefusal?`).
+-/
+public def Control.disable (c : Control) (reason : String) (commit toolchain : Option String) (changedAt : String) :
+    Control :=
+  {enabled := false, generation := c.generation + 1, reason := some reason, commit, toolchain,
+   changedAt := some changedAt}
+
+/-- The control after the audit run `auditRun` of the build of `commit` on `toolchain` re-enabled it (I2): on, one
+generation later again. -/
+public def Control.enable (c : Control) (auditRun : String) (commit toolchain : String) (changedAt : String) :
+    Control :=
+  {enabled := true, generation := c.generation + 1, reason := some s!"audit run {auditRun} passed",
+   commit := some commit, toolchain := some toolchain, changedAt := some changedAt}
+
+/-- The line `lake usage control show` prints for people. -/
+public def Control.line (c : Control) : String :=
+  if c.enabled then s!"usage control: enabled, generation {c.generation}"
+  else
+    let parts := [("commit", c.commit), ("toolchain", c.toolchain), ("at", c.changedAt)].filterMap fun (k, v?) =>
+      v?.map (s!"{k} {·}")
+    let tail := if parts.isEmpty then "" else s!" ({", ".intercalate parts})"
+    s!"usage control: disabled, generation {c.generation}: {c.reason.getD "no reason given"}{tail}"
+
+/--
+An RFC 3339 time in UTC (`YYYY-MM-DDTHH:MM:SS[.fraction]Z`) as a key that orders as the times do: the 14 digits of
+date and time, then the fraction's digits padded to 9. `none` for any other text.
+-/
+public def rfc3339Key? (s : String) : Option (Nat × Nat) := do
+  let b := s.toUTF8
+  let ch (i : Nat) : UInt8 := b.get! i
+  let isDigit (u : UInt8) := 48 ≤ u && u ≤ 57
+  let num (is : List Nat) := is.foldl (fun n i => n * 10 + (ch i - 48).toNat) 0
+  guard (b.size ≥ 20 && ch (b.size - 1) == 'Z'.toUInt8)
+  let seps : List (Nat × Char) := [(4, '-'), (7, '-'), (10, 'T'), (13, ':'), (16, ':')]
+  guard (seps.all fun (i, c) => ch i == c.toUInt8)
+  let digits := [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+  guard (digits.all fun i => isDigit (ch i))
+  if b.size == 20 then return (num digits, 0)
+  guard (ch 19 == '.'.toUInt8)
+  let frac := List.range' 20 (b.size - 21)
+  guard (!frac.isEmpty && frac.length ≤ 9 && frac.all fun i => isDigit (ch i))
+  return (num digits, num frac * 10 ^ (9 - frac.length))
+
+/-- The time `secs` seconds after the Unix epoch as RFC 3339 in UTC, `YYYY-MM-DDTHH:MM:SSZ` (days to civil date as in
+<https://howardhinnant.github.io/date_algorithms.html#civil_from_days>). -/
+public def rfc3339OfSecs (secs : Nat) : String :=
+  let days := secs / 86400
+  let rem := secs % 86400
+  let z := days + 719468
+  let era := z / 146097
+  let doe := z - era * 146097
+  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp := (5 * doy + 2) / 153
+  let d := doy - (153 * mp + 2) / 5 + 1
+  let m := if mp < 10 then mp + 3 else mp - 9
+  let y := yoe + era * 400 + (if m ≤ 2 then 1 else 0)
+  let pad (n w : Nat) := let s := toString n; "".pushn '0' (w - s.length) ++ s
+  s!"{pad y 4}-{pad m 2}-{pad d 2}T{pad (rem / 3600) 2}:{pad (rem % 3600 / 60) 2}:{pad (rem % 60) 2}Z"
+
 end Lake.Usage

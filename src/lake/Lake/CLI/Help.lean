@@ -300,12 +300,15 @@ no workspace configuration. Writes the DECISION.json line to <DECISION.json>
 whatever the verdict."
 
 def helpUsage :=
-"Read and audit the decision's records
+"Read and audit the decision's records, and turn the cutoff off
 
 USAGE:
   lake usage dump <file>
   lake usage identity --compile <COMPILE.json>
   lake usage audit sample --n <N> [--seed <S>] [--json]
+  lake usage control show [--json] [--store <dir>|<url>]
+  lake usage control disable --reason <R> [--commit <SHA>] [--toolchain <githash>]
+    [--generation <G>] [--store <dir>|<url>]
 
 dump       prints a question trace (.qtrace), a contribution record
            (.qcontrib) or an ENTRY.json for people
@@ -318,7 +321,26 @@ audit sample
            <D> differ` (with --json, one object with `seed`, `kept`,
            `sampled` and `differ`). Exits 0 when none differs, 1 when one
            does, and 2, printing `audit: UNKNOWN: no kept module to sample`,
-           when the workspace has no kept module."
+           when the workspace has no kept module.
+control show
+           prints the store's `ctl/cutoff`: `usage control: enabled,
+           generation <G>` or `usage control: disabled, generation <G>: <reason>
+           (...)`; with --json, the object itself (a store without one is
+           enabled at generation 0). Prints `usage control: UNKNOWN: <why>` and
+           exits 2 when it cannot be read.
+control disable
+           turns the cutoff off: `ctl/cutoff` becomes disabled one generation
+           later, with the reason, the commit and the toolchain githash (by
+           default this Lake's) of the wrong keep, so every module a build kept
+           goes to the decision again. The write is conditional on the control
+           it read; with --generation, it is made only while the control's
+           generation is <G>. Exits 0 when the cutoff is off (also when it was
+           already), 2 when the control cannot be read, and 3 when the control
+           moved and nothing was written.
+
+The store is --store's (a `usage/v1` directory, or a shared store's root URL),
+else the workspace's local store read through to the shared store that
+`LAKE_REMOTE_CACHE` names, whose `ctl/cutoff` then wins."
 
 def helpQuery :=
 "Build targets and output results

@@ -17,9 +17,9 @@ import Lake.Util.IO
 /-!
 # The decision's commands
 
-`lake explain`, `lake decide`, `lake usage dump`, `lake usage identity` and `lake usage audit sample`. Each decision
-here is the one `lake build` makes (`Lake.Usage.decide`), and each prints DECISION.json (`Lake.Usage.DecisionRecord`)
-where a program reads it.
+`lake explain`, `lake decide`, `lake usage dump`, `lake usage identity`, `lake usage audit sample` and `lake usage
+control`. Each decision here is the one `lake build` makes (`Lake.Usage.decide`), and each prints DECISION.json
+(`Lake.Usage.DecisionRecord`) where a program reads it.
 -/
 
 open Lean Lean.ModuleUsage System
@@ -40,7 +40,7 @@ public def explain (ws : Workspace) (cfg : BuildConfig) (mod : Module) (json : B
   let (verdict, record) ← ws.runBuild mod.explain cfg
   IO.println (if json then record.line else verdictLine mod.name verdict record)
 
-/-- The options of `lake decide`, `lake usage identity` and `lake usage audit sample` (`Lake.LakeOptions.usage`). -/
+/-- The options of `lake decide` and `lake usage` (`Lake.LakeOptions.usage`). -/
 public structure CliArgs where
   /-- `--compile`: a COMPILE.json. -/
   compile? : Option String := none
@@ -54,6 +54,12 @@ public structure CliArgs where
   n? : Option Nat := none
   /-- `--seed`: the seed of the audit's sample. -/
   seed? : Option Nat := none
+  /-- `--reason`: why `lake usage control disable` turns the cutoff off. -/
+  reason? : Option String := none
+  /-- `--generation`: the control generation the caller of `lake usage control disable` read. -/
+  generation? : Option Nat := none
+  /-- `--toolchain`, as given: the githash of the toolchain of the keep a disable answers. -/
+  toolchain? : Option String := none
   deriving Inhabited
 
 /-- The value `v?` of the option `opt`; an error naming the command `cmd` if it is missing. -/
@@ -128,5 +134,36 @@ public def auditSampleCli (ws : Workspace) (cfg : BuildConfig) (args : CliArgs) 
         else s!"audit: {o.module}: differs: {", ".intercalate o.differs.toList}"
     IO.println s!"audit: sampled {result.sampled.size} of {result.kept} kept modules; {differ} differ"
   return if result.kept == 0 then 2 else if differ > 0 then 1 else 0
+
+/--
+`lake usage control show [--json] [--store URL|DIR]`: the store's `ctl/cutoff` (`readControlAt`; a store without one is
+enabled at generation 0): with `json`, its C4 object as canonical JSON, else `Control.line`. Prints `usage control:
+UNKNOWN: <why>` and exits 2 when it cannot be read.
+-/
+public def controlShowCli (sel : StoreSelection) (args : CliArgs) (json : Bool) : IO UInt32 :=
+  sel.withStore args.store? fun store => do
+    match ← readControlAt store with
+    | .ok (c, _) =>
+      IO.println (if json then canonicalJson c.toJson else c.line)
+      return 0
+    | .error e =>
+      IO.println s!"usage control: UNKNOWN: {e}"
+      return 2
+
+/--
+`lake usage control disable --reason R [--commit SHA] [--toolchain HASH] [--generation G] [--store URL|DIR]`: turns the
+cutoff off (`disableControl`) for the toolchain `HASH`, by default this Lake's (`toolchain`), and only while the
+control's generation is `G` when given. Prints and exits as `DisableOutcome.report` says; a write the store refuses is
+an error.
+-/
+public def controlDisableCli (sel : StoreSelection) (args : CliArgs) (commit? : Option String) (toolchain : String) :
+    IO UInt32 := do
+  let reason ← required "lake usage control disable" "--reason" args.reason?
+  sel.withStore args.store? fun store => do
+    let toolchain := args.toolchain?.getD toolchain
+    let outcome ← IO.ofExcept (← disableControl store reason commit? (some toolchain) args.generation?)
+    let (line, code) := outcome.report
+    IO.println line
+    return code
 
 end Lake.Usage
