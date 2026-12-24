@@ -91,6 +91,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-multilib g++-multilib ccache libuv1-dev:i386 libssl-dev:i386 pkgconf:i386
         if: matrix.cmultilib
+      # A test job whose toolchain bundles no C compiler (no `prepare-llvm`) bundles this LLVM into its toolchain: Lake
+      # reuses a native step's output only when every tool it runs is in the toolchain's bundle, which the Lake tests'
+      # replays need (`LEAN_LLVM_BUNDLE_ROOT` in src/CMakeLists.txt). Lean's own C code keeps the job's compiler
+      - name: Install the LLVM to bundle
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18
+        if: matrix.llvm-bundle
       - name: Restore CCache
         id: restore-ccache
         uses: actions/cache/restore@v6
@@ -144,6 +152,9 @@ jobs:
             cp -r stage1 stage2
             cp -r stage1 stage3
             eval "OPTIONS+=($PREPARE)"
+          fi
+          if [[ -n '${{ matrix.llvm-bundle }}' ]]; then
+            OPTIONS+=(-DLEAN_LLVM_BUNDLE_ROOT=${{ matrix.llvm-bundle }})
           fi
           if [[ '${{ matrix.release }}' == true && -n '${{ inputs.nightly }}' ]]; then
             OPTIONS+=(-DLEAN_SPECIAL_VERSION_DESC=${{ inputs.nightly }})

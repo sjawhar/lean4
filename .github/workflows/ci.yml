@@ -354,6 +354,9 @@ jobs:
                 "enabled": large && level >= 2,
                 "test": true,
                 "CMAKE_PRESET": "relwithassert",
+                // The only Linux job that runs the Lake tests with no `prepare-llvm` toolchain: its toolchain bundles
+                // the runner's LLVM 18, which the Lake tests' native replays need (build-template.yml)
+                "llvm-bundle": "/usr/lib/llvm-18",
                 // * `elab_bench/big_do` crashes with exit code 134
                 // * `compile_bench/channel` randomly segfaults
                 // * `challenge-olean-issue` intentionally breaks memsafety
