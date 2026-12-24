@@ -113,7 +113,7 @@ public def auditSampleCli (ws : Workspace) (cfg : BuildConfig) (args : CliArgs) 
   let n ← required "lake usage audit sample" "--n" args.n?
   let seed ← match args.seed? with
     | some s => pure s
-    | none => return (← IO.getRandomBytes 4).foldl (fun acc b => acc * 256 + b.toNat) 0
+    | none => pure <| (← IO.getRandomBytes 4).foldl (fun acc b => acc * 256 + b.toNat) (0 : Nat)
   let dir ← uniqueTmpPath ((← IO.currentDir) / ws.root.buildDir / "audit")
   let result ← try ws.runBuild (auditSample n seed dir) cfg finally removeDirAllIfExists dir
   let differ := (result.sampled.filter (!·.differs.isEmpty)).size
