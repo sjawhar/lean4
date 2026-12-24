@@ -394,7 +394,7 @@ public def compute
     (← IO.getEnv "LAKE_REMOTE_CACHE") (← IO.getEnv "LAKE_CONFIG") (← IO.getEnv "LAKE_CACHE_TOKEN_CMD")
   if let some why := settings.untrusted? then
     unless (← untrustedWarned.modifyGet fun warned => (warned, true)) do
-      IO.eprintln s!"warning: Lake's usage-store defaults are off: {why}"
+      discard <| (IO.eprintln s!"warning: Lake's usage-store defaults are off: {why}").toBaseIO
   setDefaultTokenScript settings.tokenScript?
   addCacheDirs userHome? toolchain {
     lake, lean, elan?,
