@@ -58,13 +58,10 @@ build_with() {  # build_with TOOLCHAIN DIR CACHE DECISIONS
   (cd "$2" && env PATH="$1/bin:$CLEAN_PATH" LAKE_CACHE_DIR="$3" LAKE_ARTIFACT_CACHE=false LAKE_USAGE_DECISIONS="$4" \
     "$1/bin/lake" build -v) > "$4.log" 2>&1 || { echo "FAILURE: the build in $2 failed"; tail -n 40 "$4.log"; exit 1; }
 }
-verdict() { python3 - "$1" "$2" << 'EOF'
-import json, sys
-path, mod = sys.argv[1], sys.argv[2]
-rs = [json.loads(l) for l in open(path) if l.strip()]
-rs = [r for r in rs if r.get("v") == 1 and r.get("module") == mod and "verdict" in r]
-print(rs[-1]["verdict"] + ("" if rs[-1]["verdict"] == "keep" else ":" + str(rs[-1].get("rule"))) if rs else "none")
-EOF
+verdict() {  # verdict DECISIONS MODULE: keep, compile:<rule>, or none (`usage_decision`)
+  local v
+  v=$(usage_decision "$1" "$2" verdict) || { echo none; return; }
+  if [ "$v" = keep ]; then echo keep; else echo "$v:$(usage_decision "$1" "$2" rule)"; fi
 }
 fails=0
 expect() {  # expect DECISIONS MODULE keep|compile

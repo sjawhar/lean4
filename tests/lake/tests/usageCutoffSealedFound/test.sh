@@ -104,7 +104,7 @@ run_keep() {
       failed+=("$c")
     fi
   elif grep -qE 'Built T\.B\b' "$c-s1.out" && printf '%s\n' "$sealed" | grep -qF "$READER" &&
-      printf '%s' "$decision" | grep -qF '"rule":"uncacheable:sealed"'; then
+      printf '%s' "$decision" | grep -qF '"rule":"uncacheable"' && printf '%s' "$decision" | grep -qF '"flag":"sealed"'; then
     echo "SEAL-FOUND[$c]: RECOMPILED: B runs the reader it found, so the edit recompiles it; $decision"
   else
     echo "SEAL-FOUND[$c]: FAIL: B was kept, or its trace does not name $READER; sealed readers: $sealed; $decision"

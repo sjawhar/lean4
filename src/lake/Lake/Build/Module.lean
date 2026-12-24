@@ -2898,8 +2898,8 @@ def Module.usageDecision (mod : Module) (presetup : ModulePreSetup) :
     JobM (Option Lake.Usage.CompileSpec × Lake.Usage.Verdict × Lake.Usage.DecisionRecord) := do
   let refuse (spec? : Option Lake.Usage.CompileSpec) (reason : Lake.Usage.Reason) :=
     (spec?, Lake.Usage.Verdict.compile reason, ({
-      module := mod.name, identity := spec?.map Lake.Usage.compileIdentity, verdict := "compile"
-      rule := some reason.rule.toString} : Lake.Usage.DecisionRecord))
+      module := mod.name, identity := spec?.map Lake.Usage.compileIdentity, verdict := some "compile"
+      rule := some reason.rule} : Lake.Usage.DecisionRecord))
   let setup ← mkModuleSetup mod presetup
   let spec ← match ← mod.usageSpec presetup setup with
     | .ok spec => pure spec
@@ -2923,7 +2923,7 @@ def Module.decideModule (mod : Module) (presetup : ModulePreSetup) (depTrace : B
       logVerbose s!"Kept {mod.name} ({record.questions} questions hold)"
       return .kept arts record.generation parts
     appendDecision {record with
-      verdict := "compile", rule := some Lake.Usage.Rule.storeUnreadable.toString, entry := none}
+      verdict := some "compile", rule := some .storeUnreadable, entry := none}
     logVerbose s!"Compiling {mod.name}: store-unreadable: the store entry {name} could not be restored"
     return .compile spec?
   | .compile reason =>

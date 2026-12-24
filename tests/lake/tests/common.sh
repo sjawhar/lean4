@@ -512,10 +512,13 @@ usepack_hold() {
   rm -rf -- "$t"
 }
 
-# usage_decision FILE MODULE FIELD: FIELD of the last decision record (DECISION.json, one line per decision, the file
-# `LAKE_USAGE_DECISIONS` names) in FILE whose `module` is MODULE, on stdout: a string as it is, any other value as
-# compact JSON (`null` for null). Prints UNKNOWN and fails when FILE cannot be read, holds no record for MODULE or the
-# record has no FIELD, so that a check cannot pass on a decision that was never written.
+# usage_decision FILE MODULE FIELD: FIELD of the last decision record (DECISION.json with `record` `decision`, one line
+# per decision, the file `LAKE_USAGE_DECISIONS` names) in FILE whose `module` is MODULE, on stdout: a string as it is,
+# any other value as compact JSON (`null` for null). `rule` prints as people read it: `uncacheable:<flag>` when the
+# record's `flag` is set (`Lake.Usage.Rule.label`). A `selfCheck` record, a self-check's diagnostic, is no decision and
+# is skipped. Prints UNKNOWN and fails when FILE cannot be read, holds no decision for MODULE, a record of MODULE has no
+# `record` field (another format) or the decision has no FIELD, so that a check cannot pass on a decision that was never
+# written.
 usage_decision() {
   python3 - "$1" "$2" "$3" <<'EOF'
 import json, sys
@@ -529,7 +532,12 @@ except OSError as e:
 found = None
 for line in lines:
     record = json.loads(line)
-    if record.get("module") == module:
+    if record.get("module") != module:
+        continue
+    if "record" not in record:
+        print(f"UNKNOWN: a record of {module} in {path} has no field record: {line}")
+        sys.exit(1)
+    if record["record"] == "decision":
         found = record
 if found is None:
     print(f"UNKNOWN: no decision for {module} among the {len(lines)} records of {path}")
@@ -538,6 +546,8 @@ if field not in found:
     print(f"UNKNOWN: the decision for {module} in {path} has no field {field}")
     sys.exit(1)
 value = found[field]
+if field == "rule" and value is not None and found.get("flag") is not None:
+    value = f"{value}:{found['flag']}"
 print(value if isinstance(value, str) else json.dumps(value, separators=(",", ":"), sort_keys=True))
 EOF
 }

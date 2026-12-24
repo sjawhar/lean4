@@ -27,43 +27,6 @@ open Lean Lean.ModuleUsage System
 
 namespace Lake.Usage
 
-/-- Why a module compiles. Each prints as DECISION.json's `rule`. -/
-public inductive Rule where
-  | cutoffDisabled
-  | ineligible
-  | binding
-  | sealedClosure
-  | incompleteClosure
-  | sealBreach
-  | storeUnreadable
-  | version
-  | noEntry
-  /-- The entry's trace carries this flag (C1's trace flags). -/
-  | uncacheable (flag : String)
-  | question
-  | io
-  | toolchainUnverified
-  | selfCheckMiss
-  deriving BEq, Inhabited
-
-public def Rule.toString : Rule → String
-  | .cutoffDisabled => "cutoff-disabled"
-  | .ineligible => "ineligible"
-  | .binding => "binding"
-  | .sealedClosure => "sealed-closure"
-  | .incompleteClosure => "incomplete-closure"
-  | .sealBreach => "seal-breach"
-  | .storeUnreadable => "store-unreadable"
-  | .version => "version"
-  | .noEntry => "no-entry"
-  | .uncacheable flag => s!"uncacheable:{flag}"
-  | .question => "question"
-  | .io => "io"
-  | .toolchainUnverified => "toolchain-unverified"
-  | .selfCheckMiss => "selfCheckMiss"
-
-public instance : ToString Rule := ⟨Rule.toString⟩
-
 /--
 Why a module compiles: the rule; for `question`, the question with its recorded and its current answer; for `io`, the
 path observed; the module that gives the new answer, or the closure module a closure rule names; and a sentence for
@@ -86,7 +49,7 @@ public def Reason.render (r : Reason) : String :=
   match r.rule, r.question?, r.old?, r.new? with
   | .question, some q, some o, some n => s!"{q.render}: {o.text} → {n.text}"
   | .io, _, _, _ => s!"io {r.path?.getD "?"}: {r.detail}"
-  | rule, _, _, _ => if r.detail.isEmpty then rule.toString else s!"{rule}: {r.detail}"
+  | rule, _, _, _ => if r.detail.isEmpty then rule.label else s!"{rule.label}: {r.detail}"
 
 /-- What a decision gives: keep the named entry, or compile for a reason. -/
 public inductive Verdict where
@@ -119,7 +82,7 @@ public def DecideFiles.disk : DecideFiles where
 /-- The first reason a candidate cannot be kept: a trace flag, then a changed answer, then a changed file. -/
 def candidateFailure (t : Trace) (answer : Question → Answer) (io : IoResult) : Option Reason :=
   if let some (flag, detail) := t.flags[0]? then
-    some {rule := .uncacheable flag.label, detail}
+    some {rule := .uncacheable flag, detail}
   else if let some (q, old, new) := firstChanged t answer then
     some {rule := .question, question? := some q, old? := some old, new? := some new, provider? := new.provider?}
   else match io with
@@ -298,15 +261,15 @@ def observe (files : DecideFiles) (roots : ReadRoots) (c : Candidate) : IO IoRes
     | .error e => return .changed chk.path s!"cannot be checked: {e}"
   return .holds
 
-/-- The record of a decision. -/
-def recordOf (spec : CompileSpec) (identity? : Option Sha256) (v : Verdict) (candidates questions answerNs
+/-- The record of a decision: DECISION.json's producer for every verdict `decide` gives. -/
+public def recordOf (spec : CompileSpec) (identity? : Option Sha256) (v : Verdict) (candidates questions answerNs
     generation : Nat) : DecisionRecord :=
   let base : DecisionRecord := {
-    module := spec.module, identity := identity?, verdict := "keep", candidates, questions, answerNs, generation }
+    module := spec.module, identity := identity?, verdict := some "keep", candidates, questions, answerNs, generation }
   match v with
   | .keep name => {base with entry := some name}
   | .compile r => {base with
-      verdict := "compile", rule := some r.rule.toString
+      verdict := some "compile", rule := some r.rule
       question := (r.question?.map (·.render)) <|> (r.path?.map (s!"io {·}"))
       old := r.old?.map (·.text), new := r.new?.map (·.text), provider := r.provider?}
 
@@ -349,7 +312,7 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
   if let .error r ← (checkClosure spec store closure files).run then
     return ← finish (.compile r)
   if spec.runtimeDigest.isNone then
-    return ← finish (.compile {rule := .uncacheable "runtime", detail := "a mapping of the runtime was not matched"})
+    return ← finish (.compile {rule := .uncacheable .runtime, detail := "a mapping of the runtime was not matched"})
   let names ← match entries? with
     | some names => pure names
     | none =>

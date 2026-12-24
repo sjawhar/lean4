@@ -117,7 +117,7 @@ def World.corpus (w : World) : IO (DecideFiles × Array FilePath) := do
 
 def ruleOf : Verdict → String
   | .keep _ => "keep"
-  | .compile r => r.rule.toString
+  | .compile r => r.rule.label
 
 def sameVerdict : Verdict → Verdict → Bool
   | .keep a, .keep b => a == b

@@ -13,7 +13,7 @@ public import Lake.Build.Usage.Decide
 Every answer has two evaluations: the compile records the answer it saw, from its environment; Lake computes it from
 the closure's contribution records. After each compile Lake compares the two over the fresh trace. A difference is a
 fault in one of the two definitions or in a record, so the compile's entry is not written (it can never be kept) and
-the difference is counted, as a decision record with rule `selfCheckMiss`.
+the difference is counted, as a `selfCheck` record (DECISION.json's `record`, no verdict) with rule `selfCheckMiss`.
 -/
 
 open Lean Lean.ModuleUsage System
@@ -56,13 +56,14 @@ public def SelfCheck.run (spec : CompileSpec) (store : Store) (trace : Trace) (f
   let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo exact?
   return .ok (← SelfCheck.compare trace answerer)
 
-/-- The decision record of a self-check that found a difference: rule `selfCheckMiss`, its first question with the
-recorded (`old`) and the computed (`new`) answer; `none` if it found none. -/
+/-- The record of a self-check that found a difference, a diagnostic and no decision (`record: selfCheck`, no verdict):
+rule `selfCheckMiss`, its first question with the recorded (`old`) and the computed (`new`) answer; `none` if it found
+none. -/
 public def SelfCheck.record? (s : SelfCheck) (spec : CompileSpec) : Option DecisionRecord := do
   let (q, recorded, computed) ← s.misses[0]?
   return {
-    module := s.module, identity := some (compileIdentity spec), verdict := "compile"
-    rule := some Rule.selfCheckMiss.toString, question := some q.render, old := some recorded.text
+    record := .selfCheck, module := s.module, identity := some (compileIdentity spec), verdict := none
+    rule := some .selfCheckMiss, question := some q.render, old := some recorded.text
     new := some computed.text, provider := computed.provider?, questions := s.checked }
 
 end Lake.Usage

@@ -45,9 +45,9 @@ try:
     records = [json.loads(l) for l in open(path) if l.strip()]
 except OSError as e:
     print(f"UNKNOWN: {e}"); sys.exit(1)
-records = [r for r in records if r.get("v") == 1 and "verdict" in r]
-mods = {r.get("module") for r in records if str(r.get("module", "")).startswith("Par.")}
-misses = [r for r in records if r.get("rule") == "selfCheckMiss"]
+records = [r for r in records if r.get("v") == 1 and r.get("record") in ("decision", "selfCheck")]
+mods = {r.get("module") for r in records if r["record"] == "decision" and str(r.get("module", "")).startswith("Par.")}
+misses = [r for r in records if r["record"] == "selfCheck"]
 if len(mods) < n:
     print(f"UNKNOWN: decisions of {len(mods)} of the {n} modules"); sys.exit(1)
 print(f"misses={len(misses)} of {len(records)} records" + "".join(

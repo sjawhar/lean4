@@ -127,7 +127,7 @@ def specOf (dir : FilePath) (r : Row) (arts : NameMap ImportArtifacts) (digests 
 
 def ruleOf : Verdict → String
   | .keep _ => "keep"
-  | .compile r => r.rule.toString
+  | .compile r => r.rule.label
 
 /-- Compiles `r`'s dependent over the records before the edit (its trace asks `r.asked`, stored as an entry), applies
 the edit, and decides in a new build. `none` when the decision is the one `r` expects, else what it was. -/

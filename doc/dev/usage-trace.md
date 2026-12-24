@@ -581,15 +581,19 @@ every answer comes from the current closure's records.
 the old and new answers, the module that gives the new answer, and a sentence for people, for example
 `resolve Demo.helper: absent → N (def)`.
 
-DECISION.json, version 1, is one JSON line per decision:
+DECISION.json, version 1, is one JSON line per decision, and one per self-check that found a difference. Every key is
+present, `null` where it does not apply. One parser reads it, `Lake.Usage.DecisionRecord.fromJson?`, which refuses a
+rule outside the set below and any other combination of `record`, `verdict`, `rule` and `flag`:
 
 | Field | Value |
 | --- | --- |
 | `v` | `1` |
+| `record` | `decision`, or `selfCheck` for a self-check's difference (a diagnostic, never a decision) |
 | `module` | the module name |
 | `identity` | the compile identity, 64 hex digits |
-| `verdict` | `keep` or `compile` |
-| `rule` | the rule of a compile's reason |
+| `verdict` | `keep` or `compile` for a decision; `null` for a `selfCheck` record |
+| `rule` | a compile's rule, one of `cutoff-disabled`, `ineligible`, `binding`, `sealed-closure`, `incomplete-closure`, `seal-breach`, `store-unreadable`, `version`, `no-entry`, `uncacheable`, `question`, `io`, `toolchain-unverified`; `null` for a keep; `selfCheckMiss` for a `selfCheck` record |
+| `flag` | the trace flag of rule `uncacheable` (`heartbeats`, `recorderHeap`, `incrLoaded`, `serverImports`, `sealed`, `treeIncomplete`, `io`, `runtime`); `null` with any other rule. People read the pair as `uncacheable:<flag>` |
 | `question` | the question whose answer changed |
 | `old` | its recorded answer |
 | `new` | its current answer |
@@ -605,7 +609,9 @@ whose Lake build trace is up to date makes no decision and writes no line.
 
 The self-check. After each compile, Lake answers the fresh trace's questions from the contribution records, as a later
 decision would, and compares those answers with the ones the compile recorded from its environment. A difference never
-causes a keep, and Lake writes it as a decision record with the rule `selfCheckMiss`.
+causes a keep, and Lake writes it as a `selfCheck` record with the rule `selfCheckMiss`, its first differing question,
+the recorded (`old`) and the computed (`new`) answer. The self-check compares the two digests exactly: both
+evaluations giving the unvouched marker agree (the decision never keeps on that answer).
 
 | Command | Does |
 | --- | --- |
