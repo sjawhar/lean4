@@ -45,6 +45,13 @@ def World.trace (w : World) : Trace := {
   module := `M, identity := bytesOfHex (compileIdentity w.spec).hex, githash := "g"
   runtimeDigest := w.spec.runtimeDigest.map (bytesOfHex ·.hex), questions := #[] }
 
+/-- What `w`'s closure answers to `q` now, as a fresh compile of `w` would record it. -/
+def World.answer (w : World) (q : Question) : IO Digest := do
+  let failure ← IO.mkRef none
+  let closure ← Closure.ofSetup w.spec.setup (contribSource w.spec w.store failure) w.spec.imports w.spec.isModule
+  let a ← Answerer.ofClosure closure w.spec.toolchainGithash w.store.memo
+  return (← a.answer q).digest
+
 /-- Writes an entry of `w`'s compile whose trace has the bytes `traceBytes` (by default `t`'s); `stamp` keeps
 entries apart. -/
 def World.addEntry (w : World) (t : Trace) (stamp : Nat := 0) (traceBytes? : Option ByteArray := none)
@@ -168,6 +175,24 @@ def main : IO UInt32 := do
     let w ← mkWorld dir
     discard <| w.addEntry {w.trace with questions := #[({kind := .tables}, ⟨1, 1⟩)]}
     return w
+  expectRule failures "a question whose answer holds" "keep" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with questions := #[({kind := .tables}, ← w.answer {kind := .tables})]}
+    return w
+  -- the githash pair (task 1.5): a compile that read the githash compiles when only COMPILE.json's githash changes,
+  -- with the same compiler digest and identity; its twin that read no githash keeps
+  expectRule failures "a githash reader, same githash" "keep" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with questions := #[({kind := .toolchainInfo}, ← w.answer {kind := .toolchainInfo})]}
+    return w
+  expectRule failures "a githash reader, another githash" "question" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with questions := #[({kind := .toolchainInfo}, ← w.answer {kind := .toolchainInfo})]}
+    return {w with spec := {w.spec with toolchainGithash := "h"}}
+  expectRule failures "its twin that read no githash, another githash" "keep" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    return {w with spec := {w.spec with toolchainGithash := "h"}}
   -- the index keeps the newest `indexSize` entries, newest first
   IO.FS.withTempDir fun dir => do
     let w ← mkWorld dir
