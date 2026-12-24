@@ -1128,6 +1128,32 @@ cg_raise_check() {
   uf_expect T.J none
 }
 
+# An extension entry that holds an `IO.Ref`: `objDigest` cannot see into the referenced value, so the entry's item is
+# the unvouched marker, and every answer computed from it is too, which never holds. A's entry's referenced value
+# changes from 23 to 24 and B prints it: B compiles. Twin: B reads nothing of the extension (a toolchain-built
+# `MapDeclarationExtension`, whose import reads nothing): kept.
+ref_files() {
+  uf_lib
+  uf_w T/E.lean 'import Lean' \
+    'initialize refMap : Lean.MapDeclarationExtension (IO.Ref Nat) ← Lean.mkMapDeclarationExtension `refMap'
+  ref_a 23
+  uf_w T/B.lean 'import T.A' "$1"
+  uf_w T/C.lean 'import T.B' '#check (b0 : Nat)'
+  uf_w T.lean 'import T.C'
+}
+ref_a() {
+  uf_w T/A.lean 'import T.E' 'def aRef : Nat := 0' 'run_cmd do' "  let r ← IO.mkRef ($1 : Nat)" \
+    "  Lean.modifyEnv (refMap.insert · \`aRef r)"
+}
+ref_b_reads=$'def b0 : Nat := 0\nrun_cmd do\n  match refMap.find? (← Lean.getEnv) `aRef with\n  | some r => Lean.logInfo m!"ref: {← r.get}"\n  | none => Lean.logInfo "no ref"'
+ref_entry_s0() { ref_files "$ref_b_reads"; }
+ref_entry_s1() { ref_a 24; }
+ref_entry_check() { uf_expect T.B compile question; }
+ref_entry_obs=T.B
+ref_entry_twin_s0() { ref_files 'def b0 : Nat := 0'; }
+ref_entry_twin_s1() { ref_a 24; }
+ref_entry_twin_check() { uf_expect T.B keep; uf_expect T.C keep; }
+
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
   lk_entry lk_entry_twin lk_spec lk_spec_gain lk_spec_twin lk_derived lk_derived_twin lk_kdup lk_kdup_twin
@@ -1144,4 +1170,5 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   fk_impure fk_impure_twin fk_replay fk_replay_twin fk_ns_vis fk_ns_vis_twin
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
-  seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise"
+  seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
+  ref_entry ref_entry_twin"
