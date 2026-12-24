@@ -699,9 +699,8 @@ left out. Its imports are its header's (`imports? := none`).
     options := s.options}
 
 /--
-Whether the usage cutoff can apply to a module: it is not part of a `precompileModules` library (`shouldPrecompile`).
-A module-system file is eligible, at any level (the module-file cutoff). The build also needs the cutoff to be on
-(`Module.usageIndexApplies`).
+Whether a module can be kept by the decision: it is not part of a `precompileModules` library (`shouldPrecompile`).
+A module-system file is eligible, at any level.
 -/
 @[macro_inline, expose] public def usageEligible (shouldPrecompile : Bool) : Bool :=
   !shouldPrecompile

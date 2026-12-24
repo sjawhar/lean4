@@ -25,14 +25,6 @@ public structure ModuleOutputDescrs where
   c? : Option ArtifactDescr := none
   bc? : Option ArtifactDescr := none
   ltar? : Option ArtifactDescr := none
-  /-- The usage-cutoff records (`.usekey`, `.usage`, `.resolved`) in one file, the module's pack (`Lake.UsagePack`),
-  when the build wrote them. -/
-  usepack? : Option ArtifactDescr := none
-  /-- The usage-cutoff records as three files (`.usage`, `.resolved`, `.usekey`): the layout before packs, which
-  this Lake reads from an entry written then, as it was read then, and never writes for a compile of its own. -/
-  usage? : Option ArtifactDescr := none
-  resolved? : Option ArtifactDescr := none
-  usekey? : Option ArtifactDescr := none
   /-- The module's read record (`<module>.reads.json`, `Lake.ModuleReads`): every compile writes one, a known empty
   one included, and it is cached and restored with the other outputs. None in an entry written before it was. -/
   reads? : Option ArtifactDescr := none
@@ -60,14 +52,6 @@ public protected def ModuleOutputDescrs.toJson (self : ModuleOutputDescrs) : Jso
     obj := obj.insert "b" bc
   if let some ltar := self.ltar? then
     obj := obj.insert "l" ltar
-  if let some usepack := self.usepack? then
-    obj := obj.insert "p" usepack
-  if let some usage := self.usage? then
-    obj := obj.insert "u" usage
-  if let some resolved := self.resolved? then
-    obj := obj.insert "v" resolved
-  if let some usekey := self.usekey? then
-    obj := obj.insert "k" usekey
   if let some reads := self.reads? then
     obj := obj.insert "rd" reads
   return obj
@@ -90,19 +74,10 @@ public protected def ModuleOutputDescrs.fromJson? (val : Json) : Except String M
     c? := ← obj.get? "c"
     bc? := ← obj.get? "b"
     ltar? := ← obj.get? "l"
-    usepack? := ← obj.get? "p"
-    usage? := ← obj.get? "u"
-    resolved? := ← obj.get? "v"
-    usekey? := ← obj.get? "k"
     reads? := ← obj.get? "rd"
   }
 
 public instance : FromJson ModuleOutputDescrs := ⟨ModuleOutputDescrs.fromJson?⟩
-
-/-- The descriptions without the usage-cutoff records (pack or files), as a trace records outputs: the records are
-files of the build directory that Lake rewrites after a compile, and an archive of `lake build -o` holds outputs only. -/
-public def ModuleOutputDescrs.withoutRecords (self : ModuleOutputDescrs) : ModuleOutputDescrs :=
-  {self with usepack? := none, usage? := none, resolved? := none, usekey? := none}
 
 /-- The output artifacts of a module build. -/
 public structure ModuleOutputArtifacts where
@@ -116,15 +91,9 @@ public structure ModuleOutputArtifacts where
   c? : Option Artifact := none
   bc? : Option Artifact := none
   ltar? : Option Artifact := none
-  /-- The module's pack of usage-cutoff records (`ModuleOutputDescrs.usepack?`), when the build wrote it. -/
-  usepack? : Option Artifact := none
-  /-- Its records as three files (`ModuleOutputDescrs.usage?`), in the layout before packs. -/
-  usage? : Option Artifact := none
-  resolved? : Option Artifact := none
-  usekey? : Option Artifact := none
   /--
-  No trace describes these service outputs: the source went by path, or the promoted inputs could not be traced.
-  Lake uses them only in this build and writes no trace, cache mapping, usage-index entry, archive or `-o` entry.
+  No trace describes these service outputs: the promoted inputs could not be traced. Lake uses them only in this build
+  and writes no trace, cache mapping, archive or `-o` entry.
   -/
   untraced : Bool := false
   /-- The module's read record (`ModuleOutputDescrs.reads?`). -/
@@ -142,10 +111,6 @@ public def ModuleOutputArtifacts.descrs (arts : ModuleOutputArtifacts) : ModuleO
   c? := arts.c?.map (·.descr)
   bc? := arts.bc?.map (·.descr)
   ltar? := arts.ltar?.map (·.descr)
-  usepack? := arts.usepack?.map (·.descr)
-  usage? := arts.usage?.map (·.descr)
-  resolved? := arts.resolved?.map (·.descr)
-  usekey? := arts.usekey?.map (·.descr)
   reads? := arts.reads?.map (·.descr)
 
 /--
@@ -157,27 +122,4 @@ public def ModuleOutputArtifacts.cacheSkipped (arts : ModuleOutputArtifacts) : B
   arts.oleanPrivate?.any (·.cacheSkipped) || arts.ilean.cacheSkipped ||
   arts.irSig?.any (·.cacheSkipped) || arts.ir?.any (·.cacheSkipped) ||
   arts.c?.any (·.cacheSkipped) || arts.bc?.any (·.cacheSkipped) ||
-  arts.ltar?.any (·.cacheSkipped) || arts.usepack?.any (·.cacheSkipped) ||
-  arts.usage?.any (·.cacheSkipped) || arts.resolved?.any (·.cacheSkipped) ||
-  arts.usekey?.any (·.cacheSkipped) || arts.reads?.any (·.cacheSkipped)
-
-/--
-The path that names the module's `.usekey` record (`Lake.UsagePack`) for a reader, if the outputs have records: in
-their pack (the pack's path with the extension `usekey`), or, in the layout before packs, its own file.
--/
-public def ModuleOutputArtifacts.usekeyPath? (arts : ModuleOutputArtifacts) : Option System.FilePath :=
-  match arts.usepack? with
-  | some pack => some (pack.path.withExtension "usekey")
-  | none => arts.usekey?.map (·.path)
-
-/-- The path that names the module's `.usage` record, as `usekeyPath?` names its `.usekey`. -/
-public def ModuleOutputArtifacts.usagePath? (arts : ModuleOutputArtifacts) : Option System.FilePath :=
-  match arts.usepack? with
-  | some pack => some (pack.path.withExtension "usage")
-  | none => arts.usage?.map (·.path)
-
-/-- The path that names the module's `.resolved` record, as `usekeyPath?` names its `.usekey`. -/
-public def ModuleOutputArtifacts.resolvedPath? (arts : ModuleOutputArtifacts) : Option System.FilePath :=
-  match arts.usepack? with
-  | some pack => some (pack.path.withExtension "resolved")
-  | none => arts.resolved?.map (·.path)
+  arts.ltar?.any (·.cacheSkipped) || arts.reads?.any (·.cacheSkipped)

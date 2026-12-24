@@ -198,30 +198,6 @@ def helloVerdict (endpoint leanGithash : String) (j : Json) : SessionDecision :=
   return .refused s!"build service at {endpoint} did not verify its toolchain: \
     {(str? "reason").getD "no reason given"}; refusing to record its outputs"
 
-/-- Whether a `hello` answer says that the client reads the `path` of an inline source (`inlineSourcePath`); a
-missing or `false` field says no. -/
-def helloInlineSourcePath (j : Json) : Bool :=
-  (j.getObjValAs? Bool "inlineSourcePath").toOption.getD false
-
-/--
-`helloInlineSourcePath` of the `hello` answer that put the service in use: `none` until a decision first becomes
-`.active` (`ensureDecision`, `awaitService`, `endProbeTimer`), which writes it while holding `remoteDecisionRef`. Later
-decisions keep it, so that every request of the process is built for one value. With usage cutoff enabled,
-`admitHello` holds each later connection to it.
--/
-builtin_initialize remoteInlineSourcePathRef : IO.Ref (Option Bool) ← IO.mkRef none
-
-/-- Records `helloInlineSourcePath` of `hello`, the outcome of the `hello` that made the decision `.active`, unless
-one was recorded before (see `remoteInlineSourcePathRef`). -/
-def recordInlineSourcePath (hello : Except RemoteExec.Error Json) : BaseIO Unit := do
-  let reads := hello.toOption.any helloInlineSourcePath
-  remoteInlineSourcePathRef.modify fun v? => some (v?.getD reads)
-
-/-- Whether a request may send a module's source inline (`Module.remoteRunRequest`): the `hello` that put the service
-in use said that the client reads the inline source's `path` (`remoteInlineSourcePathRef`). -/
-public def remoteInlineSourcePath : BaseIO Bool :=
-  return (← remoteInlineSourcePathRef.get) == some true
-
 /-- Records that a service in use can no longer be used, so that the end-of-build line says so
 (`remoteDecisionState`). A decision that did not put the service in use is kept. -/
 def noteUnusable (d : SessionDecision) : BaseIO Unit :=
@@ -240,21 +216,11 @@ not undo the probe's newer verdict. The refused request then answers `UNAVAILABL
 (under `local` and `fail`) does not note it when the epoch moved since it was sent (`remoteEpochRef`).
 Whether the job sends it again is `retryWhileUnavailable`'s: under `local` when the epoch moved, under
 `wait` once `awaitService` finds the service (at once when the epoch moved), under `fail` when its
-retry is left and a new `hello` finds the service (`recheckService`). With usage cutoff enabled, once
-the service is in use with `inlineSourcePath` (`remoteInlineSourcePath`), a `hello` without it is a
-refusal too: that client would ignore the `path` of the inline sources this process sends, and with it
-the module's `lean-remote.json` declarations. With the cutoff off, sources go by path and do not need
-this capability.
+retry is left and a new `hello` finds the service (`recheckService`).
 -/
-def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (usageCutoff : Bool)
-    (j : Json) : BaseIO (Option String) := do
+def admitHello (endpoint leanGithash : String) (fallback : RemoteFallback) (j : Json) : BaseIO (Option String) := do
   match helloVerdict endpoint leanGithash j with
-  | .active =>
-    unless usageCutoff && (← remoteInlineSourcePath) && !helloInlineSourcePath j do return none
-    let msg := s!"build service at {endpoint} no longer reads the path of an inline source (its hello has no \
-      inlineSourcePath), which this build's requests need; refusing to send them"
-    noteUnusable (.refused msg)
-    return some msg
+  | .active => return none
   | .unreachable msg => return some msg
   | .toolchainMismatch msg =>
     noteUnusable (.toolchainMismatch msg)
@@ -277,10 +243,9 @@ public def remoteSession? : JobM (Option RemoteSession) := do
     | none => IO.FS.realPath (← getLeanInstall).sysroot
   let leanGithash := (← getLeanInstall).githash
   let helloParams ← mkHelloParams cfg sysroot leanGithash (command? := none)
-  let usageCutoff := (← getLakeEnv).usageCutoff
   let client : RemoteExec.ClientConfig := {
     exe := cfg.client, socket? := cfg.socket?, helloParams
-    admit := admitHello cfg.endpoint leanGithash cfg.fallback usageCutoff }
+    admit := admitHello cfg.endpoint leanGithash cfg.fallback }
   return some {cfg, client, sysroot, toolchain, leanGithash}
 
 /-- The verdict of a `hello` call's outcome: a call that failed with `invalid` (the client cannot
@@ -350,9 +315,8 @@ def sleepUnlessStopped (stop : RemoteExec.ProbeStop) (ms : Nat) : BaseIO Bool :=
 
 /-- Ends the re-probe timer with its verdict `d` unless `stopProbeTimer` removed it first, in one
 section of `remoteDecisionRef`: removes the timer and writes `d` if the decision is still `.unreachable`
-(`.active` also moves `remoteEpochRef` on and records the probe's outcome `hello`, `recordInlineSourcePath`).
-A failure noted after the verdict then starts a new timer. -/
-def endProbeTimer (serial : Nat) (d : SessionDecision) (hello : Except RemoteExec.Error Json) : BaseIO Unit :=
+(`.active` also moves `remoteEpochRef` on). A failure noted after the verdict then starts a new timer. -/
+def endProbeTimer (serial : Nat) (d : SessionDecision) : BaseIO Unit :=
   remoteDecisionRef.atomically do
     let running ← remoteProbeTimer.atomically (m := BaseIO) do
       if let some t ← getThe (Option ProbeTimer) then
@@ -365,7 +329,6 @@ def endProbeTimer (serial : Nat) (d : SessionDecision) (hello : Except RemoteExe
       set (some d : Option SessionDecision)
       if d matches .active then
         remoteEpochRef.modify (· + 1)
-        recordInlineSourcePath hello
 
 /-- The re-probe timer's loop (see `startProbeTimer`). -/
 def probeTimerLoop (client : RemoteExec.ClientConfig) (endpoint leanGithash : String) (serial : Nat)
@@ -374,16 +337,16 @@ def probeTimerLoop (client : RemoteExec.ClientConfig) (endpoint leanGithash : St
   repeat
     unless ← sleepUnlessStopped stop delay.toNat do return
     delay := min (2 * delay) remoteProbeMaxDelayMs
-    let (verdict, hello) ← probeVerdict client endpoint leanGithash (some stop)
+    let (verdict, _) ← probeVerdict client endpoint leanGithash (some stop)
     if ← stop.isStopped then return
     match verdict with
     | .active =>
       -- A connection whose own `hello` refuses requests goes; the next request starts a new one
       RemoteExec.dropUnless fun h => helloVerdict endpoint leanGithash h matches .active
-      endProbeTimer serial .active hello
+      endProbeTimer serial .active
       return
     | .toolchainMismatch msg =>
-      endProbeTimer serial (.toolchainMismatch msg) hello
+      endProbeTimer serial (.toolchainMismatch msg)
       return
     -- A refused service stays unused and fails nothing
     | .unreachable _ | .refused _ => pure ()
@@ -467,8 +430,7 @@ public def exitProcess (rc : UInt8) : IO α := do
 
 /--
 The decision, made once per process while holding the lock: every worker waits for the one `hello`
-instead of starting a bridge of its own, and a failed decision is kept like a good one. A decision
-`.active` records that `hello`'s `inlineSourcePath` (`recordInlineSourcePath`). Under the fallback
+instead of starting a bridge of its own, and a failed decision is kept like a good one. Under the fallback
 `local` a decision `.unreachable` starts the re-probe timer, which may change it later; under `fail` a
 job that started before it was made takes it, and a later job asks again (`recheckService`).
 -/
@@ -476,10 +438,9 @@ def ensureDecision (client : RemoteExec.ClientConfig) (endpoint leanGithash : St
     (fallback : RemoteFallback) : BaseIO SessionDecision :=
   remoteDecisionRef.atomically do
     if let some d ← getThe (Option SessionDecision) then return d
-    let (d, hello) ← decide client endpoint leanGithash
+    let (d, _) ← decide client endpoint leanGithash
     set (some d : Option SessionDecision)
     remoteVerdictRef.modify fun (n, _) => (n + 1, some d)
-    if d matches .active then recordInlineSourcePath hello
     if (d matches .unreachable _) && fallback == .compileLocally then
       startProbeTimer client endpoint leanGithash
     return d
@@ -518,12 +479,11 @@ def awaitService (client : RemoteExec.ClientConfig) (endpoint leanGithash : Stri
     repeat
       IO.sleep delay
       delay := min (2 * delay) remoteProbeMaxDelayMs
-      let (verdict, hello) ← probeVerdict client endpoint leanGithash
+      let (verdict, _) ← probeVerdict client endpoint leanGithash
       match verdict with
       | .active =>
         RemoteExec.dropUnless fun h => helloVerdict endpoint leanGithash h matches .active
         set (some SessionDecision.active)
-        recordInlineSourcePath hello
         remoteEpochRef.modify (· + 1)
         return .ok ()
       | .toolchainMismatch msg =>
@@ -563,9 +523,8 @@ on this process's connection go on: a healthy connection is not stopped because 
 met a service that did not answer. When the `hello` finds the service, that connection is dropped only
 if its own `hello` would refuse requests (the next request then starts a new one, whose `hello` is
 checked, `admitHello`; a connection whose bridge exited is gone already), the decision becomes
-`.active`, `remoteEpochRef` moves on, so that an `UNAVAILABLE` answer to a request sent before is
-not noted (`noteUnreachable`), and that `hello`'s `inlineSourcePath` is recorded unless one was
-(`recordInlineSourcePath`). Otherwise the decision is the `hello`'s.
+`.active` and `remoteEpochRef` moves on, so that an `UNAVAILABLE` answer to a request sent before is
+not noted (`noteUnreachable`). Otherwise the decision is the `hello`'s.
 -/
 def recheckService (s : RemoteSession) (verdicts : Nat) : BaseIO SessionDecision :=
   remoteDecisionRef.atomically do
@@ -577,12 +536,11 @@ def recheckService (s : RemoteSession) (verdicts : Nat) : BaseIO SessionDecision
     if n != verdicts then
       if let some d := last? then return d
     IO.sleep remoteProbeFirstDelayMs
-    let (d, hello) ← probeVerdict s.client s.cfg.endpoint s.leanGithash
+    let (d, _) ← probeVerdict s.client s.cfg.endpoint s.leanGithash
     remoteVerdictRef.set (n + 1, some d)
     if d matches .active then
       RemoteExec.dropUnless fun h => helloVerdict s.cfg.endpoint s.leanGithash h matches .active
       remoteEpochRef.modify (· + 1)
-      recordInlineSourcePath hello
     set (some d : Option SessionDecision)
     return d
 
@@ -918,7 +876,7 @@ public def remoteIrPath (mod : Module) (ext : String) : String :=
 
 /--
 The name in a module action's input root of the read record its compile writes (`lean --reads`), a declared output of
-every module compile on the service, cutoff on or off: fixed, so that every machine sends the same action.
+every module compile on the service: fixed, so that every machine sends the same action.
 -/
 public def serviceReadsName : String := "reads.json"
 
@@ -927,9 +885,8 @@ What a module's `run` request hands the action, for reading its compile's read r
 each name in the input root that the request takes as an input, writes inline or declares as an output, with its local
 file; the names of the imports' artifacts among them; the names of the module's source, which Lake's key holds without
 its line endings, so that a compile-time read of it is not keyed (as locally); the action's declared outputs; the
-toolchain directory the request names (the action's key holds that toolchain by its digest); whether the usage
-cutoff is on; and whether every name here is a relative path in normal form (`inputRootNameKind`), which the record's
-reader then need not normalize.
+toolchain directory the request names (the action's key holds that toolchain by its digest); and whether every name
+here is a relative path in normal form (`inputRootNameKind`), which the record's reader then need not normalize.
 -/
 public structure ServiceHanded where
   names : Array (String × FilePath) := #[]
@@ -937,7 +894,6 @@ public structure ServiceHanded where
   sources : Array String := #[]
   outputs : Array String := #[]
   sysroot : String := ""
-  cutoff : Bool := false
   plain : Bool := false
 
 /--
@@ -1062,30 +1018,6 @@ public def materializeFiles (s : RemoteSession) (epoch : Nat)
   | .ok j => match RemoteExec.MaterializeResult.ofJson? j with
     | .ok r => return .ok r
     | .error msg => return .error {code := .internal, message := s!"malformed materialize result: {msg}"}
-
-/--
-The bytes that the build service has for its blob `d`, which the file `what` names (a usage-cutoff record that a pack
-does not hold, `Lake.UsagePack.Read.remote`), or why there are none: the build uses no build service, this process does
-not use the service (`ensureDecision`: it does not answer, or it is refused), the service answers an error (`NOT_FOUND`:
-it does not have the blob), or what it wrote cannot be read. The service writes them (contract C5.1 `materialize`) into
-a file beside a temporary file of this process, whose name ends with `what`'s name, so that the service's request log
-tells which record was fetched; both files are then removed. An `UNAVAILABLE` answer is noted as for any request
-(`callService`). The caller checks that the bytes are the blob's.
--/
-public def fetchServiceBlob (d : RemoteExec.Digest) (what : FilePath) : JobM (Except String ByteArray) := do
-  let some s ← remoteSession? | return .error "this build uses no build service"
-  unless (← ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback) matches .active do
-    return .error s!"this build does not use the build service at {s.cfg.endpoint} now"
-  let .ok (_, tmp) ← (IO.FS.createTempFile).toBaseIO | return .error "no temporary file could be made for it"
-  let file : FilePath := ⟨s!"{tmp}-{what.fileName.getD "record"}"⟩
-  let materialized ← materializeFiles s (← remoteEpoch) #[(d, file, false)]
-  let read ← (IO.FS.readBinFile file).toBaseIO
-  discard <| (removeFileIfExists file).toBaseIO
-  discard <| (removeFileIfExists tmp).toBaseIO
-  match materialized, read with
-  | .error e, _ => return .error s!"the build service answered {e.code.toString}: {e.message}"
-  | .ok _, .error e => return .error s!"what the build service wrote cannot be read: {e}"
-  | .ok _, .ok bytes => return .ok bytes
 
 /-- How many attempts a service action gets under the fallback `fail` when the service does not answer.
 The second starts only after a new `hello`, 1 s after the failure, finds the service answering (`recheckService`).
@@ -1214,11 +1146,6 @@ with no record that goes to the service in its own job is not promoted here (`Na
 writes its trace, and its Lake cache entry and its `-o` entry where it writes them, under the hash of its inputs after
 the promotion, which the next build computes from the files (`Module.retrace`, `NativeAction.retrace`). Another job of
 the build that took the hash of an output before its promotion keeps that hash.
-
-With the usage cutoff on, a module promotion records usage just as a module's own service compile
-does. If it takes the source by path, Lake uses the outputs only in this build and does not leave a
-trace, cache mapping, usage-index entry or archive for them. A usage keep of outputs already made
-by the service preserves their original record, so their importers need no promotion.
 
 Where the input's package writes the artifact cache, a promotion holds the input lock of its input (`acquireInputLock?`,
 under the hash from before the promotion of the input's own inputs, as a module's build takes it) over its run, the
@@ -1567,20 +1494,11 @@ def NativeAction.retrace (act : NativeAction) (s : RemoteSession) (depTrace : Bu
     let some trace := depTrace.withInputs? ((depTrace.inputs.set! 0 objs).set! 1 libs) | keep
     return trace
 
-/-- Sends the prepared request. On `INVALID`, `retryInvalid?` can give the request's by-path form, which the request's
-build kept, so that the retry promotes no input again. -/
-def runPreparedAction (s : RemoteSession) (params : Json) (lost : Array RemoteExec.Digest)
-    (retryInvalid? : Option (JobM (Option Json))) :
+/-- Sends the prepared request. -/
+def runPreparedAction (s : RemoteSession) (params : Json) (lost : Array RemoteExec.Digest) :
     JobM (Nat × Except RemoteExec.Error RemoteExec.RunResult) := do
   let epoch ← remoteEpoch
-  let answer ← runAction s epoch params lost
-  if let some retry := retryInvalid? then
-    if let .error e := answer then
-      if e.code == .invalid then
-        if let some params ← retry then
-          let epoch ← remoteEpoch
-          return (epoch, ← runAction s epoch params lost)
-  return (epoch, answer)
+  return (epoch, ← runAction s epoch params lost)
 
 mutual
 
@@ -1653,19 +1571,18 @@ that request is sent once more, and its answer is the result. A lost plugin or d
 made fails the request (`rerunLostBlob`).
 -/
 public partial def runRetryingLost (s : RemoteSession)
-    (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
-    (retryInvalid? : Option (JobM (Option Json)) := none) :
+    (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath)))) :
     JobM (Except PromotionError (Nat × Except RemoteExec.Error RemoteExec.RunResult)) := do
   let (params, byDigest) ← match ← build #[] with
     | .ok r => pure r
     | .error e => return .error e
-  let (epoch, r) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid?
+  let (epoch, r) ← runPreparedAction s params (byDigest.map (·.1))
   let lost := lostInputs r byDigest
   if lost.isEmpty then return .ok (epoch, r)
   let (params, _) ← match ← remakeLost s lost build with
     | .ok r => pure r
     | .error e => return .error e
-  return .ok (← runPreparedAction s params #[] retryInvalid?)
+  return .ok (← runPreparedAction s params #[])
 
 /--
 Makes a request again with `build` once the service lost its inputs `lost` (`runRetryingLost`): first runs once more
@@ -1708,8 +1625,7 @@ is taken after `build`, which promotes the request's inputs, and released while 
 -/
 public partial def promotionRun (s : RemoteSession) (msg : String → String) (pkg : Package) (inputHash : Hash)
     (build : Array RemoteExec.Digest → JobM (Except PromotionError (Json × Array (RemoteExec.Digest × FilePath))))
-    (found? : Option (JobM (Option α))) (finish : RemoteExec.RunResult → JobM (Except PromotionError α))
-    (retryInvalid? : Option (JobM (Option Json)) := none) :
+    (found? : Option (JobM (Option α))) (finish : RemoteExec.RunResult → JobM (Except PromotionError α)) :
     JobM (Except PromotionError α) := do
   let (params, byDigest) ← match ← build #[] with
     | .ok r => pure r
@@ -1725,7 +1641,7 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
     if let some l ← held.swap none then l.release
   try
     if let some a ← lock then return .ok a
-    let (firstEpoch, firstAnswer) ← runPreparedAction s params (byDigest.map (·.1)) retryInvalid?
+    let (firstEpoch, firstAnswer) ← runPreparedAction s params (byDigest.map (·.1))
     let mut epoch := firstEpoch
     let mut answer := firstAnswer
     let lost := lostInputs answer byDigest
@@ -1735,7 +1651,7 @@ public partial def promotionRun (s : RemoteSession) (msg : String → String) (p
         | .ok r => pure r
         | .error e => return .error e
       if let some a ← lock then return .ok a
-      let (nextEpoch, nextAnswer) ← runPreparedAction s params #[] retryInvalid?
+      let (nextEpoch, nextAnswer) ← runPreparedAction s params #[]
       epoch := nextEpoch
       answer := nextAnswer
     let result ← match answer with

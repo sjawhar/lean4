@@ -1083,8 +1083,7 @@ and its `cacheSkipped` is set.
 * `exe`: the cached file will be executable.
 * `useLocalFile`: the resulting artifact will use `file`'s path instead of path to
 the file in the cache.
-* `writeHash`: with `false`, no `.hash` file is written for `file` (a module's usage-cutoff pack,
-`Lake.UsagePack`, whose readers check its bytes themselves and never read a `.hash` file).
+* `writeHash`: with `false`, no `.hash` file is written for `file`.
 -/
 public def Cache.saveArtifact
   (cache : Cache) (file : FilePath) (ext := "art") (text exe useLocalFile := false) (writeHash := true)
