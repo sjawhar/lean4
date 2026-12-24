@@ -3240,7 +3240,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
   let envDir := tmp / "compile-env"
   let buildEnv : Array (String × Option String) :=
     #[("LAKE_USAGE_CUTOFF", some "false"), ("LAKE_ARTIFACT_CACHE", some "false"),
-      ("LAKE_COMPILE_ENV_DIR", some envDir.toString), ("LEAN_BACKTRACE", some "0")]
+      ("LAKE_COMPILE_ENV_DIR", some envDir.toString)]
   let varsJson (vs : Array (String × Option String)) : Json :=
     .arr <| vs.map fun (k, v) => Json.mkObj [("name", .str k), ("value", v.elim .null .str)]
   let envJson := Json.mkObj [
