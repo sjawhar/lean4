@@ -1,0 +1,10 @@
+Nat.succ, read by a sync continuation made under 7 and resolved under 9, is read under [7]
+Nat.pred, read by a dedicated task made under 11, is read under [11]
+command 0 asks the instances of Inhabited: true
+command 1 is served from the type-class cache: true
+command 1 asks what command 0 asks: true
+command 2 asks about A.f: true
+command 3, served from the realization memo that command 2 filled, asks what command 2 asks: true
+command 4 asks for the meaning of A.h, which the interpreter runs for A.g: true
+command 5 asks about a specialization: true
+attributionComplete: false; an unattributed question about A.k: true
