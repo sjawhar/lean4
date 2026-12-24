@@ -295,7 +295,7 @@ def insert (ext : MapDeclarationExtension α) (env : Environment) (declName : Na
   if ext.refused then EnvExtension.refuseDescriptor ext.name env else
   have : Inhabited Environment := ⟨env⟩
   if let some modIdx := env.getModuleIdxFor? declName then -- See comment at `MapDeclarationExtension`
-    panic! s!"cannot insert `{declName}` into `{ext.name}`, it is not defined in the current module but in `{env.allImportedModuleNames[modIdx]!}`"
+    panic! s!"cannot insert `{declName}` into `{ext.name}`, it is not defined in the current module but in `{modIdx.module}`"
   -- Check only the state visible on this branch: writes often happen here while the branch
   -- elaborating `declName` (e.g. a theorem's proof) still runs, and waiting for it would stall the
   -- write. This still catches every double write whose first write is visible here, in particular

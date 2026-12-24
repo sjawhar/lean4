@@ -436,8 +436,7 @@ def isDeniedPremise (env : Environment) (name : Name) (allowPrivate : Bool := fa
   if Lean.Linter.isDeprecated env name then return true
   if (nameDenyListExt.getState env).any (fun p => name.anyS (· == p)) then return true
   if let some moduleIdx := env.getModuleIdxFor? name then
-    let moduleName := env.header.modules[moduleIdx.toNat]!.module
-    if isDeniedModule env moduleName then
+    if isDeniedModule env moduleIdx.module then
       return true
   let some ci := env.find? name | return true
   if let .const fnName _ := ci.type.getForallBody.getAppFn then
@@ -534,7 +533,7 @@ open Lean Elab Command in
 @[builtin_command_elab setLibrarySuggestionsCmd, inherit_doc setLibrarySuggestionsCmd]
 def elabSetLibrarySuggestions : CommandElab
   | `(command| set_library_suggestions $selector) => do
-    if `Lean.LibrarySuggestions.Basic ∉ (← getEnv).header.moduleNames then
+    if ((← getEnv).getModuleIdx? `Lean.LibrarySuggestions.Basic).isNone then
       logWarning "Add `import Lean.LibrarySuggestions.Basic` before using the `set_library_suggestions` command."
     -- Generate a fresh name for the selector definition
     let name ← liftMacroM <| Macro.addMacroScope `_librarySuggestions

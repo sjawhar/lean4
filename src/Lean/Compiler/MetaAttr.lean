@@ -107,7 +107,7 @@ def getIRPhases (env : Environment) (declName : Name) : IRPhases := Id.run do
     if isMarkedMeta env declName then
       .comptime
     else
-      env.header.modules[idx]?.map (·.irPhases) |>.get!
+      (env.header.importOf idx).irPhases
   | none =>
     if env.find? declName |>.all (·.isCtor) then
       -- Do not check ctors (trivial) or decls not in env (compiler-generated)

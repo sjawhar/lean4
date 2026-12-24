@@ -25,14 +25,20 @@ public structure IndirectModUse where
 deriving BEq
 
 public builtin_initialize indirectModUseExt : SimplePersistentEnvExtension IndirectModUse (Std.HashMap Name (Array ModuleIdx)) ←
-  registerSimplePersistentEnvExtension {
-    addEntryFn s _ := s
-    addImportedFn es := Id.run do
-      let mut s := {}
-      for es in es, modIdx in 0...* do
+  -- A simple extension's registration, with an import callback that also reads the module handles, to key its state:
+  -- the callback is still pure, as a handle's position is read only through its recording readers (`ModuleIdx.toNat`).
+  registerPersistentEnvExtensionWithPolicy (usagePolicy := { pureImport := some true }) (exportStateImports := false) {
+    mkInitial := pure ([], {})
+    addImportedFn es := do
+      let modIdxs := (← read).env.header.moduleIdxsRaw
+      let mut s : Std.HashMap Name (Array ModuleIdx) := {}
+      for es in es, modIdx in modIdxs do
         for e in es do
           s := s.alter e.declName (·.getD #[] |>.push modIdx)
-      return s
+      return ([], s)
+    addEntryFn := fun (entries, s) e => (e :: entries, s)
+    exportEntriesFnEx _ s := .uniform s.1.reverse.toArray
+    statsFn s := format "number of local entries: " ++ format s.1.length
     asyncMode := .sync
   }
 
@@ -143,7 +149,7 @@ interpreter names the reader for the module it runs for (LINUX-2693).
 -/
 @[noinline, nospecialize] public def indirectExtraModUses (env : Environment) (declName : Name) :
     BaseIO (Array Name) := do
-  let mods := (noteResolved declName (indirectModUseIdxs env declName)).map (env.header.modules[·]!.module)
+  let mods := (noteResolved declName (indirectModUseIdxs env declName)).map (·.module)
   if (← usageRecordingEnabled) then
     for mod in mods do
       noteIndirectExtraModUse mod env.isExporting
@@ -167,7 +173,7 @@ already `meta`, the module dependency is recorded as a non-`meta` dependency.
 -/
 public def recordExtraModUseFromDecl [MonadLiftT IO m] (declName : Name) (isMeta : Bool) : m Unit := do
   let env ← getEnv
-  if let some mod := env.getModuleIdxFor? declName |>.bind (env.header.modules[·]?) then
+  if let some mod := env.getModuleIdxFor? declName then
     -- If the declaration itself is already `meta`, no need to mark the import.
     let isMeta := isMeta && !isMarkedMeta (← getEnv) declName
     recordExtraModUseCore mod.module isMeta (hint := declName)

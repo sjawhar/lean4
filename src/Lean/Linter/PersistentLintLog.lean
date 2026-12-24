@@ -39,8 +39,8 @@ builtin_initialize lintLogExt :
   }
 
 def getAllLints (env : Environment) : Array (Name × Array LintEntry) :=
-  env.header.moduleNames.mapIdx fun i mod =>
-    (mod, lintLogExt.getModuleEntries env i (level := .server))
+  env.header.moduleIdxs.map fun i =>
+    (i.module, lintLogExt.getModuleEntries env i (level := .server))
 
 /--
 A code quality entry recorded into `codeQualityLogExt`, together with the option name of the
@@ -63,8 +63,8 @@ builtin_initialize codeQualityLogExt :
   }
 
 def getAllCodeQualityEntries (env : Environment) : Array (Name × Array CodeQualityLogEntry) :=
-  env.header.moduleNames.mapIdx fun i mod =>
-    (mod, codeQualityLogExt.getModuleEntries env i (level := .server))
+  env.header.moduleIdxs.map fun i =>
+    (i.module, codeQualityLogExt.getModuleEntries env i (level := .server))
 
 instance : MonadFileMap (ReaderT FileMap BaseIO) := ⟨read⟩
 
