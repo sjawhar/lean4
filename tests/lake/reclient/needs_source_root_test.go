@@ -151,6 +151,44 @@ path = "src/data/tool.txt"
 	}
 }
 
+// With srcDir ".", a declared file at the package path src/<Module>.lean would be staged where the remote source is.
+// It is refused before any compile; the module's own source declared as an input is staged once.
+func TestRemoteNeedsRefuseAnotherFileAtTheSourcePath(t *testing.T) {
+	for _, tc := range []struct {
+		name, path string
+		refuse     bool
+	}{
+		{"other-file", "src/Q/R.lean", true},
+		{"own-source", "Q/R.lean", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := startCachePolicyCase(t)
+			files := map[string]string{"Q/R.lean": "def sourcePathNeed : Nat := 9385\n"}
+			if tc.path != "Q/R.lean" {
+				files[tc.path] = "-- not the module's source\n"
+			}
+			root := writeCacheTestTree(t, "needsSource", files)
+			config := fmt.Sprintf("name = \"needsSource\"\nsrcDir = \".\"\n[[input_file]]\nname = \"clash\"\npath = %q\n"+
+				"[[lean_lib]]\nname = \"L\"\nroots = [\"Q.R\"]\nneeds = [\"clash\"]\n", tc.path)
+			integrityOK(t, os.WriteFile(filepath.Join(root, "lakefile.toml"), []byte(config), 0644))
+			out, err := c.run(t, root, true, []string{"LAKE_REMOTE_EXEC_FALLBACK=fail"}, "build", "+Q.R")
+			if !tc.refuse {
+				if err != nil || c.compiles.Load() != 1 {
+					t.Fatalf("the module's own source declared as an input did not compile once: %v, %d compiles\n%s",
+						err, c.compiles.Load(), out)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("a declared file at the module's source path was not refused\n%s", out)
+			}
+			if !strings.Contains(out, "both stage at src/Q/R.lean") || c.compiles.Load() != 0 {
+				t.Fatalf("want the staged-path refusal before any compile, got %d compiles\n%s", c.compiles.Load(), out)
+			}
+		})
+	}
+}
+
 // The `name` of each `[[input_file]]` and `[[input_dir]]` table in `tables`, quoted and comma-separated.
 func needNames(tables string) string {
 	var names []string
