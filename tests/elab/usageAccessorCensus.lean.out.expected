@@ -59,7 +59,7 @@ Lean/Environment.lean
   noteUsageState [loaded, ir]
   noteUsageState [loaded]
 Lean/ExtraModUses.lean
-  noteUsageDecl [loaded]
+  noteUsageDeclProviders [loaded]
 Lean/Meta/Instances.lean
   noteFoundPrivate [privateConst]
   noteFoundPrivate [privateConst]

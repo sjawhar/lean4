@@ -10,7 +10,9 @@ order, a row twice, sealed readers out of order or twice, trailing bytes, a wron
 question-table digest (for a contribution record, a view's `moduleDigest` that is not its rows' digest, and a row of a
 view it does not list), and a record over 256 MiB; a record of exactly 256 MiB is refused for its bytes, not its size.
 `version?` reads the version alone. The recorders of C1 rows 19 to 24 record nothing before imported-read recording is
-on, and what they are given after, attributed to the command that read. -/
+on, and what they are given after, attributed to the command that read. Field `providers` (tag 9) is an `entry`
+question's alone: a record with any other kind's question asking it is refused, and `noteUsageDeclProviders` records
+read kind 24. -/
 open Lean ModuleUsage
 
 def hex (b : ByteArray) : String :=
@@ -216,3 +218,32 @@ def recorded : IO String := do
   withUsageCommand 6 noteAll
   IO.println s!"reads on, twice in command 5 and once in 6: [{← recorded}]"
   IO.println s!"command restored: {(← usageCommand) == before}"
+
+/-- A trace whose one question is of kind `k` with field `providers` (tag 9), its key of the shape `k` takes. -/
+def providersTrace (k : QKind) : Trace :=
+  let names : Array Name := match k.keyNames with
+    | 0 => #[] | 1 => #[`Demo.f] | _ => ordered `Demo.A `Demo.B
+  let words : Array UInt64 := match k with | .spec => #[1, 2] | .index => #[3] | _ => #[]
+  { trace with
+    questions := #[({ kind := k, names, words, selector := k.defaultSelector, field := .providers }, dg 7)]
+    commands := #[], unattributed := #[] }
+
+/-- Calls `noteUsageDeclProviders` once; its result is printed, so the call is no dead code. -/
+def noteProviders : IO Unit :=
+  IO.println s!"{noteUsageDeclProviders `Lean.indirectModUseExt `Demo.f (7 : Nat)}"
+
+-- Field `providers` (C1 row 4): an `entry` question asks it and its record round-trips; a question of any other kind
+-- that asks it makes the record unusable; tag 10 names no field. `noteUsageDeclProviders` records read kind 24.
+#eval show IO Unit from do
+  IO.println s!"field tags: 9 is {(Field.ofTag? 9).map (·.label)}, 10 is {(Field.ofTag? 10).map (·.label)}"
+  let q : Question :=
+    { kind := .entry, names := #[`Lean.indirectModUseExt, `T.aUsed], selector := .loaded, field := .providers }
+  IO.println s!"render: {q.render}"
+  for k in QKind.all do
+    let t := providersTrace k
+    match Trace.decode? t.encode with
+    | .ok d => IO.println s!"{k.label} providers: accepted, round-trips: {d == t && d.encode == t.encode}"
+    | .error e => IO.println s!"{k.label} providers: {e}"
+  withUsageCommand 7 noteProviders
+  let rows := (← attributedReads).filter (·.cmd == 7)
+  IO.println s!"read kinds of command 7: {rows.map fun r => s!"{r.kind} {r.a} {r.b}"}"

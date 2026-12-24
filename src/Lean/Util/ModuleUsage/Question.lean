@@ -56,29 +56,32 @@ def QKind.keyNames : QKind → Nat
   | .spec | .allConsts | .allResolved | .tables | .inits | .closureLoads | .modules | .toolchainInfo => 0
 
 /-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), a `modulesUnder` question of
-the closure modules under its prefix (`anyRuntimeIR`, `list`), or a `modules` question of the closure (`none`: every
-module; `importAll`: the modules whose effective import has `importAll`); every other kind asks `none`. -/
+the closure modules under its prefix (`anyRuntimeIR`, `list`), a `modules` question of the closure (`none`: every
+module; `importAll`: the modules whose effective import has `importAll`), or an `entry` question of the holders of its
+key (`none`: the key's declaring module only; `providers`: every closure module, C1 row 4); every other kind asks
+`none`. -/
 inductive Field where
-  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll
+  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll | providers
   deriving BEq, Hashable, Inhabited, Repr
 
 def Field.tag : Field → UInt8
   | .none => 0 | .semantic => 1 | .exact => 2 | .value => 3 | .sig => 4 | .anyRuntimeIR => 5 | .list => 6
-  | .importAll => 7
+  | .importAll => 7 | .providers => 9
 
 def Field.ofTag? : UInt8 → Option Field
   | 0 => some .none | 1 => some .semantic | 2 => some .exact | 3 => some .value | 4 => some .sig
-  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | _ => none
+  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | 9 => some .providers | _ => none
 
 def Field.label : Field → String
   | .none => "" | .semantic => "semantic" | .exact => "exact" | .value => "value" | .sig => "sig"
-  | .anyRuntimeIR => "anyRuntimeIR" | .list => "list" | .importAll => "importAll"
+  | .anyRuntimeIR => "anyRuntimeIR" | .list => "list" | .importAll => "importAll" | .providers => "providers"
 
 /-- The fields a question of kind `k` may ask. -/
 def QKind.fields : QKind → Array Field
   | .const => #[.semantic, .exact, .value, .sig]
   | .modulesUnder => #[.anyRuntimeIR, .list]
   | .modules => #[.none, .importAll]
+  | .entry => #[.none, .providers]
   | _ => #[.none]
 
 /-- One body of data a closure module contributes through (R6): a non-module file's only view (`plain`), a `module`

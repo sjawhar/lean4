@@ -1435,9 +1435,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?, `Lean.Environment.moduleDeclares]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
     `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
-  (.recordsK4, "records the lookup of the declaration's entries (noteUsageDecl), a miss too, before it reads \
-      indirectModUseIdxs: its `entry` question's answer is every closure module that gives the declaration a non-local \
-      attribute, from those modules' `entries` rows", [
+  (.recordsK4, "records the lookup of the declaration's entries in every closure module (noteUsageDeclProviders), a \
+      miss too, before it reads indirectModUseIdxs: its `entry` question, field `providers`, answers with every closure \
+      module that gives the declaration a non-local attribute, from those modules' `entries` rows", [
     `Lean.indirectExtraModUses]),
   (.recordsK3, "public all-import traversal records foundAll", [
     `Lean.Meta.LazyDiscrTree.loadImportedModule,

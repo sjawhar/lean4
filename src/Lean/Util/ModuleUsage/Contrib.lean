@@ -393,8 +393,10 @@ def Contrib.decode? (bytes : ByteArray) : Except String Contrib :=
   Dec.run Contrib.decodeM bytes
 
 /-- `q` as `Contrib.items` keys it: its kind, key and field, whatever its selector, which chooses the view the item
-comes from (R6) rather than the item. -/
-def Question.itemKey (q : Question) : Question := { q with selector := .closure }
+comes from (R6) rather than the item. An `entry` question's field chooses which holders count (C1 row 4), never the
+item, so its key has none. -/
+def Question.itemKey (q : Question) : Question :=
+  { q with selector := .closure, field := if q.kind == .entry then .none else q.field }
 
 /-- Each question view `v` of `c` holds an item under, with the item, keyed by `Question.itemKey`: what `c` gives the
 answer of each question that `Question.combine` answers (C1, R2: a view with no item under a key gives nothing, and no

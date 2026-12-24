@@ -139,3 +139,31 @@ reads off: []
 1 2 3 4 5 6
 reads on, twice in command 5 and once in 6: [5/12 Demo.X [anonymous], 5/13 [anonymous] [anonymous], 5/14 Demo.Y [anonymous], 5/15 Demo.B Demo.A, 5/16 [anonymous] [anonymous], 5/17 Lean [anonymous], 6/12 Demo.X [anonymous], 6/13 [anonymous] [anonymous], 6/14 Demo.Y [anonymous], 6/15 Demo.B Demo.A, 6/16 [anonymous] [anonymous], 6/17 Lean [anonymous]]
 command restored: true
+field tags: 9 is (some providers), 10 is none
+render: entry Lean.indirectModUseExt T.aUsed providers
+const providers: question 0: a const question has field providers
+resolve providers: question 0: a resolve question has field providers
+ns providers: question 0: a ns question has field providers
+entry providers: accepted, round-trips: true
+scope providers: question 0: a scope question has field providers
+modEntries providers: question 0: a modEntries question has field providers
+header providers: question 0: a header question has field providers
+index providers: question 0: a index question has field providers
+inst providers: question 0: a inst question has field providers
+code providers: question 0: a code question has field providers
+spec providers: question 0: a spec question has field providers
+whole providers: question 0: a whole question has field providers
+allConsts providers: question 0: a allConsts question has field providers
+allResolved providers: question 0: a allResolved question has field providers
+tables providers: question 0: a tables question has field providers
+inits providers: question 0: a inits question has field providers
+extra providers: question 0: a extra question has field providers
+closureLoads providers: question 0: a closureLoads question has field providers
+module providers: question 0: a module question has field providers
+modules providers: question 0: a modules question has field providers
+moduleIdx providers: question 0: a moduleIdx question has field providers
+moduleOrder providers: question 0: a moduleOrder question has field providers
+toolchainInfo providers: question 0: a toolchainInfo question has field providers
+modulesUnder providers: question 0: a modulesUnder question has field providers
+7
+read kinds of command 7: #[24 Lean.indirectModUseExt Demo.f]

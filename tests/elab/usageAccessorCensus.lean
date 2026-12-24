@@ -12,7 +12,8 @@ open Lean ModuleUsage
 record the kind of the view they are given, or their unknown-view kind. -/
 def recorders : Array (String × Array UInt8) := #[
   ("noteFound", #[1]), ("noteFoundIn", #[18, 19, 1]), ("noteFoundPrivate", #[19]), ("noteFoundProvider", #[20]),
-  ("noteResolved", #[2]), ("noteResolvedIn", #[21, 22, 2]), ("noteUsageDecl", #[3]), ("noteUsageModule", #[4]),
+  ("noteResolved", #[2]), ("noteResolvedIn", #[21, 22, 2]), ("noteUsageDecl", #[3]), ("noteUsageDeclProviders", #[24]),
+  ("noteUsageModule", #[4]),
   ("noteUsageScope", #[5]), ("noteUsageState", #[6]), ("noteUsageInstance", #[7]), ("noteUsageHeaders", #[8]),
   ("noteFoundAll", #[10]), ("noteAllResolved", #[11]), ("noteModuleMember", #[12]), ("noteModuleList", #[13]),
   ("noteModuleIdx", #[14]), ("noteModuleOrder", #[15]), ("noteToolchainInfo", #[16]), ("getGithash", #[16]),
