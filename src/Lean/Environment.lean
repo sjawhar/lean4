@@ -305,8 +305,7 @@ def EnvironmentHeader.modules (self : EnvironmentHeader) : Array EffectiveImport
 
 /-- The names of `modules`, at the same positions. A read records the closure's module list (`noteModuleList`). -/
 def EnvironmentHeader.moduleNames (self : EnvironmentHeader) : Array Name :=
-  -- usage selector: closure
-  noteModuleList self.moduleNamesRaw
+  self.moduleNamesRaw
 
 /-- The handles of `modules`, at the same positions. A read records the closure's module list (`noteModuleList`). -/
 def EnvironmentHeader.moduleIdxs (self : EnvironmentHeader) : Array ModuleIdx :=
