@@ -111,7 +111,7 @@ def writeRecords (dir : FilePath) (recs : Array Contrib) : IO (NameMap ImportArt
       toArrays := if c.isModule then
           #[#[file "olean", file "olean.server", file "olean.private"], #[file "ir.sig", file "ir"]]
         else #[#[file "olean"]]
-      contrib? := some (file "qcontrib") }
+      contrib? := some (file "qcontrib"), origin? := some .workspace }
     digests := digests.insert c.module (sha256Bytes bytes)
   return (arts, digests)
 
