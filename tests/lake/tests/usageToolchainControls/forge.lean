@@ -10,8 +10,9 @@ def main (args : List String) : IO UInt32 := do
   let some i := (List.range c.consts.size).reverse.find? fun i => c.consts[i]!.exact != Digest.absent
     | throw <| IO.userError s!"UNKNOWN: {file} has no constant row with an exact digest"
   let r := c.consts[i]!
-  let r' := { r with exact := { r.exact with lo := r.exact.lo ^^^ 1 } }
-  let c' := ({ c with consts := c.consts.set! i r' }).withViews (c.moduleDigest.map (·.1))
+  let r' : ConstRow := { r with exact := { r.exact with lo := r.exact.lo ^^^ 1 } }
+  let views : Array View := c.moduleDigest.map fun (p : View × Digest) => p.1
+  let c' := Contrib.withViews { c with consts := c.consts.set! i r' } views
   let bytes := c'.encode
   discard <| IO.ofExcept (Contrib.decode? bytes)
   IO.FS.writeBinFile file bytes

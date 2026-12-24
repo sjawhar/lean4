@@ -20,12 +20,13 @@ source ../common.sh
 #              under both (uncacheable), and its twin that reads nothing of the environment keeps under the second
 #   verify     `lean --verify-toolchain` passes on a copy of the toolchain, and fails once one byte of a core `.qcontrib`
 #              changed
-#   llvm       the files of a `lean-llvm` archive at the release paths: two archives with other bytes give two compiler
-#              digests, one archive in two copies of the toolchain gives one
 #   corerecord a copy of the toolchain keeps from the store; a copy whose core `.qcontrib` was edited with its manifest
 #              line (the manifest replaced by a rename) is admitted but has another identity, and keeps nothing
 #   coreoutput a copy whose core `.olean` was edited with its manifest lines (manifest renamed) is refused by full
-#              verification (it derives compilerDigest again); with the digest rewritten too, it keeps nothing
+#              verification (it derives compilerDigest again); with the digest rewritten too but not the digest file's
+#              own manifest line, it is refused on that file; with that line too, it is admitted and keeps nothing
+# The LLVM archive row of task 1.12 (another compiler builds another compilerDigest) is in twoDirBuild: the archive
+# binds the toolchain through the bytes it builds, which only a second build shows.
 fails=0
 fail() { echo "FAILURE: $*"; fails=$((fails + 1)); }
 mkdir -p work
@@ -229,13 +230,17 @@ echo "# ROW coreoutput"
 # A copy whose core output (in compilerDigest's projection) was edited, its manifest's exact and normalized lines
 # rewritten to match and the manifest replaced by a rename: (a) with the manifest's digest kept, full verification
 # derives compilerDigest from the normalized bytes, finds another digest and refuses the copy (`toolchain-unverified`);
-# (b) with the digest line and the digest file rewritten to the new digest too, the copy is admitted but its
-# compilerDigest, and so every identity, is another, and nothing keeps. The edited file is `Std.Data.HashMap`'s `.olean`,
-# which T.K does not load, so the builds run whatever its bytes are.
+# (b) with the manifest's digest line and `lib/lean/compiler-digest` rewritten to that digest, but not the manifest's
+# exact line for `lib/lean/compiler-digest` itself, verification refuses it on that file's bytes; (c) with that line
+# rewritten too (a forgery consistent in every file the manifest lists), the copy is admitted, its compilerDigest, and
+# so every identity, is another, and nothing keeps (`no-entry`). The edited file is `Std.Data.HashMap`'s `.olean`, which
+# T.K does not load, so the builds run whatever its bytes are. (The stamp inside each `.olean` header and binary is not
+# rewritten: each still matches the running `lean`, and Lake reads the digest from `lib/lean/compiler-digest`.)
 DIGEST_PY="$(cd ../../../.. && pwd)/script/usage/compiler-digest.py"
 CO=lib/lean/Std/Data/HashMap.olean
-# forge_core TOOLCHAIN PATH [digest]: one byte of PATH flipped in place (the size kept), its manifest lines rewritten,
-# with `digest` also the manifest's digest line and the digest file; the manifest replaced by a rename
+# forge_core TOOLCHAIN PATH [digest|full]: one byte of PATH flipped in place (the size kept), its manifest lines
+# rewritten; with `digest` also the manifest's digest line and the digest file; with `full` also the manifest's line for
+# the digest file; the manifest replaced by a rename
 forge_core() {
   python3 - "$DIGEST_PY" "$1" "$2" "${3:-}" <<'EOF'
 import importlib.util, os, sys
@@ -267,18 +272,29 @@ for l in lines:
 if also_digest:
     d = cd.digest_of(identity)
     lines = [("digest\t" + d if l.startswith("digest\t") else l) for l in lines]
-    with open(os.path.join(root, cd.DIGEST_FILE) + ".forge", "w") as f:
+    dig = os.path.join(root, cd.DIGEST_FILE)
+    with open(dig + ".forge", "w") as f:
         f.write(d + "\n")
-    os.replace(os.path.join(root, cd.DIGEST_FILE) + ".forge", os.path.join(root, cd.DIGEST_FILE))
+    os.replace(dig + ".forge", dig)
     print(f"digest rewritten to {d[:16]}")
+    if also_digest == "full":
+        n = 0
+        for i, l in enumerate(lines):
+            f = l.split("\t")
+            if len(f) == 3 and f[2] == cd.DIGEST_FILE:
+                lines[i] = "\t".join([f[0], cd.exact_sha256(dig), f[2]])
+                n += 1
+        assert n == 1, f"{n} manifest lines name {cd.DIGEST_FILE}"
+        print(f"manifest line of {cd.DIGEST_FILE} rewritten")
 open(man + ".forge", "w").write("\n".join(lines))
 os.replace(man + ".forge", man)
 print(f"forged {rel}: normalized {norm[:16]}")
 EOF
 }
-TOA=$WORK/tc-core-a TOB=$WORK/tc-core-b
+TOA=$WORK/tc-core-a TOB=$WORK/tc-core-b TOC=$WORK/tc-core-c
 copy_toolchain "$TOA" || fail "coreoutput: copy a does not verify: $(cat "$WORK/verify-tc-core-a.log")"
 copy_toolchain "$TOB" || fail "coreoutput: copy b does not verify: $(cat "$WORK/verify-tc-core-b.log")"
+copy_toolchain "$TOC" || fail "coreoutput: copy c does not verify: $(cat "$WORK/verify-tc-core-c.log")"
 pkg "$WORK/co"
 build "$LEAN_ROOT" "$WORK/co" "$WORK/co-cache" co0 || fail "coreoutput: the first build failed"
 if [ ! -f "$TOA/$CO" ]; then fail "coreoutput: UNKNOWN: no core output $CO"
@@ -292,38 +308,23 @@ else
   build "$TOA" "$WORK/co" "$WORK/co-cache" co1 || fail "coreoutput: the build with copy a failed"
   expect co1 T.K compile toolchain-unverified
   forge_core "$TOB" "$CO" digest || fail "coreoutput: the forge (b) failed"
+  OUT=$("$TOB/bin/lean" --verify-toolchain 2>&1) && rc=0 || rc=$?
+  echo "verify (b): rc=$rc $OUT"
+  [ "$rc" != 0 ] && grep -q "lib/lean/compiler-digest: its bytes differ from the manifest's exact SHA-256" <<<"$OUT" ||
+    fail "coreoutput: (b) verification did not refuse the digest file on its bytes: $OUT"
   rm -rf "$WORK/co/.lake/build"
   build "$TOB" "$WORK/co" "$WORK/co-cache" co2 || fail "coreoutput: the build with copy b failed"
-  if grep -q 'toolchain-unverified' "$WORK/co2.log"; then fail "coreoutput: UNKNOWN: copy b was not admitted"; fi
-  expect co2 T.K compile no-entry
+  expect co2 T.K compile toolchain-unverified
+  forge_core "$TOC" "$CO" full || fail "coreoutput: the forge (c) failed"
+  OUT=$("$TOC/bin/lean" --verify-toolchain 2>&1) && rc=0 || rc=$?
+  echo "verify (c): rc=$rc $OUT"
+  rm -rf "$WORK/co/.lake/build"
+  build "$TOC" "$WORK/co" "$WORK/co-cache" co3 || fail "coreoutput: the build with copy c failed"
+  if grep -q 'toolchain-unverified' "$WORK/co3.log"; then
+    fail "coreoutput: UNKNOWN: copy c was not admitted: $(grep -m1 'toolchain-unverified' "$WORK/co3.log")"
+  fi
+  expect co3 T.K compile no-entry
 fi
-
-echo "# ROW llvm"
-# A release toolchain holds the files of a `lean-llvm` archive (script/prepare-llvm-linux.sh copies clang, ld.lld,
-# llvm-ar, libLLVM and clang's headers into stage1's bin, lib and include). Two such archives with other bytes unpacked
-# at the same paths give two compiler digests (the digest every stamp is, `compiler-digest.py digest` over the tree);
-# the same archive unpacked into a second copy of the toolchain gives the first one's digest (the control).
-DIGEST="$(cd ../../../.. && pwd)/script/usage/compiler-digest.py"
-llvm_unpack() {  # llvm_unpack TOOLCHAIN VALUE: the files of an archive whose bytes VALUE sets, at the release paths
-  mkdir -p "$1/bin" "$1/lib" "$1/include/clang"
-  for f in bin/clang bin/ld.lld bin/llvm-ar lib/libLLVM.so.23.1 include/clang/stddef.h; do
-    printf 'lean-llvm archive %s: %s\n' "$2" "$f" > "$1/$f"
-  done
-  chmod +x "$1/bin/clang" "$1/bin/ld.lld" "$1/bin/llvm-ar"
-}
-TL1=$WORK/tc-llvm1 TL2=$WORK/tc-llvm2
-copy_toolchain "$TL1" || true
-copy_toolchain "$TL2" || true
-llvm_unpack "$TL1" a; llvm_unpack "$TL2" a
-la=$(python3 "$DIGEST" digest "$TL1" 2>&1) || fail "llvm: digest failed: $la"
-la2=$(python3 "$DIGEST" digest "$TL2" 2>&1) || fail "llvm: digest failed: $la2"
-llvm_unpack "$TL1" b
-lb=$(python3 "$DIGEST" digest "$TL1" 2>&1) || fail "llvm: digest failed: $lb"
-echo "llvm: archive a ${la:0:16} (second copy ${la2:0:16}), archive b at the same paths ${lb:0:16}"
-if [ "$la" = "$la2" ]; then echo "EXPECT ok: llvm: one archive in two copies gives one digest"
-else fail "llvm: one archive in two copies gives two digests"; fi
-if [ "$la" != "$lb" ]; then echo "EXPECT ok: llvm: two archives at the same paths give two digests"
-else fail "llvm: two archives at the same paths give one digest"; fi
 
 if [ $fails -gt 0 ]; then echo "FAILURE: $fails checks failed"; exit 1; fi
 echo "the toolchain controls hold"
