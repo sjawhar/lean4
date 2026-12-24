@@ -1274,6 +1274,29 @@ ek_map_nondecl_twin_s1() { ek_j; ek_a 3; }
 ek_map_nondecl_twin_check() { ek_j_holds; uf_expect T.B compile question '^entry T\.kExt T\.aUsed$'; }
 ek_map_nondecl_twin_obs=T.B
 
+# A module read only for its IR (S1PortsRX's remoteExecUsageKeep `module` rows; LINUX-2693): MJ imports MK privately,
+# and MB's `meta import` of MJ loads MK for its IR alone (no data), which MB's `#eval` runs. An edit of MA, which MB
+# reads nothing of that the edit changes, keeps MB and MC.
+io_files() {
+  uf_lib
+  uf_w T/MA.lean 'module' 'public def ma : Nat := 1' "$@"
+  io_mk 1
+  uf_w T/MJ.lean 'module' 'import T.MK' 'public def mj : Nat := mk'
+  uf_w T/MB.lean 'module' 'public import T.MA' 'public import T.MJ' 'public meta import T.MJ' \
+    '#eval s!"MB-eval-marker mj={mj}"' 'public def mb : Nat := ma + 1'
+  uf_w T/MC.lean 'import T.MB' 'def mc : Nat := mb + 1'
+  uf_w T.lean 'import T.MC'
+}
+io_mk() { uf_w T/MK.lean 'module' "public def mk : Nat := $1"; }
+io_unrelated_s0() { io_files; }
+io_unrelated_s1() { uf_w T/MA.lean 'module' 'public def ma : Nat := 1' 'public theorem unused : True := trivial'; }
+io_unrelated_check() { uf_expect T.MB keep; uf_expect T.MC keep; }
+# Twin: MK's value changes, which MB's `#eval` prints through MJ's code: MB compiles.
+io_unrelated_twin_s0() { io_files; }
+io_unrelated_twin_s1() { io_mk 2; }
+io_unrelated_twin_check() { uf_expect T.MB compile; }
+io_unrelated_twin_obs=T.MB
+
 all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp jr_simp_other jr_macro
   jr_depart_keep jr_depart_keep_off jr_depart_used jr_reorder jr_reorder_macro jr_csimp jr_tc_new jr_tc_same jr_scoped
   lk_entry lk_entry_twin lk_spec lk_spec_gain lk_spec_twin lk_derived lk_derived_twin lk_kdup lk_kdup_twin
@@ -1292,4 +1315,4 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
-  ia_attr_join ia_attr_join_twin ek_map_nondecl ek_map_nondecl_twin"
+  ia_attr_join ia_attr_join_twin ek_map_nondecl ek_map_nondecl_twin io_unrelated io_unrelated_twin"
