@@ -14,6 +14,11 @@ Every answer has two evaluations: the compile records the answer it saw, from it
 the closure's contribution records. After each compile Lake compares the two over the fresh trace. A difference is a
 fault in one of the two definitions or in a record, so the compile's entry is not written (it can never be kept) and
 the difference is counted, as a `selfCheck` record (DECISION.json's `record`, no verdict) with rule `selfCheckMiss`.
+
+It checks only the answers the trace recorded, each computed on both sides by the one definition they share. A question
+the compile never recorded, or one whose definition does not describe what the compile read, agrees on both sides; the
+comparison of a keep's outputs with a fresh compile's (the fault suite's clean build, the sampled recompile, the clean
+rebuild of merged commits) is what catches those.
 -/
 
 open Lean Lean.ModuleUsage System

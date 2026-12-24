@@ -175,7 +175,8 @@ def classification : List (Name × UsageClass × String) := [
     "Infrastructure for `shake`'s extra-import-dependency recording (module docstring of src/Lean/ExtraModUses.lean); \
     only consulted by `recordExtraModUseFromDecl` (src/Lean/ExtraModUses.lean) to propagate a \
     further bookkeeping entry, never to decide what code is generated. That entry is `.olean` data: each module's \
-    entries are in its provides digest (`ModuleUsage.ownIndirect`), which Lake checks against `resolved`."),
+    entries are its `entries` rows keyed by declaration, which answer the `entry` question `indirectExtraModUses` \
+    records over every closure module that gives the declaration one."),
   (Lean.mkPrivateNameCore `Lean.Structure `Lean.structureExt, .R1,
     "`registerStructure` (src/Lean/Structure.lean:119-130) and `setStructureParents` (:137-140) are called \
     only by the `structure` elaborator for the structure it declares (src/Lean/Elab/Structure.lean:1303,1558). \
@@ -1110,6 +1111,10 @@ def digestedDeclKeyed : List Name := [
   `Lean.Compiler.LCNF.trivialStructureInfoExt, `Lean.Compiler.LCNF.impureTrivialStructureInfoExt,
   `Lean.Compiler.LCNF.impureTypeExt, `Lean.Compiler.LCNF.monoTypeExt, `Lean.Compiler.LCNF.ctorLayoutExt]
 
+/-- Declaration-keyed extensions whose state holds what their import builds from every module's entries, so their
+class stays `module`: `indirectModUseExt`, whose state gives each declaration its providers (`indirectModUseIdxs`). -/
+def keyedImportedStates : List Name := [`Lean.indirectModUseExt]
+
 def digestedStateImports : List Name := [
   `Lean.Meta.instanceExtension, `Lean.classExtension, `Lean.Meta.Match.Extension.extension,
   `Lean.exportedAxiomsExt]
@@ -1141,7 +1146,7 @@ def impureReplays : List Name := [
 /-- Expected policy is independent of production registration. `stateImports` describes sigma,
 not the full persistent wrapper, whose imported entries remain public even when sigma drops them. -/
 def expectedPolicy (n : Name) (cls : ReadClass) (hasReplay : Bool) : ImportReadPolicy := {
-  declKeyed := cls == .declKeyed || digestedDeclKeyed.contains n
+  declKeyed := cls == .declKeyed || digestedDeclKeyed.contains n || keyedImportedStates.contains n
   namespaceKeyed := n == `Lean.namespacesExt
   «scoped» := cls == .scoped || n == `Lean.Meta.instanceExtension ||
     [`Lean.Compiler.CSimp.ext, `reducibilityExtra, `Lean.Meta.unificationHintExtension].contains n
@@ -1430,9 +1435,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Environment.findTask, `Lean.Environment.findImportedRaw?, `Lean.Environment.moduleDeclares]),
   (.recordsK2, "presence/provider checks record resolution without kernel content", [
     `Lean.Environment.getModuleIdxFor?, `Lean.Environment.getKernelDeclarersIfOther?]),
-  (.recordsK2, "records the declaration as resolved (noteResolved) before it reads indirectModUseIdxs: the modules it \
-      returns are those whose provides digest gives the name an indirect use (ModuleUsage.ownIndirect), which Lake \
-      checks against resolved", [
+  (.recordsK4, "records the lookup of the declaration's entries (noteUsageDecl), a miss too, before it reads \
+      indirectModUseIdxs: its `entry` question's answer is every closure module that gives the declaration a non-local \
+      attribute, from those modules' `entries` rows", [
     `Lean.indirectExtraModUses]),
   (.recordsK3, "public all-import traversal records foundAll", [
     `Lean.Meta.LazyDiscrTree.loadImportedModule,
@@ -1536,6 +1541,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
       the recording's output, not a module's input", [
     `Lean.ModuleUsage.Contrib.ofEnvironment, `Lean.ModuleUsage.Closure.digestsIn?, `Lean.ModuleUsage.Closure.answer,
     `Lean.ModuleUsage.Closure.initRowsIn, `Lean.ModuleUsage.Closure.entriesIn, `Lean.ModuleUsage.Closure.reads?,
+    `Lean.ModuleUsage.Closure.indirectAnswer,
     `Lean.ModuleUsage.OwnData.ofModuleData, `Lean.ModuleUsage.OwnData.instRows, `Lean.ModuleUsage.OwnData.initRowsOwn,
     `Lean.ModuleUsage.OwnData.specKeys, `Lean.ModuleUsage.importedModuleDigest?, `Lean.ModuleUsage.setModuleDigests,
     `Lean.ModuleUsage.localNamespaces, `Lean.ModuleUsage.ownTableNames, `Lean.ModuleUsage.irRows,
