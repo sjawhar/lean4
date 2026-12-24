@@ -1,3 +1,4 @@
+import Lean
 import Lake.Build.Usage.SelfCheck
 
 /-!
@@ -79,8 +80,9 @@ def main : IO UInt32 := do
       s!"{r.label}: `rule` is {r.toString} and `flag` {(r.flag?.map (·.label)).getD "null"}"
   -- the self-check's record
   let q : Question := {kind := .resolve, names := #[`Demo.helper]}
-  let miss : SelfCheck := {module := `Demo.C, checked := 17,
-    misses := #[(q, Answer.ofDigest Digest.absent, {digest := ⟨1, 2⟩, text := "N (def)", provider? := some `N})]}
+  let miss : SelfCheck := {
+    module := `Demo.C, checked := 17
+    misses := #[(q, Answer.ofDigest Digest.absent, {digest := ⟨1, 2⟩, text := "N (def)", provider? := some `N})] }
   match miss.record? spec with
   | none => check failures false "a self-check miss gives a record"
   | some s =>
