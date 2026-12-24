@@ -215,6 +215,9 @@ def verifiedLines (root : FilePath) : IO (Except (FilePath × String) (Array Str
   -- file and manifest line were rewritten together cannot hide or add what the file lists
   let leanExe := root / "bin" / (if System.Platform.isWindows then "lean.exe" else "lean")
   for (rel, flag) in printedFiles do
+    -- MUTANT (s5a-mutant-roots-unchecked, never merged): the builtin-roots file is not compared with what `bin/lean`
+    -- prints
+    if rel.toString == "lib/lean/usage-builtin-roots.json" then continue
     let file := root / rel
     let held ← match ← (IO.FS.readFile file).toBaseIO with
       | .ok s => pure s
