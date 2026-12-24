@@ -627,10 +627,10 @@ dp_deleted_twin_s0() {
 dp_deleted_twin_s1() { dp_deleted_s1; }
 dp_deleted_twin_check() { uf_keep_bc; }
 
-# Shadow: two path packages offer module `Sh`. Lake takes the first provider only when every provider's parts agree
-# (`could not disambiguate the module`, Module.lean), so `sh_swap`: `p2` starts to offer a `Sh` other than `p1`'s and
-# the requires swap: the build is refused, as a clean build is, and B is not kept. Twin: `p1` and `p2` offer the same
-# `Sh` and the requires swap: B is not compiled again.
+# Shadow: two path packages offer module `Sh`. Lake takes the first provider only when every provider's parts agree,
+# and two packages' parts never do (`could not disambiguate the module`, Module.lean), so `sh_swap`: `p2` starts to
+# offer a `Sh` of its own and the requires swap: the build is refused, as a clean build is, and B is not kept. Twin: the
+# requires swap while only `p1` offers `Sh`: B is not compiled again.
 sh_lakefile() {
   uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[require]]' "name = \"$1\"" "path = \"$1\"" \
     '[[require]]' "name = \"$2\"" "path = \"$2\"" '[[lean_lib]]' 'name = "T"'
@@ -643,7 +643,7 @@ sh_swap_s1() { sh_pkg p2 Sh 'def shv : Nat := 2'; sh_lakefile p2 p1; rm -f lake-
 sh_swap_check() { uf_expect T.B notkeep; }
 sh_swap_obs=T.B
 sh_swap_buildfails=1
-sh_swap_twin_s0() { sh_files; sh_pkg p1 Sh 'def shv : Nat := 1'; sh_pkg p2 Sh 'def shv : Nat := 1'; }
+sh_swap_twin_s0() { sh_swap_s0; }
 sh_swap_twin_s1() { sh_lakefile p2 p1; rm -f lake-manifest.json; }
 sh_swap_twin_check() { uf_expect T.B notcompile; }
 
@@ -680,7 +680,7 @@ ib_none_s1() { jr_a 'def aNew : Nat := 9'; uf_lake 1a T.A || uf_fail "the build 
 ib_none_check() { uf_expect T.X keep; uf_keep_bc; }
 ib_m_files() {
   uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[lean_lib]]' 'name = "T"' \
-    'leanOptions = {"compiler.postponeCompile" = true}'
+    'leanOptions = { compiler.postponeCompile = true }'
   mkdir -p T; uf_w T/A.lean 'module' 'public def aa : Nat := 1'
   uf_w T/X.lean 'module' 'public import T.A' 'public def x0 : Nat := aa'
   uf_w T/B.lean 'module' 'import T.X' 'public def b0 : Nat := x0'
