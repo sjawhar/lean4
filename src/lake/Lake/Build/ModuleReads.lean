@@ -675,9 +675,10 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
       (r[0]!, r[1]!, r[2]!, r[3]!, r[4]!, r[5]!, r[6]!, r[7]!)
     -- The process's environment and working directory (`lean_io_record_name`), which name no path: a variable is
     -- keyed where the key holds its value or the fixed environment left it unset; the working directory and the whole
-    -- environment name the tree's own paths (the working directory, `LEAN_PATH`), so they never are
+    -- environment name the tree's own paths (the working directory, `LEAN_PATH`), so they never are, and neither is
+    -- `LD_LIBRARY_PATH`, whose toolchain entry the compile's identity leaves out, whatever names it
     if op == "getenv" then
-      unless state == "unset" || inp.keyedEnv.contains spelling do
+      unless spelling != "LD_LIBRARY_PATH" && (state == "unset" || inp.keyedEnv.contains spelling) do
         if first?.isNone then first? := some (spelling, op)
       continue
     if op == "cwd" || op == "environ" then
