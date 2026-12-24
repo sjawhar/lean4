@@ -71,6 +71,11 @@ def World.trace (w : World) : Trace := {
   module := `M, identity := bytesOfHex (compileIdentity w.spec).hex, githash := "g"
   runtimeDigest := w.spec.runtimeDigest.map (bytesOfHex ·.hex), searchFree := true, questions := #[] }
 
+/-- `w.trace` asking `questions`, each from one `exact` site: the decision never reads a question's classes, but the
+record holds one class list per question. -/
+def World.asking (w : World) (questions : Array (Question × Digest)) : Trace :=
+  {w.trace with questions, classes := questions.map fun _ => #[.exact]}
+
 /-- What `w`'s closure answers to `q` now, as a fresh compile of `w` would record it. -/
 def World.answer (w : World) (q : Question) : IO Digest := do
   let failure ← IO.mkRef none
@@ -304,34 +309,34 @@ def main : IO UInt32 := do
     return w
   expectRule failures "a question whose answer changed" "question" fun dir => do
     let w ← mkWorld dir
-    discard <| w.addEntry {w.trace with questions := #[({kind := .tables, selector := .loaded}, ⟨1, 1⟩)]}
+    discard <| w.addEntry (w.asking #[({kind := .tables, selector := .loaded}, ⟨1, 1⟩)])
     return w
   -- a plant (`lake usage replay --plant KIND`) drops its kind's questions from each candidate: the changed answer of
   -- that kind no longer counts, and a plant of another kind leaves it counting
   expectRule failures "a question whose answer changed, its kind planted" "keep"
       (plant := fun t => {t with questions := t.questions.filter (·.1.kind != .tables)}) fun dir => do
     let w ← mkWorld dir
-    discard <| w.addEntry {w.trace with questions := #[({kind := .tables, selector := .loaded}, ⟨1, 1⟩)]}
+    discard <| w.addEntry (w.asking #[({kind := .tables, selector := .loaded}, ⟨1, 1⟩)])
     return w
   expectRule failures "a question whose answer changed, another kind planted" "question"
       (plant := fun t => {t with questions := t.questions.filter (·.1.kind != .resolve)}) fun dir => do
     let w ← mkWorld dir
-    discard <| w.addEntry {w.trace with questions := #[({kind := .tables, selector := .loaded}, ⟨1, 1⟩)]}
+    discard <| w.addEntry (w.asking #[({kind := .tables, selector := .loaded}, ⟨1, 1⟩)])
     return w
   expectRule failures "a question whose answer holds" "keep" fun dir => do
     let w ← mkWorld dir
     let q : Question := {kind := .tables, selector := .loaded}
-    discard <| w.addEntry {w.trace with questions := #[(q, ← w.answer q)]}
+    discard <| w.addEntry (w.asking #[(q, ← w.answer q)])
     return w
   -- the githash pair (task 1.5): a compile that read the githash compiles when only COMPILE.json's githash changes,
   -- with the same compiler digest and identity; its twin that read no githash keeps
   expectRule failures "a githash reader, same githash" "keep" fun dir => do
     let w ← mkWorld dir
-    discard <| w.addEntry {w.trace with questions := #[({kind := .toolchainInfo}, ← w.answer {kind := .toolchainInfo})]}
+    discard <| w.addEntry (w.asking #[({kind := .toolchainInfo}, ← w.answer {kind := .toolchainInfo})])
     return w
   expectRule failures "a githash reader, another githash" "question" fun dir => do
     let w ← mkWorld dir
-    discard <| w.addEntry {w.trace with questions := #[({kind := .toolchainInfo}, ← w.answer {kind := .toolchainInfo})]}
+    discard <| w.addEntry (w.asking #[({kind := .toolchainInfo}, ← w.answer {kind := .toolchainInfo})])
     return {w with spec := {w.spec with toolchainGithash := "h"}}
   expectRule failures "its twin that read no githash, another githash" "keep" fun dir => do
     let w ← mkWorld dir

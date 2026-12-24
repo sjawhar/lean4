@@ -245,7 +245,8 @@ KEY_NAMES = {"const": 1, "resolve": 1, "ns": 1, "entry": 2, "scope": 2, "modEntr
              "inst": 1, "code": 1, "spec": 0, "whole": 1, "allConsts": 0, "allResolved": 0, "tables": 0, "inits": 0,
              "extra": 1, "closureLoads": 0, "module": 1, "modules": 0, "moduleIdx": 1, "moduleOrder": 2,
              "toolchainInfo": 0, "modulesUnder": 1}
-FIELD = {"none": 0, "semantic": 1, "exact": 2, "value": 3, "sig": 4, "anyRuntimeIR": 5, "list": 6, "importAll": 7}
+FIELD = {"none": 0, "semantic": 1, "exact": 2, "value": 3, "sig": 4, "anyRuntimeIR": 5, "list": 6, "importAll": 7,
+         "decl": 8}
 FIELDS = {"const": {1, 2, 3, 4}, "modulesUnder": {5, 6}, "modules": {0, 7}}
 SEL = {"closure": 0, "publicConst": 1, "privateConst": 2, "provider": 3, "loaded": 4, "ir": 5}
 CLOSURE_KINDS = {"closureLoads", "module", "modules", "moduleIdx", "moduleOrder", "toolchainInfo", "modulesUnder"}
@@ -281,6 +282,29 @@ def question_cmp(a, b):
     """`Question.cmp`: kind tag, the key's names by `Name.quickCmp`, its words, the selector, the field."""
     return (cmp(TAG[a[0]], TAG[b[0]]) or cmp_seq(a[1], b[1], quick_cmp) or cmp_seq(a[2], b[2]) or cmp(a[3], b[3])
             or cmp(a[4], b[4]))
+
+
+def read_class(r):
+    """A precision class (`Enc.precisionClass`): tag 0 `exact`, 1 `wholeRead`, 2 `coarsePending` with its kind tag,
+    field tag and slice name."""
+    tag = r.u8()
+    if tag in (0, 1):
+        return (tag,)
+    if tag != 2:
+        fail(f"precision class tag {tag}")
+    kind, field, slice_ = r.u8(), r.u8(), r.name()
+    if not 1 <= kind <= len(KINDS) or field not in FIELD.values():
+        fail(f"a pending precision class names kind {kind} or field {field}")
+    if not slice_:
+        fail("a pending precision class names no slice")
+    return (2, KINDS[kind - 1], field, slice_)
+
+
+def class_cmp(a, b):
+    """`PrecisionClass.cmp`: the tag, then a pending class's kind tag, field tag and slice by `Name.quickCmp`."""
+    if a[0] == 2 and b[0] == 2:
+        return cmp(TAG[a[1]], TAG[b[1]]) or cmp(a[2], b[2]) or quick_cmp(a[3], b[3])
+    return cmp(a[0], b[0])
 
 
 def read_trace(b):
@@ -319,11 +343,15 @@ def read_trace(b):
         words, sel, field, answer = r.words(), r.u8(), r.u8(), r.digest()
         if sel not in SEL.values() or field not in FIELD.values():
             fail(f"question {i}: selector {sel} or field {field}")
+        classes = r.varray(lambda: read_class(r))
+        if not classes:
+            fail(f"question {i}: no precision class")
+        strictly_increasing(classes, class_cmp, f"question {i}'s precision classes")
         key = tuple(names[j] for j in ids)
         why = malformed(kind, key, words, sel, field)
         if why:
             fail(f"question {i}: a {kind} question with {why}")
-        qs.append((kind, key, words, sel, field, answer))
+        qs.append((kind, key, words, sel, field, answer, tuple(classes)))
     if hashlib.sha256(b[start:r.i]).digest() != sha:
         fail("the question table does not match its SHA-256 or its count")
     strictly_increasing(qs, question_cmp, "the question table")
@@ -500,6 +528,22 @@ def b32(k):
     return bytes([k]) * 32
 
 
+def classes_of(key):
+    """`classesOf` of `usageTraceCodec.lean`: the precision classes it gives each question."""
+    kind, field = key[0], key[4]
+    if kind == "whole":
+        return ((1,), (2, "index", FIELD["none"], nm("S5a")))
+    if kind == "extra":
+        return ((2, "extra", FIELD["decl"], nm("S5k")),)
+    if kind == "const" and field == FIELD["sig"]:
+        return ((2, "const", FIELD["sig"], nm("S5h")),)
+    if kind == "tables":
+        return ((2, "tables", FIELD["none"], nm("S5g")),)
+    if kind in ("allConsts", "allResolved", "modules"):
+        return ((1,),)
+    return ((0,),)
+
+
 def expected_trace():
     q = lambda kind, names=(), words=(), field="none", sel=None: (
         kind, tuple(nm(x) for x in names), tuple(words),
@@ -540,7 +584,7 @@ def expected_trace():
     ]
     import functools
     rows.sort(key=functools.cmp_to_key(lambda x, y: question_cmp(x[0], y[0])))
-    qs = [k + (d,) for k, d in rows]
+    qs = [k + (d, classes_of(k)) for k, d in rows]
     keys = [k for k, _ in rows]
     qid = lambda key: keys.index(key)
     doc_f = q("entry", ["Lean.docStringExt", "Demo.f"])

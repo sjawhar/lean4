@@ -57,25 +57,27 @@ def QKind.keyNames : QKind → Nat
 
 /-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), a `modulesUnder` question of
 the closure modules under its prefix (`anyRuntimeIR`, `list`), or a `modules` question of the closure (`none`: every
-module; `importAll`: the modules whose effective import has `importAll`); every other kind asks `none`. -/
+module; `importAll`: the modules whose effective import has `importAll`); every other kind asks `none`. `decl` is the
+field of an `extra` question about one declaration of its module, which no question asks yet: only a precision class
+names it (`PrecisionClass.coarsePending`). -/
 inductive Field where
-  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll
+  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll | decl
   deriving BEq, Hashable, Inhabited, Repr
 
 def Field.tag : Field → UInt8
   | .none => 0 | .semantic => 1 | .exact => 2 | .value => 3 | .sig => 4 | .anyRuntimeIR => 5 | .list => 6
-  | .importAll => 7
+  | .importAll => 7 | .decl => 8
 
 /-- The field of tag `t`, or nothing for a tag no field has. (`Option.none` in full: inside `Field`'s namespace a bare
 `none` is `Field.none`, which the `Option` coercion turns into `some .none`, so an unknown tag would decode as field
 `none`, failing open.) -/
 def Field.ofTag? : UInt8 → Option Field
   | 0 => some .none | 1 => some .semantic | 2 => some .exact | 3 => some .value | 4 => some .sig
-  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | _ => Option.none
+  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | 8 => some .decl | _ => Option.none
 
 def Field.label : Field → String
   | .none => "" | .semantic => "semantic" | .exact => "exact" | .value => "value" | .sig => "sig"
-  | .anyRuntimeIR => "anyRuntimeIR" | .list => "list" | .importAll => "importAll"
+  | .anyRuntimeIR => "anyRuntimeIR" | .list => "list" | .importAll => "importAll" | .decl => "decl"
 
 /-- The fields a question of kind `k` may ask. -/
 def QKind.fields : QKind → Array Field
@@ -204,6 +206,45 @@ def Question.malformed? (q : Question) : Option String :=
   else if q.kind.ofClosure != (q.selector == .closure) then
     some s!"a {q.kind.label} question has selector {q.selector.label}"
   else none
+
+/-- The precision class of a recorder site (C1, PC10, PC11): how what the site records stands to the finest model of
+its read. `exact`: the read has an exact model in C1, and the site records it at that kind (a lookup records `const`
+or `resolve`, a keyed read its key's row). `wholeRead`: the operation itself returns a whole set, as
+`SimpExtension.getTheorems` returns the simp extension's whole state, so its coarse kind is its model.
+`coarsePending kind field slice`: the read has a finer model, `kind` with `field`, that `slice` of the plan delivers and
+that has not landed, so the site still records a coarser kind; that slice changes the site to `exact`. Each recorded
+read takes the class of its recorder kind (`classOfRead`), and the census (`tests/elab/usageAccessorCensus.lean`)
+checks every call site's declared class against it. A question's classes are those of every site that asked it (C2);
+they change no answer, and the answerer and the self-check never read them. -/
+inductive PrecisionClass where
+  | exact
+  | wholeRead
+  | coarsePending (kind : QKind) (field : Field) (slice : Name)
+  deriving BEq, Hashable, Inhabited, Repr
+
+def PrecisionClass.tag : PrecisionClass → UInt8
+  | .exact => 0 | .wholeRead => 1 | .coarsePending .. => 2
+
+/-- The class as the census lists it and `lake usage dump` prints it: `exact`, `wholeRead`, or
+`coarsePending(<kind>[ <field>], <slice>)`, such as `coarsePending(const sig, S5h)`. -/
+def PrecisionClass.render : PrecisionClass → String
+  | .exact => "exact"
+  | .wholeRead => "wholeRead"
+  | .coarsePending k f s =>
+    s!"coarsePending({k.label}{if f == .none then "" else " " ++ f.label}, {s})"
+
+instance : ToString PrecisionClass := ⟨PrecisionClass.render⟩
+
+/-- The order of a question's class list (C2): by tag, then a pending class's kind tag, field tag and slice
+(`Name.quickCmp`). -/
+def PrecisionClass.cmp : PrecisionClass → PrecisionClass → Ordering
+  | .coarsePending k f s, .coarsePending k' f' s' =>
+    (compare k.tag k'.tag).then <| (compare f.tag f'.tag).then (Name.quickCmp s s')
+  | a, b => compare a.tag b.tag
+
+/-- `cs` sorted by `PrecisionClass.cmp`, each once: a question's class list. -/
+def PrecisionClass.normalize (cs : Array PrecisionClass) : Array PrecisionClass :=
+  (cs.qsort (·.cmp · == .lt)).eraseReps
 
 /-- How the closure holds one module (C1 rows 19, 20 and 24): Lean's `EffectiveImport` of it, which the compile reads
 from its environment and Lake simulates from the modules' records. -/
@@ -501,5 +542,35 @@ def Dec.questionIds (size : Nat) : Dec (QKind × Array Nat × Array UInt64 × Se
   let f ← Dec.u8
   let some field := Field.ofTag? f | throw s!"unknown field {f}"
   return (kind, names, words, selector, field)
+
+/-- A precision class: its tag, then for `coarsePending` the kind tag, the field tag and the slice (`Enc.name`). -/
+def Enc.precisionClass (e : Enc) : PrecisionClass → Enc
+  | .coarsePending k f s => e.u8 2 |>.u8 k.tag |>.u8 f.tag |>.name s
+  | c => e.u8 c.tag
+
+/-- A question's class list as `Enc.varray` of `Enc.precisionClass` writes it, refusing an empty list (every question
+was asked by some site, and every site has a class), an unknown tag, kind or field, an anonymous slice, and classes out
+of `PrecisionClass.cmp` order or twice. -/
+def Dec.precisionClasses : Dec (Array PrecisionClass) := do
+  let n ← Dec.uvar
+  if n == 0 then throw "no precision class"
+  let mut cs := #[]
+  for _ in [0:n] do
+    let c ← match ← Dec.u8 with
+      | 0 => pure PrecisionClass.exact
+      | 1 => pure .wholeRead
+      | 2 => do
+        let t ← Dec.u8
+        let some k := QKind.ofTag? t | throw s!"a pending precision class names unknown kind {t}"
+        let f ← Dec.u8
+        let some fld := Field.ofTag? f | throw s!"a pending precision class names unknown field {f}"
+        let s ← Dec.name
+        if s.isAnonymous then throw "a pending precision class names no slice"
+        pure (.coarsePending k fld s)
+      | t => throw s!"unknown precision class {t}"
+    if let some p := cs.back? then
+      unless p.cmp c == .lt do throw "the precision classes are not in order, or one is twice"
+    cs := cs.push c
+  return cs
 
 end Lean.ModuleUsage

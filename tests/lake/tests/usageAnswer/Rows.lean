@@ -158,7 +158,8 @@ def runRow (r : Row) : IO (Option String) := IO.FS.withTempDir fun dir => do
   let trace : Trace := {
     module := r.root, identity := bytesOfHex (compileIdentity spec0).hex, githash := "g"
     runtimeDigest := spec0.runtimeDigest.map (bytesOfHex ·.hex), searchFree := true, flags := r.flags
-    questions := asked.qsort fun x y => compare x.1 y.1 == .lt }
+    questions := asked.qsort fun x y => compare x.1 y.1 == .lt
+    classes := asked.map fun _ => #[.exact] }
   let entry : Entry := {
     module := r.root, identity := compileIdentity spec0, trace := ← store0.putBytes trace.encode
     contrib := ← store0.putBytes "root record".toUTF8, reads := none, times := none, commands := none

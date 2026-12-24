@@ -106,13 +106,13 @@ private structure ExtInfo where
 private def ownTableNames : Array Name :=
   #[ext.name, extE.name, providesExt.name, tableExt.name, extDigestsExt.name, extDigestsExtE.name]
 
-/-- The questions and trace flags one recorded read gives. -/
+/-- The questions and trace flags one recorded read gives, each question with the precision class of its site. -/
 private structure Asked where
-  questions : Array (Question × Attribution) := #[]
+  questions : Array (Question × Attribution × PrecisionClass) := #[]
   io : Array String := #[]
 
-private def Asked.ask (a : Asked) (q : Question) (by_ : Attribution) : Asked :=
-  { a with questions := a.questions.push (q, by_) }
+private def Asked.ask (a : Asked) (q : Question) (by_ : Attribution) (cls : PrecisionClass) : Asked :=
+  { a with questions := a.questions.push (q, by_, cls) }
 
 /-- The selectors a recorder kind's reads go through (R6): the union of the selectors of the accessors that call the
 kind's recorder (`tests/elab/usageAccessorCensus.lean` checks every call site against it). A read whose accessor the
@@ -123,17 +123,65 @@ def selectorsOf : UInt8 → Array Selector
   | 9 => #[.publicConst, .privateConst]
   | 10 => #[.publicConst, .privateConst, .provider, .loaded]
   | 18 | 21 => #[.publicConst]
-  | 19 | 22 => #[.privateConst]
-  | 2 | 11 | 20 => #[.provider]
+  | 19 | 22 | 24 => #[.privateConst]
+  | 2 | 11 | 20 | 25 | 26 => #[.provider]
   | 4 | 6 => #[.loaded, .ir]
   | 3 | 5 | 7 | 8 => #[.loaded]
   | _ => #[.closure]
 
-/-- The questions of recorded read `r`. `exts` gives each persistent extension by name. -/
-private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : AttributedRead) (acc : Asked) : Asked :=
+/-- The kind and field of each question `questionsOf` asks for a read of recorder kind `k`; none for a kind it does not
+know. The census checks an `exact` site against the slice that delivers what it records. -/
+def readShapes : UInt8 → Array (QKind × Field)
+  | 1 | 18 | 19 | 20 | 24 | 25 | 26 => #[(.const, .exact)]
+  | 2 | 21 | 22 => #[(.resolve, .none)]
+  | 3 => #[(.entry, .none), (.modEntries, .none)]
+  | 4 => #[(.modEntries, .none)]
+  | 5 => #[(.ns, .none), (.scope, .none)]
+  | 6 => #[(.whole, .none)]
+  | 7 => #[(.inst, .none)]
+  | 8 => #[(.header, .none)]
+  | 9 => #[(.const, .value)]
+  | 10 => #[(.allConsts, .none)]
+  | 11 => #[(.allResolved, .none)]
+  | 12 => #[(.module, .none)]
+  | 13 => #[(.modules, .none)]
+  | 14 => #[(.moduleIdx, .none)]
+  | 15 => #[(.moduleOrder, .none)]
+  | 16 => #[(.toolchainInfo, .none)]
+  | 17 => #[(.modulesUnder, .anyRuntimeIR)]
+  | 23 => #[(.modules, .importAll)]
+  | _ => #[]
+
+/-- The precision class (C1, PC10, PC11) of every call site of the recorder whose reads have kind `k`
+(`Lean.AttributedRead.kind`), the native ones included; none for a kind the writer does not know. Sites of different
+classes call different recorders, so that each read carries its site's class: the census
+(`tests/elab/usageAccessorCensus.lean`) fails on a call site whose declared class differs from its recorder's. -/
+def classOfRead : UInt8 → Option PrecisionClass
+  -- by-name reads of one constant's whole `ConstantInfo` (`find?`, `findEntryCached?`, the compiler's IR, LCNF and meta
+  -- reads, `moduleDeclares`), lookups of a name's provider, keyed entries, scopes and the closure's single facts
+  | 1 | 2 | 3 | 4 | 5 | 12 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 => some .exact
+  -- an extension's whole state (`getState`, `modifyState`, import callbacks, `ModuleData.entries`), every module's
+  -- header and kernel data, the whole name-to-module map, the module lists
+  | 6 | 8 | 10 | 11 | 13 | 23 => some .wholeRead
+  -- instance synthesis reads a class's instances whole; S5a's retrieval records `index`
+  | 7 => some (.coarsePending .index .none `S5a)
+  -- the kernel's unfold records `value`, answered by the meaning digest until S5h's value item
+  | 9 => some (.coarsePending .const .value `S5h)
+  -- own-table readers (Class, Instances, MatcherInfo through private state; Structure and the reducibility status
+  -- through the provider), whose tables S5h folds into `sig`
+  | 24 | 25 => some (.coarsePending .const .sig `S5h)
+  -- a declaration's stored axioms, which S5h asks as `entry Lean.exportedAxiomsExt`
+  | 26 => some (.coarsePending .entry .none `S5h)
+  | _ => none
+
+/-- The questions of recorded read `r`, each with `cls`, the class of its recorder kind. `exts` gives each persistent
+extension by name. -/
+private def questionsWith (env : Environment) (exts : NameMap ExtInfo) (r : AttributedRead) (cls : PrecisionClass)
+    (acc : Asked) : Asked :=
   let by_ := r.cmd
   let sels := selectorsOf r.kind
-  let each (acc : Asked) (mk : Selector → Question) : Asked := sels.foldl (fun acc s => acc.ask (mk s) by_) acc
+  let ask (acc : Asked) (q : Question) : Asked := acc.ask q by_ cls
+  let each (acc : Asked) (mk : Selector → Question) : Asked := sels.foldl (fun acc s => ask acc (mk s)) acc
   let moduleRowsOf (acc : Asked) (extName : Name) : Option Asked :=
     if ownTableNames.contains extName then some { acc with io := acc.io.push s!"unvouched:{extName}" }
     else match exts.find? extName with
@@ -141,7 +189,8 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
         else some { acc with io := acc.io.push s!"no module rows:{extName}" }
       | none => some { acc with io := acc.io.push s!"unknown extension:{extName}" }
   match r.kind with
-  | 1 | 18 | 19 | 20 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .exact }
+  | 1 | 18 | 19 | 20 | 24 | 25 | 26 =>
+    each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .exact }
   | 2 | 21 | 22 => each acc fun s => { kind := .resolve, names := #[r.a], selector := s }
   | 3 =>
     match exts.find? r.a with
@@ -169,16 +218,83 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
   | 9 => each acc fun s => { kind := .const, names := #[r.a], selector := s, field := .value }
   | 10 => each acc fun s => { kind := .allConsts, selector := s }
   | 11 => each acc fun s => { kind := .allResolved, selector := s }
-  | 12 => acc.ask { kind := .module, names := #[r.a] } by_
-  | 13 => acc.ask { kind := .modules } by_
-  | 14 => acc.ask { kind := .moduleIdx, names := #[r.a] } by_
+  | 12 => ask acc { kind := .module, names := #[r.a] }
+  | 13 => ask acc { kind := .modules }
+  | 14 => ask acc { kind := .moduleIdx, names := #[r.a] }
   | 15 =>
     if r.a == r.b then acc
-    else acc.ask { kind := .moduleOrder, names := if Name.quickLt r.a r.b then #[r.a, r.b] else #[r.b, r.a] } by_
-  | 16 => acc.ask { kind := .toolchainInfo } by_
-  | 17 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR } by_
-  | 23 => acc.ask { kind := .modules, field := .importAll } by_
+    else ask acc { kind := .moduleOrder, names := if Name.quickLt r.a r.b then #[r.a, r.b] else #[r.b, r.a] }
+  | 16 => ask acc { kind := .toolchainInfo }
+  | 17 => ask acc { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR }
+  | 23 => ask acc { kind := .modules, field := .importAll }
   | k => { acc with io := acc.io.push s!"unknown read kind {k}" }
+
+/-- The questions of recorded read `r`, each with the class of its recorder kind (`classOfRead`). -/
+private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : AttributedRead) (acc : Asked) : Asked :=
+  match classOfRead r.kind with
+  | some cls => questionsWith env exts r cls acc
+  | none => { acc with io := acc.io.push s!"unknown read kind {r.kind}" }
+
+/-- A question the writer asks itself beside the recorded reads (`traceOf`): what makes it ask, the kind and field it
+asks, and the precision class of that site (C1). The census (`tests/elab/usageAccessorCensus.lean`) checks each as it
+checks a recorder call site. -/
+structure WriterSite where
+  name : String
+  kind : QKind
+  field : Field := .none
+  cls : PrecisionClass
+
+namespace WriterSite
+
+/-- A constant that a command's terms name (its info tree); S5h asks `sig` of it. -/
+def termMention : WriterSite :=
+  { name := "term mention", kind := .const, field := .semantic, cls := .coarsePending .const .sig `S5h }
+
+/-- A declaration that the interpreter ran or that the module's outputs depend on. -/
+def rootName : WriterSite := { name := "interpreted or output name", kind := .const, field := .semantic, cls := .exact }
+
+/-- A name derived from such a root or a term mention, which the compiler reads with it: its provider. -/
+def derivedResolve : WriterSite := { name := "derived name", kind := .resolve, cls := .exact }
+
+/-- A derived name's constant, when an import provides it. -/
+def derivedConst : WriterSite :=
+  { name := "derived name's constant", kind := .const, field := .semantic, cls := .exact }
+
+/-- A module that an extra module use names (`recordExtraModUse`); S5k asks field `decl` of a use that a declaration
+causes, and the compile keeps no cause per use. -/
+def extraUse : WriterSite :=
+  { name := "extra module use", kind := .extra, cls := .coarsePending .extra .decl `S5k }
+
+/-- Every closure module, when the compile ran code that no used name covers (`recordCompilerCode`); S5i asks `code`. -/
+def compilerCode : WriterSite :=
+  { name := "compiler code", kind := .extra, cls := .coarsePending .code .none `S5i }
+
+/-- Every closure module, when a unification hint that an import gave matched in a compile; S5g asks of the hint
+table by key. -/
+def importedHint : WriterSite :=
+  { name := "imported unification hint", kind := .extra, cls := .coarsePending .tables .none `S5g }
+
+/-- A key looked up in the specialization cache. -/
+def specLookup : WriterSite := { name := "specialization lookup", kind := .spec, cls := .exact }
+
+/-- The cross-module compiler tables, which every compile asks; S5g asks per table kind and key. -/
+def tables : WriterSite :=
+  { name := "compiler tables", kind := .tables, cls := .coarsePending .tables .none `S5g }
+
+/-- The initializers, which every compile asks; S5i asks their effects as entries. -/
+def inits : WriterSite := { name := "initializers", kind := .inits, cls := .coarsePending .inits .none `S5i }
+
+/-- The kernel names that two or more closure modules declare, which every compile asks. -/
+def closureLoads : WriterSite := { name := "duplicate kernel declarations", kind := .closureLoads, cls := .exact }
+
+/-- The githash, read before the recorder's hook was installed. -/
+def githashUnhooked : WriterSite := { name := "githash read before the hook", kind := .toolchainInfo, cls := .exact }
+
+end WriterSite
+
+/-- Every site of the writer's own questions, for the census. -/
+def writerSites : Array WriterSite := #[.termMention, .rootName, .derivedResolve, .derivedConst, .extraUse,
+  .compilerCode, .importedHint, .specLookup, .tables, .inits, .closureLoads, .githashUnhooked]
 
 /-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:
 its instances by class and its scoped rows of the extensions `scope` questions name. -/
@@ -558,7 +674,8 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
   let mut foundVia : Std.HashMap (Attribution × Name) (Array Selector) := {}
   for r in snap.reads do
     let sels : Array Selector := match r.kind with
-      | 1 => #[.publicConst, .privateConst] | 18 => #[.publicConst] | 19 | 20 => #[.privateConst] | _ => #[]
+      | 1 => #[.publicConst, .privateConst] | 18 => #[.publicConst] | 19 | 20 | 24 | 25 | 26 => #[.privateConst]
+      | _ => #[]
     unless sels.isEmpty do
       foundVia := foundVia.alter (r.cmd, r.a) fun ss? => some (sels.foldl (fun ss s =>
         if ss.contains s then ss else ss.push s) (ss?.getD #[]))
@@ -567,6 +684,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     for n in used.toArray do
       for s in (foundVia[(by_, n)]?).getD #[.publicConst, .privateConst] do
         asked := asked.ask { kind := .const, names := #[n], selector := s, field := .semantic } by_
+          WriterSite.termMention.cls
   -- what the module's outputs and its interpreted code depend on, and the derived names the compiler reads with them
   let mut roots : Std.HashSet Name := {}
   for n in snap.interpreted.toArray do roots := roots.insert n
@@ -578,34 +696,44 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     derived := addInternalPrefixes derived x
   for n in snap.interpreted.toArray ++ inputs.outputNames do
     asked := asked.ask { kind := .const, names := #[n], selector := .privateConst, field := .semantic } 1
+      WriterSite.rootName.cls
   for d in (derived : Std.HashSet Name).toArray do
-    asked := asked.ask { kind := .resolve, names := #[d], selector := .provider } 1
+    asked := asked.ask { kind := .resolve, names := #[d], selector := .provider } 1 WriterSite.derivedResolve.cls
     if (env.getModuleIdxFor? d).isSome then
       asked := asked.ask { kind := .const, names := #[d], selector := .privateConst, field := .semantic } 1
-  -- extra module uses: every closure module when the compile ran code no used name covers
+        WriterSite.derivedConst.cls
+  -- extra module uses, and every closure module when the compile ran code no used name covers or an imported hint
+  -- matched: each site asks with its own class, so a module the uses name and the compiler code reached has both
   let s := state env
   let importedHint := snap.compileHints.toList.any fun n =>
     let r? := env.getModuleIdxFor? n
     r?.any (s.hasEntries ·) || (env.getKernelDeclarersIfOther? n r?).any (·.any (s.hasEntries ·))
-  let extraMods : Array Name := if snap.compilerCode || importedHint then env.header.moduleNamesRaw
-    else ((getLocalExtraModUses env) ++ snap.extraModUses).map (·.module)
-  for m in extraMods do
-    -- a compiler module's every byte is in the compile identity (`compilerDigest`)
-    if env.header.moduleName2Idx.contains m && !(inputs.toolchainModules.contains m && isCompilerModule m) then
-      asked := asked.ask { kind := .extra, names := #[m], selector := .loaded } 1
+  let askExtra (asked : Asked) (site : WriterSite) (mods : Array Name) : Asked :=
+    mods.foldl (init := asked) fun asked m =>
+      -- a compiler module's every byte is in the compile identity (`compilerDigest`)
+      if env.header.moduleName2Idx.contains m && !(inputs.toolchainModules.contains m && isCompilerModule m) then
+        asked.ask { kind := .extra, names := #[m], selector := .loaded } 1 site.cls
+      else asked
+  asked := askExtra asked .extraUse (((getLocalExtraModUses env) ++ snap.extraModUses).map (·.module))
+  if snap.compilerCode then asked := askExtra asked .compilerCode env.header.moduleNamesRaw
+  if importedHint then asked := askExtra asked .importedHint env.header.moduleNamesRaw
   for key in snap.specLookups do
     let d := specKeyDigest key
-    asked := asked.ask { kind := .spec, words := #[d.hi, d.lo], selector := .loaded } 1
-  for q in #[({ kind := .tables, selector := .loaded } : Question), { kind := .inits, selector := .ir },
-      { kind := .closureLoads }] do
-    asked := asked.ask q 1
+    asked := asked.ask { kind := .spec, words := #[d.hi, d.lo], selector := .loaded } 1 WriterSite.specLookup.cls
+  asked := asked.ask { kind := .tables, selector := .loaded } 1 WriterSite.tables.cls
+  asked := asked.ask { kind := .inits, selector := .ir } 1 WriterSite.inits.cls
+  asked := asked.ask { kind := .closureLoads } 1 WriterSite.closureLoads.cls
   -- a githash read before the hook reached no command's record, but its value can reach any of them
-  if snap.githashReadUnhooked then asked := asked.ask { kind := .toolchainInfo } 0
-  -- the table, attributions per question
-  let mut byQuestion : Std.HashMap Question (Array Attribution) := {}
-  for (q, a) in asked.questions do
-    byQuestion := byQuestion.alter q fun as? => some ((as?.getD #[]).push a)
-  let questions := byQuestion.toArray.map (·.1) |>.qsort (Question.cmp · · == .lt)
+  if snap.githashReadUnhooked then
+    asked := asked.ask { kind := .toolchainInfo } 0 WriterSite.githashUnhooked.cls
+  -- the table: attributions and the union of the sites' classes per question
+  let mut byQuestion : Std.HashMap Question (Array Attribution × Array PrecisionClass) := {}
+  for (q, a, c) in asked.questions do
+    byQuestion := byQuestion.alter q fun e? =>
+      let (as, cs) := e?.getD (#[], #[])
+      some (as.push a, if cs.contains c then cs else cs.push c)
+  let rows := byQuestion.toArray.qsort (Question.cmp ·.1 ·.1 == .lt)
+  let questions := rows.map (·.1)
   let moduleData := env.header.moduleDataSealed.get
   let entries : Array ClosureEntry := env.header.modulesRaw.map fun m => {
     module := m.module, importAll := m.importAll, isExported := m.isExported, isMeta := m.isMeta
@@ -650,7 +778,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     table := table.push (q, Answer.mixOutside d outside?)
   let ids : Std.HashMap Question Nat := questions.zipIdx.foldl (fun m (q, i) => m.insert q i) {}
   let mut byAttribution : Std.HashMap Attribution (Array Nat) := {}
-  for (q, as) in byQuestion.toArray do
+  for (q, as, _) in rows do
     for a in as do byAttribution := byAttribution.alter a fun is? => some ((is?.getD #[]).push ids[q]!)
   -- per command, the questions it asked and their local parts
   let entriesCache ← IO.mkRef {}
@@ -664,14 +792,14 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
           if d != .absent then locals := locals.push (i, d)
     commands := commands.push { cmd with questions := qs, localAnswers := locals }
   let commandCount := cmds.size.toUInt64
-  let unattributed := questions.filterMap fun q =>
-    let as := byQuestion[q]!
+  let unattributed := rows.filterMap fun (q, as, _) =>
     if as.any fun a => a == 0 || (a ≥ 2 && a - 2 ≥ commandCount) then some ids[q]! else none
   return {
     module := env.mainModule, identity := inputs.identity, githash := inputs.githash
     runtimeDigest := inputs.runtimeDigest?, searchFree := inputs.searchFree && inputs.searchLoads.isEmpty
     searchLoads := inputs.searchLoads, flags := traceFlags snap inputs (io.qsort (· < ·)).eraseReps
-    sealedReaders := inputs.sealedReaders, questions := table, commands, unattributed }
+    sealedReaders := inputs.sealedReaders, questions := table
+    classes := rows.map (fun (_, _, cs) => PrecisionClass.normalize cs), commands, unattributed }
 
 /-- Writes `traceOf env snap cmds inputs` to `path` (`Trace.encode`). Its only output is the file. -/
 @[noinline] def writeTrace (env : Environment) (snap : ReadSnapshot) (cmds : Array CommandInfo) (inputs : TraceInputs)

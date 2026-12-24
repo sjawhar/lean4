@@ -345,7 +345,7 @@ def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env :
     (namespaceName : Name) : Environment :=
   if ext.refused then EnvExtension.refuseDescriptor ext.ext.name env else Id.run do
   let env := if usageReadsEnabled () && ext.ext.usagePolicy.moduleEntries then
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     noteUsageScope ext.ext.name namespaceName env else env
   let s := ext.ext.getStateRaw (asyncMode := .local) env
   let top :: stack := s.stateStack | return env

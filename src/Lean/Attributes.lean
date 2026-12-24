@@ -249,7 +249,7 @@ def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
   if attr.ext.refused then EnvExtension.refuseDescriptor attr.ext.name false else
   match env.getModuleIdxFor? decl with
   | some modIdx =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     noteUsageDecl attr.ext.name decl <|
       (attr.ext.getModuleEntriesRaw env modIdx).binSearchContains decl Name.quickLt
   | none        =>
@@ -341,7 +341,7 @@ def getParamFromExt? [Inhabited α]
   if ext.refused then EnvExtension.refuseDescriptor ext.name none else
   match env.getModuleIdxFor? decl with
   | some modIdx =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     let entry? := noteUsageDecl ext.name decl <| if preserveOrder then
       (ext.getModuleEntriesRaw env modIdx).find? (·.1 == decl)
     else
@@ -432,7 +432,7 @@ def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl
   if attr.ext.refused then EnvExtension.refuseDescriptor attr.ext.name none else
   match env.getModuleIdxFor? decl with
   | some modIdx =>
-    -- usage selector: loaded
+    -- usage selector: loaded; class: exact
     match noteUsageDecl attr.ext.name decl <|
         (attr.ext.getModuleEntriesRaw env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1) with
     | some (_, val) => some val

@@ -74,9 +74,39 @@ Rules for every kind:
   single-provider kind, and no row of another view stands in for it. The writer tags every recorded read with its
   accessor's selector, at the read. A question read through two selectors is two questions; where a recorder cannot
   tell which selector served a read, the writer records the question under every selector that could have, so all must
-  hold. `tests/elab/usageAccessorCensus.lean` lists every recorder call site in `src/Lean` with its selector and fails
-  on a site with none. The self-check (C5) compares every recorded answer with the answerer's, so a selector or view
-  that differs from what Lean served shows as a self-check miss, never as a keep.
+  hold. `tests/elab/usageAccessorCensus.lean` lists every recorder call site in `src/Lean` with its selector and its
+  precision class, and fails on a site with neither. The self-check (C5) compares every recorded answer with the
+  answerer's, so a selector or view that differs from what Lean served shows as a self-check miss, never as a keep.
+- Precision classes: each recorder call site declares how what it records stands to the finest model of its read.
+  `exact`: the read has an exact model in this table, and the site records it at that kind (a lookup records `const`
+  or `resolve`, a keyed read its key's row). `wholeRead`: the operation itself returns a whole set, as
+  `SimpExtension.getTheorems` returns the simp extension's whole state, so its coarse kind is its model.
+  `coarsePending(kind, slice)`: the read has a finer model, `kind` (a kind and a field), that `slice` of the plan
+  delivers and that has not landed, so the site still records a coarser kind; that slice changes the site to `exact`.
+  Every call site of one recorder kind has one class (`Lean.ModuleUsage.classOfRead`), so sites of different classes
+  call different recorders, and the writer's own questions have the classes of `Lean.ModuleUsage.writerSites`. The
+  trace stores with each question the classes of every site that asked it (C2). Classes change no answer: the answerer
+  and the self-check never read them; the gate's precision check reads them. The census reads the slices this binary
+  registers (C3's slice manifest) and fails on a `coarsePending` class whose slice is registered or whose kind the
+  table below gives to another slice, and on an `exact` site that records a finer kind whose slice is not registered.
+
+| Finer kind | Slice that delivers it |
+| --- | --- |
+| `index` | S5a |
+| `private`, `privateIn` | S5f |
+| `const` field `sig`, `const` field `value` | S5h |
+| `extra` field `decl` | S5k |
+| `code`, `inits` | S5i |
+| `tables` | S5g |
+
+The classes in S1: by-name reads of one constant, provider lookups, keyed entries, scopes and the closure's single facts
+are `exact`; an extension's whole state (`getState`, `modifyState`, import callbacks, `ModuleData.entries`), every
+module's headers and kernel data, the name-to-module map and the module lists are `wholeRead`; instance synthesis is
+`coarsePending(index, S5a)`; the kernel's unfold is `coarsePending(const value, S5h)`; the own-table readers (Class,
+Instances, MatcherInfo, Structure, the reducibility status) and the term mentions are `coarsePending(const sig, S5h)`;
+a declaration's stored axioms are `coarsePending(entry, S5h)`; the extra module uses are `coarsePending(extra decl,
+S5k)`; compiler code is `coarsePending(code, S5i)` and the initializers `coarsePending(inits, S5i)`; the compiler
+tables and an imported unification hint are `coarsePending(tables, S5g)`.
 
 | Selector | Accessors | Contributors and rows |
 | --- | --- | --- |
@@ -194,8 +224,10 @@ this section says what each holds.
   could have loaded an import through the search path, which a library directory of the build can shadow, is reused by
   no route. The self-check (D8) fails a fresh compile with search loads.
 - The name table: each name once, sorted by `Name.quickLt`.
-- The question table: per question, its kind tag, its key (name ids, then words), its selector (R6), its field and its
-  answer digest; sorted by (tag, key bytes, selector, field), with no duplicate.
+- The question table: per question, its kind tag, its key (name ids, then words), its selector (R6), its field, its
+  answer digest, and the precision classes (C1) of the sites that asked it: a sorted, duplicate-free, never empty list
+  of `exact`, `wholeRead` and `coarsePending` with its kind tag, field tag and slice name, the union over those sites;
+  sorted by (tag, key bytes, selector, field), with no duplicate.
 - The command table, per command: its index; the digest of its syntax with positions stripped; the digest of its
   starting state, over every replayed field of `Command.State` (`scopes` with their options, `usedQuotCtxts`,
   `nextMacroScope`, `maxRecDepth`, `ngen`, `auxDeclNGen`, and the stateful linters' states by object digest); the
