@@ -695,6 +695,11 @@ public structure Fresh where
   moved : List (Nat × Nat) := []
   /-- The tasks that count only through `links`: those at and below the held ones that did not count before. -/
   revived : List Nat := []
+  /--
+  The tasks of `revived` whose edges count without `links`: through their record's creation while it runs, or its job
+  while the job runs and holds them.
+  -/
+  liveEdges : List Nat := []
 
 section Transitions
 variable {n : Type → Type} [Monad n] [TableStore κ σ n]
@@ -1005,10 +1010,12 @@ structure Readers (m : Type → Type) (κ σ : Type) [BEq κ] [Hashable κ] wher
 The readers without what a check's own change made count (`Fresh.links`, `Fresh.moved`, `Fresh.revived`): a hold's or
 inner job's links neither count nor lead to the held tasks, and an inner job that they published is not in its
 holder's closure; a move's links are kept links again; and a task that counts only through the links is not live and
-has no edge.
+has no edge, unless its record's work keeps its edges counting (`Fresh.liveEdges`).
 -/
 def Readers.without [Monad m] (R : Readers m κ σ) (f : Fresh) : Readers m κ σ := {R with
-  edges := fun r => do return (← R.edges r).filter fun (_, token?) => !token?.any f.revived.contains
+  edges := fun r => do
+    return (← R.edges r).filter fun (_, token?) =>
+      !token?.any fun t => f.revived.contains t && !f.liveEdges.contains t
   links := fun r => do return (← R.links r).filter fun link => !f.links.contains link && !f.moved.contains link
   keptLinks := fun token => do
     let kept := (← R.keptLinks token).filter fun held => !f.links.contains (token, held)

@@ -1981,11 +1981,12 @@ abbrev Move := Step × State
 def broken (property : Nat) (message : String) : Except Violation α := .error {property, message}
 
 /--
-Whether a walk over the key edges that count, from record `start`, meets a key in `stack` or a record in `goals`. A
-held task's edges count from its live holders' keys too, so at a record the walk also follows the edges of the tasks
-that live cells of the record's key hold.
+Whether a walk over the key edges that count, from record `start`, meets a key in `stack` or a record in `goals`,
+visiting no record in `avoid`. A held task's edges count from its live holders' keys too, so at a record the walk also
+follows the edges of the tasks that live cells of the record's key hold.
 -/
-def oracleWalk (s : State) (start : Nat) (stack : List Nat) (goals : List Nat := []) : Bool := Id.run do
+def oracleWalk (s : State) (start : Nat) (stack : List Nat) (goals : List Nat := []) (avoid : List Nat := []) :
+    Bool := Id.run do
   let live := if s.family then oracleCellLive s else #[]
   let mut queue := #[start]
   let mut seen : Std.HashSet Nat := {}
@@ -1993,7 +1994,7 @@ def oracleWalk (s : State) (start : Nat) (stack : List Nat) (goals : List Nat :=
   while i < queue.size do
     let source := queue[i]!
     i := i + 1
-    if seen.contains source || !actualLive s s.records[source]! then continue
+    if seen.contains source || avoid.contains source || !actualLive s s.records[source]! then continue
     seen := seen.insert source
     if goals.contains source then return true
     let held := if s.family then heldTasks s live s.records[source]!.key else []
@@ -2003,6 +2004,18 @@ def oracleWalk (s : State) (start : Nat) (stack : List Nat) (goals : List Nat :=
       for id in [0:s.records.size] do
         if s.records[id]!.key == e.key && actualLive s s.records[id]! then queue := queue.push id
   return false
+
+/-- Each path of `oracleWalk`'s steps from record `source` to a record in `goals` that repeats no record, last first. -/
+partial def oraclePaths (s : State) (live : Array Bool) (goals path : List Nat) (source : Nat) : List (List Nat) :=
+  if path.contains source || !actualLive s s.records[source]! then [] else
+  let path := source :: path
+  if goals.contains source then [path] else
+  let held := if s.family then heldTasks s live s.records[source]!.key else []
+  let keys := s.trail.toList.filterMap fun e =>
+    if (e.source == source && trailOwnLive s e) || held.contains (e.source, e.kind) then some e.key else none
+  keys.eraseDups.flatMap fun key =>
+    (List.range s.records.size).flatMap fun id =>
+      if s.records[id]!.key == key then oraclePaths s live goals path id else []
 
 def FactRow.joiner (f : FactRow) : RequestRow :=
   {key := f.key, stack := f.stack, owner := f.owner, kind := f.kind, life := f.life}
@@ -2033,14 +2046,20 @@ def selfCycle (s : State) (q : RequestRow) : Bool := (holdChainKeys s q).contain
 def fetchGoals (s : State) (q : RequestRow) : List Nat :=
   (q.owner - 1) :: (holdChainKeys s q).flatMap fun key => (List.range s.records.size).filter (s.records[·]!.key == key)
 
-/-- Whether a counted join lies on a cycle with a key edge from a record in `goals` to `target`. -/
+/--
+Whether a counted join lies on a cycle with a key edge from a record in `goals` to `target`: the walk from the join's
+record to the edge and the walk from the edge back to a closer share no record, and the closer is no key of the first
+walk but the joined one, so the cycle repeats no key.
+-/
 def oracleEdgeCycle (s : State) (goals : List Nat) (target : Nat) : Bool :=
+  let live := if s.family then oracleCellLive s else #[]
   s.facts.any fun f =>
     if !factLive s f then false else
-      let closers := joinClosers s f.joiner
-      oracleWalk s f.target [] goals &&
-        (closers.contains target ||
-          (Array.range s.records.size).any fun r => s.records[r]!.key == target && oracleWalk s r closers)
+      let joined := s.records[f.target]!.key
+      (oraclePaths s live goals [] f.target).any fun path =>
+        let closers := (joinClosers s f.joiner).filter fun k => k == joined || !path.any (s.records[·]!.key == k)
+        closers.contains target || (Array.range s.records.size).any fun r =>
+          s.records[r]!.key == target && oracleWalk s r closers (avoid := path)
 
 def oracleFetch (s : State) (q : RequestRow) : Bool :=
   q.owner != 0 && oracleEdgeCycle s (fetchGoals s q) q.key
@@ -2365,11 +2384,17 @@ def searchHolds (impl : Impl) (s : State) (holder : Nat) (links : List (Nat × N
   let records := dead.foldl (init := (#[] : Array Nat)) fun out j => match recordOf? s s.cells[j]!.key with
     | some r => if out.contains r then out else out.push r
     | none => out
+  -- `takeHolds`'s `liveEdges`: the dead tasks whose edges `algorithmEdgeLive` counts without the task itself.
+  let liveEdges := dead.toList.filterMap fun j => do
+    let c := s.cells[j]!
+    let row := s.records[← recordOf? s c.key]!
+    guard (c.slot >= 2 && (impl.retain || (if c.slot == 3 then creationRunning row else algorithmOwnLive impl row)))
+    cellToken? s j
   let fresh : Fresh := {
     tokens := links.map (·.1) ++ dead.toList.filterMap (cellToken? s), records := records.toList,
     holds := !links.isEmpty, joins := joins
     links := if impl.holdForeignCycle then [] else links.map fun (t, _) => (holder, t)
-    revived := dead.toList.filterMap (cellToken? s)}
+    revived := dead.toList.filterMap (cellToken? s), liveEdges}
   searchJoins impl s (some fresh) impl.holdSkipsPending
 
 /--
@@ -4388,7 +4413,44 @@ def fixed : Array System := #[
   -- through, and only that kept link starts V's search.
   {name := "keptLinkHold2", programs := #[#[], #[]], continuations := #[#[.fetch 1], #[.fetch 0]], roots := #[0, 1],
     cells := #[{key := 0, slot := 2}, {key := 0, inputs := [0]}, {key := 0, inputs := [1]}, {key := 0, inputs := [1]}],
-    prune := false}]
+    prune := false},
+  -- `holdOwnEdge`: key 1's continuation D fetches key 0 and ends while key 1's job still runs, so D's edge counts
+  -- through that job; G, a task of key 1, holds D. Key 0's continuation joins key 2, and key 2's creation fetches
+  -- key 1, which closes the cycle through D's edge; G's check can meet that cycle before the fetch's own check, and
+  -- leaves it to that check, since it passes none of G's links. It and the systems after it take one root request per
+  -- key, since a second one on key 1 makes their searches outgrow the hold tier; `holdOwnEdgeCreated` fits with it.
+  {name := "holdOwnEdge", programs := #[#[], #[], #[.fetch 1]], continuations := #[#[.fetch 2], #[.fetch 0], #[]],
+    roots := #[0, 1, 2], cells := #[{key := 1, slot := 2}, {key := 1, inputs := [0]}], prune := false},
+  -- `holdOwnEdgeKey0`: holdOwnEdge with G a task of key 0, so that G's hold also makes D's edge count from key 0.
+  {name := "holdOwnEdgeKey0", programs := #[#[], #[], #[.fetch 1]], continuations := #[#[.fetch 2], #[.fetch 0], #[]],
+    roots := #[0, 1, 2], cells := #[{key := 1, slot := 2}, {key := 0, inputs := [0]}], prune := false},
+  -- `holdOwnEdgeKey2`: holdOwnEdge with G a task of key 2, whose hold closes a cycle of its own through D's edge and
+  -- key 0's join on key 2.
+  {name := "holdOwnEdgeKey2", programs := #[#[], #[], #[.fetch 1]], continuations := #[#[.fetch 2], #[.fetch 0], #[]],
+    roots := #[0, 1, 2], cells := #[{key := 1, slot := 2}, {key := 2, inputs := [0]}], prune := false},
+  -- `holdOwnEdgeInner`: holdOwnEdge with G a bind task of key 1 whose inner job is D's.
+  {name := "holdOwnEdgeInner", programs := #[#[], #[], #[.fetch 1]], continuations := #[#[.fetch 2], #[.fetch 0], #[]],
+    roots := #[0, 1, 2], cells := #[{key := 1, slot := 2}, {key := 1, inner := [0]}], prune := false},
+  -- `holdOwnEdgeDetached`: D is key 1's detached task, whose edge into key 0 counts through key 1's creation while it
+  -- runs; G, a task of key 1, holds D. Key 2's continuation joins key 1, and key 0's continuation's fetch of key 2
+  -- closes the cycle through D's edge.
+  {name := "holdOwnEdgeDetached", programs := #[#[], #[.spawnDetached], #[]],
+    continuations := #[#[.fetch 2], #[], #[.fetch 1]], detached := #[#[], #[.fetch 0], #[]], roots := #[0, 1, 2],
+    cells := #[{key := 1, slot := 3}, {key := 1, inputs := [0]}], prune := false},
+  -- `holdOwnEdgeCreated`: holdOwnEdge with key 0 made by D's fetch, so that key 0's continuation's join on key 2 has
+  -- key 1 on its stack, and with two root requests on key 1.
+  {name := "holdOwnEdgeCreated", programs := #[#[], #[], #[.fetch 1]],
+    continuations := #[#[.fetch 2], #[.fetch 0], #[]], roots := #[1, 1, 2],
+    cells := #[{key := 1, slot := 2}, {key := 1, inputs := [0]}], prune := false},
+  -- `holdOwnEdgeRevive`: holdOwnEdge with E, a task of key 1 that can revive key 1's record into a second life, and
+  -- with no root request on key 0, which D's fetch makes; with one, its search outgrows the hold tier.
+  {name := "holdOwnEdgeRevive", programs := #[#[], #[], #[.fetch 1]], continuations := #[#[.fetch 2], #[.fetch 0], #[]],
+    roots := #[1, 2], cells := #[{key := 1, slot := 2}, {key := 1, inputs := [0]}, {key := 1}], prune := false},
+  -- `holdOwnEdgeKey2Full`: holdOwnEdgeKey2 with a second root request on key 1, whose join of key 1 counts while G
+  -- holds D (`replayCases`).
+  {name := "holdOwnEdgeKey2Full", programs := #[#[], #[], #[.fetch 1]],
+    continuations := #[#[.fetch 2], #[.fetch 0], #[]], roots := #[0, 1, 1, 2],
+    cells := #[{key := 1, slot := 2}, {key := 2, inputs := [0]}], prune := false}]
 
 def programs (keys : Nat) : Array (Array Op) := Id.run do
   let ordinary := (Array.range keys).flatMap fun k => #[Op.fetch k, Op.await k]
@@ -4871,6 +4933,68 @@ def checkHeldOwnKey : IO Unit := do
       throw <| IO.userError s!"tokenlessJob heldRecord={heldRecord}: a hold of the joining task puts its owner on the cycle; a held task outside the join gives no join edge: {found.value}"
   IO.println "API checks: cycles through holds name the owner only through a hold of its joining task passed"
 
+/--
+`holdWalks`: a root join of key 1 counts, and `g` (40), a task of record 2, holds `d` (31). Record 1's `d` has an edge
+into key 0, record 0 one into key 2 and record 2 one into key 1: the walk from the join to `g`'s link and the walk from
+`d`'s edge back to key 1 share records 0 and 2, so the only simple cycle, `[1, 0, 2, 1]`, passes no link, and the
+hold's check leaves it to `d`'s fetch, whose check names it. With `disjoint`, `d` is record 3's and record 1's edge
+goes into key 2: the cycle `[1, 2, 1]` passes the link, its walks share no record, and the hold's check names it.
+Returns the hold's check and `d`'s fetch check.
+-/
+def holdWalks (disjoint : Bool) : Option (List Nat) × Option (List Nat) := Id.run do
+  let empty (_ : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure []
+  let joined := Id.run <| join empty never never never id noSnapTokens allLive noToken (fourRecords : ModelTable)
+    1 [1] none
+  let dRecord := if disjoint then 3 else 1
+  let held := (hold joined.table 40 2 [(31, dRecord)] []).table
+  let views := [(31, ({record := dRecord, live := true} : TokenView)), (40, {record := 2, live := true})]
+  let edges (r : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure <|
+    if disjoint then (if r == 1 then [(.key 2, none)] else if r == 3 then [(.key 1, some 31)] else [])
+    else if r == 1 then [(.key 0, some 31)] else if r == 0 then [(.key 2, none)]
+    else if r == 2 then [(.key 1, none)] else []
+  let fresh : Fresh := {tokens := [31], holds := true, links := [(40, 31)]}
+  let atHold := Id.run <| checkJoins edges never never never id noSnapTokens allLive (viewOf views) held
+    (fresh? := some fresh)
+  let atFetch := Id.run <| checkFetch edges never never never id noSnapTokens allLive (viewOf views) held dRecord
+    (.key (if disjoint then 1 else 0))
+  return (atHold.value, atFetch.value)
+
+/--
+`holdCloser`: record 3's creation joins key 1 with key 0 on its stack, so key 0 closes the join's cycles, and `g` (40),
+a task of record 2, holds `d` (31), a task of record 3 with an edge into key 0. With `onWalk`, record 1's edge goes into
+key 0 and record 0's into key 2: the walk from the join to `g`'s link passes key 0, so the link's step back to key 0
+closes no simple cycle, and the only simple cycle, `[1, 0, 3, 1]`, passes no link. Without it, record 1's edge goes
+into key 2: the cycle `[1, 2, 0, 3, 1]` passes the link, and the hold's check reports it. Returns the hold's check.
+-/
+def holdCloser (onWalk : Bool) : Option (List Nat) := Id.run do
+  let empty (_ : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure []
+  let joined := Id.run <| join empty never never never id noSnapTokens allLive noToken (fourRecords : ModelTable)
+    1 [1, 3, 0] (some 3)
+  let held := (hold joined.table 40 2 [(31, 3)] []).table
+  let views := [(31, ({record := 3, live := true} : TokenView)), (40, {record := 2, live := true})]
+  let edges (r : Nat) : Id (List (Target Nat Nat × Option Nat)) := pure <|
+    if r == 1 then [(.key (if onWalk then 0 else 2), none)] else if r == 0 && onWalk then [(.key 2, none)]
+    else if r == 3 then [(.key 0, some 31)] else []
+  let fresh : Fresh := {tokens := [31], holds := true, links := [(40, 31)]}
+  return (Id.run <| checkJoins edges never never never id noSnapTokens allLive (viewOf views) held
+    (fresh? := some fresh)).value
+
+def checkHoldWalks : IO Unit := do
+  let (atHold, atFetch) := holdWalks false
+  unless atHold.isNone && atFetch == some [1, 0, 2, 1] do
+    throw <| IO.userError s!"holdWalks: walks that share records 0 and 2 leave the cycle to d's fetch, which names [1, 0, 2, 1]: hold {atHold}, fetch {atFetch}"
+  let (atHold, _) := holdWalks true
+  unless atHold == some [1, 2, 1] do
+    throw <| IO.userError s!"holdWalks disjoint: the hold's check names [1, 2, 1]: {atHold}"
+  let atCloser := holdCloser true
+  unless atCloser.isNone do
+    throw <| IO.userError s!"holdCloser: a closer on the walk to the link closes no simple cycle: {atCloser}"
+  let atCloser := holdCloser false
+  unless atCloser.isSome do
+    throw <| IO.userError "holdCloser: a closer off the walk to the link closes a simple cycle through it"
+  IO.println "API checks: a hold's check names a cycle only where its walks share no record passed"
+  IO.println s!"API checks: a hold's check closes only at a closer off its walk to the link passed: {atCloser}"
+
 /-- A hold sequence's two instances after the same steps: the pure table and the runtime cells. -/
 structure Both where
   name : String
@@ -5285,15 +5409,17 @@ sweep so that the long search overlaps the sweep instead of following it.
 def fullOnly : List String :=
   ["siblingJoin", "jobEndedLag", "reNoRoot2", "retryAlias", "retryAliasAfterFailure", "failedSource", "shape5",
     "splitJoinCut", "doubleFinish", "mutualBesideJoin", "holdMark", "holdRevive", "holdRelive", "holdKey",
-    "crossKeyLease", "holdOtherRevive", "holdReadMark", "holdDrainMark", "holdMarkKey0", "keptLinkHold2"]
+    "crossKeyLease", "holdOtherRevive", "holdReadMark", "holdDrainMark", "holdMarkKey0", "keptLinkHold2", "holdOwnEdge",
+    "holdOwnEdgeKey0", "holdOwnEdgeKey2", "holdOwnEdgeInner", "holdOwnEdgeDetached", "holdOwnEdgeCreated",
+    "holdOwnEdgeRevive"]
 
 /--
 Fixed systems that no tier searches: they run alone, named by `STORE_ONCE_MODEL_SYSTEMS`. No shard holds
 `reentry` beside its sweep, since it needs more than 64 GiB: it has more than 674,783,232 states, and
 `reNoRoot2` takes 210 bytes per state. `tworepeat` is here for its schedule in `replayCases`; its search was
-never measured.
+never measured. `holdOwnEdgeKey2Full` is here for its schedule too: its search outgrows the hold tier.
 -/
-def namedOnly : List String := ["reentry", "tworepeat"]
+def namedOnly : List String := ["reentry", "tworepeat", "holdOwnEdgeKey2Full"]
 
 def fullOnlyHere (shardI shardN : Nat) (name : String) : Bool :=
   (fullOnly.findIdx? (· == name)).any fun i => i % shardN + 1 == shardI
@@ -5517,6 +5643,8 @@ structure ReplayCase where
   passes : Bool := true
   failures : List ReplayFailure := []
   schedule : List (Nat × Nat × PC)
+  /-- A record whose continuation's request the schedule ends with a cycle error (`contError` 2). -/
+  cycleAt : Option Nat := none
 
 /--
 `count-pending`'s and `edge-kept`'s schedules are those controls' first counterexamples on `reentry`. The
@@ -5529,7 +5657,13 @@ key 1 is on a live cycle: the failed first creation's continuation has joined ke
 has recorded its edge to key 1 without the lock but not yet checked it. The `keptLinkHold2` schedule
 holds through the gate H's hold of C and X's hold of H, before C's join marks them, so X holds H with no
 share; H ends, key 0's refused settle ends the life and keeps H's link, X's entry revives key 0, and the
-schedule ends with V's refused admission, whose locked hold must search for H's kept link alone.
+schedule ends with V's refused admission, whose locked hold must search for H's kept link alone. The
+`holdOwnEdgeKey2Full` schedule takes G's locked hold while the root join of key 1 counts and D's fetch of
+key 0 waits for its check: the only simple cycle through that join, `[1, 0, 2, 1]`, passes D's edge and no
+step that the hold made count, so the hold reports nothing, and D's check that follows names it. The
+`holdOwnEdgeKey2` schedule takes the same hold in the hold tier's form, where key 0's continuation made key
+2, so key 2's creation's join of key 1 has key 0 on its stack: the walk through the hold's step `(2, 0)`
+closes at key 0, which it has passed already, and only D's check names the simple cycle.
 -/
 def replayCases : List ReplayCase := [
   {system := "joinerEnds", passes := false,
@@ -5595,17 +5729,33 @@ def replayCases : List ReplayCase := [
      (3, 0, .joinCons), (3, 0, .joinScan), (6, 0, .edge), (6, 0, .counter), (1, 1, .creating), (3, 0, .promise),
      (0, 2, .read), (0, 2, .done), (0, 4, .read), (0, 5, .read), (1, 1, .creating), (1, 17, .read), (1, 18, .read),
      (6, 0, .check), (0, 6, .read), (0, 8, .read), (1, 2, .read), (1, 2, .done), (2, 15, .read), (2, 16, .read),
-     (3, 11, .read), (3, 12, .read)]}]
+     (3, 11, .read), (3, 12, .read)]},
+  {system := "holdOwnEdgeKey2Full", cycleAt := some 1,
+   schedule := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read), (2, 0, .miss),
+     (2, 0, .drain), (2, 0, .joinScan), (3, 0, .read), (3, 0, .miss), (0, 1, .creating), (0, 1, .creating),
+     (0, 1, .creating), (5, 0, .read), (5, 0, .miss), (5, 0, .drain), (5, 0, .joinCons), (5, 0, .joinScan),
+     (1, 1, .creating), (1, 1, .creating), (2, 0, .promise), (1, 1, .creating), (8, 0, .read), (8, 0, .edge),
+     (8, 0, .counter), (10, 0, .read), (10, 0, .edge), (10, 0, .counter), (10, 0, .check), (2, 1, .creating),
+     (2, 1, .creating), (5, 0, .promise), (0, 2, .read), (0, 2, .done), (2, 1, .creating), (1, 11, .read),
+     (1, 12, .read), (1, 14, .read), (8, 0, .check)]},
+  {system := "holdOwnEdgeKey2", cycleAt := some 1,
+   schedule := [(0, 0, .read), (0, 0, .miss), (1, 0, .read), (1, 0, .miss), (2, 0, .read), (0, 1, .creating),
+     (0, 1, .creating), (0, 1, .creating), (4, 0, .read), (4, 0, .miss), (2, 0, .miss), (2, 0, .drain),
+     (2, 0, .joinScan), (4, 0, .edge), (4, 0, .counter), (4, 0, .check), (1, 1, .creating), (7, 0, .read),
+     (9, 0, .read), (9, 0, .miss), (9, 0, .drain), (9, 0, .joinCons), (9, 0, .joinScan), (7, 0, .edge),
+     (7, 0, .counter), (1, 1, .creating), (9, 0, .promise), (1, 1, .creating), (2, 1, .creating), (2, 1, .creating),
+     (2, 0, .promise), (2, 0, .endJoin), (2, 1, .creating), (0, 2, .read), (0, 2, .done), (1, 11, .read),
+     (1, 12, .read), (1, 14, .read), (7, 0, .check)]}]
 
 /-- `taken` counts the steps taken before the violation, or before the step that was not enabled. -/
 inductive ReplayEnd where
-  | passed
+  | passed (final : State)
   | stopped (violation : Violation) (taken : Nat)
   | diverged (taken : Nat) (step : Step)
 
 def ReplayEnd.describe (e : ReplayEnd) (total : Nat) : String :=
   match e with
-  | .passed => s!"passed {total} steps"
+  | .passed _ => s!"passed {total} steps"
   | .stopped v taken => s!"stopped at a violation after {taken} of {total} steps: property {v.property}: {v.message}"
   | .diverged taken step => s!"diverged at step {taken + 1}: {reprStr step} is not enabled"
 
@@ -5622,7 +5772,7 @@ def replaySchedule (sys : System) (impl : Impl) (schedule : List Step) : IO Repl
       taken := taken + 1
   match ← checkState sys impl false false s s.memoKey {} none with
   | .error (violation, _) => return .stopped violation taken
-  | .ok _ => return .passed
+  | .ok _ => return .passed s
 
 /--
 Replays each schedule under `repaired` and under each of its controls, prints each outcome and the counts,
@@ -5644,7 +5794,11 @@ def runReplays : IO (List String) := do
         let ended ← replaySchedule sys repaired schedule
         IO.println s!"replay {label} under {repaired.name}: {ended.describe schedule.length}"
         match ended with
-        | .passed => passed := passed + 1
+        | .passed final =>
+          if c.cycleAt.all fun r => final.records[r]?.any (·.contError == 2) then passed := passed + 1
+          else
+            IO.println s!"replay {label}: record {c.cycleAt}'s continuation did not end with a cycle error"
+            mismatches := mismatches.push s!"{label} under {repaired.name}"
         | _ => mismatches := mismatches.push s!"{label} under {repaired.name}"
       for f in c.failures do
         let control := s!"{label} under control {f.control}"
@@ -5686,6 +5840,7 @@ def main : IO Unit := do
   checkJoinEdge
   checkOldestJoin
   checkHeldOwnKey
+  checkHoldWalks
   checkSnapshotLinks
   checkKeptLinks
   checkHeldKeys

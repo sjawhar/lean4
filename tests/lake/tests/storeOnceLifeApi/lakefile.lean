@@ -28,6 +28,8 @@ so their holds never find the record's work ended) and on routes that the store'
   another fetch's edge whose own check has not run, to that check.
 * `holdThroughPending`: a hold's check counts another fetch's pending edge, so it reports a cycle
   through its own link and that edge, and leaves the edge's mark alone.
+* `holdOwnEdge`: a hold of a task that has ended while its record's job, whose token it is, still runs
+  leaves a cycle through that task's edge, which the job keeps counting, to the fetch that closes it.
 * `entrantOnlyRecord`: a search does not visit a record whose only share is an entrant's that waits
   for its settle.
 * `manyKeys`: reserves past a rehash of the table's key cells and past its first chunk of record
@@ -441,6 +443,46 @@ def holdThroughPending (tally : IO.Ref (Nat × Nat)) : IO Unit := do
   expect tally label "the hold's check leaves A's edge pending and unflagged" ((← mark.get) == 1)
 
 /--
+D, a task of A, hits K and ends while A's job, whose token is D, still runs, so D's edge into K counts
+through that job. T, a task of K, joins R, and R's creation conses an edge into A whose own check has not
+run: the cycle `R → A → K → R` passes D's edge and that edge. G, a task of A, then holds D while T's join
+counts; G's check meets that cycle, which passes none of G's links, and R's own fetch of A reports it.
+-/
+def holdOwnEdge (tally : IO.Ref (Nat × Nat)) : IO Unit := do
+  let label := "holdOwnEdge"
+  let res ← StoreReservations.new
+  let wA ← reserve res keyA
+  let wK ← reserve res keyK
+  let wR ← reserve res keyR
+  let (resD, tokD, _) ← (withWork res wA).withToken [] (enter := true)
+  let atD ← hit res resD wA keyK
+  resD.finishWork
+  let done : IO.Promise (JobResult Unit) ← IO.Promise.new
+  let task := done.result?.map (·.getD (Job.pure ()).task.get)
+  let job : Job Unit := {Job.ofTask task with token? := tokD}
+  wA.job?.set (some job.toOpaque)
+  -- `bPublished` with no `bDone`: the job's finish map has not run, so A's life outlasts its last share.
+  wA.state.modify (· ||| 4)
+  completeCreation res wA keyA
+  let dEnded ← match resD.scope with
+    | .task cell => cell.done.get
+    | _ => pure false
+  expect tally label "D has ended, and A's running job keeps A's work on"
+    (atD.isNone && dEnded && !(← workEnded res wA))
+  let (resT, _, _) ← (withWork res wK).withToken [] (enter := true)
+  let j ← join resT keyR [keyR, keyK]
+  expect tally label "T's join of R is accepted" (j matches .ok _)
+  wR.addEdge (.key keyA .creation (← IO.mkRef (1 : UInt8)))
+  let (_, _, atG) ← (withWork res wA).withToken tokD.toList (enter := true)
+  IO.println s!"     {label}: G's cycle {atG}"
+  expect tally label "G's hold is accepted: the cycle through D's edge, which A's job keeps, passes none of its links"
+    atG.isNone
+  let atR ← hit res (withWork res wR) wR keyA
+  IO.println s!"     {label}: R's cycle {atR}"
+  expect tally label "R's own fetch of A reports the cycle" atR.isSome
+  done.resolve (Job.pure ()).task.get
+
+/--
 X's creation hits R. U, a task of R, hits Y's stored job; H, a task of G, holds U; U ends, so U's edge into Y counts
 through H. A root join of Z keeps the gate closed. While the table's lock is held, R's creation gives up its last
 share, whose settle then waits for the lock, and an entrant takes a share from none and waits for its settle too. In
@@ -508,7 +550,7 @@ script lifeApi do
   let tally ← IO.mkRef (0, 0)
   for run in [presentWork, holdWhileWorkRuns, keptThenMoved, cycleBeforeEntry, cycleAfterMove,
       stackSameLife, stackLaterLife, wrongInputs, snapshotThroughBind, keptLinkHold, olderAttempt,
-      admittedHoldEpoch, holdForeignCycle, holdThroughPending, entrantOnlyRecord, manyKeys] do
+      admittedHoldEpoch, holdForeignCycle, holdThroughPending, holdOwnEdge, entrantOnlyRecord, manyKeys] do
     run tally
   let (passed, failed) ← tally.get
   IO.println s!"store life API: {passed + failed} checks, {failed} failed"

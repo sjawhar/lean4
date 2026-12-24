@@ -591,16 +591,10 @@ public def token (self : StoreReservations) (id : Nat) : BaseIO (Option Reservat
     record := c.record, live := ← c.live self.registry, inputs := c.inputs.map (·.id),
     inner := ← c.innerIds}
 
-/--
-A reader for the table's cycle search; its callers hold the mutex. It omits edges that ended, and for a
-fetch check, which passes the mark of the edge it checks, other fetches' pending edges.
--/
-public def readEdges (self : StoreReservations) (s : StoreReservationState)
-    (id : ReservationTable.RecId) (fetchCheck : Option (IO.Ref UInt8) := none) :
-    BaseIO (List (ReservationTable.Target StoreKey StoreSnap × Option Nat)) := do
-  let some work ← s.inLife? id | return []
+/-- `StoreScope.live`'s `own` for `work`, which reads its job's `tokenClosure` at the first call only. -/
+def ownReader (self : StoreReservations) (work : StoreWork) : BaseIO (BaseIO (Std.HashSet Nat)) := do
   let ownRef ← IO.mkRef (none : Option (Std.HashSet Nat))
-  let own : BaseIO (Std.HashSet Nat) := do
+  return do
     if let some ids := (← ownRef.get) then return ids
     let ids ← match (← work.job?.get) with
       | some job => do
@@ -609,6 +603,16 @@ public def readEdges (self : StoreReservations) (s : StoreReservationState)
       | none => pure {}
     ownRef.set (some ids)
     return ids
+
+/--
+A reader for the table's cycle search; its callers hold the mutex. It omits edges that ended, and for a
+fetch check, which passes the mark of the edge it checks, other fetches' pending edges.
+-/
+public def readEdges (self : StoreReservations) (s : StoreReservationState)
+    (id : ReservationTable.RecId) (fetchCheck : Option (IO.Ref UInt8) := none) :
+    BaseIO (List (ReservationTable.Target StoreKey StoreSnap × Option Nat)) := do
+  let some work ← s.inLife? id | return []
+  let own ← self.ownReader work
   (← work.edges.get).filterMapM fun edge => do
     -- The flag makes the owner run the edge's own check, after this one, so that check sees what this
     -- one adds. The update is atomic because the owner settles the mark without the lock.
@@ -925,6 +929,17 @@ def takeHolds (self : StoreReservations) (work : StoreWork) (holder : TaskCell)
     joins := (← c.joins.get) ++ joins
   -- While a join counts, a revived cell's edges can close a cycle through it, joins below or not.
   let dead ← if (← self.liveJoins.get) != 0 then self.deadLoop true {} {} #[] held else pure #[]
+  let records := (dead.foldl (init := (#[], ({} : Std.HashSet Nat))) fun (out, seen) c =>
+    if seen.contains c.record then (out, seen) else (out.push c.record, seen.insert c.record)).1
+  -- Before the holders are listed, so that a dead task's edges count here only through its record's work.
+  let s ← get
+  let mut liveEdges : List Nat := []
+  for r in records do
+    let some w ← s.inLife? r | continue
+    let own ← self.ownReader w
+    for c in dead do
+      if c.record != r then continue
+      if ← (StoreScope.task c).live w own self.registry then liveEdges := c.id :: liveEdges
   let changed : Std.HashSet Nat :=
     if revived.isEmpty && dead.isEmpty then {} else (revived ++ dead).foldl (·.insert ·.id) {}
   -- The holds make the held tasks count from the key of every cell above the holder too.
@@ -944,12 +959,12 @@ def takeHolds (self : StoreReservations) (work : StoreWork) (holder : TaskCell)
   unless marked.isEmpty do self.markLoop [holder]
   return (check, {
     tokens := held.map (·.id) ++ dead.toList.map (·.id)
-    records := (dead.foldl (init := (#[], ({} : Std.HashSet Nat))) fun (out, seen) c =>
-      if seen.contains c.record then (out, seen) else (out.push c.record, seen.insert c.record)).1.toList
+    records := records.toList
     holds := !held.isEmpty
     joins
     links := held.map fun c => (holder.id, c.id)
-    revived := dead.toList.map (·.id)}, holdLife?)
+    revived := dead.toList.map (·.id)
+    liveEdges}, holdLife?)
 
 /--
 Takes the holds of `holder` on `held` through the gate, then runs `publish`, all while admitted, and
