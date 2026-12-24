@@ -21,6 +21,10 @@
 # - the archiver (`Lake.addArchiverTrace`): Tn's static library with an archiver outside the toolchain (`LEAN_AR`), a
 #   script that runs this machine's `ar`, so that its `--version` text is `ar`'s whatever its bytes. Only the script
 #   replaced: the library is archived again;
+# - `leanir` (`Lake.leanirTrace`): Tl.P's code generation is postponed (`compiler.postponeCompile`), so `leanir` writes
+#   its IR and C file; the twin Tw.Q's is not. Only `bin/leanir` replaced (the same program with bytes after it): Tl.P's
+#   code is generated again, and Tw.Q replays by its trace. Only a part of the `LeanIR` modules changed
+#   (`lib/lean/LeanIR.olean`, which no compile here imports): the same.
 # A build with nothing changed builds nothing (the control).
 source ../common.sh
 
@@ -199,3 +203,32 @@ test_exp ! -s "$LOGS/ar.log"
 archiver two
 sbuild archiver
 test_exp -s "$LOGS/ar.log"
+
+# leanir: the library Tl postpones its code generation, the twin library Tw does not
+cd "$TEST_DIR"
+mkdir -p work/lws/Tl work/lws/Tw
+printf 'name = "tl"\n\n[[lean_lib]]\nname = "Tl"\nglobs = ["Tl.+"]\n' > work/lws/lakefile.toml
+printf 'leanOptions = { compiler.postponeCompile = true }\n\n[[lean_lib]]\nname = "Tw"\nglobs = ["Tw.+"]\n' \
+  >> work/lws/lakefile.toml
+printf 'module\n\npublic def Tl.p : Nat := 1\n' > work/lws/Tl/P.lean
+printf 'module\n\npublic def Tw.q : Nat := 2\n' > work/lws/Tw/Q.lean
+cd work/lws
+# lbuild NAME: builds the C files of Tl.P and Tw.Q with the copy's Lake, its output in NAME.out
+lbuild() { env -u LEAN_CC "$TC/bin/lake" build -v Tl.P:c Tw.Q:c > "$1.out" 2>&1; cat "$1.out"; }
+lbuild leanir1
+match_pat 'Built Tl\.P:irArts' leanir1.out
+test_exp -f .lake/build/ir/Tl/P.c
+lbuild leanir2
+no_match_pat 'Built T' leanir2.out
+cp "$TC/bin/leanir" "$LOGS/leanir"
+printf 'bytes after the program' >> "$LOGS/leanir"
+python3 "$SETFILE" --exec "$TC" bin/leanir "@$LOGS/leanir"
+lbuild leanirexe
+match_pat 'Built Tl\.P:irArts' leanirexe.out
+no_match_pat 'Built Tw\.Q|Kept Tw\.Q' leanirexe.out
+cp "$TC/lib/lean/LeanIR.olean" "$LOGS/LeanIR.olean"
+printf 'bytes after the data' >> "$LOGS/LeanIR.olean"
+python3 "$SETFILE" "$TC" lib/lean/LeanIR.olean "@$LOGS/LeanIR.olean"
+lbuild leanirpart
+match_pat 'Built Tl\.P:irArts' leanirpart.out
+no_match_pat 'Built Tw\.Q|Kept Tw\.Q' leanirpart.out
