@@ -781,12 +781,14 @@ def wrapAsync {α : Type} (act : α → CoreM β) (cancelTk? : Option IO.CancelT
   let ctx ← read
   let ctx := { ctx with cancelTk? }
   let heartbeats := (← IO.getNumHeartbeats) - ctx.initHeartbeats
-  return fun a => withCurrHeartbeats (do
+  -- the forked action's reads are its spawner's command's (`usageCommand`)
+  let cmd ← usageCommand
+  return fun a => withUsageCommand cmd <| (withCurrHeartbeats (do
       -- include heartbeats since start of elaboration in new thread as well such that forking off
       -- an action doesn't suddenly allow it to succeed from a lower heartbeat count
       IO.addHeartbeats heartbeats
       act a : CoreM _)
-    |>.run' ctx st
+    |>.run' ctx st)
 
 /-- Option for capturing output to stderr during elaboration. -/
 register_builtin_option stderrAsMessages : Bool := {

@@ -1,10 +1,11 @@
-import Lean.Util.ModuleUsage.Trace
+import Lean.Util.ModuleUsage.Contrib
 /-! Per-command attribution in the `.qtrace` record (task 1.2 of the question-traces plan): `lean --qtrace` on a
 module whose commands each read a different name of an imported module lists each name's questions under the command
 that read it, including a theorem whose proof elaborates asynchronously (`Elab.async`, on for a compile) and the read
 that a linter registered by the imported module makes in each command's asynchronous linter task, and no question
 without a command. A local declaration's docstring read by one command, replaced by a later command
-(`addDocStringCore`) and read again shows two different local answers, under the two reading commands. -/
+(`addDocStringCore`) and read again shows two different local answers, under the two reading commands. The imported
+module's own compile writes its `.qcontrib` (one `plain` view holding its constants) and its `.qtimes`. -/
 open Lean ModuleUsage
 
 def libSrc : String := "import Lean
@@ -44,7 +45,13 @@ def ofInterest (q : Question) : Bool :=
 
 #eval show IO Unit from IO.FS.withTempDir fun dir => do
   IO.FS.writeFile (dir / "A.lean") libSrc
-  compile dir "A" #[]
+  compile dir "A" #["--qcontrib=A.qcontrib", "--qtimes=A.qtimes"]
+  -- the contribution record of `A`, a non-module file: one view, `plain`, holding A's constants
+  let c ← IO.ofExcept <| Contrib.decode? (← IO.FS.readBinFile (dir / "A.qcontrib"))
+  IO.println s!"A.qcontrib: views {c.moduleDigest.map (·.1.label)}, complete {c.complete}, \
+    A.four in plain: {(c.item? .plain false { kind := .const, names := #[`A.four], field := .semantic }).isSome}"
+  let times := (← IO.FS.readFile (dir / "A.qtimes")).splitOn "\n" |>.filter (!·.isEmpty)
+  IO.println s!"A.qtimes: a line per command: {decide (times.length ≥ 6)}"
   IO.FS.writeFile (dir / "B.lean") mainSrc
   compile dir "B" #["--qtrace=B.qtrace", s!"--qtrace-identity={String.mk (List.replicate 64 '0')}"]
   let t ← IO.ofExcept <| Trace.decode? (← IO.FS.readBinFile (dir / "B.qtrace"))
