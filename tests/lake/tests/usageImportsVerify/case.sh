@@ -198,6 +198,59 @@ EOF
   echo "\$ lake usage-imports verify --manifest manifest.json --report report.json --out verify.json T"
   $LAKE usage-imports verify --manifest manifest.json --report report.json --out verify.json T || true
 }
+# soBody: the Lean statements of a run_cmd that set `acc` to a digest of each shared library under .lake/build/lib
+soBody() {
+  printf '%s\n' "  let mut acc : Array String := #[]
+  for e in (← System.FilePath.readDir (System.FilePath.mk \"$PWD/.lake/build/lib\")).qsort (fun a b => a.fileName < b.fileName) do
+    if e.path.extension == some \"so\" then
+      let b ← IO.FS.readBinFile e.path
+      acc := acc.push s!\"{e.fileName}:{b.size}:{b.foldl (fun (h : Nat) x => (h * 31 + x.toNat) % 1000000007) 7}\""
+}
+# soLibs: lib T has `precompileModules`, its root T imports T.Edit and T.Y (T.Y imports T.Base); lib V is not
+# precompiled. Lake puts T's whole shared library in the trace of each module that imports a module of T
+# (`Module.fetchImportLibs`), so it compiles such a module again whenever an edit of a module of T relinks it, whether
+# or not the module imports the edited one
+soLibs() {
+  base
+  printf 'import T.Base\ndef yVal : Nat := base\n' > T/Y.lean
+  printf 'import T.Edit\nimport T.Y\n' > T.lean
+  mkdir -p V
+  printf 'name = "p"\ndefaultTargets = ["T", "V"]\n[[lean_lib]]\nname = "T"\nprecompileModules = true\n' > lakefile.toml
+  printf '[[lean_lib]]\nname = "V"\nglobs = ["V.+"]\n' >> lakefile.toml
+}
+# soCase MODE: soLibs, and V.Z imports T.Y alone (outside T.Edit's cone) and logs from a run_cmd, as MODE says: `log`
+# a digest of each shared library (soBody), `src` the import lines of T/Edit.lean, `warn` the digest as a warning, or
+# `noise` the number of its compiles under `verify` (its count in ../$NAME.Z.count), which is not the same from one
+# compile to the next. T.Edit drops T.Spare. Runs verify into verify.json and leaves the exit to the case
+soCase() {
+  soLibs
+  local body lg=logInfo
+  case $1 in
+    src) body="  let s ← IO.FS.readFile (System.FilePath.mk \"$PWD/T/Edit.lean\")
+  let msg := s!\"Edit imports {(s.splitOn \"\\n\").filter (·.startsWith \"import\")}\"" ;;
+    noise) body="  let f := System.FilePath.mk \"$PWD/../$NAME.Z.count\"
+  let mut n := 0
+  if (← IO.getEnv \"LAKE_USAGE_CUTOFF\") == some \"false\" then
+    if ← f.pathExists then
+      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+    IO.FS.writeFile f (toString (n + 1))
+  let msg := s!\"compile {n + 1}\"" ;;
+    *) body="$(soBody)
+  let msg := s!\"so {acc}\"" ;;
+  esac
+  [ "$1" = warn ] && lg=logWarning
+  printf 'import Lean\nimport T.Y\nopen Lean Elab Command in\nrun_cmd do\n%s\n  %s msg\ndef zVal : Nat := 1\n' \
+    "$body" "$lg" > V/Z.lean
+  test_run build T V
+  MODS="T T.Base T.Edit T.Spare T.Y V.Z"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.Edit $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  test_status 1 usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json
+  rm -f ../$NAME.Z.count
+  echo "\$ lake usage-imports verify --manifest manifest.json --report report.json --out verify.json T V"
+  $LAKE usage-imports verify --manifest manifest.json --report report.json --out verify.json T V || true
+}
 
 # graph FILE MOD:IMPORT,IMPORT... ...: FILE is a `lean-closure-graph/2` graph (the CI inventory's form) of the modules
 # given, each with its direct imports
@@ -1009,7 +1062,7 @@ EOF
   rexpect verify.json 'determinism.differ.0.when=baseline' 'determinism.differ.0.outputs.0=log' \
     'rounds.0.excepted.0.name.1=Mx' 'rounds.0.excepted.0.outputs.0=log' 'rounds.0.excepted.0.outputs.1=null' \
     'errors.0.reason~the build without the proposals does not repeat after the rounds'
-  test_cmd grep -F 'round 1: the outputs of T.' verify.json
+  rexpect verify.json 'rounds.0.dropped.0.1=Edit' 'rounds.0.dropped.1=null'
   test_status 2 usage-imports apply --verification verify.json
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
@@ -1239,6 +1292,11 @@ round-repeat-queued)
   rm -f ../$NAME.M.count ../$NAME.split.count
   test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
     --log ../$NAME.vlog T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=verified' 'T.Other remove=invalid' \
+    'T.Third remove=verified'
+  rowReason verify.json T.Other 'round 2' 'T.M' 'between two builds of the same sources'
+  rexpect verify.json 'errors.0=null' 'rounds.1.tried.0.1=Edit' 'rounds.1.invalid.0.1=Other' 'rounds.1.invalid.1=null' \
+    'rounds.2.tried.0.1=Edit' 'determinism.differ.0.when=round 2' 'determinism.differ.0.name.1=M'
   # Each round's brief record is in the log as soon as the round ends: round 2's names T.M and what it made invalid
   # (the record's keys in their order)
   test_cmd grep -F 'round 2 record: ' ../$NAME.vlog
@@ -1247,11 +1305,6 @@ round-repeat-queued)
     '^usage-imports verify: round 2 record: .*"nondeterministic":1,"nondeterministicFirst":\[\{"name":\["T","M"\]' \
     ../$NAME.vlog
   test_cmd grep -E '^usage-imports verify: round 1 record: .*"split":true' ../$NAME.vlog
-  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=verified' 'T.Other remove=invalid' \
-    'T.Third remove=verified'
-  rowReason verify.json T.Other 'round 2' 'T.M' 'between two builds of the same sources'
-  rexpect verify.json 'errors.0=null' 'rounds.1.tried.0.1=Edit' 'rounds.1.invalid.0.1=Other' 'rounds.1.invalid.1=null' \
-    'rounds.2.tried.0.1=Edit' 'determinism.differ.0.when=round 2' 'determinism.differ.0.name.1=M'
   test_status 0 usage-imports apply --verification verify.json
   test_cmd_fails grep -F 'T.Spare' T/Edit.lean
   test_cmd_fails grep -F 'T.Spare' T/Third.lean
@@ -1299,16 +1352,17 @@ EOF
   test_cmd grep -Fx 'import T.Spare2' T/Edit.lean
   ;;
 
-# Case 122, a module outside the round's cone whose message log alone differs from the baseline: T.Noisy imports T.Base
-# alone, and round 1's first build leaves it with another log (as Lake does when it compiles a module outside the cone
-# again, and its log is not the same from one compile to the next). No edit of the round reaches it, and no module
-# reads its messages: the round excepts its log, and both proposals verify; the restored build's difference of it is
-# in no cone, so `apply` writes both
+# Case 122, a module outside the round's cone whose message log alone differs from the baseline, and not from one
+# compile to the next: T.Noisy imports T.Base alone, and the lakefile's target `tamper` empties its log in round 1's
+# builds. The round compiles T.Noisy again on its own sources, and that compile's log differs from the round's: a
+# difference between two builds of the same sources, recorded with its module, which the round excepts; both proposals
+# verify, and `apply`, whose cones do not hold T.Noisy, writes both
 log-outside)
   tamperCase Base log
   test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified' 'T.Other remove=verified'
   rexpect verify.json 'errors.0=null' 'rounds.0.excepted.0.name.1=Noisy' 'rounds.0.excepted.0.outputs.0=log' \
-    'rounds.0.split=false' 'rounds.1=null'
+    'rounds.0.split=false' 'rounds.1=null' 'determinism.differ.0.when=round 1' \
+    'determinism.differ.0.name.1=Noisy' 'determinism.differ.0.modules.0.1=Noisy'
   test_status 0 usage-imports apply --verification verify.json
   test_cmd_fails grep -F 'T.Spare' T/Edit.lean
   test_cmd_fails grep -F 'T.Spare' T/Other.lean
@@ -1330,6 +1384,99 @@ olean-outside)
   tamperCase Base olean
   rexpect verify.json 'rounds.0.excepted.0=null' 'rounds.0.differ.0.name.1=Noisy' 'rounds.0.differ.0.outputs.0=olean' \
     'rounds.0.differ.0.blamed.0=null' 'rounds.0.split=true'
+  ;;
+
+# Case 125, an edit that changes the log of a module outside its import cone: soCase `log`. T.Edit's drop relinks T's
+# shared library, so Lake compiles V.Z again in round 1, and V.Z's log (the library's digest) changes with the edit.
+# Compiled again on the round's sources, V.Z gives the same log: the difference is the edit's, not noise. It is not
+# excepted; no candidate's cone holds V.Z, so the group of one is dropped, and `apply` writes nothing
+so-log)
+  soCase log
+  test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped'
+  rexpect verify.json 'errors.0=null' 'rounds.0.excepted.0=null' 'rounds.0.differ.0.name.1=Z' \
+    'rounds.0.differ.0.outputs.0=log' 'rounds.0.dropped.0.1=Edit' 'determinism.differ.0=null'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+# Case 126, as case 125 with V.Z's log the import lines of T/Edit.lean, read as it compiles
+so-src)
+  soCase src
+  test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped'
+  rexpect verify.json 'rounds.0.excepted.0=null' 'rounds.0.differ.0.name.1=Z' 'rounds.0.dropped.0.1=Edit'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+# Case 127, as case 125 with the digest logged as a warning
+so-warn)
+  soCase warn
+  test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped'
+  rexpect verify.json 'rounds.0.excepted.0=null' 'rounds.0.differ.0.name.1=Z' 'rounds.0.dropped.0.1=Edit'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+# Case 128, the noise the exception is for (hfpkm's Linux.Model.Draft.ExecReceipt85): soCase `noise`. V.Z, compiled
+# again in round 1 for the relinked library, logs its count of compiles. Compiled again on the round's sources, its log
+# differs from the round's: a difference between two builds of the same sources, recorded with its module (`when`
+# `round 1`), which the round excepts. T.Edit verifies; the restored build's log of V.Z, already seen to differ, is
+# excepted; `apply`, whose cone does not hold V.Z, writes T.Edit
+so-noise)
+  soCase noise
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified'
+  rexpect verify.json 'errors.0=null' 'rounds.0.excepted.0.name.1=Z' 'rounds.0.excepted.0.outputs.0=log' \
+    'determinism.differ.0.when=round 1' 'determinism.differ.0.name.1=Z' 'determinism.differ.0.outputs.0=log' \
+    'determinism.differ.0.modules.0.1=Z' 'determinism.differ.1=null'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd_fails grep -F 'T.Spare' T/Edit.lean
+  ;;
+
+# Case 129, an output seen to differ before, which an edit outside its module's import cone then changes: soLibs; V.W
+# imports T.Y and V.Q, and its proposal drops V.Q, so every build compiles it. Its `.olean` holds its count of compiles
+# under `verify` in the baseline's two builds (so they differ, V.W's proposal is `invalid`, and its `.olean` is seen to
+# differ), and a digest of T's shared library afterwards. T.Edit's drop relinks the library: V.W's `.olean` differs from
+# the baseline in round 1, and compiled again on the round's sources it is the same: the edit's difference, which the
+# exception of outputs seen to differ does not cover. No candidate's cone holds V.W, so T.Edit is dropped
+seen-olean)
+  soLibs
+  printf 'def q : Nat := 5\n' > V/Q.lean
+  cat > V/W.lean <<EOF
+import Lean
+import T.Y
+import V.Q
+open Lean Elab Command in
+run_cmd do
+  let f := System.FilePath.mk "$PWD/../$NAME.W.count"
+  let mut n := 0
+  if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+    if ← f.pathExists then
+      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+    n := n + 1
+    IO.FS.writeFile f (toString n)
+$(soBody)
+  let v := if n == 1 || n == 2 then toString n else toString acc
+  elabCommand (← \`(def \$(mkIdent \`wVal) : String := \$(quote v)))
+EOF
+  test_run build T V
+  MODS="T T.Base T.Edit T.Spare T.Y V.Q V.W"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.Edit,V.W $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  $LAKE usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json --report-only || true
+  "$PY" - <<'EOF'
+import json
+r = json.load(open('report.json'))
+want = {('T', 'Edit'): [['T', 'Spare']], ('V', 'W'): [['V', 'Q']]}
+for x in r['modules']:
+    x['remove'] = want.get(tuple(x['name']), [])
+    x['replace'] = None
+r['status'] = 'findings'
+json.dump(r, open('report.json', 'w'), indent=1)
+EOF
+  rm -f ../$NAME.W.count
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T V
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=dropped' 'V.W remove=invalid'
+  rexpect verify.json 'determinism.differ.0.when=baseline' 'determinism.differ.0.name.1=W' \
+    'rounds.0.excepted.0=null' 'rounds.0.differ.0.name.1=W' 'rounds.0.dropped.0.1=Edit'
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
 # Case 117, `apply`'s cone guard: T.Top imports T.Edit, whose drop of T.Spare verifies; its row's cone is T.Edit and

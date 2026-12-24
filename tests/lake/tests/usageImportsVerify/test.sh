@@ -25,7 +25,7 @@ ALL="$ALL restored-log restored-olean restored-log-subset restored-olean-after-l
 ALL="$ALL restored-trace-malformed restored-log-limit"
 ALL="$ALL excepted-olean restored-subset-instance restored-log-plant scope-hidden lib-binary cut-reach"
 ALL="$ALL round-repeat-verified apply-guard restored-log-cap round-repeat-queued cut-bystander replace-fallback"
-ALL="$ALL log-outside log-inside olean-outside"
+ALL="$ALL log-outside log-inside olean-outside so-log so-src so-warn so-noise seen-olean"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do
