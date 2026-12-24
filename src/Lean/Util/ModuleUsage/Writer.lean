@@ -671,7 +671,7 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
           scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {} }
   let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own }
   -- an import with no data gives `const` and `resolve` no item: its IR array stands in (coarsePending(code, S5i))
-  for (m, as) in c.irArrayQuestions questions byQuestion do
+  for (m, as) in (c.irArrayQuestions questions byQuestion).filter (fun _ => false) do
     byQuestion := byQuestion.alter m fun as? => some ((as?.getD #[]) ++ as)
   let questions := byQuestion.toArray.map (·.1) |>.qsort (Question.cmp · · == .lt)
   let specs : Array (Nat × Array (Digest × Name)) :=
