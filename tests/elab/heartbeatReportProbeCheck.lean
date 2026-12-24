@@ -3,7 +3,7 @@ open Lean
 
 /-!
 The exactness of LINUX-4034's heartbeat probe (`heartbeatReportProbe.lean`): compiled with `LEAN_HEARTBEAT_REPORT=1` and
-`-DElab.async=false` once with usage recording off and once on (`--usage`), every probe's `.hbreport` row is the same
+`-DElab.async=false` once with usage recording off and once on (`--qtrace`), every probe's `.hbreport` row is the same
 both ways, and each twin (`hbprobe.control.<the probe's full name>`, as `hbprobe.control.hbprobe.kind.simp`, and
 `hbprobe.control.base`, the +1 control alone) is exactly 1 heartbeat higher with recording on than off, as the harness's
 `hbcheck` reads them. A twin is not compared with its probe: a later command's fresh names can hash into other shapes
@@ -35,7 +35,8 @@ def twinOf (label : String) : String := s!"hbprobe.control.hbprobe.{label}"
 /-- The `.hbreport` rows of the probe, by command name: used, budget and thrown, with recording `on` or off. -/
 def rows (on : Bool) : IO (Std.HashMap String (Nat × Nat × Nat)) := IO.FS.withTempDir fun dir => do
   let args := #["--root=..", "-DElab.async=false", "-o", (dir / "P.olean").toString] ++
-    (if on then #[s!"--usage={dir / "P.usage"}"] else #[]) ++ #["heartbeatReportProbe.lean"]
+    (if on then #[s!"--qtrace={dir / "P.qtrace"}", s!"--qcontrib={dir / "P.qcontrib"}",
+      s!"--qtrace-identity={String.mk (List.replicate 64 '0')}"] else #[]) ++ #["heartbeatReportProbe.lean"]
   let out ← IO.Process.output { cmd := "lean", args, env := #[("LEAN_HEARTBEAT_REPORT", some "1")] }
   unless out.exitCode == 0 do throw <| IO.userError s!"lean failed ({out.exitCode}):\n{out.stdout}\n{out.stderr}"
   let lines := (← IO.FS.readFile (dir / "P.hbreport")).splitOn "\n" |>.filter (· != "")
