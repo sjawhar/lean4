@@ -18,7 +18,9 @@ One function decides whether a module keeps an earlier compile's outputs: `decid
 entry's compile asked of its inputs gets the same answer now, computed from the current closure's records. Every rule
 that cannot vouch for a keep compiles, with its reason; no rule infers anything from a row missing in a trace.
 
-`decidePure` is its last step on answers already computed, for callers that hold them (the replay).
+`decidePure` is its last step on answers already computed. `DecideFiles` says where the decision reads the files it
+checks beside the records: `lake build` reads them on disk; the replay reads a captured corpus, which holds no import
+parts and no workspace. The replay also passes `plant`, which `lake build` never does (D16).
 -/
 
 open Lean Lean.ModuleUsage System
@@ -101,6 +103,19 @@ public inductive IoResult where
 /-- The file checks' result for each candidate entry. -/
 public abbrev IoCheck := EntryName → IoResult
 
+/--
+Where a decision reads the files it checks beside the records: the SHA-256 of each part `importArts` names (C5 step 3),
+and each file check of a candidate entry, observed again (step 6): `none` if it holds, else what differs.
+-/
+public structure DecideFiles where
+  partSha256 : Memo → FilePath → IO Sha256
+  check : ReadRoots → ReadCheck → IO (Option String)
+
+/-- The files on disk, each part hashed once per build (`Memo.sha256File`). -/
+public def DecideFiles.disk : DecideFiles where
+  partSha256 m path := m.sha256File path
+  check roots c := c.check roots
+
 /-- The first reason a candidate cannot be kept: a trace flag, then a changed answer, then a changed file. -/
 def candidateFailure (t : Trace) (answer : Question → Answer) (io : IoResult) : Option Reason :=
   if let some (flag, detail) := t.flags[0]? then
@@ -144,7 +159,7 @@ def toolchainRel (m : Name) (ext : String) : String :=
   "/".intercalate ("lib" :: "lean" :: m.components.map (·.toString (escape := false))) ++ "." ++ ext
 
 /-- The toolchain manifest's exact projection, read once per build. -/
-def Memo.toolchainExact (m : Memo) (root : FilePath) : IO (Except String (String → Option String)) := do
+public def Memo.toolchainExact (m : Memo) (root : FilePath) : IO (Except String (String → Option String)) := do
   if let some (r, exact?) := (← m.toolchain.get) then
     if r == root.toString then return .ok exact?
   match ← Toolchain.readManifest root with
@@ -164,7 +179,7 @@ def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
     | .ok b => pure b
     | .error e => refuse {rule := .binding, detail := s!"{path}: {e}"}
   let sha256 := sha256Bytes bytes
-  if let some contrib := (← m.contribs.get)[sha256.hex]? then return {contrib, sha256, path}
+  if let some contrib := (← m.contribs.get).find? sha256.hex then return {contrib, sha256, path}
   match Contrib.version? bytes with
   | some v => unless v == Contrib.version do refuse {rule := .version, detail := s!"{path}: version {v}"}
   | none => refuse {rule := .binding, detail := s!"{path} is not a contribution record"}
@@ -176,7 +191,8 @@ def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
 
 /-- C5 steps 3 and 4 over a closure: each module's record binds the parts the compile loads and is the record its
 producer wrote, and no module read past the seal, recorded incompletely, or opens a sealed internal with `import all`. -/
-public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) : DecideM Unit := do
+public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) (files : DecideFiles := .disk) :
+    DecideM Unit := do
   for cm in c.modules do
     let contrib := cm.loaded.contrib
     match cm.arts? with
@@ -186,7 +202,7 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) : Dec
       unless recorded == cm.loaded.sha256 do
         refuse {rule := .binding, provider? := cm.name, detail := s!"{cm.loaded.path} is not what its producer wrote"}
       for (part, path) in importParts arts do
-        let sha256 ← store.memo.sha256File path
+        let sha256 ← files.partSha256 store.memo path
         unless boundOutput? contrib part == some sha256.hex do
           refuse {rule := .binding, provider? := cm.name, detail := s!"{path} is not the {part} its record binds"}
     | none =>
@@ -273,10 +289,10 @@ def readCandidate (spec : CompileSpec) (store : Store) (identity : Sha256) (name
       | .error e => refuse {rule := .storeUnreadable, detail := s!"file checks of entry {name}: {e}"}
   return {name, entry, trace, checks}
 
-/-- Observes a candidate's file checks again: the first that does not hold, with what differs. -/
-def observe (roots : ReadRoots) (c : Candidate) : IO IoResult := do
+/-- Observes a candidate's file checks again (`files`): the first that does not hold, with what differs. -/
+def observe (files : DecideFiles) (roots : ReadRoots) (c : Candidate) : IO IoResult := do
   for chk in c.checks do
-    match ← (chk.check roots).toBaseIO with
+    match ← (files.check roots chk).toBaseIO with
     | .ok none => pure ()
     | .ok (some what) => return .changed chk.path what
     | .error e => return .changed chk.path s!"cannot be checked: {e}"
@@ -304,9 +320,13 @@ The decision for one candidate compile (C5), in this order, each failure a `comp
 5. the identity's entries (`entries?`, else the store's index): each must read, its trace decode, name this identity
    and carry this runtime, and its file checks read: else `binding`, `store-unreadable` or `version`.
 6. `decidePure`, whose file checks are observed again under `Store.readRoots`.
+
+`files` gives the parts' digests and the file checks' observations (`DecideFiles.disk` for a build). `plant`
+rewrites each candidate's trace after step 5 bound it: an offline fault of `lake usage replay --plant`, never passed by
+`lake build`.
 -/
-public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array EntryName) := none) :
-    IO (Verdict × DecisionRecord) := do
+public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array EntryName) := none)
+    (files : DecideFiles := .disk) (plant : Trace → Trace := id) : IO (Verdict × DecisionRecord) := do
   let identity := compileIdentity spec
   let control ← store.control
   let generation := match control with | .ok c => c.generation | .error _ => 0
@@ -326,7 +346,7 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
     | .ok c => pure c
     | .error e =>
       return ← finish (.compile ((← failure.get).getD {rule := .binding, detail := toString e}))
-  if let .error r ← (checkClosure spec store closure).run then
+  if let .error r ← (checkClosure spec store closure files).run then
     return ← finish (.compile r)
   if spec.runtimeDigest.isNone then
     return ← finish (.compile {rule := .uncacheable "runtime", detail := "a mapping of the runtime was not matched"})
@@ -340,15 +360,19 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
   let mut cands : Array (Option Candidate × Option Reason) := #[]
   for name in names do
     match ← (readCandidate spec store identity name).run with
-    | .ok cand => cands := cands.push (some cand, none)
+    | .ok cand => cands := cands.push (some {cand with trace := plant cand.trace}, none)
     | .error r => cands := cands.push (none, some r)
-  let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo
+  -- the answers of the readable candidates' questions; with none, no question needs an answer (and the closure
+  -- needs no index). `checkClosure` read the manifest for the closure's toolchain modules, so it is readable here
   let t0 ← IO.monoNanosNow
   let mut answers : Std.HashMap Question Answer := {}
-  for (cand?, _) in cands do
-    let some cand := cand? | continue
-    for (q, _) in cand.trace.questions do
-      unless answers.contains q do answers := answers.insert q (← answerer.answer q)
+  if cands.any (·.1.isSome) then
+    let exact? := ((← store.memo.toolchainExact spec.toolchainRoot).toOption).getD fun _ => none
+    let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo exact?
+    for (cand?, _) in cands do
+      let some cand := cand? | continue
+      for (q, _) in cand.trace.questions do
+        unless answers.contains q do answers := answers.insert q (← answerer.answer q)
   let answerNs := (← IO.monoNanosNow) - t0
   -- every question of every candidate is in the table; a lookup that misses holds nothing
   let answer (q : Question) : Answer := answers.getD q (Answer.unanswered "not computed")
@@ -358,7 +382,7 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
   for (cand?, _) in cands do
     let some cand := cand? | continue
     if cand.trace.flags.isEmpty && (firstChanged cand.trace answer).isNone then
-      ios := ios.insert cand.name.hex (← observe roots cand)
+      ios := ios.insert cand.name.hex (← observe files roots cand)
   let io : IoCheck := fun n => ios.getD n.hex (.changed n.hex "not observed")
   let valid := cands.filterMap (·.1) |>.map fun c => (c.name, c.entry, c.trace)
   -- a candidate that could not be read is reported when it is newer than every candidate that was

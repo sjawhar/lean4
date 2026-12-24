@@ -55,27 +55,30 @@ def QKind.keyNames : QKind → Nat
   | .entry | .scope | .modEntries | .moduleOrder => 2
   | .spec | .allConsts | .allResolved | .tables | .inits | .closureLoads | .modules | .toolchainInfo => 0
 
-/-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), or a `modulesUnder` question of
-the closure modules under its prefix (`anyRuntimeIR`, `list`); every other kind asks `none`. -/
+/-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), a `modulesUnder` question of
+the closure modules under its prefix (`anyRuntimeIR`, `list`), or a `modules` question of the closure (`none`: every
+module; `importAll`: the modules whose effective import has `importAll`); every other kind asks `none`. -/
 inductive Field where
-  | none | semantic | exact | value | sig | anyRuntimeIR | list
+  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll
   deriving BEq, Hashable, Inhabited, Repr
 
 def Field.tag : Field → UInt8
   | .none => 0 | .semantic => 1 | .exact => 2 | .value => 3 | .sig => 4 | .anyRuntimeIR => 5 | .list => 6
+  | .importAll => 7
 
 def Field.ofTag? : UInt8 → Option Field
   | 0 => some .none | 1 => some .semantic | 2 => some .exact | 3 => some .value | 4 => some .sig
-  | 5 => some .anyRuntimeIR | 6 => some .list | _ => none
+  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | _ => none
 
 def Field.label : Field → String
   | .none => "" | .semantic => "semantic" | .exact => "exact" | .value => "value" | .sig => "sig"
-  | .anyRuntimeIR => "anyRuntimeIR" | .list => "list"
+  | .anyRuntimeIR => "anyRuntimeIR" | .list => "list" | .importAll => "importAll"
 
 /-- The fields a question of kind `k` may ask. -/
 def QKind.fields : QKind → Array Field
   | .const => #[.semantic, .exact, .value, .sig]
   | .modulesUnder => #[.anyRuntimeIR, .list]
+  | .modules => #[.none, .importAll]
   | _ => #[.none]
 
 /-- One body of data a closure module contributes through (R6): a non-module file's only view (`plain`), a `module`
@@ -315,7 +318,36 @@ digests and whether the declaration is `meta`. -/
 def initsItem (inits : Array (Name × Name × Digest × Digest × Bool)) : Digest :=
   tagged "inits" (·.varray inits fun e (n, f, dn, df, m) => e.name n |>.name f |>.digest dn |>.digest df |>.bool m)
 
+/-- The digest of the toolchain modules outside the compiler's identity that a closure holds (C1 R2): each such module
+(`isCompilerModule` false), in the importer's import order, with the exact SHA-256 (64 hex digits) the toolchain's
+manifest lists for each of its parts (`toolchainPartExts`, those the manifest lists); `none` when it holds none. -/
+def outside (modules : Array (Name × Array (String × String))) : Option Digest :=
+  if modules.isEmpty then none else
+    some <| tagged "outside" (·.varray modules fun e (m, parts) => e.name m |>.varray parts fun e (p, h) => e.str p |>.str h)
+
+/-- An answer with a closure's `outside` digest mixed in. Every answer of a compile whose closure holds a toolchain module
+outside the compiler's identity takes it, the absent answer included, so that any change to one such module changes
+every answer. -/
+def mixOutside (d : Digest) : Option Digest → Digest
+  | none => d
+  | some o => tagged "mixOutside" (·.digest d |>.digest o)
+
 end Answer
+
+/-- Whether `mod` is one of the compiler's modules, which `compilerDigest` (in the compile identity) binds byte for
+byte (C3's identity projection): `Init`, `Std`, `Lean` and their submodules. Every other toolchain module (`Lake`,
+`LeanChecker`, `LeanExport`, `LeanIR`, `Leanc`) is bound through `Answer.outside`. -/
+def isCompilerModule (mod : Name) : Bool :=
+  let root := mod.getRoot
+  root == `Init || root == `Std || root == `Lean
+
+/-- The parts of a module that an import loads (`ImportArtifacts`), by the extension of their files. -/
+def toolchainPartExts : Array String := #["olean", "olean.server", "olean.private", "ir.sig", "ir"]
+
+/-- The path of part `ext` of toolchain module `mod` under the toolchain's root, `/`-separated, as its manifest names
+it. -/
+def toolchainPartPath (mod : Name) (ext : String) : String :=
+  "/".intercalate ("lib" :: "lean" :: mod.components.map (·.toString (escape := false))) ++ "." ++ ext
 
 /-- Whether questions of this kind are answered from the items the closure modules contribute (`Question.combine`),
 rather than from the closure itself (`Question.closureAnswer`). -/
@@ -337,6 +369,9 @@ itself answers; `none` for the others (`closureLoads` from the modules' constant
 def Question.closureAnswer (q : Question) (closure : Array ClosureEntry) : Option Digest :=
   match q.kind, q.field with
   | .module, _ => some <| (closure.find? (·.module == q.names[0]!)).elim .absent Answer.closureEntry
+  | .modules, .importAll =>
+    some <| Answer.ordered <| closure.filterMap fun e =>
+      if e.importAll then some (e.module, Answer.closureEntry e) else none
   | .modules, _ => some <| Answer.ordered (closure.map fun e => (e.module, Answer.closureEntry e))
   | .moduleIdx, _ => some <| (closure.findIdx? (·.module == q.names[0]!)).elim .absent Answer.moduleIdx
   | .moduleOrder, _ =>

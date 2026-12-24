@@ -1014,9 +1014,10 @@ def LeanLib.neededInputFiles (self : LeanLib) : FetchM (Array (FilePath × Bool)
 
 /--
 The hashes this process took of the files it hands compiles (`handedFileHash`), each with the object it read the bytes
-from at rest (`withFileObj`).
+from at rest (`withFileObj`). A persistent map: every module job updates it, and a value shared between threads is
+never updated in place, so an array-backed map would be copied whole on every update.
 -/
-builtin_initialize handedHashes : IO.Ref (Std.HashMap String (FileObj × Hash)) ← IO.mkRef {}
+builtin_initialize handedHashes : IO.Ref (Lean.PersistentHashMap String (FileObj × Hash)) ← IO.mkRef {}
 
 /--
 The hash of the bytes of `p`, a file Lake hands a compile (`ModulePreSetup.neededFiles`, `ModulePreSetup.libFiles`), or
@@ -1026,7 +1027,7 @@ files and a shared dynlib once per build.
 -/
 def handedFileHash (p : FilePath) : BaseIO (Option Hash) := do
   if let some obj ← fileObj? p then
-    if let some (o, h) := (← handedHashes.get).get? p.toString then
+    if let some (o, h) := (← handedHashes.get).find? p.toString then
       if o == obj then return some h
   let (h?, obj?) ← withFileObj p (computeBinFileHash p).toBaseIO
   let .ok h := h? | return none
@@ -2896,8 +2897,10 @@ public def Module.explain (mod : Module) : FetchM (Job (Lake.Usage.Verdict × La
 
 /--
 Compiles `mod` again into the directory `dir` (`lake usage audit sample`), with the setup, arguments and environment
-of the compile `lake build` runs, writing nothing of the module's own: each output part (`Lake.Usage.outputParts`)
-of the module that this compile or the module's build wrote, with this compile's file and the module's.
+of the compile `lake build` runs, the question trace and contribution record flags included (the contribution writer
+writes digests into the `.olean` parts), writing nothing of the module's own: every output part goes to `dir`. Gives
+each output part (`Lake.Usage.outputParts`) of the module that this compile or the module's build wrote, with this
+compile's file and the module's.
 -/
 public def Module.recompileInto (mod : Module) (dir : FilePath) :
     FetchM (Job (Array (String × FilePath × FilePath))) := do
@@ -2906,13 +2909,20 @@ public def Module.recompileInto (mod : Module) (dir : FilePath) :
     let finals := mod.mkArtifacts presetup.srcFile presetup.isModule
     let place (f : FilePath) : FilePath := dir / (f.fileName.getD f.toString)
     let outputs : ModuleArtifacts := {finals with
-      olean? := finals.olean?.map place, ilean? := finals.ilean?.map place, c? := finals.c?.map place
+      olean? := finals.olean?.map place, oleanServer? := finals.oleanServer?.map place
+      oleanPrivate? := finals.oleanPrivate?.map place, ilean? := finals.ilean?.map place
+      irSig? := finals.irSig?.map place, ir? := finals.ir?.map place, c? := finals.c?.map place
       bc? := finals.bc?.map place}
     IO.FS.createDirAll dir
     let srcName := mod.sourceName presetup.srcFile
+    let usageArgs := match (← mod.usageSpec presetup setup).toOption with
+      | some spec => #[s!"--qtrace={place mod.qtraceFile}", s!"--qcontrib={place mod.qcontribFile}",
+          s!"--qtimes={place mod.qtimesFile}", s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
+      | none => #[]
     withJobBuildSlot do
-      compileLeanModule srcName srcName setup (dir / "setup.json") outputs (mod.weakLeanArgs ++ mod.leanArgs)
-        (← getLeanPath) (← getLean) (takeSlot := false) (cwd? := some mod.pkg.dir) (leanEnv := ← compileEnv)
+      compileLeanModule srcName srcName setup (dir / "setup.json") outputs
+        (mod.weakLeanArgs ++ mod.leanArgs ++ usageArgs) (← getLeanPath) (← getLean) (takeSlot := false)
+        (cwd? := some mod.pkg.dir) (leanEnv := ← compileEnv)
     let parts := Lake.Usage.outputParts.filterMap fun part => (part, ·) <$> mod.outputPartFile? part
     parts.filterMapM fun (part, file) => do
       let fresh := place file
@@ -2950,23 +2960,30 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
         give {computed.text}; it gets no store entry ({check.misses.size} of {check.checked} answers differ)"
       return
   let some tc := (← (ctx.usage.toolchain.atomically get : BaseIO _)).bind (·.toOption) | return
-  let outputs ← Lake.Usage.outputParts.mapM fun part => do
-    if part == "log" then
-      return (part, some (← store.putBytes (toJson (log.filter (·.level ≥ .info))).compress.toUTF8))
-    match files.find? (·.1 == part) with
-    | some (_, file) => return (part, some (← store.putFile file))
-    | none => return (part, none)
-  let entry : Lake.Usage.Entry := {
-    module := mod.name, identity := Lake.Usage.compileIdentity spec
-    trace := ← store.putBytes bytes, contrib := ← store.putFile qcontrib
-    reads := ← (if checks.isEmpty then pure none else some <$> store.putBytes
-      (Lake.Usage.canonicalJson (ReadCheck.toJsonSet (checks.map (·.rooted (store.readRoots spec))))).toUTF8 :
-      IO (Option Sha256))
-    times := ← qtimes?.mapM (fun f => (store.putFile f : IO _)), commands := none
-    outputs, toolchain := tc.githash, compiler := tc.compilerDigest, writer := "lake", commit := none
-    createdAt := ← utcNowText
-  }
-  (ctx.usage.entries.atomically (modify (·.push entry)) : BaseIO Unit)
+  if (← (ctx.usage.storeUnwritable.atomically get : BaseIO _)).isSome then return
+  -- A store that cannot be written fails no compile: its first failure is kept for the build's one warning
+  -- (`writeUsageEntries`), and no entry is written from then on
+  let put : IO Lake.Usage.Entry := do
+    let outputs ← Lake.Usage.outputParts.mapM fun part => do
+      if part == "log" then
+        return (part, some (← store.putBytes (toJson (log.filter (·.level ≥ .info))).compress.toUTF8))
+      match files.find? (·.1 == part) with
+      | some (_, file) => return (part, some (← store.putFile file))
+      | none => return (part, none)
+    return {
+      module := mod.name, identity := Lake.Usage.compileIdentity spec
+      trace := ← store.putBytes bytes, contrib := ← store.putFile qcontrib
+      reads := ← (if checks.isEmpty then pure none else some <$> store.putBytes
+        (Lake.Usage.canonicalJson (ReadCheck.toJsonSet (checks.map (·.rooted (store.readRoots spec))))).toUTF8 :
+        IO (Option Sha256))
+      times := ← qtimes?.mapM (fun f => (store.putFile f : IO _)), commands := none
+      outputs, toolchain := tc.githash, compiler := tc.compilerDigest, writer := "lake", commit := none
+      createdAt := ← utcNowText
+    }
+  match ← put.toBaseIO with
+  | .ok entry => (ctx.usage.entries.atomically (modify (·.push entry)) : BaseIO Unit)
+  | .error e =>
+    (ctx.usage.storeUnwritable.atomically (modify (· <|> some s!"{store.root}: {e}")) : BaseIO Unit)
 
 /--
 Notes the SHA-256 of the module's `.qcontrib` as the job that made or kept its outputs `arts` recorded it

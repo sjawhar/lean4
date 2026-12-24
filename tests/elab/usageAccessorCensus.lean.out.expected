@@ -33,7 +33,7 @@ Lean/Environment.lean
   noteModuleList [closure]
   noteModuleList [closure]
   noteModuleList [closure]
-  noteModuleList [closure]
+  noteImportAllModules [closure]
   noteModuleMember [closure]
   noteModulesUnderAnyRuntimeIR [closure]
   noteModuleList [closure]

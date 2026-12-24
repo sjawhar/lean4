@@ -507,6 +507,23 @@ def bytesCheck (p op state dev ino read : String) : IO (Option ReadCheck) := do
   | .ok b => return some {path := p, op, expect := s!"sha256:{Lean.Toolchain.hex b}"}
   | .error _ => return none
 
+/--
+The check of a place the dynamic loader looked at in its search for a library a load pulled in (`dlsearch`,
+`Lean.ModuleUsage.loadedObjects`), at the normalized path `p`: nothing there (`absent`), the entries of a `glibc-hwcaps`
+directory (`names:`, from a state `list:`), the kind of an object that is no file, or the bytes of the file the loader
+took (or passed over in the directory it took one from); `none` for a search the record could not bind (`unbound`).
+-/
+def searchCheck (p state dev read : String) : Option ReadCheck :=
+  if dev.isEmpty then
+    if state == "absent" then some {path := p, op := "dlsearch", expect := "absent"} else none
+  else if state.startsWith "list:" then
+    some {path := p, op := "dlsearch", expect := s!"names:{(state.drop 5).toString}"}
+  else if !read.isEmpty && read != "varied" then
+    some {path := p, op := "dlsearch", expect := readExpect state read}
+  else if stateKind state != "file" then
+    some {path := p, op := "dlsearch", expect := s!"kind:{stateKind state}"}
+  else none
+
 /-- The files each toolchain's manifest lists (`Lean.ReadRecord.listedFiles`), by toolchain root, with the manifest's
 stamp when they were read. -/
 initialize listedCache : IO.Ref (Std.HashMap String (String × Std.HashSet String)) ← IO.mkRef {}
@@ -567,8 +584,10 @@ observation is, in this order:
   artifact (the key holds the import's answers to the compile's questions, not its bytes); a failed lookup of
   a file the key holds was absent; locally, an object the loader mapped after startup (a `dlopen` with all its bytes,
   `Lean.ModuleUsage.loadedObjects`: a plugin's dependency, or one the C library loaded later), with a check of those
-  bytes. An import artifact's open keys the compile only if it reached the object Lake took
-  the artifact's hash from (its device, inode and state, `ReadInputs.imports`; with none recorded, it does not),
+  bytes, and each place the loader's search for such an object looked at (`dlsearch`), with a check of what it saw there
+  (`searchCheck`), so that a library that appears earlier on the search path fails it. An import artifact's open keys
+  the compile only if it reached the object Lake took the artifact's hash from (its device, inode and state,
+  `ReadInputs.imports`; with none recorded, it does not),
   whatever is at the name after the compile; at another status-change time alone, Lake hashes the file again and keys
   it if its bytes are the ones it hashed (`ReadVerdict.restat`); a raw file's, only if it reached the object at that
   name after the compile, whose bytes the caller compares (`ReadVerdict.check`), and with a check of its bytes. On the
@@ -584,8 +603,9 @@ observation is, in this order:
   does not name, which is never skipped: among them a `create` that allocated nothing (a write, an append or a save of
   module data over a name that holds an object) of an object the compile did not allocate, a `chmod` or a `chdir`
   outside the compile's own objects, every `system` entry, a query of the machine's state with no object, every `tcp`
-  and `udp` entry, an operation on a socket, and every `mapping` entry, an object the loader mapped that matched no
-  file at its path.
+  and `udp` entry, an operation on a socket, every `mapping` entry, an object the loader mapped that matched no file at
+  its path, and every `dlsearch` entry of a search the record could not bind (`unbound`), and on the build service,
+  every `dlsearch` entry.
 
 A `remove`, `rmdir`, `rename` or `link` (whose success or failure observes what is at the name) is scratch only in a
 scratch directory, or where the compile allocated that object (device and inode) at that very name: it frees or moves
@@ -710,6 +730,17 @@ public def ModuleReads.classify (j : Json) (inp : ReadInputs) : IO ReadVerdict :
       else
         continue
     if dev == "" && inScratchDir then continue
+    -- A place the loader's search for a library a load pulled in looked at: keyed locally with a check of what it saw
+    -- there, where the path names it; on the build service the paths are the service's. A file Lake handed the compile
+    -- (`ReadInputs.raw`, a dynlib or plugin it loaded) is in its key, or left out of its trace on purpose
+    -- (`platformIndependent`), so its check is not one of those Lake's trace route makes (`ModuleReads.checks`)
+    if op == "dlsearch" then
+      match p?.bind fun p => if inp.identity then searchCheck p state dev read else none with
+      | some c =>
+        checks := checks.push c
+        unless inp.raw.contains c.path do unhashed := unhashed.push c
+      | none => if first?.isNone then first? := some (spelling, op)
+      continue
     -- Keyed
     let keyed ← match p?, op with
       | some p, _ =>

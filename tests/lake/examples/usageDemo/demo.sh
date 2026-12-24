@@ -66,7 +66,9 @@ case $step in
     # Every restored part against a clean build of the same sources, at the same path, with an empty store.
     rm -rf "$work/restored" "$work/clean-cache"
     mv "$demo/.lake/build" "$work/restored"
-    (cd "$demo" && LAKE_CACHE_DIR="$work/clean-cache" "$LAKE" build) > "$work/step8.clean.log" 2>&1
+    # (its decisions stay out of the step's decision records, which describe the build above)
+    (cd "$demo" && env -u LAKE_USAGE_DECISIONS LAKE_CACHE_DIR="$work/clean-cache" "$LAKE" build) \
+      > "$work/step8.clean.log" 2>&1
     n=0
     differ=()
     for f in $( (parts "$work/restored"; parts "$demo/.lake/build") | LC_ALL=C sort -u); do

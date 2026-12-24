@@ -99,8 +99,9 @@ extern "C" LEAN_EXPORT obj_res lean_dynlib_load(b_obj_arg path) {
         return io_result_mk_error((sstream()
             << "error loading library, " << dlerror()).str());
     }
-    // Binds each object the loader mapped for it, the library and what it pulled in, by its bytes
-    lean_runtime_after_load();
+    // Binds each object the loader mapped for it, the library and what it pulled in, by its bytes, and the loader's
+    // search for each one it found by name
+    lean_runtime_after_load(p);
     return io_result_mk_ok(wrap_dynlib(h));
 #endif
 }

@@ -285,8 +285,13 @@ toolchain's compiler, the identity projection:
 - the core modules' outputs that a compile loads (`lib/lean/{Init,Std,Lean}/**`: the `.olean` parts, `.ir`, `.ir.sig`).
 
 Normalization zeroes, in a file that starts with the `.olean` header, its 40-byte stamp field (bytes 40 to 80); and in
-a binary (ELF, `ar`, Mach-O or PE), every occurrence of the build's 40-hex githash and the 40 bytes after each
-`LEAN_OLEAN_STAMP_V1:` marker. So stamping does not move the digest. Not in the identity projection: core `.qcontrib`
+a binary (ELF, `ar`, Mach-O or PE), every occurrence of the build's 40-hex githash, the 40 bytes after each
+`LEAN_OLEAN_STAMP_V1:` marker, and the identifier the linker derives from the bytes it wrote, githash included (an ELF
+file's GNU build-id note, a Mach-O file's `LC_UUID`). So stamping does not move the digest, and neither does a commit
+that changes no compiler byte. The build fixes `SOURCE_DATE_EPOCH` for CaDiCaL, which `libleanshared` links and which
+otherwise puts its build date and time into it (root `CMakeLists.txt`), and maps the source and build directories to
+fixed names in every C++ compile (`-ffile-prefix-map`, `src/CMakeLists.txt`), so a build at another path writes the same
+bytes (`__FILE__` in `lean_always_assert`). Not in the identity projection: core `.qcontrib`
 files, the file `lib/lean/compiler-digest` that holds the digest, and anything of Lake (`bin/lake`,
 `lib/lean/Lake/**`, Lake's libraries). A change only to Lake, in `src/lake` or in the generated Lake code of `stage0`,
 changes none of the hashed bytes and so moves no key. Build dependencies chosen outside the source tree (the LLVM
@@ -350,6 +355,24 @@ These observations are rows of the read record (`Lean.ModuleUsage.loadedObjects`
 `[path, "mapping", "c", "unmatched", "", "", "0", ""]` for one that matched no file. Lake keys a `dlopen` row with
 its bytes by the check `bytes:<count>:<fnv>` of that file (locally only); a `mapping` row gives no key.
 
+The loader finds a library a load pulls in (`DT_NEEDED`) by a search, so the record binds the search too, not only the
+file it found: a library put earlier on the search path would be loaded by a fresh compile. For each name a new object
+needs with no directory part, unless an object loaded before has that `DT_SONAME` (the loader then takes it without a
+search), `lean` walks the places the loader looks, in its order (glibc's `open_path`): each directory of the needing
+object's search list (`dlinfo` `RTLD_DI_SERINFO`: its and its loaders' `DT_RPATH`, `LD_LIBRARY_PATH`, its
+`DT_RUNPATH`, the system's), first the directory's `glibc-hwcaps` subdirectory (absent, or its entries and each
+entry's candidate), then the directory's own candidate, and the loader's cache (`/etc/ld.so.cache`) before the system's
+directories; it stops after the directory where a loaded object's file is. Each place is a row
+`[path, "dlsearch", "c", state, dev, ino, "0", read]`: `absent`; `list:<names>` for a `glibc-hwcaps` directory; a
+directory's kind; a file with all its bytes. Every new object's file is also bound at the path the loader opened it by.
+A search that cannot be bound is a row `[name, "dlsearch", "c", "unbound", "", "", "0", ""]`: a file the loader passed
+over before that directory, a loader that does not describe its search, a glibc before 2.37 (which also searches the
+legacy hardware-capability subdirectories). An object no search explains (loaded by code the record does not see) has
+its search bound from every loaded object, by its file name and its `DT_SONAME`. Lake keys each bound row locally with a
+check of what it saw (`Lake.searchCheck`: `absent`, `names:`, `kind:`, `bytes:`); an `unbound` row, and every
+`dlsearch` row on the build service, gives no key. Test: `tests/lake/tests/dynlibSearch` (a library put in an earlier
+`RUNPATH` directory recompiles the module; one put in a later directory, or another name in the earlier one, keeps it).
+
 The native code of imports. A compile loads, and its identity binds, the module shared library (`Module.dynlib`) of
 each module in its native import closure, never a library's whole shared library (`LeanLib.shared`): its precompiled
 imports, and transitively every import of each, since a module's shared library links no dependency on Linux and
@@ -377,7 +400,12 @@ the manifest, with that file. A mismatch turns off every reuse route for that bu
 restore, the service's action cache, `decide`): each stale module compiles, with the rule `toolchain-unverified`
 naming the first file that differs; before Lake writes entries, a mismatch discards the build's entries. A file edited
 after verification is not verified again: the toolchain stays unverified until `lean --verify-toolchain` runs, as an
-install does. A copy of a toolchain (`cp -a`, `tar`) gets new inodes, so it must be verified after it is copied; a
+install does. A configure of the toolchain's build writes a file of the toolchain only when its bytes change
+(`lean_toolchain_copy`, `lean_toolchain_configure` in `src/CMakeLists.txt`): `file(COPY)` and `configure_file` set an
+unchanged file's mode at every configure, which moves its status-change time, so a configure with no build (a fast-loop
+try with only tests, a developer's `cmake` rerun) would leave the toolchain unadmitted. Test:
+`tests/lake/tests/compilerDigest` admits the toolchain as its build verified it, reruns `cmake $BUILD_DIR`, and admits it
+again. A copy of a toolchain (`cp -a`, `tar`) gets new inodes, so it must be verified after it is copied; a
 hard link to a toolchain file moves that file's status-change time, so a hard-linked copy unverifies the toolchain it
 links. Buck runs the same comparison in an admission action whose output every decision action takes; a failure makes
 every decision `compile`.
@@ -620,6 +648,6 @@ decision then compiles the module with the rule `version`. The other formats the
 | --- | --- | --- |
 | `compiler-digest.manifest` | 1 (first line) | `Lean.Toolchain.Manifest.parse`, `compiler-digest.py` |
 | `compiler-digest.verified` | 1 (first line) | `Lean.Toolchain.admit` |
-| read record (`lean --reads`) | 8 | `Lake.ModuleReads.classify` (`Lean.ReadRecord.version`) |
+| read record (`lean --reads`) | 9 | `Lake.ModuleReads.classify` (`Lean.ReadRecord.version`) |
 | module read record (`reads.json`) | 3 | `Lake.ModuleReads.fromJson?` (`moduleReadsVersion`) |
 | read checks of an entry | 1 (`"v"`) | `Lake.ReadCheck.fromJsonSet?` (`readChecksVersion`) |
