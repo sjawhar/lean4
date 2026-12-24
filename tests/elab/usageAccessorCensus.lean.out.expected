@@ -64,6 +64,31 @@ Lean/Environment.lean
   noteUsageState [loaded]
 Lean/ExtraModUses.lean
   noteResolved [provider]
+Lean/Meta/DiscrTree/Main.lean
+  noteTreeKey [loaded]
+  noteTreeRoot [loaded]
+  noteTreeKey [loaded]
+  noteTreeRoot [loaded]
+  noteTreeSkip [loaded]
+  noteTreeSkip [loaded]
+  noteTreeSkip [loaded]
+  noteTreeSkip [loaded]
+  noteTreeSkip [loaded]
+  noteTreeSkip [loaded]
+  noteTreeSkip [loaded]
+  noteTreeSkip [loaded]
+  noteTreeEnd [loaded]
+  noteTreeEnd [loaded]
+  noteTreeBucket [loaded]
+  noteTreeBucket [loaded]
+  noteTreeEnd [loaded]
+  noteTreeEnd [loaded]
+  noteTreeSkip [loaded]
+  noteTreeEnd [loaded]
+  noteTreeSkip [loaded]
+  noteTreeSkip [loaded]
+  noteTreeSkip [loaded]
+  noteTreeSkip [loaded]
 Lean/Meta/Instances.lean
   noteFoundPrivate [privateConst]
   noteFoundPrivate [privateConst]
@@ -71,19 +96,51 @@ Lean/Meta/Instances.lean
 Lean/Meta/Match/MatcherInfo.lean
   noteFoundPrivate [privateConst]
 Lean/Meta/SynthInstance.lean
+  noteTreeReturned [loaded]
   noteUsageInstance [loaded]
   noteTreeKeyed [loaded]
   noteUsageInstance [loaded]
   noteUsageInstance [loaded]
   noteTreeKeyed [loaded]
   noteUsageInstance [loaded]
+Lean/Meta/Tactic/Grind/Cases.lean
+  noteTreeName [loaded]
+  noteTreeName [loaded]
+  noteTreeName [loaded]
+  noteTreeName [loaded]
+Lean/Meta/Tactic/Grind/Internalize.lean
+  noteTreeSymbol [loaded]
+  noteTreeReturned [loaded]
 Lean/Meta/Tactic/Grind/KeyedReads.lean
   noteTreeKeyed [loaded]
+Lean/Meta/Tactic/Grind/Theorems.lean
+  noteTreeName [loaded]
+  noteTreeName [loaded]
+  noteTreeSymbol [loaded]
+  noteTreeName [loaded]
+  noteTreeName [loaded]
+Lean/Meta/Tactic/Grind/Types.lean
+  noteTreeName [loaded]
+  noteTreeName [loaded]
 Lean/Meta/Tactic/Simp/KeyedReads.lean
   noteTreeKeyed [loaded]
   noteTreeKeyed [loaded]
+Lean/Meta/Tactic/Simp/Rewrite.lean
+  noteTreeName [loaded]
+Lean/Meta/Tactic/Simp/SimpTheorems.lean
+  noteTreeReturned [loaded]
+  noteTreeName [loaded]
+  noteTreeName [loaded]
+  noteTreeName [loaded]
+  noteTreeName [loaded]
+  noteTreeName [loaded]
+  noteTreeName [loaded]
+Lean/Meta/Tactic/Simp/Simproc.lean
+  noteTreeReturned [loaded]
+  noteTreeName [loaded]
 Lean/Meta/Tactic/Simp/Types.lean
   noteTreeWhole [loaded]
+  noteTreeName [loaded]
 Lean/Namespace.lean
   noteUsageScope [loaded]
 Lean/ReducibilityAttrs.lean
@@ -98,10 +155,10 @@ Lean/Util/UsedByChecks.lean
   noteFound [publicConst, privateConst, provider]
 Init/Meta/Defs.lean
   getGithash [closure]
-files read: over 1000: true, call sites: 78
+files read: over 1000: true, call sites: 127
 unannotated: 0
 selectors the writer does not ask: 0
-registered slices: []
+registered slices: ["S5a"]
 slice registry issues: 0
 control: a registration whose recorder sites are absent is an issue: true
 control: an unregistered slice's recorder with call sites is an issue: true
