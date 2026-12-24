@@ -1234,6 +1234,11 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (hand : UsagePlan.I
   -- (`ModuleImportInfo.serverTrace`). Any other build imports at `.exported` (a `module` file) or `.private` (any
   -- other file), whose parts `importArts` and the trace cover. `leanir` imports at `.exported` whatever its options,
   -- and a compile that keeps no output (`.server`) may import at any level.
+  -- Each workspace module's contribution record beside its outputs, which the decision reads (`Lake.Usage.contribSource`)
+  let importArts ← importArts.foldM (init := importArts) fun acc n arts => do
+    match ← findModule? n with
+    | some m => return acc.insert n {arts with contrib? := some m.qcontribFile}
+    | none => return acc
   let s : UsagePlan.StaticSetup := {name := mod.name, level, package? := mod.pkg.id?, options := presetup.leanOptions}
   return s.toSetup importArts (presetup.dynlibs.map (·.path)) (presetup.plugins.map (·.path))
 

@@ -85,63 +85,6 @@ public def identityCli (args : CliArgs) : IO Unit := do
   let compile ← required "lake usage identity" "--compile" args.compile?
   IO.println (compileIdentity (← CompileSpec.load compile)).hex
 
-/-- A question trace (`.qtrace`) for people, a line per field and per row. -/
-public def Trace.dumpLines (t : Trace) : Array String := Id.run do
-  let mut out := #[s!"trace of {t.module}", s!"identity {hexOfBytes t.identity}", s!"githash {t.githash}",
-    s!"runtimeDigest {(t.runtimeDigest.map hexOfBytes).getD "none"}"]
-  for (flag, detail) in t.flags do
-    out := out.push s!"flag {flag.label}: {detail}"
-  for h : i in [0:t.questions.size] do
-    let (q, d) := t.questions[i]
-    out := out.push s!"question {i}: {q.render} = {(q.answerLabel? d).getD d.hex}"
-  for c in t.commands do
-    out := out.push s!"command {c.idx} [{c.startPos}, {c.stopPos}) syntax {c.syntaxDigest.hex} start \
-      {c.startState.hex} end {c.endState.hex}{if c.positionRead then " positionRead" else ""}\
-      {if c.nonPersistentWrite then " nonPersistentWrite" else ""} questions {c.questions} local \
-      {c.localAnswers.map fun (i, d) => s!"{i}={d.hex}"}"
-  out := out.push s!"unattributed {t.unattributed}"
-  return out
-
-/-- A contribution record (`.qcontrib`) for people, a line per field and per row. -/
-public def Contrib.dumpLines (c : Contrib) : Array String := Id.run do
-  let lv (l : LoadLevel) : String := match l with
-    | .plain => "plain" | .exported => "exported" | .private => "private" | .server => "server"
-  let mut out := #[s!"contribution of {c.module}", s!"isModule {c.isModule}", s!"prelude {c.isPrelude}",
-    s!"imports {c.imports.map toString}", s!"sealedRead {c.sealedRead}", s!"sealedInternals {c.sealedInternals}",
-    s!"complete {c.complete}", s!"moduleDigest {c.moduleDigest.hex}"]
-  for (part, d) in c.outputs do
-    out := out.push s!"output {part} {hexOfBytes d}"
-  for r in c.consts do
-    out := out.push s!"const {lv r.level} {r.name} kinds {r.kinds} semantic {r.semantic.hex} exact {r.exact.hex} \
-      value {r.value.hex} sig {r.sig.hex}"
-  for (l, n, vis) in c.namespaces do
-    out := out.push s!"namespace {lv l} {n} {match vis with | .private => "private" | .public => "public"}"
-  for (l, ext, n, d) in c.entries do
-    out := out.push s!"entries {lv l} {ext} {n} {d.hex}"
-  for (l, ext, n, d) in c.scopedEntries do
-    out := out.push s!"scoped {lv l} {ext} {n} {d.hex}"
-  for (l, ext, d) in c.modEntries do
-    out := out.push s!"modEntries {lv l} {ext} {d.hex}"
-  for (ext, ws, d) in c.index do
-    out := out.push s!"index {ext} {ws} {d.hex}"
-  for (l, cls, d) in c.instances do
-    out := out.push s!"instances {lv l} {cls} {d.hex}"
-  for (n, d) in c.code do
-    out := out.push s!"code {n} {d.hex}"
-  for (ws, d) in c.spec do
-    out := out.push s!"spec {ws} {d.hex}"
-  for (l, ext, d) in c.whole do
-    out := out.push s!"whole {lv l} {ext} {d.hex}"
-  if let some d := c.tables then out := out.push s!"tables {d.hex}"
-  if let some d := c.inits then out := out.push s!"inits {d.hex}"
-  for (l, d) in c.header do
-    out := out.push s!"header {lv l} {d.hex}"
-  for delta in c.byCommand do
-    for r in delta.rows do
-      out := out.push s!"byCommand {delta.idx} {repr r.sec} {r.names} {r.words} \
-        {(r.value.map (·.hex)).getD "removed"}"
-  return out
-
 /-- `lake usage dump FILE`: a `.qtrace`, a `.qcontrib` or an ENTRY.json for people. -/
 public def dumpCli (file : String) : IO Unit := do
   let bytes ← IO.FS.readBinFile file
