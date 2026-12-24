@@ -1536,6 +1536,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
       the recording's output, not a module's input", [
     `Lean.ModuleUsage.Contrib.ofEnvironment, `Lean.ModuleUsage.Closure.digestsIn?, `Lean.ModuleUsage.Closure.answer,
     `Lean.ModuleUsage.Closure.initRowsIn, `Lean.ModuleUsage.Closure.entriesIn, `Lean.ModuleUsage.Closure.reads?,
+    `Lean.ModuleUsage.Closure.irArrayQuestions,
     `Lean.ModuleUsage.OwnData.ofModuleData, `Lean.ModuleUsage.OwnData.instRows, `Lean.ModuleUsage.OwnData.initRowsOwn,
     `Lean.ModuleUsage.OwnData.specKeys, `Lean.ModuleUsage.importedModuleDigest?, `Lean.ModuleUsage.setModuleDigests,
     `Lean.ModuleUsage.localNamespaces, `Lean.ModuleUsage.ownTableNames, `Lean.ModuleUsage.irRows,

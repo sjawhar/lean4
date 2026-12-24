@@ -392,6 +392,9 @@ private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Fie
         | .semantic | .exact | .value => (d.constItem n).getD .absent | _ => .absent
       unless item == .absent do rows := rows.push (c.name i, item)
       continue
+    -- an import with no data is read for its IR alone, and its `ir` view holds no constants (C2): no item here, and
+    -- `traceOf` asks its IR array instead (`irArrayQuestions`)
+    if v == .ir then continue
     let some (digestAt, exactAt) := c.digestsIn? i v
       | io := io.push s!"no digests:{c.name i}:{v.label}"; continue
     let some (sem, exact) := constItem digestAt exactAt n | continue
@@ -412,11 +415,28 @@ private def Closure.resolveAnswer (c : Closure) (n : Name) (s : Selector) : Answ
       let k := d.kinds n
       if k != 0 then rows := rows.push (c.name i, Answer.resolve (c.name i) k)
       continue
+    -- as in `constAnswer`: an `ir` view holds no constants
+    if v == .ir then continue
     unless v == c.loaded i do io := io.push s!"no provides:{c.name i}:{v.label}"; continue
     let (kernel, extra) := importedOwnProvides c.env (c.idx i)
     let k := kindsIn kernel extra n
     if k != 0 then rows := rows.push (c.name i, Answer.resolve (c.name i) k)
   return (Answer.first rows, io)
+
+/-- For each `const` or `resolve` question of `questions` and each workspace declarer of its name that the question's
+selector reads through the `ir` view (an import with no data, loaded for its IR alone: `constAnswer` and
+`resolveAnswer` give it no item), the `modEntries` question of that module's IR declarations (`IR.declMapExt`) through
+`ir`, the array the interpreter read, with the attributions `byQuestion` gives the question that needs it. -/
+private def Closure.irArrayQuestions (c : Closure) (questions : Array Question)
+    (byQuestion : Std.HashMap Question (Array Attribution)) : Array (Question × Array Attribution) := Id.run do
+  let mut out := #[]
+  for q in questions do
+    unless q.kind == .const || q.kind == .resolve do continue
+    for i in c.declarers q.names[0]! do
+      if c.own[i]!.isNone && c.view? q.selector i == some .ir then
+        out := out.push ({ kind := .modEntries, names := #[IR.declMapExt.name, c.name i], selector := .ir },
+          byQuestion.getD q #[])
+  return out
 
 /-- Module `i`'s module-entry digest of extension `extName` in view `v`: the stored row of a data view, the digest of
 the IR arrays in the `ir` view; `none` when it has no entry there. -/
@@ -751,6 +771,10 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
         { data, insts := Thunk.mk fun _ => data.instRows
           scopes := Thunk.mk fun _ => scopeExts.foldl (fun acc x => acc.insert x (data.scopeRows x)) {} }
   let c : Closure := { env, s, exts, inServer := inputs.serverImports, entries, isModule, own }
+  -- an import with no data gives `const` and `resolve` no item: its IR array stands in (coarsePending(code, S5i))
+  for (m, as) in c.irArrayQuestions questions byQuestion do
+    byQuestion := byQuestion.alter m fun as? => some ((as?.getD #[]) ++ as)
+  let questions := byQuestion.toArray.map (·.1) |>.qsort (Question.cmp · · == .lt)
   let specs : Array (Nat × Array (Digest × Name)) :=
     if questions.any (·.kind == .spec) then
       (Array.range c.entries.size).filterMap fun i =>
