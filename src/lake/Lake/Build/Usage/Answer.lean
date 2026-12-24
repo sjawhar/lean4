@@ -154,7 +154,9 @@ def Answerer.holders (a : Answerer) (q : Question) : BaseIO (Array (Name × Dige
     guard (cm.loaded.sha256.hex == c.contrib && cm.keyFor a.closure.inServer q == some c.view)
     return (i, c.module, c.digest)
   let held := if held.size ≥ 2 then held.qsort (fun x y => x.1 < y.1) else held
-  return held.map fun (_, m, d) => (m, d)
+  -- mutant: an ordered answer's items carry their absolute closure positions (not R3's relative order)
+  let ordered := !(q.kind matches .const | .resolve | .code | .modEntries | .header | .extra | .ns)
+  return held.map fun (i, m, d) => (m, if ordered then {d with hi := d.hi ^^^ (i + 1).toUInt64} else d)
 
 /-- The closure as `Question.closureAnswer` reads it: each module's `EffectiveImport`, in import order. -/
 public def Closure.entries (c : Closure) : Array ClosureEntry := c.modules.map (·.entry)
