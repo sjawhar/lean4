@@ -235,7 +235,8 @@ def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Nam
   | some modIdx => noteUsageDecl ext.name declName <|
     (ext.getModuleEntriesRaw env modIdx).binSearchContains declName Name.quickLt
   | none        =>
-    (PersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) ext env).2.contains declName
+    noteUsageDecl ext.name declName <|
+      (PersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) ext env).2.contains declName
 
 end TagDeclarationExtension
 
@@ -319,7 +320,8 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) 
     | some e => some e.2
     | none   => none
   | none =>
-    (ext.toPersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
+    noteUsageDecl ext.name declName <|
+      (ext.toPersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
 
 @[noinline]
 def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) (declName : Name)
@@ -329,6 +331,7 @@ def contains [Inhabited α] (ext : MapDeclarationExtension α) (env : Environmen
   | some modIdx => noteUsageDecl ext.name declName <|
     (ext.getModuleEntriesRaw env modIdx).binSearchContains (declName, default) (fun a b => Name.quickLt a.1 b.1)
   | none        =>
-    (ext.toPersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
+    noteUsageDecl ext.name declName <|
+      (ext.toPersistentEnvExtension.getLocalState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
 
 end MapDeclarationExtension

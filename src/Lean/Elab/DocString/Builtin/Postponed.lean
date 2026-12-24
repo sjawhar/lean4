@@ -158,7 +158,7 @@ def run (inPackage : Name → Bool) (shouldCheck : DeferredCheck → CoreM Bool 
   let mut failures := #[]
   for (mod, c) in collect env inPackage do
     unless (← shouldCheck c) do continue
-    let missing := c.imports.filter ((env.getModuleIdx? ·).isNone)
+    let missing := c.imports.filter fun m => (env.getModuleIdx? m).isNone
     if !missing.isEmpty then
       failures := failures.push (mod, c,
         m!"the check requires {missing.toList} to be imported, but they are not")
