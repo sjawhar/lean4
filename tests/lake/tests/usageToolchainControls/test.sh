@@ -22,6 +22,8 @@ source ../common.sh
 #              changed
 #   corerecord a copy of the toolchain keeps from the store; a copy whose core `.qcontrib` was edited with its manifest
 #              line (the manifest replaced by a rename) is admitted but has another identity, and keeps nothing
+#   outsiderecord  a copy whose `.qcontrib` of a toolchain module outside the compiler (Lake's) was edited with its
+#              manifest line is admitted with the same identity, and its importer keeps nothing: every answer mixes it
 #   coreoutput a copy whose core `.olean` was edited with its manifest lines (manifest renamed) is refused by full
 #              verification (it derives compilerDigest again); with the digest rewritten too but not the digest file's
 #              own manifest line, it is refused on that file; with that line too, it is admitted and keeps nothing
@@ -67,6 +69,29 @@ copy_toolchain() {  # copy_toolchain TO: a copy of the toolchain, its files new 
 # the section-header string table's own name (`.shstrtab`, in no loaded segment); -1 when FILE has none
 unloaded_byte() {
   python3 -c 'import sys; b = open(sys.argv[1], "rb").read(); i = b.find(b".shstrtab\0"); print(i + 8 if i >= 0 else -1)' "$1"
+}
+# manifest_set TOOLCHAIN REL: the manifest's exact SHA-256 of REL set to its file's, the line added (with no normalized
+# SHA-256, in path order) when the manifest has none, and the manifest replaced by a rename, as a forger would
+manifest_set() {
+  python3 - "$1" "$2" <<'EOF'
+import hashlib, os, sys
+root, rel = sys.argv[1], sys.argv[2]
+man = os.path.join(root, "lib/lean/compiler-digest.manifest")
+sha = hashlib.sha256(open(os.path.join(root, rel), "rb").read()).hexdigest()
+lines = open(man).read().split("\n")
+named = [i for i, l in enumerate(lines) if len(l.split("\t")) == 3 and l.split("\t")[2] == rel]
+assert len(named) <= 1, f"{len(named)} manifest lines name {rel}"
+if named:
+    f = lines[named[0]].split("\t")
+    lines[named[0]] = "\t".join([f[0], sha, f[2]])
+else:
+    files = [i for i, l in enumerate(lines) if len(l.split("\t")) == 3]
+    at = next((i for i in files if lines[i].split("\t")[2].encode() > rel.encode()), files[-1] + 1)
+    lines.insert(at, "\t".join(["null", sha, rel]))
+open(man + ".forge", "w").write("\n".join(lines))
+os.replace(man + ".forge", man)
+print(f"manifest: {rel} now {sha[:16]}{'' if named else ' (added)'}")
+EOF
 }
 
 echo "# ROW runtime"
@@ -203,30 +228,43 @@ expect cr1 T.K keep
 if [ ! -f "$TF/$REC" ]; then fail "corerecord: UNKNOWN: no core record $REC"
 else
   lean --run forge.lean "$TF/$REC" || fail "corerecord: the forge failed"
-  python3 - "$TF" "$REC" <<'EOF' || fail "corerecord: the manifest edit failed"
-import hashlib, os, sys
-root, rel = sys.argv[1], sys.argv[2]
-man = os.path.join(root, "lib/lean/compiler-digest.manifest")
-sha = hashlib.sha256(open(os.path.join(root, rel), "rb").read()).hexdigest()
-lines = open(man).read().split("\n")
-n = 0
-for i, l in enumerate(lines):
-    f = l.split("\t")
-    if len(f) == 3 and f[2] == rel:
-        lines[i] = "\t".join([f[0], sha, f[2]])
-        n += 1
-assert n == 1, f"{n} manifest lines name {rel}"
-tmp = man + ".forge"
-open(tmp, "w").write("\n".join(lines))
-os.replace(tmp, man)
-print(f"manifest: {rel} now {sha[:16]}")
-EOF
+  manifest_set "$TF" "$REC" || fail "corerecord: the manifest edit failed"
   rm -rf "$WORK/cr/.lake/build"
   build "$TF" "$WORK/cr" "$WORK/cr-cache" cr2 || fail "corerecord: the forged copy's build failed"
   if grep -q 'toolchain-unverified' "$WORK/cr2.log"; then
     fail "corerecord: UNKNOWN: the forged copy was not admitted, so the row shows nothing of the identity"
   fi
   expect cr2 T.K compile no-entry
+fi
+
+echo "# ROW outsiderecord"
+# A copy whose contribution record of a toolchain module outside the compiler's identity (`Lake.Util.Error`) was edited,
+# its manifest line edited with it and the manifest replaced by a rename, is admitted and has the same identity (only
+# core records are in it), but every answer of a compile whose closure holds that module mixes the record's exact
+# SHA-256 (C1 R2), so its importer T.L keeps nothing. The edit changes the exact digest of one constant, which T.L does
+# not ask about, so that without the record in the mix the decision's answers would hold and T.L would keep.
+TO=$WORK/tc-outside OREC=lib/lean/Lake/Util/Error.qcontrib
+copy_toolchain "$TO" || fail "outsiderecord: the copy does not verify: $(cat "$WORK/verify-tc-outside.log")"
+pkg "$WORK/or"
+printf 'import Lake.Util.Error\ndef T.l : Nat := 1\n' > "$WORK/or/T/L.lean"
+build "$LEAN_ROOT" "$WORK/or" "$WORK/or-cache" or0 || fail "outsiderecord: the first build failed: $(tail -n 20 "$WORK/or0.log")"
+rm -rf "$WORK/or/.lake/build"
+build "$TO" "$WORK/or" "$WORK/or-cache" or1 || fail "outsiderecord: the pristine copy's build failed"
+if grep -q 'toolchain-unverified' "$WORK/or1.log"; then fail "outsiderecord: UNKNOWN: the copy was not admitted"; fi
+expect or1 T.L keep
+if [ ! -f "$TO/$OREC" ]; then fail "outsiderecord: UNKNOWN: no record $OREC"
+else
+  lean --run forge.lean "$TO/$OREC" || fail "outsiderecord: the forge failed"
+  manifest_set "$TO" "$OREC" || fail "outsiderecord: the manifest edit failed"
+  rm -rf "$WORK/or/.lake/build"
+  build "$TO" "$WORK/or" "$WORK/or-cache" or2 || fail "outsiderecord: the forged copy's build failed"
+  if grep -q 'toolchain-unverified' "$WORK/or2.log"; then
+    fail "outsiderecord: UNKNOWN: the forged copy was not admitted, so the row shows nothing of the answers"
+  fi
+  id1=$(usage_decision "$WORK/or1.dec" T.L identity 2>/dev/null || echo none)
+  id2=$(usage_decision "$WORK/or2.dec" T.L identity 2>/dev/null || echo none)
+  [ "$id1" != none ] && [ "$id1" = "$id2" ] || fail "outsiderecord: UNKNOWN: T.L's identity moved ($id1 / $id2)"
+  expect or2 T.L compile question
 fi
 
 echo "# ROW coreoutput"
