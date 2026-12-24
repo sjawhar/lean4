@@ -1717,24 +1717,31 @@ public def materializeHeldFiles? [MonadJobK m] (s : RemoteSession) (target : Str
       fetch outcome attempt (← getLogPos)
     return fetched == some true
 
+/-- Reuse verified local bytes while the caller holds the service output lock. -/
+def Cache.reuseHeldOutput (cache : Cache) (out : RemoteExec.RecordOutput) (descr : ArtifactDescr)
+    (file : FilePath) : JobM Bool := do
+  let entry := cache.artifactDir / descr.relPath
+  if (← (entry.isSameFile file).toBaseIO) matches .ok true then return true
+  if ← cache.restoreServiceOutput out descr file then return true
+  unless (← file.pathExists) && (← saveMaterializedArtifact (some cache) out file descr) do return false
+  unless (← (entry.isSameFile file).toBaseIO) matches .ok true do
+    unless ← cache.restoreServiceOutput out descr file do
+      error s!"{file}: cannot link the verified service output to its cache entry"
+  return true
+
 /-- Publish one verified service blob as a shared cache inode before releasing its digest lock. -/
 public def Cache.materializeHeldOutput (cache : Cache) (s : RemoteSession) (epoch : Nat)
     (out : RemoteExec.RecordOutput) (descr : ArtifactDescr) (file : FilePath) :
     JobM (Except RemoteExec.Error RemoteExec.MaterializeResult) :=
   cache.withServiceOutputLock out.digest.hash do
     let entry := cache.artifactDir / descr.relPath
-    if (← (entry.isSameFile file).toBaseIO) matches .ok true then return .ok {}
-    if ← cache.restoreServiceOutput out descr file then return .ok {}
-    let result ← if (← file.pathExists) && (← saveMaterializedArtifact (some cache) out file descr) then
-        pure (.ok {})
-      else do
-        let result ← materializeFiles s epoch #[(out.digest, file, out.executable)] #[out.digest]
-        if result.isOk then
-          unless ← saveMaterializedArtifact (some cache) out file descr do
-            removeFileIfExists file
-            clearFileHash file
-            error s!"{file}: the fetched output does not match its service digest and Lake hash"
-        pure result
+    if ← cache.reuseHeldOutput out descr file then return .ok {}
+    let result ← materializeFiles s epoch #[(out.digest, file, out.executable)] #[out.digest]
+    if result.isOk then
+      unless ← saveMaterializedArtifact (some cache) out file descr do
+        removeFileIfExists file
+        clearFileHash file
+        error s!"{file}: the fetched output does not match its service digest and Lake hash"
     if result.isOk then
       unless (← (entry.isSameFile file).toBaseIO) matches .ok true do
         unless ← cache.restoreServiceOutput out descr file do
@@ -2058,11 +2065,7 @@ public def fetchNativeFiles (files : Array FilePath) : JobM Unit := do
     let shared := (← native.pkg.isArtifactCacheWritable) && (← native.pkg.restoreAllArtifacts)
     let cache? ← if shared then some <$> getLakeCache else pure none
     if let some cache := cache? then
-      let restored ← cache.withServiceOutputLock output.digest.hash do
-        let entry := cache.artifactDir / descr.relPath
-        if (← (entry.isSameFile file).toBaseIO) matches .ok true then return true
-        cache.restoreServiceOutput output descr file
-      if restored then continue
+      if ← cache.withServiceOutputLock output.digest.hash (cache.reuseHeldOutput output descr file) then continue
     else if ← file.pathExists then
       continue
     let outcome ← IO.mkRef (RemoteOutcome.error "materialize")
