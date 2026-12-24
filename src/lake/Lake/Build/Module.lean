@@ -2950,23 +2950,30 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
         give {computed.text}; it gets no store entry ({check.misses.size} of {check.checked} answers differ)"
       return
   let some tc := (← (ctx.usage.toolchain.atomically get : BaseIO _)).bind (·.toOption) | return
-  let outputs ← Lake.Usage.outputParts.mapM fun part => do
-    if part == "log" then
-      return (part, some (← store.putBytes (toJson (log.filter (·.level ≥ .info))).compress.toUTF8))
-    match files.find? (·.1 == part) with
-    | some (_, file) => return (part, some (← store.putFile file))
-    | none => return (part, none)
-  let entry : Lake.Usage.Entry := {
-    module := mod.name, identity := Lake.Usage.compileIdentity spec
-    trace := ← store.putBytes bytes, contrib := ← store.putFile qcontrib
-    reads := ← (if checks.isEmpty then pure none else some <$> store.putBytes
-      (Lake.Usage.canonicalJson (ReadCheck.toJsonSet (checks.map (·.rooted (store.readRoots spec))))).toUTF8 :
-      IO (Option Sha256))
-    times := ← qtimes?.mapM (fun f => (store.putFile f : IO _)), commands := none
-    outputs, toolchain := tc.githash, compiler := tc.compilerDigest, writer := "lake", commit := none
-    createdAt := ← utcNowText
-  }
-  (ctx.usage.entries.atomically (modify (·.push entry)) : BaseIO Unit)
+  if (← (ctx.usage.storeUnwritable.atomically get : BaseIO _)).isSome then return
+  -- A store that cannot be written fails no compile: its first failure is kept for the build's one warning
+  -- (`writeUsageEntries`), and no entry is written from then on
+  let put : IO Lake.Usage.Entry := do
+    let outputs ← Lake.Usage.outputParts.mapM fun part => do
+      if part == "log" then
+        return (part, some (← store.putBytes (toJson (log.filter (·.level ≥ .info))).compress.toUTF8))
+      match files.find? (·.1 == part) with
+      | some (_, file) => return (part, some (← store.putFile file))
+      | none => return (part, none)
+    return {
+      module := mod.name, identity := Lake.Usage.compileIdentity spec
+      trace := ← store.putBytes bytes, contrib := ← store.putFile qcontrib
+      reads := ← (if checks.isEmpty then pure none else some <$> store.putBytes
+        (Lake.Usage.canonicalJson (ReadCheck.toJsonSet (checks.map (·.rooted (store.readRoots spec))))).toUTF8 :
+        IO (Option Sha256))
+      times := ← qtimes?.mapM (fun f => (store.putFile f : IO _)), commands := none
+      outputs, toolchain := tc.githash, compiler := tc.compilerDigest, writer := "lake", commit := none
+      createdAt := ← utcNowText
+    }
+  match ← put.toBaseIO with
+  | .ok entry => (ctx.usage.entries.atomically (modify (·.push entry)) : BaseIO Unit)
+  | .error e =>
+    (ctx.usage.storeUnwritable.atomically (modify (· <|> some s!"{store.root}: {e}")) : BaseIO Unit)
 
 /--
 Notes the SHA-256 of the module's `.qcontrib` as the job that made or kept its outputs `arts` recorded it
