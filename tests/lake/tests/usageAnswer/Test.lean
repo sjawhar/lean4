@@ -71,13 +71,15 @@ def keyedCases : Array KeyedCase := #[
    add := fun n c => {c with consts := #[constRow 0 .semantic (kinds := (n + 1).toUInt8)]}},
   {q := {kind := .ns, names := #[`N]}, ordered := false,
    add := fun n c => {c with namespaces := #[(.plain, `N, if n == 0 then .public else .private)]}},
-  {q := {kind := .entry, names := #[`ext, `X]}, add := fun n c => {c with entries := #[(`ext, `X, dig n)]}},
-  {q := {kind := .scope, names := #[`ext, `N]}, add := fun n c => {c with scopedEntries := #[(`ext, `N, dig n)]}},
-  {q := {kind := .index, names := #[`ext], words := #[1, 2]}, add := fun n c => {c with index := #[(`ext, #[1, 2], dig n)]}},
-  {q := {kind := .inst, names := #[`C]}, add := fun n c => {c with instances := #[(`C, dig n)]}},
+  {q := {kind := .entry, names := #[`ext, `X]}, add := fun n c => {c with entries := #[(.plain, `ext, `X, dig n)]}},
+  {q := {kind := .scope, names := #[`ext, `N]},
+   add := fun n c => {c with scopedEntries := #[(.plain, `ext, `N, dig n)]}},
+  {q := {kind := .index, names := #[`ext], words := #[1, 2]},
+   add := fun n c => {c with index := #[(`ext, #[1, 2], dig n)]}},
+  {q := {kind := .inst, names := #[`C]}, add := fun n c => {c with instances := #[(.plain, `C, dig n)]}},
   {q := {kind := .code, names := #[`X]}, add := fun n c => {c with code := #[(`X, dig n)]}},
   {q := {kind := .spec, words := #[5, 6]}, add := fun n c => {c with spec := #[(#[5, 6], dig n)]}},
-  {q := {kind := .whole, names := #[`ext]}, add := fun n c => {c with whole := #[(`ext, dig n)]}},
+  {q := {kind := .whole, names := #[`ext]}, add := fun n c => {c with whole := #[(.plain, `ext, dig n)]}},
   {q := {kind := .tables}, add := fun n c => {c with tables := some (dig n)}},
   {q := {kind := .inits}, add := fun n c => {c with inits := some (dig n)}}]
 
@@ -146,21 +148,23 @@ def main : IO UInt32 := do
   -- `extra B`: B's module digest, which any section of B moves and A does not
   let qe : Question := {kind := .extra, names := #[`B]}
   let e0 ← answerOf #[a, b] #[`A, `B] qe
-  let e1 ← answerOf #[a, {b with whole := #[(`ext, dig 0)]}] #[`A, `B] qe
-  let e2 ← answerOf #[{a with whole := #[(`ext, dig 0)]}, b] #[`A, `B] qe
+  let e1 ← answerOf #[a, {b with whole := #[(.plain, `ext, dig 0)]}] #[`A, `B] qe
+  let e2 ← answerOf #[{a with whole := #[(.plain, `ext, dig 0)]}, b] #[`A, `B] qe
   check failures (e0.digest != e1.digest) "extra B: changes with B's records"
   check failures (e0.digest == e2.digest) "extra B: does not change with A's records"
   -- `header B`
   let qh : Question := {kind := .header, names := #[`B]}
-  let h0 ← answerOf #[a, {b with header := dig 0}] #[`A, `B] qh
-  let h1 ← answerOf #[a, {b with header := dig 1}] #[`A, `B] qh
-  let h2 ← answerOf #[{a with header := dig 1}, {b with header := dig 0}] #[`A, `B] qh
+  let hdr (n : Nat) (c : Contrib) : Contrib := {c with header := #[(.plain, dig n)]}
+  let h0 ← answerOf #[a, hdr 0 b] #[`A, `B] qh
+  let h1 ← answerOf #[a, hdr 1 b] #[`A, `B] qh
+  let h2 ← answerOf #[hdr 1 a, hdr 0 b] #[`A, `B] qh
   check failures (h0.digest != h1.digest && h0.digest == h2.digest) "header B: B's header, not A's"
   -- `modEntries ext B`
   let qm : Question := {kind := .modEntries, names := #[`ext, `B]}
-  let m0 ← answerOf #[a, {b with modEntries := #[(`ext, dig 0)]}] #[`A, `B] qm
-  let m1 ← answerOf #[a, {b with modEntries := #[(`ext, dig 1)]}] #[`A, `B] qm
-  let m2 ← answerOf #[{a with modEntries := #[(`ext, dig 1)]}, {b with modEntries := #[(`ext, dig 0)]}] #[`A, `B] qm
+  let me (n : Nat) (c : Contrib) : Contrib := {c with modEntries := #[(.plain, `ext, dig n)]}
+  let m0 ← answerOf #[a, me 0 b] #[`A, `B] qm
+  let m1 ← answerOf #[a, me 1 b] #[`A, `B] qm
+  let m2 ← answerOf #[me 1 a, me 0 b] #[`A, `B] qm
   check failures (m0.digest != m1.digest && m0.digest == m2.digest) "modEntries ext B: B's entries, not A's"
   -- `allConsts`
   let qa : Question := {kind := .allConsts}
