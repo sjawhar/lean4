@@ -29,12 +29,15 @@ public structure SelfCheck where
 
 public def SelfCheck.ok (s : SelfCheck) : Bool := s.misses.isEmpty
 
-/-- Compares each answer `trace` recorded with the answer the closure's records give (`answerer`). -/
+/-- Compares each answer `trace` recorded with the answer the closure's records give (`answerer`), digest for digest:
+the check is whether the two evaluations agree, not whether the answer holds. Both giving the unvouched marker agree
+(the decision never keeps on that question, since `Answer.holds` refuses the marker); the marker on one side only is
+a miss. -/
 public def SelfCheck.compare (trace : Trace) (answerer : Answerer) : BaseIO SelfCheck := do
   let mut misses := #[]
   for (q, d) in trace.questions do
     let now ← answerer.answer q
-    unless now.holds d do misses := misses.push (q, Answer.ofDigest d, now)
+    unless now.digest == d do misses := misses.push (q, Answer.ofDigest d, now)
   return {module := trace.module, checked := trace.questions.size, misses}
 
 /--

@@ -1128,14 +1128,15 @@ cg_raise_check() {
   uf_expect T.J none
 }
 
-# An extension entry that holds an `IO.Ref`: `objDigest` cannot see into the referenced value, so the entry's item is
+# An extension entry that holds an `IO.Ref` (inside an `Option`, whose default `none` gives `find?` its `Inhabited`;
+# `IO.Ref` has none): `objDigest` cannot see into the referenced value, so the entry's item is
 # the unvouched marker, and every answer computed from it is too, which never holds. A's entry's referenced value
 # changes from 23 to 24 and B prints it: B compiles. Twin: B reads nothing of the extension (a toolchain-built
 # `MapDeclarationExtension`, whose import reads nothing): kept.
 ref_files() {
   uf_lib
   uf_w T/E.lean 'import Lean' \
-    'initialize refMap : Lean.MapDeclarationExtension (IO.Ref Nat) ← Lean.mkMapDeclarationExtension `refMap'
+    'initialize refMap : Lean.MapDeclarationExtension (Option (IO.Ref Nat)) ← Lean.mkMapDeclarationExtension `refMap'
   ref_a 23
   uf_w T/B.lean 'import T.A' "$1"
   uf_w T/C.lean 'import T.B' '#check (b0 : Nat)'
@@ -1143,9 +1144,9 @@ ref_files() {
 }
 ref_a() {
   uf_w T/A.lean 'import T.E' 'def aRef : Nat := 0' 'run_cmd do' "  let r ← IO.mkRef ($1 : Nat)" \
-    "  Lean.modifyEnv (refMap.insert · \`aRef r)"
+    "  Lean.modifyEnv (refMap.insert · \`aRef (some r))"
 }
-ref_b_reads=$'def b0 : Nat := 0\nrun_cmd do\n  match refMap.find? (← Lean.getEnv) `aRef with\n  | some r => Lean.logInfo m!"ref: {← r.get}"\n  | none => Lean.logInfo "no ref"'
+ref_b_reads=$'def b0 : Nat := 0\nrun_cmd do\n  match refMap.find? (← Lean.getEnv) `aRef with\n  | some (some r) => Lean.logInfo m!"ref: {← r.get}"\n  | _ => Lean.logInfo "no ref"'
 ref_entry_s0() { ref_files "$ref_b_reads"; }
 ref_entry_s1() { ref_a 24; }
 ref_entry_check() { uf_expect T.B compile question; }
