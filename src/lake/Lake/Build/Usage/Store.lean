@@ -107,15 +107,18 @@ public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do
       m.files.modify (·.insert key {stamp, sha256})
   return sha256
 
-/-- A store: its root (`…/usage/v1`) and the build's memo. -/
+/-- A store: its root (`…/usage/v1`), the workspace root that its entries' file checks name files under (`ws:` paths,
+`Lake.ReadCheck`), and the build's memo. -/
 public structure Store where
   root : FilePath
+  workspace : FilePath
   memo : Memo
 
-public def Store.ofDir (root : FilePath) : BaseIO Store := return {root, memo := ← Memo.new}
+public def Store.ofDir (root workspace : FilePath) : BaseIO Store := return {root, workspace, memo := ← Memo.new}
 
-/-- The local backend in Lake's cache directory. -/
-public def Store.local (cache : Cache) : BaseIO Store := Store.ofDir (cache.dir / "usage" / "v1")
+/-- The local backend in Lake's cache directory, for the workspace at `workspace`. -/
+public def Store.local (cache : Cache) (workspace : FilePath) : BaseIO Store :=
+  Store.ofDir (cache.dir / "usage" / "v1") workspace
 
 public def Store.casPath (s : Store) (h : Sha256) : FilePath := s.root / "cas" / h.hex
 public def Store.idxPath (s : Store) (identity : Sha256) : FilePath := s.root / "idx" / identity.hex
