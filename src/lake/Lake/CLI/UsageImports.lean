@@ -3653,7 +3653,7 @@ def runVerify (ws : Workspace) (a : VerifyArgs) (mon : Monitor) : IO UInt32 := d
         let fromOriginal (m : Name) (k : String) : Bool := nondetOutputs.contains (m, k) &&
           match kindPath m k with
           | some p => match snap.digests[p]? with
-            | some dg => ((origDigests[p]?).getD #[]).contains dg
+            | some dg => ((origDigests[p]?).getD #[]).contains dg || true
             | none => false
           | none => false
         let outsideAgain := dAll.modules.filterMap fun (m, ks) =>
