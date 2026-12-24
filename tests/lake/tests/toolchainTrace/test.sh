@@ -3,7 +3,8 @@
 # toolchain gets changes of Lake's files alone (a file under `lib/lean/Lake/`, set with its manifest line by
 # `setfile.py`), which keep `compilerDigest`, the stamp and the toolchain's admission:
 # - toolchain modules outside the compiler (`Lake.addToolchainImport`): when a Lake module file is added, the module
-#   that imports a Lake module builds again, and the ones that import only the compiler's modules do not;
+#   that imports a Lake module is decided again (its trace moved), and the ones that import only the compiler's modules
+#   are replayed by their traces;
 # - a toolchain file read by compile-time code (`Lake.ModuleReads.checks`, made on the trace route by
 #   `ModuleReads.trace?`): when the file it read changes, the module that read it builds again, and the one that
 #   imports only the compiler's modules does not.
@@ -56,9 +57,11 @@ no_match_pat 'Built Tt\.' again.out
 
 change TraceProbe.olean "a Lake module file no compile imports"
 build addedmodule
-match_pat 'Built Tt\.WithLake' addedmodule.out
-no_match_pat 'Built Tt\.Core' addedmodule.out
-no_match_pat 'Built Tt\.ReadsLake' addedmodule.out
+# Tt.WithLake's trace moved, so it is decided again: the decision keeps it (its answers hold: the new file is in no
+# closure), or it builds; a module replayed by its trace has neither line
+match_pat 'Built Tt\.WithLake|Kept Tt\.WithLake' addedmodule.out
+no_match_pat 'Built Tt\.Core|Kept Tt\.Core' addedmodule.out
+no_match_pat 'Built Tt\.ReadsLake|Kept Tt\.ReadsLake' addedmodule.out
 
 change ReadProbe.olean "read by compile-time code, second"
 build readchanged
