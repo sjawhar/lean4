@@ -540,7 +540,7 @@ def listedFilesCached (root : String) : IO (Std.HashSet String) := do
 /--
 The verdict on an observation of the path `p` in the toolchain (`#[p, op, phases, state, dev, ino, created, read]`):
 `some none`, keyed by the toolchain's identity, for a load by the import loader alone (phase `h`) of a file the
-toolchain's manifest lists (`listed`, by its real path, `Lean.ReadRecord.keyedByToolchain`), and on the build service
+toolchain's manifest lists (`listed`, by its real path, `Lean.ReadRecord.filterEntries`), and on the build service
 (`identity` false), where the service's writer left out every such load and the paths name no file here, for any load
 by the import loader; `some (some c)`, keyed with the check `c`, where the observation tells what the compile saw: that
 a lookup found nothing, the kind an existence check found, the bytes an open or a digest read, or the bytes of a file it
@@ -612,7 +612,7 @@ scratch directory, or where the compile allocated that object (device and inode)
 the object, whose inode a later allocation of the compile can reuse. Any other leaves the compile with no key.
 
 A record of another version, or an entry that is not eight strings, is an unknown record. The record leaves out the
-observations that the toolchain's identity determines (`Lean.ReadRecord.keyedByToolchain`), and names the fields of the
+observations that the toolchain's identity determines (`Lean.ReadRecord.filterEntries`), and names the fields of the
 directories it left them out under (`filtered`; a record without the field is taken to have left them out under both
 its `sysroot` and its `libDir`). Each such directory must be under a directory whose observations Lake keys by the
 toolchain's identity (the toolchain Lake runs, and those of the record's directories that are it by their real paths,
@@ -873,9 +873,10 @@ def checkRecordFilter (kind : String) (j : Json) (inp : ReadInputs) (full : Read
   let importNames : Std.HashSet String := inp.imports.fold (init := {}) fun s n _ => s.insert n
   let service := kind == "service"
   let handed? := if service || plant == .handedLocal then some importNames else none
-  let listed ← Lean.ReadRecord.listedFiles (str "sysroot")
   let (kept, filtered) ←
-    Lean.ReadRecord.filterEntries (str "cwd") (str "sysroot") (str "libDir") reads plant handed? listed
+    Lean.ReadRecord.filterEntries (str "cwd") (str "sysroot") (str "libDir") reads plant handed?
+  -- What the manifest lists, from its full parse: the oracle the writer's own lookup is checked against
+  let listed ← Lean.ReadRecord.listedFiles (str "sysroot")
   let written := (j.setObjVal! "reads" (Lean.toJson kept)).setObjVal! "filtered" (Lean.toJson filtered)
   let v ← ModuleReads.classify written inp
   -- The observations left out, in order: the writer keeps the order of those it keeps

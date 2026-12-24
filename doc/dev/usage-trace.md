@@ -595,7 +595,7 @@ observation only when the module's key determines its result, or a check of the 
 (`Lake.ReadCheck`: `path`, `op`, `expect`, where `expect` is `absent`, `kind:<kind>`, `bytes:<count>:<fnv>`,
 `prefix:<count>:<fnv>`, `sha256:<hex>` or `names:<n1/n2/…>`). Under the toolchain, only the import loader's own
 loads (phase `h`) of files the manifest lists are keyed by the toolchain's identity, and the record's writer leaves
-them out (`Lean.ReadRecord.keyedByToolchain`); a read of a toolchain file by compile-time code gets a check of its
+them out (`Lean.ReadRecord.filterEntries`); a read of a toolchain file by compile-time code gets a check of its
 bytes. A compile-phase load of an import artifact is never keyed: the key holds the import's answers to the compile's
 questions, not its bytes. A socket operation (`tcp`, `udp`), a query of the machine's state (`system`), and an object
 mapped after startup that matched no file give no key. The module's record (`reads.json`, format 3,
