@@ -244,6 +244,13 @@ def cmd_records(args):
     return 0
 
 
+def drain(stream):
+    """Reads a stream to its end: tarfile stops at a tar's end marker, and zstd, still writing the record padding after
+    it, would die of SIGPIPE when the pipe closed early."""
+    for _ in iter(lambda: stream.read(1 << 20), b''):
+        pass
+
+
 def count_archive(path, exts=None):
     """{extension: records} of a records archive, or the reason it reads UNKNOWN."""
     proc = subprocess.Popen(['zstd', '-dc', '-q', str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -254,6 +261,7 @@ def count_archive(path, exts=None):
                 if member.isfile():
                     ext = record_ext(member.name, exts) if exts else member.name.rsplit('/', 1)[-1].partition('.')[2]
                     counts[ext or 'other'] = counts.get(ext or 'other', 0) + 1
+        drain(proc.stdout)
     except (tarfile.TarError, OSError, EOFError) as e:
         error = f'{type(e).__name__}: {e}'
     finally:
@@ -301,6 +309,7 @@ def zstd_members(path):
         with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
             yield (m.name for m in tar if m.isfile())
     finally:
+        drain(proc.stdout)
         proc.stdout.close()
         proc.wait()
 
@@ -642,6 +651,14 @@ def selftest():
         broken = work / 'broken.tar.zst'
         broken.write_bytes(archive.read_bytes()[:40])
         check('an unreadable records archive reads UNKNOWN', str(count_archive(broken)).startswith(UNKNOWN))
+        # a tar stream with data after its end marker (a writer's record padding): the reader stops at the marker, and
+        # zstd still writes; a reader that closes the pipe then sees zstd die of SIGPIPE
+        padded = work / 'padded.tar.zst'
+        raw = subprocess.run(['zstd', '-dc', '-q', str(archive)], capture_output=True, check=True).stdout
+        subprocess.run(['zstd', '-q', '-c'], input=raw + b'\0' * (4 << 20), stdout=open(padded, 'wb'), check=True)
+        check('records read back past trailing padding', count_archive(padded) == {'usage': 8})
+        with zstd_members(padded) as members:
+            check('members listed past trailing padding', len(list(members)) == 8)
         _, esum = compute_truth({}, outs['head'])
         check('a build with no module: every figure UNKNOWN', str(esum['known_changed']).startswith(UNKNOWN)
               and all(str(v).startswith(UNKNOWN) for v in esum['classes'].values()))

@@ -59,14 +59,16 @@ print(json.dumps({"node": os.environ.get("NODE_NAME", "UNKNOWN"), "cpu_model": c
                   "mem_gib": round(mem / (1 << 20))}))' > "$OUT/machine.json"
 cat "$OUT/machine.json"
 
-# The toolchain: an install tree, bin/lean at its top or one directory down
+# The toolchain: an install tree, bin/lean at its top or one directory down, or a fast-loop tree's stage 1
 get "$(input toolchain object)" "$(input toolchain generation)" "$S/in/toolchain.tar.zst" || exit 2
 echo "$(input toolchain sha256)  $S/in/toolchain.tar.zst" | sha256sum --check --strict || exit 2
 mkdir -p "$S/tc"
 zstd -dc -q "$S/in/toolchain.tar.zst" | tar -x -C "$S/tc" || exit 2
 rm -f "$S/in/toolchain.tar.zst"
 TC=
-for c in "$S/tc" "$S"/tc/*; do [ -x "$c/bin/lean" ] && [ -x "$c/bin/lake" ] && { TC=$c; break; }; done
+for c in "$S/tc" "$S"/tc/* "$S"/tc/*/build/release/stage1; do
+  [ -x "$c/bin/lean" ] && [ -x "$c/bin/lake" ] && { TC=$c; break; }
+done
 [ -n "$TC" ] || { echo "the toolchain holds no bin/lean and bin/lake"; exit 2; }
 "$TC/bin/lean" --githash > "$OUT/lean-githash.txt" && "$TC/bin/lake" --version > "$OUT/lake-version.txt" || exit 2
 stamp "toolchain $(cat "$OUT/lean-githash.txt") at $TC"
@@ -77,6 +79,12 @@ for side in base head; do
   get "$(input sources "$side" object)" "$(input sources "$side" generation)" "$S/in/$side.tar.zst" || exit 2
   got=$(stat -c %s "$S/in/$side.tar.zst")
   [ "$got" = "$(input sources "$side" size)" ] || { echo "$side source: $got bytes, not $(input sources "$side" size)"; exit 2; }
+done
+# The patches: each applied, in every build, to its directory of the tree once Lake has fetched the dependencies
+npatches=$(input patches | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')
+for i in $(seq 0 $((npatches - 1))); do
+  get "$(input patches "$i" object)" "$(input patches "$i" generation)" "$S/in/patch-$i.diff" || exit 2
+  echo "$(input patches "$i" sha256)  $S/in/patch-$i.diff" | sha256sum --check --strict || exit 2
 done
 stamp inputs
 
@@ -120,6 +128,16 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
   if [ -f "$TREE/tools/clang/install.sh" ]; then
     LEAN_CC=$(cd "$TREE" && benv bash tools/clang/install.sh "$S/clang/$(sha256sum < tools/clang/pin.sh | cut -c1-16)" |
       tail -n 1) && [ -x "$LEAN_CC" ] || { echo "$name: tools/clang/install.sh failed"; return 2; }
+  fi
+  if [ "$npatches" -gt 0 ]; then
+    # Lake fetches the dependencies (into .lake/packages) when it loads the workspace
+    (cd "$TREE" && benv lake env true) > "$dir/deps.log" 2>&1 || { echo "$name: Lake did not fetch the dependencies"; return 2; }
+    for i in $(seq 0 $((npatches - 1))); do
+      (cd "$TREE/$(input patches "$i" dir)" && export GIT_CEILING_DIRECTORIES=$S &&
+        git apply --check "$S/in/patch-$i.diff" && git apply "$S/in/patch-$i.diff") ||
+        { echo "$name: patch $i does not apply in $(input patches "$i" dir)"; return 2; }
+    done
+    stamp "$name: $npatches patch(es) applied"
   fi
   stamp "$name: build of ${TARGETS[*]} (LEAN_CC=${LEAN_CC:-none}, ${BUILD_ENV[*]})"
   (cd "$TREE" && DECISIONS=$dir/decisions.jsonl benv bash tools/lb.sh "${TARGETS[@]}" -v) > "$dir/build.log" 2>&1

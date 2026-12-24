@@ -6,6 +6,10 @@
 #                         targets than the run's is the corpus RUN.tDIGEST (DIGEST: of the sorted targets)
 #   --toolchain OBJ@GEN#SHA256  the toolchain archive in the build bucket; default: the newest one a release-integration
 #                         build of REV uploaded (out/linux/release-integration/REV/build/*/*/toolchain-receipt.json)
+#   --toolchain-from release|tree  release (default): as above; tree: else the newest fast-loop tree of REV
+#                         (out/linux/release-integration/REV/trees/*.json), an incremental build of stage 1
+#   --patch DIR=FILE      a patch (git diff, paths relative to DIR) applied in every build to DIR of the tree, after
+#                         Lake fetched the dependencies (repeat it); such a capture is the corpus CORPUS.pDIGEST
 #   --source-from store|github  store (default): the stored `git archive` of each commit, else its GitHub tarball;
 #                         github: always the GitHub tarball, stored under a name of its own
 #   --exts 'EXT ...'      the record extensions to collect (default: every record kind, old and new)
@@ -24,8 +28,8 @@ EXTS_DEFAULT='qtrace qcontrib qtimes setup.json compile.json usepack usage resol
   reads.json'
 
 die() { echo "submit.sh: $*" >&2; exit 2; }
-run='' base='' head='' rev='' aa=false dry=false source_from=store toolchain='' exts=$EXTS_DEFAULT
-targets=() envs=()
+run='' base='' head='' rev='' aa=false dry=false source_from=store toolchain='' toolchain_from=release exts=$EXTS_DEFAULT
+targets=() envs=() patches=()
 cpu=60 memory=240Gi scratch=600Gi deadline=43200 klass=default
 while [ $# -gt 0 ]; do
   case $1 in
@@ -40,6 +44,8 @@ while [ $# -gt 0 ]; do
     --rev) rev=$2 ;;
     --target) targets+=("$2") ;;
     --toolchain) toolchain=$2 ;;
+    --toolchain-from) toolchain_from=$2 ;;
+    --patch) patches+=("$2") ;;
     --source-from) source_from=$2 ;;
     --exts) exts=$2 ;;
     --env) envs+=("$2") ;;
@@ -62,6 +68,11 @@ else
 fi
 case $source_from in store|github) ;; *) die "--source-from $source_from: store or github" ;; esac
 case $klass in default|spot) ;; *) die "--class $klass: default or spot" ;; esac
+case $toolchain_from in release|tree) ;; *) die "--toolchain-from $toolchain_from: release or tree" ;; esac
+for p in "${patches[@]+"${patches[@]}"}"; do
+  [[ $p == *=* && ${p%%=*} != /* && /${p%%=*}/ != */../* ]] || die "--patch $p is not DIR=FILE with DIR inside the tree"
+  [ -f "${p#*=}" ] || die "--patch $p: no file ${p#*=}"
+done
 [[ $deadline =~ ^[0-9]+$ ]] || die "--deadline $deadline is not a number of seconds"
 for e in "${envs[@]+"${envs[@]}"}"; do [[ $e == [A-Za-z_]*=* ]] || die "--env $e is not K=V"; done
 [ ${#envs[@]} -gt 0 ] || envs=(LAKE_USAGE_CUTOFF=true)
@@ -119,15 +130,33 @@ if [ -n "$run" ]; then
 else
   corpus=${base:0:12}-${head:0:12}.t$tdigest
 fi
+# The patches, stored under in/ by their SHA-256
+: > "$work/patches.tsv"
+for p in "${patches[@]+"${patches[@]}"}"; do
+  psha=$(sha256sum < "${p#*=}" | cut -c1-64)
+  pobj=$IN/patches/$psha.diff
+  exists "$pobj" || gcloud storage cp -q "${p#*=}" "$(gs "$pobj")"
+  printf '%s\t%s\t%s\t%s\n' "${p%%=*}" "$pobj" "$(describe "$pobj" generation)" "$psha" >> "$work/patches.tsv"
+done
+[ ! -s "$work/patches.tsv" ] || corpus=$corpus.p$(cut -f1,4 "$work/patches.tsv" | sort | sha256sum | cut -c1-8)
 prefix=$OUTROOT/$corpus/$rev12
 ! exists "$prefix/summary.json" || die "$(gs "$prefix/summary.json") exists: this corpus was captured with $rev12"
 
 # The toolchain, copied into in/ (a build Job reads no out/ object). Of the toolchains release-integration builds of REV
-# uploaded, a `main` Job's (the one Lean's full suite ran on) comes first, then the newest.
+# uploaded, a `main` Job's (the one Lean's full suite ran on) comes first, then the newest; with --toolchain-from tree,
+# when there is none, the newest fast-loop tree of REV (its stage 1 is under src/build/release/stage1).
+tc_kind=given
 if [ -z "$toolchain" ]; then
+  tc_kind=release-integration
   gcloud storage ls "$(gs "out/linux/release-integration/$rev/build/*/*/toolchain-receipt.json")" \
-    > "$work/receipts.txt" 2>/dev/null ||
-    die "no release-integration build of $rev uploaded a toolchain: give --toolchain"
+    > "$work/receipts.txt" 2>/dev/null || : > "$work/receipts.txt"
+  if [ ! -s "$work/receipts.txt" ] && [ "$toolchain_from" = tree ]; then
+    tc_kind=fast-loop-tree
+    gcloud storage ls "$(gs "out/linux/release-integration/$rev/trees/*.json")" > "$work/receipts.txt" 2>/dev/null ||
+      : > "$work/receipts.txt"
+  fi
+  [ -s "$work/receipts.txt" ] ||
+    die "no release-integration build of $rev uploaded a toolchain: give --toolchain, or --toolchain-from tree"
   while read -r url; do gcloud storage cat "$url"; echo; done < "$work/receipts.txt" > "$work/receipts.jsonl"
   toolchain=$(python3 -c 'import json, sys
 rs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
@@ -196,18 +225,20 @@ env RUN="$run" CORPUS="$corpus" BASE="$base" HEAD="$head" REV="$rev" AA="$aa" EX
   TC_GEN="$tc_gen" TC_SHA="$tc_sha" BASE_OBJ="$base_obj" BASE_GEN="$(describe "$base_obj" generation)" \
   BASE_SIZE="$(describe "$base_obj" size)" HEAD_OBJ="$head_obj" HEAD_GEN="$(describe "$head_obj" generation)" \
   HEAD_SIZE="$(describe "$head_obj" size)" SOURCE_FROM="$source_from" PREFIX="$prefix" SESSION="$session" \
-  TITLE="$title" CPU="$cpu" MEMORY="$memory" SCRATCH="$scratch" DEADLINE="$deadline" CLASS="$klass" \
-  python3 - "$work/targets.txt" "$work/envs.txt" "$RUN_DIR/inputs.json" <<'PY'
+  TITLE="$title" CPU="$cpu" MEMORY="$memory" SCRATCH="$scratch" DEADLINE="$deadline" CLASS="$klass" TC_KIND="$tc_kind" \
+  python3 - "$work/targets.txt" "$work/envs.txt" "$work/patches.tsv" "$RUN_DIR/inputs.json" <<'PY'
 import json, os, sys
 e = os.environ
-targets, envs, out = sys.argv[1:]
+targets, envs, patches, out = sys.argv[1:]
 inputs = {
     'purpose': "LINUX-2693 usage capture: cold builds of a machcsl-riscv run's base and head (and A/A) with one toolchain",
     'run': e['RUN'] or None, 'corpus': e['CORPUS'], 'base': e['BASE'], 'head': e['HEAD'],
     'targets': open(targets).read().split(), 'rev': e['REV'], 'rev12': e['REV'][:12], 'aa': e['AA'] == 'true',
     'exts': e['EXTS'].split(),
     'build_env': dict(line.split('=', 1) for line in open(envs).read().splitlines() if line),
-    'toolchain': {'object': e['TC_OBJ'], 'generation': e['TC_GEN'], 'sha256': e['TC_SHA']},
+    'toolchain': {'object': e['TC_OBJ'], 'generation': e['TC_GEN'], 'sha256': e['TC_SHA'], 'kind': e['TC_KIND']},
+    'patches': [dict(zip(('dir', 'object', 'generation', 'sha256'), line.split('\t')))
+                for line in open(patches).read().splitlines() if line],
     'sources': {side: {'object': e[f'{p}_OBJ'], 'generation': e[f'{p}_GEN'], 'size': e[f'{p}_SIZE']}
                 for side, p in (('base', 'BASE'), ('head', 'HEAD'))},
     'source_from': e['SOURCE_FROM'], 'output_prefix': e['PREFIX'],
