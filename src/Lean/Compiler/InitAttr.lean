@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.AddDecl
 public import Lean.Elab.InfoTree.Main
+import Lean.Util.ModuleUsage.StrictBase
 import Init.Data.Range.Polymorphic.Stream
 import Lean.Compiler.NameMangling
 import all Lean.Compiler.ModPkgExt  -- for `getModulePackageByIdxRaw?`
@@ -64,7 +65,9 @@ unsafe def registerInitAttrUnsafe (attrName : Name) (runAfterImport : Bool) (ref
         match getIOTypeArg initDecl.type with
         | none => throwError "initialization function `{initFnName}` must have type of the form `IO <type>`"
         | some initTypeArg =>
-          if decl.type == initTypeArg then pure initFnName
+          if decl.type == initTypeArg then
+            ModuleUsage.Strict.noteInit declName decl.type
+            pure initFnName
           else throwError "initialization function `{initFnName}` type mismatch"
       | none =>
         if isIOUnit decl.type then pure Name.anonymous
