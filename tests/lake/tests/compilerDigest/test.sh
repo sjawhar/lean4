@@ -12,7 +12,8 @@
 # again from that file, and not admitted once a listed file is edited in place with its size and modification time
 # kept; a writable one gets its own file and none in the fallback directory, and a manifest newer than its `.verified`
 # file is verified again; a copy of a verified toolchain (other inodes) is verified again and admitted, and a copy one of
-# whose files differs from the manifest is not.
+# whose files differs from the manifest is not; a toolchain whose `bin/lean` cannot run (so that verification cannot
+# compare its `--usage-slices` with `lib/lean/usage-slices.json`) is not.
 source ../common.sh
 
 ./clean.sh
@@ -94,8 +95,9 @@ printf 'def x : Nat := 1\n' > work/X.lean
 lean -o work/X.olean work/X.lean
 test_exp "$(stamp_of work/X.olean)" = "$STAMP"
 
-# Admission on copies of the synthetic tree `trees.py` built (`work/built`)
-cp -a work/built work/ro
+# Admission on copies of the synthetic tree `trees.py` built with a `bin/lean` that runs (`work/admit`): full
+# verification runs the toolchain's own `bin/lean --usage-slices`
+cp -a work/admit work/ro
 # The toolchain's own `.verified` cannot be written, by root either: a directory holds its name
 mkdir -p work/ro/lib/lean/compiler-digest.verified/x
 test_exp "$(admit work/ro work/fb-ro)" = admitted
@@ -119,7 +121,7 @@ OUT=$(admit work/ro work/fb-ro) && rc=0 || rc=$?
 echo "$OUT"
 test_exp "$rc" = 1
 grep -q 'Init/Prelude.olean: its stamp differs' <<<"$OUT"
-cp -a work/built work/rw
+cp -a work/admit work/rw
 test_exp "$(admit work/rw work/fb-rw)" = admitted
 test_exp -f work/rw/lib/lean/compiler-digest.verified
 test_exp ! -e work/fb-rw
@@ -152,3 +154,9 @@ OUT=$(admit work/rw-bad work/fb-bad) && rc=0 || rc=$?
 echo "$OUT"
 test_exp "$rc" = 1
 grep -q "Init/Prelude.olean: its bytes differ from the manifest's exact SHA-256" <<<"$OUT"
+# A toolchain whose `bin/lean` cannot run is not admitted: its slices cannot be read (the crafted ELF of `work/built`)
+cp -a work/built work/norun
+OUT=$(admit work/norun work/fb-norun) && rc=0 || rc=$?
+echo "$OUT"
+test_exp "$rc" = 1
+grep -qF 'work/norun/bin/lean: `--usage-slices` did not run' <<<"$OUT"
