@@ -105,7 +105,7 @@ with no warning (KEPT), else NO KEY:
                   `bin/lean --version`, and `IO.appPath`, an `exists` of `bin/lean`), which Lake keys with a check of
                   what the compile saw of the file (`Lake.ReadCheck`): KEPT, and the record that `lean --reads` writes
                   keeps the observation (only the import loader's own loads of listed files are left out,
-                  `Lean.ReadRecord.keyedByToolchain`), else RECORD; `data/other.txt` changes
+                  `Lean.ReadRecord.filterEntries`), else RECORD; `data/other.txt` changes
   tc-bvdecide     a theorem of `T.N` proved by `bv_decide`, which finds its solver, `cadical`, beside `IO.appPath` and
                   runs it: KEPT, and its `exists` of `bin/lean` is recorded and kept as `tc-apppath`'s is, else RECORD;
                   `data/other.txt` changes
