@@ -22,7 +22,7 @@ def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : Com
   source := {sha256 := sha256Bytes "source".toUTF8, size := 6}
   isModule := false, isPrelude := true, precompile := false, imports
   setup := {name := `M, importArts := ({} : NameMap ImportArtifacts).insert `A
-    {toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib")}}
+    ({toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib")} : ImportArtifacts)}
   leanPath := #[], leanFlags := #[], env := #[], plugins := #[], dynlibs := #[]
   compilerDigest := sha256Bytes "compiler".toUTF8, toolchainGithash := "g", toolchainDigest := "", release := ""
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
