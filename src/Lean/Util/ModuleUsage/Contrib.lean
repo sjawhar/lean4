@@ -29,17 +29,6 @@ command that set any key, its index and its rows (section tag, names, words, `En
 
 namespace Lean.ModuleUsage
 
-/-- What a namespace question answers when the namespace exists (C1 row 3). -/
-inductive NsVisibility where
-  | «private» | «public»
-  deriving BEq, Hashable, Inhabited, Repr
-
-def NsVisibility.tag : NsVisibility → UInt8
-  | .private => 1 | .public => 2
-
-def NsVisibility.ofTag? : UInt8 → Option NsVisibility
-  | 1 => some .private | 2 => some .public | _ => none
-
 /-- A constant as importers at one level see it: its kinds byte, and its digest per field (`Digest.absent` when the
 level holds none). -/
 structure ConstRow where
@@ -299,5 +288,50 @@ private def Contrib.decodeM : Dec Contrib := do
 bytes. -/
 def Contrib.decode? (bytes : ByteArray) : Except String Contrib :=
   Dec.run Contrib.decodeM bytes
+
+/-- Per name, the row of `rows` that an importer loading at `load` sees: the one at the highest level it sees. -/
+def visibleRows {α : Type} (load : LoadLevel) (rows : Array α) (level : α → LoadLevel) (name : α → Name) : Array α :=
+  let best : Std.HashMap Name α := rows.foldl (init := {}) fun m r =>
+    if !load.sees (level r) then m else
+    match m[name r]? with
+    | some p => if (level p).rank < (level r).rank then m.insert (name r) r else m
+    | none => m.insert (name r) r
+  (best.toArray.map (·.2)).qsort fun a b => Name.quickLt (name a) (name b)
+
+/-- Each question `c` holds an item under for an importer that loads it at `load`, with the item: what `c` gives the
+answer of each question that `Question.combine` answers (C1, R2: a module with no item under a key gives nothing). A
+constant gives its four `const` fields and its `resolve` item (`Answer.resolve` of this module and its kinds);
+`allConsts` and `allResolved` items cover every constant it shows at `load`. -/
+def Contrib.items (c : Contrib) (load : LoadLevel) : Array (Question × Digest) := Id.run do
+  let consts := visibleRows load c.consts (·.level) (·.name)
+  let mut out := #[]
+  for r in consts do
+    for (f, d) in #[(Field.semantic, r.semantic), (.exact, r.exact), (.value, r.value), (.sig, r.sig)] do
+      out := out.push ({ kind := .const, names := #[r.name], field := f }, d)
+    out := out.push ({ kind := .resolve, names := #[r.name] }, Answer.resolve c.module r.kinds)
+  for (_, n, v) in visibleRows load c.namespaces (·.1) (·.2.1) do
+    out := out.push ({ kind := .ns, names := #[n] }, Answer.visibility v)
+  for (x, y, d) in c.entries do out := out.push ({ kind := .entry, names := #[x, y] }, d)
+  for (x, y, d) in c.scopedEntries do out := out.push ({ kind := .scope, names := #[x, y] }, d)
+  for (x, d) in c.modEntries do out := out.push ({ kind := .modEntries, names := #[x, c.module] }, d)
+  for (x, w, d) in c.index do out := out.push ({ kind := .index, names := #[x], words := w }, d)
+  for (x, d) in c.instances do out := out.push ({ kind := .inst, names := #[x] }, d)
+  for (x, d) in c.code do out := out.push ({ kind := .code, names := #[x] }, d)
+  for (w, d) in c.spec do out := out.push ({ kind := .spec, words := w }, d)
+  for (x, d) in c.whole do out := out.push ({ kind := .whole, names := #[x] }, d)
+  unless consts.isEmpty do
+    out := out.push ({ kind := .allConsts }, Answer.tagged "allConsts" (·.varray consts fun e r =>
+      e.name r.name |>.digest r.semantic |>.digest r.exact))
+    out := out.push ({ kind := .allResolved }, Answer.tagged "allResolved" (·.varray consts fun e r =>
+      e.name r.name |>.u8 r.kinds))
+  if let some d := c.tables then out := out.push ({ kind := .tables }, d)
+  if let some d := c.inits then out := out.push ({ kind := .inits }, d)
+  out := out.push ({ kind := .header, names := #[c.module] }, c.header)
+  out := out.push ({ kind := .extra, names := #[c.module] }, c.moduleDigest)
+  return out
+
+/-- The item `c` holds under `q`'s key for an importer that loads it at `load` (`Contrib.items`), if any. -/
+def Contrib.item? (c : Contrib) (load : LoadLevel) (q : Question) : Option Digest :=
+  ((c.items load).find? (·.1 == q)).map (·.2)
 
 end Lean.ModuleUsage

@@ -1360,6 +1360,19 @@ public:
         return k;
     }
     bool insert(b_obj_arg n) { return insert_kept(n) != nullptr; }
+    /* What the set keeps for a name equal to `n`, or null. */
+    object * find(b_obj_arg n) const {
+        uint64_t h = lean_name_hash(n);
+        for (size_t i = h & m_mask; m_slots[i].m_name; i = (i + 1) & m_mask)
+            if (m_slots[i].m_name == n || (m_slots[i].m_hash == h && lean_name_eq(m_slots[i].m_name, n)))
+                return m_slots[i].m_name;
+        return nullptr;
+    }
+    void clear() {
+        for (size_t i = 0; i <= m_mask; i++)
+            if (m_slots[i].m_name) { lean_dec(m_slots[i].m_name); m_slots[i] = {nullptr, 0}; }
+        m_size = 0;
+    }
     /* The names, as a new array. */
     object * to_array() const {
         object * r = lean_alloc_array(m_size, m_size);
@@ -1392,6 +1405,7 @@ public:
         s = o;
         if (old) lean_dec(old);
     }
+    void clear() { for (object *& o : m_slots) if (o) { lean_dec(o); o = nullptr; } }
 };
 
 struct cached_names {
@@ -1404,7 +1418,58 @@ struct cached_names {
         cache.store(n);
         return k;
     }
+    void clear() { names.clear(); cache.clear(); }
 };
+
+/* The command the calling thread's recorded reads are attributed to (`Lean.usageCommand`): 0 while the thread runs
+no command's work, 1 for the compile's work outside its commands (its header and its outputs), `k + 2` for command `k`
+of the module. Set by the frontend and carried into the tasks a command spawns (`Lean.withUsageCommand`). */
+LEAN_THREAD_VALUE(uint64_t, g_usage_command, 0);
+
+/* A thread's record of what it has recorded for its current command (`g_usage_command`), emptied when that command
+changes, so that a read is recorded once per command and thread. */
+template<typename T> struct per_command {
+    uint64_t cmd = 0;
+    T value;
+    T & get() {
+        if (cmd != g_usage_command) { value.clear(); cmd = g_usage_command; }
+        return value;
+    }
+};
+
+/* What `lean_usage_attributed_reads` hands out: each read a thread recorded for the first time in its current command,
+with that command. `a` and `b` are kept names (`usage_keep`), `b` null when the read has one key or none. */
+struct attributed_read { uint64_t cmd; uint8_t kind; object * a; object * b; };
+static std::vector<attributed_read> * g_attributed = new std::vector<attributed_read>();
+static mutex g_attributed_mutex;
+
+/* The kinds of attributed reads, one per recorder (`Lean.AttributedRead`). */
+enum attributed_kind : uint8_t {
+    read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
+    read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
+    read_module_order, read_toolchain_info, read_modules_under_ir
+};
+
+void note_attributed(uint8_t kind, object * a, object * b) {
+    if (a) { lean_mark_mt(a); lean_inc(a); }
+    if (b) { lean_mark_mt(b); lean_inc(b); }
+    lock_guard<mutex> lock(g_attributed_mutex);
+    g_attributed->push_back({g_usage_command, kind, a, b});
+}
+
+/* A thread's flags reads (`read_found_all` and the like) recorded for its current command, one bit per kind. */
+struct flag_bits {
+    uint32_t bits = 0;
+    void clear() { bits = 0; }
+};
+MK_THREAD_LOCAL_GET_DEF(per_command<flag_bits>, get_seen_flags_cmd);
+/* Records a read of kind `kind`, which has no key, once per command and thread. */
+void note_flag(uint8_t kind) {
+    uint32_t & bits = get_seen_flags_cmd().get().bits;
+    if (bits & (uint32_t(1) << kind)) return;
+    bits |= uint32_t(1) << kind;
+    note_attributed(kind, nullptr, nullptr);
+}
 }
 
 /* The names whose defining module was looked up while usage recording is on (`Lean.noteResolved`). Each thread keeps
@@ -1418,7 +1483,7 @@ static atomic<bool> g_all_resolved(false);
 static mutex g_resolved_mutex;
 // Never freed, like the runtime's other process-wide name tables: no destructor runs on Lean objects at exit.
 static resolved_set * g_resolved = new resolved_set();
-MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_resolved);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_resolved_cmd);
 
 extern "C" LEAN_EXPORT obj_res lean_usage_enable_resolved() {
     g_resolved_on.store(true);
@@ -1430,15 +1495,20 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_resolved(b_obj_arg n, obj_arg x) 
     hb_plant();
     compile_heap_keep(n);
     compile_heap_keep(x);
-    object * k = get_seen_resolved().insert_kept(n);
+    object * k = get_seen_resolved_cmd().get().insert_kept(n);
     if (!k) return x;
+    note_attributed(read_resolved, k, nullptr);
     lock_guard<mutex> lock(g_resolved_mutex);
     if (object * g = g_resolved->insert_kept(k)) lean_mark_mt(g);
     return x;
 }
 
 extern "C" LEAN_EXPORT obj_res lean_usage_note_all_resolved(obj_arg x) {
-    if (atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) { g_all_resolved.store(true); compile_heap_keep(x); }
+    if (atomic_load_explicit(&g_resolved_on, memory_order_relaxed)) {
+        g_all_resolved.store(true);
+        note_flag(read_all_resolved);
+        compile_heap_keep(x);
+    }
     return x;
 }
 
@@ -1485,7 +1555,8 @@ static resolved_set * g_refused = new resolved_set();
 // Whether each persistent extension, by extension index, was registered with `Lean.usageDeclKeyedMember`
 // (`lean_usage_decl_keyed`). Initialization-only, as `g_ext_names`.
 static std::atomic<uint8_t> * g_decl_keyed = new std::atomic<uint8_t>[g_ext_names_capacity]();
-MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_found);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_cmd);
+cached_names & get_seen_found() { return get_seen_found_cmd().get(); }
 struct digested_answers {
     ptr_cache yes, no;
 };
@@ -1500,20 +1571,26 @@ struct state_bits {
         words[word] |= bit;
         return true;
     }
+    void clear() { words.clear(); }
 };
-MK_THREAD_LOCAL_GET_DEF(state_bits, get_seen_states);
-MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_instances);
+MK_THREAD_LOCAL_GET_DEF(per_command<state_bits>, get_seen_states_cmd);
+state_bits & get_seen_states() { return get_seen_states_cmd().get(); }
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_instances_cmd);
+resolved_set & get_seen_instances() { return get_seen_instances_cmd().get(); }
 // Constants whose value the kernel unfolded (`lean_usage_note_body_read`).
 static resolved_set * g_body_reads = new resolved_set();
-MK_THREAD_LOCAL_GET_DEF(cached_names, get_seen_body_reads);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_body_reads_cmd);
+cached_names & get_seen_body_reads() { return get_seen_body_reads_cmd().get(); }
 struct header_reads {
     resolved_set names;
     /* The element pointers of the last array traversed, all persistent (`keepable_as_is`), so equal pointers are the
     same names; empty when that array held any other. The array itself is not kept: a reference would keep one of the
     compile's own objects alive (`usage_keep`). */
     std::vector<object *> modules;
+    void clear() { names.clear(); modules.clear(); }
 };
-MK_THREAD_LOCAL_GET_DEF(header_reads, get_seen_headers);
+MK_THREAD_LOCAL_GET_DEF(per_command<header_reads>, get_seen_headers_cmd);
+header_reads & get_seen_headers() { return get_seen_headers_cmd().get(); }
 
 struct read_pair {
     name ext, key;
@@ -1526,19 +1603,22 @@ using read_pairs = std::unordered_set<read_pair, read_pair_hash>;
 static read_pairs * g_decls = new read_pairs();
 static read_pairs * g_modules = new read_pairs();
 static read_pairs * g_scopes = new read_pairs();
-MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_decls);
-MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_modules);
-MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_scopes);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_decls_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_modules_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_scopes_cmd);
+read_pairs & get_seen_decls() { return get_seen_decls_cmd().get(); }
+read_pairs & get_seen_modules() { return get_seen_modules_cmd().get(); }
+read_pairs & get_seen_scopes() { return get_seen_scopes_cmd().get(); }
 
 void note_all(resolved_set & all, b_obj_arg n) {
     lock_guard<mutex> lock(g_reads_mutex);
     if (object * k = all.insert_kept(n)) lean_mark_mt(k);
 }
-void note_single(resolved_set & seen, resolved_set & all, b_obj_arg n) {
-    if (object * k = seen.insert_kept(n)) note_all(all, k);
+void note_single(uint8_t kind, resolved_set & seen, resolved_set & all, b_obj_arg n) {
+    if (object * k = seen.insert_kept(n)) { note_attributed(kind, k, nullptr); note_all(all, k); }
 }
-void note_single(cached_names & seen, resolved_set & all, b_obj_arg n) {
-    if (object * k = seen.insert_kept(n)) note_all(all, k);
+void note_single(uint8_t kind, cached_names & seen, resolved_set & all, b_obj_arg n) {
+    if (object * k = seen.insert_kept(n)) { note_attributed(kind, k, nullptr); note_all(all, k); }
 }
 // `g_digested->contains(ext)`; call only once `g_digested_ready` reads true, after which the answers are final.
 bool is_digested(b_obj_arg ext) {
@@ -1549,10 +1629,11 @@ bool is_digested(b_obj_arg ext) {
     (r ? a.yes : a.no).store(ext);
     return r;
 }
-void note_pair(read_pairs & seen, read_pairs & all, b_obj_arg ext, b_obj_arg key) {
+void note_pair(uint8_t kind, read_pairs & seen, read_pairs & all, b_obj_arg ext, b_obj_arg key) {
     if (seen.count(read_pair{name(ext, true), name(key, true)})) return;
     read_pair p{name(usage_keep(ext)), name(usage_keep(key))};
     seen.insert(p);
+    note_attributed(kind, p.ext.raw(), p.key.raw());
     lock_guard<mutex> lock(g_reads_mutex);
     lean_mark_mt(p.ext.raw());
     lean_mark_mt(p.key.raw());
@@ -1661,12 +1742,15 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_entries(obj_arg x) {
     lock_guard<mutex> lock(g_reads_mutex);
     g_entry_extensions->for_each([](object * n) {
         if (object * k = g_states->insert_kept(n)) lean_mark_mt(k);
+        note_attributed(read_state, n, nullptr);
     });
     size_t sz = lean_array_size(x);
     for (size_t j = 0; j < sz; ++j) {
         object * n = lean_ctor_get(lean_array_get_core(x, j), 0);
         if (g_entry_excluded->contains(n)) continue;
-        if (object * k = g_states->insert_kept(n)) lean_mark_mt(k);
+        object * k = g_states->insert_kept(n);
+        if (k) lean_mark_mt(k); else k = g_states->find(n);
+        note_attributed(read_state, k, nullptr);
     }
     return x;
 }
@@ -1679,6 +1763,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
     compile_heap_keep(x);
     object * k = get_seen_found().insert_kept(n);
     if (!k) return x;
+    note_attributed(read_found, k, nullptr);
     lean_usage_note_resolved(k, box(0));
     note_all(*g_found, k);
     return x;
@@ -1687,7 +1772,11 @@ extern "C" LEAN_EXPORT void lean_usage_record_found(b_obj_arg n) {
     lean_usage_note_found(n, box(0));
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found_all(obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { g_found_all.store(true); compile_heap_keep(x); }
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        g_found_all.store(true);
+        note_flag(read_found_all);
+        compile_heap_keep(x);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, obj_arg x) {
@@ -1698,12 +1787,12 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, 
     // Publish the immutable inventory to threads that predate the recording window.
     if (atomic_load_explicit(&g_digested_ready, memory_order_acquire) && is_digested(ext))
         return lean_usage_note_found(n, x);
-    note_pair(get_seen_decls(), *g_decls, ext, n);
+    note_pair(read_decl, get_seen_decls(), *g_decls, ext, n);
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module(b_obj_arg ext, b_obj_arg mod, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_pair(get_seen_modules(), *g_modules, ext, mod);
+        note_pair(read_module, get_seen_modules(), *g_modules, ext, mod);
         compile_heap_keep(x);
     }
     return x;
@@ -1716,7 +1805,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_ar
     object ** ms = lean_array_cptr(modules);
     if (n > 0 && seen.modules.size() == n && std::equal(ms, ms + n, seen.modules.begin())) return x;
     for (size_t i = 0; i < n; ++i)
-        note_single(seen.names, *g_headers, ms[i]);
+        note_single(read_header, seen.names, *g_headers, ms[i]);
     // Cache only a traversal whose names have all reached the process-wide recorder.
     seen.modules.clear();
     if (std::all_of(ms, ms + n, [](object * m) { return lean_is_scalar(m) || lean_is_persistent(m); }))
@@ -1725,7 +1814,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_headers(b_obj_arg modules, obj_ar
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_scope(b_obj_arg ext, b_obj_arg ns, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_pair(get_seen_scopes(), *g_scopes, ext, ns);
+        note_pair(read_scope, get_seen_scopes(), *g_scopes, ext, ns);
         compile_heap_keep(x);
     }
     return x;
@@ -1744,20 +1833,25 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_state(b_obj_arg idx, b_obj_arg ex
         // index records `kind`, and set no bit, so that it stands for no later read of the extension at `i`
         // (LINUX-2693).
         lock_guard<mutex> lock(g_reads_mutex);
-        if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind))
-            if (object * k = g_states->insert_kept(ext)) lean_mark_mt(k);
+        if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind)) {
+            object * k = g_states->insert_kept(ext);
+            if (k) lean_mark_mt(k); else k = g_states->find(ext);
+            note_attributed(read_state, k, nullptr);
+        }
         return x;
     }
     // One thread-local bit per extension and kind (1, 2 or 4), under its registered name: the first sighting decides it.
     if (!get_seen_states().insert(i * 8 + kind)) return x;
     lock_guard<mutex> lock(g_reads_mutex);
-    if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind))
+    if (i < g_state_policies->size() && ((*g_state_policies)[i] & kind)) {
         if (object * k = g_states->insert_kept(ext)) lean_mark_mt(k);
+        note_attributed(read_state, registered, nullptr);
+    }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_instance(b_obj_arg cls, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_single(get_seen_instances(), *g_instances, cls);
+        note_single(read_instance, get_seen_instances(), *g_instances, cls);
         compile_heap_keep(cls);
         compile_heap_keep(x);
     }
@@ -1775,7 +1869,7 @@ extern "C" LEAN_EXPORT void lean_usage_note_body_read(b_obj_arg n) {
     if (!atomic_load_explicit(&g_reads_on, memory_order_relaxed)) return;
     hb_plant();
     compile_heap_keep(n);
-    note_single(get_seen_body_reads(), *g_body_reads, n);
+    note_single(read_body, get_seen_body_reads(), *g_body_reads, n);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_body_reads() {
     lock_guard<mutex> lock(g_reads_mutex);
@@ -1809,32 +1903,33 @@ extern "C" LEAN_EXPORT obj_res lean_usage_read_headers() {
 
 namespace {
 // The modules whose closure membership and level (`module`), position (`moduleIdx`) or relative order
-// (`moduleOrder`) a compile read, and whether it read the closure's module list (`modules`) or the toolchain's githash
-// (`toolchainInfo`): C1 rows 19 to 23.
+// (`moduleOrder`) a compile read: C1 rows 19, 21 and 22. Rows 20 (`modules`) and 23 (`toolchainInfo`) have no key and
+// are recorded only as attributed reads (`note_flag`).
 static resolved_set * g_module_members = new resolved_set();
 static resolved_set * g_module_idxs = new resolved_set();
 static read_pairs * g_module_orders = new read_pairs();
-static atomic<bool> g_module_list(false);
-static atomic<bool> g_toolchain_info(false);
-MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_module_members);
-MK_THREAD_LOCAL_GET_DEF(resolved_set, get_seen_module_idxs);
-MK_THREAD_LOCAL_GET_DEF(read_pairs, get_seen_module_orders);
+// The prefixes whose `modulesUnder` question (C1 row 24) with field `anyRuntimeIR` a compile asked.
+static resolved_set * g_modules_under_ir = new resolved_set();
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_module_members_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_module_idxs_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<read_pairs>, get_seen_module_orders_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<resolved_set>, get_seen_modules_under_ir_cmd);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module_member(b_obj_arg mod, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_single(get_seen_module_members(), *g_module_members, mod);
+        note_single(read_module_member, get_seen_module_members_cmd().get(), *g_module_members, mod);
         compile_heap_keep(mod);
         compile_heap_keep(x);
     }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module_list(obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { g_module_list.store(true); compile_heap_keep(x); }
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { note_flag(read_module_list); compile_heap_keep(x); }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module_idx(b_obj_arg mod, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_single(get_seen_module_idxs(), *g_module_idxs, mod);
+        note_single(read_module_idx, get_seen_module_idxs_cmd().get(), *g_module_idxs, mod);
         compile_heap_keep(mod);
         compile_heap_keep(x);
     }
@@ -1842,7 +1937,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_module_idx(b_obj_arg mod, obj_arg
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module_order(b_obj_arg a, b_obj_arg b, obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
-        note_pair(get_seen_module_orders(), *g_module_orders, a, b);
+        note_pair(read_module_order, get_seen_module_orders_cmd().get(), *g_module_orders, a, b);
         compile_heap_keep(x);
     }
     return x;
@@ -1850,21 +1945,46 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_module_order(b_obj_arg a, b_obj_a
 /* `Lean.noteToolchainInfo`, and the entry for native code that reads the githash: records the `toolchainInfo`
 question. */
 extern "C" LEAN_EXPORT obj_res lean_usage_note_toolchain_info(obj_arg x) {
-    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { g_toolchain_info.store(true); compile_heap_keep(x); }
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { note_flag(read_toolchain_info); compile_heap_keep(x); }
     return x;
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_read_module_members() {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return g_module_members->to_array();
+extern "C" LEAN_EXPORT obj_res lean_usage_note_modules_under_any_runtime_ir(b_obj_arg pfx, obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) {
+        note_single(read_modules_under_ir, get_seen_modules_under_ir_cmd().get(), *g_modules_under_ir, pfx);
+        compile_heap_keep(pfx);
+        compile_heap_keep(x);
+    }
+    return x;
 }
-extern "C" LEAN_EXPORT uint8 lean_usage_module_list_read() { return g_module_list.load(); }
-extern "C" LEAN_EXPORT obj_res lean_usage_read_module_idxs() {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return g_module_idxs->to_array();
+
+/* `Lean.usageCommand`. */
+extern "C" LEAN_EXPORT uint64_t lean_usage_command() { return g_usage_command; }
+/* `Lean.usageSetCommand`. */
+extern "C" LEAN_EXPORT obj_res lean_usage_set_command(uint64_t cmd) {
+    g_usage_command = cmd;
+    return box(0);
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_read_module_orders() {
-    lock_guard<mutex> lock(g_reads_mutex);
-    return pairs_array(*g_module_orders);
+/* `Lean.attributedReads`: each attributed read as `(command, kind, a, b)`, `b` anonymous for a read with one key and
+both for one with none, in the order recorded. */
+extern "C" LEAN_EXPORT obj_res lean_usage_attributed_reads() {
+    lock_guard<mutex> lock(g_attributed_mutex);
+    size_t n = g_attributed->size();
+    object * r = lean_alloc_array(n, n);
+    for (size_t i = 0; i < n; i++) {
+        attributed_read const & a = (*g_attributed)[i];
+        object * keys = lean_alloc_ctor(0, 2, 0);
+        object * x = a.a ? a.a : box(0);
+        object * y = a.b ? a.b : box(0);
+        lean_inc(x); lean_ctor_set(keys, 0, x);
+        lean_inc(y); lean_ctor_set(keys, 1, y);
+        object * kinded = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(kinded, 0, box(a.kind));
+        lean_ctor_set(kinded, 1, keys);
+        object * row = lean_alloc_ctor(0, 2, 0);
+        lean_ctor_set(row, 0, lean_box_uint64(a.cmd));
+        lean_ctor_set(row, 1, kinded);
+        lean_array_set_core(r, i, row);
+    }
+    return r;
 }
-extern "C" LEAN_EXPORT uint8 lean_usage_toolchain_info_read() { return g_toolchain_info.load(); }
 }

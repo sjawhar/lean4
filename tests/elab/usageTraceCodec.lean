@@ -53,7 +53,9 @@ def questions : Array (Question × Digest) :=
     ({ kind := .modules }, dg 23),
     ({ kind := .moduleIdx, names := #[`Demo.Foo] }, dg 24),
     ({ kind := .moduleOrder, names := ordered `Demo.A `Demo.B }, dg 25),
-    ({ kind := .toolchainInfo }, dg 26)]
+    ({ kind := .toolchainInfo }, dg 26),
+    ({ kind := .modulesUnder, names := #[`Lean], field := .anyRuntimeIR }, Answer.ofBool true),
+    ({ kind := .modulesUnder, names := #[`Lean], field := .list }, dg 28)]
   qs.qsort (compare ·.1 ·.1 == .lt)
 
 def idOf (q : Question) : Nat := (questions.findIdx? (·.1 == q)).getD 999
@@ -167,18 +169,21 @@ def zeros (n : Nat) : ByteArray := Id.run do
   let b := zeros (maxRecordSize + 1)
   IO.println s!"over 256 MiB ({b.size} bytes): trace {refusal (Trace.decode? b)}, contribution {refusal (Contrib.decode? b)}"
 
-/-- Calls each recorder of C1 rows 19 to 23 once; their results are printed, so no call is dead code. -/
+/-- Calls each recorder of C1 rows 19 to 24 once; their results are printed, so no call is dead code. -/
 def noteAll : IO Unit :=
   IO.println s!"{noteModuleMember `Demo.X (1 : Nat)} {noteModuleList (2 : Nat)} {noteModuleIdx `Demo.Y (3 : Nat)} \
-    {noteModuleOrder `Demo.B `Demo.A (4 : Nat)} {noteToolchainInfo (5 : Nat)}"
+    {noteModuleOrder `Demo.B `Demo.A (4 : Nat)} {noteToolchainInfo (5 : Nat)} {noteModulesUnderAnyRuntimeIR `Lean (6 : Nat)}"
 
-def recorded : IO String :=
-  return s!"members {← usageReadModuleMembers}, list {← usageModuleListRead}, idxs {← usageReadModuleIdxs}, \
-    orders {← usageReadModuleOrders}, toolchainInfo {← usageToolchainInfoRead}"
+/-- The reads of those recorders (kinds 12 to 17) attributed to commands 5 and 6, as recorded. -/
+def recorded : IO String := do
+  let rows := (← attributedReads).filter fun r => r.kind ≥ 12 && (r.cmd == 5 || r.cmd == 6)
+  return ", ".intercalate (rows.map fun r => s!"{r.cmd}/{r.kind} {r.a} {r.b}").toList
 
 #eval show IO Unit from do
-  noteAll
-  IO.println s!"reads off: {← recorded}"
+  withUsageCommand 5 noteAll
+  IO.println s!"reads off: [{← recorded}]"
   enableUsageReads
-  noteAll
-  IO.println s!"reads on: {← recorded}"
+  withUsageCommand 5 (noteAll *> noteAll)
+  withUsageCommand 6 noteAll
+  IO.println s!"reads on, twice in command 5 and once in 6: [{← recorded}]"
+  IO.println s!"command after: {← usageCommand}"
