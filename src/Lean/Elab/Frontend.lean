@@ -362,12 +362,16 @@ private def outputBinding (isModule : Bool) (olean : System.FilePath) (writeIR :
   parts.mapM fun (p, f) => return (p, ModuleUsage.sha256 (← IO.FS.readBinFile f))
 
 /-- The closure modules of `env` that the toolchain provides, whose usage items are their own data (`OwnData`): those
-the setup gives no artifacts of, as Lake decides (it passes the artifacts of every workspace module); without a setup,
-those whose `.olean` the search path finds in the toolchain's `lib/lean`. -/
+the setup's `importArts` gives with origin `toolchain` or gives no artifacts of (a setup without `importArtsComplete`
+leaves the toolchain's modules out); without a setup, those whose `.olean` the search path finds in the toolchain's
+`lib/lean`. -/
 private def toolchainModulesOf (env : Environment) (setup? : Option ModuleSetup) : IO NameSet := do
   let mods := env.header.moduleNames
   match setup? with
-  | some s => return mods.foldl (fun acc m => if s.importArts.contains m then acc else acc.insert m) {}
+  | some s =>
+    return mods.foldl (init := {}) fun acc m => match s.importArts.find? m with
+      | some arts => if arts.origin? == some .toolchain then acc.insert m else acc
+      | none => acc.insert m
   | none =>
     let libDir := (← getLibDir (← getBuildDir)).toString
     mods.foldlM (init := {}) fun acc m => do
@@ -437,6 +441,7 @@ def runFrontend
         imports := setup.imports?.getD stx.imports
         plugins := plugins ++ setup.plugins
         importArts := setup.importArts
+        importArtsComplete := setup.importArtsComplete
         -- override cmdline options with setup options
         opts := opts.mergeBy (fun _ _ hOpt => hOpt) setup.options.toOptions
       }
@@ -614,12 +619,18 @@ def runFrontend
       if let (some path, some identity) := (qtraceFileName?, qtraceIdentity?) then
         -- the sweep binds what mapped since the last load, so it runs after every other output
         let runtimeSweepOk ← ModuleUsage.runtimeSweepOk
+        -- loaded with `importArtsComplete`, by this process's own header phase, and nothing through the search path
+        let headerLoads? ← headerSearchLoads?
+        let searchLoads := (headerLoads?.getD #[]).qsort Name.quickLt |>.eraseReps
+        let searchFree := setup?.any (·.importArtsComplete) && incrLoadFileName?.isNone &&
+          headerLoads?.any (·.isEmpty)
         ModuleUsage.writeTrace env snapshot (cmdRecords.map ModuleUsage.commandInfoOf) {
           identity, githash := Lean.githash, runtimeDigest? := ← ModuleUsage.runtimeDigest?, runtimeSweepOk
           incrLoaded := incrLoadFileName?.isSome
           serverImports := Elab.inServer.get headerOpts, recorderHeapFailure := heapFailure, sealedReaders
           cmdUsed, cmdEnvs := cmdRecords.map (·.startState.env), outputNames
-          toolchainModules := ← toolchainModulesOf env setup? } path
+          toolchainModules := ← toolchainModulesOf env setup?
+          searchFree, searchLoads } path
       if let (some path, some c) := (qcontribFileName?, contrib?) then
         let outputs ← outputBinding env.header.isModule oleanFileName writeIR
         IO.FS.writeBinFile path { c.rebind outputs with sealedRead := !sealedReaders.isEmpty, sealedReaders }.encode
