@@ -5,9 +5,12 @@ source ../remoteExec/usage-keep.sh
 ./clean.sh
 
 # The decision (`Lake.Usage.decide`) with the shared remote cache. A writer publishes its fresh compiles as `in/`
-# mappings, each naming one `.ltar` archive of the module's outputs; a module that the decision keeps gets no mapping, so
-# the remote cache serves only compiles. A keep reads the local usage store (C4), which a fresh checkout that shares
-# the writer's Lake cache also reads.
+# mappings, each naming one `.ltar` archive of the module's outputs, and the modules its decision keeps as mappings of
+# their new input hashes to the kept outputs, with the keep's control generation (`usageKeep`, C4), which a reader of
+# another generation takes as stale. A keep reads the local usage store, which a fresh checkout that shares the
+# writer's Lake cache also reads. The alias rows (`refused`, `other_module` and the rest) are gone with the aliases:
+# they tested only reads of `kept/` aliases, and a restore by input hash writes no store entry (only a compile does,
+# `Module.recordEntry`), so no object of the remote cache reaches a decision.
 #
 # Every build also has a module that must hit or must compile, so that neither compiling everything nor restoring
 # everything passes. The mock server and the setup are in `../remoteCache/lib.sh`.
@@ -113,8 +116,9 @@ case_publish() {
 case_fresh_checkout() {
   # A. A writer in a fresh checkout (package `testa`, a scope of its own): it builds the first state and pushes; a new
   # tree at the unused edit, with its Lake cache, keeps B, C and D from the cache's usage store, not by a same-tree
-  # skip, and its push publishes no mapping for them, under their new input hashes or any. X compiles; A hits by
-  # input hash.
+  # skip, and its push publishes each kept module under its new input hash, with the keep's generation. X compiles; A
+  # hits by input hash, and its contribution record comes back from the store, so the decisions of its importers can
+  # take it.
   local wa="$TREES/wa" wb="$TREES/wb" scope m
   local cache="$WORK_DIR/wa-cache"
   scope="$STORE_DIR/a0/$(remote_scope testa)"
@@ -132,8 +136,9 @@ case_fresh_checkout() {
   no_match_text "Built Test.A" produced.out
   on_wc "$cache" test_run -d "$wb" cache push --wait
   for m in Test.B Test.C Test.D; do
-    test_exp "$(store inputs "$scope" "$m" | grep -c . || true)" = 1
-    test_exp "$(store inputs "$scope" "$m" | grep -cx "$(inhash "$wb" "$m")" || true)" = 0
+    test_exp "$(store inputs "$scope" "$m" | grep -c . || true)" = 2
+    test_cmd store keep "$scope" "$m" "$(inhash "$wb" "$m")"
+    test_cmd_fails store keep "$scope" "$m" "$(inhash "$wa" "$m")"
   done
   test_exp "$(store inputs "$scope" Test.X | grep -c . || true)" = 2
 }
