@@ -49,9 +49,13 @@
 # the reader's message, and every KEYS-PARTS, KEYS-LEVEL and KEYS-KEYED line OK; it fails on an empty case set.
 : "${CASES=path-plain path-public path-meta path-all path-nonmodule path-misnamed api-plain api-public api-meta api-all api-trans api-transdirect spath-plain spath-trans leanir}"
 if [ -z "${CASES// /}" ]; then echo "KEYS-SUMMARY: FAIL: no case to run"; exit 2; fi
-# Lake's own keys only: every build turns the decision off for its workspace's store (`ctl/cutoff`, C4; with
-# `LAKE_CACHE_DIR` set but empty the store is the workspace's `.lake/cache/usage/v1`, which a fresh build removes)
+# Lake's own keys only: every build turns the decision off for its workspace's store (`usage_cutoff_off` of common.sh:
+# `ctl/cutoff`, C4; with `LAKE_CACHE_DIR` set but empty the store is the workspace's `.lake/cache/usage/v1`, which a
+# fresh build removes). common.sh is sourced after that export, so that it sets no cache root of its own, and it turns
+# on `set -euo pipefail`: each helper below that reads what a build may not have written (a value, a part's hash, the
+# handed parts) gives an empty answer rather than failing, since a failed build is an INVALID run, not an error
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
+source ../common.sh
 rm -rf work && mkdir work && cd work
 
 DEP_0='module
@@ -195,7 +199,7 @@ api_level() {
 # handed DIR OUT: the parts the case's build handed, sorted, in `allowed`'s form
 handed() {
   if [ -d "$1/L" ]; then
-    python3 - "$1/.lake/build/ir/L/B.irsetup.json" <<'PY'
+    python3 - "$1/.lake/build/ir/L/B.irsetup.json" <<'PY' || true
 import json, sys
 arts = json.load(open(sys.argv[1]))['importArts']
 # an entry is the parts arrays, or an object with them as `arts` beside its record and its origin
@@ -220,16 +224,16 @@ build() {
 }
 value() {
   if [ -d "$1/L" ]; then
-    sha256sum "$1/.lake/build/ir/L/B.c" 2>/dev/null | cut -c1-16
+    sha256sum "$1/.lake/build/ir/L/B.c" 2>/dev/null | cut -c1-16 || true
   else
-    grep -oE 'KEYS-VALUE: [^ ]+' "$2" | tail -n 1 | cut -c13-
+    grep -oE 'KEYS-VALUE: [^ ]+' "$2" | tail -n 1 | cut -c13- || true
   fi
 }
 # part DIR EXT: the SHA-256 of the edited module's part EXT
 part() {
   local f
   if [ -d "$1/L" ]; then f="$1/.lake/build/lib/lean/L/N.$2"; else f="$1/.lake/build/lib/lean/T/Dep.$2"; fi
-  sha256sum "$f" 2>/dev/null | cut -c1-16
+  sha256sum "$f" 2>/dev/null | cut -c1-16 || true
 }
 target_part() {
   case "$1" in
@@ -254,7 +258,7 @@ run() {
     if grep -qE 'Built (N\.N|L\.B)\b' "$d-0k.out"; then
       echo "KEYS-KEYED[$c/$e]: BAD: a build with no change compiled the importer again: it has no key"
       # why: the build's own lines about the importer (its decision, a reuse route's refusal, an unkeyed read)
-      grep -E 'N\.N|L\.B' "$d-0k.out" | head -n 12 | sed "s/^/  KEYS-WHY[$c\/$e]: /"
+      grep -E 'N\.N|L\.B' "$d-0k.out" | head -n 12 | sed "s/^/  KEYS-WHY[$c\/$e]: /" || true
       failed+=("$c/$e:keyed")
     else
       echo "KEYS-KEYED[$c/$e]: OK: a build with no change kept the importer"
