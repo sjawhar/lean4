@@ -238,6 +238,36 @@ else
   expect cr2 T.K compile no-entry
 fi
 
+echo "# ROW selfcheckmiss"
+# A self-check miss publishes nothing (Module.recordEntry, SelfCheck.run): on a copy of the toolchain whose record of
+# `Lean.Data.NameMap.Basic` has `Lean.NameMap.find?`'s exact digest changed (the manifest line rewritten with it, so the
+# copy is admitted), a module that asks about that constant records the compile's own answer, which the copy's record
+# does not give: the build logs the miss, writes a `selfCheck` record (rule `selfCheckMiss`), and the store gets no entry
+# of it, so the next build of the module on an empty build directory compiles it again (`no-entry`).
+TM=$WORK/tc-miss
+copy_toolchain "$TM" || fail "selfcheckmiss: the copy does not verify: $(cat "$WORK/verify-tc-miss.log")"
+lean --run forge.lean "$TM/$REC" Lean.NameMap.find? || fail "selfcheckmiss: the forge failed"
+manifest_set "$TM" "$REC" || fail "selfcheckmiss: the manifest edit failed"
+rm -rf "$WORK/sm"; mkdir -p "$WORK/sm/T"
+printf 'name = "t"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > "$WORK/sm/lakefile.toml"
+printf 'import Lean.Data.NameMap.Basic\ndef T.f : Option Nat := Lean.NameMap.find? (Lean.NameMap.insert {} `a 1) `a\n' \
+  > "$WORK/sm/T/F.lean"
+build "$TM" "$WORK/sm" "$WORK/sm-cache" sm0 || fail "selfcheckmiss: the build failed: $(tail -n 20 "$WORK/sm0.log")"
+if grep -q 'toolchain-unverified' "$WORK/sm0.log"; then fail "selfcheckmiss: UNKNOWN: the forged copy was not admitted"; fi
+grep -q 'T.F: its compile recorded' "$WORK/sm0.log" || fail "selfcheckmiss: no self-check miss was logged for T.F"
+python3 - "$WORK/sm0.dec" <<'EOF' || fail "selfcheckmiss: no selfCheck record of T.F"
+import json, sys
+rs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+m = [r for r in rs if r.get("module") == "T.F" and r.get("record") == "selfCheck"]
+print(f"selfCheck records of T.F: {len(m)}; first: {m[0].get('question') if m else None}")
+sys.exit(0 if m and all(r.get("rule") == "selfCheckMiss" and r.get("verdict") is None for r in m) else 1)
+EOF
+if grep -rqs '"module":"T.F"' "$WORK/sm-cache/usage/v1/cas"; then fail "selfcheckmiss: the store holds an entry of T.F"
+else echo "EXPECT ok: selfcheckmiss: the store holds no entry of T.F"; fi
+rm -rf "$WORK/sm/.lake/build"
+build "$TM" "$WORK/sm" "$WORK/sm-cache" sm1 || fail "selfcheckmiss: the second build failed"
+expect sm1 T.F compile no-entry
+
 echo "# ROW lakeimport"
 # A module that imports a Lake module (T.L) has a key and keeps after an unrelated edit (T.K2's source), its outputs
 # emptied so that the build decides: the trace writer reads the toolchain's manifest for the outside mix (C1 R2), and
