@@ -1012,19 +1012,20 @@ uj_csimp_check() { uf_expect T.B compile question; }
 
 ## Import binding, the seal, the store and the control generation.
 
-# Import binding. `ib_contrib`: A changes and is built alone, and state 0's `A.qcontrib` is planted beside the fresh
-# `A.olean`: every importer compiles with `binding`. `ib_irsig`: the same with a stale `A.ir.sig` beside the fresh
-# `A.olean` of a `module` file (with `compiler.postponeCompile`, under which `leanir` writes the `.ir.sig` from the
-# module's exported data). `ib_edit`: one name of an answer section of `A.qcontrib` is changed, its output binding
-# intact, and J joins. Twins: no plant (`ib_none`, `ib_irsig_twin`), or the edited record is of a module outside B's
-# closure (`ib_edit_twin`).
+# Import binding. Each plant is an output of A that A's trace names (`uf_plant_output`), so that A's replay keeps it and
+# only the importers' decisions can refuse it. `ib_contrib`: A changes and is built alone, and state 0's `A.qcontrib` is
+# planted beside the fresh `A.olean`: every importer compiles with `binding`. `ib_irsig`: the same with a stale
+# `A.ir.sig` beside the fresh `A.olean` of a `module` file (with `compiler.postponeCompile`, under which `leanir` writes
+# the `.ir.sig` from the module's exported data). `ib_edit`: one name of an answer section of `A.qcontrib` is changed,
+# its output binding intact, and J joins. Twins: no plant (`ib_none`, `ib_irsig_twin`), or the edited record is of a
+# module outside B's closure (`ib_edit_twin`).
 ib_binding() { local m; for m in "$@"; do uf_expect "$m" compile binding; uf_expect_field "$m" provider T.A; done; }
 ib_contrib_s0() { jr_files "$jr_b_plain"; }
 ib_contrib_s1() {
   uf_save lib/lean/T/A.qcontrib
   jr_a 'def aNew : Nat := 9'
   uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
-  uf_plant_saved lib/lean/T/A.qcontrib
+  uf_plant_saved lib/lean/T/A.qcontrib qc
 }
 ib_contrib_check() { ib_binding T.X T.B T.C; }
 ib_none_s0() { ib_contrib_s0; }
@@ -1043,7 +1044,7 @@ ib_irsig_s1() {
   uf_save lib/lean/T/A.ir.sig
   uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aFn (n : Nat) : Nat := n + 1'
   uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
-  uf_plant_saved lib/lean/T/A.ir.sig
+  uf_plant_saved lib/lean/T/A.ir.sig rs
 }
 ib_irsig_check() { ib_binding T.X T.B; }
 ib_irsig_twin_s0() { ib_m_files; }

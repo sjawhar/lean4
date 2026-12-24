@@ -91,8 +91,8 @@ uf_trunc_trace() {
   if out=$(uf_tool trunc-trace "$UF_STORE" "$1"); then echo "PLANT $out"; else uf_fail "plant: $out"; fi
 }
 
-# uf_save PATH / uf_plant_saved PATH: copy a file of the build tree (`.lake/build/PATH`) aside, and later back over the
-# file a build wrote since.
+# uf_save PATH / uf_plant_saved PATH KEY: copy a file of the build tree (`.lake/build/PATH`) aside, and later back over
+# the file a build wrote since, as its module's output KEY (`uf_plant_output`).
 uf_save() {
   mkdir -p "$(dirname "$UF_OUT.saved/$1")"
   if cp ".lake/build/$1" "$UF_OUT.saved/$1"; then echo "SAVED $1"; else uf_fail "plant: cannot save $1"; fi
@@ -100,15 +100,40 @@ uf_save() {
 uf_plant_saved() {
   if cmp -s "$UF_OUT.saved/$1" ".lake/build/$1"; then
     uf_fail "plant: the saved $1 equals the current one, so planting it changes nothing"
-  elif cp "$UF_OUT.saved/$1" ".lake/build/$1"; then
-    uf_planted "$1"
-    echo "PLANT the saved $1"
   else
-    uf_fail "plant: cannot plant $1"
+    uf_plant_output "$1" "$2" "$UF_OUT.saved/$1"
+  fi
+}
+# uf_plant_output PATH KEY SRC: puts SRC's bytes at the build-tree file `.lake/build/PATH`, an output of its module, as
+# that output: the module's trace (`outputs.KEY`, as `ModuleOutputDescrs` writes it) and the file's `.hash` name the
+# planted bytes, so that the module's replay keeps them, and only the importers' decisions can refuse them. A plant of
+# the bytes alone is removed by the replay, which compiles the module again (`Module.outputsAtRest`), so no decision
+# would see it: after the final build, a planted file that no longer holds its planted bytes fails the case UNKNOWN.
+uf_plant_output() {
+  local p=$1 out
+  if out=$(uf_tool plant-traced ".lake/build/${p%%.*}.trace" "$2" ".lake/build/$p" "$3"); then
+    uf_planted "$p"
+    mkdir -p "$(dirname "$UF_OUT.plantedbytes/$p")"
+    cp ".lake/build/$p" "$UF_OUT.plantedbytes/$p"
+    echo "PLANT $out"
+  else
+    uf_fail "plant: $out"
   fi
 }
 # A build-tree file the case planted: left out of the comparison with the clean build, whose copy is the real one.
 uf_planted() { echo ".lake/build/$1" >> "$UF_OUT.planted"; }
+# After the final build: each output `uf_plant_output` planted still holds its planted bytes, so that the importers'
+# decisions saw it.
+uf_planted_kept() {
+  local f p
+  [ -d "$UF_OUT.plantedbytes" ] || return 0
+  for f in $(cd "$UF_OUT.plantedbytes" && find . -type f | LC_ALL=C sort); do
+    p=${f#./}
+    if cmp -s "$UF_OUT.plantedbytes/$p" ".lake/build/$p"; then echo "PLANT kept: .lake/build/$p"
+    else uf_fail "UNKNOWN: the planted .lake/build/$p does not hold its planted bytes after the build, so no decision saw it"
+    fi
+  done
+}
 
 # uf_expect_saved same | differs PATH: the build-tree file `.lake/build/PATH` has the bytes `uf_save` copied, or other
 # bytes. A case states its premise with it, such as "the change leaves the exported `.olean` alone", so that a fixture
@@ -139,11 +164,14 @@ uf_selector_locals() {
 }
 
 # uf_edit_contrib MODPATH NAME NEW: changes a name of an answer section of `.lake/build/lib/lean/MODPATH.qcontrib`,
-# keeping its output binding.
+# keeping its output binding, and plants the result as the module's record (`uf_plant_output`).
 uf_edit_contrib() {
   local out
-  if out=$(uf_tool edit-contrib ".lake/build/lib/lean/$1.qcontrib" ".lake/build/lib/lean/$1.olean" "$2" "$3"); then
-    echo "PLANT $out"
+  mkdir -p "$UF_OUT.saved"
+  if out=$(uf_tool edit-contrib ".lake/build/lib/lean/$1.qcontrib" ".lake/build/lib/lean/$1.olean" "$2" "$3" \
+      "$UF_OUT.saved/edited.qcontrib"); then
+    echo "EDIT $out"
+    uf_plant_output "lib/lean/$1.qcontrib" qc "$UF_OUT.saved/edited.qcontrib"
   else
     uf_fail "plant: $out"
   fi
@@ -266,6 +294,7 @@ run_case() {
   mkdir -p "$UF_DIR"
   : > "$UF_OUT.fails"
   : > "$UF_OUT.planted"
+  rm -rf "$UF_OUT.plantedbytes"
   if [[ " $s5a_keep_cases " == *" $c "* ]]; then
     echo "TAG s5a-keep: this case's keep needs index precision (S5a); S1 requires the compile it checks"
   fi
@@ -298,6 +327,7 @@ run_case() {
   elif [ $lastrc != 0 ]; then
     uf_fail "the final build fails (exit $lastrc); the case requires it to succeed"
   fi
+  (cd "$UF_DIR" && uf_planted_kept)
   uf_cur=1
   (cd "$UF_DIR" && "${c}_check") || uf_fail "${c}_check failed"
   # The clean build of the final sources, in the same directory, with an empty store.
