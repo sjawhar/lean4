@@ -37,6 +37,7 @@ Lean/Environment.lean
   noteModuleMember [closure]
   noteUsageHeaders [loaded]
   noteUsageHeaders [loaded]
+  noteModulesUnderList [closure]
   noteModulesUnderAnyRuntimeIR [closure]
   noteModuleList [closure]
   noteUsageHeaders [loaded]
@@ -96,7 +97,7 @@ Lean/Util/UsedByChecks.lean
   noteFound [publicConst, privateConst, provider]
 Init/Meta/Defs.lean
   getGithash [closure]
-files read: over 1000: true, call sites: 76
+files read: over 1000: true, call sites: 77
 unannotated: 0
 selectors the writer does not ask: 0
 registered slices: []

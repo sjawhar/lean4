@@ -191,6 +191,7 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo)
   | 17 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR } by_
   | 23 => acc.ask { kind := .modules, field := .importAll } by_
   | 24 => treeKeyedQuestions indexed r.a wholeOf acc
+  | 25 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .list } by_
   | k => { acc with io := acc.io.push s!"unknown read kind {k}" }
 
 /-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:

@@ -344,6 +344,16 @@ constant names in this order, of which the names at a lower level are the export
   -- usage selector: loaded
   noteUsageHeaders #[idx.module] (self.moduleDataSealed.get[idx.idx]!).constNames
 
+/-- The handles of the imported modules whose names have the prefix `pfx` (`Name.isPrefixOf`, quoted components
+included), in import order. Records the `list` field of the `modulesUnder` question about `pfx`
+(`noteModulesUnderList`): the ordered digest of those modules with their whole effective imports, so a module under
+another prefix joining or leaving changes nothing this read asked. -/
+def EnvironmentHeader.modulesUnder (self : EnvironmentHeader) (pfx : Name) : Array ModuleIdx :=
+  -- usage precision: exact
+  -- usage selector: closure
+  noteModulesUnderList pfx <|
+    self.moduleIdxsRaw.filter fun i => pfx.isPrefixOf i.module
+
 /-- Whether some module whose name has the prefix `pfx` (`Name.isPrefixOf`) has IR for the runtime phase
 (`irPhases != .comptime`). Records the `anyRuntimeIR` question about the modules under `pfx`
 (`noteModulesUnderAnyRuntimeIR`), so that modules under other prefixes joining or leaving change nothing. -/
