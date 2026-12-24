@@ -300,6 +300,10 @@ public structure CompileParts where
 public def CompileParts.ofManifest (m : ManifestModule) : CompileParts :=
   {identity := some m.identity, parts := m.parts.map fun (p, d?) => (p, d?.map (·.sha256))}
 
+/-- The output parts an audit compares: every part but the log, which no importer reads and which names paths of the
+machine that compiled. -/
+public def auditedParts : Array String := outputParts.filter (· != "log")
+
 def partOf (parts : Array (String × Option Sha256)) (p : String) : Option Sha256 :=
   (parts.findSome? fun (q, d?) => if q == p then some d? else none).join
 
@@ -363,7 +367,7 @@ public def auditKept (kept : Array (String × Name × CompileParts)) (clean : Na
     (confirm? : Option (Name → IO (Except String (CompileParts × CompileParts)))) (among : Array String) :
     IO (Array CleanModule) :=
   kept.mapM fun (source, module, k) => do
-    let outcome ← match compareClean k (← clean module) among source with
+    let outcome : CleanOutcome ← match compareClean k (← clean module) among source with
       | .error why => pure (.notComparable why)
       | .ok differs =>
         if differs.isEmpty then pure .same

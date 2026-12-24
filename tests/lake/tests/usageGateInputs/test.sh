@@ -118,13 +118,14 @@ expect pd keep
 decide pd-wrong --part-digests "$work/digests-wrong.json"
 expect pd-wrong compile binding
 # The decision takes the given digest and does not hash the part: with A.olean gone from the action's inputs it keeps;
-# control: without the digests, it cannot.
+# control: without the digests, it cannot (no keep, or no decision at all, since the part cannot be hashed).
 mv "$bw/A.olean" "$work/A.olean.saved"
 decide pd-gone --part-digests "$work/digests.json"
 expect pd-gone keep
-decide pd-gone-control
-if [ "$(usage_decision "$work/pd-gone-control.dec" M verdict)" != keep ]; then
-  ok "pd-gone-control: without --part-digests, a missing part is not kept ($(usage_decision "$work/pd-gone-control.dec" M rule))"
+(cd "$bw" && "$LAKE" decide --compile COMPILE.json --store "$store" --out "$work/pd-gone-control.dec") \
+  > "$work/pd-gone-control.out" 2>&1 && rc=0 || rc=$?
+v=$(usage_decision "$work/pd-gone-control.dec" M verdict 2> /dev/null) || v=
+if [ "$v" != keep ]; then ok "pd-gone-control: without --part-digests, a missing part is not kept (exit $rc, ${v:-no record})"
 else fail "pd-gone-control: kept with A.olean gone"; fi
 mv "$work/A.olean.saved" "$bw/A.olean"
 

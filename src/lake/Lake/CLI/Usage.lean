@@ -18,9 +18,9 @@ import Std.Data.HashMap
 /-!
 # The decision's commands
 
-`lake explain`, `lake decide`, `lake usage dump`, `lake usage identity`, `lake usage audit sample` and `lake usage
-control`. Each decision here is the one `lake build` makes (`Lake.Usage.decide`), and each prints DECISION.json
-(`Lake.Usage.DecisionRecord`) where a program reads it.
+`lake explain`, `lake decide`, `lake usage dump`, `lake usage identity`, `lake usage audit sample|clean|ingest` and
+`lake usage control show|init|disable|enable`. Each decision here is the one `lake build` makes (`Lake.Usage.decide`),
+and each prints DECISION.json (`Lake.Usage.DecisionRecord`) where a program reads it.
 -/
 
 open Lean Lean.ModuleUsage System
@@ -383,10 +383,11 @@ build of `SHA` kept, each compared with a clean compile of the same identity (`a
 more, and only one whose two fresh compiles agree with each other and differ from the kept outputs is confirmed, which
 disables the store's cutoff (`disableControl`, conditional on the control read before the audit) and exits 1.
 - Lake mode (`lake`): a clean build of the workspace, which must be at `SHA` (`cleanBuild`); the fresh compiles are
-  `Module.recompileInto`. Every part but the log is compared.
+  `Module.recompileInto`.
 - Manifest mode (`--clean-manifest FILE`, an external builder's clean build, same format): the fresh compiles are
   `--confirm-manifest A --confirm-manifest B`; without them, each mismatch prints `usage audit: needs confirmation:` and
-  the command exits 3. Every part the manifests list is compared.
+  the command exits 3.
+Both compare every part but the log (`auditedParts`).
 Each `M` is a manifest file or a shared store's manifest URL; with `--audit-run ID --target URL|DIR --staging URL|DIR`,
 `M` is the builder whose manifest of `SHA` the staging store holds, and the audit writes its record `ctl/audits/ID` in
 the target store (`AuditRecord`, created once; exit 4 when one is there). Exits 2, `UNKNOWN`, when it compared nothing.
@@ -439,12 +440,12 @@ public def auditCleanCli (sel : StoreSelection) (args : CliArgs) (commit? : Opti
       let confirm? := match confirms[0]?, confirms[1]? with
         | some a, some b => some (pick a b)
         | _, _ => none
-      auditKept kept (fun n => return (clean.modules.find? n).map CompileParts.ofManifest) confirm? outputParts
+      auditKept kept (fun n => return (clean.modules.find? n).map CompileParts.ofManifest) confirm? auditedParts
     | none, some lm =>
       let head ← gitHead lm.ws.root.dir
       unless head == commit do
         throw <| IO.userError s!"{cmd}: the workspace is at {head}, not {commit}; a clean build is of the audited commit"
-      let among := outputParts.filter (· != "log")
+      let among := auditedParts
       IO.FS.withTempDir fun dir => do
         let identities ← cleanBuild lm.lake lm.ws.root.dir (lm.ws.root.dir / lm.ws.root.buildDir) dir
         let filesOf (mod : Module) := among.filterMap fun p => (p, ·) <$> mod.outputPartFile? p
@@ -603,10 +604,10 @@ public def auditIngestCli (sel : StoreSelection) (args : CliArgs) (commit? : Opt
     | .ok names => unless names.contains name do
         return ← notComparable s!"the store's index of {identity} does not name entry {name}"
     | .error e => return ← notComparable s!"the store's index of {identity}: {e}"
-    let among := (f1.map (·.1) ++ f2.map (·.1)).foldl (init := #[]) fun acc p => if acc.contains p then acc else acc.push p
-    let d12 := partsDiffering among f1 f2
-    let dk := partsDiffering among entry.outputs f1
-    let outcome := if !d12.isEmpty then .nondeterministic d12 else if !dk.isEmpty then .confirmed dk else .same
+    let d12 := partsDiffering auditedParts f1 f2
+    let dk := partsDiffering auditedParts entry.outputs f1
+    let outcome : CleanOutcome :=
+      if !d12.isEmpty then .nondeterministic d12 else if !dk.isEmpty then .confirmed dk else .same
     return {module := n, source, outcome}
   let counts ← printAudit json ms
   if counts.differ > 0 then
