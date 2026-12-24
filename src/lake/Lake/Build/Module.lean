@@ -3370,7 +3370,7 @@ def Module.buildLean
         else pure false
       let contribSha? ← if records then some <$> sha256File (staged mod.qcontribFile) else pure none
       -- The trace goes into the store, where a restore of these outputs from Lake's cache reads its `searchFree`
-      -- (`Module.storedTraceRefusal?`); a store that cannot take it leaves the restore nothing to read, so none reuses
+      -- (`Module.storedTraceRefusal?`); when the store cannot take it, the restore finds no trace and reuses nothing
       let qtraceSha? ← if records then do
           discard <| ((← getBuildContext).usage.store.putFile (staged mod.qtraceFile)).toBaseIO
           some <$> sha256File (staged mod.qtraceFile)

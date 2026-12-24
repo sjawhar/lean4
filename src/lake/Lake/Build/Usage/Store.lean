@@ -129,7 +129,8 @@ public def readFileHead (path : FilePath) (n : USize := 65536) : IO ByteArray :=
 
 /-- A record's first bytes that hold its header: a head of the file (`readFileHead`), or the whole file when `decode`
 cannot read the header from that head and the file is longer. -/
-public def decodeFileHead {α : Type} (path : FilePath) (decode : ByteArray → Except String α) : IO (Except String α) := do
+public def decodeFileHead {α : Type} (path : FilePath) (decode : ByteArray → Except String α) :
+    IO (Except String α) := do
   let head ← readFileHead path
   match decode head with
   | .ok a => return .ok a
