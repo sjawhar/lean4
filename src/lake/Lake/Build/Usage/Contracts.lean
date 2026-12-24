@@ -1,0 +1,445 @@
+/-
+Copyright (c) 2026 Theorem Labs. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Lean.Setup
+public import Lean.Data.Json
+public import Lake.Util.Sha256
+public import Lean.Util.ModuleUsage.Trace
+public import Lean.Util.ModuleUsage.Contrib
+import Init.Data.String.Legacy
+import Init.Data.String.TakeDrop
+import Init.While
+
+/-!
+# The decision's records: COMPILE, ENTRY, DECISION, and the compile identity
+
+`COMPILE.json` (`CompileSpec`) describes one candidate compile as the module's `lean` run gets it; Lake writes it from
+its build, Buck from its rules. `ENTRY.json` (`Entry`) is one earlier compile's result in the store, named by the
+SHA-256 of its canonical bytes. `DECISION.json` (`DecisionRecord`) is one decision, one line.
+
+Every record is canonical JSON: an object's keys sorted (`Json.obj` holds them sorted, and `Json.compress` prints them
+in that order), no whitespace. A reader refuses an unknown key, a missing key and any other version, so that a record a
+newer writer made is never read as if it said less.
+-/
+
+open Lean System
+
+namespace Lake.Usage
+
+/-- `j` as canonical JSON. -/
+public def canonicalJson (j : Json) : String := j.compress
+
+public def compileVersion : Nat := 1
+public def entryVersion : Nat := 1
+public def decisionVersion : Nat := 1
+/-- The store's layout, the directory every backend's paths start with. -/
+public def storeLayout : String := "usage/v1"
+
+/-- Refuses `j` unless it is an object whose keys are exactly `keys`. -/
+public def exactKeys (what : String) (j : Json) (keys : Array String) : Except String Unit := do
+  let obj ← j.getObj?
+  unless obj.all (fun k _ => keys.contains k) do
+    throw s!"{what}: a key this Lake does not read"
+  for k in keys do
+    unless obj.contains k do throw s!"{what}: missing key {k}"
+
+/-- Refuses `j` unless its `v` is `version`. -/
+public def checkVersion (what : String) (j : Json) (version : Nat) : Except String Unit := do
+  let v ← j.getObjValAs? Nat "v"
+  unless v == version do throw s!"{what}: version {v}, expected {version}"
+
+/-- A nullable field: `null` reads as `none`. -/
+public def optField [FromJson α] (j : Json) (k : String) : Except String (Option α) :=
+  match j.getObjValD k with
+  | .null => pure none
+  | v => some <$> fromJson? v
+
+public def optJson [ToJson α] : Option α → Json
+  | some a => toJson a
+  | none => .null
+
+/-- A source file's digest as `sha256:<64 hex>:<size>`. -/
+public structure SourceDigest where
+  sha256 : Sha256
+  size : Nat
+  deriving BEq
+
+public def SourceDigest.text (d : SourceDigest) : String := s!"sha256:{d.sha256.hex}:{d.size}"
+
+public def SourceDigest.ofString? (s : String) : Option SourceDigest :=
+  match s.splitOn ":" with
+  | ["sha256", hex, size] => do
+    let sha256 ← Sha256.ofHex? hex
+    let n ← size.toNat?
+    -- `toNat?` accepts `_` separators and leading zeros, which would give one digest two spellings
+    guard (Nat.repr n == size)
+    return {sha256, size := n}
+  | _ => none
+
+public instance : ToJson SourceDigest := ⟨(.str ·.text)⟩
+public instance : FromJson SourceDigest := ⟨fun j => do
+  let s ← j.getStr?
+  (SourceDigest.ofString? s).elim (throw s!"expected sha256:<64 hex>:<size>, got {s.quote}") pure⟩
+
+/-- A file the compile loads (a plugin or a dynamic library), with the SHA-256 of its bytes. -/
+public structure LoadedFile where
+  path : FilePath
+  sha256 : Sha256
+
+public instance : ToJson LoadedFile := ⟨fun f => Json.mkObj [("path", toJson f.path), ("sha256", toJson f.sha256)]⟩
+public instance : FromJson LoadedFile := ⟨fun j => do
+  exactKeys "loaded file" j #["path", "sha256"]
+  return {path := ← j.getObjValAs? FilePath "path", sha256 := ← j.getObjValAs? Sha256 "sha256"}⟩
+
+/--
+COMPILE.json (C3): one candidate compile as its `lean` run gets it. Paths (`sourcePath`, `leanPath`, the setup's
+`importArts`, `toolchainRoot`, the plugins' and libraries' paths) are here for the decision to read files; the
+identity (`compileIdentity`) leaves every one of them out.
+-/
+public structure CompileSpec where
+  module : Name
+  sourcePath : FilePath
+  source : SourceDigest
+  isModule : Bool
+  isPrelude : Bool
+  precompile : Bool
+  /-- The header's imports verbatim: order, repeats and the implicit `Init` import kept. -/
+  imports : Array Import
+  setup : ModuleSetup
+  leanPath : Array FilePath
+  /-- The `lean` arguments, as `lean` gets them. -/
+  leanFlags : Array String
+  /-- The environment variables the compile receives, sorted by name. -/
+  env : Array (String × String)
+  plugins : Array LoadedFile
+  dynlibs : Array LoadedFile
+  compilerDigest : Sha256
+  toolchainGithash : String
+  toolchainDigest : String
+  release : String
+  toolchainRoot : FilePath
+  /-- `lean --runtime-digest` in the runtime that runs the compile; `none` if a mapping could not be matched. -/
+  runtimeDigest : Option Sha256
+  platform : String
+  /--
+  The SHA-256 of each closure module's `.qcontrib` as its producer recorded it (C5 step 3): a kept module's entry, a
+  fresh module's compile, Buck's bound `importArts`. A workspace module missing here fails the binding check.
+  -/
+  contribDigests : NameMap Sha256 := {}
+
+def compileKeys : Array String :=
+  #["components", "compilerDigest", "contrib_digests", "dynlibs", "env", "imports", "is_module", "lean_flags",
+    "lean_path", "module", "platform", "plugins", "precompile", "prelude", "release", "runtimeDigest", "setup",
+    "source", "source_path", "toolchain_digest", "toolchain_githash", "toolchain_root", "v"]
+
+def nameComponents (n : Name) : Except String (Array String) :=
+  n.components.toArray.mapM fun
+    | .str .anonymous s => pure s
+    | c => throw s!"module name component {c} is not a string"
+
+def nameOfComponents (cs : Array String) : Name := cs.foldl Name.str .anonymous
+
+/-- The name's components as JSON, strings as strings and numbers as numbers, so that two names never print alike. -/
+def componentsJson (n : Name) : Json :=
+  .arr <| n.components.toArray.map fun
+    | .str _ s => .str s
+    | .num _ k => toJson k
+    | .anonymous => .null
+
+def envJson (env : Array (String × String)) : Json :=
+  Json.mkObj <| env.toList.map fun (k, v) => (k, .str v)
+
+def envOfJson (j : Json) : Except String (Array (String × String)) := do
+  let obj ← j.getObj?
+  obj.foldlM (init := #[]) fun acc k v => return acc.push (k, ← v.getStr?)
+
+public def CompileSpec.toJson (c : CompileSpec) : Except String Json := do
+  let components ← nameComponents c.module
+  let digests := Json.mkObj <| c.contribDigests.foldl (init := []) fun acc n d => (n.toString, Lean.toJson d) :: acc
+  return Json.mkObj [
+    ("v", Lean.toJson compileVersion),
+    ("module", Lean.toJson c.module.toString), ("components", Lean.toJson components),
+    ("source_path", Lean.toJson c.sourcePath), ("source", Lean.toJson c.source),
+    ("is_module", Lean.toJson c.isModule), ("prelude", Lean.toJson c.isPrelude),
+    ("precompile", Lean.toJson c.precompile), ("imports", Lean.toJson c.imports),
+    ("setup", Lean.toJson c.setup), ("lean_path", Lean.toJson c.leanPath), ("lean_flags", Lean.toJson c.leanFlags),
+    ("env", envJson c.env), ("plugins", Lean.toJson c.plugins), ("dynlibs", Lean.toJson c.dynlibs),
+    ("compilerDigest", Lean.toJson c.compilerDigest), ("toolchain_githash", Lean.toJson c.toolchainGithash),
+    ("toolchain_digest", Lean.toJson c.toolchainDigest), ("release", Lean.toJson c.release),
+    ("toolchain_root", Lean.toJson c.toolchainRoot), ("runtimeDigest", optJson c.runtimeDigest),
+    ("platform", Lean.toJson c.platform), ("contrib_digests", digests)]
+
+public def CompileSpec.fromJson? (j : Json) : Except String CompileSpec := do
+  checkVersion "COMPILE.json" j compileVersion
+  exactKeys "COMPILE.json" j compileKeys
+  let components ← j.getObjValAs? (Array String) "components"
+  if components.isEmpty then throw "COMPILE.json: empty module name"
+  let module := nameOfComponents components
+  unless (← j.getObjValAs? String "module") == module.toString do
+    throw "COMPILE.json: `module` is not its `components`"
+  let digests ← (← j.getObjVal? "contrib_digests").getObj?
+  let contribDigests ← digests.foldlM (init := {}) fun (m : NameMap Sha256) k v => do
+    let n := k.toName
+    if n.isAnonymous then throw s!"COMPILE.json: contrib_digests: bad module name {k.quote}"
+    return m.insert n (← Lean.fromJson? v)
+  return {
+    module, contribDigests
+    sourcePath := ← j.getObjValAs? FilePath "source_path"
+    source := ← j.getObjValAs? SourceDigest "source"
+    isModule := ← j.getObjValAs? Bool "is_module"
+    isPrelude := ← j.getObjValAs? Bool "prelude"
+    precompile := ← j.getObjValAs? Bool "precompile"
+    imports := ← j.getObjValAs? (Array Import) "imports"
+    setup := ← j.getObjValAs? ModuleSetup "setup"
+    leanPath := ← j.getObjValAs? (Array FilePath) "lean_path"
+    leanFlags := ← j.getObjValAs? (Array String) "lean_flags"
+    env := ← envOfJson (← j.getObjVal? "env")
+    plugins := ← j.getObjValAs? (Array LoadedFile) "plugins"
+    dynlibs := ← j.getObjValAs? (Array LoadedFile) "dynlibs"
+    compilerDigest := ← j.getObjValAs? Sha256 "compilerDigest"
+    toolchainGithash := ← j.getObjValAs? String "toolchain_githash"
+    toolchainDigest := ← j.getObjValAs? String "toolchain_digest"
+    release := ← j.getObjValAs? String "release"
+    toolchainRoot := ← j.getObjValAs? FilePath "toolchain_root"
+    runtimeDigest := ← optField j "runtimeDigest"
+    platform := ← j.getObjValAs? String "platform"
+  }
+
+public def CompileSpec.load (path : FilePath) : IO CompileSpec := do
+  match Json.parse (← IO.FS.readFile path) >>= CompileSpec.fromJson? with
+  | .ok c => return c
+  | .error e => throw <| IO.userError s!"{path}: {e}"
+
+/--
+The `lean` flags whose value is a path the compile writes or reads by name, each with the kind the identity holds in
+its place: two compiles that differ only in where they put their files are one compile. `none` drops the flag and its
+value: `--qtrace-identity` carries the identity itself.
+-/
+def pathFlagKind? (flag : String) : Option (Option String) :=
+  match flag with
+  | "-o" | "--o" => some (some "olean")
+  | "-i" | "--i" => some (some "ilean")
+  | "-c" | "--c" => some (some "c")
+  | "-b" | "--bc" => some (some "bc")
+  | "--setup" => some (some "setup")
+  | "-R" | "--root" => some (some "root")
+  | "--plugin" => some (some "plugin")
+  | "--load-dynlib" => some (some "dynlib")
+  | "--reads" => some (some "reads")
+  | "--qtrace" => some (some "qtrace")
+  | "--qcontrib" => some (some "qcontrib")
+  | "--qtimes" => some (some "qtimes")
+  | "--incr-save" => some (some "incr-save")
+  | "--incr-load" => some (some "incr-load")
+  | "--incr-header-save" => some (some "incr-header-save")
+  | "--qtrace-identity" => some none
+  | _ => none
+
+/--
+The `lean` flags as the identity holds them (C3): the source path becomes `<source>`, and each path flag's value its
+kind (`pathFlagKind?`), whether given as a separate argument (`-o FILE`) or attached (`--qtrace=FILE`).
+`--plugin` and `--load-dynlib` keep their position; the files' digests are in the identity's `plugins` and `dynlibs`.
+-/
+public def normalizeFlags (flags : Array String) (sourcePath : String) : Array String := Id.run do
+  let mut out := #[]
+  let mut i := 0
+  while h : i < flags.size do
+    let a := flags[i]
+    i := i + 1
+    if a == sourcePath then
+      out := out.push "<source>"
+      continue
+    match a.splitOn "=" with
+    | flag :: _ :: _ =>
+      if flag.startsWith "--" then
+        match pathFlagKind? flag with
+        | some (some kind) => out := out.push s!"{flag}=<{kind}>"; continue
+        | some none => continue
+        | none => pure ()
+    | _ => pure ()
+    match pathFlagKind? a with
+    | some kind? =>
+      -- the value is the next argument
+      if i < flags.size then i := i + 1
+      if let some kind := kind? then out := out.push a |>.push s!"<{kind}>"
+    | none => out := out.push a
+  return out
+
+/--
+The environment as the identity holds it (C3): every variable but `LEAN_PATH` and `PATH`, and `LD_LIBRARY_PATH`
+without the toolchain's `lib/lean` entry, which the compiler digest and the load checks bind (dropped as a whole when
+nothing else is in it).
+-/
+public def identityEnv (env : Array (String × String)) (toolchainRoot : FilePath) : Array (String × String) :=
+  let libDir := (toolchainRoot / "lib" / "lean").toString
+  let isToolchainLib (e : String) := e == libDir || e == libDir ++ "/"
+  env.filterMap fun (k, v) =>
+    if k == "LEAN_PATH" || k == "PATH" then none
+    else if k == "LD_LIBRARY_PATH" then
+      let rest := (v.splitOn ":").filter (!isToolchainLib ·)
+      if rest.isEmpty then none else some (k, ":".intercalate rest)
+    else some (k, v)
+
+/--
+The compile identity (C3): the SHA-256 of the canonical JSON of the module's own inputs, never its imports' contents,
+any path, `LEAN_PATH`, the working directory, the githash or the release name. The `.olean` stamp holds the compiler
+digest, so an `.olean` of another toolchain build with the same compiler loads, and an entry may cross githashes; a
+compile-time read of the githash records `toolchainInfo`. The setup's package is held: it prefixes the native symbols
+of the module's C output.
+-/
+public def compileIdentity (c : CompileSpec) : Sha256 :=
+  let j := Json.mkObj [
+    ("v", Lean.toJson compileVersion),
+    ("module", componentsJson c.module),
+    ("source", Lean.toJson c.source),
+    ("compilerDigest", Lean.toJson c.compilerDigest),
+    ("runtimeDigest", optJson c.runtimeDigest),
+    ("is_module", Lean.toJson c.isModule),
+    ("prelude", Lean.toJson c.isPrelude),
+    ("imports", Lean.toJson c.imports),
+    ("options", Lean.toJson c.setup.options),
+    ("package", optJson c.setup.package?),
+    ("plugins", Lean.toJson (c.plugins.map (·.sha256))),
+    ("dynlibs", Lean.toJson (c.dynlibs.map (·.sha256))),
+    ("lean_flags", Lean.toJson (normalizeFlags c.leanFlags c.sourcePath.toString)),
+    ("env", envJson (identityEnv c.env c.toolchainRoot)),
+    ("platform", Lean.toJson c.platform),
+    ("formats", Json.mkObj [("qtrace", Lean.toJson Lean.ModuleUsage.Trace.version),
+      ("qcontrib", Lean.toJson Lean.ModuleUsage.Contrib.version),
+      ("entry", Lean.toJson entryVersion), ("store", Lean.toJson storeLayout)])]
+  sha256Bytes (canonicalJson j).toUTF8
+
+/-- The name of an entry: the SHA-256 of its canonical bytes. -/
+public abbrev EntryName := Sha256
+
+/-- The parts of a module's outputs an entry lists (C4), in `outputs`; a part that was not made is `null`. -/
+public def outputParts : Array String :=
+  #["olean", "olean.server", "olean.private", "ilean", "ir.sig", "ir", "c", "bc", "log"]
+
+/-- ENTRY.json (C4): one earlier compile's result. Every digest names a blob of the store's `cas/`. -/
+public structure Entry where
+  module : Name
+  identity : Sha256
+  trace : Sha256
+  contrib : Sha256
+  reads : Option Sha256
+  times : Option Sha256
+  commands : Option Sha256
+  /-- Each of `outputParts` with its digest, or `none` if the compile did not make it. -/
+  outputs : Array (String × Option Sha256)
+  toolchain : String
+  compiler : Sha256
+  reusedCommands : Nat := 0
+  writer : String
+  commit : Option String
+  createdAt : String
+
+def entryKeys : Array String :=
+  #["commands", "commit", "compiler", "contrib", "createdAt", "identity", "module", "outputs", "reads",
+    "reusedCommands", "times", "toolchain", "trace", "v", "writer"]
+
+public def Entry.output? (e : Entry) (part : String) : Option Sha256 :=
+  e.outputs.findSome? fun (p, d?) => if p == part then d? else none
+
+public def Entry.toJson (e : Entry) : Json :=
+  Json.mkObj [
+    ("v", Lean.toJson entryVersion), ("module", Lean.toJson e.module), ("identity", Lean.toJson e.identity),
+    ("trace", Lean.toJson e.trace), ("contrib", Lean.toJson e.contrib), ("reads", optJson e.reads),
+    ("times", optJson e.times), ("commands", optJson e.commands),
+    ("outputs", Json.mkObj <| outputParts.toList.map fun p => (p, optJson (e.output? p))),
+    ("toolchain", Lean.toJson e.toolchain), ("compiler", Lean.toJson e.compiler),
+    ("reusedCommands", Lean.toJson e.reusedCommands), ("writer", Lean.toJson e.writer),
+    ("commit", optJson e.commit), ("createdAt", Lean.toJson e.createdAt)]
+
+public def Entry.fromJson? (j : Json) : Except String Entry := do
+  checkVersion "ENTRY.json" j entryVersion
+  exactKeys "ENTRY.json" j entryKeys
+  let outs ← j.getObjVal? "outputs"
+  exactKeys "ENTRY.json outputs" outs outputParts
+  let outputs ← outputParts.mapM fun p => return (p, ← optField outs p)
+  let writer ← j.getObjValAs? String "writer"
+  unless writer == "lake" || writer == "buck" do throw s!"ENTRY.json: unknown writer {writer.quote}"
+  return {
+    outputs, writer
+    module := ← j.getObjValAs? Name "module"
+    identity := ← j.getObjValAs? Sha256 "identity"
+    trace := ← j.getObjValAs? Sha256 "trace"
+    contrib := ← j.getObjValAs? Sha256 "contrib"
+    reads := ← optField j "reads"
+    times := ← optField j "times"
+    commands := ← optField j "commands"
+    toolchain := ← j.getObjValAs? String "toolchain"
+    compiler := ← j.getObjValAs? Sha256 "compiler"
+    reusedCommands := ← j.getObjValAs? Nat "reusedCommands"
+    commit := ← optField j "commit"
+    createdAt := ← j.getObjValAs? String "createdAt"
+  }
+
+/-- The canonical bytes of an entry, which name it. -/
+public def Entry.bytes (e : Entry) : ByteArray := (canonicalJson e.toJson).toUTF8
+
+public def Entry.name (e : Entry) : EntryName := sha256Bytes e.bytes
+
+/--
+DECISION.json (C5), one line per decision. `rule`, `question`, `old`, `new` and `provider` are `null` for a keep;
+`entry` names the kept entry. `question` is the question as `Question.render` prints it; `old` and `new` the answers'
+texts as the reason prints them; `provider` the module that gives the new answer or the closure module a closure rule
+names. `candidates` counts the entries considered, `questions` the questions of the kept (or first failing) trace,
+`answerNs` the time spent answering, `generation` the control generation the decision read.
+-/
+public structure DecisionRecord where
+  module : Name
+  identity : Option Sha256
+  verdict : String
+  rule : Option String := none
+  question : Option String := none
+  old : Option String := none
+  new : Option String := none
+  provider : Option Name := none
+  entry : Option Sha256 := none
+  candidates : Nat := 0
+  questions : Nat := 0
+  answerNs : Nat := 0
+  generation : Nat := 0
+
+def decisionKeys : Array String :=
+  #["answerNs", "candidates", "entry", "generation", "identity", "module", "new", "old", "provider", "question",
+    "questions", "rule", "v", "verdict"]
+
+public def DecisionRecord.toJson (d : DecisionRecord) : Json :=
+  Json.mkObj [
+    ("v", Lean.toJson decisionVersion), ("module", Lean.toJson d.module), ("identity", optJson d.identity),
+    ("verdict", Lean.toJson d.verdict), ("rule", optJson d.rule), ("question", optJson d.question),
+    ("old", optJson d.old), ("new", optJson d.new), ("provider", optJson d.provider), ("entry", optJson d.entry),
+    ("candidates", Lean.toJson d.candidates), ("questions", Lean.toJson d.questions),
+    ("answerNs", Lean.toJson d.answerNs), ("generation", Lean.toJson d.generation)]
+
+public def DecisionRecord.fromJson? (j : Json) : Except String DecisionRecord := do
+  checkVersion "DECISION.json" j decisionVersion
+  exactKeys "DECISION.json" j decisionKeys
+  let verdict ← j.getObjValAs? String "verdict"
+  unless verdict == "keep" || verdict == "compile" do throw s!"DECISION.json: unknown verdict {verdict.quote}"
+  return {
+    verdict
+    module := ← j.getObjValAs? Name "module"
+    identity := ← optField j "identity"
+    rule := ← optField j "rule"
+    question := ← optField j "question"
+    old := ← optField j "old"
+    new := ← optField j "new"
+    provider := ← optField j "provider"
+    entry := ← optField j "entry"
+    candidates := ← j.getObjValAs? Nat "candidates"
+    questions := ← j.getObjValAs? Nat "questions"
+    answerNs := ← j.getObjValAs? Nat "answerNs"
+    generation := ← j.getObjValAs? Nat "generation"
+  }
+
+/-- The record as its one line. -/
+public def DecisionRecord.line (d : DecisionRecord) : String := canonicalJson d.toJson
+
+end Lake.Usage

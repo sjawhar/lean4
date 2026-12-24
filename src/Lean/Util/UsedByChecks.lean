@@ -284,6 +284,47 @@ def noteUsageInstanceNative {α : Type u} (cls : @& Name) (x : α) : α := x
 def noteUsageInstance {α : Type u} (cls : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteUsageInstanceNative cls x
 
+@[never_extract, extern "lean_usage_note_module_member"]
+def noteModuleMemberNative {α : Type u} (mod : @& Name) (x : α) : α := x
+
+/-- Records the `module` question (C1 row 19): whether `mod` is in the closure, and at which level. -/
+@[inline, never_extract]
+def noteModuleMember {α : Type u} (mod : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleMemberNative mod x
+
+@[never_extract, extern "lean_usage_note_module_list"]
+def noteModuleListNative {α : Type u} (x : α) : α := x
+
+/-- Records the `modules` question (C1 row 20): a read of the closure's module names with their levels. -/
+@[inline, never_extract]
+def noteModuleList {α : Type u} (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleListNative x
+
+@[never_extract, extern "lean_usage_note_module_idx"]
+def noteModuleIdxNative {α : Type u} (mod : @& Name) (x : α) : α := x
+
+/-- Records the `moduleIdx` question (C1 row 21): a read of `mod`'s position in the import order as a number. -/
+@[inline, never_extract]
+def noteModuleIdx {α : Type u} (mod : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleIdxNative mod x
+
+@[never_extract, extern "lean_usage_note_module_order"]
+def noteModuleOrderNative {α : Type u} (a b : @& Name) (x : α) : α := x
+
+/-- Records the `moduleOrder` question (C1 row 22): which of `a` and `b` comes first in the import order. -/
+@[inline, never_extract]
+def noteModuleOrder {α : Type u} (a b : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else noteModuleOrderNative a b x
+
+@[never_extract, extern "lean_usage_note_toolchain_info"]
+def noteToolchainInfoNative {α : Type u} (x : α) : α := x
+
+/-- Records the `toolchainInfo` question (C1 row 23): a read of the toolchain's githash. Native readers call
+`lean_usage_note_toolchain_info` (`src/library/usage_digest.cpp`). -/
+@[inline, never_extract]
+def noteToolchainInfo {α : Type u} (x : α) : α :=
+  if Internal.isStage0 () then x else noteToolchainInfoNative x
+
 @[extern "lean_usage_found_names"]
 private def foundNamesNative : BaseIO (Array Name) := pure #[]
 @[inline] def foundNames : BaseIO (Array Name) :=
@@ -316,6 +357,31 @@ private def usageReadInstancesNative : BaseIO (Array Name) := pure #[]
 private def usageReadHeadersNative : BaseIO (Array Name) := pure #[]
 @[inline] def usageReadHeaders : BaseIO (Array Name) :=
   if Internal.isStage0 () then pure #[] else usageReadHeadersNative
+@[extern "lean_usage_read_module_members"]
+private def usageReadModuleMembersNative : BaseIO (Array Name) := pure #[]
+/-- The modules whose membership was read (`noteModuleMember`). -/
+@[inline] def usageReadModuleMembers : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else usageReadModuleMembersNative
+@[extern "lean_usage_module_list_read"]
+private def usageModuleListReadNative : BaseIO Bool := pure false
+/-- Whether the closure's module list was read (`noteModuleList`). -/
+@[inline] def usageModuleListRead : BaseIO Bool :=
+  if Internal.isStage0 () then pure false else usageModuleListReadNative
+@[extern "lean_usage_read_module_idxs"]
+private def usageReadModuleIdxsNative : BaseIO (Array Name) := pure #[]
+/-- The modules whose position was read as a number (`noteModuleIdx`). -/
+@[inline] def usageReadModuleIdxs : BaseIO (Array Name) :=
+  if Internal.isStage0 () then pure #[] else usageReadModuleIdxsNative
+@[extern "lean_usage_read_module_orders"]
+private def usageReadModuleOrdersNative : BaseIO (Array (Name × Name)) := pure #[]
+/-- The pairs of modules whose relative order was read (`noteModuleOrder`), each as the reader gave it. -/
+@[inline] def usageReadModuleOrders : BaseIO (Array (Name × Name)) :=
+  if Internal.isStage0 () then pure #[] else usageReadModuleOrdersNative
+@[extern "lean_usage_toolchain_info_read"]
+private def usageToolchainInfoReadNative : BaseIO Bool := pure false
+/-- Whether the toolchain's githash was read (`noteToolchainInfo`). -/
+@[inline] def usageToolchainInfoRead : BaseIO Bool :=
+  if Internal.isStage0 () then pure false else usageToolchainInfoReadNative
 
 /-- See `recordCompilerCode`. -/
 private builtin_initialize compilerCodeRef : IO.Ref Bool ← IO.mkRef false
