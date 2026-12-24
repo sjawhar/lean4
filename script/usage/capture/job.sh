@@ -140,7 +140,16 @@ phase() {  # NAME SIDE: one cold build of the side's commit in TREE, then its ou
     stamp "$name: $npatches patch(es) applied"
   fi
   stamp "$name: build of ${TARGETS[*]} (LEAN_CC=${LEAN_CC:-none}, ${BUILD_ENV[*]})"
-  (cd "$TREE" && DECISIONS=$dir/decisions.jsonl benv bash tools/lb.sh "${TARGETS[@]}" -v) > "$dir/build.log" 2>&1
+  (cd "$TREE" && DECISIONS=$dir/decisions.jsonl benv bash tools/lb.sh "${TARGETS[@]}" -v) > "$dir/build.log" 2>&1 &
+  local pid=$! tick=0
+  # the pod's log shows the build's progress (Lake's last [done/total]) every 2 min: the build log itself goes up at the end
+  while kill -0 "$pid" 2> /dev/null; do
+    sleep 1
+    tick=$((tick + 1))
+    [ $((tick % 120)) -eq 0 ] &&
+      echo "$(date -u +%FT%TZ) $name: $(tail -c 65536 "$dir/build.log" | grep -aoE '\[[0-9]+/[0-9]+\]' | tail -n 1)"
+  done
+  wait "$pid"
   code=$?
   stamp "$name: build exit $code"
   [ -f "$TREE/.lake/module-times.tsv" ] && cp "$TREE/.lake/module-times.tsv" "$dir/module-times.tsv"
