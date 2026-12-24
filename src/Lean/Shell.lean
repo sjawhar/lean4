@@ -149,10 +149,6 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "      --run <file>       call the 'main' definition in the given file with the remaining arguments"
   out.putStrLn    "  -o, --o=oname          create olean file"
   out.putStrLn    "  -i, --i=iname          create ilean file"
-  out.putStrLn    "      --usage=file       with -o, add usage-cutoff digests to the olean and write its sidecar to file"
-  out.putStrLn    "      --usekey=file      with -o and --usage, write the compile's part of its usage key to file"
-  out.putStrLn    "      --usage-compact=file  with --usekey, write the compact record of the usage sidecar to file"
-  out.putStrLn    "      --usekey-views=file  with --usekey, write the importer views of the usage key to file"
   out.putStrLn    "      --qtrace=file      with -o and --qtrace-identity, write the questions the compile asked of its imports"
   out.putStrLn    "                         with their answers (the .qtrace record) to file"
   out.putStrLn    "      --qcontrib=file    with -o, write what the module's outputs answer its importers' questions (the"
@@ -254,10 +250,6 @@ structure ShellOptions where
   rootDir? : Option System.FilePath := none
   setupFileName? : Option System.FilePath := none
   oleanFileName? : Option System.FilePath := none
-  usageFileName? : Option System.FilePath := none
-  usekeyFileName? : Option System.FilePath := none
-  usageCompactFileName? : Option System.FilePath := none
-  usekeyViewsFileName? : Option System.FilePath := none
   qtraceFileName? : Option System.FilePath := none
   qcontribFileName? : Option System.FilePath := none
   qtimesFileName? : Option System.FilePath := none
@@ -393,14 +385,6 @@ def ShellOptions.process (opts : ShellOptions)
     return {opts with oleanFileName? := ← checkOptArg "o" optArg?}
   | 'i' => -- `--i, ilean=fname`
     return {opts with ileanFileName? := ← checkOptArg "i" optArg?}
-  | 'U' => -- `--usage=file`
-    return {opts with usageFileName? := ← checkOptArg "U" optArg?}
-  | 'k' => -- `--usekey=file`
-    return {opts with usekeyFileName? := ← checkOptArg "k" optArg?}
-  | 'y' => -- `--usage-compact=file`
-    return {opts with usageCompactFileName? := ← checkOptArg "y" optArg?}
-  | 'w' => -- `--usekey-views=file`
-    return {opts with usekeyViewsFileName? := ← checkOptArg "w" optArg?}
   | 'm' => -- `--qtrace=file`
     return {opts with qtraceFileName? := ← checkOptArg "qtrace" optArg?}
   | 'n' => -- `--qcontrib=file`
@@ -579,15 +563,6 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     return ← Server.FileWorker.workerMain opts.leanOpts
   if let some list := opts.qcontribReadback? then
     return if (← ModuleUsage.writeReconstructed list) == 0 then 0 else 1
-  if opts.usekeyFileName?.isSome && (opts.oleanFileName?.isNone || opts.usageFileName?.isNone) then
-    IO.eprintln "error: --usekey requires -o and --usage"
-    return 1
-  if opts.usageCompactFileName?.isSome && opts.usekeyFileName?.isNone then
-    IO.eprintln "error: --usage-compact requires --usekey"
-    return 1
-  if opts.usekeyViewsFileName?.isSome && opts.usekeyFileName?.isNone then
-    IO.eprintln "error: --usekey-views requires --usekey"
-    return 1
   if (opts.qtraceFileName?.isSome || opts.qcontribFileName?.isSome || opts.qtimesFileName?.isSome) &&
       opts.oleanFileName?.isNone then
     IO.eprintln "error: --qtrace, --qcontrib and --qtimes require -o"
@@ -681,10 +656,6 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     (incrSaveFileName? := opts.incrSaveFileName?)
     (incrLoadFileName? := opts.incrLoadFileName?)
     (incrHeaderSaveFileName? := opts.incrHeaderSaveFileName?)
-    (usageFileName? := opts.usageFileName?)
-    (usekeyFileName? := opts.usekeyFileName?)
-    (usageCompactFileName? := opts.usageCompactFileName?)
-    (usekeyViewsFileName? := opts.usekeyViewsFileName?)
     (qtraceFileName? := opts.qtraceFileName?)
     (qcontribFileName? := opts.qcontribFileName?)
     (qtimesFileName? := opts.qtimesFileName?)
