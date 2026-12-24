@@ -97,8 +97,8 @@ def getReducibilityStatusCore (env : Environment) (declName : Name) : Reducibili
     status
   else match env.getModuleIdxFor? declName with
   | some modIdx =>
-    -- usage selector: provider
-    match noteFoundProvider declName <|
+    -- usage selector: provider; class: coarsePending(const sig, S5h)
+    match noteOwnTableProvider declName <|
         (reducibilityCoreExt.getModuleEntriesRaw env modIdx).binSearch (declName, .semireducible) (fun a b => Name.quickLt a.1 b.1) with
     | some (_, status) => status
     | none => .semireducible

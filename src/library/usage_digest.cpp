@@ -1408,12 +1408,16 @@ struct attributed_read { uint64_t cmd; uint8_t kind; object * a; object * b; };
 static std::vector<attributed_read> * g_attributed = new std::vector<attributed_read>();
 static mutex g_attributed_mutex;
 
-/* The kinds of attributed reads, one per recorder (`Lean.AttributedRead`). */
+/* The kinds of attributed reads, one per recorder (`Lean.AttributedRead`). Every call site of one kind has one precision
+class (`Lean.ModuleUsage.classOfRead`), so a recorder whose sites differ in class is split into kinds: the own-table
+reads (`read_own_table_private`, `read_own_table_provider`) and the stored-axioms read (`read_axioms_provider`) record
+what `read_found_private` and `read_found_provider` record. */
 enum attributed_kind : uint8_t {
     read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
     read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
     read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
-    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules
+    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules, read_own_table_private,
+    read_own_table_provider, read_axioms_provider
 };
 
 void note_attributed(uint8_t kind, object * a, object * b) {
@@ -1534,6 +1538,11 @@ cached_names & get_seen_found() { return get_seen_found_cmd().get(); }
 MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_public_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_private_cmd);
 MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_found_provider_cmd);
+// One set per kind, so that a name a thread read through another recorder in the same command is still recorded with
+// this kind's precision class.
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_own_table_private_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_own_table_provider_cmd);
+MK_THREAD_LOCAL_GET_DEF(per_command<cached_names>, get_seen_axioms_provider_cmd);
 /* The roots of the compile's imported-constants views (`Lean.noteConstViews`): a lookup through the public base's
 serves selector `publicConst`, through the private base's `privateConst` (R6). Set once, by the compile's import, and
 kept for the process, so that no other object can take either address. */
@@ -1759,12 +1768,28 @@ static obj_res note_found_as(uint8_t kind, cached_names & seen, uint8_t resolved
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found(b_obj_arg n, obj_arg x) {
     return note_found_as(read_found, get_seen_found(), read_resolved, get_seen_resolved_cmd().get(), n, x);
 }
-extern "C" LEAN_EXPORT obj_res lean_usage_note_found_private(b_obj_arg n, obj_arg x) {
+/* A by-name read through the private base's view (`read_found_private`). */
+static obj_res note_found_private_view(b_obj_arg n, obj_arg x) {
     return note_found_as(read_found_private, get_seen_found_private_cmd().get(), read_resolved_private,
+        get_seen_resolved_private_cmd().get(), n, x);
+}
+/* `Lean.noteFoundPrivate`: an own table's entry for `n` read through the private state. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_found_private(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_own_table_private, get_seen_own_table_private_cmd().get(), read_resolved_private,
         get_seen_resolved_private_cmd().get(), n, x);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found_provider(b_obj_arg n, obj_arg x) {
     return note_found_as(read_found_provider, get_seen_found_provider_cmd().get(), read_resolved,
+        get_seen_resolved_cmd().get(), n, x);
+}
+/* `Lean.noteOwnTableProvider`: an own table's entry for `n` read through the module that provides it. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_own_table_provider(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_own_table_provider, get_seen_own_table_provider_cmd().get(), read_resolved,
+        get_seen_resolved_cmd().get(), n, x);
+}
+/* `Lean.noteAxiomsProvider`: the axioms stored for `n`, read through the module that provides it. */
+extern "C" LEAN_EXPORT obj_res lean_usage_note_axioms_provider(b_obj_arg n, obj_arg x) {
+    return note_found_as(read_axioms_provider, get_seen_axioms_provider_cmd().get(), read_resolved,
         get_seen_resolved_cmd().get(), n, x);
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_found_in(b_obj_arg root, b_obj_arg n, obj_arg x) {
@@ -1772,7 +1797,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_found_in(b_obj_arg root, b_obj_ar
         return note_found_as(read_found_public, get_seen_found_public_cmd().get(), read_resolved_public,
             get_seen_resolved_public_cmd().get(), n, x);
     if (root == g_private_consts.load(std::memory_order_acquire))
-        return lean_usage_note_found_private(n, x);
+        return note_found_private_view(n, x);
     return lean_usage_note_found(n, x);
 }
 /* `lean_usage_note_found_in` for native readers of an imported-constants view (`src/library/const_cache.cpp`). */
@@ -1813,7 +1838,7 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_decl(b_obj_arg ext, b_obj_arg n, 
     // Publish the immutable inventory to threads that predate the recording window. A digested extension's imported
     // state is the loaded data, whatever the exporting scope: selector `privateConst`.
     if (atomic_load_explicit(&g_digested_ready, memory_order_acquire) && is_digested(ext))
-        return lean_usage_note_found_private(n, x);
+        return note_found_private_view(n, x);
     note_pair(read_decl, get_seen_decls(), *g_decls, ext, n);
     return x;
 }

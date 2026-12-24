@@ -1289,7 +1289,7 @@ fixed search by `declName` and a fixed digested table, but for the two `PhaseExt
 @[inline] private def findExtEntryByName? [Inhabited σ] (env : Environment) (ext : PersistentEnvExtension α β σ)
     (declName : Name) (findAtSorted? : Array α → Name → Option α')
     (findInState? : σ → Name → Option α') : Option α' :=
-  -- usage selector: provider
+  -- usage selector: provider; class: exact
   noteFoundProvider declName <|
     (env.getModuleIdxFor? declName).bind (fun modIdx =>
       -- non-meta defs with leanir
