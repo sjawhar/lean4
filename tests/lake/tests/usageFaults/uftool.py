@@ -46,6 +46,15 @@ def cmd_verdicts(path):
     print(f"lines={len(records)} keep={keep} compile={comp}")
 
 
+def cmd_has_v1(path):
+    """Exits 0 when the file holds a DECISION.json record of version 1, so that "no record for a module" is read from
+    a file the build wrote in that format, not from one of another format or none."""
+    records = read_decisions(path)
+    if not any(r.get("v") == 1 and "verdict" in r for r in records):
+        unknown(f"{path} holds no DECISION.json version 1 record among its {len(records)} records")
+    print(f"{path}: version 1 records")
+
+
 def cmd_ctl(store, enabled, generation, at):
     """Writes the store's `ctl/cutoff` (C4) as canonical JSON."""
     if enabled not in ("true", "false"):
@@ -174,6 +183,7 @@ def main(argv):
     cmds = {
         "decisions": (cmd_decisions, 1),
         "verdicts": (cmd_verdicts, 1),
+        "has-v1": (cmd_has_v1, 1),
         "ctl": (cmd_ctl, 4),
         "entries": (cmd_entries, 2),
         "trunc-trace": (cmd_trunc_trace, 2),

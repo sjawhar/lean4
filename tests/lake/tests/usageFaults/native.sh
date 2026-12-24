@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# The native code of imports (slice s9): a compile loads, and its identity binds, the module shared library of each
+# module in its native import closure and each closure library's foreign-object shared library, never a whole
+# library's shared library. The package: library `L` (`precompileModules`) of `L.P` (imports `L.P2`, `L.S` and
+# `U.Util`), `L.P2`, `L.Q` (imports `L.P`; it is in no importer's closure), `L.S` and `L.P4`, whose `moreLinkObjs` hold
+# one C object defining `pc1_add`; library `U` (not precompiled: `L.P`'s code calls `U.Util`'s, as a precompiled module
+# calls a plain library's), with `U.Other`, which no module imports; the importer `M`, which imports `L.P` and runs its
+# code at compile time: `pval` (through `L.P2`), `pUtil` (through `U.Util`), the extern `add` (`pc1_add`), the extern
+# `sDouble` whose `@[export s_double]` definition is in `L.S`, and `pRef`, which `L.P`'s `initialize` sets and `L.Q`'s
+# `initialize` would overwrite if it ran; and `MX`, which imports `L.P4`, whose extern `qTriple` is exported only by
+# `L.Q`. Cases use the harness of `cases.sh`.
+native_cases="nc_p_body nc_p2_body nc_q_body nc_p_init nc_q_init nc_linkargs nc_p_native nc_util_outside nc_ffi_call
+  nc_alias_s nc_alias_outside"
+
+# nc_lakefile LINKARGS LEANCARGS: `L`'s `moreLinkArgs` and `moreLeancArgs` (Lean array elements).
+nc_lakefile() {
+  cat > lakefile.lean <<EOF
+import Lake
+open System Lake DSL
+
+package pc
+
+target pc1.o pkg : FilePath := do
+  let srcJob ← inputTextFile <| pkg.dir / "c" / "pc1.c"
+  buildO (pkg.buildDir / "c" / "pc1.o") srcJob #["-I", (← getLeanIncludeDir).toString] #["-fPIC"] "cc" getLeanTrace
+
+target libpc1 pkg : FilePath := do
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "pc1") #[← pc1.o.fetch]
+
+@[default_target] lean_lib L where
+  globs := #[.submodules \`L]
+  precompileModules := true
+  moreLinkObjs := #[libpc1]
+  moreLinkArgs := #[$1]
+  moreLeancArgs := #[$2]
+
+@[default_target] lean_lib U where
+  globs := #[.submodules \`U]
+
+@[default_target] lean_lib M
+
+@[default_target] lean_lib MX
+EOF
+}
+# nc_c OFFSET: `pc1_add` returns the sum plus OFFSET.
+nc_c() {
+  uf_w c/pc1.c '#include <stdint.h>' "uint32_t pc1_add(uint32_t a, uint32_t b) { return a + b + $1; }"
+}
+# nc_p ADD INIT: `L.P`, with `pval n = p2val n + ADD` and `pRef` initialized to INIT.
+nc_p() {
+  uf_w L/P.lean 'import L.P2' 'import L.S' 'import U.Util' \
+    "def pval (n : Nat) : Nat := p2val n + $1" 'def pUtil (n : Nat) : Nat := utilVal n + 1' \
+    '@[extern "pc1_add"] opaque add : UInt32 → UInt32 → UInt32' '@[extern "s_double"] opaque sDouble : UInt32 → UInt32' \
+    "initialize pRef : IO.Ref Nat ← IO.mkRef $2"
+}
+nc_p2() { uf_w L/P2.lean "def p2val (n : Nat) : Nat := n + $1"; }
+nc_s() { uf_w L/S.lean "@[export s_double] def sDoubleImpl (x : UInt32) : UInt32 := x * $1"; }
+# nc_q QVAL SET: `L.Q`, with `qval = QVAL` and an `initialize` that sets `pRef` to SET.
+nc_q() {
+  uf_w L/Q.lean 'import L.P' "def qval : Nat := $1" \
+    '@[export q_triple] def qTripleImpl (x : UInt32) : UInt32 := x * 3' "initialize pRef.set $2"
+}
+nc_mx() { uf_w MX.lean 'import L.P4' 'def mx : Nat := 0' "$@"; }
+nc_files() {
+  nc_lakefile '' ''
+  nc_c 0; nc_p 1 5; nc_p2 2; nc_s 2; nc_q 1 98
+  uf_w L/P4.lean '@[extern "q_triple"] opaque qTriple : UInt32 → UInt32'
+  uf_w U/Util.lean 'def utilVal (n : Nat) : Nat := n * 3'
+  uf_w U/Other.lean 'def otherVal : Nat := 1'
+  uf_w M.lean 'import L.P' '#eval pval 1' '#eval pUtil 1' '#eval add 2 3' '#eval sDouble 4' \
+    '#eval show IO Nat from pRef.get'
+  nc_mx
+}
+# Before an edit that must leave M alone: M's `.olean`, the foreign-object libraries and M's identity, as they are.
+nc_before() { uf_snap before .lake/build/lib/lean/M.olean .lake/build/lib/*foreign*; uf_identity before M; }
+# M was not compiled, kept or restored (no decision: Lake's own trace reused it), its identity is the same, and the
+# foreign-object libraries are the same bytes.
+nc_alone() {
+  uf_expect M none
+  uf_expect_unchanged before .lake/build/lib/lean/M.olean
+  uf_expect_same_identity before M
+  local libs
+  libs=$(cd "$UF_DIR" && ls .lake/build/lib/*foreign* 2>/dev/null) || :
+  if [ -z "$libs" ]; then uf_fail "EXPECT the foreign-object library unchanged: UNKNOWN, no .lake/build/lib/*foreign* file"
+  else uf_expect_unchanged before $libs; fi
+}
+
+# A closure module's body: P's (`pval`), or P2's, which P calls: M compiles.
+nc_p_body_s0() { nc_files; }
+nc_p_body_s1() { nc_p 10 5; }
+nc_p_body_check() { uf_expect M compile; }
+nc_p_body_obs=M
+nc_p2_body_s0() { nc_files; }
+nc_p2_body_s1() { nc_p2 20; }
+nc_p2_body_check() { uf_expect M compile; }
+nc_p2_body_obs=M
+
+# Only Q's body, which no module of M's closure imports: M is left alone, with the same identity, and `L`'s
+# foreign-object library keeps its bytes. This is the "only Q edited" control of the module libraries, the foreign
+# object and the export alias at once.
+nc_q_body_s0() { nc_files; }
+nc_q_body_s1() { nc_before; nc_q 2 98; }
+nc_q_body_check() { nc_alone; }
+
+# P's `initialize` (M prints `pRef`): M compiles. Only Q's `initialize`, which would set `pRef` if it ran: M is left
+# alone.
+nc_p_init_s0() { nc_files; }
+nc_p_init_s1() { nc_p 1 6; }
+nc_p_init_check() { uf_expect M compile; }
+nc_p_init_obs=M
+nc_q_init_s0() { nc_files; }
+nc_q_init_s1() { nc_before; nc_q 1 99; }
+nc_q_init_check() { nc_alone; }
+
+# `L`'s `moreLinkArgs` changed in a way that changes the linked bytes: M compiles. `L`'s `moreLeancArgs` changed, which
+# changes P's object and none of its `.olean` parts or contributions (a change of native code alone): M compiles.
+nc_linkargs_s0() { nc_files; }
+nc_linkargs_s1() { nc_lakefile '"-Wl,-z,max-page-size=16384"' ''; }
+nc_linkargs_check() { uf_expect M compile; }
+nc_p_native_s0() { nc_files; }
+nc_p_native_s1() { nc_lakefile '' '"-O0"'; }
+nc_p_native_check() { uf_expect M compile; }
+
+# A module of the plain library `U` that no closure module imports (`U.Other`, beside `U.Util`, whose code P calls):
+# M is left alone.
+nc_util_outside_s0() { nc_files; }
+nc_util_outside_s1() { uf_snap before .lake/build/lib/lean/M.olean; uf_identity before M; uf_w U/Other.lean 'def otherVal : Nat := 2'; }
+nc_util_outside_check() {
+  uf_expect M none
+  uf_expect_unchanged before .lake/build/lib/lean/M.olean
+  uf_expect_same_identity before M
+}
+
+# The C source of `pc1_add` returns another value (the Lean declarations stay the same): M compiles, and prints it.
+nc_ffi_call_s0() { nc_files; }
+nc_ffi_call_s1() { nc_c 100; }
+nc_ffi_call_check() { uf_expect M compile; }
+nc_ffi_call_obs=M
+
+# The export alias with its provider in the closure: S's exported body: M compiles. The same alias with its provider
+# only in Q, outside MX's closure: MX's compile-time call fails with an unresolved symbol, as in a clean build, so
+# nothing is kept.
+nc_alias_s_s0() { nc_files; }
+nc_alias_s_s1() { nc_s 3; }
+nc_alias_s_check() { uf_expect M compile; }
+nc_alias_s_obs=M
+nc_alias_outside_s0() { nc_files; }
+nc_alias_outside_s1() { nc_mx '#eval qTriple 3'; }
+nc_alias_outside_check() { uf_expect MX notkeep; }
+nc_alias_outside_buildfails=1

@@ -46,7 +46,7 @@ uf_at() { uf_cur=$1; }
 # against the record's `question` (`<kind> <names> [<words>] [<field>]`) as a POSIX ERE.
 uf_expect() {
   local m=$1 want=$2 rule=${3:-} re=${4:-}
-  local f="$UF_OUT.$uf_cur.dec" v r q ok=1
+  local f="$UF_OUT.$uf_cur.dec" v r q v1 ok=1
   v=$(usage_decision "$f" "$m" verdict) || :
   r=$(usage_decision "$f" "$m" rule) || :
   q=$(usage_decision "$f" "$m" question) || :
@@ -57,8 +57,8 @@ uf_expect() {
       if [ -n "$rule" ] && [ "$r" != "$rule" ]; then ok=0; fi
       if [ -n "$re" ] && ! [[ $q =~ $re ]]; then ok=0; fi ;;
     none)
-      if [ ! -s "$f" ]; then
-        v="UNKNOWN: $f holds no decision record"
+      if ! v1=$(uf_tool has-v1 "$f"); then
+        v=$v1
         ok=0
       elif [[ $v != "UNKNOWN: no decision for "* ]]; then
         ok=0
@@ -119,6 +119,51 @@ uf_edit_contrib() {
   else
     uf_fail "plant: $out"
   fi
+}
+
+# uf_snap TAG PATH...: the inode, modification time and SHA-256 of each file PATH (relative to the package), into
+# `CASE.TAG.snap`; a missing file is noted as such. uf_expect_unchanged TAG PATH...: each PATH is the same file (inode
+# and time: no build wrote it since) with the same bytes as at `uf_snap TAG`. With `uf_expect_unchanged`, a module whose
+# `.olean` is untouched was not compiled, kept or restored.
+uf_snap_line() { if [ -e "$1" ]; then echo "$1 $(stat -c '%i %y' "$1") $(sha256sum < "$1" | cut -c1-64)"; else echo "$1 missing"; fi; }
+uf_snap() {
+  local tag=$1 p
+  shift
+  for p in "$@"; do uf_snap_line "$p"; done > "$UF_OUT.$tag.snap"
+}
+uf_expect_unchanged() {
+  local tag=$1 p was now
+  shift
+  for p in "$@"; do
+    was=$(grep -F "$p " "$UF_OUT.$tag.snap" | head -n 1) || :
+    now=$(uf_snap_line "$p")
+    if [ -z "$was" ]; then uf_fail "EXPECT $p unchanged since $tag: UNKNOWN, no snapshot of it"
+    elif [[ $was == *" missing" ]]; then uf_fail "EXPECT $p unchanged since $tag: UNKNOWN, it did not exist then"
+    elif [ "$was" = "$now" ]; then echo "EXPECT ok: $p unchanged since $tag"
+    else uf_fail "EXPECT $p unchanged since $tag: was '$was', now '$now'"; fi
+  done
+}
+
+# uf_identity TAG MODULE: the compile identity `lake explain MODULE --json` gives now, into `CASE.TAG.identity`.
+# uf_expect_same_identity TAG MODULE: the identity is the one saved under TAG.
+uf_identity_now() {
+  local j
+  j=$(LAKE_CACHE_DIR="$UF_CACHE" "$LAKE" explain "$1" --json 2> "$UF_OUT.explain.err") ||
+    { echo "UNKNOWN: lake explain $1 --json: $j $(tail -n 3 "$UF_OUT.explain.err")"; return 1; }
+  printf '%s\n' "$j" > "$UF_OUT.explain.json"
+  usage_decision "$UF_OUT.explain.json" "$1" identity
+}
+uf_identity() {
+  local i
+  if i=$(uf_identity_now "$2"); then echo "$i" > "$UF_OUT.$1.identity"; echo "IDENTITY $2 at $1: $i"
+  else uf_fail "identity of $2 at $1: $i"; fi
+}
+uf_expect_same_identity() {
+  local was now
+  was=$(cat "$UF_OUT.$1.identity" 2>/dev/null) || was="UNKNOWN: no identity saved at $1"
+  now=$(uf_identity_now "$2") || :
+  if [ "$was" = "$now" ] && [[ $now != UNKNOWN* ]]; then echo "EXPECT ok: $2's identity is the one of $1 ($now)"
+  else uf_fail "EXPECT $2's identity the one of $1: was '$was', now '$now'"; fi
 }
 
 # The build's outcome and the messages its modules logged (`info:`, `warning:` and `error:` lines with a position), from
