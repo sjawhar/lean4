@@ -60,7 +60,7 @@ public def ClosureModule.entry (cm : ClosureModule) : ClosureEntry := {
 
 /-- The view of `cm` that a read through `s` sees (C1 R6, `Selector.view?`), or `none` when `cm` serves no such read. -/
 public def ClosureModule.viewFor (cm : ClosureModule) (s : Selector) : Option View :=
-  s.view? cm.loaded.contrib.isModule cm.entry
+  s.view? cm.loaded.contrib.isModule {cm.entry with importAll := false}
 
 /-- The view the loader builds `cm`'s constants and extension arrays from (`ImportedModule.mainModule?`). -/
 public def ClosureModule.loadedView (cm : ClosureModule) : View := (cm.viewFor .loaded).getD .ir
