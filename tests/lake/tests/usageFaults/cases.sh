@@ -260,13 +260,14 @@ lk_definst_twin_s0() { lk_definst_s0; }
 lk_definst_twin_s1() { jr_join 'import T.A' 'def jPlain : Nat := 3'; }
 lk_definst_twin_check() { uf_keep_bc; }
 
-# A joined unification hint (fork comment Environment.lean:162): B's `mmul (1 : Nat) 2` elaborates only once a hint
-# solves `?s.α =?= Nat`, so B's `v` is 0 before J joins and 3 after. Twin: J joins with a plain declaration.
+# A joined unification hint (fork comment Environment.lean:162): B's `mmul (1 : Nat) (2 : Nat)` elaborates only once a
+# hint solves `?s.α =?= Nat`, so B's `v` is 0 before J joins and 3 after. Twin: J joins with a plain declaration.
 lk_uhint_s0() {
   jr_package
   jr_a 'structure Magma where' '  α : Type' '  mul : α → α → α' 'def natMagma : Magma := ⟨Nat, Nat.add⟩' \
     'def mmul {s : Magma} (x y : s.α) : s.α := s.mul x y'
-  jr_x ''; jr_b $'def b0 : Nat := x0\ndef v : Nat := by first | exact (mmul (1 : Nat) 2) | exact 0\n#reduce v'; jr_c
+  jr_x ''; jr_b $'def b0 : Nat := x0\ndef v : Nat := by first | exact (mmul (1 : Nat) (2 : Nat)) | exact 0\n#reduce v'
+  jr_c
 }
 lk_uhint_s1() { jr_join 'import T.A' 'unif_hint (s : Magma) where' '  s =?= natMagma ⊢ Magma.α s =?= Nat'; }
 lk_uhint_check() { uf_expect T.B compile question; }
@@ -398,7 +399,7 @@ ic_incstr_alone_obs=T.B
 # A metaprogram that folds over all constants: B prints their count. J joins with a constant: B compiles. Twin: J joins
 # with no declaration, so the count stays.
 ic_allconsts_s0() {
-  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  Lean.logInfo m!"consts: {(← Lean.getEnv).constants.fold (fun n _ _ => n + 1) 0}"'
+  jr_files $'import Lean\ndef b0 : Nat := x0\n#eval show Lean.CoreM Unit from do\n  let n : Nat := (← Lean.getEnv).constants.fold (fun n _ _ => n + 1) 0\n  Lean.logInfo m!"consts: {n}"'
 }
 ic_allconsts_s1() { jr_join 'def jC : Nat := 1'; }
 ic_allconsts_check() { uf_expect T.B compile question '^allConsts( |$)'; }
@@ -579,8 +580,7 @@ open Lean Meta
 def b0 : Nat := x0
 run_meta realizeConst \`\`b0 \`b0.real do
   let v ← reduce (← mkAppOptM \`\`MyC.v #[mkConst \`\`Nat, none])
-  addDecl <| .defnDecl { name := \`b0.real, levelParams := [], type := mkConst \`\`Nat, value := v,
-    hints := .abbrev, safety := .safe }
+  addDecl <| .defnDecl { name := \`b0.real, levelParams := [], type := mkConst \`\`Nat, value := v, hints := .abbrev, safety := .safe }
 #reduce b0.real"
 }
 fk_replay_s1() { jr_join 'import T.A' 'instance (priority := high) instJ : MyC Nat := ⟨2⟩'; }
@@ -627,29 +627,25 @@ dp_deleted_twin_s0() {
 dp_deleted_twin_s1() { dp_deleted_s1; }
 dp_deleted_twin_check() { uf_keep_bc; }
 
-# Shadow: two path packages `p1` and `p2` offer module `Sh`, the one required last wins, and the requires swap. B reads
-# `Sh.shv`, which differs between the two: B compiles. Twin: the two `Sh` declare the same `shv`, and `p2`'s also
-# declares a name B does not read.
+# Shadow: two path packages offer module `Sh`. Lake takes the first provider only when every provider's parts agree
+# (`could not disambiguate the module`, Module.lean), so `sh_swap`: `p2` starts to offer a `Sh` other than `p1`'s and
+# the requires swap: the build is refused, as a clean build is, and B is not kept. Twin: `p1` and `p2` offer the same
+# `Sh` and the requires swap: B is not compiled again.
 sh_lakefile() {
   uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[require]]' "name = \"$1\"" "path = \"$1\"" \
     '[[require]]' "name = \"$2\"" "path = \"$2\"" '[[lean_lib]]' 'name = "T"'
 }
-sh_files() {
-  sh_lakefile p1 p2
-  uf_w p1/lakefile.toml 'name = "p1"' '[[lean_lib]]' 'name = "Sh"'
-  uf_w p2/lakefile.toml 'name = "p2"' '[[lean_lib]]' 'name = "Sh"'
-  uf_w p1/Sh.lean "$1"
-  uf_w p2/Sh.lean "$2"
-  uf_w T/B.lean 'import Sh' 'def b0 : Nat := shv' '#reduce shv'
-  uf_w T.lean 'import T.B'
-}
-sh_swap_s0() { sh_files 'def shv : Nat := 1' 'def shv : Nat := 2'; }
-sh_swap_s1() { sh_lakefile p2 p1; rm -f lake-manifest.json; }
-sh_swap_check() { uf_expect T.B compile question; }
+# sh_pkg PKG LIB BODY: path package PKG with library LIB, whose one module LIB holds BODY.
+sh_pkg() { uf_w "$1/lakefile.toml" "name = \"$1\"" '[[lean_lib]]' "name = \"$2\""; uf_w "$1/$2.lean" "$3"; }
+sh_files() { sh_lakefile p1 p2; uf_w T/B.lean 'import Sh' 'def b0 : Nat := shv' '#reduce shv'; uf_w T.lean 'import T.B'; }
+sh_swap_s0() { sh_files; sh_pkg p1 Sh 'def shv : Nat := 1'; sh_pkg p2 Other 'def other : Nat := 5'; }
+sh_swap_s1() { sh_pkg p2 Sh 'def shv : Nat := 2'; sh_lakefile p2 p1; rm -f lake-manifest.json; }
+sh_swap_check() { uf_expect T.B notkeep; }
 sh_swap_obs=T.B
-sh_swap_twin_s0() { sh_files 'def shv : Nat := 1' $'def shv : Nat := 1\ndef other : Nat := 5'; }
-sh_swap_twin_s1() { sh_swap_s1; }
-sh_swap_twin_check() { uf_expect T.B keep; }
+sh_swap_buildfails=1
+sh_swap_twin_s0() { sh_files; sh_pkg p1 Sh 'def shv : Nat := 1'; sh_pkg p2 Sh 'def shv : Nat := 1'; }
+sh_swap_twin_s1() { sh_lakefile p2 p1; rm -f lake-manifest.json; }
+sh_swap_twin_check() { uf_expect T.B notcompile; }
 
 # The unrelated join with an empty `tables` contribution keeps; one with `@[csimp]` (for `myG`, which B's code does not
 # call) compiles.
@@ -666,7 +662,8 @@ uj_csimp_check() { uf_expect T.B compile question; }
 
 # Import binding. `ib_contrib`: A changes and is built alone, and state 0's `A.qcontrib` is planted beside the fresh
 # `A.olean`: every importer compiles with `binding`. `ib_irsig`: the same with a stale `A.ir.sig` beside the fresh
-# `A.olean` of a `module` file. `ib_edit`: one name of an answer section of `A.qcontrib` is changed, its output binding
+# `A.olean` of a `module` file (with `compiler.postponeCompile`, under which `leanir` writes the `.ir.sig` from the
+# module's exported data). `ib_edit`: one name of an answer section of `A.qcontrib` is changed, its output binding
 # intact, and J joins. Twins: no plant (`ib_none`, `ib_irsig_twin`), or the edited record is of a module outside B's
 # closure (`ib_edit_twin`).
 ib_binding() { local m; for m in "$@"; do uf_expect "$m" compile binding; uf_expect_field "$m" provider T.A; done; }
@@ -682,7 +679,9 @@ ib_none_s0() { ib_contrib_s0; }
 ib_none_s1() { jr_a 'def aNew : Nat := 9'; uf_lake 1a T.A || uf_fail "the build of T.A alone fails"; }
 ib_none_check() { uf_expect T.X keep; uf_keep_bc; }
 ib_m_files() {
-  uf_lib; uf_w T/A.lean 'module' 'public def aa : Nat := 1'
+  uf_w lakefile.toml 'name = "test"' 'defaultTargets = ["T"]' '[[lean_lib]]' 'name = "T"' \
+    'leanOptions = {"compiler.postponeCompile" = true}'
+  mkdir -p T; uf_w T/A.lean 'module' 'public def aa : Nat := 1'
   uf_w T/X.lean 'module' 'public import T.A' 'public def x0 : Nat := aa'
   uf_w T/B.lean 'module' 'import T.X' 'public def b0 : Nat := x0'
   uf_w T.lean 'module' 'import T.B'
@@ -690,14 +689,14 @@ ib_m_files() {
 ib_irsig_s0() { ib_m_files; }
 ib_irsig_s1() {
   uf_save lib/lean/T/A.ir.sig
-  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aNew : Nat := 9'
+  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aFn (n : Nat) : Nat := n + 1'
   uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
   uf_plant_saved lib/lean/T/A.ir.sig
 }
 ib_irsig_check() { ib_binding T.X T.B; }
 ib_irsig_twin_s0() { ib_m_files; }
 ib_irsig_twin_s1() {
-  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aNew : Nat := 9'
+  uf_w T/A.lean 'module' 'public def aa : Nat := 1' 'public def aFn (n : Nat) : Nat := n + 1'
   uf_lake 1a T.A || uf_fail "the build of T.A alone fails"
 }
 ib_irsig_twin_check() { uf_expect T.X keep; uf_expect T.B keep; }

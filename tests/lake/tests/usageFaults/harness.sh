@@ -39,10 +39,11 @@ uf_fail() {
 # The build whose decisions `uf_expect` and `uf_expect_field` read (default 1).
 uf_at() { uf_cur=$1; }
 
-# uf_expect MODULE keep | compile [RULE [QUESTION-ERE]] | none | notkeep: the decision record of MODULE in the build
-# `uf_at` names. `none`: no record (an up-to-date Lake trace decides nothing). `notkeep`: no keep record (a compile, no
-# record, or no decision file: the clean comparison then shows whether the module was built again). A question is
-# matched against the record's `question` (`<kind> <names> [<words>] [<field>]`) as a POSIX ERE.
+# uf_expect MODULE keep | compile [RULE [QUESTION-ERE]] | none | notkeep | notcompile: the decision record of MODULE in
+# the build `uf_at` names. `none`: no record (an up-to-date Lake trace decides nothing). `notkeep`: no keep record (a
+# compile, no record, or no decision file: the clean comparison then shows whether the module was built again).
+# `notcompile`: a keep or no record, for a module whose inputs stay byte for byte the same. A question is matched
+# against the record's `question` (`<kind> <names> [<words>] [<field>]`) as a POSIX ERE.
 uf_expect() {
   local m=$1 want=$2 rule=${3:-} re=${4:-}
   local f="$UF_OUT.$uf_cur.dec" v r q ok=1
@@ -63,6 +64,7 @@ uf_expect() {
         ok=0
       fi ;;
     notkeep) [ "$v" != keep ] || ok=0 ;;
+    notcompile) [ "$v" != compile ] || ok=0 ;;
     *) v="no such expectation: $want"; ok=0 ;;
   esac
   local line="$m@$uf_cur expects $want${rule:+ $rule}${re:+ /$re/}: verdict=$v rule=$r question=$q"
@@ -159,7 +161,11 @@ uf_obs_check() {
       fi
     done
     if [ -n "$diffs" ]; then echo "OBSERVABLE $m:$diffs"
-    else uf_fail "fixture: $m builds the same parts and messages in state 0 and in a clean build of the final state"; fi
+    else
+      uf_fail "fixture: $m builds the same parts and messages in state 0 and in a clean build of the final state"
+      echo "-- its messages, in both:"
+      cat "$UF_OUT.s1obs/$m.msgs" || true
+    fi
   done
 }
 
@@ -217,10 +223,14 @@ run_case() {
   (cd "$UF_DIR" && LAKE_CACHE_DIR="$UF_OUT.clean.cache" LAKE_USAGE_DECISIONS="$UF_OUT.clean.dec" \
     "$LAKE" build -v > "$UF_OUT.clean.log" 2>&1) || rc=$?
   (cd "$UF_DIR" && uf_observe $rc "$UF_OUT.clean.log") > "$UF_OUT.clean.obs"
-  # The comparison's own control: the clean build decided its modules and kept none.
+  # The comparison's own control: the clean build decided every module it built, each a compile.
   local vc
-  if vc=$(uf_tool verdicts "$UF_OUT.clean.dec") && [[ $vc == *" keep=0 "* ]]; then echo "CLEAN $vc"
-  else uf_fail "the clean build is no clean build: $vc"; fi
+  if vc=$(uf_tool verdicts "$UF_OUT.clean.dec") && [[ $vc =~ ^lines=([0-9]+)\ keep=0\ compile=([0-9]+)$ ]] &&
+      [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ]; then
+    echo "CLEAN $vc"
+  else
+    uf_fail "the clean build is no clean build (every record must be a compile): $vc"
+  fi
   if ! diff -u "$UF_OUT.clean.obs" "$UF_OUT.obs"; then
     uf_fail "the final build's outcome or messages (above as +++) differ from the clean build's (---)"
   fi
