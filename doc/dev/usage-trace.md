@@ -1,0 +1,568 @@
+# Question traces: when Lake keeps a module's earlier outputs
+
+This page is the reference for three parts that must agree: the recorder in Lean (`src/Lean/Util/ModuleUsage/`), the
+decision in Lake (`src/lake/Lake/Build/Usage/`), and the gate that a Buck build runs before it compiles a module. The
+sections C1 to C7 are the contracts between them.
+
+## What a keep means
+
+A keep is Lake's reuse of the outputs of an earlier compile of a module in place of compiling it again. A module keeps its
+earlier outputs exactly when every question that compile recorded still gets the same answer. A question is one lookup
+that the compile made of data it imported, for example "which module provides the name `Demo.helper`, and what kind of
+constant is it?" (C1); its answer is a 16-byte digest of what the lookup found, and "absent" is an answer. The earlier
+compile wrote its questions and answers in its trace (`.qtrace`, C2). Lake finds earlier compiles by the module's
+compile identity, a digest of the module's own inputs that leaves out every import's contents (C3), and answers each
+recorded question again from the contribution records (`.qcontrib`, C2) of the modules it imports in this build,
+without loading any `.olean`. One function, `Lake.Usage.decide` (C5), makes this decision for `lake build`,
+`lake explain` and `lake decide`. Lake's own build trace stays the fast path: a module whose inputs and imports did not
+change is up to date, and Lake makes no decision for it.
+
+## C1. The question vocabulary
+
+A question is a kind, a key and, for the kind `const`, a field. Its answer is a `Lean.ModuleUsage.Digest`: 16 bytes,
+the first 128 bits of a SHA-256 (`src/Lean/Util/ModuleUsage/Basic.lean`). Terms used below:
+
+- The closure of a module: every module it imports, directly or through other imports. The setup file that Lake or
+  Buck gives `lean` (`--setup`, `Lean.ModuleSetup`) lists the closure in `importArts`: each closure module's files, by
+  the level at which the compile loads it.
+- A level: which parts of a module an importer loads. The levels are plain, exported, private (`import all`) and
+  server.
+- The import order: the order in which Lean's `importModulesCore` loads the closure, each module after its imports, at
+  its first discovery.
+- A contributor to a key: a closure module that has an item under that key.
+
+Rules for every kind:
+
+- R1, absent: `Digest.absent` (16 zero bytes) means "there is no such thing". A lookup that found nothing records its
+  question with this answer, so a module that later provides the thing changes the answer.
+- R2, sparse: a module with no item under a key contributes nothing to that key's answer. A union answer folds, in the
+  import order, only the contributors to the key, plus the toolchain modules' contributions. So a module that joins or
+  leaves the closure with nothing under the key leaves the answer unchanged.
+- R3, relative order: an ordered answer is the digest of the matching items in the import order of their providers,
+  never an absolute position.
+- R4, provenance: each answer has two parts. The imported part is the same for every command of a compile. The local
+  part is computed over the earlier commands of the same module. The question table holds the imported part; each
+  command's row holds the local parts that command saw (C2). So a key that a later command changes, such as a
+  docstring replaced through `addDocStringCore`, has a different local answer per command. Lake's module decision
+  compares imported parts only, because the module's own source is in its identity; the local parts and the
+  `.qcontrib` section `byCommand` are recorded for reusing single commands, which needs both parts.
+- R5, import time: an extension whose import callback is declared pure (`ImportReadPolicy.pureImport`) records nothing
+  at import; any other records a `whole` question for that extension when the callback runs. A registration made
+  outside the toolchain's own initialization has no `ToolchainMark`, gets `ImportReadPolicy.strict`, and so its
+  callback is not pure.
+
+| Tag | Kind | Key | Answer | Answered from (`.qcontrib` section) |
+| --- | --- | --- | --- | --- |
+| 1 | `const` | name, field `semantic` | the constant's meaning digest, a Merkle digest (`State.digestOf`) | `consts` |
+| 1 | `const` | name, field `exact` | the constant's exact digest, which covers its compiled interface; entries that other modules add for the name are under `tables` | `consts` |
+| 1 | `const` | name, field `value` | digest of the constant's value, asked when the kernel unfolds it | `consts` |
+| 1 | `const` | name, field `sig` | digest of the constant's statement | `consts` |
+| 2 | `resolve` | name | digest of (providing module, kinds byte) | names in `consts` |
+| 3 | `ns` | name | the namespace's visibility: absent, private or public | `namespaces` |
+| 4 | `entry` | extension, declaration name | ordered digest of the extension's entries for that name (docstrings, declaration ranges) | `entries` |
+| 5 | `scope` | extension, namespace | ordered digest of the scoped entries for that namespace | `scoped` |
+| 6 | `modEntries` | extension, module | digest of that module's entries | `modEntries` |
+| 7 | `header` | module | digest of the module's header | `header` |
+| 8 | `index` | extension, trie, query words | ordered digest of the entries the retrieval returned | `index` |
+| 9 | `inst` | class | ordered digest of the class's instances | `instances` |
+| 10 | `code` | name | digest of the compiled code of the name and of what it calls | `code` |
+| 11 | `spec` | specialization key digest | ordered providers | `spec` |
+| 12 | `whole` | extension | ordered digest of the extension's entries | `whole` |
+| 13 | `allConsts` | none | ordered digest of every closure module's `consts` digest | `consts` |
+| 14 | `allResolved` | none | ordered digest of every closure module's provided names | names in `consts` |
+| 15 | `tables` | none; every compile asks it | ordered list of (module, digest) over the closure modules whose cross-module compiler tables, less the derived constants of their own declarations, are not empty (R2) | `tables` |
+| 16 | `inits` | none; every compile asks it | ordered list of (module, digest of the code of its `[init]` declarations) over the closure modules that have any | `inits` |
+| 17 | `extra` | module | the module's `moduleDigest` | `moduleDigest` |
+| 18 | `closureLoads` | none; every compile asks it | ordered digest, per kernel name that two or more closure modules declare, of every declarer's (module, exact digest: type, universe names, kind, value of a definition) | `consts` |
+| 19 | `module` | module name | the module's level in the closure, or absent | closure membership, from `importArts` |
+| 20 | `modules` | none | ordered digest of the closure's module names with their levels | the closure |
+| 21 | `moduleIdx` | module name | the module's position in the import order, as a number | the import order |
+| 22 | `moduleOrder` | two module names | which of the two comes first in the import order | the import order |
+| 23 | `toolchainInfo` | none | the build githash | COMPILE.json's `toolchain_githash` |
+
+The recorder asks every kind but `sig`, `index` and `code`: an index retrieval records a `whole` question of its
+extension, and a read of interpreted code records an `extra` question of each closure module.
+
+Where the module-list kinds are recorded: `getModuleIdx?` records `module`. `ModuleIdx` is opaque: its `toNat`,
+`Repr` and `ToString` record `moduleIdx` for the module at that index, and its `compare` and `<` record `moduleOrder`.
+Comparing two `ModuleIdx` handles for equality, or using them as map keys, records nothing: `Hashable ModuleIdx`
+hashes the module's name, so a map keyed by handles iterates in an order that does not depend on positions.
+`allImportedModuleNames` and the accessors that replace the private `EnvironmentHeader` fields `modules`,
+`moduleNames` and `importAllModules` record `modules`. `Lean.githash`, `versionString` and `toolchain` are uncached
+functions (`(_ : Unit := ())`, `@[never_extract, noinline]`) whose extern records `toolchainInfo` on every read; every
+other C++ use of `LEAN_GITHASH` goes through that extern, or is the `.olean` stamp or the `--githash` flag.
+
+Files and the process environment are not C1 questions. The read record (`lean --reads`, `src/Lean/Util/ReadRecord.lean`)
+lists every observation that code in a compile makes of files, sockets, processes and the environment. Lake's classifier
+(`Lake.ModuleReads.classify`, `src/lake/Lake/Build/ModuleReads.lean`) turns each observation it can key into an `io`
+check, which the decision answers by observing the file again; an observation it cannot key makes the entry
+uncacheable (`uncacheable:io`). TCP and UDP operations are such observations. Only the import loader's own
+header-phase loads (phase `h`) of files listed in the compiler-digest manifest (C3) are keyed by `compilerDigest`.
+Every other observation of a toolchain path (an open, read, digest, `mmap`, `exec`, `dlopen` or listing by
+compile-time code, of `bin/lean`, `lib/lean/Lake/**` or anything else) is an exact-byte `io` check: normalization
+serves only the compiler identity and never stands for byte equality.
+
+Trace flags. Each flag makes the entry uncacheable, and the decision's reason names it:
+
+- `heartbeats`: a heartbeat limit was exceeded during the compile, even where the exception was caught
+  (`Core.heartbeatExhausted`). Heartbeats count allocations, so a compile of the same inputs need not reach the limit at
+  the same point.
+- `recorderHeap`: the recorder heap was not reserved, so the compile recorded no reads.
+- `incrLoaded`: the compile loaded an `--incr-load` snapshot, whose reused commands' reads this process cannot
+  reconstruct.
+- `serverImports`: the header loaded the imports in the language server's mode, which loads the server level of
+  `module` imports.
+- `sealed`: a sealed read or a refused descriptor (`noteUsageRefused`). The sealed set (`Lean.sealedDataReaders`) holds
+  the readers of imported data that record no question; a compile that names one, by `open private` for example, is
+  never kept. `Lean.refuseDescriptor` refuses an extension descriptor that is not the one registered for its state
+  index.
+- `io`: the compile's reads cannot be reconstructed (metadata unavailable), or it made sealed reads (`sealedReads`).
+
+`attributionComplete` (false when a read happened outside every command) is no refusal for module reuse; only a reuse
+of single commands needs it.
+
+## C2. Records
+
+`lean` writes three records, with the flags `--qtrace=FILE`, `--qcontrib=FILE`, `--qtimes=FILE` and
+`--qtrace-identity=HEX` (the compile identity, C3, as 64 hex digits). The two binary records use
+`Lean.ModuleUsage.Enc` (`src/Lean/Util/ModuleUsage/Basic.lean`): little-endian integers, varint lengths, names as
+`Enc.name` components. Both are canonical: two compiles of the same inputs write the same bytes (G5).
+
+`.qtrace`, version 1, in this order:
+
+1. Magic `QTRC` and the version.
+2. Header: the module name; the compile identity (32 bytes, from `--qtrace-identity`); the toolchain githash; the
+   `runtimeDigest` (C3) measured at the compile's start; the trace flags (C1); the question count; the SHA-256 of the
+   question table. The decoder refuses a trace whose question table does not match its count or its digest.
+3. The name table: each name once, sorted by `Name.quickLt`.
+4. The question table: per question, its kind tag, its key (name ids, then words), its field and its answer digest;
+   sorted by (tag, key bytes, field), with no duplicate.
+5. The command table, per command: its index; the digest of its syntax with positions stripped; the digest of its
+   starting state, over every replayed field of `Command.State` (`scopes` with their options, `usedQuotCtxts`,
+   `nextMacroScope`, `maxRecDepth`, `ngen`, `auxDeclNGen`, and the stateful linters' states by object digest); the
+   digest of its ending state over the same fields; its byte range; the flags `positionRead` (it read positions outside
+   the rebased paths) and `nonPersistentWrite` (it changed a non-persistent extension's state); the sorted ids of the
+   questions it asked; and its local answers (R4): (question id, local part) for each question whose local part is not
+   absent for that command.
+6. The ids of the unattributed questions, those asked outside every command.
+
+The trace holds nothing that varies between two compiles of the same inputs. How a compile was produced is not in it;
+the entry (C4) and Lake's build trace hold that.
+
+`.qcontrib`, version 1, in this order:
+
+1. Magic `QCTB`, the version, the module name, `isModule`, `prelude`.
+2. The direct imports in header order with their flags (`all`, `exported`, `meta`), exactly as Lean's header parse
+   gives them, the implicit `Init` pair included.
+3. The output binding: the SHA-256 of every part an importer loads (`.olean`, `.olean.server`, `.olean.private`,
+   `.ir.sig`, `.ir`, the parts of `Lean.ImportArtifacts` in `src/Lean/Setup.lean`). The compile writes each part before
+   this record, and writes `.qcontrib` last.
+4. The seal status: `sealedRead` (its compile read past the seal or was refused a descriptor) and `sealedInternals` (the
+   module is one of the sealed set's internals; set for toolchain modules).
+5. `complete`: false when the module's recording was incomplete (the `recorderHeap` flag, or digests unavailable).
+6. The sections, in this order, each sorted by key: `consts` (per level: name, kinds byte, digests per field),
+   `namespaces` (per level: name, visibility), `entries`, `scoped`, `modEntries`, `index` (entries with
+   discrimination-tree key paths and priorities), `instances`, `code`, `spec`, `whole`, `tables` (absent when empty,
+   R2), `inits` (absent when none), `header`, `moduleDigest` (a digest over every section, not over the output binding),
+   and `byCommand` (per command, the value-bearing delta: for each key it set in each section, the new value's digest
+   or a removal mark; R4's local parts are folds of these deltas).
+
+A `.qcontrib` is a function of the module's own outputs only: its size grows with the module, never with its closure.
+Because `moduleDigest` leaves out the output binding, writing the binding after a stamp (C3) changes no answer.
+
+`.qtimes` is JSON lines, not canonical, read only by measurement: per command, its index, the thread CPU nanoseconds of
+its elaboration thread and attributed tasks, and its heartbeats.
+
+## C3. COMPILE.json and the compile identity
+
+COMPILE.json describes one candidate compile as the module's `lean` run gets it:
+
+- the source path and digest, `sha256:<64 hex>:<size>`, and the source name: the file name `lean` is handed, which
+  elaboration receives (`getFileName`) and messages carry, in its one spelling: `./` followed by the module's path
+  relative to its package's directory, `/`-separated, as Lake passes it (`Module.sourceName`, with `lean` run in the
+  package's directory);
+- the module's header facts: name and components, `is_module`, `prelude`, `precompile`, and `imports` verbatim;
+- the `--setup` file: module name, options, package, plugins, loaded shared libraries, and `importArts`, each closure
+  module's files by level, its `.qcontrib` included;
+- `LEAN_PATH`;
+- the `lean` flags, as strings;
+- the environment variables the compile receives;
+- the plugins, each with the initializer symbol `lean` gets for it (`Plugin.initFn?`, `null` when `loadPlugin` derives
+  it from the file name), and the loaded shared libraries, by digest, in load order;
+- the toolchain: `compilerDigest`, `toolchain_githash`, `toolchain_digest`, the release line;
+- `runtimeDigest`, from `lean --runtime-digest` run in the runtime that runs the compile (Lake: the local machine; Buck:
+  an action in the compile worker image, keyed by that image's digest);
+- `contrib_digests`: the SHA-256 of each closure module's `.qcontrib` as its producer recorded it (Lake: the entry of a
+  kept module, the Lake trace of a freshly compiled one; Buck: bound in `importArts`; a toolchain module: the
+  manifest's exact projection). C5 step 3 checks them; the identity leaves them out.
+
+Lake writes it from its build; Buck writes it from `rules/lean/library.bzl` `_module_actions` and the module's
+OneGraph record (C6).
+
+The compile identity is the SHA-256 of canonical JSON (keys sorted, no whitespace) of: `v` 1; the module name
+components; the source digest; the source name; `compilerDigest`; `runtimeDigest`; `is_module`; `prelude`; the imports
+verbatim (order, repeats and the implicit `Init` pair kept); the options; the setup's `package`, which prefixes the
+native symbols of the module's C output; the digests of plugins and loaded shared libraries in load order, each plugin
+with its effective initializer symbol (`Lean.pluginInitFnName`: one library can export two initializers with different
+effects); the `lean` flags with output paths replaced by their kind; the environment variables except `LEAN_PATH` and
+`PATH`, and with the toolchain's `lib/lean` entry dropped from `LD_LIBRARY_PATH`; the platform; and the record format
+versions. It leaves out every import's files and digests (`contrib_digests` included), `LEAN_PATH`, the working
+directory and every machine path, and the githash and the release name. One function computes it:
+`Lake.Usage.compileIdentity`.
+
+The githash and the release name can stay out because the `.olean` header stamps the first 40 hex digits of
+`compilerDigest`, not the githash. Every toolchain binary carries a 40-byte stamp after the marker
+`LEAN_OLEAN_STAMP_V1:` (`lean_olean_stamp_record`, `src/library/toolchain_digest.cpp`); the toolchain build writes
+the `compilerDigest` prefix there and into every core `.olean` header. `lean` writes headers with that stamp and, under
+`LEAN_CHECK_OLEAN_VERSION`, refuses an `.olean` with another, so an entry that the identity admits carries the stamp
+that its importers' `lean` expects.
+
+The order of the plugins and shared libraries in a setup file (`ModuleSetup.plugins`, `dynlibs`) is the same on every
+machine. Lake takes a library's modules glob by glob, each glob's submodules in module-name order
+(`LeanLib.getModuleArray`), never in the order in which a directory lists its entries, which the filesystem chooses.
+That order decides the order of a library shared library's dependencies. Test: `tests/lake/tests/libraryModuleOrder`.
+
+`compilerDigest` is the SHA-256 of a canonical manifest of (path, SHA-256 of normalized bytes) over the built
+toolchain's compiler, the identity projection:
+
+- `bin/lean`;
+- every shared library that `bin/lean` loads from inside the toolchain directory, as the dynamic loader resolves them;
+- the core modules' outputs that a compile loads (`lib/lean/{Init,Std,Lean}/**`: the `.olean` parts, `.ir`, `.ir.sig`).
+
+Normalization zeroes, in a file that starts with the `.olean` header, its 40-byte stamp field (bytes 40 to 80); and in
+a binary (ELF, `ar`, Mach-O or PE), every occurrence of the build's 40-hex githash and the 40 bytes after each
+`LEAN_OLEAN_STAMP_V1:` marker. So stamping does not move the digest. Not in the identity projection: core `.qcontrib`
+files, the file `lib/lean/compiler-digest` that holds the digest, and anything of Lake (`bin/lake`,
+`lib/lean/Lake/**`, Lake's libraries). A change only to Lake, in `src/lake` or in the generated Lake code of `stage0`,
+changes none of the hashed bytes and so moves no key. Build dependencies chosen outside the source tree (the LLVM
+archive, the flake's GMP, libuv, OpenSSL and sysroot), every part of `stage0`, the version description
+(`LEAN_SPECIAL_VERSION_DESC`) and the manual root compiled from it are bound by their effect on the hashed bytes. Two
+builds of one commit must give one digest: a nondeterministic byte costs keys, never soundness.
+`lean --compiler-digest` prints the digest. One implementation computes it, `script/usage/compiler-digest.py`, which
+the toolchain build runs.
+
+`lib/lean/compiler-digest.manifest` lists every file of the toolchain directory except itself, each with (a) its
+normalized SHA-256, or `null` when the file is not in the identity projection, and (b) its exact SHA-256; its byte
+format is in the section "Manifest format" below. Projection (a) alone enters `compilerDigest`. Projection (b), the
+verification projection, covers every file, core `.qcontrib` files and Lake included; toolchain admission and C5
+step 3 read only (b).
+
+The toolchain build makes the digest, the stamp and the bindings in this order, which has no cycle:
+
+1. Build the toolchain.
+2. Compute `compilerDigest` over the normalized bytes, and write `lib/lean/compiler-digest`.
+3. Stamp the digest's first 40 hex digits into every stamp field.
+4. Write each core module's `.qcontrib` output binding from the stamped files' exact SHA-256. `moduleDigest` leaves the
+   binding out, so the answers do not change.
+5. Write the manifest's exact projection over the final tree. Then check that every core binding matches its stamped
+   files, that `lean --verify-toolchain` passes against the published manifest, and that `compilerDigest` recomputed
+   from the stamped tree is unchanged.
+
+A user module's compile reads the digest from `lib/lean/compiler-digest`, stamps its own header, and writes its
+`.qcontrib` last, so its binding covers its final bytes; no user file is in the digest.
+
+`runtimeDigest` binds what runs the compile from outside the toolchain: the SHA-256 of a manifest of (path, exact
+SHA-256) of every file-backed mapping in the `lean` process at startup, before the frontend runs, that lies outside the
+toolchain directory: the dynamic loader, every shared object, and mapped data such as the locale archive. Each file is
+hashed through a descriptor opened by its path whose file is the mapped object. The kernel names a mapping by the
+device and inode of the file it maps; on overlayfs, as in most containers, those are the underlying file's, and `fstat`
+through the overlay gives others. So when `fstat` does not give the mapping's device and inode, `lean` maps the opened
+file once more (one page) and compares the device and inode that `/proc/self/maps` gives that mapping (`open_matched`,
+`src/runtime/runtime_digest.cpp`). A mapping that matches no file at its path (one whose file was removed or replaced
+since it was mapped) makes the compile uncacheable (`uncacheable:runtime`). Every startup hashes again;
+there is no on-disk cache. A cache, if one is added, must key by (path, device, inode, size, mtime, ctime), the stamp
+of `read_state` in `src/runtime/io.cpp`, which `cp -p`, `tar` and `rsync -t` cannot fake. `lean --runtime-digest`
+prints the value; every compile writes the value it measured into the `.qtrace` header, and `decide` refuses
+(`binding`) an entry whose trace's value is not its identity's. It binds the bytes that actually run on any machine (a
+developer box, a pod, a Buck worker), lets machines with identical host libraries share entries, and moves no key when
+an image changes a package that no compile maps.
+
+What loads after startup is bound when it loads:
+
+- After every `lean_dynlib_load` (a plugin or dynamic library, `src/library/dynlib.cpp`), `lean` reads
+  `/proc/self/maps` again and records every newly mapped file-backed object, the requested library and each dependency
+  the loader pulled in, as a `dlopen` observation with its exact bytes (matched to its file as at startup), so the
+  decision checks each one again. An object that cannot be matched makes the compile uncacheable.
+- At the end of the compile the writer reads the maps once more. A mapping that appeared without a recorded load (an
+  object the C library loads lazily, such as `libgcc_s` for a backtrace) is bound the same way; a startup mapping whose
+  stamp changed during the compile makes the compile uncacheable.
+- The toolchain's own files are admitted once per build, before any reuse (next paragraph).
+
+These observations are rows of the read record (`Lean.ModuleUsage.loadedObjects`, merged by `Lean.ReadRecord.write`):
+`[path, "dlopen", "c", state, dev, ino, "0", "<count>:<FNV-1a 64>"]` for an object read whole, and
+`[path, "mapping", "c", "unmatched", "", "", "0", ""]` for one that matched no file. Lake keys a `dlopen` row with
+its bytes by the check `bytes:<count>:<fnv>` of that file (locally only); a `mapping` row gives no key.
+
+The native code of imports. A compile loads, and its identity binds, the module shared library (`Module.dynlib`) of
+each module in its native import closure, never a library's whole shared library (`LeanLib.shared`): its precompiled
+imports, and transitively every import of each, since a module's shared library links no dependency on Linux and
+calls its imports' code. A library's `moreLinkObjs`, which module shared libraries leave out, are linked alone into
+its foreign-object shared library (the facet `foreignShared`, `lib<libName>-foreign`), a dependency of each of the
+library's module shared libraries. Each module shared library has as dependencies (`Dynlib.deps`) its imports'
+module shared libraries, its library's foreign-object library, `moreLinkLibs` and the package's external libraries,
+and Lake loads all of them in one order, each after its dependencies (`mkLoadOrder`). The module's Lake trace holds
+the bytes of every library it loads, in that order (`loadedLibsTrace`), and its COMPILE.json the digest of each; the
+`dlopen` observations bind them again. So a change to a module of a library outside the compile's import closure
+changes nothing the compile loads or binds: the importer's Lake trace still matches. Only closure modules'
+initializers run: a module's shared library runs its own initializers and calls its imports' entries. On Windows,
+where module shared libraries link their dependencies, a dependency's change can change a closure library's bytes and
+cost a compile, never a wrong keep.
+
+Toolchain admission, before every reuse route. `lean --verify-toolchain` hashes every file the manifest lists against
+the manifest's exact projection, checks that `lib/lean/compiler-digest` holds the manifest's digest, and writes
+`lib/lean/compiler-digest.verified` with each file's stamp while it was read. At build start and again before it
+writes entries, Lake calls `Lean.Toolchain.admitVerifying root fallback`, with `fallback` =
+`<Lake cache>/usage/toolchain-verified`. It takes the toolchain's own `.verified` file, else the file
+`<fallback>/<hash of the toolchain's real path>.verified`; when neither was written after the manifest (a new install:
+`make install` leaves `.verified` out), it verifies the toolchain first and writes its own file, or the fallback file
+when its own cannot be written (a read-only install). Then it compares the current stamp of every listed file, and of
+the manifest, with that file. A mismatch turns off every reuse route for that build (Lake's trace reuse, a cache
+restore, the service's action cache, `decide`): each stale module compiles, with the rule `toolchain-unverified`
+naming the first file that differs; before Lake writes entries, a mismatch discards the build's entries. A file edited
+after verification is not verified again: the toolchain stays unverified until `lean --verify-toolchain` runs, as an
+install does. A copy of a toolchain (`cp -a`, `tar`) gets new inodes, so it must be verified after it is copied; a
+hard link to a toolchain file moves that file's status-change time, so a hard-linked copy unverifies the toolchain it
+links. Buck runs the same comparison in an admission action whose output every decision action takes; a failure makes
+every decision `compile`.
+
+Lake's shared library on Linux is found by the loader, not preloaded. Lake and Buck put the toolchain's `lib/lean` on
+the compile's `LD_LIBRARY_PATH`, so a plugin and its whole dependency chain (A, then B, then `libLake_shared`) load
+natively, and the post-load maps check binds `libLake_shared` by its exact bytes exactly when it loads. Without that
+entry a library linked against `libLake_shared` with `--as-needed` cannot find it: `bin/lean`'s `DT_RUNPATH` does not
+apply to a loaded library's own dependencies. The identity drops that one `LD_LIBRARY_PATH` entry, whose content the
+manifest and the load checks bind, and keeps any other. A compile-time read of the variable's value
+(`getenv LD_LIBRARY_PATH`, or an `environ` read, which exposes it) makes the compile uncacheable (`uncacheable:io`):
+`LD_LIBRARY_PATH` is not in `Lake.keyedEnvNames`, so `Lake.ModuleReads.classify` never keys it, and the read record
+stores no environment value. macOS keeps the preload of `libLake_shared`, which runs its initializers there, and binds
+it as a plugin.
+
+A module's Lake trace holds the toolchain's stamp (`BuildContext.leanTrace`, the first 40 hex digits of
+`compilerDigest`), which covers the compiler and `Init`, `Std` and `Lean`, and nothing of Lake. The import traces of
+a module that imports a toolchain module outside the compiler (`Lake`, `LeanChecker`, `LeanExport`, `LeanIR`, `Leanc`
+and their submodules) also hold one hash of the manifest's exact SHA-256 of every such module file that an import loads
+(`.olean`, `.olean.server`, `.olean.private`, `.ir.sig`, `.ir`; `Lake.toolchainModulesTrace`,
+`Lake.addToolchainImport`), and every importer takes it transitively. So a change only to Lake keeps the trace of a
+module whose closure imports only the compiler's modules, and moves the trace of one that imports Lake. Test:
+`tests/lake/tests/toolchainTrace`.
+
+A compile's read record (`lean --reads`) holds every observation of the file system and the machine. Lake keys an
+observation only when the module's key determines its result, or a check of the file can tell it again
+(`Lake.ReadCheck`: `path`, `op`, `expect`, where `expect` is `absent`, `kind:<kind>`, `bytes:<count>:<fnv>`,
+`prefix:<count>:<fnv>`, `sha256:<hex>` or `names:<n1/n2/…>`). Under the toolchain, only the import loader's own
+loads (phase `h`) of files the manifest lists are keyed by the toolchain's identity, and the record's writer leaves
+them out (`Lean.ReadRecord.keyedByToolchain`); a read of a toolchain file by compile-time code gets a check of its
+bytes. A compile-phase load of an import artifact is never keyed: the key holds the import's answers to the compile's
+questions, not its bytes. A socket operation (`tcp`, `udp`), a query of the machine's state (`system`), and an object
+mapped after startup that matched no file give no key. The module's record (`reads.json`, format 3,
+`Lake.ModuleReads`) carries the checks that no file Lake hashes covers (`ModuleReads.checks`: toolchain files read by
+compile-time code, and objects the loader mapped that Lake did not hand the compile), and `ModuleReads.trace?` makes
+them on Lake's trace route: a check that fails gives the module a trace no build has. A compile with such checks gets
+no Lake cache mapping, since a restore by key cannot make them first. The store's entry holds every check, rooted
+(`ws:<rel>`, `tc:<rel>`), as `{"v": 1, "checks": [[path, op, expect], …]}` in canonical order
+(`ReadCheck.toJsonSet`), and the decision makes them again before a keep; a keep writes them back into the module's
+`reads.json`, so that the trace route makes them on later builds.
+
+Every input that can change a compile's output, how it is bound, and the check that fails if it is not. A
+toolchain-build control is a check run across two toolchain builds, not a test file. A Lake-only pair is two toolchain
+builds whose sources differ only in `src/lake`.
+
+| Input | Bound by | Check that fails if it is not bound |
+| --- | --- | --- |
+| `bin/lean` | `compilerDigest`, normalized bytes | toolchain-build control: a configure that changes only the version description gives another digest; one commit built twice gives one |
+| shared libraries in the toolchain (`libleanshared`, the copied GMP, libuv, OpenSSL) | `compilerDigest`, normalized bytes | `tests/lake/tests/compilerDigest`: two payloads at one path give two digests; toolchain-build control: two LLVM archives give two |
+| host shared libraries, the dynamic loader and other mapped host files | `runtimeDigest`: the exact bytes of each file matched to its mapping, hashed at every startup | toolchain-build control: an interposed `libm.so.6` with the same name and version and a different `scalbn` gives another identity; library bytes changed in place with path, inode, size and mtime kept give another digest |
+| objects mapped after startup (a plugin's dependencies, objects the C library loads lazily) | a `dlopen` observation with exact bytes after every load, and the writer's end-of-compile sweep | toolchain-build control: plugin A unchanged and its dependency B changed, same environment: the entry is not kept |
+| the toolchain directory after install (a file edited in place) | the build's admission check of every file's stamp against `compiler-digest.verified`, before any reuse route | toolchain-build control: in a warm workspace, a core `.olean` edited in place with its `.qcontrib` kept, then a rebuild of unchanged sources: nothing is reused (`toolchain-unverified`); `bin/lean` replaced with `cp -p`: the same |
+| Lake's shared library | found by the loader through the toolchain's `lib/lean` on `LD_LIBRARY_PATH`; bound by the post-load `dlopen` observation of its exact bytes when it loads | toolchain-build control, across a Lake-only pair: plugin A → B → `libLake_shared`: same identity, not kept; its twin A → B without Lake: same identity, kept |
+| core module outputs (`.olean` parts, `.ir`, `.ir.sig`) | `compilerDigest`, stamp fields zeroed | `tests/lake/tests/compilerDigest`: a core body change gives another digest, a stamp-only change the same, and the five-step order passes |
+| the `.qcontrib` of every closure module | its output binding to the stamped files, and its own SHA-256 against its producer's record (C5 step 3) | `usageFaults`: a stale contribution gives `binding`, and an edited contribution with an intact output binding gives `binding`; toolchain-build control: the core binding check after stamping passes |
+| `stage0`, build dependencies chosen outside the tree, the version description, the manual root | their effect on the hashed bytes | toolchain-build control: a `stage0` change only to generated Lake code gives the same digest; a `stage0` change that changes the compiler gives another; a change only to the version description gives another |
+| the githash | `toolchainInfo` on every compile-time read (C1 row 23) | `usageContracts`: a trace whose command read `Lean.githash` compiles when `toolchain_githash` changes with the same `compilerDigest`, and its twin keeps; toolchain-build control: a native githash reader recompiles across a Lake-only pair |
+| raw reads of toolchain files by compile-time code | exact-byte `io` checks | toolchain-build control: a command that exports the SHA-256 of `IO.FS.readBinFile "bin/lean"` recompiles across a Lake-only pair; read-record cases: a read of `lib/lean/Lake/Version.olean` gets an `io` check |
+| imported data of every closure module, toolchain modules included | C1 questions and the closure binding (C5 step 3) | `usageFaults` (G1) |
+| Lake (`bin/lake`, `lib/lean/Lake/**`) | not in the digest; imports of Lake modules are questions; raw reads are `io` checks; its shared library as above | toolchain-build control: a change only to `src/lake` and a change only to generated Lake code in `stage0` keep the digest |
+| a compile-time read of `LD_LIBRARY_PATH`'s value | never keyed: the compile is uncacheable | toolchain-build control: under two install prefixes, a command that logs `IO.getEnv "LD_LIBRARY_PATH"` compiles each time; its twin that does not read it keeps |
+| environment variables the compile receives (`LEAN_MANUAL_ROOT`, `LD_PRELOAD` and `LD_LIBRARY_PATH` included) | the identity, and the mapped objects they cause in `runtimeDigest` | `usageContracts`: changing one variable's value changes the identity |
+| plugins and loaded shared libraries | their digests in the identity; later `dlopen` calls in the read record | `usageContracts`: a plugin's bytes change the identity |
+| native code of imports (precompiled modules and the workspace modules they call) | the module shared library of each closure module and each closure library's foreign-object shared library, by digest in the identity, in the module's Lake trace (`loadedLibsTrace`) and by `dlopen` observation; no whole-library shared library is loaded | `usageFaults` slice `s9`: a closure module's body changes: the importer compiles; only a module of the same library outside the closure changes: the importer keeps, equals a clean build, and its identity is unchanged; a foreign object's provider of a called extern changes: the importer compiles; a mutant without the library digests and `dlopen` observations keeps wrongly |
+| files, sockets, processes and the environment read during elaboration | the read record (`io` checks, or uncacheable) | the read-record cases and the seal rows |
+| clocks, randomness, process identity, resource use, timers, signals | no question records them | none: a keep gives a result that a fresh compile could also have given |
+
+In the table, `usageContracts` is `tests/lake/tests/usageContracts` and `usageFaults` is `tests/lake/tests/usageFaults`.
+
+## Manifest format
+
+`lib/lean/compiler-digest` holds `compilerDigest`: 64 lowercase hex digits and a newline, nothing else.
+
+`lib/lean/compiler-digest.manifest`, UTF-8, `\n` line ends, a final newline:
+
+    lean-compiler-digest-manifest 1
+    githash\t<40 hex, the githash the normalization zeroed in binaries, or ->
+    digest\t<64 hex, compilerDigest>
+    <normalized SHA-256, 64 hex, or null>\t<exact SHA-256, 64 hex>\t<path>
+    …
+
+one line per file of the toolchain directory, sorted by the path's bytes, paths `/`-separated under the root. The
+files are what `make install` copies under `bin/`, `lib/`, `include/` and `share/`, less the manifest itself and the
+`.verified` file. `compilerDigest` is the SHA-256 of `lean-compiler-digest 1\n` followed by `<path>\t<normalized>\n`
+for each file of the identity projection, in the manifest's order. A reader refuses another first line, a line out of
+order, a repeated path, or a missing `githash` or `digest` line (`Lean.Toolchain.Manifest.parse`,
+`script/usage/compiler-digest.py`). `script/usage/compiler-digest.py check ROOT` recomputes the digest from the
+toolchain alone and checks every exact SHA-256, every stamp, and every core `.qcontrib` binding.
+
+`lib/lean/compiler-digest.verified` (or its fallback file), UTF-8, `\n` line ends, a final newline:
+
+    lean-compiler-digest-verified 1
+    <dev>\t<ino>\t<size>\t<mtime>\t<ctime>\tlib/lean/compiler-digest.manifest
+    <dev>\t<ino>\t<size>\t<mtime>\t<ctime>\t<path>
+    …
+
+with each time as `<seconds>.<9 digits of nanoseconds>`, the manifest's stamp first, then one line per listed file in
+the manifest's order. It is machine-local: never shipped, never cached.
+
+## C4. ENTRY.json, the store, and the control generation
+
+An entry is one earlier compile's result, as canonical JSON named by the SHA-256 of its bytes:
+
+```
+{"v":1,"module":…,"identity":hex64,"trace":sha256,"contrib":sha256,"reads":sha256|null,"times":sha256|null,
+ "commands":sha256|null,"outputs":{"olean":…,"olean.server":…,"olean.private":…,"ilean":…,"ir.sig":…,"ir":…,
+ "c":…,"bc":…,"log":…},"toolchain":githash,"compiler":hex64,"reusedCommands":int,"writer":"lake"|"buck",
+ "commit":sha|null,"createdAt":RFC3339}
+```
+
+`outputs` lists every file the build makes for the module; an optional part that was not made, such as `.bc` without
+LLVM, is `null`. A restore writes every listed part, and `lake usage audit sample` compares every part. `commands`
+names the blob of per-command replay deltas. `reusedCommands` counts the commands the compile reused; like
+`createdAt`, it is metadata that can differ between two compiles of the same inputs.
+
+The store layout `usage/v1/` is the same in the local and the shared backend:
+
+| Path | Content | Writes and reads |
+| --- | --- | --- |
+| `cas/<sha256>` | immutable blobs: outputs, records, entries | Lake after each successful compile, local or on the build service (local); main's post-merge build (shared). A reader checks the SHA-256 of what it fetched. |
+| `idx/<identity>` | JSON array of at most 16 entry names, newest first | written after every blob it names, by the same writers; a lost concurrent update loses a candidate, never soundness |
+| `ctl/cutoff` | `{"enabled":bool,"generation":int,"reason":…,"commit":…,"toolchain":…,"at":RFC3339}` | `decide` reads it (C5 step 1); a missing file means enabled with generation 0, an unreadable one gives `store-unreadable`; Lake's build does not write it |
+| `manifests/<commit>/<builder>.json` | module name to output digests | main's post-merge builds |
+
+Lake's local store is `usage/v1/` in the workspace's Lake cache directory (`Workspace.lakeCache`):
+`$LAKE_CACHE_DIR/usage/v1` when `LAKE_CACHE_DIR` is set and not empty; when it is unset, the toolchain's cache under
+elan (`<toolchain dir>/lake/cache/usage/v1`), else `$XDG_CACHE_HOME/lake/usage/v1` or `~/.cache/lake/usage/v1`; and
+`<root package>/.lake/cache/usage/v1` when `LAKE_CACHE_DIR` is set but empty or no other directory exists. It does not
+depend on `LAKE_ARTIFACT_CACHE`. Each successful compile puts its blobs into `cas/`; the build writes the entries
+(each entry's blob, then `idx`) at its end, once it has admitted the toolchain again (C3). The shared store has the
+same layout; Lake's cache service (`Lake.CacheService`) serves it, and pull requests and the merge queue only read it.
+
+The control generation. Every keep writes the module's Lake build trace with `usageKeep: {generation: G}`. Lake's
+trace reuse treats a trace whose `usageKeep` generation is not the one the build read from `ctl/cutoff` (or a trace
+with one, when the build could not read the control) as stale, so the module goes to `decide`. Outputs a keep restored
+get no Lake cache mapping, on the keep and on a later replay of its trace: only a compile's outputs are found by input
+hash, so no cache route reuses kept outputs without the decision. A compile carries no generation, and a change of
+generation never invalidates it. Disabling the cutoff sets `enabled: false` and raises `generation`; enabling it raises
+`generation` again. So turning the cutoff off invalidates every keep at once. Buck gets the generation as
+`--config usage.generation=G`, which the CI job reads from `ctl/cutoff` before `buck2 build`, so the keys of the
+decision and keep-bind actions change with it and no cached decision survives a change.
+
+## C5. The decision
+
+The decision code is in `src/lake/Lake/Build/Usage/`, namespace `Lake.Usage`:
+
+- `Closure.ofSetup`: the closure's modules (the keys of `importArts`) with their levels (which parts `importArts`
+  names), and the import order, computed from the contribs' direct imports only for an ordered question with two or
+  more contributors.
+- `Answerer.ofClosure` and `Answerer.answer`: the answer to a question from the closure's contribs and the toolchain's,
+  memoized per decision.
+- `firstChanged`: a trace's first question whose answer differs, with the old and new answers.
+- `decidePure`: the verdict over the candidate entries, given the answers and the `io` checks.
+- `decide`: the steps below, returning the verdict and the decision record.
+
+`decide` runs these steps in order; a failure at any step is a `compile` with that step's rule:
+
+| Step | Check | Rule on failure |
+| --- | --- | --- |
+| 1 | `ctl/cutoff` says enabled | `cutoff-disabled`, with the file's reason |
+| 2 | the module is not `precompile` | `ineligible` |
+| 3 | before any keep, for every closure module: its `.qcontrib` output binding equals the digests of every part of that module that `importArts` names (`olean`, `olean.server`, `olean.private`, `ir.sig`, `ir`; Lake hashes them, Buck has them bound by digest), and the `.qcontrib`'s own SHA-256 equals its producer's digest in COMPILE.json's `contrib_digests` (C3); a closure module with no expected digest, or one that differs, fails | `binding` |
+| 4 | no closure module has `sealedRead` or `complete = false`, and no closure module imports with `all` a module whose contrib has `sealedInternals` | `sealed-closure`, `incomplete-closure`, `seal-breach` |
+| 5 | the identity's entries are looked up (local store, then shared); each entry's trace decodes (version, count, table digest), names the entry's identity and carries its `runtimeDigest` | `binding` or `store-unreadable` |
+| 6 | `decidePure`: the newest candidate with no flag whose questions all hold and whose `io` checks hold gives `keep` | the newest candidate's first failure: `uncacheable`, `question` or `io`; with no candidate, `no-entry` |
+
+Two more rules come from outside these steps: `toolchain-unverified`, from the build's toolchain admission (C3), and
+`version`, for a record of another format version at any step. No rule infers anything from a row missing in a trace:
+every answer comes from the current closure's records.
+
+`inductive Verdict | keep (entry : EntryName) | compile (reason : Reason)`. A `Reason` holds the rule, the question,
+the old and new answers, the module that gives the new answer, and a sentence for people, for example
+`resolve Demo.helper: absent → N (def)`.
+
+DECISION.json, version 1, is one JSON line per decision:
+
+| Field | Value |
+| --- | --- |
+| `v` | `1` |
+| `module` | the module name |
+| `identity` | the compile identity, 64 hex digits |
+| `verdict` | `keep` or `compile` |
+| `rule` | the rule of a compile's reason |
+| `question` | the question whose answer changed |
+| `old` | its recorded answer |
+| `new` | its current answer |
+| `provider` | the closure module that gives the new answer |
+| `entry` | the kept entry's name |
+| `candidates` | the number of entry names the identity's index gave, at most 16, those that failed to read included |
+| `questions` | the question count of the kept entry's trace; for a compile, of the trace whose failure the reason reports; 0 when no trace was read |
+| `answerNs` | monotonic-clock nanoseconds the decision spent computing answers |
+| `generation` | the control generation the decision read |
+
+With `LAKE_USAGE_DECISIONS=<file>`, `lake build` appends each decision's DECISION.json line to that file. A module
+whose Lake build trace is up to date makes no decision and writes no line.
+
+The self-check. After each compile, Lake answers the fresh trace's questions from the contribution records, as a later
+decision would, and compares those answers with the ones the compile recorded from its environment. A difference never
+causes a keep, and Lake writes it as a decision record with the rule `selfCheckMiss`.
+
+| Command | Does |
+| --- | --- |
+| `lake build -v` | prints `Kept <M> (<N> questions hold)` for a keep and `Compiling <M>: <reason>` for a compile |
+| `lake explain MODULE [--json]` | builds MODULE's imports as `lake build` would, describes its compile (COMPILE.json), decides whatever its Lake trace says, and prints the verdict line or, with `--json`, the DECISION.json line; writes nothing of the module; exit 0 either way |
+| `lake decide --compile COMPILE.json [--entry ENTRY.json]... [--store DIR] --out DECISION.json` | the Buck gate's call: decides against the store `DIR` (by default the local store of the workspace in the current directory) with the given entries as candidates (each put into `cas/` first) or, without `--entry`, the store's index; writes the DECISION.json line |
+| `lake usage dump FILE` | prints a `.qtrace`, a `.qcontrib` or an entry for people |
+| `lake usage identity --compile COMPILE.json` | prints the compile identity |
+| `lake usage audit sample --n N [--seed S] [--json]` | compiles N kept modules (those whose Lake trace a keep wrote), chosen by the seed, again in a scratch directory and compares every output part; prints `audit: <M>: same` or `audit: <M>: differs: <parts>` and `audit: sampled <K> of <M> kept modules; <D> differ` (with `--json`, `{"seed","kept","sampled","differ"}`); exit 0 when none differs, 1 when one does, 2 with `audit: UNKNOWN: no kept module to sample` |
+
+`tests/lake/examples/usageDemo` shows these lines on a three-module package: `./demo.sh 1` to `./demo.sh 8` make
+scripted edits, and `tests/lake/tests/usageDemo` runs the same steps as a test.
+
+## C6. What the Buck gate reads from OneGraph's artifact
+
+OneGraph's artifact is the import graph that the Buck build writes, `lean-graph.jsonl`: a header, then one JSON line
+per module. Buck passes `lake decide` only the module's own record, the `[graph_modules]` file (byte for byte the
+module's line of `lean-graph.jsonl`), bound by digest, plus `toolchain_githash` and `toolchain_digest` from the
+graph's header in COMPILE.json. `lake decide` uses the record's `version` (it refuses any other), `name` and
+`components`, `source` (checked against the source bytes it is given: else `binding`), `is_module`, `prelude`,
+`precompile` and `imports` (verbatim into the identity). It uses no other module's record and no closure from the
+graph. Lake builds take the same fields from Lake's own module graph, the one that computes `importArts`.
+
+## C7. The soundness gate
+
+| Check | What it checks | Where it runs |
+| --- | --- | --- |
+| G1, planted faults per question kind | one pair per case: a change that a recorded question sees must compile, and an unrelated twin must keep; every keep's `.olean`, `.ilean`, `.ir`, C file and messages equal a clean build's | `tests/lake/tests/usageFaults` |
+| G2, the replay control | replayed decisions on corpora captured from CI runs (the run's base and head builds) give 0 keeps among the known-changed modules (unchanged source, fresh head outputs that differ from base); in the same run a keep-all control flags every known-changed module, and each planted kind flags at least one or prints `UNKNOWN: no detection power for KIND in this corpus`; a known-changed module whose two fresh head compiles differ is listed as nondeterministic, never counted as a pass | replays of the captured corpora |
+| G3, the sampled recompile | chosen kept modules recompiled from clean have every artifact equal | `lake usage audit sample`; step 6 of `tests/lake/tests/usageDemo` |
+| G4, a check broken on purpose | a mutant commit that disables one rule, never merged, makes the tests fail when run with `EXPECT=fail` | the suites above, on a mutant commit on top of the change under test |
+| G5, determinism | two compiles of the same inputs write byte-identical `.qtrace` and `.qcontrib` | `tests/lake/tests/usageTraceDeterminism` (the demo built twice, with `LEAN_NUM_THREADS=1` and `8`); two fresh head compiles in each capture |
+| G6, self-check misses | 0 `selfCheckMiss` records | the captured corpora |
+
+## Format versions
+
+`.qtrace` 1, `.qcontrib` 1, ENTRY 1, DECISION 1, store layout `usage/v1`. A reader refuses any other version, and the
+decision then compiles the module with the rule `version`. The other formats the decision reads:
+
+| Format | Version | Reader that refuses another |
+| --- | --- | --- |
+| `compiler-digest.manifest` | 1 (first line) | `Lean.Toolchain.Manifest.parse`, `compiler-digest.py` |
+| `compiler-digest.verified` | 1 (first line) | `Lean.Toolchain.admit` |
+| read record (`lean --reads`) | 8 | `Lake.ModuleReads.classify` (`Lean.ReadRecord.version`) |
+| module read record (`reads.json`) | 3 | `Lake.ModuleReads.fromJson?` (`moduleReadsVersion`) |
+| read checks of an entry | 1 (`"v"`) | `Lake.ReadCheck.fromJsonSet?` (`readChecksVersion`) |

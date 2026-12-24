@@ -162,6 +162,26 @@ def LeanLib.recBuildShared (self : LeanLib) : FetchM (Job Dynlib) := do
 public def LeanLib.sharedFacetConfig : LibraryFacetConfig sharedFacet :=
   mkFacetJobConfig LeanLib.recBuildShared
 
+/--
+Build the library's foreign-object shared library: the objects of its `moreLinkObjs` alone, which its whole shared
+library links in and its modules' shared libraries leave out (`Module.recBuildDynlib`), with the libraries they may
+need (`moreLinkLibs`, the package's external libraries) as dependencies. A compile loads it, before the library's
+module libraries, instead of the whole library, so a change to a module of the library outside the compile's import
+closure changes nothing the compile loads.
+-/
+def LeanLib.recBuildForeignShared (self : LeanLib) : FetchM (Job Dynlib) := do
+  withRegisterJob s!"{self.name}:foreignShared" <| withCurrPackage self.pkg do
+  let objJobs ← self.moreLinkObjs.mapM (·.fetchIn self.pkg)
+  let libJobs ← self.moreLinkLibs.mapM (·.fetchIn self.pkg)
+  let libJobs ← self.pkg.externLibs.foldlM (·.push <$> ·.dynlib.fetch) libJobs
+  buildNativeSharedLib .linkSharedLibrary s!"{self.pkg.prettyName}/{self.name}:foreignShared"
+    (remoteBuildPath self.pkg self.foreignSharedLibFile) self.foreignLibName self.foreignSharedLibFile objJobs libJobs
+    self.weakLinkArgs self.linkArgs (plugin := false)
+
+/-- The `LibraryFacetConfig` for the builtin `foreignSharedFacet`. -/
+public def LeanLib.foreignSharedFacetConfig : LibraryFacetConfig foreignSharedFacet :=
+  mkFacetJobConfig LeanLib.recBuildForeignShared
+
 /-! ## Other -/
 
 /--
@@ -203,6 +223,7 @@ public def LeanLib.initFacetConfigs : DNameMap LeanLibFacetConfig :=
   |>.insert staticFacet staticFacetConfig
   |>.insert staticExportFacet staticExportFacetConfig
   |>.insert sharedFacet sharedFacetConfig
+  |>.insert foreignSharedFacet foreignSharedFacetConfig
   |>.insert extraDepFacet extraDepFacetConfig
 
 @[inherit_doc LeanLib.initFacetConfigs]

@@ -12,7 +12,6 @@ import Lake.Config.PushQueue
 import Lake.Config.RemoteCache
 import Lake.Build.Common
 import Lake.Build.Module
-import Lake.Build.UsagePack
 import Lake.Build.RemoteCache
 import Lake.Build.Claim
 import Lake.Util.IO
@@ -37,10 +36,8 @@ and then hashes what it took, so it only ever quarantines bytes that it hashed a
 `quarantineUnlessReplaced`). It also drops an entry whose artifact is gone.
 `Cache.pushDroppedFile` records each drop with its reason.
 
-A module's outputs go up as one archive (`.ltar`), with its usage-cutoff files when the build
-wrote them, which the pusher packs from the bytes it verified and a trace that it writes from the
-entry alone: it never reads a file of a workspace. An alias (`RemotePushEntry.compiledFor?`) goes
-up alone, as its object `kept/<inputHash>.json` (see `stageAlias`).
+A module's outputs go up as one archive (`.ltar`), which the pusher packs from the bytes it verified and a trace that it
+writes from the entry alone: it never reads a file of a workspace.
 The pusher copies the bytes it uploads into a directory of its own below `Cache.pushStagingDir`,
 in the cache directory. It stages (and packs) the entries of a chunk with several workers at once
 (`pushWorkers`); a failure while one entry is staged fails only that entry. It names each
@@ -399,18 +396,13 @@ def stageOutputs
 /--
 Stages the outputs of a module as one archive, as `Module.packLtar` packs it, from the verified
 bytes of its artifacts and a trace written from the entry alone: the outputs, the log and the
-input hash (which `-s` strips, and which a reader supplies again when it unpacks). With the
-module's usage-cutoff records too, when the build wrote them: its pack (`.usepack`, `Lake.UsagePack`), or, for an
-entry written before packs, its `.usage`, `.resolved` and `.usekey`. A reader with usage cutoff needs them to check
-the module and its importers, and the archive compresses them.
+input hash (which `-s` strips, and which a reader supplies again when it unpacks).
 -/
 def stageModule
   (ctx : PushContext) (dir : FilePath) (idx : Nat) (entry : RemotePushEntry) (json : Json)
   (service : CacheService) (stem : String) (descrs : ModuleOutputDescrs)
   (files : Array (ArtifactDescr × Bool))
 : LoggerIO StagedEntry := do
-  let sidecars := #[descrs.usepack?, descrs.usage?, descrs.resolved?, descrs.usekey?].filterMap id
-  let files := files ++ sidecars.map (·, false)
   let contents ← match ← verifyArtifacts ctx.cache entry.target json (files.map (·.1)) with
     | .ok contents => pure contents
     | .dropped => return .dropped
@@ -423,11 +415,7 @@ def stageModule
   IO.FS.createDirAll irDir
   for (descr, inIrDir) in files, bytes in contents do
     IO.FS.writeBinFile ((if inIrDir then irDir else libDir) / fileName descr.ext) bytes
-  -- The records stay out of the trace, as in every trace that a restore writes: they are files of
-  -- the build directory
-  let traceDescrs := descrs.withoutRecords
-  (BuildMetadata.ofFetch entry.inputHash (toJson traceDescrs) entry.log).writeFile
-    (libDir / fileName "trace")
+  (BuildMetadata.ofFetch entry.inputHash (toJson descrs) entry.log).writeFile (libDir / fileName "trace")
   let ltar := dir / "outputs.ltar"
   let args := ltarPackArgs files fileName libDir irDir ltar
   proc (quiet := true) {cmd := ctx.env.lean.leantar.toString, args}
@@ -452,22 +440,6 @@ def moduleFileStem? (target : String) : Option String :=
       some stem
   | _ => none
 
-/--
-Stages an alias (`RemoteAlias`, see `queueRemoteAlias`): the object alone, which goes up as a mapping
-goes up, if absent. It has no artifacts: the compile it names has its own mapping.
--/
-def stageAlias
-  (dir : FilePath) (idx : Nat) (entry : RemotePushEntry) (service : CacheService)
-  (srcHash compiledFor : Hash)
-: IO StagedEntry := do
-  let alias : RemoteAlias := {inputHash := entry.inputHash, target := entry.target, srcHash, compiledFor}
-  let path := dir / "alias.json"
-  IO.FS.writeFile path (toJson alias).compress
-  return .ready {
-    idx, serviceName := entry.service, service, artifacts := #[], bytes := 0
-    mapping := {path, url := service.remoteAliasUrl entry.remoteScope entry.inputHash, hash := entry.inputHash}
-  }
-
 /-- Prepares the queue line `line`, the `idx`-th of its chunk, for upload in `dir`. -/
 def stageLine (ctx : PushContext) (dir : FilePath) (idx : Nat) (line : String) : LoggerIO StagedEntry := do
   let json ← match Json.parse line with
@@ -489,12 +461,6 @@ def stageLine (ctx : PushContext) (dir : FilePath) (idx : Nat) (line : String) :
       logError s!"{entry.target}: {e}"
       return .failed
   IO.FS.createDirAll dir
-  if let some compiledFor := entry.compiledFor? then
-    unless entry.data.isNull do
-      return ← invalid s!"{entry.target}: an alias names outputs"
-    let some srcHash := entry.srcHash?
-      | return ← invalid s!"{entry.target}: an alias names no source hash"
-    return ← stageAlias dir idx entry service srcHash compiledFor
   if entry.srcHash?.isSome then
     let some stem := moduleFileStem? entry.target
       | return ← invalid s!"`{entry.target}` is not a module name"
@@ -506,10 +472,6 @@ def stageLine (ctx : PushContext) (dir : FilePath) (idx : Nat) (line : String) :
       | .error e => return ← invalid s!"{entry.target}: {e}"
     unless files.all (ArtifactDescr.isCacheExtension ·.1.ext) do
       return ← invalid s!"{entry.target}: an output has an unsupported extension"
-    let sidecarOk (descr? : Option ArtifactDescr) (ext : String) := descr?.all (·.ext == ext)
-    unless sidecarOk descrs.usepack? UsagePack.ext && sidecarOk descrs.usage? "usage" &&
-        sidecarOk descrs.resolved? "resolved" && sidecarOk descrs.usekey? "usekey" do
-      return ← invalid s!"{entry.target}: a usage-cutoff file has another extension"
     stageModule ctx dir idx entry json service stem descrs files
   else
     let descrs ← match outputArtifactDescrs? entry.data with

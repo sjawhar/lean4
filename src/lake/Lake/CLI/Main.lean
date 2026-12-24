@@ -38,6 +38,7 @@ public import Lake.CLI.BuiltinLint
 import Lake.CLI.Samply
 import Lake.CLI.UsageHeader
 import Lake.CLI.UsageSetup
+public import Lake.CLI.Usage
 import Lake.Config.UsageConfig
 import Init.Data.String.Modify
 
@@ -113,6 +114,8 @@ public structure LakeOptions where
   builtinOnly : Bool := false
   samplyRaw : Bool := false
   samplyNoServe : Bool := false
+  /-- The options of `lake decide`, `lake usage identity` and `lake usage audit sample`. -/
+  usage : Lake.Usage.CliArgs := {}
   /-- Whether the process exits after this command (`main`), so a build may leave its context allocated
   (`BuildConfig.forgetContext`). -/
   oneShot : Bool := false
@@ -432,6 +435,27 @@ def lakeLongOption : (opt : String) → CliM PUnit
 -- Samply options
 | "--raw" => modifyThe LakeOptions ({· with samplyRaw := true})
 | "--no-serve" => modifyThe LakeOptions ({· with samplyNoServe := true})
+-- Decision options (`lake decide`, `lake usage`)
+| "--compile" => do
+  let file ← takeOptArg "--compile" "COMPILE.json path"
+  modifyThe LakeOptions ({· with usage.compile? := some file})
+| "--entry" => do
+  let file ← takeOptArg "--entry" "ENTRY.json path"
+  modifyThe LakeOptions fun opts => {opts with usage.entries := opts.usage.entries.push file}
+| "--store" => do
+  let dir ← takeOptArg "--store" "store directory"
+  modifyThe LakeOptions ({· with usage.store? := some dir})
+| "--out" => do
+  let file ← takeOptArg "--out" "DECISION.json path"
+  modifyThe LakeOptions ({· with usage.out? := some file})
+| "--n" => do
+  let some n ← (·.toNat?) <$> takeOptArg "--n" "number of modules"
+    | error "argument to `--n` should be a natural number"
+  modifyThe LakeOptions ({· with usage.n? := some n})
+| "--seed" => do
+  let some seed ← (·.toNat?) <$> takeOptArg "--seed" "seed"
+    | error "argument to `--seed` should be a natural number"
+  modifyThe LakeOptions ({· with usage.seed? := some seed})
 -- Shared options
 | "--force" => modifyThe LakeOptions ({· with shake.force := true})
 -- Shake options
@@ -1212,6 +1236,48 @@ protected def usageSetupFile : CliM PUnit := do
   noArgsRem do
   writeUsageSetupFile loadConfig.lakeEnv.leanGithash plan bindings out
 
+protected def explain : CliM PUnit := do
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  let modName ← takeArg "module"
+  noArgsRem do
+  let ws ← loadWorkspace (← mkLoadConfig opts)
+  let some mod := ws.findTargetModule? modName.toName
+    | error s!"unknown module '{modName}'"
+  let json := match opts.outFormat with | .json => true | _ => false
+  Lake.Usage.explain ws (mkBuildConfig opts) mod json
+
+/-- The local store (`Lake.Usage.Store.local`) of the workspace in the current directory, if it has a configuration. -/
+def localStoreRoot? (opts : LakeOptions) : CliStateM (Option System.FilePath) := do
+  let cfg ← mkLoadConfig opts
+  if (← configFileExists cfg.configFile) then
+    return some ((← loadWorkspaceRoot cfg).lakeCache.dir / "usage" / "v1")
+  return none
+
+protected def decide : CliM PUnit := do
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  noArgsRem do
+  Lake.Usage.decideCli opts.usage (← localStoreRoot? opts)
+
+protected def usage : CliM PUnit := do
+  let some cmd ← takeArg? | throw CliError.missingCommand
+  processOptions lakeOption
+  let opts ← getThe LakeOptions
+  match cmd with
+  | "dump" =>
+    let file ← takeArg "file"
+    noArgsRem do Lake.Usage.dumpCli file
+  | "identity" => noArgsRem do Lake.Usage.identityCli opts.usage
+  | "audit" =>
+    let sub ← takeArg "audit command"
+    unless sub == "sample" do throw <| CliError.unknownCommand s!"usage audit {sub}"
+    noArgsRem do
+    let ws ← loadWorkspace (← mkLoadConfig opts)
+    let json := match opts.outFormat with | .json => true | _ => false
+    exit <| ← Lake.Usage.auditSampleCli ws (mkBuildConfig opts) opts.usage json
+  | cmd => throw <| CliError.unknownCommand s!"usage {cmd}"
+
 protected def test : CliM PUnit := do
   processOptions lakeOption
   let opts ← getThe LakeOptions
@@ -1564,6 +1630,9 @@ def lakeCli : (cmd : String) → CliM PUnit
 | "usage-toolchain"     => lake.usageToolchain
 | "usage-setup"         => lake.usageSetup
 | "usage-setup-file"    => lake.usageSetupFile
+| "explain"             => lake.explain
+| "decide"              => lake.decide
+| "usage"               => lake.usage
 | "test"                => lake.test
 | "check-test"          => lake.checkTest
 | "lint"                => lake.lint

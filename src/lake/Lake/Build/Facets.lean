@@ -330,6 +330,12 @@ builtin_facet staticExportFacet @ static.export : LeanLib => FilePath
 /-- A Lean library's shared artifact. -/
 builtin_facet shared : LeanLib => Dynlib
 
+/--
+A Lean library's foreign-object shared library: the objects of its `moreLinkObjs` linked alone, which each of its
+modules' shared libraries loads first (`Module.dynlib`).
+-/
+builtin_facet foreignShared : LeanLib => Dynlib
+
 /-- A Lean library's `extraDepTargets` mixed with its package's. -/
 builtin_facet extraDep : LeanLib => Unit
 

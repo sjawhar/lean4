@@ -70,23 +70,12 @@ public def sourceStampIdentity (m : IO.FS.Metadata) : String :=
   s!"{m.device} {m.inode} {m.byteSize} {m.modified.sec} {m.modified.nsec} \
     {m.statusChanged.sec} {m.statusChanged.nsec}"
 
-/--
-The source's own metadata for its usage-key stamp, if it is a regular file. A symbolic link gets
-`none`: the target's metadata cannot identify every link in its chain. Links in parent directories
-are not seen, and on Windows `symlinkMetadata` follows links.
--/
-@[inline] public def sourceKeyMetadata? (path : FilePath) : BaseIO (Option IO.FS.Metadata) := do
-  let .ok mdata ← path.symlinkMetadata.toBaseIO | return none
-  return if mdata.type == .file then some mdata else none
-
 /-- A module's source file path plus its parsed header. -/
 public structure ModuleInput where
   path : FilePath
   trace : BuildTrace
   header : ModuleHeader
   imports : Array ModuleImport
-  /-- The source identity before hashing, if available for the usage key. -/
-  srcStamp? : Option String := none
 
 /--
 The module's processed Lean source file.
@@ -104,17 +93,15 @@ public structure ModulePreSetup where
   /--
   The trace of every input of the module except its imports: the library's extra dependencies
   (`needs`, `extraDepTargets`), the shared libraries it loads, the platform, the toolchain, the
-  source's contents, the options, the module's name, package and arguments, the files its last
-  compile read (`reads`), and the usage-cutoff setting. Outputs produced for the same local trace
-  differ only in the imports they were produced against.
+  source's contents, the options, the module's name, package and arguments, and the files its last
+  compile read (`reads`). Outputs produced for the same local trace differ only in the imports they
+  were produced against.
   -/
   localTrace : BuildTrace
   srcMTime : MTime
   /-- The hash of the source's contents as Lake read them (see `Module.recFetchInput`). -/
   srcHash : Hash
   srcFile : FilePath
-  /-- The source identity from `ModuleInput`; without it a compile cannot write a usage key. -/
-  srcStamp? : Option String := none
   isModule : Bool
   directImports : Array ModuleImport
   plugins : Array Dynlib
@@ -125,11 +112,9 @@ public structure ModulePreSetup where
   trace covers.
   -/
   reads : ModuleReads := {}
-  /-- `trace` and `localTrace` before the read record's trace and the usage-cutoff setting (`cutoffTrace`) are mixed in
-  (`ModulePreSetup.tracesWith`). -/
+  /-- `trace` and `localTrace` before the read record's trace is mixed in (`ModulePreSetup.tracesWith`). -/
   traceNoReads : BuildTrace := .nil
   localNoReads : BuildTrace := .nil
-  cutoffTrace : BuildTrace := .nil
   /--
   Each `input_dir` that the module's library `needs`, with the sorted names of every entry it held (not only the files
   its filter takes) when Lake took the module's trace, or `none` if it did not exist: the key holds them, so that a
@@ -148,12 +133,11 @@ public structure ModulePreSetup where
 
 /--
 The module's trace and local trace with the read-record trace `readsTrace?` (`ModuleReads.trace?`) in place of its own:
-`traceNoReads` and `localNoReads`, then `readsTrace?`, then the usage-cutoff setting, last, as
-`ModulePreSetup.localHashWithCutoff` takes it.
+`traceNoReads` and `localNoReads`, then `readsTrace?`.
 -/
 public def ModulePreSetup.tracesWith (self : ModulePreSetup) (readsTrace? : Option BuildTrace) :
     BuildTrace × BuildTrace :=
-  let f (t : BuildTrace) := (readsTrace?.elim t t.mix).mix self.cutoffTrace
+  let f (t : BuildTrace) := readsTrace?.elim t t.mix
   (f self.traceNoReads, f self.localNoReads)
 
 /-- The pre-setup with the read record `reads`, whose trace is `readsTrace?` (`ModuleReads.trace?`), in place of its
@@ -452,6 +436,10 @@ public abbrev staticExport (self : LeanLib) : BuildInfo :=
 @[inherit_doc sharedFacet]
 public abbrev shared (self : LeanLib) : BuildInfo :=
   self.facetCore sharedFacet
+
+@[inherit_doc foreignSharedFacet]
+public abbrev foreignShared (self : LeanLib) : BuildInfo :=
+  self.facetCore foreignSharedFacet
 
 @[inherit_doc extraDepFacet]
 public abbrev extraDep (self : LeanLib) : BuildInfo :=
