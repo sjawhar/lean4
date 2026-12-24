@@ -100,14 +100,15 @@ KEPT (stale); a keyed row's second build, after an edit that changes nothing it 
                   changes
   scratchdir-keep makes a directory and a file in a directory of `IO.FS.withTempDir`, reads the file, lists both
                   directories: KEPT; `data/other.txt` changes
-  tc-exists, tc-open, tc-mmap, tc-dlopen, tc-exec, tc-apppath   one observation of each operation that the key holds
-                  by the toolchain's identity, of a path under the toolchain (`lean`'s own `lib/lean/Init.olean`, its
-                  `libLake_shared.so`, its `bin/lean --version`, and `IO.appPath`, an `exists` of `bin/lean`): KEPT,
-                  and the record of every observation holds it while the record that `lean --reads` writes for the
-                  module leaves it out (`Lean.ReadRecord.keyedByToolchain`), else RECORD; `data/other.txt` changes
+  tc-exists, tc-open, tc-mmap, tc-dlopen, tc-exec, tc-apppath   one observation of each operation by compile-time code,
+                  of a path under the toolchain (`lean`'s own `lib/lean/Init.olean`, its `libLake_shared.so`, its
+                  `bin/lean --version`, and `IO.appPath`, an `exists` of `bin/lean`), which Lake keys with a check of
+                  what the compile saw of the file (`Lake.ReadCheck`): KEPT, and the record that `lean --reads` writes
+                  keeps the observation (only the import loader's own loads of listed files are left out,
+                  `Lean.ReadRecord.keyedByToolchain`), else RECORD; `data/other.txt` changes
   tc-bvdecide     a theorem of `T.N` proved by `bv_decide`, which finds its solver, `cadical`, beside `IO.appPath` and
-                  runs it: KEPT, and its `exists` of `bin/lean` is recorded and left out as `tc-apppath`'s is, else
-                  RECORD; `data/other.txt` changes
+                  runs it: KEPT, and its `exists` of `bin/lean` is recorded and kept as `tc-apppath`'s is, else RECORD;
+                  `data/other.txt` changes
   tc-metadata, tc-realpath, tc-listing   a `metadata` of `lib/lean/Init.olean`, a real path and a listing of `lib/lean`
                   under the toolchain, which no key determines (a toolchain install's modification times, real paths
                   and listings differ between machines with the same toolchain): NO KEY, and the record keeps the
@@ -606,8 +607,8 @@ TC_OBS = {"tc-exists": ("lib/lean/Init.olean", "exists"), "tc-open": ("lib/lean/
           "tc-apppath": ("bin/lean", "exists"), "tc-bvdecide": ("bin/lean", "exists")}
 # The toolchain rows whose observation the record spells by the real path of its object (`/proc/self/exe`)
 TC_REAL = ("tc-apppath", "tc-bvdecide")
-# The toolchain rows whose observation the record keeps; it leaves out the others'
-TC_KEEP = ("tc-metadata", "tc-realpath", "tc-listing", "tc-dotdot", "tc-symlink")
+# The toolchain rows whose observation the record keeps: all, as compile-time code makes each
+TC_KEEP = tuple(TC_OBS)
 KEYED_RULES = ("keyed-control", "scratch-keep", "scratchdir-keep", "tc-exists", "tc-open", "tc-mmap", "tc-dlopen",
                "tc-exec", "tc-symlink", "tc-apppath", "tc-bvdecide", "existskind")
 # The part of the observed path that a no-key row's warning must name

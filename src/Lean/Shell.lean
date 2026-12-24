@@ -17,6 +17,7 @@ import Lean.Compiler.Options
 import Std.Async.Process
 import Lean.Util.ReadRecord
 import Lean.Util.ToolchainDigest
+import Lean.Util.RuntimeDigest
 
 /-  Lean companion to  `shell.cpp` -/
 
@@ -141,6 +142,7 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "      --compiler-digest  display the compiler digest of this toolchain (lib/lean/compiler-digest)"
   out.putStrLn    "      --verify-toolchain check every file of this toolchain against its manifest's SHA-256 and"
   out.putStrLn    "                         record their stamps in lib/lean/compiler-digest.verified"
+  out.putStrLn    "      --runtime-digest   display the digest of the host files this process mapped at startup"
   out.putStrLn    "      --run <file>       call the 'main' definition in the given file with the remaining arguments"
   out.putStrLn    "  -o, --o=oname          create olean file"
   out.putStrLn    "  -i, --i=iname          create ilean file"
@@ -474,6 +476,14 @@ def ShellOptions.process (opts : ShellOptions)
     | .ok () => throw 0
     | .error (file, why) =>
       eprint s!"error: toolchain not verified: {file}: {why}\n"
+      throw 1
+  | 'G' => -- `--runtime-digest`
+    match ← liftIO ModuleUsage.runtimeDigestOrUnmatched with
+    | .ok d =>
+      IO.println (Toolchain.hex d)
+      throw 0
+    | .error e =>
+      eprint s!"error: no runtime digest: {e} matches no file at its path\n"
       throw 1
   | _ =>
     pure ()
