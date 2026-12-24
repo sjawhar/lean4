@@ -55,27 +55,30 @@ def QKind.keyNames : QKind → Nat
   | .entry | .scope | .modEntries | .moduleOrder => 2
   | .spec | .allConsts | .allResolved | .tables | .inits | .closureLoads | .modules | .toolchainInfo => 0
 
-/-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), or a `modulesUnder` question of
-the closure modules under its prefix (`anyRuntimeIR`, `list`); every other kind asks `none`. -/
+/-- What a `const` question asks of a constant (`semantic`, `exact`, `value`, `sig`), a `modulesUnder` question of
+the closure modules under its prefix (`anyRuntimeIR`, `list`), or a `modules` question of the closure (`none`: every
+module; `importAll`: the modules whose effective import has `importAll`); every other kind asks `none`. -/
 inductive Field where
-  | none | semantic | exact | value | sig | anyRuntimeIR | list
+  | none | semantic | exact | value | sig | anyRuntimeIR | list | importAll
   deriving BEq, Hashable, Inhabited, Repr
 
 def Field.tag : Field → UInt8
   | .none => 0 | .semantic => 1 | .exact => 2 | .value => 3 | .sig => 4 | .anyRuntimeIR => 5 | .list => 6
+  | .importAll => 7
 
 def Field.ofTag? : UInt8 → Option Field
   | 0 => some .none | 1 => some .semantic | 2 => some .exact | 3 => some .value | 4 => some .sig
-  | 5 => some .anyRuntimeIR | 6 => some .list | _ => none
+  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | _ => none
 
 def Field.label : Field → String
   | .none => "" | .semantic => "semantic" | .exact => "exact" | .value => "value" | .sig => "sig"
-  | .anyRuntimeIR => "anyRuntimeIR" | .list => "list"
+  | .anyRuntimeIR => "anyRuntimeIR" | .list => "list" | .importAll => "importAll"
 
 /-- The fields a question of kind `k` may ask. -/
 def QKind.fields : QKind → Array Field
   | .const => #[.semantic, .exact, .value, .sig]
   | .modulesUnder => #[.anyRuntimeIR, .list]
+  | .modules => #[.none, .importAll]
   | _ => #[.none]
 
 /-- One body of data a closure module contributes through (R6): a non-module file's only view (`plain`), a `module`
@@ -366,6 +369,9 @@ itself answers; `none` for the others (`closureLoads` from the modules' constant
 def Question.closureAnswer (q : Question) (closure : Array ClosureEntry) : Option Digest :=
   match q.kind, q.field with
   | .module, _ => some <| (closure.find? (·.module == q.names[0]!)).elim .absent Answer.closureEntry
+  | .modules, .importAll =>
+    some <| Answer.ordered <| closure.filterMap fun e =>
+      if e.importAll then some (e.module, Answer.closureEntry e) else none
   | .modules, _ => some <| Answer.ordered (closure.map fun e => (e.module, Answer.closureEntry e))
   | .moduleIdx, _ => some <| (closure.findIdx? (·.module == q.names[0]!)).elim .absent Answer.moduleIdx
   | .moduleOrder, _ =>

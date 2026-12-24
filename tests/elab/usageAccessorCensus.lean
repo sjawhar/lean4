@@ -15,7 +15,7 @@ def recorders : Array (String × Array UInt8) := #[
   ("noteUsageScope", #[5]), ("noteUsageState", #[6]), ("noteUsageInstance", #[7]), ("noteUsageHeaders", #[8]),
   ("noteFoundAll", #[10]), ("noteAllResolved", #[11]), ("noteModuleMember", #[12]), ("noteModuleList", #[13]),
   ("noteModuleIdx", #[14]), ("noteModuleOrder", #[15]), ("noteToolchainInfo", #[16]), ("getGithash", #[16]),
-  ("noteModulesUnderAnyRuntimeIR", #[17])]
+  ("noteModulesUnderAnyRuntimeIR", #[17]), ("noteImportAllModules", #[23])]
 
 def isIdentChar (c : Char) : Bool := c.isAlphanum || c == '_' || c == '.' || c == '\'' || c == '?' || c == '!'
 

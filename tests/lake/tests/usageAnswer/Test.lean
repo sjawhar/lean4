@@ -359,6 +359,24 @@ def main : IO UInt32 := do
   let quoted ← answerIn qrecs #[{module := dotted.str "c"}] qq (rootIsModule := true)
   check failures (unquoted.digest == Digest.absent) "modulesUnder «a.b»: `a.b` (two components) is not under it"
   check failures (quoted.digest != Digest.absent) "modulesUnder «a.b»: «a.b».c is under it"
+  -- `modules importAll` (C1 row 20): the closure modules whose effective import has `importAll`, as
+  -- `importAllModules` gives them to a `module` file's private-name resolution
+  let qall : Question := {kind := .modules, field := .importAll}
+  let allOf (imports : Array Import) : IO Digest :=
+    return (← answerIn recs imports qall (rootIsModule := true)).digest
+  let ia ← allOf #[rt `Other, {module := `Lean.X, importAll := true}]
+  check failures ((← allOf #[rt `Other, {module := `Lean.X, importAll := true}, rt `Lean.Y]) == ia)
+    "modules importAll: a module joining without `import all` keeps it"
+  check failures ((← allOf #[rt `Other, {module := `Lean.X, importAll := true},
+      {module := `Lean.Y, importAll := true}]) != ia)
+    "modules importAll: a module joining with `import all` changes it"
+  check failures ((← allOf #[rt `Other, rt `Lean.X]) != ia)
+    "modules importAll: a module losing `import all` changes it"
+  check failures ((← allOf #[rt `Other, rt `Lean.Y]) == Digest.absent)
+    "modules importAll: absent when no module is imported with `import all`"
+  let whole ← answerIn recs #[rt `Other, {module := `Lean.X, importAll := true}] {kind := .modules}
+    (rootIsModule := true)
+  check failures (whole.digest != ia) "modules: the whole list is another question than its `importAll` part"
   views failures
   let fs ← failures.get
   if fs.isEmpty then

@@ -172,6 +172,7 @@ private def questionsOf (env : Environment) (exts : NameMap ExtInfo) (r : Attrib
     else acc.ask { kind := .moduleOrder, names := if Name.quickLt r.a r.b then #[r.a, r.b] else #[r.b, r.a] } by_
   | 16 => acc.ask { kind := .toolchainInfo } by_
   | 17 => acc.ask { kind := .modulesUnder, names := #[r.a], field := .anyRuntimeIR } by_
+  | 23 => acc.ask { kind := .modules, field := .importAll } by_
   | k => { acc with io := acc.io.push s!"unknown read kind {k}" }
 
 /-- A toolchain module's loaded view (`OwnData`) with the rows the writer reads per question, each computed once:

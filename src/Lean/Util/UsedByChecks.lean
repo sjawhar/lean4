@@ -348,6 +348,15 @@ def noteModuleListNative {α : Type u} (x : α) : α := x
 def noteModuleList {α : Type u} (x : α) : α :=
   if Internal.isStage0 () then x else noteModuleListNative x
 
+@[never_extract, extern "lean_usage_note_import_all_modules"]
+def noteImportAllModulesNative {α : Type u} (x : α) : α := x
+
+/-- Records the `modules` question's `importAll` field (C1 row 20): a read of the closure modules whose effective import
+has `importAll` (`EnvironmentHeader.importAllModules`), with their levels. -/
+@[inline, never_extract]
+def noteImportAllModules {α : Type u} (x : α) : α :=
+  if Internal.isStage0 () then x else noteImportAllModulesNative x
+
 @[never_extract, extern "lean_usage_note_module_idx"]
 def noteModuleIdxNative {α : Type u} (mod : @& Name) (x : α) : α := x
 
@@ -444,7 +453,7 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
 19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
 (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
-base's view. An absent key is `Name.anonymous`. -/
+base's view, 23 `noteImportAllModules`. An absent key is `Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8

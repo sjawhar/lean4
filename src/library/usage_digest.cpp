@@ -1448,7 +1448,7 @@ enum attributed_kind : uint8_t {
     read_found = 1, read_resolved, read_decl, read_module, read_scope, read_state, read_instance, read_header,
     read_body, read_found_all, read_all_resolved, read_module_member, read_module_list, read_module_idx,
     read_module_order, read_toolchain_info, read_modules_under_ir, read_found_public, read_found_private,
-    read_found_provider, read_resolved_public, read_resolved_private
+    read_found_provider, read_resolved_public, read_resolved_private, read_import_all_modules
 };
 
 void note_attributed(uint8_t kind, object * a, object * b) {
@@ -1987,6 +1987,10 @@ extern "C" LEAN_EXPORT obj_res lean_usage_note_module_member(b_obj_arg mod, obj_
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module_list(obj_arg x) {
     if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { note_flag(read_module_list); compile_heap_keep(x); }
+    return x;
+}
+extern "C" LEAN_EXPORT obj_res lean_usage_note_import_all_modules(obj_arg x) {
+    if (atomic_load_explicit(&g_reads_on, memory_order_relaxed)) { note_flag(read_import_all_modules); compile_heap_keep(x); }
     return x;
 }
 extern "C" LEAN_EXPORT obj_res lean_usage_note_module_idx(b_obj_arg mod, obj_arg x) {
