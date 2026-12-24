@@ -1661,10 +1661,11 @@ apply-ops)
   base
   printf 'def spare2 : Nat := 13\n' > T/Spare2.lean
   printf 'import Lean\nimport T.Base\nimport T.Spare\nimport T.Spare2\ndef editVal : Nat := base\n' > T/Edit.lean
+  cp T/Edit.lean T/Twin.lean
   printf 'import T.Base\nimport T.Spare\ndef otherVal : Nat := base\n' > T/Other.lean
   toml
   test_run build T
-  MODS="T.Base T.Edit T.Other T.Spare T.Spare2"
+  MODS="T.Base T.Edit T.Other T.Spare T.Spare2 T.Twin"
   test_cmd $FIX chunk chunk.json $MODS
   test_cmd $FIX manifest manifest.json T.Edit,T.Other $MODS
   test_status 0 usage-imports project --manifest chunk.json --out readsets.json
@@ -1700,30 +1701,46 @@ EOF
     variant verify.json $G.env.json "$plant"
     applyRefused $G.env.json "the environment this toolchain's verify forces"
   done
+  # The complete edit set, each patch bound to its row's file and that file's digests before and after: a verified
+  # row without its patch (absent or null), a row missing, a patch on T/Twin.lean (byte for byte T/Edit.lean, so its
+  # digests hold), a digest changed, and the record's `edits` entry changed, are each refused by the row's name
+  O="o = [x for x in v['rows'] if x['name'] == nm('T.Other')][0]"
+  for plant in "$O; del o['patch']" "$O; o['patch'] = None" \
+      "v['rows'] = [x for x in v['rows'] if x['name'] != nm('T.Other')]"; do
+    variant verify.json $G.set.json "$plant"
+    applyRefused $G.set.json "the row T.Other"
+  done
+  D="d = [x for x in v['edits'] if x['name'] == nm('T.Edit')][0]"
+  for plant in "$E; e['patch']['file'] = 'T/Twin.lean'" "$E; e['patch']['after'] = e['patch']['before']" \
+      "$E; e['patch']['before'] = e['patch']['after']" "$D; d['file'] = 'T/Twin.lean'" "$D; d['after'] = d['before']" \
+      "$E; $D; e['patch']['file'] = d['file'] = 'T/Twin.lean'"; do
+    variant verify.json $G.bind.json "$plant"
+    applyRefused $G.bind.json "the row T.Edit"
+  done
+  test_cmd grep -Fx 'import T.Spare' T/Twin.lean
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   test_cmd grep -Fx 'import T.Spare2' T/Edit.lean
   test_cmd grep -Fx 'import T.Spare' T/Other.lean
   test_status 0 usage-imports apply --verification verify.json
   test_cmd_fails grep -F 'T.Spare' T/Edit.lean
   test_cmd_fails grep -F 'T.Spare' T/Other.lean
+  test_cmd grep -Fx 'import T.Spare' T/Twin.lean
   ;;
 
-# Case 117, `apply`'s cone guard: T.Top imports T.Edit, whose drop of T.Spare verifies; its row's cone is T.Edit and
-# T.Top. A record that says a module of that cone differs between two builds of the same sources, at every `when`
-# (`baseline`, `round <n>`, `restored`, `restored 2`, `restored 3`), of T.Edit or of the downstream T.Top, is refused,
-# as is one whose row lacks its cone or has a cone without its own module, or whose difference stands for no module of
-# the build graph (a module the graph lacks, a file of no library) or names one that is not a name. A patch on a row
-# none of whose proposals is `verified` (the reviewer's capped-with-patch: `unverified`, and `dropped`, `invalid`,
-# `none`) is refused by the row's name, and nothing is written, not even another row's verified patch. A difference of
-# T.Spare, outside the cone (as a module none of the written rows reaches), does not stop `apply`. The record names the
-# environment `verify` forced on its builds, under which its verdicts hold (`environment.build`)
+# Case 117, `apply`'s guards: T.Top imports T.Edit, whose drop of T.Spare verifies. A record that says a module or a
+# file differs between two builds of the same sources, at any `when` (`baseline`, `round <n>`, `restored`), of T.Edit,
+# of the downstream T.Top or of T.Spare, outside T.Edit's cone, is refused: such a module may depend on any edit
+# through reads that no trace records. A patch on a row none of whose proposals is `verified` (the reviewer's
+# capped-with-patch: `unverified`, and `dropped`, `invalid`, `none`) is refused by the row's name, and nothing is
+# written, not even another row's verified patch. The record names the environment `verify` forced on its builds,
+# under which its verdicts hold (`environment.build`)
 apply-guard)
   base
   printf 'import T.Edit\ndef topVal : Nat := editVal\n' > T/Top.lean
   toml
   prepare T -- T.Base T.Edit T.Spare T.Top
   test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
-  rexpect verify.json 'rows.0.cone.0.1=Edit' 'rows.0.cone.1.1=Top' 'rows.0.cone.2=null' 'determinism.differ.0=null' \
+  rexpect verify.json 'determinism.differ.0=null' \
     'environment.build.0.name=LAKE_USAGE_CUTOFF' 'environment.build.0.value~false' \
     'environment.build.1.name=LAKE_ARTIFACT_CACHE' 'environment.build.1.value~false' \
     'environment.build.3.name=LEAN_BACKTRACE' 'environment.build.3.value~0' 'environment.build.4=null'
@@ -1736,28 +1753,16 @@ apply-guard)
     "v['rows'].append(dict(v['rows'][0], name=nm('T.Top'), remove='unverified', replace='none'))"
   applyRefused $G.second.json 'gives the row T.Top a patch, but no proposal of it is verified (remove unverified'
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
-  for m in T.Edit T.Top; do
-    for w in baseline 'round 1' 'round 3' restored 'restored 2' 'restored 3'; do
+  for m in T.Edit T.Top T.Spare; do
+    for w in baseline 'round 1' restored; do
       variant verify.json $G.in.json "v['determinism']['differ'].append(ent('$m', '$w', ['$m']))"
-      applyRefused $G.in.json "($m, $w), and the row T.Edit's cone holds it"
+      applyRefused $G.in.json "records that $m differs between two builds of the same sources ($w)"
     done
   done
-  variant verify.json $G.nocone.json "del v['rows'][0]['cone']"
-  applyRefused $G.nocone.json 'gives no cone for the row T.Edit'
-  variant verify.json $G.empty.json "v['rows'][0]['cone'] = []"
-  applyRefused $G.empty.json 'gives the row T.Edit a cone that does not hold T.Edit'
-  variant verify.json $G.notown.json "v['rows'][0]['cone'] = [nm('T.Top')]"
-  applyRefused $G.notown.json 'gives the row T.Edit a cone that does not hold T.Edit'
-  variant verify.json $G.unknown.json "v['determinism']['differ'].append(ent('X.Nope', 'round 1', []))"
-  applyRefused $G.unknown.json 'stands for no module of the build graph (X.Nope, round 1)'
   variant verify.json $G.file.json "v['determinism']['differ'].append(fil('.lake/build/x.bin', 'round 1', []))"
-  applyRefused $G.file.json 'stands for no module of the build graph (.lake/build/x.bin, round 1)'
-  variant verify.json $G.badname.json \
-    "v['determinism']['differ'].append(dict(ent('T.Spare', 'round 1', []), modules=[nm('T.Spare'), 'T.Spare']))"
-  applyRefused $G.badname.json 'names a module that is not a name (T.Spare, round 1)'
+  applyRefused $G.file.json 'records that .lake/build/x.bin differs between two builds of the same sources (round 1)'
   test_cmd grep -Fx 'import T.Spare' T/Edit.lean
-  variant verify.json $G.out.json "v['determinism']['differ'].append(ent('T.Spare', 'restored', ['T.Spare']))"
-  test_status 0 usage-imports apply --verification $G.out.json
+  test_status 0 usage-imports apply --verification verify.json
   test_cmd_fails grep -F 'T.Spare' T/Edit.lean
   ;;
 
@@ -2699,6 +2704,215 @@ roots-malformed)
   refused 'needs `--roots <roots.txt>`' $V --roots-graph ../$NAME.graph.json
   refused 'excludes `--coverage`' --manifest manifest.json --report report.json --coverage cov.json \
     --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  ;;
+
+# Case 136 (SpeedLead's review of 2f12418a916a, finding 3): a file added after `verify` read the workspace.
+# T/NewConsumer.lean, in T's glob, imports T.Edit and reads `spare`, which T.Edit's verified patch drops, and the tree
+# builds with it; `apply` refuses it by its path, as it does a new file of any kind (NOTES.txt), and writes nothing.
+# With the file gone, it applies
+apply-new-file)
+  base
+  toml
+  prepare T -- T.Base T.Edit T.Spare
+  test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified'
+  printf 'import T.Edit\ndef newConsumer : Nat := spare\n' > T/NewConsumer.lean
+  test_run build T
+  applyRefused verify.json 'T/NewConsumer.lean'
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  rm T/NewConsumer.lean
+  printf 'notes\n' > NOTES.txt
+  applyRefused verify.json 'NOTES.txt'
+  rm NOTES.txt
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd_fails grep -F 'T.Spare' T/Edit.lean
+  ;;
+
+# Case 137 (finding 2): every build `verify` runs is in the environment it forces, the generation of a source's
+# included. G's source is generated by the target `gen`, which appends the values its build sees of LEAN_BACKTRACE and
+# LAKE_COMPILE_ENV_DIR to a file. Under a caller with LEAN_BACKTRACE=1, every build of `gen` sees `0` and a directory
+gen-env)
+  base
+  printf 'import G\ndef topVal : Nat := g\n' > T/Top.lean
+  cat > lakefile.lean <<EOF
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules \`T]
+target gen pkg : FilePath := do
+  let out := pkg.dir / ".lake/gen/G.lean"
+  Job.async do
+    let flag ← IO.getEnv "LEAN_BACKTRACE"
+    let dir ← IO.getEnv "LAKE_COMPILE_ENV_DIR"
+    IO.FS.withFile "$PWD/../$NAME.genenv" .append fun h =>
+      h.putStrLn s!"{flag.getD "unset"} {if dir.isSome then "set" else "unset"}"
+    createParentDirs out
+    IO.FS.writeFile out "import T.Edit\ndef g : Nat := editVal\n"
+    return out
+lean_lib G where
+  srcDir := ".lake/gen"
+  roots := #[\`G]
+  needs := #[gen]
+EOF
+  prepare G -- T.Base T.Edit T.Spare
+  rm -rf .lake/gen
+  : > ../$NAME.genenv
+  printf '+T.Top\n+T.Spare\n' > ../$NAME.roots
+  graph ../$NAME.graph.json T.Top:G G:T.Edit T.Edit:T.Base,T.Spare T.Base: T.Spare:
+  LEAN_BACKTRACE=1 test_status 0 usage-imports verify --manifest manifest.json --report report.json --out verify.json \
+    --roots ../$NAME.roots --roots-graph ../$NAME.graph.json
+  test_cmd $FIX vexpect verify.json verified 'T.Edit remove=verified'
+  test_cmd cat ../$NAME.genenv
+  test_cmd test "$(sort -u ../$NAME.genenv)" = '0 set'
+  test_cmd test "$(wc -l < ../$NAME.genenv)" -ge 3
+  ;;
+
+# Case 138 (finding 2): the scope's traces are builds in the environment `verify` forces. The target `notes` fetches
+# T.Edit's `.olean` when LEAN_BACKTRACE is 0 and T.Base's otherwise. Under a caller with LEAN_BACKTRACE=1 and with 0,
+# `--scope T` traces `notes` to T.Edit alike, so T.Edit, on which `notes` (outside the scope) depends, is `unverified`
+# in both, and the two records' traces agree. In a clean checkout the traces are cached by the toolchain too, and a
+# cache of the earlier version (whose traces ran in the caller's environment) is not read
+scope-env)
+  base
+  cat > lakefile.lean <<'EOF'
+import Lake
+open System Lake DSL
+package p
+lean_lib T where
+  globs := #[.submodules `T]
+target notes pkg : Unit := do
+  let full := (← IO.getEnv "LEAN_BACKTRACE") == some "0"
+  let name := if full then `T.Edit else `T.Base
+  let some m ← findModule? name | error s!"no module {name}"
+  (← m.olean.fetch).mapM fun _ => do
+    IO.FS.createDirAll pkg.buildDir
+    IO.FS.writeFile (pkg.buildDir / "notes.out") (if full then "full" else "quiet")
+EOF
+  prepare T -- T.Base T.Edit T.Spare
+  printf '.lake\n' > .gitignore
+  init_git
+  C=.lake/usage-imports/fetch-trace/$(git rev-parse HEAD)-$(sha256sum lakefile.lean | cut -c1-16).v2.json
+  mkdir -p "$(dirname "$C")"
+  printf '{"version": 2, "traces": {"@p/notes": {"modules": [["T", "Base"]]}}}\n' > "$C"
+  for b in 1 0; do
+    LEAN_BACKTRACE=$b test_status 1 usage-imports verify --manifest manifest.json --report report.json \
+      --out ../$NAME.$b.json --scope T
+    test_cmd $FIX vexpect ../$NAME.$b.json unverified 'T.Edit remove=unverified'
+  done
+  "$PY" - ../$NAME.1.json ../$NAME.0.json <<'EOF' || exit 1
+import json, sys
+a, b = (json.load(open(p))['scope']['traces'] for p in sys.argv[1:3])
+key = lambda ts: [(t['spec'], t['modules'], t['error']) for t in ts]
+print('TRACES', a, b)
+assert key(a) == key(b), (a, b)
+n = [t for t in a if t['spec'] == '@p/notes']
+assert n and n[0]['error'] is None and not n[0]['cached'], a
+assert [t for t in b if t['spec'] == '@p/notes'][0]['cached'], b
+EOF
+  ;;
+
+# Case 139: T.Rand, which imports T.Base alone (outside T.Edit's cone), defines a random number. Its outputs differ
+# between the baseline's two builds, every module being compiled in every build: a module whose outputs are not a
+# function of its sources may depend on any edit through reads that no trace records, so T.Edit's proposal is
+# `invalid` too, no round is built, and `apply` refuses the record
+determinism-outside)
+  base
+  cat > T/Rand.lean <<'EOF'
+import Lean
+import T.Base
+open Lean Elab Command in
+run_cmd do
+  let n ← IO.rand 0 1000000
+  elabCommand (← `(def observed : Nat := $(quote n)))
+EOF
+  toml
+  prepare T -- T.Base T.Edit T.Rand T.Spare
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid'
+  rowReason verify.json T.Edit 'the outputs of T.Rand differ between two builds of the same sources'
+  rexpect verify.json 'errors.0=null' 'rounds.0=null' 'determinism.differ.0.when=baseline' \
+    'determinism.differ.0.name.1=Rand'
+  applyRefused verify.json 'records that T.Rand differs between two builds of the same sources'
+  ;;
+
+# Case 140 (SpeedLead's review of 2f12418a916a, the sampling probe): V.W, outside T.Edit's import cone, links T's
+# shared library (through T.Y) and reads T/Edit.lean as it compiles; its value is A, but B in its second compile and C
+# from its sixth on once T.Edit's patch is written. The baseline's two builds differ in V.W (A, B), so every proposal
+# is `invalid`, T.Edit's too, and `apply` refuses the record: a fresh build after it would have given C
+sampling-noise)
+  soLibs
+  printf 'def q : Nat := 5\n' > V/Q.lean
+  cat > V/W.lean <<EOF
+import Lean
+import T.Y
+import V.Q
+open Lean Elab Command in
+run_cmd do
+  let f : System.FilePath := "$PWD/../$NAME.count"
+  let mut n := 0
+  if (← IO.getEnv "LAKE_USAGE_CUTOFF") == some "false" then
+    if ← f.pathExists then
+      n := (← IO.FS.readFile f).trimAscii.copy.toNat!
+    n := n + 1
+    IO.FS.writeFile f (toString n)
+  let s ← IO.FS.readFile "T/Edit.lean"
+  let edit := !(s.splitOn "\n").contains "import T.Spare"
+  let v := if n == 2 then "B" else if n ≥ 6 && edit then "C" else "A"
+  elabCommand (← \`(def \$(mkIdent \`wVal) : String := \$(quote v)))
+EOF
+  test_run build T V
+  MODS="T T.Base T.Edit T.Spare T.Y V.Q V.W"
+  test_cmd $FIX chunk chunk.json $MODS
+  test_cmd $FIX manifest manifest.json T.Edit,V.W $MODS
+  test_status 0 usage-imports project --manifest chunk.json --out readsets.json
+  $LAKE usage-imports analyze --manifest manifest.json --readsets readsets.json --out report.json --report-only || true
+  "$PY" - <<'EOF'
+import json
+r = json.load(open('report.json'))
+for x in r['modules']:
+    x['remove'] = {('T', 'Edit'): [['T', 'Spare']], ('V', 'W'): [['V', 'Q']]}.get(tuple(x['name']), [])
+    x['replace'] = None
+r['status'] = 'findings'
+json.dump(r, open('report.json', 'w'), indent=1)
+EOF
+  rm -f ../$NAME.count
+  test_status 2 usage-imports verify --manifest manifest.json --report report.json --out verify.json T V
+  test_cmd $FIX vexpect verify.json invalid 'T.Edit remove=invalid' 'V.W remove=invalid'
+  rowReason verify.json T.Edit 'the outputs of V.W differ between two builds of the same sources'
+  rexpect verify.json 'errors.0=null' 'determinism.differ.0.when=baseline' 'determinism.differ.0.name.1=W'
+  applyRefused verify.json 'records that V.W differs between two builds of the same sources'
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
+  ;;
+
+# Case 141, the sampling probe with V.W deterministic: V.W imports V.Q alone (outside T.Edit's import cone, and linked
+# to no library of T) and reads T/Edit.lean as it compiles; its value is C once T.Edit's patch is written, else A.
+# Lake's trace of V.W does not hold that read, so only a build that compiles every module of the build compiles V.W
+# again in round 1: its `.olean` differs from the baseline's, names no candidate, and T.Edit, a group of one, is
+# dropped. Each build compiles all five modules, and the record says so
+sampling-reader)
+  base
+  mkdir -p V
+  printf 'name = "p"\ndefaultTargets = ["T", "V"]\n[[lean_lib]]\nname = "T"\nglobs = ["T.+"]\n' > lakefile.toml
+  printf '[[lean_lib]]\nname = "V"\nglobs = ["V.+"]\n' >> lakefile.toml
+  printf 'def q : Nat := 5\n' > V/Q.lean
+  cat > V/W.lean <<'EOF'
+import Lean
+import V.Q
+open Lean Elab Command in
+run_cmd do
+  let s ← IO.FS.readFile "T/Edit.lean"
+  let v := if (s.splitOn "\n").contains "import T.Spare" then "A" else "C"
+  elabCommand (← `(def $(mkIdent `wVal) : String := $(quote v)))
+EOF
+  prepare T V -- T.Base T.Edit T.Spare V.Q V.W
+  test_status 1 usage-imports verify --manifest manifest.json --report report.json --out verify.json T V
+  test_cmd $FIX vexpect verify.json dropped 'T.Edit remove=dropped'
+  rowReason verify.json T.Edit 'round 1' 'the outputs of V.W differ'
+  rexpect verify.json 'errors.0=null' 'determinism.differ.0=null' 'rounds.0.differ.0.name.1=W' \
+    'baseline.compiled.0#5' 'baseline.compiled.1#5' 'rounds.0.compiled.0#5' 'rounds.0.compiled.1#5'
+  test_status 0 usage-imports apply --verification verify.json
+  test_cmd grep -Fx 'import T.Spare' T/Edit.lean
   ;;
 
 *)

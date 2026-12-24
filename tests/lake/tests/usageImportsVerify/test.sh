@@ -28,6 +28,7 @@ ALL="$ALL round-repeat-verified apply-guard restored-log-cap round-repeat-queued
 ALL="$ALL log-outside log-inside olean-outside so-log so-src so-warn so-noise seen-olean"
 ALL="$ALL panic-outside rv7-noise-edit rv7-noise-edit2 rv7-coincide rv7-step-olean rv7-orig-coincide"
 ALL="$ALL apply-ops restored-log-step"
+ALL="$ALL apply-new-file gen-env scope-env determinism-outside sampling-noise sampling-reader"
 CASES=${CASES:-$ALL}
 failed=""
 for c in $CASES; do
