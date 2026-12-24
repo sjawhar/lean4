@@ -22,6 +22,8 @@ source ../common.sh
 #              changed
 #   llvm       the files of a `lean-llvm` archive at the release paths: two archives with other bytes give two compiler
 #              digests, one archive in two copies of the toolchain gives one
+#   corerecord a copy of the toolchain keeps from the store; a copy whose core `.qcontrib` was edited with its manifest
+#              line (the manifest replaced by a rename) is admitted but has another identity, and keeps nothing
 fails=0
 fail() { echo "FAILURE: $*"; fails=$((fails + 1)); }
 mkdir -p work
@@ -160,6 +162,50 @@ else
   if "$TV/bin/lean" --verify-toolchain > "$WORK/verify-bad.log" 2>&1; then
     fail "verify: verification passed after a core .qcontrib changed"
   else echo "EXPECT ok: verify: refused: $(head -n 2 "$WORK/verify-bad.log")"; fi
+fi
+
+echo "# ROW corerecord"
+# A copy of the toolchain keeps from the store the toolchain filled (it is verified again and has the same identity);
+# a copy whose core contribution record was edited, its manifest line edited with it and the manifest replaced by a
+# rename, is admitted (verification checks the files against that manifest) but has another compile identity
+# (`coreContribDigest`), so nothing keeps. The edit changes the exact digest of one constant of `Init.Data.Float`, which
+# T.K does not ask about, so that without the identity field the decision's answers would hold and it would keep.
+TP=$WORK/tc-pristine TF=$WORK/tc-forged REC=lib/lean/Init/Data/Float.qcontrib
+copy_toolchain "$TP" || fail "corerecord: the pristine copy does not verify: $(cat "$WORK/verify-tc-pristine.log")"
+copy_toolchain "$TF" || fail "corerecord: the copy to forge does not verify: $(cat "$WORK/verify-tc-forged.log")"
+pkg "$WORK/cr"
+build "$LEAN_ROOT" "$WORK/cr" "$WORK/cr-cache" cr0 || fail "corerecord: the first build failed"
+rm -rf "$WORK/cr/.lake/build"
+build "$TP" "$WORK/cr" "$WORK/cr-cache" cr1 || fail "corerecord: the pristine copy's build failed"
+if grep -q 'toolchain-unverified' "$WORK/cr1.log"; then fail "corerecord: UNKNOWN: the pristine copy was not admitted"; fi
+expect cr1 T.K keep
+if [ ! -f "$TF/$REC" ]; then fail "corerecord: UNKNOWN: no core record $REC"
+else
+  lean --run forge.lean "$TF/$REC" || fail "corerecord: the forge failed"
+  python3 - "$TF" "$REC" <<'EOF' || fail "corerecord: the manifest edit failed"
+import hashlib, os, sys
+root, rel = sys.argv[1], sys.argv[2]
+man = os.path.join(root, "lib/lean/compiler-digest.manifest")
+sha = hashlib.sha256(open(os.path.join(root, rel), "rb").read()).hexdigest()
+lines = open(man).read().split("\n")
+n = 0
+for i, l in enumerate(lines):
+    f = l.split("\t")
+    if len(f) == 3 and f[2] == rel:
+        lines[i] = "\t".join([f[0], sha, f[2]])
+        n += 1
+assert n == 1, f"{n} manifest lines name {rel}"
+tmp = man + ".forge"
+open(tmp, "w").write("\n".join(lines))
+os.replace(tmp, man)
+print(f"manifest: {rel} now {sha[:16]}")
+EOF
+  rm -rf "$WORK/cr/.lake/build"
+  build "$TF" "$WORK/cr" "$WORK/cr-cache" cr2 || fail "corerecord: the forged copy's build failed"
+  if grep -q 'toolchain-unverified' "$WORK/cr2.log"; then
+    fail "corerecord: UNKNOWN: the forged copy was not admitted, so the row shows nothing of the identity"
+  fi
+  expect cr2 T.K compile no-entry
 fi
 
 echo "# ROW llvm"

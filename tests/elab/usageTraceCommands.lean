@@ -106,7 +106,8 @@ def ofInterest (q : Question) : Bool :=
     C.pub (a public signature's lookup) through publicConst: {through `C.pub .publicConst}"
   -- R4 over the commands before the one asking: a command that looks up `fwd.eq_1` before a later command realizes it
   -- gets no local answer for it (the final environment holds it; the command's start did not)
-  IO.FS.writeFile (dir / "E.lean") "def fwd (n : Nat) : Nat := n + 1
+  IO.FS.writeFile (dir / "E.lean") "import Lean.Elab.Command
+def fwd (n : Nat) : Nat := n + 1
 run_cmd do Lean.logInfo m!\"{(← Lean.getEnv).contains ``fwd.eq_1}\"
 #check fwd.eq_1
 "

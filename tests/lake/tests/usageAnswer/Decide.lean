@@ -29,7 +29,8 @@ def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : Com
   isModule := false, isPrelude := true, precompile := false, imports
   setup := {name := `M, importArts := artsOf dir}
   leanPath := #[], leanFlags := #[], env := #[], plugins := #[], dynlibs := #[]
-  compilerDigest := sha256Bytes "compiler".toUTF8, toolchainGithash := "g", toolchainDigest := "", release := ""
+  compilerDigest := sha256Bytes "compiler".toUTF8, coreContribDigest := sha256Bytes "core".toUTF8
+  toolchainGithash := "g", toolchainDigest := "", release := ""
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
   contribDigests := ({} : NameMap Sha256).insert `A contribSha }
 

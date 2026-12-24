@@ -244,7 +244,11 @@ COMPILE.json describes one candidate compile as the module's `lean` run gets it:
 - the environment variables the compile receives;
 - the plugins, each with the initializer symbol `lean` gets for it (`Plugin.initFn?`, `null` when `loadPlugin` derives
   it from the file name), and the loaded shared libraries, by digest, in load order;
-- the toolchain: `compilerDigest`, `toolchain_githash`, `toolchain_digest`, the release line;
+- the toolchain: `compilerDigest`, `core_contrib_digest`, `toolchain_githash`, `toolchain_digest`, the release line;
+  `core_contrib_digest` is the SHA-256 of the lines `<path>\t<exact SHA-256>\n` of every core module's `.qcontrib`
+  (`Init`, `Std`, `Lean` and the modules under them) that the admitted toolchain's manifest lists, in its order
+  (`Lake.Usage.coreContribDigest`): the build writes those records after it computes `compilerDigest`, which therefore
+  does not hold them;
 - `runtimeDigest`, from `lean --runtime-digest` run in the runtime that runs the compile (Lake: the local machine; Buck:
   an action in the compile worker image, keyed by that image's digest);
 - `contrib_digests`: the SHA-256 of each closure module's `.qcontrib` as its producer recorded it (Lake: the entry of a
@@ -255,7 +259,8 @@ Lake writes it from its build; Buck writes it from `rules/lean/library.bzl` `_mo
 OneGraph record (C6).
 
 The compile identity is the SHA-256 of canonical JSON (keys sorted, no whitespace) of: `v` 1; the module name
-components; the source digest; the source name; `compilerDigest`; `runtimeDigest`; `is_module`; `prelude`; the imports
+components; the source digest; the source name; `compilerDigest`; `coreContribDigest`; `runtimeDigest`; `is_module`;
+`prelude`; the imports
 verbatim (order, repeats and the implicit `Init` pair kept); the options; the setup's `package`, which prefixes the
 native symbols of the module's C output; the digests of plugins and loaded shared libraries in load order, each plugin
 with its effective initializer symbol (`Lean.pluginInitFnName`: one library can export two initializers with different

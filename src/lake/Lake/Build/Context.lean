@@ -172,6 +172,8 @@ public structure UsageToolchain where
   /-- The toolchain directory (the sysroot of the `lean` that compiles). -/
   root : FilePath
   compilerDigest : Sha256
+  /-- The core modules' contribution records as the toolchain's manifest lists them (`Lake.Usage.coreContribDigest`). -/
+  coreContribDigest : Sha256
   githash : String
   /-- `lean --runtime-digest` in this machine's runtime; `none` if it could not match a mapping. -/
   runtimeDigest : Option Sha256

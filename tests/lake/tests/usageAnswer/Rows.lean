@@ -121,7 +121,8 @@ def specOf (dir : FilePath) (r : Row) (arts : NameMap ImportArtifacts) (digests 
   isModule := r.rootIsModule, isPrelude := true, precompile := false, imports := r.imports
   setup := {name := r.root, isModule := r.rootIsModule, importArts := arts}
   leanPath := #[], leanFlags := #[], env := #[], plugins := #[], dynlibs := #[]
-  compilerDigest := sha256Bytes "compiler".toUTF8, toolchainGithash := "g", toolchainDigest := "", release := ""
+  compilerDigest := sha256Bytes "compiler".toUTF8, coreContribDigest := sha256Bytes "core".toUTF8
+  toolchainGithash := "g", toolchainDigest := "", release := ""
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
   contribDigests := digests }
 

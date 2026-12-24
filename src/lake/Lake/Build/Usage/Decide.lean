@@ -131,6 +131,20 @@ public def Memo.toolchainExact (m : Memo) (root : FilePath) : IO (Except String 
     return .ok man.exact?
   | .error e => return .error e
 
+/-- Whether `rel`, a `/`-separated path under the toolchain root, is a core module's contribution record: the `.qcontrib`
+of `Init`, `Std` or `Lean` or of a module under them, the modules whose outputs `compilerDigest` holds. -/
+public def isCoreContribPath (rel : String) : Bool :=
+  rel.endsWith ".qcontrib" && ["Init", "Std", "Lean"].any fun r =>
+    rel == s!"lib/lean/{r}.qcontrib" || rel.startsWith s!"lib/lean/{r}/"
+
+/-- The core contribution digest of a compile identity (C3): the SHA-256 of the lines `<path>\t<exact SHA-256>\n` of
+every core module's `.qcontrib` (`isCoreContribPath`) the toolchain's manifest lists, in the manifest's order (by
+bytes). The records are written after `compilerDigest` is computed, so it does not hold them; an admitted toolchain's
+files have the manifest's bytes, so an edited core record, its manifest line edited with it, gives another identity. -/
+public def coreContribDigest (m : Toolchain.Manifest) : Sha256 :=
+  let lines := m.paths.filter isCoreContribPath |>.toList.map fun p => s!"{p}\t{(m.exact? p).getD "-"}\n"
+  sha256Bytes (String.join lines).toUTF8
+
 /-- A failure of the decision before its last step, with the reason it compiles for. -/
 public abbrev DecideM := ExceptT Reason IO
 

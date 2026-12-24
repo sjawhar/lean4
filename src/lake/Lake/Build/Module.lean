@@ -2665,8 +2665,9 @@ def compileEnv : JobM (Array (String × String)) := do
 
 /--
 The toolchain facts of the build's COMPILE.json files (`UsageContext.toolchain`), made once: the compiler digest from
-the toolchain's `lib/lean/compiler-digest`, the githash, and `lean --runtime-digest` run in the environment a compile
-gets, `none` when it matches no mapping or cannot run.
+the toolchain's `lib/lean/compiler-digest`, the core contribution digest from its manifest
+(`Lake.Usage.coreContribDigest`), the githash, and `lean --runtime-digest` run in the environment a compile gets, `none`
+when it matches no mapping or cannot run.
 -/
 def usageToolchain : JobM (Except String UsageToolchain) := do
   let ctx ← getBuildContext
@@ -2682,13 +2683,16 @@ def usageToolchain : JobM (Except String UsageToolchain) := do
         | .error e => return .error e
       let some compilerDigest := Sha256.ofHex? digest
         | return .error s!"{root / Lean.Toolchain.digestFile} holds no SHA-256"
+      let coreContribDigest ← match ← Lean.Toolchain.readManifest root with
+        | .ok m => pure (Lake.Usage.coreContribDigest m)
+        | .error e => return .error e
       let out? ← (IO.Process.output {
         cmd := lean.toString, args := #["--runtime-digest"], env := env.map (fun (n, v) => (n, some v))
         inheritEnv := false}).toBaseIO
       let runtimeDigest := match out? with
         | .ok out => if out.exitCode == 0 then Sha256.ofHex? out.stdout.trimAscii.copy else none
         | .error _ => none
-      return .ok {root, compilerDigest, githash, runtimeDigest}
+      return .ok {root, compilerDigest, coreContribDigest, githash, runtimeDigest}
     set (some t)
     return t : IO _)
 
@@ -2739,7 +2743,8 @@ def Module.compileSpec (mod : Module) (presetup : ModulePreSetup) (setup : Modul
     leanFlags := mod.compileFlags presetup sourceName
     env := env.qsort (·.1 < ·.1)
     plugins, dynlibs
-    compilerDigest := tc.compilerDigest, toolchainGithash := tc.githash, toolchainDigest := tc.compilerDigest.hex
+    compilerDigest := tc.compilerDigest, coreContribDigest := tc.coreContribDigest, toolchainGithash := tc.githash
+    toolchainDigest := tc.compilerDigest.hex
     release := Lean.versionStringCore, toolchainRoot := tc.root, runtimeDigest := tc.runtimeDigest
     platform := System.Platform.target, contribDigests
   }

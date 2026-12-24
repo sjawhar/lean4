@@ -1,8 +1,9 @@
 import Lean.Util.ModuleUsage.Trace
 /-! Body reads in the question trace: compiling `B` asks `const f value` of the imported definition `f`, whose value
-the kernel unfolds to check `f = 2 := rfl`. It asks no `value` of `g`, which the kernel compares with itself without
-unfolding it, and none of `h`, which `B` declares and whose value the kernel also unfolds (a local read, answered in the
-command's local part, never a question about an import). -/
+the kernel unfolds to check `f = 2 := rfl`, and its answer is `f`'s. It asks no `value` of `g`, which the kernel
+compares with itself without unfolding it. It asks `const h value` of `h`, which `B` declares and whose value the kernel
+also unfolds: the import answer is `absent` (no import declares `h`, R1), so an import that later declares `h` changes
+it; the value `B` read is in the asking command's local part. -/
 open Lean ModuleUsage
 
 def compile (dir : System.FilePath) (m src : String) : IO Unit := do
@@ -27,3 +28,6 @@ def compile (dir : System.FilePath) (m src : String) : IO Unit := do
     q.kind == .const && q.field == .value && q.names[0]? == some n
   if t.questions.isEmpty then throw <| IO.userError "UNKNOWN: B's trace has no question"
   IO.println s!"value asked of: {[`f, `g, `h].filter valueOf}"
+  let answerOf := fun (n : Name) => t.questions.findSome? fun (q, d) =>
+    if q.kind == .const && q.field == .value && q.names[0]? == some n then some d else none
+  IO.println s!"f's answer absent: {answerOf `f == some .absent}; h's answer absent: {answerOf `h == some .absent}"

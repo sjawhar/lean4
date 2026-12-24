@@ -1528,6 +1528,21 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest]),
   (.usageInternal, "Lake checks on-disk toolchain module data, not a compiling module's environment", [
     `Lake.readKernelProvides, `Lake.readKernelProvides.go]),
+  (.usageInternal, "the question-trace and contribution writers (src/Lean/Util/ModuleUsage/Writer.lean, \
+      ContribWriter.lean, Contrib.lean, Closure.lean): after the compile they read the imported and own data to write \
+      `.qtrace` and `.qcontrib` (the answers the compile saw, its own items, the closure's digests); the records are \
+      the recording's output, not a module's input, and runFrontend reads the table records' names only to hand them \
+      to the writer", [
+    `Lean.ModuleUsage.Contrib.ofEnvironment, `Lean.ModuleUsage.Closure.digestsIn?, `Lean.ModuleUsage.Closure.answer,
+    `Lean.ModuleUsage.Closure.initRowsIn, `Lean.ModuleUsage.Closure.entriesIn, `Lean.ModuleUsage.Closure.reads?,
+    `Lean.ModuleUsage.OwnData.ofModuleData, `Lean.ModuleUsage.OwnData.instRows, `Lean.ModuleUsage.OwnData.initRowsOwn,
+    `Lean.ModuleUsage.OwnData.specKeys, `Lean.ModuleUsage.importedModuleDigest?, `Lean.ModuleUsage.setModuleDigests,
+    `Lean.ModuleUsage.localNamespaces, `Lean.ModuleUsage.ownTableNames, `Lean.ModuleUsage.irRows,
+    `Lean.ModuleUsage.commandDeltas, `Lean.ModuleUsage.reconstructedOf, `Lean.ModuleUsage.ownInits,
+    `Lean.ModuleUsage.localPart, `Lean.ModuleUsage.traceOf, `Lean.Elab.runFrontend]),
+  (.passesExtension, "lake shake's whole-state read of indirectModUseExt through the recording getState \
+      (src/Lean/ExtraModUses.lean:61-65); its only caller is lake shake (src/lake/Lake/CLI/Shake.lean:189)", [
+    `Lean.allIndirectModUseIdxs]),
   (.importMachinery, "header import/setup builds the environment every module starts from; imported-read recording \
       is on from before the imports load, so the hooks it runs record their reads, and finalizePersistentExtensions \
       records runInitAttrs' choice of initializers as a read of the init attribute's whole state", [

@@ -137,6 +137,10 @@ public structure CompileSpec where
   /-- In load order. -/
   dynlibs : Array LoadedFile
   compilerDigest : Sha256
+  /-- The SHA-256 of the core modules' contribution records as the admitted toolchain's manifest lists them
+  (`Lake.Usage.coreContribDigest`): they are outside `compilerDigest` (the build writes them after it), and an edited
+  one gives another identity. -/
+  coreContribDigest : Sha256
   toolchainGithash : String
   toolchainDigest : String
   release : String
@@ -151,9 +155,9 @@ public structure CompileSpec where
   contribDigests : NameMap Sha256 := {}
 
 def compileKeys : Array String :=
-  #["components", "compilerDigest", "contrib_digests", "dynlibs", "env", "imports", "is_module", "lean_flags",
-    "lean_path", "module", "platform", "plugins", "precompile", "prelude", "release", "runtimeDigest", "setup",
-    "source", "source_name", "source_path", "toolchain_digest", "toolchain_githash", "toolchain_root", "v"]
+  #["components", "compilerDigest", "contrib_digests", "core_contrib_digest", "dynlibs", "env", "imports", "is_module",
+    "lean_flags", "lean_path", "module", "platform", "plugins", "precompile", "prelude", "release", "runtimeDigest",
+    "setup", "source", "source_name", "source_path", "toolchain_digest", "toolchain_githash", "toolchain_root", "v"]
 
 def nameComponents (n : Name) : Except String (Array String) :=
   n.components.toArray.mapM fun
@@ -188,7 +192,8 @@ public def CompileSpec.toJson (c : CompileSpec) : Except String Json := do
     ("precompile", Lean.toJson c.precompile), ("imports", Lean.toJson c.imports),
     ("setup", Lean.toJson c.setup), ("lean_path", Lean.toJson c.leanPath), ("lean_flags", Lean.toJson c.leanFlags),
     ("env", envJson c.env), ("plugins", Lean.toJson c.plugins), ("dynlibs", Lean.toJson c.dynlibs),
-    ("compilerDigest", Lean.toJson c.compilerDigest), ("toolchain_githash", Lean.toJson c.toolchainGithash),
+    ("compilerDigest", Lean.toJson c.compilerDigest), ("core_contrib_digest", Lean.toJson c.coreContribDigest),
+    ("toolchain_githash", Lean.toJson c.toolchainGithash),
     ("toolchain_digest", Lean.toJson c.toolchainDigest), ("release", Lean.toJson c.release),
     ("toolchain_root", Lean.toJson c.toolchainRoot), ("runtimeDigest", optJson c.runtimeDigest),
     ("platform", Lean.toJson c.platform), ("contrib_digests", digests)]
@@ -222,6 +227,7 @@ public def CompileSpec.fromJson? (j : Json) : Except String CompileSpec := do
     plugins := ← j.getObjValAs? (Array PluginFile) "plugins"
     dynlibs := ← j.getObjValAs? (Array LoadedFile) "dynlibs"
     compilerDigest := ← j.getObjValAs? Sha256 "compilerDigest"
+    coreContribDigest := ← j.getObjValAs? Sha256 "core_contrib_digest"
     toolchainGithash := ← j.getObjValAs? String "toolchain_githash"
     toolchainDigest := ← j.getObjValAs? String "toolchain_digest"
     release := ← j.getObjValAs? String "release"
@@ -320,6 +326,7 @@ public def identityJson (c : CompileSpec) : Json :=
     ("source", Lean.toJson c.source),
     ("source_name", Lean.toJson c.sourceName),
     ("compilerDigest", Lean.toJson c.compilerDigest),
+    ("coreContribDigest", Lean.toJson c.coreContribDigest),
     ("runtimeDigest", optJson c.runtimeDigest),
     ("is_module", Lean.toJson c.isModule),
     ("prelude", Lean.toJson c.isPrelude),
