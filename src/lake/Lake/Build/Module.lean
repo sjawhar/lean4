@@ -1991,7 +1991,10 @@ def Module.remoteOutputFiles (mod : Module) : List (String × String × FilePath
   (remoteLibPath mod "ir", "ir", mod.irFile),
   (remoteIrPath mod "c", "c", mod.cFile),
   (remoteIrPath mod "bc", "bc", mod.bcFile),
-  (serviceReadsName, "reads", mod.serviceReadsFile)]
+  (serviceReadsName, "reads", mod.serviceReadsFile),
+  (remoteLibPath mod "qtrace", "qtrace", mod.qtraceFile),
+  (remoteLibPath mod "qcontrib", "qcontrib", mod.qcontribFile),
+  (remoteLibPath mod "qtimes", "qtimes", mod.qtimesFile)]
 
 /--
 The read record of the module's compile on the build service (`Module.serviceReadsFile`, as the service returned it), in
@@ -2891,16 +2894,17 @@ public def Module.recompileInto (mod : Module) (dir : FilePath) :
       if (← fresh.pathExists) || (← file.pathExists) then return some (part, fresh, file) else return none
 
 /--
-The entry of a fresh compile of `spec` whose outputs, records and log are the files `files` (each with its part of
-`Lake.Usage.outputParts`, `log` a file of the log's JSON), its trace and contribution record at `qtrace` and
-`qcontrib`: each blob goes into the store's `cas/` now, and the entry to the build's list (`UsageContext.entries`),
-which the build writes at its end, after it admits the toolchain again. First the self-check (`Lake.Usage.SelfCheck`):
-a compile whose recorded answers the closure's records do not give writes no entry, and its record (rule
-`selfCheckMiss`) goes to `LAKE_USAGE_DECISIONS`. `checks` are the checks of the files the compile read that its
-identity does not hold (`ReadVerdict.checks`), stored rooted (`Lake.Usage.Store.readRoots`) so that they hold on a
-machine with the same files at another place; an entry with none stores no `reads` blob.
+The entry of a fresh compile of `spec` whose outputs are the files `files` (each with its part of
+`Lake.Usage.outputParts`), whose messages are `log` (those of level info and above, which a keep replays), and whose
+trace and contribution record are at `qtrace` and `qcontrib`: each blob goes into the store's `cas/` now, and the entry
+to the build's list (`UsageContext.entries`), which the build writes at its end, after it admits the toolchain again.
+First the self-check (`Lake.Usage.SelfCheck`): a compile whose recorded answers the closure's records do not give
+writes no entry, and its record (rule `selfCheckMiss`) goes to `LAKE_USAGE_DECISIONS`. `checks` are the checks of the
+files the compile read that its identity does not hold (`ReadVerdict.checks`), stored rooted
+(`Lake.Usage.Store.readRoots`) so that they hold on a machine with the same files at another place; an entry with none
+stores no `reads` blob.
 -/
-def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : Array (String × FilePath))
+def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : Array (String × FilePath)) (log : Log)
     (qtrace qcontrib : FilePath) (qtimes? : Option FilePath) (checks : Array ReadCheck) : JobM Unit := do
   let ctx ← getBuildContext
   let store := ctx.usage.store
@@ -2922,6 +2926,8 @@ def Module.recordEntry (mod : Module) (spec : Lake.Usage.CompileSpec) (files : A
       return
   let some tc := (← (ctx.usage.toolchain.atomically get : BaseIO _)).bind (·.toOption) | return
   let outputs ← Lake.Usage.outputParts.mapM fun part => do
+    if part == "log" then
+      return (part, some (← store.putBytes (toJson (log.filter (·.level ≥ .info))).compress.toUTF8))
     match files.find? (·.1 == part) with
     | some (_, file) => return (part, some (← store.putFile file))
     | none => return (part, none)
@@ -3154,12 +3160,10 @@ def Module.buildLean
       let contribSha? ← if records then some <$> sha256File (staged mod.qcontribFile) else pure none
       if let some spec := spec? then
         if records && keyed then
-          let logFile := stage / "log.json"
-          IO.FS.writeFile logFile (toJson ((← getLog).takeFrom logPos |>.filter (·.level ≥ .info))).compress
           let files := (outputs.filter (Lake.Usage.outputParts.contains ·.2.1)).map fun (file, ext, _) =>
             (ext, staged file)
           let qtimes? := if ← (staged mod.qtimesFile).pathExists then some (staged mod.qtimesFile) else none
-          mod.recordEntry spec (files.push ("log", logFile)) (staged mod.qtraceFile) (staged mod.qcontribFile)
+          mod.recordEntry spec files ((← getLog).takeFrom logPos) (staged mod.qtraceFile) (staged mod.qcontribFile)
             qtimes? verdict.checks
       -- Test hook, which only waits: with `LAKE_TEST_HOLD_PUBLISH`, a module whose `<dir>/<module>.hold` exists is held
       -- after its outputs are hashed and before they are published (Lake writes the staged `.olean`'s path to
@@ -3452,6 +3456,14 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   -- request hands (`--reads-handed`, the setup's `importArts`): the action's input digests hold their bytes, and Lake
   -- keys such a load by its name (`ModuleReads.classify`)
   argv := argv ++ #["--setup", "setup.json", "--json", s!"--reads={serviceReadsName}", "--reads-handed"]
+  -- Its question records too, as a local compile's (`Module.buildLean`), bound to the identity of the compile this
+  -- machine would run (`Module.usageSpec`): the service's setup differs from it in paths only, which the identity leaves
+  -- out; a compile whose COMPILE.json the build cannot make writes none
+  let spec? := (← mod.usageSpec presetup setup).toOption
+  let qRels := #["qtrace", "qcontrib", "qtimes"].map (remoteLibPath mod)
+  if let some spec := spec? then
+    argv := argv ++ #[s!"--qtrace={qRels[0]!}", s!"--qcontrib={qRels[1]!}", s!"--qtimes={qRels[2]!}",
+      s!"--qtrace-identity={(Lake.Usage.compileIdentity spec).hex}"]
   let mut outs := #[oleanRel, ileanRel]
   if presetup.isModule then
     outs := outs ++ #[remoteLibPath mod "olean.server", remoteLibPath mod "olean.private"]
@@ -3462,6 +3474,8 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
   if hasLLVM then
     outs := outs.push bcRel
   outs := outs.push serviceReadsName
+  if spec?.isSome then
+    outs := outs ++ qRels
   outs := outs.qsort (fun a b => compare a b == .lt)
   -- The files of the library's `needs` under the package's directory that compile-time code may read, exactly as the
   -- key took them (`ModulePreSetup.neededFiles`: one absent then is not staged), at their paths relative to that
@@ -3494,11 +3508,19 @@ partial def Module.remoteRunRequest (mod : Module) (presetup : ModulePreSetup) (
       plain := plain && mod.remoteOutputFiles.toArray.all fun (rel, _, _) => inputRootNameKind rel == .plain
     }
   let files := #[Json.mkObj [("rel", "setup.json"), ("contents", setupJson)]]
+  -- As a local compile's (`compileEnv`): on Linux the toolchain's library directory first on `LD_LIBRARY_PATH`, where
+  -- the dynamic loader finds Lake's shared library for a plugin linked against it
+  let leanEnv := (← getLakeEnv).leanEnv
+  let leanEnv := if !Platform.isLinux then leanEnv else
+    let lib := s!"{head.sysroot}/lib/lean"
+    if leanEnv.any (·.1 == "LD_LIBRARY_PATH") then
+      leanEnv.map fun (n, v) => if n == "LD_LIBRARY_PATH" then (n, s!"{lib}:{v}") else (n, v)
+    else leanEnv.push ("LD_LIBRARY_PATH", lib)
   let fields : List (String × Json) := [
     ("argv", (toJson argv : Json)),
     -- The environment of a local compile (`compileLeanModule`): `LEAN_PATH` and the variables of `LAKE_LEAN_ENV`
     ("env", Json.mkObj <| ("LEAN_PATH", toJson head.leanPath) ::
-      ((← getLakeEnv).leanEnv.toList.map fun (n, v) => (n, toJson v)) ++
+      (leanEnv.toList.map fun (n, v) => (n, toJson v)) ++
       -- The test hooks that hold a compile, the usage recorders' test-only switches and the runtime's variables
       -- (`Module.buildLean`), as for a local compile
       ((← IO.getEnv "LAKE_TEST_HOLD_AFTER").toList.map fun v => ("LEAN_TEST_HOLD_AFTER", toJson v)) ++
@@ -3601,6 +3623,17 @@ def Module.buildRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   let presetup := presetup.withReads reads (← reads.trace? (← usageReadRoots))
   let record := RemoteExec.Record.ofOutputs result.action (found.map fun (ext, d, _, x) => (ext, d, x))
   let (arts, depTrace) ← mod.finishRemoteArtifacts presetup s
+  -- Its question records, as a local compile's (`Module.buildLean`): an importer's decision takes the contribution
+  -- record only with the SHA-256 recorded here, and a compile whose key covers its reads gets a store entry
+  let contribSha? ← if ← mod.qcontribFile.pathExists then some <$> sha256File mod.qcontribFile else pure none
+  if reads.known && contribSha?.isSome && (← mod.qtraceFile.pathExists) then
+    if let .ok spec ← mod.usageSpec presetup (← setup?.getDM (mkModuleSetup mod presetup)) then
+      let files ← Lake.Usage.outputParts.filterMapM fun part => do
+        let some file := mod.outputPartFile? part | return none
+        return if ← file.pathExists then some (part, file) else none
+      let qtimes? := if ← mod.qtimesFile.pathExists then some mod.qtimesFile else none
+      mod.recordEntry spec files ((← getLog).takeFrom pos) mod.qtraceFile mod.qcontribFile qtimes? reads.checks
+  let arts := {arts with contribSha256? := contribSha?.map (·.hex)}
   return {arts := arts.cacheIfKnown reads, record, outcome := run, depTrace}
 
 /--
@@ -3680,6 +3713,12 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
           line.outcome.set (.ofRecord "local-cache" savedTrace.remote?)
           return some (arts.withObjs objs)
     if let some arts ← restore then return some arts
+  -- The decision runs before the request (`Module.decideModule`): a kept module sends none
+  unless (← getNoBuild) do
+    if let .kept arts ← mod.decideModule presetup depTrace then
+      line.outcome.set (.ofRecord "kept" none)
+      recordRemoteKept
+      return some arts
   -- `buildAction` fails before any request under `--no-build`.
   if (← getNoBuild) then
     line.outcome.set (.error "no-build")
@@ -4385,7 +4424,7 @@ where
           -- then fetches again. `withLock` releases the input lock before the wait: the run after it takes the lock
           -- again. A keep writes no Lake cache mapping: only a compile's outputs are found by input hash.
           withLock fun _ ltar? => do
-            let spec? ← match ← decideLocal presetup depTrace with
+            let spec? ← match ← decideLocal presetup depTrace line? with
               | .kept arts => return .done {arts with ltar? := arts.ltar? <|> ltar?}
               | .compile spec? => pure spec?
             match ← claimInput mod.pkg depTrace.hash sawDone with
@@ -4452,16 +4491,19 @@ where
                 ModuleLine.noteReplay line? savedTrace.remote?
                 let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
                 return {arts.withObjs objs with ltar? := arts.ltar? <|> ltar?}
-            decideOrBuildLocal presetup depTrace
+            decideOrBuildLocal presetup depTrace line?
         else
-          decideOrBuildLocal presetup depTrace
+          decideOrBuildLocal presetup depTrace line?
   /-
   The decision of a stale module (`Module.decideModule`), unless the build writes nothing (`--no-build`), where a keep,
-  which writes the outputs, needs a build too.
+  which writes the outputs, needs a build too. In service mode a keep is the line's result (`ModuleLine.noteKept`).
   -/
-  decideLocal (presetup : ModulePreSetup) (depTrace : BuildTrace) : JobM DecideOutcome := do
+  decideLocal (presetup : ModulePreSetup) (depTrace : BuildTrace) (line? : Option ModuleLine) :
+      JobM DecideOutcome := do
     if (← getNoBuild) then return .compile none
-    mod.decideModule presetup depTrace
+    let outcome ← mod.decideModule presetup depTrace
+    if outcome matches .kept _ then ModuleLine.noteKept line? none
+    return outcome
   /-
   Compiles a module on this machine (`Module.buildLean`) with the COMPILE.json `spec?` of the decision, with
   `cacheWith?` saving the outputs to the cache.
@@ -4473,8 +4515,9 @@ where
     | some useLocalFile => mod.cacheCompiledArtifacts presetup useLocalFile
     | none => return arts
   /- A stale module outside the artifact cache: kept by the decision, or compiled. -/
-  decideOrBuildLocal (presetup : ModulePreSetup) (depTrace : BuildTrace) : JobM ModuleOutputArtifacts := do
-    match ← decideLocal presetup depTrace with
+  decideOrBuildLocal (presetup : ModulePreSetup) (depTrace : BuildTrace) (line? : Option ModuleLine) :
+      JobM ModuleOutputArtifacts := do
+    match ← decideLocal presetup depTrace line? with
     | .kept arts => return arts
     | .compile spec? => buildLocal presetup none spec?
   -- Unpacks the module's own `.ltar` (stamped with `inputHash`) into the build directory and

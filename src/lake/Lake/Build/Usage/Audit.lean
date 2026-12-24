@@ -67,9 +67,8 @@ public def auditSample (n seed : Nat) (dir : FilePath) : FetchM (Job AuditResult
   let mut mods : Array Module := #[]
   for pkg in (← getWorkspace).packages do
     for lib in pkg.leanLibs do
-      mods := mods ++ (← (← lib.modules.fetch).await)
-  let mods := mods.foldl (init := (#[] : Array Module)) fun acc m =>
-    if acc.any (·.name == m.name) then acc else acc.push m
+      for m in (← (← lib.modules.fetch).await) do
+        unless mods.any (·.name == m.name) do mods := mods.push m
   let kept ← keptModules mods
   let sample := sampleOf kept n seed
   let jobs ← sample.mapM fun mod => do
