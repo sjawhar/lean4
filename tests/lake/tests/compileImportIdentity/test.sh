@@ -10,11 +10,11 @@
 #           before `lean` starts): the compile read bytes its key does not hold, so it gets no key, and the build says
 #           why, naming `D.olean`. `T.Slow` holds only against the new `D`, so with `D` back as it was, the next build of
 #           `a` compiles `T.Slow` again and fails as a build from scratch does (else GAP: a stale success).
-# Each case runs with the usage cutoff off (`plain`) and on (`cutoff`), and on with the artifact cache on and its
-# artifacts restored into the build directory (`cache`, a Lake cache of the mode's own; restored, so that the `.olean`
-# the compile opens is the build directory's, where the holds wait): a compile with no key publishes nothing, so in
-# `before` the next build cannot restore `T.Slow` from the cache under the key of the `D` it did not read (else GAP: a
-# stale success from the cache).
+# Each case runs with the artifact cache off (`build`, a usage store of each workspace's own) and on with its artifacts
+# restored into the build directory (`cache`, a Lake cache of the mode's own; restored, so that the `.olean` the compile
+# opens is the build directory's, where the holds wait): a compile with no key publishes nothing, so in `before` the
+# next build cannot restore `T.Slow` from the cache, or keep it from the store, under the key of the `D` it did not
+# read (else GAP: a stale success from the cache).
 # The control: a writer that leaves the header's loads of the handed import artifacts out of a local record
 # (`LEAN_READ_RECORD_PLANT=handed-local`) loses the before case.
 source ../common.sh
@@ -102,8 +102,7 @@ case_before() {
   results+=("before-$mode: $st")
 }
 
-for mode in plain cutoff cache; do
-  if [ $mode = plain ]; then export LAKE_USAGE_CUTOFF=0; else export LAKE_USAGE_CUTOFF=1; fi
+for mode in build cache; do
   if [ $mode = cache ]; then
     export LAKE_CACHE_DIR="$PWD/work/cache" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   else
@@ -125,7 +124,7 @@ done
 results=()
 # with the artifact cache off, as the case ran before the cache mode (the mode loop ends with it on)
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false
-export LAKE_LEAN_ENV=LEAN_READ_RECORD_PLANT LEAN_READ_RECORD_PLANT=handed-local LAKE_USAGE_CUTOFF=0
+export LAKE_LEAN_ENV=LEAN_READ_RECORD_PLANT LEAN_READ_RECORD_PLANT=handed-local
 case_before handed-local
 unset LAKE_LEAN_ENV LEAN_READ_RECORD_PLANT
 echo "CONTROL: ${results[0]}"

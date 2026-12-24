@@ -8,17 +8,17 @@
 # mode and modification time; its size is unchanged (Lake's artifacts are read-only, so the writer makes the file
 # writable first). Cases:
 #   ownstamped    a put-back of `T.B`'s `.olean` between builds of a stamped tree (an unchanged build after the cold
-#                 one): the next build must compile `T.B`, not replay it, and leave `B.olean` with the bytes it built
-#                 (else GAP)
+#                 one): the next build must not replay `T.B` on its trusted hash but compile it, or keep it from the
+#                 usage store (which restores the entry's bytes), and leave `B.olean` with the bytes it built (else GAP)
 #   ownfresh      the same, right after the build that compiled `T.B` (no stamp yet)
 #   semanticidle  IdentityRedTeam's `semantic-idle-off-0`: `T.B`'s `.olean` rewritten at rest, with its modification
 #                 time moved, by the `.olean` of another `T.B` (`def b : Nat := 7`) after a build of `T.B`; `T.C`
-#                 proves `b = 7` by `decide`. The next build of `T.C` must compile `T.B` and then fail at `T/C.lean`,
-#                 as a fresh build does (else GAP: the build compiled `T.C` against the rewritten bytes)
+#                 proves `b = 7` by `decide`. The next build of `T.C` must compile `T.B`, or keep it from the store,
+#                 and then fail at `T/C.lean`, as a fresh build does (else GAP: the build compiled `T.C` against the
+#                 rewritten bytes)
 #   noop          two unchanged builds after the cold one: the first reads each output once (the compile left no stamp)
 #                 and stamps it; the second reads none (else COST: a no-op build read an output again)
-# INVALID if the `.olean` header has no padding byte. Each case runs with the usage cutoff off (`plain`) and on
-# (`cutoff`).
+# INVALID if the `.olean` header has no padding byte. Each case has a Lake cache and usage store of its own.
 source ../common.sh
 ./clean.sh
 if [ "$(uname)" != Linux ]; then echo "SKIPPED: the in-place rewrite uses GNU stat and touch"; exit 0; fi
@@ -56,6 +56,9 @@ PY
 readagain() {  # readagain LOG: whether the build of LOG read one of a module's own outputs again
   grep -qF "so Lake read it again" "$1"
 }
+redone() {  # redone LOG: whether the build of LOG compiled T.B or kept it from the usage store (not replayed it)
+  grep -qE "Built T\.B|Kept T\.B \(" "$1"
+}
 
 run_case() {  # run_case CASE MODE
   local name=$1-$2 d=$PWD/work/$1-$2 rc= st=
@@ -73,7 +76,7 @@ run_case() {  # run_case CASE MODE
       cat $d/next.log
       if [ -n "$st" ]; then :
       elif [ $rc != 0 ]; then st="ERROR (the next build failed)"
-      elif ! grep -q "Built T\.B" $d/next.log; then st="GAP (the next build replayed T.B on its trusted hash)"
+      elif ! redone $d/next.log; then st="GAP (the next build replayed T.B on its trusted hash)"
       elif ! cmp -s $B $d/B.original; then st="GAP (B.olean kept other bytes than T.B builds)"
       else st="NO GAP"; fi
       ;;
@@ -91,7 +94,7 @@ run_case() {  # run_case CASE MODE
       (cd $x && "$LAKE" build -v T.C) > $d/next.log 2>&1 && rc=0 || rc=$?
       cat $d/next.log
       if [ $rc = 0 ]; then st="GAP (the build compiled T.C against the rewritten T.B bytes)"
-      elif ! grep -q "Built T\.B" $d/next.log; then st="GAP (the build did not compile T.B)"
+      elif ! redone $d/next.log; then st="GAP (the build neither compiled T.B nor kept it from the store)"
       elif ! grep -q "T/C.lean:2:" $d/next.log; then st="ERROR (the build failed elsewhere than T/C.lean)"
       else st="NO GAP"; fi
       ;;
@@ -110,8 +113,7 @@ run_case() {  # run_case CASE MODE
   results+=("$name: $st")
 }
 
-for mode in plain cutoff; do
-  if [ $mode = plain ]; then export LAKE_USAGE_CUTOFF=0; else export LAKE_USAGE_CUTOFF=1; fi
+for mode in build; do
   for c in ${CASES:-ownstamped ownfresh semanticidle noop}; do
     run_case $c $mode
   done
