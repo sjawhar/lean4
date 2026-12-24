@@ -22,14 +22,17 @@ source ../remoteExec/usage-source.sh
   assert_no_source_key T.B
 )
 
-# The same bytes and mtime are back when Lean exits, but the changed
-# status-change time must prevent Lake from writing a usage store entry.
+# The same bytes and mtime are back when Lean exits, but the changed status-change time moves the source's stamp,
+# which Lake compares (`Module.sourceChanged?`): the build fails as in the case above and writes no usage store entry.
 (
   echo 'local source restored with the same mtime'
   export LAKE_CACHE_DIR="$W/mtime-kept.cache"
   tree="$W/mtime-kept"
   make_import_race "$tree" -p
-  build_at mtime-kept "$tree" T.B:elabArts
+  status=0
+  build_at mtime-kept "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  match_text 'T/B.lean: source file was modified during the build' "$W/mtime-kept.out"
   assert_no_source_key T.B
   match_text 'compiled rewritten B' "$W/mtime-kept.out"
   test_exp ! -e "$tree/armed"
