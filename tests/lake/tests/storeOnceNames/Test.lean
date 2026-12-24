@@ -198,11 +198,13 @@ def readers (c : Case) : Readers Id Nat Nat where
     pure ({links, members := links.foldl (·.insert ·) (∅ : Std.TreeSet (Nat × RecId) linkCmp)} : Holders)
   kept _ := pure []
   keptLinks _ := pure []
+  life _ := pure 0
   joins := pure ((∅ : Std.TreeMap JoinId (Join Nat)).insert 0 c.join)
   index := pure c.index
   finishRecord _ := pure ({value := ()} : Outcome Unit)
   endJoin _ := pure ({value := ()} : Outcome Unit)
   indexed := pure ()
+  holdersByLife := true
 
 def found (c : Case) : Found Nat Nat where
   path := c.path.map recOf
