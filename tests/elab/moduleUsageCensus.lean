@@ -1378,6 +1378,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.PersistentEnvExtension.getModuleEntries, `Lean.PersistentEnvExtension.getModuleIREntries,
     `Lean.PersistentEnvExtension.getModuleEntriesRaw, `Lean.PersistentEnvExtension.getModuleIREntriesRaw,
     `Lean.PersistentEnvExtensionState.importedEntries, `Lean.EnvironmentHeader.moduleData,
+    `Lean.EnvironmentHeader.importsOf, `Lean.EnvironmentHeader.constNamesOf,
     `Lean.Kernel.Environment.allImportedConsts, `Lean.ModuleData.entries,
     `Lean.TagDeclarationExtension.isTagged, `Lean.MapDeclarationExtension.find?,
     `Lean.PersistentEnvExtension.getLocalState,
