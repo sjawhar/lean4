@@ -1218,15 +1218,18 @@ public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
 /--
 The entries of the toolchain modules that a compile loads beside the workspace modules of `importArts`: each module
 that the compile's own imports (`directImports`) or a workspace module of `importArts` imports and that no package
-provides, then the toolchain modules those import, transitively, from their contribution records (D17), each with
-origin `toolchain` and its parts relative to the toolchain's `lib/lean` (`Lake.Usage.Memo.toolchainModule?`). The
-imports of a module that `importArts` names are its own. `none` when one of them has no `.olean` or no readable
-record (a toolchain built without records): the walk cannot know its imports.
+provides, then the toolchain modules those import, transitively, each with origin `toolchain`, its parts relative to
+the toolchain's `lib/lean`, and its record if the toolchain has one (`Lake.Usage.Memo.toolchainModule?`, which takes a
+module's imports from its record (D17), else from its `.olean` header if the toolchain's manifest binds that file).
+The imports of a module that `importArts` names are its own. `none` when one of them has no `.olean`, an unreadable
+record, or, without a record, an `.olean` the manifest does not bind: the walk cannot trust its imports.
 -/
 def toolchainImportArts (directImports : Array ModuleImport) (importArts : NameMap ImportArtifacts) :
     FetchM (Option (NameMap ImportArtifacts)) := do
   let memo := (← getBuildContext).usage.store.memo
-  let libDir := (← getLeanSysroot) / "lib" / "lean"
+  let root ← getLeanSysroot
+  let libDir := root / "lib" / "lean"
+  let exact? := ((← memo.toolchainExact root).toOption).getD fun _ => none
   let mut todo : Array Name := directImports.filterMap fun i => if i.module?.isNone then some i.module else none
   for (n, _) in importArts do
     if let some m ← findModule? n then
@@ -1237,8 +1240,8 @@ def toolchainImportArts (directImports : Array ModuleImport) (importArts : NameM
     let some n := todo.back? | break
     todo := todo.pop
     if out.contains n || importArts.contains n then continue
-    let some tm ← memo.toolchainModule? libDir n | return none
-    out := out.insert n {toArrays := tm.arts, contrib? := some tm.contrib, origin? := some .toolchain}
+    let some tm ← memo.toolchainModule? libDir exact? n | return none
+    out := out.insert n {toArrays := tm.arts, contrib? := tm.contrib?, origin? := some .toolchain}
     todo := todo ++ tm.imports.map (·.module)
   return some out
 
@@ -1250,8 +1253,9 @@ its trace keys at that level (`ModuleImportInfo.serverTrace`).
 A build's `lean` and `leanir` get every module they load, the toolchain's included (`toolchainImportArts`), each entry
 with its origin, and `importArtsComplete`: no module of a compile whose outputs a build can reuse comes through the
 search path, where a library directory of the build could shadow a toolchain module. `leanir` also gets the module
-itself, which it imports. A toolchain without contribution records gives a setup without the flag, whose compile no
-route reuses (`Lean.ModuleUsage.Trace.searchFree`); so does `lake lean`'s, which keeps nothing.
+itself, which it imports. A toolchain whose files the walk cannot trust (`toolchainImportArts` gives `none`) gives a
+setup without the flag, whose compile no route reuses (`Lean.ModuleUsage.Trace.searchFree`); so does `lake lean`'s,
+which keeps nothing.
 -/
 def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) (hand : UsagePlan.ImportArtsFor := .build)
     (atServer := mod.importsAtServer presetup) :
@@ -2804,10 +2808,11 @@ def Module.compileFlags (mod : Module) (presetup : ModulePreSetup) (srcArg : Str
 The COMPILE.json of the compile of `mod` that `lake build` runs (`Module.buildLean`) with the setup `setup`: its source
 as `lean` is handed it and the source's bytes, its header's imports verbatim, its flags and environment, the plugins
 (each with the initializer `Lean.loadPlugin` runs) and shared libraries of the setup by digest in load order, the
-toolchain `tc`, and the SHA-256 of each `.qcontrib` in its closure (C3 `contrib_digests`): a workspace module's as the job
-that made or kept that module recorded it (`UsageContext.contribs`), a toolchain module's as the toolchain's manifest
-lists it (its exact projection). Fails when the manifest cannot be read or lists no record of a toolchain module of
-`importArts`.
+toolchain `tc`, and the SHA-256 of each `.qcontrib` in its closure (C3 `contrib_digests`): a workspace module's as the
+job that made or kept that module recorded it (`UsageContext.contribs`), a toolchain module's as the toolchain's
+manifest lists it (its exact projection). A toolchain module whose entry names no record (a toolchain built without
+them) has none, and the decision keeps nothing over it (`Lake.Usage.contribSource`). Fails when the manifest cannot be
+read or lists no record that an entry names.
 -/
 def Module.compileSpec (mod : Module) (presetup : ModulePreSetup) (setup : ModuleSetup) (tc : UsageToolchain) :
     JobM (Except String Lake.Usage.CompileSpec) := do
@@ -2827,7 +2832,7 @@ def Module.compileSpec (mod : Module) (presetup : ModulePreSetup) (setup : Modul
     | true, some d => m.insert n d
     | _, _ => m
   let toolchainMods := setup.importArts.foldl (init := #[]) fun acc n a =>
-    if a.origin? == some .toolchain then acc.push n else acc
+    if a.origin? == some .toolchain && a.contrib?.isSome then acc.push n else acc
   unless toolchainMods.isEmpty do
     let exact? ← match ← memo.toolchainExact tc.root with
       | .ok exact? => pure exact?

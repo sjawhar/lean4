@@ -299,14 +299,6 @@ def ModuleSetup.resolveToolchainArts (libDir : System.FilePath) (s : ModuleSetup
     arts := arts.insert n (← a.resolveToolchain libDir)
   return { s with importArts := arts }
 
-/--
-A test hook, never set in a real build: with {lit}`LEAN_IMPORT_ARTS_COMPLETE_OFF_TEST=1`, {lit}`lean` ignores a
-setup's {name}`ModuleSetup.importArtsComplete`, so that its compile is one without it, whose question trace says so (no
-{lit}`searchFree`) and which no reuse route may reuse: how tests make a result whose trace a route must refuse while
-the setup says the flag is on. It is left out of every key, as it adds no result any route reuses.
--/
-def importArtsCompleteOffTestVar : String := "LEAN_IMPORT_ARTS_COMPLETE_OFF_TEST"
-
 /-- Load a {lean}`ModuleSetup` from a JSON file. -/
 def ModuleSetup.load (path : System.FilePath) : IO ModuleSetup := do
   let contents ← IO.FS.readFile path

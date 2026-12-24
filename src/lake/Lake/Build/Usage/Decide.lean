@@ -242,20 +242,25 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) (file
             refuse {rule := .sealBreach, provider? := importer, detail := s!"{importer} opens {i.module} with `import all`"}
 
 /-- Where `decide` reads each closure module's record: the `.qcontrib` its `importArts` entry names (`contrib?`), a
-`toolchain` entry's under the toolchain's `lib/lean`. A module with no entry, or whose entry names no record, has none
-to bind (`binding`). -/
+`toolchain` entry's under the toolchain's `lib/lean`. A module with no entry, or a workspace module whose entry names no
+record, has none to bind (`binding`). A toolchain module whose entry names none (a toolchain built without records)
+gives `incomplete-closure` (C1 R2): no question about it can be answered, so none holds and nothing is kept over it,
+where taking it as contributing nothing would let a question it answers hold. -/
 public def contribSource (spec : CompileSpec) (store : Store) (failure : IO.Ref (Option Reason)) : ContribSource :=
   fun m => do
-    let path? := spec.setup.importArts.find? m |>.bind fun arts =>
-      arts.contrib?.bind fun c => if arts.origin? == some .toolchain then toolchainFile? spec c else some c
-    let some path := path? | do
-      failure.set (some {rule := .binding, provider? := m, detail := s!"importArts names no record of {m}"})
-      throw <| IO.userError s!"importArts names no record of {m}"
+    let refuseWith (r : Reason) : IO LoadedContrib := do
+      failure.set (some r)
+      throw <| IO.userError r.render
+    let some arts := spec.setup.importArts.find? m
+      | refuseWith {rule := .binding, provider? := m, detail := s!"importArts names no record of {m}"}
+    let path? := arts.contrib?.bind fun c => if arts.origin? == some .toolchain then toolchainFile? spec c else some c
+    let some path := path? | refuseWith <| if arts.origin? == some .toolchain && arts.contrib?.isNone then
+        {rule := .incompleteClosure, provider? := m,
+         detail := s!"the toolchain has no contribution record of {m}, so no question about it can hold"}
+      else {rule := .binding, provider? := m, detail := s!"importArts names no record of {m}"}
     match ← (store.memo.loadContrib path).run with
     | .ok loaded => return loaded
-    | .error r =>
-      failure.set (some {r with provider? := r.provider?.getD m})
-      throw <| IO.userError r.render
+    | .error r => refuseWith {r with provider? := r.provider?.getD m}
 
 /-- The roots of the file checks of `spec`'s entries in `store` (`ReadCheck.rooted` when an entry is written,
 `ReadCheck.check` when one is decided): the store's workspace and the compile's toolchain. -/

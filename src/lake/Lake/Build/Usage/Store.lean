@@ -12,6 +12,7 @@ public import Lean.Data.PersistentHashMap
 public import Lean.Data.PersistentHashSet
 public import Std.Sync.Mutex
 import Lake.Util.IO
+import Lean.Environment
 
 /-!
 # The store (C4), local backend
@@ -80,9 +81,9 @@ public structure Contributor where
 public structure ToolchainModule where
   /-- `ImportArtifacts.toArrays`: the `.olean` parts, then the IR parts if it has any. -/
   arts : Array (Array FilePath)
-  /-- Its contribution record. -/
-  contrib : FilePath
-  /-- Its direct imports, as its contribution record lists them. -/
+  /-- Its contribution record, if the toolchain has one. -/
+  contrib? : Option FilePath
+  /-- Its direct imports, as its contribution record lists them, else as its `.olean`'s header does. -/
   imports : Array Import
 
 /--
@@ -138,28 +139,45 @@ public def decodeFileHead {α : Type} (path : FilePath) (decode : ByteArray → 
 The toolchain module `mod` under the toolchain library directory `libDir`, read once per build
 (`ToolchainModule`): the `.olean` parts and IR parts it has there, which the loader would find through the search path
 (`Lean.readModuleDataPartsOfFile` reads the server and private parts beside a `module` file's `.olean`,
-`Lean.readIRPartsOfMod` the `.ir` beside an `.ir.sig`), and its imports from its contribution record; `none` when it
-has no `.olean` or its record cannot be read.
+`Lean.readIRPartsOfMod` the `.ir` beside an `.ir.sig`), and its imports. They come from its contribution record, else,
+for a toolchain built without records, from its `.olean`'s header, read only if that file has the exact SHA-256 the
+toolchain's manifest lists for its path (`exact?`, by path under the toolchain's root), so that the closure a setup
+names comes from no file the manifest does not bind. `none` when it has no `.olean`, its record cannot be read, or its
+`.olean` is not the manifest's.
 -/
-public def Memo.toolchainModule? (m : Memo) (libDir : FilePath) (mod : Name) : IO (Option ToolchainModule) := do
+public def Memo.toolchainModule? (m : Memo) (libDir : FilePath) (exact? : String → Option String) (mod : Name) :
+    IO (Option ToolchainModule) := do
   let key := (libDir.toString, mod)
   if let some r := (← m.toolchainModules.get).find? key then return r
   let has (ext : String) : IO Bool := (libDir / libRelPath mod ext).pathExists
   let r ← id do
     unless ← has "olean" do return none
-    let contrib := libRelPath mod "qcontrib"
-    let read ← (decodeFileHead (libDir / contrib) Contrib.decodeImports?).toBaseIO
-    let .ok (.ok (name, imports)) := read | return none
-    unless name == mod do return none
+    let some (imports, contrib?) ← importsOf | return none
     let mut data := #[libRelPath mod "olean"]
     if (← has "olean.server") && (← has "olean.private") then
       data := data ++ #[libRelPath mod "olean.server", libRelPath mod "olean.private"]
     let mut ir := #[]
     if ← has "ir.sig" then
       ir := #[libRelPath mod "ir.sig"] ++ (if ← has "ir" then #[libRelPath mod "ir"] else #[])
-    return some {arts := if ir.isEmpty then #[data] else #[data, ir], contrib, imports}
+    return some {arts := if ir.isEmpty then #[data] else #[data, ir], contrib?, imports}
   m.toolchainModules.modify (·.insert key r)
   return r
+where
+  /-- `mod`'s imports and record, from its record, else from its manifest-bound `.olean`'s header. -/
+  importsOf : IO (Option (Array Import × Option FilePath)) := do
+    let contrib := libRelPath mod "qcontrib"
+    if ← (libDir / contrib).pathExists then
+      let .ok (.ok (name, imports)) ← (decodeFileHead (libDir / contrib) Contrib.decodeImports?).toBaseIO
+        | return none
+      if name != mod then return none
+      return some (imports, some contrib)
+    let olean := libRelPath mod "olean"
+    let some expected := exact? s!"lib/lean/{olean}" | return none
+    let .ok sha ← (Lake.sha256File (libDir / olean)).toBaseIO | return none
+    if sha.hex != expected then return none
+    -- the region stays mapped for the rest of the process: the imports live in it
+    let .ok (data, _) ← (readModuleData (libDir / olean)).toBaseIO | return none
+    return some (data.imports, none)
 
 /-- The SHA-256 of the file at `path`, hashed once per build unless its stamp changes. -/
 public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do

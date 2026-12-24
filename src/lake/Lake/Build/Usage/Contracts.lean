@@ -328,15 +328,15 @@ public def normalizeFlags (flags : Array String) (sources : Array String) : Arra
   return out
 
 /--
-The environment as the identity holds it (C3): every variable but `LEAN_PATH`, `PATH` and the test hook
-`Lean.importArtsCompleteOffTestVar` (whose compile no route reuses), and `LD_LIBRARY_PATH` without the toolchain's
-`lib/lean` entry, which the compiler digest and the load checks bind (dropped as a whole when nothing else is in it).
+The environment as the identity holds it (C3): every variable but `LEAN_PATH` and `PATH`, and `LD_LIBRARY_PATH`
+without the toolchain's `lib/lean` entry, which the compiler digest and the load checks bind (dropped as a whole when
+nothing else is in it).
 -/
 public def identityEnv (env : Array (String × String)) (toolchainRoot : FilePath) : Array (String × String) :=
   let libDir := (toolchainRoot / "lib" / "lean").toString
   let isToolchainLib (e : String) := e == libDir || e == libDir ++ "/"
   env.filterMap fun (k, v) =>
-    if k == "LEAN_PATH" || k == "PATH" || k == Lean.importArtsCompleteOffTestVar then none
+    if k == "LEAN_PATH" || k == "PATH" then none
     else if k == "LD_LIBRARY_PATH" then
       let rest := (v.splitOn ":").filter (!isToolchainLib ·)
       if rest.isEmpty then none else some (k, ":".intercalate rest)

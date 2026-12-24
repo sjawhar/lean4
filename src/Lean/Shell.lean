@@ -626,12 +626,9 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
       pure (contents.sliceFrom endLinePos).copy
     else
       pure contents
-  -- a toolchain entry of the setup's `importArts` names its files under this `lean`'s own `lib/lean`; the test hook
-  -- `importArtsCompleteOffTestVar` is read here, before the read record starts, which observes compile-time code only
-  let flagOff := (← IO.getEnv importArtsCompleteOffTestVar) == some "1"
+  -- a toolchain entry of the setup's `importArts` names its files under this `lean`'s own `lib/lean`
   let setup? ← opts.setupFileName?.mapM fun file => do
-    let setup ← IO.ofExcept <| (← ModuleSetup.load file).resolveToolchainArts (← getLibDir (← getBuildDir))
-    return if flagOff then { setup with importArtsComplete := false } else setup
+    IO.ofExcept <| (← ModuleSetup.load file).resolveToolchainArts (← getLibDir (← getBuildDir))
   let mainModuleName ←
     if let some setup := setup? then
       pure setup.name
