@@ -240,7 +240,7 @@ structure ModuleImportData where
     return {module := imp, transImports, includeSelf : ModuleImportData}
   -- One fold once every import is done (see `Job.zipWithAll`).
   let tasks := imps.toList.map (·.transImports.task)
-  return Job.ofTask <| Task.mapList (sync := true) (tasks := tasks) fun rs =>
+  let job := Job.ofTask <| Task.mapList (sync := true) (tasks := tasks) fun rs =>
     let r := (imps.toList.zip rs).foldl (init := (.ok .empty {} : JobResult OrdModuleSet)) fun r (imp, ri) =>
       match ri with
       | .ok transImps _ =>
@@ -267,6 +267,7 @@ structure ModuleImportData where
     match r with
     | .ok impSet s => .ok impSet.toArray s
     | .error e s => .error e s
+  return {job with token? := WorkToken.combine? (imps.toList.map (·.transImports.token?))}
 
 def computeTransImportsAux
   (fileName : String) (imports : Array Module)
@@ -653,10 +654,11 @@ def ModuleImportInfo.addImports
 : Job ModuleImportInfo :=
   if imps.isEmpty then s else
   let rs := Task.mapList (sync := true) id (imps.toList.map (·.2.task))
-  Job.ofTask <| s.task.bind (sync := true) fun r =>
-  rs.map (sync := true) fun rs =>
-    (imps.toList.zip rs).foldl (init := r) fun r ((imp, _), ri) =>
-      Job.zipResults (·.addImport nonModule imp ·) r ri
+  let job := Job.ofTask <| s.task.bind (sync := true) fun r =>
+    rs.map (sync := true) fun rs =>
+      (imps.toList.zip rs).foldl (init := r) fun r ((imp, _), ri) =>
+        Job.zipResults (·.addImport nonModule imp ·) r ri
+  {job with token? := WorkToken.combine? (s.token? :: imps.toList.map (·.2.token?))}
 
 set_option linter.unusedVariables.funArgs false in
 def fetchImportInfo
@@ -781,9 +783,13 @@ def mkExportInfo (modName : Name) (srcTrace : BuildTrace) (olean : Artifact) (im
   artsTrace := BuildTrace.nil s!"{modName}:importArts" |>.mix olean.trace
   transTrace := importInfo.transTrace
 
-/-- Computes the import artifacts and transitive import trace of a module's imports. -/
+/--
+Computes the import artifacts and transitive import trace of a module's imports. The callback fetches,
+so it does not run with `sync := true`: a fetch can wait on another request's creation, which the
+runtime forbids in a task of sync priority.
+-/
 def Module.computeExportInfo (mod : Module) : FetchM (Job ModuleExportInfo) := do
-  (← mod.elabArts.fetch).mapM (sync := true) fun arts => do
+  (← mod.elabArts.fetch).mapM fun arts => do
     let input ← (← mod.input.fetch).await
     let importInfo ← (← mod.importInfo.fetch).await
     return mkExportInfo mod.name input.trace arts.olean importInfo
@@ -837,12 +843,15 @@ def mkMetaExportInfo (modName : Name) (info : ModuleExportInfo) (arts : ModuleOu
       irSigTransTrace := importInfo.irSigTransTrace
     }
 
-/-- Like `computeExportInfo`, but includes IR produced by a postponed code generation. -/
+/--
+Like `computeExportInfo`, but includes IR produced by a postponed code generation. As there, the callback
+that fetches does not run with `sync := true`.
+-/
 def Module.computeMetaExportInfo (mod : Module) : FetchM (Job ModuleMetaExportInfo) := do
   let irJob ← mod.irArts.fetch
   let expInfoJob ← mod.exportInfo.fetch
   irJob.bindM (sync := true) fun arts =>
-  expInfoJob.mapM (sync := true) fun info => do
+  expInfoJob.mapM fun info => do
     let importInfo ← (← mod.importInfo.fetch).await
     match mkMetaExportInfo mod.name info arts importInfo with
     | .ok info => return info
