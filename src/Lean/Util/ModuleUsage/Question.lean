@@ -69,9 +69,11 @@ def Field.tag : Field → UInt8
   | .none => 0 | .semantic => 1 | .exact => 2 | .value => 3 | .sig => 4 | .anyRuntimeIR => 5 | .list => 6
   | .importAll => 7 | .decl => 8
 
+/-- The field with tag `t`. An unknown tag is `Option.none`, never `some .none`: `Field` has its own `none`
+constructor, so a bare `none` here would decode every unknown field as the default one (fail-open). -/
 def Field.ofTag? : UInt8 → Option Field
   | 0 => some .none | 1 => some .semantic | 2 => some .exact | 3 => some .value | 4 => some .sig
-  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | 8 => some .decl | _ => none
+  | 5 => some .anyRuntimeIR | 6 => some .list | 7 => some .importAll | 8 => some .decl | _ => Option.none
 
 def Field.label : Field → String
   | .none => "" | .semantic => "semantic" | .exact => "exact" | .value => "value" | .sig => "sig"

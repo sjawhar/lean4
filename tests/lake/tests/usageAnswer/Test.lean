@@ -291,6 +291,10 @@ def main : IO UInt32 := do
   check failures (refused {kind := .const, names := #[`X], selector := .privateConst, field := .decl}
       "a const question has field decl")
     "const with field decl: refused"
+  -- an unknown field tag decodes to no field, never to the default one (`Field` has a `none` constructor)
+  let fieldOf := Lean.ModuleUsage.Field.ofTag?
+  check failures (fieldOf 8 == some .decl && fieldOf 9 == Option.none && fieldOf 255 == Option.none)
+    "field tags: 8 is decl, 9 and 255 are unknown"
   -- `header B`
   let qh := ask {kind := .header, names := #[`B]}
   let hdr (n : Nat) (c : Contrib) : Contrib := {c with header := #[(.plain, dig n)]}
