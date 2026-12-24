@@ -138,6 +138,33 @@ s5a_libset_join_s1() {
 }
 s5a_libset_join_check() { uf_expect T.B compile question '^whole '; }
 
+## The fallbacks of a keyed read (IndexWriter.part). In each, J joins with a simp lemma about `zNew`, which no retrieval
+## of B's returns (`s5a_simp_otherroot`, where B is kept, is their twin), and B compiles on the simp set's `whole`
+## question because its keyed read fell back. `s5a_ownchk`: A's `@[simp] myW_eq` is filed under `myR _`, since `myW`
+## is reducible where A files it; B makes `myW` irreducible and runs `simp [myW_eq]`, which files it again under
+## `myW _` in B's copy of the simp set, so B's query of `myW 3` returns A's `myW_eq`, which no recorded answer over the
+## imported state holds: the writer's own check misses. `s5a_libsimp`: a simproc of the package's `S` (`sMyG`, on
+## `myG _`) runs in B's `simp`: code outside the toolchain ran on the simp set. Mutants that drop each fallback
+## (`linux-2693/s5a-mutant-no-ownchk`, `linux-2693/s5a-mutant-no-libsimp`) keep B, and the case fails (EXPECT=fail).
+s5a_zjoin=('import T.A' 'def zNew (n : Nat) : Nat := n' '@[simp] theorem zNew_eq (n : Nat) : zNew n = n := rfl')
+s5a_ownchk_b=$'def b0 : Nat := x0\nattribute [local irreducible] myW\ndef v : Nat := by\n  first | (suffices _h : myW 3 = 3 from 1; (simp [myW_eq]); done) | exact 2\n#reduce v'
+s5a_ownchk_s0() {
+  jr_package
+  jr_a 'def myR (n : Nat) : Nat := n' '@[reducible] def myW (n : Nat) : Nat := myR n' \
+    '@[simp] theorem myW_eq (n : Nat) : myW n = n := rfl'
+  jr_x ''; jr_b "$s5a_ownchk_b"; jr_c
+}
+s5a_ownchk_s1() { jr_join "${s5a_zjoin[@]}"; }
+s5a_ownchk_check() { uf_expect T.B compile question '^whole Lean\.Meta\.simpExtension( |$)'; }
+s5a_libsimp_x() { printf 'import T.A\nimport T.S\n%s\ndef x0 : Nat := 0\n' "$1" > T/X.lean; }
+s5a_libsimp_s0() {
+  jr_package; jr_a
+  uf_w T/S.lean 'import T.A' 'import Lean' 'open Lean Meta Simp' 'simproc ↓ sMyG (myG _) := fun _ => return .continue'
+  s5a_libsimp_x ''; jr_b "$jr_b_simp"; jr_c
+}
+s5a_libsimp_s1() { uf_w T/J.lean "${s5a_zjoin[@]}"; s5a_libsimp_x 'import T.J'; }
+s5a_libsimp_check() { uf_expect T.B compile question '^whole Lean\.Meta\.simpExtension( |$)'; }
+
 ## Fail-closed readers (PC-S5a §7). `s5a_fc_qtrace`: B's stored trace gets a question of kind tag 99 (the blob, the
 ## entry naming it and the identity's index rewritten under their new SHA-256s, so only the tag is unknown), then J
 ## joins: B compiles with `binding`, naming the tag. Twin: no plant: kept. `s5a_fc_qcontrib`: A is built alone in state
@@ -188,5 +215,5 @@ s5a_fc_qcontrib_twin_check() { uf_keep_bc; }
 
 s5a_cases="s5a_simp_sel s5a_simp_samehead s5a_simp_otherroot s5a_inst_prio s5a_inst_othertype s5a_inst_otherclass
   s5a_grind_found s5a_grind_unfound s5a_probe_samebucket s5a_probe_newbucket s5a_probe_builtin s5a_probe_builtin_twin
-  s5a_probe_builtin_sel s5a_simproc_code s5a_simproc_code_twin s5a_libset_join s5a_fc_qtrace s5a_fc_qtrace_twin
-  s5a_fc_qcontrib s5a_fc_qcontrib_twin"
+  s5a_probe_builtin_sel s5a_simproc_code s5a_simproc_code_twin s5a_libset_join s5a_ownchk s5a_libsimp s5a_fc_qtrace
+  s5a_fc_qtrace_twin s5a_fc_qcontrib s5a_fc_qcontrib_twin"
