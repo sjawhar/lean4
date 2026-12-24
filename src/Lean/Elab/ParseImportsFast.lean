@@ -118,10 +118,35 @@ partial def whitespace : Parser := fun input s =>
       else s
     else s
 
+@[inline] def isIdCont (input : String) (i : String.Pos.Raw) (curr : Char := i.get input) : Bool :=
+  if curr == '.' then
+    let i := i + '.'
+    if h : i.atEnd input then
+      false
+    else
+      let curr := i.get' input h
+      isIdFirst curr || isIdBeginEscape curr
+  else
+    false
+
+@[inline] def isIdRestCold (c : Char) : Bool :=
+  c = '_' || c = '\'' || c == '!' || c == '?' || isLetterLike c || isSubScriptAlnum c
+
+@[inline] def isIdRestFast (c : Char) : Bool :=
+  c.isAlphanum || (c != '.' && c != '\n' && c != ' ' && isIdRestCold c)
+
+-- The full parser prefers a longer identifier to a keyword.
 @[inline] partial def keywordCore (k : String) (failure : Parser) (success : Parser) : Parser := fun input s =>
   let rec @[specialize] go (i j : String.Pos.Raw) : State :=
     if h₁ : i.atEnd k then
-      success input <| whitespace input (s.setPos j)
+      if h₂ : j.atEnd input then
+        success input (s.setPos j)
+      else
+        let curr := j.get' input h₂
+        if isIdRestFast curr || isIdCont input j curr then
+          failure input s
+        else
+          success input <| whitespace input (s.setPos j)
     else if h₂ : j.atEnd input then
       failure input s
     else
@@ -136,27 +161,8 @@ partial def whitespace : Parser := fun input s =>
 @[inline] def keyword (k : String) : Parser :=
   keywordCore k (fun _ s => s.mkError s!"`{k}` expected") skip
 
-@[inline] def isIdCont : String → State → Bool := fun input s =>
-  let i := s.pos
-  let curr := i.get input
-  if curr == '.' then
-    let i := i.next input
-    if h : i.atEnd input then
-      false
-    else
-      let curr := i.get' input h
-      isIdFirst curr || isIdBeginEscape curr
-  else
-    false
-
 def State.pushImport (i : Import) (s : State) : State :=
   { s with imports := s.imports.push i }
-
-@[inline] def isIdRestCold (c : Char) : Bool :=
-  c = '_' || c = '\'' || c == '!' || c == '?' || isLetterLike c || isSubScriptAlnum c
-
-@[inline] def isIdRestFast (c : Char) : Bool :=
-  c.isAlphanum || (c != '.' && c != '\n' && c != ' ' && isIdRestCold c)
 
 partial def moduleIdent : Parser := fun input s =>
   let finalize (module : Name) : Parser := fun input s =>
@@ -178,7 +184,7 @@ partial def moduleIdent : Parser := fun input s =>
           let stopPart  := s.pos
           let s         := s.next' input s.pos h
           let module    := .str module (String.Pos.Raw.extract input startPart stopPart)
-          if isIdCont input s then
+          if isIdCont input s.pos then
             let s := s.next input s.pos
             parse module s
           else
@@ -188,7 +194,7 @@ partial def moduleIdent : Parser := fun input s =>
         let s         := takeWhile isIdRestFast input (s.next' input i h)
         let stopPart  := s.pos
         let module    := .str module (String.Pos.Raw.extract input startPart stopPart)
-        if isIdCont input s then
+        if isIdCont input stopPart then
           let s := s.next input s.pos
           parse module s
         else

@@ -1,0 +1,8 @@
+name = "importKeywordPrefix"
+
+[[lean_lib]]
+name = "alloy"
+roots = ["alloy.Hidden"]
+
+[[lean_lib]]
+name = "Use"
