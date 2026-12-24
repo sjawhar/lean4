@@ -21,7 +21,8 @@ def bytesOfHex (s : String) : ByteArray := Id.run do
 
 /-- `A`'s import artifacts in `dir`: its `.olean` and its record. -/
 def artsOf (dir : FilePath) : NameMap ImportArtifacts :=
-  ({} : NameMap ImportArtifacts).insert `A {toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib")}
+  ({} : NameMap ImportArtifacts).insert `A
+    {toArrays := #[#[dir / "A.olean"]], contrib? := some (dir / "A.qcontrib"), origin? := some .workspace}
 
 def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : CompileSpec := {
   module := `M, sourcePath := dir / "M.lean", sourceName := "./M.lean"
@@ -49,10 +50,10 @@ def mkWorld (dir : FilePath) (edit : Contrib → Contrib := id) (imports : Array
   IO.FS.writeBinFile (dir / "A.qcontrib") bytes
   return {dir, spec := specOf dir (sha256Bytes bytes) imports, store := ← Store.ofDir (dir / "store") dir}
 
-/-- The trace of `w`'s compile, with no question. -/
+/-- The trace of `w`'s compile, with no question; its compile loaded nothing through the search path (`searchFree`). -/
 def World.trace (w : World) : Trace := {
   module := `M, identity := bytesOfHex (compileIdentity w.spec).hex, githash := "g"
-  runtimeDigest := w.spec.runtimeDigest.map (bytesOfHex ·.hex), questions := #[] }
+  runtimeDigest := w.spec.runtimeDigest.map (bytesOfHex ·.hex), searchFree := true, questions := #[] }
 
 /-- What `w`'s closure answers to `q` now, as a fresh compile of `w` would record it. -/
 def World.answer (w : World) (q : Question) : IO Digest := do
@@ -113,6 +114,7 @@ def World.corpus (w : World) : IO (DecideFiles × Array FilePath) := do
     partSha256 := fun _ path => match parts[path.toString]? with
       | some h => pure h
       | none => throw <| IO.userError s!"{path} is not in the corpus"
+    realPath := fun path => pure path
     check := fun _ c => pure (seen.getD s!"{c.path} {c.op} {c.expect}" (some "not in the corpus")) }
   return (files, covered)
 
@@ -184,7 +186,8 @@ def main : IO UInt32 := do
   expectRule failures "an import whose importArts names no record" "binding" fun dir => do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
-    let arts : NameMap ImportArtifacts := ({} : NameMap ImportArtifacts).insert `A (.ofArrays #[#[dir / "A.olean"]])
+    let arts : NameMap ImportArtifacts := ({} : NameMap ImportArtifacts).insert `A
+      {toArrays := #[#[dir / "A.olean"]], origin? := some .workspace}
     return {w with spec := {w.spec with setup := {w.spec.setup with importArts := arts}}}
   expectRule failures "an import whose compile read past the seal" "sealed-closure" fun dir => do
     let w ← mkWorld dir (fun c => {c with sealedRead := true})
@@ -213,10 +216,10 @@ def main : IO UInt32 := do
     let bytes ← IO.FS.readBinFile (w.store.casPath e.trace)
     IO.FS.writeBinFile (w.store.casPath e.trace) (bytes.extract 0 (bytes.size - 3))
     return w
-  expectRule failures "a trace of version 2" "version" fun dir => do
+  expectRule failures "a trace of version 3" "version" fun dir => do
     let w ← mkWorld dir
     let bytes := w.trace.encode
-    discard <| w.addEntry w.trace (traceBytes? := some (bytes.set! 4 2))
+    discard <| w.addEntry w.trace (traceBytes? := some (bytes.set! 4 3))
     return w
   expectRule failures "an entry of version 2" "version" fun dir => do
     let w ← mkWorld dir
@@ -233,6 +236,21 @@ def main : IO UInt32 := do
   expectRule failures "a trace of another runtime" "binding" fun dir => do
     let w ← mkWorld dir
     discard <| w.addEntry {w.trace with runtimeDigest := some (bytesOfHex (sha256Bytes "other".toUTF8).hex)}
+    return w
+  -- PC17: the stored trace must vouch that its compile loaded nothing through the search path; the current setup's
+  -- `importArtsComplete` never stands in for it
+  expectRule failures "a trace without searchFree, the setup's flag on" "binding" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with searchFree := false}
+    return {w with spec := {w.spec with setup := {w.spec.setup with importArtsComplete := true}}}
+  expectRule failures "a trace with search loads" "binding" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with searchFree := false, searchLoads := #[`Init.Prelude]}
+    return w
+  -- a trace written before searchFree was (version 1) is refused by its version
+  expectRule failures "a version 1 trace" "version" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace (traceBytes? := some (w.trace.encode.set! 4 1))
     return w
   expectRule failures "a runtime that could not be measured" "uncacheable:runtime" fun dir => do
     let w ← mkWorld dir

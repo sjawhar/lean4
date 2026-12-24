@@ -33,8 +33,9 @@ def modRecord (m : Name) (imports : Array Import := #[]) : Contrib :=
 part. -/
 def viewsOf (c : Contrib) : Array View := if c.isModule then #[.exported, .private, .ir] else #[.plain]
 
-/-- The answer to `q` for a root that imports `imports`, over the records `recs`; no module has artifacts, so each is a
-toolchain module, whose manifest lists the exact SHA-256 `exact?` of each file. -/
+/-- The answer to `q` for a root that imports `imports`, over the records `recs`; each module's `importArts` entry has
+origin `toolchain` (its parts as a toolchain module has them: a `module` file's three `.olean` parts and its IR, any
+other file's `.olean`), whose manifest lists the exact SHA-256 `exact?` of each file. -/
 def answerIn (recs : Array Contrib) (imports : Array Import) (q : Question) (githash := "g")
     (rootIsModule := false) (exact? : String → Option String := fun _ => none) : IO Answer := do
   let memo ← Memo.new
@@ -42,7 +43,13 @@ def answerIn (recs : Array Contrib) (imports : Array Import) (q : Question) (git
     let some c := recs.find? (·.module == m) | throw <| IO.userError s!"no record of {m}"
     let c := c.withViews (viewsOf c)
     return {contrib := c, sha256 := sha256Bytes c.encode, path := s!"{m}.qcontrib"}
-  let closure ← Closure.ofSetup {name := `Root} src imports rootIsModule
+  let importArts : NameMap ImportArtifacts := recs.foldl (init := {}) fun arts c =>
+    let f (ext : String) : System.FilePath := s!"{c.module}.{ext}"
+    arts.insert c.module {
+      toArrays := if c.isModule then #[#[f "olean", f "olean.server", f "olean.private"], #[f "ir.sig", f "ir"]]
+        else #[#[f "olean"]]
+      origin? := some .toolchain }
+  let closure ← Closure.ofSetup {name := `Root, importArts} src imports rootIsModule
   let a ← Answerer.ofClosure closure githash memo exact?
   a.answer q
 
