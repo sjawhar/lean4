@@ -1283,6 +1283,23 @@ ke_join_twin_s0() { ke_files; }
 ke_join_twin_s1() { uf_w T/Add2.lean 'import T.Reg' 'run_cmd addEci `j 2'; ke_files Add2; }
 ke_join_twin_check() { uf_expect T.Imp keep; }
 
+# Control: `getState` on a keyed-entries extension is refused. `Imp` finds `eciLike` in the registry of persistent
+# extensions and reads its whole state: the read is refused (a panic and a refusal record in `Imp`'s `sealedReads`), so
+# `Imp` is not kept, and `T`, which imports it, compiles with `sealed-closure` naming `T.Imp`. Without the refusal the
+# read would only record the whole state, and `T` would be kept.
+ke_getstate_imp() {
+  uf_w T/Imp.lean 'import T.Mid' \
+    '#eval show Lean.CoreM Unit from do' \
+    '  let exts ← Lean.persistentEnvExtensionsRef.get' \
+    '  for e in exts do' \
+    '    if (toString e.name).endsWith "eciLike" then' \
+    '      let _ := e.getState (← Lean.getEnv)' \
+    '      Lean.logInfo m!"read {e.name}"'
+}
+ke_getstate_s0() { ke_files; ke_getstate_imp; }
+ke_getstate_s1() { uf_w T/Add2.lean 'import T.Reg' 'run_cmd addEci `j 2'; ke_files Add2; ke_getstate_imp; }
+ke_getstate_check() { uf_expect T.Imp notkeep; uf_expect T compile sealed-closure; uf_expect_field T provider T.Imp; }
+
 # (b) Throwing-callback control: `Thr` registers `thrExt` the ordinary way (`registerPersistentEnvExtension`, its own
 # import callback, which throws on an entry of value 13); `Add2` joins with such an entry. The callback's import-time
 # read of the entries makes every importer depend on them: `Imp`, which also imports `Thr`, compiles. The keyed twin
@@ -1379,4 +1396,5 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
   seal_read seal_read_twin seal_breach seal_breach_twin st_trunc st_trunc_twin cg_disable cg_raise
   ref_entry ref_entry_twin ref_extra ref_extra_twin mf_unused mf_unused_twin mf_type mf_type_twin
-  ia_attr_join ia_attr_join_twin hd_constnames hd_constnames_twin ke_join ke_join_twin ke_throw ke_key ke_allimp ke_irimp"
+  ia_attr_join ia_attr_join_twin hd_constnames hd_constnames_twin ke_join ke_join_twin ke_throw ke_key ke_allimp ke_irimp
+  ke_getstate"
