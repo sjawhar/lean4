@@ -7,29 +7,27 @@
 #   required CASE     the outcome the case requires: NO GAP, KEPT, COMPILE (NO GAP, where the edit need not change
 #                     what a fresh build of N prints: N must compile again all the same), or VALUE <v> (a value case,
 #                     below)
-#   precondition CASE FILE  (optional) whether the fresh cutoff-on build in FILE ran as the case needs; a case that
+#   precondition CASE FILE  (optional) whether the fresh reference build in FILE ran as the case needs; a case that
 #                     fails it is INVALID
-#   fresh_cutoff CASE (optional) true when the case's fresh state-0 and state-1 builds must run with the cutoff on too,
-#                     for a value that only a compile with the cutoff on prints (default false)
-# Per case: fresh cutoff-off builds of states 0 and 1, a fresh cutoff-on build of state 1 (the reference), then state
-# 0 with the cutoff on, the edit and state 1 with the cutoff on, in one tree. The value is read from the job block of
-# T.N in the `lake build -v` output only, so that another module's output (M's own compile prints the same markers)
-# cannot stand in for it. A case prints `RESULT[CASE]: <outcome>: ...`, the observed value quoted first and the fresh
-# reference second. Outcomes: GAP (state 1 kept N, whose replayed value differs from the reference), NO GAP (state 1
-# recompiled N, which printed the reference), KEPT (kept, and the reference prints the same), INVALID (a fresh build
-# failed or has no job for N, a build printed no value for N, the edit changes nothing a fresh build prints where the
-# case requires NO GAP, or a cutoff-on build failed), UNKNOWN (anything else). A value case (`VALUE <v>`) builds state
-# 0 once with the cutoff off and prints `RESULT[CASE]: VALUE <value>`. The test fails unless every case gives the
-# outcome it requires, and when it ran no case.
-unset LAKE_USAGE_CUTOFF LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
+# Per case: fresh builds of states 0 and 1, a fresh build of state 1 through the route under test (the reference), then
+# state 0, the edit and state 1 through that route in one tree, where Lake decides N against the store state 0 wrote.
+# Each fresh build is in a tree of its own, whose store is empty. The value is read from the job block of T.N in the
+# `lake build -v` output only, so that another module's output (M's own compile prints the same markers) cannot stand
+# in for it. A case prints `RESULT[CASE]: <outcome>: ...`, the observed value quoted first and the fresh reference
+# second, with N's decision (DECISION.json). Outcomes: GAP (state 1 kept N, whose replayed value differs from the
+# reference), NO GAP (state 1 recompiled N, which printed the reference), KEPT (kept, and the reference prints the same),
+# INVALID (a fresh build failed or has no job for N, a build printed no value for N, the edit changes nothing a fresh
+# build prints where the case requires NO GAP, or a build through the route failed), UNKNOWN (anything else). A value
+# case (`VALUE <v>`) builds state 0 once and prints `RESULT[CASE]: VALUE <value>`. The test fails unless every case
+# gives the outcome it requires, and when it ran no case.
 unset LAKE_REMOTE_EXEC LAKE_REMOTE_EXEC_CLIENT LAKE_REMOTE_EXEC_FALLBACK LAKE_REMOTE_EXEC_LOG LAKE_RESTORE_ARTIFACTS
 export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 MOD=T.N
 HARNESS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# CUTOFF_VIA=service (default local): every cutoff-on build compiles through Lake's service mode against the local
-# fake service of the remoteExec tests (remoteExec/fake_lean_remote.py), with no local fallback, as LINUX-2390's U1
-# runs its cases; the cutoff-off builds stay local. A case whose fresh cutoff-on build, or whose state 0, compiled N
-# anywhere but in the service is INVALID.
+# CUTOFF_VIA=service (default local): the route under test compiles through Lake's service mode against the local fake
+# service of the remoteExec tests (remoteExec/fake_lean_remote.py), with no local fallback, as LINUX-2390's U1 runs its
+# cases; the other fresh builds stay local. A case whose fresh reference build, or whose state 0, compiled N anywhere
+# but in the service is INVALID.
 CUTOFF_VIA=${CUTOFF_VIA:-local}
 # MODULE_FIXTURES=1: every Lean file of a case's packages is made a `module` file (usageCutoffCompiled/modulize.py)
 # after state 0's files are written and again after the edit, as usageCutoffCompiled's harness does, so that a file the
@@ -75,21 +73,20 @@ value() {
 # token: the last `value=<v>;` of a block (stdin), the value of a case whose N prints one
 token() { grep -oE 'value=[^;]*;' | tail -n 1; }
 
-# build DIR CUTOFF OUT: lake build -v T.N in DIR with the cutoff on or off, output to OUT; the exit status. Through
-# the service (CUTOFF_VIA=service), the service's request log is OUT.requests.
+# build DIR ROUTE OUT: lake build -v T.N in DIR, through the route under test (ROUTE = true) or locally (false),
+# output to OUT, its decision records to OUT.dec.jsonl; the exit status. Through the service (CUTOFF_VIA=service), the
+# service's request log is OUT.requests.
 build() {
   local rc=0 w=$PWD
   if [ "$2" = true ] && [ "$CUTOFF_VIA" = service ]; then
-    (cd "$1" && LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=1 LAKE_REMOTE_EXEC=grpc://fake:1 \
+    (cd "$1" && LAKE_USAGE_DECISIONS="$w/$3.dec.jsonl" LAKE_REMOTE_EXEC=grpc://fake:1 \
       LAKE_REMOTE_EXEC_CLIENT="$HARNESS_DIR/../remoteExec/fake_lean_remote.py" \
       LAKE_REMOTE_EXEC_TOOLCHAIN=sha256:0000000000000000000000000000000000000000000000000000000000000001 \
       LAKE_REMOTE_EXEC_SYSROOT="$(lean --print-prefix)" LAKE_REMOTE_EXEC_FALLBACK=fail \
       FAKE_CAS="$w/$1.svc-cas" FAKE_LOG="$w/$3.requests" LAKE_CACHE_DIR="$w/$1.svc-cache" \
       $LAKE build -v "$MOD") > "$3" 2>&1 || rc=$?
-  elif [ "$2" = true ]; then
-    (cd "$1" && LAKE_USAGE_CUTOFF=true LAKE_USAGE_CUTOFF_TRACE=1 $LAKE build -v "$MOD") > "$3" 2>&1 || rc=$?
   else
-    (cd "$1" && LAKE_USAGE_CUTOFF=false $LAKE build -v "$MOD") > "$3" 2>&1 || rc=$?
+    (cd "$1" && LAKE_USAGE_DECISIONS="$w/$3.dec.jsonl" $LAKE build -v "$MOD") > "$3" 2>&1 || rc=$?
   fi
   return $rc
 }
@@ -115,68 +112,66 @@ run_case() {
   local c=$1 want rcf0=0 rcf1=0 rcr=0 rc=0
   want=$(required "$c")
   case "$want" in VALUE*) run_value_case "$c"; return ;; esac
-  local fc=false
-  declare -F fresh_cutoff > /dev/null && fc=$(fresh_cutoff "$c")
-  fixture "$c-f0" "$c" 0; build "$c-f0" "$fc" "$c-f0.out" || rcf0=$?
-  fixture "$c-f1" "$c" 1; build "$c-f1" "$fc" "$c-f1.out" || rcf1=$?
+  fixture "$c-f0" "$c" 0; build "$c-f0" false "$c-f0.out" || rcf0=$?
+  fixture "$c-f1" "$c" 1; build "$c-f1" false "$c-f1.out" || rcf1=$?
   fixture "$c-r1" "$c" 1; build "$c-r1" true "$c-r1.out" || rcr=$?
   local f0 f1 r1
   f0=$(value "$c-f0.out" "$c"); f1=$(value "$c-f1.out" "$c"); r1=$(value "$c-r1.out" "$c")
-  echo "--- $c: N's block, fresh state 0 (cutoff on: $fc)"; block "$c-f0.out"
-  echo "--- $c: N's block, fresh state 1 (cutoff on: $fc)"; block "$c-f1.out"
-  echo "--- $c: N's block, fresh cutoff-on state 1 (reference)"; block "$c-r1.out"
+  echo "--- $c: N's block, fresh state 0"; block "$c-f0.out"
+  echo "--- $c: N's block, fresh state 1"; block "$c-f1.out"
+  echo "--- $c: N's block, fresh state 1 through the route under test (reference)"; block "$c-r1.out"
   if [ "$rcf0" -ne 0 ] || [ "$rcf1" -ne 0 ] || [ "$rcr" -ne 0 ] ||
      [ -z "$(verb "$c-f0.out")" ] || [ -z "$(verb "$c-f1.out")" ] || [ -z "$(verb "$c-r1.out")" ]; then
     cat "$c-f0.out" "$c-f1.out" "$c-r1.out"
-    echo "RESULT[$c]: INVALID: a fresh build failed or has no job for N (cutoff off: state 0 exit $rcf0 '$f0', state 1 exit $rcf1 '$f1'; cutoff on: state 1 exit $rcr '$r1')"
+    echo "RESULT[$c]: INVALID: a fresh build failed or has no job for N (state 0 exit $rcf0 '$f0', state 1 exit $rcf1 '$f1'; reference state 1 exit $rcr '$r1')"
     return
   fi
   # A value missing from a build that has a job for N means the case did not run as written (a lost race, an output
   # left out): no outcome can be read from it
   if [ "$f0" = "(none)" ] || [ "$f1" = "(none)" ] || [ "$r1" = "(none)" ]; then
-    echo "RESULT[$c]: INVALID: a fresh build printed no value for N (cutoff off: state 0 '$f0', state 1 '$f1'; cutoff on: state 1 '$r1')"
+    echo "RESULT[$c]: INVALID: a fresh build printed no value for N (state 0 '$f0', state 1 '$f1'; reference state 1 '$r1')"
     return
   fi
   if declare -F precondition > /dev/null && ! precondition "$c" "$c-r1.out"; then
-    echo "RESULT[$c]: INVALID: the fresh cutoff-on build does not meet the case's precondition"
+    echo "RESULT[$c]: INVALID: the fresh reference build does not meet the case's precondition"
     return
   fi
   if [ "$CUTOFF_VIA" = service ] && ! served "$c-r1.out.requests"; then
     cat "$c-r1.out"
-    echo "RESULT[$c]: INVALID: the fresh cutoff-on build did not compile N through the service"
+    echo "RESULT[$c]: INVALID: the fresh reference build did not compile N through the service"
     return
   fi
   if [ "$want" = "NO GAP" ] && [ "$f0" = "$f1" ]; then
-    echo "RESULT[$c]: INVALID: the edit changes nothing N prints ('$f0' in both fresh cutoff-off builds)"
+    echo "RESULT[$c]: INVALID: the edit changes nothing N prints ('$f0' in both fresh builds)"
     return
   fi
   fixture "$c" "$c" 0
   build "$c" true "$c-s0.out" || rc=$?
-  if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "RESULT[$c]: INVALID: state 0 with the cutoff on failed (exit $rc)"; return; fi
+  if [ "$rc" -ne 0 ]; then cat "$c-s0.out"; echo "RESULT[$c]: INVALID: state 0 through the route failed (exit $rc)"; return; fi
   if [ "$CUTOFF_VIA" = service ] && ! served "$c-s0.out.requests"; then
     cat "$c-s0.out"
-    echo "RESULT[$c]: INVALID: state 0 with the cutoff on did not compile N through the service"
+    echo "RESULT[$c]: INVALID: state 0 did not compile N through the service"
     return
   fi
   edit "$c" "$c"; modulize "$c"
   build "$c" true "$c-s1.out" || rc=$?
-  echo "--- $c: state 1 with the cutoff on, after state 0 in the same tree"; cat "$c-s1.out"
+  echo "--- $c: state 1 through the route, after state 0 in the same tree"; cat "$c-s1.out"
   local s1 v why
   s1=$(value "$c-s1.out" "$c"); v=$(verb "$c-s1.out")
-  why=$(grep -m1 -oE 'usage cutoff: decision T\.N: .*' "$c-s1.out" | sed "s/'/\"/g")
-  local tail="cutoff off: '$f0' then '$f1'; N's job: ${v:-none}; ${why:-no decision line}"
+  why=$(grep -F "\"module\":\"$MOD\"" "$c-s1.out.dec.jsonl" 2> /dev/null | tail -n 1 | sed "s/'/\"/g")
+  local tail="fresh: '$f0' then '$f1'; N's job: ${v:-none}; ${why:-no decision record}"
   if [ "$rc" -ne 0 ]; then
-    echo "RESULT[$c]: INVALID: state 1 with the cutoff on failed (exit $rc)"
+    echo "RESULT[$c]: INVALID: state 1 through the route failed (exit $rc)"
   elif [ "$s1" = "(none)" ]; then
-    echo "RESULT[$c]: INVALID: state 1 with the cutoff on printed no value for N; $tail"
+    echo "RESULT[$c]: INVALID: state 1 through the route printed no value for N; $tail"
   elif [ "$v" = Built ] && [ "$s1" = "$r1" ]; then
-    echo "RESULT[$c]: NO GAP: state 1 recompiled N, which printed '$s1' as a fresh cutoff-on build of state 1 does; $tail"
+    echo "RESULT[$c]: NO GAP: state 1 recompiled N, which printed '$s1' as the fresh reference build of state 1 does; $tail"
   elif [ "$v" = Replayed ] && [ "$s1" = "$r1" ]; then
-    echo "RESULT[$c]: KEPT: state 1 kept N ('$s1'), and a fresh cutoff-on build of state 1 prints '$r1'; $tail"
+    echo "RESULT[$c]: KEPT: state 1 kept N ('$s1'), and the fresh reference build of state 1 prints '$r1'; $tail"
   elif [ "$v" = Replayed ]; then
-    echo "RESULT[$c]: GAP: state 1 kept N, which printed '$s1', while a fresh cutoff-on build of state 1 prints '$r1'; $tail"
+    echo "RESULT[$c]: GAP: state 1 kept N, which printed '$s1', while the fresh reference build of state 1 prints '$r1'; $tail"
   else
-    echo "RESULT[$c]: UNKNOWN: N's job '$v' printed '$s1', fresh cutoff-on state 1 '$r1'; $tail"
+    echo "RESULT[$c]: UNKNOWN: N's job '$v' printed '$s1', fresh reference state 1 '$r1'; $tail"
   fi
 }
 

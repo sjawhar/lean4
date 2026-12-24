@@ -1,5 +1,5 @@
 # The `lines` group of test.sh, which sources it: the rows of the log line's table (LAKE_REMOTE_EXEC_LOG),
-# L1-L36 with L4b, L5b, L5c, L5d, L5e, L5f, L5g, L5h and L9b, but L8 (remoteExecToolchainMismatch) and L29
+# L1-L37 with L4b, L5b, L5c, L5d, L5e, L5f, L5g, L5h and L9b, but L8 (remoteExecToolchainMismatch) and L29
 # (remoteExecSourceRace). Each row builds in directories of its own under $WORK/lines, and each build writes
 # its lines to a log of its own, which `lines_check.py` checks: one `lean` line for each module of the build,
 # every field with its type, and the row's own rules. L2, L3 and L4 build on L1's tree, Lake cache and
@@ -724,5 +724,14 @@ row_L36() (
   lines L36 --modules "$MODS" --expect 'Rx.A|Rx.M:result=error,code=request' --expect "Rx.B|Rx.C|Rx:$IMPORT_FAILED"
 )
 
+# L37: a fresh tree whose every action the service's cache holds, with a short fetch of Rx.B's `.olean` (the native
+# bridge's short read): the build fails, naming the short read
+row_L37() (
+  build_L1
+  enter L37; log_to L37
+  FAKE_MATERIALIZE_SHORT=Rx/B.olean LAKE_REMOTE_EXEC=grpc://fake:1 test_err "short read" build Rx
+  match_text "materializing" produced.out
+)
+
 run_rows L1 L2 L3 L4 L4b L5 L5d L5i L5b L5e L5f L5g L5h L5c L6 L7 L9 L9b L10 L11 L12 L13 L14 L15 L16 L17 L18 L19 L20 \
-  L21 L22 L23 L24 L25 L26 L27 L28 L30 L31 L32 L33 L34 L35 L36
+  L21 L22 L23 L24 L25 L26 L27 L28 L30 L31 L32 L33 L34 L35 L36 L37

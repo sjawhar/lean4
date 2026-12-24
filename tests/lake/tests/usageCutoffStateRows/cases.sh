@@ -1,8 +1,9 @@
 # Whole state reads (LINUX-4034's reflExt and commandElabAttribute findings,
 # dispatch://LINUX-4034/comment/45290a6f-22ef-4378-9027-649ff19d4fd0): a module that reads an extension's state whole
-# records the digest of the closure's rows of that extension, in the order the compile loaded the modules. Lake must
-# digest the same rows in the same order, so that B is kept when Z, which B imports, gains a declaration that adds no
-# row (`*_def`), and compiles on that read when Z gains an entry of the extension (`*_new`, the controls).
+# asks the `whole` question of that extension, whose answer is the digest of the closure's rows of it in the order the
+# compile loaded the modules. Lake must answer it from the same rows in the same order, so that B is kept when Z, which
+# B imports, gains a declaration that adds no row (`*_def`), and compiles on that question when Z gains an entry of the
+# extension (`*_new`, the controls).
 #
 # `sr_refl_*`: plain files. B's `rfl` on relations with `@[refl]` lemmas reads `Lean.Meta.Rfl.reflExt` whole, whose rows
 # are R1's and R2's.
@@ -21,12 +22,10 @@ sr_refl_def_c_check() { sr_reason; rd_kept; }
 sr_refl_new_s0() { sr_files; }
 sr_refl_new_s1() { sr_z $'def R3 (a b : Nat) : Prop := a = b\n@[refl] theorem R3.refl (a : Nat) : R3 a a := rfl'; }
 sr_refl_new_c_check() { sr_reason; sr_read_states Lean.Meta.Rfl.reflExt; }
-# B compiled on its whole read of extension `$1`, as the trace's reason for B gives it.
-sr_read_states() {
-  rd_built && grep -qE "usage cutoff: decision T\.B: compile: the ${1//./\\.} entries of its closure changed$" "$(rd_log 1)"
-}
-# Prints B's decision of the state-1 build (LAKE_USAGE_CUTOFF_TRACE), so that a run shows why B compiled or was kept.
-sr_reason() { grep -E 'usage cutoff: decision T\.B: ' "$(rd_log 1)" | sed 's/^/REASON /' || echo 'REASON none for T.B'; }
+# B compiled on its whole read of extension `$1`: its decision names the `whole` question of `$1`.
+sr_read_states() { rd_built && usage_compiled "$(rd_dec 1)" T.B question "whole $1"; }
+# Prints B's decision of the state-1 build, so that a run shows why B compiled or was kept.
+sr_reason() { usage_decision_show "$(rd_dec 1)" T.B | sed 's/^/REASON /'; }
 
 # `module` files, as F0's Iris and Batteries are. B, a `module` file, imports H, then Q, then P publicly; H imports P
 # privately. A `module` file's compile loads only what it can see (`importModulesCore`): P is not loaded where H's
@@ -91,4 +90,3 @@ sr_dep_refl_new_c_check() { sr_reason; sr_read_states Lean.Meta.Rfl.reflExt; }
 
 SR_CASES="sr_refl_def sr_refl_new sr_mod_refl_def sr_mod_refl_new sr_mod_cmd_def sr_mod_cmd_new
   sr_dep_refl_def sr_dep_refl_new"
-export LAKE_USAGE_CUTOFF_TRACE=1
