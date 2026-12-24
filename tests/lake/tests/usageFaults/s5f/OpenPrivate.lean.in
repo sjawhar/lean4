@@ -1,6 +1,7 @@
 -- leanprover-community/batteries 4453b52d2468f4c346a8711d728c0742e7483c9b, Batteries/Tactic/OpenPrivate.lean
--- (Apache 2.0), with the patch that machcsl-riscv's Batteries pin carries for this toolchain
--- (`ModuleIdx` is opaque: `getModuleIdx?` and `==`), for the fault suite's `open private ... from` cases (`cases-s5f.sh`).
+-- (Apache 2.0), with the patches that machcsl-riscv's vendored Batteries carries for this toolchain: `ModuleIdx` is
+-- opaque (`getModuleIdx?`, `==`), and `open private ... from` asks each module for the suffixes it needs
+-- (`Environment.privateNamesIn`). For the fault suite's `open private ... from` cases (`cases-s5f.sh`).
 /-
 Copyright (c) 2021 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
@@ -56,22 +57,27 @@ def elabOpenPrivateLike (ids : Array Ident) (tgts mods : Option (Array Ident))
     let n ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo tgt
     names ← Meta.collectPrivateIn n names
   let env ← getEnv
+  let mut fromMods := #[]
   for mod in mods.getD #[] do
-    let some modIdx := env.moduleIdxForModule? mod.getId
-      | throwError "unknown module {mod}"
+    unless (env.moduleIdxForModule? mod.getId).isSome do
+      throwError "unknown module {mod}"
     addModuleInfo mod
-    for declName in env.declsInModuleIdx modIdx do
-      if isPrivateName declName then
-        names := names.insert declName
+    fromMods := fromMods.push mod.getId
+  -- The private names of the `in` declarations and of the `from` modules that have the suffix `s`, all of them for `s`
+  -- anonymous: each module is asked only for that suffix (`Environment.privateNamesIn`), so that its compile depends on
+  -- those names alone rather than on every imported name's module (`const2ModIdx`).
+  let namesWith (s : Name) : NameSet :=
+    fromMods.foldl (init := names.filter (s.isSuffixOf ·)) fun acc mod =>
+      (env.privateNamesIn mod s).foldl NameSet.insert acc
   let appendNames (msg : MessageData) : MessageData := Id.run do
     let mut msg := msg
-    for c in names do
+    for c in namesWith .anonymous do
       if let some info := env.findConstVal? c then
         msg := msg ++ m!"{mkConst c (info.levelParams.map mkLevelParam)}\n"
       else if let some name := privateToUserName? c then
         msg := msg ++ s!"{name}\n"
     msg
-  if ids.isEmpty && !names.isEmpty then
+  if ids.isEmpty && !(namesWith .anonymous).isEmpty then
     logInfo (appendNames "found private declarations:\n")
   let mut decls := #[]
   for id in ids do
@@ -80,7 +86,7 @@ def elabOpenPrivateLike (ids : Array Ident) (tgts mods : Option (Array Ident))
       /-- finds private declarations `n ++ suff` where `n` resolves and `n ++ suff` realizes -/
       findAll n suff := do
         let mut found := []
-        for c in names do
+        for c in namesWith n do
           if n.isSuffixOf c then
             let (c', ok) ← if suff.isAnonymous then
               pure (c, true)

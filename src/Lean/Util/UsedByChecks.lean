@@ -391,6 +391,24 @@ module under `pfx` has IR for run time. -/
 def noteModulesUnderAnyRuntimeIR {α : Type u} (pfx : @& Name) (x : α) : α :=
   if Internal.isStage0 () then x else noteModulesUnderAnyRuntimeIRNative pfx x
 
+@[never_extract, extern "lean_usage_note_private"]
+def notePrivateNative {α : Type u} (n : @& Name) (x : α) : α := x
+
+/-- Records the `private` question of `n` (C1 row 30): the closure modules whose effective import has `importAll` and
+that declare the private name of `n`, or of a prefix of `n` (`Lean.privateKeys`), under their own private prefix. -/
+@[inline, never_extract]
+def notePrivate {α : Type u} (n : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else notePrivateNative n x
+
+@[never_extract, extern "lean_usage_note_private_in"]
+def notePrivateInNative {α : Type u} (mod sfx : @& Name) (x : α) : α := x
+
+/-- Records the `privateIn` question of `mod` and `sfx` (C1 row 32): the private names that `mod` provides with the
+suffix `sfx`, all of them for `sfx` anonymous. -/
+@[inline, never_extract]
+def notePrivateIn {α : Type u} (mod sfx : @& Name) (x : α) : α :=
+  if Internal.isStage0 () then x else notePrivateInNative mod sfx x
+
 @[extern "lean_usage_found_names"]
 private def foundNamesNative : BaseIO (Array Name) := pure #[]
 @[inline] def foundNames : BaseIO (Array Name) :=
@@ -453,7 +471,8 @@ that command. `kind` names the recorder (`src/library/usage_digest.cpp`, `attrib
 `noteToolchainInfo`, 17 `noteModulesUnderAnyRuntimeIR` (the prefix), 18 `noteFoundIn` through the public base's view,
 19 `noteFoundIn` through the private base's view and `noteFoundPrivate`, 20 `noteFoundProvider`, 21 `noteResolvedIn`
 (and the lookup of 18) through the public base's view, 22 `noteResolvedIn` (and the lookup of 19) through the private
-base's view, 23 `noteImportAllModules`. An absent key is `Name.anonymous`. -/
+base's view, 23 `noteImportAllModules`, 30 `notePrivate`, 32 `notePrivateIn` (module, suffix). An absent key is
+`Name.anonymous`. -/
 structure AttributedRead where
   cmd : UInt64
   kind : UInt8

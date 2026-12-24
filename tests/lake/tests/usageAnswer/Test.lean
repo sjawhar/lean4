@@ -198,6 +198,63 @@ def views (failures : IO.Ref (Array String)) : IO Unit := do
       hasIR := true })
     "views: the IR-only import has no data"
 
+/-- `private` (C1 row 30) over a root `module` file, and `privateIn` (row 32). A record's private kernel constant `P`
+under its own private prefix makes it hold `P` (`Contrib.items`). -/
+def privates (failures : IO.Ref (Array String)) : IO Unit := do
+  let row (v : View) (n : Name) (kinds : UInt8 := 1) : ConstRow := {view := v, name := n, kinds}
+  let priv (m : Name) (ns : Array Name) (kinds : UInt8 := 1) : Contrib :=
+    {modRecord m with consts := ns.map fun n => row .private (mkPrivateNameCore m n) kinds}
+  let p1 := priv `P1 #[`Ns.foo]
+  let p2 := priv `P2 #[`Ns.foo]
+  let b := priv `B #[`Ns.bar]
+  let x := priv `X #[`Ns.foo] (kinds := 2)
+  -- `G` persists a theorem realized for `P1`'s `Ns.foo`, under `P1`'s prefix: that makes `G` hold nothing
+  let g := {modRecord `G with consts := #[row .private (mkPrivateNameCore `P1 `Ns.foo.congr_simp)]}
+  let p1c := priv `P1 #[`Ns.foo, `Ns.foo.congr_simp]
+  let all (m : Name) : Import := {module := m, importAll := true}
+  let plain (m : Name) : Import := {module := m}
+  let ans (recs : Array Contrib) (imports : Array Import) (n : Name) : IO Digest :=
+    return (← answerIn recs imports (ask {kind := .private, names := #[n]}) (rootIsModule := true)).digest
+  let recs := #[p1, p2, b, g, x]
+  let one ← ans recs #[all `P1] `Ns.foo
+  check failures ((← ans recs #[all `B] `Ns.foo) == Digest.absent) "private Ns.foo: absent when no module holds it"
+  check failures (one != Digest.absent) "private Ns.foo: present when an `import all` module declares it"
+  check failures ((← ans recs #[all `P1, all `B] `Ns.foo) == one)
+    "private Ns.foo: a module with nothing under the key joining keeps it (R2)"
+  check failures ((← ans recs #[all `B, all `P1] `Ns.foo) == one)
+    "private Ns.foo: an unrelated module moving keeps it"
+  check failures ((← ans recs #[all `P1, plain `P2] `Ns.foo) == one)
+    "private Ns.foo: a holder imported without `import all` is left out"
+  check failures ((← ans recs #[all `P1, all `X] `Ns.foo) == one)
+    "private Ns.foo: a compiled name without the kernel bit holds nothing"
+  let two ← ans recs #[all `P1, all `P2] `Ns.foo
+  check failures (two != one) "private Ns.foo: a second holder joining changes it"
+  check failures ((← ans recs #[all `P2, all `P1] `Ns.foo) != two)
+    "private Ns.foo: two holders swapping change it (R3)"
+  check failures ((← ans recs #[all `P1] `Ns.foo.congr_simp) != Digest.absent)
+    "private Ns.foo.congr_simp: a module declaring the prefix Ns.foo holds it"
+  check failures ((← ans recs #[all `G] `Ns.foo.congr_simp) == Digest.absent)
+    "private Ns.foo.congr_simp: a module persisting another module's private name holds nothing"
+  check failures ((← ans #[p1c] #[all `P1] `Ns.foo.congr_simp) != (← ans recs #[all `P1] `Ns.foo.congr_simp))
+    "private Ns.foo.congr_simp: the holder declaring the name itself besides its prefix changes it"
+  -- `privateIn` over plain files: the private names a module lists with a suffix
+  let pl (m : Name) (ns : Array Name) : Contrib :=
+    {record m with consts := ns.map fun n => row .plain (mkPrivateNameCore m n)}
+  let inP (recs : Array Contrib) (imports : Array Name) (sfx : Name) : IO Digest :=
+    return (← answerOf recs imports (ask {kind := .privateIn, names := #[`P, sfx]})).digest
+  let p := pl `P #[`Ns.foo, `Ns2.bar]
+  let base ← inP #[p] #[`P] `foo
+  check failures (base != Digest.absent) "privateIn P foo: P's private Ns.foo"
+  check failures ((← inP #[pl `P #[`Ns.foo, `Ns2.bar, `Ns2.foo]] #[`P] `foo) != base)
+    "privateIn P foo: a second private name of P with the suffix changes it"
+  check failures ((← inP #[pl `P #[`Ns.foo, `Ns2.bar, `baz]] #[`P] `foo) == base)
+    "privateIn P foo: a private name of P with another suffix keeps it"
+  check failures ((← inP #[p, pl `J #[`Ns.foo]] #[`J, `P] `foo) == base)
+    "privateIn P foo: another module joining with a private name of that suffix keeps it"
+  check failures ((← inP #[p] #[`P] .anonymous) != base) "privateIn P (anonymous): every private name of P"
+  check failures ((← inP #[p, pl `J #[`Ns.foo]] #[`J] `foo) == Digest.absent)
+    "privateIn P foo: absent when P is not in the closure"
+
 def main : IO UInt32 := do
   let failures ← IO.mkRef #[]
   for k in keyedCases do keyed failures k
@@ -377,6 +434,7 @@ def main : IO UInt32 := do
   let whole ← answerIn recs #[rt `Other, {module := `Lean.X, importAll := true}] {kind := .modules}
     (rootIsModule := true)
   check failures (whole.digest != ia) "modules: the whole list is another question than its `importAll` part"
+  privates failures
   views failures
   let fs ← failures.get
   if fs.isEmpty then
