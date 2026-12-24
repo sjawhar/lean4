@@ -18,6 +18,7 @@ import Lean.Compiler.MetaAttr
 import Lean.Compiler.IR.CompilerM
 import Lean.CoreM
 import Lean.Util.ToolchainDigest
+import Lean.Util.ModuleUsage.Kinds.Extra
 public section
 
 /-!
@@ -47,6 +48,8 @@ structure ReadSnapshot where
   specLookups : Array Expr
   /-- The extra module uses of commands whose environment was discarded (`Lean.extraModUsesByChecks`). -/
   extraModUses : Array ExtraModUse
+  /-- Every extra module use with its cause and its declaration (`Lean.extraModUseCauses`). -/
+  extraCauses : Array (Name × ExtraUseCause × Name)
   /-- Whether the compile ran code or read state no used name covers (`Lean.compilerCodeSeen`). -/
   compilerCode : Bool
   /-- The unification hints that matched inside a compile (`Lean.compileHints`). -/
@@ -62,7 +65,8 @@ def ReadSnapshot.take : BaseIO ReadSnapshot := do
   return {
     reads := ← attributedReads, interpreted := ← usedNames, declConsts := ← declConstNames
     specLookups := ← lookedUpSpecKeys
-    extraModUses := (← extraModUsesByChecks).toArray, compilerCode := ← compilerCodeSeen
+    extraModUses := (← extraModUsesByChecks).toArray, extraCauses := ← extraModUseCauses
+    compilerCode := ← compilerCodeSeen
     compileHints := ← Lean.compileHints, heartbeatsExhausted := ← Core.heartbeatExhausted
     githashReadUnhooked := Lean.githashReadUnhooked () }
 
@@ -490,6 +494,15 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
     -- a toolchain module's record gives no `extra` item: the compile identity or `Answer.outside` binds it
     if c.own[i]!.isSome then return (.absent, #[])
     if c.loaded i == .ir then return (.absent, #[s!"no moduleDigest:{n}:ir"])
+    if q.field == .decl then
+      -- a declaration's node digest in the module's loaded view, absent where that view provides no such name, as
+      -- `Contrib.items` gives it from the view's `consts` rows
+      let d := q.names[1]!
+      let some (digestAt, exactAt) := c.digestsIn? i (c.loaded i)
+        | return (.absent, #[s!"no digests:{n}:{(c.loaded i).label}"])
+      let (kernel, extra) := importedOwnProvides c.env (c.idx i)
+      if kindsIn kernel extra d == 0 then return (.absent, #[])
+      return ((constItem digestAt exactAt d).elim .absent fun (sem, _) => Answer.first #[(n, sem)], #[])
     match importedModuleDigest? c.env (c.idx i) with
     | some d => return (Answer.first #[(n, d)], #[])
     | none => return (.absent, #[s!"no moduleDigest:{n}"])
@@ -645,17 +658,17 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
       asked := asked.ask { kind := .resolve, names := #[d], selector := .provider } 1
       if (env.getModuleIdxFor? d).isSome then
         asked := asked.ask { kind := .const, names := #[d], selector := .privateConst, field } 1
-  -- extra module uses: every closure module when the compile ran code no used name covers
+  -- extra module uses, each by its cause: every closure module when the compile ran code no used name covers
   let s := state env
   let importedHint := snap.compileHints.toList.any fun n =>
     let r? := env.getModuleIdxFor? n
     r?.any (s.hasEntries ·) || (env.getKernelDeclarersIfOther? n r?).any (·.any (s.hasEntries ·))
-  let extraMods : Array Name := if snap.compilerCode || importedHint then env.header.moduleNamesRaw
-    else ((getLocalExtraModUses env) ++ snap.extraModUses).map (·.module)
-  for m in extraMods do
+  let extraMods := ((getLocalExtraModUses env) ++ snap.extraModUses).map (·.module)
+  for q in extraQuestions extraMods snap.extraCauses (snap.compilerCode || importedHint) env.header.moduleNamesRaw do
+    let m := q.names[0]!
     -- a compiler module's every byte is in the compile identity (`compilerDigest`)
     if env.header.moduleName2Idx.contains m && !(inputs.toolchainModules.contains m && isCompilerModule m) then
-      asked := asked.ask { kind := .extra, names := #[m], selector := .loaded } 1
+      asked := asked.ask q 1
   for key in snap.specLookups do
     let d := specKeyDigest key
     asked := asked.ask { kind := .spec, words := #[d.hi, d.lo], selector := .loaded } 1
