@@ -71,12 +71,13 @@ def main : IO UInt32 := do
   let .ok base := Json.parse compile >>= CompileSpec.fromJson?
     | check failures false "COMPILE.json parses"; return 1
   let id0 := compileIdentity base
-  let sha (c : Char) := (Sha256.ofHex? (String.ofList (List.replicate 64 c))).get!
+  let sha (c : Char) := sha256Bytes s!"{c}".toUTF8
   let otherArts : NameMap ImportArtifacts := {}
   let otherArts := otherArts.insert `Demo.A (.ofArrays #[#["/elsewhere/Demo/A.olean"]])
   let same : Array (String × CompileSpec) := #[
     ("an importArts path", {base with setup := {base.setup with importArts := otherArts}}),
-    ("a producer digest of an import's record", {base with contribDigests := base.contribDigests.insert `Demo.A (sha '9')}),
+    ("a producer digest of an import's record",
+      {base with contribDigests := base.contribDigests.insert `Demo.A (sha '9')}),
     ("LEAN_PATH", {base with
       leanPath := #["/elsewhere"], env := base.env.map fun (k, v) => (k, if k == "LEAN_PATH" then "/elsewhere" else v)}),
     ("PATH", {base with env := base.env.map fun (k, v) => (k, if k == "PATH" then "/bin" else v)}),
