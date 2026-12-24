@@ -450,7 +450,7 @@ public def Rule.toString : Rule → String
   | .storeUnreadable => "store-unreadable"
   | .version => "version"
   | .noEntry => "no-entry"
-  | .uncacheable _ => "uncacheable"
+  | .uncacheable f => s!"uncacheable:{f.label}"
   | .question => "question"
   | .io => "io"
   | .toolchainUnverified => "toolchain-unverified"
