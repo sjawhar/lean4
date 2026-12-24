@@ -99,7 +99,10 @@ EOF
 }
 build_with() {  # build_with TOOLCHAIN DIR CACHE DECISIONS
   (cd "$2" && env PATH="$1/bin:$CLEAN_PATH" LAKE_CACHE_DIR="$3" LAKE_ARTIFACT_CACHE=false LAKE_USAGE_DECISIONS="$4" \
-    "$1/bin/lake" build -v) > "$4.log" 2>&1 || { echo "FAILURE: the build in $2 failed"; tail -n 40 "$4.log"; exit 1; }
+    "$1/bin/lake" build -v) > "$4.log" 2>&1 || {
+    echo "FAILURE: the build in $2 failed; its errors:"
+    grep -E -B2 -A6 'error|✖' "$4.log" | head -n 120
+    exit 1; }
 }
 verdict() {  # verdict DECISIONS MODULE: keep, compile:<rule>, or none (`usage_decision`)
   local v
