@@ -86,7 +86,7 @@ st=$(fresh_store m3)
 g0=$(ctl "$st" generation)
 run m3 "$work" usage audit clean --commit "$commit" --manifest "$work/cut-b.json" --clean-manifest "$work/clean.json" \
   --confirm-manifest "$work/clean.json" --confirm-manifest "$work/clean.json" --store "$st"
-if [ $rc = 1 ] && has m3 "usage audit: differs: B (" && has m3 "(confirmed)" &&
+if [ $rc = 1 ] && has m3 "usage audit: differs: B: olean (confirmed)" &&
     has m3 "usage audit: 3 kept modules recompiled, 1 differ" && [ "$(ctl "$st" enabled)" = false ] &&
     [ "$(ctl "$st" generation)" = $((g0 + 1)) ] && ctl "$st" reason | grep -q "clean audit of $commit.*B (olean)"
 then ok "m3: a planted wrong keep, confirmed by two fresh compiles: exit 1, disabled at generation $((g0 + 1))"
@@ -96,7 +96,7 @@ st=$(fresh_store m4)
 before=$(digest "$st/ctl/cutoff")
 run m4 "$work" usage audit clean --commit "$commit" --manifest "$work/cut-b.json" --clean-manifest "$work/clean.json" \
   --confirm-manifest "$work/clean.json" --confirm-manifest "$work/fresh-b2.json" --store "$st"
-if [ $rc = 0 ] && has m4 "usage audit: nondeterministic: B (" && has m4 "3 kept modules recompiled, 0 differ" &&
+if [ $rc = 0 ] && has m4 "usage audit: nondeterministic: B: olean" && has m4 "3 kept modules recompiled, 0 differ" &&
     [ "$(digest "$st/ctl/cutoff")" = "$before" ]
 then ok "m4: fresh compiles that differ from each other: nondeterministic, the cutoff stays on"
 else fail "m4: exit $rc: $(cat "$work/m4.out"); ctl/cutoff: $(cat "$st/ctl/cutoff")"; fi
@@ -108,7 +108,7 @@ run m5 "$work" usage audit clean --commit "$commit" --manifest "$work/cut-none.j
 
 st=$(fresh_store m6)
 run m6 "$work" usage audit clean --commit "$commit" --manifest "$work/cut.json" --clean-manifest "$work/clean-id.json" --store "$st"
-[ $rc = 0 ] && has m6 "usage audit: not comparable: B (" && has m6 "2 kept modules recompiled, 0 differ" &&
+[ $rc = 0 ] && has m6 "usage audit: not comparable: B: identity 0000" && has m6 "2 kept modules recompiled, 0 differ" &&
   ok "m6: a clean compile of another identity is not comparable" || fail "m6: exit $rc: $(cat "$work/m6.out")"
 
 run m7 "$work" usage audit clean --commit 1111111111111111111111111111111111111111 --manifest "$work/cut.json" \
@@ -124,12 +124,14 @@ else fail "m8: exit $rc: $(cat "$work/m8.out")"; fi
 
 ## Lake mode: a clean `lake build` of a fresh tree at the audited commit
 
-# lake_tree DIR: a fresh tree of the workspace as build 2 saw it, committed; prints its commit.
+# lake_tree DIR: a fresh tree of the workspace as build 2 saw it, committed with fixed names and dates, so that every
+# such tree is the same commit; prints it.
 lake_tree() {
   tree "$1"
   edit_a "$1"
-  (cd "$1" && git init -q && git -c user.name=t -c user.email=t@e add -A && git -c user.name=t -c user.email=t@e commit -qm t &&
-    git rev-parse HEAD)
+  (cd "$1" && export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@e GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@e \
+      GIT_AUTHOR_DATE='2026-01-01T00:00:00Z' GIT_COMMITTER_DATE='2026-01-01T00:00:00Z' &&
+    git init -q && git add -A && git commit -qm t && git rev-parse HEAD)
 }
 l1=$work/l1
 lcommit=$(lake_tree "$l1")
@@ -146,7 +148,7 @@ act edit "$work/lake-cut.json" "$work/lake-cut-b.json" \
   'm["modules"]["B"]["parts"]["olean"] = m["modules"]["C"]["parts"]["olean"]'
 LAKE_CACHE_DIR=$work/l2.cache run l2 "$l2" usage audit clean --commit "$lcommit" --manifest "$work/lake-cut-b.json"
 l2ctl=$work/l2.cache/usage/v1
-if [ $rc = 1 ] && has l2 "usage audit: differs: B (" && has l2 "(confirmed)" && [ "$(ctl "$l2ctl" enabled)" = false ]
+if [ $rc = 1 ] && has l2 "usage audit: differs: B: olean" && has l2 "(confirmed)" && [ "$(ctl "$l2ctl" enabled)" = false ]
 then ok "l2: Lake mode, a planted wrong keep: two recompiles agree with each other, differ from it, the cutoff goes off"
 else fail "l2: exit $rc: $(cat "$work/l2.out"); ctl/cutoff: $(cat "$l2ctl/ctl/cutoff" 2> /dev/null)"; fi
 
@@ -165,9 +167,12 @@ LAKE_CACHE_DIR=$work/l4.cache run l4 "$l4" usage audit clean --commit "$commit" 
 T=$work/target/usage/v1
 S=$work/staging/usage/v1
 t0=1111111111111111111111111111111111111111
-run t-init "$work" usage control init --store "$T" || fail "target init: $(cat "$work/t-init.out")"
-run t-off "$work" usage control disable --reason planted --toolchain $t0 --store "$T" || fail "target disable"
-run s-init "$work" usage control init --store "$S" || fail "staging init"
+run t-init "$work" usage control init --store "$T"
+[ $rc = 0 ] || fail "target init: $(cat "$work/t-init.out")"
+run t-off "$work" usage control disable --reason planted --toolchain $t0 --store "$T"
+[ $rc = 0 ] || fail "target disable: $(cat "$work/t-off.out")"
+run s-init "$work" usage control init --store "$S"
+[ $rc = 0 ] || fail "staging init: $(cat "$work/s-init.out")"
 mkdir -p "$S/manifests/$commit"
 cp "$work/cut.json" "$S/manifests/$commit/buck.json"
 printf '{"createdAt":"2026-12-24T00:00:00Z","nonce":"5eed5eed5eed5eed5eed5eed5eed5eed"}' > "$S/ctl/staging"
@@ -272,10 +277,10 @@ ingest i1 --evidence "$work/ev.json" --commit "$commit" --run 77 --attempt 1
 [ $rc = 0 ] && has i1 "3 kept modules recompiled, 0 differ" && [ "$(digest "$st/ctl/cutoff")" = "$before" ] &&
   ok "i1: a sample whose fresh compiles are the kept entries: nothing written" || fail "i1: exit $rc: $(cat "$work/i1.out")"
 ingest i5 --evidence "$work/ev-nd.json" --commit "$commit" --run 77 --attempt 1
-[ $rc = 0 ] && has i5 "usage audit: nondeterministic: B (" && [ "$(digest "$st/ctl/cutoff")" = "$before" ] &&
+[ $rc = 0 ] && has i5 "usage audit: nondeterministic: B: olean" && [ "$(digest "$st/ctl/cutoff")" = "$before" ] &&
   ok "i5: fresh compiles that differ from each other: nothing written" || fail "i5: exit $rc: $(cat "$work/i5.out")"
 ingest i6 --evidence "$work/ev-entry.json" --commit "$commit" --run 77 --attempt 1
-has i6 "usage audit: not comparable: B (" && [ "$(digest "$st/ctl/cutoff")" = "$before" ] &&
+has i6 "usage audit: not comparable: B: its entry" && [ "$(digest "$st/ctl/cutoff")" = "$before" ] &&
   ok "i6: an entry that is not the module's, read from the store, is not comparable" || fail "i6: $(cat "$work/i6.out")"
 ingest i7 --evidence "$work/ev-tc.json" --commit "$commit" --run 77 --attempt 1
 [ $rc = 2 ] && has i7 "UNKNOWN" && ok "i7: evidence of another toolchain compares nothing: UNKNOWN, 2" ||
@@ -288,7 +293,7 @@ for bad in "--run 78 --attempt 1 --commit $commit" "--run 77 --attempt 2 --commi
     ok "i4: evidence of another run, attempt or commit is refused ($bad)" || fail "i4 ($bad): exit $rc: $(cat "$work/i4.out")"
 done
 ingest i2 --evidence "$work/ev-b.json" --commit "$commit" --run 77 --attempt 1
-if [ $rc = 1 ] && has i2 "usage audit: differs: B (" && [ "$(ctl "$st" enabled)" = false ] &&
+if [ $rc = 1 ] && has i2 "usage audit: differs: B: olean (confirmed)" && [ "$(ctl "$st" enabled)" = false ] &&
     [ "$(ctl "$st" generation)" = $((gi + 1)) ] && ctl "$st" reason | grep -q ingested
 then ok "i2: a mismatch both fresh compiles agree on disables, generation $((gi + 1))"
 else fail "i2: exit $rc: $(cat "$work/i2.out"); ctl/cutoff: $(cat "$st/ctl/cutoff")"; fi

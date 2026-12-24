@@ -395,19 +395,19 @@ public def CleanCounts.of (ms : Array CleanModule) : CleanCounts :=
     | .confirmed _ => {c with compared := c.compared + 1, differ := c.differ + 1}
     | .nondeterministic _ => {c with compared := c.compared + 1, nondeterministic := c.nondeterministic + 1}
 
-/-- The lines an audit prints: one per kept module that is not the same, then
-`usage audit: <N> kept modules recompiled, <D> differ`, or `UNKNOWN` when it compared nothing. -/
+/-- The lines an audit prints: one per kept module that is not the same (`usage audit: differs: <Module>: <parts>
+(confirmed)`, `nondeterministic: <Module>: <parts>`, `not comparable: <Module>: <why>`, `needs confirmation: <Module>`),
+then `usage audit: <N> kept modules recompiled, <D> differ`, or `UNKNOWN` when it compared nothing. The JSON
+(`CleanCounts.json`) names the manifest each module came from. -/
 public def CleanCounts.lines (c : CleanCounts) (ms : Array CleanModule) : Array String := Id.run do
   let mut out := #[]
   for m in ms do
     match m.outcome with
     | .same => pure ()
-    | .notComparable why => out := out.push s!"usage audit: not comparable: {m.module} ({m.source}): {why}"
-    | .needsConfirmation ps =>
-      out := out.push s!"usage audit: needs confirmation: {m.module} ({m.source}): {", ".intercalate ps.toList}"
-    | .confirmed ps => out := out.push s!"usage audit: differs: {m.module} ({m.source}): {", ".intercalate ps.toList} (confirmed)"
-    | .nondeterministic ps =>
-      out := out.push s!"usage audit: nondeterministic: {m.module} ({m.source}): {", ".intercalate ps.toList}"
+    | .notComparable why => out := out.push s!"usage audit: not comparable: {m.module}: {why}"
+    | .needsConfirmation _ => out := out.push s!"usage audit: needs confirmation: {m.module}"
+    | .confirmed ps => out := out.push s!"usage audit: differs: {m.module}: {", ".intercalate ps.toList} (confirmed)"
+    | .nondeterministic ps => out := out.push s!"usage audit: nondeterministic: {m.module}: {", ".intercalate ps.toList}"
   if c.compared == 0 then
     out := out.push s!"usage audit: UNKNOWN: no kept module could be compared ({c.kept} kept, {c.notComparable} not \
       comparable)"

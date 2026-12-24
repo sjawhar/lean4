@@ -331,7 +331,8 @@ def disableOnConfirmed (store : Store) (c : Control) (what : String) (ms : Array
 /-- The parts of `files` (each with its part name), each with the SHA-256 of its bytes, `none` for a file that is not
 there. -/
 def partsOfFiles (files : Array (String × FilePath)) : IO (Array (String × Option Sha256)) :=
-  files.mapM fun (p, f) => do return (p, ← if ← f.pathExists then some <$> sha256File f else pure none)
+  files.mapM fun (p, f) => do
+    if ← f.pathExists then return (p, some (← sha256File f)) else return (p, none)
 
 /-- What `lake usage audit clean` needs of the workspace in Lake mode: it, the build configuration, and the `lake`
 that runs the clean build. -/
@@ -354,7 +355,7 @@ def cleanBuild (lake root buildDir dir : FilePath) : IO (NameMap Sha256) := do
   discard <| store.createLocalControl {enabled := false, generation := 1, store := some (← freshStoreId),
     reason := some "the clean audit's build"}
   let decisions := dir / "decisions.jsonl"
-  let out ← IO.Process.output {cmd := lake.toString, args := #["build"], cwd := root, env := #[
+  let out ← IO.Process.output {cmd := lake.toString, args := #["build"], cwd := some root, env := #[
     ("LAKE_CACHE_DIR", some cache.toString), ("LAKE_ARTIFACT_CACHE", some "false"), ("LAKE_REMOTE_CACHE", none),
     ("LAKE_CACHE_TOKEN_CMD", none), ("LAKE_USAGE_DECISIONS", some decisions.toString)]}
   unless out.exitCode == 0 do
