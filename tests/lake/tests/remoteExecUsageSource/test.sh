@@ -138,15 +138,19 @@ compare_fresh_b() {
   compare_fresh_b "$tree" race-edit
 )
 
-# The replacement reaches B before Lake prepares the request, not just
-# before the fake reads the source. Start with no usage store entry of B.
+# The replacement reaches B before Lake prepares the request, not just before the fake reads the source, and B's
+# compile puts the first source back with `cp -p`: Lake finds the source's stamp moved and fails the build, with no
+# usage store entry of B.
 (
   echo 'race before Lake prepared the request for B'
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   export LAKE_CACHE_DIR="$W/race-before-request.cache" FAKE_CAS="$W/race-before-request.cas"
   tree="$W/race-before-request"
   make_import_race "$tree" -p
-  remote_build race-before-request "$tree" T.B:elabArts
+  status=0
+  remote_build race-before-request "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  match_text 'T/B.lean: source file was modified during the build' "$W/race-before-request.out"
   assert_no_source_key T.B
   test_exp ! -e "$tree/$OUT/B.trace"
   match_text 'compiled rewritten B' "$W/race-before-request.out"
