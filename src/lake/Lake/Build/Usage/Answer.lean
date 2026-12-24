@@ -181,6 +181,10 @@ def Answerer.compute (a : Answerer) (q : Question) : BaseIO Answer := do
         return Answer.unanswered "an item question with no selector"
       else
         let held ← a.holders q
+        -- every closure module contributes to `tables`, `absent` when it has none
+        let held := if kind == .tables then
+            a.closure.modules.map fun cm => (cm.name, (held.find? (·.1 == cm.name)).elim Digest.absent (·.2))
+          else held
         pure (Question.combine q held, held[0]?.map (·.1))
   return {digest, provider?, text := a.text q digest provider?}
 
