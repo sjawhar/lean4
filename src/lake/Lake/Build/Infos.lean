@@ -101,6 +101,9 @@ public structure ModulePreSetup where
   srcMTime : MTime
   /-- The hash of the source's contents as Lake read them (see `Module.recFetchInput`). -/
   srcHash : Hash
+  /-- The source's file stamp (`Lean.Toolchain.stampOf`: device, inode, size, modification and status-change times)
+  when the module's setup was made, before any compile read it; `none` when it could not be read. -/
+  srcStamp? : Option String := none
   srcFile : FilePath
   isModule : Bool
   directImports : Array ModuleImport
