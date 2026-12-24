@@ -24,9 +24,9 @@ A module's compile can observe the file system beyond the inputs Lake hands it: 
 `lean --reads=file` writes every such observation (`Lean.ReadRecord`), as a C compiler writes its dependency file
 (`-MD`), and Lake decides from it whether the compile gets a key (`ModuleReads.ofLeanRecord`). An observation is keyed
 only when the module's key determines its result, scratch when it is of an object the compile itself allocated, and
-any other leaves the module with no key: no usage key, no Lake cache entry, a trace no build matches, and a warning
-that names the first such path, so that the module compiles on every build until its compile observes only what its
-key determines (`needs` declares a file into the key).
+any other leaves the module with no key: no usage store entry, no Lake cache entry, a trace no build matches, and a
+warning that names the first such path, so that the module compiles on every build until its compile observes only what
+its key determines (`needs` declares a file into the key).
 
 The module's record (`ModuleReads`, `Module.readsFile`) says only which of the two the last compile was, and for a
 compile with no key, the first observation that left it without one. It is one of the module's outputs

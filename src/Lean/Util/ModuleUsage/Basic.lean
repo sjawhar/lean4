@@ -79,9 +79,6 @@ and these precise readers, which `import all` this file, may call it: the usage 
 @[never_extract, extern "lean_usage_obj_digests"]
 private opaque objDigests (values : @& Array NonScalar) : Array (Option Digest)
 
-/-- The fixed marker for an absent extension entry or an absent module entry array. -/
-def absentEntryDigest : Digest := ⟨0, 0⟩
-
 /-- The SHA-256 of `bytes`, truncated to a `Digest`. -/
 @[extern "lean_usage_digest_bytes"]
 opaque Digest.ofBytes (bytes : @& ByteArray) : Digest
