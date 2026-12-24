@@ -6,7 +6,6 @@ module
 
 prelude
 public import Lean.Util.ModuleUsage.Trace
-public import Lean.Util.ToolchainDigest
 public import Lake.Build.Usage.Answer
 
 /-!
@@ -61,11 +60,6 @@ public def Rule.toString : Rule → String
 
 public instance : ToString Rule := ⟨Rule.toString⟩
 
-public def renderFlag : TraceFlag → String
-  | .heartbeats => "heartbeats" | .recorderHeap => "recorderHeap" | .incrLoaded => "incrLoaded"
-  | .serverImports => "serverImports" | .sealed => "sealed" | .treeIncomplete => "treeIncomplete" | .io => "io"
-  | .runtime => "runtime"
-
 /--
 Why a module compiles: the rule; for `question`, the question with its recorded and its current answer; for `io`, the
 path observed; the module that gives the new answer, or the closure module a closure rule names; and a sentence for
@@ -86,7 +80,7 @@ public structure Reason where
 (def)`); any other rule as `<rule>: <sentence>`. -/
 public def Reason.render (r : Reason) : String :=
   match r.rule, r.question?, r.old?, r.new? with
-  | .question, some q, some o, some n => s!"{renderQuestion q}: {o.text} → {n.text}"
+  | .question, some q, some o, some n => s!"{q.render}: {o.text} → {n.text}"
   | .io, _, _, _ => s!"io {r.path?.getD "?"}: {r.detail}"
   | rule, _, _, _ => if r.detail.isEmpty then rule.toString else s!"{rule}: {r.detail}"
 
@@ -108,7 +102,7 @@ public abbrev IoCheck := EntryName → IoResult
 /-- The first reason a candidate cannot be kept: a trace flag, then a changed answer, then a changed file. -/
 def candidateFailure (t : Trace) (answer : Question → Answer) (io : IoResult) : Option Reason :=
   if let some (flag, detail) := t.flags[0]? then
-    some {rule := .uncacheable (renderFlag flag), detail}
+    some {rule := .uncacheable flag.label, detail}
   else if let some (q, old, new) := firstChanged t answer then
     some {rule := .question, question? := some q, old? := some old, new? := some new, provider? := new.provider?}
   else match io with
@@ -147,13 +141,12 @@ def boundOutput? (c : Contrib) (part : String) : Option String :=
 def toolchainRel (m : Name) (ext : String) : String :=
   "/".intercalate ("lib" :: "lean" :: m.components.map (·.toString (escape := false))) ++ "." ++ ext
 
-/-- The toolchain's manifest, read once per build. -/
-def Memo.manifest (m : Memo) (root : FilePath) : IO (Except String Toolchain.Manifest) := do
-  if let some (r, man) := (← m.toolchain.get) then
-    if r == root.toString then return .ok man
-  match ← Toolchain.readManifest root with
-  | .ok man => m.toolchain.set (some (root.toString, man)); return .ok man
-  | .error e => return .error e
+/-- The toolchain manifest's exact projection, read once per build: none until the manifest's reader is wired, so
+that no toolchain module binds and every decision whose closure holds one compiles. -/
+def Memo.toolchainExact (m : Memo) (root : FilePath) : IO (Except String (String → Option String)) := do
+  if let some (r, exact?) := (← m.toolchain.get) then
+    if r == root.toString then return .ok exact?
+  return .error s!"{root}: the toolchain manifest is not read by this Lake yet"
 
 /-- A failure of the decision before its last step, with the reason it compiles for. -/
 public abbrev DecideM := ExceptT Reason IO
@@ -168,7 +161,7 @@ def Memo.loadContrib (m : Memo) (path : FilePath) : DecideM LoadedContrib := do
   let sha256 := sha256Bytes bytes
   if let some contrib := (← m.contribs.get)[sha256.hex]? then return {contrib, sha256, path}
   match Contrib.version? bytes with
-  | some v => unless v == contribVersion do refuse {rule := .version, detail := s!"{path}: version {v}"}
+  | some v => unless v == Contrib.version do refuse {rule := .version, detail := s!"{path}: version {v}"}
   | none => refuse {rule := .binding, detail := s!"{path} is not a contribution record"}
   match Contrib.decode? bytes with
   | .ok contrib =>
@@ -193,14 +186,14 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) : Dec
         unless boundOutput? contrib part == some sha256.hex do
           refuse {rule := .binding, provider? := cm.name, detail := s!"{path} is not the {part} its record binds"}
     | none =>
-      let man ← match ← store.memo.manifest spec.toolchainRoot with
-        | .ok man => pure man
-        | .error e => refuse {rule := .binding, provider? := cm.name, detail := s!"toolchain manifest: {e}"}
-      unless man.exact? (toolchainRel cm.name "qcontrib") == some cm.loaded.sha256.hex do
+      let exact? ← match ← store.memo.toolchainExact spec.toolchainRoot with
+        | .ok exact? => pure exact?
+        | .error e => refuse {rule := .binding, provider? := cm.name, detail := e}
+      unless exact? (toolchainRel cm.name "qcontrib") == some cm.loaded.sha256.hex do
         refuse {rule := .binding, provider? := cm.name,
           detail := s!"{cm.loaded.path} is not the record the toolchain's manifest lists"}
       for (part, d) in contrib.outputs do
-        unless man.exact? (toolchainRel cm.name part) == some (hexOfBytes d) do
+        unless exact? (toolchainRel cm.name part) == some (hexOfBytes d) do
           refuse {rule := .binding, provider? := cm.name,
             detail := s!"{cm.name}'s {part} is not the one the toolchain's manifest lists"}
   for cm in c.modules do
@@ -222,7 +215,7 @@ public def checkClosure (spec : CompileSpec) (store : Store) (c : Closure) : Dec
 public def contribSource (spec : CompileSpec) (store : Store) (failure : IO.Ref (Option Reason)) : ContribSource :=
   fun m => do
     let path := match spec.setup.importArts.find? m with
-      | some arts => arts.contrib?
+      | some arts => arts.olean?.map (·.withExtension "qcontrib")
       | none => some (modToFilePath (spec.toolchainRoot / "lib" / "lean") m "qcontrib")
     let some path := path | do
       failure.set (some {rule := .binding, provider? := m, detail := s!"importArts names no record of {m}"})
@@ -233,12 +226,11 @@ public def contribSource (spec : CompileSpec) (store : Store) (failure : IO.Ref 
       failure.set (some {r with provider? := r.provider?.getD m})
       throw <| IO.userError r.render
 
-/-- One stored candidate, read and bound to this compile (C5 step 5), with its file checks. -/
+/-- One stored candidate, read and bound to this compile (C5 step 5). -/
 structure Candidate where
   name : EntryName
   entry : Entry
   trace : Trace
-  checks : FileChecks
 
 /-- Reads and binds candidate `name` (C5 step 5). -/
 def readCandidate (spec : CompileSpec) (store : Store) (identity : Sha256) (name : EntryName) :
@@ -253,7 +245,7 @@ def readCandidate (spec : CompileSpec) (store : Store) (identity : Sha256) (name
     | .ok b => pure b
     | .error e => refuse {rule := .storeUnreadable, detail := s!"trace of entry {name}: {e}"}
   match Trace.version? bytes with
-  | some v => unless v == traceVersion do refuse {rule := .version, detail := s!"trace of entry {name}: version {v}"}
+  | some v => unless v == Trace.version do refuse {rule := .version, detail := s!"trace of entry {name}: version {v}"}
   | none => refuse {rule := .storeUnreadable, detail := s!"trace of entry {name} is not a trace"}
   let trace ← match Trace.decode? bytes with
     | .ok t => pure t
@@ -262,32 +254,14 @@ def readCandidate (spec : CompileSpec) (store : Store) (identity : Sha256) (name
     refuse {rule := .binding, detail := s!"the trace of entry {name} names another compile"}
   unless (trace.runtimeDigest.map hexOfBytes) == (spec.runtimeDigest.map (·.hex)) do
     refuse {rule := .binding, detail := s!"the trace of entry {name} ran under another runtime"}
-  let checks ← match entry.reads with
-    | none => pure {}
-    | some h =>
-      match ← store.readBlob h with
-      | .error e => refuse {rule := .storeUnreadable, detail := s!"reads of entry {name}: {e}"}
-      | .ok b =>
-        let parsed := match String.fromUTF8? b with
-          | some text => Json.parse text >>= FileChecks.fromJson?
-          | none => .error "not UTF-8"
-        match parsed with
-        | .ok c => pure c
-        | .error e => refuse {rule := .storeUnreadable, detail := s!"reads of entry {name}: {e}"}
-  return {name, entry, trace, checks}
+  return {name, entry, trace}
 
-/-- Observes each file check again; a relative path is under the working directory, the workspace's root. -/
-def observe (checks : FileChecks) (memo : Memo) : IO IoResult := do
-  for k in checks.checks do
-    let path : FilePath := k.path
-    match k.sha256 with
-    | none =>
-      if ← path.pathExists then return .changed k.path "exists now"
-    | some h =>
-      match ← (memo.sha256File path).toBaseIO with
-      | .error _ => return .changed k.path "cannot be read"
-      | .ok now => unless now == h do return .changed k.path "has other bytes"
-  return .holds
+/-- Observes an entry's file checks again (its `reads` blob): none holds until their reader is wired, so an entry
+with any is not kept. -/
+def observe (c : Candidate) : IO IoResult := do
+  match c.entry.reads with
+  | none => return .holds
+  | some h => return .changed s!"reads:{h}" "this Lake does not observe file checks yet"
 
 /-- The record of a decision. -/
 def recordOf (spec : CompileSpec) (identity? : Option Sha256) (v : Verdict) (candidates questions answerNs
@@ -298,7 +272,7 @@ def recordOf (spec : CompileSpec) (identity? : Option Sha256) (v : Verdict) (can
   | .keep name => {base with entry := some name}
   | .compile r => {base with
       verdict := "compile", rule := some r.rule.toString
-      question := (r.question?.map renderQuestion) <|> (r.path?.map (s!"io {·}"))
+      question := (r.question?.map (·.render)) <|> (r.path?.map (s!"io {·}"))
       old := r.old?.map (·.text), new := r.new?.map (·.text), provider := r.provider?}
 
 /--
@@ -351,16 +325,17 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
     | .error r => cands := cands.push (none, some r)
   let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo
   let t0 ← IO.monoNanosNow
-  let mut answers : Std.TreeMap Question Answer compare := {}
+  let mut answers : Std.HashMap Question Answer := {}
   let mut ios : Std.HashMap String IoResult := {}
   for (cand?, _) in cands do
     let some cand := cand? | continue
     for (q, _) in cand.trace.questions do
       unless answers.contains q do answers := answers.insert q (← answerer.answer q)
-    ios := ios.insert cand.name.hex (← observe cand.checks store.memo)
+    ios := ios.insert cand.name.hex (← observe cand)
   let answerNs := (← IO.monoNanosNow) - t0
-  let answer (q : Question) : Answer := answers.getD q (Answer.ofDigest Digest.absent)
-  let io : IoCheck := fun n => ios.getD n.hex .holds
+  -- every question of every candidate is in the table; a lookup that misses holds nothing
+  let answer (q : Question) : Answer := answers.getD q (Answer.unanswered "not computed")
+  let io : IoCheck := fun n => ios.getD n.hex (.changed n.hex "not observed")
   let valid := cands.filterMap (·.1) |>.map fun c => (c.name, c.entry, c.trace)
   let verdict := decidePure valid answer io
   -- a candidate that could not be read is reported when it is newer than every candidate that was

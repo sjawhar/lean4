@@ -5,8 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 module
 
 prelude
-public import Lean.Util.ModuleUsage.Question
-public import Lean.Util.ToolchainDigest
+public import Lean.Util.ModuleUsage.Contrib
 public import Lake.Config.Cache
 public import Lake.Build.Usage.Contracts
 import Lake.Util.IO
@@ -78,11 +77,11 @@ public structure Memo where
   /-- Each record read, by the hex of its SHA-256. -/
   contribs : IO.Ref (Std.HashMap String Contrib)
   /-- From each question to every contributor of an item under it, over the records indexed so far (`indexed`). -/
-  index : IO.Ref (Std.TreeMap Question (Array Contributor) compare)
+  index : IO.Ref (Std.HashMap Question (Array Contributor))
   /-- The records already in `index`, as `<sha256>:<level tag>`. -/
   indexed : IO.Ref (Std.HashSet String)
-  /-- The toolchain's manifest, with the root it was read under. -/
-  toolchain : IO.Ref (Option (String × Lean.Toolchain.Manifest))
+  /-- The toolchain manifest's exact projection (path under the root to 64 hex), with the root it was read under. -/
+  toolchain : IO.Ref (Option (String × (String → Option String)))
 
 public def Memo.new : BaseIO Memo := do
   return {files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {},

@@ -34,7 +34,7 @@ public def SelfCheck.compare (trace : Trace) (answerer : Answerer) : BaseIO Self
   let mut misses := #[]
   for (q, d) in trace.questions do
     let now ← answerer.answer q
-    unless now.digest == d do misses := misses.push (q, Answer.ofDigest d, now)
+    unless now.holds d do misses := misses.push (q, Answer.ofDigest d, now)
   return {module := trace.module, checked := trace.questions.size, misses}
 
 /--
@@ -56,7 +56,7 @@ recorded (`old`) and the computed (`new`) answer; `none` if it found none. -/
 public def SelfCheck.record? (s : SelfCheck) (spec : CompileSpec) : Option DecisionRecord := do
   let (q, recorded, computed) ← s.misses[0]?
   return {module := s.module, identity := some (compileIdentity spec), verdict := "compile",
-    rule := some Rule.selfCheckMiss.toString, question := some (renderQuestion q), old := some recorded.text,
+    rule := some Rule.selfCheckMiss.toString, question := some q.render, old := some recorded.text,
     new := some computed.text, provider := computed.provider?, questions := s.checked}
 
 end Lake.Usage

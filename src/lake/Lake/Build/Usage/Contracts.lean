@@ -8,6 +8,8 @@ prelude
 public import Lean.Setup
 public import Lean.Data.Json
 public import Lake.Util.Sha256
+public import Lean.Util.ModuleUsage.Trace
+public import Lean.Util.ModuleUsage.Contrib
 
 /-!
 # The decision's records: COMPILE, ENTRY, DECISION, and the compile identity
@@ -31,11 +33,6 @@ public def canonicalJson (j : Json) : String := j.compress
 public def compileVersion : Nat := 1
 public def entryVersion : Nat := 1
 public def decisionVersion : Nat := 1
-public def fileChecksVersion : Nat := 1
-/-- The `.qtrace` and `.qcontrib` versions this Lake reads (C2); the identity holds them, so that an entry written for
-another version is never found. -/
-public def traceVersion : Nat := 1
-public def contribVersion : Nat := 1
 /-- The store's layout, the directory every backend's paths start with. -/
 public def storeLayout : String := "usage/v1"
 
@@ -308,7 +305,8 @@ public def compileIdentity (c : CompileSpec) : Sha256 :=
     ("lean_flags", Lean.toJson (normalizeFlags c.leanFlags c.sourcePath.toString)),
     ("env", envJson (identityEnv c.env c.toolchainRoot)),
     ("platform", Lean.toJson c.platform),
-    ("formats", Json.mkObj [("qtrace", Lean.toJson traceVersion), ("qcontrib", Lean.toJson contribVersion),
+    ("formats", Json.mkObj [("qtrace", Lean.toJson Lean.ModuleUsage.Trace.version),
+      ("qcontrib", Lean.toJson Lean.ModuleUsage.Contrib.version),
       ("entry", Lean.toJson entryVersion), ("store", Lean.toJson storeLayout)])]
   sha256Bytes (canonicalJson j).toUTF8
 
@@ -384,33 +382,8 @@ public def Entry.bytes (e : Entry) : ByteArray := (canonicalJson e.toJson).toUTF
 public def Entry.name (e : Entry) : EntryName := sha256Bytes e.bytes
 
 /--
-One file observation of a compile that the decision answers by observing the file again (the entry's `reads` blob):
-the file at `path` must hold bytes of SHA-256 `sha256`, or, with `none`, must not exist.
--/
-public structure FileCheck where
-  path : String
-  sha256 : Option Sha256
-  deriving BEq
-
-/-- The entry's `reads` blob: `{"v":1,"checks":[{"path":…,"sha256":…|null}…]}`, sorted by path. -/
-public structure FileChecks where
-  checks : Array FileCheck := #[]
-
-public def FileChecks.toJson (c : FileChecks) : Json :=
-  Json.mkObj [("v", Lean.toJson fileChecksVersion), ("checks", .arr <| c.checks.map fun k =>
-    Json.mkObj [("path", Lean.toJson k.path), ("sha256", optJson k.sha256)])]
-
-public def FileChecks.fromJson? (j : Json) : Except String FileChecks := do
-  checkVersion "reads" j fileChecksVersion
-  exactKeys "reads" j #["checks", "v"]
-  let checks ← (← j.getObjValAs? (Array Json) "checks").mapM fun k => do
-    exactKeys "reads check" k #["path", "sha256"]
-    return ({path := ← k.getObjValAs? String "path", sha256 := ← optField k "sha256"} : FileCheck)
-  return {checks}
-
-/--
 DECISION.json (C5), one line per decision. `rule`, `question`, `old`, `new` and `provider` are `null` for a keep;
-`entry` names the kept entry. `question` is the question as `renderQuestion` prints it; `old` and `new` the answers'
+`entry` names the kept entry. `question` is the question as `Question.render` prints it; `old` and `new` the answers'
 texts as the reason prints them; `provider` the module that gives the new answer or the closure module a closure rule
 names. `candidates` counts the entries considered, `questions` the questions of the kept (or first failing) trace,
 `answerNs` the time spent answering, `generation` the control generation the decision read.
