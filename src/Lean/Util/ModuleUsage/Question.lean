@@ -329,8 +329,8 @@ def initsItem (inits : Array (Name × Name × Digest × Digest × Bool)) : Diges
   else tagged "inits" (·.varray inits fun e (n, f, dn, df, m) => e.name n |>.name f |>.digest dn |>.digest df |>.bool m)
 
 /-- The digest of the toolchain modules outside the compiler's identity that a closure holds (C1 R2): each such module
-(`isCompilerModule` false), in the importer's import order, with the exact SHA-256 (64 hex digits) the toolchain's
-manifest lists for each of its parts (`toolchainPartExts`, those the manifest lists); `none` when it holds none. -/
+(`isCompilerModule` false), in the importer's import order, with its row (`outsideRow?`), the exact SHA-256 (64 hex
+digits) that the toolchain's manifest lists for each of its files; `none` when it holds none. -/
 def outside (modules : Array (Name × Array (String × String))) : Option Digest :=
   if modules.isEmpty then none else
     some <| tagged "outside" (·.varray modules fun e (m, parts) => e.name m |>.varray parts fun e (p, h) => e.str p |>.str h)
@@ -358,6 +358,18 @@ def toolchainPartExts : Array String := #["olean", "olean.server", "olean.privat
 it. -/
 def toolchainPartPath (mod : Name) (ext : String) : String :=
   "/".intercalate ("lib" :: "lean" :: mod.components.map (·.toString (escape := false))) ++ "." ++ ext
+
+/-- The files of a toolchain module outside the compiler's identity whose exact SHA-256 every answer mixes
+(`Answer.outside`): the parts an import loads, and the module's contribution record, from which a decision answers the
+module's items. The record's output binding names the parts, but nothing reads its items back from them, so a record
+edited with its manifest line must change every answer, as an edited part does. -/
+def outsideExts : Array String := toolchainPartExts.push "qcontrib"
+
+/-- Toolchain module `mod`'s row of `Answer.outside`: each of its files (`outsideExts`) that the toolchain's manifest
+lists, with the exact SHA-256 it lists (`exact?`); `none` when it lists none of them. -/
+def outsideRow? (exact? : String → Option String) (mod : Name) : Option (Name × Array (String × String)) :=
+  let files := outsideExts.filterMap fun ext => (exact? (toolchainPartPath mod ext)).map (ext, ·)
+  if files.isEmpty then none else some (mod, files)
 
 /-- Whether questions of this kind are answered from the items the closure modules contribute (`Question.combine`),
 rather than from the closure itself (`Question.closureAnswer`). -/
