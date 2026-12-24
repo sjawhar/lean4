@@ -570,7 +570,7 @@ def writeUsageEntries (bctx : BuildContext) (logger : MonadLog BaseIO) : BaseIO 
   if entries.isEmpty then return
   let some (.ok tc) ← bctx.usage.toolchain.atomically get | return
   match ← (Lean.Toolchain.admitVerifying tc.root bctx.usage.verifiedFallback).toBaseIO with
-  | .ok (.ok ()) =>
+  | .ok (.ok _) =>
     for e in entries do
       if let .error err ← (bctx.usage.store.write e).toBaseIO then
         unwritable s!"{bctx.usage.store.root}: {err}"

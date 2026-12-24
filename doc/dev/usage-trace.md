@@ -419,7 +419,8 @@ cost a compile, never a wrong keep.
 
 Toolchain admission, before every reuse route. `lean --verify-toolchain` hashes every file the manifest lists against
 the manifest's exact projection, checks that `lib/lean/compiler-digest` holds the manifest's digest, and writes
-`lib/lean/compiler-digest.verified` with each file's stamp while it was read. At build start and again before it
+`lib/lean/compiler-digest.verified` (format 2) with each file's stamp while it was read, and on the manifest's line
+the SHA-256 of the manifest's bytes it read once, its stamp unchanged across the read. At build start and again before it
 writes entries, Lake calls `Lean.Toolchain.admitVerifying root fallback`, with `fallback` =
 `<Lake cache>/usage/toolchain-verified`. It takes the toolchain's own `.verified` file, else the file
 `<fallback>/<hash of the toolchain's real path>.verified`; when neither was written after the manifest (a new install:
@@ -443,8 +444,17 @@ Admission for decisions. A decision takes a toolchain admission and refuses with
 argument is `Except (FilePath × String) Admission`, and `Admission`'s constructor is private to
 src/lake/Lake/Build/Usage/Store.lean: only `Memo.admit root fallback` makes one. It runs `admitVerifying`, which compares
 the stamp of every file `compiler-digest.verified` lists, the manifest included, with that file (verifying the
-toolchain first when no `.verified` file is newer than the manifest). Then it reads the manifest, and the `Admission`
-holds the admitted root and that manifest's exact projection. Two conditions follow:
+toolchain first when no `.verified` file of format 2 is newer than the manifest). Then `admit` reads the manifest's
+bytes once, requires the SHA-256 the `.verified` file binds for them (the bytes verification read), and returns the
+manifest parsed from those bytes. The `Admission` holds the admitted root and that manifest's exact projection, and
+nothing reads the manifest again: a manifest replaced between the stamp comparison and the read is refused
+(`toolchain-unverified`, naming the manifest), never taken, also by a standalone `lake decide`, which has no later
+check. Row (`usageContracts`): the shipped `lake decide`, held from outside the binary by an `LD_PRELOAD` interposer
+(`hold.c`) at its first open of the manifest, which admission makes only to read its bytes after the stamp comparison
+(the row first checks with `ldd` that `lake` loads the C library dynamically); the fixture toolchain's manifest is
+replaced while it is held, and the decision is `toolchain-unverified`. Controls: unheld, and held and released with no
+replacement, the decision gets past admission. The mutant `linux-2693/s1-mutant-admit-reopen` reads the manifest
+without binding it to the verification's SHA-256 and fails the row. Two conditions follow:
 
 1. Admission and decision use one bound manifest. `checkClosure` (C5 step 3) and the answerer's outside projection
    read `Admission.exact?`, never another read of the manifest. A toolchain module's record must have the SHA-256 that

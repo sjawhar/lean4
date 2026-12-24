@@ -37,8 +37,9 @@ def manifestFile : FilePath := "lib/lean/compiler-digest.manifest"
 def verifiedFile : FilePath := "lib/lean/compiler-digest.verified"
 /-- The first line of a manifest of format 1; a reader refuses any other. -/
 def manifestHeader : String := "lean-compiler-digest-manifest 1"
-/-- The first line of a `.verified` file of format 1; `admit` refuses any other. -/
-def verifiedHeader : String := "lean-compiler-digest-verified 1"
+/-- The first line of a `.verified` file of format 2, whose manifest line also holds the SHA-256 of the manifest's bytes
+that verification read; `admit` refuses any other. -/
+def verifiedHeader : String := "lean-compiler-digest-verified 2"
 
 /-- The stamp this process writes into `.olean` headers and expects there: the first 40 hex digits of the toolchain's
 `compilerDigest` once the toolchain build stamped the binary, else the build's githash. -/
@@ -169,18 +170,25 @@ the manifest's exact SHA-256; for each file in the compiler's identity also hash
 and compares them with the manifest's normalized SHA-256, a core output (`isCoreOutputPath`) being always in it; then
 derives `compilerDigest` from those (`digest_of`) and requires it to be the manifest's digest, which `digestFile` must
 hold. So the files are the toolchain the identity's `compilerDigest` names, whatever the manifest says. Gives the stamp
-each file had while it was read and the manifest's own stamp. The first file that differs, is missing or changed while
-it was read is the error. Only a full verification runs it; `admit` compares stamps alone.
+each file had while it was read, and the manifest's own stamp with the SHA-256 of the manifest's bytes it read (once,
+its stamp unchanged across the read), which `admit` requires of the bytes it hands on. The first file that differs, is
+missing or changed while it was read is the error. Only a full verification runs it; `admit` compares stamps alone.
 -/
 def verifiedLines (root : FilePath) : IO (Except (FilePath × String) (Array String)) := do
-  let m ← match ← readManifest root with
+  let some manifestStamp ← stampOf (root / manifestFile) | return .error (root / manifestFile, "missing")
+  let bytes ← match ← (IO.FS.readBinFile (root / manifestFile)).toBaseIO with
+    | .ok b => pure b
+    | .error e => return .error (root / manifestFile, toString e)
+  unless (← stampOf (root / manifestFile)) == some manifestStamp do
+    return .error (root / manifestFile, "it changed while it was read")
+  let some text := String.fromUTF8? bytes | return .error (root / manifestFile, "it is not UTF-8")
+  let m ← match Manifest.parse text with
     | .ok m => pure m
     | .error e => return .error (root / manifestFile, e)
-  let some manifestStamp ← stampOf (root / manifestFile) | return .error (root / manifestFile, "missing")
   match ← readCompilerDigest root with
   | .ok d => unless d == m.digest do return .error (root / digestFile, "it does not hold the manifest's digest")
   | .error e => return .error (root / digestFile, e)
-  let mut lines := #[verifiedHeader, s!"{manifestStamp}\t{manifestFile}"]
+  let mut lines := #[verifiedHeader, s!"{manifestStamp}\t{manifestFile}\t{hex (bytesSha256 bytes)}"]
   let mut identity := digestHeader ++ "\n"
   for p in m.paths do
     let file := root / p
@@ -238,25 +246,43 @@ def verify (root : FilePath) (out : FilePath := root / verifiedFile) : IO (Excep
   | .error e => return .error (out, s!"could not write it: {e}")
 
 /--
-Admits the toolchain at `root` for reuse in this build: every file the `.verified` file `verified` names, the manifest
-included, still has the stamp it had when `verify` read it. The error names the first file that differs (or
-`verified` itself when it is missing or malformed).
+Admits the toolchain at `root` for reuse in this build, and gives the manifest it admitted: every file the `.verified`
+file `verified` names, the manifest included, still has the stamp it had when `verify` read it; then the manifest's
+bytes are read once, must have the SHA-256 that `verified` binds (the bytes verification read), and are parsed. The
+manifest given is those bytes: a caller uses it and never reads the manifest again, so a replacement of the manifest
+after the stamp comparison is refused here, not taken. The error names the first file that differs (or `verified`
+itself when it is missing or malformed).
 -/
 def admit (root : FilePath) (verified : FilePath := root / verifiedFile) :
-    IO (Except (FilePath × String) Unit) := do
+    IO (Except (FilePath × String) Manifest) := do
   let text ← match ← (IO.FS.readFile verified).toBaseIO with
     | .ok t => pure t
     | .error e => return .error (verified, toString e)
   let lines := text.splitOn "\n"
   unless lines.head? == some verifiedHeader && lines.getLast? == some "" && lines.length > 2 do
-    return .error (verified, "not a file of format 1")
-  for line in (lines.drop 1).dropLast do
+    return .error (verified, "not a file of format 2")
+  -- the manifest's line: its stamp, its path, and the SHA-256 of the bytes verification read
+  let mline := lines[1]?.getD ""
+  let mfields := mline.splitOn "\t"
+  let manifestSha := mfields[6]?.getD ""
+  unless mfields.length == 7 && mfields[5]? == some manifestFile.toString && isHex 64 manifestSha do
+    return .error (verified, s!"malformed manifest line {mline}")
+  unless (← stampOf (root / manifestFile)) == some ("\t".intercalate (mfields.take 5)) do
+    return .error (root / manifestFile, "its stamp differs from the one verified")
+  for line in (lines.drop 2).dropLast do
     let fields := line.splitOn "\t"
     unless fields.length == 6 do return .error (verified, s!"malformed line {line}")
     let file := root / fields.getLast!
     unless (← stampOf file) == some ("\t".intercalate (fields.take 5)) do
       return .error (file, "its stamp differs from the one verified")
-  return .ok ()
+  -- the manifest's bytes, read once: they must be the ones verification read, and are the manifest handed on
+  let bytes ← match ← (IO.FS.readBinFile (root / manifestFile)).toBaseIO with
+    | .ok b => pure b
+    | .error e => return .error (root / manifestFile, toString e)
+  unless hex (bytesSha256 bytes) == manifestSha do
+    return .error (root / manifestFile, "its bytes are not the ones its verification read (another SHA-256)")
+  let some text := String.fromUTF8? bytes | return .error (root / manifestFile, "it is not UTF-8")
+  return (Manifest.parse text).mapError (root / manifestFile, ·)
 
 /-- Whether the `.verified` file `verified` describes these files: its manifest line names the device and inode the
 toolchain's manifest has now. A copy of a toolchain (`cp -a`, an unpacked archive, a restored image) carries the
@@ -270,14 +296,15 @@ def verifiedOfThisCopy (root verified : FilePath) : IO Bool := do
 
 /--
 Admits the toolchain at `root` (`admit`) against its `.verified` file, after verifying it (`verify`) when it has none
-written since its manifest, as a new install has none, or only one that another copy of the toolchain wrote
-(`verifiedOfThisCopy`): a copy is verified as an install is, every file hashed against the manifest. That file is the
-toolchain's own (`verifiedFile`), else, for a toolchain whose own cannot be written (a read-only install), the one in
+of this format written since its manifest, as a new install has none, or only one that another copy of the toolchain
+wrote (`verifiedOfThisCopy`): a copy is verified as an install is, every file hashed against the manifest. That file is
+the toolchain's own (`verifiedFile`), else, for a toolchain whose own cannot be written (a read-only install), the one in
 the directory `fallback` named by the hash of the toolchain's real path. A file of these files written since the
 manifest whose stamps no longer hold is not verified again: a toolchain edited in place since it was verified (its
-manifest keeps its inode) stays unverified until `lean --verify-toolchain` runs, as an install does.
+manifest keeps its inode) stays unverified until `lean --verify-toolchain` runs, as an install does. Gives the manifest
+`admit` read and checked.
 -/
-def admitVerifying (root fallback : FilePath) : IO (Except (FilePath × String) Unit) := do
+def admitVerifying (root fallback : FilePath) : IO (Except (FilePath × String) Manifest) := do
   let own := root / verifiedFile
   let real := (← (IO.FS.realPath root).toBaseIO).toOption.getD root
   let alt := fallback / s!"{hash real.toString}.verified"
@@ -287,6 +314,9 @@ def admitVerifying (root fallback : FilePath) : IO (Except (FilePath × String) 
     unless m.type == .file do continue
     if let some t := manifestTime? then
       if compare m.modified t == .lt then continue
+    -- a file of another format (one written before this one) is verified again, as a missing one is
+    let .ok text ← (IO.FS.readFile file).toBaseIO | continue
+    unless (text.splitOn "\n").head? == some verifiedHeader do continue
     unless (← verifiedOfThisCopy root file) do continue
     return (← admit root file)
   let lines ← match ← verifiedLines root with

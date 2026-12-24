@@ -138,18 +138,16 @@ public def Memo.new : BaseIO Memo := do
 /--
 The admission of the toolchain at `root` for this memo's decisions, made once per root: `Lean.Toolchain.admitVerifying
 root fallback` compares the stamp of every file its `.verified` file lists, the manifest included, with that file
-(verifying the toolchain first when no `.verified` file is newer than the manifest, into `fallback` when the
-toolchain's own cannot be written), and then the manifest is read. The error names the first file that differs, or the
-manifest when it cannot be read.
+(verifying the toolchain first when no `.verified` file of its format is newer than the manifest, into `fallback` when
+the toolchain's own cannot be written), then reads the manifest's bytes once and requires the SHA-256 the `.verified`
+file binds; the `Admission` holds the manifest parsed from those bytes, and nothing reads the manifest again. The error
+names the first file that differs, or the manifest when its bytes are not the verified ones.
 -/
 public def Memo.admit (m : Memo) (root fallback : FilePath) : IO (Except (FilePath × String) Admission) := do
   if let some (r, a) := (← m.admission.get) then
     if r == root.toString then return a
   let a ← match ← (Lean.Toolchain.admitVerifying root fallback).toBaseIO with
-    | .ok (.ok ()) =>
-      match ← Lean.Toolchain.readManifest root with
-      | .ok man => pure (.ok (Admission.mk root man.exact?))
-      | .error e => pure (.error (root / Lean.Toolchain.manifestFile, e))
+    | .ok (.ok man) => pure (.ok (Admission.mk root man.exact?))
     | .ok (.error e) => pure (.error e)
     | .error e => pure (.error (root, toString e))
   m.admission.set (some (root.toString, a))
