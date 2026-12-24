@@ -3,17 +3,18 @@
 The toolchain that a green build Job made from this branch, with `lake usage-imports` tested in it. A later green
 toolchain replaces this record.
 
-- Implements: INTERFACE.md Revision 30: Revision 23's `--scope`, `--coverage`, progress, records and `--roots`; the
+- Implements: INTERFACE.md Revision 31: Revision 23's `--scope`, `--coverage`, progress, records and `--roots`; the
   deep review's generated sources and `--roots` checks (24); the quality, deep and final gates on 932e1358 (25); the
   restored build's log-only rule (26), with SpeedLead's gates on 1664ecc4 (27); a library's binary owned by its linked
   modules and a cut reach blamed on its cut (28, the whole run nlk7v order 2); the deep and quality gates on fd3e1129
-  with the lead's cone guard (29); and the deep gate on 87f55b58 (30: a round's repeat names every proposal of the
-  run whose cone holds what differs, the replacement-phase fallback, a cut blamed only on a removal that took its
-  module out, the guard's own-module and name checks, and a round's exception of the message log of a module outside
-  its cone when that log is its only difference, from the whole run hfpkm), with each round's brief record in the
-  progress log; and analyze's linear reach checks and discovery orders in module indices (`1e00bd15b149`,
-  `33583b608b03`). `.usage` version 21, the base's.
-- Commit built: `da99ba2a05daa664976b4124f6f2ed90b7ab32d2` (sjawhar/lean4 `linux-2221/usage-imports`).
+  with the lead's cone guard (29); the deep gate on 87f55b58 (30: a round's repeat names every proposal of the run
+  whose cone holds what differs, the replacement-phase fallback, a cut blamed only on a removal that took its module
+  out, the guard's own-module and name checks), with each round's brief record in the progress log; and the deep gate
+  on 4802c118 (31: a difference of a module outside a round's import cone is excepted only when it is not the edit's,
+  by the values builds of the original sources gave it, or by a compile again on the round's sources, recorded as a
+  difference between two builds of the same sources); and analyze's linear reach checks and discovery orders in module
+  indices (`1e00bd15b149`, `33583b608b03`). `.usage` version 21, the base's.
+- Commit built: `bf9f63cb08cb9fe7c274b24b90de6fad72a17bff` (sjawhar/lean4 `linux-2221/usage-imports`).
 - Lean core: as at the base, `59bd785f9649`; since `c7d620eb5173` only `src/lake/Lake/CLI`, ARTIFACT.md,
   INTERFACE.md and the Lake tests changed. The toolchain differs from the base's in Lake alone: `Lake.UsageSidecar`
   and its `parse?` are public; the CLI has `lake usage-imports`; `Lake.compileLeanModule` writes the environment of
@@ -21,16 +22,28 @@ toolchain replaces this record.
   `Lake.recBuildWithIndex` appends each module whose outputs a build fetches, as the JSON array of its name's
   components, to `LAKE_FETCH_TRACE` when that variable is set (`src/lake/Lake/Build/Index.lean`, `traceModuleFetch`).
 - Toolchain archive (the build Job's stage 1, `tar` of `build/release/stage1`, zstd):
-  `gs://theorem-build-io/out/linux/release-integration/da99ba2a05daa664976b4124f6f2ed90b7ab32d2/toolchains/usage-imports-main-btlpx-b2n9j.tar.zst`,
-  1,048,885,448 bytes, SHA-256 `90294c10359391ad919e6a7a80cc88c301d58aae61d8ebc73c8873e08775c025` (the Job's
-  receipt); the same bytes under `in/`, which build Jobs can read, as `toolchain-da99ba2a05da-90294c103593.tar.zst`,
-  generation `1798082919927311`.
-- `lean --githash`: `da99ba2a05daa664976b4124f6f2ed90b7ab32d2`.
-- `lake --version`: `Lake version 5.0.0-src+da99ba2 (Lean version 4.36.0)`.
-- Job: `usage-imports-main-btlpx` in `builds-linux`, 2026-12-24T02:59:07Z to 03:26:25Z: a clean build exit 0 (release
-  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (86
-  cases) exit 0. Memory peak 18,096,295,936 bytes. Result archive
-  `gs://theorem-build-io/out/linux/release-integration/da99ba2a05daa664976b4124f6f2ed90b7ab32d2/build/usage-imports-main-btlpx-b2n9j.tar.zst`.
+  `gs://theorem-build-io/out/linux/release-integration/bf9f63cb08cb9fe7c274b24b90de6fad72a17bff/toolchains/usage-imports-main-znpcx-x5t5v.tar.zst`,
+  1,049,571,566 bytes, SHA-256 `15b77119cda993ce4375bda563f18a58ab2171662e067608b1d899ff63c2fc13` (the Job's
+  receipt); the same bytes under `in/`, which build Jobs can read, as `toolchain-bf9f63cb08cb-15b77119cda9.tar.zst`,
+  generation `1798089321960685`.
+- `lean --githash`: `bf9f63cb08cb9fe7c274b24b90de6fad72a17bff`.
+- `lake --version`: `Lake version 5.0.0-src+bf9f63c (Lean version 4.36.0)`.
+- Job: `usage-imports-main-znpcx` in `builds-linux`, 2026-12-24T04:45:35Z to 05:14:25Z: a clean build exit 0 (release
+  preset, `-DWFAIL=ON`), githash checked, toolchain uploaded; Lake tests `usageImports` and `usageImportsVerify` (91
+  cases) exit 0. Memory peak 17,830,952,960 bytes. Result archive
+  `gs://theorem-build-io/out/linux/release-integration/bf9f63cb08cb9fe7c274b24b90de6fad72a17bff/build/usage-imports-main-znpcx-x5t5v.tar.zst`.
+- Revision 31, red first (fast loop, server `12240418-ac546a`, runs `/work/jobtpl-fast/runs/srv-12240418-ac546a-N`):
+  `7e819267e9f5` on `da99ba2a05da`'s code (run 1): `so-log`, `so-src` and `so-warn` end `verified` (V.Z's log, which
+  the edit changed through T's shared library, excepted), `seen-olean` verifies T.Edit (V.W's `.olean`, seen to differ
+  in the baseline and changed by the edit, excepted), and `so-noise` and `log-outside` record no `round 1`
+  difference. On `bf9f63cb08cb`, those six and `log-inside`, `olean-outside`, `round-repeat-queued`, `excepted-olean`,
+  `restored-log` and `restored-log-cap` pass (run 5), and so do `usageImports` (run 9) and `usageImportsVerify` (run
+  10). Without rule (a), the value a build of the original sources gave (the first cut, `bdce75b0d512`, run 2),
+  `restored-log` and `excepted-olean` fail: a log that changes once and stays is the same in two compiles, so only
+  the restored build's value shows it is not the edit's. Controls, each failing its case: `scratch/ui-r31-ctl-`
+  `norecompile` (`ba97ad54b08d`, every kind of a module compiled again taken as noise; run 6: `so-log` and
+  `seen-olean` verify), `-norecord` (`c0a2afff455d`, the noise not recorded; run 7: `so-noise` has no `round 1`
+  entry), `-anyseen` (`290e4a9bdd5d`, a seen output excepted whatever its value; run 8: `seen-olean` verifies).
 - Revision 30, red first (fast loop, server `12240113-4e8450`, runs `/work/jobtpl-fast/runs/srv-12240113-4e8450-N`):
   `dcb10a6880a6` on `87f55b58`'s code (run 2): `round-repeat-queued` makes T.Edit `invalid` (and verifies T.Other on
   a T.M that did not repeat), `cut-bystander` drops T.Z, `replace-fallback` makes T.Edit's plain removal `invalid`,
@@ -54,9 +67,10 @@ toolchain replaces this record.
   split until the round cap. Each round edits the umbrella module `MachCSLMeta` (machcsl's `precompileModules`
   library); the builds that relink `MachCSLMeta:shared` (baseline build 1, round 1's first build, the restored build)
   are exactly those that compile ExecReceipt85 again, and round 1's first build compiled 39,186 modules outside its
-  cone, every one an importer of `MachCSLMeta` (Lake's `Module.fetchImportLibs`, `src/lake/Lake/Build/Module.lean`
-  408-409, puts the library's whole shared library in each importer's trace). Its log is not the same from one
-  compile to the next, and the other builds replay round 1's log, so no repeat saw it differ.
+  cone, every one an importer of a module of the library `MachCSLMeta` (Lake's `Module.fetchImportLibs`,
+  `src/lake/Lake/Build/Module.lean` 408-409, puts the library's whole shared library in each importer's trace). Its
+  log is not the same from one compile to the next, and the other builds replay round 1's log, so no repeat saw it
+  differ.
 - The cause of Revision 28, from nlk7v order 2's record (Job `usage-imports-f0imports-nlk7v`, toolchain
   `c7d620eb5173`): 18 modules built in the baseline were not built in its rounds (`missing`), each with one importer in
   CI's graph, whose plain removal in the round's group removes it. Read from that run's `report.json` in Job
