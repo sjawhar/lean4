@@ -1,17 +1,14 @@
 #!/usr/bin/env bash
 source ../common.sh
 
-# With the usage cutoff on (`LAKE_USAGE_CUTOFF`), a module whose trace changed goes to the cutoff, which keeps it if it
-# used nothing that changed, as every importer here (none declares anything). A rebuild check then asks for either a
-# compile or the cutoff's decision on the module, which the cutoff makes only when the module's trace changed.
-usage_cutoff=false
-case "${LAKE_USAGE_CUTOFF:-}" in [yY]|[yY][eE][sS]|[tT]|[tT][rR][uU][eE]|[oO][nN]|1) usage_cutoff=true ;; esac
-if [ "$usage_cutoff" = true ]; then export LAKE_USAGE_CUTOFF_TRACE=1; fi
-# test_rebuilt MOD: building MOD compiles it, or, with the usage cutoff on, the cutoff decides on it
+# A module whose trace changed goes to the decision, which keeps it if it used nothing that changed, as every importer
+# here (none declares anything). A rebuild check then asks for either a compile or a keep (`Kept M (N questions hold)`
+# with `-v`), which the decision makes only when the module's trace changed.
+# test_rebuilt MOD: building MOD compiles it, or the decision keeps it
 test_rebuilt() {
   if lake_out build "$1" -v; then rc=$?; else rc=$?; fi
-  if [ "$usage_cutoff" = true ] && ! grep -qF "Built $1" produced.out; then
-    match_text "usage cutoff: decision $1: " produced.out
+  if ! grep -qF "Built $1" produced.out; then
+    match_text "Kept $1 (" produced.out
   else
     match_text "Built $1" produced.out
   fi

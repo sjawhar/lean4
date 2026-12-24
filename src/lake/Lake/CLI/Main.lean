@@ -590,7 +590,8 @@ def parseTemplateLangSpec (spec : String) : Except CliError (InitTemplate × Con
 def localStoreRoot? (opts : LakeOptions) : CliStateM (Option System.FilePath) := do
   let cfg ← mkLoadConfig opts
   if (← configFileExists cfg.configFile) then
-    return some ((← loadWorkspaceRoot cfg).lakeCache.dir / "usage" / "v1")
+    let ws ← loadWorkspaceRoot cfg
+    return some ((usageStoreCache ws.lakeEnv ws.lakeCache).dir / "usage" / "v1")
   return none
 
 /--

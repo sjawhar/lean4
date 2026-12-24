@@ -266,10 +266,11 @@ public instance [Inhabited α] : Inhabited (SealedData α) := ⟨.mk default⟩
 /--
 The value that `s` seals.
 
-A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+A read through this records nothing. Only the usage writers, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: the module-data and extension-entry readers of `Lean.Environment`
-(`EnvironmentHeader.moduleData`, `ModuleData.entriesRaw`), and the usage writer's `ModuleUsage.specLookups` and
-`ModuleUsage.importClosures`, after the writer's snapshot of the recorded reads.
+(`EnvironmentHeader.moduleData`, `ModuleData.entriesRaw`), and the trace writer (`Lean.Util.ModuleUsage.Writer`) and
+the contribution writer's exported view (`ModuleUsage.exportedTables`), after the trace writer's snapshot of the
+recorded reads.
 -/
 @[implemented_by SealedData.getUnsafe]
 opaque SealedData.get [Inhabited α] (s : SealedData α) : α
@@ -486,9 +487,9 @@ opaque findEntryCached? (t : @& ImportedConsts ConstantInfo) (n : @& Name) :
 /--
 `findEntryCached?` without its record of a by-name read (`noteFoundIn`).
 
-A read through this records nothing. Only the usage writer, the recording functions of this file, and these precise
+A read through this records nothing. Only the usage writers, the recording functions of this file, and these precise
 readers, which `import all` this file, may call it: `Environment.getKernelDeclarersIfOther?`, which records the name
-as resolved (`noteResolved`), and `Environment.findImportedUnrecorded?`, for the usage writer's reference walk.
+as resolved (`noteResolved`).
 -/
 @[extern "lean_imported_consts_find_entry_cached_raw"]
 def findEntryCachedRaw? (t : @& ImportedConsts ConstantInfo) (n : @& Name) :
@@ -977,7 +978,6 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Environment, `Lean.Environment.const2ModIdxCacheRef),
   (`Lean.Environment, `Lean.Environment.const2ModIdxMemo),
   (`Lean.Environment, `Lean.Environment.const2ModIdxMemoUnsafe),
-  (`Lean.Environment, `Lean.Environment.findImportedUnrecorded?),
   (`Lean.Environment, `Lean.Environment.forceLazyImportedViews.unsafe_impl_2),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw),
   (`Lean.Environment, `Lean.Environment.getImportedKernelDuplicatesRaw.unsafe_1),
@@ -1048,28 +1048,16 @@ public def sealedDataReaders : Array (Name × Name) := #[
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.TableEntries.ofExports),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.TableEntries.ofModule),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.TableRecord.ofExports),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.bodyReadDigests),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.computedTableDigest),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.digestedModules),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.entryDigest),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.exportedLocal),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.exportedOwnRows),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.exportedReads),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.exportedTables),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importClosures),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importedKernel),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importedOwnProvides),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.importedTableDigest),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.localDigestsOf),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.moduleUsed),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ownNodes),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ownReadDigestsAt),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.ownSpecKeys),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.reachedByRefs),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.readDigests),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.resolvedGroups),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.specCacheEntries),
-  (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.specLookups),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.state),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.tableDigest),
   (`Lean.Util.ModuleUsage, `Lean.ModuleUsage.tableRecord?),
@@ -1221,8 +1209,6 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxMemoUnsafe",
   "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxMemoUnsafe___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_const2ModIdxMemo___boxed",
-  "l___private_Lean_Environment_0__Lean_Environment_findImportedUnrecorded_x3f",
-  "l___private_Lean_Environment_0__Lean_Environment_findImportedUnrecorded_x3f___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_forceLazyImportedViews_unsafe__impl__2",
   "l___private_Lean_Environment_0__Lean_Environment_forceLazyImportedViews_unsafe__impl__2___boxed",
   "l___private_Lean_Environment_0__Lean_Environment_getImportedKernelDuplicatesRaw",
@@ -1354,50 +1340,26 @@ public def sealedDataSymbols : Array String := #[
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_TableEntries_ofModule___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_TableRecord_ofExports",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_TableRecord_ofExports___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_bodyReadDigests",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_bodyReadDigests___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_computedTableDigest",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_computedTableDigest___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_digestedModules",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_digestedModules___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_entryDigest",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_entryDigest___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedLocal",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedLocal___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedOwnRows",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedOwnRows___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedReads",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedReads___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedTables",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_exportedTables___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importClosures",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importClosures___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importedKernel",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importedKernel___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importedOwnProvides",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importedOwnProvides___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importedTableDigest",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_importedTableDigest___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_localDigestsOf",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_localDigestsOf___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_moduleUsed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_moduleUsed___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownNodes",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownNodes___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownReadDigestsAt",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownReadDigestsAt___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownSpecKeys",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_ownSpecKeys___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_reachedByRefs",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_reachedByRefs___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_readDigests",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_readDigests___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_resolvedGroups",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_resolvedGroups___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_specCacheEntries",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_specCacheEntries___boxed",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_specLookups",
-  "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_specLookups___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_state",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_state___boxed",
   "l___private_Lean_Util_ModuleUsage_0__Lean_ModuleUsage_tableDigest",

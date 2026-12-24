@@ -237,6 +237,19 @@ adds to, and records how the read ended (see `noteRemoteRead`).
     throw e
 
 /--
+Whether this build may reuse outputs that carry the keep generation `g?` (`RemoteOutputs.usageKeep?`,
+`CacheOutput.usageKeep?`): outputs no keep restored, always; a keep's, only when this build read the usage control
+(C4, `ctl/cutoff`), it is on, and its generation is that one. Another generation means the cutoff was disabled or reset
+since the keep, so the module goes to the decision; an off control undoes a keep whatever its generation, since two
+stores' generations can be equal.
+-/
+public def usageKeepCurrent (g? : Option Nat) : JobM Bool := do
+  let some g := g? | return true
+  match ← (← getBuildContext).usage.store.control with
+  | .ok c => return c.enabled && c.generation == g
+  | .error _ => return false
+
+/--
 **For internal use only.**
 Reads the remote mapping of `inputHash` for `target` from the shared remote cache that
 `LAKE_REMOTE_CACHE` names, if any, and stores it as the local mapping: over an existing local
@@ -287,10 +300,15 @@ public def readRemoteOutputs?
     match mapping.checkedArtifactDescrs with
     | .ok _ => pure ()
     | .error e => error s!"remote mapping is invalid: {e}"
+    -- A mapping a keep published under another control generation is stale (C4): the module goes to the decision
+    unless ← usageKeepCurrent mapping.usageKeep? do
+      logVerbose s!"remote cache mapping for input `{inputHash}` is stale: a keep under control generation \
+        {mapping.usageKeep?.getD 0} published it"
+      return none
     let cache ← getLakeCache
     let act := cache.writeOutputs pkg.cacheScope inputHash mapping.data service.name?
       (some (.ofString scope)) (log := mapping.log) (sha256? := some mapping.sha256)
-      (overwrite := replace)
+      (overwrite := replace) (usageKeep? := mapping.usageKeep?)
     if let .error e ← act.toBaseIO then
       error s!"could not write remote mapping to local cache: {e}"
     cache.readOutputs? pkg.cacheScope inputHash
@@ -302,22 +320,23 @@ public def readRemoteOutputs?
 
 /--
 **For internal use only.**
-Appends outputs that this Lake process just compiled to the write-back queue of the shared remote
-cache (`Cache.appendPushQueue`), which `lake cache push` uploads, if the queue is on (see
-`Env.remoteCacheQueueService?`), with the generation of the input's claim (`claimGeneration?`) if
-the build held it. Call it only where this process ran the compiler or linker that produced
-`data` (see `JobState.built`): never for outputs that were replayed, unpacked, fetched or
-restored. Returns whether the outputs were queued.
+Appends outputs that this Lake process just compiled, or just kept from the usage store with the keep's control
+generation `usageKeep?` (C4), to the write-back queue of the shared remote cache (`Cache.appendPushQueue`), which
+`lake cache push` uploads, if the queue is on (see `Env.remoteCacheQueueService?`), with the generation of the input's
+claim (`claimGeneration?`) if the build held it. Call it only where this process ran the compiler or linker that
+produced `data` (see `JobState.built`), or where its decision kept them and it checked each part against the store
+entry's digest: never for outputs that were replayed, unpacked, fetched or restored otherwise. Returns whether the
+outputs were queued.
 -/
 public def queueRemotePush
   (pkg : Package) (inputHash : Hash) (target : String) (srcHash? : Option Hash)
-  (data : Json) (log : Log) (claimGeneration? : Option String := none)
+  (data : Json) (log : Log) (claimGeneration? : Option String := none) (usageKeep? : Option Nat := none)
 : JobM Bool := do
   let ws ← getWorkspace
   let some service := ws.lakeEnv.remoteCacheQueueService?
     | return false
   let entry : RemotePushEntry := {
-    service, inputHash, target, srcHash?, data, claimGeneration?
+    service, inputHash, target, srcHash?, data, claimGeneration?, usageKeep?
     remoteScope := remoteCacheScope ws.lakeEnv.toolchainStamp pkg.cacheScope
     -- As in the local mapping, verbose entries (which name the tree's paths) are not kept
     log := log.filter (·.level ≥ .info)

@@ -343,7 +343,7 @@ row_N14() (
   test_cmd_eq 0 count_method run
 )
 
-# N15: N14 with a chain of modules, the usage cutoff, the artifact cache and `lake build -o`. Nat0.Tac, Nat0.Use (which
+# N15: N14 with a chain of modules, the artifact cache and `lake build -o`. Nat0.Tac, Nat0.Use (which
 # imports it), their objects and module libraries compile here while the service does not answer, with N11's local C
 # compiler (`-g`); then so does Nat0.Slow, which imports Nat0.Use and is in Nat0: its compile brings the
 # service back (it removes the down file) and lasts until a probe has found the service. The targets after it go to
@@ -362,7 +362,7 @@ row_N15() (
   local f fresh="$NW/N15-fresh"
   local -a promoted=(Nat0.Tac Nat0.Use Nat0.Slow)
   enter N15 native; logs N15
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true
+  export LAKE_ARTIFACT_CACHE=true
   mkdir -p "$NW/N15.bin"
   printf '#!/bin/sh\nexec "$LAKE_REMOTE_EXEC_CC" -g "$@" -L "$LAKE_REMOTE_EXEC_SYSROOT/lib"\n' > "$NW/N15.bin/cc"
   chmod +x "$NW/N15.bin/cc"
@@ -402,20 +402,14 @@ EOF
     --expect 'Nat0.Tac|Nat0.Use|Nat0.Slow:result=local' --expect 'Nat0|Use2:result=executed|cached' \
     --expect 'Nat0.Tac:c.o.export|Nat0.Use:c.o.export|Nat0.Tac:dynlib|Nat0.Use:dynlib:result=local' \
     --expect 'Nat0.Slow:c.o.export|Nat0:c.o.export|native/Nat0:shared:result=executed|cached' --unique
-  local mod pack part parts="$PWD/.lake/N15.parts"
+  local mod ext parts="$PWD/.lake/N15.parts"
   mkdir -p "$parts"
   for mod in "${promoted[@]}"; do
-    pack=".lake/build/lib/lean/${mod//./\/}.usepack"
-    for part in u v; do
-      usepack_part "$pack" "$part" > "$parts/$mod.$part"
-      test_exp -s "$parts/$mod.$part"
+    for ext in qtrace qcontrib; do
+      test_exp -s ".lake/build/lib/lean/${mod//./\/}.$ext"
+      cp ".lake/build/lib/lean/${mod//./\/}.$ext" "$parts/$mod.$ext"
     done
-    if usepack_has "$pack" k; then
-      usepack_part "$pack" k > "$parts/$mod.k"
-    fi
   done
-  # Nat0.Tac has no workspace imports, so the local cutoff writes a key for it.
-  test_exp -s "$parts/Nat0.Tac.k"
   test_cmd "$PYTHON" "$TEST_DIR/promo_check.py" --tree "$PWD" --cache "$LAKE_CACHE_DIR" --parts "$parts" \
     --outputs "$NW/N15.outputs.jsonl" --lake "$LAKE_REMOTE_EXEC_LOG" --fake "$FAKE_LOG" "${promoted[@]}" \
     Nat0.Tac:c.o.export=.lake/build/ir/Nat0/Tac.c.o.export Nat0.Use:c.o.export=.lake/build/ir/Nat0/Use.c.o.export \

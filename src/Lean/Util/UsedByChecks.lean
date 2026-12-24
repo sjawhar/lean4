@@ -17,13 +17,13 @@ namespace Lean
 universe u v
 
 /-!
-Process state the usage data reads (`runFrontend`, `ModuleUsage.writeUsage`). The references are private, and the
+Process state the usage data reads (`runFrontend`, `ModuleUsage.writeTrace`). The references are private, and the
 public functions only switch recording on, add to what is recorded, or read it, so code that a module runs while
 it is elaborated cannot clear or switch off what its usage data will say.
 -/
 
-/-- Whether this process records usage: switched on by `runFrontend` when it will write an `.olean` and its
-`.usage` (`--usage`), never off. Off in the language server, which writes neither. -/
+/-- Whether this process records usage: switched on by `runFrontend` when it will write an `.olean` and its question
+trace or contribution record (`--qtrace`, `--qcontrib`), never off. Off in the language server, which writes neither. -/
 private builtin_initialize usageRecordingRef : IO.Ref Bool ← IO.mkRef false
 /-- Constants of every declaration given to `addDecl` in this process, including those elaborated in an
 environment that is then discarded (`example`, `#eval`, `#guard`), and the names `recordUsedName` adds. -/
@@ -110,7 +110,7 @@ def usedNames : BaseIO NameSet :=
 /--
 Records a lookup of `key` in the specialization cache when recording is on: whether an imported module provides
 the key, and which one, decides whether the module's compile reuses another module's specialization or makes its
-own, so the module's usage data records the key (`ModuleUsage.writeUsage`).
+own, so the module's question trace asks the key's `spec` question (`ModuleUsage.writeTrace`).
 -/
 def recordSpecLookup (key : Expr) : BaseIO Unit := do
   if (← usageRecordingRef.get) then recordUncounted (fun key => specLookupsRef.modify (key :: ·)) key
@@ -482,8 +482,8 @@ Records that a compile in this process ran code or read state the module's used 
 constant folders beyond the built-in ones (`Lean.Compiler.LCNF.PassManager.run`), an implementation of `compileDecls`
 other than the compiler's own or reserved-name predicates other than those an environment starts with
 (`Lean.runCompileDecls`), a predicate a plugin registers (`Lean.registerReservedNamePredicate`), or instance
-resolution inside the compile (`recordIfCompiling`). The module's usage data then makes every
-imported module with digests an extra use (`ModuleUsage.writeUsage`). Never cleared. Unlike the other recorders it
+resolution inside the compile (`recordIfCompiling`). The module's question trace then asks the `extra` question of
+every closure module (`ModuleUsage.writeTrace`). Never cleared. Unlike the other recorders it
 does not wait for `enableUsageRecording`: plugins are loaded before `runFrontend` switches recording on.
 -/
 def recordCompilerCode : BaseIO Unit :=
@@ -520,7 +520,7 @@ def recordIfCompiling (opts : Options) : BaseIO Unit := do
 private builtin_initialize compileHintsRef : IO.Ref NameSet ← IO.mkRef {}
 
 /-- Records `hints`, the unification hints that match a query, if `opts` are a compile's (`inCompileOption`). A hint
-from an imported module with digests makes every such module an extra use of the module (`ModuleUsage.writeUsage`):
+from an imported module with digests makes the trace ask the `extra` question of every closure module (`writeTrace`):
 the hint table is cross-module state no used name records. A toolchain hint is pinned by the Lean githash, and an
 instance it resolves is recorded by `recordIfCompiling`. -/
 def recordHintsIfCompiling (opts : Options) (hints : Array Name) : BaseIO Unit := do

@@ -162,9 +162,8 @@ def classification : List (Name × UsageClass × String) := [
   (`Lean.IR.declMapExt, .R1,
     "Own-declaration IR code, read by `entriesEnc` for each own name, whoever wrote it. Importers resolve a \
     name's IR through the module `getModuleIdxFor?` picks among the modules that list it (`findExtEntryByName?`), which \
-    records each name it is asked about (`noteResolved`); the usage data lists each with the module and kinds it \
-    resolved to (`resolvedGroups`), and Lake rebuilds them when a closure module whose provides changed gains, \
-    loses or changes such a name."),
+    records each name it is asked about (`noteResolved`); the question trace asks `resolve` of each with the module \
+    it resolved to, and Lake compiles the module again when a closure module gains, loses or changes such a name."),
   (Lean.mkPrivateNameCore `Lean.Compiler.LCNF.ToImpureType `Lean.Compiler.LCNF.impureTypeExt, .R1,
     "IR type of an inductive, written by `setImpureType` from `compileInductives` \
     (src/Lean/Compiler/LCNF/ToImpureType.lean). Not a function of the kernel data alone: \
@@ -291,8 +290,8 @@ def classification : List (Name × UsageClass × String) := [
     computes in its own environment and `tryUnificationHints` matches on when it reads the whole table, so \
     the table digest stays exact against the matcher. The hints that match inside a compile are recorded \
     (`recordHintsIfCompiling` in `tryUnificationHints`): if one comes from an imported module with digests, \
-    every digested import is an extra use of the module (`ModuleUsage.writeUsage`; a toolchain hint is pinned \
-    by the Lean githash). An instance a hint resolves records compiler code (`recordIfCompiling` in \
+    the trace asks the `extra` question of every closure module (`ModuleUsage.writeTrace`; a toolchain hint is \
+    bound by the compiler digest). An instance a hint resolves records compiler code (`recordIfCompiling` in \
     `synthInstanceCore?`, src/Lean/Meta/SynthInstance.lean) (case `tc_hint`)."),
   (`Lean.auxParentProjInfoExt, .R1,
     "`addAuxParentProjectionInfo` (src/Lean/ProjFns.lean:77-78) is public; the elaborator calls it in \
@@ -1018,7 +1017,7 @@ def extensionGroups : List (ReadClass × String × List Name) := [
     `Lean.Compiler.LCNF.Specialize.specCacheExt]),
   (.usageInternal, "usage sidecar and olean digest storage, not a module's semantic input: a function of the module \
       data EnvironmentHeader.moduleData records, so ModuleData.entries needs no record of it, and a generic read of it \
-      is unvouched (ModuleUsage.readDigests)", [
+      is unvouched (the contribution record's unvouched marker)", [
     `Lean.ModuleUsage.ext, `Lean.ModuleUsage.extE, `Lean.ModuleUsage.providesExt, `Lean.ModuleUsage.tableExt,
     `Lean.ModuleUsage.extDigestsExt, `Lean.ModuleUsage.extDigestsExtE, `Lean.ModuleUsage.contribDigestExt]),
   (.declKeyed, "generic declaration-keyed registration: extDecls and extMods, including absent reads", [
@@ -1294,8 +1293,6 @@ def rawAccessors : List (Name × String) := [
   (`Lean.EnvExtension.getStateRawUnsafe, "raw state lookup with async/dependency checks preserved"),
   (`Lean.PersistentEnvExtension.exportedEntriesRaw, "exporter output without a state record, private to \
     Environment.lean; user code in the exporter still records"),
-  (`Lean.Environment.findImportedUnrecorded?, "imported kernel data without a record, private to Environment.lean, \
-    for the usage writer's reference walk"),
   (`Lean.Environment.getImportedKernelDuplicatesRaw, "every imported duplicate kernel name with its declarers, private \
     to Environment.lean, for the usage writer"),
   (`Lean.PersistentEnvExtension.getStateRaw, "raw persistent state before K6 recording, private to Environment.lean"),
@@ -1374,7 +1371,7 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.PersistentEnvExtension.modifyStateRaw,
     `Lean.SimplePersistentEnvExtension.getStateRaw, `Lean.ScopedEnvExtension.getStateRaw,
     `Lean.ImportedConsts.findRaw?, `Lean.ImportedConsts.findEntryCachedRaw?,
-    `Lean.ImportedConsts.foldlEntriesMRaw, `Lean.Environment.findImportedUnrecorded?,
+    `Lean.ImportedConsts.foldlEntriesMRaw,
     `Lean.PersistentEnvExtension.findModuleEntries, `Lean.EnvironmentHeader.moduleDataRaw,
     `Lean.ModuleData.entriesRaw, `Lean.SealedData.get, `Lean.exportedAxiomsState, `Lean.indirectModUseIdxs,
     `Lean.PersistentEnvExtension.getModuleEntries, `Lean.PersistentEnvExtension.getModuleIREntries,
@@ -1443,9 +1440,6 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Meta.LazyDiscrTree.createImportedEnvironmentSeq.go, `Lean.Meta.LazyDiscrTree.createImportedDiscrTree.go,
     `Lean.Environment.importPath, `Lean.Elab.Command.elabShowDeprecatedModules,
     `Lean.formatDeprecatedModuleWarning]),
-  (.recordsK3, "test probes of the imported usage digest tables record all imported data through \
-      EnvironmentHeader.moduleData (noteFoundAll, noteUsageHeaders), of which those tables are a function", [
-    `Lean.ModuleUsage.importedExported?, `Lean.ModuleUsage.importedPrivate?]),
   (.recordsK4, "declaration-keyed OrderedTagAttribute records hits and misses", [
     `Lake.OrderedTagAttribute.hasTag]),
   (.recordsK5, "public per-module reader, even when declaration entries are otherwise digested", [
@@ -1472,7 +1466,9 @@ def siteGroups : List (SiteClass × String × List Name) := [
     `Lean.Parser.Term.Doc.getRecommendedSpellingsForName, `Lean.Elab.Term.Doc.allRecommendedSpellings,
     `Lean.Elab.Tactic.Doc.firstTacticTokens, `Lean.Elab.Tactic.Doc.allTacticDocs,
     `Lean.getSuggestions, `Lean.getStoredSuggestions,
-    `Lake.OrderedTagAttribute.getAllEntries]),
+    `Lake.OrderedTagAttribute.getAllEntries,
+    -- lake shake's whole-state read of indirectModUseExt, through the recording getState (ExtraModUses.lean:61-65)
+    `Lean.allIndirectModUseIdxs]),
   (.noImportedData, "a state writer that hands no caller's code the current state: addEntry gives it to the \
       registration's own addEntryFn, the setStates replace it, and modifyStateCore applies the transformer of its \
       callers; getState, synthesis per class and the exporter record each later observation of the next state \
@@ -1512,29 +1508,47 @@ def siteGroups : List (SiteClass × String × List Name) := [
   (.usageInternal, "audited usage/output probes use raw accessors without hiding user callbacks", [
     `Lean.recordExtraModUseFromDecl, `Lean.ModuleUsage.state, `Lean.ModuleUsage.ownIndirect,
     `Lean.ModuleUsage.importedOwnProvides, `Lean.ModuleUsage.TableEntries.ofModule,
-    `Lean.ModuleUsage.TableEntries.ofExports, `Lean.ModuleUsage.importedKernel,
-    `Lean.ModuleUsage.tableRecord?, `Lean.ModuleUsage.specLookups,
-    `Lean.ModuleUsage.tableDigest, `Lean.ModuleUsage.computedTableDigest, `Lean.ModuleUsage.importedTableDigest,
-    `Lean.ModuleUsage.importClosures,
-    `Lean.ModuleUsage.moduleUsed, `Lean.ModuleUsage.localDigestsOf, `Lean.ModuleUsage.ReadSnapshot.take,
-    `Lean.ModuleUsage.writeUsage, `Lean.ModuleUsage.attrsEnc, `Lean.ModuleUsage.entriesEnc,
+    `Lean.ModuleUsage.TableEntries.ofExports,
+    `Lean.ModuleUsage.tableRecord?,
+    `Lean.ModuleUsage.tableDigest,
+    `Lean.ModuleUsage.localDigestsOf, `Lean.ModuleUsage.ReadSnapshot.take,
+    `Lean.ModuleUsage.attrsEnc, `Lean.ModuleUsage.entriesEnc,
     `Lean.ModuleUsage.compiledNames, `Lean.ModuleUsage.LocalCompiled.ofEnv,
     `Lean.Compiler.LCNF.Specialize.specCacheEntries, `Lean.ModuleUsage.specCacheEntries,
     `Lean.Compiler.LCNF.Specialize.specCacheExportedEntries, `Lean.ModuleUsage.specCacheExportedEntries,
     `Lean.storeExportedAxioms, `Lean.storedExportedAxioms?, `Lean.ModuleUsage.ownNodes,
     `Lean.ModuleUsage.ext, `Lean.ModuleUsage.extE, `Lean.ModuleUsage.tableExt, `Lean.ModuleUsage.providesExt,
     `Lean.ModuleUsage.extDigestsExt, `Lean.ModuleUsage.extDigestsExtE, `Lean.Compiler.LCNF.Specialize.specCacheExt,
-    `Lean.ModuleUsage.exportedTables, `Lean.ModuleUsage.exportedReads, `Lean.ModuleUsage.exportedEntriesOf,
+    `Lean.ModuleUsage.exportedTables, `Lean.ModuleUsage.exportedEntriesOf,
     `Lean.ModuleUsage.ExportedCompiled.ofEnv, `Lean.ModuleUsage.exportedNodes, `Lean.ModuleUsage.collectExports,
     `Lean.mkIRData, `Lean.ModuleData.setupTries]),
-  (.usageInternal, "Environment.lean getImportedKernelDuplicatesRaw is private to that file; only the usage writer \
-      (moduleUsed, writeUsage) opens it, to list every duplicate's declarers in the usage data", [
+  (.usageInternal, "Environment.lean getImportedKernelDuplicatesRaw is private to that file; only the trace writer \
+      (writeTrace) opens it, to answer closureLoads with every duplicate's declarers", [
     `Lean.Environment.getImportedKernelDuplicatesRaw]),
   (.usageInternal, "raw metadata snapshots after output and complete cross-table export probes", [
-    `Lean.ModuleUsage.readDigests, `Lean.declMetaEntriesRaw, `Lean.declMetaExportedEntries,
-    `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest, `Lean.ModuleUsage.reachedByRefs]),
+    `Lean.declMetaEntriesRaw, `Lean.declMetaExportedEntries,
+    `Lean.getRegularInitAttrModIdxsRaw, `Lean.ModuleUsage.ownHeaderDigest]),
   (.usageInternal, "Lake checks on-disk toolchain module data, not a compiling module's environment", [
     `Lake.readKernelProvides, `Lake.readKernelProvides.go]),
+  (.usageInternal, "the question-trace and contribution writers (src/Lean/Util/ModuleUsage/Writer.lean, \
+      ContribWriter.lean, Contrib.lean, Closure.lean): after the compile they read the imported and own data to write \
+      `.qtrace` and `.qcontrib` (the answers the compile saw, its own items, the closure's digests); the records are \
+      the recording's output, not a module's input", [
+    `Lean.ModuleUsage.Contrib.ofEnvironment, `Lean.ModuleUsage.Closure.digestsIn?, `Lean.ModuleUsage.Closure.answer,
+    `Lean.ModuleUsage.Closure.initRowsIn, `Lean.ModuleUsage.Closure.entriesIn, `Lean.ModuleUsage.Closure.reads?,
+    `Lean.ModuleUsage.OwnData.ofModuleData, `Lean.ModuleUsage.OwnData.instRows, `Lean.ModuleUsage.OwnData.initRowsOwn,
+    `Lean.ModuleUsage.OwnData.specKeys, `Lean.ModuleUsage.importedModuleDigest?, `Lean.ModuleUsage.setModuleDigests,
+    `Lean.ModuleUsage.localNamespaces, `Lean.ModuleUsage.ownTableNames, `Lean.ModuleUsage.irRows,
+    `Lean.ModuleUsage.commandDeltas, `Lean.ModuleUsage.ownInits, `Lean.ModuleUsage.localPart,
+    `Lean.ModuleUsage.traceOf]),
+  (.outputCallbacks, "runFrontend drives the compile and then its outputs: after the last command it hands the \
+      environment to the `.olean`, `.qtrace` and `.qcontrib` writers (the table records' names among them); the \
+      compile's own reads happen in the commands it elaborates, each recorded at its site", [
+    `Lean.Elab.runFrontend]),
+  (.importMachinery, "the trace writer's reconstruction of a toolchain module's record parses that module's header \
+      (`Lean.Parser.parseHeader`) to find its imports, as the header import does; it runs after the compile, with \
+      recording done, and its output is a record, not a module's input", [
+    `Lean.ModuleUsage.reconstructedOf]),
   (.importMachinery, "header import/setup builds the environment every module starts from; imported-read recording \
       is on from before the imports load, so the hooks it runs record their reads, and finalizePersistentExtensions \
       records runInitAttrs' choice of initializers as a read of the init attribute's whole state", [

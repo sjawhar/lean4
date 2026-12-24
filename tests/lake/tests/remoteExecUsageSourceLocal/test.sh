@@ -19,18 +19,18 @@ source ../remoteExec/usage-source.sh
   match_text 'T/B.lean: source file was modified during the build' "$W/mtime-changed.out"
   test_exp ! -e "$tree/armed"
   test_cmd cmp "$tree/B.first" "$tree/T/B.lean"
-  assert_no_source_key "$tree/$OUT/B"
+  assert_no_source_key T.B
 )
 
 # The same bytes and mtime are back when Lean exits, but the changed
-# status-change time must prevent Lake from writing a reusable key.
+# status-change time must prevent Lake from writing a usage store entry.
 (
   echo 'local source restored with the same mtime'
   export LAKE_CACHE_DIR="$W/mtime-kept.cache"
   tree="$W/mtime-kept"
   make_import_race "$tree" -p
   build_at mtime-kept "$tree" T.B:elabArts
-  assert_no_source_key "$tree/$OUT/B"
+  assert_no_source_key T.B
   match_text 'compiled rewritten B' "$W/mtime-kept.out"
   test_exp ! -e "$tree/armed"
   check_preserved_source "$tree"
@@ -78,10 +78,8 @@ LEAN
   after=$(source_stamp "$tree/T/B.lean")
   test_exp "$after" = "$before"
   stem="$tree/$OUT/B"
-  usepack_alone "$stem"
-  usepack_has "$stem.usepack" u
-  usepack_has "$stem.usepack" v
-  assert_no_source_key "$stem"
+  for ext in qtrace qcontrib; do test_exp -s "$stem.$ext"; done
+  assert_no_source_key T.B
   unused_edit "$tree"
   build_at link-switch-edit "$tree" -v T.B:elabArts
   match_text 'Built T.B' "$W/link-switch-edit.out"

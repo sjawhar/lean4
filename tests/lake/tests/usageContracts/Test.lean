@@ -112,6 +112,7 @@ def main : IO UInt32 := do
       if i.module == `Demo.A then {i with isMeta := true} else i}),
     ("the imports' order", {base with imports := base.imports.reverse}),
     ("the compiler digest", {base with compilerDigest := sha '7'}),
+    ("the core contribution digest (an edited core record)", {base with coreContribDigest := sha '5'}),
     ("the runtime digest", {base with runtimeDigest := some (sha '6')}),
     ("the package", {base with setup := {base.setup with package? := some "other"}}),
     ("an environment variable's value", {base with

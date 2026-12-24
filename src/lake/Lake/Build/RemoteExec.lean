@@ -58,6 +58,18 @@ public def RemoteSession.mixTimeout (s : RemoteSession) (t : BuildTrace) : Build
   if s.cfg.timeoutSecs == defaultRemoteTimeoutSecs then t else t.mix (pureTrace s.cfg.timeoutSecs "remote timeout")
 
 /--
+`t` with what decides the tools of the session's native actions mixed in (the native-tools rule of a service-mode
+native artifact's trace): the toolchain image, which the action's key holds by its digest (`LAKE_REMOTE_EXEC_TOOLCHAIN`)
+and so binds every byte the action runs; the compiler and linker driver (`LAKE_REMOTE_EXEC_CC`); the `PATH` on which it
+finds the programs it runs (`LAKE_REMOTE_EXEC_PATH`); and the sysroot whose headers and libraries it reads
+(`LAKE_REMOTE_EXEC_SYSROOT`). Lake runs no C compiler or linker of this machine for such an action, so the trace holds
+none of their identity (`addCcTrace`, `addLinkerTrace`).
+-/
+public def RemoteSession.mixNativeTools (s : RemoteSession) (t : BuildTrace) : BuildTrace :=
+  t.mix (.ofHash (pureHash s!"{s.toolchain}\n{s.cfg.cc}\n{s.cfg.path}\n{s.sysroot}")
+    s!"service native tools: image {s.toolchain}, {s.cfg.cc}, PATH {s.cfg.path}, sysroot {s.sysroot}")
+
+/--
 The path part of a module's action (its plugins, dynlibs and `LEAN_PATH`): the part that does not depend on the
 module's source bytes.
 -/
@@ -770,6 +782,25 @@ public def useService (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) : Job
       if let .error msg ← awaitService s.client s.cfg.endpoint s.leanGithash none then
         failAwait s outcome msg
       return true
+
+/--
+The fallback for a job whose module needs a compile while the toolchain is not admitted (`Lake.usageAdmission`): every
+reuse route is off then, the service's action cache included, so the module can compile only on this machine, which
+only the fallback `local` allows. A refused service fails the job whatever the fallback, and a confirmed toolchain
+mismatch fails it under `wait` or `fail`, as in `useService`; any other decision fails it under `wait` or `fail` with
+code `toolchain-unverified` and the message `msg`. A failure puts its code in `outcome`; under `local` the job goes on
+to compile here.
+-/
+public def localUnadmitted (s : RemoteSession) (outcome : IO.Ref RemoteOutcome) (msg : String) : JobM Unit := do
+  match ← ensureDecision s.client s.cfg.endpoint s.leanGithash s.cfg.fallback with
+  | .refused refusal => failRefused s outcome refusal
+  | .toolchainMismatch mismatch =>
+    if s.cfg.fallback != .compileLocally then failMismatch s outcome mismatch
+    warnToolchainMismatch mismatch
+  | .active | .unreachable _ =>
+    unless s.cfg.fallback == .compileLocally do
+      outcome.set (.error "toolchain-unverified")
+      error msg
 
 /--
 Whether the build uses the service: not `--no-build`, which sends no request, and the service answers by this process's
@@ -1764,6 +1795,7 @@ def NativeAction.buildRemote (act : NativeAction) (s : RemoteSession) (depTrace 
 def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PUnit)
     (outcome : IO.Ref RemoteOutcome) : JobM (Artifact × NativeArtifact) := do
   modifyTrace s.mixTimeout
+  modifyTrace s.mixNativeTools
   let depTrace ← getTrace
   let inputHash := depTrace.hash
   let file := act.file
@@ -1824,9 +1856,10 @@ def NativeAction.fetch (act : NativeAction) (s : RemoteSession) (build : JobM PU
 
 /--
 Builds the native artifact of `act` in service mode (contract C3.1) as `buildArtifactUnlessUpToDate` builds it with
-`build` (under the extension `NativeKind.cacheExt` in the Lake cache), with the current job's trace and the timeout
-rule (`RemoteSession.mixTimeout`). The artifact is up to date when its trace has the job's input hash and describes
-the file (`SavedTrace.fileUpToDate`): the job replays it (`replayServiceArtifact`) with the trace's service record. A
+`build` (under the extension `NativeKind.cacheExt` in the Lake cache), with the current job's trace, the timeout rule
+(`RemoteSession.mixTimeout`) and the native-tools rule (`RemoteSession.mixNativeTools`). The artifact is up to date
+when its trace has the job's input hash and describes the file (`SavedTrace.fileUpToDate`): the job replays it
+(`replayServiceArtifact`) with the trace's service record. A
 file that a local build made has no record: while the build does not use the service (`buildUsesService`: under
 `--no-build`, or the service does not answer, is refused or runs another Lean), it replays with none, and goes to
 the service later in this build only when a service action takes it as an input (`NativeArtifact.serviceOutput`);
@@ -1855,7 +1888,8 @@ public def buildNativeArtifact (s : RemoteSession) (act : NativeAction) (build :
 /--
 Builds the object file `oFile` of a module from its C file as `Internal.buildLeanO` does (with `srcName?`); in service
 mode on the build service (`CCompile`, `buildNativeArtifact`), with the same trace but for the identity of the local C
-compiler (`addCcTrace`), which Lake does not run in service mode. `facet` is the object's facet, `c.o.export` or
+compiler (`addCcTrace`), which Lake does not run in service mode: the service's tools are in the trace by the
+native-tools rule instead (`RemoteSession.mixNativeTools`). `facet` is the object's facet, `c.o.export` or
 `c.o.noexport`; `promote` gives the module a service record before the service takes its C file (see
 `NativeInputs.source`).
 -/

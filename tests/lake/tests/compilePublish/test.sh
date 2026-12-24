@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# One compile's outputs, usage records and messages are published as one unit: a concurrent build of the same module
-# in another workspace, killed or not, never pairs one compile's messages with another's usage record.
+# One compile's outputs, question records and messages are published as one unit: a concurrent build of the same
+# module in another workspace, killed or not, never pairs one compile's messages with another's question trace.
 # `driver.py` describes the cases and their results; the sibling tests compilePublishModules and compilePublishService
 # source this file for the cases' other forms.
 source ../common.sh

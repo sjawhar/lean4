@@ -104,6 +104,22 @@ public structure RemoteOutputs where
   data : Json
   /-- The log of the build that produced the outputs. -/
   log : Log
+  /--
+  For outputs that the usage decision kept from its store (`Lake.Usage.decide`), not compiled: the control generation of
+  the build that kept them (C4, `usageKeep`). A build whose control generation is another one treats them as stale and
+  sends the module to the decision (`usageKeepCurrent`).
+  -/
+  usageKeep? : Option Nat := none
+
+/-- The JSON of a keep's generation as a mapping and a queue line record it (`RemoteOutputs.usageKeep?`). -/
+public def usageKeepJson (g : Nat) : Json := Json.mkObj [("generation", toJson g)]
+
+/-- A keep's generation from a mapping or a queue line (`json`, its whole object); one that does not parse makes the whole
+record unreadable. -/
+public def usageKeepOfJson? (json : Json) : Except String (Option Nat) :=
+  match json.getObjVal? "usageKeep" with
+  | .error _ => .ok none
+  | .ok j => some <$> j.getObjValAs? Nat "generation"
 
 /-- An input-to-output mapping of the shared remote cache. -/
 public structure RemoteCacheMapping extends RemoteOutputs where
@@ -124,6 +140,7 @@ public protected def fromJson? (json : Json) : Except String RemoteCacheMapping 
     data := ← obj.get "data"
     sha256 := ← obj.get "sha256"
     log := ← obj.get "log"
+    usageKeep? := ← usageKeepOfJson? json
   }
 
 public instance : FromJson RemoteCacheMapping := ⟨RemoteCacheMapping.fromJson?⟩
@@ -138,6 +155,7 @@ public protected def toJson (mapping : RemoteCacheMapping) : Json :=
   |>.insert "data" mapping.data
   |>.insert "sha256" mapping.sha256
   |>.insert "log" mapping.log
+  |>.insertSome "usageKeep" (mapping.usageKeep?.map usageKeepJson)
 
 public instance : ToJson RemoteCacheMapping := ⟨RemoteCacheMapping.toJson⟩
 

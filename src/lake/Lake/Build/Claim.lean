@@ -975,24 +975,25 @@ public def canDetachPush (env : Env) : BaseIO Bool :=
 
 /--
 Queues outputs that this build just compiled (see `queueRemotePush`), with the generation of the
-input's claim if this build held it, which it stops rewriting. The claim stays `building` until
-the build's `lake cache push` takes it over (`queued`, then `done`), so a build killed before its
-queue line exists leaves a `building` claim whose holder's process is gone, which another build
-takes over at once, instead of a `queued` claim that promises a mapping no process will upload.
-When this build takes claims, it then starts its one detached push if it has not yet (see
-`startBuildPush`). If the outputs could not be queued, the claim is marked `failed`. A push that
-cannot start is a cache failure: the build reports it once, at verbose level, in its read status
-(see `recordClaimFailure`).
+input's claim if this build held it, which it stops rewriting; or outputs its decision just kept,
+with the keep's control generation `usageKeep?` (C4), which claim nothing. The claim stays
+`building` until the build's `lake cache push` takes it over (`queued`, then `done`), so a build
+killed before its queue line exists leaves a `building` claim whose holder's process is gone, which
+another build takes over at once, instead of a `queued` claim that promises a mapping no process
+will upload. When this build takes claims, it then starts its one detached push if it has not yet
+(see `startBuildPush`). If the outputs could not be queued, the claim is marked `failed`. A push
+that cannot start is a cache failure: the build reports it once, at verbose level, in its read
+status (see `recordClaimFailure`).
 -/
 public def queueCompiledOutputs
   (claim? : Option HeldClaim) (pkg : Package) (inputHash : Hash) (target : String)
-  (srcHash? : Option Hash) (data : Json) (log : Log)
+  (srcHash? : Option Hash) (data : Json) (log : Log) (usageKeep? : Option Nat := none)
 : JobM Unit := do
   let released? ← match claim? with
     | some claim => releaseClaim claim.url
     | none => pure none
   let queued ← queueRemotePush pkg inputHash target srcHash? data log
-    (claimGeneration? := released?.map (·.2))
+    (claimGeneration? := released?.map (·.2)) (usageKeep? := usageKeep?)
   if let (some claim, some (held, generation)) := (claim?, released?) then
     unless queued do
       markClaimFailed claim.url held generation

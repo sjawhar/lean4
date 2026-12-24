@@ -1,15 +1,11 @@
-"""Reads and forges the objects of one remote-cache scope of the mock store.
+"""Reads the objects of one remote-cache scope of the mock store.
 
   store.py inputs ROOT MOD             the input hashes of MOD's `in/` mappings, one per line
   store.py archive ROOT MOD            every `in/` mapping of MOD names one `.ltar` (its data is the descriptor
                                        string) and has one SHA-256 entry, for it, whose artifact is in the store
   store.py art ROOT MOD INPUT          the store path of the archive that MOD's mapping for INPUT names
-  store.py src ROOT MOD INPUT          the `srcHash` of MOD's mapping for INPUT
-  store.py kept ROOT MOD HNEW HK       `kept/HNEW.json` exists, names MOD and `compiledFor` HK
-  store.py kepts ROOT                  the number of `kept/` objects
-  store.py forge ROOT MOD HNEW HK SRC  writes `kept/HNEW.json` naming MOD's compile of input HK
-  store.py naming ROOT HK              the number of `kept/` objects whose `compiledFor` is HK
-  store.py remap ROOT MOD INPUT NAME SHA  points MOD's mapping for INPUT at the archive `NAME.ltar` with SHA-256 SHA
+  store.py keep ROOT MOD INPUT         the control generation of the keep that MOD's mapping for INPUT carries
+                                       (`usageKeep`, C4); fails if the mapping carries none (a compile's)
 
 ROOT is the scope's directory, e.g. `<store>/a0/v1/<githash>/<platform>/test`.
 """
@@ -74,53 +70,13 @@ def main():
     elif cmd == "art":
         mod, inp = args
         print(archive(root, mapping(root, mod, inp)))
-    elif cmd == "src":
+    elif cmd == "keep":
         mod, inp = args
-        print(json.dumps(mapping(root, mod, inp)["srcHash"]))
-    elif cmd == "kept":
-        mod, hnew, hk = args
-        path = os.path.join(root, "kept", f"{hnew}.json")
-        if not os.path.isfile(path):
-            fail(f"no kept/{hnew}.json for {mod}")
-        with open(path) as f:
-            k = json.load(f)
-        for field, want in (("target", mod), ("inputHash", hnew), ("compiledFor", hk)):
-            if k.get(field) != want:
-                fail(f"kept/{hnew}.json has {field} {k.get(field)!r}, not {want!r}")
-        print(f"{mod}: kept/{hnew}.json names the compile of {hk}")
-    elif cmd == "kepts":
-        d = os.path.join(root, "kept")
-        print(len(os.listdir(d)) if os.path.isdir(d) else 0)
-    elif cmd == "forge":
-        mod, hnew, hk, src = args
-        # The schema version of the scope's mappings, which a kept object shares
-        version = "lake-remote-2026-10-24"
-        for m in mappings(root, mod):
-            version = m["schemaVersion"]
-        os.makedirs(os.path.join(root, "kept"), exist_ok=True)
-        with open(os.path.join(root, "kept", f"{hnew}.json"), "w") as f:
-            json.dump({"schemaVersion": version, "inputHash": hnew, "target": mod,
-                       "srcHash": json.loads(src), "compiledFor": hk}, f)
-    elif cmd == "naming":
-        (hk,) = args
-        d = os.path.join(root, "kept")
-        n = 0
-        if os.path.isdir(d):
-            for name in os.listdir(d):
-                with open(os.path.join(d, name)) as f:
-                    n += json.load(f).get("compiledFor") == hk
-        print(n)
-    elif cmd == "remap":
-        mod, inp, name, sha = args
-        path = os.path.join(root, "in", f"{inp}.json")
-        with open(path) as f:
-            m = json.load(f)
-        if m.get("target") != mod:
-            fail(f"in/{inp}.json is not {mod}'s mapping")
-        m["data"] = f"{name}.ltar"
-        m["sha256"] = {f"{name}.ltar": sha}
-        with open(path, "w") as f:
-            json.dump(m, f)
+        m = mapping(root, mod, inp)
+        g = (m.get("usageKeep") or {}).get("generation")
+        if g is None:
+            fail(f"{mod}'s mapping {inp} carries no keep generation (usageKeep): {m.get('usageKeep')!r}")
+        print(g)
     else:
         fail(f"unknown command {cmd}")
 

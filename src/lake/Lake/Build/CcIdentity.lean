@@ -16,7 +16,7 @@ import Lake.Util.Proc
 import Lake.Util.BuildSlots
 import Lake.Build.Actions
 
-/-! # C Compiler Identity
+/-! # C Compiler and Linker Identity
 
 The same C source and flags give different object bytes under another compiler, or under the same
 compiler configured for another default target (e.g., a `gcc` whose default is
@@ -24,9 +24,11 @@ compiler configured for another default target (e.g., a `gcc` whose default is
 it: its `--version` text, the bytes of its executables that Lake can find (the driver and, for a
 `gcc`-style driver, its compiler proper and assembler), and the macros it predefines for the
 arguments of the compile, which show the effective target (`__AVX2__`, `__OPTIMIZE__`, ...).
-The identity does not depend on where the compiler is installed or on the name it is run by.
-A Lake process computes it once per compiler and language, and the macros once per set of
-arguments.
+Likewise the trace of a link includes an identity of what links it: the driver's `--version` text
+and executable, `gcc`'s `collect2`, and the linker that the link's arguments choose and the driver
+finds. An identity does not depend on where the compiler is installed or on the name it is run by.
+A Lake process computes the compiler's once per compiler and language, the macros once per set of
+arguments, and the linker's once per driver, linker and program search arguments.
 -/
 
 open System
@@ -40,11 +42,19 @@ def findFile? (files : Array FilePath) : BaseIO (Option FilePath) := do
       return some file
   return none
 
+/-- The file of the program `prog`, a bare name, on the search path `path` (`PATH`'s syntax), as `execvp` looks it
+up. -/
+def findOnPath? (prog : FilePath) (path : String) : BaseIO (Option FilePath) :=
+  -- An empty `PATH` entry is the working directory
+  findFile? <| (SearchPath.parse path).toArray.map fun dir =>
+    if dir.toString.isEmpty then prog else dir / prog
+
 /--
 The file that the process spawn runs for the program `prog`, where Lake can tell: a name with a
 directory part names a file (on Windows, with `.exe` added when it has no extension), and on POSIX
-a bare name is looked up on `PATH`, as `execvp` does. On Windows, a bare name is not resolved,
-because the spawn searches other directories before `PATH`.
+a bare name is looked up on Lake's own `PATH`, as `posix_spawnp` does for the spawn of a native
+action. On Windows, a bare name is not resolved, because the spawn searches other directories before
+`PATH`.
 -/
 def findProgram? (prog : FilePath) : BaseIO (Option FilePath) := do
   if prog.components.length > 1 then
@@ -55,9 +65,14 @@ def findProgram? (prog : FilePath) : BaseIO (Option FilePath) := do
     return none
   let some path ← IO.getEnv "PATH"
     | return none
-  -- An empty `PATH` entry is the working directory
-  findFile? <| (SearchPath.parse path).toArray.map fun dir =>
-    if dir.toString.isEmpty then prog else dir / prog
+  findOnPath? prog path
+
+/--
+The `PATH` on which a C compiler driver looks up the bare name of a program it runs: the one a native
+action gets (`nativeSpawnArgs`), the `PATH` that `LAKE_CC_ENV` names, else `defaultNativePath`.
+-/
+def nativeSearchPath : BaseIO String := do
+  return ((← ccEnv).find? (·.1 == "PATH")).elim defaultNativePath (·.2)
 
 /-- Hashes a file in chunks, so that a large compiler executable is never in memory whole. -/
 def hashFileChunked (file : FilePath) : IO Hash := do
@@ -102,20 +117,25 @@ def captureCompiler (cc : FilePath) (args : Array String) : ExceptT String BaseI
     throw s!"'{cmd}' exited with code {out.exitCode}{stderr}"
 
 /--
-The file that a `gcc`-style driver runs as `tool` (`-print-prog-name`). Such a driver prints the
-bare name of a tool it looks up on `PATH` (with `bare`, Lake looks it up too), and Clang prints a
-bare `cc1`, which it runs within itself. Fails if the driver cannot be run.
+The file that a `gcc`-style driver runs as `tool` (`-print-prog-name`), given the arguments
+`search` that choose where it looks (`programSearchArgs`). Such a driver prints the bare name of a
+tool it looks up on its `PATH` (with `bare`, Lake looks it up there too: `nativeSearchPath`), and
+Clang prints a bare `cc1`, which it runs within itself. Fails if the driver cannot be run.
 -/
 def findDriverTool?
-  (cc : FilePath) (tool : String) (bare : Bool)
+  (cc : FilePath) (tool : String) (bare : Bool) (search : Array String := #[])
 : ExceptT String BaseIO (Option FilePath) := do
-  let out ← match (← runCompiler cc #[s!"-print-prog-name={tool}"]) with
+  let out ← match (← runCompiler cc (search.push s!"-print-prog-name={tool}")) with
     | .ok out => pure out
     | .error e => throw s!"failed to execute '{cc} -print-prog-name={tool}': {e}"
   let path : FilePath := out.stdout.trimAscii.copy
   if out.exitCode != 0 || path.toString.isEmpty || (!bare && path.components.length ≤ 1) then
     return none
-  findProgram? path
+  if path.components.length > 1 then
+    return ← findProgram? path
+  if Platform.isWindows then
+    return none
+  findOnPath? path (← nativeSearchPath)
 
 /-- The compiler proper that a `gcc`-style driver runs for a source of language `lang`. -/
 def compilerProper (lang : String) : String :=
@@ -126,16 +146,17 @@ def compilerProper (lang : String) : String :=
   | _ => "cc1"
 
 /--
-The executables of the compiler `cc` for a source of language `lang` that Lake can find: the driver
-and, if its compiler proper is a separate file, that file and the assembler (`as`).
+The executables of the compiler `cc` for a source of language `lang` that Lake can find, given the
+program search arguments `search` (`programSearchArgs`): the driver and, if its compiler proper is a
+separate file, that file and the assembler (`as`).
 -/
 def findCompilerExecutables
-  (cc : FilePath) (lang : String)
+  (cc : FilePath) (lang : String) (search : Array String)
 : ExceptT String BaseIO (Array FilePath) := do
   let driver := (← findProgram? cc).toArray
-  let some proper ← findDriverTool? cc (compilerProper lang) (bare := false)
+  let some proper ← findDriverTool? cc (compilerProper lang) (bare := false) search
     | return driver
-  return driver.push proper ++ (← findDriverTool? cc "as" (bare := true)).toArray
+  return driver.push proper ++ (← findDriverTool? cc "as" (bare := true) search).toArray
 
 /-- Lines of Clang's `--version` text that name where it is installed. -/
 def isInstallPathLine (line : String) : Bool :=
@@ -155,13 +176,84 @@ def normalizeVersion (cc : FilePath) (version : String) : String :=
     | none => line
   "\n".intercalate lines.toList
 
-/-- The hash of the compiler `cc` for language `lang`: its `--version` text and executables. -/
-def computeCompilerHash (cc : FilePath) (lang : String) : ExceptT String BaseIO Hash := do
+/--
+The arguments among `args` that choose where a C compiler driver finds the programs it runs: `-B`
+(its directory joined or next), `--prefix`, a target (`--target=`, `-target`), a GCC installation
+(`--gcc-toolchain=`, `--gcc-install-dir=`) and `-no-canonical-prefixes`, in their order.
+-/
+public def programSearchArgs (args : Array String) : Array String := Id.run do
+  let mut out := #[]
+  let mut i := 0
+  while h : i < args.size do
+    let arg := args[i]
+    if (arg == "-B" || arg == "--prefix" || arg == "-target") && i + 1 < args.size then
+      out := out.push arg |>.push args[i + 1]!
+      i := i + 2
+    else
+      if arg.startsWith "-B" || arg.startsWith "--prefix=" || arg.startsWith "--target=" ||
+          arg.startsWith "--gcc-toolchain=" || arg.startsWith "--gcc-install-dir=" ||
+          arg == "-no-canonical-prefixes" then
+        out := out.push arg
+      i := i + 1
+  return out
+
+/-- The hash of the compiler `cc` for language `lang`, with the program search arguments `search`
+(`programSearchArgs`): its `--version` text and executables. -/
+def computeCompilerHash (cc : FilePath) (lang : String) (search : Array String) : ExceptT String BaseIO Hash := do
   let version ← captureCompiler cc #["--version"]
   let mut hash := Hash.ofString (normalizeVersion cc version)
-  for exe in (← findCompilerExecutables cc lang) do
+  for exe in (← findCompilerExecutables cc lang search) do
     hash := hash.mix (← hashExecutable exe)
   return hash
+
+/--
+The program that a C compiler driver runs to link with the arguments `args`, as `gcc` and Clang
+choose it: the path that the last `--ld-path=` names; else the linker that the last `-fuse-ld=`
+names, a path or a flavor (`lld` runs `ld.lld`, or `ld64.lld` on macOS; `bfd`, `gold` and `mold`
+run `ld.bfd`, `ld.gold` and `ld.mold`); else `ld`.
+-/
+public def linkerProgram (args : Array String) : String := Id.run do
+  let mut path? : Option String := none
+  let mut fuse? : Option String := none
+  for arg in args do
+    if let some p := arg.dropPrefix? "--ld-path=" then
+      path? := some p.copy
+    else if let some f := arg.dropPrefix? "-fuse-ld=" then
+      fuse? := some f.copy
+  if let some p := path? then
+    return p
+  match fuse? with
+  | some f =>
+    if f.isEmpty then "ld"
+    else if f.contains '/' then f
+    else if Platform.isOSX && f == "lld" then "ld64.lld"
+    else s!"ld.{f}"
+  | none => "ld"
+
+/--
+The hash of what the C compiler driver `cc` runs to link with the program search arguments `search`
+(`programSearchArgs`) and the linker `linker` (`linkerProgram`): the driver's `--version` text and
+executable, `gcc`'s `collect2`, which runs the linker, and the linker's executable. A linker that
+the driver does not find fails, as the link would (on Windows, where Lake does not look a bare name
+up, its name alone is hashed).
+-/
+def computeLinkerHash (cc : FilePath) (search : Array String) (linker : String) : ExceptT String BaseIO Hash := do
+  let version ← captureCompiler cc #["--version"]
+  let mut hash := Hash.ofString (normalizeVersion cc version)
+  for exe in (← findProgram? cc).toArray do
+    hash := hash.mix (← hashExecutable exe)
+  if let some collect2 ← findDriverTool? cc "collect2" (bare := false) search then
+    hash := hash.mix (← hashExecutable collect2)
+  let mut found : Option FilePath := none
+  if linker.contains '/' then
+    found ← findProgram? ⟨linker⟩
+  else
+    found ← findDriverTool? cc linker (bare := true) search
+  match found with
+  | some ld => return hash.mix (.ofString linker) |>.mix (← hashExecutable ld)
+  | none =>
+    if Platform.isWindows then return hash.mix (.ofString linker)
+    throw s!"'{cc}' finds no linker '{linker}'"
 
 /--
 Removes the macro definitions and removals (`-D`, `-U`) from compiler arguments.
@@ -204,7 +296,7 @@ def IdentityMemo.task [BEq κ] [Hashable κ]
   if let some task := (← memo.get)[key]? then
     return task
   let promise ← IO.Promise.new
-  let new := promise.resultD (.error "compiler identity was not computed")
+  let new := promise.resultD (.error "the identity was not computed")
   let task? ← memo.modifyGet fun m =>
     match m[key]? with
     | some task => (some task, m)
@@ -214,9 +306,11 @@ def IdentityMemo.task [BEq κ] [Hashable κ]
   discard <| BaseIO.asTask (prio := .dedicated) do promise.resolve (← compute.run)
   return new
 
-builtin_initialize compilerMemo : IdentityMemo (String × String) ← IO.mkRef {}
+builtin_initialize compilerMemo : IdentityMemo (String × String × Array String) ← IO.mkRef {}
 
 builtin_initialize macrosMemo : IdentityMemo (String × String × Array String) ← IO.mkRef {}
+
+builtin_initialize linkerMemo : IdentityMemo (String × Array String × String) ← IO.mkRef {}
 
 /--
 The language (`-x`) in which the C compiler driver `cc` compiles `srcFile`, among C, C++,
@@ -242,7 +336,8 @@ The task of the identity of the C compiler `cc` run with `args` on a source of l
 def ccIdentityTask
   (cc : FilePath) (args : Array String) (lang : String)
 : BaseIO (Task (Except String Hash)) := do
-  let compiler ← compilerMemo.task (cc.toString, lang) (computeCompilerHash cc lang)
+  let search := programSearchArgs args
+  let compiler ← compilerMemo.task (cc.toString, lang, search) (computeCompilerHash cc lang search)
   let args := withoutMacroArgs args
   let macros ← macrosMemo.task (cc.toString, lang, args) (computeMacrosHash cc lang args)
   return compiler.bind (sync := true) fun c =>
@@ -276,3 +371,17 @@ public def addCcTrace (cc : FilePath) (args : Array String) (lang : String) : Jo
   match (← IO.wait (← ccIdentityTask cc args lang)) with
   | .ok hash => addTrace <| .ofHash hash s!"C compiler: {cc}"
   | .error e => error s!"failed to identify the C compiler: {e}"
+
+/--
+Mixes the identity of what the C compiler driver `cc` runs to link with the arguments `args` (all of
+them but the output file) into the current job's trace (see `computeLinkerHash`): `args` choose the
+linker (`linkerProgram`) and where the driver finds it (`programSearchArgs`). The build fails if the
+driver cannot report its version, or finds no linker.
+-/
+public def addLinkerTrace (cc : FilePath) (args : Array String) : JobM PUnit := do
+  let linker := linkerProgram args
+  let search := programSearchArgs args
+  let task ← linkerMemo.task (cc.toString, search, linker) (computeLinkerHash cc search linker)
+  match (← IO.wait task) with
+  | .ok hash => addTrace <| .ofHash hash s!"linker: {cc} running {linker}"
+  | .error e => error s!"failed to identify the linker: {e}"

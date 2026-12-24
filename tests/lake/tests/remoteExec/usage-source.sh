@@ -63,13 +63,10 @@ check_preserved_source() {
   test_exp "${before##*:}" != "${after##*:}"
 }
 
+# assert_no_source_key MOD: the usage store holds no entry of MOD, whose source raced its compile or is read by path
+# (C4: an entry is written only for a compile whose read record is known).
 assert_no_source_key() {
-  local stem=$1
-  test_exp ! -e "$stem.usekey"
-  if usepack_has "$stem.usepack" k; then
-    echo "FAILURE: $stem.usepack contains a usage key for the raced or by-path source" >&2
-    return 1
-  fi
+  usage_no_entry "$(usage_store)" "$1"
 }
 
 # Copy clean sources only, not the cache or outputs. A's one-shot rewrite is disarmed.

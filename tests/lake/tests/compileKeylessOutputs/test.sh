@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # A module whose compile has no key publishes nothing to a cache, so `lake build -o` records no outputs entry for it
 # (LINUX-2693, round 1 blocking finding 12): the entry would sit under the job's trace, the key every fresh tree
-# computes, and `lake cache put` would publish it. Rows, each with the usage cutoff off and on:
+# computes, and `lake cache put` would publish it. Nor does it get an entry in the usage store, from which a later
+# decision could restore it. Rows, the two trees sharing one Lake cache:
 #   keyless  T.A reads `data.txt`, which the library does not declare, at compile time, so it gets no key (Lake warns
 #            so); `lake build T.A -o out.jsonl` must write no entry for it (else GAP)
 #   control  the same module without the read: the file holds its entry
+#   store    the usage store of the shared cache holds one entry of T.A, the control's (GAP with a second one, the
+#            keyless compile's; INVALID with none)
 source ../common.sh
 ./clean.sh
 mkdir work
@@ -20,8 +23,7 @@ tree() {  # tree DIR READ: READ is 1 for the compile-time read of data.txt
 }
 # entries FILE: the outputs entries of the -o file FILE, the lines after its schema version
 entries() { if [ -s "$1" ]; then tail -n +2 "$1" | grep -c . || true; else echo 0; fi; }
-for mode in plain cutoff; do
-  if [ $mode = plain ]; then export LAKE_USAGE_CUTOFF=0; else export LAKE_USAGE_CUTOFF=1; fi
+for mode in build; do
   export LAKE_CACHE_DIR=$PWD/work/cache-$mode
   tree work/k-$mode 1; tree work/c-$mode 0
   (cd work/k-$mode && "$LAKE" build T.A -o out.jsonl) > work/k-$mode.log 2>&1
@@ -37,6 +39,12 @@ for mode in plain cutoff; do
   n=$(entries work/c-$mode/out.jsonl)
   if [ "$n" -ge 1 ]; then results+=("control-$mode: NO GAP")
   else results+=("control-$mode: ERROR (no outputs entry for a keyed module)"); fi
+  stored=$(usage_entries "$(usage_store)" T.A) || true
+  echo "usage store entries of T.A: ${stored:-none}"
+  ns=$(printf '%s' "$stored" | grep -c . || true)
+  if [[ $stored == UNKNOWN* ]] || [ "$ns" = 0 ]; then results+=("store-$mode: INVALID (no entry of the control)")
+  elif [ "$ns" = 1 ]; then results+=("store-$mode: NO GAP")
+  else results+=("store-$mode: GAP ($ns entries of T.A: the keyless compile has one)"); fi
 done
 echo "LAYER1-SUMMARY: [$(printf '"%s", ' "${results[@]}" | sed 's/, $//')]"
 ok=1

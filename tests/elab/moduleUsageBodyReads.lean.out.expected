@@ -1,4 +1,2 @@
-complete (some true) version (some 1)
-listed under A: [f] of 1
-group for B itself: false
-f's digest is A.usage's own: true
+value asked of: [f, h]
+f's answer absent: false; h's answer absent: true

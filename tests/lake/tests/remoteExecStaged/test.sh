@@ -10,7 +10,7 @@
 # module prints a value it read, and a kept module replays the value of its last compile:
 #   declared  T.D reads `data/input.txt`, which `build-remote.json` declares for it; the file changes alone
 #   source    T.S reads `src/T/A.lean`, the source of its import, which `importSources` stages; a comment-only edit of
-#             T.A, which leaves T.A's digests as they were, so the usage cutoff alone would keep T.S
+#             T.A, which leaves T.A's digests as they were, so the decision alone would keep T.S
 #   removed   T.D's declaration of `data/input.txt` is removed (the file stays), so the input root lacks it
 #   added     T.P probes `data/flag`, which exists but no declaration names (the input root lacks it); a declaration of
 #             it is added
@@ -24,7 +24,7 @@
 #   handed    T.R reads only `data/handed.txt`, a file its library `needs`, which the request hands it: kept, and its
 #             record known (else NOT KNOWN). (A compile-time read of its own source is not keyed: Lake's source hash
 #             leaves out line endings, which a read of its bytes sees; LINUX-2693.)
-#   imports   T.I imports T.A and reads nothing at compile time: kept, also after an unused edit of T.A
+#   imports   T.I imports T.A and reads nothing at compile time: kept, also after an unused edit of T.A (by its decision)
 #   unread    T.U has a declared file `data/unread.txt` that it never reads; the file changes alone: kept
 
 source ../common.sh
@@ -182,7 +182,9 @@ remote_build imports-2 "$T" T.I:elabArts || true
 control imports imports-2 T.I
 unused_edit "$T"
 remote_build imports-3 "$T" T.I:elabArts || true
-control imports-cutoff imports-3 T.I
+control imports-unused imports-3 T.I
+if usage_kept "$(decisions imports-3)" T.I; then results+=("imports-decision=KEPT")
+else results+=("imports-decision=NOT KEPT"); fi
 
 # unread: the declared file that T.U never reads changes alone
 fresh_case unread

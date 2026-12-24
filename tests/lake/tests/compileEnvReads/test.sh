@@ -3,8 +3,7 @@
 # the module no key (LINUX-2693, round 1, the architect's item 1): the working directory and `LEAN_PATH` name the tree's
 # own paths, so a module whose outputs depend on them must not share them under a key every tree computes. A variable
 # whose value the key holds, or that the fixed environment leaves unset, is keyed. T.A's compile-time code makes one
-# read; the row passes when T.A's read record is known as the row requires. Each row runs with the usage cutoff off and
-# on:
+# read; the row passes when T.A's read record is known as the row requires:
 #   leanpath  `IO.getEnv "LEAN_PATH"`                    no key
 #   cwd       `IO.currentDir`                            no key
 #   cwd2      `IO.Process.getCurrentDir`                 no key
@@ -28,8 +27,7 @@ known() {
 }
 export LAKE_LEAN_ENV=LAKE_TEST_ENV_VAR LAKE_TEST_ENV_VAR=one
 unset LAKE_TEST_NO_SUCH_VAR
-for mode in plain cutoff; do
-  if [ $mode = plain ]; then export LAKE_USAGE_CUTOFF=0; else export LAKE_USAGE_CUTOFF=1; fi
+for mode in build; do
   while read -r row want code; do
     d=work/$row-$mode; tree $d "$code"
     (cd $d && "$LAKE" build T.A) > $d.log 2>&1 && rc=0 || rc=$?

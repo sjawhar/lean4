@@ -267,11 +267,18 @@ def closureEntry (e : ClosureEntry) : Digest :=
   tagged "module" fun x => x.name e.module |>.bool e.importAll |>.bool e.isExported |>.bool e.isMeta
     |>.u8 (irPhasesTag e.irPhases) |>.bool e.hasData |>.bool e.hasIR
 
+/-- Whether any of `ds` is the unvouched marker: a digest of a value that holds a reference (`objDigest` gives none), so
+it cannot see a change of what the reference holds. An answer computed from one is unvouched too, and an unvouched
+answer never holds (`Digest.vouchedEq`), so the module compiles. -/
+def anyUnvouched (ds : Array Digest) : Bool := ds.any (· == unvouchedDigest)
+
 /-- An ordered answer (R3): the contributors with an item under the key, each with its item, in the importer's
 import order; `Digest.absent` when there is none (R1, R2), so a module that joins or leaves with no item changes
-nothing. -/
+nothing; the unvouched marker when an item is. -/
 def ordered (rows : Array (Name × Digest)) : Digest :=
-  if rows.isEmpty then .absent else tagged "ordered" (·.varray rows fun e (m, d) => e.name m |>.digest d)
+  if rows.isEmpty then .absent
+  else if anyUnvouched (rows.map (·.2)) then unvouchedDigest
+  else tagged "ordered" (·.varray rows fun e (m, d) => e.name m |>.digest d)
 
 /-- The answer of the first contributor in import order, the one Lean's environment uses when several declare one
 name (`mergeModuleTreesLazy` keeps the first); `Digest.absent` when there is none. -/
@@ -280,8 +287,9 @@ def first (rows : Array (Name × Digest)) : Digest := rows[0]?.elim .absent (·.
 /-- C1 row 18: per kernel name that two or more closure modules declare, every declarer with its exact digest, in
 import order; the names in `Name.quickLt` order; `Digest.absent` when no name has two declarers. -/
 def closureLoads (dups : Array (Name × Array (Name × Digest))) : Digest :=
-  if dups.isEmpty then .absent else
-    tagged "closureLoads" (·.varray dups fun e (n, ds) => e.name n |>.varray ds fun e (m, d) => e.name m |>.digest d)
+  if dups.isEmpty then .absent
+  else if dups.any (fun (_, ds) => anyUnvouched (ds.map (·.2))) then unvouchedDigest
+  else tagged "closureLoads" (·.varray dups fun e (n, ds) => e.name n |>.varray ds fun e (m, d) => e.name m |>.digest d)
 
 /-- C1 row 18's answer from `declarations`: each kernel constant a closure module declares, as (name, module, its
 `const exact` digest), the modules in import order (a module declares a name when its row in the view the importer
@@ -303,7 +311,8 @@ def strongestVisibility (rows : Array (Name × Digest)) : Digest :=
 /-- A module's `allConsts` item (C1 row 13): each constant it shows, in `Name.quickLt` order, with its `semantic` and
 `exact` digests. -/
 def allConstsItem (consts : Array (Name × Digest × Digest)) : Digest :=
-  tagged "allConsts" (·.varray consts fun e (n, s, x) => e.name n |>.digest s |>.digest x)
+  if consts.any (fun (_, s, x) => s == unvouchedDigest || x == unvouchedDigest) then unvouchedDigest
+  else tagged "allConsts" (·.varray consts fun e (n, s, x) => e.name n |>.digest s |>.digest x)
 
 /-- A module's `allResolved` item (C1 row 14): each name it provides, in `Name.quickLt` order, with its kinds. -/
 def allResolvedItem (names : Array (Name × UInt8)) : Digest :=
@@ -316,11 +325,12 @@ def specItem (specialization : Name) : Digest := tagged "spec" (·.name speciali
 (`Contrib.initsItem?`), in that order, each with its initializer (anonymous for an `IO Unit` initializer), their
 digests and whether the declaration is `meta`. -/
 def initsItem (inits : Array (Name × Name × Digest × Digest × Bool)) : Digest :=
-  tagged "inits" (·.varray inits fun e (n, f, dn, df, m) => e.name n |>.name f |>.digest dn |>.digest df |>.bool m)
+  if inits.any (fun (_, _, dn, df, _) => dn == unvouchedDigest || df == unvouchedDigest) then unvouchedDigest
+  else tagged "inits" (·.varray inits fun e (n, f, dn, df, m) => e.name n |>.name f |>.digest dn |>.digest df |>.bool m)
 
 /-- The digest of the toolchain modules outside the compiler's identity that a closure holds (C1 R2): each such module
-(`isCompilerModule` false), in the importer's import order, with the exact SHA-256 (64 hex digits) the toolchain's
-manifest lists for each of its parts (`toolchainPartExts`, those the manifest lists); `none` when it holds none. -/
+(`isCompilerModule` false), in the importer's import order, with its row (`outsideRow?`), the exact SHA-256 (64 hex
+digits) that the toolchain's manifest lists for each of its files; `none` when it holds none. -/
 def outside (modules : Array (Name × Array (String × String))) : Option Digest :=
   if modules.isEmpty then none else
     some <| tagged "outside" (·.varray modules fun e (m, parts) => e.name m |>.varray parts fun e (p, h) => e.str p |>.str h)
@@ -330,7 +340,7 @@ outside the compiler's identity takes it, the absent answer included, so that an
 every answer. -/
 def mixOutside (d : Digest) : Option Digest → Digest
   | none => d
-  | some o => tagged "mixOutside" (·.digest d |>.digest o)
+  | some o => if d == unvouchedDigest then d else tagged "mixOutside" (·.digest d |>.digest o)
 
 end Answer
 
@@ -348,6 +358,18 @@ def toolchainPartExts : Array String := #["olean", "olean.server", "olean.privat
 it. -/
 def toolchainPartPath (mod : Name) (ext : String) : String :=
   "/".intercalate ("lib" :: "lean" :: mod.components.map (·.toString (escape := false))) ++ "." ++ ext
+
+/-- The files of a toolchain module outside the compiler's identity whose exact SHA-256 every answer mixes
+(`Answer.outside`): the parts an import loads, and the module's contribution record, from which a decision answers the
+module's items. The record's output binding names the parts, but nothing reads its items back from them, so a record
+edited with its manifest line must change every answer, as an edited part does. -/
+def outsideExts : Array String := toolchainPartExts.push "qcontrib"
+
+/-- Toolchain module `mod`'s row of `Answer.outside`: each of its files (`outsideExts`) that the toolchain's manifest
+lists, with the exact SHA-256 it lists (`exact?`); `none` when it lists none of them. -/
+def outsideRow? (exact? : String → Option String) (mod : Name) : Option (Name × Array (String × String)) :=
+  let files := outsideExts.filterMap fun ext => (exact? (toolchainPartPath mod ext)).map (ext, ·)
+  if files.isEmpty then none else some (mod, files)
 
 /-- Whether questions of this kind are answered from the items the closure modules contribute (`Question.combine`),
 rather than from the closure itself (`Question.closureAnswer`). -/

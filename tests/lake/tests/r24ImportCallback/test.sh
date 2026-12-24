@@ -37,7 +37,7 @@ printf 'import T.N\n' > T.lean
 
 # Control: a fresh build of state 1 fails at N's import of L, so N cannot be kept by a sound cutoff
 mkl 2
-rc=0; LAKE_USAGE_CUTOFF=false $LAKE build -v T.N > fresh1.out 2>&1 || rc=$?
+rc=0; $LAKE build -v T.N > fresh1.out 2>&1 || rc=$?
 cat fresh1.out
 if [ "$rc" -eq 0 ] || ! grep -q "an imported entry of 2" fresh1.out; then
   echo "R24-RESULT: INVALID: the fresh build of state 1 did not fail with the callback's error (exit $rc)"
@@ -45,20 +45,20 @@ if [ "$rc" -eq 0 ] || ! grep -q "an imported entry of 2" fresh1.out; then
 fi
 rm -rf .lake
 
-# State 0 with the cutoff on, then state 1 with the cutoff on
+# State 0, then state 1, each decided
 mkl 1
-LAKE_USAGE_CUTOFF=true $LAKE build -v T.N > s0.out 2>&1 || { cat s0.out; echo "R24-RESULT: INVALID: state 0 did not build"; exit 2; }
+$LAKE build -v T.N > s0.out 2>&1 || { cat s0.out; echo "R24-RESULT: INVALID: state 0 did not build"; exit 2; }
 cat s0.out
 mkl 2
-rc=0; LAKE_USAGE_CUTOFF=true $LAKE build -v T.N > s1.out 2>&1 || rc=$?
+rc=0; $LAKE build -v T.N > s1.out 2>&1 || rc=$?
 cat s1.out
 grep -E "T\.N|T\.L" s1.out || true
 if [ "$rc" -eq 0 ]; then
-  echo "R24-RESULT: GAP: with LAKE_USAGE_CUTOFF=true, state 1 built (exit 0) and kept N; a fresh build of state 1 fails"
+  echo "R24-RESULT: GAP: state 1 built (exit 0) and kept N; a fresh build of state 1 fails"
   exit 1
 fi
 if grep -q "an imported entry of 2" s1.out && grep -qE 'T\.N' s1.out && ! grep -qE 'Replayed T\.N' s1.out; then
-  echo "R24-RESULT: NO GAP: with LAKE_USAGE_CUTOFF=true, state 1 recompiled N (the target) and failed with the callback's error"
+  echo "R24-RESULT: NO GAP: state 1 recompiled N (the target) and failed with the callback's error"
   exit 0
 fi
 echo "R24-RESULT: UNKNOWN: state 1 failed (exit $rc) without the callback's error"

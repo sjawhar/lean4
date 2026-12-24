@@ -263,6 +263,10 @@ private def Closure.constAnswer (c : Closure) (n : Name) (s : Selector) (f : Fie
     let some v := c.view? s i | continue
     if c.own[i]!.isSome then
       let some d := c.ownIn? i v | io := io.push s!"no own data:{c.name i}:{v.label}"; continue
+      -- a view answers only for the names it lists (kernel or compiled), as its readback record's rows do
+      -- (`ownRows`): a compiled name another level of the module holds (a specialization in its private and IR
+      -- parts) folds into no owner of this view, and is absent here, as `resolve` of it is
+      if d.kinds n == 0 then continue
       let item := match f with
         | .semantic | .exact | .value => (d.constItem n).getD .absent | _ => .absent
       unless item == .absent do rows := rows.push (c.name i, item)
@@ -471,8 +475,11 @@ private def Closure.answer (c : Closure) (q : Question) (githash : String) (spec
   | _ => ((q.closureAnswer c.entries).getD .absent, #[])
 
 /-- The local part (C1 R4) of `q`'s answer for command `k`, which started from `env`, in the current module's own data;
-`none` where it is absent or not computed. Computed for constants, their providers, namespaces and declaration
-entries. -/
+`none` where it is absent or not computed. Computed over the commands before `k` (R4): constants that `env` holds
+(their digests and providers, which the final environment holds once a constant exists, as its type and value do:
+the module's digests and provides are stored only at its end, `setLocalDigests`, so they are read from `final`),
+namespaces and declaration entries. A constant a later command adds (a derived constant realized after `k`, e.g. an
+equation lemma of an earlier definition) has no local part for `k`. -/
 private def localPart (final env : Environment) (k : Nat) (q : Question)
     (entriesCache : IO.Ref (Std.HashMap (Name × Nat) (Array EnvExtensionEntry))) (exts : NameMap ExtInfo) :
     BaseIO (Option Digest) := do
@@ -490,7 +497,8 @@ private def localPart (final env : Environment) (k : Nat) (q : Question)
   match q.kind with
   | .const | .resolve =>
     if (final.getModuleIdxFor? n).isSome then return none
-    unless env.checked.get.constants.contains (ownerOf env.checked.get.constants.contains n) do return none
+    -- the constant itself, not only its owner, must exist when the command starts
+    unless env.checked.get.constants.contains n do return none
     let some own := ownDigests? | return none
     if q.kind == .resolve then
       let some (kernel, extra) := providesExt.getStateRaw final |>.map (·.1) | return none
@@ -625,9 +633,9 @@ private def traceOf (env : Environment) (snap : ReadSnapshot) (cmds : Array Comm
     | .ok m =>
       let mut rows := #[]
       for mod in outsideMods do
-        let parts := toolchainPartExts.filterMap fun ext => (m.exact? (toolchainPartPath mod ext)).map (ext, ·)
-        if parts.isEmpty then io := io.push s!"not in the toolchain manifest: {mod}"
-        else rows := rows.push (mod, parts)
+        match outsideRow? m.exact? mod with
+        | some row => rows := rows.push row
+        | none => io := io.push s!"not in the toolchain manifest: {mod}"
       outside? := Answer.outside rows
     | .error e => io := io.push s!"no toolchain manifest: {e}"
   let mut table : Array (Question × Digest) := #[]

@@ -92,15 +92,25 @@ def write(root, rel, data):
         f.write(data)
 
 
-def tree(name, **over):
+# A stand-in `bin/lean` that runs, for the admission rows: full verification runs the toolchain's own
+# `bin/lean --usage-slices` and compares its output with `lib/lean/usage-slices.json`, and the crafted ELF of the other
+# trees cannot run
+RUNNABLE_LEAN = b"#!/bin/sh\n[ \"$1\" = --usage-slices ] && { echo '[]'; exit 0; }\nexit 2\n"
+
+
+def tree(name, runnable=False, **over):
     s = dict(SPEC, **over)
     root = os.path.join(WORK, name)
     shutil.rmtree(root, ignore_errors=True)
     shutil.rmtree(root + "-src", ignore_errors=True)
     g = s["githash"].encode()
     stamp = MARKER + s["stamp"].encode()
-    write(root, "bin/lean", mkelf(["libInit_shared.so", "libleanshared.so", "libc.so.6"], "$ORIGIN/../lib/lean",
-                                  s["desc"] + b"\0" + g + b"\0", s["build_id"], s["note_name"]))
+    if runnable:
+        write(root, "bin/lean", RUNNABLE_LEAN)
+        os.chmod(os.path.join(root, "bin/lean"), 0o755)
+    else:
+        write(root, "bin/lean", mkelf(["libInit_shared.so", "libleanshared.so", "libc.so.6"], "$ORIGIN/../lib/lean",
+                                      s["desc"] + b"\0" + g + b"\0", s["build_id"], s["note_name"]))
     write(root, "lib/lean/libleanshared.so", mkelf(["libInit_shared.so"], "$ORIGIN", s["leanshared"] + g + stamp,
                                                    s["build_id"], s["note_name"]))
     write(root, "lib/lean/libInit_shared.so", mkelf([], None, s["init_shared"]))
@@ -124,6 +134,8 @@ def tree(name, **over):
     write(root, "lib/temp/Init/Prelude.c", b"left out")
     write(root, "include/lean/lean.h", b"/* header */")
     write(root, "share/lean/lean.mk", b"# make")
+    # the slice manifest a real build writes from `bin/lean --usage-slices` (a synthetic `lean` cannot run)
+    write(root, "lib/lean/usage-slices.json", b"[]\n")
     return root
 
 
@@ -243,6 +255,10 @@ def main():
     case("check-recomputes", f"digest {before}" in r.stdout)
     r = build(root)
     case("build-again", r.returncode == 0 and "stamped 0 files" in r.stdout, r.stdout.strip().replace("\n", "; "))
+
+    # The tree of test.sh's admission rows: the same, with a `bin/lean` that runs (`RUNNABLE_LEAN`)
+    r = build(tree("admit", runnable=True))
+    case("build of the admission tree", r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "; "))
 
     # Control of step 4: a toolchain module with no source fails the build, naming it
     root = tree("nosource")

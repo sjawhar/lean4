@@ -29,7 +29,8 @@ def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : Com
   isModule := false, isPrelude := true, precompile := false, imports
   setup := {name := `M, importArts := artsOf dir}
   leanPath := #[], leanFlags := #[], env := #[], plugins := #[], dynlibs := #[]
-  compilerDigest := sha256Bytes "compiler".toUTF8, toolchainGithash := "g", toolchainDigest := "", release := ""
+  compilerDigest := sha256Bytes "compiler".toUTF8, coreContribDigest := sha256Bytes "core".toUTF8
+  toolchainGithash := "g", toolchainDigest := "", release := ""
   toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
   contribDigests := ({} : NameMap Sha256).insert `A contribSha }
 
@@ -117,7 +118,7 @@ def World.corpus (w : World) : IO (DecideFiles × Array FilePath) := do
 
 def ruleOf : Verdict → String
   | .keep _ => "keep"
-  | .compile r => r.rule.toString
+  | .compile r => r.rule.label
 
 def sameVerdict : Verdict → Verdict → Bool
   | .keep a, .keep b => a == b
@@ -137,7 +138,7 @@ def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : 
     let w ← setup dir
     let (v, d) ← decide w.spec w.store (plant := plant)
     let reason := match v with | .keep _ => "" | .compile r => s!" ({r.render})"
-    check failures (ruleOf v == rule && d.rule == (if rule == "keep" then none else some rule))
+    check failures (ruleOf v == rule && d.rule.map (·.label) == (if rule == "keep" then none else some rule))
       s!"{what}: {rule}, got {ruleOf v}{reason}"
     let (files, covered) ← w.corpus
     for f in covered do

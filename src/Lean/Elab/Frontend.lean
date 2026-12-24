@@ -20,6 +20,7 @@ import all Lean.Util.ModuleUsage.Writer  -- for `commandInfoOf`, private: it is 
 import all Lean.Util.ModuleUsage.ContribWriter  -- for `Contrib.ofEnvironment`, private: it reads the module's raw state
 import Lean.Util.UsedByChecks
 import Lean.Util.RuntimeDigest
+import Lean.Util.ReadRecord
 
 public section
 
@@ -399,10 +400,6 @@ def runFrontend
     (incrSaveFileName? : Option System.FilePath := none)
     (incrLoadFileName? : Option System.FilePath := none)
     (incrHeaderSaveFileName? : Option System.FilePath := none)
-    (usageFileName? : Option System.FilePath := none)
-    (usekeyFileName? : Option System.FilePath := none)
-    (usageCompactFileName? : Option System.FilePath := none)
-    (usekeyViewsFileName? : Option System.FilePath := none)
     (qtraceFileName? : Option System.FilePath := none)
     (qcontribFileName? : Option System.FilePath := none)
     (qtimesFileName? : Option System.FilePath := none)
@@ -413,7 +410,7 @@ def runFrontend
   -- Without a recorder heap (`usageHeapUsable`), no recorder runs inside any command: its allocations would move the
   -- compile's own objects and change its heartbeats. The usage record then says why it is incomplete.
   let records := oleanFileName?.isSome && (qtraceFileName?.isSome || qcontribFileName?.isSome)
-  let recording := oleanFileName?.isSome && (usageFileName?.isSome || records)
+  let recording := records
   -- queried with recording on or off alike, so that both compiles do the same work before their commands
   let heapFailure ← usageHeapFailure
   let heapUsable ← usageHeapUsable
@@ -537,7 +534,7 @@ def runFrontend
   let (written, usage?, contrib?) ← match oleanFileName? with
     | none => pure (env, none, none)
     | some oleanFileName => do
-      let digests := usageFileName?.isSome || records
+      let digests := records
       -- the digests cover the exported axioms, so both take the stored ones
       let stored := if digests then storeExportedAxioms env else env
       let usage? := if digests then
@@ -596,6 +593,8 @@ def runFrontend
   -- the options the header imported with (`Elab.processHeaderCore`): a top-level `set_option` of the file changes
   -- `finalOpts`, not how its imports loaded
   let headerOpts := snap.processedResult.get |>.elim finalOpts (·.cmdState.scopes[0]!.opts)
+  -- The compile's read record (`lean --reads`) ends with the outputs: the records' writers read files of their own
+  ReadRecord.mark
   -- Last of the outputs: the records hold every name resolved in writing the others.
   if let (true, some oleanFileName, some (nodes, _, _, _)) := (records, oleanFileName?, usage?) then
     -- before any bookkeeping: none of the writers' own reads may reach the records
@@ -626,21 +625,6 @@ def runFrontend
         IO.FS.writeBinFile path { c.rebind outputs with sealedRead := !sealedReaders.isEmpty, sealedReaders }.encode
       if let some path := qtimesFileName? then
         writeCommandTimes path
-
-  if let (some usageFileName, some (nodes, own, provides, indirect)) := (usageFileName?, usage?) then
-    let used ← if heapUsable then ModuleUsage.usedFromInfoTrees trees (← usedNames) else pure {}
-    profileitIO "usage data" finalOpts do
-      -- the workspace modules: those Lake gave the artifacts of (`ModuleSetup.importArts`)
-      let workspace := setup?.elim {} fun s => s.importArts.foldl (fun acc n _ => acc.insert n) ({} : NameSet)
-      let part? : Option ModuleUsage.UsekeyPartRequest := match usekeyFileName?, oleanFileName? with
-        | some path, some olean =>
-          some { path, olean, importArts := setup?.elim {} (·.importArts), compact? := usageCompactFileName?
-                 views := usekeyViewsFileName?.getD (path.addExtension "views") }
-        | _, _ => none
-      ModuleUsage.writeUsage env nodes own provides indirect used (← lookedUpSpecKeys)
-        (incrLoaded := incrLoadFileName?.isSome) usageFileName finalOpts
-        (serverImports := Elab.inServer.get headerOpts) (workspace := workspace)
-        (recorderHeapFailure := heapFailure) (part? := part?)
 
   -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps

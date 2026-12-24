@@ -396,7 +396,8 @@ public def Store.ofDir (root workspace : FilePath) (shared? : Option SharedStore
     (sharedError? : Option String := none) : BaseIO Store :=
   return {root, workspace, memo := ← Memo.new, shared?, sharedError?}
 
-/-- The store whose local backend is in Lake's cache directory, for the workspace at `workspace`. -/
+/-- The local backend in the cache root `cache` (`Lake.usageStoreCache`: the one every toolchain shares), for the
+workspace at `workspace`, read through to `shared?`. -/
 public def Store.local (cache : Cache) (workspace : FilePath) (shared? : Option SharedStore := none)
     (sharedError? : Option String := none) : BaseIO Store :=
   Store.ofDir (cache.dir / "usage" / "v1") workspace shared? sharedError?

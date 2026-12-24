@@ -335,7 +335,7 @@ row_D9() (
     --expect 'Rx.A:result=local-cache,action=null,outputs=null,code=null' --expect 'Rx.B:result=error,code=UNAVAILABLE'
 )
 
-# D10: a tree that the fallback compiled with the usage cutoff off, then Rx.B changed and built through the service:
+# D10: a tree that the fallback compiled, then Rx.B changed and built through the service:
 # Rx.A and Rx.M replay, and are promoted when the requests of Rx.B and Rx take them, after their importers hashed
 # their local outputs. A local compile with the same toolchain gives the service's bytes, so the build leaves the tree
 # up to date: `--no-build` builds nothing, each line has the service's record, and the next build sends no request
@@ -359,14 +359,12 @@ row_D10() (
   test_cmd_eq 0 count_method run
 )
 
-# D11: the fallback builds the tree with the usage cutoff on, then a change of Rx.A that Rx.B does not use skips Rx.B's
-# compile, which keeps its outputs (L5c). Then Rx.C changed and built through the service: with the cutoff on, no
-# local output is what the service compiles (a local compile passes `--usage`, which writes digests into the
-# `.olean`, and a skip keeps older outputs), so each module goes to the service in its own job, Rx.A first, and each
-# importer takes the service's outputs. The build leaves the tree up to date: `--no-build` builds nothing, each line
-# has the service's record, and the next build sends no request
+# D11: the fallback builds the tree, then a change of Rx.A that Rx.B does not use keeps Rx.B (L5c). Then Rx.C changed and
+# built through the service: each module goes to the service in its own job, Rx.A first, and each importer takes the
+# service's outputs. The build leaves the tree up to date: `--no-build` builds nothing, each line has the service's
+# record, and the next build sends no request
 row_D11() (
-  enter D11; export LAKE_USAGE_CUTOFF=1; logs D11-local
+  enter D11; logs D11-local
   FAKE_UNREACHABLE=1 test_run build Rx
   printf '\ndef unusedA := 0\n' >> Rx/A.lean
   logs D11-skip
@@ -386,14 +384,13 @@ row_D11() (
   test_cmd_eq 0 count_method run
 )
 
-# D12: the fallback builds the tree with the usage cutoff on, and its compiles fill a Lake cache (artifact cache on)
-# with no service record. A fresh tree on that cache, built through the service, restores none of them: with the cutoff
-# on, they are not what the service compiles (D11), so each module goes to the service in its own job, as on a cache
+# D12: the fallback builds the tree, and its compiles fill a Lake cache (artifact cache on) with no service record. A
+# fresh tree on that cache, built through the service, sends each module to the service in its own job, as on a cache
 # miss. The build leaves the tree up to date: `--no-build` builds nothing and takes each module by its stamp (the
 # build left each output the cache's entry and stamped it), each line has the service's record, and the next build
 # sends no request
 row_D12() (
-  export LAKE_USAGE_CUTOFF=1 LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
+  export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   enter D12-local; logs D12-local
   FAKE_UNREACHABLE=1 test_run build Rx
   enter D12; export LAKE_CACHE_DIR="$DW/D12-local.cache"; logs D12
@@ -578,13 +575,13 @@ json.dump(t, open(lib + ".trace", "w"))' "$lib"
   check_lines "$DW/D18.jsonl" --modules Ext0,UseExt --expect 'UseExt:result=error,code=request'
 )
 
-# D19: a tree built through the service with the usage cutoff on. Each service compile writes its read record
-# (`lean --reads`), and these read only what their requests hand them, so each module's record is known and empty
-# (`"known":true`, `"staged":[]`). An exact replay builds nothing and sends no request; after a change of Rx.A that
-# Rx.B does not use, the usage cutoff keeps Rx.B, whose known record holds no file Lake did not hand it, so only Rx.A
-# goes to the service (the release integration's service-mode cutoff, which layer 1 alone had no way to keep)
+# D19: a tree built through the service. Each service compile writes its read record (`lean --reads`), and these read
+# only what their requests hand them, so each module's record is known and empty (`"known":true`, `"staged":[]`). An
+# exact replay builds nothing and sends no request; after a change of Rx.A that Rx.B does not use, the decision keeps
+# Rx.B, whose known record holds no file Lake did not hand it, so only Rx.A goes to the service (the release
+# integration's service-mode cutoff, which layer 1 alone had no way to keep)
 row_D19() (
-  enter D19; export LAKE_USAGE_CUTOFF=1; logs D19
+  enter D19; logs D19
   test_run build Rx
   for m in A B; do
     test_cmd grep -q '"known":true' ".lake/build/lib/lean/Rx/$m.reads.json"
@@ -605,10 +602,11 @@ row_D19() (
 # compile that read only what its request handed it, and are cached under the key of the module's inputs after the
 # request promoted them. A fresh tree in service mode on that cache, which has no record of the modules, looks up the
 # key with an empty record after its own (`Module.fetchRemote`): it restores Rx.A and Rx.B, with their records, and
-# sends no request (an exact replay of the same service actions). After a change of Rx.A, Rx.B's import, nothing
-# restores Rx.B (no entry has its new inputs): its request goes to the service. A fresh tree outside service mode on
-# the same cache computes the same keys, since the service's compiles have known records and the default timeout: it
-# restores both modules with no compile and no request, and their records are known
+# sends no request (an exact replay of the same service actions). After a change of Rx.A's value, which Rx.B uses,
+# nothing restores or keeps Rx.B (no entry has its new inputs, and its decision's question about `a` changed): its
+# request goes to the service. A fresh tree outside service mode on the same cache computes the same keys, since the
+# service's compiles have known records and the default timeout: it restores both modules with no compile and no
+# request, and their records are known
 row_D20() (
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   enter D20-first; logs D20-first
@@ -620,9 +618,10 @@ row_D20() (
   check_lines "$DW/D20.jsonl" --modules Rx.A,Rx.B --expect '*:result=local-cache,action=digest,outputs=digests'
   test_cmd grep -q '"known":true' .lake/build/lib/lean/Rx/B.reads.json
   logs D20-change
-  printf '\ndef unusedA := 0\n' >> Rx/A.lean
-  test_run build Rx.B
+  printf '/-! A leaf module of the service-mode test. -/\n\ndef a := 2\n' > Rx/A.lean
+  LAKE_USAGE_DECISIONS="$DW/D20-change.decisions.jsonl" test_run build Rx.B
   test_cmd_eq "LeanModule:Rx.A LeanModule:Rx.B" run_seq Rx.A Rx.B
+  test_cmd usage_compiled "$DW/D20-change.decisions.jsonl" Rx.B question 'const a '
   enter D20-local; export LAKE_CACHE_DIR="$DW/D20-first.cache"; logs D20-local
   (
     unset LAKE_REMOTE_EXEC

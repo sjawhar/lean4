@@ -137,6 +137,10 @@ public structure CompileSpec where
   /-- In load order. -/
   dynlibs : Array LoadedFile
   compilerDigest : Sha256
+  /-- The SHA-256 of the core modules' contribution records as the admitted toolchain's manifest lists them
+  (`Lake.Usage.coreContribDigest`): they are outside `compilerDigest` (the build writes them after it), and an edited
+  one gives another identity. -/
+  coreContribDigest : Sha256
   toolchainGithash : String
   toolchainDigest : String
   release : String
@@ -151,9 +155,9 @@ public structure CompileSpec where
   contribDigests : NameMap Sha256 := {}
 
 def compileKeys : Array String :=
-  #["components", "compilerDigest", "contrib_digests", "dynlibs", "env", "imports", "is_module", "lean_flags",
-    "lean_path", "module", "platform", "plugins", "precompile", "prelude", "release", "runtimeDigest", "setup",
-    "source", "source_name", "source_path", "toolchain_digest", "toolchain_githash", "toolchain_root", "v"]
+  #["components", "compilerDigest", "contrib_digests", "core_contrib_digest", "dynlibs", "env", "imports", "is_module",
+    "lean_flags", "lean_path", "module", "platform", "plugins", "precompile", "prelude", "release", "runtimeDigest",
+    "setup", "source", "source_name", "source_path", "toolchain_digest", "toolchain_githash", "toolchain_root", "v"]
 
 def nameComponents (n : Name) : Except String (Array String) :=
   n.components.toArray.mapM fun
@@ -188,7 +192,8 @@ public def CompileSpec.toJson (c : CompileSpec) : Except String Json := do
     ("precompile", Lean.toJson c.precompile), ("imports", Lean.toJson c.imports),
     ("setup", Lean.toJson c.setup), ("lean_path", Lean.toJson c.leanPath), ("lean_flags", Lean.toJson c.leanFlags),
     ("env", envJson c.env), ("plugins", Lean.toJson c.plugins), ("dynlibs", Lean.toJson c.dynlibs),
-    ("compilerDigest", Lean.toJson c.compilerDigest), ("toolchain_githash", Lean.toJson c.toolchainGithash),
+    ("compilerDigest", Lean.toJson c.compilerDigest), ("core_contrib_digest", Lean.toJson c.coreContribDigest),
+    ("toolchain_githash", Lean.toJson c.toolchainGithash),
     ("toolchain_digest", Lean.toJson c.toolchainDigest), ("release", Lean.toJson c.release),
     ("toolchain_root", Lean.toJson c.toolchainRoot), ("runtimeDigest", optJson c.runtimeDigest),
     ("platform", Lean.toJson c.platform), ("contrib_digests", digests)]
@@ -222,6 +227,7 @@ public def CompileSpec.fromJson? (j : Json) : Except String CompileSpec := do
     plugins := ← j.getObjValAs? (Array PluginFile) "plugins"
     dynlibs := ← j.getObjValAs? (Array LoadedFile) "dynlibs"
     compilerDigest := ← j.getObjValAs? Sha256 "compilerDigest"
+    coreContribDigest := ← j.getObjValAs? Sha256 "core_contrib_digest"
     toolchainGithash := ← j.getObjValAs? String "toolchain_githash"
     toolchainDigest := ← j.getObjValAs? String "toolchain_digest"
     release := ← j.getObjValAs? String "release"
@@ -320,6 +326,7 @@ public def identityJson (c : CompileSpec) : Json :=
     ("source", Lean.toJson c.source),
     ("source_name", Lean.toJson c.sourceName),
     ("compilerDigest", Lean.toJson c.compilerDigest),
+    ("coreContribDigest", Lean.toJson c.coreContribDigest),
     ("runtimeDigest", optJson c.runtimeDigest),
     ("is_module", Lean.toJson c.isModule),
     ("prelude", Lean.toJson c.isPrelude),
@@ -412,18 +419,123 @@ public def Entry.bytes (e : Entry) : ByteArray := (canonicalJson e.toJson).toUTF
 
 public def Entry.name (e : Entry) : EntryName := sha256Bytes e.bytes
 
+/-- Every trace flag (C1), in tag order. -/
+def traceFlags : Array ModuleUsage.TraceFlag :=
+  ((List.range 256).filterMap fun t => ModuleUsage.TraceFlag.ofTag? t.toUInt8).toArray
+
 /--
-DECISION.json (C5), one line per decision. `rule`, `question`, `old`, `new` and `provider` are `null` for a keep;
-`entry` names the kept entry. `question` is the question as `Question.render` prints it; `old` and `new` the answers'
-texts as the reason prints them; `provider` the module that gives the new answer or the closure module a closure rule
-names. `candidates` counts the entries considered, `questions` the questions of the kept (or first failing) trace,
-`answerNs` the time spent answering, `generation` the control generation the decision read.
+Why a module compiles: C5's rule set, each as DECISION.json's `rule` prints it (`Rule.toString`), with `uncacheable`'s
+trace flag (C1) in the separate field `flag`. `selfCheckMiss` is no decision's rule: only a `selfCheck` record (a
+self-check's diagnostic) carries it.
+-/
+public inductive Rule where
+  | cutoffDisabled
+  | ineligible
+  | binding
+  | sealedClosure
+  | incompleteClosure
+  | sealBreach
+  | storeUnreadable
+  | version
+  | noEntry
+  /-- The entry's trace carries this flag (C1's trace flags). -/
+  | uncacheable (flag : ModuleUsage.TraceFlag)
+  | question
+  | io
+  | toolchainUnverified
+  | selfCheckMiss
+  deriving BEq, Inhabited
+
+/-- The rule as DECISION.json's `rule` field holds it; `uncacheable`'s flag is not in it (`Rule.flag?`). -/
+public def Rule.toString : Rule → String
+  | .cutoffDisabled => "cutoff-disabled"
+  | .ineligible => "ineligible"
+  | .binding => "binding"
+  | .sealedClosure => "sealed-closure"
+  | .incompleteClosure => "incomplete-closure"
+  | .sealBreach => "seal-breach"
+  | .storeUnreadable => "store-unreadable"
+  | .version => "version"
+  | .noEntry => "no-entry"
+  | .uncacheable _ => "uncacheable"
+  | .question => "question"
+  | .io => "io"
+  | .toolchainUnverified => "toolchain-unverified"
+  | .selfCheckMiss => "selfCheckMiss"
+
+public instance : ToString Rule := ⟨Rule.toString⟩
+
+/-- `uncacheable`'s trace flag, DECISION.json's `flag`; `none` for every other rule. -/
+public def Rule.flag? : Rule → Option ModuleUsage.TraceFlag
+  | .uncacheable f => some f
+  | _ => none
+
+/-- The rule as people read it: `uncacheable:<flag>` for `uncacheable`, else its `rule` field. -/
+public def Rule.label (r : Rule) : String :=
+  match r.flag? with
+  | some f => s!"{r}:{f.label}"
+  | none => r.toString
+
+/-- Whether a decision can give the rule: all but `selfCheckMiss` (C5's rule set). -/
+public def Rule.isDecision : Rule → Bool
+  | .selfCheckMiss => false
+  | _ => true
+
+/-- Every rule, `uncacheable` once with each trace flag: what DECISION.json's `rule` and `flag` can name. -/
+public def Rule.all : Array Rule :=
+  #[.cutoffDisabled, .ineligible, .binding, .sealedClosure, .incompleteClosure, .sealBreach, .storeUnreadable, .version,
+    .noEntry, .question, .io, .toolchainUnverified, .selfCheckMiss] ++ traceFlags.map .uncacheable
+
+/-- The rule DECISION.json's `rule` and `flag` name, from C5's rule set as the parser's own table (not the producer's
+`Rule.toString`, so that a producer that writes another form is refused, not followed); `none` for a name outside the
+set, an `uncacheable` without a trace flag of C1, or a flag beside another rule. -/
+public def Rule.ofFields? (rule : String) (flag? : Option String) : Option Rule :=
+  match rule, flag? with
+  | "cutoff-disabled", none => some .cutoffDisabled
+  | "ineligible", none => some .ineligible
+  | "binding", none => some .binding
+  | "sealed-closure", none => some .sealedClosure
+  | "incomplete-closure", none => some .incompleteClosure
+  | "seal-breach", none => some .sealBreach
+  | "store-unreadable", none => some .storeUnreadable
+  | "version", none => some .version
+  | "no-entry", none => some .noEntry
+  | "uncacheable", some f => (traceFlags.find? (·.label == f)).map .uncacheable
+  | "question", none => some .question
+  | "io", none => some .io
+  | "toolchain-unverified", none => some .toolchainUnverified
+  | "selfCheckMiss", none => some .selfCheckMiss
+  | _, _ => none
+
+/-- What a DECISION.json line records: a decision, or a self-check's difference, a diagnostic that is no decision. -/
+public inductive RecordKind where
+  | decision
+  | selfCheck
+  deriving BEq, Inhabited
+
+public def RecordKind.toString : RecordKind → String
+  | .decision => "decision"
+  | .selfCheck => "selfCheck"
+
+public instance : ToString RecordKind := ⟨RecordKind.toString⟩
+
+/--
+DECISION.json (C5), one line per decision, and one per self-check that found a difference. `record` says which.
+A decision has `verdict` `keep` or `compile`; a keep has no `rule`, `question`, `old`, `new` or `provider`, and `entry`
+names the kept entry; a compile has a rule of C5's set. A `selfCheck` record has no verdict, the rule `selfCheckMiss`,
+and the first differing question with the recorded (`old`) and the computed (`new`) answer. `flag` is `uncacheable`'s
+trace flag, `null` with any other rule. `question` is the question as `Question.render` prints it; `old` and `new` the
+answers' texts as the reason prints them; `provider` the module that gives the new answer or the closure module a
+closure rule names. `candidates` counts the entries considered, `questions` the questions of the kept (or first
+failing) trace, `answerNs` the time spent answering, `generation` the control generation the decision read.
 -/
 public structure DecisionRecord where
+  record : RecordKind := .decision
   module : Name
   identity : Option Sha256
-  verdict : String
-  rule : Option String := none
+  /-- `keep` or `compile`; `none` for a `selfCheck` record. -/
+  verdict : Option String
+  rule : Option Rule := none
   question : Option String := none
   old : Option String := none
   new : Option String := none
@@ -435,27 +547,53 @@ public structure DecisionRecord where
   generation : Nat := 0
 
 def decisionKeys : Array String :=
-  #["answerNs", "candidates", "entry", "generation", "identity", "module", "new", "old", "provider", "question",
-    "questions", "rule", "v", "verdict"]
+  #["answerNs", "candidates", "entry", "flag", "generation", "identity", "module", "new", "old", "provider", "question",
+    "questions", "record", "rule", "v", "verdict"]
 
 public def DecisionRecord.toJson (d : DecisionRecord) : Json :=
   Json.mkObj [
-    ("v", Lean.toJson decisionVersion), ("module", Lean.toJson d.module), ("identity", optJson d.identity),
-    ("verdict", Lean.toJson d.verdict), ("rule", optJson d.rule), ("question", optJson d.question),
+    ("v", Lean.toJson decisionVersion), ("record", Lean.toJson d.record.toString), ("module", Lean.toJson d.module),
+    ("identity", optJson d.identity), ("verdict", optJson d.verdict), ("rule", optJson (d.rule.map toString)),
+    ("flag", optJson (d.rule.bind (·.flag?) |>.map (·.label))), ("question", optJson d.question),
     ("old", optJson d.old), ("new", optJson d.new), ("provider", optJson d.provider), ("entry", optJson d.entry),
     ("candidates", Lean.toJson d.candidates), ("questions", Lean.toJson d.questions),
     ("answerNs", Lean.toJson d.answerNs), ("generation", Lean.toJson d.generation)]
 
+/--
+The one parser of DECISION.json (`lake usage replay`, `lake usage audit`, the production checker). Besides the version
+and the exact keys it refuses a `rule` and `flag` outside C5's rule set (`Rule.ofFields?`, so `uncacheable:<flag>` in
+`rule` is refused), a decision whose verdict is not `keep` without a rule or `compile` with a decision's rule, and a
+`selfCheck` record with a verdict or a rule other than `selfCheckMiss`.
+-/
 public def DecisionRecord.fromJson? (j : Json) : Except String DecisionRecord := do
   checkVersion "DECISION.json" j decisionVersion
   exactKeys "DECISION.json" j decisionKeys
-  let verdict ← j.getObjValAs? String "verdict"
-  unless verdict == "keep" || verdict == "compile" do throw s!"DECISION.json: unknown verdict {verdict.quote}"
+  let record ← match ← j.getObjValAs? String "record" with
+    | "decision" => pure RecordKind.decision
+    | "selfCheck" => pure .selfCheck
+    | k => throw s!"DECISION.json: unknown record {k.quote}"
+  let verdict : Option String ← optField j "verdict"
+  let flag : Option String ← optField j "flag"
+  let ruleName : Option String ← optField j "rule"
+  let rule : Option Rule ← match ruleName with
+    | none => if flag.isSome then throw "DECISION.json: a flag without a rule" else pure none
+    | some name => match Rule.ofFields? name flag with
+      | some r => pure (some r)
+      | none =>
+        let withFlag := match flag with | some f => s!" with flag {f.quote}" | none => ""
+        throw s!"DECISION.json: rule {name.quote}{withFlag} is not in C5's rule set"
+  match record, verdict, rule with
+  | .decision, some "keep", none => pure ()
+  | .decision, some "compile", some r =>
+    unless r.isDecision do throw s!"DECISION.json: {r} is no decision's rule"
+  | .selfCheck, none, some .selfCheckMiss => pure ()
+  | _, _, _ =>
+    let ruleText := match rule with | some r => r.label | none => "null"
+    throw s!"DECISION.json: a {record} record with verdict {verdict.getD "null"} and rule {ruleText}"
   return {
-    verdict
+    record, verdict, rule
     module := ← j.getObjValAs? Name "module"
     identity := ← optField j "identity"
-    rule := ← optField j "rule"
     question := ← optField j "question"
     old := ← optField j "old"
     new := ← optField j "new"
@@ -469,5 +607,10 @@ public def DecisionRecord.fromJson? (j : Json) : Except String DecisionRecord :=
 
 /-- The record as its one line. -/
 public def DecisionRecord.line (d : DecisionRecord) : String := canonicalJson d.toJson
+
+/-- Whether a record meets the production bar (Task 4.16): it is a decision, and its rule, if any, is one a decision
+gives (C5's rule set). A `selfCheck` record, a self-check's difference, never meets it. -/
+public def DecisionRecord.meetsProductionBar (d : DecisionRecord) : Bool :=
+  d.record == .decision && d.rule.all Rule.isDecision
 
 end Lake.Usage

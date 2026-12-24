@@ -174,6 +174,8 @@ public structure UsageToolchain where
   /-- The toolchain directory (the sysroot of the `lean` that compiles). -/
   root : FilePath
   compilerDigest : Sha256
+  /-- The core modules' contribution records as the toolchain's manifest lists them (`Lake.Usage.coreContribDigest`). -/
+  coreContribDigest : Sha256
   githash : String
   /-- `lean --runtime-digest` in this machine's runtime; `none` if it could not match a mapping. -/
   runtimeDigest : Option Sha256
@@ -198,12 +200,23 @@ public structure UsageContext where
   the build's end (`writeUsageEntries`). A lost entry loses keeps, never soundness. -/
   storeUnwritable : Std.Mutex (Option String)
 
+/-- The traces of the toolchain's files that its stamp (`BuildContext.leanTrace`) does not cover
+(`Lake.toolchainTraces`). -/
+public structure ToolchainTraces where
+  /-- The files that an import loads of the toolchain's modules outside the compiler, which the import traces of a
+  module that imports one hold (`Lake.addToolchainImport`). -/
+  modules : BuildTrace
+  /-- The files that a native compile of a Lean C file can read (`Lake.nativeCompileFile`): the toolchain's headers,
+  and its bundled C compiler, linker and archiver with the files they load. Every such compile's trace holds it. -/
+  nativeCompile : BuildTrace
+  /-- The files that a native link with Lean's flags can read (`Lake.nativeLinkFile`): those of `nativeCompile`, and
+  the libraries of `lib/lean` that the flags name. Every such link's trace holds it. -/
+  nativeLink : BuildTrace
+
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where
   leanTrace : BuildTrace
-  /-- The trace of the toolchain's modules outside the compiler (`Lake.toolchainModulesTrace`), which the import
-  traces of a module that imports one hold (`Lake.addToolchainImport`). -/
-  toolchainModulesTrace : BuildTrace
+  toolchainTraces : ToolchainTraces
   leanIncludeDirs : Array (Option (FilePath × BuildTrace))
   registeredJobs : JobQueue
   /-- Read-through failures that `finalizeBuild` writes to `remote-status-read.json`. -/

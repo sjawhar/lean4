@@ -47,8 +47,8 @@ structure ImportReadDigests where
   headerDigest : Digest := unvouchedDigest
   deriving Inhabited, BEq
 
-/-- Own imported-read metadata in a usage sidecar. Declaration entries can be looked up in the
-olean itself by Lean, so only Lake needs their digests serialized separately. -/
+/-- A module's own read digests, with the digests of its declaration-keyed entries (`extDecls`), from which the
+contribution writer fills its `.qcontrib`'s `entries` rows. -/
 structure OwnReadDigests extends ImportReadDigests where
   extDecls : Array (Name × Name × Digest) := #[]
   deriving Inhabited, BEq
@@ -78,9 +78,6 @@ A read through this records nothing, as for `objDigest`. Only the usage writer, 
 and these precise readers, which `import all` this file, may call it: the usage writer (`ModuleUsage.lean`). -/
 @[never_extract, extern "lean_usage_obj_digests"]
 private opaque objDigests (values : @& Array NonScalar) : Array (Option Digest)
-
-/-- The fixed marker for an absent extension entry or an absent module entry array. -/
-def absentEntryDigest : Digest := ⟨0, 0⟩
 
 /-- The SHA-256 of `bytes`, truncated to a `Digest`. -/
 @[extern "lean_usage_digest_bytes"]

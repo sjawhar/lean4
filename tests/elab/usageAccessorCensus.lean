@@ -1,4 +1,5 @@
 import Lean.Util.ModuleUsage.Writer
+import Lean.Util.UsageSlices
 /-! The accessor census of the question-traces plan (R6): every call of a usage recorder in `src/Lean` (and the
 githash reader of `src/Init/Meta/Defs.lean`) carries, on the line directly above it, the selectors of the accessor it
 records for, as `-- usage selector: <name>, ...`, and the trace writer asks that recorder's reads through each of them
@@ -71,6 +72,26 @@ def annotation? (line : String) : Option (Array String) := do
 /-- The selectors the writer asks reads of the kinds `ks` through. -/
 def selectorNames (ks : Array UInt8) : Array String := ks.flatMap fun k => (selectorsOf k).map (·.label)
 
+/-- The recorders each slice of the plan adds beyond the base (C3's slice manifest), by slice. S1 adds none: the
+recorders above are its base. A slice that changes `lean` adds its recorders to `recorders`, its row here, and its
+`builtin_initialize registerUsageSlice` line. -/
+def sliceRecorders : Array (Name × Array String) := #[]
+
+/-- The registry's issues: a registered slice with no row in `table`, a registered slice one of whose recorders has no
+call site in the source (`called`), and an unregistered slice one of whose recorders has one. -/
+def sliceIssues (registered : Array Name) (table : Array (Name × Array String)) (called : Array String) :
+    Array String := Id.run do
+  let mut out := #[]
+  for s in registered do
+    if !table.any (·.1 == s) then out := out.push s!"registered slice {s} has no row"
+  for (s, rs) in table do
+    for r in rs do
+      if registered.contains s && !called.contains r then
+        out := out.push s!"registered slice {s}: no call site of its recorder {r}"
+      if !registered.contains s && called.contains r then
+        out := out.push s!"unregistered slice {s}: its recorder {r} has a call site"
+  return out
+
 partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
   let mut out := #[]
   for e in (← dir.readDir).qsort (·.fileName < ·.fileName) do
@@ -87,6 +108,7 @@ partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
   let mut sites := 0
   let mut unannotated : Array String := #[]
   let mut unasked : Array String := #[]
+  let mut called : Array String := #[]
   for f in files do
     let rel := (f.toString.drop (root.toString.length + 1)).toString
     let lines := (← IO.FS.readFile f).splitOn "\n" |>.toArray
@@ -101,6 +123,7 @@ partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
       for id in ids do
         let some (r, k) := recorderOf? id | continue
         sites := sites + 1
+        unless called.contains r do called := called.push r
         match (if i == 0 then none else annotation? lines[i - 1]!) with
         | none => unannotated := unannotated.push s!"{rel}: {r}: {lines[i]!.trimAscii}"
         | some sels =>
@@ -115,3 +138,18 @@ partial def leanFiles (dir : System.FilePath) : IO (Array System.FilePath) := do
   for u in unannotated do IO.println s!"  {u}"
   IO.println s!"selectors the writer does not ask: {unasked.size}"
   for u in unasked do IO.println s!"  {u}"
+  -- C3's slice manifest, read from this binary's own registry (never a hand list)
+  let registered ← usageSlices
+  IO.println s!"registered slices: {← usageSlicesJson}"
+  let issues := sliceIssues registered sliceRecorders called
+  IO.println s!"slice registry issues: {issues.size}"
+  for u in issues do IO.println s!"  {u}"
+  -- controls: a test-only registration whose recorder has no call site, and a recorder of an unregistered slice that
+  -- has call sites (`noteFound`), must each be an issue
+  registerUsageSlice `S1TestOnly
+  let withTest ← usageSlices
+  let absent := sliceIssues withTest (sliceRecorders.push (`S1TestOnly, #["noteS1TestOnlyRecorder"])) called
+  IO.println s!"control: a registration whose recorder sites are absent is an issue: {absent.size == issues.size + 1}"
+  let some calledOne := called[0]? | IO.println "UNKNOWN: no recorder has a call site"; return
+  let unregistered := sliceIssues registered (sliceRecorders.push (`S1TestUnregistered, #[calledOne])) called
+  IO.println s!"control: an unregistered slice's recorder with call sites is an issue: {unregistered.size == issues.size + 1}"

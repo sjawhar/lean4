@@ -43,8 +43,7 @@
 #                import, before the compile or after it, or of an output whose stamp the links moved, takes one read
 #                of the file, as with no churn (else COST: the read was retried while the links moved its
 #                status-change time)
-# INVALID if the `.olean` header has no padding byte. Each case runs with the usage cutoff off (`plain`) and on
-# (`cutoff`).
+# INVALID if the `.olean` header has no padding byte. Each case has a Lake cache and usage store of its own.
 source ../common.sh
 ./clean.sh
 if [ "$(uname)" != Linux ]; then echo "SKIPPED: the holds and the in-place rewrite are POSIX only"; exit 0; fi
@@ -275,8 +274,7 @@ PY
   results+=("$name: $st")
 }
 
-for mode in plain cutoff; do
-  if [ $mode = plain ]; then export LAKE_USAGE_CUTOFF=0; else export LAKE_USAGE_CUTOFF=1; fi
+for mode in build; do
   for c in ${CASES:-churn putopen putrecord putrename betweenown betweendep linkafter restorerewrite restoresize \
       restorechurn importchurn}; do
     run_case $c $mode

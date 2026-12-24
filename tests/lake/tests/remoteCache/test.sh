@@ -16,10 +16,11 @@ source ../common.sh
 source ../remoteCache/lib.sh
 
 # The `Test` library transfers one bundle per module, each of which a
-# build unpacks into an olean, an ilean, a C file, and a read record (the
-# two modules' records are known and empty, one artifact)
+# build unpacks into an olean, an ilean, a C file, a read record (the
+# two modules' records are known and empty, one artifact) and a contribution
+# record
 NUM_ARTS=2
-NUM_REPLAY_ARTS=9
+NUM_REPLAY_ARTS=11
 
 # Build the package once, into the cache of the machine that uploads
 LAKE_CACHE_DIR="$BUILD_CACHE_DIR" test_run build Test -o outputs.jsonl

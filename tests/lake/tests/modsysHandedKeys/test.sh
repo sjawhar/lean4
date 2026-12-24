@@ -49,9 +49,9 @@
 # the reader's message, and every KEYS-PARTS, KEYS-LEVEL and KEYS-KEYED line OK; it fails on an empty case set.
 : "${CASES=path-plain path-public path-meta path-all path-nonmodule path-misnamed api-plain api-public api-meta api-all api-trans api-transdirect spath-plain spath-trans leanir}"
 if [ -z "${CASES// /}" ]; then echo "KEYS-SUMMARY: FAIL: no case to run"; exit 2; fi
-# Lake's own keys only: the usage cutoff off
-unset LAKE_USAGE_CUTOFF_KEEP LAKE_USAGE_CUTOFF_TRACE
-export LAKE_USAGE_CUTOFF=false LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
+# Lake's own keys only: every build turns the decision off for its workspace's store (`ctl/cutoff`, C4; with
+# `LAKE_CACHE_DIR` set but empty the store is the workspace's `.lake/cache/usage/v1`, which a fresh build removes)
+export LAKE_CACHE_DIR= LAKE_ARTIFACT_CACHE=false
 rm -rf work && mkdir work && cd work
 
 DEP_0='module
@@ -204,8 +204,9 @@ PY
   fi
 }
 
-# build DIR OUT: build the case's targets in DIR, output to OUT
+# build DIR OUT: build the case's targets in DIR, output to OUT, with the decision off (Lake's own keys only)
 build() {
+  usage_cutoff_off "$1"
   if [ -d "$1/L" ]; then
     (cd "$1" && $LAKE build -v L.B:c) > "$2" 2>&1
   else
