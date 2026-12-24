@@ -16,7 +16,7 @@ toolchain() {
   for f in "$sysroot"/*; do [ "${f##*/}" = bin ] || ln -s "$f" "$1/"; done
   for f in "$sysroot"/bin/*; do [ "${f##*/}" = lake ] || ln -s "$f" "$1/bin/"; done
   f=$(command -v "$LAKE")
-  cp "$f" "$1/bin/lake"
+  ln "$f" "$1/bin/lake" 2> /dev/null || cp "$f" "$1/bin/lake"
 }
 # The `.olean` files of the test's Lake (beside it), which `own_toolchain` puts in a toolchain
 OWN_LAKE_LIB=$(dirname "$(command -v "$LAKE")")/../lib/lean
