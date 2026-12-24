@@ -211,6 +211,10 @@ public structure ToolchainTraces where
   /-- The files that a native link with Lean's flags can read (`Lake.nativeLinkFile`): those of `nativeCompile`, and
   the libraries of `lib/lean` that the flags name. Every such link's trace holds it. -/
   nativeLink : BuildTrace
+  /-- The files of `leanir` outside the compiler's identity (`Lake.leanirFile`): `bin/leanir`, the `LeanIR` modules'
+  parts and library, and the toolchain's shared libraries it loads. The trace of every module whose code generation is
+  postponed holds it, and so does the trace of that code generation (`Lake.leanirTrace`). -/
+  leanir : BuildTrace
 
 /-- A Lake context with a build configuration and additional build data. -/
 public structure BuildContext extends BuildConfig, Context where
