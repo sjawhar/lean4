@@ -827,7 +827,7 @@ private def ownReadDigestsAt (env : Environment) (exports : Array ExtExport) (le
     unless entries.isEmpty do
       modRows := modRows.push (ext.name, values.size)
       values := values.push (nonScalar entries)
-      if policy.declKeyed && !digestedOwnTables.contains ext.name then
+      if (policy.declKeyed || policy.keyedEntries) && !digestedOwnTables.contains ext.name then
         if let some key := ext.entryKey? then
           let (indices, groups) := keyedGroups entries fun e => some (key e)
           for (n, i) in indices do

@@ -70,6 +70,8 @@ structure ImportReadDigests where
 /-- Own imported-read metadata in a usage sidecar. Declaration entries can be looked up in the
 olean itself by Lean, so only Lake needs their digests serialized separately. -/
 structure OwnReadDigests extends ImportReadDigests where
+  /-- The module's `entry` rows: per extension and key (a declaration of a declaration-keyed extension, or a stored
+  key of a keyed-entries one), the digest of its entries under that key. -/
   extDecls : Array (Name × Name × Digest) := #[]
   deriving Inhabited, BEq
 
