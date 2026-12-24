@@ -9,6 +9,8 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <fcntl.h>
@@ -18,6 +20,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <unistd.h>
 #endif
 #include "runtime/io.h"
+#include "runtime/utf8.h"
 #include "runtime/object.h"
 #include "library/toolchain_digest.h"
 #include "githash.h"
@@ -280,5 +283,112 @@ extern "C" LEAN_EXPORT obj_res lean_toolchain_bytes_sha256(b_obj_arg bytes) {
     SHA256(lean_sarray_cptr(bytes), lean_sarray_size(bytes), lean_sarray_cptr(r));
 #endif
     return r;
+}
+
+namespace {
+bool is_hex(std::string_view s, size_t n) {
+    if (s.size() != n) return false;
+    for (char c : s)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return true;
+}
+}
+
+/* `Lean.Toolchain.manifestExact?`: for each of `rels`, the exact SHA-256 that the manifest file `manifest` lists for
+that path, or `none` where it lists none; `none` for all when the file cannot be read or is no manifest that
+`Lean.Toolchain.Manifest.parse` accepts (its checks are repeated here, line for line). One read of the file and one
+pass over its lines, which looks each line's path up among `rels`: no map of every line is built, so a compile's read
+record (`Lean.ReadRecord.write`), which asks about its few hundred toolchain loads, pays a fraction of a full parse.
+The read is an observation of the read record, as `IO.FS.readFile`'s is. */
+extern "C" LEAN_EXPORT obj_res lean_toolchain_manifest_exact(b_obj_arg manifest, b_obj_arg rels, obj_arg) {
+    char const * fname = string_cstr(manifest);
+    if (strlen(fname) != lean_string_size(manifest) - 1) return mk_embedded_nul_error(manifest);
+#if defined(LEAN_WINDOWS)
+    int fd = open(fname, O_RDONLY | O_BINARY | O_NOINHERIT);
+#else
+    int fd = open(fname, O_RDONLY | O_CLOEXEC);
+#endif
+    if (fd == -1) {
+        lean_io_record_observe(fname, "open", nullptr, 0, nullptr);
+        return io_result_mk_ok(box(0));
+    }
+    lean_io_record_fd(fname, "open", fd, 0);
+    FILE * f = fdopen(fd, "rb");
+    if (f == nullptr) {
+        close(fd);
+        return io_result_mk_ok(box(0));
+    }
+    lean_io_record_read_handle(fname, "open", fd, f);
+    std::string data;
+    constexpr size_t chunk = 1 << 20;
+    std::unique_ptr<char[]> buf(new char[chunk]);
+    size_t n;
+    while ((n = fread(buf.get(), 1, chunk, f)) > 0) {
+        data.append(buf.get(), n);
+        lean_io_record_read_bytes(f, buf.get(), n);
+    }
+    bool failed = ferror(f) != 0;
+    lean_io_record_read_closed(f);
+    fclose(f);
+    size_t pos = 0, chars = 0;
+    if (failed || !validate_utf8(reinterpret_cast<uint8_t const *>(data.data()), data.size(), pos, chars))
+        return io_result_mk_ok(box(0));
+    size_t nrels = array_size(rels);
+    std::unordered_map<std::string_view, std::vector<size_t>> wanted;
+    wanted.reserve(nrels);
+    for (size_t i = 0; i < nrels; i++) {
+        b_obj_arg r = array_get(rels, i);
+        wanted[std::string_view(string_cstr(r), lean_string_size(r) - 1)].push_back(i);
+    }
+    std::vector<std::string_view> found(nrels);
+    std::vector<bool> hit(nrels, false);
+    std::string_view text(data);
+    static constexpr std::string_view header = "lean-compiler-digest-manifest 1";
+    if (text.empty() || text.back() != '\n') return io_result_mk_ok(box(0));
+    size_t eol = text.find('\n');
+    if (text.substr(0, eol) != header) return io_result_mk_ok(box(0));
+    bool githash = false, digest = false;
+    std::string_view last;
+    bool have_last = false;
+    for (size_t start = eol + 1; start < text.size(); start = eol + 1) {
+        eol = text.find('\n', start);
+        std::string_view line = text.substr(start, eol - start);
+        size_t t1 = line.find('\t');
+        size_t t2 = t1 == std::string_view::npos ? t1 : line.find('\t', t1 + 1);
+        size_t t3 = t2 == std::string_view::npos ? t2 : line.find('\t', t2 + 1);
+        if (t1 == std::string_view::npos || t3 != std::string_view::npos) return io_result_mk_ok(box(0));
+        std::string_view a = line.substr(0, t1);
+        if (t2 == std::string_view::npos) {
+            std::string_view b = line.substr(t1 + 1);
+            if (a == "githash" && !githash && (b == "-" || is_hex(b, 40))) githash = true;
+            else if (a == "digest" && !digest && is_hex(b, 64)) digest = true;
+            else return io_result_mk_ok(box(0));
+            continue;
+        }
+        std::string_view x = line.substr(t1 + 1, t2 - t1 - 1), p = line.substr(t2 + 1);
+        if (!(a == "null" || is_hex(a, 64)) || !is_hex(x, 64) || p.empty() || (have_last && !(last < p)))
+            return io_result_mk_ok(box(0));
+        last = p;
+        have_last = true;
+        auto it = wanted.find(p);
+        if (it != wanted.end())
+            for (size_t i : it->second) {
+                found[i] = x;
+                hit[i] = true;
+            }
+    }
+    if (!githash || !digest) return io_result_mk_ok(box(0));
+    object * out = alloc_array(nrels, nrels);
+    for (size_t i = 0; i < nrels; i++) {
+        object * v = box(0);
+        if (hit[i]) {
+            v = alloc_cnstr(1, 1, 0);
+            cnstr_set(v, 0, mk_string(std::string(found[i])));
+        }
+        array_set(out, i, v);
+    }
+    object * some = alloc_cnstr(1, 1, 0);
+    cnstr_set(some, 0, out);
+    return io_result_mk_ok(some);
 }
 }
