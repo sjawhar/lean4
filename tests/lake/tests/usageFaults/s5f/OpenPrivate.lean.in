@@ -1,6 +1,6 @@
 -- leanprover-community/batteries 4453b52d2468f4c346a8711d728c0742e7483c9b, Batteries/Tactic/OpenPrivate.lean
--- (Apache 2.0), with the patches that machcsl-riscv's vendored Batteries carries for this toolchain: `ModuleIdx` is
--- opaque (`getModuleIdx?`, `==`), and `open private ... from` asks each module for the suffixes it needs
+-- (Apache 2.0), as machcsl-riscv vendors it for this toolchain (vendor/batteries at e863c44c9879 on branch
+-- linux-2693/s5f-private): `ModuleIdx` is opaque, and `open private ... from` asks each module for the suffixes it needs
 -- (`Environment.privateNamesIn`). For the fault suite's `open private ... from` cases (`cases-s5f.sh`).
 /-
 Copyright (c) 2021 Microsoft Corporation. All rights reserved.
@@ -31,7 +31,7 @@ def Meta.collectPrivateIn [Monad m] [MonadEnv m] [MonadError m]
 
 /-- Get the module index given a module name. -/
 def Environment.moduleIdxForModule? (env : Environment) (mod : Name) : Option ModuleIdx :=
-  env.getModuleIdx? mod
+  (env.allImportedModuleNames.idxOf? mod).bind fun idx => env.header.moduleIdxs[idx]?
 
 /-- Get the list of declarations in a module (referenced by index). -/
 def Environment.declsInModuleIdx (env : Environment) (idx : ModuleIdx) : List Name :=
@@ -59,7 +59,7 @@ def elabOpenPrivateLike (ids : Array Ident) (tgts mods : Option (Array Ident))
   let env ← getEnv
   let mut fromMods := #[]
   for mod in mods.getD #[] do
-    unless (env.moduleIdxForModule? mod.getId).isSome do
+    unless (env.getModuleIdx? mod.getId).isSome do
       throwError "unknown module {mod}"
     addModuleInfo mod
     fromMods := fromMods.push mod.getId
