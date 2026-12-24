@@ -1667,22 +1667,30 @@ def Module.verifiedLocalLtar? (mod : Module) : JobM (Option Artifact) := do
   clearFileHash mod.ltarFile
   return none
 
+/-- The parts of `Lake.Usage.outputParts` that a module's build makes (`Module.computeArtifacts`), and so the parts a keep
+must restore. -/
+def computedParts (isModule skipIR : Bool) : Array String :=
+  #["olean", "ilean"] ++ (if isModule then #["olean.server", "olean.private"] else #[]) ++
+    (if isModule && !skipIR then #["ir.sig", "ir"] else #[]) ++ (if isModule && skipIR then #[] else #["c"]) ++
+    (if Lean.Internal.hasLLVMBackend () then #["bc"] else #[])
+
 def Module.computeArtifacts
   (mod : Module) (isModule : Bool) (skipIR : Bool) (oleanHash? : Option Hash := none)
   (oleanObj? : Option FileObj := none)
-: FetchM ModuleOutputArtifacts :=
+: FetchM ModuleOutputArtifacts := do
+  let parts := computedParts isModule skipIR
   return {
     isModule
     olean := ← match oleanHash? with
       | some hash => computeArtifactOfHash mod.oleanFile hash "olean" oleanObj?
       | none => compute mod.oleanFile "olean"
-    oleanServer? := ← computeIf isModule mod.oleanServerFile "olean.server"
-    oleanPrivate? := ← computeIf isModule mod.oleanPrivateFile "olean.private"
+    oleanServer? := ← computeIf (parts.contains "olean.server") mod.oleanServerFile "olean.server"
+    oleanPrivate? := ← computeIf (parts.contains "olean.private") mod.oleanPrivateFile "olean.private"
     ilean := ← compute mod.ileanFile "ilean"
-    irSig? := ← computeIf (isModule && !skipIR) mod.irSigFile "ir.sig"
-    ir? := ← computeIf (isModule && !skipIR) mod.irFile "ir"
-    c? := ← computeIf (!(isModule && skipIR)) mod.cFile "c"
-    bc? := ← computeIf (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
+    irSig? := ← computeIf (parts.contains "ir.sig") mod.irSigFile "ir.sig"
+    ir? := ← computeIf (parts.contains "ir") mod.irFile "ir"
+    c? := ← computeIf (parts.contains "c") mod.cFile "c"
+    bc? := ← computeIf (parts.contains "bc") mod.bcFile "bc"
     ltar? := ← mod.verifiedLocalLtar?
     reads? := ← computeIf (← mod.readsFile.pathExists) mod.readsFile "reads.json"
   }
@@ -2644,7 +2652,7 @@ decision again.
 def usableTrace (saved : SavedTrace) : JobM SavedTrace := do
   if (← usageAdmission).isSome then return .missing
   let some g := saved.usageKeep? | return saved
-  match (← getBuildContext).usage.control with
+  match ← (← getBuildContext).usage.store.control with
   | .ok c => return if c.generation == g then saved else .missing
   | .error _ => return .missing
 
@@ -2778,7 +2786,9 @@ Keeps the outputs of the entry `name` (`Lake.Usage.Verdict.keep`): under the mod
 publishes, the old trace goes first, then the old outputs, and each part the entry lists, its question trace and its
 contribution record are restored from the store; then the entry's log is replayed and the trace written with `depTrace`
 and the control generation `generation` (`usageKeep`). Fails, as a compile does, if the module's source changed during
-the build (`Module.checkSourceUnchanged`). `none`, with the outputs removed, if a blob cannot be restored.
+the build (`Module.checkSourceUnchanged`). `none`, with the outputs removed, if a blob cannot be restored; `none`, before
+any output is touched, if the entry lists no blob for a part this build makes (`computedParts`), as an entry another
+tool wrote can.
 -/
 def Module.keepFromStore (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace)
     (name : Lake.Usage.EntryName) (generation : Nat) : JobM (Option ModuleOutputArtifacts) := do
@@ -2788,6 +2798,10 @@ def Module.keepFromStore (mod : Module) (presetup : ModulePreSetup) (depTrace : 
     | .error _ =>
       logVerbose s!"{mod.name}: the store entry {name} could not be read again"
       return none
+  let needed := computedParts presetup.isModule presetup.postponeCompile
+  if let some part := needed.find? fun p => (entry.output? p).isNone then
+    logVerbose s!"{mod.name}: the store entry {name} lists no {part}, which this build makes"
+    return none
   let restored ← mod.withPublicationLock do
     removeFileIfExists mod.traceFile
     mod.clearOutputArtifacts
@@ -2810,11 +2824,14 @@ def Module.keepFromStore (mod : Module) (presetup : ModulePreSetup) (depTrace : 
       let reads : ModuleReads := {checks}
       reads.save mod.readsFile
       let some h := entry.output? "log" | return ({}, reads)
-      match ← store.readBlob h with
-      | .ok bytes =>
-        let some text := String.fromUTF8? bytes | throw <| IO.userError s!"log blob {h} is not UTF-8"
-        return (← IO.ofExcept (Json.parse text >>= fromJson? (α := Lake.Log)), reads)
-      | .error e => throw <| IO.userError e
+      let bytes ← IO.ofExcept (← store.readBlob h)
+      let some text := String.fromUTF8? bytes | throw <| IO.userError s!"log blob {h} is not UTF-8"
+      if entry.writer == "buck" then
+        -- A Buck entry's log is the stream `lean --json` printed: logged as a compile here logs that stream
+        let (_, log) ← (logLeanOutput {exitCode := 0, stdout := text, stderr := ""}
+          (mod.sourceName presetup.srcFile)).run? {}
+        return (log.filter (·.level ≥ .info), reads)
+      return (← IO.ofExcept (Json.parse text >>= fromJson? (α := Lake.Log)), reads)
     match ← restore.toBaseIO with
     | .ok (log, reads) =>
       mod.checkSourceUnchanged presetup
@@ -2875,6 +2892,7 @@ def Module.decideModule (mod : Module) (presetup : ModulePreSetup) (depTrace : B
   | .keep name =>
     if let some arts ← mod.keepFromStore presetup depTrace name record.generation then
       appendDecision record
+      (← getBuildContext).usage.store.noteKept name
       logVerbose s!"Kept {mod.name} ({record.questions} questions hold)"
       return .kept arts
     appendDecision {record with
