@@ -1304,11 +1304,12 @@ ke_getstate_s1() { uf_w T/Add2.lean 'import T.Reg' 'run_cmd addEci `j 2'; ke_fil
 ke_getstate_check() { uf_expect T.Imp notkeep; uf_expect T compile sealed-closure; uf_expect_field T provider T.Imp; }
 
 # (b) Throwing-callback control: `Thr` registers `thrExt` the ordinary way (`registerPersistentEnvExtension`, its own
-# import callback, which throws on an entry of value 13); `Add2` joins with such an entry. The callback's import-time
-# read of the entries makes every importer depend on them: `Imp`, which also imports `Thr`, is compiled again (and its
-# import fails, as a clean build's does), never kept. The keyed twin is `ke_join_twin`, which keeps.
+# import callback, which throws on an entry of value 13). `Add1` gains such an entry. The callback's import-time read
+# of the entries makes every importer depend on them: `Mid`, whose source does not change and which imports `Add1`, is
+# compiled again on that read (its import then fails, as a clean build's does), never kept. The keyed twin is
+# `ke_join_twin`, which keeps a reader by key across an entry under another key.
 ke_throw_files() {
-  ke_files "$@"
+  ke_files
   uf_w T/Thr.lean 'import Lean' \
     'initialize thrExt : Lean.PersistentEnvExtension Nat Nat (Array Nat) ←' \
     '  Lean.registerPersistentEnvExtension {' \
@@ -1321,16 +1322,12 @@ ke_throw_files() {
     '          if n == 13 then throw (IO.userError "marker entry")' \
     '      return #[]' \
     '  }'
-  { echo 'import T.Thr'; echo 'import T.Mid'; tail -n +2 T/Imp.lean; } > T/Imp.lean.new && mv T/Imp.lean.new T/Imp.lean
+  uf_w T/Add1.lean 'import T.Reg' 'import T.Thr' 'run_cmd addEci `k 1' "$@"
 }
 ke_throw_s0() { ke_throw_files; }
-ke_throw_s1() {
-  uf_w T/Add2.lean 'import T.Thr' 'run_cmd Lean.modifyEnv fun env => thrExt.addEntry env 13'
-  ke_throw_files Add2
-}
-ke_throw_check() { uf_expect T.Imp notkeep; }
-ke_throw_obs=T.Imp
-# the marker entry makes `Thr`'s import callback throw in `Imp`'s import, as in the clean build
+ke_throw_s1() { ke_throw_files 'run_cmd Lean.modifyEnv fun env => thrExt.addEntry env 13'; }
+ke_throw_check() { uf_expect T.Mid compile question 'thrExt'; }
+# the marker entry makes `Thr`'s import callback throw in `Mid`'s import, as in the clean build
 ke_throw_buildfails=1
 
 # (c) The key function only: `Reg`'s key function `eciKey` changes so that `Add1`'s unchanged raw entry `(j, 1)` moves
