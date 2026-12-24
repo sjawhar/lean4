@@ -2087,7 +2087,7 @@ after `tree_known_max` known nodes, or `tree_length_max` codes, `tree_truncated`
 with the tree it ran on (`Lean.usageTreeId`: an indexed extension's trie), so it is tested against that tree's
 entries alone. A query on a tree of no indexed extension (tree 0: a `simp only` set, a local index, any caller that
 names no tree) still opens a frame, so that the keys a nested retrieval computes never land in another query, but it
-records nothing. Distinct queries are kept once (`Lean.ModuleUsage.TreeQueries`).
+records nothing. Distinct queries are kept once (`Lean.usageTreeQueries`).
 
 A query an exception ends (an `isDefEqStuck` during instance synthesis, an interrupt) leaves its frame on its thread's
 stack. It is still a query the reader made, of the keys computed until then: the next end on the thread below it,
@@ -2098,7 +2098,7 @@ Nothing here allocates a Lean object while a compile elaborates: heartbeats coun
 
 Bounds: a frame holds at most `tree_frame_nodes_max` nodes (later ones stay unknown, which only selects more), a stack at
 most `tree_frames_max` frames, and the process at most `tree_queries_max` distinct queries; past the last two the
-recorder overflows and the usage writer turns every read by key into a whole-state read. */
+recorder overflows (`Lean.usageTreeComplete` is false). */
 namespace {
 constexpr uint64_t tree_unknown = 0xffffffffffffffffull;
 constexpr uint64_t tree_truncated = 0xfffffffffffffffeull;
@@ -2713,23 +2713,10 @@ extern "C" LEAN_EXPORT obj_res lean_usage_tree_names(uint8 symbols) {
     return tree_hash_array(symbols ? *g_tree_symbols : *g_tree_names);
 }
 
-/* The removal controls of the index keys (LINUX-4034, tests/lake/tests/usageCutoffRemovalControls), test switches read
-once at startup. `LEAN_USAGE_TREE_RULE_OFF_TEST=1`, `LEAN_USAGE_TREE_SHAPE_OFF_TEST=1` and
-`LEAN_USAGE_TREE_SELF_CHECK_OFF_TEST=1` each take one layer of a keyed read's decision out, in the writer and in Lake's
-decision alike (`Lean.ModuleUsage.treeLayerOffTest`): layer 0 the selection rule, 1 the shape digest, 2 the writer's own
-check. `LEAN_USAGE_READ_RECORD_OFF_TEST=<reader>[,<reader>...]` makes each reader it names record nothing of what it
-reads (`Lean.readRecordOffTest`); a name it does not know stops the process. */
+/* The removal control of a keyed reader's record (LINUX-4034), a test switch read once at startup:
+`LEAN_USAGE_READ_RECORD_OFF_TEST=<reader>[,<reader>...]` makes each reader it names record nothing of what it reads
+(`Lean.readRecordOffTest`); a name it does not know stops the process. */
 namespace {
-char const * const g_tree_layer_switches[] = {
-    "LEAN_USAGE_TREE_RULE_OFF_TEST", "LEAN_USAGE_TREE_SHAPE_OFF_TEST", "LEAN_USAGE_TREE_SELF_CHECK_OFF_TEST"};
-uint8_t const g_tree_layer_off_test = [] {
-    uint8_t bits = 0;
-    for (unsigned i = 0; i < 3; ++i) {
-        char const * v = std::getenv(g_tree_layer_switches[i]);
-        if (v != nullptr && v[0] == '1' && v[1] == 0) bits |= static_cast<uint8_t>(1u << i);
-    }
-    return bits;
-}();
 // The readers of `LEAN_USAGE_READ_RECORD_OFF_TEST`, in the order of their numbers (`Lean.readRecordOffTest`).
 char const * const g_read_record_readers[] = {
     "getMatchingSimpTheorems", "isErased", "isDeclToUnfold", "isLetDeclToUnfold", "getGlobalInstancesByKey"};
@@ -2757,9 +2744,6 @@ uint32_t const g_read_record_off_test = [] {
     }
     return bits;
 }();
-}
-extern "C" LEAN_EXPORT uint8 lean_usage_tree_layer_off_test(uint8 layer) {
-    return layer < 8 && ((g_tree_layer_off_test >> layer) & 1);
 }
 extern "C" LEAN_EXPORT uint8 lean_usage_read_record_off_test(uint8 reader) {
     return reader < 32 && ((g_read_record_off_test >> reader) & 1);
