@@ -181,10 +181,10 @@ def cmd_mask_identity(src, identity, dst):
 
 def cmd_misses(path):
     """`misses=N of M records`, then each record of rule `selfCheckMiss` (a compile whose recorded answers its closure's
-    records do not give)."""
-    records = read_decisions(path)
+    records do not give), among the file's DECISION.json version 1 records."""
+    records = [r for r in read_decisions(path) if r.get("v") == 1 and "verdict" in r]
     if not records:
-        unknown(f"{path} holds no decision record")
+        unknown(f"{path} holds no DECISION.json version 1 record")
     misses = [r for r in records if r.get("rule") == "selfCheckMiss"]
     print(f"misses={len(misses)} of {len(records)} records" + "".join(
         f"; {r.get('module')}: {r.get('question')} recorded {r.get('old')}, computed {r.get('new')}" for r in misses))

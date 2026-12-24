@@ -194,12 +194,25 @@ uf_expect_same_identity() {
   else uf_fail "EXPECT $2's identity the one of $1: was '$was', now '$now'"; fi
 }
 
-# The build's outcome and the messages its modules logged (`info:`, `warning:` and `error:` lines with a position), from
-# the build's exit code (first argument) and log (second).
+# The messages a build log holds, each whole on one line (its continuation lines joined with ` ⏎ `), sorted. A message
+# is an `info:`, `warning:` or `error:` line with a position and every line after it up to the next line Lake starts
+# (a job's line, another entry, the build's summary), so that a difference past a message's first line is seen.
+uf_messages() {
+  awk '
+    /^(info|warning|error): [^ ]+\.lean:[0-9]+:[0-9]+: / { if (m != "") print m; m = $0; next }
+    /^(info|warning|error|trace): / || /^(✔|ℹ|⚠|✖) \[[0-9]+\/[0-9]+\]/ || /^Build completed/ || /^Some required/ ||
+      /^- / { if (m != "") print m; m = ""; next }
+    { if (m != "") m = m " ⏎ " $0 }
+    END { if (m != "") print m }
+  ' "$1" | LC_ALL=C sort
+}
+
+# The build's outcome and the messages its modules logged, from the build's exit code (first argument) and log
+# (second).
 uf_observe() {
   if [ "$1" = 0 ]; then echo "build: ok"; else echo "build: failed"; fi
   echo "messages:"
-  grep -E '^(info|warning|error): [^ ]+\.lean:[0-9]+:[0-9]+: ' "$2" | LC_ALL=C sort || true
+  uf_messages "$2"
 }
 
 # The outputs below every build directory of the package in the current directory.
@@ -218,7 +231,7 @@ uf_obs_snap() {
       if [ -e "$UF_DIR/.lake/build/lib/lean/$p.$ext" ]; then cp "$UF_DIR/.lake/build/lib/lean/$p.$ext" "$dir/$m.$ext"; fi
     done
     if [ -e "$UF_DIR/.lake/build/ir/$p.c" ]; then cp "$UF_DIR/.lake/build/ir/$p.c" "$dir/$m.c"; fi
-    grep -F "$p.lean:" "$log" | grep -E '^(info|warning|error): ' | LC_ALL=C sort > "$dir/$m.msgs" || true
+    uf_messages "$log" | grep -E "^[a-z]+: ([^ ]*/)?$p\.lean:[0-9]+:[0-9]+: " > "$dir/$m.msgs" || true
   done
 }
 

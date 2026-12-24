@@ -626,10 +626,11 @@ lv_private_s1() { vw_a_change '/-- doc two -/' 1; }
 lv_private_check() { vw_a_check; }
 lv_private_obs=T.IA
 
-# (b) An exported-only change: `pub` gains `@[expose]`, which puts its value into the exported view; the private view
-# keeps its bytes. `IP` (`import T.P`) reads `pub` through its loaded view, the exported one: it compiles. `IA2`
-# (`public import` and `import all`) reads it while exporting (`publicConst`: the exported view): it compiles. `IA3`
-# (`import all`) reads it while not exporting (`privateConst`: the private view): it is kept.
+# (b) An exported-only change: `pub` gains `@[expose]`, which puts its value into the exported view, `P.olean`; its
+# constant in the private view stays the same (the private part's bytes change: `pub`'s declaration range, which the
+# private and server levels hold, moves). `IP` (`import T.P`) reads `pub` through its loaded view, the exported one: it
+# compiles. `IA2` (`public import` and `import all`) reads it while exporting (`publicConst`: the exported view): it
+# compiles. `IA3` (`import all`) reads it while not exporting (`privateConst`: the private view): it is kept.
 vw_pub_value() { vw_eval "$1" 'Lean.logInfo m!"pub has a value: {((← Lean.getEnv).find? `pub).map (·.hasValue)}"'; }
 vw_b_p() { vw_w P 'def secret : Nat := 1' "${1}public def pub : Nat := 2"; }
 vw_exported_s0() {
@@ -638,9 +639,9 @@ vw_exported_s0() {
   vw_w IA2 'public import T.P' 'import all T.P' 'import T.H' 'import Lean' "$(vw_pub_value true)"
   vw_w IA3 'import all T.P' 'import T.H' 'import Lean' "$(vw_pub_value false)"
 }
-vw_exported_s1() { uf_save lib/lean/T/P.olean.private; vw_b_p '@[expose] '; vw_touch; }
+vw_exported_s1() { uf_save lib/lean/T/P.olean; vw_b_p '@[expose] '; vw_touch; }
 vw_exported_check() {
-  uf_expect_saved same lib/lean/T/P.olean.private
+  uf_expect_saved differs lib/lean/T/P.olean
   uf_expect T.IP compile question '^const pub( [a-z]+)?$'
   uf_expect T.IA2 compile question '^const pub .*@publicConst$'
   uf_expect T.IA3 keep
@@ -789,21 +790,21 @@ vw_doc_exporting_obs=T.IA
 # The IR-only import: `R` `meta import`s `K`, which imports `Q` without `public`, so `R` loads `Q`'s IR alone (effective
 # `hasData` false: Lean's `ImportedModule.mainModule?` is `Q`'s `.ir` part). `R` prints `Q`'s IR declarations through
 # the ordinary `getModuleEntries`, which reads them from that part. `vw_ir_only`: `qf`'s body changes, an entry of the
-# IR part: `R` compiles. Twin: `qf` gains `@[export q_sym]`, which changes `Q`'s exported `.olean` arrays (an opaque
-# extern there becomes a named one) and not its `.ir`, and `K` gains a declaration `R` does not read: `R` is kept. That
-# each compile's recorded answers are the fresh accessor's is the harness's self-check check.
+# IR part: `R` compiles. Twin: `Q` gains a public `@[simp]` theorem, which changes `Q`'s exported `.olean` (a constant
+# and a simp-set entry) and not its `.ir` (a theorem has no code), and `K` gains a declaration `R` does not read: `R` is
+# kept. That each compile's recorded answers are the fresh accessor's is the harness's self-check check.
 vw_ir_read='#eval show Lean.CoreM Unit from do
   let env ← Lean.getEnv
   let some i := env.getModuleIdx? `T.Q | Lean.logInfo "T.Q is not loaded"
   let decls := Lean.PersistentEnvExtension.getModuleEntries Lean.IR.declMapExt env i
   Lean.logInfo m!"T.Q IR: {decls.map toString}"'
-vw_ir_q() { vw_w Q "${1}public def qf (n : Nat) : Nat := n + $2"; }
+vw_ir_q() { vw_w Q "public def qf (n : Nat) : Nat := n + $1" "$2"; }
 vw_ir_s0() {
-  vw_files R; vw_ir_q '' 1; vw_w K 'import T.Q' 'public def k0 : Nat := 0'
+  vw_files R; vw_ir_q 1 ''; vw_w K 'import T.Q' 'public def k0 : Nat := 0'
   vw_w R 'meta import T.K' 'import Lean' "$vw_ir_read"
 }
 vw_ir_only_s0() { vw_ir_s0; }
-vw_ir_only_s1() { uf_save lib/lean/T/Q.ir; vw_ir_q '' 2; }
+vw_ir_only_s1() { uf_save lib/lean/T/Q.ir; vw_ir_q 2 ''; }
 vw_ir_only_check() {
   uf_expect_saved differs lib/lean/T/Q.ir
   uf_expect T.R compile question '^modEntries [^ ]*declMapExt T\.Q( |$)'
@@ -812,7 +813,8 @@ vw_ir_only_obs=T.R
 vw_ir_only_twin_s0() { vw_ir_s0; }
 vw_ir_only_twin_s1() {
   uf_save lib/lean/T/Q.ir; uf_save lib/lean/T/Q.olean
-  vw_ir_q '@[export q_sym] ' 1; vw_w K 'import T.Q' 'public def k0 : Nat := 0' 'public def k1 : Nat := 1'
+  vw_ir_q 1 '@[simp] public theorem qt (n : Nat) : n + 0 = n := rfl'
+  vw_w K 'import T.Q' 'public def k0 : Nat := 0' 'public def k1 : Nat := 1'
 }
 vw_ir_only_twin_check() {
   uf_expect_saved same lib/lean/T/Q.ir
