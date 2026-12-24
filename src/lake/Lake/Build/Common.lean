@@ -1328,7 +1328,8 @@ public class ResolveOutputs (α : Type) where
 Outputs found in the Lake cache (`getArtifacts?`), with the log of the build that produced them, the
 service record of the trace or cache entry that named them (`BuildMetadata.remote?`, `CacheOutput.remote?`),
 whether that trace or entry has the archive mark (`BuildMetadata.fromArchive`,
-`CacheOutput.fromArchive`), and whether the shared remote cache's mapping named them (`readRemoteOutputs?`).
+`CacheOutput.fromArchive`), whether the shared remote cache's mapping named them (`readRemoteOutputs?`), and the
+commit that vouches for them (PC14 r11): the saved trace's when it named them, `restored` when a mapping did.
 
 **For internal use only.**
 -/
@@ -1340,6 +1341,7 @@ public structure CacheHit (α : Type) where
   fromRemoteCache : Bool := false
   /-- For an entry a keep published, the keep's control generation (`CacheOutput.usageKeep?`), which this build's is. -/
   usageKeep? : Option Nat := none
+  commit : TraceCommit := .restored
 
 open ResolveOutputs in
 /--
@@ -1446,8 +1448,10 @@ remote cache is not read (see `getArtifactsUsingCache?`).
   (target : String) (srcHash? : Option Hash) (remoteRead := true)
 : JobM (Option (CacheHit α)) := do
   if let some a ← getArtifactsUsingTrace? inputHash savedTrace pkg then
-    let fromArchive := savedTrace.fromArchive
-    return some {arts := a, log := savedTrace.log, remote? := savedTrace.remote?, fromArchive}
+    -- The saved trace vouches for these outputs by its own commit, which it has, since it counts
+    if let .ok {commit? := some commit, ..} := savedTrace then
+      let fromArchive := savedTrace.fromArchive
+      return some {arts := a, log := savedTrace.log, remote? := savedTrace.remote?, fromArchive, commit}
   getArtifactsUsingCache? inputHash pkg target srcHash? remoteRead
 
 /-- **For internal use only.** -/
