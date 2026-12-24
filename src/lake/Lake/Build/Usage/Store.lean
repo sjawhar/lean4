@@ -129,7 +129,8 @@ public structure Store where
 
 public def Store.ofDir (root workspace : FilePath) : BaseIO Store := return {root, workspace, memo := ← Memo.new}
 
-/-- The local backend in Lake's cache directory, for the workspace at `workspace`. -/
+/-- The local backend in the cache root `cache` (`Lake.usageStoreCache`: the one every toolchain shares), for the
+workspace at `workspace`. -/
 public def Store.local (cache : Cache) (workspace : FilePath) : BaseIO Store :=
   Store.ofDir (cache.dir / "usage" / "v1") workspace
 

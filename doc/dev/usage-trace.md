@@ -530,9 +530,10 @@ The store layout `usage/v1/` is the same in the local and the shared backend:
 | `ctl/cutoff` | `{"enabled":bool,"generation":int,"reason":…,"commit":…,"toolchain":…,"at":RFC3339}` | `decide` reads it (C5 step 1); a missing file means enabled with generation 0, an unreadable one gives `store-unreadable`; Lake's build does not write it |
 | `manifests/<commit>/<builder>.json` | module name to output digests | main's post-merge builds |
 
-Lake's local store is `usage/v1/` in the workspace's Lake cache directory (`Workspace.lakeCache`):
-`$LAKE_CACHE_DIR/usage/v1` when `LAKE_CACHE_DIR` is set and not empty; when it is unset, the toolchain's cache under
-elan (`<toolchain dir>/lake/cache/usage/v1`), else `$XDG_CACHE_HOME/lake/usage/v1` or `~/.cache/lake/usage/v1`; and
+Lake's local store is `usage/v1/` in the cache root that every toolchain shares (`Lake.usageStoreCache`):
+`$LAKE_CACHE_DIR/usage/v1` when `LAKE_CACHE_DIR` is set and not empty; when it is unset, `$XDG_CACHE_HOME/lake/usage/v1`
+or `~/.cache/lake/usage/v1`, never the toolchain's own cache under elan, so that a store survives a toolchain change
+that keeps the compiler (its entries are bound by the compiler digest in their identity); and
 `<root package>/.lake/cache/usage/v1` when `LAKE_CACHE_DIR` is set but empty or no other directory exists. It does not
 depend on `LAKE_ARTIFACT_CACHE`. Each successful compile puts its blobs into `cas/`; the build writes the entries
 (each entry's blob, then `idx`) at its end, once it has admitted the toolchain again (C3). The shared store has the

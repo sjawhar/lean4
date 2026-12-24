@@ -433,7 +433,7 @@ def mkDecisionSink? : BaseIO (Option DecisionSink) := do
 holds now, and the directory beside the store where the toolchain's verification goes when the toolchain's own
 directory is not writable. -/
 def mkUsageContext (ws : Workspace) : BaseIO UsageContext := do
-  let store ← Lake.Usage.Store.local ws.lakeCache ws.root.dir
+  let store ← Lake.Usage.Store.local (usageStoreCache ws.lakeEnv ws.lakeCache) ws.root.dir
   let control ← match ← store.control.toBaseIO with
     | .ok c => pure c
     | .error e => pure (.error (toString e))
