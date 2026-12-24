@@ -85,7 +85,7 @@ public instance : FromJson SourceDigest := ⟨fun j => do
   let s ← j.getStr?
   (SourceDigest.ofString? s).elim (throw s!"expected sha256:<64 hex>:<size>, got {s.quote}") pure⟩
 
-/-- A file the compile loads (a plugin or a dynamic library), with the SHA-256 of its bytes. -/
+/-- A dynamic library the compile loads, with the SHA-256 of its bytes. -/
 public structure LoadedFile where
   path : FilePath
   sha256 : Sha256
@@ -95,6 +95,29 @@ public instance : FromJson LoadedFile := ⟨fun j => do
   exactKeys "loaded file" j #["path", "sha256"]
   return {path := ← j.getObjValAs? FilePath "path", sha256 := ← j.getObjValAs? Sha256 "sha256"}⟩
 
+/-- A plugin the compile loads: its library's bytes and the initializer symbol it runs, two of which one library can
+export with different effects. -/
+public structure PluginFile where
+  path : FilePath
+  initFn : String
+  sha256 : Sha256
+
+public instance : ToJson PluginFile := ⟨fun f =>
+  Json.mkObj [("path", toJson f.path), ("initFn", toJson f.initFn), ("sha256", toJson f.sha256)]⟩
+public instance : FromJson PluginFile := ⟨fun j => do
+  exactKeys "plugin" j #["initFn", "path", "sha256"]
+  return {
+    path := ← j.getObjValAs? FilePath "path", initFn := ← j.getObjValAs? String "initFn"
+    sha256 := ← j.getObjValAs? Sha256 "sha256" }⟩
+
+/-- The initializer symbol `Lean.loadPlugin` runs for `p`: its `initFn?`, else `initialize_` and the library's file
+stem without a `lib` prefix and a `_shared` suffix (`src/Lean/LoadDynlib.lean`); `none` for a file with no stem,
+which `loadPlugin` refuses. -/
+public def effectiveInitFn (p : Plugin) : Option String := do
+  if let some fn := p.initFn? then return fn
+  let stem ← p.path.fileStem
+  return s!"initialize_{stem.dropPrefix "lib" |>.dropSuffix "_shared"}"
+
 /--
 COMPILE.json (C3): one candidate compile as its `lean` run gets it. Paths (`sourcePath`, `leanPath`, the setup's
 `importArts`, `toolchainRoot`, the plugins' and libraries' paths) are here for the decision to read files; the
@@ -103,6 +126,8 @@ identity (`compileIdentity`) leaves every one of them out.
 public structure CompileSpec where
   module : Name
   sourcePath : FilePath
+  /-- The file name elaboration receives (`getFileName`): `./` and the module's path in its package. -/
+  sourceName : String
   source : SourceDigest
   isModule : Bool
   isPrelude : Bool
@@ -115,7 +140,9 @@ public structure CompileSpec where
   leanFlags : Array String
   /-- The environment variables the compile receives, sorted by name. -/
   env : Array (String × String)
-  plugins : Array LoadedFile
+  /-- In load order. -/
+  plugins : Array PluginFile
+  /-- In load order. -/
   dynlibs : Array LoadedFile
   compilerDigest : Sha256
   toolchainGithash : String
@@ -134,7 +161,7 @@ public structure CompileSpec where
 def compileKeys : Array String :=
   #["components", "compilerDigest", "contrib_digests", "dynlibs", "env", "imports", "is_module", "lean_flags",
     "lean_path", "module", "platform", "plugins", "precompile", "prelude", "release", "runtimeDigest", "setup",
-    "source", "source_path", "toolchain_digest", "toolchain_githash", "toolchain_root", "v"]
+    "source", "source_name", "source_path", "toolchain_digest", "toolchain_githash", "toolchain_root", "v"]
 
 def nameComponents (n : Name) : Except String (Array String) :=
   n.components.toArray.mapM fun
@@ -163,7 +190,8 @@ public def CompileSpec.toJson (c : CompileSpec) : Except String Json := do
   return Json.mkObj [
     ("v", Lean.toJson compileVersion),
     ("module", Lean.toJson c.module.toString), ("components", Lean.toJson components),
-    ("source_path", Lean.toJson c.sourcePath), ("source", Lean.toJson c.source),
+    ("source_path", Lean.toJson c.sourcePath), ("source_name", Lean.toJson c.sourceName),
+    ("source", Lean.toJson c.source),
     ("is_module", Lean.toJson c.isModule), ("prelude", Lean.toJson c.isPrelude),
     ("precompile", Lean.toJson c.precompile), ("imports", Lean.toJson c.imports),
     ("setup", Lean.toJson c.setup), ("lean_path", Lean.toJson c.leanPath), ("lean_flags", Lean.toJson c.leanFlags),
@@ -189,6 +217,7 @@ public def CompileSpec.fromJson? (j : Json) : Except String CompileSpec := do
   return {
     module, contribDigests
     sourcePath := ← j.getObjValAs? FilePath "source_path"
+    sourceName := ← j.getObjValAs? String "source_name"
     source := ← j.getObjValAs? SourceDigest "source"
     isModule := ← j.getObjValAs? Bool "is_module"
     isPrelude := ← j.getObjValAs? Bool "prelude"
@@ -198,7 +227,7 @@ public def CompileSpec.fromJson? (j : Json) : Except String CompileSpec := do
     leanPath := ← j.getObjValAs? (Array FilePath) "lean_path"
     leanFlags := ← j.getObjValAs? (Array String) "lean_flags"
     env := ← envOfJson (← j.getObjVal? "env")
-    plugins := ← j.getObjValAs? (Array LoadedFile) "plugins"
+    plugins := ← j.getObjValAs? (Array PluginFile) "plugins"
     dynlibs := ← j.getObjValAs? (Array LoadedFile) "dynlibs"
     compilerDigest := ← j.getObjValAs? Sha256 "compilerDigest"
     toolchainGithash := ← j.getObjValAs? String "toolchain_githash"
@@ -240,17 +269,18 @@ def pathFlagKind? (flag : String) : Option (Option String) :=
   | _ => none
 
 /--
-The `lean` flags as the identity holds them (C3): the source path becomes `<source>`, and each path flag's value its
-kind (`pathFlagKind?`), whether given as a separate argument (`-o FILE`) or attached (`--qtrace=FILE`).
-`--plugin` and `--load-dynlib` keep their position; the files' digests are in the identity's `plugins` and `dynlibs`.
+The `lean` flags as the identity holds them (C3): the source argument (its path or its name) becomes `<source>`, and
+each path flag's value its kind (`pathFlagKind?`), whether given as a separate argument (`-o FILE`) or attached
+(`--qtrace=FILE`). `--plugin` and `--load-dynlib` keep their position; the files' digests and the plugins' initializers
+are in the identity's `plugins` and `dynlibs`.
 -/
-public def normalizeFlags (flags : Array String) (sourcePath : String) : Array String := Id.run do
+public def normalizeFlags (flags : Array String) (sources : Array String) : Array String := Id.run do
   let mut out := #[]
   let mut i := 0
   while h : i < flags.size do
     let a := flags[i]
     i := i + 1
-    if a == sourcePath then
+    if sources.contains a then
       out := out.push "<source>"
       continue
     match a.splitOn "=" with
@@ -296,6 +326,7 @@ public def compileIdentity (c : CompileSpec) : Sha256 :=
     ("v", Lean.toJson compileVersion),
     ("module", componentsJson c.module),
     ("source", Lean.toJson c.source),
+    ("source_name", Lean.toJson c.sourceName),
     ("compilerDigest", Lean.toJson c.compilerDigest),
     ("runtimeDigest", optJson c.runtimeDigest),
     ("is_module", Lean.toJson c.isModule),
@@ -303,9 +334,10 @@ public def compileIdentity (c : CompileSpec) : Sha256 :=
     ("imports", Lean.toJson c.imports),
     ("options", Lean.toJson c.setup.options),
     ("package", optJson c.setup.package?),
-    ("plugins", Lean.toJson (c.plugins.map (·.sha256))),
+    ("plugins", .arr <| c.plugins.map fun p =>
+      Json.mkObj [("initFn", Lean.toJson p.initFn), ("sha256", Lean.toJson p.sha256)]),
     ("dynlibs", Lean.toJson (c.dynlibs.map (·.sha256))),
-    ("lean_flags", Lean.toJson (normalizeFlags c.leanFlags c.sourcePath.toString)),
+    ("lean_flags", Lean.toJson (normalizeFlags c.leanFlags #[c.sourcePath.toString, c.sourceName])),
     ("env", envJson (identityEnv c.env c.toolchainRoot)),
     ("platform", Lean.toJson c.platform),
     ("formats", Json.mkObj [("qtrace", Lean.toJson Lean.ModuleUsage.Trace.version),

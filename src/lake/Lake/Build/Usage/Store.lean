@@ -64,11 +64,12 @@ public structure FileDigest where
   sha256 : Sha256
 
 /-- One contributor of an item under a question: the module, the SHA-256 of the record that holds the item, the level
-the record was read at, and the item's digest. -/
+the record was read at and whether with its data (else for its IR only), and the item's digest. -/
 public structure Contributor where
   module : Name
   contrib : String
   level : LoadLevel
+  hasData : Bool
   digest : Digest
 
 /-- What one build shares between its decisions. -/
@@ -78,15 +79,19 @@ public structure Memo where
   contribs : IO.Ref (Std.HashMap String Contrib)
   /-- From each question to every contributor of an item under it, over the records indexed so far (`indexed`). -/
   index : IO.Ref (Std.HashMap Question (Array Contributor))
-  /-- The records already in `index`, as `<sha256>:<level tag>`. -/
+  /-- The records already in `index`, as `<sha256>:<level tag>:<hasData>`. -/
   indexed : IO.Ref (Std.HashSet String)
+  /-- How many indexed records declare each name. -/
+  declarers : IO.Ref (Std.HashMap Name Nat)
+  /-- The names that two or more indexed records declare: the only names `closureLoads` can list. -/
+  duplicated : IO.Ref (Std.HashSet Name)
   /-- The toolchain manifest's exact projection (path under the root to 64 hex), with the root it was read under. -/
   toolchain : IO.Ref (Option (String × (String → Option String)))
 
 public def Memo.new : BaseIO Memo := do
   return {
     files := ← IO.mkRef {}, contribs := ← IO.mkRef {}, index := ← IO.mkRef {}, indexed := ← IO.mkRef {}
-    toolchain := ← IO.mkRef none }
+    declarers := ← IO.mkRef {}, duplicated := ← IO.mkRef {}, toolchain := ← IO.mkRef none }
 
 /-- The SHA-256 of the file at `path`, hashed once per build unless its stamp changes. -/
 public def Memo.sha256File (m : Memo) (path : FilePath) : IO Sha256 := do
@@ -116,10 +121,12 @@ public def Store.casPath (s : Store) (h : Sha256) : FilePath := s.root / "cas" /
 public def Store.idxPath (s : Store) (identity : Sha256) : FilePath := s.root / "idx" / identity.hex
 public def Store.ctlPath (s : Store) : FilePath := s.root / "ctl" / "cutoff"
 
-/-- Writes `bytes` to `path` through a temporary file renamed onto it. -/
+/-- Writes `bytes` to `path` through a temporary file renamed onto it, named by the process and 8 random bytes so
+that no other writer, thread or process, picks it. -/
 def writeBinAtomic (path : FilePath) (bytes : ByteArray) : IO Unit := do
   createParentDirs path
-  let tmp ← uniqueTmpPath path
+  let salt := (← IO.getRandomBytes 8).foldl (init := []) fun s b => s ++ (Nat.toDigits 16 (b.toNat + 256)).drop 1
+  let tmp : FilePath := s!"{path}.tmp.{← IO.Process.getPID}.{String.ofList salt}"
   try
     IO.FS.writeBinFile tmp bytes
     IO.FS.rename tmp path

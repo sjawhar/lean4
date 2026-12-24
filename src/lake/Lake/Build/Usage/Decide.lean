@@ -7,6 +7,7 @@ module
 prelude
 public import Lean.Util.ModuleUsage.Trace
 public import Lake.Build.Usage.Answer
+import Lean.Util.ToolchainDigest
 
 /-!
 # The decision (C5)
@@ -141,12 +142,15 @@ def boundOutput? (c : Contrib) (part : String) : Option String :=
 def toolchainRel (m : Name) (ext : String) : String :=
   "/".intercalate ("lib" :: "lean" :: m.components.map (·.toString (escape := false))) ++ "." ++ ext
 
-/-- The toolchain manifest's exact projection, read once per build: none until the manifest's reader is wired, so
-that no toolchain module binds and every decision whose closure holds one compiles. -/
+/-- The toolchain manifest's exact projection, read once per build. -/
 def Memo.toolchainExact (m : Memo) (root : FilePath) : IO (Except String (String → Option String)) := do
   if let some (r, exact?) := (← m.toolchain.get) then
     if r == root.toString then return .ok exact?
-  return .error s!"{root}: the toolchain manifest is not read by this Lake yet"
+  match ← Toolchain.readManifest root with
+  | .ok man =>
+    m.toolchain.set (some (root.toString, man.exact?))
+    return .ok man.exact?
+  | .error e => return .error e
 
 /-- A failure of the decision before its last step, with the reason it compiles for. -/
 public abbrev DecideM := ExceptT Reason IO
@@ -322,25 +326,25 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
   let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo
   let t0 ← IO.monoNanosNow
   let mut answers : Std.HashMap Question Answer := {}
-  let mut ios : Std.HashMap String IoResult := {}
   for (cand?, _) in cands do
     let some cand := cand? | continue
     for (q, _) in cand.trace.questions do
       unless answers.contains q do answers := answers.insert q (← answerer.answer q)
-    ios := ios.insert cand.name.hex (← observe cand)
   let answerNs := (← IO.monoNanosNow) - t0
+  let mut ios : Std.HashMap String IoResult := {}
+  for (cand?, _) in cands do
+    if let some cand := cand? then ios := ios.insert cand.name.hex (← observe cand)
   -- every question of every candidate is in the table; a lookup that misses holds nothing
   let answer (q : Question) : Answer := answers.getD q (Answer.unanswered "not computed")
   let io : IoCheck := fun n => ios.getD n.hex (.changed n.hex "not observed")
   let valid := cands.filterMap (·.1) |>.map fun c => (c.name, c.entry, c.trace)
-  let verdict := decidePure valid answer io
   -- a candidate that could not be read is reported when it is newer than every candidate that was
-  let verdict := match verdict, cands[0]? with
-    | .compile _, some (none, some r) => .compile r
-    | v, _ => v
-  let questions := match verdict with
-    | .keep name => (valid.find? (·.1 == name)).elim 0 (·.2.2.questions.size)
-    | .compile _ => (valid[0]?).elim 0 (·.2.2.questions.size)
+  let (verdict, reported?) : Verdict × Option (EntryName × Entry × Trace) :=
+    match decidePure valid answer io, cands[0]? with
+    | .compile _, some (none, some r) => (.compile r, none)
+    | .keep name, _ => (.keep name, valid.find? (·.1 == name))
+    | v, _ => (v, valid[0]?)
+  let questions := reported?.elim 0 (·.2.2.questions.size)
   return (verdict, recordOf spec (some identity) verdict names.size questions answerNs generation)
 
 end Lake.Usage
