@@ -290,7 +290,8 @@ public def recordOf (spec : CompileSpec) (identity? : Option Sha256) (v : Verdic
 
 /--
 The decision for one candidate compile (C5), in this order, each failure a `compile` with its rule:
-1. `ctl/cutoff` disabled: `cutoff-disabled`.
+1. `ctl/cutoff` disabled: `cutoff-disabled`; one that names no store identity (C4: a keep is stamped with it):
+   `store-unreadable`.
 2. `precompile`: `ineligible`.
 3. every closure module's record binds the parts the compile loads, and is the one its producer recorded: `binding`.
 4. no closure module read past the seal or recorded incompletely, and none opens a sealed internal with `import all`:
@@ -316,6 +317,8 @@ public def decide (spec : CompileSpec) (store : Store) (entries? : Option (Array
   | .ok c =>
     unless c.enabled do
       return ← finish (.compile {rule := .cutoffDisabled, detail := c.reason.getD "the cutoff is off"})
+    if c.store.isNone then
+      return ← finish (.compile {rule := .storeUnreadable, detail := "ctl/cutoff names no store identity"})
   if spec.precompile then
     return ← finish (.compile {rule := .ineligible, detail := "the module is precompiled"})
   let failure ← IO.mkRef none

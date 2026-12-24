@@ -307,8 +307,9 @@ USAGE:
   lake usage identity --compile <COMPILE.json>
   lake usage audit sample --n <N> [--seed <S>] [--json]
   lake usage control show [--json] [--store <dir>|<url>]
+  lake usage control init [--store-id <ID>] [--json] [--store <dir>|<url>]
   lake usage control disable --reason <R> [--commit <SHA>] [--toolchain <githash>]
-    [--generation <G>] [--store <dir>|<url>]
+    [--generation <G>] [--store-id <ID>] [--json] [--store <dir>|<url>]
 
 dump       prints a question trace (.qtrace), a contribution record
            (.qcontrib) or an ENTRY.json for people
@@ -325,18 +326,28 @@ audit sample
 control show
            prints the store's `ctl/cutoff`: `usage control: enabled,
            generation <G>` or `usage control: disabled, generation <G>: <reason>
-           (...)`; with --json, the object itself (a store without one is
-           enabled at generation 0). Prints `usage control: UNKNOWN: <why>` and
-           exits 2 when it cannot be read.
+           (...)`; with --json, the object itself, with the store's identity
+           (`store`; a store without a `ctl/cutoff` is enabled at generation 0
+           with none, and reading creates nothing). Prints `usage control:
+           UNKNOWN: <why>` and exits 2 when it cannot be read.
+control init
+           creates the store's `ctl/cutoff` if it has none: enabled, at
+           generation 0, with a fresh store identity (128 random bits). A build
+           does this for a local store on first use; a shared store's is created
+           by its auditor, and until then it keeps nothing.
 control disable
            turns the cutoff off: `ctl/cutoff` becomes disabled one generation
            later, with the reason, the commit and the toolchain githash (by
            default this Lake's) of the wrong keep, so every module a build kept
            goes to the decision again. The write is conditional on the control
            it read; with --generation, it is made only while the control's
-           generation is <G>. Exits 0 when the cutoff is off (also when it was
-           already), 2 when the control cannot be read, and 3 when the control
-           moved and nothing was written.
+           generation is <G>.
+
+Every write keeps the store identity it reads: one given with --store-id that
+differs is refused before any write. The commands exit 0 when the control is as
+asked (also when nothing needed writing), 2 when it cannot be read, 3 when it
+moved and nothing was written, and 4 when the request was refused; with --json,
+init and disable print the control.
 
 The store is --store's (a `usage/v1` directory, or a shared store's root URL),
 else the workspace's local store read through to the shared store that

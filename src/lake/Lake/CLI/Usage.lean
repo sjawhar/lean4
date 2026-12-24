@@ -54,12 +54,16 @@ public structure CliArgs where
   n? : Option Nat := none
   /-- `--seed`: the seed of the audit's sample. -/
   seed? : Option Nat := none
+  /-- `--store-id`: the store identity a control command's caller read; a control naming another is not written. -/
+  storeId? : Option String := none
   /-- `--reason`: why `lake usage control disable` turns the cutoff off. -/
   reason? : Option String := none
   /-- `--generation`: the control generation the caller of `lake usage control disable` read. -/
   generation? : Option Nat := none
   /-- `--toolchain`, as given: the githash of the toolchain of the keep a disable answers. -/
   toolchain? : Option String := none
+  /-- `--graph-record`: the module's OneGraph record (C6), its line of `lean-graph.jsonl`, that `lake decide` checks. -/
+  graphRecord? : Option String := none
   deriving Inhabited
 
 /-- The value `v?` of the option `opt`; an error naming the command `cmd` if it is missing. -/
@@ -68,24 +72,73 @@ def required (cmd opt : String) (v? : Option α) : IO α := do
   return v
 
 /--
-`lake decide --compile COMPILE.json [--entry ENTRY.json]… [--store URL|DIR] --out DECISION.json`: the decision for the
-compile COMPILE.json describes, against the store `--store` names (`StoreSelection.withStore`: a `usage/v1` directory
-alone, or a shared store read through the local one; by default the local store of the workspace in the current
-directory, read through to the shared store Lake's configuration names), with the given entries as the candidates
-(each put into the store's `cas/` first, named by its bytes) or, with none, the entries the store's index holds for the
-compile's identity. Writes the DECISION.json line to `--out`, whatever the verdict.
+Why the compile `spec` may not be decided under the module's OneGraph record `record` (C6, `lake decide
+--graph-record`), or `none`: rule `version` for a record of another `version`; rule `binding` when its `name`,
+`components`, `is_module`, `prelude`, `precompile` or `imports` (`module`, `all`, `exported`, `meta`, in order) differ
+from COMPILE.json's, or when its `source`, COMPILE.json's `source` and the digest of `sourceBytes`, the bytes at
+COMPILE.json's `source_path` (`none`: they cannot be read), are not one digest.
+-/
+public def graphRecordRefusal? (spec : CompileSpec) (record : Json) (sourceBytes : Option ByteArray) : Option Reason :=
+  let binding (why : String) : Option Reason := some {rule := .binding, detail := s!"the OneGraph record: {why}"}
+  match record.getObjValAs? Nat "version" with
+  | .error _ => binding "no version"
+  | .ok v =>
+    if v != 1 then some {rule := .version, detail := s!"the OneGraph record has version {v}, not 1"} else
+    let field (k : String) := record.getObjValD k
+    let components := spec.module.components.map fun c => Json.str c.toString
+    let importJson (i : Import) : Json := Json.mkObj [("module", .str i.module.toString), ("all", .bool i.importAll),
+      ("exported", .bool i.isExported), ("meta", .bool i.isMeta)]
+    let fileDigest := sourceBytes.map fun b => ({sha256 := sha256Bytes b, size := b.size} : SourceDigest)
+    if field "name" != .str spec.module.toString || field "components" != .arr components.toArray then
+      binding s!"it is the record of {field "name"}, not of {spec.module}"
+    else if field "is_module" != .bool spec.isModule then binding "is_module differs"
+    else if field "prelude" != .bool spec.isPrelude then binding "prelude differs"
+    else if field "precompile" != .bool spec.precompile then binding "precompile differs"
+    else if field "imports" != .arr (spec.imports.map importJson) then binding "its imports differ"
+    else match (field "source").getStr?.toOption.bind SourceDigest.ofString?, fileDigest with
+      | some d, some f =>
+        if d == spec.source && f == spec.source then none
+        else binding s!"its source {d.text}, COMPILE.json's {spec.source.text} and the bytes at {spec.sourcePath} \
+          ({f.text}) are not one digest"
+      | none, _ => binding "no source digest"
+      | _, none => binding s!"the source {spec.sourcePath} cannot be read"
+
+/--
+`lake decide --compile COMPILE.json [--entry ENTRY.json]… [--graph-record RECORD] [--store URL|DIR] --out
+DECISION.json`: the decision for the compile COMPILE.json describes, against the store `--store` names
+(`StoreSelection.withStore`: a `usage/v1` directory alone, or a shared store read through the local one; by default the
+local store of the workspace in the current directory, read through to the shared store Lake's configuration names),
+with the given entries as the candidates (each put into the store's `cas/` first, named by its bytes) or, with none,
+the entries the store's index holds for the compile's identity. Given the module's OneGraph record, a record that does
+not bind COMPILE.json (`graphRecordRefusal?`) compiles with its rule, after the rules that come before the binding
+check (`cutoff-disabled`, `ineligible`). Writes the DECISION.json line to `--out`, whatever the verdict.
 -/
 public def decideCli (args : CliArgs) (sel : StoreSelection) : IO Unit := do
   let compile ← required "lake decide" "--compile" args.compile?
   let out ← required "lake decide" "--out" args.out?
   let spec ← CompileSpec.load compile
+  let graphRefusal? ← match args.graphRecord? with
+    | none => pure none
+    | some file =>
+      let record ← match Json.parse (← IO.FS.readFile file) with
+        | .ok j => pure j
+        | .error e => throw <| IO.userError s!"{file}: {e}"
+      let bytes? ← match ← (IO.FS.readBinFile spec.sourcePath).toBaseIO with
+        | .ok b => pure (some b)
+        | .error _ => pure none
+      pure (graphRecordRefusal? spec record bytes?)
   sel.withStore args.store? fun store => do
     let mut names : Array EntryName := #[]
     for f in args.entries do
       let entry ← IO.ofExcept (Json.parse (← IO.FS.readFile f) >>= Entry.fromJson?)
       names := names.push (← store.putBytes entry.bytes)
     let entries? := if args.entries.isEmpty then none else some names
-    let (_, record) ← decide spec store entries?
+    let refusal? ← match graphRefusal?, ← store.control with
+      | some r, .ok c => pure <| if c.enabled && !spec.precompile then some (r, c.generation) else none
+      | _, _ => pure none
+    let record ← match refusal? with
+      | some (r, generation) => pure (recordOf spec (some (compileIdentity spec)) (.compile r) 0 0 0 generation)
+      | none => (·.2) <$> decide spec store entries?
     IO.FS.writeFile out (record.line ++ "\n")
 
 /-- `lake usage identity --compile COMPILE.json`: the compile identity (`compileIdentity`) as 64 hex digits. -/
@@ -137,8 +190,8 @@ public def auditSampleCli (ws : Workspace) (cfg : BuildConfig) (args : CliArgs) 
 
 /--
 `lake usage control show [--json] [--store URL|DIR]`: the store's `ctl/cutoff` (`readControlAt`; a store without one is
-enabled at generation 0): with `json`, its C4 object as canonical JSON, else `Control.line`. Prints `usage control:
-UNKNOWN: <why>` and exits 2 when it cannot be read.
+enabled at generation 0 with no identity, and reading creates nothing): with `json`, its C4 object as canonical JSON,
+else `Control.line`. Prints `usage control: UNKNOWN: <why>` and exits 2 when it cannot be read.
 -/
 public def controlShowCli (sel : StoreSelection) (args : CliArgs) (json : Bool) : IO UInt32 :=
   sel.withStore args.store? fun store => do
@@ -150,20 +203,38 @@ public def controlShowCli (sel : StoreSelection) (args : CliArgs) (json : Bool) 
       IO.println s!"usage control: UNKNOWN: {e}"
       return 2
 
+/-- Prints what an update of the control did (`ControlUpdate.report`), or with `json` the control after it, and gives
+the exit code; a write the store refuses is an error. -/
+def reportUpdate (json : Bool) (r : Except String ControlUpdate) : IO UInt32 := do
+  let u ← IO.ofExcept r
+  let (line, code) := u.report
+  match json, u with
+  | true, .written c | true, .unchanged c _ => IO.println (canonicalJson c.toJson)
+  | _, _ => IO.println line
+  return code
+
 /--
-`lake usage control disable --reason R [--commit SHA] [--toolchain HASH] [--generation G] [--store URL|DIR]`: turns the
-cutoff off (`disableControl`) for the toolchain `HASH`, by default this Lake's (`toolchain`), and only while the
-control's generation is `G` when given. Prints and exits as `DisableOutcome.report` says; a write the store refuses is
-an error.
+`lake usage control init [--store-id ID] [--json] [--store URL|DIR]`: creates the store's control if it has none,
+enabled at generation 0 with a fresh store identity (`initControl`); one that is there stays as it is. Prints the
+control; exits as `ControlUpdate.report` says (4 when `--store-id` names another identity).
 -/
-public def controlDisableCli (sel : StoreSelection) (args : CliArgs) (commit? : Option String) (toolchain : String) :
-    IO UInt32 := do
+public def controlInitCli (sel : StoreSelection) (args : CliArgs) (json : Bool) : IO UInt32 :=
+  sel.withStore args.store? fun store => do
+    match ← initControl store args.storeId? with
+    | .ok (.unchanged c _) => reportUpdate json (.ok (.unchanged c c.line))
+    | r => reportUpdate json r
+
+/--
+`lake usage control disable --reason R [--commit SHA] [--toolchain HASH] [--generation G] [--store-id ID] [--store
+URL|DIR]`: turns the cutoff off (`disableControl`) for the toolchain `HASH`, by default this Lake's (`toolchain`), only
+while the control's generation is `G` and its store identity `ID` when given. Prints and exits as
+`ControlUpdate.report` says; a write the store refuses is an error.
+-/
+public def controlDisableCli (sel : StoreSelection) (args : CliArgs) (commit? : Option String) (toolchain : String)
+    (json : Bool) : IO UInt32 := do
   let reason ← required "lake usage control disable" "--reason" args.reason?
   sel.withStore args.store? fun store => do
     let toolchain := args.toolchain?.getD toolchain
-    let outcome ← IO.ofExcept (← disableControl store reason commit? (some toolchain) args.generation?)
-    let (line, code) := outcome.report
-    IO.println line
-    return code
+    reportUpdate json (← disableControl store reason commit? (some toolchain) args.generation? args.storeId?)
 
 end Lake.Usage

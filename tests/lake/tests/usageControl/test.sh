@@ -101,8 +101,9 @@ export LAKE_CACHE_DIR=$cache
 
 lake_in "$w" "$cache" usage control show --json && rc=0 || rc=$?
 out=$(cat "$work/last.out")
-if [ $rc = 0 ] && [ "$out" = '{"at":null,"commit":null,"enabled":true,"generation":0,"reason":null,"toolchain":null}' ]
-then ok "show --json of a store with no ctl/cutoff: enabled, generation 0"
+if [ $rc = 0 ] && [ "$out" = '{"at":null,"commit":null,"enabled":true,"generation":0,"reason":null,"toolchain":null}' ] &&
+    [ ! -e "$store/ctl/cutoff" ]
+then ok "show --json of a store with no ctl/cutoff: enabled, generation 0, no identity, and nothing created"
 else fail "show --json with no ctl/cutoff: exit $rc: $out"; fi
 lake_in "$w" "$cache" usage control show && rc=0 || rc=$?
 [ $rc = 0 ] && [ "$(cat "$work/last.out")" = "usage control: enabled, generation 0" ] &&
@@ -112,6 +113,10 @@ lake_in "$w" "$cache" usage control show && rc=0 || rc=$?
 # changed with A's, though their outputs did not).
 build b1 "$w" || fail "b1: the build failed (work/b1.out)"
 for m in A B C D; do compiled b1 $m no-entry; done
+# The build created the local store's control on first use, with a fresh identity.
+id=$(field "$(cat "$store/ctl/cutoff" 2> /dev/null || echo '{}')" store 2> /dev/null) || id=
+[[ $id =~ ^[0-9a-f]{32}$ ]] && [ "$(field "$(cat "$store/ctl/cutoff")" generation)" = 0 ] &&
+  ok "b1 created ctl/cutoff with store identity $id" || fail "b1's ctl/cutoff: $(cat "$store/ctl/cutoff" 2> /dev/null)"
 edit_a "$w"
 build b2 "$w" || fail "b2: the build failed (work/b2.out)"
 compiled b2 A no-entry
@@ -121,20 +126,34 @@ nkept=$(count b2 keep)
 a_before=$(stamp "$w/.lake/build/lib/lean/A.olean")
 
 # A disable that names another generation than the store's changes nothing (a stale or replayed claim).
+before=$(digest "$store/ctl/cutoff")
 lake_in "$w" "$cache" usage control disable --reason stale --generation 7 && rc=0 || rc=$?
-if [ $rc = 3 ] && grep -q 'stale: the generation is 0' "$work/last.out" && [ ! -e "$store/ctl/cutoff" ]
+if [ $rc = 3 ] && grep -q 'stale: the generation is 0' "$work/last.out" && [ "$(digest "$store/ctl/cutoff")" = "$before" ]
 then ok "disable --generation 7 at generation 0: exit 3, nothing written"
-else fail "disable with a stale generation: exit $rc: $(cat "$work/last.out"); ctl/cutoff: $(digest "$store/ctl/cutoff")"; fi
+else fail "disable with a stale generation: exit $rc: $(cat "$work/last.out"); ctl/cutoff: $(cat "$store/ctl/cutoff")"; fi
+# A request that names another store identity is refused before any write, by each writer.
+other=0123456789abcdef0123456789abcdef
+for cmd in "init" "disable --reason r"; do
+  lake_in "$w" "$cache" usage control $cmd --store-id $other && rc=0 || rc=$?
+  if [ $rc = 4 ] && grep -q "refused: ctl/cutoff names store $id, not $other" "$work/last.out" &&
+      [ "$(digest "$store/ctl/cutoff")" = "$before" ]
+  then ok "$cmd --store-id of another store: refused (4), ctl/cutoff unchanged"
+  else fail "$cmd --store-id $other: exit $rc: $(cat "$work/last.out"); ctl/cutoff: $(cat "$store/ctl/cutoff")"; fi
+done
+lake_in "$w" "$cache" usage control init && rc=0 || rc=$?
+[ $rc = 0 ] && [ "$(digest "$store/ctl/cutoff")" = "$before" ] && ok "init of an existing control writes nothing" ||
+  fail "init of an existing control: exit $rc: $(cat "$work/last.out")"
 
 # The disable: off, generation 1, with its reason, commit, this Lake's toolchain and its time; read back.
-lake_in "$w" "$cache" usage control disable --reason 'planted: B' --commit c0ffee --generation 0 && rc=0 || rc=$?
+lake_in "$w" "$cache" usage control disable --reason 'planted: B' --commit c0ffee --generation 0 --store-id "$id" \
+  && rc=0 || rc=$?
 [ $rc = 0 ] && grep -q '^usage control: disabled, generation 1: planted: B' "$work/last.out" &&
   ok "disable at generation 0: disabled, generation 1" || fail "disable: exit $rc: $(cat "$work/last.out")"
 lake_in "$w" "$cache" usage control show --json || fail "show after the disable: $(cat "$work/last.out")"
 ctl=$(cat "$work/last.out")
 if [ "$(field "$ctl" enabled)" = false ] && [ "$(field "$ctl" generation)" = 1 ] &&
     [ "$(field "$ctl" reason)" = "planted: B" ] && [ "$(field "$ctl" commit)" = c0ffee ] &&
-    [ "$(field "$ctl" toolchain)" = "$githash" ] &&
+    [ "$(field "$ctl" toolchain)" = "$githash" ] && [ "$(field "$ctl" store)" = "$id" ] &&
     [[ $(field "$ctl" at) =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] &&
     [ "$(cat "$store/ctl/cutoff")" = "$ctl" ]
 then ok "ctl/cutoff read back: $ctl"
@@ -196,6 +215,55 @@ lake_in "$w5" "$LAKE_CACHE_DIR" usage control disable --reason r && rc=0 || rc=$
 [ $rc = 2 ] && grep -q '^usage control: UNKNOWN: ' "$work/last.out" && [ "$(cat "$LAKE_CACHE_DIR/usage/v1/ctl/cutoff")" = '{' ] &&
   ok "disable of an unreadable ctl/cutoff: UNKNOWN, 2, nothing written" ||
   fail "disable of an unreadable ctl/cutoff: exit $rc: $(cat "$work/last.out")"
+
+## The store identity (C4): a generation means something only inside one store's control lineage.
+
+# A keep made under store A at generation 0 is accepted under A and refused under store B, whose control is also at
+# generation 0: under B the kept modules go to the decision, and with none of B's entries they compile.
+w8=$work/w8
+tree "$w8"
+export LAKE_CACHE_DIR=$work/w8-a.cache
+build s1 "$w8" || fail "s1: the build failed"
+edit_a "$w8"
+build s2 "$w8" || fail "s2: the build failed"
+kept s2 B C D
+build s3 "$w8" || fail "s3: the build failed"
+[ "$(count s3 keep)" = 0 ] && [ "$(count s3 compile)" = 0 ] && ok "s3: under store A, the keeps replay" ||
+  fail "s3 under store A decided: $(cat "$work/s3.dec")"
+lake_in "$w8" "$work/w8-b.cache" usage control init --json || fail "store B's init: $(cat "$work/last.out")"
+id_a=$(field "$(cat "$work/w8-a.cache/usage/v1/ctl/cutoff")" store)
+id_b=$(field "$(cat "$work/last.out")" store)
+if [ "$id_a" != "$id_b" ] && [ "$(field "$(cat "$work/last.out")" generation)" = 0 ]; then
+  ok "stores A ($id_a) and B ($id_b) are both at generation 0"
+else fail "the two stores: A $id_a, B $(cat "$work/last.out")"; fi
+export LAKE_CACHE_DIR=$work/w8-b.cache
+build s4 "$w8" || fail "s4: the build failed"
+for m in B C D; do compiled s4 $m no-entry; done
+
+# A control without a store identity keeps nothing: the decision refuses it before any entry (`store-unreadable`).
+w9=$work/w9
+tree "$w9"
+export LAKE_CACHE_DIR=$work/w9.cache
+build n1 "$w9" || fail "n1: the build failed"
+printf '{"at":null,"commit":null,"enabled":true,"generation":0,"reason":null,"toolchain":null}' \
+  > "$LAKE_CACHE_DIR/usage/v1/ctl/cutoff"
+edit_a "$w9"
+build n2 "$w9" || fail "n2: the build failed"
+for m in A B C D; do compiled n2 $m store-unreadable; done
+[ "$(count n2 keep)" = 0 ] && ok "n2: a control without an identity kept nothing" || fail "n2 kept: $(cat "$work/n2.dec")"
+
+# Eight initializers race on an empty store: one identity is created, and every one of them reports it.
+race=$work/race/usage/v1
+mkdir -p "$work/race-out"
+for i in 1 2 3 4 5 6 7 8; do
+  (cd "$work" && "$LAKE" usage control init --json --store "$race" > "$work/race-out/$i" 2>&1) &
+done
+wait
+ids=$(for i in 1 2 3 4 5 6 7 8; do field "$(cat "$work/race-out/$i")" store 2> /dev/null || echo "failed:$i"; done |
+  sort -u)
+if [ "$(echo "$ids" | wc -l)" = 1 ] && [ "$ids" = "$(field "$(cat "$race/ctl/cutoff")" store)" ]; then
+  ok "eight racing initializers ended with one identity, $ids"
+else fail "racing initializers: $(echo "$ids" | tr '\n' ' '); file: $(cat "$race/ctl/cutoff" 2> /dev/null)"; fi
 
 ## No Lake cache route keeps a module across a generation change. With the artifact cache on, build 2 keeps B and C and
 ## writes its outputs file (`-o`), whose mappings `lake cache add` puts in the cache; after the disable, an empty tree

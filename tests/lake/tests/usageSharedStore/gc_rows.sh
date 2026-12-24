@@ -41,6 +41,7 @@ echo gc-token > "$work/gc.token"
 echo gcwide-token > "$work/gcwide.token"
 gcurl=http://127.0.0.1:$port/gc-usage/usage/v1
 sed "s|/lake-usage\"|/gc-usage\"|" "$work/config.toml" > "$work/config-gc.toml"
+init_control "$gcurl"
 
 # The shared store: W1's entries and their manifest, by the writer; the local store: a copy of W1's, and the manifest.
 who=("${as_writer[@]}")

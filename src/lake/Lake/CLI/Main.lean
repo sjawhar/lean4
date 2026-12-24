@@ -463,6 +463,12 @@ def lakeLongOption : (opt : String) → CliM PUnit
   let some g ← (·.toNat?) <$> takeOptArg "--generation" "control generation"
     | error "argument to `--generation` should be a natural number"
   modifyThe LakeOptions ({· with usage.generation? := some g})
+| "--store-id" => do
+  let id ← takeOptArg "--store-id" "store identity"
+  modifyThe LakeOptions ({· with usage.storeId? := some id})
+| "--graph-record" => do
+  let file ← takeOptArg "--graph-record" "OneGraph record path"
+  modifyThe LakeOptions ({· with usage.graphRecord? := some file})
 -- Store options (`lake cache usage-*`)
 | "--outputs" => do
   let dir ← takeOptArg "--outputs" "directory of a compile's outputs"
@@ -1337,7 +1343,9 @@ protected def usage : CliM PUnit := do
     let sel ← usageStoreSelection opts
     match sub with
     | "show" => exit <| ← Lake.Usage.controlShowCli sel opts.usage json
-    | "disable" => exit <| ← Lake.Usage.controlDisableCli sel opts.usage opts.usageStore.commit? sel.env.leanGithash
+    | "init" => exit <| ← Lake.Usage.controlInitCli sel opts.usage json
+    | "disable" =>
+      exit <| ← Lake.Usage.controlDisableCli sel opts.usage opts.usageStore.commit? sel.env.leanGithash json
     | _ => throw <| CliError.unknownCommand s!"usage control {sub}"
   | cmd => throw <| CliError.unknownCommand s!"usage {cmd}"
 

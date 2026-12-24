@@ -85,7 +85,8 @@ public def auditSample (n seed : Nat) (dir : FilePath) : FetchM (Job AuditResult
 /--
 The store's control as a command reads it, with the token that a conditional write over it compares (`writeControlIf`):
 the shared backend's `ctl/cutoff` and its object generation when the store has one, else the local file and the hex of
-the SHA-256 of its bytes. A store without one has `{}` (enabled, generation 0) and token `"0"`.
+the SHA-256 of its bytes. A store without one has `{}` (enabled, generation 0, no identity) and token `"0"`; a read
+creates nothing (`updateControl` does).
 -/
 public def readControlAt (s : Store) : IO (Except String (Control × String)) := do
   if let some sh := s.shared? then
@@ -126,46 +127,98 @@ public def writeControlIf (s : Store) (c : Control) (token : String) : IO (Excep
   | .ok b => return .ok b
   | .error e => return .error s!"{s.ctlPath}: {e}"
 
-/-- What a disable did (`disableControl`). -/
-public inductive DisableOutcome where
+/-- Creates the control `c` only if the store has none (`x-goog-if-generation-match: 0`, or `O_CREAT|O_EXCL` locally,
+`Store.createLocalControl`): `false`, writing nothing, when one is there. -/
+def createControl (s : Store) (c : Control) : IO (Except String Bool) := do
+  if let some sh := s.shared? then
+    return (← sh.setControl c "0").mapError (s!"{sh.root}/ctl/cutoff: {·}")
+  match ← (s.createLocalControl c).toBaseIO with
+  | .ok created =>
+    s.memo.control.atomically (set (none : Option (Except String Control)))
+    return .ok created
+  | .error e => return .error s!"{s.ctlPath}: {e}"
+
+/-- What an update of the control did (`updateControl`). Only `written` wrote anything. -/
+public inductive ControlUpdate where
   /-- It wrote the control `c`. -/
-  | disabled (c : Control)
-  /-- The control `c` was off already: nothing was written. -/
-  | already (c : Control)
-  /-- The control's generation is `now`, not the one the caller read: nothing was written. -/
-  | stale (now : Nat)
-  /-- Another writer changed the control between this read and this write: nothing was written. -/
-  | raced
-  /-- The control could not be read: nothing was written. -/
+  | written (c : Control)
+  /-- There was nothing to write: the control is `c`, as `why` says. -/
+  | unchanged (c : Control) (why : String)
+  /-- The control is not the one the caller expected, or moved while this writer read it. -/
+  | stale (why : String)
+  /-- The request names a store identity other than the control's, or asks for what the control does not allow. -/
+  | refused (why : String)
+  /-- The control could not be read. -/
   | unreadable (why : String)
 
 /--
+The one path every write of `ctl/cutoff` takes (C4): disable, enable and initialization. It reads the control. When
+there is none, the new object gets a fresh store identity and is created only if there is still none
+(`createControl`); a writer that loses that race reads again and goes on under the winner's identity. When there is
+one, its identity stays: a requested identity (`expectedStore?`) that differs refuses before any write, and `step`'s
+control is written with the identity read, conditionally on the control read (`writeControlIf`). `step` gets the
+control and whether it is the new object, and gives the control to write, or what to report without writing. An error
+when the store refuses the write (an identity that may not write `ctl/`).
+-/
+public def updateControl (s : Store) (expectedStore? : Option String)
+    (step : Control → Bool → Except ControlUpdate Control) : IO (Except String ControlUpdate) := do
+  for _ in [0:4] do
+    let (c, token) ← match ← readControlAt s with
+      | .ok r => pure r
+      | .error e => return .ok (.unreadable e)
+    if token == "0" then
+      if let some e := expectedStore? then
+        return .ok (.refused s!"the store has no ctl/cutoff, so no store identity {e}")
+      let base : Control := {store := some (← freshStoreId)}
+      match step base true with
+      | .error u => return .ok u
+      | .ok new =>
+        let new := {new with store := base.store}
+        match ← createControl s new with
+        | .ok true => return .ok (.written new)
+        | .ok false => continue
+        | .error e => return .error e
+    else
+      if let some e := expectedStore? then
+        unless c.store == some e do
+          return .ok (.refused s!"ctl/cutoff names store {c.store.getD "(none)"}, not {e}; nothing written")
+      match step c false with
+      | .error u => return .ok u
+      | .ok new =>
+        match ← writeControlIf s {new with store := c.store} token with
+        | .ok true => return .ok (.written {new with store := c.store})
+        | .ok false => return .ok (.stale "another writer changed ctl/cutoff meanwhile; nothing written")
+        | .error e => return .error e
+  return .ok (.stale "ctl/cutoff was created and changed again while this writer read it; nothing written")
+
+/--
 Turns the cutoff off (`Control.disable`) with `reason`, the commit and the toolchain githash of the wrong keep, at the
-wall clock's time: only while the control is on, and, given `expected?`, only while its generation is the one the caller
-read, so that a claim made under another generation (a replay, or one the store has already acted on) changes nothing.
-An error when the store refuses the write (an identity that may not write `ctl/`).
+wall clock's time, through `updateControl`: only while the control is on, and, given `expected?`, only while its
+generation is the one the caller read, so that a claim made under another generation (a replay, or one the store has
+already acted on) changes nothing.
 -/
 public def disableControl (s : Store) (reason : String) (commit toolchain : Option String)
-    (expected? : Option Nat := none) : IO (Except String DisableOutcome) := do
-  let (c, token) ← match ← readControlAt s with
-    | .ok r => pure r
-    | .error e => return .ok (.unreadable e)
-  if let some g := expected? then
-    unless c.generation == g do return .ok (.stale c.generation)
-  unless c.enabled do return .ok (.already c)
-  let c' := c.disable reason commit toolchain (rfc3339OfSecs (← wallClockSecs).toNat)
-  match ← writeControlIf s c' token with
-  | .ok true => return .ok (.disabled c')
-  | .ok false => return .ok .raced
-  | .error e => return .error e
+    (expected? : Option Nat := none) (expectedStore? : Option String := none) : IO (Except String ControlUpdate) := do
+  let now := rfc3339OfSecs (← wallClockSecs).toNat
+  updateControl s expectedStore? fun c _ => do
+    if let some g := expected? then
+      unless c.generation == g do
+        throw (.stale s!"the generation is {c.generation}, not {g}; nothing written")
+    unless c.enabled do
+      throw (.unchanged c s!"already disabled, generation {c.generation}: {c.reason.getD "no reason given"}")
+    return c.disable reason commit toolchain now
 
-/-- The line a disable prints, and the exit code of the command that ran it: 0 when the cutoff is off now, 2 when the
-control could not be read, 3 when nothing was written because the control moved. -/
-public def DisableOutcome.report : DisableOutcome → String × UInt32
-  | .disabled c => (c.line, 0)
-  | .already c => (s!"usage control: already disabled, generation {c.generation}: {c.reason.getD "no reason given"}", 0)
-  | .stale now => (s!"usage control: stale: the generation is {now}, not the one given; nothing written", 3)
-  | .raced => ("usage control: stale: another writer changed ctl/cutoff meanwhile; nothing written", 3)
+/-- Creates the store's control if it has none (`updateControl`): enabled at generation 0 with a fresh identity. -/
+public def initControl (s : Store) (expectedStore? : Option String := none) : IO (Except String ControlUpdate) :=
+  updateControl s expectedStore? fun c new => if new then .ok c else .error (.unchanged c "it exists")
+
+/-- The line an update prints, and the exit code of the command that ran it: 0 when the control is as asked, 2 when it
+could not be read, 3 when nothing was written because it moved, 4 when the request was refused. -/
+public def ControlUpdate.report : ControlUpdate → String × UInt32
+  | .written c => (c.line, 0)
+  | .unchanged _ why => (s!"usage control: {why}", 0)
+  | .stale why => (s!"usage control: stale: {why}", 3)
+  | .refused why => (s!"usage control: refused: {why}", 4)
   | .unreadable why => (s!"usage control: UNKNOWN: {why}", 2)
 
 end Lake.Usage

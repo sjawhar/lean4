@@ -2671,16 +2671,13 @@ def usageAdmission : JobM (Option (FilePath × String)) := do
 
 /--
 The saved trace `saved` as the build's reuse routes may take it (C4): none when the toolchain is not admitted
-(`usageAdmission`), so that nothing replays; none when a keep wrote it (`SavedTrace.usageKeep?`) and the control this
-build read is off, or of a generation other than the keep's, or could not be read, so that the module goes to the
-decision again. Generations of two stores can be equal, so an off control undoes a keep whatever its generation.
+(`usageAdmission`), so that nothing replays; none when a keep wrote it (`SavedTrace.usageKeep?`) under a store, a
+generation or a control state other than the ones this build read (`usageKeepCurrent`), so that the module goes to the
+decision again.
 -/
 def usableTrace (saved : SavedTrace) : JobM SavedTrace := do
   if (← usageAdmission).isSome then return .missing
-  let some g := saved.usageKeep? | return saved
-  match ← (← getBuildContext).usage.store.control with
-  | .ok c => return if c.enabled && c.generation == g then saved else .missing
-  | .error _ => return .missing
+  return if ← usageKeepCurrent saved.usageKeep? then saved else .missing
 
 /--
 The variables a module's compile gets besides `LEAN_PATH` and `PATH` (`compileLeanModule`): those `LAKE_LEAN_ENV` names,
@@ -2816,14 +2813,15 @@ def Module.outputPartFile? (mod : Module) : String → Option FilePath
 Keeps the outputs of the entry `name` (`Lake.Usage.Verdict.keep`): under the module's publication lock, as a compile
 publishes, the old trace goes first, then the old outputs, and each part the entry lists, its question trace and its
 contribution record are restored from the store; then the entry's log is replayed and the trace written with `depTrace`
-and the control generation `generation` (`usageKeep`). Fails, as a compile does, if the module's source changed during
-the build (`Module.checkSourceUnchanged`). `none`, with the outputs removed, if a blob cannot be restored; `none`, before
+and `keep`, the store identity and control generation it was made under (`usageKeep`). Fails, as a compile does, if the
+module's source changed during the build (`Module.checkSourceUnchanged`). `none`, with the outputs removed, if a blob
+cannot be restored; `none`, before
 any output is touched, if the entry lists no blob for a part this build makes (`computedParts`), as an entry another
 tool wrote can. With the outputs, each part file the entry lists and the SHA-256 the entry gives it, which a mapping of
 the keep is checked against (`Module.publishKept`).
 -/
 def Module.keepFromStore (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace)
-    (name : Lake.Usage.EntryName) (generation : Nat) :
+    (name : Lake.Usage.EntryName) (keep : UsageKeep) :
     JobM (Option (ModuleOutputArtifacts × Array (FilePath × Lake.Sha256))) := do
   let store := (← getBuildContext).usage.store
   let entry ← match ← store.readEntry name with
@@ -2882,7 +2880,7 @@ def Module.keepFromStore (mod : Module) (presetup : ModulePreSetup) (depTrace : 
           (kept.trace, kept.localTrace.hash)
         else (depTrace, presetup.localTrace.hash)
       writeBuildTrace mod.traceFile trace (toJson arts.descrs) log
-        (localHash? := some localHash) (usageKeep? := some generation)
+        (localHash? := some localHash) (usageKeep? := some keep)
       return some (arts, parts)
     | .error e =>
       mod.clearOutputArtifacts
@@ -2893,9 +2891,9 @@ def Module.keepFromStore (mod : Module) (presetup : ModulePreSetup) (depTrace : 
 
 /-- What the decision of a stale module gives (`Module.decideModule`). -/
 inductive DecideOutcome where
-  /-- The decision kept an entry, whose outputs are now the module's: kept under the control generation `generation`,
-  with each part file the entry lists and its SHA-256 there (`Module.keepFromStore`). -/
-  | kept (arts : ModuleOutputArtifacts) (generation : Nat) (parts : Array (FilePath × Lake.Sha256))
+  /-- The decision kept an entry, whose outputs are now the module's: kept under the store and control generation
+  `keep`, with each part file the entry lists and its SHA-256 there (`Module.keepFromStore`). -/
+  | kept (arts : ModuleOutputArtifacts) (keep : UsageKeep) (parts : Array (FilePath × Lake.Sha256))
   /-- The module compiles, with the COMPILE.json of its compile if the build could make one. -/
   | compile (spec? : Option Lake.Usage.CompileSpec)
 
@@ -2903,13 +2901,14 @@ inductive DecideOutcome where
 Publishes a keep's outputs by input hash, as a compile's are (C4, task 1.14): each part the entry lists is checked on
 disk against the SHA-256 the entry gives it (`parts`); then the parts are saved to Lake's cache
 (`Module.cacheOutputArtifacts`), and the outputs go to the write-back queue of the shared remote cache, if it is on, and
-to the local cache mapping, both with the keep's control generation `generation`, which a build of another generation
-takes as stale (`usageKeepCurrent`). A keep whose read record its input hash does not cover, one of whose parts differs
+to the local cache mapping, both with the keep's store and control generation `keep`, which a build under another
+store or generation takes as stale (`usageKeepCurrent`). A keep whose read record its input hash does not cover, one of
+whose parts differs
 from the entry's, or whose outputs Lake's cache cannot hold, publishes nothing and logs why. Gives the outputs as the
 cache holds them, else `arts`.
 -/
 def Module.publishKept (mod : Module) (presetup : ModulePreSetup) (depTrace : BuildTrace)
-    (arts : ModuleOutputArtifacts) (generation : Nat) (parts : Array (FilePath × Lake.Sha256)) :
+    (arts : ModuleOutputArtifacts) (keep : UsageKeep) (parts : Array (FilePath × Lake.Sha256)) :
     JobM ModuleOutputArtifacts := do
   unless (← mod.pkg.isArtifactCacheWritable) do return arts
   unless (← ModuleReads.load mod.readsFile (fresh := false)).known do
@@ -2931,9 +2930,9 @@ def Module.publishKept (mod : Module) (presetup : ModulePreSetup) (depTrace : Bu
     return cached
   let current ← readTraceFile mod.traceFile
   queueCompiledOutputs none mod.pkg depTrace.hash mod.name.toString (some presetup.srcHash)
-    (toJson {cached.descrs with ltar? := none}) current.log (usageKeep? := some generation)
+    (toJson {cached.descrs with ltar? := none}) current.log (usageKeep? := some keep)
   (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash cached.descrs (log := current.log)
-    (usageKeep? := some generation)
+    (usageKeep? := some keep)
   return cached
 
 /--
@@ -2965,11 +2964,13 @@ def Module.decideModule (mod : Module) (presetup : ModulePreSetup) (depTrace : B
   let (spec?, verdict, record) ← mod.usageDecision presetup
   match verdict with
   | .keep name =>
-    if let some (arts, parts) ← mod.keepFromStore presetup depTrace name record.generation then
-      appendDecision record
-      (← getBuildContext).usage.store.noteKept name
-      logVerbose s!"Kept {mod.name} ({record.questions} questions hold)"
-      return .kept arts record.generation parts
+    let keep? ← currentUsageKeep?
+    if let some keep := keep? then
+      if let some (arts, parts) ← mod.keepFromStore presetup depTrace name keep then
+        appendDecision record
+        (← getBuildContext).usage.store.noteKept name
+        logVerbose s!"Kept {mod.name} ({record.questions} questions hold)"
+        return .kept arts keep parts
     appendDecision {record with
       verdict := some "compile", rule := some .storeUnreadable, entry := none}
     logVerbose s!"Compiling {mod.name}: store-unreadable: the store entry {name} could not be restored"
@@ -3890,11 +3891,12 @@ def Module.fetchRemote (mod : Module) (presetup : ModulePreSetup) (s : RemoteSes
   -- The decision runs before the request (`Module.decideModule`): a kept module sends none
   unless (← getNoBuild) do
     match ← mod.decideModule presetup depTrace with
-    | .kept arts generation parts =>
+    | .kept arts keep parts =>
       line.outcome.set (.ofRecord "kept" none)
       recordRemoteKept
-      -- A keep publishes its outputs by input hash, with its generation, in service mode too (`Module.publishKept`)
-      return some (← mod.publishKept presetup depTrace arts generation parts)
+      -- A keep publishes its outputs by input hash, with its store and generation, in service mode too
+      -- (`Module.publishKept`)
+      return some (← mod.publishKept presetup depTrace arts keep parts)
     | .compile spec? => line.compileDecided.set (some spec?)
   -- `buildAction` fails before any request under `--no-build`.
   if (← getNoBuild) then
@@ -4611,10 +4613,10 @@ where
           -- takes the lock again.
           withLock fun _ ltar? => do
             let spec? ← match ← decideLocal presetup depTrace line? with
-              | .kept arts generation parts =>
-                -- A keep publishes its outputs by input hash, with its generation (`Module.publishKept`)
+              | .kept arts keep parts =>
+                -- A keep publishes its outputs by input hash, with its store and generation (`Module.publishKept`)
                 let arts := {arts with ltar? := arts.ltar? <|> ltar?}
-                return .done (← mod.publishKept presetup depTrace arts generation parts)
+                return .done (← mod.publishKept presetup depTrace arts keep parts)
               | .compile spec? => pure spec?
             match ← claimInput mod.pkg depTrace.hash sawDone with
             | .wait wait => return .wait wait

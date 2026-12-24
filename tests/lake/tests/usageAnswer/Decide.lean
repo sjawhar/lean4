@@ -156,13 +156,21 @@ def main : IO UInt32 := do
   expectRule failures "the cutoff disabled" "cutoff-disabled" fun dir => do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
-    w.store.setControl {enabled := false, generation := 1, reason := some "audit"}
+    IO.FS.createDirAll (w.store.ctlPath.parent.get!)
+    IO.FS.writeFile w.store.ctlPath (canonicalJson ({enabled := false, generation := 1, reason := some "audit",
+      store := some "0123456789abcdef0123456789abcdef"} : Control).toJson)
     return w
   expectRule failures "an unreadable control" "store-unreadable" fun dir => do
     let w ← mkWorld dir
     discard <| w.addEntry w.trace
     IO.FS.createDirAll (w.store.ctlPath.parent.get!)
     IO.FS.writeFile w.store.ctlPath "{"
+    return w
+  expectRule failures "a control that names no store identity" "store-unreadable" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    IO.FS.createDirAll (w.store.ctlPath.parent.get!)
+    IO.FS.writeFile w.store.ctlPath (canonicalJson ({} : Control).toJson)
     return w
   expectRule failures "a precompiled module" "ineligible" fun dir => do
     let w ← mkWorld dir

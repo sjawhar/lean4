@@ -351,8 +351,9 @@ public structure CacheOutput where
     remote? : Option RemoteExec.Record := none
     /-- The archive mark of the outputs (`fromArchive`, see `Lake.BuildMetadata.fromArchive`). -/
     fromArchive : Bool := false
-    /-- For outputs a keep restored from the usage store: the keep's control generation (`RemoteOutputs.usageKeep?`). -/
-    usageKeep? : Option Nat := none
+    /-- For outputs a keep restored from the usage store: the keep's store and control generation
+    (`RemoteOutputs.usageKeep?`). -/
+    usageKeep? : Option UsageKeep := none
     deriving Inhabited
 
 namespace CacheOutput
@@ -477,7 +478,7 @@ def writeOutputsCore
   (cache : Cache) (scope : String) (inputHash : Hash) (out : Json)
   (service? : Option CacheServiceName) (remoteScope? : Option CacheServiceScope)
   (log : Log) (sha256? : Option Sha256Map) (overwrite : Bool) (remote? : Option RemoteExec.Record := none)
-  (fromArchive := false) (usageKeep? : Option Nat := none)
+  (fromArchive := false) (usageKeep? : Option UsageKeep := none)
 : IO Unit := do
   let file := cache.outputsFile scope inputHash
   createParentDirs file
@@ -492,13 +493,13 @@ def writeOutputsCore
 /--
 Cache the outputs corresponding to the given input for the package,
 along with the log of the build that produced them, the build service's record `remote?`, the archive mark
-`fromArchive` and the generation of the keep that restored them `usageKeep?` (`CacheOutput`).
+`fromArchive` and the store and generation of the keep that restored them `usageKeep?` (`CacheOutput`).
 -/
 public def writeOutputs
   [ToJson α] (cache : Cache) (scope : String) (inputHash : Hash) (outputs : α)
   (service? : Option CacheServiceName := none) (remoteScope? : Option CacheServiceScope := none)
   (log : Log := {}) (sha256? : Option Sha256Map := none) (overwrite := true)
-  (remote? : Option RemoteExec.Record := none) (fromArchive := false) (usageKeep? : Option Nat := none)
+  (remote? : Option RemoteExec.Record := none) (fromArchive := false) (usageKeep? : Option UsageKeep := none)
 : IO Unit :=
   cache.writeOutputsCore scope inputHash (toJson outputs) service? remoteScope? log sha256? overwrite remote?
     fromArchive usageKeep?

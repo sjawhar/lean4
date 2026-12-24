@@ -30,7 +30,8 @@ the usage endpoint of a `Lake.CacheService` (`SharedStore`, `CacheService.remote
   that was cut or changed in place reads as unreadable, never as another blob.
 - `idx/<identity>`: a JSON array of at most `indexSize` entry names, newest first, written after every blob it names.
   Two writers at once can lose a candidate, never add a wrong one.
-- `ctl/cutoff`: the control (`Control`), read by every decision first. A missing file means enabled, generation 0.
+- `ctl/cutoff`: the control (`Control`), read by every decision first, with the store's identity (`store`). A local
+  store's is created on first use; a shared store without one, or one without an identity, keeps nothing.
 - `manifests/<commit>/<builder>.json`: what one build of a commit made (`Manifest`), on the shared backend.
 
 A `Store` reads through: an index from the local backend, then the shared one; a blob from the local `cas/`, else from
@@ -572,15 +573,57 @@ public def Store.write (s : Store) (entry : Entry) : IO EntryName := do
   writeBinAtomic (s.idxPath entry.identity) (canonicalJson (toJson names)).toUTF8
   return name
 
-/-- The control as the store reads it now: the shared backend's when the store has one, else the local file. -/
+/--
+Creates the local `ctl/cutoff` with `c` only if there is none, as the shared backend creates with
+`x-goog-if-generation-match: 0`: `false`, writing nothing, when one is there. The bytes go to a file of their own first,
+which is then linked to `ctl/cutoff` (`link` fails if the name exists, as `O_CREAT|O_EXCL` does), so a reader never
+sees a half-written control; where the file system cannot link, the file is created with `O_CREAT|O_EXCL`. The only
+way a store identity is made (C4): every later write keeps the one it reads (`Lake.Usage.updateControl`).
+-/
+public def Store.createLocalControl (s : Store) (c : Control) : IO Bool := do
+  createParentDirs s.ctlPath
+  let bytes := (canonicalJson c.toJson).toUTF8
+  let salt := (← IO.getRandomBytes 8).foldl (init := "") fun acc b => acc ++ toString b.toNat ++ "-"
+  let tmp : FilePath := s!"{s.ctlPath}.new.{← IO.Process.getPID}.{salt}"
+  try
+    IO.FS.writeBinFile tmp bytes
+    match ← (IO.FS.hardLink tmp s.ctlPath).toBaseIO with
+    | .ok () => return true
+    | .error (.alreadyExists ..) => return false
+    | .error _ =>
+      match ← (IO.FS.Handle.mk s.ctlPath .writeNew).toBaseIO with
+      | .ok h =>
+        h.write bytes
+        h.flush
+        return true
+      | .error (.alreadyExists ..) => return false
+      | .error e => throw e
+  finally
+    discard <| (removeFileIfExists tmp).toBaseIO
+
+/--
+The control as the store reads it now: the shared backend's when the store has one, else the local file. A local
+store with none gets one on this first use, enabled at generation 0 with a fresh identity (`createLocalControl`); a
+writer that created one first wins, and its identity is the one read.
+-/
 def Store.readControl (s : Store) : IO (Except String Control) := do
   if let some e := s.sharedError? then return .error e
   if let some sh := s.shared? then
     return (← sh.readControl).map (·.1) |>.mapError (s!"ctl/cutoff: the shared store: {·}")
-  match ← (IO.FS.readFile s.ctlPath).toBaseIO with
-  | .error (.noFileOrDirectory ..) => return .ok {}
-  | .error e => return .error s!"ctl/cutoff: {e}"
-  | .ok text => return Json.parse text >>= Control.fromJson?
+  let read : IO (Option String) := do
+    match ← (IO.FS.readFile s.ctlPath).toBaseIO with
+    | .error (.noFileOrDirectory ..) => return none
+    | .error e => throw e
+    | .ok text => return some text
+  let text? ← match ← (do
+      if let some text ← read then return some text
+      let c : Control := {store := some (← freshStoreId)}
+      if ← s.createLocalControl c then return some (canonicalJson c.toJson)
+      read).toBaseIO with
+    | .ok t => pure t
+    | .error e => return .error s!"ctl/cutoff: {e}"
+  let some text := text? | return .error "ctl/cutoff: it was created and is gone"
+  return Json.parse text >>= Control.fromJson?
 
 /--
 The control, or why it cannot be read (`readControl`): read once per store, when a decision or a check of a kept
@@ -593,12 +636,6 @@ public def Store.control (s : Store) : IO (Except String Control) :=
     let c ← s.readControl
     set (some c)
     return c
-
-/-- Writes the local control file (`ctl/cutoff`), which the store reads again when next asked; a shared backend's
-control is written by `SharedStore.setControl`. -/
-public def Store.setControl (s : Store) (c : Control) : IO Unit := do
-  writeBinAtomic s.ctlPath (canonicalJson c.toJson).toUTF8
-  s.memo.control.atomically (set (none : Option (Except String Control)))
 
 /-- The object at `path` under the store's root (`manifests/<commit>/<builder>.json`): the shared backend's when the
 store has one, else the local file's; `none` if there is none. -/

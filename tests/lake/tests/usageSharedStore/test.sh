@@ -14,7 +14,8 @@ fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
 ok() { echo "EXPECT ok: $*"; }
 
 # The bucket: `writer` (main's post-merge job) writes cas/, idx/ and manifests/; `reader` (a pull request or merge-queue
-# job, a pod) only reads; `ctlonly` may read the control and nothing else of the store. Each reads the artifact cache's
+# job, a pod) only reads; `ctlonly` may read the control and nothing else of the store; `auditor` writes ctl/ only, and
+# creates each store's control, with the store's identity, before any build reads it. Each reads the artifact cache's
 # prefix, where a build's reads of Lake's own remote cache miss.
 bucket=$work/bucket
 mkdir -p "$bucket"
@@ -23,7 +24,9 @@ cat > "$work/policy.json" <<'EOF'
   "writer-token": {"name": "writer", "read": ["lake-usage/", "lean-cache"],
     "write": ["lake-usage/usage/v1/cas/", "lake-usage/usage/v1/idx/", "lake-usage/usage/v1/manifests/"]},
   "reader-token": {"name": "reader", "read": ["lake-usage/", "lean-cache"]},
-  "ctlonly-token": {"name": "ctlonly", "read": ["lake-usage/usage/v1/ctl/", "lean-cache"]}},
+  "ctlonly-token": {"name": "ctlonly", "read": ["lake-usage/usage/v1/ctl/", "lean-cache"]},
+  "auditor-token": {"name": "auditor", "read": ["lake-usage/", "gc-usage/"],
+    "write": ["lake-usage/usage/v1/ctl/", "gc-usage/usage/v1/ctl/"]}},
  "anonymous": {"name": "anonymous", "read": []}}
 EOF
 echo '{}' > "$work/faults.json"
@@ -48,6 +51,14 @@ grep -v '^usageEndpoint' "$work/config.toml" > "$work/config-nousage.toml"
 echo reader-token > "$work/reader.token"
 echo writer-token > "$work/writer.token"
 echo ctlonly-token > "$work/ctlonly.token"
+echo auditor-token > "$work/auditor.token"
+# init_control URL: the auditor creates the store's control (enabled, generation 0, a fresh identity).
+init_control() {
+  (cd "$work" && env -u LAKE_CONFIG -u LAKE_REMOTE_CACHE "LAKE_CACHE_TOKEN_CMD=cat $work/auditor.token" \
+    LAKE_CACHE_DIR="$work/init.cache" "$LAKE" usage control init --store "$1") > "$work/init.out" 2>&1 ||
+    fail "the control of $1: $(cat "$work/init.out")"
+}
+init_control "$url"
 : > "$work/token-runs"
 # Each run of the reader's token command adds a line to `work/token-runs`.
 as_reader=(env LAKE_CONFIG="$work/config.toml" LAKE_REMOTE_CACHE=shared
@@ -90,7 +101,7 @@ w1_cache() { (cd "$work/w1" && "${who[@]}" LAKE_CACHE_DIR="$work/w1.cache" "$LAK
 tree "$work/w1"
 build w1 "$work/w1" || fail "w1: the build failed (work/w1.out)"
 compiled w1 Demo.N no-entry; compiled w1 Demo.A no-entry; compiled w1 Demo.B no-entry; compiled w1 Demo.C no-entry
-if [ -n "$(find "$bucket" -type f)" ]; then fail "w1: lake build wrote the shared store"
+if [ -n "$(find "$bucket" -type f ! -path '*/ctl/cutoff')" ]; then fail "w1: lake build wrote the shared store"
 else ok "w1: lake build wrote nothing to the shared store"; fi
 python3 sstool.py entries "$work/w1.cache/usage/v1" > "$work/w1.entries" || fail "w1: $(cat "$work/w1.entries")"
 entry_args=()
@@ -101,8 +112,8 @@ echo "w1: ${#entry_args[@]} arguments for its $(wc -l < "$work/w1.entries") entr
 rc=0
 who=("${as_reader[@]}")
 w1_cache usage-record "${entry_args[@]}" --store "$url" > "$work/record403.out" 2>&1 || rc=$?
-if [ $rc = 1 ] && grep -q 403 "$work/record403.out" && [ -z "$(find "$bucket" -type f)" ]; then
-  ok "a reader's usage-record gets 403 and the bucket holds nothing"
+if [ $rc = 1 ] && grep -q 403 "$work/record403.out" && [ -z "$(find "$bucket" -type f ! -path '*/ctl/cutoff')" ]; then
+  ok "a reader's usage-record gets 403 and the bucket holds nothing but the auditor's control"
 else fail "a reader's usage-record: exit $rc, bucket: $(find "$bucket" -type f | wc -l) files; $(cat "$work/record403.out")"; fi
 
 # W1 records, as the writer: N, A and B, then C under two index races (a lost update loses a candidate, never the
@@ -390,12 +401,12 @@ else ok "a service without usageEndpoint holds no usage store: no request of it,
 # The shared control and failed shared reads: a disabled `ctl/cutoff` in the shared store gives `cutoff-disabled`; a
 # control answered 503 and an index answered 403 each give `store-unreadable`, and the summary says `UNKNOWN`.
 who=("${as_reader[@]}")
-mkdir -p "$shared/ctl"
+cp "$shared/ctl/cutoff" "$work/ctl.saved"
 printf '{"at":null,"commit":null,"enabled":false,"generation":1,"reason":"audit","toolchain":null}' > "$shared/ctl/cutoff"
 tree "$work/w13"
 build w13 "$work/w13" || fail "w13: the build failed (work/w13.out)"
 for m in Demo.N Demo.A Demo.B Demo.C; do compiled w13 $m cutoff-disabled; done
-rm "$shared/ctl/cutoff"
+cp "$work/ctl.saved" "$shared/ctl/cutoff"
 unknown_summary() {
   if grep -qE "^Kept 0 from the shared store \(UNKNOWN: .*$2" "$work/$1.out"; then ok "$1: the summary says UNKNOWN ($2)"
   else fail "$1: the summary: $(grep 'from the shared store' "$work/$1.out" || echo '(none)')"; fi

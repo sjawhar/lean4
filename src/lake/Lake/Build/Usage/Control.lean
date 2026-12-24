@@ -15,10 +15,15 @@ open Lean
 
 namespace Lake.Usage
 
-/-- `ctl/cutoff` (C4). Disabling sets `enabled := false` and raises `generation`; enabling raises it again. -/
+/--
+`ctl/cutoff` (C4). Disabling sets `enabled := false` and raises `generation`; enabling raises it again. `store` is the
+store's identity, 128 random bits as 32 hex digits, written when the object is created and kept by every later write;
+an object without one (`none`), as written before stores had identities, lets no module be kept.
+-/
 public structure Control where
   enabled : Bool := true
   generation : Nat := 0
+  store : Option String := none
   reason : Option String := none
   commit : Option String := none
   toolchain : Option String := none
@@ -26,21 +31,43 @@ public structure Control where
 
 def controlKeys : Array String := #["at", "commit", "enabled", "generation", "reason", "toolchain"]
 
+/-- Whether `s` can be a store's identity: 32 lowercase hex digits. -/
+public def isStoreId (s : String) : Bool :=
+  let b := s.toUTF8
+  b.size == 32 && b.foldl (init := true) fun ok u => ok && ((48 ≤ u && u ≤ 57) || (97 ≤ u && u ≤ 102))
+
 public def Control.toJson (c : Control) : Json :=
-  Json.mkObj [("enabled", Lean.toJson c.enabled), ("generation", Lean.toJson c.generation),
+  Json.mkObj <| [("enabled", Lean.toJson c.enabled), ("generation", Lean.toJson c.generation),
     ("reason", optJson c.reason), ("commit", optJson c.commit), ("toolchain", optJson c.toolchain),
-    ("at", optJson c.changedAt)]
+    ("at", optJson c.changedAt)] ++ (c.store.map fun s => ("store", Json.str s)).toList
 
 public def Control.fromJson? (j : Json) : Except String Control := do
-  exactKeys "ctl/cutoff" j controlKeys
+  let obj ← j.getObj?
+  unless obj.all (fun k _ => k == "store" || controlKeys.contains k) do
+    throw "ctl/cutoff: a key this Lake does not read"
+  for k in controlKeys do
+    unless obj.contains k do throw s!"ctl/cutoff: missing key {k}"
+  let store? ← match j.getObjVal? "store" with
+    | .error _ => pure none
+    | .ok (.str s) => if isStoreId s then pure (some s) else throw s!"ctl/cutoff: store {s.quote} is not 32 hex digits"
+    | .ok _ => throw "ctl/cutoff: store is not a string"
   return {
     enabled := ← j.getObjValAs? Bool "enabled"
     generation := ← j.getObjValAs? Nat "generation"
+    store := store?
     reason := ← optField j "reason"
     commit := ← optField j "commit"
     toolchain := ← optField j "toolchain"
     changedAt := ← optField j "at"
   }
+
+/-- A new store identity: 128 random bits as 32 lowercase hex digits. -/
+public def freshStoreId : IO String := do
+  let mut s := ""
+  for b in ← IO.getRandomBytes 16 do
+    let d (n : UInt8) := Char.ofUInt8 (if n < 10 then '0'.toUInt8 + n else 'a'.toUInt8 - 10 + n)
+    s := s.push (d (b >>> 4)) |>.push (d (b &&& 0xf))
+  return s
 
 /--
 The control after a disable at time `changedAt` (I2): off, one generation later, so that every trace a keep wrote under
@@ -49,15 +76,15 @@ not share (`AuditRecord.enableRefusal?`).
 -/
 public def Control.disable (c : Control) (reason : String) (commit toolchain : Option String) (changedAt : String) :
     Control :=
-  {enabled := false, generation := c.generation + 1, reason := some reason, commit, toolchain,
-   changedAt := some changedAt}
+  {c with enabled := false, generation := c.generation + 1, reason := some reason, commit, toolchain,
+          changedAt := some changedAt}
 
 /-- The control after the audit run `auditRun` of the build of `commit` on `toolchain` re-enabled it (I2): on, one
 generation later again. -/
 public def Control.enable (c : Control) (auditRun : String) (commit toolchain : String) (changedAt : String) :
     Control :=
-  {enabled := true, generation := c.generation + 1, reason := some s!"audit run {auditRun} passed",
-   commit := some commit, toolchain := some toolchain, changedAt := some changedAt}
+  {c with enabled := true, generation := c.generation + 1, reason := some s!"audit run {auditRun} passed",
+          commit := some commit, toolchain := some toolchain, changedAt := some changedAt}
 
 /-- The line `lake usage control show` prints for people. -/
 public def Control.line (c : Control) : String :=
