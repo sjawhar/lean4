@@ -1,0 +1,62 @@
+/-
+Copyright (c) 2026 Theorem Labs. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Lake.Build.Usage.Decide
+
+/-!
+# The self-check (D8)
+
+Every answer has two evaluations: the compile records the answer it saw, from its environment; Lake computes it from
+the closure's contribution records. After each compile Lake compares the two over the fresh trace. A difference is a
+fault in one of the two definitions or in a record, so the compile's entry is not written (it can never be kept) and
+the difference is counted, as a decision record with rule `selfCheckMiss`.
+-/
+
+open Lean Lean.ModuleUsage System
+
+namespace Lake.Usage
+
+/-- The self-check of one compile: how many answers it compared, and each question whose recorded answer differs from
+the computed one, with both. -/
+public structure SelfCheck where
+  module : Name
+  checked : Nat
+  misses : Array (Question × Answer × Answer)
+
+public def SelfCheck.ok (s : SelfCheck) : Bool := s.misses.isEmpty
+
+/-- Compares each answer `trace` recorded with the answer the closure's records give (`answerer`). -/
+public def SelfCheck.compare (trace : Trace) (answerer : Answerer) : BaseIO SelfCheck := do
+  let mut misses := #[]
+  for (q, d) in trace.questions do
+    let now ← answerer.answer q
+    unless now.digest == d do misses := misses.push (q, Answer.ofDigest d, now)
+  return {module := trace.module, checked := trace.questions.size, misses}
+
+/--
+The self-check of a fresh compile of `spec` that wrote `trace`, over the closure `decide` would read for it. A closure
+whose records do not bind is a reason not to write the entry either (`.error`).
+-/
+public def SelfCheck.run (spec : CompileSpec) (store : Store) (trace : Trace) : IO (Except Reason SelfCheck) := do
+  let failure ← IO.mkRef none
+  let closure ← match ← (Closure.ofSetup spec.setup (contribSource spec store failure) spec.imports
+      spec.isModule).toBaseIO with
+    | .ok c => pure c
+    | .error e => return .error ((← failure.get).getD {rule := .binding, detail := toString e})
+  if let .error r ← (checkClosure spec store closure).run then return .error r
+  let answerer ← Answerer.ofClosure closure spec.toolchainGithash store.memo
+  return .ok (← SelfCheck.compare trace answerer)
+
+/-- The decision record of a self-check that found a difference: rule `selfCheckMiss`, its first question with the
+recorded (`old`) and the computed (`new`) answer; `none` if it found none. -/
+public def SelfCheck.record? (s : SelfCheck) (spec : CompileSpec) : Option DecisionRecord := do
+  let (q, recorded, computed) ← s.misses[0]?
+  return {module := s.module, identity := some (compileIdentity spec), verdict := "compile",
+    rule := some Rule.selfCheckMiss.toString, question := some (renderQuestion q), old := some recorded.text,
+    new := some computed.text, provider := computed.provider?, questions := s.checked}
+
+end Lake.Usage
