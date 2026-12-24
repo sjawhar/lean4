@@ -310,7 +310,7 @@ def readCandidate (spec : CompileSpec) (store : Store) (identity : Sha256) (name
     refuse {rule := .binding, detail := s!"the trace of entry {name} names another compile"}
   unless (trace.runtimeDigest.map hexOfBytes) == (spec.runtimeDigest.map (·.hex)) do
     refuse {rule := .binding, detail := s!"the trace of entry {name} ran under another runtime"}
-  if let some r := searchFreeRefusal? s!"the trace of entry {name}" trace.searchFree trace.searchLoads then refuse r
+  if let some r := searchFreeRefusal? s!"the trace of entry {name}" spec.setup.importArtsComplete #[] then refuse r
   let checks ← match entry.reads with
     | none => pure #[]
     | some h =>
