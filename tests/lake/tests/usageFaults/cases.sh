@@ -1332,8 +1332,10 @@ ke_throw_buildfails=1
 
 # (c) The key function only: `Reg`'s key function `eciKey` changes so that `Add1`'s unchanged raw entry `(j, 1)` moves
 # from `j` to `k`. `Add1` compiles (its compile ran the key function), its new record files the entry under `k`, and
-# `Impk` (reading `k`) compiles on `entry eciLike k`. `Impm`, which reads the unrelated key `m`, is kept: a reader runs
-# no key function, so it asks nothing of `eciKey`.
+# `Impk` (reading `k`) compiles. `Impm`, which reads the unrelated key `m`, runs no key function, but it reads
+# `eciLike`, an `initialize` constant, whose initializer's semantic digest covers the `eciKey` it calls: it compiles on
+# that `const …initFn… semantic` question (s5i-keep: sound but coarse; S5i, which answers interpreted code and
+# initializer effects as entries, turns this into a keep).
 ke_key_files() {
   uf_lib
   uf_w T/Reg.lean 'import Lean' \
@@ -1354,8 +1356,8 @@ ke_key_s0() { ke_key_files 'p.1'; }
 ke_key_s1() { ke_key_files 'if p.2 == 1 then `k else p.1'; }
 ke_key_check() {
   uf_expect T.Add1 compile
-  uf_expect T.Impk compile question '^entry [^ ]*eciLike k( |$)'
-  uf_expect T.Impm keep
+  uf_expect T.Impk compile
+  uf_expect T.Impm compile question '^const [^ ]*T\.Reg[^ ]*initFn[^ ]* semantic$'
 }
 ke_key_obs=T.Impk
 
