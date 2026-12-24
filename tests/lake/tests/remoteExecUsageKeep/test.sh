@@ -481,6 +481,8 @@ for policy in local fail; do (
   for edit in unused used; do
     if [ "$edit" = used ]; then write_a "$tree" 5; fi
     label="nobuild-$policy-$edit"
+    # A builds with the service answering (the arm before left FAKE_UNREACHABLE set for its last --no-build)
+    unset FAKE_UNREACHABLE
     remote_build "$label-dep" "$tree" T.A
     test_cmd_eq T.A run_targets "$label-dep"
     cp "$tree/$OUT/B.trace" "$W/$label.trace"
