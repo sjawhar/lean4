@@ -47,8 +47,8 @@ source ../remoteExec/usage-source.sh
   test_cmd cmp "$tree/$OUT/B.olean" "$reference/$OUT/B.olean"
 )
 
-# Swap the source link after Lake hashes B, then restore its target
-# during B's compile without touching either target file.
+# Swap the source link after Lake hashes B, then restore its target during B's compile without touching either target
+# file. The source's stamp Lake took for B is not the one after the compile, so the build fails with no entry.
 (
   if [ "$OS" = Windows_NT ]; then
     echo 'local source link switch skipped (Lean follows links in symlinkMetadata on Windows)'
@@ -74,16 +74,18 @@ LEAN
 #eval IO.FS.rename r#"$tree/T/B.restore"# r#"$tree/T/B.lean"#
 LEAN
   touch "$tree/armed"
-  build_at link-switch "$tree" T.B:elabArts
+  status=0
+  build_at link-switch "$tree" T.B:elabArts || status=$?
+  test_exp "$status" = 1
+  match_text 'T/B.lean: source file was modified during the build' "$W/link-switch.out"
   match_text 'compiled rewritten B' "$W/link-switch.out"
   test_exp ! -e "$tree/armed"
   test_exp -L "$tree/T/B.lean"
   after=$(source_stamp "$tree/T/B.lean")
   test_exp "$after" = "$before"
   stem="$tree/$OUT/B"
-  for ext in qtrace qcontrib; do test_exp -s "$stem.$ext"; done
-  # Neither compile has a key: A's looked for `armed` in the tree and renamed B's link, and B's read the raced source.
-  # So no build wrote an entry, and the store has no index yet
+  # Neither compile has a key: A's looked for `armed` in the tree and renamed B's link, and B's failed. So no build
+  # wrote an entry, and the store has no index yet
   test_exp ! -e "$(usage_store)/idx"
   unused_edit "$tree"
   build_at link-switch-edit "$tree" -v T.B:elabArts
