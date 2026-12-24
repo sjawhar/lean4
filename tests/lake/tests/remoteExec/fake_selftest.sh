@@ -1021,6 +1021,28 @@ def fields_values():
     check("a FAKE_FIELDS other than today and new stops the fake", p.returncode == 2 and "FAKE_FIELDS" in p.stderr,
           f"exit {p.returncode}: {p.stderr}")
 
+# --- FAKE_IMAGE: the worker runs the toolchain image of that directory, named by the digest of its files
+@case
+def image():
+    img = os.path.join(work, "image"); os.makedirs(img)
+    with open(os.path.join(img, "cc"), "w") as f: f.write("#!/bin/sh\n# one\n")
+    env = dict(os.environ, FAKE_CAS=os.path.join(work, "cas"))
+    named = subprocess.run([fake, "image-digest", img], env=env, capture_output=True, text=True,
+                           check=True).stdout.strip()
+    act = sh("true", platform=dict(req["platform"], toolchain=named))
+    b = greeted(FAKE_IMAGE=img)
+    other = b.call("run", sh("true")).get("error", {})
+    check("FAKE_IMAGE: a run that names another image is INVALID, naming the image this worker runs",
+          other.get("code") == "INVALID" and other.get("message", "").endswith(f"this one runs {named}"), json.dumps(other))
+    ran = b.call("run", act).get("result", {})
+    check("a run that names the image's digest (`image-digest`) runs", ran.get("exitCode") == 0, json.dumps(ran))
+    with open(os.path.join(img, "cc"), "w") as f: f.write("#!/bin/sh\n# two\n")
+    stale = b.call("run", act).get("error", {})
+    check("a file of the image changed: its old digest is INVALID, even for a cached action",
+          stale.get("code") == "INVALID" and named not in stale.get("message", "").split("this one runs ")[-1],
+          json.dumps(stale))
+    b.close()
+
 print(f"\n{len(failures)} failed")
 sys.exit(1 if failures else 0)
 PY
