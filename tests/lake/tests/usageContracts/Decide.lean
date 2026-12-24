@@ -1,0 +1,191 @@
+import Lake.Build.Usage.SelfCheck
+
+/-!
+`decide`'s steps (C5) on a synthetic workspace: a root `M` that imports `A`, with `A`'s `.olean` and record on disk,
+and a local store. Each case changes one thing and checks the rule the decision gives, so that every rule is seen to
+fire and the case it guards against is seen to keep without the change.
+-/
+
+open Lean Lean.ModuleUsage Lake Lake.Usage System
+
+def bytesOfHex (s : String) : ByteArray := Id.run do
+  let digit (c : Char) : UInt8 := if c.isDigit then (c.toNat - '0'.toNat).toUInt8 else (c.toNat - 'a'.toNat + 10).toUInt8
+  let cs := s.toList.toArray
+  let mut out := ByteArray.empty
+  for i in [0:cs.size / 2] do
+    out := out.push (digit cs[2 * i]! * 16 + digit cs[2 * i + 1]!)
+  return out
+
+def specOf (dir : FilePath) (contribSha : Sha256) (imports : Array Import) : CompileSpec := {
+  module := `M, sourcePath := dir / "M.lean", source := {sha256 := sha256Bytes "source".toUTF8, size := 6}
+  isModule := false, isPrelude := true, precompile := false, imports
+  setup := {name := `M, importArts := ({} : NameMap ImportArtifacts).insert `A (.ofArrays #[#[dir / "A.olean"]])}
+  leanPath := #[], leanFlags := #[], env := #[], plugins := #[], dynlibs := #[]
+  compilerDigest := sha256Bytes "compiler".toUTF8, toolchainGithash := "g", toolchainDigest := "", release := ""
+  toolchainRoot := dir / "toolchain", runtimeDigest := some (sha256Bytes "runtime".toUTF8), platform := "test"
+  contribDigests := ({} : NameMap Sha256).insert `A contribSha }
+
+structure World where
+  dir : FilePath
+  spec : CompileSpec
+  store : Store
+
+/-- `A`'s record, outside the module system, binding its `.olean`; `edit` changes it before it is written. -/
+def mkWorld (dir : FilePath) (edit : Contrib → Contrib := id) (imports : Array Import := #[{module := `A}]) :
+    IO World := do
+  let olean := "A olean".toUTF8
+  IO.FS.writeBinFile (dir / "A.olean") olean
+  let c := edit {module := `A, isModule := false, isPrelude := true, imports := #[], outputs := #[("olean", sha256 olean)]}
+  let bytes := c.withModuleDigest.encode
+  IO.FS.writeBinFile (dir / "A.qcontrib") bytes
+  return {dir, spec := specOf dir (sha256Bytes bytes) imports, store := ← Store.ofDir (dir / "store")}
+
+/-- The trace of `w`'s compile, with no question. -/
+def World.trace (w : World) : Trace := {
+  module := `M, identity := bytesOfHex (compileIdentity w.spec).hex, githash := "g"
+  runtimeDigest := w.spec.runtimeDigest.map (bytesOfHex ·.hex), questions := #[] }
+
+/-- Writes an entry of `w`'s compile whose trace has the bytes `traceBytes` (by default `t`'s); `stamp` keeps
+entries apart. -/
+def World.addEntry (w : World) (t : Trace) (stamp : Nat := 0) (traceBytes? : Option ByteArray := none)
+    (reads : Option Sha256 := none) : IO EntryName := do
+  let trace ← w.store.putBytes (traceBytes?.getD t.encode)
+  let entry : Entry := {
+    module := `M, identity := compileIdentity w.spec, trace, contrib := ← w.store.putBytes "M record".toUTF8
+    reads, times := none, commands := none
+    outputs := outputParts.map fun p => (p, if p == "olean" then some (sha256Bytes "M olean".toUTF8) else none)
+    toolchain := "g", compiler := w.spec.compilerDigest, writer := "lake", commit := none
+    createdAt := s!"2026-12-24T00:00:{stamp}Z" }
+  w.store.write entry
+
+def ruleOf : Verdict → String
+  | .keep _ => "keep"
+  | .compile r => r.rule.toString
+
+def check (failures : IO.Ref (Array String)) (ok : Bool) (what : String) : IO Unit := do
+  if ok then IO.println s!"ok: {what}" else
+    IO.println s!"FAIL: {what}"
+    failures.modify (·.push what)
+
+/-- Runs `setup` in a fresh directory, decides, and checks the rule. -/
+def expectRule (failures : IO.Ref (Array String)) (what rule : String) (setup : FilePath → IO World) : IO Unit := do
+  IO.FS.withTempDir fun dir => do
+    let w ← setup dir
+    let (v, d) ← decide w.spec w.store
+    let reason := match v with | .keep _ => "" | .compile r => s!" ({r.render})"
+    check failures (ruleOf v == rule && d.rule == (if rule == "keep" then none else some rule))
+      s!"{what}: {rule}, got {ruleOf v}{reason}"
+
+def main : IO UInt32 := do
+  let failures ← IO.mkRef #[]
+  expectRule failures "no entry" "no-entry" fun dir => mkWorld dir
+  expectRule failures "an entry whose trace asks nothing" "keep" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    return w
+  expectRule failures "the cutoff disabled" "cutoff-disabled" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    w.store.setControl {enabled := false, generation := 1, reason := some "audit"}
+    return w
+  expectRule failures "an unreadable control" "store-unreadable" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    IO.FS.createDirAll (w.store.ctlPath.parent.get!)
+    IO.FS.writeFile w.store.ctlPath "{"
+    return w
+  expectRule failures "a precompiled module" "ineligible" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    return {w with spec := {w.spec with precompile := true}}
+  expectRule failures "an import's .olean that its record does not bind" "binding" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    IO.FS.writeBinFile (dir / "A.olean") "A olean, rebuilt".toUTF8
+    return w
+  expectRule failures "an import's record that is not the one its producer recorded" "binding" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    return {w with spec := {w.spec with contribDigests := w.spec.contribDigests.insert `A (sha256Bytes "x".toUTF8)}}
+  expectRule failures "an import whose compile read past the seal" "sealed-closure" fun dir => do
+    let w ← mkWorld dir (fun c => {c with sealedRead := true})
+    discard <| w.addEntry w.trace
+    return w
+  expectRule failures "an import whose record is incomplete" "incomplete-closure" fun dir => do
+    let w ← mkWorld dir (fun c => {c with complete := false})
+    discard <| w.addEntry w.trace
+    return w
+  expectRule failures "`import all` of a sealed internal" "seal-breach" fun dir => do
+    let w ← mkWorld dir (fun c => {c with sealedInternals := true}) (imports := #[{module := `A, importAll := true}])
+    discard <| w.addEntry w.trace
+    return w
+  expectRule failures "a sealed internal imported without `all`" "keep" fun dir => do
+    let w ← mkWorld dir (fun c => {c with sealedInternals := true})
+    discard <| w.addEntry w.trace
+    return w
+  expectRule failures "a truncated trace in the store" "store-unreadable" fun dir => do
+    let w ← mkWorld dir
+    let name ← w.addEntry w.trace
+    let some e := (← w.store.readEntry name).toOption | throw <| IO.userError "entry"
+    let bytes ← IO.FS.readBinFile (w.store.casPath e.trace)
+    IO.FS.writeBinFile (w.store.casPath e.trace) (bytes.extract 0 (bytes.size - 3))
+    return w
+  expectRule failures "a trace of version 2" "version" fun dir => do
+    let w ← mkWorld dir
+    let bytes := w.trace.encode
+    discard <| w.addEntry w.trace (traceBytes? := some (bytes.set! 4 2))
+    return w
+  expectRule failures "an entry of version 2" "version" fun dir => do
+    let w ← mkWorld dir
+    let name ← w.addEntry w.trace
+    let some e := (← w.store.readEntry name).toOption | throw <| IO.userError "entry"
+    let v2 := (canonicalJson e.toJson).replace "\"v\":1" "\"v\":2"
+    let name2 ← w.store.putBytes v2.toUTF8
+    IO.FS.writeFile (w.store.idxPath (compileIdentity w.spec)) (canonicalJson (toJson #[name2]))
+    return w
+  expectRule failures "a trace that names another compile" "binding" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with identity := bytesOfHex (sha256Bytes "other".toUTF8).hex}
+    return w
+  expectRule failures "a trace of another runtime" "binding" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with runtimeDigest := some (bytesOfHex (sha256Bytes "other".toUTF8).hex)}
+    return w
+  expectRule failures "a runtime that could not be measured" "uncacheable:runtime" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace
+    return {w with spec := {w.spec with runtimeDigest := none}}
+  expectRule failures "a trace that ran out of heartbeats" "uncacheable:heartbeats" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with flags := #[(.heartbeats, "command 3")]}
+    return w
+  expectRule failures "the newest entry cannot be kept and an older one can" "keep" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry w.trace (stamp := 1)
+    discard <| w.addEntry {w.trace with flags := #[(.heartbeats, "command 3")]} (stamp := 2)
+    return w
+  expectRule failures "a question whose answer changed" "question" fun dir => do
+    let w ← mkWorld dir
+    discard <| w.addEntry {w.trace with questions := #[({kind := .tables}, ⟨1, 1⟩)]}
+    return w
+  -- the index keeps the newest `indexSize` entries, newest first
+  IO.FS.withTempDir fun dir => do
+    let w ← mkWorld dir
+    let mut names := #[]
+    for i in [0:indexSize + 1] do
+      names := names.push (← w.addEntry w.trace (stamp := i))
+    match ← w.store.lookup (compileIdentity w.spec) with
+    | .ok found =>
+      check failures (found == (names.reverse.extract 0 indexSize))
+        s!"the index holds the {indexSize} newest entries, newest first"
+    | .error e => check failures false s!"the index reads: {e}"
+    -- a blob whose bytes are not its name's SHA-256 does not read
+    let h ← w.store.putBytes "blob".toUTF8
+    IO.FS.writeBinFile (w.store.casPath h) "bolb".toUTF8
+    check failures ((← w.store.readBlob h) matches .error _) "a blob with other bytes does not read"
+  let fs ← failures.get
+  if fs.isEmpty then
+    IO.println "usageContracts decide: all checks passed"
+    return 0
+  IO.println s!"usageContracts decide: {fs.size} checks failed"
+  return 1

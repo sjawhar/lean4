@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 source ../common.sh
 
-# The decision's records (COMPILE, ENTRY, DECISION) parse and print back byte for byte; the compile identity holds
-# exactly the module's own inputs; a decide-level pair shows that a compile that read the githash compiles when only
-# the githash changes, and its twin keeps (see `Test.lean`).
+# The decision's records (COMPILE, ENTRY, DECISION) parse and print back byte for byte, and the compile identity holds
+# exactly the module's own inputs (`Test.lean`); `decide`'s steps each give their rule on a synthetic workspace and
+# store (`Decide.lean`).
 test_run env lean --run Test.lean
+test_run env lean --run Decide.lean
