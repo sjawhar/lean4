@@ -143,6 +143,7 @@ for line in open(arg.split("=", 1)[1]).read().splitlines():
     mod, src, base = line.split("\\t")
     assert os.path.isfile(src), src
     parts = [base + e for e in (".olean", ".olean.server", ".olean.private", ".ir.sig", ".ir") if os.path.exists(base + e)]
+    assert parts, base
     binding = b"".join(hashlib.sha256(open(p, "rb").read()).digest() for p in parts)
     open(base + ".qcontrib", "wb").write(b"QCTB" + binding + b"reconstructed " + mod.encode())
 """

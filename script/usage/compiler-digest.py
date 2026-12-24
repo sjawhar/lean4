@@ -468,7 +468,7 @@ def readback(root, sources, lean):
         if src is None:
             missing.append(f)
         else:
-            lines.append(f"{rel.replace('/', '.')}\t{os.path.abspath(src)}\t{os.path.join(os.path.abspath(root), rel)}\n")
+            lines.append(f"{rel.replace('/', '.')}\t{os.path.abspath(src)}\t{os.path.join(os.path.abspath(root), f[:-len('.olean')])}\n")
     if missing:
         raise DigestError(f"{len(missing)} toolchain modules have no source under {sources}, first {missing[0]}")
     if not lines:
