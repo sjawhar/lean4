@@ -54,6 +54,35 @@ under `gs://theorem-build-io/out/linux/LINUX-2693/capture/CORPUS/REV12/`:
 
 Each build's objects go up as the build ends.
 
+## KernelFacts without the build service
+
+machcsl builds `Linux.Image.KernelData` and the modules of its library (`KernelFacts`: KernelData, `Linux.Image.Data.*`,
+`Linux.Model.InitramfsRecs`) from Lean sources that its `gen_KernelFacts` target makes online, through Buck2 on the
+build service, which a capture Job's account (`session-job`) cannot reach: without help every module that imports them
+fails. machcsl also builds them offline, from a package `.kernel-facts/{SHA256.json,src/}` in the tree, when
+`MACHCSL_KERNEL_FACTS_OFFLINE=1` (its `tools/ut/verify_offline_kernel_facts.py` checks every file against SHA256.json
+before it installs them). `submit.sh --kernel-facts` gives each build that package:
+
+```bash
+script/usage/capture/kernel_facts_submit.sh --commit SHA   # once per kernel-input digest
+script/usage/capture/submit.sh --base SHA --head SHA --target ... --rev REV --kernel-facts
+```
+
+A package is keyed by the commit's kernel-input digest, the commit's own `tools/ut/materialize_kernel_lean.py`
+`input_trace()`, so one package serves every commit with the same inputs. Both scripts read it from the files of the
+commit's source archive that the digest reads (`kernel_facts.py subset`, extracted as `tar -x` does, under the umask), and
+the Job checks it again on its full tree before it installs a package.
+
+`kernel_facts_submit.sh` creates the producer Job (`kernel_facts.py produce`, run as `session-job` in machcsl's
+`//platforms:ut` image, the image Buck2 runs those actions in). It runs, from the commit's own scripts and as
+`tools/ut/BUCK` declares them, the actions of `//tools/ut:kernel_lean_sources`: the kernel build from the pinned source
+archive (copied into `in/` from the object `tools/ut/fetch_kernel_source.py` imports), the initramfs records and the
+dump, then `kernel_dump_provenance`'s checks and the commit's offline installer on the package. Its `manifest.json`
+also says whether the vmlinux it built is the reference image's (`tools/linux/image-*/SHA256`). It writes under
+`out/linux/LINUX-2693/kernel-facts/DIGEST/COMMIT12-TIME/`; `submit.sh` copies a package whose manifest says `ok` to
+`in/linux/LINUX-2693/kernel-facts/DIGEST/kernel-facts.tar` and refuses `--kernel-facts` for a commit whose digest has
+none. A capture with `--kernel-facts` is the corpus `CORPUS.kf`.
+
 ## The truth
 
 `truth.py truth` compares each module's base outputs with its head outputs, and its head outputs with its A/A outputs:
