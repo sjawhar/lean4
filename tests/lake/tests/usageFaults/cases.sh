@@ -591,6 +591,20 @@ pr_leave_twin_s0() { pr_files Other Provider; }
 pr_leave_twin_s1() { uf_w Foreign/Other.lean 'module' 'namespace Ns' 'private def foo : Nat := 7' 'end Ns' 'public def otherPlus : Nat := 1'; }
 pr_leave_twin_check() { uf_expect T.M keep; }
 
+# An entry only a `module` file's private level holds: `T.P` changes the docstring of its private `secret`. `T.IA`
+# (`import all T.P`) copies it (`@[inherit_doc secret]`), so it compiles; `T.IP` imports `T.P` at the exported level,
+# which does not hold the docstring, so it is not compiled again (kept, or left alone by an up-to-date Lake trace).
+lv_p() { uf_w T/P.lean 'module' "/-- $1 -/" 'private def secret : Nat := 1' 'public def pub : Nat := 2'; }
+lv_private_s0() {
+  uf_lib; lv_p 'doc one'
+  uf_w T/IA.lean 'module' 'import all T.P' '@[inherit_doc secret] public def copy : Nat := 3'
+  uf_w T/IP.lean 'module' 'import T.P' 'public def ip : Nat := pub'
+  uf_w T.lean 'module' 'import T.IA' 'import T.IP'
+}
+lv_private_s1() { lv_p 'doc two'; }
+lv_private_check() { uf_expect T.IA compile question; uf_expect T.IP notcompile; }
+lv_private_obs=T.IA
+
 # Reorder only. `ro_order`: `P` and `Q` each declare an instance of `MyC Nat` at one priority, so the one loaded last
 # wins, and they swap: B compiles and reduces to the other value. `ro_none`: two modules with no entry a recorded query
 # matches swap: kept.
@@ -859,7 +873,7 @@ all_cases="jr_unrelated jr_unrelated_off jr_ns_keep jr_ns_miss jr_inst jr_simp j
   ic_incstr ic_incstr_twin ic_incstr_alone ic_allconsts ic_allconsts_twin ic_heartbeat ic_heartbeat_twin
   ic_tie ic_tie_twin ic_export ic_export_twin ic_dot ic_dot_twin ic_aux ic_aux_twin
   mm_assert mm_assert_twin idx_shift idx_shift_twin ns_join ns_join_twin ro_order ro_none
-  mu_lean_join mu_lean_join_twin pr_join pr_join_twin pr_leave pr_leave_twin
+  mu_lean_join mu_lean_join_twin pr_join pr_join_twin pr_leave pr_leave_twin lv_private
   fk_impure fk_impure_twin fk_replay fk_replay_twin fk_ns_vis fk_ns_vis_twin
   dp_deleted dp_deleted_twin sh_swap sh_swap_twin uj_empty uj_csimp
   ib_contrib ib_none ib_irsig ib_irsig_twin ib_edit ib_edit_twin
