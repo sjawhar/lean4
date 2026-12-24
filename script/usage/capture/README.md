@@ -62,10 +62,11 @@ Each build's objects go up as the build ends.
 | `base_outputs`, `head_outputs`, `aa_outputs` | a digest of each build's outputs |
 | `base_source`, `head_source` | the source file's SHA-256 in each build |
 
-A known-changed module counts only when its source is the same, both builds compiled it and its two head builds agree;
-one whose head builds differ is nondeterministic and is never counted as a pass. `summary.json` splits the
-known-changed modules by Lake's local hash. Every figure distinguishes 0 from nothing read: a build with no module,
-a missing A/A build and a records archive that holds no record or cannot be read each read `UNKNOWN`.
+A module whose two head builds differ is nondeterministic and is never counted as known-changed, so never as a pass.
+`summary.json` splits the known-changed modules by whether the A/A build agrees or lacks the module (all of them read
+unknown without `--aa`), and by Lake's local hash.
+Every figure distinguishes 0 from nothing read: a build with no module, a missing A/A build and a records archive that
+holds no record or cannot be read each read `UNKNOWN`.
 
 `truth.py selftest` builds small trees as Lake leaves them and checks each class, a planted one-byte change in one
 output (caught as known-changed), the source lookup, and the `UNKNOWN` readings.

@@ -30,8 +30,9 @@ class is the first that applies:
   nondeterministic       its two head builds' outputs differ (never counted as known-changed)
   known-changed          same source, and its head outputs differ from its base outputs
   outputs-equal          same source and the same outputs
-Without an A/A build no module is nondeterministic, and each figure that needs one reads UNKNOWN. When the base or the
-head build holds no module, every figure reads UNKNOWN.
+Without an A/A build no module is nondeterministic, and each figure that needs one reads UNKNOWN. The summary splits the
+known-changed modules by whether the A/A build agrees or is missing (`known_changed_aa`) and by Lake's local hash
+(`known_changed_own_inputs`). When the base or the head build holds no module, every figure reads UNKNOWN.
 
 Exit: 0; 1 when `selftest` fails; 2 when an input is refused; 3 when `count` reads an archive as UNKNOWN or `truth`
 compares builds of which one holds no module.
@@ -369,7 +370,8 @@ def compute_truth(base, head, aa=None, records=None):
     if empty:
         why = f'{UNKNOWN}: the {" and ".join(empty)} build holds no module'
         summary.update(classes={c: why for c in CLASSES}, known_changed=why, known_changed_own_inputs=why,
-                       nondeterministic=why, aa_differ=why, known_changed_modules=[], nondeterministic_modules=[])
+                       known_changed_aa=why, nondeterministic=why, aa_differ=why, known_changed_modules=[],
+                       nondeterministic_modules=[])
     else:
         classes = {c: sum(1 for r in rows if r['class'] == c) for c in CLASSES}
         known = [r for r in rows if r['class'] == 'known-changed']
@@ -380,6 +382,8 @@ def compute_truth(base, head, aa=None, records=None):
             classes['nondeterministic'] = no_aa
         summary.update(
             classes=classes, known_changed=len(known), known_changed_own_inputs=own,
+            known_changed_aa={'agree': sum(1 for r in known if r['aa_equal'] == 'yes'),
+                              'unknown': sum(1 for r in known if r['aa_equal'] == UNKNOWN)},
             nondeterministic=len(nondet) if aa is not None else no_aa,
             aa_differ=sum(1 for r in rows if r['aa_equal'] == 'no') if aa is not None else no_aa,
             known_changed_modules=[r['module'] for r in known], nondeterministic_modules=nondet)
@@ -422,8 +426,8 @@ def cmd_truth(args):
     rows, summary = compute_truth(base, head, aa, opts['records'] or None)
     write_tsv(rows, opts['tsv'])
     Path(opts['summary']).write_text(json.dumps(summary, indent=1, sort_keys=True) + '\n')
-    for key in ('modules', 'classes', 'known_changed', 'known_changed_own_inputs', 'nondeterministic', 'aa_differ',
-                'source_lookup', 'records'):
+    for key in ('modules', 'classes', 'known_changed', 'known_changed_aa', 'known_changed_own_inputs',
+                'nondeterministic', 'aa_differ', 'source_lookup', 'records'):
         if key in summary:
             print(f'{key}: {json.dumps(summary[key], sort_keys=True)}')
     return 3 if not base or not head else 0
@@ -498,6 +502,10 @@ def selftest():
               and summary['known_changed_modules'] == ['P.Changed'])
         check('own inputs read from the trace', summary['known_changed_own_inputs'] == {'same': 1, 'changed': 0,
                                                                                          'unknown': 0})
+        _, msum = compute_truth(outs['base'], outs['head'], {k: v for k, v in outs['aa'].items() if k != 'P.Changed'})
+        check('known-changed split by the A/A build: agreeing, or unknown when the A/A build lacks it',
+              summary['known_changed_aa'] == {'agree': 1, 'unknown': 0}
+              and msum['known_changed_aa'] == {'agree': 0, 'unknown': 1})
 
         # the planted difference: one byte of one output of an outputs-equal module
         planted = work / 'planted'
