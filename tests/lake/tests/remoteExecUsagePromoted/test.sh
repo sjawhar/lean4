@@ -62,7 +62,7 @@ touch "$outage/down"
 # releases W
 ( for _ in $(seq 1 3000); do
     if [ -e "$outage/promote.waiting" ]; then
-      for pair in "A.olean T.A.olean" "I.olean T.I.olean" "I.trace I.trace" "I.usepack I.usepack"; do
+      for pair in "A.olean T.A.olean" "I.olean T.I.olean" "I.trace I.trace"; do
         set -- $pair
         cp "$tree/$OUT/$1" "$before/$2"
       done
@@ -76,27 +76,26 @@ touch "$outage/down"
   done ) &
 PROMOTION_TREE="$tree" PROMOTION_SNAPSHOT="$before" FAKE_DOWN_FILE="$outage/down" LAKE_REMOTE_EXEC_FALLBACK=local \
   LAKE_TEST_HOLD_AFTER="lake-test-hold-promote=$outage/promote" remote_build promote "$tree" T.M:elabArts
-check_record_requests promote "$tree" on "${inventory[@]}"
+check_record_requests promote "$tree" "${inventory[@]}"
 test_cmd_eq $'executed T.M\nlocal T.A\nlocal T.I\nlocal T.W' remote_results promote
 test_cmd_eq $'T.A\nT.I\nT.W\nT.M' run_targets promote
 test_cmd "$PYTHON" "$RECORD_CHECK" promotion-inputs "$W/promote.requests" "$tree" "$before"
 
-# I's old key bound a different input hash; the final key must bind the retraced hash.
-usepack_part "$before/I.usepack" k > "$before/I.key"
-test_exp "$(dep_hash "$before/I.trace")" = "$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["input"])' "$before/I.key")"
+# I's local compile bound another input hash; the promotion's records and store entry bind the retraced one.
 test_exp "$(dep_hash "$before/I.trace")" != "$(dep_hash "$tree/$OUT/I.trace")"
 check_record_tree promote "$tree" "$LAKE_CACHE_DIR" promotion promote "${inventory[@]}"
 
 # A build on the service from the start, with no outage, writes the same records as the promotion did.
 make_promotion "$W/reference"
 LAKE_CACHE_DIR="$W/reference-cache" FAKE_CAS="$W/reference-cas" remote_build reference "$W/reference" T.M:elabArts
-FAKE_CAS="$W/reference-cas" check_record_tree reference "$W/reference" "$W/reference-cache" index reference \
+FAKE_CAS="$W/reference-cas" check_record_tree reference "$W/reference" "$W/reference-cache" store reference \
   "${inventory[@]}"
 compare_record_trees promote "$tree" reference "$W/reference" "${inventory[@]}"
 
-# B was compiled on the service, then compiled here against A's rebuilt output: during the outage B's records, which
-# stay with the service (`doc/dev/usepack.md`), cannot be fetched, so the cutoff cannot keep B. Recover only after that
-# compile, promote B with A, and check B against the A that M would get.
+# B was compiled on the service. During an outage A compiles here: in the `changed` arm A's value expression changed,
+# so B's question about `a` changes and B compiles here; in `unchanged` B's questions hold and B is kept from the local
+# usage store. Recover only after that, promote B with A, and check B against the A that M would get: in `changed` the
+# service's A exports another value, and B's promotion fails, so no B stands against it.
 write_recovery_a() {
   if [ "$1" = unchanged ]; then
     write_a "$2" "$3"
@@ -166,6 +165,7 @@ LEAN
     test_cmd_eq $'T.A\nT.B' run_targets "$arm"
     test_cmd_eq $'error T.M\nlocal T.A\nlocal T.B' remote_results "$arm"
     match_text "promoting T.B: the build service's run exited with code 1" "$W/$arm.out"
+    test_cmd usage_compiled "$(decisions "$arm")" T.B question 'const a '
     cat > "$tree/Check.lean" <<'LEAN'
 import T.A
 /-! The import really changed; B's old proof could not have been kept against this output. -/
@@ -175,7 +175,8 @@ LEAN
   else
     remote_build "$arm" "$tree" afterRecovery
     test_cmd_eq $'T.A\nT.B\nT.M' run_targets "$arm"
-    test_cmd_eq $'executed T.M\nlocal T.A\nlocal T.B' remote_results "$arm"
+    test_cmd_eq $'executed T.M\nkept T.B\nlocal T.A' remote_results "$arm"
+    test_cmd usage_kept "$(decisions "$arm")" T.B
   fi
 )
 

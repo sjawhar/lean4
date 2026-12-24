@@ -29,8 +29,8 @@ barrier_race() (
 
 # Report the source form of each run of the target, including requests the fake refused. The source is under both of
 # its names in the input root, the client's `src/<Module/Path>.lean` first and its path in the package, which `lean`
-# reads (`remoteClientSrcPath`). Its first inline entry carries its local path as `path`, and each `executable: true`
-# exactly when the file has an executable bit.
+# reads (`remoteClientSrcPath`): `path` for both by path and no inline entry (an inline entry, which Lake no longer
+# sends, fails the check).
 source_forms() {
   "$PYTHON" - "$W/$1.requests" "$2" "$3" <<'PY'
 import json, os, sys
@@ -45,15 +45,9 @@ for row in map(json.loads, Path(log).read_text().splitlines()):
     inputs = row['params']['inputs']
     rels = [item['rel'] for item in inputs]
     files = [item for item in row['params']['files'] if item['rel'] in (src, source)]
-    if [f['rel'] for f in files] == [src, source] and src not in rels and source not in rels:
-        executable = os.stat(Path(tree) / source).st_mode & 0o111 != 0
-        for entry in files:
-            assert entry['contents'].encode('utf-8') == (Path(tree) / source).read_bytes(), (target, 'inline bytes')
-            assert entry.get('executable', False) is executable, (target, 'executable', entry.get('executable'))
-        assert os.path.samefile(files[0]['path'], Path(tree) / source), (target, files[0].get('path'))
-        assert 'path' not in files[1], (target, files[1])
-        print('inline')
-    elif not files and rels[:2] == [src, source] and rels.count(src) == 1 and rels.count(source) == 1 and \
+    if files:
+        raise AssertionError((target, 'inline source', [f['rel'] for f in files]))
+    elif rels[:2] == [src, source] and rels.count(src) == 1 and rels.count(source) == 1 and \
             all(i.get('path') for i in inputs[:2]):
         print('path')
     else:
@@ -96,33 +90,49 @@ recompile_after_edit() {
   test_cmd_eq $'executed T.A\nexecuted T.B' remote_results "$label"
 }
 
+# compare_fresh_b TREE LABEL: TREE's B, and every usage store entry of B, holds the `.olean` of a fresh compile of B's
+# first source in a copy of the tree
 compare_fresh_b() {
   local tree=$1 label=$2 reference="$W/$2-reference"
   copy_source_reference "$tree" "$reference"
   LAKE_CACHE_DIR="$reference.cache" FAKE_CAS="$reference.cas" remote_build "$label-reference" "$reference" T.B:elabArts
   test_cmd cmp "$tree/$OUT/B.olean" "$reference/$OUT/B.olean"
+  test_cmd "$PYTHON" - "$(usage_store)" "$reference/$OUT/B.olean" <<'PY'
+import hashlib, json, os, sys
+store, olean = sys.argv[1:]
+want = hashlib.sha256(open(olean, 'rb').read()).hexdigest()
+idx = os.path.join(store, 'idx')
+for listing in (os.listdir(idx) if os.path.isdir(idx) else []):
+    if '.tmp.' in listing:
+        continue
+    for name in json.load(open(os.path.join(idx, listing))):
+        e = json.load(open(os.path.join(store, 'cas', name)))
+        assert e['module'] != 'T.B' or e['outputs']['olean'] == want, ('an entry of T.B binds another .olean', name, e)
+print('every entry of T.B binds the fresh compile of its first source')
+PY
 }
 
-# With the cutoff off, the fake compiles the replacement it reads by path.
+# The fake compiles the replacement it reads by path. The raced compile gets no usage store entry, and the race leaves
+# B's source identity as it was: an unused edit of A then compiles B again, against its first source.
 (
-  echo 'cutoff off, compare the raced build with the release Lake'
-  export LAKE_USAGE_CUTOFF=0 LAKE_CACHE_DIR="$W/cutoff-off.cache" FAKE_CAS="$W/cutoff-off.cas"
-  tree="$W/cutoff-off"
+  echo 'race of a source sent by path, compared with the release Lake'
+  export LAKE_CACHE_DIR="$W/race.cache" FAKE_CAS="$W/race.cas"
+  tree="$W/race"
   make_source_race "$tree"
-  barrier_race cutoff-off "$tree" T.B:elabArts
-  test_cmd_eq path source_forms cutoff-off T.B "$tree"
-  match_text 'compiled rewritten B' "$W/cutoff-off.out"
+  barrier_race race "$tree" T.B:elabArts
+  test_cmd_eq path source_forms race T.B "$tree"
+  match_text 'compiled rewritten B' "$W/race.out"
   if [ -z "${C_SOURCE_REFERENCE_LAKE:-}" ]; then
-    echo 'REFERENCE NOT RUN: the comparison of the cutoff-off race requires C_SOURCE_REFERENCE_LAKE (release Lake)'
+    echo 'REFERENCE NOT RUN: the comparison of the race requires C_SOURCE_REFERENCE_LAKE (release Lake)'
   else
     test_exp -x "$C_SOURCE_REFERENCE_LAKE"
-    release="$W/cutoff-off-release"
+    release="$W/race-release"
     make_source_race "$release"
     LAKE="$C_SOURCE_REFERENCE_LAKE" LAKE_CACHE_DIR="$release.cache" FAKE_CAS="$release.cas" \
-      barrier_race cutoff-off-release "$release" T.B:elabArts
-    test_cmd_eq path source_forms cutoff-off-release T.B "$release"
-    check_lines cutoff-off --modules T.A,T.B --expect '*:result=executed,action=digest,outputs=digests' \
-      --same-as "$W/cutoff-off-release.jsonl:action,outputs"
+      barrier_race race-release "$release" T.B:elabArts
+    test_cmd_eq path source_forms race-release T.B "$release"
+    check_lines race --modules T.A,T.B --expect '*:result=executed,action=digest,outputs=digests' \
+      --same-as "$W/race-release.jsonl:action,outputs"
     for mod in A B; do
       for ext in olean ilean; do
         test_cmd cmp "$tree/$OUT/$mod.$ext" "$release/$OUT/$mod.$ext"
@@ -131,26 +141,14 @@ compare_fresh_b() {
     done
     echo 'compiler outputs and action digests match the release Lake'
   fi
-)
-
-# Restoring the old bytes and mtime does not restore B's source identity.
-(
-  echo 'race after the service received B'
-  export LAKE_CACHE_DIR="$W/race-after-send.cache" FAKE_CAS="$W/race-after-send.cas"
-  tree="$W/race-after-send"
-  make_source_race "$tree"
-  barrier_race race-after-send "$tree" T.B:elabArts
-  assert_no_source_key "$tree/$OUT/B"
+  assert_no_source_key T.B
   check_preserved_source "$tree"
-  recompile_after_edit race-after-send-edit "$tree"
-  compare_fresh_b "$tree" race-after-send-edit
-  test_cmd_eq inline source_forms race-after-send T.B "$tree"
-  match_text 'B-eval-marker a=1' "$W/race-after-send.out"
-  no_match_text 'compiled rewritten B' "$W/race-after-send.out"
+  recompile_after_edit race-edit "$tree"
+  compare_fresh_b "$tree" race-edit
 )
 
 # The replacement reaches B before Lake prepares the request, not just
-# before the fake reads the source. Start without a usage-index entry for B.
+# before the fake reads the source. Start with no usage store entry of B.
 (
   echo 'race before Lake prepared the request for B'
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
@@ -158,7 +156,7 @@ compare_fresh_b() {
   tree="$W/race-before-request"
   make_import_race "$tree" -p
   remote_build race-before-request "$tree" T.B:elabArts
-  assert_no_source_key "$tree/$OUT/B"
+  assert_no_source_key T.B
   test_exp ! -e "$tree/$OUT/B.trace"
   match_text 'compiled rewritten B' "$W/race-before-request.out"
   test_exp ! -e "$tree/armed"
@@ -170,70 +168,43 @@ from pathlib import Path
 cache, trace_path = map(Path, sys.argv[1:])
 trace = json.loads(trace_path.read_text())
 mappings = sorted(p.stem for p in (cache / 'outputs').rglob('*.json'))
-index = sorted(p.parent.name for p in (cache / 'usage-index').rglob('*.json'))
 assert mappings == [trace['depHash']], ('only A may have a mapping', mappings)
-assert index == [trace['localHash']], ('only A may have an index entry', index)
 PY
+  usage_has_entry "$(usage_store)" T.A
   recompile_after_edit race-before-request-edit "$tree"
   compare_fresh_b "$tree" race-before-request-edit
   test_cmd_eq path source_forms race-before-request T.B "$tree"
 )
 
-# An executable B and a plain A each go inline, B with `executable: true`, and each has the action of its
-# request by path from a copy of the tree to a client without inlineSourcePath. B's input keeps its executable bit
-# either way. By path, neither gets a key or a trace, -o names neither, and an unused edit of A recompiles B.
+# An executable B and a plain A each go by path, and B's input keeps its executable bit. Both compiles get a usage
+# store entry and a trace, -o names both, and an unused edit of A keeps B.
 (
-  echo 'executable and plain sources go inline with the actions of their requests by path'
-  export LAKE_CACHE_DIR="$W/exec-inline.cache" FAKE_CAS="$W/exec-inline.cas"
-  tree="$W/exec-inline"
+  echo 'executable and plain sources go by path'
+  export LAKE_CACHE_DIR="$W/exec.cache" FAKE_CAS="$W/exec.cas"
+  tree="$W/exec"
   make_chain "$tree"
   chmod +x "$tree/T/B.lean"
-  remote_build exec-inline "$tree" T.A T.B
-  for mod in T.A T.B; do test_cmd_eq inline source_forms exec-inline "$mod" "$tree"; done
-  test_cmd_eq false source_executable exec-inline T.A "$tree"
-  test_cmd_eq true source_executable exec-inline T.B "$tree"
-  for mod in A B; do test_cmd usepack_has "$tree/$OUT/$mod.usepack" k; done
-  (
-    tree="$W/exec-by-path"
-    export FAKE_INLINE_SOURCE_PATH=0 LAKE_CACHE_DIR="$tree.cache" FAKE_CAS="$tree.cas"
-    make_chain "$tree"
-    chmod +x "$tree/T/B.lean"
-    remote_build exec-by-path "$tree" T.A T.B -o "$W/exec-by-path.outputs.jsonl"
-    for mod in T.A T.B; do test_cmd_eq path source_forms exec-by-path "$mod" "$tree"; done
-    test_cmd_eq true source_executable exec-by-path T.B "$tree"
-    check_lines exec-by-path --modules T.A,T.B --expect 'T.A|T.B:result=executed,action=digest' \
-      --same-as "$W/exec-inline.jsonl:action"
-    for mod in A B; do
-      assert_no_source_key "$tree/$OUT/$mod"
-      test_exp ! -e "$tree/$OUT/$mod.trace"
-    done
-    test_exp -s "$tree/$OUT/B.olean"
-    "$PYTHON" - "$W/exec-by-path.outputs.jsonl" <<'PY'
+  remote_build exec "$tree" T.A T.B -o "$W/exec.outputs.jsonl"
+  for mod in T.A T.B; do test_cmd_eq path source_forms exec "$mod" "$tree"; done
+  test_cmd_eq false source_executable exec T.A "$tree"
+  test_cmd_eq true source_executable exec T.B "$tree"
+  for mod in A B; do
+    usage_has_entry "$(usage_store)" "T.$mod"
+    test_exp -f "$tree/$OUT/$mod.trace"
+  done
+  "$PYTHON" - "$W/exec.outputs.jsonl" <<'PY'
 import json, sys
 from pathlib import Path
 
-path = Path(sys.argv[1])
-lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-assert all(isinstance(line, str) for line in lines[:1]), lines
-assert lines[1:] == [], ('no by-path module may be exported', lines[1:])
+lines = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+assert len(lines[1:]) == 2, ('both modules are exported', lines[1:])
 PY
-    recompile_after_edit exec-by-path-edit "$tree"
-  )
-)
-
-# The fake returns INVALID for an inline request for B before it runs the
-# action. The accepted path retry must not leave a reusable result.
-(
-  echo 'retry an inline source refused with INVALID'
-  export FAKE_MODULE_INPUTS=T.B LAKE_CACHE_DIR="$W/invalid-retry.cache" FAKE_CAS="$W/invalid-retry.cas"
-  tree="$W/invalid-retry"
-  make_chain "$tree"
-  remote_build invalid-retry "$tree" T.B:elabArts
-  test_cmd_eq $'inline\npath' source_forms invalid-retry T.B "$tree"
-  test_cmd_eq $'executed T.A\nexecuted T.B' remote_results invalid-retry
-  assert_no_source_key "$tree/$OUT/B"
-  test_exp ! -e "$tree/$OUT/B.trace"
-  recompile_after_edit invalid-retry-edit "$tree"
+  cp "$tree/$OUT/B.olean" "$W/exec-B.olean"
+  unused_edit "$tree"
+  remote_build exec-edit "$tree" T.B:elabArts
+  test_cmd_eq $'executed T.A\nkept T.B' remote_results exec-edit
+  test_cmd usage_kept "$(decisions exec-edit)" T.B
+  test_cmd cmp "$W/exec-B.olean" "$tree/$OUT/B.olean"
 )
 
 # Use the outage ordering of remoteExecUsagePromoted and of `row_N15` in remoteExec/cases/native.sh. W imports B,
@@ -272,15 +243,15 @@ def c : Nat := b + w
 LEAN
   touch "$FAKE_DOWN_FILE"
   barrier_race race-promotion "$tree" T.C:elabArts
-  assert_no_source_key "$tree/$OUT/B"
   check_preserved_source "$tree"
   test_cmd_eq $'executed T.C\nlocal T.A\nlocal T.B\nlocal T.W' remote_results race-promotion
   test_cmd_eq $'T.A\nT.B\nT.W\nT.C' run_targets race-promotion
-  test_cmd_eq inline source_forms race-promotion T.B "$tree"
+  test_cmd_eq path source_forms race-promotion T.B "$tree"
+  compare_fresh_b "$tree" race-promotion
 )
 
 # Lake reads a source as UTF-8 text before it builds the module, so a source that is not UTF-8 fails
-# before any request: it reaches the service neither inline nor by path, and gets no key and no trace.
+# before any request: it never reaches the service, and gets no store entry and no trace.
 (
   echo 'a source that is not UTF-8 is never sent'
   export LAKE_CACHE_DIR="$W/not-utf8.cache" FAKE_CAS="$W/not-utf8.cas"
@@ -293,7 +264,7 @@ LEAN
   match_text 'containing non UTF-8 data' "$W/not-utf8.out"
   match_text 'error: build failed' "$W/not-utf8.out"
   test_cmd_eq '' source_forms not-utf8 T.B "$tree"
-  assert_no_source_key "$tree/$OUT/B"
+  assert_no_source_key T.B
   test_exp ! -e "$tree/$OUT/B.trace"
   test_exp ! -e "$tree/$OUT/B.olean"
 )

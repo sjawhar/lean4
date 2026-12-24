@@ -2,20 +2,16 @@
 # Copyright (c) 2026 Theorem Labs. All rights reserved.
 # Released under Apache 2.0 license as described in the file LICENSE.
 
-# With the usage cutoff on, the build service applies a module's `lean-remote.json` declaration whether Lake
-# sends the module's source as bytes or by path. The fake finds the module's root as the client does: from the
-# source's local path, which an inline source carries as `path`, read only by a client whose `hello` holds
-# `inlineSourcePath`. T.D declares a file and the `large` memory class; T.S declares `importSources` for its
-# import T.A. Each reads its declared input while it elaborates, so it compiles only with its declaration.
-# Each runs with plain sources and with executable ones (`exec`), in two copies of the tree:
-# - inline: with `inlineSourcePath`, each source goes as bytes with its `path` (and `executable: true` for an
-#   executable one). The declared modules' compiles read files that Lake does not hand them (only their declarations
-#   stage them), so they get no key (LINUX-2693, layer 1): no usage key, and their verdicts name the declared file.
-# - by-path: without it, each source goes by path, with the actions of `inline`, and no compile writes a usage key.
+# The build service applies a module's `lean-remote.json` declaration to a source that Lake sends by path. The fake
+# finds the module's root as the client does: from the source's local path. T.D declares a file and the `large` memory
+# class; T.S declares `importSources` for its import T.A. Each reads its declared input while it elaborates, so it
+# compiles only with its declaration. The declared modules' compiles read files that Lake does not hand them (only
+# their declarations stage them), so their read records are not known and their compiles write no usage store entry
+# (LINUX-2693, layer 1; C4), and their records name the declared file. Each runs with plain sources and with executable
+# ones (`exec`), in two copies of the tree, whose clients differ only in whether their `hello` holds `inlineSourcePath`,
+# which Lake does not read: each source goes by path, with the same actions.
 # Then, once:
-# - later: a client that loses `inlineSourcePath` after Lake decided is refused before any `run`.
-# - later-off: with the usage cutoff off, sources go by path, so a client that loses `inlineSourcePath` after Lake
-#   decided still runs every module.
+# - later: a client that loses `inlineSourcePath` after the build started still runs every module.
 
 source ../common.sh
 ./clean.sh
@@ -125,35 +121,28 @@ PY
 # executable bit (`exec`), for a client with (`inline`) or without (`by-path`) inlineSourcePath. The by-path arm
 # runs after the inline arm of its mode, whose actions it must have.
 declared_arm() (
-  local mode=$1 hello=$2 label="$1-$2" tree="$W/$1-$2" form=inline
+  local mode=$1 hello=$2 label="$1-$2" tree="$W/$1-$2"
   export LAKE_CACHE_DIR="$tree.cache" FAKE_CAS="$tree.cas"
-  if [ "$hello" = by-path ]; then
-    export FAKE_INLINE_SOURCE_PATH=0
-    form=path
-  fi
-  echo "$label: T.D and T.S with $mode sources go as $form"
+  if [ "$hello" = by-path ]; then export FAKE_INLINE_SOURCE_PATH=0; fi
+  echo "$label: T.D and T.S with $mode sources go by path"
   make_declared "$tree"
   if [ "$mode" = exec ]; then chmod +x "$tree/T/D.lean" "$tree/T/S.lean"; fi
   remote_build "$label" "$tree" T.D:elabArts T.S:elabArts
   test_cmd_eq $'executed T.A\nexecuted T.D\nexecuted T.S' remote_results "$label"
   match_text 'D read its declared file' "$W/$label.out"
   match_text "S read its import's source" "$W/$label.out"
-  for mod in T.A T.D T.S; do test_cmd_eq "$form" source_form "$label" "$tree" "$mod"; done
+  for mod in T.A T.D T.S; do test_cmd_eq path source_form "$label" "$tree" "$mod"; done
   test_cmd check_declared_actions "$label" "$tree"
-  if [ "$hello" = inline ]; then
-    for mod in D S; do
-      test_cmd_fails usepack_has "$tree/$OUT/$mod.usepack" k
-      test_cmd grep -q '"known":false' "$tree/$OUT/$mod.reads.json"
-    done
-    test_cmd grep -q 'data/input.txt' "$tree/$OUT/D.reads.json"
-  else
+  if [ "$hello" = by-path ]; then
     check_lines "$label" --modules T.A,T.D,T.S --expect '*:result=executed,action=digest' \
       --same-as "$W/$mode-inline.jsonl:action"
-    for mod in D S; do
-      test_cmd usepack_has "$tree/$OUT/$mod.usepack" u
-      assert_no_source_key "$tree/$OUT/$mod"
-    done
   fi
+  usage_has_entry "$(usage_store)" T.A
+  for mod in D S; do
+    assert_no_source_key "T.$mod"
+    test_cmd grep -q '"known":false' "$tree/$OUT/$mod.reads.json"
+  done
+  test_cmd grep -q 'data/input.txt' "$tree/$OUT/D.reads.json"
 )
 
 for mode in plain exec; do
@@ -162,30 +151,16 @@ for mode in plain exec; do
 done
 
 (
-  echo 'later: a client that loses inlineSourcePath after the decision is refused before any run'
-  export FAKE_INLINE_SOURCE_PATH_LATER="$W/later.state" LAKE_CACHE_DIR="$W/later.cache" FAKE_CAS="$W/later.cas"
+  echo 'later: a client that loses inlineSourcePath after the build started still runs every module'
+  export FAKE_INLINE_SOURCE_PATH_LATER="$W/later.state"
+  export LAKE_CACHE_DIR="$W/later.cache" FAKE_CAS="$W/later.cas"
   tree="$W/later"
   make_declared "$tree"
-  status=0
-  remote_build later "$tree" T.D:elabArts || status=$?
-  test_exp "$status" = 1
-  match_text 'its hello has no inlineSourcePath' "$W/later.out"
-  test_cmd_eq $'hello\nhello' fake_methods later
-  check_lines later --modules T.D --expect 'T.D:result=error,code=toolchain-unverified'
-  test_exp ! -e "$tree/$OUT/D.olean"
-)
-
-(
-  echo 'later-off: with the cutoff off, a client that loses inlineSourcePath still runs every module'
-  export LAKE_USAGE_CUTOFF=0 FAKE_INLINE_SOURCE_PATH_LATER="$W/later-off.state"
-  export LAKE_CACHE_DIR="$W/later-off.cache" FAKE_CAS="$W/later-off.cas"
-  tree="$W/later-off"
-  make_declared "$tree"
-  remote_build later-off "$tree" T.D:elabArts T.S:elabArts
-  test_exp "$(grep -c hello "$W/later-off.state")" -ge 2
-  test_cmd_eq $'T.A\nT.D\nT.S' sort < <(run_targets later-off)
-  test_cmd_eq $'executed T.A\nexecuted T.D\nexecuted T.S' remote_results later-off
-  check_lines later-off --modules T.A,T.D,T.S --expect '*:result=executed,exitCode=0,code=null'
-  no_match_text 'no longer reads the path of an inline source' "$W/later-off.out"
-  for mod in T.A T.D T.S; do test_cmd_eq path source_form later-off "$tree" "$mod"; done
+  remote_build later "$tree" T.D:elabArts T.S:elabArts
+  test_exp "$(grep -c hello "$W/later.state")" -ge 2
+  test_cmd_eq $'T.A\nT.D\nT.S' sort < <(run_targets later)
+  test_cmd_eq $'executed T.A\nexecuted T.D\nexecuted T.S' remote_results later
+  check_lines later --modules T.A,T.D,T.S --expect '*:result=executed,exitCode=0,code=null'
+  no_match_text 'no longer reads the path of an inline source' "$W/later.out"
+  for mod in T.A T.D T.S; do test_cmd_eq path source_form later "$tree" "$mod"; done
 )

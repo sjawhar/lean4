@@ -728,26 +728,26 @@ def reads_tamper():
 
 @case
 def wrong_output_digest():
-    usage, resolved = "lib/t/T/B.usage", "lib/t/T/B.resolved"
-    r = sh(f"printf usage > {usage}; printf resolved > {resolved}", outputs=[usage, resolved], target="T.B")
-    b = greeted(FAKE_WRONG_OUTPUT_DIGEST="T.B:usage")
-    good = {usage: digest_of(b"usage"), resolved: digest_of(b"resolved")}
+    qtrace, qcontrib = "lib/t/T/B.qtrace", "lib/t/T/B.qcontrib"
+    r = sh(f"printf qtrace > {qtrace}; printf qcontrib > {qcontrib}", outputs=[qtrace, qcontrib], target="T.B")
+    b = greeted(FAKE_WRONG_OUTPUT_DIGEST="T.B:qtrace")
+    good = {qtrace: digest_of(b"qtrace"), qcontrib: digest_of(b"qcontrib")}
     wrong = result(b.call("run", r))
     hit = result(b.call("run", r))
     free = result(b.call("run", dict(r, target="U.B")))
     got = {o["rel"]: o["digest"] for o in wrong["outputs"]}
     check("FAKE_WRONG_OUTPUT_DIGEST changes only the selected target and output kind, including on a cache hit",
-          wrong["exitCode"] == 0 and wrong["cached"] is False and got[usage] != good[usage]
-          and got[resolved] == good[resolved] and hit["cached"] is True and hit["outputs"] == wrong["outputs"]
+          wrong["exitCode"] == 0 and wrong["cached"] is False and got[qtrace] != good[qtrace]
+          and got[qcontrib] == good[qcontrib] and hit["cached"] is True and hit["outputs"] == wrong["outputs"]
           and free["cached"] is True and {o["rel"]: o["digest"] for o in free["outputs"]} == good,
           json.dumps([wrong, hit, free]))
-    path = os.path.join(work, "materialized-usage")
-    mat = {"files": [{"digest": got[usage], "path": path}]}
+    path = os.path.join(work, "materialized-qtrace")
+    mat = {"files": [{"digest": got[qtrace], "path": path}]}
     m = result(b.call("materialize", mat))
     check("materializing the reported wrong digest returns the original bytes",
-          m == {"written": 1, "present": 0, "bytes": len(b"usage")} and digest_of(path) == good[usage], json.dumps(m))
-    none = result(b.call("run", sh("true", outputs=[usage], target="T.B")))
-    failed = result(b.call("run", sh(f"printf failed > {usage}; exit 3", outputs=[usage], target="T.B")))
+          m == {"written": 1, "present": 0, "bytes": len(b"qtrace")} and digest_of(path) == good[qtrace], json.dumps(m))
+    none = result(b.call("run", sh("true", outputs=[qtrace], target="T.B")))
+    failed = result(b.call("run", sh(f"printf failed > {qtrace}; exit 3", outputs=[qtrace], target="T.B")))
     check("the wrong-digest fixture preserves no-output and failed results",
           none["outputs"] is None and failed["exitCode"] == 3 and failed["outputs"][0]["digest"] == digest_of(b"failed"),
           json.dumps([none, failed]))

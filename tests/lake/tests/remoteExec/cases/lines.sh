@@ -17,11 +17,14 @@ IMPORT_FAILED='result=import-failed,rest=null'
 log_to() { export LAKE_REMOTE_EXEC_LOG="$LW/$1.jsonl"; }
 # lines NAME ARGS...: lines_check.py's checks of $LW/NAME.jsonl
 lines() { check_lines "$LW/$1.jsonl" "${@:2}"; }
-# decisions NAME ARGS...: usageDecideRecords' check.py's checks of the usage-cutoff decision records that the build wrote
-# to $LW/NAME.decisions.jsonl (LAKE_USAGE_DECISIONS)
-decisions() { test_cmd "$PYTHON" "$TEST_DIR/../usageDecideRecords/check.py" "$LW/$1.decisions.jsonl" "${@:2}"; }
-# The modules of the tree, as check.py names them
-DMODS=Rx,Rx/A,Rx/B,Rx/C,Rx/M
+# failed_decisions NAME: the decision records that the build wrote to $LW/NAME.decisions.jsonl (LAKE_USAGE_DECISIONS)
+# give Rx.B, which has no entry, a compile (`no-entry`), and none to Rx.C and Rx, whose import of Rx.B failed before
+# their decisions
+failed_decisions() {
+  test_cmd usage_compiled "$LW/$1.decisions.jsonl" Rx.B no-entry
+  test_cmd usage_undecided "$LW/$1.decisions.jsonl" Rx.C
+  test_cmd usage_undecided "$LW/$1.decisions.jsonl" Rx
+}
 # fail_b ROW: Rx.B no longer compiles, and imports nothing; the error names ROW, so that no other row's action
 # is the same
 fail_b() { printf '/-! A module that does not compile. -/\n\ndef b : Nat := undefinedIdent%s\n' "$1" > Rx/B.lean; }
@@ -231,13 +234,12 @@ print("\n".join(bad) or "ok: %s traces" % mark)
 sys.exit(1 if bad else 0)' "$LAKE_CACHE_DIR" "$LW/$1-outputs.jsonl" "$LW/$1-direct" "$2" "$MODS"
 }
 
-# L5e: with the cutoff off, the Lake cache holds each module only as an archive (`archive_seed`). Under `--no-build` a
-# tree restores each one from its archive, which keeps no record: `local-cache` with no action and no outputs. In a
-# build that uses the service, each one goes to the service instead, whose cache answers from the seed's run: `cached`
-# with the action and the outputs. Each tree reads the seed's cache and does not write it, so the archives stay its
-# only entries
+# L5e: the Lake cache holds each module only as an archive (`archive_seed`). Under `--no-build` a tree restores each one
+# from its archive, which keeps no record: `local-cache` with no action and no outputs. In a build that uses the
+# service, each one goes to the service instead, whose cache answers from the seed's run: `cached` with the action and
+# the outputs. Each tree reads the seed's cache and does not write it, so the archives stay its only entries
 row_L5e() (
-  export LAKE_USAGE_CUTOFF=0 LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1
+  export LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1
   archive_seed L5e
   enter L5e-nobuild; export LAKE_CACHE_DIR="$LW/L5e-seed.cache"; log_to L5e-nobuild
   test_run build --no-build Rx
@@ -255,7 +257,7 @@ row_L5e() (
 # seed's run: `cached` with the action and the outputs. B builds first: a result of the service replaces the entry
 # with one that has the record
 row_L5f() (
-  export LAKE_USAGE_CUTOFF=0 LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true
+  export LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true
   archive_seed L5f
   enter L5f-a; export LAKE_CACHE_DIR="$LW/L5f-seed.cache"; log_to L5f-a
   test_run build --no-build Rx
@@ -275,7 +277,7 @@ row_L5f() (
 # service answers, the same tree's traces, which say that the outputs came from an archive, send each module to the
 # service, whose cache answers from the seed's run: `cached` with the action and the outputs
 row_L5g() (
-  export LAKE_USAGE_CUTOFF=0 LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true
+  export LAKE_RESTORE_ARTIFACTS=true LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_ARTIFACT_CACHE=true
   archive_seed L5g
   enter L5g; export LAKE_CACHE_DIR="$LW/L5g-seed.cache"; log_to L5g-down
   FAKE_UNREACHABLE=1 LAKE_REMOTE_EXEC_FALLBACK=local test_run build Rx
@@ -289,7 +291,7 @@ row_L5g() (
 # one that the archive holds, byte for byte, and the Lake cache entry of the unpacked outputs has no `fromArchive`. The
 # seed builds with service mode unset too, so its archives are of local compiles
 row_L5h() (
-  export LAKE_USAGE_CUTOFF=0 LAKE_RESTORE_ARTIFACTS=true LAKE_ARTIFACT_CACHE=true
+  export LAKE_RESTORE_ARTIFACTS=true LAKE_ARTIFACT_CACHE=true
   unset LAKE_REMOTE_EXEC
   archive_seed L5h
   enter L5h; export LAKE_CACHE_DIR="$LW/L5h-seed.cache"
@@ -297,16 +299,17 @@ row_L5h() (
   archive_traces L5h plain
 )
 
-# L5c: under the fallback, with the usage cutoff, a change of Rx.A that Rx.B does not use: Rx.A compiles,
-# and Rx.B's compile is skipped (`Replayed`): its row is `kept`, with no record
+# L5c: under the fallback, a change of Rx.A that Rx.B does not use: Rx.A compiles, and the decision keeps Rx.B
+# (`Replayed`): its row is `kept`, with no record
 row_L5c() (
   enter L5c
-  export LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_UNREACHABLE=1 LAKE_USAGE_CUTOFF=1
+  export LAKE_REMOTE_EXEC=grpc://fake:1 FAKE_UNREACHABLE=1
   log_to L5c-first
   test_run build Rx
   printf '\ndef unusedA := 0\n' >> Rx/A.lean
   log_to L5c
-  test_out "Replayed Rx.B" -v build Rx
+  LAKE_USAGE_DECISIONS="$LW/L5c.decisions.jsonl" test_out "Replayed Rx.B" -v build Rx
+  test_cmd usage_kept "$LW/L5c.decisions.jsonl" Rx.B
   lines L5c --modules "$MODS" --expect 'Rx.A:result=local,action=null,outputs=null,exitCode=0' \
     --expect 'Rx.B:result=kept,action=null,outputs=null,exitCode=null,code=null'
 )
@@ -401,15 +404,14 @@ for root, ext in ((sys.argv[1], ".trace"), (sys.argv[2], ".json")):
 
 # L10: Rx.B fails to compile on the service: `executed` with exit code 1 and the digest of Lean's `--json`
 # messages on stdout, none of stderr; a fresh tree gets the stored failure, `cached` with the same digests. Either way,
-# the decision records give Rx.B's job the terminal result of a compile that failed, `compileFailed`, and its
-# importers, whose import failed, `blocked`
+# Rx.B's decision compiles it and its importers, whose import failed, have none (`failed_decisions`)
 row_L10() (
   export LAKE_REMOTE_EXEC=grpc://fake:1
   for log in L10 L10-fresh; do
     enter "$log"; log_to "$log"
     fail_b L10
     LAKE_USAGE_DECISIONS="$LW/$log.decisions.jsonl" test_err undefinedIdentL10 build Rx
-    decisions "$log" "$DMODS" Rx/B:terminal=compileFailed Rx/C:terminal=blocked Rx:terminal=blocked
+    failed_decisions "$log"
   done
   lines L10 --modules "$MODS" \
     --expect 'Rx.B:result=executed,action=digest,exitCode=1,stdoutDigest=digest,stderrDigest=null' \
@@ -454,13 +456,13 @@ row_L13() (
 )
 
 # L14: the same with the new fields: `limits.oomKills` makes the result `oom`; the line gives the digest of the
-# action's stdout, none of its empty stderr. The compile began on the service and did not finish: the decision records
-# give Rx.B's job `compileFailed`
+# action's stdout, none of its empty stderr. The compile began on the service and did not finish: Rx.B's decision
+# compiles it and its importers have none (`failed_decisions`)
 row_L14() (
   enter L14; log_to L14
   FAKE_OOM_TARGET=Rx.B FAKE_FIELDS=new LAKE_REMOTE_EXEC=grpc://fake:1 LAKE_USAGE_DECISIONS="$LW/L14.decisions.jsonl" \
     test_fails build Rx
-  decisions L14 "$DMODS" Rx/B:terminal=compileFailed Rx/C:terminal=blocked
+  failed_decisions L14
   lines L14 --modules "$MODS" --expect "Rx.C|Rx:$IMPORT_FAILED" \
     --expect 'Rx.B:result=oom,limits.oomKills>=1,terminationSignal=KILL,stdoutDigest=digest,stderrDigest=null'
 )

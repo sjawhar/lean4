@@ -7,8 +7,7 @@ source ../common.sh
 # stamps a module right after the service compiles it, right after the service's action cache answers for it, and
 # after a replay; before it does, it makes each output that is not the Lake cache's entry that entry when both hold the
 # same bytes. In service mode the record also has a line for each output's `.hash` file. A module that the check takes
-# has the line result `stamp`, with its service record's action and outputs, and sends no request. The compile, the
-# lost stamp and the replay's stamp run with the usage cutoff off and again with it on.
+# has the line result `stamp`, with its service record's action and outputs, and sends no request.
 
 source fixture.sh
 
@@ -127,10 +126,3 @@ restored restored compiled
 unstamped unstamped
 replayed replayed
 cache_held cache-held
-
-# The usage cutoff on, each case on a service of its own, so that each module is `executed` again. Not `cache_held`:
-# with the cutoff on, `T.B`'s `.olean` holds digests of the `T.A` it imports, which change with `s`
-export LAKE_USAGE_CUTOFF=1
-compiled compiled-usage
-unstamped unstamped-usage
-replayed replayed-usage
